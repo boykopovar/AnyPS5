@@ -1,12 +1,8 @@
-#include "Translation/VectorInstructions.hpp"
 #include "Translation/TranslationContext.hpp"
+#include "Recompiler.hpp"
 #include <stdexcept>
 
 namespace ShaderRecompiler {
-
-void TranslateVectorInstruction(IrBuilder& builder, const RdnaInstruction& instruction) {
-    throw std::runtime_error("TranslateVectorInstruction not implemented");
-}
 
 namespace {
 
@@ -25,7 +21,7 @@ bool roundsProductSeparately(const RdnaInstruction& inst) {
 
 bool TranslationContext::flushesInHardware(const RdnaInstruction& inst) const {
     const std::uint32_t declaredRound = floatMode.has_value() ? floatMode->floatMode & 3u : 0u;
-    if (declaredRound != 0u || (rounding.value & 3u) != 0u || (rounding.unknown & 3u) != 0u || inst.family == RdnaInstructionFamily::VOP3P) return false;
+    if (declaredRound != 0u || (rounding.value & 3u) != 0u || (rounding.unknown & 3u) != 0u || (inst.family == RdnaInstructionFamily::VOP3P && inst.op != RdnaOpcode::VFmaF32)) return false;
     switch (inst.op) {
     case RdnaOpcode::VAddF32:
     case RdnaOpcode::VSubF32:
@@ -63,6 +59,8 @@ std::uint32_t TranslationContext::f32DenormalFlushFor(const RdnaInstruction& ins
     case RdnaOpcode::VMullitF32:
         flush = 3u;
         break;
+    case RdnaOpcode::VDivFmasF32:
+        return floatMode.has_value() && ((floatMode->floatMode >> 4u) & 2u) != 0u ? 0u : 2u;
     case RdnaOpcode::VMinF32:
     case RdnaOpcode::VMaxF32:
     case RdnaOpcode::VMin3F32:
@@ -77,6 +75,8 @@ std::uint32_t TranslationContext::f32DenormalFlushFor(const RdnaInstruction& ins
     case RdnaOpcode::VFloorF32:
     case RdnaOpcode::VCeilF32:
     case RdnaOpcode::VFrexpMantF32:
+    case RdnaOpcode::VSinF32:
+    case RdnaOpcode::VCosF32:
         if (floatMode.has_value() && ((floatMode->floatMode >> 4u) & 3u) == 2u) return 1u;
         if (floatMode.has_value() && ((floatMode->floatMode >> 4u) & 3u) == 1u) {
             if (inst.op == RdnaOpcode::VFrexpMantF32) return 0u;
@@ -87,20 +87,31 @@ std::uint32_t TranslationContext::f32DenormalFlushFor(const RdnaInstruction& ins
         }
         flush = 3u;
         break;
-    case RdnaOpcode::VSinF32:
-    case RdnaOpcode::VCosF32:
-        flush = 3u;
-        break;
+    case RdnaOpcode::VMadF32:
     case RdnaOpcode::VMacF32:
     case RdnaOpcode::VMadmkF32:
     case RdnaOpcode::VMadakF32:
     case RdnaOpcode::VFmaF32:
-        if (roundsProductSeparately(inst)) break;
-        if (floatMode.has_value() && (floatMode->floatMode & 3u) == 0u && ((floatMode->floatMode >> 4u) & 3u) == 2u) {
-            if (!float32DenormPreserve || float32FlushToZero) {
-                throw std::runtime_error("f32 denormal mode 2 at pc " + std::to_string(inst.programCounter) + " needs DenormPreserve 32, which the device does not offer for this shader");
+        if (roundsProductSeparately(inst)) {
+            const auto isMode1Or2 = [](const std::optional<ShaderFloatMode>& mode) {
+                if (!mode.has_value()) return false;
+                const std::uint32_t denormals = (mode->floatMode >> 4u) & 3u;
+                return denormals == 1u || denormals == 2u;
+            };
+            if (!isMode1Or2(declaredFloatMode) && !isMode1Or2(floatMode)) return 0u;
+            if (directedF32Rounding()) {
+                throw std::runtime_error("f32 multiply-add at pc " + std::to_string(inst.programCounter) + " in f32 denormal mode 1 or 2 with FLOAT_MODE rounding " + std::to_string(floatMode->floatMode & 3u) + " needs f32 directed rounding, which is not implemented");
             }
-            return 1u;
+            return 3u;
+        }
+        if (floatMode.has_value() && (floatMode->floatMode & 3u) == 0u) {
+            const std::uint32_t denormals = (floatMode->floatMode >> 4u) & 3u;
+            if (denormals == 1u || denormals == 2u) {
+                if (!float32DenormPreserve || float32FlushToZero) {
+                    throw std::runtime_error("f32 denormal mode " + std::to_string(denormals) + " at pc " + std::to_string(inst.programCounter) + " needs DenormPreserve 32, which the device does not offer for this shader");
+                }
+                return denormals == 1u ? 2u : 1u;
+            }
         }
         flush = 3u;
         break;
@@ -142,7 +153,7 @@ std::uint32_t TranslationContext::f32DenormalFlushFor(const RdnaInstruction& ins
         return floatMode.has_value() && ((floatMode->floatMode >> 4u) & 1u) != 0u ? 0u : 1u;
     case RdnaOpcode::VDivScaleF32:
     case RdnaOpcode::VDivFixupF32:
-        if (floatMode.has_value() && (floatMode->floatMode & 3u) == 0u) {
+        if (floatMode.has_value() && ((floatMode->floatMode & 3u) == 0u || inst.op == RdnaOpcode::VDivFixupF32)) {
             const std::uint32_t denormals = (floatMode->floatMode >> 4u) & 3u;
             if (denormals == 2u) return 1u;
             if (denormals == 1u && inst.op == RdnaOpcode::VDivFixupF32) return 0u;
@@ -157,6 +168,16 @@ std::uint32_t TranslationContext::f32DenormalFlushFor(const RdnaInstruction& ins
         break;
     case RdnaOpcode::VMadMixloF16:
     case RdnaOpcode::VMadMixhiF16:
+        if (floatMode.has_value()) {
+            const std::uint32_t denormals = (floatMode->floatMode >> 4u) & 3u;
+            if (denormals == 2u) return 1u;
+            if (denormals == 1u) {
+                if (!float32DenormPreserve || float32FlushToZero) {
+                    throw std::runtime_error("f32 denormal mode 1 at pc " + std::to_string(inst.programCounter) + " needs DenormPreserve 32, which the device does not offer for this shader");
+                }
+                return 0u;
+            }
+        }
         flush = 1u;
         break;
     case RdnaOpcode::VMadLegacyF32:
@@ -175,8 +196,9 @@ std::uint32_t TranslationContext::f32DenormalFlushFor(const RdnaInstruction& ins
         }
         throw std::runtime_error("f32 denormal mode " + std::to_string(denormals) + " at pc " + std::to_string(inst.programCounter) + " is not implemented");
     }
+    if (!ExactF32Arithmetic()) return 0u;
     if (denormals != 0u) return 0u;
-    return flush == 3u && float32FlushToZero && flushesInHardware(inst) ? 0u : flush;
+    return flush == 3u && float32FlushToZero && flushesInHardware(inst) ? 4u : flush;
 }
 
 bool TranslationContext::emitVector(const RdnaInstruction& inst) {
@@ -1079,6 +1101,8 @@ bool TranslationContext::emitVector(const RdnaInstruction& inst) {
         return floatUnary(inst, IrOpcode::FPLog2);
     case RdnaOpcode::VRsqF32:
         return floatUnary(inst, IrOpcode::FPRecipSqrt32);
+    case RdnaOpcode::VRsqClampF32:
+        return floatUnaryClampInfinity(inst, IrOpcode::FPRecipSqrt32);
     case RdnaOpcode::VSqrtF32:
         return floatUnary(inst, IrOpcode::FPSqrt);
     case RdnaOpcode::VSinF32:
@@ -1304,10 +1328,6 @@ bool TranslationContext::emitVector(const RdnaInstruction& inst) {
     default:
         return false;
     }
-}
-
-void TranslateVectorInstruction(TranslationContext& context, const RdnaInstruction& instruction) {
-    throw std::runtime_error("TranslateVectorInstruction not implemented");
 }
 
 }

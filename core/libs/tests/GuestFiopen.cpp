@@ -21,6 +21,21 @@ constexpr int In = 0x01, Out = 0x02, Ate = 0x04, App = 0x08, Trunc = 0x10, Nocre
 constexpr int GuestEinval = 22;
 constexpr int GuestEnoent = 2;
 
+static int g_violations = 0;
+static std::string g_violation;
+
+static void APS5_VABI RecordViolation(const char* message, void* pointer, int error) {
+    Require(pointer == nullptr && error == GuestEinval);
+    ++g_violations;
+    g_violation = message;
+}
+
+static bool Reported(const char* message) {
+    const bool matched = g_violations == 1 && g_violation == message;
+    g_violations = 0;
+    return matched;
+}
+
 static FileStream* Open(const char* name, int mode) {
     return _ZSt7_FiopenPKcNSt5_IosbIiE9_OpenmodeEi_nid_postfix(name, mode, 0x1b6);
 }
@@ -64,13 +79,16 @@ int main() {
     Write(Open(file, Out), "abc");
     Require(Contents(file) == "abc");
 
+    void* const previousHandler = set_constraint_handler_s_nid_postfix(reinterpret_cast<void*>(&RecordViolation));
     FileStream* checkedStream = &_Stdout_nid_postfix;
     Require(fopen_s_nid_postfix(&checkedStream, nullptr, "rb") == GuestEinval);
-    Require(checkedStream == nullptr);
+    Require(checkedStream == nullptr && Reported("fopen_s: bad argument"));
     checkedStream = &_Stderr_nid_postfix;
     Require(fopen_s_nid_postfix(&checkedStream, file, nullptr) == GuestEinval);
-    Require(checkedStream == nullptr);
-    Require(fopen_s_nid_postfix(nullptr, file, "rb") == GuestEinval);
+    Require(checkedStream == nullptr && Reported("fopen_s: bad argument"));
+    Require(fopen_s_nid_postfix(nullptr, file, "rb") == GuestEinval && Reported("fopen_s: bad FILE ** argument"));
+    Require(fopen_s_nid_postfix(nullptr, nullptr, nullptr) == GuestEinval && Reported("fopen_s: bad FILE ** argument"));
+    set_constraint_handler_s_nid_postfix(previousHandler);
     checkedStream = &_Stdout_nid_postfix;
     Require(fopen_s_nid_postfix(&checkedStream, file, "rb") == 0);
     Require(checkedStream != nullptr);
@@ -151,6 +169,36 @@ int main() {
     stream = Open(file, In | 0x100 | 0x8000);
     Require(stream != nullptr && std::fgetc(stream->GetHandle()) == 'k');
     fclose_nid_postfix(stream);
+
+    constexpr int V2Binary = 0x20, V2Nocreate = 0x40, V2Noreplace = 0x80;
+    const auto openV2 = [](const char* name, int mode) {
+        return _ZNSt8__sce_v27_FiopenEPKcii_nid_postfix(name, mode, 0x1b6);
+    };
+    const char* v2 = "guest_fiopen_dir/v2";
+    for (const int mode : {Out | V2Nocreate, Out | V2Binary | 0x100, -1}) {
+        Require(openV2(v2, mode) == nullptr);
+        Require(!Exists(v2));
+    }
+    Write(openV2(v2, Out | V2Binary), "abc");
+    for (const int mode : {In | V2Noreplace, In | Trunc, Out | App | Trunc,
+             In | Out | V2Noreplace, Out | V2Binary | V2Noreplace}) {
+        Require(openV2(v2, mode) == nullptr);
+        Require(Contents(v2) == "abc");
+    }
+    Write(openV2(v2, Out | V2Nocreate), "A");
+    stream = openV2(v2, In | V2Binary | Ate);
+    Require(stream != nullptr && ftello_nid_postfix(stream) == 3);
+    Require(fclose_nid_postfix(stream) == 0);
+    Write(openV2(v2, App | V2Binary), "d");
+    Require(Contents(v2) == "Abcd");
+    const char* exclusive = "guest_fiopen_dir/v2-exclusive";
+    Write(openV2(exclusive, Out | V2Binary | V2Noreplace), "new");
+    Require(Contents(exclusive) == "new");
+    const char* update = "guest_fiopen_dir/v2-update";
+    Require(openV2(update, Out | V2Nocreate) == nullptr);
+    Require(!Exists(update));
+    Write(openV2(update, Out | Trunc | V2Nocreate), "created");
+    Require(Contents(update) == "created");
 
 #ifdef __linux__
     auto* full = std::fopen("/dev/full", "wb");

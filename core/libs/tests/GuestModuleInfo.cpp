@@ -2,6 +2,7 @@
 #include "SceTypes.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -12,6 +13,11 @@
 #include <source_location>
 #include <string>
 #include <vector>
+#include "prx/libc/include/PageZeroAlias.hpp"
+#ifdef __APPLE__
+#include <mach-o/getsect.h>
+#include <mach-o/loader.h>
+#endif
 
 static void Require(bool value, const std::source_location& location = std::source_location::current()) {
     if (!value) {
@@ -25,6 +31,19 @@ static bool ThrowsInvalidArgument(TFunction function) {
         function();
     } catch (const std::invalid_argument&) {
         return true;
+    }
+    return false;
+}
+template<typename TFunction>
+static bool Faults(const char* function, TFunction call) {
+    constexpr const char* suffix = " called with an input the console module faults on";
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t functionLength = std::strlen(function);
+        return std::strncmp(message, function, functionLength) == 0
+            && std::strncmp(message + functionLength, suffix, std::strlen(suffix)) == 0;
     }
     return false;
 }
@@ -54,10 +73,15 @@ int main(int argc, char** argv) {
     Require(executable);
 #if defined(_WIN32) && defined(__SEH__)
     Require(info.eh_frame_addr == 0 && info.eh_frame_size == 0);
+#elif defined(__APPLE__)
+    unsigned long frameSize = 0;
+    const auto* frames = getsectiondata(reinterpret_cast<const mach_header_64*>(info.segments[0].address), SEG_TEXT, "__eh_frame", &frameSize);
+    Require(info.eh_frame_addr == reinterpret_cast<std::uintptr_t>(frames) && info.eh_frame_size == frameSize);
+    Require(info.eh_frame_hdr_addr == 0 && info.eh_frame_hdr_size == 0);
 #else
     Require(info.eh_frame_addr != 0 && info.eh_frame_size != 0);
 #endif
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
     Require(info.eh_frame_hdr_addr != 0 && info.eh_frame_hdr_size != 0);
 #endif
     Require(info.init_proc_addr == 0 || info.init_proc_addr >= info.segments[0].address);
@@ -94,8 +118,10 @@ int main(int argc, char** argv) {
     Require(sceKernelGetModuleList(shorter.data(), count - 1, &untouched) == SCE_KERNEL_ERROR_ENOMEM);
     Require(untouched == 99 && shorter.back() == -1 && std::equal(handles.begin(), handles.end() - 1, shorter.begin()));
     Require(sceKernelGetModuleList(nullptr, 0, &untouched) == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelGetModuleList(reinterpret_cast<KernelModule*>(0x10), count, &untouched) == SCE_KERNEL_ERROR_EFAULT);
     std::vector<KernelModule> written(count, -1);
     Require(sceKernelGetModuleList(written.data(), written.size(), nullptr) == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelGetModuleList(written.data(), written.size(), reinterpret_cast<std::size_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
     Require(written == handles);
     const auto kernelEx = Query(reinterpret_cast<const void*>(&sceKernelGetModuleInfo), 0);
     ModuleInfo kernelInfo{};
@@ -120,12 +146,20 @@ int main(int argc, char** argv) {
     Require(sceKernelGetLibkernelTextLocation_nid_postfix(&textAddress, &textSize) == 0);
     Require(reinterpret_cast<std::uintptr_t>(textAddress) == program.segments[0].address);
     Require(textSize == program.segments[0].size);
-    Require(ThrowsInvalidArgument([&] { sceKernelGetLibkernelTextLocation_nid_postfix(nullptr, &textSize); }));
-    Require(ThrowsInvalidArgument([&] { sceKernelGetLibkernelTextLocation_nid_postfix(&textAddress, nullptr); }));
+    Require(Faults("sceKernelGetLibkernelTextLocation_nid_postfix", [&] { sceKernelGetLibkernelTextLocation_nid_postfix(nullptr, &textSize); }));
+    Require(Faults("sceKernelGetLibkernelTextLocation_nid_postfix", [&] { sceKernelGetLibkernelTextLocation_nid_postfix(&textAddress, nullptr); }));
+    errno = 71;
+    Require(ThrowsInvalidArgument([&] { sceKernelGetLibkernelTextLocation_nid_postfix(reinterpret_cast<void**>(0x10), &textSize); }));
+    Require(errno == 71);
+    Require(ThrowsInvalidArgument([&] { sceKernelGetLibkernelTextLocation_nid_postfix(&textAddress, reinterpret_cast<std::size_t*>(0x10)); }));
+    Require(errno == 71);
     InternalSegmentInfo segment{};
     Require(sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix(&segment) == 0);
     Require(segment.address == program.segments[0].address && segment.size == program.segments[0].size);
-    Require(ThrowsInvalidArgument([] { sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix(nullptr); }));
+    Require(Faults("sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix", [] { sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix(nullptr); }));
+    errno = 71;
+    Require(ThrowsInvalidArgument([] { sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix(reinterpret_cast<InternalSegmentInfo*>(0x10)); }));
+    Require(errno == 71);
     for (const std::uint64_t size : {0x158, 0x1a8, 0x1b0, 0x200, 0}) {
         ModuleInfo sized{};
         sized.st_size = size;
@@ -133,6 +167,7 @@ int main(int argc, char** argv) {
         Require(sceKernelGetModuleInfo(kernel, &sized) == SCE_KERNEL_ERROR_EINVAL && sized.st_size == size && sized.name[0] == 'x');
     }
     Require(sceKernelGetModuleInfo(kernel, nullptr) == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelGetModuleInfo(kernel, reinterpret_cast<ModuleInfo*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
     ModuleInfo unknown{};
     unknown.st_size = sizeof(ModuleInfo);
     Require(sceKernelGetModuleInfo(info.id, &unknown) == SCE_KERNEL_ERROR_ESRCH);
@@ -153,7 +188,10 @@ int main(int argc, char** argv) {
     std::size_t titleUntouched = 99;
     Require(sceKernelGetModuleList2(titleHandles.data(), titleCount - 1, &titleUntouched) == SCE_KERNEL_ERROR_ENOMEM && titleUntouched == 99);
     Require(sceKernelGetModuleList2(nullptr, 0, &titleUntouched) == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelGetModuleList2(reinterpret_cast<KernelModule*>(0x10), titleHandles.size(), &titleUntouched) == SCE_KERNEL_ERROR_EFAULT);
     Require(sceKernelGetModuleList2(titleHandles.data(), titleHandles.size(), nullptr) == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelGetModuleList2(titleHandles.data(), titleHandles.size(), reinterpret_cast<std::size_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelGetModuleInfo2(kernel, reinterpret_cast<ModuleInfo*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
     for (const auto handle : handles) {
         if (std::count(titleHandles.begin(), titleHandles.end(), handle) != 0) continue;
         ModuleInfo system{};
@@ -177,7 +215,8 @@ int main(int argc, char** argv) {
         Require(sceKernelGetModuleInfoFromAddr(reinterpret_cast<std::uintptr_t>(add), flags, &invalid) == SCE_KERNEL_ERROR_EINVAL);
         Require(std::all_of(reinterpret_cast<const unsigned char*>(&invalid), reinterpret_cast<const unsigned char*>(&invalid + 1), [](unsigned char value) { return value == 0; }));
     }
-    Require(ThrowsInvalidArgument([&] { sceKernelGetModuleInfoFromAddr(reinterpret_cast<std::uintptr_t>(add), 0, nullptr); }));
+    for (const int flags : {-1, 0, 3, 4, 8})
+        Require(Faults("sceKernelGetModuleInfoFromAddr", [&] { sceKernelGetModuleInfoFromAddr(reinterpret_cast<std::uintptr_t>(add), flags, nullptr); }));
     std::vector<KernelModule> everyModule(64);
     std::vector<KernelModule> titleOnlyModules(64);
     std::size_t everyCount = 0;
@@ -215,4 +254,20 @@ int main(int argc, char** argv) {
     else Require(fresh.eh_frame_addr == 0);
     Require(dlclose_nid_postfix(reloaded) == 0);
     Require(sceKernelGetExecutableModuleHandle() == self.id);
+#if !defined(_WIN32) && !defined(__APPLE__)
+    {
+        ElfW(Phdr) phdrs[4]{};
+        phdrs[0].p_type = PT_LOAD; phdrs[0].p_offset = 0x1000; phdrs[0].p_vaddr = 0; phdrs[0].p_memsz = 0x1000;
+        phdrs[1].p_type = PT_LOAD; phdrs[1].p_offset = 0x1000; phdrs[1].p_vaddr = 0x400000;
+        phdrs[2].p_type = PT_LOAD; phdrs[2].p_offset = 0x3000; phdrs[2].p_vaddr = 0x401000;
+        phdrs[3].p_type = PT_LOAD; phdrs[3].p_offset = 0x5000; phdrs[3].p_vaddr = 0;
+        const dl_phdr_info aliasedImage{0, "", phdrs, 4};
+        Require(IsPageZeroAlias(aliasedImage, phdrs[0]));
+        Require(!IsPageZeroAlias(aliasedImage, phdrs[1]));
+        Require(!IsPageZeroAlias(aliasedImage, phdrs[2]));
+        Require(!IsPageZeroAlias(aliasedImage, phdrs[3]));
+        const dl_phdr_info plainImage{0, "", &phdrs[1], 2};
+        Require(!IsPageZeroAlias(plainImage, phdrs[1]) && !IsPageZeroAlias(plainImage, phdrs[2]));
+    }
+#endif
 }

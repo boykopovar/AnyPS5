@@ -4,6 +4,7 @@
 #include <array>
 #include <algorithm>
 #include <stdexcept>
+#include <vector>
 #include <prx/libc/include/General.hpp>
 
 #include "SceShaders.hpp"
@@ -56,6 +57,12 @@ std::uint32_t CreateInterpolantValueSplitF16(std::uint32_t psWord, const ShaderS
 std::uint32_t CreateInterpolantValueFlatDefault(std::uint32_t psWord, const ShaderSemantic* gsSemantic) {
     const std::uint32_t value = CreateInterpolantValue(psWord, gsSemantic);
     return ((psWord & 0x00700000u) == 0x00400000u) ? (value | 0x00000020u) : value;
+}
+
+std::uint32_t ApplyInterpolantDefaultValue0100(std::uint32_t value, std::uint32_t psWord) {
+    value &= ~0x00000300u;
+    value |= ((psWord >> 28u) & 0x3u) << 8u;
+    return value;
 }
 
 int CreateInterpolantMapping(const char* fn, ShaderRegister* regs, const Shader* gs, const Shader* ps, CreateInterpolantValueFn createValue, bool fillIdentityTail) {
@@ -122,6 +129,55 @@ extern "C" {
 
 int APS5_VABI sceAgcCreateInterpolantMapping_0100(ShaderRegister* regs, const Shader* gs, const Shader* ps) {
     return CreateInterpolantMapping(__func__, regs, gs, ps, CreateInterpolantValue, true);
+}
+
+int APS5_VABI sceAgcUpdateInterpolantMapping_0100(ShaderRegister* regs, const Shader* vs, const Shader* ps) {
+    if (regs == nullptr) {
+        throw std::runtime_error(std::string(__func__) + ": regs is null");
+    }
+    if (ps == nullptr) {
+        throw std::runtime_error(std::string(__func__) + ": ps is null");
+    }
+    Shader pixel{};
+    if (!GuestCopyIn_nid_no_patch(&pixel, ps, sizeof(pixel))) {
+        throw std::runtime_error(std::string(__func__) + ": ps is not readable");
+    }
+    if (pixel.num_input_semantics > InterpolantRegisterCount) {
+        throw std::runtime_error(std::string(__func__) + ": input semantic count exceeds 32");
+    }
+    if (pixel.num_input_semantics == 0) {
+        return 0;
+    }
+    if (pixel.input_semantics == nullptr) {
+        throw std::runtime_error(std::string(__func__) + ": ps->input_semantics is null but num_input_semantics != 0");
+    }
+    if (vs == nullptr) {
+        throw std::runtime_error(std::string(__func__) + ": vs is null");
+    }
+    Shader vertex{};
+    if (!GuestCopyIn_nid_no_patch(&vertex, vs, sizeof(vertex))) {
+        throw std::runtime_error(std::string(__func__) + ": vs is not readable");
+    }
+    if (vertex.num_output_semantics != 0 && vertex.output_semantics == nullptr) {
+        throw std::runtime_error(std::string(__func__) + ": vs->output_semantics is null but num_output_semantics != 0");
+    }
+    std::array<ShaderSemantic, InterpolantRegisterCount> inputs{};
+    std::vector<ShaderSemantic> outputs(vertex.output_semantics != nullptr ? vertex.num_output_semantics : 0u);
+    if (!GuestCopyIn_nid_no_patch(inputs.data(), pixel.input_semantics, pixel.num_input_semantics * sizeof(ShaderSemantic)) || !GuestCopyIn_nid_no_patch(outputs.data(), vertex.output_semantics, outputs.size() * sizeof(ShaderSemantic))) {
+        throw std::runtime_error(std::string(__func__) + ": shader semantics are not readable");
+    }
+    vertex.output_semantics = outputs.data();
+    std::array<ShaderRegister, InterpolantRegisterCount> values{};
+    for (std::uint32_t i = 0; i < pixel.num_input_semantics; ++i) {
+        const ShaderSemantic& psSemantic = inputs[i];
+        const std::uint32_t psWord = ShaderSemanticWord(psSemantic);
+        const ShaderSemantic* vsSemantic = FindOutputSemantic(&vertex, psSemantic.semantic);
+        SetInterpolantRegister(values.data(), i, ApplyInterpolantDefaultValue0100(CreateInterpolantValue(psWord, vsSemantic), psWord));
+    }
+    if (!GuestCopyOut_nid_no_patch(regs, values.data(), pixel.num_input_semantics * sizeof(ShaderRegister))) {
+        throw std::runtime_error(std::string(__func__) + ": regs is not writable");
+    }
+    return 0;
 }
 
 int APS5_VABI sceAgcCreateInterpolantMapping_10000(ShaderRegister* regs, const Shader* gs, const Shader* ps) {

@@ -1,16 +1,24 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 static void Require(bool value) { if (!value) std::abort(); }
 static bool Fails(int result, int error) { return result == -1 && *__error_nid_postfix() == error; }
+static std::vector<std::pair<std::uintptr_t, std::size_t>> hostReads;
+static void NoteHostRead(std::uintptr_t address, std::size_t bytes) { hostReads.emplace_back(address, bytes); }
+static bool Announced(const KernelIovec& vector) {
+    return std::find(hostReads.begin(), hostReads.end(), std::pair{reinterpret_cast<std::uintptr_t>(vector.base), vector.length}) != hostReads.end();
+}
 static std::string Receive(int descriptor, std::size_t length) {
     std::string data(length, 0);
     std::size_t done = 0;
@@ -61,6 +69,11 @@ int main() {
     Require(sendfile_nid_postfix(file, pair[0], 0, 3, &nullHeaders, nullptr, 0) == 0);
     Require(Receive(pair[1], 6) == content.substr(0, 3) + "END");
     Require(lseek_nid_postfix(file, 0, 1) == 0);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(NoteHostRead);
+    Require(sendfile_nid_postfix(file, pair[0], 5, 10, &parts, &sent, 0) == 0 && sent == 17);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(Receive(pair[1], 17) == "GET " + content.substr(5, 10) + "END");
+    Require(Announced(header[0]) && Announced(header[1]) && Announced(trailer[0]));
 
     sent = 77;
     Require(Fails(sendfile_nid_postfix(file, pair[0], -1, 0, nullptr, &sent, 0), 22) && sent == 77);
@@ -69,6 +82,17 @@ int main() {
     Require(Fails(sendfile_nid_postfix(file, pair[0], 0, 0, &tooMany, &sent, 0), 22) && sent == 77);
     const GuestSendfileHeaders negative{nullptr, 0, trailer, -1};
     Require(Fails(sendfile_nid_postfix(file, pair[0], 0, 0, &negative, &sent, 0), 22) && sent == 77);
+    sent = 77;
+    Require(Fails(sendfile_nid_postfix(file, pair[0], 0, 0, reinterpret_cast<const GuestSendfileHeaders*>(0x10), &sent, 0), 14) && sent == 77);
+    int unwritable[2];
+    Require(socketpair_nid_postfix(1, 1, 0, unwritable) == 0);
+    Require(sendfile_nid_postfix(file, unwritable[0], 0, 16, nullptr, reinterpret_cast<std::int64_t*>(0x10), 0) == 0);
+    Require(Receive(unwritable[1], 16) == content.substr(0, 16));
+    Require(close_nid_postfix(unwritable[0]) == 0 && close_nid_postfix(unwritable[1]) == 0);
+    const GuestSendfileHeaders badHeaderIov{reinterpret_cast<KernelIovec*>(0x10), 1, nullptr, 0};
+    Require(Fails(sendfile_nid_postfix(file, pair[0], 0, 0, &badHeaderIov, &sent, 0), 14) && sent == 77);
+    const GuestSendfileHeaders badTrailerIov{nullptr, 0, reinterpret_cast<KernelIovec*>(0x10), 1};
+    Require(Fails(sendfile_nid_postfix(file, pair[0], 0, 0, &badTrailerIov, &sent, 0), 14) && sent == 77);
     Require(Fails(sendfile_nid_postfix(pair[1], pair[0], 0, 0, nullptr, &sent, 0), 22) && sent == 0);
     sent = 77;
     Require(Fails(sendfile_nid_postfix(file, file, 0, 0, nullptr, &sent, 0), 38) && sent == 0);

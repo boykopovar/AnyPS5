@@ -40,7 +40,7 @@ int APS5_VABI sceCompositorMemoryPoolDecommit();
 int APS5_VABI sceCompositorPrivacyMaskPushArea();
 int APS5_VABI sceCompositorQuit();
 int APS5_VABI sceCompositorReleaseCommandBuffer();
-int APS5_VABI sceCompositorReleaseIndex();
+void APS5_VABI sceCompositorReleaseIndex(std::uint32_t index);
 int APS5_VABI sceCompositorReleaseLocalStall();
 int APS5_VABI sceCompositorReserveCommandBuffer();
 int APS5_VABI sceCompositorResetZoomCommand();
@@ -82,5 +82,29 @@ int APS5_VABI sceCompositorWaitPostEvent();
 int APS5_VABI sceCompsoitorGetGpuClock();
 int APS5_VABI sceCompsoitorGetProcessRenderingTime();
 int APS5_VABI sceCompsoitorGetRenderingTime();
+
+int APS5_VABI sceCompositorGetMemoryPoolAddress();
+int APS5_VABI sceCompositorGetMemoryPoolSize();
+int APS5_VABI sceCompositorGetNullCanvasHandle();
+int APS5_VABI sceCompositorGetSecondaryMemoryAddress();
+int APS5_VABI sceCompositorGetSecondaryMemorySize();
+int APS5_VABI sceCompositorGetTFRing();
+int APS5_VABI sceCompositorGetVirtualCanvasHandle();
+bool APS5_VABI sceCompositorIsVirtualCanvasHandle(std::uint32_t handle);
+int APS5_VABI sceCompositorMemoryPoolCommit();
+int APS5_VABI sceCompositorMemoryPoolCreate();
+int APS5_VABI sceCompositorPermanentMemoryCreate();
+int APS5_VABI sceCompositorSecondaryMemoryCreate();
+int APS5_VABI sceCompositorSetCanvasIdToCanvasHandle();
+int APS5_VABI sceCompositorSetFlipCommand3();
+int APS5_VABI sceCompositorSetMainPort();
+int APS5_VABI sceCompositorSetMainPortPixelFormat();
+int APS5_VABI sceCompositorSetMetaIdToCanvasHandle();
+int APS5_VABI sceCompositorSetNativeVrVideoOutMode();
+int APS5_VABI sceCompositorSetTFRing();
+int APS5_VABI sceCompositorSetVirtualCanvasRenderTargetCommand();
+int APS5_VABI sceCompositorStartSeeThroughBuffer();
+int APS5_VABI sceCompositorStopSeeThroughBuffer();
+int APS5_VABI sceCompositorWaitEndOfRenderingIfGpuWorking();
 
 }

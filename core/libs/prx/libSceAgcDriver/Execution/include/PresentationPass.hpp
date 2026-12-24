@@ -3,6 +3,7 @@
 
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
+#include "prx/libSceAgcDriver/Execution/include/AspectFit.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -29,15 +30,17 @@ public:
     void Bind(std::size_t slot, VkImage image, std::uint32_t width, std::uint32_t height, std::uint64_t pixelFormat, float whiteNits, std::uint32_t layer = 0);
     void BindTexels(std::size_t slot, VkCommandBuffer commands, std::span<const std::byte> texels, std::uint32_t width, std::uint32_t height, std::uint64_t pixelFormat, float whiteNits);
     void RecordPresent(VkCommandBuffer commands, std::size_t slot, VkImage destination, VkFormat format, VkColorSpaceKHR colorSpace, VkExtent2D extent, VkImageLayout finalLayout);
-    void RecordOverlay(VkCommandBuffer commands, std::size_t slot, VkImage destination, VkFormat format, VkColorSpaceKHR colorSpace, VkExtent2D extent, VkImageLayout initialLayout, VkImageLayout finalLayout);
-    void RecordDump(VkCommandBuffer commands, std::size_t slot, std::uint32_t stride, VkBuffer destination);
-    void RecordDumpImage(VkCommandBuffer commands, std::size_t slot, std::uint32_t stride);
+    void RecordStage(VkCommandBuffer commands, std::size_t slot, VkImage destination, VkFormat format, VkColorSpaceKHR colorSpace, VkExtent2D extent, VkImageLayout finalLayout);
+    void RecordOverlay(VkCommandBuffer commands, std::size_t slot, VkImage destination, VkFormat format, VkColorSpaceKHR colorSpace, VkExtent2D extent, VkImageLayout initialLayout, VkImageLayout finalLayout, bool capture);
+    void RecordDump(VkCommandBuffer commands, std::size_t slot, std::uint32_t stride, VkBuffer destination, VkFormat format = VK_FORMAT_B8G8R8A8_UNORM);
+    void RecordDumpImage(VkCommandBuffer commands, std::size_t slot, std::uint32_t stride, VkFormat format = VK_FORMAT_B8G8R8A8_UNORM);
     void RecordDumpReadback(VkCommandBuffer commands, std::size_t slot, VkBuffer destination);
     VkImage DumpImage(std::size_t slot) const;
     VkExtent2D DumpImageExtent(std::size_t slot) const;
     void Release(std::size_t slot) noexcept;
     static bool TenBitFormat(VkFormat format);
     static VkExtent2D DumpExtent(std::uint32_t width, std::uint32_t height, std::uint32_t stride);
+    static VkSubpassDependency ExitDependency(VkImageLayout finalLayout);
 
 private:
     struct Target {
@@ -57,6 +60,7 @@ private:
         VkImageView dumpView = VK_NULL_HANDLE;
         VkFramebuffer dumpFramebuffer = VK_NULL_HANDLE;
         VkExtent2D dumpExtent{};
+        VkFormat dumpFormat = VK_FORMAT_UNDEFINED;
         VkImage uploadImage = VK_NULL_HANDLE;
         VkDeviceMemory uploadMemory = VK_NULL_HANDLE;
         VkExtent2D uploadExtent{};
@@ -67,11 +71,12 @@ private:
     VkImageView createView(VkImage image, VkFormat format, VkImageUsageFlags usage, std::uint32_t layer = 0) const;
     VkFramebuffer createFramebuffer(VkRenderPass renderPass, VkImageView view, VkExtent2D extent) const;
     VkFramebuffer destinationFramebuffer(Slot& slot, const Target& target, VkImage destination, VkFormat format, VkExtent2D extent, VkImageLayout initialLayout, VkImageLayout finalLayout);
-    void ensureDumpTarget(Slot& slot, VkExtent2D extent);
+    void ensureDumpTarget(Slot& slot, VkExtent2D extent, VkFormat format);
     void releaseDumpTarget(Slot& slot) noexcept;
     void ensureUploadImage(Slot& slot, VkExtent2D extent);
     void releaseUploadImage(Slot& slot) noexcept;
     void draw(VkCommandBuffer commands, const Slot& slot, const Target& target, VkFramebuffer framebuffer, VkExtent2D extent, VkRect2D scissor, const std::int32_t (&parameters)[9]) const;
+    void recordInto(VkCommandBuffer commands, std::size_t slot, VkImage destination, VkFormat format, VkColorSpaceKHR colorSpace, VkExtent2D extent, VkImageLayout finalLayout, const AspectFitRect& rect);
     void release() noexcept;
 
     Graphics::Context context;

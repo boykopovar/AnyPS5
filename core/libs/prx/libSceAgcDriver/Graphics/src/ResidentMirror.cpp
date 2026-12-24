@@ -1,10 +1,13 @@
+#include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #ifndef _WIN32
+#include "prx/libc/include/specifics/linux/HostMapping.hpp"
 #include <fcntl.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -12,28 +15,54 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 
 namespace AgcDriver::Graphics {
 
 namespace {
 
 constexpr std::uint64_t BlockSize = ResidentBuffer::BlockBytes;
+constexpr VkDeviceSize StagingChunkBytes = VkDeviceSize{32} << 20u;
+constexpr VkDeviceSize StagingWaveBytes = VkDeviceSize{256} << 20u;
+
+std::atomic<std::uint64_t> stagingWaveForTests{0};
+std::atomic<std::uint64_t> stagingLive{0};
+std::atomic<std::uint64_t> stagingPeak{0};
+
+struct StagingChunk {
+    std::shared_ptr<Buffer> buffer;
+    StagingChunk(const Context& context, std::size_t bytes) : buffer(std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
+        const auto live = stagingLive.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+        auto peak = stagingPeak.load(std::memory_order_relaxed);
+        while (live > peak && !stagingPeak.compare_exchange_weak(peak, live, std::memory_order_relaxed)) {}
+    }
+    ~StagingChunk() { stagingLive.fetch_sub(buffer->Bytes().size(), std::memory_order_relaxed); }
+    StagingChunk(const StagingChunk&) = delete;
+    StagingChunk& operator=(const StagingChunk&) = delete;
+};
 constexpr std::uint64_t SlabBytes = std::uint64_t{16} << 20u;
 constexpr std::uint32_t SlabBlocks = static_cast<std::uint32_t>(SlabBytes / BlockSize);
 constexpr std::uint64_t ZeroBytes = SlabBytes;
+
+std::atomic<bool> deviceHeapFullForTests{false};
+std::atomic<std::uint64_t> slabReserveForTests{0};
+thread_local bool slabRefusalWaived = false;
 constexpr VkAccessFlags TransferredAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
 
 [[noreturn]] void fail(const char* step, VkResult result) {
+    if (result == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
     char text[160];
     std::snprintf(text, sizeof(text), "%s failed (%d)", step, static_cast<int>(result));
     throw std::runtime_error(text);
@@ -68,6 +97,23 @@ void recordTransfer(const Context& context, Work&& work) {
     batch.SubmitAndWait();
 }
 
+struct SlabCounters {
+    std::atomic<std::uint64_t> slabs{0};
+    std::atomic<std::uint64_t> freeBlocks{0};
+    std::atomic<std::uint64_t> buffers{0};
+    std::atomic<std::uint64_t> boundBlocks{0};
+};
+
+SlabCounters& Slabs() {
+    static SlabCounters counters;
+    return counters;
+}
+
+void reportSlabs(const char* what) {
+    auto& counters = Slabs();
+    std::fprintf(stderr, "[heap-mirror] %s: slabs %llu (%llu MiB), free slots %llu MiB, live mirrors %llu bound %llu MiB, budget %llu MiB\n", what, static_cast<unsigned long long>(counters.slabs.load()), static_cast<unsigned long long>(counters.slabs.load() * SlabBytes >> 20u), static_cast<unsigned long long>(counters.freeBlocks.load() * BlockSize >> 20u), static_cast<unsigned long long>(counters.buffers.load()), static_cast<unsigned long long>(counters.boundBlocks.load() * BlockSize >> 20u), static_cast<unsigned long long>(HeapMirrorSlabBudget() >> 20u));
+}
+
 }
 
 class ResidentMemory {
@@ -78,14 +124,18 @@ public:
         std::vector<std::uint32_t> free;
     };
 
-    ResidentMemory(const Context& context, std::uint32_t type) : context(context), type(type) {
+    ResidentMemory(const Context& context, std::uint32_t type, std::uint32_t mask) : context(context), type(type), mask(mask) {
         zero = allocate(ZeroBytes, "vkAllocateMemory of the heap mirrors' zero block");
     }
 
     ~ResidentMemory() {
         const auto freeMemory = context.Function<PFN_vkFreeMemory>("vkFreeMemory");
-        for (auto& slab : slabs) freeMemory(context.device, slab->memory, nullptr);
-        freeMemory(context.device, zero, nullptr);
+        for (auto& slab : slabs) {
+            MemoryAccounting::Free(freeMemory, context.device, slab->memory);
+            Slabs().slabs.fetch_sub(1, std::memory_order_relaxed);
+            Slabs().freeBlocks.fetch_sub(slab->free.size(), std::memory_order_relaxed);
+        }
+        MemoryAccounting::Free(freeMemory, context.device, zero);
     }
 
     ResidentMemory(const ResidentMemory&) = delete;
@@ -113,43 +163,83 @@ public:
 
     std::tuple<Slab*, std::uint32_t> Take() {
         std::lock_guard lock(mutex);
+        Slab* fullest = nullptr;
         for (auto& slab : slabs) {
             if (slab->free.empty()) continue;
-            const auto index = slab->free.back();
-            slab->free.pop_back();
-            return {slab.get(), index};
+            if (fullest == nullptr || slab->free.size() < fullest->free.size()) fullest = slab.get();
         }
+        if (fullest != nullptr) {
+            const auto index = fullest->free.back();
+            fullest->free.pop_back();
+            Slabs().freeBlocks.fetch_sub(1, std::memory_order_relaxed);
+            return {fullest, index};
+        }
+        refuseSlab();
         auto slab = std::make_unique<Slab>();
-        slab->memory = allocate(SlabBytes, "vkAllocateMemory of a heap mirror slab");
+        try {
+            slab->memory = allocate(SlabBytes, "vkAllocateMemory of a heap mirror slab");
+        } catch (const std::runtime_error& error) {
+            throw HeapMirrorSlabRefused(error.what());
+        }
         slab->host = std::unique_ptr<std::byte[]>(new std::byte[SlabBytes]);
         for (std::uint32_t index = SlabBlocks; index-- > 1;) slab->free.push_back(index);
         slabs.push_back(std::move(slab));
+        const auto count = Slabs().slabs.fetch_add(1, std::memory_order_relaxed) + 1;
+        Slabs().freeBlocks.fetch_add(SlabBlocks - 1, std::memory_order_relaxed);
+        if (count % 32 == 0) reportSlabs("grew");
         return {slabs.back().get(), 0u};
     }
 
     void Put(Slab* slab, std::uint32_t index) noexcept {
         std::lock_guard lock(mutex);
         slab->free.push_back(index);
+        Slabs().freeBlocks.fetch_add(1, std::memory_order_relaxed);
         if (slab->free.size() != SlabBlocks) return;
         const auto found = std::find_if(slabs.begin(), slabs.end(), [&](const auto& held) { return held.get() == slab; });
-        context.Function<PFN_vkFreeMemory>("vkFreeMemory")(context.device, slab->memory, nullptr);
+        MemoryAccounting::Free(context, slab->memory);
         slabs.erase(found);
+        const auto count = Slabs().slabs.fetch_sub(1, std::memory_order_relaxed) - 1;
+        Slabs().freeBlocks.fetch_sub(SlabBlocks, std::memory_order_relaxed);
+        if (count % 32 == 0) reportSlabs("shrank");
     }
 
 private:
+    void refuseSlab() {
+        constexpr std::uint64_t Reserve = std::uint64_t{256} << 20u;
+        if (slabRefusalWaived) return;
+        const auto live = Slabs().slabs.load(std::memory_order_relaxed) * SlabBytes;
+        const auto testReserve = slabReserveForTests.load(std::memory_order_relaxed);
+        if (live <= (testReserve != 0 ? testReserve : Reserve)) return;
+        const auto held = live + SlabBytes;
+        const char* reason = nullptr;
+        const auto limit = std::max((HeapMirrorSlabBudget() + SlabBytes - 1) / SlabBytes, std::uint64_t{1}) * SlabBytes;
+        if (held > limit) reason = "the heap mirrors' slabs would pass APS5_HEAP_MIRROR_MIB";
+        thread_local std::chrono::steady_clock::time_point lastHeadroomRefusal{};
+        const auto now = std::chrono::steady_clock::now();
+        const auto heap = deviceHeapFullForTests.load(std::memory_order_relaxed) ? Context::HeapReport{SlabBytes, SlabBytes} : context.ReportedHeap(context.memory.memoryTypes[type].heapIndex);
+        if (reason == nullptr && !heap.Fits(SlabBytes + Reserve) && now - lastHeadroomRefusal > std::chrono::seconds(2)) {
+            reason = "its device heap would keep less than 256 MiB of its reported budget";
+            lastHeadroomRefusal = now;
+        }
+        if (reason == nullptr) return;
+        reportSlabs("refused");
+        throw HeapMirrorSlabRefused(std::string("vkAllocateMemory of a heap mirror slab refused: ") + reason);
+    }
+
     VkDeviceMemory allocate(std::uint64_t bytes, const char* operation) {
         const VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
         VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, context.bufferDeviceAddress ? &flags : nullptr};
         info.allocationSize = bytes;
         info.memoryTypeIndex = type;
-        if (context.bufferPool != nullptr) return context.bufferPool->AllocateMemory(info, operation);
+        if (context.bufferPool != nullptr) return context.bufferPool->AllocateMemory(info, operation, context.RefusedDeviceMemoryFallback(mask, type));
         VkDeviceMemory memory = VK_NULL_HANDLE;
-        if (const auto result = context.Function<PFN_vkAllocateMemory>("vkAllocateMemory")(context.device, &info, nullptr, &memory); result != VK_SUCCESS) fail(operation, result);
+        if (const auto result = MemoryAccounting::Allocate(context, info, "heap mirror", &memory); result != VK_SUCCESS) fail(operation, result);
         return memory;
     }
 
     Context context;
     std::uint32_t type;
+    std::uint32_t mask;
     VkDeviceMemory zero = VK_NULL_HANDLE;
     std::atomic<bool> zeroed{false};
     std::mutex mutex;
@@ -172,12 +262,12 @@ ResidentDevices& Devices() {
     return devices;
 }
 
-std::shared_ptr<ResidentMemory> residentMemory(const Context& context, std::uint32_t type) {
+std::shared_ptr<ResidentMemory> residentMemory(const Context& context, std::uint32_t type, std::uint32_t mask) {
     auto& devices = Devices();
     std::lock_guard lock(devices.mutex);
     auto& slot = devices.memories[{context.device, type}];
     if (auto held = slot.lock()) return held;
-    auto made = std::make_shared<ResidentMemory>(context, type);
+    auto made = std::make_shared<ResidentMemory>(context, type, mask);
     slot = made;
     return made;
 }
@@ -215,22 +305,10 @@ struct Mapping {
 };
 
 std::vector<Mapping> mappings(std::uint64_t begin, std::uint64_t end) {
-    std::ifstream maps("/proc/self/maps");
-    Require(static_cast<bool>(maps), "cannot read /proc/self/maps for a heap mirror's pages");
     std::vector<Mapping> found;
-    std::string line;
-    while (std::getline(maps, line)) {
-        std::istringstream fields(line);
-        std::string span, permissions, offset, device;
-        unsigned long long inode = 0;
-        fields >> span >> permissions >> offset >> device >> inode;
-        const auto dash = span.find('-');
-        Require(dash != std::string::npos && permissions.size() == 4, "unexpected /proc/self/maps line: " + line);
-        const auto first = std::stoull(span.substr(0, dash), nullptr, 16);
-        const auto last = std::stoull(span.substr(dash + 1), nullptr, 16);
-        if (last <= begin || first >= end) continue;
-        found.push_back({std::max<std::uint64_t>(first, begin), std::min<std::uint64_t>(last, end), permissions[0] == 'r', inode == 0 && permissions[3] == 'p'});
-    }
+    HostMapping::Walk(begin, end, "heap mirror pages", [&](const HostMapping::Mapping& mapping) {
+        found.push_back({std::max(mapping.start, begin), std::min(mapping.end, end), mapping.readable, mapping.inode == 0 && !mapping.shared});
+    });
     return found;
 }
 
@@ -286,7 +364,14 @@ void populatedPages(std::vector<Candidate>& maybe, const Mapping& mapping) {
 std::vector<Candidate> possiblyNonzero(std::uint64_t begin, std::uint64_t end) {
     std::vector<Candidate> maybe;
 #ifdef _WIN32
-    maybe.push_back({begin, end, true});
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> zero;
+    GuestArena::GuestArenaKnownZero_nid_no_patch(static_cast<std::uintptr_t>(begin), static_cast<std::size_t>(end - begin), [](void* context, std::uintptr_t first, std::uintptr_t last) { static_cast<std::vector<std::pair<std::uintptr_t, std::uintptr_t>>*>(context)->emplace_back(first, last); }, &zero);
+    auto cursor = begin;
+    for (const auto& [first, last] : zero) {
+        if (first > cursor) maybe.push_back({cursor, first, true});
+        cursor = std::max<std::uint64_t>(cursor, last);
+    }
+    if (cursor < end) maybe.push_back({cursor, end, true});
 #else
     for (const auto& mapping : mappings(begin, end)) {
         int file = -1;
@@ -312,24 +397,54 @@ std::vector<Candidate> possiblyNonzero(std::uint64_t begin, std::uint64_t end) {
 }
 
 bool GuestBytesZero(std::uint64_t begin, std::uint64_t end) {
+#ifdef _WIN32
+    for (const auto& candidate : possiblyNonzero(begin, end)) {
+        if (!allZero(candidate.begin, candidate.end)) return false;
+    }
+    return true;
+#else
     return allZero(begin, end);
+#endif
 }
 
 GuestRuns GuestNonzeroBlocks(const GuestRuns& candidates) {
+    struct Scanned {
+        std::uint64_t generation = 0;
+        bool nonzero = false;
+    };
+    static std::mutex scannedMutex;
+    static auto& scanned = *new std::unordered_map<std::uint64_t, Scanned>();
+    constexpr std::size_t ScannedLimit = std::size_t{1} << 22u;
     GuestRuns runs;
     for (const auto& [first, last] : candidates) {
         if (first >= last) continue;
+        const auto generation = GuestMemory::WriteWatched() ? GuestMemory::CollectWrites(first, static_cast<std::size_t>(last - first)) : 0u;
         const auto maybe = possiblyNonzero(first, last);
         std::size_t at = 0;
         for (auto block = first / BlockSize * BlockSize; block < last; block += BlockSize) {
             const auto from = std::max(first, block);
             const auto to = std::min(last, block + BlockSize);
             while (at < maybe.size() && maybe[at].end <= from) ++at;
+            const bool whole = generation != 0 && from == block && to == block + BlockSize;
+            std::optional<Scanned> known;
+            if (whole) {
+                std::lock_guard lock(scannedMutex);
+                if (const auto found = scanned.find(block); found != scanned.end()) known = found->second;
+            }
             bool nonzero = false;
-            for (auto next = at; !nonzero && next < maybe.size() && maybe[next].begin < to; ++next) {
-                const auto low = std::max(from, maybe[next].begin);
-                const auto high = std::min(to, maybe[next].end);
-                if (low < high) nonzero = !maybe[next].readable || !allZero(low, high);
+            if (known.has_value() && GuestMemory::UnchangedSince(block, static_cast<std::size_t>(BlockSize), known->generation)) {
+                nonzero = known->nonzero;
+            } else {
+                for (auto next = at; !nonzero && next < maybe.size() && maybe[next].begin < to; ++next) {
+                    const auto low = std::max(from, maybe[next].begin);
+                    const auto high = std::min(to, maybe[next].end);
+                    if (low < high) nonzero = !maybe[next].readable || !allZero(low, high);
+                }
+                if (whole) {
+                    std::lock_guard lock(scannedMutex);
+                    if (scanned.size() >= ScannedLimit) scanned.clear();
+                    scanned[block] = {generation, nonzero};
+                }
             }
             if (!nonzero) continue;
             if (!runs.empty() && runs.back().second == from) runs.back().second = to;
@@ -337,6 +452,38 @@ GuestRuns GuestNonzeroBlocks(const GuestRuns& candidates) {
         }
     }
     return runs;
+}
+
+void SetDeviceHeapFullForTests(bool full) {
+    deviceHeapFullForTests.store(full, std::memory_order_relaxed);
+}
+
+void SetHeapMirrorSlabReserveForTests(std::uint64_t bytes) {
+    slabReserveForTests.store(bytes, std::memory_order_relaxed);
+}
+
+WaiveHeapMirrorSlabRefusal::WaiveHeapMirrorSlabRefusal(bool waive) : previous(slabRefusalWaived) {
+    slabRefusalWaived = previous || waive;
+}
+
+WaiveHeapMirrorSlabRefusal::~WaiveHeapMirrorSlabRefusal() {
+    slabRefusalWaived = previous;
+}
+
+void SetHeapMirrorStagingWaveForTests(std::uint64_t bytes) {
+    stagingWaveForTests.store(bytes, std::memory_order_relaxed);
+    stagingPeak.store(stagingLive.load(std::memory_order_relaxed), std::memory_order_relaxed);
+}
+
+std::uint64_t HeapMirrorStagingPeak() {
+    return stagingPeak.load(std::memory_order_relaxed);
+}
+
+void HoldHeapMirrorStagingForTests(std::uint64_t bytes) {
+    static std::uint64_t held = 0;
+    stagingLive.fetch_add(bytes - held, std::memory_order_relaxed);
+    held = bytes;
+    stagingPeak.store(stagingLive.load(std::memory_order_relaxed), std::memory_order_relaxed);
 }
 
 void SetResidentAddressSpaceLimit(std::uint64_t bytes) {
@@ -384,8 +531,9 @@ ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::
             throw std::runtime_error(text);
         }
         type = context.DeviceMemoryType(requirements.memoryTypeBits, SlabBytes, "a resident heap mirror slab");
-        memory = residentMemory(context, type);
+        memory = residentMemory(context, type, requirements.memoryTypeBits);
         slots.resize(static_cast<std::size_t>(size / BlockSize));
+        uploads.assign(slots.size(), 0);
         std::vector<bool> wanted(slots.size(), false);
         for (const auto& [first, last] : backed) {
             if (first >= last) continue;
@@ -403,7 +551,7 @@ ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::
                 continue;
             }
             auto last = index;
-            while (last < slots.size() && !wanted[last] && (last - index + 1) * BlockSize <= ZeroBytes) ++last;
+            while (last < slots.size() && !wanted[last] && last - index < ResidentBuffer::ZeroRunBlocks) ++last;
             binds.push_back({index * BlockSize, (last - index) * BlockSize, memory->Zero(), 0, 0});
             index = last;
         }
@@ -411,6 +559,8 @@ ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::
         const VkBufferDeviceAddressInfo addressInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buffer};
         address = context.Function<PFN_vkGetBufferDeviceAddressKHR>("vkGetBufferDeviceAddressKHR")(context.device, &addressInfo);
         if (address == 0) fail("vkGetBufferDeviceAddressKHR of a resident heap mirror", VK_ERROR_UNKNOWN);
+        Slabs().buffers.fetch_add(1, std::memory_order_relaxed);
+        Slabs().boundBlocks.fetch_add(bound, std::memory_order_relaxed);
     } catch (...) {
         release();
         throw;
@@ -424,6 +574,11 @@ ResidentBuffer::~ResidentBuffer() {
 void ResidentBuffer::release() noexcept {
     if (buffer != VK_NULL_HANDLE) context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, buffer, nullptr);
     buffer = VK_NULL_HANDLE;
+    if (address != 0) {
+        Slabs().buffers.fetch_sub(1, std::memory_order_relaxed);
+        Slabs().boundBlocks.fetch_sub(bound, std::memory_order_relaxed);
+        address = 0;
+    }
     for (auto& slot : slots) {
         if (slot.host != nullptr) memory->Put(static_cast<ResidentMemory::Slab*>(slot.slab), slot.index);
         slot = {};
@@ -459,20 +614,20 @@ std::uint64_t ResidentBuffer::UnboundBytes(const GuestRuns& runs) const {
 void ResidentBuffer::Bind(const GuestRuns& runs) {
     std::vector<VkSparseMemoryBind> binds;
     std::vector<std::size_t> made;
-    for (const auto& [first, last] : runs) {
-        if (first >= last) continue;
-        for (auto index = blockIndex(first); index <= blockIndex(last - 1); ++index) {
-            if (slots[index].host != nullptr) continue;
-            auto [slab, at] = memory->Take();
-            slots[index] = {slab, at, slab->host.get() + at * BlockSize};
-            std::memset(slots[index].host, 0, static_cast<std::size_t>(BlockSize));
-            binds.push_back({index * BlockSize, BlockSize, slab->memory, at * BlockSize, 0});
-            made.push_back(index);
-        }
-    }
-    if (binds.empty()) return;
-    if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->Sync();
     try {
+        for (const auto& [first, last] : runs) {
+            if (first >= last) continue;
+            for (auto index = blockIndex(first); index <= blockIndex(last - 1); ++index) {
+                if (slots[index].host != nullptr) continue;
+                auto [slab, at] = memory->Take();
+                slots[index] = {slab, at, slab->host.get() + at * BlockSize};
+                std::memset(slots[index].host, 0, static_cast<std::size_t>(BlockSize));
+                binds.push_back({index * BlockSize, BlockSize, slab->memory, at * BlockSize, 0});
+                made.push_back(index);
+            }
+        }
+        if (binds.empty()) return;
+        if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->Sync();
         submit(binds);
     } catch (...) {
         for (const auto index : made) {
@@ -482,6 +637,7 @@ void ResidentBuffer::Bind(const GuestRuns& runs) {
         throw;
     }
     bound += made.size();
+    if (address != 0) Slabs().boundBlocks.fetch_add(made.size(), std::memory_order_relaxed);
     for (const auto index : made) MarkChanged(origin + index * BlockSize, origin + (index + 1) * BlockSize);
 }
 
@@ -512,6 +668,13 @@ void ResidentBuffer::Read(std::uint64_t guest, std::span<std::byte> out) const {
     }
 }
 
+std::uint64_t ResidentBuffer::UploadSerial(std::uint64_t begin, std::uint64_t end) const {
+    std::uint64_t serial = 0;
+    if (begin >= end) return serial;
+    for (auto index = blockIndex(begin); index <= blockIndex(end - 1); ++index) serial = std::max(serial, uploads[index]);
+    return serial;
+}
+
 void ResidentBuffer::Store(std::uint64_t guest, std::span<const std::byte> bytes) {
     std::size_t done = 0;
     while (done < bytes.size()) {
@@ -528,6 +691,7 @@ std::shared_ptr<Buffer> ResidentBuffer::RecordReadback(VkCommandBuffer commands,
     Require(guest >= origin && bytes <= size && guest - origin <= size - bytes, "heap mirror readback outside its buffer");
     auto staging = std::make_shared<Buffer>(context, static_cast<std::size_t>(bytes), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     CopyBuffer(context, commands, buffer, guest - origin, staging->Handle(), 0, bytes);
+    AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::ResidentMirrorReadback, bytes);
     return staging;
 }
 
@@ -563,6 +727,7 @@ void ResidentBuffer::flush() {
             for (auto at = std::max(first, cursor); at < last;) {
                 const auto next = std::min(last, (at / BlockSize + 1) * BlockSize);
                 if (slots[blockIndex(at)].host != nullptr) {
+                    uploads[blockIndex(at)] = ++uploadCounter;
                     if (!regions.empty() && regions.back().dstOffset + regions.back().size == at - origin) regions.back().size += next - at;
                     else regions.push_back({total, at - origin, next - at});
                     total += next - at;
@@ -572,20 +737,51 @@ void ResidentBuffer::flush() {
             cursor = std::max(cursor, last);
         }
         if (regions.empty()) return;
-        auto staging = std::make_shared<Buffer>(context, static_cast<std::size_t>(total), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        struct Chunk {
+            std::shared_ptr<StagingChunk> staging;
+            std::vector<VkBufferCopy> copies;
+        };
+        const auto forced = stagingWaveForTests.load(std::memory_order_relaxed);
+        const VkDeviceSize wave = forced != 0 ? forced : StagingWaveBytes;
+        std::vector<Chunk> chunks;
+        VkDeviceSize filled = StagingChunkBytes;
+        const auto record = [&] {
+            if (chunks.empty()) return;
+            recordTransfer(context, [&](VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept) {
+                for (const auto& chunk : chunks) {
+                    context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, chunk.staging->buffer->Handle(), buffer, static_cast<std::uint32_t>(chunk.copies.size()), chunk.copies.data());
+                    kept.push_back(chunk.staging);
+                }
+                kept.push_back(shared_from_this());
+            });
+            chunks.clear();
+        };
         for (const auto& region : regions) {
             for (VkDeviceSize done = 0; done < region.size;) {
+                if (filled == StagingChunkBytes) {
+                    if (stagingLive.load(std::memory_order_relaxed) >= wave) {
+                        record();
+                        if (auto* recorder = Recorder::Active(); recorder != nullptr && !Recorder::InCompletion()) {
+                            recorder->Sync();
+                            Recorder::ReleaseFinishedKeeps();
+                        }
+                    }
+                    const auto remaining = total - (region.srcOffset + done);
+                    chunks.push_back({std::make_shared<StagingChunk>(context, static_cast<std::size_t>(std::min(StagingChunkBytes, remaining))), {}});
+                    filled = 0;
+                }
+                auto& chunk = chunks.back();
                 const auto at = origin + region.dstOffset + done;
-                const auto length = std::min<VkDeviceSize>(region.size - done, BlockSize - (at - origin) % BlockSize);
-                std::memcpy(staging->Bytes().data() + region.srcOffset + done, Block(at), static_cast<std::size_t>(length));
+                const auto length = std::min({region.size - done, BlockSize - (at - origin) % BlockSize, StagingChunkBytes - filled});
+                std::memcpy(chunk.staging->buffer->Bytes().data() + filled, Block(at), static_cast<std::size_t>(length));
+                if (!chunk.copies.empty() && chunk.copies.back().srcOffset + chunk.copies.back().size == filled && chunk.copies.back().dstOffset + chunk.copies.back().size == region.dstOffset + done) chunk.copies.back().size += length;
+                else chunk.copies.push_back({filled, region.dstOffset + done, length});
+                filled += length;
                 done += length;
             }
         }
-        recordTransfer(context, [&](VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept) {
-            context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, staging->Handle(), buffer, static_cast<std::uint32_t>(regions.size()), regions.data());
-            kept.push_back(staging);
-            kept.push_back(shared_from_this());
-        });
+        record();
+        AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::ResidentMirror, total);
     } catch (...) {
         {
             std::lock_guard lock(changedMutex);

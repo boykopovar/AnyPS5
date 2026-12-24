@@ -1,12 +1,17 @@
 #include "prx/libSceGameUpdate/include/Api.hpp"
+#include <cerrno>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstddef>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libSceRegMgr/include/Api.hpp"
 
 static constexpr int SCE_GAME_UPDATE_ERROR_NOT_INITIALIZED = static_cast<int>(0x80412801);
 static constexpr int SCE_GAME_UPDATE_ERROR_ALREADY_INITIALIZED = static_cast<int>(0x80412802);
@@ -17,6 +22,8 @@ static constexpr int SCE_GAME_UPDATE_ERROR_TOO_MANY_REQUESTS = static_cast<int>(
 static constexpr int SCE_GAME_UPDATE_ERROR_ABORTED = static_cast<int>(0x80412807);
 static constexpr int FIRST_REQUEST_ID = 0x20000000;
 static constexpr int LAST_REQUEST_ID = 0x2FFFFFFF;
+static constexpr std::int64_t CHECK_TITLE_DEBUG_KEY = 0x0c44671a5fb18a34;
+static constexpr char CHECK_TITLE_UPDATE_VERSION[] = "99.999.999";
 
 static_assert(sizeof(GameUpdateCheckParam) == 0x30);
 static_assert(sizeof(GameUpdateCheckResult) == 0x30);
@@ -89,28 +96,45 @@ int APS5_VABI sceGameUpdateAbortRequest(int requestId) {
 }
 
 int APS5_VABI sceGameUpdateCheck(int requestId, const GameUpdateCheckParam* param, GameUpdateCheckResult* result) {
+    const int savedErrno = errno;
     if (requestId <= 0) {
         return SCE_GAME_UPDATE_ERROR_REQUEST_NOT_FOUND;
     }
     if (param == nullptr || result == nullptr) {
         return SCE_GAME_UPDATE_ERROR_INVALID_ARGUMENT;
     }
-    if (param->size != sizeof(GameUpdateCheckParam) || result->size != sizeof(GameUpdateCheckResult)) {
+    GameUpdateCheckParam localParam{};
+    GameUpdateCheckResult localResult{};
+    if (!GuestCopyIn_nid_no_patch(&localParam, param, sizeof(localParam)) ||
+        !GuestCopyIn_nid_no_patch(&localResult, result, sizeof(localResult))) {
+        errno = savedErrno;
+        return SCE_GAME_UPDATE_ERROR_INVALID_ARGUMENT;
+    }
+    if (localParam.size != sizeof(GameUpdateCheckParam) || localResult.size != sizeof(GameUpdateCheckResult)) {
+        errno = savedErrno;
         return SCE_GAME_UPDATE_ERROR_INVALID_SIZE;
     }
-    if (param->option != 0 || hasNonZeroReserved(param)) {
+    if (localParam.option != 0 || hasNonZeroReserved(&localParam)) {
+        errno = savedErrno;
         return SCE_GAME_UPDATE_ERROR_INVALID_ARGUMENT;
     }
     std::lock_guard lock(stateMutex);
     Request* request = nullptr;
     if (int error = checkRequestId(requestId, &request); error != 0) {
+        errno = savedErrno;
         return error;
     }
     if (request->aborted) {
+        errno = savedErrno;
         return SCE_GAME_UPDATE_ERROR_ABORTED;
     }
-    result->found = false;
-    result->addcont_found = false;
+    localResult.found = false;
+    localResult.addcont_found = false;
+    const GuestArena::HostWrite guard(result, sizeof(localResult));
+    const bool copied = guard.Open() && GuestWritable_nid_no_patch(result, sizeof(localResult)) &&
+        GuestCopyOut_nid_no_patch(result, &localResult, sizeof(localResult));
+    errno = savedErrno;
+    if (!copied) return SCE_GAME_UPDATE_ERROR_INVALID_ARGUMENT;
     return 0;
 }
 
@@ -154,7 +178,16 @@ int APS5_VABI sceGameUpdateGetAddcontLatestVersion(uint32_t serviceLabel, const 
             return SCE_GAME_UPDATE_ERROR_NOT_INITIALIZED;
         }
     }
-    throw std::runtime_error("sceGameUpdateGetAddcontLatestVersion: entitlement version lookup is not implemented");
+    NpUnifiedEntitlementLabel localLabel{};
+    const int savedErrno = errno;
+    if (!GuestCopyIn_nid_no_patch(&localLabel, entitlementLabel, sizeof(localLabel))) {
+        errno = savedErrno;
+        return SCE_GAME_UPDATE_ERROR_INVALID_ARGUMENT;
+    }
+    constexpr bool found = false;
+    const bool copied = GuestCopyOut_nid_no_patch(&info->found, &found, sizeof(found));
+    errno = savedErrno;
+    return copied ? 0 : SCE_GAME_UPDATE_ERROR_INVALID_ARGUMENT;
 }
 
 int APS5_VABI sceGameUpdateInitialize(void) {
@@ -173,6 +206,70 @@ int APS5_VABI sceGameUpdateTerminate(void) {
     }
     initialized = false;
     requests = {};
+    return 0;
+}
+
+int APS5_VABI sceGameUpdateCheckTitle(int requestId, int title, GameUpdateCheckResult* result) {
+    const int savedErrno = errno;
+    if (requestId <= 0) {
+        return SCE_GAME_UPDATE_ERROR_REQUEST_NOT_FOUND;
+    }
+    if (title == -1 || result == nullptr) {
+        return SCE_GAME_UPDATE_ERROR_INVALID_ARGUMENT;
+    }
+    decltype(GameUpdateCheckResult::size) size{};
+    if (!GuestCopyIn_nid_no_patch(&size, result, sizeof(size))) {
+        errno = savedErrno;
+        return SCE_GAME_UPDATE_ERROR_INVALID_ARGUMENT;
+    }
+    if (size != sizeof(GameUpdateCheckResult)) {
+        errno = savedErrno;
+        return SCE_GAME_UPDATE_ERROR_INVALID_SIZE;
+    }
+    {
+        std::lock_guard lock(stateMutex);
+        Request* request = nullptr;
+        if (int error = checkRequestId(requestId, &request); error != 0) {
+            errno = savedErrno;
+            return error;
+        }
+    }
+    bool found = false;
+    bool addcontFound = false;
+    std::int32_t debugValue = 0;
+    if (sceRegMgrNonSysGetInt(CHECK_TITLE_DEBUG_KEY, 0, &debugValue) >= 0 &&
+        (static_cast<std::uint32_t>(debugValue) & 1u) != 0) {
+        found = (static_cast<std::uint32_t>(debugValue) & 2u) != 0;
+        addcontFound = (static_cast<std::uint32_t>(debugValue) & 4u) != 0;
+    }
+    {
+        std::lock_guard lock(stateMutex);
+        Request* request = findRequest(requestId);
+        if (request == nullptr) {
+            errno = savedErrno;
+            return SCE_GAME_UPDATE_ERROR_REQUEST_NOT_FOUND;
+        }
+        if (request->aborted) {
+            errno = savedErrno;
+            return SCE_GAME_UPDATE_ERROR_ABORTED;
+        }
+    }
+    GameUpdateCheckResult localResult{};
+    if (!GuestCopyIn_nid_no_patch(&localResult, result, sizeof(localResult))) {
+        errno = savedErrno;
+        return SCE_GAME_UPDATE_ERROR_INVALID_ARGUMENT;
+    }
+    localResult.found = found;
+    localResult.addcont_found = addcontFound;
+    if (found) {
+        static_assert(sizeof(CHECK_TITLE_UPDATE_VERSION) == sizeof(localResult.content_version));
+        std::memcpy(localResult.content_version, CHECK_TITLE_UPDATE_VERSION, sizeof(CHECK_TITLE_UPDATE_VERSION));
+    }
+    const GuestArena::HostWrite guard(result, sizeof(localResult));
+    const bool copied = guard.Open() && GuestWritable_nid_no_patch(result, sizeof(localResult)) &&
+        GuestCopyOut_nid_no_patch(result, &localResult, sizeof(localResult));
+    errno = savedErrno;
+    if (!copied) return SCE_GAME_UPDATE_ERROR_INVALID_ARGUMENT;
     return 0;
 }
 

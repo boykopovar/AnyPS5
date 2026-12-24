@@ -1,7 +1,10 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
@@ -24,7 +27,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <cstring>
+#include <exception>
 #include <iostream>
 #include <span>
 #include <string>
@@ -125,11 +130,64 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> ReadStart(AgcDriver::Vulkan
 
 }
 
+constexpr std::uint32_t Threads = 32;
+constexpr std::uint32_t Format16Unorm = 7;
+constexpr std::uint32_t Format32Float = 22;
+constexpr std::uint32_t TileDepth64KB = 0x18;
+constexpr std::uint32_t Type2D = 9;
+constexpr std::uint32_t Type2DArray = 13;
+constexpr std::uint32_t RowPasses = 15;
+
+alignas(256) constexpr std::array<std::uint32_t, 9> StoreRowCode{
+    0x7e280d00, 0x102828ff, 0x3cf80000, 0x7e3c0300, 0x7e3e0280, 0xf0201108, 0x0001141e, 0xbf810000, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 10> StoreRowLayerCode{
+    0x7e280d00, 0x102828ff, 0x3cf80000, 0x7e3c0300, 0x7e3e0280, 0x7e400280, 0xf0201128, 0x0001141e, 0xbf810000, 0xbf810000,
+};
+
+std::array<std::uint32_t, 8> StorageView(std::uint64_t address, std::uint32_t format, std::uint32_t layers, std::uint32_t baseLevel = 0, std::uint32_t lastLevel = 0) {
+    return {
+        static_cast<std::uint32_t>(address >> 8u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((PlaneWidth - 1u) & 3u) << 30u),
+        ((PlaneWidth - 1u) >> 2u) | ((PlaneHeight - 1u) << 14u),
+        0xfacu | (baseLevel << 12u) | (lastLevel << 16u) | (TileDepth64KB << 20u) | ((layers > 1u ? Type2DArray : Type2D) << 28u),
+        layers - 1u, lastLevel << 4u, 0u, 0u,
+    };
+}
+
+void Store(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, 8>& view, std::span<const std::uint32_t> code) {
+    std::vector<std::uint32_t> userData(16, 0u);
+    std::copy(view.begin(), view.end(), userData.begin() + 4);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderRecompiler::ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+        {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    const auto program = ShaderRecompiler::Recompile(request);
+    device.Dispatch(program, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    device.WaitIdle();
+}
+
+void StoreRow(AgcDriver::VulkanDevice& device, std::uint8_t* plane, VkFormat format, std::uint32_t layers, std::uint32_t level = 0) {
+    const std::span<const std::uint32_t> code = layers > 1u ? std::span<const std::uint32_t>(StoreRowLayerCode) : std::span<const std::uint32_t>(StoreRowCode);
+    Store(device, StorageView(reinterpret_cast<std::uintptr_t>(plane), format == VK_FORMAT_D16_UNORM ? Format16Unorm : Format32Float, layers, level, level), code);
+}
+
 int main(int argc, char** argv) {
     try {
-        const bool bufferCopy = argc > 1 && std::string(argv[1]) == "--buffer-copy";
+        const bool uploadImage = argc > 1 && std::string(argv[1]) == "--upload-image";
+        const bool bufferCopy = uploadImage || (argc > 1 && std::string(argv[1]) == "--buffer-copy");
+        const bool imageCopy = argc > 1 && std::string(argv[1]) == "--image-copy";
+        if (bufferCopy || imageCopy) AgcDriver::Graphics::SetDepthTransferPasses(false);
         if (bufferCopy) AgcDriver::Graphics::SetDirectDepthCopy(false);
+        if (uploadImage) AgcDriver::Graphics::SetDepthUploadImage(true);
         const bool forcedOff = bufferCopy || std::getenv("APS5_NO_DIRECT_DEPTH_COPY") != nullptr;
+        const bool passesOff = bufferCopy || imageCopy || std::getenv("APS5_NO_DEPTH_TRANSFER_PASS") != nullptr;
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         Require(AgcDriver::Graphics::DepthSliceBytes(PlaneExtent, 4u) == PlaneBytes, "the 384x200 depth plane is not six 64 KiB tiles");
@@ -142,6 +200,50 @@ int main(int argc, char** argv) {
         const auto draw = [&](const Surface& surface, const DrawOptions& options) { return Draw(*device, shaders, surface, options, PlaneExtent, Colors); };
         const DrawOptions writeHalf{.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS};
 
+        if (argc == 2 && std::string_view(argv[1]).starts_with("--alias-")) {
+            const std::string mode(argv[1]);
+            if (!AgcDriver::GuestMemory::Watched(base, PlaneBytes)) return VulkanTestSkipped;
+            Fill(plane, 0.25f);
+            if (mode.ends_with("-prebind")) std::printf("first bind covered %u pixels\n", draw(depth, writeHalf));
+            StoreRow(*device, reinterpret_cast<std::uint8_t*>(plane), VK_FORMAT_D32_SFLOAT, 1);
+            AgcDriver::Graphics::StorageTexture::FlushPending(base, PlaneBytes, nullptr, "test");
+            device->WaitIdle();
+            const auto above = [&] { return static_cast<std::size_t>(std::count_if(plane, plane + PlaneBytes / 4, [](float x) { return x > 0.5f; })); };
+            std::printf("published row guest > half %zu, registered cached writer %d\n", above(), AgcDriver::Graphics::StorageTexture::FindLive(base, PlaneBytes) != nullptr);
+            if (mode.ends_with("-split")) {
+                const auto first = draw(depth, {});
+                std::printf("before unit replacement draw passed %u texels\n", first);
+                Require(first == RowPasses, "guest shader row was not readable through depth");
+            }
+            AgcDriver::GuestMemory::CollectWritesUncached(base, PlaneBytes);
+            const auto before = AgcDriver::GuestMemory::TrackerGeneration();
+            auto expected = RowPasses;
+            if (mode.find("-cpu") != std::string::npos) {
+                FillUnit(plane, 2, 0.75f);
+                expected += UnitTexels;
+            } else if (mode.find("-dma") != std::string::npos) {
+                const auto source = reinterpret_cast<std::uintptr_t>(blocks);
+                const auto destination = base + 2 * Block;
+                std::fill_n(reinterpret_cast<float*>(blocks), UnitTexels, 0.75f);
+                const std::array<std::uint32_t, 7> packet{0xc0055000, 0x60000000, static_cast<std::uint32_t>(source), static_cast<std::uint32_t>(source >> 32), static_cast<std::uint32_t>(destination), static_cast<std::uint32_t>(destination >> 32), Block};
+                AgcDriver::QueueState queue;
+                AgcDriver::Pm4::Validate(packet, 0);
+                AgcDriver::Pm4::Execute(packet, queue);
+                expected += UnitTexels;
+            }
+            const auto inMemory = above();
+            AgcDriver::GuestMemory::CollectWritesUncached(base, PlaneBytes);
+            std::array<std::uint64_t, Units> generation{};
+            generation.fill(before);
+            std::array<std::uint8_t, Units> changed{}, cpu{};
+            if (!AgcDriver::GuestMemory::ChangedBlocks(base, PlaneBytes, generation, changed, cpu)) return VulkanTestSkipped;
+            std::printf("unit 2 guest stamp %u CPU stamp %u\n", changed[2], cpu[2]);
+            const auto got = draw(depth, {});
+            std::printf("mode %s guest %zu GPU %u expected %u\n", mode.c_str(), inMemory, got, expected);
+            Require(inMemory == expected, "guest bytes before draw must contain both ordered writes");
+            Require(got == expected, "depth test must observe both ordered writes");
+            return 0;
+        }
         const bool pageWatch = argc == 2 && std::string_view(argv[1]) == "--cpu-write-after-page-unwatch";
         const bool partialWatch = pageWatch || (argc == 2 && std::string_view(argv[1]) == "--cpu-write-after-partial-unwatch");
         if (partialWatch || (argc == 2 && std::string_view(argv[1]) == "--cpu-write-after-memo")) {
@@ -182,6 +284,118 @@ int main(int argc, char** argv) {
             return 0;
         }
 
+        if (argc == 2 && std::string_view(argv[1]) == "--cpu-write-after-memo-retire") {
+            if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(base, PlaneBytes)) return VulkanTestSkipped;
+            Fill(plane, 1.0f);
+            Require(draw(depth, writeHalf) == PlaneTexels, "the depth draw before a retire in the collect epoch did not cover the plane");
+            FillUnit(plane, 2, 0.75f);
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            Require(AgcDriver::GuestMemory::CollectWrites(base, PlaneBytes) != 0, "the plane the guest wrote into was not collected");
+            const auto vertexAddress = base + 2u * Block + 256u;
+            const std::array<std::uint32_t, 4> descriptor{static_cast<std::uint32_t>(vertexAddress), static_cast<std::uint32_t>((vertexAddress >> 32u) & 0xffffu) | (32u << 16u), 4u, 0x0004dfacu};
+            auto* table = reinterpret_cast<std::byte*>(plane) + 4u * Block + 4096u;
+            std::memcpy(table, descriptor.data(), sizeof(descriptor));
+            const std::array<std::uint32_t, 8> words{0, 0, 0, 0, PlaneWidth, PlaneHeight, 1, 0};
+            AgcDriver::Graphics::GuestTextureResource levels{};
+            levels.baseAddress = base;
+            levels.width = PlaneWidth;
+            levels.height = PlaneHeight;
+            levels.mipCount = 2;
+            levels.lastLevel = 1;
+            levels.dimension = AgcDriver::Graphics::TextureDimension::k2D;
+            levels.tileMode = AgcDriver::Graphics::TextureTileMode::kZ64KBX;
+            levels.format = 22;
+            Require(AgcDriver::Graphics::DepthSurfaceTexture(AgcDriver::VulkanDeviceTestAccess::ContextOf(*device), words, levels, {}) == nullptr, "a view with two levels of a plane the guest wrote was served by the depth surface");
+            device->WaitIdle();
+            Require(!AgcDriver::Graphics::DepthSurfaceAt(base), "a view with two levels of a plane the guest wrote left the depth surface live");
+            RequireUnit(plane, 2, 0.75f, UnitTexels, "the retire of a plane the guest wrote into before the collect, the written unit");
+            for (const std::size_t unit : {0u, 1u, 3u, 5u}) RequireUnit(plane, unit, 0.5f, Texels(unit), "the retire of a plane the guest wrote into, an untouched unit");
+            Require(std::memcmp(table, descriptor.data(), sizeof(descriptor)) == 0, "the retire of a depth surface overwrote CPU descriptors written after a memoized collect");
+            std::puts("depth plane CPU descriptors after a memoized collect survive the retire");
+            return 0;
+        }
+
+        if (argc == 2 && std::string_view(argv[1]) == "--cpu-store-after-idle-flush") {
+            Fill(plane, 1.0f);
+            Require(draw(depth, writeHalf) == PlaneTexels, "the draw writing depth 0.5 before the idle flush did not cover the plane");
+            const auto before = AgcDriver::Graphics::DepthPlaneStoreCounts();
+            {
+                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                AgcDriver::Graphics::StorageTexture::FlushAllPending("idle");
+            }
+            Require(Since(before).units != 0, "the idle flush stored no depth unit");
+            Fill(plane, 0.25f);
+            device->WaitIdle();
+            for (std::size_t unit = 0; unit < Units; ++unit) RequireUnit(plane, unit, 0.25f, UnitTexels, "a CPU store made after the idle flush returned was overwritten by its depth plane store");
+            std::puts("depth plane CPU store after idle flush test passed");
+            return 0;
+        }
+
+        if (argc == 2 && std::string_view(argv[1]) == "--partially-unmapped-plane") {
+            Fill(plane, 1.0f);
+            Require(draw(depth, writeHalf) == PlaneTexels, "the draw writing depth 0.5 before a partial unmap did not cover the plane");
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Unmap(plane, Block, [](const void*, std::size_t, const void*, bool) {});
+                mutation.Add(plane, Block, true, true, true);
+            }
+            FillUnit(plane, 0, 0.75f);
+            auto before = AgcDriver::Graphics::DepthPlaneStoreCounts();
+            Require(!AgcDriver::Graphics::FlushDepthPlanes(base, PlaneBytes).empty(), "a read of a plane whose first unit was unmapped and mapped again stored none of its other units");
+            device->WaitIdle();
+            Require(Since(before).units == Units - 1u, "a read of a plane whose first unit was unmapped and mapped again did not store exactly its other units");
+            RequireUnit(plane, 0, 0.75f, UnitTexels, "after a read of a plane whose first unit was unmapped and mapped again, that unit");
+            for (std::size_t unit = 1; unit < Units; ++unit) RequireUnit(plane, unit, 0.5f, Texels(unit), "after a read of a plane whose first unit was unmapped and mapped again, a unit that was not unmapped");
+            std::puts("depth plane partial store tests passed (partially unmapped plane)");
+            return 0;
+        }
+
+        if (argc == 2 && std::string_view(argv[1]) == "--unmapped-plane-fill") {
+            Fill(plane, 1.0f);
+            Require(draw(depth, writeHalf) == PlaneTexels, "the draw writing depth 0.5 before a pending depth fill did not cover the plane");
+            AgcDriver::Graphics::NoteDepthMetadataFill(base, PlaneBytes, 0x3e800000u);
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(blocks);
+                mutation.Add(blocks, Block + PlaneBytes, true, true, true);
+            }
+            FillUnit(plane, 0, 0.75f);
+            auto before = AgcDriver::Graphics::DepthPlaneStoreCounts();
+            Require(AgcDriver::Graphics::FlushDepthPlanes(base, PlaneBytes).empty(), "a read of a plane unmapped and mapped again after a depth fill stored the fill recorded before the unmap");
+            device->WaitIdle();
+            Require(Since(before).stores == 0, "a read of a plane unmapped and mapped again after a depth fill counted a store");
+            RequireUnit(plane, 0, 0.75f, UnitTexels, "after a read of a plane unmapped and mapped again after a depth fill, the unit the CPU wrote");
+            for (std::size_t unit = 1; unit < Units; ++unit) RequireUnit(plane, unit, 1.0f, UnitTexels, "after a read of a plane unmapped and mapped again after a depth fill, a unit the CPU did not write");
+            std::puts("depth plane partial store tests passed (unmapped plane with a pending fill)");
+            return 0;
+        }
+
+        if (argc == 2 && std::string_view(argv[1]) == "--unmapped-plane") {
+            Fill(plane, 1.0f);
+            Require(draw(depth, writeHalf) == PlaneTexels, "the draw writing depth 0.5 before the unmap did not cover the plane");
+            Require(AgcDriver::Graphics::DepthPlanesStale(), "the draw writing depth before the unmap left the plane unregistered");
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(blocks);
+                mutation.Add(blocks, Block + PlaneBytes, true, true, true);
+            }
+            FillUnit(plane, 0, 0.75f);
+            auto before = AgcDriver::Graphics::DepthPlaneStoreCounts();
+            Require(AgcDriver::Graphics::FlushDepthPlanes(base, PlaneBytes).empty(), "a read of a plane unmapped and mapped again stored the results drawn before the unmap");
+            device->WaitIdle();
+            Require(Since(before).stores == 0, "a read of a plane unmapped and mapped again counted a store");
+            RequireUnit(plane, 0, 0.75f, UnitTexels, "after a read of a plane unmapped and mapped again, the unit the CPU wrote");
+            for (std::size_t unit = 1; unit < Units; ++unit) RequireUnit(plane, unit, 1.0f, UnitTexels, "after a read of a plane unmapped and mapped again, a unit the CPU did not write");
+            Require(draw(depth, writeHalf) == PlaneTexels, "the draw writing depth 0.5 after the unmap did not cover the plane");
+            before = AgcDriver::Graphics::DepthPlaneStoreCounts();
+            Require(!AgcDriver::Graphics::FlushDepthPlanes(base, PlaneBytes).empty(), "a read of the plane drawn after the unmap stored nothing");
+            device->WaitIdle();
+            Require(Since(before).units == Units, "a read of the plane drawn after the unmap did not store every unit");
+            for (std::size_t unit = 0; unit < Units; ++unit) RequireUnit(plane, unit, 0.5f, Texels(unit), "after a read of the plane drawn after the unmap");
+            std::puts("depth plane partial store tests passed (unmapped plane)");
+            return 0;
+        }
+
         Fill(plane, 1.0f);
         Require(draw(depth, writeHalf) == PlaneTexels, "the draw writing depth 0.5 did not cover the plane");
         Require(AgcDriver::Graphics::DepthPlanesStale(), "the draw writing depth left the plane unregistered");
@@ -208,6 +422,17 @@ int main(int argc, char** argv) {
         for (std::size_t unit = 0; unit < Units; ++unit) RequireUnit(plane, unit, 0.5f, Texels(unit), "after a read of the whole plane");
         for (std::size_t unit = 3; unit < Units; ++unit) RequireUnit(plane, unit, 1.0f, UnitTexels - EdgeTexels, "after a read of the whole plane, the padding below the last row");
         Require(!AgcDriver::Graphics::DepthPlanesStale(), "a read of the whole plane left it stale");
+
+        Fill(plane, 1.0f);
+        Require(draw(depth, writeHalf) == PlaneTexels, "the draw writing depth 0.5 before a reset flush did not cover the plane");
+        const auto owned = AgcDriver::Graphics::GpuOwnedRanges(base, PlaneBytes);
+        Require(std::ranges::any_of(owned, [&](const auto& range) { return range.first <= base && base < range.first + range.second; }), "a stale depth plane is not among the GPU-owned ranges a reset compares");
+        std::exception_ptr failure;
+        AgcDriverFlushGuestMemory_nid_no_patch(base, PlaneBytes, &failure);
+        if (failure) std::rethrow_exception(failure);
+        device->WaitIdle();
+        Require(AgcDriver::Graphics::ResidentOwnersOver(base, PlaneBytes, true) == 0, "a reset flush left the drawn depth plane newer on the GPU");
+        for (std::size_t unit = 0; unit < Units; ++unit) RequireUnit(plane, unit, 0.5f, Texels(unit), "after a reset flush");
 
         if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(base, PlaneBytes)) {
             std::puts("guest memory is not write-watched here: guest writes into a partly stored plane are not exercised");
@@ -330,11 +555,17 @@ int main(int argc, char** argv) {
         stored = Since(before);
         Require(stored.stores == 1 && stored.units == Units, "a lookup of every layer of an array did not store the depth plane over its second layer");
         for (std::size_t unit = 0; unit < Units; ++unit) RequireUnit(layerPlane, unit, 0.25f, Texels(unit), "a lookup of every layer of an array, the depth plane over its second layer");
+        const auto passes = AgcDriver::Graphics::DepthTransferPassCount();
+        Require(!passesOff || passes == 0, "depth plane transfers ran in shader passes with the passes forced off");
+        Require(passesOff || !device->graphicsContext().pushDescriptors || passes > 0, "the device enables VK_KHR_push_descriptor but no depth plane transfer ran in shader passes");
+        if (!passesOff && passes == 0) std::puts("depth transfer passes not exercised: the device lacks VK_KHR_push_descriptor");
         const auto direct = AgcDriver::Graphics::DirectDepthCopyCount();
         Require(!forcedOff || direct == 0, "depth plane copies went directly with the buffer path forced");
-        Require(forcedOff || !device->graphicsContext().maintenance8 || direct > 0, "the device enables VK_KHR_maintenance8 but no depth plane copy went directly");
-        if (!forcedOff && direct == 0) std::puts("direct depth copies not exercised: the device lacks VK_KHR_maintenance8 or no storage format pairs with the depth plane");
-        std::printf("depth plane partial store tests passed (%s, %llu direct depth copies)\n", forcedOff ? "buffer path" : "default path", static_cast<unsigned long long>(direct));
+        Require(forcedOff || !passesOff || !device->graphicsContext().maintenance8 || direct > 0, "the device enables VK_KHR_maintenance8 but no depth plane copy went directly");
+        if (!forcedOff && passesOff && direct == 0) std::puts("direct depth copies not exercised: the device lacks VK_KHR_maintenance8 or no storage format pairs with the depth plane");
+        const auto uploads = AgcDriver::Graphics::DepthUploadCount();
+        Require(!uploadImage || uploads > 0, "no depth plane load went through the upload image with it forced");
+        std::printf("depth plane partial store tests passed (%s, %llu shader passes, %llu direct depth copies, %llu upload image loads)\n", forcedOff ? "buffer path" : passesOff ? "image copies" : "default path", static_cast<unsigned long long>(passes), static_cast<unsigned long long>(direct), static_cast<unsigned long long>(uploads));
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

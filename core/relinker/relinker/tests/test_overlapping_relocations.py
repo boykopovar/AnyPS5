@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 
+from signal_run import run_without_core_dump
 from test_dynamic_segment import fixture as executable_fixture
 from test_guest_intel_trampolines import main_fixture, pe_sections
 from test_guest_none_relocations import change_tag, module
@@ -170,7 +171,7 @@ def main():
                                 assert run.returncode == 0, (layout, run.returncode, run.stderr)
                             else:
                                 output.chmod(0o755)
-                                run = subprocess.run([str(output)], capture_output=True, timeout=10)
+                                run = run_without_core_dump([str(output)], capture_output=True, timeout=10)
                                 assert run.returncode == -signal.SIGTRAP, (layout, run.returncode, run.stderr)
                 conflict = "Overlapping guest relocations" if guest else "JUMP_SLOT relocation lies before the original .rela.plt table"
                 failures = (("misaligned", fixture("suffix", sce, guest, misaligned=True)[0], "Unaligned overlapping relocation tables"),

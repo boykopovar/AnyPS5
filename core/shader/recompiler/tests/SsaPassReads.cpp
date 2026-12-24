@@ -67,8 +67,17 @@ void CheckDiamondAndLoop(Variable variable) {
     auto* pending = pass.Read(variable, &loop);
     Require(pending->IsPhi(), "a read in an unsealed loop header is not a pending phi");
     Require(pass.Read(variable, &loop) == pending, "a repeated read in an unsealed loop header returns another value");
+    auto& reference = program.CreateValue(IrOpcode::Reference, IrType::Void);
+    reference.AddArgument(pending);
+    loop.AppendInstruction(&reference);
+    auto& dependent = program.CreateValue(IrOpcode::Phi, VariableType(variable));
+    dependent.AddPhiOperand(&entry, &first);
+    dependent.AddPhiOperand(&loop, pending);
+    loop.AppendInstruction(&dependent);
     pass.Seal(&loop);
     Require(pass.Read(variable, &loop)->Resolve() == &first, "a loop that does not redefine the value does not read the entry value");
+    Require(reference.Argument(0)->Resolve() == &first, "ordinary use did not keep the phi replacement");
+    Require(dependent.Resolve() == &first, "dependent phi did not simplify after its input");
     Require(pending->Resolve() == &first, "the pending loop phi does not resolve to the entry value");
 }
 
@@ -109,16 +118,65 @@ void CheckUndefined(Variable variable) {
     Require(pass.Read(variable, &entry)->Resolve() == value, "the entry block does not keep the initial constant");
 }
 
+void CheckMixedUnsealedAndDynamicBlocks() {
+    IrProgram program;
+    auto& entry = program.CreateBlock();
+    auto& loop = program.CreateBlock();
+    Pass pass(program);
+    auto& dynamicBody = program.CreateBlock();
+    loop.AddPredecessor(&entry);
+    loop.AddPredecessor(&dynamicBody);
+    dynamicBody.AddPredecessor(&loop);
+
+    const std::array<Variable, 8> mixed{
+        SccTag{}, ExecTag{}, VccTag{}, M0Tag{},
+        GotoVariable{2}, GotoVariable{1024}, ScalarReg{3}, VectorReg{4},
+    };
+    std::array<IrValue*, 8> initial{};
+    std::array<IrValue*, 8> updated{};
+    std::array<IrValue*, 8> pending{};
+    for (std::size_t i = 0; i < mixed.size(); ++i) {
+        initial[i] = &Constant(program, mixed[i], static_cast<std::uint32_t>(i & 1u));
+        updated[i] = &Constant(program, mixed[i], static_cast<std::uint32_t>((i + 1u) & 1u));
+        pass.Write(mixed[i], &entry, initial[i]);
+    }
+    pass.Seal(&entry);
+    for (std::size_t i = mixed.size(); i-- > 0u;) {
+        pending[i] = pass.Read(mixed[i], &loop);
+        Require(pending[i]->IsPhi(), "unsealed loop header read did not produce a pending phi");
+    }
+    pass.Seal(&dynamicBody);
+    for (std::size_t i = 0; i < mixed.size(); ++i) {
+        Require(pass.Read(mixed[i], &dynamicBody) == pending[i], "dynamically created block read missed header phi");
+        pass.Write(mixed[i], &dynamicBody, updated[i]);
+    }
+    pass.Seal(&loop);
+    for (std::size_t i = 0; i < mixed.size(); ++i) {
+        auto* resolved = pass.Read(mixed[i], &loop)->Resolve();
+        Require(resolved->IsPhi() && resolved->ArgumentCount() == 2u, "mixed variable loop phi is malformed");
+        Require(resolved->Argument(0)->Resolve() == initial[i], "mixed loop phi entry operand mismatch");
+        Require(resolved->Argument(1)->Resolve() == updated[i], "mixed loop phi back-edge operand mismatch");
+    }
+    auto& dynamicTail = program.CreateBlock();
+    dynamicTail.AddPredecessor(&loop);
+    pass.Seal(&dynamicTail);
+    for (std::size_t i = 0; i < mixed.size(); ++i) {
+        Require(pass.Read(mixed[i], &dynamicTail)->Resolve() == pass.Read(mixed[i], &loop)->Resolve(),
+                "dynamic tail block read did not resolve to sealed header phi");
+    }
+}
+
 }
 
 int main() {
-    const std::array<Variable, 13> variables{ScalarReg{5}, ThreadBitScalarReg{ScalarReg{6}}, ScalarMaskTag{ScalarReg{7}}, VectorReg{8}, GotoVariable{9}, SccTag{}, ExecTag{}, ExecLoTag{}, ExecHiTag{}, VccTag{}, VccLoTag{}, VccHiTag{}, M0Tag{}};
+    const std::array<Variable, 14> variables{ScalarReg{5}, ThreadBitScalarReg{ScalarReg{6}}, ScalarMaskTag{ScalarReg{7}}, VectorReg{8}, GotoVariable{9}, GotoVariable{1024}, SccTag{}, ExecTag{}, ExecLoTag{}, ExecHiTag{}, VccTag{}, VccLoTag{}, VccHiTag{}, M0Tag{}};
     try {
         for (const auto& variable : variables) {
             CheckDiamondAndLoop(variable);
             CheckLoopCarriedValue(variable);
             CheckUndefined(variable);
         }
+        CheckMixedUnsealedAndDynamicBlocks();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "SSA pass read test failed: %s\n", error.what());
         return 1;

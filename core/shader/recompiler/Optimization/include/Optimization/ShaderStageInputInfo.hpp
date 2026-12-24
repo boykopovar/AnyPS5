@@ -60,15 +60,6 @@ struct ShaderVertexDestination {
     std::uint32_t fetchIndex = 0;
 };
 
-struct ShaderStageRuntime {
-    const CompiledShaderInfo* program = nullptr;
-    ResourceSnapshot resources;
-
-    [[nodiscard]] explicit operator bool() const {
-        throw std::runtime_error("shader input helper not implemented");
-    }
-};
-
 struct ShaderDepthRemap {
     std::uint32_t mode = 0;
 };
@@ -97,13 +88,14 @@ struct ShaderMeshInputInfo: ShaderWorkgroupInputInfo {
     std::uint32_t provokingVertex = 0;
     std::uint32_t esgsItemSize = 0;
     std::uint32_t outputPrimitiveSize = 3;
+    std::uint32_t verticesPerPrimitive = 0;
     bool capturedInput = false;
 
     [[nodiscard]] std::uint32_t InputPrimitiveSize() const {
-        return inputPrimitive == 1u ? 1u : inputPrimitive == 2u ? 2u : 3u;
+        return inputPrimitive == 1u ? 1u : inputPrimitive == 2u || inputPrimitive == 3u ? 2u : 3u;
     }
     [[nodiscard]] std::uint32_t InputPrimitiveStep() const {
-        return inputPrimitive == 5u || inputPrimitive == 6u ? 1u : InputPrimitiveSize();
+        return inputPrimitive == 3u || inputPrimitive == 5u || inputPrimitive == 6u ? 1u : InputPrimitiveSize();
     }
     [[nodiscard]] std::uint32_t InputPrimitiveCount(std::uint32_t vertices) const {
         return vertices < InputPrimitiveSize() ? 0u : (vertices - InputPrimitiveSize()) / InputPrimitiveStep() + 1u;
@@ -134,7 +126,6 @@ struct ShaderVertexInputInfo {
     ShaderBufferResource resources[MaxResources];
     ShaderVertexDestination resourcesDst[MaxResources];
     ShaderVertexInputBuffer buffers[MaxResources];
-    ShaderStageRuntime stage;
     IrShaderStage logicalStage = IrShaderStage::Vertex;
     int resourcesNum = 0;
     int fetchAttribReg = 0;
@@ -161,7 +152,6 @@ struct ShaderComputeInputInfo: ShaderWorkgroupInputInfo {
     int threadIdsNum = 0;
     int workgroupRegister = 0;
     bool tgSizeEn = false;
-    ShaderStageRuntime stage;
 };
 
 struct ShaderPixelInputInfo {
@@ -175,6 +165,7 @@ struct ShaderPixelInputInfo {
         return vgprs;
     }();
     std::uint8_t targetOutputMode[8] = {};
+    std::array<ColorExportPacking, 8> targetExportPacking{};
     std::uint32_t scratchSizeDwords = 0;
     bool psPosX = false;
     bool psPosY = false;
@@ -199,6 +190,7 @@ struct ShaderPixelInputInfo {
     bool psAlphaToCoverage = false;
     bool psDitheredAlphaToCoverage = false;
     std::uint8_t psDitheredAlphaSamples = 8;
+    SingleSampleDither psSingleSampleDither = SingleSampleDither::None;
     std::uint8_t quadPixelMask = 0xf;
     std::array<std::uint16_t, 4> quadSampleMask{0xffffu, 0xffffu, 0xffffu, 0xffffu};
     bool psIteratesSamples = false;
@@ -209,7 +201,6 @@ struct ShaderPixelInputInfo {
     bool mergeDepthStencilWrites = false;
     bool mergeDepthStencilTests = false;
     std::array<std::uint32_t, 4> sampleOrder{};
-    ShaderStageRuntime stage;
 
     bool HasPositionInput() const {
         return psPosX || psPosY || psPosZ || psPosW;

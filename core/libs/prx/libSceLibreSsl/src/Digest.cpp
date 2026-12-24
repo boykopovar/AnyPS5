@@ -197,7 +197,7 @@ void Sha512Block(Sha512Context& c, const unsigned char* block) {
 }
 
 template<class TContext> TContext& RequireContext(TContext* context, const char* function) {
-    if (!context) throw std::invalid_argument(std::string(function) + ": null context");
+    if (!context) GuestFault_nid_no_patch(function);
     return *context;
 }
 
@@ -335,8 +335,8 @@ int APS5_VABI MD4_Init_nid_postfix(Md4Context* context) {
 }
 
 int APS5_VABI MD4_Update_nid_postfix(Md4Context* context, const void* data, std::size_t length) {
-    auto& c = RequireContext(context, __func__);
     if (!length) return 1;
+    auto& c = RequireContext(context, __func__);
     RequireInput(data, length, __func__);
     RequireBuffered(c.num, 64, __func__);
     Update32(c, data, length, Md4Block);
@@ -366,8 +366,8 @@ int APS5_VABI MD5_Init_nid_postfix(Md5Context* context) {
 }
 
 int APS5_VABI MD5_Update_nid_postfix(Md5Context* context, const void* data, std::size_t length) {
-    auto& c = RequireContext(context, __func__);
     if (!length) return 1;
+    auto& c = RequireContext(context, __func__);
     RequireInput(data, length, __func__);
     RequireBuffered(c.num, 64, __func__);
     Update32(c, data, length, Md5Block);
@@ -398,8 +398,8 @@ int APS5_VABI SHA1_Init_nid_postfix(Sha1Context* context) {
 }
 
 int APS5_VABI SHA1_Update_nid_postfix(Sha1Context* context, const void* data, std::size_t length) {
-    auto& c = RequireContext(context, __func__);
     if (!length) return 1;
+    auto& c = RequireContext(context, __func__);
     RequireInput(data, length, __func__);
     RequireBuffered(c.num, 64, __func__);
     Update32(c, data, length, Sha1Block);
@@ -434,8 +434,8 @@ int APS5_VABI SHA256_Init_nid_postfix(Sha256Context* context) {
 }
 
 int APS5_VABI SHA256_Update_nid_postfix(Sha256Context* context, const void* data, std::size_t length) {
-    auto& c = RequireContext(context, __func__);
     if (!length) return 1;
+    auto& c = RequireContext(context, __func__);
     RequireInput(data, length, __func__);
     RequireBuffered(c.num, 64, __func__);
     Update32(c, data, length, Sha256Block);
@@ -472,8 +472,10 @@ int APS5_VABI SHA384_Init_nid_postfix(Sha512Context* context) {
         0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4,
     };
     auto& c = RequireContext(context, __func__);
-    std::memset(&c, 0, sizeof(c));
     std::memcpy(c.h, initial, sizeof(initial));
+    c.Nl = 0;
+    c.Nh = 0;
+    c.num = 0;
     c.mdLength = Sha384Length;
     return 1;
 }
@@ -484,15 +486,17 @@ int APS5_VABI SHA512_Init_nid_postfix(Sha512Context* context) {
         0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
     };
     auto& c = RequireContext(context, __func__);
-    std::memset(&c, 0, sizeof(c));
     std::memcpy(c.h, initial, sizeof(initial));
+    c.Nl = 0;
+    c.Nh = 0;
+    c.num = 0;
     c.mdLength = Sha512Length;
     return 1;
 }
 
 int APS5_VABI SHA512_Update_nid_postfix(Sha512Context* context, const void* data, std::size_t length) {
-    auto& c = RequireContext(context, __func__);
     if (!length) return 1;
+    auto& c = RequireContext(context, __func__);
     RequireInput(data, length, __func__);
     RequireBuffered(c.num, 128, __func__);
     Sha512Update(c, data, length);

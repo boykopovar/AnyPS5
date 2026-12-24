@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 namespace {
 
@@ -101,7 +102,7 @@ std::size_t AddressFromText(unsigned char* out, const char* text) {
 }
 
 LibreSslX509VerifyParamId* Identity(LibreSslX509VerifyParam* param, const char* function) {
-    if (!param || !param->id) NotImplemented_nid_no_patch(function);
+    if (!param || !param->id) throw std::invalid_argument(std::string(function) + ": null verify parameters");
     return param->id;
 }
 
@@ -114,9 +115,11 @@ void APS5_VABI X509_VERIFY_PARAM_set_hostflags_nid_postfix(LibreSslX509VerifyPar
 }
 
 int APS5_VABI X509_VERIFY_PARAM_set1_ip_asc_nid_postfix(LibreSslX509VerifyParam* param, const char* text) {
-    if (!text) NotImplemented_nid_no_patch(__func__);
+    if (!text) throw std::invalid_argument(std::string(__func__) + ": null address text");
+    std::string copied;
+    if (CopyGuestString_nid_no_patch(text, 65536, copied) != 0) return 0;
     unsigned char address[16];
-    const std::size_t length = AddressFromText(address, text);
+    const std::size_t length = AddressFromText(address, copied.c_str());
     if (length == 0) return 0;
     auto* id = Identity(param, __func__);
     auto* copy = static_cast<unsigned char*>(malloc_nid_postfix(length));

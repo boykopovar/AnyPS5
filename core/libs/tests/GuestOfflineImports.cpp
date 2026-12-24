@@ -38,8 +38,17 @@ int main() {
         }
     }
 
-    constexpr int network = static_cast<int>(0x80431063);
-    Require(sceHttpSendRequest(1, nullptr, 0) == network);
+    constexpr int httpBeforeInit = static_cast<int>(0x80431001);
+    Require(sceHttpSendRequest(1, nullptr, 0) == httpBeforeInit);
+    const int httpContext = sceHttpInit_nid_postfix(0, 0, 0x10000);
+    Require(httpContext > 0);
+    const int httpTemplate = sceHttpCreateTemplate(httpContext, "offline", 2, 0);
+    const int httpConnection = sceHttpCreateConnectionWithURL(httpTemplate, "http://example.com/", 0);
+    const int httpRequest = sceHttpCreateRequestWithURL(httpConnection, 0, "http://example.com/", 0);
+    constexpr int httpNetwork = static_cast<int>(0x80431063);
+    Require(sceHttpSendRequest(httpRequest, nullptr, 0) == httpNetwork);
+    Require(sceHttpDeleteRequest(httpRequest) == 0 && sceHttpDeleteConnection(httpConnection) == 0 && sceHttpDeleteTemplate(httpTemplate) == 0);
+    Require(sceHttpTerm_nid_postfix(httpContext) == 0);
 
     constexpr int parameter = static_cast<int>(0x817D0002);
     constexpr int noEntitlement = static_cast<int>(0x817D0007);
@@ -81,6 +90,21 @@ int main() {
     Require(sceNpEntitlementAccessPollUnifiedEntitlementInfo(0, nullptr, nullptr) == signedOut);
     Require(sceNpEntitlementAccessRequestServiceEntitlementInfo(0, 0, nullptr, nullptr) == signedOut);
     Require(sceNpEntitlementAccessPollServiceEntitlementInfo(0, nullptr, nullptr) == signedOut);
+
+    std::array<unsigned char, 72> transactionId{};
+    std::int64_t requestId = 0x5a5a5a5a5a5a5a5a;
+    std::int32_t result = 0x5a5a5a5a;
+    std::array<unsigned char, 64> info;
+    info.fill(0xa5);
+    const auto originalInfo = info;
+    Require(sceNpEntitlementAccessRequestConsumeEntitlement(1, 0, &label, transactionId.data(), 1, &requestId) == signedOut);
+    Require(sceNpEntitlementAccessRequestConsumeEntitlement(1, 0, nullptr, nullptr, 1, nullptr) == signedOut);
+    Require(sceNpEntitlementAccessRequestConsumableEntitlementInfo(1, 0, &label, &requestId) == signedOut);
+    Require(sceNpEntitlementAccessRequestConsumableEntitlementInfo(1, 0, nullptr, nullptr) == signedOut);
+    Require(requestId == 0x5a5a5a5a5a5a5a5a);
+    Require(sceNpEntitlementAccessPollConsumableEntitlementInfo(1, &result, info.data()) == signedOut);
+    Require(sceNpEntitlementAccessPollConsumableEntitlementInfo(1, nullptr, nullptr) == signedOut);
+    Require(result == 0x5a5a5a5a && info == originalInfo);
 
     Require(sceRudpActivate(-1, nullptr, 0) == static_cast<int>(0x80770001));
     std::array<unsigned char, 248> status;

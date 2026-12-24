@@ -33,18 +33,14 @@ struct Sps {
     std::string unsupported;
 };
 
-struct Pps {
-    unsigned sps = 0;
-    std::vector<std::uint8_t> bytes;
-    std::string unsupported;
-};
-
 struct State {
     std::array<std::optional<Sps>, 32> sps;
-    std::array<std::optional<Pps>, 256> pps;
+    std::array<std::optional<unsigned>, 256> pps;
+    std::optional<std::pair<unsigned, std::vector<std::uint8_t>>> activeSps;
     std::string unsupported;
 };
 
+std::optional<std::pair<std::uint16_t, std::uint16_t>> ReadConfigurationAspect_nid_no_patch(std::span<const std::uint8_t> config);
 Metadata Parse_nid_no_patch(State& state, std::span<const std::uint8_t> annexB);
 
 } // namespace Videodec2Avc

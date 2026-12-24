@@ -1,10 +1,15 @@
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "ImageTableAbi.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,35 +17,25 @@
 #include <list>
 #include <mutex>
 #include <iomanip>
+#include <span>
 #include <sstream>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace AgcDriver::Graphics {
 
 namespace {
 
-// The page tables built per device, reused by a build whose ranges (guest ranges, device
-// addresses, permissions) equal one of them: consecutive address-based builds map the same registered
-// set through the same imports and mirrors, so the ~1200-entry table repeats. The shader only reads
-// the table (its lookup keeps its state in function variables), and a batch in flight keeps its
-// BdaResources, so sharing the buffer is safe. The cache holds the tables weakly: they never outlive
-// the builds that own them (a static owner would destroy the buffer after its device, at exit or on
-// device replacement, and would fail the tests' leak check), and with deferred lease release the
-// previous builds are still in flight when the next one asks, which is what makes the hit rate.
-// One table was enough while every build repeated the last one exactly; now the misaligned
-// descriptor sub-ranges the GPU copies out of imports sit in pool staging buffers whose device
-// addresses cycle through the few buffers the batches in flight leave free, and the three
-// address-based programs of one queue interleave with the lease draws, so a table differs from the
-// previous one and comes back a few builds later (69% misses in the wave-8 run, 4% before the GPU
-// copies). Hence several recent tables, most recently used first, matched by a word hash before
-// the byte compare. APS5_BDA_TABLE_CACHE_ENTRIES sets how many (default 8; 1 is the previous
-// behaviour); APS5_NO_BDA_TABLE_CACHE=1 builds every table.
-// A table built for (or found equal to) the cached address space's ranges carries the space's
-// serial: a build served by that space alone binds it by the serial, with no hash and no compare.
 struct TableEntry {
     std::uint64_t hash;
     std::vector<ShaderRecompiler::BdaAbi::Range> ranges;
     std::weak_ptr<Buffer> buffer;
-    std::uint64_t spaceSerial = 0;
+    std::uint32_t writtenWords;
+    bool trackWrites;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> spaceKeys;
 };
 
 struct TableCache {
@@ -54,8 +49,6 @@ struct TableCache {
 
 bool sameRanges(const std::vector<ShaderRecompiler::BdaAbi::Range>& left, const std::vector<ShaderRecompiler::BdaAbi::Range>& right);
 
-// APS5_PROFILE_DRAW: why the most recently used entry did not serve this build (see
-// TableCacheStats). Under the cache mutex.
 void classifyFirstEntry(TableCache& cache, std::uint64_t hash, const std::vector<ShaderRecompiler::BdaAbi::Range>& ranges) {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     if (!profile) return;
@@ -123,20 +116,396 @@ std::uint64_t hashRanges(const std::vector<ShaderRecompiler::BdaAbi::Range>& ran
 
 }
 
-BdaResources::BdaResources(const Context& context) {
-    static_assert(std::endian::native == std::endian::little);
-    Require(ShaderRecompiler::BdaAbi::FaultBufferBytes <= context.limits.maxStorageBufferRange, "BDA fault buffer exceeds storage buffer range limit");
-    fault = std::make_unique<Buffer>(context, ShaderRecompiler::BdaAbi::FaultBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    std::memset(fault->Bytes().data(), 0, ShaderRecompiler::BdaAbi::WrittenListWord * sizeof(std::uint32_t));
-    std::memset(fault->Bytes().data() + ShaderRecompiler::BdaAbi::SrtGuardWord * sizeof(std::uint32_t), 0, sizeof(std::uint32_t));
+struct BdaFaultChunk {
+    std::unique_ptr<Buffer> buffer;
+    std::vector<VkDeviceSize> free;
+    std::size_t slots = 0;
+    VkDeviceSize slotBytes = 0;
+};
+
+namespace {
+
+struct FaultArena {
+    std::vector<std::shared_ptr<BdaFaultChunk>> chunks;
+    std::unordered_set<BdaResources*> holders;
+    std::uint64_t finished = 0;
+    BdaResources::FaultSlotCounts counts;
+};
+
+struct FaultArenas {
+    std::mutex mutex;
+    std::unordered_map<VkDevice, FaultArena> devices;
+};
+
+FaultArenas& faultArenas() {
+    static auto* arenas = new FaultArenas();
+    return *arenas;
 }
 
-BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memory) : BdaResources(context) {
+bool sharedFaultSlots() {
+    static const bool shared = std::getenv("APS5_NO_SHARED_FAULT_SLOTS") == nullptr;
+    return shared;
+}
+
+constexpr VkDeviceSize FaultChunkBytes = VkDeviceSize{512} * 1024;
+
+VkDeviceSize faultStride(const Context& context, VkDeviceSize bytes) {
+    const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, sizeof(std::uint32_t));
+    return (bytes + alignment - 1) / alignment * alignment;
+}
+
+VkDeviceSize faultSlotBytes(const Context& context, bool shared, bool reportOnly, std::uint32_t words) {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    if (shared && reportOnly) return sizeof(Abi::Fault);
+    const auto bytes = Abi::WrittenBufferBytes(words);
+    Require(bytes <= context.limits.maxStorageBufferRange, "BDA written-page record exceeds the device storage buffer range");
+    if (!shared || bytes == Abi::FaultBufferBytes || bytes > FaultChunkBytes) return bytes;
+    const auto slots = FaultChunkBytes / faultStride(context, bytes);
+    if (slots == 0) return bytes;
+    const auto alignment = faultStride(context, 1);
+    const auto capacity = FaultChunkBytes / slots / alignment * alignment;
+    return capacity <= context.limits.maxStorageBufferRange ? capacity : bytes;
+}
+
+bool faultSlotClean(std::span<const std::byte> bytes) {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    if (bytes.size() < Abi::FaultBufferBytes) return std::all_of(bytes.begin(), bytes.end(), [](std::byte value) { return value == std::byte{0}; });
+    std::array<std::uint32_t, Abi::WrittenPageMapWord> head{};
+    std::memcpy(head.data(), bytes.data(), sizeof(head));
+    std::uint32_t guard = 0;
+    std::memcpy(&guard, bytes.data() + Abi::SrtGuardWord * sizeof(std::uint32_t), sizeof(guard));
+    return guard == 0 && std::all_of(head.begin(), head.end(), [](std::uint32_t word) { return word == 0; });
+}
+
+void clearFaultSlot(std::span<std::byte> bytes) {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    if (bytes.size() < Abi::FaultBufferBytes) {
+        std::memset(bytes.data(), 0, bytes.size());
+        return;
+    }
+    std::memset(bytes.data(), 0, (Abi::SrtGuardWord + 1) * sizeof(std::uint32_t));
+    std::memset(bytes.data() + Abi::WrittenPoolWord * sizeof(std::uint32_t), 0, bytes.size() - Abi::WrittenPoolWord * sizeof(std::uint32_t));
+}
+
+bool writeStatsEnabled() {
+    static const bool enabled = std::getenv("APS5_BDA_WRITE_STATS") != nullptr;
+    return enabled;
+}
+
+struct WriteStats {
+    std::mutex mutex;
+    std::uint64_t tables = 0;
+    std::uint32_t maxRanges = 0;
+    std::uint32_t maxWritable = 0;
+    std::uint32_t maxWords = 0;
+    std::uint64_t maxLargestPages = 0;
+    std::uint64_t dispatches = 0;
+    std::uint64_t pages = 0;
+    std::uint64_t readNs = 0;
+    std::uint64_t maxReadNs = 0;
+    std::uint32_t maxReadWords = 0;
+    std::uint32_t slowestLines = 0;
+};
+
+WriteStats& writeStats() {
+    static WriteStats stats;
+    return stats;
+}
+
+void noteTableAssignment(std::size_t ranges, const ShaderRecompiler::BdaAbi::WrittenAssignment& used) {
+    if (!writeStatsEnabled()) return;
+    auto& stats = writeStats();
+    std::lock_guard lock(stats.mutex);
+    ++stats.tables;
+    const bool larger = ranges > stats.maxRanges || used.writable > stats.maxWritable || used.words > stats.maxWords || used.largestPages > stats.maxLargestPages;
+    stats.maxRanges = std::max(stats.maxRanges, static_cast<std::uint32_t>(ranges));
+    stats.maxWritable = std::max(stats.maxWritable, used.writable);
+    stats.maxWords = std::max(stats.maxWords, used.words);
+    stats.maxLargestPages = std::max(stats.maxLargestPages, used.largestPages);
+    if (larger || stats.tables % 1024 == 0) {
+        std::fprintf(stderr, "[bda-written] table #%llu ranges=%zu writable=%u largest=%llu pages words=%u record=%zu bytes | max ranges=%u writable=%u largest=%llu pages words=%u record=%zu bytes\n",
+            static_cast<unsigned long long>(stats.tables), ranges, used.writable, static_cast<unsigned long long>(used.largestPages), used.words, ShaderRecompiler::BdaAbi::WrittenBufferBytes(used.words),
+            stats.maxRanges, stats.maxWritable, static_cast<unsigned long long>(stats.maxLargestPages), stats.maxWords, ShaderRecompiler::BdaAbi::WrittenBufferBytes(stats.maxWords));
+    }
+}
+
+void noteDispatchWrites(std::uint64_t pages, std::uint32_t words, std::uint64_t readNs) {
+    if (!writeStatsEnabled()) return;
+    auto& stats = writeStats();
+    std::lock_guard lock(stats.mutex);
+    stats.pages += pages;
+    stats.readNs += readNs;
+    ++stats.dispatches;
+    if (readNs > stats.maxReadNs) {
+        stats.maxReadNs = readNs;
+        stats.maxReadWords = words;
+        if (stats.slowestLines < 32) {
+            ++stats.slowestLines;
+            std::fprintf(stderr, "[bda-written] dispatch #%llu slowest record read so far: %.1f us for words=%u record=%zu bytes, pages=%llu\n",
+                static_cast<unsigned long long>(stats.dispatches), static_cast<double>(readNs) / 1000.0, words, ShaderRecompiler::BdaAbi::WrittenBufferBytes(words), static_cast<unsigned long long>(pages));
+        }
+    }
+    if (stats.dispatches % 4096 == 0) {
+        std::fprintf(stderr, "[bda-written] %llu dispatches stored: pages=%llu, record read and clear avg=%.1f us max=%.1f us (words=%u)\n", static_cast<unsigned long long>(stats.dispatches), static_cast<unsigned long long>(stats.pages),
+            static_cast<double>(stats.readNs) / 1000.0 / static_cast<double>(stats.dispatches), static_cast<double>(stats.maxReadNs) / 1000.0, stats.maxReadWords);
+    }
+}
+
+void dropChunk(FaultArena& arena, const std::shared_ptr<BdaFaultChunk>& chunk, std::vector<std::shared_ptr<BdaFaultChunk>>& dropped) {
+    const auto found = std::find(arena.chunks.begin(), arena.chunks.end(), chunk);
+    if (found == arena.chunks.end()) return;
+    arena.counts.slots -= (*found)->slots;
+    --arena.counts.chunks;
+    dropped.push_back(std::move(*found));
+    arena.chunks.erase(found);
+}
+
+}
+
+BdaResources::BdaResources(const Context& context, bool reportOnly) : reportOnly(reportOnly), textureService(context.textureService) {
+    static_assert(std::endian::native == std::endian::little);
+    Require(ShaderRecompiler::BdaAbi::FaultBufferBytes <= context.limits.maxStorageBufferRange, "BDA fault buffer exceeds storage buffer range limit");
+    TakeFaultSlot(context);
+}
+
+BdaResources::~BdaResources() {
+    std::vector<std::shared_ptr<BdaFaultChunk>> dropped;
+    auto& arenas = faultArenas();
+    std::lock_guard lock(arenas.mutex);
+    if (faultChunk == nullptr) return;
+    const auto bytes = faultBytes();
+    if (!faultSlotClean(bytes)) clearFaultSlot(bytes);
+    const auto chunk = faultChunk;
+    dropped.push_back(std::move(faultChunk));
+    const auto found = arenas.devices.find(faultDevice);
+    if (found == arenas.devices.end()) return;
+    auto& arena = found->second;
+    arena.holders.erase(this);
+    --arena.counts.held;
+    if (!sharedFaultSlots() || privateSlot) {
+        arena.counts.slots -= chunk->slots;
+        --arena.counts.chunks;
+    } else {
+        chunk->free.push_back(faultOffset);
+        if (chunk->free.size() == chunk->slots) dropChunk(arena, chunk, dropped);
+    }
+    if (arena.holders.empty()) {
+        while (!arena.chunks.empty()) dropChunk(arena, arena.chunks.back(), dropped);
+        arenas.devices.erase(found);
+    }
+}
+
+std::span<std::byte> BdaResources::faultBytes() const {
+    return faultChunk->buffer->Bytes().subspan(static_cast<std::size_t>(faultOffset), static_cast<std::size_t>(faultChunk->slotBytes));
+}
+
+void BdaResources::NoteUse(std::uint64_t serial) {
+    auto& arenas = faultArenas();
+    std::lock_guard lock(arenas.mutex);
+    lastUse = std::max(lastUse, serial);
+}
+
+void BdaResources::NoteFinished(VkDevice device, std::uint64_t serial) {
+    auto& arenas = faultArenas();
+    std::lock_guard lock(arenas.mutex);
+    const auto found = arenas.devices.find(device);
+    if (found != arenas.devices.end()) found->second.finished = serial;
+}
+
+BdaResources::FaultSlotCounts BdaResources::FaultSlots(VkDevice device) {
+    auto& arenas = faultArenas();
+    std::lock_guard lock(arenas.mutex);
+    const auto found = arenas.devices.find(device);
+    return found != arenas.devices.end() ? found->second.counts : FaultSlotCounts{};
+}
+
+bool BdaResources::TakeFaultSlot(const Context& context) {
+    if (faultChunk != nullptr) return false;
+    const bool shared = sharedFaultSlots() && !privateSlot;
+    const auto slotBytes = faultSlotBytes(context, shared, reportOnly, writtenWords);
+    std::vector<std::shared_ptr<BdaFaultChunk>> dropped;
+    auto& arenas = faultArenas();
+    std::lock_guard lock(arenas.mutex);
+    auto& arena = arenas.devices[context.device];
+    dropped.reserve(arena.chunks.size() + 1);
+    const bool retake = faultDevice != VK_NULL_HANDLE;
+    if (!retake) lastUse = arena.finished + 1;
+    faultDevice = context.device;
+    const auto withFree = [&] { return std::find_if(arena.chunks.rbegin(), arena.chunks.rend(), [&](const std::shared_ptr<BdaFaultChunk>& chunk) { return chunk->slotBytes == slotBytes && !chunk->free.empty(); }); };
+    auto source = shared ? withFree() : arena.chunks.rend();
+    bool reclaimed = false;
+    if (shared && source == arena.chunks.rend() && GuestMemory::GpuMutex().HeldByThisThread()) {
+        std::vector<BdaResources*> idle;
+        for (auto* holder : arena.holders) {
+            if (!holder->privateSlot && holder->faultChunk->slotBytes == slotBytes && holder->lastUse <= arena.finished && faultSlotClean(holder->faultBytes())) idle.push_back(holder);
+        }
+        if (!idle.empty()) {
+            const auto reclaim = (idle.size() + 1) / 2;
+            std::nth_element(idle.begin(), idle.begin() + static_cast<std::ptrdiff_t>(reclaim - 1), idle.end(), [](const BdaResources* left, const BdaResources* right) { return left->lastUse < right->lastUse; });
+            for (std::size_t index = 0; index < reclaim; ++index) {
+                auto& holder = *idle[index];
+                holder.faultChunk->free.push_back(holder.faultOffset);
+                holder.faultChunk.reset();
+                arena.holders.erase(&holder);
+                --arena.counts.held;
+                ++arena.counts.reclaimed;
+            }
+            reclaimed = true;
+            source = withFree();
+        }
+    }
+    std::shared_ptr<BdaFaultChunk> chunk;
+    if (source != arena.chunks.rend()) {
+        chunk = *source;
+    } else {
+        const auto stride = shared ? faultStride(context, slotBytes) : slotBytes;
+        const auto slots = shared ? std::max<VkDeviceSize>(1, FaultChunkBytes / stride) : 1;
+        chunk = std::make_shared<BdaFaultChunk>();
+        VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        if (privateSlot) usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        chunk->buffer = std::make_unique<Buffer>(context, static_cast<std::size_t>(stride * slots), usage);
+        std::memset(chunk->buffer->Bytes().data(), 0, chunk->buffer->Bytes().size());
+        chunk->slots = static_cast<std::size_t>(slots);
+        chunk->slotBytes = slotBytes;
+        for (auto slot = slots; slot-- > 0;) chunk->free.push_back(slot * stride);
+        if (shared) arena.chunks.push_back(chunk);
+        arena.counts.slots += chunk->slots;
+        ++arena.counts.chunks;
+    }
+    arena.holders.insert(this);
+    faultOffset = chunk->free.back();
+    chunk->free.pop_back();
+    faultChunk = chunk;
+    if (writeStatsEnabled()) std::fprintf(stderr, "[bda-written] allocated slot=%llu bytes, chunk=%zu bytes, shared=%u\n", static_cast<unsigned long long>(slotBytes), chunk->buffer->Size(), static_cast<unsigned>(shared));
+    ++arena.counts.held;
+    if (retake) ++arena.counts.retaken;
+    bool spare = false;
+    for (auto it = arena.chunks.begin(); reclaimed && it != arena.chunks.end();) {
+        if ((*it)->free.size() != (*it)->slots || !std::exchange(spare, true)) {
+            ++it;
+            continue;
+        }
+        arena.counts.slots -= (*it)->slots;
+        --arena.counts.chunks;
+        dropped.push_back(std::move(*it));
+        it = arena.chunks.erase(it);
+    }
+    return true;
+}
+
+std::uint32_t BdaResources::StorePageSlots() {
+    static const std::uint32_t slots = [] {
+        const char* value = std::getenv("APS5_BDA_STORE_PAGES");
+        const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 1024ull;
+        return std::bit_ceil(static_cast<std::uint32_t>(std::clamp<unsigned long long>(parsed, 64, 65536)));
+    }();
+    return slots;
+}
+
+BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memory, bool reportOnly) : reportOnly(reportOnly), textureService(context.textureService) {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    static_assert(std::endian::native == std::endian::little);
+    Require(Abi::FaultBufferBytes <= context.limits.maxStorageBufferRange, "BDA fault buffer exceeds storage buffer range limit");
+    const auto spans = memory.AddressStoreSpans();
+    privateSlot = !spans.empty();
+    takeTable(context, memory);
+    if (!spans.empty()) {
+        pageSlots = StorePageSlots();
+        pageBase = spans.front().begin / Abi::StorePageBytes * Abi::StorePageBytes;
+        Require(spans.back().end - pageBase <= Abi::StorePageSpan, "heap mirrors stored through addresses that span more than 16 TiB are not implemented");
+        poolDevice = context.device;
+        if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Device() == context.device) pages = recorder->TakeStorePagePool(Abi::StorePagePoolBytes(pageSlots));
+        if (pages == nullptr) {
+            pages = std::make_unique<Buffer>(context, Abi::StorePagePoolBytes(pageSlots), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+            std::memset(pages->Bytes().data(), 0, Abi::StorePagePoolBytes(pageSlots));
+        }
+    }
+    if (pages != nullptr) buildStoreTargets(context, spans);
+    TakeFaultSlot(context);
+    attachStorePages();
+}
+
+void BdaResources::buildStoreTargets(const Context& context, const std::vector<GuestBufferMemory::StoreSpan>& spans) {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    const auto bytes = TableBytes();
+    Abi::Header header{};
+    Require(bytes.size() >= sizeof(header), "BDA store page targets without a page table");
+    std::memcpy(&header, bytes.data(), sizeof(header));
+    Require(header.entryBytes == sizeof(Abi::Range) && (bytes.size() - sizeof(header)) / sizeof(Abi::Range) >= header.count, "invalid BDA page table for the store page targets");
+    std::vector<Abi::Range> ranges(header.count);
+    if (!ranges.empty()) std::memcpy(ranges.data(), bytes.data() + sizeof(header), ranges.size() * sizeof(Abi::Range));
+    std::vector<std::uint64_t> words;
+    for (const auto& span : spans) {
+        if (!span.resident) continue;
+        auto range = std::upper_bound(ranges.begin(), ranges.end(), span.begin, [](std::uint64_t address, const Abi::Range& candidate) { return address < candidate.end; });
+        for (; range != ranges.end() && range->begin < span.end; ++range) {
+            const auto begin = std::max(span.begin, range->begin);
+            const auto end = std::min(span.end, range->end);
+            if (begin >= end || (range->permissions & Abi::Write) == 0) continue;
+            words.insert(words.end(), {begin, end, span.device + (begin - span.begin), range->begin, range->written, Abi::DecodeWrittenBlock(*range).bit, 0, 0});
+            ++targetCount;
+        }
+    }
+    if (targetCount == 0) return;
+    targets = std::make_unique<Buffer>(context, words.size() * sizeof(std::uint64_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    std::memcpy(targets->Bytes().data(), words.data(), words.size() * sizeof(std::uint64_t));
+}
+
+void BdaResources::Retable(const Context& context, const GuestBufferMemory& memory, Recorder& recorder) {
+    Require(table != nullptr, "BDA page table was not requested");
+    Require(targets == nullptr, "a BDA build with store page targets cannot take another page table");
+    recorder.Keep(table);
+    auto previous = std::move(table);
+    const auto previousBytes = std::exchange(tableBytes, 0);
+    const auto previousGuard = tableGuardSerial;
+    const auto previousWords = writtenWords;
+    table.reset();
+    try {
+        takeTable(context, memory);
+    } catch (...) {
+        table = std::move(previous);
+        tableBytes = previousBytes;
+        tableGuardSerial = previousGuard;
+        writtenWords = previousWords;
+        throw;
+    }
+}
+
+void BdaResources::takeTable(const Context& context, const GuestBufferMemory& memory) {
+    const bool trackWrites = memory.AllowsAddressStores();
     const auto cached = memory.CachedAddressTable();
     std::vector<ShaderRecompiler::BdaAbi::Range> built;
     if (!cached.has_value()) built = memory.AddressRanges();
-    const auto& ranges = cached.has_value() ? *cached->ranges : built;
+    const auto& addressRanges = cached.has_value() ? *cached->ranges : built;
     const auto serial = cached.has_value() ? cached->serial : 0;
+    auto guardSerial = MultisampleTargetRangeGeneration();
+    if (tableCacheEnabled() && serial != 0) {
+        auto& cache = Tables();
+        std::lock_guard lock(cache.mutex);
+        if (cache.device != context.device) {
+            cache.entries.clear();
+            cache.device = context.device;
+        }
+        for (auto it = cache.entries.begin(); it != cache.entries.end(); ++it) {
+            const auto key = std::pair{serial, guardSerial};
+            if (it->trackWrites != trackWrites || std::find(it->spaceKeys.begin(), it->spaceKeys.end(), key) == it->spaceKeys.end()) continue;
+            if (auto shared = it->buffer.lock(); shared != nullptr) {
+                tableBytes = shared->Bytes().size();
+                tableGuardSerial = guardSerial;
+                ++cache.hits;
+                ++cache.classes.spaceTables;
+                writtenWords = it->writtenWords;
+                table = std::move(shared);
+                cache.entries.splice(cache.entries.begin(), cache.entries, it);
+                return;
+            }
+            cache.entries.erase(it);
+            break;
+        }
+    }
+    auto filtered = ExcludeMultisampleTargetRanges(context.device, addressRanges, guardSerial);
+    tableGuardSerial = guardSerial;
+    const auto& ranges = filtered.has_value() ? *filtered : addressRanges;
     Require(ranges.size() <= std::numeric_limits<std::uint32_t>::max(), "BDA table range count overflow");
     Require(ranges.size() <= (std::numeric_limits<std::size_t>::max() - sizeof(ShaderRecompiler::BdaAbi::Header)) / sizeof(ShaderRecompiler::BdaAbi::Range), "BDA table size overflow");
     tableBytes = sizeof(ShaderRecompiler::BdaAbi::Header) + ranges.size() * sizeof(ShaderRecompiler::BdaAbi::Range);
@@ -150,27 +519,13 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
             cache.entries.clear();
             cache.device = context.device;
         }
-        if (serial != 0) {
-            for (auto it = cache.entries.begin(); it != cache.entries.end(); ++it) {
-                if (it->spaceSerial != serial) continue;
-                if (auto shared = it->buffer.lock(); shared != nullptr) {
-                    ++cache.hits;
-                    ++cache.classes.spaceTables;
-                    table = std::move(shared);
-                    cache.entries.splice(cache.entries.begin(), cache.entries, it);
-                    return;
-                }
-                cache.entries.erase(it);
-                break;
-            }
-        }
         hash = hashRanges(ranges);
         classifyFirstEntry(cache, hash, ranges);
         for (auto it = cache.entries.begin(); it != cache.entries.end();) {
             // Compare the hash before taking a strong reference: locking a non-matching entry's
             // buffer could make this thread its last owner (a concurrent reap releasing it) and
             // run the pool release under the cache mutex; expired() takes no reference.
-            if (it->hash != hash) {
+            if (it->trackWrites != trackWrites || it->hash != hash) {
                 if (it->buffer.expired()) {
                     it = cache.entries.erase(it);
                 } else {
@@ -186,9 +541,14 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
             }
             if (sameRanges(it->ranges, ranges)) {
                 ++cache.hits;
-                // An equal table of an earlier space (a rebuild that mapped the same ranges the
-                // same way): the next build of this space binds it by the serial.
-                if (serial != 0) it->spaceSerial = serial;
+                if (serial != 0) {
+                    const auto key = std::pair{serial, guardSerial};
+                    auto found = std::find(it->spaceKeys.begin(), it->spaceKeys.end(), key);
+                    if (found != it->spaceKeys.end()) it->spaceKeys.erase(found);
+                    it->spaceKeys.push_back(key);
+                    if (it->spaceKeys.size() > tableCacheEntries()) it->spaceKeys.erase(it->spaceKeys.begin());
+                }
+                writtenWords = it->writtenWords;
                 table = std::move(shared);
                 cache.entries.splice(cache.entries.begin(), cache.entries, it);
                 return;
@@ -197,11 +557,20 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
         }
     }
     Require(ShaderRecompiler::BdaAbi::RangesOrdered(ranges.data(), ranges.size()), "BDA table ranges do not ascend by begin");
-    for (const auto& range : ranges) Require((range.permissions & ShaderRecompiler::BdaAbi::Write) == 0 || range.end <= ShaderRecompiler::BdaAbi::WrittenAddressLimit, "a writable BDA range ends past the addresses the written-page record can hold");
+    std::vector<ShaderRecompiler::BdaAbi::Range> annotated;
+    writtenWords = 0;
+    if (trackWrites) {
+        annotated.assign(ranges.begin(), ranges.end());
+        ShaderRecompiler::BdaAbi::WrittenAssignment assignment{};
+        Require(ShaderRecompiler::BdaAbi::AssignWrittenBlocks(annotated.data(), annotated.size(), &assignment), "BDA written-page record exceeds the Vulkan storage buffer range");
+        writtenWords = assignment.words;
+        noteTableAssignment(annotated.size(), assignment);
+    }
+    const auto& uploaded = trackWrites ? annotated : ranges;
     table = std::make_shared<Buffer>(context, tableBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     const ShaderRecompiler::BdaAbi::Header header{ShaderRecompiler::BdaAbi::Version, static_cast<std::uint32_t>(ranges.size()), sizeof(ShaderRecompiler::BdaAbi::Range), 0};
     std::memcpy(table->Bytes().data(), &header, sizeof(header));
-    if (!ranges.empty()) std::memcpy(table->Bytes().data() + sizeof(header), ranges.data(), ranges.size() * sizeof(ranges.front()));
+    if (!uploaded.empty()) std::memcpy(table->Bytes().data() + sizeof(header), uploaded.data(), uploaded.size() * sizeof(uploaded.front()));
     if (tableCacheEnabled()) {
         std::lock_guard lock(cache.mutex);
         ++cache.misses;
@@ -209,7 +578,9 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
             cache.entries.clear();
             cache.device = context.device;
         }
-        cache.entries.push_front({hash, cached.has_value() ? ranges : std::move(built), table, serial});
+        auto cachedRanges = filtered.has_value() ? std::move(*filtered) : cached.has_value() ? *cached->ranges : std::move(built);
+        cache.entries.push_front({hash, std::move(cachedRanges), table, writtenWords, trackWrites, {}});
+        if (serial != 0) cache.entries.front().spaceKeys.emplace_back(serial, guardSerial);
         while (cache.entries.size() > tableCacheEntries()) cache.entries.pop_back();
     }
 }
@@ -229,8 +600,85 @@ VkDescriptorBufferInfo BdaResources::Table() const {
     return {table->Handle(), 0, tableBytes};
 }
 
+void BdaResources::attachStorePages() const {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    if (pages == nullptr) return;
+    auto* words = reinterpret_cast<std::uint32_t*>(faultBytes().data());
+    const auto address = pages->DeviceAddress();
+    words[Abi::StorePagesWord] = static_cast<std::uint32_t>(address);
+    words[Abi::StorePagesWord + 1] = static_cast<std::uint32_t>(address >> 32u);
+    words[Abi::StorePageBaseWord] = static_cast<std::uint32_t>(pageBase);
+    words[Abi::StorePageBaseWord + 1] = static_cast<std::uint32_t>(pageBase >> 32u);
+    words[Abi::StorePageSlotsWord] = pageSlots;
+    words[Abi::StorePageOverflowWord] = 0;
+}
+
+void BdaResources::RecordStorePageGather(Recorder& recorder) const {
+    if (pages == nullptr || targetCount == 0) return;
+    recorder.RecordStorePageGather(recorder.Commands(), {faultChunk->buffer->DeviceAddress() + faultOffset, pages->DeviceAddress(), targets->DeviceAddress(), pageBase, targetCount, pageSlots});
+}
+
+std::vector<GuestBufferMemory::StorePage> BdaResources::TakeStorePages() const {
+    return std::exchange(storePages, {});
+}
+
+void BdaResources::collectStorePages() const {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    if (pages == nullptr) return;
+    auto* faultWords = reinterpret_cast<std::uint32_t*>(faultBytes().data());
+    pagesOverflowed |= faultWords[Abi::StorePageOverflowWord] != 0;
+    faultWords[Abi::StorePageOverflowWord] = 0;
+    auto* bytes = pages->Bytes().data();
+    auto* words = reinterpret_cast<std::uint32_t*>(bytes);
+    for (std::uint32_t slot = 0; slot < pageSlots; ++slot) {
+        if (words[slot] == 0) continue;
+        GuestBufferMemory::StorePage page;
+        page.address = pageBase + (static_cast<std::uint64_t>(words[slot] - 1u) << Abi::StorePageShift);
+        auto* data = bytes + Abi::StorePageWord(pageSlots, slot) * sizeof(std::uint32_t);
+        auto* mask = words + Abi::StoreMaskWord(pageSlots, slot);
+        page.data.assign(data, data + Abi::StorePageBytes);
+        std::copy(mask, mask + Abi::StoreMaskWords, page.mask.begin());
+        std::memset(data, 0, Abi::StorePageBytes);
+        std::memset(mask, 0, Abi::StoreMaskWords * sizeof(std::uint32_t));
+        words[slot] = 0;
+        storePages.push_back(std::move(page));
+    }
+    if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Device() == poolDevice) recorder->KeepStorePagePool(std::move(pages));
+}
+
+std::span<const std::byte> BdaResources::TableBytes() const {
+    if (table == nullptr) return {};
+    return table->Bytes().first(tableBytes);
+}
+
+bool BdaResources::TableGuardCurrent(VkDevice device, std::span<const ShaderRecompiler::BdaAbi::Range> ranges) {
+    if (table == nullptr || tableGuardSerial == MultisampleTargetRangeGeneration()) return true;
+    auto generation = tableGuardSerial;
+    const auto filtered = ExcludeMultisampleTargetRanges(device, ranges, generation);
+    const auto expected = filtered.has_value() ? std::span<const ShaderRecompiler::BdaAbi::Range>(*filtered) : ranges;
+    const auto bytes = TableBytes();
+    ShaderRecompiler::BdaAbi::Header header{};
+    if (bytes.size() < sizeof(header)) return false;
+    std::memcpy(&header, bytes.data(), sizeof(header));
+    if (header.count != expected.size() || (bytes.size() - sizeof(header)) / sizeof(ShaderRecompiler::BdaAbi::Range) < expected.size()) return false;
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        ShaderRecompiler::BdaAbi::Range range{};
+        std::memcpy(&range, bytes.data() + sizeof(header) + index * sizeof(range), sizeof(range));
+        const auto& want = expected[index];
+        if (range.begin != want.begin || range.end != want.end || range.deviceAddress != want.deviceAddress || (range.permissions & ShaderRecompiler::BdaAbi::PermissionMask) != want.permissions) return false;
+    }
+    tableGuardSerial = generation;
+    return true;
+}
+
+void BdaResources::KeepBytes(Recorder& recorder) const {
+    if (faultChunk != nullptr) recorder.KeepBytes(faultChunk->buffer.get(), faultChunk->buffer->Size());
+    if (pages != nullptr) recorder.KeepBytes(pages.get(), pages->Size());
+    if (targets != nullptr) recorder.KeepBytes(targets.get(), targets->Size());
+}
+
 VkDescriptorBufferInfo BdaResources::Fault() const {
-    return {fault->Handle(), 0, ShaderRecompiler::BdaAbi::FaultBufferBytes};
+    return {faultChunk->buffer->Handle(), faultOffset, faultChunk->slotBytes};
 }
 
 namespace {
@@ -241,22 +689,42 @@ bool LoopGuardTripped() {
     return loopGuardTripped.load(std::memory_order_relaxed);
 }
 
-void BdaResources::CheckFault() const {
-    markWrittenPages();
+void BdaResources::CheckFault(const GuestBufferMemory* memory) const {
+    checkFault(*this, memory);
+}
+
+void BdaResources::CheckUse(const BdaResources* record) const {
+    const auto& checked = record != nullptr ? *record : *this;
+    if (checked.faultChunk == nullptr) return;
+    const struct Cleared {
+        std::span<std::byte> bytes;
+        ~Cleared() {
+            if (!faultSlotClean(bytes)) clearFaultSlot(bytes);
+        }
+    } cleared{checked.faultBytes()};
+    checkFault(checked);
+}
+
+void BdaResources::checkFault(const BdaResources& record, const GuestBufferMemory* memory) const {
+    if (record.faultChunk == nullptr) return;
+    record.collectStorePages();
+    if (!reportOnly) markWrittenPages(record, memory);
     ShaderRecompiler::BdaAbi::Fault report{};
-    std::memcpy(&report, fault->Bytes().data(), sizeof(report));
+    std::memcpy(&report, record.faultBytes().data(), sizeof(report));
     if (report.state == ShaderRecompiler::BdaAbi::FaultState::Empty) {
-        Require(static_cast<std::uint32_t>(report.reason) == 0 && report.address == 0 && report.bytes == 0 && report.stage == 0 && report.instruction == 0 && report.otherFaults == 0, "BDA fault record has data without publication");
-        checkSrtGuard();
+        Require(static_cast<std::uint32_t>(report.reason) == 0 && report.address == 0 && report.bytes == 0 && report.stage == 0 && report.instruction == 0 && report.claim == 0, "BDA fault record has data without publication");
+        if (record.pagesOverflowed) Require(false, "the GPU stored to more pages of resident heap mirrors in one use than the " + std::to_string(record.pageSlots) + " store pages hold (APS5_BDA_STORE_PAGES)");
+        if (!reportOnly) checkSrtGuard(record);
         return;
     }
-    Require(report.state == ShaderRecompiler::BdaAbi::FaultState::Ready && report.otherFaults <= 1, "incomplete or invalid BDA fault record");
+    Require(report.state == ShaderRecompiler::BdaAbi::FaultState::Ready && (report.claim & ~(ShaderRecompiler::BdaAbi::FaultClaimed | ShaderRecompiler::BdaAbi::FaultClaimOtherFaults)) == 0, "incomplete or invalid BDA fault record");
     Require(report.reason != ShaderRecompiler::BdaAbi::FaultReason::InvalidRectangle, "rect-list requires finite nondegenerate axis-aligned positions with equal positive W");
     if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::LoopLimit) {
         // APS5_LOOP_GUARD: the shader left a loop that ran past the guard; the dispatch result is kept.
         loopGuardTripped.store(true, std::memory_order_relaxed);
         std::fprintf(stderr, "[gpu] loop guard: the loop exit at pc 0x%x of shader 0x%llx ran past %u evaluations\n", report.instruction, static_cast<unsigned long long>(report.address), report.bytes);
-        std::memset(fault->Bytes().data(), 0, fault->Bytes().size());
+        std::memset(record.faultBytes().data(), 0, record.faultBytes().size());
+        record.attachStorePages();
         return;
     }
     if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::ImageTable) {
@@ -278,9 +746,38 @@ void BdaResources::CheckFault() const {
         }
         throw std::runtime_error(message.str());
     }
+    const auto stageTable = std::find_if(imageTables.begin(), imageTables.end(), [&](const ImageTableFaults& candidate) { return candidate.stage == report.stage; });
+    const std::uint64_t shaderAddress = stageTable != imageTables.end() ? stageTable->shader : 0u;
+    if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::BindlessRefused && textureService != nullptr) {
+        if (const auto rejection = textureService->Rejection(report.bytes + 1u); rejection.has_value()) {
+            std::ostringstream message;
+            message << "image table: shader 0x" << std::hex << shaderAddress << std::dec << " stage " << report.stage << " pc 0x" << std::hex << report.instruction << " selected the descriptor at 0x" << report.address << std::dec << " through the bindless heap " << *rejection;
+            throw std::runtime_error(message.str());
+        }
+    }
+    if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::BindlessMiss || report.reason == ShaderRecompiler::BdaAbi::FaultReason::BindlessRefused) {
+        Require(report.reason == ShaderRecompiler::BdaAbi::FaultReason::BindlessRefused || report.address == 0u, "invalid bindless image fault payload");
+        std::ostringstream message;
+        message << "bindless images: shader ";
+        if (shaderAddress != 0u) message << "0x" << std::hex << shaderAddress << std::dec;
+        else message << "address unavailable";
+        message << " stage " << report.stage << " pc 0x" << std::hex << report.instruction << std::dec;
+        if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::BindlessMiss) message << " missed in the device image table while its miss ring was full (" << report.bytes << " records), so the descriptor was not recorded";
+        else message << " selected the refused device image table entry " << report.bytes;
+        if (report.address != 0u) message << " (descriptor at 0x" << std::hex << report.address << std::dec << ")";
+        throw std::runtime_error(message.str());
+    }
     std::ostringstream message;
     if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::UnlinkedCall) {
         message << "shader stage " << report.stage << " called address 0x" << std::hex << report.address << " at program counter 0x" << report.instruction << ", which no linked callee of that call matches";
+        throw std::runtime_error(message.str());
+    }
+    if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::SplitState) {
+        message << "shader stage " << report.stage << ": a split table call part resumed a lane whose s" << report.bytes << " holds 0x" << std::hex << (report.address & 0xffffffffu) << ", but the part was compiled for the value 0x" << (report.address >> 32u) << " that the program sets before the loop, because only callees write that register";
+        throw std::runtime_error(message.str());
+    }
+    if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::StorePages) {
+        message << "BDA store at 0x" << std::hex << report.address << std::dec << " (" << report.bytes << " bytes, instruction 0x" << std::hex << report.instruction << std::dec << ") into a heap mirror found none of the " << pageSlots << " store pages free (APS5_BDA_STORE_PAGES)";
         throw std::runtime_error(message.str());
     }
     if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::WindowLaneSpill) {
@@ -301,7 +798,7 @@ void BdaResources::CheckFault() const {
         }
     }
     if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::Unaligned) {
-        if (report.otherFaults == 0) throw BdaUnalignedAccess(message.str(), report.instruction);
+        if (ShaderRecompiler::BdaAbi::OtherFaults(report) == 0) throw BdaUnalignedAccess(message.str(), report.instruction);
         message << "; a fault of another kind was recorded in the same dispatch";
     }
     throw std::runtime_error(message.str());
@@ -320,10 +817,10 @@ void BdaResources::SetSrtGuards(std::vector<SrtGuardFaults> guards) {
     srtGuards = std::move(guards);
 }
 
-void BdaResources::checkSrtGuard() const {
+void BdaResources::checkSrtGuard(const BdaResources& faults) const {
     namespace Abi = ShaderRecompiler::BdaAbi;
     std::uint32_t guard = 0;
-    std::memcpy(&guard, fault->Bytes().data() + Abi::SrtGuardWord * sizeof(std::uint32_t), sizeof(guard));
+    std::memcpy(&guard, faults.faultBytes().data() + Abi::SrtGuardWord * sizeof(std::uint32_t), sizeof(guard));
     if (guard == 0) return;
     const auto stage = guard >> Abi::SrtGuardStageShift;
     const auto record = guard & ((1u << Abi::SrtGuardStageShift) - 1u);
@@ -337,29 +834,63 @@ void BdaResources::checkSrtGuard() const {
     throw std::runtime_error(message.str());
 }
 
-void BdaResources::markWrittenPages() const {
+std::vector<std::pair<std::uint64_t, std::uint64_t>> BdaResources::TakeWrittenPages() const {
+    return std::exchange(writtenPages, {});
+}
+
+void BdaResources::markWrittenPages(const BdaResources& record, const GuestBufferMemory* memory) const {
     namespace Abi = ShaderRecompiler::BdaAbi;
-    auto* words = reinterpret_cast<std::uint32_t*>(fault->Bytes().data());
-    Require(words[Abi::WrittenOverflowWord] == 0, "more than " + std::to_string(Abi::WrittenPageSlots) + " chunks of " + std::to_string(Abi::WrittenChunkPages) + " pages stored to through the BDA table in one use are not implemented");
-    const auto count = words[Abi::WrittenCountWord];
-    if (count == 0) return;
-    Require(Abi::ForEachWrittenRange(words, [&](std::uint64_t begin, std::size_t bytes) {
-        const auto end = begin + bytes;
-        for (const auto& [base, size] : imageTableRanges) {
-            if (size != 0 && begin < base + size && base < end) {
-                std::ostringstream message;
-                message << "image table at 0x" << std::hex << base << " is written by its own dispatch";
-                Require(false, message.str());
-            }
+    const auto bytes = record.faultBytes();
+    if (bytes.size() < Abi::FaultBufferBytes) return;
+    auto* words = reinterpret_cast<std::uint32_t*>(bytes.data());
+    if (words[Abi::WrittenDirtyWord] == 0) return;
+    writtenPagesComplete = false;
+    const auto tableBytes = TableBytes();
+    Abi::Header header{};
+    Require(tableBytes.size() >= sizeof(header), "BDA written-page record without a page table");
+    std::memcpy(&header, tableBytes.data(), sizeof(header));
+    Require(header.entryBytes == sizeof(Abi::Range) && (tableBytes.size() - sizeof(header)) / sizeof(Abi::Range) >= header.count, "invalid BDA page table for the written-page record");
+    const auto wordCount = std::size_t{Abi::WrittenPoolWord} + writtenWords;
+    std::uint64_t markedPages = 0;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> collected;
+    const auto commitCollected = [&] {
+        if (collected.empty()) return;
+        if (memory != nullptr && memory->HasShadowOverlays()) memory->FilterShadowOverlayWrites(collected);
+        for (const auto& [begin, end] : collected) {
+            std::uint64_t order = 0;
+            static_cast<void>(GuestMemory::MarkPossiblyWritten(begin, static_cast<std::size_t>(end - begin), order));
+            writtenPagesGeneration = std::max(writtenPagesGeneration, order);
+            writtenPages.emplace_back(begin, end);
         }
-        GuestMemory::MarkPossiblyWritten(begin, bytes);
-    }), "invalid BDA written-page record");
-    for (std::uint32_t claim = 0; claim < count; ++claim) {
-        const auto slot = words[Abi::WrittenListWord + claim];
-        words[Abi::WrittenSlotsWord + 2 * slot] = 0;
-        words[Abi::WrittenSlotsWord + 2 * slot + 1] = 0;
+        collected.clear();
+    };
+    const auto pagesOf = [](std::uint64_t begin, std::size_t size) { return ((begin + size - 1) >> Abi::WrittenPageShift) - (begin >> Abi::WrittenPageShift) + 1; };
+    Require(Abi::WrittenBufferBytes(writtenWords) <= bytes.size(), "BDA written-page record is smaller than its table");
+    const auto started = writeStatsEnabled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    for (std::uint32_t index = 0; index < header.count; ++index) {
+        Abi::Range range{};
+        std::memcpy(&range, tableBytes.data() + sizeof(header) + index * sizeof(range), sizeof(range));
+        if (range.written == 0) continue;
+        Require(Abi::ForEachWrittenRange(words, wordCount, range, [&](std::uint64_t begin, std::size_t size) {
+            const auto end = begin + size;
+            for (const auto& [base, length] : imageTableRanges) {
+                if (length != 0 && begin < base + length && base < end) {
+                    commitCollected();
+                    std::ostringstream message;
+                    message << "image table at 0x" << std::hex << base << " is written by its own dispatch";
+                    Require(false, message.str());
+                }
+            }
+            collected.emplace_back(begin, end);
+            markedPages += pagesOf(begin, size);
+        }), "invalid BDA written-page record");
     }
-    words[Abi::WrittenCountWord] = 0;
+    commitCollected();
+    writtenPagesComplete = true;
+    std::memset(words + Abi::WrittenPoolWord, 0, static_cast<std::size_t>(writtenWords) * sizeof(std::uint32_t));
+    std::memset(words + Abi::WrittenPageMapWord, 0, Abi::WrittenPageMapWords * sizeof(std::uint32_t));
+    words[Abi::WrittenDirtyWord] = 0;
+    if (writeStatsEnabled()) noteDispatchWrites(markedPages, writtenWords, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()));
 }
 
 }

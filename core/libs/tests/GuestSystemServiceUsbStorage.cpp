@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -37,6 +38,16 @@ std::string Utf8(const std::filesystem::path& path) {
     return std::string(text.begin(), text.end());
 }
 
+template<typename TCall>
+bool Throws(TCall call) {
+    try {
+        static_cast<void>(call());
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("sceUsbStorageRequestMapWSB: nonzero flags or a nonzero fourth argument are not implemented") != std::string_view::npos;
+    }
+    return false;
+}
+
 void SetPassthrough(bool enabled) {
 #ifdef _WIN32
     Require(_putenv_s("APS5_USB_STORAGE_PASSTHROUGH", enabled ? "1" : "") == 0, "set the passthrough switch");
@@ -53,11 +64,17 @@ void TestNoDevice() {
     Require(sceSystemServiceUsbStorageGetDeviceList(nullptr, &count) == UsbStorage::InvalidArgument, "the alias refuses a null device list");
     UsbStorageDeviceInfo info{};
     Require(sceSystemServiceUsbStorageGetDeviceInfo(0, &info) == UsbStorage::DeviceNotFound, "the alias finds no device info");
+    char shellMountPoint[UsbStorage::MountPointSize]{};
+    Require(sceUsbStorageGetMountPointOfShellCore(0, nullptr) == UsbStorage::InvalidArgument, "get shell mount point null buffer");
+    Require(sceUsbStorageGetMountPointOfShellCore(0, shellMountPoint) == UsbStorage::DeviceNotFound, "get shell mount point no device");
     std::uint8_t exists = 1;
     Require(sceSystemServiceUsbStorageIsExist(0, "/mnt/usb0", &exists) == true && exists == 0, "the alias reports no device");
     char mountPoint[UsbStorage::MountPointSize];
     std::uint64_t mountId = 0;
     Require(sceSystemServiceUsbStorageRequestMap(0, "/", 0, 0, mountPoint, &mountId) == UsbStorage::DeviceNotFound, "the alias maps no device");
+    std::int32_t status = 0x5a5a5a5a;
+    Require(sceSystemServiceUsbStorageRequestMapWSB(0, "/", 0, 0, mountPoint, &status) == UsbStorage::DeviceNotFound, "the WSB alias maps no device");
+    Require(status == 0x5a5a5a5a, "the WSB alias wrote a status without a device");
     Require(sceSystemServiceUsbStorageRequestUnmap(0, nullptr) == UsbStorage::InvalidArgument, "the alias refuses a null unmap");
     std::int32_t fd = -1;
     std::uint64_t bufferSize = 0;
@@ -96,7 +113,20 @@ void TestDevice() {
     std::uint64_t mountId = 1;
     Require(sceSystemServiceUsbStorageRequestMap(0, "/", 0, 0, mountPoint, &mountId) == 0, "map the device through the alias");
     Require(std::string_view(mountPoint) == "/mnt/usb0" && mountId == 0, "the alias returns the mount point");
+    char shellMountPoint[UsbStorage::MountPointSize]{};
+    Require(sceUsbStorageGetMountPointOfShellCore(0, nullptr) == UsbStorage::InvalidArgument, "get shell mount point null buffer with device");
+    Require(sceUsbStorageGetMountPointOfShellCore(0, shellMountPoint) == 0, "get shell mount point device 0");
+    Require(std::string_view(shellMountPoint) == "/mnt/usb0", "get shell mount point value");
     Require(sceSystemServiceUsbStorageRequestUnmap(0, "/mnt/usb0") == 0, "unmap the device through the alias");
+    std::int32_t statuses[2] = {0x5a5a5a5a, 0x5a5a5a5a};
+    Require(sceSystemServiceUsbStorageRequestMapWSB(0, "/", 0, 0, mountPoint, statuses) == 0, "map the device through the WSB alias");
+    Require(std::string_view(mountPoint) == "/mnt/usb0" && statuses[0] == 0 && statuses[1] == 0x5a5a5a5a,
+            "the WSB alias returns the mount point and writes a 32-bit status");
+    Require(Throws([&] { sceSystemServiceUsbStorageRequestMapWSB(0, "/", 0, 1, mountPoint, statuses); }) && statuses[0] == 0 && statuses[1] == 0x5a5a5a5a,
+            "the WSB alias accepted a nonzero fourth argument");
+    Require(sceSystemServiceUsbStorageRequestUnmap(0, "/mnt/usb0") == 0, "unmap the device mapped through the WSB alias");
+    Require(sceSystemServiceUsbStorageRequestMapWSB(0, nullptr, 0, 0, nullptr, nullptr) == 0, "map the device root through the WSB alias without outputs");
+    Require(sceSystemServiceUsbStorageRequestUnmap(0, "/mnt/usb0") == 0, "unmap the device root mapped through the WSB alias");
     std::int32_t fd = -1;
     std::uint64_t bufferSize = 0;
     Require(sceSystemServiceUsbStorageGetdentsOpen(0, &fd, &bufferSize) == 0 && bufferSize == 0x8000, "open a scan through the alias");

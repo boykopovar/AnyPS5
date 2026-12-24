@@ -1,15 +1,19 @@
 #include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libSceNet/include/Net.hpp"
 #include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
 #include "prx/libSceAmpr/include/Api.hpp"
 #include "prx/libkernel/Pthread/include/Cond.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include "prx/libkernel/Pthread/include/Mutex.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/RemoveTree.hpp"
+#include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "SceTypes.hpp"
@@ -17,7 +21,10 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <limits>
+#include <mutex>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,6 +37,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -40,20 +48,89 @@
 #endif
 #ifndef _WIN32
 #include <cerrno>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
 
+#ifdef _WIN32
+std::vector<std::filesystem::path> longTree;
+#endif
+
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (!condition) {
         std::fprintf(stderr, "Kernel sys check failed at line %u (guest errno %d)\n", location.line(), *__error_nid_postfix());
+#ifdef _WIN32
+        for (auto entry = longTree.rbegin(); entry != longTree.rend(); ++entry) {
+            const auto path = LR"(\\?\)" + std::filesystem::absolute(*entry).wstring();
+            if (::RemoveDirectoryW(path.c_str()) == FALSE) ::DeleteFileW(path.c_str());
+        }
+#endif
         std::abort();
     }
 }
 
 int Error() {
     return *__error_nid_postfix();
+}
+
+void WriteHostSentinel(const std::filesystem::path& path) {
+    {
+        std::ofstream out(path);
+        out << "HOST-SECRET";
+    }
+    std::error_code status;
+    Require(std::filesystem::is_regular_file(path, status) && std::filesystem::file_size(path, status) == 11 && !status);
+}
+
+template <typename Callable>
+bool Faults(const char* function, Callable&& callable) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t length = std::strlen(function);
+        return std::strncmp(message, function, length) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
+void ThreadAndSessionTests(int descriptor) {
+    PthreadMutex mutex = nullptr;
+    Require(scePthreadMutexIsowned(&mutex) == 0);
+    Require(scePthreadMutexInit(&mutex, nullptr, "isowned") == 0);
+    Require(scePthreadMutexIsowned(&mutex) == 0);
+    Require(scePthreadMutexLock(&mutex) == 0);
+    Require(scePthreadMutexIsowned(&mutex) == SceKernelError(1));
+    int fromOther = -1;
+    std::thread([&] { fromOther = scePthreadMutexIsowned(&mutex); }).join();
+    Require(fromOther == 0);
+    Require(scePthreadMutexUnlock(&mutex) == 0);
+    Require(scePthreadMutexIsowned(&mutex) == 0);
+    Require(scePthreadMutexDestroy(&mutex) == 0);
+    Require(scePthreadMutexIsowned(&mutex) == 0);
+
+    const char record[] = "trace";
+    *__error_nid_postfix() = 0;
+    Require(utrace_nid_postfix(record, sizeof(record)) == 0 && Error() == 0);
+    Require(utrace_nid_postfix(nullptr, 0) == 0);
+    Require(utrace_nid_postfix(nullptr, 4096) == 0 && Error() == 0);
+
+    const int session = getsid_nid_postfix(0);
+    Require(session > 0);
+    Require(tcsetsid_nid_postfix(descriptor, session + 1) == -1 && Error() == 22);
+    Require(tcsetsid_nid_postfix(-1, session + 1) == -1 && Error() == 22);
+    Require(tcsetsid_nid_postfix(descriptor, session) == -1 && Error() == 25);
+    Require(tcsetsid_nid_postfix(-1, session) == -1 && Error() == 9);
+    const int socketDescriptor = socket_nid_postfix(2, 2, 0);
+    Require(socketDescriptor >= 0);
+    Require(tcsetsid_nid_postfix(socketDescriptor, session) == -1 && Error() == 49);
+    Require(close_nid_postfix(socketDescriptor) == 0);
+    int localPair[2] = {-1, -1};
+    Require(socketpair_nid_postfix(1, 1, 0, localPair) == 0);
+    Require(tcsetsid_nid_postfix(localPair[0], session) == -1 && Error() == 45);
+    Require(close_nid_postfix(localPair[0]) == 0 && close_nid_postfix(localPair[1]) == 0);
 }
 
 bool ChrootThrows(const std::string& path) {
@@ -76,7 +153,18 @@ bool ThrowsNaming(Call call, const char* text) {
     return false;
 }
 
-#ifndef _WIN32
+#ifdef _WIN32
+unsigned long LinkCount(const std::string& path) {
+    const HANDLE link = CreateFileW(std::filesystem::path(path).c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    Require(link != INVALID_HANDLE_VALUE);
+    BY_HANDLE_FILE_INFORMATION information{};
+    const bool read = GetFileInformationByHandle(link, &information) != 0;
+    CloseHandle(link);
+    Require(read);
+    return information.nNumberOfLinks;
+}
+#else
 nlink_t LinkCount(const std::string& path) {
     struct stat status {};
     Require(::lstat(path.c_str(), &status) == 0);
@@ -84,10 +172,69 @@ nlink_t LinkCount(const std::string& path) {
 }
 #endif
 
+std::string LinkTarget(const std::string& path) {
+    char buffer[256]{};
+    const std::int64_t length = readlink_nid_postfix(path.c_str(), buffer, sizeof(buffer));
+    Require(length > 0);
+    return std::string(buffer, static_cast<std::size_t>(length));
+}
+
+#ifndef _WIN32
+void LinkPermissionErrorTests(const std::filesystem::path& root, const std::string& file) {
+    if (geteuid() == 0) return;
+    const auto denied = root / "link-denied";
+    Require(std::filesystem::create_directory(denied));
+    const auto originalPermissions = std::filesystem::status(denied).permissions();
+    std::filesystem::permissions(denied, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+    if (::access(denied.c_str(), W_OK) == 0) {
+        std::filesystem::permissions(denied, originalPermissions);
+        Require(std::filesystem::remove(denied));
+        return;
+    }
+    const auto created = (denied / "new.txt").string();
+    const auto symbolic = (root / "link-permission-source").string();
+    Require(symlink_nid_postfix("owned.txt", symbolic.c_str()) == 0);
+    const int result = link_nid_postfix(file.c_str(), created.c_str());
+    const int error = Error();
+    const int nofollowResult = linkat_nid_postfix(-100, symbolic.c_str(), -100, created.c_str(), 0);
+    const int nofollowError = Error();
+    std::filesystem::permissions(denied, originalPermissions);
+    Require(result == -1 && error == 13);
+    Require(nofollowResult == -1 && nofollowError == 13);
+    Require(std::filesystem::remove(symbolic) && std::filesystem::remove(denied));
+}
+
+void SymlinkPermissionErrorTests(const std::filesystem::path& root) {
+    if (geteuid() == 0) return;
+    const auto denied = root / "symlink-denied";
+    Require(std::filesystem::create_directory(denied));
+    const auto originalPermissions = std::filesystem::status(denied).permissions();
+    std::filesystem::permissions(denied, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+    if (::access(denied.c_str(), W_OK) == 0) {
+        std::filesystem::permissions(denied, originalPermissions);
+        Require(std::filesystem::remove(denied));
+        return;
+    }
+    const auto created = (denied / "new.link").string();
+    const int result = symlink_nid_postfix("owned.txt", created.c_str());
+    const int error = Error();
+    const int atResult = symlinkat_nid_postfix("owned.txt", -100, created.c_str());
+    const int atError = Error();
+    std::filesystem::permissions(denied, originalPermissions);
+    Require(result == -1 && error == 13);
+    Require(atResult == -1 && atError == 13);
+    Require(std::filesystem::remove(denied));
+}
+#endif
+
 void OwnershipAndLinkTests(const std::filesystem::path& root) {
     constexpr std::uint32_t Unchanged = 0xFFFFFFFFu;
     const auto file = (root / "owned.txt").string();
     std::ofstream(file).put('x');
+#ifndef _WIN32
+    LinkPermissionErrorTests(root, file);
+    SymlinkPermissionErrorTests(root);
+#endif
     const auto missing = (root / "missing.txt").string();
     const auto throughFile = file + "/inner";
     const auto linked = (root / "linked.txt").string();
@@ -152,27 +299,31 @@ void OwnershipAndLinkTests(const std::filesystem::path& root) {
         Require(lchown_nid_postfix(dangling.c_str(), 0, 0) == 0);
         Require(fchownat_nid_postfix(-100, dangling.c_str(), 0, 0, 0) == -1 && Error() == 2);
         Require(fchownat_nid_postfix(-100, dangling.c_str(), 0, 0, 0x200) == 0);
-#ifndef _WIN32
         const auto symbolicCopy = (root / "copy.link").string();
         const auto danglingCopy = (root / "dangling.copy").string();
         Require(linkat_nid_postfix(-100, symbolic.c_str(), -100, symbolicCopy.c_str(), 0) == 0);
-        Require(std::filesystem::read_symlink(symbolicCopy) == "owned.txt" && LinkCount(symbolic) == 2);
+        Require(LinkTarget(symbolicCopy) == "owned.txt" && LinkCount(symbolic) == 2);
         Require(std::filesystem::hard_link_count(file) == 2);
         Require(linkat_nid_postfix(directory, "dangling.link", directory, "dangling.copy", 0) == 0);
-        Require(std::filesystem::read_symlink(danglingCopy) == "missing.txt" && LinkCount(dangling) == 2);
+        Require(LinkTarget(danglingCopy) == "missing.txt" && LinkCount(dangling) == 2);
         Require(linkat_nid_postfix(-100, dangling.c_str(), -100, other.c_str(), 0x400) == -1 && Error() == 2);
         Require(linkat_nid_postfix(-100, symbolic.c_str(), -100, linked.c_str(), 0) == -1 && Error() == 17);
         Require(linkat_nid_postfix(-100, symbolic.c_str(), -100, (missing + "/inner").c_str(), 0) == -1 && Error() == 2);
         Require(linkat_nid_postfix(-100, symbolic.c_str(), -100, (throughFile + "/inner").c_str(), 0) == -1 && Error() == 20);
         Require(LinkCount(symbolic) == 2 && !std::filesystem::exists(std::filesystem::symlink_status(other)));
+        Require(unlink_nid_postfix(symbolicCopy.c_str()) == 0 && unlink_nid_postfix(danglingCopy.c_str()) == 0);
+        Require(LinkCount(symbolic) == 1 && LinkCount(dangling) == 1 && std::filesystem::hard_link_count(file) == 2);
         const auto folder = root / "folder";
         const auto folderLink = (root / "folder.link").string();
-        const auto folderCopy = (root / "folder.copy").string();
         Require(std::filesystem::create_directory(folder) && symlink_nid_postfix("folder", folderLink.c_str()) == 0);
         Require(linkat_nid_postfix(-100, folderLink.c_str(), -100, other.c_str(), 0x400) == -1 && Error() == 1);
+#ifdef _WIN32
+        Require(RemoveDirectoryW(std::filesystem::path(folderLink).c_str()) != 0 && std::filesystem::remove(folder));
+#else
+        const auto folderCopy = (root / "folder.copy").string();
         Require(linkat_nid_postfix(-100, folderLink.c_str(), -100, folderCopy.c_str(), 0) == 0);
-        Require(std::filesystem::read_symlink(folderCopy) == "folder" && LinkCount(folderLink) == 2);
-        Require(std::filesystem::remove(symbolicCopy) && std::filesystem::remove(danglingCopy) && std::filesystem::remove(folderCopy));
+        Require(LinkTarget(folderCopy) == "folder" && LinkCount(folderLink) == 2);
+        Require(std::filesystem::remove(folderCopy));
         Require(std::filesystem::remove(folderLink) && std::filesystem::remove(folder));
 #endif
         Require(linkat_nid_postfix(-100, symbolic.c_str(), -100, other.c_str(), 0x400) == 0);
@@ -283,6 +434,7 @@ void CheckUnreadablePaths(const std::string& renameSource, int directory) {
     posixFault([&] { return lutimes_nid_postfix(paths.Unreadable(), nullptr); });
     posixFault([&] { return readlink_nid_postfix(paths.Unreadable(), linkBuffer, sizeof(linkBuffer)); });
     posixFault([&] { return pathconf_nid_postfix(paths.Unreadable(), 4); });
+    posixFault([&] { return chroot_nid_postfix(paths.Unreadable()); });
     posixFault([&] { return link_nid_postfix(paths.Unreadable(), "unused-link"); });
     posixFault([&] { return link_nid_postfix(renameSource.c_str(), paths.Unreadable()); });
     posixFault([&] { return symlink_nid_postfix(paths.Unreadable(), "unused-symlink"); });
@@ -310,13 +462,10 @@ void CheckUnreadablePaths(const std::string& renameSource, int directory) {
     Require(link_nid_postfix("missing", paths.Unreadable()) == -1 && Error() == 2);
     posixFault([&] { return shm_open_nid_postfix(paths.Unreadable(), SCE_KERNEL_O_RDWR, 0600); });
     posixFault([&] { return shm_unlink_nid_postfix(paths.Unreadable()); });
-    posixFault([&] { return kldfind_nid_postfix(paths.Unreadable()); });
-    posixFault([&] { return kldstat_nid_postfix(1, paths.Unreadable()); });
-    posixFault([&] { return kldstat_nid_postfix(1, paths.Boundary()); });
-    const std::int32_t statVersion = 1056;
-    std::memcpy(paths.Unreadable() - sizeof(statVersion), &statVersion, sizeof(statVersion));
+    posixFault([&] { return kldload_nid_postfix(paths.Unreadable()); });
+    posixFault([&] { return mount_nid_postfix(paths.Unreadable(), "/mnt", 0, nullptr); });
     *__error_nid_postfix() = 0;
-    Require(kldstat_nid_postfix(1, paths.Unreadable() - sizeof(statVersion)) == -1 && Error() == 2);
+    Require(unmount_nid_postfix(paths.Unreadable(), 0) == -1 && Error() == 1);
     Require(sceKernelOpen(paths.Unreadable(), SCE_KERNEL_O_RDONLY, 0) == KernelFault);
     Require(sceKernelStat(paths.Unreadable(), &status) == KernelFault);
     Require(sceKernelMkdir(paths.Unreadable(), 0755) == KernelFault);
@@ -333,14 +482,14 @@ void CheckUnreadablePaths(const std::string& renameSource, int directory) {
 
 void CheckSymlinkTargetRestrictions(const std::filesystem::path& root) {
     const auto created = (root / "rejected").string();
-    for (const auto& target : {std::string(".."), std::string("../x"), std::string("a/../b"), std::string("a/../../x"), std::string("/abs")})
+    for (const auto& target : {std::string("a/../b"), std::string("a/../../x"), std::string("/abs")})
         Require(SymlinkTargetThrows(target.c_str(), created));
 #ifdef _WIN32
     for (const auto& target : {std::string("C:/"), std::string("\\\\server\\share")})
         Require(SymlinkTargetThrows(target.c_str(), created));
 #endif
     const auto links = [](const std::string& created, const char* target) {
-        char buffer[16];
+        char buffer[64];
         const auto length = std::strlen(target);
         return readlink_nid_postfix(created.c_str(), buffer, sizeof(buffer)) == static_cast<std::int64_t>(length) &&
             std::memcmp(buffer, target, length) == 0;
@@ -354,10 +503,90 @@ void CheckSymlinkTargetRestrictions(const std::filesystem::path& root) {
         const auto ellipsis = (root / "accepted-ellipsis").string();
         Require(symlink_nid_postfix("...", ellipsis.c_str()) == 0 && links(ellipsis, "..."));
         Require(RemoveSymlink(nested) && RemoveSymlink(dots) && RemoveSymlink(ellipsis));
+        const auto climb = root / "climb";
+        Require(std::filesystem::create_directories(climb / "deeper"));
+        const auto readsFile = [](const std::string& link) {
+            const int fd = sceKernelOpen(link.c_str(), SCE_KERNEL_O_RDONLY, 0);
+            char byte = 0;
+            const bool read = fd >= 0 && sceKernelRead(fd, &byte, 1) == 1 && byte == 'x';
+            return fd >= 0 && sceKernelClose(fd) == 0 && read;
+        };
+        const auto up = (climb / "up").string();
+        Require(symlink_nid_postfix("../file.txt", up.c_str()) == 0 && links(up, "../file.txt") && readsFile(up));
+        const auto inner = (climb / "inner").string();
+        Require(symlink_nid_postfix("deeper/../../file.txt", inner.c_str()) == 0 && links(inner, "deeper/../../file.txt") && readsFile(inner));
+        const auto parent = (climb / "parent").string();
+        Require(symlink_nid_postfix("..", parent.c_str()) == 0 && links(parent, "..") && readsFile((climb / "parent" / "file.txt").string()));
+        const auto parentDangling = (climb / "dangling").string();
+        Require(symlink_nid_postfix("../missing/x", parentDangling.c_str()) == 0 && links(parentDangling, "../missing/x"));
+        const auto mount = "/anyps5-symlink-climb-mount";
+        AddPathAlias_nid_no_patch(mount, std::filesystem::absolute(climb).string().c_str());
+        Require(symlink_nid_postfix("deeper/../up", (std::string(mount) + "/kept").c_str()) == 0 && readsFile((climb / "kept").string()));
+        RemovePathAlias_nid_no_patch(mount);
+        Require(RemoveSymlink(up) && RemoveSymlink(inner) && RemoveSymlink(parent) && RemoveSymlink(parentDangling));
+        Require(RemoveSymlink((climb / "kept").string()));
+        Require(std::filesystem::remove(climb / "deeper") && std::filesystem::remove(climb));
     } else {
         Require(link == -1 && Error() == 1);
         std::fprintf(stderr, "symbolic links unavailable: the symlink target success cases not tested\n");
     }
+}
+
+void CheckLinkSymbolicLinkLimit(const std::filesystem::path& root) {
+    const auto chain = root / "link-chain";
+    const auto folder = chain / "folder";
+    Require(std::filesystem::create_directories(folder));
+    std::ofstream((chain / "file.txt").string()).put('x');
+    std::ofstream((folder / "file.txt").string()).put('x');
+    const auto at = [&](const std::string& name) { return (chain / name).string(); };
+    const auto fileLink = [](int index) { return "file" + std::to_string(index); };
+    const auto folderLink = [](int index) { return "folder" + std::to_string(index); };
+    const int first = symlink_nid_postfix("file.txt", at(fileLink(1)).c_str());
+    if (first != 0) {
+        Require(first == -1 && Error() == 1);
+        std::fprintf(stderr, "symbolic links unavailable: the link chain limit not tested\n");
+        Require(std::filesystem::remove(folder / "file.txt") && std::filesystem::remove(folder));
+        Require(std::filesystem::remove(chain / "file.txt") && std::filesystem::remove(chain));
+        return;
+    }
+    Require(symlink_nid_postfix("folder", at(folderLink(1)).c_str()) == 0);
+    for (int index = 2; index <= 33; ++index) {
+        Require(symlink_nid_postfix(fileLink(index - 1).c_str(), at(fileLink(index)).c_str()) == 0);
+        Require(symlink_nid_postfix(folderLink(index - 1).c_str(), at(folderLink(index)).c_str()) == 0);
+    }
+    const auto copy = at("copy.txt");
+    const auto linksTo = [&](const std::string& source, const std::string& created, const std::filesystem::path& file, const std::filesystem::path& createdFile) {
+        const bool linked = link_nid_postfix(source.c_str(), created.c_str()) == 0 && std::filesystem::hard_link_count(file) == 2;
+        return linked && std::filesystem::remove(createdFile);
+    };
+    const auto refused = [](int result) { return result == -1 && Error() == 62; };
+    Require(linksTo(at(fileLink(32)), copy, chain / "file.txt", copy));
+    Require(refused(link_nid_postfix(at(fileLink(33)).c_str(), copy.c_str())));
+    Require(refused(linkat_nid_postfix(-100, at(fileLink(33)).c_str(), -100, copy.c_str(), 0x400)));
+    Require(linkat_nid_postfix(-100, at(fileLink(33)).c_str(), -100, copy.c_str(), 0) == 0 && RemoveSymlink(copy));
+    Require(linksTo(at(folderLink(32) + "/file.txt"), copy, folder / "file.txt", copy));
+    Require(refused(link_nid_postfix(at(folderLink(33) + "/file.txt").c_str(), copy.c_str())));
+    Require(refused(linkat_nid_postfix(-100, at(folderLink(33) + "/file.txt").c_str(), -100, copy.c_str(), 0)));
+    Require(symlink_nid_postfix("file.txt", (folder / "inner").string().c_str()) == 0);
+    Require(linksTo(at(folderLink(31) + "/inner"), copy, folder / "file.txt", copy));
+    Require(refused(link_nid_postfix(at(folderLink(32) + "/inner").c_str(), copy.c_str())));
+    Require(RemoveSymlink((folder / "inner").string()));
+    Require(linksTo(at("file.txt"), at(folderLink(32) + "/created.txt"), chain / "file.txt", folder / "created.txt"));
+    Require(refused(link_nid_postfix(at("file.txt").c_str(), at(folderLink(33) + "/created.txt").c_str())));
+    Require(refused(linkat_nid_postfix(-100, at("file.txt").c_str(), -100, at(folderLink(33) + "/created.txt").c_str(), 0x400)));
+#ifndef _WIN32
+    const int chainDirectory = sceKernelOpen(chain.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(chainDirectory >= 0);
+    const auto belowMissing = "missing/../" + fileLink(33);
+    Require(linkat_nid_postfix(chainDirectory, belowMissing.c_str(), -100, copy.c_str(), 0x400) == -1 && Error() == 2);
+    const auto belowFile = "file.txt/../" + fileLink(33);
+    Require(linkat_nid_postfix(chainDirectory, belowFile.c_str(), -100, copy.c_str(), 0x400) == -1 && Error() == 20);
+    Require(sceKernelClose(chainDirectory) == 0);
+#endif
+    Require(!std::filesystem::exists(copy) && !std::filesystem::exists(folder / "created.txt"));
+    for (int index = 1; index <= 33; ++index) Require(RemoveSymlink(at(fileLink(index))) && RemoveSymlink(at(folderLink(index))));
+    Require(std::filesystem::remove(folder / "file.txt") && std::filesystem::remove(folder));
+    Require(std::filesystem::remove(chain / "file.txt") && std::filesystem::remove(chain));
 }
 
 UserUcontext sigreturnContext{};
@@ -368,6 +597,42 @@ volatile std::uint32_t sigreturnMxcsr = 0;
 std::uint32_t RoundingAndMasks(std::uint32_t mxcsr) {
     return mxcsr & ~0x3fu;
 }
+
+#ifndef _WIN32
+void CheckLinkPreflightPermissions(const std::filesystem::path& root) {
+    if (::geteuid() == 0) return;
+    const auto sourceDirectory = root / "link-source-no-search";
+    Require(std::filesystem::create_directory(sourceDirectory));
+    const auto source = sourceDirectory / "source.txt";
+    std::ofstream(source).put('x');
+    const auto originalPermissions = std::filesystem::status(sourceDirectory).permissions();
+    std::filesystem::permissions(sourceDirectory, std::filesystem::perms::none);
+    if (::access(sourceDirectory.c_str(), X_OK) == 0) {
+        std::filesystem::permissions(sourceDirectory, originalPermissions);
+        Require(std::filesystem::remove(source) && std::filesystem::remove(sourceDirectory));
+        return;
+    }
+    const auto nativeSourceDestination = root / "link-source-native.txt";
+    const auto guestSourceDestination = root / "link-source-guest.txt";
+    Require(::link(source.c_str(), nativeSourceDestination.c_str()) == -1 && errno == EACCES);
+    Require(link_nid_postfix(source.string().c_str(), guestSourceDestination.string().c_str()) == -1 && Error() == 13);
+    std::filesystem::permissions(sourceDirectory, originalPermissions);
+    Require(std::filesystem::remove(source) && std::filesystem::remove(sourceDirectory));
+
+    const auto destinationDirectory = root / "link-destination-no-search";
+    Require(std::filesystem::create_directory(destinationDirectory));
+    const auto accessible = root / "link-accessible.txt";
+    std::ofstream(accessible).put('x');
+    const auto destinationPermissions = std::filesystem::status(destinationDirectory).permissions();
+    std::filesystem::permissions(destinationDirectory, std::filesystem::perms::none);
+    const auto nativeDestination = destinationDirectory / "native.txt";
+    const auto guestDestination = destinationDirectory / "guest.txt";
+    Require(::link(accessible.c_str(), nativeDestination.c_str()) == -1 && errno == EACCES);
+    Require(linkat_nid_postfix(-100, accessible.string().c_str(), -100, guestDestination.string().c_str(), 0) == -1 && Error() == 13);
+    std::filesystem::permissions(destinationDirectory, destinationPermissions);
+    Require(std::filesystem::remove(accessible) && std::filesystem::remove(destinationDirectory));
+}
+#endif
 
 void SetContextMxcsr(UserUcontext& context, std::uint32_t mxcsr) {
     std::memcpy(reinterpret_cast<std::uint8_t*>(context.mcontext.fpstate) + 24, &mxcsr, sizeof(mxcsr));
@@ -434,6 +699,13 @@ void CheckSigreturn() {
     _mm_setcsr(savedMxcsr);
 }
 
+void CheckReboot() {
+    for (const int options : {std::numeric_limits<std::int32_t>::min(), -1, 0, 1, 2, 0x10000, std::numeric_limits<std::int32_t>::max()}) {
+        *__error_nid_postfix() = 73;
+        Require(reboot_nid_postfix(options) == -1 && Error() == 1);
+    }
+}
+
 void CheckSchedSetscheduler() {
     const Pthread self = scePthreadSelf();
     int savedPolicy = 0;
@@ -443,15 +715,19 @@ void CheckSchedSetscheduler() {
     Require(sched_setscheduler_nid_postfix(0, 1, nullptr) == -1 && Error() == 14);
     Require(sched_setscheduler_nid_postfix(getpid_nid_postfix() + 1, 1, &param) == -1 && Error() == 3);
     Require(sched_setscheduler_nid_postfix(-1, 1, &param) == -1 && Error() == 3);
-    for (const int policy : {-1, 0, 4, 7}) Require(sched_setscheduler_nid_postfix(0, policy, &param) == -1 && Error() == 22);
+    Require(sched_setscheduler_nid_postfix(0, 1, reinterpret_cast<const KernelSchedParam*>(std::uintptr_t{0x10})) == -1 && Error() == 14);
+    Require(sched_setscheduler_nid_postfix(getpid_nid_postfix() + 1, 1, reinterpret_cast<const KernelSchedParam*>(std::uintptr_t{0x10})) == -1 && Error() == 14);
+    for (const int pid : {0, getpid_nid_postfix()}) {
+        for (const int policy : {-1, 0, 1, 2, 3, 4, 7}) {
+            Require(sched_setscheduler_nid_postfix(pid, policy, &param) == -1 && Error() == 1);
+            param.sched_priority = 300;
+            Require(sched_setscheduler_nid_postfix(pid, policy, &param) == -1 && Error() == 1);
+            param.sched_priority = 700;
+        }
+    }
     int policy = 0;
     KernelSchedParam current{};
-    Require(sched_setscheduler_nid_postfix(0, 1, &param) == 0);
-    Require(scePthreadGetschedparam(self, &policy, &current) == 0 && policy == 1 && current.sched_priority == 700);
-    param.sched_priority = 300;
-    Require(sched_setscheduler_nid_postfix(0, 3, &param) == 0);
-    Require(scePthreadGetschedparam(self, &policy, &current) == 0 && policy == 3 && current.sched_priority == 300);
-    Require(scePthreadSetschedparam(self, savedPolicy, &saved) == 0);
+    Require(scePthreadGetschedparam(self, &policy, &current) == 0 && policy == savedPolicy && current.sched_priority == saved.sched_priority);
 }
 
 void CheckCondattrClock() {
@@ -462,13 +738,17 @@ void CheckCondattrClock() {
     Require(scePthreadCondattrGetclock(nullptr, &clock) == SCE_KERNEL_ERROR_EINVAL && clock == -1);
     Require(scePthreadCondattrGetclock(nullptr, nullptr) == SCE_KERNEL_ERROR_EINVAL);
     Require(scePthreadCondattrGetclock(&attr, &clock) == SCE_KERNEL_ERROR_EINVAL && clock == -1);
+    Require(scePthreadCondattrGetclock(reinterpret_cast<const PthreadCondattr*>(0x10), &clock) == SCE_KERNEL_ERROR_EINVAL);
     Require(scePthreadCondattrInit(&attr) == 0 && attr != nullptr);
     Require(scePthreadCondattrGetclock(&attr, &clock) == 0 && clock == Realtime);
     Require(scePthreadCondattrSetclock(&attr, Monotonic) == 0);
     Require(scePthreadCondattrGetclock(&attr, &clock) == 0 && clock == Monotonic);
-    bool getclockThrew = false;
-    try { scePthreadCondattrGetclock(&attr, nullptr); } catch (const std::runtime_error&) { getclockThrew = true; }
-    Require(getclockThrew);
+    bool unwritableFaulted = false;
+    try { scePthreadCondattrGetclock(&attr, reinterpret_cast<KernelClockid*>(0x10)); } catch (const std::runtime_error& error) { unwritableFaulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr; }
+    Require(unwritableFaulted);
+    bool nullFaulted = false;
+    try { scePthreadCondattrGetclock(&attr, nullptr); } catch (const std::runtime_error& error) { nullFaulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr; }
+    Require(nullFaulted);
     Require(scePthreadCondattrDestroy(&attr) == 0 && attr == nullptr);
     clock = -1;
     Require(scePthreadCondattrGetclock(&attr, &clock) == SCE_KERNEL_ERROR_EINVAL && clock == -1);
@@ -569,6 +849,266 @@ void CheckAmmWaitCompletion() {
     Require(sceKernelWaitCommandBufferCompletion(id + 1) == SCE_KERNEL_ERROR_ESRCH && sceAmprAmmWaitCommandBufferCompletion(id + 1) == SCE_KERNEL_ERROR_ESRCH);
 }
 
+template<class TCommand, class TWrite>
+void CheckRecordedCommand(TWrite write, const TCommand& expected) {
+    std::uint64_t measured = ~std::uint64_t{0};
+    Require(write(nullptr, &measured) == 0 && measured == sizeof(TCommand));
+    std::array<std::uint8_t, 64> written{};
+    written.fill(0xCC);
+    std::uint64_t reported = ~std::uint64_t{0};
+    Require(write(written.data(), &reported) == 0 && reported == sizeof(TCommand));
+    Require(std::memcmp(written.data(), &expected, sizeof(TCommand)) == 0 && written[sizeof(TCommand)] == 0xCC);
+    written.fill(0xCC);
+    Require(write(written.data(), nullptr) == 0 && std::memcmp(written.data(), &expected, sizeof(TCommand)) == 0);
+}
+
+template<class TWrite>
+void CheckRejectedCommand(TWrite write) {
+    std::array<std::uint8_t, 64> written{};
+    written.fill(0xCC);
+    std::uint64_t reported = ~std::uint64_t{0};
+    Require(write(written.data(), &reported) == SCE_KERNEL_ERROR_EINVAL && reported == ~std::uint64_t{0});
+    Require(std::all_of(written.begin(), written.end(), [](std::uint8_t byte) { return byte == 0xCC; }));
+}
+
+template<class TWrite>
+bool CommandThrows(TWrite write) {
+    std::array<std::uint8_t, 64> written{};
+    std::uint64_t reported = 0;
+    try {
+        write(written.data(), &reported);
+    } catch (const std::exception&) {
+        return true;
+    }
+    return false;
+}
+
+void CheckAmmCommandWriters() {
+    using Apr::Opcode;
+    constexpr std::uint64_t page = 0x4000;
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+    std::uint64_t multimapStart = 0;
+    std::uint64_t multimapEnd = 0;
+    Require(sceAmprAmmGetVirtualAddressRanges(&start, &end, &multimapStart, &multimapEnd) == 0);
+    const std::uint64_t prt = start + 0x400000;
+
+    CheckRecordedCommand([&](void* dst, std::uint64_t* size) { return sceKernelWriteUnmapToPrtCommand(dst, prt, 2 * page, size); }, Apr::AmmUnmapCommand{{Opcode::AmmUnmapToPrt, sizeof(Apr::AmmUnmapCommand)}, prt, 2 * page});
+    CheckRecordedCommand([&](void* dst, std::uint64_t* size) { return sceKernelWriteMapCommand2(dst, prt, page, 0, 0, 1, size); }, Apr::AmmUnmapCommand{{Opcode::AmmMapAsPrt, sizeof(Apr::AmmUnmapCommand)}, prt, page});
+    constexpr std::uint64_t top = std::uint64_t{0} - page;
+    CheckRecordedCommand([&](void* dst, std::uint64_t* size) { return sceKernelWriteUnmapToPrtCommand(dst, top, page, size); }, Apr::AmmUnmapCommand{{Opcode::AmmUnmapToPrt, sizeof(Apr::AmmUnmapCommand)}, top & 0xFFFFFFFFFFFFull, page});
+    CheckRecordedCommand([&](void* dst, std::uint64_t* size) { return sceKernelWriteMapCommand2(dst, top, page, 0, 0, 1, size); }, Apr::AmmUnmapCommand{{Opcode::AmmMapAsPrt, sizeof(Apr::AmmUnmapCommand)}, top & 0xFFFFFFFFFFFFull, page});
+    CheckRejectedCommand([&](void* dst, std::uint64_t* size) { return sceKernelWriteUnmapToPrtCommand(dst, top - page, page, size); });
+    CheckRejectedCommand([&](void* dst, std::uint64_t* size) { return sceKernelWriteMapCommand2(dst, top - page, page, 0, 0, 1, size); });
+    for (const std::uint64_t wrapped : {std::uint64_t{0} - page, std::uint64_t{0} - 0x800000}) {
+        CheckRecordedCommand([&](void* dst, std::uint64_t* size) { return sceKernelWriteUnmapToPrtCommand(dst, prt, wrapped, size); }, Apr::AmmUnmapCommand{{Opcode::AmmUnmapToPrt, sizeof(Apr::AmmUnmapCommand)}, prt, wrapped & 0x1FFFFFFC000ull});
+        CheckRecordedCommand([&](void* dst, std::uint64_t* size) { return sceKernelWriteMapCommand2(dst, prt, wrapped, 0, 0, 1, size); }, Apr::AmmUnmapCommand{{Opcode::AmmMapAsPrt, sizeof(Apr::AmmUnmapCommand)}, prt, wrapped & 0x1FFFFFFC000ull});
+    }
+    for (const auto [address, size] : {std::pair{prt, std::uint64_t{0}}, std::pair{prt + 8, page}, std::pair{end - page, 2 * page}, std::pair{start - page, page}}) {
+        CheckRejectedCommand([&](void* dst, std::uint64_t* outSize) { return sceKernelWriteUnmapToPrtCommand(dst, address, size, outSize); });
+        CheckRejectedCommand([&](void* dst, std::uint64_t* outSize) { return sceKernelWriteMapCommand2(dst, address, size, 0, 0, 1, outSize); });
+    }
+    Require(CommandThrows([&](void* dst, std::uint64_t* size) { return sceKernelWriteMapCommand2(dst, prt, page, 3, 0, 1, size); }));
+    Require(CommandThrows([&](void* dst, std::uint64_t* size) { return sceKernelWriteMapCommand2(dst, prt, page, 0, 0x03, 1, size); }));
+    std::array<std::uint8_t, 64> map{};
+    std::array<std::uint8_t, 64> map2{};
+    std::uint64_t mapBytes = 0;
+    std::uint64_t map2Bytes = 0;
+    Require(sceKernelWriteMapCommand(map.data(), prt, page, 0, 0x03, &mapBytes) == 0);
+    Require(sceKernelWriteMapCommand2(map2.data(), prt, page, 0, 0x03, 0, &map2Bytes) == 0 && map2Bytes == mapBytes && map2 == map);
+    CheckRejectedCommand([&](void* dst, std::uint64_t* size) { return sceKernelWriteMapCommand2(dst, prt + 8, page, 0, 0x03, 0, size); });
+
+    CheckRecordedCommand([&](void* dst, std::uint64_t* size) { return sceKernelWriteWriteAddressCommand(dst, 0xFFFF123456789AB7ull, 0x1122334455667788ull, size); }, Apr::WriteAddressCommand{{Opcode::WriteAddress, sizeof(Apr::WriteAddressCommand)}, 0x123456789AB0ull, 0x1122334455667788ull, 0, 0});
+    CheckRecordedCommand([&](void* dst, std::uint64_t* size) { return sceKernelWriteWriteCounterCommand(dst, 7, 0xDEADBEEFu, size); }, Apr::WriteCounterCommand{{Opcode::WriteCounter, sizeof(Apr::WriteCounterCommand)}, 7, Apr::CounterAccess::Size4, Apr::CounterOperation::Store, 0, 0xDEADBEEFu});
+
+    CheckRecordedCommand([&](void* dst, std::uint64_t* size) { return sceKernelWriteWaitOnAddressCommand(dst, 0xFFFF000000001000ull, 42, 2, 1, size); }, Apr::WaitCommand{{Opcode::WaitOnAddress, sizeof(Apr::WaitCommand)}, 0x1000, 42, ~std::uint64_t{0}, 0, 2, Apr::CounterAccess::Size8, 0});
+    CheckRecordedCommand([&](void* dst, std::uint64_t* size) { return sceKernelWriteWaitOnAddressCommand(dst, 0x1000, 42, -1, 0, size); }, Apr::WaitCommand{{Opcode::WaitOnAddress, sizeof(Apr::WaitCommand)}, 0x1000, 42, ~std::uint64_t{0}, 0, 7, Apr::CounterAccess::Size8, 0});
+    CheckRejectedCommand([&](void* dst, std::uint64_t* size) { return sceKernelWriteWaitOnAddressCommand(dst, 0x1000, 42, 4, 0, size); });
+    Require(CommandThrows([&](void* dst, std::uint64_t* size) { return sceKernelWriteWaitOnAddressCommand(dst, 0x1004, 42, 2, 0, size); }));
+    std::uint64_t unalignedSize = 0;
+    Require(sceKernelWriteWaitOnAddressCommand(nullptr, 0x1004, 42, 2, 0, &unalignedSize) == 0 && unalignedSize == sizeof(Apr::WaitCommand));
+    CheckRecordedCommand([&](void* dst, std::uint64_t* size) { return sceKernelWriteWaitOnCounterCommand(dst, 9, 100, 3, 1, size); }, Apr::WaitCommand{{Opcode::WaitOnCounter, sizeof(Apr::WaitCommand)}, 0, 100, ~std::uint64_t{0}, 9, 3, Apr::CounterAccess::Size4, 0});
+    CheckRejectedCommand([&](void* dst, std::uint64_t* size) { return sceKernelWriteWaitOnCounterCommand(dst, 9, 100, 4, 0, size); });
+
+    CheckRecordedCommand([&](void* dst, std::uint64_t* size) { return sceKernelWriteEventQueueOnCompletionCommand(dst, 0x1234, -2, 0xABCD, size); }, Apr::WriteKernelEventQueueCommand{{Opcode::WriteKernelEventQueue, sizeof(Apr::WriteKernelEventQueueCommand)}, 0x1234, 0xFFFFFFFFFFFFFFFEull, 0xABCD, 0});
+    CheckRecordedCommand([&](void* dst, std::uint64_t* size) { return sceKernelWriteEventQueueOnCompletionCommand(dst, std::uint64_t{1} << 48u, 1, 2, size); }, Apr::WriteKernelEventQueueCommand{{Opcode::WriteKernelEventQueue, sizeof(Apr::WriteKernelEventQueueCommand)}, 0, 1, 2, 0});
+    CheckRejectedCommand([&](void* dst, std::uint64_t* size) { return sceKernelWriteEventQueueOnCompletionCommand(dst, (std::uint64_t{1} << 48u) + 1, 1, 2, size); });
+}
+
+template<class TCall>
+bool CommandFaults(const std::string& name, TCall call) {
+    try {
+        call();
+    } catch (const GuestFaultError& error) {
+        return std::string(error.what()).starts_with(name + " called with an input the console module faults on");
+    }
+    return false;
+}
+
+void CheckAmmCommandWriterFaults() {
+    constexpr std::uint64_t page = 0x4000;
+    constexpr std::uint64_t wide = std::uint64_t{1} << 32 | 0x33;
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+    std::uint64_t multimapStart = 0;
+    std::uint64_t multimapEnd = 0;
+    Require(sceAmprAmmGetVirtualAddressRanges(&start, &end, &multimapStart, &multimapEnd) == 0);
+    const std::uint64_t address = start + 0x400000;
+    const std::uint64_t other = address + 0x400000;
+    const GuardedPaths guarded;
+    void* unwritable = guarded.Unreadable();
+    auto* unwritableSize = reinterpret_cast<std::uint64_t*>(guarded.Unreadable());
+    const auto check = [&](const std::string& name, auto write) {
+        std::array<std::uint8_t, 64> expected{};
+        std::array<std::uint8_t, 64> written{};
+        expected.fill(0xCC);
+        written.fill(0xCC);
+        std::uint64_t reported = ~std::uint64_t{0};
+        Require(CommandFaults(name, [&] { write(unwritable, &reported); }) && reported == ~std::uint64_t{0});
+        Require(CommandFaults(name, [&] { write(nullptr, unwritableSize); }));
+        Require(CommandFaults(name, [&] { write(written.data(), unwritableSize); }));
+        Require(write(expected.data(), nullptr) == 0 && written == expected);
+        Require(write(nullptr, nullptr) == 0);
+    };
+#define CHECK_WRITER(function, ...) check(#function, [&](void* dst, std::uint64_t* size) { return function(dst, __VA_ARGS__, size); })
+    CHECK_WRITER(sceKernelWriteEventQueueOnCompletionCommand, 0x1234, 1, 2);
+    CHECK_WRITER(sceKernelWriteMapCommand, address, page, 0, 0x03);
+    CHECK_WRITER(sceKernelWriteMapCommand2, address, page, 0, 0x03, 0);
+    CHECK_WRITER(sceKernelWriteMapCommand2, address, page, 0, 0, 1);
+    CHECK_WRITER(sceKernelWriteMapDirectCommand, address, 0, page, 0, 0x03);
+    CHECK_WRITER(sceKernelWriteMapDirectWithGpuMaskIdCommand, address, 0, page, 0, 0x03, 0);
+    CHECK_WRITER(sceKernelWriteMapWithGpuMaskIdCommand, address, page, 0, 0x03, 0);
+    CHECK_WRITER(sceKernelWriteModifyMtypeProtectWithGpuMaskIdCommand, address, page, 0, 0x03, 0x03, 0);
+    CHECK_WRITER(sceKernelWriteModifyProtectCommand, address, page, 0x03, 0x03);
+    CHECK_WRITER(sceKernelWriteModifyProtectWithGpuMaskIdCommand, address, page, 0x03, 0x03, 0);
+    CHECK_WRITER(sceKernelWriteMultiMapCommand, address, other, page, 0x03);
+    CHECK_WRITER(sceKernelWriteMultiMapWithGpuMaskIdCommand, address, other, page, 0x03, 0);
+    CHECK_WRITER(sceKernelWriteRemapCommand, address, other, page, 0x03);
+    CHECK_WRITER(sceKernelWriteRemapWithGpuMaskIdCommand, address, other, page, 0x03, 0);
+    CHECK_WRITER(sceKernelWriteUnmapCommand, address, page);
+    CHECK_WRITER(sceKernelWriteUnmapToPrtCommand, address, page);
+    CHECK_WRITER(sceKernelWriteWaitOnAddressCommand, address, 42, 2, 0);
+    CHECK_WRITER(sceKernelWriteWaitOnCounterCommand, 9, 100, 3, 0);
+    CHECK_WRITER(sceKernelWriteWriteAddressCommand, address, 42);
+    CHECK_WRITER(sceKernelWriteWriteCounterCommand, 7, 1);
+#undef CHECK_WRITER
+    Require(sceKernelWriteMapCommand(unwritable, address, page, 3, wide, unwritableSize) == SCE_KERNEL_ERROR_EINVAL);
+    Require(sceKernelWriteWaitOnCounterCommand(unwritable, 9, 100, 4, 0, unwritableSize) == SCE_KERNEL_ERROR_EINVAL);
+}
+
+void CheckAmmWrittenWaitsRun() {
+    alignas(8) static std::uint64_t ready = 5;
+    alignas(8) static std::uint64_t done = 0;
+    std::array<std::uint8_t, 256> commands{};
+    std::uint64_t used = 0;
+    const auto append = [&](auto write) {
+        std::uint64_t bytes = 0;
+        Require(write(commands.data() + used, &bytes) == 0);
+        used += bytes;
+    };
+    append([&](void* dst, std::uint64_t* size) { return sceKernelWriteWriteCounterCommand(dst, 3, 9, size); });
+    append([&](void* dst, std::uint64_t* size) { return sceKernelWriteWaitOnCounterCommand(dst, 3, 9, 0, 0, size); });
+    append([&](void* dst, std::uint64_t* size) { return sceKernelWriteWaitOnAddressCommand(dst, reinterpret_cast<std::uint64_t>(&ready), 5, 0, 0, size); });
+    append([&](void* dst, std::uint64_t* size) { return sceKernelWriteWaitOnAddressCommand(dst, reinterpret_cast<std::uint64_t>(&ready), 5, -4, 0, size); });
+    append([&](void* dst, std::uint64_t* size) { return sceKernelWriteWriteAddressCommand(dst, reinterpret_cast<std::uint64_t>(&done), 0x1234, size); });
+    Require(used <= commands.size());
+    std::uint32_t id = 0;
+    Require(sceAmprAmmSubmitCommandBuffer3(commands.data(), static_cast<std::uint32_t>(used), 0, &id) == 0 && id != 0);
+    Require(sceKernelWaitCommandBufferCompletion(id) == 0);
+    Require(std::atomic_ref<std::uint64_t>(done).load(std::memory_order_acquire) == 0x1234);
+}
+
+template<class TCall>
+bool MapperCallThrows(TCall call) {
+    try {
+        call();
+    } catch (const std::exception&) {
+        return true;
+    }
+    return false;
+}
+
+void CheckAmmMapperCalls() {
+    constexpr std::uint64_t page = 0x4000;
+    constexpr std::uint64_t granule = 0x200000;
+    constexpr std::int32_t cpuReadWrite = 0x03;
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+    std::uint64_t multimapStart = 0;
+    std::uint64_t multimapEnd = 0;
+    Require(sceAmprAmmGetVirtualAddressRanges(&start, &end, &multimapStart, &multimapEnd) == 0);
+
+    const std::int64_t memoryEnd = static_cast<std::int64_t>(sceKernelGetDirectMemorySize());
+    std::int64_t offset = -1;
+    Require(sceKernelGiveDirectMemoryToMapper(0, memoryEnd, 0, granule, 1, &offset) == SCE_KERNEL_ERROR_EINVAL && offset == -1);
+    Require(sceKernelGiveDirectMemoryToMapper(0, memoryEnd, page, granule, 1, &offset) == SCE_KERNEL_ERROR_EINVAL && offset == -1);
+    Require(sceKernelGiveDirectMemoryToMapper(0, memoryEnd, granule, page, 1, &offset) == SCE_KERNEL_ERROR_EINVAL && offset == -1);
+    Require(sceKernelGiveDirectMemoryToMapper(0, memoryEnd, granule, granule, 1, &offset) == 0 && offset >= 0);
+
+    std::array<std::uint64_t, 8> param{};
+    param.fill(0xAAAAAAAAAAAAAAAAull);
+    Require(sceKernelMapperGetParam(nullptr) == SCE_KERNEL_ERROR_EINVAL);
+    Require(Faults("sceKernelMapperGetParam", [] { sceKernelMapperGetParam(reinterpret_cast<std::uint64_t*>(0x10)); }));
+    param[0] = 0x39;
+    Require(sceKernelMapperGetParam(param.data()) == SCE_KERNEL_ERROR_EINVAL && param[0] == 0x39 && param[1] == 0xAAAAAAAAAAAAAAAAull);
+    param[0] = 0x28;
+    Require(sceKernelMapperGetParam(param.data()) == 0 && param[0] == 0x38 && param[1] == start && param[2] == end && param[3] == multimapStart && param[4] == multimapEnd
+            && param[5] == 0xAAAAAAAAAAAAAAAAull);
+    param.fill(0xAAAAAAAAAAAAAAAAull);
+    param[0] = 0x10;
+    Require(sceKernelMapperGetParam(param.data()) == 0 && param[0] == 0x38 && param[1] == start && param[2] == 0xAAAAAAAAAAAAAAAAull);
+    param.fill(0xAAAAAAAAAAAAAAAAull);
+    param[0] = 0x30;
+    Require(sceKernelMapperGetParam(param.data()) == 0 && param[5] == 0 && param[6] == 0xAAAAAAAAAAAAAAAAull);
+    param[0] = 0x38;
+    Require(sceKernelMapperGetParam(param.data()) == 0 && param[5] == 0 && param[6] == 0);
+
+    std::array<std::uint8_t, 64> commands{};
+    std::uint64_t bytes = 0;
+    const std::uint64_t first = start + 0x800000;
+    Require(sceKernelWriteMapDirectCommand(commands.data(), first, static_cast<std::uint64_t>(offset), page, 0, cpuReadWrite, &bytes) == 0);
+    Require(sceKernelCallIndirectBuffer(0, commands.data(), bytes) == 0);
+    const std::uint64_t second = first + page;
+    Require(sceKernelWriteMapDirectCommand(commands.data(), second, static_cast<std::uint64_t>(offset) + page, page, 0, cpuReadWrite, &bytes) == 0);
+    KernelMapperSubmitResult result{7, 7};
+    std::uint32_t id = 0;
+    Require(sceKernelCallIndirectBuffer2(1, commands.data(), bytes, &result, &id) == 0 && result.result == 0 && result.errorOffset == 0 && id != 0);
+    Require(sceKernelWaitCommandBufferCompletion(id) == 0);
+    const std::uint64_t third = second + page;
+    Require(sceKernelWriteMapDirectCommand(commands.data(), third, static_cast<std::uint64_t>(offset) + 2 * page, page, 0, cpuReadWrite, &bytes) == 0);
+    std::uint32_t thirdId = 0;
+    Require(sceKernelCallIndirectBuffer3(2, commands.data(), bytes, &thirdId) == 0 && thirdId > id);
+    Require(sceKernelWaitCommandBufferCompletion(thirdId) == 0);
+    for (const std::uint64_t mapped : {first, second, third}) {
+        auto* byte = reinterpret_cast<volatile std::uint8_t*>(mapped);
+        *byte = 0x5A;
+        Require(*byte == 0x5A);
+    }
+    Require(MapperCallThrows([&] { sceKernelCallIndirectBuffer(3, commands.data(), bytes); }));
+    Require(MapperCallThrows([&] { sceKernelCallIndirectBuffer3(0, nullptr, bytes, &thirdId); }));
+    Require(sceKernelCallIndirectBuffer2(0, commands.data(), bytes, nullptr, nullptr) == 0);
+    Require(sceKernelCallIndirectBuffer3(0, commands.data(), bytes, nullptr) == 0);
+    Require(sceKernelCallIndirectBuffer2(0, commands.data(), bytes, reinterpret_cast<KernelMapperSubmitResult*>(0x10), &id) == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelCallIndirectBuffer2(0, commands.data(), bytes, &result, reinterpret_cast<std::uint32_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelCallIndirectBuffer3(0, commands.data(), bytes, reinterpret_cast<std::uint32_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        auto* watchedPage = reinterpret_cast<void*>(first);
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(watchedPage, page);
+        const auto noop = [](void*, std::uintptr_t, std::uintptr_t) {};
+        auto* watchedResult = reinterpret_cast<KernelMapperSubmitResult*>(first);
+        auto* watchedId = reinterpret_cast<std::uint32_t*>(first + sizeof(KernelMapperSubmitResult));
+        *watchedResult = {7, 7};
+        *watchedId = 0;
+        Require(GuestWriteWatch::GuestWriteWatchCollectArmed_nid_postfix(first, page, noop, nullptr));
+        Require(sceKernelCallIndirectBuffer2(1, commands.data(), bytes, watchedResult, watchedId) == 0 && watchedResult->result == 0 && watchedResult->errorOffset == 0 && *watchedId != 0);
+        Require(sceKernelWaitCommandBufferCompletion(*watchedId) == 0);
+        Require(GuestWriteWatch::GuestWriteWatchCollectArmed_nid_postfix(first, page, noop, nullptr));
+        Require(sceKernelCallIndirectBuffer3(2, commands.data(), bytes, watchedId) == 0 && *watchedId > id);
+        Require(sceKernelWaitCommandBufferCompletion(*watchedId) == 0);
+        Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(watchedPage, page));
+    }
+}
+
 void CheckAmmWaitConcurrentSubmits() {
     constexpr int submitters = 4;
     constexpr int submissions = 4000;
@@ -636,55 +1176,46 @@ void CheckPathconf(const std::filesystem::path& root, const std::string& file) {
 }
 
 void CheckSettimeofday() {
+    constexpr int Fault = 14;
+    constexpr int Permission = 1;
     KernelTimezone zone{-1, -1};
-    Require(settimeofday_nid_postfix(nullptr, nullptr) == 0);
-    Require(gettimeofday_nid_postfix(nullptr, &zone) == 0 && zone.tz_minuteswest == 0 && zone.tz_dsttime == 0);
     const KernelTimezone west{60, 1};
-    const auto unreadableTime = reinterpret_cast<const KernelTimeval*>(1);
-    const auto unreadableZone = reinterpret_cast<const KernelTimezone*>(1);
-    Require(settimeofday_nid_postfix(unreadableTime, &west) == -1 && Error() == 14);
-    Require(settimeofday_nid_postfix(unreadableTime, unreadableZone) == -1 && Error() == 14);
-    Require(settimeofday_nid_postfix(nullptr, unreadableZone) == -1 && Error() == 14);
-    for (const KernelTimeval invalid : {KernelTimeval{0, 1000000}, KernelTimeval{0, -1}, KernelTimeval{-1, 0}}) {
-        Require(settimeofday_nid_postfix(&invalid, &west) == -1 && Error() == 22);
-        Require(settimeofday_nid_postfix(&invalid, unreadableZone) == -1 && Error() == 14);
-    }
-    Require(gettimeofday_nid_postfix(nullptr, &zone) == 0 && zone.tz_minuteswest == 0 && zone.tz_dsttime == 0);
     const KernelTimeval valid{1000000000, 0};
-    Require(settimeofday_nid_postfix(&valid, unreadableZone) == -1 && Error() == 14);
-    bool rejected = false;
-    try {
-        settimeofday_nid_postfix(&valid, &west);
-    } catch (const std::runtime_error& error) {
-        rejected = std::strstr(error.what(), "settimeofday: setting the time to 1000000000.000000") != nullptr;
+    Require(settimeofday_nid_postfix(nullptr, nullptr) == 0);
+    for (const std::uintptr_t bad : {std::uintptr_t{1}, std::uintptr_t{0x10}}) {
+        const auto unreadableTime = reinterpret_cast<const KernelTimeval*>(bad);
+        const auto unreadableZone = reinterpret_cast<const KernelTimezone*>(bad);
+        Require(settimeofday_nid_postfix(unreadableTime, &west) == -1 && Error() == Fault);
+        Require(settimeofday_nid_postfix(unreadableTime, unreadableZone) == -1 && Error() == Fault);
+        Require(settimeofday_nid_postfix(nullptr, unreadableZone) == -1 && Error() == Fault);
+        Require(settimeofday_nid_postfix(&valid, unreadableZone) == -1 && Error() == Fault);
+        for (const KernelTimeval invalid : {KernelTimeval{0, 1000000}, KernelTimeval{0, -1}, KernelTimeval{-1, 0}})
+            Require(settimeofday_nid_postfix(&invalid, unreadableZone) == -1 && Error() == Fault);
     }
-    Require(rejected);
-    Require(gettimeofday_nid_postfix(nullptr, &zone) == 0 && zone.tz_minuteswest == 0 && zone.tz_dsttime == 0);
-    Require(settimeofday_nid_postfix(nullptr, &west) == 0);
+    for (const KernelTimeval invalid : {KernelTimeval{0, 1000000}, KernelTimeval{0, -1}, KernelTimeval{-1, 0}}) {
+        Require(settimeofday_nid_postfix(&invalid, &west) == -1 && Error() == Permission);
+        Require(settimeofday_nid_postfix(&invalid, nullptr) == -1 && Error() == 22);
+    }
+    Require(settimeofday_nid_postfix(&valid, &west) == -1 && Error() == Permission);
+    Require(settimeofday_nid_postfix(&valid, nullptr) == -1 && Error() == Permission);
+    Require(settimeofday_nid_postfix(nullptr, &west) == -1 && Error() == Permission);
     KernelTimeval now{};
-    Require(gettimeofday_nid_postfix(&now, &zone) == 0 && zone.tz_minuteswest == 60 && zone.tz_dsttime == 1 && now.tv_sec > 0);
-    const KernelTimezone zero{0, 0};
-    Require(settimeofday_nid_postfix(nullptr, &zero) == 0);
-    Require(gettimeofday_nid_postfix(nullptr, &zone) == 0 && zone.tz_minuteswest == 0 && zone.tz_dsttime == 0);
+    Require(gettimeofday_nid_postfix(&now, &zone) == 0 && zone.tz_minuteswest == 0 && zone.tz_dsttime == 0 && now.tv_sec > 0 && now.tv_sec != valid.tv_sec);
 }
 
 void CheckSceKernelSettimeofday() {
     constexpr int KernelFault = static_cast<int>(0x8002000Eu);
-    constexpr int KernelInvalid = static_cast<int>(0x80020016u);
+    constexpr int KernelPermission = static_cast<int>(0x80020001u);
     KernelTimezone zone{-1, -1};
-    Require(sceKernelSettimeofday(nullptr, nullptr) == 0);
     const KernelTimezone west{60, 1};
-    const auto unreadableTime = reinterpret_cast<const KernelTimeval*>(1);
-    const auto unreadableZone = reinterpret_cast<const KernelTimezone*>(1);
-    Require(sceKernelSettimeofday(unreadableTime, &west) == KernelFault);
-    Require(sceKernelSettimeofday(nullptr, unreadableZone) == KernelFault);
+    const KernelTimeval valid{1000000000, 0};
+    Require(sceKernelSettimeofday(nullptr, nullptr) == 0);
+    Require(sceKernelSettimeofday(reinterpret_cast<const KernelTimeval*>(1), &west) == KernelFault);
+    Require(sceKernelSettimeofday(nullptr, reinterpret_cast<const KernelTimezone*>(1)) == KernelFault);
     for (const KernelTimeval invalid : {KernelTimeval{0, 1000000}, KernelTimeval{0, -1}, KernelTimeval{-1, 0}})
-        Require(sceKernelSettimeofday(&invalid, &west) == KernelInvalid);
-    Require(gettimeofday_nid_postfix(nullptr, &zone) == 0 && zone.tz_minuteswest == 0 && zone.tz_dsttime == 0);
-    Require(sceKernelSettimeofday(nullptr, &west) == 0);
-    Require(gettimeofday_nid_postfix(nullptr, &zone) == 0 && zone.tz_minuteswest == 60 && zone.tz_dsttime == 1);
-    const KernelTimezone zero{0, 0};
-    Require(sceKernelSettimeofday(nullptr, &zero) == 0);
+        Require(sceKernelSettimeofday(&invalid, &west) == KernelPermission);
+    Require(sceKernelSettimeofday(&valid, &west) == KernelPermission);
+    Require(sceKernelSettimeofday(nullptr, &west) == KernelPermission);
     Require(gettimeofday_nid_postfix(nullptr, &zone) == 0 && zone.tz_minuteswest == 0 && zone.tz_dsttime == 0);
 }
 
@@ -751,6 +1282,10 @@ void DirectoryRenameTests(const std::filesystem::path& parent) {
     Require(fchdir_nid_postfix(target) == 0 && readMarker(-100) == 'o');
     Require(chdir_nid_postfix(previous) == 0);
     Require(mkdirat_nid_postfix(target, "created", 0755) == 0);
+#ifndef _WIN32
+    Require(mkfifoat_nid_postfix(-100, (moved / "pipe").string().c_str(), 0600) == 0 && std::filesystem::is_fifo(moved / "pipe"));
+    Require(std::filesystem::remove(moved / "pipe"));
+#endif
     Require(std::filesystem::is_directory(moved / "created") && !std::filesystem::exists(original / "created"));
     Require(unlinkat_nid_postfix(duplicate, "created", 0x800) == 0);
     Require(sceKernelRename(moved.string().c_str(), twice.string().c_str()) == 0);
@@ -767,22 +1302,140 @@ void DirectoryRenameTests(const std::filesystem::path& parent) {
     Require(std::filesystem::remove(original / "marker") && std::filesystem::remove(original / "new-only"));
     Require(std::filesystem::remove(moved / "different"));
     Require(std::filesystem::remove(original) && std::filesystem::remove(moved) && std::filesystem::remove(fixture));
+#ifndef _WIN32
+    if (::geteuid() != 0) {
+#ifndef __APPLE__
+        const auto nativeSource = parent / "native-rename-source";
+        const auto nativeTarget = parent / "native-rename-target";
+        Require(std::filesystem::create_directory(nativeSource));
+        Require(std::filesystem::create_directory(nativeTarget));
+        std::filesystem::permissions(nativeTarget, std::filesystem::perms::none);
+        Require(::rename(nativeSource.c_str(), nativeTarget.c_str()) == 0);
+        Require(!std::filesystem::exists(nativeSource) && std::filesystem::is_directory(nativeTarget));
+#endif
+        const auto guestSource = parent / "guest-rename-source";
+        const auto guestTarget = parent / "guest-rename-target";
+        Require(std::filesystem::create_directory(guestSource));
+        Require(std::filesystem::create_directory(guestTarget));
+        std::filesystem::permissions(guestTarget, std::filesystem::perms::none);
+        const int base = sceKernelOpen(parent.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+        Require(base >= 0);
+        Require(renameat_nid_postfix(base, "guest-rename-source", base, "guest-rename-target") == 0);
+        Require(!std::filesystem::exists(guestSource) && std::filesystem::is_directory(guestTarget));
+        Require(sceKernelClose(base) == 0);
+        const auto directSource = parent / "direct-rename-source";
+        const auto directTarget = parent / "direct-rename-target";
+        Require(std::filesystem::create_directory(directSource));
+        const auto directMode = std::filesystem::status(directSource).permissions();
+        Require(std::filesystem::create_directory(directTarget));
+        std::filesystem::permissions(directTarget, std::filesystem::perms::none);
+        Require(rename_nid_postfix(directSource.string().c_str(), directTarget.string().c_str()) == 0);
+        Require(!std::filesystem::exists(directSource) && std::filesystem::is_directory(directTarget));
+        Require(std::filesystem::status(directTarget).permissions() == directMode);
+        const auto lockedSource = parent / "locked-rename-source";
+        const auto otherParent = parent / "locked-rename-parent";
+        const auto keptTarget = otherParent / "target";
+        constexpr auto keptMode = std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec;
+        Require(std::filesystem::create_directory(lockedSource));
+        Require(std::filesystem::create_directories(keptTarget));
+        std::filesystem::permissions(keptTarget, keptMode);
+        std::filesystem::permissions(otherParent, keptMode);
+        struct stat keptBefore{};
+        struct stat keptAfter{};
+        Require(::stat(keptTarget.c_str(), &keptBefore) == 0);
+        Require(rename_nid_postfix(lockedSource.string().c_str(), keptTarget.string().c_str()) == -1 && Error() == 13);
+        Require(::stat(keptTarget.c_str(), &keptAfter) == 0 && keptAfter.st_ino == keptBefore.st_ino && keptAfter.st_mode == keptBefore.st_mode);
+        const int lockedBase = sceKernelOpen(parent.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+        Require(lockedBase >= 0);
+        Require(renameat_nid_postfix(lockedBase, "locked-rename-source", lockedBase, "locked-rename-parent/target") == -1 && Error() == 13);
+        Require(sceKernelClose(lockedBase) == 0);
+        Require(::stat(keptTarget.c_str(), &keptAfter) == 0 && keptAfter.st_ino == keptBefore.st_ino && keptAfter.st_mode == keptBefore.st_mode);
+        std::filesystem::permissions(otherParent, std::filesystem::perms::owner_all);
+        Require(std::filesystem::remove(lockedSource) && std::filesystem::remove(keptTarget) && std::filesystem::remove(otherParent));
+    }
+#endif
+}
+
+static void SceKernelFlock() {
+    const auto path = "anyps5-sce-flock-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin";
+    const int first = open_nid_postfix(path.c_str(), 0x602, 0644);
+    const int second = open_nid_postfix(path.c_str(), 2, 0);
+    Require(first >= 0 && second >= 0);
+    Require(sceKernelFlock(first, 2 | 4) == 0);
+    Require(sceKernelFlock(second, 2 | 4) == static_cast<int>(0x80020023u));
+    Require(sceKernelFlock(first, 8) == 0);
+    Require(sceKernelFlock(second, 2 | 4) == 0);
+    Require(sceKernelFlock(second, 8) == 0);
+    Require(sceKernelFlock(-1, 2) == static_cast<int>(0x80020009u));
+    Require(close_nid_postfix(second) == 0 && close_nid_postfix(first) == 0);
+    std::filesystem::remove(path);
+}
+
+static void CheckKqueueFromEqueue() {
+    KernelEqueue eq = 0;
+    Require(sceKernelCreateEqueue(&eq, "kqueue from equeue") == 0);
+    int kq = -1;
+    Require(sceKernelGetKqueueFromEqueue(eq, &kq) == 0 && kq == static_cast<int>(static_cast<std::uint32_t>(eq)));
+    const KernelEvent change{9, -11, 0x0001, 0, 0, nullptr};
+    Require(kevent_nid_postfix(kq, &change, 1, nullptr, 0, nullptr) == 0);
+    Require(sceKernelGetKqueueFromEqueue(eq, nullptr) == static_cast<int>(0x80020016));
+    bool unwritableFaulted = false;
+    try { sceKernelGetKqueueFromEqueue(eq, reinterpret_cast<int*>(0x10)); } catch (const std::runtime_error& error) { unwritableFaulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr; }
+    Require(unwritableFaulted);
+    Require(sceKernelDeleteEqueue(eq) == 0);
 }
 
 static void CheckProcessQueries() {
-    KernelTitleWorkaround workaround{1, 0, {(1ull << 3) | (1ull << 0x39), ~0ull}};
-    std::int32_t enabled = -1;
-    Require(sceKernelTitleWorkaroundIsEnabled(nullptr, 3, &enabled) == static_cast<int>(0x8002000E));
-    Require(sceKernelTitleWorkaroundIsEnabled(&workaround, 3, nullptr) == static_cast<int>(0x8002000E));
-    Require(sceKernelTitleWorkaroundIsEnabled(&workaround, 0x3A, &enabled) == static_cast<int>(0x80020016) && enabled == -1);
-    Require(sceKernelTitleWorkaroundIsEnabled(&workaround, -1, &enabled) == static_cast<int>(0x80020016) && enabled == -1);
-    Require(sceKernelTitleWorkaroundIsEnabled(&workaround, 3, &enabled) == 0 && enabled == 1);
-    Require(sceKernelTitleWorkaroundIsEnabled(&workaround, 4, &enabled) == 0 && enabled == 0);
-    Require(sceKernelTitleWorkaroundIsEnabled(&workaround, 63, &enabled) == static_cast<int>(0x80020016));
-    Require(sceKernelTitleWorkaroundIsEnabled(&workaround, 0x39, &enabled) == 0 && enabled == 1);
-    Require(sceKernelTitleWorkaroundIsEnabled(&workaround, 0x38, &enabled) == 0 && enabled == 0);
+    KernelTitleWorkaround workaround{1, 0, {(1ull << 3) | (1ull << 0x39) | (1ull << 63), (1ull << 0) | (1ull << 56) | (1ull << 0x3F)}};
+    for (auto query : {sceKernelTitleWorkaroundIsEnabled, sceKernelTitleWorkdaroundIsEnabled}) {
+        std::int32_t enabled = -1;
+        Require(query(nullptr, 3, &enabled) == static_cast<int>(0x8002000E));
+        Require(query(&workaround, 3, nullptr) == static_cast<int>(0x8002000E));
+        Require(query(reinterpret_cast<const KernelTitleWorkaround*>(0x10), 3, &enabled) == static_cast<int>(0x8002000E));
+        Require(query(&workaround, 3, reinterpret_cast<std::int32_t*>(0x10)) == static_cast<int>(0x8002000E));
+        Require(query(nullptr, 0x80, &enabled) == static_cast<int>(0x8002000E));
+        Require(query(&workaround, 0x80, &enabled) == static_cast<int>(0x80020016) && enabled == -1);
+        Require(query(&workaround, -1, &enabled) == static_cast<int>(0x80020016) && enabled == -1);
+        Require(query(&workaround, 3, &enabled) == 0 && enabled == 1);
+        Require(query(&workaround, 4, &enabled) == 0 && enabled == 0);
+        Require(query(&workaround, 0x39, &enabled) == 0 && enabled == 1);
+        Require(query(&workaround, 0x3A, &enabled) == 0 && enabled == 0);
+        Require(query(&workaround, 63, &enabled) == 0 && enabled == 1);
+        Require(query(&workaround, 64, &enabled) == 0 && enabled == 1);
+        Require(query(&workaround, 65, &enabled) == 0 && enabled == 0);
+        Require(query(&workaround, 0x77, &enabled) == 0 && enabled == 0);
+        Require(query(&workaround, 0x78, &enabled) == 0 && enabled == 1);
+        for (const std::int32_t refused : {0x79, 0x7E, 0x7F}) {
+            enabled = -1;
+            Require(query(&workaround, refused, &enabled) == static_cast<int>(0x80020016) && enabled == -1);
+        }
+    }
+    for (const std::uint64_t selector : {std::uint64_t{0}, std::uint64_t{0x28}}) {
+        std::int32_t enabled = -1;
+        Require(sceKernelTitleWorkaroundIsEnabled2(nullptr, selector, 3, &enabled) == static_cast<int>(0x8002000E) && enabled == -1);
+        Require(sceKernelTitleWorkaroundIsEnabled2(&workaround, selector, 3, nullptr) == static_cast<int>(0x8002000E));
+        Require(sceKernelTitleWorkaroundIsEnabled2(&workaround, selector, 0x80, &enabled) == static_cast<int>(0x80020016) && enabled == -1);
+        Require(sceKernelTitleWorkaroundIsEnabled2(&workaround, selector, 0xFFFFFFFFu, &enabled) == static_cast<int>(0x80020016) && enabled == -1);
+        Require(sceKernelTitleWorkaroundIsEnabled2(&workaround, selector, 3, &enabled) == 0 && enabled == 1);
+        Require(sceKernelTitleWorkaroundIsEnabled2(&workaround, selector, 4, &enabled) == 0 && enabled == 0);
+        Require(sceKernelTitleWorkaroundIsEnabled2(&workaround, selector, 64, &enabled) == 0 && enabled == 1);
+        Require(sceKernelTitleWorkaroundIsEnabled2(&workaround, selector, 0x77, &enabled) == 0 && enabled == 0);
+        Require(sceKernelTitleWorkaroundIsEnabled2(&workaround, selector, 0x78, &enabled) == 0 && enabled == 1);
+        for (const std::uint32_t refused : {0x79u, 0x7Eu, 0x7Fu}) {
+            enabled = -1;
+            Require(sceKernelTitleWorkaroundIsEnabled2(&workaround, selector, refused, &enabled) == static_cast<int>(0x80020016) && enabled == -1);
+        }
+    }
+    for (const std::uint64_t selector : {std::uint64_t{0x29}, std::uint64_t{0x2A}, ~std::uint64_t{0}}) {
+        std::int32_t enabled = -1;
+        Require(sceKernelTitleWorkaroundIsEnabled2(&workaround, selector, 3, &enabled) == static_cast<int>(0x80020016) && enabled == -1);
+        Require(sceKernelTitleWorkaroundIsEnabled2(nullptr, selector, 3, &enabled) == static_cast<int>(0x8002000E));
+        Require(sceKernelTitleWorkaroundIsEnabled2(&workaround, selector, 3, nullptr) == static_cast<int>(0x8002000E));
+    }
     Require(sceKernelGetProcessType(getpid_nid_postfix()) == 0);
-    Require(sceKernelGetProcessType(-1) == 0 && sceKernelGetProcessType(0) == 0);
+    Require(sceKernelGetProcessType(-1) == 0);
+    Require(sceKernelGetProcessType(0) == static_cast<int>(0x80020002));
+    Require(sceKernelGetProcessType(1) == static_cast<int>(0x80020002));
     Require(sceKernelGetProcessType(getpid_nid_postfix() + 1) == static_cast<int>(0x80020003));
 }
 
@@ -812,16 +1465,33 @@ void CheckDescriptorPathconf(F fn, int descriptor) {
 }
 
 template <typename F>
+void CheckPipeBufferPathconf(F fn, int descriptor) {
+    Require(fn(descriptor, 6) == 512);
+    Require(fn(descriptor, 53) == 200112);
+    for (const int name : {0, 1, 4, 5, 7, 8, 12, 18, 54, 55, 61, -1})
+        Require(fn(descriptor, name) == -1 && Error() == 22);
+}
+
+template <typename F>
 void CheckPipePathconf(F fn) {
     int ends[2]{-1, -1};
     Require(pipe_nid_postfix(ends) == 0);
-    for (const int end : ends) {
-        Require(fn(end, 6) == 512);
-        Require(fn(end, 53) == 200112);
-        for (const int name : {0, 1, 4, 5, 7, 8, 12, 18, 54, 55, 61, -1})
-            Require(fn(end, name) == -1 && Error() == 22);
-    }
+    for (const int end : ends) CheckPipeBufferPathconf(fn, end);
     Require(close_nid_postfix(ends[0]) == 0 && close_nid_postfix(ends[1]) == 0);
+}
+
+template <typename F>
+void CheckSocketPathconf(F fn) {
+    for (const int type : {1, 2}) {
+        const int descriptor = socket_nid_postfix(2, type, 0);
+        Require(descriptor >= 0);
+        CheckPipeBufferPathconf(fn, descriptor);
+        Require(close_nid_postfix(descriptor) == 0);
+        const int net = sceNetSocket("pathconf", 2, type, 0);
+        Require(net >= 0);
+        CheckPipeBufferPathconf(fn, net);
+        Require(sceNetSocketClose(net) == 0);
+    }
 }
 
 int Kenv(int what, const char* name, const char* value, int len) {
@@ -832,89 +1502,39 @@ void CheckKernelEnvironment() {
     constexpr int get = 0, set = 1, unset = 2, dump = 3;
     char buffer[300];
     std::memset(buffer, 0x5a, sizeof(buffer));
+    const std::string longName(129, 'n');
+    const std::string longestName(128, 'n');
+    const std::string longValue(1000, 'v');
     Require(Kenv(dump, nullptr, nullptr, 0) == 0);
+    Require(Kenv(dump, nullptr, buffer, sizeof(buffer)) == 0 && buffer[0] == 0x5a);
+    Require(Kenv(dump, nullptr, reinterpret_cast<char*>(0x10), sizeof(buffer)) == 0);
+    Require(Kenv(dump, reinterpret_cast<const char*>(0x10), buffer, -1) == 0);
     Require(Kenv(get, "anyps5.alpha", buffer, sizeof(buffer)) == -1 && Error() == 2);
-    Require(Kenv(unset, "anyps5.alpha", nullptr, 0) == -1 && Error() == 2);
-    Require(Kenv(4, "anyps5.alpha", buffer, sizeof(buffer)) == -1 && Error() == 22);
-    Require(Kenv(-1, "anyps5.alpha", buffer, sizeof(buffer)) == -1 && Error() == 22);
-    Require(Kenv(set, "anyps5.alpha", "one", 0) == -1 && Error() == 22);
-    Require(Kenv(set, "anyps5.alpha", "one", 3) == -1 && Error() == 63);
-    Require(Kenv(get, "anyps5.alpha", buffer, sizeof(buffer)) == -1 && Error() == 2);
-    Require(Kenv(set, "anyps5.negative", "one", -1) == 0);
-    Require(Kenv(get, "anyps5.negative", buffer, sizeof(buffer)) == 4 && std::strcmp(buffer, "one") == 0);
-    Require(Kenv(set, "anyps5.negative", std::string(128, 'v').c_str(), -1) == 0);
-    Require(Kenv(set, "anyps5.negative", std::string(129, 'v').c_str(), -1) == -1 && Error() == 63);
-    Require(Kenv(unset, "anyps5.negative", nullptr, 0) == 0);
-
-    Require(Kenv(set, "anyps5.alpha", "one", 4) == 0);
-    Require(Kenv(get, "anyps5.alpha", buffer, sizeof(buffer)) == 4 && std::strcmp(buffer, "one") == 0);
-    Require(Kenv(get, "anyps5", buffer, sizeof(buffer)) == -1 && Error() == 2);
-    Require(Kenv(get, "anyps5.alph", buffer, sizeof(buffer)) == -1 && Error() == 2);
-    Require(Kenv(get, "anyps5.alphaa", buffer, sizeof(buffer)) == -1 && Error() == 2);
-    std::memset(buffer, 0x5a, sizeof(buffer));
-    Require(Kenv(get, "anyps5.alpha", buffer, 2) == 2 && buffer[0] == 'o' && buffer[1] == 'n' && buffer[2] == 0x5a);
-    Require(Kenv(get, "anyps5.alpha", buffer, 0) == 0 && buffer[2] == 0x5a);
-    Require(Kenv(get, "anyps5.alpha", nullptr, 0) == 0);
-    Require(Kenv(get, "anyps5.alpha", nullptr, 4) == -1 && Error() == 14);
-    Require(Kenv(get, "anyps5.alpha", reinterpret_cast<char*>(0x10), 4) == -1 && Error() == 14);
-    Require(Kenv(set, "anyps5.alpha", "", 1) == 0);
-    Require(Kenv(get, "anyps5.alpha", buffer, sizeof(buffer)) == 1 && buffer[0] == '\0');
-    Require(Kenv(set, "anyps5.alpha", "one", 129) == 0);
-    Require(Kenv(set, "anyps5.beta", "two", 1000) == 0);
-    Require(Kenv(set, "anyps5.alpha", "uno", 4) == 0);
-    Require(Kenv(get, "anyps5.alpha", buffer, sizeof(buffer)) == 4 && std::strcmp(buffer, "uno") == 0);
-
-    constexpr char expected[] = "anyps5.alpha=uno\0anyps5.beta=two";
-    constexpr int needed = sizeof(expected);
-    Require(Kenv(dump, nullptr, nullptr, 0) == needed);
-    Require(Kenv(dump, nullptr, buffer, 0) == needed);
-    Require(Kenv(dump, nullptr, nullptr, sizeof(buffer)) == needed);
-    std::memset(buffer, 0x5a, sizeof(buffer));
-    Require(Kenv(dump, nullptr, buffer, sizeof(buffer)) == 0 && std::memcmp(buffer, expected, needed) == 0 && buffer[needed] == 0x5a);
-    Require(Kenv(dump, nullptr, buffer, needed) == 0);
-    std::memset(buffer, 0x5a, sizeof(buffer));
-    Require(Kenv(dump, nullptr, buffer, 20) == needed && std::memcmp(buffer, expected, 20) == 0 && buffer[20] == 0x5a);
-    Require(Kenv(dump, nullptr, reinterpret_cast<char*>(0x10), sizeof(buffer)) == -1 && Error() == 14);
-    Require(Kenv(dump, reinterpret_cast<const char*>(0x10), buffer, sizeof(buffer)) == 0);
-
+    Require(Kenv(get, longestName.c_str(), buffer, sizeof(buffer)) == -1 && Error() == 2);
+    Require(Kenv(get, longName.c_str(), buffer, sizeof(buffer)) == -1 && Error() == 63);
+    GuardedPaths guards;
+    char* const unterminated = guards.Unreadable() - longName.size();
+    std::memcpy(unterminated, longName.data(), longName.size());
+    Require(Kenv(get, unterminated, buffer, sizeof(buffer)) == -1 && Error() == 63);
+    Require(Kenv(get, unterminated + 1, buffer, sizeof(buffer)) == -1 && Error() == 14);
     Require(Kenv(get, nullptr, buffer, sizeof(buffer)) == -1 && Error() == 14);
     Require(Kenv(get, reinterpret_cast<const char*>(0x10), buffer, sizeof(buffer)) == -1 && Error() == 14);
+    Require(Kenv(4, "anyps5.alpha", buffer, sizeof(buffer)) == -1 && Error() == 22);
+    Require(Kenv(-1, "anyps5.alpha", buffer, sizeof(buffer)) == -1 && Error() == 22);
     Require(Kenv(4, nullptr, buffer, sizeof(buffer)) == -1 && Error() == 14);
-    Require(Kenv(set, "anyps5.gamma", nullptr, 4) == -1 && Error() == 14);
-    Require(Kenv(set, "anyps5.gamma", reinterpret_cast<const char*>(0x10), 4) == -1 && Error() == 14);
-    Require(Kenv(get, "anyps5.gamma", buffer, sizeof(buffer)) == -1 && Error() == 2);
-
-    const std::string longest(128, 'n');
-    const std::string longestValue(128, 'v');
-    Require(Kenv(set, (longest + "x").c_str(), "v", 2) == -1 && Error() == 63);
-    Require(Kenv(get, (longest + "x").c_str(), buffer, sizeof(buffer)) == -1 && Error() == 63);
-    Require(Kenv(set, longest.c_str(), longestValue.c_str(), 129) == 0);
-    Require(Kenv(get, longest.c_str(), buffer, sizeof(buffer)) == 129 && std::strcmp(buffer, longestValue.c_str()) == 0);
-    Require(Kenv(set, "anyps5.gamma", (longestValue + "v").c_str(), 1000) == -1 && Error() == 63);
-    Require(Kenv(set, "anyps5.gamma", longestValue.c_str(), 128) == -1 && Error() == 63);
-    Require(Kenv(unset, longest.c_str(), nullptr, 0) == 0);
-    Require(Kenv(get, longest.c_str(), buffer, sizeof(buffer)) == -1 && Error() == 2);
-
-    Require(Kenv(set, "anyps5.eq=name", "tail", 5) == 0);
-    Require(Kenv(get, "anyps5.eq", buffer, sizeof(buffer)) == 10 && std::strcmp(buffer, "name=tail") == 0);
-    Require(Kenv(unset, "anyps5.eq", nullptr, 0) == 0);
-    Require(Kenv(unset, "anyps5.eq", nullptr, 0) == -1 && Error() == 2);
-    Require(Kenv(unset, "anyps5.alpha", nullptr, 0) == 0);
+    for (const int what : {set, unset}) {
+        Require(Kenv(what, "anyps5.alpha", "one", 4) == -1 && Error() == 1);
+        Require(Kenv(what, "anyps5.alpha", "one", 0) == -1 && Error() == 1);
+        Require(Kenv(what, "anyps5.alpha", "one", -1) == -1 && Error() == 1);
+        Require(Kenv(what, "anyps5.alpha", longValue.c_str(), 1000) == -1 && Error() == 1);
+        Require(Kenv(what, "anyps5.alpha", nullptr, 4) == -1 && Error() == 1);
+        Require(Kenv(what, "anyps5.alpha", reinterpret_cast<const char*>(0x10), 4) == -1 && Error() == 1);
+        Require(Kenv(what, nullptr, "one", 4) == -1 && Error() == 1);
+        Require(Kenv(what, reinterpret_cast<const char*>(0x10), "one", 4) == -1 && Error() == 1);
+        Require(Kenv(what, longName.c_str(), "one", 4) == -1 && Error() == 1);
+        Require(Kenv(what, "", "one", 4) == -1 && Error() == 1);
+    }
     Require(Kenv(get, "anyps5.alpha", buffer, sizeof(buffer)) == -1 && Error() == 2);
-    Require(Kenv(dump, nullptr, nullptr, 0) == static_cast<int>(sizeof("anyps5.beta=two")));
-    Require(Kenv(unset, "anyps5.beta", nullptr, 0) == 0);
-    Require(Kenv(dump, nullptr, nullptr, 0) == 0);
-
-    for (int i = 0; i < 512; ++i) Require(Kenv(set, ("anyps5.fill" + std::to_string(i)).c_str(), "x", 2) == 0);
-    Require(Kenv(set, "anyps5.overflow", "x", 2) == 0);
-    Require(Kenv(get, "anyps5.overflow", buffer, sizeof(buffer)) == -1 && Error() == 2);
-    Require(Kenv(set, "anyps5.fill0", "y", 2) == 0);
-    Require(Kenv(get, "anyps5.fill0", buffer, sizeof(buffer)) == 2 && buffer[0] == 'y');
-    Require(Kenv(unset, "anyps5.fill511", nullptr, 0) == 0);
-    Require(Kenv(set, "anyps5.overflow", "x", 2) == 0);
-    Require(Kenv(get, "anyps5.overflow", buffer, sizeof(buffer)) == 2);
-    for (int i = 0; i < 511; ++i) Require(Kenv(unset, ("anyps5.fill" + std::to_string(i)).c_str(), nullptr, 0) == 0);
-    Require(Kenv(unset, "anyps5.overflow", nullptr, 0) == 0);
     Require(Kenv(dump, nullptr, nullptr, 0) == 0);
 }
 
@@ -925,38 +1545,1100 @@ void CheckUnsupportedPathconf(F fn, int descriptor) {
         Require(fn(descriptor, name) == -1 && Error() == 45);
 }
 
+void CheckRawGetcwdErrors() {
+    std::array<char, 4096> previous{};
+    Require(getcwd_nid_postfix(previous.data(), previous.size()) == previous.data());
+    const std::string directory = "anyps5-getcwd-errors-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    Require(mkdirat_nid_postfix(-100, directory.c_str(), 0755) == 0);
+    Require(chdir_nid_postfix(directory.c_str()) == 0);
+    std::array<char, 4096> expected{};
+    Require(getcwd_nid_postfix(expected.data(), expected.size()) == expected.data());
+    const std::size_t length = std::strlen(expected.data());
+    Require(length >= 2);
+
+    std::array<char, 4096> buffer;
+    buffer.fill('#');
+    Require(__getcwd_nid_postfix(buffer.data(), length) == -1 && Error() == 12);
+    Require(buffer[0] == '#');
+    Require(__getcwd_nid_postfix(buffer.data(), length + 1) == 0);
+    Require(std::strcmp(buffer.data(), expected.data()) == 0);
+
+    Require(__getcwd_nid_postfix(nullptr, 0) == -1 && Error() == 22);
+    Require(__getcwd_nid_postfix(nullptr, 1) == -1 && Error() == 22);
+    Require(__getcwd_nid_postfix(buffer.data(), (std::size_t{1} << 32) + 1) == -1 && Error() == 22);
+
+    GuardedPaths guards;
+    Require(__getcwd_nid_postfix(guards.Unreadable(), buffer.size()) == -1 && Error() == 14);
+    Require(__getcwd_nid_postfix(guards.Crossing(), buffer.size()) == -1 && Error() == 14);
+
+    Require(chdir_nid_postfix(previous.data()) == 0);
+    Require(unlinkat_nid_postfix(-100, directory.c_str(), 0x800) == 0);
+}
+
+void CheckRawGetcwdPathLimit() {
+    std::array<char, 4096> previous{};
+    Require(getcwd_nid_postfix(previous.data(), previous.size()) == previous.data());
+    const std::string root = "anyps5-getcwd-limit-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    Require(mkdirat_nid_postfix(-100, root.c_str(), 0755) == 0);
+    Require(chdir_nid_postfix(root.c_str()) == 0);
+    std::array<char, 4096> current{};
+    Require(getcwd_nid_postfix(current.data(), current.size()) == current.data());
+    std::size_t length = std::strlen(current.data());
+    const std::string component(200, 'd');
+    std::size_t depth = 0;
+    while (1024 - length > 256) {
+        Require(mkdirat_nid_postfix(-100, component.c_str(), 0755) == 0);
+        Require(chdir_nid_postfix(component.c_str()) == 0);
+        length += component.size() + 1;
+        ++depth;
+    }
+
+    Require(getcwd_nid_postfix(current.data(), current.size()) == current.data());
+    std::string climb;
+    for (std::size_t level = 0; level < depth + 4; ++level) climb += "../";
+    const std::string inside = std::string(current.data() + 1) + "/" + std::string(1023 - climb.size() - length, 'e');
+    std::error_code hostError;
+    const auto host = NativeVerbatimPath_nid_no_patch(inside, hostError);
+    Require(!hostError);
+    Require(mkdirat_nid_postfix(-100, (climb + inside).c_str(), 0755) == 0);
+    Require(std::filesystem::is_directory(host));
+    Require(unlinkat_nid_postfix(-100, ("/../../" + inside).c_str(), 0x800) == 0);
+    Require(!std::filesystem::exists(host));
+
+    std::array<char, 4096> buffer;
+    for (const std::size_t target : {std::size_t{1023}, std::size_t{1024}}) {
+        const std::string leaf(target - length - 1, target == 1023 ? 'a' : 'b');
+        Require(mkdirat_nid_postfix(-100, leaf.c_str(), 0755) == 0);
+        Require(chdir_nid_postfix(leaf.c_str()) == 0);
+        Require(getcwd_nid_postfix(current.data(), current.size()) == current.data());
+        Require(std::strlen(current.data()) == target);
+        buffer.fill('#');
+        if (target == 1023) {
+            Require(__getcwd_nid_postfix(buffer.data(), buffer.size()) == 0);
+            Require(std::strcmp(buffer.data(), current.data()) == 0 && buffer[1024] == '#');
+        } else {
+            Require(__getcwd_nid_postfix(buffer.data(), buffer.size()) == -1 && Error() == 12);
+            Require(std::all_of(buffer.begin(), buffer.end(), [](char c) { return c == '#'; }));
+            Require(__getcwd_nid_postfix(nullptr, buffer.size()) == -1 && Error() == 12);
+        }
+        Require(chdir_nid_postfix("..") == 0);
+        Require(unlinkat_nid_postfix(-100, leaf.c_str(), 0x800) == 0);
+    }
+    for (; depth > 0; --depth) {
+        Require(chdir_nid_postfix("..") == 0);
+        Require(unlinkat_nid_postfix(-100, component.c_str(), 0x800) == 0);
+    }
+    Require(chdir_nid_postfix(previous.data()) == 0);
+    Require(unlinkat_nid_postfix(-100, root.c_str(), 0x800) == 0);
+}
+
+void CheckRawGetcwd() {
+    std::array<char, 4096> expected{};
+    Require(getcwd_nid_postfix(expected.data(), expected.size()) == expected.data());
+    std::array<char, 4096> buffer;
+    buffer.fill('#');
+    Require(__getcwd_nid_postfix(buffer.data(), buffer.size()) == 0);
+    Require(std::strcmp(buffer.data(), expected.data()) == 0);
+    Require(buffer[std::strlen(expected.data()) + 1] == '#');
+
+    std::array<char, 1> shortBuffer{'#'};
+    Require(__getcwd_nid_postfix(shortBuffer.data(), shortBuffer.size()) == -1 && Error() == 22);
+    Require(shortBuffer[0] == '#');
+    Require(__getcwd_nid_postfix(buffer.data(), 0) == -1 && Error() == 22);
+    Require(__getcwd_nid_postfix(nullptr, buffer.size()) == -1 && Error() == 14);
+}
+
+static void CheckGetfsstat() {
+    constexpr std::int64_t Size = sizeof(KernelStatfs);
+    constexpr int MntWait = 1;
+    constexpr int MntNowait = 2;
+    KernelStatfs slots[2];
+    auto Fill = [&] { std::memset(slots, 0x5a, sizeof(slots)); };
+    auto Untouched = [&](int index) {
+        const auto* bytes = reinterpret_cast<const unsigned char*>(&slots[index]);
+        for (std::size_t i = 0; i < sizeof(KernelStatfs); ++i) if (bytes[i] != 0x5a) return false;
+        return true;
+    };
+    for (const int mode : {0, 3, -1, 4}) {
+        Fill();
+        Require(getfsstat_nid_postfix(slots, Size, mode) == -1 && Error() == 22 && Untouched(0));
+    }
+    Require(getfsstat_nid_postfix(slots, -1, MntWait) == -1 && Error() == 22);
+    Require(getfsstat_nid_postfix(nullptr, -Size, MntNowait) == -1 && Error() == 22);
+    Fill();
+    Require(getfsstat_nid_postfix(slots, 0, MntWait) == 1 && Untouched(0));
+    Require(getfsstat_nid_postfix(nullptr, 0, MntNowait) == 1);
+    Require(getfsstat_nid_postfix(slots, Size - 1, MntWait) == 0 && Untouched(0));
+    Require(getfsstat_nid_postfix(slots, 1, MntNowait) == 0 && Untouched(0));
+    Require(getfsstat_nid_postfix(nullptr, Size - 1, MntWait) == 1);
+    Require(getfsstat_nid_postfix(nullptr, Size, MntWait) == 1);
+    Require(getfsstat_nid_postfix(nullptr, INT64_C(0x100000000) + Size, MntNowait) == 1);
+    Require(getfsstat_nid_postfix(nullptr, INT64_C(-0x100000000) + Size, MntNowait) == -1 && Error() == 22);
+    Require(getfsstat_nid_postfix(reinterpret_cast<KernelStatfs*>(0x10), Size, MntNowait) == -1 && Error() == 14);
+    for (const int mode : {MntWait, MntNowait}) {
+        Fill();
+        Require(getfsstat_nid_postfix(slots, 2 * Size, mode) == 1);
+        Require(Untouched(1));
+        Require(slots[0].f_version == 0x20030518 && slots[0].f_bsize != 0 && slots[0].f_blocks != 0 && slots[0].f_namemax >= 255);
+        const int top = open_nid_postfix("/", 0, 0);
+        Require(top >= 0);
+        KernelStatfs expected{};
+        Require(_fstatfs_nid_postfix(top, &expected) == 0);
+        Require(close_nid_postfix(top) == 0);
+        Require(slots[0].f_bsize == expected.f_bsize && slots[0].f_blocks == expected.f_blocks && slots[0].f_flags == expected.f_flags);
+    }
+}
+
+#ifdef _WIN32
+static void LongDirectoryAtCalls(const std::filesystem::path& root) {
+    std::vector<std::filesystem::path> levels{root / "long-at"};
+    for (int level = 0; level < 5; ++level) levels.push_back(levels.back() / std::string(60, 'd'));
+    longTree = levels;
+    for (const char* name : {"file.txt", "moved.txt", "made"}) longTree.push_back(levels.back() / name);
+    const auto verbatim = [](const std::filesystem::path& path) { return LR"(\\?\)" + std::filesystem::absolute(path).wstring(); };
+    for (const auto& level : levels) Require(::CreateDirectoryW(verbatim(level).c_str(), nullptr) != FALSE);
+    const auto& path = levels.back();
+    Require(std::filesystem::absolute(path).native().size() > MAX_PATH);
+    const auto exists = [&](const char* name) { return ::GetFileAttributesW(verbatim(path / name).c_str()) != INVALID_FILE_ATTRIBUTES; };
+    const HANDLE file = ::CreateFileW(verbatim(path / "file.txt").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+    Require(file != INVALID_HANDLE_VALUE && ::CloseHandle(file) != FALSE);
+    const int directory = sceKernelOpen(path.generic_string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    Require(mkdirat_nid_postfix(directory, "made", 0755) == 0 && exists("made"));
+    Require(mkdirat_nid_postfix(directory, "made", 0755) == -1 && Error() == 17);
+    char link[16];
+    Require(readlinkat_nid_postfix(directory, "file.txt", link, sizeof(link)) == -1 && Error() == 22);
+    Require(readlinkat_nid_postfix(directory, "missing", link, sizeof(link)) == -1 && Error() == 2);
+    Require(renameat_nid_postfix(directory, "file.txt", directory, "moved.txt") == 0 && !exists("file.txt") && exists("moved.txt"));
+    Require(renameat_nid_postfix(directory, "missing", directory, "other.txt") == -1 && Error() == 2);
+    Require(unlinkat_nid_postfix(directory, "moved.txt", 0) == 0 && !exists("moved.txt"));
+    Require(unlinkat_nid_postfix(directory, "missing", 0) == -1 && Error() == 2);
+    Require(unlinkat_nid_postfix(directory, "made", 0x800) == 0 && !exists("made"));
+    Require(sceKernelClose(directory) == 0);
+    for (auto level = levels.rbegin(); level != levels.rend(); ++level) Require(::RemoveDirectoryW(verbatim(*level).c_str()) != FALSE);
+    longTree.clear();
+}
+
+static void LongDirectoryFchdir(const std::filesystem::path& root) {
+    std::vector<std::filesystem::path> levels{root / "long"};
+    for (int level = 0; level < 5; ++level) levels.push_back(levels.back() / std::string(60, 'd'));
+    longTree = levels;
+    const auto verbatim = [](const std::filesystem::path& path) { return LR"(\\?\)" + std::filesystem::absolute(path).wstring(); };
+    for (const auto& level : levels) Require(::CreateDirectoryW(verbatim(level).c_str(), nullptr) != FALSE);
+    const auto& path = levels.back();
+    Require(std::filesystem::absolute(path).native().size() > MAX_PATH);
+    const int directory = sceKernelOpen(path.generic_string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    char previous[4096];
+    Require(getcwd_nid_postfix(previous, sizeof(previous)) == previous);
+    const std::string expected = (std::strcmp(previous, "/") == 0 ? std::string() : std::string(previous)) + "/" + path.generic_string();
+    Require(fchdir_nid_postfix(directory) == 0);
+    char current[4096];
+    Require(getcwd_nid_postfix(current, sizeof(current)) == current && expected == current);
+    Require(chdir_nid_postfix(previous) == 0);
+    Require(sceKernelClose(directory) == 0);
+    for (auto level = levels.rbegin(); level != levels.rend(); ++level) Require(::RemoveDirectoryW(verbatim(*level).c_str()) != FALSE);
+    longTree.clear();
+}
+#else
+static void CheckUnreadableEmptyRmdir(const std::filesystem::path& root) {
+    if (::geteuid() == 0) return;
+    const auto native = root / "native-unreadable-empty";
+    Require(std::filesystem::create_directory(native));
+    std::filesystem::permissions(native, std::filesystem::perms::none);
+    Require(::rmdir(native.c_str()) == 0);
+    const auto direct = root / "direct-unreadable-empty";
+    Require(std::filesystem::create_directory(direct));
+    std::filesystem::permissions(direct, std::filesystem::perms::none);
+    Require(rmdir_nid_postfix(direct.string().c_str()) == 0);
+    Require(!std::filesystem::exists(direct));
+    const auto guest = root / "guest-unreadable-empty";
+    Require(std::filesystem::create_directory(guest));
+    std::filesystem::permissions(guest, std::filesystem::perms::none);
+    const int base = sceKernelOpen(root.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(base >= 0);
+    Require(unlinkat_nid_postfix(base, "guest-unreadable-empty", 0x800) == 0);
+    Require(!std::filesystem::exists(guest));
+    Require(sceKernelClose(base) == 0);
+}
+#endif
+
+void CheckDirectoryDescriptorRootClamp() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path tree("anyps5-dirfd-clamp-" + stamp);
+    const std::filesystem::path outside("anyps5-dirfd-outside-" + stamp);
+    Require(std::filesystem::create_directories(tree / "inner"));
+    {
+        std::ofstream out(tree / "inside.txt");
+        out << "INSIDE";
+    }
+    const std::filesystem::path outsideDirectory = std::filesystem::path("..") / outside;
+    Require(std::filesystem::create_directory(outsideDirectory));
+    WriteHostSentinel(outsideDirectory / "outside.txt");
+    const std::string escape = std::filesystem::absolute(outsideDirectory / "outside.txt").lexically_relative(std::filesystem::absolute(tree / "inner")).generic_string();
+    Require(!escape.empty() && escape.rfind("..", 0) == 0);
+    const int directory = sceKernelOpen((tree / "inner").string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    FileStat status{};
+    Require(fstatat_nid_postfix(directory, escape.c_str(), &status, 0) == -1 && Error() == 2);
+    Require(openat_nid_postfix(directory, escape.c_str(), SCE_KERNEL_O_RDONLY) == -1 && Error() == 2);
+    const int inside = openat_nid_postfix(directory, "../inside.txt", SCE_KERNEL_O_RDONLY);
+    char text[6]{};
+    Require(inside >= 0 && sceKernelRead(inside, text, sizeof(text)) == sizeof(text) && std::memcmp(text, "INSIDE", sizeof(text)) == 0);
+    Require(sceKernelClose(inside) == 0);
+    const int parent = openat_nid_postfix(directory, "..", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY);
+    Require(parent >= 0);
+    Require(sceKernelClose(parent) == 0);
+    const std::string clamped = "../../../" + tree.generic_string() + "/inside.txt";
+    const int reclamped = openat_nid_postfix(directory, clamped.c_str(), SCE_KERNEL_O_RDONLY);
+    Require(reclamped >= 0);
+    Require(sceKernelClose(reclamped) == 0);
+    Require(sceKernelClose(directory) == 0);
+    Require(std::filesystem::remove_all(outsideDirectory) != 0);
+    Require(std::filesystem::remove_all(tree) != 0);
+}
+
+void CheckDirectoryDescriptorApp0Alias() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path app0 = "anyps5-dirfd-app0-" + stamp;
+    const std::filesystem::path secret = std::filesystem::path("..") / ("anyps5-dirfd-app0-secret-" + stamp + ".txt");
+    Require(std::filesystem::create_directories(app0 / "inner"));
+    {
+        std::ofstream out(app0 / "marker.txt");
+        out << "MARKER";
+    }
+    WriteHostSentinel(secret);
+    const std::string mount = "/mnt/sandbox/ANYPS5DIRFD" + stamp + "_000/app0";
+    AddPathAlias_nid_no_patch(mount.c_str(), std::filesystem::canonical(app0).string().c_str());
+    const int directory = sceKernelOpen(app0.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    *__error_nid_postfix() = 0;
+    const int parent = openat_nid_postfix(directory, "..", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY);
+    Require(parent >= 0);
+    const std::string marker = app0.generic_string() + "/marker.txt";
+    const int opened = openat_nid_postfix(parent, marker.c_str(), SCE_KERNEL_O_RDONLY);
+    char text[6]{};
+    Require(opened >= 0 && sceKernelRead(opened, text, sizeof(text)) == sizeof(text) && std::memcmp(text, "MARKER", sizeof(text)) == 0);
+    Require(sceKernelClose(opened) == 0);
+    FileStat status{};
+    Require(fstatat_nid_postfix(parent, marker.c_str(), &status, 0) == 0 && status.st_size == 6);
+    Require(sceKernelClose(parent) == 0);
+    Require(fstatat_nid_postfix(directory, "..", &status, 0) == 0 && (status.st_mode & 0170000) == 0040000);
+    const std::string viaParent = "../" + marker;
+    const int reached = openat_nid_postfix(directory, viaParent.c_str(), SCE_KERNEL_O_RDONLY);
+    Require(reached >= 0 && sceKernelClose(reached) == 0);
+    const std::string escape = "../../" + secret.filename().generic_string();
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(directory, escape.c_str(), SCE_KERNEL_O_RDONLY) == -1);
+    Require(Error() == 2);
+    Require(sceKernelClose(directory) == 0);
+    RemovePathAlias_nid_no_patch(mount.c_str());
+    Require(std::filesystem::remove(secret));
+    Require(std::filesystem::remove_all(app0) != 0);
+}
+
+void CheckDirectoryDescriptorTrailingAlias() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path aliasDirectory = std::filesystem::path("..") / ("anyps5-dirfd-alias-" + stamp);
+    const std::filesystem::path secret = std::filesystem::path("..") / ("anyps5-dirfd-alias-secret-" + stamp + ".txt");
+    Require(std::filesystem::create_directories(aliasDirectory / "inner"));
+    {
+        std::ofstream out(aliasDirectory / "legit.txt");
+        out << "LEGIT";
+    }
+    WriteHostSentinel(secret);
+    const std::string mount = "/anyps5-dirfd-mount-" + stamp;
+    const std::string trailingRoot = std::filesystem::canonical(aliasDirectory).generic_string() + "/";
+    AddPathAlias_nid_no_patch(mount.c_str(), trailingRoot.c_str());
+    const int directory = sceKernelOpen((mount + "/inner").c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    const int legit = openat_nid_postfix(directory, "../legit.txt", SCE_KERNEL_O_RDONLY);
+    char text[5]{};
+    Require(legit >= 0 && sceKernelRead(legit, text, sizeof(text)) == sizeof(text) && std::memcmp(text, "LEGIT", sizeof(text)) == 0);
+    Require(sceKernelClose(legit) == 0);
+    const std::string escape = "../../" + secret.filename().generic_string();
+    FileStat status{};
+    *__error_nid_postfix() = 0;
+    const int escaped = openat_nid_postfix(directory, escape.c_str(), SCE_KERNEL_O_RDONLY);
+    Require(escaped == -1);
+    Require(Error() == 2);
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, escape.c_str(), &status, 0) == -1 && Error() == 2);
+    Require(sceKernelClose(directory) == 0);
+    RemovePathAlias_nid_no_patch(mount.c_str());
+    Require(std::filesystem::remove(secret));
+    Require(std::filesystem::remove_all(aliasDirectory) != 0);
+}
+
+#ifndef _WIN32
+void CheckDirectoryDescriptorSymlinkParent() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path tree = "anyps5-dirfd-symlink-" + stamp;
+    const std::filesystem::path secret = std::filesystem::path("..") / ("anyps5-dirfd-symlink-secret-" + stamp + ".txt");
+    Require(std::filesystem::create_directories(tree / "sub" / "deep"));
+    {
+        std::ofstream out(tree / "file");
+        out << "TOPTOP";
+    }
+    {
+        std::ofstream out(tree / "sub" / "file");
+        out << "SUB";
+    }
+    WriteHostSentinel(secret);
+    Require(symlink_nid_postfix("sub/deep", (tree / "link").string().c_str()) == 0);
+    const int directory = sceKernelOpen(tree.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    *__error_nid_postfix() = 0;
+    const int opened = openat_nid_postfix(directory, "link/../file", SCE_KERNEL_O_RDONLY);
+    Require(opened >= 0);
+    char text[3]{};
+    Require(sceKernelRead(opened, text, sizeof(text)) == sizeof(text));
+    Require(std::memcmp(text, "SUB", sizeof(text)) == 0);
+    Require(sceKernelClose(opened) == 0);
+    FileStat status{};
+    Require(fstatat_nid_postfix(directory, "link/../file", &status, 0) == 0);
+    Require(status.st_size == 3);
+    const int physicalParent = openat_nid_postfix(directory, "link/..", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY);
+    Require(physicalParent >= 0);
+    Require(fstatat_nid_postfix(physicalParent, "file", &status, 0) == 0);
+    Require(status.st_size == 3);
+    Require(sceKernelClose(physicalParent) == 0);
+    const std::string clamped = "link/../../../../" + secret.filename().generic_string();
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(directory, clamped.c_str(), SCE_KERNEL_O_RDONLY) == -1);
+    Require(Error() == 2);
+    Require(sceKernelClose(directory) == 0);
+    Require(std::filesystem::remove(secret));
+    Require(std::filesystem::remove_all(tree) != 0);
+}
+#endif
+
+void CheckDirectoryDescriptorResolveErrors() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path tree = "anyps5-dirfd-errors-" + stamp;
+    Require(std::filesystem::create_directory(tree));
+    const int directory = sceKernelOpen(tree.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    FileStat status{};
+#ifndef _WIN32
+    Require(symlink_nid_postfix("loop-b", (tree / "loop-a").string().c_str()) == 0);
+    Require(symlink_nid_postfix("loop-a", (tree / "loop-b").string().c_str()) == 0);
+    Require(openat_nid_postfix(directory, "loop-a/..", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY) == -1 && Error() == 62);
+    Require(fstatat_nid_postfix(directory, "loop-a/..", &status, 0) == -1 && Error() == 62);
+#endif
+    const std::string longName(256, 'a');
+    Require(openat_nid_postfix(directory, longName.c_str(), SCE_KERNEL_O_RDONLY) == -1 && Error() == 63);
+    Require(fstatat_nid_postfix(directory, longName.c_str(), &status, 0) == -1 && Error() == 63);
+    Require(sceKernelClose(directory) == 0);
+    Require(std::filesystem::remove_all(tree) != 0);
+}
+
+#ifndef _WIN32
+void CheckDirectoryDescriptorColdArchive() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path tree("anyps5-dirfd-cold-" + stamp);
+    Require(std::filesystem::create_directory(tree));
+    const auto directory = std::filesystem::canonical(tree);
+    const int native = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY);
+    Require(native >= 0);
+    std::atomic<int> outcome{-1};
+    std::atomic<bool> done{false};
+    std::thread worker([&] {
+        const int parent = openat_nid_postfix(native, "absent/..", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY);
+        outcome.store(parent == -1 && Error() == 2 ? 0 : 1);
+        done.store(true);
+    });
+    for (int attempt = 0; attempt < 200 && !done.load(std::memory_order_acquire); ++attempt)
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    if (!done.load(std::memory_order_acquire)) {
+        std::fprintf(stderr, "Kernel sys check failed: descriptor-relative resolution did not complete on a cold archive\n");
+        std::_Exit(1);
+    }
+    worker.join();
+    Require(outcome.load(std::memory_order_acquire) == 0);
+    Require(::close(native) == 0);
+    Require(std::filesystem::remove(directory));
+}
+#endif
+
+void CheckDirectoryDescriptorShadowedRoot() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path own("anyps5-dirfd-shadow-" + stamp);
+    const std::filesystem::path aliased = std::filesystem::path("..") / ("anyps5-dirfd-shadow-alias-" + stamp);
+    Require(std::filesystem::create_directories(own / "inner"));
+    Require(std::filesystem::create_directories(aliased / "inner"));
+    {
+        std::ofstream out(own / "marker.txt");
+        out << "OWNER";
+    }
+    {
+        std::ofstream out(own / "inner" / "marker.txt");
+        out << "OWNER";
+    }
+    {
+        std::ofstream out(aliased / "inner" / "marker.txt");
+        out << "OTHER";
+    }
+    const int directory = sceKernelOpen((own / "inner").string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    const std::string mount = "/" + own.generic_string();
+    AddPathAlias_nid_no_patch(mount.c_str(), std::filesystem::canonical(aliased).string().c_str());
+    const int inner = openat_nid_postfix(directory, "marker.txt", SCE_KERNEL_O_RDONLY);
+    Require(inner >= 0);
+    char text[5]{};
+    Require(sceKernelRead(inner, text, sizeof(text)) == sizeof(text));
+    Require(std::memcmp(text, "OWNER", sizeof(text)) == 0);
+    Require(sceKernelClose(inner) == 0);
+    const int parent = openat_nid_postfix(directory, "../marker.txt", SCE_KERNEL_O_RDONLY);
+    Require(parent >= 0);
+    char parentText[5]{};
+    Require(sceKernelRead(parent, parentText, sizeof(parentText)) == sizeof(parentText));
+    Require(std::memcmp(parentText, "OWNER", sizeof(parentText)) == 0);
+    Require(sceKernelClose(parent) == 0);
+    FileStat status{};
+    Require(fstatat_nid_postfix(directory, "..", &status, 0) == 0 && (status.st_mode & 0170000) == 0040000);
+    const std::filesystem::path secret = std::filesystem::path("..") / ("anyps5-dirfd-shadow-secret-" + stamp + ".txt");
+    WriteHostSentinel(secret);
+    Require(std::filesystem::is_regular_file(own / "inner" / "../../.." / secret.filename()));
+    const std::string escape = "../../../" + secret.filename().generic_string();
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(directory, escape.c_str(), SCE_KERNEL_O_RDONLY) == -1);
+    Require(Error() == 2);
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(directory, "absent/../marker.txt", SCE_KERNEL_O_RDONLY) == -1);
+    Require(Error() == 2);
+    Require(sceKernelClose(directory) == 0);
+    RemovePathAlias_nid_no_patch(mount.c_str());
+    Require(std::filesystem::remove(secret));
+    Require(std::filesystem::remove_all(own) != 0);
+    Require(std::filesystem::remove_all(aliased) != 0);
+}
+
+void CheckDirectoryDescriptorReverseAlias() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path outer = std::filesystem::path("..") / ("anyps5-dirfd-reverse-" + stamp);
+    const std::filesystem::path nested = std::filesystem::path("..") / ("anyps5-dirfd-reverse-nested-" + stamp);
+    Require(std::filesystem::create_directories(outer / "nested" / "inner"));
+    Require(std::filesystem::create_directories(nested / "inner"));
+    {
+        std::ofstream out(outer / "nested" / "inner" / "marker.txt");
+        out << "SHADOW";
+    }
+    {
+        std::ofstream out(nested / "inner" / "marker.txt");
+        out << "OWNER";
+    }
+    const std::string mount = "/anyps5-dirfd-reverse-mount-" + stamp;
+    const std::string direct = "/anyps5-dirfd-reverse-direct-" + stamp;
+    AddPathAlias_nid_no_patch(mount.c_str(), std::filesystem::canonical(outer).string().c_str());
+    AddPathAlias_nid_no_patch((mount + "/nested").c_str(), std::filesystem::canonical(nested).string().c_str());
+    AddPathAlias_nid_no_patch(direct.c_str(), std::filesystem::canonical(nested).string().c_str());
+    const int directory = sceKernelOpen((direct + "/inner").c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    const int opened = openat_nid_postfix(directory, "marker.txt", SCE_KERNEL_O_RDONLY);
+    Require(opened >= 0);
+    char text[5]{};
+    Require(sceKernelRead(opened, text, sizeof(text)) == sizeof(text));
+    Require(std::memcmp(text, "OWNER", sizeof(text)) == 0);
+    Require(sceKernelClose(opened) == 0);
+    FileStat status{};
+    Require(fstatat_nid_postfix(directory, "marker.txt", &status, 0) == 0 && status.st_size == 5);
+    Require(sceKernelClose(directory) == 0);
+    RemovePathAlias_nid_no_patch(direct.c_str());
+    RemovePathAlias_nid_no_patch((mount + "/nested").c_str());
+    RemovePathAlias_nid_no_patch(mount.c_str());
+    Require(std::filesystem::remove_all(nested) != 0);
+    Require(std::filesystem::remove_all(outer) != 0);
+}
+
+#ifndef _WIN32
+void CheckDirectoryDescriptorSymlinkAnchoredParent() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path own = "anyps5-dirfd-symlink-own-" + stamp;
+    const std::filesystem::path aliased = std::filesystem::path("..") / ("anyps5-dirfd-symlink-alias-" + stamp);
+    Require(std::filesystem::create_directories(own / "inner"));
+    Require(std::filesystem::create_directory(aliased));
+    {
+        std::ofstream out(own / "owner.txt");
+        out << "OWNER";
+    }
+    {
+        std::ofstream out(aliased / "owner.txt");
+        out << "OTHER";
+    }
+    std::error_code linkError;
+    std::filesystem::create_directory_symlink(std::filesystem::canonical(own / "inner"), aliased / "x", linkError);
+    Require(!linkError);
+    const std::string mount = "/" + own.generic_string();
+    AddPathAlias_nid_no_patch(mount.c_str(), std::filesystem::canonical(aliased).string().c_str());
+    const int directory = sceKernelOpen(mount.c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    const int opened = openat_nid_postfix(directory, "x/../owner.txt", SCE_KERNEL_O_RDONLY);
+    Require(opened >= 0);
+    char text[5]{};
+    Require(sceKernelRead(opened, text, sizeof(text)) == sizeof(text));
+    Require(std::memcmp(text, "OWNER", sizeof(text)) == 0);
+    Require(sceKernelClose(opened) == 0);
+    FileStat status{};
+    Require(fstatat_nid_postfix(directory, "x/../owner.txt", &status, 0) == 0 && status.st_size == 5);
+    Require(sceKernelClose(directory) == 0);
+    RemovePathAlias_nid_no_patch(mount.c_str());
+    Require(std::filesystem::remove_all(aliased) != 0);
+    Require(std::filesystem::remove_all(own) != 0);
+}
+
+void CheckDirectoryDescriptorAnchoredSymlinkParent() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path tree = "anyps5-dirfd-anchored-symlink-" + stamp;
+    const std::filesystem::path shadow = std::filesystem::path("..") / ("anyps5-dirfd-anchored-shadow-" + stamp);
+    Require(std::filesystem::create_directories(tree / "sub" / "deep"));
+    Require(std::filesystem::create_directory(shadow));
+    {
+        std::ofstream out(tree / "file");
+        out << "TOPTOP";
+    }
+    {
+        std::ofstream out(tree / "sub" / "file");
+        out << "SUB";
+    }
+    Require(symlink_nid_postfix("sub/deep", (tree / "link").string().c_str()) == 0);
+    const std::string mount = "/" + tree.generic_string();
+    AddPathAlias_nid_no_patch(mount.c_str(), std::filesystem::canonical(shadow).string().c_str());
+    const int directory = ::open(std::filesystem::absolute(tree).c_str(), O_RDONLY | O_DIRECTORY);
+    Require(directory >= 0);
+    const int opened = openat_nid_postfix(directory, "link/../file", SCE_KERNEL_O_RDONLY);
+    Require(opened >= 0);
+    char text[3]{};
+    Require(sceKernelRead(opened, text, sizeof(text)) == sizeof(text));
+    Require(std::memcmp(text, "SUB", sizeof(text)) == 0);
+    Require(sceKernelClose(opened) == 0);
+    FileStat status{};
+    Require(fstatat_nid_postfix(directory, "link/../file", &status, 0) == 0 && status.st_size == 3);
+    const int parent = openat_nid_postfix(directory, "link/..", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY);
+    Require(parent >= 0);
+    Require(fstatat_nid_postfix(parent, "file", &status, 0) == 0 && status.st_size == 3);
+    Require(sceKernelClose(parent) == 0);
+    Require(::close(directory) == 0);
+    RemovePathAlias_nid_no_patch(mount.c_str());
+    Require(std::filesystem::remove_all(shadow) != 0);
+    Require(std::filesystem::remove_all(tree) != 0);
+}
+
+void CheckOrdinarySymlinkParent() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path tree = "anyps5-dirfd-ordinary-" + stamp;
+    Require(std::filesystem::create_directories(tree / "sub" / "deep"));
+    {
+        std::ofstream out(tree / "file");
+        out << "TOPTOP";
+    }
+    {
+        std::ofstream out(tree / "sub" / "file");
+        out << "SUB";
+    }
+    Require(symlink_nid_postfix("sub/deep", (tree / "link").string().c_str()) == 0);
+    const std::string absolute = "/" + tree.generic_string() + "/link/../file";
+    Require(std::filesystem::equivalent(ResolveDiskPath_nid_no_patch(absolute.c_str()), tree / "file"));
+    FileStat status{};
+    Require(sceKernelStat(absolute.c_str(), &status) == 0 && status.st_size == 6);
+    const std::string relative = tree.generic_string() + "/link/../file";
+    const int opened = sceKernelOpen(relative.c_str(), SCE_KERNEL_O_RDONLY, 0);
+    Require(opened >= 0);
+    char text[6]{};
+    Require(sceKernelRead(opened, text, sizeof(text)) == sizeof(text));
+    Require(std::memcmp(text, "TOPTOP", sizeof(text)) == 0);
+    Require(sceKernelClose(opened) == 0);
+    const int directory = sceKernelOpen(tree.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    const int throughDescriptor = openat_nid_postfix(directory, "link/../file", SCE_KERNEL_O_RDONLY);
+    Require(throughDescriptor >= 0);
+    char descriptorText[3]{};
+    Require(sceKernelRead(throughDescriptor, descriptorText, sizeof(descriptorText)) == sizeof(descriptorText));
+    Require(std::memcmp(descriptorText, "SUB", sizeof(descriptorText)) == 0);
+    Require(sceKernelClose(throughDescriptor) == 0);
+    Require(sceKernelClose(directory) == 0);
+    Require(std::filesystem::remove_all(tree) != 0);
+}
+#endif
+
+#ifndef _WIN32
+void CheckDirectoryDescriptorSearchPermission() {
+    if (::geteuid() == 0) return;
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path tree("anyps5-dirfd-search-" + stamp);
+    Require(std::filesystem::create_directories(tree / "child"));
+    {
+        std::ofstream out(tree / "marker.txt");
+        out << "MARKER";
+    }
+    std::filesystem::permissions(tree / "child", std::filesystem::perms::owner_read, std::filesystem::perm_options::replace);
+    FileStat status{};
+    Require(fstatat_nid_postfix(-100, (tree / "child").string().c_str(), &status, 0) == 0);
+    Require(fstatat_nid_postfix(-100, (tree / "marker.txt").string().c_str(), &status, 0) == 0);
+    const int directory = sceKernelOpen(tree.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, "child/../marker.txt", &status, 0) == -1 && Error() == 13);
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(directory, "child/../marker.txt", SCE_KERNEL_O_RDONLY) == -1 && Error() == 13);
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, "child/.", &status, 0) == -1 && Error() == 13);
+    Require(sceKernelClose(directory) == 0);
+    std::filesystem::permissions(tree / "child", std::filesystem::perms::owner_all, std::filesystem::perm_options::replace);
+    Require(std::filesystem::remove_all(tree) != 0);
+}
+
+void CheckGuestRootDescriptorSearchPermission() {
+    if (::geteuid() == 0) return;
+    const int directory = sceKernelOpen("/", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    const auto root = std::filesystem::current_path();
+    const auto original = std::filesystem::status(root).permissions();
+    std::filesystem::permissions(root, std::filesystem::perms::owner_read, std::filesystem::perm_options::replace);
+    FileStat status{};
+    Require(sceKernelStat("/", &status) == 0);
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, ".", &status, 0) == -1 && Error() == 13);
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(directory, ".", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY) == -1 && Error() == 13);
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, "..", &status, 0) == -1 && Error() == 13);
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(directory, "..", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY) == -1 && Error() == 13);
+    std::filesystem::permissions(root, original, std::filesystem::perm_options::replace);
+    Require(fstatat_nid_postfix(directory, ".", &status, 0) == 0 && (status.st_mode & 0170000) == 0040000);
+    Require(sceKernelClose(directory) == 0);
+}
+
+void CheckGuestRootDescriptorDiscardedSearchPermission() {
+    if (::geteuid() == 0) return;
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path outside = std::filesystem::path("..") / ("anyps5-root-discard-alias-" + stamp);
+    Require(std::filesystem::create_directory(outside));
+    {
+        std::ofstream out(outside / "marker.txt");
+        out << "OUTSIDE";
+    }
+    const std::string mount = "/anyps5-root-discard-mount-" + stamp;
+    AddPathAlias_nid_no_patch(mount.c_str(), std::filesystem::canonical(outside).string().c_str());
+    const int directory = sceKernelOpen("/", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    const auto root = std::filesystem::current_path();
+    const auto original = std::filesystem::status(root).permissions();
+    std::filesystem::permissions(root, std::filesystem::perms::owner_read, std::filesystem::perm_options::replace);
+    const std::string alias = mount.substr(1);
+    const std::string parentDot = "../" + alias + "/marker.txt";
+    const std::string currentDot = "./" + alias + "/marker.txt";
+    FileStat status{};
+    Require(sceKernelStat("/", &status) == 0);
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, parentDot.c_str(), &status, 0) == -1 && Error() == 13);
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(directory, parentDot.c_str(), SCE_KERNEL_O_RDONLY) == -1 && Error() == 13);
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, currentDot.c_str(), &status, 0) == -1 && Error() == 13);
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(directory, currentDot.c_str(), SCE_KERNEL_O_RDONLY) == -1 && Error() == 13);
+    std::filesystem::permissions(root, original, std::filesystem::perm_options::replace);
+    Require(sceKernelClose(directory) == 0);
+    RemovePathAlias_nid_no_patch(mount.c_str());
+    Require(std::filesystem::remove(outside / "marker.txt"));
+    Require(std::filesystem::remove(outside));
+}
+
+void CheckDirectoryDescriptorAnchoredSearchPermission() {
+    if (::geteuid() == 0) return;
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path own("anyps5-dirfd-anchored-search-" + stamp);
+    const std::filesystem::path aliased = std::filesystem::path("..") / ("anyps5-dirfd-anchored-search-alias-" + stamp);
+    Require(std::filesystem::create_directories(own / "inner" / "child"));
+    Require(std::filesystem::create_directory(aliased));
+    {
+        std::ofstream out(own / "inner" / "marker.txt");
+        out << "MARKER";
+    }
+    const std::string mount = "/" + own.generic_string();
+    const int directory = sceKernelOpen((own / "inner").string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    AddPathAlias_nid_no_patch(mount.c_str(), std::filesystem::canonical(aliased).string().c_str());
+    std::filesystem::permissions(own / "inner" / "child", std::filesystem::perms::owner_read, std::filesystem::perm_options::replace);
+    FileStat status{};
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, "child/../marker.txt", &status, 0) == -1 && Error() == 13);
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(directory, "child/../marker.txt", SCE_KERNEL_O_RDONLY) == -1 && Error() == 13);
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, "child/.", &status, 0) == -1 && Error() == 13);
+    Require(sceKernelClose(directory) == 0);
+    std::filesystem::permissions(own / "inner" / "child", std::filesystem::perms::owner_all, std::filesystem::perm_options::replace);
+    RemovePathAlias_nid_no_patch(mount.c_str());
+    Require(std::filesystem::remove_all(aliased) != 0);
+    Require(std::filesystem::remove_all(own) != 0);
+}
+#endif
+
+void CheckDirectoryDescriptorChildAlias() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path base("anyps5-dirfd-child-" + stamp);
+    const std::filesystem::path volume = std::filesystem::path("..") / ("anyps5-dirfd-child-volume-" + stamp);
+    Require(std::filesystem::create_directories(base / "child"));
+    Require(std::filesystem::create_directory(volume));
+    {
+        std::ofstream out(base / "child" / "marker.txt");
+        out << "OWNER";
+    }
+    {
+        std::ofstream out(volume / "marker.txt");
+        out << "OTHER";
+    }
+    const std::string mount = "/" + base.generic_string() + "/child";
+    AddPathAlias_nid_no_patch(mount.c_str(), std::filesystem::canonical(volume).string().c_str());
+    const int directory = sceKernelOpen(base.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    const int opened = openat_nid_postfix(directory, "child/marker.txt", SCE_KERNEL_O_RDONLY);
+    Require(opened >= 0);
+    char text[5]{};
+    Require(sceKernelRead(opened, text, sizeof(text)) == sizeof(text) && std::memcmp(text, "OTHER", sizeof(text)) == 0);
+    Require(sceKernelClose(opened) == 0);
+    FileStat status{};
+    Require(fstatat_nid_postfix(directory, "child/marker.txt", &status, 0) == 0 && status.st_size == 5);
+    const int absolute = open_nid_postfix((mount + "/marker.txt").c_str(), 0, 0);
+    Require(absolute >= 0);
+    char absoluteText[5]{};
+    Require(sceKernelRead(absolute, absoluteText, sizeof(absoluteText)) == sizeof(absoluteText) && std::memcmp(absoluteText, "OTHER", sizeof(absoluteText)) == 0);
+    Require(sceKernelClose(absolute) == 0);
+    Require(sceKernelClose(directory) == 0);
+    RemovePathAlias_nid_no_patch(mount.c_str());
+    Require(std::filesystem::remove_all(volume) != 0);
+    Require(std::filesystem::remove_all(base) != 0);
+}
+
+void CheckDirectoryDescriptorAliasRemap() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path first = std::filesystem::path("..") / ("anyps5-dirfd-remap-a-" + stamp);
+    const std::filesystem::path second = std::filesystem::path("..") / ("anyps5-dirfd-remap-b-" + stamp);
+    Require(std::filesystem::create_directories(first / "sub"));
+    Require(std::filesystem::create_directories(second / "sub"));
+    {
+        std::ofstream out(first / "sub" / "marker.txt");
+        out << "OWNER";
+    }
+    {
+        std::ofstream out(second / "sub" / "marker.txt");
+        out << "OTHER";
+    }
+    const std::string mount = "/anyps5-dirfd-remap-" + stamp;
+    const std::string firstRoot = std::filesystem::canonical(first).string();
+    const std::string secondRoot = std::filesystem::canonical(second).string();
+    AddPathAlias_nid_no_patch(mount.c_str(), firstRoot.c_str());
+    const int directory = sceKernelOpen((mount + "/sub").c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    std::atomic<bool> stop{false};
+    const auto flip = [&] {
+        while (!stop.load(std::memory_order_acquire)) {
+            AddPathAlias_nid_no_patch(mount.c_str(), secondRoot.c_str());
+            AddPathAlias_nid_no_patch(mount.c_str(), firstRoot.c_str());
+        }
+    };
+    std::thread flipper(flip);
+    std::thread secondFlipper(flip);
+    int mismatches = 0;
+    constexpr int attempts = 2000;
+    for (int attempt = 0; attempt < attempts; ++attempt) {
+        const int opened = openat_nid_postfix(directory, "marker.txt", SCE_KERNEL_O_RDONLY);
+        Require(opened >= 0);
+        char text[5]{};
+        if (sceKernelRead(opened, text, sizeof(text)) != sizeof(text) || std::memcmp(text, "OWNER", sizeof(text)) != 0) ++mismatches;
+        Require(sceKernelClose(opened) == 0);
+    }
+    stop.store(true, std::memory_order_release);
+    flipper.join();
+    secondFlipper.join();
+    Require(mismatches == 0);
+    Require(sceKernelClose(directory) == 0);
+    RemovePathAlias_nid_no_patch(mount.c_str());
+    Require(std::filesystem::remove_all(second) != 0);
+    Require(std::filesystem::remove_all(first) != 0);
+}
+
+#ifdef _WIN32
+void CheckDirectoryDescriptorAnchoredFileParent() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path own("anyps5-dirfd-fileparent-" + stamp);
+    const std::filesystem::path aliased = std::filesystem::path("..") / ("anyps5-dirfd-fileparent-alias-" + stamp);
+    Require(std::filesystem::create_directory(own));
+    Require(std::filesystem::create_directory(aliased));
+    {
+        std::ofstream out(own / "file");
+        out << "TOPTOP";
+    }
+    const std::string mount = "/" + own.generic_string();
+    const int directory = sceKernelOpen(own.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    AddPathAlias_nid_no_patch(mount.c_str(), std::filesystem::canonical(aliased).string().c_str());
+    FileStat status{};
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, "file/x/../file", &status, 0) == -1 && Error() == 20);
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(directory, "file/x/../file", SCE_KERNEL_O_RDONLY) == -1 && Error() == 20);
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, "file/.", &status, 0) == -1 && Error() == 20);
+    Require(sceKernelClose(directory) == 0);
+    RemovePathAlias_nid_no_patch(mount.c_str());
+    Require(std::filesystem::remove_all(aliased) != 0);
+    Require(std::filesystem::remove_all(own) != 0);
+}
+
+void CheckDirectoryDescriptorCaseFoldedAlias() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path tree = std::filesystem::path("..") / ("anyps5-dirfd-case-" + stamp);
+    Require(std::filesystem::create_directory(tree));
+    const auto sensitiveHandle = CreateFileW(std::filesystem::absolute(tree).c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (sensitiveHandle == INVALID_HANDLE_VALUE) {
+        Require(std::filesystem::remove(tree));
+        return;
+    }
+    struct { ULONG flags; } information{FILE_CS_FLAG_CASE_SENSITIVE_DIR};
+    constexpr auto caseSensitiveInfo = static_cast<FILE_INFO_BY_HANDLE_CLASS>(23);
+    const bool sensitive = SetFileInformationByHandle(sensitiveHandle, caseSensitiveInfo, &information, sizeof(information)) != FALSE;
+    CloseHandle(sensitiveHandle);
+    if (!sensitive) {
+        Require(std::filesystem::remove(tree));
+        return;
+    }
+    Require(std::filesystem::create_directories(tree / "Mount" / "sub"));
+    Require(std::filesystem::create_directories(tree / "mount" / "sub"));
+    {
+        std::ofstream out(tree / "Mount" / "sub" / "marker.txt");
+        out << "OTHER";
+    }
+    {
+        std::ofstream out(tree / "mount" / "sub" / "marker.txt");
+        out << "OWNER";
+    }
+    std::error_code identityError;
+    Require(!std::filesystem::equivalent(tree / "Mount", tree / "mount", identityError) && !identityError);
+    const std::string mount = "/anyps5-dirfd-case-mount-" + stamp;
+    AddPathAlias_nid_no_patch(mount.c_str(), std::filesystem::canonical(tree / "Mount").string().c_str());
+    const int directory = sceKernelOpen(std::filesystem::absolute(tree / "mount" / "sub").string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    const int opened = openat_nid_postfix(directory, "marker.txt", SCE_KERNEL_O_RDONLY);
+    Require(opened >= 0);
+    char text[5]{};
+    Require(sceKernelRead(opened, text, sizeof(text)) == sizeof(text) && std::memcmp(text, "OWNER", sizeof(text)) == 0);
+    Require(sceKernelClose(opened) == 0);
+    FileStat status{};
+    Require(fstatat_nid_postfix(directory, "marker.txt", &status, 0) == 0 && status.st_size == 5);
+    Require(sceKernelClose(directory) == 0);
+    RemovePathAlias_nid_no_patch(mount.c_str());
+    Require(std::filesystem::remove_all(tree) != 0);
+}
+#endif
+
+void CheckDirectoryDescriptorAmbiguousCase() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path tree = "anyps5-dirfd-ambiguous-" + stamp;
+    Require(std::filesystem::create_directories(tree / "inner"));
+    {
+        std::ofstream out(tree / "inner" / "item.txt");
+        out << "LOWER";
+    }
+    {
+        std::ofstream out(tree / "inner" / "ITEM.TXT");
+        out << "UPPER";
+    }
+    {
+        std::ofstream out(tree / "inner" / "unique.txt");
+        out << "UNIQUE\n";
+    }
+    const int directory = sceKernelOpen(tree.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    const int folded = openat_nid_postfix(directory, "inner/UNIQUE.TXT", SCE_KERNEL_O_RDONLY);
+    Require(folded >= 0);
+    char text[7]{};
+    Require(sceKernelRead(folded, text, sizeof(text)) == sizeof(text) && std::memcmp(text, "UNIQUE\n", sizeof(text)) == 0);
+    Require(sceKernelClose(folded) == 0);
+    FileStat status{};
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(directory, "inner/Item.txt", SCE_KERNEL_O_RDONLY) == -1 && Error() == 2);
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, "inner/Item.txt", &status, 0) == -1 && Error() == 2);
+    Require(chdir_nid_postfix("/") == 0);
+    Require(chdir_nid_postfix(tree.string().c_str()) == 0);
+    *__error_nid_postfix() = 0;
+    Require(chdir_nid_postfix("inner/Item.txt") == -1 && Error() == 2);
+    char cwd[256]{};
+    Require(getcwd_nid_postfix(cwd, sizeof(cwd)) != nullptr && std::string(cwd) == "/" + tree.generic_string());
+    Require(chdir_nid_postfix("/") == 0);
+    const std::string absolute = "/" + (tree / "inner" / "Item.txt").generic_string();
+    *__error_nid_postfix() = 0;
+    Require(sceKernelOpen(absolute.c_str(), SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOENT);
+    *__error_nid_postfix() = 0;
+    Require(remove_nid_postfix(absolute.c_str()) == -1 && Error() == 2);
+    *__error_nid_postfix() = 0;
+    Require(access_nid_postfix(absolute.c_str(), 0) == -1 && Error() == 2);
+    const std::string renamed = "/" + (tree / "inner" / "renamed.txt").generic_string();
+    *__error_nid_postfix() = 0;
+    Require(rename_nid_postfix(absolute.c_str(), renamed.c_str()) == -1 && Error() == 2);
+    char resolved[256]{};
+    *__error_nid_postfix() = 0;
+    Require(realpath_nid_postfix(absolute.c_str(), resolved) == nullptr && Error() == 2);
+    Require(sceKernelClose(directory) == 0);
+    Require(std::filesystem::remove_all(tree) != 0);
+}
+
+std::mutex g_supersededGrantMutex;
+std::condition_variable g_supersededGrantCondition;
+bool g_supersededGrantEntered = false;
+bool g_supersededGrantReleased = false;
+std::filesystem::path g_supersededGrantTarget;
+
+std::filesystem::path SupersededGrantProvider(const std::filesystem::path&) {
+    std::unique_lock lock(g_supersededGrantMutex);
+    g_supersededGrantEntered = true;
+    g_supersededGrantCondition.notify_all();
+    g_supersededGrantCondition.wait(lock, [] { return g_supersededGrantReleased; });
+    return g_supersededGrantTarget;
+}
+
+void CheckSupersededMountGrantDenied() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path parked = std::filesystem::path("..") / ("anyps5-mount-grant-" + stamp);
+    Require(std::filesystem::create_directories(parked / "mounted" / "sub"));
+    {
+        std::ofstream out(parked / "mounted" / "file.txt");
+        out << "GRANT";
+    }
+    {
+        std::ofstream out(parked / "mounted" / "sub" / "file.txt");
+        out << "SUBGR";
+    }
+    const std::string providerGuest = "/anyps5-mount-park-" + stamp;
+    g_supersededGrantTarget = std::filesystem::canonical(parked);
+    AddPathProvider_nid_no_patch(providerGuest.c_str(), &SupersededGrantProvider);
+    const auto interleave = [&](const std::string& mount, const auto& lookup) {
+        {
+            std::lock_guard lock(g_supersededGrantMutex);
+            g_supersededGrantEntered = false;
+            g_supersededGrantReleased = false;
+        }
+        int parkedResult = SCE_KERNEL_ERROR_ENOENT;
+        std::thread parkedLookup([&] {
+            parkedResult = sceKernelOpen(providerGuest.c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+            if (parkedResult >= 0) sceKernelClose(parkedResult);
+        });
+        {
+            std::unique_lock lock(g_supersededGrantMutex);
+            Require(g_supersededGrantCondition.wait_for(lock, std::chrono::seconds(30), [] { return g_supersededGrantEntered; }));
+        }
+        std::atomic<bool> finished{false};
+        int result = 0;
+        int error = 0;
+        std::thread supersededLookup([&] {
+            *__error_nid_postfix() = 0;
+            result = lookup();
+            error = Error();
+            finished.store(true, std::memory_order_release);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        Require(!finished.load(std::memory_order_acquire));
+        BlockPathAlias_nid_no_patch(mount.c_str());
+        {
+            std::lock_guard lock(g_supersededGrantMutex);
+            g_supersededGrantReleased = true;
+        }
+        g_supersededGrantCondition.notify_all();
+        parkedLookup.join();
+        supersededLookup.join();
+        Require(parkedResult >= 0);
+        return std::pair<int, int>{result, error};
+    };
+    for (int iteration = 0; iteration < 8; ++iteration) {
+        const std::string mount = "/anyps5-mount-open-" + stamp + "-" + std::to_string(iteration);
+        AddPathAlias_nid_no_patch(mount.c_str(), std::filesystem::canonical(parked / "mounted").string().c_str());
+        const std::string guestFile = mount + "/file.txt";
+        const auto superseded = interleave(mount, [&] { return sceKernelOpen(guestFile.c_str(), SCE_KERNEL_O_RDONLY, 0); });
+        Require(superseded.first == SCE_KERNEL_ERROR_ENOENT);
+        *__error_nid_postfix() = 0;
+        Require(sceKernelOpen(guestFile.c_str(), SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOENT && Error() == 2);
+    }
+    const std::string chdirMount = "/anyps5-mount-chdir-" + stamp;
+    AddPathAlias_nid_no_patch(chdirMount.c_str(), std::filesystem::canonical(parked / "mounted").string().c_str());
+    const std::string chdirTarget = chdirMount + "/sub";
+    const auto chdirSuperseded = interleave(chdirMount, [&] { return chdir_nid_postfix(chdirTarget.c_str()); });
+    Require(chdirSuperseded.first == -1 && chdirSuperseded.second == 2);
+    Require(std::filesystem::remove_all(parked) != 0);
+}
+
 int main() {
+    const auto fixture = std::filesystem::absolute("anyps5-kernel-sys-fixture-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    Require(std::filesystem::create_directory(fixture));
+    Require(std::filesystem::create_directory(fixture / "root"));
+    Require(std::filesystem::create_directory(fixture / "outside"));
+    std::error_code fixtureError;
+    std::filesystem::current_path(fixture / "root", fixtureError);
+    Require(!fixtureError);
 #ifdef _WIN32
     auto hostDirectorySpelling = std::filesystem::current_path().native();
     CharUpperBuffW(hostDirectorySpelling.data(), static_cast<DWORD>(hostDirectorySpelling.size()));
     Require(SetCurrentDirectoryW(hostDirectorySpelling.c_str()) != 0);
 #endif
+    Require(sceKernelGetPhysPageSize() == 16384);
+#ifndef _WIN32
+    CheckDirectoryDescriptorColdArchive();
+#endif
     CheckProcessQueries();
+    CheckRawGetcwdErrors();
+    CheckRawGetcwdPathLimit();
+    CheckRawGetcwd();
+    CheckKqueueFromEqueue();
     Require(setsid_nid_postfix() == -1 && Error() == 1);
+    SceKernelFlock();
     Require(profil_nid_postfix(nullptr, 0, 0, (1u << 16) + 1) == -1 && Error() == 22);
     Require(profil_nid_postfix(nullptr, 0, 0, 0xFFFFFFFFu) == -1 && Error() == 22);
     Require(profil_nid_postfix(reinterpret_cast<void*>(0x10), 4096, 0, 0) == 0);
     Require(profil_nid_postfix(nullptr, 0, 0, 0) == 0);
+    Require(is_in_sandbox_nid_postfix() == 1);
+    Require(sceKernelIsInSandbox() == 1);
     Require(umask_nid_postfix(0) == 022);
     Require(umask_nid_postfix(07777) == 0);
     Require(umask_nid_postfix(022) == 07777);
     CheckCondattrClock();
     CheckAmmWriteCommands();
     CheckAmmWaitCompletion();
+    CheckAmmCommandWriters();
+    CheckAmmCommandWriterFaults();
+    CheckAmmWrittenWaitsRun();
+    CheckAmmMapperCalls();
     CheckAmmWaitConcurrentSubmits();
+    CheckReboot();
     CheckSchedSetscheduler();
     CheckSigreturn();
     CheckKernelEnvironment();
     const auto root = std::filesystem::path("anyps5-kernel-sys-test-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     Require(std::filesystem::create_directory(root));
+#ifdef _WIN32
+    LongDirectoryAtCalls(root);
+    LongDirectoryFchdir(root);
+#else
+    CheckUnreadableEmptyRmdir(root);
+#endif
     DirectoryRenameTests(root);
     OwnershipAndLinkTests(root);
+    CheckLinkSymbolicLinkLimit(root);
+#ifndef _WIN32
+    CheckLinkPreflightPermissions(root);
+#endif
     const auto file = (root / "file.txt").string();
     std::ofstream(file).put('x');
     CheckPathconf(root, file);
     const int descriptor = open_nid_postfix(file.c_str(), 0, 0);
     Require(descriptor >= 0);
+    ThreadAndSessionTests(descriptor);
     KernelStatfs publicStats{};
     auto* viaPublic = reinterpret_cast<unsigned char*>(&publicStats);
     KernelStatfs syscallStats{};
@@ -974,11 +2656,20 @@ int main() {
     CheckDescriptorPathconf(_fpathconf_nid_postfix, descriptor);
     CheckPipePathconf(fpathconf_nid_postfix);
     CheckPipePathconf(_fpathconf_nid_postfix);
+    Require(sceNetInit_nid_postfix() == 0);
+    CheckSocketPathconf(fpathconf_nid_postfix);
+    CheckSocketPathconf(_fpathconf_nid_postfix);
     const int kqueueDescriptor = kqueue_nid_postfix();
     Require(kqueueDescriptor >= 0);
     CheckUnsupportedPathconf(fpathconf_nid_postfix, kqueueDescriptor);
     CheckUnsupportedPathconf(_fpathconf_nid_postfix, kqueueDescriptor);
     Require(close_nid_postfix(kqueueDescriptor) == 0);
+    std::intptr_t semaphore = -1;
+    Require(ksem_init_nid_postfix(&semaphore, 0) == 0 && semaphore >= 0);
+    CheckUnsupportedPathconf(fpathconf_nid_postfix, static_cast<int>(semaphore));
+    CheckUnsupportedPathconf(_fpathconf_nid_postfix, static_cast<int>(semaphore));
+    Require(fchdir_nid_postfix(static_cast<int>(semaphore)) == -1 && Error() == 22);
+    Require(ksem_destroy_nid_postfix(semaphore) == 0);
     const std::string namedSharedMemory = "/anyps5-kernel-sys-pathconf-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const int sharedMemoryDescriptor = shm_open_nid_postfix(namedSharedMemory.c_str(), SCE_KERNEL_O_RDWR | SCE_KERNEL_O_CREAT, 0600);
@@ -987,12 +2678,18 @@ int main() {
     CheckUnsupportedPathconf(_fpathconf_nid_postfix, sharedMemoryDescriptor);
     Require(close_nid_postfix(sharedMemoryDescriptor) == 0);
     Require(shm_unlink_nid_postfix(namedSharedMemory.c_str()) == 0);
+    const int anonymousSharedMemoryDescriptor = shm_open_nid_postfix(reinterpret_cast<const char*>(1), SCE_KERNEL_O_RDWR, 0600);
+    Require(anonymousSharedMemoryDescriptor >= 0);
+    CheckUnsupportedPathconf(fpathconf_nid_postfix, anonymousSharedMemoryDescriptor);
+    CheckUnsupportedPathconf(_fpathconf_nid_postfix, anonymousSharedMemoryDescriptor);
+    Require(close_nid_postfix(anonymousSharedMemoryDescriptor) == 0);
     Require(close_nid_postfix(descriptor) == 0);
     Require(fstatfs_nid_postfix(-1, reinterpret_cast<KernelStatfs*>(viaPublic)) == -1 && Error() == 9);
     Require(fstat_nid_postfix(descriptor, &viaFstat) == -1 && Error() == 9);
     Require(fstat_nid_postfix(-1, &viaFstat) == -1 && Error() == 9);
     Require(fpathconf_nid_postfix(descriptor, 4) == -1 && Error() == 9);
     Require(_fpathconf_nid_postfix(descriptor, 4) == -1 && Error() == 9);
+    CheckGetfsstat();
     const int dirDescriptor = open_nid_postfix(root.generic_string().c_str(), 0, 0);
     Require(dirDescriptor >= 0);
     CheckDescriptorPathconf(fpathconf_nid_postfix, dirDescriptor);
@@ -1108,6 +2805,8 @@ int main() {
         Require(std::memcmp(buffer, "sub", 3) == 0 && buffer[3] == '#');
         Require(readlink_nid_postfix(link.c_str(), nullptr, 0) == 0);
         Require(readlink_nid_postfix(link.c_str(), nullptr, sizeof(buffer)) == -1 && Error() == 14);
+        auto* unmapped = reinterpret_cast<char*>(0x800000000000);
+        Require(readlink_nid_postfix(link.c_str(), unmapped, sizeof(buffer)) == -1 && Error() == 14);
         Require(readlink_nid_postfix((root / "LINK").string().c_str(), buffer, sizeof(buffer)) == 14);
         const int linkDir = sceKernelOpen(root.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
         Require(linkDir >= 0);
@@ -1117,9 +2816,11 @@ int main() {
         Require(readlinkat_nid_postfix(linkDir, "link", buffer, 3) == 3 && std::memcmp(buffer, "sub", 3) == 0);
         Require(readlinkat_nid_postfix(linkDir, "link", nullptr, 0) == 0);
         Require(readlinkat_nid_postfix(linkDir, "link", nullptr, sizeof(buffer)) == -1 && Error() == 14);
+        Require(readlinkat_nid_postfix(linkDir, "link", unmapped, sizeof(buffer)) == -1 && Error() == 14);
         const auto guestLink = "/" + root.filename().string() + "/link";
         Require(readlinkat_nid_postfix(-1, guestLink.c_str(), buffer, sizeof(buffer)) == 14 && std::memcmp(buffer, "sub/target.txt", 14) == 0);
         Require(readlinkat_nid_postfix(-100, link.c_str(), buffer, sizeof(buffer)) == 14 && std::memcmp(buffer, "sub/target.txt", 14) == 0);
+        Require(readlinkat_nid_postfix(-100, link.c_str(), unmapped, sizeof(buffer)) == -1 && Error() == 14);
         Require(sceKernelClose(linkDir) == 0);
 #ifndef _WIN32
         std::filesystem::create_symlink("loopB", root / "loopA");
@@ -1164,6 +2865,10 @@ int main() {
     Require(socketDescriptor >= 0);
     Require(fchdir_nid_postfix(socketDescriptor) == -1 && Error() == 22);
     Require(close_nid_postfix(socketDescriptor) == 0);
+    const int fchdirKqueueDescriptor = kqueue_nid_postfix();
+    Require(fchdirKqueueDescriptor >= 0);
+    Require(fchdir_nid_postfix(fchdirKqueueDescriptor) == -1 && Error() == 22);
+    Require(close_nid_postfix(fchdirKqueueDescriptor) == 0);
     Require(fchdir_nid_postfix(directory) == 0);
     char directoryPath[1024];
     Require(getcwd_nid_postfix(directoryPath, sizeof(directoryPath)) == directoryPath);
@@ -1195,21 +2900,43 @@ int main() {
     Require(chroot_nid_postfix((root / "file.txt" / "..").string().c_str()) == -1 && Error() == 20);
     Require(chroot_nid_postfix((root / std::string(256, 'n')).string().c_str()) == -1 && Error() == 63);
     Require(chroot_nid_postfix(("/" + std::string(1024, 'p')).c_str()) == -1 && Error() == 63);
-    Require(kldfind_nid_postfix(nullptr) == -1 && Error() == 14);
-    Require(kldfind_nid_postfix(reinterpret_cast<const char*>(0x10)) == -1 && Error() == 14);
-    Require(kldfind_nid_postfix(("/" + std::string(1024, 'p')).c_str()) == -1 && Error() == 63);
-    Require(kldfind_nid_postfix("") == -1 && Error() == 2);
-    Require(kldfind_nid_postfix("kernel") == -1 && Error() == 2);
-    Require(kldfind_nid_postfix("missing.ko") == -1 && Error() == 2);
-    Require(kldnext_nid_postfix(-1) == -1 && Error() == 2);
-    Require(kldnext_nid_postfix(0) == 0);
-    Require(kldnext_nid_postfix(1) == -1 && Error() == 2);
-    Require(kldfirstmod_nid_postfix(-1) == -1 && Error() == 2);
-    Require(kldfirstmod_nid_postfix(0) == -1 && Error() == 2);
-    Require(kldfirstmod_nid_postfix(1) == -1 && Error() == 2);
+    constexpr int GuestEnosys = 78;
+    *__error_nid_postfix() = 0;
+    Require(kldfind_nid_postfix("kernel") == -1 && Error() == GuestEnosys);
+    Require(kldload_nid_postfix(nullptr) == -1 && Error() == 14);
+    Require(kldload_nid_postfix(reinterpret_cast<const char*>(0x10)) == -1 && Error() == 14);
+    Require(kldload_nid_postfix(("/" + std::string(1024, 'p')).c_str()) == -1 && Error() == 63);
+    const auto kldDirectory = "/" + root.filename().generic_string();
+    const auto kldHeader = (root / "kld-header.ko").string();
+    std::ofstream(kldHeader, std::ios::binary | std::ios::trunc) << "XELF";
+    for (const std::string name : {std::string(), std::string("nomodule"), std::string("missing.ko"), kldDirectory + "/missing.ko",
+                                   kldDirectory + "/file.txt", kldDirectory, kldDirectory + "/file.txt/child", kldDirectory + "/kld-header.ko"}) {
+        *__error_nid_postfix() = 0;
+        Require(kldload_nid_postfix(name.c_str()) == -1 && Error() == 1);
+    }
+    Require(std::filesystem::remove(kldHeader));
+    *__error_nid_postfix() = 0;
+    Require(kldnext_nid_postfix(0) == -1 && Error() == GuestEnosys);
+    for (const int fileid : {1, 0x7fffffff}) {
+        *__error_nid_postfix() = 0;
+        Require(kldfirstmod_nid_postfix(fileid) == -1 && Error() == GuestEnosys);
+    }
     Require(kldunload_nid_postfix(-1) == -1 && Error() == 1);
     Require(kldunload_nid_postfix(0) == -1 && Error() == 1);
     Require(kldunload_nid_postfix(1) == -1 && Error() == 1);
+    for (const int flags : {0, 1, 0x80000, 0x8000000, -1}) {
+        for (const char* path : {static_cast<const char*>(nullptr), reinterpret_cast<const char*>(0x10), "", "/", "/missing", "/dev"}) {
+            *__error_nid_postfix() = 0;
+            Require(unmount_nid_postfix(path, flags) == -1 && Error() == 1);
+        }
+    }
+    Require(unmount_nid_postfix(("/" + std::string(1024, 'p')).c_str(), 0) == -1 && Error() == 1);
+    Require(mount_nid_postfix(nullptr, "/mnt", 0, nullptr) == -1 && Error() == 14);
+    Require(mount_nid_postfix(reinterpret_cast<const char*>(0x10), "/mnt", 0, nullptr) == -1 && Error() == 14);
+    Require(mount_nid_postfix("", "/mnt", 0, nullptr) == -1 && Error() == 2);
+    Require(mount_nid_postfix("", nullptr, -1, reinterpret_cast<void*>(0x10)) == -1 && Error() == 2);
+    Require(mount_nid_postfix(std::string(16, 'f').c_str(), "/mnt", 0, nullptr) == -1 && Error() == 63);
+    Require(mount_nid_postfix(("/" + std::string(1024, 'p')).c_str(), "/mnt", 0, nullptr) == -1 && Error() == 63);
     std::array<unsigned char, 2080> fileStatus{};
     const auto kldstatFails = [&](int fileid, std::int32_t version, int error) {
         fileStatus.fill(0xA5);
@@ -1218,47 +2945,38 @@ int main() {
         *__error_nid_postfix() = 0;
         return kldstat_nid_postfix(fileid, fileStatus.data()) == -1 && Error() == error && fileStatus == before;
     };
-    Require(kldstat_nid_postfix(1, nullptr) == -1 && Error() == 14);
-    Require(kldstat_nid_postfix(1, reinterpret_cast<void*>(0x10)) == -1 && Error() == 14);
-    for (const std::int32_t version : {0, 1, 1040, 1055, 1057, 2079, 2081, -1}) {
-        Require(kldstatFails(1, version, 22) && kldstatFails(-1, version, 22));
-    }
-    for (const std::int32_t version : {1056, 2080}) {
-        for (const int fileid : {-2147483647 - 1, -1, 0, 1, 2, 2147483647}) Require(kldstatFails(fileid, version, 2));
-    }
+    for (const int fileid : {1, 0x7fffffff}) Require(kldstatFails(fileid, 2080, GuestEnosys));
+    for (const std::int32_t version : {0, 4}) Require(kldstatFails(1, version, GuestEnosys));
     struct SymbolLookup {
         std::int32_t version;
         const char* name;
         std::uint64_t value;
         std::uint64_t size;
     };
-    const std::string longSymbol(1024, 's');
-    SymbolLookup lookup{32, "symbol", 7, 9};
-    Require(kldsym_nid_postfix(-1, 1, nullptr) == -1 && Error() == 14);
-    Require(kldsym_nid_postfix(-1, 1, reinterpret_cast<void*>(0x10)) == -1 && Error() == 14);
-    Require(kldsym_nid_postfix(-1, 1, &lookup) == -1 && Error() == 2);
+    SymbolLookup lookup{32, "printf", 7, 9};
+    *__error_nid_postfix() = 0;
+    Require(kldsym_nid_postfix(0, 1, &lookup) == -1 && Error() == GuestEnosys);
     Require(lookup.value == 7 && lookup.size == 9);
-    for (const std::int32_t version : {0, 24, 31, 33}) {
-        lookup = {version, "symbol", 0, 0};
-        Require(kldsym_nid_postfix(-1, 1, &lookup) == -1 && Error() == 22);
-        lookup.name = nullptr;
-        Require(kldsym_nid_postfix(-1, 1, &lookup) == -1 && Error() == 22);
-    }
-    for (const int command : {0, 2, -1}) {
-        lookup = {32, nullptr, 0, 0};
-        Require(kldsym_nid_postfix(-1, command, &lookup) == -1 && Error() == 22);
-    }
-    lookup = {32, nullptr, 0, 0};
-    Require(kldsym_nid_postfix(-1, 1, &lookup) == -1 && Error() == 14);
-    lookup.name = reinterpret_cast<const char*>(0x10);
-    Require(kldsym_nid_postfix(0, 1, &lookup) == -1 && Error() == 14);
-    lookup.name = longSymbol.c_str();
-    Require(kldsym_nid_postfix(-1, 1, &lookup) == -1 && Error() == 63);
-    lookup.name = "";
-    Require(kldsym_nid_postfix(-1, 1, &lookup) == -1 && Error() == 2);
-    lookup.name = "symbol";
-    for (const int missing : {-2147483647 - 1, 1, 2, 3, 100, 2147483647}) {
-        Require(kldsym_nid_postfix(missing, 1, &lookup) == -1 && Error() == 2);
+    Require(swapon_nid_postfix(nullptr) == -1 && Error() == 14);
+    Require(swapon_nid_postfix(reinterpret_cast<const char*>(0x10)) == -1 && Error() == 14);
+    Require(swapon_nid_postfix("") == -1 && Error() == 2);
+    Require(swapon_nid_postfix((root / "missing").string().c_str()) == -1 && Error() == 2);
+    Require(swapon_nid_postfix((root / "file.txt" / "child").string().c_str()) == -1 && Error() == 20);
+    Require(swapon_nid_postfix((root / std::string(256, 'n')).string().c_str()) == -1 && Error() == 63);
+    Require(swapon_nid_postfix(("/" + std::string(1024, 'p')).c_str()) == -1 && Error() == 63);
+    Require(swapon_nid_postfix(file.c_str()) == -1 && Error() == 15);
+    Require(swapon_nid_postfix(root.string().c_str()) == -1 && Error() == 15);
+    const auto swapFileLink = (root / "swap-file.link").string();
+    const auto swapDirectoryLink = (root / "swap-directory.link").string();
+    const auto swapDangling = (root / "swap-dangling.link").string();
+    if (symlink_nid_postfix("file.txt", swapFileLink.c_str()) == 0) {
+        Require(symlink_nid_postfix(".", swapDirectoryLink.c_str()) == 0);
+        Require(symlink_nid_postfix("swap-missing", swapDangling.c_str()) == 0);
+        Require(swapon_nid_postfix(swapFileLink.c_str()) == -1 && Error() == 15);
+        Require(swapon_nid_postfix(swapDirectoryLink.c_str()) == -1 && Error() == 15);
+        Require(swapon_nid_postfix(swapDangling.c_str()) == -1 && Error() == 2);
+        Require(unlink_nid_postfix(swapFileLink.c_str()) == 0 && unlink_nid_postfix(swapDangling.c_str()) == 0);
+        Require(std::filesystem::remove(swapDirectoryLink));
     }
     const std::string throughFile = (root / "file.txt" / "child").string();
     Require(pathconf_nid_postfix(throughFile.c_str(), 4) == -1 && Error() == 20);
@@ -1272,6 +2990,14 @@ int main() {
     const auto chrootFile = guestRoot + "/file.txt";
     const int top = sceKernelOpen("/", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Require(top >= 0);
+    const std::string rootedRelative = root.filename().string() + "/file.txt";
+    const int rooted = openat_nid_postfix(top, rootedRelative.c_str(), SCE_KERNEL_O_RDONLY);
+    Require(rooted >= 0);
+    char rootedByte = 0;
+    Require(sceKernelRead(rooted, &rootedByte, 1) == 1 && rootedByte == 'x');
+    Require(sceKernelClose(rooted) == 0);
+    FileStat rootedStatus{};
+    Require(fstatat_nid_postfix(top, rootedRelative.c_str(), &rootedStatus, 0) == 0 && rootedStatus.st_size == 1);
     Require(chdir_nid_postfix(guestRoot.c_str()) == 0);
     Require(fchdir_nid_postfix(top) == 0 && chroot_nid_postfix(".") == 0);
     Require(getcwd_nid_postfix(directoryPath, sizeof(directoryPath)) == directoryPath && std::strcmp(directoryPath, "/") == 0);
@@ -1297,6 +3023,9 @@ int main() {
     Require(lchflags_nid_postfix((file + "/child").c_str(), 0) == -1 && Error() == 20);
     Require(lchflags_nid_postfix(file.c_str(), 0x20) == -1 && Error() == 45);
     Require(lchflags_nid_postfix(file.c_str(), 0x200000) == -1 && Error() == 1);
+    Require(lchflags_nid_postfix(file.c_str(), 0x20000) == -1 && Error() == 1);
+    Require(lchflags_nid_postfix(file.c_str(), 0x2 | 0x40000) == -1 && Error() == 1);
+    Require(lchflags_nid_postfix(file.c_str(), 0x40000 | 0x20) == -1 && Error() == 45);
     const auto symbolic = (root / "symbolic").string();
     const int created = symlink_nid_postfix("original.bin", symbolic.c_str());
     if (created == 0) {
@@ -1374,6 +3103,8 @@ int main() {
     Require(openat_nid_postfix(base, "missing.bin", SCE_KERNEL_O_RDONLY) == -1 && Error() == 2);
     Require(openat_nid_postfix(base, "file.txt", SCE_KERNEL_O_ACCMODE) == -1 && Error() == 22);
     Require(openat_nid_postfix(base, "absent.bin", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL | SCE_KERNEL_O_DIRECTORY, 0644) == -1 && Error() == 22);
+    Require(openat_nid_postfix(base, "absent.bin", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_DIRECTORY, 0644) == -1 && Error() == 2);
+    Require(!std::filesystem::exists(root / "absent.bin"));
     Require(openat_nid_postfix(base, nullptr, SCE_KERNEL_O_ACCMODE) == -1 && Error() == 22);
     Require(openat_nid_postfix(base, "", SCE_KERNEL_O_ACCMODE) == -1 && Error() == 22);
     Require(openat_nid_postfix(9999, "", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL | SCE_KERNEL_O_DIRECTORY, 0644) == -1 && Error() == 22);
@@ -1390,6 +3121,17 @@ int main() {
     byte = 0;
     Require(aliased >= 0 && sceKernelRead(aliased, &byte, 1) == 1 && byte == 'x');
     Require(sceKernelClose(aliased) == 0);
+    constexpr int sharedNonblocking = SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_NONBLOCK;
+    const int lockedAt = openat_nid_postfix(base, "file.txt", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_EXLOCK);
+    Require(lockedAt >= 0);
+    Require(openat_nid_postfix(base, "file.txt", sharedNonblocking) == -1 && Error() == 35);
+    Require(_openat_nid_postfix(base, "file.txt", sharedNonblocking) == -1 && Error() == 35);
+    Require(sceKernelClose(lockedAt) == 0);
+    const int sharedAt = openat_nid_postfix(base, "file.txt", sharedNonblocking);
+    const int otherSharedAt = _openat_nid_postfix(base, "file.txt", sharedNonblocking);
+    Require(sharedAt >= 0 && otherSharedAt >= 0);
+    Require(openat_nid_postfix(base, "file.txt", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_EXLOCK | SCE_KERNEL_O_NONBLOCK) == -1 && Error() == 35);
+    Require(sceKernelClose(sharedAt) == 0 && sceKernelClose(otherSharedAt) == 0);
     const int aliasMade = _openat_nid_postfix(base, "alias.bin", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL, 0600);
     Require(aliasMade >= 0 && sceKernelClose(aliasMade) == 0 && std::filesystem::is_regular_file(root / "alias.bin"));
 #ifndef _WIN32
@@ -1562,6 +3304,9 @@ int main() {
 #ifndef _WIN32
     Require((std::filesystem::status(root / "file.txt").permissions() & std::filesystem::perms::all) ==
         (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write | std::filesystem::perms::group_read | std::filesystem::perms::others_read));
+    Require(fchmodat_nid_postfix(-100, (root / "file.txt").string().c_str(), 07777, 0) == 0);
+    Require((std::filesystem::status(root / "file.txt").permissions() &
+        (std::filesystem::perms::set_uid | std::filesystem::perms::set_gid | std::filesystem::perms::sticky_bit)) == std::filesystem::perms::none);
 #endif
     Require(fchmodat_nid_postfix(base, "missing.bin", 0600, 0) == -1 && Error() == 2);
     Require(fchmodat_nid_postfix(base, nullptr, 0600, 0) == -1 && Error() == 14);
@@ -1628,6 +3373,74 @@ int main() {
         Require(fchmodat_nid_postfix(base, "chmod-link.txt/child", 0600, 0) == -1 && Error() == 20);
         Require(RemoveSymlink(chmodLink) && RemoveSymlink(chmodDangling) && RemoveSymlink(chmodLoopA) && RemoveSymlink(chmodLoopB));
     }
+    const auto prefixDangling = (root / "prefix-dangling").string();
+    const auto prefixLoopA = (root / "prefix-loop-a").string();
+    const auto prefixLoopB = (root / "prefix-loop-b").string();
+    if (symlink_nid_postfix("prefix-missing", prefixDangling.c_str()) == 0) {
+        Require(symlink_nid_postfix("prefix-loop-b", prefixLoopA.c_str()) == 0 && symlink_nid_postfix("prefix-loop-a", prefixLoopB.c_str()) == 0);
+        FileStat prefixStatus{};
+        char prefixBuffer[16]{};
+        const auto belowDangling = prefixDangling + "/child";
+        const auto belowLoop = prefixLoopA + "/child";
+        Require(stat_nid_postfix(belowDangling.c_str(), &prefixStatus) == -1 && Error() == 2);
+        Require(lstat_nid_postfix(belowDangling.c_str(), &prefixStatus) == -1 && Error() == 2);
+        Require(chmod_nid_postfix(belowDangling.c_str(), 0600) == -1 && Error() == 2);
+        Require(utimes_nid_postfix(belowDangling.c_str(), nullptr) == -1 && Error() == 2);
+        Require(unlink_nid_postfix(belowDangling.c_str()) == -1 && Error() == 2);
+        Require(open_nid_postfix(belowDangling.c_str(), 0, 0) == -1 && Error() == 2);
+        Require(fchmodat_nid_postfix(base, "prefix-dangling/child", 0600, 0) == -1 && Error() == 2);
+        Require(readlink_nid_postfix(belowDangling.c_str(), prefixBuffer, sizeof(prefixBuffer)) == -1 && Error() == 2);
+        Require(linkat_nid_postfix(-100, belowDangling.c_str(), -100, (root / "prefix-linked").string().c_str(), 0x400) == -1 && Error() == 2);
+        Require(stat_nid_postfix(belowLoop.c_str(), &prefixStatus) == -1 && Error() == 62);
+        const auto prefixThroughFile = (root / "prefix-through-file").string();
+        Require(symlink_nid_postfix("file.txt/x", prefixThroughFile.c_str()) == 0);
+        const auto belowThroughFile = prefixThroughFile + "/child";
+        Require(stat_nid_postfix(belowThroughFile.c_str(), &prefixStatus) == -1 && Error() == 20);
+        Require(chmod_nid_postfix(belowThroughFile.c_str(), 0600) == -1 && Error() == 20);
+        Require(fchmodat_nid_postfix(base, "prefix-through-file/child", 0600, 0) == -1 && Error() == 20);
+#ifdef _WIN32
+        std::filesystem::create_directories(root / "prefix-up" / "deep");
+        { std::ofstream file(root / "prefix-up" / "f2"); file << "x"; }
+        const auto upDirectory = (root / "prefix-up-link").string();
+        const auto upFile = (root / "prefix-up" / "deep" / "pa").string();
+        const auto createHostLink = [](const std::string& link, const wchar_t* target, DWORD flags) {
+            return CreateSymbolicLinkW(std::filesystem::path(link).c_str(), target, flags | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) != 0;
+        };
+        Require(createHostLink(upDirectory, L"prefix-up\\deep", SYMBOLIC_LINK_FLAG_DIRECTORY) && createHostLink(upFile, L"..\\f2\\x", 0));
+        const auto belowUp = upDirectory + "/pa/child";
+        Require(stat_nid_postfix(belowUp.c_str(), &prefixStatus) == -1 && Error() == 20);
+        const std::array<std::tuple<const char*, const wchar_t*, DWORD, int>, 7> directoryPrefixes{{
+            {"prefix-directory-file", L"file.txt", SYMBOLIC_LINK_FLAG_DIRECTORY, 20},
+            {"prefix-directory-through-file", L"file.txt\\sub", SYMBOLIC_LINK_FLAG_DIRECTORY, 20},
+            {"prefix-directory-chain", L"prefix-directory-file", SYMBOLIC_LINK_FLAG_DIRECTORY, 20},
+            {"prefix-directory-chain-through-file", L"prefix-directory-through-file", SYMBOLIC_LINK_FLAG_DIRECTORY, 20},
+            {"prefix-directory-missing", L"prefix-missing", SYMBOLIC_LINK_FLAG_DIRECTORY, 2},
+            {"prefix-file-control", L"file.txt", 0, 20},
+            {"prefix-directory-control", L"prefix-up\\deep", SYMBOLIC_LINK_FLAG_DIRECTORY, 2}
+        }};
+        for (const auto& [name, target, flags, expected] : directoryPrefixes) {
+            Require(createHostLink((root / name).string(), target, flags));
+        }
+        Require(access_nid_postfix((root / "prefix-file-control").string().c_str(), 0) == 0);
+        Require(access_nid_postfix((root / "prefix-directory-control").string().c_str(), 0) == 0);
+        for (const auto& [name, target, flags, expected] : directoryPrefixes) {
+            Require(access_nid_postfix((root / name / "child").string().c_str(), 0) == -1 && Error() == expected);
+        }
+        for (const auto& [name, target, flags, expected] : directoryPrefixes) {
+            Require(RemoveSymlink((root / name).string()));
+        }
+        Require(RemoveSymlink(upFile) && RemoveSymlink(upDirectory));
+#endif
+        const auto prefixChainEnd = (root / "prefix-chain-end").string();
+        const auto prefixChainStart = (root / "prefix-chain-start").string();
+        Require(symlink_nid_postfix("file.txt/x", prefixChainEnd.c_str()) == 0);
+        Require(symlink_nid_postfix("prefix-chain-end", prefixChainStart.c_str()) == 0);
+        const auto belowChain = prefixChainStart + "/child";
+        Require(stat_nid_postfix(belowChain.c_str(), &prefixStatus) == -1 && Error() == 20);
+        Require(RemoveSymlink(prefixChainStart) && RemoveSymlink(prefixChainEnd));
+        Require(RemoveSymlink(prefixThroughFile));
+        Require(RemoveSymlink(prefixDangling) && RemoveSymlink(prefixLoopA) && RemoveSymlink(prefixLoopB));
+    }
     Require(fchown_nid_postfix(base, 0, 0) == 0);
     Require(fchown_nid_postfix(base, 0xFFFFFFFFu, 0xFFFFFFFFu) == 0);
     Require(fchown_nid_postfix(base, 0, 0xFFFFFFFFu) == 0);
@@ -1636,12 +3449,25 @@ int main() {
     Require(fchown_nid_postfix(-1, 1, 0) == -1 && Error() == 9);
     Require(fchown_nid_postfix(-1, 0, 1) == -1 && Error() == 9);
     Require(fchown_nid_postfix(-1, 1, 1) == -1 && Error() == 9);
+    const int fchownKqueueDescriptor = kqueue_nid_postfix();
+    Require(fchownKqueueDescriptor >= 0);
+    Require(fchown_nid_postfix(fchownKqueueDescriptor, 0, 0) == -1 && Error() == 22);
+    Require(close_nid_postfix(fchownKqueueDescriptor) == 0);
     bool fchownThrew = false;
     try { fchown_nid_postfix(base, 1, 0); } catch (const std::exception&) { fchownThrew = true; }
     Require(fchownThrew);
     fchownThrew = false;
     try { fchown_nid_postfix(base, 0, 1); } catch (const std::exception&) { fchownThrew = true; }
     Require(fchownThrew);
+    const int owned = sceKernelOpen(file.c_str(), SCE_KERNEL_O_RDONLY, 0);
+    Require(owned >= 0);
+    FileStat owner{};
+    Require(fstat_nid_postfix(owned, &owner) == 0);
+    Require(owner.st_uid == static_cast<std::uint32_t>(geteuid_nid_postfix()) && owner.st_gid == static_cast<std::uint32_t>(getegid_nid_postfix()));
+    Require(fchown_nid_postfix(owned, owner.st_uid, owner.st_gid) == 0);
+    Require(stat_nid_postfix(file.c_str(), &owner) == 0 && owner.st_uid == 0 && owner.st_gid == 0);
+    Require(fstat_nid_postfix(base, &owner) == 0 && owner.st_uid == 0 && owner.st_gid == 0);
+    Require(sceKernelClose(owned) == 0);
     FileStat stat{};
     Require(fstatat_nid_postfix(base, "file.txt", &stat, 0) == 0 && (stat.st_mode & 0170000) == 0100000 && stat.st_size == 1);
     Require(fstatat_nid_postfix(base, "other_dir", &stat, 0) == 0 && (stat.st_mode & 0170000) == 0040000);
@@ -1654,12 +3480,45 @@ int main() {
     Require(fstatat_nid_postfix(base, "missing.bin", &stat, 0x0200) == -1 && Error() == 2);
     Require(fstatat_nid_postfix(base, nullptr, &stat, 0) == -1 && Error() == 14);
     Require(fstatat_nid_postfix(base, "", &stat, 0) == -1 && Error() == 2);
+    Require(fstatat_nid_postfix(base, "file.txt", nullptr, 0) == -1 && Error() == 14);
+    Require(fstatat_nid_postfix(base, "file.txt", nullptr, 0x0200) == -1 && Error() == 14);
+    Require(fstatat_nid_postfix(base, "missing.bin", nullptr, 0x0200) == -1 && Error() == 2);
+    Require(fstatat_nid_postfix(base, "file.txt", reinterpret_cast<FileStat*>(0x800000000000), 0) == -1 && Error() == 14);
+    Require(fstatat_nid_postfix(base, "file.txt", reinterpret_cast<FileStat*>(0x800000000000), 0x0200) == -1 && Error() == 14);
     Require(fstatat_nid_postfix(base, "file.txt", &stat, 0x4000) == -1 && Error() == 22);
     Require(fstatat_nid_postfix(-1, "file.txt", &stat, 0) == -1 && Error() == 9);
     const int notDirectory = sceKernelOpen(file.c_str(), SCE_KERNEL_O_RDONLY, 0);
     Require(notDirectory >= 0);
     Require(fstatat_nid_postfix(notDirectory, "file.txt", &stat, 0) == -1 && Error() == 20);
     Require(sceKernelClose(notDirectory) == 0);
+    CheckDirectoryDescriptorRootClamp();
+    CheckDirectoryDescriptorApp0Alias();
+    CheckDirectoryDescriptorTrailingAlias();
+#ifndef _WIN32
+    CheckDirectoryDescriptorSymlinkParent();
+#endif
+    CheckDirectoryDescriptorResolveErrors();
+    CheckDirectoryDescriptorShadowedRoot();
+    CheckDirectoryDescriptorReverseAlias();
+    CheckDirectoryDescriptorChildAlias();
+    CheckDirectoryDescriptorAliasRemap();
+    CheckSupersededMountGrantDenied();
+#ifndef _WIN32
+    CheckDirectoryDescriptorAmbiguousCase();
+    CheckDirectoryDescriptorSearchPermission();
+    CheckGuestRootDescriptorSearchPermission();
+    CheckGuestRootDescriptorDiscardedSearchPermission();
+    CheckDirectoryDescriptorAnchoredSearchPermission();
+#endif
+#ifdef _WIN32
+    CheckDirectoryDescriptorAnchoredFileParent();
+    CheckDirectoryDescriptorCaseFoldedAlias();
+#endif
+#ifndef _WIN32
+    CheckDirectoryDescriptorSymlinkAnchoredParent();
+    CheckDirectoryDescriptorAnchoredSymlinkParent();
+    CheckOrdinarySymlinkParent();
+#endif
 #ifndef _WIN32
     Require(symlink_nid_postfix("file.txt", (root / "link.txt").string().c_str()) == 0);
     Require(fstatat_nid_postfix(base, "link.txt", &stat, 0) == 0 && (stat.st_mode & 0170000) == 0100000 && stat.st_size == 1);
@@ -1703,5 +3562,9 @@ int main() {
         Require(!std::filesystem::exists(std::filesystem::symlink_status(throughLink)));
     }
     RemoveTree(root);
+    std::error_code teardownError;
+    std::filesystem::current_path(fixture.parent_path(), teardownError);
+    Require(!teardownError);
+    Require(std::filesystem::remove_all(fixture) != 0);
     return 0;
 }

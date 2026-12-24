@@ -1,4 +1,5 @@
 #include "prx/libScePad/include/PadRumbleIntensity.hpp"
+#include "prx/libScePad/include/HostVolumeSettings.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -6,6 +7,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -156,6 +158,57 @@ void EnvironmentIsReadOnceAndInvalidValuesKeepFailing() {
     Require(Pad::RumblePercent() == 30, "the value is read once for the lifetime of the process");
 }
 
+void RumbleOnFocusLossParserAcceptsOnlyZeroOrOne() {
+    Require(Pad::ParseRumbleOnFocusLoss(nullptr), "an unset variable pauses rumble on focus loss");
+    Require(Pad::ParseRumbleOnFocusLoss("1"), "1 pauses rumble on focus loss");
+    Require(!Pad::ParseRumbleOnFocusLoss("0"), "0 keeps rumble on without focus");
+    for (const char* bad : {"", " 1", "1 ", "00", "true", "yes", "-1", "2"}) {
+        bool refused = false;
+        try { Pad::ParseRumbleOnFocusLoss(bad); } catch (const std::runtime_error&) { refused = true; }
+        Require(refused, "a value other than 0 or 1 is refused");
+    }
+}
+
+void FocusSequenceResumesWithTheNextPulse() {
+    const bool sequence[] = {true, false, false, true, true, false, true};
+    const bool expected[] = {false, true, true, false, false, true, false};
+    for (std::size_t index = 0; index < sizeof(sequence); ++index) {
+        Require(Pad::RumbleSuppressed(true, sequence[index]) == expected[index], "each focus change flips the gate at once and nothing stays stuck");
+    }
+}
+
+void FocusGateSuppressesOnlyWhileUnfocusedWithThePauseOn() {
+    Require(!Pad::RumbleSuppressed(true, true), "a focused window with the pause on keeps rumble");
+    Require(Pad::RumbleSuppressed(true, false), "an unfocused window with the pause on drops rumble");
+    Require(!Pad::RumbleSuppressed(false, true), "a focused window with the pause off keeps rumble");
+    Require(!Pad::RumbleSuppressed(false, false), "an unfocused window with the pause off keeps rumble");
+}
+
+void RejectsHostVolumeLevel(std::string_view value, const char* message) {
+    bool rejected = false;
+    try {
+        ParseHostVolumeLevel("ANYPS5_VOLUME", value);
+    } catch (const std::runtime_error& error) {
+        const std::string what = error.what();
+        rejected = what.find("ANYPS5_VOLUME") != std::string::npos;
+    }
+    Require(rejected, message);
+}
+
+void HostVolumeLevelRejectsSignedZeroAndEmpty() {
+    RejectsHostVolumeLevel("-0", "negative zero is rejected");
+    RejectsHostVolumeLevel("-00", "padded negative zero is rejected");
+    RejectsHostVolumeLevel(std::string_view{}, "default-constructed empty view is rejected");
+    RejectsHostVolumeLevel("", "empty string is rejected");
+    for (const char* invalid : {"-1", "+0", "101", "abc"}) {
+        RejectsHostVolumeLevel(invalid, "invalid host volume level is rejected");
+    }
+    const struct { const char* text; int expected; } valid[] = {{"0", 0}, {"000", 0}, {"50", 50}, {"100", 100}};
+    for (const auto& entry : valid) {
+        Require(ParseHostVolumeLevel("ANYPS5_VOLUME", entry.text) == entry.expected, "valid host volume level is accepted");
+    }
+}
+
 }
 
 int main() {
@@ -167,5 +220,9 @@ int main() {
     IntermediateIntensityScalesBothMotors();
     ParserAcceptsAndRefuses();
     EnvironmentIsReadOnceAndInvalidValuesKeepFailing();
+    RumbleOnFocusLossParserAcceptsOnlyZeroOrOne();
+    FocusGateSuppressesOnlyWhileUnfocusedWithThePauseOn();
+    FocusSequenceResumesWithTheNextPulse();
+    HostVolumeLevelRejectsSignedZeroAndEmpty();
     return 0;
 }

@@ -285,6 +285,8 @@ int APS5_VABI sceVideodec2AllocateComputeQueue_nid_postfix(const SceVideodec2::C
 int APS5_VABI sceVideodec2ReleaseComputeQueue_nid_postfix(std::uint64_t queue);
 int APS5_VABI sceVideodec2QueryDecoderMemoryInfo_nid_postfix(const SceVideodec2::DecoderConfigInfo* config, SceVideodec2::DecoderMemoryInfo* memory);
 int APS5_VABI sceVideodec2CreateDecoder_nid_postfix(const SceVideodec2::DecoderConfigInfo* config, const SceVideodec2::DecoderMemoryInfo* memory, std::uint64_t* handle);
+int APS5_VABI sceVideodec2CreateHevcDecoder(const SceVideodec2::DecoderConfigInfo* config, const SceVideodec2::DecoderMemoryInfo* memory, std::uint64_t* handle);
+int APS5_VABI sceVideodec2QueryHevcDecoderMemoryInfo(const SceVideodec2::DecoderConfigInfo* config, SceVideodec2::DecoderMemoryInfo* memory);
 int APS5_VABI sceVideodec2DeleteDecoder_nid_postfix(std::uint64_t handle);
 int APS5_VABI sceVideodec2Decode_nid_postfix(std::uint64_t handle, const SceVideodec2::InputData* input, SceVideodec2::FrameBuffer* frame, SceVideodec2::OutputInfo* output);
 int APS5_VABI sceVideodec2Flush_nid_postfix(std::uint64_t handle, SceVideodec2::FrameBuffer* frame, SceVideodec2::OutputInfo* output);
@@ -295,15 +297,13 @@ int APS5_VABI sceVideodec2GetVp9PictureInfo_nid_postfix(const SceVideodec2::Outp
 int APS5_VABI sceVideodec2TermLibrary();
 int APS5_VABI sceVideodec2QueryLibraryInfo();
 int APS5_VABI sceVideodec2QueryDecoderInfo();
-int APS5_VABI sceVideodec2MapMemory();
+int APS5_VABI sceVideodec2MapMemory(std::uint64_t handle, void* memory, std::uint64_t size);
 int APS5_VABI sceVideodec2MapDirectMemory(void*, const void*);
 int APS5_VABI sceVideodec2PresetDecoderConfigInfo();
 int APS5_VABI sceVideodec2PresetDecoderConfigInfoAvc();
 int APS5_VABI sceVideodec2PresetDecoderConfigInfoHevc();
 int APS5_VABI sceVideodec2PresetDecoderConfigInfoVp9();
-int APS5_VABI sceVideodec2CreateDecoderBid();
-int APS5_VABI sceVideodec2CreateHevcDecoder();
-int APS5_VABI sceVideodec2QueryHevcDecoderMemoryInfo();
+int APS5_VABI sceVideodec2CreateDecoderBid(std::uint32_t bid, const SceVideodec2::DecoderConfigInfo* config, const SceVideodec2::DecoderMemoryInfo* memory, std::uint64_t* handle);
 int APS5_VABI sceVideodec2GetHevcPictureInfo_nid_postfix(const SceVideodec2::OutputInfo* output, SceVideodec2::HevcPictureInfo* info);
 int APS5_VABI sceVideodec2InitLibrary();
 
