@@ -1,4 +1,5 @@
 #include "prx/libc/include/LibcxxIstreamExtract.hpp"
+#include "prx/libc/include/LibcxxIosInit.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
@@ -121,7 +122,7 @@ void Clear(Ios* ios, std::uint32_t state) {
     const auto current = Read(ios);
     const auto next = state | (current.buffer == nullptr ? BadBit : 0u);
     Write(&ios->state, next);
-    if ((next & current.exceptions) != 0) throw std::runtime_error("std::__1::ios_base::clear: throwing std::__1::ios_base::failure is not implemented");
+    if ((next & current.exceptions) != 0) _ZNSt3__18ios_base5clearEj_nid_postfix(ios, next);
 }
 
 void SetState(Ios* ios, std::uint32_t bits) {

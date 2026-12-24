@@ -1,4 +1,6 @@
 #include "GuardedBuffer.hpp"
+#include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/LibcxxIstreamExtract.hpp"
 #include <algorithm>
 #include <array>
@@ -11,6 +13,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <typeinfo>
 
 namespace {
 
@@ -23,6 +26,16 @@ constexpr std::uint32_t Hex = 0x0008;
 constexpr std::uint32_t Oct = 0x0040;
 constexpr std::uint32_t SkipWs = 0x1000;
 constexpr std::uint32_t UnitBuffered = 0x2000;
+
+template <typename TAction>
+bool ThrowsFailure(TAction&& action) {
+    try {
+        action();
+    } catch (const std::runtime_error&) {
+        return __cxa_current_exception_type_nid_postfix() == reinterpret_cast<const std::type_info*>(&_ZTINSt3__18ios_base7failureE_nid_postfix);
+    }
+    return false;
+}
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (condition) return;
@@ -207,13 +220,7 @@ void TestSentry() {
         TestStream s("   ");
         s.stream.ios.exceptions = EofBit;
         Sentry sentry{true};
-        bool thrown = false;
-        try {
-            _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE6sentryC1ERS3_b_nid_postfix(&sentry, &s.stream, false);
-        } catch (const std::runtime_error&) {
-            thrown = true;
-        }
-        Require(thrown);
+        Require(ThrowsFailure([&] { _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE6sentryC1ERS3_b_nid_postfix(&sentry, &s.stream, false); }));
         Require(!sentry.ok);
         Require(s.stream.ios.state == (FailBit | EofBit));
     }
@@ -452,6 +459,7 @@ void TestGuestSafety() {
 }
 
 int main() {
+    ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
     TestSentry();
     TestIntegers();
     TestBoolAndPointer();
