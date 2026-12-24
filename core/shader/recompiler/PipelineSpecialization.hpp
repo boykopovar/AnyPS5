@@ -55,6 +55,7 @@ inline constexpr std::uint32_t CubeFaceLimitBase = 8448u;
 inline constexpr std::uint32_t MsaaArrayQueryBase = 8704u;
 inline constexpr std::uint32_t StoreQuantizeBase = 12288u;
 inline constexpr std::uint32_t StoreQuantizeWords = 4u;
+inline constexpr std::uint32_t StoreChannelsBase = 12800u;
 inline constexpr std::uint32_t DescriptorIndexBase = 16384u;
 inline constexpr std::uint32_t DescriptorIndexStride = 128u;
 inline constexpr std::uint32_t FoldOffsetBase = 57344u;
