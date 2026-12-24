@@ -616,6 +616,44 @@ void BufferDevicePlacement() {
     Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "Buffer device placement tests leaked resources");
 }
 
+void HeadroomSpillKeepsReserve() {
+    const auto setSpill = [](bool enabled) {
+#ifdef _WIN32
+        _putenv_s("APS5_SPILL_ALL_HOST", enabled ? "1" : "");
+#else
+        if (enabled) setenv("APS5_SPILL_ALL_HOST", "1", 1);
+        else unsetenv("APS5_SPILL_ALL_HOST");
+#endif
+    };
+    constexpr auto usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    const auto budget = reportedBudget;
+    const auto used = reportedUsage;
+    const auto spill = [&](VkDeviceSize deviceUsage) {
+        mock = MockDevice{};
+        mock.typeBits = 0b111u;
+        auto context = budgetContext();
+        context.memory.memoryTypeCount = 3;
+        context.memory.memoryTypes[1].propertyFlags = HostVisible;
+        context.memory.memoryTypes[2] = {HostVisible | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0};
+        reportedBudget = 2048 * MiB;
+        reportedUsage = deviceUsage;
+        mock.traceAttempts = true;
+        mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+        setSpill(true);
+        try {
+            static_cast<void>(Buffer::WithinDeviceLocalHeadroom(context, 40 * MiB, usage, HostVisible));
+        } catch (const std::exception&) {
+        }
+        setSpill(false);
+        Expect(!mock.attemptedTypes.empty() && mock.attemptedTypes.front() == 1, "a host-visible buffer checked for headroom was not first tried in the host heap");
+        return std::find(mock.attemptedTypes.begin(), mock.attemptedTypes.end(), 2u) != mock.attemptedTypes.end();
+    };
+    Expect(!spill(1900 * MiB), "a host-visible buffer checked for headroom spilled into a device-local heap within the last eighth of that heap's budget");
+    Expect(spill(1000 * MiB), "a host-visible buffer checked for headroom did not try to spill into a device-local heap with room in its budget");
+    reportedBudget = budget;
+    reportedUsage = used;
+}
+
 void StagingHeadroom() {
     mock = MockDevice{};
     {
@@ -2656,6 +2694,7 @@ int main(int argc, char** argv) {
         BufferDevicePlacement();
         IdleReclaimSkipsHostPlaced();
         StagingHeadroom();
+        HeadroomSpillKeepsReserve();
         BothHeapsOverBudget();
         AttachmentReclaim();
     } catch (const std::exception& error) {
