@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/Submission.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRoom.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/DeviceAccess.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Packets/PacketHistory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
@@ -194,6 +195,7 @@ private:
     static void readRegisterLists(Submission& submission);
     bool refreshIndirectSegment(Submission& submission, std::size_t index);
     void waitForFlipRoom(const Submission& submission);
+    void waitForSubmissionRoom(std::unique_lock<std::mutex>& lock);
     bool holdFlipBehindWorker(const Submission& submission, bool cpuFlip);
     void holdFlipBehindWork(const std::shared_ptr<FlipWork>& earlier);
     static bool flipWorkDone(const std::shared_ptr<FlipWork>& work);
@@ -214,7 +216,7 @@ private:
     void runQueueCensus();
     void stopQueueCensus();
     void reportQueueCensus(const char* reason, bool failing);
-    void reserveOutputs(Submission& submission);
+    void reserveOutputs(Submission& submission, const std::map<std::uint32_t, std::shared_ptr<IVideoOutput>>* submittedTo = nullptr);
     void executeRewindTail(const Submission& stalled);
     void enqueue(Submission submission);
     void noteHeldAtSubmit(Submission& submission, std::size_t cursor);
@@ -457,7 +459,7 @@ private:
     static std::size_t& currentPacketOffset();
     static bool& resolvingAhead();
     static bool& gateOpened();
-    void resolveGroupAhead(const Submission& submission, const QueueState& live, std::size_t from);
+    void resolveGroupAhead(const Submission& submission, const QueueState& live, std::size_t from, bool gateOpen);
     static void clearResolvedAhead();
     static void reportGroupCapture(std::uint32_t queue);
     static PollStats& pollStats();
@@ -632,6 +634,9 @@ private:
     DeviceUseGate deviceReplacement;
     std::uint64_t accepted = 0;
     std::uint64_t completed = 0;
+    std::uint64_t queue0ExecutingSerial = 0;
+    std::set<std::uint64_t> queue0Deferred;
+    SubmissionRoom submissionRoom;
     std::set<std::uint64_t> completedOutOfOrder;
     std::exception_ptr failure;
 

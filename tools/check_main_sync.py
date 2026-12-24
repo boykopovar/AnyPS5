@@ -1,5 +1,8 @@
 import argparse
+import errno
+import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -37,7 +40,7 @@ def git(repo, *args, check=True):
     result.stdout = result.stdout.decode("utf-8", errors="replace")
     result.stderr = result.stderr.decode("utf-8", errors="replace")
     if check and result.returncode:
-        raise RuntimeError(f"git {' '.join(args[:2])} failed: {result.stderr.strip()}")
+        raise RuntimeError(f"{repo}: git {' '.join(args[:2])} failed: {result.stderr.strip()}")
     return result
 
 
@@ -90,7 +93,7 @@ def resolve_base(repo, name):
     for candidate in candidates:
         if git(repo, "rev-parse", "--verify", "--quiet", f"{candidate}^0", check=False).returncode == 0:
             return candidate
-    raise RuntimeError(f"no base ref found ({name or ', '.join(BASES)}); fetch the upstream remote first")
+    raise RuntimeError(f"{repo}: no base ref found ({name or ', '.join(BASES)}); fetch the upstream remote first")
 
 
 def git_version(repo):
@@ -104,7 +107,7 @@ def conflicts(repo, base, head):
         version = git_version(repo)
         if version and version < (2, 38):
             raise RuntimeError(f"git merge-tree --write-tree needs git 2.38 or newer; this git is {version[0]}.{version[1]}")
-        raise RuntimeError(f"git merge-tree failed: {result.stderr.strip()}")
+        raise RuntimeError(f"{repo}: git merge-tree failed: {result.stderr.strip()}")
     if result.returncode == 0:
         return []
     fields = result.stdout.split("\0")[1:]
@@ -130,9 +133,9 @@ def report(repo, base, head):
     repo = git(repo, "rev-parse", "--show-toplevel").stdout.removesuffix("\n")
     found = git(repo, "merge-base", base, head, check=False)
     if found.returncode == 1:
-        raise RuntimeError(f"{head} and {base} have no common ancestor")
+        raise RuntimeError(f"{repo}: {head} and {base} have no common ancestor")
     if found.returncode:
-        raise RuntimeError(f"git merge-base failed: {found.stderr.strip()}")
+        raise RuntimeError(f"{repo}: git merge-base failed: {found.stderr.strip()}")
     mergebase = found.stdout.strip()
     behind = int(git(repo, "rev-list", "--count", f"{head}..{base}", "--").stdout)
     ahead = int(git(repo, "rev-list", "--count", f"{base}..{head}", "--").stdout)
@@ -164,6 +167,32 @@ def render(data):
         if data["pulls"]:
             out.append("merged pull requests that touched them: " + ", ".join(f"#{number}" for number in sorted(data["pulls"])))
     return "\n".join(out)
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def main(argv=None):
@@ -207,14 +236,14 @@ def main(argv=None):
                                 fetched_base = candidate
                                 break
                             if last_error is None:
-                                last_error = f"git fetch --quiet failed: {result.stderr.strip()}"
+                                last_error = f"{args.repo}: git fetch --quiet failed: {result.stderr.strip()}"
                     if fetched_base is None:
-                        raise RuntimeError(last_error or f"cannot fetch default base branch from {target_remote}")
+                        raise RuntimeError(last_error or f"{args.repo}: cannot fetch default base branch from {target_remote}")
         base = resolve_base(args.repo, args.base or fetched_base)
         data = report(args.repo, base, args.head)
     except (RuntimeError, OSError) as error:
         parser.error(str(error))
-    print(json.dumps(data, ensure_ascii=True) if args.json else render(data))
+    write_stdout((json.dumps(data, ensure_ascii=True) if args.json else render(data)) + "\n")
     if data["conflicts"] or (args.strict and data["behind"]):
         return 1
     return 0

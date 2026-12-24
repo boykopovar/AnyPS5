@@ -44,6 +44,15 @@ extern int _thread_autoinit_dummy_decl_stub_nid_postfix;
 
 }
 static void Require(bool value) { if (!value) std::abort(); }
+template<typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 static int APS5_VABI WriteFormatted(FileStream* stream, const char* format, ...) {
 #ifdef _WIN32
     __builtin_sysv_va_list args;
@@ -874,6 +883,10 @@ static int CheckUpdateStandardOutput() {
     Require(printf_s_nid_postfix("%s", "D") == 1);
     readFirst();
     Require(wprintf_nid_postfix(u"E") == 1);
+    readFirst();
+    Require(ungetc_nid_postfix('Z', stream) == 'Z' && puts_nid_postfix("F") != EOF);
+    const auto written = ftell_nid_postfix(stream);
+    Require(setvbuf_nid_postfix(stream, nullptr, 0, 512) == 0 && ftell_nid_postfix(stream) == written && feof_nid_postfix(stream) == 0);
     Require(ferror_nid_postfix(stream) == 0);
     Require(freopen_nid_postfix(filename.c_str(), "rb", stream) == stream && fgetc_nid_postfix(stream) == '0');
     *__error_nid_postfix() = 77;
@@ -885,7 +898,7 @@ static int CheckUpdateStandardOutput() {
     Require(printf_nid_postfix("%p", nullptr) == -1 && *__error_nid_postfix() == 77);
     Require(PrintStandard("%f", 1.0) == -1 && *__error_nid_postfix() == 77);
     Require(ferror_nid_postfix(stream) != 0 && fclose_nid_postfix(stream) == 0);
-    Require(CheckFileBytes(filename, "0123456789A\nBCDE", "a+b", true));
+    Require(CheckFileBytes(filename, "0123456789A\nBCDEF\n", "a+b", true));
     Require(std::filesystem::remove(filename));
     return 0;
 }
@@ -1192,11 +1205,17 @@ int main(int argc, char** argv) {
     Require(ferror_nid_postfix(&wideIo));
     clearerr_nid_postfix(&wideIo);
 
-    Require(fgetws_nid_postfix(wideBuf, 16, nullptr) == nullptr && *__error_nid_postfix() == 22);
+    Require(Faults([&] { fgetws_nid_postfix(wideBuf, 16, nullptr); }));
+    Require(Faults([&] { fgetws_nid_postfix(nullptr, 16, nullptr); }));
     *__error_nid_postfix() = 0;
-    Require(ungetwc_nid_postfix(u't', nullptr) == -1 && *__error_nid_postfix() == 22);
-    *__error_nid_postfix() = 0;
-    Require(ungetwc_nid_postfix(0x100, nullptr) == -1 && *__error_nid_postfix() == 22);
+    Require(fgetws_nid_postfix(wideBuf, 1, nullptr) == nullptr && *__error_nid_postfix() == 0);
+    Require(Faults([] { ungetwc_nid_postfix(u't', nullptr); }));
+    Require(Faults([] { ungetwc_nid_postfix(0x100, nullptr); }));
+    Require(Faults([] { ungetwc_nid_postfix(-1, nullptr); }));
+    Require(Faults([] { fgetwc_nid_postfix(nullptr); }));
+    Require(Faults([] { fputwc_nid_postfix(u't', nullptr); }));
+    Require(Faults([] { fputws_nid_postfix(u"t", nullptr); }));
+    Require(Faults([] { fputws_nid_postfix(nullptr, nullptr); }));
     wideBuf[0] = u'X';
     wideBuf[1] = u'Y';
     std::rewind(wideIo.GetHandle());
