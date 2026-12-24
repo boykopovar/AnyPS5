@@ -530,7 +530,7 @@ Framing load(const Image& image, const bool frame, const bool guardStores = fals
     std::vector<Codegen::RedZoneFunction> functions;
     for (std::size_t index = 0; index < image.Starts.size(); ++index) functions.push_back({base + image.Starts[index], base + image.Ends[index]});
     const Codegen::RedZoneStoreGuards guards{segments};
-    framing.Sites = Codegen::FrameRedZoneFunctions(image.Bytes, segments, functions, {}, framing.Report, framing.Displacements, {}, relocate, guardStores ? &guards : nullptr);
+    framing.Sites = Codegen::FrameRedZoneFunctions(image.Bytes, segments, functions, {}, framing.Report, framing.Displacements, {}, relocate, {}, guardStores ? &guards : nullptr);
     for (const auto& moved : framing.Displacements) std::copy(moved.Bytes.begin(), moved.Bytes.end(), arena + moved.Offset);
     std::size_t cursor = kStubBase;
     for (const auto& site : framing.Sites) {

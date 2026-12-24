@@ -64,6 +64,7 @@ std::vector<TrampolineSite> FrameRedZoneFunctions(
     std::vector<RedZoneDisplacement>& displacements,
     const std::vector<Domain::CodeRange>& data = {},
     bool relocateRefused = false,
+    const std::vector<Domain::ProgramHeader>& tableSegments = {},
     const RedZoneStoreGuards* storeGuards = nullptr
 );
 
