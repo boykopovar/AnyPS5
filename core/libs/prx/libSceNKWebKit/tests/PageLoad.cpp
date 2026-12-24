@@ -790,6 +790,8 @@ void TestLoaderClient() {
     scene.Load("<title>x</title>", "https://example.test/3");
     scene.Turn();
     RequireEvents(scene, std::string(kNextLoadCall) + "\n. wNet dNet wTitle dTitle wNet dNet\nparsed\n. wProg dProg wLoad dLoad wTitle dTitle");
+    WKPageTerminate(scene.page);
+    RequireEvents(scene, "\n. wTitle wAct wSec wProg dProg dSec dAct dTitle");
 }
 
 void TestClientVersions() {
