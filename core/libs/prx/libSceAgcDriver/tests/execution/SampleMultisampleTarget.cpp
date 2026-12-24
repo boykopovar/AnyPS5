@@ -711,8 +711,11 @@ std::array<std::uint32_t, 4> FormExpected(const PlaneForm& form, const std::vect
 
 void CheckFirstSampleForms(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, 8>& texture, const std::vector<std::array<float, 4>>& samples, const std::string& what) {
     static std::array<FormProgram, PlaneForms.size()> programs;
+    const bool clamped = TargetHasCapability(device.Target(), spv::CapabilityMinLod);
+    if (!clamped) std::puts("image_sample_cl, image_sample_d_cl_o and image_sample_b_cl_o skipped without shaderResourceMinLod");
     for (std::size_t index = 0; index < PlaneForms.size(); ++index) {
         const auto& form = PlaneForms[index];
+        if (!clamped && (form.modifiers & FormClamp) != 0u) continue;
         programs[index] = MakeFormProgram(form);
         const auto& code = programs[index].words;
         std::vector<std::uint32_t> userData;
