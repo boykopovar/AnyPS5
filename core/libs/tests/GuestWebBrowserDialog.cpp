@@ -131,6 +131,10 @@ void RequireHostPages() {
     Require(!noticeAfter(open));
     Require(launcher.Count() == 4 && confirmation.Count() == 2);
     confirmation.answer = true;
+    confirmation.available = false;
+    Require(noticeAfter(open));
+    Require(launcher.Count() == 4 && confirmation.Count() == 3);
+    confirmation.available = true;
 
     SetOpenUrls("always");
     launcher.result = false;
@@ -140,7 +144,7 @@ void RequireHostPages() {
 
     const auto refused = [&] {
         Require(noticeAfter(open));
-        Require(launcher.Count() == 5 && confirmation.Count() == 2);
+        Require(launcher.Count() == 5 && confirmation.Count() == 3);
     };
     param.size = sizeof(param) - 8;
     refused();
