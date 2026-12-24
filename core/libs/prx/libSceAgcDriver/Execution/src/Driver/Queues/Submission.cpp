@@ -637,6 +637,43 @@ void Driver::waitForFlipRoom(const Submission& submission) {
     });
 }
 
+void Driver::waitForSubmissionRoom(std::unique_lock<std::mutex>& lock) {
+    static const std::uint64_t ahead = [] {
+        const char* text = std::getenv("APS5_SUBMIT_AHEAD");
+        return text != nullptr ? std::strtoull(text, nullptr, 0) : std::uint64_t{12};
+    }();
+    static const std::uint64_t aheadAll = [] {
+        const char* text = std::getenv("APS5_SUBMIT_AHEAD_ALL");
+        return text != nullptr ? std::strtoull(text, nullptr, 0) : std::uint64_t{36};
+    }();
+    if ((ahead == 0 && aheadAll == 0) || onWorkerThread()) return;
+    const auto oldestGraphics = [&] {
+        std::uint64_t oldest = queue0ExecutingSerial;
+        if (!queue0Deferred.empty()) oldest = oldest == 0 ? *queue0Deferred.begin() : std::min(oldest, *queue0Deferred.begin());
+        if (const auto found = workers.find(0); found != workers.end() && !found->second.pending.empty()) {
+            const auto front = found->second.pending.front().serial;
+            oldest = oldest == 0 ? front : std::min(oldest, front);
+        }
+        return oldest;
+    };
+    const auto oldestAny = [&] { return accepted > completed ? completed + 1 : std::uint64_t{0}; };
+    const auto graphicsFull = [&] { return submissionRoom.GraphicsFull(ahead, accepted, oldestGraphics()); };
+    const auto anyFull = [&] { return submissionRoom.AnyFull(aheadAll, accepted, oldestAny()); };
+    const auto full = [&] { return graphicsFull() || anyFull(); };
+    if (!full()) return;
+    const auto graphicsBlocker = [&] { return graphicsFull() ? oldestGraphics() : std::uint64_t{0}; };
+    const auto anyBlocker = [&] { return anyFull() ? oldestAny() : std::uint64_t{0}; };
+    SubmissionRoomWait wait(graphicsBlocker(), anyBlocker(), std::chrono::steady_clock::now());
+    const auto released = [&] {
+        if (!full() || failure != nullptr || stopping.load(std::memory_order_acquire) || shutdownToken.stop_requested() || parkedOnTitle()) return true;
+        wait.Expire(submissionRoom, graphicsBlocker(), anyBlocker(), std::chrono::steady_clock::now());
+        return !full();
+    };
+    ++idleWaiters;
+    while (!released()) changed.wait_for(lock, std::chrono::microseconds(200));
+    --idleWaiters;
+}
+
 bool Driver::awaitsTitle(std::uint64_t awaited) const {
     return runningWorkers.load(std::memory_order_acquire) == 0 && orderHolders.load(std::memory_order_acquire) == 0 && !completionsPending() && !Graphics::Recorder::SnapshotWriteOverlaps(awaited, 4);
 }
@@ -821,22 +858,46 @@ void Driver::finishFlipWork(const std::shared_ptr<FlipWork>& work, std::uint64_t
     if (flipHolders.load(std::memory_order_acquire) != 0) changed.notify_all();
 }
 
-void Driver::reserveOutputs(Submission& submission, const Submission::PreparedWaits* atSubmit) {
+namespace {
+
+class ClosedOutputFlip final : public IFlipRequest {
+public:
+    void GpuReady(const std::shared_ptr<FrameTiming>&) override {}
+    void Fail(std::exception_ptr) noexcept override {}
+};
+
+class ClosedOutputWait final : public IRenderingWait {
+public:
+    void Wait() override {}
+};
+
+}
+
+void Driver::reserveOutputs(Submission& submission, const std::map<std::uint32_t, std::shared_ptr<IVideoOutput>>* submittedTo, const Submission::PreparedWaits* atSubmit) {
+    const auto closedSince = [&](std::uint32_t handle) {
+        if (submittedTo == nullptr) return false;
+        const auto before = submittedTo->find(handle);
+        if (before == submittedTo->end()) return false;
+        const auto now = outputs.find(handle);
+        return now == outputs.end() || now->second != before->second;
+    };
     std::set<std::uint32_t> eopTokens;
-    const auto capture = [&](IVideoOutput& output, const std::pair<std::uint32_t, std::uint32_t>& target) {
+    const auto capture = [&](const std::pair<std::uint32_t, std::uint32_t>& target) -> std::shared_ptr<IRenderingWait> {
+        if (closedSince(target.first)) return std::make_shared<ClosedOutputWait>();
         if (atSubmit != nullptr) {
             if (const auto prepared = atSubmit->find(target); prepared != atSubmit->end()) return prepared->second;
             require(!flippedLater(workers.at(submission.queue).pending, target), "a rendering wait first read after its submission names a buffer a later submission flips");
         }
-        return output.CaptureRenderingWait(target.second);
+        const auto output = outputs.find(target.first);
+        require(output != outputs.end(), "rendering wait references an unregistered video output");
+        return output->second->CaptureRenderingWait(target.second);
     };
     const auto prepareWaits = [&] {
         Submission::PreparedWaits waits;
         for (const auto& target : renderingWaitTargets) {
-            const auto output = outputs.find(target.first);
-            if (output == outputs.end()) continue;
+            if (!outputs.contains(target.first) && !closedSince(target.first) && (atSubmit == nullptr || !atSubmit->contains(target))) continue;
             try {
-                if (auto wait = capture(*output->second, target)) waits.emplace(target, std::move(wait));
+                if (auto wait = capture(target)) waits.emplace(target, std::move(wait));
             } catch (const std::exception&) {
             }
         }
@@ -848,9 +909,8 @@ void Driver::reserveOutputs(Submission& submission, const Submission::PreparedWa
         while (nextSegment < submission.indirectSegments.size() && submission.indirectSegments[nextSegment].start <= cursor) prepare(submission.indirectSegments[nextSegment++]);
         const auto* words = submission.commands.data() + cursor;
         if (words[0] == RenderingWaitPacketHeader) {
-            const auto output = outputs.find(words[1]);
-            require(output != outputs.end(), "rendering wait references an unregistered video output");
-            auto wait = capture(*output->second, {words[1], words[2]});
+            require(closedSince(words[1]) || outputs.contains(words[1]), "rendering wait references an unregistered video output");
+            auto wait = capture({words[1], words[2]});
             require(wait != nullptr, "video output returned a null rendering wait");
             submission.renderingWaits.emplace(cursor, std::move(wait));
             renderingWaitTargets.emplace(words[1], words[2]);
@@ -866,7 +926,10 @@ void Driver::reserveOutputs(Submission& submission, const Submission::PreparedWa
             }
         }
         noteHeldAtSubmit(submission, cursor);
-        if (words[0] == FlipPacketHeader) {
+        if (words[0] == FlipPacketHeader && closedSince(words[1])) {
+            submission.flips.emplace(cursor, std::make_shared<ClosedOutputFlip>());
+            submission.flipHandles.emplace(cursor, words[1]);
+        } else if (words[0] == FlipPacketHeader) {
             const auto output = outputs.find(words[1]);
             require(output != outputs.end(), "flip references an unregistered video output");
             const FlipInfo info{words[1], std::bit_cast<std::int32_t>(words[2]), words[3], std::bit_cast<std::int64_t>(static_cast<std::uint64_t>(words[4]) | (static_cast<std::uint64_t>(words[5]) << 32u))};
@@ -1081,7 +1144,7 @@ void Driver::executeCommandsAt(Submission& stalled, PerformanceTimer& timing, bo
             forgetUnfinishedWrites(worker, std::exchange(stalled.labelWrites, {}));
             tail.progress = stalled.progress;
         }
-        reserveOutputs(tail, rewritten ? &stalled.rootWaits : nullptr);
+        reserveOutputs(tail, nullptr, rewritten ? &stalled.rootWaits : nullptr);
         for (const auto dword : tail.labelWrites) ++worker.unfinishedWrites[dword];
         const std::set<std::uint64_t> written(tail.labelWrites.begin(), tail.labelWrites.end());
         if (!written.empty()) {
@@ -1214,12 +1277,27 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
     const auto progressDeadline = progress ? std::chrono::steady_clock::now() + std::chrono::milliseconds(2) : std::chrono::steady_clock::time_point{};
     {
         std::unique_lock lock(mutex);
-        if (captureHold.load(std::memory_order_relaxed)) changed.wait(lock, [&] { return !captureHold.load(std::memory_order_relaxed); });
+        const auto flipHandle = [&]() -> std::optional<std::uint32_t> {
+            if (!submission.flipHandles.empty()) return submission.flipHandles.begin()->second;
+            if (submission.commands.size() > 1 && submission.commands[0] == FlipPacketHeader) return submission.commands[1];
+            return std::nullopt;
+        };
+        const auto immediateFlip = [&] {
+            if (!unorderedFlip || capture != nullptr || accepted == 0 || flipsAhead.load(std::memory_order_acquire) != 0) return false;
+            const auto handle = flipHandle();
+            return handle.has_value() && !flipsReadying.contains(*handle);
+        };
+        const auto submittedTo = outputs;
+        for (;;) {
+            if (!immediateFlip()) waitForSubmissionRoom(lock);
+            if (!captureHold.load(std::memory_order_relaxed)) break;
+            changed.wait(lock, [&] { return !captureHold.load(std::memory_order_relaxed); });
+        }
         rethrowFailure();
         checkStopping();
         require(accepted != std::numeric_limits<std::uint64_t>::max(), "submission serial overflow");
-        reserveOutputs(submission);
-        if (unorderedFlip && capture == nullptr && accepted != 0 && flipsAhead.load(std::memory_order_acquire) == 0 && !flipsReadying.contains(submission.flipHandles.begin()->second)) {
+        reserveOutputs(submission, &submittedTo);
+        if (immediateFlip()) {
             const auto now = FrameTiming::Clock::now();
             auto frame = std::make_shared<FrameTiming>(++frameSerial);
             frame->IncludeSubmission(accepted, now, now, now, true);

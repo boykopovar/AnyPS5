@@ -8,6 +8,7 @@
 #include <vulkan/vulkan.h>
 #include "prx/libc/include/PrimedSharedMutex.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryBudget.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MemoryPolicy.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -23,6 +24,10 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace AgcDriver {
+class CompileMemory;
+}
 
 namespace AgcDriver::Graphics {
 
@@ -127,9 +132,23 @@ inline void ReportDeviceLost() {
     if (lock && DeviceLostHook() && !reported.exchange(true)) DeviceLostHook()();
 }
 
+class VulkanCallError : public std::runtime_error {
+public:
+    VulkanCallError(VkResult result, const char* operation)
+        : std::runtime_error(std::string("AGC graphics: ") + operation + ": Vulkan result " + std::to_string(result)), result(result) {}
+
+    bool AllocationFailed() const {
+        return result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY ||
+            result == VK_ERROR_TOO_MANY_OBJECTS;
+    }
+
+private:
+    VkResult result;
+};
+
 inline void Check(VkResult result, const char* operation) {
     if (result == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
-    if (result != VK_SUCCESS) throw std::runtime_error(std::string("AGC graphics: ") + operation + ": Vulkan result " + std::to_string(result));
+    if (result != VK_SUCCESS) throw VulkanCallError(result, operation);
 }
 
 inline VkShaderModule CreateShaderModule(PFN_vkCreateShaderModule create, VkDevice device, bool graphicsPipelineLibrary, const std::uint32_t* code, std::size_t bytes, const char* operation) {
@@ -284,13 +303,9 @@ struct Context {
     VkDeviceSize hostImportAlignment = 0;
     mutable std::vector<std::pair<std::pair<VkFormat, std::uint32_t>, bool>> stencilShadowCopyProbes;
     mutable std::vector<std::pair<std::pair<VkFormat, std::uint32_t>, bool>> depthSampleCopyProbes;
-    bool drawInputsInPlace = true;
-    std::size_t drawInputsInPlaceBelow = 0;
-    bool discreteGpu = false;
-    bool integratedGpu = false;
+    MemoryPolicy memoryPolicy{};
     bool hostPointerImport = true;
     bool dmaBufImport = false;
-    bool readTrapsOverHostPointerImports = false;
     bool sparseBinding = false;
     bool sparseResidencyBuffer = false;
     bool sparseResidencyAliased = false;
@@ -420,6 +435,8 @@ struct Context {
     std::array<VkExtent2D, 4> sampleLocationGridSizes{};
     bool shaderStencilExport = false;
     PipelineCacheSynchronization* pipelineCacheSynchronization = nullptr;
+    CompileMemory* compileMemory = nullptr;
+    VkDriverId driverId = VK_DRIVER_ID_MAX_ENUM;
     bool shaderTerminateInvocation = false;
 
     PipelineCacheSynchronization::PipelineUseLock LockPipelineCacheForUse() const {

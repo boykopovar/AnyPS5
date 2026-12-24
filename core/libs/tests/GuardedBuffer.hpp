@@ -63,6 +63,14 @@ public:
         Require(mprotect(allocation + page, page, PROT_READ) == 0);
 #endif
     }
+    void NoAccess() {
+#ifdef _WIN32
+        DWORD previous;
+        Require(VirtualProtect(allocation + page, page, PAGE_NOACCESS, &previous) != 0);
+#else
+        Require(mprotect(allocation + page, page, PROT_NONE) == 0);
+#endif
+    }
     GuardedBuffer(const GuardedBuffer&) = delete;
     GuardedBuffer& operator=(const GuardedBuffer&) = delete;
     template<class T = unsigned char>
