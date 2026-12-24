@@ -726,6 +726,48 @@ void RequireThrowReleases(LibreSslOcspResponse* response, std::source_location l
     Require(thrown && live.size() == before, location);
 }
 
+void RequireInterruptedAllocationsRelease(const Bytes& basic, std::source_location location = std::source_location::current()) {
+    ERR_clear_error_nid_postfix();
+    auto* response = Decode(Response(basic));
+    const std::size_t before = live.size();
+    allocations = 0;
+    auto* decoded = OCSP_response_get1_basic_nid_postfix(response);
+    const int total = allocations;
+    Require(decoded && total > 20, location);
+    OCSP_BASICRESP_free_nid_postfix(decoded);
+    for (int index = 0; index < total; ++index) {
+        ERR_clear_error_nid_postfix();
+        allocations = 0;
+        failAt = index;
+        Require(OCSP_response_get1_basic_nid_postfix(response) == nullptr, location);
+        failAt = -1;
+        Require(live.size() == before, location);
+        allocations = 0;
+        throwAt = index;
+        RequireThrowReleases(response, location);
+    }
+    OCSP_RESPONSE_free_nid_postfix(response);
+    Require(live.empty(), location);
+}
+
+void TestInterruptedAllocations() {
+    const Bytes values[] {
+        {0x01, 0x01, 0xff}, {0x02, 0x01, 0x01}, {0x02, 0x01, 0x80}, {0x22, 0x03, 0x04, 0x01, 0x01}, {0x03, 0x01, 0x00}, {0x03, 0x02, 0x00, 0xaa},
+        {0x04, 0x01, 0xaa}, {0x24, 0x80, 0x04, 0x01, 0xaa, 0x00, 0x00}, {0x05, 0x00}, {0x06, 0x01, 0x2a}, {0x0a, 0x01, 0x01},
+        {0x0c, 0x01, 'A'}, {0x2c, 0x03, 0x0c, 0x01, 'A'}, {0x13, 0x01, 'A'}, {0x33, 0x03, 0x13, 0x01, 'A'}, {0x1e, 0x02, 0x00, 'A'},
+        {0x1c, 0x04, 0x00, 0x00, 0x00, 'A'}, {0x30, 0x00}, {0x30, 0x80, 0x00, 0x00}, {0x31, 0x00}, {0x80, 0x01, 0xaa},
+    };
+    for (const auto& responder : {KeyId, Tlv(0xa1, {PlainName})})
+        for (const auto& value : values)
+            RequireInterruptedAllocationsRelease(Tlv(0x30, {Tlv(0x30, {responder, Time, Tlv(0x30, {GoodSingle})}), Tlv(0x30, {EcdsaSha256, value}), {0x03, 0x02, 0x00, 0xaa}}));
+    for (const auto& value : {Bytes {0x03, 0x02, 0x00, 0xaa}, Bytes {0x0a, 0x01, 0xfe}, Bytes {0x2c, 0x03, 0x0c, 0x01, 'A'},
+             Bytes {0x33, 0x03, 0x13, 0x01, 'A'}, Bytes {0x1e, 0x02, 0x00, 'A'}, Bytes {0x1c, 0x04, 0x00, 0x00, 0x00, 'A'}, Bytes {0x30, 0x00}})
+        RequireInterruptedAllocationsRelease(NamedBasic(Tlv(0x30, {Tlv(0x31, {Attribute(3, value)})})));
+    for (const auto& der : {Raw(GoodEc, sizeof(GoodEc)), Raw(RevokedRsa, sizeof(RevokedRsa)), Raw(UnknownEc, sizeof(UnknownEc))})
+        RequireInterruptedAllocationsRelease(BasicOf(der.data(), der.size()));
+    RequireInterruptedAllocationsRelease(Basic(KeyId, Join({GoodSingle, GoodSingle, GoodSingle, GoodSingle, GoodSingle})));
+}
+
 void TestUnimplementedContents() {
     const Bytes certificates = Tlv(0xa0, {Tlv(0x30, {{0x30, 0x00}})});
     const Bytes bits {0x03, 0x02, 0x20, 0xaa};
@@ -968,6 +1010,7 @@ int main() {
     TestResponderName();
     TestMalformedResponderName();
     TestResponderNameAllocationFailures();
+    TestInterruptedAllocations();
     TestUnimplementedContents();
     TestUnreadablePointers();
     OCSP_BASICRESP_free_nid_postfix(nullptr);

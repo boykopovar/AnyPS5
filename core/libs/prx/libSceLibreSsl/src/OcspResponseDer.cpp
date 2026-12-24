@@ -544,14 +544,11 @@ Asn1String* NewString(int type) {
 }
 
 bool DecodeInteger(Asn1String*& slot, const unsigned char* content, std::int64_t length, int type) {
-    Asn1String* target = slot;
-    if (!target && !(target = NewString(IntegerType))) return false;
+    GuestOwned<Asn1String> created(slot ? nullptr : NewString(IntegerType));
+    Asn1String* const target = slot ? slot : created.get();
+    if (!target) return false;
     auto* data = static_cast<unsigned char*>(malloc_nid_postfix(static_cast<std::size_t>(length) + 1));
-    if (!data) {
-        Fail(MallocFailure);
-        if (target != slot) free_nid_postfix(target);
-        return false;
-    }
+    if (!data) return Fail(MallocFailure);
     if (!length) {
         target->type = IntegerType;
     } else if (content[0] & 0x80) {
@@ -587,20 +584,17 @@ bool DecodeInteger(Asn1String*& slot, const unsigned char* content, std::int64_t
     target->data = data;
     target->length = static_cast<int>(length);
     target->type = type | (target->type & NegativeType);
+    created.release();
     slot = target;
     return true;
 }
-
-struct ObjectMemoryFree {
-    void operator()(LibreSslAsn1Object* object) const { free_nid_postfix(object); }
-};
 
 bool DecodeObject(LibreSslAsn1Object*& slot, const unsigned char* content, std::int64_t length) {
     if (length <= 0 || length > INT_MAX || !content || (content[length - 1] & 0x80)) return Fail(InvalidObjectEncoding);
     for (std::int64_t index = 0; index < length; ++index)
         if (content[index] == 0x80 && (!index || !(content[index - 1] & 0x80))) return Fail(InvalidObjectEncoding);
     LibreSslAsn1Object* target = slot;
-    std::unique_ptr<LibreSslAsn1Object, ObjectMemoryFree> created;
+    GuestOwned<LibreSslAsn1Object> created;
     if (!target || !(target->flags & ObjectDynamic)) {
         created.reset(static_cast<LibreSslAsn1Object*>(malloc_nid_postfix(sizeof(LibreSslAsn1Object))));
         if (!created) return Fail(MallocFailure);
@@ -627,18 +621,15 @@ bool DecodeObject(LibreSslAsn1Object*& slot, const unsigned char* content, std::
     return true;
 }
 
-bool DecodeOctetString(Asn1String*& slot, const unsigned char* content, std::int64_t length, unsigned char* collected, int type) {
+bool DecodeOctetString(Asn1String*& slot, const unsigned char* content, std::int64_t length, GuestOwned<unsigned char>& collected, int type) {
     if (!slot) {
-        if (!(slot = NewString(type))) {
-            free_nid_postfix(collected);
-            return Fail(MallocFailure);
-        }
+        if (!(slot = NewString(type))) return Fail(MallocFailure);
     } else {
         slot->type = type;
     }
     if (collected) {
         free_nid_postfix(slot->data);
-        slot->data = collected;
+        slot->data = collected.release();
         slot->length = static_cast<int>(length);
         return true;
     }
@@ -672,18 +663,18 @@ template<typename TValue> bool DecodePrimitive(TValue*& slot, const unsigned cha
     std::vector<unsigned char> buffer;
     const unsigned char* content = p;
     std::int64_t length = header.length;
-    unsigned char* collected = nullptr;
+    GuestOwned<unsigned char> collected;
     if (header.constructed) {
         if (!Collect(buffer, p, header.length, header.indefinite, 0)) return false;
         length = static_cast<std::int64_t>(buffer.size());
         if (length > INT_MAX) throw std::length_error("d2i_OCSP_RESPONSE: content longer than INT_MAX bytes");
         content = buffer.data();
         if (type == OctetStringType) {
-            collected = static_cast<unsigned char*>(malloc_nid_postfix(buffer.size() + 1));
+            collected.reset(static_cast<unsigned char*>(malloc_nid_postfix(buffer.size() + 1)));
             if (!collected) return Fail(MallocFailure);
-            if (!buffer.empty()) std::memcpy(collected, buffer.data(), buffer.size());
-            collected[buffer.size()] = 0;
-            content = collected;
+            if (!buffer.empty()) std::memcpy(collected.get(), buffer.data(), buffer.size());
+            collected.get()[buffer.size()] = 0;
+            content = collected.get();
         }
     } else {
         if (length > INT_MAX) throw std::length_error("d2i_OCSP_RESPONSE: content longer than INT_MAX bytes");

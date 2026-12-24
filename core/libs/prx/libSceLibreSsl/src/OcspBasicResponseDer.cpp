@@ -2337,10 +2337,6 @@ void ItemFree(void** value, const Item& item) {
     }
 }
 
-struct GuestFree {
-    void operator()(void* pointer) const { free_nid_postfix(pointer); }
-};
-
 struct StackFree {
     void operator()(LibreSslStack* stack) const { FreeStack(stack); }
 };
@@ -2352,10 +2348,11 @@ struct NameFree {
 class DecodedItem {
 public:
     explicit DecodedItem(const Item& item) : item(item) {}
-    ~DecodedItem() { ItemFree(&value, item); }
+    ~DecodedItem() { Reset(); }
     DecodedItem(const DecodedItem&) = delete;
     DecodedItem& operator=(const DecodedItem&) = delete;
     void** Slot() { return &value; }
+    void Reset() { ItemFree(&value, item); }
     void* Release() { return std::exchange(value, nullptr); }
 private:
     void* value = nullptr;
@@ -2412,7 +2409,7 @@ bool PrimitiveNew(void** value, const Item& item) {
 }
 
 bool NameNew(void** value) {
-    std::unique_ptr<LibreSslX509Name, GuestFree> name(static_cast<LibreSslX509Name*>(malloc_nid_postfix(sizeof(LibreSslX509Name))));
+    GuestOwned<LibreSslX509Name> name(static_cast<LibreSslX509Name*>(malloc_nid_postfix(sizeof(LibreSslX509Name))));
     std::unique_ptr<LibreSslStack, StackFree> entries(name ? LibreSslStackNew_nid_no_patch() : nullptr);
     if (!entries) return Fail(MallocFailure);
     void* bytes = calloc_nid_postfix(1, sizeof(Buffer));
@@ -2475,22 +2472,17 @@ bool FindEnd(const unsigned char*& in, std::int64_t length) {
 
 bool DecodeBitString(Asn1String*& slot, const unsigned char* content, std::int64_t length) {
     if (length < 1) return Fail(StringTooShort);
+    GuestOwned<Asn1String> created(slot ? nullptr : NewString(BitStringType));
+    Asn1String* const target = slot ? slot : created.get();
+    if (!target) return Fail(MallocFailure);
     const int unused = content[0];
     if (length > 1 && unused >= 32) NotImplemented_nid_no_patch("OCSP_response_get1_basic: BIT STRING with 32 or more unused bits");
-    Asn1String* target = slot;
-    if (!target) {
-        if (!(target = NewString(BitStringType))) return Fail(MallocFailure);
-    }
     target->flags &= ~std::int64_t {BitsLeftFlag | 0x07};
     target->flags |= BitsLeftFlag | (unused & 0x07);
     unsigned char* data = nullptr;
     if (length-- > 1) {
         data = static_cast<unsigned char*>(malloc_nid_postfix(static_cast<std::size_t>(length)));
-        if (!data) {
-            Fail(MallocFailure);
-            if (target != slot) LibreSslAsn1StringFree_nid_no_patch(target);
-            return false;
-        }
+        if (!data) return Fail(MallocFailure);
         std::memcpy(data, content + 1, static_cast<std::size_t>(length));
         data[length - 1] &= static_cast<unsigned char>(0xff << unused);
     }
@@ -2498,6 +2490,7 @@ bool DecodeBitString(Asn1String*& slot, const unsigned char* content, std::int64
     free_nid_postfix(target->data);
     target->data = data;
     target->type = BitStringType;
+    created.release();
     slot = target;
     return true;
 }
@@ -2511,7 +2504,7 @@ void TypeSet(Asn1Type* type, int utype) {
     type->value = nullptr;
 }
 
-bool ContentToValue(void** value, const unsigned char* content, std::int64_t length, int utype, unsigned char*& collected, const Item& item) {
+bool ContentToValue(void** value, const unsigned char* content, std::int64_t length, int utype, GuestOwned<unsigned char>& collected, const Item& item) {
     Asn1Type* type = nullptr;
     void** outer = nullptr;
     if (item.utype == Any) {
@@ -2519,8 +2512,6 @@ bool ContentToValue(void** value, const unsigned char* content, std::int64_t len
             type = static_cast<Asn1Type*>(malloc_nid_postfix(sizeof(Asn1Type)));
             if (!type) {
                 Fail(MallocFailure);
-                free_nid_postfix(collected);
-                collected = nullptr;
                 return false;
             }
             *type = {Undefined, nullptr};
@@ -2567,7 +2558,6 @@ bool ContentToValue(void** value, const unsigned char* content, std::int64_t len
             Fail(UniversalStringIsWrongLength);
         } else {
             decoded = DecodeOctetString(*reinterpret_cast<Asn1String**>(value), content, length, collected, utype);
-            collected = nullptr;
         }
         break;
     }
@@ -2613,7 +2603,7 @@ int PrimitiveDecode(void** value, const unsigned char*& in, std::int64_t availab
     if (!result) return Error(NestedAsn1Error);
     if (result == -1) return -1;
     std::vector<unsigned char> buffer;
-    unsigned char* collected = nullptr;
+    GuestOwned<unsigned char> collected;
     const unsigned char* content = p;
     std::int64_t length = header.length;
     if (utype == SequenceType || utype == SetType || utype == Other) {
@@ -2631,19 +2621,17 @@ int PrimitiveDecode(void** value, const unsigned char*& in, std::int64_t availab
         length = static_cast<std::int64_t>(buffer.size());
         content = buffer.data();
         if (UsesCollectedBuffer(utype)) {
-            collected = static_cast<unsigned char*>(malloc_nid_postfix(buffer.size() + 1));
+            collected.reset(static_cast<unsigned char*>(malloc_nid_postfix(buffer.size() + 1)));
             if (!collected) return Error(MallocFailure);
-            if (!buffer.empty()) std::memcpy(collected, buffer.data(), buffer.size());
-            collected[buffer.size()] = 0;
-            content = collected;
+            if (!buffer.empty()) std::memcpy(collected.get(), buffer.data(), buffer.size());
+            collected.get()[buffer.size()] = 0;
+            content = collected.get();
         }
     } else {
         p += header.length;
     }
     if (length > INT_MAX) throw std::length_error("OCSP_response_get1_basic: content longer than INT_MAX bytes");
-    const bool decoded = ContentToValue(value, content, length, utype, collected, item);
-    free_nid_postfix(collected);
-    if (!decoded) return 0;
+    if (!ContentToValue(value, content, length, utype, collected, item)) return 0;
     in = p;
     return 1;
 }
@@ -2935,7 +2923,7 @@ bool AppendCanonicalValue(std::vector<unsigned char>& out, Asn1String& value) {
         unsigned char* text = nullptr;
         const int length = ASN1_STRING_to_UTF8_nid_postfix(&text, &value);
         if (length < 0) return false;
-        const std::unique_ptr<unsigned char, GuestFree> owned(text);
+        const GuestOwned<unsigned char> owned(text);
         AppendElement(out, Utf8StringType, false, CanonicalText(text, static_cast<std::size_t>(length)));
         return true;
     }
@@ -3009,7 +2997,9 @@ int NameDecode(void** value, const unsigned char*& in, std::int64_t length, int 
     if (!NameNew(&created)) return Error(NestedAsn1Error);
     std::unique_ptr<LibreSslX509Name, NameFree> name(static_cast<LibreSslX509Name*>(created));
     if (!CacheEncoding(*name, in, static_cast<std::size_t>(p - in))) return Error(NestedAsn1Error);
-    if (!MoveEntries(*name, *static_cast<LibreSslStack*>(*internal.Slot())) || !Canonicalize(*name)) return Error(NestedAsn1Error);
+    if (!MoveEntries(*name, *static_cast<LibreSslStack*>(*internal.Slot()))) return Error(NestedAsn1Error);
+    internal.Reset();
+    if (!Canonicalize(*name)) return Error(NestedAsn1Error);
     name->modified = 0;
     *value = name.release();
     in = p;
