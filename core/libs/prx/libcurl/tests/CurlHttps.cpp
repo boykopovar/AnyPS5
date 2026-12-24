@@ -366,7 +366,11 @@ void TestPeerVerification(const GuestFiles& files) {
              Case{"localhost", nullptr, 1, 2, CURLE_PEER_FAILED_VERIFICATION},
              Case{"localhost", &files.stranger, 0, 2, CURLE_OK},
              Case{"127.0.0.1", &files.root, 1, 2, CURLE_PEER_FAILED_VERIFICATION},
-             Case{"127.0.0.1", &files.root, 1, 0, CURLE_OK}}) {
+             Case{"127.0.0.1", &files.root, 1, 0, CURLE_OK},
+             Case{"localhost", nullptr, 0, 2, CURLE_OK},
+             Case{"127.0.0.1", &files.root, 0, 2, CURLE_PEER_FAILED_VERIFICATION},
+             Case{"127.0.0.1", nullptr, 0, 2, CURLE_PEER_FAILED_VERIFICATION},
+             Case{"127.0.0.1", nullptr, 0, 0, CURLE_OK}}) {
         Server server;
         {
             Client client(server, host);
@@ -450,6 +454,21 @@ void TestSessionReuse(const GuestFiles& files) {
     }
 }
 
+void TestSessionReuseKeepsHostCheck(const GuestFiles& files) {
+    Server server({.connections = 3});
+    {
+        Client client(server, "127.0.0.1");
+        client.Set(CURLOPT_CAINFO, files.root.c_str());
+        client.Set(CURLOPT_SSL_VERIFYPEER, std::int64_t{0});
+        client.Set(CURLOPT_SSL_VERIFYHOST, std::int64_t{0});
+        RequireResult(client.Perform(), CURLE_OK);
+        client.Set(CURLOPT_SSL_VERIFYHOST, std::int64_t{2});
+        for (int round = 0; round < 2; ++round) RequireResult(client.Perform(), CURLE_PEER_FAILED_VERIFICATION);
+    }
+    server.Finish();
+    Require(server.accepted == 3 && server.requests.size() == 1);
+}
+
 void TestShutdown(const GuestFiles& files) {
     for (const bool notify : {true, false}) {
         Server server({.closeNotify = notify, .reply = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nsecure", .closeAfterReply = true});
@@ -480,6 +499,7 @@ int main() {
         TestPinnedPublicKey(files);
         TestProtocolVersions(files);
         TestSessionReuse(files);
+        TestSessionReuseKeepsHostCheck(files);
         TestShutdown(files);
     }
     curl_global_cleanup_nid_postfix();
