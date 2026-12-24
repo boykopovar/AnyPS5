@@ -3,12 +3,14 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -60,6 +62,11 @@ void Run(std::uint32_t serial) {
     AgcDriver::Submit(&packet, 0);
     AgcDriverWaitIdle_nid_postfix();
     Require(Done == serial, "the graphics queue submission never finished");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (AgcDriver::DriverDetail::DrawPipeline::Queue0().Outstanding() != 0) {
+        Require(std::chrono::steady_clock::now() < deadline, "the draw pipeline kept an item after the queue went idle");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Counted.data()), sizeof(Counted));
 }
 
