@@ -1,0 +1,13 @@
+# libSceNKWebKit
+
+## change [WebCore::ResourceRequestBase]
+
+- [WebCore::ResourceRequestBase](../../../core/libs/prx/libSceNKWebKit/src/ResourceRequest.cpp) (libSceNKWebKit) - the layout in `ResourceRequestAbi.hpp` comes from [ResourceRequestBase.h](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/platform/network/ResourceRequestBase.h) and is not checked against the PS5 module. Every member accessor except `hasHTTPHeaderField` and `setCachePartition` throws when `m_resourceRequestUpdated` is false, unless it returns on a no-op path (`removeCredentials`, `setExistingHTTPReferrerToOriginString`, `setHTTPReferrer` when it drops an over-long origin), because the PS5 `doUpdateResourceRequest` is unknown, and `httpBody`, `hasUpload` and `equal` also when `m_resourceRequestBodyUpdated` is false. `redirectedRequest` still throws `NotImplemented_nid_no_patch`. Closes when: compared with a console module.
+
+## change [WebCore::ResourceRequestBase credentials]
+
+- [WebCore::ResourceRequestBase credentials and referrer](../../../core/libs/prx/libSceNKWebKit/src/ResourceRequest.cpp) (libSceNKWebKit) - `removeCredentials`, `setHTTPReferrer` over 4096 code units and `setExistingHTTPReferrerToOriginString` follow the pinned 11.x [ResourceRequestBase.cpp](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/platform/network/ResourceRequestBase.cpp) and [SecurityPolicy.cpp](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/page/SecurityPolicy.cpp) through this library's URL parser and `SecurityOrigin`; not compared with a console module. A `blob:` referrer still throws, as `SecurityOrigin::create` does. Closes when: compared with a console module.
+
+## change [CORS request preparation]
+
+- [CORS request preparation](../../../core/libs/prx/libSceNKWebKit/src/CrossOriginRequest.cpp) (libSceNKWebKit) - not compared with a console module. `cleanHTTPRequestHeadersForAccessControl` and `updateRequestForAccessControl` follow the pinned [CrossOriginAccessControl.cpp](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/loader/CrossOriginAccessControl.cpp#L77-L83) ([clean, L217-L238](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/loader/CrossOriginAccessControl.cpp#L217-L238)) on the `ResourceRequestBase` layout of `ResourceRequestAbi.hpp`; the option set and the credentials policy are read as one byte each. Like the other request accessors they throw when `m_resourceRequestUpdated` is false. Closes when: compared with a console module.
