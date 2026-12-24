@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -176,9 +177,13 @@ bool Replay(const std::filesystem::path& path) {
                 std::printf("    resource %u: V# %08x %08x %08x %08x, attribute %d, VGPR %d count %d, fetch index %u\n", i, words[0], words[1], words[2], words[3], destination.attrId, destination.registerStart, destination.registersNum, destination.fetchIndex);
             }
         }
+        const auto stem = path.stem().string();
+        char plain[32];
+        std::snprintf(plain, sizeof(plain), "shader_%llx", static_cast<unsigned long long>(request.request.shader.codeAddress));
+        const auto variant = stem.starts_with(plain) && stem.size() > std::strlen(plain) ? stem.substr(std::strlen(plain)) : std::string();
         for (const auto& region : context.memory) {
-            char name[96];
-            std::snprintf(name, sizeof(name), "mem_%llx_%llx.bin", static_cast<unsigned long long>(request.request.shader.codeAddress), static_cast<unsigned long long>(region.guestAddress));
+            char name[192];
+            std::snprintf(name, sizeof(name), "mem_%llx%s_%llx.bin", static_cast<unsigned long long>(request.request.shader.codeAddress), variant.c_str(), static_cast<unsigned long long>(region.guestAddress));
             if (std::FILE* file = std::fopen(name, "wb")) {
                 std::fwrite(region.bytes.data(), 1, region.bytes.size(), file);
                 std::fclose(file);
@@ -309,7 +314,7 @@ int main(int argc, char** argv) {
         arguments.push_back(std::move(argument));
     }
     if (arguments.size() < 2) {
-        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--spanned-shuffle-memory] [--two-lane-span-read-inline] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare\n");
+        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--spanned-shuffle-memory] [--two-lane-span-read-inline] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare; with APS5_DUMP_GRAPHICS_SHADERS a mesh request paired with its pixel shader's Layer input is written as shader_<address>_layer<location>.req (request version 84 or 85), and each file is replayed on its own, without checking that the stages match\n");
         return 2;
     }
     int failures = 0;
