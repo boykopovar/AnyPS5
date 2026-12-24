@@ -57,6 +57,7 @@ public:
         append(key, request.context.vertex);
         append(key, request.context.floatMode);
         append(key, request.context.convertedSamples);
+        append(key, UnsignedPacked32ModesWanted(request.context));
         append(key, request.context.layerRowSamples);
         append(key, request.gcnGuestShaders.value_or(GcnGuestShaders()));
         appendFallbacks(key, request);
@@ -104,6 +105,7 @@ private:
         append(key, request.context.vertex);
         append(key, request.context.floatMode);
         append(key, request.context.convertedSamples);
+        append(key, UnsignedPacked32ModesWanted(request.context));
         append(key, request.context.layerRowSamples);
         append(key, request.gcnGuestShaders.value_or(GcnGuestShaders()));
         appendFallbacks(key, request);

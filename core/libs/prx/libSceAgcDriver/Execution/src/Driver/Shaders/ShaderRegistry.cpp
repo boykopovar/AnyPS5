@@ -908,6 +908,10 @@ void ReportPreparedAtUse(const ShaderSnapshot& snapshot, const ShaderRecompiler:
         APS5_LOG_OUT_DEBUG("Shader 0x%llx samples a converted image; preparing its converted-sample variant at use", static_cast<unsigned long long>(request.shader.codeAddress));
         return;
     }
+    if (request.context.unsignedPacked32Modes) {
+        APS5_LOG_OUT_DEBUG("Shader 0x%llx selects a packed 32-bit unsigned image from a table; preparing its packed-mode variant at use", static_cast<unsigned long long>(request.shader.codeAddress));
+        return;
+    }
     if (request.context.layerRowSamples) {
         APS5_LOG_OUT_DEBUG("Shader 0x%llx samples a 1D array past maxImageArrayLayers; preparing its layer-row variant at use", static_cast<unsigned long long>(request.shader.codeAddress));
         return;
@@ -1475,6 +1479,7 @@ struct SplitTableCallParts {
     std::mutex mutex;
     std::vector<std::shared_ptr<const ShaderRecompiler::SourceHandle>> handles;
     std::vector<std::pair<bool, bool>> samples;
+    std::vector<char> unsignedPacked32Modes;
 };
 
 namespace {
@@ -1603,6 +1608,7 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
     }
     parts->handles.resize(parts->programs.size());
     parts->samples.resize(parts->programs.size());
+    parts->unsignedPacked32Modes.resize(parts->programs.size());
     std::lock_guard lock(mutex);
     if (known.size() >= 256u) known.clear();
     return known.emplace(std::move(key), std::move(parts)).first->second;
@@ -1655,12 +1661,13 @@ ShaderRecompiler::PreparedShaderInvocation SplitTableCallPartInvocation(SplitTab
         std::lock_guard lock(parts.mutex);
         source.context.convertedSamples = parts.samples[part].first;
         source.context.layerRowSamples = parts.samples[part].second;
+        source.context.unsignedPacked32Modes = parts.unsignedPacked32Modes[part] != 0;
         handle = parts.handles[part];
     }
     if (handle == nullptr) {
         handle = PrepareShaderWithDiagnostics(source);
         std::lock_guard lock(parts.mutex);
-        parts.handles[part] = handle;
+        if (parts.samples[part] == std::pair(source.context.convertedSamples, source.context.layerRowSamples) && (parts.unsignedPacked32Modes[part] != 0) == source.context.unsignedPacked32Modes) parts.handles[part] = handle;
     }
     auto invocationRequest = source;
     invocationRequest.shader.code = ShaderRecompiler::GetPreparedCode(*handle);
@@ -1732,6 +1739,12 @@ SplitTableCallPart CompileSplitTableCallPart(ShaderMemory& memory, SplitTableCal
             if (parts.samples[part].first) throw;
             parts.samples[part].first = true;
             parts.handles[part] = nullptr;
+        } catch (const ShaderRecompiler::UnsignedPacked32ModesRequired&) {
+            if (ShaderRecompiler::UnsignedPacked32ModesWanted(invocation.Request().context)) throw;
+            ShaderRecompiler::NoteUnsignedPacked32ModeRetry();
+            std::lock_guard lock(parts.mutex);
+            parts.unsignedPacked32Modes[part] = 1;
+            parts.handles[part] = nullptr;
         } catch (const ShaderRecompiler::LayerRowSamplesRequired&) {
             std::lock_guard lock(parts.mutex);
             if (parts.samples[part].second) throw;
@@ -1757,6 +1770,9 @@ std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemor
         } catch (const ShaderRecompiler::ConvertedSampleRequired&) {
             retry[part] = 1;
             return;
+        } catch (const ShaderRecompiler::UnsignedPacked32ModesRequired&) {
+            retry[part] = 1;
+            return;
         } catch (const ShaderRecompiler::LayerRowSamplesRequired&) {
             retry[part] = 1;
             return;
@@ -1767,6 +1783,8 @@ std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemor
         try {
             compiled[part].result = invocations[part]->Materialize(*compiled[part].capture);
         } catch (const ShaderRecompiler::ConvertedSampleRequired&) {
+            sampled[part] = 1;
+        } catch (const ShaderRecompiler::UnsignedPacked32ModesRequired&) {
             sampled[part] = 1;
         } catch (const ShaderRecompiler::LayerRowSamplesRequired&) {
             sampled[part] = 1;
@@ -1814,7 +1832,7 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareAtUse(const ShaderS
         source.layout.pushConstantSizeBytes
     };
     const auto keyWords = std::span<const std::uint32_t>(reinterpret_cast<const std::uint32_t*>(key.data()), key.size() * 2u);
-    const auto flags = (source.context.convertedSamples ? 1u : 0u) | (source.context.layerRowSamples ? 2u : 0u);
+    const auto flags = (source.context.convertedSamples ? 1u : 0u) | (source.context.layerRowSamples ? 2u : 0u) | (ShaderRecompiler::UnsignedPacked32ModesWanted(source.context) ? 4u : 0u);
     const auto layoutHash = ShaderRecompiler::HashSpirvWords(layoutWords, flags);
     const std::tuple id{&snapshot, codeOffset, ShaderRecompiler::HashSpirvWords(source.shader.code, ShaderRecompiler::HashSpirvWords(keyWords, layoutHash))};
     auto& pending = pendingPreparations();
@@ -1945,6 +1963,7 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
     }
     AwaitRegisteredPreparation(*snapshot.prepared, lock);
     if (std::ranges::find(snapshot.prepared->convertedSamples, codeOffset) != snapshot.prepared->convertedSamples.end()) source.context.convertedSamples = true;
+    if (std::ranges::find(snapshot.prepared->unsignedPacked32Modes, codeOffset) != snapshot.prepared->unsignedPacked32Modes.end()) source.context.unsignedPacked32Modes = true;
     if (std::ranges::find(snapshot.prepared->layerRowSamples, codeOffset) != snapshot.prepared->layerRowSamples.end()) source.context.layerRowSamples = true;
     auto invocationRequest = source;
     struct PreparedKeyStorage {};
@@ -1998,6 +2017,10 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> CaptureInvocation(Shade
         } catch (const ShaderRecompiler::ConvertedSampleRequired&) {
             if (invocation.Request().context.convertedSamples) { abandon(); throw; }
             record(snapshot.prepared->convertedSamples);
+        } catch (const ShaderRecompiler::UnsignedPacked32ModesRequired&) {
+            if (ShaderRecompiler::UnsignedPacked32ModesWanted(invocation.Request().context)) throw;
+            ShaderRecompiler::NoteUnsignedPacked32ModeRetry();
+            record(snapshot.prepared->unsignedPacked32Modes);
         } catch (const ShaderRecompiler::LayerRowSamplesRequired&) {
             if (invocation.Request().context.layerRowSamples) { abandon(); throw; }
             record(snapshot.prepared->layerRowSamples);

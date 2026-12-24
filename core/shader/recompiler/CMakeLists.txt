@@ -321,11 +321,13 @@ function(add_shader_recompiler target runtimeTarget)
             RayTracingStrict
             RayTracingMiss
             ReadWholeFile
+            NoteUnsignedPacked32ModeRetry
             RelocateVertexLayerOutput
             RetargetTableCallPointer
             SamplerMaxLod
             SamplerMinLod
             SetDiagnosticSink
+            UnsignedPacked32ModesWanted
             Recompile
             RecompileCacheKey::ContextHash
             RecompileCacheKey::SealFeatureDigest
