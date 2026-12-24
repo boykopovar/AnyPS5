@@ -208,7 +208,7 @@ std::uint32_t NarrowWaveExchangeBytes(const RecompileRequest& request, const Sha
 }
 
 bool BindlessLowering(const RecompileRequest& request) {
-    if (!request.target.bindlessImages || (request.graphics && request.graphics->mesh)) return false;
+    if (!request.target.bindlessImages) return false;
     if (request.shader.stage != ShaderStage::Fragment) return true;
     const auto supports = [&](spv::Capability capability) {
         return std::ranges::find(request.target.supportedCapabilities, static_cast<std::uint32_t>(capability)) != request.target.supportedCapabilities.end();
