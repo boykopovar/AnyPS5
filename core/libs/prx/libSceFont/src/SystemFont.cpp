@@ -5,7 +5,7 @@
 #include <string_view>
 #include <system_error>
 #ifdef _WIN32
-#include <windows.h>
+#include "prx/libc/include/HostExecutable.hpp"
 #elif defined(__APPLE__)
 #include <mach-o/dyld.h>
 #endif
@@ -37,7 +37,7 @@ constexpr std::array<std::uint32_t, 120> SYSTEM_FONT_SET_TYPES = {
     0x1A0825C3u, 0x1A0825C7u, 0x1A083553u, 0x1A083557u, 0x1A0835D3u, 0x1A0835D7u,
 };
 
-enum class Family { Latin, LatinItalic, Typewriter, Vietnamese, Thai, Japanese, ChineseGb };
+enum class Family { Latin, LatinItalic, Typewriter, Vietnamese, Thai, Japanese, ChineseGb, Hangul, Arabic };
 
 struct FamilyFiles {
     std::array<std::string_view, 4> system;
@@ -45,7 +45,7 @@ struct FamilyFiles {
     std::uint32_t substituteSubFont;
 };
 
-constexpr std::array<FamilyFiles, 7> FAMILY_FILES = {{
+constexpr std::array<FamilyFiles, 9> FAMILY_FILES = {{
     {{"SST-Light.otf", "SST-Roman.otf", "SST-Medium.otf", "SST-Bold.otf"},
      {"NotoSans-Light.ttf", "NotoSans-Regular.ttf", "NotoSans-Medium.ttf", "NotoSans-Bold.ttf"}, 0},
     {{"SST-LightItalic.otf", "SST-Italic.otf", "SST-MediumItalic.otf", "SST-BoldItalic.otf"},
@@ -60,6 +60,10 @@ constexpr std::array<FamilyFiles, 7> FAMILY_FILES = {{
      {"NotoSansCJK-Light.ttc", "NotoSansCJK-Regular.ttc", "NotoSansCJK-Medium.ttc", "NotoSansCJK-Bold.ttc"}, 0},
     {{"DFHEI5-SONY.ttf", "DFHEI5-SONY.ttf", "DFHEI5-SONY.ttf", "DFHEI5-SONY.ttf"},
      {"NotoSansCJK-Light.ttc", "NotoSansCJK-Regular.ttc", "NotoSansCJK-Medium.ttc", "NotoSansCJK-Bold.ttc"}, 2},
+    {{"SCEPS4Yoongd-Light.otf", "SCEPS4Yoongd-Medium.otf", "SCEPS4Yoongd-Medium.otf", "SCEPS4Yoongd-Bold.otf"},
+     {"NotoSansCJK-Light.ttc", "NotoSansCJK-Regular.ttc", "NotoSansCJK-Medium.ttc", "NotoSansCJK-Bold.ttc"}, 1},
+    {{"SSTArabic-Light.otf", "SSTArabic-Roman.otf", "SSTArabic-Medium.otf", "SSTArabic-Bold.otf"},
+     {"NotoSansArabic-Light.ttf", "NotoSansArabic-Regular.ttf", "NotoSansArabic-Medium.ttf", "NotoSansArabic-Bold.ttf"}, 0},
 }};
 
 Family FamilyOf(std::uint32_t fontSetType) {
@@ -87,12 +91,107 @@ std::size_t WeightOf(std::uint32_t fontSetType) {
     }
 }
 
+std::vector<Family> FallbackFamilies(std::uint32_t fontSetType) {
+    const std::uint32_t scripts = (fontSetType >> 8) & 0xFFu;
+    const Family primary = FamilyOf(fontSetType);
+    std::vector<Family> families;
+    const auto add = [&](bool wanted, Family family) {
+        if (wanted && family != primary && std::find(families.begin(), families.end(), family) == families.end()) families.push_back(family);
+    };
+    add((fontSetType & 0x10u) != 0, Family::Vietnamese);
+    add((scripts & 0x10u) != 0, Family::Thai);
+    add((scripts & 0x88u) == 0x88u, Family::ChineseGb);
+    add((scripts & 0x04u) != 0, Family::Japanese);
+    add((scripts & 0x80u) != 0, Family::ChineseGb);
+    add((scripts & 0x20u) != 0, Family::Hangul);
+    add((fontSetType & 0x80u) != 0, Family::Arabic);
+    return families;
+}
+
+std::vector<Font::SystemFontFile> FamilyCandidates(Family family, std::size_t weight) {
+    const FamilyFiles& files = FAMILY_FILES[static_cast<std::size_t>(family)];
+    return {{std::filesystem::path(files.system[weight]), 0}, {std::filesystem::path(files.substitute[weight]), files.substituteSubFont}};
+}
+
+std::optional<Font::SystemFontFile> FirstExisting(const std::filesystem::path& directory, const std::vector<Font::SystemFontFile>& candidates) {
+    for (const Font::SystemFontFile& candidate : candidates) {
+        std::error_code error;
+        const std::filesystem::path path = directory / candidate.path;
+        if (std::filesystem::is_regular_file(path, error)) return Font::SystemFontFile{path, candidate.subFontIndex};
+    }
+    return std::nullopt;
+}
+
+std::optional<Font::SystemFontFile> FindFamilyFile(const std::filesystem::path& directory, Family family, std::size_t weight) {
+    if (auto file = FirstExisting(directory, FamilyCandidates(family, weight))) return file;
+#ifdef _WIN32
+    if (const wchar_t* configured = _wgetenv(L"ANYPS5_SYSTEM_FONTS"); configured && *configured) return std::nullopt;
+    constexpr std::array<std::array<std::wstring_view, 4>, FAMILY_FILES.size()> HostFonts{{
+        {L"arial.ttf", L"arial.ttf", L"arial.ttf", L"arialbd.ttf"},
+        {L"ariali.ttf", L"ariali.ttf", L"ariali.ttf", L"arialbi.ttf"},
+        {L"cour.ttf", L"cour.ttf", L"cour.ttf", L"courbd.ttf"},
+        {L"arial.ttf", L"arial.ttf", L"arial.ttf", L"arialbd.ttf"},
+        {L"LeelUIsl.ttf", L"LeelawUI.ttf", L"LeelawUI.ttf", L"LeelaUIb.ttf"},
+        {L"YuGothL.ttc", L"YuGothR.ttc", L"YuGothM.ttc", L"YuGothB.ttc"},
+        {L"msyhl.ttc", L"msyh.ttc", L"msyh.ttc", L"msyhbd.ttc"},
+        {L"malgunsl.ttf", L"malgun.ttf", L"malgun.ttf", L"malgunbd.ttf"},
+        {L"tahoma.ttf", L"tahoma.ttf", L"tahoma.ttf", L"tahomabd.ttf"},
+    }};
+    std::array<wchar_t, MAX_PATH> systemDirectory{};
+    const auto length = GetSystemWindowsDirectoryW(systemDirectory.data(), static_cast<UINT>(systemDirectory.size()));
+    if (length == 0 || length >= systemDirectory.size()) return std::nullopt;
+    const auto& familyFiles = HostFonts[static_cast<std::size_t>(family)];
+    const auto fontDirectory = std::filesystem::path(systemDirectory.data()) / L"Fonts";
+    return FirstExisting(fontDirectory, {{std::filesystem::path(familyFiles[weight]), 0}, {std::filesystem::path(familyFiles[1]), 0}});
+#elif defined(__linux__)
+    if (const char* configured = std::getenv("ANYPS5_SYSTEM_FONTS"); configured && *configured) return std::nullopt;
+    constexpr std::array<std::string_view, 4> directories{
+        "/usr/share/fonts/truetype/noto", "/usr/share/fonts/opentype/noto",
+        "/usr/share/fonts/noto", "/usr/share/fonts/noto-cjk",
+    };
+    const auto& files = FAMILY_FILES[static_cast<std::size_t>(family)];
+    for (const auto candidateWeight : {weight, std::size_t{1}}) {
+        const std::vector<Font::SystemFontFile> candidates{
+            {std::filesystem::path(files.substitute[candidateWeight]), files.substituteSubFont},
+        };
+        for (const auto path : directories) {
+            if (auto file = FirstExisting(std::filesystem::path(path), candidates)) return file;
+        }
+    }
+    return std::nullopt;
+#elif defined(__APPLE__)
+    if (const char* configured = std::getenv("ANYPS5_SYSTEM_FONTS"); configured && *configured) return std::nullopt;
+    struct HostFace {
+        std::string_view file;
+        std::uint32_t subFont;
+    };
+    constexpr std::array<std::array<HostFace, 4>, FAMILY_FILES.size()> HostFonts{{
+        {{{"Arial.ttf", 0}, {"Arial.ttf", 0}, {"Arial.ttf", 0}, {"Arial Bold.ttf", 0}}},
+        {{{"Arial Italic.ttf", 0}, {"Arial Italic.ttf", 0}, {"Arial Italic.ttf", 0}, {"Arial Bold Italic.ttf", 0}}},
+        {{{"Courier New.ttf", 0}, {"Courier New.ttf", 0}, {"Courier New.ttf", 0}, {"Courier New Bold.ttf", 0}}},
+        {{{"Arial.ttf", 0}, {"Arial.ttf", 0}, {"Arial.ttf", 0}, {"Arial Bold.ttf", 0}}},
+        {{{"Tahoma.ttf", 0}, {"Tahoma.ttf", 0}, {"Tahoma.ttf", 0}, {"Tahoma Bold.ttf", 0}}},
+        {{{"ヒラギノ角ゴシック W3.ttc", 0}, {"ヒラギノ角ゴシック W3.ttc", 0}, {"ヒラギノ角ゴシック W4.ttc", 0}, {"ヒラギノ角ゴシック W6.ttc", 0}}},
+        {{{"Hiragino Sans GB.ttc", 0}, {"Hiragino Sans GB.ttc", 0}, {"Hiragino Sans GB.ttc", 0}, {"Hiragino Sans GB.ttc", 2}}},
+        {{{"AppleSDGothicNeo.ttc", 8}, {"AppleSDGothicNeo.ttc", 0}, {"AppleSDGothicNeo.ttc", 2}, {"AppleSDGothicNeo.ttc", 6}}},
+        {{{"Tahoma.ttf", 0}, {"Tahoma.ttf", 0}, {"Tahoma.ttf", 0}, {"Tahoma Bold.ttf", 0}}},
+    }};
+    constexpr std::array<std::string_view, 3> directories{"/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts"};
+    const auto& faces = HostFonts[static_cast<std::size_t>(family)];
+    for (const auto& face : {faces[weight], faces[1]}) {
+        for (const auto path : directories) {
+            if (auto file = FirstExisting(std::filesystem::path(path), {{std::filesystem::path(face.file), face.subFont}})) return file;
+        }
+    }
+    return std::nullopt;
+#else
+    return std::nullopt;
+#endif
+}
+
 std::filesystem::path ExecutableDirectory() {
 #ifdef _WIN32
-    wchar_t module[MAX_PATH];
-    const auto length = GetModuleFileNameW(nullptr, module, MAX_PATH);
-    if (length == 0 || length == MAX_PATH) throw std::runtime_error("libSceFont: cannot locate the executable");
-    return std::filesystem::path(module).parent_path();
+    return HostExecutable::Own("libSceFont").parent_path();
 #elif defined(__APPLE__)
     std::uint32_t size = 0;
     _NSGetExecutablePath(nullptr, &size);
@@ -113,16 +212,13 @@ bool Font::IsSystemFontSet(std::uint32_t fontSetType) {
     return std::find(SYSTEM_FONT_SET_TYPES.begin(), SYSTEM_FONT_SET_TYPES.end(), fontSetType) != SYSTEM_FONT_SET_TYPES.end();
 }
 
-std::vector<Font::SystemFontFile> Font::SystemFontCandidates(std::uint32_t fontSetType) {
-    if (!IsSystemFontSet(fontSetType)) return {};
-    const FamilyFiles& files = FAMILY_FILES[static_cast<std::size_t>(FamilyOf(fontSetType))];
-    const std::size_t weight = WeightOf(fontSetType);
-    return {{std::filesystem::path(files.system[weight]), 0}, {std::filesystem::path(files.substitute[weight]), files.substituteSubFont}};
-}
-
 std::filesystem::path Font::SystemFontDirectory() {
+#ifdef _WIN32
+    const wchar_t* configured = _wgetenv(L"ANYPS5_SYSTEM_FONTS");
+#else
     const char* configured = std::getenv("ANYPS5_SYSTEM_FONTS");
-    if (!configured || configured[0] == '\0') return ExecutableDirectory() / "anyps5-fonts";
+#endif
+    if (!configured || configured[0] == 0) return ExecutableDirectory() / "anyps5-fonts";
     const std::filesystem::path directory(configured);
     std::error_code error;
     if (!std::filesystem::is_directory(directory, error)) throw std::runtime_error("libSceFont: ANYPS5_SYSTEM_FONTS is not a directory: " + directory.string());
@@ -130,13 +226,23 @@ std::filesystem::path Font::SystemFontDirectory() {
 }
 
 std::optional<Font::SystemFontFile> Font::FindSystemFontFile(std::uint32_t fontSetType) {
-    const std::vector<SystemFontFile> candidates = SystemFontCandidates(fontSetType);
-    if (candidates.empty()) return std::nullopt;
+    if (!IsSystemFontSet(fontSetType)) return std::nullopt;
+    return FindFamilyFile(SystemFontDirectory(), FamilyOf(fontSetType), WeightOf(fontSetType));
+}
+
+std::vector<Font::SystemFontFile> Font::FindSystemFontFallbackFiles(std::uint32_t fontSetType) {
+    if (!IsSystemFontSet(fontSetType)) return {};
     const std::filesystem::path directory = SystemFontDirectory();
-    for (const SystemFontFile& candidate : candidates) {
-        std::error_code error;
-        const std::filesystem::path path = directory / candidate.path;
-        if (std::filesystem::is_regular_file(path, error)) return SystemFontFile{path, candidate.subFontIndex};
+    const std::size_t weight = WeightOf(fontSetType);
+    std::vector<SystemFontFile> files;
+    const auto primary = FindFamilyFile(directory, FamilyOf(fontSetType), weight);
+    const auto opened = [&](const SystemFontFile& file) {
+        const auto same = [&](const SystemFontFile& other) { return other.path == file.path && other.subFontIndex == file.subFontIndex; };
+        return (primary && same(*primary)) || std::any_of(files.begin(), files.end(), same);
+    };
+    for (const Family family : FallbackFamilies(fontSetType)) {
+        auto file = FindFamilyFile(directory, family, weight);
+        if (file && !opened(*file)) files.push_back(std::move(*file));
     }
-    return std::nullopt;
+    return files;
 }

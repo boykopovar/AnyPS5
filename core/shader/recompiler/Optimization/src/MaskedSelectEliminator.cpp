@@ -66,6 +66,18 @@ bool isLaneLocal(IrOpcode opcode) {
         case IrOpcode::PackFloat2x16Rtz:
         case IrOpcode::FPAdd16x2:
         case IrOpcode::FPMul16x2:
+        case IrOpcode::FPFma16x2:
+        case IrOpcode::SplatLowU16x2:
+        case IrOpcode::IAdd16x2:
+        case IrOpcode::ISub16x2:
+        case IrOpcode::IMul16x2:
+        case IrOpcode::ShiftLeftLogical16x2:
+        case IrOpcode::ShiftRightLogical16x2:
+        case IrOpcode::ShiftRightArithmetic16x2:
+        case IrOpcode::SMin16x2:
+        case IrOpcode::SMax16x2:
+        case IrOpcode::UMin16x2:
+        case IrOpcode::UMax16x2:
         case IrOpcode::BitFieldInsert:
         case IrOpcode::BitFieldUExtract:
         case IrOpcode::BitFieldSExtract:
@@ -139,6 +151,7 @@ bool isLaneLocal(IrOpcode opcode) {
         case IrOpcode::FPAbs32:
         case IrOpcode::FPNeg32:
         case IrOpcode::FPSaturate32:
+        case IrOpcode::NanPropagateF32:
         case IrOpcode::FPAdd32:
         case IrOpcode::FPSub32:
         case IrOpcode::FPFma32:
@@ -164,7 +177,12 @@ bool isLaneLocal(IrOpcode opcode) {
         case IrOpcode::FPFract32:
         case IrOpcode::FPAdd64:
         case IrOpcode::FPMul64:
+        case IrOpcode::FPAddRound64:
+        case IrOpcode::FPMulRound64:
         case IrOpcode::FPFma64:
+        case IrOpcode::FPFmaRound64:
+        case IrOpcode::FPFmaScaleRound64:
+        case IrOpcode::FPFmaScale32:
         case IrOpcode::FPMin64:
         case IrOpcode::FPMax64:
         case IrOpcode::FPSaturate64:
@@ -409,19 +427,18 @@ public:
         if (left == right || right == None) return left;
         if (left == None) return right;
         if (left == All || right == All) return All;
-        std::vector<std::uint32_t> merged;
-        merged.reserve(sets[left].size() + sets[right].size());
-        std::set_union(sets[left].begin(), sets[left].end(), sets[right].begin(), sets[right].end(), std::back_inserter(merged));
-        return keep(left, right, std::move(merged));
+        scratch.clear();
+        std::set_union(sets[left].begin(), sets[left].end(), sets[right].begin(), sets[right].end(), std::back_inserter(scratch));
+        return keep(left, right);
     }
 
     MaskSet Intersection(MaskSet left, MaskSet right) {
         if (left == right || right == All) return left;
         if (left == All) return right;
         if (left == None || right == None) return None;
-        std::vector<std::uint32_t> common;
-        std::set_intersection(sets[left].begin(), sets[left].end(), sets[right].begin(), sets[right].end(), std::back_inserter(common));
-        return keep(left, right, std::move(common));
+        scratch.clear();
+        std::set_intersection(sets[left].begin(), sets[left].end(), sets[right].begin(), sets[right].end(), std::back_inserter(scratch));
+        return keep(left, right);
     }
 
     [[nodiscard]] bool Contains(MaskSet set, std::uint32_t mask) const {
@@ -433,17 +450,18 @@ public:
     }
 
 private:
-    MaskSet keep(MaskSet left, MaskSet right, std::vector<std::uint32_t>&& result) {
+    MaskSet keep(MaskSet left, MaskSet right) {
         steps += sets[left].size() + sets[right].size();
-        if (result.empty()) return None;
-        if (result.size() == sets[left].size()) return left;
-        if (result.size() == sets[right].size()) return right;
-        sets.push_back(std::move(result));
+        if (scratch.empty()) return None;
+        if (scratch.size() == sets[left].size()) return left;
+        if (scratch.size() == sets[right].size()) return right;
+        sets.push_back(scratch);
         return static_cast<MaskSet>(sets.size() - 1u);
     }
 
     std::uint64_t& steps;
     std::vector<std::vector<std::uint32_t>> sets;
+    std::vector<std::uint32_t> scratch;
 };
 
 class Components {
@@ -1014,7 +1032,7 @@ public:
         return implied.Follows(value) || (value.Id() < readers.size() && readers[value.Id()] != Reader::Unknown);
     }
 
-    std::uint32_t Remove() {
+    std::uint32_t Remove(std::uint32_t& immediateSelects) {
         std::vector<IrValue*> order;
         for (auto blockIt = program.BlockOrder().rbegin(); blockIt != program.BlockOrder().rend(); ++blockIt) {
             const bool single = regionOf(regions, *blockIt) == Region::Once;
@@ -1039,6 +1057,7 @@ public:
         if (removed != 0u) {
             for (IrBlock* block : program.BlockOrder()) std::erase_if(block->Instructions(), [](const IrValue* inst) { return inst->Parent() == nullptr; });
         }
+        immediateSelects += immediate;
         return removed;
     }
 
@@ -1152,6 +1171,7 @@ private:
         const IrValue* mask = node < writes.size() ? writes[node] : nullptr;
         if (mask == nullptr || !select->HasUses() || select->Argument(0)->Resolve() != mask || !sets.Contains(unread[node], mask->Id())) return;
         halted = implied.Follows(*select) || std::any_of(owned.begin(), owned.end(), [&](const auto& reads) { return reads && reads->Follows(*select); });
+        if (select->Argument(1)->Resolve()->HasImmediate()) ++immediate;
         select->ReplaceAllUsesWith(select->Argument(1));
         select->Invalidate();
         select->SetParent(nullptr);
@@ -1179,25 +1199,99 @@ private:
     std::vector<std::uint32_t> queue;
     std::uint32_t group = 0;
     std::uint32_t removed = 0;
+    std::uint32_t immediate = 0;
     bool found = false;
     bool halted = false;
     bool solving = false;
 };
 
-std::uint32_t removeFullWaveSelects(IrProgram& program) {
+std::uint32_t removeFullWaveSelects(IrProgram& program, const std::vector<Region>& regions, std::vector<IrValue*>& selects, std::uint32_t& immediate) {
     std::uint32_t removed = 0;
+    selects.clear();
     for (auto blockIt = program.BlockOrder().rbegin(); blockIt != program.BlockOrder().rend(); ++blockIt) {
+        const bool single = regionOf(regions, *blockIt) == Region::Once;
         auto& instructions = (*blockIt)->Instructions();
         auto it = instructions.end();
         while (it != instructions.begin()) {
             --it;
             IrValue* inst = *it;
-            if (!isSelect(inst->Opcode()) || inst->ArgumentCount() != 3u || !inst->HasUses() || !alwaysTrue(inst->Argument(0), program.WaveSize())) continue;
+            if (!isSelect(inst->Opcode()) || inst->ArgumentCount() != 3u) continue;
+            if (!inst->HasUses() || !alwaysTrue(inst->Argument(0), program.WaveSize())) {
+                if (single) selects.push_back(inst);
+                continue;
+            }
+            if (inst->Argument(1)->Resolve()->HasImmediate()) ++immediate;
             inst->ReplaceAllUsesWith(inst->Argument(1));
             inst->Invalidate();
             inst->SetParent(nullptr);
             it = instructions.erase(it);
             ++removed;
+        }
+    }
+    return removed;
+}
+
+bool hasUnreadCandidate(const std::vector<IrValue*>& selects, const std::vector<Region>& regions, MaskFamily family, std::uint32_t waveSize) {
+    return std::any_of(selects.begin(), selects.end(), [&](const IrValue* select) { return select->Parent() != nullptr && select->HasUses() && familyOf(regions, select->Argument(0)->Resolve(), waveSize) == family; });
+}
+
+std::uint32_t removeIntraBlockLoopSelects(IrProgram& program, const std::vector<Region>& regions, std::uint32_t& immediate) {
+    std::uint32_t removed = 0;
+    std::unordered_map<const IrValue*, const IrValue*> guardedBy;
+    for (IrBlock* block : program.BlockOrder()) {
+        if (regionOf(regions, block) == Region::Once) continue;
+        guardedBy.clear();
+        auto& instructions = block->Instructions();
+        auto it = instructions.end();
+        while (it != instructions.begin()) {
+            --it;
+            IrValue* inst = *it;
+            if (!inst->HasUses() || inst->Opcode() == IrOpcode::Phi) continue;
+            const bool select = isSelect(inst->Opcode()) && inst->ArgumentCount() == 3u;
+            if (!select && !isLaneLocal(inst->Opcode())) continue;
+            const IrValue* target = select ? inst->Argument(0)->Resolve() : nullptr;
+            const IrValue* common = nullptr;
+            bool ok = true;
+            for (const IrUse& use : inst->OperandUses()) {
+                IrValue* user = use.user;
+                if (user == nullptr || user->Parent() != block || user->Opcode() == IrOpcode::Phi) {
+                    ok = false;
+                    break;
+                }
+                const IrValue* direct = nullptr;
+                if (isSelect(user->Opcode()) && user->ArgumentCount() == 3u && use.operand == 1u) {
+                    direct = user->Argument(0)->Resolve();
+                } else if (user->Opcode() == IrOpcode::LogicalAnd && use.operand < 2u) {
+                    direct = user->Argument(1u - use.operand)->Resolve();
+                } else if (readsOnlyWhereActive(user->Opcode()) && use.operand + 1u < user->ArgumentCount()) {
+                    direct = user->Argument(user->ArgumentCount() - 1u)->Resolve();
+                }
+                const auto propagatedIt = guardedBy.find(user);
+                const IrValue* propagated = propagatedIt != guardedBy.end() ? propagatedIt->second : nullptr;
+                const IrValue* chosen = nullptr;
+                if (target != nullptr) {
+                    if (direct == target || propagated == target) chosen = target;
+                } else if (common != nullptr) {
+                    if (direct == common || propagated == common) chosen = common;
+                } else {
+                    chosen = direct != nullptr ? direct : propagated;
+                }
+                if (chosen == nullptr) {
+                    ok = false;
+                    break;
+                }
+                common = chosen;
+            }
+            if (!ok || common == nullptr) continue;
+            guardedBy.emplace(inst, common);
+            if (select && target == common) {
+                if (inst->Argument(1)->Resolve()->HasImmediate()) ++immediate;
+                inst->ReplaceAllUsesWith(inst->Argument(1));
+                inst->Invalidate();
+                inst->SetParent(nullptr);
+                it = instructions.erase(it);
+                ++removed;
+            }
         }
     }
     return removed;
@@ -1209,15 +1303,14 @@ MaskedSelectEliminationStats MaskedSelectEliminator::Eliminate(IrProgram& progra
     MaskedSelectEliminationStats stats;
     const auto regions = blockRegions(program);
     const BlockSet uniform = uniformEntryBlocks(program);
-    std::uint32_t removed = 1;
-    while (removed != 0u) {
-        removed = removeFullWaveSelects(program);
-        for (const MaskFamily family : {MaskFamily{true, false}, MaskFamily{true, true}, MaskFamily{false, false}, MaskFamily{false, true}}) {
-            removed += UnreadLanes(program, regions, uniform, family, stats.steps).Remove();
-        }
-        stats.removedSelects += removed;
-        if (removed != 0u) DeadCodeEliminator{}.Eliminate(program);
+    std::vector<IrValue*> selects;
+    std::uint32_t removed = removeFullWaveSelects(program, regions, selects, stats.immediateSelects);
+    for (const MaskFamily family : {MaskFamily{true, false}, MaskFamily{true, true}, MaskFamily{false, false}, MaskFamily{false, true}}) {
+        if (hasUnreadCandidate(selects, regions, family, program.WaveSize())) removed += UnreadLanes(program, regions, uniform, family, stats.steps).Remove(stats.immediateSelects);
     }
+    removed += removeIntraBlockLoopSelects(program, regions, stats.immediateSelects);
+    stats.removedSelects = removed;
+    if (removed != 0u) DeadCodeEliminator{}.Eliminate(program);
     return stats;
 }
 

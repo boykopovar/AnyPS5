@@ -1,8 +1,10 @@
 #ifndef CODEGEN_CODEGENTYPES_HPP
 #define CODEGEN_CODEGENTYPES_HPP
 
+#include <codegen/AddressMap.hpp>
 #include <codegen/x86/Amd64OnlySubstitutionTypes.hpp>
-#include <domain/Types.hpp>
+#include <domain/AddressTypes.hpp>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -27,6 +29,7 @@ struct AddressAdjustment {
 struct RewriteResult {
     std::vector<std::uint8_t> Bytes;
     std::vector<AddressAdjustment> Adjustments;
+    AddressMap Mapping;
 };
 
 struct TrampolineSite {
@@ -68,12 +71,15 @@ struct DecodedInstructionInfo {
     bool AddressSize32;
     std::size_t RipRelativeDispOffset;
     bool HasModRm;
+    bool HasMemoryOperand;
     std::uint8_t ModRmByte;
     bool HasBranchTarget;
     std::int64_t BranchDisp;
+    bool TruncatesBranchTarget;
     bool IsTwoByteOpcode;
     std::uint8_t Opcode;
     std::uint8_t ModRmRegField;
+    std::size_t ModRmOffset = 0;
 };
 
 }

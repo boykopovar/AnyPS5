@@ -6,8 +6,10 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -171,14 +173,188 @@ void Check() {
     }
 }
 
+constexpr std::array<std::uint32_t, 5> SubwordWord3{0x31005facu, 0x31006facu, 0x3100bfacu, 0x3100cfacu, 0x31012facu};
+
+constexpr const char* SubwordNames[16] = {
+    "buffer_load_format_x 8_UINT +1",
+    "buffer_load_format_x 8_UINT +2",
+    "buffer_load_format_x 8_UINT +3",
+    "buffer_load_format_x 8_SINT +1",
+    "buffer_load_format_x 8_SINT +2",
+    "buffer_load_format_x 8_SINT +3",
+    "buffer_load_format_x 16_UINT +1",
+    "buffer_load_format_x 16_UINT +2",
+    "buffer_load_format_x 16_UINT +3",
+    "buffer_load_format_x 16_SINT +1",
+    "buffer_load_format_x 16_SINT +2",
+    "buffer_load_format_x 16_SINT +3",
+    "buffer_load_format_xy 8_8_UINT +1 x",
+    "buffer_load_format_xy 8_8_UINT +1 y",
+    "buffer_load_format_xy 8_8_UINT +2 x",
+    "buffer_load_format_xy 8_8_UINT +2 y",
+};
+
+std::vector<std::uint32_t> SubwordCode() {
+    std::vector<std::uint32_t> code{0x34060087u, 0x34500085u};
+    std::uint32_t vdata = 10u;
+    const auto emitLoad = [&](std::uint32_t op, std::uint32_t srsrc, std::uint32_t offset, std::uint32_t words) {
+        code.push_back(0xe0001000u | (op << 18u) | offset);
+        code.push_back(0x80000028u | (srsrc << 16u) | (vdata << 8u));
+        vdata += words;
+    };
+    for (std::uint32_t offset = 1u; offset <= 3u; ++offset) emitLoad(0u, 2u, offset, 1u);
+    for (std::uint32_t offset = 1u; offset <= 3u; ++offset) emitLoad(0u, 3u, offset, 1u);
+    for (std::uint32_t offset = 1u; offset <= 3u; ++offset) emitLoad(0u, 4u, offset, 1u);
+    for (std::uint32_t offset = 1u; offset <= 3u; ++offset) emitLoad(0u, 5u, offset, 1u);
+    for (std::uint32_t offset = 1u; offset <= 2u; ++offset) emitLoad(1u, 6u, offset, 2u);
+    code.push_back(0xbf8c3f70u);
+    for (std::uint32_t index = 0u; index < 16u; ++index) {
+        code.push_back(0xe0701000u | (index * 4u));
+        code.push_back(0x80010003u | ((10u + index) << 8u));
+    }
+    code.push_back(0xbf810000u);
+    return code;
 }
 
-int main() {
+void RunSubwordOffsets(AgcDriver::VulkanDevice& device) {
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) std::copy(std::begin(Rows[tid]), std::end(Rows[tid]), &Input[tid * Inputs]);
+    Output.fill(0xdeadbeefu);
+    std::vector<std::uint32_t> userData(8u + 4u * SubwordWord3.size(), 0u);
+    const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(Output.size() * 4u), 0x31016facu);
+    std::copy(output.begin(), output.end(), userData.begin() + 4);
+    for (std::size_t index = 0; index < SubwordWord3.size(); ++index) {
+        const auto descriptor = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u), SubwordWord3[index]);
+        std::copy(descriptor.begin(), descriptor.end(), userData.begin() + 8 + 4 * index);
+    }
+    static const auto program = SubwordCode();
+    const std::span<const std::uint32_t> code(program);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+        {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    const auto result = ShaderRecompiler::Recompile(request);
+    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    device.WaitIdle();
+}
+
+void CheckSubwordOffsets() {
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        const std::uint32_t word = Rows[tid][0];
+        const auto u8 = [&](std::uint32_t offset) { return (word >> (offset * 8u)) & 0xffu; };
+        const auto s8 = [&](std::uint32_t offset) { return static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int8_t>(u8(offset)))); };
+        const auto u16 = [&](std::uint32_t offset) { return (word >> (offset * 8u)) & 0xffffu; };
+        const auto s16 = [&](std::uint32_t offset) { return static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(u16(offset)))); };
+        const std::array<std::uint32_t, 16> expected{
+            u8(1u), u8(2u), u8(3u),
+            s8(1u), s8(2u), s8(3u),
+            u16(1u), u16(2u), u16(3u),
+            s16(1u), s16(2u), s16(3u),
+            u8(1u), u8(2u),
+            u8(2u), u8(3u),
+        };
+        for (std::uint32_t index = 0; index < expected.size(); ++index) {
+            Expect(tid, Output[tid * Results + index], expected[index], SubwordNames[index]);
+        }
+    }
+}
+
+constexpr std::uint32_t LastBufferFormat = 77;
+constexpr std::uint32_t EveryFormatRead = Threads * 4u;
+constexpr std::uint32_t EveryFormatWords = 6;
+alignas(256) std::array<std::uint32_t, Threads * 8u> EveryFormatMemory{};
+alignas(256) std::array<std::uint32_t, Threads * 16u> EveryFormatOutput{};
+
+alignas(256) constexpr std::array<std::uint32_t, 12> EveryFormatReadOnlyCode{
+    0x34020084, 0x34140086, 0xe00c1000, 0x80000201, 0xe20c1000, 0x80000b01, 0xbf8c0000, 0xe0781000,
+    0x8001020a, 0xe0741020, 0x80010b0a, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 14> EveryFormatWrittenCode{
+    0x34020084, 0x34140086, 0xe00c1000, 0x80000201, 0xe20c1000, 0x80000b01, 0xbf8c0000, 0xe0701200,
+    0x80000001, 0xe0781000, 0x8001020a, 0xe0741020, 0x80010b0a, 0xbf810000,
+};
+
+struct EveryFormatResult {
+    ShaderRecompiler::SpirvContentHash module{};
+    std::vector<std::uint32_t> words;
+};
+
+EveryFormatResult DispatchEveryFormat(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint32_t format) {
+    for (std::uint32_t index = 0; index < EveryFormatMemory.size(); ++index) EveryFormatMemory[index] = index < EveryFormatRead ? 0x9e3779b9u * (index + format) ^ 0x7f4a7c15u : 0u;
+    EveryFormatOutput.fill(0xdeadbeefu);
+    std::vector<std::uint32_t> userData;
+    for (const auto& descriptor : {BufferDescriptor(EveryFormatMemory.data(), static_cast<std::uint32_t>(sizeof(EveryFormatMemory)), 0x31000facu | (format << 12u)), BufferDescriptor(EveryFormatOutput.data(), static_cast<std::uint32_t>(sizeof(EveryFormatOutput)), 0x31016facu)}) {
+        userData.insert(userData.end(), descriptor.begin(), descriptor.end());
+    }
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+        {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+    request.useCache = true;
+    const auto result = ShaderRecompiler::Recompile(request);
+    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    device.WaitIdle();
+    EveryFormatResult outcome{result.spirv.ContentHash(), {}};
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        for (const auto word : {0u, 1u, 2u, 3u, 8u, 9u}) {
+            const auto value = EveryFormatOutput[tid * 16u + word];
+            Require(value != 0xdeadbeefu, "buffer format, every format: format " + std::to_string(format) + " lane " + std::to_string(tid) + " left result dword " + std::to_string(word) + " unwritten");
+            outcome.words.push_back(value);
+        }
+    }
+    return outcome;
+}
+
+void RunEveryFormat(AgcDriver::VulkanDevice& device, std::uint32_t first, std::uint32_t last) {
+    Require(first >= 1u && first <= last && last <= LastBufferFormat, "buffer format, every format: formats " + std::to_string(first) + " to " + std::to_string(last) + " are not a range of buffer formats");
+    const bool runtime = std::getenv("APS5_RUNTIME_FORMATTED_BUFFER_FORMAT") != nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_FORMAT") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr;
+    ShaderRecompiler::SpirvContentHash shared{};
+    bool oneModule = true;
+    for (std::uint32_t format = first; format <= last; ++format) {
+        const auto readOnly = DispatchEveryFormat(device, EveryFormatReadOnlyCode, format);
+        const auto written = DispatchEveryFormat(device, EveryFormatWrittenCode, format);
+        bool read = false;
+        for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+            Require(EveryFormatMemory[EveryFormatRead + tid * 4u] == tid, "buffer format, every format: format " + std::to_string(format) + " lane " + std::to_string(tid) + " did not store through the written V#");
+            for (std::uint32_t word = 0; word < EveryFormatWords; ++word) {
+                const auto index = tid * EveryFormatWords + word;
+                const auto what = word < 4u ? "buffer_load_format_xyzw component " + std::to_string(word) : "buffer_load_format_d16_xyzw dword " + std::to_string(word - 4u);
+                Require(readOnly.words[index] == written.words[index], "buffer format, every format: format " + std::to_string(format) + " lane " + std::to_string(tid) + " " + what + " is " + Hex(readOnly.words[index]) + " through a read-only V# and " + Hex(written.words[index]) + " through a written one");
+                read = read || (word < 4u && readOnly.words[index] != 0u);
+            }
+        }
+        Require(read, "buffer format, every format: format " + std::to_string(format) + " read 0 in every component of every lane");
+        if (format == first) shared = readOnly.module;
+        oneModule = oneModule && readOnly.module == shared;
+    }
+    if (runtime) Require(oneModule, "buffer format, every format: the read-only V#'s module changed with the format although its dword 3 is read at run time");
+    std::printf("buffer format: buffer_load_format_xyzw and buffer_load_format_d16_xyzw of formats %u to %u through a read-only V# (dword 3 %s, %s) match a written V# of the same memory (dword 3 a constant)\n", first, last, runtime ? "read at run time" : "a constant", oneModule ? "one module" : "a module per format");
+}
+
+}
+
+int main(int argc, char** argv) {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (argc == 4 && std::string_view(argv[1]) == "--every-format") {
+            RunEveryFormat(*device, static_cast<std::uint32_t>(std::stoul(argv[2])), static_cast<std::uint32_t>(std::stoul(argv[3])));
+            std::puts("buffer format every-format tests passed");
+            return 0;
+        }
         Run(*device);
         Check();
+        RunSubwordOffsets(*device);
+        CheckSubwordOffsets();
         std::puts("buffer format tests passed");
         return 0;
     } catch (const std::exception& error) {
@@ -186,3 +362,4 @@ int main() {
         return 1;
     }
 }
+

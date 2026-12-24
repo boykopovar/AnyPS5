@@ -1,23 +1,20 @@
+#include "prx/libkernel/Time/include/Time.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libSceAudioOut/include/AudioOut.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 #include <vector>
-
-extern "C" {
-int APS5_VABI sceAudioOutOpen(int, int, int, std::uint32_t, std::uint32_t, std::uint32_t);
-int APS5_VABI sceAudioOutClose(int);
-int APS5_VABI sceAudioOutOutput(int, const void*);
-int APS5_VABI sceAudioOutOutputs(AudioOutOutputParam*, std::uint32_t);
-int APS5_VABI sceAudioOutGetPortState(int, AudioOutPortState*);
-int APS5_VABI sceAudioOutGetLastOutputTime(int, std::uint64_t*);
-std::uint64_t APS5_VABI sceKernelGetProcessTime();
-}
 
 static void Require(bool value, const char* message) {
     if (value) return;
@@ -143,17 +140,103 @@ void TestErrors() {
     const std::vector<std::int16_t> block(frames, 256);
     const int handle = Open(portTypeMain);
     const std::uint64_t time = OutputAndCheck(handle, block);
+    AudioOutOutputParam validParam{handle, block.data()};
+    Require(sceAudioOutOutputs(nullptr, 1) == invalidPointer, "a null parameter array must be rejected");
+    Require(sceAudioOutOutputs(&validParam, 0) == invalidPointer, "a zero parameter count must be rejected");
+    Require(sceAudioOutOutputs(&validParam, 257) == invalidPointer, "an oversized parameter count must be rejected");
+    Pause();
+    errno = 37;
+    Require(sceAudioOutOutputs(reinterpret_cast<AudioOutOutputParam*>(std::uintptr_t{0x10}), 1) == invalidPointer,
+        "an unreadable non-null parameter array must be rejected");
+    Require(errno == 37, "a failed guest parameter probe must preserve errno");
+    constexpr std::size_t page = 16384;
+    std::int64_t physical = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * 2, 0, 0, &physical) == 0,
+        "direct memory allocation for fault probe must succeed");
+    void* mapping = nullptr;
+    Require(sceKernelMapDirectMemory(&mapping, page * 2, 3, 0, physical, 0) == 0,
+        "direct memory mapping for fault probe must succeed");
+    auto* boundary = static_cast<std::uint8_t*>(mapping) + page;
+    auto* partial = reinterpret_cast<AudioOutOutputParam*>(boundary - sizeof(AudioOutOutputParam));
+    *partial = validParam;
+    Require(sceKernelMprotect(boundary, page, 0) == 0, "guard page protection must succeed");
+    errno = 41;
+    Require(sceAudioOutOutputs(reinterpret_cast<AudioOutOutputParam*>(boundary), 1) == invalidPointer,
+        "a protected parameter array must be rejected");
+    Require(errno == 41, "a protected parameter array probe must preserve errno");
+    errno = 43;
+    Require(sceAudioOutOutputs(partial, 2) == invalidPointer,
+        "a partially mapped parameter array must be rejected");
+    Require(errno == 43, "a partially mapped parameter array probe must preserve errno");
+    Require(sceKernelMprotect(boundary, page, 3) == 0, "guard page restoration must succeed");
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), page * 2) == 0, "fault probe unmap must succeed");
+    Require(sceKernelReleaseDirectMemory(physical, page * 2) == 0, "direct memory release must succeed");
     Require(sceAudioOutGetLastOutputTime(handle, nullptr) == invalidPointer, "a null destination must be rejected");
     Require(LastOutputTime(handle) == time, "a rejected call must not move the time");
+    AudioOutOutputParam waitParam{handle, nullptr};
+    errno = 53;
+    Require(sceAudioOutOutputs(&waitParam, 1) == static_cast<int>(frames), "valid outputs call must succeed");
+    Require(errno == 53, "a successful outputs call must preserve errno");
+    Require(LastOutputTime(handle) == time, "waiting outputs call must not move the time");
 
     std::uint64_t destination = untouched;
     Require(sceAudioOutGetLastOutputTime(0, &destination) == invalidPort, "handle 0 must be rejected");
     Require(sceAudioOutGetLastOutputTime(-1, &destination) == invalidPort, "a negative handle must be rejected");
-    Require(sceAudioOutGetLastOutputTime(handle + 1, &destination) == invalidPort, "a port that is not open must be rejected");
     Require(sceAudioOutGetLastOutputTime(1000, &destination) == invalidPort, "an out of range handle must be rejected");
+    Require(sceAudioOutGetLastOutputTime(INT_MIN, &destination) == invalidPort, "the lowest handle must be rejected");
+    Require(sceAudioOutGetLastOutputTime(INT_MAX, &destination) == invalidPort, "the highest handle must be rejected");
     Require(sceAudioOutClose(handle) == 0, "port must close");
-    Require(sceAudioOutGetLastOutputTime(handle, &destination) == invalidPort, "a closed port must be rejected");
+    constexpr int closedPort = -2144993279;
+    Require(sceAudioOutGetLastOutputTime(handle, &destination) == closedPort, "a closed port must be rejected as closed");
     Require(destination == untouched, "a rejected call must not write the destination");
+    AudioOutPortState state{};
+    Require(sceAudioOutGetPortState(handle, &state) == closedPort, "the state of a closed port must be rejected as closed");
+    Require(sceAudioOutGetPortState(-1, &state) == invalidPort, "the state of handle -1 must be rejected as invalid");
+    const int reopened = Open(portTypeMain);
+    Require(sceAudioOutGetLastOutputTime(reopened, &destination) == 0, "a reopened port must answer again");
+    Require(sceAudioOutClose(reopened) == 0, "port must close");
+}
+
+void TestIndependentPortOutputDuringWait(bool batch) {
+    const std::vector<std::int16_t> longBlock(frequency, 256);
+    const std::vector<std::int16_t> shortBlock(frames, 256);
+    const int waiting = sceAudioOutOpen(user, portTypeVibration, 0, frequency, frequency, formatS16Mono);
+    const int independent = Open(portTypeVibration);
+    Require(waiting > 0, "waiting port must open");
+    Require(sceAudioOutOutput(waiting, longBlock.data()) == static_cast<int>(frequency), "initial output failed");
+    std::atomic<bool> started = false;
+    std::thread output([&] {
+        started = true;
+        AudioOutOutputParam param{waiting, longBlock.data()};
+        const int result = batch ? sceAudioOutOutputs(&param, 1) : sceAudioOutOutput(waiting, longBlock.data());
+        Require(result == static_cast<int>(frequency), "paced output failed");
+    });
+    while (!started) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const auto before = std::chrono::steady_clock::now();
+    Require(sceAudioOutOutput(independent, shortBlock.data()) == static_cast<int>(frames), "independent output failed");
+    const auto elapsed = std::chrono::steady_clock::now() - before;
+    output.join();
+    Require(sceAudioOutClose(waiting) == 0 && sceAudioOutClose(independent) == 0, "ports must close");
+    std::fprintf(stderr, "Independent port output waited %lld ms\n", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()));
+    Require(elapsed < std::chrono::milliseconds(100), "pacing one audio port must not block output on another port");
+}
+
+void TestOverlappingOutputBatches() {
+    const std::vector<std::int16_t> block(frames, 256);
+    const int first = Open(portTypeVibration);
+    const int second = Open(portTypeVibration);
+    AudioOutOutputParam duplicate[2] = {{first, block.data()}, {first, block.data()}};
+    Require(sceAudioOutOutputs(duplicate, 2) == static_cast<int>(frames), "duplicate handles in a batch must not deadlock");
+    const auto output = [&](bool reverse) {
+        AudioOutOutputParam params[2] = {{reverse ? second : first, block.data()}, {reverse ? first : second, block.data()}};
+        for (int i = 0; i < 12; ++i) Require(sceAudioOutOutputs(params, 2) == static_cast<int>(frames), "overlapping output batch failed");
+    };
+    std::thread forward(output, false);
+    std::thread reverse(output, true);
+    forward.join();
+    reverse.join();
+    Require(sceAudioOutClose(first) == 0 && sceAudioOutClose(second) == 0, "batch ports must close");
 }
 
 void TestQueriesDuringOutput(bool batch, bool drain) {
@@ -189,6 +272,7 @@ int main() {
     setenv("SDL_AUDIODRIVER", "dummy", 1);
 #endif
     sceKernelGetProcessTime();
+
     TestOutput(portTypeMain);
     TestOutput(portTypeVibration);
     TestPortsAreIndependent();
@@ -196,6 +280,9 @@ int main() {
     TestReopenedPort();
     TestErrors();
     TestPortWithoutDeviceKeepsRealTime();
+    TestIndependentPortOutputDuringWait(false);
+    TestIndependentPortOutputDuringWait(true);
+    TestOverlappingOutputBatches();
     TestQueriesDuringOutput(false, false);
     TestQueriesDuringOutput(false, true);
     TestQueriesDuringOutput(true, false);

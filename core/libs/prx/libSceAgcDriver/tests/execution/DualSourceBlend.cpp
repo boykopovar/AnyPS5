@@ -20,6 +20,7 @@
 #else
 #include <sys/mman.h>
 #endif
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -31,6 +32,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -46,6 +48,7 @@ constexpr std::uint32_t Height = 128;
 constexpr std::uint32_t ScissorWidth = 128;
 constexpr std::size_t BlockBytes = 65536;
 constexpr std::uint32_t Float16x4Info = 0x0730u;
+constexpr std::uint32_t SwapAlt = 1u << 11u;
 constexpr std::uint32_t TiledAttrib3 = 0x4dc6c000u;
 constexpr std::uint32_t Float32Export = 9;
 constexpr std::uint32_t Float16Export = 4;
@@ -62,7 +65,7 @@ constexpr std::array<Color, 4> Destinations{{
     {0.5f, 0.25f, 0.75f, 0.5f}, {1.0f, 0.0f, 0.125f, 0.25f}, {0.0625f, 0.875f, 0.5f, 1.0f}, {0.25f, 0.5f, 0.375f, 0.75f}
 }};
 
-alignas(256) std::array<std::array<std::uint32_t, 64>, 8> Programs{};
+alignas(256) std::array<std::array<std::uint32_t, 64>, 32> Programs{};
 std::size_t programCount = 0;
 
 std::uint16_t Half(float value) {
@@ -167,29 +170,30 @@ struct Block {
     std::uint8_t* data = nullptr;
 };
 
-AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block) {
+AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, bool swapped) {
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
     cx[0x31b] = 0;
-    cx[0x31c] = Float16x4Info;
+    cx[0x31c] = Float16x4Info | (swapped ? SwapAlt : 0u);
     cx[0x31d] = 0;
     cx[0x3b0] = ((Width - 1u) << 14u) | (Height - 1u);
     cx[0x3b8] = TiledAttrib3;
     cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
     const auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
     Require(color.format == VK_FORMAT_R16G16B16A16_SFLOAT && color.elementBytes == 8 && color.bytes == block.bytes, "the 16_16_16_16 float target did not decode as a 256x128 RGBA16F surface");
+    Require(color.componentMapping == (swapped ? 0xc6u : 0xe4u), "the 16_16_16_16 float target did not decode with the expected component mapping");
     return color;
 }
 
-VkPipelineColorBlendAttachmentState Blend(VkBlendFactor source, VkBlendFactor destination, VkBlendFactor sourceAlpha, VkBlendFactor destinationAlpha) {
+VkPipelineColorBlendAttachmentState Blend(VkBlendFactor source, VkBlendFactor destination, VkBlendFactor sourceAlpha, VkBlendFactor destinationAlpha, VkBlendOp colorOperation = VK_BLEND_OP_ADD, VkBlendOp alphaOperation = VK_BLEND_OP_ADD) {
     VkPipelineColorBlendAttachmentState blend{};
     blend.blendEnable = VK_TRUE;
     blend.srcColorBlendFactor = source;
     blend.dstColorBlendFactor = destination;
-    blend.colorBlendOp = VK_BLEND_OP_ADD;
+    blend.colorBlendOp = colorOperation;
     blend.srcAlphaBlendFactor = sourceAlpha;
     blend.dstAlphaBlendFactor = destinationAlpha;
-    blend.alphaBlendOp = VK_BLEND_OP_ADD;
+    blend.alphaBlendOp = alphaOperation;
     blend.colorWriteMask = 0xf;
     return blend;
 }
@@ -323,25 +327,40 @@ int main() {
         Block block(layout.Bytes());
         const Color first{0.25f, 0.5f, 0.125f, 0.5f};
         const Color second{0.5f, 0.25f, 1.0f, 0.75f};
-        const std::array<BlendCase, 3> cases{{
+        const std::array<BlendCase, 7> cases{{
             {"ONE + SRC1_COLOR", Blend(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC1_COLOR, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC1_COLOR),
                 [](float s, float t, float d, float) { return s + t * d; }, [](float s, float t, float d) { return s + t * d; }},
             {"SRC1_ALPHA + ONE_MINUS_SRC1_ALPHA", Blend(VK_BLEND_FACTOR_SRC1_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA),
                 [](float s, float, float d, float a) { return s * a + d * (1.0f - a); }, [](float, float t, float d) { return d * (1.0f - t); }},
             {"ONE_MINUS_SRC1_COLOR + ZERO", Blend(VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_SRC1_ALPHA, VK_BLEND_FACTOR_ZERO),
                 [](float s, float t, float, float) { return s * (1.0f - t); }, [](float s, float t, float) { return s * t; }},
+            {"dual-source color and MIN alpha", Blend(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC1_COLOR, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD, VK_BLEND_OP_MIN),
+                [](float s, float t, float d, float) { return s + t * d; }, [](float s, float, float d) { return std::min(s, d); }},
+            {"dual-source color and MAX alpha", Blend(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC1_COLOR, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD, VK_BLEND_OP_MAX),
+                [](float s, float t, float d, float) { return s + t * d; }, [](float s, float, float d) { return std::max(s, d); }},
+            {"MIN color and dual-source alpha", Blend(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC1_ALPHA, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_MIN),
+                [](float s, float, float d, float) { return std::min(s, d); }, [](float s, float t, float) { return s * t; }},
+            {"MAX color and dual-source alpha", Blend(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC1_ALPHA, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_MAX),
+                [](float s, float, float d, float) { return std::max(s, d); }, [](float s, float t, float) { return s * t; }},
         }};
-        for (const bool compressed : {false, true}) {
-            for (const auto& test : cases) {
-                const auto before = Fill(block, layout);
-                const auto color = DecodeTarget(block);
-                Draw(*device, color, test.blend, compressed ? Float16Export : Float32Export, Program(first, second, compressed));
-                Check(*device, block, layout, before, [&](const Color& destination) {
-                    Color result{};
-                    for (std::uint32_t channel = 0; channel < 3; ++channel) result[channel] = test.color(first[channel], second[channel], destination[channel], second[3]);
-                    result[3] = test.alpha(first[3], second[3], destination[3]);
-                    return result;
-                }, std::string(test.name) + (compressed ? " with FP16_ABGR exports" : " with 32_ABGR exports"));
+        for (const bool swapped : {false, true}) {
+            const auto exchanged = [&](Color color) {
+                if (swapped) std::swap(color[0], color[2]);
+                return color;
+            };
+            for (const bool compressed : {false, true}) {
+                for (const auto& test : cases) {
+                    const auto before = Fill(block, layout);
+                    const auto color = DecodeTarget(block, swapped);
+                    Draw(*device, color, test.blend, compressed ? Float16Export : Float32Export, Program(first, second, compressed));
+                    Check(*device, block, layout, before, [&](const Color& memory) {
+                        const auto destination = exchanged(memory);
+                        Color result{};
+                        for (std::uint32_t channel = 0; channel < 3; ++channel) result[channel] = test.color(first[channel], second[channel], destination[channel], second[3]);
+                        result[3] = test.alpha(first[3], second[3], destination[3]);
+                        return exchanged(result);
+                    }, std::string(test.name) + (compressed ? " with FP16_ABGR exports" : " with 32_ABGR exports") + (swapped ? " into a SWAP_ALT target" : ""));
+                }
             }
         }
         std::puts("dual-source blend tests passed");

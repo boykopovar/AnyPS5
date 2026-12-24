@@ -1,18 +1,106 @@
 #ifndef CORE_LIBS_PRX_LIBSCENPUNIVERSALDATASYSTEM_NPUNIVERSALDATASYSTEM_HPP
 #define CORE_LIBS_PRX_LIBSCENPUNIVERSALDATASYSTEM_NPUNIVERSALDATASYSTEM_HPP
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <utility>
 
 #include "SceTypes.hpp"
+#include "prx/libSceNpUniversalDataSystem/include/UdsEvent.hpp"
 
 static constexpr int SCE_NP_UNIVERSAL_DATA_SYSTEM_OK = 0;
 static constexpr int SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT = -2141900542;
+static constexpr int SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_PARAM_SIZE = -2141900526;
+static constexpr int SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_ALREADY_INITIALIZED = -2141900520;
+static constexpr int SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED = -2141900521;
+static constexpr int SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_EVENT = -2141900522;
+static constexpr int SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_EVENT_NAME = -2141900531;
+static constexpr int SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_KEY = -2141900524;
+static constexpr int SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_VALUE = -2141900523;
+static constexpr int SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_OBJECT = -2141900519;
+static constexpr int SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_ARRAY = -2141900518;
 
 static constexpr int NP_UNIVERSAL_DATA_SYSTEM_CONTEXT_DEFAULT = 1;
 static constexpr int NP_UNIVERSAL_DATA_SYSTEM_HANDLE_DEFAULT  = 1;
 
-static constexpr const char* NP_UNIVERSAL_DATA_SYSTEM_EMPTY_JSON = "{}";
-static constexpr size_t NP_UNIVERSAL_DATA_SYSTEM_EMPTY_EVENT_SIZE = 3;
+namespace Uds {
+
+bool SystemInitialized();
+
+template <typename TValue>
+class Owned {
+public:
+    TValue* Adopt(std::unique_ptr<TValue> value) {
+        std::lock_guard lock(mutex);
+        auto* pointer = value.get();
+        values.emplace(pointer, std::move(value));
+        return pointer;
+    }
+
+    void Release(const TValue* value) {
+        std::unique_ptr<TValue> released;
+        std::lock_guard lock(mutex);
+        const auto found = values.find(value);
+        if (found == values.end()) return;
+        released = std::move(found->second);
+        values.erase(found);
+    }
+
+    bool Contains(const TValue* value) {
+        std::lock_guard lock(mutex);
+        return values.contains(value);
+    }
+
+    template <typename F>
+    void ForEach(F&& visit) {
+        std::lock_guard lock(mutex);
+        for (const auto& [pointer, value] : values) visit(pointer);
+    }
+
+    void Clear() {
+        std::lock_guard lock(mutex);
+        values.clear();
+    }
+
+private:
+    std::mutex mutex;
+    std::map<const TValue*, std::unique_ptr<TValue>> values;
+};
+
+struct ContextOwner {
+    std::int32_t userId = 0;
+    std::uint32_t serviceLabel = 0;
+};
+
+std::optional<ContextOwner> FindContext(int context);
+
+class EventPropertyMutex {
+public:
+    void lock();
+    void unlock();
+    bool try_lock();
+    std::thread::id Owner() const;
+
+private:
+    std::recursive_mutex mutex;
+};
+
+EventPropertyMutex& PublicEventPropertyMutex();
+
+enum class EventPropertyCheckpoint { TraversalBegin, TraversalEnd, MutationBegin };
+using EventPropertyCheckpointHook = void (*)(EventPropertyCheckpoint checkpoint, std::thread::id lockOwner);
+
+std::atomic<EventPropertyCheckpointHook>& EventPropertyCheckpointSlot();
+void NotifyEventPropertyCheckpoint(EventPropertyCheckpoint checkpoint);
+
+}
+
+extern "C" void UdsSetEventPropertyCheckpointHook_nid_no_patch(Uds::EventPropertyCheckpointHook hook);
 
 #endif

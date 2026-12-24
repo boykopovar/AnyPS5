@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -33,6 +34,7 @@ using AgcDriver::Graphics::Require;
 constexpr std::uint32_t Width = 192;
 constexpr std::uint32_t Height = 128;
 constexpr std::uint32_t DistanceVector = 0x00400000u;
+constexpr std::uint32_t CullDistanceEnables = 0x0000ff00u;
 constexpr std::uint32_t SetContextReg = 0x69u;
 constexpr std::uint32_t SetShReg = 0x76u;
 constexpr std::uint32_t SetUconfigReg = 0x79u;
@@ -201,6 +203,26 @@ void PositionExportLayoutTests() {
     for (int use = 0; use < 2; ++use) Require(PositionExportLayout(&snapshot, 0, snapshot.code, 0x0040000fu) == 0u, "a cached pos0-only program kept the position export bits");
     snapshot.code.assign(VertexCode.begin(), VertexCode.end());
     Require(PositionExportLayout(&snapshot, 2, std::span(snapshot.code).subspan(2), 0x0040000fu) == 0x0040000fu, "a program at an offset was answered from the cache of its snapshot");
+    constexpr std::array<std::uint32_t, 1> PaddedTail{0u};
+    Require(PositionExportLayout(nullptr, 0, PaddedTail, 0x0040000fu) == 0x0040000fu, "an undecodable registered tail lost the guest's position export bits");
+    constexpr std::array<std::uint32_t, 2> TrapTemporarySource{0x80008073u, 0xbf810000u};
+    bool undecodable = false;
+    try {
+        static_cast<void>(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(TrapTemporarySource));
+    } catch (const std::invalid_argument& error) {
+        undecodable = std::string(error.what()).find("operand code 115") != std::string::npos;
+    }
+    Require(undecodable, "the program reading ttmp7 decodes, so it no longer covers an undecodable operand");
+    Require(PositionExportLayout(nullptr, 0, TrapTemporarySource, 0x0040000fu) == 0x0040000fu, "a program with an undecodable operand lost the guest's position export bits instead of leaving its refusal to the recompile");
+    constexpr std::array<std::uint32_t, 3> UnknownVopcSdwa{0x7c8000f9u, 0x00000000u, 0xbf810000u};
+    bool unsupported = false;
+    try {
+        static_cast<void>(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(UnknownVopcSdwa));
+    } catch (const ShaderRecompiler::UnsupportedInstructionError&) {
+        unsupported = true;
+    }
+    Require(unsupported, "VOPC opcode 0x40 under SDWA no longer throws UnsupportedInstructionError, so the program no longer covers an unimplemented VOPC SDWA opcode");
+    Require(PositionExportLayout(nullptr, 0, UnknownVopcSdwa, 0x0040000fu) == 0x0040000fu, "a program with an unimplemented VOPC SDWA opcode lost the guest's position export bits instead of leaving its refusal to the recompile");
 }
 
 }
@@ -210,14 +232,18 @@ int main(int argc, char** argv) {
         const bool noKey = argc > 1 && std::string(argv[1]) == "no-key";
         if (noKey) Require(std::getenv("APS5_NO_DRAW_KEY") != nullptr, "the no-key run must start with APS5_NO_DRAW_KEY set");
         PositionExportLayoutTests();
+        bool cullDistance = false;
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
+            cullDistance = TargetHasCapability(device->Target(), spv::CapabilityCullDistance);
         }
+        if (!cullDistance) std::puts("cull distance steps skipped, the device has no shaderCullDistance");
         ColorMemory = AllocateWatched(2 * Block);
         Register(VertexShader, VertexCode.data(), sizeof(VertexCode), 2);
         Register(PixelShader, PixelCode.data(), sizeof(PixelCode), 1);
         for (const auto& step : Steps) {
+            if (!cullDistance && (step.control & CullDistanceEnables) != 0u) continue;
             std::array<Vertex, 3> vertices{};
             for (std::size_t i = 0; i < vertices.size(); ++i) {
                 vertices[i] = {{PositionX[i], PositionY[i], 0.5f, 1.0f}, {step.component0[i], step.component1[i], step.component2[i], 0.0f}};

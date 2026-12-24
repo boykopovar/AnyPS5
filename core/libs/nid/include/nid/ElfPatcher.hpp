@@ -22,6 +22,17 @@ struct Elf64_Ehdr {
     std::uint16_t e_shstrndx;
 };
 
+struct Elf64_Phdr {
+    std::uint32_t p_type;
+    std::uint32_t p_flags;
+    std::uint64_t p_offset;
+    std::uint64_t p_vaddr;
+    std::uint64_t p_paddr;
+    std::uint64_t p_filesz;
+    std::uint64_t p_memsz;
+    std::uint64_t p_align;
+};
+
 struct Elf64_Shdr {
     std::uint32_t sh_name;
     std::uint32_t sh_type;
@@ -85,12 +96,29 @@ constexpr std::int64_t kDtNeeded = 1;
 constexpr std::int64_t kDtSoname = 14;
 constexpr std::int64_t kDtRpath = 15;
 constexpr std::int64_t kDtRunpath = 29;
+constexpr std::int64_t kDtOsStrtab = 0x61000035;
+constexpr std::int64_t kDtOsStrsz = 0x61000037;
+constexpr std::int64_t kDtSceFilename = 0x61000009;
+constexpr std::int64_t kDtSceModuleInfo = 0x6100000d;
+constexpr std::int64_t kDtSceExportLib = 0x61000013;
+constexpr std::int64_t kDtSceImportLib = 0x61000015;
+constexpr std::int64_t kDtSceNeededModule = 0x6100000f;
+constexpr std::int64_t kDtSceModuleExport = 0x61000043;
+constexpr std::int64_t kDtSceModuleImport = 0x61000045;
 constexpr std::int64_t kDtNull = 0;
 
+inline bool IsPackedDynamicNameTag(std::int64_t tag) {
+    return tag == kDtSceModuleInfo || tag == kDtSceNeededModule ||
+        tag == kDtSceExportLib || tag == kDtSceImportLib ||
+        tag == kDtSceModuleExport || tag == kDtSceModuleImport;
+}
+
 inline bool IsDynamicNameTag(std::int64_t tag) {
-    return tag == kDtNeeded || tag == kDtSoname || tag == kDtRpath || tag == kDtRunpath;
+    return tag == kDtNeeded || tag == kDtSoname || tag == kDtRpath || tag == kDtRunpath ||
+        tag == kDtSceFilename || IsPackedDynamicNameTag(tag);
 }
 constexpr std::uint32_t kShtDynamic = 6u;
+constexpr std::uint32_t kShtHash = 5u;
 constexpr std::uint32_t kShtGnuVerdef = 0x6ffffffdu;
 constexpr std::uint32_t kShtGnuVerneed = 0x6ffffffeu;
 constexpr std::uint32_t kShtDynsym = 11u;
@@ -102,7 +130,7 @@ constexpr std::uint16_t kShnUndef = 0u;
 
 class ElfNidPatcher final : public IBinaryPatcher {
 public:
-    void PatchNids(std::vector<std::uint8_t>& binary, const std::string& libraryName, const std::unordered_set<std::string>& excludedExports) const override;
+    void PatchNids(std::vector<std::uint8_t>& binary, const std::string& libraryName, const std::unordered_set<std::string>& excludedExports, const PatchOptions& options = {}) const override;
 };
 
 }

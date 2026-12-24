@@ -12,6 +12,7 @@
 #include <cstring>
 #include <iostream>
 #include <latch>
+#include <map>
 #include <optional>
 #include <semaphore>
 #include <thread>
@@ -152,6 +153,104 @@ void HeaderSelection() {
     Reject([&] { static_cast<void>(RegisteredProgram(*registry, 0x10000, {2, 4})); });
 }
 
+void FailedRegistrationPublication() {
+    const auto makeSnapshot = [] {
+        auto snapshot = std::make_shared<ShaderSnapshot>();
+        snapshot->codeAddress = 0x10000;
+        snapshot->headerAddress = 0x20000;
+        snapshot->code = {0xbf810000u};
+        return snapshot;
+    };
+    auto failed = makeSnapshot();
+    failed->prepared->failure = std::make_exception_ptr(std::runtime_error("temporary preparation failure"));
+    std::shared_ptr<ShaderRegistry> registry;
+    PublishRegisteredShader(registry, failed);
+    const auto previous = registry;
+    const auto retry = makeSnapshot();
+    PublishRegisteredShader(registry, retry);
+    Require(RegisteredProgram(*registry, retry->codeAddress, {0}) == retry, "registration retry reused a failed preparation");
+    Require(RegisteredProgram(*previous, failed->codeAddress, {0}) == failed && failed->prepared->failure != nullptr, "registration retry changed an earlier registry snapshot");
+    PublishRegisteredShader(registry, makeSnapshot());
+    Require(RegisteredProgram(*registry, retry->codeAddress, {0}) == retry, "successful registration stopped reusing its preparation");
+    {
+        std::lock_guard lock(retry->prepared->mutex);
+        retry->prepared->pending = true;
+    }
+    PublishRegisteredShader(registry, makeSnapshot());
+    Require(RegisteredProgram(*registry, retry->codeAddress, {0}) == retry, "registration duplicated pending preparation");
+    {
+        std::lock_guard lock(retry->prepared->mutex);
+        retry->prepared->pending = false;
+    }
+}
+
+void RegistryVersions() {
+    using Expected = std::map<std::uint64_t, std::shared_ptr<const ShaderSnapshot>>;
+    const auto matches = [](const ShaderRegistry& current, const Expected& expected) {
+        const auto same = [](const auto& entry, const auto& wanted) { return entry.first == wanted.first && entry.second.size() == 1u && entry.second.front() == wanted.second; };
+        if (current.size() != expected.size() || !std::equal(current.begin(), current.end(), expected.begin(), expected.end(), same)) return false;
+        auto backward = current.end();
+        for (auto wanted = expected.rbegin(); wanted != expected.rend(); ++wanted) {
+            if (backward == current.begin() || !same(*--backward, *wanted)) return false;
+        }
+        if (backward != current.begin()) return false;
+        for (const auto& entry : expected) {
+            for (const auto probe : {std::uint64_t{0}, entry.first - 1u, entry.first, entry.first + 4u, ~std::uint64_t{0}}) {
+                const auto found = current.upper_bound(probe);
+                const auto wanted = expected.upper_bound(probe);
+                if ((found == current.end()) != (wanted == expected.end()) || (found != current.end() && found->first != wanted->first)) return false;
+                if (current.contains(probe) != expected.contains(probe) || (current.find(probe) == current.end()) == expected.contains(probe)) return false;
+            }
+        }
+        return true;
+    };
+    const auto makeSnapshot = [](std::uint64_t codeAddress) {
+        auto snapshot = std::make_shared<ShaderSnapshot>();
+        snapshot->codeAddress = codeAddress;
+        snapshot->headerAddress = codeAddress + 0x80u;
+        snapshot->code = {0xbf810000u};
+        return snapshot;
+    };
+    std::vector<std::shared_ptr<const ShaderSnapshot>> snapshots;
+    Expected expected;
+    std::shared_ptr<ShaderRegistry> registry;
+    std::uint64_t state = 1;
+    while (snapshots.size() < 4096u) {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        const auto address = 0x100000u + ((state >> 33u) % 0x100000u) * 0x100u;
+        if (expected.contains(address)) continue;
+        const auto snapshot = makeSnapshot(address);
+        expected.emplace(address, snapshot);
+        snapshots.push_back(snapshot);
+        PublishRegisteredShader(registry, snapshot);
+    }
+    Require(matches(*registry, expected), "the shader registry did not keep its code addresses in order");
+    std::shared_ptr<const ShaderRegistry> earlier = registry;
+    const auto previous = expected;
+    const auto added = makeSnapshot(0x100040u);
+    expected.emplace(added->codeAddress, added);
+    std::vector<long> uses;
+    for (const auto& snapshot : snapshots) uses.push_back(snapshot.use_count());
+    PublishRegisteredShader(registry, added);
+    std::size_t copied = 0;
+    for (std::size_t index = 0; index < snapshots.size(); ++index) copied += snapshots[index].use_count() != uses[index] ? 1u : 0u;
+    Require(copied <= 128u, "publishing a shader copied the registry's entries for other code addresses");
+    Require(matches(*registry, expected) && matches(*earlier, previous), "publishing a shader changed an earlier registry or lost an entry");
+    ShaderRegistry edited = *registry;
+    auto remaining = expected;
+    std::size_t index = 0;
+    for (const auto& entry : expected) {
+        if (index++ % 3u != 0u) continue;
+        Require(edited.erase(entry.first) == 1u && edited.erase(entry.first) == 0u, "the shader registry did not erase a code address once");
+        remaining.erase(entry.first);
+    }
+    Require(matches(edited, remaining) && matches(*registry, expected), "erasing from a copy of the registry changed the original or lost an entry");
+    for (const auto& entry : remaining) edited.erase(entry.first);
+    Require(edited.empty() && edited.begin() == edited.end() && edited.upper_bound(0) == edited.end(), "an emptied shader registry kept entries");
+    Require(edited.emplace(added->codeAddress, ShaderRegistry::mapped_type{added}).second && !edited.emplace(added->codeAddress, ShaderRegistry::mapped_type{}).second, "an emptied shader registry did not take a new entry once");
+    Require(edited.size() == 1u && edited.at(added->codeAddress).size() == 1u && edited.at(added->codeAddress).front() == added, "an emptied shader registry lost its new entry");
+}
+
 void FusedHullHeaderSelection() {
     struct Hull {
         Shader shader{};
@@ -270,7 +369,7 @@ void Registration(AgcDriver::VulkanDevice& device) {
     Require(invocation.Materialize(*capture)->spirv.data() == result->spirv.data(), "prepared handle did not retain its artifact");
     auto changed = makeSnapshot();
     changed->headerAddress = replacement->headerAddress;
-    changed->code[0] ^= 1;
+    changed->code.Mutable()[0] ^= 1;
     PublishRegisteredShader(registry, changed);
     Require(registry->at(0x10000).back() == changed && registry->at(0x10000).size() == 1 && old.expired(), "changed shader code retained obsolete headers");
     auto metadata = makeSnapshot();
@@ -301,6 +400,45 @@ void TransactionLock() {
     open.reset();
     waiting.get();
     Require(excluded, "a transaction ran beside one that had read prepared state");
+}
+
+void CommittedLinks() {
+    ShaderSnapshot front{};
+    auto pixel = std::make_shared<ShaderSnapshot>();
+    ResolvePreparedGraphics(front, pixel, 0, {});
+    Require(front.prepared->fragments.size() == 1 && front.prepared->fragments.front().lock() == pixel, "a resolved link was not published");
+    ShaderSnapshot unrelated{};
+    auto other = std::make_shared<ShaderSnapshot>();
+    std::optional<ShaderPreparationTransaction> open(std::in_place);
+    static_cast<void>(open->Read(unrelated));
+    auto repeated = std::async(std::launch::async, [&] { ResolvePreparedGraphics(front, pixel, 0, {}); });
+    const bool unblocked = repeated.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    auto linking = std::async(std::launch::async, [&] { ResolvePreparedGraphics(front, other, 0, {}); });
+    const bool excluded = linking.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout;
+    open->Commit();
+    open.reset();
+    repeated.get();
+    linking.get();
+    Require(unblocked, "resolving a link the shader already had waited for another thread's transaction");
+    Require(excluded && front.prepared->fragments.size() == 2, "a new link was published beside a transaction that had read prepared state");
+    {
+        ShaderPreparationTransaction transaction;
+        transaction.Edit(front).fragments.clear();
+        ResolvePreparedGraphics(front, pixel, 0, {});
+        transaction.Commit();
+    }
+    Require(front.prepared->fragments.size() == 1 && front.prepared->fragments.front().lock() == pixel, "a link resolved in a transaction that had changed the shader was checked against the published links");
+    ShaderSnapshot geometry{};
+    geometry.type = 2;
+    auto geometryState = std::make_shared<RegisteredShaderState>();
+    geometryState->context.emplace(0x2d5u, 0x2030u);
+    geometry.registeredState = geometryState;
+    for (const std::uint32_t primitive : {7u, 17u}) {
+        ResolvePreparedGraphics(geometry, pixel, primitive, {});
+        Require(!geometry.prepared->rectangleRequested && geometry.prepared->rectangles.empty(), "rect-list geometry stage requested synthetic vertex rectangle shaders");
+    }
+    ResolvePreparedGraphics(geometry, pixel, 17u, {}, true, true);
+    Require(geometry.prepared->rectangleRequested, "overridden vertex rect-list stage did not request rectangle shaders");
 }
 
 void PreparationPriority(bool beforeSubmit) {
@@ -344,8 +482,11 @@ int main() {
     try {
         Transactions();
         HeaderSelection();
+        FailedRegistrationPublication();
+        RegistryVersions();
         FusedHullHeaderSelection();
         TransactionLock();
+        CommittedLinks();
         PreparationPriority(false);
         PreparationPriority(true);
         auto device = OpenVulkanTestDevice();

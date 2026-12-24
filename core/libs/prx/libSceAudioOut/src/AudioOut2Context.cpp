@@ -1,13 +1,20 @@
+#include "prx/libSceAudioOut/include/AudioOut2.hpp"
 #include <algorithm>
+#include <atomic>
+#include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include "SceTypes.hpp"
@@ -15,15 +22,17 @@
 #include "prx/libc/include/PreciseWait.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "AudioOut2Internal.hpp"
+#include "prx/libScePad/include/HostVolumeControl.hpp"
 #include "AudioOutShutdown.hpp"
 #include "prx/libSceAudioOut/include/AudioOutSdl.hpp"
 #include "prx/libScePad/include/PadState.hpp"
+#include "prx/libScePad/include/PadRumbleIntensity.hpp"
 
 using Clock = std::chrono::steady_clock;
 
-static constexpr std::size_t CONTEXT_MEMORY = 0x10000;
-static constexpr std::uint32_t DEFAULT_MAX_PORTS = 16;
-static constexpr std::size_t ADVANCED_GRAINS_MAX = 16;
+static constexpr std::size_t CONTEXT_MEMORY_BASE = 61196;
+static constexpr std::size_t CONTEXT_MEMORY_PER_PORT = 2912;
+static constexpr std::uint32_t DEFAULT_MAX_PORTS = 8;
 // Pushes, polls and advances traced individually before the trace falls back to the per-second summary.
 static constexpr std::uint64_t CALL_TRACE_FULL = 16;
 // Grains the device waits for before it starts playing (and again whenever it ran dry), so the
@@ -32,6 +41,8 @@ static constexpr std::uint64_t CALL_TRACE_FULL = 16;
 static constexpr std::uint32_t CUSHION_MS = 40;
 // Grains the device has not played are not allowed to run further ahead than this; newer ones are dropped.
 static constexpr std::uint32_t MAX_QUEUED_MS = 250;
+static constexpr std::uint32_t UNPUBLISHED_QUEUE_LEVEL = std::numeric_limits<std::uint32_t>::max();
+static constexpr std::uint32_t MAX_GRAIN = AUDIO_OUT2_SAMPLE_RATE * MAX_QUEUED_MS / 1000;
 // A blocking push on a full queue gives up after this long.
 static constexpr std::chrono::milliseconds FULL_WAIT_TIMEOUT{200};
 static constexpr std::chrono::milliseconds FULL_WAIT_STEP{1};
@@ -41,8 +52,6 @@ static constexpr std::uint16_t DEVICE_SAMPLES = 512;
 // intro cutscene (2.1 measured); the device takes float and clips hard, so the mix is attenuated
 // and clamped.
 static constexpr float MASTER_GAIN = 0.5f;
-static constexpr std::size_t OUTPUT_FRAME_BYTES = AUDIO_OUT2_OUTPUT_CHANNELS * sizeof(float);
-static constexpr std::uint32_t OUTPUT_BYTES_PER_MS = AUDIO_OUT2_SAMPLE_RATE * OUTPUT_FRAME_BYTES / 1000;
 static constexpr std::chrono::seconds PAD_PROBE_INTERVAL{2};
 static constexpr std::uint32_t PAD_SLACK_GRAINS = 2;
 
@@ -56,16 +65,39 @@ double AudioOut2TraceSeconds() {
     return std::chrono::duration<double>(Clock::now() - start).count();
 }
 
-static AudioOut2Context* FromHandle(AudioOut2ContextHandle ctx) {
-    return reinterpret_cast<AudioOut2Context*>(ctx);
+std::uint64_t AudioOut2TraceOccurrence(std::atomic<std::uint64_t>& occurrences) {
+    if (!AudioOut2TraceEnabled()) return 0;
+    const auto occurrence = ++occurrences;
+    return std::has_single_bit(occurrence) ? occurrence : 0;
+}
+
+static Clock::time_point Now(const AudioOut2Context& context) {
+    return context.clockForTest ? *context.clockForTest : Clock::now();
+}
+
+static std::mutex g_contextsLock;
+static std::unordered_map<AudioOut2ContextHandle, std::shared_ptr<AudioOut2Context>> g_contexts;
+
+std::shared_ptr<AudioOut2Context> AudioOut2FindContext(AudioOut2ContextHandle ctx) {
+    std::lock_guard lock(g_contextsLock);
+    const auto found = g_contexts.find(ctx);
+    return found == g_contexts.end() ? nullptr : found->second;
+}
+
+void AudioOut2DestroyAllContexts() {
+    for (;;) {
+        AudioOut2ContextHandle handle = 0;
+        {
+            std::lock_guard lock(g_contextsLock);
+            if (g_contexts.empty()) return;
+            handle = g_contexts.begin()->first;
+        }
+        sceAudioOut2ContextDestroy(handle);
+    }
 }
 
 static Clock::duration GrainDuration(const AudioOut2Context& context) {
     return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(static_cast<double>(context.grain) / AUDIO_OUT2_SAMPLE_RATE));
-}
-
-static std::uint32_t GrainBytes(const AudioOut2Context& context) {
-    return static_cast<std::uint32_t>(context.grain * OUTPUT_FRAME_BYTES);
 }
 
 static std::uint32_t CushionGrains(const AudioOut2Context& context) {
@@ -93,20 +125,43 @@ static void Drain(AudioOut2Context& context, Clock::time_point now) {
 }
 
 // Grains queued and not yet played, as the title sees them. The caller holds the context lock.
-static std::uint32_t QueueLevel(AudioOut2Context& context, Clock::time_point now) {
-    Drain(context, now);
-    if (context.device == 0) return context.queued;
+static std::uint32_t DeviceQueueLevel(const AudioOut2Context& context) {
     const auto unplayed = UnplayedGrains(context);
     const auto cushion = CushionGrains(context);
     return unplayed > cushion ? std::min(context.queueDepth, unplayed - cushion) : 0;
 }
 
+static std::uint32_t QueueLevel(AudioOut2Context& context, Clock::time_point now) {
+    Drain(context, now);
+    return context.device == 0 ? context.queued : DeviceQueueLevel(context);
+}
+
+static void PublishQueueLevel(AudioOut2Context& context) {
+    const auto level = std::min(context.queueDepth, DeviceQueueLevel(context) + static_cast<std::uint32_t>(context.advancedGrains.size()));
+    context.publishedQueueLevel.store(level, std::memory_order_release);
+}
+
+struct QueueLevelPublisher {
+    AudioOut2Context& context;
+    const std::unique_lock<std::mutex>& lock;
+
+    ~QueueLevelPublisher() {
+        if (lock.owns_lock() && context.device != 0) PublishQueueLevel(context);
+    }
+};
+
 static void DeviceCallback(void* userdata, Uint8* stream, int length);
 
-static void OpenDevice(AudioOut2Context& context) {
+static constexpr auto DEFAULT_OUTPUT_CHECK = std::chrono::seconds(1);
+
+static SDL_AudioDeviceID OpenDevice(AudioOut2Context& context) {
     if (InitializeSdlAudio_nid_no_patch() < 0) {
         AUDIOOUT2_TRACE("SDL audio init failed: %s\n", SDL_GetError());
-        return;
+        return 0;
+    }
+    if (SdlAudioReportsNoOutputEndpoint(SDL_GetCurrentAudioDriver(), SDL_GetNumAudioDevices(0))) {
+        AUDIOOUT2_TRACE("SDL reports no WASAPI output endpoint\n");
+        return 0;
     }
     SDL_AudioSpec desired{};
     desired.freq = static_cast<int>(AUDIO_OUT2_SAMPLE_RATE);
@@ -118,17 +173,53 @@ static void OpenDevice(AudioOut2Context& context) {
     SDL_AudioSpec obtained{};
     // No format change is allowed: SDL converts to the device's native format itself, so the callback
     // always writes stereo float at 48 kHz.
-    context.device = SDL_OpenAudioDevice(nullptr, 0, &desired, &obtained, 0);
-    if (context.device == 0) {
+    const auto name = SdlDefaultOutputDeviceName();
+    const auto device = SDL_OpenAudioDevice(name.empty() ? nullptr : name.c_str(), 0, &desired, &obtained, 0);
+    if (device == 0) {
         AUDIOOUT2_TRACE("SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
-        return;
+        return 0;
     }
-    SDL_PauseAudioDevice(context.device, 0);
-    AUDIOOUT2_TRACE("SDL device %u opened: %d Hz, format 0x%x, %u channels, %u samples\n", context.device, obtained.freq, obtained.format, obtained.channels, obtained.samples);
+    context.defaultOutput = name;
+    context.nextDefaultOutputCheck = Clock::now() + DEFAULT_OUTPUT_CHECK;
+    SDL_PauseAudioDevice(device, 0);
+    AUDIOOUT2_TRACE("SDL device %u opened: %d Hz, format 0x%x, %u channels, %u samples\n", device, obtained.freq, obtained.format, obtained.channels, obtained.samples);
+    return device;
 }
 
 static void CloseDevice(SDL_AudioDeviceID device) {
     if (device != 0 && SDL_WasInit(SDL_INIT_AUDIO) != 0) SDL_CloseAudioDevice(device);
+}
+
+static void UpdateMainDevice(AudioOut2Context& context) {
+    if (!context.deviceBacked) return;
+    std::lock_guard deviceLock(context.deviceLock);
+    SDL_AudioDeviceID current = 0;
+    {
+        std::lock_guard lock(context.lock);
+        if (context.destroyed) return;
+        current = context.device;
+    }
+    const auto now = Clock::now();
+    bool replace = current == 0 ? now >= context.nextDeviceRetry : SDL_GetAudioDeviceStatus(current) == SDL_AUDIO_STOPPED;
+    if (!replace && current != 0 && !context.defaultOutput.empty() && now >= context.nextDefaultOutputCheck) {
+        context.nextDefaultOutputCheck = now + DEFAULT_OUTPUT_CHECK;
+        const auto name = SdlDefaultOutputDeviceName();
+        replace = !name.empty() && name != context.defaultOutput;
+    }
+    if (!replace) return;
+    if (current != 0) {
+        {
+            std::lock_guard lock(context.lock);
+            context.device = 0;
+            context.publishedQueueLevel.store(UNPUBLISHED_QUEUE_LEVEL, std::memory_order_release);
+        }
+        CloseDevice(current);
+    }
+    context.defaultOutput.clear();
+    const auto device = OpenDevice(context);
+    if (device == 0) context.nextDeviceRetry = Clock::now() + DEFAULT_OUTPUT_CHECK;
+    std::lock_guard lock(context.lock);
+    context.device = device;
 }
 
 static void OpenPadDevice(AudioOut2Context& context) {
@@ -153,6 +244,7 @@ static void OpenPadDevice(AudioOut2Context& context) {
             APS5_LOG_ERR("AudioOut2: could not open the controller sound card '%s': %s", name.c_str(), SDL_GetError());
             return;
         }
+        context.hasPadDevice.store(true, std::memory_order_release);
         context.padLayout = layout;
         context.padMix.assign(static_cast<std::size_t>(context.grain) * AUDIO_OUT2_PAD_CHANNELS, 0.0f);
         context.padFrames.assign(static_cast<std::size_t>(context.grain) * layout.channels, 0.0f);
@@ -168,6 +260,7 @@ static void ClosePadDevice(AudioOut2Context& context) {
         SDL_CloseAudioDevice(context.padDevice);
     }
     context.padDevice = 0;
+    context.hasPadDevice.store(false, std::memory_order_release);
 }
 
 static void UpdatePadDevice(AudioOut2Context& context, Clock::time_point now) {
@@ -182,7 +275,7 @@ static void UpdatePadDevice(AudioOut2Context& context, Clock::time_point now) {
 }
 
 static void QueuePadGrain(AudioOut2Context& context) {
-    AudioOut2WritePadFrames(context.padMix.data(), context.padLayout, context.padFrames.data(), context.grain);
+    AudioOut2WritePadFrames(context.padMix.data(), context.padLayout, context.padFrames.data(), context.grain, Pad::RumblePercent());
     const auto frameBytes = static_cast<std::uint32_t>(context.padLayout.channels * sizeof(float));
     const auto grainBytes = context.grain * frameBytes;
     const auto cushionBytes = CUSHION_MS * (AUDIO_OUT2_SAMPLE_RATE / 1000) * frameBytes;
@@ -212,24 +305,40 @@ static void Render(AudioOut2Context& context, const AudioOut2Grain& grain) {
     if (pad != nullptr) {
         AudioOut2FinishPadMix(pad, context.grain);
         if (context.padDevice != 0) QueuePadGrain(context);
-        else {
+        else if (PadHapticStreamOpen_nid_postfix()) {
+            PadSubmitHapticFrames_nid_postfix(pad + AUDIO_OUT2_PAD_VIBRATION_LEFT, pad + AUDIO_OUT2_PAD_VIBRATION_RIGHT, AUDIO_OUT2_PAD_CHANNELS, context.grain, AUDIO_OUT2_SAMPLE_RATE);
+        } else {
             const auto rumble = AudioOut2RumbleFromPadFrames(pad, context.grain);
             PadSubmitAudioHaptics_nid_postfix(rumble[0], rumble[1]);
         }
     }
 }
 
+static void QueuePendingGrain(AudioOut2Context& context) {
+    Render(context, context.pendingGrains.front());
+    context.pendingGrains.pop_front();
+    context.pendingSince.pop_front();
+    if (PendingMs(context) > MAX_QUEUED_MS) ++context.dropped;
+    else context.output.insert(context.output.end(), context.mix.begin(), context.mix.end());
+}
+
 static void DeviceCallback(void* userdata, Uint8* stream, int length) {
     auto& context = *static_cast<AudioOut2Context*>(userdata);
-    std::lock_guard lock(context.lock);
+    std::unique_lock lock(context.lock);
+    const QueueLevelPublisher publication{context, lock};
     auto* out = reinterpret_cast<float*>(stream);
     const auto samples = static_cast<std::size_t>(length) / sizeof(float);
     const auto cushionSamples = static_cast<std::size_t>(CushionGrains(context)) * context.grain * AUDIO_OUT2_OUTPUT_CHANNELS;
-    if (context.priming && context.output.size() >= cushionSamples) context.priming = false;
+    const bool inputIdle = Clock::now() - context.lastPush >= std::chrono::milliseconds(CUSHION_MS);
+    if (inputIdle) {
+        while (!context.pendingGrains.empty()) QueuePendingGrain(context);
+    }
+    if (context.priming && (context.output.size() >= cushionSamples || (inputIdle && !context.output.empty()))) context.priming = false;
     const auto count = context.priming ? 0 : std::min(samples, context.output.size());
     std::copy_n(context.output.begin(), count, out);
     context.output.erase(context.output.begin(), context.output.begin() + static_cast<std::ptrdiff_t>(count));
     std::fill(out + count, out + samples, 0.0f);
+    context.hostGain.Apply(out, samples / AUDIO_OUT2_OUTPUT_CHANNELS, AUDIO_OUT2_OUTPUT_CHANNELS, HostVolumeGain_nid_no_patch());
     if (count < samples && !context.priming) {
         context.priming = true;
         context.primes++;
@@ -256,30 +365,55 @@ static void TraceSummary(AudioOut2Context& context, Clock::time_point now) {
     context.summaryPeak = 0.0f;
 }
 
+static Clock::time_point WaitForRoom(AudioOut2Context& context, std::unique_lock<std::mutex>& lock) {
+    constexpr auto stepUs = std::chrono::microseconds(FULL_WAIT_STEP).count();
+    auto now = Now(context);
+    const auto waitStart = now;
+    while (!context.destroyed && QueueLevel(context, now) >= context.queueDepth && now - waitStart <= FULL_WAIT_TIMEOUT) {
+#ifdef _WIN32
+        const bool timerOnly = context.device != 0;
+#endif
+        lock.unlock();
+#ifdef _WIN32
+        if (timerOnly) {
+            PreciseSleepWaitableTimerWithHandle(PreciseWaitThreadTimer(), stepUs * 10ULL);
+        } else
+#endif
+        {
+            PreciseSleepUs(stepUs);
+        }
+        lock.lock();
+        now = Now(context);
+    }
+    return now;
+}
+
 extern "C" {
 
 int APS5_VABI sceAudioOut2ContextAdvance(AudioOut2ContextHandle ctx) try {
     const AudioOutCall call;
-    auto* context = FromHandle(ctx);
+    const auto context = AudioOut2FindContext(ctx);
     if (!context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
-    std::lock_guard lock(context->lock);
-    if (context->device != 0) {
-        if (context->advancedGrains.size() >= ADVANCED_GRAINS_MAX) throw std::runtime_error("AudioOut2: more than 16 completed grains await a push");
-        if (!context->advancedMode) {
-            while (!context->pendingGrains.empty()) {
-                Render(*context, context->pendingGrains.front());
-                context->output.insert(context->output.end(), context->mix.begin(), context->mix.end());
-                context->pendingGrains.pop_front();
-                context->pendingSince.pop_front();
-            }
-            context->advancedMode = true;
+    std::unique_lock lock(context->lock);
+    if (context->destroyed) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+    const QueueLevelPublisher publication{*context, lock};
+    if (context->device != 0 && !context->advancedMode) {
+        while (!context->pendingGrains.empty()) {
+            Render(*context, context->pendingGrains.front());
+            context->output.insert(context->output.end(), context->mix.begin(), context->mix.end());
+            context->pendingGrains.pop_front();
+            context->pendingSince.pop_front();
         }
+        context->advancedMode = true;
+    }
+    if (context->advancedMode) {
+        if (context->device == 0 && context->advancedGrains.size() >= context->queueDepth) context->advancedGrains.pop_front();
         context->advancedGrains.push_back(AudioOut2CaptureGrain(*context, true));
         context->grainReady.notify_one();
     }
     context->advances++;
     context->summaryAdvances++;
-    if (context->advances <= CALL_TRACE_FULL) AUDIOOUT2_TRACE("t=%.3f Advance ctx %p (pushes so far %llu)\n", AudioOut2TraceSeconds(), static_cast<void*>(context), static_cast<unsigned long long>(context->pushes));
+    if (context->advances <= CALL_TRACE_FULL) AUDIOOUT2_TRACE("t=%.3f Advance ctx %p (pushes so far %llu)\n", AudioOut2TraceSeconds(), static_cast<void*>(context.get()), static_cast<unsigned long long>(context->pushes));
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
@@ -287,74 +421,115 @@ int APS5_VABI sceAudioOut2ContextAdvance(AudioOut2ContextHandle ctx) try {
 
 int APS5_VABI sceAudioOut2ContextCreate(const AudioOut2ContextParam* params, void* buffer, size_t buffer_size, AudioOut2ContextHandle* ctx) {
     if (!params || !ctx) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
-    auto* context = new AudioOut2Context();
-    context->grain = params->num_grains ? params->num_grains : AUDIO_OUT2_DEFAULT_GRAIN;
-    context->queueDepth = params->queue_depth ? params->queue_depth : 1;
+    AudioOut2ContextParam guestParams{};
+    if (!GuestCopyIn_nid_no_patch(&guestParams, params, sizeof(guestParams))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+    if (guestParams.num_grains > MAX_GRAIN) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+    const float padSpeakerFallbackGain = AudioPadSpeakerFallbackGain();
+    const std::shared_ptr<AudioOut2Context> context(new AudioOut2Context(), [](AudioOut2Context* unused) {
+        CloseDevice(unused->device);
+        delete unused;
+    });
+    context->padSpeakerFallbackGain = padSpeakerFallbackGain;
+    context->grain = guestParams.num_grains ? guestParams.num_grains : AUDIO_OUT2_DEFAULT_GRAIN;
+    context->queueDepth = guestParams.queue_depth ? guestParams.queue_depth : 1;
     context->playHead = Clock::now();
     context->mix.assign(static_cast<std::size_t>(context->grain) * AUDIO_OUT2_OUTPUT_CHANNELS, 0.0f);
     AUDIOOUT2_TRACE("t=%.3f ContextCreate: max_ports=%u max_object_ports=%u guarantee_object_ports=%u queue_depth=%u num_grains=%u flags=0x%x buffer=%p size=%zu -> ctx %p: %u-sample grains (%.2f ms), %u queued, %u Hz stereo float output\n",
-        AudioOut2TraceSeconds(), params->max_ports, params->max_object_ports, params->guarantee_object_ports, params->queue_depth, params->num_grains, params->flags, buffer, buffer_size,
-        static_cast<void*>(context), context->grain, 1000.0 * context->grain / AUDIO_OUT2_SAMPLE_RATE, context->queueDepth, AUDIO_OUT2_SAMPLE_RATE);
-    OpenDevice(*context);
-    *ctx = reinterpret_cast<AudioOut2ContextHandle>(context);
+        AudioOut2TraceSeconds(), guestParams.max_ports, guestParams.max_object_ports, guestParams.guarantee_object_ports, guestParams.queue_depth, guestParams.num_grains, guestParams.flags, buffer, buffer_size,
+        static_cast<void*>(context.get()), context->grain, 1000.0 * context->grain / AUDIO_OUT2_SAMPLE_RATE, context->queueDepth, AUDIO_OUT2_SAMPLE_RATE);
+    const auto device = OpenDevice(*context);
+    {
+        std::lock_guard deviceState(context->lock);
+        context->device = device;
+        context->deviceBacked = true;
+        if (device == 0) {
+            context->nextDeviceRetry = Clock::now() + DEFAULT_OUTPUT_CHECK;
+            context->publishedQueueLevel.store(UNPUBLISHED_QUEUE_LEVEL, std::memory_order_release);
+        }
+    }
+    const auto handle = reinterpret_cast<AudioOut2ContextHandle>(context.get());
+    std::lock_guard lock(g_contextsLock);
+    if (!GuestCopyOut_nid_no_patch(ctx, &handle, sizeof(handle))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+    g_contexts.emplace(handle, context);
     return 0;
 }
 
 int APS5_VABI sceAudioOut2ContextDestroy(AudioOut2ContextHandle ctx) try {
     const AudioOutCall call;
-    auto* context = FromHandle(ctx);
-    if (!context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
-    AUDIOOUT2_TRACE("t=%.3f ContextDestroy ctx %p after %llu pushes\n", AudioOut2TraceSeconds(), static_cast<void*>(context), static_cast<unsigned long long>(context->pushes));
+    std::shared_ptr<AudioOut2Context> context;
+    {
+        std::lock_guard lock(g_contextsLock);
+        const auto found = g_contexts.find(ctx);
+        if (found == g_contexts.end()) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+        context = std::move(found->second);
+        g_contexts.erase(found);
+    }
     SDL_AudioDeviceID device = 0;
     {
+        std::lock_guard deviceLock(context->deviceLock);
         std::lock_guard lock(context->lock);
+        AUDIOOUT2_TRACE("t=%.3f ContextDestroy ctx %p after %llu pushes\n", AudioOut2TraceSeconds(), static_cast<void*>(context.get()), static_cast<unsigned long long>(context->pushes));
+        context->destroyed = true;
         device = std::exchange(context->device, 0);
         ClosePadDevice(*context);
+        context->grainReady.notify_all();
     }
     CloseDevice(device);
     AudioOut2ReleasePorts(*context);
-    delete context;
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
 
 int APS5_VABI sceAudioOut2ContextGetQueueLevel(AudioOut2ContextHandle ctx, uint32_t* queue_level, uint32_t* available_queue) {
-    auto* context = FromHandle(ctx);
+    const auto context = AudioOut2FindContext(ctx);
     if (!context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+    const auto copyOutput = [](std::uint32_t* destination, std::uint32_t value) {
+        if (!destination) return true;
+        const int savedErrno = errno;
+        const bool copied = GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
+        errno = savedErrno;
+        return copied;
+    };
+    if (context->deviceBacked && !AudioOut2TraceEnabled()) {
+        const auto level = context->publishedQueueLevel.load(std::memory_order_acquire);
+        if (level != UNPUBLISHED_QUEUE_LEVEL) {
+            if (!copyOutput(queue_level, level) || !copyOutput(available_queue, context->queueDepth - level))
+                return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+            return 0;
+        }
+    }
     std::lock_guard lock(context->lock);
-    const auto level = QueueLevel(*context, Clock::now());
-    if (queue_level) *queue_level = level;
-    if (available_queue) *available_queue = context->queueDepth - level;
+    const auto level = std::min(context->queueDepth, QueueLevel(*context, Now(*context)) + static_cast<std::uint32_t>(context->advancedGrains.size()));
+    if (!copyOutput(queue_level, level) || !copyOutput(available_queue, context->queueDepth - level))
+        return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
     context->queueLevelPolls++;
     context->summaryPolls++;
-    if (context->queueLevelPolls <= CALL_TRACE_FULL) AUDIOOUT2_TRACE("t=%.3f GetQueueLevel ctx %p -> level %u, available %u\n", AudioOut2TraceSeconds(), static_cast<void*>(context), level, context->queueDepth - level);
+    if (context->queueLevelPolls <= CALL_TRACE_FULL) AUDIOOUT2_TRACE("t=%.3f GetQueueLevel ctx %p -> level %u, available %u\n", AudioOut2TraceSeconds(), static_cast<void*>(context.get()), level, context->queueDepth - level);
     return 0;
 }
 
 int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t blocking) try {
     const AudioOutCall call;
-    auto* context = FromHandle(ctx);
+    const auto context = AudioOut2FindContext(ctx);
     if (!context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+    UpdateMainDevice(*context);
     std::unique_lock lock(context->lock);
-    auto now = Clock::now();
-    const auto waitStart = now;
-    while (QueueLevel(*context, now) >= context->queueDepth) {
-        if (!blocking) {
-            context->fullRejects++;
-            if (context->fullRejects <= CALL_TRACE_FULL) AUDIOOUT2_TRACE("t=%.3f Push ctx %p non-blocking on a full queue (%u): rejected\n", AudioOut2TraceSeconds(), static_cast<void*>(context), context->queueDepth);
-            return SCE_AUDIO_OUT2_ERROR_QUEUE_FULL;
-        }
-        if (now - waitStart > FULL_WAIT_TIMEOUT) break;
-        lock.unlock();
-        PreciseSleepUs(std::chrono::microseconds(FULL_WAIT_STEP).count());
-        lock.lock();
-        now = Clock::now();
+    if (context->destroyed) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+    const QueueLevelPublisher publication{*context, lock};
+    auto now = Now(*context);
+    if (!blocking && QueueLevel(*context, now) >= context->queueDepth) {
+        context->fullRejects++;
+        if (context->fullRejects <= CALL_TRACE_FULL) AUDIOOUT2_TRACE("t=%.3f Push ctx %p non-blocking on a full queue (%u): rejected\n", AudioOut2TraceSeconds(), static_cast<void*>(context.get()), context->queueDepth);
+        return SCE_AUDIO_OUT2_ERROR_QUEUE_FULL;
     }
+    if (blocking) now = WaitForRoom(*context, lock);
+    if (context->destroyed) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
     if (context->advancedMode && context->advancedGrains.empty()) {
         if (!blocking) throw std::runtime_error("AudioOut2: a non-blocking push without a rendered grain is not implemented");
-        if (!context->grainReady.wait(lock, LibcShutdownToken_nid_postfix(), [&] { return !context->advancedGrains.empty(); })) throw ProcessShutdown{};
-        now = Clock::now();
+        if (!context->grainReady.wait(lock, LibcShutdownToken_nid_postfix(), [&] { return context->destroyed || !context->advancedGrains.empty(); })) throw ProcessShutdown{};
+        if (context->destroyed) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+        now = Now(*context);
         Drain(*context, now);
     }
     context->queued++;
@@ -363,6 +538,7 @@ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t block
     auto grain = context->advancedMode ? std::move(context->advancedGrains.front()) : AudioOut2CaptureGrain(*context);
     if (context->advancedMode) context->advancedGrains.pop_front();
     const auto mixed = static_cast<std::uint32_t>(grain.size());
+    context->lastPush = Clock::now();
     if (context->device == 0) {
         Render(*context, grain);
     } else if (context->advancedMode) {
@@ -375,26 +551,23 @@ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t block
         while (context->pendingGrains.size() >= 2) {
             const auto readAt = context->pendingSince.front() + READ_DELAY;
             if (Clock::now() < readAt) {
+                if (context->device != 0) PublishQueueLevel(*context);
                 lock.unlock();
                 while (Clock::now() < readAt) std::this_thread::yield();
                 lock.lock();
+                if (context->destroyed) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
                 continue;
             }
-            Render(*context, context->pendingGrains.front());
-            context->pendingGrains.pop_front();
-            context->pendingSince.pop_front();
-            if (PendingMs(*context) > MAX_QUEUED_MS) {
-                context->dropped++;
-                continue;
-            }
-            context->output.insert(context->output.end(), context->mix.begin(), context->mix.end());
+            QueuePendingGrain(*context);
         }
     }
+    if (blocking) now = WaitForRoom(*context, lock);
+    if (context->destroyed) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
     context->pushes++;
     context->summaryPushes++;
     if (blocking) context->blockingPushes++;
     if (context->pushes <= CALL_TRACE_FULL) {
-        AUDIOOUT2_TRACE("t=%.3f Push ctx %p blocking=%u: grain from %u ports, hw queue %u/%u, unread %u ms\n", AudioOut2TraceSeconds(), static_cast<void*>(context), blocking,
+        AUDIOOUT2_TRACE("t=%.3f Push ctx %p blocking=%u: grain from %u ports, hw queue %u/%u, unread %u ms\n", AudioOut2TraceSeconds(), static_cast<void*>(context.get()), blocking,
             mixed, QueueLevel(*context, now), context->queueDepth, PendingMs(*context));
     }
     TraceSummary(*context, now);
@@ -404,27 +577,55 @@ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t block
 }
 
 int APS5_VABI sceAudioOut2ContextQueryMemory(const AudioOut2ContextParam* params, size_t* memory_size) {
-    if (!params || !memory_size) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
-    *memory_size = CONTEXT_MEMORY;
-    return 0;
+    if (!params) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+    if (!memory_size) return static_cast<int>(0x80268001);
+    const int savedErrno = errno;
+    static_assert(offsetof(AudioOut2ContextParam, max_ports) == 0);
+    std::uint32_t maxPorts = 0;
+    if (!GuestCopyIn_nid_no_patch(&maxPorts, params, sizeof(maxPorts))) {
+        errno = savedErrno;
+        return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+    }
+    const std::size_t size = CONTEXT_MEMORY_BASE + CONTEXT_MEMORY_PER_PORT * maxPorts;
+    const bool copied = GuestCopyOut_nid_no_patch(memory_size, &size, sizeof(size));
+    errno = savedErrno;
+    return copied ? 0 : SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
 }
 
 int APS5_VABI sceAudioOut2ContextResetParam(AudioOut2ContextParam* params) {
     if (!params) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
-    std::memset(params, 0, sizeof(*params));
-    params->max_ports = DEFAULT_MAX_PORTS;
-    params->queue_depth = 1;
-    params->num_grains = AUDIO_OUT2_DEFAULT_GRAIN;
-    return 0;
+    AudioOut2ContextParam defaults{};
+    defaults.max_ports = DEFAULT_MAX_PORTS;
+    defaults.queue_depth = 1;
+    defaults.num_grains = AUDIO_OUT2_DEFAULT_GRAIN;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(params, &defaults, sizeof(defaults));
+    errno = savedErrno;
+    return copied ? 0 : SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
 }
 
 int APS5_VABI sceAudioOut2ContextSetAttributes(AudioOut2ContextHandle ctx, const AudioOut2Attribute* attributes, uint32_t num) {
-    auto* context = FromHandle(ctx);
-    if (!context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
-    if (!attributes && num != 0) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+    const auto context = AudioOut2FindContext(ctx);
+    if (!context && ctx != 0) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+    constexpr int ErrorInvalidParam = static_cast<int>(0x80268001);
+    if (!attributes) return ErrorInvalidParam;
     for (uint32_t index = 0; index < num; index++) {
-        AUDIOOUT2_TRACE("t=%.3f ContextSetAttributes ctx %p: id=0x%x size=%zu value=%p (ignored)\n", AudioOut2TraceSeconds(), static_cast<void*>(context), attributes[index].attribute_id, attributes[index].value_size, attributes[index].value);
+        AudioOut2Attribute attribute{};
+        const auto address = reinterpret_cast<std::uintptr_t>(attributes) + static_cast<std::size_t>(index) * sizeof(attribute);
+        if (!GuestCopyIn_nid_no_patch(&attribute, reinterpret_cast<const void*>(address), sizeof(attribute))) return ErrorInvalidParam;
+        const auto id = attribute.attribute_id;
+        if (id == 0 || id == 3 || id == 4 || id == 0x100 || id == 0xffffffffu) return ErrorInvalidParam;
+        if (id == 2 && (attribute.value == nullptr || attribute.value_size == 0)) return ErrorInvalidParam;
+        AUDIOOUT2_TRACE("t=%.3f ContextSetAttributes ctx %p: id=0x%x size=%zu value=%p (ignored)\n", AudioOut2TraceSeconds(), static_cast<void*>(context.get()), attribute.attribute_id, attribute.value_size, attribute.value);
     }
+    return 0;
+}
+
+int APS5_VABI sceAudioOut2ContextBedWrite(AudioOut2ContextHandle ctx, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5, uint32_t layout, uint8_t flag) {
+    constexpr int ErrorInvalidParam = static_cast<int>(0x80268001);
+    (void)arg2; (void)arg3; (void)arg4; (void)arg5; (void)layout; (void)flag;
+    if (!AudioOut2FindContext(ctx)) return ErrorInvalidParam;
+    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 

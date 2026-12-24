@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -31,6 +32,8 @@ constexpr std::uint32_t ReductionMin = 1;
 constexpr std::uint32_t ReductionMax = 2;
 constexpr std::uint32_t FilterPoint = 0;
 constexpr std::uint32_t FilterBilinear = 1;
+constexpr std::uint32_t FilterAnisoBilinear = 3;
+constexpr std::uint32_t Aniso2x = 1;
 constexpr std::uint32_t MipNone = 0;
 constexpr std::uint32_t MipPoint = 1;
 constexpr std::uint32_t MipLinear = 2;
@@ -67,6 +70,7 @@ struct Sampler {
     std::uint32_t reduction;
     std::uint32_t filter;
     std::uint32_t mip;
+    std::uint32_t anisoRatio = 0;
 };
 
 std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t bytes) {
@@ -89,7 +93,7 @@ std::array<std::uint32_t, 8> TextureDescriptor(std::uint32_t format, const void*
 }
 
 std::array<std::uint32_t, 4> SamplerDescriptor(const Sampler& sampler) {
-    return {0x92u | (sampler.reduction << 29u), 0x00fff000u, (sampler.filter << 20u) | (sampler.filter << 22u) | (1u << 24u) | (sampler.mip << 26u), 0u};
+    return {0x92u | (sampler.anisoRatio << 9u) | (sampler.reduction << 29u), 0x00fff000u, (sampler.filter << 20u) | (sampler.filter << 22u) | (1u << 24u) | (sampler.mip << 26u), 0u};
 }
 
 void FillTexels() {
@@ -139,14 +143,14 @@ bool Safe(float coordinate) {
     return true;
 }
 
-void FillInput() {
+void FillInput(float evenLod, float oddLod) {
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         const float u = (static_cast<float>((tid * 5u + 1u) % 12u) - 1.7f) / 8.0f;
         const float v = (static_cast<float>((tid * 7u + 3u) % 12u) - 1.7f) / 8.0f;
         Require(Safe(u) && Safe(v), "image sample reduction: thread " + std::to_string(tid) + " samples too close to a texel boundary");
         Input[tid * 3u + 0u] = u;
         Input[tid * 3u + 1u] = v;
-        Input[tid * 3u + 2u] = tid % 2u == 0u ? 0.25f : 0.75f;
+        Input[tid * 3u + 2u] = tid % 2u == 0u ? evenLod : oddLod;
     }
 }
 
@@ -174,7 +178,12 @@ float Expected(std::uint32_t tid, const Sampler& sampler) {
             for (int dx = 0; dx < 2; ++dx) footprint.push_back(Texel(level, x + dx, y + dy));
         }
     };
-    gather(sampler.mip == MipPoint && lod > 0.5f ? 1u : 0u);
+    if (sampler.mip == MipLinear) {
+        gather(0u);
+        gather(1u);
+    } else {
+        gather(sampler.mip == MipPoint && lod > 0.5f ? 1u : 0u);
+    }
     return sampler.reduction == ReductionMin ? *std::min_element(footprint.begin(), footprint.end()) : *std::max_element(footprint.begin(), footprint.end());
 }
 
@@ -233,7 +242,7 @@ void Gather(AgcDriver::VulkanDevice& device, const Sampler& sampler, const char*
     }
 }
 
-std::uint32_t PairedSamplers(const ShaderRecompiler::RecompileResult& result, std::uint32_t format) {
+std::uint64_t PairedSamplers(const ShaderRecompiler::RecompileResult& result, std::uint32_t format) {
     for (const auto& binding : result.bindings) {
         if (binding.kind != ShaderRecompiler::DescriptorKind::SampledImage) continue;
         for (std::uint32_t element = 0; element < binding.count; ++element) {
@@ -282,7 +291,7 @@ int main() {
         if (!device) return VulkanTestSkipped;
         FillTexels();
         FillColors();
-        FillInput();
+        FillInput(0.25f, 0.75f);
         const Sampler minBilinear{ReductionMin, FilterBilinear, MipPoint};
         const auto loaded = Compile(*device, Format32Float, minBilinear, LoadedCode);
         Require(PairedSamplers(loaded, Format32Float) == 1u && PairedSamplers(loaded, Format8888UNorm) == 0u, "image_load of 8_8_8_8 next to a min sampler: wrong image-sampler pairs");
@@ -301,8 +310,27 @@ int main() {
         Run(*device, {ReductionMax, FilterPoint, MipPoint}, "max, point, point mip");
         Run(*device, {ReductionMin, FilterBilinear, MipNone}, "min, bilinear, no mip");
         Run(*device, {ReductionMax, FilterPoint, MipNone}, "max, point, no mip");
+        Run(*device, {ReductionMin, FilterAnisoBilinear, MipNone, Aniso2x}, "min, 2x anisotropic bilinear, no mip");
+        Run(*device, {ReductionMax, FilterAnisoBilinear, MipNone, Aniso2x}, "max, 2x anisotropic bilinear, no mip");
         Gather(*device, {ReductionMin, FilterBilinear, MipPoint}, "gather4_lz, min");
         Gather(*device, {ReductionMax, FilterBilinear, MipPoint}, "gather4_lz, max");
+        FillInput(0.25f, 0.375f);
+        const bool lavapipe = device->DriverId() == VK_DRIVER_ID_MESA_LLVMPIPE;
+        for (const auto& [sampler, name] : {std::pair{Sampler{ReductionMin, FilterBilinear, MipLinear}, "min, bilinear, linear mip"}, std::pair{Sampler{ReductionMax, FilterBilinear, MipLinear}, "max, bilinear, linear mip"},
+                                            std::pair{Sampler{ReductionMin, FilterPoint, MipLinear}, "min, point, linear mip"}, std::pair{Sampler{ReductionMax, FilterPoint, MipLinear}, "max, point, linear mip"}}) {
+            if (!lavapipe) {
+                Run(*device, sampler, name);
+                continue;
+            }
+            std::string refusal;
+            try {
+                Run(*device, sampler, name);
+            } catch (const std::exception& error) {
+                refusal = error.what();
+            }
+            Require(refusal.find("lavapipe does not reduce across both levels") != std::string::npos, std::string(name) + " on lavapipe was not refused: " + refusal);
+        }
+        FillInput(0.25f, 0.75f);
         RunWithColors(*device, loaded, LoadedCode, false, "min 32_FLOAT, image_load 8_8_8_8");
         try {
             RunWithColors(*device, sampled, SampledCode, true, "min 32_FLOAT and 8_8_8_8");

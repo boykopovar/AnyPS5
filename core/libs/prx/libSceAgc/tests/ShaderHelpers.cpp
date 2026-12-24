@@ -1,18 +1,17 @@
+#include "prx/libSceAgc/Shader/include/LinkShaders.hpp"
 #include "SceShaders.hpp"
 #include "prx/libSceAgc/Shader/include/PrimState.hpp"
 #include "prx/libSceAgc/Shader/include/InterpolantMapping.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
+#include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <iostream>
-
-extern "C" int APS5_VABI sceAgcLinkShaders(ShaderRegister*, ShaderRegister*, const void*, const Shader*, const Shader*, std::uint32_t);
-extern "C" int APS5_VABI sceAgcCreatePrimState(ShaderRegister*, ShaderRegister*, const Shader*, const Shader*, std::uint32_t);
-extern "C" int APS5_VABI sceAgcCreateInterpolantMapping_0100(ShaderRegister*, const Shader*, const Shader*);
 
 namespace {
 std::array<ShaderRegister, 2> preparedContext;
@@ -72,6 +71,73 @@ void HandBuiltUserVgprRegister() {
     try { static_cast<void>(sceAgcCreatePrimState(context.data(), primitive.data(), nullptr, &preRaster, 4)); }
     catch (const std::runtime_error& error) { message = error.what(); }
     Require(message.find("GE_CNTL") != std::string::npos && message.find("0x25c") != std::string::npos);
+}
+
+void UpdatedPrimitiveType() {
+    using namespace ShaderRegs;
+    std::array<ShaderRegister, 2> context{ShaderRegister{VGT_SHADER_STAGES_EN, 0x2412010u}, ShaderRegister{VGT_GS_OUT_PRIM_TYPE, 0xa5a5a5a0u}};
+    std::array<ShaderRegister, 3> primitive{ShaderRegister{GE_CNTL, 0x100u}, ShaderRegister{GE_USER_VGPR1, 0}, ShaderRegister{VGT_PRIMITIVE_TYPE, 0x5a5a5a40u}};
+    Require(sceAgcUpdatePrimState(context.data(), primitive.data(), static_cast<std::uint32_t>(PrimitiveType::LineStrip)) == 0);
+    Require(context[1].value == (0xa5a5a5a0u | static_cast<std::uint32_t>(GsOutputPrimitiveType::Lines)) && primitive[2].value == (0x5a5a5a40u | 3u));
+    Require(context[0].offset == VGT_SHADER_STAGES_EN && context[0].value == 0x2412010u && context[1].offset == VGT_GS_OUT_PRIM_TYPE);
+    Require(primitive[0].value == 0x100u && primitive[1].value == 0 && primitive[2].offset == VGT_PRIMITIVE_TYPE);
+    Require(sceAgcUpdatePrimState(context.data(), nullptr, static_cast<std::uint32_t>(PrimitiveType::RectList)) == 0);
+    Require(context[1].value == (0xa5a5a5a0u | static_cast<std::uint32_t>(GsOutputPrimitiveType::Rectangle2D)) && primitive[2].value == (0x5a5a5a40u | 3u));
+    Require(sceAgcUpdatePrimState(nullptr, primitive.data(), static_cast<std::uint32_t>(PrimitiveType::TriStrip)) == 0);
+    Require(context[1].value == (0xa5a5a5a0u | static_cast<std::uint32_t>(GsOutputPrimitiveType::Rectangle2D)) && primitive[2].value == (0x5a5a5a40u | 6u));
+    for (const auto stage : {VGT_SHADER_STAGES_GS_BIT, VGT_SHADER_STAGES_HS_BIT}) {
+        context[0].value = 0x2412010u | stage;
+        const auto kept = context[1].value;
+        Require(sceAgcUpdatePrimState(context.data(), primitive.data(), static_cast<std::uint32_t>(PrimitiveType::PointList)) == 0);
+        Require(context[1].value == kept && primitive[2].value == (0x5a5a5a40u | 1u));
+    }
+}
+
+template <typename TAction>
+void RequireRejected(TAction action) {
+    bool rejected = false;
+    try { action(); }
+    catch (const std::runtime_error&) { rejected = true; }
+    Require(rejected);
+}
+
+void UnmappedPrimStatePointers(const Shader& vertex) {
+    using namespace ShaderRegs;
+    auto* unmappedShader = reinterpret_cast<const Shader*>(std::uintptr_t{0x10});
+    auto* unmappedRegs = reinterpret_cast<ShaderRegister*>(std::uintptr_t{0x10});
+    std::array<ShaderRegister, 2> context{ShaderRegister{0xdeadbeef, 0xdeadbeef}, ShaderRegister{0xdeadbeef, 0xdeadbeef}};
+    std::array<ShaderRegister, 3> primitive{ShaderRegister{0xdeadbeef, 0xdeadbeef}, ShaderRegister{0xdeadbeef, 0xdeadbeef}, ShaderRegister{0xdeadbeef, 0xdeadbeef}};
+    preparations = 0;
+    RequireRejected([&] { sceAgcCreatePrimState(context.data(), primitive.data(), nullptr, unmappedShader, 7); });
+    RequireRejected([&] { sceAgcCreatePrimState(context.data(), primitive.data(), unmappedShader, &vertex, 7); });
+    Shader unreadableSpecials = vertex;
+    unreadableSpecials.specials = reinterpret_cast<ShaderSpecialRegs*>(std::uintptr_t{0x10});
+    RequireRejected([&] { sceAgcCreatePrimState(context.data(), primitive.data(), nullptr, &unreadableSpecials, 7); });
+    Require(preparations == 0);
+    for (const auto value : context) Require(value.value == 0xdeadbeef);
+    for (const auto value : primitive) Require(value.value == 0xdeadbeef);
+    static const std::array<ShaderRegister, 2> readOnlyContext{ShaderRegister{VGT_SHADER_STAGES_EN, 0}, ShaderRegister{VGT_GS_OUT_PRIM_TYPE, 0}};
+    static const std::array<ShaderRegister, 3> readOnlyPrimitive{ShaderRegister{GE_CNTL, 0}, ShaderRegister{GE_USER_VGPR_EN, 0}, ShaderRegister{VGT_PRIMITIVE_TYPE, 0}};
+    auto* readOnlyContextRegs = const_cast<ShaderRegister*>(readOnlyContext.data());
+    auto* readOnlyPrimitiveRegs = const_cast<ShaderRegister*>(readOnlyPrimitive.data());
+    RequireRejected([&] { sceAgcCreatePrimState(unmappedRegs, nullptr, nullptr, &vertex, 7); });
+    RequireRejected([&] { sceAgcCreatePrimState(nullptr, unmappedRegs, nullptr, &vertex, 7); });
+    RequireRejected([&] { sceAgcCreatePrimState(readOnlyContextRegs, nullptr, nullptr, &vertex, 7); });
+    RequireRejected([&] { sceAgcCreatePrimState(nullptr, readOnlyPrimitiveRegs, nullptr, &vertex, 7); });
+    RequireRejected([&] { sceAgcUpdatePrimState(unmappedRegs, nullptr, static_cast<std::uint32_t>(PrimitiveType::LineStrip)); });
+    RequireRejected([&] { sceAgcUpdatePrimState(nullptr, unmappedRegs, static_cast<std::uint32_t>(PrimitiveType::LineStrip)); });
+    RequireRejected([&] { sceAgcUpdatePrimState(readOnlyContextRegs, nullptr, static_cast<std::uint32_t>(PrimitiveType::LineStrip)); });
+    RequireRejected([&] { sceAgcUpdatePrimState(nullptr, readOnlyPrimitiveRegs, static_cast<std::uint32_t>(PrimitiveType::LineStrip)); });
+    Require(readOnlyContext[1].value == 0 && readOnlyPrimitive[2].value == 0);
+    preparations = 0;
+    RequireRejected([&] { sceAgcCreatePrimState(context.data(), readOnlyPrimitiveRegs, nullptr, &vertex, 7); });
+    RequireRejected([&] { sceAgcCreatePrimState(context.data(), unmappedRegs, nullptr, &vertex, 7); });
+    RequireRejected([&] { sceAgcCreatePrimState(readOnlyContextRegs, primitive.data(), nullptr, &vertex, 7); });
+    RequireRejected([&] { sceAgcCreatePrimState(unmappedRegs, primitive.data(), nullptr, &vertex, 7); });
+    Require(preparations == 0);
+    for (const auto value : context) Require(value.value == 0xdeadbeef);
+    for (const auto value : primitive) Require(value.value == 0xdeadbeef);
+    Require(readOnlyContext[1].value == 0 && readOnlyPrimitive[2].value == 0);
 }
 }
 
@@ -194,9 +260,13 @@ int main() {
         Require(preparations == 0 && mappings == 0 && links == 0);
         OptionalGeometryOutputRegister(special, vertex, hull);
         HandBuiltUserVgprRegister();
+        UpdatedPrimitiveType();
+        UnmappedPrimStatePointers(vertex);
+        LibcRunShutdown_nid_postfix();
         std::cout << "shader helper preparation tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
+        try { LibcRunShutdown_nid_postfix(); } catch (...) {}
         return 1;
     }
 }

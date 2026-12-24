@@ -1,18 +1,21 @@
 #ifndef CORE_SHADER_RECOMPILIER_SPIRVBACKEND_INCLUDE_SPIRVBACKEND_SPIRVMODULE_HPP
 #define CORE_SHADER_RECOMPILIER_SPIRVBACKEND_INCLUDE_SPIRVBACKEND_SPIRVMODULE_HPP
 
+#include "SpirvBackend/SpirvIdTable.hpp"
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <map>
+#include <optional>
 #include <set>
 #include <span>
 #include <spirv/unified1/spirv.hpp>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 namespace ShaderRecompiler {
@@ -56,8 +59,29 @@ public:
     void AddMemoryModel(std::uint32_t addressingModel, std::uint32_t memoryModel);
     void AddName(std::uint32_t target, const std::string& name);
     void AddFunction(std::span<const std::uint32_t> words);
+    void AddSubgroupBallot(std::uint32_t type, std::uint32_t result, std::uint32_t scope, std::uint32_t predicate);
     void BeginHelperFunction();
     void EndHelperFunction();
+    [[nodiscard]] bool InHelperFunction() const { return inHelperFunction; }
+    void BeginCapture();
+    void EndCapture(std::vector<std::uint32_t>& words);
+    [[nodiscard]] bool Capturing() const { return capturing; }
+    [[nodiscard]] std::span<const std::uint32_t> ExtInstImportWords() const { return extInstImports; }
+    void AppendCaptured(std::span<const std::uint32_t> words);
+    void AbandonCapture() noexcept;
+    void AppendHelperFunction(std::span<const std::uint32_t> words);
+    [[nodiscard]] const std::vector<bool>& ModuleScopeResults() const;
+    [[nodiscard]] std::optional<std::uint32_t> FunctionResultType(std::uint32_t id) const;
+    [[nodiscard]] bool Decorated(std::uint32_t target, std::uint32_t decoration) const;
+    void AppendDecorationKey(std::uint32_t target, std::vector<std::uint32_t>& key) const;
+    [[nodiscard]] bool ValueType(std::uint32_t type) const;
+    void RemoveDecorationsAndNames(std::span<const std::uint32_t> targets);
+    void AllowInliningSingleCalls(std::span<const std::uint32_t> functions);
+    [[nodiscard]] std::size_t FunctionSize() const;
+    void ReplaceFunctionRange(std::size_t offset, std::size_t words, std::vector<std::uint32_t> replacement, std::vector<std::uint32_t> removed);
+    void ApplyFunctionReplacements();
+    [[nodiscard]] std::size_t PendingDeferredPhis() const { return pendingDeferredPhis.size() + unpatchedPhiIncomings; }
+    void InlineFunctions();
     [[nodiscard]] SpirvDeferredPhi AddDeferredPhi(std::uint32_t type, std::uint32_t result, std::size_t incomingCount);
     void PatchDeferredPhi(SpirvDeferredPhi phi, std::size_t incoming, std::uint32_t value, std::uint32_t parent);
 
@@ -141,6 +165,7 @@ public:
 
 private:
     static constexpr std::size_t DeclarationCacheSize = 512;
+    static constexpr std::size_t DeclarationCacheProbes = 8;
     static constexpr std::size_t MaxCachedDeclarationWords = 4;
 
     struct DeclarationSlot {
@@ -162,10 +187,11 @@ private:
     std::uint32_t interned(const std::uint32_t* words, std::uint32_t length, TDeclare&& declare) {
         const auto start = declarationCacheSlot(words, length);
         std::size_t target = start;
-        for (std::size_t probe = 0; probe < DeclarationCacheSize; ++probe) {
-            target = (start + probe) & (DeclarationCacheSize - 1u);
-            auto& slot = declarationCache[target];
+        for (std::size_t probe = 0; probe < DeclarationCacheProbes; ++probe) {
+            const auto index = (start + probe) & (DeclarationCacheSize - 1u);
+            auto& slot = declarationCache[index];
             if (slot.id == 0) {
+                target = index;
                 break;
             }
             if (slot.length == length && std::equal(words, words + length, slot.words.begin())) {
@@ -228,6 +254,9 @@ private:
         const auto offset = section.size();
         appendOperands(section, opcode, operands...);
         const auto wordCount = static_cast<std::uint32_t>(section.size() - offset);
+        if (wordCount > 0xffffu) {
+            throw std::runtime_error("SpirvModule instruction length exceeds maximum SPIR-V word count");
+        }
         section[offset] |= wordCount << spv::WordCountShift;
     }
 
@@ -250,6 +279,7 @@ private:
     std::map<std::vector<std::uint32_t>, std::uint32_t> declarationIds;
     std::array<DeclarationSlot, DeclarationCacheSize> declarationCache = {};
     std::size_t unpatchedPhiIncomings = 0;
+    std::map<std::size_t, std::pair<std::size_t, std::size_t>> pendingDeferredPhis;
     std::vector<std::uint32_t> capabilities;
     std::vector<std::uint32_t> extensions;
     std::vector<std::uint32_t> entryPoints;
@@ -257,7 +287,46 @@ private:
     std::vector<std::uint32_t> globalVariables;
     std::vector<std::uint32_t> functionInstructions;
     std::vector<std::uint32_t> helperFunctionInstructions;
+    struct BlockBallots {
+        std::map<std::array<std::uint32_t, 3>, std::uint32_t> results;
+        std::size_t scanned = 0;
+    };
+    BlockBallots ballots;
+    BlockBallots helperBallots;
+    std::vector<std::uint32_t> capturedInstructions;
+    BlockBallots capturedBallots;
+    void scanBallots();
+    struct Decoration {
+        std::size_t offset = 0;
+        std::size_t previous = 0;
+    };
+    struct ResultIndex {
+        std::array<std::size_t, 6> scanned{};
+        std::vector<bool> moduleScope;
+        std::vector<std::uint32_t> functionTypes;
+        std::size_t annotationsScanned = 0;
+        std::vector<Decoration> decorations;
+        SpirvIdTable<std::size_t> lastDecoration;
+        std::vector<std::size_t> keyOffsets;
+        SpirvIdTable<bool> valueTypes;
+    };
+    mutable ResultIndex resultIndex;
+    SpirvIdTable<bool> droppedTargets;
+    struct FunctionReplacement {
+        std::size_t offset = 0;
+        std::size_t words = 0;
+        std::vector<std::uint32_t> replacement;
+        std::vector<std::uint32_t> removed;
+    };
+    std::vector<FunctionReplacement> functionReplacements;
+    void indexResults() const;
+    void indexAnnotations() const;
+    template<typename TVisitor>
+    void visitDecorations(std::uint32_t target, const TVisitor& visit) const;
+    bool computeValueType(std::uint32_t type) const;
+    bool capturing = false;
     bool inHelperFunction = false;
+    bool inlineFunctions = false;
 };
 
 }
