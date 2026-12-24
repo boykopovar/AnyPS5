@@ -721,7 +721,7 @@ void MarkDccUncompressed(const Context& context, std::uint64_t metaAddress, std:
 }
 
 void RequireConvertedDccClearEncodable(std::uint32_t guestFormat, DccKeys keys) {
-    if (DccClearTextureFormat(guestFormat) == ResolveTextureFormat(guestFormat) && IsConvertedTextureFormat(guestFormat) && (keys == DccKeys::Clear0001 || keys == DccKeys::Clear1110 || (keys == DccKeys::Clear1111 && guestFormat == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format6E4Float)))) throw std::runtime_error(std::string("AGC graphics: DCC clear code ") + DccKeysName(keys) + " of converted texture format " + std::to_string(guestFormat) + " is not implemented");
+    if (DccClearTextureFormat(guestFormat) == ResolveTextureFormat(guestFormat) && IsConvertedTextureFormat(guestFormat) && (keys == DccKeys::Clear0001 || keys == DccKeys::Clear1110 || (keys == DccKeys::Clear1111 && (guestFormat == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format6E4Float) || ShaderRecompiler::IsConvertedSignedTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(guestFormat)))))) throw std::runtime_error(std::string("AGC graphics: DCC clear code ") + DccKeysName(keys) + " of converted texture format " + std::to_string(guestFormat) + " is not implemented");
 }
 
 bool FillDccClear(VkFormat format, DccKeys keys, bool alphaOnMsb, std::span<std::byte> bytes) {
