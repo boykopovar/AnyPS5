@@ -9742,13 +9742,138 @@ void verifyEntryLaneProofRetry() {
     require(failures.empty(), failures.c_str());
 }
 
+enum class LoopMask : std::uint8_t { Join, JoinLeaking, CarriedBit, CarriedWords };
+
+std::vector<std::uint32_t> emitLoopJoinMask(LoopMask shape, std::uint32_t readLane) {
+    using namespace ShaderRecompiler;
+    const bool leaking = shape == LoopMask::JoinLeaking;
+    const bool carried = shape == LoopMask::CarriedBit || shape == LoopMask::CarriedWords;
+    IrProgram program;
+    IrBuilder builder{program};
+    program.SetWaveSize(64);
+    program.Resources().stage = IrShaderStage::Pixel;
+    program.Resources().srtPlanComplete = true;
+    program.Resources().resourceTrackingComplete = true;
+    program.Metadata().shaderInfoComplete = true;
+    program.Metadata().bindingLayoutComplete = true;
+    auto& entry = program.CreateBlock();
+    auto& header = program.CreateBlock();
+    auto& chosen = program.CreateBlock();
+    auto& other = program.CreateBlock();
+    auto& join = program.CreateBlock();
+    auto& latch = program.CreateBlock();
+    auto& exit = program.CreateBlock();
+    program.SetEntryBlock(entry);
+    for (IrBlock* block : {&entry, &header, &chosen, &other, &join, &latch, &exit}) {
+        program.BlockOrder().push_back(block);
+        program.Metadata().blockInfo.emplace_back().id = block->Id();
+    }
+    const auto branch = [&](IrBlock& from, IrBlock& to) {
+        auto& info = program.Metadata().blockInfo[from.Id()];
+        info.terminator.kind = TerminatorKind::Branch;
+        info.terminator.trueBlock = to.Id();
+        from.AddBranch(&to);
+    };
+    const auto split = [&](IrBlock& from, IrValue& condition, IrBlock& taken, IrBlock& skipped, IrBlock& merge, IrBlock* continueBlock, bool loopHeader) {
+        auto& info = program.Metadata().blockInfo[from.Id()];
+        info.condition = &condition;
+        info.terminator.kind = TerminatorKind::ConditionalBranch;
+        info.terminator.trueBlock = taken.Id();
+        info.terminator.falseBlock = skipped.Id();
+        info.terminator.mergeBlock = merge.Id();
+        if (continueBlock != nullptr) info.terminator.continueBlock = continueBlock->Id();
+        info.terminator.loopHeader = loopHeader;
+        from.AddBranch(&taken);
+        from.AddBranch(&skipped);
+    };
+    builder.SetInsertionPoint(entry);
+    auto& lane = builder.Emit(IrOpcode::LaneId, IrType::U32, {});
+    auto& runtime = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(16u)});
+    auto& helper = builder.Emit(IrOpcode::GetBuiltin, IrOpcodeType(IrOpcode::GetBuiltin), {&builder.Constant(static_cast<std::uint32_t>(StageInputKind::HelperInvocation)), &builder.Constant(0u)});
+    auto& zero = builder.Constant(0u);
+    auto& active = builder.IEqual(helper, zero);
+    auto& yes = builder.ConstantBool(true);
+    auto& no = builder.ConstantBool(false);
+    auto& activeBallot = builder.Emit(IrOpcode::Ballot, IrType::U32x4, {&active});
+    auto& activeLow = builder.CompositeExtract(activeBallot, 0u);
+    auto& activeHigh = builder.CompositeExtract(activeBallot, 1u);
+    auto& fullBallot = builder.Emit(IrOpcode::Ballot, IrType::U32x4, {&yes});
+    auto& fullLow = builder.CompositeExtract(fullBallot, 0u);
+    auto& fullHigh = builder.CompositeExtract(fullBallot, 1u);
+    branch(entry, header);
+    split(header, runtime, chosen, exit, exit, &latch, true);
+    split(chosen, runtime, join, other, join, nullptr, false);
+    branch(other, join);
+    branch(join, latch);
+    branch(latch, header);
+    auto& junction = carried ? header : join;
+    auto* const first = carried ? &entry : &chosen;
+    auto* const second = carried ? &latch : &other;
+    builder.SetInsertionPoint(junction);
+    auto& tag = builder.Emit(IrOpcode::Phi, IrType::Bool, {});
+    auto& copy = builder.Emit(IrOpcode::Phi, IrType::Bool, {});
+    auto& low = builder.Emit(IrOpcode::Phi, IrType::U32, {});
+    auto& high = builder.Emit(IrOpcode::Phi, IrType::U32, {});
+    tag.AddPhiOperand(first, &yes);
+    tag.AddPhiOperand(second, &no);
+    copy.AddPhiOperand(first, &active);
+    copy.AddPhiOperand(second, &yes);
+    const auto carriedFrom = [&](IrType type, IrValue& before, IrValue& after) -> IrValue& {
+        auto& value = builder.Emit(IrOpcode::Phi, type, {});
+        value.AddPhiOperand(first, &before);
+        value.AddPhiOperand(second, &after);
+        return value;
+    };
+    low.AddPhiOperand(first, leaking || carried ? &activeLow : &fullLow);
+    low.AddPhiOperand(second, carried ? &carriedFrom(IrType::U32, fullLow, zero) : leaking ? &fullLow : &activeLow);
+    high.AddPhiOperand(first, leaking || carried ? &activeHigh : &fullHigh);
+    high.AddPhiOperand(second, carried ? &carriedFrom(IrType::U32, fullHigh, zero) : leaking ? &fullHigh : &activeHigh);
+    auto* const carriedBit = shape == LoopMask::CarriedBit ? &carriedFrom(IrType::Bool, active, carriedFrom(IrType::Bool, yes, no)) : nullptr;
+    auto& below = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(32u)});
+    auto& word = builder.Emit(IrOpcode::SelectU32, IrType::U32, {&below, &low, &high});
+    auto& index = builder.Emit(IrOpcode::BitwiseAnd32, IrType::U32, {&lane, &builder.Constant(31u)});
+    auto& shifted = builder.Emit(IrOpcode::ShiftRightLogical32, IrType::U32, {&word, &index});
+    auto& one = builder.Emit(IrOpcode::BitwiseAnd32, IrType::U32, {&shifted, &builder.Constant(1u)});
+    auto& stored = builder.Emit(IrOpcode::INotEqual32, IrType::Bool, {&one, &zero});
+    auto& mask = builder.Emit(IrOpcode::SelectU1, IrType::Bool, {&tag, &copy, carriedBit != nullptr ? carriedBit : &stored});
+    auto& key = builder.Emit(IrOpcode::SelectU32, IrType::U32, {&mask, &lane, &zero});
+    IrValue* scan = &key;
+    for (const auto control : {0x111u, 0x112u, 0x114u, 0x118u}) {
+        DppMoveFlags flags{};
+        flags.control = control;
+        auto& moved = builder.Emit(IrOpcode::DppMoveU32, IrType::U32, {scan, &yes}, flags);
+        auto& combined = builder.Emit(IrOpcode::BitwiseOr32, IrType::U32, {&moved, scan});
+        scan = &builder.Emit(IrOpcode::DppUpdateU32, IrType::U32, {&combined, scan, &yes}, flags);
+    }
+    PermlaneFlags crossing{};
+    crossing.x16 = true;
+    auto& crossed = builder.Emit(IrOpcode::Permlane16U32, IrType::U32, {scan, &builder.Constant(0xffffffffu), &builder.Constant(0xffffffffu), &yes, scan}, crossing);
+    auto& total = builder.Emit(IrOpcode::BitwiseOr32, IrType::U32, {scan, &crossed});
+    auto& read = builder.Emit(IrOpcode::ReadLane, IrType::U32, {&total, &builder.Constant(readLane)});
+    static_cast<void>(builder.Emit(IrOpcode::ReferenceU32, IrType::Void, {&read}));
+    static constexpr std::array<std::uint32_t, 4> capabilities{spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic};
+    ShaderPixelInputInfo pixel;
+    ShaderStageInputInfo inputs;
+    inputs.pixel = &pixel;
+    CompiledBindingLayout bindings;
+    bindings.layout = program.Metadata().bindings;
+    SpirvTargetOptions target{};
+    target.vulkanVersion = 0x00401000u;
+    target.spirvVersion = 0x00010300u;
+    target.subgroupSize = 32u;
+    target.supportedCapabilities = capabilities;
+    return SpirvEmitter().Emit(program, inputs, bindings, target);
+}
+
 void verifyHalfWaveReduction() {
     using namespace ShaderRecompiler;
     verifyEntryLaneProofRetry();
     static constexpr std::array<std::uint32_t, 5> capabilities{spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic, spv::CapabilityClipDistance};
     static constexpr std::array<std::uint32_t, 6> quadCapabilities{spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic, spv::CapabilityGroupNonUniformQuad, spv::CapabilityClipDistance};
-    const auto pixelWith = [](std::span<const std::uint32_t> code, std::uint32_t subgroupSize, std::span<const std::uint32_t> supported) {
+    static constexpr std::array<std::string_view, 1> demoteExtensions{"SPV_EXT_demote_to_helper_invocation"};
+    const auto pixelWith = [](std::span<const std::uint32_t> code, std::uint32_t subgroupSize, std::span<const std::uint32_t> supported, std::uint8_t quadPixelMask = 0xfu) {
         ShaderPixelStageInfo info{};
+        info.quadPixelMask = quadPixelMask;
         info.inputAddr = PixelInputBit(PixelInput::PositionX);
         info.posX = true;
         info.targetOutputMode[0] = 9u;
@@ -9761,6 +9886,7 @@ void verifyHalfWaveReduction() {
         request.target.spirvVersion = 0x00010300u;
         request.target.subgroupSize = subgroupSize;
         request.target.supportedCapabilities = supported;
+        if (quadPixelMask != 0xfu) request.target.supportedExtensions = demoteExtensions;
         request.layout.pushConstantSizeBytes = 128;
         request.useCache = false;
         return Recompile(request).spirv;
@@ -9856,6 +9982,10 @@ void verifyHalfWaveReduction() {
     };
     require(reductions(pixel(retaggedLoop(0xbe860310u, 0xbe870311u), 32u, true), spv::OpGroupNonUniformBitwiseOr) == 1u, "half-wave reduction: a loop OR scan whose mask register holds the entry EXEC copy on entry and its saved words, written by s_mov_b32, on the back edge did not read lane 31 as a subgroup OR on 32 lanes");
     expectFailure([&] { static_cast<void>(pixel(retaggedLoop(0xbe8603c1u, 0xbe8703c1u), 32u, true)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose mask register holds -1, written by s_mov_b32, on the back edge was proven to exclude helper lanes");
+    require(reductions(emitLoopJoinMask(LoopMask::Join, 31u), spv::OpGroupNonUniformBitwiseOr) == 1u, "half-wave reduction: a loop OR scan whose mask joins the saved EXEC bit and the stored mask words on Phis outside the loop header did not read lane 31 as a subgroup OR on 32 lanes");
+    expectFailure([] { static_cast<void>(emitLoopJoinMask(LoopMask::JoinLeaking, 63u)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose stored mask words hold an active lane on the stored-mask edge was proven to exclude helper lanes");
+    expectFailure([] { static_cast<void>(emitLoopJoinMask(LoopMask::CarriedBit, 63u)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose stored mask bit comes from the previous iteration, where it held every lane, was proven to exclude helper lanes");
+    expectFailure([] { static_cast<void>(emitLoopJoinMask(LoopMask::CarriedWords, 63u)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose stored mask words come from the previous iteration, where they held every lane, was proven to exclude helper lanes");
     auto comparedScan = scan(0u, 0x38000000u, 0x88000000u);
     *std::find(comparedScan.begin(), comparedScan.end(), 0xbe98047eu) = 0x8a986a7eu;
     comparedScan.insert(comparedScan.begin(), 0x7c080080u);
@@ -9986,12 +10116,149 @@ void verifyHalfWaveReduction() {
     require(reductions(wqmUmin, spv::OpGroupNonUniformUMin) == 1u && quadBroadcasts(wqmUmin) >= 4u, "half-wave reduction: a UMin scan of keys under an s_wqm_b64 mask was not combined across each quad and reduced on 32 lanes");
     const auto wqmOr = pixelWith(underWqm(scan(0u, 0x38000000u, 0x88000000u)), 32u, quadCapabilities);
     require(reductions(wqmOr, spv::OpGroupNonUniformBitwiseOr) == 1u && quadBroadcasts(wqmOr) >= 4u, "half-wave reduction: an OR scan of keys under an s_wqm_b64 mask was not combined across each quad and reduced on 32 lanes");
-    expectFailure([&] { static_cast<void>(pixelWith(underWqm(scan(0u, 0x4a000000u, 0x80000000u)), 32u, quadCapabilities)); }, lane63, "half-wave reduction: an IAdd scan of keys under an s_wqm_b64 mask, which a quad combine would count more than once, read lane 63");
+    const auto wqmIAdd = pixelWith(underWqm(scan(0u, 0x4a000000u, 0x80000000u)), 32u, quadCapabilities);
+    require(reductions(wqmIAdd, spv::OpGroupNonUniformIAdd) == 1u && quadBroadcasts(wqmIAdd) >= 8u, "half-wave reduction: an IAdd scan of keys under an s_wqm_b64 mask was not combined across each quad and reduced on 32 lanes");
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+    static_cast<void>(ValidateAndOptimizeSpirv(wqmIAdd, 0x00401000u, 0x00010300u));
+#endif
+    const auto reduceValue = [](std::span<const std::uint32_t> spirv, spv::Op opcode) -> std::uint32_t {
+        for (std::size_t cursor = 5; cursor < spirv.size() && (spirv[cursor] >> 16u) != 0u; cursor += spirv[cursor] >> 16u) {
+            if ((spirv[cursor] & 0xffffu) == static_cast<std::uint32_t>(opcode) && (spirv[cursor] >> 16u) == 6u && spirv[cursor + 4u] == spv::GroupOperationReduce) return spirv[cursor + 5u];
+        }
+        return 0u;
+    };
+    const auto definedBy = [](std::span<const std::uint32_t> spirv, std::uint32_t id, spv::Op opcode) -> std::size_t {
+        for (std::size_t cursor = 5; cursor < spirv.size() && (spirv[cursor] >> 16u) != 0u; cursor += spirv[cursor] >> 16u) {
+            if ((spirv[cursor] >> 16u) >= 3u && (spirv[cursor] & 0xffffu) == static_cast<std::uint32_t>(opcode) && spirv[cursor + 2u] == id) return cursor;
+        }
+        return 0u;
+    };
+    require(definedBy(wqmIAdd, reduceValue(wqmIAdd, spv::OpGroupNonUniformIAdd), spv::OpSelect) != 0u, "half-wave reduction: an IAdd scan of keys under an s_wqm_b64 mask did not reduce one invocation's quad sum");
+    std::vector<std::uint32_t> demoteCapabilities(quadCapabilities.begin(), quadCapabilities.end());
+    demoteCapabilities.push_back(spv::CapabilityDemoteToHelperInvocation);
+    const auto maskedIAdd = pixelWith(underWqm(scan(0u, 0x4a000000u, 0x80000000u)), 32u, demoteCapabilities, 0x2u);
+    const auto electsCoveredLanes = [&definedBy](std::span<const std::uint32_t> spirv) {
+        std::uint32_t helperVariable = 0u;
+        std::uint32_t keepers = 0u;
+        for (std::size_t cursor = 5; cursor < spirv.size() && (spirv[cursor] >> 16u) != 0u; cursor += spirv[cursor] >> 16u) {
+            const auto op = spirv[cursor] & 0xffffu;
+            if (op == spv::OpDecorate && (spirv[cursor] >> 16u) >= 4u && spirv[cursor + 2u] == spv::DecorationBuiltIn && spirv[cursor + 3u] == spv::BuiltInHelperInvocation) helperVariable = spirv[cursor + 1u];
+            if (op != spv::OpGroupNonUniformQuadBroadcast) continue;
+            const auto keep = definedBy(spirv, spirv[cursor + 4u], spv::OpLogicalNot);
+            if (keep == 0u) continue;
+            const auto helper = definedBy(spirv, spirv[keep + 3u], spv::OpLogicalOr);
+            if (helper == 0u) return false;
+            const auto load = definedBy(spirv, spirv[helper + 3u], spv::OpLoad);
+            if (load == 0u || helperVariable == 0u || spirv[load + 3u] != helperVariable || definedBy(spirv, spirv[helper + 4u], spv::OpIEqual) == 0u) return false;
+            ++keepers;
+        }
+        return keepers == 4u;
+    };
+    require(reductions(maskedIAdd, spv::OpGroupNonUniformIAdd) == 1u && electsCoveredLanes(maskedIAdd), "half-wave reduction: an IAdd scan under a partial quad pixel mask could elect a demoted lane to add its quad's sum");
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+    static_cast<void>(ValidateAndOptimizeSpirv(maskedIAdd, 0x00401000u, 0x00010300u));
+#endif
     auto wqmUpperAll = underWqm(umin);
     wqmUpperAll.insert(wqmUpperAll.begin() + 7, 0xbe8703c1u);
-    expectFailure([&] { static_cast<void>(pixelWith(wqmUpperAll, 32u, quadCapabilities)); }, lane63, "half-wave reduction: keys under an s_wqm_b64 mask whose upper word was set to every lane read lane 63");
-    expectFailure([&] { static_cast<void>(pixelWith(helperLoop, 32u, quadCapabilities)); }, lane63, "half-wave reduction: a loop initialized with every lane read lane 63 on a device with quad operations");
-    expectFailure([&] { static_cast<void>(pixelWith(compared, 32u, quadCapabilities)); }, lane63, "half-wave reduction: a scan selected by a compare under the all-lanes EXEC read lane 63 on a device with quad operations");
+    const auto wqmUpper = pixelWith(wqmUpperAll, 32u, quadCapabilities);
+    require(reductions(wqmUpper, spv::OpGroupNonUniformUMin) == 1u && quadBroadcasts(wqmUpper) >= 4u, "half-wave reduction: keys under an s_wqm_b64 mask whose upper word was set to every lane were not combined across each quad and reduced on 32 lanes");
+    const auto loopedHelpers = pixelWith(helperLoop, 32u, quadCapabilities);
+    require(reductions(loopedHelpers, spv::OpGroupNonUniformUMin) == 1u && quadBroadcasts(loopedHelpers) >= 4u, "half-wave reduction: a loop initialized with every lane was not combined across each quad and reduced on 32 lanes on a device with quad operations");
+    const auto compareMasked = pixelWith(compared, 32u, quadCapabilities);
+    require(reductions(compareMasked, spv::OpGroupNonUniformUMin) == 1u && quadBroadcasts(compareMasked) >= 4u, "half-wave reduction: a scan selected by a compare under the all-lanes EXEC was not combined across each quad and reduced on 32 lanes on a device with quad operations");
+    expectFailure([&] { static_cast<void>(pixelWith(underWqm(fmax), 32u, quadCapabilities)); }, lane63, "half-wave reduction: a v_max_f32 scan of keys under an s_wqm_b64 mask read lane 63 on a device with quad operations");
+    const auto evaluateQuadIAdd = [](std::span<const std::uint32_t> spirv, std::span<const std::uint32_t, 32> keys, std::uint32_t helpers, bool helpersParticipate) -> std::uint32_t {
+        std::unordered_map<std::uint32_t, std::size_t> definitions;
+        std::unordered_map<std::uint32_t, std::uint32_t> builtins;
+        for (std::size_t cursor = 5; cursor < spirv.size() && (spirv[cursor] >> 16u) != 0u; cursor += spirv[cursor] >> 16u) {
+            const auto op = spirv[cursor] & 0xffffu;
+            const auto words = spirv[cursor] >> 16u;
+            if (op == spv::OpDecorate && words >= 4u && spirv[cursor + 2u] == spv::DecorationBuiltIn) builtins[spirv[cursor + 1u]] = spirv[cursor + 3u];
+            if (op == spv::OpVariable || op == spv::OpConstant || op == spv::OpLoad || op == spv::OpLogicalNot || op == spv::OpSelect || op == spv::OpIAdd || op == spv::OpIEqual || op == spv::OpINotEqual || op == spv::OpBitwiseAnd || op == spv::OpGroupNonUniformQuadBroadcast || op == spv::OpGroupNonUniformIAdd) {
+                definitions[spirv[cursor + 2u]] = cursor;
+            }
+        }
+        std::uint32_t helperVariable = 0u;
+        for (const auto& [variable, builtin] : builtins) {
+            if (builtin == spv::BuiltInHelperInvocation) helperVariable = variable;
+        }
+        std::set<std::uint32_t> helperLoads;
+        for (const auto& [id, at] : definitions) {
+            if ((spirv[at] & 0xffffu) == spv::OpLoad && spirv[at + 3u] == helperVariable) helperLoads.insert(id);
+        }
+        std::uint32_t keepValue = 0u;
+        for (const auto& [id, at] : definitions) {
+            if ((spirv[at] & 0xffffu) == spv::OpLogicalNot && helperLoads.contains(spirv[at + 3u])) keepValue = id;
+        }
+        std::uint32_t keysId = 0u;
+        std::size_t reduce = 0u;
+        for (std::size_t cursor = 5; cursor < spirv.size() && (spirv[cursor] >> 16u) != 0u; cursor += spirv[cursor] >> 16u) {
+            const auto op = spirv[cursor] & 0xffffu;
+            const auto words = spirv[cursor] >> 16u;
+            if (op == spv::OpGroupNonUniformQuadBroadcast && keysId == 0u && spirv[cursor + 4u] != keepValue) keysId = spirv[cursor + 4u];
+            if (op == spv::OpGroupNonUniformIAdd && words == 6u && spirv[cursor + 4u] == spv::GroupOperationReduce) reduce = cursor;
+        }
+        require(!helperLoads.empty() && keepValue != 0u && keysId != 0u && reduce != 0u, "half-wave reduction: the IAdd value check could not find the quad combine, the helper test and the subgroup reduction");
+        const auto constant = [&](std::uint32_t id) {
+            const auto found = definitions.find(id);
+            require(found != definitions.end() && (spirv[found->second] & 0xffffu) == spv::OpConstant, "half-wave reduction: the IAdd value check met a non-constant quad lane");
+            return spirv[found->second + 3u];
+        };
+        std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> memo;
+        std::function<std::uint32_t(std::uint32_t, std::uint32_t)> value;
+        value = [&](std::uint32_t id, std::uint32_t lane) -> std::uint32_t {
+            if (id == keysId) return keys[lane & 31u];
+            const auto key = std::make_pair(id, lane);
+            if (const auto found = memo.find(key); found != memo.end()) return found->second;
+            const auto defined = definitions.find(id);
+            require(defined != definitions.end(), "half-wave reduction: the IAdd value check met a value it cannot follow");
+            const auto at = defined->second;
+            const auto op = spirv[at] & 0xffffu;
+            std::uint32_t result = 0u;
+            if (op == spv::OpConstant) result = spirv[at + 3u];
+            else if (op == spv::OpLoad) {
+                const auto builtin = builtins.find(spirv[at + 3u]);
+                require(builtin != builtins.end(), "half-wave reduction: the IAdd value check met a load that is not a subgroup input");
+                if (builtin->second == spv::BuiltInHelperInvocation) result = (helpers >> lane) & 1u;
+                else {
+                    require(builtin->second == spv::BuiltInSubgroupLocalInvocationId, "half-wave reduction: the IAdd value check met an unexpected subgroup input");
+                    result = lane;
+                }
+            }
+            else if (op == spv::OpLogicalNot) result = value(spirv[at + 3u], lane) == 0u ? 1u : 0u;
+            else if (op == spv::OpSelect) result = value(spirv[at + 3u], lane) != 0u ? value(spirv[at + 4u], lane) : value(spirv[at + 5u], lane);
+            else if (op == spv::OpIAdd) result = value(spirv[at + 3u], lane) + value(spirv[at + 4u], lane);
+            else if (op == spv::OpBitwiseAnd) result = value(spirv[at + 3u], lane) & value(spirv[at + 4u], lane);
+            else if (op == spv::OpIEqual) result = value(spirv[at + 3u], lane) == value(spirv[at + 4u], lane) ? 1u : 0u;
+            else if (op == spv::OpINotEqual) result = value(spirv[at + 3u], lane) != value(spirv[at + 4u], lane) ? 1u : 0u;
+            else if (op == spv::OpGroupNonUniformQuadBroadcast) result = value(spirv[at + 4u], (lane & ~3u) | (constant(spirv[at + 5u]) & 3u));
+            else {
+                require(op == spv::OpGroupNonUniformIAdd && spirv[at + 4u] == spv::GroupOperationReduce, "half-wave reduction: the IAdd value check met an unexpected operation");
+                for (std::uint32_t other = 0; other < 32u; ++other) {
+                    if (!helpersParticipate && ((helpers >> other) & 1u) != 0u) continue;
+                    result += value(spirv[at + 5u], other);
+                }
+            }
+            memo.emplace(key, result);
+            return result;
+        };
+        return value(spirv[reduce + 2u], 31u);
+    };
+    const auto quadIAddTotal = [](std::span<const std::uint32_t, 32> keys, std::uint32_t helpers) {
+        std::uint32_t total = 0u;
+        for (std::uint32_t quad = 0; quad < 8u; ++quad) {
+            if (((helpers >> (quad * 4u)) & 0xfu) == 0xfu) continue;
+            for (std::uint32_t lane = 0; lane < 4u; ++lane) total += keys[quad * 4u + lane];
+        }
+        return total;
+    };
+    std::array<std::uint32_t, 32> iaddKeys{};
+    for (std::uint32_t lane = 0; lane < 32u; ++lane) iaddKeys[lane] = 0x100u + lane * 0x11u;
+    const auto partialHelpers = (1u << 1u) | (1u << 5u) | (1u << 6u) | (1u << 7u) | (0xfu << 8u) | (1u << 20u) | (1u << 30u);
+    for (const bool helpersParticipate : {false, true}) {
+        require(evaluateQuadIAdd(wqmIAdd, iaddKeys, 0u, helpersParticipate) == quadIAddTotal(iaddKeys, 0u), "half-wave reduction: an IAdd scan of keys under an s_wqm_b64 mask did not sum every lane's key once on a covered wave");
+        require(evaluateQuadIAdd(wqmIAdd, iaddKeys, partialHelpers, helpersParticipate) == quadIAddTotal(iaddKeys, partialHelpers), "half-wave reduction: an IAdd scan of keys under an s_wqm_b64 mask counted a key twice or dropped a quad's keys when quads held helper lanes");
+    }
 }
 
 void verifyEntryLaneProofBudget() {
@@ -13055,6 +13322,24 @@ void verifyUnnormalizedSamplers() {
     const auto proven = [&](const RecompileResult& result, bool expected) {
         return flags(result, DescriptorRole::GuestSamplers) == std::vector<bool>{expected} && flags(result, DescriptorRole::GuestImages) == std::vector<bool>{expected};
     };
+    const auto scaledFlags = [](const RecompileResult& result, DescriptorRole role) {
+        for (const auto& binding : result.bindings) {
+            if (binding.role == role) return role == DescriptorRole::GuestSamplers ? binding.samplerScaledUnnormalized : binding.imageUnnormalizedScaled;
+        }
+        throw std::runtime_error("unnormalized samplers: the program has no sampler or image binding");
+    };
+    const auto scaledProven = [&](const RecompileResult& result, bool expected) {
+        return scaledFlags(result, DescriptorRole::GuestSamplers) == std::vector<bool>{expected} && scaledFlags(result, DescriptorRole::GuestImages) == std::vector<bool>{expected};
+    };
+    const auto spirvHas = [](std::span<const std::uint32_t> words, std::uint32_t wanted) {
+        for (std::size_t cursor = 5; cursor < words.size();) {
+            const auto count = words[cursor] >> 16u;
+            require(count != 0 && count <= words.size() - cursor, "unnormalized samplers: truncated SPIR-V instruction");
+            if ((words[cursor] & 0xffffu) == wanted) return true;
+            cursor += count;
+        }
+        return false;
+    };
     const auto auditSpirv = [](std::span<const std::uint32_t> words) {
         std::size_t samples = 0;
         for (std::size_t cursor = 5; cursor < words.size();) {
@@ -13083,7 +13368,16 @@ void verifyUnnormalizedSamplers() {
         const auto result = recompile(program(mimg), userData(unnormalized));
         require(proven(result, true), "unnormalized samplers: a compute image_sample_l, image_sample, image_sample_b, image_sample_cl or image_sample_d was not flagged");
         auditSpirv(result.spirv.Words());
+        require(scaledProven(result, mimg != 0xf0880f08u), "unnormalized samplers: the scaled-unormalized flag disagreed with the instruction");
+        require(spirvHas(result.spirv.Words(), spv::OpImageQuerySizeLod) == (mimg != 0xf0880f08u), "unnormalized samplers: an explicit-LOD unnormalized sample did not query the sampled level's extent");
     }
+
+    const std::array<std::uint32_t, 4> scaledSampler{0x00008036u, 0x00fff000u, 0x05000000u, 0u};
+    const auto scaledResult = recompile(program(0xf0900f08u), userData(scaledSampler));
+    require(proven(scaledResult, true), "scaled unnormalized: image_sample_l through an unnormalized point-mip S# was not flagged");
+    require(scaledProven(scaledResult, true), "scaled unnormalized: image_sample_l through an unnormalized point-mip S# was not flagged scaled");
+    require(scaledProven(recompile(program(0xf0880f08u), userData(scaledSampler)), false), "scaled unnormalized: image_sample_d through an unnormalized point-mip S# was flagged scaled");
+    require(scaledProven(recompile(program(0xf0900f08u), userData(normalized)), false), "scaled unnormalized: image_sample_l through a normalized S# was flagged scaled");
 
     const auto reject = [&](std::uint32_t mimg, const std::array<std::uint32_t, 16>& data, const char* reason, const char* what) {
         expectFailure([&] { static_cast<void>(recompile(program(mimg), data)); }, reason, what);
@@ -13129,17 +13423,64 @@ void verifyUnnormalizedSamplers() {
     const auto foldedSamples = [](std::span<const std::uint32_t> words) {
         std::vector<std::uint32_t> exact;
         std::vector<std::uint32_t> sums;
+        std::vector<std::uint32_t> sumInputs;
         std::vector<std::uint32_t> coordinates;
+        std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> producers;
         for (std::size_t cursor = 5; cursor < words.size();) {
             const auto count = words[cursor] >> 16u;
             require(count != 0 && count <= words.size() - cursor, "unnormalized texel offsets: truncated SPIR-V instruction");
             const auto op = words[cursor] & 0xffffu;
             if (op == spv::OpDecorate && count == 3u && words[cursor + 2] == spv::DecorationNoContraction) exact.push_back(words[cursor + 1]);
-            if (op == spv::OpFAdd) sums.push_back(words[cursor + 2]);
-            if (op == spv::OpImageSampleExplicitLod) coordinates.push_back(words[cursor + 4]);
+            if (op == spv::OpFAdd) {
+                sums.push_back(words[cursor + 2]);
+                sumInputs.push_back(words[cursor + 3]);
+                sumInputs.push_back(words[cursor + 4]);
+            }
+            switch (op) {
+                case spv::OpFAdd:
+                case spv::OpFSub:
+                case spv::OpFMul:
+                case spv::OpFDiv:
+                case spv::OpFNegate:
+                case spv::OpVectorTimesScalar:
+                case spv::OpCompositeExtract:
+                case spv::OpCompositeConstruct:
+                case spv::OpConvertFToS:
+                case spv::OpConvertFToU:
+                case spv::OpConvertUToF:
+                case spv::OpConvertSToF:
+                case spv::OpBitcast:
+                    producers[words[cursor + 2]].assign(words.begin() + cursor + 3, words.begin() + cursor + count);
+                    break;
+                case spv::OpSelect:
+                    producers[words[cursor + 2]].assign(words.begin() + cursor + 4, words.begin() + cursor + count);
+                    break;
+                case spv::OpExtInst:
+                    producers[words[cursor + 2]].assign(words.begin() + cursor + 5, words.begin() + cursor + count);
+                    break;
+                default:
+                    break;
+            }
+            if (op == spv::OpImageSampleExplicitLod && (count <= 5u || (words[cursor + 5] & (spv::ImageOperandsConstOffsetMask | spv::ImageOperandsOffsetMask)) == 0u)) coordinates.push_back(words[cursor + 4]);
             cursor += count;
         }
-        return !coordinates.empty() && std::ranges::all_of(coordinates, [&](std::uint32_t id) { return std::ranges::count(sums, id) != 0 && std::ranges::count(exact, id) != 0; });
+        const auto folded = [&](std::uint32_t id) {
+            if (std::ranges::count(sumInputs, id) != 0) return true;
+            std::vector<std::uint32_t> pending{id};
+            std::set<std::uint32_t> visited{id};
+            while (!pending.empty()) {
+                const auto current = pending.back();
+                pending.pop_back();
+                if (std::ranges::count(exact, current) != 0 && std::ranges::count(sums, current) != 0) return true;
+                const auto found = producers.find(current);
+                if (found == producers.end()) continue;
+                for (const auto operand : found->second) {
+                    if (visited.insert(operand).second) pending.push_back(operand);
+                }
+            }
+            return false;
+        };
+        return !coordinates.empty() && std::ranges::all_of(coordinates, folded);
     };
     const auto sampleMasks = [](std::span<const std::uint32_t> words) {
         std::vector<std::uint32_t> masks;
