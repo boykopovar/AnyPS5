@@ -53,6 +53,7 @@ bool singleSliceAtBase(const ColorTarget& target) {
 
 VkFormat uintStorageViewFormat(VkFormat format) {
     switch (format) {
+        case VK_FORMAT_R8_SINT: return VK_FORMAT_R8_UINT;
         case VK_FORMAT_R8G8_SINT: return VK_FORMAT_R8G8_UINT;
         case VK_FORMAT_R8G8B8A8_SINT: return VK_FORMAT_R8G8B8A8_UINT;
         case VK_FORMAT_R16_SINT:

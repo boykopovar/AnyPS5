@@ -396,6 +396,7 @@ bool LayoutFor(VkFormat format, Layout& layout) {
     switch (format) {
         case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SRGB: layout = {1, {8}, Kind::Unorm}; return true;
         case VK_FORMAT_R8_UINT: layout = {1, {8}, Kind::Uint}; return true;
+        case VK_FORMAT_R8_SINT: layout = {1, {8}, Kind::Sint}; return true;
         case VK_FORMAT_R16_UNORM: layout = {1, {16}, Kind::Unorm}; return true;
         case VK_FORMAT_R16_SNORM: layout = {1, {16}, Kind::Snorm}; return true;
         case VK_FORMAT_R16_UINT: layout = {1, {16}, Kind::Uint}; return true;

@@ -406,7 +406,7 @@ void XorTest(AgcDriver::VulkanDevice& device, const TargetFormat& target, const 
     ExpectSurface(device, block, target, layout, before, exported, expected, std::string("an XOR draw into a ") + target.name + " target");
 }
 
-void CompressedSintInvocationTests(AgcDriver::VulkanDevice& device) {
+void MismatchedSintInvocationTests(AgcDriver::VulkanDevice& device, const TargetFormat& format, std::uint32_t exportFormat, bool compressed) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -423,15 +423,15 @@ void CompressedSintInvocationTests(AgcDriver::VulkanDevice& device) {
     vertex.useCache = false;
     const auto vertexResult = ShaderRecompiler::Recompile(vertex);
     const auto vertexPush = static_cast<std::uint32_t>(vertexResult.pushConstants.size());
-    const ColorTargetLayout layout(Width, Height, ColorTileMode::Linear, ElementBytes(R32SInt));
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::Linear, ElementBytes(format));
     Block block((layout.Bytes() + BlockBytes - 1) / BlockBytes * BlockBytes);
-    const auto color = DecodeTarget(block, layout.Bytes(), R32SInt, LinearAttrib3, ShaderRecompiler::ColorExportPacking::Sint);
+    const auto color = DecodeTarget(block, layout.Bytes(), format, LinearAttrib3, ShaderRecompiler::ColorExportPacking::Sint);
     AgcDriver::Graphics::State state{};
     state.colors = {color};
     state.color = color;
-    const auto code = Program({0x3c003c00u, 0u, 0u, 0u}, true);
+    const auto code = Program({0x3c003c00u, 0u, 0u, 0u}, compressed);
     const auto codeAddress = reinterpret_cast<std::uintptr_t>(code.data());
-    const AgcDriver::Registers context{{0x1b6, 0x8000}, {0x1b3, 0}, {0x1b4, 0}, {0x203, 0}, {0x1c5, Export32R.format}};
+    const AgcDriver::Registers context{{0x1b6, 0x8000}, {0x1b3, 0}, {0x1b4, 0}, {0x203, 0}, {0x1c5, exportFormat}};
     const std::array<ShaderRecompiler::MemoryRegion, 1> pixelMemory{{{codeAddress, std::as_bytes(code)}}};
     ShaderRecompiler::RecompileRequest fragment{
         {ShaderStage::Fragment, codeAddress, code, 0, {}},
@@ -455,16 +455,16 @@ void CompressedSintInvocationTests(AgcDriver::VulkanDevice& device) {
     } catch (const std::runtime_error& error) {
         threw = std::string(error.what()).find("signed integer") != std::string::npos;
     }
-    Require(threw, "a compressed export materialized into an SINT target through a prepared invocation");
+    Require(threw, "an export of the wrong compression materialized into an SINT target through a prepared invocation");
     threw = false;
     try {
         static_cast<void>(invocation.MaterializeIfMemoized(*capture, nullptr));
     } catch (const std::runtime_error& error) {
         threw = std::string(error.what()).find("signed integer") != std::string::npos;
     }
-    Require(threw, "a compressed export materialized into an SINT target through the memoized invocation path");
+    Require(threw, "an export of the wrong compression materialized into an SINT target through the memoized invocation path");
     const auto floatInvocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, fragment);
-    Require(floatInvocation.Materialize(*floatInvocation.Capture(runtime)) != nullptr, "a compressed float export did not materialize through a prepared invocation");
+    Require(floatInvocation.Materialize(*floatInvocation.Capture(runtime)) != nullptr, "a float export did not materialize through a prepared invocation");
 }
 
 }
@@ -531,7 +531,8 @@ int main() {
         XorTest(*device, R32G32SInt, Export32GR, signedWords);
         XorTest(*device, R32G32B32A32SInt, Export32ABGR, signedWords);
         for (const auto& target : {R8SInt, R16SInt, R8G8SInt, R16G16SInt, R8G8B8A8SInt, R16G16B16A16SInt}) XorTest(*device, target, ExportSInt16ABGR, {0x0042ffc0u, 0xff81007fu});
-        CompressedSintInvocationTests(*device);
+        MismatchedSintInvocationTests(*device, R32SInt, Export32R.format, true);
+        MismatchedSintInvocationTests(*device, R16SInt, 8u, false);
         std::puts("UINT and SINT color target tests passed");
         return 0;
     } catch (const std::exception& error) {
