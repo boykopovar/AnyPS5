@@ -36,8 +36,10 @@ VKAPI_ATTR VkResult VKAPI_CALL AllocateSets(VkDevice, const VkDescriptorSetAlloc
 
 VKAPI_ATTR void VKAPI_CALL UpdateSets(VkDevice, std::uint32_t, const VkWriteDescriptorSet*, std::uint32_t, const VkCopyDescriptorSet*) {}
 
-VKAPI_ATTR void VKAPI_CALL LayoutSupport(VkDevice, const VkDescriptorSetLayoutCreateInfo*, VkDescriptorSetLayoutSupport* support) {
-    support->supported = VK_TRUE;
+bool layoutSupported = true;
+
+VKAPI_ATTR void VKAPI_CALL LayoutSupport(VkDevice, const VkDescriptorSetLayoutCreateInfo* info, VkDescriptorSetLayoutSupport* support) {
+    support->supported = layoutSupported && info->flags == DescriptorHeap::LayoutFlags && info->pBindings[1].descriptorCount == 16u ? VK_TRUE : VK_FALSE;
 }
 
 VKAPI_ATTR void VKAPI_CALL DestroyPool(VkDevice, VkDescriptorPool, const VkAllocationCallbacks*) {}
@@ -122,12 +124,16 @@ void CheckViewMessage(const Context& context) {
     try {
         heap.Layout(DescriptorHeap::MaxViews + 1u);
     } catch (const std::runtime_error& error) {
-        char expected[128];
-        std::snprintf(expected, sizeof(expected), "AGC graphics: the descriptor heap has a view for every one of %u stage combinations", static_cast<unsigned>(DescriptorHeap::MaxViews));
-        Require(std::strcmp(error.what(), expected) == 0, error.what());
+        Require(std::strcmp(error.what(), "AGC graphics: the descriptor heap has a view for every one of 16 stage combinations") == 0, error.what());
         return;
     }
-    Require(false, "a descriptor heap view past MaxViews must be refused");
+    Require(false, "a seventeenth descriptor heap view must be refused");
+}
+
+void CheckLayoutSupport(const Context& context) {
+    Require(DescriptorHeap::SupportsLayout(context, {8u, 16u, 8u}, VK_SHADER_STAGE_COMPUTE_BIT), "the heap layout the device supports was refused");
+    layoutSupported = false;
+    Require(!DescriptorHeap::SupportsLayout(context, {8u, 16u, 8u}, VK_SHADER_STAGE_COMPUTE_BIT), "a heap layout the device does not support was accepted");
 }
 
 }
@@ -139,6 +145,7 @@ int main() {
         CheckReleaseMessage(context);
         CheckGrowthMessage(context);
         CheckViewMessage(context);
+        CheckLayoutSupport(context);
     } catch (const std::exception& error) {
         Refuse(__LINE__, error.what());
         return 1;
