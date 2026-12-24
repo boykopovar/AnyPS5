@@ -178,6 +178,22 @@ int MutexOperations::Timedlock(PthreadMutex* mutex, const KernelTimespec* abstim
     }, sceTimedOut, false);
 }
 
+int MutexOperations::LockUntil(PthreadMutex* mutex, std::uint64_t deadlineNanos) {
+    auto* current = resolveMutex(mutex, true);
+    if (current && current->_type != MutexType::Recursive && current->_owner.load(std::memory_order_acquire) == std::this_thread::get_id()) {
+        TimedWait::SleepUntil(deadlineNanos);
+        return sceTimedOut;
+    }
+    return acquireMutex(current, [=](auto& native) {
+        return TimedWait::AcquireUntil(current, deadlineNanos, [&] { return native.try_lock(); }, [&](std::uint64_t micros) {
+#ifndef _WIN32
+            const TimedWait::SuspendSafeWait safe;
+#endif
+            return native.try_lock_for(std::chrono::microseconds(micros));
+        });
+    }, sceTimedOut, false);
+}
+
 extern "C" {
 
 int APS5_VABI scePthreadMutexattrInit(PthreadMutexattr* attr) {
@@ -369,20 +385,7 @@ int MutexOperations::Unlock(PthreadMutex* mutex) {
 }
 
 int APS5_VABI scePthreadMutexTimedlock(PthreadMutex* mutex, KernelUseconds usec) {
-    const auto deadline = TimedWait::DeadlineNanos(usec);
-    auto* current = resolveMutex(mutex, true);
-    if (current && current->_type != MutexType::Recursive && current->_owner.load(std::memory_order_acquire) == std::this_thread::get_id()) {
-        TimedWait::SleepUntil(deadline);
-        return sceTimedOut;
-    }
-    return acquireMutex(current, [=](auto& native) {
-        return TimedWait::AcquireUntil(current, deadline, [&] { return native.try_lock(); }, [&](std::uint64_t micros) {
-#ifndef _WIN32
-            const TimedWait::SuspendSafeWait safe;
-#endif
-            return native.try_lock_for(std::chrono::microseconds(micros));
-        });
-    }, sceTimedOut, false);
+    return MutexOperations::LockUntil(mutex, TimedWait::DeadlineNanos(usec));
 }
 
 int APS5_VABI scePthreadMutexTrylock(PthreadMutex* mutex) {
