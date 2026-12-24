@@ -130,9 +130,9 @@ struct Fixture {
         At(block, IrOpcode::ReferenceU32, IrType::Void, {&At(block, IrOpcode::CompositeExtractU32x4, IrType::U32, {&sample, &builder.Constant(0u)})});
     }
 
-    std::optional<TableColumn> Track() {
+    std::optional<TableColumn> Track(bool bindlessHandles = false) {
         try {
-            ResourceTracker{}.Track(program);
+            ResourceTracker{}.Track(program, bindlessHandles);
         } catch (const std::runtime_error& error) {
             require(std::string(error.what()).find("is not a valid runtime value") != std::string::npos, std::string("tracking failed with an unexpected error: ") + error.what());
             return std::nullopt;
@@ -234,6 +234,37 @@ void CheckCarriedSelectGuards() {
     if (!separate) return;
     const bool reachesRecordTwo = separate->maxKey == std::numeric_limits<std::uint32_t>::max() || static_cast<std::uint64_t>(separate->maxKey) * separate->stride + separate->addend >= 64u;
     require(reachesRecordTwo, "a T# carried from two arms was bounded by the arm whose select the lane mask guards, so the table stops before the record at byte 64 that the other arm, guarded by a second read of the mask's value, can select");
+}
+
+std::optional<TableColumn> PlanRuntimeOffset(bool carried) {
+    Fixture fixture(4u);
+    fixture.BranchIf(0u, fixture.Condition(5u), 1u, 2u);
+    fixture.Branch(1u, 3u);
+    fixture.Branch(2u, 3u);
+    const auto reads = [&](std::uint32_t block) {
+        auto& lane = fixture.At(block, IrOpcode::GetBuiltin, IrType::U32, {&fixture.builder.Constant(static_cast<std::uint32_t>(StageInputKind::LocalInvocationIndex)), &fixture.builder.Constant(0u)});
+        auto& mixed = fixture.At(block, IrOpcode::BitwiseXor32, IrType::U32, {&lane, &fixture.Key(block)});
+        auto& offset = fixture.At(block, IrOpcode::ReadFirstLane, IrType::U32, {&mixed, &fixture.builder.ConstantBool(true)});
+        std::array<IrValue*, DescriptorDwords> values{};
+        for (std::uint32_t dword = 0; dword < DescriptorDwords; ++dword) values[dword] = &fixture.Read(block, *fixture.heap, fixture.Offset(block, offset, dword));
+        return values;
+    };
+    if (!carried) {
+        fixture.Sample(3u, reads(3u));
+        return fixture.Track(true);
+    }
+    const auto first = reads(1u);
+    const auto second = reads(2u);
+    std::array<IrValue*, DescriptorDwords> dwords{};
+    for (std::uint32_t dword = 0; dword < DescriptorDwords; ++dword) dwords[dword] = &fixture.Phi(3u, {{1u, first[dword]}, {2u, second[dword]}});
+    fixture.Sample(3u, dwords);
+    return fixture.Track(true);
+}
+
+void CheckRuntimeOffset() {
+    const auto reachable = PlanRuntimeOffset(false);
+    require(reachable.has_value() && reachable->dynamic, "a T# read at a run-time offset in the block that samples it was not planned for the bindless heap");
+    require(!PlanRuntimeOffset(true).has_value(), "a T# carried from two arms was looked up through the bindless heap at the run-time offset of one arm");
 }
 
 std::optional<TableColumn> PlanLaneGuard(bool separateGuard) {
@@ -409,10 +440,11 @@ void CheckInvariantPhiVersionsAgree() {
 }
 
 int main() {
-    const std::array<std::pair<const char*, std::function<void()>>, 9> checks{{
+    const std::array<std::pair<const char*, std::function<void()>>, 10> checks{{
         {"second key on a live Phi arm", CheckLiveArmKeys},
         {"first-lane select guard", CheckSelectGuard},
         {"carried first-lane select guards", CheckCarriedSelectGuards},
+        {"run-time offset on the bindless heap", CheckRuntimeOffset},
         {"first-lane lane guard", CheckLaneGuard},
         {"dead descriptor Phi cycle", CheckDeadPhiCycle},
         {"descriptor Phi read as a branch selector", CheckSelectorPhiCycle},
