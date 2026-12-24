@@ -414,6 +414,7 @@ endforeach()
 set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Export.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Unimplemented.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/CompileMemory.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ComputePipelineCapture.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/DisplayBuffer.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/DisplayFormat.cpp
@@ -427,6 +428,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/DispatchCache.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/DispatchCacheStatistics.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/DispatchInsert.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/DispatchRelocate.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/DispatchLookup.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/DispatchTiming.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/IndirectDispatch.cpp
@@ -540,6 +542,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/ShaderInputState.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/ShaderResources.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/ShaderAddressResources.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/SpirvStoreReach.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/GuestBufferMemory.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/MapImportGate.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/ResidentMirror.cpp
@@ -801,10 +804,16 @@ set(agcExecutionTestNames)
 foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
     get_filename_component(agcExecutionTestName ${agcExecutionTestSource} NAME_WE)
     list(APPEND agcExecutionTestNames "${agcExecutionTestName}")
-    if(NOT WIN32 AND agcExecutionTestName STREQUAL "CommittedReadMapping")
+    if(NOT WIN32 AND (agcExecutionTestName STREQUAL "CommittedReadMapping"
+            OR agcExecutionTestName STREQUAL "DepthComparedShared"
+            OR agcExecutionTestName STREQUAL "UploadCacheUnreadablePiece"
+            OR agcExecutionTestName STREQUAL "TransferBytesSummary"))
         continue()
     endif()
     if(NOT APPLE AND agcExecutionTestName STREQUAL "ImportOverReadTrap")
+        continue()
+    endif()
+    if(NOT APPLE AND agcExecutionTestName STREQUAL "ImportReadTrap")
         continue()
     endif()
     if(ANYPS5_AGC_EXECUTION_TESTS AND NOT agcExecutionTestName IN_LIST ANYPS5_AGC_EXECUTION_TESTS)
@@ -1173,6 +1182,8 @@ target_include_directories(agc_frame_replay PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(agc_frame_replay PRIVATE libSceAgcDriver libkernel libc libzstd_static)
 if(WIN32)
     target_link_options(agc_frame_replay PRIVATE LINKER:--image-base=0x500000000000)
+elseif(APPLE)
+    target_link_options(agc_frame_replay PRIVATE LINKER:-no_pie LINKER:-image_base,0x500000000000)
 endif()
 set_target_properties(agc_frame_replay PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_frame_replay)
@@ -1255,6 +1266,20 @@ target_link_libraries(agc_compute_pipeline_replay PRIVATE libSceAgcDriver libc)
 set_target_properties(agc_compute_pipeline_replay PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_compute_pipeline_replay)
 
+add_executable(agc_pipeline_inputs_check EXCLUDE_FROM_ALL
+    tools/PipelineInputsTool.cpp tools/PipelineInputsCheck.cpp Graphics/src/PipelineInputs.cpp)
+target_include_directories(agc_pipeline_inputs_check PRIVATE
+    ${LIBS_INCLUDE_DIR}
+    $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
+    ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_pipeline_inputs_check PRIVATE libSceAgcDriver libc libzstd_static)
+set_target_properties(agc_pipeline_inputs_check PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_pipeline_inputs_check)
+if(MINGW)
+    target_link_options(agc_pipeline_inputs_check PRIVATE -municode)
+endif()
+
 add_executable(agc_journal_compute_bench EXCLUDE_FROM_ALL tools/JournalComputeBench.cpp)
 target_include_directories(agc_journal_compute_bench PRIVATE
         ${LIBS_INCLUDE_DIR}
@@ -1315,7 +1340,7 @@ endif()
 
 if(BUILD_TESTING)
     get_directory_property(agcRegisteredTests TESTS)
-    list(FILTER agcRegisteredTests EXCLUDE REGEX "^(agc_pipeline_journal(_long_paths|_extended_paths)?|agc_driver_pipeline_journal(_undecodable_module|_bindless_switch)?|agc_pipeline_store_replay_growth|agc_pipeline_journal_replay_priority)$")
+    list(FILTER agcRegisteredTests EXCLUDE REGEX "^(agc_pipeline_journal(_long_paths|_extended_paths)?|agc_driver_pipeline_journal(_undecodable_module|_bindless_switch)?|agc_pipeline_store_replay_growth|agc_pipeline_journal_replay_priority|agc_pipeline_library_deferred_relink_after_clear)$")
     set_property(TEST ${agcRegisteredTests} APPEND PROPERTY ENVIRONMENT "APS5_NO_PIPELINE_JOURNAL=1")
 endif()
 

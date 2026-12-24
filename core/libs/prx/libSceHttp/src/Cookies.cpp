@@ -600,7 +600,7 @@ int ImportHttpCookies(int contextId, const void* buffer, std::size_t size) {
         std::lock_guard lock(g_cookieMutex);
         CookieJar* jar = findJar(contextId);
         if (!jar) return ERROR_INVALID_ID;
-        maximumSize = CookieExportMagic.size() + static_cast<std::uint64_t>(jar->maxNum) * 38 + jar->totalMaxSize;
+        maximumSize = CookieExportMagic.size() + sizeof(std::uint32_t) + static_cast<std::uint64_t>(jar->maxNum) * 38 + static_cast<std::uint64_t>(jar->totalMaxSize) * 2;
     }
     if (!buffer || size < CookieExportMagic.size()) return ERROR_INVALID_VALUE;
     if (size > maximumSize) return ERROR_OUT_OF_SIZE;

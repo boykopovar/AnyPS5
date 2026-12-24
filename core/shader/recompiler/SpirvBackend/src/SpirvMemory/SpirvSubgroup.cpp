@@ -19,12 +19,27 @@ namespace ShaderRecompiler
 
         std::uint32_t HostInvocationId(SpirvEmitterState& state) {
             if (HostSubgroupSingleLane(state)) return ConstantU32(state, 0u);
+            if (!state.module.InHelperFunction() && state.cachedSubgroupLocalInvocationId != 0u) return state.cachedSubgroupLocalInvocationId;
             if (state.subgroupLocalInvocationIdVariable == 0) {
                 FailEmit("SubgroupLocalInvocationId was not declared before function emission");
             }
             const auto value = state.module.AllocateId();
             state.module.AddFunction(spv::OpLoad, TypeU32(state), value, state.subgroupLocalInvocationIdVariable);
             return value;
+        }
+
+        std::uint32_t SpannedWaveCount(const SpirvEmitterState& state) {
+            return std::max<std::uint32_t>(1u, MeshWindowInvocations(state) / 64u);
+        }
+
+        std::uint32_t SpannedWaveSlotIndex(SpirvEmitterState& state, std::uint32_t index, std::uint32_t shift) {
+            if (SpannedWaveCount(state) <= 1u) return index;
+            if (!state.module.InHelperFunction()) {
+                if (shift == 2u && state.cachedSpannedWaveBase2 != 0u) return EmitAddU32(state, state.cachedSpannedWaveBase2, index);
+                if (shift == 6u && state.cachedSpannedWaveBase6 != 0u) return EmitAddU32(state, state.cachedSpannedWaveBase6, index);
+            }
+            const auto wave = EmitBinaryU32(state, spv::OpShiftRightLogical, EmitLocalInvocationIndex(state), ConstantU32(state, 6u));
+            return EmitAddU32(state, EmitBinaryU32(state, spv::OpShiftLeftLogical, wave, ConstantU32(state, shift)), index);
         }
 
         std::uint32_t NarrowWaveLane(SpirvEmitterState& state) {
@@ -36,16 +51,17 @@ namespace ShaderRecompiler
         }
 
         std::uint32_t SpannedLane(SpirvEmitterState& state) {
+            if (!state.module.InHelperFunction() && state.cachedSpannedLane != 0u) return state.cachedSpannedLane;
             return EmitBinaryU32(state, spv::OpBitwiseAnd, EmitLocalInvocationIndex(state), ConstantU32(state, 63u));
         }
 
         std::uint32_t SpannedSlot(SpirvEmitterState& state, std::uint32_t index) {
             if (state.spannedExchangeVariable == 0u) {
-                state.spannedExchangeVariable = state.module.DefineGlobalVariable(TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, 64u), spv::StorageClassWorkgroup);
+                state.spannedExchangeVariable = state.module.DefineGlobalVariable(TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, 64u * SpannedWaveCount(state)), spv::StorageClassWorkgroup);
                 state.module.AddName(state.spannedExchangeVariable, "wave_exchange");
             }
             const auto pointer = state.module.AllocateId();
-            state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, state.spannedExchangeVariable, index);
+            state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, state.spannedExchangeVariable, SpannedWaveSlotIndex(state, index, 6u));
             return pointer;
         }
 
@@ -61,11 +77,11 @@ namespace ShaderRecompiler
 
         std::uint32_t SpannedBallotSlot(SpirvEmitterState& state, std::uint32_t index) {
             if (state.spannedBallotVariable == 0u) {
-                state.spannedBallotVariable = state.module.DefineGlobalVariable(TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, 4u), spv::StorageClassWorkgroup);
+                state.spannedBallotVariable = state.module.DefineGlobalVariable(TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, 4u * SpannedWaveCount(state)), spv::StorageClassWorkgroup);
                 state.module.AddName(state.spannedBallotVariable, "wave_ballot");
             }
             const auto pointer = state.module.AllocateId();
-            state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, state.spannedBallotVariable, index);
+            state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, state.spannedBallotVariable, SpannedWaveSlotIndex(state, index, 2u));
             return pointer;
         }
 
@@ -92,29 +108,31 @@ namespace ShaderRecompiler
         }
 
         void SpannedBallot(SpirvEmitterState& state, std::uint32_t result, std::uint32_t predicate) {
-            const auto lane = SpannedLane(state);
+            const auto laneHalf = !state.module.InHelperFunction() && state.cachedSpannedHalf != 0u ? state.cachedSpannedHalf : EmitBinaryU32(state, spv::OpShiftRightLogical, SpannedLane(state), ConstantU32(state, 5u));
             const auto native = state.module.AllocateId();
             EmitHostSubgroupBallot(state, native, predicate);
             const auto half = state.module.AllocateId();
             state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), half, native, 0u);
             const auto parityVariable = SpannedBallotParity(state);
-            const auto parity = state.module.AllocateId();
-            state.module.AddFunction(spv::OpLoad, TypeU32(state), parity, parityVariable);
-            const auto base = EmitBinaryU32(state, spv::OpShiftLeftLogical, EmitBinaryU32(state, spv::OpBitwiseAnd, parity, ConstantU32(state, 1u)), ConstantU32(state, 1u));
-            const auto own = EmitAddU32(state, base, EmitBinaryU32(state, spv::OpShiftRightLogical, lane, ConstantU32(state, 5u)));
+            const auto base = state.module.AllocateId();
+            state.module.AddFunction(spv::OpLoad, TypeU32(state), base, parityVariable);
+            const auto own = EmitAddU32(state, base, laneHalf);
             state.module.AddFunction(spv::OpAtomicStore, SpannedBallotSlot(state, own), ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, spv::MemorySemanticsMaskNone), half);
             SpannedBarrier(state);
             const auto low = state.module.AllocateId();
             state.module.AddFunction(spv::OpLoad, TypeU32(state), low, SpannedBallotSlot(state, base));
             const auto high = state.module.AllocateId();
             state.module.AddFunction(spv::OpLoad, TypeU32(state), high, SpannedBallotSlot(state, EmitBinaryU32(state, spv::OpBitwiseOr, base, ConstantU32(state, 1u))));
-            state.module.AddFunction(spv::OpStore, parityVariable, EmitBinaryU32(state, spv::OpBitwiseXor, parity, ConstantU32(state, 1u)));
+            state.module.AddFunction(spv::OpStore, parityVariable, EmitBinaryU32(state, spv::OpBitwiseXor, base, ConstantU32(state, 2u)));
             state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4u), result, low, high, ConstantU32(state, 0u), ConstantU32(state, 0u));
         }
 
         void SpannedShuffle(SpirvEmitterState& state, std::uint32_t type, std::uint32_t result, std::uint32_t value, std::uint32_t lane) {
             const bool boolean = type == TypeBool(state);
-            if (!boolean && type != TypeU32(state) && type != TypeF32(state)) throw SpannedWaveUnsupported("a spanned wave shuffles only 32-bit and boolean values");
+            if (!boolean && type != TypeU32(state) && type != TypeF32(state)) {
+                if (state.narrowWaveExchange) throw NarrowWaveExchangeUnsupported("a wave exchanged through workgroup memory shuffles only 32-bit and boolean values");
+                throw SpannedWaveUnsupported("a spanned wave shuffles only 32-bit and boolean values");
+            }
             std::uint32_t word = value;
             if (boolean) word = Select(state, TypeU32(state), value, ConstantU32(state, 1u), ConstantU32(state, 0u));
             else if (type != TypeU32(state)) word = Unary(state, spv::OpBitcast, TypeU32(state), value);
@@ -134,6 +152,11 @@ namespace ShaderRecompiler
     }
 
     void EmitSubgroupBallot(SpirvEmitterState& state, std::uint32_t result, std::uint32_t predicate) {
+        if (state.narrowWaveExchange) {
+            state.usedNarrowWaveExchange = true;
+            SpannedBallotSmallSubgroups(state, result, predicate);
+            return;
+        }
         if (state.spannedWave) {
             if (state.spannedAnySubgroup) SpannedBallotSmallSubgroups(state, result, predicate);
             else SpannedBallot(state, result, predicate);
@@ -176,7 +199,8 @@ namespace ShaderRecompiler
     }
 
     void EmitSubgroupShuffle(SpirvEmitterState& state, std::uint32_t type, std::uint32_t result, std::uint32_t value, std::uint32_t lane) {
-        if (state.spannedWave) {
+        if (state.narrowWaveExchange) state.usedNarrowWaveExchange = true;
+        if (state.spannedWave || state.narrowWaveExchange) {
             SpannedShuffle(state, type, result, value, lane);
             return;
         }
@@ -241,7 +265,7 @@ namespace ShaderRecompiler
     }
 
     std::uint32_t EmitHostSubgroupLane(SpirvEmitterState& state, std::uint32_t lane) {
-        if (state.spannedWave) return lane;
+        if (state.spannedWave || state.narrowWaveExchange) return lane;
         if (state.narrowWave) return EmitBinaryU32(state, spv::OpBitwiseAnd, EmitBinaryU32(state, spv::OpISub, lane, NarrowWaveBase(state)), ConstantU32(state, state.hostSubgroupSize - 1u));
         if (!state.splitSubgroup) return lane;
         const auto base = EmitBinaryU32(state, spv::OpBitwiseAnd, HostInvocationId(state), ConstantU32(state, ~31u));
@@ -249,6 +273,7 @@ namespace ShaderRecompiler
     }
 
     std::uint32_t EmitWaveBallot(SpirvEmitterState& state, std::uint32_t ballot) {
+        if (state.narrowWaveExchange) return ballot;
         if (state.narrowWave) {
             const auto base = NarrowWaveBase(state);
             const auto own = state.module.AllocateId();
