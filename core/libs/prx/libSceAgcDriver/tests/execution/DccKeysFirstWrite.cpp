@@ -1271,6 +1271,49 @@ void RunSingleKeysUnalignedPitch(AgcDriver::VulkanDevice& device, std::uint8_t* 
     device.WaitIdle();
 }
 
+void RunSingleKeysOversizedMip(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
+    constexpr std::size_t CopyBytes = 256;
+    constexpr std::size_t WrittenBlock = 5;
+    constexpr std::uint32_t Range = 16384;
+    auto* texels = block;
+    auto* keys = block + KeysOffset;
+    auto* source = block + CopiedKeysOffset;
+    const auto surface = AddressOf(texels);
+    std::memset(texels, 0xff, SurfaceBytes);
+    std::memset(texels + WrittenBlock * CopyBytes, 0x33, CopyBytes);
+    std::memset(source, 0xff, CopyBytes);
+    std::memset(keys, 0x10, KeyBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto resource = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(texels, keys));
+    resource.tileMode = AgcDriver::Graphics::TextureTileMode::kGcnThin1D;
+    resource.gcnPitch = Side;
+    const auto geometry = AgcDriver::Graphics::DescribeSurface(resource);
+    Require(geometry.guestBytes == SurfaceBytes && geometry.mips.front().tiledSize > Range, "comp-to-single keys over an oversized GCN mip: unexpected surface layout");
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    Require(AgcDriver::Graphics::HostImportFor(context, surface, SurfaceBytes) != nullptr, "comp-to-single keys over an oversized GCN mip: the surface is not imported");
+    if (!AgcDriver::GuestMemory::Watched(surface, SurfaceBytes)) {
+        std::puts("host imports are compared, not watched: comp-to-single keys over an oversized GCN mip are not tested");
+        return;
+    }
+    context.limits.maxStorageBufferRange = Range;
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    device.WaitIdle();
+    std::vector<std::uint32_t> copyData(16, 0u);
+    const auto from = BufferDescriptor(source, CopyBytes);
+    const auto to = BufferDescriptor(texels + WrittenBlock * CopyBytes, CopyBytes);
+    std::copy(from.begin(), from.end(), copyData.begin());
+    std::copy(to.begin(), to.end(), copyData.begin() + 4);
+    Dispatch(device, CopyKeysCode, copyData, false);
+    auto* recorder = AgcDriver::Graphics::Recorder::Active();
+    Require(recorder != nullptr && recorder->PendingWriteOverlaps(surface, SurfaceBytes), "comp-to-single keys over an oversized GCN mip: the writer is not pending before the upload");
+    const auto uploads = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+    const auto image = StorageTexture::Create(context, detiler, resource, 0);
+    const auto& uploaded = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+    Require(uploaded[LookupOutcomes::UploadDirect] == uploads[LookupOutcomes::UploadDirect] && uploaded[LookupOutcomes::UploadCpu] == uploads[LookupOutcomes::UploadCpu] && uploaded[LookupOutcomes::UploadClear] == uploads[LookupOutcomes::UploadClear] + 1, "comp-to-single keys over an oversized GCN mip: the uniform surface was not fast-cleared");
+    device.WaitIdle();
+}
+
 void RunSingleKeysSampled(AgcDriver::VulkanDevice& device, std::uint8_t* block, std::uint8_t* outputBlock, const char* memory) {
     auto* texels = block;
     auto* keys = block + KeysOffset;
@@ -2169,6 +2212,13 @@ int main(int argc, char** argv) {
             unalignedPitch.emplace(true);
 #endif
             RunSingleKeysUnalignedPitch(*device, unalignedPitch->Data());
+            std::optional<GuestBlock> oversizedMip;
+#ifdef _WIN32
+            oversizedMip.emplace(true, true);
+#else
+            oversizedMip.emplace(true);
+#endif
+            RunSingleKeysOversizedMip(*device, oversizedMip->Data());
             constexpr std::array singleKeyShapes{
                 SingleKeyShape{1, 1, 1, SingleKeyPending::Writer},
                 SingleKeyShape{Format16Unorm, 2, 1, SingleKeyPending::Writer},

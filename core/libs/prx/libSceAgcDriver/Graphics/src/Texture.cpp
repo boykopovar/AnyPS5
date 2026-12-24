@@ -4193,6 +4193,7 @@ bool StorageTexture::singleBlocksDetilable() const {
             if (!geometry.HasLayer(level, layer)) continue;
             const auto& mip = mips[level];
             if (geometry.GuestOffset(layer, mip) % 256u != 0) return false;
+            if (!TextureDetiler::MovesWholeMip(context, descriptor.tileMode, elementBytes, mip, geometry.thick)) return false;
             if (descriptor.tileMode == TextureTileMode::kLinear && mip.pitchBytes % 256u != 0) return false;
             if (blockUnits && !mip.tail && ThinBlockLayout(MipTileMode(descriptor.tileMode, mip), elementBytes)[0] % 256u != 0) return false;
         }
