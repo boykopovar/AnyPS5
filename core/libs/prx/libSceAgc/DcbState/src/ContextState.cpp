@@ -8,6 +8,25 @@
 extern "C" {
 
 uint32_t* APS5_VABI sceAgcDcbContextStateOp(CommandBuffer* buf, uint32_t operation) {
+    if (operation == 3) {
+        Agc::Command::Require(buf != nullptr, __func__, "null command buffer");
+        const Agc::Command::CommandBufferAllocationScope allocation(buf);
+        auto* first = Agc::Command::TryAllocate(buf, 3, __func__);
+        if (first == nullptr) return nullptr;
+        first[0] = Agc::Command::Header(0x28u, 3);
+        first[1] = 0;
+        first[2] = 0x80018001u;
+        auto* second = Agc::Command::TryAllocate(buf, 2, __func__);
+        if (second == nullptr) return nullptr;
+        second[0] = Agc::Command::Header(0x12u, 2);
+        second[1] = 1;
+        return sceAgcDcbContextStateOp_0100(buf, 0) == nullptr ? nullptr : first;
+    }
+    if (operation > 3) {
+        Agc::Command::Reserve(buf, 2, __func__);
+        Agc::Command::Emit(buf, 0x12u, {operation & 3u}, __func__);
+        return nullptr;
+    }
     if (operation != 1) {
         return sceAgcDcbContextStateOp_0100(buf, operation);
     }
@@ -32,7 +51,9 @@ uint64_t APS5_VABI sceAgcDcbContextStateOpGetSize(uint32_t operation) {
 
 uint32_t* APS5_VABI sceAgcDcbContextStateOp_0100(CommandBuffer* buf, uint32_t operation) {
     Agc::Command::Require(buf != nullptr, __func__, "null command buffer");
-    Agc::Command::Require(operation <= 3, __func__, "invalid context state operation");
+    if (operation > 3) {
+        return nullptr;
+    }
     const auto* function = __func__;
     std::uint32_t* first = nullptr;
     const auto append = [&](std::uint32_t count) {

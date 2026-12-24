@@ -1,9 +1,11 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HandoffSpin.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileCounter.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
@@ -125,6 +127,14 @@ std::uint64_t DrawPipeline::PipelinedMetadataPasses() {
 
 std::uint64_t DrawPipeline::CommitClockReads() {
     return commitClockReads.Sum();
+}
+
+FrameTiming* DrawPipeline::BackgroundTiming() {
+    return FrameTiming::Async();
+}
+
+FrameTiming* DrawPipeline::ThreadTiming() {
+    return PerformanceContext::Current();
 }
 
 void DrawPipeline::CountPipelinedMetadataPass() {
@@ -287,6 +297,37 @@ void DrawFinisher::NoteDrainedOpcode(std::uint32_t opcode, bool besideCommits) {
     if (besideCommits) drainedBeside[std::min<std::uint32_t>(opcode, 256u)].fetch_add(1, std::memory_order_relaxed);
 }
 
+namespace {
+std::atomic<std::uint64_t> besideStores{0}, unorderedStores{0};
+
+void guardStore(std::uint64_t address, std::size_t bytes) {
+    if (!DrawFinisher::Busy()) return;
+    if (!GuestMemory::GpuMutex().HeldByThisThread()) {
+        besideStores.fetch_add(1, std::memory_order_relaxed);
+        DrawFinisher::Get().Drain();
+        return;
+    }
+    if (unorderedStores.fetch_add(1, std::memory_order_relaxed) == 0) std::fprintf(stderr, "[finisher] a store to 0x%llx+0x%zx under the GPU lock ran while the draw finisher still had draws; they may read it\n", static_cast<unsigned long long>(address), bytes);
+}
+}
+
+void DrawFinisher::GuardStores() {
+    GuestMemory::SetStoreGuard(guardStore);
+}
+
+void DrawFinisher::UnguardStores() {
+    GuestMemory::SetStoreGuard(nullptr);
+}
+
+void DrawFinisher::HoldJobsUntilDrainForTest(bool hold) {
+    drainRequested.store(false, std::memory_order_release);
+    holdJobsUntilDrain.store(hold, std::memory_order_release);
+}
+
+std::uint64_t DrawFinisher::UnorderedStores() {
+    return unorderedStores.load(std::memory_order_relaxed);
+}
+
 std::string DrawFinisher::DrainText() {
     constexpr std::array<const char*, static_cast<std::size_t>(DrainSite::Count)> names{"lookup", "reads", "packet", "kept draw", "commit"};
     std::string text = "; worker drains of the finisher (drained/skipped):";
@@ -307,6 +348,9 @@ std::string DrawFinisher::DrainText() {
         std::snprintf(item, sizeof(item), " 0x%02zx x%llu (%llu)", top, static_cast<unsigned long long>(count), static_cast<unsigned long long>(drainedBeside[top].exchange(0)));
         text += item;
     }
+    char stores[96];
+    std::snprintf(stores, sizeof(stores), "; worker stores beside the finisher: %llu drained, %llu unordered", static_cast<unsigned long long>(besideStores.exchange(0)), static_cast<unsigned long long>(unorderedStores.load()));
+    text += stores;
     return text;
 }
 
@@ -360,6 +404,10 @@ void DrawFinisher::run() {
             failed = failure != nullptr;
         }
         std::exception_ptr error;
+        if (holdJobsUntilDrain.load(std::memory_order_acquire)) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (holdJobsUntilDrain.load(std::memory_order_acquire) && !drainRequested.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
         try {
             if (!failed) (*job)();
         } catch (...) {
@@ -386,6 +434,7 @@ void DrawFinisher::Settle() {
 void DrawFinisher::Drain() {
     if (OnFinisherThread()) return;
     if (Busy() && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw finisher drain under the GPU lock");
+    if (holdJobsUntilDrain.load(std::memory_order_relaxed)) drainRequested.store(true, std::memory_order_release);
     SpinUntil(HandoffSpinWindow() * 2, [&] { return outstanding.load(std::memory_order_acquire) == 0; });
     std::unique_lock lock(mutex);
     if (!jobs.empty()) idle.wait(lock, [&] { return jobs.empty(); });
@@ -416,6 +465,15 @@ std::size_t DrawPipeline::Depth() {
 
 std::size_t DrawPipeline::ResumeDepth() {
     return Depth() / 2;
+}
+
+bool DrawPipeline::DueCheckQueuedBehindCommit() {
+    auto& pipeline = Queue0();
+    if (committerPipeline != &pipeline) return false;
+    std::lock_guard lock(pipeline.mutex);
+    if (pipeline.items.size() < 2) return false;
+    const auto next = pipeline.items[1].kind;
+    return next == CommitKind::Draw || next == CommitKind::IndirectDraw || next == CommitKind::EndOfPipe;
 }
 
 std::size_t DrawPipeline::QueuedItems() {
@@ -621,6 +679,11 @@ void DrawPipeline::report(std::chrono::steady_clock::time_point now) {
     AgcDriver::ProfilePrint_nid_no_patch("[commits] by kind (10 s):%s\n", kindText.c_str());
     const auto vk = Graphics::TakeVkDrawCounts();
     AgcDriver::ProfilePrint_nid_no_patch("[vkdraw] (10 s): %llu vkCmdDraw, %llu vkCmdDrawIndexed, %llu vkCmdDrawIndirect calls, %llu mesh; draw keys %llu, same as the previous draw %llu, seen within the last 4096 draws %llu; draw shapes (state without per-draw user words) same as the previous %llu, seen within the last 4096 %llu\n", static_cast<unsigned long long>(vk.direct), static_cast<unsigned long long>(vk.indexed), static_cast<unsigned long long>(vk.indirect), static_cast<unsigned long long>(vk.mesh), static_cast<unsigned long long>(drawKeys.Take()), static_cast<unsigned long long>(drawKeysSameAsPrevious.Take()), static_cast<unsigned long long>(drawKeysSeenRecently.Take()), static_cast<unsigned long long>(drawShapesSameAsPrevious.Take()), static_cast<unsigned long long>(drawShapesSeenRecently.Take()));
+    const auto plans = Graphics::TakePreparedDrawCounts();
+    if (plans.prepared != 0 || plans.planned != 0 || plans.failed != 0 || plans.used != 0 || plans.otherDevice != 0 || plans.inlinePlans != 0) {
+        const auto per = [](std::uint64_t ns, std::uint64_t count) { return count == 0 ? 0.0 : static_cast<double>(ns) / 1e3 / static_cast<double>(count); };
+        AgcDriver::ProfilePrint_nid_no_patch("[finisher-prepare] (10 s, %s): the finisher prepared %llu handed-off draws and planned %llu of them at %.2f us each, %llu plans refused; the committer took %llu plans, %llu for another device, and planned %llu draws itself at %.2f us each\n", Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoFinisherPrepare) ? "off" : "on", static_cast<unsigned long long>(plans.prepared), static_cast<unsigned long long>(plans.planned), per(plans.planNs, plans.planned), static_cast<unsigned long long>(plans.failed), static_cast<unsigned long long>(plans.used), static_cast<unsigned long long>(plans.otherDevice), static_cast<unsigned long long>(plans.inlinePlans), per(plans.inlinePlanNs, plans.inlinePlans));
+    }
     commits = commitNs = commitErrors = enqueued = fullWaitNs = depthSum = wakes = lockWaitNs = 0;
     drains = {};
     drainWaitNs = {};
@@ -630,11 +693,15 @@ void DrawPipeline::report(std::chrono::steady_clock::time_point now) {
 void DrawPipeline::run() {
     committerThread.store(CurrentThreadId(), std::memory_order_release);
     NameDriverThread("draw-commit");
+    HostStall::MarkGuestBlockingThread();
     struct CommitterScope {
         explicit CommitterScope(DrawPipeline* self) { committerPipeline = self; }
         ~CommitterScope() { committerPipeline = nullptr; }
     } const committerScope{this};
     PerformanceTrace::BindThread("draw committer");
+#if APS5_ENABLE_TIMING_LOG
+    PerformanceContext timingContext(BackgroundTiming());
+#endif
     ReserveCommitterCore();
     StartCommitterSampler();
     static const bool timed = std::getenv("APS5_PROFILE_DRAW") != nullptr || std::getenv("APS5_PIPELINE_STATS") != nullptr;
@@ -657,7 +724,7 @@ void DrawPipeline::run() {
         bool shutdown = false;
         try {
             if (commit != nullptr) (*commit)();
-            if (!isDraw) GuestMemory::BreakProofs();
+            if (!isDraw) GuestMemory::BreakProofs(GuestMemory::StoreSite::NonDraw);
         } catch (const std::exception&) {
             failed = true;
             fatal = std::current_exception();
@@ -672,24 +739,28 @@ void DrawPipeline::run() {
             stopped = true;
             if (!shutdown) Driver::Get().ReportFailure(fatal);
         }
-        std::lock_guard lock(mutex);
-        countWrites(items.front().writes, false);
-        const auto kindIndex = static_cast<std::size_t>(items.front().kind);
-        kindCommits[kindIndex].fetch_add(1, std::memory_order_relaxed);
-        kindNs[kindIndex].fetch_add(spent, std::memory_order_relaxed);
-        retired.push_back(std::move(items.front()));
-        items.pop_front();
-        retiredItems.fetch_add(1, std::memory_order_release);
-        ++commits;
-        commitNs += spent;
-        if (failed) ++commitErrors;
-        if (fatal != nullptr && failure == nullptr) failure = fatal;
-        outstanding.fetch_sub(1, std::memory_order_release);
-        if ((producersWaiting != 0 && items.size() <= ResumeDepth()) || (drainersWaiting != 0 && items.empty())) {
-            producersWaiting = 0;
-            drainersWaiting = 0;
-            idle.notify_all();
+        bool emptied = false;
+        {
+            std::lock_guard lock(mutex);
+            countWrites(items.front().writes, false);
+            const auto kindIndex = static_cast<std::size_t>(items.front().kind);
+            kindCommits[kindIndex].fetch_add(1, std::memory_order_relaxed);
+            kindNs[kindIndex].fetch_add(spent, std::memory_order_relaxed);
+            retired.push_back(std::move(items.front()));
+            items.pop_front();
+            retiredItems.fetch_add(1, std::memory_order_release);
+            ++commits;
+            commitNs += spent;
+            if (failed) ++commitErrors;
+            if (fatal != nullptr && failure == nullptr) failure = fatal;
+            emptied = outstanding.fetch_sub(1, std::memory_order_acq_rel) == 1;
+            if ((producersWaiting != 0 && items.size() <= ResumeDepth()) || (drainersWaiting != 0 && items.empty())) {
+                producersWaiting = 0;
+                drainersWaiting = 0;
+                idle.notify_all();
+            }
         }
+        if (emptied && this == &Queue0()) Driver::Get().WakeDormantQueue0();
     }
     runningCommitters.fetch_sub(1, std::memory_order_acq_rel);
 }

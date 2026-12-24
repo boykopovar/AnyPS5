@@ -60,6 +60,7 @@ std::uint32_t* APS5_VABI sceAgcAcbResetQueue(CommandBuffer* buf, std::uint32_t f
     flags &= 0xffffu;
     if ((flags & 0x400u) != 0 || ((flags & 0x8000u) == 0 && instance >= 2)) NotImplemented_nid_no_patch(__func__);
     const auto state = Agc::Command::GetQueueResetState(instance, (flags & 0x8000u) != 0);
+    const Agc::Command::CommandBufferAllocationScope allocation(buf);
     const auto marker = 0xce000000u | (!state.external ? 0x200000u : 0u) | flags;
     const auto prefixWords = sceAgcDriverUserDataGetPacketSize(4);
     auto* result = Agc::Command::TryAllocate(buf, prefixWords, __func__, false);
@@ -157,20 +158,15 @@ std::uint32_t* APS5_VABI sceAgcAcbSetWorkloadStreamInactive(CommandBuffer* buf, 
 }
 
 uint32_t* APS5_VABI sceAgcAcbPushMarker(CommandBuffer* buf, const char* str, uint32_t color) {
-    (void)color;
-    return Agc::Marker::Push(buf, str, __func__);
+    return Agc::Marker::Push(buf, str, color, 0u, __func__);
 }
 
 uint32_t* APS5_VABI sceAgcAcbPushMarkerSpan(CommandBuffer* buf, const char* str, uint32_t length, uint32_t color) {
-    (void)color;
-    return Agc::Marker::PushSpan(buf, str, length, __func__);
+    return Agc::Marker::PushSpan(buf, str, length, color, 0u, __func__);
 }
 
 uint32_t* APS5_VABI sceAgcAcbSetMarkerSpan(CommandBuffer* buf, const char* str, uint32_t length, uint32_t color) {
-    (void)color;
-    auto* packet = Agc::Marker::PushSpan(buf, str, length, __func__);
-    Agc::Marker::Pop(buf, __func__);
-    return packet;
+    return Agc::Marker::SetSpan(buf, str, length, color, 0u, __func__);
 }
 
 uint32_t* APS5_VABI sceAgcAcbPopMarker(CommandBuffer* buf) {
@@ -178,10 +174,7 @@ uint32_t* APS5_VABI sceAgcAcbPopMarker(CommandBuffer* buf) {
 }
 
 uint32_t* APS5_VABI sceAgcAcbSetMarker(CommandBuffer* buf, const char* str, uint32_t color) {
-    (void)color;
-    auto* packet = Agc::Marker::Push(buf, str, __func__);
-    Agc::Marker::Pop(buf, __func__);
-    return packet;
+    return Agc::Marker::Set(buf, str, color, 0u, __func__);
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbAtomicGds(CommandBuffer* buf, std::uint32_t control, std::uint32_t mode, std::uint32_t gdsOp, std::uint32_t src, std::uint16_t offset, std::uint16_t index, std::uint32_t mask, std::uint32_t data, std::uint64_t compareData, std::uint64_t extraData) {

@@ -334,6 +334,23 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+add_test_executable(agc_end_of_pipe_address_header_read_tests EXCLUDE_FROM_ALL
+        tests/EndOfPipeAddressHeaderRead.cpp
+        Command/src/Packet.cpp
+        Patch/src/QueueEndOfPipeAction.cpp
+)
+target_include_directories(agc_end_of_pipe_address_header_read_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(agc_end_of_pipe_address_header_read_tests PRIVATE libSceAgcDriver libc)
+configure_windows_unwind(agc_end_of_pipe_address_header_read_tests)
+if(BUILD_TESTING)
+    set_target_properties(agc_end_of_pipe_address_header_read_tests PROPERTIES EXCLUDE_FROM_ALL FALSE)
+    add_test(NAME agc_end_of_pipe_address_header_read COMMAND agc_end_of_pipe_address_header_read_tests)
+    if(WIN32)
+        set_tests_properties(agc_end_of_pipe_address_header_read PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
+
 add_test_executable(agc_end_of_pipe_type_patch_tests EXCLUDE_FROM_ALL tests/EndOfPipeActionType.cpp)
 target_include_directories(agc_end_of_pipe_type_patch_tests PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(agc_end_of_pipe_type_patch_tests PRIVATE libSceAgc libc)
@@ -452,6 +469,22 @@ if(BUILD_TESTING)
         set_tests_properties(agc_context_state_size_tests PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+endif()
+
+add_test_executable(agc_context_default_push_tests EXCLUDE_FROM_ALL tests/ContextDefaultPush.cpp)
+target_include_directories(agc_context_default_push_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(agc_context_default_push_tests PRIVATE libSceAgc libSceAgcDriver libc)
+configure_windows_unwind(agc_context_default_push_tests)
+if(BUILD_TESTING)
+    set_target_properties(agc_context_default_push_tests PROPERTIES EXCLUDE_FROM_ALL FALSE)
+    foreach(mode IN ITEMS uninitialized 0 10 13)
+        add_test(NAME agc_context_default_push_${mode} COMMAND agc_context_default_push_tests ${mode})
+        set_tests_properties(agc_context_default_push_${mode} PROPERTIES TIMEOUT 30)
+        if(WIN32)
+            set_tests_properties(agc_context_default_push_${mode} PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
 endif()
 
 add_test_executable(agc_context_default_restore_tests EXCLUDE_FROM_ALL tests/ContextDefaultRestore.cpp)

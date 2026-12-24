@@ -153,7 +153,9 @@ float EffectiveMinLod(const GuestTextureResource& resource);
 bool IsNullTextureResource(std::span<const std::uint32_t> words);
 std::optional<std::uint64_t> TextureResourceAllocationAddress(std::span<const std::uint32_t> words);
 bool IsNullSampledTextureResource(std::span<const std::uint32_t> words);
+void ClearIgnoredTextureFields(std::span<std::uint32_t, 8> words);
 GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> words);
+TextureTileMode GcnTileMode(std::uint32_t index);
 
 struct TextureResourceDecode {
     GuestTextureResource resource{};
@@ -164,9 +166,15 @@ inline constexpr std::size_t RememberedTextureRejections = 4096;
 
 TextureResourceDecode TryDecodeTextureResource(std::span<const std::uint32_t> words);
 std::size_t RememberedTextureRejectionCount();
+std::array<std::uint32_t, 8> R128TextureWords(std::span<const std::uint32_t> words);
 std::array<std::uint32_t, 8> EncodeTextureResource(const GuestTextureResource& resource);
 bool DescriptorSingleLevel(std::span<const std::uint32_t> words);
 bool FirstLayerDescriptor(std::span<const std::uint32_t> words, std::array<std::uint32_t, 8>& narrowed);
+constexpr bool SameSurfaceLayout(const GuestTextureResource& a, const GuestTextureResource& b) {
+    const bool comparePow2Pad = a.mipCount > 1u || b.mipCount > 1u;
+    return a.linearPitch == b.linearPitch && a.gcnPitch == b.gcnPitch && a.gcnLinearGeneral == b.gcnLinearGeneral && (!comparePow2Pad || a.gcnPow2Pad == b.gcnPow2Pad);
+}
+
 bool MatchesGuestDimension(ShaderRecompiler::DescriptorImageShape shape, TextureDimension dimension);
 bool ArrayLayersServeView(const GuestTextureResource& surface, const GuestTextureResource& view);
 TextureDimension StorageDimension(const GuestTextureResource& resource);
