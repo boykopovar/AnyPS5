@@ -135,7 +135,7 @@ bool TranslationContext::emitScalar(const RdnaInstruction& inst) {
         return true;
     }
     case RdnaOpcode::SWaitcnt:
-        emitWaitcnt();
+        emitWaitcnt((inst.rawWords[0] >> 23u) == 0x177u);
         return true;
     case RdnaOpcode::SAndSaveexecB32:
         sSaveexec(inst, IrOpcode::LogicalAnd, false, false, false);

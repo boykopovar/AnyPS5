@@ -546,6 +546,10 @@ struct PermlaneFlags {
     bool boundControl = false;
 };
 
+struct WaitcntFlags {
+    bool stores = false;
+};
+
 struct FloatConvertFlags {
     bool nanPayloadUnused = false;
 };
