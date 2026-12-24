@@ -280,6 +280,14 @@ struct PipelineInputsContents {
     std::span<const PortableStageInput> stages = {},
     std::span<const PortableGraphicsRecipe> graphics = {}, std::size_t* refused = nullptr);
 
+struct PortableCarryResult {
+    std::size_t carried = 0;
+    std::size_t alreadyStored = 0;
+    std::size_t lost = 0;
+};
+
+[[nodiscard]] PortableCarryResult CarryPortableInputs(const std::filesystem::path& source, const std::filesystem::path& target);
+
 [[nodiscard]] PipelineInputId PipelineRequestInputId(const PipelineInputRequest& request);
 [[nodiscard]] PipelineInputTarget PipelineInputTargetFields(const ShaderRecompiler::SpirvTarget& target);
 [[nodiscard]] PipelineInputTarget PipelineInputContextFields(const ShaderRecompiler::GuestContext& context);
@@ -292,6 +300,7 @@ void SetPipelineInputsReadLimitForTest(std::size_t bytes);
 [[nodiscard]] std::uint64_t PipelineInputsPerPipeline();
 [[nodiscard]] std::filesystem::path PipelineInputsLockPath(const std::filesystem::path& path);
 bool UpgradeLockedPipelineInputs(const std::filesystem::path& path);
+bool UpgradePipelineInputs(const std::filesystem::path& path);
 [[nodiscard]] std::size_t PipelineInputsReadHoldLimit();
 [[nodiscard]] std::size_t PipelineInputMetadataHeldBytes(const PipelineInputRequest& request);
 [[nodiscard]] std::size_t PipelineInputMetadataHeldBytes(const PipelineInputCompute& compute);

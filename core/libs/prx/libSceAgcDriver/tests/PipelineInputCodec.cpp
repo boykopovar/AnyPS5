@@ -1013,6 +1013,115 @@ void RehashRecordHeader(std::vector<std::byte>& record) {
     std::memcpy(record.data() + hashedBytes, &hash, sizeof(hash));
 }
 
+void CheckPortableCarry(const std::filesystem::path& directory) {
+    using namespace ShaderRecompiler;
+    const std::array code{0xc2bcac0cu, 0xd31f0ab8u, 0x219b32eau, 0xa0eb3a81u, 0xbf810000u};
+    const std::string header = "registered-guest-header";
+    const ShaderBinary computeBinary{ShaderStage::Compute, 0x3000, code, 0x5000, std::as_bytes(std::span(header))};
+    const ShaderBinary vertexBinary{ShaderStage::Vertex, 0x3000, code, 0x5000, std::as_bytes(std::span(header))};
+    const auto abi = ShaderCodeSha256(std::array{47u});
+    constexpr PipelineIdentity output{11u, 13u};
+    std::vector<std::byte> noise(std::size_t{2} << 20u);
+    std::mt19937 random(7u);
+    for (auto& value : noise) value = static_cast<std::byte>(random());
+    const std::array regions{MemoryRegion{0x70000, noise}};
+    RecompileRequest computeRequest{};
+    computeRequest.shader = computeBinary;
+    computeRequest.context.waveSize = 64;
+    computeRequest.context.compute.emplace();
+    const auto shared = MakePortableComputeInput(computeRequest, computeBinary, abi, true, false, output);
+    computeRequest.context.memory = regions;
+    const auto large = MakePortableComputeInput(computeRequest, computeBinary, abi, true, false, output);
+    RecompileRequest stageRequest{};
+    stageRequest.shader = vertexBinary;
+    stageRequest.context.waveSize = 32;
+    stageRequest.graphics.emplace();
+    const auto stage = MakePortableStageInput(stageRequest, {vertexBinary, PortableShaderSource::Registered, ShaderCodeSha256(code), abi}, {}, false, output);
+    GraphicsPipelineRecipe graphics{};
+    graphics.stages = {{ShaderStage::Vertex, {111, 222}, 0, false}};
+    const std::array refs{PortableGraphicsStageRef{ShaderStage::Vertex, stage.id, 0}};
+    const auto recipe = MakePortableGraphicsRecipe(graphics, refs);
+    PipelineInputRequest sourceRequest{};
+    sourceRequest.request = "request of the source store";
+    sourceRequest.id = PipelineRequestInputId(sourceRequest);
+    PipelineInputRequest targetRequest{};
+    targetRequest.request = "request of the target store";
+    targetRequest.id = PipelineRequestInputId(targetRequest);
+
+    const auto source = directory / "carry-source";
+    const std::array sourceRecords{EncodePortableComputeInput(shared), EncodePipelineInputRequest(sourceRequest),
+        EncodePortableStageInput(stage), EncodePortableGraphicsRecipe(recipe)};
+    WriteRecords(source, sourceRecords);
+    const auto requireCarried = [&](const std::filesystem::path& path, const char* message) {
+        const auto contents = ReadPipelineInputs(path);
+        Require(contents.headerValid && contents.skipped.empty() && contents.validBytes == contents.bytes &&
+            contents.portableCompute.size() == 1 && contents.portableCompute.front().id == shared.id && contents.portableCompute.front().request == shared.request &&
+            contents.portableStages.size() == 1 && contents.portableStages.front().id == stage.id && contents.portableStages.front().output.Empty() &&
+            contents.portableGraphics.size() == 1 && contents.portableGraphics.front().id == recipe.id, message);
+        return contents;
+    };
+
+    const auto target = directory / "carry-target";
+    const std::array targetRecords{EncodePipelineInputRequest(targetRequest), EncodePortableComputeInput(shared)};
+    WriteRecords(target, targetRecords);
+    const auto intact = FileBytes(target);
+    {
+        std::ofstream torn(target, std::ios::binary | std::ios::app);
+        torn.put('x');
+    }
+    SetPipelineInputsReadLimitForTest(600u);
+    const auto limited = ReadPipelineInputs(source, [](const PipelineInputRequest&) {});
+    const auto carried = CarryPortableInputs(source, target);
+    SetPipelineInputsReadLimitForTest(std::size_t{512} << 20u);
+    Require(!limited.skipped.empty() && std::ranges::all_of(limited.skipped, [&](const auto& entry) { return SkipsOnlyPortableInputs(limited, entry.first); }),
+        "the read limit did not drop the portable records of the source");
+    Require(carried.carried == 2 && carried.alreadyStored == 1 && carried.lost == 0, "the portable records of a store were not all carried");
+    Require(FileBytes(target).starts_with(intact), "carrying portable records changed the target's own records");
+    const auto contents = requireCarried(target, "a carried portable record changed or kept the output of the other build");
+    Require(contents.requests.size() == 1 && contents.requests.front().id == targetRequest.id, "carrying portable records copied a request without retranslation");
+    const auto complete = FileBytes(target);
+    const auto again = CarryPortableInputs(source, target);
+    Require(again.carried == 0 && again.alreadyStored == 3 && FileBytes(target) == complete, "a second carry changed the target store");
+
+    const auto fresh = directory / "carry-fresh";
+    Require(CarryPortableInputs(source, fresh).carried == 3, "portable records were not carried into a new store");
+    Require(requireCarried(fresh, "a new store did not hold the carried records").portableCompute.front().output.Empty(), "a carried compute record kept the output of the other build");
+    const auto metadata = ReadPipelineInputs(fresh, {}, {}, PipelineInputReadMode::Metadata);
+    Require(metadata.portableCompute.size() == 1 && metadata.portableCompute.front().request.empty() && metadata.portableGraphics.front().recipeBytes.empty() &&
+        metadata.heldBytes <= 3u * 128u, "a metadata read kept or charged the bodies of portable records");
+
+    const std::array wideRecords{EncodePortableComputeInput(large), EncodePortableStageInput(stage)};
+    WriteRecords(source, wideRecords);
+    const auto bounded = directory / "carry-bounded";
+    SetInputStoreLimit("1");
+    const auto partial = CarryPortableInputs(source, bounded);
+    SetInputStoreLimit("");
+    Require(partial.carried == 1 && partial.lost == 1 && ReadPipelineInputs(bounded).portableStages.size() == 1, "a record above the target's size limit was not reported");
+
+    auto damaged = complete;
+    damaged[damaged.size() / 2] ^= 1;
+    {
+        std::ofstream out(target, std::ios::binary | std::ios::trunc);
+        out.write(damaged.data(), static_cast<std::streamsize>(damaged.size()));
+    }
+    RequireRejected([&] { static_cast<void>(CarryPortableInputs(source, target)); }, "portable records were carried into a damaged store");
+    Require(FileBytes(target) == damaged, "a refused carry changed the target store");
+
+    for (const bool torn : {false, true}) {
+        WriteFormat3Records(target, targetRecords);
+        if (torn) {
+            std::ofstream out(target, std::ios::binary | std::ios::app);
+            out.put('x');
+        }
+        WriteFormat3Records(source, sourceRecords);
+        Require(CarryPortableInputs(source, target).carried == 2, "portable records were not carried between format 3 stores");
+        Require(requireCarried(target, "a format 3 target store was damaged by the carry").format == PipelineInputsFormat, "a format 3 target store was extended without an upgrade");
+        Require(FileBytes(target) == complete, "a carry into a format 3 store differs from one into the current format");
+    }
+    WriteFormat3Records(target, targetRecords);
+    Require(UpgradePipelineInputs(target) && FileBytes(target) == intact && !UpgradePipelineInputs(target), "the target store was not upgraded once");
+}
+
 }
 
 int main() try {
@@ -1210,6 +1319,7 @@ int main() try {
     CheckPortableBatchAndBudget(root);
     CheckBothFamilies(root);
     CheckPortablePipelineBound(root);
+    CheckPortableCarry(root);
     {
         std::ofstream out(file, std::ios::binary | std::ios::trunc);
         const auto header = EncodePipelineInputsHeader();
