@@ -400,7 +400,7 @@ def _iter_summary_records(path, label=None, max_bytes=None):
                     remaining -= len(raw)
                     if remaining < 0:
                         raise ValueError(f"{display}: summary exceeds {max_bytes} bytes")
-                line = raw if remaining is None else raw.decode("utf-8-sig" if number == 1 else "utf-8")
+                line = raw if remaining is None else raw.decode("utf-8-sig" if number == 0 else "utf-8")
                 for line in StringIO(line, newline=None) if "\r" in line else (line,):
                     number += 1
                     if not line.strip():
