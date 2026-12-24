@@ -315,7 +315,8 @@ void ResetWriteIndexCounts() {
 namespace {
 std::atomic<std::uint64_t> forgetCalls{0};
 // See ForgetSerial: odd while a ForgetPages call stores its page states.
-std::atomic<std::uint64_t> forgetSerial{0};
+std::atomic<std::uint64_t> forgetActive{0};
+std::atomic<std::uint64_t> forgetEpoch{0};
 constexpr std::size_t ForgetSlotCount = 65536;
 constexpr std::uint64_t ForgetBlockBytes = 65536;
 std::array<std::atomic<std::uint64_t>, ForgetSlotCount> forgetSlots{};
@@ -911,7 +912,6 @@ std::size_t ImagePagesSize() {
 namespace {
 std::mutex explicitUnwatchMutex;
 std::unordered_set<std::uint64_t> explicitUnwatchPages;
-std::atomic<bool> forgetOnInvalidation{false};
 
 void clearExplicitUnwatchPages(std::uintptr_t address, std::size_t bytes) {
     constexpr std::uint64_t page = 4096;
@@ -925,23 +925,26 @@ void ForgetPages(std::uintptr_t address, std::size_t bytes);
 
 void invalidateAllocatedMemory(std::uintptr_t address, std::size_t bytes) {
     clearExplicitUnwatchPages(address, bytes);
-    if (forgetOnInvalidation.load(std::memory_order_relaxed)) ForgetPages(address, bytes);
+    ForgetPages(address, bytes);
 }
 
 void ForgetPages(std::uintptr_t address, std::size_t bytes) {
     bumpSubscriptions(address, bytes, WriteBumpSource::Forget);
     forgetCalls.fetch_add(1, std::memory_order_relaxed);
     forgetBytes.fetch_add(bytes, std::memory_order_relaxed);
-    const auto started = forgetSerial.fetch_add(1, std::memory_order_release) + 1;
+    struct ActiveForgetGuard {
+        ~ActiveForgetGuard() { forgetActive.fetch_sub(1, std::memory_order_seq_cst); }
+    };
+    forgetActive.fetch_add(1, std::memory_order_seq_cst);
+    const ActiveForgetGuard activeGuard;
+    const auto done = forgetEpoch.fetch_add(2, std::memory_order_seq_cst) + 2;
     Pages().forget(address, bytes);
-    const auto done = started + 1;
     if (bytes != 0) {
         const auto first = address / ForgetBlockBytes;
         const auto last = (address + bytes - 1) / ForgetBlockBytes;
         if (last - first >= ForgetSlotCount) raiseForgetSlot(wideForget, done);
         else for (auto block = first; block <= last; ++block) raiseForgetSlot(forgetSlots[block % ForgetSlotCount], done);
     }
-    forgetSerial.fetch_add(1, std::memory_order_release);
 }
 
 void ForgetInaccessiblePages(std::uintptr_t address, std::size_t bytes) {
@@ -1001,10 +1004,8 @@ void PageStates::initialize() {
         const auto overlaps = [&](const PageSpan& other) { return other.size != 0 && window.base < other.base + other.size && other.base < window.base + window.size; };
         if (overlaps(arena) || overlaps(image)) window = {};
         const bool windowCached = window.allocate(true);
-        const bool forget = arenaCached || imageCached || windowCached || WriteIndexEnabled();
-        forgetOnInvalidation.store(forget, std::memory_order_relaxed);
         GuestAllocations::GuestAllocationsSetInvalidator_nid_postfix(&invalidateAllocatedMemory);
-        if (forget) forgetTracked.store(true, std::memory_order_release);
+        forgetTracked.store(true, std::memory_order_release);
         if (arenaCached || imageCached || windowCached) GuestArena::GuestArenaSetAccessObserver_nid_postfix(&ForgetInaccessiblePages);
     });
     ready.store(true, std::memory_order_release);
@@ -1389,7 +1390,11 @@ bool PageStateCachedForTest(std::uintptr_t address, std::size_t bytes) {
 #endif
 
 std::uint64_t ForgetSerial() {
-    return forgetSerial.load(std::memory_order_acquire);
+    Pages().initialize();
+    const auto activeBefore = forgetActive.load(std::memory_order_seq_cst);
+    const auto epoch = forgetEpoch.load(std::memory_order_seq_cst);
+    const auto activeAfter = forgetActive.load(std::memory_order_seq_cst);
+    return (activeBefore != 0 || activeAfter != 0) ? (epoch | 1u) : epoch;
 }
 
 bool ForgetTracked() {
@@ -1401,7 +1406,7 @@ std::uint64_t ForgetStamp(std::uint64_t address, std::size_t bytes) {
     if (bytes == 0) return 0;
     const auto first = address / ForgetBlockBytes;
     const auto last = (address + bytes - 1) / ForgetBlockBytes;
-    if (last - first >= ForgetSlotCount) return forgetSerial.load(std::memory_order_acquire);
+    if (last - first >= ForgetSlotCount) return forgetEpoch.load(std::memory_order_acquire);
     auto newest = wideForget.load(std::memory_order_acquire);
     for (auto block = first; block <= last; ++block) newest = std::max(newest, forgetSlots[block % ForgetSlotCount].load(std::memory_order_acquire));
     return newest;
@@ -2159,7 +2164,7 @@ struct WriteTracker {
 };
 
 WriteTracker& Tracker() {
-    static WriteTracker tracker;
+    static WriteTracker& tracker = *new WriteTracker();
     return tracker;
 }
 

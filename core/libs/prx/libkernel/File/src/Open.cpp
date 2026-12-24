@@ -781,7 +781,8 @@ int StatInDirectory_nid_no_patch(int directory, const char* path, FileStat* sb, 
     if (const int resolveError = ResolvePathInDirectory_nid_no_patch(std::filesystem::path(reinterpret_cast<const char8_t*>(base)), path, native)) return SceKernelError(resolveError);
     if (follow) return StatNative(native, std::string_view(path).back() == '/', sb);
     FileStat result{};
-    if (!File::FillLinkStat(native, &result)) return SceErrorFromErrno(errno);
+    if (!File::FillArchivedStat(native, &result) && !File::FillLinkStat(native, &result))
+        return SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno);
     if (!GuestCopyOut_nid_no_patch(sb, &result, sizeof(result))) return SceErrorFromErrno(GuestEfault);
     return 0;
 }

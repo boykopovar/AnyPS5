@@ -1368,6 +1368,20 @@ void ArchivedDirectoryDescriptorResolution() {
     Check(dot >= 0 && sceKernelClose(dot) == 0);
     FileStat status{};
     Check(StatInDirectory_nid_no_patch(directory, ".", &status, true) == 0 && (status.st_mode & TypeMask) == DirectoryType);
+    FileStat followed{};
+    Check(StatInDirectory_nid_no_patch(directory, "Small.txt", &followed, true) == 0);
+    Check(StatInDirectory_nid_no_patch(directory, "Small.txt", &status, false) == 0);
+    Check(status.st_mode == (RegularType | 0444) && status.st_size == 3 && status.st_ino == followed.st_ino && status.st_dev == followed.st_dev);
+    Check(StatInDirectory_nid_no_patch(directory, ".", &status, false) == 0 && status.st_mode == (DirectoryType | 0555) && status.st_blksize == 0x10000);
+    Check(StatInDirectory_nid_no_patch(directory, "Small.txt/", &status, false) == SCE_KERNEL_ERROR_ENOTDIR);
+    Check(StatInDirectory_nid_no_patch(directory, "Missing.txt", &status, false) == SCE_KERNEL_ERROR_ENOENT);
+    Check(StatInDirectory_nid_no_patch(directory, "Missing/../Small.txt", &status, false) == SCE_KERNEL_ERROR_ENOENT);
+#ifndef _WIN32
+    Check(std::filesystem::create_directory("app0/Data"));
+    std::filesystem::create_symlink("missing.txt", "app0/Data/Small.txt");
+    Check(StatInDirectory_nid_no_patch(directory, "Small.txt", &status, false) == 0 && (status.st_mode & TypeMask) == 0120000);
+    Check(std::filesystem::remove("app0/Data/Small.txt") && std::filesystem::remove("app0/Data"));
+#endif
     const int parentRelative = OpenInDirectory_nid_no_patch(directory, "../Data/Small.txt", SCE_KERNEL_O_RDONLY, 0);
     Check(parentRelative >= 0);
     char text[3]{};
