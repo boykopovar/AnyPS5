@@ -76,6 +76,7 @@ private:
     void save(bool final, bool waitForPipelines);
     static std::chrono::seconds SaveInterval(std::uint64_t lastSaveBytes);
     static bool PeriodicSaveWarranted(std::uint64_t liveBytes, std::uint64_t settledBytes, bool quiescent);
+    static std::chrono::milliseconds SkippedSaveBackoff();
     void run();
 
     Context context;

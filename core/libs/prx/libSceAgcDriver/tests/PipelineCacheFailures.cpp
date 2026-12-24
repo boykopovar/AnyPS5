@@ -1376,6 +1376,7 @@ int main(int argc, char** argv) {
     armed = true;
     if (mode == "destructor") cache.reset();
     else if (mode == "worker") {
+        setenv("APS5_PIPELINE_CACHE_SAVE_RETRY_MS", "50", 1);
         {
             auto use = cache->Synchronization().LockForPipelineUse();
             std::thread busy([&] { cache->SaveUnlessBusy(); });

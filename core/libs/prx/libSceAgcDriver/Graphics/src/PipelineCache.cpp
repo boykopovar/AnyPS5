@@ -756,6 +756,12 @@ bool PipelineCache::PeriodicSaveWarranted(std::uint64_t liveBytes, std::uint64_t
     return quiescent || growth >= MinimumPeriodicSaveGrowthBytes;
 }
 
+std::chrono::milliseconds PipelineCache::SkippedSaveBackoff() {
+    constexpr auto name = "APS5_PIPELINE_CACHE_SAVE_RETRY_MS";
+    if (const auto value = setting(name, std::getenv(name), 0u, 5u); value.has_value()) return std::chrono::milliseconds(std::min<std::uint64_t>(*value, 600000));
+    return std::chrono::milliseconds(SkippedSaveBackoffMilliseconds);
+}
+
 void PipelineCache::run() {
 #ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -771,7 +777,7 @@ void PipelineCache::run() {
     };
     for (;;) {
         if (skippedSave.load(std::memory_order_acquire)) {
-            static_cast<void>(wake.wait_for(lock, std::chrono::milliseconds(SkippedSaveBackoffMilliseconds), [&] { return stopping; }));
+            static_cast<void>(wake.wait_for(lock, SkippedSaveBackoff(), [&] { return stopping; }));
         } else {
             const auto interval = SaveInterval(copiedBytes.load(std::memory_order_relaxed));
             bool interrupted = true;
