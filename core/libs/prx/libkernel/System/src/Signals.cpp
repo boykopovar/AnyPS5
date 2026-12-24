@@ -15,7 +15,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/System/include/GuestFpState.hpp"
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -269,6 +268,17 @@ void RunWakeRelay(int reader) {
     }
 }
 
+struct RelaySignalMask {
+    sigset_t creator{};
+    RelaySignalMask() {
+        sigset_t blocked;
+        sigemptyset(&blocked);
+        for (const int asynchronous : {SIGINT, SIGPIPE, SIGTERM}) sigaddset(&blocked, asynchronous);
+        pthread_sigmask(SIG_BLOCK, &blocked, &creator);
+    }
+    ~RelaySignalMask() { pthread_sigmask(SIG_SETMASK, &creator, nullptr); }
+};
+
 void EnsureWakeRelay() {
     auto& pending = Pending();
     if (pending.wakeWriter.load(std::memory_order_acquire) >= 0) return;
@@ -280,7 +290,10 @@ void EnsureWakeRelay() {
         ::close(ends[1]);
         throw std::runtime_error("signal: configuring the wake pipe failed with errno " + std::to_string(failure));
     }
-    Libc::StartHostThread(RunWakeRelay, ends[0]).detach();
+    {
+        const RelaySignalMask inherited;
+        Libc::StartHostThread(RunWakeRelay, ends[0]).detach();
+    }
     pending.wakeWriter.store(ends[1], std::memory_order_release);
 }
 
@@ -590,10 +603,14 @@ void SettleReset(int guest) {
     dispositions[guest].flags &= ~SaSiginfo;
 }
 
-GuestSigaction Disposition(int guest) {
-    std::lock_guard lock(registration);
+GuestSigaction DispositionLocked(int guest) {
     SettleReset(guest);
     return dispositions[guest];
+}
+
+GuestSigaction Disposition(int guest) {
+    std::lock_guard lock(registration);
+    return DispositionLocked(guest);
 }
 
 bool CaughtByGuest(int guest) {
@@ -602,10 +619,6 @@ bool CaughtByGuest(int guest) {
 
 bool IsTimerSignal(int guest) { return guest == GuestSigalrm || guest == GuestSigvtalrm || guest == GuestSigprof; }
 const char* TimerSignalName(int guest) { return guest == GuestSigalrm ? "SIGALRM" : guest == GuestSigvtalrm ? "SIGVTALRM" : "SIGPROF"; }
-
-bool TerminatesWithoutHandler(int guest) {
-    return IsTimerSignal(guest) && Disposition(guest).handler == 0;
-}
 
 [[noreturn]] void TerminateByTimerSignal(int guest, const std::string& cause) {
     std::fprintf(stderr, "%s: %s with the default disposition; the process terminates\n", TimerSignalName(guest), cause.c_str());
@@ -617,13 +630,13 @@ bool TerminatesWithoutHandler(int guest) {
     TerminateByTimerSignal(GuestSigalrm, cause);
 }
 
-bool Deliverable(int guest) {
-    return NativeSignal(guest) != 0 || CaughtByGuest(guest) || TerminatesWithoutHandler(guest);
+bool Deliverable(int guest, const GuestSigaction& action) {
+    return NativeSignal(guest) != 0 || action.handler > 1 || (IsTimerSignal(guest) && action.handler == 0);
 }
 
-bool TakePendingUnblocked(const std::array<bool, MaxSignal + 1>& deliverable, int* guest, QueuedSignal* taken) {
+bool TakePendingUnblockedLocked(int* guest, QueuedSignal* taken) {
     for (int candidate = 1; candidate <= MaxSignal; ++candidate) {
-        if (!deliverable[candidate] || SignalBlocked(candidate)) continue;
+        if (SignalBlocked(candidate) || !Deliverable(candidate, DispositionLocked(candidate))) continue;
         if (!TakePendingLocked(candidate, taken)) continue;
         *guest = candidate;
         return true;
@@ -654,7 +667,7 @@ bool DeliverUnblockedPending() {
     bool caught = false;
     for (int guest = 1; guest <= MaxSignal; ++guest) {
         QueuedSignal entry{};
-        while (!SignalBlocked(guest) && Deliverable(guest) && TakePending(guest, &entry)) {
+        while (!SignalBlocked(guest) && Deliverable(guest, Disposition(guest)) && TakePending(guest, &entry)) {
             if (DeliverPendingSignal(guest, entry)) caught = true;
         }
     }
@@ -692,14 +705,14 @@ bool FillSiginfo(GuestSiginfo* info, int guest, const QueuedSignal& entry) {
 void WaitForDeliverableSignal(const GuestSignalSet* returnMask = nullptr, std::optional<GuestSignalSet>* contextMask = nullptr) {
     auto& pending = Pending();
     for (;;) {
-        std::array<bool, MaxSignal + 1> deliverable{};
-        for (int candidate = 1; candidate <= MaxSignal; ++candidate)
-            deliverable[candidate] = !SignalBlocked(candidate) && Deliverable(candidate);
         int guest = 0;
         QueuedSignal entry{};
         {
+            std::unique_lock registered(registration);
             std::unique_lock lock(pending.lock);
-            if (!TakePendingUnblocked(deliverable, &guest, &entry)) {
+            const bool taken = TakePendingUnblockedLocked(&guest, &entry);
+            registered.unlock();
+            if (!taken) {
                 pending.changed.Wait(lock);
                 continue;
             }
