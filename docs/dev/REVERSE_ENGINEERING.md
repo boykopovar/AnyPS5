@@ -251,3 +251,23 @@ unimplemented. Rerun startup to confirm whether the original failure is gone.
 - `python3 tools/nid_names.py --from-file symbols.txt --json` computes NIDs for a UTF-8 list without a database.
   Put one symbol name per nonempty line. Repeat `--from-file` for several files or pass `--from-file -` to read stdin.
 - `tools/inspect_self.py <input>` prints the SELF record and inner ELF header metadata as JSON. It does not validate a conversion or decrypt segments.
+
+## Breakpoints by NID
+
+`ANYPS5_DEBUG_NIDS` lists NIDs to arm, comma-separated, as `ComputeNid` prints them. Nothing starts a stop from a running
+title yet, so an armed NID does not pause a thread. A stop reads commands from the file named by `ANYPS5_DEBUG_CMD`, one
+per line: `list`, `args`, `add NID`, `remove NID`, `continue`. The file is read again at every stop, so overwrite it to
+change what happens next.
+
+`tools/debug_nids.py` writes that file. It takes NIDs or symbol names, hashes names the same way the tables do, and
+refuses anything else:
+
+    ANYPS5_DEBUG_CMD=/tmp/cmd.txt python3 tools/debug_nids.py add sceKernelWrite
+    ANYPS5_DEBUG_CMD=/tmp/cmd.txt python3 tools/debug_nids.py continue
+
+- `--print` shows the lines without writing them. `--name` treats a target as a name even when it looks like a NID.
+- Argument values are printed as raw integers and pointers. The relinker does not know the PS5 types of a function's
+  arguments, so `args` shows what the call passed, not what it means.
+- A stop on a FIFO waits until the command file says `continue`. A regular file is read from its first line at every stop
+  and end of file resumes the stop, so a regular file such as the `/tmp/cmd.txt` above never holds a thread. Pausing a
+  thread that holds a lock another thread needs can freeze the whole title. Known gaps are in the [libc debt file](debt/libc.md).
