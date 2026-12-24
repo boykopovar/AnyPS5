@@ -1034,6 +1034,47 @@ void CheckIdleReleasesTheAdmission() {
     Require(memory.BackgroundInFlight() == 1, "a background compile was not counted again after its wait");
 }
 
+void CheckIdleBuildQueuesAgain() {
+    CompileBudget budget(Slots(1));
+    CompileMemory memory([] { return std::optional<std::uint64_t>{2 * ModuleCost}; }, 1ms);
+    {
+        const CompileBudget::Hold hold(budget, Module);
+        const CompileMemory::Background admission(memory, Module);
+        Require(hold.Admitted() && admission.Admitted(), "the first background build was not admitted");
+        const CompileBudget::Idle slot;
+        const CompileMemory::Idle room;
+        std::atomic<bool> release{false};
+        std::atomic<bool> held{false};
+        std::thread other([&] {
+            const CompileBudget::Hold otherHold(budget, Module);
+            const CompileMemory::Background otherAdmission(memory, Module);
+            held = otherHold.Admitted() && otherAdmission.Admitted();
+            while (!release) std::this_thread::sleep_for(1ms);
+        });
+        WaitForGatedWorker([&] { return held.load(); }, release, other, "another build could not take the slot and memory of a build that compiles in a helper");
+        std::thread releasing([&] {
+            Eventually([&] { return budget.Waiting() == 1; });
+            release = true;
+        });
+        {
+            const CompileBudget::Hold again(budget, Module);
+            const bool alone = release;
+            const CompileMemory::Background readmission(memory, Module);
+            releasing.join();
+            other.join();
+            Require(again.Admitted() && alone, "a build that fell back to an in-process compile did not wait for the slot another build had taken");
+            Require(readmission.Admitted(), "a build that fell back to an in-process compile was not admitted to free memory");
+            Require(budget.Running() == 1 && memory.BackgroundInFlight() == 1, "a build that fell back to an in-process compile was not counted once");
+        }
+        Require(budget.Running() == 0 && memory.BackgroundInFlight() == 0, "an in-process fallback kept its slot or memory after it finished");
+        std::stop_source stop;
+        stop.request_stop();
+        const CompileBudget::Hold stopped(budget, Module, stop.get_token());
+        Require(!stopped.Admitted() && budget.Running() == 0, "a cancelled build took a slot for its in-process fallback");
+    }
+    Require(budget.Running() == 0 && memory.BackgroundInFlight() == 0, "a build that compiled in a helper left its slot or memory counted");
+}
+
 void CheckHostHeadroom() {
 #if defined(_WIN32) || defined(__linux__)
     const auto headroom = AgcDriver::HostCompileHeadroom();
@@ -1095,6 +1136,7 @@ int main() {
         CheckUnknownHostHeadroomStillHonorsTheJobLimit();
         CheckCompileInsideBackgroundRunsDirectly();
         CheckIdleReleasesTheAdmission();
+        CheckIdleBuildQueuesAgain();
         CheckHostHeadroom();
         std::cout << "compile budget tests passed\n";
         return 0;

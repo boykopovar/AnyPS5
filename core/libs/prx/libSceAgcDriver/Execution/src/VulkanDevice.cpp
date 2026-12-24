@@ -1470,7 +1470,6 @@ struct VulkanDevice::State {
     std::atomic<std::uint64_t> computePipelinesCompiledByHelper{0};
     std::atomic<std::uint64_t> computeHelperCapturesNotPrepared{0};
     std::atomic<std::uint64_t> computeHelperRuns{0};
-    std::atomic<bool> computeHelperJournalCancelled{false};
     std::atomic<bool> computeHelperUnstartable{false};
     std::unique_ptr<Graphics::DescriptorCache> descriptorCache;
     std::unique_ptr<Graphics::VertexInputCache> vertexInputs;
@@ -1908,7 +1907,6 @@ struct VulkanDevice::State {
 
     ~State() {
         if (journalReplay != nullptr) {
-            computeHelperJournalCancelled.store(true, std::memory_order_release);
             journalReplay->Cancel();
             journalReplay->Wait();
             journalReplay.reset();
@@ -4059,7 +4057,7 @@ Graphics::ComputePipelineReplayStatus VulkanDevice::ReplayComputePipeline(const 
     std::exception_ptr error;
     bool cancelled = false;
     try {
-        objects = createComputePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushConstants ? VK_SHADER_STAGE_COMPUTE_BIT : 0u, 0, ComputeBuildOrigin::JournalReplay);
+        objects = createComputePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushConstants ? VK_SHADER_STAGE_COMPUTE_BIT : 0u, 0, ComputeBuildOrigin::JournalReplay, stop);
     } catch (const ComputeHelperCancelled&) {
         error = std::current_exception();
         cancelled = true;
@@ -4257,11 +4255,9 @@ void VulkanDevice::PrepareForReplacement() {
     require(state->recorder != nullptr && Graphics::Recorder::Active() == state->recorder.get(), "device replacement requires its active recorder");
     state->journalReplayPending.store(false, std::memory_order_release);
     if (state->journalReplay != nullptr) {
-        state->computeHelperJournalCancelled.store(true, std::memory_order_release);
         state->journalReplay->Cancel();
         state->journalReplay->Wait();
         state->journalReplay.reset();
-        state->computeHelperJournalCancelled.store(false, std::memory_order_release);
     }
     state->prebuildStop.request_stop();
     DriverDetail::AwaitLibraryPrebuilds();
@@ -4280,11 +4276,9 @@ void VulkanDevice::PrepareForReplacement() {
 void VulkanDevice::DropGraphicsPipelines() {
     GuestMemory::AssertGpuLockHeld("VulkanDevice::DropGraphicsPipelines");
     if (state->journalReplay != nullptr) {
-        state->computeHelperJournalCancelled.store(true, std::memory_order_release);
         state->journalReplay->Cancel();
         state->journalReplay->Wait();
         state->journalReplay.reset();
-        state->computeHelperJournalCancelled.store(false, std::memory_order_release);
     }
     WaitIdle();
     Graphics::ClearCachedPipelines(state->device);
@@ -8188,7 +8182,7 @@ ComputePipelineCapture VulkanDevice::DescribeComputePipeline(const ShaderRecompi
 // The module, pipeline layout and pipeline of a compute result over `setLayout` (the set layout
 // its bindings describe): what a dispatch or its preparation builds at the first use of a module,
 // and what the journal replay builds on its own threads before that use.
-std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress, ComputeBuildOrigin origin) {
+std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress, ComputeBuildOrigin origin, std::stop_token stop) {
     PerformanceTimer timing("Vulkan.ComputePipeline");
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto start = std::chrono::steady_clock::now();
@@ -8243,13 +8237,15 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
     const auto spirvBytes = shader.spirv.size() * sizeof(std::uint32_t);
     bool built = false;
     bool viaHelper = false;
+    std::optional<CompileBudget::Idle> idleSlot;
+    std::optional<CompileMemory::Idle> idleMemory;
     if (!state->computeCompileHelper.empty() && !state->computeHelperUnstartable.load(std::memory_order_relaxed) && !state->compileOnly && !state->probingFloatControls && state->pipelineCreationCacheControl && (pipelineFlags & VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR) == 0 && context.pipelineCache != VK_NULL_HANDLE && state->pipelineCache != nullptr && context.descriptorCache != nullptr && shader.spirv.size() >= state->computeCompileHelperMinWords) {
         const VkResult probe = TryCreateComputePipeline(state->device, createPipelines, context.pipelineCache, objects->module, spirvBytes, objects->layout, pipelineFlags | VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT, stageFlags, specialization.Info(), subgroupSize, &objects->pipeline, context.pipelineCacheSynchronization);
         if (probe == VK_SUCCESS) {
             built = true;
         } else if (probe == VK_PIPELINE_COMPILE_REQUIRED_EXT) {
             if (const auto bindingFlags = context.descriptorCache->BindingFlags(setLayout); bindingFlags.has_value()) {
-                const auto cancelled = [this, origin] { return origin == ComputeBuildOrigin::JournalReplay && state->computeHelperJournalCancelled.load(std::memory_order_acquire); };
+                const auto cancelled = [&stop] { return stop.stop_requested(); };
                 std::error_code tempError;
                 const auto tempDir = CreateComputeCompileHelperDirectory(tempError);
                 if (!tempError) {
@@ -8280,6 +8276,8 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                     if (captureWritten) {
                         std::string helperError;
                         bool ran = false;
+                        idleSlot.emplace();
+                        idleMemory.emplace();
                         {
                             const auto need = origin == ComputeBuildOrigin::AtUse ? ComputeHelperSlots::Need::AtUse : origin == ComputeBuildOrigin::Ahead ? ComputeHelperSlots::Need::Ahead : ComputeHelperSlots::Need::Replay;
                             const auto configuredJobs = state->computeCompileHelperJobs;
@@ -8356,6 +8354,14 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
         }
     }
     if (!built) {
+        std::optional<CompileBudget::Hold> slot;
+        std::optional<CompileMemory::Background> room;
+        if (idleSlot.has_value() && origin != ComputeBuildOrigin::AtUse) {
+            slot.emplace(BackgroundCompileBudget(state->driverId), spirvBytes, stop);
+            if (slot->Admitted()) room.emplace(PipelineCompileMemory(), spirvBytes, stop);
+            if (stop.stop_requested()) throw ComputeHelperCancelled();
+            if (!room->Admitted()) idleMemory.reset();
+        }
         CreateComputePipeline(state->device, createPipelines, context.pipelineCache, objects->module, spirvBytes, objects->layout, pipelineFlags, stageFlags, specialization.Info(), subgroupSize, &objects->pipeline, context.pipelineCacheSynchronization);
     }
     objects->destroyModule(objects->device, objects->module, nullptr);
@@ -8455,7 +8461,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
     std::shared_ptr<ComputePipelineObjects> objects;
     try {
         if (const auto hook = computeCreateHookForTest.load(std::memory_order_acquire)) hook(buildingAhead);
-        objects = createComputePipeline(context, shader, setLayout, layoutKey, pushStages, programAddress, buildingAhead ? ComputeBuildOrigin::Ahead : ComputeBuildOrigin::AtUse);
+        objects = createComputePipeline(context, shader, setLayout, layoutKey, pushStages, programAddress, buildingAhead ? ComputeBuildOrigin::Ahead : ComputeBuildOrigin::AtUse, buildingAhead ? state->prebuildStop.get_token() : std::stop_token{});
         if (Graphics::PipelineJournalEnabled() && !state->probingFloatControls) Graphics::RecordComputePipeline(shader, pushStages != 0);
     } catch (...) {
         return finish(nullptr, std::current_exception());
