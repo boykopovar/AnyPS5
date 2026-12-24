@@ -78,6 +78,8 @@ public:
     // included, the initial regions excluded: one stage's own reads on the draw path's shared
     // ShaderMemory (Regions() stays the union). The spans point into the pages, as Regions()'s do.
     [[nodiscard]] std::vector<ShaderRecompiler::MemoryRegion> TakeRecentRegions();
+    [[nodiscard]] bool ReadWords(std::uint64_t address, std::span<std::uint32_t> values);
+    [[nodiscard]] std::vector<ShaderRecompiler::MemoryRegion> PinnedRegions() const;
     // The driver's source handle memo outcomes, for the [capture] line (APS5_PROFILE_DRAW).
     static void CountHandleMemo(bool hit);
     struct SupplyCounts {
@@ -173,6 +175,7 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> keptRanges;
     std::uint64_t lastBase = ~std::uint64_t{0};
     Page* lastPage = nullptr;
+    std::vector<std::pair<std::uint64_t, std::vector<std::uint32_t>>> pinned;
     std::vector<Supplied> supplied;
     std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> spilled;
     PendingWriteQuery pendingWrite = nullptr;
