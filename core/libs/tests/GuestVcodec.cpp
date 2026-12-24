@@ -145,21 +145,21 @@ int main() {
 
     std::uint64_t result = 0x5a5a5a5a5a5a5a5aull;
     errno = 71;
-    Require(libSceVcodecUnknown_Ipf4PM5PIHE_nid_no_patch(&result, nullptr) == ErrorInvalidArgument, "Ipf4PM5PIHE null config");
-    Require(errno == 71, "Ipf4PM5PIHE errno preserved on initial result clear");
-    Require(result == 0, "Ipf4PM5PIHE clears its result before the config check");
-    Require(libSceVcodecUnknown_Ipf4PM5PIHE_nid_no_patch(nullptr, nullptr) == ErrorInvalidArgument, "Ipf4PM5PIHE null result and config");
+    Require(sceVcodecGetHwBudgetSize(&result, nullptr) == ErrorInvalidArgument, "sceVcodecGetHwBudgetSize null config");
+    Require(errno == 71, "sceVcodecGetHwBudgetSize errno preserved on initial result clear");
+    Require(result == 0, "sceVcodecGetHwBudgetSize clears its result before the config check");
+    Require(sceVcodecGetHwBudgetSize(nullptr, nullptr) == ErrorInvalidArgument, "sceVcodecGetHwBudgetSize null result and config");
     const std::array<std::uint32_t, 5> config{1, 1920, 1080, 0, 200};
     result = 0x5a5a5a5a5a5a5a5aull;
-    Require(libSceVcodecUnknown_Ipf4PM5PIHE_nid_no_patch(&result, config.data()) == ErrorPermission, "Ipf4PM5PIHE without /dev/uvd_bgt maps EBADF");
-    Require(result == 0, "a failed Ipf4PM5PIHE request leaves the cleared result");
-    Require(libSceVcodecUnknown_Ipf4PM5PIHE_nid_no_patch(nullptr, config.data()) == ErrorPermission, "Ipf4PM5PIHE with no result pointer");
+    Require(sceVcodecGetHwBudgetSize(&result, config.data()) == ErrorPermission, "sceVcodecGetHwBudgetSize without /dev/uvd_bgt maps EBADF");
+    Require(result == 0, "a failed sceVcodecGetHwBudgetSize request leaves the cleared result");
+    Require(sceVcodecGetHwBudgetSize(nullptr, config.data()) == ErrorPermission, "sceVcodecGetHwBudgetSize with no result pointer");
     errno = 71;
-    Require(libSceVcodecUnknown_Ipf4PM5PIHE_nid_no_patch(reinterpret_cast<std::uint64_t*>(0x10), config.data()) == ErrorInvalidArgument, "Ipf4PM5PIHE unmapped result");
-    Require(errno == 71, "Ipf4PM5PIHE errno preserved on unmapped result");
+    Require(sceVcodecGetHwBudgetSize(reinterpret_cast<std::uint64_t*>(0x10), config.data()) == ErrorInvalidArgument, "sceVcodecGetHwBudgetSize unmapped result");
+    Require(errno == 71, "sceVcodecGetHwBudgetSize errno preserved on unmapped result");
     errno = 71;
-    Require(libSceVcodecUnknown_Ipf4PM5PIHE_nid_no_patch(&result, reinterpret_cast<const void*>(0x10)) == ErrorInvalidArgument, "Ipf4PM5PIHE unmapped config");
-    Require(errno == 71, "Ipf4PM5PIHE errno preserved on unmapped config");
+    Require(sceVcodecGetHwBudgetSize(&result, reinterpret_cast<const void*>(0x10)) == ErrorInvalidArgument, "sceVcodecGetHwBudgetSize unmapped config");
+    Require(errno == 71, "sceVcodecGetHwBudgetSize errno preserved on unmapped config");
 
     std::array<std::uint8_t, 0x1308> status{};
     status.fill(0x5a);
