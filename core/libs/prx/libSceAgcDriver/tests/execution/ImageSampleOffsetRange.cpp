@@ -99,10 +99,11 @@ std::vector<std::uint32_t> ComputeCode() {
     return code.words;
 }
 
-std::vector<std::uint32_t> PixelCode(Opcode opcode, const Offset& offset, float bias = 0.0f) {
+std::vector<std::uint32_t> PixelCode(Opcode opcode, const std::optional<Offset>& offset, float bias = 0.0f) {
     Assembler code;
     code.words.insert(code.words.end(), {0x100a0010u, 0x100c0210u});
-    code.Move(4u, Packed(offset));
+    if (offset) code.Move(4u, Packed(*offset));
+    else code.words.insert(code.words.end(), {0x7e081100u, 0x36080881u, 0x4a080887u});
     if (opcode == SampleBO) {
         code.words.insert(code.words.end(), {0x7e0e0306u, 0x7e0c0305u});
         code.Move(5u, std::bit_cast<std::uint32_t>(bias));
@@ -137,8 +138,9 @@ std::array<std::uint32_t, 8> TextureDescriptor() {
     };
 }
 
-std::array<std::uint32_t, 4> SamplerDescriptor(std::uint32_t clamp) {
-    return {clamp | (clamp << 3u), 0xfffu << 12u, 1u << 26u, 0u};
+std::array<std::uint32_t, 4> SamplerDescriptor(std::uint32_t clamp, float bias) {
+    const auto fixedBias = static_cast<std::uint32_t>(static_cast<std::int32_t>(bias * 256.0f)) & 0x3fffu;
+    return {clamp | (clamp << 3u), 0xfffu << 12u, (1u << 26u) | fixedBias, 0u};
 }
 
 void FillTexture() {
@@ -185,11 +187,11 @@ std::int32_t ThreadY(std::uint32_t tid, std::uint32_t level) {
     return static_cast<std::int32_t>((tid * 5u + 1u) % (Size >> level));
 }
 
-void FillInput() {
+void FillInput(float samplerBias) {
     Buffer.fill(0xdeadbeefu);
     const auto centre = [](std::int32_t texel, std::uint32_t level) { return std::bit_cast<std::uint32_t>((static_cast<float>(texel) + 0.5f) / static_cast<float>(Size >> level)); };
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
-        const std::array<std::uint32_t, ResultWord> input{centre(ThreadX(tid, 0u), 0u), centre(ThreadY(tid, 0u), 0u), centre(ThreadX(tid, 1u), 1u), centre(ThreadY(tid, 1u), 1u), std::bit_cast<std::uint32_t>(1.0f), std::bit_cast<std::uint32_t>(2.0f / Size), 0u, Packed(Offsets[tid % Offsets.size()])};
+        const std::array<std::uint32_t, ResultWord> input{centre(ThreadX(tid, 0u), 0u), centre(ThreadY(tid, 0u), 0u), centre(ThreadX(tid, 1u), 1u), centre(ThreadY(tid, 1u), 1u), std::bit_cast<std::uint32_t>(1.0f - samplerBias), std::bit_cast<std::uint32_t>(std::exp2(-samplerBias) * 2.0f / Size), 0u, Packed(Offsets[tid % Offsets.size()])};
         std::copy(input.begin(), input.end(), Buffer.begin() + tid * Words);
     }
 }
@@ -203,17 +205,17 @@ void RequireTexel(const std::string& label, const std::array<std::uint32_t, 4>& 
     Require(false, text);
 }
 
-void RunCompute(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::uint32_t clamp, const std::string& label, std::vector<std::uint32_t>* spirv = nullptr) {
+void RunCompute(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::uint32_t clamp, const std::string& label, std::vector<std::uint32_t>* spirv = nullptr, float samplerBias = 0.0f) {
     alignas(256) std::array<std::uint32_t, 256> code{};
     const auto words = ComputeCode();
     Require(words.size() <= code.size(), "image sample offset range: the compute program does not fit");
     std::copy(words.begin(), words.end(), code.begin());
     const auto program = std::span<const std::uint32_t>(code).first(words.size());
-    FillInput();
+    FillInput(samplerBias);
     std::vector<std::uint32_t> userData(16, 0u);
     const auto buffer = BufferDescriptor(Buffer.data(), 0u, static_cast<std::uint32_t>(Buffer.size() * 4u));
     const auto texture = TextureDescriptor();
-    const auto sampler = SamplerDescriptor(clamp);
+    const auto sampler = SamplerDescriptor(clamp, samplerBias);
     std::copy(buffer.begin(), buffer.end(), userData.begin());
     std::copy(texture.begin(), texture.end(), userData.begin() + 4);
     std::copy(sampler.begin(), sampler.end(), userData.begin() + 12);
@@ -264,7 +266,7 @@ void RunCompute(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTa
     }
 }
 
-void Draw(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::span<const std::uint32_t> pixelCode, float scale, std::uint32_t clamp) {
+void Draw(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::span<const std::uint32_t> pixelCode, float scale, std::uint32_t clamp, float samplerBias) {
     Pixels.fill(std::byte{0xcd});
     std::vector<std::uint32_t> vertexUserData(4, 0u);
     const auto vertexBuffer = BufferDescriptor(Triangle.data(), 16u, static_cast<std::uint32_t>(Triangle.size()));
@@ -289,7 +291,7 @@ void Draw(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& 
     pixel.targetExportMapping.fill(0xe4u);
     std::vector<std::uint32_t> pixelUserData(24, 0u);
     const auto texture = TextureDescriptor();
-    const auto sampler = SamplerDescriptor(clamp);
+    const auto sampler = SamplerDescriptor(clamp, samplerBias);
     std::copy(texture.begin(), texture.end(), pixelUserData.begin() + 4);
     std::copy(sampler.begin(), sampler.end(), pixelUserData.begin() + 12);
     pixelUserData[16] = std::bit_cast<std::uint32_t>(scale);
@@ -333,6 +335,8 @@ struct PixelCase {
     float scale;
     float bias;
     std::uint32_t level;
+    float samplerBias = 0.0f;
+    bool computed = false;
 };
 
 void RunPixel(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::uint32_t clamp, const std::string& label) {
@@ -342,22 +346,28 @@ void RunPixel(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarg
         {SampleBO, "image_sample_b_o", 1.0f / Size, 0.0f, 0u},
         {SampleBO, "image_sample_b_o", 2.0f / Size, 0.0f, 1u},
         {SampleBO, "image_sample_b_o bias 2 magnified", 0.125f / Size, 2.0f, 0u},
+        {SampleO, "image_sample_o sampler bias 16", 1.0f / (32768.0f * Size), 0.0f, 1u, 16.0f},
+        {SampleBO, "image_sample_b_o sampler bias 16", 1.0f / (32768.0f * Size), 0.0f, 1u, 16.0f},
+        {SampleO, "image_sample_o computed", 1.0f / Size, 0.0f, 0u, 0.0f, true},
+        {SampleO, "image_sample_o computed", 2.0f / Size, 0.0f, 1u, 0.0f, true},
+        {SampleBO, "image_sample_b_o computed bias 1", 0.5f / Size, 1.0f, 0u, 0.0f, true},
     };
     if (TargetHasCapability(target, spv::CapabilityMinLod)) {
         cases.push_back({SampleClO, "image_sample_cl_o clamp 1", 1.0f / Size, 0.0f, 1u});
         cases.push_back({SampleDClO, "image_sample_d_cl_o clamp 1", 1.0f / Size, 0.0f, 1u});
     }
     for (const auto& test : cases) {
-        for (const auto& offset : {Offsets[0], Offsets[3], Offsets[6]}) {
-            const auto words = PixelCode(test.opcode, offset, test.bias);
+        for (const auto& constant : {Offsets[0], Offsets[3], Offsets[6]}) {
+            const auto words = PixelCode(test.opcode, test.computed ? std::nullopt : std::optional(constant), test.bias);
             alignas(256) std::array<std::uint32_t, 64> code{};
             Require(words.size() <= code.size(), "image sample offset range: the pixel program does not fit");
             std::copy(words.begin(), words.end(), code.begin());
-            Draw(device, target, std::span<const std::uint32_t>(code).first(words.size()), test.scale, clamp);
+            Draw(device, target, std::span<const std::uint32_t>(code).first(words.size()), test.scale, clamp, test.samplerBias);
             const auto texels = test.scale * static_cast<float>(Size >> test.level);
             for (std::uint32_t pixel = 0; pixel < Width * Size; ++pixel) {
                 const auto x = pixel % Width;
                 const auto y = pixel / Width;
+                const auto offset = test.computed ? Offset{7 + static_cast<std::int32_t>(x & 1u), 0} : constant;
                 std::array<std::uint32_t, 4> read{};
                 for (std::uint32_t component = 0; component < 4u; ++component) read[component] = std::to_integer<std::uint32_t>(Pixels[pixel * 4u + component]);
                 const auto texelX = static_cast<std::int32_t>((static_cast<float>(x) + 0.5f) * texels);
@@ -393,6 +403,7 @@ int main() {
                 const auto label = name + ", clamp mode " + std::to_string(clamp) + ":";
                 RunCompute(*device, target, clamp, label);
                 RunPixel(*device, target, clamp, label);
+                RunCompute(*device, target, clamp, label + " sampler bias -16", nullptr, -16.0f);
             }
         }
         std::puts("image sample offset range tests passed");

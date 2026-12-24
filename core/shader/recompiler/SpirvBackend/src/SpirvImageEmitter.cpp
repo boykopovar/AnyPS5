@@ -3147,13 +3147,29 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         operandMask |= spv::ImageOperandsConstOffsetMask;
         operands.insert(operands.end() - ((operandMask & spv::ImageOperandsMinLodMask) != 0u ? 1 : 0), offset);
     }
+    const bool biasesInShader = AppliesLodBiasInShader(state.program.Info().samplers.at(mem.sampler));
+    const auto biasSelector = [&] {
+        return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::SamplerLodBiasBase + mem.sampler, 0u);
+    };
+    const bool shiftsImplicitLod = excess != 0u && !explicitLod && constantOffset() == nullptr;
     auto operandCoord = setup.coord;
     if (excess != 0u) {
         std::uint32_t lod = lodOperand;
+        const auto f32 = TypeF32(state);
+        const auto samplerBias = biasesInShader ? Unary(state, spv::OpBitcast, f32, biasSelector()) : 0u;
+        const auto withSamplerBias = [&](std::uint32_t value) { return samplerBias == 0u ? value : Binary(state, spv::OpFAdd, f32, value, samplerBias); };
         if ((foldedMask & spv::ImageOperandsGradMask) != 0u) {
-            lod = clampLod(GradientLod(ctx, access, setup, foldedOperands.at(0), foldedOperands.at(1)));
+            lod = clampLod(withSamplerBias(GradientLod(ctx, access, setup, foldedOperands.at(0), foldedOperands.at(1))));
         } else if (!explicitLod) {
-            lod = clampLod(QueriedLod(ctx, access, setup, (foldedMask & spv::ImageOperandsBiasMask) != 0u ? foldedOperands.at(0) : 0u));
+            const auto bias = (foldedMask & spv::ImageOperandsBiasMask) != 0u ? foldedOperands.at(0) : 0u;
+            lod = QueriedLod(ctx, access, setup, bias);
+            if (samplerBias != 0u) {
+                const auto beyondLimit = Binary(state, spv::OpINotEqual, TypeBool(state), biasSelector(), ConstantU32(state, 0u));
+                lod = Select(state, f32, beyondLimit, QueriedLod(ctx, access, setup, bias == 0u ? samplerBias : withSamplerBias(bias)), lod);
+            }
+            lod = clampLod(lod);
+        } else if (samplerBias != 0u && unclampedLod != 0u) {
+            lod = clampLod(withSamplerBias(unclampedLod));
         }
         operandCoord = ShiftedCoord(ctx, access, setup, excess, lod);
     }
@@ -3184,11 +3200,10 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         });
     };
     const auto emitBiasedSample = [&](std::uint32_t coord, std::uint32_t mask, const std::vector<std::uint32_t>& arguments, std::uint32_t sampleOpcode) {
-        if (!AppliesLodBiasInShader(state.program.Info().samplers.at(mem.sampler))) return emitSample(coord, mask, arguments, sampleOpcode);
+        if (!biasesInShader && !shiftsImplicitLod) return emitSample(coord, mask, arguments, sampleOpcode);
         const auto f32 = TypeF32(state);
-        const auto selector = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::SamplerLodBiasBase + mem.sampler, 0u);
-        const auto beyondLimit = Binary(state, spv::OpINotEqual, TypeBool(state), selector, ConstantU32(state, 0u));
-        return EmitValueIfElse(state, beyondLimit, resultType, [&] {
+        const auto selector = biasesInShader ? biasSelector() : ConstantU32(state, 0u);
+        const auto sampleBiased = [&] {
             const auto bias = Unary(state, spv::OpBitcast, f32, selector);
             auto biased = arguments;
             if ((mask & spv::ImageOperandsLodMask) != 0u) {
@@ -3215,7 +3230,10 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
                 biased[index] = Binary(state, components == 1u ? spv::OpFMul : spv::OpVectorTimesScalar, gradientType, biased[index], scale);
             }
             return emitSample(coord, gradMask, biased, setup.dref ? spv::OpImageSampleDrefExplicitLod : spv::OpImageSampleExplicitLod);
-        }, [&] {
+        };
+        if (shiftsImplicitLod) return sampleBiased();
+        const auto beyondLimit = Binary(state, spv::OpINotEqual, TypeBool(state), selector, ConstantU32(state, 0u));
+        return EmitValueIfElse(state, beyondLimit, resultType, sampleBiased, [&] {
             return emitSample(coord, mask, arguments, sampleOpcode);
         });
     };
