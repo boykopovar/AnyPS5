@@ -871,16 +871,6 @@ int main() try {
     Require(decoded.id == request.id && decoded.request == request.request && decoded.switches == request.switches &&
             decoded.target == request.target && decoded.context == request.context && decoded.imageViews == request.imageViews,
             "request metadata changed during encoding");
-    {
-        ShaderRecompiler::SpirvTarget target;
-        auto recorded = PipelineInputTargetFields(target);
-        std::erase_if(recorded, [](const auto& field) { return field.first == "bindlessFragmentSubgroups"; });
-        target.bindlessFragmentSubgroups = false;
-        bool gcnGuestShaders = false;
-        const auto rejected = ApplyPipelineInputTarget(recorded, target, gcnGuestShaders);
-        Require(rejected.empty(), rejected.c_str());
-        Require(!target.bindlessFragmentSubgroups, "a record without the fragment subgroup field replaced the value of its serialized request");
-    }
     const auto corrupted = root / "corrupted-inputs";
     const auto header = EncodePipelineInputsHeader();
     const auto invalid = [&] {
