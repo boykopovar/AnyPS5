@@ -1,5 +1,5 @@
 add_test_executable(agc_pipeline_input_codec_tests
-    tests/PipelineInputCodec.cpp Graphics/src/PipelineInputs.cpp)
+    tests/PipelineInputCodec.cpp)
 target_include_directories(agc_pipeline_input_codec_tests PRIVATE
     ${LIBS_INCLUDE_DIR}
     $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
