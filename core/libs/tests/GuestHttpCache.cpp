@@ -448,6 +448,24 @@ void TestRevalidation() {
     Require(sceHttpCacheTerm(exchange.cache) == 0);
 }
 
+void TestReplacementReadsFromStart() {
+    Exchange exchange{sceHttpCacheInit(0)};
+    Cached(exchange, "http://replace/a", {{"Cache-Control", "max-age=60, stale-while-revalidate=600"}, {"ETag", "old"}}, "stale body");
+    Advance(120);
+    Require(exchange.Retrieve("http://replace/a") == 0 && exchange.result == 2);
+    Require(ReadAll(exchange.request) == "stale body");
+    Require(exchange.Revalidate(200, {{"Cache-Control", "max-age=60"}, {"ETag", "new"}}) == 0 && exchange.result == 0);
+    Require(sceHttpCacheSetData(exchange.request, "new", 3) == 0);
+    Require(sceHttpCacheCompleteRequest(exchange.request) == 0);
+    Require(exchange.Revalidate(304, {{"Cache-Control", "max-age=60"}}) == 0 && exchange.result == 1);
+    Require(exchange.response.contentLength == 3);
+    char buffer[8]{};
+    Require(sceHttpCacheReadData(exchange.request, sizeof(buffer), buffer) == 3 && std::string_view(buffer, 3) == "new");
+    Require(sceHttpCacheReadData(exchange.request, sizeof(buffer), buffer) == 0);
+    exchange.Done();
+    Require(sceHttpCacheTerm(exchange.cache) == 0);
+}
+
 void TestRevalidationPrefixExclusions() {
     Exchange exchange{sceHttpCacheInit(0)};
     Cached(exchange,
@@ -819,6 +837,7 @@ int main() {
     TestStoreAndHit();
     TestLifetimeOrder();
     TestRevalidation();
+    TestReplacementReadsFromStart();
     TestRevalidationPrefixExclusions();
     TestSystemLifecycle();
     TestSystemPathMemory();
