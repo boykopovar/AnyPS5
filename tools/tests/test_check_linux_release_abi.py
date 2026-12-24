@@ -121,6 +121,16 @@ Version needs section '.gnu.version_r' contains 2 entries:
                 stdout.detach()
                 stderr.detach()
 
+    def test_bad_archive_names_the_archive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / "bad.tar.gz"
+            archive.write_bytes(b"not a gzip")
+            with self.assertRaises(ValueError) as raised:
+                check_linux_release_abi.check_archive(archive, root / "runtime.elf")
+            self.assertIn(str(archive), str(raised.exception))
+            self.assertIn("not a gzip file", str(raised.exception))
+
     def test_no_runtime_libraries_is_an_error(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
