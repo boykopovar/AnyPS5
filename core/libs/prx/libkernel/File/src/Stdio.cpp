@@ -1599,11 +1599,6 @@ int APS5_VABI sceKernelFtruncate(int d, int64_t length) {
 
 int64_t APS5_VABI lseek_nid_postfix(int d, int64_t offset, int whence) {
     if (!GuestSockets::IsOpen(d) && !DescriptorIsOpen_nid_no_patch(d)) return PosixFailure(GUEST_EBADF);
-    if (whence < 0 || whence > 2) {
-        if (const std::int64_t error = LseekDescriptorError_nid_no_patch(d)) return PosixResult(error);
-        if ((whence == 3 || whence == 4) && (File::IsRandomDevice(d) || File::IsNullDevice(d))) return PosixResult(SCE_KERNEL_ERROR_ENOTTY);
-        return PosixFailure(GUEST_EINVAL);
-    }
     return PosixResult(sceKernelLseek(d, offset, whence));
 }
 
@@ -2638,7 +2633,8 @@ int PosixUtimesAt_nid_no_patch(int directory, const char* path, const KernelTime
     int error = 0;
     const char* base = GetDirectoryDescriptorPath_nid_no_patch(directory, &error);
     if (!base) return PosixFailure(error);
-    const auto native = std::filesystem::path(base) / std::filesystem::path(reinterpret_cast<const char8_t*>(path));
+    std::filesystem::path native;
+    if (const int resolveError = ResolvePathInDirectory_nid_no_patch(std::filesystem::path(reinterpret_cast<const char8_t*>(base)), path, native)) return PosixFailure(resolveError);
     if (NativeUtimes(native, times) != 0) return PosixFailure(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno) & 0xffff);
     return 0;
 }
