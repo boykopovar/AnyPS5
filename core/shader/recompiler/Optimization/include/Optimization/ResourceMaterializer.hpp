@@ -123,7 +123,7 @@ public:
     static std::uint64_t RegisterBindlessInterface(const ImageResource& image, std::span<const ImageResource> modes);
     static void RegisterBindlessInterfaces(const ShaderInfo& info, IrShaderStage stage);
     static std::shared_ptr<const BindlessInterface> FindBindlessInterface(std::uint64_t id);
-    static std::vector<BindlessImageAbi::TableRegistration> BindlessTables(const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot);
+    static BindlessImageAbi::TableRegistrations BindlessTables(const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot);
     [[nodiscard]] IrResourcePlan ExtractPlan(const IrProgram& program) const;
     static void CompactPlan(IrResourcePlan& plan);
     static void DropIrStorage(IrResourcePlan& plan);

@@ -5660,9 +5660,52 @@ void verifyTableEdgeStore() {
     std::cout << "table edge store passed\n";
 }
 
+void verifySharedTableBudget(const ShaderRecompiler::ShaderInfo& info, ShaderRecompiler::ResourceSnapshot snapshot, std::uint64_t memoKey, bool reuse) {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    auto& column = snapshot.tables.tables.front();
+    column.keys = column.records = Abi::MaxKeys;
+    column.size = column.keys * 32u;
+    {
+        std::vector<std::uint32_t> wide(Abi::MaxKeys);
+        wide.reserve((std::size_t{1} << 23u) + 1u);
+        column.codes = SharedValues<std::uint32_t>(std::move(wide));
+        const auto first = ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey);
+        const auto repeated = ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey);
+        if (!reuse) {
+            require(repeated != first && *repeated == *first, "shared table budget: a large column did not resolve independently with reuse disabled");
+            return;
+        }
+        require(repeated == first, "shared table budget: a live column larger than the memo prevented reuse");
+    }
+    const auto first = column.base;
+    column.codes = SharedValues<std::uint32_t>(std::vector<std::uint32_t>(Abi::MaxKeys));
+    const auto held = ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey);
+    for (unsigned index = 1; index < 144; ++index) {
+        column.base = first + index * column.size;
+        const auto next = ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey);
+        require(next->map.at(Abi::TableHeader(0u) + Abi::TableBaseLow) == column.base, "shared table budget: reused a different table address");
+        if (index == 71u) {
+            column.base = first;
+            require(ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey) == held, "shared table budget: one shared column was charged for every resolution");
+        }
+    }
+    column.base = first;
+    const auto recent = ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey);
+    require(recent == held, "shared table budget: a hit did not refresh the entry");
+    for (unsigned index = 144; index < 288; ++index) {
+        column.base = first + index * column.size;
+        static_cast<void>(ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey));
+    }
+    column.base = first;
+    const auto again = ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey);
+    require(*again == *held && again != held, "shared table budget: private maps exceeded the word limit");
+}
+
 void verifySharedImageTableResolution() {
     using namespace ShaderRecompiler;
     namespace Abi = ImageTableAbi;
+    const bool reuse = std::getenv("APS5_NO_TABLE_RESOLUTION_REUSE") == nullptr;
     for (const auto count : {1u, 32u, 64u, 65u, 129u}) {
         ShaderInfo info;
         ImageResource image;
@@ -5688,15 +5731,19 @@ void verifySharedImageTableResolution() {
         const DescriptorValue words{TableT(reinterpret_cast<const void*>(std::uintptr_t{0x100000000ull}), TableFormat32UInt, TableType2D), 8u, 0xffu};
         column.words = SharedValues<DescriptorValue>({words});
         const auto memoKey = 0x72736f6c76650000ull + count;
+        if (count == 1u) verifySharedTableBudget(info, snapshot, memoKey, reuse);
         const auto held = ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey);
         require(held->faults == 0u && held->elements.size() == 1u && held->elements[0].words == words.dwords, "shared image tables: the integer image was not resolved");
         const auto before = allocationCount;
         for (unsigned call = 0; call < 100u; ++call) {
             const auto resolved = ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey);
-            require(resolved == held, "shared image tables: an unchanged snapshot was not reused");
+            if (reuse) require(resolved == held, "shared image tables: an unchanged snapshot was not reused");
+            else require(resolved != held && *resolved == *held, "shared image tables: a snapshot did not resolve independently with reuse disabled");
         }
         const auto allocations = allocationCount - before;
-        require(std::getenv("APS5_VERIFY_TABLE_RESOLUTION_REUSE") != nullptr || allocations <= (count <= 64u ? 0u : 100u), ("shared image tables: " + std::to_string(count) + " images required " + std::to_string(allocations) + " allocations on cache hits").c_str());
+        if (reuse && std::getenv("APS5_VERIFY_TABLE_RESOLUTION_REUSE") == nullptr) {
+            require(allocations <= (count <= 64u ? 0u : 100u), ("shared image tables: " + std::to_string(count) + " images required " + std::to_string(allocations) + " allocations on cache hits").c_str());
+        }
         snapshot.samplers[0].dwords[0] |= 1u << 29u;
         const auto reducing = ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey);
         const auto mapStart = reducing->map.at(Abi::TableHeader(0u) + Abi::TableMapStart);
@@ -5704,7 +5751,8 @@ void verifySharedImageTableResolution() {
         const auto flags = reducing->map.at(record + Abi::ImageRecordFlags);
         require(reducing != held && reducing->faults == 1u && (flags & Abi::PoisonFlag) != 0u && reducing->poison.at(flags & ~Abi::PoisonFlag).reason == Abi::PoisonReason::Reduction, "shared image tables: a changed reduction sampler reused an incompatible image");
         snapshot.samplers[0].dwords[0] &= ~(1u << 29u);
-        require(ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey) == held, "shared image tables: restoring the sampler did not restore its resolution");
+        const auto restored = ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey);
+        require(*restored == *held && (restored == held) == reuse, "shared image tables: restoring the sampler did not restore its resolution with the requested reuse mode");
         auto changed = words;
         changed.dwords[0] += 16u;
         column.words = SharedValues<DescriptorValue>({changed});
@@ -5893,6 +5941,31 @@ void verifySharedImageTableResolutionInputs() {
     }
     for (std::size_t index = 0; index < stable.size(); ++index) {
         require(resolve(other, stableSnapshots[index], resolutions) == stable[index] && resolutions == 0u, "equal-input table snapshots evicted each other during round-robin reuse");
+    }
+    using Pair = std::array<std::shared_ptr<const ResolvedImageTables>, 2>;
+    std::array<std::future<Pair>, 4> workers;
+    std::promise<void> start;
+    const auto ready = start.get_future().share();
+    for (auto& worker : workers) {
+        worker = std::async(std::launch::async, [&, ready, snapshot]() mutable {
+            Pair pair;
+            ready.wait();
+            for (std::size_t iteration = 0; iteration < 64; ++iteration) {
+                const auto slot = iteration % pair.size();
+                auto& table = snapshot.tables.tables.front();
+                table.size = 96u + 32u * slot;
+                const auto actual = ResourceMaterializer::ResolveImageTablesShared(base, snapshot, memoKey);
+                require(actual->map.at(Abi::TableHeader(0u) + Abi::TableSizeLow) == table.size, "shared image table inputs: equal backing hid a different table size");
+                if (pair[slot]) require(actual == pair[slot], "shared image table inputs: concurrent reads lost the cached resolution");
+                pair[slot] = actual;
+            }
+            return pair;
+        });
+    }
+    start.set_value();
+    const auto pair = workers.front().get();
+    for (std::size_t index = 1; index < workers.size(); ++index) {
+        require(workers[index].get() == pair, "shared image table inputs: concurrent misses published different resolutions");
     }
     std::cout << "shared image table inputs passed\n";
 }
@@ -8489,7 +8562,111 @@ void verifySplitWaterfallImageTable() {
     }
 }
 
+void verifyBindlessRegistrations() {
+    using namespace ShaderRecompiler;
+    namespace Bindless = BindlessImageAbi;
+    ShaderInfo info;
+    auto& image = info.images.emplace_back();
+    image.table = 0u;
+    image.resourceClass = ImageResourceClass::Sampled;
+    image.tableOperation = TableOperation::Supported;
+    image.read = true;
+    image.dimension = RdnaImageDimension::Dim2D;
+    image.numericClass = IrTextureNumericClass::Uint;
+    info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(image));
+    info.samplers.resize(1u);
+    info.sampledPairs.push_back({0u, 0u});
+    ResourceSnapshot snapshot;
+    snapshot.samplers.push_back({{1u, 2u, 3u, 4u}, 4u, 0xfu});
+    snapshot.tables.tables.resize(2u);
+    auto& column = snapshot.tables.tables.front();
+    column.base = 0x100000u;
+    column.dwords = 8u;
+    column.stride = 32u;
+    column.size = 128u;
+    column.addend = 1u;
+    column.offset = 2u;
+    column.words = SharedValues<DescriptorValue>({DescriptorValue{{}, 8u, 0xffu}});
+    column.codes = SharedValues<std::uint32_t>({0u, 0u, ImageTableAbi::PoisonFlag, 0u});
+    const auto tables = [&] { return ResourceMaterializer::BindlessTables(info, IrShaderStage::Compute, snapshot); };
+    const auto initial = tables();
+    require(initial.size() == 2u && initial[0].base == column.base && initial[0].records == 2u && initial[1].base == column.base + 96u && initial[1].records == 1u, "bindless registrations: lost a run around an unreadable key");
+    RecompileResult original;
+    original.bindlessTables = initial;
+    std::vector<std::byte> bytes;
+    ShaderDiskCache::EncodeResult(original, bytes);
+    RecompileResult restored;
+    require(ShaderDiskCache::DecodeResult(bytes, restored) && std::ranges::equal(restored.bindlessTables, initial), "bindless registrations: the disk cache changed the registrations");
+    const auto before = allocationCount;
+    const auto repeated = tables();
+    const auto allocations = allocationCount - before;
+    const bool reuse = std::getenv("APS5_NO_TABLE_RESOLUTION_REUSE") == nullptr;
+    require(std::ranges::equal(repeated, initial), "bindless registrations: an unchanged table produced different registrations");
+    require((repeated.data() == initial.data()) == reuse, "bindless registrations: a repeated request ignored the reuse mode");
+    if (reuse && std::getenv("APS5_VERIFY_TABLE_RESOLUTION_REUSE") == nullptr) require(allocations == 0u, "bindless registrations: a direct hit allocated");
+    snapshot.samplers.front().dwords[3] = 9u;
+    std::promise<void> start;
+    const auto ready = start.get_future().share();
+    std::array<std::future<decltype(tables())>, 4> workers;
+    for (auto& worker : workers) {
+        worker = std::async(std::launch::async, [&] {
+            ready.wait();
+            return tables();
+        });
+    }
+    start.set_value();
+    const auto direct = workers.front().get();
+    for (std::size_t index = 1u; index < workers.size(); ++index) {
+        const auto concurrent = workers[index].get();
+        require(std::ranges::equal(concurrent, direct), "bindless registrations: concurrent requests produced different runs");
+        require((concurrent.data() == direct.data()) == reuse, "bindless registrations: concurrent requests ignored the reuse mode");
+    }
+    require(direct.at(0).uses.size() == 1u && initial[0].uses.size() == 1u && direct.at(0).uses.begin()->sampler[3] == 9u && initial[0].uses.begin()->sampler[3] == 4u, "bindless registrations: reused a different direct sampler");
+    column.size = 127u;
+    require(tables().size() == 1u, "bindless registrations: accepted a short final dword");
+    column.size = 128u;
+    column.codes = SharedValues<std::uint32_t>({0u, 1u});
+    require(tables().at(0).records == 1u, "bindless registrations: ignored a new code column");
+    column.words = SharedValues<DescriptorValue>({DescriptorValue{{}, 8u, 0x7fu}, DescriptorValue{{}, 8u, 0xffu}});
+    require(tables().at(0).base == column.base + 32u, "bindless registrations: ignored a partial descriptor");
+    column.indirect = true;
+    column.addresses = {0u, 0x200000u};
+    require(tables().at(0).base == 0x200000u, "bindless registrations: ignored indirect addresses");
+    column.addresses.back() += 32u;
+    require(tables().at(0).base == 0x200020u, "bindless registrations: reused an old indirect address");
+    column.indirect = false;
+    column.codes = SharedValues<std::uint32_t>({1u});
+    column.size = std::uint64_t{1} << 32u;
+    column.addend = 0xffffffe0u;
+    column.offset = 0u;
+    require(tables().at(0).base == column.base + 0xffffffe0u, "bindless registrations: rejected the last complete descriptor");
+    column.addend += 4u;
+    require(tables().empty(), "bindless registrations: accepted an overflowing buffer address");
+    column.addend = 0u;
+    column.offset = 0xfffffffcu;
+    require(tables().at(0).base == column.base + 0xfffffffcu, "bindless registrations: lost wrapped immediate dwords");
+    column.offset = 0u;
+    info.samplers.front().table = 1u;
+    auto& sampler = snapshot.tables.tables.back();
+    sampler.words = SharedValues<DescriptorValue>({DescriptorValue{{11u}, 4u, 0xfu}, DescriptorValue{{12u}, 4u, 0x7u}, DescriptorValue{{13u}, 4u, 0xfu}});
+    sampler.codes = SharedValues<std::uint32_t>({0u, 1u, 0u, ImageTableAbi::PoisonFlag, 3u});
+    require(tables().at(0).uses.size() == 2u, "bindless registrations: included incomplete or unreachable samplers");
+    sampler.pointerKeyed = true;
+    const auto keyed = tables();
+    require(keyed.at(0).uses.size() == 1u && keyed.at(0).uses.begin()->sampler[0] == 11u && keyed.at(0).uses.begin()->samplerClass == Bindless::TableSamplerClass, "bindless registrations: included an unkeyed sampler");
+    sampler.codes = SharedValues<std::uint32_t>({2u});
+    const auto changed = tables();
+    require(changed.at(0).uses.size() == 1u && changed.at(0).uses.begin()->sampler[0] == 13u, "bindless registrations: ignored new sampler keys");
+    sampler.fault = 1u;
+    require(tables().empty(), "bindless registrations: registered a faulted sampler table");
+    sampler.fault = 0u;
+    column.words = {};
+    column.codes = {};
+    require(tables().empty(), "bindless registrations: reused a layout-only table");
+}
+
 void verifyBindlessHeapLowering() {
+    verifyBindlessRegistrations();
     using namespace ShaderRecompiler;
     static TableTexture textures[2];
     alignas(4096) static TableGuest guest;

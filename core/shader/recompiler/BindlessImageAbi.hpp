@@ -5,7 +5,9 @@
 #include <array>
 #include <compare>
 #include <cstdint>
+#include <memory>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace ShaderRecompiler::BindlessImageAbi {
@@ -87,6 +89,34 @@ struct TableRegistration {
 
     bool operator==(const TableRegistration& other) const = default;
     auto operator<=>(const TableRegistration& other) const = default;
+};
+
+class TableRegistrations {
+public:
+    TableRegistrations() = default;
+    explicit TableRegistrations(std::vector<TableRegistration> registrations) {
+        if (registrations.empty()) return;
+        bytes = registrations.capacity() * sizeof(TableRegistration);
+        for (const auto& table : registrations) bytes += table.uses.capacity() * sizeof(TableUse);
+        tables = std::make_shared<const std::vector<TableRegistration>>(std::move(registrations));
+    }
+
+    const std::vector<TableRegistration>& Values() const {
+        static const std::vector<TableRegistration> empty;
+        return tables ? *tables : empty;
+    }
+    auto begin() const { return Values().begin(); }
+    auto end() const { return Values().end(); }
+    bool empty() const { return Values().empty(); }
+    std::size_t size() const { return Values().size(); }
+    std::size_t StorageBytes() const { return tables ? bytes : 0u; }
+    const TableRegistration* data() const { return Values().data(); }
+    const TableRegistration& operator[](std::size_t index) const { return Values()[index]; }
+    const TableRegistration& at(std::size_t index) const { return Values().at(index); }
+
+private:
+    std::shared_ptr<const std::vector<TableRegistration>> tables;
+    std::size_t bytes = 0;
 };
 
 }

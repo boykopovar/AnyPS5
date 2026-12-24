@@ -819,7 +819,7 @@ Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
     outcome.imageTableRanges = result.imageTableRanges;
     outcome.imageTableReadRanges = result.imageTableReadRanges;
     outcome.bindlessHeap = result.bindlessHeap;
-    outcome.bindlessTables = result.bindlessTables;
+    outcome.bindlessTables = result.bindlessTables.Values();
     if (result.bindlessHeap) {
         RequireMissRingStoresExempt(result.spirv.Words());
         constexpr std::uint32_t SpirvConstant = 43u;
