@@ -3,6 +3,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelLedger.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/Submission.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
@@ -49,20 +50,6 @@ struct SegmentCopyStart {
     std::size_t segments;
     std::shared_ptr<const std::vector<std::uint32_t>> source;
 };
-
-bool settleStoresOver(std::uint64_t address, std::size_t bytes, std::uint64_t copiedAt, bool copiedUnderWrite) {
-    const bool pipelineWrites = DrawPipeline::Active() && DrawPipeline::Queue0().Overlaps(address, bytes);
-    const bool finisherWrites = DrawFinisher::Busy() && DrawFinisher::Get().PendingOverlaps(address, address + bytes);
-    const bool recordedWrites = [&] {
-        std::lock_guard gpu(GuestMemory::GpuMutex());
-        const auto* recorder = Graphics::Recorder::Active();
-        return recorder != nullptr && recorder->PendingWriterSerial(address, bytes) != 0;
-    }();
-    if (!pipelineWrites && !finisherWrites && !recordedWrites && !copiedUnderWrite && !GuestMemory::DriverStoredOver(address, bytes, copiedAt)) return false;
-    if (pipelineWrites) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x3f, "indirect_buffer_written");
-    if (finisherWrites) DrawFinisher::Get().Drain();
-    return true;
-}
 
 SegmentCopyStart startSegmentCopy(const Submission& submission, const std::uint32_t* target, std::size_t words) {
     SegmentCopyStart copied{GuestMemory::TrackerGeneration(), pendingWriteOver(target, words), submission.loweredPackets, submission.indirectSegments.size(), nullptr};
@@ -457,11 +444,26 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
     return false;
 }
 
+bool Driver::settleStoresOver(std::uint32_t queue, std::uint64_t address, std::size_t bytes, std::uint64_t copiedAt, bool copiedUnderWrite) {
+    if (std::ranges::any_of(deferredLabels().labels, [&](const DeferredLabel& label) { return label.address < address + bytes && address < label.address + label.size; })) recordQueuedLabelsBeforeRead(queue);
+    const bool pipelineWrites = DrawPipeline::Active() && DrawPipeline::Queue0().Overlaps(address, bytes);
+    const bool finisherWrites = DrawFinisher::Busy() && DrawFinisher::Get().PendingOverlaps(address, address + bytes);
+    const bool recordedWrites = [&] {
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        const auto* recorder = Graphics::Recorder::Active();
+        return recorder != nullptr && recorder->PendingWriterSerial(address, bytes) != 0;
+    }();
+    if (!pipelineWrites && !finisherWrites && !recordedWrites && !copiedUnderWrite && !GuestMemory::DriverStoredOver(address, bytes, copiedAt)) return false;
+    if (pipelineWrites) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x3f, "indirect_buffer_written");
+    if (finisherWrites) DrawFinisher::Get().Drain();
+    return true;
+}
+
 bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
     const auto segment = submission.indirectSegments[index];
     const auto address = reinterpret_cast<std::uint64_t>(segment.target);
     const auto bytes = segment.words * sizeof(std::uint32_t);
-    if (!settleStoresOver(address, bytes, segment.copiedAt, segment.copiedUnderWrite)) return false;
+    if (!settleStoresOver(submission.queue, address, bytes, segment.copiedAt, segment.copiedUnderWrite)) return false;
     std::vector<std::uint32_t> words(segment.words);
     GuestMemory::Read(address, std::as_writable_bytes(std::span(words)), alignof(std::uint32_t));
     const auto copiedWords = segment.copiedWords;
@@ -983,7 +985,7 @@ bool Driver::prepareRootWaits(Submission& submission, const Submission& current)
 bool Driver::rootRewritten(Submission& submission) {
     const auto address = reinterpret_cast<std::uint64_t>(submission.root);
     const auto bytes = submission.rootWords * sizeof(std::uint32_t);
-    if (!GuestMemory::Accessible(submission.root, bytes) || !settleStoresOver(address, bytes, submission.rootCopiedAt, submission.rootCopiedUnderWrite)) return false;
+    if (!GuestMemory::Accessible(submission.root, bytes) || !settleStoresOver(submission.queue, address, bytes, submission.rootCopiedAt, submission.rootCopiedUnderWrite)) return false;
     GuestMemory::FlushGpuWrites(address, bytes);
     Submission current{};
     current.queue = submission.queue;
@@ -1008,7 +1010,7 @@ bool Driver::executeRewrittenRoot(Submission& submission) {
     if (submission.rootUnread) {
         const auto bytes = submission.rootWords * sizeof(std::uint32_t);
         GuestMemory::CheckRange(submission.root, bytes, alignof(std::uint32_t));
-        static_cast<void>(settleStoresOver(reinterpret_cast<std::uint64_t>(submission.root), bytes, submission.rootCopiedAt, submission.rootCopiedUnderWrite));
+        static_cast<void>(settleStoresOver(submission.queue, reinterpret_cast<std::uint64_t>(submission.root), bytes, submission.rootCopiedAt, submission.rootCopiedUnderWrite));
     } else if (!rootRewritten(submission)) {
         return false;
     }

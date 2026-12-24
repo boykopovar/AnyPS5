@@ -365,6 +365,53 @@ void RunWaitAfterFinished(StoreProgram* program, const GuestBlock& memory, Finis
     std::printf("%s: correct\n", name.c_str());
 }
 
+void RunStoreBeforeCall(const GuestBlock& memory, std::uint32_t queue) {
+    const std::string name = queue == 0 ? "a buffer a store changed right before its call" : "a buffer a store of a compute queue changed right before its call";
+    const std::atomic_ref<std::uint32_t> stored(*memory.Dwords(AwaitedOffset));
+    std::atomic_ref<std::uint32_t>(*memory.Dwords(LabelOffset)).store(0);
+    stored.store(0);
+    auto nested = WriteWord(memory.At(AwaitedOffset), 1u);
+    auto root = WriteWord(memory.At(NestedOffset), nested[0]);
+    nested[0] = 0xc0031000u;
+    memory.Put(NestedOffset, nested);
+    Append(root, 0x3f, {Low(memory.At(NestedOffset)), High(memory.At(NestedOffset)), static_cast<std::uint32_t>(nested.size())});
+    const auto after = WriteWord(memory.At(LabelOffset), After);
+    root.insert(root.end(), after.begin(), after.end());
+    memory.Put(RootOffset, root);
+    if (queue == 0) SubmitGraphics(memory.Dwords(RootOffset), root.size());
+    else SubmitCompute(queue, memory.Dwords(RootOffset), root.size());
+    const auto seen = AwaitLabel(memory.Dwords(LabelOffset));
+    AgcDriverWaitIdle_nid_postfix();
+    if (seen != After) throw std::runtime_error(name + ": the commands behind the call did not run");
+    if (stored.load() != 1u) throw std::runtime_error(name + ": the call ran the copied buffer");
+    std::printf("%s: correct\n", name.c_str());
+}
+
+void RunStoreOfSubmissionBefore(const GuestBlock& memory, bool parses) {
+    const std::string name = parses ? "commands a store of the submission before changed" : "commands no packet starts before a store of the submission before wrote them";
+    const std::atomic_ref<std::uint32_t> stored(*memory.Dwords(AwaitedOffset));
+    std::atomic_ref<std::uint32_t>(*memory.Dwords(LabelOffset)).store(0);
+    stored.store(0);
+    auto root = WriteWord(memory.At(AwaitedOffset), 1u);
+    Words gate;
+    Append(gate, 0x59, {0u});
+    const auto change = WriteWord(memory.At(RootOffset), root[0]);
+    gate.insert(gate.end(), change.begin(), change.end());
+    root[0] = parses ? 0xc0031000u : 0x0304a4d8u;
+    const auto after = WriteWord(memory.At(LabelOffset), After);
+    root.insert(root.end(), after.begin(), after.end());
+    memory.Put(GateOffset, gate);
+    memory.Put(RootOffset, root);
+    SubmitGraphics(memory.Dwords(GateOffset), gate.size());
+    SubmitGraphics(memory.Dwords(RootOffset), root.size());
+    std::atomic_ref<std::uint32_t>(memory.Dwords(GateOffset)[1]).store(RewindValid);
+    const auto seen = AwaitLabel(memory.Dwords(LabelOffset));
+    AgcDriverWaitIdle_nid_postfix();
+    if (seen != After) throw std::runtime_error(name + ": the commands did not run");
+    if (stored.load() != 1u) throw std::runtime_error(name + ": the copied commands ran");
+    std::printf("%s: correct\n", name.c_str());
+}
+
 struct Tickets {
     std::mutex mutex;
     std::condition_variable changed;
@@ -608,7 +655,7 @@ int RunAll(std::string& failure) {
         {"a first rendering wait a dispatch wrote for a buffer a later submission flips", 2, false, true, true, {}},
         {"the next rendering wait a dispatch wrote for that buffer", 2, false, true, true, {1}},
     }};
-    const std::array<std::function<void()>, 17> waits{
+    const std::array<std::function<void()>, 21> waits{
         [&] { RunComputeWait(programs[cases.size()], memory); },
         [&] { RunLaterWait(&programs[cases.size() + 1], memory, false); },
         [&] { RunLaterWait(&programs[cases.size() + 2], memory, true); },
@@ -617,6 +664,9 @@ int RunAll(std::string& failure) {
         [&] { RunWaitAfterFinished(nullptr, memory, FinishedStore::BeforeRewind); },
         [&] { RunWaitAfterFinished(&programs[cases.size() + 3], memory, FinishedStore::RewrittenBeforeRewind); },
         [&] { RunWaitAfterFinished(&programs[cases.size() + 4], memory, FinishedStore::RewrittenNested); },
+        [&] { RunStoreBeforeCall(memory, 0); },
+        [&] { RunStoreBeforeCall(memory, RewrittenQueue); },
+        [&] { RunStoreOfSubmissionBefore(memory, true); },
         [&] { RunRenderingWait(programs[cases.size() + 5], memory, output, renderingWaits[0]); },
         [&] { RunRenderingWait(programs[cases.size() + 6], memory, output, renderingWaits[1]); },
         [&] { RunRenderingWait(programs[cases.size() + 7], memory, output, renderingWaits[2]); },
@@ -625,6 +675,7 @@ int RunAll(std::string& failure) {
         [&] { RunRenderingWait(programs[cases.size() + 10], memory, output, renderingWaits[5]); },
         [&] { RunRewrittenFlip(programs[cases.size() + 11], memory, output, true); },
         [&] { RunRewrittenFlip(programs[cases.size() + 12], memory, output, false); },
+        [&] { RunStoreOfSubmissionBefore(memory, false); },
         [&] { RunUnmappedRoot(memory, failure); },
     };
     for (const auto& run : waits) {
