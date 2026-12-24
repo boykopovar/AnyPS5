@@ -4180,8 +4180,13 @@ std::shared_ptr<DeviceBuffer> Recorder::UploadScratchBuffer(UploadScratch kind, 
 }
 
 void Recorder::ReserveRetention(std::size_t additional) {
-    ReserveKept(additional);
+    ensureOpen();
+    if (additional > open->kept.max_size() - open->kept.size()) throw std::length_error("recorded owner count exceeds the batch capacity");
     prepareRetention(additional);
+    const auto needed = open->kept.size() + additional;
+    if (needed <= open->kept.capacity()) return;
+    const auto grown = open->kept.capacity() <= open->kept.max_size() / 2 ? open->kept.capacity() * 2 : open->kept.max_size();
+    open->kept.reserve(std::max(needed, grown));
 }
 
 void Recorder::prepareRetention(std::size_t additional) {
@@ -4209,17 +4214,6 @@ void Recorder::Keep(std::shared_ptr<void> object, std::size_t bytes) {
     ensureOpen();
     Retain(object);
     open->keptBytes += bytes;
-}
-
-void Recorder::ReserveKept(std::size_t objects) {
-    ensureOpen();
-    auto& kept = open->kept;
-    if (objects > kept.max_size() - kept.size()) throw std::length_error("recorded owner count exceeds the batch capacity");
-    prepareRetention(objects);
-    const auto needed = kept.size() + objects;
-    if (needed <= kept.capacity()) return;
-    const auto grown = kept.capacity() <= kept.max_size() / 2 ? kept.capacity() * 2 : kept.max_size();
-    kept.reserve(std::max(needed, grown));
 }
 
 bool Recorder::KeepWithOutstanding(const std::shared_ptr<void>& object) noexcept {
@@ -5694,13 +5688,13 @@ void Recorder::Submit() {
     dropStaleHoldKept();
     if (open == nullptr) return;
     GuestMemory::AssertGpuLockHeld("Recorder::Submit");
+    auto* batchTrace = BatchDetailEnabled() ? PerformanceTrace::Thread() : nullptr;
+    const auto sealStart = batchTrace != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (timeline != VK_NULL_HANDLE && !progressWatcher) {
         progressWatcher = std::make_unique<ProgressWatcher>(context.device, timeline, context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR"),
                                                             context.Function<PFN_vkGetSemaphoreCounterValueKHR>("vkGetSemaphoreCounterValueKHR"), deviceLost);
     }
     noteLoss(DestroyDeferredAtIdle(context));
-    auto* batchTrace = BatchDetailEnabled() ? PerformanceTrace::Thread() : nullptr;
-    const auto sealStart = batchTrace != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     flushDeferredDispatch();
     if (!open->keyStores.empty()) recordKeyStores(false);
     if (open->renderPass.open) endOpenRenderPass(PassBreak::NewBatch);
@@ -5815,10 +5809,6 @@ void Recorder::Submit() {
     inFlight.back() = std::move(batch);
     releaseUnfilledSlot.inFlight = nullptr;
     const auto& submitted = *inFlight.back();
-    if (batchTrace != nullptr) {
-        batchTrace->AddBatchDetail("Recorder.Batch.seal", nullptr, sealStart, submitStart, submitted.traceId);
-        batchTrace->AddBatchDetail("Recorder.Batch.submit", hold == VK_NULL_HANDLE ? "queue_order" : "semaphore_wait", submitStart, submitEnd, submitted.traceId);
-    }
     {
         std::lock_guard lock(completedMutex);
         newestSubmitted = submitted.serial;
@@ -5829,6 +5819,10 @@ void Recorder::Submit() {
     if (progressWatcher) progressWatcher->Submitted(submitted.serial);
     if (activeRecorder == this) pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
     if (submitted.guestWork) LibcRunReportMilestone_nid_no_patch(2);
+    if (batchTrace != nullptr) {
+        batchTrace->AddBatchDetail("Recorder.Batch.seal", nullptr, sealStart, submitStart, submitted.traceId);
+        batchTrace->AddBatchDetail("Recorder.Batch.submit", hold == VK_NULL_HANDLE ? "queue_order" : "semaphore_wait", submitStart, submitEnd, submitted.traceId);
+    }
     if (tracing) CaptureTrace::Log("submit-confirmed batch=%llu tokens=%s", static_cast<unsigned long long>(submitted.serial), tokensStr.c_str());
     if (DrawProfiled()) {
         const auto us = std::chrono::duration<double, std::micro>(submitted.submittedAt - submitStart).count();
@@ -6330,6 +6324,17 @@ bool Recorder::Reap() {
     return inFlight.empty();
 }
 
+std::exception_ptr Recorder::ReapForSubmission() {
+    Reap();
+    if (!GuestMemory::GpuMutex().HeldByThisThread() || Active() != this || !storageReclaimRequested) return nullptr;
+    try {
+        storageReclaimRequested = ReclaimCompletedStorageImage(context, *this);
+    } catch (...) {
+        return std::current_exception();
+    }
+    return nullptr;
+}
+
 VkResult Recorder::awaitBatch(Batch& batch, int source, const char*& failedWait) {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     static double waitedMs = 0;
@@ -6398,6 +6403,7 @@ VkResult Recorder::awaitBatch(Batch& batch, int source, const char*& failedWait)
             failedWait = "vkWaitForFences recorder after vkDeviceWaitIdle";
             return settled;
         }
+        faultBatchProgress.NoteReached(batch.serial);
         std::fprintf(stderr, "[gpu] recorder batch wait failed (Vulkan result %d); a device idle proved the batch complete\n", static_cast<int>(result));
         return VK_SUCCESS;
     }
@@ -6434,17 +6440,6 @@ VkResult Recorder::idleDevice() const {
     if (context.settleQueueMutex != nullptr) settle = std::unique_lock(*context.settleQueueMutex);
     if (context.sparseQueueMutex != nullptr) sparse = std::unique_lock(*context.sparseQueueMutex);
     return context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
-}
-
-std::exception_ptr Recorder::ReapForSubmission() {
-    Reap();
-    if (!GuestMemory::GpuMutex().HeldByThisThread() || Active() != this || !storageReclaimRequested) return nullptr;
-    try {
-        storageReclaimRequested = ReclaimCompletedStorageImage(context, *this);
-    } catch (...) {
-        return std::current_exception();
-    }
-    return nullptr;
 }
 
 void Recorder::finish(bool wait, int source, bool releaseNow, bool publishActions) {

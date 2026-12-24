@@ -613,20 +613,20 @@ void NestedFinish(const Graphics::Context& context) {
     std::printf("a nested finish: the outer batch's writes stayed published through the inner finish\n");
 }
 
-void ReserveKeptLimits(const Graphics::Context& context) {
+void ReserveRetentionLimits(const Graphics::Context& context) {
     Graphics::Recorder recorder(context, true);
     const auto first = KeepSentinel(recorder);
     bool refused = false;
     try {
-        recorder.ReserveKept(std::numeric_limits<std::size_t>::max());
+        recorder.ReserveRetention(std::numeric_limits<std::size_t>::max());
     } catch (const std::length_error&) {
         refused = true;
     }
-    if (!refused) Fail("ReserveKept accepted more objects than a batch can keep");
-    if (first.expired()) Fail("a refused ReserveKept released an object the batch kept");
+    if (!refused) Fail("ReserveRetention accepted more objects than a batch can keep");
+    if (first.expired()) Fail("a refused ReserveRetention released an object the batch kept");
 #ifdef APS5_AGC_ALLOCATION_COUNT
     constexpr std::size_t reserved = 1000;
-    recorder.ReserveKept(reserved);
+    recorder.ReserveRetention(reserved);
     std::vector<std::shared_ptr<void>> objects;
     for (std::size_t index = 0; index < reserved; ++index) objects.push_back(std::make_shared<int>(0));
     BeginAllocationCount_nid_no_patch();
@@ -634,8 +634,8 @@ void ReserveKeptLimits(const Graphics::Context& context) {
     const auto made = EndAllocationCount_nid_no_patch();
     if (made != 0) Fail("keeping " + std::to_string(reserved) + " reserved objects made " + std::to_string(made) + " allocations");
 #endif
-    Drain(recorder, "ReserveKept");
-    std::printf("ReserveKept: refused an overflowing reservation; reserved keeps made no allocation\n");
+    Drain(recorder, "ReserveRetention");
+    std::printf("ReserveRetention: refused an overflowing reservation; reserved keeps made no allocation\n");
 }
 
 constexpr std::uint64_t RetiredDepth = 0x7f0000100000ull;
@@ -718,7 +718,7 @@ void RetiredIntoDiscardedBatch(const Graphics::Context& context) {
         RecordMarker(context, recorder, *surface);
         recorder.HoldNextSubmit(hold.semaphore, 1);
         recorder.Submit();
-        recorder.ReserveKept(1);
+        recorder.ReserveRetention(1);
         recorder.Keep(std::move(surface), 4096);
         recorder.OnComplete([&] { discardedCompletionRan = true; });
         Graphics::Recorder::FailNextSubmitsForTest(1);
@@ -1363,7 +1363,7 @@ int main(int argc, char** argv) {
         }
         if (part == "retire") {
             ran = true;
-            Timed("reserve kept", [&] { ReserveKeptLimits(context); });
+            Timed("reserve retention", [&] { ReserveRetentionLimits(context); });
             Timed("retired depth sweep", [&] { RetiredDepthSweep(probed); });
         }
         if (part == "park") {
