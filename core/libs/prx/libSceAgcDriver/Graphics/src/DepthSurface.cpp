@@ -1597,6 +1597,18 @@ public:
         return std::any_of(textures.begin(), textures.end(), [](const auto& entry) { return entry.second.use_count() > 1; });
     }
 
+    void AppendReadState(std::vector<std::uint64_t>& state) const {
+        state.insert(state.end(), {
+            incarnation, clearGeneration, stencilClearGeneration, pendingClear,
+            (clearPending ? 1u : 0u) | (publicationFailed ? 2u : 0u) | (publicationFailure != nullptr ? 4u : 0u) | (sampling.refusal.empty() ? 0u : 8u) | (sampling.unprovenStencil.has_value() ? 16u : 0u)
+        });
+        for (const auto& plane : sampling.initial) {
+            const std::pair<std::uint64_t, std::uint64_t> range{plane.address, plane.address + plane.bytes};
+            static_cast<void>(GuestMemory::CollectWritesUncached(plane.address, plane.bytes));
+            state.insert(state.end(), {GuestMemory::NewestStamp(plane.address, plane.bytes), StorageTexture::AnyPendingUnitsOverlap(std::span(&range, 1u)) ? 1u : 0u});
+        }
+    }
+
     void NoteHostWrite() {
         rendered.reset();
         if (samplingActive && !hostWritten->load(std::memory_order_acquire)) capturePublication();
@@ -6862,6 +6874,22 @@ std::uint64_t DepthSurfaceIncarnationAt(std::uint64_t address) {
         if (surface->active->load(std::memory_order_acquire) && !surface->retired && (surface->target.address == address || surface->target.stencilAddress == address)) found = std::max(found, surface->incarnation);
     }
     return found;
+}
+
+void AppendNativeDepthReadState(std::uint64_t address, std::size_t bytes, std::vector<std::uint64_t>& state) {
+    if (bytes == 0u || !anyDepthGuard().load(std::memory_order_acquire) || !mayOverlapDepthGuard(address, bytes)) return;
+    std::vector<std::shared_ptr<std::atomic<bool>>> written;
+    {
+        std::shared_lock lock(depthGuardMutex());
+        for (const auto& range : depthGuards()) {
+            if (address < range.address + range.bytes && range.address < address + bytes && range.active->load(std::memory_order_acquire) && range.hostWritten->load(std::memory_order_acquire) && std::ranges::find(written, range.hostWritten) == written.end()) written.push_back(range.hostWritten);
+        }
+    }
+    if (written.empty()) return;
+    std::lock_guard lock(surfacesMutex());
+    for (const auto& surface : surfaces()) {
+        if (std::ranges::find(written, surface->hostWritten) != written.end()) surface->AppendReadState(state);
+    }
 }
 
 bool Depth16SurfaceAt(std::uint64_t address) {

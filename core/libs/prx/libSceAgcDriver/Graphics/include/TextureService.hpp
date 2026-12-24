@@ -83,6 +83,10 @@ public:
         return false;
     }
     virtual std::uint64_t RetrySerial() { return 0u; }
+    virtual std::vector<std::uint64_t> ReadBlockers(const BindlessPrepared& prepared) {
+        static_cast<void>(prepared);
+        return {};
+    }
 };
 
 class BindlessMemory {
@@ -222,6 +226,10 @@ private:
         std::uint64_t lastUsed = 0;
         std::uint64_t createdFrame = 0;
     };
+    struct HeldRefusal {
+        BindlessPrepared prepared;
+        std::vector<std::uint64_t> blockers;
+    };
     struct SlotRef {
         std::uint32_t slot = 0;
         std::uint32_t references = 0;
@@ -263,6 +271,8 @@ private:
     void refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock);
     void checkMapping(Recorder& recorder);
     void checkRetry(Recorder& recorder);
+    void checkHeldRefusals(Recorder& recorder, Lock& lock);
+    void holdRefusal(const BindlessPrepared& prepared, std::vector<std::uint64_t> blockers);
     void retireNow(Recorder& recorder);
     std::size_t queueDepth() const;
     void hostBytes(Counts& counts) const;
@@ -285,6 +295,7 @@ private:
     std::set<DeviceImageKeys::Key> retiring;
     std::set<DeviceImageKeys::Key> perUseKeys;
     std::set<DeviceImageKeys::Key> permanentRefusals;
+    std::map<DeviceImageKeys::Key, HeldRefusal> heldRefusals;
     std::set<std::string> reportedReasons;
     std::vector<std::string> rejections;
     std::map<DeviceImageKeys::Key, std::uint32_t> rejectionIndex;

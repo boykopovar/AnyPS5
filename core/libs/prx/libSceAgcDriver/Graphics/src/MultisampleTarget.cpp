@@ -2876,6 +2876,15 @@ void ReportGuardSpanMiss(const char* list, std::uint64_t address, std::uint64_t 
 
 namespace {
 
+bool canRetireForRead(const GuardedRange& range, std::uint64_t address, std::size_t bytes) {
+    if (!range.use->hostOnly.load(std::memory_order_acquire) || range.use->claimed.load(std::memory_order_acquire)) return true;
+    if (range.metadataValid) return false;
+    const auto used = range.use->writes.load(std::memory_order_acquire);
+    const auto begin = std::max(address, range.address);
+    const auto overlap = static_cast<std::size_t>(std::min(address + bytes, range.address + range.bytes) - begin);
+    return used != 0 && GuestMemory::Watched(begin, overlap) && !GuestMemory::UnchangedSinceCollected(begin, overlap, used);
+}
+
 void checkMultisampleColorRead(std::uint64_t address, std::size_t bytes, const char* access, bool retire) {
     if (bytes == 0 || !anyGuarded().load(std::memory_order_acquire) || !mayOverlapGuarded(address, bytes)) return;
     const auto overlaps = [&](const GuardedRange& range) { return address < range.address + range.bytes && range.address < address + bytes; };
@@ -2888,14 +2897,7 @@ void checkMultisampleColorRead(std::uint64_t address, std::size_t bytes, const c
         std::snprintf(text, sizeof(text), "AGC graphics: %s of 0x%llx+0x%zx overlaps %s 0x%llx+0x%llx (%u samples), whose samples are only on the host: guest access to it is not implemented", access, static_cast<unsigned long long>(address), bytes, range.plane, static_cast<unsigned long long>(range.address), static_cast<unsigned long long>(range.bytes), range.samples);
         throw std::runtime_error(text);
     };
-    const auto canRetire = [&](const GuardedRange& range) {
-        if (!range.use->hostOnly.load(std::memory_order_acquire) || range.use->claimed.load(std::memory_order_acquire)) return true;
-        if (range.metadataValid) return false;
-        const auto used = range.use->writes.load(std::memory_order_acquire);
-        const auto begin = std::max(address, range.address);
-        const auto overlap = static_cast<std::size_t>(std::min(address + bytes, range.address + range.bytes) - begin);
-        return used != 0 && GuestMemory::Watched(begin, overlap) && !GuestMemory::UnchangedSinceCollected(begin, overlap, used);
-    };
+    const auto canRetire = [&](const GuardedRange& range) { return canRetireForRead(range, address, bytes); };
     {
         std::shared_lock lock(guardedMutex());
         bool retirable = false;
@@ -2919,6 +2921,15 @@ void checkMultisampleColorRead(std::uint64_t address, std::size_t bytes, const c
     anyGuarded().store(!guarded().empty(), std::memory_order_release);
 }
 
+}
+
+void AppendMultisampleColorReadState(std::uint64_t address, std::size_t bytes, std::vector<std::uint64_t>& state) {
+    if (bytes == 0 || !anyGuarded().load(std::memory_order_acquire) || !mayOverlapGuarded(address, bytes)) return;
+    std::shared_lock lock(guardedMutex());
+    for (const auto& range : guarded()) {
+        if (address >= range.address + range.bytes || range.address >= address + bytes || canRetireForRead(range, address, bytes)) continue;
+        state.insert(state.end(), {range.address, range.bytes, range.use->writes.load(std::memory_order_acquire)});
+    }
 }
 
 void RequireNoMultisampleColorTarget(std::uint64_t address, std::size_t bytes, const char* access) {

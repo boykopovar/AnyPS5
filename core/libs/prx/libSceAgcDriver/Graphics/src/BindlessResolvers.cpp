@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/BindlessResolvers.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -222,10 +223,26 @@ std::uint64_t DriverBindlessResolver::RetrySerial() {
     return DepthSurfacesSerial() + MultisampleTargetRangeGeneration();
 }
 
+std::vector<std::uint64_t> DriverBindlessResolver::ReadBlockers(const BindlessPrepared& prepared) {
+    std::vector<std::uint64_t> state;
+    const auto append = [&](std::uint64_t address, std::uint64_t bytes) {
+        AppendNativeDepthReadState(address, static_cast<std::size_t>(bytes), state);
+        AppendMultisampleColorReadState(address, static_cast<std::size_t>(bytes), state);
+    };
+    append(prepared.address, prepared.bytes);
+    const auto held = std::static_pointer_cast<Prepared>(prepared.state);
+    if (held != nullptr && held->resource.dccAddress != 0u) append(held->resource.dccAddress, DccKeyBytes(held->guestBytes));
+    return state;
+}
+
 bool DriverBindlessResolver::Current(const BindlessResolution& resolution) {
     const auto texture = std::static_pointer_cast<Texture>(resolution.owner);
     if (texture == nullptr) return true;
     if (texture->Released()) return false;
+    std::vector<std::uint64_t> blockers;
+    AppendNativeDepthReadState(resolution.address, static_cast<std::size_t>(resolution.bytes), blockers);
+    AppendMultisampleColorReadState(resolution.address, static_cast<std::size_t>(resolution.bytes), blockers);
+    if (!blockers.empty()) return false;
     if (const auto serial = DepthSurfacesSerial(); resolution.depthSurfaces != serial) {
         if (DepthSurfaceIncarnationAt(resolution.address) != resolution.depthSurface) return false;
         resolution.depthSurfaces = serial;

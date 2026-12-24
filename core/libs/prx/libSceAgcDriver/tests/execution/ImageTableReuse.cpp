@@ -63,6 +63,8 @@ constexpr std::uint32_t RetakenEntry = 0;
 constexpr float RetakenClearDepth = 0.0625f;
 constexpr float ReplacedClearDepth = 0.375f;
 constexpr float LoadedDepth = 0.75f;
+constexpr float LayeredClearDepth = 0.875f;
+constexpr std::size_t MultisamplePlaneBytes = 65536;
 
 bool chained = false;
 bool HeapPath = false;
@@ -796,6 +798,142 @@ bool RunMultisampleRetry(AgcDriver::VulkanDevice& device, const GuestBlock& bloc
     return true;
 }
 
+void ExpectRefused(AgcDriver::VulkanDevice& device, const GuestBlock& block, const ShaderRecompiler::RecompileResult& result, const std::string& what) {
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    if (LazyHeapPath()) device.BindlessPresentWait();
+    std::vector<std::uint32_t> sampled;
+    try {
+        sampled = Dispatch(device, result, RetakenEntry);
+    } catch (const std::runtime_error&) {
+    }
+    Require(sampled != Row(block.Texels(RetakenEntry)), "image table reuse: the entry was not refused " + what);
+}
+
+void ExpectLive(AgcDriver::VulkanDevice& device, const GuestBlock& block, const ShaderRecompiler::RecompileResult& result, const std::string& what) {
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    if (LazyHeapPath()) device.BindlessPresentWait();
+    const auto sampled = Dispatch(device, result, RetakenEntry);
+    Require(sampled == Row(block.Texels(RetakenEntry)), "image table reuse: the entry did not sample its guest memory " + what);
+}
+
+template <typename Event>
+void ExpectRetried(AgcDriver::VulkanDevice& device, const GuestBlock& block, const ShaderRecompiler::RecompileResult& result, const std::string& refused, const std::string& what, Event event) {
+    AgcDriver::Graphics::DriverBindlessResolver resolver(device.graphicsContext());
+    device.BindlessPresentWait();
+    ExpectRefused(device, block, result, refused);
+    const auto serial = resolver.RetrySerial();
+    event();
+    Require(resolver.RetrySerial() == serial, "image table reuse: the retry serial moved " + what + ", so the step tests nothing");
+    device.BindlessPresentWait();
+    ExpectLive(device, block, result, what);
+}
+
+ShaderRecompiler::RecompileResult CompileTableOverPlane(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    constexpr std::uint32_t PlaneTextures = MultisamplePlaneBytes / TextureBytes;
+    static_cast<void>(CompileTable(device, block, PlaneTextures));
+    SetRecord(block, RetakenEntry, RetakenEntry);
+    for (std::uint32_t texture = 0; texture < PlaneTextures; ++texture) Fill(block, texture, 0.625f);
+    return Compile(device, block);
+}
+
+AgcDriver::Graphics::ColorTarget MultisampleColorOver(const GuestBlock& block) {
+    AgcDriver::Graphics::ColorTarget target{};
+    target.address = AddressOf(block.Texels(RetakenEntry));
+    target.surfaceAddress = target.address;
+    target.extent = {Width, Height};
+    target.surfaceExtent = target.extent;
+    target.format = VK_FORMAT_R8G8B8A8_UNORM;
+    target.tileMode = AgcDriver::Graphics::ColorTileMode::RenderTarget;
+    target.elementBytes = 4;
+    target.bytes = Width * Height * 4u;
+    target.samples = 4;
+    return target;
+}
+
+bool RunMultisampleColorRefusal(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    const auto context = device.graphicsContext();
+    const auto address = AddressOf(block.Texels(RetakenEntry));
+    if ((context.limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0 || !AgcDriver::GuestMemory::Watched(address, MultisamplePlaneBytes)) {
+        std::puts("no 4x color targets or no write watch: a refusal over a multisample color target is not tested");
+        return false;
+    }
+    struct Cleanup {
+        AgcDriver::VulkanDevice& device;
+        ~Cleanup() { device.WaitIdle(); AgcDriver::Graphics::ClearMultisampleTargets(device.Device()); }
+    } cleanup{device};
+    const auto result = CompileTableOverPlane(device, block);
+    const auto target = MultisampleColorOver(block);
+    const auto draw = [&] {
+        Require(AgcDriver::Graphics::MultisampleTargetView(context, target) != VK_NULL_HANDLE, "image table reuse: the multisample target over an entry has no view");
+        device.SubmitRecorded(true);
+        device.WaitIdle();
+    };
+    ExpectLive(device, block, result, "before a multisample target took it");
+    draw();
+    ExpectRetried(device, block, result, "after a multisample target took the memory of a kept entry", "after the guest wrote a texture over the multisample target", [&] {
+        for (std::uint32_t texture = 0; texture < MultisamplePlaneBytes / TextureBytes; ++texture) Fill(block, texture, 0.375f);
+    });
+    AgcDriver::Graphics::ClearMultisampleTargets(context.device);
+    device.BindlessPresentWait();
+    draw();
+    ExpectRetried(device, block, result, "while a multisample target holds its memory", "after a storage image store claimed the multisample target's memory", [&] {
+        AgcDriver::Graphics::ClaimMultisampleTargetStore(address, TextureBytes);
+    });
+    return true;
+}
+
+bool RunMultisampleDepthRefusal(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    const auto context = device.graphicsContext();
+    const auto address = AddressOf(block.Texels(RetakenEntry));
+    GuestBlock metadata(UnimportableBytes);
+    const auto htile = AddressOf(metadata.Texels(0));
+    const VkExtent2D extent{5u, 3u};
+    const auto metadataBytes = static_cast<std::size_t>(AgcDriver::Graphics::HtileMetadataBytes(extent));
+    constexpr auto samples = VK_SAMPLE_COUNT_4_BIT;
+    if ((context.limits.framebufferDepthSampleCounts & context.limits.sampledImageDepthSampleCounts & samples) == 0 || !AgcDriver::GuestMemory::Watched(address, MultisamplePlaneBytes) || !AgcDriver::GuestMemory::Watched(htile, metadataBytes)) {
+        std::puts("no sampled 4x depth targets or no write watch: a refusal over a multisample depth surface is not tested");
+        return false;
+    }
+    struct Cleanup {
+        AgcDriver::VulkanDevice& device;
+        ~Cleanup() { AgcDriver::Graphics::SetDepthPublicationHookForTest(nullptr); device.WaitIdle(); AgcDriver::Graphics::ClearDepthSurfaces(device.Device()); }
+    } cleanup{device};
+    std::memset(metadata.Texels(0), 0, metadataBytes);
+    const auto result = CompileTableOverPlane(device, block);
+    AgcDriver::Graphics::DepthTarget target{address, 0, extent, VK_FORMAT_D32_SFLOAT, 0.0f, 0, htile, false, samples};
+    target.depthSwizzle = 24u;
+    target.htileDepthOnly = target.iterate256 = target.htilePipeAligned = true;
+    const auto draw = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(AgcDriver::Graphics::DepthSurfaceView(context, target) != VK_NULL_HANDLE, "image table reuse: the multisample depth surface over an entry has no view");
+        static_cast<void>(AgcDriver::Graphics::NoteDepthSurfaceWrite(context, target));
+        Require(AgcDriver::Graphics::ResidentDepthGuardOverlaps_nid_no_patch(address, TextureBytes), "image table reuse: the multisample depth surface over an entry guards no memory");
+    };
+    draw();
+    ExpectLive(device, block, result, "after a draw into the multisample depth surface over it");
+    Require(block.Texels(RetakenEntry)[0] == 0.0f, "image table reuse: reading the entry did not publish the multisample depth surface over it");
+    block.Texels(RetakenEntry)[0] = 0.25f;
+    ExpectLive(device, block, result, "after the guest wrote a published multisample depth surface");
+    AgcDriver::Graphics::ClearDepthSurfaces(context.device);
+    draw();
+    ExpectLive(device, block, result, "after a multisample depth surface was drawn again");
+    draw();
+    AgcDriver::Graphics::NoteDepthMetadataFill(htile, metadataBytes, 0u);
+    ExpectRetried(device, block, result, "while the HTILE fill of a kept entry's multisample depth surface has no store", "after the store of the multisample depth surface's HTILE fill", [&] {
+        AgcDriver::GuestMemory::StoreOwnBytes(htile, metadataBytes, [&] { std::memset(metadata.Texels(0), 0, metadataBytes); });
+    });
+    draw();
+    static float* raced = nullptr;
+    raced = block.Texels(RetakenEntry) + 1;
+    AgcDriver::Graphics::SetDepthPublicationHookForTest([](AgcDriver::Graphics::DepthPublicationStage stage) {
+        if (stage == AgcDriver::Graphics::DepthPublicationStage::GuestCopied) *raced += 1.0f;
+    });
+    ExpectRetried(device, block, result, "while guest writes race its multisample depth surface's publication", "after a publication the guest raced", [&] {
+        AgcDriver::Graphics::SetDepthPublicationHookForTest(nullptr);
+    });
+    return true;
+}
+
 bool RunReplacedDepthSurface(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     const auto context = device.graphicsContext();
     const auto address = AddressOf(block.Texels(RetakenEntry));
@@ -829,6 +967,15 @@ bool RunReplacedDepthSurface(AgcDriver::VulkanDevice& device, const GuestBlock& 
 
     const auto kept = Dispatch(device, result, RetakenEntry);
     Require(kept == FilledRow(ReplacedClearDepth), std::string("image table reuse: a table kept while the depth surface at an entry was replaced by another at the same address sampled ") + (kept == remembered ? "the entry's guest memory" : "neither the guest memory nor the new depth plane"));
+
+    AgcDriver::Graphics::RetireDepthSurfaces(context.device, address, TextureBytes);
+    const auto guest = Dispatch(device, result, RetakenEntry);
+    Require(guest != FilledRow(LayeredClearDepth), "image table reuse: the entry over a retired depth surface already holds the layered one's depth, so the step tests nothing");
+    AgcDriver::Graphics::DepthTarget layered{address, 0, {Width, Height}, VK_FORMAT_D32_SFLOAT, LayeredClearDepth, 0};
+    layered.layers = 2;
+    layered.lastSlice = 1;
+    Require(AgcDriver::Graphics::DepthSurfaceView(context, layered, false) != VK_NULL_HANDLE, "image table reuse: the layered depth surface at the entry was not created");
+    Require(Dispatch(device, result, RetakenEntry) == FilledRow(LayeredClearDepth), "image table reuse: a table kept while a layered depth surface was created at an entry did not sample it");
     return true;
 }
 
@@ -1142,7 +1289,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (selected == "--retaken-depth-surface" || selected == "--retaken-cleared-depth-surface" || selected == "--retaken-mirrored-depth-surface" || selected == "--retired-depth-surface" || selected == "--replaced-depth-surface") {
-            GuestBlock block(UnimportableBytes);
+            GuestBlock block(UnimportableBytes + MultisamplePlaneBytes, BlockBytes + MultisamplePlaneBytes);
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
             const bool tested = selected == "--retaken-depth-surface" ? RunRetakenDepthSurface(*device, block) : selected == "--retired-depth-surface" ? RunRetiredDepthSurface(*device, block) : selected == "--replaced-depth-surface" ? RunReplacedDepthSurface(*device, block) : RunMirroredDepthSurface(*device, block, selected == "--retaken-cleared-depth-surface");
@@ -1158,6 +1305,15 @@ int main(int argc, char** argv) {
             if (!device) return VulkanTestSkipped;
             if (!RunMultisampleRetry(*device, block)) return VulkanTestSkipped;
             std::puts("image table reuse: the multisample retry test passed");
+            return 0;
+        }
+        if (selected == "--multisample-color-refusal" || selected == "--multisample-depth-refusal") {
+            GuestBlock block(UnimportableBytes);
+            const auto device = OpenVulkanTestDevice();
+            if (!device) return VulkanTestSkipped;
+            const bool color = selected == "--multisample-color-refusal";
+            if (!(color ? RunMultisampleColorRefusal(*device, block) : RunMultisampleDepthRefusal(*device, block))) return VulkanTestSkipped;
+            std::puts(color ? "image table reuse: the multisample color refusal test passed" : "image table reuse: the multisample depth refusal test passed");
             return 0;
         }
         if (selected == "--untracked-mutation") {

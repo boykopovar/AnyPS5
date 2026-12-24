@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <vector>
 
 namespace ShaderRecompiler {
 struct BindlessInterface;
@@ -31,6 +32,7 @@ public:
     bool Current(const BindlessResolution& resolution) override;
     bool RefreshGeneration(BindlessPrepared& prepared) override;
     std::uint64_t RetrySerial() override;
+    std::vector<std::uint64_t> ReadBlockers(const BindlessPrepared& prepared) override;
 
 private:
     Context context;

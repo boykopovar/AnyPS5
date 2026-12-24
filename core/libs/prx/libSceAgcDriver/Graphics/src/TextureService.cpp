@@ -545,6 +545,7 @@ BindlessResolution TextureService::take(const DeviceImageKeys::Key& key) {
     auto resolution = std::move(found->second.resolution);
     entries.erase(found);
     permanentRefusals.erase(key);
+    heldRefusals.erase(key);
     ++surfaceEpoch;
     if (perUseKeys.erase(key) != 0u) ++perUseEpoch;
     return resolution;
@@ -573,7 +574,9 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     BindlessResolution fresh;
     std::string refusal = prepared.refusal;
     const bool permanent = prepared.permanent;
+    std::vector<std::uint64_t> blockers;
     if (refusal.empty()) {
+        blockers = resolver->ReadBlockers(prepared);
         try {
             fresh = settle(prepared);
         } catch (const std::runtime_error& error) {
@@ -608,6 +611,9 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     if (!refusal.empty()) {
         fresh = {};
         fresh.value.fault = refuse(key, refusal, permanent);
+        holdRefusal(prepared, std::move(blockers));
+    } else {
+        heldRefusals.erase(key);
     }
     auto value = fresh.value;
     try {
@@ -667,7 +673,9 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             lock.unlock();
             BindlessResolution resolution;
             std::string refusal = item.refusal;
+            std::vector<std::uint64_t> blockers;
             if (refusal.empty()) {
+                blockers = resolver->ReadBlockers(item);
                 try {
                     resolution = settle(item);
                 } catch (const std::runtime_error& error) {
@@ -679,6 +687,7 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             if (!refusal.empty()) {
                 resolution = {};
                 resolution.value.fault = refuse(item.key, refusal, item.permanent && refusal == item.refusal);
+                holdRefusal(item, std::move(blockers));
             }
             install(item.key, std::move(resolution), recorder);
         }
@@ -1008,6 +1017,26 @@ void TextureService::checkRetry(Recorder& recorder) {
     retireNow(recorder);
 }
 
+void TextureService::holdRefusal(const BindlessPrepared& prepared, std::vector<std::uint64_t> blockers) {
+    if (blockers.empty()) heldRefusals.erase(prepared.key);
+    else heldRefusals[prepared.key] = HeldRefusal{prepared, std::move(blockers)};
+}
+
+void TextureService::checkHeldRefusals(Recorder& recorder, Lock& lock) {
+    if (heldRefusals.empty()) return;
+    const auto held = heldRefusals;
+    lock.unlock();
+    std::vector<DeviceImageKeys::Key> lifted;
+    for (const auto& [key, refusal] : held) {
+        if (resolver->ReadBlockers(refusal.prepared) != refusal.blockers) lifted.push_back(key);
+    }
+    lock.lock();
+    for (const auto& key : lifted) {
+        if (heldRefusals.contains(key) && entries.contains(key)) retiring.insert(key);
+    }
+    retireNow(recorder);
+}
+
 void TextureService::checkMapping(Recorder& recorder) {
     const auto serial = memory->MappingSerial();
     if (serial == mappingSerial) return;
@@ -1148,6 +1177,7 @@ void TextureService::Revalidate(Recorder& recorder) {
     }
     checkMapping(recorder);
     checkRetry(recorder);
+    checkHeldRefusals(recorder, lock);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     for (const auto& [key, entry] : entries) {
         if (entry.resolution.bytes != 0 && entry.resolution.owner != nullptr) ranges.emplace_back(entry.resolution.address, entry.resolution.address + entry.resolution.bytes);
