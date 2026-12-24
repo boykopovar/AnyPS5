@@ -22,6 +22,8 @@ constexpr int SignatureIndent = 9;
 constexpr std::size_t SignatureWidth = 18;
 constexpr int VersionIndent = 8;
 constexpr int SerialIndent = 12;
+constexpr std::uint64_t NoPubkeyFlag = 1ULL << 7;
+constexpr std::uint64_t PubkeyAndExtensionsOnly = 0x67f;
 
 struct CertificateFields {
     const LibreSsl3CertificateInfo* certInfo;
@@ -267,6 +269,28 @@ int APS5_VABI WriteExtensionHeading(LibreSsl::Bio* bio, const LibreSslAsn1Object
     return WriteText(bio, text);
 }
 
+int PrintWithSharedPrinter(LibreSsl::Bio* bio, const LibreSsl3Certificate* certificate,
+    std::uint64_t nameFlags, std::uint64_t certFlags) {
+    if (!bio || !certificate)
+        return LibreSslX509PrintEx_nid_no_patch(bio, nullptr, nameFlags, certFlags, &WriteExtensionHeading, true);
+    const CertificateFields fields = CopyIn(reinterpret_cast<const CertificateFields*>(certificate), "X509_print");
+    LibreSsl3CertificateInfo info{};
+    LibreSsl3X509Pubkey key{};
+    LibreSslX509 shared{};
+    if (fields.certInfo) {
+        info = CopyIn(fields.certInfo, "X509_print");
+        if (info.key && !(certFlags & NoPubkeyFlag)) {
+            key = CopyIn(info.key, "X509_print");
+            key.pkey = nullptr;
+            info.key = &key;
+        }
+        shared.certificateInfo = &info;
+    }
+    shared.signatureAlgorithm = const_cast<LibreSsl3X509Algor*>(fields.sigAlg);
+    shared.signature = const_cast<LibreSsl3Asn1String*>(fields.signature);
+    return LibreSslX509PrintEx_nid_no_patch(bio, &shared, nameFlags, certFlags, &WriteExtensionHeading, true);
+}
+
 }
 
 extern "C" int APS5_VABI X509_print_nid_postfix(LibreSsl::Bio* bio, const LibreSsl3Certificate* certificate) {
@@ -282,12 +306,12 @@ extern "C" int APS5_VABI X509_print_nid_postfix(LibreSsl::Bio* bio, const LibreS
     if (!PrintName(bio, info.issuer, "        Issuer: ")) return 0;
     if (!PrintValidity(bio, info.validity)) return 0;
     if (!PrintName(bio, info.subject, "        Subject: ")) return 0;
+    if (!PrintWithSharedPrinter(bio, certificate, 0, PubkeyAndExtensionsOnly)) return 0;
     if (!PrintSignatureAlgorithm(bio, fields.sigAlg, fields.signature)) return 0;
     return 1;
 }
 
 extern "C" int APS5_VABI X509_print_ex_nid_disambig1_nid_postfix(LibreSsl::Bio* bio,
     const LibreSsl3Certificate* certificate, std::uint64_t nameFlags, std::uint64_t certFlags) {
-    return LibreSslX509PrintEx_nid_no_patch(
-        bio, reinterpret_cast<const LibreSslX509*>(certificate), nameFlags, certFlags, &WriteExtensionHeading);
+    return PrintWithSharedPrinter(bio, certificate, nameFlags, certFlags);
 }
