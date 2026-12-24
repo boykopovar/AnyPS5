@@ -33,7 +33,7 @@ if(BUILD_TESTING)
     add_test(NAME agc_driver_pipeline_journal_compute_bench COMMAND agc_driver_pipeline_journal_tests --compute-bench)
     set_tests_properties(agc_driver_pipeline_journal_compute_bench PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     if(WIN32)
-        set_tests_properties(agc_driver_pipeline_journal_recipe_codec agc_driver_pipeline_journal_undecodable_module agc_driver_pipeline_journal_compile_only agc_driver_pipeline_journal_compute_input agc_driver_pipeline_journal_compute_input_recover_header agc_driver_pipeline_journal_compute_bench agc_driver_compute_pipeline_background_fallback PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        set_tests_properties(agc_driver_pipeline_journal_undecodable_module agc_driver_pipeline_journal_compile_only agc_driver_pipeline_journal_compute_input agc_driver_pipeline_journal_compute_input_recover_header agc_driver_pipeline_journal_compute_bench agc_driver_compute_pipeline_background_fallback agc_driver_pipeline_journal_recipe_codec PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test(NAME agc_driver_pipeline_journal_bindless_switch COMMAND agc_driver_pipeline_journal_tests --bindless-switch)
     set_tests_properties(agc_driver_pipeline_journal_bindless_switch PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
