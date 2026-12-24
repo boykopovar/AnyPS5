@@ -14,6 +14,7 @@ namespace {
 using AgcDriver::Graphics::Require;
 constexpr std::uint32_t Threads = 64u;
 constexpr std::uint32_t Records = 4u;
+constexpr std::uint32_t SwizzledRecords = 6u;
 constexpr std::uint8_t Fill = 0xa5u;
 constexpr std::uint32_t Guard = 0xdeadbeefu;
 constexpr std::uint32_t RawFormat = 0x31016facu;
@@ -34,6 +35,7 @@ struct Case {
     bool store;
     std::uint32_t stride;
     std::uint32_t immediate;
+    bool swizzle = false;
 };
 
 Case Load(std::uint32_t opcode, std::uint32_t stride) {
@@ -42,6 +44,11 @@ Case Load(std::uint32_t opcode, std::uint32_t stride) {
 
 Case Store(std::uint32_t opcode, std::uint32_t stride, std::uint32_t immediate) {
     return {opcode, opcode == StoreShort ? 2u : 1u, true, stride, immediate};
+}
+
+Case Swizzled(Case test) {
+    test.swizzle = true;
+    return test;
 }
 
 std::array<std::uint32_t, 4> Descriptor(const void* bytes, std::uint32_t records, std::uint32_t stride, std::uint32_t format) {
@@ -89,7 +96,8 @@ void Dispatch(AgcDriver::VulkanDevice& device, const Case& test, std::uint32_t w
     std::copy(program.begin(), program.end(), Code.begin());
     std::array<std::uint32_t, 8> userData{};
     const void* memoryUnderTest = test.store ? static_cast<const void*>(Target.data()) : static_cast<const void*>(Source.data());
-    const auto tested = Descriptor(memoryUnderTest, Records, test.stride, StructuredFormat);
+    auto tested = Descriptor(memoryUnderTest, test.swizzle ? SwizzledRecords : Records, test.stride, StructuredFormat);
+    if (test.swizzle) tested[1] |= 0x80000000u;
     const auto output = Descriptor(Output.data(), Threads * 4u, 0u, RawFormat);
     std::copy(tested.begin(), tested.end(), userData.begin());
     std::copy(output.begin(), output.end(), userData.begin() + 4u);
@@ -108,8 +116,8 @@ void Dispatch(AgcDriver::VulkanDevice& device, const Case& test, std::uint32_t w
 
 void Report(const Case& test, std::uint32_t wave, std::uint32_t position, std::uint32_t actual, std::uint32_t expected) {
     ++Failures;
-    std::fprintf(stderr, "wave=%u store=%d opcode=%u stride=%u immediate=%u at=%u actual=%08x expected=%08x\n",
-                 wave, test.store, test.opcode, test.stride, test.immediate, position, actual, expected);
+    std::fprintf(stderr, "wave=%u store=%d opcode=%u stride=%u immediate=%u swizzle=%d at=%u actual=%08x expected=%08x\n",
+                 wave, test.store, test.opcode, test.stride, test.immediate, test.swizzle, position, actual, expected);
 }
 
 void VerifyLoad(const Case& test, std::uint32_t wave) {
@@ -151,6 +159,7 @@ std::vector<Case> Cases() {
             for (const auto immediate : {0u, 1u}) cases.push_back(Store(opcode, stride, immediate));
         }
     }
+    cases.push_back(Swizzled(Load(Dword, 6u)));
     return cases;
 }
 }
