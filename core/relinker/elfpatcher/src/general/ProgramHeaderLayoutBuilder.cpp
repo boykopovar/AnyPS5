@@ -15,7 +15,9 @@ namespace {
 
 constexpr std::size_t kExtendedProgramHeaderCount = 0xffff;
 
-bool hasWritableLoadCoverage(
+}
+
+bool HasWritableLoadCoverage(
     const std::vector<Domain::ProgramHeader>& headers,
     const Domain::ProgramHeader& relro
 ) {
@@ -30,7 +32,7 @@ bool hasWritableLoadCoverage(
 
     std::vector<std::pair<std::uint64_t, std::uint64_t>> writableRanges;
     for (const auto& header : headers) {
-        if (header.Type != PT_LOAD || (header.Flags & PF_W) == 0) continue;
+        if (header.Type != PT_LOAD || header.MemorySize == 0 || (header.Flags & PF_W) == 0) continue;
         const std::uint64_t size = std::max(header.FileSize, header.MemorySize);
         if (size > std::numeric_limits<std::uint64_t>::max() - header.MappedAddress) continue;
         const std::uint64_t start = header.MappedAddress & ~pageMask;
@@ -47,8 +49,6 @@ bool hasWritableLoadCoverage(
         if (coveredUntil >= relroEnd) return true;
     }
     return false;
-}
-
 }
 
 ProgramHeaderLayoutBuilder::ProgramHeaderLayoutBuilder(
@@ -141,10 +141,14 @@ std::uint64_t ProgramHeaderLayoutBuilder::ComputeExtraBlockVaddr(
 }
 
 std::vector<Domain::ProgramHeader> ProgramHeaderLayoutBuilder::_keptHeaders(const std::vector<Domain::ProgramHeader>& originalHeaders) const {
+    const auto lastStack = std::find_if(originalHeaders.rbegin(), originalHeaders.rend(), [](const Domain::ProgramHeader& ph) { return ph.Type == PT_GNU_STACK; });
+    const auto lastStackPtr = lastStack != originalHeaders.rend() ? &(*lastStack) : nullptr;
     std::vector<Domain::ProgramHeader> kept;
     for (const auto& ph : originalHeaders) {
         if (_segmentFilter->ShouldSkip(ph)) continue;
-        if (ph.Type == PT_GNU_RELRO && !hasWritableLoadCoverage(originalHeaders, ph)) continue;
+        if (ph.Type == PT_LOAD && ph.MemorySize == 0) continue;
+        if (ph.Type == PT_GNU_RELRO && !HasWritableLoadCoverage(originalHeaders, ph)) continue;
+        if (ph.Type == PT_GNU_STACK && &ph != lastStackPtr) continue;
         kept.push_back(ph);
     }
     return kept;
@@ -152,6 +156,8 @@ std::vector<Domain::ProgramHeader> ProgramHeaderLayoutBuilder::_keptHeaders(cons
 
 std::vector<Domain::ProgramHeader> ProgramHeaderLayoutBuilder::_outputHeaders(const std::vector<Domain::ProgramHeader>& originalHeaders) const {
     auto kept = _keptHeaders(originalHeaders);
+    if (std::count_if(kept.begin(), kept.end(), [](const Domain::ProgramHeader& ph) { return ph.Type == PT_GNU_RELRO; }) > 1)
+        throw Domain::RelinkerException("Multiple RELRO ranges are not supported on Linux output: the loader only protects one PT_GNU_RELRO segment");
     if (std::none_of(kept.begin(), kept.end(), [](const Domain::ProgramHeader& ph) { return ph.Type == PT_GNU_STACK; }))
         kept.push_back(Domain::ProgramHeader{PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 0, 16});
     if (kept.size() >= kExtendedProgramHeaderCount - kSyntheticProgramHeaderCount)
@@ -196,13 +202,16 @@ std::uint16_t ProgramHeaderLayoutBuilder::WriteLayout(
     auto kept = _outputHeaders(request.OriginalHeaders);
     const auto frameCount = std::count_if(kept.begin(), kept.end(), [](const Domain::ProgramHeader& ph) { return ph.Type == PT_GNU_EH_FRAME; });
 
-    const bool keepFrames = kept.size() + kSyntheticProgramHeaderCount <= request.PhNum;
+    const std::size_t extraCount = request.PageZeroAlias ? 1u : 0u;
+    const bool keepFrames = kept.size() + kSyntheticProgramHeaderCount + extraCount <= request.PhNum;
     if (!keepFrames && frameCount > 0) {
         throw Domain::RelinkerException("No free program header slot for PT_GNU_EH_FRAME");
     }
     _sortLoadHeaders(kept);
 
-    const std::size_t neededPh = kept.size() + kSyntheticProgramHeaderCount;
+    const std::size_t neededPh = kept.size() + kSyntheticProgramHeaderCount + extraCount;
+    if (neededPh >= kExtendedProgramHeaderCount)
+        throw Domain::RelinkerException("Extended program header counts are not supported");
     if (neededPh > request.PhNum)
         throw Domain::RelinkerException(
             "Not enough program header slots: need " + std::to_string(neededPh) +
@@ -215,6 +224,8 @@ std::uint16_t ProgramHeaderLayoutBuilder::WriteLayout(
     };
     if (request.PhEntSize < 56)
         throw Domain::RelinkerException("Program header entry is too small");
+    if (request.PhOff < kElfHeaderSize)
+        throw Domain::RelinkerException("Program header table overlaps the ELF header");
     const std::uint64_t tableEnd = checkedEnd(request.PhOff, static_cast<std::uint64_t>(neededPh) * request.PhEntSize);
     if (tableEnd > buf.size())
         throw Domain::RelinkerException("Program header table exceeds the output file");
@@ -261,6 +272,8 @@ std::uint16_t ProgramHeaderLayoutBuilder::WriteLayout(
     const std::uint64_t phdrVaddr = tableInExtraBlock ? extraBlockVaddr + (request.PhOff - request.ExtraBlockOffset) : headerBlockVaddr + request.PhOff;
     layout.push_back(_makePhdrHeader(request.PhOff, phdrVaddr, static_cast<std::uint64_t>(neededPh) * request.PhEntSize));
     layout.push_back(_makeInterpHeader(request.InterpOffset, interpVaddr, request.InterpSize));
+    if (request.PageZeroAlias)
+        layout.push_back(*request.PageZeroAlias);
     for (auto ph : kept) {
         if (ph.Type == PT_LOAD)
             ph.Flags = _fixLoadFlags(ph.Flags);

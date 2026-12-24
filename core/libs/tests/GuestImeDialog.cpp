@@ -1,15 +1,21 @@
 #include "prx/libSceImeDialog/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceIme/include/ImeKeyboardView.hpp"
 #include "prx/libSceVideoOut/include/ImeTextInput.hpp"
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 
 namespace {
+
+void ClobberErrno(std::uintptr_t, std::size_t) { errno = 99; }
 
 constexpr int StatusNone = 0;
 constexpr int StatusRunning = 1;
@@ -24,6 +30,7 @@ constexpr int ErrorNotInUse = static_cast<int>(0x80bc0107u);
 constexpr int ErrorInvalidMaxTextLength = static_cast<int>(0x80bc0016u);
 constexpr int ErrorInvalidInputTextBuffer = static_cast<int>(0x80bc0017u);
 constexpr int ErrorInvalidAddress = static_cast<int>(0x80bc0031u);
+constexpr int ErrorInternal = static_cast<int>(0x80bc00ffu);
 
 void Require(bool value) { if (!value) std::abort(); }
 
@@ -101,11 +108,22 @@ void Close() {
 }
 
 int main() {
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrno);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
     char16_t buffer[16] = u"Hi";
     const Param param = DialogParam(buffer, 8);
     Require(!ImeCapturesKeyboard_nid_postfix());
     Require(sceImeDialogGetStatus() == StatusNone);
-    Require(sceImeDialogTerm() == ErrorNotOpened);
+    Require(sceImeDialogTerm() == ErrorNotInUse);
+    Require(sceImeDialogAbort() == ErrorNotInUse);
+    Result earlyResult;
+    std::memset(&earlyResult, 0xcc, sizeof(earlyResult));
+    Require(sceImeDialogGetResult(&earlyResult) == ErrorNotInUse);
+    Result untouched;
+    std::memset(&untouched, 0xcc, sizeof(untouched));
+    Require(std::memcmp(&earlyResult, &untouched, sizeof(earlyResult)) == 0);
+    Require(sceImeDialogInit(nullptr, nullptr) == ErrorInvalidAddress);
+    Require(sceImeDialogInitInternal(nullptr, nullptr) == ErrorInvalidAddress);
 
     Open(param);
     for (int poll = 0; poll < 8; ++poll) Require(sceImeDialogGetStatus() == StatusRunning);
@@ -116,13 +134,20 @@ int main() {
     Type("\xf0\x9f\x98\x80");
     Require(std::u16string(buffer) == u"Hi");
     Press(SDL_SCANCODE_RETURN);
+    errno = 71;
     Require(sceImeDialogGetStatus() == StatusFinished);
+    Require(errno == 71);
     Require(!ImeCapturesKeyboard_nid_postfix());
+    errno = 71;
+    Require(sceImeDialogGetResult(reinterpret_cast<Result*>(1)) == ErrorNotOpened);
+    Require(errno == 71);
+    errno = 71;
     Require(EndStatus() == EndStatusOk);
+    Require(errno == 71);
     Require(std::u16string(buffer) == u"Hi\u00e9\U0001F600");
     Require(sceImeDialogAbort() == ErrorNotOpened);
     Close();
-    Require(sceImeDialogTerm() == ErrorNotOpened);
+    Require(sceImeDialogTerm() == ErrorNotInUse);
 
     buffer[0] = u'\0';
     Open(param);
@@ -180,8 +205,8 @@ int main() {
     Press(SDL_SCANCODE_RETURN);
     Require(std::u16string(buffer) == u"keep");
     Result closed{};
-    Require(sceImeDialogGetResult(&closed) == ErrorNotOpened);
-    Require(sceImeDialogTerm() == ErrorNotOpened);
+    Require(sceImeDialogGetResult(&closed) == ErrorNotInUse);
+    Require(sceImeDialogTerm() == ErrorNotInUse);
     Require(sceImeDialogForceClose() == ErrorNotInUse);
 
     Open(param);
@@ -197,9 +222,16 @@ int main() {
     Require(sceImeDialogForceClose() == 0);
     Require(sceImeDialogGetStatus() == StatusNone);
     Open(param);
+    PositionAndForm form{};
+    Require(sceImeDialogGetPanelPositionAndForm(&form) == 0 && form.width == 1920 && form.height == 1080);
     Close();
 
     Require(sceImeDialogGetPanelPositionAndForm(nullptr) == ErrorNotOpened);
+    errno = 71;
+    Require(sceImeDialogGetPanelPositionAndForm(reinterpret_cast<PositionAndForm*>(0x10)) == ErrorNotOpened);
+    Require(errno == 71);
+    form = PositionAndForm{};
+    Require(sceImeDialogGetPanelPositionAndForm(&form) == ErrorNotOpened);
     std::uint32_t panelWidth = 0;
     std::uint32_t panelHeight = 0;
     Require(sceImeDialogGetPanelSize(nullptr, &panelWidth, &panelHeight) == 0 && panelWidth == 1920 && panelHeight == 1080);
@@ -320,7 +352,9 @@ int main() {
     buffer[0] = u'\0';
     ExtendedParam noController{};
     noController.disable_device = 0x00000001;
+    errno = 71;
     Require(sceImeDialogInit(&param, &noController) == 0);
+    Require(errno == 71);
     Require(ImeCapturesPad_nid_postfix());
     Pad(0);
     Tap(PadCross);
@@ -340,4 +374,56 @@ int main() {
     Tap(PadR2);
     Require(std::u16string(buffer) == u"!");
     Close();
+
+    Require(sceImeDialogTerm() == ErrorNotInUse);
+    Require(sceImeDialogAbort() == ErrorNotInUse);
+    Require(sceImeDialogGetResult(&earlyResult) == ErrorNotInUse);
+    Require(sceImeDialogInit(nullptr, nullptr) == ErrorInvalidAddress);
+    Require(sceImeDialogInitInternal(nullptr, nullptr) == ErrorInvalidAddress);
+    errno = 71;
+    Require(sceImeDialogInit(reinterpret_cast<const Param*>(1), nullptr) == ErrorInvalidAddress);
+    Require(errno == 71);
+    {
+        unsigned char subInfo[0x128] = {};
+        const auto subInfoFaults = [&](const void* value) {
+            try {
+                sceImeDialogInitInternalWithSubInfo(&param, nullptr, value);
+            } catch (const std::runtime_error& error) {
+                const char* message = error.what();
+                constexpr const char* name = "sceImeDialogInitInternalWithSubInfo";
+                return std::strncmp(message, name, std::strlen(name)) == 0 && std::strstr(message, "faults on") != nullptr;
+            }
+            return false;
+        };
+        Require(subInfoFaults(nullptr));
+        Require(sceImeDialogGetStatus() == StatusNone);
+        Require(subInfoFaults(reinterpret_cast<const void*>(0x10)));
+        Require(sceImeDialogGetStatus() == StatusNone);
+        Require(sceImeDialogInitInternalWithSubInfo(nullptr, nullptr, subInfo) == ErrorInvalidAddress);
+        Require(sceImeDialogInitInternalWithSubInfo(nullptr, nullptr, nullptr) == ErrorInvalidAddress);
+        Require(sceImeDialogInitInternalWithSubInfo(&param, nullptr, subInfo) == 0);
+        Require(sceImeDialogGetStatus() == StatusRunning);
+        Require(sceImeDialogInitInternalWithSubInfo(&param, nullptr, subInfo) == ErrorBusy);
+        Require(sceImeDialogInitInternalWithSubInfo(&param, nullptr, nullptr) == ErrorBusy);
+        Require(sceImeDialogTerm() == 0);
+        Require(sceImeDialogGetStatus() == StatusNone);
+    }
+    errno = 71;
+    Require(sceImeDialogForTestFunction() == ErrorInternal);
+    Require(errno == 71);
+    Require(sceImeDialogGetStatus() == StatusNone);
+    Open(param);
+    errno = 71;
+    Require(sceImeDialogForTestFunction() == ErrorInternal);
+    Require(errno == 71);
+    Require(sceImeDialogGetStatus() == StatusRunning);
+    Require(sceImeDialogAbort() == 0);
+    errno = 71;
+    Require(sceImeDialogForTestFunction() == ErrorInternal);
+    Require(errno == 71);
+    Require(sceImeDialogGetStatus() == StatusFinished);
+    Require(EndStatus() == EndStatusAborted);
+    Close();
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
 }

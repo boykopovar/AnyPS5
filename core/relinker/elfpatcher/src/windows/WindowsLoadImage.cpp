@@ -16,12 +16,12 @@ WindowsLoadImage::WindowsLoadImage(const std::vector<std::uint8_t>& source, cons
             continue;
         if (header.FileSize > header.MemorySize || header.Offset > source.size() || header.FileSize > source.size() - header.Offset)
             throw Domain::RelinkerException("Invalid PT_LOAD file range", header.Offset);
-        if (header.MemorySize == 0)
-            throw Domain::RelinkerException("Empty PT_LOAD segment", header.Offset);
         if (header.MappedAddress > std::numeric_limits<std::uint64_t>::max() - header.MemorySize)
             throw Domain::RelinkerException("PT_LOAD address overflow", header.MappedAddress);
         if ((header.Flags & ~7u) != 0)
             throw Domain::RelinkerException("Unsupported PT_LOAD permission flags", header.Offset);
+        if (header.MemorySize == 0)
+            continue;
         segments.push_back(header);
     }
     if (segments.empty())
@@ -95,11 +95,21 @@ WindowsLoadImage::WindowsLoadImage(const std::vector<std::uint8_t>& source, cons
 std::uint32_t WindowsLoadImage::GetRva(const std::uint64_t address, const std::uint64_t size) const {
     if (size == 0)
         throw Domain::RelinkerException("Cannot map an empty ELF address range", address);
-    for (const auto& segment : segments) {
-        if (address >= segment.MappedAddress && address - segment.MappedAddress < segment.MemorySize && size <= segment.MemorySize - (address - segment.MappedAddress))
-            return CheckedRva(LoadRva + address - firstAddress);
+    if (address > std::numeric_limits<std::uint64_t>::max() - size)
+        throw Domain::RelinkerException("ELF address is not contained in PT_LOAD memory", address);
+    for (std::uint64_t covered = address; covered < address + size;) {
+        const auto* segment = static_cast<const Domain::ProgramHeader*>(nullptr);
+        for (const auto& candidate : segments) {
+            if (candidate.MemorySize != 0 && covered >= candidate.MappedAddress && covered - candidate.MappedAddress < candidate.MemorySize) {
+                segment = &candidate;
+                break;
+            }
+        }
+        if (!segment)
+            throw Domain::RelinkerException("ELF address is not contained in PT_LOAD memory", address);
+        covered = segment->MappedAddress + segment->MemorySize;
     }
-    throw Domain::RelinkerException("ELF address is not contained in PT_LOAD memory", address);
+    return CheckedRva(LoadRva + address - firstAddress);
 }
 
 std::uint32_t WindowsLoadImage::GetEndRva() const {

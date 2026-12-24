@@ -1,80 +1,44 @@
 #pragma once
 #include <cstdint>
+#include "prx/libSceIcu/DataInfo.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
+namespace Icu {
+
+struct ResourceData {
+    void* data;
+    const std::int32_t* pRoot;
+    const std::uint16_t* p16BitUnits;
+    const char* poolBundleKeys;
+    std::uint32_t rootRes;
+    std::int32_t localKeyLimit;
+    const std::uint16_t* poolBundleStrings;
+    std::int32_t poolStringIndexLimit;
+    std::int32_t poolStringIndex16Limit;
+    std::int8_t noFallback;
+    std::int8_t isPoolBundle;
+    std::int8_t usesPoolBundle;
+    std::int8_t useNativeStrcmp;
+};
+
+} // namespace Icu
+
 extern "C" {
-int APS5_VABI UCNV_FROM_U_CALLBACK_ESCAPE_nid_postfix();
-int APS5_VABI UCNV_FROM_U_CALLBACK_SUBSTITUTE_nid_postfix();
-int APS5_VABI UCNV_TO_U_CALLBACK_ESCAPE_nid_postfix();
-int APS5_VABI UCNV_TO_U_CALLBACK_SUBSTITUTE_nid_postfix();
-int APS5_VABI locale_getKeywordsStart_nid_postfix();
-int APS5_VABI res_countArrayItems_nid_postfix();
-int APS5_VABI res_getAlias_nid_postfix();
-int APS5_VABI res_getArrayItem_nid_postfix();
-int APS5_VABI res_getBinaryNoTrace_nid_postfix();
-int APS5_VABI res_getIntVectorNoTrace_nid_postfix();
+const char* APS5_VABI locale_getKeywordsStart_nid_postfix(const char* localeID);
+std::int32_t APS5_VABI res_countArrayItems_nid_postfix(const Icu::ResourceData* pResData, std::uint32_t res);
+const char16_t* APS5_VABI res_getAlias_nid_postfix(const Icu::ResourceData* pResData, std::uint32_t res, std::int32_t* pLength);
+std::uint32_t APS5_VABI res_getArrayItem_nid_postfix(const Icu::ResourceData* pResData, std::uint32_t array, std::int32_t indexS);
+const std::uint8_t* APS5_VABI res_getBinaryNoTrace_nid_postfix(const Icu::ResourceData* pResData, std::uint32_t res, std::int32_t* pLength);
+const std::int32_t* APS5_VABI res_getIntVectorNoTrace_nid_postfix(const Icu::ResourceData* pResData, std::uint32_t res, std::int32_t* pLength);
 std::int32_t APS5_VABI res_getPublicType_nid_postfix(std::uint32_t resource);
-int APS5_VABI res_getResource_nid_postfix();
-int APS5_VABI res_getStringNoTrace_nid_postfix();
-int APS5_VABI res_getTableItemByIndex_nid_postfix();
-int APS5_VABI res_getTableItemByKey_nid_postfix();
-int APS5_VABI res_read_nid_postfix();
-int APS5_VABI u_caseInsensitivePrefixMatch_nid_postfix();
-int APS5_VABI u_charAge_nid_postfix();
-int APS5_VABI u_charDigitValue_nid_postfix();
-int APS5_VABI u_charDirection_nid_postfix();
+std::uint32_t APS5_VABI res_getResource_nid_postfix(const Icu::ResourceData* pResData, const char* key);
+const char16_t* APS5_VABI res_getStringNoTrace_nid_postfix(const Icu::ResourceData* pResData, std::uint32_t res, std::int32_t* pLength);
+std::uint32_t APS5_VABI res_getTableItemByIndex_nid_postfix(const Icu::ResourceData* pResData, std::uint32_t table, std::int32_t indexS, const char** key);
+std::uint32_t APS5_VABI res_getTableItemByKey_nid_postfix(const Icu::ResourceData* pResData, std::uint32_t table, std::int32_t* indexS, const char** key);
+void APS5_VABI res_read_nid_postfix(Icu::ResourceData* pResData, const Icu::DataInfo* pInfo, const void* inBytes, std::int32_t length, std::int32_t* errorCode);
+int APS5_VABI u_charDigitValue_nid_postfix(std::int32_t character);
 int APS5_VABI u_charFromName_nid_postfix();
-int APS5_VABI u_charMirror_nid_postfix();
 int APS5_VABI u_charName_nid_postfix();
-int APS5_VABI u_charType_nid_postfix();
-int APS5_VABI u_digit_nid_postfix();
+int APS5_VABI u_digit_nid_postfix(std::int32_t character, std::int8_t radix);
 int APS5_VABI u_enumCharNames_nid_postfix();
-int APS5_VABI u_enumCharTypes_nid_postfix();
-int APS5_VABI u_flushDefaultConverter_nid_postfix();
-int APS5_VABI u_foldCase_nid_postfix();
-int APS5_VABI u_getBidiPairedBracket_nid_postfix();
-int APS5_VABI u_getBinaryPropertySet_nid_postfix();
-int APS5_VABI u_getCombiningClass_nid_postfix();
-int APS5_VABI u_getDefaultConverter_nid_postfix();
-int APS5_VABI u_getFC_NFKC_Closure_nid_postfix();
-int APS5_VABI u_getIntPropertyMap_nid_postfix();
-int APS5_VABI u_getIntPropertyMaxValue_nid_postfix();
-int APS5_VABI u_getIntPropertyMinValue_nid_postfix();
-int APS5_VABI u_getIntPropertyValue_nid_postfix();
-int APS5_VABI u_getNumericValue_nid_postfix();
-int APS5_VABI u_getPropertyEnum_nid_postfix();
-int APS5_VABI u_getPropertyName_nid_postfix();
-int APS5_VABI u_getPropertyValueEnum_nid_postfix();
-int APS5_VABI u_getPropertyValueName_nid_postfix();
-int APS5_VABI u_hasBinaryProperty_nid_postfix();
-int APS5_VABI u_isIDIgnorable_nid_postfix();
-int APS5_VABI u_isIDPart_nid_postfix();
-int APS5_VABI u_isIDStart_nid_postfix();
-int APS5_VABI u_isJavaIDPart_nid_postfix();
-int APS5_VABI u_isJavaIDStart_nid_postfix();
-int APS5_VABI u_isMirrored_nid_postfix();
-int APS5_VABI u_isUAlphabetic_nid_postfix();
-int APS5_VABI u_isULowercase_nid_postfix();
-int APS5_VABI u_isUUppercase_nid_postfix();
-int APS5_VABI u_isalnum_nid_postfix();
-int APS5_VABI u_isalpha_nid_postfix();
-int APS5_VABI u_isbase_nid_postfix();
-int APS5_VABI u_iscntrl_nid_postfix();
-int APS5_VABI u_isdefined_nid_postfix();
-int APS5_VABI u_isdigit_nid_postfix();
-int APS5_VABI u_isgraph_nid_postfix();
-int APS5_VABI u_islower_nid_postfix();
-int APS5_VABI u_isprint_nid_postfix();
-int APS5_VABI u_ispunct_nid_postfix();
-int APS5_VABI u_istitle_nid_postfix();
-int APS5_VABI u_isupper_nid_postfix();
-int APS5_VABI u_isxdigit_nid_postfix();
-int APS5_VABI u_memcasecmp_nid_postfix();
-int APS5_VABI u_releaseDefaultConverter_nid_postfix();
-int APS5_VABI u_strCaseCompare_nid_postfix();
-int APS5_VABI u_strFoldCase_nid_postfix();
-int APS5_VABI u_strToLower_nid_postfix();
-int APS5_VABI u_strToUpper_nid_postfix();
-int APS5_VABI u_strcasecmp_nid_postfix();
-int APS5_VABI u_strncasecmp_nid_postfix();
 }

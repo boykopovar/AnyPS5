@@ -5,6 +5,7 @@
 #include "prx/libc/include/FileStream.hpp"
 #include "SceTypes.hpp"
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,11 +16,22 @@
 #include <string>
 #include <system_error>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
 constexpr int SaveDataErrorParameter = -2137063424;
+constexpr int SaveDataErrorNotInitialized = -2137063423;
 constexpr int SaveDataErrorBusy = -2137063421;
+constexpr int SaveDataErrorNotFound = -2137063416;
 
 int failures = 0;
 
@@ -37,9 +49,49 @@ int Delete(const char* data, std::size_t size) {
     return sceSaveDataDelete(&del);
 }
 
+int DeleteUnterminatedBeforeGuardPage() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t page = info.dwPageSize;
+    auto* pages = static_cast<char*>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    DWORD previous = 0;
+    if (pages == nullptr || VirtualProtect(pages + page, page, PAGE_NOACCESS, &previous) == 0) {
+        Check(false, "the guard page is mapped");
+        return 0;
+    }
+#else
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    const std::size_t page = pageSize > 0 ? static_cast<std::size_t>(pageSize) : 0;
+    void* mapping = page != 0 ? mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : MAP_FAILED;
+    auto* pages = static_cast<char*>(mapping);
+    if (mapping == MAP_FAILED || mprotect(pages + page, page, PROT_NONE) != 0) {
+        Check(false, "the guard page is mapped");
+        return 0;
+    }
+#endif
+    auto* name = reinterpret_cast<SceSaveDataDirName*>(pages + page - sizeof(SceSaveDataDirName));
+    std::memset(name->data, 'a', sizeof(name->data));
+    SaveDataDelete del{};
+    del.dir_name = name;
+    const int result = sceSaveDataDelete(&del);
+#ifdef _WIN32
+    Check(VirtualFree(pages, 0, MEM_RELEASE) != 0, "the guard page is released");
+#else
+    Check(munmap(pages, page * 2) == 0, "the guard page is released");
+#endif
+    return result;
+}
+
 void Write(const std::filesystem::path& path) {
     std::filesystem::create_directories(path.parent_path());
     std::ofstream(path) << "data";
+}
+
+void WriteParamJson(const std::filesystem::path& work) {
+    const auto paramPath = work / "app0" / "sce_sys" / "param.json";
+    std::filesystem::create_directories(paramPath.parent_path());
+    std::ofstream(paramPath) << R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"SaveDataDeleteTest"}}})";
 }
 
 std::vector<char> Read(const std::filesystem::path& path) {
@@ -69,11 +121,13 @@ int main() {
     const auto work = root / "work";
     const auto kept = work / "_sd" / "kept" / "data.bin";
     const auto victim = work / "victim" / "important.txt";
+    WriteParamJson(work);
     Write(kept);
     Write(victim);
     const auto previous = std::filesystem::current_path();
     std::filesystem::current_path(work);
 
+    Check(DeleteUnterminatedBeforeGuardPage() == SaveDataErrorParameter, "an unterminated name before a guard page is rejected");
     for (const char* invalid : {"../victim", "", ".", "..", "../..", "kept/..", "a\\b", "c:d"}) {
         Check(Delete(invalid, std::strlen(invalid) + 1) == SaveDataErrorParameter, std::string("\"") + invalid + "\" is rejected");
         Check(std::filesystem::exists(kept) && std::filesystem::exists(victim), std::string("\"") + invalid + "\" deletes nothing");
@@ -84,10 +138,15 @@ int main() {
     Check(sceSaveDataDelete(nullptr) == SaveDataErrorParameter, "null del returns PARAMETER");
     SaveDataDelete nullDirDel{};
     Check(sceSaveDataDelete(&nullDirDel) == SaveDataErrorParameter, "null dir_name returns PARAMETER");
+    Check(sceSaveDataDeleteTransactionResource(0) == SaveDataErrorNotInitialized, "delete transaction resource fails before initialization");
+    Check(sceSaveDataDeleteTransactionResource(1) == SaveDataErrorNotInitialized, "delete transaction resource 1 fails before initialization");
 
     constexpr char mountedPayload[] = "live mounted save";
     constexpr char updatedPayload[] = "still mounted";
     Check(sceSaveDataInitialize3(nullptr) == 0, "SaveData initializes");
+    Check(sceSaveDataDeleteTransactionResource(0) == 0, "delete transaction resource 0 succeeds after initialization");
+    Check(sceSaveDataDeleteTransactionResource(1) == 0, "delete transaction resource 1 succeeds after initialization");
+    Check(sceSaveDataDeleteTransactionResource(-1) == 0, "delete transaction resource -1 succeeds after initialization");
     SceSaveDataDirName dirName{};
     std::memcpy(dirName.data, "kept", sizeof("kept"));
     SaveDataMount3 mount{};
@@ -122,12 +181,73 @@ int main() {
         Check(readMountedData && std::memcmp(buffer.data(), mountedPayload, sizeof(mountedPayload)) == 0, "mounted data remains accessible through /savedata0");
         Check(WriteMountedFile(updatedPayload, sizeof(updatedPayload)), "the live /savedata0 alias remains writable after delete");
         Check(Read(kept) == std::vector<char>(updatedPayload, updatedPayload + sizeof(updatedPayload)), "writes through /savedata0 remain attached to the save");
+
+        SceSaveDataTitleId foreignMountedTitle{};
+        std::memcpy(foreignMountedTitle.data, "CUSA99999", sizeof("CUSA99999"));
+        SaveDataDelete foreignMountedDel{};
+        foreignMountedDel.dir_name = &dirName;
+        foreignMountedDel.title_id = &foreignMountedTitle;
+        Check(sceSaveDataDelete(&foreignMountedDel) == SaveDataErrorNotFound, "foreign title_id returns NOT_FOUND while mounted");
+        Check(Read(kept) == std::vector<char>(updatedPayload, updatedPayload + sizeof(updatedPayload)), "foreign title_id preserves mounted backing data");
+
         Check(sceSaveDataUmount2(0, &mountResult.mount_point) == 0, "the mounted save unmounts");
     }
+
+    SaveDataMount3 badMount3{};
+    badMount3.dir_name = &dirName;
+    badMount3.mount_mode = 2;
+    Check(sceSaveDataMount3(&badMount3, reinterpret_cast<SaveDataMountResult*>(0x10)) == SaveDataErrorParameter, "unwritable mount3 result returns PARAMETER");
+
+    const auto keptBeforeTitleChecks = Read(kept);
+    Check(!keptBeforeTitleChecks.empty(), "kept save data exists before title_id checks");
+
+    errno = 71;
+    SaveDataDelete badTitleDel{};
+    badTitleDel.dir_name = &dirName;
+    badTitleDel.title_id = reinterpret_cast<const SceSaveDataTitleId*>(0x10);
+    Check(sceSaveDataDelete(&badTitleDel) == SaveDataErrorParameter, "unreadable title_id returns PARAMETER");
+    Check(errno == 71, "unreadable title_id preserves errno");
+    Check(std::filesystem::exists(kept) && Read(kept) == keptBeforeTitleChecks, "unreadable title_id leaves _sd/kept/data.bin intact");
+
+    SceSaveDataTitleId foreignTitle{};
+    std::memcpy(foreignTitle.data, "CUSA99999", sizeof("CUSA99999"));
+    SaveDataDelete foreignDel{};
+    foreignDel.dir_name = &dirName;
+    foreignDel.title_id = &foreignTitle;
+    Check(sceSaveDataDelete(&foreignDel) == SaveDataErrorNotFound, "foreign title_id returns NOT_FOUND after unmount");
+    Check(std::filesystem::exists(kept) && Read(kept) == keptBeforeTitleChecks, "foreign title_id leaves _sd/kept/data.bin intact after unmount");
 
     Check(Delete("kept", 5) == 0, "a valid name is deleted");
     Check(!std::filesystem::exists(kept.parent_path()), "the valid save directory is gone");
     Check(std::filesystem::exists(victim), "the directory beside the save root is untouched");
+
+    const auto dedicated = work / "_sd" / "running_title_save" / "data.bin";
+    Write(dedicated);
+    SceSaveDataDirName dedicatedDir{};
+    std::memcpy(dedicatedDir.data, "running_title_save", sizeof("running_title_save"));
+    SceSaveDataTitleId runningTitle{};
+    std::memcpy(runningTitle.data, "PPSA00000", sizeof("PPSA00000"));
+    SaveDataDelete matchingDel{};
+    matchingDel.dir_name = &dedicatedDir;
+    matchingDel.title_id = &runningTitle;
+    Check(sceSaveDataDelete(&matchingDel) == 0, "matching running title_id succeeds");
+    Check(!std::filesystem::exists(dedicated.parent_path()), "matching running title_id deletes dedicated save directory");
+
+    errno = 71;
+    Check(sceSaveDataDelete(reinterpret_cast<const SaveDataDelete*>(0x10)) == SaveDataErrorParameter, "unreadable del returns PARAMETER");
+    SaveDataDelete badDirDel{};
+    badDirDel.dir_name = reinterpret_cast<const SceSaveDataDirName*>(0x10);
+    Check(sceSaveDataDelete(&badDirDel) == SaveDataErrorParameter, "unreadable dir_name returns PARAMETER");
+    Check(sceSaveDataMount3(reinterpret_cast<const SaveDataMount3*>(0x10), &mountResult) == SaveDataErrorParameter, "unreadable mount3 returns PARAMETER");
+    Check(sceSaveDataMount2(reinterpret_cast<const SaveDataMount2*>(0x10), &mountResult) == SaveDataErrorParameter, "unreadable mount2 returns PARAMETER");
+    Check(sceSaveDataTransferringMount(nullptr, reinterpret_cast<SaveDataMountResult*>(0x10)) == SaveDataErrorParameter, "unwritable transferringMount result returns PARAMETER");
+    Check(sceSaveDataDirNameSearchPs4(reinterpret_cast<const SaveDataDirNameSearchCond*>(0x10), reinterpret_cast<SaveDataDirNameSearchResult*>(0x10)) == SaveDataErrorParameter, "unreadable searchPs4 returns PARAMETER");
+    Check(sceSaveDataCheckBackupData(reinterpret_cast<const SaveDataCheckBackupData*>(0x10)) == SaveDataErrorParameter, "unreadable checkBackupData returns PARAMETER");
+    Check(sceSaveDataRestoreBackupData(reinterpret_cast<const SaveDataRestoreBackupData*>(0x10)) == SaveDataErrorParameter, "unreadable restoreBackupData returns PARAMETER");
+    Check(errno == 71, "guest-copy failures preserve errno");
+
+    Check(sceSaveDataTerminate() == 0, "SaveData terminates");
+    Check(sceSaveDataDeleteTransactionResource(0) == SaveDataErrorNotInitialized, "delete transaction resource fails after termination");
 
     std::filesystem::current_path(previous);
     std::error_code error;

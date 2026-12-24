@@ -68,6 +68,38 @@ static const char StatsExtraction[] = R"({"statsExtractionRuleArray":[
     {"condition":{"eventName":"TIME"},"action":{"input":"$.seconds","output":{"statId":30}}},
     {"condition":{"eventName":"STEPS"},"action":{"input":"$.player.steps","output":{"statId":40}}}]})";
 
+static const char ActionConf[] = R"({"defaultLanguage":"en-US","trophies":[
+    {"id":"0","grade":"P"},
+    {"id":"1","grade":"B","platinumTrophyId":"0","unlockCondition":{"udsStatId":"10","comparator":"ge","targetValue":"5","progressive":true}},
+    {"id":"2","grade":"B","platinumTrophyId":"0","unlockCondition":{"udsStatId":"20","comparator":"ge","targetValue":"7","progressive":true}},
+    {"id":"3","grade":"B"}
+]})";
+
+static const char ActionDefinition[] = R"({"statDefinitionArray":[
+    {"statId":10,"dataType":"uint32","aggregation":"latest"},
+    {"statId":20,"dataType":"uint64","aggregation":"max"},
+    {"statId":30,"dataType":"uint32","aggregation":"count"}]})";
+
+static const char ActionExtraction[] = R"({"statsExtractionRuleArray":[
+    {"condition":{"eventName":"ACTION"},"action":{"input":"$.steps","conversion":null,"output":{"statId":10}}},
+    {"condition":{"eventName":"OUTPUT"},"action":{"input":"$.steps","output":{"statId":20,"extension":null}}},
+    {"condition":{"eventName":"LATEST"},"action":{"input":"$.steps","output":{"statId":10}}},
+    {"condition":{"eventName":"MAX","property":{"path":"$.mode","comparator":"==","value":1}},"action":{"input":"$.steps","output":{"statId":20}}},
+    {"condition":{"eventName":"_UnlockTrophy","property":{"path":"$._trophy_id","comparator":"==","value":3}},"action":{"output":{"statId":30}}}
+]})";
+
+static const char ColorEnums[] = R"({"enumArray":[{"enumId":1,"enumValueArray":[{"id":1,"name":"red"},{"id":2,"name":"blue"}]}]})";
+
+static const char ColorDefinition[] = R"({"statDefinitionArray":[
+    {"statId":10,"dataType":"enumSet","aggregation":"latest","enumDefinition":{"enumId":1},"initialValueArray":[]},
+    {"statId":20,"dataType":"enumSet","aggregation":"collection","enumDefinition":{"enumId":1},"initialValueArray":[]},
+    {"statId":30,"dataType":"enumStatusSet","aggregation":"eachLatest","enumDefinition":{"enumId":1},"initialValueArray":[]}]})";
+
+static const char ColorExtraction[] = R"({"statsExtractionRuleArray":[
+    {"condition":{"eventName":"COLORS"},"action":{"input":"$.colors","output":{"statId":10}}},
+    {"condition":{"eventName":"COLORS"},"action":{"input":"$.colors","output":{"statId":20}}},
+    {"condition":{"eventName":"COLORS"},"action":{"input":"$.colors","output":{"statId":30}}}]})";
+
 static void Require(bool value, const char* message) {
     if (value) return;
     std::fprintf(stderr, "%s\n", message);
@@ -269,6 +301,22 @@ static void UnlockThroughStats(int context, Unlocks& unlocks) {
             Require(sceNpUniversalDataSystemEventPropertyObjectSetUInt32(player, "steps", steps) == 0, "steps was not set");
         });
     };
+    Post(uds, "STEPS", [](NpUniversalDataSystemEventPropertyObject* properties) {
+        Require(sceNpUniversalDataSystemEventPropertyObjectSetUInt32(properties, "player.steps", 5) == 0, "a literal dotted key was not set");
+    });
+    Require(!Trophy(context, 5).unlocked && Trophy(context, 5).progress.value == 2,
+            "a literal dotted key updated a nested statistic or unlocked its trophy");
+    for (const bool literalFirst : {false, true}) {
+        Post(uds, "STEPS", [literalFirst](NpUniversalDataSystemEventPropertyObject* properties) {
+            if (literalFirst) Require(sceNpUniversalDataSystemEventPropertyObjectSetUInt32(properties, "player.steps", 5) == 0, "a literal dotted key was not set first");
+            NpUniversalDataSystemEventPropertyObject* player = nullptr;
+            Require(sceNpUniversalDataSystemEventPropertyObjectSetObject(properties, "player", nullptr, &player) == 0, "player was not set");
+            Require(sceNpUniversalDataSystemEventPropertyObjectSetUInt32(player, "steps", 3) == 0, "nested steps were not set");
+            if (!literalFirst) Require(sceNpUniversalDataSystemEventPropertyObjectSetUInt32(properties, "player.steps", 5) == 0, "a literal dotted key was not set last");
+        });
+        Require(!Trophy(context, 5).unlocked && Trophy(context, 5).progress.value == 3,
+                "a literal dotted key overrode the nested statistic");
+    }
     stepped(4);
     const auto partway = Trophy(context, 5);
     Require(!partway.unlocked && partway.progress.type == 1 && partway.progress.value == 4 && !Trophy(context, 0).unlocked, "the progressive trophy does not report its progress");
@@ -323,7 +371,7 @@ static void IgnoreOtherAggregations(Unlocks& unlocks) {
         Require(sceNpUniversalDataSystemEventPropertyObjectSetUInt32(properties, "counter", 10) == 0, "counter was not set");
     });
     const auto log = capture.Finish();
-    Require(log.find("[trophy] /app0/sce_sys/uds/uds05.ucp: stat 10 has aggregation \"sum\"; only \"latest\" and \"max\" are supported") != std::string::npos,
+    Require(log.find("[trophy] /app0/sce_sys/uds/uds05.ucp: stat 10 has aggregation \"sum\"; only \"latest\", \"max\" and \"count\" are supported") != std::string::npos,
             "a stat with a sum aggregation was not reported");
     Require(!Trophy(context, 1).unlocked && !Exists("_trophy/268435456_5.stats.txt") && unlocks.trophies.size() == 6, "a stat with a sum aggregation was stored or unlocked a trophy");
 }
@@ -353,7 +401,92 @@ static void RecordTrophyProgress(Unlocks& unlocks) {
             "the listener did not see the progress unlocks and the platinum once, in order");
 }
 
+static void RejectUnsupportedActions(Unlocks& unlocks) {
+    const auto before = unlocks.trophies.size();
+    StderrCapture capture;
+    const auto context = TrophyContext(7);
+    const auto uds = OpenUds(7);
+    const auto steps = [&uds](const char* name, std::uint32_t value, std::uint32_t mode = 1) {
+        Post(uds, name, [value, mode](NpUniversalDataSystemEventPropertyObject* properties) {
+            Require(sceNpUniversalDataSystemEventPropertyObjectSetUInt32(properties, "steps", value) == 0, "steps were not set");
+            Require(sceNpUniversalDataSystemEventPropertyObjectSetUInt32(properties, "mode", mode) == 0, "mode was not set");
+        });
+    };
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        steps("ACTION", 100);
+        steps("OUTPUT", 100);
+    }
+    const auto log = capture.Finish();
+    Require(!Trophy(context, 1).unlocked && !Trophy(context, 2).unlocked && !Trophy(context, 0).unlocked &&
+                Trophy(context, 1).progress.value == 0 && Trophy(context, 2).progress.value == 0 &&
+                !Exists("_trophy/268435456_7.stats.txt") && unlocks.trophies.size() == before,
+            "an unsupported extraction action stored raw input or unlocked a trophy");
+    Require(log.find("statsExtractionRuleArray[0] for ACTION") != std::string::npos && log.find("conversion") != std::string::npos &&
+                log.find("statsExtractionRuleArray[1] for OUTPUT") != std::string::npos && log.find("extension") != std::string::npos,
+            "an unsupported extraction member was not identified");
+    steps("LATEST", 3);
+    steps("MAX", 4);
+    Require(Read("_trophy/268435456_7.stats.txt") == "10 3\n20 4\n", "supported rules in a partially rejected package did not persist");
+    steps("ACTION", 100);
+    steps("OUTPUT", 100);
+    steps("MAX", 100, 0);
+    steps("MAX", 2);
+    Require(Trophy(context, 1).progress.value == 3 && Trophy(context, 2).progress.value == 4 &&
+                Read("_trophy/268435456_7.stats.txt") == "10 3\n20 4\n" && unlocks.trophies.size() == before,
+            "an unsupported or filtered action replaced saved progress, or max progress decreased");
+    const auto direct = [&uds] {
+        Post(uds, "_UnlockTrophy", [](NpUniversalDataSystemEventPropertyObject* properties) {
+            Require(sceNpUniversalDataSystemEventPropertyObjectSetInt32(properties, "_trophy_id", 3) == 0, "direct trophy id was not set");
+        });
+    };
+    direct();
+    Require(Trophy(context, 3).unlocked && unlocks.trophies.size() == before + 1, "unsupported extraction rules disabled direct unlocks");
+    Require(Read("_trophy/268435456_7.stats.txt") == "10 3\n20 4\n30 1\n", "a posted trophy unlock did not advance the count");
+    steps("LATEST", 5);
+    steps("MAX", 7);
+    const std::vector<std::pair<std::uint32_t, std::int32_t>> expected{{7, 3}, {7, 1}, {7, 2}, {7, 0}};
+    Require(Trophy(context, 1).unlocked && Trophy(context, 2).unlocked && Trophy(context, 0).unlocked &&
+                unlocks.trophies.size() == before + expected.size() &&
+                std::vector<std::pair<std::uint32_t, std::int32_t>>(unlocks.trophies.begin() + before, unlocks.trophies.end()) == expected,
+            "supported actions did not unlock their trophies and platinum exactly once");
+    const std::vector<std::uint64_t> ticks{Trophy(context, 0).timestamp_tick, Trophy(context, 1).timestamp_tick,
+                                         Trophy(context, 2).timestamp_tick, Trophy(context, 3).timestamp_tick};
+    const auto record = Read("_trophy/268435456_7.txt");
+    const auto statRecord = Read("_trophy/268435456_7.stats.txt");
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        direct();
+        steps("LATEST", 5);
+        steps("MAX", 7);
+    }
+    Require(unlocks.trophies.size() == before + expected.size() &&
+                ticks == std::vector<std::uint64_t>{Trophy(context, 0).timestamp_tick, Trophy(context, 1).timestamp_tick,
+                                                   Trophy(context, 2).timestamp_tick, Trophy(context, 3).timestamp_tick} &&
+                Read("_trophy/268435456_7.txt") == record && Read("_trophy/268435456_7.stats.txt") == statRecord,
+            "repeated successful events changed unlock notifications, timestamps or saved records");
+}
+
+static void ClearLatestEnumSet() {
+    const auto uds = OpenUds(8);
+    const char* path = "_trophy/268435456_8.stats.txt";
+    Post(uds, "COLORS", [](NpUniversalDataSystemEventPropertyObject* properties) {
+        NpUniversalDataSystemEventPropertyArray* colors = nullptr;
+        Require(sceNpUniversalDataSystemEventPropertyObjectSetArray(properties, "colors", nullptr, &colors) == 0, "colors array was not created");
+        for (const char* color : {"red", "blue"}) {
+            Require(sceNpUniversalDataSystemEventPropertyArraySetString(colors, color) == 0, "a color was not added");
+        }
+    });
+    Require(Read(path) == "10 6\n20 6\n30 6\n", "the colors array did not populate all three enum sets");
+    Post(uds, "COLORS", [](NpUniversalDataSystemEventPropertyObject*) {});
+    Require(Read(path) == "10 6\n20 6\n30 6\n", "a missing colors property changed an enum set");
+    Post(uds, "COLORS", [](NpUniversalDataSystemEventPropertyObject* properties) {
+        Require(sceNpUniversalDataSystemEventPropertyObjectSetArray(properties, "colors", nullptr, nullptr) == 0, "an empty colors array was not set");
+    });
+    Require(Read(path) == "10 0\n20 6\n30 6\n", "an empty colors array did not clear only the latest enum set");
+}
+
 int main() {
+    const NpUniversalDataSystemInitParam udsInit{sizeof(NpUniversalDataSystemInitParam), 0x10000};
+    Require(sceNpUniversalDataSystemInitialize(&udsInit) == 0, "UDS was not initialized");
     const auto previous = std::filesystem::current_path();
     const auto root = std::filesystem::temp_directory_path() / ("anyps5-trophy-stats-" + std::to_string(std::random_device{}()));
     std::filesystem::create_directories(root);
@@ -371,6 +504,9 @@ int main() {
     Write("app0/sce_sys/uds/uds05.ucp", Ucp({{"stats_definition.json", SumDefinition}, {"stats_extraction.json", StatsExtraction}}));
     Write("app0/sce_sys/trophy2/trophy06.ucp", Ucp({{"tropconf.json", ProgressConf}, {"tropmeta_en-US.json", TropMeta}}));
     Write("app0/sce_sys/uds/uds06.ucp", Ucp({{"stats_definition.json", ProgressDefinition}, {"stats_extraction.json", ProgressExtraction}}));
+    Write("app0/sce_sys/trophy2/trophy07.ucp", Ucp({{"tropconf.json", ActionConf}, {"tropmeta_en-US.json", TropMeta}}));
+    Write("app0/sce_sys/uds/uds07.ucp", Ucp({{"stats_definition.json", ActionDefinition}, {"stats_extraction.json", ActionExtraction}}));
+    Write("app0/sce_sys/uds/uds08.ucp", Ucp({{"enum_definition.json", ColorEnums}, {"stats_definition.json", ColorDefinition}, {"stats_extraction.json", ColorExtraction}}));
     Write("_trophy/268435456_0.stats.txt", "40 2\n");
 
     Unlocks unlocks;
@@ -381,6 +517,8 @@ int main() {
     IgnoreMissingAndMalformedFiles(unlocks);
     IgnoreOtherAggregations(unlocks);
     RecordTrophyProgress(unlocks);
+    RejectUnsupportedActions(unlocks);
+    ClearLatestEnumSet();
     NpTrophy2RemoveUnlockListener_nid_no_patch(listener);
 
     std::filesystem::current_path(previous);

@@ -1,17 +1,21 @@
 #include "prx/libSceLibcInternal/include/Api.hpp"
+#include "prx/libSceLibcInternal/include/InventoryExports.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 
 namespace {
 
 unsigned releases = 0;
 void* lastReleased = nullptr;
+std::array<void*, 4> released{};
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -21,6 +25,7 @@ void Require(bool condition, const char* message) {
 
 void* APS5_VABI TestAllocate(std::size_t size) { return std::malloc(size); }
 void APS5_VABI TestFree(void* pointer) {
+    if (releases < released.size()) released[releases] = pointer;
     ++releases;
     lastReleased = pointer;
     std::free(pointer);
@@ -75,6 +80,56 @@ void CheckFutureError() {
     Require(std::memcmp(&expected, &actual, sizeof(expected)) == 0, "D2 leaves the object as D1 does");
 }
 
+void CheckMessageDeletingDestructor(Destructor destructor, const char* text) {
+    auto* object = static_cast<LibcException::ExceptionObject*>(_Znwm_nid_postfix(sizeof(LibcException::ExceptionObject)));
+    _ZNSt13runtime_errorC1EPKc_nid_postfix(object, text);
+    releases = 0;
+    destructor(object);
+    Require(releases == 1 && released[0] == object, "the deleting destructor frees the object through operator delete");
+}
+
+void CheckFutureErrorDeletingDestructor() {
+    auto* object = new (_Znwm_nid_postfix(sizeof(LibcException::FutureErrorObject))) LibcException::FutureErrorObject{};
+    object->message.capacity = 24;
+    object->message.size = 24;
+    object->message.pointer = static_cast<char*>(_Znwm_nid_postfix(25));
+    std::memcpy(object->message.pointer, "future already retrieved", 25);
+    char* storage = object->message.pointer;
+    releases = 0;
+    sceLibcInternalFutureErrorDeletingDestructor_nid_no_patch(object);
+    Require(releases == 2 && released[0] == storage && released[1] == object, "the message and then the object are freed");
+}
+
+}
+
+GuestLocale::String* APS5_VABI TestCategoryMessage(GuestLocale::String* result, const LibcException::CategoryObject*, int) {
+    result->reserved = 0;
+    result->size = 16;
+    result->capacity = 31;
+    result->pointer = static_cast<char*>(GuestLocale::AllocateStringStorage(17));
+    std::memcpy(result->pointer, "Invalid argument", 17);
+    return result;
+}
+const void* const TestCategoryVtable[] = {nullptr, nullptr, nullptr, reinterpret_cast<const void*>(TestCategoryMessage)};
+const LibcException::CategoryObject TestCategory {TestCategoryVtable};
+
+void CheckSystemErrorConstructor() {
+    LibcException::SystemErrorObject object{};
+    const LibcException::ErrorCode code {0, 22, &TestCategory};
+    libSceLibcInternalInventory_019_nid_no_patch(&object, code, "invalid argument");
+    Require(object.base.vtable != nullptr && object.code.value == 22 && object.code.category == &TestCategory, "the system_error constructor keeps its code");
+    Require(std::strcmp(_ZNKSt12system_error4whatEv_nid_postfix(&object.base), "invalid argument: Invalid argument") == 0, "the system_error constructor keeps its message");
+    _ZNSt12system_errorD1Ev_nid_postfix(&object.base);
+    Require(object.base.message == nullptr, "the system_error constructor's message is released");
+
+    bool threw = false;
+    try {
+        LibcException::SystemErrorObject invalid{};
+        libSceLibcInternalInventory_019_nid_no_patch(&invalid, {0, 22, nullptr}, "invalid argument");
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw, "the system_error constructor rejects a null category");
 }
 
 int main() {
@@ -85,10 +140,14 @@ int main() {
         reinterpret_cast<void*>(&TestPosixAlign), nullptr, nullptr, nullptr};
     ApplicationHeapRegister_nid_no_patch(api.data());
 
+    CheckSystemErrorConstructor();
     CheckMessageDestructor(&sceLibcInternalOverflowErrorBaseDestructor_nid_no_patch, "value too large");
     CheckMessageDestructor(&sceLibcInternalUnderflowErrorBaseDestructor_nid_no_patch, "value too small");
     CheckFutureError();
+    CheckMessageDeletingDestructor(&sceLibcInternalOverflowErrorDeletingDestructor_nid_no_patch, "value too large");
+    CheckMessageDeletingDestructor(&sceLibcInternalUnderflowErrorDeletingDestructor_nid_no_patch, "value too small");
+    CheckFutureErrorDeletingDestructor();
 
-    std::puts("libc internal exception base-object destructor checks passed");
+    std::puts("libc internal exception destructor checks passed");
     return 0;
 }

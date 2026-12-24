@@ -1,4 +1,3 @@
-#include "Translation/CompareInstructions.hpp"
 #include "Translation/TranslationContext.hpp"
 #include <array>
 #include <cstdint>
@@ -75,10 +74,6 @@ OrderedRelation orderedRelationOf(IrOpcode opcode) {
 
 }
 
-void TranslateCompareInstruction(IrBuilder& builder, const RdnaInstruction& instruction) {
-    throw std::runtime_error("TranslateCompareInstruction not implemented");
-}
-
 void TranslationContext::emitCompareResult(const RdnaInstruction& inst, IrU1 value, bool scalar, bool cmpx) {
     if (scalar) {
         ir.SetScc(value.Value());
@@ -101,8 +96,12 @@ void TranslationContext::emitCompareConstant(const RdnaInstruction& inst, bool v
 }
 
 void TranslationContext::emitIntegerCompare(const RdnaInstruction& inst, IrOpcode opcode, IrType type, bool scalar, bool cmpx) {
-    IrValue* lhs = readOperand(sourceAt(inst, 0u), type);
-    IrValue* rhs = readOperand(sourceAt(inst, 1u), type);
+    const auto read = [&](std::uint32_t index) -> IrValue* {
+        if (type == IrType::U64) return &readSignModifiedU64(sourceAt(inst, index)).Value();
+        return readOperand(sourceAt(inst, index), type);
+    };
+    IrValue* lhs = read(0u);
+    IrValue* rhs = read(1u);
     emitCompareResult(inst, IrU1(ir.Emit(opcode, IrType::U1, {lhs, rhs})), scalar, cmpx);
 }
 
@@ -189,8 +188,8 @@ IrU1 TranslationContext::floatCompareWithConstant(IrOpcode opcode, IrU32 variabl
 }
 
 void TranslationContext::emitInteger64Order(const RdnaInstruction& inst, bool signedValue, bool swap, bool negate, bool cmpx) {
-    IrValue* lhs = readOperand(sourceAt(inst, swap ? 1u : 0u), IrType::U64);
-    IrValue* rhs = readOperand(sourceAt(inst, swap ? 0u : 1u), IrType::U64);
+    IrValue* lhs = &readSignModifiedU64(sourceAt(inst, swap ? 1u : 0u)).Value();
+    IrValue* rhs = &readSignModifiedU64(sourceAt(inst, swap ? 0u : 1u)).Value();
     IrValue& less = ir.Emit(signedValue ? IrOpcode::SLessThan64 : IrOpcode::ULessThan64, IrType::U1, {lhs, rhs});
     emitCompareResult(inst, IrU1(negate ? ir.LogicalNot(less) : less), false, cmpx);
 }
@@ -285,10 +284,6 @@ void TranslationContext::emitFloat64ClassCompare(const RdnaInstruction& inst, bo
     IrValue& index = ir.Select(ir.IEqual(exponent, ir.Constant(0x7ff00000u)), exponentMax, finite);
     IrValue& selected = ir.BitwiseAnd(ir.ShiftRightLogical(mask.Value(), index), ir.Constant(1u));
     emitCompareResult(inst, IrU1(ir.INotEqual(selected, zero)), false, cmpx);
-}
-
-void TranslateCompareInstruction(TranslationContext& context, const RdnaInstruction& instruction) {
-    throw std::runtime_error("TranslateCompareInstruction not implemented");
 }
 
 }

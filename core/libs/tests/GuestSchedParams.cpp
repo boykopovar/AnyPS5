@@ -4,12 +4,14 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 #include <stdexcept>
 
 static constexpr int GUEST_EPERM = 1;
 static constexpr int GUEST_ESRCH = 3;
 static constexpr int GUEST_EFAULT = 14;
+static constexpr int GUEST_EINVAL = 22;
 static constexpr int SCHED_FIFO_POLICY = 1;
 static constexpr int SCHED_RR_POLICY = 3;
 
@@ -78,6 +80,22 @@ static void CheckTargets() {
     REQUIRE(FailsWith(sched_setparam_nid_postfix(self + 1, nullptr), GUEST_EFAULT));
     *__error_nid_postfix() = 0;
     REQUIRE(FailsWith(sched_setparam_nid_postfix(self + 1, reinterpret_cast<const KernelSchedParam*>(0x10)), GUEST_EFAULT));
+    int validPolicy = 0;
+    KernelSchedParam validParam{};
+    REQUIRE(pthread_getschedparam_nid_postfix(scePthreadSelf(), nullptr, &validParam) == GUEST_EINVAL);
+    REQUIRE(pthread_getschedparam_nid_postfix(scePthreadSelf(), &validPolicy, nullptr) == GUEST_EINVAL);
+    const auto faults = [](const auto& call) {
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            return std::strstr(error.what(), "faults on") != nullptr;
+        }
+        return false;
+    };
+    REQUIRE(faults([&] { pthread_getschedparam_nid_postfix(scePthreadSelf(), reinterpret_cast<int*>(0x10), &validParam); }));
+    REQUIRE(faults([&] { pthread_getschedparam_nid_postfix(scePthreadSelf(), &validPolicy, reinterpret_cast<KernelSchedParam*>(0x10)); }));
+    REQUIRE(faults([&] { pthread_setschedparam_nid_postfix(scePthreadSelf(), 1, nullptr); }));
+    REQUIRE(faults([&] { pthread_setschedparam_nid_postfix(scePthreadSelf(), 1, reinterpret_cast<const KernelSchedParam*>(0x10)); }));
 }
 
 static constexpr int WorkerPriority = 700;
@@ -139,7 +157,6 @@ static void CheckOutOfRange() {
     REQUIRE(sched_setparam_nid_postfix(0, &original) == 0);
 }
 
-#ifndef __APPLE__
 static void* APS5_VABI UnregisteredMainWorker(void*) {
     const int pid = getpid_nid_postfix();
     *__error_nid_postfix() = 0;
@@ -208,18 +225,37 @@ static void CheckOwnPid() {
     }
     REQUIRE(pthread_setschedparam_nid_postfix(scePthreadSelf(), policy, &original) == 0);
 }
+
+#ifdef __APPLE__
+extern "C" void MarkInitialPthread_nid_no_patch();
+
+static void CheckMarkedGuestMainThread() {
+    const int self = getpid_nid_postfix();
+    const KernelSchedParam loaderParam{600};
+    REQUIRE(sched_setparam_nid_postfix(0, &loaderParam) == 0);
+    std::thread guest([=] {
+        MarkInitialPthread_nid_no_patch();
+        const KernelSchedParam guestParam{400};
+        REQUIRE(sched_setparam_nid_postfix(0, &guestParam) == 0);
+        std::thread other([=] {
+            KernelSchedParam value{-1};
+            REQUIRE(sched_getparam_nid_postfix(self, &value) == 0 && value.sched_priority == 400);
+        });
+        other.join();
+    });
+    guest.join();
+}
 #endif
 
 int main() {
-#ifndef __APPLE__
     CheckBeforeMainPthreadCall();
-#endif
     CheckCallingThread();
     CheckTargets();
     CheckOtherThread();
     CheckOutOfRange();
-#ifndef __APPLE__
     CheckOwnPid();
+#ifdef __APPLE__
+    CheckMarkedGuestMainThread();
 #endif
     return 0;
 }

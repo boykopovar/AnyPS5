@@ -6,12 +6,15 @@
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <span>
 #include <string>
 #include <cstdint>
 #include <cstddef>
+#include <utility>
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderUtils.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
@@ -28,6 +31,8 @@ constexpr std::uint32_t SPI_SHADER_PGM_RSRC1_HS = 0x10Au;
 constexpr std::uint32_t SPI_SHADER_PGM_RSRC2_HS = 0x10Bu;
 constexpr std::uint32_t SCodeEnd = 0xbf9f0000u;
 constexpr std::uint32_t SNop = 0xbf800000u;
+constexpr std::uint32_t SGetpcMask = 0xff80ff00u;
+constexpr std::uint32_t SGetpc = 0xbe801f00u;
 constexpr std::uint32_t SSetpcS6 = 0xbe802006u;
 constexpr std::uint32_t SSwappcNullS6 = 0xbefd2106u;
 constexpr std::size_t FusedCodeAlignment = 256;
@@ -42,6 +47,10 @@ bool ValidHalves(const Shader* front, const Shader* back) {
     const auto backType = static_cast<ShaderBinaryType>(back->type);
     return (frontType == ShaderBinaryType::GsFront && backType == ShaderBinaryType::GsBack) ||
            (frontType == ShaderBinaryType::HsFront && backType == ShaderBinaryType::HsBack);
+}
+
+bool CopyHalfHeaders(const Shader* front, const Shader* back, Shader& frontHeader, Shader& backHeader) {
+    return GuestCopyIn_nid_no_patch(&frontHeader, front, sizeof(Shader)) && GuestCopyIn_nid_no_patch(&backHeader, back, sizeof(Shader));
 }
 
 bool GeometryHalves(const Shader* front) {
@@ -62,6 +71,10 @@ void MergeMax(ShaderRegister& dst, const ShaderRegister& src, std::uint32_t shif
 
 struct GeometryLayout {
     std::uint32_t frontBytes;
+    std::size_t constantsOffset;
+    std::size_t constantsBytes;
+    std::size_t constantsSource;
+    std::vector<std::pair<std::size_t, std::uint32_t>> literals;
     std::size_t backOffset;
     std::size_t codeBytes;
     std::vector<ShaderRegister> sh;
@@ -89,11 +102,16 @@ std::size_t AlignUp(std::size_t value, std::size_t alignment) {
 void ValidateGeometryHalf(const char* function, const Shader* shader) {
     if (shader->file_header != SHADER_FILE_HEADER_MAGIC || shader->version != SHADER_VERSION) Fail(function, "invalid shader header or version");
     if (shader->code == nullptr || shader->shader_size == 0 || (shader->shader_size & 3u) != 0) Fail(function, "invalid shader half code");
-    if (shader->embedded_constant_buffer_size_dqw != 0) Fail(function, "fusing halves with an embedded constant buffer is not implemented");
     if ((shader->num_sh_registers != 0 && shader->sh_registers == nullptr) || (shader->num_cx_registers != 0 && shader->cx_registers == nullptr)) Fail(function, "shader half registers missing");
 }
 
-std::uint32_t FrontProgramBytes(const char* function, const Shader* front) {
+struct FrontProgram {
+    std::uint32_t programBytes;
+    std::uint32_t codeBytes;
+    std::size_t trailer;
+};
+
+FrontProgram FrontProgramBytes(const char* function, const Shader* front) {
     const auto* bytes = static_cast<const std::uint8_t*>(const_cast<const void*>(front->code));
     const std::size_t size = front->shader_size;
     if (size < TrailerCodeBytesOffset + sizeof(std::uint32_t)) Fail(function, "front half has no program trailer");
@@ -116,7 +134,36 @@ std::uint32_t FrontProgramBytes(const char* function, const Shader* front) {
     };
     while (end > 0 && word(end - 1) == SCodeEnd) --end;
     if (end == 0 || (word(end - 1) != SSetpcS6 && word(end - 1) != SSwappcNullS6)) Fail(function, "front half does not end with s_setpc_b64 s[6:7] or s_swappc_b64 null, s[6:7]");
-    return static_cast<std::uint32_t>((end - 1) * 4);
+    return {static_cast<std::uint32_t>((end - 1) * 4), codeBytes, trailer};
+}
+
+std::vector<std::pair<std::size_t, std::uint32_t>> ConstantLiterals(const char* function, const Shader* front, std::uint32_t programBytes, std::size_t constants, std::size_t constantsBytes, std::size_t moved) {
+    const auto* bytes = static_cast<const std::uint8_t*>(const_cast<const void*>(front->code));
+    const auto word = [&](std::size_t index) {
+        std::uint32_t value = 0;
+        std::memcpy(&value, bytes + index * 4, sizeof(value));
+        return value;
+    };
+    std::vector<std::pair<std::size_t, std::uint32_t>> literals;
+    const std::size_t words = programBytes / 4;
+    const std::span<const std::uint32_t> code(reinterpret_cast<const std::uint32_t*>(bytes), words);
+    const auto length = [&](std::size_t index) -> std::size_t {
+        const auto count = AgcDriverInstructionWords_nid_postfix(code, static_cast<std::uint32_t>(index));
+        if (count == 0) Fail(function, "front half with an embedded constant buffer holds an instruction that cannot be decoded at word " + std::to_string(index));
+        return count;
+    };
+    for (std::size_t i = 0; i < words; i += length(i)) {
+        if ((word(i) & SGetpcMask) != SGetpc) continue;
+        const auto reg = (word(i) >> 16u) & 0x7fu;
+        if (i + 3 >= words || word(i + 1) != (0x80000000u | (reg << 16u) | (reg << 8u) | 0xffu) || word(i + 3) != (0x82000000u | ((reg + 1u) << 16u) | ((reg + 1u) << 8u) | 0x80u)) {
+            Fail(function, "front half reads its embedded constant buffer through an s_getpc_b64 not followed by s_add_u32 with a literal and s_addc_u32 0");
+        }
+        const auto target = (i + 1) * 4 + std::size_t{word(i + 2)};
+        if (target < programBytes) continue;
+        if (target < constants || target >= constants + constantsBytes) Fail(function, "front half's s_getpc_b64 offset points outside its program and embedded constant buffer");
+        literals.emplace_back((i + 2) * 4, static_cast<std::uint32_t>(word(i + 2) + (moved - constants)));
+    }
+    return literals;
 }
 
 std::array<std::uint32_t, 2> mergeGeometryResources(std::uint32_t frontRsrc1, std::uint32_t frontRsrc2, std::uint32_t backRsrc1, std::uint32_t backRsrc2) {
@@ -145,9 +192,18 @@ GeometryLayout ComputeGeometryLayout(const char* function, const Shader* front, 
     ValidateGeometryHalf(function, back);
     ValidateGeometryHalf(function, front);
     GeometryLayout layout{};
-    layout.frontBytes = FrontProgramBytes(function, front);
+    const auto program = FrontProgramBytes(function, front);
+    layout.frontBytes = program.programBytes;
     layout.backOffset = AlignUp(layout.frontBytes, FusedCodeAlignment);
     layout.codeBytes = layout.backOffset + back->shader_size;
+    layout.constantsBytes = std::size_t{front->embedded_constant_buffer_size_dqw} * 16u;
+    if (layout.constantsBytes != 0) {
+        layout.constantsSource = program.codeBytes;
+        if (layout.constantsSource + layout.constantsBytes > program.trailer) Fail(function, "front half's embedded constant buffer runs into its program trailer");
+        layout.constantsOffset = AlignUp(layout.codeBytes, 16);
+        layout.literals = ConstantLiterals(function, front, layout.frontBytes, layout.constantsSource, layout.constantsBytes, layout.constantsOffset);
+        layout.codeBytes = layout.constantsOffset + layout.constantsBytes;
+    }
     const auto* frontRsrc1 = FindHalfRegister(front, SPI_SHADER_PGM_RSRC1_GS);
     const auto* frontRsrc2 = FindHalfRegister(front, SPI_SHADER_PGM_RSRC2_GS);
     if (frontRsrc1 == nullptr || frontRsrc2 == nullptr) Fail(function, "front half has no GS resource registers");
@@ -211,6 +267,7 @@ std::vector<std::uint8_t> FusionKey(const Shader* front, const Shader* back, con
     AppendBytes(key, back, headerBytes);
     AppendBytes(key, const_cast<const void*>(front->code), layout.frontBytes);
     AppendBytes(key, const_cast<const void*>(back->code), back->shader_size);
+    if (layout.constantsBytes != 0) AppendBytes(key, static_cast<const std::uint8_t*>(const_cast<const void*>(front->code)) + layout.constantsSource, layout.constantsBytes);
     AppendBytes(key, layout.sh.data(), layout.sh.size() * sizeof(ShaderRegister));
     AppendBytes(key, layout.cx.data(), layout.cx.size() * sizeof(ShaderRegister));
     AppendBytes(key, back->specials, back->special_sizes_bytes);
@@ -232,6 +289,11 @@ FusedProgram BuildFusedProgram(const char* fn, const Shader* front, const Shader
     std::memcpy(memory, const_cast<const void*>(front->code), layout.frontBytes);
     for (std::size_t offset = layout.frontBytes; offset < layout.backOffset; offset += sizeof(SNop)) std::memcpy(memory + offset, &SNop, sizeof(SNop));
     std::memcpy(memory + layout.backOffset, const_cast<const void*>(back->code), back->shader_size);
+    if (layout.constantsBytes != 0) {
+        for (std::size_t offset = layout.backOffset + back->shader_size; offset < layout.constantsOffset; ++offset) memory[offset] = 0;
+        std::memcpy(memory + layout.constantsOffset, static_cast<const std::uint8_t*>(const_cast<const void*>(front->code)) + layout.constantsSource, layout.constantsBytes);
+        for (const auto& [offset, literal] : layout.literals) std::memcpy(memory + offset, &literal, sizeof(literal));
+    }
     SetProgramAddress(layout.sh, SPI_SHADER_PGM_LO_GS, base + layout.backOffset);
     if (PatchProgramAddressRegister(layout.sh.data(), static_cast<std::uint32_t>(layout.sh.size()), static_cast<std::uint8_t>(ShaderBinaryType::Gs), base) != 0) Fail(fn, "fused program address patch failed");
     auto* sh = reinterpret_cast<ShaderRegister*>(memory + layout.shOffset);
@@ -277,6 +339,18 @@ FusedProgram BuildFusedProgram(const char* fn, const Shader* front, const Shader
     return program;
 }
 
+void StoreFusedShader(const char* fn, Shader* fused_result, void* scratch_mem, const Shader& fused, const ShaderRegister* registers, std::size_t registerCount) {
+    const std::size_t registerBytes = registerCount * sizeof(ShaderRegister);
+    const GuestArena::HostWrite registerGuard(scratch_mem, registerBytes);
+    const GuestArena::HostWrite outputGuard(fused_result, sizeof(Shader));
+    if (!registerGuard.Open() || !outputGuard.Open() || !GuestWritable_nid_no_patch(scratch_mem, registerBytes) ||
+        !GuestWritable_nid_no_patch(fused_result, sizeof(Shader))) {
+        throw std::invalid_argument(std::string(fn) + ": invalid argument");
+    }
+    std::memcpy(scratch_mem, registers, registerBytes);
+    std::memcpy(fused_result, &fused, sizeof(Shader));
+}
+
 int FuseGeometryHalves(Shader* fused_result, const Shader* front, const Shader* back, void* scratch_mem) {
     constexpr auto fn = "sceAgcFuseShaderHalves_0200";
     if (scratch_mem == nullptr) Fail(fn, "geometry halves need fused shader memory");
@@ -286,9 +360,9 @@ int FuseGeometryHalves(Shader* fused_result, const Shader* front, const Shader* 
     auto found = FusedPrograms.find(key);
     if (found == FusedPrograms.end()) found = FusedPrograms.emplace(std::move(key), BuildFusedProgram(fn, front, back, layout)).first;
     Shader fused = *found->second.header;
-    std::memcpy(scratch_mem, fused.sh_registers, std::size_t{fused.num_sh_registers} * sizeof(ShaderRegister));
+    const ShaderRegister* const cachedRegisters = fused.sh_registers;
     fused.sh_registers = static_cast<ShaderRegister*>(scratch_mem);
-    *fused_result = fused;
+    StoreFusedShader(fn, fused_result, scratch_mem, fused, cachedRegisters, fused.num_sh_registers);
     return 0;
 }
 
@@ -298,28 +372,30 @@ extern "C" {
 
 int APS5_VABI sceAgcFuseShaderHalves_0200(Shader* fused_result, const Shader* front, const Shader* back, void* scratch_mem) {
     if (fused_result == nullptr || front == nullptr || back == nullptr) APS5_INVALID_ARG_EX;
-    if (!ValidHalves(front, back)) return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
-    const bool isGs = GeometryHalves(front);
+    Shader frontHeader;
+    Shader backHeader;
+    if (!CopyHalfHeaders(front, back, frontHeader, backHeader)) APS5_INVALID_ARG_EX;
+    if (!ValidHalves(&frontHeader, &backHeader)) return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
+    if (frontHeader.specials == nullptr || backHeader.specials == nullptr) Fail("sceAgcFuseShaderHalves_0200", "shader half has no special registers");
+    const bool isGs = GeometryHalves(&frontHeader);
     const std::uint32_t stageBit = isGs ? (1u << 22u) : (1u << 21u);
-    if (((front->specials->vgt_shader_stages_en.value ^ back->specials->vgt_shader_stages_en.value) & stageBit) != 0) {
+    if (((frontHeader.specials->vgt_shader_stages_en.value ^ backHeader.specials->vgt_shader_stages_en.value) & stageBit) != 0) {
         return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
     }
-    if (isGs) return FuseGeometryHalves(fused_result, front, back, scratch_mem);
-    *fused_result = *back;
-    fused_result->type = static_cast<std::uint8_t>(ShaderBinaryType::Hs);
-    if (scratch_mem != nullptr) {
-        auto* regs = static_cast<ShaderRegister*>(scratch_mem);
-        std::memcpy(regs, back->sh_registers, std::size_t{back->num_sh_registers} * sizeof(ShaderRegister));
-        fused_result->sh_registers = regs;
-    }
-    ShaderRegister* fused = fused_result->sh_registers;
-    const std::uint32_t fusedCount = fused_result->num_sh_registers;
-    const std::uint32_t frontCount = front->num_sh_registers;
+    if (isGs) return FuseGeometryHalves(fused_result, &frontHeader, &backHeader, scratch_mem);
+    if (scratch_mem == nullptr) Fail("sceAgcFuseShaderHalves_0200", "hull halves need fused shader memory");
+    Shader fusedHeader = backHeader;
+    fusedHeader.type = static_cast<std::uint8_t>(ShaderBinaryType::Hs);
+    std::vector<ShaderRegister> registers(backHeader.sh_registers, backHeader.sh_registers + backHeader.num_sh_registers);
+    fusedHeader.sh_registers = static_cast<ShaderRegister*>(scratch_mem);
+    ShaderRegister* fused = registers.data();
+    const std::uint32_t fusedCount = fusedHeader.num_sh_registers;
+    const std::uint32_t frontCount = frontHeader.num_sh_registers;
     for (std::uint32_t occurrence = 0; occurrence < 2; ++occurrence) {
-        FindRegister(fused, fusedCount, SPI_SHADER_PGM_CHKSUM_HS, occurrence).value = FindRegister(front->sh_registers, frontCount, SPI_SHADER_PGM_CHKSUM_HS, occurrence).value;
+        FindRegister(fused, fusedCount, SPI_SHADER_PGM_CHKSUM_HS, occurrence).value = FindRegister(frontHeader.sh_registers, frontCount, SPI_SHADER_PGM_CHKSUM_HS, occurrence).value;
     }
-    const auto& frontRsrc1 = FindRegister(front->sh_registers, frontCount, SPI_SHADER_PGM_RSRC1_HS);
-    const auto& frontRsrc2 = FindRegister(front->sh_registers, frontCount, SPI_SHADER_PGM_RSRC2_HS);
+    const auto& frontRsrc1 = FindRegister(frontHeader.sh_registers, frontCount, SPI_SHADER_PGM_RSRC1_HS);
+    const auto& frontRsrc2 = FindRegister(frontHeader.sh_registers, frontCount, SPI_SHADER_PGM_RSRC2_HS);
     auto& fusedRsrc1 = FindRegister(fused, fusedCount, SPI_SHADER_PGM_RSRC1_HS);
     auto& fusedRsrc2 = FindRegister(fused, fusedCount, SPI_SHADER_PGM_RSRC2_HS);
     const std::uint32_t frontVgprs = ((frontRsrc1.value & 0x3fu) + 1u) * 4u;
@@ -334,10 +410,11 @@ int APS5_VABI sceAgcFuseShaderHalves_0200(Shader* fused_result, const Shader* fr
     fusedRsrc2.value = (fusedRsrc2.value & 0xf7ffffc1u) | (frontRsrc2.value & 0x0800003eu);
     auto& loRegister = FindRegister(fused, fusedCount, SPI_SHADER_PGM_LO_LS);
     auto& hiRegister = FindRegister(fused, fusedCount, SPI_SHADER_PGM_LO_LS + 1u);
-    const auto address = reinterpret_cast<std::uint64_t>(front->code);
+    const auto address = reinterpret_cast<std::uint64_t>(frontHeader.code);
     loRegister.value = static_cast<std::uint32_t>(address >> 8u);
     hiRegister.value = (hiRegister.value & 0xffffff00u) | static_cast<std::uint32_t>((address >> 40u) & 0xffu);
-    fused_result->user_data = nullptr;
+    fusedHeader.user_data = nullptr;
+    StoreFusedShader("sceAgcFuseShaderHalves_0200", fused_result, scratch_mem, fusedHeader, registers.data(), registers.size());
     return 0;
 }
 
@@ -347,10 +424,31 @@ int APS5_VABI sceAgcFuseShaderHalves_nid_postfix(Shader* fused_result, const Sha
 
 int APS5_VABI sceAgcGetFusedShaderSize_0080(SizeAlign* dst, const Shader* front, const Shader* back) {
     if (dst == nullptr || front == nullptr || back == nullptr) APS5_INVALID_ARG_EX;
-    if (!ValidHalves(front, back)) return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
-    if (GeometryHalves(front)) ComputeGeometryLayout("sceAgcGetFusedShaderSize_0080", front, back);
-    dst->m_size = std::uint64_t{back->num_sh_registers} * sizeof(ShaderRegister);
-    dst->m_align = 4;
+    Shader frontHeader;
+    Shader backHeader;
+    if (!CopyHalfHeaders(front, back, frontHeader, backHeader)) APS5_INVALID_ARG_EX;
+    if (!ValidHalves(&frontHeader, &backHeader)) return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
+    if (GeometryHalves(&frontHeader)) ComputeGeometryLayout("sceAgcGetFusedShaderSize_0080", &frontHeader, &backHeader);
+    const SizeAlign answer{std::uint64_t{backHeader.num_sh_registers} * sizeof(ShaderRegister), 4};
+    const GuestArena::HostWrite guard(dst, sizeof(answer));
+    if (!guard.Open() || !GuestWritable_nid_no_patch(dst, sizeof(answer))) APS5_INVALID_ARG_EX;
+    std::memcpy(dst, &answer, sizeof(answer));
+    return 0;
+}
+
+int APS5_VABI sceAgcGetFusedShaderSize(SizeAlign* dst, const Shader* front, const Shader* back) {
+    if (front == nullptr || back == nullptr) APS5_INVALID_ARG_EX;
+    Shader frontHeader;
+    Shader backHeader;
+    if (!CopyHalfHeaders(front, back, frontHeader, backHeader)) APS5_INVALID_ARG_EX;
+    if (!ValidHalves(&frontHeader, &backHeader)) return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
+    if (dst == nullptr) APS5_INVALID_ARG_EX;
+    const std::uint64_t size = std::uint64_t{backHeader.num_sh_registers} * sizeof(ShaderRegister);
+    const std::uint32_t align = 4;
+    const GuestArena::HostWrite guard(dst, offsetof(SizeAlign, m_align) + sizeof(align));
+    if (!guard.Open() || !GuestWritable_nid_no_patch(dst, offsetof(SizeAlign, m_align) + sizeof(align))) APS5_INVALID_ARG_EX;
+    std::memcpy(&dst->m_size, &size, sizeof(size));
+    std::memcpy(&dst->m_align, &align, sizeof(align));
     return 0;
 }
 

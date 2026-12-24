@@ -27,6 +27,9 @@ struct RumbleCommand {
 };
 
 constexpr RumbleCommand MakeRumbleCommand(std::uint8_t low, std::uint8_t high, unsigned percent, std::uint32_t durationMs) {
+    if (durationMs == 0) {
+        return RumbleCommand{};
+    }
     if (percent >= kRumblePercentFull) {
         return RumbleCommand{static_cast<std::uint16_t>(low * 257), static_cast<std::uint16_t>(high * 257), (low != 0 || high != 0) ? durationMs : 0};
     }
@@ -57,6 +60,23 @@ inline unsigned ParseRumblePercent(const char* text) {
         throw std::runtime_error("ANYPS5_RUMBLE must be a whole number from 0 to 100, got '" + value + "'");
     }
     return parsed;
+}
+
+inline bool ParseRumbleOnFocusLoss(const char* text) {
+    if (text == nullptr) return true;
+    const std::string value(text);
+    if (value == "1") return true;
+    if (value == "0") return false;
+    throw std::runtime_error("ANYPS5_RUMBLE_ON_FOCUS_LOSS must be 0 or 1, got '" + value + "'");
+}
+
+inline bool RumblePausesOnFocusLoss() {
+    static const bool pause = ParseRumbleOnFocusLoss(std::getenv("ANYPS5_RUMBLE_ON_FOCUS_LOSS"));
+    return pause;
+}
+
+constexpr bool RumbleSuppressed(bool pauseOnFocusLoss, bool focused) {
+    return pauseOnFocusLoss && !focused;
 }
 
 inline unsigned RumblePercent() {

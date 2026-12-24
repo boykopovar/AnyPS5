@@ -49,6 +49,7 @@ int main() {
     char heapName[] = "SceLibcHeap";
     sceLibcInternalBacktraceForGame_nid_postfix(heapName);
     sceLibcInternalBacktraceForGame_nid_postfix(nullptr);
+    sceLibcInternalBacktraceForGame_nid_postfix(reinterpret_cast<const char*>(std::uintptr_t{0x10}));
     alignas(16) char heap[0x400] = {};
     std::strcpy(heap + 0x3B0, "SceLibcHeap");
     const std::uint32_t number = 3;
@@ -57,13 +58,13 @@ int main() {
     sceLibcInternalHeapErrorReportForGame_nid_postfix(heap, &block, 1);
     std::memset(heap + 0x3F4, 0, sizeof(number));
     sceLibcInternalHeapErrorReportForGame_nid_postfix(heap, &block, 2);
-    bool threw = false;
+    bool faulted = false;
     try {
         sceLibcInternalHeapErrorReportForGame_nid_postfix(nullptr, &block, 1);
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        faulted = std::string(error.what()).find("faults on") != std::string::npos;
     }
-    Require(threw, "null heap accepted");
+    Require(faulted, "null heap did not fault");
     std::fflush(stdout);
     const bool closed = _Stdout_nid_postfix.Close() == 0;
     bool closedThrew = false;
@@ -91,6 +92,8 @@ int main() {
     Require(output.find("reason", output.find(second)) == std::string::npos, "reason printed for error 2");
     Require(report.find("[SceLibcHeap] backtrace requested from guest 0x") != std::string::npos, "heap name not reported");
     Require(report.find("[] backtrace requested from guest 0x") != std::string::npos, "null heap name not reported");
+    Require(report.find("[] backtrace requested from guest 0x", report.find("[] backtrace requested from guest 0x") + 1) != std::string::npos,
+        "unreadable heap name not reported");
     Require(report.find("[libc] heap error 0x1: heap ") != std::string::npos, "host diagnostic missing");
     char pidText[32];
     std::snprintf(pidText, sizeof(pidText), "pid:<0x%lx> tid:<0x", pid);

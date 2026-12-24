@@ -1,5 +1,7 @@
 #include "AvcMetadata.hpp"
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
@@ -47,6 +49,7 @@ private:
 
 struct Slice {
     unsigned pps = 0;
+    unsigned sps = 0;
     std::uint32_t frameNum = 0;
     std::uint32_t field = 0;
     std::uint32_t bottom = 0;
@@ -55,6 +58,23 @@ struct Slice {
 
     bool operator==(const Slice&) const = default;
 };
+
+std::size_t RbspPrefix(std::span<const std::uint8_t> nal, std::span<std::uint8_t> out) {
+    std::size_t count = 0;
+    unsigned zeros = 0;
+    for (std::size_t index = 0; index < nal.size() && count < out.size(); ++index) {
+        const auto value = nal[index];
+        if (zeros == 2 && value == 3) {
+            if (index + 1 < nal.size() && nal[index + 1] > 3) throw std::runtime_error("invalid H.264 emulation prevention");
+            zeros = 0;
+            continue;
+        }
+        if (zeros == 2 && value < 3) throw std::runtime_error("missing H.264 emulation prevention");
+        out[count++] = value;
+        zeros = value == 0 ? std::min(zeros + 1, 2u) : 0;
+    }
+    return count;
+}
 
 std::vector<std::uint8_t> Rbsp(std::span<const std::uint8_t> nal) {
     std::vector<std::uint8_t> bytes;
@@ -253,21 +273,42 @@ void Sei(std::span<const std::uint8_t> bytes, Videodec2Avc::PictureInfo& flags, 
 
 namespace Videodec2Avc {
 
+std::optional<std::pair<std::uint16_t, std::uint16_t>> ReadConfigurationAspect_nid_no_patch(std::span<const std::uint8_t> config) {
+    if (config.size() < 9 || config[0] != 1 || (config[5] & 0x1f) != 1) return std::nullopt;
+    const auto length = std::size_t{config[6]} * 256 + config[7];
+    if (length < 2 || length > config.size() - 8 || (config[8] & 0x9f) != 7) return std::nullopt;
+    try {
+        const auto bytes = Rbsp(config.subspan(9, length - 1));
+        Bits bits(bytes);
+        const auto info = ParseSps(bits).second.info;
+        if (info.aspectRatioInfoPresentFlag && info.aspectRatioIdc == 0) return {{1, 1}};
+        return {{info.sarWidth, info.sarHeight}};
+    } catch (const std::runtime_error&) {
+        return std::nullopt;
+    }
+}
+
 Metadata Parse_nid_no_patch(State& state, std::span<const std::uint8_t> annexB) {
     Metadata metadata;
     metadata.unsupported = state.unsupported;
     PictureInfo flags{};
     std::vector<std::size_t> starts;
-    for (std::size_t position = 0; position + 2 < annexB.size(); ++position) {
-        if (annexB[position] == 0 && annexB[position + 1] == 0 && annexB[position + 2] == 1) {
-            starts.push_back(position + 3);
-            position += 2;
+    for (std::size_t position = 2; position < annexB.size();) {
+        const auto* hit = static_cast<const std::uint8_t*>(std::memchr(annexB.data() + position, 1, annexB.size() - position));
+        if (!hit) break;
+        const auto one = static_cast<std::size_t>(hit - annexB.data());
+        if (annexB[one - 2] == 0 && annexB[one - 1] == 0) {
+            starts.push_back(one + 1);
+            position = one + 3;
+        } else {
+            position = one + 1;
         }
     }
     std::optional<Slice> first;
     std::optional<Sps> selected;
     std::vector<std::uint8_t> timing;
     bool sliced = false;
+    std::array<std::uint8_t, SliceHeaderBytes> sliceBuffer{};
     for (std::size_t index = 0; index < starts.size(); ++index) {
         const auto start = starts[index];
         auto end = index + 1 == starts.size() ? annexB.size() : starts[index + 1] - 3;
@@ -279,27 +320,26 @@ Metadata Parse_nid_no_patch(State& state, std::span<const std::uint8_t> annexB) 
             const bool slice = type == 1 || type == 5;
             sliced = sliced || slice;
             const auto payload = annexB.subspan(start + 1, end - start - 1);
-            const auto bytes = Rbsp(slice ? payload.first(std::min(payload.size(), SliceHeaderBytes)) : payload);
-            Bits bits(bytes);
+            std::vector<std::uint8_t> heapBytes;
+            std::span<const std::uint8_t> rbspSpan;
+            if (slice) {
+                const auto prefixLen = RbspPrefix(payload.first(std::min(payload.size(), SliceHeaderBytes)), sliceBuffer);
+                rbspSpan = std::span<const std::uint8_t>(sliceBuffer.data(), prefixLen);
+            } else {
+                heapBytes = Rbsp(payload);
+                rbspSpan = heapBytes;
+            }
+            Bits bits(rbspSpan);
             if (type == 7) {
                 flags.sequenceParameterSetPresentFlag = 1;
                 auto [id, sps] = ParseSps(bits);
-                sps.bytes = bytes;
-                if (state.sps[id]) {
-                    if (!state.sps[id]->unsupported.empty()) sps.unsupported = state.sps[id]->unsupported;
-                    if (state.sps[id]->bytes != bytes) sps.unsupported = "H.264 SPS replacement metadata is unsupported until decoder recreation";
-                }
+                sps.bytes = std::move(heapBytes);
                 state.sps[id] = std::move(sps);
             } else if (type == 8) {
                 flags.pictureParameterSetPresentFlag = 1;
                 const auto id = bits.Unsigned(255);
-                Pps pps{bits.Unsigned(31), bytes, {}};
-                if (state.pps[id]) {
-                    pps.unsupported = state.pps[id]->unsupported;
-                    if (state.pps[id]->bytes != bytes && state.pps[id]->sps != pps.sps) pps.unsupported = "H.264 PPS replacement naming another SPS is unsupported until decoder recreation";
-                }
-                state.pps[id] = std::move(pps);
-            } else if (type == 6) Sei(bytes, flags, timing);
+                state.pps[id] = bits.Unsigned(31);
+            } else if (type == 6) Sei(rbspSpan, flags, timing);
             else if (type == 9) {
                 if (flags.auDelimiterPresentFlag) throw std::runtime_error("multiple H.264 access unit delimiters");
                 flags.auDelimiterPresentFlag = 1;
@@ -311,11 +351,11 @@ Metadata Parse_nid_no_patch(State& state, std::span<const std::uint8_t> annexB) 
                 bits.Unsigned(9);
                 const auto ppsId = bits.Unsigned(255);
                 if (!state.pps[ppsId]) throw std::runtime_error("H.264 picture parameter set is unavailable");
-                const auto& pps = *state.pps[ppsId];
-                if (!state.sps[pps.sps]) throw std::runtime_error("H.264 sequence parameter set is unavailable");
-                const auto& sps = *state.sps[pps.sps];
+                const auto spsId = *state.pps[ppsId];
+                if (!state.sps[spsId]) throw std::runtime_error("H.264 sequence parameter set is unavailable");
+                const auto& sps = *state.sps[spsId];
                 if (sps.separateColourPlanes) bits.Skip(2);
-                Slice current{ppsId, bits.Read(sps.frameNumBits), 0, 0, type == 5, (annexB[start] & 0x60) != 0};
+                Slice current{ppsId, spsId, bits.Read(sps.frameNumBits), 0, 0, type == 5, (annexB[start] & 0x60) != 0};
                 if (!sps.info.frameMbsOnlyFlag) {
                     current.field = bits.Read(1);
                     if (current.field) current.bottom = bits.Read(1);
@@ -325,7 +365,6 @@ Metadata Parse_nid_no_patch(State& state, std::span<const std::uint8_t> annexB) 
                 } else {
                     first = current;
                     selected = sps;
-                    if (!pps.unsupported.empty() && metadata.unsupported.empty()) metadata.unsupported = pps.unsupported;
                 }
             } else throw std::runtime_error("H.264 NAL unit type " + std::to_string(type) + " metadata is unsupported");
         } catch (const std::runtime_error& error) {
@@ -336,6 +375,10 @@ Metadata Parse_nid_no_patch(State& state, std::span<const std::uint8_t> annexB) 
     if (!selected) {
         if (metadata.unsupported.empty()) metadata.unsupported = "H.264 access unit carries no picture";
         return metadata;
+    }
+    if (!state.activeSps || state.activeSps->first != first->sps || state.activeSps->second != selected->bytes) {
+        if (first->idr || !state.activeSps) state.activeSps.emplace(first->sps, std::move(selected->bytes));
+        else if (metadata.unsupported.empty()) metadata.unsupported = "H.264 sequence parameter set changed without an IDR picture";
     }
     auto& info = metadata.info;
     info = selected->info;

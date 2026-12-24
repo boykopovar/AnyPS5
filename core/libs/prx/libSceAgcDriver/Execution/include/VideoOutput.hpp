@@ -32,6 +32,11 @@ struct FlipInfo {
     std::int64_t argument;
 };
 
+class EopFlipAlreadyReserved final : public std::runtime_error {
+public:
+    EopFlipAlreadyReserved() : std::runtime_error("EOP flip token is already reserved for this flip") {}
+};
+
 class IFlipRequest {
 public:
     virtual ~IFlipRequest() = default;
@@ -59,5 +64,6 @@ extern "C" std::uint32_t AgcDriverReserveEopFlipAt_nid_postfix(const AgcDriver::
 
 extern "C" void AgcDriverRegisterVideoOutput_nid_postfix(std::uint32_t handle, const std::shared_ptr<AgcDriver::IVideoOutput>& output);
 extern "C" void AgcDriverUnregisterVideoOutput_nid_postfix(std::uint32_t handle, const std::shared_ptr<AgcDriver::IVideoOutput>& output);
+extern "C" bool AgcDriverVideoOutputRegistered_nid_postfix(std::uint32_t handle);
 
 #endif

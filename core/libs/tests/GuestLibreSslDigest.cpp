@@ -1,6 +1,8 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
+#include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -42,6 +44,15 @@ static void Require(bool value, const char* what) {
 
 template<typename TAction> static void RequireThrows(TAction action, const char* what) {
     try { action(); } catch (const std::exception&) { return; }
+    Require(false, what);
+}
+
+template<typename TAction> static void RequireFault(TAction action, const char* function, const char* what) {
+    try { action(); } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        Require(message.starts_with(function) && message.find("faults on") != std::string::npos, what);
+        return;
+    }
     Require(false, what);
 }
 
@@ -104,7 +115,80 @@ static void CheckWideInitialization(const Algorithm& algorithm) {
     }
 }
 
+static void TestDigestVerifyInitNullKey() {
+    EvpMd digest{};
+    EvpMdContext context{};
+    context.digest = &digest;
+    context.engine = reinterpret_cast<void*>(std::uintptr_t{0x1234});
+    context.flags = 0x1122334455667788;
+    context.mdData = reinterpret_cast<void*>(std::uintptr_t{0x5678});
+    context.pkeyContext = nullptr;
+    context.update = nullptr;
+    std::array<std::byte, sizeof(context)> before{};
+    std::memcpy(before.data(), &context, sizeof(context));
+    void* output = reinterpret_cast<void*>(std::uintptr_t{0x9abc});
+    ERR_clear_error_nid_postfix();
+    LibreSslPutError_nid_no_patch(32, 0xfff, 67, nullptr, 0);
+    LibreSslPutError_nid_no_patch(3, 0xfff, 108, nullptr, 0);
+    Require(EVP_DigestVerifyInit_nid_postfix(&context, &output,
+        reinterpret_cast<const EvpMd*>(std::uintptr_t{0xdead}),
+        reinterpret_cast<void*>(std::uintptr_t{0xbeef}), nullptr) == 0,
+        "null key returns zero before reading type or engine");
+    Require(output == reinterpret_cast<void*>(std::uintptr_t{0x9abc}), "null key leaves the output context unchanged");
+    Require(std::memcmp(&context, before.data(), sizeof(context)) == 0, "null key leaves the digest context unchanged");
+    Require(EVP_DigestVerifyInit_nid_postfix(&context, nullptr, nullptr, nullptr, nullptr) == 0,
+        "null key accepts a null output context");
+    Require(std::memcmp(&context, before.data(), sizeof(context)) == 0, "second null-key call leaves the digest context unchanged");
+    Require(ERR_peek_error_nid_postfix() == 0x20fff043, "null key preserves the oldest queued error");
+    Require(ERR_get_error_nid_postfix() == 0x20fff043 && ERR_get_error_nid_postfix() == 0x03fff06c,
+        "null key preserves queued error order");
+    Require(ERR_get_error_nid_postfix() == 0, "null key adds no queued error");
+    RequireThrows([] { EVP_DigestVerifyInit_nid_postfix(nullptr, nullptr, nullptr, nullptr, nullptr); }, "null digest context");
+}
+
+static void TestNullContexts() {
+    unsigned char digest[64] = {};
+    const unsigned char data[1] = {0x61};
+    Require(MD4_Update_nid_postfix(nullptr, nullptr, 0) == 1, "MD4_Update of no bytes returns 1 before reading the context");
+    Require(MD4_Update_nid_postfix(nullptr, data, 0) == 1, "MD4_Update of no bytes ignores a null context");
+    RequireFault([] { MD4_Init_nid_postfix(nullptr); }, "MD4_Init_nid_postfix", "MD4_Init faults on a null context");
+    RequireFault([&] { MD4_Update_nid_postfix(nullptr, data, sizeof(data)); }, "MD4_Update_nid_postfix", "MD4_Update faults on a null context");
+    RequireFault([&] { MD4_Final_nid_postfix(digest, nullptr); }, "MD4_Final_nid_postfix", "MD4_Final faults on a null context");
+    Require(MD5_Update_nid_postfix(nullptr, nullptr, 0) == 1, "MD5_Update of no bytes returns 1 before reading the context");
+    Require(MD5_Update_nid_postfix(nullptr, data, 0) == 1, "MD5_Update of no bytes ignores a null context");
+    RequireFault([] { MD5_Init_nid_postfix(nullptr); }, "MD5_Init_nid_postfix", "MD5_Init faults on a null context");
+    RequireFault([&] { MD5_Update_nid_postfix(nullptr, data, sizeof(data)); }, "MD5_Update_nid_postfix", "MD5_Update faults on a null context");
+    RequireFault([&] { MD5_Final_nid_postfix(digest, nullptr); }, "MD5_Final_nid_postfix", "MD5_Final faults on a null context");
+    Require(SHA1_Update_nid_postfix(nullptr, nullptr, 0) == 1, "SHA1_Update of no bytes returns 1 before reading the context");
+    Require(SHA1_Update_nid_postfix(nullptr, data, 0) == 1, "SHA1_Update of no bytes ignores a null context");
+    RequireFault([] { SHA1_Init_nid_postfix(nullptr); }, "SHA1_Init_nid_postfix", "SHA1_Init faults on a null context");
+    RequireFault([&] { SHA1_Update_nid_postfix(nullptr, data, sizeof(data)); }, "SHA1_Update_nid_postfix", "SHA1_Update faults on a null context");
+    RequireFault([&] { SHA1_Final_nid_postfix(digest, nullptr); }, "SHA1_Final_nid_postfix", "SHA1_Final faults on a null context");
+    Require(SHA224_Update_nid_postfix(nullptr, nullptr, 0) == 1, "SHA224_Update of no bytes returns 1 before reading the context");
+    Require(SHA224_Update_nid_postfix(nullptr, data, 0) == 1, "SHA224_Update of no bytes ignores a null context");
+    RequireFault([] { SHA224_Init_nid_postfix(nullptr); }, "SHA224_Init_nid_postfix", "SHA224_Init faults on a null context");
+    RequireFault([&] { SHA224_Update_nid_postfix(nullptr, data, sizeof(data)); }, "SHA256_Update_nid_postfix", "SHA224_Update faults on a null context");
+    RequireFault([&] { SHA224_Final_nid_postfix(digest, nullptr); }, "SHA224_Final_nid_postfix", "SHA224_Final faults on a null context");
+    Require(SHA256_Update_nid_postfix(nullptr, nullptr, 0) == 1, "SHA256_Update of no bytes returns 1 before reading the context");
+    Require(SHA256_Update_nid_postfix(nullptr, data, 0) == 1, "SHA256_Update of no bytes ignores a null context");
+    RequireFault([] { SHA256_Init_nid_postfix(nullptr); }, "SHA256_Init_nid_postfix", "SHA256_Init faults on a null context");
+    RequireFault([&] { SHA256_Update_nid_postfix(nullptr, data, sizeof(data)); }, "SHA256_Update_nid_postfix", "SHA256_Update faults on a null context");
+    RequireFault([&] { SHA256_Final_nid_postfix(digest, nullptr); }, "SHA256_Final_nid_postfix", "SHA256_Final faults on a null context");
+    Require(SHA384_Update_nid_postfix(nullptr, nullptr, 0) == 1, "SHA384_Update of no bytes returns 1 before reading the context");
+    Require(SHA384_Update_nid_postfix(nullptr, data, 0) == 1, "SHA384_Update of no bytes ignores a null context");
+    RequireFault([] { SHA384_Init_nid_postfix(nullptr); }, "SHA384_Init_nid_postfix", "SHA384_Init faults on a null context");
+    RequireFault([&] { SHA384_Update_nid_postfix(nullptr, data, sizeof(data)); }, "SHA512_Update_nid_postfix", "SHA384_Update faults on a null context");
+    RequireFault([&] { SHA384_Final_nid_postfix(digest, nullptr); }, "SHA512_Final_nid_postfix", "SHA384_Final faults on a null context");
+    Require(SHA512_Update_nid_postfix(nullptr, nullptr, 0) == 1, "SHA512_Update of no bytes returns 1 before reading the context");
+    Require(SHA512_Update_nid_postfix(nullptr, data, 0) == 1, "SHA512_Update of no bytes ignores a null context");
+    RequireFault([] { SHA512_Init_nid_postfix(nullptr); }, "SHA512_Init_nid_postfix", "SHA512_Init faults on a null context");
+    RequireFault([&] { SHA512_Update_nid_postfix(nullptr, data, sizeof(data)); }, "SHA512_Update_nid_postfix", "SHA512_Update faults on a null context");
+    RequireFault([&] { SHA512_Final_nid_postfix(digest, nullptr); }, "SHA512_Final_nid_postfix", "SHA512_Final faults on a null context");
+}
+
 int main() {
+    TestDigestVerifyInitNullKey();
+    TestNullContexts();
     const std::string messages[6] {
         "",
         "abc",

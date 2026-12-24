@@ -114,6 +114,10 @@ int main() {
         }
         close(udmabuf);
         const auto limit = UdmabufLimitBytes();
+        if (limit >= 2 * ChunkBytes) {
+            std::printf("skipped, udmabuf size_limit_mb is at least %llu: one list of both runs fits under it\n", static_cast<unsigned long long>((2 * ChunkBytes) >> 20u));
+            return 77;
+        }
         auto device = OpenVulkanTestDevice();
         if (!device) return 77;
 
@@ -135,7 +139,6 @@ int main() {
         }
 
         // Two 64 MiB segments = 128 MiB total, above a default 64 MiB udmabuf limit.
-        Require(2 * ChunkBytes > limit, "scattered import: run this where the udmabuf limit is below two chunks");
         mappingBytes = 2 * ChunkBytes;
         const std::uint64_t fileBytes = 3 * ChunkBytes;
         backing = memfd_create("anyps5-scattered-runs", MFD_CLOEXEC | MFD_ALLOW_SEALING);
@@ -185,11 +188,8 @@ int main() {
         Require(imported, "scattered import: ImportGuestMemory refused the range");
         Require(Imported(device->Device(), address, static_cast<std::size_t>(mappingBytes)),
                 "a range of two scattered runs larger than udmabuf's size limit was not imported");
-        // A device that imports a MAP_SHARED mapping through a host pointer (i915) never builds the run
-        // list this case drives, so, as in the sparse dma-buf case, that reads as a skip.
         if (!DmaBufImport(*device, address, static_cast<std::size_t>(mappingBytes))) {
-            std::printf("skipped, the device imports shared memory through host pointers, so no run list was bound\n");
-            return 77;
+            std::printf("the device imports the scattered range through host pointers\n");
         }
 
         // Write through the GPU into the second run; it must land in the second file region.

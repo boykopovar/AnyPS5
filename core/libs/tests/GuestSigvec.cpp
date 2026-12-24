@@ -73,9 +73,16 @@ void Vectors() {
         Require(*__error_nid_postfix() == 22 && Equal(output, sentinel), "failure preserves previous output and exposes errno");
     }
     Require(sigvec_nid_disambig1(signal, nullptr, &queried) == 0 && Equal(queried, newState), "failed update leaves disposition unchanged");
+    for (const int number : std::array{-100, -1, 0, 129, 200}) {
+        GuestSignalVector output = sentinel;
+        *__error_nid_postfix() = 0;
+        Require(sigvec_nid_disambig1(number, nullptr, &output) == -1 && *__error_nid_postfix() == 22, "invalid signal query fails with EINVAL");
+        Require(Equal(output, sentinel), "invalid signal query preserves output");
+    }
     for (const int number : std::array{9, 17}) {
         GuestSignalVector output = sentinel;
-        Require(sigvec_nid_disambig1(number, &newState, &output) == -1 && Equal(output, sentinel), "uninstallable handlers preserve output");
+        *__error_nid_postfix() = 0;
+        Require(sigvec_nid_disambig1(number, &newState, &output) == -1 && *__error_nid_postfix() == 22 && Equal(output, sentinel), "uninstallable handlers preserve output");
     }
     Require(sigvec_nid_disambig1(signal, nullptr, nullptr) == 0, "null input and output query is accepted");
     const GuestSignalSet saved = Mask();
@@ -145,6 +152,25 @@ void GuestBackedOutput() {
     Require(sceKernelReleaseDirectMemory(physical, bytes) == 0, "release guest signal storage");
 }
 
+void UnreadableReplacement() {
+    constexpr int signal = 30;
+    GuestSigaction initial{};
+    Require(sigaction_nid_postfix(signal, nullptr, &initial) == 0, "save unreadable-replacement disposition");
+    const GuestSignalVector installed{reinterpret_cast<std::uintptr_t>(&Handler), 9, 0};
+    Require(sigvec_nid_disambig1(signal, &installed, nullptr) == 0, "install known vector");
+    const auto* unreadable = reinterpret_cast<const GuestSignalVector*>(std::uintptr_t{0x10});
+    const GuestSignalVector sentinel{0x12345678, -123, 0x345};
+    GuestSignalVector output = sentinel;
+    *__error_nid_postfix() = 0;
+    Require(sigvec_nid_disambig1(signal, unreadable, nullptr) == -1 && *__error_nid_postfix() == 14, "unreadable replacement was not rejected");
+    *__error_nid_postfix() = 0;
+    Require(sigvec_nid_disambig1(signal, unreadable, &output) == -1 && *__error_nid_postfix() == 14, "unreadable replacement with output was not rejected");
+    Require(Equal(output, sentinel), "unreadable replacement changed the previous output");
+    GuestSignalVector current{};
+    Require(sigvec_nid_disambig1(signal, nullptr, &current) == 0 && Equal(current, installed), "unreadable replacement changed the disposition");
+    Require(sigaction_nid_postfix(signal, &initial, nullptr) == 0, "restore unreadable-replacement disposition");
+}
+
 void MissingBackend() {
     const auto saved = Mask();
     const GuestSignalVector sentinel{0x12345678, -123, 0x345};
@@ -167,5 +193,6 @@ void MissingBackend() {
 int main() {
     Vectors();
     GuestBackedOutput();
+    UnreadableReplacement();
     MissingBackend();
 }

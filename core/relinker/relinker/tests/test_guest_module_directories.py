@@ -136,6 +136,10 @@ def main():
             assert not (case / "app0").exists(), case
             result, _ = convert(case, windows, ["--exclude-sce-module", "missing.prx"])
             assert result.returncode == 2 and "file not found" in result.stderr, result.stderr
+            (case / "prx" / "missing.prx").mkdir()
+            result, _ = convert(case, windows, ["--exclude-sce-module", "omit.prx", "--exclude-sce-module", "missing.prx"])
+            assert result.returncode == 2 and "Excluded guest module file not found: missing.prx" in result.stderr, (
+                result.returncode, result.stderr)
 
             case = work / f"{windows}-invalid"
             case.mkdir()
@@ -152,7 +156,7 @@ def main():
                 (case / "prx" / "provider.prx").write_bytes(module_with_symbol(True))
                 result, output = convert(case, windows)
                 assert result.returncode == 0 and output.exists(), result.stderr
-                warning = "Skipping SELF container: sce_module/libc.prx (unwrap it before relinking)"
+                warning = "Skipping SELF container: sce_module/libc.prx (SELF container has no inner ELF header)"
                 assert result.stdout.count(warning) == 1, result.stdout
                 assert {path.name for path in (case / "app0").rglob("*.guest.prx")} == {"provider.prx.guest.prx"}
                 result, output = convert(case, windows, ["--exclude-sce-module", "libc.prx"])
@@ -178,12 +182,8 @@ def main():
             result, output = convert(case, windows)
             skipped = "Skipping backup copy: sce_module/libSceFace.prx.esbak (same SONAME as sce_module/libSceFace.prx)"
             assert result.stdout.count(skipped) == 1, result.stdout
-            if windows:
-                assert result.returncode == 0 and output.exists(), (result.stdout, result.stderr)
-                assert {path.name for path in (case / "app0").rglob("*.guest.prx")} == {"libSceFace.prx.guest.prx"}
-            else:
-                assert result.returncode == 2 and "Duplicate or empty export after stripping #: shared" in result.stderr, result.stderr
-                assert not output.exists() and not (case / "app0").exists(), output
+            assert result.returncode == 0 and output.exists(), (result.stdout, result.stderr)
+            assert {path.name for path in (case / "app0").rglob("*.guest.prx")} == {"libSceFace.prx.guest.prx"}
 
             case = work / f"{windows}-prefixed-libraries"
             (case / "sce_module").mkdir(parents=True)

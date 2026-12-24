@@ -1,8 +1,10 @@
 #include "prx/libSceAudioOut/include/AudioOut2.hpp"
+#include "prx/libSceAudioOut/include/InventoryExports.hpp"
 #include "prx/libSceAudioOut/src/AudioOut2Internal.hpp"
 #include "prx/libSceAudioOut/src/AudioOut2PadMix.hpp"
 #include "SceTypes.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -57,6 +59,7 @@ struct Session {
     std::filesystem::path path;
     AudioOut2ContextHandle context = 0;
     AudioOut2PortHandle port = 0;
+    std::vector<std::byte> memory;
     std::vector<float> buffer = std::vector<float>(static_cast<std::size_t>(grain) * 2, 0.0f);
 
     bool low;
@@ -68,7 +71,14 @@ struct Session {
         Require(sceAudioOut2ContextResetParam(&params) == 0);
         params.num_grains = grain;
         params.queue_depth = queueDepth;
-        Require((low ? sceAudioOut2LoContextCreate : sceAudioOut2ContextCreate)(&params, nullptr, 0, &context) == 0);
+        if (low) {
+            std::size_t memorySize = 0;
+            Require(sceAudioOut2LoContextQueryMemory(&params, &memorySize) == 0);
+            memory = std::vector<std::byte>(memorySize);
+            Require(sceAudioOut2LoContextCreate(&params, memory.data(), memory.size(), &context) == 0);
+        } else {
+            Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &context) == 0);
+        }
         AudioOut2PortParam port{};
         port.port_type = 0;
         port.data_format = formatStereoFloat;
@@ -337,23 +347,36 @@ void TestPrimingAfterRunningDry() {
 void TestLowLatencyCallsRejectBadArguments() {
     AudioOut2ContextParam params{};
     Require(sceAudioOut2ContextResetParam(&params) == 0);
+    errno = 73;
+    Require(sceAudioOut2ContextResetParam(reinterpret_cast<AudioOut2ContextParam*>(0x10)) == static_cast<int>(0x80260502));
+    Require(errno == 73);
     params.num_grains = grain;
     params.queue_depth = queueDepth;
+    constexpr int errorInvalidParam = static_cast<int>(0x80268001);
     const std::size_t sizeSentinel = 0x1234;
     std::size_t size = sizeSentinel;
-    Require(sceAudioOut2LoContextQueryMemory(nullptr, &size) == errorInvalidArgument);
-    Require(sceAudioOut2LoContextQueryMemory(&params, nullptr) == errorInvalidArgument);
+    Require(sceAudioOut2LoContextQueryMemory(nullptr, &size) == errorInvalidParam);
+    Require(sceAudioOut2LoContextQueryMemory(&params, nullptr) == 0);
     Require(size == sizeSentinel);
     Require(sceAudioOut2LoContextQueryMemory(&params, &size) == 0);
+    errno = 73;
+    Require(sceAudioOut2LoContextQueryMemory(&params, reinterpret_cast<std::size_t*>(0x10)) == errorInvalidParam);
+    Require(sceAudioOut2LoContextQueryMemoryEx(&params, nullptr, reinterpret_cast<std::size_t*>(0x10)) == errorInvalidParam);
+    Require(errno == 73);
     std::size_t standardSize = sizeSentinel;
     Require(sceAudioOut2ContextQueryMemory(&params, &standardSize) == 0);
-    Require(size == standardSize && size != sizeSentinel);
+    Require(size == 0x5b1c && standardSize == 61196 + 2912 * static_cast<std::size_t>(params.max_ports));
+    errno = 73;
+    Require(sceAudioOut2ContextQueryMemory(&params, reinterpret_cast<std::size_t*>(0x10)) == static_cast<int>(0x80260502));
+    Require(errno == 73);
 
     const AudioOut2ContextHandle contextSentinel = 0x5A5A;
     AudioOut2ContextHandle context = contextSentinel;
-    Require(sceAudioOut2LoContextCreate(nullptr, nullptr, 0, &context) == errorInvalidArgument);
+    Require(sceAudioOut2LoContextCreate(nullptr, nullptr, 0, &context) == errorInvalidParam);
     Require(context == contextSentinel);
-    Require(sceAudioOut2LoContextCreate(&params, nullptr, 0, nullptr) == errorInvalidArgument);
+    Require(sceAudioOut2LoContextCreate(&params, nullptr, 0, nullptr) == errorInvalidParam);
+    Require(sceAudioOut2LoContextCreate(&params, nullptr, 0, &context) == errorInvalidParam);
+    Require(context == contextSentinel);
 
     Require(sceAudioOut2LoContextDestroy(0) == errorInvalidHandle);
     Require(sceAudioOut2LoContextAdvance(0) == errorInvalidHandle);
@@ -378,25 +401,46 @@ void TestLowLatencyCallsRejectBadArguments() {
     Require(sceAudioOut2LoPortSetAttributes(0, &attribute, 1) == errorInvalidHandle);
     AudioOut2PortState state;
     Require(sceAudioOut2LoPortGetState(0, &state) == errorInvalidHandle);
+    uint8_t extra = 0xAA;
+    Require(sceAudioOut2LoPortGetStateEx(0, nullptr, &extra) == errorInvalidParam);
+    Require(extra == 0xAA);
+    Require(sceAudioOut2LoPortGetStateEx(0, &state, &extra) == errorInvalidHandle);
+    Require(extra == 0xAA);
 
     Session session("anyps5_audio_out2_low_arguments.raw", true);
     Require(sceAudioOut2LoPortCreate(session.context, nullptr, &port) == errorInvalidArgument);
     Require(port == portSentinel);
     Require(sceAudioOut2LoPortCreate(session.context, &portParams, nullptr) == errorInvalidArgument);
-    Require(sceAudioOut2LoContextSetAttributes(session.context, nullptr, 1) == errorInvalidArgument);
-    Require(sceAudioOut2LoContextSetAttributes(session.context, nullptr, 0) == 0);
-    Require(sceAudioOut2LoContextSetAttributes(session.context, &attribute, 1) == 0);
+    Require(sceAudioOut2LoContextSetAttributes(session.context, nullptr, 1) == static_cast<int>(0x80268001));
+    Require(sceAudioOut2LoContextSetAttributes(session.context, nullptr, 0) == static_cast<int>(0x80268001));
+    Require(sceAudioOut2LoContextSetAttributes(session.context, &attribute, 1) == static_cast<int>(0x80268001));
+    const std::uint32_t measuredValue = 1;
+    const AudioOut2Attribute measured{2, 0, &measuredValue, sizeof(measuredValue)};
+    Require(sceAudioOut2LoContextSetAttributes(session.context, &measured, 1) == 0);
     Require(sceAudioOut2LoPortSetAttributes(session.port, nullptr, 1) == errorInvalidArgument);
     Require(sceAudioOut2LoPortSetAttributes(session.port, nullptr, 0) == 0);
     Require(sceAudioOut2LoPortGetState(session.port, nullptr) == errorInvalidArgument);
+    Require(sceAudioOut2LoPortGetStateEx(session.port, nullptr, &extra) == errorInvalidParam);
+    Require(extra == 0xAA);
     Require(sceAudioOut2LoContextGetQueueLevel(session.context, nullptr, nullptr) == 0);
     std::memset(&state, 0xAB, sizeof(state));
     Require(sceAudioOut2LoPortGetState(session.port, &state) == 0);
     Require(state.output == 1 && state.num_channels == 2 && state.volume == 127 && state.reroute_counter == 0 && state.flags == 0);
+    std::memset(&state, 0xAB, sizeof(state));
+    Require(sceAudioOut2LoPortGetStateEx(session.port, &state, nullptr) == 0);
+    Require(state.output == 1 && state.num_channels == 2 && state.volume == 127 && state.reroute_counter == 0 && state.flags == 0);
+    std::memset(&state, 0xAB, sizeof(state));
+    extra = 0x55;
+    Require(sceAudioOut2LoPortGetStateEx(session.port, &state, &extra) == 0);
+    Require(state.output == 1 && state.num_channels == 2 && state.volume == 127 && state.reroute_counter == 0 && state.flags == 0);
+    Require(extra == 0);
     const auto destroyed = session.port;
     Require(sceAudioOut2LoPortDestroy(destroyed) == 0);
     Require(sceAudioOut2LoPortDestroy(destroyed) == errorInvalidHandle);
     Require(sceAudioOut2LoPortGetState(destroyed, &state) == errorInvalidHandle);
+    extra = 0xBB;
+    Require(sceAudioOut2LoPortGetStateEx(destroyed, &state, &extra) == errorInvalidHandle);
+    Require(extra == 0xBB);
     Require(sceAudioOut2LoPortSetAttributes(destroyed, &attribute, 1) == errorInvalidHandle);
     Require(sceAudioOut2LoContextDestroy(session.context) == 0);
     std::filesystem::remove(session.path);

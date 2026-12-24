@@ -1,8 +1,10 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
+#include "ExecutionHelpers.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -95,17 +97,6 @@ public:
 private:
     std::uint8_t* block = nullptr;
 };
-
-std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t bytes) {
-    const auto address = reinterpret_cast<std::uintptr_t>(data);
-    return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
-}
-
-std::string Hex(std::uint32_t value) {
-    char text[16];
-    std::snprintf(text, sizeof(text), "0x%08x", value);
-    return text;
-}
 
 std::string Hex64(std::uint64_t value) {
     char text[24];
@@ -349,6 +340,12 @@ void Check(const Row& row, const std::vector<std::uint32_t>& output) {
         if (row.atomic) {
             const auto init = InitValue(lane);
             const auto old = output[lane * 8u];
+            if (row.target == Target::Shared && row.offset % 4u != 0u) {
+                Require(old == 0u, name + ": lane " + std::to_string(lane) + " returned " + Hex(old) + " from an unaligned atomic, expected 0");
+                const auto left = output[lane * 8u + 1u];
+                Require(left == init, name + ": lane " + std::to_string(lane) + " left " + Hex(left) + " after an unaligned atomic, expected " + Hex(init));
+                continue;
+            }
             Require(old == init, name + ": lane " + std::to_string(lane) + " returned " + Hex(old) + ", expected " + Hex(init));
             const auto expected = Apply(row.op, init, a, CmpValue(lane));
             const auto left = output[lane * 8u + 1u];
@@ -431,12 +428,62 @@ void Run(AgcDriver::VulkanDevice& device, const Row& row, const GuestBlock& gues
     auto request = MakeRequest(device, codeSpan, memory, userData, compute, row.waveSize);
     request.useCache = false;
     const auto result = ShaderRecompiler::Recompile(request);
+    Require(AgcDriver::Graphics::ProgramStoresThroughAddresses(result), Describe(row) + ": a program that stores through an address it reads was taken for one that never writes guest memory");
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(codeSpan.data()));
     device.WaitIdle();
     if (wideAtomic) {
         Check64(row, output);
     } else {
         Check(row, output);
+    }
+}
+
+void RunClamped(AgcDriver::VulkanDevice& device, const GuestBlock& guest, std::uint32_t width, bool clamped, std::uint32_t order) {
+    constexpr std::uint32_t lanes = 32;
+    constexpr std::uint32_t MovePrivateBase = 0xbe9404edu;
+    constexpr std::uint32_t MoveSharedBase = 0xbe9604ebu;
+    constexpr std::uint32_t MedianHigh = 0xd5590003u;
+    std::array<std::uint32_t, 3> operands{256u + 3u, 21u, 23u};
+    std::rotate(operands.begin(), operands.begin() + order, operands.end());
+    const std::string name = "flat_store" + std::to_string(width) + (clamped ? " with a clamped high address word" : " without the clamp");
+    Words code{ShiftLaneBy5};
+    EmitTableLoad(code, 2u, 0u);
+    code.push_back(WaitCnt0);
+    if (clamped) code.insert(code.end(), {MovePrivateBase, MoveSharedBase, MedianHigh, operands[0] | (operands[1] << 9u) | (operands[2] << 18u)});
+    EmitFlat(code, StoreOp(width), false, 0u, 4u, 2u);
+    code.push_back(WaitCnt0);
+    EmitFlat(code, LoadOp(width), false, 10u, 0u, 2u);
+    code.push_back(WaitCnt0);
+    EmitOutputStore(code, 10u, 0u);
+    code.push_back(EndProgram);
+    const auto guestBase = static_cast<std::uint64_t>(guest.Address()) + GuestStoreSlot;
+    std::vector<std::uint32_t> table(lanes * 8u, 0u);
+    for (std::uint32_t lane = 0; lane < lanes; ++lane) {
+        const bool shared = lane % 3u == 0u;
+        table[lane * 8u] = shared ? 8u * lane : 4u;
+        table[lane * 8u + 1u] = shared ? 0xffffffffu : lane % 3u == 1u ? 0u : static_cast<std::uint32_t>(guestBase >> 32u);
+        table[lane * 8u + 2u] = OperandA(lane);
+    }
+    std::vector<std::uint32_t> output(lanes * 8u, 0xdeadbeefu);
+    std::vector<std::uint32_t> userData(8, 0u);
+    const auto outputDescriptor = BufferDescriptor(output.data(), static_cast<std::uint32_t>(output.size() * 4u));
+    const auto tableDescriptor = BufferDescriptor(table.data(), static_cast<std::uint32_t>(table.size() * 4u));
+    std::copy(outputDescriptor.begin(), outputDescriptor.end(), userData.begin());
+    std::copy(tableDescriptor.begin(), tableDescriptor.end(), userData.begin() + 4);
+    const std::span<const std::uint32_t> codeSpan(code);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(codeSpan.data()), std::as_bytes(codeSpan)}}};
+    ShaderRecompiler::ShaderComputeStageInfo compute{{lanes, 1, 1}, LdsDwords, {false, false, false}, false, 1};
+    compute.scratchDwords = ScratchDwords;
+    auto request = MakeRequest(device, codeSpan, memory, userData, compute, lanes);
+    request.useCache = false;
+    const auto result = ShaderRecompiler::Recompile(request);
+    Require(AgcDriver::Graphics::ProgramStoresThroughAddresses(result) == !clamped, name + (clamped ? ": taken for a program that may write guest memory" : ": taken for a program that never writes guest memory"));
+    if (!clamped) return;
+    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(codeSpan.data()));
+    device.WaitIdle();
+    for (std::uint32_t lane = 0; lane < lanes; ++lane) {
+        const auto expected = width == 8u ? OperandA(lane) & 0xffu : OperandA(lane);
+        Require(output[lane * 8u] == expected, name + ": lane " + std::to_string(lane) + " read " + Hex(output[lane * 8u]) + " back, expected " + Hex(expected));
     }
 }
 
@@ -459,6 +506,12 @@ std::vector<Row> Rows() {
             rows.push_back(Row{target, true, static_cast<AtomicOp>(op), 32u, 0u, 32u});
         }
     }
+    for (const auto op : {AtomicOp::Swap, AtomicOp::Cmpswap, AtomicOp::Add, AtomicOp::Inc}) {
+        for (const std::uint32_t offset : {1u, 2u, 3u, 6u}) {
+            rows.push_back(Row{Target::Shared, true, op, 32u, offset, 32u});
+            rows.push_back(Row{Target::Shared, true, op, 32u, offset, 64u});
+        }
+    }
     for (const Target target : single) {
         for (std::uint32_t op = 0; op < OpNames.size(); ++op) {
             rows.push_back(Row{target, true, static_cast<AtomicOp>(op), 64u, 0u, 32u});
@@ -478,6 +531,15 @@ std::vector<Row> Rows() {
     return rows;
 }
 
+bool CrashesOldLlvmpipe(const AgcDriver::VulkanDevice& device, std::size_t part, std::size_t parts) {
+    if (parts != 14u || (part != 2u && part != 4u && part != 5u) || device.DriverId() != VK_DRIVER_ID_MESA_LLVMPIPE) return false;
+    const std::string info = device.DriverInfo();
+    const auto mesa = info.find("Mesa ");
+    unsigned major = 0, minor = 0;
+    if (mesa == std::string::npos || std::sscanf(info.c_str() + mesa, "Mesa %u.%u", &major, &minor) != 2) return false;
+    return major < 26u || (major == 26u && minor < 2u);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -494,21 +556,26 @@ int main(int argc, char** argv) {
         if (parts == 0 || part >= parts) throw std::invalid_argument("usage: [--part K/N] with K < N");
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (CrashesOldLlvmpipe(*device, part, parts)) {
+            std::printf("skipped, unproven on CPU Vulkan (llvmpipe): %s segfaults on this part before Mesa 26.2, which has the fix 63b89856\n", device->DriverInfo().c_str());
+            return VulkanTestSkipped;
+        }
         const bool wave64 = device->Target().subgroupSize >= 32u;
-        const bool int64Atomics = TargetHasCapability(device->Target(), spv::CapabilityInt64Atomics);
         GuestBlock guest;
+        for (const auto width : {8u, 32u}) {
+            for (std::uint32_t order = 0; order < 3u; ++order) RunClamped(*device, guest, width, true, order);
+            RunClamped(*device, guest, width, false, 0u);
+        }
         std::size_t checked = 0;
         std::map<std::pair<Words, std::uint32_t>, std::size_t> shaders;
         for (const Row& row : Rows()) {
             const auto shader = shaders.emplace(std::pair{Kernel(row), row.waveSize}, shaders.size()).first->second;
             if (shader % parts != part) continue;
             if (row.waveSize == 64u && !wave64) continue;
-            if (row.atomic && row.width == 64u && !int64Atomics) continue;
             Run(*device, row, guest);
             ++checked;
         }
         if (!wave64) std::printf("skipped the wave64 rows, subgroup size %u cannot hold a wave64 in two lanes\n", device->Target().subgroupSize);
-        if (!int64Atomics) std::puts("skipped the 64-bit atomic rows, the device has no shaderBufferInt64Atomics");
         std::printf("flat aperture rows checked: %zu\n", checked);
         std::puts("flat aperture tests passed");
         return 0;

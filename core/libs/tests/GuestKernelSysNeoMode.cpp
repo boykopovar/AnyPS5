@@ -1,6 +1,7 @@
 #include "prx/libkernel_sys/libkernel_sys.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "SceTypes.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +17,7 @@ namespace {
 
 constexpr std::int32_t SupportNeoMode = 0x00800000;
 constexpr std::int32_t SupportPsVrAndEnterCross = 0x00004002;
+constexpr std::uint32_t ApplicationCategoryType = 0x00010000;
 
 struct Entry {
     std::string key;
@@ -90,7 +92,7 @@ void WriteParamSfo(const std::filesystem::path& directory, const std::vector<Ent
 
 void WriteParamJson(const std::filesystem::path& directory) {
     std::ofstream file(Metadata(directory) / "param.json");
-    file << R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}}})";
+    file << R"({"titleId":"PPSA00000","applicationCategoryType":65536,"localizedParameters":{"en-US":{"titleName":"Example"}}})";
     Require(static_cast<bool>(file), "cannot write the param.json fixture");
 }
 
@@ -103,21 +105,20 @@ bool Throws(std::string_view expected) {
     return false;
 }
 
-int RunSelf(const char* program, std::string_view mode, const std::filesystem::path& directory) {
-    const std::string arguments = "\"" + std::string(program) + "\" " + std::string(mode) + " \"" + directory.string() + "\"";
+int RunSelf(const std::filesystem::path& program, std::string_view mode, const std::filesystem::path& directory) {
 #ifdef _WIN32
-    const std::string command = "\"" + arguments + "\"";
+    const std::wstring arguments = L"\"" + program.native() + L"\" " + std::filesystem::path(std::string(mode)).native() + L" \"" + directory.native() + L"\"";
+    return _wsystem((L"\"" + arguments + L"\"").c_str());
 #else
-    const std::string command = arguments;
+    return std::system(("\"" + program.string() + "\" " + std::string(mode) + " \"" + directory.string() + "\"").c_str());
 #endif
-    return std::system(command.c_str());
 }
 
 }
 
 int main(int argc, char** argv) {
     if (argc == 3) {
-        std::filesystem::current_path(argv[2]);
+        std::filesystem::current_path(ArgumentPath(argv, 2));
         const std::string_view mode = argv[1];
         if (mode == "--neo") {
             Require(sceKernelIsNeoMode() == 1, "a title with the Neo-mode bit is not in Neo mode");
@@ -137,10 +138,27 @@ int main(int argc, char** argv) {
             Require(Throws("param.json or param.sfo not found"), "a title without metadata did not throw");
             return 0;
         }
+        if (mode == "--category") {
+            std::uint32_t categoryType = 0;
+            Require(sceKernelGetAppCategoryType(getpid_nid_postfix(), &categoryType) == 0, "current-process category lookup failed");
+            Require(categoryType == ApplicationCategoryType, "current-process category type was not read from param.json");
+            Require(sceKernelGetAppCategoryType(getpid_nid_postfix() + 1, &categoryType) == static_cast<int>(0x80020003), "a different process id is not ESRCH");
+            Require(categoryType == ApplicationCategoryType, "an unused pid wrote the output");
+            return 0;
+        }
+        if (mode == "--category-unavailable") {
+            std::uint32_t categoryType = 0;
+            bool unavailable = false;
+            try { static_cast<void>(sceKernelGetAppCategoryType(getpid_nid_postfix(), &categoryType)); }
+            catch (const std::runtime_error&) { unavailable = true; }
+            Require(unavailable, "category lookup without param.json category metadata did not throw");
+            return 0;
+        }
         return 1;
     }
 
-    const auto root = std::filesystem::temp_directory_path() / ("guest_kernel_sys_neo_mode_" + std::to_string(getpid_nid_postfix()));
+    auto root = std::filesystem::temp_directory_path() / ("guest_kernel_sys_neo_mode_" + std::to_string(getpid_nid_postfix()));
+    root += u8"_\u00e9\u6e2c";
     std::filesystem::remove_all(root);
     const struct {
         const char* name;
@@ -163,8 +181,14 @@ int main(int argc, char** argv) {
         std::filesystem::create_directories(directory);
         if (test.paramSfo) WriteParamSfo(directory, test.attribute);
         if (test.paramJson) WriteParamJson(directory);
-        if (RunSelf(argv[0], test.mode, directory) != 0) {
+        if (RunSelf(ArgumentPath(argv, 0), test.mode, directory) != 0) {
             std::fprintf(stderr, "KERNEL SYS NEO MODE: case failed: %s\n", test.failure);
+            std::filesystem::remove_all(root);
+            return 1;
+        }
+        const auto categoryMode = test.paramJson ? "--category" : "--category-unavailable";
+        if (RunSelf(ArgumentPath(argv, 0), categoryMode, directory) != 0) {
+            std::fprintf(stderr, "KERNEL SYS NEO MODE: category case failed: %s\n", test.failure);
             std::filesystem::remove_all(root);
             return 1;
         }

@@ -1,5 +1,6 @@
 #include "prx/libSceConvertKeycode/include/Api.hpp"
 #include "SceTypes.hpp"
+#include "prx/libSceUserService/UserService.hpp"
 #include "ProcessParametersFixture.hpp"
 #include <array>
 #include <cstddef>
@@ -9,14 +10,15 @@
 
 int main(int argc, char** argv) {
 #ifdef _WIN32
-    if (_putenv_s("ANYPS5_LANGUAGE", "") != 0) return 2;
+    if (_putenv_s("ANYPS5_LANGUAGE", "1") != 0) return 2;
 #else
-    if (::unsetenv("ANYPS5_LANGUAGE") != 0) return 2;
+    if (::setenv("ANYPS5_LANGUAGE", "1", 1) != 0) return 2;
 #endif
     static std::array<std::byte, 64> process{};
     constexpr std::uint32_t sdkVersion = 0x09000000u;
     std::memcpy(process.data() + 16, &sdkVersion, sizeof(sdkVersion));
     if (!ProcessParametersFixture::Install(process.data(), process.size())) return 2;
+    if (sceUserServiceInitialize(nullptr) != USER_SERVICE_OK) return 2;
     std::uint32_t type = 0xFFFFFFFFu;
     std::uint16_t virtualKey = 0;
     char16_t character = 0;
@@ -26,6 +28,15 @@ int main(int argc, char** argv) {
     if (sceConvertKeycodeGetCharacter(0, 0, 0, nullptr) != static_cast<int>(0x80BC0031u)) return 1;
     if (sceConvertKeycodeGetCharacter(0, 0, 0, &character) != static_cast<int>(0x80BC001Du)) return 1;
     if (sceConvertKeycodeGetCharacter(0, 0, 40, &character) != static_cast<int>(0x80BC001Du)) return 1;
+    KeyboardData validKeyData{};
+    validKeyData.length = 1;
+    validKeyData.key_code[0] = 4;
+    if (sceConvertKeycodeGetCharacterFromKeyboardData(nullptr, 0, 0, 1, &character) != static_cast<int>(0x80BC0031u)) return 1;
+    if (sceConvertKeycodeGetCharacterFromKeyboardData(&validKeyData, 0, 0, 1, nullptr) != static_cast<int>(0x80BC0031u)) return 1;
+    if (sceConvertKeycodeGetCharacterFromKeyboardData(&validKeyData, -1, 0, 1, &character) != static_cast<int>(0x80BC0030u)) return 1;
+    if (sceConvertKeycodeGetCharacterFromKeyboardData(&validKeyData, 1, 0, 1, &character) != static_cast<int>(0x80BC0030u)) return 1;
+    if (sceConvertKeycodeGetCharacterFromKeyboardData(&validKeyData, 0, 0, 0, &character) != static_cast<int>(0x80BC001Du)) return 1;
+    if (sceConvertKeycodeGetCharacterFromKeyboardData(&validKeyData, 0, 0, 40, &character) != static_cast<int>(0x80BC001Du)) return 1;
     if (sceConvertKeycodeGetImeKeyboardType(0x10000000, nullptr) != static_cast<int>(0x80BC0031u)) return 1;
     if (argc > 1 && std::strcmp(argv[1], "ps4") == 0) {
         constexpr int rejected = static_cast<int>(0x80BC001Du);

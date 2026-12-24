@@ -53,6 +53,7 @@ struct MemoryInfo {
     bool flushDenormals = false;
     bool flushDenormalResults = false;
     bool descriptorWebArm = false;
+    bool orderedConditionalExchange = false;
 
     bool operator==(const MemoryInfo& other) const = default;
 };

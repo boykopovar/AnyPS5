@@ -1,0 +1,476 @@
+import argparse
+import errno
+import io
+import json
+import os
+import re
+import sys
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path, PureWindowsPath
+
+
+ROOT = Path(__file__).resolve().parent.parent
+PRX_DIR = ROOT / "core" / "libs" / "prx"
+
+SOURCE_EXTENSIONS = (".cpp", ".hpp", ".h", ".c")
+SKIP_DIRS = {"test", "tests", "build", ".git", "3rdparty"}
+
+ERROR_VALUE = r"(0[xX]8[0-9A-Fa-f]{7}|-[1-9][0-9]{9}|SceKernelError\([0-9]{1,5}\)|SCE_KERNEL_ERROR_[A-Z0-9_]+)[uUlL]*"
+VALUE_EXPR = rf"(?:static_cast<[^>]+>\s*\(\s*|\(\s*(?:unsigned\s+|signed\s+|std::)?(?:int|int32_t|uint32_t|long)\s*\)\s*|\(\s*)?{ERROR_VALUE}\s*\)?"
+
+CONST_DECL = re.compile(
+    rf"^\s*(?:inline\s+)?(?:static\s+)?(?:constexpr|const)\s+[A-Za-z0-9_:\s<>]+\b"
+    rf"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*{VALUE_EXPR}\s*;\s*$"
+)
+DEFINE_DECL = re.compile(
+    rf"^\s*#\s*define\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s+\(?\s*{VALUE_EXPR}\s*\)?\s*$"
+)
+ENUM_DECL = re.compile(
+    rf"^\s*(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*{VALUE_EXPR}\s*,?\s*$"
+)
+
+ERROR_NAME_TOKEN = re.compile(
+    r"(?:^|_)ERR(?:OR|NO)?(?:_|$)|(?:^|[a-z0-9])Err(?:or|no)?(?:[A-Z0-9_]|$)"
+)
+
+
+@dataclass(frozen=True)
+class ErrorDefinition:
+    code: int
+    name: str
+    library: str
+    path: str
+    line: int
+
+    @property
+    def hex_code(self):
+        return f"0x{self.code:08X}"
+
+    @property
+    def signed_code(self):
+        return to_signed_int32(self.code)
+
+    @property
+    def facility(self):
+        return (self.code >> 16) & 0x0FFF
+
+    @property
+    def subcode(self):
+        return self.code & 0xFFFF
+
+    def to_dict(self):
+        return {
+            "code": self.hex_code,
+            "signed": self.signed_code,
+            "facility": f"0x{self.facility:03X}",
+            "subcode": f"0x{self.subcode:04X}",
+            "name": self.name,
+            "library": self.library,
+            "path": self.path,
+            "line": self.line,
+        }
+
+
+def to_signed_int32(value):
+    unsigned = value & 0xFFFFFFFF
+    return unsigned - 0x100000000 if unsigned & 0x80000000 else unsigned
+
+
+def is_error_identifier(name):
+    if name.startswith(("SCE_", "INVALID_", "NOT_")):
+        return True
+    return ERROR_NAME_TOKEN.search(name) is not None
+
+
+def parse_error_code(text):
+    raw = text.strip()
+    if not raw:
+        return None
+    if re.fullmatch(r"0[xX][0-9A-Fa-f]{1,8}", raw):
+        return int(raw, 16)
+    if re.fullmatch(r"[0-9A-Fa-f]{8}", raw) and any(ch in "abcdefABCDEF" for ch in raw):
+        return int(raw, 16)
+    if re.fullmatch(r"8[0-9A-Fa-f]{7}", raw):
+        return int(raw, 16)
+    if re.fullmatch(r"-?[0-9]+", raw):
+        value = int(raw, 10)
+        if -(1 << 31) <= value < (1 << 32):
+            return value & 0xFFFFFFFF
+    return None
+
+
+def parse_facility(text):
+    raw = text.strip()
+    if re.fullmatch(r"0[xX][0-9A-Fa-f]{1,8}", raw):
+        value = int(raw, 16)
+    elif re.fullmatch(r"[0-9A-Fa-f]{1,8}", raw):
+        value = int(raw, 16)
+    else:
+        raise ValueError(f"invalid facility value: {text!r}")
+    if 0x80000000 <= value <= 0x8FFFFFFF:
+        return (value >> 16) & 0x0FFF
+    if 0x8000 <= value <= 0x8FFF:
+        return value & 0x0FFF
+    if 0 <= value <= 0x0FFF:
+        return value
+    raise ValueError(f"facility out of range (expected 0x000..0xFFF or 0x8XXX): {text!r}")
+
+
+def decode_code(code):
+    unsigned = code & 0xFFFFFFFF
+    return {
+        "code": f"0x{unsigned:08X}",
+        "unsigned": unsigned,
+        "signed": to_signed_int32(unsigned),
+        "is_error": bool(unsigned & 0x80000000),
+        "category": (unsigned >> 28) & 0x7,
+        "facility": f"0x{(unsigned >> 16) & 0x0FFF:03X}",
+        "facility_prefix": f"0x{(unsigned >> 16) & 0xFFFF:04X}",
+        "subcode": f"0x{unsigned & 0xFFFF:04X}",
+    }
+
+
+def library_for_path(path, prx_root):
+    flavor = PureWindowsPath if os.name == "nt" else Path
+    try:
+        relative = flavor(str(path)).relative_to(flavor(str(prx_root)))
+    except ValueError:
+        return path.parent.name
+    return relative.parts[0] if relative.parts else prx_root.name
+
+
+def scan_file(path, prx_root, repo_root):
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    library = library_for_path(path, prx_root)
+    try:
+        rel_path = path.relative_to(repo_root).as_posix()
+    except ValueError:
+        rel_path = path.as_posix()
+    results = []
+    kernel = {}
+    for line_no, line in enumerate(text.splitlines(), 1):
+        line = line.partition("//")[0]
+        if not any(token in line for token in ("0x8", "0X8", "-", "SCE_KERNEL_ERROR_")):
+            continue
+        match = CONST_DECL.match(line) or DEFINE_DECL.match(line) or ENUM_DECL.match(line)
+        if match is None:
+            continue
+        name = match.group("name")
+        value = match.group(2)
+        if value.startswith("SceKernelError("):
+            number = int(value.removeprefix("SceKernelError(").removesuffix(")"))
+            if number > 0xffff:
+                continue
+            code = 0x80020000 | number
+        elif value.startswith("SCE_KERNEL_ERROR_"):
+            if value not in kernel:
+                continue
+            code = kernel[value]
+        else:
+            code = parse_error_code(value)
+        if code is None or not 0x80000000 < code <= 0x8fffffff:
+            continue
+        if name.startswith("SCE_KERNEL_ERROR_"):
+            kernel[name] = code
+        if not is_error_identifier(name):
+            continue
+        results.append(ErrorDefinition(code, name, library, rel_path, line_no))
+    return results
+
+
+def scan_definitions(prx_root, repo_root=None):
+    root = Path(prx_root)
+    base = Path(repo_root) if repo_root is not None else root
+    definitions = []
+    if not root.exists():
+        return definitions
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d.lower() not in SKIP_DIRS)
+        for filename in sorted(filenames):
+            if not filename.endswith(SOURCE_EXTENSIONS):
+                continue
+            definitions.extend(scan_file(Path(dirpath) / filename, root, base))
+    return definitions
+
+
+def build_facilities(definitions):
+    grouped = defaultdict(lambda: {"libraries": set(), "codes": set(), "definitions": 0})
+    for item in definitions:
+        entry = grouped[item.facility]
+        entry["libraries"].add(item.library)
+        entry["codes"].add(item.code)
+        entry["definitions"] += 1
+    rows = []
+    for facility in sorted(grouped):
+        entry = grouped[facility]
+        rows.append({
+            "facility": f"0x{facility:03X}",
+            "prefix": f"0x{0x8000 | facility:04X}",
+            "unique_codes": len(entry["codes"]),
+            "definitions": entry["definitions"],
+            "libraries": sorted(entry["libraries"]),
+        })
+    return rows
+
+
+def find_conflicts(definitions):
+    by_name = defaultdict(list)
+    by_code_in_lib = defaultdict(list)
+    for item in definitions:
+        key = (None, item.name) if item.name.startswith("SCE_") else (item.library, item.name)
+        by_name[key].append(item)
+        by_code_in_lib[(item.library, item.code)].append(item)
+
+    name_conflicts = []
+    for (library, name) in sorted(by_name, key=lambda pair: (pair[0] or "", pair[1])):
+        entries = by_name[(library, name)]
+        codes = sorted({entry.code for entry in entries})
+        if len(codes) > 1:
+            conflict = {
+                "name": name,
+                "codes": [f"0x{code:08X}" for code in codes],
+                "definitions": [entry.to_dict() for entry in entries],
+            }
+            if library is not None:
+                conflict["library"] = library
+            name_conflicts.append(conflict)
+
+    code_conflicts = []
+    for (library, code) in sorted(by_code_in_lib):
+        entries = by_code_in_lib[(library, code)]
+        names = sorted({entry.name for entry in entries})
+        if len(names) > 1:
+            code_conflicts.append({
+                "library": library,
+                "code": f"0x{code:08X}",
+                "names": names,
+                "definitions": [entry.to_dict() for entry in entries],
+            })
+
+    return {"name_conflicts": name_conflicts, "code_conflicts": code_conflicts}
+
+
+def filter_definitions(definitions, *, library=None, facility=None):
+    result = definitions
+    if library is not None:
+        needle = library.lower()
+        result = [item for item in result if needle in item.library.lower()]
+    if facility is not None:
+        result = [item for item in result if item.facility == facility]
+    return result
+
+
+def query_code(definitions, code):
+    decoded = decode_code(code)
+    exact = [item for item in definitions if item.code == (code & 0xFFFFFFFF)]
+    facility = (code >> 16) & 0x0FFF
+    facility_defs = [item for item in definitions if item.facility == facility]
+    facility_libraries = sorted({item.library for item in facility_defs})
+    return {
+        "kind": "code",
+        "decoded": decoded,
+        "matches": [item.to_dict() for item in exact],
+        "facility_libraries": facility_libraries,
+        "facility_code_count": len({item.code for item in facility_defs}),
+    }
+
+
+def query_name(definitions, pattern):
+    needle = pattern.lower()
+    matches = [item for item in definitions if needle in item.name.lower()]
+    return {
+        "kind": "name",
+        "query": pattern,
+        "matches": [item.to_dict() for item in matches],
+    }
+
+
+def render_code_result(result):
+    decoded = result["decoded"]
+    lines = [
+        f"{decoded['code']} (signed {decoded['signed']}, facility {decoded['facility']}, subcode {decoded['subcode']})"
+    ]
+    matches = result["matches"]
+    if matches:
+        for item in matches:
+            lines.append(f"  {item['name']}  [{item['library']}]  {item['path']}:{item['line']}")
+    else:
+        if result["facility_libraries"]:
+            libs = ", ".join(result["facility_libraries"])
+            lines.append(
+                f"  No exact definition found; facility {decoded['facility']} is used by "
+                f"{libs} ({result['facility_code_count']} unique codes)."
+            )
+        else:
+            lines.append("  No matching definition or known facility found.")
+    return "\n".join(lines)
+
+
+def render_name_result(result):
+    matches = result["matches"]
+    lines = [f"Name search: {result['query']} ({len(matches)} match{'es' if len(matches) != 1 else ''})"]
+    if not matches:
+        lines.append("  No matching error definitions found.")
+        return "\n".join(lines)
+    for item in matches:
+        lines.append(
+            f"  {item['code']} ({item['signed']})  {item['name']}  [{item['library']}]  {item['path']}:{item['line']}"
+        )
+    return "\n".join(lines)
+
+
+def render_facilities(rows):
+    if not rows:
+        return "No SCE error facilities found."
+    lines = [f"Found {len(rows)} SCE error facilities:"]
+    for row in rows:
+        libs = ", ".join(row["libraries"])
+        lines.append(f"  {row['prefix']} ({row['facility']})  {row['unique_codes']:3d} codes  {libs}")
+    return "\n".join(lines)
+
+
+def render_conflicts(report):
+    name_conflicts = report["name_conflicts"]
+    code_conflicts = report["code_conflicts"]
+    lines = []
+    if not name_conflicts and not code_conflicts:
+        return "No error code conflicts found."
+    if name_conflicts:
+        lines.append(f"Name conflicts ({len(name_conflicts)}):")
+        for item in name_conflicts:
+            lines.append(f"  {item['name']} -> {', '.join(item['codes'])}")
+            for defn in item["definitions"]:
+                lines.append(f"    {defn['code']}  [{defn['library']}]  {defn['path']}:{defn['line']}")
+    if code_conflicts:
+        lines.append(f"Same-library code aliases ({len(code_conflicts)}):")
+        for item in code_conflicts:
+            lines.append(f"  [{item['library']}] {item['code']} -> {', '.join(item['names'])}")
+            for defn in item["definitions"]:
+                lines.append(f"    {defn['name']}  {defn['path']}:{defn['line']}")
+    return "\n".join(lines)
+
+
+def render_listing(definitions):
+    if not definitions:
+        return "No matching error definitions found."
+    lines = [f"Found {len(definitions)} error definition{'s' if len(definitions) != 1 else ''}:"]
+    for item in definitions:
+        lines.append(
+            f"  {item.hex_code} ({item.signed_code})  {item.name}  [{item.library}]  {item.path}:{item.line}"
+        )
+    return "\n".join(lines)
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
+def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
+    parser = argparse.ArgumentParser(
+        description="decode and search PlayStation SCE error codes defined in core/libs/prx"
+    )
+    parser.add_argument(
+        "queries",
+        nargs="*",
+        help="error code (hex like 0x80020016 or signed int like -2147352554) or name substring",
+    )
+    parser.add_argument("--library", help="filter by PRX library name substring")
+    parser.add_argument("--facility", help="filter by facility (e.g. 0x002, 0x8002, or 0x80020016)")
+    parser.add_argument("--facilities", action="store_true", help="list all discovered error facilities")
+    parser.add_argument("--conflicts", action="store_true", help="report conflicting names or same-library code aliases")
+    parser.add_argument("--root", type=Path, default=PRX_DIR, help="PRX directory to scan (default: core/libs/prx)")
+    parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    args = parser.parse_args(argv)
+
+    facility_filter = None
+    if args.facility is not None:
+        try:
+            facility_filter = parse_facility(args.facility)
+        except ValueError as error:
+            parser.error(str(error))
+
+    if not args.root.is_dir():
+        parser.error(f"scan root must be an existing directory: {args.root}")
+    repo_root = ROOT if args.root.resolve() == PRX_DIR.resolve() else args.root
+    definitions = filter_definitions(
+        scan_definitions(args.root, repo_root),
+        library=args.library,
+        facility=facility_filter,
+    )
+
+    if args.facilities:
+        rows = build_facilities(definitions)
+        if args.json:
+            write_stdout(json.dumps(rows, indent=2) + "\n")
+        else:
+            write_stdout(render_facilities(rows) + "\n")
+        return 0
+
+    if args.conflicts:
+        report = find_conflicts(definitions)
+        if args.json:
+            write_stdout(json.dumps(report, indent=2) + "\n")
+        else:
+            write_stdout(render_conflicts(report) + "\n")
+        return 0
+
+    if not args.queries:
+        if args.library is None and facility_filter is None:
+            parser.error("provide a query, --library, --facility, --facilities, or --conflicts")
+        if args.json:
+            write_stdout(json.dumps([item.to_dict() for item in definitions], indent=2) + "\n")
+        else:
+            write_stdout(render_listing(definitions) + "\n")
+        return 0
+
+    results = []
+    for query in args.queries:
+        code = parse_error_code(query)
+        if code is not None:
+            results.append(query_code(definitions, code))
+        else:
+            results.append(query_name(definitions, query))
+
+    if args.json:
+        write_stdout(json.dumps(results, indent=2) + "\n")
+    else:
+        rendered = [
+            render_code_result(item) if item["kind"] == "code" else render_name_result(item)
+            for item in results
+        ]
+        write_stdout("\n\n".join(rendered) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

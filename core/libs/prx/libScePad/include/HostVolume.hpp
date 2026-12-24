@@ -13,6 +13,7 @@ public:
     int Volume() const { return volume; }
     bool Muted() const { return muted; }
     bool MuteOnFocusLoss() const { return muteOnFocusLoss; }
+    bool Focused() const { return focused; }
     bool FocusMuted() const { return muteOnFocusLoss && !focused; }
 
     bool Silent() const { return muted || FocusMuted(); }
@@ -24,15 +25,15 @@ public:
     }
 
     bool SetMuteOnFocusLoss(bool enabled) {
-        const bool before = FocusMuted();
+        const bool before = Silent();
         muteOnFocusLoss = enabled;
-        return before != FocusMuted();
+        return before != Silent();
     }
 
     bool FocusChanged(bool hasFocus) {
-        const bool before = FocusMuted();
+        const bool before = Silent();
         focused = hasFocus;
-        return before != FocusMuted();
+        return before != Silent();
     }
 
     bool SetVolume(int value) {

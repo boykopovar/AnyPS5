@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import io
 import os
 import stat
@@ -60,9 +61,16 @@ class StubgenTests(unittest.TestCase):
         expected = stubgen.generate("libSceAmpr", nids, {})
         self.assertIn("sceAmprUnknown00", expected[0])
         self.assertIn("core/libs/prx/libSceAmpr/", expected[1])
-        for spelling in ("libSceAmpr.prx", "libSceAmpr.PRX"):
+        for spelling in ("libSceAmpr.prx", "libSceAmpr.PRX", "libSceAmpr.sprx", "libSceAmpr.SPRX"):
             with self.subTest(spelling=spelling):
                 self.assertEqual(stubgen.generate(spelling, nids, {}), expected)
+
+    def test_strip_nid_token_drops_bom_comments_and_trailing_fields(self):
+        self.assertEqual(stubgen.strip_nid_token("\ufeffAAAAAAAAAAA\n"), "AAAAAAAAAAA")
+        self.assertEqual(stubgen.strip_nid_token("  BBBBBBBBBBB  # note"), "BBBBBBBBBBB")
+        self.assertEqual(stubgen.strip_nid_token("CCCCCCCCCCC name extra"), "CCCCCCCCCCC")
+        for blank in ("", "   ", "# whole line", "  # indented", "\ufeff"):
+            self.assertEqual(stubgen.strip_nid_token(blank), "")
 
 
 class StubGeneratorTests(unittest.TestCase):
@@ -199,6 +207,17 @@ class StubGeneratorTests(unittest.TestCase):
             self.assertEqual(stubgen.parse_db(path),
                              {"AAAAAAAAAAA": "sceGood", "BBBBBBBBBBB": "sceOther", "+CCCCCCCCCC": "scePlus"})
 
+    def test_duplicate_database_rows_prefer_the_hash_verified_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "names.txt"
+            for rows in (("AqXeRqGAdKE badAlias", "AqXeRqGAdKE sceExample"),
+                         ("AqXeRqGAdKE sceExample", "AqXeRqGAdKE badAlias")):
+                with self.subTest(rows=rows):
+                    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+                    self.assertEqual(stubgen.parse_db(path), {"AqXeRqGAdKE": "sceExample"})
+            path.write_text("AAAAAAAAAAA sceFirst\nAAAAAAAAAAA sceSecond\n", encoding="utf-8")
+            self.assertEqual(stubgen.parse_db(path), {"AAAAAAAAAAA": "sceFirst"})
+
     def test_malformed_database_reaches_the_cli_as_an_error(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -253,6 +272,137 @@ class StubGeneratorTests(unittest.TestCase):
 
 
 class ReadOnlyOutputTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows sharing locks prevent replacing open files")
+    def test_windows_second_output_sharing_lock_restores_first(self):
+        import ctypes
+        from ctypes import wintypes
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            nids, code, debt = root / "nids.txt", root / "Export.cpp", root / "debt.md"
+            nids.write_text("AAAAAAAAAAA\n", encoding="utf-8")
+            code.write_text("original code\n", encoding="utf-8")
+            debt.write_text("original debt\n", encoding="utf-8")
+            replace = os.replace
+            debt_target = debt.resolve()
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateFileW.argtypes = (
+                wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+            )
+            kernel32.CreateFileW.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            file_read_attributes = 0x80
+            file_share_read_write = 0x01 | 0x02
+            open_existing = 3
+            file_attribute_normal = 0x80
+
+            def lock_debt(source, destination):
+                if Path(destination).resolve() == debt_target:
+                    handle = kernel32.CreateFileW(
+                        str(debt), file_read_attributes, file_share_read_write, None,
+                        open_existing, file_attribute_normal, None,
+                    )
+                    if handle == ctypes.c_void_p(-1).value:
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    try:
+                        return replace(source, destination)
+                    finally:
+                        if not kernel32.CloseHandle(handle):
+                            raise ctypes.WinError(ctypes.get_last_error())
+                return replace(source, destination)
+
+            with patch.object(os, "replace", lock_debt), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as caught:
+                    stubgen.main(["--module", "libSceExample", "--nids", str(nids),
+                                  "--out", str(code), "--td-out", str(debt)])
+            self.assertEqual(caught.exception.code, 2)
+            self.assertEqual(code.read_text(encoding="utf-8"), "original code\n")
+            self.assertEqual(debt.read_text(encoding="utf-8"), "original debt\n")
+            self.assertEqual(set(root.iterdir()), {nids, code, debt})
+
+    def test_second_replace_failure_restores_original_outputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            nids, code, debt = root / "nids.txt", root / "Export.cpp", root / "debt.md"
+            nids.write_text("AAAAAAAAAAA\n", encoding="utf-8")
+            code.write_text("original code\n", encoding="utf-8")
+            debt.write_text("original debt\n", encoding="utf-8")
+            code.chmod(0o600)
+            modes = (code.stat().st_mode & 0o777, debt.stat().st_mode & 0o777)
+            replace = os.replace
+            debt_target = debt.resolve()
+
+            def locked_debt(source, destination):
+                if Path(destination).resolve() == debt_target:
+                    raise PermissionError("debt output became locked")
+                return replace(source, destination)
+
+            errors = io.StringIO()
+            with patch.object(os, "replace", locked_debt), contextlib.redirect_stderr(errors):
+                with self.assertRaises(SystemExit) as caught:
+                    stubgen.main(["--module", "libSceExample", "--nids", str(nids),
+                                  "--out", str(code), "--td-out", str(debt)])
+            self.assertEqual(caught.exception.code, 2)
+            self.assertIn("debt output became locked", errors.getvalue())
+            self.assertEqual(code.read_text(encoding="utf-8"), "original code\n")
+            self.assertEqual(debt.read_text(encoding="utf-8"), "original debt\n")
+            self.assertEqual((code.stat().st_mode & 0o777, debt.stat().st_mode & 0o777), modes)
+            self.assertEqual(set(root.iterdir()), {nids, code, debt})
+
+    def test_second_replace_failure_removes_new_first_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            nids, code, debt = root / "nids.txt", root / "Export.cpp", root / "debt.md"
+            nids.write_text("AAAAAAAAAAA\n", encoding="utf-8")
+            debt.write_text("original debt\n", encoding="utf-8")
+            replace = os.replace
+            debt_target = debt.resolve()
+
+            def locked_debt(source, destination):
+                if Path(destination).resolve() == debt_target:
+                    raise PermissionError("debt output became locked")
+                return replace(source, destination)
+
+            with patch.object(os, "replace", locked_debt), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as caught:
+                    stubgen.main(["--module", "libSceExample", "--nids", str(nids),
+                                  "--out", str(code), "--td-out", str(debt)])
+            self.assertEqual(caught.exception.code, 2)
+            self.assertFalse(code.exists())
+            self.assertEqual(debt.read_text(encoding="utf-8"), "original debt\n")
+            self.assertEqual(set(root.iterdir()), {nids, debt})
+
+    def test_failed_rollback_keeps_the_original_backup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            nids, code, debt = root / "nids.txt", root / "Export.cpp", root / "debt.md"
+            nids.write_text("AAAAAAAAAAA\n", encoding="utf-8")
+            code.write_text("original code\n", encoding="utf-8")
+            debt.write_text("original debt\n", encoding="utf-8")
+            replace = os.replace
+            debt_target = debt.resolve()
+            code_target = code.resolve()
+
+            def locked_outputs(source, destination):
+                target = Path(destination).resolve()
+                if target == debt_target or (target == code_target and Path(source).name.startswith(".stubgen-backup-")):
+                    raise PermissionError("output became locked")
+                return replace(source, destination)
+
+            errors = io.StringIO()
+            with patch.object(os, "replace", locked_outputs), contextlib.redirect_stderr(errors):
+                with self.assertRaises(SystemExit) as caught:
+                    stubgen.main(["--module", "libSceExample", "--nids", str(nids),
+                                  "--out", str(code), "--td-out", str(debt)])
+            self.assertEqual(caught.exception.code, 2)
+            backups = list(root.glob(".stubgen-backup-*.tmp"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_text(encoding="utf-8"), "original code\n")
+            self.assertIn(str(backups[0].resolve()), errors.getvalue())
+            self.assertEqual(debt.read_text(encoding="utf-8"), "original debt\n")
+
     def test_later_staging_failure_preserves_original_error_and_cleans_readonly_temporary(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -431,6 +581,81 @@ class SymlinkLoopTests(unittest.TestCase):
                 self.assertTrue(first.is_symlink())
                 self.assertTrue(second.is_symlink())
             self.assertFalse((root / "code.cpp").exists())
+
+
+class SanitizeIdentifierTests(unittest.TestCase):
+    def test_sanitize_identifier_replaces_and_prefixes(self):
+        import stubgen
+        self.assertEqual(stubgen.sanitize_identifier("a-b.c"), "a_b_c")
+        self.assertEqual(stubgen.sanitize_identifier("1x"), "_1x")
+        self.assertEqual(stubgen.sanitize_identifier("ok_1"), "ok_1")
+        self.assertEqual(stubgen.sanitize_identifier(""), "_")
+
+
+class ModulePrefixTests(unittest.TestCase):
+    def test_module_prefix_drops_lib_before_a_capital(self):
+        import stubgen
+        self.assertEqual(stubgen.module_prefix("libSceFoo"), "sceFoo")
+        self.assertEqual(stubgen.module_prefix("libc"), "libc")
+        self.assertEqual(stubgen.module_prefix("my-lib"), "my_lib")
+
+
+class RuntimeNameTests(unittest.TestCase):
+    def test_is_runtime_name_excludes_sce_exports(self):
+        import stubgen
+        self.assertTrue(stubgen.is_runtime_name("_init"))
+        self.assertTrue(stubgen.is_runtime_name("memcpy"))
+        self.assertFalse(stubgen.is_runtime_name("sceFoo"))
+        self.assertFalse(stubgen.is_runtime_name("SceFoo"))
+
+
+class ValidIdentTests(unittest.TestCase):
+    def test_is_valid_ident_accepts_c_identifiers_only(self):
+        import stubgen
+        self.assertTrue(stubgen.is_valid_ident("a1_"))
+        for name in ("1a", "a-b", ""):
+            self.assertFalse(stubgen.is_valid_ident(name), name)
+class TdTargetTests(unittest.TestCase):
+    def test_td_target_keeps_explicit_path_and_library(self):
+        self.assertEqual(stubgen.td_target("libSceFoo", "x/y.cpp", "libX"), ("x/y.cpp", "libX"))
+
+    def test_td_target_defaults_the_library_to_the_module_name(self):
+        path, library = stubgen.td_target("libSceFoo", "x/y.cpp", None)
+        self.assertEqual((path, library), ("x/y.cpp", "libSceFoo"))
+        path, library = stubgen.td_target("libSceFoo", None, None)
+        self.assertTrue(path.startswith("../../../core/libs/prx/libSceFoo/"))
+        self.assertEqual(library, "libSceFoo")
+
+    def test_resolved_path_returns_a_plain_file_and_follows_one_link(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "real.txt"
+            target.write_text("x", encoding="utf-8")
+            self.assertEqual(stubgen.resolved_path(target), target.resolve())
+            link = Path(directory) / "link.txt"
+            if hasattr(os, "symlink"):
+                try:
+                    os.symlink(target, link)
+                except OSError:
+                    self.skipTest("symbolic links are not available")
+                self.assertEqual(stubgen.resolved_path(link), target.resolve())
+
+    @unittest.skipIf(os.name == "nt", "symbolic link loops need POSIX symlinks here")
+    def test_resolved_path_refuses_a_symbolic_link_loop_with_eloop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            loop = Path(directory) / "loop.txt"
+            os.symlink(loop, loop)
+            with self.assertRaises(OSError) as caught:
+                stubgen.resolved_path(loop)
+            self.assertEqual(caught.exception.errno, errno.ELOOP)
+class WriteOutputsTests(unittest.TestCase):
+    def test_write_outputs_writes_each_file_and_replaces_existing_ones(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first, second = root / 'a.cpp', root / 'b.cpp'
+            first.write_text('old', encoding='utf-8')
+            stubgen.write_outputs([(first, 'new\n'), (second, 'two\n')])
+            self.assertEqual(first.read_text(encoding='utf-8'), 'new\n')
+            self.assertEqual(second.read_text(encoding='utf-8'), 'two\n')
 
 
 if __name__ == "__main__":

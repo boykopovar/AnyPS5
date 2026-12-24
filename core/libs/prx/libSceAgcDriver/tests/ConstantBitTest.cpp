@@ -126,7 +126,39 @@ bool halvesRejoin() {
     return rejoined == &word && fieldBack;
 }
 
-bool factorFieldKept(bool multiplied) {
+bool completeWave32MaskAfterDivergence() {
+    IrProgram program;
+    program.Resources().stage = IrShaderStage::Compute;
+    program.SetWaveSize(32u);
+    auto& entry = program.CreateBlock();
+    auto& left = program.CreateBlock();
+    auto& right = program.CreateBlock();
+    auto& merge = program.CreateBlock();
+    program.SetEntryBlock(entry);
+    program.BlockOrder() = {&entry, &left, &right, &merge};
+    IrBuilder builder(program);
+    builder.SetInsertionPoint(entry);
+    auto& invocation = builder.Emit(IrOpcode::GetBuiltin, IrType::U32,
+                                    {&builder.Constant(static_cast<std::uint32_t>(StageInputKind::LocalInvocationIndex)), &builder.Constant(0u)});
+    builder.BranchConditional(builder.ULessThan(invocation, builder.Constant(16u)), left, right);
+    builder.SetInsertionPoint(left);
+    builder.Branch(merge);
+    builder.SetInsertionPoint(right);
+    builder.Branch(merge);
+    builder.SetInsertionPoint(merge);
+    auto& word = builder.GetUserData(static_cast<ScalarReg>(4u));
+    auto& fallback = builder.ConstantBool(false);
+    auto& lane = builder.Emit(IrOpcode::ResolveWave32VccLane, IrType::U1, {&word, &fallback});
+    auto& zero = builder.Emit(IrOpcode::ResolveWave32VccZero, IrType::U1, {&word, &fallback});
+    auto& laneUser = builder.Emit(IrOpcode::Reference, IrType::Void, {&lane});
+    auto& zeroUser = builder.Emit(IrOpcode::Reference, IrType::Void, {&zero});
+    static_cast<void>(builder.Emit(IrOpcode::Return, IrType::Void, {}));
+    ConstantFolder{}.Fold(program);
+    return laneUser.Argument(0)->Resolve()->Opcode() == IrOpcode::INotEqual32 &&
+           zeroUser.Argument(0)->Resolve()->Opcode() == IrOpcode::IEqual32;
+}
+
+bool factorFieldKept(bool multiplied, bool negated) {
     IrProgram program;
     auto& block = program.CreateBlock();
     program.SetEntryBlock(block);
@@ -137,13 +169,14 @@ bool factorFieldKept(bool multiplied) {
     auto& sum = builder.Emit(IrOpcode::IAdd32, IrType::U32, {&builder.Constant(1u), &lane});
     auto& masked = builder.Emit(IrOpcode::BitwiseAnd32, IrType::U32, {&sum, &builder.Constant(0xffffu)});
     auto& field = builder.Emit(IrOpcode::BitFieldUExtract, IrType::U32, {&masked, &builder.Constant(0u), &builder.Constant(24u)});
-    auto& used = multiplied ? builder.IMul(field, field) : field;
+    auto& factor = negated ? builder.Emit(IrOpcode::BitwiseXor32, IrType::U32, {&field, &builder.Constant(0x8000u)}) : field;
+    auto& used = multiplied ? builder.IMul(factor, factor) : factor;
     auto& user = builder.Emit(IrOpcode::ReferenceU32, IrType::Void, {&used});
     static_cast<void>(builder.Emit(IrOpcode::Return, IrType::Void, {}));
     ConstantFolder().Fold(program);
     const IrValue* result = user.Argument(0)->Resolve();
     if (!multiplied) return result == &masked;
-    return result->Opcode() == IrOpcode::IMul32 && result->Argument(0)->Resolve() == &field && field.Opcode() == IrOpcode::BitFieldUExtract && field.Argument(0)->Resolve() == &masked;
+    return result->Opcode() == IrOpcode::IMul32 && result->Argument(0)->Resolve() == &factor && field.Opcode() == IrOpcode::BitFieldUExtract && field.Argument(0)->Resolve() == &masked;
 }
 
 bool reversesTo(std::uint32_t word, std::uint32_t expected) {
@@ -323,8 +356,10 @@ int main() {
         passed &= run("a mask under a merge of the halves reads through it", mergedHalfMask());
         passed &= run("half extractions read the half that was merged in", halfExtractions());
         passed &= run("the two halves of one word rejoin into the word", halvesRejoin());
-        passed &= run("a 24-bit field read of a value masked to 16 bits folds into the value", factorFieldKept(false));
-        passed &= run("a 24-bit field read that a multiply uses is kept, even for a factor masked to 16 bits", factorFieldKept(true));
+        passed &= run("complete Wave32 words resolve after divergent control flow", completeWave32MaskAfterDivergence());
+        passed &= run("a 24-bit field read of a value masked to 16 bits folds into the value", factorFieldKept(false, false));
+        passed &= run("a 24-bit field read that a multiply uses is kept, even for a factor masked to 16 bits", factorFieldKept(true, false));
+        passed &= run("a 24-bit field read that a multiply uses through a negating xor is kept, even for a factor masked to 16 bits", factorFieldKept(true, true));
         return passed ? 0 : 1;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
