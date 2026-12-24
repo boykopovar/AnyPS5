@@ -2474,6 +2474,49 @@ static int NoteConnectError(Socket& socket) {
     socket.connecting = host == WSAEWOULDBLOCK || (socket.connecting && host == WSAEALREADY);
     return error;
 }
+static bool SetNonBlockingByGuest(Socket& socket) {
+    std::lock_guard lock(socket.modeMutex);
+    return socket.options.nonblocking;
+}
+static int SetHostNonBlocking(const Socket& socket, unsigned long nonblocking) {
+    return ::ioctlsocket(socket.value, FIONBIO, &nonblocking);
+}
+static int WaitForConnect(const Socket& socket) {
+    int ready = 0;
+    while (ready == 0) {
+        fd_set writable;
+        fd_set failed;
+        FD_ZERO(&writable);
+        FD_ZERO(&failed);
+        FD_SET(socket.value, &writable);
+        FD_SET(socket.value, &failed);
+        const timeval slice{0, SocketCloseCheckMilliseconds * 1000};
+        ready = ::select(0, nullptr, &writable, &failed, &slice);
+        if (ready == 0) TimedWait::ReapDeliveryDrain();
+    }
+    int error = 0;
+    int size = sizeof(error);
+    if (ready < 0 || ::getsockopt(socket.value, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &size) != 0) return ::WSAGetLastError();
+    return error;
+}
+static int ConnectStream(Socket& socket, const sockaddr* address, socklen_t size) {
+    if (SetNonBlockingByGuest(socket) || SetHostNonBlocking(socket, 1) != 0) return ::connect(socket.value, address, size);
+    int error = ::connect(socket.value, address, size) == 0 ? 0 : ::WSAGetLastError();
+    if (error == WSAEWOULDBLOCK) error = WaitForConnect(socket);
+    {
+        std::lock_guard lock(socket.modeMutex);
+        if (!socket.options.nonblocking) static_cast<void>(SetHostNonBlocking(socket, 0));
+    }
+    ::WSASetLastError(error);
+    return error == 0 ? 0 : -1;
+}
+static void WaitForAccept(Socket& listener) {
+    if (SetNonBlockingByGuest(listener) || !Listening(listener)) return;
+    NativePollDescriptor entry{};
+    entry.fd = listener.value;
+    entry.events = POLLRDNORM;
+    while (::WSAPoll(&entry, 1, SocketCloseCheckMilliseconds) == 0) TimedWait::ReapDeliveryDrain();
+}
 #endif
 int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint32_t length) {
     if (const int error = AddressLengthError(address, length)) return Fail(error);
@@ -2526,7 +2569,13 @@ int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint
         if (const auto hook = g_connectStartForTests.load()) hook(descriptor);
     }
 #endif
-    if (::connect(socket->value, reinterpret_cast<sockaddr*>(&native), size)) {
+#ifdef _WIN32
+    const bool stream = socket->type == 1 && socket->family != GuestUnix;
+    const int connected = stream ? ConnectStream(*socket, reinterpret_cast<sockaddr*>(&native), size) : ::connect(socket->value, reinterpret_cast<sockaddr*>(&native), size);
+#else
+    const int connected = ::connect(socket->value, reinterpret_cast<sockaddr*>(&native), size);
+#endif
+    if (connected != 0) {
 #ifdef _WIN32
         if (socket->type == 1) return Fail(NoteConnectError(*socket));
 #elif defined(__APPLE__)
@@ -2622,6 +2671,9 @@ int APS5_VABI accept_nid_postfix(int descriptor, void* address, std::uint32_t* l
     if (listener->type != 1) return Fail(22);
     sockaddr_storage peer{};
     socklen_t size = sizeof(peer);
+#ifdef _WIN32
+    WaitForAccept(*listener);
+#endif
     const auto native = ::accept(listener->value, address ? reinterpret_cast<sockaddr*>(&peer) : nullptr,
         address ? &size : nullptr);
     if (native == Invalid) return Fail(NativeError());
