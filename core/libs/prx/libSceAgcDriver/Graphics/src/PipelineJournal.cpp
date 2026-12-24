@@ -1,6 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
-#include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
+#include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
@@ -24,6 +24,7 @@
 #include <mutex>
 #include <set>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -50,7 +51,7 @@ static_assert(sizeof(VkStencilOpState) == 28, "VkStencilOpState changed: update 
 static_assert(sizeof(VkVertexInputBindingDescription) == 12, "VkVertexInputBindingDescription changed: update the recipe codec");
 static_assert(sizeof(VkVertexInputAttributeDescription) == 16, "VkVertexInputAttributeDescription changed: update the recipe codec");
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
-static_assert(sizeof(State) == 1048, "State changed: update CanonicalPipelineState and the recipe codec");
+static_assert(sizeof(State) == 1072, "State changed: update CanonicalPipelineState and the recipe codec");
 static_assert(sizeof(ShaderStages) == 172, "ShaderStages changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfiguration changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update the recipe codec");
@@ -1430,7 +1431,7 @@ public:
         Wait();
     }
 
-    void Cancel() override { cancelled.store(true, std::memory_order_relaxed); }
+    void Cancel() override { stop.request_stop(); }
 
     void Wait() override {
         for (auto& worker : workers) {
@@ -1472,7 +1473,7 @@ private:
                         auto& left = entry.kind == ComputeRecord ? computeLeft : graphicsLeft;
                         if (left != 0) {
                             --left;
-                            if (traced && !cancelled.load(std::memory_order_relaxed)) TracePipelineId("load", entryId(entry).data(), "skipped", "(replay cap)");
+                            if (traced && !stop.stop_requested()) TracePipelineId("load", entryId(entry).data(), "skipped", "(replay cap)");
                             continue;
                         }
                         kept.push_back(std::move(entry));
@@ -1481,7 +1482,7 @@ private:
                 }
                 if (traced) {
                     for (const auto& entry : journal.entries) {
-                        if (cancelled.load(std::memory_order_relaxed)) break;
+                        if (stop.stop_requested()) break;
                         TracePipelineId("load", entryId(entry).data(), "pending");
                     }
                 }
@@ -1494,7 +1495,7 @@ private:
             }
         });
         for (;;) {
-            if (cancelled.load(std::memory_order_relaxed)) break;
+            if (stop.stop_requested()) break;
             const auto index = cursor.fetch_add(1, std::memory_order_relaxed);
             if (index >= loaded.entries.size()) break;
             try {
@@ -1576,7 +1577,7 @@ private:
                 outcome("rejected", result == nullptr ? "(module unreadable)" : "(no bindless heap)");
                 return;
             }
-            switch (hooks.compute(*result, entry.pushConstants)) {
+            switch (hooks.compute(*result, entry.pushConstants, stop.get_token())) {
                 case ComputePipelineReplayStatus::Built:
                     counters.compute.fetch_add(1, std::memory_order_relaxed);
                     outcome("built");
@@ -1595,6 +1596,9 @@ private:
                 case ComputePipelineReplayStatus::MemoryRefused:
                     counters.memoryRefused.fetch_add(1, std::memory_order_relaxed);
                     outcome("refused", "(host memory)");
+                    break;
+                case ComputePipelineReplayStatus::Cancelled:
+                    outcome("cancelled");
                     break;
             }
             return;
@@ -1635,18 +1639,27 @@ private:
             shaders.push_back({entry.graphics.stages[index].stage, result.get(), entry.graphics.stages[index].pushConstantOffset});
             results.push_back(std::move(result));
         }
-        std::uint64_t spirvBytes = 0;
-        for (const auto& result : results) spirvBytes += result->spirv.size() * sizeof(std::uint32_t);
-        const CompileMemory::Background admission(PipelineCompileMemory(), spirvBytes);
-        if (!admission.Admitted()) {
-            counters.memoryRefused.fetch_add(1, std::memory_order_relaxed);
-            outcome("refused", "(host memory)");
-            return;
-        }
         const auto layouts = DescribeSetLayouts(context, shaders);
         if (!std::ranges::equal(layouts.mainKey, entry.graphics.mainLayoutKey) || !std::ranges::equal(layouts.fragmentKey, entry.graphics.fragmentLayoutKey) || layouts.layouts.split != entry.graphics.splitSets) {
             counters.rejected.fetch_add(1, std::memory_order_relaxed);
             outcome("rejected", "(set layouts)");
+            return;
+        }
+        std::uint64_t spirvBytes = 0;
+        for (const auto& result : results) spirvBytes += result->spirv.size() * sizeof(std::uint32_t);
+        const CompileBudget::Hold hold(BackgroundCompileBudget(context.driverId), spirvBytes, stop.get_token());
+        if (!hold.Admitted()) {
+            outcome("cancelled");
+            return;
+        }
+        const CompileMemory::Background admission(PipelineCompileMemory(context.compileMemory), spirvBytes, stop.get_token());
+        if (stop.stop_requested()) {
+            outcome("cancelled");
+            return;
+        }
+        if (!admission.Admitted()) {
+            counters.memoryRefused.fetch_add(1, std::memory_order_relaxed);
+            outcome("refused", "(host memory)");
             return;
         }
         auto disposition = PipelineStoreDisposition::Private;
@@ -1681,7 +1694,7 @@ private:
     std::size_t loadedEntries = 0;
     std::atomic<unsigned> active{0};
     std::atomic<bool> finished{false};
-    std::atomic<bool> cancelled{false};
+    std::stop_source stop;
     std::chrono::steady_clock::time_point started;
 };
 
