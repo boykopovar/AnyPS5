@@ -269,7 +269,11 @@ void testClockHeldWhileStoring() {
     };
     for (std::size_t frame = 0; frame <= CapturedFrames; ++frame) submit(frame);
     AgcDriverWaitIdle_nid_postfix();
-    check(clock.back() > clock.front(), "the title's clock stood still for all " + std::to_string(clock.size()) + " frames, also between the stores");
+    for (std::size_t frame = 1; frame < clock.size(); ++frame) {
+        check(clock[frame] > clock[frame - 1], "the title's clock stood still from the store of frame " + std::to_string(frame - 1) + " to the store of frame " + std::to_string(frame));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    check(sceKernelGetProcessTime() > clock.back(), "the title's clock stood still after the store of the last frame");
     const FrameCaptureReader reader{directory};
     const std::string key = "\"guest_clock_us\":[";
     const auto begin = reader.Header().find(key);
