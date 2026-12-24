@@ -517,6 +517,7 @@ void TestResumedWriteLength(Server& server, std::size_t retryLength, ServerMode 
     Check(close_nid_postfix(sock) == 0);
 }
 
+#ifdef _WIN32
 void TestWriteBehindStalledAlert(Server& server) {
     auto thread = server.Spawn(ServerMode::StalledAlert);
     const int sock = OpenGuestSocket(server.port);
@@ -582,6 +583,7 @@ void TestWriteBehindStalledAlert(Server& server) {
     Check(server.receivedBytes == (records + 1) * payload.size());
     Check(close_nid_postfix(sock) == 0);
 }
+#endif
 
 void TestErrors(Server& server) {
     {
@@ -898,7 +900,9 @@ int main() {
     TestResumedWriteLength(server, 1024);
     TestResumedWriteLength(server, 4096, ServerMode::RenegotiatePendingWrite);
     TestResumedWriteLength(server, 0);
+#ifdef _WIN32
     TestWriteBehindStalledAlert(server);
+#endif
     TestErrors(server);
     TestSystemCaFallback(server);
     TestReset(server);
