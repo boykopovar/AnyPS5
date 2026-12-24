@@ -50,6 +50,8 @@ constexpr int NidEcPublicKey = 408;
 constexpr int NidDsaWithSha224 = 802;
 constexpr int NidDsaWithSha256 = 803;
 constexpr int NidRsaSsaPss = 912;
+constexpr int NidX25519 = 950;
+constexpr int NidEd25519 = 952;
 
 struct Asn1Type {
     std::int32_t type;
@@ -666,6 +668,20 @@ bool ValidEcPublicKeyPoint(int curveNid, const std::vector<unsigned char>& rawKe
     }
 }
 
+bool PrintEcxPublicKey(LibreSsl::Bio* bio, int nid, const std::vector<unsigned char>& key) {
+    if (!WriteIndent(bio, 16)) return false;
+    if (!WriteBytes(bio, std::string(nid == NidEd25519 ? "Ed25519" : "X25519") + " Public-Key:\n")) return false;
+    if (!WriteIndent(bio, 16) || !WriteBytes(bio, "pub:\n")) return false;
+    for (std::size_t i = 0; i < key.size(); ++i) {
+        if (i % 15 == 0 && !WriteIndent(bio, 20)) return false;
+        std::string piece = ByteHexLower(key[i]);
+        if (i + 1 != key.size()) piece.push_back(':');
+        if (i % 15 == 14 || i + 1 == key.size()) piece.push_back('\n');
+        if (!WriteBytes(bio, piece)) return false;
+    }
+    return true;
+}
+
 bool PrintPublicKey(LibreSsl::Bio* bio, const void* guestKey, bool libressl4) {
     const std::string rsaLabel = libressl4 ? "RSA " : "";
     if (!WriteBytes(bio, "        Subject Public Key Info:\n")) return false;
@@ -746,6 +762,10 @@ bool PrintPublicKey(LibreSsl::Bio* bio, const void* guestKey, bool libressl4) {
             if (!WriteBytes(bio, std::string("NIST CURVE: ") + curve->nistName + "\n")) return false;
         }
         return true;
+    }
+    if (libressl4 && (algNid == NidX25519 || algNid == NidEd25519)) {
+        if (algor.parameter || rawKey.size() != 32) return WriteBytes(bio, "            Unable to load Public Key\n");
+        return PrintEcxPublicKey(bio, algNid, rawKey);
     }
     NotImplemented_nid_no_patch("X509_print_ex: unsupported public key algorithm");
 }
