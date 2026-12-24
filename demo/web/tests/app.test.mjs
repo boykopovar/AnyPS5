@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
-import { translate } from "../i18n.mjs";
+import { locales, translate } from "../i18n.mjs";
 
 class Element {
   children = [];
@@ -56,6 +56,7 @@ async function setup(t, name, overrides = {}) {
     window: { isSecureContext: true, Worker, WebAssembly, ReadableStream, WritableStream, crypto: { subtle: {} },
       navigator: { locks: { request: (_name, acquire) => acquire() } }, ...overrides },
     Worker,
+    localStorage: overrides.storage ?? { getItem: () => null, setItem: () => {} },
     fetch: overrides.fetch ?? (async () => ({
       ok: true,
       json: async () => ({ tag: "v1-test", platforms: { linux: { expandedBytes: 1024 }, windows: { expandedBytes: 1024 } } })
@@ -73,6 +74,34 @@ async function setup(t, name, overrides = {}) {
   await setImmediate();
   return { get, workers };
 }
+
+function selectLanguage(get, code) {
+  const selector = get("locale");
+  selector.value = code;
+  selector.onchange();
+}
+
+test("the language selector restores the preference and opens any language directly", async t => {
+  const storage = new Map([["anyps5.converter.locale", "pt-BR"]]);
+  const { get } = await setup(t, "locale-select", {
+    storage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) }
+  });
+  const selector = get("locale");
+  assert.equal(selector.hidden, false);
+  assert.equal(selector.value, "pt-BR");
+  assert.equal(document.documentElement.lang, "pt-BR");
+  assert.deepEqual(selector.children.map(option => ({
+    code: option.value, name: option.textContent, lang: option.lang, direction: option.dir
+  })), locales.map(entry => ({ ...entry, lang: entry.code })));
+
+  selectLanguage(get, "ar");
+  assert.equal(document.documentElement.lang, "ar");
+  assert.equal(document.documentElement.dir, "rtl");
+  selectLanguage(get, "es");
+  assert.equal(document.documentElement.lang, "es");
+  assert.equal(document.documentElement.dir, "ltr");
+  assert.equal(storage.get("anyps5.converter.locale"), "es");
+});
 
 async function inspect(worker, count, warnings = [{ key: "warnModulesMissing" }]) {
   for (let index = 0; index < count; index++) {
@@ -106,7 +135,7 @@ test("the unavailable folder picker explains the alternative in the active langu
   assert.equal(get("choose-folder").disabled, true);
   assert.equal(get("choose-folder").title, translate("en", "folderUnsupported"));
 
-  get("locale").onclick();
+  selectLanguage(get, "de");
 
   assert.equal(get("choose-folder").disabled, true);
   assert.equal(get("choose-folder").title, translate("de", "folderUnsupported"));
@@ -117,7 +146,7 @@ test("the visible inspection progress follows language changes", async t => {
   get("file").files = [{ name: "app.zip" }];
   get("file").onchange();
   await workers[0].onmessage({ data: { type: "progress", phase: translate("en", "inspectingFiles"), phaseKey: "inspectingFiles", completed: 1, total: 2, appName: "app.zip" } });
-  get("locale").onclick();
+  selectLanguage(get, "de");
   assert.equal(get("phase").textContent, translate("de", "inspectingFiles"));
   assert.equal(get("percent").textContent, "50%");
 });
@@ -126,7 +155,7 @@ test("later worker progress uses the active language", async t => {
   const { get, workers } = await setup(t, "locale-progress-future");
   get("file").files = [{ name: "app.zip" }];
   get("file").onchange();
-  get("locale").onclick();
+  selectLanguage(get, "de");
   await workers[0].onmessage({ data: { type: "progress", phase: translate("en", "inspectingFiles"), phaseKey: "inspectingFiles", completed: 1, total: 2, appName: "app.zip" } });
   assert.equal(get("phase").textContent, translate("de", "inspectingFiles"));
 });
@@ -138,7 +167,7 @@ test("progress labels translate for batches and native stages while log messages
   const worker = workers[0];
   await worker.onmessage({ data: { type: "progress", stage: 0, appCount: 2, appIndex: 1, appName: "second.zip" } });
   await worker.onmessage({ data: { type: "progress", message: "native log", appName: "second.zip" } });
-  get("locale").onclick();
+  selectLanguage(get, "de");
   assert.equal(get("phase").textContent, translate("de", "appProgress", { index: 2, count: 2, phase: translate("de", "stage0") }));
   assert.equal(get("log").textContent, "second.zip: native log");
 });
@@ -165,7 +194,7 @@ test("changing language translates the initial inspection phase", async t => {
   const { get } = await setup(t, "locale-progress-start");
   get("file").files = [{ name: "app.zip" }];
   get("file").onchange();
-  get("locale").onclick();
+  selectLanguage(get, "de");
   assert.equal(get("phase").textContent, translate("de", "inspectingFiles"));
 });
 
@@ -173,7 +202,7 @@ test("changing language translates the initial batch label", async t => {
   const { get } = await setup(t, "locale-progress-start-batch");
   get("file").files = [{ name: "a.zip" }, { name: "b.zip" }];
   get("file").onchange();
-  get("locale").onclick();
+  selectLanguage(get, "de");
   assert.equal(get("phase").textContent, translate("de", "inspectingFiles"));
   assert.equal(get("current-file").textContent, translate("de", "inspectingBatch", { count: 2 }));
 });
@@ -200,7 +229,7 @@ test("changing language translates folder cleanup without disturbing it", async 
   const cancelling = get("cancel").onclick();
   await setImmediate();
   assert.equal(removed, 1);
-  get("locale").onclick();
+  selectLanguage(get, "de");
   assert.equal(get("phase").textContent, translate("de", "removingOutputFolder"));
   assert.equal(get("current-file").textContent, "");
   assert.equal(get("percent").textContent, "");
@@ -506,7 +535,7 @@ test("the download estimate follows the inspected batch and platform", async t =
   assert.match(note.textContent, /316.0 MiB/u);
   assert.ok(note.textContent.includes(translate("en", "directRecommended")));
   assert.equal(get("convert").disabled, false);
-  get("locale").onclick();
+  selectLanguage(get, "de");
   assert.ok(note.textContent.includes(translate("de", "directRecommended")));
   get("change").onclick();
   assert.doesNotMatch(note.textContent, /316.0/u);
@@ -643,7 +672,7 @@ test("a failed release refresh preserves inspection and invalidates its retry on
   assert.equal(get("acknowledge").checked, true);
   assert.equal(get("convert").disabled, true);
   assert.match(get("release-message").textContent, /503/u);
-  get("locale").onclick();
+  selectLanguage(get, "de");
   assert.match(get("release-message").textContent, /Release-Informationen/u);
   get("retry-release").onclick();
   get("change").onclick();
@@ -981,7 +1010,7 @@ for (const outcome of ["saved", "failed"]) {
     if (outcome === "saved") {
       assert.equal(document.activeElement, get("locale"));
       assert.match(get("result-announcement").textContent, /Conversion complete.*ZIP saved to disk/u);
-      get("locale").onclick();
+      selectLanguage(get, "de");
       assert.equal(document.documentElement.lang, "de");
       assert.match(get("result-info").textContent, /ZIP auf Datenträger gespeichert/u);
       assert.equal(document.activeElement, get("locale"));
@@ -1155,7 +1184,7 @@ for (const kind of ["batch", "single", "folder"]) {
       assert.equal(folderName, "first-linux");
       document.querySelector = () => ({ value: "windows" });
     }
-    get("locale").onclick();
+    selectLanguage(get, "de");
     assert.equal(document.documentElement.lang, "de");
     assert.match(get("result-info").textContent, /^Linux · /u);
     assert.match(get("result-info").textContent, /Systembibliotheken/);
@@ -1199,44 +1228,60 @@ test("selected batch details follow a language switch", async t => {
   assert.equal(get("archive-name").textContent, "2 app ZIPs");
   assert.deepEqual(rows(), names.map(name => [name, "1 files · 1.0 KiB expanded · 0 modules"]));
 
-  get("locale").onclick();
+  selectLanguage(get, "de");
   assert.equal(document.documentElement.lang, "de");
   assert.equal(get("archive-name").textContent, "2 App-ZIPs");
   assert.deepEqual(rows(), names.map(name => [name, "1 Dateien · 1.0 KiB entpackt · 0 Module"]));
+});
+
+test("batch rows mark only pending module counts as provisional", async t => {
+  const { get, workers } = await setup(t, "pending-module-counts");
+  get("file").files = [{ name: "first.zip" }, { name: "second.zip" }];
+  get("file").onchange();
+  const worker = workers[0];
+  for (const index of [0, 1]) {
+    const summary = { files: 1, totalBytes: 1024, modules: 0, selectedBytes: 1024, windowsSelectedBytes: 1024,
+      pendingSelf: true, pendingModules: index === 0, warnings: [] };
+    await worker.onmessage({ data: { type: "inspected", index, summary } });
+  }
+  await worker.onmessage({ data: { type: "inspection-complete" } });
+  const rows = get("app-list").children;
+  assert.match(rows[0].children[1].textContent, /≥ 0 modules$/u);
+  assert.match(rows[1].children[1].textContent, /· 0 modules$/u);
 });
 
 test("a visible error follows a language switch", async t => {
   const { get } = await setup(t, "locale-error", { fetch: async () => ({ ok: false, status: 404 }) });
   assert.equal(get("error").hidden, false);
   assert.equal(get("error").children[0].textContent, "Cannot load release information (404). release.json is generated during the site build, so it is missing when serving demo/web directly.");
-  get("locale").onclick();
+  selectLanguage(get, "de");
   assert.equal(document.documentElement.lang, "de");
   assert.equal(get("error").children[0].textContent, "Release-Informationen können nicht geladen werden (404). release.json wird während des Site-Builds erzeugt und fehlt deshalb, wenn demo/web direkt bereitgestellt wird.");
-  get("locale").onclick();
+  selectLanguage(get, "ar");
   assert.equal(document.documentElement.lang, "ar");
   assert.equal(document.documentElement.dir, "rtl");
   assert.match(get("error").children[0].textContent, /\p{Script=Arabic}.*404/u);
-  get("locale").onclick();
+  selectLanguage(get, "fr");
   assert.equal(document.documentElement.lang, "fr");
   assert.equal(document.documentElement.dir, "ltr");
   assert.equal(get("error").children[0].textContent, "Impossible de charger les informations de version (404). release.json est généré lors de la génération du site ; il est donc absent quand demo/web est servi directement.");
-  get("locale").onclick();
+  selectLanguage(get, "pt-BR");
   assert.equal(document.documentElement.lang, "pt-BR");
   assert.equal(document.documentElement.dir, "ltr");
   assert.equal(get("error").children[0].textContent, "Não foi possível carregar as informações da versão (404). O release.json é gerado durante o build do site, por isso não existe quando demo/web é servido diretamente.");
-  get("locale").onclick();
+  selectLanguage(get, "ru");
   assert.equal(document.documentElement.lang, "ru");
   assert.equal(document.documentElement.dir, "ltr");
   assert.equal(get("error").children[0].textContent, "Не удалось загрузить информацию о релизе (404). release.json создаётся при сборке сайта, поэтому его нет при прямой раздаче demo/web.");
-  get("locale").onclick();
+  selectLanguage(get, "tr");
   assert.equal(document.documentElement.lang, "tr");
   assert.equal(document.documentElement.dir, "ltr");
   assert.equal(get("error").children[0].textContent, "Sürüm bilgileri yüklenemiyor (404). release.json site derlemesi sırasında oluşturulur, bu nedenle demo/web doğrudan sunulduğunda eksiktir.");
-  get("locale").onclick();
+  selectLanguage(get, "es");
   assert.equal(document.documentElement.lang, "es");
   assert.equal(document.documentElement.dir, "ltr");
   assert.equal(get("error").children[0].textContent, "No se puede cargar la información de la versión (404). release.json se genera durante la compilación del sitio, por lo que falta al servir demo/web directamente.");
-  get("locale").onclick();
+  selectLanguage(get, "en");
   assert.equal(document.documentElement.lang, "en");
   assert.equal(document.documentElement.dir, "ltr");
   assert.equal(get("error").children[0].textContent, "Cannot load release information (404). release.json is generated during the site build, so it is missing when serving demo/web directly.");
@@ -1250,7 +1295,7 @@ test("expanded failure details stay open across interface updates", async t => {
   const summary = details.children[0];
   details.open = true;
 
-  get("locale").onclick();
+  selectLanguage(get, "de");
   assert.equal(error.children[1], details);
   assert.equal(details.children[0], summary);
   assert.equal(details.open, true);
@@ -1288,7 +1333,7 @@ for (const stage of ["inspection", "conversion"]) {
       const input = stage === "inspection" ? translate(locale, "inspectingBatch", { count: 2 }) : "second.zip · eboot.bin";
       assert.ok(report.textContent.includes(translate(locale, "reportPhase", { phase })));
       assert.ok(report.textContent.includes(translate(locale, "reportInput", { input })));
-      if (locale === "en") get("locale").onclick();
+      if (locale === "en") selectLanguage(get, "de");
     }
   });
 }
@@ -1553,7 +1598,7 @@ for (const target of ["windows", "linux"]) {
     assert.equal(get("result-note").textContent.includes("chmod +x */*.elf"), target === "linux");
 
     document.querySelector = () => ({ value: target === "linux" ? "windows" : "linux" });
-    get("locale").onclick();
+    selectLanguage(get, "de");
     assert.equal(get("result-note").textContent.includes("chmod +x */*.elf"), target === "linux");
   });
 }
@@ -1593,7 +1638,7 @@ test("batch conversion replaces inspection progress before the worker replies", 
   assert.equal(get("current-file").textContent, translate("en", "batchArchiveName", { count: 2 }));
   assert.equal(get("progress").value, undefined);
   assert.equal(get("percent").textContent, "");
-  get("locale").onclick();
+  selectLanguage(get, "de");
   assert.equal(get("phase").textContent, translate("de", "phasePreparingConversion"));
   assert.equal(get("current-file").textContent, translate("de", "batchArchiveName", { count: 2 }));
 
@@ -1694,13 +1739,13 @@ test("inspection warnings follow the selected language without losing their app 
     message: translate(locale, "warnSelfModuleSkipped", { names: "sce_module/example.prx" }) });
   assert.equal(get("warning-list").children[0].textContent, expected("en"));
   get("acknowledge").checked = true;
-  get("locale").onclick();
+  selectLanguage(get, "de");
   assert.equal(get("warning-list").children[0].textContent, expected("de"));
   assert.equal(get("acknowledge").checked, true);
   await get("convert").onclick();
   await worker.onmessage({ data: { type: "complete", mode: "memory", outputName: "anyps5-apps", size: 5, release: "v1-test", apps: 2 } });
   assert.equal(get("done").hidden, false);
-  get("locale").onclick();
+  selectLanguage(get, "ar");
   assert.equal(get("warning-list").children[0].textContent, expected("ar"));
 });
 
@@ -1715,7 +1760,7 @@ test("batch warning guidance follows language, save mode and acknowledgement", a
   get("save").value = "memory";
   get("save").listeners.get("change")();
   assert.equal(note.textContent, translate("en", "readyWarnings"));
-  get("locale").onclick();
+  selectLanguage(get, "de");
   assert.equal(note.textContent, translate("de", "readyWarnings"));
   get("acknowledge").checked = true;
   get("acknowledge").listeners.get("change")();
@@ -1752,4 +1797,107 @@ test("changing input does not let its old release request end the new inspection
   get("acknowledge").listeners.get("change")();
   await setImmediate();
   assert.equal(get("convert").disabled, false);
+});
+
+test("a new input error does not inherit logs, phase or filename from a previous job", async t => {
+  const { get, workers } = await setup(t, "no-stale-failure-context");
+  const first = await selected(get, workers, "secret-game.zip");
+  await get("convert").onclick();
+  await first.onmessage({ data: { type: "progress", stage: 1, appCount: 1, appIndex: 0, appName: "secret-game.zip", input: "eboot.bin" } });
+  await first.onmessage({ data: { type: "progress", appName: "secret-game.zip", message: "private native log line" } });
+  await first.onmessage({ data: { type: "error", message: "first failure" } });
+  const firstReport = get("error").children[1].children[1].textContent;
+  assert.match(firstReport, /private native log line/u);
+  assert.match(firstReport, /secret-game\.zip · eboot\.bin/u);
+
+  get("file").files = [{ name: "readme.txt" }];
+  get("file").onchange();
+  await setImmediate();
+  const secondReport = get("error").children[1].children[1].textContent;
+  assert.doesNotMatch(secondReport, /private native log line/u);
+  assert.doesNotMatch(secondReport, /secret-game\.zip/u);
+  assert.doesNotMatch(secondReport, /Phase:/u);
+  assert.match(secondReport, /Input: readme\.txt/u);
+});
+
+test("changing input after completion clears previous logs before a later error", async t => {
+  const { get, workers } = await setup(t, "change-clears-logs");
+  const first = await selected(get, workers, "finished.zip");
+  await get("convert").onclick();
+  await first.onmessage({ data: { type: "progress", appName: "finished.zip", message: "completed log line" } });
+  await first.onmessage({ data: { type: "complete", mode: "memory", blob: new Blob(["zip"]), outputName: "main.elf", size: 3, release: "v1-test", apps: 1 } });
+  get("change").onclick();
+  assert.equal(get("log").textContent, "");
+
+  get("file").files = [{ name: "notes.txt" }];
+  get("file").onchange();
+  await setImmediate();
+  const report = get("error").children[1].children[1].textContent;
+  assert.doesNotMatch(report, /completed log line/u);
+  assert.doesNotMatch(report, /finished\.zip/u);
+  assert.match(report, /Input: notes\.txt/u);
+});
+
+test("patch preflight failure reports the patch filename without stale inspection phase", async t => {
+  const { get, workers } = await setup(t, "patch-failure-context");
+  get("file").files = [{ name: "app.zip" }];
+  get("file").onchange();
+  await workers[0].onmessage({ data: { type: "progress", phaseKey: "inspectingFiles", appName: "app.zip", input: "sce_module/lib.prx", completed: 1, total: 1 } });
+  await inspect(workers[0], 1, []);
+  get("patch").files = [new File([new Uint8Array([0xff, 0xfe])], "broken.toml")];
+  await get("patch").onchange();
+  await get("convert").onclick();
+  const report = get("error").children[1].children[1].textContent;
+  assert.match(report, /Input: broken\.toml/u);
+  assert.doesNotMatch(report, /sce_module\/lib\.prx/u);
+  assert.doesNotMatch(report, /Phase:/u);
+});
+
+test("worker messageerror fails cleanly and restores selection", async t => {
+  const { get, workers } = await setup(t, "worker-messageerror");
+  const current = await selected(get, workers, "app.zip");
+  await get("convert").onclick();
+  await current.onmessageerror();
+  assert.equal(current.terminated, true);
+  assert.equal(get("error").hidden, false);
+  assert.equal(get("error").children[0].textContent, translate("en", "workerStopped"));
+  assert.equal(get("drop").hidden, false);
+  assert.equal(get("cancel").hidden, true);
+  assert.equal(get("choose").disabled, false);
+
+  const replacement = await selected(get, workers, "next.zip");
+  assert.equal(replacement.terminated, false);
+  assert.equal(get("archive-name").textContent, "next.zip");
+});
+
+test("beforeunload warns only while inspection, conversion or cleanup is active", async t => {
+  const windowListeners = new Map();
+  const cleanup = deferred();
+  const { get, workers } = await setup(t, "beforeunload-guard", {
+    addEventListener(type, listener) { windowListeners.set(type, listener); },
+    showSaveFilePicker: async () => ({ async createWritable() { return { abort: () => cleanup.promise }; } })
+  });
+  const beforeunload = windowListeners.get("beforeunload");
+  assert.equal(typeof beforeunload, "function");
+  const trigger = () => {
+    let prevented = false;
+    beforeunload({ preventDefault() { prevented = true; } });
+    return prevented;
+  };
+
+  assert.equal(trigger(), false);
+  get("file").files = [{ name: "app.zip" }];
+  get("file").onchange();
+  assert.equal(trigger(), true);
+  await inspect(workers[0], 1, []);
+  assert.equal(trigger(), false);
+
+  await get("convert").onclick();
+  assert.equal(trigger(), true);
+  const cancelling = get("cancel").onclick();
+  await setImmediate();
+  assert.equal(trigger(), true);
+  cleanup.resolve();
+  await cancelling;
+  assert.equal(trigger(), false);
 });

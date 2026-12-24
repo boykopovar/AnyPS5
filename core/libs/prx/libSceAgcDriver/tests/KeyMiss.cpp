@@ -30,10 +30,11 @@ std::vector<std::uint32_t> shaderKey(bool dataWords, bool movable, const std::ve
         for (const auto word : {0u, static_cast<std::uint32_t>(binding.role), 0u, 0u, binding.count, 0u, 0u, static_cast<std::uint32_t>(binding.words.size())}) key.push_back(word);
         const bool emitted = (movable && binding.role == DescriptorRole::GuestBuffers && binding.words.size() == binding.count * 4u) || (dataWords && !movable) || !data;
         if (emitted) key.insert(key.end(), binding.words.begin(), binding.words.end());
-        for (int flags = 0; flags < 11; ++flags) key.push_back(0u);
+        for (int flags = 0; flags < 13; ++flags) key.push_back(0u);
         key.push_back(0u);
         key.push_back(static_cast<std::uint32_t>(binding.shapes.size()));
         key.insert(key.end(), binding.shapes.begin(), binding.shapes.end());
+        key.push_back(0u);
     }
     return key;
 }
@@ -158,6 +159,7 @@ void testRealContentKey() {
     buffers.guestDescriptor.resize(static_cast<std::size_t>(buffers.count) * 4u);
     for (std::size_t i = 0; i < buffers.guestDescriptor.size(); ++i) buffers.guestDescriptor[i] = static_cast<std::uint32_t>(0x2000u + i);
     buffers.bufferWritten.assign(buffers.count, false);
+    buffers.bufferReadExtent.assign(buffers.count, 12u);
     program.bindings.push_back(std::move(buffers));
 
     const Graphics::CompiledShader shader{ShaderStage::Compute, &program, 0};
@@ -165,8 +167,9 @@ void testRealContentKey() {
     const auto packedWords = [](std::size_t bits) { return (bits + 31u) / 32u; };
     std::size_t expectedWords = 5u;
     for (const auto& binding : program.bindings) {
-        expectedWords += 8u + binding.guestDescriptor.size() + 11u + 1u + binding.imageSamplers.size() * 2u + 1u + binding.imageShapes.size();
-        for (const auto* flags : {&binding.imageWritten, &binding.imageUintStorage, &binding.samplerDepthCompare, &binding.imageDepthCompare, &binding.imageAtomic, &binding.samplerUnnormalized, &binding.samplerIntegerBorder, &binding.samplerCoordinatesIgnored, &binding.imageUnnormalized, &binding.imageUnnormalizedBaseLevel, &binding.bufferWritten}) {
+        expectedWords += 8u + binding.guestDescriptor.size() + 13u + 1u + binding.imageSamplers.size() * 2u + 1u + binding.imageShapes.size()
+            + 1u + binding.bufferReadExtent.size();
+        for (const auto* flags : {&binding.imageWritten, &binding.imageUintStorage, &binding.samplerDepthCompare, &binding.imageDepthCompare, &binding.imageAtomic, &binding.samplerUnnormalized, &binding.samplerScaledUnnormalized, &binding.samplerIntegerBorder, &binding.samplerCoordinatesIgnored, &binding.imageUnnormalized, &binding.imageUnnormalizedBaseLevel, &binding.imageUnnormalizedScaled, &binding.bufferWritten}) {
             expectedWords += packedWords(flags->size());
         }
     }
@@ -193,6 +196,7 @@ void testRealContentKey() {
     changed([&] { program.bindings[0].imageShapes[32] = DescriptorImageShape::Image3D; }, ContentKeyComponent::Image, "real image shape");
     changed([&] { program.bindings[1].guestDescriptor[0] += 1u; }, ContentKeyComponent::BufferWord0, "real buffer word");
     changed([&] { program.bindings[1].bufferWritten[32] = true; }, ContentKeyComponent::Other, "real bufferWritten word");
+    changed([&] { program.bindings[1].bufferReadExtent[32] = 4u; }, ContentKeyComponent::Other, "real buffer read extent");
 }
 
 void testDrawKey() {
