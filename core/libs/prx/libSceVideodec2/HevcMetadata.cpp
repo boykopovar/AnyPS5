@@ -389,7 +389,7 @@ std::vector<std::uint8_t> PictureTiming(std::span<const std::uint8_t> bytes, Vid
             }
             flags.alternativeTransferPresent = 1;
             flags.preferredTransfer = bytes[position];
-        } else if (type != 4 && type != 5) {
+        } else if (type == 133 || type == 138 || type == 168) {
             throw std::runtime_error("HEVC SEI metadata payload type " + std::to_string(type) + " is unsupported");
         }
         position += size;
