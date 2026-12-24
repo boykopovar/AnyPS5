@@ -98,7 +98,7 @@ def output_bytes(image, system, address, size):
     raise AssertionError(hex(address))
 
 
-def convert(relinker, work, name, image, system, error=None, module=False, flags=()):
+def convert(relinker, work, name, image, system, error=None, module=False, flags=(), unanalyzed=None):
     case = work / name
     case.mkdir()
     source, output = case / "input.elf", case / "output.exe"
@@ -116,6 +116,11 @@ def convert(relinker, work, name, image, system, error=None, module=False, flags
         assert not (case / "app0/sce_module/tail.prx.guest.prx").exists(), name
         return
     assert result.returncode == 0, (name, result.stdout, result.stderr)
+    skipped = {line.split(":", 1)[0]: line for line in (result.stdout + result.stderr).splitlines() if line.startswith("Code after the SCE code end is not ")}
+    expected = set() if unanalyzed is None else {"Code after the SCE code end is not checked for syscalls, as it cannot be analyzed"}
+    if expected and system != "linux":
+        expected.add("Code after the SCE code end is not converted, as it cannot be analyzed")
+    assert set(skipped) == expected and all(unanalyzed in line for line in skipped.values()), (name, skipped)
     converted = case / "app0/sce_module/tail.prx.guest.prx" if module else output
     return converted
 
@@ -450,8 +455,11 @@ def main():
             if os.name == "nt" and system == "windows":
                 run = subprocess.run([str(converted)], capture_output=True, timeout=10)
                 assert run.returncode == 37, (run.returncode, run.stderr)
-            convert(relinker, work, system + "-lea-observer-overlap", lea_observer(True), system,
-                    "Code analysis: reference enters an analyzed instruction")
+            converted = convert(relinker, work, system + "-lea-observer-overlap", lea_observer(True), system,
+                                None if system == "linux" else "Code analysis: invalid function range (offset 0x1050)",
+                                unanalyzed="Code analysis: reference enters an analyzed instruction (address 0x1054)")
+            if system == "linux":
+                assert output_bytes(converted.read_bytes(), system, 0x1050, len(TLS)) == TLS
             if system != "linux":
                 for plt in (0x180, 0x210):
                     image, _ = plt_fixture(plt_at=plt, tls=True)
@@ -604,16 +612,21 @@ def main():
                                     for field in (16, 24):
                                         value = struct.unpack_from("<Q", image, at + field)[0]
                                         struct.pack_into("<Q", image, at + field, value + 0x10000)
-                        convert(relinker, work, f"{system}-{module}-{reference}-interior-{interior}", image, system,
-                                "Code analysis: reference enters an analyzed instruction", module)
+                        converted = convert(relinker, work, f"{system}-{module}-{reference}-interior-{interior}", image, system,
+                                            module=module, unanalyzed="Code analysis: reference enters an analyzed instruction")
+                        assert TLS in converted.read_bytes(), (system, module, reference, interior)
                 for opcode in ("0f34", "cd80", "0f07"):
                     convert(relinker, work, f"{system}-{module}-forbidden-{opcode}", fixture("entry", bytes.fromhex(opcode) + b"\xc3"), system,
                             "Forbidden syscall instruction at code offset 0x1030", module)
                 truncated = fixture("entry")
                 struct.pack_into("<Q", truncated, 24, 0x10FF)
                 truncated[0x4FF] = 0x0F
-                convert(relinker, work, f"{system}-{module}-truncated", truncated, system,
-                        "Instruction truncated after two-byte opcode escape", module)
+                convert(relinker, work, f"{system}-{module}-truncated", truncated, system, module=module,
+                        unanalyzed="Instruction truncated after two-byte opcode escape")
+                outside = fixture("entry", b"\xe9" + struct.pack("<i", 0x2200 - 0x1035) + TLS)
+                converted = convert(relinker, work, f"{system}-{module}-branch-outside", outside, system, module=module,
+                                    unanalyzed="Code analysis: branch target is not executable and file-backed (address 0x2200)")
+                assert output_bytes(converted.read_bytes(), system, TAIL + 5, len(TLS)) == TLS
                 inline = bytes.fromhex("49 63 d6 4c 63 d1 4d 63 c0 b8 dd 01 00 00 48 89 de 0f 05 48 89 c1 0f 93 c2 48 f7 d8 84 d2 48 0f 45 c1 48 85 c0")
                 converted = convert(relinker, work, f"{system}-{module}-inline-trap", fixture("entry", inline + TLS), system,
                                     module=module, flags=("--trap-sdk-syscall-stubs",))
@@ -630,8 +643,16 @@ def main():
                 overlap = fixture("entry", bytes.fromhex("b8 0f 05 c3 00 c3"))
                 struct.pack_into("<qQqQ", overlap, 0x650, 12, TAIL + 1, 0, 0)
                 struct.pack_into("<QQ", overlap, 176 + 32, 112, 112)
-                convert(relinker, work, f"{system}-{module}-overlap", overlap, system,
-                        "Code analysis: overlapping instruction boundaries", module)
+                converted = convert(relinker, work, f"{system}-{module}-overlap", overlap, system, module=module,
+                                    unanalyzed="Code analysis: overlapping instruction boundaries (address 0x1031)")
+                assert output_bytes(converted.read_bytes(), system, TAIL, 6) == bytes.fromhex("b8 0f 05 c3 00 c3")
+                overlap[0x440:0x440 + len(TLS)] = TLS
+                overlap[0x400:0x405] = b"\xe9" + struct.pack("<i", 0x1040 - 0x1005)
+                converted = convert(relinker, work, f"{system}-{module}-overlap-tls", overlap, system, module=module,
+                                    unanalyzed="Code analysis: overlapping instruction boundaries (address 0x1031)")
+                data = converted.read_bytes()
+                assert output_bytes(data, system, TAIL, 6) == bytes.fromhex("b8 0f 05 c3 00 c3")
+                assert output_bytes(data, system, 0x1040, len(TLS)) == TLS
                 for root in ("none", "data-pointer"):
                     converted = convert(relinker, work, f"{system}-{module}-{root}", fixture(root, LOOKALIKE, relocated=True), system, module=module)
                     assert output_bytes(converted.read_bytes(), system, TAIL, len(LOOKALIKE)) == LOOKALIKE

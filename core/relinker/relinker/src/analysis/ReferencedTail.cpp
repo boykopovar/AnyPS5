@@ -17,14 +17,14 @@ ReferencedTail ScanReferencedTail(ISyscallScanner& scanner, Domain::IProgress& p
     std::set<VirtualAddress> anchors;
     std::vector<CodeRange> ranges;
     std::vector<VirtualAddress> instructions;
-    const auto skip = [&](const std::string& reason) {
-        progress.Message("Code after the SCE code end is not checked for syscalls, as the code before it cannot be analyzed: " + reason + "\n");
+    const auto skip = [&](const std::string& reason, const std::string_view code = "the code before it") {
+        progress.Message("Code after the SCE code end is not checked for syscalls, as " + std::string(code) + " cannot be analyzed: " + reason + "\n");
         return result;
     };
     try {
         instructions = CodeInstructionCollector().Collect(bytes, headers, [&](auto completed, auto total) { progress.Report({Domain::ProgressStage::Decode, std::string(input), completed, total}); }, &anchors, {}, false, {}, &ranges);
-    } catch (const TailCodeException&) {
-        throw;
+    } catch (const TailCodeException& error) {
+        return skip(error.Describe(), "it");
     } catch (const RelinkerException& error) {
         return skip(error.what());
     } catch (const Codegen::CodegenException& error) {

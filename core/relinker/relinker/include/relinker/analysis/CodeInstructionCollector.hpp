@@ -4,6 +4,7 @@
 #include <domain/Types.hpp>
 #include <set>
 #include <functional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -11,6 +12,8 @@ namespace Relinker {
 
 struct TailCodeException : Domain::RelinkerException {
     using RelinkerException::RelinkerException;
+
+    [[nodiscard]] std::string Describe() const;
 };
 
 class CodeInstructionCollector {

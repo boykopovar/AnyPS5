@@ -225,7 +225,14 @@ private:
 
 }
 
-std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::function<void(std::uint64_t, std::uint64_t)>& progress, std::set<Domain::VirtualAddress>* entryRoots, const std::function<void(std::string_view)>& message, const bool functionSymbolRoots, const std::vector<Domain::VirtualAddress>& tailEntries, std::vector<Domain::CodeRange>* tailRanges) const {
+std::string TailCodeException::Describe() const {
+    if (!HasFailureOffset) return what();
+    std::ostringstream text;
+    text << what() << " (address 0x" << std::hex << FailureOffset << ')';
+    return text.str();
+}
+
+static std::vector<Domain::VirtualAddress> collectInstructions(const std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::function<void(std::uint64_t, std::uint64_t)>& progress, std::set<Domain::VirtualAddress>* entryRoots, const std::function<void(std::string_view)>& message, const bool functionSymbolRoots, const std::vector<Domain::VirtualAddress>& tailEntries, std::vector<Domain::CodeRange>* tailRanges, const bool analyzeTail) {
     std::uint64_t lastProgress = 0;
     const auto report = [&](std::uint64_t completed) {
         if (completed <= lastProgress) return;
@@ -317,7 +324,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
             range(header.Offset, header.FileSize);
             const std::span<const std::uint8_t> segment(bytes.data() + header.Offset, header.FileSize);
             const auto end = FindSceCodeEnd(segment, header.MappedAddress, unwindFunctions, value(3, 0x61000027).value_or(0), value(2, 0x6100002d).value_or(0)).value_or(header.MappedAddress + header.FileSize);
-            if (end - header.MappedAddress < header.FileSize) {
+            if (analyzeTail && end - header.MappedAddress < header.FileSize) {
                 auto tail = header;
                 tail.Offset += end - header.MappedAddress;
                 tail.FileSize -= end - header.MappedAddress;
@@ -1040,6 +1047,16 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         }
     }
     return instructionList;
+}
+
+std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::function<void(std::uint64_t, std::uint64_t)>& progress, std::set<Domain::VirtualAddress>* entryRoots, const std::function<void(std::string_view)>& message, const bool functionSymbolRoots, const std::vector<Domain::VirtualAddress>& tailEntries, std::vector<Domain::CodeRange>* tailRanges) const {
+    try {
+        return collectInstructions(bytes, headers, progress, entryRoots, message, functionSymbolRoots, tailEntries, tailRanges, true);
+    } catch (const TailCodeException& error) {
+        if (tailRanges != nullptr) throw;
+        if (message) message("Code after the SCE code end is not converted, as it cannot be analyzed: " + error.Describe() + "\n");
+    }
+    return collectInstructions(bytes, headers, {}, entryRoots, message, functionSymbolRoots, {}, nullptr, false);
 }
 
 }
