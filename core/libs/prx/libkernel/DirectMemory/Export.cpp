@@ -581,13 +581,15 @@ static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info
   int memoryType = 0;
   const bool direct = QueryDirectMapping(std::max<uintptr_t>(address, info->start), &directStart, &directEnd, &physicalOffset, &memoryType);
   info->is_direct = direct ? 1u : 0u;
-  info->is_flexible = !direct && best->releasable ? 1u : 0u;
+  const bool pooled = GuestPoolCommit(std::max<uintptr_t>(address, info->start));
+  info->is_pooled = pooled ? 1u : 0u;
+  info->is_flexible = !direct && !pooled && best->releasable ? 1u : 0u;
   if (direct) {
    info->start = std::max(info->start, directStart);
    info->end = std::min(info->end, directEnd);
    info->memory_type = memoryType;
   }
-  info->is_committed = direct ? 1u : 0u;
+  info->is_committed = direct || pooled ? 1u : 0u;
   ApplyRangeName(std::max<uintptr_t>(address, info->start), info);
   if (direct) info->offset = physicalOffset + info->start - directStart;
   return 0;
@@ -687,7 +689,7 @@ int APS5_VABI sceKernelMtypeprotect(const void* addr, size_t len, int type, int 
  if (UndefinedProtection(prot) && prot != std::numeric_limits<int>::min()) return SCE_KERNEL_ERROR_EINVAL;
  constexpr bool requireMappedStart = false;
  constexpr bool refuseFlexible = true;
- return DoMtypeprotect(addr, len, type, prot, requireMappedStart, refuseFlexible);
+ return DoMtypeprotect(addr, len, type, prot, requireMappedStart, PoolCommitment::None, refuseFlexible);
 }
 
 int APS5_VABI sceKernelQueryMemoryProtection(void* addr, void** start, void** end, int* prot) {

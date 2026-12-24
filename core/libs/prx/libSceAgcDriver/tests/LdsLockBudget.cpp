@@ -165,33 +165,37 @@ void verifyNarrowReadFirstLaneBudget() {
         spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle};
     constexpr std::uint32_t threads = 128u;
     constexpr std::uint32_t ldsDwords = 8064u;
-    constexpr std::uint32_t exchangeDwords = threads + (threads + 31u) / 32u;
     constexpr std::uint32_t reservedDwords = 1u;
-    constexpr std::uint32_t combinedBoundary = (ldsDwords + exchangeDwords + reservedDwords) * 4u;
-    const auto compile = [&](std::uint32_t limit) {
-        RecompileRequest request{};
-        request.shader = {ShaderStage::Compute, 0x21000u, code, 0, {}};
-        request.context.waveSize = 32u;
-        request.context.compute = ShaderComputeStageInfo{{threads, 1u, 1u}, ldsDwords, {false, false, false}, false, 1u};
-        request.target.vulkanVersion = 0x00403000u;
-        request.target.spirvVersion = 0x00010600u;
-        request.target.subgroupSize = 8u;
-        request.target.supportedCapabilities = capabilities;
-        request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
-        request.target.maxWorkgroupInvocations = 1024u;
-        request.target.maxWorkgroupSharedMemoryBytes = limit;
-        request.layout = {0, 0, 0, 128};
-        request.useCache = false;
-        return Recompile(request);
-    };
-    const auto fits = compile(combinedBoundary);
-    require(fits.workgroupMemoryDwords == 0u, "narrow readfirstlane budget: guest LDS left Workgroup memory at the combined boundary");
-    require(workgroupBytes(fits.spirv.Words()) <= combinedBoundary, "narrow readfirstlane budget: combined-boundary module exceeds its Workgroup limit");
-    require(namedWorkgroupBytes(fits.spirv.Words(), "wave32_readfirstlane_exchange") == exchangeDwords * 4u, "narrow readfirstlane budget: combined-boundary module lost the 528-byte exchange");
-    const auto spills = compile(32768u);
-    require(spills.workgroupMemoryDwords == ((ldsDwords + 2u) & ~1u), "narrow readfirstlane budget: guest LDS did not move to device memory when the exchange would exceed 32 KiB");
-    require(workgroupBytes(spills.spirv.Words()) <= 32768u, "narrow readfirstlane budget: 32 KiB module still exceeds its Workgroup limit");
-    require(namedWorkgroupBytes(spills.spirv.Words(), "wave32_readfirstlane_exchange") == exchangeDwords * 4u, "narrow readfirstlane budget: spilled module lost the 528-byte exchange");
+    for (const std::uint32_t waveSize : {32u, 64u}) {
+        const std::string name = "wave" + std::to_string(waveSize) + "_readfirstlane_exchange";
+        const std::string what = "narrow readfirstlane budget wave" + std::to_string(waveSize) + ": ";
+        const std::uint32_t exchangeDwords = threads + threads / waveSize;
+        const std::uint32_t combinedBoundary = (ldsDwords + exchangeDwords + reservedDwords) * 4u;
+        const auto compile = [&](std::uint32_t limit) {
+            RecompileRequest request{};
+            request.shader = {ShaderStage::Compute, 0x21000u, code, 0, {}};
+            request.context.waveSize = waveSize;
+            request.context.compute = ShaderComputeStageInfo{{threads, 1u, 1u}, ldsDwords, {false, false, false}, false, 1u};
+            request.target.vulkanVersion = 0x00403000u;
+            request.target.spirvVersion = 0x00010600u;
+            request.target.subgroupSize = 8u;
+            request.target.supportedCapabilities = capabilities;
+            request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
+            request.target.maxWorkgroupInvocations = 1024u;
+            request.target.maxWorkgroupSharedMemoryBytes = limit;
+            request.layout = {0, 0, 0, 128};
+            request.useCache = false;
+            return Recompile(request);
+        };
+        const auto fits = compile(combinedBoundary);
+        require(fits.workgroupMemoryDwords == 0u, what + "guest LDS left Workgroup memory at the combined boundary");
+        require(workgroupBytes(fits.spirv.Words()) <= combinedBoundary, what + "combined-boundary module exceeds its Workgroup limit");
+        require(namedWorkgroupBytes(fits.spirv.Words(), name) == exchangeDwords * 4u, what + "combined-boundary module lost the exchange");
+        const auto spills = compile(32768u);
+        require(spills.workgroupMemoryDwords == ((ldsDwords + 2u) & ~1u), what + "guest LDS did not move to device memory when the exchange would exceed 32 KiB");
+        require(workgroupBytes(spills.spirv.Words()) <= 32768u, what + "32 KiB module still exceeds its Workgroup limit");
+        require(namedWorkgroupBytes(spills.spirv.Words(), name) == exchangeDwords * 4u, what + "spilled module lost the exchange");
+    }
 
     ShaderWorkgroupInputInfo derivativeWorkgroup{};
     derivativeWorkgroup.threadsNum[0] = 128u;
@@ -204,6 +208,50 @@ void verifyNarrowReadFirstLaneBudget() {
     constexpr std::uint32_t derivativeLdsDwords = 31744u / 4u;
     require((derivativeLdsDwords + (128u + 4u) + reservedDwords) * 4u <= 32768u, "narrow readfirstlane budget: derivative boundary no longer distinguishes the raw thread count");
     require((derivativeLdsDwords + derivativeExchangeDwords + reservedDwords) * 4u > 32768u, "narrow readfirstlane budget: derivative-expanded exchange unexpectedly fits in 32 KiB");
+}
+
+
+void verifyOrderedLdsScratchBudget() {
+    static constexpr std::array<std::uint32_t, 7> orderedCode{
+        0x7e040280u, 0x7e100280u, 0x7e120280u, 0xd9f80000u, 0x04000802u, 0xbf8cc07fu, 0xbf810000u
+    };
+    static constexpr std::array<std::uint32_t, 7> plainCode{
+        0x7e040280u, 0x7e100280u, 0x7e120280u, 0xd9d80000u, 0x04000002u, 0xbf8cc07fu, 0xbf810000u
+    };
+    static constexpr std::array<std::uint32_t, 4> capabilities{
+        spv::CapabilityShader, spv::CapabilityGroupNonUniform,
+        spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle};
+    constexpr std::uint32_t threads = 1024u;
+    constexpr std::uint32_t ldsDwords = 8191u;
+    constexpr std::uint32_t scratchDwords = 16u;
+    constexpr std::uint32_t combinedBoundary = (ldsDwords + scratchDwords + 1u) * 4u;
+    const auto compile = [&](std::span<const std::uint32_t> code, std::uint32_t limit) {
+        RecompileRequest request{};
+        request.shader = {ShaderStage::Compute, 0x22000u, code, 0, {}};
+        request.context.waveSize = 64u;
+        request.context.compute = ShaderComputeStageInfo{{threads, 1u, 1u}, ldsDwords, {false, false, false}, false, 1u};
+        request.target.vulkanVersion = 0x00403000u;
+        request.target.spirvVersion = 0x00010600u;
+        request.target.subgroupSize = 64u;
+        request.target.supportedCapabilities = capabilities;
+        request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
+        request.target.maxWorkgroupInvocations = 1024u;
+        request.target.maxWorkgroupSharedMemoryBytes = limit;
+        request.layout = {0, 0, 0, 128};
+        request.useCache = false;
+        return Recompile(request);
+    };
+    const auto ordered = compile(orderedCode, 32768u);
+    require(ordered.workgroupMemoryDwords == ((ldsDwords + 2u) & ~1u), "ordered LDS scratch budget: guest LDS did not move to device memory when the scratch would exceed 32 KiB");
+    require(workgroupBytes(ordered.spirv.Words()) <= 32768u, "ordered LDS scratch budget: 32 KiB module exceeds its Workgroup limit");
+    require(namedWorkgroupBytes(ordered.spirv.Words(), "condxchg_order") == scratchDwords * 4u, "ordered LDS scratch budget: spilled module has the wrong scratch size");
+    const auto plain = compile(plainCode, 32768u);
+    require(plain.workgroupMemoryDwords == 0u, "ordered LDS scratch budget: shader without the ordered exchange left Workgroup memory");
+    require(workgroupBytes(plain.spirv.Words()) <= 32768u, "ordered LDS scratch budget: plain 32 KiB module exceeds its Workgroup limit");
+    const auto fits = compile(orderedCode, combinedBoundary);
+    require(fits.workgroupMemoryDwords == 0u, "ordered LDS scratch budget: guest LDS left Workgroup memory at the combined boundary");
+    require(workgroupBytes(fits.spirv.Words()) <= combinedBoundary, "ordered LDS scratch budget: combined-boundary module exceeds its Workgroup limit");
+    require(namedWorkgroupBytes(fits.spirv.Words(), "condxchg_order") == scratchDwords * 4u, "ordered LDS scratch budget: combined-boundary module lost the ordered scratch");
 }
 
 alignas(256) std::array<std::uint8_t, 32768> Texture{};
@@ -254,6 +302,14 @@ int main() {
         ++failures;
         const std::string message(error.what());
         std::cerr << "LDS lock budget: narrow readfirstlane exchange: " << message.substr(0, message.find("RecompileRequest:")) << '\n';
+    }
+    try {
+        verifyOrderedLdsScratchBudget();
+        std::cout << "LDS lock budget: ordered LDS scratch passed\n";
+    } catch (const std::exception& error) {
+        ++failures;
+        const std::string message(error.what());
+        std::cerr << "LDS lock budget: ordered LDS scratch: " << message.substr(0, message.find("RecompileRequest:")) << '\n';
     }
     try {
         verifySpecializedImageWithoutBuffers();

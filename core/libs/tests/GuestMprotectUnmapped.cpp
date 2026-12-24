@@ -86,6 +86,18 @@ void RefusesAFlexiblePageMappedDuringTheWait() {
     Require(sceKernelReleaseDirectMemory(physical, Page * 2) == 0, "direct memory release failed");
 }
 
+void AcceptsCommittedPoolPages() {
+    std::int64_t physical = 0;
+    Require(sceKernelMemoryPoolExpand(0, std::numeric_limits<std::int64_t>::max(), Page * 2, 0, &physical) == 0, "the memory pool was not expanded");
+    void* pool = nullptr;
+    Require(sceKernelMemoryPoolReserve(nullptr, Page * 2, 0, 0, &pool) == 0 && pool != nullptr, "the memory pool was not reserved");
+    auto* const pages = static_cast<unsigned char*>(pool);
+    Require(sceKernelMemoryPoolCommit(pages, Page, 0, ProtectReadWrite, 0) == 0, "the memory pool page was not committed");
+    Require(sceKernelMtypeprotect(pages, Page * 2, 0, ProtectRead) == 0 && ProtectionAt(pages) == ProtectRead, "sceKernelMtypeprotect must accept committed and reserved memory pool pages");
+    Require(munmap_nid_postfix(pages, Page * 2) == 0, "munmap of the memory pool failed");
+    Require(sceKernelReleaseDirectMemory(physical, Page * 2) == 0, "the memory pool was not released");
+}
+
 #ifdef __linux__
 void* APS5_VABI RefusesItsOwnStack(void*) {
     void* start = nullptr;
@@ -283,5 +295,6 @@ int main(int argc, char** argv) {
     Require(munmap_nid_postfix(directPages + Page, Page * 2) == 0, "munmap of the direct pages failed");
     Require(sceKernelReleaseDirectMemory(physical, Page * 3) == 0, "direct memory release failed");
     RefusesAFlexiblePageMappedDuringTheWait();
+    AcceptsCommittedPoolPages();
     return 0;
 }
