@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <numbers>
@@ -341,6 +342,65 @@ void TestAac(bool adts, std::uint32_t maxChannels = 2, std::uint32_t paramSize =
     Require(sceAudiodecDeleteDecoder(handle) == 0);
 }
 
+std::vector<std::uint8_t> AdtsFrameOfBlocks(std::size_t blocks, bool withCrc) {
+    std::vector<std::uint8_t> payload;
+    std::vector<std::size_t> positions;
+    const std::uint8_t* frame = AAC_ADTS;
+    for (std::size_t block = 0; block < blocks; ++block, frame += AdtsLength(frame)) {
+        positions.push_back(payload.size());
+        payload.insert(payload.end(), frame + 7, frame + AdtsLength(frame));
+        if (withCrc && blocks > 1) payload.insert(payload.end(), {0xA5, 0x5A});
+    }
+    std::vector<std::uint8_t> merged(AAC_ADTS, AAC_ADTS + 7);
+    if (withCrc) {
+        merged[1] &= 0xFE;
+        for (std::size_t block = 1; block < blocks; ++block) {
+            merged.push_back(static_cast<std::uint8_t>(positions[block] >> 8));
+            merged.push_back(static_cast<std::uint8_t>(positions[block]));
+        }
+        merged.insert(merged.end(), {0xA5, 0x5A});
+    }
+    merged.insert(merged.end(), payload.begin(), payload.end());
+    merged[3] = static_cast<std::uint8_t>((merged[3] & 0xFC) | merged.size() >> 11);
+    merged[4] = static_cast<std::uint8_t>(merged.size() >> 3);
+    merged[5] = static_cast<std::uint8_t>((merged[5] & 0x1F) | merged.size() << 5);
+    merged[6] = static_cast<std::uint8_t>((merged[6] & 0xFC) | (blocks - 1));
+    return merged;
+}
+
+void TestAdtsFrameOfBlocks(std::size_t blocks, bool withCrc) {
+    AudiodecParamM4aac param{sizeof(param), 1, 1, 3, 2, 0};
+    AudiodecM4aacInfo info{sizeof(info), 0, 0, 0, 0};
+    AudiodecCtrl ctrl{&param, &info, nullptr, nullptr};
+    const std::int32_t handle = sceAudiodecCreateDecoder(&ctrl, 3);
+    Require(handle > 0);
+    Streams streams;
+    constexpr std::size_t blockBytes = 1024 * 2 * 2;
+    std::vector<std::uint8_t> expected;
+    const std::uint8_t* frame = AAC_ADTS;
+    for (std::size_t block = 0; block < blocks; ++block, frame += AdtsLength(frame)) {
+        Require(Decode(handle, ctrl, streams, frame, AdtsLength(frame)) == 0);
+        Require(streams.pcm.ui_pcm_size == blockBytes);
+        expected.insert(expected.end(), streams.output.begin(), streams.output.begin() + blockBytes);
+    }
+    Require(sceAudiodecClearContext(handle) == 0);
+    const std::vector<std::uint8_t> merged = AdtsFrameOfBlocks(blocks, withCrc);
+    const std::int32_t result = Decode(handle, ctrl, streams, merged.data(), merged.size());
+    const bool samePcm = streams.pcm.ui_pcm_size == expected.size() && std::equal(expected.begin(), expected.end(), streams.output.begin());
+    std::fprintf(stderr, "ADTS frame of %zu blocks, CRC %d: result %08x, %u of %zu PCM bytes, same PCM %d\n", blocks, withCrc, static_cast<unsigned>(result), streams.pcm.ui_pcm_size, expected.size(), samePcm);
+    Require(result == 0 && info.i_result == 0);
+    Require(streams.au.ui_au_size == merged.size());
+    Require(samePcm);
+    if (withCrc && blocks > 1) {
+        for (const std::uint8_t high : {std::uint8_t{0x00}, std::uint8_t{0xFF}}) {
+            std::vector<std::uint8_t> misplaced = merged;
+            misplaced[7] = high;
+            misplaced[8] = 0;
+            Require(Decode(handle, ctrl, streams, misplaced.data(), misplaced.size()) == errorApiFail && info.i_result == -4);
+        }
+    }
+    Require(sceAudiodecDeleteDecoder(handle) == 0);
+}
 void TestAacUnopenableLayout() {
     AudiodecParamM4aac param{sizeof(param), 1, 1, 3, 2, 0};
     AudiodecM4aacInfo info{sizeof(info), 0, 0, 0, 0};
@@ -925,6 +985,9 @@ int main(int argc, char** argv) {
             TestHeAac(HEAAC_V2_MONO, sizeof(HEAAC_V2_MONO), 1, adts, highEfficiency);
             TestHeAac(HEAAC_STEREO, sizeof(HEAAC_STEREO), 2, adts, highEfficiency);
         }
+    }
+    for (const bool withCrc : {false, true}) {
+        for (std::size_t blocks = 1; blocks <= 4; ++blocks) TestAdtsFrameOfBlocks(blocks, withCrc);
     }
     TestAacUnopenableLayout();
     TestMp3();
