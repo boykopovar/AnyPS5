@@ -104,6 +104,11 @@ std::int8_t APS5_VABI _ZN6icu_6810Normalizer12isNormalizedERKNS_13UnicodeStringE
     return CheckMode(source, mode, options, error, __func__, &icu::Normalizer2::isNormalized, UBool{false});
 }
 
+std::int8_t APS5_VABI _ZN6icu_6810Normalizer12isNormalizedERKNS_13UnicodeStringE18UNormalizationModeR10UErrorCode_nid_postfix(
+    const Icu::UnicodeString* source, std::int32_t mode, std::int32_t* error) {
+    return CheckMode(source, mode, 0, error, __func__, &icu::Normalizer2::isNormalized, UBool{false});
+}
+
 std::int32_t APS5_VABI _ZNK6icu_6819FilteredNormalizer210quickCheckERKNS_13UnicodeStringER10UErrorCode_nid_postfix(
     const Icu::Normalizer2* normalizer, const Icu::UnicodeString* source, std::int32_t* error) {
     return CheckFiltered(normalizer, source, error, __func__, &icu::Normalizer2::quickCheck, UNORM_MAYBE);
