@@ -2,6 +2,7 @@ import argparse
 import bisect
 import codecs
 import collections
+import decimal
 import gzip
 import heapq
 import html
@@ -11,7 +12,7 @@ import os
 import re
 import sys
 import zlib
-from io import BufferedReader, TextIOWrapper
+from io import BufferedReader, StringIO, TextIOWrapper
 from pathlib import Path
 
 from performance_compare import CONTEXT, OPTIONAL_INTEGERS, OPTIONAL_STRINGS, unique_json_object
@@ -281,6 +282,20 @@ class Trace:
             bounds.append(self.window_end)
         return bounds
 
+    def summary_end(self, summary):
+        if not summary:
+            return None
+        window = summary["window"]
+        if not isinstance(window, dict):
+            raise ValueError("window must be an object")
+        ms = interval_number(window["ms"], "window.ms")
+        if self.window_end is not None and round(self.window_end / 1000, 3) == ms:
+            return self.window_end
+        end = ms * 1000.0
+        if not math.isfinite(end):
+            raise ValueError("window.ms is too large to convert to microseconds")
+        return end
+
     def frames(self, end):
         starts = [ts for ts, _ in self.presents]
         if end is None:
@@ -326,30 +341,42 @@ def resolve_summary_path(path):
     return resolved
 
 
-def _iter_summary_records(path, label=None):
+def _iter_summary_records(path, label=None, max_bytes=None):
     display = label if label is not None else path
     try:
-        with Path(path).open(encoding="utf-8-sig") as handle:
-            for number, line in enumerate(handle, 1):
-                if not line.strip():
-                    continue
-                try:
-                    record = json.loads(line, object_pairs_hook=unique_json_object)
-                except json.JSONDecodeError as error:
-                    raise ValueError(f"{display}:{number}: invalid JSON: {error.msg}") from error
-                except RecursionError as error:
-                    raise ValueError(f"{display}:{number}: JSON nesting is too deep") from error
-                except ValueError as error:
-                    raise ValueError(f"{display}:{number}: {error}") from error
-                if not isinstance(record, dict):
-                    raise ValueError(f"{display}:{number}: summary record must be an object")
-                yield number, record
+        with (Path(path).open("rb") if max_bytes is not None else Path(path).open(encoding="utf-8-sig")) as handle:
+            remaining = max_bytes
+            number = 0
+            while True:
+                raw = handle.readline(-1 if remaining is None else remaining + 1)
+                if not raw:
+                    break
+                if remaining is not None:
+                    remaining -= len(raw)
+                    if remaining < 0:
+                        raise ValueError(f"{display}: summary exceeds {max_bytes} bytes")
+                line = raw if remaining is None else raw.decode("utf-8-sig" if number == 1 else "utf-8")
+                for line in StringIO(line, newline=None) if "\r" in line else (line,):
+                    number += 1
+                    if not line.strip():
+                        continue
+                    try:
+                        record = json.loads(line, object_pairs_hook=unique_json_object)
+                    except json.JSONDecodeError as error:
+                        raise ValueError(f"{display}:{number}: invalid JSON: {error.msg}") from error
+                    except RecursionError as error:
+                        raise ValueError(f"{display}:{number}: JSON nesting is too deep") from error
+                    except ValueError as error:
+                        raise ValueError(f"{display}:{number}: {error}") from error
+                    if not isinstance(record, dict):
+                        raise ValueError(f"{display}:{number}: summary record must be an object")
+                    yield number, record
     except UnicodeDecodeError as error:
         raise ValueError(f"{display}: {error}") from error
 
 
-def load_summary_lines(path, numbered=False, label=None):
-    records = _iter_summary_records(path, label=label)
+def load_summary_lines(path, numbered=False, label=None, max_bytes=None):
+    records = _iter_summary_records(path, label=label, max_bytes=max_bytes)
     return list(records) if numbered else [record for _, record in records]
 
 
@@ -421,8 +448,10 @@ def persistent_peaks(values):
 
 
 def recorded_span(trace, tid, frames, full_at):
+    if not trace.slices.get(tid):
+        return {}
     kept = [frame for frame in frames if frame[2] <= full_at]
-    if not kept or tid not in trace.slices:
+    if not kept:
         return {}
     start, until = frames[0][1], kept[-1][2]
     span_us = until - start
@@ -483,14 +512,8 @@ def slowest_frames(trace, frames, worst):
 
 
 def digest(trace, summary=None, stacks=None, worst=5, top=10):
-    window_end = None
+    window_end = trace.summary_end(summary)
     if summary:
-        window = summary["window"]
-        if not isinstance(window, dict):
-            raise ValueError("window must be an object")
-        window_end = interval_number(window["ms"], "window.ms") * 1000.0
-        if not math.isfinite(window_end):
-            raise ValueError("window.ms is too large to convert to microseconds")
         validate_device_allocations(summary)
         submits_per_present(summary)
         gpu_write_waits_per_present(summary)
@@ -907,12 +930,16 @@ def positive_budget(value):
     return budget
 
 
+def frame_duration_ms(start, end):
+    return float((decimal.Decimal(str(end)) - decimal.Decimal(str(start))) / 1000)
+
+
 def hitch_runs(frames, budget, top):
     runs = []
     slow = 0
     current = None
     for _, begin, end, present in frames:
-        duration = (end - begin) / 1000
+        duration = frame_duration_ms(begin, end)
         if duration <= budget:
             current = None
             continue
@@ -978,7 +1005,7 @@ def wait_context(trace, waits, top):
 def concurrency_times(trace, frames, budget, top):
     begin, end = frames[0][1], frames[-1][2]
     streams = [exclusive_segments(tid, slices, begin, end) for tid, slices in trace.slices.items()]
-    boundaries = ((start, None, None, (stop - start) / 1000 > budget) for _, start, stop, _ in frames)
+    boundaries = ((start, None, None, frame_duration_ms(start, stop) > budget) for _, start, stop, _ in frames)
     streams.append(boundaries)
     streams.append(iter([(end, None, None, False)]))
     clocks = [0.0, 0.0]
@@ -1181,7 +1208,7 @@ def main(arguments=None):
         if options.thread:
             result["thread_filter"] = sorted(set(options.thread))
         if options.budget_ms is not None:
-            end = interval_number(summary["window"]["ms"], "window.ms") * 1000 if summary else None
+            end = trace.summary_end(summary)
             result["diagnostics"] = frame_diagnostics(trace, end, options.budget_ms, options.top)
         output = json.dumps(result, indent=1) + "\n" if options.json else markdown(result)
         if not options.json and "diagnostics" in result:

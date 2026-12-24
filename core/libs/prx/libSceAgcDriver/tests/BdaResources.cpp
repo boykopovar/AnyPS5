@@ -17,7 +17,9 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <initializer_list>
@@ -28,6 +30,7 @@
 #include <new>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -239,9 +242,9 @@ void readTrappableImportTests(const Context& context) {
         Require(import != nullptr, "the registered range was not imported");
         Require(!import->dmaBuf, "plain host memory was imported as a dma-buf");
         auto hostPointerTraps = importing;
-        hostPointerTraps.readTrapsOverHostPointerImports = true;
+        hostPointerTraps.memoryPolicy.readTrapsOverHostPointerImports = true;
         auto noHostPointerTraps = importing;
-        noHostPointerTraps.readTrapsOverHostPointerImports = false;
+        noHostPointerTraps.memoryPolicy.readTrapsOverHostPointerImports = false;
         Require(ReadTrappableHostImportCovers(hostPointerTraps, first + 3 * page, page, page), "an imported range was not trappable where host pointer imports keep read traps");
         Require(!ReadTrappableHostImportCovers(noHostPointerTraps, first + 3 * page, page, page), "a host pointer import was trappable on a driver whose host pointer imports cannot keep read traps");
         Require(!ReadTrappableHostImportCovers(hostPointerTraps, first + 3 * page, page, 3 * page), "a page size that is not a power of two was accepted");
@@ -249,7 +252,7 @@ void readTrappableImportTests(const Context& context) {
     }
     registry(false);
     auto afterImport = importing;
-    afterImport.readTrapsOverHostPointerImports = true;
+    afterImport.memoryPolicy.readTrapsOverHostPointerImports = true;
     Require(!ReadTrappableHostImportCovers(afterImport, first, page, page), "a range was trappable after its import was gone");
     ::operator delete(block, std::align_val_t{half});
 }
@@ -540,6 +543,33 @@ void spaceWritableWritesTests(const Context& context) {
     for (const auto& range : once.ranges) {
         if (range.begin == writableBegin) Require((range.permissions & ShaderRecompiler::BdaAbi::Write) != 0u, "the writable import lost its write permission");
         if (range.begin == readOnlyBegin) Require((range.permissions & ShaderRecompiler::BdaAbi::Write) == 0u, "the read-only import gained write permission");
+    }
+    const auto bind = [&](bool stores) {
+        namespace Abi = ShaderRecompiler::BdaAbi;
+        GuestBufferMemory leased(importing);
+        if (stores) leased.AllowAddressStores();
+        leased.AcquireRegistered();
+        leased.Upload(true);
+        auto resources = std::make_unique<BdaResources>(importing, leased);
+        const auto bytes = resources->TableBytes();
+        bool found = false;
+        for (auto offset = sizeof(Abi::Header); offset + sizeof(Abi::Range) <= bytes.size(); offset += sizeof(Abi::Range)) {
+            Abi::Range range{};
+            std::memcpy(&range, bytes.data() + offset, sizeof(range));
+            if (range.begin != writableBegin) continue;
+            Require((range.permissions & Abi::Write) != 0, "BDA table dropped the writable import's permission");
+            Require((range.written != 0) == stores, "BDA write tracking does not match the shader's address stores");
+            found = true;
+        }
+        Require(found, "BDA table lost the writable import");
+        Require(resources->Fault().range >= Abi::FaultBufferBytes, "BDA fault slot lost its guard fields");
+        leased.WriteBack();
+        return resources;
+    };
+    {
+        const auto reader = bind(false);
+        const auto writer = bind(true);
+        bind(false);
     }
     change(writable, false, true);
     change(readOnly, false, false);
@@ -1754,6 +1784,10 @@ void hostImportReportTests() {
     counts.labelBytes = 3u << 19u;
     const auto labels = FormatHostImportCounts(counts);
     Require(labels == text + "; 1.5 MiB of label windows", "the host import report does not name the label windows: " + labels);
+    counts.idleReleased = 2;
+    counts.idleReleasedBytes = 1u << 20u;
+    const auto idle = FormatHostImportCounts(counts);
+    Require(idle == labels + "; 2 (1.0 MiB) released while idle", "the host import report does not name the idle releases: " + idle);
 }
 
 class PieceWindow {
@@ -4145,6 +4179,31 @@ void heapMirrorTests(const Context& context, const BdaTestAccess& access) {
             const BdaResources keep(unpooled);
             const auto slotsBefore = BdaResources::FaultSlots(context.device);
             auto storing = std::make_unique<BdaResources>(unpooled, leased, false);
+            {
+                namespace Abi = ShaderRecompiler::BdaAbi;
+                const auto fault = storing->Fault();
+                auto* words = reinterpret_cast<std::uint32_t*>(access.bytes(fault.buffer).data() + fault.offset);
+                const auto poolAddress = std::uint64_t{words[Abi::StorePagesWord]} | (std::uint64_t{words[Abi::StorePagesWord + 1]} << 32u);
+                auto* pool = reinterpret_cast<std::uint32_t*>(access.addressBytes(poolAddress).data());
+                const auto slots = words[Abi::StorePageSlotsWord];
+                pool[0] = 1;
+                pool[Abi::StoreMaskWord(slots, 0)] = 1u << 16u;
+                auto* data = reinterpret_cast<std::byte*>(pool + Abi::StorePageWord(slots, 0));
+                data[16] = std::byte{0x6d};
+                storing->CheckFault();
+                storing->CheckFault();
+                auto collected = storing->TakeStorePages();
+                Require(collected.size() == 1 && collected[0].address == address && collected[0].data[16] == std::byte{0x6d} && collected[0].mask[0] == (1u << 16u), "repeated BDA fault checks discarded a stored page or its byte mask");
+                Require(storing->TakeStorePages().empty(), "a stored page was consumed twice");
+                storing->CheckFault();
+                Require(storing->TakeStorePages().empty(), "a repeated BDA fault check replayed a consumed page");
+                auto overflowed = std::make_unique<BdaResources>(unpooled, leased, false);
+                const auto overflowFault = overflowed->Fault();
+                auto* overflowWords = reinterpret_cast<std::uint32_t*>(access.bytes(overflowFault.buffer).data() + overflowFault.offset);
+                overflowWords[Abi::StorePageOverflowWord] = 1;
+                reject([&] { overflowed->CheckFault(); }, "more pages of resident heap mirrors");
+                reject([&] { overflowed->CheckFault(); }, "more pages of resident heap mirrors");
+            }
             const auto slotsHeld = BdaResources::FaultSlots(context.device);
             Require(storing->HoldsFaultSlot() && slotsHeld.slots == slotsBefore.slots + 1 && slotsHeld.chunks == slotsBefore.chunks + 1 && slotsHeld.held == slotsBefore.held + 1, "a build that stores through addresses into " + what + " did not take a fault chunk of its own");
             storing.reset();
@@ -4656,11 +4715,18 @@ bool RunSparseBufferHoleTests(const Context& context, const BdaTestAccess& acces
     constexpr std::size_t unit = 65536;
     constexpr std::size_t copied = 3 * unit;
     bool passed = true;
+    const bool compared = std::getenv("APS5_COMPARE_SPARSE_UPLOADS") != nullptr;
     for (const bool writable : {false, true}) {
-        for (const std::string shape : {"interior", "shortened", "committed"}) {
+        if (writable && compared) {
+            std::cout << "sparse buffer holes: the writable cases do not take the compared upload and run without APS5_COMPARE_SPARSE_UPLOADS\n";
+            continue;
+        }
+        for (const std::string shape : {"interior", "shortened", "committed", "decommitted", "hollowed"}) {
             const auto name = std::string(writable ? "writable " : "readable ") + shape;
             try {
-                const bool whole = shape == "committed";
+                ClearUploadCopies(context.device);
+                const bool hollowed = shape == "hollowed";
+                const bool whole = shape == "committed" || hollowed;
                 const auto reserved = shape == "shortened" ? 4 * unit : copied;
                 struct Reservation {
                     std::size_t bytes;
@@ -4684,9 +4750,36 @@ bool RunSparseBufferHoleTests(const Context& context, const BdaTestAccess& acces
                     seeded = seed.Handle();
                 }
                 const auto base = reinterpret_cast<std::uintptr_t>(reservation.data);
+                const bool released = shape == "decommitted";
+                if (released) {
+                    GuestBufferMemory warm(context);
+                    if (writable) warm.AddWritable(base, reserved);
+                    else warm.AddReadable(base, reserved);
+                    warm.Upload(false);
+                    std::uint32_t warmAdjustment = 0;
+                    const auto warmed = warm.Descriptor(base, reserved, warmAdjustment);
+                    warm.WriteBack();
+                    const auto poisoned = access.bytes(warmed.buffer);
+                    std::fill(poisoned.begin(), poisoned.end(), std::byte{0xa5});
+                    seeded = warmed.buffer;
+                }
                 GuestBufferMemory memory(context);
                 if (writable) memory.AddWritable(base, reserved);
                 else memory.AddReadable(base, reserved);
+                if (released) {
+#ifdef _WIN32
+                    Require(VirtualFree(reservation.data + 2 * unit, unit, MEM_DECOMMIT) != 0, "cannot decommit the sparse heap tail");
+#else
+                    Require(mprotect(reservation.data + 2 * unit, unit, PROT_NONE) == 0, "cannot decommit the sparse heap tail");
+#endif
+                }
+                if (hollowed) {
+#ifdef _WIN32
+                    Require(VirtualFree(reservation.data + unit, unit, MEM_DECOMMIT) != 0, "cannot decommit the middle of the committed heap");
+#else
+                    Require(mprotect(reservation.data + unit, unit, PROT_NONE) == 0, "cannot decommit the middle of the committed heap");
+#endif
+                }
                 memory.Upload(false);
                 std::uint32_t adjustment = 0;
                 const auto view = memory.Descriptor(base, reserved, adjustment);
@@ -4696,14 +4789,16 @@ bool RunSparseBufferHoleTests(const Context& context, const BdaTestAccess& acces
                 const auto equals = [](std::span<const std::byte> part, std::byte value) {
                     return std::all_of(part.begin(), part.end(), [value](std::byte byte) { return byte == value; });
                 };
-                Require(equals(bytes.first(unit), std::byte{0x31}) && equals(bytes.subspan(2 * unit, unit), std::byte{0x72}), "committed GPU bytes changed during upload");
-                const bool holeZero = equals(bytes.subspan(unit, unit), whole ? std::byte{0x3c} : std::byte{});
+                Require(equals(bytes.first(unit), std::byte{0x31}) && equals(bytes.subspan(2 * unit, unit), released ? std::byte{} : std::byte{0x72}), released ? "a piece decommitted after its registration did not upload as zeros" : "committed GPU bytes changed during upload");
+                const bool holeZero = equals(bytes.subspan(unit, unit), whole && !hollowed ? std::byte{0x3c} : std::byte{});
                 bytes[8] = std::byte{0x19};
-                bytes[unit + 8] = std::byte{0xd4};
-                bytes[2 * unit + 8] = std::byte{0x27};
+                if (!hollowed) bytes[unit + 8] = std::byte{0xd4};
+                if (!released) bytes[2 * unit + 8] = std::byte{0x27};
                 memory.WriteBack();
-                Require(reservation.data[8] == (writable ? std::byte{0x19} : std::byte{0x31}) && reservation.data[2 * unit + 8] == (writable ? std::byte{0x27} : std::byte{0x72}), "sparse write-back did not preserve its writable ranges");
-                if (whole) Require(reservation.data[unit + 8] == (writable ? std::byte{0xd4} : std::byte{0x3c}), "committed middle write-back changed permissions");
+                Require(reservation.data[8] == (writable ? std::byte{0x19} : std::byte{0x31}) && (released || reservation.data[2 * unit + 8] == (writable ? std::byte{0x27} : std::byte{0x72})), "sparse write-back did not preserve its writable ranges");
+                if (released) Require(!AgcDriver::GuestMemory::Accessible(reservation.data + 2 * unit, unit), "sparse write-back committed a piece the guest had decommitted");
+                if (hollowed) Require(!AgcDriver::GuestMemory::Accessible(reservation.data + unit, unit), "write-back committed the middle the guest had decommitted");
+                else if (whole) Require(reservation.data[unit + 8] == (writable ? std::byte{0xd4} : std::byte{0x3c}), "committed middle write-back changed permissions");
                 Require(holeZero, "uncommitted GPU bytes retain prior buffer contents");
                 std::cout << "sparse buffer holes: " << name << " passed\n";
             } catch (const std::exception& error) {
@@ -4712,6 +4807,7 @@ bool RunSparseBufferHoleTests(const Context& context, const BdaTestAccess& acces
             }
         }
     }
+    ClearUploadCopies(context.device);
     return passed;
 }
 
@@ -5247,6 +5343,105 @@ void RunAddressCopyCapTests(const Context& context, const BdaTestAccess& access,
 #endif
     }
     std::cout << (remembered ? "an address-based build answered from a remembered budget refusal evicts instead of copying a partly unwatched heap past the cap\n" : "an address-based build serves a partly unwatched heap whose import is over the budget\n");
+}
+
+bool RunAddressCopyLastResortTests(const Context& context, const BdaTestAccess& access) {
+    constexpr std::size_t block = 65536;
+    constexpr std::size_t heapBytes = 32 * block;
+    constexpr std::size_t idleBytes = 16 * block;
+    constexpr std::size_t busyBytes = block;
+#ifdef _WIN32
+    if (!GuestArena::GuestArenaAvailable_nid_postfix()) {
+        std::cout << "guest arena unavailable: the last-resort import not tested\n";
+        return false;
+    }
+#endif
+    struct Piece {
+        void* pointer = nullptr;
+        void* mapping = nullptr;
+        std::size_t allocated = 0;
+        std::size_t bytes = 0;
+    };
+    std::array<Piece, 3> pieces{};
+    for (auto& piece : pieces) {
+        piece.allocated = heapBytes + block;
+#ifdef _WIN32
+        piece.pointer = GuestArena::GuestArenaAllocate_nid_postfix(piece.allocated, block);
+        Require(piece.pointer != nullptr, "cannot allocate the last-resort ranges in the guest arena");
+        GuestArena::GuestArenaCommit_nid_postfix(piece.pointer, piece.allocated, PAGE_READWRITE, piece.allocated);
+        piece.mapping = piece.pointer;
+#else
+        piece.mapping = mmap(nullptr, piece.allocated + block, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(piece.mapping != MAP_FAILED, "cannot map the last-resort ranges");
+        piece.pointer = reinterpret_cast<void*>((reinterpret_cast<std::uintptr_t>(piece.mapping) + block - 1) & ~std::uintptr_t{block - 1});
+#endif
+        std::memset(piece.pointer, 0x5a, piece.allocated);
+    }
+    std::sort(pieces.begin(), pieces.end(), [](const Piece& left, const Piece& right) { return left.pointer < right.pointer; });
+    const std::array<std::size_t, 3> sizes{heapBytes, idleBytes, busyBytes};
+    for (std::size_t index = 0; index < pieces.size(); ++index) pieces[index].bytes = sizes[index];
+    const auto heap = reinterpret_cast<std::uintptr_t>(pieces[0].pointer);
+    const auto idle = reinterpret_cast<std::uintptr_t>(pieces[1].pointer);
+    const auto busy = reinterpret_cast<std::uintptr_t>(pieces[2].pointer);
+    const auto registry = [&](bool add) {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        for (auto& piece : pieces) {
+            if (add) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, piece.pointer, piece.bytes, true, false, true);
+            else GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, piece.pointer);
+        }
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    };
+    registry(true);
+    auto importing = context;
+    importing.hostImportAlignment = block;
+    const auto served = [&](const GuestBufferMemory& leased, std::uintptr_t begin, bool bytes) {
+        const auto ranges = leased.AddressRanges();
+        const auto found = std::find_if(ranges.begin(), ranges.end(), [&](const auto& range) { return range.begin == begin; });
+        return found != ranges.end() && found->deviceAddress != 0u && (!bytes || access.addressBytes(found->deviceAddress)[3] == std::byte{0x5a});
+    };
+    SetHostImportBudget(heapBytes + idleBytes + busyBytes - block);
+    Require(HostImportFor(importing, idle, 64) != nullptr && HostImportFor(importing, busy, 64) != nullptr, "the idle and busy ranges were not imported");
+    NoteHostImportFrame();
+    NoteHostImportFrame();
+    Require(HostImportFor(importing, idle, 64) != nullptr && HostImportFor(importing, busy, 64) != nullptr, "the idle and busy ranges lost their imports");
+    const auto before = AddressCopyBudgetCounters();
+    {
+        GuestBufferMemory leased(importing);
+        leased.AcquireRegistered();
+        leased.Upload(true);
+        Require(HostImportCovers(importing, heap, heapBytes), "a build whose copy would pass the cap did not import the heap by evicting imports this frame used");
+        Require(!HostImportCovers(importing, idle, idleBytes) && HostImportCovers(importing, busy, busyBytes), "the last resort did not evict the least recently used import first, or evicted more than the heap needed");
+        Require(AddressCopyBudgetCounters().lastResortImports == before.lastResortImports + 1 && AddressCopyBudgetCounters().overflows == before.overflows, "the last-resort import was not counted, or the build still copied past the cap");
+        Require(served(leased, heap, false), "the heap imported as a last resort is not in the BDA table");
+        leased.WriteBack();
+    }
+    ClearHostImports(importing.device);
+    SetHostImportBudget(8 * block);
+    {
+        GuestBufferMemory leased(importing);
+        leased.AcquireRegistered();
+        leased.Upload(true);
+        Require(!HostImportCovers(importing, heap, heapBytes), "a heap larger than the whole budget was imported");
+        Require(AddressCopyBudgetCounters().overflows == before.overflows + 1, "a build that copies past the cap was not counted");
+        Require(served(leased, heap, true), "a heap copied past the cap is not served");
+        leased.WriteBack();
+    }
+    SetHostImportBudget(0);
+    registry(false);
+    ClearImageMirrors(importing.device);
+    ClearHostImports(importing.device);
+    ClearSnapshotCopies(importing.device);
+    ClearUploadCopies(importing.device);
+    for (const auto& piece : pieces) {
+#ifdef _WIN32
+        GuestArena::GuestArenaReset_nid_postfix(piece.pointer, piece.allocated);
+        GuestArena::GuestArenaRelease_nid_postfix(piece.pointer, piece.allocated);
+#else
+        munmap(piece.mapping, piece.allocated + block);
+#endif
+    }
+    std::cout << "a build under a full import budget evicts imports this frame used before copying past the cap, and copies past it instead of stopping\n";
+    return true;
 }
 
 void RunAddressCopyCapMirrorTests(const Context& context, const BdaTestAccess& access, int frames) {
@@ -5937,6 +6132,98 @@ void RunHostImportValidityTests(const Context& context, const BdaTestAccess& acc
     importValidityGrowthBoundTests(context);
     importValidityCachedBudgetTests(context);
     std::cout << "host imports stay while their ranges are unchanged and retire when their backing changes\n";
+}
+
+namespace {
+
+struct IdleImportBlocks {
+    static constexpr std::size_t Bytes = 65536;
+    Context importing;
+    std::array<void*, 3> blocks{};
+    std::array<std::uintptr_t, 3> at{};
+
+    explicit IdleImportBlocks(const Context& context) : importing(context) {
+        ClearHostImports(context.device);
+        importing.hostImportAlignment = Bytes;
+        for (std::size_t index = 0; index < blocks.size(); ++index) {
+            blocks[index] = ::operator new(Bytes, std::align_val_t{Bytes});
+            at[index] = reinterpret_cast<std::uintptr_t>(blocks[index]);
+            Change(index, true);
+        }
+    }
+    IdleImportBlocks(const IdleImportBlocks&) = delete;
+    IdleImportBlocks& operator=(const IdleImportBlocks&) = delete;
+    ~IdleImportBlocks() {
+        for (std::size_t index = 0; index < blocks.size(); ++index) {
+            if (blocks[index] != nullptr) Change(index, false);
+        }
+        for (auto* block : blocks) ::operator delete(block, std::align_val_t{Bytes});
+    }
+
+    void Change(std::size_t index, bool add) {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (add) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, blocks[index], Bytes, true, false, true);
+        else GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, blocks[index]);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    }
+
+    std::uint64_t Use(std::size_t index) {
+        GuestBufferMemory leased(importing);
+        leased.AddReadable(at[index], 32);
+        leased.Upload(false);
+        leased.WriteBack();
+        return HostImportSerial(importing, at[index], 16, false);
+    }
+
+    bool LookUnderGpuLock(std::size_t index) {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        return HostImportFor(importing, at[index], 16) != nullptr;
+    }
+
+    bool Covers(std::size_t index) const {
+        return HostImportCovers(importing, at[index], 16);
+    }
+};
+
+constexpr auto IdlePause = std::chrono::milliseconds(150);
+
+}
+
+void RunHostImportIdleTests(const Context& context) {
+    IdleImportBlocks fixture(context);
+    const auto first = fixture.Use(0);
+    Require(first != 0 && fixture.Use(1) != 0, "the idle release fixture did not import its ranges");
+    NoteHostImportFrame();
+    NoteHostImportFrame();
+    std::this_thread::sleep_for(IdlePause);
+    NoteHostImportFrame();
+    NoteHostImportFrame();
+    Require(fixture.Use(1) != 0 && fixture.LookUnderGpuLock(1), "the idle release fixture lost the import in use");
+    Require(fixture.Covers(0) && HostImportSerial(fixture.importing, fixture.at[0], 16, false) == first, "an import was released while no idle time was set");
+    const auto idleBefore = HostImportCounters().idleReleased;
+    const auto idleBytesBefore = HostImportCounters().idleReleasedBytes;
+    SetHostImportIdle(std::chrono::milliseconds(50));
+    const auto proof = HostImportsIdentity(fixture.importing);
+    const auto live = HostImportLiveBytes();
+    Require(fixture.LookUnderGpuLock(1), "the import in use was not found at the idle sweep");
+    Require(!fixture.Covers(0) && fixture.Covers(1), "an import unused for longer than the idle time was kept, or the import in use was released");
+    const auto after = HostImportCounters();
+    Require(HostImportLiveBytes() == live - IdleImportBlocks::Bytes && after.idleReleased == idleBefore + 1 && after.idleReleasedBytes == idleBytesBefore + IdleImportBlocks::Bytes, "the idle release did not count the released import and its bytes");
+    Require(!HostImportsUnchanged(fixture.importing, proof), "an idle release left a proof of the earlier imports valid");
+    Require(fixture.Use(2) != 0, "the import used in this frame was not made");
+    std::this_thread::sleep_for(IdlePause);
+    Require(fixture.LookUnderGpuLock(1) && fixture.Covers(2), "an import used in this frame was released before the idle time elapsed");
+    std::this_thread::sleep_for(IdlePause);
+    Require(fixture.Use(1) != 0 && fixture.LookUnderGpuLock(1) && fixture.Covers(2), "an import used in this frame was released for its idle time");
+    NoteHostImportFrame();
+    NoteHostImportFrame();
+    Require(fixture.Use(1) != 0, "the import in use was lost at a frame end");
+    std::this_thread::sleep_for(IdlePause);
+    Require(fixture.LookUnderGpuLock(1) && !fixture.Covers(2), "an import idle for two frames and the idle time was kept");
+    const auto again = fixture.Use(0);
+    Require(again != 0 && again != first && fixture.Covers(0), "a released range used again was not imported again");
+    SetHostImportIdle(std::chrono::steady_clock::duration::zero());
+    std::cout << "host imports unused for the idle time are released and imported again when used\n";
 }
 
 void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
