@@ -377,7 +377,32 @@ static void CheckVwprintf() {
     __stdoutp_nid_postfix = savedOutput;
 }
 
+static void CheckWprintfOrientation() {
+    FileStream* const savedOutput = __stdoutp_nid_postfix;
+    Require(fwide_nid_postfix(savedOutput, 0) == 0, "the original standard output starts unoriented");
+
+    FileStream rejected(TemporaryFile::Open());
+    __stdoutp_nid_postfix = &rejected;
+    errno = 0;
+    const int rejectedCount = wprintf_nid_postfix(nullptr);
+    const int rejectedError = errno;
+
+    FileStream replacement(TemporaryFile::Open());
+    __stdoutp_nid_postfix = &replacement;
+    const int count = wprintf_nid_postfix(u"%d", 42);
+    __stdoutp_nid_postfix = savedOutput;
+
+    Require(rejectedCount == -1 && rejectedError == 22, "wprintf rejects a null format with EINVAL");
+    Require(count == 2, "wprintf writes to the replaced standard output");
+    Require(fwide_nid_postfix(&replacement, 0) == 1, "wprintf orients the stream it writes to");
+    Require(fwide_nid_postfix(&rejected, 0) == 0, "a rejected wprintf leaves standard output unoriented");
+    Require(fwide_nid_postfix(savedOutput, 0) == 0, "wprintf leaves the original standard output unoriented");
+    rejected.Close();
+    replacement.Close();
+}
+
 int main() {
+    CheckWprintfOrientation();
     CheckSkippedStreamFields();
     FileStream scanned(TemporaryFile::Open());
     Require(std::fputs("42 answer 7", scanned.GetHandle()) >= 0, "seed the scanned stream");

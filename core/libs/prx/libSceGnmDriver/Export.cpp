@@ -29,6 +29,8 @@
 #include "prx/libSceVideoOut/include/Buffer.hpp"
 #include "prx/libSceGnmDriver/include/CommandStream.hpp"
 #include "prx/libSceGnmDriverForNeoMode/include/InitSequences.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
+#include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libSceGnmDriverForNeoMode/include/EmbeddedShaders.hpp"
 #include "prx/libSceGnmDriverForNeoMode/include/InitSequences.hpp"
@@ -38,6 +40,8 @@ namespace {
 
 constexpr std::uint32_t OpNop = 0x10;
 constexpr std::uint32_t OpClearState = 0x12;
+constexpr std::uint32_t OpCondExec = 0x22;
+constexpr std::uint32_t ConditionalRangeWords = 0x3fffu;
 constexpr std::uint32_t OpContextControl = 0x28;
 constexpr std::uint32_t OpNumInstances = 0x2f;
 constexpr std::uint32_t OpWriteData = 0x37;
@@ -45,12 +49,13 @@ constexpr std::uint32_t OpWaitRegMem = 0x3c;
 constexpr std::uint32_t OpIndirectBuffer = 0x3f;
 constexpr std::uint32_t IndirectBufferWords = 0xfffffu;
 constexpr std::uint32_t IndirectBufferChain = 1u << 20;
-constexpr std::uint32_t CalledBufferLevels = 2;
+constexpr std::uint32_t CalledBufferLevels = 4;
 constexpr std::uint32_t OpAcquireMem = 0x58;
 constexpr std::uint32_t OpSetContextReg = 0x69;
 constexpr std::uint32_t OpSetShReg = 0x76;
 constexpr std::uint32_t OpSetUconfigReg = 0x79;
 constexpr std::uint32_t OpRewind = 0x59;
+constexpr std::uint32_t RewindValid = 0x80000000u;
 constexpr std::uint32_t OpLoadConstRam = 0x80;
 constexpr std::uint32_t OpWriteConstRam = 0x81;
 constexpr std::uint32_t OpDumpConstRam = 0x83;
@@ -68,7 +73,7 @@ constexpr std::uint32_t MarkerPop = 0x68750002u;
 constexpr std::uint32_t MarkerSet = 0x68750003u;
 constexpr std::uint32_t MarkerColorPush = 0x6875000eu;
 constexpr std::uint32_t MarkerColorSet = 0x6875000fu;
-constexpr std::uint32_t HeaderOnlyNopCount = 0x3fffu;
+constexpr std::uint32_t HeaderCountMask = 0x3fffu;
 constexpr std::uint32_t PrepareFlip = 0x68750777u;
 constexpr std::uint32_t PrepareFlipLabel = 0x68750778u;
 constexpr std::uint32_t WriteDataToMemory = 0x500u;
@@ -278,11 +283,12 @@ void Lower(std::vector<std::uint32_t>& out, std::span<const std::uint32_t> packe
 }
 
 void LowerCompute(std::vector<std::uint32_t>& out, std::span<const std::uint32_t> packet, std::uint32_t level) {
+    if (Opcode(packet[0]) == OpRewind) return;
     if (Opcode(packet[0]) != OpIndirectBuffer || packet.size() != 4 || (packet[0] & 1u) != 0 || (packet[3] & IndirectBufferChain) != 0) {
         Lower(out, packet);
         return;
     }
-    if (level == CalledBufferLevels) NotImplemented_nid_no_patch("a compute command buffer called more than two levels below the ring");
+    if (level == CalledBufferLevels) NotImplemented_nid_no_patch("a compute command buffer called more than four levels below the ring");
     const std::size_t count = packet[3] & IndirectBufferWords;
     if (count == 0) return;
     const auto* target = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(packet[1] & ~3u) | (static_cast<std::uintptr_t>(packet[2] & 0xffffu) << 32));
@@ -292,7 +298,7 @@ void LowerCompute(std::vector<std::uint32_t>& out, std::span<const std::uint32_t
         const auto called = GnmDriver::PacketAt(words, at, "called compute command buffer");
         at += called.size();
         if (IsFiller(called[0])) continue;
-        if (Opcode(called[0]) == OpRewind) NotImplemented_nid_no_patch("a REWIND packet in a command buffer a compute ring calls");
+        if (Opcode(called[0]) == OpRewind && (called[1] & RewindValid) == 0) NotImplemented_nid_no_patch("a REWIND packet in a command buffer a compute ring calls");
         LowerCompute(out, called, level + 1);
     }
 }
@@ -329,16 +335,40 @@ std::vector<std::uint32_t> MergeEngines(std::span<const std::uint32_t> dcb, std:
             }
         }
     };
+    struct ConditionalRange {
+        std::size_t start;
+        std::size_t sourceEnd;
+    };
+    std::vector<ConditionalRange> ranges;
+    const auto closeRanges = [&](std::size_t draw) {
+        std::erase_if(ranges, [&](const ConditionalRange& range) {
+            if (range.sourceEnd > draw) return false;
+            const auto words = out.size() - range.start;
+            if (range.sourceEnd != draw) throw std::runtime_error("GnmDriver: a conditional execution range ends inside a packet");
+            if (words > ConditionalRangeWords) throw std::runtime_error("GnmDriver: a conditional execution range is too long for the packets AGC runs");
+            out[range.start - 1] = (out[range.start - 1] & ~ConditionalRangeWords) | static_cast<std::uint32_t>(words);
+            return true;
+        });
+    };
     for (std::size_t draw = 0; draw < dcb.size();) {
         const auto packet = PacketAt(dcb, draw, "draw command buffer");
         draw += packet.size();
-        if (IsFiller(packet[0])) continue;
+        if (IsFiller(packet[0])) {
+            closeRanges(draw);
+            continue;
+        }
         switch (Opcode(packet[0])) {
+            case OpCondExec:
+                Lower(out, packet);
+                if (packet.size() == 5) ranges.push_back({out.size(), draw + (packet[4] & ConditionalRangeWords)});
+                break;
             case OpWaitOnCeCounter:
+                if (!ranges.empty()) NotImplemented_nid_no_patch("a constant engine counter inside a conditional execution range");
                 runConstant(true);
                 if (g_constantCounter <= g_drawCounter) throw std::runtime_error("GnmDriver: the draw engine waits on a constant engine counter that is never incremented");
                 break;
             case OpIncrementDeCounter:
+                if (!ranges.empty()) NotImplemented_nid_no_patch("a constant engine counter inside a conditional execution range");
                 ++g_drawCounter;
                 break;
             case OpRewind:
@@ -346,7 +376,9 @@ std::vector<std::uint32_t> MergeEngines(std::span<const std::uint32_t> dcb, std:
             default:
                 Lower(out, packet);
         }
+        closeRanges(draw);
     }
+    if (!ranges.empty()) throw std::runtime_error("GnmDriver: a conditional execution range exceeds its draw command buffer");
     runConstant(false);
     return out;
 }
@@ -443,16 +475,19 @@ bool MarkerLength(const char* marker, std::size_t maximum, std::size_t& length) 
     return true;
 }
 
-int InsertMarker(std::uint32_t* cmd, std::uint32_t size, std::uint32_t kind, const char* marker, const std::uint32_t* color) {
+int InsertMarker(std::uint32_t* cmd, std::uint32_t size, std::uint32_t kind, const char* marker, const std::uint32_t* color, const char* exportName) {
     if (!cmd || !marker || size < 2) return -1;
     const std::size_t words = size - 2;
     std::size_t length = 0;
     if (!MarkerLength(marker, words * 4, length)) return -1;
     const auto bytes = length + (color ? sizeof(*color) : 0);
     if (((bytes + 8) >> 2) + ((bytes + 0xc) >> 3) * 2 != words) return -1;
-    if (words >= HeaderOnlyNopCount) NotImplemented_nid_no_patch("a marker too long for one NOP packet");
+    if (words > HeaderCountMask) {
+        const std::string message = std::string(exportName) + " for a marker whose packet count wraps; how such a buffer is walked is not measured";
+        NotImplemented_nid_no_patch(message.c_str());
+    }
     std::vector<std::uint32_t> packet(size);
-    packet[0] = Header(OpNop, size - 1);
+    packet[0] = Header(OpNop, ((size - 2) & HeaderCountMask) + 1);
     packet[1] = kind;
     auto* text = reinterpret_cast<std::uint8_t*>(packet.data() + 2);
     if (!GuestCopyIn_nid_no_patch(text, marker, length)) return -1;
@@ -630,15 +665,15 @@ int APS5_VABI sceGnmResetVgtControl_nid_disambig1(std::uint32_t* cmdbuf, std::ui
 }
 
 int APS5_VABI sceGnmInsertPushMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker) {
-    return InsertMarker(cmd, size, MarkerPush, marker, nullptr);
+    return InsertMarker(cmd, size, MarkerPush, marker, nullptr, "sceGnmInsertPushMarker");
 }
 
 int APS5_VABI sceGnmInsertSetMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker) {
-    return InsertMarker(cmd, size, MarkerSet, marker, nullptr);
+    return InsertMarker(cmd, size, MarkerSet, marker, nullptr, "sceGnmInsertSetMarker");
 }
 
 int APS5_VABI sceGnmInsertPushColorMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker, std::uint32_t color) {
-    return InsertMarker(cmd, size, MarkerColorPush, marker, &color);
+    return InsertMarker(cmd, size, MarkerColorPush, marker, &color, "sceGnmInsertPushColorMarker");
 }
 
 int APS5_VABI sceGnmInsertPopMarker(std::uint32_t* cmd, std::uint32_t size) {
@@ -652,7 +687,7 @@ int APS5_VABI sceGnmInsertDingDongMarker_nid_disambig1(std::uint32_t* cmd, std::
 }
 
 int APS5_VABI sceGnmInsertSetColorMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker, std::uint32_t color) {
-    return InsertMarker(cmd, size, MarkerColorSet, marker, &color);
+    return InsertMarker(cmd, size, MarkerColorSet, marker, &color, "sceGnmInsertSetColorMarker");
 }
 
 int APS5_VABI sceGnmInsertWaitFlipDone(std::uint32_t* cmd, std::uint32_t size, std::uint32_t handle, std::uint32_t index) {
@@ -697,6 +732,10 @@ void APS5_VABI sceGnmFlushGarlic() {
 }
 
 int APS5_VABI sceGnmAddEqEvent(KernelEqueue eq, std::uint64_t id, void* udata) {
+    if (eq == 0 || !EqueuePin_nid_postfix(eq)) throw std::runtime_error(std::string(__func__) + ": invalid event queue");
+    const std::uint8_t kind = static_cast<std::uint8_t>(id);
+    if (kind == 0x08 || kind == 0x84) return SCE_KERNEL_ERROR_EPERM;
+    if ((kind >= 0x59 && kind <= 0x7f) || kind >= 0x8a) return SCE_KERNEL_ERROR_EINVAL;
     if (id < ComputePipes)
         return AgcDriverAddQueueRangeEqEvent_nid_postfix(eq, FirstComputeQueue + static_cast<std::uint32_t>(id) * QueuesPerPipe, QueuesPerPipe, static_cast<std::uintptr_t>(id), udata);
     if (id != GfxEndOfPipeEvent) NotImplemented_nid_no_patch("sceGnmAddEqEvent for an event other than the graphics end of pipe and the releases of the seven compute pipes");
@@ -789,15 +828,20 @@ int APS5_VABI sceGnmDebugHardwareStatus() {
 int APS5_VABI sceGnmDingDong(std::uint32_t id, std::uint32_t nextOffsetInDwords) {
     std::lock_guard lock(g_ringMutex);
     auto& ring = MappedRing(id, "sceGnmDingDong for a queue id that is not mapped");
-    if (nextOffsetInDwords >= ring.size) NotImplemented_nid_no_patch("sceGnmDingDong with an offset past the end of the ring");
+    const std::uint32_t target = std::min(nextOffsetInDwords, ring.size);
+    const std::uint32_t start = ring.writeOffset % ring.size;
+    std::size_t count = 0;
+    if (ring.writeOffset != target) count = target == ring.size ? ring.size - start : (target + ring.size - start) % ring.size;
     std::vector<std::uint32_t> words;
-    for (auto at = ring.writeOffset; at != nextOffsetInDwords; at = (at + 1) & (ring.size - 1)) words.push_back(ring.words[at]);
+    words.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) words.push_back(ring.words[(start + i) % ring.size]);
     std::vector<std::uint32_t> lowered;
-    for (std::size_t at = 0; at < words.size();) {
-        if (!IsFiller(words[at]) && (words[at] >> 30) == 3 && ((words[at] >> 16) & 0x3fffu) + 2 > words.size() - at)
-            NotImplemented_nid_no_patch("sceGnmDingDong with an offset inside a packet");
+    std::size_t at = 0;
+    for (; at < words.size();) {
+        if (!IsFiller(words[at]) && (words[at] >> 30) == 3 && ((words[at] >> 16) & 0x3fffu) + 2 > words.size() - at) break;
         const auto packet = GnmDriver::PacketAt(words, at, "compute ring");
-        if (!IsFiller(packet[0]) && Opcode(packet[0]) == OpRewind) NotImplemented_nid_no_patch("sceGnmDingDong with a REWIND packet in the ring");
+        if (!IsFiller(packet[0]) && Opcode(packet[0]) == OpRewind && (packet[1] & RewindValid) == 0)
+            NotImplemented_nid_no_patch("sceGnmDingDong with a REWIND packet in the ring");
         at += packet.size();
         if (!IsFiller(packet[0])) LowerCompute(lowered, packet, 0);
     }
@@ -809,8 +853,8 @@ int APS5_VABI sceGnmDingDong(std::uint32_t id, std::uint32_t nextOffsetInDwords)
         const Packet packet{lowered.data(), static_cast<std::uint32_t>(lowered.size()), 0, {}};
         sceAgcDriverSubmitAcb(FirstComputeQueue + id - 1, &packet);
     }
-    ring.writeOffset = nextOffsetInDwords;
-    *ring.readOffset = nextOffsetInDwords;
+    ring.writeOffset = at == words.size() ? target : (start + static_cast<std::uint32_t>(at)) % ring.size;
+    *ring.readOffset = target;
     return 0;
 }
 
@@ -837,12 +881,16 @@ std::uint32_t APS5_VABI sceGnmLogicalCuMaskToPhysicalCuMask(std::uint32_t, std::
 }
 
 int APS5_VABI sceGnmMapComputeQueue(std::uint32_t pipe, std::uint32_t queue, void* ring, std::uint32_t ringSizeInDwords, void* readOffset) {
-    if (pipe >= ComputePipes || queue >= QueuesPerPipe || !ring || reinterpret_cast<std::uintptr_t>(ring) % 256 != 0 || !std::has_single_bit(ringSizeInDwords)
-        || !readOffset || reinterpret_cast<std::uintptr_t>(readOffset) % 4 != 0)
-        NotImplemented_nid_no_patch("sceGnmMapComputeQueue for a pipe above 6, a queue above 7, a ring that is missing, not 256-byte aligned or not a power of two in dwords, or a read offset that is missing or not 4-byte aligned");
+    if (pipe >= ComputePipes) return ComputeQueueInvalidPipe;
+    if (queue >= QueuesPerPipe) return ComputeQueueInvalidPipe + 1;
+    if ((ringSizeInDwords & (ringSizeInDwords - 1u)) != 0) return ComputeQueueInvalidPipe + 2;
+    if (reinterpret_cast<std::uintptr_t>(ring) % 256 != 0) return ComputeQueueInvalidPipe + 3;
+    if (reinterpret_cast<std::uintptr_t>(readOffset) % 4 != 0) return ComputeQueueInvalidPipe + 4;
+    if (!ring || ringSizeInDwords == 0 || !readOffset)
+        NotImplemented_nid_no_patch("sceGnmMapComputeQueue for a missing or zero-size ring or a missing read offset");
     std::lock_guard lock(g_ringMutex);
     const auto slot = pipe * QueuesPerPipe + queue;
-    if (g_rings[slot].mapped) NotImplemented_nid_no_patch("sceGnmMapComputeQueue for a pipe and queue that are already mapped");
+    if (g_rings[slot].mapped) return ComputeQueueInvalidPipe + 0xff;
     UseGcnShaders();
     g_rings[slot] = {static_cast<const std::uint32_t*>(ring), ringSizeInDwords, static_cast<volatile std::uint32_t*>(readOffset), 0, true};
     return static_cast<int>(slot) + 1;
@@ -883,7 +931,7 @@ int APS5_VABI sceGnmSetGsRingSizes(std::uint32_t esgsRingSize, std::uint32_t gsv
     constexpr std::uint32_t RingAlignment = 0x100000;
     for (const auto size : {esgsRingSize, gsvsRingSize})
         if (size < MinRingSize || size > MaxRingSize || size % RingAlignment != 0)
-            NotImplemented_nid_no_patch("sceGnmSetGsRingSizes for an ES-GS or GS-VS ring size below 4 MB, above 8 MB or not 1 MB aligned");
+            return 0x08000000;
     return 0;
 }
 
@@ -897,7 +945,7 @@ int APS5_VABI sceGnmUnmapComputeQueue(std::uint32_t id) {
     std::lock_guard lock(g_ringMutex);
     auto& ring = MappedRing(id, "sceGnmUnmapComputeQueue for a queue id that is not mapped");
     ring = {};
-    return 0;
+    return 1;
 }
 
 int APS5_VABI sceGnmSetEmbeddedPsShader_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t, std::uint32_t shaderId, std::uint32_t) {
