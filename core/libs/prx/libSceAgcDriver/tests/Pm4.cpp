@@ -1592,6 +1592,11 @@ void testPredication() {
     check(AgcDriver::Pm4::PredicationPasses(state), "non-zero BOOL32 value must run draw-visible packets");
     execute(state, setPredication(0, false, nullptr));
     check(state.predication.operation == 0 && AgcDriver::Pm4::PredicationPasses(state), "clear must end predication");
+    check(AgcDriver::Pm4::SnapshotsPredicate(setPredication(3, true, &flag[0])), "BOOL64 predication must take its value at SET_PREDICATION");
+    for (const std::uint32_t operation : {0u, 1u, 4u}) check(!AgcDriver::Pm4::SnapshotsPredicate(setPredication(operation, true, &flag[0])), "only BOOL64 predication takes its value at SET_PREDICATION");
+    state.predication.snapshot = true;
+    execute(state, setPredication(3, true, &flag[0]));
+    check(!state.predication.snapshot.has_value(), "a new SET_PREDICATION must drop the earlier snapshot");
 
     alignas(16) std::uint64_t counters[AgcDriver::Pm4::SampleDumpBlocks * 2] = {};
     constexpr std::uint64_t ready = 1ull << 63u;
