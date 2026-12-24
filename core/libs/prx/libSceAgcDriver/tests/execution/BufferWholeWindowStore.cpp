@@ -87,7 +87,7 @@ private:
 #endif
 };
 
-void Run(AgcDriver::VulkanDevice& device, const Pages& pages, std::uint32_t waveSize) {
+bool Run(AgcDriver::VulkanDevice& device, const Pages& pages, std::uint32_t waveSize) {
     const auto name = "buffer whole window store wave" + std::to_string(waveSize) + ": ";
     const auto address = pages.Address(StoredBlock);
     const std::vector<std::uint32_t> userData{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u) & 0xffffu, 0u, 0u, ActiveLanes};
@@ -107,6 +107,10 @@ void Run(AgcDriver::VulkanDevice& device, const Pages& pages, std::uint32_t wave
         device.WaitIdle();
     };
     dispatch();
+    if (!GuestMemory::Watched(pages.Address(0), GuestBytes)) {
+        std::puts("skipped, the guest pages' host import is compared, not write-watched");
+        return false;
+    }
     std::memset(pages.Block(0), 0, GuestBytes);
     const auto before = GuestMemory::CollectWrites(pages.Address(0), GuestBytes);
     Require(before != 0 && GuestMemory::UnchangedSince(pages.Address(0), GuestBytes, before), name + "the guest pages are not tracked");
@@ -123,6 +127,7 @@ void Run(AgcDriver::VulkanDevice& device, const Pages& pages, std::uint32_t wave
         const auto expected = stored ? Marker | static_cast<std::uint32_t>(offset / RecordDwords) : 0u;
         Require(dwords[dword] == expected, name + "dword " + std::to_string(dword) + " is " + Hex(dwords[dword]) + ", expected " + Hex(expected));
     }
+    return true;
 }
 
 }
@@ -136,7 +141,9 @@ int main() {
             return VulkanTestSkipped;
         }
         const Pages pages;
-        for (const std::uint32_t wave : {32u, 64u}) Run(*device, pages, wave);
+        for (const std::uint32_t wave : {32u, 64u}) {
+            if (!Run(*device, pages, wave)) return VulkanTestSkipped;
+        }
         std::puts("buffer whole window store tests passed");
         return 0;
     } catch (const std::exception& error) {

@@ -181,13 +181,20 @@ private:
     HANDLE handle;
 };
 
+LARGE_INTEGER RelativeTimerDue(std::uint64_t nanos) {
+    LARGE_INTEGER due{};
+    const std::uint64_t ticks100ns = nanos / 100ULL;
+    constexpr std::uint64_t maxRelativeTicks = static_cast<std::uint64_t>(std::numeric_limits<LONGLONG>::max());
+    due.QuadPart = -static_cast<LONGLONG>(ticks100ns > maxRelativeTicks ? maxRelativeTicks : ticks100ns);
+    if (due.QuadPart == 0) due.QuadPart = -1;
+    return due;
+}
+
 bool TimerWait(unsigned kind, std::uint64_t nanos) {
     SleepTimer lease(kind);
     const HANDLE timer = lease.Get();
     if (!timer) return false;
-    LARGE_INTEGER due{};
-    due.QuadPart = -static_cast<LONGLONG>(nanos / 100ULL);
-    if (due.QuadPart == 0) due.QuadPart = -1;
+    LARGE_INTEGER due = RelativeTimerDue(nanos);
     if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) return false;
     return AlertableWait(1, &timer, INFINITE) == WAIT_OBJECT_0;
 }
@@ -199,12 +206,49 @@ DWORD WholeMilliseconds(std::uint64_t nanos) {
 
 void SleepNanosCoarse(std::uint64_t nanos) {
     if (TimerWait(0, nanos)) return;
-    AlertableSleep(static_cast<DWORD>((nanos + 999999ULL) / 1000000ULL));
+    const std::uint64_t millis = nanos / 1000000ULL + (nanos % 1000000ULL != 0 ? 1ULL : 0ULL);
+    AlertableSleep(static_cast<DWORD>(millis > 0xFFFFFFFEULL ? 0xFFFFFFFEULL : millis));
 }
 
 #endif
 
 }  // namespace
+
+namespace {
+
+thread_local ThreadExitCleanupNode* threadExitCleanupHead = nullptr;
+
+}  // namespace
+
+void RegisterThreadExitCleanup(ThreadExitCleanupNode* node, void (*run)(void*), void* argument) {
+    node->run = run;
+    node->argument = argument;
+    node->next = threadExitCleanupHead;
+    threadExitCleanupHead = node;
+}
+
+void UnregisterThreadExitCleanup(ThreadExitCleanupNode* node) {
+    ThreadExitCleanupNode** link = &threadExitCleanupHead;
+    while (*link) {
+        if (*link == node) {
+            *link = node->next;
+            node->next = nullptr;
+            return;
+        }
+        link = &(*link)->next;
+    }
+}
+
+void RunThreadExitCleanup() {
+    ThreadExitCleanupNode* node = threadExitCleanupHead;
+    threadExitCleanupHead = nullptr;
+    while (node) {
+        auto* const next = node->next;
+        node->next = nullptr;
+        node->run(node->argument);
+        node = next;
+    }
+}
 
 #ifdef _WIN32
 
@@ -330,8 +374,7 @@ bool WaitEventUntil(Waiter* waiter, std::uint64_t deadlineNanos) {
         const std::uint64_t remaining = deadlineNanos - now;
         if (remaining > lead) {
             const std::uint64_t bulk = remaining - lead;
-            LARGE_INTEGER due{};
-            due.QuadPart = -static_cast<LONGLONG>(bulk / 100ULL);
+            LARGE_INTEGER due = RelativeTimerDue(bulk);
             if (waiter->timer && SetWaitableTimer(waiter->timer, &due, 0, nullptr, nullptr, FALSE)) {
                 HANDLE handles[2] = {waiter->event, waiter->timer};
                 const DWORD result = AlertableWait(2, handles, INFINITE);
@@ -703,10 +746,17 @@ SingleWaiterCondition::~SingleWaiterCondition() {
 }
 
 void SingleWaiterCondition::NotifyOne() {
+    const int savedErrno = errno;
     dispatch_semaphore_signal(semaphore);
+    errno = savedErrno;
 }
 
 bool SingleWaiterCondition::waitSignal(const std::uint64_t* deadlineNanos) {
+    const int savedErrno = errno;
+    struct RestoreErrno {
+        int saved;
+        ~RestoreErrno() { errno = saved; }
+    } restore{savedErrno};
     DeliveryAllowance allowance;
     if (deadlineNanos == nullptr) return dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER) == 0;
     const std::uint64_t now = NowNanos();
@@ -724,10 +774,17 @@ SingleWaiterCondition::~SingleWaiterCondition() {
 }
 
 void SingleWaiterCondition::NotifyOne() {
+    const int savedErrno = errno;
     sem_post(&semaphore);
+    errno = savedErrno;
 }
 
 bool SingleWaiterCondition::waitSignal(const std::uint64_t* deadlineNanos) {
+    const int savedErrno = errno;
+    struct RestoreErrno {
+        int saved;
+        ~RestoreErrno() { errno = saved; }
+    } restore{savedErrno};
     DeliveryAllowance allowance;
     timespec deadline{};
     if (deadlineNanos != nullptr) deadline = {static_cast<time_t>(*deadlineNanos / 1000000000ULL), static_cast<long>(*deadlineNanos % 1000000000ULL)};
@@ -854,9 +911,7 @@ bool SleepNanosUnlessChanged(std::uint64_t nanos, const std::atomic<std::uint64_
     if (deadlineNanos > now + lead) {
         SleepTimer timer(1);
         const HANDLE handles[2] = {timer.Get(), waiter->wake};
-        LARGE_INTEGER due{};
-        due.QuadPart = -static_cast<LONGLONG>((deadlineNanos - now - lead) / 100ULL);
-        if (due.QuadPart == 0) due.QuadPart = -1;
+        LARGE_INTEGER due = RelativeTimerDue(deadlineNanos - now - lead);
         if (handles[0] && SetWaitableTimer(handles[0], &due, 0, nullptr, nullptr, FALSE)) {
             const DWORD result = AlertableWait(2, handles, INFINITE);
             if (result == WAIT_OBJECT_0) RecordTimerLate(deadlineNanos - lead);
