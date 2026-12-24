@@ -207,7 +207,7 @@ std::uint32_t NarrowWaveExchangeBytes(const RecompileRequest& request, const Sha
 }
 
 bool BindlessLowering(const RecompileRequest& request) {
-    if (!request.target.bindlessImages || (request.graphics && request.graphics->mesh)) return false;
+    if (!request.target.bindlessImages) return false;
     if (GcnGuestShaders()) {
         static std::atomic_flag logged;
         if (!logged.test_and_set(std::memory_order_relaxed)) std::fputs("ShaderRecompiler: bindless GCN sampling uses conventional image tables until heap keys preserve GCN descriptors\n", stderr);
