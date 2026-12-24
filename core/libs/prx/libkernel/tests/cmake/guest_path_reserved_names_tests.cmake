@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_path_reserved_names_tests ${LIBS_INCLUDE_DIR}/tests/GuestPathReservedNames.cpp)
+    target_include_directories(guest_path_reserved_names_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_path_reserved_names_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_path_reserved_names_tests)
+    add_test(NAME guest_path_reserved_names COMMAND guest_path_reserved_names_tests)
+    set_tests_properties(guest_path_reserved_names PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_path_reserved_names PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+endif()

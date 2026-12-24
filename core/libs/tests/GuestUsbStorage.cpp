@@ -2,6 +2,7 @@
 #include <cerrno>
 #include "prx/libSceUsbStorage/include/HostVolumes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestFileName.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -496,11 +497,7 @@ void TestDeviceMaps(const FakeHost& host) {
     Require(ThrowsWith([&] { sceUsbStorageRequestMap(0, "/Music/../Music", 0, 0, mountPoint, nullptr); },
                        "sceUsbStorageRequestMap: a directory with . or .. components is not implemented"),
             "map a directory with a .. component did not throw");
-#ifdef _WIN32
-    constexpr std::string_view otherDrive = "sceUsbStorageRequestMap: a directory with a root name is not implemented";
-#else
     constexpr std::string_view otherDrive = "sceUsbStorageRequestMap: mapping a directory the device does not hold is not implemented";
-#endif
     Require(ThrowsWith([&] { sceUsbStorageRequestMap(0, "C:/Windows", 0, 0, mountPoint, nullptr); }, otherDrive),
             "map a directory of another drive did not throw");
     Require(ThrowsWith([&] { sceUsbStorageRequestMap(0, "/C:Windows", 0, 0, mountPoint, nullptr); }, otherDrive),
@@ -914,6 +911,47 @@ void TestSysfsScan(const FakeHost& host) {
 
 }
 
+std::set<std::string> DeviceNames() {
+    std::int32_t fd = -1;
+    std::uint64_t bufferSize = 0;
+    std::uint64_t bytesRead = 0;
+    Require(sceUsbStorageGetdentsOpen(0, &fd, &bufferSize) == 0, "open a scan of a device with reserved names");
+    std::vector<char> buffer(bufferSize);
+    Require(sceUsbStorageGetdentsRead(fd, buffer.data(), buffer.size(), &bytesRead) == 0 && sceUsbStorageGetdentsClose(fd) == 0, "read a scan of a device with reserved names");
+    std::set<std::string> names;
+    std::uint16_t length = 0;
+    for (std::uint64_t offset = 0; offset < bytesRead; offset += length) {
+        std::memcpy(&length, buffer.data() + offset + 4, sizeof(length));
+        names.emplace(buffer.data() + offset + 8);
+    }
+    return names;
+}
+
+void TestReservedNames(const FakeHost& host) {
+    const std::string longName = std::string(80, ':') + std::string(20, 'n');
+    const std::set<std::string> names{"save:1", "C:x", longName};
+    std::vector<std::filesystem::path> created;
+    for (const auto& name : names) {
+        const auto spelled = GuestFileName::ToHost(name);
+        created.push_back(host.firstMount / std::filesystem::path(std::u8string(spelled.begin(), spelled.end())));
+        std::filesystem::create_directory(created.back());
+    }
+    Inject(host, true, false);
+    Require(sceUsbStorageInit(nullptr) == 0, "initialize for reserved names");
+    const auto listed = DeviceNames();
+    for (const auto& name : names) Require(listed.contains(name), ("the scan does not list " + name).c_str());
+    for (const std::string name : {"save:1", "C:x"}) {
+        std::uint8_t exists = 0;
+        Require(sceUsbStorageIsExist(0, name.c_str(), &exists) && exists == 1, ("the listed directory does not exist: " + name).c_str());
+        char mountPoint[UsbStorage::MountPointSize]{};
+        Require(sceUsbStorageRequestMap(0, name.c_str(), 0, 0, mountPoint, nullptr) == 0 && mountPoint == "/mnt/usb0/" + name, ("map the listed directory " + name).c_str());
+        Require(sceUsbStorageRequestUnmap(0, mountPoint) == 0, ("unmap " + name).c_str());
+        Require(sceUsbStorageRequestMapWSB(0, name.c_str(), 0, 0, mountPoint, nullptr) == 0 && sceUsbStorageRequestUnmap(0, mountPoint) == 0, ("map through WSB " + name).c_str());
+    }
+    Require(sceUsbStorageTerm() == 0, "terminate after reserved names");
+    for (const auto& path : created) std::filesystem::remove(path);
+}
+
 int main() {
     const auto host = CreateHost();
     TestInitializeAndTerminate();
@@ -933,6 +971,7 @@ int main() {
     TestUnregisterDuringDispatch(host);
     TestMapAvailability(host);
     TestMapCallbackIdentity(host);
+    TestReservedNames(host);
     if (CreateSysfs(host)) {
         TestSysfsScan(host);
     } else {
