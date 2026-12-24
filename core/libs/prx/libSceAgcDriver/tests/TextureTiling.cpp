@@ -1,4 +1,5 @@
 #include "GraphicsTests.hpp"
+#include "AllocationCounter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -847,6 +848,7 @@ void gcnMultisampleLayoutTests() {
 }
 
 void RunTextureTilingTests() {
+    RunTextureTilingMessageTests();
     gcnTilingTests();
     gcnThickTilingTests();
     gcnMultisampleTilingTests();
@@ -1283,4 +1285,39 @@ void RunTextureTilingTests() {
         cube.dimension = TextureDimension::kCube;
         reject([&] { static_cast<void>(ArrayLayerWindow(cube, 2048)); }, "not a 1D or 2D array");
     }
+}
+
+void RunTextureTilingMessageTests() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    const auto count = [](auto&& action) {
+        BeginAllocationCount_nid_no_patch();
+        action();
+        return EndAllocationCount_nid_no_patch();
+    };
+    const auto mipLayout = count([] { static_cast<void>(ComputeGcnMipLayout(TextureTileMode::kGcnThin1D, 14u, 212u, 35u, 224u, false, 1u)); });
+    Require(mipLayout == 1, "a valid PS4 texture mip layout built failure messages: " + std::to_string(mipLayout) + " allocations");
+    GuestTextureResource volume{};
+    volume.width = 160u;
+    volume.height = 90u;
+    volume.depthOrLastArray = 127u;
+    volume.mipCount = 1u;
+    volume.tileMode = TextureTileMode::kGcnThick2D;
+    volume.dimension = TextureDimension::k3D;
+    volume.format = 20u;
+    volume.gcnPitch = 192u;
+    const auto thick = count([&] { static_cast<void>(DescribeSurface(volume)); });
+    Require(thick == 1, "a valid PS4 thick volume layout built failure messages: " + std::to_string(thick) + " allocations");
+    GuestTextureResource multisampled{};
+    multisampled.width = 1600u;
+    multisampled.height = 1800u;
+    multisampled.gcnPitch = 1792u;
+    multisampled.mipCount = 1u;
+    multisampled.allocatedMipCount = 1u;
+    multisampled.samples = 2u;
+    multisampled.tileMode = TextureTileMode::kGcnDepth2D64;
+    multisampled.dimension = TextureDimension::k2DMsaa;
+    multisampled.format = 20u;
+    const auto msaa = count([&] { static_cast<void>(DescribeSurface(multisampled)); });
+    Require(msaa == 1, "a valid PS4 multisampled layout built failure messages: " + std::to_string(msaa) + " allocations");
+#endif
 }

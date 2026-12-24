@@ -551,7 +551,7 @@ std::string hex(const std::uint64_t value) {
     return text.str();
 }
 
-Codegen::RedZoneFrameReport runLeaves(const std::vector<Leaf>& leaves, const bool relocate = false, const std::vector<std::uint8_t>& gap = {}) {
+Codegen::RedZoneFrameReport runLeaves(const std::vector<Leaf>& leaves, const std::vector<std::uint8_t>& gap = {}, const bool relocate = false) {
     const auto image = place(leaves, gap);
     load(image, false);
     std::vector<Run> plain, clobbered;
@@ -615,12 +615,12 @@ int main() {
         }
         const SingleStepHandler singleStepHandler;
         runLeaves(framedLeaves());
-        runLeaves(framedLeaves(), false, std::vector<std::uint8_t>(16, 0x66));
+        runLeaves(framedLeaves(), std::vector<std::uint8_t>(16, 0x66));
         const auto stubbed = runLeaves(stubbedLeaves());
         require(stubbed.OperandStubs == 3 && stubbed.StubbedOperands == 5, "the leaves were framed with " + std::to_string(stubbed.OperandStubs) + " operand stubs carrying " + std::to_string(stubbed.StubbedOperands) + " rsp operands, not 3 carrying 5");
         const auto backward = runLeaves(backwardStubbedLeaves());
         require(backward.OperandStubs == 2 && backward.StubbedOperands == 3 && backward.MovedOperands == 5, "the leaves comparing at rsp before a branch were framed with " + std::to_string(backward.OperandStubs) + " operand stubs carrying " + std::to_string(backward.StubbedOperands) + " rsp operands and " + std::to_string(backward.MovedOperands) + " moved in place, not 2 carrying 3 and 5");
-        const auto relocated = runLeaves(relocatedLeaves(), true);
+        const auto relocated = runLeaves(relocatedLeaves(), {}, true);
         require(relocated.RelocatedOperands == 16, "the relocated leaves moved " + std::to_string(relocated.RelocatedOperands) + " rsp operands, not 16");
         const auto widened = runLeaves(widenedLeaves());
         require(widened.WidenedPrologues == 8 && widened.WidenedExits == 9 && widened.WidenedOperands == 12, "the leaves with short prologues and exits were framed with " + std::to_string(widened.WidenedPrologues) + " widened prologues, " + std::to_string(widened.WidenedExits) + " widened exits and " + std::to_string(widened.WidenedOperands) + " rsp operands in them, not 8, 9 and 12");

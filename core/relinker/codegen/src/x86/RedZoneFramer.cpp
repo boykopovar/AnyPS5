@@ -70,6 +70,12 @@ bool pushOpcode(const Insn& insn) {
     return (info.Opcode >= 0x50 && info.Opcode <= 0x57) || info.Opcode == 0x68 || info.Opcode == 0x6a || info.Opcode == 0x9c || (info.Opcode == 0xff && info.HasModRm && reg == 6);
 }
 
+bool operandSizeOverridden(const std::uint8_t* code, const Insn& insn) {
+    for (std::size_t i = 0; i < insn.Info.OpcodeOffset; ++i)
+        if (code[i] == 0x66) return true;
+    return false;
+}
+
 bool segmentAccess(const DecodedInstructionInfo& info) {
     return info.HasMemoryOperand && (info.SegmentPrefix == 0x64 || info.SegmentPrefix == 0x65);
 }
@@ -383,6 +389,28 @@ std::optional<RegisterMove> quadRegisterMove(const std::uint8_t* code, const Ins
     return info.Opcode == 0x89 ? RegisterMove{rm, reg} : RegisterMove{reg, rm};
 }
 
+bool switchDispatch(const std::vector<std::uint8_t>& seg, const std::vector<Insn>& body, const std::size_t k) {
+    const auto& jump = body[k].Info;
+    if (jump.IsTwoByteOpcode || jump.Opcode != 0xff || !jump.HasModRm || ((jump.ModRmByte >> 3) & 7) != 4) return false;
+    const auto mod = static_cast<std::uint8_t>(jump.ModRmByte >> 6);
+    if (mod != 3) return (jump.ModRmByte & 7) == 4;
+    const auto target = static_cast<std::uint8_t>((jump.ModRmByte & 7) | ((jump.RexPrefix & 1) << 3));
+    for (std::size_t j = k; j > 0 && k - j < 8; --j) {
+        const auto& insn = body[j - 1];
+        const auto& info = insn.Info;
+        if (info.FlowKind != ControlFlowKind::Sequential) return false;
+        if (!info.HasModRm || info.IsTwoByteOpcode || seg[insn.Offset + info.OpcodeOffset] != info.Opcode) continue;
+        const auto reg = static_cast<std::uint8_t>(((info.ModRmByte >> 3) & 7) | ((info.RexPrefix & 4) << 1));
+        const auto rm = static_cast<std::uint8_t>((info.ModRmByte & 7) | ((info.RexPrefix & 1) << 3));
+        const bool wide = (info.RexPrefix & 8) != 0;
+        const bool registers = (info.ModRmByte >> 6) == 3;
+        if (wide && registers && ((info.Opcode == 0x01 && (rm == target || reg == target)) || (info.Opcode == 0x03 && (reg == target || rm == target)))) return true;
+        const bool indexed = !registers && (info.ModRmByte & 7) == 4;
+        if (indexed && reg == target && (info.Opcode == 0x8b || info.Opcode == 0x63)) return true;
+    }
+    return false;
+}
+
 std::optional<TrampolineSite> relocateLeaf(
     const std::vector<std::uint8_t>& seg,
     const Domain::ProgramHeader& ph,
@@ -482,7 +510,16 @@ std::optional<TrampolineSite> relocateLeaf(
             const bool push = pushOpcode(insn);
             const bool pop = !info.IsTwoByteOpcode ? ((info.Opcode >= 0x58 && info.Opcode <= 0x5f) || info.Opcode == 0x9d || (info.Opcode == 0x8f && info.HasModRm && reg == 0)) : (info.Opcode == 0xa1 || info.Opcode == 0xa9);
             const auto move = quadRegisterMove(code, insn);
+            const bool popIntoRsp = !info.IsTwoByteOpcode && (info.RexPrefix & 1) == 0 && ((info.Opcode == 0x5c && !info.HasModRm) || (info.Opcode == 0x8f && info.HasModRm && info.ModRmByte == 0xc4));
+            if (popIntoRsp) {
+                refusal = "pops into rsp";
+                return std::nullopt;
+            }
             if (pushesOrPops(code, insn) && (push || pop)) {
+                if (operandSizeOverridden(code, insn)) {
+                    refusal = "pushes or pops 16 bits";
+                    return std::nullopt;
+                }
                 if (pop && depth < 8) {
                     refusal = "pops a value its caller pushed";
                     return std::nullopt;
@@ -546,6 +583,10 @@ std::optional<TrampolineSite> relocateLeaf(
         }
         for (std::size_t k = 0; k < body.size(); ++k) {
             if (body[k].Info.FlowKind != ControlFlowKind::IndirectJump || !depthAt[k]) continue;
+            if (switchDispatch(seg, body, k)) {
+                refusal = "switch dispatch, whose cases would run in the original code unframed";
+                return std::nullopt;
+            }
             const auto depth = *depthAt[k];
             const auto pushed = pushedAt[k];
             if (depth != 0 && pushed != 0 && pushed != depth) {
@@ -607,6 +648,10 @@ std::optional<TrampolineSite> relocateLeaf(
             refusal = "call in a leaf";
             return std::nullopt;
         }
+        if (info.SegmentPrefix != 0) {
+            refusal = "segment-prefixed operand, which a later pass rewrites in the original code";
+            return std::nullopt;
+        }
         if (flow == ControlFlowKind::IndirectJump) {
             if (info.HasRipRelativeDisp) {
                 refusal = "rip-relative indirect branch";
@@ -622,10 +667,6 @@ std::optional<TrampolineSite> relocateLeaf(
         }
         if (info.AddressSize32 && info.HasRipRelativeDisp) {
             refusal = "eip-relative operand";
-            return std::nullopt;
-        }
-        if (info.SegmentPrefix != 0) {
-            refusal = "segment-prefixed operand, which a later pass rewrites in the original code";
             return std::nullopt;
         }
         const bool assertTrap = !info.IsTwoByteOpcode && info.Opcode == 0xcd && insn.Length == 2 && code[0] == 0xcd && code[1] == 0x41;
@@ -795,11 +836,25 @@ void frameSegment(
         return range != functionRanges.begin() && offset < std::prev(range)->End;
     };
 
+    std::vector<std::pair<std::size_t, std::size_t>> owners;
+    for (const auto& function : functions)
+        if (const auto range = inSegment(function.Begin, function.End)) owners.emplace_back(static_cast<std::size_t>(range->Begin), static_cast<std::size_t>(range->End));
+    std::sort(owners.begin(), owners.end());
+    const auto owner = [&](const std::size_t offset) -> std::size_t {
+        const auto found = std::upper_bound(owners.begin(), owners.end(), std::pair{offset, std::numeric_limits<std::size_t>::max()});
+        if (found == owners.begin() || offset >= std::prev(found)->second) return std::numeric_limits<std::size_t>::max();
+        return std::prev(found)->first;
+    };
     std::set<std::size_t> targets;
+    std::set<std::size_t> foreignTargets;
     const auto addTarget = [&](const std::size_t at, const DecodedInstructionInfo& info) {
-        if (!info.HasBranchTarget || info.HasRipRelativeDisp || info.FlowKind == ControlFlowKind::Call) return;
+        if (!info.HasBranchTarget || info.HasRipRelativeDisp) return;
         const auto target = static_cast<std::int64_t>(at + info.Length) + info.BranchDisp;
-        if (target >= 0 && static_cast<std::size_t>(target) < seg.size() && inFunction(static_cast<std::size_t>(target))) targets.insert(static_cast<std::size_t>(target));
+        if (target < 0 || static_cast<std::size_t>(target) >= seg.size() || !inFunction(static_cast<std::size_t>(target))) return;
+        const bool call = info.FlowKind == ControlFlowKind::Call;
+        if (!call) targets.insert(static_cast<std::size_t>(target));
+        const auto into = owner(static_cast<std::size_t>(target));
+        if (into != static_cast<std::size_t>(target) && (call || into != owner(at))) foreignTargets.insert(static_cast<std::size_t>(target));
     };
     std::size_t decodedTo = 0;
     std::set<std::size_t> decodedGaps;
@@ -1062,7 +1117,8 @@ void frameSegment(
                 }
                 std::fprintf(stderr, "\n");
             }
-            const char* refusal = nullptr;
+            const char* refusal = limit != fdeEnd ? "data inside the function, whose code after the data would run unframed" : nullptr;
+            if (const auto foreign = foreignTargets.upper_bound(start); refusal == nullptr && foreign != foreignTargets.end() && *foreign < fdeEnd) refusal = "branch or call from elsewhere into the body";
             std::size_t operands = 0;
             if (!relocateRefused) {
                 skip(reason);
@@ -1080,12 +1136,14 @@ void frameSegment(
                     continue;
                 }
             }
-            if (auto site = relocateLeaf(seg, ph, start, body, targets, overlapsExisting, refusal, operands)) {
-                taken.emplace_back(start, site->Length + start);
-                sites.push_back(std::move(*site));
-                ++report.Relocated;
-                report.RelocatedOperands += operands;
-                continue;
+            if (refusal == nullptr) {
+                if (auto site = relocateLeaf(seg, ph, start, body, targets, overlapsExisting, refusal, operands)) {
+                    taken.emplace_back(start, site->Length + start);
+                    sites.push_back(std::move(*site));
+                    ++report.Relocated;
+                    report.RelocatedOperands += operands;
+                    continue;
+                }
             }
             ++report.NotRelocated[refusal];
             if (std::getenv("APS5_RELINK_REDZONE_SKIPS") != nullptr) std::fprintf(stderr, "red-zone not relocated 0x%llx-0x%llx (%zu instructions): %s\n", static_cast<unsigned long long>(ph.MappedAddress + start), static_cast<unsigned long long>(ph.MappedAddress + limit), body.size(), refusal);
