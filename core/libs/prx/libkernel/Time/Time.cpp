@@ -3,6 +3,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include "prx/libkernel/Time/include/TimeScaleConfig.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libkernel/Pthread/include/Cancel.hpp"
@@ -110,9 +111,9 @@ static std::uint64_t RawMonotonicNanos() {
 // title running far below its frame rate sees plausible frame times. Sleeps still take real time.
 static double TimeScale() {
     static const double scale = [] {
-        const char* value = std::getenv("APS5_TIME_SCALE");
-        const double parsed = value ? std::strtod(value, nullptr) : 1.0;
-        return parsed > 0.0 ? parsed : 1.0;
+        const auto parsed = KernelTime::ParseTimeScale(std::getenv("APS5_TIME_SCALE"));
+        if (!parsed.warning.empty()) std::fprintf(stderr, "%s\n", parsed.warning.c_str());
+        return parsed.scale;
     }();
     return scale;
 }
@@ -1213,15 +1214,15 @@ int APS5_VABI sceKernelConvertUtcToLocaltime(int64_t utc_time, int64_t* local_ti
     const HostZone zone = HostZoneAt(utc_time);
     if (local_time != nullptr) {
         const int64_t converted = utc_time + zone.standardEast + zone.daylight;
-        if (!GuestCopyOut_nid_no_patch(local_time, &converted, sizeof(converted))) return SceKernelErrorEfault;
+        if (!GuestCopyOut_nid_no_patch(local_time, &converted, sizeof(converted))) GuestFault_nid_no_patch(__func__);
     }
     if (st != nullptr) {
         const KernelTimesec state = ZoneState(utc_time, zone);
-        if (!GuestCopyOut_nid_no_patch(st, &state, sizeof(state))) return SceKernelErrorEfault;
+        if (!GuestCopyOut_nid_no_patch(st, &state, sizeof(state))) GuestFault_nid_no_patch(__func__);
     }
     if (dst_sec != nullptr) {
         const int32_t daylight = static_cast<int32_t>(zone.daylight);
-        if (!GuestCopyOut_nid_no_patch(dst_sec, &daylight, sizeof(daylight))) return SceKernelErrorEfault;
+        if (!GuestCopyOut_nid_no_patch(dst_sec, &daylight, sizeof(daylight))) GuestFault_nid_no_patch(__func__);
     }
     return 0;
 }

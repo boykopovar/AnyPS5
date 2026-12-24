@@ -1,4 +1,6 @@
 import argparse
+import errno
+import io
 import json
 import os
 import re
@@ -362,6 +364,32 @@ def render_listing(definitions):
     return "\n".join(lines)
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -402,26 +430,26 @@ def main(argv=None):
     if args.facilities:
         rows = build_facilities(definitions)
         if args.json:
-            print(json.dumps(rows, indent=2))
+            write_stdout(json.dumps(rows, indent=2) + "\n")
         else:
-            print(render_facilities(rows))
+            write_stdout(render_facilities(rows) + "\n")
         return 0
 
     if args.conflicts:
         report = find_conflicts(definitions)
         if args.json:
-            print(json.dumps(report, indent=2))
+            write_stdout(json.dumps(report, indent=2) + "\n")
         else:
-            print(render_conflicts(report))
+            write_stdout(render_conflicts(report) + "\n")
         return 0
 
     if not args.queries:
         if args.library is None and facility_filter is None:
             parser.error("provide a query, --library, --facility, --facilities, or --conflicts")
         if args.json:
-            print(json.dumps([item.to_dict() for item in definitions], indent=2))
+            write_stdout(json.dumps([item.to_dict() for item in definitions], indent=2) + "\n")
         else:
-            print(render_listing(definitions))
+            write_stdout(render_listing(definitions) + "\n")
         return 0
 
     results = []
@@ -433,13 +461,13 @@ def main(argv=None):
             results.append(query_name(definitions, query))
 
     if args.json:
-        print(json.dumps(results, indent=2))
+        write_stdout(json.dumps(results, indent=2) + "\n")
     else:
         rendered = [
             render_code_result(item) if item["kind"] == "code" else render_name_result(item)
             for item in results
         ]
-        print("\n\n".join(rendered))
+        write_stdout("\n\n".join(rendered) + "\n")
     return 0
 
 
