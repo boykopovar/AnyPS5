@@ -1,11 +1,14 @@
+#include "BdaAbi.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Float16NanProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "Recompiler.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "VulkanTestDevice.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +17,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -83,7 +87,7 @@ void VerifySpirv() {
     target.vulkanVersion = 0x00403000u;
     target.spirvVersion = 0x00010600u;
     target.subgroupSize = 32;
-    target.bdaAbiVersion = 1;
+    target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
     target.supportedCapabilities = capabilities;
     target.supportedExtensions = extensions;
     target.maxWorkgroupSize = {1024, 1024, 64};
@@ -136,6 +140,33 @@ int main(int argc, char** argv) {
         Require(probe.compared != 0u, "f16 NaN probe: nothing was compared");
         Require(!target.float16HostNans || probe.mismatches == 0u, "f16 NaN probe: the device keeps its NaN results although they differ from RDNA's");
         Require(target.float16HostNans || probe.mismatches != 0u || std::getenv("APS5_NO_HOST_F16_NANS") != nullptr, "f16 NaN probe: the device matches RDNA but keeps the selection");
+        {
+            struct GcnRestore {
+                bool previous;
+                ~GcnRestore() { ShaderRecompiler::SetGcnGuestShaders(previous); }
+            } restore{ShaderRecompiler::GcnGuestShaders()};
+            ShaderRecompiler::SetGcnGuestShaders(true);
+            std::atomic<bool> running{true};
+            std::atomic<bool> flipped{false};
+            std::thread watcher([&] {
+                while (running.load(std::memory_order_relaxed)) {
+                    if (!ShaderRecompiler::GcnGuestShaders()) flipped.store(true, std::memory_order_relaxed);
+                }
+            });
+            struct WatcherJoin {
+                std::atomic<bool>& running;
+                std::thread& watcher;
+                ~WatcherJoin() {
+                    running.store(false, std::memory_order_relaxed);
+                    if (watcher.joinable()) watcher.join();
+                }
+            } watcherGuard{running, watcher};
+            const auto concurrent = AgcDriver::ProbeFloat16HostNans(*device, target);
+            running.store(false, std::memory_order_relaxed);
+            watcher.join();
+            Require(!flipped.load(std::memory_order_relaxed) && ShaderRecompiler::GcnGuestShaders(), "f16 NaN probe: running the probe toggled process-wide GCN decoding");
+            Require(concurrent.compared == probe.compared && concurrent.mismatches == probe.mismatches, "f16 NaN probe: per-request RDNA override changed probe results with GCN enabled");
+        }
         std::puts("f16 NaN probe tests passed");
         return 0;
     } catch (const std::exception& error) {

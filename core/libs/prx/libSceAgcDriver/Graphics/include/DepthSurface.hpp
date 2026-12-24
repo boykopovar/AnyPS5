@@ -29,6 +29,8 @@ const char* DepthTargetObligation(const Context& context, const DepthTarget& tar
 SampleOrderTarget DepthSurfaceOrderTarget(const Context& context, const DepthTarget& target);
 SampleOrderTarget DepthSurfaceMaskedTarget(const Context& context, const DepthTarget& target);
 DepthSampleLocations DepthSurfaceSampleLocations(const Context& context, const DepthTarget& target);
+SampleOrderTarget DepthSurfaceAnchorSource(const Context& context, const DepthTarget& target, std::optional<RenderedSampleLocations>& rendered);
+SampleOrderTarget DepthSurfaceAnchorTwin(const Context& context, const DepthTarget& target, std::uint32_t samples);
 enum class DepthPlaneScope { Overlapped, Whole };
 std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint64_t address, std::size_t bytes, DepthPlaneScope scope = DepthPlaneScope::Overlapped, PublishScope publish = PublishScope::Whole);
 bool DepthPlanesStale();
@@ -41,7 +43,8 @@ struct DepthPlaneStoreStatistics {
     std::uint64_t bytes = 0;
 };
 DepthPlaneStoreStatistics DepthPlaneStoreCounts();
-void NoteDepthSurfaceWrite(const Context& context, const DepthTarget& target);
+std::optional<RenderedSampleLocations> NoteDepthSurfaceWrite(const Context& context, const DepthTarget& target);
+void NoteDepthSurfaceRendered(const Context& context, const DepthTarget& target, const RenderedSampleLocations& rendered);
 bool SampleLocationsCompatibleDepth(const Context& context, VkFormat format, std::uint32_t samples);
 std::uint64_t DepthSurfacesSerial();
 std::uint64_t DepthSurfaceStorageScans();
@@ -90,6 +93,7 @@ bool DepthSurfaceAt(std::uint64_t address);
 bool Depth16SurfaceAt(std::uint64_t address);
 bool DepthSurfaceOverlaps(VkDevice device, std::uint64_t address, std::uint64_t bytes);
 bool DepthSurfaceAt(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource);
+bool DepthSurfaceMayServeSampled(const Context& context, const GuestTextureResource& resource, bool hasStorageSource);
 std::uint64_t HtileDepthClearAddress(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const std::array<std::uint32_t, 3>& numThreads);
 std::size_t HtileDepthClearBytes_nid_no_patch(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> packet, std::uint64_t indirectArguments);
 bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::size_t nativeBytes = 0u);
@@ -99,11 +103,17 @@ struct HtileFillNote {
     std::optional<std::size_t> previousBytes;
     std::uint64_t previousSerial = 0u;
     bool previousPending = false;
+    std::uint64_t copyAddress = 0u;
+    std::size_t copyBytes = 0u;
+    std::uint64_t copiesBefore = 0u;
+    std::uint64_t spanId = 0u;
 };
 bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::size_t nativeBytes, HtileFillNote& pending);
 void CommitHtileFill(HtileFillNote& note);
 void DropHtileFill(HtileFillNote& note) noexcept;
 std::size_t RegisteredHtileFillCount();
+bool HtileFillPendingOver(std::uint64_t address, std::size_t bytes);
+std::size_t EvictedCopyRangeCount();
 class PendingHtileFill {
 public:
     PendingHtileFill() = default;
@@ -111,6 +121,7 @@ public:
     PendingHtileFill& operator=(const PendingHtileFill&) = delete;
     ~PendingHtileFill() { DropHtileFill(note); }
     void Commit() { CommitHtileFill(note); }
+    bool Noted() const { return note.serial != 0u || note.spanId != 0u; }
     HtileFillNote note;
 };
 enum class HtileSample { Unknown, Stored, ClearZero, ClearOne };
@@ -146,6 +157,7 @@ struct MemoryValueFill {
     std::uint64_t address;
     std::size_t bytes;
     std::uint64_t valueAddress;
+    std::uint64_t countAddress = 0;
 };
 std::optional<MemoryValueFill> MatchMemoryValueFill(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const std::array<std::uint32_t, 3>& numThreads, const std::array<std::uint32_t, 3>& groups);
 void NoteMemoryValueFill(const MemoryValueFill& fill);

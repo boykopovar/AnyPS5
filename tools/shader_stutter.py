@@ -9,14 +9,18 @@ do not give shader identity. Overlap measures wall time, not causation.
 
 import argparse
 import bisect
+import errno
+import io
 import json
 import math
+import os
+import sys
 import zlib
 from collections import Counter, defaultdict
 from pathlib import Path
 
 import run_report_summary
-from trace_digest import load_trace
+from trace_digest import frame_duration_ms, load_trace
 
 
 def union_ms(spans):
@@ -46,7 +50,7 @@ def analyze_stutter(trace, budget, jobs=(), report=None):
     frames = trace.frames(None)
     starts = [row[1] for row in frames]
     activity = defaultdict(lambda: defaultdict(list))
-    budget_us = budget * 1000
+    durations = [frame_duration_ms(left, right) for _, left, right, _ in frames]
     identities = defaultdict(list)
 
     def record(start, end, kind, shader=None):
@@ -57,7 +61,7 @@ def analyze_stutter(trace, budget, jobs=(), report=None):
             begin, finish = max(start, left), min(end, right)
             if begin < finish:
                 spans = activity[i]
-                if right - left <= budget_us:
+                if durations[i] <= budget:
                     continue
                 spans[kind].append((begin, finish))
                 if shader is not None:
@@ -96,11 +100,11 @@ def analyze_stutter(trace, budget, jobs=(), report=None):
         depth += delta
         peak = max(peak, depth)
     slow = []
-    for i, left, right, present in frames:
-        if right - left <= budget_us:
+    for i, _, _, present in frames:
+        if durations[i] <= budget:
             continue
         spans = activity.get(i, {})
-        slow.append(dict(present=present, frame_ms=(right - left) / 1000,
+        slow.append(dict(present=present, frame_ms=durations[i],
                          overlap_ms=union_ms([pair for values in spans.values() for pair in values]),
                          by_phase_ms={k: union_ms(v) for k, v in spans.items()},
                          shader_misses=Counter(identities[i])))
@@ -121,6 +125,32 @@ def read_report(path):
         return run_report_summary.read_report(path)
     except ValueError as error:
         raise ValueError(f"{path}: {error}") from error
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def main():
@@ -150,7 +180,7 @@ def main():
             result["overlap_delta_ms"] = result["second"]["slow_overlap_ms"] - result["first"]["slow_overlap_ms"]
         elif args.compare_jobs or args.compare_report:
             parser.error("comparison inputs require --compare")
-        print(json.dumps(result, indent=2))
+        write_stdout(json.dumps(result, indent=2) + "\n")
     except (EOFError, OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
         parser.error(str(error))
 

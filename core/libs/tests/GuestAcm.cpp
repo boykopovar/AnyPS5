@@ -26,6 +26,18 @@ static void Require(bool value) {
     if (!value) std::abort();
 }
 
+template <typename Callable>
+bool Faults(const char* function, Callable&& callable) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t length = std::strlen(function);
+        return std::strncmp(message, function, length) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 static void TestForwardTransformExecution() {
     std::uint32_t context = 0;
     Require(sceAcmContextCreate(&context) == 0);
@@ -227,10 +239,8 @@ static std::uintptr_t AdvanceRing(std::byte* ring, std::uint32_t capacity, std::
 
 static void TestRingAdvance() {
     Require(libSceAcmUnknown_9_plus_f3tPdeyP0_nid_no_patch(nullptr) == nullptr);
-    errno = 71;
-    Require(libSceAcmUnknown_9_plus_f3tPdeyP0_nid_no_patch(reinterpret_cast<void*>(0x10)) == nullptr);
-    Require(libSceAcmUnknown_9_plus_f3tPdeyP0_nid_no_patch(reinterpret_cast<void*>(~std::uintptr_t{0})) == nullptr);
-    Require(errno == 71);
+    Require(Faults("libSceAcmUnknown_9_plus_f3tPdeyP0_nid_no_patch", [] { libSceAcmUnknown_9_plus_f3tPdeyP0_nid_no_patch(reinterpret_cast<void*>(0x10)); }));
+    Require(Faults("libSceAcmUnknown_9_plus_f3tPdeyP0_nid_no_patch", [] { libSceAcmUnknown_9_plus_f3tPdeyP0_nid_no_patch(reinterpret_cast<void*>(~std::uintptr_t{0})); }));
     alignas(8) std::byte ring[0x18];
     std::memset(ring, 0xEE, sizeof(ring));
     const std::uint64_t base = 0x123400000ull;
@@ -590,6 +600,20 @@ int main() {
     std::uint32_t context2 = 0;
     Require(sceAcmContextCreate(&context2) == 0 && context2 != 0 && context2 != context1);
 
+    constexpr std::uint32_t noBatch = 0xFFFFFFFFu;
+    Require(sceAcmBatchWait(0, noBatch, noBatch) == BadContext);
+    Require(sceAcmBatchWait(999999, noBatch, noBatch) == BadContext);
+    Require(sceAcmBatchWait(context2, noBatch, noBatch) == 0);
+    for (const std::uint32_t unknown : {0u, 1u, noBatch - 1}) {
+        bool refused = false;
+        try {
+            static_cast<void>(sceAcmBatchWait(context2, unknown, noBatch));
+        } catch (const std::exception&) {
+            refused = true;
+        }
+        Require(refused);
+    }
+
     std::uint32_t batch1 = 0;
     AcmBatchError validError{};
     Require(sceAcmBatchStartBuffer(0, nullptr, 0, nullptr, &batch1) == BadContext);
@@ -630,6 +654,7 @@ int main() {
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, reinterpret_cast<AcmBatchError*>(0x10), &batch2) == BadPointer);
     Require(errno == 0);
     Require(sceAcmBatchWait(context2, batch2, 0) == 0);
+    Require(sceAcmBatchWait(context2, noBatch, noBatch) == 0);
     std::uint32_t nextBatch = 0;
     Require(sceAcmBatchStartBuffer(context1, nullptr, 8, nullptr, &nextBatch) == BadPointer && nextBatch == 0);
     Require(sceAcmBatchStartBuffer(context1, nullptr, 0, nullptr, &nextBatch) == 0 && nextBatch == batch1 + 1);
@@ -1125,17 +1150,14 @@ int main() {
     std::memset(commands, 0xCC, sizeof(commands));
     commandBatch = {commands, 0, sizeof(commands)};
     Require(sceAcmBatchJobNotification(nullptr, 1, notification) == BadPointer);
-    errno = 71;
-    Require(sceAcmBatchJobNotification(reinterpret_cast<AcmBatchInfo*>(0x10), 1, notification) == BadPointer);
-    Require(errno == 71 && notification[0] == std::byte{0xAB});
+    Require(Faults("sceAcmBatchJobNotification", [&] { sceAcmBatchJobNotification(reinterpret_cast<AcmBatchInfo*>(0x10), 1, notification); }));
+    Require(notification[0] == std::byte{0xAB});
     commandBatch = {reinterpret_cast<void*>(0x10), 0, sizeof(commands)};
-    errno = 71;
-    Require(sceAcmBatchJobNotification(&commandBatch, 1, notification) == BadPointer);
-    Require(errno == 71 && commandBatch.offset == 0 && notification[0] == std::byte{0xAB});
+    Require(Faults("sceAcmBatchJobNotification", [&] { sceAcmBatchJobNotification(&commandBatch, 1, notification); }));
+    Require(commandBatch.offset == 0 && notification[0] == std::byte{0xAB});
     commandBatch = {commands, 0, sizeof(commands)};
-    errno = 71;
-    Require(sceAcmBatchJobNotification(&commandBatch, 1, reinterpret_cast<void*>(0x80)) == BadPointer);
-    Require(errno == 71 && commandBatch.offset == 0 && commands[0] == std::byte{0xCC});
+    Require(Faults("sceAcmBatchJobNotification", [&] { sceAcmBatchJobNotification(&commandBatch, 1, reinterpret_cast<void*>(0x80)); }));
+    Require(commandBatch.offset == 0 && commands[0] == std::byte{0xCC});
     Require(sceAcmBatchJobNotification(&commandBatch, 0, notification) == BadPointer && commandBatch.offset == 0);
     Require(sceAcmBatchJobNotification(&commandBatch, 1, nullptr) == BadPointer && commandBatch.offset == 0);
     Require(sceAcmBatchJobNotification(&commandBatch, 1, notification + 0x40) == static_cast<int>(0x8194000A) && commandBatch.offset == 0);

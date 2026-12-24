@@ -1,5 +1,5 @@
 import { abortAndDiscardOutput, OutputDirectoryTransaction } from "./output-directory.mjs";
-import { batchMemoryEstimate, MEMORY_LIMIT, memoryEstimate, PATCH_LIMIT } from "./batch.mjs";
+import { batchMemoryEstimate, CONVERSION_LIMIT, MEMORY_LIMIT, memoryEstimate, PATCH_LIMIT } from "./batch.mjs";
 import { failureReport } from "./failure-report.mjs";
 import { apply, current, locales, set as setLocale, translate } from "./i18n.mjs";
 
@@ -77,7 +77,7 @@ function renderSelection() {
     name.textContent = input.name;
     const details = document.createElement("span");
     const summary = summaries[index];
-    details.textContent = translate(locale, "appListDetails", { files: summary.files, size: bytes(summary.totalBytes), modules: summary.modules });
+    details.textContent = translate(locale, "appListDetails", { files: summary.files, size: bytes(summary.totalBytes), modules: summary.pendingModules ? "≥ " + summary.modules : summary.modules });
     item.append(name, details);
     return item;
   }));
@@ -117,8 +117,9 @@ function update() {
   $("patch-active").hidden = !patch;
   $("patch-active").textContent = patch ? patch.name : "";
   const libraryBytes = release?.platforms[target]?.expandedBytes;
+  const minimum = inspected && summaries.some(summary => summary.pendingSelf) ? "≥ " : "";
   const selectedBytes = inspected ? sum(summaries.map(summary => target === "windows" ? summary.windowsSelectedBytes : summary.selectedBytes)) : null;
-  const conversionTooLarge = inspected && summaries.some(summary => (target === "windows" ? summary.windowsSelectedBytes : summary.selectedBytes) > 256 * 1024 * 1024);
+  const conversionTooLarge = inspected && summaries.some(summary => (target === "windows" ? summary.windowsSelectedBytes : summary.selectedBytes) > CONVERSION_LIMIT);
   const iconTooLarge = target === "windows" && inspected && summaries.some(summary => summary.windowsIconTooLarge);
   const conversionBlocked = conversionTooLarge || iconTooLarge;
   let estimate = null;
@@ -141,18 +142,19 @@ function update() {
     const totalFiles = sum(summaries.map(summary => summary.files));
     const totalBytes = sum(summaries.map(summary => summary.totalBytes));
     const modules = sum(summaries.map(summary => summary.modules));
+    const moduleMinimum = summaries.some(summary => summary.pendingModules) ? "≥ " : "";
     const sizeText = value => value === null ? translate(locale, "sizeOutOfRange") : bytes(value);
     const countText = value => value === null ? translate(locale, "countOutOfRange") : value;
     $("archive-info").textContent = multi
-      ? translate(locale, "archiveInfoBatch", { count: selectedInputs.length, files: countText(totalFiles), size: sizeText(totalBytes), modules: countText(modules), selected: sizeText(selectedBytes), target })
-      : translate(locale, "archiveInfoSingle", { files: summaries[0].files, size: bytes(summaries[0].totalBytes), modules: summaries[0].modules, selected: bytes(target === "windows" ? summaries[0].windowsSelectedBytes : summaries[0].selectedBytes), target })
+      ? translate(locale, "archiveInfoBatch", { count: selectedInputs.length, files: countText(totalFiles), size: sizeText(totalBytes), modules: moduleMinimum + countText(modules), selected: minimum + sizeText(selectedBytes), target })
+      : translate(locale, "archiveInfoSingle", { files: summaries[0].files, size: bytes(summaries[0].totalBytes), modules: moduleMinimum + summaries[0].modules, selected: minimum + sizeText(selectedBytes), target })
         + (summaries[0].root ? translate(locale, "archiveInfoRoot", { root: summaries[0].root }) : "");
   }
   $("save-note").textContent = multi
     ? $("save").value === "memory" ? translate(locale, "saveNoteBatchMemory") : translate(locale, "saveNoteBatchZip")
     : $("save").value === "disk" ? translate(locale, "saveNoteDisk") : $("save").value === "zip" ? translate(locale, "saveNoteZip") : translate(locale, "saveNoteDefault");
   if (inspected && estimate !== null) {
-    $("save-note").textContent += " " + translate(locale, "downloadEstimate", { size: bytes(estimate), limit: bytes(MEMORY_LIMIT) });
+    $("save-note").textContent += " " + translate(locale, "downloadEstimate", { size: minimum + bytes(estimate), limit: bytes(MEMORY_LIMIT) });
     if (tooLarge && !memoryBlocked && !folderBlocked && !conversionBlocked) {
       $("save-note").textContent += " " + translate(locale, "directRecommended");
     }

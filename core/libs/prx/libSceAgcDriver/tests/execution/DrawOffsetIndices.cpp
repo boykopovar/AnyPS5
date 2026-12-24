@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -188,6 +189,25 @@ alignas(256) constexpr std::array<std::uint32_t, 30> CarryWriteCode{
     0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 30> WrittenOffsetCode{
+    0xbe900385, 0xbeea03c1,
+    0x7e020280, 0x7e040280,
+    0x4a0a0a10, 0x4a101011,
+    0xf4080506, 0xfa000000,
+    0xf4080606, 0xfa000010,
+    0x02060b08,
+    0xbf8cc07f,
+    0xe0002000, 0x80050a03,
+    0xe0002000, 0x80060b03,
+    0xbf8c3f70,
+    0x4a08170a, 0x34080884,
+    0x7e180301, 0x7e1a0302, 0x7e1c0305, 0x7e1e0308,
+    0xe0781000, 0x80020c04,
+    0x7e200280, 0x7e2202f2,
+    0xf80008cf, 0x11101010,
+    0xbf810000,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 30> OtherVgprCode{
     0x7e020280, 0x7e040280,
     0xd70f7d00, 0x00020010,
@@ -357,7 +377,7 @@ public:
         return userData;
     }
 
-    ShaderRecompiler::RecompileResult Vertex(std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, bool runtimeFetch = false) const {
+    ShaderRecompiler::RecompileResult Vertex(std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, bool runtimeFetch = false, bool folded = true) const {
         ShaderRecompiler::ShaderVertexStageInfo info{};
         info.resourcesNum = 2;
         info.resources[0].fields = {BufferTable[0], BufferTable[1], BufferTable[2], BufferTable[3]};
@@ -379,7 +399,7 @@ public:
         };
         request.useCache = false;
         auto result = ShaderRecompiler::Recompile(request);
-        if (!runtimeFetch) Require(result.vertexOffsetSgpr == static_cast<std::int32_t>(BaseVertexSgpr) && result.instanceOffsetSgpr == static_cast<std::int32_t>(StartInstanceSgpr), "the fetch adds of s16 and s17 were not folded into the draw (vertex " + std::to_string(result.vertexOffsetSgpr) + ", instance " + std::to_string(result.instanceOffsetSgpr) + ")");
+        if (!runtimeFetch) Require(result.vertexOffsetSgpr == (folded ? static_cast<std::int32_t>(BaseVertexSgpr) : -1) && result.instanceOffsetSgpr == (folded ? static_cast<std::int32_t>(StartInstanceSgpr) : -1) && (folded || (result.vertexInputs.empty() && result.vertexAttributes.empty())), "the fetch adds of s16 and s17 were not folded into the draw as expected (vertex " + std::to_string(result.vertexOffsetSgpr) + ", instance " + std::to_string(result.instanceOffsetSgpr) + ")");
         return result;
     }
 
@@ -505,6 +525,7 @@ std::string Analysis(Fixture& fixture) {
         std::span<const std::uint32_t> code;
         bool vertex;
         bool instance;
+        bool folded = true;
     };
     const std::array<Case, 12> cases{{
         {"a program that copies v5 and v8 before its fetch adds", VertexCode, true, true},
@@ -513,7 +534,7 @@ std::string Analysis(Fixture& fixture) {
         {"a program whose vertex add is a clamped v_sad_u32", ClampCode, true, false},
         {"a program that adds s16 twice", TwiceCode, true, false},
         {"a program that writes EXEC before its fetch adds", ExecCode, true, true},
-        {"a program that writes another add's carry to s17 before its fetch adds", CarryWriteCode, false, true},
+        {"a program that writes another add's carry to s17 before its fetch adds, so nothing is lifted or folded", CarryWriteCode, false, false, false},
         {"a program whose s16 add writes v0, not v5", OtherVgprCode, true, false},
         {"a program whose vertex add is an unclamped v_sad_u32", SadCode, false, false},
         {"a program that sets every EXEC bit with s_mov_b64 before its fetch adds", ExecAllCode, false, false},
@@ -523,7 +544,7 @@ std::string Analysis(Fixture& fixture) {
     const auto userData = fixture.UserData(0x51u, 0x62u);
     std::string failures;
     for (const auto& entry : cases) {
-        const auto result = fixture.Vertex(entry.code, userData);
+        const auto result = fixture.Vertex(entry.code, userData, false, entry.folded);
         char line[256];
         std::snprintf(line, sizeof(line), "%s: folded value observable outside the fetch add: vertex %d instance %d; expected %d %d\n", entry.what, result.vertexOffsetShared ? 1 : 0, result.instanceOffsetShared ? 1 : 0, entry.vertex ? 1 : 0, entry.instance ? 1 : 0);
         std::cout << line;
@@ -638,7 +659,27 @@ void CheckCapturedInputRanges(Fixture& fixture) {
     Require(rejected, "selecting the excessive index must still reject the draw");
 }
 
+#ifdef _WIN32
+constexpr bool TransfersCounted = true;
+#else
+constexpr bool TransfersCounted = false;
+#endif
+
+struct TransferRecording {
+    TransferRecording() { AgcDriver::PerformanceTrace::SetOverlayTotals(true); }
+    ~TransferRecording() { AgcDriver::PerformanceTrace::SetOverlayTotals(false); }
+    TransferRecording(const TransferRecording&) = delete;
+    TransferRecording& operator=(const TransferRecording&) = delete;
+};
+
+std::uint64_t Moved(const AgcDriver::TransferBytes& before, AgcDriver::TransferReason reason) {
+    const auto index = static_cast<std::size_t>(reason);
+    return AgcDriver::PerformanceTrace::TransferredBytes()[index] - before[index];
+}
+
 std::string Run(Fixture& fixture) {
+    const TransferRecording recording;
+    std::optional<std::uint64_t> recordBytes;
     CheckCapturedInputRanges(fixture);
     std::string failures = Analysis(fixture);
     const std::array<std::uint32_t, Vertices> autoIndices{0, 1, 2};
@@ -655,6 +696,23 @@ std::string Run(Fixture& fixture) {
         Require(std::ranges::all_of(Output, [](auto value) { return value == Unwritten; }), "a restart-only draw ran the vertex shader");
     }
 
+    {
+        constexpr std::uint32_t written = 5;
+        constexpr std::uint32_t startInstance = 40;
+        const auto userData = fixture.UserData(1000, startInstance);
+        const auto vertex = fixture.Vertex(WrittenOffsetCode, userData, false, false);
+        VertexSlots.fill(Unwritten);
+        InstanceSlots.fill(0);
+        for (std::uint32_t index = 0; index < Vertices; ++index) VertexSlots[written + index] = index;
+        fixture.Draw(vertex, FoldedDraw(vertex, userData, {0, Vertices, 0, 1, 0, false, 0, 0}));
+        for (std::uint32_t index = 0; index < Vertices; ++index) {
+            const auto* actual = Output.data() + index * 4u;
+            char line[256];
+            std::snprintf(line, sizeof(line), "direct auto draw whose shader sets s16 to 5 before its fetch add, user data s16 1000, vertex %u: fetch index %u, s17 sum %u; expected %u %u\n", index, actual[2], actual[3], written + index, startInstance);
+            std::cout << line;
+            if (actual[2] != written + index || actual[3] != startInstance) failures += line;
+        }
+    }
     {
         constexpr std::uint32_t indxOffset = 5;
         constexpr std::uint32_t baseVertex = 1000;
@@ -771,11 +829,22 @@ std::string Run(Fixture& fixture) {
         const auto vertex = fixture.Vertex(VertexCode, userData);
         const std::array<std::uint32_t, Vertices> raised{RaisedIndices[0], RaisedIndices[1], RaisedIndices[2]};
         const auto draw = FoldedDraw(vertex, userData, {reinterpret_cast<std::uintptr_t>(guestIndices), Vertices, 2, Instances, 0, true, 0, 0});
+        std::array<AgcDriver::TransferBytes, 2> passes{};
+        std::size_t passIndex = 0;
         for (const auto* pass : {"first", "second"}) {
             fixture.Place(baseVertex, raised, startInstance);
+            const auto transfers = AgcDriver::PerformanceTrace::TransferredBytes();
             fixture.Draw(vertex, draw);
+            passes[passIndex++] = AgcDriver::TransferBytesSince(AgcDriver::PerformanceTrace::TransferredBytes(), transfers);
             failures += fixture.Check(std::string("indexed draw from write-watched indices whose lowest index is 3, s16 1000, s17 40, ") + pass + " time", raised, baseVertex, startInstance, true);
         }
+        const auto drawInput = static_cast<std::size_t>(AgcDriver::TransferReason::DrawInput);
+        const auto mirrored = static_cast<std::size_t>(AgcDriver::TransferReason::DrawInputMirror);
+        const std::uint64_t indexBytes = TransfersCounted ? Vertices * sizeof(std::uint16_t) : 0u;
+        if (passes[0][drawInput] - passes[1][drawInput] != indexBytes || passes[0][mirrored] != 0 || passes[1][mirrored] != indexBytes) {
+            failures += "indexed draw from write-watched indices: draw_input counted " + std::to_string(passes[0][drawInput]) + " then " + std::to_string(passes[1][drawInput]) + " bytes and draw_input_mirror " + std::to_string(passes[0][mirrored]) + " then " + std::to_string(passes[1][mirrored]) + "; the " + std::to_string(indexBytes) + " index bytes are copied by the first draw only and mirrored into device memory when the second reuses them\n";
+        }
+        recordBytes = passes[1][drawInput];
     } else {
         std::cout << "write watching unavailable: indices kept between draws not tested\n";
     }
@@ -791,7 +860,11 @@ std::string Run(Fixture& fixture) {
         const auto draw = FoldedDraw(vertex, userData, {reinterpret_cast<std::uintptr_t>(QuadIndices.data()), static_cast<std::uint32_t>(QuadIndices.size()), 2, Instances, 0, true, 0, 0});
         fixture.Place(baseVertex, autoIndices, startInstance);
         try {
+            const auto transfers = AgcDriver::PerformanceTrace::TransferredBytes();
             fixture.Draw(vertex, draw, false, false, true);
+            const auto counted = Moved(transfers, AgcDriver::TransferReason::DrawInput);
+            const std::uint64_t expandedBytes = TransfersCounted ? 6u * sizeof(std::uint32_t) : 0u;
+            if (recordBytes && counted != *recordBytes + expandedBytes) failures += what + ": draw_input counted " + std::to_string(counted) + " bytes, expected the " + std::to_string(*recordBytes) + " of the vertex and instance records and " + std::to_string(expandedBytes) + " of the quad's six expanded indices\n";
             failures += fixture.Check(what, autoIndices, baseVertex, startInstance, true);
         } catch (const std::exception& error) {
             failures += what + ": rejected: " + error.what() + "\n";

@@ -5,12 +5,26 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#undef WRITE_OWNER
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static constexpr int SCE_OK = 0;
 static constexpr int UMTX_OP_WAIT = 2;
@@ -197,15 +211,15 @@ static void RejectsAnInvalidTimeout() {
         Require(FailsWith(Umtx(&word, operation, 1, SizeOf(sizeof(negative)), &negative), GUEST_EINVAL));
         Require(FailsWith(Umtx(&word, operation, 1, SizeOf(sizeof(tooManyNanos)), &tooManyNanos), GUEST_EINVAL));
     }
-    struct {
-        std::uint32_t usecs = 20000;
-        std::uint32_t zero32 = 0;
-        std::int64_t zero64 = 0;
-    } zeroNeighbours;
+    KernelTimespec subSecond{0, 20000000};
     auto start = std::chrono::steady_clock::now();
-    Require(FailsWith(Umtx(&word, UMTX_OP_WAIT_UINT, 1, nullptr, &zeroNeighbours), GUEST_ETIMEDOUT));
+    Require(FailsWith(Umtx(&word, UMTX_OP_WAIT_UINT, 1, nullptr, &subSecond), GUEST_ETIMEDOUT));
     Require(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(15));
     Require(std::chrono::steady_clock::now() - start < std::chrono::seconds(1));
+    for (const int operation : {UMTX_OP_WAIT, UMTX_OP_WAIT_UINT}) {
+        Require(FailsWith(Umtx(&word, operation, 1, nullptr, &negative), GUEST_EINVAL));
+        Require(FailsWith(Umtx(&word, operation, 1, nullptr, &tooManyNanos), GUEST_EINVAL));
+    }
     UmtxTime negativeNanos{{0, -1}, 0, CLOCK_MONOTONIC_ID};
     Require(FailsWith(Umtx(&word, UMTX_OP_WAIT_UINT, 1, SizeOf(sizeof(negativeNanos)), &negativeNanos), GUEST_EINVAL));
 }
@@ -344,6 +358,154 @@ struct GuestSemaphore {
     std::uint32_t count;
     std::uint32_t flags;
 };
+
+static void AwaitRegistered(GuestSemaphore& sem) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::atomic_ref<std::uint32_t>(sem.hasWaiters).load() == 0) {
+        Require(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+class GuardedPage {
+public:
+    GuardedPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        page = info.dwPageSize;
+        memory = static_cast<char*>(VirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(memory != nullptr);
+        DWORD previous = 0;
+        Require(VirtualProtect(memory + page, page, PAGE_NOACCESS, &previous) != 0);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        Require(size > 0);
+        page = static_cast<std::size_t>(size);
+        memory = static_cast<char*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        Require(memory != MAP_FAILED);
+        Require(mprotect(memory + page, page, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedPage() {
+#ifdef _WIN32
+        VirtualFree(memory, 0, MEM_RELEASE);
+#else
+        munmap(memory, 2 * page);
+#endif
+    }
+
+    GuardedPage(const GuardedPage&) = delete;
+    GuardedPage& operator=(const GuardedPage&) = delete;
+
+    template <class T> T* EndingAtTheGuard(std::size_t count) const { return reinterpret_cast<T*>(memory + page - count * sizeof(T)); }
+    template <class T> T* Guard() const { return reinterpret_cast<T*>(memory + page); }
+
+private:
+    char* memory = nullptr;
+    std::size_t page = 0;
+};
+
+static void NwakeRejectsAnUnreadableAddressArray() {
+    void* const unmapped = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x10));
+    Require(FailsWith(Umtx(unmapped, UMTX_OP_NWAKE_PRIVATE, 1), GUEST_EFAULT));
+    Require(FailsWith(Umtx(unmapped, UMTX_OP_NWAKE_PRIVATE, 2), GUEST_EFAULT));
+
+    GuardedPage pages;
+    Require(FailsWith(Umtx(pages.Guard<void*>(), UMTX_OP_NWAKE_PRIVATE, 1), GUEST_EFAULT));
+    Require(FailsWith(Umtx(pages.Guard<void*>(), UMTX_OP_NWAKE_PRIVATE, 0x7fffffffULL), GUEST_EFAULT));
+}
+
+static void NwakeLeavesAWaiterAsleepWhenTheFirstBatchIsUnreadable() {
+    GuardedPage pages;
+    GuestSemaphore sem{0, 0, 0};
+    std::atomic<int> finished{0};
+    int result = -2;
+    std::thread waiter([&] {
+        KernelTimespec failsafe = FailsafeTimeout();
+        result = Umtx(&sem, UMTX_OP_SEM_WAIT, 0, SizeOf(sizeof(failsafe)), &failsafe);
+        ++finished;
+    });
+    AwaitRegistered(sem);
+
+    void** const addresses = pages.EndingAtTheGuard<void*>(1);
+    addresses[0] = &sem;
+    Require(FailsWith(Umtx(addresses, UMTX_OP_NWAKE_PRIVATE, 2), GUEST_EFAULT));
+    std::this_thread::sleep_for(SETTLE);
+    Require(finished.load() == 0);
+
+    Require(Umtx(addresses, UMTX_OP_NWAKE_PRIVATE, 1) == 0);
+    waiter.join();
+    Require(result == 0);
+}
+
+static void NwakeWakesTheEarlierBatchesBeforeAnUnreadableOne() {
+    constexpr std::size_t batch = 128;
+    for (const std::uint64_t count : {std::uint64_t{batch + 1}, std::uint64_t{0x7fffffff}}) {
+        GuardedPage pages;
+        GuestSemaphore first{0, 0, 0};
+        std::uint32_t other = 1;
+        std::atomic<int> finished{0};
+        int result = -2;
+        std::thread waiter([&] {
+            KernelTimespec failsafe = FailsafeTimeout();
+            result = Umtx(&first, UMTX_OP_SEM_WAIT, 0, SizeOf(sizeof(failsafe)), &failsafe);
+            ++finished;
+        });
+        AwaitRegistered(first);
+
+        void** const addresses = pages.EndingAtTheGuard<void*>(batch);
+        addresses[0] = &first;
+        for (std::size_t index = 1; index < batch; ++index) addresses[index] = &other;
+        Require(FailsWith(Umtx(addresses, UMTX_OP_NWAKE_PRIVATE, count), GUEST_EFAULT));
+        AwaitCount(finished, 1);
+        waiter.join();
+        Require(result == 0);
+    }
+}
+
+static void NwakeWalksEveryBatchOfAReadableArray() {
+    constexpr std::size_t batch = 128;
+    for (const std::size_t entries : {batch, batch + 1}) {
+        GuestSemaphore first{0, 0, 0};
+        GuestSemaphore last{0, 0, 0};
+        std::atomic<int> finished{0};
+        int results[2] = {-2, -2};
+        std::vector<void*> addresses(entries, &first);
+        addresses.back() = &last;
+        std::thread firstWaiter([&] {
+            KernelTimespec failsafe = FailsafeTimeout();
+            results[0] = Umtx(&first, UMTX_OP_SEM_WAIT, 0, SizeOf(sizeof(failsafe)), &failsafe);
+            ++finished;
+        });
+        std::thread lastWaiter([&] {
+            KernelTimespec failsafe = FailsafeTimeout();
+            results[1] = Umtx(&last, UMTX_OP_SEM_WAIT, 0, SizeOf(sizeof(failsafe)), &failsafe);
+            ++finished;
+        });
+        AwaitRegistered(first);
+        AwaitRegistered(last);
+        Require(Umtx(addresses.data(), UMTX_OP_NWAKE_PRIVATE, entries) == 0);
+        AwaitCount(finished, 2);
+        firstWaiter.join();
+        lastWaiter.join();
+        Require(results[0] == 0 && results[1] == 0);
+    }
+}
+
+static void SetCeilingRejectsAnUnreadableMutex() {
+    Require(FailsWith(Umtx(reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x10)), UMTX_OP_SET_CEILING, 0), GUEST_EFAULT));
+    Require(FailsWith(Umtx(nullptr, UMTX_OP_SET_CEILING, 0), GUEST_EFAULT));
+
+    GuardedPage pages;
+    Require(FailsWith(Umtx(pages.Guard<Umutex>(), UMTX_OP_SET_CEILING, 0), GUEST_EFAULT));
+    Umutex* const flagsOnTheGuard = reinterpret_cast<Umutex*>(reinterpret_cast<char*>(pages.Guard<char>()) - offsetof(Umutex, flags));
+    Require(FailsWith(Umtx(flagsOnTheGuard, UMTX_OP_SET_CEILING, 0), GUEST_EFAULT));
+
+    Umutex plain;
+    Require(FailsWith(Umtx(&plain, UMTX_OP_SET_CEILING, 0), GUEST_EINVAL));
+}
 
 static void SemWaitReturnsAtOnceWhileTheCountIsNonzero() {
     GuestSemaphore sem{0, 2, 0};
@@ -830,6 +992,29 @@ static void RwlockReaderPreferenceFollowsTheConsole() {
     Require(FailsWith(readLock(WRITE_OWNER, 0, PREFER_READER, after), GUEST_ETIMEDOUT) && after == (WRITE_OWNER | READ_WAITERS));
 }
 
+static void RwlockPreferReaderWakesWriterWhenReaderBitIsStale() {
+    Urwlock rwlock;
+    rwlock.flags = PREFER_READER;
+    Require(Umtx(&rwlock, UMTX_OP_RW_WRLOCK, 0) == 0 && rwlock.state == WRITE_OWNER);
+    UmtxTime timeout = ShortTimeout();
+    Require(FailsWith(Umtx(&rwlock, UMTX_OP_RW_RDLOCK, 0, SizeOf(sizeof(timeout)), &timeout), GUEST_ETIMEDOUT));
+    Require(rwlock.state == (WRITE_OWNER | READ_WAITERS) && rwlock.blockedReaders == 0);
+    std::atomic<int> state{0};
+    std::thread writer([&] {
+        state.store(1);
+        Require(Umtx(&rwlock, UMTX_OP_RW_WRLOCK, 0) == 0);
+        state.store(2);
+        Require(Umtx(&rwlock, UMTX_OP_RW_UNLOCK, 0) == 0);
+    });
+    AwaitCount(state, 1);
+    std::this_thread::sleep_for(SETTLE);
+    Require(state.load() == 1 && (std::atomic_ref<std::uint32_t>(rwlock.state).load() & WRITE_WAITERS) != 0);
+    Require(Umtx(&rwlock, UMTX_OP_RW_UNLOCK, 0) == 0);
+    AwaitCount(state, 2);
+    writer.join();
+    Require(rwlock.state == READ_WAITERS && rwlock.blockedWriters == 0);
+}
+
 static void RwlockUnlockWakesTheBlockedWriter() {
     Urwlock rwlock;
     Require(Umtx(&rwlock, UMTX_OP_RW_RDLOCK, 0) == 0);
@@ -847,6 +1032,47 @@ static void RwlockUnlockWakesTheBlockedWriter() {
     AwaitCount(state, 2);
     writer.join();
     Require(rwlock.state == 0 && rwlock.blockedWriters == 0);
+}
+
+static void RwlockWriterTimeoutWakesTheReadersItBlocked() {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        Urwlock rwlock;
+        Require(Umtx(&rwlock, UMTX_OP_RW_RDLOCK, 0) == 0 && rwlock.state == 1);
+        std::atomic_ref<std::uint32_t> state(rwlock.state);
+        std::atomic<int> writerDone{0};
+        std::atomic<int> readerDone{0};
+        std::thread reader([&] {
+            while ((state.load() & WRITE_WAITERS) == 0 && writerDone.load() == 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            KernelTimespec failsafe = FailsafeTimeout();
+            Require(Umtx(&rwlock, UMTX_OP_RW_RDLOCK, 0, SizeOf(sizeof(failsafe)), &failsafe) == 0);
+            Require(Umtx(&rwlock, UMTX_OP_RW_UNLOCK, 0) == 0);
+            readerDone.store(1);
+        });
+        std::thread writer([&] {
+            UmtxTime timeout{{0, 500000000}, 0, CLOCK_MONOTONIC_ID};
+            Require(FailsWith(Umtx(&rwlock, UMTX_OP_RW_WRLOCK, 0, SizeOf(sizeof(timeout)), &timeout), GUEST_ETIMEDOUT));
+            writerDone.store(1);
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        bool readerWaited = false;
+        while (readerDone.load() == 0) {
+            if ((state.load() & READ_WAITERS) != 0) {
+                readerWaited = true;
+                break;
+            }
+            Require(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        AwaitCount(writerDone, 1);
+        writer.join();
+        AwaitCount(readerDone, 1);
+        reader.join();
+        Require(Umtx(&rwlock, UMTX_OP_RW_UNLOCK, 0) == 0 && rwlock.blockedWriters == 0 && rwlock.blockedReaders == 0);
+        if (readerWaited) return;
+    }
+    Require(false);
 }
 
 static void RwlockDoesNotLoseAWakeupUnderContention() {
@@ -1265,6 +1491,11 @@ int main() {
     WakeWithoutWaitersSucceeds();
     NwakeWakesEveryWaiterOnEachListedAddress();
     NwakeReadsOnlyTheCountedEntries();
+    NwakeRejectsAnUnreadableAddressArray();
+    NwakeLeavesAWaiterAsleepWhenTheFirstBatchIsUnreadable();
+    NwakeWakesTheEarlierBatchesBeforeAnUnreadableOne();
+    NwakeWalksEveryBatchOfAReadableArray();
+    SetCeilingRejectsAnUnreadableMutex();
     SemWaitReturnsAtOnceWhileTheCountIsNonzero();
     SemWaitTimesOutWhileTheCountIsZero();
     SemWakeReleasesTheWaiterAndClearsTheFlag();
@@ -1286,7 +1517,9 @@ int main() {
     ConditionWaitReleasesTheMutexAndWakes();
     RwlockStateFollowsTheConsole();
     RwlockUnlockWakesTheBlockedWriter();
+    RwlockPreferReaderWakesWriterWhenReaderBitIsStale();
     RwlockReaderPreferenceFollowsTheConsole();
+    RwlockWriterTimeoutWakesTheReadersItBlocked();
     RwlockDoesNotLoseAWakeupUnderContention();
     ConditionWaitRejectsPriorityProtectedMutexesWithoutLeakingAWaiter();
     ShmTakesExactlyOneOperation();
