@@ -20,6 +20,9 @@
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 #include "prx/libSceLibreSsl3/include/LibTls.hpp"
+#include "prx/libSceLibreSsl3/include/Api.hpp"
+#include "prx/libSceLibreSsl3/include/RemovedSuites.hpp"
+#include "prx/libSceLibreSsl/include/CipherList.hpp"
 
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/File/include/File.hpp"
@@ -71,6 +74,22 @@ std::vector<unsigned char> NulTerminated(const unsigned char* data, std::size_t 
     return buffer;
 }
 
+std::vector<int> CipherSuites(const char* rules) {
+    std::vector<int> suites{0x1302, 0x1303, 0x1301};
+    LibreSslStack* list = nullptr;
+    LibreSslStack* byId = nullptr;
+    if (!LibreSslCreateCipherList_nid_no_patch(&list, &byId, rules, RemovedSuites.data(), RemovedSuites.size()))
+        return {};
+    for (int index = 0; index < list->num; ++index) {
+        const auto* cipher = reinterpret_cast<const LibreSsl3Cipher*>(list->data[index]);
+        suites.push_back(static_cast<int>(SSL_CIPHER_get_id_nid_postfix(cipher) & 0xffff));
+    }
+    sk_free_nid_postfix(list);
+    sk_free_nid_postfix(byId);
+    suites.push_back(0);
+    return suites;
+}
+
 struct Session {
     std::mutex mutex;
     std::shared_ptr<void> socketOwner;
@@ -87,6 +106,7 @@ struct Session {
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context random;
     mbedtls_ssl_config config;
+    std::vector<int> suites;
     mbedtls_ssl_context ssl;
     mbedtls_x509_crt authorities;
     mbedtls_x509_crt certificate;
@@ -143,6 +163,11 @@ struct Session {
         mbedtls_ssl_conf_authmode(&config, client || settings.verifyClient
             ? MBEDTLS_SSL_VERIFY_REQUIRED : MBEDTLS_SSL_VERIFY_NONE);
         mbedtls_ssl_conf_rng(&config, mbedtls_ctr_drbg_random, &random);
+        if (settings.ciphers) {
+            suites = CipherSuites(settings.ciphers);
+            if (suites.empty()) return MBEDTLS_ERR_SSL_ALLOC_FAILED;
+            mbedtls_ssl_conf_ciphersuites(&config, suites.data());
+        }
         mbedtls_ssl_conf_verify(&config, Verify, this);
         if ((settings.protocols & TlsProtocol12) != 0) {
             mbedtls_ssl_conf_min_tls_version(&config, MBEDTLS_SSL_VERSION_TLS1_2);
@@ -393,9 +418,6 @@ int TlsTransportConnect_nid_no_patch(TlsContext* context, int socket, const char
     if (!TlsTransportGetConfig_nid_no_patch(context, &settings) || settings.role != TlsRole::Client) {
         TlsTransportSetError_nid_no_patch(context, "not a client context");
         return -1;
-    }
-    if (settings.ciphers != nullptr) {
-        throw std::runtime_error("tls_connect_socket: configured ciphers are not implemented");
     }
     if (Find(context)) {
         TlsTransportSetError_nid_no_patch(context, "context already connected");
