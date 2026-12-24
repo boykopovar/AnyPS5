@@ -370,7 +370,10 @@ public:
     std::shared_ptr<DrawUse> BeginDrawUse(Recorder& recorder, bool separateBindings) const;
     void CompleteDrawUse(DrawUse& use) const;
     void BindDrawUse(VkCommandBuffer commands, VkPipelineLayout layout, const DrawUse* use) const;
+    void PrepareDrawUse(const DrawUse* use) const;
+    void RecordDrawUse(VkCommandBuffer commands, VkPipelineLayout layout, const DrawUse* use) const;
     std::shared_ptr<DrawBindings> PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved = {}, bool movedOnly = false, const BdaResources* faultRecord = nullptr) const;
+    void RetainDrawBindings(Recorder& recorder, const std::shared_ptr<DrawBindings>& bindings, const DrawUse* use) const;
     std::optional<std::vector<MovedBuffer>> MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target) const;
     static std::uint64_t GuestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element);
     std::uint64_t guestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) const;

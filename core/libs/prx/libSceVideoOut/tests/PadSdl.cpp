@@ -555,6 +555,15 @@ int main() {
     std::fputs("pad_sdl: SDL is built without HIDAPI, so a DualSense gets no light bar, touchpad or trigger effects\n", stderr);
     return 1;
 #endif
+#ifdef __linux__
+    SDL_hid_device* const hidraw = SDL_hid_open_path("/dev/null", 0);
+    if (hidraw == nullptr) {
+        std::fputs("pad_sdl: SDL is built without libudev and has no hidraw backend, so a DualSense gets no light bar, touchpad or trigger effects\n", stderr);
+        return 1;
+    }
+    SDL_hid_close(hidraw);
+    Require(SDL_hid_exit() == 0);
+#endif
 
     const auto commandPath = std::filesystem::temp_directory_path() / ("anyps5-pad-sdl-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     struct Cleanup {

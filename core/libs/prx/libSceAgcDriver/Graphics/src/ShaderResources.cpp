@@ -1975,12 +1975,15 @@ std::list<CachedStorageTexture>::iterator findStorageByImage(StorageTextureCache
     return cache.entries.end();
 }
 
+enum class StorageEviction { Evict, Replace, Detach };
+
 // Evicts an entry: its pending results go to guest memory first (the image may die with the entry).
-std::shared_ptr<StorageTexture> evictStorage(StorageTextureCache& cache, std::list<CachedStorageTexture>::iterator it, bool store = true, const char* reason = "cache eviction") {
+std::shared_ptr<StorageTexture> evictStorage(StorageTextureCache& cache, std::list<CachedStorageTexture>::iterator it, StorageEviction kind = StorageEviction::Evict, const char* reason = "cache eviction") {
     auto texture = it->texture;
     it->texture->SetCached(false);
     noteUncached(it->texture);
-    if (store) it->texture->Flush(reason);
+    if (kind == StorageEviction::Evict) it->texture->Evict(reason);
+    else if (kind == StorageEviction::Replace) it->texture->Flush(reason);
     else it->texture->Detach();
     cache.bytes -= it->accounted;
     cache.index.erase(it->key);
@@ -2172,12 +2175,12 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
         if (resource.mipCount > AllocatedLevels(resource)) {
             auto allocated = resource;
             allocated.mipCount = AllocatedLevels(resource);
-            if (const auto found = findStorage(cache, {context.device, SurfaceKey(context, allocated)}); found != cache.entries.end()) evicted.emplace_back(evictStorage(cache, found));
+            if (const auto found = findStorage(cache, {context.device, SurfaceKey(context, allocated)}); found != cache.entries.end()) evicted.emplace_back(evictStorage(cache, found, StorageEviction::Replace));
         }
         auto it = findStorage(cache, key);
         std::shared_ptr<StorageTexture> detached;
         if (it != cache.entries.end() && !StorageImageServesMetadata(*it->texture, resource)) {
-            detached = evictStorage(cache, it, false);
+            detached = evictStorage(cache, it, StorageEviction::Detach);
             evicted.emplace_back(detached);
             it = cache.entries.end();
         }
@@ -2263,7 +2266,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                     storageBudget(context, required, nullptr, true);
                 } else {
                     const bool clean = !back->texture->Dirty();
-                    auto& eviction = evicted.emplace_back(evictStorage(cache, back, true, overBudget ? "cache eviction" : "entry cap"));
+                    auto& eviction = evicted.emplace_back(evictStorage(cache, back, StorageEviction::Evict, overBudget ? "cache eviction" : "entry cap"));
                     if (clean && !hasRecordedWork && eviction.image.use_count() > 1) {
                         const auto first = evictedResources.size();
                         eviction.resourcesRemoved = SharedResourceCache().TryRemoveImage(eviction.image.get(), &evictedResources);
@@ -9302,6 +9305,18 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
     return result;
 }
 
+void ShaderResources::RetainDrawBindings(Recorder& recorder, const std::shared_ptr<DrawBindings>& bindings, const DrawUse* use) const {
+    const auto serial = recorder.Device() == context.device ? recorder.OpenSerial() : std::numeric_limits<std::uint64_t>::max();
+    if (bda != nullptr) bda->NoteUse(serial);
+    if (use != nullptr && use->record != nullptr) use->record->NoteUse(serial);
+    if (bindings == nullptr) return;
+    recorder.Keep(bindings);
+    for (const auto& snapshot : bindings->snapshots) {
+        if (snapshot.buffer != nullptr) recorder.KeepBytes(snapshot.buffer.get(), snapshot.buffer->Bytes().size());
+        else if (snapshot.handle != VK_NULL_HANDLE) recorder.NotePendingRead(snapshot.address, snapshot.bytes, Recorder::ReadKind::DispatchElement);
+    }
+}
+
 namespace {
 std::atomic<std::uint64_t> drawSetWrites{0};
 }
@@ -9419,13 +9434,19 @@ void ShaderResources::CompleteDrawUse(DrawUse& use) const {
 }
 
 void ShaderResources::BindDrawUse(VkCommandBuffer commands, VkPipelineLayout layout, const DrawUse* use) const {
-    if (use == nullptr || use->bindings == nullptr) {
-        Bind(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout);
-        return;
-    }
+    PrepareDrawUse(use);
+    RecordDrawUse(commands, layout, use);
+}
+
+void ShaderResources::PrepareDrawUse(const DrawUse* use) const {
     requireGuestBuffers();
-    const auto set = use->bindings->allocation.set;
-    const auto fragmentSet = use->bindings->fragmentAllocation.set;
+    if (use == nullptr || use->bindings == nullptr) prepareFaultSlot();
+}
+
+void ShaderResources::RecordDrawUse(VkCommandBuffer commands, VkPipelineLayout layout, const DrawUse* use) const {
+    const bool own = use == nullptr || use->bindings == nullptr;
+    const auto set = own ? _set : use->bindings->allocation.set;
+    const auto fragmentSet = own ? fragment.set : use->bindings->fragmentAllocation.set;
     if (set != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
     if (fragmentSet != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet, 1, &fragmentSet, 0, nullptr);
 }
