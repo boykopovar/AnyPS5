@@ -5,13 +5,16 @@
 #include "prx/libc/include/GuestFilesystemPrimitives.hpp"
 
 #include <cerrno>
+#include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 
 #ifdef _WIN32
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
+#include "prx/libkernel/File/include/WindowsPermissions.hpp"
 #endif
 
 namespace {
@@ -35,6 +38,17 @@ bool IsNotFound(int code) {
     return code == GuestFilesystem::NoSuchFile || code == GuestFilesystem::NotDirectory ||
            code == GuestFilesystem::Invalid || code == GuestFilesystem::NameTooLong;
 }
+
+#ifdef _WIN32
+std::optional<std::uint16_t> KeptPermissions(const std::filesystem::path& path) {
+    const HANDLE handle = ::CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return std::nullopt;
+    const auto permissions = File::WindowsPermissions::Read(handle);
+    ::CloseHandle(handle);
+    return permissions;
+}
+#endif
 
 int StatType(const char* path, int* perms, int* error) {
     errno = 0;
@@ -60,13 +74,19 @@ int StatType(const char* path, int* perms, int* error) {
 #ifdef _WIN32
         std::error_code pathError;
         const auto verbatim = NativeVerbatimPath_nid_no_patch(native, pathError);
-        const auto status = std::filesystem::status(pathError ? native : verbatim, failure);
+        const auto& target = pathError ? native : verbatim;
+        const auto status = std::filesystem::status(target, failure);
 #else
         const auto status = std::filesystem::status(native, failure);
 #endif
         if (!failure && status.type() != std::filesystem::file_type::not_found) {
             errno = 0;
-            const int permissions = static_cast<int>(status.permissions()) & GuestFilesystem::PermissionBits;
+            int permissions = static_cast<int>(status.permissions()) & GuestFilesystem::PermissionBits;
+#ifdef _WIN32
+            if (perms && (status.type() == std::filesystem::file_type::regular || status.type() == std::filesystem::file_type::directory)) {
+                if (const auto kept = KeptPermissions(target)) permissions = *kept;
+            }
+#endif
             if (perms) GuestCopyOut_nid_no_patch(perms, &permissions, sizeof(permissions));
             type = FromNativeType(status.type());
         } else {
