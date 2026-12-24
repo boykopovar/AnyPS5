@@ -149,7 +149,7 @@ void Expand(Walk& walk, const std::string& prefix, std::size_t index) {
         return;
     }
     const std::string directory = base.empty() ? std::string(".") : base;
-    void* handle = opendir_nid_postfix(directory.c_str());
+    void* handle = OpenDirectory_nid_no_patch(directory.c_str());
     if (handle == nullptr) {
         const int error = *__error_nid_postfix();
         if (error != GuestEnoent && error != GuestEnotdir) Report(walk, directory, error);
@@ -157,9 +157,9 @@ void Expand(Walk& walk, const std::string& prefix, std::size_t index) {
     }
     std::vector<std::string> names;
     *__error_nid_postfix() = 0;
-    while (GuestDirectoryEntry* entry = readdir_nid_postfix(handle)) names.emplace_back(entry->name, entry->nameLength);
+    while (GuestDirectoryEntry* entry = ReadDirectory_nid_no_patch(handle)) names.emplace_back(entry->name, entry->nameLength);
     const int readError = *__error_nid_postfix();
-    closedir_nid_postfix(handle);
+    CloseDirectory_nid_no_patch(handle);
     if (readError != 0) {
         Report(walk, directory, readError);
         if (walk.status != 0) return;
