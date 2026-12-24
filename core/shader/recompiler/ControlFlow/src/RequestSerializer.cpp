@@ -245,7 +245,7 @@ ConservativeZExport readConservativeZExport(Reader& reader) {
 
 ColorExportPacking readColorExportPacking(Reader& reader) {
     const auto value = reader.ReadU8();
-    if (value > static_cast<std::uint8_t>(ColorExportPacking::Sint)) {
+    if (value > static_cast<std::uint8_t>(ColorExportPacking::Unorm4_4_4_4Truncated)) {
         throw std::runtime_error("RequestSerializer: invalid ColorExportPacking value");
     }
     return static_cast<ColorExportPacking>(value);
@@ -929,7 +929,9 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     Writer writer(buffer);
     writer.WriteU32(0x41505335u);
     const bool pixelScratch = request.context.pixel.has_value() && request.context.pixel->scratchOffsetSgpr != 0u;
-    writer.WriteU32(pixelScratch ? 70u : request.gcnGuestShaders.has_value() ? 69u : 68u);
+    const bool heapOptions = request.target.bindlessImages || !request.target.bindlessFragmentSubgroups;
+    const bool gcnOption = request.gcnGuestShaders.has_value();
+    writer.WriteU32(pixelScratch ? 70u : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -999,6 +1001,10 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.splitWaveGroups);
     if (request.gcnGuestShaders.has_value()) writer.WriteU8(*request.gcnGuestShaders ? 2u : 1u);
     else if (pixelScratch) writer.WriteU8(0u);
+    if (heapOptions || pixelScratch) {
+        writer.WriteBool(request.target.bindlessImages);
+        writer.WriteBool(request.target.bindlessFragmentSubgroups);
+    }
     if (pixelScratch) {
         writer.WriteU32(request.context.pixel->scratchOffsetSgpr);
         writer.WriteU32(request.context.pixel->scratchLaneDwords);
@@ -1012,7 +1018,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || version > 70u || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || (version > 70u && version != 74u && version != 82u) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);
@@ -1107,12 +1113,16 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.target.meshInlineFunctions = reader.ReadBool();
     }
     if (version >= 68u) result.request.target.splitWaveGroups = reader.ReadBool();
-    if (version >= 69u) {
+    if (version == 69u || version == 70u || version == 82u) {
         const auto gcnGuestShaders = reader.ReadU8();
         if (gcnGuestShaders > 2u) throw std::runtime_error("RequestSerializer: invalid gcnGuestShaders value");
         if (gcnGuestShaders != 0u) result.request.gcnGuestShaders = gcnGuestShaders == 2u;
     }
-    if (version >= 70u) {
+    if (version == 70u || version == 74u || version == 82u) {
+        result.request.target.bindlessImages = reader.ReadBool();
+        result.request.target.bindlessFragmentSubgroups = reader.ReadBool();
+    }
+    if (version == 70u) {
         if (!result.request.context.pixel.has_value()) throw std::runtime_error("RequestSerializer: pixel scratch without a pixel stage");
         result.request.context.pixel->scratchOffsetSgpr = reader.ReadU32();
         result.request.context.pixel->scratchLaneDwords = reader.ReadU32();

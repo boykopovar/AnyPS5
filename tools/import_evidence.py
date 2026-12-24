@@ -233,9 +233,20 @@ def report_imports(run, publish):
         raise RuntimeError("Could not process PRs: " + ", ".join(failed))
 
 
+def preview(run_id):
+    if not re.fullmatch(r"[1-9][0-9]*", run_id):
+        sys.exit("Pass a Build run ID to preview its import audit evidence.")
+    os.environ.setdefault("GITHUB_REPOSITORY", "boykopovar/AnyPS5")
+    try:
+        report_imports(api(f"actions/runs/{run_id}"), False)
+    except (OSError, RuntimeError, *API_ERRORS) as error:
+        detail = (getattr(error, "stderr", None) or b"").decode(errors="replace").strip()
+        sys.exit(detail or str(error))
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 2:
-        report_imports(api(f"actions/runs/{int(sys.argv[1])}"), False)
+        preview(sys.argv[1])
     elif os.environ.get("GITHUB_EVENT_NAME") == "workflow_run":
         trigger = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["workflow_run"]
         build = api(f"actions/runs/{trigger['id']}")

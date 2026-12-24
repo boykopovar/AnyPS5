@@ -355,6 +355,7 @@ function(add_shader_recompiler target runtimeTarget)
             RuntimeAbi::HeapCapacity
             RuntimeAbi::UintStorageImageBinding
             SampledTextureNumericClass
+            IsConvertedSignedTextureFormat
             SetDebugProbeActive
             SrtEvaluatingBranch
             ShaderCacheDirectory
@@ -386,6 +387,8 @@ function(add_shader_recompiler target runtimeTarget)
             SplitTableCall
             BuildSplitTableCallPrograms
             ContinueTableCall
+            MergeTableCalls
+            TableCallSitesMergeable
             BuildTableCallContinuation
             PrepareTableCallContinuation
             BuildTableCallContinuationCallee
