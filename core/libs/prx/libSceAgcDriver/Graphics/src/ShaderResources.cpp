@@ -10758,7 +10758,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     // recorded here after the work: those regions then need no CPU write-back (HasCopiedWrites),
     // and the note and mark below cover them like direct writes.
     guestMemory.DeferResidentCopyBacks(recorder);
-    const bool copyBacksOwed = inRun != nullptr && recorder.RunOpen() && guestMemory.HasGpuCopies();
+    const bool copyBacksOwed = inRun != nullptr && recorder.RunOpen() && guestMemory.HasGpuCopies() && !guestMemory.HasJoinedShadows();
     if (copyBacksOwed) {
         recorder.AfterRun([inRun](Recorder& after) { inRun->guestMemory.RecordCopyBacks(after); });
         guestMemory.MarkStagedWrites();
