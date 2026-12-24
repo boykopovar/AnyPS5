@@ -567,6 +567,7 @@ std::list<CachedTexture>::iterator findSampledEntry(TextureCache& cache, VkDevic
 struct TextureCounters {
     std::atomic<std::uint64_t> fromStorage{0};
     std::atomic<std::uint64_t> snapshots{0};
+    std::atomic<std::uint64_t> snapshotBytes{0};
     std::atomic<std::uint64_t> cleared{0};
     std::atomic<std::uint64_t> imported{0};
     std::atomic<std::uint64_t> pendingReads{0};
@@ -702,18 +703,19 @@ void PrecompareLookups(std::span<const PrecompareCandidate> candidates) {
         const auto found = findTexture(cache, candidate.key);
         if (found == cache.entries.end()) continue;
         const auto& entry = *found;
-        if (entry.source != nullptr || entry.slabs.has_value() || entry.serial == 0 || entry.generation != 0 || entry.keys != DccKeys::Uncompressed || entry.surfaceBytes != candidate.bytes) continue;
+        if (entry.source != nullptr || entry.slabs.has_value() || entry.serial == 0 || entry.generation != 0 || entry.keys != DccKeys::Uncompressed || entry.surfaceBytes > candidate.bytes) continue;
+        const auto bytes = static_cast<std::size_t>(entry.surfaceBytes);
         const auto& digests = entry.digestMemo.Digests();
-        const bool digested = digests.size() == GuestMemory::DigestPages(candidate.address, static_cast<std::size_t>(candidate.bytes)) && !digests.empty();
+        const bool digested = digests.size() == GuestMemory::DigestPages(candidate.address, bytes) && !digests.empty();
         if (!digested && entry.bytes.empty()) continue;
-        if (Recorder::SnapshotWriteOverlaps(candidate.address, static_cast<std::size_t>(candidate.bytes)) || GuestWritesQueuedIn(candidate.address, static_cast<std::size_t>(candidate.bytes))) continue;
+        if (Recorder::SnapshotWriteOverlaps(candidate.address, bytes) || GuestWritesQueuedIn(candidate.address, bytes)) continue;
         if (pending) {
-            const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{candidate.address, candidate.address + candidate.bytes}}};
+            const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{candidate.address, candidate.address + bytes}}};
             if (StorageTexture::AnyPendingOverlaps(range)) continue;
         }
         if (!seen.insert(entry.serial).second) continue;
-        jobs.push_back({entry.serial, candidate.address, static_cast<std::size_t>(candidate.bytes), digested ? &digests : nullptr, digested ? nullptr : &entry.bytes});
-        total += candidate.bytes;
+        jobs.push_back({entry.serial, candidate.address, bytes, digested ? &digests : nullptr, digested ? nullptr : &entry.bytes});
+        total += bytes;
     }
     if (jobs.size() < ParallelTableMinimumEntries || total < ParallelTableMinimumBytes) return;
     std::vector<std::uint8_t> equal(jobs.size(), 2u);
@@ -1345,7 +1347,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     };
     auto& counters = TextureCounts();
     const auto address = resource.baseAddress;
-    const auto bytes = static_cast<std::size_t>(guestBytes);
+    auto bytes = static_cast<std::size_t>(guestBytes);
     static_cast<void>(FlushDepthPlanes(address, bytes));
     // A storage image whose results for this surface (or for a mip chain containing it) are still on
     // the GPU supplies the texture by a view of it; anything else needs those results in guest
@@ -1406,6 +1408,12 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         if (source != nullptr && !depthCompare && !srgbExpand && !IsRepackedTextureFormat(resource.format) && !Texture::CanCopyFrom(*source, resource)) source.reset();
         static const bool rescan = std::getenv("APS5_NO_KEYS_RESCAN") == nullptr;
         if (rescan && source == nullptr) keys.reset();
+    }
+    if (source == nullptr && !depthCompare && !layerRows && !srgbExpand) {
+        if (const auto viewed = BaseLevelGuestBytes(resource)) {
+            guestBytes = *viewed;
+            bytes = static_cast<std::size_t>(guestBytes);
+        }
     }
     // Pages of the surface written since they were last collected are stamped now, before any
     // UnchangedSince (here and on a cache hit) looks at them: the checks only compare stamped blocks,
@@ -1631,6 +1639,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         entry.accounted = entry.texture->AllocationBytes();
         if (entry.bytes.size() > SnapshotCompareBytes && (entry.generation != 0 || entry.untracked[0] != 0)) parkSnapshot(cache, entry.bytes);
         counters.snapshots.fetch_add(1, std::memory_order_relaxed);
+        counters.snapshotBytes.fetch_add(snapshotSize, std::memory_order_relaxed);
     }
     const auto budget = sampledBudget(context, cache);
     auto texture = entry.texture;
@@ -7327,6 +7336,7 @@ bool ShaderResources::precollectImages() {
                         record.source = it->source;
                         record.entryKeys = it->keys;
                         record.entryGeneration = it->generation;
+                        record.entryBytes = it->surfaceBytes;
                         if (TextureCountersReported()) counters.records.fetch_add(1, std::memory_order_relaxed);
                     }
                 }
@@ -7356,7 +7366,7 @@ std::shared_ptr<Texture> ShaderResources::fastTexture(ImageRecord& record) {
     // the content was made under whenever the surface has any (re-read under the lock: a flush
     // between the stages marks them uncompressed).
     const auto address = record.resource.baseAddress;
-    const auto bytes = static_cast<std::size_t>(record.guestBytes);
+    const auto bytes = static_cast<std::size_t>(record.entryBytes);
     RequireNoMultisampleColorTarget(address, bytes != 0 ? bytes : 1u, "a texture read");
     if (DepthSurfaceAt(address) || !FlushDepthPlanes(address, bytes).empty()) return nullptr;
     if (GuestMemory::CollectWrites(address, bytes) == 0) return nullptr;
@@ -7366,7 +7376,7 @@ std::shared_ptr<Texture> ShaderResources::fastTexture(ImageRecord& record) {
         const auto scanStart = outcome.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         // Through the proof of the image whose keys they are (the view's source when the surface
         // is the image's, else the texture's): a scan only when the key range was stamped.
-        keys = ProvedClearKeys(record.resource, record.guestBytes, SameKeySurface(record.source.get(), record.resource, record.guestBytes) ? record.source->KeyProof() : record.texture->KeyProof());
+        keys = ProvedClearKeys(record.resource, record.entryBytes, SameKeySurface(record.source.get(), record.resource, record.entryBytes) ? record.source->KeyProof() : record.texture->KeyProof());
         if (outcome.profile) LookupOutcomes::Add(LookupOutcomes::DccScan, scanStart);
     }
     // The keys the entry was made under (a view of a pending render target was made under its clear
@@ -7377,7 +7387,7 @@ std::shared_ptr<Texture> ShaderResources::fastTexture(ImageRecord& record) {
         if (record.resource.dccAddress != 0 && IsDccClear(record.source->FilledKeys())) return nullptr;
         // Under fast-clear keys the view holds only while its image's results are still pending over
         // the surface; flushed, the clear the image cannot see makes the lookup take a snapshot.
-        if (keys != DccKeys::Uncompressed && StorageTexture::FindPending(address, record.guestBytes) != record.source) return nullptr;
+        if (keys != DccKeys::Uncompressed && StorageTexture::FindPending(address, record.entryBytes) != record.source) return nullptr;
     } else if ((keys == DccKeys::Uncompressed || keys == DccKeys::ClearSingle) && !GuestMemory::UnchangedSince(address, bytes, record.entryGeneration)) {
         return nullptr;
     }
@@ -7386,10 +7396,10 @@ std::shared_ptr<Texture> ShaderResources::fastTexture(ImageRecord& record) {
     auto& cache = Textures();
     std::lock_guard lock(cache.mutex);
     const auto it = findSampledEntry(cache, context.device, record.words, record.components);
-    if (it == cache.entries.end() || it->texture != record.texture || it->committed.has_value() || it->surfaceBytes != record.guestBytes) return nullptr;
+    if (it == cache.entries.end() || it->texture != record.texture || it->committed.has_value() || it->surfaceBytes != record.entryBytes) return nullptr;
     if (it->source == nullptr) it->generation = record.generation;
     touchTexture(cache, it);
-    logLookup({record.texture.get(), record.resource, record.guestBytes, keys, record.source != nullptr ? 0 : record.generation, record.source.get()});
+    logLookup({record.texture.get(), record.resource, record.entryBytes, keys, record.source != nullptr ? 0 : record.generation, record.source.get()});
     outcome.hit = true;
     return std::move(record.texture);
 }
@@ -8540,6 +8550,10 @@ std::uint64_t SampledSnapshotsDigested() {
 
 std::uint64_t SampledTexturesImported() {
     return TextureCounts().imported.load(std::memory_order_relaxed);
+}
+
+std::uint64_t SampledSnapshotBytes() {
+    return TextureCounts().snapshotBytes.load(std::memory_order_relaxed);
 }
 
 TableVramMiss StorageViewMiss(const TableVramImage& view, const TableVramImage& other) {

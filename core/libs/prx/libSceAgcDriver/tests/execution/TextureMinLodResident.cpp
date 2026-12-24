@@ -7,6 +7,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -21,22 +22,38 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace {
 
 using namespace AgcDriver::Graphics;
+using ShaderRecompiler::ShaderStage;
 
 constexpr std::uint32_t Size = 2048;
 constexpr std::uint32_t Levels = 8;
 constexpr std::uint32_t MinLodLevel = 2;
+constexpr std::uint32_t BaseLevel = 2;
+constexpr std::uint32_t BaseLevelShift = 12;
+constexpr std::uint32_t SwizzleShift = 20;
+constexpr std::uint32_t Swizzle64KbRX = 27;
 constexpr std::uint32_t FormatBc1Unorm = 169;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::size_t BlockAlignment = 65536;
+constexpr std::uint32_t Threads = 32;
+constexpr std::uint32_t ClampEdge = 2;
+constexpr std::uint32_t OutputOffset = 4096;
+
+alignas(256) constexpr std::array<std::uint32_t, 12> SampleCode{
+    0x1614008c, 0xe03c1000, 0x8000010a, 0xbf8c3f70, 0xf09c0f08, 0x00820402, 0xbf8c3f70,
+    0x34160084, 0xe0781000, 0x8001040b, 0xbf810000, 0xbf810000,
+};
 
 std::array<std::uint32_t, 8> Descriptor(std::uint64_t address, std::uint32_t minLodLevel) {
     return {
@@ -49,6 +66,12 @@ std::array<std::uint32_t, 8> Descriptor(std::uint64_t address, std::uint32_t min
         0u,
         0u,
     };
+}
+
+std::array<std::uint32_t, 8> BaseLevelDescriptor(std::uint64_t address, std::uint32_t baseLevel) {
+    auto words = Descriptor(address, 0u);
+    words[3] |= baseLevel << BaseLevelShift;
+    return words;
 }
 
 std::uint64_t ResidentEnd(const SurfaceGeometry& geometry, std::uint32_t firstLevel) {
@@ -71,6 +94,31 @@ void CheckResidency() {
     auto compressed = clamped;
     compressed.dccAddress = Address + geometry.guestBytes;
     Require(!MinLodResidentLevels(compressed).has_value(), "min LOD residency: a T# with DCC metadata left levels out");
+}
+
+void CheckBaseLevelBytes() {
+    constexpr std::uint64_t Address = 0x10000000ull;
+    const auto based = DecodeTextureResource(BaseLevelDescriptor(Address, BaseLevel));
+    const auto geometry = DescribeSurface(based);
+    const auto bytes = BaseLevelGuestBytes(based);
+    Require(bytes.has_value() && *bytes == ResidentEnd(geometry, BaseLevel) && *bytes <= geometry.mips[BaseLevel - 1u].tiledOffset, "base level bytes: a 2D T# with BASE_LEVEL 2 does not end its guest bytes before level 1 starts");
+    Require(!BaseLevelGuestBytes(DecodeTextureResource(BaseLevelDescriptor(Address, 0u))).has_value(), "base level bytes: a T# with BASE_LEVEL 0 left levels out");
+    const auto tiled = [&](std::uint32_t baseLevel) {
+        auto words = BaseLevelDescriptor(Address, baseLevel);
+        words[3] |= Swizzle64KbRX << SwizzleShift;
+        return DecodeTextureResource(words);
+    };
+    const auto tiledGeometry = DescribeSurface(tiled(BaseLevel));
+    const auto tiledBytes = BaseLevelGuestBytes(tiled(BaseLevel));
+    Require(tiledBytes.has_value() && *tiledBytes == ResidentEnd(tiledGeometry, BaseLevel) && *tiledBytes <= tiledGeometry.mips[BaseLevel - 1u].tiledOffset, "base level bytes: a tiled 2D T# with BASE_LEVEL 2 does not end its guest bytes before level 1 starts");
+    Require(tiledGeometry.mips[Levels - 2u].tail && !BaseLevelGuestBytes(tiled(Levels - 1u)).has_value(), "base level bytes: a T# whose base level lies in the mip tail left out the levels that share the tail");
+    auto compressed = based;
+    compressed.dccAddress = Address + geometry.guestBytes;
+    Require(!BaseLevelGuestBytes(compressed).has_value(), "base level bytes: a T# with DCC metadata left levels out");
+    auto layered = based;
+    layered.dimension = TextureDimension::k2DArray;
+    layered.depthOrLastArray = 1;
+    Require(!BaseLevelGuestBytes(layered).has_value(), "base level bytes: a T# with two slices, whose second slice lies behind level 0 of the first, left levels out");
 }
 
 class GuestBlock {
@@ -143,11 +191,104 @@ void CheckCache(const Context& context, GuestBlock& block) {
     ClearCachedTextures(context.device);
 }
 
+void CheckBaseLevelCache(const Context& context, GuestBlock& block) {
+    const auto words = BaseLevelDescriptor(block.Address(), BaseLevel);
+    const auto geometry = DescribeSurface(DecodeTextureResource(words));
+    const auto lookup = [&] {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        return CachedSampledTexture(context, words);
+    };
+    ClearCachedTextures(context.device);
+    std::memset(block.Data(), 0x5a, static_cast<std::size_t>(geometry.guestBytes));
+    const auto first = lookup();
+    Require(first != nullptr && lookup() == first, "base level bytes: an unchanged texture was not reused");
+    for (std::uint32_t level = 0; level < BaseLevel; ++level) {
+        block.Data()[geometry.mips[level].tiledOffset] ^= 0xffu;
+        Require(lookup() == first, "base level bytes: a CPU store into level " + std::to_string(level) + ", which a T# with BASE_LEVEL 2 cannot reach, replaced its texture");
+    }
+    block.Data()[geometry.mips[BaseLevel].tiledOffset] ^= 0xffu;
+    const auto second = lookup();
+    Require(second != nullptr && second != first, "base level bytes: a CPU store into the base level did not replace the texture");
+    ClearCachedTextures(context.device);
+}
+
+void CheckBaseLevelChange(const Context& context, GuestBlock& block) {
+    const auto narrowWords = BaseLevelDescriptor(block.Address(), BaseLevel);
+    const auto wholeWords = BaseLevelDescriptor(block.Address(), 0u);
+    const auto geometry = DescribeSurface(DecodeTextureResource(wholeWords));
+    const auto narrowBytes = ResidentEnd(geometry, BaseLevel);
+    const auto lookup = [&](const std::array<std::uint32_t, 8>& words, std::uint64_t expected, const std::string& step) {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto before = SampledSnapshotBytes();
+        const auto texture = CachedSampledTexture(context, words);
+        const auto read = SampledSnapshotBytes() - before;
+        Require(texture != nullptr && read == expected, "base level change: " + step + " read " + std::to_string(read) + " guest bytes instead of " + std::to_string(expected));
+        return texture;
+    };
+    const auto storeLargestLevel = [&] { block.Data()[geometry.mips[0].tiledOffset] ^= 0xffu; };
+    ClearCachedTextures(context.device);
+    std::memset(block.Data(), 0x5a, static_cast<std::size_t>(geometry.guestBytes));
+    const auto narrow = lookup(narrowWords, narrowBytes, "the first view from level 2");
+    storeLargestLevel();
+    const auto whole = lookup(wholeWords, geometry.guestBytes, "a view from level 0 after the store into it");
+    Require(lookup(narrowWords, 0u, "the view from level 2 after a view from level 0") == narrow, "base level change: going back to level 2 replaced its texture");
+    storeLargestLevel();
+    Require(lookup(narrowWords, 0u, "the view from level 2 after a second store into level 0") == narrow, "base level change: a store into level 0 replaced the view from level 2");
+    const auto wholeAfter = lookup(wholeWords, geometry.guestBytes, "a view from level 0 after its level was stored while level 2 was viewed");
+    Require(wholeAfter != whole, "base level change: a view from level 0 kept the texture made before the store into level 0");
+    block.Data()[0] ^= 0xffu;
+    static_cast<void>(lookup(wholeWords, geometry.guestBytes, "a view from level 0 after a store into the mip tail"));
+    Require(lookup(narrowWords, narrowBytes, "the view from level 2 after a store into the mip tail") != narrow, "base level change: a store into the mip tail did not replace the view from level 2");
+    ClearCachedTextures(context.device);
+}
+
+std::array<std::uint32_t, 4> BufferDescriptor(std::uint64_t address, std::uint32_t bytes) {
+    return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
+}
+
+void CheckFastReuse(const AgcDriver::VulkanDevice& device, const Context& context, GuestBlock& block, const std::array<std::uint32_t, 8>& texture, const std::string& name) {
+    GuestBlock buffers(BlockAlignment);
+    std::memset(buffers.Data(), 0, BlockAlignment);
+    std::vector<std::uint32_t> userData(24, 0u);
+    const auto input = BufferDescriptor(buffers.Address(), Threads * 12u);
+    const auto output = BufferDescriptor(buffers.Address() + OutputOffset, Threads * 16u);
+    std::copy(input.begin(), input.end(), userData.begin());
+    std::copy(output.begin(), output.end(), userData.begin() + 4);
+    std::copy(texture.begin(), texture.end(), userData.begin() + 8);
+    userData[16] = ClampEdge | (ClampEdge << 3u) | (ClampEdge << 6u);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(SampleCode.data()), std::as_bytes(std::span(SampleCode))}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(SampleCode.data()), SampleCode, 0, {}},
+        {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    const auto program = ShaderRecompiler::Recompile(request);
+    const CompiledShader shader{ShaderStage::Compute, &program, 0};
+    ClearCachedTextures(context.device);
+    AgcDriver::GuestMemory::CollectWritesUncached(block.Address(), static_cast<std::size_t>(DescribeSurface(DecodeTextureResource(texture)).guestBytes));
+    const auto first = std::make_shared<ShaderResources>(context, shader);
+    const auto& outcomes = ThreadLookupOutcomes().counts;
+    const auto before = outcomes[LookupOutcomes::SampledFast];
+    const auto second = std::make_shared<ShaderResources>(context, shader);
+    Require(first->SampledTextures().size() == 1 && second->SampledTextures().size() == 1 && second->SampledTextures().front() == first->SampledTextures().front(), name + ": two builds over an unchanged texture do not share it");
+    Require(outcomes[LookupOutcomes::SampledFast] == before + 1u, name + ": the second build took the full texture lookup instead of the recorded entry");
+    ClearCachedTextures(context.device);
+}
+
 }
 
 int main() {
+#ifdef _WIN32
+    _putenv_s("APS5_PROFILE_DRAW", "1");
+#else
+    setenv("APS5_PROFILE_DRAW", "1", 1);
+#endif
     try {
         CheckResidency();
+        CheckBaseLevelBytes();
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -158,6 +299,11 @@ int main() {
         }
         GuestBlock block(static_cast<std::size_t>(DescribeSurface(DecodeTextureResource(Descriptor(0x10000000ull, 0u))).guestBytes));
         CheckCache(context, block);
+        CheckBaseLevelCache(context, block);
+        CheckBaseLevelChange(context, block);
+        CheckFastReuse(*device, context, block, Descriptor(block.Address(), 0u), "whole texture");
+        CheckFastReuse(*device, context, block, BaseLevelDescriptor(block.Address(), BaseLevel), "texture viewed from level 2");
+        CheckFastReuse(*device, context, block, Descriptor(block.Address(), MinLodLevel), "texture with a minimum LOD");
         std::puts("min LOD residency tests passed");
         return 0;
     } catch (const std::exception& error) {
