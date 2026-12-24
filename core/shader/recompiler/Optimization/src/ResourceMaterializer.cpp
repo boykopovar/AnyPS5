@@ -376,9 +376,10 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
         const bool packedSixteen = format == IrBufferFormat::Format16UNorm || format == IrBufferFormat::Format16UInt || format == IrBufferFormat::Format16SInt || format == IrBufferFormat::Format8_8UNorm || format == IrBufferFormat::Format8_8UInt || format == IrBufferFormat::Format8_8SInt;
         const bool measured = base.packed ? packedEight || (base.byElements == 2u && packedSixteen)
                                           : base.byElements == 4u ? base.byComponents == 1u && eightBit : base.byElements == 2u && (base.byComponents == 1u ? eightBit || sixteenBit : base.byComponents == 2u && eightBitPair);
-        if (!measured || (storage && table) || ((!base.packed || storage) && descriptorImageSwizzle(descriptor) != ShaderImageIdentitySwizzle) || rawImageType(descriptor) != ImageType::Color2D) {
+        if (!measured || (storage && table) || (storage && descriptorImageSwizzle(descriptor) != ShaderImageIdentitySwizzle) || rawImageType(descriptor) != ImageType::Color2D) {
             return rejectImage(PoisonReason::InvalidFormat, base.packed ? "MIMG PCK2/PCK4 requires a 2D UNORM, UINT or SINT image whose elements fill one dword: R8, R16 or RG8 for PCK2, R8 for PCK4"
-                                                                     : "MIMG BY2/BY4 requires an identity-swizzled 2D image whose elements fill one dword: R8, R16 or RG8 for BY2, R8 for BY4");
+                                                                     : storage ? "MIMG BY2/BY4 stores require an identity-swizzled 2D image whose elements fill one dword: R8, R16 or RG8 for BY2, R8 for BY4"
+                                                                     : "MIMG BY2/BY4 loads require a 2D image whose elements fill one dword: R8, R16 or RG8 for BY2, R8 for BY4");
         }
         if (!base.packed) decoded.byTexelBytes = eightBit ? 1u : 2u;
     }
@@ -386,6 +387,14 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     const auto remappedFormat = storage ? RemapStorageTextureFormat(format) : RemapTextureFormat(format);
     const bool alphaFloat = format == IrBufferFormat::Format6E4Float;
     decoded.conversionFormat = remappedFormat != format && !nativeRepacked ? format : IrBufferFormat::Invalid;
+    if (IsConvertedSignedTextureFormat(format)) {
+        if (!base.srgbDecodeCompatible || base.depthCompare || table || base.packed || base.byElements != 0u) return rejectImage(PoisonReason::Conversion, "converted signed images require direct unpacked image loads or stores");
+        if (format != IrBufferFormat::Format2_10_10_10SNorm && format != IrBufferFormat::Format2_10_10_10SInt) {
+            for (std::uint32_t component = 0u; component < 4u; ++component) {
+                if (((descriptorImageSwizzle(descriptor) >> (component * 3u)) & 7u) == 7u) return rejectImage(PoisonReason::Conversion, "selects a channel the converted image format does not have");
+            }
+        }
+    }
     if (IsConvertedUnormTextureFormat(format) || alphaFloat || ((format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format11_11_10Float) && !nativeRepacked)) {
         const bool floating = alphaFloat || format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format11_11_10Float;
         if (alphaFloat && (base.written || base.packed)) return rejectImage(PoisonReason::Conversion, "writes or packs a 10_10_10_2 float image, which is not implemented");
@@ -875,7 +884,7 @@ public:
         bool completed = false;
         for (std::uint32_t attempt = 0; attempt < 3u; ++attempt) {
             parentKeysRemaining = ImageTableAbi::MaxParentKeys;
-            nestedKeysRemaining = ImageTableAbi::MaxNestedKeys;
+            nestedChildren.clear();
             parentScans.clear();
             if (attempt != 0u) {
                 columns.clear();
@@ -893,6 +902,7 @@ public:
             for (const auto& sampler : plan.info.samplers) {
                 if (sampler.table != NoTable) Snapshot(sampler.source, sampler.table);
             }
+            ReadNestedChildren();
             if (!checkEpoch || runtime.descriptorScope(runtime.userContext, 0u) == invalidationsBefore) {
                 completed = true;
                 break;
@@ -1831,26 +1841,71 @@ private:
                 records.words[key] = found->second;
                 continue;
             }
-            ColumnRecords child;
+            NestedChild child;
+            child.column = &column;
             const auto heap = decodeBufferDescriptor(value);
             if (heap.Type() != 0u) {
                 child.fault = ImageTableAbi::PoisonCode(static_cast<std::uint32_t>(PoisonReason::NotBuffer));
             } else {
                 child.base = heap.Base48();
                 child.size = heap.GetSize();
-                child.records = ImageTableAbi::ScalarBufferRecords(column.addend, column.stride, column.offset, child.size);
+                child.records = std::min(ImageTableAbi::ScalarBufferRecords(column.addend, column.stride, column.offset, child.size), ImageTableAbi::KeyRecords(column.maxKey, column.stride));
                 if (child.size != 0u) {
                     tables.ranges.emplace_back(child.base, child.size);
                     records.readRanges.emplace_back(child.base, child.size);
                 }
-                ReadColumn(column, child, nestedKeysRemaining, false);
-                nestedKeysRemaining -= child.keys;
             }
-            const auto index = static_cast<std::uint32_t>(tables.nested.size());
-            if (!child.sealed) Seal(child);
-            tables.nested.push_back(CopyRecords(child));
+            const auto index = static_cast<std::uint32_t>(nestedChildren.size());
+            nestedChildren.push_back(child);
             children.emplace(value.dwords, index);
             records.words[key] = index;
+        }
+    }
+
+    std::vector<std::uint32_t> NestedKeyLimits() const {
+        std::vector<std::uint32_t> limits;
+        limits.reserve(nestedChildren.size());
+        std::uint64_t wanted = 0;
+        for (const auto& child : nestedChildren) {
+            limits.push_back(child.records);
+            wanted += child.records;
+        }
+        if (wanted <= ImageTableAbi::MaxNestedKeys) return limits;
+        auto ascending = limits;
+        std::sort(ascending.begin(), ascending.end());
+        std::uint32_t remaining = ImageTableAbi::MaxNestedKeys;
+        auto unserved = static_cast<std::uint32_t>(ascending.size());
+        for (const auto records : ascending) {
+            if (records > remaining / unserved) break;
+            remaining -= records;
+            --unserved;
+        }
+        const auto share = remaining / unserved;
+        auto extra = remaining % unserved;
+        for (auto& limit : limits) {
+            if (limit <= share) continue;
+            limit = share;
+            if (extra != 0u) {
+                ++limit;
+                --extra;
+            }
+        }
+        return limits;
+    }
+
+    void ReadNestedChildren() {
+        const auto limits = NestedKeyLimits();
+        tables.nested.reserve(nestedChildren.size());
+        for (std::size_t index = 0; index < nestedChildren.size(); ++index) {
+            const auto& child = nestedChildren[index];
+            ColumnRecords records;
+            records.base = child.base;
+            records.size = child.size;
+            records.records = child.records;
+            records.fault = child.fault;
+            if (records.fault == 0u) ReadColumn(*child.column, records, limits[index], false);
+            if (!records.sealed) Seal(records);
+            tables.nested.push_back(CopyRecords(records));
         }
     }
 
@@ -1903,13 +1958,21 @@ private:
         std::uint32_t keys = 0;
     };
 
+    struct NestedChild {
+        const TableColumn* column = nullptr;
+        std::uint64_t base = 0;
+        std::uint64_t size = 0;
+        std::uint32_t records = 0;
+        std::uint32_t fault = 0;
+    };
+
     const IrResourcePlan& plan;
     const SrtRuntime& runtime;
     SrtWalker& walker;
     const std::vector<std::uint8_t>& activeSources;
     ImageTableSnapshot& tables;
     std::uint32_t parentKeysRemaining = ImageTableAbi::MaxParentKeys;
-    std::uint32_t nestedKeysRemaining = ImageTableAbi::MaxNestedKeys;
+    std::vector<NestedChild> nestedChildren;
     std::vector<ParentScan> parentScans;
     std::map<std::uint32_t, ColumnRecords> columns;
     HashScratchIndex wordsIndex{threadScratch<HashSlot, WordsIndexTag>()};
@@ -2789,7 +2852,7 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
                     }
                     element[1] = (element[1] & ~(0x1ffu << 20u)) | (static_cast<std::uint32_t>(viewFormat) << 20u);
                 }
-                if (mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits || image.packed) element[3] = (element[3] & ~0xfffu) | ShaderImageIdentitySwizzle;
+                if (mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits || image.packed || image.byElements != 0u) element[3] = (element[3] & ~0xfffu) | ShaderImageIdentitySwizzle;
                 const auto kind = DescriptorBindingForImage(mode);
                 const auto hash = hashWords(element, (static_cast<std::uint64_t>(image.atomic64) << 25u) ^ (static_cast<std::uint64_t>(image.atomic) << 24u) ^ (static_cast<std::uint64_t>(mode.dimension) << 16u) ^ (static_cast<std::uint64_t>(mode.depthCompare) << 8u) ^ static_cast<std::uint64_t>(kind));
                 auto index = elementIndex.Find(hash, [&](std::uint32_t known) {
@@ -3194,7 +3257,7 @@ BindlessInterfaceRegistry& bindlessInterfaces() {
 }
 
 bool ResourceMaterializer::BindlessCandidate(const ImageResource& image, IrShaderStage stage) {
-    if (stage == IrShaderStage::Unknown || stage == IrShaderStage::Fetch || stage == IrShaderStage::Mesh) return false;
+    if (stage == IrShaderStage::Unknown || stage == IrShaderStage::Fetch) return false;
     return image.table != NoTable && !image.nestedTable && !image.packed && image.byElements == 0u && image.resourceClass == ImageResourceClass::Sampled && image.tableOperation == TableOperation::Supported;
 }
 
@@ -3372,6 +3435,7 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
         mode.mipCount = mode.mipMode == ImageMipMode::DynamicStorage ? RuntimeAbi::StorageMipSlots : 1u;
         mode.shaderSwizzle = ShaderImageIdentitySwizzle;
         if (conversion == IrBufferFormat::Format11_11_10UNorm || conversion == IrBufferFormat::Format10_11_11UNorm || conversion == IrBufferFormat::Format11_11_10Float || conversion == IrBufferFormat::Format10_11_11Float) mode.shaderSwizzle = 0x2acu;
+        if (IsConvertedSignedTextureFormat(conversion) && conversion != IrBufferFormat::Format2_10_10_10SNorm && conversion != IrBufferFormat::Format2_10_10_10SInt) mode.shaderSwizzle = 0x2acu;
         modes.push_back(mode);
         if (gcn) {
             if (depth || conversion == FmaskExpansion || packed != IrBufferFormat::Invalid || image.byElements != 0u) return;
@@ -3529,6 +3593,11 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
                 append(IrTextureNumericClass::Uint, IrBufferFormat::Format11_11_10Float, IrBufferFormat::Invalid, false, false);
                 append(IrTextureNumericClass::Uint, IrBufferFormat::Format10_11_11Float, IrBufferFormat::Invalid, false, false);
                 if (!image.written) append(IrTextureNumericClass::Uint, IrBufferFormat::Format6E4Float, IrBufferFormat::Invalid, false, false);
+                if (!table && image.byElements == 0u) {
+                    for (const auto format : {IrBufferFormat::Format11_11_10SNorm, IrBufferFormat::Format11_11_10SInt, IrBufferFormat::Format10_11_11SNorm, IrBufferFormat::Format10_11_11SInt, IrBufferFormat::Format2_10_10_10SNorm, IrBufferFormat::Format2_10_10_10SInt}) {
+                        append(IrTextureNumericClass::Uint, format, IrBufferFormat::Invalid, false, false);
+                    }
+                }
             }
             if (storage) {
                 for (const auto format : {IrBufferFormat::Format5_6_5UNorm, IrBufferFormat::Format5_5_5_1UNorm, IrBufferFormat::Format1_5_5_5UNorm, IrBufferFormat::Format4_4_4_4UNorm}) {
