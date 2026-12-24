@@ -124,8 +124,9 @@ PipelineInputsCheckReport CheckPipelineInputs(const PipelineInputsCheckOptions& 
         } catch (const std::exception&) {
         }
     });
-    if (!store.headerValid || store.validBytes != store.bytes || std::ranges::any_of(store.skipped, [](const auto& entry) {
-        return entry.first != "duplicate: record held twice" && entry.first != "incompatible: graphics recipe format";
+    if (!store.headerValid || store.validBytes != store.bytes || std::ranges::any_of(store.skipped, [&](const auto& entry) {
+        return entry.first != "duplicate: record held twice" && entry.first != "incompatible: graphics recipe format" &&
+               !Graphics::SkipsOnlyPortableInputs(store, entry.first);
     }) || std::ranges::any_of(store.gaps, [](const auto& gap) {
         return gap.subject == Graphics::PipelineInputGapSubject::Store;
     })) return {};
@@ -173,6 +174,10 @@ PipelineInputsCheckReport CheckPipelineInputs(const PipelineInputsCheckOptions& 
     report.graphics = expected.size();
     report.graphicsMatched = std::ranges::count_if(graphics, [](const auto& entry) { return entry.second; });
     report.graphicsSubstituted = graphics.size() - report.graphicsMatched;
+    report.portable = store.portableCompute.size() + store.portableStages.size() + store.portableGraphics.size();
+    for (const auto& [reason, count] : store.skipped) {
+        if (Graphics::SkipsOnlyPortableInputs(store, reason)) report.portable += count;
+    }
     return report;
 }
 
