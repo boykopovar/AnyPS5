@@ -198,6 +198,7 @@ test('every diagnostic of an invalid INI reads in Spanish and German', () => {
         'garbage line', 'Square = BOGUS:1', 'MouseSensitivity = 50', 'MouseCurve = 2', 'MouseCurve = 3',
         'LeftStickDeadzone = 95', 'StickModifierScale = 3', 'MouseStickTarget = UP', 'ToggleActions = R2,,L1',
         'SDLButton:a = Jump', 'SDLButton:b = Cross', 'SDLButton:b = Circle', 'SDLButton:leftx = Cross',
+        'SDLAxis:a = Cross', 'SDLAxis:leftx = Cross', 'SDLAxis:lefty = None', 'SDLAxis:lefty = LeftStickY', 'SDLAxis:lefttrigger = LeftStickX',
     ].join('\n');
     const {errors, warnings} = parseIni(source);
     const reported = [...errors, ...warnings].map(item => item.message);

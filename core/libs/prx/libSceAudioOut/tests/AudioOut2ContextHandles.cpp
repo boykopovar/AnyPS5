@@ -18,7 +18,18 @@
 #include <unistd.h>
 #endif
 
-constexpr std::size_t testPageSize = 4096;
+std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
+
+const std::size_t testPageSize = HostPageSize();
 
 void* AllocatePage(bool readable) {
 #ifdef _WIN32

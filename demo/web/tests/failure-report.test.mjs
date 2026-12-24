@@ -31,3 +31,17 @@ test("prints a bare message when there is no context or log", () => {
   assert.equal(failureReport({ message: "cancelled" }), "cancelled");
   assert.equal(failureReport({ message: "cancelled", log: [] }), "cancelled");
 });
+
+test("includes a valid 40-character release revision and ignores malformed revisions", () => {
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+  const withRevision = failureReport({
+    message: "failed",
+    release: { tag: "v0.1.6", revision: sha }
+  });
+  assert.match(withRevision, new RegExp(`Libraries: v0\\.1\\.6 \\(${sha}\\)`, "u"));
+
+  for (const revision of ["not-a-sha", "0123456789ABCDEF0123456789ABCDEF01234567", sha.slice(0, 39), 12345]) {
+    const ignored = failureReport({ message: "failed", release: { tag: "v0.1.6", revision } });
+    assert.match(ignored, /^failed\n\nLibraries: v0\.1\.6$/u);
+  }
+});
