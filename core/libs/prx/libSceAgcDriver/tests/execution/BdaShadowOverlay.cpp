@@ -11,6 +11,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "Recompiler.hpp"
+#include "HostImportWatch.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -147,15 +148,13 @@ std::array<std::uint32_t, 16> MakeReadTwoAndWriteBCode(std::uint32_t writeValue)
     };
 }
 
-std::array<std::uint32_t, 12> MakeWriteAThenLoadBCode(std::uint32_t writeValue) {
+std::array<std::uint32_t, 9> MakeWriteAThenBCode(std::uint32_t writeValue) {
     return {
         0x7e020280u,
         0x7e0402ffu, writeValue,
         0xdc708000u, 0x00000201u,
         0xbf8c3f70u,
-        0xdc308000u, 0x03020001u,
-        0xbf8c3f70u,
-        0xe0701000u, 0x80010301u,
+        0xdc708000u, 0x00020201u,
         0xbf810000u,
     };
 }
@@ -375,6 +374,10 @@ int main() {
             std::puts("skipped, the guest units' host import is compared, not write-watched: shadow overlays cover write-watched imports only");
             return VulkanTestSkipped;
         }
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            if (!HostImportsKeepWriteWatch(context)) return VulkanTestSkipped;
+        }
 
         ShadowFillRange(context, *import, unit1Begin, Unit, ShadowUnit1);
         Require(AnyShadowedOverlaps(unit1Begin, Unit), "BDA shadow overlay: unit1 is not shadowed before scenario 1");
@@ -440,7 +443,7 @@ int main() {
         Require(guest.Words()[(2 * Unit + Unit2ReadOffset) / 4u] == BdaWrite2, "BDA shadow overlay scenario 3: BDA write at +8192 lost in guest RAM");
 
         ShadowFillRange(context, *import, unit3Begin, Unit, ShadowUnit1);
-        alignas(256) const auto faultCode = MakeWriteAThenLoadBCode(BdaWrite1);
+        alignas(256) const auto faultCode = MakeWriteAThenBCode(BdaWrite1);
         output.Data()[0] = 0u;
         output.Data()[1] = 0u;
         const auto publishedBefore4 = PublishedAddressBytes();
@@ -456,7 +459,7 @@ int main() {
             }
             const auto stderrText = log.Finish();
             if (!sawFault) sawFault = stderrText.find("BDA access failed") != std::string::npos;
-            Require(sawFault, "BDA shadow overlay scenario 4: expected 'BDA access failed' report for unmapped BDA read");
+            Require(sawFault, "BDA shadow overlay scenario 4: expected 'BDA access failed' report for unmapped BDA write");
         }
         Require(PublishedAddressBytes() == publishedBefore4, "BDA shadow overlay scenario 4: unexpected address publish occurred");
         Require(AnyShadowedOverlaps(unit3Begin, Unit), "BDA shadow overlay scenario 4: unit3 lost its fresh shadow after faulted BDA write");

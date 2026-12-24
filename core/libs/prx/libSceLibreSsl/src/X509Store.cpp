@@ -332,7 +332,7 @@ void AdjustReferences(T* record, std::int32_t delta, const char* function) {
 }
 
 template <typename T>
-int AddObject(LibreSslX509Store* store, int type, T* data, const char* function) {
+int AddObject(LibreSslX509Store* store, int type, T* data, const char* function, bool duplicateAdded = false) {
     if (!store) GuestFault_nid_no_patch(function);
     auto* objects = static_cast<Stack*>(CopyGuestRecord(store, function).objects);
     if (!objects) throw std::invalid_argument(std::string(function) + ": null store objects");
@@ -352,9 +352,11 @@ int AddObject(LibreSslX509Store* store, int type, T* data, const char* function)
         throw;
     }
     bool stored = false;
+    bool duplicate = false;
     try {
         if (FindObject(objects, object)) {
-            LibreSslPutError_nid_no_patch(X509Library, AnyFunction, CertAlreadyInHashTable);
+            duplicate = true;
+            if (!duplicateAdded) LibreSslPutError_nid_no_patch(X509Library, AnyFunction, CertAlreadyInHashTable);
         } else if (Push(objects, object, function)) {
             stored = true;
         } else {
@@ -368,7 +370,7 @@ int AddObject(LibreSslX509Store* store, int type, T* data, const char* function)
     if (!stored) {
         AdjustReferences(data, -1, function);
         free_nid_postfix(object);
-        return 0;
+        return duplicate && duplicateAdded ? 1 : 0;
     }
     return 1;
 }
@@ -516,6 +518,21 @@ int APS5_VABI X509_STORE_add_cert_nid_postfix(LibreSslX509Store* store, LibreSsl
 int APS5_VABI X509_STORE_add_crl_nid_postfix(LibreSslX509Store* store, LibreSslX509Crl* crl) {
     if (!crl) return 0;
     return AddObject(store, LibreSslX509LookupCrl, crl, __func__);
+}
+
+int LibreSslX509StoreAddCertificateStrict_nid_no_patch(LibreSslX509Store* store, LibreSslX509* certificate) {
+    if (!certificate) return 0;
+    return AddObject(store, LibreSslX509LookupX509, certificate, "X509_STORE_add_cert_nid_postfix");
+}
+
+int LibreSslX509StoreAddCertificate_nid_no_patch(LibreSslX509Store* store, LibreSslX509* certificate) {
+    if (!certificate) return 0;
+    return AddObject(store, LibreSslX509LookupX509, certificate, "X509_STORE_add_cert", true);
+}
+
+int LibreSslX509StoreAddCrl_nid_no_patch(LibreSslX509Store* store, LibreSslX509Crl* crl) {
+    if (!crl) return 0;
+    return AddObject(store, LibreSslX509LookupCrl, crl, "X509_STORE_add_crl", true);
 }
 
 }

@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PresentationPass.hpp"
 #include "prx/libSceAgcDriver/Execution/include/AspectFit.hpp"
 #include "prx/libSceAgcDriver/Execution/include/DisplayFormat.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PqToSdr.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
@@ -333,6 +334,7 @@ void PresentationPass::BindTexels(std::size_t index, VkCommandBuffer commands, s
     auto& slot = slots[index];
     ensureUploadImage(slot, {width, height});
     std::memcpy(slot.uploadTexels->Bytes().data(), texels.data(), texels.size());
+    PerformanceTrace::Transferred(TransferReason::PresentUpload, texels.size());
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -438,15 +440,16 @@ void PresentationPass::releaseDumpTarget(Slot& slot) noexcept {
     slot.dumpImage = VK_NULL_HANDLE;
     slot.dumpMemory = VK_NULL_HANDLE;
     slot.dumpExtent = {};
+    slot.dumpFormat = VK_FORMAT_UNDEFINED;
 }
 
-void PresentationPass::ensureDumpTarget(Slot& slot, VkExtent2D extent) {
-    if (slot.dumpImage != VK_NULL_HANDLE && slot.dumpExtent.width == extent.width && slot.dumpExtent.height == extent.height) return;
+void PresentationPass::ensureDumpTarget(Slot& slot, VkExtent2D extent, VkFormat format) {
+    if (slot.dumpImage != VK_NULL_HANDLE && slot.dumpFormat == format && slot.dumpExtent.width == extent.width && slot.dumpExtent.height == extent.height) return;
     releaseDumpTarget(slot);
     try {
         VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         imageInfo.imageType = VK_IMAGE_TYPE_2D;
-        imageInfo.format = VK_FORMAT_B8G8R8A8_UNORM;
+        imageInfo.format = format;
         imageInfo.extent = {extent.width, extent.height, 1u};
         imageInfo.mipLevels = 1;
         imageInfo.arrayLayers = 1;
@@ -463,27 +466,31 @@ void PresentationPass::ensureDumpTarget(Slot& slot, VkExtent2D extent) {
         allocation.memoryTypeIndex = context.MemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         Graphics::Check(Graphics::MemoryAccounting::Allocate(context, allocation, "presentation dump", &slot.dumpMemory), "vkAllocateMemory presentation dump");
         Graphics::Check(context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, slot.dumpImage, slot.dumpMemory, 0), "vkBindImageMemory presentation dump");
-        slot.dumpView = createView(slot.dumpImage, VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-        slot.dumpFramebuffer = createFramebuffer(target(VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL).renderPass, slot.dumpView, extent);
+        slot.dumpView = createView(slot.dumpImage, format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        slot.dumpFramebuffer = createFramebuffer(target(format, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL).renderPass, slot.dumpView, extent);
         slot.dumpExtent = extent;
+        slot.dumpFormat = format;
     } catch (...) {
         releaseDumpTarget(slot);
         throw;
     }
 }
 
-void PresentationPass::RecordDump(VkCommandBuffer commands, std::size_t index, std::uint32_t stride, VkBuffer destination) {
-    RecordDumpImage(commands, index, stride);
+void PresentationPass::RecordDump(VkCommandBuffer commands, std::size_t index, std::uint32_t stride, VkBuffer destination, VkFormat format) {
+    RecordDumpImage(commands, index, stride, format);
     RecordDumpReadback(commands, index, destination);
 }
 
-void PresentationPass::RecordDumpImage(VkCommandBuffer commands, std::size_t index, std::uint32_t stride) {
+void PresentationPass::RecordDumpImage(VkCommandBuffer commands, std::size_t index, std::uint32_t stride, VkFormat format) {
     Graphics::Require(index < slots.size() && slots[index].source != VK_NULL_HANDLE, "presentation pass slot has no source");
     auto& slot = slots[index];
     const auto extent = DumpExtent(slot.width, slot.height, stride);
-    ensureDumpTarget(slot, extent);
-    const auto& entry = target(VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    const std::int32_t parameters[9] = {0, 0, static_cast<std::int32_t>(extent.width), static_cast<std::int32_t>(extent.height), static_cast<std::int32_t>(slot.width), static_cast<std::int32_t>(slot.height), static_cast<std::int32_t>(stride), static_cast<std::int32_t>(slot.mode | ModeSubsample), std::bit_cast<std::int32_t>(slot.whiteNits)};
+    const bool hdr = TenBitFormat(format);
+    Graphics::Require(format == VK_FORMAT_B8G8R8A8_UNORM || (hdr && (slot.mode & ModePq) != 0), "presentation dump needs BGRA8 or a PQ source and 10-bit target");
+    ensureDumpTarget(slot, extent, format);
+    const auto& entry = target(format, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    const auto mode = hdr ? (slot.mode & ~ModePq) | ModeKeepTenBit : slot.mode;
+    const std::int32_t parameters[9] = {0, 0, static_cast<std::int32_t>(extent.width), static_cast<std::int32_t>(extent.height), static_cast<std::int32_t>(slot.width), static_cast<std::int32_t>(slot.height), static_cast<std::int32_t>(stride), static_cast<std::int32_t>(mode | ModeSubsample), std::bit_cast<std::int32_t>(slot.whiteNits)};
     draw(commands, slot, entry, slot.dumpFramebuffer, extent, {{0, 0}, extent}, parameters);
 }
 

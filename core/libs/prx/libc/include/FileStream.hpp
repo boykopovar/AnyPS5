@@ -46,6 +46,7 @@ extern "C" void DuplicateDirectoryStream_nid_no_patch(int from, int to);
 #if defined(__GLIBC__)
 #include <stdio_ext.h>
 extern "C" int _IO_switch_to_get_mode(std::FILE* stream);
+extern "C" void _IO_free_backup_area(std::FILE* stream);
 #endif
 extern "C" int DuplicateHostDescriptor_nid_no_patch(int descriptor);
 extern "C" void LibcRegisterClosedDescriptors_nid_no_patch(void* (*begin)(int descriptor), void (*end)(void* closing));
@@ -790,7 +791,20 @@ public:
         SyncUnlockedStatus();
         return true;
 #else
-        if (!randomDevice && OpenForWriting()) return true;
+        if (!randomDevice && OpenForWriting()) {
+#ifdef __GLIBC__
+            auto* native = GetHandle();
+            if (!::__fwriting(native)) {
+                if (native->_IO_write_base == nullptr) {
+                    ::_IO_free_backup_area(native);
+                    ClearPushback();
+                }
+                native->_flags &= ~_IO_EOF_SEEN;
+                RefreshUnlockedStatus();
+            }
+#endif
+            return true;
+        }
         guestError = true;
         SyncUnlockedStatus();
         return false;

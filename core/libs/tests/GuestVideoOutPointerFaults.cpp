@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace {
@@ -20,6 +21,17 @@ bool Throws(TAction&& action) {
         action();
     } catch (const std::runtime_error&) {
         return true;
+    }
+    return false;
+}
+
+template <typename TAction>
+bool Faults(TAction&& action, const char* function) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
     }
     return false;
 }
@@ -67,7 +79,7 @@ int main() {
     Require(sceVideoOutSysModeIsVrNative(unmapped) == 0, "SysModeIsVrNative read an unmapped mode");
     Require(sceVideoOutSysModeIsVr(unmapped) == 0, "SysModeIsVr read an unmapped mode");
     Require(sceVideoOutSysModeIsSystemDefault(unmapped) == 1, "SysModeIsSystemDefault read an unmapped mode");
-    Require(sceVideoOutInitializeOutputOptions(options) == InvalidAddress, "InitializeOutputOptions wrote an unmapped options block");
+    Require(Faults([&] { sceVideoOutInitializeOutputOptions(options); }, "sceVideoOutInitializeOutputOptions"), "InitializeOutputOptions wrote an unmapped options block");
     Require(Throws([&] { sceVideoOutColorSettingsSetGamma(color, 1.0f); }), "ColorSettingsSetGamma wrote an unmapped setting");
     Require(Throws([&] { sceVideoOutColorSpaceConversionSettingsSetDefaultSdrToHdrConversion(conversion); }), "the conversion defaults wrote an unmapped setting");
     std::puts("VideoOut pointer fault tests passed");

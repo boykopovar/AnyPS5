@@ -96,6 +96,10 @@ int Kqueues(KernelSocketPoll::Entry* entries, int count, int timeoutMilliseconds
     }
 }
 
+short WithHungUpWriter(short events, short revents) {
+    return (revents & KernelSocketPoll::HangUp) != 0 ? static_cast<short>(revents | (events & KernelSocketPoll::Writable)) : revents;
+}
+
 #ifndef _WIN32
 
 short HostEventFlags(short events) {
@@ -125,7 +129,7 @@ int HostPoll(KernelSocketPoll::Entry* descriptors, int count, int timeoutMillise
     if (result < 0) return -errno;
     for (std::size_t index = 0; index < native.size(); ++index) {
         if ((native[index].revents & POLLNVAL) != 0) return -EBADF;
-        descriptors[index].revents = KernelEventFlags(native[index].revents);
+        descriptors[index].revents = WithHungUpWriter(descriptors[index].events, KernelEventFlags(native[index].revents));
     }
     return result;
 }
@@ -139,7 +143,8 @@ int HostPoll(KernelSocketPoll::Entry* descriptors, int count, int timeoutMillise
         for (int index = 0; index < count; ++index) {
             auto& entry = descriptors[index];
             if (!DescriptorIsOpen_nid_no_patch(entry.descriptor)) return -GuestEbadf;
-            if (!GuestSockets::PipeReady(entry.descriptor, entry.events, entry.revents)) entry.revents = KernelSocketPoll::Unknown;
+            if (GuestSockets::PipeReady(entry.descriptor, entry.events, entry.revents)) entry.revents = WithHungUpWriter(entry.events, entry.revents);
+            else entry.revents = KernelSocketPoll::Unknown;
             if (entry.revents != 0) ++ready;
         }
         if (ready > 0 || std::chrono::steady_clock::now() >= deadline) return ready;

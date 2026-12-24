@@ -71,6 +71,7 @@ class LibraryPublicationTests(unittest.TestCase):
                     path = libraries / relative
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(contents)
+            (source / "LICENSE").write_bytes(b"project license")
             license_file = source / "3rdparty/vgmstream/COPYING"
             license_file.parent.mkdir(parents=True)
             license_file.write_bytes(b"decoder license")
@@ -119,6 +120,7 @@ class LibraryPublicationTests(unittest.TestCase):
                             {name: packaged.read("libs/" + name + ".prx") for name in modules},
                             modules,
                         )
+                        self.assertEqual(packaged.read("libs/LICENSE"), b"project license")
                         self.assertEqual(packaged.read("libs/licenses/vgmstream.txt"), b"decoder license")
                         self.assertEqual(packaged.read("libs/licenses/libatrac9.txt"), b"ATRAC9 license")
                         self.assertEqual(packaged.read("libs/licenses/mimalloc.txt"), b"allocator license")

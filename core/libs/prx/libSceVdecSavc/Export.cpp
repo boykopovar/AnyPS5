@@ -121,27 +121,29 @@ void APS5_VABI sceSdecGetVersionSw(std::uint32_t* version) {
 }
 
 int APS5_VABI sceSdecQueryMemorySw(const SdecConfig* config, const SdecRecord* record, SdecMemory* memory, std::uint32_t* dpbFrames) {
+    if (dpbFrames == nullptr) return SdecInvalid;
     SdecConfig localConfig{};
     SdecRecord localRecord{};
     const int savedErrno = errno;
     const bool readable = GuestCopyIn_nid_no_patch(&localConfig, config, sizeof(localConfig)) &&
         GuestCopyIn_nid_no_patch(&localRecord, record, sizeof(localRecord));
     errno = savedErrno;
-    if (!readable || dpbFrames == nullptr) return SdecInvalid;
+    if (!readable) GuestFault_nid_no_patch(__func__);
     const bool dividesByZero = localConfig.frameCount < 0 && localConfig.widthInMbs >= 0 && localConfig.heightInMbs >= 0 &&
         (localConfig.widthInMbs == 0 || localConfig.heightInMbs == 0);
-    if (dividesByZero) return SdecInvalid;
+    if (dividesByZero) GuestFault_nid_no_patch(__func__);
     const std::uint32_t frames = DpbFrames(localConfig);
     const bool written = GuestCopyOut_nid_no_patch(dpbFrames, &frames, sizeof(frames));
     errno = savedErrno;
-    if (!written) return SdecInvalid;
+    if (!written) GuestFault_nid_no_patch(__func__);
     if (const int status = CheckShape(localConfig); status != 0) return status;
     SdecSizes sizes{};
     if (!ComputeSizes(localConfig, localRecord, frames, &sizes)) return SdecInvalid;
     const SdecMemory result{{{0, sizes.first, 0, 0}, {0, sizes.second, static_cast<std::uint32_t>(PictureAlignment), 0}, {0, sizes.third, static_cast<std::uint32_t>(PictureAlignment), 0}}};
     const bool stored = GuestCopyOut_nid_no_patch(memory, &result, sizeof(result));
     errno = savedErrno;
-    return stored ? 0 : SdecInvalid;
+    if (!stored) GuestFault_nid_no_patch(__func__);
+    return 0;
 }
 
 }

@@ -31,6 +31,7 @@ if(BUILD_TESTING)
     add_test_executable(guest_user_service_user_name_tests ${LIBS_INCLUDE_DIR}/tests/GuestUserServiceUserName.cpp)
     target_include_directories(guest_user_service_user_name_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_user_service_user_name_tests PRIVATE libSceUserService libSceSystemService)
+    configure_windows_unwind(guest_user_service_user_name_tests)
     add_test(NAME guest_user_service_user_name COMMAND guest_user_service_user_name_tests)
     if(WIN32)
         set_tests_properties(guest_user_service_user_name PROPERTIES ENVIRONMENT_MODIFICATION

@@ -8,6 +8,7 @@
 #endif
 
 #include "Transport.hpp"
+#include "common/DnsOverride.hpp"
 #include "Cookies.hpp"
 #include "GuestAccess.hpp"
 #include "prx/libSceHttp/include/Http.hpp"
@@ -111,7 +112,7 @@ std::string WithoutGzipFields(std::string_view block) {
         const std::size_t end = newline == std::string_view::npos ? block.size() : newline + 1;
         const auto line = block.substr(start, end - start);
         start = end;
-        if (removing && line.starts_with(' ')) continue;
+        if (removing && (line.starts_with(' ') || line.starts_with('\t'))) continue;
         removing = NamesField(line, "content-encoding") || NamesField(line, "content-length");
         if (!removing) result.append(line);
     }
@@ -299,7 +300,7 @@ private:
                 const auto service = std::to_string(job->port);
                 const auto hook = LookupHookSlot().load(std::memory_order_acquire);
                 const int hooked = hook != nullptr ? hook(job->host.c_str()) : 0;
-                const int result = hooked != 0 ? hooked : getaddrinfo(job->host.c_str(), service.c_str(), &hints, &raw);
+                const int result = hooked != 0 ? hooked : getaddrinfo(DnsOverride::LookupNode(job->host).c_str(), service.c_str(), &hints, &raw);
                 std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(raw, freeaddrinfo);
                 if (result != 0) job->error = result == EAI_AGAIN ? static_cast<int>(0x804101e2) : static_cast<int>(0x804101e6);
                 for (auto* entry = raw; entry; entry = entry->ai_next) {
@@ -812,6 +813,19 @@ struct Request::State {
         return {std::move(name), value};
     }
 
+    static bool IsFold(std::string_view line) {
+        return line.starts_with(' ') || line.starts_with('\t');
+    }
+
+    static void AppendFold(std::string& field, const std::string& line) {
+        field += " " + line.substr(std::min(line.find_first_not_of(" \t"), line.size()));
+    }
+
+    static void AppendField(std::vector<std::string>& fields, const std::string& line) {
+        if (fields.empty() || !IsFold(line)) fields.push_back(line);
+        else AppendFold(fields.back(), line);
+    }
+
     void Http1Headers(Limit deadline) {
         {
             Require(++http1HeaderBlocks <= 8, "sceHttp2: too many informational responses");
@@ -827,11 +841,20 @@ struct Request::State {
             hasEncoding = false;
             contentLength = 0;
             location.clear();
+            std::string held;
             for (;;) {
-                const auto line = Line(deadline, ConnectionEnded);
-                Require(rawHeaders.size() + line.size() + 2 <= 65536, "sceHttp2: HTTP1 headers exceed host limit");
-                rawHeaders += line + "\r\n";
-                if (line.empty()) break;
+                auto next = Line(deadline, ConnectionEnded);
+                Require(rawHeaders.size() + next.size() + 2 <= 65536, "sceHttp2: HTTP1 headers exceed host limit");
+                rawHeaders += next + "\r\n";
+                if (!held.empty() && IsFold(next)) {
+                    AppendFold(held, next);
+                    continue;
+                }
+                const auto line = std::exchange(held, std::move(next));
+                if (line.empty()) {
+                    if (held.empty()) break;
+                    continue;
+                }
                 const auto [name, value] = Field(line);
                 if (name == "content-length") {
                     const auto length = Http1ContentLength(value);
@@ -855,6 +878,7 @@ struct Request::State {
                 } else if (name == "proxy-authenticate") {
                     hasProxyAuthChallenge = true;
                 }
+                if (held.empty()) break;
             }
             if (status >= 100 && status < 200) {
                 Require(status != 101, "sceHttp2: HTTP1 upgrades are not implemented");
@@ -950,14 +974,16 @@ struct Request::State {
                 if (!chunkRemaining) {
                     std::size_t bytes = 0;
                     std::string trailers;
+                    std::vector<std::string> fields;
                     for (;;) {
                         const auto trailer = Line(deadline);
                         bytes += trailer.size() + 2;
                         Require(bytes <= 65536, "sceHttp2: trailers exceed host limit");
                         if (trailer.empty()) break;
-                        Field(trailer);
+                        AppendField(fields, trailer);
                         trailers += trailer + "\r\n";
                     }
+                    for (const auto& field : fields) Field(field);
                     if (!trailers.empty()) trailers += "\r\n";
                     trailerHeaders = std::move(trailers);
                     ended = true;

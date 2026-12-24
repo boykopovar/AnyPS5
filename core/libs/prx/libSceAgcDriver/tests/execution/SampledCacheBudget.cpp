@@ -1363,25 +1363,38 @@ void secondUseTests(const Context& context) {
     Require(second->Released() && AgcDriver::GuestMemory::SubscriptionGeneration(*subscription) > admitted, "evicting the admitted texture did not notify its surface subscriber");
 }
 
-void staleFrameTests(const Context& context) {
+bool staleFrameTests(const Context& context) {
+    constexpr auto RecentUse = std::chrono::milliseconds(200);
+    constexpr unsigned Attempts = 10;
     Block block(context);
-    ClearCachedTextures(context.device);
-    Recorder::CountPresent();
-    const auto bytes = Sampled(context, block.Surface(0))->AllocationBytes();
-    const auto capacity = static_cast<std::size_t>(Budget / bytes);
-    Require(capacity >= 2u && capacity + 2u <= Surfaces && TextureCacheUsage().sampledEntries == 1u, "a snapshot of the 256 KiB surface holds " + std::to_string(bytes) + " bytes, which the test's 1 MiB budget does not fit as planned");
-    std::vector<std::weak_ptr<Texture>> made(capacity);
-    for (std::size_t surface = 0; surface < capacity; ++surface) made[surface] = Sampled(context, block.Surface(surface));
-    Require(TextureCacheUsage().sampledEntries == capacity, "a frame of " + std::to_string(capacity) + " textures did not fill the cache");
-    const std::weak_ptr<Texture> early = Sampled(context, block.Surface(capacity));
-    Require(early.expired() && !made[0].expired(), "a texture first used in a frame whose least recently used entry was used just before was cached in place of it");
-    std::this_thread::sleep_for(std::chrono::milliseconds(400));
-    Require(Sampled(context, block.Surface(capacity - 1u)) == made[capacity - 1u].lock(), "the last texture of the frame was not found cached 400 ms later");
-    const std::weak_ptr<Texture> late = Sampled(context, block.Surface(capacity + 1u));
-    Require(!late.expired(), "a texture first used in the same frame 400 ms later, when the least recently used entry had not been used for longer than APS5_TEXTURE_RECENT_USE_MS (200), was not cached");
-    Require(made[0].expired(), "the entry unused for 400 ms was kept in place of the texture the frame used later");
-    Require(!made[capacity - 1u].expired(), "the entry used again just before the new texture was evicted in its place");
-    Require(TextureCacheUsage().sampledEntries == capacity && TextureCacheUsage().sampledBytes <= Budget, "the texture cached in place of the unused entry left the cache over its budget");
+    for (unsigned attempt = 1; attempt <= Attempts; ++attempt) {
+        ClearCachedTextures(context.device);
+        Recorder::CountPresent();
+        const auto bytes = Sampled(context, block.Surface(0))->AllocationBytes();
+        const auto capacity = static_cast<std::size_t>(Budget / bytes);
+        Require(capacity >= 2u && capacity + 2u <= Surfaces && TextureCacheUsage().sampledEntries == 1u, "a snapshot of the 256 KiB surface holds " + std::to_string(bytes) + " bytes, which the test's 1 MiB budget does not fit as planned");
+        std::vector<std::weak_ptr<Texture>> made(capacity);
+        const auto filling = std::chrono::steady_clock::now();
+        for (std::size_t surface = 0; surface < capacity; ++surface) made[surface] = Sampled(context, block.Surface(surface));
+        Require(TextureCacheUsage().sampledEntries == capacity, "a frame of " + std::to_string(capacity) + " textures did not fill the cache");
+        const std::weak_ptr<Texture> early = Sampled(context, block.Surface(capacity));
+        const auto filled = std::chrono::steady_clock::now() - filling;
+        if (filled >= RecentUse) {
+            std::printf("attempt %u: filling the cache took %lld ms, so its least recently used entry may already be stale\n", attempt, static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(filled).count()));
+            continue;
+        }
+        Require(early.expired() && !made[0].expired(), "a texture first used in a frame whose least recently used entry was used just before was cached in place of it");
+        std::this_thread::sleep_for(RecentUse * 2);
+        Require(Sampled(context, block.Surface(capacity - 1u)) == made[capacity - 1u].lock(), "the last texture of the frame was not found cached 400 ms later");
+        const std::weak_ptr<Texture> late = Sampled(context, block.Surface(capacity + 1u));
+        Require(!late.expired(), "a texture first used in the same frame 400 ms later, when the least recently used entry had not been used for longer than APS5_TEXTURE_RECENT_USE_MS (200), was not cached");
+        Require(made[0].expired(), "the entry unused for 400 ms was kept in place of the texture the frame used later");
+        Require(!made[capacity - 1u].expired(), "the entry used again just before the new texture was evicted in its place");
+        Require(TextureCacheUsage().sampledEntries == capacity && TextureCacheUsage().sampledBytes <= Budget, "the texture cached in place of the unused entry left the cache over its budget");
+        return true;
+    }
+    std::printf("skipped, the cache was not filled within %lld ms in %u attempts\n", static_cast<long long>(RecentUse.count()), Attempts);
+    return false;
 }
 
 void earlyMissTests(const Context& context) {
@@ -2236,7 +2249,7 @@ void clampedSliceViewTests(Context context) {
     Require(DescribeSurface(slice).guestBytes >= (1ull << 30u), "the array fixture is smaller than the views that are read as their first slice");
     slice.depthOrLastArray = 0;
     GuestTextureResource gcn{};
-    gcn.baseAddress = 0x7e0000000000ull;
+    gcn.baseAddress = surface.Address();
     gcn.width = side;
     gcn.height = side;
     gcn.format = 20;
@@ -2479,7 +2492,7 @@ int main(int argc, char** argv) {
         }
         if (mode == "stale-frame") {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-            staleFrameTests(context);
+            if (!staleFrameTests(context)) return VulkanTestSkipped;
             std::puts("sampled texture stale frame tests passed");
             return 0;
         }

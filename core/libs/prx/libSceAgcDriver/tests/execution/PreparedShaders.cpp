@@ -972,8 +972,11 @@ void Registration(bool indirect) {
     header.registers[threadRegisterIndex].value = 0;
     ExpectFailure([&] { AgcDriverRegisterShader_nid_postfix(&header.shader); }, "must be nonzero");
     header.registers[threadRegisterIndex].value = 1;
+    const auto program = code[0];
     code[0] = 0xffffffffu;
-    ExpectFailure([&] { AgcDriverRegisterShader_nid_postfix(&header.shader); }, "");
+    AgcDriverRegisterShader_nid_postfix(&header.shader);
+    code[0] = program;
+    AgcDriverRegisterShader_nid_postfix(&header.shader);
     std::vector<std::uint32_t> commands;
     for (const auto reg : header.registers) commands.insert(commands.end(), {0xc0017600u, reg.offset, reg.value});
     const std::array<std::uint32_t, 3> arguments{1, 1, 1};
@@ -2160,6 +2163,112 @@ void DispatchAheadPrewarm() {
     ExpectFailure([] { AgcDriverShutdown_nid_postfix(); }, "s_code_end");
 }
 
+
+std::size_t Occurrences(const std::string& text, std::string_view needle) {
+    std::size_t count = 0;
+    for (auto at = text.find(needle); at != std::string::npos; at = text.find(needle, at + needle.size())) ++count;
+    return count;
+}
+
+struct ComputeProgramHeader {
+    Shader shader{};
+    std::array<ShaderRegister, 8> registers{};
+    ShaderSpecialRegs specials{};
+};
+
+void InitComputeProgramHeader(ComputeProgramHeader& header, const std::uint32_t* code, std::uint32_t size) {
+    const auto address = reinterpret_cast<std::uintptr_t>(code);
+    header.shader.file_header = 0x34333231u;
+    header.shader.version = 0x18;
+    header.shader.header_size = sizeof(header);
+    header.shader.shader_size = size;
+    header.shader.code = code;
+    header.shader.sh_registers = header.registers.data();
+    header.shader.num_sh_registers = header.registers.size();
+    header.shader.specials = &header.specials;
+    header.specials.dispatch_modifier = 0x8000;
+    header.registers = {{{0x20c, static_cast<std::uint32_t>(address >> 8u)}, {0x20d, static_cast<std::uint32_t>(address >> 40u)}, {0x207, 1}, {0x208, 1}, {0x209, 1}, {0x212, 0}, {0x213, 12}, {0x207, 1}}};
+}
+
+void SubmitComputeProgram(const ComputeProgramHeader& header) {
+    std::vector<std::uint32_t> commands;
+    for (const auto reg : header.registers) commands.insert(commands.end(), {0xc0017600u, reg.offset, reg.value});
+    commands.insert(commands.end(), {0xc0031500u, 1, 1, 1, 0x8041});
+    Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+    sceAgcDriverSubmitAcb(0x20, &packet);
+}
+
+std::string RegisterAndSettle(const Shader& shader) {
+    return Logged([&] {
+        AgcDriverRegisterShader_nid_postfix(&shader);
+        AgcDriver::DriverDetail::AwaitRegistrationPreparation();
+    });
+}
+
+void BackgroundProgramChecks() {
+    constexpr std::string_view deferral = "could not be prepared at registration (";
+    alignas(256) static constexpr std::array<std::uint32_t, 3> undecodableCompute{0xbe842104u, 0xf1949f05u, 0x00060018u};
+    ComputeProgramHeader compute;
+    InitComputeProgramHeader(compute, undecodableCompute.data(), sizeof(undecodableCompute));
+    const auto computeLog = RegisterAndSettle(compute.shader);
+    Require(Occurrences(computeLog, deferral) == 1 && computeLog.find("MIMG") != std::string::npos, "an undecodable registered compute shader was not deferred exactly once");
+
+    alignas(256) static constexpr std::array<std::uint32_t, 2> barrierCode{0xbf8a0000u, 0xbf810000u};
+    struct VertexHeader {
+        Shader shader{};
+        std::array<ShaderRegister, 4> registers{};
+        std::array<ShaderRegister, 3> context{{{0x1ff, 64}, {0x2ab, 4}, {0x2ce, 0}}};
+        ShaderSpecialRegs specials{{0x25b, 0x8040}, {0x2d5, 0}, 0, {}, {}, {0x29b, 2}, {0x260, 0}};
+        ShaderUserData userData{};
+    } vertex;
+    const auto vertexAddress = reinterpret_cast<std::uintptr_t>(barrierCode.data());
+    vertex.shader.file_header = 0x34333231u;
+    vertex.shader.version = 0x18;
+    vertex.shader.header_size = sizeof(vertex);
+    vertex.shader.shader_size = sizeof(barrierCode);
+    vertex.shader.code = barrierCode.data();
+    vertex.shader.type = 2;
+    vertex.shader.user_data = &vertex.userData;
+    vertex.shader.sh_registers = vertex.registers.data();
+    vertex.shader.num_sh_registers = vertex.registers.size();
+    vertex.shader.cx_registers = vertex.context.data();
+    vertex.shader.num_cx_registers = vertex.context.size();
+    vertex.shader.specials = &vertex.specials;
+    vertex.registers = {{{0xc8, static_cast<std::uint32_t>(vertexAddress >> 8u)}, {0xc9, static_cast<std::uint32_t>(vertexAddress >> 40u)}, {0x8a, 0x622c0187}, {0x8b, 5u << 19u}}};
+    const auto vertexLog = RegisterAndSettle(vertex.shader);
+    Require(Occurrences(vertexLog, "its s_barrier depends on draw routing") == 1, "an unrouted s_barrier vertex shader was not deferred exactly once");
+
+    alignas(256) static constexpr std::array<std::uint32_t, 3> undecodablePixel{0xbe842104u, 0xf1949f05u, 0x00060018u};
+    struct PixelHeader {
+        Shader shader{};
+        std::array<ShaderRegister, 3> registers{};
+        ShaderSpecialRegs specials{};
+    } pixel;
+    const auto pixelAddress = reinterpret_cast<std::uintptr_t>(undecodablePixel.data());
+    pixel.shader.file_header = 0x34333231u;
+    pixel.shader.version = 0x18;
+    pixel.shader.header_size = sizeof(pixel);
+    pixel.shader.shader_size = sizeof(undecodablePixel);
+    pixel.shader.code = undecodablePixel.data();
+    pixel.shader.type = 1;
+    pixel.shader.sh_registers = pixel.registers.data();
+    pixel.shader.num_sh_registers = pixel.registers.size();
+    pixel.shader.specials = &pixel.specials;
+    pixel.registers = {{{0x008, static_cast<std::uint32_t>(pixelAddress >> 8u)}, {0x009, static_cast<std::uint32_t>(pixelAddress >> 40u)}, {0x00b, (31u << 1u) | (1u << 27u)}}};
+    const auto pixelLog = RegisterAndSettle(pixel.shader);
+    Require(Occurrences(pixelLog, deferral) == 1 && pixelLog.find("MIMG") != std::string::npos, "an undecodable pixel shader with an invalid user SGPR count was not deferred exactly once");
+}
+
+void BackgroundMalformedProgram() {
+    alignas(256) static constexpr std::array<std::uint32_t, 1> code{0xbf800000u};
+    ComputeProgramHeader header;
+    InitComputeProgramHeader(header, code.data(), sizeof(code));
+    AgcDriverRegisterShader_nid_postfix(&header.shader);
+    SubmitComputeProgram(header);
+    ExpectFailure([] { AgcDriverWaitIdle_nid_postfix(); }, "before s_endpgm");
+    ExpectFailure([] { AgcDriverShutdown_nid_postfix(); }, "before s_endpgm");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -2171,6 +2280,19 @@ int main(int argc, char** argv) {
 #endif
         const std::string_view abiMode = argc == 2 ? argv[1] : "";
         const bool abiDeferred = abiMode == "--abi-deferred-compute" || abiMode == "--abi-deferred-concurrent" || abiMode == "--abi-deferred-pixel" || abiMode == "--abi-deferred-stages" || abiMode == "--abi-deferred-rectangle" || abiMode == "--abi-deferred-undecodable-state" || abiMode == "--abi-deferred-registration-failure" || abiMode == "--abi-deferred-vertex-inputs" || abiMode == "--abi-deferred-rectangle-pairs" || abiMode == "--abi-deferred-background-draw" || abiMode == "--abi-deferred-background-progress" || abiMode == "--abi-deferred-background-close";
+        if (abiMode == "--background-program-checks") {
+            if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
+            BackgroundProgramChecks();
+            AgcDriverShutdown_nid_postfix();
+            std::cout << "background program check tests passed\n";
+            return 0;
+        }
+        if (abiMode == "--background-malformed-program") {
+            if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
+            BackgroundMalformedProgram();
+            std::cout << "background malformed program tests passed\n";
+            return 0;
+        }
         if (abiMode == "--undrawn-graphics-plans") {
             if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
             UndrawnGraphicsPlans();
