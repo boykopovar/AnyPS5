@@ -25,4 +25,5 @@ public:
 
 std::string HostConfirmationText(const std::string& url);
 
+extern "C" OpenUrlGateOutcome SystemServiceOpenHostUrl_nid_no_patch(const char* url, const char* caller);
 extern "C" void SystemServiceSetUrlHandlers_nid_no_patch(IUrlLauncher* launcher, IUrlConfirmation* confirmation, IUrlClock* clock);
