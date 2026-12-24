@@ -21,8 +21,9 @@ using namespace ShaderRecompiler;
 constexpr std::uint32_t DsAddU64 = 0xd9000000u;
 constexpr std::uint32_t DsAddU32Hi = 0xd8000004u;
 constexpr std::uint32_t DsIncU32Hi = 0xd80c0004u;
-// ds_add_u32 on dword 4, the trailing dword of a five dword LDS: the only dword outside the 64-bit pairs
 constexpr std::uint32_t DsAddU32Trailing = 0xd8000010u;
+constexpr std::uint32_t DsAddU32Runtime = 0xd8000000u;
+constexpr std::uint32_t DsOperand32Runtime = 0x00000400u;
 constexpr std::uint32_t DsOperands = 0x00000201u;
 constexpr std::uint32_t DsOperand32 = 0x00000401u;
 constexpr std::uint32_t FlatAtomicAddU32 = 0xdcc90000u;
@@ -426,13 +427,17 @@ void CheckNativeSharedInt64() {
     const auto oddLdsWords = RecompileProgram(makeCode({DsAddU64, DsOperands, DsAddU32Hi, DsOperand32}), false, true, 32u, 32u, false, 0x00010600u, 5u);
     VerifyExplicitLayout(oddLdsWords, "native odd-sized LDS");
     const auto oddLds = Scan(oddLdsWords);
-    // dword 1 lies inside a pair, so the constant address folds the trailing-dword fallback away and both atomics go through 64-bit CAS
     Require(oddLds.elects == 0 && oddLds.releases == 0 && oddLds.storeReleases == 0 && oddLds.exchanges >= 2 && oddLds.adds == 0, "native odd-sized LDS did not serialize the paired 32-bit atomic through 64-bit CAS");
 
     const auto oddTrailingWords = RecompileProgram(makeCode({DsAddU64, DsOperands, DsAddU32Trailing, DsOperand32}), false, true, 32u, 32u, false, 0x00010600u, 5u);
     VerifyExplicitLayout(oddTrailingWords, "native odd-sized LDS trailing dword");
     const auto oddTrailing = Scan(oddTrailingWords);
     Require(oddTrailing.elects == 0 && oddTrailing.releases == 0 && oddTrailing.storeReleases == 0 && oddTrailing.exchanges >= 1 && oddTrailing.adds == 1, "native odd-sized LDS did not keep the trailing 32-bit atomic fallback");
+
+    const auto oddRuntimeWords = RecompileProgram(makeCode({DsAddU64, DsOperands, DsAddU32Runtime, DsOperand32Runtime}), false, true, 32u, 32u, false, 0x00010600u, 5u);
+    VerifyExplicitLayout(oddRuntimeWords, "native odd-sized LDS run-time address");
+    const auto oddRuntime = Scan(oddRuntimeWords);
+    Require(oddRuntime.elects == 0 && oddRuntime.releases == 0 && oddRuntime.storeReleases == 0 && oddRuntime.exchanges >= 2 && oddRuntime.adds == 1, "native odd-sized LDS with a run-time address did not keep both the paired CAS and the trailing 32-bit atomic fallback");
 
     const auto plainMixedWords = RecompileProgram(makeCode({DsAddU64, DsOperands, 0xd8340000u, 0x00000100u, 0xd8d80000u, 0x0a000001u, 0xd8000004u, 0x00000a01u}), false, true);
     VerifyExplicitLayout(plainMixedWords, "native 64-bit + plain LDS load/store + 32-bit atomic");
