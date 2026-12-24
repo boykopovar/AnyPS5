@@ -92,7 +92,7 @@ public:
     void SetName(std::string name) { m_name = std::move(name); }
     std::uint64_t DroppedPendingEvents() const { return m_droppedPendingEvents; }
 
-    int AddEvent(const KernelEqueueEvent& event);
+    int AddEvent(const KernelEqueueEvent& event, bool onlyNew = false);
     int TriggerEvent(uintptr_t ident, int16_t filter, void* triggerData);
     int DeleteEvent(uintptr_t ident, int16_t filter);
     bool HasEvent(uintptr_t ident, int16_t filter);
@@ -155,9 +155,11 @@ KernelEqueueRef FindKqueueDescriptor(int descriptor);
 extern "C" void RegisterDescriptorCloseObserver_nid_no_patch(void (*observer)(int descriptor));
 std::optional<bool> KqueueReadable(int descriptor);
 KernelEqueueEvent EqueueDescriptorEvent(int descriptor, int16_t filter, uint16_t flags, void* udata);
+bool EqueueRegularFile(int descriptor);
+KernelEqueueEvent EqueueFileEvent(int descriptor, int16_t filter, uint16_t flags, void* udata);
 void RequireVnodeNotes(uint32_t fflags);
 void SetVnodeNotes(KernelEqueueEvent& event, uint32_t fflags);
-int AddVnodeEvent(const KernelEqueueRef& queue, int descriptor, uint32_t fflags, uint16_t flags, void* udata);
+int AddVnodeEvent(const KernelEqueueRef& queue, int descriptor, uint32_t fflags, uint16_t flags, void* udata, bool enabled = true);
 extern "C" {
 
 KernelEqueueRef EqueuePin_nid_postfix(KernelEqueue eq);
