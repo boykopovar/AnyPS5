@@ -958,52 +958,88 @@ void frameSegment(
     std::vector<std::pair<std::size_t, std::size_t>> reserved;
     std::vector<bool> starts(seg.size());
     const auto retarget = [&](std::set<std::uint8_t>& copies, const std::size_t at, const DecodedInstructionInfo& info) {
+        if (copies.empty()) return;
+        const auto op = info.Opcode;
+        const auto rex = info.RexPrefix;
+        for (auto prefix = at; prefix <= at + info.OpcodeOffset && prefix < seg.size(); ++prefix)
+            if (seg[prefix] == 0xc4 || seg[prefix] == 0xc5 || seg[prefix] == 0x62 || seg[prefix] == 0x8f) {
+                copies.clear();
+                return;
+            }
         if (!info.HasModRm) {
-            if (!info.IsTwoByteOpcode && info.Opcode >= 0xb8 && info.Opcode <= 0xbf) copies.erase(static_cast<std::uint8_t>((info.Opcode & 7) | ((info.RexPrefix & 1) << 3)));
-            if (!info.IsTwoByteOpcode && (info.Opcode == 0x98 || info.Opcode == 0x99)) copies.erase(info.Opcode == 0x98 ? 0 : 2);
+            const bool keeps = !info.IsTwoByteOpcode && ((op >= 0x50 && op <= 0x57) || op == 0x68 || op == 0x6a || (op == 0x90 && (rex & 1) == 0) || op == 0xa8 || op == 0xa9 || op == 0x3c || op == 0x3d || op == 0x24 || op == 0x25);
+            if (keeps) return;
+            if (!info.IsTwoByteOpcode && op >= 0xb0 && op <= 0xbf) {
+                copies.erase(static_cast<std::uint8_t>((op & 7) | ((rex & 1) << 3)));
+                return;
+            }
+            copies.clear();
             return;
         }
-        const auto modrm = seg[at + info.ModRmOffset];
-        const auto reg = static_cast<std::uint8_t>(((modrm >> 3) & 7) | ((info.RexPrefix & 4) << 1));
-        const auto rm = static_cast<std::uint8_t>((modrm & 7) | ((info.RexPrefix & 1) << 3));
+        const auto modrm = info.ModRmByte;
+        const auto form = (modrm >> 3) & 7;
+        const auto reg = static_cast<std::uint8_t>(form | ((rex & 4) << 1));
+        const auto rm = static_cast<std::uint8_t>((modrm & 7) | ((rex & 1) << 3));
         const bool direct = (modrm >> 6) == 3;
-        const auto op = info.Opcode;
+        const bool narrow = legacyPp(seg.data() + at, Insn{at, info.Length, info}) == 1;
+        bool known = true;
         std::optional<std::uint8_t> written;
         std::optional<std::uint8_t> source;
         if (!info.IsTwoByteOpcode) {
-            if (op == 0x8b || op == 0x8a || op == 0x63) {
+            if (op == 0x8b || op == 0x63) {
                 written = reg;
-                if (direct && op != 0x8a) source = rm;
-            } else if (op == 0x8d) {
+                if (direct) source = rm;
+            } else if (op == 0x8a || op == 0x8d) {
                 written = reg;
-            } else if ((op == 0x89 || op == 0x88) && direct) {
-                written = rm;
-                if (op == 0x89) source = reg;
-            } else if (op < 0x40 && (op & 7) < 4 && (op >> 3) != 4 && (op >> 3) != 7) {
-                if ((op & 2) != 0) written = reg;
-                else if (direct) written = rm;
-            } else if ((op == 0x80 || op == 0x81 || op == 0x83) && direct && ((modrm >> 3) & 7) != 4 && ((modrm >> 3) & 7) != 7) {
-                written = rm;
+            } else if (op == 0x88 || op == 0x89) {
+                if (direct) written = rm;
+                if (direct && op == 0x89) source = reg;
+            } else if (op < 0x40 && (op & 7) < 4) {
+                if ((op >> 3) == 4 || (op >> 3) == 7) {
+                } else if ((op & 2) != 0) {
+                    written = reg;
+                } else if (direct) {
+                    written = rm;
+                }
+            } else if (op == 0x84 || op == 0x85) {
+            } else if (op == 0x80 || op == 0x81 || op == 0x83) {
+                if (direct && form != 4 && form != 7) written = rm;
+            } else if (op == 0xc6 || op == 0xc7) {
+                if (direct) written = rm;
             } else if (op == 0xf6 || op == 0xf7) {
-                const auto form = (modrm >> 3) & 7;
                 if (form >= 4) {
                     copies.erase(0);
                     copies.erase(2);
                 } else if (form >= 2 && direct) {
                     written = rm;
                 }
-            } else if ((op == 0xc0 || op == 0xc1 || op == 0xd0 || op == 0xd1 || op == 0xd2 || op == 0xd3 || op == 0x87 || op == 0x86) && direct) {
-                written = rm;
-                if (op == 0x87 || op == 0x86) copies.erase(reg);
-            } else if ((op == 0xfe || op == 0xff) && direct && ((modrm >> 3) & 7) < 2) {
-                written = rm;
+            } else if (op == 0xfe || op == 0xff) {
+                if (form < 2) {
+                    if (direct) written = rm;
+                } else if (form != 6) {
+                    known = false;
+                }
+            } else if (op == 0xc0 || op == 0xc1 || (op >= 0xd0 && op <= 0xd3)) {
+                if (direct) written = rm;
+            } else {
+                known = false;
             }
-        } else if (op == 0xb6 || op == 0xb7 || op == 0xbe || op == 0xbf || op == 0xaf || (op >= 0x40 && op <= 0x4f)) {
+        } else if (op == 0xb6 || op == 0xb7 || op == 0xbe || op == 0xbf) {
             written = reg;
             if (direct && (op == 0xb6 || op == 0xb7)) source = rm;
+        } else if (op >= 0x40 && op <= 0x4f) {
+            written = reg;
+        } else if (op >= 0x90 && op <= 0x9f) {
+            if (direct) written = rm;
+        } else if (op != 0x1f) {
+            known = false;
+        }
+        if (!known) {
+            copies.clear();
+            return;
         }
         if (!written) return;
-        if (source && copies.count(*source) != 0) copies.insert(*written);
+        if (source && !narrow && copies.contains(*source)) copies.insert(*written);
         else copies.erase(*written);
     };
     std::vector<std::tuple<std::size_t, std::uint64_t, std::optional<std::uint64_t>, std::set<std::uint8_t>>> tableLoads;
@@ -1043,6 +1079,7 @@ void frameSegment(
         if (!info.IsTwoByteOpcode && info.FlowKind == ControlFlowKind::Sequential) {
             if (info.Opcode == 0x3c || (info.Opcode == 0x80 && register7) || (info.Opcode == 0x83 && register7 && seg[at + info.Length - 1] < 0x80)) compared = immediate(1);
             else if (info.Opcode == 0x3d || (info.Opcode == 0x81 && register7)) compared = immediate(word ? 2 : 4);
+            if (compared && info.Opcode == 0x80 && info.RexPrefix == 0 && (info.ModRmByte & 7) >= 4) compared.reset();
             if (compared) comparedRegister = info.HasModRm ? static_cast<std::uint8_t>((info.ModRmByte & 7) | ((info.RexPrefix & 1) << 3)) : std::uint8_t{0};
         }
         if (compared && *compared >= 4096) compared.reset();
