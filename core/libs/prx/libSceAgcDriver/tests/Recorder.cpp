@@ -3110,6 +3110,74 @@ void storeRunTests(const Device& device, Recorder& recorder) {
 
 std::atomic<std::uint64_t> multisampleUseWalks{0};
 
+struct SettleWaitFailure {
+    PFN_vkGetDeviceProcAddr resolve;
+    VkDevice device = VK_NULL_HANDLE;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkResult result = VK_SUCCESS;
+    VkResult submitResult = VK_SUCCESS;
+    VkResult idleResult = VK_SUCCESS;
+    std::uint64_t timeout = 0;
+    unsigned waits = 0;
+    unsigned submits = 0;
+    unsigned idles = 0;
+    unsigned destroys = 0;
+    unsigned frees = 0;
+};
+
+SettleWaitFailure* settleWaitFailure = nullptr;
+
+VKAPI_ATTR VkResult VKAPI_CALL settleWaitForFences(VkDevice device, std::uint32_t count, const VkFence* fences, VkBool32 all, std::uint64_t timeout) {
+    auto& failure = *settleWaitFailure;
+    if (failure.result != VK_SUCCESS) {
+        failure.timeout = timeout;
+        ++failure.waits;
+        return failure.result;
+    }
+    return reinterpret_cast<PFN_vkWaitForFences>(failure.resolve(device, "vkWaitForFences"))(device, count, fences, all, timeout);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL settleQueueSubmit(VkQueue queue, std::uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
+    auto& failure = *settleWaitFailure;
+    if (failure.submitResult != VK_SUCCESS) {
+        ++failure.submits;
+        return failure.submitResult;
+    }
+    if (failure.result != VK_SUCCESS) return VK_SUCCESS;
+    return reinterpret_cast<PFN_vkQueueSubmit>(failure.resolve(failure.device, "vkQueueSubmit"))(queue, count, submits, fence);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL settleQueueWaitIdle(VkQueue queue) {
+    auto& failure = *settleWaitFailure;
+    if (failure.idleResult != VK_SUCCESS) {
+        ++failure.idles;
+        return failure.idleResult;
+    }
+    return reinterpret_cast<PFN_vkQueueWaitIdle>(failure.resolve(failure.device, "vkQueueWaitIdle"))(queue);
+}
+
+VKAPI_ATTR void VKAPI_CALL settleDestroyBuffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* allocator) {
+    auto& failure = *settleWaitFailure;
+    if (buffer == failure.buffer) ++failure.destroys;
+    reinterpret_cast<PFN_vkDestroyBuffer>(failure.resolve(device, "vkDestroyBuffer"))(device, buffer, allocator);
+}
+
+VKAPI_ATTR void VKAPI_CALL settleFreeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* allocator) {
+    auto& failure = *settleWaitFailure;
+    if (memory == failure.memory) ++failure.frees;
+    reinterpret_cast<PFN_vkFreeMemory>(failure.resolve(device, "vkFreeMemory"))(device, memory, allocator);
+}
+
+PFN_vkVoidFunction VKAPI_CALL settleWaitDeviceProc(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkWaitForFences") == 0) return reinterpret_cast<PFN_vkVoidFunction>(settleWaitForFences);
+    if (std::strcmp(name, "vkQueueSubmit") == 0) return reinterpret_cast<PFN_vkVoidFunction>(settleQueueSubmit);
+    if (std::strcmp(name, "vkQueueWaitIdle") == 0) return reinterpret_cast<PFN_vkVoidFunction>(settleQueueWaitIdle);
+    if (std::strcmp(name, "vkDestroyBuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(settleDestroyBuffer);
+    if (std::strcmp(name, "vkFreeMemory") == 0) return reinterpret_cast<PFN_vkVoidFunction>(settleFreeMemory);
+    return settleWaitFailure->resolve(device, name);
+}
+
 #ifdef _WIN32
 bool deferredSettleTests(const Device& device) {
     using namespace AgcDriver::GuestMemory;
@@ -3415,48 +3483,6 @@ bool settleWriteOrderTests(const Device& device) {
     return true;
 }
 
-struct SettleWaitFailure {
-    PFN_vkGetDeviceProcAddr resolve;
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkResult result = VK_SUCCESS;
-    std::uint64_t timeout = 0;
-    unsigned waits = 0;
-    unsigned destroys = 0;
-    unsigned frees = 0;
-};
-
-SettleWaitFailure* settleWaitFailure = nullptr;
-
-VKAPI_ATTR VkResult VKAPI_CALL settleWaitForFences(VkDevice device, std::uint32_t count, const VkFence* fences, VkBool32 all, std::uint64_t timeout) {
-    auto& failure = *settleWaitFailure;
-    if (failure.result != VK_SUCCESS) {
-        failure.timeout = timeout;
-        ++failure.waits;
-        return failure.result;
-    }
-    return reinterpret_cast<PFN_vkWaitForFences>(failure.resolve(device, "vkWaitForFences"))(device, count, fences, all, timeout);
-}
-
-VKAPI_ATTR void VKAPI_CALL settleDestroyBuffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* allocator) {
-    auto& failure = *settleWaitFailure;
-    if (buffer == failure.buffer) ++failure.destroys;
-    reinterpret_cast<PFN_vkDestroyBuffer>(failure.resolve(device, "vkDestroyBuffer"))(device, buffer, allocator);
-}
-
-VKAPI_ATTR void VKAPI_CALL settleFreeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* allocator) {
-    auto& failure = *settleWaitFailure;
-    if (memory == failure.memory) ++failure.frees;
-    reinterpret_cast<PFN_vkFreeMemory>(failure.resolve(device, "vkFreeMemory"))(device, memory, allocator);
-}
-
-PFN_vkVoidFunction VKAPI_CALL settleWaitDeviceProc(VkDevice device, const char* name) {
-    if (std::strcmp(name, "vkWaitForFences") == 0) return reinterpret_cast<PFN_vkVoidFunction>(settleWaitForFences);
-    if (std::strcmp(name, "vkDestroyBuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(settleDestroyBuffer);
-    if (std::strcmp(name, "vkFreeMemory") == 0) return reinterpret_cast<PFN_vkVoidFunction>(settleFreeMemory);
-    return settleWaitFailure->resolve(device, name);
-}
-
 bool settleWaitFailureTests(const Device& device) {
     using namespace AgcDriver::GuestMemory;
     auto context = device.GetContext();
@@ -3466,7 +3492,9 @@ bool settleWaitFailureTests(const Device& device) {
     PrepareImportWatch(context);
     if (!settledImportsWatchPrivate(context)) return false;
     ClearHostImports(context.device);
-    SettleWaitFailure failure{context.deviceProc};
+    SettleWaitFailure failure{};
+    failure.resolve = context.deviceProc;
+    failure.device = context.device;
     settleWaitFailure = &failure;
     context.deviceProc = settleWaitDeviceProc;
     context.functions = nullptr;
@@ -4256,6 +4284,105 @@ bool settleInitialDccCommitterTests(const Device& device) {
     return passed;
 }
 #endif
+
+bool dmaBufSettleFailureTests(const Device& device) {
+#ifndef __linux__
+    static_cast<void>(device);
+    std::cout << "skipped, dma-buf imports require Linux\n";
+    return false;
+#else
+    using namespace AgcDriver::GuestMemory;
+    const auto& base = device.GetContext();
+    if (!base.dmaBufImport) {
+        std::cout << "skipped, dma-buf host imports are unavailable\n";
+        return false;
+    }
+    const int fd = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        std::cout << "skipped, /dev/udmabuf cannot be opened\n";
+        return false;
+    }
+    close(fd);
+    constexpr std::uint64_t unit = 65536;
+    constexpr std::size_t bytes = 32 * unit;
+    std::unique_lock gpu(GpuMutex());
+    PrepareImportWatch(base);
+    ClearHostImports(base.device);
+    SettleWaitFailure failure{};
+    failure.resolve = base.deviceProc;
+    failure.device = base.device;
+    struct Backing {
+        const Context& base;
+        SettleWaitFailure& failure;
+        void* block = nullptr;
+        std::int64_t physical = -1;
+        ~Backing() {
+            failure.result = VK_SUCCESS;
+            failure.submitResult = VK_SUCCESS;
+            failure.idleResult = VK_SUCCESS;
+            settleWaitFailure = nullptr;
+            try {
+                ClearHostImports(base.device);
+            } catch (const std::exception& error) {
+                std::cerr << "dma-buf settle failure cleanup did not finish: " << error.what() << '\n';
+            }
+            if (block != nullptr) sceKernelMunmap(reinterpret_cast<std::uint64_t>(block), bytes);
+            if (physical >= 0) sceKernelReleaseDirectMemory(physical, bytes);
+        }
+    } backing{base, failure};
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, bytes, unit, 0, &backing.physical) == 0, "allocate the dma-buf settle failure backing");
+    Require(sceKernelMapDirectMemory(&backing.block, bytes, 0x33, 0, backing.physical, unit) == 0, "map the dma-buf settle failure backing");
+    std::memset(backing.block, 0x11, bytes);
+    const auto address = reinterpret_cast<std::uint64_t>(backing.block);
+    const auto* import = HostImportFor(base, address, bytes);
+    if (import == nullptr || !import->dmaBuf) {
+        std::cout << "skipped, the device does not import direct memory through dma-buf\n";
+        return false;
+    }
+    ClearHostImports(base.device);
+    auto context = base;
+    std::mutex settleMutex;
+    context.deviceProc = settleWaitDeviceProc;
+    context.functions = nullptr;
+    context.settleQueue = base.queue;
+    context.settlePool = base.pool;
+    context.settleFamily = base.queueFamily;
+    context.settleQueueMutex = &settleMutex;
+    settleWaitFailure = &failure;
+    struct Case {
+        VkResult waitResult;
+        VkResult submitResult;
+        VkResult idleResult;
+        const char* message;
+    };
+    const Case cases[] = {
+        {VK_ERROR_DEVICE_LOST, VK_SUCCESS, VK_ERROR_DEVICE_LOST, "AGC graphics: vkWaitForFences (settle): Vulkan result -4"},
+        {VK_SUCCESS, VK_ERROR_DEVICE_LOST, VK_SUCCESS, "AGC graphics: vkQueueSubmit (settle): Vulkan result -4"},
+        {VK_ERROR_OUT_OF_HOST_MEMORY, VK_SUCCESS, VK_ERROR_DEVICE_LOST, "AGC graphics: vkQueueWaitIdle (settle): Vulkan result -4"},
+    };
+    for (const auto& item : cases) {
+        failure.result = item.waitResult;
+        failure.submitResult = item.submitResult;
+        failure.idleResult = item.idleResult;
+        failure.waits = failure.submits = failure.idles = 0;
+        std::string error;
+        try {
+            static_cast<void>(HostImportFor(context, address, bytes));
+        } catch (const std::exception& caught) {
+            error = caught.what();
+        }
+        failure.result = VK_SUCCESS;
+        failure.submitResult = VK_SUCCESS;
+        failure.idleResult = VK_SUCCESS;
+        Require(error == item.message, std::string("a dma-buf settle failure reported '") + error + "' instead of '" + item.message + "'");
+        Check(base.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(base.device), "vkDeviceWaitIdle after an injected settle failure");
+        ClearHostImports(base.device);
+    }
+    std::cout << "dma-buf settle failures preserve device loss and its first failing step\n";
+    return true;
+#endif
+}
+
 
 bool multisampleUseCollectTests(const Device& device) {
     using namespace AgcDriver::GuestMemory;
@@ -23434,6 +23561,9 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--idle-publish-dmabuf-wait-only") {
             return idlePublishDmaBufWaitTests(device, recorder) ? 0 : 77;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--dma-buf-settle-failure-only") {
+            return dmaBufSettleFailureTests(device) ? 0 : 77;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--idle-publish-wait-only") {
             if (!AgcDriver::Graphics::UnitShadowEnabled() || device.GetContext().hostImportAlignment == 0) {

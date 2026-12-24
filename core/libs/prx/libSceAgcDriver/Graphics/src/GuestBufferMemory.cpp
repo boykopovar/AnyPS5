@@ -1512,7 +1512,13 @@ const char* settleImport(const Context& context, HostImports& state, const HostI
         return nullptr;
     };
     const char* step = run();
-    if (step != nullptr) context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.settleQueue);
+    if (step != nullptr) {
+        const VkResult idle = context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.settleQueue);
+        if (result != VK_ERROR_DEVICE_LOST && idle == VK_ERROR_DEVICE_LOST) {
+            result = idle;
+            step = "vkQueueWaitIdle (settle)";
+        }
+    }
     if (alias != VK_NULL_HANDLE) context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, alias, nullptr);
     if (step == nullptr) settledImports.fetch_add(1, std::memory_order_relaxed);
     return step;
@@ -3144,6 +3150,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
             entry.memory = VK_NULL_HANDLE;
             entry.chunk.reset();
             if (dmaBufOnly) {
+                if (result == VK_ERROR_DEVICE_LOST) Check(result, step);
                 char message[160];
                 std::snprintf(message, sizeof(message), "AGC graphics: dma-buf import of 0x%llx+0x%llx failed at %s (%d)", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), step, static_cast<int>(result));
                 throw DmaBufImportFailure(message);
@@ -3158,6 +3165,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
 #ifdef _WIN32
         GuestArena::GuestArenaUnmapAlias_nid_postfix(std::exchange(entry.alias, nullptr));
 #endif
+        if (result == VK_ERROR_DEVICE_LOST) Check(result, step);
         std::fprintf(stderr, "[gpu] host import of 0x%llx+0x%llx failed at %s (%d); falling back to copies, requested by %s\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), step, static_cast<int>(result), ImportRequesterName(requester));
         const bool exhausted = result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY;
         if (std::string_view(step) == "vkAllocateMemory") {
