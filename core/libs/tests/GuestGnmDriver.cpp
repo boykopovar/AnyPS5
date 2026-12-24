@@ -348,6 +348,26 @@ void TestSubmitValidation() {
     check(ThrowsRuntimeError([&] { sceGnmSubmitCommandBuffers(1, typeZeroDcbs, typeZeroBytes, nullptr, nullptr); }), "a type-0 packet was accepted");
 }
 
+void TestFlipReservations() {
+    constexpr int InvalidReservation = static_cast<int>(0x80d11080u);
+    constexpr int FlipRequestFailed = static_cast<int>(0x8029000au);
+    std::array<std::uint32_t, 64> reserve{};
+    reserve[0] = 0xc03e1000u;
+    std::uint32_t* dcbs[] = {reserve.data()};
+    const std::uint32_t bytes[] = {static_cast<std::uint32_t>(sizeof(reserve))};
+    const auto refuse = [&](std::uint32_t kind, int expected, const char* what) {
+        reserve[1] = kind;
+        const auto before = reserve;
+        check(sceGnmSubmitAndFlipCommandBuffers(1, dcbs, bytes, nullptr, nullptr, 0, 0, 0, 0) == expected, what);
+        check(reserve == before, std::string(what) + " wrote the command buffer");
+    };
+    refuse(0x68750779u, InvalidReservation, "an unknown flip reservation kind was accepted");
+    refuse(0x68750777u, FlipRequestFailed, "a flip reservation without a registered display buffer was accepted");
+    refuse(0x68750778u, FlipRequestFailed, "a labeled flip reservation without a registered display buffer was accepted");
+    refuse(0x68750780u, FlipRequestFailed, "an interrupt flip reservation without a registered display buffer was accepted");
+    refuse(0x68750781u, FlipRequestFailed, "a labeled interrupt flip reservation without a registered display buffer was accepted");
+}
+
 alignas(256) std::array<std::uint32_t, 4> Label{};
 
 void TestFillerSubmit() {
@@ -460,6 +480,7 @@ int main() {
         TestUnwritableBuffers();
         TestResourceRegistration();
         TestSubmitValidation();
+        TestFlipReservations();
         TestWorkloads();
         TestFillerSubmit();
         LibcRunShutdown_nid_postfix();

@@ -20,6 +20,7 @@ int APS5_VABI sceVideoOutSubmitFlip(int handle, int index, int flipMode, int64_t
 int APS5_VABI sceVideoOutUnregisterBuffers(int handle, int setIndex);
 int APS5_VABI sceVideoOutGetBufferLabelAddress(int handle, uintptr_t* address);
 uintptr_t VideoOutBufferLabelAddress_nid_postfix(int handle);
+bool VideoOutBufferRegistered_nid_postfix(int handle, int index);
 
 }
 
