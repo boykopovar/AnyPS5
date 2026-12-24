@@ -348,7 +348,7 @@ int main(int argc, char** argv) {
                 state.blends.clear();
             };
             if (mode == "--pooled-fault") {
-                Require(AgcDriver::VulkanDeviceTestAccess::ContextOf(*device).functions->cmdBeginRendering == CountBeginRendering, "dynamic rendering is not counted");
+                Require(binds.beginRendering.has_value() && binds.endRendering.has_value(), "dynamic rendering is not counted");
                 const auto idle = [&] {
                     std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
                     device->WaitIdle();
