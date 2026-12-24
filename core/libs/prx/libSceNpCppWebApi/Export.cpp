@@ -1200,6 +1200,7 @@ struct ArenaVectorBodyRecord {
 
 static std::unordered_map<const void*, ArenaVectorBodyRecord> g_arenaVectorBodies;
 static std::uint64_t g_nextArenaGeneration = 1;
+static std::size_t g_pendingArenaUnmaps = 0;
 
 struct ReleasedArenaRange {
     std::uintptr_t base;
@@ -1257,6 +1258,24 @@ static bool ReleasedArenaAddressLocked(const void* object) {
         if (ArenaAddressInside(address, reinterpret_cast<const void*>(range.base), range.size)) return true;
     }
     return false;
+}
+
+static bool PendingArenaUnmapLocked(const void* object) {
+    const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(object);
+    for (const std::unique_ptr<LibContextState>& owned : g_libContextOwned) {
+        const LibContextState* state = owned.get();
+        if (state->magic != LibContextMagic || !state->destroyed || state->mapping == nullptr) continue;
+        if (ArenaAddressInside(address, state->mapping, state->mappingSize)) return true;
+    }
+    return false;
+}
+
+static bool ReleasedArenaDeadLocked(const void* object) {
+    if (object == nullptr) return false;
+    if (g_pendingArenaUnmaps != 0 && PendingArenaUnmapLocked(object)) return true;
+    if (!ReleasedArenaAddressLocked(object)) return false;
+    VirtualQueryInfo info{};
+    return sceKernelVirtualQuery(object, 0, &info, sizeof(info)) != 0;
 }
 
 static LibContextState* ArenaOwnerLocked(const void* object) {
@@ -1374,21 +1393,29 @@ static bool LibContextDrainPendingLocked(void* libContext) {
 struct ArenaVectorContents {
     std::vector<IntrusivePtr> pointers;
     std::vector<CommonString> strings;
+    LibContextState* pending = nullptr;
 };
 
-static void SnapshotArenaVectorBodiesLocked(LibContextState* state, ArenaVectorContents* contents);
+static bool SnapshotArenaVectorBodiesLocked(LibContextState* state, ArenaVectorContents* contents);
+static void ReleaseDeferredArena(LibContextState* state);
 static void ResetString(CommonString* self);
 
 static void ReleaseArenaVectorContents(ArenaVectorContents& contents) {
     for (IntrusivePtr& element : contents.pointers) ReleaseIntrusivePtr(&element, 0x00, nullptr);
     for (CommonString& element : contents.strings) ResetString(&element);
+    if (contents.pending != nullptr) ReleaseDeferredArena(contents.pending);
+    contents.pending = nullptr;
 }
 
 static void DestroyLibContextLocked(LibContextState* state, ArenaVectorContents* contents) {
     state->destroyed = true;
     DetachLibContextLocked(state);
     g_libContextDestroyed.notify_all();
-    if (contents != nullptr) SnapshotArenaVectorBodiesLocked(state, contents);
+    if (contents != nullptr && !SnapshotArenaVectorBodiesLocked(state, contents)) {
+        ++g_pendingArenaUnmaps;
+        contents->pending = state;
+        return;
+    }
     std::unique_ptr<LibContextState> owned = TakeLibContextOwnedLocked(state);
     ReleaseLibContextArena(state);
 }
@@ -2048,7 +2075,7 @@ static void ReleaseIntrusivePtr(IntrusivePtr* self, const std::size_t referenceC
             held = ArenaOwnerLocked(self->object);
             if (held != nullptr) {
                 ++held->operations;
-            } else if (ReleasedArenaAddressLocked(self->object)) {
+            } else if (ReleasedArenaDeadLocked(self->object)) {
                 self->object = nullptr;
                 self->deleter = nullptr;
                 return;
@@ -2703,28 +2730,89 @@ static void ForgetArenaVectorBody(const void* body) {
     g_arenaVectorBodies.erase(body);
 }
 
-static void SnapshotArenaVectorBodiesLocked(LibContextState* state, ArenaVectorContents* contents) {
-    for (auto it = g_arenaVectorBodies.begin(); it != g_arenaVectorBodies.end(); ++it) {
-        if (it->second.state != state) continue;
-        const auto* body = static_cast<const VectorBody*>(it->first);
-        const std::int32_t elementKind = it->second.elementKind;
-        it->second.state = nullptr;
+static bool SnapshotArenaVectorBodiesLocked(LibContextState* state, ArenaVectorContents* contents) {
+    std::size_t pointerCount = 0;
+    std::size_t stringCount = 0;
+    for (const auto& entry : g_arenaVectorBodies) {
+        if (entry.second.state != state) continue;
+        const auto* body = static_cast<const VectorBody*>(entry.first);
+        if (body->elements == nullptr) continue;
+        if (entry.second.elementKind == 1) pointerCount += static_cast<std::size_t>(body->size);
+        else if (entry.second.elementKind == 2) stringCount += static_cast<std::size_t>(body->size);
+    }
+    try {
+        contents->pointers.reserve(pointerCount);
+        contents->strings.reserve(stringCount);
+        for (const auto& entry : g_arenaVectorBodies) {
+            if (entry.second.state != state) continue;
+            const auto* body = static_cast<const VectorBody*>(entry.first);
+            if (body->elements == nullptr) continue;
+            if (entry.second.elementKind == 1) {
+                const auto* elements = static_cast<const IntrusivePtr*>(body->elements);
+                for (std::uint64_t index = 0; index < body->size; ++index) {
+                    if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
+                    contents->pointers.push_back(elements[index]);
+                }
+            } else if (entry.second.elementKind == 2) {
+                const auto* elements = static_cast<const CommonString*>(body->elements);
+                for (std::uint64_t index = 0; index < body->size; ++index) {
+                    if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
+                    contents->strings.push_back(elements[index]);
+                }
+            }
+        }
+    } catch (...) {
+        contents->pointers.clear();
+        contents->strings.clear();
+        return false;
+    }
+    for (auto& entry : g_arenaVectorBodies) {
+        if (entry.second.state == state) entry.second.state = nullptr;
+    }
+    return true;
+}
+
+static void ReleaseDeferredArena(LibContextState* state) {
+    for (;;) {
+        const void* bodyAddress = nullptr;
+        std::int32_t elementKind = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_libContextGuard);
+            for (auto it = g_arenaVectorBodies.begin(); it != g_arenaVectorBodies.end(); ++it) {
+                if (it->second.state != state) continue;
+                bodyAddress = it->first;
+                elementKind = it->second.elementKind;
+                it->second.state = nullptr;
+                break;
+            }
+        }
+        if (bodyAddress == nullptr) break;
+        const auto* body = static_cast<const VectorBody*>(bodyAddress);
+        if (body->elements == nullptr) continue;
         if (elementKind == 1) {
             const auto* elements = static_cast<const IntrusivePtr*>(body->elements);
-            if (elements == nullptr) continue;
-            try {
-                for (std::uint64_t index = 0; index < body->size; ++index) contents->pointers.push_back(elements[index]);
-            } catch (...) {
+            for (std::uint64_t index = 0; index < body->size; ++index) {
+                IntrusivePtr element = elements[index];
+                if (element.object == nullptr) continue;
+                if (ArenaAddressInside(reinterpret_cast<std::uintptr_t>(element.object), state->mapping, state->mappingSize)) continue;
+                ReleaseIntrusivePtr(&element, 0x00, nullptr);
             }
         } else if (elementKind == 2) {
             const auto* elements = static_cast<const CommonString*>(body->elements);
-            if (elements == nullptr) continue;
-            try {
-                for (std::uint64_t index = 0; index < body->size; ++index) contents->strings.push_back(elements[index]);
-            } catch (...) {
+            for (std::uint64_t index = 0; index < body->size; ++index) {
+                CommonString element = elements[index];
+                ResetString(&element);
             }
         }
     }
+    std::unique_ptr<LibContextState> owned;
+    {
+        std::lock_guard<std::mutex> lock(g_libContextGuard);
+        owned = TakeLibContextOwnedLocked(state);
+        ReleaseLibContextArena(state);
+        if (g_pendingArenaUnmaps != 0) --g_pendingArenaUnmaps;
+    }
+    owned.reset();
 }
 
 static void APS5_VABI DestroyVectorBody(void* object) {
