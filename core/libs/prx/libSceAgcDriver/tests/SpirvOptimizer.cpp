@@ -1238,6 +1238,96 @@ OpStore %slot3 %sum
     }
 }
 
+void testStorageOnlyNarrowTypesStillFoldWideConstants(bool optimizationEnabled) {
+    const std::string source = R"(OpCapability Shader
+OpCapability StorageBuffer8BitAccess
+OpExtension "SPV_KHR_8bit_storage"
+OpExtension "SPV_KHR_storage_buffer_storage_class"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpMemberDecorate %block 1 Offset 4
+OpDecorate %buf DescriptorSet 0
+OpDecorate %buf Binding 0
+%void = OpTypeVoid
+%bool = OpTypeBool
+%u8 = OpTypeInt 8 0
+%u32 = OpTypeInt 32 0
+%fn = OpTypeFunction %void
+%zero = OpConstant %u32 0
+%one = OpConstant %u32 1
+%two = OpConstant %u32 2
+%three = OpConstant %u32 3
+%four = OpConstant %u32 4
+%mask = OpConstant %u32 255
+%big = OpConstant %u32 257
+%block = OpTypeStruct %u8 %u32
+%block_ptr = OpTypePointer StorageBuffer %block
+%u8_ptr = OpTypePointer StorageBuffer %u8
+%u32_ptr = OpTypePointer StorageBuffer %u32
+%buf = OpVariable %block_ptr StorageBuffer
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%p8 = OpAccessChain %u8_ptr %buf %zero
+%p32 = OpAccessChain %u32_ptr %buf %one
+%in = OpLoad %u32 %p32
+%c1 = OpIAdd %u32 %one %two
+%c2 = OpShiftLeftLogical %u32 %c1 %two
+%c3 = OpBitwiseAnd %u32 %c2 %mask
+%c4 = OpIAdd %u32 %c3 %four
+%cond = OpIEqual %bool %c1 %three
+%sel = OpSelect %u32 %cond %c4 %zero
+%x0 = OpBitwiseAnd %u32 %in %zero
+%x1 = OpBitwiseOr %u32 %in %x0
+%x2 = OpShiftLeftLogical %u32 %x1 %zero
+%x3 = OpShiftRightLogical %u32 %x2 %zero
+%x4 = OpIAdd %u32 %x3 %sel
+OpSelectionMerge %merge None
+OpBranchConditional %cond %live %dead
+%live = OpLabel
+%nb = OpUConvert %u8 %big
+OpStore %p8 %nb
+OpStore %p32 %x4
+OpBranch %merge
+%dead = OpLabel
+%d0 = OpIAdd %u32 %in %big
+%d1 = OpIAdd %u32 %d0 %c4
+%d2 = OpBitwiseOr %u32 %d1 %mask
+OpStore %p32 %d2
+OpBranch %merge
+%merge = OpLabel
+OpReturn
+OpFunctionEnd
+)";
+    const auto input = assemble(source);
+    spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_1);
+    check(validator.Validate(input), "storage-only wide folding fixture is invalid");
+    try {
+        const auto output = ShaderRecompiler::ValidateAndOptimizeSpirv(input, Vulkan11, Spirv13, false, true, true);
+        check(validator.Validate(output), "storage-only wide folding output is invalid");
+        check(capabilities(output) == capabilities(input), "storage-only wide folding changed capabilities");
+        check(opcodeCount(output, spv::OpUConvert) == 1u, "storage-only wide folding dropped or altered narrow conversion");
+        if (!optimizationEnabled) {
+            check(output == input, "none mode changed storage-only wide folding fixture");
+        } else {
+            check(opcodeCount(output, spv::OpStore) == 2u, "storage-only wide folding did not preserve live stores");
+#if ANYPS5_SPIRV_TOOLS_LIMITED_USE_FOLD_GUARD
+            check(opcodeCount(output, spv::OpBranchConditional) == 0u, "storage-only wide folding retained constant branch");
+            check(opcodeCount(output, spv::OpSelect) == 0u, "storage-only wide folding retained constant select");
+            check(opcodeCount(output, spv::OpBitwiseAnd) == 0u, "storage-only wide folding retained constant bitwise and");
+            check(opcodeCount(output, spv::OpBitwiseOr) == 0u, "storage-only wide folding retained redundant bitwise or");
+            check(opcodeCount(output, spv::OpShiftLeftLogical) == 0u, "storage-only wide folding retained constant shift left");
+            check(opcodeCount(output, spv::OpShiftRightLogical) == 0u, "storage-only wide folding retained zero shift right");
+            check(opcodeCount(output, spv::OpIAdd) == 1u, "storage-only wide folding did not fold constant additions");
+#endif
+        }
+    } catch (const std::exception& error) {
+        check(false, std::string("storage-only wide folding: ") + error.what());
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--none-duplicate-ballots") {
         testNoneDuplicateBallotModule();
@@ -1248,6 +1338,7 @@ int main(int argc, char** argv) {
     const char* mode = std::getenv("APS5_SPIRV_OPT");
     const bool optimizationEnabled = mode == nullptr || std::string(mode) != "none";
     testNarrowConversions(optimizationEnabled);
+    testStorageOnlyNarrowTypesStillFoldWideConstants(optimizationEnabled);
     testLargeFunctionArray();
     testSpecializedSelectionExitSpirv16();
     testSpecializedSelectionExitSpirv16(true);
