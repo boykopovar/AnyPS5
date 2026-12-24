@@ -1,6 +1,8 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -69,6 +71,14 @@ void Require(bool condition, std::source_location location = std::source_locatio
     std::fprintf(stderr, "requirement failed at line %u\n", static_cast<unsigned>(location.line()));
     std::abort();
 }
+
+void* APS5_VABI Allocate_nid_no_patch(std::size_t size) { return std::malloc(size ? size : 1); }
+void APS5_VABI Free_nid_no_patch(void* pointer) { std::free(pointer); }
+void* APS5_VABI Callocate_nid_no_patch(std::size_t count, std::size_t size) { return std::calloc(count ? count : 1, size ? size : 1); }
+void* APS5_VABI Reallocate_nid_no_patch(void* pointer, std::size_t size) { return std::realloc(pointer, size ? size : 1); }
+void* APS5_VABI UnexpectedAlign_nid_no_patch(std::size_t, std::size_t) { throw std::runtime_error("unexpected aligned allocation"); }
+void* APS5_VABI UnexpectedRealign_nid_no_patch(void*, std::size_t, std::size_t) { throw std::runtime_error("unexpected aligned reallocation"); }
+int APS5_VABI UnexpectedPosixAlign_nid_no_patch(void**, std::size_t, std::size_t) { throw std::runtime_error("unexpected posix_memalign"); }
 
 std::vector<unsigned char> Hex(const char* text) {
     std::vector<unsigned char> bytes;
@@ -1032,6 +1042,48 @@ void UsesAnEvenOrderCurve() {
     EC_KEY_free_nid_postfix(key);
 }
 
+LibreSsl3EvpPkey* EvpFromEc(EcKey* key) {
+    auto* evp = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(evp != nullptr);
+    Require(EVP_PKEY_set1_EC_KEY_nid_postfix(evp, reinterpret_cast<LibreSsl3EcKey*>(key)) == 1);
+    EC_KEY_free_nid_postfix(key);
+    return evp;
+}
+
+void ComparesUnnamedCurves() {
+    ExplicitParameters parameters;
+    parameters.base = Tlv(0x04, Hex(
+        "047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978"
+        "07775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1"));
+    EcKey* left = DecodeCustom(parameters.Encode());
+    EcKey* same = DecodeCustom(parameters.Encode());
+    Require(EC_KEY_generate_key_nid_postfix(left) == 1);
+    Require(EC_KEY_set_public_key_nid_postfix(same, left->publicKey) == 1);
+    unsigned char pointBytes[65];
+    const std::size_t pointLength = EC_POINT_point2oct_nid_postfix(left->group, left->publicKey, 4, pointBytes, sizeof(pointBytes), nullptr);
+    Require(pointLength == sizeof(pointBytes));
+    auto* leftPkey = EvpFromEc(left);
+    auto* samePkey = EvpFromEc(same);
+    Require(EVP_PKEY_cmp_nid_postfix(leftPkey, samePkey) == 1);
+    Require(EVP_PKEY_cmp_nid_postfix(samePkey, leftPkey) == 1);
+
+    ExplicitParameters cofactorParameters = parameters;
+    cofactorParameters.cofactor = Hex("020102");
+    EcKey* cofactor = DecodeCustom(cofactorParameters.Encode());
+    auto* cofactorPoint = EC_POINT_new_nid_postfix(cofactor->group);
+    Require(cofactorPoint != nullptr);
+    Require(EC_POINT_oct2point_nid_postfix(cofactor->group, cofactorPoint, pointBytes, pointLength, nullptr) == 1);
+    Require(EC_KEY_set_public_key_nid_postfix(cofactor, cofactorPoint) == 1);
+    EC_POINT_free_nid_postfix(cofactorPoint);
+    auto* cofactorPkey = EvpFromEc(cofactor);
+    Require(EVP_PKEY_cmp_nid_postfix(leftPkey, cofactorPkey) == 0);
+    Require(EVP_PKEY_cmp_nid_postfix(cofactorPkey, leftPkey) == 0);
+
+    EVP_PKEY_free_nid_disambig1_nid_postfix(leftPkey);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(samePkey);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(cofactorPkey);
+}
+
 void ReadsOnlyTheExplicitBytesItNeeds() {
 #ifdef _WIN32
     SYSTEM_INFO info;
@@ -1073,6 +1125,11 @@ void ReadsOnlyTheExplicitBytesItNeeds() {
 }
 
 int main() {
+    std::array<void*, 10> api{reinterpret_cast<void*>(Allocate_nid_no_patch), reinterpret_cast<void*>(Free_nid_no_patch),
+        reinterpret_cast<void*>(Callocate_nid_no_patch), reinterpret_cast<void*>(Reallocate_nid_no_patch),
+        reinterpret_cast<void*>(UnexpectedAlign_nid_no_patch), reinterpret_cast<void*>(UnexpectedRealign_nid_no_patch),
+        reinterpret_cast<void*>(UnexpectedPosixAlign_nid_no_patch)};
+    ApplicationHeapRegister_nid_no_patch(api.data());
     DecodesEachNamedCurve();
     ReadsBerHeaders();
     FillsOrReusesTheCallersKey();
@@ -1094,6 +1151,7 @@ int main() {
     DecodesCurvesThatMatchNoNamedCurve();
     RejectsCompressedBasesOverACompositeField();
     UsesAnEvenOrderCurve();
+    ComparesUnnamedCurves();
     ReadsOnlyTheExplicitBytesItNeeds();
     std::puts("libSceLibreSsl3 d2i_ECParameters tests passed");
 }
