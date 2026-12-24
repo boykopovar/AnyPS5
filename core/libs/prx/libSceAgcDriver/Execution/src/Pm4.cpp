@@ -343,7 +343,6 @@ bool RegisterWriteOpcode(std::uint32_t opcode) {
 void ValidateRegisterWrite(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue) {
     if (IsTagMarker(packet)) return;
     if (opcode != 0x76) require(queue == 0, "graphics packet in compute queue");
-    require(packet.size() >= 3, "register packet has no values");
     if (opcode == 0x7a) require((packet[1] & 0xf0000000u) == 0 || (packet.size() == 3 && (packet[1] == 0x20000243u || packet[1] == 0x10000242u)), "indexed register bank selection is not implemented");
     const auto offset = registerOffset(packet[1]);
     if (offset.has_value()) require(packet.size() - 2 <= 0x10000u - *offset, "register range overflow");
@@ -448,7 +447,6 @@ void ValidateGeneral(std::span<const std::uint32_t> packet, std::uint32_t queue,
             graphics();
             size(6);
             require(packet[3] <= 0xffffu, "unsupported index address bits");
-            require(packet[4] <= packet[1], "index count exceeds maximum index size");
             require((packet[5] & ~0x20u) == 0, "unsupported indexed draw flags");
             break;
         case 0x2a: graphics(); size(2); require(packet[1] <= 3, "unsupported index-type modifiers"); break;
@@ -467,16 +465,23 @@ void ValidateGeneral(std::span<const std::uint32_t> packet, std::uint32_t queue,
         case 0x35:
             graphics();
             size(5);
-            require(packet[3] <= packet[1], "index count exceeds maximum index size");
             require((packet[4] & ~0x20u) == 0, "unsupported indexed draw flags");
             break;
-        case 0x24: case 0x25:
+        case 0x24:
             graphics();
             size(5);
             require((packet[1] & 3u) == 0, "misaligned indirect draw offset");
             require((packet[2] >> 16u) == 0 && (packet[3] >> 16u) == 0, "start-index location semantics are not implemented");
             require(drawLocation(packet[2]) && drawLocation(packet[3]), "invalid indirect draw register location");
-            require((packet[4] & ~0x20u) == (opcode == 0x24 ? 2u : 0u), "unsupported indirect draw initiator");
+            require((packet[4] & ~0x20u) == 2u, "unsupported indirect draw initiator");
+            break;
+        case 0x25:
+            graphics();
+            size(5);
+            require((packet[1] & 3u) == 0, "misaligned indirect draw offset");
+            require((packet[3] & ~0x1000ffffu) == 0, "unsupported start-index control bits");
+            require(drawLocation(packet[2] & 0xffffu) && drawLocation(packet[3] & 0xffffu) && drawLocation(packet[2] >> 16u), "invalid indirect draw register location");
+            require((packet[4] & ~0x20u) == 0u, "unsupported indirect draw initiator");
             break;
         case 0x2c: case 0x38:
             graphics();
@@ -486,8 +491,7 @@ void ValidateGeneral(std::span<const std::uint32_t> packet, std::uint32_t queue,
             require(drawLocation(packet[2]) && drawLocation(packet[3]) && drawLocation(packet[4] & 0xffffu), "invalid indirect draw register location");
             require((packet[4] & ~(0xffffu | (1u << 30u) | (1u << 31u))) == 0, "indirect multi-draw control bits are not implemented");
             if ((packet[4] & (1u << 30u)) != 0) require((packet[6] & 3u) == 0 && address(packet[6], packet[7]) != 0 && packet[7] <= 0xffffu, "invalid indirect draw count address");
-            else require(address(packet[6], packet[7]) == 0, "count address without an indirect draw count");
-            require((packet[8] & 3u) == 0 && packet[8] >= (opcode == 0x2c ? 16u : 20u), "invalid indirect draw stride");
+            require(packet[5] <= 1 || ((packet[8] & 3u) == 0 && packet[8] >= (opcode == 0x2c ? 16u : 20u)), "invalid indirect draw stride");
             require((packet[9] & ~0x20u) == (opcode == 0x2c ? 2u : 0u), "unsupported indirect draw initiator");
             break;
         case 0x15: size(5); if ((packet[4] & ~0xa06eu) != 0x1u || (packet[4] & 0x22u) == 0x22u) throw std::runtime_error("dispatch modifiers 0x" + ToHex(packet[4]) + " are not implemented"); break;
@@ -1039,15 +1043,17 @@ DrawParameters resolveIndirectDraw(std::span<const std::uint32_t> packet, const 
     indirect.arguments = queue.drawIndirectBase + packet[1];
     indirect.opcode = opcode;
     indirect.recordBytes = indexed ? 20 : 16;
-    indirect.stride = multi ? packet[8] : indirect.recordBytes;
     indirect.count = multi ? packet[5] : 1;
+    indirect.stride = indirect.count > 1 ? packet[8] : indirect.recordBytes;
     indirect.countIndirect = multi && (packet[4] & (1u << 30u)) != 0;
-    indirect.countAddress = multi ? address(packet[6], packet[7]) : 0;
+    indirect.countAddress = indirect.countIndirect ? address(packet[6], packet[7]) : 0;
     const auto location = [](std::uint32_t value) { return value == 0 ? 0x280u : value; };
-    indirect.baseVertexLocation = location(packet[2]);
-    indirect.startInstanceLocation = location(packet[3]);
+    indirect.baseVertexLocation = location(packet[2] & 0xffffu);
+    indirect.startInstanceLocation = location(packet[3] & 0xffffu);
     indirect.drawIndexLocation = multi ? location(packet[4] & 0xffffu) : 0x280u;
     indirect.drawIndexEnabled = multi && (packet[4] >> 31u) != 0;
+    indirect.startIndexLocation = location(packet[2] >> 16u);
+    indirect.startIndexEnabled = opcode == 0x25u && (packet[3] & (1u << 28u)) != 0;
     indirect.indxOffset = 0;
     require(indirect.RangeBytes() <= std::numeric_limits<std::uint64_t>::max() - indirect.arguments, "indirect draw record range overflow");
     // The counts are unknown here (the CP takes them from the record; NUM_INSTANCES is ignored).
@@ -1127,7 +1133,7 @@ DrawParameters ResolveDraw(std::span<const std::uint32_t> packet, const QueueSta
     require(queue.indexType <= 2, "unsupported index type");
     const std::uint32_t indexSize = queue.indexType == 0 ? 2 : queue.indexType == 1 ? 4 : 1;
     const auto base = explicitAddress ? address(packet[2], packet[3]) : queue.indexBase;
-    const auto count = explicitAddress ? packet[4] : packet[3];
+    const auto count = std::min(explicitAddress ? packet[4] : packet[3], packet[1]);
     require(base != 0 && base % indexSize == 0, "null or misaligned index base");
     const auto offset = explicitAddress ? 0 : static_cast<std::uint64_t>(packet[2]) * indexSize;
     require(offset <= std::numeric_limits<std::uint64_t>::max() - base, "index address overflow");
@@ -1339,7 +1345,10 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
                     GuestMemory::StoreOwnBytes(semaphore, sizeof(*word), [&] {
                         taken = shared.compare_exchange_strong(value, value - 1, std::memory_order_acq_rel);
                     });
-                    if (taken) return;
+                    if (taken) {
+                        GuestMemory::NoteGuestSignal();
+                        return;
+                    }
                     continue;
                 }
                 PreciseSleepUs(50);

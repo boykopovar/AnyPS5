@@ -1,5 +1,8 @@
 import argparse
+import errno
+import io
 import json
+import math
 import os
 import re
 import shutil
@@ -453,11 +456,37 @@ def parse_args(argv=None):
         parser.error("--confirm-runs must be at least 2")
     if args.max_trials < 1:
         parser.error("--max-trials must be positive")
-    if args.replay_timeout <= 0:
-        parser.error("--replay-timeout must be positive")
+    if not math.isfinite(args.replay_timeout) or args.replay_timeout <= 0:
+        parser.error("--replay-timeout must be a positive, finite number of seconds")
     if args.temp_dir is not None and not args.temp_dir.is_dir():
         parser.error("--temp-dir must name an existing directory")
     return args
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def main(argv=None):
@@ -507,7 +536,7 @@ def main(argv=None):
                 minimizer.output_created = False
                 return 1
         completeness = "minimality search completed" if calls_complete and chunks_complete else "trial limit reached; result is reduced but may not be minimal"
-        print(f"wrote {minimizer.output}; removed {len(removed_calls)} calls and {len(removed_chunks | auto_removed_chunks)} chunks in {minimizer.trials} trials; final predicate confirmed {args.confirm_runs} times; {completeness}")
+        write_stdout(f"wrote {minimizer.output}; removed {len(removed_calls)} calls and {len(removed_chunks | auto_removed_chunks)} chunks in {minimizer.trials} trials; final predicate confirmed {args.confirm_runs} times; {completeness}\n")
         return 0
     except KeyboardInterrupt:
         print("frame capture minimization interrupted", file=sys.stderr)

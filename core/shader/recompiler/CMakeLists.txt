@@ -4,7 +4,7 @@ function(add_shader_recompiler target runtimeTarget)
         message(FATAL_ERROR "Shader recompiler requires an existing runtime target: ${runtimeTarget}")
     endif()
 
-    if(ANYPS5_ENABLE_SPIRV_TOOLS AND NOT TARGET SPIRV-Tools-opt)
+    if(NOT TARGET SPIRV-Tools-static)
         set(SPIRV-Headers_SOURCE_DIR "${ANYPS5_SPIRV_HEADERS_SOURCE_DIR}")
         set(SPIRV_SKIP_EXECUTABLES ON)
         set(SPIRV_SKIP_TESTS ON)
@@ -142,6 +142,7 @@ function(add_shader_recompiler target runtimeTarget)
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvAlu/SpirvAluEmitterMath.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvAlu/SpirvAluEmitterFloat64.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvAlu/SpirvAluEmitterReciprocal.cpp
+            ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvAlu/SpirvAluEmitterTranscendental.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvAlu/SpirvAluEmitterRegisters.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvFlowEmitter.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvImageEmitter.cpp
@@ -237,9 +238,7 @@ function(add_shader_recompiler target runtimeTarget)
     set(shaderCacheSubmoduleStamps)
     if(NOT ANYPS5_USE_SYSTEM_DEPS)
         set(shaderCacheSubmodules "${ANYPS5_SPIRV_HEADERS_SOURCE_DIR}" "${ANYPS5_GLSLANG_SOURCE_DIR}")
-        if(ANYPS5_ENABLE_SPIRV_TOOLS)
-            list(APPEND shaderCacheSubmodules "${PROJECT_SOURCE_DIR}/3rdparty/SPIRV-Tools")
-        endif()
+        list(APPEND shaderCacheSubmodules "${PROJECT_SOURCE_DIR}/3rdparty/SPIRV-Tools")
         foreach(submodule IN LISTS shaderCacheSubmodules)
             list(APPEND shaderCacheSubmoduleStamps "${submodule}/CMakeLists.txt")
             if(NOT GIT_FOUND)
@@ -276,8 +275,12 @@ function(add_shader_recompiler target runtimeTarget)
         string(APPEND shaderCacheExtra " config=$<CONFIG> config-flags-sha256=${shaderCacheConfigFlagsHash}")
     endif()
     set(shaderCacheReviewedNames
+            BdaAbi::AssignWrittenBlocks
+            BdaAbi::DecodeWrittenBlock
             BdaAbi::OtherFaults
             BdaAbi::RangesOrdered
+            BdaAbi::WrittenBufferBytes
+            BdaAbi::WrittenPageCount
             BuildBarycentricGeometryShader
             BuildBarycentricTessellationShaders
             BuildPreparedShaderKey
@@ -320,6 +323,8 @@ function(add_shader_recompiler target runtimeTarget)
             ReadWholeFile
             RelocateVertexLayerOutput
             RetargetTableCallPointer
+            SamplerMaxLod
+            SamplerMinLod
             SetDiagnosticSink
             Recompile
             RecompileCacheKey::ContextHash
@@ -342,12 +347,14 @@ function(add_shader_recompiler target runtimeTarget)
             RuntimeAbi::RequireVersion
             GcnGuestShaders
             SetGcnGuestShaders
+            ExchangeThreadGcnGuestShadersOverride
             GcnImageTilingIndex
             GcnImagePitch
             GcnImagePow2Pad
             RuntimeAbi::HeapCapacity
             RuntimeAbi::UintStorageImageBinding
             SampledTextureNumericClass
+            IsConvertedSignedTextureFormat
             SetDebugProbeActive
             SrtEvaluatingBranch
             ShaderCacheDirectory
@@ -359,7 +366,10 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::EncodeResult
             ShaderDiskCache::EntryDirectory
             ShaderDiskCache::MappedBytes
+            ShaderDiskCache::PipelineCacheFileName
+            ShaderDiskCache::SeedMarker
             ShaderDiskCache::SourceVersion
+            ShaderDiskCache::ValidateCachedSpirv
             SrgbDecodeBit
             SrgbUnormFormat
             FindUserDataTail
@@ -376,6 +386,8 @@ function(add_shader_recompiler target runtimeTarget)
             SplitTableCall
             BuildSplitTableCallPrograms
             ContinueTableCall
+            MergeTableCalls
+            TableCallSitesMergeable
             BuildTableCallContinuation
             PrepareTableCallContinuation
             BuildTableCallContinuationCallee
@@ -430,10 +442,11 @@ function(add_shader_recompiler target runtimeTarget)
             ${runtimeTarget}
             glslang
             SPIRV
+            SPIRV-Tools-static
     )
 
     if(ANYPS5_ENABLE_SPIRV_TOOLS)
-        target_link_libraries(${target} PRIVATE SPIRV-Tools-opt SPIRV-Tools-static)
+        target_link_libraries(${target} PRIVATE SPIRV-Tools-opt)
     endif()
     target_compile_definitions(${target} PUBLIC ANYPS5_ENABLE_SPIRV_TOOLS=$<BOOL:${ANYPS5_ENABLE_SPIRV_TOOLS}>)
     if(BUILD_TESTING AND NOT TARGET spanned_uniformity_tests)
@@ -505,6 +518,25 @@ function(add_shader_recompiler target runtimeTarget)
         if(MINGW)
             target_link_libraries(shader_special_registers_tests PRIVATE libc)
             set_tests_properties(shader_special_registers PROPERTIES ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endif()
+    if(BUILD_TESTING AND NOT TARGET shader_f16_min_max_key_domain_tests)
+        add_test_executable(shader_f16_min_max_key_domain_tests
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/F16MinMaxKeyDomainTests.cpp")
+        target_link_libraries(shader_f16_min_max_key_domain_tests PRIVATE ${target} ${runtimeTarget})
+        target_include_directories(shader_f16_min_max_key_domain_tests PRIVATE
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Translation/include"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/IntermediateRepresentation/include"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/RdnaDecoder/include")
+        set_target_properties(shader_f16_min_max_key_domain_tests PROPERTIES CXX_EXTENSIONS OFF)
+        configure_windows_unwind(shader_f16_min_max_key_domain_tests)
+        add_test(NAME shader_f16_min_max_key_domain COMMAND shader_f16_min_max_key_domain_tests)
+        set_tests_properties(shader_f16_min_max_key_domain PROPERTIES TIMEOUT 20)
+        if(MINGW)
+            target_link_libraries(shader_f16_min_max_key_domain_tests PRIVATE libc)
+            set_tests_properties(shader_f16_min_max_key_domain PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
     endif()

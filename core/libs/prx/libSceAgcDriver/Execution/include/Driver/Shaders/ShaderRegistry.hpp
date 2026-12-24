@@ -191,6 +191,7 @@ struct PreparedShaders : PreparedShaderState {
     std::condition_variable settled;
     std::exception_ptr failure;
     std::atomic<bool> demanded{false};
+    std::atomic<bool> dispatched{false};
     bool pending = false;
     bool pendingWaited = false;
     std::vector<std::size_t> convertedSamples;
@@ -346,6 +347,7 @@ void PrioritizeRegistrationPreparation(PreparedShaders& prepared);
 void AwaitRegistrationPreparation();
 void AwaitReferencedPreparations(const ShaderRegistry& registry, std::span<const std::uint64_t> addresses);
 void SubmitLibraryPrebuild(std::function<void()> task, std::uint64_t program = 0);
+void SubmitUrgentLibraryPrebuild(std::function<void()> task);
 bool LibraryPrebuildsWaiting();
 void PrioritizeLibraryPrebuilds(std::span<const std::uint64_t> programs);
 void SubmitComputePrebuild(std::function<void()> task);

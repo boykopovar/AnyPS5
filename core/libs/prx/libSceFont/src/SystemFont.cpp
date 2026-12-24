@@ -143,6 +143,47 @@ std::optional<Font::SystemFontFile> FindFamilyFile(const std::filesystem::path& 
     const auto& familyFiles = HostFonts[static_cast<std::size_t>(family)];
     const auto fontDirectory = std::filesystem::path(systemDirectory.data()) / L"Fonts";
     return FirstExisting(fontDirectory, {{std::filesystem::path(familyFiles[weight]), 0}, {std::filesystem::path(familyFiles[1]), 0}});
+#elif defined(__linux__)
+    if (const char* configured = std::getenv("ANYPS5_SYSTEM_FONTS"); configured && *configured) return std::nullopt;
+    constexpr std::array<std::string_view, 4> directories{
+        "/usr/share/fonts/truetype/noto", "/usr/share/fonts/opentype/noto",
+        "/usr/share/fonts/noto", "/usr/share/fonts/noto-cjk",
+    };
+    const auto& files = FAMILY_FILES[static_cast<std::size_t>(family)];
+    for (const auto candidateWeight : {weight, std::size_t{1}}) {
+        const std::vector<Font::SystemFontFile> candidates{
+            {std::filesystem::path(files.substitute[candidateWeight]), files.substituteSubFont},
+        };
+        for (const auto path : directories) {
+            if (auto file = FirstExisting(std::filesystem::path(path), candidates)) return file;
+        }
+    }
+    return std::nullopt;
+#elif defined(__APPLE__)
+    if (const char* configured = std::getenv("ANYPS5_SYSTEM_FONTS"); configured && *configured) return std::nullopt;
+    struct HostFace {
+        std::string_view file;
+        std::uint32_t subFont;
+    };
+    constexpr std::array<std::array<HostFace, 4>, FAMILY_FILES.size()> HostFonts{{
+        {{{"Arial.ttf", 0}, {"Arial.ttf", 0}, {"Arial.ttf", 0}, {"Arial Bold.ttf", 0}}},
+        {{{"Arial Italic.ttf", 0}, {"Arial Italic.ttf", 0}, {"Arial Italic.ttf", 0}, {"Arial Bold Italic.ttf", 0}}},
+        {{{"Courier New.ttf", 0}, {"Courier New.ttf", 0}, {"Courier New.ttf", 0}, {"Courier New Bold.ttf", 0}}},
+        {{{"Arial.ttf", 0}, {"Arial.ttf", 0}, {"Arial.ttf", 0}, {"Arial Bold.ttf", 0}}},
+        {{{"Tahoma.ttf", 0}, {"Tahoma.ttf", 0}, {"Tahoma.ttf", 0}, {"Tahoma Bold.ttf", 0}}},
+        {{{"ヒラギノ角ゴシック W3.ttc", 0}, {"ヒラギノ角ゴシック W3.ttc", 0}, {"ヒラギノ角ゴシック W4.ttc", 0}, {"ヒラギノ角ゴシック W6.ttc", 0}}},
+        {{{"Hiragino Sans GB.ttc", 0}, {"Hiragino Sans GB.ttc", 0}, {"Hiragino Sans GB.ttc", 0}, {"Hiragino Sans GB.ttc", 2}}},
+        {{{"AppleSDGothicNeo.ttc", 8}, {"AppleSDGothicNeo.ttc", 0}, {"AppleSDGothicNeo.ttc", 2}, {"AppleSDGothicNeo.ttc", 6}}},
+        {{{"Tahoma.ttf", 0}, {"Tahoma.ttf", 0}, {"Tahoma.ttf", 0}, {"Tahoma Bold.ttf", 0}}},
+    }};
+    constexpr std::array<std::string_view, 3> directories{"/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts"};
+    const auto& faces = HostFonts[static_cast<std::size_t>(family)];
+    for (const auto& face : {faces[weight], faces[1]}) {
+        for (const auto path : directories) {
+            if (auto file = FirstExisting(std::filesystem::path(path), {{std::filesystem::path(face.file), face.subFont}})) return file;
+        }
+    }
+    return std::nullopt;
 #else
     return std::nullopt;
 #endif

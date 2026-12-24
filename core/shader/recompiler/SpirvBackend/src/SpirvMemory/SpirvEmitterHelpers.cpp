@@ -55,14 +55,14 @@ const ShaderWorkgroupInputInfo* ShaderWorkgroupInput(const SpirvEmitterState& st
     }
 }
 
-std::array<std::uint32_t, 3> WorkgroupLocalSize(const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives, bool spannedWave, std::uint32_t laneCount) {
+std::array<std::uint32_t, 3> WorkgroupLocalSize(const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives, bool spannedWave, std::uint32_t laneCount, std::uint32_t splitWaves) {
     const std::uint32_t derivativeDefault = computeDerivatives ? 2u : 1u;
     std::array<std::uint32_t, 3> size {
         workgroup.threadsNum[0] != 0u ? workgroup.threadsNum[0] : derivativeDefault,
         workgroup.threadsNum[1] != 0u ? workgroup.threadsNum[1] : derivativeDefault,
         workgroup.threadsNum[2] != 0u ? workgroup.threadsNum[2] : 1u};
     if (spannedWave) {
-        size = {64u, 1u, 1u};
+        size = splitWaves > 1u ? std::array<std::uint32_t, 3>{64u, 1u, 1u} : std::array<std::uint32_t, 3>{size[0] * size[1] * size[2], 1u, 1u};
     }
     if (laneCount == 2u) {
         size = {((size[0] * size[1] * size[2] + 63u) / 64u) * 32u, 1u, 1u};
@@ -71,7 +71,26 @@ std::array<std::uint32_t, 3> WorkgroupLocalSize(const ShaderWorkgroupInputInfo& 
 }
 
 std::array<std::uint32_t, 3> WorkgroupLocalSize(const SpirvEmitterState& state, const ShaderWorkgroupInputInfo& workgroup) {
-    return WorkgroupLocalSize(workgroup, state.requirements.computeDerivatives, state.spannedWave, state.laneCount);
+    return WorkgroupLocalSize(workgroup, state.requirements.computeDerivatives, state.spannedWave, state.laneCount, state.splitWaves);
+}
+
+bool OrderedLdsLanesActive(std::uint32_t waveSize, std::uint32_t hostSubgroupSize, std::uint32_t laneCount) {
+    const std::uint32_t hostSubgroup = hostSubgroupSize == 0u ? waveSize : hostSubgroupSize;
+    const std::uint32_t hostPerWave = std::max(1u, waveSize / laneCount);
+    return laneCount == 1u && hostSubgroup >= hostPerWave && hostSubgroup % hostPerWave == 0u;
+}
+
+bool OrderedLdsLanesActive(const SpirvEmitterState& state) {
+    return OrderedLdsLanesActive(state.program.WaveSize(), state.hostSubgroupSize, state.laneCount);
+}
+
+std::uint32_t OrderedLdsScratchDwords(const ShaderWorkgroupInputInfo& workgroup, std::uint32_t waveSize, std::uint32_t hostSubgroupSize, std::uint32_t laneCount, bool computeDerivatives, bool spannedWave, bool hasOrderedExchange, IrShaderStage stage) {
+    if (!hasOrderedExchange || stage != IrShaderStage::Compute || !OrderedLdsLanesActive(waveSize, hostSubgroupSize, laneCount)) return 0u;
+    const auto localSize = WorkgroupLocalSize(workgroup, computeDerivatives, spannedWave, laneCount);
+    const std::uint32_t hostInvocations = std::max(1u, localSize[0]) * std::max(1u, localSize[1]) * std::max(1u, localSize[2]);
+    const std::uint32_t hostPerWave = std::max(1u, waveSize / laneCount);
+    const std::uint32_t maxWaves = std::max(1u, (hostInvocations + hostPerWave - 1u) / hostPerWave);
+    return maxWaves * CondxchgScratchStride;
 }
 
 std::uint32_t MeshWindowInvocations(const SpirvEmitterState& state) {
@@ -223,7 +242,10 @@ void DefineInputs(SpirvEmitterState& state) {
             }
         }
     }
-    if (state.laneCount == 2u || state.spannedWave || state.narrowReadFirstLaneExchange) {
+    if (state.requirements.orderedLdsLanes && OrderedLdsLanesActive(state)) {
+        addBuiltin(StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex");
+    }
+    if (state.laneCount == 2u || state.spannedWave || state.narrowReadFirstLaneExchange || state.narrowWave) {
         addBuiltin(StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex");
         if (state.splitWaves > 1u) {
             std::erase_if(state.inputs, [](const SpirvInputBinding& input) {
@@ -351,6 +373,10 @@ void DefineInputs(SpirvEmitterState& state) {
                 }
                 location = relocated->second;
                 state.module.AddAnnotation(spv::OpDecorate, input.variableId, state.meshBarycentricPixel ? spv::DecorationPerPrimitiveEXT : spv::DecorationFlat);
+                if (state.meshBarycentricPixel) {
+                    state.module.EmitCapability(spv::CapabilityMeshShadingEXT);
+                    state.module.EmitExtension("SPV_EXT_mesh_shader");
+                }
             } else if (input.perVertex) {
                 state.module.AddAnnotation(spv::OpDecorate, input.variableId, spv::DecorationPerVertexKHR);
             } else if (flat) {
@@ -392,7 +418,7 @@ void DefineInputs(SpirvEmitterState& state) {
             state.module.AddAnnotation(spv::OpDecorate, state.sampleMaskInputVariable, spv::DecorationFlat);
         }
     }
-    const bool locks = state.requirements.imageAtomicLocks || state.requirements.bufferAtomicLocks || state.requirements.narrowImageAtomicLocks;
+    const bool locks = state.requirements.imageAtomicLocks || state.requirements.bufferAtomicLocks || state.requirements.narrowImageAtomicLocks || state.requirements.gdsAtomicLocks;
     if (state.program.Resources().stage == IrShaderStage::Pixel && locks && !DemoteToHelperAvailable(state)) {
         const auto read = std::find_if(state.inputs.begin(), state.inputs.end(), [](const SpirvInputBinding& input) { return input.kind == StageInputKind::HelperInvocation && input.variableId != 0u; });
         if (read != state.inputs.end()) {
@@ -516,7 +542,12 @@ void DefineOutputs(SpirvEmitterState& state) {
             break;
         case StageOutputKind::Parameter:
         case StageOutputKind::Mrt: {
-            const bool uintOutput = binding.kind == StageOutputKind::Mrt && state.program.Resources().stage == IrShaderStage::Pixel && binding.index < std::size(PixelInfo(state).targetOutputMode) && PixelInfo(state).targetOutputMode[binding.index] == 7u;
+            const bool pixelMrt = binding.kind == StageOutputKind::Mrt && stage == IrShaderStage::Pixel;
+            if (pixelMrt) {
+                const auto& merges = PixelInfo(state).merges;
+                if (std::ranges::find(merges, binding.index, &TargetMerge::target) != merges.end()) break;
+            }
+            const bool uintOutput = pixelMrt && binding.index < std::size(PixelInfo(state).targetOutputMode) && PixelInfo(state).targetOutputMode[binding.index] == 7u;
             const auto type = uintOutput ? TypeU32Vector(state, 4u) : TypeF32Vector(state, 4u);
             binding.variableId = DefineInterfaceVariable(state, type, spv::StorageClassOutput, binding.debugName.c_str());
             state.module.AddAnnotation(spv::OpDecorate, binding.variableId, spv::DecorationLocation, binding.location);
@@ -599,7 +630,7 @@ void DefineDescriptors(SpirvEmitterState& state) {
         case DescriptorBindingKind::Gds:
             state.gdsVariable = Define(StorageBufferBlockType(state), "gds");
             state.module.AddAnnotation(spv::OpDecorate, state.gdsVariable, spv::DecorationCoherent);
-            if (state.requirements.gdsInt64Atomics) {
+            if (state.requirements.gdsInt64Atomics && !state.requirements.gdsAtomicLocks) {
                 state.gdsU64Variable = Define(StorageBufferU64BlockType(state), "gds_u64");
                 state.module.AddAnnotation(spv::OpDecorate, state.gdsU64Variable, spv::DecorationCoherent);
                 state.module.AddAnnotation(spv::OpDecorate, state.gdsU64Variable, spv::DecorationAliased);

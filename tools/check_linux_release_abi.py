@@ -1,4 +1,6 @@
 import argparse
+import errno
+import io
 import os
 import re
 import shutil
@@ -9,7 +11,8 @@ import tempfile
 from pathlib import Path, PurePosixPath
 
 
-LIMITS = {"GLIBC": (2, 38), "GLIBCXX": (3, 4, 31)}
+LIMITS = {"GLIBC": (2, 38), "GLIBCXX": (3, 4, 31), "CXXABI": (1, 3, 14)}
+NAMED_VERSIONS = {"GLIBC_ABI_DT_RELR", "CXXABI_TM_1", "CXXABI_FLOAT128"}
 RUNTIME = re.compile(r"\.(?:prx|so(?:\..+)?)$")
 PROVIDER = re.compile(r"\bFile:\s+(.+?)\s+Cnt:")
 REQUIREMENT = re.compile(r"\bName:\s+(\S+)")
@@ -39,7 +42,7 @@ def incompatible_versions(output):
     for provider, version in version_needs(output):
         family, separator, required = version.partition("_")
         limit = LIMITS.get(family)
-        if not separator or limit is None or version == "GLIBC_ABI_DT_RELR":
+        if not separator or limit is None or version in NAMED_VERSIONS:
             continue
         if not NUMERIC.fullmatch(required) or tuple(map(int, required.split("."))) > limit:
             maximum = family + "_" + ".".join(map(str, limit))
@@ -80,7 +83,36 @@ def check_archive(path, scratch):
     return count, issues
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description="Check Linux release archives against the supported glibc and libstdc++ ABI")
     parser.add_argument("archives", nargs="+", type=Path, help="patched and unpatched Linux .tar.gz release archives")
     args = parser.parse_args(argv)
@@ -92,7 +124,7 @@ def main(argv=None):
                 count, issues = check_archive(archive, scratch)
                 for issue in issues:
                     print(issue, file=sys.stderr)
-                print(f"{archive}: checked {count} runtime libraries")
+                write_stdout(f"{archive}: checked {count} runtime libraries\n")
                 failed = failed or bool(issues)
     except (OSError, ValueError, tarfile.TarError) as error:
         parser.error(str(error))
