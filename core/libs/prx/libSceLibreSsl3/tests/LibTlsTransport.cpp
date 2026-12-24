@@ -71,6 +71,7 @@ struct Server {
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context drbg;
     mbedtls_x509_crt certificate;
+    mbedtls_x509_crt clientAuthorities;
     mbedtls_pk_context key;
     mbedtls_ssl_config config;
     std::uint16_t port = 0;
@@ -84,11 +85,14 @@ struct Server {
         mbedtls_entropy_init(&entropy);
         mbedtls_ctr_drbg_init(&drbg);
         mbedtls_x509_crt_init(&certificate);
+        mbedtls_x509_crt_init(&clientAuthorities);
         mbedtls_pk_init(&key);
         mbedtls_ssl_config_init(&config);
         Check(mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy, nullptr, 0) == 0);
         Check(mbedtls_x509_crt_parse(&certificate,
             reinterpret_cast<const unsigned char*>(ServerPem), sizeof(ServerPem)) == 0);
+        Check(mbedtls_x509_crt_parse(&clientAuthorities,
+            reinterpret_cast<const unsigned char*>(RootPem), sizeof(RootPem)) == 0);
         Check(mbedtls_pk_parse_key(&key, reinterpret_cast<const unsigned char*>(ServerKey),
             sizeof(ServerKey), nullptr, 0, mbedtls_ctr_drbg_random, &drbg) == 0);
         Check(mbedtls_ssl_config_defaults(&config, MBEDTLS_SSL_IS_SERVER,
@@ -110,6 +114,7 @@ struct Server {
     ~Server() {
         mbedtls_ssl_config_free(&config);
         mbedtls_pk_free(&key);
+        mbedtls_x509_crt_free(&clientAuthorities);
         mbedtls_x509_crt_free(&certificate);
         mbedtls_ctr_drbg_free(&drbg);
         mbedtls_entropy_free(&entropy);
@@ -136,6 +141,15 @@ struct Server {
             if (++retries > 500) return false;
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
+    }
+
+    void RequireClientCertificate() {
+        mbedtls_ssl_conf_authmode(&config, MBEDTLS_SSL_VERIFY_REQUIRED);
+        mbedtls_ssl_conf_ca_chain(&config, &clientAuthorities, nullptr);
+    }
+
+    void ClearClientCertificateRequirement() {
+        mbedtls_ssl_conf_authmode(&config, MBEDTLS_SSL_VERIFY_NONE);
     }
 
     std::thread Spawn(ServerMode mode) {
@@ -467,19 +481,27 @@ void TestErrors(Server& server) {
         Check(threw);
         tls_free_nid_postfix(client);
     };
+    auto checkConnectFails = [](TlsConfig* config, int sock) {
+        TlsContext* client = tls_client_nid_postfix();
+        Check(client != nullptr);
+        Check(tls_configure_nid_postfix(client, config) == 0);
+        Check(tls_connect_socket_nid_postfix(client, sock, "localhost") == -1);
+        Check(tls_error_nid_postfix(client) != nullptr);
+        tls_free_nid_postfix(client);
+    };
     {
         const int sock = socket_nid_postfix(2, 1, 6);
         Check(sock >= 0);
         TlsConfig* certConfig = MakeConfig(RootPem, sizeof(RootPem) - 1);
         const std::uint8_t dummyCert[] = {'c', 'e', 'r', 't'};
         Check(tls_config_set_cert_mem_nid_postfix(certConfig, dummyCert, sizeof(dummyCert)) == 0);
-        checkConnectThrows(certConfig, sock);
+        checkConnectFails(certConfig, sock);
         tls_config_free_nid_postfix(certConfig);
 
         TlsConfig* keyConfig = MakeConfig(RootPem, sizeof(RootPem) - 1);
         const std::uint8_t dummyKey[] = {'k', 'e', 'y'};
         Check(tls_config_set_key_mem_nid_postfix(keyConfig, dummyKey, sizeof(dummyKey)) == 0);
-        checkConnectThrows(keyConfig, sock);
+        checkConnectFails(keyConfig, sock);
         tls_config_free_nid_postfix(keyConfig);
 
         TlsConfig* cipherConfig = MakeConfig(RootPem, sizeof(RootPem) - 1);
@@ -488,6 +510,27 @@ void TestErrors(Server& server) {
         tls_config_free_nid_postfix(cipherConfig);
         Check(close_nid_postfix(sock) == 0);
     }
+    server.RequireClientCertificate();
+    {
+        auto thread = server.Spawn(ServerMode::HandshakeOnly);
+        const int sock = OpenGuestSocket(server.port);
+        TlsConfig* config = MakeConfig(RootPem, sizeof(RootPem) - 1);
+        Check(tls_config_set_cert_mem_nid_postfix(config,
+            reinterpret_cast<const std::uint8_t*>(ClientPem), sizeof(ClientPem) - 1) == 0);
+        Check(tls_config_set_key_mem_nid_postfix(config,
+            reinterpret_cast<const std::uint8_t*>(ClientKey), sizeof(ClientKey) - 1) == 0);
+        TlsContext* client = tls_client_nid_postfix();
+        Check(client != nullptr);
+        Check(tls_configure_nid_postfix(client, config) == 0);
+        Check(tls_connect_socket_nid_postfix(client, sock, "localhost") == 0);
+        Check(tls_handshake_nid_postfix(client) == 0);
+        Check(tls_close_nid_postfix(client) == 0);
+        tls_free_nid_postfix(client);
+        tls_config_free_nid_postfix(config);
+        Check(close_nid_postfix(sock) == 0);
+        thread.join();
+    }
+    server.ClearClientCertificateRequirement();
 }
 
 class ScopedSystemCaDir {
