@@ -328,7 +328,7 @@ private:
         } else if (next == u'/' && IsLetter(at(position + 2))) {
             position += 2;
             const auto tag = readTag();
-            if (tag.complete) leaveHead(tag.name);
+            if (tag.complete) endElement(tag.name);
         } else if (text.substr(position, 4) == u"<!--") {
             position += 4;
             skipComment();
@@ -412,14 +412,20 @@ private:
         if (tag.name != u"html" && tag.name != u"head") leaveHead(tag.name);
         if (tag.name == u"title") {
             const auto content = readElementText(tag.name);
+            if (title && titleIsInsideTable) stop(u"a second title in the table that holds the first");
             if (title) return;
-            if (insideTable) stop(u"its first title in a table");
             title = content;
+            titleIsInsideTable = openTables > 0;
         } else if (tag.name == u"style") {
             checkStyle(readElementText(tag.name));
         } else if (tag.name == u"table") {
-            insideTable = true;
+            ++openTables;
         }
+    }
+
+    void endElement(std::u16string_view name) {
+        if (name == u"table" && openTables > 0 && --openTables == 0) titleIsInsideTable = false;
+        leaveHead(name);
     }
 
     void leaveHead(std::u16string_view name) {
@@ -602,7 +608,8 @@ private:
     const std::string& caller;
     std::size_t position = 0;
     std::optional<std::u16string_view> title;
-    bool insideTable = false;
+    std::size_t openTables = 0;
+    bool titleIsInsideTable = false;
     bool insideHead = true;
     bool looksForEncoding;
     bool foundEncoding = false;
