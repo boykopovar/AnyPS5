@@ -1197,6 +1197,12 @@ bool HasContiguousNativeProtection(std::uintptr_t start, std::uintptr_t end, int
 
 void ForgetMap(const void* addr, size_t len);
 
+struct ForgetMapAtEnd {
+    const void* addr;
+    size_t len;
+    ~ForgetMapAtEnd() { ForgetMap(addr, len); }
+};
+
 bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t len, int prot, int flags, int64_t physStart = -1, bool zero = false) {
     if (addr == nullptr || (flags & GuestMapFixedFlag) == 0 || (flags & GuestMapNoOverwrite) != 0 || !mutation.Covers(addr, len)) return false;
     ValidateRange(addr, len, PS5_PAGE_SIZE);
@@ -1210,11 +1216,7 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
 #elif defined(_WIN32)
         ErasePastEnd(addr, len);
 #endif
-        const struct ForgetAtEnd {
-            const void* addr;
-            size_t len;
-            ~ForgetAtEnd() { ForgetMap(addr, len); }
-        } forget{addr, len};
+        const ForgetMapAtEnd forget{addr, len};
         std::lock_guard lock(g_directLock);
         if (physStart >= 0) {
             const auto phys = static_cast<std::uint64_t>(physStart);
@@ -1618,6 +1620,7 @@ void UnmapRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t le
     mutation.Unmap(addr, len, [&](const void* piece, std::size_t pieceBytes, const void* allocation, bool last) {
         auto* pieceAddress = const_cast<void*>(piece);
         std::lock_guard lock(g_directLock);
+        const ForgetMapAtEnd forget{piece, pieceBytes};
         EraseMappings(reinterpret_cast<std::uintptr_t>(piece), reinterpret_cast<std::uintptr_t>(piece) + pieceBytes);
 #if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
         Unmap(pieceAddress, pieceBytes);
@@ -1626,7 +1629,6 @@ void UnmapRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t le
         else if (last) munmap_release(const_cast<void*>(allocation));
         else munmap(pieceAddress, pieceBytes);
 #endif
-        ForgetMap(piece, pieceBytes);
     });
     EraseReservations(addr, len);
     ForgetMap(addr, len);
