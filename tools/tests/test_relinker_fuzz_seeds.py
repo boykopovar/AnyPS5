@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import relinker_fuzz_seeds
+import unwrap_self
 
 
 class RelinkerFuzzSeedsTests(unittest.TestCase):
@@ -106,6 +107,51 @@ class RelinkerFuzzSeedsTests(unittest.TestCase):
                 data = path.read_bytes()
                 self.assertIn(data[0], relinker_fuzz_seeds.SELECTORS)
                 self.assertGreaterEqual(len(data), 65)
+
+    def test_guest_module_seeds_cover_every_module_and_configuration(self):
+        builders = relinker_fuzz_seeds.MODULE_BUILDERS
+        images = dict(relinker_fuzz_seeds.images(builders))
+        self.assertTrue(images)
+        selectors = relinker_fuzz_seeds.configurations(relinker_fuzz_seeds.guest_module_configuration)
+        self.assertEqual(len(selectors), 24)
+        self.assertEqual(len({(selector % 3, selector & 4, selector & 8, selector & 16) for selector in selectors}), 24)
+        self.assertEqual(dict(relinker_fuzz_seeds.selected_seeds(builders, selectors)),
+                         {f"{name}-{selector}": bytes([selector]) + image for name, image in images.items() for selector in selectors})
+
+    def test_guest_module_seeds_are_written_for_the_chosen_configurations(self):
+        selectors = relinker_fuzz_seeds.configurations(relinker_fuzz_seeds.guest_module_configuration)
+        for arguments, expected in (((), relinker_fuzz_seeds.SELECTORS), (("--all-configurations",), selectors)):
+            with self.subTest(arguments=arguments), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.object(relinker_fuzz_seeds, "images", return_value=[("module", b"A" * 64)]) as images:
+                output = Path(directory) / "seeds"
+                code, _, stderr = self.run_main(output, "--fuzzer", "guest-module", *arguments)
+                self.assertEqual((code, stderr), (0, ""))
+                images.assert_called_once_with(relinker_fuzz_seeds.MODULE_BUILDERS)
+                self.assertEqual({path.name: path.read_bytes() for path in output.iterdir()},
+                                 {f"module-{selector}": bytes([selector]) + b"A" * 64 for selector in expected})
+
+    def test_self_reader_seeds_unwrap_to_their_image(self):
+        images = dict(relinker_fuzz_seeds.images(relinker_fuzz_seeds.BUILDERS + relinker_fuzz_seeds.MODULE_BUILDERS))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "seeds"
+            code, _, stderr = self.run_main(output, "--fuzzer", "self-reader")
+            self.assertEqual((code, stderr), (0, ""))
+            self.assertEqual(len(list(output.iterdir())), len(images) * 2)
+            for magic in (unwrap_self.SELF_MAGIC, unwrap_self.SELF_MAGIC_KERNEL):
+                seed = output / f"test_guest_module_args-args_module-{magic:08x}"
+                self.assertEqual(seed.read_bytes()[:4], magic.to_bytes(4, "little"))
+                unwrap_self.unwrap(seed, root / "module")
+                image = images["test_guest_module_args-args_module"]
+                self.assertEqual((root / "module").read_bytes()[:64], image[:64])
+
+    def test_self_reader_seeds_refuse_configurations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "seeds"
+            code, stdout, stderr = self.run_main(output, "--fuzzer", "self-reader", "--all-configurations")
+            self.assertEqual((code, stdout), (2, ""))
+            self.assertIn("self-reader seeds have no selector", stderr)
+            self.assertFalse(output.exists())
 
     def test_creates_nested_parent_directories_and_writes_seeds(self):
         with tempfile.TemporaryDirectory() as directory:

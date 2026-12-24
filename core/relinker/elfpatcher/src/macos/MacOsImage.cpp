@@ -589,6 +589,32 @@ private:
     }
 };
 
+struct RvaRange {
+    std::uint64_t Begin;
+    std::uint64_t End;
+};
+
+std::vector<RvaRange> TrampolineRanges(const std::vector<Codegen::TrampolineSite>& sites, const Windows::WindowsLoadImage& image) {
+    std::vector<RvaRange> ranges;
+    ranges.reserve(sites.size());
+    for (const auto& site : sites) {
+        const std::uint64_t begin = image.GetRva(site.Address, site.Length);
+        ranges.push_back({begin, begin + site.Length});
+    }
+    std::sort(ranges.begin(), ranges.end(), [](const auto& left, const auto& right) { return left.Begin < right.Begin; });
+    std::vector<RvaRange> ascending;
+    ascending.reserve(ranges.size());
+    for (const auto& range : ranges)
+        if (ascending.empty() || range.End > ascending.back().End) ascending.push_back(range);
+    return ascending;
+}
+
+std::optional<std::uint64_t> FirstOverlap(const std::vector<RvaRange>& ranges, const std::uint64_t begin, const std::uint64_t length) {
+    const auto range = std::upper_bound(ranges.begin(), ranges.end(), begin, [](const std::uint64_t value, const auto& candidate) { return value < candidate.End; });
+    if (range == ranges.end() || range->Begin >= begin + length) return std::nullopt;
+    return range->Begin;
+}
+
 }
 
 std::uint64_t GuestTlsBlockSize(const Domain::ProgramHeader& tls) {
@@ -612,19 +638,15 @@ std::vector<std::uint8_t> WriteMacOsImage(MacOsImageInput& input) {
     segments.push_back({"__TEXT", 0, LoadRva, VmProtRead | VmProtExecute, {}, {}});
     const auto guestSegments = segments.size();
     auto sections = image.BuildSections();
+    const auto trampolineRanges = input.Trampolines != nullptr ? TrampolineRanges(*input.Trampolines, image) : std::vector<RvaRange>{};
     for (const auto& trap : tls.GsTraps) {
         const auto target = tls.BranchTargets.upper_bound(trap.Rva);
         if (target != tls.BranchTargets.end() && *target < trap.Rva + trap.Length)
             throw Domain::RelinkerException("Branch enters a guest GS instruction", *target);
         if (trap.Entry)
             throw Domain::RelinkerException("GS trap would overwrite an executable entry point", *trap.Entry);
-        if (input.Trampolines != nullptr) {
-            for (const auto& site : *input.Trampolines) {
-                const auto siteRva = image.GetRva(site.Address, site.Length);
-                if (siteRva < trap.Rva + trap.Length && trap.Rva < siteRva + site.Length)
-                    throw Domain::RelinkerException("AMD-only instruction is also a guest GS access", siteRva);
-            }
-        }
+        if (const auto siteRva = FirstOverlap(trampolineRanges, trap.Rva, trap.Length))
+            throw Domain::RelinkerException("AMD-only instruction is also a guest GS access", *siteRva);
         const auto section = std::find_if(sections.begin(), sections.end(), [&](const auto& candidate) {
             return trap.Rva >= candidate.Rva && trap.Rva - candidate.Rva < candidate.Data.size();
         });
@@ -637,11 +659,8 @@ std::vector<std::uint8_t> WriteMacOsImage(MacOsImageInput& input) {
     }
     if (input.Trampolines != nullptr && !input.Trampolines->empty()) {
         for (const auto& access : tls.Accesses) {
-            for (const auto& site : *input.Trampolines) {
-                const auto siteRva = image.GetRva(site.Address, site.Length);
-                if (siteRva < access.Rva + access.Length && access.Rva < siteRva + site.Length)
-                    throw Domain::RelinkerException("AMD-only instruction is also a guest TLS access", siteRva);
-            }
+            if (const auto siteRva = FirstOverlap(trampolineRanges, access.Rva, access.Length))
+                throw Domain::RelinkerException("AMD-only instruction is also a guest TLS access", *siteRva);
         }
         auto stubRva = Windows::AlignRva(image.GetEndRva());
         Windows::WindowsTrampolineBuilder().Build(*input.Trampolines, image, sections, stubRva);

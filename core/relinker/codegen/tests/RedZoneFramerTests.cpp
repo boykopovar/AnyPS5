@@ -929,6 +929,33 @@ void skipsSitesTakenByOtherStubs() {
     require(sites.empty() && report.Skipped.at("overlaps another stub") == 1, "a site over another stub was framed");
 }
 
+void comparesSitesWithOtherStubsByTheirBytes() {
+    const auto input = image({leaf(StoreBelowPushes)});
+    const auto entry = Base + 0x40;
+    const auto body = entry + Prologue.size();
+    const auto exit = body + StoreBelowPushes.size();
+    const auto end = exit + Exit.size();
+    struct Case {
+        std::uint64_t Address;
+        std::size_t Length;
+        bool Framed;
+    };
+    const std::vector<Case> cases{
+        {entry - 5, 5, true}, {entry - 4, 5, false}, {body - 1, 1, false}, {body, exit - body, true}, {exit - 4, 5, false},
+        {end - 1, 5, false}, {end, 5, true}, {end, 0x1000, true}, {entry - 1, 0x1000, false},
+    };
+    for (const auto& item : cases) {
+        Codegen::TrampolineSite other{};
+        other.Address = item.Address;
+        other.Length = item.Length;
+        Codegen::RedZoneFrameReport report;
+        std::vector<Codegen::RedZoneDisplacement> displacements;
+        const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {other}, report, displacements);
+        require(sites.size() == (item.Framed ? 2 : 0) && report.Skipped.contains("overlaps another stub") != item.Framed,
+            "a leaf was not checked against the " + std::to_string(item.Length) + " bytes of another stub at offset " + std::to_string(item.Address - Base));
+    }
+}
+
 void framesAPointerOnlyFunctionByItsOwnBounds() {
     const auto first = leaf(StoreBelowPushes);
     std::vector<std::uint8_t> secondBody = StoreBelowPushes;
@@ -1249,6 +1276,7 @@ int main() {
         framesRedZoneLeaf();
         leavesOtherFunctions();
         skipsSitesTakenByOtherStubs();
+        comparesSitesWithOtherStubsByTheirBytes();
         framesLeafWithoutFramePointer();
         shiftsByTheDeepestOperandBelowRsp();
         movesPositiveOperandsThatFitAfterTheShift();

@@ -9,6 +9,9 @@ ROOT = Path(__file__).resolve().parent.parent
 TESTS = ROOT / "core" / "relinker" / "relinker" / "tests"
 BUILDERS = ("fixture", "image", "make_image", "tls_image", "padded_image", "executable_image",
             "empty_tls_image", "make_eof_segment_prefix_image")
+MODULE_BUILDERS = ("args_module", "no_relocation_module", "host_module", "libc_module", "lifecycle_module",
+                   "provider", "guest_provider", "spinning_provider", "guest_image", "guest_with_tls",
+                   "build_guest_module", "ps5_module", "sce_module", "module_with_relative_relocation")
 SELECTORS = (0, 1, 2, 4)
 
 
@@ -20,7 +23,7 @@ def without_arguments(function):
     return True
 
 
-def images():
+def images(builders=BUILDERS):
     sys.path.insert(0, str(TESTS))
     for path in sorted(TESTS.glob("test_*.py")):
         try:
@@ -28,7 +31,7 @@ def images():
         except Exception as error:
             print(f"warning: no seeds from {path.name}: it cannot be imported: {error}", file=sys.stderr)
             continue
-        for name in BUILDERS:
+        for name in builders:
             function = getattr(module, name, None)
             if not callable(function) or not without_arguments(function):
                 continue
@@ -41,17 +44,51 @@ def images():
                 yield f"{path.stem}-{name}", bytes(data)
 
 
+def conversion_configuration(selector):
+    return selector % 3, bool(selector & 4), (selector >> 3) % 3
+
+
+def guest_module_configuration(selector):
+    return selector % 3, bool(selector & 4), bool(selector & 8), bool(selector & 16)
+
+
+def configurations(configuration):
+    selectors = {}
+    for selector in range(256):
+        selectors.setdefault(configuration(selector), selector)
+    return tuple(selectors.values())
+
+
+def selected_seeds(builders, selectors):
+    for name, data in images(builders):
+        for selector in selectors:
+            yield f"{name}-{selector}", bytes([selector]) + data
+
+
+def self_seeds():
+    sys.path.insert(0, str(TESTS))
+    from test_self_input import unwrap_self, wrap
+    for name, data in images(BUILDERS + MODULE_BUILDERS):
+        for magic in (unwrap_self.SELF_MAGIC, unwrap_self.SELF_MAGIC_KERNEL):
+            yield f"{name}-{magic:08x}", bytes(wrap(data, magic))
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Write relinker test fixtures as relinker_conversion_fuzzer seeds")
+    parser = argparse.ArgumentParser(description="Write relinker test fixtures as seeds of a relinker fuzzer")
     parser.add_argument("output", type=Path)
+    parser.add_argument("--fuzzer", choices=("conversion", "guest-module", "self-reader"), default="conversion",
+                        help="fuzzer that reads the seeds; default: conversion")
     parser.add_argument("--all-configurations", action="store_true", help="cover every distinct fuzzer selector configuration")
     arguments = parser.parse_args(argv)
-    selectors = SELECTORS
-    if arguments.all_configurations:
-        configurations = {}
-        for selector in range(256):
-            configurations.setdefault((selector % 3, bool(selector & 4), (selector >> 3) % 3), selector)
-        selectors = tuple(configurations.values())
+    if arguments.fuzzer == "self-reader":
+        if arguments.all_configurations:
+            parser.error("--all-configurations: self-reader seeds have no selector")
+        seeds = self_seeds()
+    else:
+        guest = arguments.fuzzer == "guest-module"
+        configuration = guest_module_configuration if guest else conversion_configuration
+        seeds = selected_seeds(MODULE_BUILDERS if guest else BUILDERS,
+                               configurations(configuration) if arguments.all_configurations else SELECTORS)
     if arguments.output.is_file():
         parser.error(f"{arguments.output} is an existing file, not a directory")
     try:
@@ -60,13 +97,12 @@ def main(argv=None):
         parser.error(str(error))
     count = 0
     try:
-        for name, data in images():
-            for selector in selectors:
-                with tempfile.TemporaryDirectory(dir=arguments.output) as temporary:
-                    seed = Path(temporary) / "seed"
-                    seed.write_bytes(bytes([selector]) + data)
-                    seed.replace(arguments.output / f"{name}-{selector}")
-                count += 1
+        for name, data in seeds:
+            with tempfile.TemporaryDirectory(dir=arguments.output) as temporary:
+                seed = Path(temporary) / "seed"
+                seed.write_bytes(data)
+                seed.replace(arguments.output / name)
+            count += 1
     except OSError as error:
         parser.error(str(error))
     print(f"{count} seeds written to {arguments.output}")
