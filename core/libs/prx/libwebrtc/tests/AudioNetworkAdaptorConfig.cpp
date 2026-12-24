@@ -1,4 +1,5 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -7,6 +8,8 @@
 #include <unistd.h>
 #endif
 
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,32 +22,6 @@ void Require(bool condition, std::source_location location = std::source_locatio
     if (condition) return;
     std::fprintf(stderr, "libwebrtc AudioNetworkAdaptorImpl::Config check failed at line %u\n", location.line());
     std::abort();
-}
-
-void TestConstructorClearsTheEventLog() {
-    WebRtcAudioNetworkAdaptorConfig config;
-    std::memset(&config, 0xA5, sizeof(config));
-    _ZN6webrtc23AudioNetworkAdaptorImpl6ConfigC1Ev_nid_postfix(&config);
-    Require(config.eventLog == nullptr);
-}
-
-void TestDestructorLeavesTheEventLog() {
-    int eventLog = 0;
-    WebRtcAudioNetworkAdaptorConfig config {&eventLog};
-    _ZN6webrtc23AudioNetworkAdaptorImpl6ConfigD1Ev_nid_postfix(&config);
-    Require(config.eventLog == &eventLog);
-    _ZN6webrtc23AudioNetworkAdaptorImpl6ConfigC1Ev_nid_postfix(&config);
-    _ZN6webrtc23AudioNetworkAdaptorImpl6ConfigD1Ev_nid_postfix(&config);
-    Require(config.eventLog == nullptr);
-}
-
-void TestNullConfigThrows() {
-    try {
-        _ZN6webrtc23AudioNetworkAdaptorImpl6ConfigC1Ev_nid_postfix(nullptr);
-    } catch (const std::invalid_argument&) {
-        return;
-    }
-    Require(false);
 }
 
 struct GuardedPage {
@@ -87,15 +64,69 @@ struct GuardedPage {
     }
 };
 
-void TestGuardedPointerThrows() {
+void TestConstructorClearsTheEventLog() {
     GuardedPage page;
-    page.SetReadOnly();
+    auto* config = page.As<WebRtcAudioNetworkAdaptorConfig>();
+    std::memset(config, 0xA5, sizeof(*config));
+    _ZN6webrtc23AudioNetworkAdaptorImpl6ConfigC1Ev_nid_postfix(config);
+    Require(config->eventLog == nullptr);
+}
+
+void TestDestructorLeavesTheEventLog() {
+    int eventLog = 0;
+    GuardedPage page;
+    auto* config = page.As<WebRtcAudioNetworkAdaptorConfig>();
+    config->eventLog = &eventLog;
+    _ZN6webrtc23AudioNetworkAdaptorImpl6ConfigD1Ev_nid_postfix(config);
+    Require(config->eventLog == &eventLog);
+    _ZN6webrtc23AudioNetworkAdaptorImpl6ConfigC1Ev_nid_postfix(config);
+    _ZN6webrtc23AudioNetworkAdaptorImpl6ConfigD1Ev_nid_postfix(config);
+    Require(config->eventLog == nullptr);
+}
+
+void TestNullConfigThrows() {
     try {
-        _ZN6webrtc23AudioNetworkAdaptorImpl6ConfigC1Ev_nid_postfix(page.As<WebRtcAudioNetworkAdaptorConfig>());
+        _ZN6webrtc23AudioNetworkAdaptorImpl6ConfigC1Ev_nid_postfix(nullptr);
     } catch (const std::invalid_argument&) {
         return;
     }
     Require(false);
+}
+
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteSize = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+void TestGuardedPointerThrows() {
+    GuardedPage page;
+    page.SetReadOnly();
+    const ScopedHostWriteHook hook;
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(page.base);
+    g_expectedHostWriteSize = sizeof(WebRtcAudioNetworkAdaptorConfig);
+    g_expectedHostWriteHits = 0;
+    errno = 71;
+    bool threw = false;
+    try {
+        _ZN6webrtc23AudioNetworkAdaptorImpl6ConfigC1Ev_nid_postfix(page.As<WebRtcAudioNetworkAdaptorConfig>());
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw && g_expectedHostWriteHits == 1 && errno == 71);
 }
 
 }

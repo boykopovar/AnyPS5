@@ -22,16 +22,22 @@ struct Radix {
 constexpr Radix Decimal{10, 9, 0, 'e'};
 constexpr Radix Hexadecimal{16, 7, 4, 'p'};
 
+constexpr std::array<std::int8_t, 128> MakeDigitLut() {
+    std::array<std::int8_t, 128> lut{};
+    lut.fill(-1);
+    for (int c = '0'; c <= '9'; ++c) lut[static_cast<std::size_t>(c)] = static_cast<std::int8_t>(c - '0');
+    for (int c = 'a'; c <= 'z'; ++c) lut[static_cast<std::size_t>(c)] = static_cast<std::int8_t>(c - 'a' + 10);
+    for (int c = 'A'; c <= 'Z'; ++c) lut[static_cast<std::size_t>(c)] = static_cast<std::int8_t>(c - 'A' + 10);
+    return lut;
+}
+
+constexpr auto DigitLut = MakeDigitLut();
+
 template<typename TChar>
 int DigitValue(const Radix& radix, TChar character) {
-    int value = -1;
-    if (character >= '0' && character <= '9') {
-        value = static_cast<int>(character - '0');
-    } else if (character >= 'a' && character <= 'z') {
-        value = static_cast<int>(character - 'a') + 10;
-    } else if (character >= 'A' && character <= 'Z') {
-        value = static_cast<int>(character - 'A') + 10;
-    }
+    const auto uc = static_cast<std::make_unsigned_t<TChar>>(character);
+    if (uc >= 128) return -1;
+    const int value = DigitLut[static_cast<std::size_t>(uc)];
     return value < radix.base ? value : -1;
 }
 
@@ -180,8 +186,21 @@ int Scan(const Radix& radix, const TChar* start, const TChar* text, TChar** end,
 template<typename TFloat>
 TFloat ScaledWide(const char16_t* text, char16_t** end, std::int64_t pten, int* error, TFloat (APS5_VABI *parse)(const char*, char**, std::int64_t, int*), const char* function) {
     if (text == nullptr) throw std::invalid_argument(std::string(function) + ": null text");
-    std::string prefix;
-    for (const char16_t* character = text; *character != 0 && *character < 0x80; ++character) prefix.push_back(static_cast<char>(*character));
+    std::array<char, 128> stackBuf{};
+    std::size_t len = 0;
+    const char16_t* cursor = text;
+    while (len + 1 < stackBuf.size() && *cursor != 0 && *cursor < 0x80) {
+        stackBuf[len++] = static_cast<char>(*cursor++);
+    }
+    if (*cursor == 0 || *cursor >= 0x80) {
+        stackBuf[len] = '\0';
+        char* stop = nullptr;
+        const TFloat value = parse(stackBuf.data(), &stop, pten, error);
+        if (end != nullptr) *end = const_cast<char16_t*>(text) + (stop - stackBuf.data());
+        return value;
+    }
+    std::string prefix(stackBuf.data(), len);
+    for (; *cursor != 0 && *cursor < 0x80; ++cursor) prefix.push_back(static_cast<char>(*cursor));
     char* stop = nullptr;
     const TFloat value = parse(prefix.c_str(), &stop, pten, error);
     if (end != nullptr) *end = const_cast<char16_t*>(text) + (stop - prefix.c_str());

@@ -10,6 +10,7 @@
 #include <cstring>
 #include <ctime>
 #include <stdexcept>
+#include <string_view>
 
 static constexpr int SCE_OK = 0;
 
@@ -35,6 +36,16 @@ static constexpr std::int64_t IDLE_LIMIT_NANOS = 100 * NANOS_PER_MILLISECOND;
 static constexpr std::int64_t GIVE_UP_NANOS = 10 * NANOS_PER_SECOND;
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+template<typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 
 static void SetTimeZone(const char* zone) {
 #ifdef _WIN32
@@ -96,6 +107,27 @@ static void OmittedTimeIsFaultAfterClockValidation() {
         Require(sceKernelClockGettime(clockId, nullptr) == fault);
     }
     Require(sceKernelClockGettime(21, nullptr) == fault);
+}
+
+static void BadTimePointersFault() {
+    constexpr std::size_t page = 0x4000;
+    void* memory = nullptr;
+    Require(sceKernelMapFlexibleMemory(&memory, page, 3, 0) == 0 && memory != nullptr);
+    Require(sceKernelMprotect(memory, page, 1) == 0);
+    auto* readOnly = static_cast<KernelTimespec*>(memory);
+    auto* unmapped = reinterpret_cast<KernelTimespec*>(std::uintptr_t{0x10});
+    constexpr int fault = static_cast<int>(0x8002000eu);
+    for (const int clockId : {GUEST_CLOCK_REALTIME, GUEST_CLOCK_MONOTONIC, GUEST_CLOCK_SECOND, GUEST_CLOCK_THREAD_CPUTIME_ID}) {
+        for (auto* bad : {unmapped, readOnly}) {
+            *__error_nid_postfix() = 0;
+            Require(clock_gettime_nid_postfix(clockId, bad) == -1 && *__error_nid_postfix() == 14);
+            *__error_nid_postfix() = 0;
+            Require(clock_getres_nid_postfix(clockId, bad) == -1 && *__error_nid_postfix() == 14);
+            Require(sceKernelClockGettime(clockId, bad) == fault);
+            Require(sceKernelClockGetres(clockId, bad) == fault);
+        }
+    }
+    Require(readOnly->tv_sec == 0 && readOnly->tv_nsec == 0);
 }
 
 static void InvalidClockIdFailsGettime() {
@@ -176,16 +208,16 @@ static void ResolutionsAreTheConsoles() {
     Read(GUEST_CLOCK_PROCESS_CPUTIME_ID);
 }
 
-static void Clock20UsesScaledMonotonicTime() {
+static void Clock20UsesMonotonicTime() {
     constexpr int clockId = 20;
     constexpr std::int64_t tickCeilingNanos = 30518;
     constexpr std::int64_t microsecondTruncationNanos = 1000;
-    const auto before = Nanos(GUEST_CLOCK_MONOTONIC) / 64;
+    const auto before = Nanos(GUEST_CLOCK_MONOTONIC);
     const auto posix = Nanos(clockId);
     KernelTimespec sceTime{-1, -1};
     Require(sceKernelClockGettime(clockId, &sceTime) == SCE_OK);
     const auto sce = sceTime.tv_sec * NANOS_PER_SECOND + sceTime.tv_nsec;
-    const auto after = Nanos(GUEST_CLOCK_MONOTONIC) / 64;
+    const auto after = Nanos(GUEST_CLOCK_MONOTONIC);
     Require(before - tickCeilingNanos - microsecondTruncationNanos <= posix && posix <= sce && sce <= after);
     Require(posix % 1000 == 0 && sce % 1000 == 0);
 }
@@ -220,14 +252,52 @@ static void Clock21TracksProcessCpuTime() {
 }
 
 static void ProcessClocksAreOrdered() {
-    constexpr std::int64_t profResolution = NANOS_PER_MILLISECOND;
     for (int i = 0; i < 1000; ++i) {
         const std::int64_t user = Nanos(GUEST_CLOCK_VIRTUAL);
         const std::int64_t userAndSystem = Nanos(GUEST_CLOCK_PROF);
-        const std::int64_t execution = Nanos(GUEST_CLOCK_PROCESS_CPUTIME_ID);
         Require(user <= userAndSystem);
-        Require(userAndSystem <= execution + profResolution);
     }
+}
+
+static std::int64_t ResourceUsageMicros(bool countSystem) {
+    GuestResourceUsage usage{};
+    Require(getrusage_nid_postfix(0, &usage) == SCE_OK);
+    const auto toMicros = [](const KernelTimeval& time) { return time.tv_sec * 1000000LL + time.tv_usec; };
+    return toMicros(usage.ru_utime) + (countSystem ? toMicros(usage.ru_stime) : 0LL);
+}
+
+static void ProcessClocksCarryResourceUsageMicroseconds() {
+    const std::int64_t wallStart = Nanos(GUEST_CLOCK_MONOTONIC);
+    volatile std::uint64_t work = 0;
+    while (Nanos(GUEST_CLOCK_MONOTONIC) - wallStart < 30 * NANOS_PER_MILLISECOND)
+        for (int i = 0; i < 100000; ++i) work = work + 1;
+    for (int i = 0; i < 1000; ++i) {
+        const std::int64_t userBefore = ResourceUsageMicros(false);
+        const std::int64_t user = Nanos(GUEST_CLOCK_VIRTUAL);
+        const std::int64_t userAfter = ResourceUsageMicros(false);
+        Require(userBefore * 1000 <= user && user < (userAfter + 1) * 1000);
+        const std::int64_t bothBefore = ResourceUsageMicros(true);
+        const std::int64_t both = Nanos(GUEST_CLOCK_PROF);
+        KernelTimespec sceTime{-1, -1};
+        Require(sceKernelClockGettime(GUEST_CLOCK_PROF, &sceTime) == SCE_OK);
+        const std::int64_t sce = sceTime.tv_sec * NANOS_PER_SECOND + sceTime.tv_nsec;
+        const std::int64_t clock21 = Nanos(21);
+        const std::int64_t bothAfter = ResourceUsageMicros(true);
+        Require(bothBefore * 1000 <= both && both <= sce && sce < (bothAfter + 2) * 1000);
+        Require(bothBefore * 1000 <= clock21 && clock21 < (bothAfter + 2) * 1000);
+    }
+}
+
+static void ProcessElapsedClockAdvancesWhileSleeping() {
+    const auto beforeStart = Nanos(GUEST_CLOCK_MONOTONIC);
+    const auto elapsedStart = Nanos(GUEST_CLOCK_PROCESS_CPUTIME_ID);
+    const auto afterStart = Nanos(GUEST_CLOCK_MONOTONIC);
+    Require(sceKernelUsleep_nid_postfix(100000) == SCE_OK);
+    const auto beforeEnd = Nanos(GUEST_CLOCK_MONOTONIC);
+    const auto elapsedEnd = Nanos(GUEST_CLOCK_PROCESS_CPUTIME_ID);
+    const auto afterEnd = Nanos(GUEST_CLOCK_MONOTONIC);
+    Require(beforeEnd - afterStart <= elapsedEnd - elapsedStart);
+    Require(elapsedEnd - elapsedStart <= afterEnd - beforeStart);
 }
 
 static void BusyProcessAccumulatesUserTime() {
@@ -307,9 +377,9 @@ static void CalendarConversionsInitializeTheirState() {
     Require(sceKernelConvertLocaltimeToUtc(0, 0, badTime, nullptr, nullptr) == static_cast<int>(0x8002000eu));
     Require(sceKernelConvertLocaltimeToUtc(0, 0, nullptr, badState, nullptr) == static_cast<int>(0x8002000eu));
     Require(sceKernelConvertLocaltimeToUtc(0, 0, nullptr, nullptr, badDst) == static_cast<int>(0x8002000eu));
-    Require(sceKernelConvertUtcToLocaltime(0, badTime, nullptr, nullptr) == static_cast<int>(0x8002000eu));
-    Require(sceKernelConvertUtcToLocaltime(0, nullptr, badState, nullptr) == static_cast<int>(0x8002000eu));
-    Require(sceKernelConvertUtcToLocaltime(0, nullptr, nullptr, badDst) == static_cast<int>(0x8002000eu));
+    Require(Faults([&] { sceKernelConvertUtcToLocaltime(0, badTime, nullptr, nullptr); }));
+    Require(Faults([&] { sceKernelConvertUtcToLocaltime(0, nullptr, badState, nullptr); }));
+    Require(Faults([&] { sceKernelConvertUtcToLocaltime(0, nullptr, nullptr, badDst); }));
 }
 
 static void RequireSettimeError(int clockId, const KernelTimespec* time, int error) {
@@ -317,23 +387,58 @@ static void RequireSettimeError(int clockId, const KernelTimespec* time, int err
     Require(clock_settime_nid_postfix(clockId, time) == -1 && *__error_nid_postfix() == error);
 }
 
-static void SettimeIsRefusedLikeAJailedProcess() {
-    const KernelTimespec valid{1767225600, 5};
-    RequireSettimeError(GUEST_CLOCK_REALTIME, nullptr, 14);
-    RequireSettimeError(GUEST_CLOCK_MONOTONIC, nullptr, 14);
+extern "C" int SetTimeOfDay_nid_no_patch(const KernelTimeval* tv, const KernelTimezone* tz);
+
+static void SettimeFollowsTheMeasuredConsoleModel() {
+    RequireSettimeError(GUEST_CLOCK_REALTIME, nullptr, 22);
+    RequireSettimeError(GUEST_CLOCK_MONOTONIC, nullptr, 22);
     for (const std::uintptr_t bad : {std::uintptr_t{1}, std::uintptr_t{0x10}}) {
         RequireSettimeError(GUEST_CLOCK_REALTIME, reinterpret_cast<const KernelTimespec*>(bad), 14);
         RequireSettimeError(GUEST_CLOCK_MONOTONIC, reinterpret_cast<const KernelTimespec*>(bad), 14);
     }
+    KernelTimespec stamp{};
+    Require(clock_gettime_nid_postfix(GUEST_CLOCK_REALTIME, &stamp) == 0 && stamp.tv_sec > 0);
     const KernelTimespec negativeNanoseconds{0, -1};
     const KernelTimespec wholeSecondOfNanoseconds{0, NANOS_PER_SECOND};
     const KernelTimespec negativeSeconds{-1, 0};
-    for (const int clockId : {GUEST_CLOCK_REALTIME, GUEST_CLOCK_VIRTUAL, GUEST_CLOCK_PROF, GUEST_CLOCK_MONOTONIC, GUEST_CLOCK_REALTIME_PRECISE,
-             GUEST_CLOCK_SECOND, GUEST_CLOCK_THREAD_CPUTIME_ID, GUEST_CLOCK_PROCESS_CPUTIME_ID, -1, 16})
-        for (const KernelTimespec* time : {&valid, &negativeNanoseconds, &wholeSecondOfNanoseconds, &negativeSeconds})
-            RequireSettimeError(clockId, time, 1);
+    for (const int clockId : {GUEST_CLOCK_REALTIME, GUEST_CLOCK_MONOTONIC, 16})
+        for (const KernelTimespec* time : {&negativeNanoseconds, &wholeSecondOfNanoseconds, &negativeSeconds})
+            RequireSettimeError(clockId, time, 22);
+    for (const int clockId : {GUEST_CLOCK_VIRTUAL, GUEST_CLOCK_PROF, 3, GUEST_CLOCK_MONOTONIC, GUEST_CLOCK_UPTIME, GUEST_CLOCK_UPTIME_PRECISE,
+             GUEST_CLOCK_UPTIME_FAST, GUEST_CLOCK_REALTIME_PRECISE, GUEST_CLOCK_REALTIME_FAST, GUEST_CLOCK_MONOTONIC_PRECISE,
+             GUEST_CLOCK_MONOTONIC_FAST, GUEST_CLOCK_SECOND, GUEST_CLOCK_THREAD_CPUTIME_ID, GUEST_CLOCK_PROCESS_CPUTIME_ID, 18, 19, 20, 21, -1})
+        RequireSettimeError(clockId, &stamp, 22);
+    for (const int clockId : {16, 17}) {
+        *__error_nid_postfix() = 0;
+        Require(clock_settime_nid_postfix(clockId, &stamp) == 0 && *__error_nid_postfix() == 0);
+    }
+    RequireSettimeError(GUEST_CLOCK_REALTIME, &stamp, 1);
+    KernelTimespec after{};
+    Require(clock_gettime_nid_postfix(GUEST_CLOCK_REALTIME, &after) == 0);
+    const std::int64_t drift = after.tv_sec > stamp.tv_sec ? after.tv_sec - stamp.tv_sec : stamp.tv_sec - after.tv_sec;
+    Require(drift <= 10);
+}
+
+static void SettimeofdayFollowsTheMeasuredConsoleModel() {
+    Require(SetTimeOfDay_nid_no_patch(nullptr, nullptr) == 0);
+    auto* const bad = reinterpret_cast<const KernelTimeval*>(static_cast<std::uintptr_t>(0x10));
+    *__error_nid_postfix() = 0;
+    Require(SetTimeOfDay_nid_no_patch(bad, nullptr) == -1 && *__error_nid_postfix() == 14);
+    const KernelTimeval negativeSeconds{-1, 0};
+    const KernelTimeval wholeSecondOfMicroseconds{0, 1000000};
+    for (const KernelTimeval* time : {&negativeSeconds, &wholeSecondOfMicroseconds}) {
+        *__error_nid_postfix() = 0;
+        Require(SetTimeOfDay_nid_no_patch(time, nullptr) == -1 && *__error_nid_postfix() == 22);
+    }
+    const KernelTimezone zone{0, 0};
+    *__error_nid_postfix() = 0;
+    Require(SetTimeOfDay_nid_no_patch(nullptr, &zone) == -1 && *__error_nid_postfix() == 1);
     KernelTimespec now{};
-    Require(clock_gettime_nid_postfix(GUEST_CLOCK_REALTIME, &now) == 0 && now.tv_sec > 0 && now.tv_sec != valid.tv_sec);
+    Require(clock_gettime_nid_postfix(GUEST_CLOCK_REALTIME, &now) == 0 && now.tv_sec > 0);
+    const KernelTimeval stamp{now.tv_sec, 0};
+    *__error_nid_postfix() = 0;
+    Require(SetTimeOfDay_nid_no_patch(&stamp, nullptr) == -1 && *__error_nid_postfix() == 1);
+    Require(clock_gettime_nid_postfix(GUEST_CLOCK_REALTIME, &now) == 0 && now.tv_sec > 0);
 }
 
 static std::int32_t RuntimeDaylight(std::int32_t daylight) {
@@ -372,12 +477,27 @@ static void RequireTimezone(const char* zone, std::int32_t minutesEast, std::int
     Require(tz.tz_minuteswest == minutesEast && tz.tz_dsttime == RuntimeDaylight(daylightMinutes * 60) / 60);
 }
 
+#ifndef _WIN32
+static bool HostZonesUseNegativeDaylight() {
+    SetTimeZone("Europe/Dublin");
+    const std::time_t winter = 1768478400;
+    std::tm local{};
+    Require(localtime_r(&winter, &local) != nullptr);
+    return local.tm_isdst > 0;
+}
+#endif
+
 static void TimezoneReportsTheStandardOffsetAndDaylightAmount() {
     RequireTimezone("UTC0", 0, 0);
     RequireTimezone("IST-5:30", 330, 0);
     RequireTimezone("BRT+3", -180, 0);
     RequireTimezone("EST5EDT", -300, 60);
     RequireTimezone("CET-1CEST", 60, 60);
+#ifndef _WIN32
+    RequireTimezone("IST-1GMT0,M10.5.0,M3.5.0/1", 60, -60);
+    if (HostZonesUseNegativeDaylight()) RequireTimezone("Europe/Dublin", 60, -60);
+    else RequireTimezone("Europe/Dublin", 0, 60);
+#endif
     Require(sceKernelGettimezone(nullptr) == SCE_OK);
     SetTimeZone("UTC0");
 }
@@ -390,6 +510,24 @@ static void CalendarConversionsFollowTheHostZone() {
     RequireZone("BRT+3", summer, -10800, 0, 0);
     RequireZone("EST5EDT", winter, -18000, 3600, 0);
     RequireZone("EST5EDT", summer, -18000, 3600, 3600);
+#ifndef _WIN32
+    constexpr std::int64_t dublinSummer1940 = -931003200;
+    constexpr std::int64_t casablancaRamadan2025 = 1742040000;
+    RequireZone("IST-1GMT0,M10.5.0,M3.5.0/1", winter, 3600, -3600, -3600);
+    RequireZone("IST-1GMT0,M10.5.0,M3.5.0/1", summer, 3600, -3600, 0);
+    if (HostZonesUseNegativeDaylight()) {
+        RequireZone("Europe/Dublin", winter, 3600, -3600, -3600);
+        RequireZone("Europe/Dublin", summer, 3600, -3600, 0);
+        RequireZone("Africa/Casablanca", casablancaRamadan2025, 3600, -3600, -3600);
+    } else {
+        RequireZone("Europe/Dublin", winter, 0, 3600, 0);
+        RequireZone("Europe/Dublin", summer, 0, 3600, 3600);
+        RequireZone("Africa/Casablanca", casablancaRamadan2025, 0, 3600, 0);
+    }
+    RequireZone("Europe/Dublin", dublinSummer1940, 0, 3600, 3600);
+    RequireZone("Australia/Lord_Howe", winter, 37800, 1800, 1800);
+    RequireZone("Australia/Lord_Howe", summer, 37800, 1800, 0);
+#endif
     constexpr std::int64_t cycle = 146097LL * 86400LL;
     for (const std::int64_t cycles : {700000000LL, -700000000LL}) {
         RequireZone("IST-5:30", winter + cycles * cycle, 19800, 0, 0);
@@ -444,10 +582,12 @@ int main() {
     KernelTimezoneIsUtc();
     OutOfRangeResolutionIsInvalid();
     OmittedTimeIsFaultAfterClockValidation();
+    BadTimePointersFault();
     InvalidClockIdFailsGettime();
     ClockIoErrorIds();
-    Clock20UsesScaledMonotonicTime();
-    SettimeIsRefusedLikeAJailedProcess();
+    Clock20UsesMonotonicTime();
+    SettimeFollowsTheMeasuredConsoleModel();
+    SettimeofdayFollowsTheMeasuredConsoleModel();
     CalendarConversionsInitializeTheirState();
     CalendarConversionsFollowTheHostZone();
 #ifdef _WIN32
@@ -485,6 +625,8 @@ int main() {
     RequireNeverDecreases(GUEST_CLOCK_PROF);
     Clock21TracksProcessCpuTime();
     ProcessClocksAreOrdered();
+    ProcessClocksCarryResourceUsageMicroseconds();
+    ProcessElapsedClockAdvancesWhileSleeping();
     BusyProcessAccumulatesUserTime();
     IdleProcessAccumulatesNone();
     XtimeTicksAreGettimeofdayMicroseconds();
