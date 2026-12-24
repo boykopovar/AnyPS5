@@ -777,6 +777,63 @@ void LongParkedChain(std::size_t length) {
     std::printf("a parked chain of %zu batches was destroyed\n", length);
 }
 
+void UnlockHookFailure(const Graphics::Context& context) {
+    const std::string what = "a GPU unlock handing over deferred releases while an allocation fails";
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    auto& mutex = AgcDriver::GuestMemory::GpuMutex();
+    std::weak_ptr<int> kept;
+    bool failed = false;
+    bool deferred = false;
+    bool released = false;
+    mutex.lock();
+    {
+        Graphics::Recorder recorder(context, true);
+        recorder.Activate();
+        kept = KeepSentinel(recorder);
+        recorder.Submit();
+        recorder.Sync();
+        deferred = !kept.expired();
+        ArmAllocationFailure(0);
+        try {
+            mutex.unlock();
+        } catch (const std::exception& error) {
+            Fail(what + ": the unlock threw " + error.what());
+        }
+        failed = DisarmAllocationFailure();
+        released = kept.expired();
+        mutex.lock();
+        Drain(recorder, what);
+    }
+    mutex.unlock();
+    if (!deferred) Fail(what + ": the finished batch's objects were not deferred to the unlock");
+    if (!failed) Fail(what + ": the unlock made no allocation to fail");
+    if (!released) Fail(what + ": the unlock kept the deferred objects after its hand-off failed");
+    std::printf("%s: the unlock destroyed the deferred objects itself\n", what.c_str());
+#else
+    static_cast<void>(context);
+    std::printf("%s: skipped, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds\n", what.c_str());
+#endif
+}
+
+void NewThreadUnlock() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    const std::string what = "the first GPU unlock of a thread while an allocation fails";
+    std::string thrown;
+    std::thread([&] {
+        auto& mutex = AgcDriver::GuestMemory::GpuMutex();
+        mutex.lock();
+        ArmAllocationFailure(0);
+        try {
+            mutex.unlock();
+        } catch (const std::exception& error) {
+            thrown = error.what();
+        }
+        static_cast<void>(DisarmAllocationFailure());
+    }).join();
+    if (!thrown.empty()) Fail(what + ": the unlock threw " + thrown);
+#endif
+}
+
 void FailedWait(const Graphics::Context& context, const Graphics::Context& probed, bool later, bool missing) {
     const std::string what = std::string(missing ? "a sync whose wait function is missing" : "a sync whose wait and device idle fail") + (later ? ", with a later batch in flight" : ", with no later batch in flight");
     Hold hold(context);
@@ -1341,7 +1398,8 @@ int main(int argc, char** argv) {
             for (const auto& failure : failures) std::cerr << failure << '\n';
             return failures.empty() ? 0 : 1;
         }
-        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        std::unique_lock lock(AgcDriver::GuestMemory::GpuMutex(), std::defer_lock);
+        if (part != "hook") lock.lock();
         const auto context = device->graphicsContext();
         bool ran = false;
         SetBatchFences(false);
@@ -1371,6 +1429,11 @@ int main(int argc, char** argv) {
             Timed("retired into a discarded batch", [&] { RetiredIntoDiscardedBatch(context); });
             Timed("held parked chain", [&] { HeldParkedChain(context, 64); });
             Timed("long parked chain", [&] { LongParkedChain(200000); });
+        }
+        if (part == "hook") {
+            ran = true;
+            Timed("new thread unlock", [] { NewThreadUnlock(); });
+            Timed("unlock hook failure", [&] { UnlockHookFailure(context); });
         }
         if (part == "wait") {
             ran = true;
