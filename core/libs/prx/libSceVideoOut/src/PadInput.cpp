@@ -73,6 +73,10 @@ constexpr auto DefaultControllerAxes = [] {
 
 constexpr std::uint8_t TriggerButtonThreshold = 128;
 
+std::uint8_t triggerTravel(int value) {
+    return static_cast<std::uint8_t>((std::clamp(value, 0, 32767) * 255 + 16383) / 32767);
+}
+
 void stopRumble(SDL_GameController* controller) {
     SDL_GameControllerRumble(controller, 0, 0, 0);
     if (SDL_GameControllerHasRumbleTriggers(controller) == SDL_TRUE) SDL_GameControllerRumbleTriggers(controller, 0, 0, 0);
@@ -170,6 +174,7 @@ void PadInput::openController(int deviceIndex) {
     slots[slot].controller = gc;
     slots[slot].instanceId = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(gc));
     slots[slot].state = {};
+    forgetReports(slot);
     slots[slot].outputSequence = 0;
     slots[slot].outputState = {};
     slots[slot].outputPending = true;
@@ -486,6 +491,11 @@ void PadInput::showMouseModeStatus() const {
     AgcDriverPadStatusMouseMode_nid_postfix(shortcut, keyboardMouse.MouseMode());
 }
 
+void PadInput::forgetReports(int slot) {
+    slots[slot].reportedButtons = {};
+    slots[slot].reportedAxes = {};
+}
+
 PadInputState PadInput::sampleController(int slot) {
     PadInputState result;
     if (slot < 0 || slot >= PAD_MAX_CONTROLLERS) return result;
@@ -500,7 +510,7 @@ PadInputState PadInput::sampleController(int slot) {
         const auto defaultButton = source == SDL_CONTROLLER_BUTTON_BACK && hasTouchpadButton
             ? Pad::PadButton::None : DefaultControllerButtons[index];
         const auto button = appliedMapping->controllerButtons[index].value_or(defaultButton);
-        if (button == Pad::PadButton::None || SDL_GameControllerGetButton(controller, source) == 0) continue;
+        if (button == Pad::PadButton::None || !slots[slot].reportedButtons[index].value_or(SDL_GameControllerGetButton(controller, source) != 0)) continue;
         result.buttons |= static_cast<std::uint32_t>(button);
         touchpadButtonPressed |= button == Pad::PadButton::TouchPad && source != SDL_CONTROLLER_BUTTON_TOUCHPAD;
     }
@@ -519,7 +529,9 @@ PadInputState PadInput::sampleController(int slot) {
             continue;
         }
         if (target.button == Pad::PadButton::None) continue;
-        const auto travel = static_cast<std::uint8_t>((std::clamp(value, 0, 32767) * 255 + 16383) / 32767);
+        const auto currentTravel = triggerTravel(value);
+        const auto reportedTravel = triggerTravel(slots[slot].reportedAxes[index].value_or(static_cast<Sint16>(value)));
+        const auto travel = (reportedTravel == 0) != (currentTravel == 0) ? reportedTravel : currentTravel;
         if (target.button == Pad::PadButton::L2) {
             analogL2 = std::max(analogL2, travel);
         } else if (target.button == Pad::PadButton::R2) {
@@ -597,6 +609,11 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
         else if (event.type == SDL_CONTROLLERDEVICEREMAPPED) which = event.cdevice.which;
         for (int slot = 0; slot < PAD_MAX_CONTROLLERS; ++slot) {
             if (slots[slot].controller != nullptr && slots[slot].instanceId == which) {
+                if (event.type == SDL_CONTROLLERAXISMOTION) {
+                    if (event.caxis.axis < SDL_CONTROLLER_AXIS_MAX) slots[slot].reportedAxes[event.caxis.axis] = event.caxis.value;
+                } else if (event.type != SDL_CONTROLLERDEVICEREMAPPED && event.cbutton.button < SDL_CONTROLLER_BUTTON_MAX) {
+                    slots[slot].reportedButtons[event.cbutton.button] = event.type == SDL_CONTROLLERBUTTONDOWN;
+                }
                 slots[slot].state = sampleController(slot);
                 const bool trigger = event.type == SDL_CONTROLLERAXISMOTION &&
                     (event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
@@ -685,6 +702,7 @@ void PadInput::Update(const DisplayWindow& window) {
     applyOutput();
     for (int slot = 0; slot < PAD_MAX_CONTROLLERS; ++slot) {
         if (slots[slot].controller != nullptr) {
+            forgetReports(slot);
             slots[slot].state = sampleController(slot);
         }
     }

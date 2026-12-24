@@ -256,6 +256,75 @@ void InjectedPressAfterUnreadRelease(PadInput& padInput, const DisplayWindow& wi
     ModalDialogSetPresenter_nid_postfix(false);
 }
 
+void PressesReportedTogether(PadInput& padInput, DisplayWindow& window, int device) {
+    constexpr std::uint32_t Cross = 0x4000;
+    constexpr std::uint32_t Circle = 0x2000;
+    constexpr std::uint32_t R2 = 0x0200;
+    Pad::Initialize();
+    SDL_Joystick* joystick = SDL_JoystickFromInstanceID(SDL_JoystickGetDeviceInstanceID(device));
+    Require(joystick != nullptr);
+    const auto button = [&](SDL_GameControllerButton which, bool down) {
+        Require(SDL_JoystickSetVirtualButton(joystick, which, down ? 1 : 0) == 0);
+        SDL_GameControllerUpdate();
+    };
+    const auto trigger = [&](Sint16 value) {
+        Require(SDL_JoystickSetVirtualAxis(joystick, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, value) == 0);
+        SDL_GameControllerUpdate();
+    };
+    const auto pump = [&] {
+        SDL_Event event{};
+        while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_CONTROLLERAXISMOTION, SDL_CONTROLLERBUTTONUP) == 1) padInput.HandleEvent(event, window);
+        padInput.Update(window);
+    };
+    const auto read = [] {
+        std::array<PadData, 64> samples{};
+        const int count = Pad::Read(samples.data(), static_cast<int>(samples.size()), 0);
+        return std::vector<PadData>(samples.begin(), samples.begin() + count);
+    };
+    const auto requireButtons = [&](const std::vector<std::uint32_t>& expected, std::source_location where = std::source_location::current()) {
+        pump();
+        std::vector<std::uint32_t> buttons;
+        for (const auto& sample : read()) buttons.push_back(sample.buttons);
+        Require(buttons == expected, where);
+    };
+    trigger(SDL_JOYSTICK_AXIS_MIN);
+    pump();
+    read();
+
+    button(SDL_CONTROLLER_BUTTON_A, true);
+    button(SDL_CONTROLLER_BUTTON_A, false);
+    requireButtons({Cross, 0});
+
+    button(SDL_CONTROLLER_BUTTON_A, true);
+    button(SDL_CONTROLLER_BUTTON_B, true);
+    button(SDL_CONTROLLER_BUTTON_A, false);
+    button(SDL_CONTROLLER_BUTTON_B, false);
+    requireButtons({Cross, Cross | Circle, Circle, 0});
+
+    button(SDL_CONTROLLER_BUTTON_A, true);
+    requireButtons({Cross});
+    button(SDL_CONTROLLER_BUTTON_A, false);
+    button(SDL_CONTROLLER_BUTTON_A, true);
+    requireButtons({0, Cross});
+    button(SDL_CONTROLLER_BUTTON_A, false);
+    requireButtons({0});
+
+    trigger(SDL_JOYSTICK_AXIS_MAX);
+    trigger(SDL_JOYSTICK_AXIS_MIN);
+    pump();
+    const auto pulled = read();
+    Require(pulled.size() == 2);
+    Require(pulled[0].buttons == R2 && pulled[0].analog_buttons_r2 == 255);
+    Require(pulled[1].buttons == 0 && pulled[1].analog_buttons_r2 == 0);
+
+    button(SDL_CONTROLLER_BUTTON_A, true);
+    button(SDL_CONTROLLER_BUTTON_A, false);
+    pump();
+    Require(Pad::ReadState(0).buttons == Cross);
+    Require(Pad::ReadState(0).buttons == 0);
+    read();
+}
+
 void ControllerHotkeysAfterModal(PadInput& padInput, DisplayWindow& window, int device, const std::filesystem::path& configPath) {
     constexpr std::uint32_t Cross = 0x4000;
     constexpr std::uint32_t Circle = 0x2000;
@@ -425,6 +494,7 @@ void ControllerRemapping(PadInput& padInput, DisplayWindow& window, int device, 
         axis.type = SDL_CONTROLLERAXISMOTION;
         axis.caxis.which = SDL_JoystickInstanceID(joystick);
         axis.caxis.axis = SDL_CONTROLLER_AXIS_TRIGGERRIGHT;
+        axis.caxis.value = SDL_GameControllerGetAxis(SDL_GameControllerFromInstanceID(axis.caxis.which), SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
         padInput.HandleEvent(axis, window);
     };
     const auto requireButtonsWithA = [&](std::uint32_t buttons, std::source_location where = std::source_location::current()) {
@@ -754,6 +824,7 @@ int main() {
     Require(!padInput.SlotOccupied(1));
     Require(padInput.SlotOccupied(2));
     HandOff(padInput, window, dev0);
+    PressesReportedTogether(padInput, window, dev0);
     ControllerHotkeysAfterModal(padInput, window, dev0, configPath);
     ControllerRemapping(padInput, window, dev0, configPath);
     ControllerAxisRemapping(padInput, window, dev0, configPath);
