@@ -669,6 +669,10 @@ FormProgram MakeFormProgram(const PlaneForm& form) {
         words[1u + input * 2u] = 0xe0301000u | (input * 4u);
         words[2u + input * 2u] = 0x80000001u | ((2u + input) << 8u);
     }
+    if ((form.modifiers & FormOffset) != 0u) {
+        words[1] = 0x7e0402ffu;
+        words[2] = FormOffsetWord;
+    }
     words[17] = 0xbf8c3f70u;
     words[18] = 0xf0000008u | ((form.opcode & 0x7fu) << 18u) | (form.opcode >> 7u) | (dmask << 8u);
     words[19] = 0x00611002u;
