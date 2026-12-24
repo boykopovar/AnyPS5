@@ -347,5 +347,21 @@ class DiffTests(unittest.TestCase):
                 self.assertEqual(done.stderr, b"")
 
 
+class MarkdownTests(unittest.TestCase):
+    def test_markdown_renders_frames_threads_and_slices(self):
+        result = {
+            "frames": {"a": 3, "b": 4},
+            "threads": [{"thread": "presenter", "a_busy_ms_per_frame": 1.5, "b_busy_ms_per_frame": 0.25,
+                         "busy_delta_ms_per_frame": -1.25, "a_wait_ms_per_frame": 0.0,
+                         "b_wait_ms_per_frame": 2.0, "wait_delta_ms_per_frame": 2.0}],
+            "slices": [{"name": "Driver.Present", "a_ms_per_frame": 0.5, "b_ms_per_frame": 0.75, "delta_ms_per_frame": 0.25}],
+        }
+        text = trace_diff.markdown(result)
+        self.assertEqual(text.splitlines()[0], "Frames: A 3, B 4")
+        self.assertIn("| presenter | 1.500 | 0.250 | -1.250 | 0.000 | 2.000 | +2.000 |", text.splitlines())
+        self.assertIn("| Driver.Present | 0.500 | 0.750 | +0.250 |", text.splitlines())
+        self.assertTrue(text.endswith("\n"))
+
+
 if __name__ == "__main__":
     unittest.main()
