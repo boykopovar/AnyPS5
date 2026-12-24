@@ -12,6 +12,7 @@
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "Optimization/ResourceProgram.hpp"
+#include "Optimization/ResourceTracker.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include "Optimization/SrtWalker.hpp"
 #include "Optimization/SrtWalker/SrtDescriptorEvaluation.hpp"
@@ -8164,6 +8165,21 @@ void verifyEvaluableHeapSamplerDirect() {
     const auto perLaneCode = heapSampler(TableWholeCode);
     const auto perLane = GetResourcePlan(TableRequest(perLaneCode, userData));
     require(perLane->info.samplers.size() == 1u && perLane->info.samplers[0].table != NoTable && perLane->descriptorSources.at(perLane->info.samplers[0].source).tableColumn.has_value(), "evaluable heap sampler: an S# read from a heap at an offset keyed per lane was not planned through a sampler table");
+    const auto adjustedSample = [](std::vector<std::uint32_t> code) {
+        const auto load = std::find(code.begin(), code.end(), 0xf4280202u);
+        require(load != code.end(), "evaluable heap sampler: the program has no S# load from the heap");
+        const auto sample = std::find(load, code.end(), 0xf09c0f08u);
+        require(sample != code.end(), "evaluable heap sampler: the program has no sample");
+        *sample = 0xf0800f09u;
+        code.insert(load + 2, {0x7d840080u, 0xbe942c6au, 0x8f148c14u, 0x880b140bu});
+        return code;
+    };
+    const auto adjustedCode = adjustedSample(evaluatedCode);
+    const auto adjusted = GetResourcePlan(TableRequest(adjustedCode, userData));
+    require(adjusted->info.samplers.size() == 1u && adjusted->info.samplers[0].table == NoTable && !adjusted->descriptorSources.at(adjusted->info.samplers[0].source).tableColumn.has_value(), "evaluable heap sampler: an S# with a lane mask in its adjust bits that image_sample_a reads at an evaluable offset was planned through a sampler table");
+    const auto adjustedLaneCode = adjustedSample(perLaneCode);
+    const auto adjustedLane = GetResourcePlan(TableRequest(adjustedLaneCode, userData));
+    require(adjustedLane->info.samplers.size() == 1u && adjustedLane->info.samplers[0].table != NoTable, "evaluable heap sampler: an S# with a lane mask in its adjust bits and an offset keyed per lane was not planned through a sampler table");
 }
 
 void verifySelectedRecordUniformIndex() {
@@ -14182,6 +14198,61 @@ void verifyFunctionLdsUpdates() {
     }
 }
 
+void verifyMixedSamplerAdjust(bool adjustedFirst) {
+    using namespace ShaderRecompiler;
+    const auto track = [&](bool plain, bool adjusted, bool addAdjustBits) {
+        IrProgram program;
+        auto& resources = program.Resources();
+        resources.stage = IrShaderStage::Compute;
+        resources.srtPlanComplete = true;
+        auto& block = program.CreateBlock();
+        program.SetEntryBlock(block);
+        program.BlockOrder().push_back(&block);
+        IrBuilder builder(program);
+        builder.SetInsertionPoint(block);
+        auto& zero = builder.Constant(0u);
+        auto& active = program.CreateValue(IrOpcode::Void, IrType::U1);
+        active.SetImmediateBool(true);
+        auto& key = builder.Emit(IrOpcode::GetBuiltin, IrType::U32, {&builder.Constant(static_cast<std::uint32_t>(StageInputKind::WorkgroupId)), &zero});
+        auto& offset = builder.Emit(IrOpcode::ShiftLeftLogical32, IrType::U32, {&key, &builder.Constant(4u)});
+        auto& heap = builder.Emit(IrOpcode::GetBufferResource, IrType::BufferResource, {&zero, &zero, &builder.Constant(4u), &zero});
+        std::array<IrValue*, 4> words{};
+        for (std::uint32_t dword = 0; dword < words.size(); ++dword) {
+            MemoryInfo read;
+            read.kind = ResourceKind::ScalarBuffer;
+            read.offset = dword * 4u;
+            resources.memoryInfo.push_back(read);
+            words[dword] = &builder.Emit(IrOpcode::ReadConstBuffer, IrType::U32, {&heap, &offset}, MemoryFlags{dword, 0u});
+        }
+        if (addAdjustBits) {
+            words[3] = &builder.Emit(IrOpcode::BitwiseOr32, IrType::U32, {words[3], &builder.Constant(0x5000u)});
+        }
+        auto& sampler = builder.Emit(IrOpcode::GetSamplerResource, IrType::SamplerResource, {words[0], words[1], words[2], words[3]});
+        auto& image = builder.Emit(IrOpcode::GetImageResource, IrType::ImageResource, {&zero, &zero, &zero, &zero, &zero, &zero, &zero, &zero});
+        auto& address = builder.Emit(IrOpcode::MakeImageAddress, IrType::ImageAddress, {&zero, &zero, &zero, &zero, &zero, &zero, &zero, &zero, &zero, &zero, &zero, &zero, &zero});
+        const auto sample = [&](bool useAdjust) {
+            const auto index = static_cast<std::uint32_t>(resources.memoryInfo.size());
+            MemoryInfo memory;
+            memory.kind = ResourceKind::Image;
+            memory.imageDimension = RdnaImageDimension::Dim2D;
+            memory.imageSampleFlags = useAdjust ? RdnaImageSampleFlagAdjust : 0u;
+            resources.memoryInfo.push_back(memory);
+            builder.Emit(IrOpcode::ImageSampleRaw, IrType::U32x4, {&image, &sampler, &address, &active}, MemoryFlags{index, index * 4u});
+        };
+        if (adjustedFirst && adjusted) sample(true);
+        if (plain) sample(false);
+        if (!adjustedFirst && adjusted) sample(true);
+
+        ResourceTracker{}.Track(program);
+
+        require(resources.info.samplers.size() == 1u && resources.info.samplers[0].table != NoTable, "mixed sampler adjust: expected one table sampler");
+        require(resources.info.sampledPairs.size() == 1u, "mixed sampler adjust: expected one sampled pair");
+    };
+    track(false, true, true);
+    track(true, true, false);
+    expectFailure([&] { track(true, true, true); }, "GetSamplerResource dword 0 is not a valid runtime value", "mixed sampler adjust: the plain sample borrowed the adjusted table column");
+}
+
 void verifySrtReadPatching() {
     using namespace ShaderRecompiler;
     IrProgram program;
@@ -17224,6 +17295,10 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--selected-records-direct-pair-limit") {
             verifySelectedRecordsWithinLimits(true, true);
             std::cout << "Direct samplers count toward the sampled pair limit beside selected image-table records\n";
+            return 0;
+        }
+        if (argc == 2 && (std::string_view(argv[1]) == "--sampler-adjust-plain-first" || std::string_view(argv[1]) == "--sampler-adjust-adjusted-first")) {
+            verifyMixedSamplerAdjust(std::string_view(argv[1]) == "--sampler-adjust-adjusted-first");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--sampler-limits") {
