@@ -64,6 +64,17 @@ void Require(bool condition, const char* message) {
     }
 }
 
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 void APS5_VABI PushEvent() {
 }
 
@@ -968,23 +979,14 @@ int main() {
         Require(libSceNpWebApiUnknown_ojGP5vur_plus_qM_nid_no_patch(inventoryObj.data()) && errno == 71, "ojGP5vur+qM valid check");
         errno = 71;
         Require(libSceNpWebApiUnknown_zQE2rxZdLy8_nid_no_patch(inventoryObj.data()) && errno == 71, "zQE2rxZdLy8 valid check");
-        for (const void* badObj : {static_cast<const void*>(nullptr), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x10))}) {
-            bool threwOj = false;
+        for (const void* badObj : {static_cast<const void*>(nullptr), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x10)),
+                                   reinterpret_cast<const void*>(~std::uintptr_t{0})}) {
             errno = 71;
-            try {
-                libSceNpWebApiUnknown_ojGP5vur_plus_qM_nid_no_patch(badObj);
-            } catch (const std::runtime_error&) {
-                threwOj = true;
-            }
-            Require(threwOj && errno == 71, "ojGP5vur+qM invalid object threw and preserved errno");
-            bool threwZq = false;
+            Require(Faults([&] { libSceNpWebApiUnknown_ojGP5vur_plus_qM_nid_no_patch(badObj); }, "ojGP5vur_plus_qM") && errno == 71,
+                    "ojGP5vur+qM invalid object faults and preserves errno");
             errno = 71;
-            try {
-                libSceNpWebApiUnknown_zQE2rxZdLy8_nid_no_patch(badObj);
-            } catch (const std::runtime_error&) {
-                threwZq = true;
-            }
-            Require(threwZq && errno == 71, "zQE2rxZdLy8 invalid object threw and preserved errno");
+            Require(Faults([&] { libSceNpWebApiUnknown_zQE2rxZdLy8_nid_no_patch(badObj); }, "zQE2rxZdLy8") && errno == 71,
+                    "zQE2rxZdLy8 invalid object faults and preserves errno");
         }
     }
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
