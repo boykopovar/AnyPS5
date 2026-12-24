@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include <array>
 #include <atomic>
@@ -237,8 +238,7 @@ static void CheckGuardNesting() {
         }
     };
     std::thread([] {
-        thread_local TeardownGuardProbe probe {};
-        static_cast<void>(probe);
+        static_cast<void>(HostThreadLocal<TeardownGuardProbe, TeardownGuardProbe>());
         std::array<std::uint64_t, 80> threadGuards {};
         for (std::size_t i = 0; i < threadGuards.size(); ++i)
             Require(__cxa_guard_acquire_nid_postfix(&threadGuards[i]) == 1, 67);
