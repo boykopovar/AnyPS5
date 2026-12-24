@@ -573,6 +573,49 @@ static void CheckFlexibleFixedReplacement() {
     Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == before);
 }
 
+static void CheckFixedReplacementDropsRangeNames() {
+    constexpr std::size_t length = 0x10000;
+    constexpr int fixed = 0x10;
+    std::int64_t physical = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, length, 0x10000, 0, &physical) == 0);
+    const auto replace = [&](int method, void* target) {
+        void* mapped = target;
+        switch (method) {
+        case 0: Require(sceKernelMapFlexibleMemory(&mapped, length, 3, fixed) == 0); break;
+        case 1: Require(sceKernelMapDirectMemory(&mapped, length, 3, fixed, physical, 0) == 0); break;
+        case 2: Require(sceKernelMapDirectMemory2(&mapped, length, 0, 3, fixed, physical, 0) == 0); break;
+        case 3: Require(sceKernelMapNamedDirectMemory(&mapped, length, 3, fixed, physical, 0, nullptr) == SCE_KERNEL_ERROR_EFAULT); break;
+        case 4: mapped = mmap_nid_postfix(target, length, 3, 0x1002 | fixed, -1, 0); break;
+        case 5:
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(target) + length / 2, length / 2) == 0);
+            Require(sceKernelMapFlexibleMemory(&mapped, length, 3, fixed) == 0);
+            break;
+        default:
+            Require(sceKernelReserveVirtualRange(&mapped, length, fixed, 0) == 0 && mapped == target);
+            Require(sceKernelMapFlexibleMemory(&mapped, length, 3, fixed) == 0);
+        }
+        Require(mapped == target);
+    };
+    int stale = 0;
+    for (int method = 0; method < 7; ++method) {
+        void* base = nullptr;
+        Require(sceKernelMapNamedFlexibleMemory(&base, length * 3, 3, 0, "replaced") == 0);
+        auto* const middle = static_cast<unsigned char*>(base) + length;
+        Require(sceKernelReleaseFlexibleMemory(middle, length) == 0);
+        Require(std::strcmp(NameAt(middle), "replaced") == 0);
+        replace(method, middle);
+        if (NameAt(middle)[0] != '\0') {
+            std::fprintf(stderr, "replacement %d kept the old range name\n", method);
+            ++stale;
+        }
+        Require(std::strcmp(NameAt(middle - 1), "replaced") == 0);
+        Require(std::strcmp(NameAt(middle + length), "replaced") == 0);
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), length * 3) == 0);
+    }
+    Require(sceKernelReleaseDirectMemory(physical, length) == 0);
+    Require(stale == 0);
+}
+
 static void CheckMunmapScopedFlexibleRelease() {
     constexpr std::size_t page = 0x4000;
     std::size_t before = 0;
@@ -6653,6 +6696,7 @@ int main(int argc, char** argv) {
     CheckVirtualRangeNameBounds();
     CheckInternalNamedFlexibleMapping();
     CheckFlexibleFixedReplacement();
+    CheckFixedReplacementDropsRangeNames();
     CheckMunmapScopedFlexibleRelease();
 #ifndef __APPLE__
     CheckGuestModuleUsesFlexibleMemory();
