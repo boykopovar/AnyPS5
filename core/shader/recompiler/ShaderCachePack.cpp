@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
+#include <utility>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -37,7 +38,7 @@ std::vector<std::filesystem::path> PrebuiltCachePaths(const std::filesystem::pat
     return {cacheRoot / "prebuilt"};
 }
 
-CachePack::CachePack(const std::filesystem::path& path) {
+CachePack::CachePack(const std::filesystem::path& path, std::size_t indexBudget) {
     static_assert(std::endian::native == std::endian::little);
 #ifdef _WIN32
     std::error_code pathError;
@@ -70,30 +71,31 @@ CachePack::CachePack(const std::filesystem::path& path) {
     owner = std::shared_ptr<const void>(data, [bytes = static_cast<std::size_t>(size.st_size)](const void* view) { munmap(const_cast<void*>(view), bytes); });
     file = {static_cast<const std::byte*>(data), static_cast<std::size_t>(size.st_size)};
 #endif
-    Validate();
+    Validate(indexBudget);
 }
 
 CachePack::~CachePack() = default;
 
-void CachePack::Validate() {
+void CachePack::Validate(std::size_t indexBudget) {
     PackHeader header;
     std::memcpy(&header, file.data(), sizeof(header));
     if (header.magic != PackMagic) { error = "unknown pack format"; return; }
     if (header.sourceVersion != SourceVersion()) { error = "different compiler source version"; return; }
     if (header.fileBytes != file.size() || header.entryCount > (file.size() - sizeof(header)) / sizeof(PackRecord)) { error = "truncated index"; return; }
+    if (header.entryCount > indexBudget / sizeof(PackRecord)) { error = "pack index exceeds memory budget"; return; }
     const auto indexBytes = static_cast<std::size_t>(header.entryCount) * sizeof(PackRecord);
-    const auto index = file.subspan(sizeof(header), indexBytes);
-    if (HashBytes(index) != header.indexHash) { error = "index checksum mismatch"; return; }
-    const std::span<const PackRecord> checked(reinterpret_cast<const PackRecord*>(index.data()), header.entryCount);
+    std::vector<PackRecord> checked(static_cast<std::size_t>(header.entryCount));
+    if (indexBytes != 0) std::memcpy(checked.data(), file.data() + sizeof(header), indexBytes);
+    if (HashBytes(std::as_bytes(std::span(checked))) != header.indexHash) { error = "index checksum mismatch"; return; }
     std::array<std::uint64_t, 2> previous{};
     for (const auto& record : checked) {
         if (record.hash < previous || record.offset < sizeof(header) + indexBytes || record.offset > file.size() || record.size > file.size() - record.offset || record.size < 48) { error = "invalid index record"; return; }
         previous = record.hash;
     }
-    records = checked;
+    records = std::move(checked);
 }
 
-LoadStatus CachePack::Load(std::span<const std::byte> key, CompiledVariant& variant, PackLoadTimings& timings) const {
+LoadStatus CachePack::Load(std::span<const std::byte> key, CompiledVariant& variant, PackLoadTimings& timings, bool nonConstantImageOffsets) const {
     const auto start = Clock::now();
     const auto hash = PackKeyHash(key);
     const auto first = std::lower_bound(records.begin(), records.end(), hash, [](const auto& record, const auto& value) { return record.hash < value; });
@@ -102,7 +104,7 @@ LoadStatus CachePack::Load(std::span<const std::byte> key, CompiledVariant& vari
     for (auto it = first; it != records.end() && it->hash == hash; ++it) {
         const auto data = file.subspan(it->offset, it->size);
         const auto decode = Clock::now();
-        const auto result = DecodeEntry(data, key, variant, owner);
+        const auto result = DecodePrebuiltEntry(data, key, variant, nonConstantImageOffsets);
         timings.decodeNanoseconds += elapsed(decode);
         timings.bytes += data.size();
         if (result == LoadStatus::Loaded) return result;
