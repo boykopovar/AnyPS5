@@ -738,8 +738,11 @@ void APS5_VABI _ZN7WebCore19ResourceRequestBase19setHTTPHeaderFieldsENS_13HTTPHe
 void APS5_VABI _ZN7WebCore19ResourceRequestBase37setExistingHTTPReferrerToOriginStringEv(ResourceRequestBase* self) {
     auto& request = Checked(self);
     if (!_ZNK7WebCore13HTTPHeaderMap8containsENS_14HTTPHeaderNameE(&HeaderFields(request), HTTPHeaderName::Referer)) return;
-    const String origin = NKWebKit::WebCoreAbi::SecurityPolicyReferrerToOriginString(HeaderField(self, HTTPHeaderName::Referer));
-    SetHeaderField(self, HTTPHeaderName::Referer, &origin, false);
+    UpdateResourceRequest(request);
+    const String referrer = _ZNK7WebCore13HTTPHeaderMap3getENS_14HTTPHeaderNameE(&HeaderFields(request), HTTPHeaderName::Referer);
+    const String origin = NKWebKit::WebCoreAbi::SecurityPolicyReferrerToOriginString(referrer);
+    NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(HeaderFields(request), HTTPHeaderName::Referer, origin, false);
+    request.platformRequestUpdated = false;
 }
 
 void APS5_VABI _ZN7WebCore19ResourceRequestBase50setResponseContentDispositionEncodingFallbackArrayERKN3WTF6StringES4_S4_(ResourceRequestBase* self, const String* first, const String* second, const String* third) {
