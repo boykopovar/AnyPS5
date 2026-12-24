@@ -256,11 +256,16 @@ void Check(const Pass& pass, const std::string& what) {
     }
 }
 
+std::uint32_t GeometrySkips = 0;
+
 bool Run(AgcDriver::VulkanDevice& device, const Pass& pass, const std::string& what) {
     try {
         Draw(device, pass);
     } catch (const std::exception& error) {
-        if (std::string(error.what()).find("device does not support rendering without attachments at the draw's sample count") == std::string::npos) throw;
+        const std::string message = error.what();
+        const bool noGeometry = message.find("geometry shaders are unavailable") != std::string::npos;
+        if (message.find("device does not support rendering without attachments at the draw's sample count") == std::string::npos && !noGeometry) throw;
+        if (noGeometry) ++GeometrySkips;
         std::printf("%s: skipped, %s\n", what.c_str(), error.what());
         return false;
     }
@@ -535,7 +540,8 @@ void ExpectOrderModules() {
             pass.inputs = Ancillary;
             pass.iterated = iterated;
             pass.order = order;
-            Require(Has(PixelModule(pass, true), spv::BuiltInFragCoord), name + ": a pixel shader that only reorders its samples was not given the position input");
+            const auto reordered = PixelModule(pass, true);
+            Require(!iterated || Has(reordered, spv::BuiltInFragCoord), name + ": a pixel shader that only reorders its samples was not given the position input");
             pass.order = {};
             Require(!Has(PixelModule(pass, true), spv::BuiltInFragCoord), name + ": a pixel shader with nothing needing a position got one anyway");
         }
@@ -620,6 +626,10 @@ int main() {
         Pass single;
         single.samples = 1;
         ran += Run(*device, single, "1x PERSP_SAMPLE, POS and ANCILLARY") ? 1u : 0u;
+        if (ran == 0u && GeometrySkips > 0u) {
+            std::puts("skipped, every draw needs the barycentric geometry shader and the device lacks geometryShader");
+            return VulkanTestSkipped;
+        }
         Require(ran >= 11u, "fewer than eleven draws ran");
         std::printf("pixel sample iteration tests passed (%u draws)\n", ran);
         return 0;

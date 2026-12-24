@@ -1,16 +1,21 @@
 import argparse
+import errno
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import performance_compare
 
-UNBLOCKS = re.compile(r'Unblocks:[ \t]*([^\r\n]*(?:\r?\n[ \t]*[-*][ \t]+(?!\[[ xX]\])[^\r\n]*)*)')
+UNBLOCKS = re.compile(r'^ {0,3}(?:[-*+][ \t]+)?Unblocks:[ \t]*([^\r\n]*(?:\r?\n[ \t]*[-*][ \t]+(?!\[[ xX]\])[^\r\n]*)*)',
+                      re.M)
 CHECKLIST_UNBLOCKS = re.compile(r"^[ \t]*-[ \t]*\[[ xX]\][ \t]*Unblocks:[ \t]*([^\r\n]*(?:\r?\n[ \t]*[-*][ \t]+(?!\[[ xX]\])[^\r\n]*)*)", re.M)
 TITLE_ID = re.compile(r"(?<![A-Za-z0-9])[A-Z]{4}\d{5}(?!\d)")
 NONE = re.compile(r"[-*_ \t\r\n]*none\b", re.I)
@@ -39,7 +44,9 @@ def gh(*args, attempts=3, delay=0.5):
         if result.returncode == 0:
             return result.stdout
         transient = any(code in result.stderr for code in ("500", "502", "503", "504", "server error", "connection reset", "Connection reset", "timed out", "i/o timeout", "TLS handshake", "stream error:", "unexpected EOF",
-                                                          "A connection attempt failed because the connected party did not properly respond"))
+                                                          "A connection attempt failed because the connected party did not properly respond",
+                                                          "An existing connection was forcibly closed by the remote host",
+                                                          "An established connection was aborted"))
         if attempt + 1 == attempts or not transient:
             raise subprocess.CalledProcessError(result.returncode, ["gh", *args], output=result.stdout, stderr=result.stderr)
         time.sleep(delay * (2 ** attempt))
@@ -47,6 +54,94 @@ def gh(*args, attempts=3, delay=0.5):
 
 def repository():
     return os.environ.get("GITHUB_REPOSITORY") or gh("repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner").strip()
+
+
+REMOTE_HEAD_TIMEOUT = 5
+
+
+def _github_repo_slug(url):
+    text = (url or "").strip().rstrip("/")
+    for prefix in ("https://github.com/", "http://github.com/", "ssh://git@github.com/", "ssh://git@github.com:22/", "git@github.com:"):
+        if text.lower().startswith(prefix):
+            slug = text[len(prefix):].removesuffix(".git").strip("/")
+            if "/" in slug:
+                return slug.lower()
+            return None
+    return None
+
+
+def _advertised_remote_head_branch(remote):
+    try:
+        with tempfile.TemporaryFile(mode="w+b") as out:
+            result = subprocess.run(
+                ["git", "ls-remote", "--symref", "--quiet", "--", remote, "HEAD"],
+                stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL, timeout=REMOTE_HEAD_TIMEOUT,
+            )
+            if result.returncode == 0:
+                if result.stdout is not None:
+                    text = result.stdout.decode("utf-8", "replace") if isinstance(result.stdout, bytes) else result.stdout
+                else:
+                    out.seek(0)
+                    text = out.read().decode("utf-8", "replace")
+                for line in text.splitlines():
+                    if line.startswith("ref: ") and line.endswith("\tHEAD"):
+                        target = line[5:-5].strip()
+                        if target.startswith("refs/heads/"):
+                            return target.removeprefix("refs/heads/")
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return None
+
+
+def _remote_head_branch(remote):
+    advertised = _advertised_remote_head_branch(remote)
+    if advertised:
+        return advertised
+    try:
+        result = subprocess.run(
+            ["git", "symbolic-ref", "--quiet", f"refs/remotes/{remote}/HEAD"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+    except OSError:
+        return None
+    prefix = f"refs/remotes/{remote}/"
+    if result.returncode == 0 and result.stdout.strip().startswith(prefix):
+        return result.stdout.strip().removeprefix(prefix)
+    return None
+
+
+def _matching_remotes(repo):
+    try:
+        result = subprocess.run(["git", "remote"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    if result.returncode != 0:
+        return []
+    configured = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    ordered = [r for r in ("upstream", "origin") if r in configured] + [r for r in configured if r not in ("upstream", "origin")]
+    target = repo.strip().lower()
+    matches = []
+    for remote in ordered:
+        try:
+            url = subprocess.run(["git", "remote", "get-url", remote], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        except OSError:
+            return matches
+        if url.returncode == 0 and _github_repo_slug(url.stdout) == target:
+            matches.append(remote)
+    return matches
+
+
+def default_base_branch(repo=None):
+    for var in ("PR_LABELS_BASE", "GITHUB_BASE_REF"):
+        value = os.environ.get(var, "").strip()
+        if value:
+            return value.removeprefix("refs/heads/")
+    remotes = _matching_remotes(repo) if repo and repo.strip() else ("upstream", "origin")
+    for remote in remotes:
+        branch = _remote_head_branch(remote)
+        if branch:
+            return branch
+    return "main"
 
 
 def strip_comments(body):
@@ -184,6 +279,32 @@ def process(repo, pr, dry_run, comment=True):
     return add, remove, post
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
@@ -193,9 +314,14 @@ def main(argv=None):
     which = parser.add_mutually_exclusive_group(required=True)
     which.add_argument("--pr", type=int, help="label one pull request")
     which.add_argument("--all", action="store_true", help="label every open pull request")
+    parser.add_argument("--base", help="base branch for --all (default: PR_LABELS_BASE / GITHUB_BASE_REF, remote HEAD, or main)")
     parser.add_argument("--dry-run", action="store_true", help="print the planned changes and write nothing")
     parser.add_argument("--json", action="store_true", help="emit a dry-run plan as JSON")
     args = parser.parse_args(argv)
+    if args.pr is not None and args.pr < 1:
+        parser.error("--pr must be positive")
+    if args.pr is not None and args.base is not None:
+        parser.error("--base is only used with --all")
     if args.json and not args.dry_run:
         parser.error("--json requires --dry-run")
     try:
@@ -203,7 +329,8 @@ def main(argv=None):
         if args.pr is not None:
             prs = [pull(json.loads(gh("api", f"repos/{repo}/pulls/{args.pr}")))]
         else:
-            prs = [pull(data) for data in decode_pages(gh("api", "--paginate", f"repos/{repo}/pulls?state=open&base=main&per_page=100"))]
+            base = urllib.parse.quote((args.base or default_base_branch(repo)).strip(), safe="")
+            prs = [pull(data) for data in decode_pages(gh("api", "--paginate", f"repos/{repo}/pulls?state=open&base={base}&per_page=100"))]
     except subprocess.CalledProcessError as error:
         parser.error((error.stderr or str(error)).strip())
     except (ValueError, RecursionError) as error:
@@ -223,11 +350,11 @@ def main(argv=None):
             continue
         if add or remove or post:
             plan = [f"+{label}" for label in sorted(add)] + [f"-{label}" for label in sorted(remove)] + (["comment"] if post else [])
-            print(f"{'would change' if args.dry_run else 'changed'} #{pr['number']}: {' '.join(plan)}")
+            write_stdout(f"{'would change' if args.dry_run else 'changed'} #{pr['number']}: {' '.join(plan)}\n")
             if args.all and not args.dry_run:
                 time.sleep(WRITE_PAUSE)
     if args.json:
-        print(json.dumps({"repository": repo, "plans": plans, "failed": failed}, sort_keys=True))
+        write_stdout(json.dumps({"repository": repo, "plans": plans, "failed": failed}, sort_keys=True) + "\n")
         return int(bool(failed))
     if failed:
         sys.exit(f"{len(failed)} pull requests not labeled: {', '.join(f'#{number}' for number in failed)}")

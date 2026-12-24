@@ -92,6 +92,7 @@ constexpr FormatEntry kFormatLookup[] = {
     {136, VK_FORMAT_B4G4R4A4_UNORM_PACK16, 2, false},
     {137, VK_FORMAT_R4G4_UNORM_PACK8, 1, false},
     {141, VK_FORMAT_D24_UNORM_S8_UINT, 4, false},
+    {146, VK_FORMAT_D32_SFLOAT_S8_UINT, 8, false},
     {169, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, 8, true},
     {170, VK_FORMAT_BC1_RGBA_SRGB_BLOCK, 8, true},
     {171, VK_FORMAT_BC2_UNORM_BLOCK, 16, true},
@@ -121,7 +122,7 @@ constexpr auto MakeFormatLookupTable() {
 constexpr auto kFormatLookupTable = MakeFormatLookupTable();
 
 std::uint32_t remapGuestFormat(std::uint32_t guestFormat) {
-    return guestFormat == 30 || guestFormat == 34 || guestFormat == 36 || guestFormat == 37 || guestFormat == 41 || guestFormat == 43 || guestFormat == 44 || guestFormat == 48 || guestFormat == 131 ? 20 : guestFormat;
+    return guestFormat == 30 || guestFormat == 31 || guestFormat == 34 || guestFormat == 35 || guestFormat == 36 || guestFormat == 37 || guestFormat == 38 || guestFormat == 41 || guestFormat == 42 || guestFormat == 43 || guestFormat == 44 || guestFormat == 45 || guestFormat == 48 || guestFormat == 49 || guestFormat == 131 ? 20 : guestFormat;
 }
 
 std::atomic<unsigned long long> formatUse[kMaxGuestFormat + 1];
@@ -218,15 +219,30 @@ bool SampledDepth24S8(const Context& context) {
     return ok;
 }
 
+bool SampledDepth32S8(const Context& context) {
+    static AgcDriver::Mutex mutex;
+    static std::map<VkPhysicalDevice, bool> supported;
+    static const bool forcedOff = std::getenv("APS5_NO_D32S8") != nullptr;
+    std::lock_guard lock(mutex);
+    if (const auto found = supported.find(context.physical); found != supported.end()) return found->second;
+    VkFormatProperties properties{};
+    context.formatProperties(context.physical, VK_FORMAT_D32_SFLOAT_S8_UINT, &properties);
+    constexpr auto required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    const bool ok = !forcedOff && (properties.optimalTilingFeatures & required) == required;
+    supported.emplace(context.physical, ok);
+    return ok;
+}
+
 VkFormat SampledTextureFormat(const Context& context, std::uint32_t guestFormat) {
     const auto scaled = ScaledSampledBit(guestFormat);
-    Require(scaled == 0u || (context.scaledSampledFormats & scaled) != 0u, "unsupported guest texture format " + std::to_string(guestFormat));
+    if (scaled != 0u && (context.scaledSampledFormats & scaled) == 0u) Require(false, "unsupported guest texture format " + std::to_string(guestFormat));
     const auto optional = OptionalSampledBit(guestFormat);
-    Require(optional == 0u || (context.optionalSampledFormats & optional) != 0u, "unsupported guest texture format " + std::to_string(guestFormat));
+    if (optional != 0u && (context.optionalSampledFormats & optional) == 0u) Require(false, "unsupported guest texture format " + std::to_string(guestFormat));
     if (guestFormat == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format10_11_11Float) || guestFormat == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format11_11_10Float)) return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
     if (guestFormat == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format1_5_5_5UNorm)) return VK_FORMAT_A1R5G5B5_UNORM_PACK16;
     const auto format = static_cast<ShaderRecompiler::IrBufferFormat>(guestFormat);
     if (format == ShaderRecompiler::IrBufferFormat::Format8_24UNorm && !SampledDepth24S8(context)) return VK_FORMAT_R32_SFLOAT;
+    if (format == ShaderRecompiler::IrBufferFormat::FormatX24_8_32Float && !SampledDepth32S8(context)) return VK_FORMAT_R32_SFLOAT;
     if ((context.srgbDecodeFormats & ShaderRecompiler::SrgbDecodeBit(format)) == 0u) return ResolveTextureFormat(guestFormat);
     return ResolveTextureFormat(static_cast<std::uint32_t>(ShaderRecompiler::SrgbUnormFormat(format)));
 }
@@ -330,7 +346,7 @@ bool IsRepackedTextureFormat(std::uint32_t guestFormat) {
 }
 
 TextureRepack TextureRepackFor(std::uint32_t guestFormat) {
-    Require(IsRepackedTextureFormat(guestFormat), "guest texture format " + std::to_string(guestFormat) + " is not sampled through a repacked copy");
+    if (!IsRepackedTextureFormat(guestFormat)) Require(false, "guest texture format " + std::to_string(guestFormat) + " is not sampled through a repacked copy");
     return guestFormat == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format1_5_5_5UNorm) ? TextureRepack::Rotate1_5_5_5 : TextureRepack::Float10_11_11;
 }
 
