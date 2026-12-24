@@ -2,7 +2,10 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <array>
+#include <cerrno>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -286,6 +289,51 @@ static void TestGroupsHostAllocationFailure() {
     }
 }
 
+static void TestGuestPointers() {
+    const auto* const unmapped = reinterpret_cast<const unsigned char*>(static_cast<std::uintptr_t>(0x10));
+    static constexpr unsigned char protocols[] = {2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+    Fixture fixture;
+    Require(SSL_CTX_set_alpn_protos_nid_postfix(fixture.Context(), protocols, sizeof(protocols)) == 0);
+    fixture.RequireAlpn(protocols, sizeof(protocols));
+    Require(SSL_CTX_set1_groups_list_nid_postfix(fixture.Context(), "prime256v1") == 1);
+    fixture.RequireGroups({23});
+    const unsigned char* const alpn = fixture.Alpn();
+    const std::uint16_t* const groups = fixture.GroupList();
+    const int allocations = liveAllocations;
+    GuardedBuffer tail;
+    unsigned char* const edge = tail.At(2);
+    std::memcpy(edge, protocols, 2);
+    struct Case {
+        const unsigned char* protos;
+        unsigned int length;
+    };
+    for (const Case test : {Case{unmapped, 3}, Case{unmapped, UINT_MAX}, Case{edge, 3}}) {
+        const unsigned char* const protos = test.protos;
+        const unsigned int length = test.length;
+        errno = 71;
+        RequireFault([&] { SSL_CTX_set_alpn_protos_nid_postfix(fixture.Context(), protos, length); }, "SSL_CTX_set_alpn_protos_nid_postfix");
+        Require(errno == 71);
+        Require(liveAllocations == allocations);
+        Require(fixture.Alpn() == alpn);
+        fixture.RequireAlpn(protocols, sizeof(protocols));
+    }
+
+    char* const name = tail.At<char>(6);
+    std::memcpy(name, "X25519", 6);
+    for (const char* list : {reinterpret_cast<const char*>(unmapped), static_cast<const char*>(name)}) {
+        errno = 71;
+        RequireFault([&] { SSL_CTX_set1_groups_list_nid_postfix(fixture.Context(), list); }, "SSL_CTX_set1_groups_list_nid_postfix");
+        Require(errno == 71);
+        Require(liveAllocations == allocations);
+        Require(fixture.GroupList() == groups);
+        fixture.RequireGroups({23});
+    }
+    char* const terminated = tail.At<char>(7);
+    std::memcpy(terminated, "X25519", 7);
+    Require(SSL_CTX_set1_groups_list_nid_postfix(fixture.Context(), terminated) == 1);
+    fixture.RequireGroups({29});
+}
+
 static void TestNullInternal() {
     Fixture fixture;
     Store<void*>(fixture.ctx, offsetof(LibreSslCtx, internal), nullptr);
@@ -396,6 +444,7 @@ int main() {
     TestAlpn();
     TestGroups();
     TestGroupsHostAllocationFailure();
+    TestGuestPointers();
     TestNullInternal();
     TestAddedGroupNames();
     TestCtrlGroups();

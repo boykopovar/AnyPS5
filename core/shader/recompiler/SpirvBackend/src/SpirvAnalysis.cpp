@@ -455,16 +455,20 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
                 if (memoryIndex >= program.Resources().memoryInfo.size()) {
                     throw std::runtime_error("address operation has invalid memory metadata");
                 }
-                if (program.Resources().memoryInfo.at(memoryIndex).kind == ResourceKind::Scratch) {
+                const auto& memory = program.Resources().memoryInfo.at(memoryIndex);
+                if (!memory.planningOnly) {
+                    requirements.coherentAddresses = requirements.coherentAddresses || memory.coherent;
+                }
+                if (memory.kind == ResourceKind::Scratch) {
                     if (program.Info().scratchDwords == 0u) {
                         throw std::runtime_error("scratch operation has no per-thread storage");
                     }
                     requirements.functionScratch = true;
                 }
-                if (program.Resources().memoryInfo.at(memoryIndex).kind == ResourceKind::Flat && program.Resources().stage == IrShaderStage::Compute && program.Info().scratchDwords != 0u) {
+                if (memory.kind == ResourceKind::Flat && program.Resources().stage == IrShaderStage::Compute && program.Info().scratchDwords != 0u) {
                     requirements.functionScratch = true;
                 }
-                if (program.Resources().memoryInfo.at(memoryIndex).kind == ResourceKind::Flat && program.Resources().stage == IrShaderStage::Compute && addressAccess == AddressAccess::Atomic && inst->Type() == IrType::U64) {
+                if (memory.kind == ResourceKind::Flat && program.Resources().stage == IrShaderStage::Compute && addressAccess == AddressAccess::Atomic && inst->Type() == IrType::U64) {
                     requirements.ldsLock = true;
                     requirements.subgroupBallot = true;
                 }
@@ -475,10 +479,11 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
                     throw std::runtime_error("buffer operation has invalid memory metadata");
                 }
                 const auto& memory = program.Resources().memoryInfo.at(memoryIndex);
-                requirements.coherentBuffers = requirements.coherentBuffers || (memory.coherent && !memory.gpuDescriptor);
-                const bool pair = inst->Opcode() == IrOpcode::LoadBufferU32x2 || inst->Opcode() == IrOpcode::StoreBufferU32x2;
-                requirements.coherentBufferPairs = requirements.coherentBufferPairs || (pair && memory.coherent && !memory.gpuDescriptor);
                 if (!memory.planningOnly) {
+                    requirements.coherentBuffers = requirements.coherentBuffers || (memory.coherent && !memory.gpuDescriptor);
+                    requirements.coherentAddresses = requirements.coherentAddresses || (memory.coherent && memory.gpuDescriptor);
+                    const bool pair = inst->Opcode() == IrOpcode::LoadBufferU32x2 || inst->Opcode() == IrOpcode::StoreBufferU32x2;
+                    requirements.coherentBufferPairs = requirements.coherentBufferPairs || (pair && memory.coherent && !memory.gpuDescriptor);
                     requirements.subgroupLocalInvocationId = requirements.subgroupLocalInvocationId || program.Resources().stage == IrShaderStage::Compute;
                 }
             }
@@ -503,6 +508,9 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
                 }
                 if (sharedAccess == SharedAccess::Atomic && inst->Type() == IrType::U64 && kind == ResourceKind::Gds) {
                     requirements.gdsInt64Atomics = true;
+                }
+                if (kind == ResourceKind::Gds && (sharedAccess == SharedAccess::Atomic || sharedAccess == SharedAccess::Append || sharedAccess == SharedAccess::Consume)) {
+                    requirements.gdsAtomics = true;
                 }
                 if (program.Resources().stage != IrShaderStage::Compute && program.Resources().stage != IrShaderStage::Mesh && kind == ResourceKind::Lds) {
                     requirements.functionLds = true;

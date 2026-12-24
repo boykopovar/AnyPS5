@@ -669,6 +669,9 @@ class ReleasePackageTests(unittest.TestCase):
         self.compression_license = self.source / "3rdparty/zstd/LICENSE"
         self.compression_license.parent.mkdir(parents=True)
         self.compression_license.write_bytes(b"compression license")
+        self.tracy_license = self.source / "3rdparty/tracy/LICENSE"
+        self.tracy_license.parent.mkdir(parents=True)
+        self.tracy_license.write_bytes(b"Tracy notice")
         self.winpthreads_notice = self.source / "core/libs/Winpthreads-COPYING.txt"
         self.winpthreads_notice.write_bytes(b"winpthreads notice\n")
         (libraries / "unpatched").mkdir()
@@ -1355,14 +1358,15 @@ class ReleasePackageTests(unittest.TestCase):
         (self.build / "CMakeCache.txt").write_bytes(b"\xef\xbb\xbfAPS5_ENABLE_TRACY:BOOL=ON\n")
         self.assertEqual(package_release.tracy_runtime("windows", self.build), [client])
 
-    def test_tracy_packages_include_only_the_target_platform_client(self):
+    def test_tracy_packages_include_the_target_platform_client_and_notice(self):
         directory = self.build / "core/libs/libs"
         for platform, name in (("linux", "libTracyClient.so.0.14.1"), ("windows", "libTracyClient.dll")):
             with self.subTest(platform=platform):
                 client = directory / name
                 client.write_bytes(platform.encode() + b" Tracy client")
                 cache = "APS5_ENABLE_TRACY:BOOL=ON\n"
-                expected = {"libs/libc.prx", "libs/" + name, "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"}
+                notice = "libs/licenses/tracy.txt"
+                expected = {"libs/libc.prx", "libs/" + name, "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt", notice}
                 if platform == "linux":
                     expected.add("libs/libmimalloc.so")
                 if platform == "windows":
@@ -1379,12 +1383,32 @@ class ReleasePackageTests(unittest.TestCase):
                     (self.build / "core/relinker/relinker.exe").write_bytes(b"Windows executable")
                 (self.build / "CMakeCache.txt").write_text(cache, encoding="utf-8")
                 package_release.package(platform, self.build, self.output, "v1")
-                with zipfile.ZipFile(self.output / f"prx-{platform}-v1.zip") as archive:
-                    self.assertEqual(set(archive.namelist()), expected)
-                    self.assertEqual(archive.read("libs/" + name), client.read_bytes())
-                with tarfile.open(self.output / f"prx-{platform}-v1.tar.gz") as archive:
-                    self.assertEqual(set(archive.getnames()), expected)
-                    self.assertEqual(archive.extractfile("libs/" + name).read(), client.read_bytes())
+                for variant in ("", "-unpatched"):
+                    stem = self.output / f"prx-{platform}{variant}-v1"
+                    members = expected | {"libs/implib/libc.dll.a"} if platform == "windows" and variant else expected
+                    with zipfile.ZipFile(str(stem) + ".zip") as archive:
+                        self.assertEqual(set(archive.namelist()), members)
+                        self.assertEqual(archive.read("libs/" + name), client.read_bytes())
+                        self.assertEqual(archive.read(notice), self.tracy_license.read_bytes())
+                    with tarfile.open(str(stem) + ".tar.gz") as archive:
+                        self.assertEqual(set(archive.getnames()), members)
+                        self.assertEqual(archive.extractfile("libs/" + name).read(), client.read_bytes())
+                        self.assertEqual(archive.extractfile(notice).read(), self.tracy_license.read_bytes())
+
+    def test_missing_tracy_notice_preserves_existing_assets(self):
+        (self.library.parent / "libTracyClient.so.0.14.1").write_bytes(b"client")
+        (self.build / "CMakeCache.txt").write_text("APS5_ENABLE_TRACY:BOOL=ON\n", encoding="utf-8")
+        package_release.package("linux", self.build, self.output, "v1")
+        previous = {file.name: file.read_bytes() for file in self.output.iterdir()}
+        for empty in (False, True):
+            with self.subTest(empty=empty):
+                if empty:
+                    self.tracy_license.touch()
+                else:
+                    self.tracy_license.unlink()
+                with self.assertRaisesRegex(RuntimeError, r"Missing or empty release file: .*tracy[/\\]LICENSE"):
+                    package_release.package("linux", self.build, self.output, "v1")
+                self.assertEqual({file.name: file.read_bytes() for file in self.output.iterdir()}, previous)
 
     def test_disabled_tracy_does_not_publish_stale_clients(self):
         for name in ("libTracyClient.dll", "libTracyClient.so.0.14.1"):
@@ -1915,6 +1939,42 @@ class ReleasePackageTests(unittest.TestCase):
 
 
 class DocumentationAssetsTests(unittest.TestCase):
+    def test_release_guides_and_translation_archives(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "docs/user"
+            source.mkdir(parents=True)
+            output = root / "dist"
+            english = ["README.md", "USAGE.md", "guide.md", "run-report.md"]
+            for name in english:
+                ((root if name == "README.md" else source) / name).write_bytes(name.encode())
+            archives = {
+                "README.translations.zip": ["pt-BR/README.md", "tr/README.md"],
+                "USAGE.translations.zip": ["tr/USAGE.md", "tr/run-report.md"],
+                "guide.translations.zip": ["ru/guide.md", "tr/guide.md"],
+            }
+            for members in archives.values():
+                for member in members:
+                    document = root / "docs/translations" / member
+                    document.parent.mkdir(parents=True, exist_ok=True)
+                    document.write_bytes(member.encode())
+            with patch.object(package_release, "ROOT", root):
+                package_release.collect_docs(source, output)
+                self.assertEqual({p.name for p in output.iterdir()}, set(english) | set(archives))
+                for name in english:
+                    self.assertEqual((output / name).read_bytes(), name.encode())
+                for name, members in archives.items():
+                    with zipfile.ZipFile(output / name) as archive:
+                        self.assertEqual(archive.namelist(), members)
+                        for member in members:
+                            self.assertEqual(archive.read(member), member.encode())
+                conflict = root / "conflict"
+                conflict.mkdir()
+                (conflict / "usage.translations.zip").write_bytes(b"existing")
+                with self.assertRaisesRegex(RuntimeError, "Duplicate release asset name"):
+                    package_release.collect_docs(source, conflict)
+                self.assertEqual([p.read_bytes() for p in conflict.iterdir()], [b"existing"])
+
     def test_source_copy_failure_does_not_publish_partial_documents(self):
         for existing, failing in ((False, "A.md"), (False, "B.md"), (True, "A.md"), (True, "B.md")):
             with self.subTest(existing=existing, failing=failing), tempfile.TemporaryDirectory() as directory:
@@ -2619,6 +2679,9 @@ class ReleaseMainTests(unittest.TestCase):
             docs.mkdir(parents=True)
             (root / "core").mkdir()
             (root / "README.md").write_text("# Project", encoding="utf-8")
+            translation = root / "docs/translations/tr/README.md"
+            translation.parent.mkdir(parents=True)
+            translation.write_text("[English](../../../README.md)", encoding="utf-8")
             (root / ".gitmodules").write_text(
                 '[submodule "vendor.example"]\n'
                 'path = "3rdparty/example" # release submodule path\n'
@@ -2648,11 +2711,13 @@ class ReleaseMainTests(unittest.TestCase):
             subprocess.run([*git, "update-index", "--add", "--cacheinfo", f"160000,{pinned},3rdparty/example"], check=True)
             subprocess.run([*git, "commit", "--quiet", "-m", "release"], check=True)
             revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
-            subprocess.run([*git, "sparse-checkout", "set", "--cone", "docs/user"], check=True)
+            subprocess.run([*git, "sparse-checkout", "set", "--cone", "docs/user", "docs/translations"], check=True)
             self.assertFalse((root / "core").exists())
             with patch.object(package_release, "ROOT", root.resolve()), patch.dict(os.environ, {"GITHUB_REPOSITORY": "owner/fork"}):
                 self.assertEqual(package_release.main(["--docs", str(docs), "--output", str(output), "--revision", revision]), 0)
             github = f"https://github.com/owner/fork"
+            with zipfile.ZipFile(output / "README.translations.zip") as archive:
+                self.assertEqual(archive.read("tr/README.md").decode(), f"[English]({github}/blob/{revision}/README.md)")
             expected = [
                 f"[English]({github}/blob/{revision}/README.md) "
                 f"[Usage]({github}/blob/{revision}/docs/user/usage.md#run) "

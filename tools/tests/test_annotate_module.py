@@ -536,6 +536,71 @@ class AnnotateModuleTests(unittest.TestCase):
                 self.annotate(build_module(code=code, symbols=[(EXPORT_NAME, section, kind, target)], relocations=()))
                 self.assertNotIn("; ->", instruction(self.read(".asm").splitlines(), "call"))
 
+    def test_listing_names_lifecycle_targets_before_unwind_ranges(self):
+        code = b"\xe8\x05\x00\x00\x00\xe9\x00\x00\x00\x00\x90\xc3"
+        target = CODE_ADDRESS + 10
+        image = unwind_image([target], code=code, relocations=())
+        self.annotate(append_dynamic_tags(image, [(12, target), (13, EXPORT_ADDRESS)]))
+        listing = self.read(".asm").splitlines()
+        self.assertEqual(listing[listing.index("; ===== elf_init") + 1], instruction(listing, "nop"))
+        for mnemonic in ("call", "jmp"):
+            self.assertTrue(instruction(listing, mnemonic).endswith("; -> elf_init"), listing)
+        self.assertIn("; ===== export " + EXPORT_NAME, listing)
+        self.assertNotIn("elf_fini", self.read(".asm"))
+        self.assertNotIn("unwind_", self.read(".asm"))
+        self.assertNotIn("elf_init", self.read(".exports.txt"))
+
+    def test_listing_names_relocated_and_stored_lifecycle_aliases(self):
+        code = b"\xe8\x00\x00\x00\x00\xc3"
+        target = CODE_ADDRESS + 5
+        image = build_module(code=code, symbols=(), relocations=(), tags=DEFAULT_TAGS + (7, 8), values={8: 24})
+        image = bytearray(append_dynamic_tags(image, [(25, DATA_ADDRESS + 0x600), (27, 16), (13, target)]))
+        struct.pack_into("<QQq", image, 0x2200, DATA_ADDRESS + 0x600, 8, target)
+        struct.pack_into("<Q", image, 0x2608, target)
+        self.annotate(image)
+        listing = self.read(".asm").splitlines()
+        names = "elf_fini, elf_init_array_0, elf_init_array_1"
+        self.assertIn("; ===== " + names, listing)
+        self.assertTrue(instruction(listing, "call").endswith("; -> " + names), listing)
+
+    def test_listing_ignores_array_targets_inside_instructions_and_at_stubs(self):
+        image = bytearray(append_dynamic_tags(build_module(), [(25, DATA_ADDRESS + 0x600), (27, 16)]))
+        struct.pack_into("<QQ", image, 0x2600, CODE_ADDRESS, CALL_ADDRESS + 1)
+        self.annotate(image)
+        listing = self.read(".asm").splitlines()
+        self.assertNotIn("elf_init", self.read(".asm"))
+        self.assertTrue(instruction(listing, "call").endswith("; -> " + IMPORT_NAME))
+
+    def test_listing_restarts_at_dynamic_entries_after_padding(self):
+        image = build_module(code=b"\x00\x90\xc3\x00\x90\xc3", symbols=(), relocations=())
+        self.annotate(append_dynamic_tags(image, [(13, CODE_ADDRESS + 4), (12, CODE_ADDRESS + 1)]))
+        listing = self.read(".asm").splitlines()
+        for name, address in (("elf_init", CODE_ADDRESS + 1), ("elf_fini", CODE_ADDRESS + 4)):
+            line = listing[listing.index("; ===== " + name) + 1]
+            self.assertEqual(int(line.split(":")[0], 16), address)
+            self.assertIn("nop", line)
+
+    def test_listing_labels_tlsdesc_and_only_executable_preinit_arrays(self):
+        image = build_module(code=b"\x90\xc3", symbols=(), relocations=())
+        image = bytearray(append_dynamic_tags(image, [(annotate_module.DT_TLSDESC_PLT, CODE_ADDRESS),
+                                                      (32, DATA_ADDRESS + 0x600), (33, 8)]))
+        struct.pack_into("<Q", image, 0x2600, CODE_ADDRESS + 1)
+        self.annotate(image)
+        self.assertIn("; ===== elf_tlsdesc_plt", self.read(".asm"))
+        self.assertNotIn("elf_preinit_array", self.read(".asm"))
+        struct.pack_into("<H", image, 16, 2)
+        self.annotate(image)
+        self.assertIn("; ===== elf_preinit_array_0", self.read(".asm"))
+
+    def test_malformed_lifecycle_array_keeps_the_listing(self):
+        image = append_dynamic_tags(build_module(), [(12, CALL_ADDRESS), (25, DATA_ADDRESS), (27, 9)])
+        warning = io.StringIO()
+        with contextlib.redirect_stderr(warning):
+            self.annotate(image)
+        self.assertIn("DT_INIT_ARRAYSZ", warning.getvalue())
+        self.assertIn("; ===== elf_init", self.read(".asm"))
+        self.assertIn("; ===== export " + EXPORT_NAME, self.read(".asm"))
+
     def test_listing_names_calls_and_jumps_to_unnamed_unwind_ranges(self):
         private = CODE_ADDRESS + 10
         code = b"\xe8\x05\x00\x00\x00\xe9\x00\x00\x00\x00\x90\xc3"
@@ -1362,6 +1427,91 @@ class ArgumentAndPathTests(unittest.TestCase):
             self.assertEqual(annotate_module.resolved_path(link), target.resolve())
             missing = root / "missing.prx"
             self.assertEqual(annotate_module.resolved_path(missing), missing.resolve())
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "module.prx"
+            path.write_bytes(build_module())
+            for mode in ("--symbols-json", "--symbols-ghidra"):
+                with self.subTest(mode=mode):
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    try:
+                        result = subprocess.run([sys.executable, annotate_module.__file__, str(path), "--no-names", mode],
+                                                stdout=write_fd, stderr=subprocess.PIPE, timeout=30)
+                    finally:
+                        os.close(write_fd)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+
+    def test_closed_output_pipe_keeps_the_annotate_summary_status(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            stream = os.fdopen(write_fd, "w", encoding="utf-8")
+            errors = io.StringIO()
+            try:
+                with mock.patch.object(annotate_module, "gnu_objdump", return_value="objdump"), \
+                        mock.patch.object(annotate_module, "annotate", return_value="1 imports, 0 exports"), \
+                        mock.patch.object(sys, "stdout", stream), mock.patch.object(sys, "stderr", errors):
+                    code = annotate_module.main([str(Path(temporary) / "module.prx"), "--no-names"])
+                stream.close()
+                self.assertEqual(code, 0)
+                self.assertEqual(errors.getvalue(), "")
+            finally:
+                if not stream.closed:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = annotate_module.sys.stdout
+        try:
+            annotate_module.sys.stdout = None
+            annotate_module.write_stdout("output")
+        finally:
+            annotate_module.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = annotate_module.sys.stdout
+        try:
+            broken = BrokenPipe()
+            annotate_module.sys.stdout = broken
+            with mock.patch.object(annotate_module.os, "open", side_effect=OSError(24, "too many open files")):
+                annotate_module.write_stdout("output")
+            self.assertIsNot(annotate_module.sys.stdout, broken)
+            annotate_module.sys.stdout.flush()
+        finally:
+            annotate_module.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = annotate_module.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            annotate_module.sys.stdout = broken
+            with mock.patch.object(annotate_module.os, "open", return_value=devnull), \
+                    mock.patch.object(annotate_module.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                annotate_module.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(annotate_module.sys.stdout, broken)
+            annotate_module.sys.stdout.flush()
+        finally:
+            annotate_module.sys.stdout = original
 
 
 if __name__ == "__main__":

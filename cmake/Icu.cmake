@@ -75,6 +75,7 @@ add_library(icu_common STATIC EXCLUDE_FROM_ALL
     ${ICU_SOURCE_DIR}/common/ucnvmbcs.cpp
     ${ICU_SOURCE_DIR}/common/ucnvscsu.cpp
     ${ICU_SOURCE_DIR}/common/uenum.cpp
+    ${ICU_SOURCE_DIR}/common/ushape.cpp
     ${ICU_SOURCE_DIR}/common/ustr_cnv.cpp
     ${ICU_SOURCE_DIR}/common/ustrfmt.cpp
     ${ICU_SOURCE_DIR}/common/ucase.cpp
@@ -365,3 +366,5 @@ set_source_files_properties(
 if(WIN32)
     target_sources(icu_i18n PRIVATE ${ICU_SOURCE_DIR}/i18n/winnmfmt.cpp ${ICU_SOURCE_DIR}/i18n/wintzimpl.cpp)
 endif()
+
+include(${CMAKE_CURRENT_LIST_DIR}/IcuData.cmake)
