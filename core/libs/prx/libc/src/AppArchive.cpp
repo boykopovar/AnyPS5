@@ -1,5 +1,6 @@
 #include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestFileName.hpp"
 
 #include <zarchive/zarchivereader.h>
 
@@ -68,7 +69,7 @@ bool ArchiveRelative(const Archive& archive, const std::filesystem::path& hostPa
     }
     relative.clear();
     for (; part != normal.end(); ++part) {
-        const auto name = part->generic_string();
+        const auto name = GuestFileName::FromHost(part->generic_string());
         if (name.empty() || name == ".") continue;
         if (name == "..") return false;
         if (!relative.empty()) relative += '/';

@@ -22,6 +22,7 @@
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestFileName.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
 #include "prx/libSceUsbStorage/UsbStorage.hpp"
@@ -626,7 +627,7 @@ std::int32_t APS5_VABI sceUsbStorageGetdentsOpen(std::uint32_t device, std::int3
         if (name.empty() || name.front() == u8'.') continue;
         if (name.size() > NameLimit) throw std::runtime_error("sceUsbStorageGetdentsOpen: a name longer than 255 bytes is not implemented");
         std::error_code typeError;
-        scan.entries.push_back({std::string(name.begin(), name.end()), entry->is_directory(typeError)});
+        scan.entries.push_back({GuestFileName::FromHost(std::string(name.begin(), name.end())), entry->is_directory(typeError)});
     }
     if (error) throw std::runtime_error("sceUsbStorageGetdentsOpen: listing the device failed: " + error.message());
     if (service.nextDescriptor == std::numeric_limits<std::int32_t>::max()) throw std::runtime_error("sceUsbStorageGetdentsOpen: the descriptor numbers are exhausted");
