@@ -2057,11 +2057,11 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart, 
 #endif
     auto bytes = static_cast<std::size_t>(end - first);
     const void* pointer = reinterpret_cast<const void*>(first);
-    const auto nativeProtection = LinuxProtFromSce(prot);
     if (refuseFlexible) {
         const GuestAllocations::Mutation mutation;
         if (HoldsFlexiblePage(mutation, first, address + len)) return SCE_KERNEL_ERROR_ENOTSUP;
     }
+    const auto nativeProtection = LinuxProtFromSce(prot);
     RequireProtectTarget(addr, len, prot);
     if (GuestThreadStackHostRangeOverlaps(address, address + len))
         throw std::system_error(EACCES, std::generic_category(), "mprotect overlaps host-only guest thread stack pages");

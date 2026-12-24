@@ -87,6 +87,18 @@ void RefusesAFlexiblePageMappedDuringTheWait() {
 }
 
 #ifdef __linux__
+void* APS5_VABI RefusesItsOwnStack(void*) {
+    void* start = nullptr;
+    void* end = nullptr;
+    Require(sceKernelIsStack(__builtin_frame_address(0), &start, &end) == 0 && start != nullptr, "a thread's own stack was not found");
+    auto* const lowest = static_cast<unsigned char*>(start);
+    const int before = ProtectionAt(lowest);
+    Require(sceKernelMtypeprotect(lowest, Page, 0, ProtectRead) == SCE_KERNEL_ERROR_ENOTSUP, "sceKernelMtypeprotect over a thread's stack must fail with ENOTSUP");
+    Require(sceKernelMtypeprotect(lowest - Page, Page * 2, 0, ProtectRead) == SCE_KERNEL_ERROR_ENOTSUP, "sceKernelMtypeprotect over a thread's stack and the page below it must fail with ENOTSUP");
+    Require(ProtectionAt(lowest) == before, "a refused sceKernelMtypeprotect must not change a thread's stack");
+    return nullptr;
+}
+
 constexpr int Skipped = 77;
 constexpr int GuestInvalid = 22;
 
@@ -213,7 +225,12 @@ int main(int argc, char** argv) {
     Require(mprotect_nid_postfix(memory, Page * 3, ProtectReadWrite) == 0, "mprotect over a range with a gap must succeed for its mapped parts");
     Require(ProtectionAt(memory) == ProtectReadWrite && ProtectionAt(memory + Page * 2) == ProtectReadWrite, "mprotect must change the mapped parts on both sides of the gap");
     Require(sceKernelMtypeprotect(memory, Page * 3, 0, ProtectRead) == SCE_KERNEL_ERROR_ENOTSUP && sceKernelMtypeprotect(memory + Page, Page * 2, 0, ProtectRead) == SCE_KERNEL_ERROR_ENOTSUP, "sceKernelMtypeprotect over flexible pages must fail with ENOTSUP, also behind a gap");
+    Require(sceKernelMtypeprotect(memory, Page, 0, std::numeric_limits<int>::min()) == SCE_KERNEL_ERROR_ENOTSUP, "sceKernelMtypeprotect over a flexible page must fail with ENOTSUP before it looks at the protection");
     Require(ProtectionAt(memory) == ProtectReadWrite && ProtectionAt(memory + Page * 2) == ProtectReadWrite, "a refused sceKernelMtypeprotect must not change the flexible pages");
+#ifdef __linux__
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, RefusesItsOwnStack, nullptr, nullptr) == 0 && scePthreadJoin(thread, nullptr) == 0, "the thread that protects its own stack failed");
+#endif
 
     Require(Protect(memory + Page - 8, 16, ProtectReadWrite) == 0, "an unaligned range that reaches into the unmapped page protects the mapped page");
     Require(Protect(memory + 100, Page - 200, ProtectReadWrite) == 0, "an unaligned range inside the first page must work");
