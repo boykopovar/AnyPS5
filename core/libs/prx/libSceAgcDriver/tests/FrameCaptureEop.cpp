@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -35,6 +36,7 @@
 #include <io.h>
 #include <windows.h>
 #else
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -440,6 +442,45 @@ void finishedWithin(const std::function<void()>& call, const char* what) {
     finished.get();
 }
 
+class RefusedSnapshotWrites {
+public:
+    static constexpr std::uint32_t WritableBytes = 64;
+
+    explicit RefusedSnapshotWrites(const std::filesystem::path& directory) {
+        std::filesystem::create_directories(directory);
+#ifdef _WIN32
+        file = CreateFileW((directory / FrameCaptureWriter::MemoryName).c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        OVERLAPPED from{};
+        from.Offset = WritableBytes;
+        check(file != INVALID_HANDLE_VALUE && LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, 0, &from), "could not lock the memory file");
+#else
+        previousSignal = std::signal(SIGXFSZ, SIG_IGN);
+        check(getrlimit(RLIMIT_FSIZE, &previous) == 0, "could not read the file size limit");
+        rlimit limit = previous;
+        limit.rlim_cur = WritableBytes;
+        check(setrlimit(RLIMIT_FSIZE, &limit) == 0, "could not limit the file size");
+#endif
+    }
+    RefusedSnapshotWrites(const RefusedSnapshotWrites&) = delete;
+    RefusedSnapshotWrites& operator=(const RefusedSnapshotWrites&) = delete;
+    ~RefusedSnapshotWrites() {
+#ifdef _WIN32
+        CloseHandle(file);
+#else
+        setrlimit(RLIMIT_FSIZE, &previous);
+        std::signal(SIGXFSZ, previousSignal);
+#endif
+    }
+
+private:
+#ifdef _WIN32
+    HANDLE file = INVALID_HANDLE_VALUE;
+#else
+    rlimit previous{};
+    void (*previousSignal)(int) = SIG_DFL;
+#endif
+};
+
 void testRecorderBeforeFirstSubmission(const std::string& mode) {
     auto* const recorder = AgcDriver::FrameRecorder::Active();
     check(recorder != nullptr, "the frame recorder is not active");
@@ -474,6 +515,29 @@ void testRecorderBeforeFirstSubmission(const std::string& mode) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> changed;
         AgcDriver::GuestMemory::ChangedComparedPages(page, PageBytes, changed);
         check(changed.empty(), "failed capture startup left page comparison enabled");
+        return;
+    }
+    if (mode == "before_write_failure") {
+        constexpr std::size_t CommandPageBytes = 4096;
+        std::uint32_t noise = 0x9e3779b9u;
+        for (std::size_t at = CommandPageBytes; at < BlockBytes; ++at) {
+            noise ^= noise << 13u;
+            noise ^= noise >> 17u;
+            noise ^= noise << 5u;
+            block[at] = static_cast<std::byte>(noise);
+        }
+        bool failed = false;
+        bool accepted = false;
+        {
+            const RefusedSnapshotWrites refused(directory);
+            try {
+                recorder->Submit(packet, 0, [&] { accepted = true; });
+            } catch (const std::runtime_error& failure) {
+                failed = std::string_view(failure.what()).find(FrameCaptureWriter::MemoryName) != std::string_view::npos;
+            }
+        }
+        check(failed && !accepted, "a capture startup whose snapshot could not be written was accepted");
+        check(!AgcDriver::FrameRecorder::NotingGpuStoresForTest(), "failed capture startup left GPU-store tracking enabled");
         return;
     }
     if (mode == "before_prior") {
