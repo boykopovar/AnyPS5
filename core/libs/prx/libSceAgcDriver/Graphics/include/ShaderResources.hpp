@@ -221,6 +221,8 @@ struct ImageTableReuseCounts {
     std::uint64_t variantRejected = 0;
     std::uint64_t arrayViewsShared = 0;
     std::uint64_t entryMemoHits = 0;
+    std::uint64_t precompared = 0;
+    std::uint64_t precompareUsed = 0;
 };
 ImageTableReuseCounts ImageTableReuses();
 enum class TableVramClass : std::uint8_t { CompressedKept, Decompressed, Uncompressed, Widened, StorageView, Other, Count };
@@ -355,6 +357,7 @@ public:
     std::shared_ptr<DrawBindings> PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved = {}, bool movedOnly = false, const BdaResources* faultRecord = nullptr) const;
     std::optional<std::vector<MovedBuffer>> MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target) const;
     static std::uint64_t GuestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element);
+    std::uint64_t guestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) const;
     static std::uint64_t BytesUpToTarget(std::uint64_t address, std::uint64_t bytes, std::uint64_t stride, const ColorTarget* target);
     enum class MoveRefusal : std::size_t { None, Shape, NotGuest, Written, Limit, Inaccessible, Overlap, Bindings, OldInputPending, Count };
     struct MoveProof {
@@ -420,6 +423,11 @@ public:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> DeviceReads() const { return guestMemory.DeviceReads(); }
     void DeviceReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const { guestMemory.DeviceReads(out); }
     bool ReadsImage(const StorageTexture* image) const;
+    struct ImageReaders {
+        bool used = false;
+        bool unused = false;
+    };
+    void NoteReadImages(std::unordered_map<const StorageTexture*, ImageReaders>& images, bool unused) const;
     bool ReadsImageRange(std::uint64_t address, std::size_t bytes) const;
     bool StoresImageRange(std::uint64_t address, std::size_t bytes) const;
     bool HasCachedStorageImages() const;
@@ -659,7 +667,6 @@ private:
     // same way but is left out of the write set (no write-back, no pending-write note). `atomic`
     // is its bufferAtomic (see GuestBufferMemory::AddWritable).
     std::size_t addGuestBuffer(const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t element, const ColorTarget* target, std::uint64_t indexAddress, std::size_t indexBytes, bool written, bool atomic, bool read, std::uint32_t extent);
-    std::uint64_t guestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) const;
     std::size_t addDataBuffer(std::span<const std::uint32_t> words);
     void requireGuestBuffers(std::span<const MovedBuffer> moved = {}) const;
     bool movedInPlace(Recorder& recorder, const Allocation& item, std::uint64_t address, std::uint64_t size, MovedBuffer& entry, bool counted = true) const;
@@ -998,6 +1005,7 @@ public:
     bool TryDropReleasedTextures(std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
     void RemoveImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
     bool TryRemoveImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
+    bool TryNoteReaders(std::unordered_map<const StorageTexture*, ShaderResources::ImageReaders>& images) const;
     bool TryRemoveUnusedImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>& evicted);
     bool TryDropSampled(std::size_t maxEntries, std::vector<std::shared_ptr<ShaderResources>>& evicted);
     // Moves the entry to the front of the LRU (a recipe hit uses its template without Find, and a

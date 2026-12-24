@@ -7487,6 +7487,112 @@ void verifyImageTableKeyBounds() {
         require(snapshot.keys == 41u && snapshot.records == 41u && !snapshot.outside && snapshot.codes.size() == 41u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: the sentinel-preserving unsigned max did not enumerate 41 keys");
         require(TableCovered(compiled.regions, heap[40].data(), sizeof(heap[40])), "image table key bounds: the unsigned max key's record was not captured");
     }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 64u);
+        const auto code = wholeWith({0x7e007500u, 0x360000bfu});
+        const auto request = TableRequest(code, userData);
+        const auto plan = GetResourcePlan(request);
+        const auto column = columnOf(*plan);
+        require(column.maxKey == 63u && Abi::KeyRecords(column.maxKey, column.stride) == 64u, "image table key bounds: FindILsb32 masked by 63 must keep key 63 reachable");
+        const auto compiled = CompileTable(request);
+        const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
+        require(snapshot.keys == 64u && snapshot.records == 64u && !snapshot.outside && snapshot.codes.size() == 64u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: FindILsb32 masked by 63 did not capture key 63");
+        require(TableCovered(compiled.regions, heap[63].data(), sizeof(heap[63])), "image table key bounds: key 63 record was not captured");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 128u);
+        const auto code = wholeWith({0x7e007500u, 0x260000c0u});
+        const auto request = TableRequest(code, userData);
+        const auto plan = GetResourcePlan(request);
+        const auto column = columnOf(*plan);
+        require(column.maxKey == 64u && Abi::KeyRecords(column.maxKey, column.stride) == 65u, "image table key bounds: UMin32 of FindILsb32 and 64 must keep key 64 reachable");
+        const auto compiled = CompileTable(request);
+        const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
+        require(snapshot.keys == 65u && snapshot.records == 65u && !snapshot.outside && snapshot.codes.size() == 65u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: UMin32 of FindILsb32 and 64 did not capture key 64");
+        require(TableCovered(compiled.regions, heap[64].data(), sizeof(heap[64])), "image table key bounds: UMin32 key 64 record was not captured");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 128u);
+        const auto andPlan = GetResourcePlan(TableRequest(wholeWith({0x7e007500u, 0x7e027501u, 0x36000101u}), userData));
+        const auto andColumn = columnOf(*andPlan);
+        require(andColumn.maxKey == 31u && Abi::KeyRecords(andColumn.maxKey, andColumn.stride) == 32u, "image table key bounds: BitwiseAnd32 of two FindILsb32 scans must stay bounded to 31");
+        const auto minPlan = GetResourcePlan(TableRequest(wholeWith({0x7e007500u, 0x7e027501u, 0x26000101u}), userData));
+        const auto minColumn = columnOf(*minPlan);
+        require(minColumn.maxKey == 31u && Abi::KeyRecords(minColumn.maxKey, minColumn.stride) == 32u, "image table key bounds: UMin32 of two FindILsb32 scans must stay bounded to 31");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 64u);
+        const auto code = wholeWith({0x7e007500u, 0x7e027501u, 0x36000101u, 0x360000bfu});
+        const auto request = TableRequest(code, userData);
+        const auto plan = GetResourcePlan(request);
+        const auto column = columnOf(*plan);
+        require(column.maxKey == 63u && Abi::KeyRecords(column.maxKey, column.stride) == 64u, "image table key bounds: masking two ANDed FindILsb32 scans by 63 must keep key 63 reachable");
+        const auto compiled = CompileTable(request);
+        const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
+        require(snapshot.keys == 64u && snapshot.records == 64u && !snapshot.outside && snapshot.codes.size() == 64u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: masking two ANDed FindILsb32 scans by 63 did not capture key 63");
+        require(TableCovered(compiled.regions, heap[63].data(), sizeof(heap[63])), "image table key bounds: masked ANDed FindILsb32 key 63 record was not captured");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 64u);
+        const auto code = wholeWith({0x7e007500u, 0x280000a8u, 0x360000bfu});
+        const auto request = TableRequest(code, userData);
+        const auto plan = GetResourcePlan(request);
+        const auto column = columnOf(*plan);
+        require(column.maxKey == 63u && Abi::KeyRecords(column.maxKey, column.stride) == 64u, "image table key bounds: masking UMax32(FindILsb32, 40) by 63 must keep key 63 reachable");
+        const auto compiled = CompileTable(request);
+        const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
+        require(snapshot.keys == 64u && snapshot.records == 64u && !snapshot.outside && snapshot.codes.size() == 64u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: masking UMax32(FindILsb32, 40) by 63 did not capture key 63");
+        require(TableCovered(compiled.regions, heap[63].data(), sizeof(heap[63])), "image table key bounds: masked UMax32(FindILsb32, 40) key 63 record was not captured");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 128u);
+        const auto bareOrPlan = GetResourcePlan(TableRequest(wholeWith({0x7e007500u, 0x380000a1u}), userData));
+        const auto bareOrColumn = columnOf(*bareOrPlan);
+        require(bareOrColumn.maxKey == 64u && Abi::KeyRecords(bareOrColumn.maxKey, bareOrColumn.stride) == 65u, "image table key bounds: bare FindILsb32 OR 33 must stay bounded to 64");
+        const auto clampedOrCode = wholeWith({0x7e007500u, 0x380000a1u, 0x260000ffu, 95u});
+        const auto clampedOrRequest = TableRequest(clampedOrCode, userData);
+        const auto clampedOrPlan = GetResourcePlan(clampedOrRequest);
+        const auto clampedOrColumn = columnOf(*clampedOrPlan);
+        require(clampedOrColumn.maxKey == 95u && Abi::KeyRecords(clampedOrColumn.maxKey, clampedOrColumn.stride) == 96u, "image table key bounds: clamping FindILsb32 OR 33 by 95 must keep key 95 reachable");
+        const auto compiledOr = CompileTable(clampedOrRequest);
+        const auto& orSnapshot = compiledOr.capture->snapshot.tables.tables.at(0);
+        require(orSnapshot.keys == 96u && orSnapshot.records == 96u && !orSnapshot.outside && orSnapshot.codes.size() == 96u && std::none_of(orSnapshot.codes.begin(), orSnapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: clamping FindILsb32 OR 33 by 95 did not capture key 95");
+        require(TableCovered(compiledOr.regions, heap[95].data(), sizeof(heap[95])), "image table key bounds: clamped FindILsb32 OR 33 key 95 record was not captured");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 128u);
+        const auto code = wholeWith({0x7d8a0080u, 0x7e007500u, 0x360000c0u, 0x7e027501u, 0x380202a1u, 0x02000300u, 0x260000ffu, 95u});
+        const auto request = TableRequest(code, userData);
+        const auto plan = GetResourcePlan(request);
+        const auto column = columnOf(*plan);
+        require(column.maxKey == 95u && Abi::KeyRecords(column.maxKey, column.stride) == 96u, "image table key bounds: clamping SelectU32(FindILsb32 & 64, FindILsb32 | 33) by 95 must keep key 95 reachable");
+        const auto compiled = CompileTable(request);
+        const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
+        require(snapshot.keys == 96u && snapshot.records == 96u && !snapshot.outside && snapshot.codes.size() == 96u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: clamping SelectU32(FindILsb32 & 64, FindILsb32 | 33) by 95 did not capture key 95");
+        require(TableCovered(compiled.regions, heap[95].data(), sizeof(heap[95])), "image table key bounds: clamped SelectU32 key 95 record was not captured");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 128u);
+        const auto checkCaptured = [&](const std::vector<std::uint32_t>& code, std::uint32_t maxKey, const char* boundMessage, const char* captureMessage, const char* coveredMessage) {
+            const auto request = TableRequest(code, userData);
+            const auto plan = GetResourcePlan(request);
+            const auto column = columnOf(*plan);
+            const auto count = maxKey + 1u;
+            require(column.maxKey == maxKey && Abi::KeyRecords(column.maxKey, column.stride) == count, boundMessage);
+            const auto compiled = CompileTable(request);
+            const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
+            require(snapshot.keys == count && snapshot.records == count && !snapshot.outside && snapshot.codes.size() == count && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t entry) { return (entry & Abi::PoisonFlag) != 0u; }), captureMessage);
+            for (std::uint32_t key = 0; key < count; ++key) {
+                require(snapshot.words.at(snapshot.codes[key]).dwords == heap[key], (std::string(captureMessage) + " (wrong record binding)").c_str());
+            }
+            require(TableCovered(compiled.regions, heap[maxKey].data(), sizeof(heap[maxKey])), coveredMessage);
+        };
+        checkCaptured(wholeWith({0x7e007500u, 0x34000081u}), 62u, "image table key bounds: bare FindILsb32 shifted left by 1 must stay bounded to 62", "image table key bounds: bare FindILsb32 shifted left by 1 did not capture 63 keys", "image table key bounds: bare FindILsb32 shifted left by 1 key 62 record was not captured");
+        checkCaptured(wholeWith({0x7e007500u, 0x34000081u, 0x260000ffu, 95u}), 95u, "image table key bounds: clamping FindILsb32 << 1 by 95 must keep key 95 reachable", "image table key bounds: clamping FindILsb32 << 1 by 95 did not capture key 95", "image table key bounds: clamped FindILsb32 << 1 key 95 record was not captured");
+        checkCaptured(wholeWith({0x7e007500u, 0x34000081u, 0x4a000081u, 0x260000ffu, 95u}), 95u, "image table key bounds: clamping (FindILsb32 << 1) + 1 by 95 must keep key 95 reachable", "image table key bounds: clamping (FindILsb32 << 1) + 1 by 95 did not capture key 95", "image table key bounds: clamped (FindILsb32 << 1) + 1 key 95 record was not captured");
+        checkCaptured(wholeWith({0x7e007500u, 0x7e027501u, 0x4a000101u, 0x260000ffu, 95u}), 95u, "image table key bounds: clamping FindILsb32 + FindILsb32 by 95 must keep key 95 reachable", "image table key bounds: clamping FindILsb32 + FindILsb32 by 95 did not capture key 95", "image table key bounds: clamped FindILsb32 + FindILsb32 key 95 record was not captured");
+        checkCaptured(wholeWith({0x7e007500u, 0x4a000081u, 0x260000c0u}), 32u, "image table key bounds: clamping FindILsb32 + 1 by 64 must stay bounded to 32", "image table key bounds: clamping FindILsb32 + 1 by 64 did not capture 33 keys", "image table key bounds: clamped FindILsb32 + 1 key 32 record was not captured");
+    }
 }
 
 void verifyImageTableRegistrationResult() {
@@ -9490,6 +9596,129 @@ void verifyEntryLaneProofRetry() {
     require(failures.empty(), failures.c_str());
 }
 
+enum class LoopMask : std::uint8_t { Join, JoinLeaking, CarriedBit, CarriedWords };
+
+std::vector<std::uint32_t> emitLoopJoinMask(LoopMask shape, std::uint32_t readLane) {
+    using namespace ShaderRecompiler;
+    const bool leaking = shape == LoopMask::JoinLeaking;
+    const bool carried = shape == LoopMask::CarriedBit || shape == LoopMask::CarriedWords;
+    IrProgram program;
+    IrBuilder builder{program};
+    program.SetWaveSize(64);
+    program.Resources().stage = IrShaderStage::Pixel;
+    program.Resources().srtPlanComplete = true;
+    program.Resources().resourceTrackingComplete = true;
+    program.Metadata().shaderInfoComplete = true;
+    program.Metadata().bindingLayoutComplete = true;
+    auto& entry = program.CreateBlock();
+    auto& header = program.CreateBlock();
+    auto& chosen = program.CreateBlock();
+    auto& other = program.CreateBlock();
+    auto& join = program.CreateBlock();
+    auto& latch = program.CreateBlock();
+    auto& exit = program.CreateBlock();
+    program.SetEntryBlock(entry);
+    for (IrBlock* block : {&entry, &header, &chosen, &other, &join, &latch, &exit}) {
+        program.BlockOrder().push_back(block);
+        program.Metadata().blockInfo.emplace_back().id = block->Id();
+    }
+    const auto branch = [&](IrBlock& from, IrBlock& to) {
+        auto& info = program.Metadata().blockInfo[from.Id()];
+        info.terminator.kind = TerminatorKind::Branch;
+        info.terminator.trueBlock = to.Id();
+        from.AddBranch(&to);
+    };
+    const auto split = [&](IrBlock& from, IrValue& condition, IrBlock& taken, IrBlock& skipped, IrBlock& merge, IrBlock* continueBlock, bool loopHeader) {
+        auto& info = program.Metadata().blockInfo[from.Id()];
+        info.condition = &condition;
+        info.terminator.kind = TerminatorKind::ConditionalBranch;
+        info.terminator.trueBlock = taken.Id();
+        info.terminator.falseBlock = skipped.Id();
+        info.terminator.mergeBlock = merge.Id();
+        if (continueBlock != nullptr) info.terminator.continueBlock = continueBlock->Id();
+        info.terminator.loopHeader = loopHeader;
+        from.AddBranch(&taken);
+        from.AddBranch(&skipped);
+    };
+    builder.SetInsertionPoint(entry);
+    auto& lane = builder.Emit(IrOpcode::LaneId, IrType::U32, {});
+    auto& runtime = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(16u)});
+    auto& helper = builder.Emit(IrOpcode::GetBuiltin, IrOpcodeType(IrOpcode::GetBuiltin), {&builder.Constant(static_cast<std::uint32_t>(StageInputKind::HelperInvocation)), &builder.Constant(0u)});
+    auto& zero = builder.Constant(0u);
+    auto& active = builder.IEqual(helper, zero);
+    auto& yes = builder.ConstantBool(true);
+    auto& no = builder.ConstantBool(false);
+    auto& activeBallot = builder.Emit(IrOpcode::Ballot, IrType::U32x4, {&active});
+    auto& activeLow = builder.CompositeExtract(activeBallot, 0u);
+    auto& activeHigh = builder.CompositeExtract(activeBallot, 1u);
+    auto& fullBallot = builder.Emit(IrOpcode::Ballot, IrType::U32x4, {&yes});
+    auto& fullLow = builder.CompositeExtract(fullBallot, 0u);
+    auto& fullHigh = builder.CompositeExtract(fullBallot, 1u);
+    branch(entry, header);
+    split(header, runtime, chosen, exit, exit, &latch, true);
+    split(chosen, runtime, join, other, join, nullptr, false);
+    branch(other, join);
+    branch(join, latch);
+    branch(latch, header);
+    auto& junction = carried ? header : join;
+    auto* const first = carried ? &entry : &chosen;
+    auto* const second = carried ? &latch : &other;
+    builder.SetInsertionPoint(junction);
+    auto& tag = builder.Emit(IrOpcode::Phi, IrType::Bool, {});
+    auto& copy = builder.Emit(IrOpcode::Phi, IrType::Bool, {});
+    auto& low = builder.Emit(IrOpcode::Phi, IrType::U32, {});
+    auto& high = builder.Emit(IrOpcode::Phi, IrType::U32, {});
+    tag.AddPhiOperand(first, &yes);
+    tag.AddPhiOperand(second, &no);
+    copy.AddPhiOperand(first, &active);
+    copy.AddPhiOperand(second, &yes);
+    const auto carriedFrom = [&](IrType type, IrValue& before, IrValue& after) -> IrValue& {
+        auto& value = builder.Emit(IrOpcode::Phi, type, {});
+        value.AddPhiOperand(first, &before);
+        value.AddPhiOperand(second, &after);
+        return value;
+    };
+    low.AddPhiOperand(first, leaking || carried ? &activeLow : &fullLow);
+    low.AddPhiOperand(second, carried ? &carriedFrom(IrType::U32, fullLow, zero) : leaking ? &fullLow : &activeLow);
+    high.AddPhiOperand(first, leaking || carried ? &activeHigh : &fullHigh);
+    high.AddPhiOperand(second, carried ? &carriedFrom(IrType::U32, fullHigh, zero) : leaking ? &fullHigh : &activeHigh);
+    auto* const carriedBit = shape == LoopMask::CarriedBit ? &carriedFrom(IrType::Bool, active, carriedFrom(IrType::Bool, yes, no)) : nullptr;
+    auto& below = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(32u)});
+    auto& word = builder.Emit(IrOpcode::SelectU32, IrType::U32, {&below, &low, &high});
+    auto& index = builder.Emit(IrOpcode::BitwiseAnd32, IrType::U32, {&lane, &builder.Constant(31u)});
+    auto& shifted = builder.Emit(IrOpcode::ShiftRightLogical32, IrType::U32, {&word, &index});
+    auto& one = builder.Emit(IrOpcode::BitwiseAnd32, IrType::U32, {&shifted, &builder.Constant(1u)});
+    auto& stored = builder.Emit(IrOpcode::INotEqual32, IrType::Bool, {&one, &zero});
+    auto& mask = builder.Emit(IrOpcode::SelectU1, IrType::Bool, {&tag, &copy, carriedBit != nullptr ? carriedBit : &stored});
+    auto& key = builder.Emit(IrOpcode::SelectU32, IrType::U32, {&mask, &lane, &zero});
+    IrValue* scan = &key;
+    for (const auto control : {0x111u, 0x112u, 0x114u, 0x118u}) {
+        DppMoveFlags flags{};
+        flags.control = control;
+        auto& moved = builder.Emit(IrOpcode::DppMoveU32, IrType::U32, {scan, &yes}, flags);
+        auto& combined = builder.Emit(IrOpcode::BitwiseOr32, IrType::U32, {&moved, scan});
+        scan = &builder.Emit(IrOpcode::DppUpdateU32, IrType::U32, {&combined, scan, &yes}, flags);
+    }
+    PermlaneFlags crossing{};
+    crossing.x16 = true;
+    auto& crossed = builder.Emit(IrOpcode::Permlane16U32, IrType::U32, {scan, &builder.Constant(0xffffffffu), &builder.Constant(0xffffffffu), &yes, scan}, crossing);
+    auto& total = builder.Emit(IrOpcode::BitwiseOr32, IrType::U32, {scan, &crossed});
+    auto& read = builder.Emit(IrOpcode::ReadLane, IrType::U32, {&total, &builder.Constant(readLane)});
+    static_cast<void>(builder.Emit(IrOpcode::ReferenceU32, IrType::Void, {&read}));
+    static constexpr std::array<std::uint32_t, 4> capabilities{spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic};
+    ShaderPixelInputInfo pixel;
+    ShaderStageInputInfo inputs;
+    inputs.pixel = &pixel;
+    CompiledBindingLayout bindings;
+    bindings.layout = program.Metadata().bindings;
+    SpirvTargetOptions target{};
+    target.vulkanVersion = 0x00401000u;
+    target.spirvVersion = 0x00010300u;
+    target.subgroupSize = 32u;
+    target.supportedCapabilities = capabilities;
+    return SpirvEmitter().Emit(program, inputs, bindings, target);
+}
+
 void verifyHalfWaveReduction() {
     using namespace ShaderRecompiler;
     verifyEntryLaneProofRetry();
@@ -9607,6 +9836,10 @@ void verifyHalfWaveReduction() {
     };
     require(reductions(pixel(retaggedLoop(0xbe860310u, 0xbe870311u), 32u, true), spv::OpGroupNonUniformBitwiseOr) == 1u, "half-wave reduction: a loop OR scan whose mask register holds the entry EXEC copy on entry and its saved words, written by s_mov_b32, on the back edge did not read lane 31 as a subgroup OR on 32 lanes");
     expectFailure([&] { static_cast<void>(pixel(retaggedLoop(0xbe8603c1u, 0xbe8703c1u), 32u, true)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose mask register holds -1, written by s_mov_b32, on the back edge was proven to exclude helper lanes");
+    require(reductions(emitLoopJoinMask(LoopMask::Join, 31u), spv::OpGroupNonUniformBitwiseOr) == 1u, "half-wave reduction: a loop OR scan whose mask joins the saved EXEC bit and the stored mask words on Phis outside the loop header did not read lane 31 as a subgroup OR on 32 lanes");
+    expectFailure([] { static_cast<void>(emitLoopJoinMask(LoopMask::JoinLeaking, 63u)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose stored mask words hold an active lane on the stored-mask edge was proven to exclude helper lanes");
+    expectFailure([] { static_cast<void>(emitLoopJoinMask(LoopMask::CarriedBit, 63u)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose stored mask bit comes from the previous iteration, where it held every lane, was proven to exclude helper lanes");
+    expectFailure([] { static_cast<void>(emitLoopJoinMask(LoopMask::CarriedWords, 63u)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose stored mask words come from the previous iteration, where they held every lane, was proven to exclude helper lanes");
     auto comparedScan = scan(0u, 0x38000000u, 0x88000000u);
     *std::find(comparedScan.begin(), comparedScan.end(), 0xbe98047eu) = 0x8a986a7eu;
     comparedScan.insert(comparedScan.begin(), 0x7c080080u);
