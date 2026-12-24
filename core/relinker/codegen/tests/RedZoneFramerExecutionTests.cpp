@@ -226,6 +226,8 @@ struct Leaf {
     std::vector<std::uint8_t> Code;
     std::uint64_t Expected;
     bool HostRuns = true;
+    std::vector<std::uint8_t> Data = {};
+    bool Framed = true;
 };
 
 bool hostHasBmi1() {
@@ -280,6 +282,14 @@ std::vector<Leaf> framedLeaves() {
             0xff, 0xc9, 0x75, 0xed, 0x48, 0x8b, 0x54, 0x24, 0x38,
             0x48, 0x83, 0xc4, 0x40, 0x5b, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x41, 0x5f, 0x5d, 0xc3,
         }, 4 * (kB + 2 * kA)},
+        {"frame-pointer function using the red zone before a call", {
+            0x55, 0x48, 0x89, 0xe5, 0x48, 0x89, 0x7d, 0xf8, 0x48, 0x8b, 0x45, 0xf8, 0x48, 0x01, 0xf0,
+            0xe8, 0x02, 0x00, 0x00, 0x00, 0x5d, 0xc3,
+        }, kA + kB, true, {0xc3}},
+        {"leaf calling its own helper", {
+            0x53, 0x48, 0x89, 0x7c, 0x24, 0xf0, 0xe8, 0x0a, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x44, 0x24, 0xf0,
+            0x48, 0x01, 0xf0, 0x5b, 0xc3, 0x31, 0xc9, 0xc3,
+        }, kA + kB},
         {"leaf transferring a red-zone spill through xmm4 with movq", frameless({
             0x48, 0x89, 0x7c, 0x24, 0xf0, 0xf3, 0x0f, 0x7e, 0x64, 0x24, 0xf0,
             0xf3, 0x0f, 0x7e, 0xc4, 0x66, 0x48, 0x0f, 0x7e, 0xc0,
@@ -344,6 +354,17 @@ std::vector<Leaf> backwardStubbedLeaves() {
     };
 }
 
+std::vector<Leaf> joinedStubLeaves() {
+    return {
+        {"leaf adding at rsp before a je right after a load at 0x60 that has its own stub", {
+            0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x70,
+            0x48, 0x89, 0x7c, 0x24, 0xe0, 0x48, 0x89, 0x14, 0x24, 0x48, 0x89, 0x74, 0x24, 0x60,
+            0x48, 0x8b, 0x44, 0x24, 0x60, 0x48, 0x03, 0x04, 0x24, 0x74, 0x03, 0x48, 0x01, 0xf8, 0x48, 0x03, 0x44, 0x24, 0xe0,
+            0x48, 0x83, 0xc4, 0x70, 0x5b, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x41, 0x5f, 0x5d, 0xc3,
+        }, 2 * kA + kB + kC},
+    };
+}
+
 std::vector<Leaf> widenedLeaves() {
     return {
         {"leaf without pushes spilling 0x10 below rsp and adding a spill before its ret", {
@@ -376,10 +397,133 @@ std::vector<Leaf> widenedLeaves() {
             0x48, 0x83, 0xec, 0x08, 0x48, 0x89, 0x7c, 0x24, 0xf0, 0x31, 0xc0, 0x48, 0x03, 0x44, 0x24, 0xf0,
             0x48, 0x83, 0xc4, 0x08, 0xc3,
         }, kA},
+        {"leaf without pushes whose short ret exit is widened over a rip-relative lea", {
+            0x48, 0x89, 0x7c, 0x24, 0xf8, 0x48, 0x8d, 0x0d, 0xf4, 0xff, 0xff, 0xff, 0x48, 0x8b, 0x44, 0x24, 0xf8,
+            0x48, 0x01, 0xc8, 0x48, 0x8d, 0x15, 0xe5, 0xff, 0xff, 0xff, 0x48, 0x29, 0xd0, 0xc3,
+        }, kA},
         {"frame-pointer leaf pushing and popping rbx in its body below a slot at rbp-0x10", {
             0x55, 0x48, 0x89, 0xe5, 0x48, 0x89, 0x7d, 0xf0, 0x53, 0x48, 0x89, 0xf3, 0x48, 0x8b, 0x45, 0xf0,
             0x48, 0x01, 0xd8, 0x5b, 0x48, 0x01, 0xd0, 0x5d, 0xc3,
         }, kA + kB + kC},
+    };
+}
+
+std::vector<Leaf> thunkLeaves() {
+    return {
+        {"leaf without pushes whose ret is a branch target right after a load from below rsp", {
+            0x48, 0x89, 0x7c, 0x24, 0xf8, 0x48, 0x89, 0x74, 0x24, 0xf0, 0x48, 0x8b, 0x44, 0x24, 0xf8,
+            0x48, 0x39, 0xf7, 0x75, 0x05, 0x48, 0x8b, 0x44, 0x24, 0xf0, 0xc3,
+        }, kA},
+        {"leaf without prologue pushes pushing and popping rbx around a load from below rsp", {
+            0x48, 0x89, 0x7c, 0x24, 0xe8, 0x53, 0x48, 0x89, 0xf3, 0x48, 0x8b, 0x44, 0x24, 0xf0,
+            0x48, 0x01, 0xd8, 0x5b, 0xc3,
+        }, kA + kB},
+        {"leaf pushing after an early-out ret and spilling below its pushes", {
+            0x48, 0x85, 0xf6, 0x74, 0x15, 0x52, 0x52, 0x48, 0x89, 0x7c, 0x24, 0xf0, 0x48, 0x8b, 0x44, 0x24, 0xf0,
+            0x59, 0x5a, 0x48, 0x01, 0xd0, 0x48, 0x01, 0xc8, 0xc3, 0x31, 0xc0, 0xc3,
+        }, kA + 2 * kC},
+        {"leaf allocating after an early-out ret and spilling below its allocation", {
+            0x48, 0x85, 0xf6, 0x74, 0x1d, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0x54, 0x24, 0x08,
+            0x48, 0x89, 0x7c, 0x24, 0xf0, 0x48, 0x8b, 0x44, 0x24, 0xf0, 0x48, 0x03, 0x44, 0x24, 0x08,
+            0x48, 0x83, 0xc4, 0x20, 0xc3, 0x31, 0xc0, 0xc3,
+        }, kA + kC},
+        {"leaf pushing rbx whose short exit a branch lands in", {
+            0x53, 0x48, 0x89, 0x7c, 0x24, 0xf0, 0x48, 0x89, 0xf3, 0x48, 0x8b, 0x44, 0x24, 0xf0,
+            0x85, 0xff, 0x74, 0x03, 0x48, 0x01, 0xd8, 0x5b, 0xc3,
+        }, kA + kB},
+        {"leaf with a push rax slot and a 0x100 allocation spilling below it", {
+            0x53, 0x50, 0x48, 0x81, 0xec, 0x00, 0x01, 0x00, 0x00, 0x48, 0x89, 0x7c, 0x24, 0xf0, 0x48, 0x89, 0xf3,
+            0x48, 0x8b, 0x44, 0x24, 0xf0, 0x48, 0x01, 0xd8, 0x48, 0x81, 0xc4, 0x00, 0x01, 0x00, 0x00,
+            0x48, 0x83, 0xc4, 0x08, 0x5b, 0xc3,
+        }, kA + kB},
+    };
+}
+
+std::vector<Leaf> jumpTableLeaves() {
+    return {
+        {"leaf without pushes spilling below rsp and dispatching through a jump table", {
+            0x48, 0x89, 0x74, 0x24, 0xf8, 0x83, 0xe7, 0x01, 0x48, 0x8d, 0x0d, 0x19, 0x00, 0x00, 0x00,
+            0x48, 0x63, 0x04, 0xb9, 0x48, 0x01, 0xc8, 0xff, 0xe0,
+            0x48, 0x8b, 0x44, 0x24, 0xf8, 0xc3,
+            0x48, 0x8b, 0x44, 0x24, 0xf8, 0x48, 0x01, 0xd0, 0xc3, 0xcc,
+        }, kB + kC, true, {0xf0, 0xff, 0xff, 0xff, 0xf6, 0xff, 0xff, 0xff}},
+        {"leaf without pushes dispatching through a jump table whose lea is far before", {
+            0x48, 0x8d, 0x0d, 0x32, 0x00, 0x00, 0x00, 0x48, 0x89, 0x74, 0x24, 0xf8, 0x83, 0xe7, 0x01,
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0x48, 0x63, 0x04, 0xb9, 0x48, 0x01, 0xc8, 0xff, 0xe0,
+            0x48, 0x8b, 0x44, 0x24, 0xf8, 0xc3,
+            0x48, 0x8b, 0x44, 0x24, 0xf8, 0x48, 0x01, 0xd0, 0xc3, 0xcc,
+        }, kB + kC, true, {0xf0, 0xff, 0xff, 0xff, 0xf6, 0xff, 0xff, 0xff}},
+    };
+}
+
+std::vector<Leaf> tailCallLeaves() {
+    return {
+        {"leaf pushing rbx and spilling below rsp that pops and tail-calls the next leaf", {
+            0x53, 0x48, 0x89, 0x54, 0x24, 0xf0, 0x48, 0x8b, 0x5c, 0x24, 0xf0, 0x48, 0x8d, 0x3c, 0x3b,
+            0x5b, 0xe9, 0x1b, 0x00, 0x00, 0x00,
+        }, kA + kB + kC},
+        {"tail-called leaf without pushes adding its spill to rsi", {
+            0x48, 0x89, 0x7c, 0x24, 0xf8, 0x48, 0x8b, 0x44, 0x24, 0xf8, 0x48, 0x01, 0xf0, 0xc3,
+        }, kA + kB},
+    };
+}
+
+std::vector<Leaf> thunkTailCallLeaves() {
+    return {
+        {"thunk leaf without pushes spilling below rsp that tail-calls the next leaf", {
+            0x48, 0x89, 0x54, 0x24, 0xf0, 0x48, 0x85, 0xf6, 0x74, 0x0e, 0x48, 0x8b, 0x44, 0x24, 0xf0,
+            0x48, 0x8d, 0x3c, 0x38, 0xe9, 0x18, 0x00, 0x00, 0x00, 0x31, 0xc0, 0xc3,
+        }, kA + kB + kC},
+        {"tail-called leaf without pushes adding its spill to rsi", {
+            0x48, 0x89, 0x7c, 0x24, 0xf8, 0x48, 0x8b, 0x44, 0x24, 0xf8, 0x48, 0x01, 0xf0, 0xc3,
+        }, kA + kB},
+    };
+}
+
+std::vector<Leaf> relocatedLeaves() {
+    return {
+        {"leaf spilling below rsp whose jne lands in the middle of another function", {
+            0x48, 0x89, 0x7c, 0x24, 0xf8, 0x48, 0x8b, 0x44, 0x24, 0xf8, 0x48, 0x85, 0xf6,
+            0x0f, 0x85, 0x22, 0x00, 0x00, 0x00, 0xc3,
+        }, kA + kB},
+        {"function with a call whose middle adds rsi", {0xe8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x01, 0xf0, 0xc3}, 0, false, {}, false},
+        {"leaf using its push rax slot at rsp beside a spill below rsp", {
+            0x53, 0x50, 0x48, 0x89, 0x3c, 0x24, 0x48, 0x89, 0x74, 0x24, 0xf8, 0x48, 0x8b, 0x04, 0x24,
+            0x48, 0x03, 0x44, 0x24, 0xf8, 0x48, 0x83, 0xc4, 0x08, 0x5b, 0xc3,
+        }, kA + kB},
+        {"leaf with an [rsp] operand between two branch targets", {
+            0x53, 0x48, 0x83, 0xec, 0x10, 0x48, 0x89, 0x7c, 0x24, 0xf8, 0x48, 0x89, 0x34, 0x24,
+            0x31, 0xc0, 0xb9, 0x02, 0x00, 0x00, 0x00, 0x48, 0x85, 0xd2, 0x74, 0x04,
+            0x48, 0x03, 0x04, 0x24, 0x48, 0x03, 0x44, 0x24, 0xf8, 0xff, 0xc9, 0x75, 0xf3,
+            0x48, 0x83, 0xc4, 0x10, 0x5b, 0xc3,
+        }, 2 * (kA + kB)},
+        {"leaf starting with a short jmp over padding", {
+            0xeb, 0x0e, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0x48, 0x89, 0x7c, 0x24, 0xf8, 0x48, 0x8b, 0x44, 0x24, 0xf8, 0xc3,
+        }, kA},
+        {"leaf whose loop heads at its short first instruction", {
+            0x48, 0x39, 0xd6, 0x74, 0x0a, 0x48, 0x89, 0x7c, 0x24, 0xf8, 0x48, 0x89, 0xd6, 0xeb, 0xf1,
+            0x48, 0x8b, 0x44, 0x24, 0xf8, 0xc3,
+        }, kA},
+        {"leaf looping to its start through a jump table", {
+            0x48, 0x39, 0xd6, 0x74, 0x25, 0x48, 0x89, 0x7c, 0x24, 0xf8, 0x48, 0x89, 0xd6, 0x83, 0xe7, 0x01,
+            0x48, 0x8d, 0x0d, 0x1a, 0x00, 0x00, 0x00, 0x48, 0x63, 0x04, 0xb9, 0x48, 0x01, 0xc8, 0xff, 0xe0,
+            0xe9, 0xdb, 0xff, 0xff, 0xff, 0xe9, 0xd6, 0xff, 0xff, 0xff,
+            0x48, 0x8b, 0x44, 0x24, 0xf8, 0xc3, 0xcc,
+        }, kA, true, {0xef, 0xff, 0xff, 0xff, 0xf4, 0xff, 0xff, 0xff}},
+        {"leaf reloading rsp from a buffer", {
+            0x48, 0x89, 0x7c, 0x24, 0xf8, 0x48, 0x89, 0xe0, 0x48, 0x8d, 0x15, 0x11, 0x00, 0x00, 0x00,
+            0x48, 0x89, 0x42, 0x08, 0x48, 0x8b, 0x62, 0x08, 0x48, 0x8b, 0x44, 0x24, 0xf8, 0x48, 0x01, 0xf0, 0xc3,
+        }, kA + kB, true, std::vector<std::uint8_t>(16, 0)},
+        {"leaf realigning rsp and restoring it with pop rsp", {
+            0x48, 0x89, 0xe0, 0x48, 0x83, 0xe4, 0xf0, 0x50, 0x48, 0x89, 0x7c, 0x24, 0xf8, 0x48, 0x8b, 0x44, 0x24, 0xf8,
+            0x48, 0x01, 0xf0, 0x5c, 0xc3,
+        }, kA + kB},
+        {"leaf storing rsp below rsp", {
+            0x48, 0x89, 0x64, 0x24, 0xf0, 0x48, 0x89, 0x7c, 0x24, 0xf8, 0x48, 0x8b, 0x44, 0x24, 0xf0, 0x48, 0x89, 0xe1,
+            0x48, 0x29, 0xc8, 0x48, 0x03, 0x44, 0x24, 0xf8, 0x48, 0x01, 0xf0, 0xc3,
+        }, kA + kB},
     };
 }
 
@@ -419,6 +563,7 @@ Image place(const std::vector<Leaf>& leaves, const std::vector<std::uint8_t>& ga
         image.Bytes.resize(image.Starts[index], 0xcc);
         image.Bytes.insert(image.Bytes.end(), leaves[index].Code.begin(), leaves[index].Code.end());
         image.Ends.push_back(image.Bytes.size());
+        image.Bytes.insert(image.Bytes.end(), leaves[index].Data.begin(), leaves[index].Data.end());
         image.Bytes.insert(image.Bytes.end(), gap.begin(), gap.end());
     }
     image.Bytes.resize((image.Bytes.size() + 15) / 16 * 16 + 16, 0xcc);
@@ -452,10 +597,20 @@ Framing load(const Image& image, const bool frame) {
     framing.Sites = Codegen::FrameRedZoneFunctions(image.Bytes, segments, functions, {}, framing.Report, framing.Displacements);
     for (const auto& moved : framing.Displacements) std::copy(moved.Bytes.begin(), moved.Bytes.end(), arena + moved.Offset);
     std::size_t cursor = kStubBase;
-    for (const auto& site : framing.Sites) {
+    std::vector<std::uint64_t> stubs(framing.Sites.size(), 0);
+    for (std::size_t index = 0; index < framing.Sites.size(); ++index) {
+        const auto& site = framing.Sites[index];
         const auto at = static_cast<std::size_t>(site.Address - base);
         require(std::equal(site.OriginalBytes.begin(), site.OriginalBytes.end(), arena + at), "a framed site's bytes changed before it was patched");
+        if (site.JoinBack != 0) {
+            require(site.JoinBack <= index && site.Body.empty() && stubs[index - site.JoinBack] != 0, "a join site does not follow the stub it jumps into");
+            std::fill_n(arena + at, site.Length, 0x90);
+            arena[at] = 0xe9;
+            writeRel32(arena + at + 1, stubs[index - site.JoinBack] + site.JoinOffset, site.Address + 5);
+            continue;
+        }
         cursor = (cursor + 15) / 16 * 16;
+        stubs[index] = base + cursor;
         require(cursor + site.Body.size() <= kProbeBase, "the stubs do not fit before the calibration probe");
         auto* stub = arena + cursor;
         std::copy(site.Body.begin(), site.Body.end(), stub);
@@ -535,8 +690,10 @@ Codegen::RedZoneFrameReport runLeaves(const std::vector<Leaf>& leaves, const std
         require(clobbered.back().Result != leaves[index].Expected, std::string(leaves[index].Name) + ": the unframed leaf survived writes below rsp, so the case proves nothing");
     }
     const auto framing = load(image, true);
-    require(framing.Report.Framed == leaves.size(), "only " + std::to_string(framing.Report.Framed) + " of " + std::to_string(leaves.size()) + " leaves were framed");
+    const auto expected = static_cast<std::size_t>(std::count_if(leaves.begin(), leaves.end(), [](const Leaf& leaf) { return leaf.Framed; }));
+    require(framing.Report.Framed == expected, "only " + std::to_string(framing.Report.Framed) + " of " + std::to_string(expected) + " leaves were framed");
     for (std::size_t index = 0; index < leaves.size(); ++index) {
+        if (!leaves[index].Framed) continue;
         if (!leaves[index].HostRuns) {
             std::cout << leaves[index].Name << ": framed but not executed, the host CPUID does not report bmi1\n";
             continue;
@@ -565,7 +722,7 @@ void verifySkippedLeaves(const std::vector<Leaf>& leaves) {
     }
     require(framing.Report.RedZoneFunctions == leaves.size() && framing.Report.Framed == 0 && framing.Sites.empty() && framing.Displacements.empty(),
             "a leaf with a direct rsp operand was framed");
-    require(framing.Report.Skipped.at("other use of rsp") == leaves.size(),
+    require((framing.Report.Skipped.contains("other use of rsp") ? framing.Report.Skipped.at("other use of rsp") : 0) + (framing.Report.Skipped.contains("other use of rsp in a relocated leaf") ? framing.Report.Skipped.at("other use of rsp in a relocated leaf") : 0) == leaves.size(),
             "not every leaf with a direct rsp operand was skipped as another use of rsp");
 }
 
@@ -585,8 +742,20 @@ int main() {
         require(stubbed.OperandStubs == 3 && stubbed.StubbedOperands == 5, "the leaves were framed with " + std::to_string(stubbed.OperandStubs) + " operand stubs carrying " + std::to_string(stubbed.StubbedOperands) + " rsp operands, not 3 carrying 5");
         const auto backward = runLeaves(backwardStubbedLeaves());
         require(backward.OperandStubs == 2 && backward.StubbedOperands == 3 && backward.MovedOperands == 5, "the leaves comparing at rsp before a branch were framed with " + std::to_string(backward.OperandStubs) + " operand stubs carrying " + std::to_string(backward.StubbedOperands) + " rsp operands and " + std::to_string(backward.MovedOperands) + " moved in place, not 2 carrying 3 and 5");
+        const auto joined = runLeaves(joinedStubLeaves());
+        require(joined.OperandStubs == 2 && joined.StubbedOperands == 4 && joined.MovedOperands == 2 && joined.Relocated == 0, "the leaf adding at rsp before a je was framed with " + std::to_string(joined.OperandStubs) + " operand stubs carrying " + std::to_string(joined.StubbedOperands) + " rsp operands, " + std::to_string(joined.MovedOperands) + " moved in place and " + std::to_string(joined.Relocated) + " relocated, not 2 carrying 4, 2 and 0");
         const auto widened = runLeaves(widenedLeaves());
-        require(widened.WidenedPrologues == 8 && widened.WidenedExits == 9 && widened.WidenedOperands == 12, "the leaves with short prologues and exits were framed with " + std::to_string(widened.WidenedPrologues) + " widened prologues, " + std::to_string(widened.WidenedExits) + " widened exits and " + std::to_string(widened.WidenedOperands) + " rsp operands in them, not 8, 9 and 12");
+        require(widened.WidenedPrologues == 9 && widened.WidenedExits == 8 && widened.LeaveExits == 2 && widened.WidenedOperands == 13, "the leaves with short prologues and exits were framed with " + std::to_string(widened.WidenedPrologues) + " widened prologues, " + std::to_string(widened.WidenedExits) + " widened exits, " + std::to_string(widened.LeaveExits) + " leave exits and " + std::to_string(widened.WidenedOperands) + " rsp operands in them, not 9, 8, 2 and 13");
+        const auto thunked = runLeaves(thunkLeaves());
+        require(thunked.ReturnThunks == 6 && thunked.Exits == 0, "the leaves whose exits cannot be patched were framed with " + std::to_string(thunked.ReturnThunks) + " return thunks and " + std::to_string(thunked.Exits) + " exit stubs, not 6 and 0");
+        const auto tailCalled = runLeaves(tailCallLeaves());
+        require(tailCalled.Exits == 2, "the leaves ending in a tail call and a ret were framed with " + std::to_string(tailCalled.Exits) + " exit stubs, not 2");
+        const auto thunkTail = runLeaves(thunkTailCallLeaves());
+        require(thunkTail.ReturnThunks == 1 && thunkTail.Exits == 2, "the thunk leaf ending in a tail call was framed with " + std::to_string(thunkTail.ReturnThunks) + " thunks and " + std::to_string(thunkTail.Exits) + " exits, not 1 and 2");
+        const auto switched = runLeaves(jumpTableLeaves());
+        require(switched.Exits == 4 && switched.WidenedExits == 4, "the leaves with jump tables were framed with " + std::to_string(switched.Exits) + " exits, " + std::to_string(switched.WidenedExits) + " widened, not 4 and 4");
+        const auto relocated = runLeaves(relocatedLeaves());
+        require(relocated.Relocated == 9 && relocated.RelocatedCases == 2 && relocated.RelocatedOpenJumps == 0 && relocated.Skipped.empty(), "the leaves that cannot be framed in place were relocated " + std::to_string(relocated.Relocated) + " times with " + std::to_string(relocated.RelocatedCases) + " case jumps and " + std::to_string(relocated.RelocatedOpenJumps) + " open jumps and " + std::to_string(relocated.Skipped.size()) + " skip reasons, not 9, 2, 0 and 0");
         verifySkippedLeaves(skippedDirectRspLeaves());
         std::cout << "red-zone framer execution tests passed\n";
         return 0;
