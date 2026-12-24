@@ -52,8 +52,54 @@ static void CheckCurrentStack() {
     }
 }
 
+static LONG CALLBACK RecoverGuardedCopy(EXCEPTION_POINTERS* info) {
+    return GuestArena::GuestArenaRecoverRead_nid_no_patch(info) || GuestArena::GuestArenaRecoverWrite_nid_no_patch(info) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+
+__attribute__((noinline)) static void CommitStack(std::size_t bytes) {
+    volatile unsigned char page[4096];
+    page[0] = 1;
+    if (bytes > sizeof(page)) CommitStack(bytes - sizeof(page));
+    page[1] = page[0];
+}
+
+static void CheckProtectedStackPage() {
+    constexpr std::size_t page = 4096;
+    constexpr std::size_t frameReserve = 128 * 1024;
+    CommitStack(256 * 1024);
+    const auto* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    const auto low = reinterpret_cast<std::uintptr_t>(tib->StackLimit);
+    const auto frame = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
+    Require(frame - low > frameReserve + 3 * page);
+    auto* const target = reinterpret_cast<unsigned char*>(low + page);
+    std::memset(target - page, 0x5a, 3 * page);
+    const unsigned char source[32] = {1, 2, 3, 4, 5, 6, 7, 8};
+    unsigned char copy[32];
+    void* const handler = AddVectoredExceptionHandler(1, &RecoverGuardedCopy);
+    Require(handler != nullptr);
+    DWORD previous = 0;
+    Require(VirtualProtect(target, page, PAGE_NOACCESS, &previous) && previous == PAGE_READWRITE);
+    const bool readInside = GuestCopyIn_nid_no_patch(copy, target + 64, sizeof(copy));
+    const bool readAcross = GuestCopyIn_nid_no_patch(copy, target - 16, sizeof(copy));
+    const bool storeInside = GuestCopyOut_nid_no_patch(target + 64, source, sizeof(source));
+    const bool writableInside = GuestWritable_nid_no_patch(target + 64, sizeof(source));
+    const bool writableAcross = GuestWritable_nid_no_patch(target - 16, sizeof(source));
+    Require(VirtualProtect(target, page, PAGE_READONLY, &previous));
+    const bool readOnlyRead = GuestCopyIn_nid_no_patch(copy, target + 64, sizeof(copy));
+    const bool readOnlyStore = GuestCopyOut_nid_no_patch(target + 64, source, sizeof(source));
+    const bool readOnlyWritable = GuestWritable_nid_no_patch(target + 64, sizeof(source));
+    Require(VirtualProtect(target, page, PAGE_READWRITE, &previous));
+    Require(!readInside && !readAcross && !storeInside && !writableInside && !writableAcross);
+    Require(readOnlyRead && copy[0] == 0x5a && copy[31] == 0x5a && !readOnlyStore && !readOnlyWritable);
+    for (std::size_t index = 0; index < page; ++index) Require(target[index] == 0x5a);
+    Require(GuestWritable_nid_no_patch(target + 64, sizeof(source)));
+    Require(GuestCopyOut_nid_no_patch(target + 64, source, sizeof(source)) && std::memcmp(target + 64, source, sizeof(source)) == 0);
+    Require(RemoveVectoredExceptionHandler(handler) != 0);
+}
+
 static DWORD WINAPI StackThread(void*) {
     CheckCurrentStack();
+    CheckProtectedStackPage();
     return 0;
 }
 
