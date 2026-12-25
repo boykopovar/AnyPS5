@@ -86,8 +86,27 @@ public:
 class VulkanDevice {
 public:
     explicit VulkanDevice(const PresentationWindow* window = nullptr);
-    struct CompileOnly {};
-    explicit VulkanDevice(CompileOnly);
+    struct CompileOnly {
+        enum class Warm { None, Build, DryRun };
+        Warm warm = Warm::None;
+        bool probe = false;
+    };
+    explicit VulkanDevice(CompileOnly options);
+    struct PipelineWarmTotals {
+        std::uint64_t needed = 0;
+        std::uint64_t created = 0;
+        std::uint64_t resident = 0;
+        std::uint64_t wouldCompile = 0;
+        std::uint64_t unprobed = 0;
+        std::uint64_t skipped = 0;
+        std::uint64_t refused = 0;
+        std::uint64_t cancelled = 0;
+        std::uint64_t failed = 0;
+        double longestMilliseconds = 0;
+    };
+    PipelineWarmTotals WarmPipelineJournal();
+    void CancelPipelineWarm();
+    bool ProbesPipelineCompiles() const;
     ComputePipelineReplayResult ReplayComputePipeline(const ComputePipelineCapture& capture, std::span<const std::byte> initialCache = {}, bool validateSpirv = true, bool exportCache = true);
     ComputePipelineCapture DescribeComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
     std::uint64_t JournalDeviceFingerprint() const;
@@ -465,7 +484,7 @@ public:
     std::uint32_t computeSubgroupSize(const ShaderRecompiler::RecompileResult& shader) const;
     VkPipelineShaderStageCreateFlags computeStageFlags(const ShaderRecompiler::RecompileResult& shader) const;
     ComputePipelineCapture computePipelineCapture(const ShaderRecompiler::RecompileResult& shader, std::span<const std::uint32_t> layoutKey, std::span<const VkDescriptorBindingFlags> bindingFlags, VkShaderStageFlags pushStages) const;
-    std::shared_ptr<ComputePipelineObjects> createComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress, ComputeBuildOrigin origin);
+    std::shared_ptr<ComputePipelineObjects> createComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress, ComputeBuildOrigin origin, bool probe = false);
     bool completionStoresOver(std::uint64_t address, std::size_t bytes) const;
     bool copyWaitsOnCompletions(std::uint64_t address, std::size_t bytes) const;
     struct SplitSlice {
@@ -493,13 +512,15 @@ private:
     static constexpr std::uint32_t SplitSelectWords = SplitSelectArgumentWords + 4u * (SplitSelectMaxTargets + 1u);
     void recordSplitSelect(const Graphics::Context& context, VkCommandBuffer commands, VkDescriptorSet stateSet, const SplitSlice& slice, std::uint64_t listBase);
     std::optional<SplitSlice> splitSlice;
-    VulkanDevice(const PresentationWindow* window, bool compileOnly);
+    VulkanDevice(const PresentationWindow* window, bool compileOnly, CompileOnly options);
+    Graphics::ComputePipelineReplayStatus warmComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants, std::stop_token stop);
     friend struct VulkanDeviceTestAccess;
     void setWorkGroupCountLimitX(std::uint32_t limit);
     std::pair<VkBuffer, std::uint64_t> scratchPoolHeader(const ShaderRecompiler::RecompileResult& shader) const;
     VkPipeline specializedComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, ComputePipelineObjects& objects, const std::array<std::uint32_t, 3>& base, bool storePages, std::uint64_t programAddress);
     ShaderRecompiler::SpirvTarget buildTarget() const;
     Graphics::Context buildContext() const;
+    void describeDescriptorIndexing(Graphics::Context& context) const;
     // Body of Dispatch and DispatchIndirect: `arguments` 0 dispatches x, y, z groups.
     IndirectOutcome dispatch(const ShaderRecompiler::RecompileResult& shader, std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint64_t arguments, std::span<const Graphics::GuestMemorySnapshot> snapshots, std::uint64_t programAddress, std::shared_ptr<PreparedDispatch> prepared, std::shared_ptr<const Recipe>* recipe, const std::array<std::uint32_t, 3>& threadGroup = {}, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear = std::nullopt, const std::vector<ShaderRecompiler::RegisteredImageView>* registeredImageViews = nullptr, std::optional<std::uint64_t> borderColorTable = std::nullopt);
     IndirectOutcome recordCompletedDispatch(const ShaderRecompiler::RecompileResult& shader, std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint64_t arguments, std::uint64_t programAddress, std::shared_ptr<const Recipe>* recipeOut, const std::array<std::uint32_t, 3>& threadGroup, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear, DispatchCompletion& completion);

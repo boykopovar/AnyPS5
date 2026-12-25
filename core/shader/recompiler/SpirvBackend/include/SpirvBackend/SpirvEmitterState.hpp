@@ -165,6 +165,7 @@ struct SpirvEmitterState {
     std::uint32_t hostSubgroupSize = 0;
     bool splitSubgroup = false;
     bool spannedWave = false;
+    bool wholeWaveWorkgroup = false;
     bool narrowWave = false;
     bool narrowWaveExchange = false;
     bool usedNarrowWaveExchange = false;
@@ -176,6 +177,7 @@ struct SpirvEmitterState {
     bool bdaSpanReadInline = false;
     std::uint32_t splitWaves = 1;
     bool allowBdaLookupUnroll = false;
+    bool inlineNanRepairs = false;
     std::uint32_t spannedExchangeVariable = 0;
     std::uint32_t condxchgScratchVariable = 0;
     std::uint32_t condxchgBaseVariable = 0;

@@ -1600,16 +1600,76 @@ void Dump(const fs::path& directory) {
     fs::copy_file(collector.ReportPath(), directory / "collector-clean.json", fs::copy_options::overwrite_existing);
 }
 
-#ifndef _WIN32
+#ifdef _WIN32
+int RunChild(const fs::path& executable, const fs::path& directory, const std::string& mode) {
+    std::wstring environment;
+    if (wchar_t* strings = GetEnvironmentStringsW()) {
+        for (const wchar_t* entry = strings; *entry != L'\0'; entry += std::wcslen(entry) + 1) {
+            if (_wcsnicmp(entry, L"APS5_REPORT=", 12) != 0) environment.append(entry).push_back(L'\0');
+        }
+        FreeEnvironmentStringsW(strings);
+    }
+    environment.append(L"APS5_REPORT=1").push_back(L'\0');
+    environment.push_back(L'\0');
+    std::wstring command = L"\"" + executable.wstring() + L"\" --child " + fs::path(mode).wstring();
+    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+    const HANDLE null = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr);
+    Require(null != INVALID_HANDLE_VALUE, "could not open NUL");
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput = null;
+    startup.hStdError = null;
+    PROCESS_INFORMATION process{};
+    const BOOL created = CreateProcessW(executable.wstring().c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_UNICODE_ENVIRONMENT, environment.data(),
+        directory.wstring().c_str(), &startup, &process);
+    CloseHandle(null);
+    Require(created != FALSE, "could not start the child process");
+    WaitForSingleObject(process.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(process.hProcess, &code);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return static_cast<int>(code);
+}
+
+bool EndedThroughAbort(int status) {
+    return status == 3 || static_cast<DWORD>(status) == 0xC0000409u;
+}
+
+bool ExitedWith(int status, int code) {
+    return status == code;
+}
+
+void RunOnThread(void* (*body)(void*)) {
+    std::thread(body, nullptr).join();
+}
+#else
+void RunOnThread(void* (*body)(void*)) {
+    pthread_t thread;
+    pthread_create(&thread, nullptr, body, nullptr);
+    pthread_join(thread, nullptr);
+}
+
 int RunChild(const fs::path& executable, const fs::path& directory, const std::string& mode, const std::string& arguments = "", const std::string& environment = "APS5_REPORT=1") {
     const auto command = "cd '" + directory.string() + "' && " + environment + " exec '" + executable.string() + "' --child " + mode + " " + arguments + " 2>/dev/null";
     return std::system(command.c_str());
 }
 
+bool EndedThroughAbort(int status) {
+    return (WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT) || (WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGABRT);
+}
+
+bool ExitedWith(int status, int code) {
+    return WIFEXITED(status) && WEXITSTATUS(status) == code;
+}
+#endif
+
 fs::path Self;
 
 fs::path CopySelf(const Directory& directory) {
-    const auto copy = directory.path / "game";
+    const auto copy = directory.path / ("game" + Self.extension().string());
     fs::copy_file(Self, copy);
     return copy;
 }
@@ -1617,6 +1677,36 @@ fs::path CopySelf(const Directory& directory) {
 std::string Report(const Directory& directory) {
     return Read(directory.path / "anyps5-report.json");
 }
+
+void UncaughtMissingFunctionTest(const std::string& mode) {
+    Directory directory;
+    const int status = RunChild(CopySelf(directory), directory.path, mode);
+    Require(EndedThroughAbort(status), "the " + mode + " run did not end through abort");
+    const auto text = Report(directory);
+    for (const char* part : {"\"exit\": \"abort\"", "\"reason\": \"runtime-stop\"", "\"kind\": \"missing-function\"", "\"message\": \"Called sceNpUncaught, which is not implemented.\"", "\"name\": \"sceNpUncaught\"", "\"calls\": 1"}) {
+        Require(Contains(text, part), "the report of the " + mode + " run that ended in std::terminate lacks " + part + ": " + text);
+    }
+}
+
+void ChildUncaughtMissingFunctionTest() {
+    UncaughtMissingFunctionTest("uncaught-missing-function");
+}
+
+void ChildRestoredTerminateHandlerTest() {
+    UncaughtMissingFunctionTest("restored-terminate-handler");
+}
+
+void ChildTerminateHandlerExitTest() {
+    Directory directory;
+    const int status = RunChild(CopySelf(directory), directory.path, "terminate-handler-exits");
+    Require(ExitedWith(status, 3), "the run whose own terminate handler exits with 3 did not exit with 3");
+    const auto text = Report(directory);
+    for (const char* part : {"\"exit\": \"clean\"", "\"exitCode\": 3", "\"reason\": \"guest-exit\""}) {
+        Require(Contains(text, part), std::string("the report of the run whose terminate handler exits lacks ") + part + ": " + text);
+    }
+}
+
+#ifndef _WIN32
 
 void ChildExitTest() {
     Directory directory;
@@ -1642,34 +1732,6 @@ void ChildMissingFunctionTest() {
     const auto text = Report(directory);
     for (const char* part : {"\"kind\": \"none\"", "\"exit\": \"clean\"", "\"name\": \"sceNpCaught\"", "\"calls\": 1", "\"missing\": true"}) {
         Require(Contains(text, part), std::string("the report of the caught missing function lacks ") + part + ": " + text);
-    }
-}
-
-void UncaughtMissingFunctionTest(const std::string& mode) {
-    Directory directory;
-    const int status = RunChild(CopySelf(directory), directory.path, mode);
-    Require((WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT) || (WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGABRT), "the " + mode + " run did not end through abort");
-    const auto text = Report(directory);
-    for (const char* part : {"\"exit\": \"abort\"", "\"reason\": \"runtime-stop\"", "\"kind\": \"missing-function\"", "\"message\": \"Called sceNpUncaught, which is not implemented.\"", "\"name\": \"sceNpUncaught\"", "\"calls\": 1"}) {
-        Require(Contains(text, part), "the report of the " + mode + " run that ended in std::terminate lacks " + part + ": " + text);
-    }
-}
-
-void ChildUncaughtMissingFunctionTest() {
-    UncaughtMissingFunctionTest("uncaught-missing-function");
-}
-
-void ChildRestoredTerminateHandlerTest() {
-    UncaughtMissingFunctionTest("restored-terminate-handler");
-}
-
-void ChildTerminateHandlerExitTest() {
-    Directory directory;
-    const int status = RunChild(CopySelf(directory), directory.path, "terminate-handler-exits");
-    Require(WIFEXITED(status) && WEXITSTATUS(status) == 3, "the run whose own terminate handler exits with 3 did not exit with 3");
-    const auto text = Report(directory);
-    for (const char* part : {"\"exit\": \"clean\"", "\"exitCode\": 3", "\"reason\": \"guest-exit\""}) {
-        Require(Contains(text, part), std::string("the report of the run whose terminate handler exits lacks ") + part + ": " + text);
     }
 }
 
@@ -1786,12 +1848,30 @@ int main(int argc, char** argv) {
             Dump(argv[2]);
             return 0;
         }
-#ifndef _WIN32
         const std::string first = argc > 1 ? argv[1] : "";
         if (first == "--child" && argc > 2) {
+#ifdef _WIN32
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+#else
             const rlimit noCore{1, 1};
             setrlimit(RLIMIT_CORE, &noCore);
+#endif
             const std::string mode = argv[2];
+            if (mode == "uncaught-missing-function") {
+                RunOnThread([](void*) -> void* { NotImplemented_nid_no_patch("sceNpUncaught"); return nullptr; });
+                return 0;
+            }
+            if (mode == "restored-terminate-handler") {
+                _ZSt13set_terminatePFvvE_nid_postfix(_ZSt13set_terminatePFvvE_nid_postfix([] { LibcExit_nid_no_patch(3); }));
+                RunOnThread([](void*) -> void* { NotImplemented_nid_no_patch("sceNpUncaught"); return nullptr; });
+                return 0;
+            }
+            if (mode == "terminate-handler-exits") {
+                _ZSt13set_terminatePFvvE_nid_postfix([] { LibcExit_nid_no_patch(3); });
+                RunOnThread([](void*) -> void* { NotImplemented_nid_no_patch("sceNpHandled"); return nullptr; });
+                return 0;
+            }
+#ifndef _WIN32
             if (mode == "exit") LibcExit_nid_no_patch(7);
             if (mode == "library-path") {
                 LibcRunReportMissingFunction_nid_no_patch("fnX_nid_postfix", "/home/x/core/libs/prx/libA/sub/prx/libB/c.cpp", 5);
@@ -1837,36 +1917,18 @@ int main(int argc, char** argv) {
                 LibcRunReportFinishExit_nid_no_patch(0);
                 return 0;
             }
-            if (mode == "uncaught-missing-function") {
-                pthread_t thread;
-                pthread_create(&thread, nullptr, [](void*) -> void* { NotImplemented_nid_no_patch("sceNpUncaught"); return nullptr; }, nullptr);
-                pthread_join(thread, nullptr);
-                return 0;
-            }
-            if (mode == "restored-terminate-handler") {
-                _ZSt13set_terminatePFvvE_nid_postfix(_ZSt13set_terminatePFvvE_nid_postfix([] { LibcExit_nid_no_patch(3); }));
-                pthread_t thread;
-                pthread_create(&thread, nullptr, [](void*) -> void* { NotImplemented_nid_no_patch("sceNpUncaught"); return nullptr; }, nullptr);
-                pthread_join(thread, nullptr);
-                return 0;
-            }
-            if (mode == "terminate-handler-exits") {
-                _ZSt13set_terminatePFvvE_nid_postfix([] { LibcExit_nid_no_patch(3); });
-                pthread_t thread;
-                pthread_create(&thread, nullptr, [](void*) -> void* { NotImplemented_nid_no_patch("sceNpHandled"); return nullptr; }, nullptr);
-                pthread_join(thread, nullptr);
-                return 0;
-            }
             if (mode == "caught-missing-function") {
                 try { NotImplemented_nid_no_patch("sceNpCaught_nid_postfix"); } catch (const std::exception&) {}
                 LibcRunReportFinishExit_nid_no_patch(0);
                 return 0;
             }
             std::raise(SIGKILL);
+#else
+            TerminateProcess(GetCurrentProcess(), 137);
+#endif
             return 3;
         }
         Self = fs::absolute(argv[0]);
-#endif
         Run("toggle", ToggleTests);
         Run("privacy", PrivacyTests);
         Run("serialize", SerializeTests);
@@ -1931,6 +1993,9 @@ int main(int argc, char** argv) {
         Run("recipe-file", RecipeFileTest);
         Run("input-setup", InputSetupTest);
         Run("pad-input-file", PadInputFileTest);
+        Run("child-uncaught-missing-function", ChildUncaughtMissingFunctionTest);
+        Run("child-restored-terminate-handler", ChildRestoredTerminateHandlerTest);
+        Run("child-terminate-handler-exits", ChildTerminateHandlerExitTest);
 #ifndef _WIN32
         Run("child-exit", ChildExitTest);
         Run("child-flag", ChildFlagTest);
@@ -1940,9 +2005,6 @@ int main(int argc, char** argv) {
         Run("child-gpu", ChildGpuTest);
         Run("child-guest-root-not-fixed-at-load", GuestRootIsNotFixedAtLoadTest);
         Run("child-missing-function", ChildMissingFunctionTest);
-        Run("child-uncaught-missing-function", ChildUncaughtMissingFunctionTest);
-        Run("child-restored-terminate-handler", ChildRestoredTerminateHandlerTest);
-        Run("child-terminate-handler-exits", ChildTerminateHandlerExitTest);
 #endif
         std::printf("run report tests: %d passed, %d failed, %d not run\n", passed, failed, notRun);
         if (passed + failed + notRun == 0) {

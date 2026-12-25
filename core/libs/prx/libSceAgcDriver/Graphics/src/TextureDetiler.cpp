@@ -48,6 +48,10 @@ struct Push {
     std::uint32_t splitStride;
 };
 
+bool UsesEquation(TextureTileMode tileMode, bool thick) {
+    return thick || IsGcnTiled(tileMode) || EquationSwizzleMode(tileMode) != 0;
+}
+
 std::uint32_t BlockBytesFor(TextureTileMode tileMode) {
     switch (tileMode) {
         case TextureTileMode::kLinear: return 0u;
@@ -263,8 +267,8 @@ VkFormat TextureDetiler::ImageElementFormat(std::uint32_t elementBytes) {
     }
 }
 
-bool TextureDetiler::UsesWordGroups(bool wordGroupsFaulty, std::uint32_t elementBytes, bool equation, bool retile, bool image) {
-    if (wordGroupsFaulty || elementBytes >= 4u) return false;
+bool TextureDetiler::MovesWholeWords(std::uint32_t elementBytes, bool equation, bool retile, bool image) {
+    if (elementBytes >= 4u) return false;
     return image ? retile && !equation : !retile || !equation;
 }
 
@@ -303,7 +307,7 @@ VkPipeline TextureDetiler::pipeline(TextureTileMode tileMode, std::uint32_t elem
         values[2] = 2u;
         std::copy(equation->bits.begin(), equation->bits.end(), values.begin() + 4);
     }
-    const bool words = UsesWordGroups(context.detileWordGroupsFaulty, elementBytes, values[2] == 2u, retile, image);
+    const bool words = MovesWholeWords(elementBytes, values[2] == 2u, retile, image);
     auto& shader = image ? (words ? imageWordModule : imageModule) : (words ? wordModule : module);
     if (shader == VK_NULL_HANDLE) {
         if (!image) shader = CreateShaderModule(context, TEXTURE_DETILE_WORDS_SPV, sizeof(TEXTURE_DETILE_WORDS_SPV), "vkCreateShaderModule detile words");
@@ -334,13 +338,14 @@ VkPipeline TextureDetiler::pipeline(TextureTileMode tileMode, std::uint32_t elem
     return result;
 }
 
-std::uint32_t TextureDetiler::layerBankXor(TextureTileMode tileMode, std::uint32_t elementBytes, const TileMipLayout& layout, std::uint32_t layer) {
+std::uint32_t TextureDetiler::surfaceXor(TextureTileMode tileMode, std::uint32_t elementBytes, const TileMipLayout& layout, std::uint32_t layer, std::uint32_t pipeBankXor) {
+    if (!IsGcnTiled(tileMode)) return pipeBankXor;
     if (layout.gcnMicroTiled || !IsGcnMacroTiled(tileMode)) return 0u;
     const auto key = (static_cast<std::uint32_t>(tileMode) << 8u) | elementBytes;
     for (const auto& entry : gcnGeometries) {
-        if (entry.first == key) return GcnLayerBankXor(entry.second, layer);
+        if (entry.first == key) return GcnLayerBankXor(entry.second, layer, pipeBankXor);
     }
-    return GcnLayerBankXor(gcnGeometries.emplace_back(key, GcnTiling(tileMode, elementBytes)).second, layer);
+    return GcnLayerBankXor(gcnGeometries.emplace_back(key, GcnTiling(tileMode, elementBytes)).second, layer, pipeBankXor);
 }
 
 void TextureDetiler::checkWindow(const TileMipLayout& layout, const DetileWindow& window, std::uint32_t& columnEnd, std::uint32_t& rowEnd) const {
@@ -357,7 +362,9 @@ void TextureDetiler::Dispatch(VkCommandBuffer commands, TextureTileMode tileMode
     Require(source != VK_NULL_HANDLE && destination != VK_NULL_HANDLE, "texture detiling requires source and destination buffers");
     std::uint32_t columnEnd = 0, rowEnd = 0;
     checkWindow(layout, window, columnEnd, rowEnd);
-    const auto target = pipeline(MipTileMode(tileMode, layout), elementBytes, retile, thick && !(IsGcnThick(tileMode) && layout.gcnMicroTiled));
+    const auto mipMode = MipTileMode(tileMode, layout);
+    const bool mipThick = thick && !(IsGcnThick(tileMode) && layout.gcnMicroTiled);
+    const auto target = pipeline(mipMode, elementBytes, retile, mipThick);
     const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
     const auto sourceDescriptorOffset = sourceOffset - sourceOffset % alignment;
     const auto destinationDescriptorOffset = destinationOffset - destinationOffset % alignment;
@@ -395,10 +402,11 @@ void TextureDetiler::Dispatch(VkCommandBuffer commands, TextureTileMode tileMode
     context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
     context.BindComputePipeline(commands, target);
     context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
+    const bool words = MovesWholeWords(elementBytes, UsesEquation(mipMode, mipThick), retile, false);
     Push push{};
     push.srcBase = static_cast<std::uint32_t>(sourceBase);
     push.dstBase = static_cast<std::uint32_t>(destinationBase);
-    push.width = layout.width;
+    push.width = !words ? layout.width : std::min(layout.width, window.columnBegin + (columnEnd - window.columnBegin + 7u) / 8u * 8u);
     push.height = layout.height;
     push.pitchBytes = layout.pitchBytes;
     push.blocksPerRow = layout.blocksPerRow;
@@ -413,10 +421,11 @@ void TextureDetiler::Dispatch(VkCommandBuffer commands, TextureTileMode tileMode
     push.linearBase = window.linearBase;
     push.columnBegin = window.columnBegin;
     push.rowBegin = window.rowBegin;
-    push.pipeBankXor = window.pipeBankXor ^ layerBankXor(tileMode, elementBytes, layout, slice);
+    push.pipeBankXor = surfaceXor(tileMode, elementBytes, layout, slice, window.pipeBankXor);
     push.splitStride = layout.gcnSplitStride;
     context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &push);
-    const auto groupsX = (columnEnd - window.columnBegin + 7u) / 8u;
+    const auto groupColumns = words ? 8u * (4u / elementBytes) : 8u;
+    const auto groupsX = (columnEnd - window.columnBegin + groupColumns - 1u) / groupColumns;
     const auto groupsY = (rowEnd - window.rowBegin + 7u) / 8u;
     context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, groupsX, groupsY, 1);
 }
@@ -637,7 +646,8 @@ void TextureDetiler::DispatchImage(VkCommandBuffer commands, TextureTileMode til
     Require(ImageElementFormat(elementBytes) != VK_FORMAT_UNDEFINED, "unsupported element size for texture detiling through an image");
     std::uint32_t columnEnd = 0, rowEnd = 0;
     checkWindow(layout, window, columnEnd, rowEnd);
-    const auto target = pipeline(MipTileMode(tileMode, layout), elementBytes, retile, false, true);
+    const auto mipMode = MipTileMode(tileMode, layout);
+    const auto target = pipeline(mipMode, elementBytes, retile, false, true);
     const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
     const auto descriptorOffset = tiledOffset - tiledOffset % alignment;
     const auto base = tiledOffset - descriptorOffset;
@@ -669,10 +679,11 @@ void TextureDetiler::DispatchImage(VkCommandBuffer commands, TextureTileMode til
     context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
     context.BindComputePipeline(commands, target);
     context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, imagePipelineLayout, 0, 1, &set, 0, nullptr);
+    const bool words = MovesWholeWords(elementBytes, UsesEquation(mipMode, false), retile, true);
     Push push{};
     push.srcBase = static_cast<std::uint32_t>(retile ? 0 : base);
     push.dstBase = static_cast<std::uint32_t>(retile ? base : 0);
-    push.width = layout.width;
+    push.width = !words ? layout.width : std::min(layout.width, window.columnBegin + (columnEnd - window.columnBegin + 7u) / 8u * 8u);
     push.height = layout.height;
     push.pitchBytes = layout.pitchBytes;
     push.blocksPerRow = layout.blocksPerRow;
@@ -687,10 +698,11 @@ void TextureDetiler::DispatchImage(VkCommandBuffer commands, TextureTileMode til
     push.linearBase = 0;
     push.columnBegin = window.columnBegin;
     push.rowBegin = window.rowBegin;
-    push.pipeBankXor = window.pipeBankXor ^ layerBankXor(tileMode, elementBytes, layout, slice);
+    push.pipeBankXor = surfaceXor(tileMode, elementBytes, layout, slice, window.pipeBankXor);
     push.splitStride = layout.gcnSplitStride;
     context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, imagePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &push);
-    const auto groupsX = (columnEnd - window.columnBegin + 7u) / 8u;
+    const auto groupColumns = words ? 8u * (4u / elementBytes) : 8u;
+    const auto groupsX = (columnEnd - window.columnBegin + groupColumns - 1u) / groupColumns;
     const auto groupsY = (rowEnd - window.rowBegin + 7u) / 8u;
     context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, groupsX, groupsY, 1);
 }
