@@ -5651,7 +5651,7 @@ bool EpochProofCountsProfiled() {
 
 namespace {
 
-constexpr std::array<const char*, 12> ExitInputs{"epoch", "proof", "pending", "releases", "unwatch", "imports", "allocations", "remapped images", "retired imports", "surfaces", "stale planes", "per-use copies"};
+constexpr std::array<const char*, 13> ExitInputs{"epoch", "proof", "pending", "releases", "unwatch", "imports", "allocations", "remapped images", "retired imports", "surfaces", "stale planes", "per-use copies", "table variants"};
 
 constexpr std::size_t StampAges = static_cast<std::size_t>(ShaderResources::StampAge::Count);
 
@@ -5778,8 +5778,8 @@ void noteEpochProof(bool reused, bool verified, bool failed, bool stored = false
     if (reportDue(verification.checks.fetch_add(1, std::memory_order_relaxed) + 1u)) printExitVerification();
 }
 
-void noteExitMiss(const ShaderResources::ExitStamp& proved, const ShaderResources::ExitStamp& current, bool remapped, bool stalePlanes, bool copies, ShaderResources::StampAge age) {
-    const std::array<bool, ExitInputs.size()> moved{proved.epoch != current.epoch, proved.proof != current.proof, proved.pending != current.pending, proved.releases != current.releases, proved.unwatch != current.unwatch, proved.importSet != current.importSet, proved.allocations != current.allocations, remapped, proved.retired != current.retired, proved.surfaces != current.surfaces, stalePlanes, copies};
+void noteExitMiss(const ShaderResources::ExitStamp& proved, const ShaderResources::ExitStamp& current, bool remapped, bool stalePlanes, bool copies, bool variants, ShaderResources::StampAge age) {
+    const std::array<bool, ExitInputs.size()> moved{proved.epoch != current.epoch, proved.proof != current.proof, proved.pending != current.pending, proved.releases != current.releases, proved.unwatch != current.unwatch, proved.importSet != current.importSet, proved.allocations != current.allocations, remapped, proved.retired != current.retired, proved.surfaces != current.surfaces, stalePlanes, copies, variants};
     const bool alone = std::ranges::count(moved, true) == 1;
     if (exitMissesCounted()) {
         auto& misses = exitMisses();
@@ -6293,7 +6293,9 @@ bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofR
         const auto mappings = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
         const bool remapped = proved.epoch != 0 && imagesRemapped(mappings);
         const bool stalePlanes = proved.epoch != 0 && stalePlanesRead();
-        const bool matched = stamp.epoch != 0 && proved == stamp && !remapped && !stalePlanes && !noFastRevalidate && !(AuditEveryInterval() && TemplateAuditDue(lastFullWalk)) && variantWritesHold() && variantKeySpansHold();
+        const bool unmoved = stamp.epoch != 0 && proved == stamp && !remapped && !stalePlanes && !noFastRevalidate && !(AuditEveryInterval() && TemplateAuditDue(lastFullWalk));
+        const bool variants = unmoved && !(variantWritesHold() && variantKeySpansHold());
+        const bool matched = unmoved && !variants;
         const bool copies = matched && !refreshPerUseCopies();
         if (matched && !copies) {
             if (verifyingExits()) {
@@ -6314,7 +6316,7 @@ bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofR
             return true;
         }
         const bool counted = exitMissesCounted();
-        if (proved.epoch != 0 && !noFastRevalidate && (verifyingExits() || counted)) noteExitMiss(proved, stamp, remapped, stalePlanes, copies, provedAge);
+        if (proved.epoch != 0 && !noFastRevalidate && (verifyingExits() || counted)) noteExitMiss(proved, stamp, remapped, stalePlanes, copies, variants, provedAge);
         std::optional<GuestMemory::ProofBreakTrace> trace;
         if (counted) trace.emplace();
         std::uint64_t flushBreaks = 0;
