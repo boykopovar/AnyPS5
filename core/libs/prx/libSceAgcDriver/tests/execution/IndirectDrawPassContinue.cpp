@@ -30,7 +30,7 @@ constexpr std::uint32_t Samples = 4;
 constexpr std::uint32_t NoLocation = 0x280u;
 
 alignas(4096) std::array<std::byte, 65536> RecordedPixels{};
-alignas(65536) std::array<std::uint32_t, 4096> Records{};
+alignas(4096) std::array<std::uint32_t, 4096> Records{};
 
 alignas(256) constexpr std::array<std::uint32_t, 6> VertexCode{
     0xe0382000, 0x80000005, 0xbf8c3f70, 0xf80008cf, 0x03020100, 0xbf810000,
