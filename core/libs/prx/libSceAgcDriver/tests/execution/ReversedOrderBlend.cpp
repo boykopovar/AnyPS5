@@ -74,11 +74,17 @@ struct Format {
     std::uint32_t elementBytes;
     VkFormat vkFormat;
     bool normalized;
+    std::uint32_t components;
 };
 
 constexpr std::array<Format, 2> Formats{{
-    {"8_8_8_8 UNORM", 10u, 0u, 4u, VK_FORMAT_R8G8B8A8_UNORM, true},
-    {"16_16_16_16 FLOAT", 12u, 7u, 8u, VK_FORMAT_R16G16B16A16_SFLOAT, false},
+    {"8_8_8_8 UNORM", 10u, 0u, 4u, VK_FORMAT_R8G8B8A8_UNORM, true, 4u},
+    {"16_16_16_16 FLOAT", 12u, 7u, 8u, VK_FORMAT_R16G16B16A16_SFLOAT, false, 4u},
+}};
+
+constexpr std::array<Format, 2> OneChannelFormats{{
+    {"8 UNORM", 1u, 0u, 1u, VK_FORMAT_R8_UNORM, true, 1u},
+    {"16 FLOAT", 2u, 7u, 2u, VK_FORMAT_R16_SFLOAT, false, 1u},
 }};
 
 struct Swap {
@@ -93,6 +99,13 @@ constexpr Swap Standard{"SWAP_STD", 0u, 0xe4u, {0u, 1u, 2u, 3u}};
 constexpr std::array<Swap, 2> Swaps{{
     {"SWAP_STD_REV", 2u, 0x1bu, {3u, 2u, 1u, 0u}},
     {"SWAP_ALT_REV", 3u, 0x93u, {3u, 0u, 1u, 2u}},
+}};
+
+constexpr std::array<Swap, 4> OneChannelSwaps{{
+    {"SWAP_STD (red)", 0u, 0xe4u, {0u}},
+    {"SWAP_ALT (green)", 1u, 0xe5u, {1u}},
+    {"SWAP_STD_REV (blue)", 2u, 0xe6u, {2u}},
+    {"SWAP_ALT_REV (alpha)", 3u, 0xe7u, {3u}},
 }};
 
 alignas(256) std::array<std::array<std::uint32_t, 32>, 8> Programs{};
@@ -302,10 +315,12 @@ void Draw(Renderer& renderer, const AgcDriver::Graphics::State& decoded, std::ui
     renderer.device.Draw(state, draw, shaders);
 }
 
-Color Destination(const Format& format, std::uint32_t pick) {
-    if (!format.normalized) return FloatDestinations[pick];
-    Color color{};
-    for (std::uint32_t channel = 0; channel < 4; ++channel) color[channel] = static_cast<float>(UnormDestinations[pick][channel]) / 255.0f;
+Color Destination(const Format& format, const Swap& swap, std::uint32_t pick) {
+    Color color = FloatDestinations[pick];
+    if (format.normalized) {
+        for (std::uint32_t channel = 0; channel < 4; ++channel) color[channel] = static_cast<float>(UnormDestinations[pick][channel]) / 255.0f;
+    }
+    if (format.components == 1u && swap.memoryChannels[0] != 3u) color[3] = 1.0f;
     return color;
 }
 
@@ -315,7 +330,7 @@ std::vector<std::uint8_t> Fill(Block& block, const ColorTargetLayout& layout, co
         for (std::uint32_t x = 0; x < Width; ++x) {
             const auto pick = (x + y) % 4u;
             const auto index = layout.Offset(x, y);
-            for (std::uint32_t component = 0; component < 4; ++component) {
+            for (std::uint32_t component = 0; component < format.components; ++component) {
                 const auto channel = swap.memoryChannels[component];
                 if (format.normalized) {
                     bytes[index + component] = UnormDestinations[pick][channel];
@@ -387,8 +402,8 @@ void Check(AgcDriver::VulkanDevice& device, const Block& block, const ColorTarge
         for (std::uint32_t x = 0; x < Width; ++x) {
             const auto pick = (x + y) % 4u;
             const auto index = layout.Offset(x, y);
-            const auto expected = Blend(control, exported, Destination(format, pick), format.normalized);
-            for (std::uint32_t component = 0; component < 4; ++component) {
+            const auto expected = Blend(control, exported, Destination(format, swap, pick), format.normalized);
+            for (std::uint32_t component = 0; component < format.components; ++component) {
                 const auto channel = swap.memoryChannels[component];
                 const bool written = x < ScissorWidth && ((targetMask >> channel) & 1u) != 0;
                 bool match = false;
@@ -425,7 +440,7 @@ std::vector<double> Stored(AgcDriver::VulkanDevice& device, const Block& block, 
     for (std::uint32_t y = 0; y < Height; ++y) {
         for (std::uint32_t x = 0; x < Width; ++x) {
             const auto index = layout.Offset(x, y);
-            for (std::uint32_t component = 0; component < 4; ++component) {
+            for (std::uint32_t component = 0; component < format.components; ++component) {
                 const auto at = (static_cast<std::size_t>(y) * Width + x) * 4u + swap.memoryChannels[component];
                 bits[at] = format.normalized ? stored[index + component] : static_cast<std::uint16_t>(stored[index + 2u * component] | (stored[index + 2u * component + 1u] << 8u));
                 values[at] = format.normalized ? static_cast<double>(bits[at]) : static_cast<double>(FromHalf(bits[at]));
@@ -522,11 +537,32 @@ int main() {
                 }
             }
         }
+        const std::array<BlendCase, 2> destinationAlphaCases{{
+            {"SRC_ALPHA_SATURATE + ONE_MINUS_DST_ALPHA", 0x4000070au, 0xfu, false},
+            {"DST_ALPHA + ONE", 0x40000106u, 0xfu, false},
+        }};
+        for (const auto& format : OneChannelFormats) {
+            const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, format.elementBytes);
+            Block block(layout.Bytes());
+            for (const auto& swap : OneChannelSwaps) {
+                const auto run = [&](const BlendCase& test) {
+                    const auto what = std::string(format.name) + " " + swap.name + ", " + test.name;
+                    const auto before = Fill(block, layout, format, swap);
+                    const auto decoded = AgcDriver::Graphics::DecodeState(Queue(block, format, swap, test.control, test.targetMask, Float32Export));
+                    Require(decoded.colors.size() == 1 && decoded.colors[0].format == format.vkFormat && decoded.colors[0].componentMapping == swap.mapping && decoded.colors[0].bytes == block.bytes, what + ": the target did not decode as a one-channel 256x128 surface");
+                    Require(decoded.reversedBlend == 0u && !decoded.dualSourceBlend, what + ": the blend was not left to Vulkan alone");
+                    Draw(renderer, decoded, Float32Export, wide);
+                    Check(*device, block, layout, format, swap, test.targetMask, before, test.control, exported, what);
+                };
+                for (const auto& test : cases) run(test);
+                for (const auto& test : destinationAlphaCases) run(test);
+            }
+        }
         if (skipped) {
             std::puts("skipped, the device has no dual-source blending, so only the blends Vulkan applies alone ran");
             return VulkanTestSkipped;
         }
-        std::puts("reversed component order blend tests passed");
+        std::puts("reversed and one-channel component order blend tests passed");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
