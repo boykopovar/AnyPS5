@@ -1238,7 +1238,7 @@ PendingLookup pendingLookupSource(const Context& context, const GuestTextureReso
     if (layerRows) lookup.source.reset();
     auto& source = lookup.source;
     const auto sampledFormat = resource.dimension == TextureDimension::k3D ? SampledTextureFormat(context, resource.format) : VK_FORMAT_UNDEFINED;
-    const bool depthVolume = sampledFormat == VK_FORMAT_D24_UNORM_S8_UINT || sampledFormat == VK_FORMAT_D32_SFLOAT_S8_UINT || (resource.format == 141u && sampledFormat == VK_FORMAT_R32_SFLOAT);
+    const bool depthVolume = sampledFormat == VK_FORMAT_D24_UNORM_S8_UINT || sampledFormat == VK_FORMAT_D32_SFLOAT_S8_UINT || (resource.dimension == TextureDimension::k3D && IsUnpackedDepthStencilFormat(resource.format));
     lookup.blockCopy = source != nullptr && !depthCompare && !lookup.srgbExpand && !depthVolume && Texture::CanBlockCopyFrom(*source, resource);
     lookup.repackCopy = source != nullptr && !depthCompare && Texture::CanRepackCopyFrom(*source, resource);
     if (source != nullptr && !lookup.blockCopy && !lookup.repackCopy && (depthCompare ? !lookup.depthCopy || !Texture::CanDepthCopyFrom(*source, resource) : lookup.srgbExpand ? !Texture::CanSrgbExpandFrom(context, *source, resource) : !Texture::CanCopyFrom(*source, resource))) source.reset();
@@ -2002,7 +2002,7 @@ std::shared_ptr<StorageTexture> evictStorage(StorageTextureCache& cache, std::li
 // mode): the image holds the whole mip chain, and render targets in the same memory attach to it.
 std::array<std::uint32_t, 11> SurfaceKey(const Context& context, const GuestTextureResource& resource) {
     // Guest formats that store in the same Vulkan format share the image (views carry the difference).
-    const std::uint32_t gcnFlags = (resource.mipCount > 1u && resource.gcnPow2Pad ? 1u : 0u) | (resource.gcnLinearGeneral ? 2u : 0u);
+    const std::uint32_t gcnFlags = (resource.mipCount > 1u && resource.gcnPow2Pad ? 1u : 0u) | (resource.gcnLinearGeneral ? 2u : 0u) | (resource.mipCount > 1u ? resource.gcnAllocatedSlices << 2u : 0u);
     return {static_cast<std::uint32_t>(resource.baseAddress | resource.pipeBankXor), static_cast<std::uint32_t>(resource.baseAddress >> 32u), resource.width, resource.height, (resource.depthOrLastArray << 16u) | (resource.mipCount & 0xffffu), (static_cast<std::uint32_t>(resource.tileMode) << 12u) | (static_cast<std::uint32_t>(StorageDimension(resource)) << 20u), resource.baseArray, static_cast<std::uint32_t>(StorageFormatForGuest(context, resource.format)), resource.linearPitch, resource.gcnPitch, gcnFlags};
 }
 

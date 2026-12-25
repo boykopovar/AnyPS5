@@ -2,6 +2,7 @@
 #include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestFileName.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #ifdef _WIN32
 #include <windows.h>
@@ -123,6 +124,7 @@ bool ReadGuestLink(const std::filesystem::path& host, std::string& target, bool&
         isLink = false;
         target.clear();
     }
+    target = GuestFileName::FromHost(target);
     return true;
 }
 
