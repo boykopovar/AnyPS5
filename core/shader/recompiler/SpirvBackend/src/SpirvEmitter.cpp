@@ -97,6 +97,24 @@ std::uint32_t WaveLdsScope(const IrProgram& program, const ShaderWorkgroupInputI
     return threads <= program.WaveSize() ? spv::ScopeWorkgroup : 0u;
 }
 
+bool WaitsForWaveStores(const IrProgram& program) {
+    bool reads = false;
+    bool writes = false;
+    bool waits = false;
+    for (const auto* block : program.BlockOrder()) {
+        for (const auto* instruction : block->Instructions()) {
+            const auto opcode = instruction->Opcode();
+            const auto buffer = BufferAccessOf(opcode);
+            const auto address = AddressOpcodeInfoOf(opcode).access;
+            const auto image = ImageOpcodeInfoOf(opcode).access;
+            reads |= buffer == BufferAccess::Read || address == AddressAccess::Read || image == ImageAccess::Read;
+            writes |= buffer == BufferAccess::Write || buffer == BufferAccess::Atomic || address == AddressAccess::Write || address == AddressAccess::Atomic || image == ImageAccess::Write || image == ImageAccess::Atomic;
+            waits |= opcode == IrOpcode::Waitcnt && instruction->Flags<WaitcntFlags>().stores;
+        }
+    }
+    return reads && writes && waits;
+}
+
 }
 
 SpirvEmitterState::SpirvEmitterState(const IrProgram& program, const ShaderStageInputInfo& inputInfo) : module(program.Resources().stage == IrShaderStage::Mesh ? 0x00010400u : 0x00010300u), program(program), inputInfo(inputInfo), requirements(AnalyzeProgramRequirements(program)) {
@@ -300,6 +318,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.meshExportedLocations = target.meshExportedLocations;
     state.meshPerVertexLocations = target.meshPerVertexLocations;
     state.float16DenormPreserve = target.float16DenormPreserve;
+    state.coupledF16F64Denorms = target.coupledF16F64Denorms;
     state.robustBufferAccess2 = target.robustBufferAccess2;
     state.exactRobustLoads = target.robustBufferAccess2 && target.exactRobustLoads;
     state.float32FlushToZero = target.float32FlushToZero;
@@ -397,9 +416,10 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         state.tableIndexNonUniform = threads > program.WaveSize() || !oneSubgroup;
     }
     state.waveLdsScope = WaveLdsScope(program, workgroup, state.laneCount, state.spannedWave);
+    state.waveStoreBarriers = state.spannedWave && (state.splitWaves > 1u || spannedThreads == 64u) && WaitsForWaveStores(program);
     if (const char* guard = std::getenv("APS5_LOOP_GUARD")) state.loopGuardLimit = static_cast<std::uint32_t>(std::strtoul(guard, nullptr, 0));
     // Stopped invocations would leave the wave LDS barriers incomplete.
-    state.bdaStopsInvocations = state.waveLdsScope == 0 && !state.narrowReadFirstLaneExchange && !state.narrowWaveExchange && !(state.requirements.orderedLdsLanes && OrderedLdsLanesActive(state)) && BdaInvocationsMayStop(program) && program.Resources().stage != IrShaderStage::Mesh;
+    state.bdaStopsInvocations = state.waveLdsScope == 0 && !state.waveStoreBarriers && !state.narrowReadFirstLaneExchange && !state.narrowWaveExchange && !(state.requirements.orderedLdsLanes && OrderedLdsLanesActive(state)) && BdaInvocationsMayStop(program) && program.Resources().stage != IrShaderStage::Mesh;
     state.meshWindowBuffer = target.meshWindowBuffer && program.Resources().stage == IrShaderStage::Mesh && program.Metadata().vectorWindowSize != 0u && state.laneCount * MeshWindowInvocations(state) * program.Metadata().vectorWindowSize <= MeshWindowSlotDwords;
     if (target.meshInlineFunctions && program.Resources().stage == IrShaderStage::Mesh) state.module.InlineFunctions();
     state.splitState = program.Metadata().splitState && program.Resources().stage == IrShaderStage::Compute;
