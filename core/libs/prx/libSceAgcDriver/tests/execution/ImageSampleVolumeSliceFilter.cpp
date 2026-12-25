@@ -385,6 +385,12 @@ int main() {
                     auto biased = mixed;
                     if (magnified) biased.extra2 = MipPoint | (0x4000u - 14u * 256u);
                     check([&] { DrawPixels(*device, BiasPixel, biased, magnified ? 20.0f : 8.0f, magnified, "pixel image_sample_b with a bias past its range, " + suffix + side); });
+                    auto raised = mixed;
+                    raised.extra2 = MipPoint | 19u * 256u;
+                    if (!magnified) check([&] { DrawPixels(*device, BiasPixel, raised, -20.0f, false, "pixel image_sample_b with a sampler bias past the host's limit, " + suffix); });
+                    auto unbiased = mixed;
+                    if (!magnified) unbiased.extra2 = MipPoint | 8u * 256u;
+                    check([&] { DrawPixels(*device, BiasPixel, unbiased, std::numeric_limits<float>::quiet_NaN(), magnified, "pixel image_sample_b with a NaN bias, " + suffix + side); });
                     check([&] { DrawPixels(*device, BiasPixel, mixed, magnified ? -8.0f : 8.0f, magnified, "pixel image_sample_b, " + suffix + side); });
                 }
             }

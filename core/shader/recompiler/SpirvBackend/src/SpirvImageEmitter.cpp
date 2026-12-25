@@ -3450,8 +3450,9 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
                 auto gradientX = Unary(state, spv::OpDPdx, gradientType, coord);
                 auto gradientY = Unary(state, spv::OpDPdy, gradientType, coord);
                 if ((mask & spv::ImageOperandsBiasMask) != 0u) {
+                    const auto shaderBias = Select(state, f32, Unary(state, spv::OpIsNan, boolean, sliceArguments.front()), ZeroF32(state), sliceArguments.front());
                     const auto bias = state.module.AllocateId();
-                    state.module.AddFunction(spv::OpExtInst, f32, bias, GlslStd450(state), GLSLstd450FClamp, sliceArguments.front(), ConstantF32(state, 0xc1800000u), ConstantF32(state, 0x417ff000u));
+                    state.module.AddFunction(spv::OpExtInst, f32, bias, GlslStd450(state), GLSLstd450FClamp, shaderBias, ConstantF32(state, 0xc1800000u), ConstantF32(state, 0x417ff000u));
                     const auto scale = state.module.AllocateId();
                     state.module.AddFunction(spv::OpExtInst, f32, scale, GlslStd450(state), GLSLstd450Exp2, bias);
                     gradientX = Binary(state, spv::OpVectorTimesScalar, gradientType, gradientX, scale);
