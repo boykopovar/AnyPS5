@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -278,6 +279,11 @@ int TwoPendingWriteBack(GuestSurface& surface) {
 }
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    _putenv_s("APS5_NO_IDLE_STORE", "1");
+#else
+    setenv("APS5_NO_IDLE_STORE", "1", 1);
+#endif
     try {
         {
             const auto device = OpenVulkanTestDevice();
