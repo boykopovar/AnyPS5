@@ -311,9 +311,9 @@ int Run(const Options& options) {
                                                 "pipelines.inputs");
     }
     std::error_code error;
-    const auto sourceFile = sourcePath.empty() ? directory / "pipelines.journal" : sourcePath;
+    const auto sourceFile = sourcePath.empty() ? AgcDriver::PipelineWarm::WarmFile(directory) : sourcePath;
     if (!std::filesystem::is_regular_file(sourceFile, error)) {
-        if (sourcePath.empty()) std::fprintf(stderr, "pipeline warm: %s has no pipeline journal; nothing to warm\n", directory.string().c_str());
+        if (sourcePath.empty()) std::fprintf(stderr, "pipeline warm: no pipeline journal at %s; nothing to warm (APS5_RUNTIME_DESCRIPTOR_FIELDS is part of the name)\n", sourceFile.string().c_str());
         else std::fprintf(stderr, "pipeline warm: %s has no pipeline input store; nothing to warm\n", sourcePath.string().c_str());
         return NothingToWarm;
     }
@@ -425,7 +425,7 @@ int main(int argc, char** argv) {
         const auto options = AgcDriver::PipelineWarm::Parse(arguments);
         if (options.help) {
             std::cout << "agc_pipeline_warm --cache-root DIRECTORY [--key HEX] [--workers N] [--dry-run] [--probe] [--stop-free-mib M] [--kill-free-mib M] [--reserve-mib M] [--memory-cap-mib M] [--cpu-percent P] [--no-job]\n"
-                         "Creates the compute pipelines recorded in DIRECTORY/<key>/pipelines.journal on a compile-only device and merges them into the pipeline cache the title loads.\n"
+                         "Creates the compute pipelines recorded in DIRECTORY/<key>/pipelines.journal, or pipelines-<hash>.journal with APS5_RUNTIME_DESCRIPTOR_FIELDS=1, on a compile-only device and merges them into the pipeline cache the title loads.\n"
                          "Use --retranslate OLDKEY or --inputs FILE to translate recorded compute requests into the current key.\n"
                          "Run it with the title's environment switches and never while the title runs. --dry-run lists the records; --probe also asks the driver whether each would compile.\n"
                          "--cpu-percent caps the CPU rate of the job object the tool runs in on Windows; --no-job runs it without one, and other hosts refuse --cpu-percent.\n"

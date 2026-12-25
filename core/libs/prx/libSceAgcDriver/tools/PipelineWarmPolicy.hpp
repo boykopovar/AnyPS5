@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_TOOLS_PIPELINEWARMPOLICY_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_TOOLS_PIPELINEWARMPOLICY_HPP
 
+#include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
@@ -37,6 +38,10 @@ struct Options {
     unsigned cpuPercent = 60;
     bool help = false;
 };
+
+inline std::filesystem::path WarmFile(const std::filesystem::path& directory) {
+    return Graphics::PipelineJournalFile(directory);
+}
 
 enum class MemoryAction { Continue, Stop, Kill };
 

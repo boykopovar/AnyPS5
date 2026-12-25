@@ -1,10 +1,13 @@
 #include "../tools/PipelineWarmPolicy.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include "PipelineSpecialization.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <random>
 #include <stdexcept>
@@ -145,9 +148,53 @@ void PriorityTests() {
 }
 #endif
 
+void SetEnvironment(const char* name, const std::string& value) {
+#ifdef _WIN32
+    _putenv_s(name, value.c_str());
+#else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+
+struct CacheFixture {
+    std::filesystem::path root = std::filesystem::temp_directory_path() / ("anyps5-warm-cache-" + std::to_string(std::random_device{}()));
+    CacheFixture() {
+        std::filesystem::create_directories(root);
+        SetEnvironment("ANYPS5_SHADER_CACHE_DIR", root.string());
+        SetEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
+        SetEnvironment("APS5_NO_PIPELINE_JOURNAL", "0");
+    }
+    ~CacheFixture() {
+        std::error_code error;
+        std::filesystem::remove_all(root, error);
+    }
+};
+
+void Touch(const std::filesystem::path& path) {
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream file(path, std::ios::binary);
+    file.put('x');
+    file.close();
+    Require(static_cast<bool>(file), "could not write " + path.string());
+}
+
+void JournalChoiceTests() {
+    const bool runtimeFields = ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true);
+    const auto directory = AgcDriver::Graphics::PipelineJournalDirectory();
+    const auto written = AgcDriver::Graphics::PipelineJournalPath();
+    Require(written.parent_path() == directory && (written.filename() == "pipelines.journal") == !runtimeFields,
+            "the driver's journal name does not follow APS5_RUNTIME_DESCRIPTOR_FIELDS: " + written.string());
+    Touch(directory / (runtimeFields ? "pipelines.journal" : "pipelines-0000000000000001.journal"));
+    Require(!std::filesystem::exists(AgcDriver::PipelineWarm::WarmFile(directory)), "a warm takes the journal of the other descriptor field setting");
+    Touch(written);
+    Require(std::filesystem::equivalent(AgcDriver::PipelineWarm::WarmFile(directory), written), "a warm does not find the journal the driver writes");
+}
+
 int main() {
     try {
+        const CacheFixture cache;
         ParseTests();
+        JournalChoiceTests();
         MemoryTests();
         UseLockTests();
         JournalOutcomeTests();
