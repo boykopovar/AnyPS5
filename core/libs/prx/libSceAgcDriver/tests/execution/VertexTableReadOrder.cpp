@@ -276,6 +276,7 @@ void FinisherDecodeReadsBehindAQueuedStore() {
     std::vector<AgcDriver::Graphics::DecodeRead> reads;
     ShaderRecompiler::ShaderVertexStageInfo info;
     bool onFinisher = false;
+    std::atomic<bool> decoded{false};
     const auto drains = DrawPipeline::Queue0().DecodeDrains();
     const auto gate = Hold(BufferTable.data(), 16, [] {
         BufferTable[0] = 0xd000u;
@@ -284,9 +285,10 @@ void FinisherDecodeReadsBehindAQueuedStore() {
     DrawFinisher::Get().Enqueue([&] {
         onFinisher = DrawFinisher::OnFinisherThread();
         info = Decode(reads);
+        decoded.store(true, std::memory_order_release);
     });
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (DrawFinisher::Busy() && DrawPipeline::Queue0().DecodeDrains() == drains && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    while (!decoded.load(std::memory_order_acquire) && DrawPipeline::Queue0().DecodeDrains() == drains && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     const bool drained = DrawPipeline::Queue0().DecodeDrains() == drains + 1;
     gate->release.store(true, std::memory_order_release);
     DrawFinisher::Get().Drain();
