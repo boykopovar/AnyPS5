@@ -779,10 +779,10 @@ void HtileHiZPatchThroughDispatch() {
     const auto draw = Draw(surfaces, DepthDrawn(surfaces, SecondGradient, NoStencilInfo));
     words.insert(words.end(), draw.begin(), draw.end());
     const auto before = HtileHiZPatchCounts();
-    const auto waits = Recorder::ThreadHookWaits();
+    const auto waits = Recorder::HookWaits();
     Submit(std::move(words), "HTILE Hi-Z patch dispatch: the patch and a depth draw in one DCB");
     const auto after = HtileHiZPatchCounts();
-    const bool waited = Recorder::ThreadHookWaits() != waits;
+    const bool waited = Recorder::HookWaits() != waits;
     std::printf("an HTILE Hi-Z patch sent through the PM4 dispatch path, then a depth draw: %llu matched, %llu after-states registered, %llu binds took one, waited=%d\n", static_cast<unsigned long long>(after.matched - before.matched), static_cast<unsigned long long>(after.registered - before.registered), static_cast<unsigned long long>(after.taken - before.taken), waited);
     Require(after.matched == before.matched + 1u && after.registered == before.registered + 1u && after.taken == before.taken + 1u && !waited, "an HTILE Hi-Z patch sent through the PM4 dispatch path did not register its after-state for the next depth bind, or that bind waited for the GPU");
 }

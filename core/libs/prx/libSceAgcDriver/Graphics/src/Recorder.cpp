@@ -277,6 +277,11 @@ int completionDepth() {
 }
 // This thread's hook syncs that waited for an unsignaled target (Recorder::ThreadHookWaits).
 thread_local std::uint64_t hookRealWaits = 0;
+std::atomic<std::uint64_t> hookRealWaitsAll{0};
+void countHookWait() {
+    ++hookRealWaits;
+    hookRealWaitsAll.fetch_add(1u, std::memory_order_relaxed);
+}
 
 }
 
@@ -2143,6 +2148,10 @@ Recorder::StoreStatistics Recorder::StoreCounts() {
 
 std::uint64_t Recorder::ThreadHookWaits() {
     return hookRealWaits;
+}
+
+std::uint64_t Recorder::HookWaits() {
+    return hookRealWaitsAll.load(std::memory_order_relaxed);
 }
 
 namespace {
@@ -5995,7 +6004,7 @@ void Recorder::SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUn
         // The announced site (or this call's caller) names the sync, not this function.
         if (announcedSite == nullptr) announcedSite = __builtin_return_address(0);
         // The open batch's work has not run; without one the newest in flight is the target.
-        if (open != nullptr || (!inFlight.empty() && unsignaled(inFlight.back()->serial))) ++hookRealWaits;
+        if (open != nullptr || (!inFlight.empty() && unsignaled(inFlight.back()->serial))) countHookWait();
         Sync();
         return;
     }
@@ -6009,7 +6018,7 @@ void Recorder::SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUn
         }
     }
     if (targetSerial == 0) return;
-    if (unsignaled(targetSerial)) ++hookRealWaits;
+    if (unsignaled(targetSerial)) countHookWait();
     targetedSyncs.fetch_add(1, std::memory_order_relaxed);
     const RestoreSyncSite restoreSite{BeginSyncSite(source, site != nullptr ? site : __builtin_return_address(0))};
     // Batches are in flight in serial order. A completion's own guest access can sync re-entrantly
@@ -6117,7 +6126,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
     announcedSource = 4;
     announcedSite = nullptr;
     if (targetSerial == 0) return true;
-    if (unsignaled(targetSerial)) ++hookRealWaits;
+    if (unsignaled(targetSerial)) countHookWait();
     // Everything the wait needs is copied out: the recorder may be torn down while the mutex is
     // released (its destructor completes every batch and waits for the semaphore to be left, see
     // WaitTimeline), after which `this` must not be touched. The id re-check below relies on the
