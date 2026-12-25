@@ -318,6 +318,13 @@ public:
         const std::size_t headerBytes = (data[1] & 1) != 0 ? 7 : 9;
         if (frameBytes <= headerBytes) return {DecodeStatus::InvalidData};
         if (frameBytes > size) return {DecodeStatus::PartialInput};
+        if (headerBytes == 9 && (data[6] & 3) != 0) {
+            const std::vector<std::uint8_t> unprotected = withoutBlockChecks(data, frameBytes);
+            if (unprotected.empty()) return {DecodeStatus::InvalidData};
+            DecodeResult result = Decode(unprotected.data(), unprotected.size(), pcm, pcmSize);
+            result.consumed = frameBytes;
+            return result;
+        }
         const AacLayout layout{(data[2] >> 6) + 1u, data[2] >> 2 & 15u, (data[2] & 1u) << 2 | data[3] >> 6};
         if (layout.channelConfiguration == 0) {
             if (!layouts.empty()) {
@@ -345,6 +352,26 @@ public:
 private:
     static bool adtsSync(const std::uint8_t* data) { return data[0] == 0xFF && (data[1] & 0xF6) == 0xF0; }
     static std::size_t adtsFrameBytes(const std::uint8_t* data) { return static_cast<std::size_t>((data[3] & 3) << 11 | data[4] << 3 | data[5] >> 5); }
+
+    static std::vector<std::uint8_t> withoutBlockChecks(const std::uint8_t* data, std::size_t frameBytes) {
+        const std::size_t extraBlocks = data[6] & 3;
+        const std::size_t firstBlock = 9 + extraBlocks * 2;
+        if (frameBytes <= firstBlock) return {};
+        std::vector<std::uint8_t> frame(data, data + 7);
+        std::size_t begin = firstBlock;
+        for (std::size_t block = 0; block <= extraBlocks; ++block) {
+            const std::uint8_t* position = data + 7 + block * 2;
+            const std::size_t end = block == extraBlocks ? frameBytes : firstBlock + (position[0] << 8 | position[1]);
+            if (end > frameBytes || end < begin + 3) return {};
+            frame.insert(frame.end(), data + begin, data + end - 2);
+            begin = end;
+        }
+        frame[1] |= 1;
+        frame[3] = static_cast<std::uint8_t>((frame[3] & 0xFC) | frame.size() >> 11);
+        frame[4] = static_cast<std::uint8_t>(frame.size() >> 3);
+        frame[5] = static_cast<std::uint8_t>((frame[5] & 0x1F) | frame.size() << 5);
+        return frame;
+    }
 
     DecodeResult decodeAccessUnit(const std::uint8_t* data, std::size_t size, std::vector<std::uint8_t>& pcm, std::size_t pcmSize) {
         for (std::size_t index = 0; index < layouts.size(); ++index) {

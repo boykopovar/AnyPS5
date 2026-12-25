@@ -24,8 +24,19 @@ public:
         for (std::size_t begin = 0; begin < runPath.size();) {
             const auto end = std::min(runPath.find(':', begin), runPath.size());
             auto component = runPath.substr(begin, end - begin);
-            while (component.ends_with('/')) component.remove_suffix(1);
-            if (component == "$ORIGIN/libs") return true;
+            if (component.starts_with("$ORIGIN/")) {
+                component.remove_prefix(8);
+                bool libs = false;
+                bool matches = true;
+                while (!component.empty()) {
+                    const auto slash = std::min(component.find('/'), component.size());
+                    const auto part = component.substr(0, slash);
+                    if (part == "libs" && !libs) libs = true;
+                    else if (!part.empty() && part != ".") matches = false;
+                    component.remove_prefix(std::min(slash + 1, component.size()));
+                }
+                if (matches && libs) return true;
+            }
             begin = end + 1;
         }
         return false;
