@@ -452,6 +452,48 @@ void CheckStoredAllSince() {
     }
 }
 
+void CheckScatteredChangedStores() {
+    void* memory = AllocateWatched(3 * Block);
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    const auto second = base + Block;
+    const std::vector<std::byte> original(3 * Block, std::byte{0x11});
+    std::memcpy(memory, original.data(), original.size());
+    CollectWritesUncached(base, 3 * Block);
+    auto current = original;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> expected;
+    const auto change = [&](std::size_t begin, std::size_t end) {
+        std::fill(current.begin() + static_cast<std::ptrdiff_t>(begin), current.begin() + static_cast<std::ptrdiff_t>(end), std::byte{0x22});
+        expected.emplace_back(base + begin, base + end);
+    };
+    for (std::size_t offset = 1; offset + 8 < Block; offset += 3) change(offset, offset + 1);
+    change(Block - 2, Block + 2);
+    change(Block + 40, Block + 48);
+    change(Block + 100, Block + 101);
+    change(2 * Block - 8, 2 * Block - 4);
+    const auto check = [&](const std::string& path, std::uint64_t before) {
+        Require(std::memcmp(memory, current.data(), current.size()) == 0, path + " did not store exactly the changed bytes");
+        Require(!StoredAllSince_nid_no_patch(base, Block, before) && !StoredAllSince_nid_no_patch(base + 100, 3, before), path + " proves coverage of bytes between scattered runs");
+        Require(DriverStoredOver(base, Block, before) && !UnchangedSince(base, Block, before), path + " lost the scattered stores of a block");
+        Require(StoredAllSince_nid_no_patch(second, 2, before) && StoredAllSince_nid_no_patch(second + 40, 8, before) && StoredAllSince_nid_no_patch(second + 100, 1, before) && StoredAllSince_nid_no_patch(second + Block - 8, 4, before), path + " lost the exact coverage of a block with four runs");
+        Require(!StoredAllSince_nid_no_patch(second, 3, before) && !StoredAllSince_nid_no_patch(second + 100, 2, before) && !StoredAllSince_nid_no_patch(second + Block - 9, 5, before), path + " proves coverage of an unchanged byte beside a run");
+        Require(!DriverStoredOver(second + 200, 64, before) && !DriverStoredOver(second + Block, Block, before) && UnchangedSince(second + Block, Block, before), path + " marks bytes it did not store");
+    };
+    auto before = TrackerGeneration();
+    WriteChanged(base, current, original);
+    check("a changed store", before);
+
+    StoreOwnBytes(base, std::span<const std::byte>(original));
+    before = TrackerGeneration();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> stored;
+    WriteChanged(base, current, original, stored);
+    check("a changed store that reports its runs", before);
+    Require(stored == expected, "the reported runs are not the changed bytes");
+
+    before = TrackerGeneration();
+    StoreOwnBytes(base, std::span<const std::byte>(current).first(Block));
+    Require(StoredAllSince_nid_no_patch(base, Block, before), "a whole store after scattered runs does not cover its block");
+}
+
 void CheckSharedBlockProofs() {
     constexpr std::size_t page = 4096;
     void* memory = AllocateWatched(2 * Block);
@@ -3673,6 +3715,7 @@ int main(int argc, char** argv) {
 #endif
         CheckRepeatedNeighbourStores();
         CheckStoredAllSince();
+        CheckScatteredChangedStores();
         CheckSharedBlockProofs();
         CheckRepeatedPossibleStores();
         CheckOwnStore();

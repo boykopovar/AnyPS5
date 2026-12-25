@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileSettings.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -1883,16 +1884,17 @@ struct ImportWatching {
     bool dmaBuf = false;
 };
 
-ImportWatching importWatching(const Context& context, HostImports& state, bool alias, bool writable, std::uint64_t bytes) {
+ImportWatching importWatching(const Context& context, HostImports& state, bool alias, bool writable, std::uint64_t bytes, bool needsWatch = false) {
     decideImportWatch(context, state);
 #ifdef _WIN32
-    const bool settled = !alias && settlesPrivateImports(context, state) && writable && bytes >= PrivateSettleFloorBytes();
+    const bool settled = !alias && settlesPrivateImports(context, state) && writable && (needsWatch || bytes >= PrivateSettleFloorBytes());
     const bool watched = alias || !state.unwatchImports || settled;
     return {settled, watched, watched};
 #else
     static_cast<void>(alias);
     static_cast<void>(writable);
     static_cast<void>(bytes);
+    static_cast<void>(needsWatch);
     return {false, !state.unwatchImports, !state.unwatchDmaBufImports};
 #endif
 }
@@ -1956,10 +1958,10 @@ bool importStaysWatched(const Context& context, HostImports& state, const Import
     if (!GuestMemory::Watched(run.base, static_cast<std::size_t>(run.bytes))) return false;
 #ifdef _WIN32
     MEMORY_BASIC_INFORMATION first{};
-    if (!importWatching(context, state, false, true, run.bytes).hostPointer && (VirtualQuery(reinterpret_cast<const void*>(run.base), &first, sizeof(first)) == 0 || first.Type != MEM_MAPPED)) return false;
+    if (!importWatching(context, state, false, true, run.bytes, true).hostPointer && (VirtualQuery(reinterpret_cast<const void*>(run.base), &first, sizeof(first)) == 0 || first.Type != MEM_MAPPED)) return false;
     const auto pages = importPages(run.base, run.bytes, true);
     if (!pages.committed || (!pages.writable && !pages.shared)) return false;
-    return importWatching(context, state, !pages.writable, pages.writable, run.bytes).hostPointer;
+    return importWatching(context, state, !pages.writable, pages.writable, run.bytes, true).hostPointer;
 #else
     const auto watching = importWatching(context, state, false, true, run.bytes);
     return sharedBacked(context, run.base, run.bytes) ? watching.dmaBuf && (watching.hostPointer || state.dmaBufSelected) : watching.hostPointer;
@@ -2180,6 +2182,10 @@ bool sameRange(const HostImport& entry, const GuestAllocations::Lease& lease) {
         const auto current = leasedRangeOwner(lease, range->address);
         return current != nullptr && !range.owner_before(current) && !current.owner_before(range);
     });
+}
+
+bool stillRegistered(const HostImport& entry) {
+    return std::all_of(entry.ranges.begin(), entry.ranges.end(), [](const auto& range) { return GuestAllocations::GuestAllocationsPinReadable_nid_no_patch(range->address, range->bytes) == range; });
 }
 
 std::uint64_t effectiveUse(const HostImports& state, const HostImport& entry) {
@@ -3087,7 +3093,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     VkResult result = VK_SUCCESS;
     const char* step = nullptr;
 #ifdef _WIN32
-    const auto watching = importWatching(context, state, entry.alias != nullptr, writable, bytes);
+    const auto watching = importWatching(context, state, entry.alias != nullptr, writable, bytes, requester == ImportRequester::ColorTarget);
     const bool settled = watching.settled;
 #else
     const auto watching = importWatching(context, state, false, true, bytes);
@@ -3393,13 +3399,16 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
     std::erase_if(state.sparseRunJoins, [&](const auto& entry) { return affected(entry.first, 1) && !starts(entry.first); });
     std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
     std::vector<std::uint64_t> kept;
+    static const bool trace = std::getenv("APS5_TRACE_HOST_IMPORT") != nullptr;
     const auto check = [&](std::map<std::uint64_t, HostImport>::iterator it) {
-        if (sameRange(it->second, lease)) {
+        const bool leased = sameRange(it->second, lease);
+        if (leased || stillRegistered(it->second)) {
             if (it->second.unwatched) GuestMemory::Unwatch(it->first, it->second.bytes);
-            kept.push_back(it->first);
+            if (leased) kept.push_back(it->first);
+            else state.pendingImports.insert(it->first);
+            if (trace && !leased) std::fprintf(stderr, "[gpu] host import of 0x%llx+0x%llx kept: the range is missing only from an older lease\n", static_cast<unsigned long long>(it->first), static_cast<unsigned long long>(it->second.bytes));
             return std::next(it);
         }
-        static const bool trace = std::getenv("APS5_TRACE_HOST_IMPORT") != nullptr;
         if (trace && leasedRangeOwner(lease, it->first, it->first + it->second.bytes) != nullptr) std::fprintf(stderr, "[gpu] host import of 0x%llx+0x%llx retired: the range was mapped again\n", static_cast<unsigned long long>(it->first), static_cast<unsigned long long>(it->second.bytes));
         const auto next = std::next(it);
         noteRetiredUnwatched(unwatched, it->second, lease);
@@ -5343,11 +5352,11 @@ HeapMirrorHold HeapMirrorsWithin(std::uint64_t begin, std::uint64_t end) {
     return hold;
 }
 
-std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own) {
+std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own, bool addressStores) {
     std::vector<std::uint64_t> key;
     key.reserve(writes.size() * 2u + 1u + own.size() * 4u);
     for (const auto& [begin, end] : writes) key.insert(key.end(), {begin, end});
-    key.push_back(std::numeric_limits<std::uint64_t>::max());
+    key.push_back(std::numeric_limits<std::uint64_t>::max() - (addressStores ? 1u : 0u));
     for (const auto& range : own) key.insert(key.end(), {range.begin, range.end, range.deviceAddress, (static_cast<std::uint64_t>(range.written) << 32u) | range.permissions});
     return key;
 }
@@ -7036,7 +7045,7 @@ const GuestBufferMemory::Region* GuestBufferMemory::owner(std::uint64_t address,
 namespace {
 
 bool bdaStagingEnabled() {
-    static const bool disabled = std::getenv("APS5_NO_BDA_STAGING") != nullptr;
+    static const bool disabled = ProfileOr("APS5_NO_BDA_STAGING", std::getenv("APS5_NO_BDA_STAGING")) != nullptr;
     return !disabled;
 }
 
@@ -7714,7 +7723,7 @@ bool writtenShadowEnabled() {
 }
 
 bool atomicStagingEnabled() {
-    static const bool disabled = std::getenv("APS5_NO_ATOMIC_STAGING") != nullptr;
+    static const bool disabled = ProfileOr("APS5_NO_ATOMIC_STAGING", std::getenv("APS5_NO_ATOMIC_STAGING")) != nullptr;
     return !disabled;
 }
 
@@ -9560,10 +9569,11 @@ void recordPassShadowCopyBack(const Context& context, PassShadow& shadow, Record
     shadow.owedToken.reset();
     if (owed.empty()) return;
     VkAccessFlags covered = 0;
-    const auto commands = recorder.Commands(PassBreak::WriteBack, &covered);
+    VkPipelineStageFlags coveredStages = 0;
+    const auto commands = recorder.Commands(PassBreak::WriteBack, &covered, &coveredStages);
     const auto timing = recorder.BeginGpuTiming(StagingCopyBackKey);
     constexpr BarrierMask leading{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT};
-    if (!Recorder::ElideCovered(Recorder::CommandClass::StagingOut, leading, covered)) {
+    if (!Recorder::ElideCovered(Recorder::CommandClass::StagingOut, leading, covered, coveredStages)) {
         RecordMemoryBarrier(context, commands, leading.srcStage, leading.dstStage, leading.srcAccess, leading.dstAccess);
         Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
     }
@@ -9835,12 +9845,13 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
     }
     if (!capture && joinPassShadows(*recorder, copies)) return;
     VkAccessFlags covered = 0;
+    VkPipelineStageFlags coveredStages = 0;
     bool inRun = false;
     std::vector<Recorder::RunAccess> runAccesses;
     const bool canShareStaging = passStaging && !addressable && RuntimeSwitches::Set(RuntimeSwitch::PassStaging);
     const auto runKey = !canShareStaging && Recorder::DispatchOverlapEnabled() && recorder->RunOpen() ? Recorder::PeekUnorderedDispatch() : 0u;
     if (runKey != 0) RunAccesses(runAccesses);
-    const auto commands = runKey != 0 ? recorder->RunCommands(runKey, this, runAccesses, inRun, &covered, PassBreak::Upload) : recorder->Commands(PassBreak::Upload, &covered);
+    const auto commands = runKey != 0 ? recorder->RunCommands(runKey, this, runAccesses, inRun, &covered, PassBreak::Upload, &coveredStages) : recorder->Commands(PassBreak::Upload, &covered, &coveredStages);
     const auto timing = recorder->BeginGpuTiming(StagingCopyInKey);
     if (Recorder::BarrierValidate()) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
@@ -9848,7 +9859,7 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
         recorder->NoteAccess(Recorder::CommandClass::StagingIn, Recorder::Access{reads, {}, {}, VK_PIPELINE_STAGE_TRANSFER_BIT});
     }
     constexpr auto& leading = StagedBufferCopyBarrier;
-    if (!inRun && (canShareStaging || !Recorder::ElideCovered(Recorder::CommandClass::StagingIn, leading, covered))) {
+    if (!inRun && (canShareStaging || !Recorder::ElideCovered(Recorder::CommandClass::StagingIn, leading, covered, coveredStages))) {
         RecordMemoryBarrier(context, commands, leading.srcStage, leading.dstStage, leading.srcAccess, leading.dstAccess);
         Recorder::CountBarriers(Recorder::CommandClass::StagingIn);
     }
@@ -10101,11 +10112,11 @@ void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
             if (from >= to) continue;
             if (!recording) {
                 VkAccessFlags covered = 0;
-                commands = recorder.Commands(PassBreak::WriteBack, &covered);
+                VkPipelineStageFlags coveredStages = 0;
+                commands = recorder.Commands(PassBreak::WriteBack, &covered, &coveredStages);
                 timing = recorder.BeginGpuTiming(StagingCopyBackKey);
-                // The shader's stores into the buffer (whichever stage made them) precede the copy.
                 constexpr BarrierMask leading{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT};
-                if (!Recorder::ElideCovered(Recorder::CommandClass::StagingOut, leading, covered)) {
+                if (!Recorder::ElideCovered(Recorder::CommandClass::StagingOut, leading, covered, coveredStages)) {
                     RecordMemoryBarrier(context, commands, leading.srcStage, leading.dstStage, leading.srcAccess, leading.dstAccess);
                     Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
                 }
@@ -10383,7 +10394,7 @@ std::optional<GuestBufferMemory::CachedTable> GuestBufferMemory::CachedAddressTa
     std::vector<ShaderRecompiler::BdaAbi::Range> own;
     own.reserve(regions.size());
     for (const auto& region : regions) own.push_back(addressRange(region));
-    auto key = AddressTableKey(writes, own);
+    auto key = AddressTableKey(writes, own, addressStores);
     for (auto at = writes.begin() + static_cast<std::ptrdiff_t>(addressStores ? declaredWrites : writes.size()); at != writes.end(); ++at) {
         const auto* region = owner(at->first, at->second);
         if (region != nullptr && region->mirror != nullptr && region->mirror->resident != nullptr) key.insert(key.end(), {at->first, region->mirror->resident->BoundBytes()});
@@ -10801,7 +10812,8 @@ void GuestBufferMemory::recordHeapReferences() {
     auto* recorder = Recorder::Active();
     Require(recorder != nullptr && !Recorder::InCompletion(), "heap mirror reference copies need an active recorder");
     VkAccessFlags covered = 0;
-    const auto commands = recorder->Commands(PassBreak::WriteBack, &covered);
+    VkPipelineStageFlags coveredStages = 0;
+    const auto commands = recorder->Commands(PassBreak::WriteBack, &covered, &coveredStages);
     const auto timing = recorder->BeginGpuTiming(StagingCopyBackKey);
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
@@ -10823,7 +10835,7 @@ void GuestBufferMemory::recordHeapReferences() {
     pendingReferenceCopies.clear();
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
     Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
-    recorder->MarkCovered(covered);
+    recorder->MarkCovered(covered, coveredStages);
     recorder->EndGpuTiming(timing, copiedBytes);
     if (addressStores) AddressStoreTallies().copiedReferenceBytes.fetch_add(copiedBytes, std::memory_order_relaxed);
 }

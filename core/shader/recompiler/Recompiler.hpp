@@ -311,6 +311,7 @@ inline constexpr std::uint32_t InterpolationQuiet = 1u;
 inline constexpr std::uint32_t InterpolationFlush32 = 2u;
 inline constexpr std::uint32_t InterpolationFlush16 = 4u;
 inline constexpr std::uint32_t InterpolationRound16Shift = 3u;
+inline constexpr std::uint32_t InterpolationRound32Shift = 5u;
 
 struct GuestContext {
     std::uint32_t waveSize;
@@ -354,6 +355,36 @@ struct TessellationTargetLimits {
     std::uint32_t maxControlTotalOutputComponents;
     std::uint32_t maxEvaluationInputComponents;
     std::uint32_t maxEvaluationOutputComponents;
+};
+
+struct DescriptorTargetLimits {
+    std::uint32_t stageResources = 0;
+    std::uint32_t stageStorageBuffers = 0;
+    std::uint32_t stageSampledImages = 0;
+    std::uint32_t stageStorageImages = 0;
+    std::uint32_t stageSamplers = 0;
+    std::uint32_t setStorageBuffers = 0;
+    std::uint32_t setSampledImages = 0;
+    std::uint32_t setStorageImages = 0;
+    std::uint32_t setSamplers = 0;
+    std::uint32_t imageTable = 0;
+    std::uint32_t storageTable = 0;
+    std::uint32_t samplerTable = 0;
+    std::uint32_t heapSamplers = 0;
+    std::uint32_t heapSampledImages = 0;
+    std::uint32_t heapStorageImages = 0;
+    std::uint32_t afterBindStageResources = 0;
+    std::uint32_t afterBindStageStorageBuffers = 0;
+    std::uint32_t afterBindStageSampledImages = 0;
+    std::uint32_t afterBindStageStorageImages = 0;
+    std::uint32_t afterBindStageSamplers = 0;
+    std::uint32_t afterBindSetStorageBuffers = 0;
+    std::uint32_t afterBindSetSampledImages = 0;
+    std::uint32_t afterBindSetStorageImages = 0;
+    std::uint32_t afterBindSetSamplers = 0;
+    std::uint64_t missingPlaceholderHeaps = 0;
+
+    bool operator==(const DescriptorTargetLimits& other) const = default;
 };
 
 struct SpirvTarget {
@@ -417,8 +448,11 @@ struct SpirvTarget {
     bool bindlessImages = false;
     bool bindlessFragmentSubgroups = true;
     bool twoLaneSpanReadInline = false;
+    std::optional<DescriptorTargetLimits> descriptorLimits;
     bool runtimeBufferDescriptors = false;
     bool allowBdaLookupUnroll = false;
+    bool inlineNanRepairs = false;
+    bool sharedInt64Atomics = false;
 };
 
 struct BindingLayout {
@@ -1171,6 +1205,7 @@ struct NanSpeculationStageStats {
 void NoteNanSpeculationProgram(std::uint32_t stage, bool speculated, bool declined);
 void NoteNanSpeculationFallback(std::uint32_t stage);
 void InjectNanSpeculationFailures(std::uint32_t count, bool includingExact);
+void InjectSpecializedModuleFault();
 
 class NanSpeculationRetryScope {
 public:
