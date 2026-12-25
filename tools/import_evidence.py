@@ -305,7 +305,7 @@ if __name__ == "__main__":
     if len(sys.argv) == 2:
         preview(sys.argv[1])
     elif os.environ.get("GITHUB_EVENT_NAME") == "workflow_run":
-        trigger = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["workflow_run"]
+        trigger = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))["workflow_run"]
         build = api(f"actions/runs/{trigger['id']}")
         if build["run_attempt"] == trigger["run_attempt"]:
             report_imports(build, True)

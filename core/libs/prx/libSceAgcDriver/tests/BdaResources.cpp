@@ -66,6 +66,7 @@ void addressTableKeyTests() {
     Require(AddressTableKey(written, own) != plain && AddressTableKey(written, own) != AddressTableKey(otherWritten, own), "BDA table keys of builds that differ only in their written ranges are equal");
     Require(AddressTableKey({}, moved) != plain, "BDA table keys of builds whose own region moved are equal");
     Require(AddressTableKey(ownAsWrites, {}) != plain, "written ranges and own regions with the same words give one BDA table key");
+    Require(AddressTableKey(written, {}, true) != AddressTableKey(written, {}), "BDA table keys of builds that differ only in storing through addresses are equal");
 }
 
 void snapshotTableTests(const Context& context, const BdaTestAccess& access) {
