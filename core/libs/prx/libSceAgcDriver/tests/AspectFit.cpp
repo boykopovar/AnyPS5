@@ -19,6 +19,14 @@ static void expectSizeEq(AgcDriver::AspectFitSize actual, AgcDriver::AspectFitSi
     }
 }
 
+static void expectRectEq(AgcDriver::AspectFitRect actual, AgcDriver::AspectFitRect expected, const char* message) {
+    if (actual.x != expected.x || actual.y != expected.y || actual.width != expected.width || actual.height != expected.height) {
+        std::printf("FAIL: %s (expected %ux%u at %d,%d, got %ux%u at %d,%d)\n", message,
+                    expected.width, expected.height, expected.x, expected.y, actual.width, actual.height, actual.x, actual.y);
+        std::exit(1);
+    }
+}
+
 static void expectUintEq(std::uint32_t actual, std::uint32_t expected, const char* message) {
     if (actual != expected) {
         std::printf("FAIL: %s (expected %u, got %u)\n", message, expected, actual);
@@ -91,6 +99,22 @@ int main() {
     expectUintEq(AgcDriver::ComputeHeightForWidth_nid_postfix(100, 100, 1), 1, "ComputeHeightForWidth: 100x100 at width 1");
     expectUintEq(AgcDriver::ComputeHeightForWidth_nid_postfix(10000, 1, 1), 1, "ComputeHeightForWidth extreme: 10000x1 at width 1 -> min 1");
     expectUintEq(AgcDriver::ComputeHeightForWidth_nid_postfix(10000, 1, 10), 1, "ComputeHeightForWidth extreme: 10000x1 at width 10 -> min 1");
+
+    const auto native = AgcDriver::SelectPresentationAspect("native");
+    if (native != AgcDriver::PresentationAspect::Native) return 1;
+    expectRectEq(AgcDriver::ComputePresentationRect(native, 1920, 1080, 3840, 2160), {960, 540, 1920, 1080},
+                 "native centers a 1080p buffer in a 4K window");
+    expectRectEq(AgcDriver::ComputePresentationRect(native, 1920, 1080, 1920, 1080), {0, 0, 1920, 1080},
+                 "native fills a window the same size as the buffer");
+    expectRectEq(AgcDriver::ComputePresentationRect(native, 1920, 1080, 1921, 1083), {0, 1, 1920, 1080},
+                 "native puts the extra pixel on the right and bottom");
+    expectRectEq(AgcDriver::ComputePresentationRect(native, 1920, 1080, 2560, 900), {480, 0, 1600, 900},
+                 "native fits a wider but shorter window without stretching");
+    expectRectEq(AgcDriver::ComputePresentationRect(native, 1920, 1080, 1000, 1000), {0, 218, 1000, 563},
+                 "native downscales to fit a smaller window");
+    expectThrow([native] { AgcDriver::ComputePresentationRect(native, 0, 1080, 1920, 1080); }, "native accepted an empty source");
+    expectThrow([native] { AgcDriver::ComputePresentationRect(native, 1920, 1080, 0, 1080); }, "native accepted an empty destination");
+    expectThrow([] { AgcDriver::SelectPresentationAspect("Native"); }, "ANYPS5_ASPECT accepted Native");
 
     std::printf("All tests passed\n");
     return 0;

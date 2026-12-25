@@ -11,6 +11,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -83,6 +84,7 @@ public:
     static std::vector<Range> SpareWrites();
     static void NoteDrawKey(std::uint64_t key, std::uint64_t shape);
     void Drain(DrainReason reason, std::uint32_t opcode = 0x100, const char* site = nullptr);
+    void DrainWrites(std::span<const Range> ranges, DrainReason reason, std::uint32_t opcode = 0x100, const char* site = nullptr);
     void Stop();
     void ReleaseRetired();
     static std::uint64_t DrainRequestsByOpcode(std::uint32_t opcode);
@@ -115,6 +117,8 @@ public:
     static std::uint64_t HeldReadQueries();
     void ReleaseRunningReads();
     QueuedWrite StoredBytes(std::uint64_t address, std::size_t bytes, std::span<std::byte> out);
+    bool LeavesBytes(std::uint64_t address, std::span<const std::byte> bytes, std::vector<Range>* unwritten = nullptr);
+    static bool HoldsKnownStores() { return knownStores.load(std::memory_order_acquire) != 0; }
 
     static bool MetadataPassesPipelined();
     static void CountPipelinedMetadataPass();
@@ -179,6 +183,8 @@ private:
     static void keepSpareWrites(std::vector<Item>& reclaimed, std::vector<std::vector<Range>>& spares) noexcept;
     void run();
     void rethrowFailure();
+    void countDrainRequest(DrainReason reason, std::uint32_t opcode);
+    void countDrain(DrainReason reason, std::uint32_t opcode, std::chrono::steady_clock::time_point start);
     void reportIfDue(std::chrono::steady_clock::time_point now);
     void report(std::chrono::steady_clock::time_point now);
     void countWrites(const std::vector<Range>& writes, bool added);
@@ -208,6 +214,7 @@ private:
     std::uint64_t reportedDecodeDrainSkips = 0;
     std::uint32_t producersWaiting = 0;
     std::uint32_t drainersWaiting = 0;
+    std::uint64_t retirementAwaited = std::numeric_limits<std::uint64_t>::max();
     bool committerWaiting = false;
     bool stopped = false;
     bool closing = false;
@@ -226,6 +233,7 @@ private:
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(DrainReason::Count)> reasonRequests{};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(CommitKind::Count)> kindCommits{};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(CommitKind::Count)> kindNs{};
+    static std::atomic<std::uint64_t> knownStores;
     std::uint64_t depthSum = 0;
     std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
 };
