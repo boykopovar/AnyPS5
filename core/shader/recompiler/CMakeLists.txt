@@ -277,11 +277,10 @@ function(add_shader_recompiler target runtimeTarget)
     set(shaderCacheReviewedNames
             BdaAbi::AssignWrittenBlocks
             BdaAbi::DecodeWrittenBlock
-            BdaAbi::EncodeWrittenBlock
             BdaAbi::OtherFaults
             BdaAbi::RangesOrdered
-            BdaAbi::WrittenBlockWords
-            BdaAbi::WrittenGranules
+            BdaAbi::WrittenBufferBytes
+            BdaAbi::WrittenPageCount
             BuildBarycentricGeometryShader
             BuildBarycentricTessellationShaders
             BuildPreparedShaderKey
@@ -318,6 +317,7 @@ function(add_shader_recompiler target runtimeTarget)
             PipelineSpecialization::WorkgroupOffsetWords
             PixelInput
             PointFilteredSamplerWord
+            SamplerUsesBorderColorTable
             PixelInputBit
             RayTracingStrict
             RayTracingMiss
@@ -348,12 +348,14 @@ function(add_shader_recompiler target runtimeTarget)
             RuntimeAbi::RequireVersion
             GcnGuestShaders
             SetGcnGuestShaders
+            ExchangeThreadGcnGuestShadersOverride
             GcnImageTilingIndex
             GcnImagePitch
             GcnImagePow2Pad
             RuntimeAbi::HeapCapacity
             RuntimeAbi::UintStorageImageBinding
             SampledTextureNumericClass
+            IsConvertedSignedTextureFormat
             SetDebugProbeActive
             SrtEvaluatingBranch
             ShaderCacheDirectory
@@ -368,6 +370,7 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::PipelineCacheFileName
             ShaderDiskCache::SeedMarker
             ShaderDiskCache::SourceVersion
+            PipelineSpecialization::RuntimeDescriptorFields
             ShaderDiskCache::ValidateCachedSpirv
             SrgbDecodeBit
             SrgbUnormFormat
@@ -385,6 +388,8 @@ function(add_shader_recompiler target runtimeTarget)
             SplitTableCall
             BuildSplitTableCallPrograms
             ContinueTableCall
+            MergeTableCalls
+            TableCallSitesMergeable
             BuildTableCallContinuation
             PrepareTableCallContinuation
             BuildTableCallContinuationCallee

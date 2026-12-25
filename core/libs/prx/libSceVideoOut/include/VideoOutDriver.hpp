@@ -214,6 +214,7 @@ struct FlipRequest final : AgcDriver::IFlipRequest, std::enable_shared_from_this
     int flipMode = 0;
     int flipRate = 0;
     int64_t flipArg = 0;
+    std::uint64_t submitTsc = 0;
     uint32_t width = 0;
     uint32_t height = 0;
     VideoOutBuffer buffer;
@@ -239,7 +240,7 @@ struct FlipRequest final : AgcDriver::IFlipRequest, std::enable_shared_from_this
     void GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>& frameTiming) override;
     void Fail(std::exception_ptr error) noexcept override;
     void Cancel() noexcept;
-    void ReleaseLocked() noexcept;
+    bool ReleaseLocked() noexcept;
 };
 
 struct FlipQueue {

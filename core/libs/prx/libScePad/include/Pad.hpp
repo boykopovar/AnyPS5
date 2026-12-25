@@ -88,7 +88,13 @@ struct PadVrControllerData {
     std::uint8_t unused80[24];
 };
 
-struct PadVrControllerDeviceInformation;
+struct PadVrControllerDeviceInformation {
+    std::uint8_t unknown0[6];
+    std::uint8_t connectedCount;
+    std::uint8_t connected;
+    std::uint8_t unknown8[24];
+};
+
 struct PadVrTriggerEffect;
 struct PadVrTriggerEffects;
 struct PadTriggerEffectExtended;

@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/SpirvStoreReach.hpp"
 #include "BindlessImageAbi.hpp"
 #include "PipelineSpecialization.hpp"
 #include "RuntimeAbi.hpp"
@@ -113,14 +114,16 @@ bool forEachInstruction(std::span<const std::uint32_t> words, const TVisit& visi
     return true;
 }
 
-std::unordered_set<std::uint32_t> heapHeaderPointers(std::span<const std::uint32_t> words) {
+std::unordered_set<std::uint32_t> driverTablePointers(std::span<const std::uint32_t> words) {
     std::unordered_map<std::uint32_t, std::uint32_t> sets;
     std::unordered_map<std::uint32_t, std::uint32_t> bindings;
+    std::unordered_map<std::uint32_t, std::uint32_t> constants;
     std::unordered_map<std::uint32_t, std::span<const std::uint32_t>> definitions;
     forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
         if (opcode == spv::OpDecorate && instruction.size() == 4 && instruction[2] == spv::DecorationDescriptorSet) sets[instruction[1]] = instruction[3];
         if (opcode == spv::OpDecorate && instruction.size() == 4 && instruction[2] == spv::DecorationBinding) bindings[instruction[1]] = instruction[3];
         const bool defined = opcode == spv::OpAccessChain || opcode == spv::OpInBoundsAccessChain || opcode == spv::OpLoad || opcode == spv::OpUConvert || opcode == spv::OpShiftLeftLogical || opcode == spv::OpBitwiseOr || opcode == spv::OpIAdd || opcode == spv::OpConvertUToPtr;
+        if (opcode == spv::OpConstant && (instruction.size() == 4 || (instruction.size() == 5 && instruction[4] == 0u))) constants[instruction[2]] = instruction[3];
         if (defined && instruction.size() > 3) definitions[instruction[2]] = instruction;
     });
     const auto definition = [&](std::uint32_t id, spv::Op opcode, std::size_t operands) -> std::span<const std::uint32_t> {
@@ -151,11 +154,30 @@ std::unordered_set<std::uint32_t> heapHeaderPointers(std::span<const std::uint32
         }
         return false;
     };
+    const auto constantIs = [&](std::uint32_t id, std::uint32_t value) {
+        const auto found = constants.find(id);
+        return found != constants.end() && found->second == value;
+    };
+    const auto bufferOfWord = [&](std::uint32_t id, std::uint32_t word) {
+        const auto widened = definition(id, spv::OpUConvert, 1u);
+        const auto load = widened.empty() ? definitions.end() : definitions.find(widened[3]);
+        if (load == definitions.end() || (load->second[0] & 0xffffu) != spv::OpLoad || load->second.size() < 4u) return 0u;
+        const auto chain = definition(load->second[3], spv::OpAccessChain, 3u);
+        return !chain.empty() && constantIs(chain[4], 0u) && constantIs(chain[5], word) && !definitions.contains(chain[3]) ? chain[3] : 0u;
+    };
+    const auto storePagesAddress = [&](std::uint32_t id) {
+        const auto joined = definition(id, spv::OpBitwiseOr, 2u);
+        const auto buffer = joined.empty() ? 0u : bufferOfWord(joined[3], ShaderRecompiler::BdaAbi::StorePagesWord);
+        if (buffer == 0u) return false;
+        const auto high = definition(joined[4], spv::OpShiftLeftLogical, 2u);
+        return !high.empty() && constantIs(high[4], 32u) && bufferOfWord(high[3], ShaderRecompiler::BdaAbi::StorePagesWord + 1u) == buffer;
+    };
     std::unordered_set<std::uint32_t> result;
     for (const auto& [id, instruction] : definitions) {
         if ((instruction[0] & 0xffffu) != spv::OpConvertUToPtr || instruction.size() != 4u) continue;
         const auto sum = definition(instruction[3], spv::OpIAdd, 2u);
-        if (!sum.empty() && (headerAddress(sum[3]) || headerAddress(sum[4]))) result.insert(id);
+        if (sum.empty()) continue;
+        if (headerAddress(sum[3]) || headerAddress(sum[4]) || storePagesAddress(sum[3])) result.insert(id);
     }
     return result;
 }
@@ -223,16 +245,16 @@ std::unordered_set<std::uint32_t> atomicLockPointers(std::span<const std::uint32
     return result;
 }
 
-bool storesThroughAddressesCached(const ShaderRecompiler::SharedSpirv& spirv) {
+AddressStores addressStoresCached(const ShaderRecompiler::SharedSpirv& spirv) {
     static std::mutex mutex;
-    static std::map<std::pair<std::uint64_t, std::uint64_t>, bool> known;
+    static std::map<std::pair<std::uint64_t, std::uint64_t>, AddressStores> known;
     const auto hash = spirv.ContentHash();
     const std::pair key{hash.low, hash.high};
     {
         std::lock_guard lock(mutex);
         if (const auto found = known.find(key); found != known.end()) return found->second;
     }
-    const bool stores = SpirvStoresThroughAddresses(spirv.Words());
+    const auto stores = SpirvAddressStores(spirv.Words());
     std::lock_guard lock(mutex);
     known.emplace(key, stores);
     return stores;
@@ -256,30 +278,46 @@ bool faultReportOnlyCached(const ShaderRecompiler::SharedSpirv& spirv, std::uint
 }
 
 bool ShaderStoresThroughAddresses(const ShaderRecompiler::SharedSpirv& spirv) {
-    return storesThroughAddressesCached(spirv);
+    return addressStoresCached(spirv) == AddressStores::GuestMemory;
+}
+
+bool ProgramStoresThroughAddresses(const ShaderRecompiler::RecompileResult& program) {
+    const auto stores = addressStoresCached(program.spirv);
+    return stores == AddressStores::GuestMemory || (program.bdaWrites && stores == AddressStores::None);
 }
 
 bool SpirvStoresThroughAddresses(std::span<const std::uint32_t> words) {
-    if (words.size() < 5 || words[0] != spv::MagicNumber) return true;
+    return SpirvAddressStores(words) == AddressStores::GuestMemory;
+}
+
+AddressStores SpirvAddressStores(std::span<const std::uint32_t> words) {
+    static const bool bounded = std::getenv("APS5_NO_ADDRESS_STORE_BOUNDS") == nullptr;
+    if (words.size() < 5 || words[0] != spv::MagicNumber) return AddressStores::GuestMemory;
     std::unordered_set<std::uint32_t> pointerTypes;
     const bool readable = forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
         if ((opcode == spv::OpTypePointer || opcode == spv::OpTypeUntypedPointerKHR) && instruction.size() > 2 && instruction[2] == spv::StorageClassPhysicalStorageBuffer) pointerTypes.insert(instruction[1]);
     });
-    if (!readable) return true;
-    if (pointerTypes.empty()) return false;
+    if (!readable) return AddressStores::GuestMemory;
+    if (pointerTypes.empty()) return AddressStores::None;
     std::unordered_set<std::uint32_t> pointers;
     forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
         if (instruction.size() > 2 && !definesNoPointerValue(opcode) && pointerTypes.contains(instruction[1])) pointers.insert(instruction[2]);
     });
-    const auto heapHeader = heapHeaderPointers(words);
+    const auto driverTables = driverTablePointers(words);
     const auto lockTable = atomicLockPointers(words);
-    bool stores = false;
+    bool extended = false;
+    std::unordered_set<std::uint32_t> stored;
     forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
         const auto pointer = pointerOperandStored(opcode, instruction);
         const bool extendedWithPointer = opcode == spv::OpExtInst && std::any_of(instruction.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(5u, instruction.size())), instruction.end(), [&](std::uint32_t operand) { return pointers.contains(operand); });
-        stores = stores || extendedWithPointer || (pointer != 0 && pointers.contains(pointer) && !heapHeader.contains(pointer) && !lockTable.contains(pointer));
+        extended = extended || extendedWithPointer;
+        if (pointer != 0 && pointers.contains(pointer) && !driverTables.contains(pointer) && !lockTable.contains(pointer)) stored.insert(pointer);
     });
-    return stores;
+    if (extended) return AddressStores::GuestMemory;
+    if (stored.empty()) return AddressStores::None;
+    if (!bounded) return AddressStores::GuestMemory;
+    const SpirvStoreReach reach(words);
+    return std::ranges::all_of(stored, [&](std::uint32_t pointer) { return reach.LeavesGuestMemory(pointer); }) ? AddressStores::OutsideGuestMemory : AddressStores::GuestMemory;
 }
 
 bool SpirvFaultReportOnly(std::span<const std::uint32_t> words, std::uint32_t set, std::uint32_t binding) {
@@ -348,7 +386,7 @@ bool ShaderResources::prepareAddressBindings(std::span<const CompiledShader> sha
         Require(shader.program->bdaAbiVersion == (faults == 0 ? 0u : ShaderRecompiler::BdaAbi::Version), "incompatible BDA ABI version");
         // Rect-list validation needs a fault buffer, but never accesses guest addresses.
         usesBda = usesBda || tables != 0;
-        if (tables != 0 && storesThroughAddressesCached(shader.program->spirv)) bdaReadOnly = false;
+        if (tables != 0 && ShaderStoresThroughAddresses(shader.program->spirv)) bdaReadOnly = false;
         usesFaultBuffer = usesFaultBuffer || faults != 0;
         const bool tableFaultsOnly = std::any_of(shader.program->bindings.begin(), shader.program->bindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ImageTableMap; });
         faultChecks = faultChecks || tables != 0 || (faults != 0 && (!tableFaultsOnly || shader.program->imageTableFaults != 0 || shader.program->poisonedSrtReads != 0 || shader.program->windowLaneGuards != 0 || shader.program->descriptorFaults != 0 || shader.program->splitStateLanes != 0 || loopGuarded));
