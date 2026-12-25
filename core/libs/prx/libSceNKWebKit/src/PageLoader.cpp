@@ -289,6 +289,7 @@ std::int32_t NextProcessIdentifier() {
 constexpr std::string_view kSiteOfNoHost = "nullOrigin";
 
 struct RequestURL {
+    WebCoreAbi::OwnedUrl url;
     std::string text;
     std::string scheme;
     std::string host;
@@ -303,13 +304,21 @@ std::string Text(const WtfAbi::StringView& view) {
     return EncodeUtf8(text);
 }
 
+void RequireEncoding(const DocumentLoad& load, const char* caller) {
+    if (load.source.isMarkup) RequireEncoding(load.content.decoded, load.settings, caller);
+}
+
 RequestURL ParseURL(const std::string& text) {
     const WtfAbi::URL base{};
     const WtfAbi::String input = _ZN3WTF6String8fromUTF8EPKh(reinterpret_cast<const unsigned char*>(text.c_str()));
-    WtfAbi::URL parsed{};
+    WebCoreAbi::OwnedUrl parsed;
     _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(&parsed, &base, &input, nullptr);
-    const WtfAbi::String owner(parsed.impl);
-    return {Text(WtfAbi::ViewOf(parsed.impl)), Text(_ZNK3WTF3URL8protocolEv(&parsed)), Text(_ZNK3WTF3URL4hostEv(&parsed)), WtfAbi::PortOf(parsed), (parsed.bits & 1) != 0};
+    auto address = Text(WtfAbi::ViewOf(parsed.impl));
+    auto scheme = Text(_ZNK3WTF3URL8protocolEv(&parsed));
+    auto host = Text(_ZNK3WTF3URL4hostEv(&parsed));
+    const auto port = WtfAbi::PortOf(parsed);
+    const bool isValid = (parsed.bits & 1) != 0;
+    return {std::move(parsed), std::move(address), std::move(scheme), std::move(host), port, isValid};
 }
 
 bool IsOfNetwork(const RequestURL& url) {
@@ -385,7 +394,7 @@ void WebProcess::answerOpenQuestions() {
 }
 
 PageLoader::PageLoader(Page& page, std::shared_ptr<WebProcess> process)
-    : page(page), pageLoadState(page), process(std::move(process)), isAttachedToProcess(this->process->running), link(std::make_shared<Link>(Link{&page})) {
+    : page(page), pageLoadState(page), process(std::move(process)), isAttachedToProcess(this->process->running), link(std::make_shared<Link>(Link{&page, nullptr})) {
     this->process->pages.push_back(&page);
     static_cast<PageGroup&>(*page.configuration->pageGroup).pages.push_back(&page);
     page.preferences = page.configuration->preferences;
@@ -432,14 +441,12 @@ void PageLoader::LoadData(const std::vector<std::uint8_t>& data, const std::stri
         NotImplemented_nid_no_patch((std::string(function) + ": a custom text encoding").c_str());
 
     auto load = std::make_shared<DocumentLoad>();
-    if (isMarkup) {
-        auto document = ReadDocument(data, encoding, function);
-        load->title = std::move(document.title);
-        load->usesDefaultEncoding = document.usesDefaultEncoding;
-    }
     load->url = request.text;
     load->mimeType = mimeType;
-    load->isEmpty = data.empty();
+    load->source = {data, encoding ? *encoding : std::u16string(), request.url, isMarkup};
+    load->settings = documentSettings();
+    load->content = ReadDocument(load->source, load->settings, function);
+    if (!load->content.decoded.usesDefaultEncoding) RequireEncoding(*load, function);
     load->usesNetwork = IsOfNetwork(request);
 
     if (!hasRunningProcess()) launchProcess(function);
@@ -497,6 +504,12 @@ void PageLoader::Terminate() {
     resetPagesAndDispatchTermination(pages, [&pages] {
         for (const auto& attached : pages) attached->loader->dispatchProcessDidTerminate();
     });
+}
+
+DocumentSettings PageLoader::documentSettings() const {
+    const auto& preferences = static_cast<const Preferences&>(*page.preferences);
+    return {preferences.GetString(u"DefaultTextEncodingName").value_or(std::u16string()), preferences.GetBool(u"UsesEncodingDetector"),
+        preferences.GetBool(u"JavaScriptEnabled"), preferences.GetBool(u"HTTPEquivEnabled")};
 }
 
 void PageLoader::RequireNoWebPage(const char* function) const {
@@ -662,7 +675,7 @@ void PageLoader::resetStateAfterProcessExited() {
     page.inspector->page = nullptr;
     policyLoad = nullptr;
     provisionalLoad = nullptr;
-    documentLoad = nullptr;
+    link->document = nullptr;
     endQuestions();
     pageLoadState.Reset();
 }
@@ -687,7 +700,7 @@ bool PageLoader::swapsProcess(const std::string& address) const {
 
     const auto target = ParseURL(address);
     if (target.scheme == "about" || target.scheme == "data") return false;
-    if (documentLoad && IsBlobOf(target, ParseURL(documentLoad->url))) return false;
+    if (link->document && IsBlobOf(target, ParseURL(link->document->url))) return false;
 
     auto sourceAddress = pageLoadState.CommittedURL();
     const auto* related = static_cast<const Page*>(page.configuration->relatedPage.Get());
@@ -871,7 +884,8 @@ void PageLoader::didReceiveTitle(const std::u16string& title) {
 }
 
 void PageLoader::webPageLoadData(const Load& load) {
-    if (documentLoad && load->url.find('#') != std::string::npos && WithoutFragment(load->url) == WithoutFragment(documentLoad->url))
+    const auto& shown = link->document;
+    if (shown && load->url.find('#') != std::string::npos && WithoutFragment(load->url) == WithoutFragment(shown->url))
         NotImplemented_nid_no_patch("NKWebKit page load: a fragment of the address the page shows");
     policyLoad = load;
     webPageCancelProvisionalLoad();
@@ -907,28 +921,28 @@ void PageLoader::webPageLoadSubstituteData(const Load& load) {
     const auto& userContent = static_cast<const UserContentController&>(*page.configuration->userContentController);
     if (!userContent.userScripts.empty()) NotImplemented_nid_no_patch("NKWebKit page load: user scripts");
     for (const auto& sheet : userContent.userStyleSheets) CheckStyle(sheet->source, "NKWebKit page load: a user style sheet");
-    if (load->usesDefaultEncoding) {
-        const auto& preferences = static_cast<const Preferences&>(*page.preferences);
-        CheckDefaultEncoding(preferences.GetString(u"DefaultTextEncodingName").value_or(std::u16string()), "NKWebKit page load");
-        if (preferences.GetBool(u"UsesEncodingDetector")) NotImplemented_nid_no_patch("NKWebKit page load: the encoding detector");
+    if (auto settings = documentSettings(); settings != load->settings) {
+        load->settings = std::move(settings);
+        load->content = ReadDocument(load->source, load->settings, "NKWebKit page load");
     }
+    RequireEncoding(*load, "NKWebKit page load");
     provisionalLoad = nullptr;
-    documentLoad = load;
-    if (load->usesNetwork && load->isEmpty) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
+    link->document = load;
+    if (load->usesNetwork && load->source.bytes.empty()) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     post([load](PageLoader& loader) { loader.didCommitLoad(load); });
     const bool tellsTitleWhileParsing = ProgramWebKitVersion() == WebKitVersion::V610;
-    if (load->title && tellsTitleWhileParsing) webPageUpdateTitle(load);
-    if (load->usesNetwork && !load->isEmpty) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
+    if (load->content.title && tellsTitleWhileParsing) webPageUpdateTitle(load);
+    if (load->usesNetwork && !load->source.bytes.empty()) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     post([load](PageLoader& loader) { loader.didFinishDocumentLoad(load); });
     post(&PageLoader::didReachLayoutMilestone);
     post(&PageLoader::didFinishProgress);
     post([load](PageLoader& loader) { loader.didFinishLoad(load); });
-    if (load->title && !tellsTitleWhileParsing) post([load](PageLoader& loader) { loader.webPageUpdateTitle(load); });
+    if (load->content.title && !tellsTitleWhileParsing) post([load](PageLoader& loader) { loader.webPageUpdateTitle(load); });
 }
 
 void PageLoader::webPageUpdateTitle(const Load& load) {
-    if (documentLoad != load) return;
-    post([load](PageLoader& loader) { loader.didReceiveTitle(load->title->substr(0, kMaximumTitleLength)); });
+    if (link->document != load) return;
+    post([load](PageLoader& loader) { loader.didReceiveTitle(load->content.title->substr(0, kMaximumTitleLength)); });
 }
 
 }  // namespace NKWebKit

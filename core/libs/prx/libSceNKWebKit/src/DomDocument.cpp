@@ -268,7 +268,7 @@ Document& TopDocumentOf(const Document& document) {
 Document& EnsureTemplateDocument(Document& document) {
     if (document.templateDocumentHost && document.templateDocumentHost->ptr) return document;
     if (document.templateDocument) return *document.templateDocument;
-    Document& templateDocument = *CreateDocument(IsHtmlDocument(document), {false, false}, _ZN3WTF13aboutBlankURLEv()).Leak();
+    Document& templateDocument = *CreateDocument(IsHtmlDocument(document), {false, false, {}}, _ZN3WTF13aboutBlankURLEv()).Leak();
     document.templateDocument = &templateDocument;
     Node* contextDocument = document.contextDocument ? static_cast<Node*>(document.contextDocument->ptr) : nullptr;
     templateDocument.contextDocument = CreateWeakPointer(contextDocument ? *contextDocument : document);

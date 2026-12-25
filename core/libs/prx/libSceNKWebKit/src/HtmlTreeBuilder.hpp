@@ -15,6 +15,7 @@ public:
     TreeBuilder(Dom::Document& document, Tokenizer& tokenizer);
 
     void ConstructTree(Token token);
+    void KeepLeadingNewline() { shouldSkipLeadingNewline = false; }
 
 private:
     enum class InsertionMode : std::uint8_t {

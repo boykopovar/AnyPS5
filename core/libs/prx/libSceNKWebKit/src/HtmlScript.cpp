@@ -62,6 +62,7 @@ namespace NKWebKit::Html {
 namespace {
 
 using Markup::Namespace;
+using Dom::UnitsOf;
 using Markup::NodeName;
 using WtfAbi::EqualsLettersIgnoringAsciiCase;
 using WtfAbi::StringImpl;
@@ -92,13 +93,6 @@ bool IsAsciiWhitespace(char16_t unit) {
 bool IsSpaceOrNewline(char16_t unit) {
     if (unit <= 0xff) return IsAsciiWhitespace(unit) || unit == u'\v';
     return u_charDirection_nid_postfix(unit) == WhiteSpaceNeutral;
-}
-
-std::u16string UnitsOf(const StringImpl* string) {
-    const auto view = WtfAbi::ViewOf(string);
-    std::u16string units;
-    for (unsigned index = 0; index < view.length; ++index) units += WtfAbi::CodeUnitAt(view, index);
-    return units;
 }
 
 template <typename TPredicate>
@@ -146,6 +140,10 @@ bool IsPreventedByAttributes(const Dom::Element& script) {
     return !EqualsLettersIgnoringAsciiCase(eventName.impl, "onload") && !EqualsLettersIgnoringAsciiCase(eventName.impl, "onload()");
 }
 
+[[noreturn]] void Stop(const Dom::ParserEnvironment& environment, const char* function, const char* reason) {
+    NotImplemented_nid_no_patch(environment.caller.empty() ? function : (environment.caller + ": a document with " + reason).c_str());
+}
+
 }
 
 void PrepareScript(const Dom::Element& script) {
@@ -164,10 +162,10 @@ void PrepareScript(const Dom::Element& script) {
     if (!environment.isScriptingEnabled) return;
     if (type == ScriptType::Classic && isHtml && IsPreventedByAttributes(script)) return;
     if (source && IsBlank(source)) {
-        if (Dom::AttributeValue(script, NodeName::onerrorAttr)) NotImplemented_nid_no_patch("WebCore::ScriptElement::dispatchErrorEvent");
+        if (Dom::AttributeValue(script, NodeName::onerrorAttr)) Stop(environment, "WebCore::ScriptElement::dispatchErrorEvent", "the attribute onerror");
         return;
     }
-    NotImplemented_nid_no_patch("WebCore::ScriptElement::prepareScript");
+    Stop(environment, "WebCore::ScriptElement::prepareScript", "the element script");
 }
 
 }

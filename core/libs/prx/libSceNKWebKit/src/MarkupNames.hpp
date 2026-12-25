@@ -43,9 +43,10 @@
     X(a) X(font) X(image) X(script) X(style) X(title)
 
 #define NKWEBKIT_ATTRIBUTES(X, N) \
-    X(alink) X(bgcolor) X(color) X(content) X(dir) X(encoding) X(event) X(face) X(for) X(href) X(http_equiv) X(id) \
-    X(language) X(link) X(name) X(nomodule) X(onerror) X(onmousewheel) X(onwheel) X(size) X(src) X(style) X(target) \
-    X(text) X(type) X(vlink) N(XLink, href) N(XMLNS, xmlns)
+    X(alink) X(background) X(bgcolor) X(classid) X(color) X(content) X(data) X(dir) X(disabled) X(encoding) X(event) X(face) \
+    X(for) X(href) X(http_equiv) X(id) X(imagesrcset) X(language) X(link) X(manifest) X(name) X(nomodule) X(onerror) \
+    X(onmousewheel) X(onwheel) X(poster) X(rel) X(size) X(src) X(srcset) X(style) X(target) X(text) X(type) X(vlink) \
+    N(XLink, href) N(XMLNS, xmlns)
 
 namespace NKWebKit::Markup {
 

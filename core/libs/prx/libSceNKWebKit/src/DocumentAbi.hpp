@@ -139,6 +139,7 @@ enum class CompatibilityMode : std::uint8_t { NoQuirks = 1, Quirks = 2, LimitedQ
 constexpr std::uint16_t DocumentClassHTML = 1u << 0;
 constexpr std::uint16_t DocumentClassXHTML = 1u << 1;
 constexpr std::uint16_t DocumentClassSVG = 1u << 5;
+constexpr std::uint16_t DocumentClassText = 1u << 6;
 constexpr std::int32_t NoReasonForSuspension = -1;
 constexpr std::int32_t ReadyStateComplete = 2;
 

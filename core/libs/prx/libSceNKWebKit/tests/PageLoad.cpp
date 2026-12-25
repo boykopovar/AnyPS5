@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -33,6 +34,8 @@
 
 namespace {
 
+using namespace std::string_view_literals;
+
 void Check(bool value, int line) {
     if (value) return;
     std::fprintf(stderr, "libSceNKWebKit page load check failed at line %d\n", line);
@@ -45,13 +48,18 @@ const char* currentScene = "";
 
 std::array<std::byte, 0x60> processParameters{};
 
+void RunUntilIdle();
+
 class ProgramOf {
 public:
     explicit ProgramOf(std::uint32_t sdkVersion) { set(sdkVersion); }
     ~ProgramOf() { set(0); }
 
 private:
-    static void set(std::uint32_t sdkVersion) { std::memcpy(processParameters.data() + 0x14, &sdkVersion, sizeof(sdkVersion)); }
+    static void set(std::uint32_t sdkVersion) {
+        RunUntilIdle();
+        std::memcpy(processParameters.data() + 0x14, &sdkVersion, sizeof(sdkVersion));
+    }
 };
 
 void ExpectEvents(const std::string& actual, std::string_view expected, int line) {
@@ -591,16 +599,71 @@ void TestDocumentsThatStop() {
     constexpr std::pair<const char*, const char*> documents[] = {
         {"<title>a</title><script>document.title='b'</script>", "the element script"},
         {"<p>a<IMG src=x>", "the element img"},
+        {"<img srcset='x 1x'>", "the element img"},
+        {"<picture><source srcset=x><img></picture>", "the element img"},
+        {"<svg><script>x()</script></svg>", "the element script"},
+        {"<script src='' onerror='x()'></script>", "the attribute onerror"},
+        {"<svg><image href=x /></svg>", "the element image"},
+        {"<svg><image href='#a'/></svg>", "the element image"},
+        {"<svg><use xlink:href='x#a' /></svg>", "the element use"},
+        {"<svg><feImage href=x /></svg>", "the element feImage"},
+        {"<svg><feImage href='#'/></svg>", "the element feImage"},
+        {"<svg><feImage xlink:href=''/></svg>", "the element feImage"},
+        {"<svg><font-face-uri xlink:href='#f'/></svg>", "the element font-face-uri"},
+        {"<svg><font-face-uri href=''/></svg>", "the element font-face-uri"},
+        {"<svg><use><set attributeName=href to='x#a'/></use></svg>", "the element set"},
+        {"<svg><use><animate attributeName=href from='x#a'/></use></svg>", "the element animate"},
+        {"<svg><use><animate attributeName=href by='x#a'/></use></svg>", "the element animate"},
+        {"<svg><use><animate attributeName=href values='#a;x#a'/></use></svg>", "the element animate"},
+        {"<svg><feImage><set attributeName=href to=''/></feImage></svg>", "the element set"},
+        {"<svg><feImage><set attributeName=href to='#'/></feImage></svg>", "the element set"},
+        {"<svg xmlns:xlink='http://www.w3.org/1999/xlink'><use><set attributeName=xlink:href to='x#a'/></use></svg>", "the element set"},
+        {"<svg xmlns:xlink='http://www.w3.org/1999/xlink'><use><animate attributeName=xlink:href values='x#a;#b'/></use></svg>", "the element animate"},
+        {"<svg xmlns:xlink='http://www.w3.org/1999/xlink'><filter><feImage><set attributeName=xlink:href to=x /></feImage></filter></svg>", "the element set"},
+        {"<svg><use><set xmlns:xlink='http://www.w3.org/1999/xlink' attributeName=xlink:href to='x#a'/></use></svg>", "the element set"},
+        {"<svg xmlns:xlink=x><use xmlns:xlink='http://www.w3.org/1999/xlink'><set attributeName=xlink:href to='x#a'/></use></svg>", "the element set"},
+        {"<svg><rect fill='url( \"x#a\")'/></svg>", "the style text url("},
         {"<link rel=stylesheet href=x>", "the element link"},
-        {"<svg/>", "the element svg"},
-        {"<iframe src=x></iframe>", "the element iframe"},
+        {"<link rel='alternate\nStyleSheet' type='text/css; a=b' href=x>", "the element link"},
+        {"<link rel=preload href=x as=image>", "the element link"},
+        {"<link rel=preload imagesrcset='x 1x' as=image>", "the element link"},
+        {"<link rel=prefetch href=x>", "the element link"},
+        {"<iframe></iframe>", "the element iframe"},
+        {"<frameset><frame></frameset>", "the element frame"},
+        {"<object data=x></object>", "the element object"},
+        {"<object type=text/plain></object>", "the element object"},
+        {"<object classid=x></object>", "the element object"},
+        {"<object><param name=src value=x></object>", "the element object"},
+        {"<embed src=x>", "the element embed"},
+        {"<embed type=x>", "the element embed"},
+        {"<video src=x></video>", "the element video"},
+        {"<video poster=x></video>", "the element video"},
+        {"<audio><source src=x></audio>", "the element audio"},
+        {"<input type=IMAGE src=x>", "the element input"},
+        {"<form><input></form>", "the element form"},
+        {"<form><button></button></form>", "the element form"},
+        {"<form><textarea></textarea></form>", "the element form"},
+        {"<select></select><form></form>", "the element form"},
+        {"<html manifest=x>", "the attribute manifest"},
         {"<body onload='x()'>", "the attribute onload"},
+        {"<p onanything=x>", "the attribute onanything"},
         {"<body background=x>", "the attribute background"},
-        {"<meta http-equiv=refresh content=0>", "the http-equiv refresh"},
+        {"<table background=x></table>", "the attribute background"},
+        {"<table><colgroup background=x></table>", "the attribute background"},
+        {"<table><col background=x></table>", "the attribute background"},
+        {"<table><thead background=x></table>", "the attribute background"},
+        {"<table><tbody background=x></table>", "the attribute background"},
+        {"<table><tfoot background=x></table>", "the attribute background"},
+        {"<table><tr background=x></table>", "the attribute background"},
+        {"<table><tr><td background=x></table>", "the attribute background"},
+        {"<table><tr><th background=x></table>", "the attribute background"},
+        {"<meta http-equiv=Refresh content=0>", "the http-equiv refresh"},
         {"<p style='background: URL(x)'>", "the style text url("},
+        {"<p style='background: url&#40;x)'>", "the style text url("},
+        {"<p style='a\\62'>", "the style text \\"},
+        {"<p style='background: image-set(x)'>", "the style text image-set("},
         {"<style>@import 'x';</style>", "the style text @import"},
-        {"<p style='a&#58;b'>", "a character reference in a style"},
-        {"<title>&alpha;</title>", "the character reference alpha"},
+        {"<svg><style>a { fill: url(x) }</style></svg>", "the style text url("},
     };
     for (const auto& [html, reason] : documents) {
         Scene scene(html);
@@ -610,6 +673,73 @@ void TestDocumentsThatStop() {
     }
 }
 
+void TestDocumentsThatNeedNothing() {
+    constexpr const char* documents[] = {
+        "<svg viewBox='0 0 1 1'><use href='#a'/><rect id=a fill='url(#b)' style='fill: url( \"#b\" )'/><title>no</title></svg>",
+        "<svg><feImage/><feImage href='#a'/><feImage href='x#a'/><image href='' xlink:href=x /><image href=' '/><font-face-uri/></svg>",
+        "<svg><use><set attributeName=href to='#a'/><animate attributeName=href values='#a; ; #b' dur=x /><set attributeName=xlink:href to='x#a'/><set attributeName=x to=x /></use></svg>",
+        "<svg xmlns:xlink=x><use><set attributeName=xlink:href to='x#a'/></use></svg>",
+        "<svg xlink='http://www.w3.org/1999/xlink'><use><set attributeName=xlink:href to='x#a'/></use></svg>",
+        "<svg xmlns:xlink='http://www.w3.org/1999/xlink'><use xmlns:xlink=''><set attributeName=xlink:href to='x#a'/></use><use><set attributeName=xlink:href to='#a'/><set attributeName=xlink:title to=x /></use></svg>",
+        "<html xmlns:xlink='http://www.w3.org/1999/xlink'><svg><use><set attributeName=xlink:href to='x#a'/></use></svg>",
+        "<table background=' '><caption background=x></caption><tr><td></table><hr background=x>",
+        "<math><mi>&alpha;</mi></math>",
+        "<img><img src=' '><img alt=x><picture><img><source srcset=x></picture>",
+        "<link href=x><link rel=stylesheet><link rel=stylesheet href=' '><link rel=stylesheet disabled href=x><link rel=stylesheet type=text/plain href=x>",
+        "<link rel=icon href=x><link rel='shortcut icon' href=x><link rel=canonical href=x><link rel=alternate href=x><link rel=dns-prefetch href=x>",
+        "<script type=text/template><img src=x></script><script></script><noscript><img src=x></noscript>",
+        "<template><img src=x><script>x()</script><p onclick=x><title>no</title></template>",
+        "<object></object><embed><video></video><audio><p></audio><body background=''>",
+        "<style type=text/other>@import 'x';</style><p style='color: red' title='url(x)' none=onload>",
+        "<meta http-equiv=refresh><meta http-equiv=content-security-policy content=x><meta http-equiv=set-cookie content=x>",
+        "<input><button></button><select><option>a</select><textarea></textarea>",
+        "<form><input type=hidden><p></form>",
+    };
+    for (const auto* html : documents) {
+        Scene scene(html);
+        scene.Load((std::string(html) + "<title>yes</title>").c_str());
+        scene.Turn();
+        RequireEvents(scene, std::string(kLoadCall) + kLoad);
+        Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'yes'");
+    }
+}
+
+void TestPreferencesDecideWhatStops() {
+    constexpr const char* scripts = "<body onload=x><script>x()</script><noscript><title>off</title></noscript><title>on</title>";
+    constexpr const char* refresh = "<meta http-equiv=refresh content=0><title>x</title>";
+    const auto preferencesOf = [](const Scene& scene) { return WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page)); };
+    {
+        Scene scene("scripts switched off");
+        WKPreferencesSetJavaScriptEnabled(preferencesOf(scene), false);
+        scene.Load(scripts);
+        scene.Turn();
+        Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'off'");
+        WKPreferencesSetJavaScriptEnabled(preferencesOf(scene), true);
+        ExpectEvents(Stopped([&] { scene.Load(scripts); }), "WKPageLoadHTMLString: a document with the element script not implemented", __LINE__);
+    }
+    {
+        Scene scene("scripts switched on before the commit");
+        WKPreferencesSetJavaScriptEnabled(preferencesOf(scene), false);
+        scene.Load(scripts);
+        WKPreferencesSetJavaScriptEnabled(preferencesOf(scene), true);
+        ExpectEvents(Stopped([&] { scene.Turn(); }), "NKWebKit page load: a document with the element script not implemented", __LINE__);
+    }
+    {
+        Scene scene("scripts switched off before the commit");
+        scene.Load("<noscript><title>off</title></noscript><title>on</title>");
+        WKPreferencesSetJavaScriptEnabled(preferencesOf(scene), false);
+        scene.Turn();
+        Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'off'");
+    }
+    Scene scene("http-equiv switched off");
+    WKPreferencesSetHTTPEquivEnabled(preferencesOf(scene), false);
+    scene.Load(refresh);
+    scene.Turn();
+    Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'x'");
+    WKPreferencesSetHTTPEquivEnabled(preferencesOf(scene), true);
+    ExpectEvents(Stopped([&] { scene.Load(refresh); }), "WKPageLoadHTMLString: a document with the http-equiv refresh not implemented", __LINE__);
+}
+
 void LoadBytes(const Scene& scene, std::string_view bytes, const char* type, const char* encoding) {
     const Owned data(WKDataCreate(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size()));
     const Owned encodingName(encoding ? WKStringCreateWithUTF8CString(encoding) : nullptr);
@@ -617,7 +747,6 @@ void LoadBytes(const Scene& scene, std::string_view bytes, const char* type, con
 }
 
 void TestData() {
-    using namespace std::string_view_literals;
     constexpr std::pair<std::string_view, const char*> documents[] = {
         {"<title>\xc3\xa9</title>"sv, "utf-8"},
         {"\xef\xbb\xbf<title>\xc3\xa9</title>"sv, nullptr},
@@ -631,6 +760,8 @@ void TestData() {
         {"\xff\xfe<\0t\0i\0t\0l\0e\0>\0\xe9\0"sv, "utf-8"},
         {"\0<\0t\0i\0t\0l\0e\0>\0\xe9"sv, "utf-16be"},
         {"<title>&eacute;</title>"sv, nullptr},
+        {"<title>\xe9</title>"sv, nullptr},
+        {"<title>\xe9</title>"sv, "windows-1252"},
     };
     for (const auto& [bytes, encoding] : documents) {
         Scene scene("data");
@@ -638,6 +769,17 @@ void TestData() {
         scene.Turn();
         RequireEvents(scene, std::string(kLoadCall) + kLoad);
         Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'\xc3\xa9'");
+    }
+    constexpr std::tuple<std::string_view, const char*, const char*> brokenTexts[] = {
+        {"<title>a\xff\xc3</title>"sv, "utf-8", "a\xef\xbf\xbd\xef\xbf\xbd"},
+        {"<title>\x80\x81\x9f</title>"sv, nullptr, "\xe2\x82\xac\xc2\x81\xc5\xb8"},
+        {"<\0t\0i\0t\0l\0e\0>\0\0\xdc\x3d\xd8"sv, "utf-16", "\xef\xbf\xbd\xef\xbf\xbd"},
+    };
+    for (const auto& [bytes, encoding, title] : brokenTexts) {
+        Scene scene("bytes that the encoding does not have");
+        LoadBytes(scene, bytes, "text/html", encoding);
+        scene.Turn();
+        ExpectEvents(Quoted(Owned(WKPageCopyTitle(scene.page))), "'" + std::string(title) + "'", __LINE__);
     }
     for (const auto* encoding : {"utf-8", "utf-16", "latin1", static_cast<const char*>(nullptr)}) {
         Scene scene("empty data");
@@ -672,8 +814,6 @@ void TestData() {
         RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet wCert dCert\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
     }
     Scene scene("data that stops");
-    Require(Stopped([&] { LoadBytes(scene, "<title>\xe9</title>", "text/html", nullptr); }) == "WKPageLoadData: data without an encoding that is not plain ASCII not implemented");
-    Require(Stopped([&] { LoadBytes(scene, "<title>\xe9</title>", "text/html", "utf-8"); }) == "WKPageLoadData: a document that is not valid UTF-8 not implemented");
     Require(Stopped([&] { LoadBytes(scene, "<p>", "text/html", "shift_jis"); }) == "WKPageLoadData: the encoding \"shift_jis\" not implemented");
     Require(Stopped([&] { LoadBytes(scene, "x", "image/png", nullptr); }) == "WKPageLoadData: the MIME type \"image/png\" not implemented");
     Require(Faults([&] { WKPageLoadData(scene.page, nullptr, Text("text/html").Get(), nullptr, nullptr); }));
@@ -692,6 +832,7 @@ void TestDeclaredEncodings() {
         {"<head>" + longText + "<meta charset=gbk>", "gbk"},
         {"<meta charset=''><meta charset=gbk>", "gbk"},
         {"<?xml version='1.0' encoding=\"iso-2022-jp\"?><p>", "iso-2022-jp"},
+        {"<meta http-equiv=content-type content='text/html; charset&#61;gbk'>", "gbk"},
         {"<meta charset=UTF-8><meta charset=gbk>", nullptr},
         {"<meta http-equiv=content-type content='charset=gbk' content=x>", nullptr},
         {"<meta content='charset=gbk'>", nullptr},
@@ -719,9 +860,6 @@ void TestDeclaredEncodings() {
         LoadBytes(scene, html, "text/html", "utf-8");
         scene.Turn();
     }
-    Scene scene("a character reference in a content type");
-    ExpectEvents(Stopped([&] { LoadBytes(scene, "<meta http-equiv=content-type content='text/html; charset&#61;gbk'>", "text/html", nullptr); }),
-        "WKPageLoadData: a document with a character reference in its content type not implemented", __LINE__);
 }
 
 void TestDefaultEncoding() {
@@ -2519,6 +2657,8 @@ int main() {
     TestCertificateInfo();
     TestTitles();
     TestDocumentsThatStop();
+    TestDocumentsThatNeedNothing();
+    TestPreferencesDecideWhatStops();
     TestData();
     TestDeclaredEncodings();
     TestDefaultEncoding();

@@ -574,6 +574,10 @@ void ChildrenChanged(ContainerNode& parent) {
     if (Document* document = As<Document>(&parent)) SetDocumentElement(*document, FirstElementChild(*document));
 }
 
+void ChildChanged(ContainerNode& parent, const Node& child) {
+    if (As<Element>(&child)) ChildrenChanged(parent);
+}
+
 void RemoveBetween(ContainerNode& parent, Node* previousChild, Node* nextChild, Node& oldChild) {
     if (nextChild) {
         nextChild->previous = previousChild;
@@ -1072,7 +1076,7 @@ void ParserAppendChild(ContainerNode& parent, Node& child) {
     parent.lastChild = &child;
     SetTreeScopeRecursively(child, *parent.treeScope);
     NotifyChildInserted(parent, child);
-    ChildrenChanged(parent);
+    ChildChanged(parent, child);
 }
 
 void ParserInsertBefore(ContainerNode& parent, Node& child, Node& nextChild) {
@@ -1086,14 +1090,14 @@ void ParserInsertBefore(ContainerNode& parent, Node& child, Node& nextChild) {
     child.previous = previous;
     child.next = &nextChild;
     NotifyChildInserted(parent, child);
-    ChildrenChanged(parent);
+    ChildChanged(parent, child);
 }
 
 void ParserRemoveChild(ContainerNode& parent, Node& child) {
     const Ref<Node> protectedChild(&child);
     RemoveBetween(parent, child.previous, child.next, child);
     NotifyChildRemoved(parent, child);
-    ChildrenChanged(parent);
+    ChildChanged(parent, child);
 }
 
 void ParserAppendData(CharacterData& node, const String& data) {
@@ -1193,6 +1197,13 @@ String TextContent(const Node& node, bool convertBreaksToNewlines) {
         current = NextInTree(*current, &node);
     }
     return WtfAbi::MakeString(content);
+}
+
+std::u16string UnitsOf(const StringImpl* string) {
+    const auto view = WtfAbi::ViewOf(string);
+    std::u16string units(view.length, u'\0');
+    for (unsigned index = 0; index < view.length; ++index) units[index] = WtfAbi::CodeUnitAt(view, index);
+    return units;
 }
 
 }

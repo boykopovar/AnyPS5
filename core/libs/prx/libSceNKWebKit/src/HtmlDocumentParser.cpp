@@ -28,12 +28,21 @@
 
 #include "prx/libSceNKWebKit/src/HtmlDocumentParser.hpp"
 
+#include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
+
 #include <utility>
 
 namespace NKWebKit::Html {
 
 DocumentParser::DocumentParser(Dom::Document& document)
     : document(&document), treeBuilder(document, tokenizer) {}
+
+void DocumentParser::BeginPlainText() {
+    const Dom::NewAttribute style{Markup::NameForNode(Markup::NodeName::styleAttr), WtfAbi::AtomFrom(u"word-wrap: break-word; white-space: pre-wrap;")};
+    treeBuilder.ConstructTree(Token(TokenType::StartTag, TagName::pre, {style}));
+    treeBuilder.KeepLeadingNewline();
+    tokenizer.SetPlaintextState();
+}
 
 void DocumentParser::Append(std::u16string_view text) {
     input.Append(text);
@@ -55,8 +64,24 @@ void DocumentParser::pumpTokenizer() {
 }
 
 Dom::Ref<Dom::Document> ParseDocument(std::u16string_view text, bool isScriptingEnabled) {
-    Dom::Ref<Dom::Document> document = Dom::CreateDocument(true, {true, isScriptingEnabled}, {});
+    return ParseDocument(text, {true, isScriptingEnabled, {}}, {});
+}
+
+Dom::Ref<Dom::Document> ParseDocument(std::u16string_view text, const Dom::ParserEnvironment& environment, const WtfAbi::URL& url) {
+    Dom::Ref<Dom::Document> document = Dom::CreateDocument(true, environment, url);
     DocumentParser parser(*document);
+    parser.Append(text);
+    parser.Finish();
+    return document;
+}
+
+Dom::Ref<Dom::Document> ParseTextDocument(std::u16string_view text, const WtfAbi::URL& url) {
+    Dom::Ref<Dom::Document> document = Dom::CreateDocument(true, {}, url);
+    document->documentClasses |= WebCoreAbi::DocumentClassText;
+    Dom::SetCompatibilityMode(*document, Dom::CompatibilityMode::Quirks);
+    document->compatibilityModeLocked = true;
+    DocumentParser parser(*document);
+    if (!text.empty()) parser.BeginPlainText();
     parser.Append(text);
     parser.Finish();
     return document;

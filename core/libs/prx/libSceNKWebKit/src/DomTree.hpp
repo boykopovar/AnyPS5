@@ -80,6 +80,7 @@ private:
 struct ParserEnvironment {
     bool hasBrowsingContext{true};
     bool isScriptingEnabled{false};
+    std::string caller;
 };
 
 struct UnsupportedState {
@@ -180,5 +181,6 @@ Element* ElementById(const TreeScope& scope, const StringImpl& id);
 Element* ElementByName(const TreeScope& scope, const StringImpl& name);
 
 String TextContent(const Node& node, bool convertBreaksToNewlines);
+std::u16string UnitsOf(const StringImpl* string);
 
 }
