@@ -16,6 +16,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -181,6 +182,7 @@ bool ReadNative(NativeDirectory* native, std::filesystem::path& component, std::
 struct Directory {
     NativeDirectory* native = nullptr;
     std::filesystem::path path;
+    std::optional<bool> followLinks;
     GuestDirectoryEntry entry{};
     std::vector<GuestDirectoryEntry> entries;
     std::vector<GuestDirectoryEntry> pending;
@@ -295,9 +297,20 @@ bool ReadDirectoryEntryName(const GuestDirectoryEntry* const* pointer, std::stri
     }
     return false;
 }
-std::uint8_t DirectoryType(const std::filesystem::path& path) {
+std::uint8_t DirectoryType(Directory& directory, const std::filesystem::path& component) {
+    const auto path = directory.path / component;
     std::error_code error;
-    switch (std::filesystem::symlink_status(path, error).type()) {
+    auto status = std::filesystem::symlink_status(path, error);
+#ifndef _WIN32
+    if (std::filesystem::is_symlink(status)) {
+        if (!directory.followLinks) directory.followLinks = InsideApp0_nid_no_patch(directory.path);
+        if (*directory.followLinks) {
+            const auto target = std::filesystem::status(path, error);
+            if (std::filesystem::is_directory(target) || std::filesystem::is_regular_file(target)) status = target;
+        }
+    }
+#endif
+    switch (status.type()) {
     case std::filesystem::file_type::regular: return 8;
     case std::filesystem::file_type::directory: return 4;
     case std::filesystem::file_type::symlink: return 10;
@@ -370,7 +383,7 @@ GuestDirectoryEntry* ReadEntry(Directory& directory, int skip) {
             directory.entry.fileNumber = static_cast<std::uint32_t>(inode);
             directory.entry.recordLength = static_cast<std::uint16_t>(8 + ((length + 1 + 3) & ~3));
             directory.entry.nameLength = static_cast<std::uint8_t>(length);
-            directory.entry.type = DirectoryType(directory.path / component);
+            directory.entry.type = DirectoryType(directory, component);
             std::memcpy(directory.entry.name, name.c_str(), length + 1);
             errno = savedError;
             return &directory.entry;
@@ -393,6 +406,7 @@ GuestDirectoryEntry MakeEntry(const std::string& name, std::uint64_t inode, std:
 
 void OpenIndexed(Directory& directory) {
     directory.indexed = true;
+    directory.followLinks.reset();
     std::vector<std::string> names;
     const auto archiveOnly = AppArchiveOnly_nid_no_patch(directory.path);
     if (!archiveOnly) {
@@ -408,7 +422,7 @@ void OpenIndexed(Directory& directory) {
                 break;
             }
             names.push_back(name);
-            directory.entries.push_back(MakeEntry(name, inode, DirectoryType(directory.path / component)));
+            directory.entries.push_back(MakeEntry(name, inode, DirectoryType(directory, component)));
         }
         CloseNative(directory.native);
         directory.native = nullptr;

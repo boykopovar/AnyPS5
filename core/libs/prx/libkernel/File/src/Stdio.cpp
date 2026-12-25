@@ -1032,6 +1032,7 @@ int File::DuplicateFrom(int fd, int start) {
     const int duplicate = ::fcntl(fd, F_DUPFD, start);
     if (duplicate < 0) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
     DuplicateKsemDescriptor(fd, duplicate);
+    DuplicateMessageQueueDescriptor(fd, duplicate);
     File::DuplicateDirectoryDescriptor(fd, duplicate);
     if (File::IsRandomDevice(fd)) File::RememberRandomDevice(duplicate, fd);
     if (File::IsNullDevice(fd)) File::RememberNullDevice(duplicate);
@@ -1333,6 +1334,7 @@ int APS5_VABI dup_nid_postfix(int d) {
 #endif
     if (duplicate < 0) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
     DuplicateKsemDescriptor(d, duplicate);
+    DuplicateMessageQueueDescriptor(d, duplicate);
     File::DuplicateDirectoryDescriptor(d, duplicate);
     if (File::IsRandomDevice(d)) File::RememberRandomDevice(duplicate, d);
     if (File::IsNullDevice(d)) File::RememberNullDevice(duplicate);
@@ -1394,6 +1396,7 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     File::ShareDescriptor(from, to);
     DuplicateJitSharedMemory(from, to);
     DuplicateKsemDescriptor(from, to);
+    DuplicateMessageQueueDescriptor(from, to);
     return to;
 #else
     if (from == to) {
@@ -1414,6 +1417,7 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     File::ShareDescriptor(from, to);
     DuplicateJitSharedMemory(from, to);
     DuplicateKsemDescriptor(from, to);
+    DuplicateMessageQueueDescriptor(from, to);
     return result;
 #endif
 }
@@ -1877,15 +1881,8 @@ static int KernelGetdirentries(int fd, char* buf, int nbytes, int64_t* basep) {
 
 static bool InsideApp0(int fd) {
     const int savedErrno = errno;
-    const bool inside = [fd] {
-        const auto directory = File::DirectoryDescriptorPath(fd);
-        if (!directory) return false;
-        std::error_code error;
-        const auto app0 = std::filesystem::weakly_canonical(ResolveDiskPath_nid_no_patch("/app0"), error);
-        if (error || app0.empty()) return false;
-        const auto relative = directory->lexically_relative(app0);
-        return !relative.empty() && *relative.begin() != "..";
-    }();
+    const auto directory = File::DirectoryDescriptorPath(fd);
+    const bool inside = directory && InsideApp0_nid_no_patch(*directory);
     errno = savedErrno;
     return inside;
 }
