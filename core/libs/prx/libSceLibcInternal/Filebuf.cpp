@@ -1,3 +1,6 @@
+/* Derived from Microsoft STL stl/inc/fstream (219514876ea86491de191ceaa88632616bbc0f19) */
+/* Copyright (c) Microsoft Corporation.
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 #include "prx/libSceLibcInternal/include/InventoryExports.hpp"
 #include "prx/libSceLibcInternal/include/InventoryExports6.hpp"
 #include "prx/libSceLibcInternal/include/Api.hpp"
