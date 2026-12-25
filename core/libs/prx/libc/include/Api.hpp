@@ -1542,6 +1542,19 @@ void APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6r
     void* string, std::uint64_t requested, char value);
 void APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9push_backEc_nid_postfix(
     void* string, char value);
+void* APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSEc_nid_postfix(void* string, char value);
+void* APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignERKS5_mm_nid_postfix(
+    void* string, const void* source, std::uint64_t position, std::uint64_t count);
+void* APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendERKS5_mm_nid_postfix(
+    void* string, const void* source, std::uint64_t position, std::uint64_t count);
+void* APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmmc_nid_postfix(
+    void* string, std::uint64_t position, std::uint64_t count, char value);
+void* APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7replaceEmmPKc_nid_postfix(
+    void* string, std::uint64_t position, std::uint64_t removed, const char* source);
+char* APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE2atEm_nid_postfix(void* string, std::uint64_t position);
+int APS5_VABI _ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEPKc_nid_postfix(const void* string, const char* other);
+int APS5_VABI _ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKc_nid_postfix(
+    const void* string, std::uint64_t position, std::uint64_t count, const char* other);
 int APS5_VABI ffs_nid_postfix(int value);
 int APS5_VABI ffsl_nid_postfix(std::int64_t value);
 int APS5_VABI ffsll_nid_postfix(std::int64_t value);
@@ -1561,6 +1574,7 @@ double APS5_VABI atof_nid_postfix(const char* str);
 float APS5_VABI strtof_nid_postfix(const char* str, char** endptr);
 int APS5_VABI _ZNSt3__14stoiERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi_nid_postfix(
     const void* value, std::uint64_t* index, int base);
+std::int64_t APS5_VABI _ZNSt3__14stolERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi_nid_postfix(const void* value, std::uint64_t* index, int base);
 std::uint64_t APS5_VABI _ZNSt3__15stoulERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi_nid_postfix(
     const void* value, std::uint64_t* index, int base);
 std::uint64_t APS5_VABI _ZNSt3__16stoullERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi_nid_postfix(
@@ -2169,6 +2183,9 @@ void* APS5_VABI _ZNSt3__19to_stringEi_nid_postfix(void* string, std::int32_t val
 void* APS5_VABI _ZNSt3__19to_stringEj_nid_postfix(void* string, std::uint32_t value);
 void* APS5_VABI _ZNSt3__19to_stringEm_nid_postfix(void* string, std::uint64_t value);
 void* APS5_VABI _ZNSt3__19to_stringEx_nid_postfix(void* string, std::int64_t value);
+void* APS5_VABI _ZNSt3__19to_stringEl_nid_postfix(void* string, std::int64_t value);
+void* APS5_VABI _ZNSt3__19to_stringEy_nid_postfix(void* string, std::uint64_t value);
+void* APS5_VABI _ZNSt3__19to_stringEd_nid_postfix(void* result, double value);
 void* APS5_VABI _ZNSt3__14__fs10filesystem10__absoluteERKNS1_4pathEPNS_10error_codeE_nid_postfix(
     void* result, const void* path, void* error);
 std::int64_t APS5_VABI _ZNSt3__16chrono12steady_clock3nowEv_nid_postfix() noexcept;
