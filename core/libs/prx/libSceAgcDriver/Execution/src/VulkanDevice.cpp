@@ -93,6 +93,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libc/include/RunReportComponent.hpp"
@@ -940,6 +941,10 @@ struct VulkanDevice::State {
     bool pipelineLinkTimeOptimization = true;
     bool dynamicColorWriteMask = false;
     bool dynamicDepthBiasEnable = false;
+    bool depthBiasControl = false;
+    bool depthBiasForceUnorm = false;
+    bool depthBiasFloat = false;
+    bool depthBiasExact = false;
     bool imageViewMinLod = false;
     bool shaderResourceMinLod = false;
     bool shaderImageMinLod = false;
@@ -1515,6 +1520,7 @@ struct VulkanDevice::State {
             device = VK_NULL_HANDLE;
         }
         if (device != VK_NULL_HANDLE) {
+            Graphics::QueueSubmitter::RetireDevice(device);
             GuestMemory::RetireFlushHook();
             const auto idle = reinterpret_cast<PFN_vkDeviceWaitIdle>(deviceProc(device, "vkDeviceWaitIdle"))(device);
             if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
@@ -1539,6 +1545,7 @@ struct VulkanDevice::State {
             }
             Graphics::DestroyShadows(device);
             recorder.reset();
+            Graphics::QueueSubmitter::RetireDevice(device);
             textureService.reset();
             Graphics::ClearCachedPipelines(device);
             bindlessTable.reset();
@@ -2540,6 +2547,21 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     }
     dynamicState2Features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
     dynamicState2Features.extendedDynamicState2 = VK_TRUE;
+    VkPhysicalDeviceDepthBiasControlFeaturesEXT depthBiasControlFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT};
+    if (hasExtension(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME) && std::getenv("APS5_NO_DEPTH_BIAS_CONTROL") == nullptr) {
+        VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &depthBiasControlFeatures};
+        state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
+        state->depthBiasControl = depthBiasControlFeatures.depthBiasControl == VK_TRUE;
+        state->depthBiasExact = state->depthBiasControl && depthBiasControlFeatures.depthBiasExact == VK_TRUE;
+        state->depthBiasForceUnorm = state->depthBiasExact && depthBiasControlFeatures.leastRepresentableValueForceUnormRepresentation == VK_TRUE && std::getenv("APS5_NO_DEPTH_BIAS_FORCE_UNORM") == nullptr;
+        state->depthBiasFloat = state->depthBiasControl && depthBiasControlFeatures.floatRepresentation == VK_TRUE;
+        if (state->depthBiasControl) deviceExtensions.push_back(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME);
+    }
+    depthBiasControlFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT};
+    depthBiasControlFeatures.depthBiasControl = VK_TRUE;
+    depthBiasControlFeatures.leastRepresentableValueForceUnormRepresentation = state->depthBiasForceUnorm ? VK_TRUE : VK_FALSE;
+    depthBiasControlFeatures.floatRepresentation = state->depthBiasFloat ? VK_TRUE : VK_FALSE;
+    depthBiasControlFeatures.depthBiasExact = state->depthBiasExact ? VK_TRUE : VK_FALSE;
     renderingFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR, nullptr, VK_TRUE};
     libraryFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT, &dynamicStateFeatures, VK_TRUE};
     dynamicStateFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT, &renderingFeatures, VK_TRUE};
@@ -2795,6 +2817,10 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     if (state->dynamicDepthBiasEnable) {
         dynamicState2Features.pNext = const_cast<void*>(deviceInfo.pNext);
         deviceInfo.pNext = &dynamicState2Features;
+    }
+    if (state->depthBiasControl) {
+        depthBiasControlFeatures.pNext = const_cast<void*>(deviceInfo.pNext);
+        deviceInfo.pNext = &depthBiasControlFeatures;
     }
     if (state->maintenance8) {
         maintenance8Features.pNext = const_cast<void*>(deviceInfo.pNext);
@@ -3868,7 +3894,10 @@ void VulkanDevice::WaitIdle() {
     if (state->settleQueue != VK_NULL_HANDLE) settleQueueLock.lock();
     std::unique_lock sparseQueueLock(state->sparseQueueMutex, std::defer_lock);
     if (state->sparseQueue != VK_NULL_HANDLE) sparseQueueLock.lock();
-    check(state->DeviceFunction<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(state->device), "vkDeviceWaitIdle");
+    {
+        const Graphics::QueueAccess access(state->queue);
+        check(state->DeviceFunction<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(state->device), "vkDeviceWaitIdle");
+    }
     Graphics::CheckPixelFunctionLds(graphicsContext());
     APS5_LOG_CHARS_OUT_DEBUG("VulkanDevice::WaitIdle complete");
 }
@@ -5448,7 +5477,10 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
     submit.pSignalSemaphores = &rendered;
     timing.Mark("command_record_scale");
     check(state->DeviceFunction<PFN_vkResetFences>("vkResetFences")(state->device, 1, &slot.fence), "vkResetFences present");
-    check(state->DeviceFunction<PFN_vkQueueSubmit>("vkQueueSubmit")(state->queue, 1, &submit, slot.fence), "vkQueueSubmit clear");
+    {
+        const Graphics::QueueAccess access(state->queue);
+        check(state->DeviceFunction<PFN_vkQueueSubmit>("vkQueueSubmit")(state->queue, 1, &submit, slot.fence), "vkQueueSubmit clear");
+    }
     const auto submittedAt = std::chrono::steady_clock::now();
     timing.Mark("queue_submit");
     APS5_LOG_CHARS_OUT_DEBUG("Presentation vkQueueSubmit OK");
@@ -5580,7 +5612,11 @@ void VulkanDevice::QueuePresent() {
     present.pImageIndices = &index;
     std::unique_lock presentQueueLock(state->presentQueueMutex, std::defer_lock);
     if (state->presentQueue != VK_NULL_HANDLE) presentQueueLock.lock();
-    const auto presented = state->DeviceFunction<PFN_vkQueuePresentKHR>("vkQueuePresentKHR")(state->presentQueue != VK_NULL_HANDLE ? state->presentQueue : state->queue, &present);
+    VkResult presented;
+    {
+        const Graphics::QueueAccess access(state->presentQueue != VK_NULL_HANDLE ? VK_NULL_HANDLE : state->queue);
+        presented = state->DeviceFunction<PFN_vkQueuePresentKHR>("vkQueuePresentKHR")(state->presentQueue != VK_NULL_HANDLE ? state->presentQueue : state->queue, &present);
+    }
     if (presented == VK_ERROR_OUT_OF_DATE_KHR) state->extent = {0, 0};
     else if (presented != VK_SUBOPTIMAL_KHR) check(presented, "vkQueuePresentKHR");
     if (state->queueGuestFrame && (presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR)) {
@@ -6011,6 +6047,10 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.pipelineLinkTimeOptimization = state->pipelineLinkTimeOptimization;
     context.dynamicColorWriteMask = state->dynamicColorWriteMask;
     context.dynamicDepthBiasEnable = state->dynamicDepthBiasEnable;
+    context.depthBiasControl = state->depthBiasControl;
+    context.depthBiasForceUnorm = state->depthBiasForceUnorm;
+    context.depthBiasFloat = state->depthBiasFloat;
+    context.depthBiasExact = state->depthBiasExact;
     context.memoryPolicy = state->memoryPolicy;
     context.provokingVertexModePerPipeline = state->provokingVertexModePerPipeline;
     context.drawIndirectCount = state->drawIndirectCount;

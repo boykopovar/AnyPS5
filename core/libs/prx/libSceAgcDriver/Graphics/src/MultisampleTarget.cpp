@@ -2258,6 +2258,7 @@ bool sameStorageForm(const Context& context, VkFormat rendered, VkFormat request
 }
 
 VkFormat sampledFormat(const Context& context, std::uint32_t guestFormat) {
+    Require(!IsUnpackedDepthStencilFormat(guestFormat), "sampling a multisampled 8_24_UNORM texture is not implemented");
     return IsRepackedTextureFormat(guestFormat) ? ResolveTextureFormat(guestFormat) : SampledTextureFormat(context, guestFormat);
 }
 

@@ -280,6 +280,7 @@ std::array<std::uint32_t, 8> GcnImageWords(std::span<const std::uint32_t, 8> gcn
     words[3] = (gcn[3] & 0x000fffffu) | (type << 28u);
     words[4] = (layered ? (gcn[5] >> 13u) & 0x1fffu : gcn[4] & 0x1fffu) | ((gcn[5] & 0x1fffu) << 16u);
     words[5] = lastLevel << 4u;
+    words[6] = layered ? (gcn[4] & 0x1fffu) << 8u : 0u;
     words[7] = ((gcn[3] >> 20u) & 0x1fu) | (((gcn[3] >> 25u) & 1u) << 5u) | (((gcn[4] >> 13u) & 0x3fffu) << 6u);
     return words;
 }
