@@ -991,22 +991,26 @@ extern "C" int CopyGuestString_nid_no_patch(const char* source, std::size_t maxi
     if (source == nullptr) return 14;
     const auto address = reinterpret_cast<std::uintptr_t>(source);
     std::vector<char> bytes;
-    try {
-        bytes.resize(maximum);
-    } catch (const std::bad_alloc&) {
-        return 12;
-    }
     std::size_t offset = 0;
-    while (offset < bytes.size()) {
+    while (offset < maximum) {
         if (address > std::numeric_limits<std::uintptr_t>::max() - offset) return 14;
         const auto current = address + offset;
         const auto pageRemaining = HostPageSize() - current % HostPageSize();
-        const auto count = std::min(pageRemaining, bytes.size() - offset);
+        const auto count = std::min(pageRemaining, maximum - offset);
+        try {
+            bytes.resize(offset + count);
+        } catch (const std::bad_alloc&) {
+            return 12;
+        } catch (const std::length_error&) {
+            return 12;
+        }
         if (!CopyGuestBytes(bytes.data() + offset, reinterpret_cast<const void*>(current), count)) return 14;
         if (const auto* end = static_cast<const char*>(std::memchr(bytes.data() + offset, 0, count))) {
             try {
                 destination.assign(bytes.data(), static_cast<std::size_t>(end - bytes.data()));
             } catch (const std::bad_alloc&) {
+                return 12;
+            } catch (const std::length_error&) {
                 return 12;
             }
             return 0;
@@ -1336,6 +1340,20 @@ static bool GuestConfinedPath(const std::filesystem::path& directory, const std:
     }
     return true;
 }
+
+#ifndef _WIN32
+extern "C" bool InsideApp0_nid_no_patch(const std::filesystem::path& directory) {
+    const RestoreErrno restore;
+    std::error_code error;
+    const auto app0 = std::filesystem::weakly_canonical(ResolveDiskPath_nid_no_patch("/app0"), error);
+    if (error || app0.empty()) return false;
+    const auto canonical = std::filesystem::weakly_canonical(directory, error);
+    if (error) return false;
+    const auto relative = canonical.lexically_relative(app0);
+    return !relative.empty() && *relative.begin() != "..";
+}
+#endif
+
 extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& directory, const char* path, std::filesystem::path& resolved) {
     const RestoreErrno restore;
     try {
