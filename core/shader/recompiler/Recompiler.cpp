@@ -1112,6 +1112,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.registrationModules = registration;
     targetOptions.fragmentDescriptorSet = request.target.registrationModules;
     targetOptions.float16DenormPreserve = request.target.float16DenormPreserve;
+    targetOptions.coupledF16F64Denorms = request.target.coupledF16F64Denorms;
     targetOptions.spannedWaves = request.target.spannedWaves;
     targetOptions.maxWorkgroupSize = request.target.maxWorkgroupSize;
     targetOptions.maxWorkgroupInvocations = request.target.maxWorkgroupInvocations;

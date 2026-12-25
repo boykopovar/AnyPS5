@@ -117,6 +117,7 @@ struct SpirvBindlessProbe {
     std::uint32_t invalid = 0;
     std::uint32_t base = 0;
     std::uint32_t unreadable = 0;
+    std::uint32_t samplerUnreadable = 0;
 };
 
 struct SpirvInlineSite {
@@ -192,6 +193,7 @@ struct SpirvEmitterState {
     bool runtimeImageHeaps = false;
     bool fragmentDescriptorSet = false;
     bool float16DenormPreserve = false;
+    bool coupledF16F64Denorms = false;
     bool robustBufferAccess2 = false;
     bool exactRobustLoads = false;
     bool float32FlushToZero = false;
@@ -272,6 +274,7 @@ struct SpirvEmitterState {
     std::uint32_t bdaFaultFunction = 0;
     bool nativeF16ModesEmitted = false;
     bool f16DenormPreserveEmitted = false;
+    bool f64DenormPreserveEmitted = false;
     std::uint32_t dot2F32F16Function = 0;
     std::array<std::uint32_t, 8> fmaScaleF32Functions{};
     std::array<std::uint32_t, 3> datapathTables {};
