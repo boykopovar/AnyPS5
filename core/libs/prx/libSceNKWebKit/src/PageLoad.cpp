@@ -131,14 +131,16 @@ std::string AddressOf(const void* urlRef, const char* function) {
 
 void LoadString(const void* pageRef, const void* stringRef, const char* mimeType, std::string baseURL, const char* function) {
     auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, function);
-    const auto text = StringOf(stringRef, function).value_or(std::u16string());
+    const auto string = StringOf(stringRef, function);
+    const auto text = string.value_or(std::u16string());
+    const bool isWide = !string || std::ranges::any_of(text, [](char16_t unit) { return unit >= 0x80; });
     std::vector<std::uint8_t> data;
-    data.reserve(text.size() * 2);
+    data.reserve(isWide ? text.size() * 2 : text.size());
     for (const auto unit : text) {
         data.push_back(static_cast<std::uint8_t>(unit));
-        data.push_back(static_cast<std::uint8_t>(unit >> 8));
+        if (isWide) data.push_back(static_cast<std::uint8_t>(unit >> 8));
     }
-    loader.LoadData(data, mimeType, u"utf-16", std::move(baseURL), function);
+    loader.LoadData(data, mimeType, isWide ? u"utf-16" : u"latin1", std::move(baseURL), function);
 }
 
 void LoadData(const void* pageRef, const void* dataRef, const void* mimeTypeRef, const void* encodingRef, const void* baseURLRef, const char* function) {

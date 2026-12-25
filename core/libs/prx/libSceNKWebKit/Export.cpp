@@ -8439,10 +8439,6 @@ int APS5_VABI WKContextStopMemorySampler() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKFrameGetResourceData() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI WKHTTPCookieStoreDeleteAllCookies() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -8583,10 +8579,6 @@ int APS5_VABI WKPageGetImageForFindMatch() {
 
 
 int APS5_VABI WKPageGetScaleFactor() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKPageGetSourceForFrame() {
     NotImplemented_nid_no_patch(__func__);
 }
 

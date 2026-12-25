@@ -524,9 +524,6 @@ public:
     Retained<URL> unreachableURL;
     Object* page = nullptr;
     Retained<CertificateInfo> certificateInfo;
-    Retained<Data> mainResourceData;
-    Retained<Data> webArchive;
-    bool hasWebPage = false;
 };
 
 class Navigation final : public ObjectOf<ObjectType::Navigation> {

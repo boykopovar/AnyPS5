@@ -262,6 +262,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <exception>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -373,6 +374,14 @@ ProcessPool& PoolOf(const Page& page) {
 
 }  // namespace
 
+WebProcess::~WebProcess() {
+    try {
+        AnswerOpenQuestions();
+    } catch (...) {
+        DispatchOnMainRunLoop([error = std::current_exception()] { std::rethrow_exception(error); });
+    }
+}
+
 std::uint64_t WebProcess::Ask(Answer answer) {
     openQuestions.emplace(++lastQuestion, std::move(answer));
     return lastQuestion;
@@ -385,10 +394,10 @@ void WebProcess::AnswerQuestion(std::uint64_t question) {
 
 void WebProcess::End() {
     running = false;
-    if (identifier != 0) answerOpenQuestions();
+    if (identifier != 0) AnswerOpenQuestions();
 }
 
-void WebProcess::answerOpenQuestions() {
+void WebProcess::AnswerOpenQuestions() {
     const auto questions = std::exchange(openQuestions, {});
     for (const auto& [question, answer] : questions) answer(false);
 }
@@ -481,6 +490,14 @@ void PageLoader::Close() {
     process->shutdownPreventingScopes += shutdownPreventingScope;
     DispatchOnMainRunLoop([closing = process, link = link, shutdownPreventingScope] {
         if (link->page) link->page->loader->isWebPageClosed = true;
+        DispatchOnMainRunLoop([link] {
+            DispatchOnMainRunLoop([link] {
+                link->document = nullptr;
+                if (!link->page) return;
+                link->page->loader->policyLoad = nullptr;
+                link->page->loader->provisionalLoad = nullptr;
+            });
+        });
         closing->shutdownPreventingScopes -= shutdownPreventingScope;
         closing->MaybeShutDown();
     });
@@ -516,6 +533,10 @@ void PageLoader::RequireNoWebPage(const char* function) const {
     if (hasRunningProcess()) NotImplemented_nid_no_patch(function);
 }
 
+void PageLoader::RequireTextDocument(const DocumentLoad& document, bool hasUserStyle, const char* function) {
+    if (document.source.isMarkup || hasUserStyle) NotImplemented_nid_no_patch(function);
+}
+
 void PageLoader::AskWebPage(WebProcess::Answer answer, bool endsWithCommit) {
     if (ProgramWebKitVersion() == WebKitVersion::V610) {
         if (!hasRunningProcess()) return answer(false);
@@ -530,9 +551,21 @@ void PageLoader::AskWebPage(WebProcess::Answer answer, bool endsWithCommit) {
     DispatchOnMainRunLoop([asked = process, question] { DispatchOnMainRunLoop([asked, question] { asked->AnswerQuestion(question); }); });
 }
 
+void PageLoader::AskForDocument(const PageLoader* shown, DocumentAnswer answer) {
+    const bool isInProcess = shown && shown->process == process;
+    AskWebPage([shown = isInProcess ? shown->link : nullptr, answer = std::move(answer)](bool isFromWebPage) {
+        answer(isFromWebPage, isFromWebPage && shown ? shown->document.get() : nullptr);
+    }, true);
+}
+
+void PageLoader::AskForCommittedDocument(DocumentAnswer answer) {
+    const auto committed = std::make_shared<Load>();
+    DispatchOnMainRunLoop([link = link, committed] { *committed = link->document; });
+    AskWebPage([committed, answer = std::move(answer)](bool isFromWebPage) { answer(isFromWebPage, isFromWebPage ? committed->get() : nullptr); }, false);
+}
+
 void PageLoader::AskWebPageForText(std::function<void()> answerEmpty, const char* function) {
-    const bool isAnswerOfWebPage = ProgramWebKitVersion() == WebKitVersion::V610 ? hasRunningProcess() : process->running && !process->pages.empty() && !isWebPageClosed;
-    if (isAnswerOfWebPage) NotImplemented_nid_no_patch(function);
+    if (HasReadableWebPage()) NotImplemented_nid_no_patch(function);
     AskWebPage([answerEmpty = std::move(answerEmpty), function](bool isFromWebPage) {
         if (isFromWebPage) NotImplemented_nid_no_patch(function);
         answerEmpty();
@@ -578,6 +611,11 @@ Object& PageLoader::Context() const {
 
 bool PageLoader::hasRunningProcess() const {
     return !page.isClosed && isAttachedToProcess;
+}
+
+bool PageLoader::HasReadableWebPage() const {
+    if (ProgramWebKitVersion() == WebKitVersion::V610) return hasRunningProcess();
+    return process->running && !process->pages.empty() && !isWebPageClosed;
 }
 
 void PageLoader::post(std::function<void(PageLoader&)> message) {
@@ -646,6 +684,7 @@ void PageLoader::launchProcess(const char* function) {
     isAttachedToProcess = true;
     if (!hasJoined) InitializeWebPage();
     page.inspector->page = &page;
+    if (previous.use_count() == 1) previous->AnswerOpenQuestions();
     previous = nullptr;
     pageLoadState.DidSwapWebProcesses();
 }
@@ -762,7 +801,6 @@ void PageLoader::didCreateMainFrame(bool isFocused) {
     page.mainFrame->frameID = NextFrameIdentifier();
     page.mainFrame->loadState = kFrameFinished;
     page.mainFrame->page = &page;
-    page.mainFrame->hasWebPage = true;
     if (isFocused) page.focusedFrame = page.mainFrame;
 }
 

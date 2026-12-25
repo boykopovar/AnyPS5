@@ -1,6 +1,8 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceNKWebKit/src/BackForwardList.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
+#include "prx/libSceNKWebKit/src/DomDocument.hpp"
+#include "prx/libSceNKWebKit/src/PageLoader.hpp"
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libc/include/General.hpp"
@@ -1233,6 +1235,19 @@ void TestStartOfAView() {
     }
 }
 
+std::string FrameAnswersOf(Scene& scene) {
+    const auto* frame = WKPageGetMainFrame(scene.page);
+    const auto address = Address("https://example.test/other");
+    std::string answers;
+    WKFrameGetMainResourceData(frame, &TakeAnswer, &answers);
+    WKFrameGetResourceData(frame, address.Get(), &TakeAnswer, &answers);
+    WKFrameGetWebArchive(frame, &TakeAnswer, &answers);
+    WKPageGetSourceForFrame(scene.page, frame, &answers, &TakeAnswer);
+    Require(answers.empty());
+    scene.Turn();
+    return answers;
+}
+
 void TestRelatedPages() {
     Scene first("first of two pages");
     Scene second("second of two pages", false, first.page);
@@ -1253,9 +1268,7 @@ void TestRelatedPages() {
         Scene scene("not related");
         Require(ContentsOf(scene.page) == "''");
     }
-    Require(Stopped([&] { ContentsOf(second.page); }) == "WKPageGetContentsAsString not implemented");
-    Require(Stopped([&] { WKFrameGetMainResourceData(WKPageGetMainFrame(second.page)); }) == "WKFrameGetMainResourceData not implemented");
-    Require(Stopped([&] { WKFrameGetWebArchive(WKPageGetMainFrame(second.page)); }) == "WKFrameGetWebArchive not implemented");
+    Require(ContentsOf(second.page) == "''" && FrameAnswersOf(second) == " data 0 data 0 data 0 ''");
     second.Load("<title>x</title>");
     second.Turn();
     RequireEvents(second, std::string(kNextLoadCall) + kLoad);
@@ -1268,6 +1281,199 @@ void TestRelatedPages() {
     WKPageClose(third.page);
     third.Turn();
     Require(!WKPageGetMainFrame(third.page));
+}
+
+std::string UnitsOf(const void* stringRef) {
+    std::vector<char> buffer(WKStringGetMaximumUTF8CStringSize(stringRef));
+    return {buffer.data(), WKStringGetUTF8CString(stringRef, buffer.data(), buffer.size()) - 1};
+}
+
+struct Text8 {
+    std::string text;
+    int count = 0;
+};
+
+void APS5_VABI TakeText(const void* answer, const void* error, void* context) {
+    Require(answer && !error);
+    auto& taken = *static_cast<Text8*>(context);
+    taken.text = UnitsOf(answer);
+    ++taken.count;
+}
+
+void APS5_VABI TakeBytes(const void* answer, const void* error, void* context) {
+    Require(answer && !error && WKGetTypeID(answer) == WKDataGetTypeID());
+    auto& taken = *static_cast<Text8*>(context);
+    taken.text.assign(reinterpret_cast<const char*>(WKDataGetBytes(answer)), WKDataGetSize(answer));
+    ++taken.count;
+}
+
+void RequireSame(const Text8& taken, std::string_view expected, int line) {
+    Check(taken.count == 1, line);
+    ExpectEvents(taken.text, expected, line);
+}
+
+void TestSourceAndBytes() {
+    constexpr std::tuple<std::string_view, const char*, std::string_view> documents[] = {
+        {"<title>1</title><p>a"sv, nullptr, "<title>1</title><p>a"sv},
+        {"<p>&amp;&eacute;"sv, nullptr, "<p>&amp;&eacute;"sv},
+        {"<p>a\0b\r\n\r"sv, nullptr, "<p>a\0b\r\n\r"sv},
+        {"<p>\xe9\x80"sv, nullptr, "<p>\xc3\xa9\xe2\x82\xac"sv},
+        {"<p>\xff\xc3"sv, "utf-8", "<p>\xef\xbf\xbd\xef\xbf\xbd"sv},
+        {"<meta charset=utf-8><p>\xc3\xa9"sv, nullptr, "<meta charset=utf-8><p>\xc3\xa9"sv},
+        {"<meta charset=utf-16><p>\xc3\xa9"sv, nullptr, "<meta charset=utf-16><p>\xc3\xa9"sv},
+        {"\xef\xbb\xbf<p>\xc3\xa9"sv, "latin1", "\xef\xbb\xbf<p>\xc3\xa9"sv},
+        {"\xff\xfe<\0p\0>\0\xe9\0"sv, nullptr, "\xef\xbb\xbf<p>\xc3\xa9"sv},
+        {"\xfe\xff\0<\0p\0>\0\xe9"sv, nullptr, "\xef\xbb\xbf<p>\xc3\xa9"sv},
+        {"<\0p\0>\0\xe9\0"sv, "utf-16", "<p>\xc3\xa9"sv},
+        {"\xef\xbb\xbf"sv, nullptr, "\xef\xbb\xbf"sv},
+        {""sv, nullptr, ""sv},
+        {"<\0?\0x\0m\0"sv, nullptr, "<?xm"sv},
+        {"\0<\0?\0x\0m"sv, nullptr, "<?xm"sv},
+        {"<\0?\0x\0m"sv, nullptr, "<\0?\0x\0m"sv},
+    };
+    for (const auto& [bytes, encoding, source] : documents) {
+        Scene scene("source and bytes of a document");
+        LoadBytes(scene, bytes, "text/html", encoding);
+        scene.Turn();
+        Text8 text;
+        Text8 data;
+        WKPageGetSourceForFrame(scene.page, WKPageGetMainFrame(scene.page), &text, &TakeText);
+        WKFrameGetMainResourceData(WKPageGetMainFrame(scene.page), &TakeBytes, &data);
+        scene.Turn();
+        RequireSame(text, source, __LINE__);
+        RequireSame(data, bytes, __LINE__);
+    }
+    constexpr std::pair<const char*, std::string_view> strings[] = {
+        {"<p>~", "<p>~"sv},
+        {"<p>\xc2\x80", "<\0p\0>\0\x80\0"sv},
+        {"<p>\xe2\x82\xac", "<\0p\0>\0\xac\x20"sv},
+        {"", ""sv},
+    };
+    for (const auto& [string, bytes] : strings) {
+        Scene scene("source and bytes of a string");
+        scene.Load(string);
+        scene.Turn();
+        Text8 text;
+        Text8 data;
+        WKPageGetSourceForFrame(scene.page, WKPageGetMainFrame(scene.page), &text, &TakeText);
+        WKFrameGetMainResourceData(WKPageGetMainFrame(scene.page), &TakeBytes, &data);
+        scene.Turn();
+        RequireSame(text, string, __LINE__);
+        RequireSame(data, bytes, __LINE__);
+    }
+    for (const bool related : {false, true}) {
+        Scene first("source of a frame of another page");
+        Scene second("source of a frame of another page", false, related ? first.page : nullptr);
+        first.Load("<p>1");
+        second.Load("<p>2");
+        second.Turn();
+        Text8 text;
+        WKPageGetSourceForFrame(first.page, WKPageGetMainFrame(second.page), &text, &TakeText);
+        first.Turn();
+        RequireSame(text, related ? "<p>2" : "", __LINE__);
+    }
+}
+
+void TestBytesBeforeTheCommit() {
+    Scene scene("bytes between the policy answer and the commit");
+    scene.ListenToNavigation(true);
+    std::string shown;
+    for (const char* html : {"<p>1", "<p>2"}) {
+        Text8 text;
+        Text8 data;
+        Text8 later;
+        scene.hooks[Policy] = [&](Scene& at) {
+            WKFramePolicyListenerUse(at.listener);
+            WKPageGetSourceForFrame(at.page, WKPageGetMainFrame(at.page), &text, &TakeText);
+            WKFrameGetMainResourceData(WKPageGetMainFrame(at.page), &TakeBytes, &data);
+        };
+        scene.hooks[Commit] = [&](Scene& at) { WKFrameGetMainResourceData(WKPageGetMainFrame(at.page), &TakeBytes, &later); };
+        scene.Load(html);
+        scene.Turn();
+        RequireSame(text, html, __LINE__);
+        RequireSame(data, shown, __LINE__);
+        RequireSame(later, html, __LINE__);
+        shown = html;
+    }
+}
+
+void TestDocumentOfAClosedPage() {
+    Scene scene("the document of a closed page");
+    Scene other("the document of a closed page", false, scene.page);
+    LoadBytes(scene, "hello", "text/plain", nullptr);
+    scene.Turn();
+    const auto& loader = *static_cast<const NKWebKit::Page*>(scene.page)->loader;
+    Require(loader.ShownDocument());
+    std::string before;
+    std::string after;
+    WKPageGetContentsAsString(scene.page, &before, &TakeContents);
+    WKPageClose(scene.page);
+    WKPageGetContentsAsString(scene.page, &after, &TakeContents);
+    scene.Turn();
+    Require(before == "'hello'" && after == "'hello'" && !loader.ShownDocument());
+}
+
+void TestLoadsOfAClosedPage() {
+    const auto countDocuments = [] { return NKWebKit::Dom::AllDocumentsMap().KeyCount(); };
+    RunUntilIdle();
+    const unsigned before = countDocuments();
+    for (const bool waitsForTheClient : {false, true}) {
+        Scene scene("a page closed while it loads");
+        scene.ListenToNavigation(waitsForTheClient);
+        scene.hooks[Start] = [](Scene& at) { WKPageClose(at.page); };
+        scene.Load("<title>x</title>");
+        Require(countDocuments() == before + 1);
+        scene.Turn();
+        Require(WKPageIsClosed(scene.page) != waitsForTheClient);
+        WKPageClose(scene.page);
+        scene.Turn();
+        Require(countDocuments() == before);
+    }
+}
+
+void TestContentsOfPlainText() {
+    constexpr std::tuple<std::string_view, const char*, std::string_view, std::string_view> documents[] = {
+        {"hello"sv, nullptr, "hello"sv, "hello"sv},
+        {"a\nb\n\nc\n"sv, nullptr, "a\nb\n\nc\n"sv, "a\nb\n\nc\n"sv},
+        {"a\r\nb\rc\r\n\r\n"sv, nullptr, "a\nb\nc\n\n"sv, "a\r\nb\rc\r\n\r\n"sv},
+        {"  a   b\tc  \n   "sv, nullptr, "  a   b\tc  \n   "sv, "  a   b\tc  \n   "sv},
+        {"<b>x</b> &amp; &#65; <!-- c -->"sv, nullptr, "<b>x</b> &amp; &#65; <!-- c -->"sv, "<b>x</b> &amp; &#65; <!-- c -->"sv},
+        {"\n\nx"sv, nullptr, "\n\nx"sv, "\n\nx"sv},
+        {"\n"sv, nullptr, "\n"sv, "\n"sv},
+        {"   "sv, nullptr, "   "sv, "   "sv},
+        {"a\0b\0"sv, nullptr, "a\xef\xbf\xbd""b\xef\xbf\xbd"sv, "a\0b\0"sv},
+        {"\xc3\xa9\xe2\x82\xac\xf0\x9d\x84\x9e"sv, "utf-8", "\xc3\xa9\xe2\x82\xac\xf0\x9d\x84\x9e"sv, "\xc3\xa9\xe2\x82\xac\xf0\x9d\x84\x9e"sv},
+        {"\xef\xbb\xbf""ab"sv, "latin1", "ab"sv, "\xef\xbb\xbf""ab"sv},
+        {"a\0b"sv, "utf-16le", "a\xef\xbf\xbd"sv, "a\xef\xbf\xbd"sv},
+        {"caf\xe9 \x80"sv, nullptr, "caf\xc3\xa9 \xe2\x82\xac"sv, "caf\xc3\xa9 \xe2\x82\xac"sv},
+        {"<meta charset=utf-8>\xc3\xa9"sv, nullptr, "<meta charset=utf-8>\xc3\x83\xc2\xa9"sv, "<meta charset=utf-8>\xc3\x83\xc2\xa9"sv},
+        {"<\0?\0x\0m\0l\0"sv, nullptr, "<\xef\xbf\xbd?\xef\xbf\xbdx\xef\xbf\xbdm\xef\xbf\xbdl\xef\xbf\xbd"sv, "<\0?\0x\0m\0l\0"sv},
+        {"\xc0\x80 \xe0\x80 \xf0\x80 \xf4\x90 \xf5\x80 \xed\xa0\x80"sv, "utf-8", "\xef\xbf\xbd\xef\xbf\xbd \xef\xbf\xbd\xef\xbf\xbd \xef\xbf\xbd\xef\xbf\xbd \xef\xbf\xbd\xef\xbf\xbd \xef\xbf\xbd\xef\xbf\xbd \xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd"sv, "\xef\xbf\xbd\xef\xbf\xbd \xef\xbf\xbd\xef\xbf\xbd \xef\xbf\xbd\xef\xbf\xbd \xef\xbf\xbd\xef\xbf\xbd \xef\xbf\xbd\xef\xbf\xbd \xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd"sv},
+        {"\xf0\x9f\x98x\xf0\x9f\x98\x80\xe2\xc3\xa9"sv, "utf-8", "\xef\xbf\xbdx\xf0\x9f\x98\x80\xef\xbf\xbd\xc3\xa9"sv, "\xef\xbf\xbdx\xf0\x9f\x98\x80\xef\xbf\xbd\xc3\xa9"sv},
+        {"\x3d\xd8\x3d\xd8\0\xde""a\0\0\xde"sv, "utf-16", "\xef\xbf\xbd\xf0\x9f\x98\x80""a\xef\xbf\xbd"sv, "\xef\xbf\xbd\xf0\x9f\x98\x80""a\xef\xbf\xbd"sv},
+        {"a\0\x3d\xd8""b"sv, "utf-16", "a\xef\xbf\xbd"sv, "a\xef\xbf\xbd"sv},
+        {"\0\xde\0\xde"sv, "utf-16", "\xef\xbf\xbd\xef\xbf\xbd"sv, "\xef\xbf\xbd\xef\xbf\xbd"sv},
+        {"\xd8\x3d\0a\xd8\x3d\xde\0"sv, "utf-16be", "\xef\xbf\xbd""a\xf0\x9f\x98\x80"sv, "\xef\xbf\xbd""a\xf0\x9f\x98\x80"sv},
+    };
+    for (const auto& [bytes, encoding, contents, source] : documents) {
+        Scene scene("contents of a plain text document");
+        LoadBytes(scene, bytes, "text/plain", encoding);
+        scene.Turn();
+        Text8 answers[2];
+        WKPageGetContentsAsString(scene.page, &answers[0], &TakeText);
+        WKPageGetSourceForFrame(scene.page, WKPageGetMainFrame(scene.page), &answers[1], &TakeText);
+        scene.Turn();
+        RequireSame(answers[0], contents, __LINE__);
+        RequireSame(answers[1], source, __LINE__);
+    }
+    Scene scene("contents of a long text");
+    const std::string text = std::string(65535, 'y') + "\n" + std::string(10, 'z');
+    WKPageLoadPlainTextString(scene.page, Text(text.c_str()).Get());
+    scene.Turn();
+    Text8 answer;
+    WKPageGetContentsAsString(scene.page, &answer, &TakeText);
+    scene.Turn();
+    Require(answer.count == 1 && answer.text == text);
 }
 
 void TestContentQueries() {
@@ -1284,17 +1490,18 @@ void TestContentQueries() {
         scene.Turn();
         return answers;
     };
-    const auto stops = [](const Scene& scene) {
-        return Stopped([&] { WKPageGetContentsAsString(scene.page, nullptr, &TakeAnswer); }) == "WKPageGetContentsAsString not implemented"
-            && Stopped([&] { WKPageRenderTreeExternalRepresentation(scene.page, nullptr, &TakeAnswer); }) == "WKPageRenderTreeExternalRepresentation not implemented";
+    const auto stopsForTree = [](const Scene& scene) {
+        return Stopped([&] { WKPageRenderTreeExternalRepresentation(scene.page, nullptr, &TakeAnswer); }) == "WKPageRenderTreeExternalRepresentation not implemented";
     };
     {
         Scene scene("content queries of a page whose process ends");
         Require(answersOf(scene) == " null '' ''");
         scene.Load("<title>x</title>");
         scene.Turn();
-        Require(answersOf(scene) == " data 0 '' ''" && stops(scene));
+        Require(answersOf(scene) == " data 0 '' ''" && stopsForTree(scene));
+        Require(Stopped([&] { WKPageGetContentsAsString(scene.page, nullptr, &TakeAnswer); }) == "WKPageGetContentsAsString not implemented");
         WKPageGetContentsAsString(scene.page, nullptr, nullptr);
+        WKPageRenderTreeExternalRepresentation(scene.page, nullptr, nullptr);
         std::string answers;
         ask(scene, answers);
         scene.hooks[Terminated] = [&answers](Scene&) { Require(answers == " null '' ''"); };
@@ -1337,6 +1544,44 @@ void TestContentQueries() {
         Require(answers == " null '' ''" && PageText(scene.page).find("title 'y'") != std::string::npos);
     }
     {
+        Scene scene("content queries of a starting process that ends while another page keeps it");
+        Scene other("content queries of a starting process that ends while another page keeps it", false, scene.page);
+        scene.Load("<title>x</title>");
+        other.Load("<title>y</title>");
+        std::string answers;
+        ask(other, answers);
+        WKPageTerminate(scene.page);
+        scene.Turn();
+        scene.Load("<title>z</title>");
+        scene.Turn();
+        Require(answers.empty());
+        other.Load("<title>z</title>");
+        Require(answers == " null '' ''");
+        other.Turn();
+        Require(answers == " null '' ''");
+    }
+    for (const bool loads : {false, true}) {
+        Scene scene("an answer that throws when a process that never started goes away");
+        scene.Load("<title>x</title>");
+        int answers = 0;
+        const auto answer = [](const void*, const void*, void* context) APS5_VABI {
+            ++*static_cast<int*>(context);
+            NotImplemented_nid_no_patch("the answer");
+        };
+        WKPageGetBytecodeProfile(scene.page, &answers, answer);
+        WKPageTerminate(scene.page);
+        if (loads) {
+            scene.Turn();
+            Require(Stopped([&] { scene.Load("<title>y</title>"); }) == "the answer not implemented");
+        } else {
+            Require(Stopped([&] {
+                WKRelease(std::exchange(scene.view, nullptr));
+                scene.Turn();
+            }) == "the answer not implemented");
+        }
+        Require(answers == 1);
+    }
+    {
         Scene scene("content queries of a closed page");
         scene.Load("<title>x</title>");
         scene.Turn();
@@ -1351,7 +1596,9 @@ void TestContentQueries() {
         Scene scene("content queries of a closed page whose process another page keeps");
         Scene other("content queries of a closed page whose process another page keeps", false, scene.page);
         WKPageClose(scene.page);
-        Require(stops(scene) && answersOf(scene) == " data 0 '' ''");
+        std::string contents;
+        WKPageGetContentsAsString(scene.page, &contents, &TakeContents);
+        Require(stopsForTree(scene) && answersOf(scene) == " data 0 '' ''" && contents == "''");
         std::string answers;
         ask(scene, answers);
         WKPageGetContentsAsString(scene.page, &answers, &TakeAnswer);
@@ -1409,6 +1656,46 @@ void TestReleaseWithOpenQuestions() {
             Require(question.answers.empty());
             WKRelease(std::exchange(scene.view, nullptr));
             Require(question.answers == " ''");
+        }
+    }
+}
+
+void TestPageHeldInsideItsLastAnswer() {
+    struct Question {
+        const void* page;
+        int answers;
+    };
+    using Ask = void (*)(const void* page, void* context, WKResultErrorFunction callback);
+    constexpr Ask asks[] = {
+        [](const void* page, void* context, WKResultErrorFunction callback) { WKPageGetBytecodeProfile(page, context, callback); },
+        [](const void* page, void* context, WKResultErrorFunction callback) { WKPageGetSamplingProfilerOutput(page, context, callback); },
+        [](const void* page, void* context, WKResultErrorFunction callback) { WKPageGetSourceForFrame(page, WKPageGetMainFrame(page), context, callback); },
+        [](const void* page, void* context, WKResultErrorFunction callback) { WKPageGetContentsAsString(page, context, callback); },
+    };
+    for (const std::uint32_t sdkVersion : {0x03200001u, 0x06000000u, 0x09000000u}) {
+        const ProgramOf program(sdkVersion);
+        const bool asksRunningProcess = sdkVersion < 0x06000000;
+        for (const auto ask : asks) {
+            if (!asksRunningProcess && ask == asks[2]) continue;
+            Scene scene("a page that is retained and released inside its last answer");
+            WKPageLoadPlainTextString(scene.page, Text("x").Get());
+            if (asksRunningProcess) scene.Turn();
+            Question question{scene.page, 0};
+            ask(scene.page, &question, [](const void*, const void*, void* context) APS5_VABI {
+                auto& [page, answers] = *static_cast<Question*>(context);
+                ++answers;
+                WKRelease(WKRetain(page));
+            });
+            if (!asksRunningProcess) {
+                WKPageTerminate(scene.page);
+                WKPageClose(scene.page);
+                scene.Turn();
+            }
+            Require(question.answers == 0);
+            WKRelease(std::exchange(scene.view, nullptr));
+            Require(question.answers == 1);
+            scene.Turn();
+            Require(question.answers == 1);
         }
     }
 }
@@ -2211,7 +2498,6 @@ void TestCallsThatStop() {
         Require(Stopped([&] { WKPageHasVerticalScrollbar(scene.page); }) == "WKPageHasVerticalScrollbar not implemented");
         Require(Stopped([&] { WKPageIsPinnedToTopSide(scene.page); }) == "WKPageIsPinnedToTopSide not implemented");
         Require(Stopped([&] { WKPageGetContentsAsString(scene.page, nullptr, &TakeAnswer); }) == "WKPageGetContentsAsString not implemented");
-        Require(Stopped([&] { WKFrameGetWebArchive(WKPageGetMainFrame(scene.page)); }) == "WKFrameGetWebArchive not implemented");
         Require(Stopped([&] { WKPageSetCustomTextEncodingName(scene.page, Text("utf-8").Get()); }) == "WKPageSetCustomTextEncodingName not implemented");
         Require(WKPageGetPageCount(scene.page) == 0);
         WKPageSetPaginationMode(scene.page, 1);
@@ -2237,7 +2523,10 @@ void TestCallsThatStop() {
         WKPageGroupAddUserStyleSheet(group, Text(source.c_str()).Get(), nullptr, nullptr, nullptr, 0);
         WKPageLoadPlainTextString(scene.page, Text("x").Get());
         ExpectEvents(Stopped([&] { scene.Turn(); }), reason.empty() ? "no error" : "NKWebKit page load: a user style sheet with the style text " + reason + " not implemented", __LINE__);
-        if (reason.empty()) continue;
+        if (reason.empty()) {
+            Require(Stopped([&] { WKPageGetContentsAsString(scene.page, nullptr, &TakeAnswer); }) == "WKPageGetContentsAsString not implemented");
+            continue;
+        }
         WKPageGroupRemoveAllUserStyleSheets(group);
         WKPageLoadPlainTextString(scene.page, Text("x").Get());
         scene.Turn();
@@ -2385,6 +2674,24 @@ void TestProgramOfWebKit616() {
         scene.Turn();
         RequireEvents(scene, std::string(kLoadCall) + "\npolicy" + load);
     }
+}
+
+void TestPageOfAnyProgram() {
+    constexpr std::string_view html = "<meta name=viewport content='width=320'><title>x</title><p>y";
+    Scene scene("a page of a program of any WebKit");
+    scene.Load(html.data());
+    scene.Turn();
+    Text8 text;
+    Text8 data;
+    WKPageGetSourceForFrame(scene.page, WKPageGetMainFrame(scene.page), &text, &TakeText);
+    WKFrameGetMainResourceData(WKPageGetMainFrame(scene.page), &TakeBytes, &data);
+    scene.Turn();
+    RequireSame(text, html, __LINE__);
+    RequireSame(data, html, __LINE__);
+    Require(PageText(scene.page) == "active 'H/a' prov - comm 'H/a' pend - title 'x' prog 1.00 | frame finished url 'H/a' prov - title 'x' type 'text/html'");
+    WKPageLoadPlainTextString(scene.page, Text("<b>").Get());
+    scene.Turn();
+    Require(ContentsOf(scene.page) == "'<b>'");
 }
 
 struct Asked {
@@ -2562,6 +2869,40 @@ void TestProgramOfWebKit610() {
         RequireEvents(other, "\n. wLoad wAct wProg dProg dAct dLoad\nterminated\n. wTitle wLoad wAct wSec wProg dProg dSec dAct dLoad dTitle");
     }
     {
+        Scene scene("questions about a document in a program of WebKit 610");
+        Asked source{scene, "source"}, bytes{scene, "bytes"}, resource{scene, "resource"}, archive{scene, "archive"};
+        scene.Load("<p>1");
+        scene.Turn();
+        scene.TakeEvents();
+        const Owned frame(WKRetain(WKPageGetMainFrame(scene.page)));
+        const Owned address = Address("https://example.test/a");
+        const auto ask = [&] {
+            WKPageGetSourceForFrame(scene.page, frame.Get(), &source, &Asked::Answered);
+            WKFrameGetMainResourceData(frame.Get(), &Asked::Answered, &bytes);
+            WKFrameGetResourceData(frame.Get(), address.Get(), &Asked::Answered, &resource);
+            WKFrameGetWebArchive(frame.Get(), &Asked::Answered, &archive);
+        };
+        const std::string noAnswers = "\nsource '' '' 0 '' ''\nbytes null '' 0 '' ''\nresource null '' 0 '' ''\narchive null '' 0 '' ''";
+        ask();
+        RequireEvents(scene, "");
+        scene.Turn();
+        RequireEvents(scene, "\nsource '<p>1'\nbytes data 4\nresource data 0\narchive data 0");
+        scene.Load("<p>23");
+        scene.hooks[Start] = [&](Scene&) { ask(); };
+        scene.Turn();
+        const auto events = scene.TakeEvents();
+        const auto ended = events.find("\nsource '' '' 0 '' ''");
+        Require(ended != std::string::npos && ended < events.find("\ncommit"));
+        Require(events.find("\nbytes data 5\nresource data 0\narchive data 0") != std::string::npos);
+        ask();
+        WKPageClose(scene.page);
+        RequireEvents(scene, noAnswers);
+        ask();
+        RequireEvents(scene, noAnswers);
+        scene.Turn();
+        RequireEvents(scene, "");
+    }
+    {
         Scene scene("close with open questions in a program of WebKit 610");
         Questions questions(scene);
         scene.Load("<title>x</title>");
@@ -2651,13 +2992,17 @@ int main() {
     Require(!_ZN3WTF13isMainRunLoopEv());
     WKRunLoopInitializeMain();
     Require(_ZN3WTF13isMainRunLoopEv());
+    for (const std::uint32_t sdkVersion : {0x03200001u, 0x09000000u, 0x06000000u}) {
+        const ProgramOf program(sdkVersion);
+        TestPageOfAnyProgram();
+    }
     TestFirstPage();
-    TestPlainPages();
     TestSeveralLoads();
+    TestDocumentsThatNeedNothing();
+    TestPlainPages();
     TestCertificateInfo();
     TestTitles();
     TestDocumentsThatStop();
-    TestDocumentsThatNeedNothing();
     TestPreferencesDecideWhatStops();
     TestData();
     TestDeclaredEncodings();
@@ -2671,6 +3016,12 @@ int main() {
     TestRelatedPages();
     TestContentQueries();
     TestReleaseWithOpenQuestions();
+    TestPageHeldInsideItsLastAnswer();
+    TestSourceAndBytes();
+    TestBytesBeforeTheCommit();
+    TestDocumentOfAClosedPage();
+    TestLoadsOfAClosedPage();
+    TestContentsOfPlainText();
     TestTerminate();
     TestCallsWhileAPageWaitsForAProcess();
     TestListenerReplacedWhileItAnswers();

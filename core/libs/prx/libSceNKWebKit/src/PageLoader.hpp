@@ -87,7 +87,7 @@ struct WebProcess {
     WebProcess() = default;
     WebProcess(const WebProcess&) = delete;
     WebProcess& operator=(const WebProcess&) = delete;
-    ~WebProcess() { answerOpenQuestions(); }
+    ~WebProcess();
 
     bool launched = false;
     bool running = false;
@@ -101,14 +101,13 @@ struct WebProcess {
 
     std::uint64_t Ask(Answer answer);
     void AnswerQuestion(std::uint64_t question);
+    void AnswerOpenQuestions();
     void End();
     void MaybeShutDown() {
         if (pages.empty() && shutdownPreventingScopes == 0) End();
     }
 
 private:
-    void answerOpenQuestions();
-
     std::map<std::uint64_t, Answer> openQuestions;
     std::uint64_t lastQuestion = 0;
 };
@@ -125,6 +124,8 @@ struct DocumentLoad {
 
 class PageLoader {
 public:
+    using DocumentAnswer = std::function<void(bool isFromWebPage, const DocumentLoad* document)>;
+
     PageLoader(Page& page, std::shared_ptr<WebProcess> process);
     PageLoader(const PageLoader&) = delete;
     PageLoader& operator=(const PageLoader&) = delete;
@@ -140,7 +141,12 @@ public:
     void Close();
     void Terminate();
     void RequireNoWebPage(const char* function) const;
+    static void RequireTextDocument(const DocumentLoad& document, bool hasUserStyle, const char* function);
     void AskWebPage(WebProcess::Answer answer, bool endsWithCommit);
+    void AskForDocument(const PageLoader* shown, DocumentAnswer answer);
+    void AskForCommittedDocument(DocumentAnswer answer);
+    bool HasReadableWebPage() const;
+    const DocumentLoad* ShownDocument() const { return link->document.get(); }
     void AskWebPageForText(std::function<void()> answerEmpty, const char* function);
     void RequireNoDocument(const char* function) const;
     void RequireNoRenderTree(const char* function) const;
