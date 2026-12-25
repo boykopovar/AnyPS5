@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <source_location>
 #include <stdexcept>
 #include <string>
@@ -922,7 +923,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u, 71u, 72u, 73u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 84u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u, 71u, 72u, 73u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 85u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1397,7 +1398,7 @@ void VerifySingleSampleVersion63() {
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
         }
     }
-    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{70u, 3u}, std::pair{75u, 3u}, std::pair{84u, 3u}}) {
+    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{70u, 3u}, std::pair{75u, 3u}, std::pair{85u, 3u}}) {
         auto invalid = first;
         invalid[4] = version;
         invalid[ditherByte] = dither;
@@ -1644,11 +1645,96 @@ void VerifyDescriptorLimits() {
     Require(serializer.Serialize(replay.request) == encoded);
 }
 
+void VerifyFloat32FlushExcludesFloat16Modes() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    const bool writesLimits = PipelineSpecialization::RuntimeDescriptorFields(true);
+    const DescriptorTargetLimits limits{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u, 0x00f0e0d0c0b0a090ull};
+    std::vector<std::uint8_t> limitTail;
+    for (std::uint32_t value = 1u; value <= 24u; ++value) {
+        for (std::uint32_t byte = 0u; byte < 4u; ++byte) limitTail.push_back(static_cast<std::uint8_t>(value >> (8u * byte)));
+    }
+    for (std::uint32_t byte = 0u; byte < 8u; ++byte) limitTail.push_back(static_cast<std::uint8_t>(limits.missingPlaceholderHeaps >> (8u * byte)));
+    for (const std::optional<bool> gcn : {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+        for (const auto [heap, fragmentSubgroups] : {std::pair{false, true}, std::pair{true, true}, std::pair{false, false}}) {
+            for (const bool emulated : {false, true}) {
+                RecompileRequest request{};
+                request.target.float32FlushToZero = true;
+                request.target.splitWaveGroups = emulated;
+                request.target.bindlessImages = heap;
+                request.target.bindlessFragmentSubgroups = fragmentSubgroups;
+                request.gcnGuestShaders = gcn;
+                if (emulated) {
+                    request.graphics = GraphicsCompileContext{};
+                    request.graphics->emulateBarycentrics = true;
+                }
+                const auto intact = [&](const DeserializedRequest& replay, bool flag, bool limited) {
+                    Require(replay.request.target.float32FlushExcludesFloat16Modes == flag && replay.request.target.float32FlushToZero && replay.request.target.splitWaveGroups == emulated && replay.request.gcnGuestShaders == gcn);
+                    Require(replay.request.target.bindlessImages == heap && replay.request.target.bindlessFragmentSubgroups == fragmentSubgroups && replay.request.target.descriptorLimits == (limited ? std::optional{limits} : std::nullopt));
+                    Require(replay.request.graphics.has_value() == emulated && (!emulated || replay.request.graphics->emulateBarycentrics));
+                };
+                const bool heapOptions = heap || !fragmentSubgroups;
+                const std::uint8_t clearVersion = heapOptions ? (gcn.has_value() ? 82u : 74u) : (gcn.has_value() ? 69u : 68u);
+                const auto clear = DecodeBase64(serializer.Serialize(request));
+                Require(clear[4] == clearVersion);
+                request.target.float32FlushExcludesFloat16Modes = true;
+                const auto encoded = serializer.Serialize(request);
+                const auto replay = serializer.Deserialize(encoded);
+                intact(replay, true, false);
+                Require(serializer.Serialize(replay.request) == encoded);
+                const auto bytes = DecodeBase64(encoded);
+                const auto flag = bytes.size() - (emulated ? 2u : 1u);
+                const auto options = flag - 4u;
+                Require(bytes[4] == Float32FlushOptionRequestVersion && bytes.size() == clear.size() + 2u + (gcn.has_value() ? 0u : 1u) + (heapOptions ? 0u : 2u));
+                Require(bytes[flag] == 1u && bytes[options + 3u] == 0u && bytes[options + 2u] == (fragmentSubgroups ? 1u : 0u) && bytes[options + 1u] == (heap ? 1u : 0u));
+                Require(bytes[options] == (gcn.has_value() ? (*gcn ? 2u : 1u) : 0u) && bytes[options - 1u] == (emulated ? 1u : 0u));
+                Require(!emulated || bytes.back() == 1u);
+                auto limited = bytes;
+                limited[options + 3u] = 1u;
+                limited.insert(limited.begin() + static_cast<std::ptrdiff_t>(flag), limitTail.begin(), limitTail.end());
+                intact(serializer.Deserialize(EncodeBase64(limited)), true, true);
+                request.target.descriptorLimits = limits;
+                Require(DecodeBase64(serializer.Serialize(request)) == (writesLimits ? limited : bytes));
+                for (const auto& [written, end] : {std::pair{bytes, flag}, std::pair{limited, flag + limitTail.size()}}) {
+                    auto truncated = written;
+                    truncated.resize(end);
+                    bool rejected = false;
+                    try {
+                        static_cast<void>(serializer.Deserialize(EncodeBase64(truncated)));
+                    } catch (const std::runtime_error& error) {
+                        rejected = std::string_view(error.what()) == "RequestSerializer: truncated data";
+                    }
+                    Require(rejected);
+                }
+                auto older = bytes;
+                older.erase(older.begin() + static_cast<std::ptrdiff_t>(flag));
+                older.erase(older.begin() + static_cast<std::ptrdiff_t>(options + 3u));
+                older[4] = 82u;
+                const auto legacy = serializer.Deserialize(EncodeBase64(older));
+                intact(legacy, false, false);
+                Require(DecodeBase64(serializer.Serialize(legacy.request)) == clear);
+                if (!heapOptions) older.erase(older.begin() + static_cast<std::ptrdiff_t>(options + 1u), older.begin() + static_cast<std::ptrdiff_t>(options + 3u));
+                if (!gcn.has_value()) older.erase(older.begin() + static_cast<std::ptrdiff_t>(options));
+                older[4] = clearVersion;
+                Require(older == clear);
+                auto olderLimited = limited;
+                olderLimited.erase(olderLimited.begin() + static_cast<std::ptrdiff_t>(flag + limitTail.size()));
+                olderLimited.erase(olderLimited.begin() + static_cast<std::ptrdiff_t>(options + 3u));
+                olderLimited[4] = DescriptorLimitsRequestVersion;
+                intact(serializer.Deserialize(EncodeBase64(olderLimited)), false, true);
+                request.target.float32FlushExcludesFloat16Modes = false;
+                Require(DecodeBase64(serializer.Serialize(request)) == (writesLimits ? olderLimited : clear));
+            }
+        }
+    }
+}
+
 int main() {
     VerifyDescriptorLimits();
     VerifyBindlessGcnGuestShaders();
     VerifyBindlessTargetFlags();
     VerifyGcnGuestShadersOption();
+    VerifyFloat32FlushExcludesFloat16Modes();
     VerifySplitState();
     VerifySampleContexts();
     VerifyReplayOptions();
