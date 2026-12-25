@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "ControlFlow/GraphBuilder.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/RelocationRuns.hpp"
@@ -364,6 +365,7 @@ void Driver::applyShaderDataPatches(DispatchVariant& variant) {
     for (const auto& [binding, word, value] : variant.descriptorPatches) {
         if (binding < rebased->bindings.size() && word < rebased->bindings[binding].guestDescriptor.size()) rebased->bindings[binding].guestDescriptor[word] = value;
     }
+    Graphics::ShaderResources::ShareDrawKeyForDataPatch(*variant.compiled, *rebased, variant.descriptorPatches);
     variant.compiled = std::move(rebased);
     variant.shaderDataPatches.clear();
     variant.descriptorPatches.clear();
@@ -373,7 +375,9 @@ void Driver::patchForwardedWord(ShaderRecompiler::RecompileResult& result, std::
     const auto at = static_cast<std::size_t>(slot) * sizeof(std::uint32_t);
     if (at + sizeof(std::uint32_t) <= result.pushConstants.size()) std::memcpy(result.pushConstants.data() + at, &value, sizeof(value));
     for (auto& binding : result.bindings) {
-        if (binding.role == ShaderRecompiler::DescriptorRole::ShaderData && slot < binding.guestDescriptor.size()) binding.guestDescriptor[slot] = value;
+        if (binding.role != ShaderRecompiler::DescriptorRole::ShaderData || slot >= binding.guestDescriptor.size()) continue;
+        if (binding.guestDescriptor[slot] != value && !Graphics::ShaderResources::MovableBuffers()) result.drawKeyMemo = {};
+        binding.guestDescriptor[slot] = value;
     }
 }
 

@@ -4067,6 +4067,14 @@ bool DataRole(ShaderRecompiler::DescriptorRole role) {
     return role == ShaderRecompiler::DescriptorRole::ShaderData || role == ShaderRecompiler::DescriptorRole::FlattenedSrt;
 }
 
+std::array<std::uint32_t, 4> BufferKeyWords(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) {
+    const auto* words = binding.guestDescriptor.data() + element * 4u;
+    const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
+    const bool empty = words[2] == 0 || (words[0] == 0 && (words[1] & 0xffffu) == 0);
+    if (written || empty) return {words[0], words[1], words[2], words[3]};
+    return {0u, words[1] & 0xffff0000u, 0u, words[3]};
+}
+
 // The largest data buffer vkCmdUpdateBuffer refreshes; a template with a bigger one is not reused.
 constexpr std::size_t MaxRefreshBytes = 65536;
 
@@ -4260,11 +4268,7 @@ void VisitContentKey(const CompiledShader& shader, bool dataWords, bool movableB
         }
         if (movableBuffers && binding.role == ShaderRecompiler::DescriptorRole::GuestBuffers && binding.guestDescriptor.size() == static_cast<std::size_t>(binding.count) * 4u) {
             for (std::uint32_t element = 0; element < binding.count; ++element) {
-                const auto* words = binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4u;
-                const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
-                const bool empty = words[2] == 0 || (words[0] == 0 && (words[1] & 0xffffu) == 0);
-                if (written || empty) { for (std::uint32_t index = 0; index < 4u; ++index) visit(words[index]); }
-                else { for (const auto word : {0u, words[1] & 0xffff0000u, 0u, words[3]}) visit(word); }
+                for (const auto word : BufferKeyWords(binding, element)) visit(word);
             }
         } else if (binding.role == ShaderRecompiler::DescriptorRole::ImageTableMap && binding.guestDescriptor.size() > CompactTableKeyWords) {
             TableKeyHash hash;
@@ -4300,6 +4304,36 @@ void VisitContentKey(const CompiledShader& shader, bool dataWords, bool movableB
         visit(static_cast<std::uint32_t>(binding.bufferReadExtent.size()));
         for (const auto extent : binding.bufferReadExtent) visit(extent);
     }
+}
+
+bool ShaderResources::MovableBuffers() {
+    static const bool enabled = std::getenv("APS5_NO_MOVED_BUFFER_TEMPLATES") == nullptr;
+    return enabled;
+}
+
+void ShaderResources::ShareDrawKeyForDataPatch(const ShaderRecompiler::RecompileResult& source, ShaderRecompiler::RecompileResult& patched, std::span<const std::array<std::uint32_t, 3>> descriptorPatches) {
+    if (source.drawKeyMemo.raw.load(std::memory_order_acquire) == nullptr) return;
+    const auto stored = source.drawKeyMemo.words.load(std::memory_order_acquire);
+    if (!stored || source.bindings.size() != patched.bindings.size()) return;
+    if (!MovableBuffers()) {
+        for (std::size_t i = 0; i < source.bindings.size(); ++i) {
+            if (source.bindings[i].guestDescriptor != patched.bindings[i].guestDescriptor) return;
+        }
+    } else {
+        for (const auto& patch : descriptorPatches) {
+            const auto binding = patch[0];
+            const auto word = patch[1];
+            if (binding >= source.bindings.size()) continue;
+            const auto& before = source.bindings[binding];
+            const auto& after = patched.bindings[binding];
+            if (before.guestDescriptor.size() != after.guestDescriptor.size()) return;
+            if (word >= before.guestDescriptor.size() || before.guestDescriptor[word] == after.guestDescriptor[word] || DataRole(before.role)) continue;
+            if (before.role != ShaderRecompiler::DescriptorRole::GuestBuffers || before.guestDescriptor.size() != static_cast<std::size_t>(before.count) * 4u) return;
+            if (BufferKeyWords(before, word / 4u) != BufferKeyWords(after, word / 4u)) return;
+        }
+    }
+    patched.drawKeyMemo.words.store(stored, std::memory_order_relaxed);
+    patched.drawKeyMemo.raw.store(stored.get(), std::memory_order_release);
 }
 
 std::vector<std::uint32_t> ShaderResources::ContentKey(const CompiledShader& shader, bool dataWords, bool movableBuffers) {

@@ -468,6 +468,8 @@ public:
     static std::vector<std::uint32_t> ContentKey(const CompiledShader& shader, bool dataWords = true, bool movableBuffers = false);
     static void AppendContentKey(const CompiledShader& shader, bool dataWords, bool movableBuffers, std::vector<std::uint32_t>& key);
     static bool DiffContentKeys(std::span<const std::uint32_t> previous, std::span<const std::uint32_t> key, bool draw, ContentKeyDiff& diff);
+    static bool MovableBuffers();
+    static void ShareDrawKeyForDataPatch(const ShaderRecompiler::RecompileResult& source, ShaderRecompiler::RecompileResult& patched, std::span<const std::array<std::uint32_t, 3>> descriptorPatches = {});
     // Records the shader's ShaderData and FlattenedSrt words into this object's data buffers
     // (vkCmdUpdateBuffer, a transfer write the caller's pre-dispatch barrier makes visible; a
     // buffer already holding the words is left alone). Returns whether anything was recorded. With

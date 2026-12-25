@@ -1514,11 +1514,6 @@ std::uint32_t CachedFragmentOutputs(const Context& context, std::span<const Comp
 // draw), so a target or index ring that moves per frame does not miss on every draw. That guards a
 // workload with such rings; in the profiled menu stage every draw was DRAW_INDEX_AUTO (index range
 // 0) onto one fixed target, so its misses come from the stages' descriptor words themselves.
-bool MovableBuffers() {
-    static const bool enabled = std::getenv("APS5_NO_MOVED_BUFFER_TEMPLATES") == nullptr;
-    return enabled;
-}
-
 void FillDrawResourceKey(const Context& context, std::span<const CompiledShader> shaders, const ColorTarget& target, std::uint32_t colorAttachments, std::uint64_t indexAddress, std::uint64_t indexBytes, bool ranges, ResourceCache::Key& key) {
     key.clear();
     if (key.capacity() < 256) key.reserve(256);
@@ -1541,7 +1536,7 @@ void FillDrawResourceKey(const Context& context, std::span<const CompiledShader>
             memo.raw.store(words.get(), std::memory_order_release);
             key.insert(key.end(), words->begin(), words->end());
         } else {
-            ShaderResources::AppendContentKey(shader, true, MovableBuffers(), key);
+            ShaderResources::AppendContentKey(shader, true, ShaderResources::MovableBuffers(), key);
             if (raw == nullptr) {
                 const std::vector<std::uint32_t>* expectedRaw = nullptr;
                 static_cast<void>(memo.raw.compare_exchange_strong(expectedRaw, seenOnce, std::memory_order_acq_rel));

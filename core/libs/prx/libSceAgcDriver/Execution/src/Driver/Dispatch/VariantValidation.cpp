@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "Optimization/SrtWalker.hpp"
@@ -77,6 +78,7 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::patchDataWords(
     for (std::size_t k = 0; k < variant.dataPositions.size(); ++k) {
         if (variant.dataSlots[k] < descriptor.size()) descriptor[variant.dataSlots[k]] = words[variant.dataPositions[k]];
     }
+    if (patched->bindings[variant.flatBinding].role == ShaderRecompiler::DescriptorRole::FlattenedSrt) Graphics::ShaderResources::ShareDrawKeyForDataPatch(*variant.compiled, *patched);
     return patched;
 }
 
