@@ -3,21 +3,10 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
-#include <vector>
 
+#include "ManagerInternal.hpp"
 #include "prx/Party/Party.hpp"
 #include "prx/libc/include/General.hpp"
-
-struct PartyLocalUser {
-    std::string entityId;
-    std::string titlePlayerEntityToken;
-};
-
-struct PartyManagerState {
-    std::string titleId;
-    std::vector<std::unique_ptr<PartyLocalUser>> localUsers;
-    std::vector<const PartyLocalUser*> localUserHandles;
-};
 
 namespace {
 
