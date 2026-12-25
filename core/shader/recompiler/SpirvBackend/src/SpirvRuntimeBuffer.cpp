@@ -7,6 +7,7 @@
 #include "PipelineSpecialization.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
+#include <spirv/unified1/GLSL.std.450.h>
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -441,7 +442,8 @@ std::uint32_t boundElements(SpirvEmitterState& state, std::uint32_t block, std::
     const auto length = state.module.AllocateId();
     state.module.AddFunction(spv::OpArrayLength, TypeU32(state), length, block, 0u);
     if (!state.exactRobustLoads) return length;
-    return Select(state, TypeU32(state), nonzero(state, length), length, ConstantU32(state, addressableElements));
+    const auto last = Binary(state, spv::OpISub, TypeU32(state), length, ConstantU32(state, 1u));
+    return EmitAddU32(state, EmitGlsl<GLSLstd450UMin, IrType::U32>(state, last, ConstantU32(state, addressableElements - 1u)), ConstantU32(state, 1u));
 }
 
 std::uint32_t withoutWrap(SpirvEmitterState& state, std::uint32_t guest, std::uint32_t descriptorByte) {
@@ -608,7 +610,7 @@ std::uint32_t byteBuffers(SpirvEmitterState& state) {
     state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationDescriptorSet, state.fragmentDescriptorSet && stage == IrShaderStage::Pixel ? RuntimeAbi::FragmentDescriptorSet : RuntimeAbi::DescriptorSet);
     state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationBinding, NativeBinding(stage, DescriptorBindingKind::Buffers));
     state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationAliased);
-    if (state.storageBufferU64Variable == 0u && state.storageBufferCoherentVariable == 0u) state.module.AddAnnotation(spv::OpDecorate, state.storageBufferVariable, spv::DecorationAliased);
+    if (!state.program.Info().bdaWrites && state.storageBufferU64Variable == 0u && state.storageBufferCoherentVariable == 0u) state.module.AddAnnotation(spv::OpDecorate, state.storageBufferVariable, spv::DecorationAliased);
     if (state.requirements.coherentBuffers) state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationCoherent);
     state.storageBufferU8Variable = variable;
     return variable;
@@ -755,6 +757,10 @@ std::array<std::uint32_t, 4> storeChannels(SpirvValueEmitContext& context, const
         result[1] = pick(xIsX, pick(pair, slots[1], slots[3]), pick(neither, slots[3], slots[0]));
         return result;
     }
+    if (info.componentCount == 3u) {
+        for (std::uint32_t component = 0; component < 3u; ++component) result[component] = storeChannelSource(context, selectors[component], slots, one, false);
+        return result;
+    }
     if (info.componentCount == 4u) {
         const auto own = equal(state, selectors[1], constant(5u));
         for (std::uint32_t component = 0; component < 4u; ++component) {
@@ -778,13 +784,12 @@ std::array<std::uint32_t, 4> storeChannelsRuntime(SpirvValueEmitContext& context
     const auto pair = both(state, yNames, zConstant);
     const auto neither = both(state, Unary(state, spv::OpLogicalNot, boolean, yNames), zConstant);
     const std::array<std::uint32_t, 2> two{pick(xIsX, slots[0], pick(neither, slots[0], pick(pair, slots[1], slots[3]))), pick(xIsX, pick(pair, slots[1], slots[3]), pick(neither, slots[3], slots[0]))};
-    const auto own = equal(state, selectors[1], constant(5u));
     const auto isOne = equal(state, count, constant(1u));
     const auto isTwo = equal(state, count, constant(2u));
-    const auto isFour = equal(state, count, constant(4u));
+    const auto reversed = both(state, equal(state, count, constant(4u)), Binary(state, spv::OpINotEqual, boolean, selectors[1], constant(5u)));
     std::array<std::uint32_t, 4> result{};
     for (std::uint32_t component = 0; component < 4u; ++component) {
-        auto value = pick(isFour, pick(own, storeChannelSource(context, selectors[component], slots, one, false), storeChannelSource(context, selectors[3u - component], slots, one, true)), slots[component]);
+        auto value = pick(reversed, storeChannelSource(context, selectors[3u - component], slots, one, true), storeChannelSource(context, selectors[component], slots, one, false));
         if (component < 2u) value = pick(isTwo, two[component], value);
         if (component == 0u) value = pick(isOne, pick(xIsX, slots[0], slots[3]), value);
         result[component] = value;
@@ -824,16 +829,15 @@ std::uint32_t formatted(SpirvValueEmitContext& context, const IrValue& instructi
             auto packed = ConstantU32(state, 0u);
             std::array<std::uint32_t, 4> slots{};
             for (std::uint32_t component = 0; component < 4u; ++component) slots[component] = component < components ? values[component] : ConstantU32(state, 0u);
-            const bool dstSel = !memory.typed && !memory.d16 && (info.componentCount == 1u || info.componentCount == 2u || info.componentCount == 4u);
             auto channels = slots;
-            if (dstSel) {
+            if (!memory.typed) {
                 std::array<std::uint32_t, 4> channelSelectors{};
                 for (std::uint32_t index = 0; index < 4u; ++index) channelSelectors[index] = field(state, resource.word3, index * 3u, 3u);
                 const bool integer = info.type == SpirvFormatComponentType::Uint || info.type == SpirvFormatComponentType::Sint;
-                channels = storeChannels(context, info, channelSelectors, slots, ConstantU32(state, integer ? 1u : 0x3f800000u));
+                channels = storeChannels(context, info, channelSelectors, slots, ConstantU32(state, integer ? 1u : memory.d16 ? 0x3c00u : 0x3f800000u));
             }
             for (std::uint32_t component = 0; component < info.componentCount; ++component) {
-                const auto encoded = component >= components && !dstSel ? ConstantU32(state, 0u) : memory.d16 ? EmitD16StoreComponent(state, info, component, channels[component]) : EmitFormatStoreComponent(state, info, component, channels[component]);
+                const auto encoded = memory.typed && component >= components ? ConstantU32(state, 0u) : memory.d16 ? EmitD16StoreComponent(state, info, component, channels[component]) : EmitFormatStoreComponent(state, info, component, channels[component]);
                 if (info.packedBitfield) {
                     packed = EmitOrU32(state, packed, Binary(state, spv::OpShiftLeftLogical, u32, EmitAndConstant(state, encoded, (1u << info.componentBits[component]) - 1u), ConstantU32(state, info.componentBitOffset[component])));
                 } else {
@@ -964,36 +968,31 @@ std::uint32_t genericFormattedStore(SpirvValueEmitContext& context, const IrValu
     const auto values = storeValues(state, data, components);
     std::array<std::uint32_t, 4> slots{};
     for (std::uint32_t component = 0; component < 4u; ++component) slots[component] = component < components ? values[component] : constant(0u);
-    auto channels = slots;
-    if (!memory.d16) {
-        std::array<std::uint32_t, 4> selectors{};
-        for (std::uint32_t index = 0; index < 4u; ++index) selectors[index] = field(state, resource.word3, index * 3u, 3u);
-        const auto integer = Binary(state, spv::OpLogicalOr, boolean, equal(state, type, constant(static_cast<std::uint32_t>(SpirvFormatComponentType::Uint))), equal(state, type, constant(static_cast<std::uint32_t>(SpirvFormatComponentType::Sint))));
-        const auto one = Select(state, u32, integer, constant(1u), constant(0x3f800000u));
-        channels = storeChannelsRuntime(context, componentCount, one, selectors, slots);
-    }
+    std::array<std::uint32_t, 4> selectors{};
+    for (std::uint32_t index = 0; index < 4u; ++index) selectors[index] = field(state, resource.word3, index * 3u, 3u);
+    const auto integer = Binary(state, spv::OpLogicalOr, boolean, equal(state, type, constant(static_cast<std::uint32_t>(SpirvFormatComponentType::Uint))), equal(state, type, constant(static_cast<std::uint32_t>(SpirvFormatComponentType::Sint))));
+    const auto one = Select(state, u32, integer, constant(1u), constant(memory.d16 ? 0x3c00u : 0x3f800000u));
+    const auto channels = storeChannelsRuntime(context, componentCount, one, selectors, slots);
     EmitIfCondition(state, inBounds, [&] {
         std::array<std::uint32_t, 4> encoded{};
         auto packedValue = constant(0u);
         for (std::uint32_t component = 0; component < 4u; ++component) {
             encoded[component] = constant(0u);
-            if (!memory.d16 || component < components) {
-                std::vector<std::pair<SpirvFormatComponentType, std::uint32_t>> conversions;
-                for (std::uint32_t index = 1u; index <= formats; ++index) {
-                    const auto info = GetFormatInfo(static_cast<IrBufferFormat>(index));
-                    if (component >= info.componentCount) continue;
-                    const std::pair<SpirvFormatComponentType, std::uint32_t> key{info.type, info.componentBits[component]};
-                    if (std::find(conversions.begin(), conversions.end(), key) == conversions.end()) conversions.push_back(key);
-                }
-                for (const auto& [conversionType, conversionBits] : conversions) {
-                    SpirvBufferFormatInfo info{};
-                    info.type = conversionType;
-                    info.componentCount = 1u;
-                    info.componentBits[0] = conversionBits;
-                    const auto value = memory.d16 ? EmitD16StoreComponent(state, info, 0u, channels[component]) : EmitFormatStoreComponent(state, info, 0u, channels[component]);
-                    const auto matches = both(state, equal(state, type, constant(static_cast<std::uint32_t>(conversionType))), equal(state, bits[component], constant(conversionBits)));
-                    encoded[component] = Select(state, u32, matches, value, encoded[component]);
-                }
+            std::vector<std::pair<SpirvFormatComponentType, std::uint32_t>> conversions;
+            for (std::uint32_t index = 1u; index <= formats; ++index) {
+                const auto info = GetFormatInfo(static_cast<IrBufferFormat>(index));
+                if (component >= info.componentCount) continue;
+                const std::pair<SpirvFormatComponentType, std::uint32_t> key{info.type, info.componentBits[component]};
+                if (std::find(conversions.begin(), conversions.end(), key) == conversions.end()) conversions.push_back(key);
+            }
+            for (const auto& [conversionType, conversionBits] : conversions) {
+                SpirvBufferFormatInfo info{};
+                info.type = conversionType;
+                info.componentCount = 1u;
+                info.componentBits[0] = conversionBits;
+                const auto value = memory.d16 ? EmitD16StoreComponent(state, info, 0u, channels[component]) : EmitFormatStoreComponent(state, info, 0u, channels[component]);
+                const auto matches = both(state, equal(state, type, constant(static_cast<std::uint32_t>(conversionType))), equal(state, bits[component], constant(conversionBits)));
+                encoded[component] = Select(state, u32, matches, value, encoded[component]);
             }
             const auto mask = Binary(state, spv::OpISub, u32, Binary(state, spv::OpShiftLeftLogical, u32, constant(1u), EmitAndConstant(state, bits[component], 31u)), constant(1u));
             const auto masked = Binary(state, spv::OpBitwiseAnd, u32, encoded[component], mask);

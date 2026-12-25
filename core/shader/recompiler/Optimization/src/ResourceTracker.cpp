@@ -6,6 +6,7 @@
 #include "IntermediateRepresentation/IrBuilder.hpp"
 #include "Optimization/SrtWalker/SrtInstructionPredicates.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 
 #include <algorithm>
 #include <array>
@@ -124,52 +125,112 @@ std::uint32_t possibleU32Bits(const IrValue* value) {
     return possibleU32BitsDepth(value, 8u);
 }
 
-std::uint32_t possibleU32UpperBoundDepth(const IrValue* value, std::uint32_t depth) {
+enum class UpperSentinel : std::uint8_t {
+    None,
+    AllOnes,
+    Any,
+};
+
+struct U32UpperBound {
+    std::uint32_t value;
+    UpperSentinel sentinel;
+};
+
+U32UpperBound possibleU32UpperBoundDepth(const IrValue* value, std::uint32_t depth) {
     value = value->Resolve();
     if (value->HasImmediate()) {
-        return value->Type() == IrType::U32 ? value->ImmediateU32() : std::numeric_limits<std::uint32_t>::max();
+        return {value->Type() == IrType::U32 ? value->ImmediateU32() : std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
     }
-    if (depth == 0u) return std::numeric_limits<std::uint32_t>::max();
+    if (depth == 0u) return {std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
     const auto add = [](std::uint32_t left, std::uint32_t right) {
         return left > std::numeric_limits<std::uint32_t>::max() - right ? std::numeric_limits<std::uint32_t>::max() : left + right;
     };
+    const auto isNonZeroU32Immediate = [](const IrValue* operand) {
+        const IrValue* resolved = operand->Resolve();
+        return resolved->HasImmediate() && resolved->Type() == IrType::U32 && resolved->ImmediateU32() != 0u;
+    };
+    const auto combineSentinel = [](UpperSentinel left, UpperSentinel right) {
+        return std::max(left, right);
+    };
+    const auto minUpper = [&](const IrValue* first, const IrValue* second) -> U32UpperBound {
+        const auto left = possibleU32UpperBoundDepth(first, depth - 1u);
+        const auto right = possibleU32UpperBoundDepth(second, depth - 1u);
+        if (left.sentinel != UpperSentinel::None && right.sentinel != UpperSentinel::None) return {std::max(left.value, right.value), combineSentinel(left.sentinel, right.sentinel)};
+        if (left.sentinel != UpperSentinel::None) return {right.value, UpperSentinel::None};
+        if (right.sentinel != UpperSentinel::None) return {left.value, UpperSentinel::None};
+        return {std::min(left.value, right.value), UpperSentinel::None};
+    };
     switch (value->Opcode()) {
         case IrOpcode::BitwiseAnd32:
-            return std::min(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u));
-        case IrOpcode::BitwiseOr32:
-            return add(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u));
+            return value->ArgumentCount() == 2u ? minUpper(value->Argument(0), value->Argument(1)) : U32UpperBound{std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
+        case IrOpcode::BitwiseOr32: {
+            if (value->ArgumentCount() != 2u) return {std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
+            const auto left = possibleU32UpperBoundDepth(value->Argument(0), depth - 1u);
+            const auto right = possibleU32UpperBoundDepth(value->Argument(1), depth - 1u);
+            const auto upper = add(left.value, right.value);
+            return {upper, upper == std::numeric_limits<std::uint32_t>::max() ? UpperSentinel::None : combineSentinel(left.sentinel, right.sentinel)};
+        }
         case IrOpcode::ShiftLeftLogical32: {
+            if (value->ArgumentCount() != 2u) return {std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
             const IrValue* shift = value->Argument(1)->Resolve();
-            if (!shift->HasImmediate() || shift->Type() != IrType::U32) return std::numeric_limits<std::uint32_t>::max();
+            if (!shift->HasImmediate() || shift->Type() != IrType::U32) return {std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
             const auto bits = shift->ImmediateU32() & 31u;
-            const auto upper = possibleU32UpperBoundDepth(value->Argument(0), depth - 1u);
-            return bits != 0u && upper > (std::numeric_limits<std::uint32_t>::max() >> bits) ? std::numeric_limits<std::uint32_t>::max() : upper << bits;
+            const auto operand = possibleU32UpperBoundDepth(value->Argument(0), depth - 1u);
+            if (bits == 0u) return operand;
+            if (operand.value > (std::numeric_limits<std::uint32_t>::max() >> bits)) return {std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
+            return {operand.value << bits, operand.sentinel == UpperSentinel::None ? UpperSentinel::None : UpperSentinel::Any};
         }
         case IrOpcode::ReadFirstLane:
-            return value->ArgumentCount() >= 1u ? possibleU32UpperBoundDepth(value->Argument(0), depth - 1u) : std::numeric_limits<std::uint32_t>::max();
-        case IrOpcode::SelectU32:
-            return value->ArgumentCount() == 3u ? (possibleU32UpperBoundDepth(value->Argument(1), depth - 1u) | possibleU32UpperBoundDepth(value->Argument(2), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
+            return value->ArgumentCount() >= 1u ? possibleU32UpperBoundDepth(value->Argument(0), depth - 1u) : U32UpperBound{std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
+        case IrOpcode::SelectU32: {
+            if (value->ArgumentCount() != 3u) return {std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
+            const auto whenTrue = possibleU32UpperBoundDepth(value->Argument(1), depth - 1u);
+            const auto whenFalse = possibleU32UpperBoundDepth(value->Argument(2), depth - 1u);
+            return {whenTrue.value | whenFalse.value, combineSentinel(whenTrue.sentinel, whenFalse.sentinel)};
+        }
         case IrOpcode::UMin32:
-            return value->ArgumentCount() == 2u ? std::min(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
-        case IrOpcode::UMax32:
-            return value->ArgumentCount() == 2u ? std::max(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
-        case IrOpcode::IAdd32:
-            return value->ArgumentCount() == 2u ? add(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
+            return value->ArgumentCount() == 2u ? minUpper(value->Argument(0), value->Argument(1)) : U32UpperBound{std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
+        case IrOpcode::UMax32: {
+            if (value->ArgumentCount() != 2u) return {std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
+            const auto left = possibleU32UpperBoundDepth(value->Argument(0), depth - 1u);
+            const auto right = possibleU32UpperBoundDepth(value->Argument(1), depth - 1u);
+            return {std::max(left.value, right.value), combineSentinel(left.sentinel, right.sentinel)};
+        }
+        case IrOpcode::IAdd32: {
+            if (value->ArgumentCount() != 2u) return {std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
+            const auto left = possibleU32UpperBoundDepth(value->Argument(0), depth - 1u);
+            const auto right = possibleU32UpperBoundDepth(value->Argument(1), depth - 1u);
+            const auto upper = add(left.value, right.value);
+            if (upper == std::numeric_limits<std::uint32_t>::max()) return {upper, UpperSentinel::None};
+            UpperSentinel sentinel = combineSentinel(left.sentinel, right.sentinel);
+            if (left.sentinel == UpperSentinel::AllOnes && right.sentinel == UpperSentinel::AllOnes) {
+                sentinel = UpperSentinel::Any;
+            } else if ((left.sentinel == UpperSentinel::AllOnes && right.sentinel == UpperSentinel::None && isNonZeroU32Immediate(value->Argument(1))) ||
+                       (right.sentinel == UpperSentinel::AllOnes && left.sentinel == UpperSentinel::None && isNonZeroU32Immediate(value->Argument(0)))) {
+                sentinel = UpperSentinel::None;
+            }
+            return {upper, sentinel};
+        }
         case IrOpcode::Phi: {
             std::uint32_t upper = 0;
-            for (std::uint32_t index = 0; index < value->ArgumentCount(); ++index) upper |= possibleU32UpperBoundDepth(value->Argument(index), depth - 1u);
-            return upper;
+            UpperSentinel sentinel = UpperSentinel::None;
+            for (std::uint32_t index = 0; index < value->ArgumentCount(); ++index) {
+                const auto branch = possibleU32UpperBoundDepth(value->Argument(index), depth - 1u);
+                upper |= branch.value;
+                sentinel = combineSentinel(sentinel, branch.sentinel);
+            }
+            return {upper, sentinel};
         }
         case IrOpcode::FindILsb32:
         case IrOpcode::FindUMsb32:
-            return 31u;
+            return {31u, UpperSentinel::AllOnes};
         default:
-            return std::numeric_limits<std::uint32_t>::max();
+            return {std::numeric_limits<std::uint32_t>::max(), UpperSentinel::None};
     }
 }
 
 std::uint32_t possibleU32UpperBound(const IrValue* value) {
-    return possibleU32UpperBoundDepth(value, 8u);
+    return possibleU32UpperBoundDepth(value, 8u).value;
 }
 
 std::uint32_t byteExtent(const MemoryInfo& memory) {
@@ -3116,6 +3177,7 @@ private:
         ImageResource image = key;
         image.singleMipPlaneBiasCompatible = m_program.Resources().stage == IrShaderStage::Pixel;
         image.volumeArraySampleCompatible = true;
+        image.dimensionQueryOnly = true;
         image.firstUsePc = pc;
         image.optionalDescriptor = memory.descriptorWebArm;
         bool pairedStoresOnly = false;
@@ -3156,9 +3218,8 @@ private:
         const bool cubeFaceStore = op == IrOpcode::ImageWrite && !memory.imageHasMip;
         const bool cubeFaceGather = op == IrOpcode::ImageGatherRaw && (memory.imageSampleFlags == 0u || memory.imageSampleFlags == RdnaImageSampleFlagLevelZero);
         image.cubeFaceCompatible = image.cubeFaceCompatible && (cubeFaceLoad || cubeFaceSample || cubeFaceStore || cubeFaceGather) && !memory.imagePacked && memory.imageByElements == 0u;
-        const bool shortCubeLoad = op == IrOpcode::ImageRead && !memory.imageHasMip && memory.imageSampleFlags == 0u;
-        const bool shortCubeAccess = shortCubeLoad || op == IrOpcode::ImageQueryDimensions || ImageOpcodeInfoOf(op).needsSampler;
-        image.shortCubeCompatible = image.shortCubeCompatible && shortCubeAccess && !memory.imagePacked && memory.imageByElements == 0u;
+        const bool gcnShortCubeAccess = (cubeFaceLoad || op == IrOpcode::ImageQueryDimensions || ImageOpcodeInfoOf(op).needsSampler) && !memory.imagePacked;
+        image.shortCubeCompatible = image.shortCubeCompatible && memory.imageByElements == 0u && (gcnShortCubeAccess || !GcnGuestShaders());
         image.volumeArraySampleCompatible = image.volumeArraySampleCompatible && cubeFaceSample && !memory.imageR128 && !memory.imagePacked && memory.imageByElements == 0u;
         const bool flatVolumeLoad = op == IrOpcode::ImageRead && memory.imageSampleFlags == 0u;
         const bool flatVolumeSample = op == IrOpcode::ImageSampleRaw && (memory.imageSampleFlags & ~(RdnaImageSampleFlagLevelZero | RdnaImageSampleFlagLod | RdnaImageSampleFlagBias | RdnaImageSampleFlagOffset)) == 0u;
