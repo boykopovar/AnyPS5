@@ -3211,6 +3211,14 @@ if(MINGW)
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>"
                 PASS_REGULAR_EXPRESSION "FATAL: unhandled exception 0xc0000005")
         endforeach()
+        foreach(mappingsFault IN ITEMS read write)
+            add_test(NAME windows_crash_in_mappings_${mappingsFault} COMMAND windows_backtrace_report_tests mappings-${mappingsFault})
+            add_test(NAME windows_crash_in_mappings_${mappingsFault}_pthread COMMAND windows_backtrace_report_tests mappings-${mappingsFault})
+            set_tests_properties(windows_crash_in_mappings_${mappingsFault} windows_crash_in_mappings_${mappingsFault}_pthread PROPERTIES TIMEOUT 20
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>"
+                PASS_REGULAR_EXPRESSION "FATAL: unhandled exception 0xc0000005[^~]*${mappingsFault} of 0x0000000000000000")
+            set_tests_properties(windows_crash_in_mappings_${mappingsFault}_pthread PROPERTIES ENVIRONMENT "APS5_MAPPINGS_PTHREAD_LOCK=1")
+        endforeach()
         add_test(NAME windows_backtrace_failure_report COMMAND windows_backtrace_report_tests report)
         set_tests_properties(windows_backtrace_failure_report PROPERTIES TIMEOUT 20
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>"

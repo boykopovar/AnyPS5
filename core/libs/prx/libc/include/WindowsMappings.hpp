@@ -363,6 +363,7 @@ public:
     }
 
     bool HandleWrite(std::uintptr_t address) {
+        if (mutex.HeldByThisThread()) return false;
         std::lock_guard lock(mutex);
         const auto base = address & ~(pageBytes - 1);
         const auto found = views.find(base);
@@ -396,6 +397,7 @@ public:
     }
 
     bool HandleRead(std::uintptr_t address) {
+        if (mutex.HeldByThisThread()) return false;
         std::lock_guard lock(mutex);
         if (!views.contains(address & ~(pageBytes - 1))) return false;
         const auto memory = query(address);
@@ -1211,25 +1213,31 @@ private:
         void lock() {
             if (pthread) fallback.lock();
             else AcquireSRWLockExclusive(&native);
+            owner.store(GetCurrentThreadId(), std::memory_order_relaxed);
         }
         bool try_lock() {
-            return pthread ? fallback.try_lock() : TryAcquireSRWLockExclusive(&native) != 0;
+            if (!(pthread ? fallback.try_lock() : TryAcquireSRWLockExclusive(&native) != 0)) return false;
+            owner.store(GetCurrentThreadId(), std::memory_order_relaxed);
+            return true;
         }
         void unlock() {
             if (replaced) {
                 replaced = false;
                 replacements.fetch_add(1, std::memory_order_release);
             }
+            owner.store(0, std::memory_order_relaxed);
             if (pthread) fallback.unlock();
             else ReleaseSRWLockExclusive(&native);
         }
         void Replace() noexcept { replaced = true; }
         std::uint64_t Replacements() const noexcept { return replacements.load(std::memory_order_acquire); }
+        bool HeldByThisThread() const noexcept { return owner.load(std::memory_order_relaxed) == GetCurrentThreadId(); }
 
     private:
         SRWLOCK native = SRWLOCK_INIT;
         std::mutex fallback;
         std::atomic<std::uint64_t> replacements{0};
+        std::atomic<DWORD> owner{0};
         bool replaced = false;
         bool pthread;
     };
