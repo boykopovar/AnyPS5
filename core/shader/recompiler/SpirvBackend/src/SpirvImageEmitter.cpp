@@ -3131,7 +3131,7 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
     };
     std::uint32_t sample = 0;
     const bool alreadyBaseLevel = !hasOffset && opcode == spv::OpImageSampleExplicitLod && operandMask == spv::ImageOperandsLodMask && !HasFlag(mem, RdnaImageSampleFlagLod) && setup.layout.clamp == NoImageComponent;
-    const bool scaledIfUnnormalized = !setup.dref && (operandMask & spv::ImageOperandsLodMask) != 0u && SamplesScaledIfUnnormalized(state.program.Info().samplers.at(mem.sampler));
+    const bool scaledIfUnnormalized = !setup.dref && !access.image.cube && (operandMask & spv::ImageOperandsLodMask) != 0u && SamplesScaledIfUnnormalized(state.program.Info().samplers.at(mem.sampler));
     const bool baseLevelIfUnnormalized = !setup.dref && !alreadyBaseLevel && SamplesBaseLevelIfUnnormalized(state.program.Info().samplers.at(mem.sampler));
     if (scaledIfUnnormalized) {
         const auto selector = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::UnnormalizedScaledBase + mem.sampler, 0u);
