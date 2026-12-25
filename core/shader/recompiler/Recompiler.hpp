@@ -336,6 +336,7 @@ inline constexpr std::uint32_t InterpolationQuiet = 1u;
 inline constexpr std::uint32_t InterpolationFlush32 = 2u;
 inline constexpr std::uint32_t InterpolationFlush16 = 4u;
 inline constexpr std::uint32_t InterpolationRound16Shift = 3u;
+inline constexpr std::uint32_t InterpolationRound32Shift = 5u;
 
 struct GuestContext {
     std::uint32_t waveSize;
@@ -475,6 +476,7 @@ struct SpirvTarget {
     std::optional<DescriptorTargetLimits> descriptorLimits;
     bool runtimeBufferDescriptors = false;
     bool allowBdaLookupUnroll = false;
+    bool inlineNanRepairs = false;
 };
 
 struct BindingLayout {
