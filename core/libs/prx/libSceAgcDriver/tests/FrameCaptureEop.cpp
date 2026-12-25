@@ -9,6 +9,7 @@
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
 #include <array>
@@ -133,6 +134,15 @@ std::byte* allocate() {
     GuestArena::GuestArenaCommit_nid_postfix(block, BlockBytes, 0x04, BlockBytes);
     GuestAllocations::Mutation mutation;
     mutation.Add(block, BlockBytes, true, true, true);
+    return block;
+}
+
+std::byte* allocateWatched() {
+    auto* const block = allocate();
+#ifndef _WIN32
+    GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, BlockBytes);
+#endif
+    check(AgcDriver::GuestMemory::Watched(reinterpret_cast<std::uintptr_t>(block), BlockBytes), "the guest write watch does not cover the test memory");
     return block;
 }
 
@@ -420,6 +430,102 @@ void testParkedResumesRefuseUnsavedState() {
     gate.store(1, std::memory_order_release);
     AgcDriverWaitIdle_nid_postfix();
     check(afterSuspend == "the snapshot would resume it", "capturing after a completed suspend reset the next graphics submission: " + afterSuspend);
+}
+
+void testQueuedCommandsReadAgain() {
+    using namespace AgcDriver::DriverDetail;
+    auto& driver = Driver::Get();
+    auto* const block = allocateWatched();
+    auto* const labels = reinterpret_cast<std::uint32_t*>(block + BlockBytes / 2);
+    const auto at = [&](std::size_t offset) { return reinterpret_cast<std::uint32_t*>(block + offset); };
+    const auto lowOf = [](const void* pointer) { return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(pointer)); };
+    const auto highOf = [](const void* pointer) { return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(pointer) >> 32u); };
+    const auto waitFor = [&](const std::uint32_t* label) { return std::vector<std::uint32_t>{0xc0053c00u, 0x13u, lowOf(label), highOf(label), 1u, 0xffffffffu, 0u}; };
+    const auto store = [&](const std::uint32_t* label, std::uint32_t value) { return std::vector<std::uint32_t>{0xc0033700u, 0x00100200u, lowOf(label), highOf(label), value}; };
+    const auto joined = [](std::vector<std::uint32_t> first, const std::vector<std::uint32_t>& second) {
+        first.insert(first.end(), second.begin(), second.end());
+        return first;
+    };
+    const auto set = [](std::uint32_t* label, std::uint32_t value) { std::atomic_ref<std::uint32_t>(*label).store(value, std::memory_order_release); };
+    const auto get = [](std::uint32_t* label) { return std::atomic_ref<std::uint32_t>(*label).load(std::memory_order_acquire); };
+    std::vector<ParkedSubmission> parked;
+    const auto refusal = [&] {
+        std::string reason;
+        std::vector<std::uint64_t> finished;
+        if (!driver.WaitSettledFor(std::chrono::seconds(5))) return std::string("the driver did not settle");
+        const bool resumable = driver.ParkedSubmissions(parked, finished, reason);
+        driver.ReleaseSettled();
+        return resumable ? std::string() : reason;
+    };
+
+    auto* const unread = at(1024);
+    submitWords(waitFor(labels), block);
+    auto broken = store(labels + 1, 1);
+    broken[0] = 0xc0ff3700u;
+    submitWords(broken, block + 1024);
+    const auto unreadRefusal = refusal();
+    unread[0] = 0xc0033700u;
+    set(labels, 1);
+    AgcDriverWaitIdle_nid_postfix();
+    check(unreadRefusal.find("with commands the driver could not read when it was submitted") != std::string::npos, "a capture would start with a queued submission whose commands were not read yet: " + unreadRefusal);
+    check(get(labels + 1) == 1, "the queue did not run the commands written after their submission");
+
+    auto* const stored = at(4096);
+    submitWords(waitFor(labels + 2), block + 3072);
+    submitWords(store(labels + 3, 1), block + 4096);
+    const auto unchanged = refusal();
+    const auto sameValue = joined(store(stored + 4, 1), store(labels + 4, 1));
+    std::ranges::copy(sameValue, at(5120));
+    const Packet compute{at(5120), static_cast<std::uint32_t>(sameValue.size()), 0, {}};
+    check(sceAgcDriverSubmitAcb(0x20, &compute) == 0, "the compute store was refused");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (get(labels + 4) != 1 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool ahead = get(labels + 4) == 1;
+    const auto storedRefusal = refusal();
+    set(stored + 4, 2);
+    set(labels + 2, 1);
+    AgcDriverWaitIdle_nid_postfix();
+    check(unchanged.empty(), "a queued submission nothing wrote since it was read was refused: " + unchanged);
+    check(ahead, "the compute store did not run beside the parked queue");
+    check(get(labels + 3) == 2, "the queue did not read commands again that a queue stored over and the title rewrote");
+    check(storedRefusal.find("that GPU or driver work may have written since the driver read them") != std::string::npos, "a capture would take commands for final that the live queue reads again: " + storedRefusal);
+
+    auto* const gated = at(8192);
+    auto hidden = joined(waitFor(labels + 6), store(labels + 7, 1));
+    hidden[0] = 0xc0051000u;
+    submitWords(joined(waitFor(labels + 5), store(gated, 0xc0053c00u)), block + 7168);
+    submitWords(hidden, block + 8192);
+    const auto beforeStore = refusal();
+    set(labels + 5, 1);
+    const auto parkedBy = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const auto parkedAgain = [&] {
+        std::array<AgcDriver::AwaitedWait, 8> waits{};
+        const auto count = AgcDriverAwaitedWaits_nid_postfix(waits.data(), waits.size());
+        return std::any_of(waits.begin(), waits.begin() + static_cast<std::ptrdiff_t>(count), [&](const auto& wait) { return wait.address == reinterpret_cast<std::uintptr_t>(labels + 6); });
+    };
+    while (!parkedAgain() && std::chrono::steady_clock::now() < parkedBy) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool readAgain = parkedAgain();
+    const auto insideRefusal = readAgain ? refusal() : std::string("the queue did not park at the wait a queue stored into its commands");
+    set(labels + 6, 1);
+    AgcDriverWaitIdle_nid_postfix();
+    check(beforeStore.empty(), "a queued submission that its queue rewrites only after the start was refused: " + beforeStore);
+    check(insideRefusal.empty() && parked.size() == 1 && parked[0].address == reinterpret_cast<std::uintptr_t>(gated) && parked[0].words == hidden.size(),
+          "a queue parked in commands it read again is not resumed at its wait: " + insideRefusal);
+    check(get(labels + 7) == 1, "the commands read again did not run past their wait");
+
+    auto* const late = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(BlockBytes, 65536));
+    check(late != nullptr, "cannot allocate guest memory");
+    GuestArena::GuestArenaCommit_nid_postfix(late, BlockBytes, 0x04, BlockBytes);
+    submitWords(waitFor(labels + 8), block + 9216);
+    submitWords(store(labels + 9, 1), late);
+    const auto unregistered = refusal();
+    GuestAllocations::Mutation().Add(late, BlockBytes, true, true, true);
+    const auto registered = refusal();
+    set(labels + 8, 1);
+    AgcDriverWaitIdle_nid_postfix();
+    check(unregistered.empty(), "a queued submission neither the driver nor a replay reads again was refused: " + unregistered);
+    check(registered.find("that only one of the driver and a replay reads again") != std::string::npos, "a capture would start with commands only a replay reads again: " + registered);
+    check(get(labels + 9) == 1, "the submission outside the registered allocations did not run");
 }
 
 void testWaitingRecorderAdmitsBesideBlockedFlip() {
@@ -915,6 +1021,7 @@ int main(int argc, char** argv) {
         testFlipsCountPerThread();
         testSettledHoldsAdmissions();
         testParkedResumesRefuseUnsavedState();
+        testQueuedCommandsReadAgain();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAILED: %s\n", error.what());
         return 1;
