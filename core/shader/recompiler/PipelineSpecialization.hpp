@@ -30,6 +30,7 @@ inline constexpr std::uint32_t CompareReferenceFormatBase = 65920u;
 inline constexpr std::uint32_t D16TowardZeroBase = 65792u;
 inline constexpr std::uint32_t RectListCullNan = 65407u;
 inline constexpr std::uint32_t ImageNormalizedValues = 1u << (4u * ImageComponentBits);
+inline constexpr std::uint32_t ImageAtomicsIgnored = 1u << (4u * ImageComponentBits + 1u);
 enum class ImageComponentConstant : std::uint32_t { None, Zero, IntegerOne, FloatOne };
 inline constexpr std::uint32_t VertexBase = 4096u;
 inline constexpr std::uint32_t VertexWords = 6u;

@@ -1229,6 +1229,7 @@ struct NanSpeculationStageStats {
 void NoteNanSpeculationProgram(std::uint32_t stage, bool speculated, bool declined);
 void NoteNanSpeculationFallback(std::uint32_t stage);
 void InjectNanSpeculationFailures(std::uint32_t count, bool includingExact);
+void InjectSpecializedModuleFault();
 
 class NanSpeculationRetryScope {
 public:
