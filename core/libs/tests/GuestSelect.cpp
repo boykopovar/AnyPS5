@@ -1,6 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "HighPriorityProcess.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
 #include <array>
@@ -264,6 +265,7 @@ static void ClosesDuringAWait() {
 }
 
 int main() {
+    Require(RaiseProcessPriority());
     BadPointersFault();
     for (const int descriptor : {0, 1, 2}) StandardDescriptorFile(descriptor);
     Kqueues();
