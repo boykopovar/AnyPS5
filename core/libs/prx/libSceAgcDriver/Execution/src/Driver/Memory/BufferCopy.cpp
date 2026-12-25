@@ -211,7 +211,8 @@ bool Driver::copyBuffer(QueueState& queue, std::uint32_t queueId, std::span<cons
             groups[axis] = ThreadDimensionGroups(groups[axis], threads);
         }
     }
-    if (groups[1] != 1 || groups[2] != 1 || (wide && (packet[4] & 0x20u) != 0 && packet[1] % 64u != 0)) {
+    const bool partial = (packet[4] & 0x20u) != 0 && packet[1] % 64u != 0;
+    if (groups[1] != 1 || groups[2] != 1 || (partial && !hashed && !indexed)) {
         countCopy(CopyShape, 0, started, started);
         return false;
     }
@@ -274,7 +275,7 @@ bool Driver::copyBuffer(QueueState& queue, std::uint32_t queueId, std::span<cons
         std::memcpy(&sourceOffset, reinterpret_cast<const void*>(record + 4), 4);
         std::memcpy(&destinationOffset, reinterpret_cast<const void*>(record + 8), 4);
         const auto range = IndexedCopyRange(userData, groups[0], count, sourceOffset, destinationOffset);
-        if (!range || (record < range->destination + range->bytes && range->destination < record + 12)) {
+        if (!range || (partial && count > packet[1]) || (record < range->destination + range->bytes && range->destination < record + 12)) {
             countCopy(CopyShape, range ? range->bytes : 0, started, locked);
             return false;
         }
@@ -295,7 +296,7 @@ bool Driver::copyBuffer(QueueState& queue, std::uint32_t queueId, std::span<cons
         std::memcpy(&period, reinterpret_cast<const void*>(record + 4), 4);
         bytes = static_cast<std::size_t>(count) * 4u;
 
-        if (count == 0 || period < count || groups[0] != (count + 63u) / 64u || count > userData[2] || count > userData[6] || bytes > (16u << 20u) || source % 4 != 0 || destination % 4 != 0 || (record < destination + bytes && destination < record + 8)) {
+        if (count == 0 || period < count || (partial && count > packet[1]) || groups[0] != (count + 63u) / 64u || count > userData[2] || count > userData[6] || bytes > (16u << 20u) || source % 4 != 0 || destination % 4 != 0 || (record < destination + bytes && destination < record + 8)) {
             countCopy(CopyShape, bytes, started, locked);
             return false;
         }
