@@ -115,7 +115,6 @@ constexpr Export kExports[] = {
     &_ZN9Inspector14InspectorAgentdlEPv,
     &_ZN9Inspector14InspectorAgentnwEm,
     &_ZN9Inspector15RemoteInspectorD1Ev,
-    &_ZN9Inspector17BackendDispatcherD1Ev,
     &_ZN9Inspector18InspectorHeapAgentdaEPv,
     &_ZN9Inspector18InspectorHeapAgentdlEPv,
     &_ZN9Inspector18InspectorHeapAgentnaEm,
