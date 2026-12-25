@@ -7,7 +7,7 @@
 
 namespace ShaderRecompiler::DeviceImageTableAbi {
 
-inline constexpr std::uint32_t Version = 2;
+inline constexpr std::uint32_t Version = 3;
 
 inline constexpr std::uint32_t DescriptorWords = 8;
 inline constexpr std::uint32_t InterfaceWord = 8;
