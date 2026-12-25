@@ -1155,13 +1155,17 @@ void TextureService::commitMisses(Recorder& recorder, Lock& lock, bool backgroun
 void TextureService::completeMissedSamplers(Recorder& recorder, Lock& lock) {
     if (missedSamplers.empty()) return;
     std::set<DeviceImageKeys::Key> wanted;
+    decltype(missedSamplers) completing;
+    const bool arriving = takingMisses || !missBatches.empty();
     std::erase_if(missedSamplers, [&](const auto& missed) {
         const auto found = entries.find(missed.first);
-        if (found == entries.end()) return missBatches.empty();
+        if (found == entries.end()) return !arriving;
         if (found->second.value.fault != 0u || (found->second.value.samplerSlot & Heap::SamplerVariant::NoSampler) != 0u) return true;
         const auto key = Heap::MakeSamplerKey(found->second.value.samplerSlot, missed.second);
-        if (!entries.contains(key)) wanted.insert(key);
-        return true;
+        if (entries.contains(key)) return true;
+        wanted.insert(key);
+        completing.insert(missed);
+        return false;
     });
     if (wanted.empty()) return;
     std::vector<BindlessPrepared> prepared;
@@ -1170,6 +1174,7 @@ void TextureService::completeMissedSamplers(Recorder& recorder, Lock& lock) {
     for (const auto& key : wanted) prepared.push_back(prepare(key));
     lock.lock();
     commitPrepared(prepared, recorder, lock, true);
+    for (const auto& missed : completing) missedSamplers.erase(missed);
 }
 
 void TextureService::refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock) {
