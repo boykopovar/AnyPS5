@@ -277,6 +277,11 @@ int completionDepth() {
 }
 // This thread's hook syncs that waited for an unsignaled target (Recorder::ThreadHookWaits).
 thread_local std::uint64_t hookRealWaits = 0;
+std::atomic<std::uint64_t> hookRealWaitsAll{0};
+void countHookWait() {
+    ++hookRealWaits;
+    hookRealWaitsAll.fetch_add(1u, std::memory_order_relaxed);
+}
 
 }
 
@@ -2036,17 +2041,30 @@ Recorder::OwnLabel Recorder::UnlandedOwnLabel(std::uint64_t address, std::size_t
 
 Recorder::OwnLabel Recorder::unlandedOwnLabel(std::uint64_t address, std::size_t bytes, std::uint32_t queue) const {
     OwnLabel own;
-    if ((labels.empty() && queuedLabels.empty()) || (bytes != 4 && bytes != 8) || address % 4 != 0) return own;
+    if ((labels.empty() && queuedLabels.empty() && wideLabels.empty()) || (bytes != 4 && bytes != 8) || address % 4 != 0) return own;
     for (std::size_t offset = 0; offset < bytes; offset += 4) {
         const auto dword = address + offset;
-        const LabelEntry* entry = nullptr;
-        if (const auto found = labels.find(dword); found != labels.end()) entry = &found->second;
-        if (const auto queued = queuedLabels.find(dword); queued != queuedLabels.end() && (entry == nullptr || queued->second.stamp > entry->stamp)) entry = &queued->second;
-        if (entry == nullptr || entry->queue != queue || entry->overwritten) continue;
+        std::optional<LabelEntry> entry;
+        if (const auto found = labels.find(dword); found != labels.end()) entry = found->second;
+        else entry = wideLabelDword(dword);
+        if (const auto queued = queuedLabels.find(dword); queued != queuedLabels.end() && (!entry.has_value() || queued->second.stamp > entry->stamp)) entry = queued->second;
+        if (!entry.has_value() || entry->queue != queue || entry->overwritten) continue;
         own.value |= static_cast<std::uint64_t>(entry->value) << (offset * 8u);
         own.mask |= 0xffffffffull << (offset * 8u);
     }
     return own;
+}
+
+std::optional<Recorder::LabelEntry> Recorder::wideLabelDword(std::uint64_t dword) const {
+    const std::pair<const std::uint64_t, WideLabel>* newest = nullptr;
+    for (auto it = wideLabels.lower_bound(dword >= wideLabelBytes ? dword - wideLabelBytes + 1 : 0); it != wideLabels.end() && it->first <= dword; ++it) {
+        if (it->second.end >= dword + 4 && (newest == nullptr || newest->second.sequence < it->second.sequence)) newest = &*it;
+    }
+    if (newest == nullptr) return std::nullopt;
+    const auto& wide = newest->second;
+    std::uint32_t value = 0;
+    std::memcpy(&value, wide.bytes.data() + (dword - newest->first), 4);
+    return LabelEntry{value, wide.queue, wide.stamp, wide.batch, 0, wide.overwritten};
 }
 
 std::optional<std::uint64_t> Recorder::LookupLabelValue(std::uint64_t address, std::size_t bytes, std::uint64_t afterStamp) {
@@ -2144,6 +2162,10 @@ Recorder::StoreStatistics Recorder::StoreCounts() {
 
 std::uint64_t Recorder::ThreadHookWaits() {
     return hookRealWaits;
+}
+
+std::uint64_t Recorder::HookWaits() {
+    return hookRealWaitsAll.load(std::memory_order_relaxed);
 }
 
 namespace {
@@ -5146,6 +5168,15 @@ bool Recorder::PendingWriteSettled(std::uint64_t address, std::size_t bytes) con
     return true;
 }
 
+bool Recorder::FinishedWriteOverlaps(std::uint64_t address, std::size_t bytes) const {
+    if (bytes == 0) return false;
+    const auto end = address + bytes;
+    for (const auto& batch : inFlight) {
+        if (overlaps(*batch, address, end) && signaled(*batch)) return true;
+    }
+    return false;
+}
+
 std::vector<std::uint64_t> Recorder::StampedNotesSince(std::uint64_t note) const {
     std::vector<std::uint64_t> notes;
     const auto collect = [&](const Batch& batch) {
@@ -5412,6 +5443,10 @@ std::optional<Recorder::PendingWriteInfo> Recorder::DescribePendingWrite(std::ui
     return std::nullopt;
 }
 
+std::uint64_t Recorder::CurrentWriterProgram() {
+    return currentWriter.program;
+}
+
 Recorder::WriterProgramScope::WriterProgramScope(std::uint64_t program, bool indirect) : previousProgram(currentWriter.program), previousIndirect(currentWriter.indirect) {
     currentWriter.program = program;
     currentWriter.indirect = indirect;
@@ -5468,7 +5503,7 @@ void Recorder::NoteLabel(std::uint64_t address, std::span<const std::byte> bytes
         std::lock_guard tableLock(labelTableMutex);
         labels.erase(labels.lower_bound(address), labels.lower_bound(address + bytes.size()));
         recordedLabels.store(labels.size(), std::memory_order_relaxed);
-        open->wideLabels.push_back(wideLabels.emplace(address, WideLabel{address + bytes.size(), {bytes.begin(), bytes.end()}, ++wideLabelSequence, false, open.get()}));
+        open->wideLabels.push_back(wideLabels.emplace(address, WideLabel{address + bytes.size(), {bytes.begin(), bytes.end()}, ++wideLabelSequence, false, open.get(), queue, stamp}));
         wideLabelBytes = std::max<std::uint64_t>(wideLabelBytes, bytes.size());
         recordedWideLabels.store(wideLabels.size(), std::memory_order_relaxed);
     }
@@ -6039,7 +6074,7 @@ void Recorder::SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUn
         // The announced site (or this call's caller) names the sync, not this function.
         if (announcedSite == nullptr) announcedSite = __builtin_return_address(0);
         // The open batch's work has not run; without one the newest in flight is the target.
-        if (open != nullptr || (!inFlight.empty() && unsignaled(inFlight.back()->serial))) ++hookRealWaits;
+        if (open != nullptr || (!inFlight.empty() && unsignaled(inFlight.back()->serial))) countHookWait();
         Sync();
         return;
     }
@@ -6053,7 +6088,7 @@ void Recorder::SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUn
         }
     }
     if (targetSerial == 0) return;
-    if (unsignaled(targetSerial)) ++hookRealWaits;
+    if (unsignaled(targetSerial)) countHookWait();
     targetedSyncs.fetch_add(1, std::memory_order_relaxed);
     const RestoreSyncSite restoreSite{BeginSyncSite(source, site != nullptr ? site : __builtin_return_address(0))};
     // Batches are in flight in serial order. A completion's own guest access can sync re-entrantly
@@ -6161,7 +6196,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
     announcedSource = 4;
     announcedSite = nullptr;
     if (targetSerial == 0) return true;
-    if (unsignaled(targetSerial)) ++hookRealWaits;
+    if (unsignaled(targetSerial)) countHookWait();
     // Everything the wait needs is copied out: the recorder may be torn down while the mutex is
     // released (its destructor completes every batch and waits for the semaphore to be left, see
     // WaitTimeline), after which `this` must not be touched. The id re-check below relies on the

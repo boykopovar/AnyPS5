@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #endif
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using namespace AgcDriver::Graphics;
@@ -47,6 +49,7 @@ struct MockDevice {
     std::map<VkBuffer, VkDeviceSize> sizes;
     std::set<VkDeviceMemory> memories;
     std::map<VkDeviceMemory, VkDeviceSize> importedMemories;
+    std::map<std::uint64_t, unsigned> importsAt;
     std::map<VkDeviceMemory, std::vector<std::byte>> contents;
     std::uint64_t nextAddress = 0x500000000ull;
     std::uint64_t refusedPointer = 0;
@@ -144,7 +147,9 @@ VKAPI_ATTR VkResult VKAPI_CALL mockAllocateMemory(VkDevice, const VkMemoryAlloca
     mock.memories.insert(*memory);
     mock.contents[*memory].resize(static_cast<std::size_t>(info->allocationSize));
     for (const auto* link = static_cast<const VkBaseInStructure*>(info->pNext); link != nullptr; link = link->pNext) {
-        if (link->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT) mock.importedMemories[*memory] = info->allocationSize;
+        if (link->sType != VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT) continue;
+        mock.importedMemories[*memory] = info->allocationSize;
+        ++mock.importsAt[reinterpret_cast<std::uint64_t>(reinterpret_cast<const VkImportMemoryHostPointerInfoEXT*>(link)->pHostPointer)];
     }
     return VK_SUCCESS;
 }
@@ -459,6 +464,65 @@ void RecentImportFollowsReplacement() {
     Expect(HostImportFor(context, heap.Address(), 4096) == grown, "a lookup after the replacement served the retired import instead of the one that replaced it");
 }
 
+void ImportAtMap(const Context& context, const Heap& heap) {
+    const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(heap.Address()), false);
+    ImportMappedRanges(context, {range}, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), false);
+}
+
+void MapImportOutlivesAnOlderLease(bool cached) {
+    const std::string build = cached ? "a build over the cached address space" : "a build with its own lease";
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    mock.importsAt.clear();
+    Heap leased;
+    ActiveRecorder active;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Expect(HostImportFor(context, leased.Address(), 4096) != nullptr, "the leased range was not imported");
+    if (cached) PromoteThroughBuild(context);
+    const auto hits = AddressSpaceCounters().hits;
+    GuestBufferMemory older(context);
+    older.AcquireRegistered();
+    Expect((AddressSpaceCounters().hits != hits) == cached, build + " did not take the lease this case is about");
+    Heap mapped;
+    ImportAtMap(context, mapped);
+    Expect(mock.importsAt[mapped.Address()] == 1 && HostImportCovers(context, mapped.Address(), RangeBytes), "the range mapped after " + build + " was not imported at map");
+    older.Upload(true);
+    Expect(HostImportCovers(context, mapped.Address(), RangeBytes), build + " dropped the import of a range mapped after its lease");
+    older.WriteBack();
+    PromoteThroughBuild(context);
+    Expect(HostImportCovers(context, mapped.Address(), RangeBytes) && mock.importsAt[mapped.Address()] == 1, "the range mapped after " + build + " was imported " + std::to_string(mock.importsAt[mapped.Address()]) + " times");
+}
+
+void OlderLeaseDropsAnImportBeingUnmapped() {
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap leased;
+    ActiveRecorder active;
+    std::atomic<bool> unmapped{false};
+    std::thread unmap;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Expect(HostImportFor(context, leased.Address(), 4096) != nullptr, "the leased range was not imported");
+        GuestBufferMemory older(context);
+        older.AcquireRegistered();
+        auto mapped = std::make_unique<Heap>();
+        const auto address = mapped->Address();
+        ImportAtMap(context, *mapped);
+        const bool imported = HostImportCovers(context, address, RangeBytes);
+        Expect(imported, "the range mapped after the lease was not imported at map");
+        if (!imported) return;
+        unmap = std::thread([&unmapped, heap = std::move(mapped)]() mutable {
+            heap.reset();
+            unmapped = true;
+        });
+        while (!GuestAllocations::GuestAllocationsRetiring_nid_no_patch() && !unmapped) std::this_thread::yield();
+        Expect(!unmapped, "the unmap of an imported range did not wait for its import");
+        older.Upload(true);
+        Expect(!HostImportCovers(context, address, RangeBytes), "a build with an older lease kept the import of a range that is being unmapped");
+        older.WriteBack();
+    }
+    unmap.join();
+}
 
 std::uint64_t PhysicalImportBytes() {
     std::uint64_t bytes = 0;
@@ -771,6 +835,9 @@ int main() {
         BusyRetireOutlivesALaterBatch();
         AgcDriver::Tests::RunHostImportFailureTests(mockContext(), false);
         RecentImportFollowsReplacement();
+        MapImportOutlivesAnOlderLease(false);
+        MapImportOutlivesAnOlderLease(true);
+        OlderLeaseDropsAnImportBeingUnmapped();
         PinnedBytesBoundTheBudget();
         ReleaseWithoutRoomKeepsTheSpace();
         ReleaseThatFitsTheRunWithItsOwnImportRebuilds();

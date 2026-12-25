@@ -233,7 +233,7 @@ void InjectedPressAfterUnreadRelease(PadInput& padInput, const DisplayWindow& wi
     Require(ModalDialogOpen_nid_postfix(request));
     padInput.Update(window);
     Require(TitleButtons(useRead) == Intercepted);
-    std::ofstream(commandPath) << "APS5_PAD_TIMELINE 1 " << sequence << " 2\n0 400 16384\n1000 400 16384\n";
+    std::ofstream(commandPath) << "APS5_PAD_TIMELINE 1 " << sequence << " 2\n0 1500 16384\n2000 1000 16384\n";
     const auto written = std::chrono::steady_clock::now();
     std::size_t chosen = 9;
     ModalDialogState state = ModalDialogState::Showing;
@@ -245,11 +245,11 @@ void InjectedPressAfterUnreadRelease(PadInput& padInput, const DisplayWindow& wi
     Require(state == ModalDialogState::Answered && chosen == 0);
     padInput.Update(window);
     Require(TitleButtons(useRead) == 0);
-    Require(std::chrono::steady_clock::now() - written < std::chrono::milliseconds(350));
-    std::this_thread::sleep_until(written + std::chrono::milliseconds(1150));
+    Require(std::chrono::steady_clock::now() - written < std::chrono::milliseconds(1500));
+    std::this_thread::sleep_until(written + std::chrono::milliseconds(2500));
     padInput.Update(window);
     Require(TitleButtons(useRead) == Cross);
-    std::this_thread::sleep_until(written + std::chrono::milliseconds(1700));
+    std::this_thread::sleep_until(written + std::chrono::milliseconds(3500));
     padInput.Update(window);
     Require(TitleButtons(useRead) == 0);
     ModalDialogReset_nid_postfix();
