@@ -33,6 +33,7 @@
 #include <thread>
 #include <unordered_map>
 #ifdef __APPLE__
+#include <pthread/introspection.h>
 #include <typeinfo>
 #endif
 #ifndef _WIN32
@@ -91,6 +92,21 @@ ThreadSignals& CurrentSignals() {
     if (currentSignals == nullptr) currentSignals = CreateThreadSignals();
     return *currentSignals;
 }
+#ifdef __APPLE__
+void AllocateThreadLocals() {
+    __asm__ __volatile__("" : : "r"(&currentSignals) : "memory");
+}
+std::atomic<pthread_introspection_hook_t> previousThreadHook{nullptr};
+void OnThreadEvent(unsigned int event, pthread_t thread, void* address, std::size_t size) {
+    if (event == PTHREAD_INTROSPECTION_THREAD_START) AllocateThreadLocals();
+    if (const auto previous = previousThreadHook.load()) previous(event, thread, address, size);
+}
+[[maybe_unused]] const bool threadHookInstalled = [] {
+    AllocateThreadLocals();
+    previousThreadHook.store(pthread_introspection_hook_install(OnThreadEvent));
+    return true;
+}();
+#endif
 constexpr std::uint64_t HoldCount = 0xffffffffu;
 thread_local std::uint32_t holdReleases[MaxSignal + 1]{};
 static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
@@ -585,6 +601,9 @@ bool Install(int guest, const GuestSigaction& action) {
         EnsureWakeRelay();
         static_cast<void>(CurrentSignals());
     }
+#endif
+#ifdef __linux__
+    if (hostHandler == Dispatch && native == SIGSEGV) InstallPastObjectDelivery();
 #endif
     if (std::signal(native, hostHandler) == SIG_ERR) {
         handlers[guest].store(previous);
@@ -1283,6 +1302,10 @@ void RaiseBrokenPipeSignal_nid_no_patch() {
 
 bool SiginfoFaultHandlerInstalled(int guest) {
     return guest >= 1 && guest <= MaxSignal && siginfoHandlers[guest].load() > 1 && !SignalBlocked(guest);
+}
+
+bool PlainFaultHandlerInstalled(int guest) {
+    return guest >= 1 && guest <= MaxSignal && reinterpret_cast<std::uintptr_t>(handlers[guest].load()) > 1 && !SignalBlocked(guest);
 }
 
 void RunSiginfoFaultHandler(int guest, std::int32_t code, std::uintptr_t address, std::uint32_t trap, void* ucontext) {

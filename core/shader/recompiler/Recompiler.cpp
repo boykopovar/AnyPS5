@@ -18,6 +18,7 @@
 #include "VertexInputSpecialization.hpp"
 #include "FragmentOutputSpecialization.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
+#include <spirv/unified1/spirv.hpp>
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "ShaderDiskCache.hpp"
 #include "HostMemory.hpp"
@@ -496,6 +497,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         NoteNanSpeculationProgram(static_cast<std::uint32_t>(request.shader.stage), metadata.nanSpeculationKept != 0u, metadata.nanSpeculationDeclines != 0u);
         std::fprintf(stderr, "[recompile] nan speculation 0x%llx stage=%d candidates=%u speculated=%u clean=%u declined=%u checks_pruned=%u f32_fast_ops=%u f32_repaired_ops=%u\n", static_cast<unsigned long long>(request.shader.codeAddress), static_cast<int>(stageKind), metadata.nanSpeculationCandidates, metadata.nanSpeculationKept, metadata.nanSpeculationClean, metadata.nanSpeculationDeclines, metadata.nanSpeculationPrunedChecks, metadata.nanSpeculationFastOps, metadata.nanSpeculationRepairedOps);
     }
+    if (stageKind == ShaderStageKind::Pixel) program.Metadata().barycentricBuiltinsReadFragCoord = request.target.barycentricBuiltinsReadFragCoord && !program.Metadata().barycentricEmulation;
 
     constexpr DenormalFlushEliminator denormalFlushEliminator;
     if (denormalFlushEliminator.Eliminate(program, translateOptions.float32FlushToZero && translateOptions.float32FlushDeclared).removedFlushes != 0u) {
@@ -1094,6 +1096,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.bindlessFragmentSubgroups = request.target.bindlessFragmentSubgroups;
     targetOptions.twoLaneSpanReadInline = request.target.twoLaneSpanReadInline;
     targetOptions.allowBdaLookupUnroll = request.target.allowBdaLookupUnroll;
+    targetOptions.inlineNanRepairs = request.target.inlineNanRepairs;
 
     constexpr SpirvEmitter spirvEmitter;
     CompiledShaderArtifact result;
@@ -2372,6 +2375,25 @@ RecompileResult materializeVariant(SourceEntry& source, const RecompileRequest& 
     return result;
 }
 
+bool BindlessBorderFallback(const RecompileRequest& request, const IrResourcePlan& plan, const ResourceSnapshot& snapshot) {
+    if (!BindlessLowering(request)) return false;
+    const bool usesCustomBorder = std::ranges::any_of(plan.info.sampledPairs, [&](const auto& pair) {
+        if (plan.info.samplers.at(pair.sampler).table != NoTable) return false;
+        const auto& sampler = snapshot.samplers.at(pair.sampler);
+        return sampler.dwordCount == 4u && SamplerUsesBorderColorTable(sampler.dwords[0], sampler.dwords[3]) &&
+            ResourceMaterializer::BindlessImage(plan.info, plan.stage, pair.image);
+    });
+    return usesCustomBorder && std::ranges::none_of(plan.descriptorSources, [](const DescriptorSource& source) {
+        return source.tableColumn && source.tableColumn->dynamic;
+    });
+}
+
+RecompileRequest WithoutBindlessImages(const RecompileRequest& request) {
+    auto fallback = request;
+    fallback.target.bindlessImages = false;
+    return fallback;
+}
+
 RecompileResult recompileOnce(const RecompileRequest& request) {
     static_cast<void>(RequestInputInfo(request));
     RequestMemoryView memory(request.context.memory);
@@ -2383,17 +2405,21 @@ RecompileResult recompileOnce(const RecompileRequest& request) {
         auto program = PrepareResourceProgram(request);
         const auto plan = materializer.ExtractPlan(program);
         materializer.Materialize(plan, runtime, snapshot);
+        if (BindlessBorderFallback(request, plan, snapshot)) return recompileOnce(WithoutBindlessImages(request));
         const auto variant = CountedCompile([&] { return compileVariant(request, std::move(program)); });
         return materializeResult(variant, request, snapshot);
     }
     const auto source = getSource(request);
+    std::shared_ptr<const IrResourcePlan> plan;
     try {
-        materializer.Materialize(*acquirePlan(request, source, true), runtime, snapshot);
+        plan = acquirePlan(request, source, true);
+        materializer.Materialize(*plan, runtime, snapshot);
     } catch (...) {
         std::lock_guard lock(source->mutex);
         source->program.reset();
         throw;
     }
+    if (BindlessBorderFallback(request, *plan, snapshot)) return recompileOnce(WithoutBindlessImages(request));
     return materializeVariant(*source, request, snapshot);
 }
 
@@ -3232,14 +3258,22 @@ void materializeCapture(ResourceCapture& capture, const SrtRuntime& runtime, boo
 
 }
 
-static std::shared_ptr<const ResourceCapture> captureResources(const RecompileRequest& request, const SrtRuntime& runtime);
+static std::shared_ptr<ResourceCapture> captureResources(const RecompileRequest& request, const SrtRuntime& runtime);
+
+static std::shared_ptr<ResourceCapture> captureBindlessBorder(const RecompileRequest& request, const SrtRuntime& runtime, std::shared_ptr<ResourceCapture> capture) {
+    materializeCapture(*capture, runtime, BindlessLowering(request));
+    if (!BindlessBorderFallback(request, *capture->plan, capture->snapshot)) return capture;
+    auto fallback = captureResources(WithoutBindlessImages(request), runtime);
+    fallback->bindlessBorderSource = std::move(capture->source);
+    return fallback;
+}
 
 std::shared_ptr<const ResourceCapture> CaptureResources(const RecompileRequest& request, const SrtRuntime& runtime) {
     const ScopedRequestGcnOverride gcnOverride(request.gcnGuestShaders);
     return withNanSpeculationFallback(request, [&] { return captureResources(request, runtime); });
 }
 
-static std::shared_ptr<const ResourceCapture> captureResources(const RecompileRequest& request, const SrtRuntime& runtime) {
+static std::shared_ptr<ResourceCapture> captureResources(const RecompileRequest& request, const SrtRuntime& runtime) {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto started = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     // Validates the stage inputs once per request, as GetResourcePlan and Recompile(request) do.
@@ -3254,8 +3288,7 @@ static std::shared_ptr<const ResourceCapture> captureResources(const RecompileRe
         capture->plan = makeResourcePlan(request);
     }
     if (profile) capture->sourceNanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
-    materializeCapture(*capture, runtime, BindlessLowering(request));
-    return capture;
+    return captureBindlessBorder(request, runtime, std::move(capture));
 }
 
 std::shared_ptr<const SourceHandle> ResolveSource(const RecompileRequest& request) {
@@ -3347,14 +3380,14 @@ std::shared_ptr<const ResourceCapture> PreparedShaderInvocation::Capture(const S
         capture->source = handle->source;
         capture->plan = acquirePlan(request, handle->source, true, handle.get());
         trimResourcePlansOverBudget();
-        materializeCapture(*capture, runtime, BindlessLowering(request));
-        return capture;
+        return captureBindlessBorder(request, runtime, std::move(capture));
     });
 }
 
 std::shared_ptr<const RecompileResult> PreparedShaderInvocation::Materialize(const ResourceCapture& capture) const {
     const ScopedGcnGuestShadersOverride gcnOverride(handle->gcnGuestShaders);
-    if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
+    if (capture.bindlessBorderSource.value_or(capture.source) != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
+    if (capture.bindlessBorderSource) return Recompile(request, capture);
     validateCompressedSIntExportsUnlocked(*handle->source, request);
     requireCaptureLowering(request, capture);
     if (request.useCache && ResultMemo()) return materializePreparedMemoized(*handle->source, handle->artifact, request, capture.snapshot, true, nullptr);
@@ -3365,7 +3398,8 @@ std::shared_ptr<const RecompileResult> PreparedShaderInvocation::Materialize(con
 
 std::shared_ptr<const RecompileResult> PreparedShaderInvocation::MaterializeIfMemoized(const ResourceCapture& capture, bool* contended) const {
     const ScopedGcnGuestShadersOverride gcnOverride(handle->gcnGuestShaders);
-    if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
+    if (capture.bindlessBorderSource.value_or(capture.source) != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
+    if (capture.bindlessBorderSource) return nullptr;
     requireCaptureLowering(request, capture);
     if (!request.useCache || !ResultMemo()) return nullptr;
     if (!validateCompressedSIntExportsIfMemoized(*handle->source, request, contended)) return nullptr;
@@ -3377,8 +3411,9 @@ PreparedShaderInvocation PreparedShaderInvocation::Rebound(const RecompileReques
 }
 
 std::uint64_t PreparedShaderInvocation::SnapshotKey(const ResourceCapture& capture) const {
-    if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
+    if (capture.bindlessBorderSource.value_or(capture.source) != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
     std::uint64_t key = snapshotHash(request, capture.snapshot, handle->artifact->info.info, false);
+    if (capture.bindlessBorderSource) key ^= 1u;
     for (const std::uint64_t value : {static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(handle.get())), static_cast<std::uint64_t>(handle->artifact->artifact.variantId), static_cast<std::uint64_t>(request.layout.descriptorSet), static_cast<std::uint64_t>(request.layout.pushConstantSizeBytes)}) {
         key ^= value;
         key *= 0x100000001b3ull;
@@ -3411,7 +3446,8 @@ std::shared_ptr<const RecompileResult> RegistrationResult(const RecompileRequest
 std::shared_ptr<const RecompileResult> MaterializeShader(const RecompileRequest& request, const ResourceCapture& capture, const SourceHandle& handle) {
     const ScopedRequestGcnOverride gcnOverride(request.gcnGuestShaders);
     if (!MatchesPreparedShader(request, handle)) throw std::runtime_error("ShaderRecompiler: prepared artifact does not match the static ABI");
-    if (capture.source != handle.source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
+    if (capture.bindlessBorderSource.value_or(capture.source) != handle.source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
+    if (capture.bindlessBorderSource) return Recompile(request, capture);
     validateCompressedSIntExportsUnlocked(*handle.source, request);
     requireCaptureLowering(request, capture);
     if (request.useCache && ResultMemo()) return materializePreparedMemoized(*handle.source, handle.artifact, request, capture.snapshot, true, nullptr);
@@ -3436,8 +3472,7 @@ std::shared_ptr<const ResourceCapture> CaptureResources(const RecompileRequest& 
         capture->plan = acquirePlan(request, handle.source, true, &handle);
         trimResourcePlansOverBudget();
         if (profile) capture->sourceNanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
-        materializeCapture(*capture, runtime, BindlessLowering(request));
-        return capture;
+        return captureBindlessBorder(request, runtime, std::move(capture));
     });
 }
 
@@ -3449,6 +3484,7 @@ RecompileResult Recompile(const RecompileRequest& request) {
 std::shared_ptr<const RecompileResult> Recompile(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit) {
     const ScopedRequestGcnOverride gcnOverride(request.gcnGuestShaders);
     if (memoHit != nullptr) *memoHit = false;
+    if (capture.bindlessBorderSource && request.target.bindlessImages) return Recompile(WithoutBindlessImages(request), capture, memoHit);
     requireCaptureLowering(request, capture);
     return recompileReporting(request, [&] {
         return withNanSpeculationFallback(
