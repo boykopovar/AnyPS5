@@ -10,6 +10,13 @@
 
 namespace ShaderRecompiler {
 
+inline constexpr std::uint32_t SamplerBorderClampMask = (4u << 0u) | (4u << 3u) | (4u << 6u);
+inline constexpr std::uint32_t SamplerBorderColorTypeMask = 3u << 30u;
+
+constexpr bool SamplerUsesBorderColorTable(std::uint32_t word0, std::uint32_t word3) {
+    return (word3 & SamplerBorderColorTypeMask) == SamplerBorderColorTypeMask && (word0 & SamplerBorderClampMask) != 0u;
+}
+
 enum class ImageType : std::uint32_t {
     Color1D = 8,
     Color2D = 9,
@@ -44,6 +51,7 @@ inline constexpr IrBufferFormat FmaskExpansion = IrBufferFormat::Fmask8_S2_F1;
 [[nodiscard]] std::optional<FmaskLayout> FmaskLayoutOf(IrBufferFormat format);
 [[nodiscard]] IrTextureNumericClass SampledTextureNumericClass(IrBufferFormat format);
 [[nodiscard]] bool IsConvertedUnormTextureFormat(IrBufferFormat format);
+[[nodiscard]] bool IsConvertedSampleTextureFormat(IrBufferFormat format);
 [[nodiscard]] bool IsConvertedSignedTextureFormat(IrBufferFormat format);
 [[nodiscard]] IrBufferFormat RemapTextureFormat(IrBufferFormat format);
 [[nodiscard]] IrBufferFormat RemapStorageTextureFormat(IrBufferFormat format);
