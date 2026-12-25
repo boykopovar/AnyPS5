@@ -4598,6 +4598,72 @@ void verifyRegionMerge(bool strided = false, bool benchmark = false) {
 }
 
 
+void verifyGcnTableDescriptorBase() {
+    using namespace ShaderRecompiler;
+    SetGcnGuestShaders(true);
+    constexpr std::uint64_t RootBase = 0x100000u, ChildBase = 0x200000u, LeafBase = 0x300000u;
+    const auto gcnV = [](std::uint64_t base, std::uint32_t stride) {
+        auto words = TableV(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base)), stride, 2u);
+        words[1] |= 0x7000u;
+        return words;
+    };
+    const auto child = gcnV(LeafBase, 16u);
+    const auto root = gcnV(RootBase, 8u);
+    const std::array<std::uint64_t, 2> parents{ChildBase, ChildBase};
+    const std::array<std::uint32_t, 8> leaves{0x92u, (4u * 256u) << 12u, 0u, 0u, 0x92u, (4u * 256u) << 12u, 0u, 0u};
+    std::vector<std::unique_ptr<IrValue>> values;
+    IrResourcePlan plan;
+    plan.srtPlanComplete = true;
+    plan.resourceTrackingComplete = true;
+    plan.userDataCount = 0u;
+    plan.materializationSources = {2u};
+    plan.descriptorSources.resize(3u);
+    for (std::uint32_t word = 0; word < 4u; ++word) {
+        auto value = std::make_unique<IrValue>(IrOpcode::Void, IrType::U32, word);
+        value->SetImmediateU32(root[word]);
+        plan.descriptorSources[0].dwords[word] = value.get();
+        values.push_back(std::move(value));
+    }
+    plan.descriptorSources[0].dwordCount = 4u;
+    TableColumn parent;
+    parent.heapSource = 0u;
+    parent.stride = 8u;
+    parent.dwordCount = 4u;
+    parent.indirect = true;
+    parent.buffer = true;
+    plan.descriptorSources[1].tableColumn = parent;
+    TableColumn nested;
+    nested.heapSource = 1u;
+    nested.stride = 16u;
+    nested.dwordCount = 4u;
+    nested.sampler = true;
+    plan.descriptorSources[2].tableColumn = nested;
+    SamplerResource resource;
+    resource.source = 2u;
+    resource.table = 0u;
+    plan.info.samplers.push_back(resource);
+    struct Memory {
+        std::array<std::pair<std::uint64_t, std::span<const std::byte>>, 3> blocks;
+    };
+    Memory memory{{{{RootBase, std::as_bytes(std::span(parents))}, {ChildBase, std::as_bytes(std::span(child))}, {LeafBase, std::as_bytes(std::span(leaves))}}}};
+    SrtRuntime runtime{};
+    runtime.userContext = &memory;
+    runtime.readMemory = +[](void* context, std::uint64_t address, std::uint32_t* value) {
+        for (const auto& [base, bytes] : static_cast<Memory*>(context)->blocks) {
+            if (address < base || address - base > bytes.size() - sizeof(*value)) continue;
+            std::memcpy(value, bytes.data() + (address - base), sizeof(*value));
+            return true;
+        }
+        return false;
+    };
+    runtime.descriptorScope = +[](void*, std::size_t) -> std::uint64_t { return 0u; };
+    ResourceSnapshot snapshot;
+    ResourceMaterializer{}.Materialize(plan, runtime, snapshot);
+    require(snapshot.tables.tables.at(0).base == RootBase && snapshot.tables.tables.at(0).keys == 2u, "GCN table descriptor base: the table V# was not read at its 44-bit base");
+    require(snapshot.tables.nested.at(0).keys == 2u && snapshot.tables.nested.at(0).words.size() != 0u, "GCN table descriptor base: the V# a table record points to was not read at its 44-bit base");
+    std::cout << "GCN table descriptor base passed\n";
+}
+
 void verifyNestedSnapshotRetry(bool sampler) {
     using namespace ShaderRecompiler;
     constexpr std::uint32_t Parents = ImageTableAbi::MaxParentKeys / 2u + 1u;
@@ -17547,6 +17613,10 @@ int main(int argc, char** argv) {
             verifySharedDecodeMemo();
             verifyColumnDecodeMemo();
             std::cout << "Shared image table resolutions reuse allocations and preserve sampler invalidation\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--gcn-table-descriptor-base") {
+            verifyGcnTableDescriptorBase();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-decode-memo-guest-mode") {
