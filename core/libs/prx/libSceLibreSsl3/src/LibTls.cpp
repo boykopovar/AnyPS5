@@ -49,6 +49,7 @@ struct ContextStorage {
     ConfigStorage* config;
     TlsRole role;
     std::string error;
+    bool serverReady = false;
 };
 
 ConfigStorage* Storage(TlsConfig* config) {
@@ -219,6 +220,7 @@ int APS5_VABI tls_configure_nid_postfix(TlsContext* context, TlsConfig* config) 
     Release(state->config);
     state->config = replacement;
     if (state->role == TlsRole::Server) {
+        state->serverReady = false;
         TlsTransportConfig settings{};
         settings.cert = replacement->cert;
         settings.certLength = replacement->certLength;
@@ -230,6 +232,7 @@ int APS5_VABI tls_configure_nid_postfix(TlsContext* context, TlsConfig* config) 
             state->error = message;
             return -1;
         }
+        state->serverReady = true;
     }
     return 0;
 }
@@ -301,6 +304,7 @@ bool TlsTransportGetConfig_nid_no_patch(TlsContext* context, TlsTransportConfig*
     config->role = state->role;
     config->verifyClient = state->config->verifyClient != 0;
     config->verifyName = state->config->verifyName != 0;
+    config->serverReady = state->serverReady;
     return true;
 }
 
