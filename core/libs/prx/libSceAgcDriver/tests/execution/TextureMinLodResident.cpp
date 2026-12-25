@@ -45,6 +45,7 @@ constexpr std::uint32_t SwizzleShift = 20;
 constexpr std::uint32_t Swizzle64KbRX = 27;
 constexpr std::uint32_t FormatBc1Unorm = 169;
 constexpr std::uint32_t Type2D = 9;
+constexpr std::uint32_t Type2DArray = 13;
 constexpr std::size_t BlockAlignment = 65536;
 constexpr std::uint32_t Threads = 32;
 constexpr std::uint32_t ClampEdge = 2;
@@ -54,6 +55,12 @@ alignas(256) constexpr std::array<std::uint32_t, 12> SampleCode{
     0x1614008c, 0xe03c1000, 0x8000010a, 0xbf8c3f70, 0xf09c0f08, 0x00820402, 0xbf8c3f70,
     0x34160084, 0xe0781000, 0x8001040b, 0xbf810000, 0xbf810000,
 };
+alignas(256) constexpr auto SampleArrayCode = [] {
+    auto code = SampleCode;
+    code[4] = 0xf09c0f28;
+    code[5] = 0x00820401;
+    return code;
+}();
 
 std::array<std::uint32_t, 8> Descriptor(std::uint64_t address, std::uint32_t minLodLevel) {
     return {
@@ -71,6 +78,14 @@ std::array<std::uint32_t, 8> Descriptor(std::uint64_t address, std::uint32_t min
 std::array<std::uint32_t, 8> BaseLevelDescriptor(std::uint64_t address, std::uint32_t baseLevel) {
     auto words = Descriptor(address, 0u);
     words[3] |= baseLevel << BaseLevelShift;
+    return words;
+}
+
+std::array<std::uint32_t, 8> SecondSliceDescriptor(std::uint64_t address) {
+    auto words = Descriptor(address, 0u);
+    words[3] = 0xfacu | (Type2DArray << 28u);
+    words[4] = 1u | (1u << 16u);
+    words[5] = 0u;
     return words;
 }
 
@@ -246,9 +261,7 @@ std::array<std::uint32_t, 4> BufferDescriptor(std::uint64_t address, std::uint32
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
 }
 
-void CheckFastReuse(const AgcDriver::VulkanDevice& device, const Context& context, GuestBlock& block, const std::array<std::uint32_t, 8>& texture, const std::string& name) {
-    GuestBlock buffers(BlockAlignment);
-    std::memset(buffers.Data(), 0, BlockAlignment);
+ShaderRecompiler::RecompileResult CompileSample(const AgcDriver::VulkanDevice& device, const GuestBlock& buffers, std::span<const std::uint32_t> code, const std::array<std::uint32_t, 8>& texture) {
     std::vector<std::uint32_t> userData(24, 0u);
     const auto input = BufferDescriptor(buffers.Address(), Threads * 12u);
     const auto output = BufferDescriptor(buffers.Address() + OutputOffset, Threads * 16u);
@@ -256,16 +269,22 @@ void CheckFastReuse(const AgcDriver::VulkanDevice& device, const Context& contex
     std::copy(output.begin(), output.end(), userData.begin() + 4);
     std::copy(texture.begin(), texture.end(), userData.begin() + 8);
     userData[16] = ClampEdge | (ClampEdge << 3u) | (ClampEdge << 6u);
-    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(SampleCode.data()), std::as_bytes(std::span(SampleCode))}}};
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
-        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(SampleCode.data()), SampleCode, 0, {}},
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
         {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
         device.Target(),
         {0, 0, 0, 128}
     };
     request.useCache = false;
-    const auto program = ShaderRecompiler::Recompile(request);
+    return ShaderRecompiler::Recompile(request);
+}
+
+void CheckFastReuse(const AgcDriver::VulkanDevice& device, const Context& context, GuestBlock& block, const std::array<std::uint32_t, 8>& texture, const std::string& name) {
+    GuestBlock buffers(BlockAlignment);
+    std::memset(buffers.Data(), 0, BlockAlignment);
+    const auto program = CompileSample(device, buffers, SampleCode, texture);
     const CompiledShader shader{ShaderStage::Compute, &program, 0};
     ClearCachedTextures(context.device);
     AgcDriver::GuestMemory::CollectWritesUncached(block.Address(), static_cast<std::size_t>(DescribeSurface(DecodeTextureResource(texture)).guestBytes));
@@ -275,6 +294,25 @@ void CheckFastReuse(const AgcDriver::VulkanDevice& device, const Context& contex
     const auto second = std::make_shared<ShaderResources>(context, shader);
     Require(first->SampledTextures().size() == 1 && second->SampledTextures().size() == 1 && second->SampledTextures().front() == first->SampledTextures().front(), name + ": two builds over an unchanged texture do not share it");
     Require(outcomes[LookupOutcomes::SampledFast] == before + 1u, name + ": the second build took the full texture lookup instead of the recorded entry");
+    ClearCachedTextures(context.device);
+}
+
+void CheckViewedSliceStore(const AgcDriver::VulkanDevice& device, const Context& context) {
+    const auto geometry = DescribeSurface(DecodeTextureResource(SecondSliceDescriptor(0x10000000ull)));
+    GuestBlock block(static_cast<std::size_t>(geometry.guestBytes));
+    GuestBlock buffers(BlockAlignment);
+    std::memset(block.Data(), 0x5a, static_cast<std::size_t>(geometry.guestBytes));
+    std::memset(buffers.Data(), 0, BlockAlignment);
+    const auto program = CompileSample(device, buffers, SampleArrayCode, SecondSliceDescriptor(block.Address()));
+    const CompiledShader shader{ShaderStage::Compute, &program, 0};
+    ClearCachedTextures(context.device);
+    AgcDriver::GuestMemory::CollectWritesUncached(block.Address(), static_cast<std::size_t>(geometry.guestBytes));
+    const auto first = std::make_shared<ShaderResources>(context, shader);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    block.Data()[geometry.GuestLayerOffset(1u)] ^= 0xffu;
+    const auto second = std::make_shared<ShaderResources>(context, shader);
+    Require(first->SampledTextures().size() == 1 && second->SampledTextures().size() == 1, "second slice of an array: a build does not sample one texture");
+    Require(second->SampledTextures().front() != first->SampledTextures().front(), "second slice of an array: a build after a store into the viewed slice kept the texture made before it");
     ClearCachedTextures(context.device);
 }
 
@@ -304,6 +342,7 @@ int main() {
         CheckFastReuse(*device, context, block, Descriptor(block.Address(), 0u), "whole texture");
         CheckFastReuse(*device, context, block, BaseLevelDescriptor(block.Address(), BaseLevel), "texture viewed from level 2");
         CheckFastReuse(*device, context, block, Descriptor(block.Address(), MinLodLevel), "texture with a minimum LOD");
+        CheckViewedSliceStore(*device, context);
         std::puts("min LOD residency tests passed");
         return 0;
     } catch (const std::exception& error) {

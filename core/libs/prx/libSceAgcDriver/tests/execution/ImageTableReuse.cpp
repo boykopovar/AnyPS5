@@ -47,6 +47,9 @@ constexpr std::uint32_t Stride = 48;
 constexpr std::uint32_t Records = 48;
 constexpr std::uint32_t Moved = 64;
 constexpr std::uint32_t Viewed = 32;
+constexpr std::uint32_t Mipped = 80;
+constexpr std::uint32_t SecondLevelOnly = (1u << 12u) | (1u << 16u);
+constexpr std::uint32_t TwoLevels = 1u << 4u;
 constexpr std::uint32_t EntryLimit = 4;
 constexpr std::uint32_t Lanes = 64;
 constexpr std::uint32_t Format32Float = 22;
@@ -73,6 +76,13 @@ alignas(256) constexpr std::array<std::uint32_t, 28> TableCode{
     0x20000000u, 0x9312b011u, 0xf42c0802u, 0x24000000u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu,
     0x3c800000u, 0x7e0402ffu, 0x3e000000u, 0xf09c8f08u, 0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u,
     0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 30> FullTableCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0x8f108202u, 0xf4200444u,
+    0x20000000u, 0x9312b011u, 0xf4280802u, 0x24000000u, 0xf42c0902u, 0x24000010u, 0x360200bfu, 0x7e020d01u,
+    0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u, 0xf09c0f08u, 0x01090401u, 0x7e120202u,
+    0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 7> StoreCode{
@@ -168,10 +178,9 @@ void Fill(const GuestBlock& block, std::uint32_t texture, float bias) {
     for (std::uint32_t texel = 0; texel < Width * Height; ++texel) block.Texels(texture)[texel] = bias + static_cast<float>(texture) * 100.0f + static_cast<float>(texel);
 }
 
-ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const GuestBlock& block, const std::uint32_t* srt = Srt.data(), const std::uint32_t* keys = Keys.data(), std::uint32_t entries = Records) {
+ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const GuestBlock& block, const std::uint32_t* srt = Srt.data(), const std::uint32_t* keys = Keys.data(), std::uint32_t entries = Records, std::span<const std::uint32_t> code = TableCode) {
     const auto srtAddress = AddressOf(srt);
     const std::array<std::uint32_t, 2> userData{static_cast<std::uint32_t>(srtAddress), static_cast<std::uint32_t>(srtAddress >> 32u)};
-    const std::span<const std::uint32_t> code(TableCode);
     const std::span<const std::uint32_t> table(block.Table(), entries * Stride / 4u);
     const std::array<ShaderRecompiler::MemoryRegion, 4> memory{{
         {AddressOf(code.data()), std::as_bytes(code)},
@@ -215,23 +224,23 @@ void Store(AgcDriver::VulkanDevice& device, const GuestBlock& block, std::uint32
     device.WaitIdle();
 }
 
-std::vector<std::uint32_t> Dispatch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t record, std::uint32_t* keys = Keys.data()) {
+std::vector<std::uint32_t> Dispatch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t record, std::uint32_t* keys = Keys.data(), std::span<const std::uint32_t> code = TableCode) {
     keys[0] = record;
     std::fill(Output.begin(), Output.end(), 0xdeadbeefu);
-    device.Dispatch(result, 1, 1, 1, {}, AddressOf(TableCode.data()));
+    device.Dispatch(result, 1, 1, 1, {}, AddressOf(code.data()));
     device.WaitIdle();
     std::vector<std::uint32_t> red(Lanes);
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) red[lane] = Output[lane * 4u];
     return red;
 }
 
-std::vector<std::uint32_t> DispatchOnQueue(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& program, std::uint32_t element) {
+std::vector<std::uint32_t> DispatchOnQueue(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& program, std::uint32_t element, std::span<const std::uint32_t> code = TableCode) {
     std::vector<std::uint32_t> row;
     std::exception_ptr failure;
     std::thread queue([&] {
         try {
             AgcDriver::GuestMemory::BumpCollectEpoch();
-            row = Dispatch(device, program, element);
+            row = Dispatch(device, program, element, Keys.data(), code);
         } catch (...) {
             failure = std::current_exception();
         }
@@ -949,6 +958,27 @@ bool RunSharedTable(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     Fill(block, 17, 0.875f);
     Require(DispatchOnQueue(device, result, 17) == Row(block.Texels(17)), "image table reuse: a new queue sampled texels from before a CPU write");
     Expect(before, 0, 1, "a tracked CPU write before a different queue samples the table");
+
+    constexpr std::uint32_t mippedRecord = 23;
+    for (const auto texture : {Mipped, Mipped + 1u}) Fill(block, texture, 0.25f);
+    SetRecord(block, mippedRecord, Mipped);
+    block.Table()[mippedRecord * (Stride / 4u) + 7u] |= SecondLevelOnly;
+    block.Table()[mippedRecord * (Stride / 4u) + 9u] |= TwoLevels;
+    const auto secondLevel = [&] {
+        std::vector<std::uint32_t> row(Lanes);
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) row[lane] = std::bit_cast<std::uint32_t>(block.Texels(Mipped)[lane / 2u]);
+        return row;
+    };
+    const auto mipped = Compile(device, block, Srt.data(), Keys.data(), Records, FullTableCode);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(Dispatch(device, mipped, mippedRecord, Keys.data(), FullTableCode) == secondLevel(), "image table reuse: a texture with a base level sampled the wrong texels");
+    before = AgcDriver::Graphics::ImageTableReuses();
+    Require(DispatchOnQueue(device, mipped, mippedRecord, FullTableCode) == secondLevel(), "image table reuse: the next queue sampled the wrong texels of a texture with a base level");
+    Expect(before, 1, 0, "a table with a base-level texture used from another queue");
+    before = AgcDriver::Graphics::ImageTableReuses();
+    Fill(block, Mipped, 0.625f);
+    Require(DispatchOnQueue(device, mipped, mippedRecord, FullTableCode) == secondLevel(), "image table reuse: a new queue sampled a base level from before a CPU write");
+    Expect(before, 0, 1, "a tracked CPU write to a base level before a different queue samples the table");
     return true;
 }
 
