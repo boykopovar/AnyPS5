@@ -5441,8 +5441,7 @@ static int InitializeMatchesParameter(void* self, const std::uint64_t* context, 
         return ParameterBodyMissing;
     }
     auto* destination = reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(implementation) + bodyOffset);
-    *destination = *body;
-    ReferenceCount(destination->object, ReferenceCountOffset).fetch_add(1);
+    CopyIntrusivePtr(destination, body, ReferenceCountOffset);
     parameter->implementation = implementation;
     return 0;
 }

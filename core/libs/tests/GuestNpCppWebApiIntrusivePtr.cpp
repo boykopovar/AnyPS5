@@ -1927,6 +1927,51 @@ static void TestUnregisteredArenaCopyStaysInvalid() {
     Require(body.object == object && body.deleter == RecordDelete);
 }
 
+static void TestUnregisteredArenaCopyStaysInvalidAfterAddressReuse() {
+    alignas(8) unsigned char params[0x28];
+    std::memset(params, 0, sizeof(params));
+    _ZN3sce2Np9CppWebApi6Common10InitParamsC1Ev(params);
+    std::size_t baseline = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&baseline) == 0);
+    std::uint64_t context = 0;
+    _ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(&context);
+    Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &context) == 0);
+    std::uint64_t staleContext = context;
+    auto* object = static_cast<unsigned char*>(NpCppWebApiContextAllocate(&context, ObjectSize));
+    Require(object != nullptr);
+    std::memset(object, 0x5a, ObjectSize);
+    WriteCount(object, 0, 1);
+    deleterCalls = 0;
+    deletedObject = nullptr;
+
+    alignas(8) unsigned char parameter[0x10];
+    std::memset(parameter, 0, sizeof(parameter));
+    Require(_ZN3sce2Np9CppWebApi7Matches2V18MatchApi22ParameterToCreateMatchC1Ev(parameter) == 0);
+    IntrusivePtr body{object, RecordDelete, &staleContext};
+    Require(_ZN3sce2Np9CppWebApi7Matches2V18MatchApi22ParameterToCreateMatch10initializeEPNS1_6Common10LibContextENS6_12IntrusivePtrINS3_18CreateMatchRequestEEE(
+                parameter, &staleContext, &body) == 0);
+    Require(ReadCount(object, 0) == 2);
+    Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == 0);
+    std::size_t available = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == baseline);
+
+    NpCppWebApiTest::LibContext reused;
+    auto* replacement = static_cast<unsigned char*>(NpCppWebApiContextAllocate(reused.value(), ObjectSize));
+    Require(replacement != nullptr);
+    Require(replacement == object);
+    std::memset(replacement, 0x5a, ObjectSize);
+    WriteCount(replacement, 0, 1);
+    const auto populated = MspaceStats(reused);
+
+    Require(_ZN3sce2Np9CppWebApi7Matches2V18MatchApi22ParameterToCreateMatch9terminateEv(parameter) == 0);
+    Require(ReadCount(replacement, 0) == 1);
+    Require(deleterCalls == 0 && deletedObject == nullptr);
+    Require(MspaceStats(reused).currentInuseSize == populated.currentInuseSize);
+    Require(body.object == object && body.deleter == RecordDelete);
+    WriteCount(replacement, 0, 0);
+    NpCppWebApiContextDeallocate(reused.value(), replacement);
+}
+
 static void TestSnapshotFailureReleasesVectorElements() {
     alignas(8) unsigned char params[0x28];
     std::memset(params, 0, sizeof(params));
@@ -2389,6 +2434,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "external-elements") == 0) { TestTerminateReleasesExternalVectorElements(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "unregistered-reuse") == 0) { TestUnregisteredCopyInReusedMapping(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "arena-copy-invalid") == 0) { TestUnregisteredArenaCopyStaysInvalid(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "arena-copy-reused") == 0) { TestUnregisteredArenaCopyStaysInvalidAfterAddressReuse(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "snapshot-failure") == 0) { TestSnapshotFailureReleasesVectorElements(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "reused-mapping") == 0) { TestReusedGuestMappingReleasesAdoptedObject(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "host-body") == 0) { TestHostBackedBodySurvivesSourceTerminate(); return 0; }
@@ -2558,6 +2604,7 @@ int main(int argc, char** argv) {
     TestTerminateReleasesExternalVectorElements();
     TestUnregisteredCopyInReusedMapping();
     TestUnregisteredArenaCopyStaysInvalid();
+    TestUnregisteredArenaCopyStaysInvalidAfterAddressReuse();
     TestSnapshotFailureReleasesVectorElements();
     TestReusedGuestMappingReleasesAdoptedObject();
     TestHostBackedBodySurvivesSourceTerminate();
