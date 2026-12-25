@@ -1048,6 +1048,18 @@ void TestCodecInfo(std::uint32_t context) {
     Require(sceAjmInstanceDestroy(context, instance) == 0);
 }
 
+void TestDtsEncoderJobGuard(std::uint32_t context) {
+    std::uint32_t instance = 0;
+    Require(sceAjmInstanceCreate(context, AJM_CODEC_DTS_ENCODER, 0, &instance) == 0);
+    std::vector<std::uint8_t> batch(4096);
+    AjmBatchInfo info{};
+    std::int32_t result = -1;
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobClearContext(&info, instance, &result) == 0);
+    Require(Refused(context, info));
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
+
 struct FormatSideband {
     std::int32_t result;
     std::int32_t internalResult;
@@ -4064,6 +4076,7 @@ int main(int argc, char** argv) {
     TestGaplessDecode(context);
     TestMp3InitializeRestartsStream(context);
     TestCodecInfo(context);
+    TestDtsEncoderJobGuard(context);
     TestGetInfo(context);
     TestGetStatistics(context);
     TestBatchBounds(context);

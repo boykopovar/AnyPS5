@@ -2074,8 +2074,8 @@ void Execute(const JobHeader& job, const AjmBuffer* inputs, const AjmBuffer* out
         WriteResult(job.sideband, job.sidebandSize, AJM_RESULT_INVALID_PARAMETER);
         return;
     }
-    if (instance->codec == AJM_CODEC_AC3_ENCODER && job.kind != JobKind::Control) {
-        NotImplemented_nid_no_patch("AJM AC-3 encoder job other than setup");
+    if ((instance->codec == AJM_CODEC_AC3_ENCODER || instance->codec == AJM_CODEC_DTS_ENCODER) && job.kind != JobKind::Control) {
+        NotImplemented_nid_no_patch("AJM encoder job other than setup");
     }
 
     switch (job.kind) {
