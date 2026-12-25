@@ -57,7 +57,7 @@ std::uint32_t SplitWaveCount(const SpirvEmitterState& state, const ShaderWorkgro
     if (threads <= 64u || threads % 64u != 0u) return 1u;
     if (program.Info().sharedMemoryBytes != 0u || program.Info().scratchDwords != 0u) return 1u;
     const auto& requirements = state.requirements;
-    if (requirements.functionLds || requirements.ldsLock || requirements.ldsBufferInt64Atomics || requirements.functionScratch || requirements.gdsInt64Atomics || requirements.sharedInt64Atomics || (requirements.orderedLdsLanes && OrderedLdsLanesActive(state))) return 1u;
+    if (requirements.functionLds || requirements.ldsLock || requirements.ldsBufferInt64Atomics || requirements.ldsSharedInt64Atomics || requirements.functionScratch || requirements.gdsInt64Atomics || requirements.sharedInt64Atomics || (requirements.orderedLdsLanes && OrderedLdsLanesActive(state))) return 1u;
     for (const auto* block : program.BlockOrder()) {
         for (const auto* instruction : block->Instructions()) {
             const auto opcode = instruction->Opcode();
@@ -290,6 +290,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.float64DenormPreserve = target.float64DenormPreserve;
     state.depthRangeRemap = target.depthRangeRemap;
     state.registrationModules = target.registrationModules;
+    state.runtimeImageHeaps = target.registrationModules || (program.Resources().stage == IrShaderStage::Compute && program.Metadata().bindings.runtimeImageCount != 0u);
     state.fragmentDescriptorSet = target.fragmentDescriptorSet;
     state.meshBarycentricPixel = target.meshBarycentricPixel;
     state.meshBarycentricVertex = target.meshBarycentricVertex;
@@ -320,6 +321,11 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     if (state.requirements.ldsLock && LdsInDeviceMemory(state) && std::find(target.supportedCapabilities.begin(), target.supportedCapabilities.end(), static_cast<std::uint32_t>(spv::CapabilityInt64Atomics)) != target.supportedCapabilities.end()) {
         state.requirements.ldsLock = false;
         state.requirements.ldsBufferInt64Atomics = true;
+    }
+    if (state.requirements.ldsLock && program.Resources().stage == IrShaderStage::Compute && !LdsInDeviceMemory(state) && target.sharedInt64Atomics && target.spirvVersion >= 0x00010400u && state.inputInfo.compute != nullptr && LdsDwordCount(state) >= 2u) {
+        state.requirements.ldsLock = false;
+        state.requirements.ldsSharedInt64Atomics = true;
+        state.nextWorkgroupOffset = LdsDwordCount(state) * 4u;
     }
     const bool int64Atomics = std::ranges::find(state.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityInt64Atomics)) != state.supportedCapabilities.end();
     if (!int64Atomics && state.requirements.bufferInt64Atomics && !state.requirements.bufferInt64AtomicsExact) {

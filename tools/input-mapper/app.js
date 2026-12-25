@@ -163,6 +163,10 @@ function readDraft() {
         if (!Array.isArray(draft.controllerRemaps) || !draft.controllerRemaps.every(item => item &&
             sdlControllerButtons.includes(item.button) && controllerDestinations.includes(item.destination)) ||
             new Set(draft.controllerRemaps.map(({button}) => button)).size !== draft.controllerRemaps.length) return;
+        if (draft.axisRemaps === undefined) draft.axisRemaps = [];
+        if (!Array.isArray(draft.axisRemaps) || !draft.axisRemaps.every(item => item &&
+            sdlControllerAxes.includes(item.axis) && axisDestinations(item.axis).includes(item.destination)) ||
+            new Set(draft.axisRemaps.map(({axis}) => axis)).size !== draft.axisRemaps.length) return;
         return {draft, raw};
     } catch {}
 }
@@ -174,7 +178,7 @@ function storeDraft() {
     const titleDirty = titleId !== savedConfiguration.titleId;
     try {
         if (mappingDirty || titleDirty) {
-            const raw = JSON.stringify({version: 1, titleId, entries, settings, controllerRemaps, mappingDirty, titleDirty});
+            const raw = JSON.stringify({version: 1, titleId, entries, settings, controllerRemaps, axisRemaps, mappingDirty, titleDirty});
             if (raw !== storedDraft && raw.length <= maximumDraftLength) {
                 sessionStorage.setItem(recoveryKey, raw);
                 storedDraft = raw;
@@ -195,6 +199,7 @@ function resolveDraft(restore) {
         entries = draft.entries.map(({action, type, value, mode}) => ({action, type, value, ...(mode ? {mode} : {})}));
         settings = draft.settings.map(({name, value}) => ({name, value}));
         controllerRemaps = draft.controllerRemaps.map(({button, destination}) => ({button, destination}));
+        axisRemaps = draft.axisRemaps.map(({axis, destination}) => ({axis, destination}));
         byId('profile-title-id').value = draft.titleId;
         savedConfiguration = {
             mapping: draft.mappingDirty ? undefined : mappingSnapshot(),
