@@ -163,7 +163,7 @@ void HeldWaitAfterRewrite(const GuestBlock& block) {
     Require(Load(block, MarkerOffset) == 1, "the wait after the rewritten indirect buffer did not pass once the label was 1 again");
 }
 
-void NestedRewrite(const GuestBlock& block, std::uint32_t marker) {
+void NestedRewrite(const GuestBlock& block, std::uint32_t marker, const std::vector<std::uint32_t>& after = {}) {
     std::array<std::uint32_t, CommandWords> fillers{};
     fillers.fill(Filler);
     std::memcpy(block.Bytes(CommandsOffset), fillers.data(), sizeof(fillers));
@@ -177,8 +177,9 @@ void NestedRewrite(const GuestBlock& block, std::uint32_t marker) {
     auto words = Dispatching(block, call, CommandsOffset);
     const auto writeChild = Dispatching(block, Pm4(0x37, {0x500u, Low(target), High(target), marker}), ChildOffset);
     words.insert(words.end(), writeChild.begin(), writeChild.end());
-    const auto run = Pm4(0x3f, {1, 0, 0, 0, 0, 0, 0, Low(parent), High(parent) & 0xffffu, CommandWords, 0, 0, 0});
+    const auto run = after.empty() ? Pm4(0x3f, {1, 0, 0, 0, 0, 0, 0, Low(parent), High(parent) & 0xffffu, CommandWords, 0, 0, 0}) : CalledBranch(block);
     words.insert(words.end(), run.begin(), run.end());
+    words.insert(words.end(), after.begin(), after.end());
     Packet dcb{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
     Require(sceAgcDriverSubmitDcb(&dcb) == 0, "GPU-written indirect buffer: the nested submission failed");
     AgcDriverWaitIdle_nid_postfix();
@@ -442,6 +443,24 @@ void RewrittenWaitBeforeOwnFlip(const GuestBlock& block) {
     Require(waited == std::vector<std::uint64_t>{0, 1}, "the rendering waits did not wait for the first submission's ticket 0 and then the rewritten wait's ticket 1 of the first flip; they waited for {" + tickets + "}");
 }
 
+void NestedRewriteBeforeFlip(const GuestBlock& block, std::uint32_t marker) {
+    constexpr std::uint32_t Handle = 8;
+    auto output = std::make_shared<TicketOutput>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+    try {
+        NestedRewrite(block, marker, {0xc004105cu, Handle, 0, 1, 0, 0});
+    } catch (const std::exception& error) {
+        throw std::runtime_error(std::string("a flip after an indirect buffer that grew when a dispatch wrote a nested call into it failed the queue: ") + error.what());
+    }
+    int ready = 0;
+    {
+        std::lock_guard lock(output->tickets->mutex);
+        ready = output->tickets->ready;
+    }
+    AgcDriverUnregisterVideoOutput_nid_postfix(Handle, output);
+    Require(ready == 1, "the flip after an indirect buffer that grew when a dispatch wrote a nested call into it completed " + std::to_string(ready) + " times, expected 1");
+}
+
 int main() {
     try {
         {
@@ -461,6 +480,7 @@ int main() {
         LandedWriteBeforeRun(block, 0x5eed0005u, false);
         WriteBeforeCopyLandedBeforeRun(block, 0x5eed0006u);
         RewrittenWaitBeforeOwnFlip(block);
+        NestedRewriteBeforeFlip(block, 0x5eed0007u);
         AgcDriverShutdown_nid_postfix();
         std::puts("GPU-written indirect buffer: indirect buffers run what the dispatch before them wrote");
         return 0;
