@@ -42,6 +42,8 @@
 #include "Optimization/ResourceProgram.hpp"
 #include "BdaAbi.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "ImageTableAbi.hpp"
@@ -1340,7 +1342,12 @@ void ShaderStageTests() {
         fast.context[0x2ab] = 4;
         fast.shader[0x8a] = 0x022c0245;
         fast.shader[0x8b] = 0x9002a;
-        const auto state = AgcDriver::Graphics::DecodeState(fast);
+        std::vector<AgcDriver::Graphics::RegisterRead> fastLog;
+        const auto state = [&] {
+            const AgcDriver::Graphics::RegisterReadLogScope logScope(&fastLog);
+            return AgcDriver::Graphics::DecodeState(fast);
+        }();
+        for (const auto read : fastLog) Require(AgcDriver::Graphics::DrawKeyCovers(read), "DrawKeyRegisters lacks a fast-launch register the decoder reads: " + std::to_string(read.offset));
         Require(state.stages.path == AgcDriver::Graphics::ShaderPath::Geometry && state.stages.vertexWaveSize == 32 && state.stages.mesh, "a fast-launch draw did not decode as wave32 geometry");
         const auto& mesh = *state.stages.mesh;
         Require(mesh.inputPrimitive == 1 && mesh.primitivesPerGroup == 1 && mesh.verticesPerGroup == 1 && mesh.maxVertices == 32 && mesh.maxPrimitives == 64 && mesh.threadsPerGroup == 64 && mesh.ldsSizeDwords == 128 && mesh.verticesPerPrimitive == 32, "a fast-launch subgroup did not decode as one point amplified by PRIM_AMP_FACTOR");
@@ -2784,16 +2791,19 @@ void Color565TargetTests() {
 void SingleChannelSwapBlendTests() {
     auto queue = makeState();
     for (const auto swap : {1u, 2u}) {
+        const std::array<float, 4> constants{float(swap + 1) / 8.0f, 0.25f, 0.375f, 0.5f};
         queue.context[0x31c] = (queue.context[0x31c] & ~((0x1fu << 2u) | (7u << 8u) | (3u << 11u))) | (1u << 2u) | (swap << 11u);
         queue.context[0x8e] = 0xfu;
         for (std::uint32_t i = 0; i < 4; ++i) queue.context[0x105 + i] = std::bit_cast<std::uint32_t>(float(i + 1) / 8.0f);
         queue.context[0x1e0] = (1u << 30u) | 13u;
-        Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == std::array<float, 4>{0.125f, 0.25f, 0.375f, 0.5f}, "a one-channel target with component swap did not keep the constant-colour blend registers");
+        Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == constants, "a one-channel target with component swap did not take its constant-colour blend constant from the exported channel");
         queue.context[0x1e0] = (1u << 30u) | (14u << 8u);
-        Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == std::array<float, 4>{0.125f, 0.25f, 0.375f, 0.5f}, "a one-channel target with component swap did not keep the destination constant-colour blend registers");
-        queue.context[0x1e0] = 0x6001000du;
+        Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == constants, "a one-channel target with component swap did not take its destination constant-colour blend constant from the exported channel");
         queue.context[0x105] = 0x7fc00000u;
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "non-finite register at DWORD 261");
+        Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == constants, "a one-channel target with component swap read the unused red blend constant");
+        queue.context[0x1e0] = 0x6001000du;
+        queue.context[0x105 + swap] = 0x7fc00000u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "non-finite register at DWORD " + std::to_string(0x105u + swap));
         for (std::uint32_t i = 0; i < 4; ++i) queue.context[0x105 + i] = 0x7fc00000u;
         queue.context[0x1e0] = 0x40000504u;
         Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == std::array<float, 4>{}, "non-constant blending on a swapped one-channel target read unused CB_BLEND registers");
@@ -4012,7 +4022,15 @@ void DepthBoundsBiasTests() {
     expectFailure([&] { polygonMode(0x48u); }, "different front and back polygon modes");
     expectFailure([&] { polygonMode(0x18u); }, "a reserved POLY_MODE");
     expectFailure([&] { polygonMode(0x68u); }, "a reserved polygon type");
-    expectFailure([&] { polygonMode(0x808u); }, "depth bias with a point or line polygon mode");
+    wireframe.context[0x280] = 0x80008u;
+    wireframe.context[0x281] = 0xffff0000u;
+    for (const auto mode : {0x01001808u, 0x01003808u}) {
+        wireframe.context[0x205] = mode;
+        state = AgcDriver::Graphics::DecodeState(wireframe);
+        Require(state.polygonMode == VK_POLYGON_MODE_POINT && state.depthBias && !state.depthBiasPerFace && state.depthBiasSlope == 2.0f && state.depthBiasConstant == 4.0f, "a point polygon mode lost the shared depth bias");
+    }
+    wireframe.context[0x2e3] = bits(8.0f);
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(wireframe); }, "per-face depth bias in point polygon mode");
     queue.context[0x280] = 0x100010u;
     expectFailure([&] { polygonMode(0x8u); }, "a point polygon mode with a point size other than one pixel");
     queue.context[0x280] = 0x80008u;
@@ -4039,8 +4057,44 @@ void DepthBoundsBiasTests() {
     lineContext.limits.lineWidthRange[1] = 1.0f;
     lineContext.limits.lineWidthGranularity = 0.0f;
     expectFailure([&] { AgcDriver::Graphics::ValidateLineWidth(lineContext, 2.0f); }, "is outside the range");
+    AgcDriver::Graphics::Context primitiveContext{};
+    Require(AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 4.0f) == 1.0f, "a device without wideLines did not draw one-pixel lines");
+    primitiveContext.wideLines = true;
+    primitiveContext.limits.lineWidthRange[0] = 1.0f;
+    primitiveContext.limits.lineWidthRange[1] = 8.0f;
+    primitiveContext.limits.lineWidthGranularity = 0.5f;
+    Require(AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 4.0f) == 4.0f && AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 4.125f) == 4.0f, "a line width was not drawn at the nearest supported step");
+    Require(AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 0.0f) == 1.0f && AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 20.0f) == 8.0f, "a line width outside the device's range was not clamped");
+    primitiveContext.limits.lineWidthRange[1] = 7.3f;
+    for (const auto width : {7.0f, 7.3f, 20.0f}) {
+        const auto drawn = AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, width);
+        Require(drawn == 7.0f, "a line width was drawn past the last whole step of the device's range");
+        AgcDriver::Graphics::ValidateLineWidth(primitiveContext, drawn);
+    }
+    primitiveContext.limits.lineWidthRange[1] = 1.3f;
+    primitiveContext.limits.lineWidthGranularity = 0.1f;
+    AgcDriver::Graphics::ValidateLineWidth(primitiveContext, AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 4.0f));
+    primitiveContext.limits.lineWidthGranularity = 0.0f;
+    Require(AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 4.0f) == 1.0f, "a device with one line width did not draw it");
     queue.context[0x282] = 0u;
     expectFailure([&] { polygonMode(0x128u); }, "a line polygon mode with a zero line width");
+    queue.context[0x282] = 0x20u;
+    queue.context[0x205] = 0u;
+    Require(AgcDriver::Graphics::DecodeState(queue).lineWidth == 1.0f, "PA_SU_LINE_CNTL changed the line width of filled triangles");
+    for (const auto primitive : {2u, 3u}) {
+        queue.userConfig[0x242] = primitive;
+        Require(AgcDriver::Graphics::DecodeState(queue).lineWidth == 4.0f, "a line list or strip was not drawn at the PA_SU_LINE_CNTL width");
+    }
+    AgcDriver::Graphics::State geometryLines{};
+    geometryLines.stages.path = AgcDriver::Graphics::ShaderPath::TessellationGeometry;
+    geometryLines.stages.tessellationGeometry.emplace().outputPrimitiveSize = 2u;
+    geometryLines.lineWidth = 4.0f;
+    for (const auto mode : {VK_POLYGON_MODE_FILL, VK_POLYGON_MODE_LINE, VK_POLYGON_MODE_POINT}) {
+        geometryLines.polygonMode = mode;
+        Require(AgcDriver::Graphics::DrawsLinePrimitives(geometryLines), "the polygon mode changed how lines of a tessellated geometry stage are drawn");
+    }
+    const auto capturePass = AgcDriver::Graphics::TessellationCapturePass(geometryLines);
+    Require(capturePass.rasterizerDiscard && !capturePass.stages.tessellationGeometry && capturePass.lineWidth == 1.0f && geometryLines.lineWidth == 4.0f, "the discarded pass before a tessellated geometry stage kept the line width");
     queue.context[0x282] = 8u;
     queue.userConfig[0x242] = 2;
     Require(polygonMode(0x8u) == VK_POLYGON_MODE_FILL, "a line list took the point polygon mode of its triangles");
@@ -4564,6 +4618,17 @@ void cmaskTests() {
     largeSliced.context[0x31b] = (1u << 13u) | 1u;
     const auto largeSliceTarget = DecodeColorBuffer(largeSliced.context, 0);
     Require(largeSliceTarget.cmaskFastClear && largeSliceTarget.cmaskAddress == largeCmaskChainBase + 2u * CmaskLayout::Alignment && largeSliceTarget.cmaskBytes == 2u * CmaskLayout::Alignment && largeSliceTarget.cmaskSlice == 1u, "a slice of a multiblock fast-clear target did not step by the CMASK of a whole slice");
+    for (const auto& [attrib, samples, expected] : {std::tuple{0u, 1u, 0x100000ull}, std::tuple{0x12000u, 4u, 0x400000ull}}) {
+        auto sampledSliced = largeSliced;
+        sampledSliced.context[0x3b0] = (511u << 14u) | 511u;
+        sampledSliced.context[0x31d] = attrib;
+        sampledSliced.context[0x31b] = 0u;
+        const auto first = DecodeColorBuffer(sampledSliced.context, 0);
+        sampledSliced.context[0x31b] = (1u << 13u) | 1u;
+        const auto second = DecodeColorBuffer(sampledSliced.context, 0);
+        Require(first.samples == samples && second.samples == samples && second.cmaskFastClear, "a slice of a " + std::to_string(samples) + "-sample fast-clear array did not decode with its samples");
+        Require(second.surfaceAddress - first.surfaceAddress == expected, "slice 1 of a " + std::to_string(samples) + "-sample 512x512 4-byte color array starts " + std::to_string(second.surfaceAddress - first.surfaceAddress) + " bytes after slice 0, expected " + std::to_string(expected));
+    }
     auto mipmappedArray = mipmapped;
     mipmappedArray.context[0x3b8] = 0x0dc6c000u | 3u;
     const auto mipmappedArrayFirst = DecodeColorBuffer(mipmappedArray.context, 0);
@@ -6859,6 +6924,10 @@ void AlphaToCoverageTargetTests(AgcDriver::QueueState queue) {
     for (const auto format : {1u, 2u, 3u, 4u, 5u, 9u, 10u, 11u, 12u, 14u}) {
         select(format, 4, 0);
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage into an unsigned integer MRT0 target");
+    }
+    for (const auto format : {11u, 14u}) {
+        select(format, 5, 0);
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage into a signed integer MRT0 target");
     }
     for (const auto swap : {0u, 1u, 2u, 3u}) {
         select(4, 5, swap);
@@ -10597,6 +10666,275 @@ void imageTableTemplateRefreshTests() {
         Require(!resources.DataWordsDiffer(liveShader), "the refreshed template's words are not the dispatch's");
     }
     Require(mock.live == 0, "image table template refresh resources leaked Vulkan objects");
+}
+
+class TableMemory {
+public:
+    static constexpr std::size_t Granule = 65536;
+
+    explicit TableMemory(std::size_t requested) : bytes((requested + Granule - 1u) / Granule * Granule) {
+#ifdef _WIN32
+        base = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, Granule));
+        if (base != nullptr) GuestArena::GuestArenaCommit_nid_postfix(base, bytes, PAGE_READWRITE, bytes);
+#else
+        void* mapped = mmap(nullptr, bytes + Granule, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapped != MAP_FAILED) {
+            const auto begin = reinterpret_cast<std::uintptr_t>(mapped);
+            const auto aligned = (begin + Granule - 1u) / Granule * Granule;
+            if (aligned != begin) munmap(mapped, aligned - begin);
+            munmap(reinterpret_cast<void*>(aligned + bytes), begin + Granule - aligned);
+            base = reinterpret_cast<std::byte*>(aligned);
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(base, bytes);
+        }
+#endif
+        Require(base != nullptr, "cannot allocate watched texture memory");
+        GuestAllocations::Mutation().Add(base, bytes, true, true, false);
+    }
+
+    ~TableMemory() {
+        GuestAllocations::Mutation().Remove(base);
+#ifdef _WIN32
+        GuestArena::GuestArenaReset_nid_postfix(base, bytes);
+        GuestArena::GuestArenaRelease_nid_postfix(base, bytes);
+#else
+        munmap(base, bytes);
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(base, bytes);
+#endif
+    }
+
+    TableMemory(const TableMemory&) = delete;
+    TableMemory& operator=(const TableMemory&) = delete;
+
+    std::uint64_t Address(std::size_t offset = 0) const { return reinterpret_cast<std::uint64_t>(base) + offset; }
+
+    void LeaveWatch() const { AgcDriver::GuestMemory::Unwatch(Address(), bytes); }
+
+    void ReturnToWatch() const {
+#ifdef _WIN32
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{Address(), Address(bytes)}}};
+        AgcDriver::GuestMemory::Rewatch(span);
+#else
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(base, bytes);
+#endif
+    }
+
+private:
+    std::size_t bytes;
+    std::byte* base = nullptr;
+};
+
+class ComparedTable {
+public:
+    static constexpr std::size_t TexelBytes = 4096;
+
+    explicit ComparedTable(std::vector<std::uint64_t> textures, std::uint32_t height = 16) : addresses(std::move(textures)), context(makeContext(static_cast<std::uint32_t>(addresses.size()))), detiler(context) {
+        namespace Abi = ShaderRecompiler::ImageTableAbi;
+        context.detiler = &detiler;
+        cache.emplace(context);
+        context.textureCache = &*cache;
+        const auto count = static_cast<std::uint32_t>(addresses.size());
+        auto map = makeBinding(Role::ImageTableMap, static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::ImageTableMap), 1, std::vector<std::uint32_t>(Abi::HeaderWords + count));
+        map.guestDescriptor[Abi::HeaderVersion] = Abi::Version;
+        map.guestDescriptor[Abi::HeaderElementCount] = count;
+        map.guestDescriptor[Abi::HeaderElementFaults] = Abi::HeaderWords;
+        map.guestDescriptor[Abi::HeaderSamplerFaults] = Abi::HeaderWords + count;
+        program.bindings.push_back(std::move(map));
+        std::vector<std::uint32_t> words;
+        for (const auto address : addresses) {
+            constexpr std::uint32_t Format32Float = 22;
+            constexpr std::uint32_t Type2D = 9;
+            constexpr std::uint32_t Width = 64;
+            const std::array<std::uint32_t, 8> image{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Float << 20u) | (((Width - 1u) & 3u) << 30u), ((Width - 1u) >> 2u) | ((height - 1u) << 14u) | (1u << 31u), 0xfacu | (Type2D << 28u)};
+            words.insert(words.end(), image.begin(), image.end());
+        }
+        auto images = makeBinding(Role::ImageTable, ShaderRecompiler::RuntimeAbi::ImageTableBinding, count, std::move(words));
+        images.kind = Kind::SampledImage;
+        images.imageShapes.assign(count, ShaderRecompiler::DescriptorImageShape::Image2D);
+        images.imageDepthCompare.resize(count);
+        images.imageSamplers.resize(count);
+        program.bindings.push_back(std::move(images));
+    }
+
+    ~ComparedTable() {
+        AgcDriver::Graphics::ClearCachedTextures(context.device);
+        cache.reset();
+        AgcDriver::Graphics::DestroyRecordingPools(context);
+    }
+
+    ComparedTable(const ComparedTable&) = delete;
+    ComparedTable& operator=(const ComparedTable&) = delete;
+
+    struct Build {
+        std::vector<std::shared_ptr<AgcDriver::Graphics::Texture>> textures;
+        std::uint64_t reused = 0;
+        std::uint64_t resolved = 0;
+        std::uint64_t precompared = 0;
+        std::uint64_t skipped = 0;
+    };
+
+    Build Use() {
+        const auto before = AgcDriver::Graphics::ImageTableReuses();
+        const AgcDriver::Graphics::CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
+        AgcDriver::Graphics::ShaderResources resources(context, shader);
+        const auto after = AgcDriver::Graphics::ImageTableReuses();
+        Build build{{resources.SampledTextures().begin(), resources.SampledTextures().end()}, after.reused - before.reused, after.resolved - before.resolved, after.precompared - before.precompared, after.lookupsSkipped - before.lookupsSkipped};
+        Require(build.textures.size() == addresses.size(), "an image table did not bind one texture per entry");
+        return build;
+    }
+
+    Build UseInNextEpoch() {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        return Use();
+    }
+
+private:
+    static AgcDriver::Graphics::Context makeContext(std::uint32_t count) {
+        mock = MockVulkan{};
+        auto context = mockContext();
+        context.device = makeHandle<VkDevice>();
+        context.deviceProc = mockDepthCopyProc;
+        context.formatProperties = mockFormatProperties;
+        context.memory.memoryTypes[0].propertyFlags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        context.memory.memoryHeapCount = 1;
+        context.memory.memoryHeaps[0] = {std::uint64_t{4} << 30u, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+        context.limits.maxMemoryAllocationCount = 4096;
+        context.imageTableCapacity = count;
+        context.limits.maxDescriptorSetSampledImages = count;
+        context.limits.maxPerStageDescriptorSampledImages = count;
+        context.limits.maxPerStageResources = count + 128u;
+        return context;
+    }
+
+    std::vector<std::uint64_t> addresses;
+    AgcDriver::Graphics::Context context;
+    AgcDriver::Graphics::TextureDetiler detiler;
+    std::optional<AgcDriver::Graphics::TextureCache> cache;
+    ShaderRecompiler::RecompileResult program;
+};
+
+std::vector<std::uint64_t> tableAddresses(const TableMemory& memory, std::size_t count, std::size_t stride = ComparedTable::TexelBytes) {
+    std::vector<std::uint64_t> addresses(count);
+    for (std::size_t index = 0; index < count; ++index) addresses[index] = memory.Address(index * stride);
+    return addresses;
+}
+
+void storeTexel(std::uint64_t address, std::uint32_t value) {
+    *reinterpret_cast<volatile std::uint32_t*>(address) = value;
+}
+
+std::uint64_t storeDuringLookup = 0;
+
+void storeAtFirstCollect(int point) {
+    if (point != 1 || storeDuringLookup == 0) return;
+    storeTexel(std::exchange(storeDuringLookup, 0u), 0x3f000000u);
+}
+
+void comparedTableTrackingTests() {
+    constexpr std::size_t Count = 320;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    if (!AgcDriver::GuestMemory::WriteWatched()) return;
+    TableMemory memory(Count * ComparedTable::TexelBytes);
+    memory.LeaveWatch();
+    {
+        ComparedTable table(tableAddresses(memory, Count));
+        const auto first = table.UseInNextEpoch();
+        const auto second = table.UseInNextEpoch();
+        Require(second.textures == first.textures, "an unchanged table outside the write watch got other textures");
+        memory.ReturnToWatch();
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        storeDuringLookup = memory.Address((Count - 1u) * ComparedTable::TexelBytes);
+        AgcDriver::GuestMemory::SetObservationHookForTest(&storeAtFirstCollect);
+        const auto racing = table.Use();
+        AgcDriver::GuestMemory::SetObservationHookForTest(nullptr);
+        Require(storeDuringLookup == 0u && racing.precompared == Count, "the store did not land between the early compares and the lookups that start tracking the textures");
+        const auto after = table.UseInNextEpoch();
+        Require(after.textures.back() != first.textures.back(), "a store between a texture's early compare and the lookup that started tracking it stayed hidden");
+        Require(std::equal(after.textures.begin(), after.textures.end() - 1, first.textures.begin()), "a store into one texture replaced the others of its table");
+    }
+    Require(mock.live == 0, "the compared table leaked Vulkan objects");
+    std::puts("compared table tracking tests passed");
+}
+
+#ifdef _WIN32
+void comparedTableReclaimTests() {
+    constexpr std::size_t Count = 320;
+    constexpr std::size_t RewatchesPerPresent = 64;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    TableMemory memory(Count * TableMemory::Granule);
+    memory.LeaveWatch();
+    {
+        ComparedTable table(tableAddresses(memory, Count, TableMemory::Granule));
+        const auto watched = [&] {
+            std::size_t covered = 0;
+            for (const auto address : tableAddresses(memory, Count, TableMemory::Granule)) covered += AgcDriver::GuestMemory::Watched(address, ComparedTable::TexelBytes) ? 1u : 0u;
+            return covered;
+        };
+        auto last = table.UseInNextEpoch();
+        std::size_t reclaimed = watched();
+        Require(reclaimed == RewatchesPerPresent, "the first build did not spend its frame's rewatches");
+        for (int use = 0; use < 4; ++use) last = table.UseInNextEpoch();
+        Require(watched() == reclaimed && last.reused == 1u && last.skipped == Count - reclaimed, "a frame without rewatches left did not reuse its table and skip the proved lookups");
+        for (std::size_t frame = 0; frame < Count / RewatchesPerPresent + 2u; ++frame) {
+            AgcDriver::Graphics::Recorder::CountPresent();
+            for (int use = 0; use < 4; ++use) last = table.UseInNextEpoch();
+            Require(watched() == std::min(Count, reclaimed + RewatchesPerPresent), "a frame did not return the next compared textures to the write watch");
+            reclaimed = watched();
+        }
+        Require(reclaimed == Count && last.reused == 1u && last.precompared == 0u, "a table whose textures all returned to the write watch still compared them");
+    }
+    Require(mock.live == 0, "the reclaimed table leaked Vulkan objects");
+    std::puts("compared table reclaim tests passed");
+}
+#endif
+
+struct MixedTable {
+    static constexpr std::size_t Tracked = 256;
+    static constexpr std::size_t Untracked = 320;
+
+    MixedTable() : tracked(Tracked * ComparedTable::TexelBytes), untracked(Untracked * ComparedTable::TexelBytes) { untracked.LeaveWatch(); }
+
+    std::vector<std::uint64_t> Addresses() const {
+        auto addresses = tableAddresses(tracked, Tracked);
+        const auto rest = tableAddresses(untracked, Untracked);
+        addresses.insert(addresses.end(), rest.begin(), rest.end());
+        return addresses;
+    }
+
+    TableMemory tracked;
+    TableMemory untracked;
+};
+
+void comparedTableMemoTests() {
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    if (!AgcDriver::GuestMemory::WriteWatched()) return;
+    MixedTable memory;
+    {
+        ComparedTable table(memory.Addresses());
+        const auto hits = [] { return AgcDriver::Graphics::ImageTableReuses().trackedProofMemoHits; };
+        const auto built = table.UseInNextEpoch();
+        const auto proved = table.UseInNextEpoch();
+        Require(built.resolved == 1u && proved.reused == 1u && proved.skipped == MixedTable::Untracked, "a table with tracked and compared textures was not reused with its compares");
+        auto before = hits();
+        const auto memoized = table.Use();
+        Require(memoized.reused == 1u && hits() == before + 1u, "one compared texture turned the tracked proof memo of its table off");
+        Require(memoized.skipped == MixedTable::Untracked && memoized.textures == built.textures, "a memoized table did not compare its untracked textures");
+
+        const auto changed = MixedTable::Tracked + 200u;
+        storeTexel(memory.untracked.Address(200u * ComparedTable::TexelBytes), 0x3f800000u);
+        before = hits();
+        const auto stored = table.Use();
+        Require(hits() == before + 1u && stored.reused == 1u && stored.skipped + 1u == MixedTable::Untracked, "the memo did not leave exactly the stored compared texture to a full lookup");
+        Require(stored.textures[changed] != built.textures[changed], "the tracked proof memo hid a store into a compared texture");
+        Require(table.Use().textures == stored.textures, "the renewed compared texture was not kept");
+
+        const std::uint32_t value = 0x40000000u;
+        AgcDriver::GuestMemory::Write(memory.tracked.Address(7u * ComparedTable::TexelBytes), std::as_bytes(std::span(&value, 1)));
+        before = hits();
+        const auto rebuilt = table.Use();
+        Require(hits() == before && rebuilt.resolved == 1u && rebuilt.textures[7] != built.textures[7], "the tracked proof memo hid a write to a tracked texture beside compared ones");
+    }
+    Require(mock.live == 0, "the memoized table leaked Vulkan objects");
+    std::puts("compared table memo tests passed");
 }
 
 struct ModuleShape {
@@ -14537,6 +14875,12 @@ void uintTargetTests() {
 
 void sintTargetTests() {
     using ShaderRecompiler::ColorExportPacking;
+    for (const auto& [format, vkFormat, bytes] : {std::tuple{11u, VK_FORMAT_R32G32_SINT, 8u}, std::tuple{14u, VK_FORMAT_R32G32B32A32_SINT, 16u}}) {
+        auto wide = makeState();
+        wide.context[0x31c] = (wide.context.at(0x31c) & ~0x1f7cu) | (format << 2u) | (5u << 8u);
+        const auto decoded = AgcDriver::Graphics::DecodeState(wide).color;
+        Require(decoded.format == vkFormat && decoded.elementBytes == bytes && decoded.packing == ColorExportPacking::Sint, "a two or four channel 32-bit SINT target did not get the signed integer export packing");
+    }
     auto queue = makeState();
     queue.context[0x31c] = (queue.context.at(0x31c) & ~0x1f7cu) | (4u << 2u) | (5u << 8u);
     queue.context[0x1e0] = 1u << 30u;
@@ -15754,10 +16098,23 @@ void validationTests() {
         attribute.resource.fields[3] = 0x1004dfacu;
         Require(AgcDriver::Graphics::VertexBufferReadSize(attribute, 3, 1) == 112, "oob_select 1 past the records still spans its fetch");
         attribute.resource.fields[3] = 0x2004dfacu;
-        expectFailure([&] { AgcDriver::Graphics::VertexBufferReadSize(attribute, 3, 1); }, "record count");
-        expectFailure([&] { AgcDriver::Graphics::VertexBufferReadSize(attribute, 3, 1); }, "vertex fetch exceeds descriptor record count: OOB_SELECT 2, stride 32, NUM_RECORDS 3, vertex index 3");
+        Require(AgcDriver::Graphics::VertexBufferReadSize(attribute, 3, 1) == 112, "oob_select 2 checked the index against NUM_RECORDS");
+        Require(AgcDriver::Graphics::VertexBufferReadSize(attribute, 0, 1, 0) == 16, "oob_select 2 index 0 changed");
+        Require(AgcDriver::Graphics::VertexBufferExtent(attribute) == 80, "oob_select 2 indirect extent is not the descriptor's record range");
+        {
+            auto narrow = attribute;
+            narrow.resource.fields[1] = (narrow.resource.fields[1] & 0xffffu) | (12u << 16u);
+            narrow.resource.fields[2] = 303;
+            narrow.resource.fields[3] = (74u << 12u) | (2u << 28u);
+            Require(AgcDriver::Graphics::VertexBufferReadSize(narrow, 319706, 1) == 12u * 319706u + 12u, "oob_select 2 stride 12 index past NUM_RECORDS was rejected");
+            narrow.resource.fields[2] = 0;
+            Require(AgcDriver::Graphics::VertexBufferReadSize(narrow, 1, 1) == 16 && AgcDriver::Graphics::VertexBufferExtent(narrow) == 16, "a zero-record select-2 descriptor did not use the zero binding");
+        }
         attribute.resource.fields[3] = 0x3004dfacu;
         Require(AgcDriver::Graphics::VertexBufferReadSize(attribute, 3, 1) == 16 && AgcDriver::Graphics::VertexBufferExtent(attribute) == 16, "a short select-3 descriptor did not use the zero binding");
+        attribute.resource.fields[2] = 72;
+        Require(AgcDriver::Graphics::VertexBufferReadSize(attribute, 3, 1) == 112, "oob_select 3 with NUM_RECORDS covering the fetch rejected an index");
+        attribute.resource.fields[2] = 3;
         attribute.resource.fields[3] = 77u << 12u;
         attribute.fetchIndex = 1;
         attribute.resource.fields[1] = 0;
@@ -18617,6 +18974,20 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--texture-tiling") {
             RunTextureTilingTests();
             std::cout << "Texture tiling checks passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--compared-table-tracking") {
+            comparedTableTrackingTests();
+            return 0;
+        }
+#ifdef _WIN32
+        if (argc == 2 && std::string_view(argv[1]) == "--compared-table-reclaim") {
+            comparedTableReclaimTests();
+            return 0;
+        }
+#endif
+        if (argc == 2 && std::string_view(argv[1]) == "--compared-table-memo") {
+            comparedTableMemoTests();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-vram-summary") {
