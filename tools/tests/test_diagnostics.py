@@ -277,6 +277,19 @@ class DiagnosticsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exceeds"):
             engine.digest.load_summary_lines(path, max_bytes=8)
 
+    def test_summary_byte_order_mark(self):
+        path = self.folder / "aps5-summary.jsonl"
+        path.write_text(json.dumps(SUMMARY) + "\n", encoding="utf-8-sig")
+        self.assertEqual(self.cli("analyze", path)["artifacts"][0]["kind"], "summary")
+        item = self.cli("analyze", self.trace)["artifacts"][0]
+        self.assertEqual(item["metadata"]["summary"], SUMMARY)
+        for data in (b"\xef\xbb\xbf{}\n{}\n", b"\xef\xbb\xbf{}\r{}\r\n"):
+            path.write_bytes(data)
+            self.assertEqual(engine.digest.load_summary_lines(path, max_bytes=len(data)), [{}, {}])
+        path.write_bytes(b"{}\n\xef\xbb\xbf{}\n")
+        with self.assertRaisesRegex(ValueError, "aps5-summary.jsonl:2: invalid JSON"):
+            engine.digest.load_summary_lines(path, max_bytes=100)
+
     def test_incomplete(self):
         marker = {"name": "trace buffer full", "ph": "i", "ts": 1500, "tid": 1, "args": {"events_lost": 8}}
         self.trace.write_bytes(gzip.compress(json.dumps(EVENTS + [marker]).encode()))
