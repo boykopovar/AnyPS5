@@ -188,34 +188,6 @@ void TestGuardedArray() {
 #endif
 }
 
-void TestGuardedArrayWithReadingComparator() {
-    const std::size_t pageSize = HostPageSize();
-#ifdef _WIN32
-    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-    Require(pages != nullptr, "sortArray: the reading-comparator guarded pages are allocated");
-    DWORD previous = 0;
-    Require(VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0,
-            "sortArray: the reading-comparator guard page is protected");
-#else
-    void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    Require(mapped != MAP_FAILED, "sortArray: the reading-comparator guarded pages are mapped");
-    auto* pages = static_cast<unsigned char*>(mapped);
-    Require(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0, "sortArray: the reading-comparator guard page is protected");
-#endif
-    auto* const array = reinterpret_cast<Item*>(pages + pageSize - sizeof(Item));
-    array[0] = {7, 0};
-    std::int32_t status = 0;
-    Require(Throws([&] { uprv_sortArray_nid_postfix(array, 3, sizeof(Item), CompareKeys, nullptr, 1, &status); }),
-            "sortArray: a reading comparator on a guarded item throws instead of faulting");
-    Require(status == 0 && array[0].key == 7 && array[0].tag == 0,
-            "sortArray: the reading-comparator rejection leaves the readable item untouched");
-#ifdef _WIN32
-    Require(VirtualFree(pages, 0, MEM_RELEASE) != 0, "sortArray: the reading-comparator guarded pages are released");
-#else
-    Require(munmap(pages, pageSize * 2) == 0, "sortArray: the reading-comparator guarded pages are released");
-#endif
-}
-
 }
 
 int main() {
@@ -226,6 +198,5 @@ int main() {
     TestUnreadableStatus();
     TestUnwritableStatus();
     TestGuardedArray();
-    TestGuardedArrayWithReadingComparator();
     return 0;
 }

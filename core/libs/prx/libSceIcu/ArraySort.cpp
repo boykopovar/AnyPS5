@@ -65,7 +65,7 @@ void InsertionSort(char* array, std::int32_t length, std::int32_t itemSize, Comp
 }
 
 void SubQuickSort(char* array, std::int32_t start, std::int32_t limit, std::int32_t itemSize, Comparator cmp, const void* context,
-                  char* px, char* cx, char* cy) {
+                  char* px, char* pw, char* pt) {
     const std::size_t itemBytes = static_cast<std::size_t>(itemSize);
     std::int32_t left, right;
     do {
@@ -77,37 +77,29 @@ void SubQuickSort(char* array, std::int32_t start, std::int32_t limit, std::int3
         right = limit;
         ReadElement(px, array + ((start + limit) / 2) * itemSize, itemBytes);
         do {
-            for (;;) {
-                ReadElement(cx, array + left * itemSize, itemBytes);
-                if (!(cmp(context, cx, px) < 0)) break;
-                ++left;
-            }
-            for (;;) {
-                ReadElement(cy, array + (right - 1) * itemSize, itemBytes);
-                if (!(cmp(context, px, cy) < 0)) break;
-                --right;
-            }
+            while (cmp(context, array + left * itemSize, px) < 0) ++left;
+            while (cmp(context, px, array + (right - 1) * itemSize) < 0) --right;
             if (left < right) {
                 --right;
                 if (left < right) {
                     char* const leftAddress = array + left * itemSize;
                     char* const rightAddress = array + right * itemSize;
-                    ReadElement(cx, leftAddress, itemBytes);
-                    ReadElement(cy, rightAddress, itemBytes);
-                    WriteElement(rightAddress, cy, itemBytes);
-                    WriteElement(leftAddress, cx, itemBytes);
-                    WriteElement(leftAddress, cy, itemBytes);
-                    WriteElement(rightAddress, cx, itemBytes);
+                    ReadElement(pw, leftAddress, itemBytes);
+                    ReadElement(pt, rightAddress, itemBytes);
+                    WriteElement(rightAddress, pt, itemBytes);
+                    WriteElement(leftAddress, pw, itemBytes);
+                    WriteElement(leftAddress, pt, itemBytes);
+                    WriteElement(rightAddress, pw, itemBytes);
                 }
                 ++left;
             }
         } while (left < right);
 
         if ((right - start) < (limit - left)) {
-            if (start < right - 1) SubQuickSort(array, start, right, itemSize, cmp, context, px, cx, cy);
+            if (start < right - 1) SubQuickSort(array, start, right, itemSize, cmp, context, px, pw, pt);
             start = left;
         } else {
-            if (left < limit - 1) SubQuickSort(array, left, limit, itemSize, cmp, context, px, cx, cy);
+            if (left < limit - 1) SubQuickSort(array, left, limit, itemSize, cmp, context, px, pw, pt);
             limit = right;
         }
     } while (start < limit - 1);
