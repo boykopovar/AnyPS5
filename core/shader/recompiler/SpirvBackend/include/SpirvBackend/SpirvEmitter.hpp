@@ -68,6 +68,7 @@ struct SpirvTargetOptions {
     bool bindlessFragmentSubgroups = true;
     bool twoLaneSpanReadInline = false;
     bool allowBdaLookupUnroll = false;
+    bool inlineNanRepairs = false;
 };
 
 struct SpirvEmitInfo {
