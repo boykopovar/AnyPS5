@@ -391,6 +391,51 @@ static void CheckFailureThrow(const LibcException::CategoryObject* iostream) {
     REQUIRE(caught);
 }
 
+static void CheckCodes(const LibcException::CategoryObject* generic, const LibcException::CategoryObject* system) {
+    REQUIRE(_ZNSt3__115system_categoryEv_nid_postfix() == system && system != generic);
+    const auto message = [](const LibcException::LibcxxErrorCode& code) {
+        LibcxxString result;
+        std::memset(&result, 0xcd, sizeof(result));
+        *__error_nid_postfix() = 61;
+        REQUIRE(_ZNKSt3__110error_code7messageEv_nid_postfix(&result, &code) == &result && *__error_nid_postfix() == 61);
+        const std::string text = Text(result);
+        if ((result.bytes[0] & 1) != 0) {
+            std::uint64_t data = 0;
+            std::memcpy(&data, result.bytes + 16, sizeof(data));
+            _ZdlPv_nid_postfix(reinterpret_cast<void*>(static_cast<std::uintptr_t>(data)));
+        }
+        return text;
+    };
+    REQUIRE(message({17, 0, generic}) == "File exists" && message({2, 0, system}) == "No such file or directory");
+    REQUIRE(message({97, 0, generic}) == "unspecified generic_category error" && message({97, 0, system}) == "unspecified system_category error");
+    bool rejected = false;
+    const LibcException::LibcxxErrorCode empty {1, 0, nullptr};
+    LibcxxString unused {};
+    try { _ZNKSt3__110error_code7messageEv_nid_postfix(&unused, &empty); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    REQUIRE(rejected);
+
+    const auto check = [](const LibcException::LibcxxSystemErrorObject& object, const LibcException::LibcxxErrorCode& code, const char* expected) {
+        const auto what = std::bit_cast<What>(static_cast<const void* const*>(object.base.vtable)[2]);
+        REQUIRE(std::strcmp(what(&object.base), expected) == 0);
+        REQUIRE(object.code.value == code.value && object.code.category == code.category);
+        REQUIRE(TypeOf(object.base.vtable) == &_ZTINSt3__112system_errorE_nid_postfix);
+    };
+    LibcException::LibcxxSystemErrorObject object {};
+    const LibcException::LibcxxErrorCode denied {13, 0, system};
+    _ZNSt3__112system_errorC1ENS_10error_codeE_nid_postfix(&object, denied);
+    check(object, denied, "Permission denied");
+    _ZNSt3__112system_errorD1Ev_nid_postfix(&object);
+    const LibcException::LibcxxErrorCode none {0, 0, generic};
+    _ZNSt3__112system_errorC1ENS_10error_codeE_nid_postfix(&object, none);
+    check(object, none, "");
+    _ZNSt3__112system_errorD1Ev_nid_postfix(&object);
+    const auto text = MakeString("a description longer than an inline string");
+    _ZNSt3__112system_errorC2ENS_10error_codeERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE_nid_postfix(&object, denied, &text);
+    check(object, denied, "a description longer than an inline string: Permission denied");
+    _ZNSt3__112system_errorD2Ev_nid_postfix(&object);
+}
+
 int main() {
     const std::array<void*, 10> api {};
     ApplicationHeapRegister_nid_no_patch(api.data());
@@ -403,6 +448,7 @@ int main() {
     REQUIRE(CheckThrow(0, "no error", "no error") == system);
     REQUIRE(CheckThrow(97, "", "unspecified system_category error") == system);
     CheckSystemCategory(system, generic);
+    CheckCodes(generic, system);
     const LibcException::CategoryObject* iostream = _ZNSt3__117iostream_categoryEv_nid_postfix();
     CheckIostreamCategory(iostream, generic);
     CheckFailure(iostream, generic);
