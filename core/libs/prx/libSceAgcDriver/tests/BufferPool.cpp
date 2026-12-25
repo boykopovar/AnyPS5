@@ -1086,7 +1086,7 @@ void AddressAndHostClasses() {
     {
         Buffer other(context, 10 * MiB + 8192, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible);
         Expect(MemoryOf(other.Handle()) == host && mock.allocations == made, "a retained 11 MiB host buffer did not serve another size in its class");
-        Expect(mock.sizes.at(other.Handle()) == 10 * MiB + 8192 && other.Bytes().size() == 10 * MiB + 8192, "a reused host buffer kept the size of the earlier one");
+        Expect(mock.sizes.at(other.Handle()) == 10 * MiB + 4096 && other.Bytes().size() == 10 * MiB + 8192, "a reused transfer-only host buffer did not keep its class VkBuffer or mapped its class instead of the requested size");
     }
     Buffer larger(context, 11 * MiB + 4096, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible);
     Expect(MemoryOf(larger.Handle()) != host && mock.allocations == made + 1, "a host buffer was served by a retained buffer of a smaller class");
