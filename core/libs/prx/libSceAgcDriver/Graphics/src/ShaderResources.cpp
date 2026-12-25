@@ -3264,7 +3264,8 @@ std::size_t ReusedTableBytes(const ReusedTable& table) {
     const auto depthFlags = table.depthCompare.size();
     std::size_t bytes = sizeof(table) + reserved(table.words) + reserved(table.shapes) + reserved(table.elements) +
         reserved(table.queries) + reserved(table.ranges) + reserved(table.imageSamplers) + reserved(table.samplers) +
-        reserved(table.bound) + reserved(table.representatives) + reserved(table.cachedEntries) + reserved(table.order);
+        reserved(table.bound) + reserved(table.representatives) + reserved(table.cachedEntries) + reserved(table.order) + reserved(table.committed);
+    for (const auto& proof : table.committed) bytes += reserved(proof.ranges);
     if (depthFlags > 64u) bytes += 8u * ((depthFlags - 1u) / 64u + 1u);
     const std::weak_ptr<Texture> noTexture;
     constexpr auto textureAllocation = sizeof(Texture) + 2u * sizeof(std::weak_ptr<Texture>) + alignof(Texture);
