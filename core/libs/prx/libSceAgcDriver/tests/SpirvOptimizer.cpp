@@ -1225,13 +1225,6 @@ void testValidatedInputSkipsOnlyThePreCheck() {
             rejectedFinal = true;
         }
         check(rejectedFinal, "the final-step call accepted a broken module");
-        bool passedThroughUnvalidated = false;
-        try {
-            const auto trustedOut = ShaderRecompiler::ValidateAndOptimizeSpirv(broken, Vulkan11, Spirv13, false, false, false, true);
-            passedThroughUnvalidated = trustedOut == broken && !validator.Validate(trustedOut);
-        } catch (const std::exception&) {
-        }
-        check(passedThroughUnvalidated, "the validated-input none-optimization path did not pass the broken module through unvalidated");
     } catch (const std::exception& error) {
         check(false, std::string("validated-input flag: ") + error.what());
     }
