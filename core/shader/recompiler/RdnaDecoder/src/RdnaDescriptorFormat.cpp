@@ -179,6 +179,10 @@ bool IsConvertedUnormTextureFormat(IrBufferFormat format) {
     return format == IrBufferFormat::Format11_11_10UNorm || format == IrBufferFormat::Format10_11_11UNorm || format == IrBufferFormat::Format2_10_10_10UNorm;
 }
 
+bool IsConvertedSampleTextureFormat(IrBufferFormat format) {
+    return IsConvertedUnormTextureFormat(format) || format == IrBufferFormat::Format6E4Float;
+}
+
 bool IsConvertedSignedTextureFormat(IrBufferFormat format) {
     return format == IrBufferFormat::Format11_11_10SNorm || format == IrBufferFormat::Format11_11_10SInt || format == IrBufferFormat::Format10_11_11SNorm || format == IrBufferFormat::Format10_11_11SInt || format == IrBufferFormat::Format2_10_10_10SNorm || format == IrBufferFormat::Format2_10_10_10SInt;
 }
@@ -260,7 +264,10 @@ std::uint32_t GcnImageFormat(std::uint32_t dataFormat, std::uint32_t numberForma
 }
 
 std::array<std::uint32_t, 8> GcnImageWords(std::span<const std::uint32_t, 8> gcn) {
-    const auto format = GcnImageFormat((gcn[1] >> 20u) & 0x3fu, (gcn[1] >> 26u) & 0xfu);
+    constexpr std::uint32_t UnsupportedGcnFormats = 0x180u;
+    const auto dataFormat = (gcn[1] >> 20u) & 0x3fu;
+    const auto converted = GcnImageFormat(dataFormat, (gcn[1] >> 26u) & 0xfu);
+    const auto format = converted == 0u && dataFormat != 0u ? UnsupportedGcnFormats | dataFormat : converted;
     const auto width = gcn[2] & 0x3fffu;
     const auto height = (gcn[2] >> 14u) & 0x3fffu;
     const auto type = gcn[3] >> 28u;
