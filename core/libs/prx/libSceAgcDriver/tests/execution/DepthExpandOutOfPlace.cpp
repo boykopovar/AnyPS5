@@ -762,6 +762,19 @@ bool RunRepeatedExpand(TexelReader& reader) {
     return counted && expanded;
 }
 
+bool RunRewrittenReadBase(TexelReader& reader) {
+    const auto name = std::string("the game's expand after a CPU write to a read base already expanded from its depth surface");
+    const auto surfaces = NewSurfaces();
+    std::printf("%s: read base 0x%llx, write base 0x%llx\n", name.c_str(), static_cast<unsigned long long>(surfaces.depth), static_cast<unsigned long long>(surfaces.written));
+    Submit(DepthDraw(surfaces, false, false), name + ": depth draw at the read base");
+    Submit(DepthDraw(surfaces, true, true), name + ": DB expand of the drawn surface");
+    std::vector<std::uint32_t> depth(Texels);
+    for (std::uint32_t texel = 0; texel < Texels; ++texel) depth[texel] = std::bit_cast<std::uint32_t>(1.0f - Expected(texel % Width, texel / Width));
+    StoreTiled(surfaces.depth, depth);
+    Submit(DepthDraw(surfaces, true, true), name + ": DB expand after the CPU write");
+    return Expanded(reader, surfaces.written, depth, name);
+}
+
 bool RunStorageImageRead(TexelReader& reader) {
     const auto name = std::string("address-based buffer copies of an image a compute shader stored");
     const auto image = Address(NewBlock(PlaneBytes()));
@@ -927,6 +940,7 @@ int main(int argc, char** argv) {
             {"split-mirrored-buffer-read", [](TexelReader& reader) { return RunSplitRead(reader, SecondHalf::Mirrored, false); }, "depth expand: address-based buffer copies of a write base imported in part and heap-mirrored in part do not hold the read surface's depth"},
             {"split-copied-buffer-read", [](TexelReader& reader) { return RunSplitRead(reader, SecondHalf::Copied, false); }, "depth expand: address-based buffer copies of a write base imported in part and copied in part do not hold the read surface's depth"},
             {"repeated-expand", RunRepeatedExpand, "depth expand: a repeated DB expand wrote the plane when nothing changed, or did not write it after a change"},
+            {"rewritten-read-base", RunRewrittenReadBase, "depth expand: the write base does not hold what the CPU wrote to the read base after its depth surface was expanded"},
             {"address-based-storage-image-read", RunStorageImageRead, "depth expand: an address-based buffer copy of an image did not hold what a compute shader stored to it, or no copy went through the cached address space"},
             {"five-range-write-base", RunFiveRanges, "depth expand: the write base across five registered ranges does not hold the read surface's depth through a texture, a CPU read, an address-based copy or a pointer copy"},
             {"compute-queue-read", RunComputeQueueRead, "depth expand: a buffer copy of the write base on an asynchronous compute queue does not hold the read surface's depth"},

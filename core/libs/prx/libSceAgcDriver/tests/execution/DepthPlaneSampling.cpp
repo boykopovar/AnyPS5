@@ -115,6 +115,7 @@ constexpr std::size_t ParallelStencilOffset = 0x860000;
 constexpr std::size_t ParallelStencilPlaneOffset = 0x880000;
 constexpr std::size_t ParallelD16Offset = 0x8a0000;
 constexpr std::size_t AliasOffset = 0x900000;
+constexpr std::size_t RewrittenArrayOffset = 0x980000;
 constexpr float DrawnDepth = 0.25f;
 constexpr float DrawnD16Depth = 0.2f;
 constexpr std::uint32_t DrawnD16Bits = 13107;
@@ -637,6 +638,33 @@ bool GuestWriteAfterDrawCase(AgcDriver::VulkanDevice& device, GuestBlock& block,
     return true;
 }
 
+bool GuestWriteUnderArrayCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
+    auto* base = block.At(RewrittenArrayOffset);
+    const auto address = reinterpret_cast<std::uintptr_t>(base);
+    if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(address, 2u * SliceBytes)) {
+        std::puts("guest memory has no write watch: the guest write under a sampled depth array is not checked");
+        return false;
+    }
+    const auto swizzle = AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX);
+    const Shape shape{Format32Float, 128, 128, Type2DArray, 1, Swizzle64KbZX};
+    const auto expect = [&](float first, float second, const std::string& when) {
+        Load(device, base, shape, 0, output);
+        Expect(output, Bits(first), "D32 array slice 0 " + when);
+        Load(device, base, shape, 1, output);
+        Expect(output, Bits(second), "D32 array slice 1 " + when);
+    };
+    DrawDepth(device, address, {128, 128}, VK_FORMAT_D32_SFLOAT, DrawnDepth, swizzle);
+    DrawDepth(device, address + SliceBytes, {128, 128}, VK_FORMAT_D32_SFLOAT, 0.5f, swizzle);
+    expect(DrawnDepth, 0.5f, "after both slices were drawn");
+    FillSlice(base, SliceBytes, Bits(0.75f), 4u);
+    expect(0.75f, 0.5f, "after the guest wrote slice 0");
+    FillSlice(base + SliceBytes, SliceBytes, Bits(0.875f), 4u);
+    expect(0.75f, 0.875f, "after the guest wrote slice 1");
+    DrawDepth(device, address, {128, 128}, VK_FORMAT_D32_SFLOAT, 0.625f, swizzle);
+    expect(0.625f, 0.875f, "after slice 0 was drawn over the guest write");
+    return true;
+}
+
 void ExpectMemory(const std::uint8_t* base, std::uint64_t bytes, float expected, const std::string& what) {
     for (std::uint64_t offset = 0; offset < bytes; offset += 4u) {
         std::uint32_t bits = 0;
@@ -987,6 +1015,8 @@ int main(int argc, char** argv) {
         present();
         const bool guestWriteChecked = GuestWriteAfterDrawCase(*device, block, output);
         present();
+        const bool arrayWriteChecked = GuestWriteUnderArrayCase(*device, block, output);
+        present();
         const bool aliasedStoreChecked = AliasedStoreAfterDrawCase(*device, block, output);
         present();
         FirstSliceCase(*device, block, output);
@@ -1012,8 +1042,8 @@ int main(int argc, char** argv) {
             FrameCopiesCase(*device, block, output);
         }
         ParallelAtlasCase(*device, block, output);
-        if (requireWriteWatch && !(guestWriteChecked && aliasedStoreChecked)) {
-            std::puts("skipped, the host has no write watch over guest memory, which the guest write and aliased store cases after a draw need");
+        if (requireWriteWatch && !(guestWriteChecked && arrayWriteChecked && aliasedStoreChecked)) {
+            std::puts("skipped, the host has no write watch over guest memory, which the guest write, array write and aliased store cases after a draw need");
             return VulkanTestSkipped;
         }
         std::puts("depth plane sampling tests passed");
