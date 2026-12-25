@@ -2119,12 +2119,28 @@ static void claimStoredMultisampleMemory(const Context& context, const GuestText
     for (const auto& [begin, end] : WrittenStorageBytes(ArrayLayerWindow(resource, context.limits.maxImageArrayLayers), mip).bytes) ClaimMultisampleTargetStore(begin, end - begin);
 }
 
+static GuestTextureResource storageViewWindow(const Context& context, const GuestTextureResource& requested) {
+    static const bool wholeArray = std::getenv("APS5_NO_STORAGE_VIEW_WINDOW") != nullptr;
+    return ArrayLayerWindow(wholeArray ? requested : ViewedArrayWindow(requested, false), context.limits.maxImageArrayLayers);
+}
+
+static void retireStoredDepth(const Context& context, const GuestTextureResource& viewed, std::uint64_t viewedBytes, std::uint32_t mip) {
+    if (!DepthSurfaceOverlaps(context.device, viewed.baseAddress, viewedBytes)) return;
+    const auto storage = WrittenStorageBytes(viewed, mip);
+    RetireCoveredDepthSurfaces(context.device, storage.bytes, storage.extents);
+}
+
+static void retireRepeatedStoredDepth(const Context& context, const StorageTexture& image, const GuestTextureResource& requested, std::uint32_t mip) {
+    if (mip == 0 && !image.Cached()) return;
+    const auto viewed = storageViewWindow(context, requested);
+    retireStoredDepth(context, viewed, SurfaceGuestBytes(viewed), mip);
+}
+
 // `guestBytes` is the surface size when the caller described the surface already (0: described here).
 std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, std::uint32_t mip, std::uint64_t guestBytes, bool written, std::optional<std::pair<std::uint32_t, std::uint32_t>> layers) {
-    static const bool wholeArray = std::getenv("APS5_NO_STORAGE_VIEW_WINDOW") != nullptr;
     const auto whole = ArrayLayerWindow(requested, context.limits.maxImageArrayLayers);
     const auto wholeBytes = whole.baseAddress == requested.baseAddress && guestBytes != 0 ? guestBytes : SurfaceGuestBytes(whole);
-    const auto viewed = wholeArray || layers ? whole : ArrayLayerWindow(ViewedArrayWindow(requested, false), context.limits.maxImageArrayLayers);
+    const auto viewed = layers ? whole : storageViewWindow(context, requested);
     if (viewed.baseAddress != requested.baseAddress) guestBytes = 0;
     Require(viewed.dimension != TextureDimension::k2DMsaa, "storage image access to a multisampled texture is not implemented");
     const auto viewedBytes = viewed.baseAddress == whole.baseAddress ? wholeBytes : SurfaceGuestBytes(viewed);
@@ -2140,10 +2156,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
     }
     static const bool disabled = std::getenv("APS5_NO_TEXTURE_CACHE") != nullptr;
     if ((DepthPlanesStale() || written) && (written || !layers || disabled)) static_cast<void>(FlushDepthPlanes(viewed.baseAddress, static_cast<std::size_t>(viewedBytes), written ? DepthPlaneScope::Whole : DepthPlaneScope::Overlapped, PublishScope::None));
-    if (written && DepthSurfaceOverlaps(context.device, viewed.baseAddress, viewedBytes)) {
-        const auto storage = WrittenStorageBytes(viewed, mip);
-        RetireCoveredDepthSurfaces(context.device, storage.bytes, storage.extents);
-    }
+    if (written) retireStoredDepth(context, viewed, viewedBytes, mip);
     if (disabled) return StorageTexture::Create(context, *context.detiler, viewed, mip);
     static_cast<void>(words);
     auto* recorder = Recorder::Active();
@@ -5720,8 +5733,10 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
                             continue;
                         }
                         std::shared_ptr<StorageTexture> expected;
-                        if (SameAsPreviousStorageElement(binding, element) && StorageDedupeEnabled()) expected = storageTextures[storageIndex - 1];
-                        else {
+                        if (SameAsPreviousStorageElement(binding, element) && StorageDedupeEnabled()) {
+                            expected = storageTextures[storageIndex - 1];
+                            if (storageWritten[storageIndex]) retireRepeatedStoredDepth(context, *expected, DecodeTextureResource(words), storageMips[storageIndex]);
+                        } else {
                             const auto decoded = DecodeTextureResource(words);
                             const auto claim = storageWritten[storageIndex] ? OverwriteClaimFor(shaders, binding, element, decoded, storageMips[storageIndex], storageIndex < storageFirstLayer.size() && storageFirstLayer[storageIndex]) : std::nullopt;
                             const StorageTexture::OverwriteScope overwrite(claim ? &*claim : nullptr);
@@ -7572,8 +7587,10 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
         const bool stored = written;
         if (stored) claimStoredMultisampleMemory(context, resource, guestBytes, mip);
         // The same surface as the previous element: its image was just looked up and refreshed.
-        if (sameAsPrevious && StorageDedupeEnabled()) storageTextures.push_back(storageTextures.back());
-        else {
+        if (sameAsPrevious && StorageDedupeEnabled()) {
+            storageTextures.push_back(storageTextures.back());
+            if (written) retireRepeatedStoredDepth(context, *storageTextures.back(), resource, mip);
+        } else {
             const auto claim = deferredCompute.program != nullptr && written ? OverwriteClaimFor(std::span<const CompiledShader>(&deferredCompute, 1), binding, element, resource, mip, firstLayer) : std::nullopt;
             const StorageTexture::OverwriteScope overwrite(claim ? &*claim : nullptr);
             storageTextures.push_back(cachedStorageTexture(context, words, resource, mip, guestBytes, written));
