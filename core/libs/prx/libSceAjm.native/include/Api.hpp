@@ -95,5 +95,20 @@ int APS5_VABI sceAjmInstanceGetSize(uint32_t context, uint32_t codec, uint64_t f
 int APS5_VABI sceAjmGetFailedInstance(uint32_t context, void* failed);
 int APS5_VABI sceAjmTelemetryGetLog(uint32_t context, uint8_t* flag, void* log);
 void AjmSetBatchWaitEnterHook_nid_no_patch(void (*hook)(uint32_t batch));
+int APS5_VABI sceAjmBatchCancel_nid_no_patch(uint32_t context, uint32_t batch);
+int APS5_VABI sceAjmBatchErrorDump_nid_no_patch(const AjmBatchInfo* info, AjmBatchError* error);
+int APS5_VABI sceAjmBatchStartBuffer_nid_no_patch(uint32_t context, const uint8_t* batch, uint32_t batch_size, int priority, AjmBatchError* error, uint32_t* batch_id);
+int APS5_VABI sceAjmBatchWait_nid_no_patch(uint32_t context, uint32_t batch, uint32_t timeout, AjmBatchError* error);
+int APS5_VABI sceAjmDecAt9ParseConfigData_nid_no_patch(const void* configData, AjmDecAt9ConfigDataInfo* configInfo);
+int APS5_VABI sceAjmDecMp3ParseFrame_nid_no_patch(const uint8_t* stream, uint32_t streamSize, int parseOfl, AjmDecMp3ParseFrame* frame);
+int APS5_VABI sceAjmFinalize_nid_no_patch(uint32_t context);
+int APS5_VABI sceAjmInitialize_nid_no_patch(int64_t reserved, uint32_t* context);
+int APS5_VABI sceAjmInstanceCreate_nid_no_patch(uint32_t context, uint32_t codec, uint64_t flags, uint32_t* instance);
+int APS5_VABI sceAjmInstanceDestroy_nid_no_patch(uint32_t context, uint32_t instance);
+int APS5_VABI sceAjmMemoryRegister_nid_no_patch(uint32_t context, void* ptr, size_t pages);
+int APS5_VABI sceAjmMemoryUnregister_nid_no_patch(uint32_t context, void* ptr);
+int APS5_VABI sceAjmModuleRegister_nid_no_patch(uint32_t context, uint32_t codec, int64_t reserved);
+int APS5_VABI sceAjmModuleUnregister_nid_no_patch(uint32_t context, uint32_t codec);
+const char* APS5_VABI sceAjmStrError_nid_no_patch(int error);
 
 }

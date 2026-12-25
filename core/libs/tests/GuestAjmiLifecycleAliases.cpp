@@ -283,6 +283,30 @@ void CheckBatches(const Api& alias, const Api& native, const BatchApi& batch) {
     error.Check();
 }
 
+template <typename TFunction>
+TFunction Own(const Module& alias, const Module& native, bool patched, const std::string& name, const char* nid) {
+    const auto exported = alias.Import<TFunction>(patched ? nid : (name + "_nid_disambig1").c_str());
+    Require(exported != native.Import<TFunction>(patched ? nid : name.c_str()));
+    return exported;
+}
+
+void CheckParsers(const Module& alias, const Module& native, bool patched) {
+    const auto strError = Own<decltype(&sceAjmStrError)>(alias, native, patched, "sceAjmStrError", "AxhcqVv5AYU");
+    const auto parseAt9 = Own<decltype(&sceAjmDecAt9ParseConfigData)>(alias, native, patched, "sceAjmDecAt9ParseConfigData", "1t3ixYNXyuc");
+    const auto parseMp3 = Own<decltype(&sceAjmDecMp3ParseFrame)>(alias, native, patched, "sceAjmDecMp3ParseFrame", "eDFeTyi+G3Y");
+    const auto startBuffer = Own<decltype(&sceAjmBatchStartBuffer)>(alias, native, patched, "sceAjmBatchStartBuffer", "fFFkk0xfGWs");
+    Require(std::string_view(strError(0)) == "ok");
+    Require(std::string_view(strError(InvalidContext)) == "context does not exist");
+    AjmDecAt9ConfigDataInfo config{};
+    Require(parseAt9(nullptr, &config) == InvalidParameter);
+    AjmDecMp3ParseFrame frame{};
+    Require(parseMp3(nullptr, 0, 0, &frame) == InvalidParameter);
+    AjmBatchError error{};
+    std::uint32_t id = 0;
+    const std::uint8_t empty[8]{};
+    Require(startBuffer(0, empty, 0, 0, &error, &id) == InvalidContext);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -292,7 +316,21 @@ int main(int argc, char** argv) {
     Require(patched || std::string_view(argv[3]) == "unpatched");
     Module nativeModule(directory / "libSceAjm.native.prx");
     Module aliasModule(directory / "libSceAjmi.prx");
-    const Api alias{
+    std::string_view operation = argv[2];
+    const bool consoleNames = operation.starts_with("sceajm-");
+    if (consoleNames) operation.remove_prefix(7);
+    const Api alias = consoleNames ? Api{
+        Own<decltype(Api::initialize)>(aliasModule, nativeModule, patched, "sceAjmInitialize", "dl+4eHSzUu4"),
+        Own<decltype(Api::finalize)>(aliasModule, nativeModule, patched, "sceAjmFinalize", "MHur6qCsUus"),
+        Own<decltype(Api::create)>(aliasModule, nativeModule, patched, "sceAjmInstanceCreate", "AxoDrINp4J8"),
+        Own<decltype(Api::destroy)>(aliasModule, nativeModule, patched, "sceAjmInstanceDestroy", "RbLbuKv8zho"),
+        Own<decltype(Api::wait)>(aliasModule, nativeModule, patched, "sceAjmBatchWait", "-qLsfDAywIY"),
+        Own<decltype(Api::cancel)>(aliasModule, nativeModule, patched, "sceAjmBatchCancel", "NVDXiUesSbA"),
+        Own<decltype(Api::moduleRegister)>(aliasModule, nativeModule, patched, "sceAjmModuleRegister", "Q3dyFuwGn64"),
+        Own<decltype(Api::moduleUnregister)>(aliasModule, nativeModule, patched, "sceAjmModuleUnregister", "Wi7DtlLV+KI"),
+        Own<decltype(Api::memoryRegister)>(aliasModule, nativeModule, patched, "sceAjmMemoryRegister", "bkRHEYG6lEM"),
+        Own<decltype(Api::memoryUnregister)>(aliasModule, nativeModule, patched, "sceAjmMemoryUnregister", "pIpGiaYkHkM")
+    } : Api{
         aliasModule.Import<decltype(Api::initialize)>(patched ? "QhA7rTjJbro" : "sceAjmiInitialize"),
         aliasModule.Import<decltype(Api::finalize)>(patched ? "BD002VBfhuE" : "sceAjmiFinalize"),
         aliasModule.Import<decltype(Api::create)>(patched ? "ofRX8Vq0ss0" : "sceAjmiInstanceCreate"),
@@ -316,19 +354,22 @@ int main(int argc, char** argv) {
         nativeModule.Import<decltype(Api::memoryRegister)>(patched ? "bkRHEYG6lEM" : "sceAjmMemoryRegister"),
         nativeModule.Import<decltype(Api::memoryUnregister)>(patched ? "pIpGiaYkHkM" : "sceAjmMemoryUnregister")
     };
-    const std::string_view operation = argv[2];
     if (operation == "contexts") {
         CheckContexts(alias, native);
     } else if (operation == "instances") {
         const auto codecType = aliasModule.Import<decltype(&sceAjmiInstanceCodecType)>(patched ? "Uqtj4RSP-JQ" : "sceAjmiInstanceCodecType");
         CheckInstances(alias, native, codecType);
+    } else if (operation == "parsers") {
+        Require(consoleNames);
+        CheckParsers(aliasModule, nativeModule, patched);
     } else {
         Require(operation == "batches");
         const BatchApi batch{
             nativeModule.Import<decltype(BatchApi::initialize)>(patched ? "MmpF1XsQiHw" : "sceAjmBatchInitialize"),
             nativeModule.Import<decltype(BatchApi::statistics)>(patched ? "3cAg7xN995U" : "sceAjmBatchJobGetStatistics"),
             nativeModule.Import<decltype(BatchApi::start)>(patched ? "5tOfnaClcqM" : "sceAjmBatchStart"),
-            aliasModule.Import<decltype(BatchApi::errorDumpAlias)>(patched ? "RbLGSlJB6dc" : "sceAjmiBatchErrorDump"),
+            consoleNames ? Own<decltype(BatchApi::errorDumpAlias)>(aliasModule, nativeModule, patched, "sceAjmBatchErrorDump", "WfAiBW8Wcek")
+                         : aliasModule.Import<decltype(BatchApi::errorDumpAlias)>(patched ? "RbLGSlJB6dc" : "sceAjmiBatchErrorDump"),
             nativeModule.Import<decltype(BatchApi::errorDumpNative)>(patched ? "WfAiBW8Wcek" : "sceAjmBatchErrorDump")
         };
         CheckBatches(alias, native, batch);
