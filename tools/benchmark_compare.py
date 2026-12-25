@@ -279,6 +279,13 @@ def summarize_benchmark(loaded, intervals=None):
 
 
 def load_benchmark_series(path):
+    try:
+        return _load_benchmark_series(path)
+    except (ValueError, OSError, EOFError, RecursionError) as error:
+        raise ValueError(f"{path}: {error}") from error
+
+
+def _load_benchmark_series(path):
     data, source = read_benchmark_json(path, MAX_MANIFEST_BYTES, MAX_MANIFEST_BYTES)
     if not isinstance(data, dict) or data.get("format") != "aps5-bench-series/1":
         raise ValueError("expected series format aps5-bench-series/1")

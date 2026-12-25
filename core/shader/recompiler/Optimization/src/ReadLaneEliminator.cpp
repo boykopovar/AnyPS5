@@ -1,6 +1,8 @@
 #include "Optimization/ReadLaneEliminator.hpp"
+#include "Optimization/SrtWalker/SrtInstructionPredicates.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <set>
@@ -367,7 +369,7 @@ ChainResult searchChain(IrValue* value, std::uint32_t lane, std::uint32_t waveSi
     }
 }
 
-bool isPossibleToEliminate(IrValue* source, std::uint32_t lane, std::uint32_t waveSize) {
+bool isPossibleToEliminate(IrValue* source, std::uint32_t lane, std::uint32_t waveSize, bool acceptImmediates = false) {
     std::vector<IrValue*> queue{source};
     std::vector<std::uint8_t> visited;
 
@@ -377,6 +379,9 @@ bool isPossibleToEliminate(IrValue* source, std::uint32_t lane, std::uint32_t wa
             continue;
         }
         IrValue* inst = chain.value;
+        if (acceptImmediates && isImmediateU32(*inst)) {
+            continue;
+        }
         if (!inst->IsPhi() || inst->ArgumentCount() == 0u) {
             return false;
         }
@@ -399,6 +404,9 @@ IrValue* getRealValue(IrProgram& program, PhiMap& phiMap, IrValue* source, std::
     }
 
     IrValue* inst = chain.value;
+    if (isImmediateU32(*inst)) {
+        return inst;
+    }
     if (!inst->IsPhi()) {
         throw std::runtime_error("ReadLaneEliminator::Eliminate reached a non-phi value while rewriting a lane chain");
     }
@@ -430,6 +438,7 @@ IrValue* getRealValue(IrProgram& program, PhiMap& phiMap, IrValue* source, std::
 }
 
 struct LaneValues {
+    std::vector<IrValue*> writes;
     std::vector<IrValue*> values;
     std::vector<std::uint8_t> inValues;
     std::vector<std::uint8_t> visited;
@@ -461,6 +470,7 @@ void collectLaneValues(IrValue* value, std::uint32_t lane, std::uint32_t waveSiz
         }
         if (selector->ImmediateU32() % waveSize == lane) {
             IrValue* stored = value->Argument(0)->Resolve();
+            out.writes.push_back(value);
             if (markVisited(out.inValues, stored->Id())) out.values.push_back(stored);
             return;
         }
@@ -549,6 +559,53 @@ bool dominates(IrProgram& program, const IrBlock* dominator, const IrBlock* bloc
         }
     }
     return true;
+}
+
+bool reaches(const IrValue* from, const IrValue* target, const std::vector<IrValue*>& barriers) {
+    std::vector<const IrBlock*> pending;
+    std::vector<std::uint8_t> visited;
+    const auto scan = [&](const IrBlock* block, bool started) {
+        for (const IrValue* instruction : block->Instructions()) {
+            if (!started) {
+                started = instruction == from;
+                continue;
+            }
+            if (instruction == target) return true;
+            if (std::ranges::find(barriers, instruction) != barriers.end()) return false;
+        }
+        for (const IrBlock* successor : block->Successors()) {
+            if (markVisited(visited, successor->Id())) pending.push_back(successor);
+        }
+        return false;
+    };
+    if (scan(from->Parent(), false)) return true;
+    while (!pending.empty()) {
+        const IrBlock* block = pending.back();
+        pending.pop_back();
+        if (scan(block, true)) return true;
+    }
+    return false;
+}
+
+bool isLoadedFromUserData(const IrValue* value) {
+    std::vector<const IrValue*> pending{value};
+    std::vector<std::uint8_t> visited;
+    while (!pending.empty()) {
+        const IrValue* current = pending.back()->Resolve();
+        pending.pop_back();
+        if (current->HasImmediate() || current->Opcode() == IrOpcode::GetUserData || !markVisited(visited, current->Id())) continue;
+        if (current->Opcode() != IrOpcode::LoadAddressU32 && !Detail::IsDescriptorHandle(current->Opcode()) && !Detail::IsRuntimeUniformOp(current->Opcode())) return false;
+        for (std::size_t index = 0; index < current->ArgumentCount(); index++) pending.push_back(current->Argument(index));
+    }
+    return true;
+}
+
+bool isRecomputedAfterWrite(IrValue* stored, const IrValue* read, const std::vector<IrValue*>& writes) {
+    if (stored->Parent() == nullptr || isLoadedFromUserData(stored)) return false;
+    if (std::ranges::none_of(writes, [&](const IrValue* write) { return reaches(write, stored, {}); })) return false;
+    std::vector<IrValue*> barriers{stored};
+    std::ranges::copy_if(writes, std::back_inserter(barriers), [&](const IrValue* write) { return write->Argument(0)->Resolve() == stored; });
+    return reaches(stored, read, barriers);
 }
 
 class LaneValueAtBlocks {
@@ -834,12 +891,15 @@ ReadLaneEliminationStats ReadLaneEliminator::Eliminate(IrProgram& program, std::
                 LaneValues values;
                 collectLaneValues(inst->Argument(0), lane, waveSize, false, values);
                 if (values.failed || values.values.empty()) continue;
-                if (IrValue* unique = uniqueLaneValue(inst, std::move(values.values), std::move(values.inValues)); unique != nullptr && !dependsOn(unique, inst)) {
+                IrValue* unique = uniqueLaneValue(inst, std::move(values.values), std::move(values.inValues));
+                if (unique == nullptr || dependsOn(unique, inst)) continue;
+                if (!isRecomputedAfterWrite(unique, inst, values.writes)) {
                     inst->ReplaceUsesWith(LaneValueAtBlocks(program, unique).At(inst->Parent(), inst), true);
                     flows.MarkMutated();
                     stats.rewrittenReads++;
+                    continue;
                 }
-                continue;
+                if (!isPossibleToEliminate(chain.value, lane, waveSize, true)) continue;
             }
 
             PhiMap phiMap;
