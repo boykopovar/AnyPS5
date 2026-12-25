@@ -188,6 +188,9 @@ int Parent(std::string_view name) {
         const auto result = folder.Run("keep");
         Expect(result, 0, "");
         Require(result.error.find("[settings]") == std::string::npos, "a missing file printed: " + result.error);
+    } else if (name == "invalid") {
+        folder.Write("ANYPS5_ASPECT=stretch\nnonsense\n");
+        Expect(folder.Run("stretch"), 1, "[settings] anyps5-settings.ini:2: ");
     } else if (name == "output") {
         folder.Write("APS5_OUTPUT_RESOLUTION=3840x2160\n");
         const auto large = folder.Run("2");

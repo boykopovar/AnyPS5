@@ -2,7 +2,7 @@ add_test_executable(host_settings_startup_tests ${LIBS_INCLUDE_DIR}/tests/HostSe
 target_include_directories(host_settings_startup_tests PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(host_settings_startup_tests PRIVATE libSceVideoOut libSceAgcDriver libkernel libc)
 configure_windows_unwind(host_settings_startup_tests)
-foreach(case aspect environment absent output)
+foreach(case aspect environment absent invalid output)
     add_test(NAME host_settings_startup_${case} COMMAND host_settings_startup_tests ${case})
     set_tests_properties(host_settings_startup_${case} PROPERTIES TIMEOUT 60)
     if(WIN32)
