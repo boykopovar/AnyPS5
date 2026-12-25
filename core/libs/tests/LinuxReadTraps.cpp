@@ -198,6 +198,13 @@ void CheckRearm() {
     Require(GuestWriteWatchReadTrapGeneration_nid_postfix() != generation, "a failed close kept the generation");
     Require(Protection(failing.base + failing.page) == ReadWrite && Protection(failing.base + 2 * failing.page) == ReadWrite, "a trap that could not be closed again kept a page closed");
     Require(!GuestWriteWatchTrapReads_nid_postfix(failing.Address(), 3 * failing.page), "a trap that could not be closed again was still held");
+
+    Region hole(3);
+    Require(GuestWriteWatchTrapReads_nid_postfix(hole.Address(), 3 * hole.page), "a read-write range was not trapped");
+    open(hole, {0});
+    Require(munmap(hole.base, 2 * hole.page) == 0, "cannot unmap the opened page and the closed one after it");
+    GuestWriteWatchRearmReadTraps_nid_postfix();
+    Require(Protection(hole.base + 2 * hole.page) == ReadWrite, "a page behind an unmapped one stayed closed without a trap");
 }
 
 void CheckTrapped() {
