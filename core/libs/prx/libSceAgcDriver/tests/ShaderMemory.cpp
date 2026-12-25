@@ -8934,7 +8934,7 @@ void verifyPointerHopRuntimeHeap() {
     const auto indirectCompiled = CompileTable(indirect);
     require(indirectCompiled.result && indirectCompiled.result->bindlessHeap, "pointer hop runtime heap: the indirect column was not lowered to the bindless heap");
 #if ANYPS5_ENABLE_SPIRV_TOOLS
-    static_cast<void>(ValidateAndOptimizeSpirv(indirectCompiled.result->spirv, indirect.target.vulkanVersion, indirect.target.spirvVersion));
+    static_cast<void>(ValidateAndOptimizeSpirv(indirectCompiled.result->spirv.Words(), indirect.target.vulkanVersion, indirect.target.spirvVersion));
 #endif
 
     auto shared = TableRequest(sharedCode, userData);
@@ -8951,7 +8951,7 @@ void verifyPointerHopRuntimeHeap() {
     const auto sharedCompiled = CompileTable(shared);
     require(sharedCompiled.result && sharedCompiled.result->bindlessHeap, "pointer hop runtime heap: the shared pointer columns were not lowered to the bindless heap");
 #if ANYPS5_ENABLE_SPIRV_TOOLS
-    static_cast<void>(ValidateAndOptimizeSpirv(sharedCompiled.result->spirv, shared.target.vulkanVersion, shared.target.spirvVersion));
+    static_cast<void>(ValidateAndOptimizeSpirv(sharedCompiled.result->spirv.Words(), shared.target.vulkanVersion, shared.target.spirvVersion));
 #endif
 }
 
