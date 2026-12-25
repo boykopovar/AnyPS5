@@ -423,6 +423,12 @@ class ModuleTests(unittest.TestCase):
 
 
 class OutputTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.replay_binary = Path(directory.name) / "library_oracle_replay"
+        self.replay_binary.write_bytes(b"")
+
     def test_write_known_reports_a_non_ascii_path_as_utf8(self):
         from contextlib import redirect_stdout
         from unittest.mock import patch
@@ -445,17 +451,17 @@ class OutputTests(unittest.TestCase):
         error = library_oracle.urllib.error.URLError("timed out")
         with mock.patch.object(library_oracle, "fetch", side_effect=error), mock.patch.object(library_oracle, "replay") as replay, \
                 mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
-            self.assertEqual(library_oracle.main(["libc", "--replay", "replay", "--skip-offline"]), 77)
+            self.assertEqual(library_oracle.main(["libc", "--replay", str(self.replay_binary), "--skip-offline"]), 77)
             self.assertEqual(stdout.getvalue(), "skipped, the libc measurements are not cached and could not be downloaded: <urlopen error timed out>\n")
             with self.assertRaises(library_oracle.urllib.error.URLError):
-                library_oracle.main(["libc", "--replay", "replay"])
+                library_oracle.main(["libc", "--replay", str(self.replay_binary)])
             replay.assert_not_called()
 
     def test_a_wrong_digest_fails_even_when_offline_skips(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(library_oracle.os.environ, LIBRARY_ORACLE_CACHE=directory), \
                 mock.patch.object(library_oracle.fetch, "__defaults__", (lambda url, timeout: io.BytesIO(b"changed"),)), \
                 self.assertRaises(SystemExit) as raised:
-            library_oracle.main(["libc", "--replay", "replay", "--skip-offline"])
+            library_oracle.main(["libc", "--replay", str(self.replay_binary), "--skip-offline"])
         self.assertIn("do not match the pinned digest", str(raised.exception))
 
     def run_main(self, families, replies, arguments=()):
@@ -469,7 +475,7 @@ class OutputTests(unittest.TestCase):
                     mock.patch.object(library_oracle, "replay", side_effect=[reply for reply in replies if reply]), \
                     mock.patch.object(library_oracle, "missing_warning", return_value=None), \
                     mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
-                status = library_oracle.main([*families, "--replay", "replay", "--known", str(known), *arguments])
+                status = library_oracle.main([*families, "--replay", str(self.replay_binary), "--known", str(known), *arguments])
         return status, stdout.getvalue()
 
     def test_a_family_that_cannot_be_downloaded_does_not_hide_a_mismatch(self):
@@ -499,7 +505,7 @@ class OutputTests(unittest.TestCase):
                 mock.patch.object(library_oracle.fetch, "__defaults__", (mock.Mock(side_effect=library_oracle.urllib.error.URLError("timed out")),)), \
                 self.assertRaises(SystemExit) as raised:
             (Path(directory) / f"libc-{library_oracle.FAMILIES['libc'][:12]}.golden.tsv").write_bytes(b"damaged")
-            library_oracle.main(["libc", "--replay", "replay", "--skip-offline"])
+            library_oracle.main(["libc", "--replay", str(self.replay_binary), "--skip-offline"])
         self.assertIn("cannot be read or does not match the pinned digest, and could not be downloaded again", str(raised.exception))
 
 
