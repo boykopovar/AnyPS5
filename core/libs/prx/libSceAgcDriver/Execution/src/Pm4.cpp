@@ -176,8 +176,9 @@ std::uint32_t dmaDestination(std::span<const std::uint32_t> packet) {
     return selector == (DmaSelectGds | 12u) ? DmaSelectGds : selector;
 }
 
-// The bytes a COPY_DATA or DMA_DATA stores: an immediate is a repeating 32-bit pattern, a memory
-// source is read through the checked path (it waits for recorded GPU work that writes it).
+// The bytes a COPY_DATA or DMA_DATA stores: a DMA_DATA immediate is a repeating 32-bit pattern (a
+// COPY_DATA immediate is stored as its dwords by copyDataSource), a memory source is read through the
+// checked path (it waits for recorded GPU work that writes it).
 std::vector<std::byte> copySource(std::uint64_t source, std::size_t bytes, bool immediate) {
     std::vector<std::byte> data(bytes);
     if (immediate) {
@@ -241,8 +242,9 @@ std::vector<std::byte> copyDataSource(std::span<const std::uint32_t> packet, con
         return data;
     }
     if (source == CopyDataSelectGds) return copySource(GdsAddress() + packet[2], bytes, false);
-    if (source != CopyDataGpuClockSource) return copySource(address(packet[2], packet[3]), bytes, CopyDataImmediate(source));
-    const auto value = gpuClockCount();
+    const bool immediate = CopyDataImmediate(source);
+    if (!immediate && source != CopyDataGpuClockSource) return copySource(address(packet[2], packet[3]), bytes, false);
+    const auto value = immediate ? address(packet[2], packet[3]) : gpuClockCount();
     std::vector<std::byte> data(bytes);
     for (std::size_t i = 0; i < bytes; ++i) data[i] = static_cast<std::byte>(value >> (i * 8));
     return data;
@@ -686,7 +688,6 @@ void ValidateGeneral(std::span<const std::uint32_t> packet, std::uint32_t queue,
             require(source != CopyDataRegisterSource || (packet[3] == 0 && registerBankBase(packet[2]) != 0 && registerBankBase(packet[2]) == registerBankBase(packet[2] + copyDataCount(packet) - 1)), "COPY_DATA from a register outside the shader, context and user config registers is not implemented");
             require(source != CopyDataSelectGds || (packet[3] == 0 && gdsRange(packet[2], CopyDataBytes(packet))), "COPY_DATA GDS source range exceeds the GDS");
             require(destination != CopyDataSelectGds || (packet[5] == 0 && gdsRange(packet[4], CopyDataBytes(packet))), "COPY_DATA GDS destination range exceeds the GDS");
-            require(source < 10 || source == CopyDataGpuClockSource || ((packet[1] & 0x10000u) == 0 && packet[3] == 0), "64-bit immediate COPY_DATA is not implemented");
             break;
         }
         case 0x50:
@@ -697,7 +698,6 @@ void ValidateGeneral(std::span<const std::uint32_t> packet, std::uint32_t queue,
             require(memorySelector(dmaSource(packet)) || dmaSource(packet) == DmaSourceData || dmaSource(packet) == DmaSelectGds, "DMA_DATA register source is not implemented");
             require(dmaSource(packet) != DmaSelectGds || (packet[3] == 0 && gdsRange(packet[2], DmaBytes(packet))), "DMA_DATA GDS source range exceeds the GDS");
             require(dmaDestination(packet) != DmaSelectGds || (packet[5] == 0 && gdsRange(packet[4], DmaBytes(packet))), "DMA_DATA GDS destination range exceeds the GDS");
-            require(dmaSource(packet) != DmaSourceData || packet[3] == 0, "DMA_DATA immediate exceeds 32 bits");
             break;
         default: throw std::runtime_error("known packet has no validator");
     }
@@ -938,7 +938,7 @@ std::vector<PacketStore> DecodeStores(std::span<const std::uint32_t> packet) {
             const auto dstSelect = (packet[1] >> 8u) & 0xfu;
             if (dstSelect != 1 && dstSelect != 2 && dstSelect != 5) return {};
             const auto destination = address(packet[4], packet[5]);
-            if (CopyDataImmediate(CopyDataSource(packet))) return {pattern(destination, CopyDataBytes(packet), packet[2])};
+            if (CopyDataImmediate(CopyDataSource(packet))) return {known(destination, std::as_bytes(packet.subspan(2, copyDataCount(packet))))};
             return {runTime(destination, CopyDataBytes(packet))};
         }
         case 0x50: {

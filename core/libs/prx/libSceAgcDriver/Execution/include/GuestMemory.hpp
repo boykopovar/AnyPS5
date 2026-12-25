@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -205,6 +206,10 @@ void SetComparedDecisionHookForTest(void (*hook)());
 bool StoredOver(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool DriverStoredOver(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool StoredAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
+// The byte ranges the driver stored over [address, address + bytes) after `generation`, merged and in
+// address order; nullopt when they are not known exactly (a CPU store, a dropped or possible piece,
+// a page written beside the pieces, an unwatched part).
+std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> DriverStoredRanges_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool OverwrittenAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 // Collect epoch: within one epoch a range already collected is not walked again, CollectWrites
 // returns the current generation instead. A guest write landing between two collects of the same

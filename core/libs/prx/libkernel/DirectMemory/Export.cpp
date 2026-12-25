@@ -559,6 +559,12 @@ int APS5_VABI sceKernelReserveVirtualRange(void** addr, size_t len, int flags, s
  return WriteMapSlot(addr, hint);
 }
 
+static bool OnThreadStack(std::uintptr_t address) {
+ std::uintptr_t start = 0;
+ std::uintptr_t end = 0;
+ return GuestThreadStack(address, &start, &end);
+}
+
 static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info) {
  memset(info, 0, sizeof(VirtualQueryInfo));
  const auto address = reinterpret_cast<uintptr_t>(addr);
@@ -590,13 +596,14 @@ static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info
   info->is_direct = direct ? 1u : 0u;
   const bool pooled = GuestPoolCommit(std::max<uintptr_t>(address, info->start));
   info->is_pooled = pooled ? 1u : 0u;
-  info->is_flexible = !direct && !pooled && best->releasable ? 1u : 0u;
+  info->is_flexible = direct || pooled ? 0u : 1u;
   if (direct) {
    info->start = std::max(info->start, directStart);
    info->end = std::min(info->end, directEnd);
    info->memory_type = memoryType;
   }
-  info->is_committed = direct || pooled ? 1u : 0u;
+  info->is_committed = 1;
+  info->is_stack = !direct && OnThreadStack(std::max<uintptr_t>(address, info->start)) ? 1u : 0u;
   ApplyRangeName(std::max<uintptr_t>(address, info->start), info);
   if (direct) info->offset = physicalOffset + info->start - directStart;
   return 0;
@@ -655,6 +662,8 @@ static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info
  #endif
  info->protection = 1 | (writable ? 2 : 0) | (executable ? 4 : 0);
  info->is_flexible = 1;
+ info->is_committed = 1;
+ info->is_stack = OnThreadStack(address) ? 1u : 0u;
  ApplyRangeName(std::max<uintptr_t>(address, info->start), info);
  return 0;
 }

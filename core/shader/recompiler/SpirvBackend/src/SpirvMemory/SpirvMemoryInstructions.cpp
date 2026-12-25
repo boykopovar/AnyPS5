@@ -592,6 +592,12 @@ void StoreApertureElement(SpirvValueEmitContext& ctx, ResourceKind kind, std::ui
     });
 }
 
+std::uint32_t ApertureComponentOffset(SpirvEmitterState& state, std::uint32_t low, std::uint32_t component) {
+    const auto offset = component * 4u;
+    const auto noWrap = Binary(state, spv::OpULessThanEqual, TypeBool(state), low, ConstantU32(state, 0xffffffffu - offset));
+    return Select(state, TypeU32(state), noWrap, EmitAddU32(state, low, ConstantU32(state, offset)), ConstantU32(state, 0xffffffffu));
+}
+
 template<typename TAperture, typename TGlobal>
 std::uint32_t RouteFlatAccess(SpirvEmitterState& state, std::uint32_t address, std::uint32_t type, TAperture&& aperture, TGlobal&& global) {
     const auto split = SplitAperture(state, address);
@@ -647,7 +653,7 @@ void LoadAddressWide(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint3
             return RouteFlatAccess(state, address, type, [&](ResourceKind kind, std::uint32_t low) {
                 std::array<std::uint32_t, 4> values{};
                 for (std::uint32_t component = 0; component < components; component++) {
-                    values[component] = LoadApertureElement(ctx, kind, Binary(state, spv::OpIAdd, TypeU32(state), low, ConstantU32(state, component * 4u)), 32u);
+                    values[component] = LoadApertureElement(ctx, kind, ApertureComponentOffset(state, low, component), 32u);
                 }
                 return ConstructU32Composite(state, components, values);
             }, [&] { return ConstructU32Composite(state, components, EmitBdaDwordReads(ctx, inst, base, mem.offset, components)); });
@@ -1967,7 +1973,7 @@ void StoreAddressWide(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint
             for (std::uint32_t component = 0; component < components; component++) {
                 const auto value = state.module.AllocateId();
                 state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), value, data, component);
-                StoreApertureElement(ctx, kind, Binary(state, spv::OpIAdd, TypeU32(state), split.low, ConstantU32(state, component * 4u)), 32u, value);
+                StoreApertureElement(ctx, kind, ApertureComponentOffset(state, split.low, component), 32u, value);
             }
         };
         EmitIfCondition(state, split.shared, [&] { storeAperture(ResourceKind::Lds); });

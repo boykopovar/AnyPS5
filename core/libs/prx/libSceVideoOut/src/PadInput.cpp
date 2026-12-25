@@ -534,12 +534,13 @@ PadInputState PadInput::sampleController(int slot) {
     if (result.analogButtonsL2 != 0) result.buttons |= static_cast<std::uint32_t>(Pad::PadButton::L2);
     if (result.analogButtonsR2 != 0) result.buttons |= static_cast<std::uint32_t>(Pad::PadButton::R2);
 
-    const auto stick = [&stickAxes](Pad::StickAxis xAxis, Pad::StickAxis yAxis, int deadzonePercent) {
+    const auto stick = [&stickAxes](Pad::StickAxis xAxis, Pad::StickAxis yAxis, int deadzonePercent, double saturationPercent) {
         return Pad::StickWithDeadzone(static_cast<std::int16_t>(stickAxes[static_cast<std::size_t>(xAxis)]),
-            static_cast<std::int16_t>(stickAxes[static_cast<std::size_t>(yAxis)]), deadzonePercent);
+            static_cast<std::int16_t>(stickAxes[static_cast<std::size_t>(yAxis)]), deadzonePercent, saturationPercent);
     };
-    const auto left = stick(Pad::StickAxis::LeftX, Pad::StickAxis::LeftY, keyboardMouse.Configuration().settings.leftStickDeadzonePercent);
-    const auto right = stick(Pad::StickAxis::RightX, Pad::StickAxis::RightY, keyboardMouse.Configuration().settings.rightStickDeadzonePercent);
+    const auto& settings = appliedMapping->settings;
+    const auto left = stick(Pad::StickAxis::LeftX, Pad::StickAxis::LeftY, settings.leftStickDeadzonePercent, settings.leftStickSaturationPercent);
+    const auto right = stick(Pad::StickAxis::RightX, Pad::StickAxis::RightY, settings.rightStickDeadzonePercent, settings.rightStickSaturationPercent);
     result.sticks = {left[0], left[1], right[0], right[1]};
     switch (type) {
         case SDL_CONTROLLER_TYPE_PS5: result.deviceKind = 1; break;

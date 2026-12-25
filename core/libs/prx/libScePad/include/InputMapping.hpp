@@ -30,6 +30,8 @@ inline constexpr std::size_t MaxTitleIdLength = 32;
 struct InputSettings {
     int leftStickDeadzonePercent = 0;
     int rightStickDeadzonePercent = 0;
+    double leftStickSaturationPercent = 100.0;
+    double rightStickSaturationPercent = 100.0;
     double mouseSensitivity = DefaultMouseSensitivity;
     double mouseVerticalScale = 1.0;
     double mouseCurve = 1.0;
@@ -151,7 +153,7 @@ private:
     std::uint64_t generation = 0;
 };
 
-std::array<std::uint8_t, 2> StickWithDeadzone(std::int16_t x, std::int16_t y, int deadzonePercent);
+std::array<std::uint8_t, 2> StickWithDeadzone(std::int16_t x, std::int16_t y, int deadzonePercent, double saturationPercent = 100.0);
 
 }
 
