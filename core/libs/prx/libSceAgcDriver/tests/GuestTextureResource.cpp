@@ -1271,6 +1271,7 @@ void RunGuestTextureResourceTests() {
     }
     const auto gcnSingleLevel = DescribeSurface(gcnLayered(13u, 7u, 3u, false, 0u));
     if (gcnSingleLevel.guestBytes != 4u * 16384u) gcnLayeredFailures += "; single-level 2D array viewing 4 of 8 slices: guest size is " + std::to_string(gcnSingleLevel.guestBytes) + ", expected 65536";
+    if (!SameSurfaceLayout(gcnLayered(9u, 0u, 0u, false, 1u), gcnLayered(13u, 0u, 0u, false, 1u))) gcnLayeredFailures += "; a two-level 2D T# and the same surface as a one-slice 2D array have different layouts";
     Require(gcnLayeredFailures.empty(), "PS4 layered T# layout" + gcnLayeredFailures);
     RunRememberedRejectionTests();
     RunUnmappedArrayViewTests();
