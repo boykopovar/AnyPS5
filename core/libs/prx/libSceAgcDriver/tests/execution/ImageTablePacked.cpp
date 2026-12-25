@@ -323,7 +323,8 @@ void CheckBy(const Result& result, const Format& format, std::uint32_t selected,
         const auto level = mip ? Input[lane * 4u + 2u] : 0u;
         const auto width = level < Levels ? std::max(Width >> level, 1u) : 0u;
         const auto height = level < Levels ? std::max(Height >> level, 1u) : 0u;
-        const bool inside = column < width && width - column >= elements && row < height;
+        const bool fits = !packed || format.bytes * elements <= 4u;
+        const bool inside = fits && column < width && width - column >= elements && row < height;
         std::array<std::uint32_t, 4> expected{};
         for (std::uint32_t element = 0; inside && element < elements; ++element) {
             const auto raw = Raw(format, selected, level, (column & ~(elements - 1u)) + element, row);
@@ -351,7 +352,9 @@ void ByLoads(AgcDriver::VulkanDevice& device) {
     constexpr std::array formats{
         Format{1u, 1u, 1u}, Format{5u, 1u, 1u}, Format{6u, 1u, 1u}, Format{2u, 1u, 1u},
         Format{7u, 2u, 1u}, Format{11u, 2u, 1u}, Format{12u, 2u, 1u}, Format{8u, 2u, 1u}, Format{13u, 2u, 1u},
-        Format{14u, 2u, 2u}, Format{18u, 2u, 2u}, Format{19u, 2u, 2u}, Format{15u, 2u, 2u}};
+        Format{14u, 2u, 2u}, Format{18u, 2u, 2u}, Format{19u, 2u, 2u}, Format{15u, 2u, 2u},
+        Format{20u, 4u, 1u}, Format{21u, 4u, 1u}, Format{23u, 4u, 2u}, Format{27u, 4u, 2u}, Format{28u, 4u, 2u},
+        Format{56u, 4u, 4u}, Format{60u, 4u, 4u}, Format{61u, 4u, 4u}};
     for (const auto opcode : {0x42u, 0x43u, 0x4au, 0x4bu, 0x70u, 0x71u, 0x73u, 0x74u}) {
         const bool packed = opcode >= 0x70u;
         const auto elements = packed ? opcode == 0x71u || opcode == 0x74u ? 4u : 2u : (opcode & 1u) != 0u ? 4u : 2u;
@@ -359,13 +362,14 @@ void ByLoads(AgcDriver::VulkanDevice& device) {
         std::map<std::uint32_t, std::uint64_t> artifacts;
         std::map<std::uint32_t, std::vector<std::uint32_t>> tableCodes;
         for (const auto& format : formats) {
-            if (elements == 4u && format.bytes != 1u) continue;
+            const bool fits = format.bytes * elements <= 4u;
+            if (!packed && !fits) continue;
             if (packed && (format.id == 2u || format.id == 8u || format.id == 13u || format.id == 15u)) continue;
             const auto count = packed ? 1u : elements * format.components;
             const auto dmask = (1u << count) - 1u;
             auto [code, inserted] = tableCodes.try_emplace(dmask, Code(opcode, dmask, true));
             const auto directCode = Code(opcode, dmask, false);
-            const Format other = format.bytes == 1u ? Format{5u, 1u, 1u} : format.components == 2u ? Format{18u, 2u, 2u} : Format{11u, 2u, 1u};
+            const Format other = format.bytes == 1u || !fits ? Format{5u, 1u, 1u} : format.components == 2u ? Format{18u, 2u, 2u} : Format{11u, 2u, 1u};
             FillTexture(0u, format);
             FillTexture(1u, other);
             if (format.id == 13u) {
@@ -751,9 +755,9 @@ void RejectedEntries(AgcDriver::VulkanDevice& device) {
         Rejection{0x43u, 15u, {11u, 2u, 1u}, Identity},
         Rejection{0x70u, 1u, {2u, 1u, 1u}, Identity},
         Rejection{0x70u, 1u, {13u, 2u, 1u}, Identity},
-        Rejection{0x70u, 1u, {20u, 4u, 1u}, Identity},
-        Rejection{0x71u, 1u, {11u, 2u, 1u}, Identity},
-        Rejection{0x74u, 1u, {18u, 2u, 2u}, Identity},
+        Rejection{0x70u, 1u, {22u, 4u, 1u}, Identity},
+        Rejection{0x71u, 1u, {13u, 2u, 1u}, Identity},
+        Rejection{0x74u, 1u, {15u, 2u, 2u}, Identity},
         Rejection{10u, 1u, {44u, 4u, 4u}, Identity},
         Rejection{10u, 1u, {50u, 4u, 4u}, Identity},
         Rejection{10u, 1u, {133u, 2u, 3u}, Identity},

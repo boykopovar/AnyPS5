@@ -174,19 +174,23 @@ struct PhysicalMemoryPool {
         return true;
     }
 
-    bool Retype(uint64_t start, size_t len, int memoryType) {
+    bool Retype(uint64_t start, size_t len, int memoryType, DirectMemoryBlocks* spares = nullptr) {
         const auto lock = Lock();
-        return RetypeLocked(lock, start, len, memoryType);
+        return RetypeLocked(lock, start, len, memoryType, spares);
     }
 
-    bool RetypeLocked(const std::unique_lock<std::mutex>& lock, uint64_t start, size_t len, int memoryType) {
+    bool RetypeLocked(const std::unique_lock<std::mutex>& lock, uint64_t start, size_t len, int memoryType, DirectMemoryBlocks* spares = nullptr) {
         RequireLocked(lock);
         uint64_t lo, hi;
         if (!PageSpan(start, len, lo, hi)) return false;
 
-        const bool splitLo = _splitAt(lo);
+        BlockMap::iterator first = _blocks.upper_bound(lo);
+        if (first != _blocks.begin() && std::prev(first)->second.end > lo) --first;
+        if (std::all_of(first, _blocks.lower_bound(hi), [&](const auto& block) { return block.second.type == memoryType; })) return true;
+
+        const bool splitLo = _splitAt(lo, spares);
         try {
-            _splitAt(hi);
+            _splitAt(hi, spares);
         } catch (...) {
             if (splitLo) _unsplitAt(lo);
             throw;
@@ -247,11 +251,8 @@ struct PhysicalMemoryPool {
     }
 
 private:
-    struct Block {
-        uint64_t end;
-        int type;
-    };
-    typedef std::map<uint64_t, Block> BlockMap;
+    using Block = DirectMemoryBlock;
+    using BlockMap = DirectMemoryBlocks;
 
     bool _lastUsedPage(size_t first, size_t count, size_t& out) const {
         for (size_t i = count; i-- > 0;) {
@@ -331,14 +332,21 @@ private:
         return true;
     }
 
-    bool _splitAt(uint64_t at) {
+    bool _splitAt(uint64_t at, BlockMap* spares = nullptr) {
         BlockMap::iterator it = _blocks.upper_bound(at);
         if (it == _blocks.begin()) return false;
         --it;
         if (it->first == at || it->second.end <= at) return false;
 
         const Block tail = {it->second.end, it->second.type};
-        _blocks.emplace(at, tail);
+        if (spares == nullptr) {
+            _blocks.emplace(at, tail);
+        } else {
+            auto spare = spares->extract(spares->begin());
+            spare.key() = at;
+            spare.mapped() = tail;
+            _blocks.insert(std::move(spare));
+        }
         it->second.end = at;
         return true;
     }
@@ -413,6 +421,14 @@ bool DirectMemoryFind(int64_t offset, bool findNext, int64_t* start, int64_t* en
 
 void DirectMemoryRetype(int64_t start, size_t len, int memoryType) {
     (void)PhysicalMemoryPool::Instance().Retype(static_cast<uint64_t>(start), len, memoryType);
+}
+
+DirectMemoryBlocks DirectMemoryRetypeSpares() {
+    return {{0, {}}, {1, {}}};
+}
+
+void DirectMemoryRetypeWithSpares(int64_t start, size_t len, int memoryType, DirectMemoryBlocks& spares) {
+    (void)PhysicalMemoryPool::Instance().Retype(static_cast<uint64_t>(start), len, memoryType, &spares);
 }
 
 std::unique_lock<std::mutex> DirectMemoryPoolLock() {
