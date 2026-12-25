@@ -35,10 +35,16 @@ public:
     virtual bool Launch(const std::string& url) = 0;
 };
 
+enum class UrlConfirmationAnswer {
+    Open,
+    Cancel,
+    Unavailable,
+};
+
 class IUrlConfirmation {
 public:
     virtual ~IUrlConfirmation() = default;
-    virtual bool Confirm(const std::string& url) = 0;
+    virtual UrlConfirmationAnswer Confirm(const std::string& url) = 0;
 };
 
 enum class OpenUrlOutcome {
@@ -53,7 +59,11 @@ inline OpenUrlOutcome OpenUrlOnHost(OpenUrlMode mode, std::string_view url, IUrl
     if (mode == OpenUrlMode::Never) return OpenUrlOutcome::Disabled;
     if (ValidateHostUrl(url) != HostUrlVerdict::Ok) return OpenUrlOutcome::Rejected;
     const std::string address(url);
-    if (mode == OpenUrlMode::Ask && !confirmation.Confirm(address)) return OpenUrlOutcome::Declined;
+    if (mode == OpenUrlMode::Ask) {
+        const UrlConfirmationAnswer answer = confirmation.Confirm(address);
+        if (answer == UrlConfirmationAnswer::Unavailable) return OpenUrlOutcome::Failed;
+        if (answer != UrlConfirmationAnswer::Open) return OpenUrlOutcome::Declined;
+    }
     return launcher.Launch(address) ? OpenUrlOutcome::Launched : OpenUrlOutcome::Failed;
 }
 

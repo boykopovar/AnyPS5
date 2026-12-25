@@ -53,6 +53,7 @@
 #include "FilteredBreakIteratorBuilderObject.hpp"
 #include "CharsetDetection.hpp"
 #include "Normalization.hpp"
+#include "Converter.hpp"
 #include "ClassIds.hpp"
 #include "Normalizer2Accessors.hpp"
 #include "FilteredNormalizerQueries.hpp"

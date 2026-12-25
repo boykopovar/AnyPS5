@@ -160,11 +160,23 @@ void Retiring(const Region& region) {
     AwaitRounds(16);
     Require(Lapses() == lapses, "a range waiting for its lease stopped being reported retiring between wait rounds");
     Require(!done.load(), "a leased range was removed");
+    Spans retiring;
+    spans.clear();
+    Require(GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(before, spans, current, &retiring), "changes are refused to a caller that takes the waiting ranges");
+    Require(retiring.size() == 1 && Covers(retiring, region.At(0), region.At(0x10000)) && !Covers(spans, region.At(0), region.At(0x10000)), "a range that waits for its lease is not reported as retiring");
+    {
+        const auto taken = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+        Require(std::none_of(taken.begin(), taken.end(), [&](const auto& range) { return range->address == region.At(0); }), "a lease taken while a range retires holds it");
+    }
     Require(GuestAllocations::GuestAllocationsPinReadable_nid_no_patch(region.At(0x1000), 0x1000) == nullptr, "a retiring range accepts a new pin");
+    const auto during = Generation();
     pin.reset();
     remover.join();
     GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
     Require(!GuestAllocations::GuestAllocationsRetiring_nid_no_patch(), "a range stays retiring after its mutation ended");
+    retiring.clear();
+    spans.clear();
+    Require(GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(during, spans, current, &retiring) && retiring.empty() && Covers(spans, region.At(0), region.At(0x10000)), "a range that retired after a generation is not logged past it");
     Require(Since(before, spans, current) && Covers(spans, region.At(0), region.At(0x10000)), "the removal after the lease is not logged");
 }
 
@@ -188,9 +200,19 @@ void MultiRangeRetiring(const Region& region) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (Since(before, spans, current) && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
     Require(!Since(before, spans, current), "the multi-range mutation did not wait for the second lease");
+    bool answered = false;
+    bool bothRetiring = false;
+    do {
+        Spans retiring;
+        spans.clear();
+        answered = GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(before, spans, current, &retiring);
+        bothRetiring = Covers(retiring, region.At(0), region.At(0x4000)) && Covers(retiring, region.At(0x8000), region.At(0xc000));
+        if (!bothRetiring) std::this_thread::yield();
+    } while (answered && !bothRetiring && std::chrono::steady_clock::now() < deadline);
     const auto rechecked = GuestAllocationsPinReadable_nid_no_patch(region.At(0), 0x1000);
     second.reset();
     mutator.join();
+    Require(answered && bothRetiring, "a range checked before the one that waits is not reported as retiring");
     Require(rechecked == nullptr, "the first range accepted a fresh pin while the mutation waited for the second");
     Require(GuestAllocationsPinReadable_nid_no_patch(region.At(0), 0x1000) != nullptr, "the first range stayed retired after the mutation ended");
     Require(GuestAllocationsPinReadable_nid_no_patch(region.At(0x8000), 0x1000) != nullptr, "the second range stayed retired after the mutation ended");
