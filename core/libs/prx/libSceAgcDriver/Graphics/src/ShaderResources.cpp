@@ -5341,7 +5341,7 @@ void ShaderResources::subscribeIndex(std::span<const CompiledShader> shaders) {
             const auto elementWords = binding.count != 0 ? binding.guestDescriptor.size() / binding.count : 0;
             for (std::uint32_t element = 0; element < binding.count; ++element) {
                 const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * elementWords, elementWords);
-                if (IsNullTextureResource(words)) continue;
+                if (IsNullSampledTextureResource(words)) continue;
                 if (textureIndex < indexElements.size() && words.size() <= 8) {
                     auto& entry = indexElements[textureIndex];
                     std::copy(words.begin(), words.end(), entry.words.begin());
