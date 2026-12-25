@@ -16,9 +16,10 @@ using AgcDriver::Graphics::Require;
 using ShaderRecompiler::ShaderStage;
 
 constexpr std::uint32_t WaveLanes = 64;
-constexpr std::uint32_t Threads = 2u * WaveLanes;
+constexpr std::uint32_t MaxThreads = 2u * WaveLanes;
+constexpr std::uint32_t NarrowestWaveSubgroup = 32u;
 constexpr std::uint32_t FirstLaneBase = 0x200u;
-alignas(256) std::array<std::uint32_t, Threads> Output{};
+alignas(256) std::array<std::uint32_t, MaxThreads> Output{};
 
 alignas(256) constexpr std::array<std::uint32_t, 20> Code{
     0xbefc03c1, 0x2c020086, 0x34020282, 0x4a0400ff, 0x00000100, 0x4a0600ff, 0x00000200, 0xd8340000,
@@ -26,13 +27,13 @@ alignas(256) constexpr std::array<std::uint32_t, 20> Code{
     0x340a0082, 0xe0701000, 0x80000405, 0xbf810000,
 };
 
-void Run(AgcDriver::VulkanDevice& device) {
+void Run(AgcDriver::VulkanDevice& device, std::uint32_t threads) {
     Output.fill(0xdeadbeefu);
     const auto address = reinterpret_cast<std::uintptr_t>(Output.data());
     const std::vector<std::uint32_t> userData{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), static_cast<std::uint32_t>(sizeof(Output)), 0x31016facu};
     const std::span<const std::uint32_t> code(Code);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
-    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 2048u, {false, false, false}, false, 1};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{threads, 1, 1}, 2048u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
         {WaveLanes, 0, userData, compute, std::nullopt, std::nullopt, memory},
@@ -45,12 +46,12 @@ void Run(AgcDriver::VulkanDevice& device) {
     device.WaitIdle();
 }
 
-void Check() {
-    for (std::uint32_t lane = 0; lane < Threads; ++lane) {
+void Check(std::uint32_t threads) {
+    for (std::uint32_t lane = 0; lane < threads; ++lane) {
         const auto wave = lane / WaveLanes;
         const auto expected = FirstLaneBase + wave * WaveLanes;
-        char text[128];
-        std::snprintf(text, sizeof(text), "LDS wave order: lane %u of wave %u read 0x%08x, expected 0x%08x, which the wave's first lane stored last", lane % WaveLanes, wave, Output[lane], expected);
+        char text[160];
+        std::snprintf(text, sizeof(text), "LDS wave order: in a workgroup of %u threads, lane %u of wave %u read 0x%08x, expected 0x%08x, which the wave's first lane stored last", threads, lane % WaveLanes, wave, Output[lane], expected);
         Require(Output[lane] == expected, text);
     }
 }
@@ -61,8 +62,14 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        Run(*device);
-        Check();
+        Run(*device, WaveLanes);
+        Check(WaveLanes);
+        if (device->Target().subgroupSize < NarrowestWaveSubgroup) {
+            std::printf("two waves in one workgroup skipped, the device's subgroups are narrower than a wave (%u lanes)\n", device->Target().subgroupSize);
+            return 0;
+        }
+        Run(*device, MaxThreads);
+        Check(MaxThreads);
         std::puts("LDS wave order tests passed");
         return 0;
     } catch (const std::exception& error) {
