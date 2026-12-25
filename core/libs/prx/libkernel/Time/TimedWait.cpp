@@ -1167,6 +1167,12 @@ private:
     ThreadExitCleanup exitCleanup;
 };
 
+#ifndef _WIN32
+struct DeliverAfterUnlock {
+    ~DeliverAfterUnlock() { DeliverDeferred(); }
+};
+#endif
+
 }
 
 bool SleepNanosUnlessChanged(std::uint64_t nanos, const std::atomic<std::uint64_t>& counter, std::uint64_t observed) {
@@ -1213,6 +1219,8 @@ bool SleepNanosUnlessChanged(std::uint64_t nanos, const std::atomic<std::uint64_
     DrainApcs();
     return changed;
 #else
+    DeliverAfterUnlock deliverAfterUnlock;
+    DeliveryDeferral deferral;
     std::unique_lock lock(ChangeSleepersMutex());
     ChangeSleeper sleeper;
     return ChangeCondition().WaitUntil(lock, deadlineNanos, [&] { return counter.load(std::memory_order_seq_cst) != observed; });
@@ -1221,6 +1229,10 @@ bool SleepNanosUnlessChanged(std::uint64_t nanos, const std::atomic<std::uint64_
 
 void WakeChangeSleepers() {
     if (ChangeSleeperCount().load(std::memory_order_seq_cst) == 0) return;
+#ifndef _WIN32
+    DeliverAfterUnlock deliverAfterUnlock;
+    DeliveryDeferral deferral;
+#endif
     std::lock_guard lock(ChangeSleepersMutex());
 #ifdef _WIN32
     for (const HANDLE sleeper : ChangeSleepers()) SetEvent(sleeper);

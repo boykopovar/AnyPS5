@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
+#include <utility>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -21,10 +22,14 @@ extern "C" void KernelWakeSleepers_nid_no_patch();
 static constexpr int SigUsr1 = 30;
 static constexpr auto Limit = std::chrono::seconds(5);
 static constexpr KernelUseconds WakeableMicros = 1000;
+static constexpr KernelUseconds ShortestMicros = 1;
 static constexpr int Rounds = 20;
 static constexpr int LaterSleeps = 5;
 #ifdef _WIN32
+static constexpr int ShortestRounds = 20;
 static constexpr std::size_t ReusedHandles = 64;
+#else
+static constexpr int ShortestRounds = 200;
 #endif
 
 static std::atomic<bool> started{false};
@@ -47,9 +52,10 @@ static void Await(const std::atomic<bool>& flag, const char* what) {
 
 static void APS5_VABI ExitingHandler(int, void*) { scePthreadExit(nullptr); }
 
-static void* APS5_VABI Sleeper(void*) {
+static void* APS5_VABI Sleeper(void* micros) {
+    const auto sleep = *static_cast<const KernelUseconds*>(micros);
     started.store(true);
-    for (;;) Check(sceKernelUsleep_nid_postfix(WakeableMicros) == 0, "sleep");
+    for (;;) Check(sceKernelUsleep_nid_postfix(sleep) == 0, "sleep");
 }
 
 static void* APS5_VABI LaterSleeper(void*) {
@@ -58,10 +64,10 @@ static void* APS5_VABI LaterSleeper(void*) {
     return nullptr;
 }
 
-static void ExitInSleep() {
+static void ExitInSleep(KernelUseconds micros) {
     Pthread thread = nullptr;
     started.store(false);
-    Check(scePthreadCreate(&thread, nullptr, Sleeper, nullptr, "sleeper") == 0, "create");
+    Check(scePthreadCreate(&thread, nullptr, Sleeper, &micros, "sleeper") == 0, "create");
     Await(started, "the sleeper did not start");
     Check(sceKernelRaiseException(thread, SigUsr1) == 0, "raise");
     Await(thread->_finished, "the sleeper did not exit from the handler");
@@ -88,20 +94,22 @@ static void SleepAgain() {
 
 int main() {
     Check(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(&ExitingHandler)) == 0, "install the handler");
-    for (int round = 0; round < Rounds; ++round) {
-        ExitInSleep();
+    for (const auto& [micros, rounds] : {std::pair{WakeableMicros, Rounds}, std::pair{ShortestMicros, ShortestRounds}}) {
+        for (int round = 0; round < rounds; ++round) {
+            ExitInSleep(micros);
 #ifdef _WIN32
-        std::array<HANDLE, ReusedHandles> events{};
-        for (auto& event : events) Check((event = CreateEventW(nullptr, TRUE, FALSE, nullptr)) != nullptr, "create an event");
+            std::array<HANDLE, ReusedHandles> events{};
+            for (auto& event : events) Check((event = CreateEventW(nullptr, TRUE, FALSE, nullptr)) != nullptr, "create an event");
 #endif
-        WakeSleepers();
+            WakeSleepers();
 #ifdef _WIN32
-        for (const auto event : events) {
-            Check(WaitForSingleObject(event, 0) == WAIT_TIMEOUT, "waking the sleepers set an event that reuses a handle of the exited thread");
-            CloseHandle(event);
+            for (const auto event : events) {
+                Check(WaitForSingleObject(event, 0) == WAIT_TIMEOUT, "waking the sleepers set an event that reuses a handle of the exited thread");
+                CloseHandle(event);
+            }
+#endif
+            SleepAgain();
         }
-#endif
-        SleepAgain();
     }
     return 0;
 }
