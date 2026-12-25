@@ -255,6 +255,8 @@ struct FlipQueue {
     bool stopping = false;
 };
 
+int CheckBufferSlots_nid_no_patch(const VideoOutConfig& cfg, int setIndex, int bufferIndexStart, int bufferNum);
+
 class VideoOutDriver {
 public:
     static VideoOutDriver& Get();
