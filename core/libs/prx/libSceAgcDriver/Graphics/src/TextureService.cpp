@@ -587,7 +587,9 @@ void TextureService::insertValue(const DeviceImageKeys::Key& key, const DeviceIm
     if (table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
     ++totals.fullEvictions;
     const auto wanted = std::max<std::size_t>(1u, entries.size() / 4u);
-    if (evictIdle(recorder, wanted, idleSerial(recorder), 0u, false) && table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
+    while (evictIdle(recorder, wanted, idleSerial(recorder), 0u, false)) {
+        if (table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
+    }
     const auto counts = table.Totals();
     throw std::runtime_error("AGC graphics: the bindless key table is full (" + std::to_string(counts.entries) + " entries in " + std::to_string(counts.buckets) + " buckets) and every entry is used by the batch being recorded");
 }
@@ -1237,8 +1239,9 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
             protectedKeys.insert(key);
         }
     }
+    enum class Reach : std::uint8_t { None, MissedKey, SharedSampler, MissedSampler };
     struct Idle {
-        bool reachable;
+        Reach reach;
         std::uint64_t used;
         DeviceImageKeys::Key key;
         auto operator<=>(const Idle& other) const = default;
@@ -1250,9 +1253,14 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
             ++totals.keptRecent;
             continue;
         }
-        const bool samplerHalf = key[Abi::SamplerClassWord] == Heap::TableSamplerKeyClass;
-        const bool reachable = missedKeys.contains(key) && (samplerHalf ? servedVariants.contains(key[Heap::SamplerVariantWord]) : std::ranges::any_of(servedUses, [&](const BindlessUse& use) { return KeyMatchesUse(key, use); }));
-        idle.push_back({reachable, entry.lastUsed, key});
+        const bool missed = missedKeys.contains(key);
+        auto reach = Reach::None;
+        if (key[Abi::SamplerClassWord] == Heap::TableSamplerKeyClass) {
+            if (servedVariants.contains(key[Heap::SamplerVariantWord])) reach = missed ? Reach::MissedSampler : Reach::SharedSampler;
+        } else if (missed && std::ranges::any_of(servedUses, [&](const BindlessUse& use) { return KeyMatchesUse(key, use); })) {
+            reach = Reach::MissedKey;
+        }
+        idle.push_back({reach, entry.lastUsed, key});
     }
     std::sort(idle.begin(), idle.end());
     if (slots.has_value()) {
@@ -1262,7 +1270,7 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
         std::map<std::uint64_t, std::uint32_t> dropping;
         std::set<std::uint64_t> freed;
         for (const auto& item : idle) {
-            if (freed.size() >= wantedSlots || (item.reachable && !freed.empty())) break;
+            if (freed.size() >= wantedSlots || (item.reach != Reach::None && !freed.empty())) break;
             const auto& resolution = entries.at(item.key).resolution;
             const auto handle = handleOf(resolution);
             if (handle == 0u) continue;
@@ -1283,7 +1291,7 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
         wanted = 0;
         std::uint64_t projected = pinnedBytes;
         std::map<const void*, std::uint32_t> dropping;
-        for (const auto& [reachable, used, key] : idle) {
+        for (const auto& [reach, used, key] : idle) {
             if (projected <= targetBytes) break;
             const auto* owner = entries.at(key).resolution.owner.get();
             const auto found = owners.find(owner);
@@ -1294,8 +1302,8 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
         }
     }
     std::size_t taken = 0;
-    for (const auto& [reachable, used, key] : idle) {
-        if (taken >= wanted) break;
+    for (const auto& [reach, used, key] : idle) {
+        if (taken >= wanted || (reach >= Reach::SharedSampler && taken != 0u)) break;
         if (targetBytes != 0u && !releasable.contains(entries.at(key).resolution.owner.get())) continue;
         retiring.insert(key);
         ++taken;
