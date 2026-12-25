@@ -402,7 +402,8 @@ RuntimeAddressContext prepareAddressContext(SpirvValueEmitContext& context, cons
 
 OffsetBound offsetBound(SpirvEmitterState& state, const RuntimeAddressContext& prepared, std::uint32_t bytes) {
     const auto u32 = TypeU32(state);
-    const auto needed = Select(state, u32, prepared.modeZero, ConstantU32(state, 1u), Select(state, u32, prepared.modeRaw, bytes, ConstantU32(state, 0u)));
+    const auto offsetChecked = Binary(state, spv::OpLogicalOr, TypeBool(state), prepared.modeZero, prepared.modeRaw);
+    const auto needed = Select(state, u32, offsetChecked, bytes, ConstantU32(state, 0u));
     const auto fits = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), prepared.offsetSize, needed);
     return {both(state, prepared.indexAllowed, fits), Binary(state, spv::OpISub, u32, prepared.offsetSize, needed)};
 }
