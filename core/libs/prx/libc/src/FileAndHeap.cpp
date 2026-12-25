@@ -754,7 +754,7 @@ static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path
 }
 
 FileStream* APS5_VABI fopen_nid_no_patch(const char* filename, const char* mode) {
-    if (!mode) throw std::runtime_error(std::string(__func__) + ": " + FOPEN_MSG_NULL_ARG);
+    if (!mode) throw std::runtime_error(std::string("fopen_nid_postfix") + ": " + FOPEN_MSG_NULL_ARG);
     [[maybe_unused]] const int callerErrno = errno;
     std::string modeText;
     if (const int error = CopyGuestMode_nid_no_patch(mode, modeText)) { errno = error; return nullptr; }
@@ -771,7 +771,7 @@ FileStream* APS5_VABI fopen_nid_no_patch(const char* filename, const char* mode)
     }
     filename = guestName.c_str();
     if (IsRandomDevicePath(filename)) {
-        if (parsed->writes) throw std::runtime_error(std::string(__func__) + ": writing to " + filename + " is not implemented");
+        if (parsed->writes) throw std::runtime_error(std::string("fopen_nid_postfix") + ": writing to " + filename + " is not implemented");
         std::unique_ptr<std::FILE, int (*)(std::FILE*)> device(OpenNullDevice(), std::fclose);
         if (!device) return nullptr;
         auto preallocatedGate = std::make_shared<FileStreamGate>();
@@ -2062,7 +2062,7 @@ void* APS5_VABI lsearch_nid_postfix(const void* key, void* base, size_t* count,
 
 void APS5_VABI qsort_nid_no_patch(void* base, size_t count, size_t size, int (APS5_VABI *compare)(const void*, const void*)) {
     if (!base || !compare) return;
-    if (size == 0 && count >= 33) GuestFault_nid_no_patch(__func__);
+    if (size == 0 && count >= 33) GuestFault_nid_no_patch("qsort_nid_postfix");
     if (size != 0 && count > std::numeric_limits<size_t>::max() / size) throw std::overflow_error("qsort: array size overflow");
     SortElements(static_cast<unsigned char*>(base), count, count, size, compare);
 }

@@ -453,7 +453,7 @@ char* APS5_VABI fgets_nid_postfix(char* buffer, int size, FileStream* stream) {
 }
 int APS5_VABI feof_nid_no_patch(FileStream* stream) {
     const FileStreamOperation_nid_no_patch operation(stream);
-    operation.Require(__func__);
+    operation.Require("feof_nid_postfix");
     stream->RefreshStatus();
     return (stream->GuestState().flags & 0x20) != 0;
 }
@@ -463,7 +463,7 @@ int APS5_VABI feof_nid_postfix(FileStream* stream) {
 }
 int APS5_VABI ferror_nid_no_patch(FileStream* stream) {
     const FileStreamOperation_nid_no_patch operation(stream);
-    operation.Require(__func__);
+    operation.Require("ferror_nid_postfix");
     stream->RefreshStatus();
     return (stream->GuestState().flags & 0x40) != 0;
 }

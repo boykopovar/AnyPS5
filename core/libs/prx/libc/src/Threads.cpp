@@ -415,13 +415,13 @@ int APS5_VABI _Mtx_init_with_default_name_override_nid_postfix(void** handle, in
 
 void APS5_VABI _Mtx_destroy_nid_no_patch(void** handle) {
     if (!handle)
-        GuestFault_nid_no_patch(__func__);
+        GuestFault_nid_no_patch("_Mtx_destroy_nid_postfix");
     void* slot = nullptr;
     const int savedErrno = errno;
     const bool readable = GuestCopyIn_nid_no_patch(&slot, handle, sizeof(slot));
     errno = savedErrno;
     if (!readable)
-        GuestFault_nid_no_patch(__func__);
+        GuestFault_nid_no_patch("_Mtx_destroy_nid_postfix");
     if (!slot || slot == &destroyedMutexMarker)
         return;
     auto* mutex = ResolveMutex(handle, "_Mtx_destroy");
@@ -431,7 +431,7 @@ void APS5_VABI _Mtx_destroy_nid_no_patch(void** handle) {
     const bool marked = GuestCopyOut_nid_no_patch(handle, &destroyed, sizeof(destroyed));
     errno = savedErrno;
     if (!marked)
-        GuestFault_nid_no_patch(__func__);
+        GuestFault_nid_no_patch("_Mtx_destroy_nid_postfix");
     mutex->tag = 0;
     delete mutex;
 }
@@ -468,7 +468,7 @@ int APS5_VABI _Mtx_lock_nid_postfix(void** handle) {
 }
 
 int APS5_VABI _Mtx_trylock_nid_no_patch(void** handle) {
-    if (!handle) GuestFault_nid_no_patch(__func__);
+    if (!handle) GuestFault_nid_no_patch("_Mtx_trylock_nid_postfix");
     void* current = __atomic_load_n(handle, __ATOMIC_ACQUIRE);
     if (current == &destroyedMutexMarker)
         return threadError;
@@ -656,7 +656,7 @@ int APS5_VABI _Cnd_wait_nid_postfix(void** conditionHandle, void** mutexHandle) 
 int APS5_VABI _Cnd_timedwait_nid_no_patch(void** conditionHandle, void** mutexHandle, const Xtime* target) {
     if (!target)
         APS5_INVALID_ARG_EX;
-    const auto deadlineTime = XtimePoint(LoadXtime(target, __func__), "_Cnd_timedwait");
+    const auto deadlineTime = XtimePoint(LoadXtime(target, "_Cnd_timedwait_nid_postfix"), "_Cnd_timedwait");
     auto* condition = ResolveCondition(conditionHandle, "_Cnd_timedwait");
     auto* mutex = ResolveMutex(mutexHandle, "_Cnd_timedwait");
     if (!IsOwnedByCaller(mutex))
@@ -724,7 +724,7 @@ unsigned APS5_VABI _ZNSt8__sce_v226_Thrd_hardware_concurrencyEv_nid_postfix() {
 int APS5_VABI _Thrd_sleep_nid_no_patch(const Xtime* target, Xtime*) {
     if (!target)
         APS5_INVALID_ARG_EX;
-    const auto deadline = XtimeDeadline(LoadXtime(target, __func__), "_Thrd_sleep");
+    const auto deadline = XtimeDeadline(LoadXtime(target, "_Thrd_sleep_nid_postfix"), "_Thrd_sleep");
     for (;;) {
         timespec now{};
         if (clock_gettime(CLOCK_REALTIME, &now) != 0)
@@ -1217,7 +1217,7 @@ void* APS5_VABI _Thrd_current_nid_postfix(void) {
 }
 
 void* APS5_VABI _Thrd_id_nid_no_patch(void) {
-    return ThreadForwards(__func__).self();
+    return ThreadForwards("_Thrd_id_nid_postfix").self();
 }
 
 

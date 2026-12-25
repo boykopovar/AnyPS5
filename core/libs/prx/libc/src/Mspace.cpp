@@ -307,7 +307,7 @@ void* APS5_VABI sceLibcMspaceCalloc_nid_no_patch(void* handle, std::size_t count
             const std::size_t bytes = count * size;
             for (std::size_t offset = 0; offset < bytes;) {
                 const std::size_t chunk = (std::min)(bytes - offset, sizeof(zeros));
-                if (!GuestCopyOut_nid_no_patch(static_cast<char*>(result) + offset, zeros, chunk)) GuestFault_nid_no_patch(__func__);
+                if (!GuestCopyOut_nid_no_patch(static_cast<char*>(result) + offset, zeros, chunk)) GuestFault_nid_no_patch("sceLibcMspaceCalloc_nid_postfix");
                 offset += chunk;
             }
         } catch (...) {
@@ -341,7 +341,7 @@ void* APS5_VABI sceLibcMspaceRealloc_nid_no_patch(void* handle, void* pointer, s
     void* result = Allocate(arena, size, Granule);
     if (result) {
         try {
-            CopyGuestBlock(result, pointer, (std::min)(capacity, size), __func__);
+            CopyGuestBlock(result, pointer, (std::min)(capacity, size), "sceLibcMspaceRealloc_nid_postfix");
         } catch (...) {
             Release(*arena, arena->chunks.find(reinterpret_cast<std::uintptr_t>(result)));
             throw;
@@ -413,7 +413,7 @@ void* APS5_VABI sceLibcMspaceReallocalign_nid_no_patch(void* handle, void* point
     void* result = Allocate(arena, size, effective);
     if (result) {
         try {
-            CopyGuestBlock(result, pointer, (std::min)(capacity, size), __func__);
+            CopyGuestBlock(result, pointer, (std::min)(capacity, size), "sceLibcMspaceReallocalign_nid_postfix");
         } catch (...) {
             Release(*arena, arena->chunks.find(reinterpret_cast<std::uintptr_t>(result)));
             throw;

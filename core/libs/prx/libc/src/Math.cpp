@@ -3084,8 +3084,8 @@ static void StoreSincosOutput(void* destination, const void* source, std::size_t
 void APS5_VABI sincosf_nid_no_patch(float x, float* sinp, float* cosp) {
     const float sine = sinf_nid_postfix(x);
     const float cosine = cosf_nid_postfix(x);
-    StoreSincosOutput(sinp, &sine, sizeof(sine), __func__);
-    StoreSincosOutput(cosp, &cosine, sizeof(cosine), __func__);
+    StoreSincosOutput(sinp, &sine, sizeof(sine), "sincosf_nid_postfix");
+    StoreSincosOutput(cosp, &cosine, sizeof(cosine), "sincosf_nid_postfix");
 }
 
 
@@ -4437,8 +4437,8 @@ extern "C" void SincosHost_nid_no_patch(double x, double* sine, double* cosine) 
 void APS5_VABI sincos_nid_no_patch(double x, double* sinp, double* cosp) {
     double sine, cosine;
     SincosHost_nid_no_patch(x, &sine, &cosine);
-    StoreSincosOutput(sinp, &sine, sizeof(sine), __func__);
-    StoreSincosOutput(cosp, &cosine, sizeof(cosine), __func__);
+    StoreSincosOutput(sinp, &sine, sizeof(sine), "sincos_nid_postfix");
+    StoreSincosOutput(cosp, &cosine, sizeof(cosine), "sincos_nid_postfix");
 }
 
 

@@ -1004,7 +1004,7 @@ long long APS5_VABI atoll_nid_postfix(const char* str) {
 
 std::div_t APS5_VABI div_nid_no_patch(int numerator, int denominator) {
     if (denominator == -1) {
-        if (numerator == std::numeric_limits<int>::min()) GuestFault_nid_no_patch(__func__);
+        if (numerator == std::numeric_limits<int>::min()) GuestFault_nid_no_patch("div_nid_postfix");
         return {static_cast<int>(0u - static_cast<unsigned int>(numerator)), 0};
     }
     return std::div(numerator, denominator);
@@ -1049,7 +1049,7 @@ int APS5_VABI wmemcmp_nid_postfix(const char16_t* s1, const char16_t* s2, size_t
 }
 
 char16_t* APS5_VABI wmemcpy_nid_no_patch(char16_t* dest, const char16_t* src, size_t n) {
-    if (n > SIZE_MAX / sizeof(char16_t)) throw std::invalid_argument(std::string(__func__) + ": count overflows the byte size");
+    if (n > SIZE_MAX / sizeof(char16_t)) throw std::invalid_argument(std::string("wmemcpy_nid_postfix") + ": count overflows the byte size");
     if (n != 0) std::memcpy(dest, src, n * sizeof(char16_t));
     return dest;
 }
@@ -1060,7 +1060,7 @@ char16_t* APS5_VABI wmemcpy_nid_postfix(char16_t* dest, const char16_t* src, siz
 }
 
 char16_t* APS5_VABI wmemmove_nid_no_patch(char16_t* dest, const char16_t* src, size_t n) {
-    if (n > SIZE_MAX / sizeof(char16_t)) throw std::invalid_argument(std::string(__func__) + ": count overflows the byte size");
+    if (n > SIZE_MAX / sizeof(char16_t)) throw std::invalid_argument(std::string("wmemmove_nid_postfix") + ": count overflows the byte size");
     if (n != 0) std::memmove(dest, src, n * sizeof(char16_t));
     return dest;
 }
