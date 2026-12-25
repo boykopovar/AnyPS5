@@ -1413,6 +1413,12 @@ class ArgumentAndPathTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             annotate_module.parse_arguments(["lib.prx", "--symbols-json", "--out", "x"])
 
+    def test_parse_arguments_refuses_no_names_with_db(self):
+        with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as raised:
+            annotate_module.parse_arguments(["lib.prx", "--no-names", "--db", "db.csv"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--no-names cannot be combined with --db", errors.getvalue())
+
     def test_resolved_path_follows_a_link_and_accepts_a_missing_file(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

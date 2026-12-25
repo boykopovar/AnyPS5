@@ -109,7 +109,7 @@ struct ImageResource {
     bool adjustedSample = false;
     bool flatLineCompatible = true;
     bool flatVolumeLineCompatible = true;
-    bool dimensionQueryOnly = true;
+    bool dimensionQueryOnly = false;
     bool sampledOnly = true;
     bool foldTexelOffsetsOnly = false;
     bool cubeTexelOffsetsOnly = false;

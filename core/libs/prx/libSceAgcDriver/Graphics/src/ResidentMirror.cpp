@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
@@ -690,6 +691,7 @@ std::shared_ptr<Buffer> ResidentBuffer::RecordReadback(VkCommandBuffer commands,
     Require(guest >= origin && bytes <= size && guest - origin <= size - bytes, "heap mirror readback outside its buffer");
     auto staging = std::make_shared<Buffer>(context, static_cast<std::size_t>(bytes), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     CopyBuffer(context, commands, buffer, guest - origin, staging->Handle(), 0, bytes);
+    AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::ResidentMirrorReadback, bytes);
     return staging;
 }
 
@@ -779,6 +781,7 @@ void ResidentBuffer::flush() {
             }
         }
         record();
+        AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::ResidentMirror, total);
     } catch (...) {
         {
             std::lock_guard lock(changedMutex);
