@@ -6571,10 +6571,12 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
         Require(pass.source.has_value() && pass.targets.size() == 1, "CB resolve without its source and destination");
         const auto& destination = pass.targets.front();
         Require(!ColorTileModeIsLinear(destination.tileMode) && context.detiler != nullptr, "CB resolve into a target without a resident image is not implemented");
-        const auto resident = CachedStorageSurface(context, SurfaceForTarget(destination));
+        auto surface = SurfaceForTarget(destination);
+        if (destination.arrayLastSlice != 0 && ColorTileModeIsXor(destination.tileMode)) surface.pipeBankXor ^= ColorSliceXor(destination, destination.arraySlice);
+        const auto resident = CachedStorageSurface(context, surface);
         Require(resident->Attachable(), "storage format cannot be a color attachment");
         resident->RequireDccKeysWritableForFirstWrite();
-        ResolveMultisampleTarget(context, *pass.source, *resident, destination.format, destination.mip);
+        ResolveMultisampleTarget(context, *pass.source, *resident, destination.format, destination.mip, destination.depthSlice);
         return;
     }
     if (pass.mode == ColorMetadataPass::Mode::FmaskDecompress) {
