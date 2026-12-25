@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
@@ -595,7 +596,7 @@ public:
         for (std::uint32_t image = 0; image < DistinctImages; ++image) owners.push_back(std::make_shared<std::uint32_t>(image));
     }
     BindlessPrepared Prepare(const DeviceImageKeys::Key& key) override {
-        ++prepares;
+        const auto count = ++prepares;
         const auto image = key[0] & 0xffffu;
         Require(image < DistinctImages, "the test T# names no test image");
         if (key[2] == RefusedMode) throw std::runtime_error("AGC graphics: the test resolver refuses this T#");
@@ -606,6 +607,7 @@ public:
         if (!memory.Mapped(prepared.address, static_cast<std::size_t>(prepared.bytes))) throw std::runtime_error("AGC graphics: the test surface is not mapped");
         prepared.generation = memory.Collect(prepared.address, static_cast<std::size_t>(prepared.bytes));
         prepared.state = std::make_shared<std::uint32_t>(image);
+        if (count == unmapAfter.load()) memory.Unmap(unmapAddress, unmapBytes);
         return prepared;
     }
     BindlessResolution Commit(const BindlessPrepared& prepared) override {
@@ -643,6 +645,12 @@ public:
     }
     std::uint64_t Surface(std::uint32_t image) const { return surfaces + static_cast<std::uint64_t>(image) * TextureService::PageBytes; }
 
+    void UnmapAfterPrepares(std::uint64_t count, std::uint64_t address, std::size_t bytes) {
+        unmapAddress = address;
+        unmapBytes = bytes;
+        unmapAfter.store(prepares.load() + count);
+    }
+
     std::uint32_t failCommits = 0;
     std::uint32_t failImage = 0;
     bool remapDuringCommit = false;
@@ -657,6 +665,9 @@ private:
     const Images& images;
     HostMemory& memory;
     std::uint64_t surfaces;
+    std::atomic<std::uint64_t> unmapAfter{0};
+    std::uint64_t unmapAddress = 0;
+    std::size_t unmapBytes = 0;
     std::vector<std::shared_ptr<std::uint32_t>> owners;
 };
 
@@ -675,9 +686,9 @@ struct Fixture {
     static constexpr std::uint32_t Records = 4096u;
     static constexpr std::uint32_t Groups = Records / 64u;
 
-    Fixture(const Device& device, std::uint32_t buckets = DeviceImageKeys::InitialBuckets, std::uint32_t maxBuckets = DeviceImageKeys::MaxBuckets, std::uint32_t ringCapacity = BindlessTable::DefaultRingCapacity) : context(device.GetContext()) {
+    Fixture(const Device& device, std::uint32_t buckets = DeviceImageKeys::InitialBuckets, std::uint32_t maxBuckets = DeviceImageKeys::MaxBuckets, std::uint32_t ringCapacity = BindlessTable::DefaultRingCapacity, std::uint32_t imageSlots = 16384u) : context(device.GetContext()) {
         const auto capacities = DescriptorHeap::DeviceCapacities(context);
-        table = std::make_unique<BindlessTable>(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, 16384u), std::min(capacities.storageImages, 64u)}, buckets, maxBuckets, ringCapacity);
+        table = std::make_unique<BindlessTable>(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, imageSlots), std::min(capacities.storageImages, 64u)}, buckets, maxBuckets, ringCapacity);
         images = std::make_unique<Images>(context, DistinctImages);
         pipeline = std::make_unique<LookupPipeline>(context, table->Heap(), images->View(0));
         descriptors = std::make_shared<Buffer>(context, static_cast<std::size_t>(Records) * 32u, AddressUsage);
@@ -1599,6 +1610,97 @@ void driverTests(const Device& device) {
         Require(linear.view != srgb.view && srgb.view == texture->SrgbView(false, false),
             "the force-degamma sampler did not resolve to the texture's sRGB view");
     }
+    {
+        constexpr std::uint32_t Format32UInt = 20u;
+        constexpr std::uint32_t Format32Float = 22u;
+        constexpr std::uint32_t Format11_11_10UInt = 34u;
+        constexpr std::uint32_t Format32_32_32_32UInt = 75u;
+        constexpr std::uint32_t Format32_32_32_32Float = 77u;
+        constexpr std::uint32_t WideSide = 64u;
+        const auto floatDescriptor = GuestDescriptor(block.Surface(0u), GuestBlock::SurfaceSide, Format32Float);
+        const auto uintDescriptor = GuestDescriptor(block.Surface(1u), GuestBlock::SurfaceSide, Format32UInt);
+        const auto float4Descriptor = GuestDescriptor(block.Surface(2u), WideSide, Format32_32_32_32Float);
+        const auto uint4Descriptor = GuestDescriptor(block.Surface(3u), WideSide, Format32_32_32_32UInt);
+        const auto packedDescriptor = GuestDescriptor(block.Surface(4u), GuestBlock::SurfaceSide, Format11_11_10UInt);
+        auto constantAlphaDescriptor = float4Descriptor;
+        constantAlphaDescriptor[3] = (constantAlphaDescriptor[3] & ~(7u << 9u)) | (1u << 9u);
+        std::vector<std::uint32_t> borderRecords;
+        for (const auto& descriptor : {floatDescriptor, uintDescriptor, float4Descriptor, uint4Descriptor, packedDescriptor, constantAlphaDescriptor}) borderRecords.insert(borderRecords.end(), descriptor.begin(), descriptor.end());
+        const std::array<std::uint32_t, 4> plainSampler{0x92u, 0u, 1u << 24u, 0u};
+        const std::array<std::uint32_t, 4> blackSampler{0x1b6u, 0u, 1u << 24u, 0u};
+        const std::array<std::uint32_t, 4> whiteSampler{0x1b6u, 0u, 1u << 24u, 2u << 30u};
+        const std::array<std::uint32_t, 4> halfBorderSampler{0x1b4u, 0u, 1u << 24u, 0u};
+        const std::array<std::uint32_t, 4> opaqueBlackHalfBorderSampler{0x1b4u, 0u, 1u << 24u, 1u << 30u};
+        const std::array<std::uint32_t, 4> colorTableHalfBorderSampler{0x1b4u, 0u, 1u << 24u, 3u << 30u};
+        AgcDriver::Graphics::SamplerCache samplerCache;
+        auto cached = context;
+        cached.samplerCache = &samplerCache;
+        BindlessTable borderTable(cached, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, 1024u), std::min(capacities.storageImages, 64u)});
+        TextureService::Options options;
+        options.worker = false;
+        TextureService borderService(borderTable, std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(cached), std::make_shared<AgcDriver::Graphics::GuestBindlessMemory>(), options);
+        auto serving = cached;
+        serving.textureService = &borderService;
+        const std::array<BindlessTableRegistration, 1> borderTables{BindlessTableRegistration{
+            reinterpret_cast<std::uint64_t>(borderRecords.data()),
+            6u,
+            32u,
+            {
+                BindlessUse{Interface, Abi::TableSamplerClass, plainSampler},
+                BindlessUse{Interface, Abi::TableSamplerClass, blackSampler},
+                BindlessUse{Interface, Abi::TableSamplerClass, whiteSampler},
+                BindlessUse{Interface, Abi::TableSamplerClass, halfBorderSampler},
+                BindlessUse{Interface, Abi::TableSamplerClass, opaqueBlackHalfBorderSampler},
+                BindlessUse{Interface, Abi::TableSamplerClass, colorTableHalfBorderSampler},
+            },
+        }};
+        AgcDriver::Graphics::PrimeBindlessTables(serving, borderTables);
+        AgcDriver::Graphics::ServeBindlessTables(serving, recorder, borderTables);
+        const auto find = [&](const std::array<std::uint32_t, 8>& descriptor, const std::array<std::uint32_t, 4>& sampler) {
+            return borderService.Find(Abi::MakeKey(std::span<const std::uint32_t, 8>(descriptor), Interface, Abi::TableSamplerClass, sampler));
+        };
+        const auto samplerSlot = [&](const std::array<std::uint32_t, 8>& descriptor, const std::array<std::uint32_t, 4>& sampler, const std::string& what) {
+            const auto value = find(descriptor, sampler);
+            Require(value.has_value(), what + " was not primed");
+            Require(value->fault == 0u && value->slot != 0u && value->samplerSlot != 0u, what + " did not resolve into image and sampler slots: " + borderService.Rejection(value->fault).value_or("no rejection"));
+            return value->samplerSlot;
+        };
+        const auto rejection = [&](const std::array<std::uint32_t, 8>& descriptor, const std::array<std::uint32_t, 4>& sampler, const std::string& what) {
+            const auto value = find(descriptor, sampler);
+            Require(value.has_value() && value->fault != 0u, what + " was not refused");
+            return borderService.Rejection(value->fault).value_or("");
+        };
+        const auto plainSlot = samplerSlot(floatDescriptor, plainSampler, "a clamp-to-edge table S# with a 32_FLOAT T#");
+        Require(samplerSlot(uintDescriptor, plainSampler, "a clamp-to-edge table S# with a 32_UINT T#") == plainSlot, "a table S# without a border took separate sampler slots for float and integer T#s");
+        const auto floatBlack = samplerSlot(floatDescriptor, blackSampler, "a transparent-black table S# with a 32_FLOAT T#");
+        const auto uintBlack = samplerSlot(uintDescriptor, blackSampler, "a transparent-black table S# with a 32_UINT T#");
+        Require(floatBlack != uintBlack && floatBlack != plainSlot && uintBlack != plainSlot, "a transparent-black table S# did not take one sampler slot for float and another for integer T#s");
+        Require(samplerSlot(float4Descriptor, blackSampler, "a transparent-black table S# with a 32_32_32_32_FLOAT T#") == floatBlack && samplerSlot(uint4Descriptor, blackSampler, "a transparent-black table S# with a 32_32_32_32_UINT T#") == uintBlack, "a transparent-black table S# took another sampler slot for a T# of the same numeric class");
+        Require(samplerSlot(packedDescriptor, blackSampler, "a transparent-black table S# with an 11_11_10_UINT T#") == uintBlack, "a transparent-black table S# with an 11_11_10_UINT T# did not take the integer border sampler of its R32_UINT view");
+        const auto floatWhite = samplerSlot(float4Descriptor, whiteSampler, "an opaque-white table S# with a 32_32_32_32_FLOAT T#");
+        const auto uintWhite = samplerSlot(uint4Descriptor, whiteSampler, "an opaque-white table S# with a 32_32_32_32_UINT T#");
+        Require(floatWhite != uintWhite && floatWhite != floatBlack && floatWhite != uintBlack && uintWhite != floatBlack && uintWhite != uintBlack, "an opaque-white table S# did not take one sampler slot for float and another for integer T#s");
+        constexpr std::string_view whiteReason = "a sampler table entry with an opaque white border needs texture-format-aware border conversion, which is not implemented";
+        for (const auto& [descriptor, name] : {std::pair{floatDescriptor, "32_FLOAT"}, std::pair{uintDescriptor, "32_UINT"}, std::pair{packedDescriptor, "11_11_10_UINT"}, std::pair{constantAlphaDescriptor, "32_32_32_32_FLOAT with a constant DST_SEL_W"}}) {
+            const auto what = std::string("an opaque-white table S# with a ") + name + " T#";
+            Require(rejection(descriptor, whiteSampler, what).find(whiteReason) != std::string::npos, what + " was not refused with its reason");
+        }
+        const auto halfBorder = rejection(floatDescriptor, halfBorderSampler, "a half-border table S#");
+        char keyed[96];
+        std::snprintf(keyed, sizeof(keyed), ", sampler class 0x%08x, S# %08x %08x %08x %08x): rejected by the driver", Abi::TableSamplerClass, halfBorderSampler[0], halfBorderSampler[1], halfBorderSampler[2], halfBorderSampler[3]);
+        Require(halfBorder.find("a sampler table entry using half-border or mirrored-border addressing needs guest border coordinate handling, which is not implemented") != std::string::npos, "a half-border table S# was not refused with its reason: " + halfBorder);
+        Require(halfBorder.find(keyed) != std::string::npos, "a refused table S#'s detail does not name its sampler class and S# words (" + std::string(keyed) + "): " + halfBorder);
+        const auto opaqueBlack = rejection(floatDescriptor, opaqueBlackHalfBorderSampler, "an opaque-black half-border table S#");
+        Require(opaqueBlack.find("a sampler table entry with an opaque black border needs dynamic texture BC-swizzle pairing, which is not implemented") != std::string::npos, "an opaque-black half-border table S# was not refused with its first reason: " + opaqueBlack);
+        const auto colorTable = rejection(floatDescriptor, colorTableHalfBorderSampler, "a border-color-table half-border table S#");
+        Require(colorTable.find("a sampler that reads border color table entry 0 through the bindless heap is not implemented") != std::string::npos, "a border-color-table half-border table S# was not refused with its first reason: " + colorTable);
+        const auto borderTotals = borderService.Totals();
+        const auto samplerRefusals = borderTotals.refusals[static_cast<std::size_t>(AgcDriver::Graphics::BindlessRefusalKind::Sampler)];
+        const auto tableRefusals = borderTotals.refusals[static_cast<std::size_t>(AgcDriver::Graphics::BindlessRefusalKind::BorderTable)];
+        Require(samplerRefusals == 16u && tableRefusals == 6u, "table S# border refusals were not counted as 16 sampler and 6 border-table refusals: " + std::to_string(samplerRefusals) + " and " + std::to_string(tableRefusals));
+        recorder.Sync();
+        std::cout << "driver table S# borders: clamp-to-edge shares 1 sampler slot across numeric classes, transparent black and opaque white take a float and an integer slot each, " << samplerRefusals << " sampler and " << tableRefusals << " border-table refusals\n";
+    }
     recorder.Sync();
     recorder.FlushDeferredReleases();
 }
@@ -1790,6 +1892,154 @@ void rejectionCapTests(const Device& device) {
 }
 
 void stateConsistencyTests(const Device& device) {
+    {
+        Fixture fixture(device);
+        BindlessTable tiny(fixture.context, DescriptorHeap::Capacities{4u, 2u, 2u});
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(tiny, fixture.resolver, fixture.memory, options);
+        const std::array first{service.Register(fixture.Registration(0u, 1u))};
+        const std::array second{service.Register(fixture.Registration(1u, 1u))};
+        service.Serve(first, recorder);
+        const auto firstSlot = service.Find(fixture.Key(0u));
+        Require(firstSlot.has_value() && firstSlot->slot != 0u, "the initial view filled no slot");
+        const std::array both{first.front(), second.front()};
+        std::string refusal;
+        try {
+            service.Serve(both, recorder);
+        } catch (const std::runtime_error& error) {
+            refusal = error.what();
+        }
+        Require(refusal.find("no free sampled image slot") != std::string::npos, "a full active heap did not report why the draw could not proceed: " + refusal);
+        Require(service.Find(fixture.Key(0u)) == firstSlot && !service.Find(fixture.Key(1u)).has_value(), "a full active heap published a replacement over a live view");
+        Advance(recorder);
+        service.Serve(second, recorder);
+        const auto replacement = service.Find(fixture.Key(1u));
+        Require(replacement.has_value() && replacement->slot != 0u && replacement->slot != firstSlot->slot, "the pending view did not reuse the completed idle slot in a new generation");
+        Require(!service.Find(fixture.Key(0u)).has_value() && service.Totals().imageSlots == 1u, "the full heap kept the old idle view");
+        recorder.Sync();
+        recorder.FlushDeferredReleases();
+    }
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
+        fixture.memory->StallNextRead();
+        const auto busy = service.Register(fixture.Registration(0u, 1u));
+        const bool held = fixture.memory->WaitForStalledRead();
+        bool failed = false;
+        std::uint64_t id = 0;
+        if (held) {
+            fixture.memory->FailNextRead();
+            id = service.Register(fixture.Registration(1u, 1u));
+            std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+            const std::array served{id};
+            try {
+                service.Serve(served, recorder);
+            } catch (const std::runtime_error& error) {
+                failed = std::string_view(error.what()) == "injected texture table read failure";
+            }
+        }
+        fixture.memory->ResumeRead();
+        Require(held, "the worker did not start reading the first table");
+        Require(failed, "Serve did not propagate the foreground table read failure");
+        Require(service.WaitPrimed(id, 10000u) && service.WaitPrimed(busy, 10000u), "a table whose foreground read failed was left off the worker queue");
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array served{id};
+        service.Serve(served, recorder);
+        Require(service.Find(fixture.Key(1u)).has_value(), "the worker's retry of a failed foreground read did not install the record");
+        recorder.Sync();
+        recorder.FlushDeferredReleases();
+    }
+    for (const bool descriptorTable : {false, true}) {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const auto address = descriptorTable ? fixture.Address(0u) : fixture.resolver->Surface(fixture.records[0].image);
+        const auto bytes = descriptorTable ? 32u : TextureService::PageBytes;
+        fixture.memory->Unmap(address, bytes);
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
+        const std::array served{service.Register(fixture.Registration(0u, 1u))};
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (service.Totals().workerPrepared == 0u && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Require(service.Totals().workerPrepared != 0u, "the worker did not prepare before the mapping changed");
+        fixture.memory->Remap();
+        service.Revalidate(recorder);
+        service.Serve(served, recorder);
+        const auto entry = service.Find(fixture.Key(0u));
+        Require(entry.has_value() && entry->fault == 0u && entry->slot != 0u, "Serve published a stale snapshot after remapping");
+        recorder.Sync();
+        recorder.FlushDeferredReleases();
+    }
+    {
+        Fixture fixture(device);
+        fixture.mask = 15u;
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
+        const std::array served{service.Register(fixture.Registration(0u, 1u))};
+        service.Serve(served, recorder);
+        Require(service.Find(fixture.Key(0u)).has_value(), "the registered record was not served before the misses");
+        constexpr std::uint32_t Missed = 15u;
+        const auto mapping = fixture.memory->MappingSerial();
+        fixture.resolver->UnmapAfterPrepares(Missed, fixture.resolver->Surface(1u), static_cast<std::size_t>(Missed) * TextureService::PageBytes);
+        fixture.table->ForgetReportedMisses();
+        fixture.Dispatch(recorder, 0xd00u);
+        recorder.Submit();
+        recorder.Sync();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (fixture.memory->MappingSerial() == mapping && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Require(fixture.memory->MappingSerial() != mapping, "the worker did not prepare the missed records before the unmap");
+        service.Serve(served, recorder);
+        for (std::uint32_t record = 1; record <= Missed; ++record) {
+            const auto entry = service.Find(fixture.Key(record));
+            Require(entry.has_value() && entry->fault != 0u, "a miss prepared before its surface was unmapped was installed after the mapping check, record " + std::to_string(record));
+        }
+        fixture.Dispatch(recorder, 0xd01u);
+        recorder.Submit();
+        recorder.Sync();
+        Require(fixture.Check("misses prepared before an unmap", [](std::uint32_t record) { return record == 0u; }) == 0u, "a dispatch sampled a miss prepared before its surface was unmapped");
+        recorder.FlushDeferredReleases();
+    }
+    for (const bool lazy : {false, true}) {
+        Fixture fixture(device, DeviceImageKeys::InitialBuckets, DeviceImageKeys::MaxBuckets, 64u);
+        fixture.mask = 15u;
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.lazy = lazy;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint64_t, 1> whole{service.Register(fixture.Registration(0u, 16u))};
+        const std::array<std::uint64_t, 1> upper{service.Register(fixture.Registration(8u, 8u))};
+        service.Serve(whole, recorder);
+        service.Serve(upper, recorder);
+        fixture.Dispatch(recorder, 0xe10u);
+        Present(service, recorder);
+        const auto key = fixture.Key(5u);
+        const auto original = service.Find(key);
+        Require(original.has_value() && original->slot != 0u, "the overlapping views did not make record 5 resident");
+        fixture.memory->Touch(fixture.resolver->Surface(fixture.records[5].image), TextureService::PageBytes);
+        fixture.resolver->reused.insert(fixture.records[5].image);
+        const auto before = service.Totals();
+        service.Serve(upper, recorder);
+        if (!lazy) Require(service.Totals().servedStale == before.servedStale && service.Find(key) == original, "serving the 8-15 view refreshed record 5, which only the 0-15 view holds");
+        service.Serve(whole, recorder);
+        const auto after = service.Totals();
+        Require(after.servedStale - before.servedStale == 1u && service.Find(key) != original, "a rewritten resident image was not refreshed exactly once before the 0-15 view sampled it");
+        fixture.Dispatch(recorder, 0xe11u);
+        recorder.Submit();
+        recorder.Sync();
+        Require(fixture.Check(lazy ? "lazy overlapping views" : "overlapping views", [](std::uint32_t) { return true; }) == 0u, "record 5 served stale texels after its image was rewritten");
+        recorder.FlushDeferredReleases();
+    }
     {
         Fixture fixture(device);
         Recorder recorder(fixture.context, device.Timeline());
@@ -2072,7 +2322,74 @@ void stateConsistencyTests(const Device& device) {
         Require(service.Register(fixture.Registration(0u, 1u)) != 0u && service.Registrations().size() == options.maxIdleTables + 1u, "a reclaimed lazy registration could not register again");
         recorder.Sync();
     }
-    std::cout << "state consistency: resident-rewrite surface invalidation, lazy per-use refresh, replacement rollback, unmapped remap, prepared redecode, and idle table reclamation passed\n";
+    {
+        Fixture fixture(device, DeviceImageKeys::InitialBuckets, DeviceImageKeys::MaxBuckets, 64u, 2u);
+        fixture.mask = 0u;
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.lazy = true;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 1u))};
+        service.Serve(served, recorder);
+        fixture.Dispatch(recorder, 0xf00u);
+        Present(service, recorder);
+        const auto replaced = fixture.Key(0u);
+        Require(service.Find(replaced).has_value(), "a lazy miss did not make record 0 resident");
+        fixture.records[0].image = (fixture.records[0].image + 1u) % DistinctImages;
+        fixture.write(0u, true);
+        service.Serve(served, recorder);
+        fixture.Dispatch(recorder, 0xf01u);
+        Advance(recorder);
+        recorder.Sync();
+        service.Serve(served, recorder);
+        const auto current = service.Find(fixture.Key(0u));
+        Require(current.has_value() && current->slot != 0u && !service.Find(replaced).has_value(), "a full heap kept the replaced texture of the served lazy table instead of the new one");
+        fixture.Dispatch(recorder, 0xf02u);
+        recorder.Submit();
+        recorder.Sync();
+        Require(fixture.Check("lazy record rewritten under a full heap", [](std::uint32_t) { return true; }) == 0u, "the served lazy table did not sample its new texture");
+        recorder.FlushDeferredReleases();
+    }
+    {
+        Fixture fixture(device, DeviceImageKeys::InitialBuckets, DeviceImageKeys::MaxBuckets, 64u, 4u);
+        fixture.mask = 0u;
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint64_t, 1> drawn{service.Register(fixture.Registration(0u, 1u))};
+        const std::array<std::uint64_t, 1> idle{service.Register(fixture.Registration(1u, 1u))};
+        const auto rewrite = [&](std::uint32_t image, std::uint32_t pc) {
+            fixture.records[0].image = image;
+            fixture.write(0u, false);
+            service.Serve(drawn, recorder);
+            fixture.Dispatch(recorder, pc);
+            Advance(recorder);
+            recorder.Sync();
+            service.Serve(drawn, recorder);
+            return fixture.Key(0u);
+        };
+        service.Serve(drawn, recorder);
+        const auto primed = fixture.Key(0u);
+        Advance(recorder);
+        const auto derived = rewrite(2u, 0xf10u);
+        Require(service.Find(primed).has_value() && service.Find(derived).has_value(), "a GPU miss did not make the record the snapshot missed resident");
+        Advance(recorder);
+        service.Serve(idle, recorder);
+        const auto other = fixture.Key(1u);
+        Require(service.Find(other).has_value() && service.Totals().imageSlots == 3u, "the idle table did not fill the last image slot");
+        Advance(recorder);
+        const auto latest = rewrite(3u, 0xf11u);
+        Require(service.Find(latest).has_value() && service.Find(derived).has_value() && !service.Find(other).has_value(), "a full heap retired a GPU-derived key of the served table while an idle table's entry could go");
+        recorder.Sync();
+        recorder.FlushDeferredReleases();
+    }
+    std::cout << "state consistency: resident-rewrite surface invalidation, lazy per-use refresh, replacement rollback, unmapped remap, misses prepared before an unmap, prepared redecode, idle table reclamation, and slot reclamation in a full heap passed\n";
 }
 
 }
