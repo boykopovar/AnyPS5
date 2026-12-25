@@ -350,6 +350,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         const auto rounds = text != nullptr ? std::strtoul(text, nullptr, 0) : 0ul;
         return rounds != 0ul ? static_cast<std::uint32_t>(rounds) : 1u << 12u;
     }();
+    std::lock_guard splitLock(splitTableCallMutex);
     for (std::uint64_t slice = 0; slice < slices; ++slice) {
         auto targets = run(0, slice, true);
         std::uint32_t gpuBatch = 4u;
