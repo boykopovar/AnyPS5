@@ -2,6 +2,7 @@ add_test_executable(agc_shader_memory_tests EXCLUDE_FROM_ALL
         tests/ShaderMemory.cpp
         Execution/src/ShaderMemory.cpp
         Execution/src/GuestMemory.cpp
+        Graphics/src/RuntimeSwitches.cpp
         Execution/src/PerformanceTraceThread.cpp
         Graphics/src/GuestTextureResource.cpp
         Graphics/src/TextureTiling.cpp
@@ -20,6 +21,11 @@ if(BUILD_TESTING)
     set_tests_properties(agc_shader_base_formatted_read_extent PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_VERIFY_MASKED_RESULT_MEMO=1" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
     if(WIN32)
         set_tests_properties(agc_shader_base_formatted_read_extent PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_test(NAME agc_shader_mesh_heap_limits COMMAND agc_shader_memory_tests --mesh-heap-limits)
+    set_tests_properties(agc_shader_mesh_heap_limits PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(agc_shader_mesh_heap_limits PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test(NAME agc_shader_shared_runtime_image_modes COMMAND agc_shader_memory_tests --shared-runtime-image-modes)
     if(WIN32)
@@ -50,6 +56,7 @@ if(BUILD_TESTING)
     set_tests_properties(agc_shader_table_registration_result PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1")
     add_test(NAME agc_shader_shared_table_resolution COMMAND agc_shader_memory_tests --shared-table-resolution)
     add_test(NAME agc_shader_table_decode_memo_guest_mode COMMAND agc_shader_memory_tests --table-decode-memo-guest-mode)
+    add_test(NAME agc_shader_gcn_table_descriptor_base COMMAND agc_shader_memory_tests --gcn-table-descriptor-base)
     add_test(NAME agc_shader_shared_table_resolution_inputs COMMAND agc_shader_memory_tests --shared-table-resolution-inputs)
     add_test(NAME agc_shader_shared_table_resolution_inputs_verified COMMAND agc_shader_memory_tests --shared-table-resolution-inputs)
     set_tests_properties(agc_shader_shared_table_resolution_inputs_verified PROPERTIES ENVIRONMENT "APS5_VERIFY_TABLE_RESOLUTION_REUSE=1")
@@ -169,6 +176,11 @@ if(BUILD_TESTING)
     set_tests_properties(agc_shader_layout_pair PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     set_tests_properties(agc_shader_layout_pair_off PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_PERF_LAYOUT_PAIR=1" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     add_test(NAME agc_shader_entry_lane_proof_budget COMMAND agc_shader_memory_tests --entry-lane-proof-budget)
+    add_test(NAME agc_shader_guarded_table_offset COMMAND agc_shader_memory_tests --guarded-table-offset)
+    set_tests_properties(agc_shader_guarded_table_offset PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(agc_shader_guarded_table_offset PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_shader_half_wave_reduction COMMAND agc_shader_memory_tests --half-wave-reduction)
     set_tests_properties(agc_shader_half_wave_reduction PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
     if(WIN32)
@@ -185,6 +197,7 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(agc_shader_memory_coherent_atomic_loads PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    set_property(TEST agc_shader_memory agc_shader_memory_coherent_atomic_loads APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_RUNTIME_DESCRIPTOR_FIELDS=unset:")
 
 endif()
 
