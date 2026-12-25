@@ -11088,6 +11088,159 @@ bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
     return true;
 }
 
+std::uint8_t* neighborTrapPage = nullptr;
+std::uint8_t* lateGuestWrite = nullptr;
+bool trappedAtSnapshot = false;
+
+bool storeBesideLabelTrapTests(const Device& device, Recorder& recorder) {
+    using namespace AgcDriver::GuestMemory;
+    const auto& base = device.GetContext();
+    if (base.hostImportAlignment == 0 || std::getenv("APS5_NO_LABEL_READ_TRAP") != nullptr) {
+        std::cout << "skipped, host imports or label read traps are unavailable\n";
+        return false;
+    }
+#ifdef _WIN32
+    if (!base.memoryPolicy.readTrapsOverHostPointerImports) {
+        std::cout << "skipped, this driver keeps label read traps off host pointer imports\n";
+        return false;
+    }
+#endif
+    constexpr std::size_t unit = 65536;
+    constexpr std::size_t bytes = 4u << 20u;
+    void* block = AllocateWatched(bytes, unit);
+    if (block == nullptr) {
+        std::cout << "skipped, no write watching\n";
+        return false;
+    }
+    struct Release {
+        void* block;
+        ~Release() { ReleaseWatched(block, bytes); }
+    } release{block};
+    auto* memory = static_cast<std::uint8_t*>(block);
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    std::memset(memory, 0x55, bytes);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+    }
+    struct Unregister {
+        const Context& context;
+        void* block;
+        std::uint64_t address;
+        ~Unregister() {
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(block);
+            }
+            HostImportFor(context, address, bytes);
+        }
+    } unregister{base, block, address};
+    if (HostImportFor(base, address, bytes) == nullptr || !Watched(address, bytes)) {
+        std::cout << "skipped, host imports are unavailable: the test block is not imported and watched\n";
+        return false;
+    }
+    CollectWritesUncached(address, bytes);
+    TextureDetiler detiler(base);
+    auto context = base;
+    context.detiler = &detiler;
+    const auto settle = [&] {
+        recorder.Submit();
+        device.WaitQueue();
+        recorder.Sync();
+    };
+    GuestTextureResource label{};
+    label.baseAddress = address;
+    label.width = 8;
+    label.height = 8;
+    label.mipCount = 1;
+    label.tileMode = TextureTileMode::kLinear;
+    label.dimension = TextureDimension::k2D;
+    label.format = 56;
+    label.dstSelX = 4;
+    label.dstSelY = 5;
+    label.dstSelZ = 6;
+    label.dstSelW = 7;
+    const auto labelBytes = static_cast<std::size_t>(DescribeSurface(label).guestBytes);
+    auto large = label;
+    large.baseAddress = address + 0x800;
+    large.width = 256;
+    large.height = 2048;
+    const auto largeBytes = static_cast<std::size_t>(DescribeSurface(large).guestBytes);
+    Require(labelBytes <= 0x800 && largeBytes == 256u * 2048u * 4u, "the label image and the large image do not share the first page");
+    auto labelImage = StorageTexture::Create(context, detiler, label, 0);
+    auto largeImage = StorageTexture::Create(context, detiler, large, 0);
+    labelImage->Refresh();
+    largeImage->Refresh();
+    settle();
+    const auto rewrite = [&](const std::shared_ptr<StorageTexture>& target, const GuestTextureResource& surface, std::uint8_t value) {
+        auto source = std::make_shared<Buffer>(context, std::size_t{surface.width} * surface.height * 4u, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        std::fill(source->Bytes().begin(), source->Bytes().end(), std::byte{value});
+        const auto commands = recorder.Commands();
+        recorder.Keep(target);
+        recorder.Keep(source);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {surface.width, surface.height, 1};
+        context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, source->Handle(), target->Image(), VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+        target->MarkDirty();
+    };
+    const auto labelHolds = [&](std::uint8_t value) {
+        bool seen = false;
+        Require(GpuMutex().DepthOnThisThread() == 1, "the test thread holds the GPU mutex more than once");
+        GpuMutex().unlock();
+        std::thread reader([&] { seen = std::count(memory, memory + labelBytes, value) == 8 * 8 * 4; });
+        reader.join();
+        GpuMutex().lock();
+        return seen;
+    };
+    struct Hooks {
+        ~Hooks() {
+            StorageTexture::SetStoreSnapshotHookForTest(nullptr);
+            StorageTexture::SetStorePreparedHookForTest(nullptr);
+        }
+    } hooks;
+    const auto trapLabel = [&](std::uint8_t labelValue, std::uint8_t largeValue) {
+        rewrite(labelImage, label, labelValue);
+        StorageTexture::StoreReadbackBeforeLabel("readback before label");
+        rewrite(largeImage, large, largeValue);
+        Require(PageInaccessible(memory), "a label did not trap the small image next to the large one");
+    };
+    const auto store = [&] { return StorageTexture::FlushPending(large.baseAddress, largeBytes, nullptr, "idle", PublishScope::None); };
+    const auto guestWord = [&](std::size_t at) { return memory + at * unit + 0x8000; };
+    const auto blocks = (0x800 + largeBytes + unit - 1) / unit;
+    neighborTrapPage = memory;
+    trappedAtSnapshot = false;
+    StorageTexture::SetStoreSnapshotHookForTest([](std::uint64_t, std::size_t) { trappedAtSnapshot = PageInaccessible(neighborTrapPage); });
+    trapLabel(0x61, 0x40);
+    for (std::size_t at = 0; at + 1 < blocks; ++at) std::memset(guestWord(at), 0x5a, 4);
+    std::memset(memory + 0x800 + largeBytes - 4, 0x5a, 4);
+    Require(PageInaccessible(memory), "the guest writes to the large image opened the trapped page");
+    static_cast<void>(store());
+    settle();
+    Require(StorageTexture::FindPending(large.baseAddress, largeBytes) == nullptr, "a store whose blocks all belong to the CPU left the large image pending");
+    Require(labelHolds(0x61), "a read of a label next to a store that stored nothing did not see its pending result");
+    Require(trappedAtSnapshot, "a store released the trap of a neighboring image before it knew that it stores anything");
+    for (std::size_t at = 0; at + 1 < blocks; ++at) Require(std::count(guestWord(at), guestWord(at) + 4, std::uint8_t{0x5a}) == 4 && guestWord(at)[4] == 0x55, "a store whose blocks all belong to the CPU changed guest memory");
+
+    static_cast<void>(largeImage->Refresh());
+    settle();
+    trapLabel(0x62, 0x41);
+    std::memset(guestWord(2), 0x5b, 4);
+    lateGuestWrite = guestWord(4);
+    StorageTexture::SetStorePreparedHookForTest([](std::uint64_t, std::size_t) { std::memset(lateGuestWrite, 0x5c, 4); });
+    Require(store(), "a store next to a trapped image stored nothing");
+    StorageTexture::SetStorePreparedHookForTest(nullptr);
+    settle();
+    Require(std::count(guestWord(2), guestWord(2) + 4, std::uint8_t{0x5b}) == 4, "a store next to a trapped image overwrote an earlier guest write");
+    Require(std::count(guestWord(4), guestWord(4) + 4, std::uint8_t{0x5c}) == 4, "a store next to a trapped image overwrote a late guest write");
+    Require(guestWord(3)[0] == 0x41 && memory[0x800] == 0x41 && memory[0x800 + largeBytes - 1] == 0x41, "a store next to a trapped image did not store its results");
+    StorageTexture::StoreReadbackBeforeLabel("readback before label");
+    Require(labelHolds(0x62), "a read of a label next to a store did not see its pending result after the next label");
+    return true;
+}
+
 bool completionStoreShadowTests(const Device& device, Recorder& recorder) {
     const auto& base = device.GetContext();
     if (!UnitShadowEnabled() || base.hostImportAlignment == 0) {
@@ -23694,6 +23847,9 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--unwatch-snapshot-scope-linear-refresh-only") return UnwatchScopeTest::Run(device.GetContext(), recorder, true, false, true) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--small-tiled-shadow-label-only") {
             return smallTiledShadowLabelTests(device, recorder) ? 0 : 77;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--store-beside-label-trap-only") {
+            return storeBesideLabelTrapTests(device, recorder) ? 0 : 77;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--bda-shadowed-results-only") {
             return addressShadowTests(device, recorder) ? 0 : 77;
