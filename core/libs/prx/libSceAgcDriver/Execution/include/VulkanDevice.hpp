@@ -52,6 +52,7 @@ public:
     ~PipelineBuildClockPause();
     PipelineBuildClockPause(const PipelineBuildClockPause&) = delete;
     PipelineBuildClockPause& operator=(const PipelineBuildClockPause&) = delete;
+    static bool Enabled();
 
 private:
     const bool paused;

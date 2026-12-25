@@ -13,6 +13,7 @@
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -161,6 +162,13 @@ struct RecorderLockScope {
     const bool previous = std::exchange(holdsRecorder, true);
     ~RecorderLockScope() { Reset(); }
     void Reset() const { holdsRecorder = previous; }
+};
+
+struct GuestClockHold {
+    GuestClockHold() { KernelPauseGuestClock_nid_no_patch(); }
+    ~GuestClockHold() { KernelResumeGuestClock_nid_no_patch(); }
+    GuestClockHold(const GuestClockHold&) = delete;
+    GuestClockHold& operator=(const GuestClockHold&) = delete;
 };
 
 std::string failureReason(std::exception_ptr error) {
@@ -367,6 +375,7 @@ void FrameRecorder::writeReferenceFrames() {
         warnings.push_back("no reference frames: the driver did not go idle after the last frame and made no progress for " + std::to_string(stall.count()) + " ms");
         return;
     }
+    const GuestClockHold clock;
     std::uint64_t index = 0;
     for (const auto& [address, buffer] : presented) {
         try {
@@ -524,6 +533,7 @@ void FrameRecorder::FrameBoundary() {
 void FrameRecorder::frameBoundaryLocked() {
     ++boundaries;
     if (state == State::Recording) {
+        guestClock.push_back(sceKernelGetProcessTime());
         if (++recordedFrames >= frames) finish();
         return;
     }
@@ -845,8 +855,12 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::pair<
             }
         }
     };
-    if (!releasing) collectBlocks();
+    if (!releasing) {
+        const GuestClockHold clock;
+        collectBlocks();
+    }
     if ((!blocks.empty() || !deferred.empty() || !hostSpans.empty()) && !settle(releasing)) return;
+    const GuestClockHold clock;
     auto& driver = DriverDetail::Driver::Get();
     const auto [accepted, completed] = driver.SerialProgress();
     std::vector<std::array<std::uint64_t, 4>> parked;
@@ -1159,6 +1173,7 @@ void FrameRecorder::stop(const char* reason) {
     warnings.push_back(reason);
     std::fprintf(stderr, "[frame-capture] %s\n", reason);
     try {
+        const GuestClockHold clock;
         writer->Finish(header());
     } catch (const std::exception& failure) {
         std::fprintf(stderr, "[frame-capture] %s\n", failure.what());
@@ -1200,6 +1215,7 @@ void FrameRecorder::start() {
     GuestMemory::SetOwnStoreCompare(true);
     GuestMemory::SetLeftWatchCompare(true);
     startedAt = std::chrono::steady_clock::now();
+    const GuestClockHold clock;
     releasesLeftToNextCall.store(0, std::memory_order_relaxed);
     startBoundary = boundaries;
     allocationsGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
@@ -1263,6 +1279,7 @@ void FrameRecorder::start() {
     writer->WriteCall(begin);
     state = State::Recording;
     recordedFrames = 0;
+    guestClock.assign(1, sceKernelGetProcessTime());
     std::fprintf(stderr, "[frame-capture] started at frame boundary %llu: %zu ranges, %.1f MiB snapshot in %.1f s\n", static_cast<unsigned long long>(boundaries), ranges.size(),
                  static_cast<double>(snapshotBytes) / (1024.0 * 1024.0), std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count());
 }
@@ -1277,7 +1294,10 @@ void FrameRecorder::finish() {
     std::tie(end.accepted, end.completed) = DriverDetail::Driver::Get().SerialProgress();
     writer->WriteCall(end);
     writeReferenceFrames();
-    writer->Finish(header());
+    {
+        const GuestClockHold clock;
+        writer->Finish(header());
+    }
     const auto costs = writer->Costs();
     std::fprintf(stderr, "[frame-capture] delta costs: %.1f MiB of unwatched pages changed, found by compares taking %.2f s, %llu repeated parts compared in %.2f s, %llu parts evicted from the delta cache\n",
                  static_cast<double>(unwatchedChangedBytes) / (1024.0 * 1024.0), unwatchedCompareSeconds, static_cast<unsigned long long>(costs.compared), costs.compareSeconds,
@@ -1303,8 +1323,14 @@ std::string FrameRecorder::header() const {
     text += ",\"ranges\":" + std::to_string(ranges.size()) + ",\"late_ranges\":" + std::to_string(lateRanges) + ",\"snapshot_bytes\":" + std::to_string(snapshotBytes) + ",\"unreadable_bytes\":" + std::to_string(unreadableBytes) + ",\"host_only_sample_bytes\":" + std::to_string(hostOnlySampleBytes);
     text += ",\"memory_groups\":" + std::to_string(deltaGroups) + ",\"delta_bytes\":" + std::to_string(deltaBytes) + ",\"gpu_store_bytes\":" + std::to_string(gpuStoreBytes) + ",\"shared_delta_bytes\":" + std::to_string(writer->SharedBytes());
     text += ",\"capture_seconds\":" + std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count());
-    text += ",\"env\":{";
+    text += ",\"guest_clock_us\":[";
     bool first = true;
+    for (const auto time : guestClock) {
+        text += (first ? "" : ",") + std::to_string(time);
+        first = false;
+    }
+    text += "],\"env\":{";
+    first = true;
     for (const auto& [name, value] : captureEnvironment()) {
         text += (first ? "" : ",") + jsonString(name) + ":" + jsonString(value);
         first = false;

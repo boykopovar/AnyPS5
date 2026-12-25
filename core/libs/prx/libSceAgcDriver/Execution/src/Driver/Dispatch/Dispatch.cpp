@@ -800,7 +800,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         try {
             const BackgroundWaitScope backgroundWait;
             const bool deferPreparation = AsyncDrawCompile();
-            const bool pauseBuild = !resolving && !deferPreparation && KernelGuestClockPauseEnabled_nid_no_patch();
+            const bool pauseBuild = !resolving && !deferPreparation && PipelineBuildClockPause::Enabled();
             auto invocation = InvocationFor(snapshot, codeOffset, request, deferPreparation, &linking, pauseBuild);
             timing.Mark("prepared_invocation");
 
