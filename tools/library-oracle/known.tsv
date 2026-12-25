@@ -10,7 +10,7 @@ agcbuild_AcbDmaData_c	diff	the recording passes six of the export's ten argument
 agcbuild_AcbInitializeDefaultHardwareState_a	throw	AnyPS5 throws for arguments the console encodes
 agcbuild_AcbInitializeDefaultHardwareState_b	throw	AnyPS5 throws for arguments the console encodes
 agcbuild_AcbInitializeDefaultHardwareState_c	throw	AnyPS5 throws for arguments the console encodes
-agcbuild_AcbResetQueue_b	diff	the packet differs from the console's; not yet analysed
+agcbuild_AcbResetQueue_b	throw	the console returns a packet for instance 2; only the two bundled compatibility-module context descriptors are modelled, and retail instance bounds and state are unknown
 agcbuild_CbBranch_a	diff	more than six arguments; the console's stack arguments are not known
 agcbuild_CbBranch_b	diff	more than six arguments; the console's stack arguments are not known
 agcbuild_CbBranch_c	diff	more than six arguments; the console's stack arguments are not known

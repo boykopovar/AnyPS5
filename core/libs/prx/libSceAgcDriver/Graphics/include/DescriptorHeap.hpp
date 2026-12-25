@@ -4,7 +4,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include <array>
 #include <cstdint>
-#include <deque>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -41,6 +40,7 @@ public:
     static Capacities DeviceCapacities(const Context& context);
     static StageReservation PerDrawReservation(const Context& context);
     static std::optional<std::string> Unfit(const Capacities& capacities);
+    static bool SupportsLayout(const Context& context, const Capacities& capacities, VkShaderStageFlags stages);
     static LayoutBindings Bindings(const Capacities& capacities, VkShaderStageFlags stages);
     VkDescriptorSetLayout Layout(VkShaderStageFlags stages);
     VkDescriptorSetLayout EmptyLayout();
@@ -54,6 +54,7 @@ public:
     bool Live(Array array, std::uint32_t slot) const;
     std::uint32_t LiveSlots(Array array) const;
     std::uint32_t PendingReleases() const;
+    bool HasFreeSlot(Array array) const;
     void Bind(VkCommandBuffer commands, VkPipelineBindPoint bindPoint, VkPipelineLayout pipelineLayout, VkShaderStageFlags stages);
 
 private:
@@ -73,7 +74,7 @@ private:
         std::vector<std::uint32_t> generations;
         std::vector<bool> live;
         std::vector<std::uint32_t> free;
-        std::deque<Retired> retired;
+        std::vector<Retired> retired;
     };
     const View& view(VkShaderStageFlags stages);
     std::uint32_t allocate(Array array, const VkDescriptorImageInfo& entry);
@@ -88,7 +89,7 @@ private:
     VkDescriptorSetLayout emptyLayout = VK_NULL_HANDLE;
     VkDescriptorBufferInfo header{VK_NULL_HANDLE, 0, 0};
     mutable std::mutex mutex;
-    std::deque<View> views;
+    std::vector<View> views;
     std::array<Slots, static_cast<std::size_t>(Array::Count)> arrays;
 };
 
