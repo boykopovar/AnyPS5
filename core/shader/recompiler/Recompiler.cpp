@@ -1269,6 +1269,46 @@ struct SpecializedSpirv {
     SharedSpirv spirv;
 };
 
+struct InjectedSpecializedFault {
+    std::atomic<std::uint32_t> remaining{0};
+};
+
+InjectedSpecializedFault& injectedSpecializedFault() {
+    static InjectedSpecializedFault fault;
+    return fault;
+}
+
+[[maybe_unused]] void consumeSpecializedModuleFault(std::vector<std::uint32_t>& words) {
+    auto& injected = injectedSpecializedFault();
+    auto left = injected.remaining.load(std::memory_order_relaxed);
+    while (left != 0u && !injected.remaining.compare_exchange_weak(left, left - 1u, std::memory_order_relaxed)) {}
+    if (left == 0u) return;
+    std::set<std::uint32_t> descriptorIds;
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = SpirvInstructions::InstructionWordCount(words, cursor);
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationBinding) descriptorIds.insert(words[cursor + 1u]);
+        cursor += count;
+    }
+    if (descriptorIds.empty()) return;
+    std::uint32_t victim = 0;
+    for (std::size_t cursor = 5; cursor < words.size() && victim == 0u;) {
+        const auto count = SpirvInstructions::InstructionWordCount(words, cursor);
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if ((op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain || op == spv::OpPtrAccessChain || op == spv::OpInBoundsPtrAccessChain) && count >= 4u && descriptorIds.contains(words[cursor + 3u])) victim = words[cursor + 3u];
+        cursor += count;
+    }
+    if (victim == 0u) return;
+    std::vector<std::uint32_t> compact(words.begin(), words.begin() + 5);
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = SpirvInstructions::InstructionWordCount(words, cursor);
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if (!(op == spv::OpVariable && words[cursor + 2u] == victim)) compact.insert(compact.end(), words.begin() + cursor, words.begin() + cursor + count);
+        cursor += count;
+    }
+    words.swap(compact);
+}
+
 std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
     auto source = SpecializeVertexInputTypes(artifact, classes);
     std::map<std::uint32_t, std::uint32_t> supplied;
@@ -1337,7 +1377,7 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
     }
     materialized = SpecializeFragmentOutputs(SpecializeSpirv(materialized), constants, specializedIds);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
-    materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, true, retained.empty());
+    materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, true, retained.empty(), true);
 #endif
     std::map<std::uint32_t, std::uint32_t> descriptorVariables;
     std::set<std::uint32_t> usedDescriptors;
@@ -1370,6 +1410,7 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
     }
     materialized = NormalizeSpirvConstants(compact);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
+    consumeSpecializedModuleFault(materialized);
     materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, false);
 #endif
     return materialized;
@@ -3517,6 +3558,10 @@ void InjectNanSpeculationFailures(std::uint32_t count, bool includingExact) {
     auto& injected = injectedNanFailures();
     injected.includingExact.store(includingExact, std::memory_order_relaxed);
     injected.remaining.store(count, std::memory_order_relaxed);
+}
+
+void InjectSpecializedModuleFault() {
+    injectedSpecializedFault().remaining.store(1u, std::memory_order_relaxed);
 }
 
 void SetResultMemoBudget(std::uint64_t bytes) {
