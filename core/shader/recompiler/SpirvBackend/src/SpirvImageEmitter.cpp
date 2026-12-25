@@ -2994,11 +2994,6 @@ void EmitGatherOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
     if (setup.layout.clamp != NoImageComponent) {
         ctx.Fail(access.inst, "is a gather with an LOD clamp, which is not implemented");
     }
-    if (setup.dref && (access.image.emulatedCompare & EmulatedCompare::Enabled) != 0u) {
-        if (HasFlag(mem, RdnaImageSampleFlagGatherHorizontal)) ctx.Fail(access.inst, "is a horizontal comparison gather of a color texture, which is not implemented");
-        EmitColorCompare(ctx, access, true);
-        return;
-    }
     if (!setup.dref && IsConvertedSampleTextureFormat(access.image.conversionFormat)) {
         if (HasFlag(mem, RdnaImageSampleFlagGatherHorizontal)) ctx.Fail(access.inst, "is a horizontal gather of a converted image, which is not implemented");
         EmitConvertedSample(ctx, access, setup, true);
@@ -3208,10 +3203,6 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
     auto& state = ctx.state;
     const auto& mem = access.mem;
     const auto& image = access.image;
-    if (setup.dref && (image.emulatedCompare & EmulatedCompare::Enabled) != 0u) {
-        EmitColorCompare(ctx, access, false);
-        return;
-    }
     if (!setup.dref && IsConvertedSampleTextureFormat(image.conversionFormat)) {
         EmitConvertedSample(ctx, access, setup, false);
         return;
@@ -3522,6 +3513,13 @@ void EmitConstantSwizzleSample(SpirvValueEmitContext& ctx, const ImageEmitAccess
 void EmitSamplingOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     if (access.image.constantSwizzle) {
         EmitConstantSwizzleSample(ctx, access);
+        return;
+    }
+    if (HasFlag(access.mem, RdnaImageSampleFlagCompare) && (access.image.emulatedCompare & EmulatedCompare::Enabled) != 0u) {
+        const bool gather = access.inst.Opcode() == IrOpcode::ImageGatherRaw;
+        if (gather && HasFlag(access.mem, RdnaImageSampleFlagLodClamp)) ctx.Fail(access.inst, "is a gather with an LOD clamp, which is not implemented");
+        if (gather && HasFlag(access.mem, RdnaImageSampleFlagGatherHorizontal)) ctx.Fail(access.inst, "is a horizontal comparison gather of a color texture, which is not implemented");
+        EmitColorCompare(ctx, access, gather);
         return;
     }
     if (access.image.srgbDecode) {
