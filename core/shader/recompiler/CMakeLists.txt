@@ -349,6 +349,7 @@ function(add_shader_recompiler target runtimeTarget)
             GcnGuestShaders
             SetGcnGuestShaders
             ExchangeThreadGcnGuestShadersOverride
+            GcnImageArrayDepth
             GcnImageTilingIndex
             GcnImagePitch
             GcnImagePow2Pad
