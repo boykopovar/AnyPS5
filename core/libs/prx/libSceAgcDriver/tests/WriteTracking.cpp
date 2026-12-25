@@ -494,6 +494,58 @@ void CheckScatteredChangedStores() {
     Require(StoredAllSince_nid_no_patch(base, Block, before), "a whole store after scattered runs does not cover its block");
 }
 
+std::vector<std::uint64_t> conditionalGuestWrites;
+
+void StoreGuestBytesBeforeExchange(std::uint64_t, std::size_t, bool stored) {
+    if (stored) return;
+    std::thread([] {
+        for (const auto address : conditionalGuestWrites) *reinterpret_cast<volatile std::uint8_t*>(static_cast<std::uintptr_t>(address)) = 0x33;
+    }).join();
+}
+
+void CheckScatteredConditionalStores(bool compare) {
+    void* memory = AllocateWatched(2 * Block);
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    const std::string path = compare ? "a compared conditional store" : "a conditional store";
+    const std::vector<std::byte> original(2 * Block, std::byte{0x11});
+    const std::array<std::size_t, 8> scattered{0x100, 0x1100, 0x2100, 0x3100, 0x4100, 0x6100, 0x8100, 0xa100};
+    const std::array<std::size_t, 4> separate{Block + 0x100, Block + 0x1100, Block + 0x2100, Block + 0x3100};
+    const std::array<std::size_t, 3> refused{0x3800, 0x5800, Block + 0x1800};
+    constexpr std::size_t gapDuringStore = 0x7800;
+    constexpr std::size_t gapBeforeStore = 0x8800;
+    auto current = original;
+    for (const auto offset : scattered) std::fill_n(current.begin() + static_cast<std::ptrdiff_t>(offset), 3, std::byte{0x22});
+    for (const auto offset : separate) std::fill_n(current.begin() + static_cast<std::ptrdiff_t>(offset), 3, std::byte{0x22});
+    for (const auto offset : refused) current[offset] = std::byte{0x22};
+    auto expected = current;
+    expected[gapBeforeStore] = std::byte{0x44};
+    conditionalGuestWrites = {base + gapDuringStore, base + refused[0], base + refused[1], base + refused[2]};
+    for (const auto address : conditionalGuestWrites) expected[static_cast<std::size_t>(address - base)] = std::byte{0x33};
+
+    std::memcpy(memory, original.data(), original.size());
+    static_cast<volatile std::uint8_t*>(memory)[gapBeforeStore] = 0x44;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+    const auto since = CollectWrittenBlocks(base, 2 * Block, std::numeric_limits<std::uint64_t>::max(), written);
+    Require(since != 0 && written.empty(), path + ": the blocks were not collected");
+    const auto before = TrackerGeneration();
+    SetOwnStoreCompare(compare);
+    SetConditionalStoreHookForTest(&StoreGuestBytesBeforeExchange);
+    const bool storedAll = WriteChangedCommittedIfCpuUnchanged(base, current, original, before);
+    SetConditionalStoreHookForTest(nullptr);
+    SetOwnStoreCompare(false);
+
+    Require(!storedAll, path + " reports bytes the guest wrote first as stored");
+    Require(std::memcmp(memory, expected.data(), expected.size()) == 0, path + " did not store exactly the changed bytes the guest left alone");
+    for (const auto address : conditionalGuestWrites) Require(!StoredAllSince_nid_no_patch(address, 1, before), path + " counts a byte the guest wrote during it as the driver's");
+    Require(!StoredAllSince_nid_no_patch(base + gapBeforeStore, 1, before) && !StoredAllSince_nid_no_patch(base, Block, before), path + " proves coverage of bytes between scattered runs");
+    Require(DriverStoredOver(base, Block, before) && !UnchangedSince(base, Block, before), path + " lost the scattered stores of a block");
+    for (const auto offset : separate) Require(StoredAllSince_nid_no_patch(base + offset, 3, before) && !StoredAllSince_nid_no_patch(base + offset, 4, before), path + " lost the exact coverage of a block with four runs");
+    if (!compare) return;
+    CollectWrittenBlocks(base, 2 * Block, since, written);
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> pages{{base + 0x3000, base + 0x4000}, {base + 0x5000, base + 0x6000}, {base + 0x7000, base + 0x8000}, {base + Block + 0x1000, base + Block + 0x2000}};
+    Require(written == pages, path + " does not list exactly the pages the guest wrote during it");
+}
+
 void CheckSharedBlockProofs() {
     constexpr std::size_t page = 4096;
     void* memory = AllocateWatched(2 * Block);
@@ -3593,6 +3645,7 @@ int main(int argc, char** argv) {
         }
         if (std::wstring_view(GetCommandLineW()).ends_with(OwnStoreImagesMode)) {
             CheckOwnStoreImages();
+            CheckScatteredConditionalStores(true);
             return 0;
         }
 #endif
@@ -3605,6 +3658,7 @@ int main(int argc, char** argv) {
         CheckRepeatedNeighbourStores();
         CheckStoredAllSince();
         CheckScatteredChangedStores();
+        CheckScatteredConditionalStores(false);
         CheckSharedBlockProofs();
         CheckRepeatedPossibleStores();
         CheckOwnStore();
@@ -3657,6 +3711,7 @@ int main(int argc, char** argv) {
         CheckBlocksUnchangedSince();
 #ifndef _WIN32
         CheckOwnStoreImages();
+        CheckScatteredConditionalStores(true);
 #endif
     } catch (const std::exception& error) {
         std::cerr << "write tracking test failed: " << error.what() << "\n";

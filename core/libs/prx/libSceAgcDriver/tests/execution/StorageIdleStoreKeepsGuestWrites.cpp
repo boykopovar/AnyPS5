@@ -389,6 +389,7 @@ int main(int argc, char** argv) {
         const auto duringLost = CountNot(during, GuestPattern);
         std::printf("idle store guest writes: %zu of %zu bytes the guest wrote between a unit's check and its store were overwritten\n", duringLost, during.size());
         Require(duringLost == 0, "idle store guest writes: the idle store overwrote bytes the guest wrote after the unit's check");
+        RequireRefreshUploads(surface, "between a unit's check and its store", "idle store guest writes: the image counted a guest write made after the unit's check as already in it");
 
         Produce(surface);
         hookCalls.store(0, std::memory_order_relaxed);
