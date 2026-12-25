@@ -27,6 +27,8 @@ static const SharedExport SharedExports[] = {
     {"PEM_read_RSAPrivateKey", "psMmvmdPKds"},
     {"OBJ_create", "VvDiRHz3WQk"},
     {"OBJ_cleanup", "ufDDnJvofro"},
+    {"EVP_MD_CTX_cleanup", "J8oy-Lxf1jg"},
+    {"EVP_MD_CTX_destroy", "NdGinrpcn5M"},
     {"CONF_modules_load_file", "88QdTuQS0oc"},
     {"X509_print_ex", "CSQDgq2Ziug"},
 };

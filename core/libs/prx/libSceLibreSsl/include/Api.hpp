@@ -892,6 +892,8 @@ int APS5_VABI EVP_MD_CTX_cleanup_nid_postfix(EvpMdContext* context);
 EvpMdContext* APS5_VABI EVP_MD_CTX_create_nid_postfix(void);
 void APS5_VABI EVP_MD_CTX_destroy_nid_postfix(EvpMdContext* context);
 void APS5_VABI EVP_MD_CTX_init_nid_postfix(EvpMdContext* context);
+int LibreSslMdCtxCleanup_nid_no_patch(EvpMdContext* context, bool (*releaseKeyContext)(const EvpMdContext&), const char* function);
+void LibreSslMdCtxDestroy_nid_no_patch(EvpMdContext* context, bool (*releaseKeyContext)(const EvpMdContext&), const char* function);
 int APS5_VABI EVP_MD_size_nid_postfix(const EvpMd* md);
 int APS5_VABI EVP_PKEY_copy_parameters_nid_postfix(void* to, const void* from);
 void APS5_VABI EVP_PKEY_free_nid_postfix(void* pkey);

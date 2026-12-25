@@ -864,6 +864,21 @@ endif()
 
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/Engine.cpp)
 
+target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/EvpMdRelease.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_libressl3_evp_md_release_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/EvpMdRelease.cpp)
+    target_include_directories(guest_libressl3_evp_md_release_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl3_evp_md_release_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
+    configure_windows_unwind(guest_libressl3_evp_md_release_tests)
+    add_test(NAME guest_libressl3_evp_md_release COMMAND guest_libressl3_evp_md_release_tests)
+    set_tests_properties(guest_libressl3_evp_md_release PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_evp_md_release PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
 if(BUILD_TESTING)
     add_test_executable(guest_libressl3_engine_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/Engine.cpp)
     target_include_directories(guest_libressl3_engine_tests PRIVATE ${LIBS_INCLUDE_DIR})
