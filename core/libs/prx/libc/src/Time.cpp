@@ -695,6 +695,10 @@ std::int64_t APS5_VABI _ZNSt3__16chrono12system_clock9to_time_tERKNS0_10time_poi
     return value / 1000000;
 }
 
+std::int64_t APS5_VABI _ZNSt3__16chrono12system_clock11from_time_tEl_nid_postfix(std::int64_t seconds) noexcept {
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(seconds) * 1000000u);
+}
+
 int APS5_VABI timespec_get_nid_postfix(KernelTimespec* ts, int base) {
     if (ts == nullptr || base != TIME_UTC) return 0;
 #ifdef _WIN32
