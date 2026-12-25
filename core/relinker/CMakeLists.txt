@@ -1115,6 +1115,9 @@ if(BUILD_TESTING)
             add_test(NAME guest_import_audit COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_guest_import_audit.py $<TARGET_FILE:relinker>)
             set_tests_properties(guest_import_audit PROPERTIES LABELS relinker TIMEOUT 30)
+            add_test(NAME guest_import_audit_extended COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_guest_import_audit.py $<TARGET_FILE:relinker> --extended)
+            set_tests_properties(guest_import_audit_extended PROPERTIES LABELS relinker TIMEOUT 60)
         endif()
         add_test(NAME guest_symbolic_modules COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_guest_symbolic_modules.py $<TARGET_FILE:relinker>)

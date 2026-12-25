@@ -18,6 +18,19 @@ The output is x86-64: Linux ELF by default, Windows PE with `--windows` or Mach-
 
 Use a separate build directory for the full build.
 
+### Guest import checks
+
+On x86-64 Linux or Windows, two tests compare the loader and the import audit against expected results for synthetic imports. No game files are needed.
+
+- `guest_import_audit` covers four basic imports.
+- `guest_import_audit_extended` also covers an exact filename, both module identity tags and a shared object name. On Linux it adds strong and weak imports when the library that exports the requested function is installed but unused, loaded directly or loaded through another library.
+
+Run both after changing import resolution:
+
+```sh
+ctest --test-dir build-relinker -R "^guest_import_audit" --no-tests=error --output-on-failure
+```
+
 ## Fuzzing
 
 `ANYPS5_BUILD_FUZZERS` builds `relinker_conversion_fuzzer`, a libFuzzer target that runs the whole conversion on its input, as the web converter does. It requires `ANYPS5_RELINKER_ONLY`, Clang on Linux and the compiler-rt sanitizer runtimes (`libclang-rt-18-dev` on Ubuntu 24.04). Every target is built with AddressSanitizer and UndefinedBehaviorSanitizer, without `-fsanitize=function`: that check reads a signature before the target of every indirect call and faults on the generated code the codegen tests call. The first input byte selects the target system (modulo 3: Linux, Windows, macOS), bit 2 `--to-intel` and the byte shifted right by 3, modulo 3, the `unused-filter` level; the remaining bytes are the executable. A conversion that throws a `std::exception` is a rejected input; a sanitizer report, an abort or a timeout is a finding.
