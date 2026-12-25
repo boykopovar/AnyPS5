@@ -19,6 +19,7 @@ using AgcDriver::Graphics::Require;
 using ShaderRecompiler::ShaderStage;
 
 constexpr std::uint32_t MaxTickets = 1024;
+constexpr std::uint32_t SingleByteTickets = 192;
 
 alignas(256) constexpr std::array<std::uint32_t, 34> Code{
     0x360000bfu, 0xbefe0481u, 0x7e020281u, 0xe0c84000u, 0x80000100u, 0xbf8c3f70u, 0xd7600004u, 0x00010101u, 0xbefe04c1u,
@@ -33,10 +34,10 @@ alignas(256) constexpr std::array<std::uint32_t, 40> FormattedCode{
     0x80001e1du, 0xbefe04c1u, 0xbf8c3f70u, 0x7d843c80u, 0xbf13806au, 0xbf85fff7u, 0xd7600005u, 0x00017f1eu, 0x7e060205u, 0x4a060681u, 0x4a060706u, 0xbefe0481u,
     0x7e040204u, 0x4a040481u, 0xe0706000u, 0x80000302u, 0xbf810000u,
 };
-alignas(256) constexpr std::array<std::uint32_t, 34> AddressedHalfwordCode{
-    0x360000bfu, 0xbefe0481u, 0x7e020281u, 0xe0c84000u, 0x80000100u, 0xbf8c3f70u, 0xd7600004u, 0x00010101u, 0xbefe04c1u,
+alignas(256) constexpr std::array<std::uint32_t, 35> AddressedHalfwordCode{
+    0xbe8c0404u, 0x360000bfu, 0xbefe0481u, 0x7e020281u, 0xe0c84000u, 0x80000100u, 0xbf8c3f70u, 0xd7600004u, 0x00010101u, 0xbefe04c1u,
     0x4a3a0004u, 0x4e3a3ac0u, 0x343e3a82u, 0xd4830008u, 0x00023a80u, 0x7e3c0281u, 0xbefe0408u, 0xbf880002u, 0xdc299004u,
-    0x1e04001fu, 0xbefe04c1u, 0xbf8c3f70u, 0x7d843c80u, 0xbf13806au, 0xbf85fff7u, 0xd7600005u, 0x00017f1eu, 0x7e060205u, 0x4a060681u, 0xbefe0481u,
+    0x1e0c001fu, 0xbefe04c1u, 0xbf8c3f70u, 0x7d843c80u, 0xbf13806au, 0xbf85fff7u, 0xd7600005u, 0x00017f1eu, 0x7e060205u, 0x4a060681u, 0xbefe0481u,
     0x7e040204u, 0x4a040481u, 0xe0706000u, 0x80000302u, 0xbf810000u,
 };
 alignas(256) std::array<std::uint32_t, MaxTickets + 2> Flags{};
@@ -45,10 +46,11 @@ struct WaitingProgram {
     const char* name;
     std::span<const std::uint32_t> code;
     bool loadsOutsideLoop;
+    std::uint32_t tickets;
 };
 
-constexpr std::array<WaitingProgram, 2> Programs{{{"dword loads", Code, false}, {"formatted loads", FormattedCode, true}}};
-constexpr WaitingProgram AddressedProgram{"halfword loads through a guest address", AddressedHalfwordCode, false};
+constexpr std::array<WaitingProgram, 2> Programs{{{"dword loads", Code, false, MaxTickets}, {"formatted loads", FormattedCode, true, MaxTickets}}};
+constexpr WaitingProgram AddressedProgram{"halfword loads through a guest address", AddressedHalfwordCode, false, SingleByteTickets};
 
 std::array<std::uint32_t, 4> FlagsDescriptor() {
     const auto address = reinterpret_cast<std::uintptr_t>(Flags.data());
@@ -178,7 +180,7 @@ int main() {
         std::vector<WaitingProgram> programs(Programs.begin(), Programs.end());
         if (loopBarriers) programs.push_back(AddressedProgram);
         for (const auto& program : programs) for (const std::uint32_t waves : {1u, 4u}) {
-            for (const std::uint32_t tickets : {64u, MaxTickets}) {
+            for (const std::uint32_t tickets : {64u, program.tickets}) {
                 const auto name = std::string("coherent atomic loads: ") + program.name + ", " + std::to_string(tickets) + " tickets, " + std::to_string(waves) + " waves per group: ";
                 Flags.fill(0u);
                 Dispatch(program.code, tickets / waves, waves);
