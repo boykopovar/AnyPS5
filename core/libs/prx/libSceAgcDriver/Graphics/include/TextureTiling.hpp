@@ -96,6 +96,7 @@ struct MinLodResidency {
 std::optional<MinLodResidency> MinLodResidentLevels(const GuestTextureResource& descriptor);
 bool BaseLevelTrimEnabled();
 std::optional<std::uint64_t> BaseLevelGuestBytes(const GuestTextureResource& descriptor);
+bool HoldsViewedLevels(const GuestTextureResource& descriptor, std::uint64_t surfaceBytes, std::uint64_t heldBytes);
 std::vector<TileMipLayout> ComputeGcnMipLayout(TextureTileMode tileMode, std::uint32_t format, std::uint32_t width, std::uint32_t height, std::uint32_t pitch, bool pow2Pad, std::uint32_t mipCount, bool linearGeneral = false, std::uint32_t layers = 1, bool volume = false, std::uint32_t samples = 1);
 inline constexpr std::uint32_t GcnSampleShift = 28u;
 struct GcnTileGeometry {

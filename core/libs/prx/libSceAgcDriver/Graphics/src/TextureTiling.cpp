@@ -908,6 +908,10 @@ std::optional<std::uint64_t> BaseLevelGuestBytes(const GuestTextureResource& des
     return endOfLevelsFrom(mips, descriptor.baseLevel, ComputeSurfaceSize(mips, 1u));
 }
 
+bool HoldsViewedLevels(const GuestTextureResource& descriptor, std::uint64_t surfaceBytes, std::uint64_t heldBytes) {
+    return heldBytes == surfaceBytes || BaseLevelGuestBytes(descriptor) == heldBytes;
+}
+
 bool LevelsFitAllocation(const GuestTextureResource& surface, std::uint32_t levels) {
     Require(levels >= surface.mipCount && levels <= 16u, "a view's mip chain must cover the surface's levels and at most 16");
     auto view = surface;

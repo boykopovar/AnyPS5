@@ -7350,7 +7350,7 @@ bool ShaderResources::precollectImages() {
                     record.components = memo->components;
                     auto& cache = Textures();
                     std::lock_guard lock(cache.mutex);
-                    if (const auto it = findSampledEntry(cache, context.device, record.words, record.components); it != cache.entries.end() && it->address == record.resource.baseAddress) {
+                    if (const auto it = findSampledEntry(cache, context.device, record.words, record.components); it != cache.entries.end() && it->address == record.resource.baseAddress && HoldsViewedLevels(record.resource, record.guestBytes, it->surfaceBytes)) {
                         record.texture = it->texture;
                         record.source = it->source;
                         record.entryKeys = it->keys;
@@ -7389,7 +7389,7 @@ std::shared_ptr<Texture> ShaderResources::fastTexture(ImageRecord& record) {
     const auto surfaceBytes = std::max<std::size_t>(static_cast<std::size_t>(record.guestBytes), 1u);
     PublishMultisampleColorUnderGpuRead_nid_no_patch(address, surfaceBytes);
     RequireNoMultisampleColorTarget(address, surfaceBytes, "a texture read");
-    if (DepthSurfaceAt(address) || !FlushDepthPlanes(address, bytes).empty()) return nullptr;
+    if (DepthSurfaceAt(address) || !FlushDepthPlanes(address, surfaceBytes).empty()) return nullptr;
     const auto collected = GuestMemory::CollectWrites(address, bytes);
     if (collected == 0) return nullptr;
     const auto generation = record.generation != 0 ? record.generation : collected;
