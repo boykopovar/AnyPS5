@@ -28,9 +28,13 @@
 #include <vector>
 
 namespace AgcDriver { class VulkanDevice; }
-namespace AgcDriver::GuestMemory { struct WriteSubscription; }
+namespace AgcDriver::GuestMemory {
+struct WriteSubscription;
+class ProofBreakTrace;
+}
 
 namespace AgcDriver::Graphics {
+class ProofWorkTrace;
 
 class Recorder;
 
@@ -49,6 +53,7 @@ struct WriteIndexOutcomes {
 WriteIndexOutcomes WriteIndexOutcomesCounted();
 std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage = false);
 bool ReclaimCompletedStorageImage(const Context& context, const Recorder& recorder);
+bool StorageCacheOverCap(const Context& context);
 std::uint64_t StorageReclaimScans();
 struct StorageTextureBudgetSnapshot {
     std::optional<std::uint32_t> heap;
@@ -238,6 +243,7 @@ struct ImageTableReuseCounts {
     std::uint64_t entryMemoHits = 0;
     std::uint64_t precompared = 0;
     std::uint64_t precompareUsed = 0;
+    std::uint64_t lookupsSkipped = 0;
 };
 ImageTableReuseCounts ImageTableReuses();
 enum class TableVramClass : std::uint8_t { CompressedKept, Decompressed, Uncompressed, Widened, StorageView, Other, Count };
@@ -302,6 +308,19 @@ struct PresyncSurface {
 
 class ShaderResources {
 public:
+    struct ExitStamp {
+        std::uint64_t epoch = 0;
+        std::uint64_t proof = 0;
+        std::uint64_t pending = 0;
+        std::uint64_t releases = 0;
+        std::uint64_t unwatch = 0;
+        std::uint64_t importSet = 0;
+        std::uint64_t allocations = 0;
+        std::uint64_t retired = 0;
+        std::uint64_t surfaces = 0;
+        bool operator==(const ExitStamp&) const = default;
+    };
+    enum class StampAge : std::uint8_t { Current, OwnFlushes, OwnWalk, OtherThreads, Pending, OtherInput, Count };
     ShaderResources(const Context& context, const ShaderRecompiler::RecompileResult& vertex, const ShaderRecompiler::RecompileResult& fragment, const ColorTarget& target, std::uint64_t indexAddress, std::size_t indexBytes);
     ShaderResources(const Context& context, std::span<const CompiledShader> shaders, const ColorTarget& target, std::uint32_t colorAttachments, std::uint64_t indexAddress, std::size_t indexBytes, std::span<const GuestMemorySnapshot> snapshots = {}, bool deviceStaging = false);
     ShaderResources(const Context& context, const CompiledShader& compute, std::span<const GuestMemorySnapshot> snapshots = {});
@@ -392,7 +411,7 @@ public:
     // Deferred completion: MarkGpuWrites registers the results the recorded work leaves on the GPU
     // (storage images stay there; buffer ranges are noted so CPU reads wait); WriteBackBuffers runs
     // once the work completed.
-    void MarkGpuWrites(Recorder& recorder, const DrawBindings* bindings = nullptr, const CompiledShader* compute = nullptr);
+    void MarkGpuWrites(Recorder& recorder, const DrawBindings* bindings = nullptr, const CompiledShader* compute = nullptr, std::span<const CompiledShader> drawShaders = {});
     void RequireStorageDccKeysWritable() const;
     void WriteBackBuffers();
     // Whether WriteBackBuffers has anything the CPU must see (copied written buffers, BDA faults).
@@ -482,6 +501,7 @@ public:
     const std::vector<std::uint64_t>& MultisampleSources() const { return multisampleSources; }
     static bool NeverReusable(std::span<const CompiledShader> shaders);
     static std::uint64_t DepthGuardRefusals();
+    static std::uint64_t TextureReleases();
     const std::vector<std::shared_ptr<Texture>>& SampledTextures() const { return textures; }
     static std::size_t LookupLogCapacity();
     bool ChecksFaults() const { return bda != nullptr; }
@@ -499,6 +519,7 @@ public:
     };
     bool Revalidate(std::span<const CompiledShader> shaders, ProofReport* report = nullptr);
     static bool EpochProofs();
+    void AgeLastFullWalkForTest(std::chrono::steady_clock::duration age) { lastFullWalk = std::chrono::steady_clock::now() - age; }
     bool Revalidate(const CompiledShader& shader, ProofReport* report = nullptr) { return Revalidate(std::span<const CompiledShader>(&shader, 1), report); }
     // The proof a recipe hit runs on its template (design_cpu_final M4): Revalidate by that name.
     bool ProveCurrent(std::span<const CompiledShader> shaders, ProofReport* report = nullptr) { return Revalidate(shaders, report); }
@@ -612,6 +633,7 @@ private:
         std::int64_t dataAllocation = -1;
         std::uint32_t dataByte = 0;
         bool oversized = false;
+        bool atomic = false;
     };
     struct DataPatch {
         std::size_t allocation;
@@ -944,13 +966,24 @@ private:
     // no image other than the object's own sources has results pending over its surfaces and
     // regions, so those checks are skipped (see fastRevalidate).
     std::uint64_t pendingSerialSeen = 0;
+    ExitStamp currentExitStamp() const;
+    ExitStamp proved;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> flushRanges;
+    bool flushUnscoped = true;
+    std::uint64_t planesClean = 0;
+    std::uint64_t mappingsClean = 0;
+    template<typename Visit>
+    void visitKeySpans(Visit&& visit) const;
+    void recordFlushRanges();
+    bool stalePlanesRead();
+    bool imagesRemapped(std::uint64_t generation);
+    std::string rangeOwner(std::uint64_t address, std::uint64_t bytes) const;
+    void reportVerifiedWork(const ProofWorkTrace& work) const;
+    void reportVerifiedStore(std::uint64_t exitSerial, std::uint64_t startSerial, std::uint64_t endSerial, const GuestMemory::ProofBreakTrace& trace) const;
+    bool refreshPerUseCopies();
+    StampAge provedAge = StampAge::Current;
+    bool revalidateFull(std::span<const CompiledShader> shaders, ProofReport* report, std::uint64_t* flushBreaks = nullptr, const GuestMemory::ProofBreakTrace* trace = nullptr);
     std::uint64_t depthSerialSeen = 0;
-    std::uint64_t provedEpoch = 0;
-    std::uint64_t provedProof = 0;
-    std::uint64_t provedPending = 0;
-    std::uint64_t provedRetired = 0;
-    std::uint64_t provedDepth = 0;
-    bool revalidateFull(std::span<const CompiledShader> shaders, ProofReport* report);
     // The import table's identity when the direct regions' serials were last proved.
     HostImportsProof importsProof;
     bool importsReconcilable = false;
