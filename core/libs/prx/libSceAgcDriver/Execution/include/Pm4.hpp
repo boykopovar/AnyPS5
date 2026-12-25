@@ -117,6 +117,7 @@ bool GcnReleaseRunsAsWritten(std::span<const std::uint32_t> packet);
 inline bool PlainNop(std::uint32_t header) { return (header >> 30u) == 3u && (header & 0xfffeu) == 0x1000u; }
 inline bool Predicated(std::uint32_t header) { return !FillerPacket(header) && !PlainNop(header) && (header & 1u) != 0; }
 bool PredicationPasses(const QueueState& queue);
+bool SnapshotsPredicate(std::span<const std::uint32_t> packet);
 std::size_t PredicationBytes(const Predication& predication);
 bool WaitSatisfied(std::span<const std::uint32_t> packet);
 // WaitSatisfied for a polling loop: the caller has validated the address once, so the value is read
