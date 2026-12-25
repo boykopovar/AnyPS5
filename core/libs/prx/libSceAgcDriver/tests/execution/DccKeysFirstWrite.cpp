@@ -1,3 +1,5 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Memory/BufferFill.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/QueueState.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
@@ -423,6 +425,73 @@ private:
     int saved = -1;
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 16> StreamCopyCode{
+    0xd7460008u, 0x04010e08u, 0x8f6a8708u, 0xd76d0009u, 0x0401806au, 0xe00c2000u, 0x80000008u, 0xe00c2000u,
+    0x80000409u, 0xbf8c3f71u, 0xe01c2000u, 0x80010008u, 0xbf8c3f70u, 0xe01c2000u, 0x80010409u, 0xbf810000u,
+};
+alignas(256) constexpr auto FillCode = AgcDriver::DriverDetail::PatternFillKernel;
+
+std::vector<std::uint32_t> CopyPacket(std::uint64_t source, std::uint64_t destination, std::uint32_t elements) {
+    constexpr std::uint32_t format = 0x0004bfacu;
+    std::vector<std::uint32_t> words;
+    const auto registers = [&](std::uint32_t first, std::span<const std::uint32_t> values) {
+        words.push_back(0xc0007600u | (static_cast<std::uint32_t>(values.size()) << 16u));
+        words.push_back(first);
+        words.insert(words.end(), values.begin(), values.end());
+    };
+    const std::array<std::uint32_t, 3> shape{64, 1, 1};
+    registers(0x207, shape);
+    const auto address = reinterpret_cast<std::uintptr_t>(StreamCopyCode.data());
+    const std::array<std::uint32_t, 2> program{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>(address >> 40u)};
+    registers(0x20c, program);
+    const std::array<std::uint32_t, 1> resource{(8u << 1u) | (1u << 7u)};
+    registers(0x213, resource);
+    const std::array<std::uint32_t, 8> data{
+        static_cast<std::uint32_t>(source), static_cast<std::uint32_t>((source >> 32u) & 0xffffu) | (16u << 16u), elements, format,
+        static_cast<std::uint32_t>(destination), static_cast<std::uint32_t>((destination >> 32u) & 0xffffu) | (16u << 16u), elements, format,
+    };
+    registers(0x240, data);
+    words.insert(words.end(), {0xc0031500u, 1, 1, 1, 0x41u});
+    return words;
+}
+
+std::vector<std::uint32_t> FillPacket(std::uint64_t pattern, std::uint64_t destination, std::uint64_t control, std::uint32_t records) {
+    std::vector<std::uint32_t> words;
+    const auto registers = [&](std::uint32_t first, std::span<const std::uint32_t> values) {
+        words.push_back(0xc0007600u | (static_cast<std::uint32_t>(values.size()) << 16u));
+        words.push_back(first);
+        words.insert(words.end(), values.begin(), values.end());
+    };
+    const std::array<std::uint32_t, 3> shape{64, 1, 1};
+    registers(0x207, shape);
+    const auto address = reinterpret_cast<std::uintptr_t>(FillCode.data());
+    const std::array<std::uint32_t, 2> program{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>(address >> 40u)};
+    registers(0x20c, program);
+    const std::array<std::uint32_t, 1> resource{(12u << 1u) | (1u << 7u)};
+    registers(0x213, resource);
+    const auto descriptor = [&](std::array<std::uint32_t, 12>& data, std::size_t first, std::uint64_t base, std::uint32_t stride, std::uint32_t count, std::uint32_t format) {
+        data[first] = static_cast<std::uint32_t>(base);
+        data[first + 1] = static_cast<std::uint32_t>((base >> 32u) & 0xffffu) | (stride << 16u);
+        data[first + 2] = count;
+        data[first + 3] = format;
+    };
+    std::array<std::uint32_t, 12> data{};
+    descriptor(data, 0, pattern, 4, 4, 0x00014004u);
+    descriptor(data, 4, destination, 4, records, 0x00014004u);
+    descriptor(data, 8, control, 16, 1, 0x0004dfacu);
+    registers(0x240, data);
+    words.insert(words.end(), {0xc0031500u, 1, 1, 1, 0x41u});
+    return words;
+}
+
+std::string SubmitTraced(std::vector<std::uint32_t>& words) {
+    StderrCapture capture;
+    Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    AgcDriver::Submit(&packet, 0);
+    AgcDriverWaitIdle_nid_postfix();
+    return capture.Finish();
+}
+
 std::vector<std::string> PossibleWriterLines(std::string_view output) {
     constexpr std::string_view Marker = "[dcc-keys] possible writer";
     std::vector<std::string> lines;
@@ -491,7 +560,7 @@ void RunDccKeyWriterTrace(AgcDriver::VulkanDevice& device, std::uint8_t* block, 
         return dispatchTraced(ClearKeysCode, clearData, queue);
     };
 
-    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
 
     {
         std::vector<std::uint32_t> copyData(16, 0u);
@@ -545,6 +614,58 @@ void RunDccKeyWriterTrace(AgcDriver::VulkanDevice& device, std::uint8_t* block, 
         static_cast<unsigned long long>(AddressOf(overlapStart)),
         static_cast<unsigned long long>(keysAddress + KeyBytes));
     Require(lines.front() == expected, "DCC key writer trace: unexpected possible-writer line: " + lines.front());
+    gpu.unlock();
+
+    if (std::getenv("APS5_NO_COPY_HLE") == nullptr) {
+        const auto copySource = AddressOf(block + CopiedKeysOffset);
+        const auto copyStart = keys + KeyBytes / 2;
+        constexpr std::uint32_t copyBytes = 128u * 16u;
+        auto words = CopyPacket(copySource, AddressOf(copyStart), 128u);
+        const auto copyOutput = SubmitTraced(words);
+        const auto copyLines = PossibleWriterLines(copyOutput);
+        Require(copyLines.size() == 1, "DCC key writer trace: expected one possible-writer line for a copy overlapping keys, got " + std::to_string(copyLines.size()));
+        std::snprintf(expected, sizeof(expected),
+            "[dcc-keys] possible writer copy 0x%llx from 0x%llx surface 0x%llx+0x%llx (0001) keys 0x%llx+0x%llx buffer [0x%llx,0x%llx) hit [0x%llx,0x%llx) (packet 0x15 queue 0x0)",
+            static_cast<unsigned long long>(AddressOf(StreamCopyCode.data())),
+            static_cast<unsigned long long>(copySource),
+            static_cast<unsigned long long>(surface),
+            static_cast<unsigned long long>(SurfaceBytes),
+            static_cast<unsigned long long>(keysAddress),
+            static_cast<unsigned long long>(KeyBytes),
+            static_cast<unsigned long long>(AddressOf(copyStart)),
+            static_cast<unsigned long long>(AddressOf(copyStart) + copyBytes),
+            static_cast<unsigned long long>(keysAddress + KeyBytes / 2),
+            static_cast<unsigned long long>(keysAddress + KeyBytes));
+        Require(copyLines.front() == expected, "DCC key writer trace: unexpected copy possible-writer line: " + copyLines.front());
+        auto readWords = CopyPacket(AddressOf(keys), AddressOf(copied), 16u);
+        const auto readOutput = SubmitTraced(readWords);
+        Require(PossibleWriterLines(readOutput).empty(), "DCC key writer trace: a copy whose destination misses the keys was logged");
+    }
+
+    if (std::getenv("APS5_NO_FILL_HLE") == nullptr && std::getenv("APS5_NO_PATTERN_FILL_HLE") == nullptr) {
+        auto* control = block + 0x1f000;
+        auto* pattern = block + 0x1f100;
+        const std::array<std::uint32_t, 2> controlWords{32u, 0u};
+        const std::uint32_t patternWord = 0u;
+        std::memcpy(control, controlWords.data(), sizeof(controlWords));
+        std::memcpy(pattern, &patternWord, sizeof(patternWord));
+        const auto fillStart = keys - 32;
+        auto words = FillPacket(AddressOf(pattern), AddressOf(fillStart), AddressOf(control), 32u);
+        const auto fillOutput = SubmitTraced(words);
+        const auto fillLines = PossibleWriterLines(fillOutput);
+        Require(fillLines.size() == 1, "DCC key writer trace: expected one possible-writer line for a fill partially overlapping keys, got " + std::to_string(fillLines.size()));
+        std::snprintf(expected, sizeof(expected),
+            "[dcc-keys] possible writer fill 0x00000000 surface 0x%llx+0x%llx (0001) keys 0x%llx+0x%llx buffer [0x%llx,0x%llx) hit [0x%llx,0x%llx) (packet 0x15 queue 0x0)",
+            static_cast<unsigned long long>(surface),
+            static_cast<unsigned long long>(SurfaceBytes),
+            static_cast<unsigned long long>(keysAddress),
+            static_cast<unsigned long long>(KeyBytes),
+            static_cast<unsigned long long>(AddressOf(fillStart)),
+            static_cast<unsigned long long>(AddressOf(fillStart) + 128u),
+            static_cast<unsigned long long>(keysAddress),
+            static_cast<unsigned long long>(keysAddress + 96u));
+        Require(fillLines.front() == expected, "DCC key writer trace: unexpected fill possible-writer line: " + fillLines.front());
+    }
 }
 
 void Run(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
@@ -1715,6 +1836,7 @@ int main(int argc, char** argv) {
             std::optional<GuestBlock> releasedBlock;
             releasedBlock.emplace(false);
             RunDccKeyWriterTrace(*device, block->Data(), releasedBlock->Data());
+            AgcDriverShutdown_nid_postfix();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--storage-uncompressed-alias") {
