@@ -38,7 +38,6 @@ int APS5_VABI WKNotificationManagerProviderDidUpdateNotificationPolicy();
 bool APS5_VABI _ZN7WebCore29isCharacterSmartReplaceExemptEib(int character, bool isPreviousCharacter);
 int APS5_VABI _ZN7WebCore26Matrix3DTransformOperationC2ERKNS_20TransformationMatrixE();
 int APS5_VABI _ZNK7WebCore11MediaPlayer9userAgentEv();
-int APS5_VABI _ZNK7WebCore8Document7fgColorEv();
 int APS5_VABI _ZN7WebCore28InspectorFrontendClientLocal23stopProfilingJavaScriptEv();
 int APS5_VABI WKWheelEventMake();
 int APS5_VABI _ZNK7WebCore11WindowProxy6windowEv();
