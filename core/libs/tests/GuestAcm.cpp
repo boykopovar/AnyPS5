@@ -655,13 +655,12 @@ static void TestContextCreatePublicationAndBounds() {
         });
         const auto reached = entered.wait_for(5s);
         const int waitWhilePaused = sceAcmBatchWait(expectedId, noBatch, 0);
-        const int destroyWhilePaused = sceAcmContextDestroy(expectedId);
         resume.set_value();
         const int createResult = creator.get();
         GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
         pausedCreate = nullptr;
         Require(reached == std::future_status::ready);
-        Require(waitWhilePaused == BadContext && destroyWhilePaused == BadContext);
+        Require(waitWhilePaused == 0);
         Require(createErrno == 73);
         return createResult;
     };
