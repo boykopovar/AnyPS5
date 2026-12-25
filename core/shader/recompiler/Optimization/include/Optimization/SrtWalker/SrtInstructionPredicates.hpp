@@ -22,7 +22,7 @@ bool IsRuntimeSelect(IrOpcode opcode);
 bool IsRuntimeUniformOp(IrOpcode opcode);
 bool HoldsFoldableValue(IrValue* value, std::uint32_t depth);
 
-bool ActiveMaskImplies(const IrResourcePlan& program, const IrValue* mask, const IrValue* condition);
+bool ActiveMaskImplies(const IrResourcePlan& program, const IrValue* mask, const IrValue* condition, RuntimeReadComparison reads = RuntimeReadComparison::ByOperands);
 
 inline bool ActiveMaskImplies(const IrResourcePlan& program, IrValue* mask, IrValue* condition) {
     return ActiveMaskImplies(program, static_cast<const IrValue*>(mask), static_cast<const IrValue*>(condition));
@@ -102,6 +102,7 @@ bool ResolveInvariantPhiNode(const IrResourcePlan& program, const TNode& value, 
         return true;
     }
     bool found = false;
+    TNode undefined;
     std::vector<TNode> pending{value};
     std::unordered_set<const void*> visited;
     while (!pending.empty()) {
@@ -113,6 +114,10 @@ bool ResolveInvariantPhiNode(const IrResourcePlan& program, const TNode& value, 
             for (std::size_t index = 0; index < current.ArgumentCount(); ++index) pending.push_back(current.Argument(index));
             continue;
         }
+        if (!current.HasImmediate() && IsUndefinedOpcode(current.Opcode())) {
+            if (!undefined.Valid()) undefined = current;
+            continue;
+        }
         if (!found) {
             invariant = current;
             found = true;
@@ -120,7 +125,8 @@ bool ResolveInvariantPhiNode(const IrResourcePlan& program, const TNode& value, 
             return false;
         }
     }
-    return found;
+    if (!found) invariant = undefined;
+    return invariant.Valid();
 }
 
 template<typename TNode>

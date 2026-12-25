@@ -186,12 +186,14 @@ public:
 
 class ScriptedConfirmation final : public IUrlConfirmation {
 public:
-    bool Confirm(const std::string& url) override {
+    UrlConfirmationAnswer Confirm(const std::string& url) override {
         asked.push_back(url);
-        return answer;
+        if (!available) return UrlConfirmationAnswer::Unavailable;
+        return answer ? UrlConfirmationAnswer::Open : UrlConfirmationAnswer::Cancel;
     }
     std::vector<std::string> asked;
     bool answer = true;
+    bool available = true;
 };
 
 void CheckPolicy() {
@@ -210,15 +212,19 @@ void CheckPolicy() {
     Require(OpenUrlOnHost(OpenUrlMode::Ask, good, launcher, confirmation) == OpenUrlOutcome::Declined);
     Require(confirmation.asked.size() == 2 && launcher.launched.size() == 1);
     confirmation.answer = true;
+    confirmation.available = false;
+    Require(OpenUrlOnHost(OpenUrlMode::Ask, good, launcher, confirmation) == OpenUrlOutcome::Failed);
+    Require(confirmation.asked.size() == 3 && launcher.launched.size() == 1);
+    confirmation.available = true;
 
     launcher.result = false;
     Require(OpenUrlOnHost(OpenUrlMode::Ask, good, launcher, confirmation) == OpenUrlOutcome::Failed);
-    Require(confirmation.asked.size() == 3 && launcher.launched.size() == 2);
+    Require(confirmation.asked.size() == 4 && launcher.launched.size() == 2);
     launcher.result = true;
 
     confirmation.answer = false;
     Require(OpenUrlOnHost(OpenUrlMode::Always, good, launcher, confirmation) == OpenUrlOutcome::Launched);
-    Require(confirmation.asked.size() == 3 && launcher.launched.size() == 3);
+    Require(confirmation.asked.size() == 4 && launcher.launched.size() == 3);
     confirmation.answer = true;
 
     for (const std::string& bad : {std::string("psno://example.com"), std::string("https://u:p@example.com/"), std::string("https://example.com/\n"),
@@ -386,11 +392,11 @@ void CheckConfirmationWithoutDisplay() {
     SetEnvironment("SDL_VIDEODRIVER", nullptr);
     SetEnvironment("XDG_RUNTIME_DIR", nullptr);
     HostMessageBoxConfirmation confirmation;
-    Require(!confirmation.Confirm("https://example.com/"));
+    Require(confirmation.Confirm("https://example.com/") == UrlConfirmationAnswer::Unavailable);
     Require(!std::filesystem::exists(directory / "asked"));
     SetEnvironment("DISPLAY", "");
     SetEnvironment("WAYLAND_DISPLAY", "");
-    Require(!confirmation.Confirm("https://example.com/"));
+    Require(confirmation.Confirm("https://example.com/") == UrlConfirmationAnswer::Unavailable);
     Require(!std::filesystem::exists(directory / "asked"));
     SetEnvironment("DISPLAY", nullptr);
     SetEnvironment("WAYLAND_DISPLAY", nullptr);

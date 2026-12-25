@@ -46,10 +46,10 @@ std::string HostConfirmationText(const std::string& url) {
     return text;
 }
 
-bool HostMessageBoxConfirmation::Confirm(const std::string& url) {
-    if (ValidateHostUrl(url) != HostUrlVerdict::Ok) return false;
+UrlConfirmationAnswer HostMessageBoxConfirmation::Confirm(const std::string& url) {
+    if (ValidateHostUrl(url) != HostUrlVerdict::Ok) return UrlConfirmationAnswer::Unavailable;
 #ifdef __linux__
-    if (!IsSet("DISPLAY") && !IsSet("WAYLAND_DISPLAY")) return false;
+    if (!IsSet("DISPLAY") && !IsSet("WAYLAND_DISPLAY")) return UrlConfirmationAnswer::Unavailable;
 #endif
     const std::string text = HostConfirmationText(url);
     const SDL_MessageBoxButtonData buttons[] = {
@@ -63,6 +63,6 @@ bool HostMessageBoxConfirmation::Confirm(const std::string& url) {
     data.numbuttons = 2;
     data.buttons = buttons;
     int pressed = BUTTON_CANCEL;
-    if (SDL_ShowMessageBox(&data, &pressed) != 0) return false;
-    return pressed == BUTTON_OPEN;
+    if (SDL_ShowMessageBox(&data, &pressed) != 0) return UrlConfirmationAnswer::Unavailable;
+    return pressed == BUTTON_OPEN ? UrlConfirmationAnswer::Open : UrlConfirmationAnswer::Cancel;
 }
