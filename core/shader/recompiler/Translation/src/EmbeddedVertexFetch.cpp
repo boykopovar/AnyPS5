@@ -150,6 +150,49 @@ bool isAttributePropagationAlu(RdnaOpcode opcode) {
     }
 }
 
+bool overwritesScalarProvenance(const RdnaInstruction& inst) {
+    switch (inst.op) {
+    case RdnaOpcode::SMovB32:
+    case RdnaOpcode::SMovkI32:
+    case RdnaOpcode::SMovreldB32:
+    case RdnaOpcode::SMovreldB64:
+    case RdnaOpcode::SMovrelsd2B32:
+    case RdnaOpcode::SMovrelsB32:
+    case RdnaOpcode::SMovrelsB64:
+    case RdnaOpcode::SGetregB32:
+    case RdnaOpcode::SCmovkI32:
+    case RdnaOpcode::VReadlaneB32:
+    case RdnaOpcode::SBfeU32:
+    case RdnaOpcode::SAndB32:
+    case RdnaOpcode::SAddI32:
+    case RdnaOpcode::SAddU32:
+    case RdnaOpcode::SLshlB32:
+        return false;
+    default:
+        break;
+    }
+    switch (inst.family) {
+    case RdnaInstructionFamily::SOP1:
+    case RdnaInstructionFamily::SOP2:
+        return isScalarOperand(inst.destination);
+    case RdnaInstructionFamily::SOPK:
+        return isScalarOperand(inst.destination);
+    case RdnaInstructionFamily::SMEM:
+        if (inst.op >= RdnaOpcode::SAtomicAdd && inst.op <= RdnaOpcode::SStoreDwordx4) {
+            return inst.glc && isScalarOperand(inst.destination);
+        }
+        return isScalarOperand(inst.destination) && !isScalarLoad(inst.op);
+    case RdnaInstructionFamily::VOP1:
+    case RdnaInstructionFamily::VOP2:
+    case RdnaInstructionFamily::VOP3:
+    case RdnaInstructionFamily::VOP3P:
+    case RdnaInstructionFamily::VOPC:
+        return isScalarOperand(inst.destination) || isScalarOperand(inst.destination2);
+    default:
+        return false;
+    }
+}
+
 std::uint32_t scalarBfeU32(std::uint32_t source, std::uint32_t field) {
     const std::uint32_t count = std::min((field >> 16u) & 0x7fu, 32u);
     if (count == 0u) {
@@ -165,6 +208,17 @@ std::int32_t bufferAttributeFromOffset(std::uint32_t rawOffset, std::uint32_t dw
 
 std::uint32_t decodedDstSize(const RdnaInstruction& inst) {
     return std::max<std::uint32_t>(inst.dataDwordCount, 1u);
+}
+
+std::uint32_t overwrittenScalarDwords(const RdnaInstruction& inst, std::uint32_t waveSize) {
+    if (inst.op == RdnaOpcode::SMemtime || inst.op == RdnaOpcode::SMemrealtime) return 2u;
+    if (inst.op == RdnaOpcode::VReadfirstlaneB32 || inst.op == RdnaOpcode::VReadlaneB32) return 1u;
+    if (inst.family == RdnaInstructionFamily::VOP1 || inst.family == RdnaInstructionFamily::VOP2 ||
+        inst.family == RdnaInstructionFamily::VOP3 || inst.family == RdnaInstructionFamily::VOP3P ||
+        inst.family == RdnaInstructionFamily::VOPC) {
+        return waveSize == 64u ? 2u : 1u;
+    }
+    return decodedDstSize(inst);
 }
 
 std::uint32_t embeddedFetchDstSize(const RdnaInstruction& inst) {
@@ -667,6 +721,10 @@ EmbeddedFetchPlan EmbeddedVertexFetchAnalyzer::Analyze(const RdnaProgram& progra
                 }
             }
             break;
+        }
+        if (overwritesScalarProvenance(inst)) {
+            clearScalarRange(sgprs, inst.destination, overwrittenScalarDwords(inst, waveSize));
+            clearScalarRange(sgprs, inst.destination2, overwrittenScalarDwords(inst, waveSize));
         }
         if (inst.op == RdnaOpcode::VMovreldB32 || inst.op == RdnaOpcode::VMovrelsdB32 || inst.op == RdnaOpcode::VMovrelsd2B32 || inst.op == RdnaOpcode::VSwaprelB32) {
             vectorLanes.clear();
