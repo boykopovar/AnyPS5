@@ -148,6 +148,17 @@ UCalendar* Publish(void* calendar, std::int32_t* status, std::int32_t incoming, 
     return static_cast<UCalendar*>(calendar);
 }
 
+UEnumeration* PublishEnumeration(UEnumeration* enumeration, std::int32_t* status, std::int32_t incoming, std::int32_t outgoing,
+                                 const char* caller) {
+    try {
+        WriteStatus(status, incoming, outgoing, caller);
+    } catch (...) {
+        if (enumeration) uenum_close_nid_postfix(enumeration);
+        throw;
+    }
+    return enumeration;
+}
+
 template<class TAction>
 std::int32_t WriteText(char16_t* result, std::int32_t capacity, std::int32_t incoming, std::int32_t& outgoing,
                        const char* caller, TAction action) {
@@ -172,15 +183,18 @@ std::int32_t WriteText(char16_t* result, std::int32_t capacity, std::int32_t inc
 
 UEnumeration* OpenZoneEnumeration(std::int32_t zoneType, const char* region, const std::int32_t* rawOffset,
                                   std::int32_t* status, const char* caller) {
-    if (ReadStatus(status, caller) > 0) return nullptr;
+    const auto incoming = ReadStatus(status, caller);
+    if (incoming > 0) return nullptr;
     RequireResources({"zoneinfo64"}, caller);
     if (zoneType != AnyZoneType) RequireResources({"timezoneTypes"}, caller);
     std::string regionText;
     if (region) regionText = ReadText(region, -1, caller);
     std::int32_t offset = 0;
     if (rawOffset && !CopyIn(&offset, rawOffset, sizeof(offset))) GuestFault_nid_no_patch(caller);
-    return Backend::OpenTimeZoneIDEnumeration(zoneType, region ? regionText.c_str() : nullptr,
-                                              rawOffset ? &offset : nullptr, status, caller);
+    auto outgoing = incoming;
+    auto* enumeration = Backend::OpenTimeZoneIDEnumeration(zoneType, region ? regionText.c_str() : nullptr,
+                                                           rawOffset ? &offset : nullptr, &outgoing, caller);
+    return PublishEnumeration(enumeration, status, incoming, outgoing, caller);
 }
 
 }
@@ -273,10 +287,13 @@ std::int32_t APS5_VABI ucal_getDefaultTimeZone_nid_postfix(char16_t* result, std
 }
 
 UEnumeration* APS5_VABI ucal_getKeywordValuesForLocale_nid_postfix(const char*, const char* locale, std::int8_t commonlyUsed, std::int32_t* status) {
-    if (ReadStatus(status, __func__) > 0) return nullptr;
+    const auto incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return nullptr;
     RequireResources({"langInfo", "supplementalData"}, __func__);
     RequireLikelySubtags(__func__);
-    return Backend::GetKeywordValuesForLocale(ReadLocale(locale, __func__).c_str(), commonlyUsed, status, __func__);
+    auto outgoing = incoming;
+    auto* enumeration = Backend::GetKeywordValuesForLocale(ReadLocale(locale, __func__).c_str(), commonlyUsed, &outgoing, __func__);
+    return PublishEnumeration(enumeration, status, incoming, outgoing, __func__);
 }
 
 std::int32_t APS5_VABI ucal_getTimeZoneDisplayName_nid_postfix(const void* cal, std::int32_t type, const char* locale,

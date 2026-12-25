@@ -4,6 +4,7 @@
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/General.hpp"
 #include "ucmndata.h"
 #include "udataswp.h"
 #include "unicode/udata.h"
@@ -38,6 +39,7 @@ constexpr std::int32_t IllegalArgument = 1;
 constexpr std::int32_t BufferOverflow = 15;
 constexpr std::int32_t Unsupported = 16;
 constexpr std::int32_t FallbackWarning = -128;
+constexpr std::int32_t DefaultWarning = -127;
 constexpr std::int32_t NotTerminated = -124;
 constexpr std::int32_t DefaultType = 0;
 constexpr std::int32_t GregorianType = 1;
@@ -62,8 +64,10 @@ constexpr const char* CoreNames[] = {"en", "fr", "keyTypeData", "langInfo", "met
                                      "zone/pool", "zone/root", "zone/tzdbNames", "zoneinfo64"};
 
 std::ptrdiff_t liveAllocations = 0;
+bool failAllocations = false;
 
 void* APS5_VABI Allocate(std::size_t size) {
+    if (failAllocations) return nullptr;
     ++liveAllocations;
     return std::malloc(size);
 }
@@ -619,6 +623,59 @@ void InaccessibleMemoryThrows() {
     ucal_close_nid_postfix(calendar);
 }
 
+template<class TOpen>
+void RequireStatusFault(std::int32_t incoming, TOpen open) {
+    constexpr std::size_t PageBytes = 0x4000;
+#ifdef _WIN32
+    auto* status = static_cast<std::int32_t*>(VirtualAlloc(nullptr, PageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(status != nullptr);
+    *status = incoming;
+    DWORD previous = 0;
+    Require(VirtualProtect(status, PageBytes, PAGE_READONLY, &previous));
+#else
+    void* page = mmap(nullptr, PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(page != MAP_FAILED);
+    auto* status = static_cast<std::int32_t*>(page);
+    *status = incoming;
+    Require(mprotect(page, PageBytes, PROT_READ) == 0);
+#endif
+    const auto allocations = liveAllocations;
+    bool faulted = false;
+    try {
+        open(status);
+    } catch (const GuestFaultError&) {
+        faulted = true;
+    }
+    Require(faulted && *status == incoming && liveAllocations == allocations);
+#ifdef _WIN32
+    VirtualFree(status, 0, MEM_RELEASE);
+#else
+    munmap(page, PageBytes);
+#endif
+}
+
+void ReadOnlyEnumerationStatusFaults() {
+    std::int32_t status = DefaultWarning;
+    auto* enumeration = ucal_getKeywordValuesForLocale_nid_postfix("calendar", "en_GB", 1, &status);
+    Require(enumeration && status == 0);
+    uenum_close_nid_postfix(enumeration);
+    RequireStatusFault(DefaultWarning, [](std::int32_t* readOnly) {
+        ucal_getKeywordValuesForLocale_nid_postfix("calendar", "en_GB", 1, readOnly);
+    });
+    RequireStatusFault(0, [](std::int32_t* readOnly) {
+        ucal_openTimeZoneIDEnumeration_nid_postfix(99, nullptr, nullptr, readOnly);
+    });
+    failAllocations = true;
+    RequireStatusFault(0, [](std::int32_t* readOnly) { ucal_openTimeZones_nid_postfix(readOnly); });
+    RequireStatusFault(0, [](std::int32_t* readOnly) {
+        ucal_openTimeZoneIDEnumeration_nid_postfix(0, nullptr, nullptr, readOnly);
+    });
+    RequireStatusFault(0, [](std::int32_t* readOnly) {
+        ucal_getKeywordValuesForLocale_nid_postfix("calendar", "en_US", 1, readOnly);
+    });
+    failAllocations = false;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -659,6 +716,7 @@ int main(int argc, char** argv) {
         CalendarKeywords();
         PageBoundaries();
         InaccessibleMemoryThrows();
+        ReadOnlyEnumerationStatusFaults();
         Require(liveAllocations == 0);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "ICU calendar behavior check threw: %s\n", error.what());
