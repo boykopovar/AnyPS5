@@ -55,6 +55,11 @@ void testFingerprints() {
     RegisterStateKeyParts parts;
     const auto initialKey = RegisterStateKey(queue, false, true, nullptr, &parts);
     const auto initialParts = parts;
+    for (std::uint32_t offset = 0x84; offset <= 0x8b; ++offset) {
+        queue.context[offset] = 0x00040020;
+        check(RegisterStateKey(queue, false, true) != initialKey, "a clip rectangle change reused the previous draw key");
+        queue.context.erase(offset);
+    }
     queue.context[0x000] = 1;
     check(RegisterStateKey(queue, false, true, nullptr, &parts) != initialKey, "stable register mutation did not change the key");
     check(parts.userDataRegisters == initialParts.userDataRegisters && parts.auxiliaryRegisters == initialParts.auxiliaryRegisters, "stable register change altered a dynamic-register fingerprint");
