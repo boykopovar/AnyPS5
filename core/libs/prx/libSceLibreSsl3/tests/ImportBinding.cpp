@@ -11,6 +11,7 @@ struct SharedExport {
 
 static const SharedExport SharedExports[] = {
     {"RSA_new", "kADEz2eAE7c"},
+    {"RSA_generate_key_ex", "NOsUmPti3g4"},
     {"RSA_free", "5zpup0URQoc"},
     {"RSA_size", "UukOy6kz+VM"},
     {"RSA_flags", "7Qe-v+V94Ic"},

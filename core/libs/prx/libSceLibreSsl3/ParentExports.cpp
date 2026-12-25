@@ -318,9 +318,6 @@ APS5_EXPORT("MsfV1B5yOIQ", SSL_CTX_get_cert_store_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("BN_new_nid_no_patch") "jmp *__imp_BN_new_nid_postfix(%rip)\n");
 APS5_EXPORT("NDsTaWhoVQI", BN_new_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("RSA_generate_key_ex_nid_no_patch") "jmp *__imp_RSA_generate_key_ex_nid_postfix(%rip)\n");
-APS5_EXPORT("NOsUmPti3g4", RSA_generate_key_ex_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("SSL_peek_nid_no_patch") "jmp *__imp_SSL_peek_nid_postfix(%rip)\n");
 APS5_EXPORT("NUqcZ7pzVuI", SSL_peek_nid_no_patch);
 
