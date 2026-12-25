@@ -1065,19 +1065,13 @@ int APS5_VABI sceAcmBatchWait(AcmContextId context, AcmBatchId batch, uint32_t t
 }
 
 int APS5_VABI sceAcmContextCreate(AcmContextId* context) {
-    if (!context) return SCE_ACM_ERROR_BAD_POINTER;
+    if (!context || !GuestWritable_nid_no_patch(context, sizeof(*context))) return SCE_ACM_ERROR_BAD_POINTER;
     AcmContextId id = g_nextContext.fetch_add(1, std::memory_order_relaxed);
     while (id == 0) id = g_nextContext.fetch_add(1, std::memory_order_relaxed);
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        g_contexts.emplace(id, std::make_shared<AcmContext>());
-    }
-    const bool copied = GuestCopyOut_nid_no_patch(context, &id, sizeof(id));
-    if (!copied) {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        g_contexts.erase(id);
-        return SCE_ACM_ERROR_BAD_POINTER;
-    }
+    auto state = std::make_shared<AcmContext>();
+    if (!GuestCopyOut_nid_no_patch(context, &id, sizeof(id))) return SCE_ACM_ERROR_BAD_POINTER;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_contexts.emplace(id, std::move(state));
     return 0;
 }
 
