@@ -63,6 +63,41 @@ python3 tools/check_conventions.py
 
 To check the pull request title and description the same way before opening it, add `--title "<title>" --body <file>`, where the file holds the description written from the template. HTML comments in it, such as the hints of the template, are ignored.
 
+### Regression tests to run for a change
+
+A regression in these areas can give a title wrong data without a crash. When a change touches one, run its tests with the change applied and name the system and the result in `Tested`. A skipped or unregistered test is not a pass. This is not a separate merge requirement, and it does not replace the full suite.
+
+| Change | Tests | What they catch |
+|---|---|---|
+| Loose-file lookup under `/app0` and `/hostapp` | `guest_kernel_app_archive_plain` | a file found under the wrong root |
+| Save data mount, commit or unmount | `guest_savedata_backup_recovery_transactions` | an uncommitted save published, or a committed one lost |
+| FIOS overlay selection | `guest_fios2_overlay_reads` | bytes read from the wrong overlay |
+| Pad button state | `guest_pad`, `pad_press_expiry` | a short press lost or held too long |
+| AudioOut2 port buffers | `audio_out2_port_buffers` | queued samples lost or overwritten before they play |
+| libSceRtc | `guest_rtc`, `guest_rtc_bounds` | wrong dates or tick order |
+
+```
+ctest --test-dir build -R "^(guest_pad|pad_press_expiry)$" --no-tests=error --output-on-failure
+```
+
+A change to a library below also replays the results measured on a PS5 for it. [Reverse engineering](docs/dev/REVERSE_ENGINEERING.md) describes the setup and the compiler DLLs that Windows needs.
+
+| Library | Families |
+|---|---|
+| libc | `libc` |
+| libkernel | `kernel kernelx posix` |
+| libSceRtc | `rtc` |
+| libSceAgc packet builders | `agc agcbuild` |
+| libSceNet, libSceHttp, libSceSystemService | `nethttp` |
+| libSceUserService | `userservice` |
+
+```
+cmake --build build --target library_oracle_replay libs
+python3 tools/library-oracle/library_oracle.py kernel kernelx posix
+```
+
+It fails on a result that differs from the console and is not in [known.tsv](tools/library-oracle/known.tsv). Fix a new difference instead of listing it, unless the entry explains why it is intended or cannot be compared. A listed case also passes when its wrong result changes, so check those by hand if you touch their function. Only some functions are measured, so a pass says nothing about the others. The `library_oracle` test in CTest checks only the script and does not replace this.
+
 ## Branches and pull requests
 
 The [pull request template](.github/pull_request_template.md) is the checklist for these rules.
