@@ -2119,6 +2119,124 @@ static void TestArenaReuseKeepsOldVectorInvalid() {
     Require(handleB.object == nullptr && handleB.deleter == nullptr);
 }
 
+static void TestStaleVectorReleaseKeepsReusedBodyAlive() {
+    alignas(8) unsigned char params[0x28];
+    std::memset(params, 0, sizeof(params));
+    _ZN3sce2Np9CppWebApi6Common10InitParamsC1Ev(params);
+    std::size_t baseline = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&baseline) == 0);
+
+    VectorHandleStorage staleStorage;
+    IntrusivePtr& stale = *reinterpret_cast<IntrusivePtr*>(staleStorage.bytes);
+    void* bodyA = nullptr;
+    {
+        std::uint64_t contextA = 0;
+        _ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(&contextA);
+        Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &contextA) == 0);
+        _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(&stale, &contextA);
+        Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE7reserveEi(&stale, 4) == 0);
+        bodyA = stale.object;
+        Require(bodyA != nullptr);
+        Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&contextA) == 0);
+        std::size_t available = 0;
+        Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == baseline);
+    }
+
+    NpCppWebApiTest::LibContext contextB;
+    VectorHandleStorage transientStorage;
+    IntrusivePtr& transient = *reinterpret_cast<IntrusivePtr*>(transientStorage.bytes);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(&transient, contextB.value());
+    Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE7reserveEi(&transient, 4) == 0);
+    Require(transient.object == bodyA);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEED1Ev(&transient);
+    Require(transient.object == nullptr && transient.deleter == nullptr);
+
+    VectorHandleStorage liveStorage;
+    IntrusivePtr& live = *reinterpret_cast<IntrusivePtr*>(liveStorage.bytes);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(&live, contextB.value());
+    Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE7reserveEi(&live, 4) == 0);
+    Require(live.object == bodyA);
+    const auto populated = MspaceStats(contextB);
+
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEED1Ev(&stale);
+    Require(stale.object == nullptr && stale.deleter == nullptr);
+    Require(live.object == bodyA);
+    Require(ReadCount(static_cast<unsigned char*>(live.object), VectorReferenceCountOffset) == 1);
+    Require(MspaceStats(contextB).currentInuseSize == populated.currentInuseSize);
+
+    CommonString element {};
+    _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(&element, contextB.value());
+    Require(_ZN3sce2Np9CppWebApi6Common6String6appendEPKc(&element, "live") == 0);
+    Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE8pushBackERKS4_(&live, &element) == 0);
+    const CommonString pushed = FirstVectorString(live);
+    Require(pushed.buffer != nullptr && std::strcmp(pushed.buffer, "live") == 0);
+    _ZN3sce2Np9CppWebApi6Common6StringD1Ev(&element);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEED1Ev(&live);
+    Require(live.object == nullptr && live.deleter == nullptr);
+    std::size_t available = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == baseline - 0x80000);
+}
+
+static void TestNewVectorHandleAtRetiredBodyAddress() {
+    alignas(8) unsigned char params[0x28];
+    std::memset(params, 0, sizeof(params));
+    _ZN3sce2Np9CppWebApi6Common10InitParamsC1Ev(params);
+    std::size_t baseline = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&baseline) == 0);
+
+    VectorHandleStorage retiredStorage;
+    IntrusivePtr& retired = *reinterpret_cast<IntrusivePtr*>(retiredStorage.bytes);
+    void* bodyA = nullptr;
+    {
+        std::uint64_t contextA = 0;
+        _ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(&contextA);
+        Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &contextA) == 0);
+        _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(&retired, &contextA);
+        Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE7reserveEi(&retired, 4) == 0);
+        bodyA = retired.object;
+        Require(bodyA != nullptr);
+        Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&contextA) == 0);
+        std::size_t available = 0;
+        Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == baseline);
+    }
+
+    NpCppWebApiTest::LibContext contextB;
+    auto* handle = static_cast<IntrusivePtr*>(NpCppWebApiContextAllocate(contextB.value(), 0x50));
+    Require(handle != nullptr);
+    Require(static_cast<void*>(handle) == bodyA);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(handle, contextB.value());
+    bool reserveThrew = false;
+    try {
+        Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE7reserveEi(handle, 4) == 0);
+    } catch (...) {
+        reserveThrew = true;
+    }
+    Require(!reserveThrew);
+    Require(handle->object != nullptr);
+    CommonString element {};
+    _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(&element, contextB.value());
+    Require(_ZN3sce2Np9CppWebApi6Common6String6appendEPKc(&element, "fresh") == 0);
+    Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE8pushBackERKS4_(handle, &element) == 0);
+    const CommonString pushed = FirstVectorString(*handle);
+    Require(pushed.buffer != nullptr && std::strcmp(pushed.buffer, "fresh") == 0);
+
+    VectorHandleStorage copyStorage;
+    IntrusivePtr& copy = *reinterpret_cast<IntrusivePtr*>(copyStorage.bytes);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(&copy, contextB.value());
+    Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE8copyFromERKS5_(&copy, handle) == 0);
+    const CommonString copied = FirstVectorString(copy);
+    Require(copied.buffer != nullptr && std::strcmp(copied.buffer, "fresh") == 0);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEED1Ev(&copy);
+
+    _ZN3sce2Np9CppWebApi6Common6StringD1Ev(&element);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEED1Ev(handle);
+    Require(handle->object == nullptr && handle->deleter == nullptr);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEED1Ev(&retired);
+    Require(retired.object == nullptr && retired.deleter == nullptr);
+    std::size_t available = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == baseline - 0x80000);
+}
+
 static void TestFailedSourceHoldStopsCopy() {
     alignas(8) unsigned char params[0x28];
     std::memset(params, 0, sizeof(params));
@@ -2275,6 +2393,8 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "reused-mapping") == 0) { TestReusedGuestMappingReleasesAdoptedObject(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "host-body") == 0) { TestHostBackedBodySurvivesSourceTerminate(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "arena-reuse") == 0) { TestArenaReuseKeepsOldVectorInvalid(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "stale-release") == 0) { TestStaleVectorReleaseKeepsReusedBodyAlive(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "retired-record") == 0) { TestNewVectorHandleAtRetiredBodyAddress(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "failed-source") == 0) { TestFailedSourceHoldStopsCopy(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "reinit-drain") == 0) { TestReinitializationDrainKeepsLiveState(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "direct-terminated") == 0) { TestDirectBodyTerminatedRejectsAccess(); return 0; }
@@ -2442,6 +2562,8 @@ int main(int argc, char** argv) {
     TestReusedGuestMappingReleasesAdoptedObject();
     TestHostBackedBodySurvivesSourceTerminate();
     TestArenaReuseKeepsOldVectorInvalid();
+    TestStaleVectorReleaseKeepsReusedBodyAlive();
+    TestNewVectorHandleAtRetiredBodyAddress();
     TestFailedSourceHoldStopsCopy();
     TestDirectBodyTerminatedRejectsAccess();
     TestDirectBodyHoldsArenaAcrossTerminate();

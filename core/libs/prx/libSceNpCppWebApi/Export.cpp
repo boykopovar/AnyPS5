@@ -1278,6 +1278,13 @@ static bool ReleasedArenaDeadLocked(const void* object) {
     return sceKernelVirtualQuery(object, 0, &info, sizeof(info)) != 0;
 }
 
+static bool RetiredArenaBodyAddressReusedLocked(const void* object) {
+    if (object == nullptr) return false;
+    if (PendingArenaUnmapLocked(object)) return false;
+    VirtualQueryInfo info{};
+    return sceKernelVirtualQuery(object, 0, &info, sizeof(info)) == 0;
+}
+
 static LibContextState* ArenaOwnerLocked(const void* object) {
     if (object == nullptr) return nullptr;
     const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(object);
@@ -1457,6 +1464,10 @@ struct LibContextOperation {
         if (found == g_arenaVectorBodies.end()) return false;
         *elementKind = found->second.elementKind;
         LibContextState* held = found->second.state;
+        if (held == nullptr && RetiredArenaBodyAddressReusedLocked(body)) {
+            g_arenaVectorBodies.erase(found);
+            return false;
+        }
         if (held == nullptr || held->magic != LibContextMagic || held->terminated || held->destroyed)
             throw std::runtime_error(message);
         if (state == nullptr) {
@@ -1512,6 +1523,10 @@ struct LibContextArenaReferences {
         if (found == g_arenaVectorBodies.end()) return false;
         *elementKind = found->second.elementKind;
         LibContextState* held = found->second.state;
+        if (held == nullptr && RetiredArenaBodyAddressReusedLocked(body)) {
+            g_arenaVectorBodies.erase(found);
+            return false;
+        }
         if (held == nullptr || held->magic != LibContextMagic || held->destroyed) throw std::runtime_error(message);
         if (Contains(held)) return true;
         ++held->operations;
@@ -1950,12 +1965,20 @@ static void ForgetVectorHandle(const void* self) {
     ForgetVectorHandleLocked(self);
 }
 
-static void ForgetVectorObject(const void* object) {
+static void ForgetVectorObject(const void* object, const std::uint64_t generation) {
     std::lock_guard lock(VectorHandlesMutex);
     const auto owners = VectorHandleOwners.find(object);
     if (owners == VectorHandleOwners.end()) return;
-    for (const void* handle : owners->second) VectorHandles.erase(handle);
-    VectorHandleOwners.erase(owners);
+    for (auto handle = owners->second.begin(); handle != owners->second.end();) {
+        const auto found = VectorHandles.find(*handle);
+        if (found != VectorHandles.end() && found->second.generation != generation) {
+            ++handle;
+            continue;
+        }
+        if (found != VectorHandles.end()) VectorHandles.erase(found);
+        handle = owners->second.erase(handle);
+    }
+    if (owners->second.empty()) VectorHandleOwners.erase(owners);
 }
 
 static bool SameVectorHandle(const IntrusivePtr& left, const IntrusivePtr& right) {
@@ -2817,6 +2840,7 @@ static void ReleaseDeferredArena(LibContextState* state) {
 
 static void APS5_VABI DestroyVectorBody(void* object) {
     auto* body = static_cast<VectorBody*>(object);
+    const std::uint64_t generation = ResolveHandleGeneration(body, body->libContext);
     if (body->elementKind == 1) {
         auto* elements = static_cast<IntrusivePtr*>(body->elements);
         for (std::uint64_t index = 0; index < body->size; ++index) {
@@ -2830,7 +2854,7 @@ static void APS5_VABI DestroyVectorBody(void* object) {
     }
     ForgetArenaVectorBody(body);
     LibContextDeallocate(body->libContext, body->elements);
-    ForgetVectorObject(body);
+    ForgetVectorObject(body, generation);
     LibContextDeallocate(body->libContext, body);
 }
 
