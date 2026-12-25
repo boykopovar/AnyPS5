@@ -5694,6 +5694,7 @@ void StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
                 paged += end - begin;
                 continue;
             }
+            if (readTrapped.load(std::memory_order_acquire) && GuestMemory::UnchangedSinceLastCollect(begin, static_cast<std::size_t>(end - begin), span.since)) continue;
             now.resize(static_cast<std::size_t>(end - begin));
             GuestMemory::ReadCommittedUnsynced(begin, now);
             const auto* before = pendingSnapshot.data() + (begin - base);
