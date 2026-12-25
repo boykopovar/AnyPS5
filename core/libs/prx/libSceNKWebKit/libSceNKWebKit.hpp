@@ -54,6 +54,7 @@
 #include "prx/libSceNKWebKit/include/InspectorExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfPrintStreamExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfObjectDumpExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfSymbolExports.hpp"
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
 #include "prx/libSceNKWebKit/include/JscExports.hpp"
 #include "prx/libSceNKWebKit/include/NoOpExports.hpp"
