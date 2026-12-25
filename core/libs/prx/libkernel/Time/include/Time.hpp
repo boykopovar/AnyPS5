@@ -61,6 +61,12 @@ extern "C" {
 
 }
 
+constexpr std::uint64_t TicksFromNanos(std::uint64_t nanos, std::uint64_t frequency) {
+    constexpr std::uint64_t secondNanos = 1000000000ULL;
+    const std::uint64_t rest = nanos % secondNanos;
+    return nanos / secondNanos * frequency + rest * (frequency / secondNanos) + rest * (frequency % secondNanos) / secondNanos;
+}
+
 inline bool KernelTraceWaitEnabled() {
     static const bool enabled = std::getenv("APS5_TRACE_WAITS") != nullptr;
     return enabled;

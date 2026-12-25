@@ -68,7 +68,10 @@ bool LogicOpFormat(VkFormat format) {
         case VK_FORMAT_R16G16B16A16_UINT:
         case VK_FORMAT_R32_UINT:
         case VK_FORMAT_R32G32_UINT:
-        case VK_FORMAT_R32G32B32A32_UINT: return true;
+        case VK_FORMAT_R32G32B32A32_UINT:
+        case VK_FORMAT_R32_SINT:
+        case VK_FORMAT_R32G32_SINT:
+        case VK_FORMAT_R32G32B32A32_SINT: return true;
         default: return false;
     }
 }
@@ -322,6 +325,13 @@ bool LastVertexPatches(const State& state, std::span<const CompiledShader> shade
     return (state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && (!state.primitiveRestart || !primitiveListRestart)) || (state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && (!state.primitiveRestart || !indexed));
 }
 
+bool LastVertexPerVertexInputs(const State& state, std::span<const CompiledShader> shaders, bool provokingVertexLast) {
+    if (!provokingVertexLast || state.provokingVertexMode != VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT || state.rectList || state.stages.path != ShaderPath::Vertex) return false;
+    if (state.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && state.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && state.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) return false;
+    if (shaders.size() != 2u || shaders[1].stage != ShaderRecompiler::ShaderStage::Fragment || shaders[0].program == nullptr || shaders[1].program == nullptr) return false;
+    return std::ranges::any_of(shaders[1].program->fragmentParameters, [](const ShaderRecompiler::FragmentParameter& parameter) { return parameter.flat && parameter.custom; });
+}
+
 bool BarycentricGeometryRoute(const ShaderRecompiler::RecompileResult& vertex, bool lastVertexPatches, bool geometryShaders, bool tessellation) {
     if (lastVertexPatches || (!geometryShaders && tessellation)) return false;
     return !tessellation || !ShaderRecompiler::FindVertexLayerOutput(vertex.spirv.Words());
@@ -507,6 +517,10 @@ constexpr VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT PixelWave32Subg
 
 using ColorWriteMasks = std::array<VkColorComponentFlags, MaxColorWriteMasks>;
 
+bool blendsAlternateTarget(const State& state, std::size_t exportIndex) {
+    return state.blends[exportIndex].blendEnable && std::any_of(state.colors.begin(), state.colors.end(), [&](const ColorTarget& color) { return color.exportIndex == exportIndex && color.componentMapping == 0xecu; });
+}
+
 ColorWriteMasks channelWriteMasks(const State& state, std::span<const VkPipelineColorBlendAttachmentState> blends, bool secondChannel) {
     Require(blends.size() == state.blends.size() && blends.size() <= MaxColorWriteMasks, "color write masks disagree with the color attachments");
     ColorWriteMasks masks{};
@@ -514,7 +528,7 @@ ColorWriteMasks channelWriteMasks(const State& state, std::span<const VkPipeline
     for (std::size_t index = 0; index < blends.size(); ++index) {
         auto mask = blends[index].colorWriteMask;
         if (alternateAlpha) {
-            const bool split = index < state.colors.size() && state.colors[index].componentMapping == 0xecu && state.blends[index].blendEnable;
+            const bool split = blendsAlternateTarget(state, index);
             const VkColorComponentFlags green = VK_COLOR_COMPONENT_G_BIT;
             if (!split) mask = secondChannel ? 0u : mask;
             else mask &= secondChannel ? green : ~green;
@@ -1296,8 +1310,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             Require(!(state.depth && (state.depthWrite || (state.stencilTest && (!keepsStencil(state.stencilFront) || !keepsStencil(state.stencilBack))))) && !state.depthBiasPerFace, "blending into a two-channel color target with the alternate component order and a separate alpha blend from a draw that writes depth or stencil is not implemented");
             Require(!ShadersWriteMemory(shaders), "blending into a two-channel color target with the alternate component order and a separate alpha blend from a draw whose shaders write memory is not implemented");
             for (std::size_t index = 0; index < secondChannels.size(); ++index) {
-                const bool split = index < state.colors.size() && state.colors[index].componentMapping == 0xecu && state.blends[index].blendEnable;
-                if (!split) continue;
+                if (!blendsAlternateTarget(state, index)) continue;
                 secondChannels[index].srcColorBlendFactor = state.blends[index].srcAlphaBlendFactor;
                 secondChannels[index].dstColorBlendFactor = state.blends[index].dstAlphaBlendFactor;
                 secondChannels[index].colorBlendOp = state.blends[index].alphaBlendOp;

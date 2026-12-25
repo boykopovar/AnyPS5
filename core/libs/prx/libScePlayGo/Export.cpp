@@ -226,6 +226,10 @@ static bool IsKnownChunk(uint16_t id) {
     return false;
 }
 
+static bool IsValidLocus(int8_t locus) {
+    return locus == PLAYGO_LOCUS_NOT_DOWNLOADED || locus == PLAYGO_LOCUS_LOCAL_SLOW || locus == PLAYGO_LOCUS_LOCAL_FAST;
+}
+
 static int ValidateChunks(const uint16_t* chunk_ids, uint32_t number_of_entries) {
     if (!chunk_ids) return SCE_PLAYGO_ERROR_BAD_POINTER;
     if (number_of_entries == 0) return SCE_PLAYGO_ERROR_BAD_SIZE;
@@ -379,8 +383,8 @@ int APS5_VABI scePlayGoOpen(int* out_handle, const void* param) {
 
 int APS5_VABI scePlayGoPrefetch(int handle, const uint16_t* chunk_ids, uint32_t number_of_entries, int8_t minimum_locus) {
     if (handle != PLAYGO_HANDLE) return SCE_PLAYGO_ERROR_BAD_HANDLE;
-    (void)minimum_locus;
-    return ValidateChunks(chunk_ids, number_of_entries);
+    if (const int error = ValidateChunks(chunk_ids, number_of_entries)) return error;
+    return IsValidLocus(minimum_locus) ? 0 : SCE_PLAYGO_ERROR_BAD_LOCUS;
 }
 
 int APS5_VABI scePlayGoPrefetchOptionalChunk(int handle, int32_t type, const PlayGoOptionalChunk* option) {
@@ -390,6 +394,7 @@ int APS5_VABI scePlayGoPrefetchOptionalChunk(int handle, int32_t type, const Pla
 
 int APS5_VABI scePlayGoSetInstallSpeed(int handle, int32_t speed) {
     if (handle != PLAYGO_HANDLE) return SCE_PLAYGO_ERROR_BAD_HANDLE;
+    if (speed < PLAYGO_INSTALL_SPEED_SUSPENDED || speed > PLAYGO_INSTALL_SPEED_FULL) return SCE_PLAYGO_ERROR_BAD_SPEED;
     std::lock_guard lock(g_settingsMutex);
     g_installSpeed = speed;
     return 0;
@@ -413,8 +418,7 @@ int APS5_VABI scePlayGoSetToDoList(int handle, const PlayGoToDo* todo_list, uint
         PlayGoToDo entry{};
         if (!GuestCopyIn_nid_no_patch(&entry, &todo_list[index], sizeof(entry))) return SCE_PLAYGO_ERROR_BAD_POINTER;
         if (!IsKnownChunk(entry.chunk_id)) return SCE_PLAYGO_ERROR_BAD_CHUNK_ID;
-        const int8_t locus = entry.locus;
-        if (locus != PLAYGO_LOCUS_NOT_DOWNLOADED && locus != PLAYGO_LOCUS_LOCAL_SLOW && locus != PLAYGO_LOCUS_LOCAL_FAST) return SCE_PLAYGO_ERROR_BAD_LOCUS;
+        if (!IsValidLocus(entry.locus)) return SCE_PLAYGO_ERROR_BAD_LOCUS;
     }
     return 0;
 }
