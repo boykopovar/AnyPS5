@@ -74,6 +74,14 @@ inline constexpr std::uint32_t GatherImageShapeBase = 58432u;
 inline constexpr std::uint32_t StorageReadBase = 58560u;
 inline constexpr std::uint32_t HalfBorderUnnormalizedBase = 59968u;
 inline constexpr std::uint32_t UnnormalizedScaledBase = 60096u;
+inline constexpr std::uint32_t PointRoundCoordBase = 58752u;
+inline constexpr std::uint32_t PointRoundCoordSnap = 1u;
+inline constexpr std::uint32_t PointRoundCoordUnnormalized = 2u;
+inline constexpr std::uint32_t PointRoundCoordMinLodShift = 3u;
+inline constexpr std::uint32_t PointRoundCoordMaxLodShift = 15u;
+inline constexpr std::uint32_t PointRoundCoordLodMask = 0xfffu;
+inline constexpr std::uint32_t PointRoundCoordFixedLevel = 1u << 27u;
+inline constexpr std::uint32_t PointRoundCoordGuestBiasBeyond = 1u << 28u;
 inline constexpr std::uint32_t GatherBorderBase = 59328u;
 
 inline constexpr std::uint32_t DescriptorIndex(std::uint32_t binding, std::uint32_t element) {
