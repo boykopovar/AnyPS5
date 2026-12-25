@@ -939,7 +939,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     const bool pixelScratch = request.context.pixel.has_value() && request.context.pixel->scratchOffsetSgpr != 0u;
     const bool heapOptions = request.target.bindlessImages || !request.target.bindlessFragmentSubgroups;
     const bool gcnOption = request.gcnGuestShaders.has_value();
-    writer.WriteU32(pixelScratch ? 70u : request.target.sharedInt64Atomics ? SharedInt64AtomicsRequestVersion : descriptorLimits ? DescriptorLimitsRequestVersion : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
+    writer.WriteU32(pixelScratch ? PixelScratchRequestVersion : request.target.sharedInt64Atomics ? SharedInt64AtomicsRequestVersion : descriptorLimits ? DescriptorLimitsRequestVersion : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -1041,7 +1041,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || (version > 70u && version != 74u && version != 82u && version != DescriptorLimitsRequestVersion && version != SharedInt64AtomicsRequestVersion) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || (version > 69u && version != 74u && version != 82u && version != DescriptorLimitsRequestVersion && version != SharedInt64AtomicsRequestVersion && version != PixelScratchRequestVersion) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);
@@ -1136,23 +1136,23 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.target.meshInlineFunctions = reader.ReadBool();
     }
     if (version >= 68u) result.request.target.splitWaveGroups = reader.ReadBool();
-    if (version == 69u || version == 70u || version == 82u || version == DescriptorLimitsRequestVersion || version == SharedInt64AtomicsRequestVersion) {
+    if (version == 69u || version == 82u || version == DescriptorLimitsRequestVersion || version == SharedInt64AtomicsRequestVersion || version == PixelScratchRequestVersion) {
         const auto gcnGuestShaders = reader.ReadU8();
         if (gcnGuestShaders > 2u) throw std::runtime_error("RequestSerializer: invalid gcnGuestShaders value");
         if (gcnGuestShaders != 0u) result.request.gcnGuestShaders = gcnGuestShaders == 2u;
     }
-    if (version == 70u || version == 74u || version == 82u || version == DescriptorLimitsRequestVersion || version == SharedInt64AtomicsRequestVersion) {
+    if (version == 74u || version == 82u || version == DescriptorLimitsRequestVersion || version == SharedInt64AtomicsRequestVersion || version == PixelScratchRequestVersion) {
         result.request.target.bindlessImages = reader.ReadBool();
         result.request.target.bindlessFragmentSubgroups = reader.ReadBool();
     }
-    if (version == DescriptorLimitsRequestVersion || ((version == 70u || version == SharedInt64AtomicsRequestVersion) && reader.ReadBool())) {
+    if (version == DescriptorLimitsRequestVersion || ((version == SharedInt64AtomicsRequestVersion || version == PixelScratchRequestVersion) && reader.ReadBool())) {
         DescriptorTargetLimits limits;
         for (auto* field : descriptorLimitFields(limits)) *field = reader.ReadU32();
         limits.missingPlaceholderHeaps = reader.ReadU64();
         result.request.target.descriptorLimits = limits;
     }
-    if (version == 70u || version == SharedInt64AtomicsRequestVersion) result.request.target.sharedInt64Atomics = reader.ReadBool();
-    if (version == 70u) {
+    if (version == SharedInt64AtomicsRequestVersion || version == PixelScratchRequestVersion) result.request.target.sharedInt64Atomics = reader.ReadBool();
+    if (version == PixelScratchRequestVersion) {
         if (!result.request.context.pixel.has_value()) throw std::runtime_error("RequestSerializer: pixel scratch without a pixel stage");
         result.request.context.pixel->scratchOffsetSgpr = reader.ReadU32();
         result.request.context.pixel->scratchLaneDwords = reader.ReadU32();
