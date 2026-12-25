@@ -2636,7 +2636,7 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
     endif()
     add_test_executable(guest_poll_tests ${LIBS_INCLUDE_DIR}/tests/GuestPoll.cpp)
     target_include_directories(guest_poll_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_poll_tests PRIVATE libkernel libc ${CMAKE_DL_LIBS})
+    target_link_libraries(guest_poll_tests PRIVATE libkernel_sys libkernel libc ${CMAKE_DL_LIBS})
     configure_windows_unwind(guest_poll_tests)
     add_test(NAME guest_poll COMMAND guest_poll_tests)
     set_tests_properties(guest_poll PROPERTIES TIMEOUT 20)
@@ -3005,7 +3005,9 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
         set_tests_properties(guest_mmap_executable PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77)
     endif()
     if(WIN32)
-        set_tests_properties(guest_memory guest_mmap_fixed_anonymous guest_memory_fixed_reservation guest_mmap_executable PROPERTIES ENVIRONMENT_MODIFICATION
+        add_test(NAME guest_memory_armed COMMAND guest_memory_tests)
+        set_tests_properties(guest_memory_armed PROPERTIES ENVIRONMENT "APS5_ARM_RESIDENT=1;APS5_ARM_COMPARED=1")
+        set_tests_properties(guest_memory guest_memory_armed guest_mmap_fixed_anonymous guest_memory_fixed_reservation guest_mmap_executable PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
     if(NOT ANYPS5_ENABLE_ASAN AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
