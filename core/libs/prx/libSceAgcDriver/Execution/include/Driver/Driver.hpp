@@ -492,6 +492,7 @@ private:
     static bool labelTryEachPacket();
     static std::chrono::microseconds labelFlushDeadline();
     static std::chrono::microseconds labelIdleDeadline();
+    static std::chrono::microseconds labelIdleFallbackDeadline();
     static std::chrono::microseconds labelFlushBusyDeadline();
     static bool labelFlushDue();
     static bool completionsPending();

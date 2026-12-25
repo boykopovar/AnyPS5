@@ -1,0 +1,13 @@
+if(BUILD_TESTING AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "WaitLabelPoll" IN_LIST ANYPS5_AGC_EXECUTION_TESTS))
+    set_tests_properties(agc_driver_wait_label_poll PROPERTIES
+        ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_LABEL_IDLE_FLUSH_US=900000;APS5_NO_LABEL_SHORTCUT=1" TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    set_property(TEST agc_driver_wait_label_poll APPEND PROPERTY ENVIRONMENT_MODIFICATION
+        "APS5_LABEL_FLUSH_US=unset:"
+        "APS5_LABEL_FLUSH_BUSY_US=unset:"
+        "APS5_NO_LABEL_BATCHING=unset:"
+        "APS5_NO_LABEL_BATCH_SUBMIT=unset:"
+        "APS5_NO_LABEL_PACKET_FLUSH=unset:")
+    if(WIN32)
+        set_property(TEST agc_driver_wait_label_poll APPEND PROPERTY ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
