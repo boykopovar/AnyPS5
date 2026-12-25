@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +19,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -56,12 +58,35 @@ std::atomic<std::uint64_t> outerBase{0};
 std::atomic<std::uint64_t> innerBase{0};
 std::atomic<std::uint64_t> outerStores{0};
 std::atomic<std::uint64_t> innerStores{0};
+std::atomic<bool> lateReadBlocked{false};
+std::atomic<bool> lateReadDone{false};
+thread_local bool lateReader = false;
+std::uint64_t lateReadAddress = 0;
+std::vector<std::byte> lateRead;
+std::thread lateReadThread;
 
 void GuestWritesDuringRoundTrip(std::uint64_t, std::size_t) {
     hookCalls.fetch_add(1, std::memory_order_relaxed);
     const auto begin = hookBegin.load(std::memory_order_relaxed);
     const auto end = hookEnd.load(std::memory_order_relaxed);
     if (begin < end) std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(begin)), GuestPattern, static_cast<std::size_t>(end - begin));
+}
+
+void NoteLateReadBlocked() {
+    if (lateReader) lateReadBlocked.store(true, std::memory_order_release);
+}
+
+void GuestWritesBehindALateRead(std::uint64_t address, std::size_t bytes) {
+    if (!lateReadThread.joinable()) {
+        lateReadThread = std::thread([] {
+            lateReader = true;
+            AgcDriver::GuestMemory::Read(lateReadAddress, lateRead);
+            lateReadDone.store(true, std::memory_order_release);
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!lateReadBlocked.load(std::memory_order_acquire) && !lateReadDone.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    }
+    GuestWritesDuringRoundTrip(address, bytes);
 }
 
 void GuestWritesDuringStore(std::uint64_t address, std::size_t bytes, bool stored) {
@@ -416,6 +441,32 @@ int main(int argc, char** argv) {
         Require(CountNot(settled, GuestPattern) == 0, "idle store guest writes: a guest write after the store did not survive it");
         RequireRefreshUploads(surface, "between the store and its settle step", "idle store guest writes: the image counted a guest write made after the store as already in it");
 
+        const auto keptUnit = static_cast<std::size_t>(unitBegin - surface.Address());
+        const auto storedUnit = keptUnit == 0 ? UnitBytes : std::size_t{0};
+        const auto producedUnit = std::span<const std::byte>(produced).subspan(storedUnit, UnitBytes);
+        Require(CountNot(producedUnit, 0) != 0, "idle store guest writes: the image has no results outside the unit the guest writes");
+        Produce(surface);
+        hookCalls.store(0, std::memory_order_relaxed);
+        hookBegin.store(unitBegin, std::memory_order_relaxed);
+        hookEnd.store(unitBegin + 0x1000, std::memory_order_relaxed);
+        lateReadAddress = surface.Address();
+        lateRead.assign(SurfaceBytes, std::byte{});
+        AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(&NoteLateReadBlocked);
+        StorageTexture::SetStoreRoundTripHookForTest(&GuestWritesBehindALateRead);
+        IdleStore();
+        if (lateReadThread.joinable()) lateReadThread.join();
+        StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(nullptr);
+        Require(lateReadDone.load(std::memory_order_acquire), "idle store guest writes: the idle store with a read behind it did not take the CPU write-back path");
+        const auto lateKept = CountNot(std::span<const std::byte>(lateRead).subspan(keptUnit, 0x1000), GuestPattern);
+        const bool lateStored = std::ranges::equal(std::span<const std::byte>(lateRead).subspan(storedUnit, UnitBytes), producedUnit);
+        std::printf("idle store guest writes: a read behind the store waited for it: %s, missed %zu bytes the guest wrote and %s the image's results, %llu GPU round trips\n", lateReadBlocked.load(std::memory_order_acquire) ? "yes" : "no", lateKept, lateStored ? "saw" : "missed", static_cast<unsigned long long>(hookCalls.load(std::memory_order_relaxed)));
+        Require(lateReadBlocked.load(std::memory_order_acquire) && lateStored, "idle store guest writes: a read during the idle store did not wait for the image's results");
+        Require(lateKept == 0, "idle store guest writes: a read behind the idle store did not see the bytes the guest wrote during it");
+        Require(hookCalls.load(std::memory_order_relaxed) == 1, "idle store guest writes: the read behind the idle store stored the image again");
+        Require(StorageTexture::FindPending(surface.Address(), 1) == nullptr, "idle store guest writes: the image stayed pending after the idle store and the read behind it");
+        RequireRefreshUploads(surface, "during a store with a read behind it", "idle store guest writes: the image counted a guest write made during a store with a read behind it as already in it");
+
         Produce(surface, Linear);
         const auto linearBytes = PendingBytes(surface);
         IdleStore();
@@ -448,6 +499,8 @@ int main(int argc, char** argv) {
         std::puts("idle store guest write tests passed");
         return 0;
     } catch (const std::exception& error) {
+        if (lateReadThread.joinable()) lateReadThread.join();
+        AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(nullptr);
         StorageTexture::SetStoreSnapshotHookForTest(nullptr);
         StorageTexture::SetStorePreparedHookForTest(nullptr);
         StorageTexture::SetStoreRoundTripHookForTest(nullptr);
