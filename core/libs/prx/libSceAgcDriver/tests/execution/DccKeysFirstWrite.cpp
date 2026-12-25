@@ -834,6 +834,56 @@ int RunKeyWriteAfterMemo(AgcDriver::VulkanDevice& device, std::uint8_t* block, K
     return 0;
 }
 
+constexpr std::size_t LateWriteOffset = 0x8000;
+constexpr std::size_t LateWriteBytes = 4096;
+constexpr std::uint8_t LateWriteValue = 0x5a;
+std::uint32_t lateWrites = 0;
+
+void WriteDuringStore(std::uint64_t address, std::size_t) {
+    ++lateWrites;
+    std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(address + LateWriteOffset)), LateWriteValue, LateWriteBytes);
+}
+
+int RunGuestWriteDuringStore(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
+    constexpr std::uint8_t OldValue = 0x55;
+    auto* texels = block;
+    auto* keys = block + KeysOffset;
+    const auto surface = AddressOf(texels);
+    std::memset(texels, OldValue, SurfaceBytes);
+    std::memset(keys, 0x00, KeyBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto texture = TextureDescriptor(texels, keys);
+    std::vector<std::uint32_t> writeData(16, 0u);
+    std::copy(texture.begin(), texture.end(), writeData.begin() + 4);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Dispatch(device, WriteCode, writeData);
+    Require(StorageTexture::FindPending(surface, SurfaceBytes) != nullptr, "guest write during the store of a cleared surface: the kernel's write left no pending storage image");
+    Require(Count(texels, SurfaceBytes, OldValue) == SurfaceBytes, "guest write during the store of a cleared surface: the texels were stored before the flush");
+    lateWrites = 0;
+    StorageTexture::SetStoreRoundTripHookForTest(&WriteDuringStore);
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test guest write during the store of a cleared surface");
+    StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+    device.WaitIdle();
+    Require(lateWrites == 1, "guest write during the store of a cleared surface: the store made no GPU round trip of its own");
+    RequireKeys(keys, 0xff, "guest write during the store of a cleared surface: the keys after the store");
+    const AgcDriver::Graphics::ColorTargetLayout layout(Side, Side, AgcDriver::Graphics::ColorTileMode::RenderTarget, 4);
+    std::size_t wrong = 0;
+    for (std::uint32_t y = 0; y < Side; ++y) {
+        for (std::uint32_t x = 0; x < Side; ++x) {
+            const auto offset = layout.Offset(x, y);
+            if (offset >= LateWriteOffset && offset < LateWriteOffset + LateWriteBytes) continue;
+            std::uint32_t texel = 0;
+            std::memcpy(&texel, texels + offset, 4);
+            if (texel != (y == 0 && x < Threads ? 0xffffffffu : 0u)) ++wrong;
+        }
+    }
+    const auto kept = Count(texels + LateWriteOffset, LateWriteBytes, LateWriteValue);
+    std::printf("guest write during the store of a cleared surface: %zu texels beside it do not hold the image, %zu of %zu written bytes are kept\n", wrong, kept, LateWriteBytes);
+    Require(wrong == 0, "guest write during the store of a cleared surface: texels that memory never held were left out of the store under uncompressed keys");
+    Require(kept == LateWriteBytes, "guest write during the store of a cleared surface: the store overwrote the guest's bytes");
+    return 0;
+}
+
 void RunSingleKeys(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
     auto* texels = block;
     auto* keys = block + KeysOffset;
@@ -1726,6 +1776,14 @@ int main(int argc, char** argv) {
             block.emplace(false, false, std::size(storageClearCases) * BlockBytes);
             RunStorageClear(*device, block->Data());
             return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--guest-write-during-store") {
+            if (!AgcDriver::GuestMemory::WriteWatched()) {
+                std::puts("guest write during the store of a cleared surface: no write watching: skipped");
+                return VulkanTestSkipped;
+            }
+            watched.emplace(true);
+            return RunGuestWriteDuringStore(*device, watched->Data());
         }
         if (argc == 2) {
             const auto mode = std::find_if(KeyWriteModes.begin(), KeyWriteModes.end(), [&](const KeyWriteMode& entry) { return entry.name == argv[1]; });
