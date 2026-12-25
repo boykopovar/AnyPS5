@@ -57,6 +57,7 @@ void CheckPortableCompute(const std::filesystem::path& path) {
     destination.maxImageArrayLayers = 256;
     destination.subgroupSize = 32;
     destination.shaderImageMinLod = true;
+    destination.sharedInt64Atomics = true;
     const auto rebased = DecodePipelineInputForTarget(exact, destination);
     Require(rebased.request.target.maxImageArrayLayers == 256 && rebased.request.target.subgroupSize == 32 &&
             rebased.request.target.shaderImageMinLod && rebased.request.target.supportedCapabilities.data() == capabilities.data() &&
@@ -91,7 +92,8 @@ void CheckPortableCompute(const std::filesystem::path& path) {
             resolved.request->request.shader.headerAddress == relocated.headerAddress &&
             resolved.request->request.shader.code.data() == code.data() &&
             resolved.request->request.shader.header.data() == headerBytes.data() &&
-            resolved.request->request.target.maxImageArrayLayers == destination.maxImageArrayLayers,
+            resolved.request->request.target.maxImageArrayLayers == destination.maxImageArrayLayers &&
+            !stripped.request.target.sharedInt64Atomics && resolved.request->request.target.sharedInt64Atomics,
         "resolved compute shader did not relocate or inject local target");
 
     Require(ResolvePortableComputeInput(portable, nullptr, destination, false).status == PortableResolveStatus::MissingShader,
@@ -952,6 +954,50 @@ void RehashRecordHeader(std::vector<std::byte>& record) {
     std::memcpy(record.data() + hashedBytes, &hash, sizeof(hash));
 }
 
+
+void CheckSharedInt64Inputs(const std::filesystem::path& path) {
+    using namespace ShaderRecompiler;
+    std::vector<PipelineInputRequest> inputs;
+    std::vector<std::vector<std::byte>> records;
+    for (const auto stage : {ShaderStage::Compute, ShaderStage::Fragment}) {
+        for (const bool shared : {false, true}) {
+            RecompileRequest request{};
+            request.shader.stage = stage;
+            request.context.waveSize = 64;
+            if (stage == ShaderStage::Compute) {
+                request.context.compute.emplace();
+            } else {
+                request.context.pixel.emplace();
+                request.graphics.emplace();
+                request.graphics->specializedImageSelectors = true;
+            }
+            request.target.sharedInt64Atomics = shared;
+            PipelineInputRequest input{};
+            input.stage = stage;
+            input.request = RequestSerializer{}.Serialize(request);
+            input.id = PipelineRequestInputId(input);
+            Require(RequestSerializer::Version(input.request) == GraphicsFieldsRequestVersion || (stage == ShaderStage::Compute && !PipelineSpecialization::RuntimeGraphicsFields(false)),
+                "a rebuilt graphics stage was not recorded in the graphics fields request version");
+            records.push_back(EncodePipelineInputRequest(input));
+            inputs.push_back(std::move(input));
+        }
+    }
+    Require(inputs[0].id != inputs[1].id && inputs[2].id != inputs[3].id, "shared 64-bit atomics did not change the ID of a recorded input");
+    WriteRecords(path, records);
+    const auto contents = ReadPipelineInputs(path);
+    Require(contents.headerValid && contents.recordErrors == 0 && contents.requests.size() == inputs.size(), "the recorded inputs with shared 64-bit atomics were not read");
+    for (const auto& stored : contents.requests) {
+        const auto input = std::ranges::find(inputs, stored.id, &PipelineInputRequest::id);
+        Require(input != inputs.end() && stored.request == input->request, "a recorded input with shared 64-bit atomics changed");
+        const bool shared = ((input - inputs.begin()) & 1) != 0;
+        const auto decoded = RequestSerializer{}.Deserialize(stored.request);
+        Require(decoded.request.target.sharedInt64Atomics == shared, "a recorded input lost the shared 64-bit atomics of its target");
+        Require(stored.stage == ShaderStage::Compute || decoded.request.graphics->specializedImageSelectors, "a rebuilt graphics stage lost its specialized selectors");
+        SpirvTarget local{};
+        local.sharedInt64Atomics = !shared;
+        Require(DecodePipelineInputForTarget(stored, local).request.target.sharedInt64Atomics == !shared, "a retargeted input kept the shared 64-bit atomics of its origin");
+    }
+}
 }
 
 int main() try {
@@ -964,6 +1010,7 @@ int main() try {
             std::filesystem::remove_all(root, error);
         }
     } cleanup{root};
+    CheckSharedInt64Inputs(root / "shared-int64-inputs");
     const auto file = root / "pipeline-inputs";
     PipelineInputRequest request{};
     request.request = "translation request fixture";
