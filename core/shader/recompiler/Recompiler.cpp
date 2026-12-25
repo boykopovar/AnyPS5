@@ -62,6 +62,7 @@
 #include "Optimization/include/Optimization/SsaBuilder.hpp"
 #include "Optimization/include/Optimization/TessellationLowering.hpp"
 #include "SpirvBackend/include/SpirvBackend/SpirvEmitter.hpp"
+#include "SpirvBackend/include/SpirvBackend/SpirvAnalysis.hpp"
 #include "SpirvBackend/include/SpirvBackend/SpirvEmitterHelpers.hpp"
 #if ANYPS5_ENABLE_SPIRV_TOOLS
 #include "SpirvBackend/SpirvOptimizer.hpp"
@@ -187,7 +188,9 @@ void ValidateRequestInputs(const RecompileRequest& request) {
 std::uint32_t DeviceMemoryLdsBytes(const RecompileRequest& request, std::uint32_t reservedWorkgroupBytes = 0u) {
     if (!request.context.compute.has_value()) return 0u;
     const auto bytes = static_cast<std::uint64_t>(request.context.compute->ldsSizeDwords) * 4u;
-    return bytes + 4u + reservedWorkgroupBytes > request.target.maxWorkgroupSharedMemoryBytes ? static_cast<std::uint32_t>(bytes) : 0u;
+    const auto lockBytes = request.target.sharedInt64Atomics && request.target.spirvVersion >= 0x00010400u && request.context.compute->ldsSizeDwords >= 2u ? 0u : 4u;
+    const auto scratchBytes = request.context.compute->scratchDwords != 0u ? 4u : 0u;
+    return bytes + lockBytes + scratchBytes + reservedWorkgroupBytes > request.target.maxWorkgroupSharedMemoryBytes ? static_cast<std::uint32_t>(bytes) : 0u;
 }
 
 std::uint64_t WorkgroupInvocations(const IrProgram& program, const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives) {
@@ -216,6 +219,16 @@ std::uint32_t OrderedLdsScratchBytes(const RecompileRequest& request, const Shad
     const std::uint32_t hostSubgroup = workgroup.hostSubgroupSize;
     const std::uint32_t laneCount = waveSize == 64u && hostSubgroup == 32u ? 2u : 1u;
     return OrderedLdsScratchDwords(workgroup, waveSize, hostSubgroup, laneCount, computeDerivatives, false, true, IrShaderStage::Compute) * 4u;
+}
+
+std::uint32_t SpannedWaveWorkgroupBytes(const RecompileRequest& request, const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives, bool liveSpannedBallot, bool liveSpannedShuffle, bool splitAllowed) {
+    if (request.shader.stage != ShaderStage::Compute || request.context.waveSize != 64u || HostSubgroupSize(request) != 32u || !request.target.spannedWaves || computeDerivatives) return 0u;
+    const auto threads = static_cast<std::uint64_t>(std::max(workgroup.threadsNum[0], 1u)) * std::max(workgroup.threadsNum[1], 1u) * std::max(workgroup.threadsNum[2], 1u);
+    if (threads != 64u && !(splitAllowed && request.target.splitWaveGroups && request.context.splitState.empty() && request.context.compute.has_value() && !request.context.compute->PartialGroups() && request.context.compute->scratchDwords == 0u && threads > 64u && threads % 64u == 0u)) return 0u;
+    std::uint32_t bytes = 0u;
+    if (liveSpannedBallot && !request.target.spannedAnySubgroup) bytes += 16u;
+    if ((liveSpannedBallot && request.target.spannedAnySubgroup) || liveSpannedShuffle) bytes += 256u;
+    return bytes;
 }
 
 bool BindlessLowering(const RecompileRequest& request) {
@@ -461,16 +474,68 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     simplify();
     bool liveReadFirstLane = false;
     bool computeDerivatives = false;
+    bool liveSpannedBallot = false;
+    bool liveSpannedShuffle = false;
+    bool hasSplitBlocker = false;
     for (const IrBlock* block : program.BlockOrder()) {
         for (const IrValue* value : block->Instructions()) {
-            liveReadFirstLane = liveReadFirstLane || value->Opcode() == IrOpcode::ReadFirstLane;
-            computeDerivatives = computeDerivatives || value->Opcode() == IrOpcode::ImageQueryLod;
+            const auto opcode = value->Opcode();
+            liveReadFirstLane = liveReadFirstLane || opcode == IrOpcode::ReadFirstLane;
+            computeDerivatives = computeDerivatives || opcode == IrOpcode::ImageQueryLod;
+            hasSplitBlocker = hasSplitBlocker || SharedAccessOf(opcode) != SharedAccess::None || opcode == IrOpcode::Barrier || opcode == IrOpcode::Sendmsg || opcode == IrOpcode::DataAppend || opcode == IrOpcode::DataConsume || opcode == IrOpcode::DataOrderedCount || opcode == IrOpcode::DataOrderedSwap;
+            switch (opcode) {
+            case IrOpcode::Ballot:
+                liveSpannedBallot = true;
+                break;
+            case IrOpcode::DppUpdateU32: {
+                const auto flags = value->Flags<DppMoveFlags>();
+                if (!flags.fetchInactive && (flags.control & DppMoveFlags::Lanes8) == 0u) liveSpannedBallot = true;
+                break;
+            }
+            case IrOpcode::ReadLane:
+            case IrOpcode::HalfSwapU32:
+                liveSpannedShuffle = true;
+                break;
+            case IrOpcode::ReadFirstLane:
+            case IrOpcode::DataAppend:
+            case IrOpcode::DataConsume:
+            case IrOpcode::DataOrderedCount:
+            case IrOpcode::DataOrderedSwap:
+                liveSpannedBallot = true;
+                liveSpannedShuffle = true;
+                break;
+            case IrOpcode::DppMoveU32:
+                if (!value->Flags<DppMoveFlags>().fetchInactive) liveSpannedBallot = true;
+                if (request.target.spannedAnySubgroup || request.target.spannedShuffleThroughMemory) liveSpannedShuffle = true;
+                break;
+            case IrOpcode::Permlane16U32:
+                if (!value->Flags<PermlaneFlags>().fetchInactive) liveSpannedBallot = true;
+                if (request.target.spannedAnySubgroup || request.target.spannedShuffleThroughMemory) liveSpannedShuffle = true;
+                break;
+            case IrOpcode::PermuteU32:
+                if (request.target.spannedAnySubgroup || request.target.spannedShuffleThroughMemory) liveSpannedShuffle = true;
+                break;
+            case IrOpcode::BpermuteU32:
+            case IrOpcode::SwizzleU32:
+                liveSpannedBallot = true;
+                if (request.target.spannedAnySubgroup || request.target.spannedShuffleThroughMemory) liveSpannedShuffle = true;
+                break;
+            default:
+                break;
+            }
+        }
+    }
+    for (const auto& info : program.Metadata().blockInfo) {
+        if (info.terminator.kind == TerminatorKind::ConditionalBranch && IsWaveMaskBranch(info.terminator.condition)) {
+            liveSpannedBallot = true;
         }
     }
     const auto invocations = inputInfo.compute == nullptr ? 0u : WorkgroupInvocations(program, *inputInfo.compute, computeDerivatives);
     const auto exchangeBytes = (liveReadFirstLane ? NarrowReadFirstLaneExchangeBytes(request, invocations) : 0u) + NarrowWaveExchangeBytes(request, invocations, computeDerivatives) + (inputInfo.compute == nullptr ? 0u : OrderedLdsScratchBytes(request, *inputInfo.compute, computeDerivatives, hasOrderedExchange));
-    if (translateOptions.sharedMemoryBytes == 0u && exchangeBytes != 0u && DeviceMemoryLdsBytes(request, exchangeBytes) != 0u) {
-        translateOptions.sharedMemoryBytes = DeviceMemoryLdsBytes(request, exchangeBytes);
+    const auto spannedBytes = inputInfo.compute != nullptr ? SpannedWaveWorkgroupBytes(request, *inputInfo.compute, computeDerivatives, liveSpannedBallot, liveSpannedShuffle, !hasSplitBlocker) : 0u;
+    const auto reservedWorkgroupBytes = exchangeBytes + spannedBytes;
+    if (translateOptions.sharedMemoryBytes == 0u && reservedWorkgroupBytes != 0u && DeviceMemoryLdsBytes(request, reservedWorkgroupBytes) != 0u) {
+        translateOptions.sharedMemoryBytes = DeviceMemoryLdsBytes(request, reservedWorkgroupBytes);
         program = translator.Translate(decoded, cfg, translateOptions);
         if (emulatedBarycentrics) program.Metadata().barycentricEmulation = true;
         simplify();
@@ -1110,6 +1175,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.twoLaneSpanReadInline = request.target.twoLaneSpanReadInline;
     targetOptions.allowBdaLookupUnroll = request.target.allowBdaLookupUnroll;
     targetOptions.inlineNanRepairs = request.target.inlineNanRepairs;
+    targetOptions.sharedInt64Atomics = request.target.sharedInt64Atomics;
 
     constexpr SpirvEmitter spirvEmitter;
     CompiledShaderArtifact result;

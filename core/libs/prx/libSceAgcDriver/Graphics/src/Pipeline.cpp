@@ -409,6 +409,17 @@ void ValidateLineWidth(const Context& context, float width) {
     Require(granularity > 0.0f ? std::abs(steps - std::round(steps)) <= 1.0e-3f : width == low, "a line polygon mode needs a width the device supports: " + describe() + " is not a whole number of granularity steps from the range's low end");
 }
 
+float LinePrimitiveWidth(const Context& context, float width) {
+    if (width == 1.0f || !context.wideLines) return 1.0f;
+    const auto low = context.limits.lineWidthRange[0];
+    const auto high = context.limits.lineWidthRange[1];
+    const auto granularity = context.limits.lineWidthGranularity;
+    if (!(granularity > 0.0f)) return low;
+    const auto lastStep = std::floor((high - low) / granularity + 1.0e-3f);
+    const auto step = std::min(std::round((std::clamp(width, low, high) - low) / granularity), lastStep);
+    return std::min(low + step * granularity, high);
+}
+
 void ValidateViewport(const Context& context, const VkViewport& viewport) {
     Require(std::isfinite(viewport.minDepth) && std::isfinite(viewport.maxDepth), "non-finite viewport depth range");
     Require(context.depthRangeUnrestricted || (viewport.minDepth >= 0 && viewport.minDepth <= 1 && viewport.maxDepth >= 0 && viewport.maxDepth <= 1), "viewport depth outside [0, 1] requires VK_EXT_depth_range_unrestricted");
@@ -872,6 +883,7 @@ PipelineLibraryPath libraryRefusal(const Context& context, const State& state, s
     if (state.stages.tessellation && !context.tessellationPipelineCache) return Path::TessellationWithoutCache;
     if (state.depthBiasPerFace) return Path::DepthBiasPerFace;
     if (state.rectList) return Path::RectList;
+    if (DrawsLinePrimitives(state)) return Path::LinePrimitives;
     if (BarycentricPatches(state, shaders)) return Path::BarycentricPatches;
     if (SplitsAlternateAlpha(state)) return Path::AlternateAlpha;
     if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->functionLdsBuffer; })) return Path::FunctionLdsBuffer;
@@ -1237,7 +1249,13 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
         Require(state.polygonMode == VK_POLYGON_MODE_FILL || context.fillModeNonSolid, "a point or line polygon mode needs the fillModeNonSolid feature");
         Require(state.polygonMode != VK_POLYGON_MODE_POINT || context.maintenance5, "a point polygon mode needs VK_KHR_maintenance5 for its one-pixel point size");
-        ValidateLineWidth(context, state.lineWidth);
+        const bool linePrimitives = DrawsLinePrimitives(state);
+        const auto lineWidth = linePrimitives ? LinePrimitiveWidth(context, state.lineWidth) : state.lineWidth;
+        if (!linePrimitives) ValidateLineWidth(context, state.lineWidth);
+        if (std::abs(lineWidth - state.lineWidth) > 1.0e-3f) {
+            static std::atomic<bool> reported{false};
+            if (!reported.exchange(true)) std::fprintf(stderr, "[gpu] lines of %g pixels are drawn %g pixels wide, the nearest width the device supports\n", state.lineWidth, lineWidth);
+        }
         raster.polygonMode = state.polygonMode;
         raster.rasterizerDiscardEnable = state.rasterizerDiscard ? VK_TRUE : VK_FALSE;
         if (renderOverride.forceWireframe) {
@@ -1258,7 +1276,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         raster.cullMode = renderOverride.disableCull ? VK_CULL_MODE_NONE : (state.depthBiasPerFace ? VK_CULL_MODE_BACK_BIT : state.cullMode);
         raster.frontFace = state.frontFace;
         raster.depthBiasEnable = depthBias;
-        raster.lineWidth = state.lineWidth;
+        raster.lineWidth = lineWidth;
         VkPipelineRasterizationConservativeStateCreateInfoEXT conservative{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT};
         conservative.conservativeRasterizationMode = state.conservativeRasterization;
         if (state.conservativeRasterization != VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT) {

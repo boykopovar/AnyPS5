@@ -63,8 +63,21 @@ void CheckPortableCompute(const std::filesystem::path& path) {
             !rebased.request.target.bindlessImages && !rebased.request.target.float64DenormPreserve &&
             !rebased.request.context.convertedSamples && !rebased.request.context.layerRowSamples &&
             rebased.request.context.waveSize == 64, "origin target flags survived local retargeting");
+    auto sharedAtomics = request;
+    sharedAtomics.target.sharedInt64Atomics = true;
+    auto exactAtomics = exact;
+    exactAtomics.request = RequestSerializer{}.Serialize(sharedAtomics);
+    exactAtomics.id = PipelineRequestInputId(exactAtomics);
+    Require(exactAtomics.id != exact.id && RequestSerializer{}.Deserialize(exactAtomics.request).request.target.sharedInt64Atomics,
+        "a stored request lost the shared 64-bit atomics of its target");
+    auto atomicsDestination = destination;
+    atomicsDestination.sharedInt64Atomics = true;
+    Require(!DecodePipelineInputForTarget(exactAtomics, destination).request.target.sharedInt64Atomics &&
+            DecodePipelineInputForTarget(exact, atomicsDestination).request.target.sharedInt64Atomics,
+        "shared 64-bit atomics do not follow the local target");
 
     const auto encoded = MakePortableComputeInput(request, origin, expected, true, false);
+    Require(MakePortableComputeInput(sharedAtomics, origin, expected, true, false).id == encoded.id, "portable ID depends on shared 64-bit atomics");
     request.target = destination;
     Require(MakePortableComputeInput(request, origin, expected, true, false).id == encoded.id, "portable ID depends on the origin target");
     Require(AppendPortableComputeInput(path, encoded), "portable compute was not appended");
@@ -93,6 +106,9 @@ void CheckPortableCompute(const std::filesystem::path& path) {
             resolved.request->request.shader.header.data() == headerBytes.data() &&
             resolved.request->request.target.maxImageArrayLayers == destination.maxImageArrayLayers,
         "resolved compute shader did not relocate or inject local target");
+    const auto resolvedAtomics = ResolvePortableComputeInput(portable, &localShader, atomicsDestination, false);
+    Require(resolvedAtomics.Ok() && resolvedAtomics.request->request.target.sharedInt64Atomics && !resolved.request->request.target.sharedInt64Atomics,
+        "a resolved compute shader does not take shared 64-bit atomics from the local target");
 
     Require(ResolvePortableComputeInput(portable, nullptr, destination, false).status == PortableResolveStatus::MissingShader,
         "missing compute shader did not report MissingShader");
