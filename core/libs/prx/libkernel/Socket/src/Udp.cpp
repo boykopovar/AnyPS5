@@ -100,6 +100,7 @@ constexpr auto Invalid = -1;
 #endif
 int Fail(int error) { *__error_nid_postfix() = error; return -1; }
 constexpr int GuestSocketDescriptorLimit = 1024;
+constexpr int SocketCloseCheckMilliseconds = 10;
 constexpr int GuestPeek = 0x2;
 constexpr int GuestWaitAll = 0x40;
 constexpr int GuestDontWait = 0x80;
@@ -825,14 +826,14 @@ bool GuestSockets::WaitAny(const std::vector<Interest>& interests, std::uint64_t
     }
     if (const auto hook = g_waitEnteredForTests.load()) hook();
 #ifdef _WIN32
-    INT timeout = -1;
+    INT timeout = pipes ? 1 : SocketCloseCheckMilliseconds;
     if (deadlineNanos != 0) {
         if (remaining < 1000000) return false;
-        timeout = static_cast<INT>(std::min<std::uint64_t>(remaining / 1000000, INT_MAX));
+        timeout = static_cast<INT>(std::min<std::uint64_t>(remaining / 1000000, timeout));
     }
-    if (pipes && (timeout < 0 || timeout > 1)) timeout = 1;
     if (WSAPoll(entries.data(), static_cast<ULONG>(entries.size()), timeout) == SOCKET_ERROR)
         throw std::runtime_error("equeue wait: WSAPoll failed, guest errno " + std::to_string(NativeError()));
+    TimedWait::ReapDeliveryDrain();
 #elif defined(__APPLE__)
     const int timeout = deadlineNanos != 0 ? static_cast<int>(std::min<std::uint64_t>((remaining + 999999) / 1000000, INT_MAX)) : -1;
     if (::poll(entries.data(), entries.size(), timeout) < 0 && errno != EINTR)
@@ -920,7 +921,6 @@ struct PollFlag {
 };
 constexpr short GuestPollPriority = 0x2;
 constexpr short GuestPollInvalid = 0x20;
-constexpr int SocketCloseCheckMilliseconds = 10;
 constexpr short GuestPollAccepted = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100;
 constexpr short GuestPollIgnoreEof = 0x2000;
 constexpr short GuestPollReadBand = 0x80;
