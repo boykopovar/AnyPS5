@@ -20578,36 +20578,16 @@ int APS5_VABI _ZN7bmalloc11Deallocator18deallocateSlowCaseEPv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7bmalloc11IsoPageBase18allocatePageMemoryEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 
 
 
 
 
-int APS5_VABI _ZN7bmalloc13IsoSharedPage9tryCreateEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7bmalloc15IsoHeapImplBase11scavengeNowEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-
-int APS5_VABI _ZN7bmalloc15IsoHeapImplBase16finishScavengingERNS_6VectorINS_16DeferredDecommitEEE() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 
 
 
-
-
-int APS5_VABI _ZN7bmalloc17getPerProcessDataEjPKcmm() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 int APS5_VABI _ZN7bmalloc5Cache8scavengeENS_8HeapKindE() {
     NotImplemented_nid_no_patch(__func__);

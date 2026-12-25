@@ -7,6 +7,7 @@
 - [WTF automatic threads](../../../core/libs/prx/libSceNKWebKit/src/WtfAutomaticThread.cpp) (libSceNKWebKit) - not compared with a console module. `AutomaticThread` and `AutomaticThreadCondition` follow the 11.x [AutomaticThread.cpp](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WTF/wtf/AutomaticThread.cpp) with its layout. Faults: a null object, starting a thread that was stopped for good, and a poll or work result outside the enumeration. Closes when: compared with a console module.
 - [WTF ParallelHelperPool](../../../core/libs/prx/libSceNKWebKit/src/WtfParallelHelperPool.cpp) (libSceNKWebKit) - not compared with a console module. `ParallelHelperPool` and `ParallelHelperClient` follow the 11.x [ParallelHelperPool.cpp](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WTF/wtf/ParallelHelperPool.cpp) with its layout. Faults: a null object, destroying a pool that still has clients, and a client whose task or count of active helpers was changed while a helper ran it. Closes when: compared with a console module.
 - [WTF WorkerPool](../../../core/libs/prx/libSceNKWebKit/src/WtfWorkerPool.cpp) (libSceNKWebKit) - not compared with a console module. `WorkerPool` follows the 11.x [WorkerPool.cpp](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WTF/wtf/WorkerPool.cpp) with its layout. As upstream, an empty task ends the worker that takes it for good, and a later notification or the destructor then faults. Faults: a null object and that case. Closes when: compared with a console module.
+- [bmalloc isolated heap pages and per-process data](../../../core/libs/prx/libSceNKWebKit/src/BmallocIsoPages.cpp) (libSceNKWebKit) - not compared with a console module. `getPerProcessData` ([BmallocPerProcess.cpp](../../../core/libs/prx/libSceNKWebKit/src/BmallocPerProcess.cpp)) follows [PerProcess.cpp](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/bmalloc/bmalloc/PerProcess.cpp) of 613.1.17 with its 64-byte `PerProcessData` (56 in 11.x), and `IsoPageBase::allocatePageMemory`, `IsoSharedPage::tryCreate` and the scavenging of `IsoHeapImplBase` follow [IsoHeapImpl.cpp](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/bmalloc/bmalloc/IsoHeapImpl.cpp), which reads the same there. Faults: a null object, overlapping pages, and one name with two sizes or alignments, where upstream asserts. Closes when: compared with a console module.
 
 ## remove `_ZN3WTF6ThreadD1Ev`
 
@@ -105,3 +106,13 @@
 ## remove `_ZN3WTF10WorkerPool8postTaskEONS_8FunctionIFvvEEE`
 
 ## remove `_ZN3WTF22CrossThreadTaskHandler21setCompletionCallbackEONS_8FunctionIFvvEEE`
+
+## remove `_ZN7bmalloc15IsoHeapImplBase11scavengeNowEv`
+
+## remove `_ZN7bmalloc15IsoHeapImplBase16finishScavengingERNS_6VectorINS_16DeferredDecommitEEE`
+
+## remove `_ZN7bmalloc11IsoPageBase18allocatePageMemoryEv`
+
+## remove `_ZN7bmalloc13IsoSharedPage9tryCreateEv`
+
+## remove `_ZN7bmalloc17getPerProcessDataEjPKcmm`
