@@ -33,6 +33,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/EpochProofCounters.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "SceShaders.hpp"
@@ -42,6 +43,7 @@
 #include "Optimization/ResourceProgram.hpp"
 #include "BdaAbi.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "ImageTableAbi.hpp"
@@ -2918,6 +2920,10 @@ void Color1555TargetTests() {
                     Require(!copied.blends[0].blendEnable && copied.blends[0].colorWriteMask == 0xfu && copied.colors[0].partialWriteMask == 0, "a copy blend into a 1_5_5_5 target whose component swap moves the export alpha out of the alpha channel was not written without blending");
                 }
             }
+            auto forced = queue;
+            forced.context[0x31d] |= 0x20000u;
+            forced.context[0x1e0] = 0x40000008u;
+            expectFailure([&] { AgcDriver::Graphics::DecodeState(forced); }, "whose component swap stores the export alpha outside the alpha channel");
             queue.context[0x1e0] = 0;
             queue.context[0x2dc] = 0xaa01u;
             Require(AgcDriver::Graphics::DecodeState(queue).alphaToCoverage, "alpha-to-coverage into a 1_5_5_5 target with component swap " + std::to_string(swap) + ", which takes coverage from the exported alpha, was refused");
@@ -10771,6 +10777,256 @@ void imageTableTemplateRefreshTests() {
     }
     Require(mock.live == 0, "image table template refresh resources leaked Vulkan objects");
 }
+
+#ifndef _WIN32
+class VariantExitMemory {
+public:
+    static constexpr std::size_t Granule = 65536;
+    static constexpr std::size_t KeyTail = 1;
+    static constexpr std::size_t Unrelated = 2;
+    static constexpr std::size_t Texels = 3;
+    static constexpr std::size_t TexelGranules = 4;
+    static constexpr std::size_t Granules = Texels + TexelGranules;
+
+    explicit VariantExitMemory(std::size_t texelGranules) : mapped(Texels + texelGranules) {
+        reserved = mmap(nullptr, (Granules + 1u) * Granule, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(reserved != MAP_FAILED, "cannot reserve the variant table's memory");
+        base = reinterpret_cast<std::byte*>((reinterpret_cast<std::uintptr_t>(reserved) + Granule - 1u) / Granule * Granule);
+        Require(mprotect(base, mapped * Granule, PROT_READ | PROT_WRITE) == 0, "cannot map the variant table's memory");
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(base, mapped * Granule);
+        for (std::size_t granule = 0; granule < mapped; ++granule) Add(granule);
+        std::memset(base, 0xff, Unrelated * Granule);
+    }
+
+    ~VariantExitMemory() {
+        for (std::size_t granule = 0; granule < mapped; ++granule) Remove(granule);
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(base, mapped * Granule);
+        munmap(reserved, (Granules + 1u) * Granule);
+    }
+
+    VariantExitMemory(const VariantExitMemory&) = delete;
+    VariantExitMemory& operator=(const VariantExitMemory&) = delete;
+
+    std::uint64_t Address(std::size_t granule) const { return reinterpret_cast<std::uint64_t>(base) + granule * Granule; }
+
+    void Remap(std::size_t granule) const {
+        Remove(granule);
+        Add(granule);
+    }
+
+private:
+    void Add(std::size_t granule) const { GuestAllocations::Mutation().Add(base + granule * Granule, Granule, true, true, false); }
+    void Remove(std::size_t granule) const { GuestAllocations::Mutation().Remove(base + granule * Granule); }
+
+    std::size_t mapped;
+    void* reserved = nullptr;
+    std::byte* base = nullptr;
+};
+
+VKAPI_ATTR void VKAPI_CALL variantExitClearDepth(VkCommandBuffer, VkImage, VkImageLayout, const VkClearDepthStencilValue*, std::uint32_t, const VkImageSubresourceRange*) {}
+
+PFN_vkVoidFunction VKAPI_CALL variantExitProc(VkDevice device, const char* name) {
+    if (std::string_view(name) == "vkCmdClearDepthStencilImage") return reinterpret_cast<PFN_vkVoidFunction>(variantExitClearDepth);
+    return mockDepthCopyProc(device, name);
+}
+
+class VariantExitTable {
+public:
+    static constexpr std::uint32_t Format32Float = 22;
+    static constexpr std::uint32_t NarrowWidth = 32;
+    static constexpr std::uint32_t WideWidth = 512;
+    static constexpr std::size_t NarrowKeys = 256;
+
+    explicit VariantExitTable(const VariantExitMemory& memory, std::uint32_t format = Format32Float) : texels(memory.Address(VariantExitMemory::Texels)), context(makeContext()), detiler(context) {
+        namespace Abi = ShaderRecompiler::ImageTableAbi;
+        context.detiler = &detiler;
+        cache.emplace(context);
+        context.textureCache = &*cache;
+        const auto keys = memory.Address(VariantExitMemory::KeyTail) - NarrowKeys;
+        images = {image(texels, keys, NarrowWidth, format), image(texels, keys, WideWidth, format)};
+        const auto count = static_cast<std::uint32_t>(images.size());
+        auto map = makeBinding(Role::ImageTableMap, static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::ImageTableMap), 1, std::vector<std::uint32_t>(Abi::HeaderWords + count));
+        map.guestDescriptor[Abi::HeaderVersion] = Abi::Version;
+        map.guestDescriptor[Abi::HeaderElementCount] = count;
+        map.guestDescriptor[Abi::HeaderElementFaults] = Abi::HeaderWords;
+        map.guestDescriptor[Abi::HeaderSamplerFaults] = Abi::HeaderWords + count;
+        program.bindings.push_back(std::move(map));
+        std::vector<std::uint32_t> words;
+        for (const auto& entry : images) words.insert(words.end(), entry.begin(), entry.end());
+        auto table = makeBinding(Role::ImageTable, ShaderRecompiler::RuntimeAbi::ImageTableBinding, count, std::move(words));
+        table.kind = Kind::SampledImage;
+        table.imageShapes.assign(count, ShaderRecompiler::DescriptorImageShape::Image2D);
+        table.imageDepthCompare.resize(count);
+        table.imageSamplers.resize(count);
+        program.bindings.push_back(std::move(table));
+    }
+
+    ~VariantExitTable() {
+        resources.reset();
+        storage.clear();
+        AgcDriver::Graphics::ClearDepthSurfaces(context.device);
+        AgcDriver::Graphics::ClearCachedTextures(context.device);
+        cache.reset();
+        AgcDriver::Graphics::DestroyRecordingPools(context);
+    }
+
+    VariantExitTable(const VariantExitTable&) = delete;
+    VariantExitTable& operator=(const VariantExitTable&) = delete;
+
+    const AgcDriver::Graphics::Context& Device() const { return context; }
+
+    AgcDriver::Graphics::StorageTexture& Store(std::size_t entry) {
+        storage.push_back(AgcDriver::Graphics::StorageTexture::Create(context, detiler, AgcDriver::Graphics::DecodeTextureResource(images.at(entry)), 0));
+        storage.back()->MarkDirty();
+        return *storage.back();
+    }
+
+    void Settle(bool shared = true) {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto before = AgcDriver::Graphics::ImageTableReuses().variantSubstituted;
+        resources.emplace(context, shader);
+        Require(resources->Reusable() && resources->SampledTextures().size() == 1u && AgcDriver::Graphics::ImageTableReuses().variantSubstituted == before + (shared ? 1u : 0u), "the variant table did not bind one texture");
+        Require(resources->ReadsImageRange(texels + VariantExitMemory::Granule, 1u) != shared, "the variant table bound the texture of the wrong entry");
+        for (int round = 0; round < 4; ++round) {
+            const auto [current, exited] = Prove();
+            Require(current, "an unchanged variant table did not prove current");
+            if (exited) return;
+        }
+        Require(!AgcDriver::Graphics::ShaderResources::EpochProofs(), "an unchanged variant table never took the epoch exit");
+    }
+
+    std::pair<bool, bool> Prove() {
+        const auto before = AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum();
+        const bool current = resources->Revalidate(shader);
+        return {current, AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum() != before};
+    }
+
+private:
+    static std::array<std::uint32_t, 8> image(std::uint64_t texels, std::uint64_t keys, std::uint32_t width, std::uint32_t format) {
+        constexpr std::uint32_t Type2D = 9;
+        constexpr std::uint32_t RenderTarget64KB = 27;
+        constexpr std::uint32_t Height = 4;
+        const auto meta = keys >> 8u;
+        return {static_cast<std::uint32_t>(texels >> 8u), static_cast<std::uint32_t>((texels >> 40u) & 0xffu) | (format << 20u) | (((width - 1u) & 3u) << 30u), ((width - 1u) >> 2u) | ((Height - 1u) << 14u) | (1u << 31u), 0xfacu | (RenderTarget64KB << 20u) | (Type2D << 28u), 0u, 0u, (1u << 20u) | (1u << 21u) | (static_cast<std::uint32_t>(meta & 0xffu) << 24u), static_cast<std::uint32_t>(meta >> 8u)};
+    }
+
+    static AgcDriver::Graphics::Context makeContext() {
+        mock = MockVulkan{};
+        auto context = mockContext();
+        context.device = makeHandle<VkDevice>();
+        context.deviceProc = variantExitProc;
+        context.limits.maxStorageBufferRange = 1u << 30u;
+        context.formatProperties = mockFormatProperties;
+        context.memory.memoryTypes[0].propertyFlags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        context.memory.memoryHeapCount = 1;
+        context.memory.memoryHeaps[0] = {std::uint64_t{4} << 30u, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+        context.limits.maxMemoryAllocationCount = 4096;
+        context.limits.maxFramebufferWidth = 16384;
+        context.limits.maxFramebufferHeight = 16384;
+        context.limits.maxFramebufferLayers = 1;
+        context.imageTableCapacity = 2;
+        context.limits.maxDescriptorSetSampledImages = 2;
+        context.limits.maxPerStageDescriptorSampledImages = 2;
+        return context;
+    }
+
+    std::uint64_t texels;
+    AgcDriver::Graphics::Context context;
+    AgcDriver::Graphics::TextureDetiler detiler;
+    std::optional<AgcDriver::Graphics::TextureCache> cache;
+    std::vector<std::array<std::uint32_t, 8>> images;
+    ShaderRecompiler::RecompileResult program;
+    const AgcDriver::Graphics::CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
+    std::vector<std::shared_ptr<AgcDriver::Graphics::StorageTexture>> storage;
+    std::optional<AgcDriver::Graphics::ShaderResources> resources;
+};
+
+std::array<std::uint64_t, 6> variantExitStamp() {
+    namespace GuestMemory = AgcDriver::GuestMemory;
+    using namespace AgcDriver::Graphics;
+    return {GuestMemory::CollectEpoch(), GuestMemory::ProofSerial(), StorageTexture::PendingSerial(), GuestMemory::UnwatchSerial(), RetiredImportSerial(), DepthSurfacesSerial()};
+}
+
+void imageTableVariantExitTests(std::string_view only) {
+    namespace GuestMemory = AgcDriver::GuestMemory;
+    using namespace AgcDriver::Graphics;
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    GuestMemory::MarkProofThread();
+    const bool exits = ShaderResources::EpochProofs();
+    const auto runs = [&](std::string_view name) { return only.empty() || only == name; };
+    const VariantExitMemory narrowOnly(1);
+    const auto tail = narrowOnly.Address(VariantExitMemory::KeyTail);
+    if (runs("remap")) {
+        VariantExitTable table(narrowOnly);
+        table.Settle();
+        const auto stamp = variantExitStamp();
+        narrowOnly.Remap(VariantExitMemory::Unrelated);
+        Require(table.Prove() == std::pair{true, exits}, "a remap outside the variant table's ranges broke its proof");
+        narrowOnly.Remap(VariantExitMemory::KeyTail);
+        Require(variantExitStamp() == stamp, "remapping the variant's keys moved the proof stamp");
+        Require(table.Prove() == std::pair{true, false}, "the epoch exit was taken over a remapped variant key span");
+        Require(table.Prove() == std::pair{true, exits}, "the variant table did not return to the epoch exit after its keys were remapped");
+    }
+    if (runs("stale-plane")) {
+        VariantExitTable table(narrowOnly);
+        DepthTarget target{tail, 0, {128, 128}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+        target.depthSwizzle = XorSwizzleMode(TextureTileMode::kZ64KBX);
+        Require(DepthSurfaceView(table.Device(), target, false) != VK_NULL_HANDLE && !DepthPlanesStaleOver(tail, VariantExitMemory::Granule), "the depth surface over the variant's keys started out stale");
+        table.Settle();
+        const auto stamp = variantExitStamp();
+        Require(DepthSurfaceView(table.Device(), target, true) != VK_NULL_HANDLE && DepthPlanesStaleOver(tail, 1u), "the depth draw left no stale plane over the variant's keys");
+        Require(variantExitStamp() == stamp, "the depth draw moved the proof stamp");
+        Require(!table.Prove().second, "the epoch exit was taken over variant keys under a stale depth plane");
+    }
+    if (runs("keys")) {
+        VariantExitTable table(narrowOnly);
+        table.Settle();
+        const auto stamp = variantExitStamp();
+        const std::vector<std::byte> cleared(VariantExitTable::NarrowKeys, std::byte{});
+        GuestMemory::HoldProofBreaksForTest(true);
+        GuestMemory::Write(tail, cleared);
+        GuestMemory::HoldProofBreaksForTest(false);
+        Require(variantExitStamp() == stamp, "the held key store moved the proof stamp");
+        Require(table.Prove() == std::pair{false, false}, "the variant table kept sharing a texture after only the variant's keys changed");
+        const std::vector<std::byte> uncompressed(VariantExitTable::NarrowKeys, std::byte{0xff});
+        GuestMemory::Write(tail, uncompressed);
+    }
+    Require(mock.live == 0, "the variant table leaked Vulkan objects");
+    if (runs("rejected")) {
+        const VariantExitMemory both(VariantExitMemory::TexelGranules);
+        const auto head = both.Address(VariantExitMemory::KeyTail) - VariantExitTable::NarrowKeys;
+        const std::vector<std::byte> cleared(VariantExitTable::NarrowKeys, std::byte{0xc0});
+        GuestMemory::Write(head, cleared);
+        VariantExitTable table(both, static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format6E4Float));
+        table.Settle(false);
+        const auto stamp = variantExitStamp();
+        const std::vector<std::byte> uncompressed(VariantExitTable::NarrowKeys, std::byte{0xff});
+        GuestMemory::HoldProofBreaksForTest(true);
+        GuestMemory::Write(head, uncompressed);
+        GuestMemory::HoldProofBreaksForTest(false);
+        Require(variantExitStamp() == stamp, "the held key store over a rejected entry moved the proof stamp");
+        Require(table.Prove() == std::pair{false, false}, "the variant table kept a rejected entry after its keys became uncompressed");
+    }
+    Require(mock.live == 0, "the rejected variant table leaked Vulkan objects");
+    if (runs("write-extent") && GuestMemory::WriteWatched()) {
+        const VariantExitMemory both(VariantExitMemory::TexelGranules);
+        VariantExitTable table(both);
+        auto& narrow = table.Store(0);
+        auto& wide = table.Store(1);
+        narrow.MarkDirty();
+        table.Settle();
+        const auto stamp = variantExitStamp();
+        narrow.MarkDirty();
+        Require(variantExitStamp() == stamp, "rewriting the narrow image moved the proof stamp");
+        Require(table.Prove() == std::pair{true, exits}, "a write of the same extent broke the variant table's proof");
+        wide.MarkDirty();
+        Require(variantExitStamp() == stamp, "writing the wide image moved the proof stamp");
+        Require(table.Prove() == std::pair{false, false}, "the variant table kept the narrow texture after the wide image was written");
+    }
+    Require(mock.live == 0, "the written variant table leaked Vulkan objects");
+    std::printf("image table variant exit tests passed with the epoch exit %s\n", exits ? "on" : "off");
+}
+#endif
 
 struct ModuleShape {
     bool fragment = false;
@@ -19318,6 +19574,12 @@ int main(int argc, char** argv) {
             imageTableAllocationTests();
             return 0;
         }
+#ifndef _WIN32
+        if (argc >= 2 && std::string_view(argv[1]) == "--image-table-variant-exit") {
+            imageTableVariantExitTests(argc > 2 ? argv[2] : "");
+            return 0;
+        }
+#endif
         if (argc == 2 && std::string_view(argv[1]) == "--image-table-snapshot") {
             imageTableSnapshotAllocationTests();
             return 0;

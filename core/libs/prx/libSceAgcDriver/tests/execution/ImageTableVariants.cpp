@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/EpochProofCounters.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -1053,14 +1054,22 @@ void RunCachedWriteExtent(AgcDriver::VulkanDevice& device, const GuestBlock& blo
     const auto proofState = [] {
         return std::array{GuestMemory::CollectEpoch(), GuestMemory::ProofSerial(), StorageTexture::PendingSerial(), AgcDriver::Graphics::RetiredImportSerial()};
     };
+    const auto exits = [] { return AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum(); };
+    bool settled = false;
+    for (int round = 0; round < 4 && !settled; ++round) {
+        const auto taken = exits();
+        Require(resources.Revalidate(shader), "image table variants: an unchanged table did not validate");
+        settled = exits() != taken;
+    }
+    Require(settled, "image table variants: the initial validation did not settle within the epoch");
     const auto before = proofState();
-    Require(resources.Revalidate(shader) && proofState() == before, "image table variants: the initial validation did not settle within the epoch");
     const auto narrowWrite = StorageTexture::LastWrite(AddressOf(texels));
     const auto reused = AgcDriver::Graphics::ImageTableReuses().reused;
     narrow->MarkDirty();
     const auto rewrite = StorageTexture::LastWrite(AddressOf(texels));
     Require(narrowWrite && rewrite && rewrite->serial != narrowWrite->serial && rewrite->width == Narrow && rewrite->height == Height && proofState() == before, "image table variants: rewriting the narrow image did not advance only its write record");
-    Require(resources.Revalidate(shader) && AgcDriver::Graphics::ImageTableReuses().reused == reused, "image table variants: a same-extent narrow write broke the epoch proof");
+    const auto taken = exits();
+    Require(resources.Revalidate(shader) && exits() != taken && AgcDriver::Graphics::ImageTableReuses().reused == reused, "image table variants: a same-extent narrow write broke the epoch proof");
     Require(wide->Dirty(), "image table variants: the wide storage image lost its pending write");
     wide->MarkDirty();
     const auto write = StorageTexture::LastWrite(AddressOf(texels));
@@ -1134,8 +1143,9 @@ void SetSwitch(const char* name, bool enabled = true) {
 int main(int argc, char** argv) {
     const std::string_view mode = argc > 1 ? argv[1] : "";
     const bool proofMode = mode == "--fast-revalidate" || mode == "--table-index";
-    SetSwitch("APS5_NO_FAST_REVALIDATE", !proofMode);
-    if (mode == "--epoch-write-extent" || mode == "--rejected-variant") SetSwitch("APS5_DRAW_PIPELINE");
+    const bool exitMode = mode == "--epoch-write-extent" || mode == "--rejected-variant";
+    SetSwitch("APS5_NO_FAST_REVALIDATE", !proofMode && !exitMode);
+    if (exitMode) SetSwitch("APS5_DRAW_PIPELINE");
     if (mode == "--pending-copy-tail") SetSwitch("APS5_CPU_COPIES");
     if (mode == "--table-index") SetSwitch("APS5_TABLE_INDEX");
     try {
