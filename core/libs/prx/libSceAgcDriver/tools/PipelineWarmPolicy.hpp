@@ -1,11 +1,13 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_TOOLS_PIPELINEWARMPOLICY_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_TOOLS_PIPELINEWARMPOLICY_HPP
 
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <optional>
 #include <span>
@@ -39,7 +41,15 @@ struct Options {
     bool help = false;
 };
 
-inline std::filesystem::path WarmFile(const std::filesystem::path& directory) {
+inline std::string Hex(std::uint64_t value) {
+    char text[17];
+    std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(value));
+    return text;
+}
+
+inline std::filesystem::path WarmFile(const Options& options, const std::filesystem::path& directory) {
+    if (options.inputs) return std::filesystem::absolute(*options.inputs);
+    if (options.retranslateFrom) return std::filesystem::absolute(Graphics::PipelineInputsFile(options.cacheRoot / Hex(*options.retranslateFrom)));
     return Graphics::PipelineJournalFile(directory);
 }
 

@@ -180,14 +180,34 @@ void Touch(const std::filesystem::path& path) {
 
 void JournalChoiceTests() {
     const bool runtimeFields = ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true);
+    const Options options;
     const auto directory = AgcDriver::Graphics::PipelineJournalDirectory();
     const auto written = AgcDriver::Graphics::PipelineJournalPath();
     Require(written.parent_path() == directory && (written.filename() == "pipelines.journal") == !runtimeFields,
             "the driver's journal name does not follow APS5_RUNTIME_DESCRIPTOR_FIELDS: " + written.string());
     Touch(directory / (runtimeFields ? "pipelines.journal" : "pipelines-0000000000000001.journal"));
-    Require(!std::filesystem::exists(AgcDriver::PipelineWarm::WarmFile(directory)), "a warm takes the journal of the other descriptor field setting");
+    Require(!std::filesystem::exists(AgcDriver::PipelineWarm::WarmFile(options, directory)), "a warm takes the journal of the other descriptor field setting");
     Touch(written);
-    Require(std::filesystem::equivalent(AgcDriver::PipelineWarm::WarmFile(directory), written), "a warm does not find the journal the driver writes");
+    Require(std::filesystem::equivalent(AgcDriver::PipelineWarm::WarmFile(options, directory), written), "a warm does not find the journal the driver writes");
+}
+
+void StoreChoiceTests(const std::filesystem::path& root) {
+    const bool runtimeFields = ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true);
+    const auto directory = AgcDriver::Graphics::PipelineJournalDirectory();
+    const auto written = AgcDriver::Graphics::PipelineInputsPath();
+    Require(written == AgcDriver::Graphics::PipelineInputsFile(directory) && written.stem() == AgcDriver::Graphics::PipelineJournalPath().stem(),
+            "the driver's input store is not named after its journal: " + written.string());
+    Options options;
+    options.cacheRoot = root;
+    options.retranslateFrom = 0x1cu;
+    const auto older = root / "000000000000001c";
+    Touch(older / (runtimeFields ? "pipelines.inputs" : "pipelines-0000000000000001.inputs"));
+    Require(!std::filesystem::exists(AgcDriver::PipelineWarm::WarmFile(options, directory)), "retranslation takes the older key's input store of the other descriptor field setting");
+    Touch(older / written.filename());
+    Require(std::filesystem::equivalent(AgcDriver::PipelineWarm::WarmFile(options, directory), older / written.filename()), "retranslation does not find the older key's input store");
+    options.retranslateFrom.reset();
+    options.inputs = older / "named.inputs";
+    Require(AgcDriver::PipelineWarm::WarmFile(options, directory) == older / "named.inputs", "--inputs did not keep the named store");
 }
 
 int main() {
@@ -195,6 +215,7 @@ int main() {
         const CacheFixture cache;
         ParseTests();
         JournalChoiceTests();
+        StoreChoiceTests(cache.root);
         MemoryTests();
         UseLockTests();
         JournalOutcomeTests();

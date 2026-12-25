@@ -32,6 +32,7 @@
 
 namespace {
 
+using AgcDriver::PipelineWarm::Hex;
 using AgcDriver::PipelineWarm::MiB;
 using AgcDriver::PipelineWarm::Options;
 
@@ -273,12 +274,6 @@ private:
     std::thread thread;
 };
 
-std::string Hex(std::uint64_t value) {
-    char text[17];
-    std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(value));
-    return text;
-}
-
 std::string Quote(const std::string& text) {
     constexpr char hex[] = "0123456789abcdef";
     std::string result = "\"";
@@ -302,19 +297,13 @@ int Run(const Options& options) {
         return Failed;
     }
     const auto directory = AgcDriver::Graphics::PipelineJournalDirectory();
-    std::filesystem::path sourcePath;
-    if (options.inputs) {
-        sourcePath = std::filesystem::absolute(*options.inputs);
-    } else if (options.retranslateFrom) {
-        if (*options.retranslateFrom == key) throw std::runtime_error("--retranslate needs an older cache key");
-        sourcePath = std::filesystem::absolute(options.cacheRoot / Hex(*options.retranslateFrom) /
-                                                "pipelines.inputs");
-    }
+    if (options.retranslateFrom && *options.retranslateFrom == key) throw std::runtime_error("--retranslate needs an older cache key");
+    const auto sourceFile = AgcDriver::PipelineWarm::WarmFile(options, directory);
+    auto sourcePath = options.inputs || options.retranslateFrom ? sourceFile : std::filesystem::path{};
     std::error_code error;
-    const auto sourceFile = sourcePath.empty() ? AgcDriver::PipelineWarm::WarmFile(directory) : sourcePath;
     if (!std::filesystem::is_regular_file(sourceFile, error)) {
         if (sourcePath.empty()) std::fprintf(stderr, "pipeline warm: no pipeline journal at %s; nothing to warm (APS5_RUNTIME_DESCRIPTOR_FIELDS is part of the name)\n", sourceFile.string().c_str());
-        else std::fprintf(stderr, "pipeline warm: %s has no pipeline input store; nothing to warm\n", sourcePath.string().c_str());
+        else std::fprintf(stderr, "pipeline warm: no pipeline input store at %s; nothing to warm (APS5_RUNTIME_DESCRIPTOR_FIELDS is part of the name; --inputs takes any store)\n", sourcePath.string().c_str());
         return NothingToWarm;
     }
     if (!sourcePath.empty()) sourcePath = std::filesystem::canonical(sourcePath);
@@ -346,7 +335,7 @@ int Run(const Options& options) {
             std::fprintf(stderr, "pipeline warm: another process uses the source pipeline input store\n");
             return InUse;
         }
-        if (std::filesystem::equivalent(sourcePath, directory / "pipelines.inputs", error)) throw std::runtime_error("the source pipeline input store is the target's own store");
+        if (std::filesystem::equivalent(sourcePath, AgcDriver::Graphics::PipelineInputsFile(directory), error)) throw std::runtime_error("the source pipeline input store is the target's own store");
         captured = AgcDriver::Graphics::ReadPipelineInputs(sourcePath, {}, AgcDriver::Graphics::PipelineInputReadMode::Metadata);
         if (!captured->headerValid || captured->validBytes != captured->bytes) throw std::runtime_error("the source pipeline input store is unreadable or incomplete");
     }
