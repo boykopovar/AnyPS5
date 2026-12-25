@@ -11,6 +11,7 @@
 #include <iphlpapi.h>
 #include <fcntl.h>
 #include <io.h>
+#include "prx/libc/include/WindowsDescriptor.hpp"
 #else
 #include <sys/socket.h>
 #include <sys/ioctl.h>
@@ -169,6 +170,7 @@ struct Socket : KernelSocketPoll::NativeOwner {
     bool connecting = false;
     int connectFailure = 0;
     std::mutex sendOrder;
+    std::mutex acceptMutex;
     std::atomic<bool> peerClosing{false};
     std::mutex passageMutex;
     std::deque<Passage> passages;
@@ -1042,7 +1044,7 @@ constexpr int FilePipeLocalInformationClass = 24;
 constexpr ULONG PipeClosingState = 4;
 constexpr ULONG PipeAtomicBytes = 512;
 bool QueryPipe(int descriptor, const char* function, ACCESS_MASK& access, PipeLocalInformation& pipe) {
-    const auto handle = reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor));
+    const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
     if (handle == INVALID_HANDLE_VALUE || GetFileType(handle) != FILE_TYPE_PIPE) return false;
     static const auto query = reinterpret_cast<QueryInformationFile>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile")));
@@ -1050,7 +1052,7 @@ bool QueryPipe(int descriptor, const char* function, ACCESS_MASK& access, PipeLo
     PipeIoStatus status{};
     if (query(handle, &status, &access, sizeof(access), FileAccessInformationClass) < 0 ||
         query(handle, &status, &pipe, sizeof(pipe), FilePipeLocalInformationClass) < 0) {
-        if (reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor)) != handle || GetFileType(handle) != FILE_TYPE_PIPE) return false;
+        if (WindowsDescriptorHandle_nid_no_patch(descriptor) != handle || GetFileType(handle) != FILE_TYPE_PIPE) return false;
         throw std::runtime_error(std::string(function) + ": querying pipe descriptor " + std::to_string(descriptor) + " failed");
     }
     return true;
@@ -2511,6 +2513,61 @@ static int NoteConnectError(Socket& socket) {
     socket.connecting = host == WSAEWOULDBLOCK || (socket.connecting && host == WSAEALREADY);
     return error;
 }
+static bool SetNonBlockingByGuest(Socket& socket) {
+    std::lock_guard lock(socket.modeMutex);
+    return socket.options.nonblocking;
+}
+static int SetHostNonBlocking(const Socket& socket, unsigned long nonblocking) {
+    return ::ioctlsocket(socket.value, FIONBIO, &nonblocking);
+}
+static int WaitForConnect(const Socket& socket) {
+    int ready = 0;
+    while (ready == 0) {
+        fd_set writable;
+        fd_set failed;
+        FD_ZERO(&writable);
+        FD_ZERO(&failed);
+        FD_SET(socket.value, &writable);
+        FD_SET(socket.value, &failed);
+        const timeval slice{0, SocketCloseCheckMilliseconds * 1000};
+        ready = ::select(0, nullptr, &writable, &failed, &slice);
+        if (ready == 0) TimedWait::ReapDeliveryDrain();
+    }
+    int error = 0;
+    int size = sizeof(error);
+    if (ready < 0 || ::getsockopt(socket.value, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &size) != 0) return ::WSAGetLastError();
+    return error;
+}
+static int ConnectStream(Socket& socket, const sockaddr* address, socklen_t size) {
+    int error = 0;
+    bool waits = false;
+    {
+        std::lock_guard lock(socket.modeMutex);
+        waits = !socket.options.nonblocking && SetHostNonBlocking(socket, 1) == 0;
+        if (waits && ::connect(socket.value, address, size) != 0) error = ::WSAGetLastError();
+    }
+    if (!waits) return ::connect(socket.value, address, size);
+    if (error == WSAEWOULDBLOCK) error = WaitForConnect(socket);
+    {
+        std::lock_guard lock(socket.modeMutex);
+        if (!socket.options.nonblocking) static_cast<void>(SetHostNonBlocking(socket, 0));
+    }
+    ::WSASetLastError(error);
+    return error == 0 ? 0 : -1;
+}
+static SOCKET AcceptStream(Socket& listener, sockaddr* peer, socklen_t* size) {
+    if (SetNonBlockingByGuest(listener) || !Listening(listener)) return ::accept(listener.value, peer, size);
+    NativePollDescriptor entry{};
+    entry.fd = listener.value;
+    entry.events = POLLRDNORM;
+    for (;;) {
+        if (::WSAPoll(&entry, 1, SocketCloseCheckMilliseconds) != 0) {
+            std::lock_guard taking(listener.acceptMutex);
+            if (::WSAPoll(&entry, 1, 0) != 0) return ::accept(listener.value, peer, size);
+        }
+        TimedWait::ReapDeliveryDrain();
+    }
+}
 #endif
 int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint32_t length) {
     if (const int error = AddressLengthError(address, length)) return Fail(error);
@@ -2563,7 +2620,13 @@ int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint
         if (const auto hook = g_connectStartForTests.load()) hook(descriptor);
     }
 #endif
-    if (::connect(socket->value, reinterpret_cast<sockaddr*>(&native), size)) {
+#ifdef _WIN32
+    const bool stream = socket->type == 1 && socket->family != GuestUnix;
+    const int connected = stream ? ConnectStream(*socket, reinterpret_cast<sockaddr*>(&native), size) : ::connect(socket->value, reinterpret_cast<sockaddr*>(&native), size);
+#else
+    const int connected = ::connect(socket->value, reinterpret_cast<sockaddr*>(&native), size);
+#endif
+    if (connected != 0) {
 #ifdef _WIN32
         if (socket->type == 1) return Fail(NoteConnectError(*socket));
 #elif defined(__APPLE__)
@@ -2659,8 +2722,12 @@ int APS5_VABI accept_nid_postfix(int descriptor, void* address, std::uint32_t* l
     if (listener->type != 1) return Fail(22);
     sockaddr_storage peer{};
     socklen_t size = sizeof(peer);
+#ifdef _WIN32
+    const auto native = AcceptStream(*listener, address ? reinterpret_cast<sockaddr*>(&peer) : nullptr, address ? &size : nullptr);
+#else
     const auto native = ::accept(listener->value, address ? reinterpret_cast<sockaddr*>(&peer) : nullptr,
         address ? &size : nullptr);
+#endif
     if (native == Invalid) return Fail(NativeError());
     Socket guard(native, listener->family, listener->type);
     try {
@@ -2777,7 +2844,14 @@ std::int64_t APS5_VABI recv_nid_postfix(int descriptor, void* buffer, std::uint6
     if (result < 0 && (socket->type == 2 || socket->type == 5) && WSAGetLastError() == WSAEMSGSIZE) return static_cast<std::int64_t>(limit);
     if (result < 0) return Fail(ReceiveError(*socket));
 #endif
-    return result < 0 ? Fail(NativeError()) : result;
+    if (result < 0) {
+        const int error = NativeError();
+#ifdef __APPLE__
+        if (error == 14) DropFaultedDatagram(*socket, flags);
+#endif
+        return Fail(error);
+    }
+    return result;
 }
 int APS5_VABI bind_nid_postfix(int descriptor, const void* address, std::uint32_t length) {
     if (const int error = AddressLengthError(address, length)) return Fail(error);
@@ -3855,6 +3929,39 @@ static bool SocketErrorPending(NativeSocket descriptor) {
 }
 #endif
 
+#ifdef _WIN32
+static bool HostNullDevice(HANDLE handle) {
+    struct DeviceInformation {
+        ULONG type;
+        ULONG characteristics;
+    };
+    using QueryVolumeInformation = LONG(NTAPI*)(HANDLE, PipeIoStatus*, void*, ULONG, int);
+    constexpr int DeviceInformationClass = 4;
+    constexpr ULONG NullDeviceType = 0x15;
+    static const auto query = reinterpret_cast<QueryVolumeInformation>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryVolumeInformationFile")));
+    if (!query) throw std::runtime_error("poll: NtQueryVolumeInformationFile is unavailable");
+    PipeIoStatus status{};
+    DeviceInformation device{};
+    return query(handle, &status, &device, sizeof(device), DeviceInformationClass) >= 0 && device.type == NullDeviceType;
+}
+
+static bool PollUnsupported(int descriptor) {
+    if (IsMessageQueueDescriptor_nid_no_patch(descriptor)) return true;
+    const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    const DWORD type = GetFileType(handle);
+    return type != FILE_TYPE_DISK && type != FILE_TYPE_PIPE && !HostNullDevice(handle) && WindowsDescriptorHandle_nid_no_patch(descriptor) == handle;
+}
+
+static bool PollKindRecorded(int descriptor) {
+    std::shared_ptr<void> owner;
+    std::uintptr_t value = 0;
+    return Find(descriptor) || KernelFindSocketNative_nid_no_patch(descriptor, &owner, &value) || IsKqueueDescriptor_nid_no_patch(descriptor)
+        || IsKsemDescriptor_nid_no_patch(descriptor) || File::IsNullDevice(descriptor) || File::IsRandomDevice(descriptor) || File::IsVnode(descriptor);
+}
+#endif
+
 static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count, int timeout) {
     if (timeout < -1) return Fail(22);
     if (count && !descriptors) return Fail(14);
@@ -3925,6 +4032,13 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
                     ++ready;
                     continue;
                 }
+#ifdef _WIN32
+                if (!PollUnsupported(entry.descriptor)) {
+                    if (PollKindRecorded(entry.descriptor) || PipeReadiness(entry.descriptor, entry.events, revents)) --i;
+                    else pipes.push_back(i);
+                    continue;
+                }
+#endif
                 throw std::runtime_error("poll: descriptor " + std::to_string(entry.descriptor) + " is neither a socket, a pipe, a file, a directory nor a kqueue");
             }
             pipes.push_back(i);
@@ -4098,6 +4212,7 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
     constexpr bool waitsForUrgent = false;
 #endif
 #ifdef _WIN32
+    std::vector<bool> pipeReplaced(pipes.size());
     const bool fastSlices = !pipes.empty() || !kqueues.empty();
 #else
     const bool fastSlices = !kqueues.empty() || waitsForUrgent;
@@ -4124,9 +4239,12 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
         }
         const bool urgent = anyUrgentPending();
 #ifdef _WIN32
-        for (const auto index : pipes) {
-            auto& entry = descriptors[index];
-            PipeReadiness(entry.descriptor, entry.events, entry.revents);
+        for (std::size_t i = 0; i < pipes.size(); ++i) {
+            auto& entry = descriptors[pipes[i]];
+            const bool replaced = !PipeReadiness(entry.descriptor, entry.events, entry.revents);
+            if (replaced && pipeReplaced[i] && (PollUnsupported(entry.descriptor) || PollKindRecorded(entry.descriptor) || !DescriptorIsOpen_nid_no_patch(entry.descriptor)))
+                return repollAfterReuse();
+            pipeReplaced[i] = replaced;
             if (entry.revents) ++checkedReady;
         }
 #endif

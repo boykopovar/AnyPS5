@@ -380,6 +380,10 @@ static void RunUnmappedArrayViewTests() {
     keyed.dccPipeAligned = true;
     const auto alignedKeys = DccKeyCount(keyed.tileMode, BytesPerElement(keyed.format), keyed.width, keyed.height, layerBytes);
     Require(UnmappedArrayViewSlice(keyed).dccAddress == keyed.dccAddress + 64u * alignedKeys, "a huge pipe-aligned DCC array view read as one slice did not keep the keys of that slice");
+    auto wide = keyed;
+    wide.format = 71;
+    wide.depthOrLastArray = 2600;
+    Require(UnmappedArrayViewSlice(wide).dccAddress == wide.dccAddress + 64u * 122880u, "a huge pipe-aligned 8-byte DCC array view read as one slice did not step by the console's key extent");
     auto mipped = keyed;
     mipped.mipCount = 2;
     Require(SurfaceGuestBytes(mipped) <= reservedBytes - 65536u, "the unmapped view test reserved less than its largest view");
@@ -1208,6 +1212,21 @@ void RunGuestTextureResourceTests() {
     Require(gcnResult.baseAddress == 0x100000u, "a PS4 T# took MTYPE_L2 above its 38-bit base as address bits");
     Require(gcnNull, "a PS4 T# with a zero base and MTYPE_L2 set was not classified as null");
     Require(gcnAllocation && *gcnAllocation == gcnResult.baseAddress, "a PS4 T# with MTYPE_L2 set looked up its allocation at an address other than its 38-bit base");
+
+    const auto gcnBase = [](std::uint32_t tilingIndex, std::uint32_t base) {
+        const std::array<std::uint32_t, 8> words{base, 0x1cc00000u, 127u | (63u << 14u), 0x90000facu | (tilingIndex << 20u), 127u << 13u, 0u, 0u, 0u};
+        const auto converted = ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(words));
+        ShaderRecompiler::SetGcnGuestShaders(true);
+        const auto resource = DecodeTextureResource(converted);
+        const auto allocation = TextureResourceAllocationAddress(converted);
+        ShaderRecompiler::SetGcnGuestShaders(false);
+        Require(allocation == resource.baseAddress, "a PS4 T# looked up its allocation at an address other than its base without the swizzle");
+        return std::pair{resource.baseAddress, resource.pipeBankXor};
+    };
+    Require(gcnBase(14u, 0x000010a0u) == std::pair<std::uint64_t, std::uint32_t>{0x108000u, 4u << 11u}, "a 2D-tiled PS4 T# took the bank swizzle of its base as address bits");
+    Require(gcnBase(14u, 0x000010e2u) == std::pair<std::uint64_t, std::uint32_t>{0x108000u, (12u << 11u) | (2u << 8u)}, "a 2D-tiled PS4 T# took the pipe swizzle of its base as address bits");
+    Require(gcnBase(14u, 0x00001080u) == std::pair<std::uint64_t, std::uint32_t>{0x108000u, 0u}, "bit 15 of a 2D-tiled PS4 T# base is an address bit, not a bank bit");
+    Require(gcnBase(13u, 0x000010a0u) == std::pair<std::uint64_t, std::uint32_t>{0x10a000u, 0u}, "a 1D-tiled PS4 T# has no bank swizzle in its base");
 
     const std::array<std::pair<std::uint32_t, TextureTileMode>, 4> gcnOneDArrayModes{{{5u, TextureTileMode::kGcnThin1D}, {9u, TextureTileMode::kGcnDisplay1D}, {13u, TextureTileMode::kGcnThin1D}, {14u, TextureTileMode::kGcnThin2D}}};
     for (const auto& [tilingIndex, expectedMode] : gcnOneDArrayModes) {

@@ -2532,6 +2532,7 @@ static uintptr_t CustomMastering(uintptr_t system, std::uint32_t channels) {
     common.max_ports = 0;
     option.custom_rack_option.num_buffers = 1;
     option.custom_rack_option.num_modules = 0;
+    option.custom_rack_option.state_size = SCE_NGS2_CUSTOM_MASTERING_MIN_STATE_SIZE;
     option.max_channels = 8;
     option.max_inputs = 1;
     Ngs2ContextBufferInfo query{};
@@ -2541,7 +2542,9 @@ static uintptr_t CustomMastering(uintptr_t system, std::uint32_t channels) {
     Require(sceNgs2RackCreate(system, SCE_NGS2_RACK_ID_CUSTOM_MASTERING, &common, &info, &rack) == SCE_NGS2_OK);
     const auto voice = Voice(rack);
     Control(voice, SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_SETUP, Ngs2MasteringVoiceSetupParam{{}, channels, 0});
+#ifdef APS5_NGS2_PS4_LIBRARY
     Control(voice, SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_OUTPUT, Ngs2MasteringVoiceOutputParam{{}, 0, 0});
+#endif
     Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
     return voice;
 }
@@ -3149,6 +3152,7 @@ static void TestOddChannelCountsLikePs4() {
         common.max_matrices = 0;
         common.max_ports = 0;
         option.custom_rack_option.num_buffers = 1;
+        option.custom_rack_option.state_size = SCE_NGS2_CUSTOM_MASTERING_MIN_STATE_SIZE;
         option.max_channels = 8;
         option.max_inputs = 1;
         Ngs2ContextBufferInfo query{};
