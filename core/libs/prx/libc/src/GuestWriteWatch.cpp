@@ -742,6 +742,7 @@ public:
             if (self == _resolverThread.load(std::memory_order_acquire) || ownedBy(page, self) || (bypass != nullptr && bypass())) {
                 for (auto& trap : _traps)
                     if (trap.first <= page && page < trap.last) trap.open[(page - trap.first) / PageBytes] = 1;
+                _opened.store(true, std::memory_order_release);
                 ++_generation;
                 return ::mprotect(reinterpret_cast<void*>(page), PageBytes, PROT_READ | PROT_WRITE) == 0;
             }
@@ -765,6 +766,22 @@ public:
         slot->thread.store(0, std::memory_order_release);
         slot->state.store(Free, std::memory_order_release);
         return true;
+    }
+
+    void Rearm() {
+        if (!_opened.load(std::memory_order_acquire)) return;
+        const std::lock_guard lock(_lock);
+        _opened.store(false, std::memory_order_release);
+        for (auto it = _traps.begin(); it != _traps.end();) {
+            if (it->owner != 0 || closeOpened(*it)) {
+                ++it;
+                continue;
+            }
+            const auto released = std::move(*it);
+            it = _traps.erase(it);
+            _dropped.fetch_add(1, std::memory_order_release);
+            restore(released);
+        }
     }
 
     bool Awaits(pid_t thread) const {
@@ -1104,6 +1121,25 @@ private:
         return ++pageRetries <= PageRetries && ++retries <= UntrappedRetries;
     }
 
+    bool closeOpened(Trap& trap) {
+        bool all = true;
+        for (auto run = std::find(trap.open.begin(), trap.open.end(), 1); run != trap.open.end();) {
+            const auto stop = std::find(run, trap.open.end(), 0);
+            const auto first = trap.first + static_cast<std::uintptr_t>(run - trap.open.begin()) * PageBytes;
+            const auto last = trap.first + static_cast<std::uintptr_t>(stop - trap.open.begin()) * PageBytes;
+            if (::mprotect(reinterpret_cast<void*>(first), last - first, PROT_NONE) == 0) {
+                std::fill(run, stop, std::uint8_t{0});
+            } else {
+                for (auto page = first; page < last; page += PageBytes)
+                    if (!closed(page)) ::mprotect(reinterpret_cast<void*>(page), PageBytes, PROT_READ | PROT_WRITE);
+                all = false;
+            }
+            ++_generation;
+            run = std::find(stop, trap.open.end(), 1);
+        }
+        return all;
+    }
+
     void restore(const Trap& removed) {
         std::uintptr_t runStart = 0;
         std::uintptr_t runEnd = 0;
@@ -1174,6 +1210,7 @@ private:
     std::uint64_t _generation = 0;
     std::uint64_t _batches = 0;
     std::atomic<bool> _trapping{false};
+    std::atomic<bool> _opened{false};
     std::atomic<void (*)(std::uintptr_t, std::uintptr_t)> _resolver{nullptr};
     std::atomic<bool (*)()> _bypass{nullptr};
     std::once_flag _started;
@@ -2877,7 +2914,7 @@ void GuestWriteWatchReleaseReads_nid_postfix(std::uintptr_t address, std::size_t
 }
 
 void GuestWriteWatchRearmReadTraps_nid_postfix() {
-#if defined(APS5_WINDOWS_READ_TRAPS)
+#if defined(APS5_LINUX_READ_TRAPS) || defined(APS5_WINDOWS_READ_TRAPS)
     ReadTraps::Get().Rearm();
 #endif
 }
