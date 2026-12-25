@@ -77,6 +77,7 @@ ShaderBufferResource decodeBufferDescriptor(const DescriptorValue& value) {
     for (std::uint32_t i = 0; i < 4u; i++) {
         result.fields[i] = value.dwords[i];
     }
+    if (GcnGuestShaders()) result.fields[1] &= GcnBufferWord1Mask;
     return result;
 }
 
@@ -98,6 +99,10 @@ bool rawSintFormat(IrBufferFormat format) {
 
 bool rawFloat16Format(IrBufferFormat format) {
     return format == IrBufferFormat::Format16Float || format == IrBufferFormat::Format16_16Float || format == IrBufferFormat::Format16_16_16_16Float;
+}
+
+bool packedFloatFormat(IrBufferFormat format) {
+    return format == IrBufferFormat::Format11_11_10Float || format == IrBufferFormat::Format10_11_11Float;
 }
 
 bool nullImageDescriptor(const DescriptorValue& descriptor) {
@@ -358,8 +363,8 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     }
     const bool storage = base.resourceClass == ImageResourceClass::Storage;
     const bool table = base.table != NoTable;
-    if (decoded.cube && (storage || !base.sampledOnly) && descriptorIsShortCube(descriptor) && (storage || table || !base.shortCubeCompatible)) {
-        return rejectImage(PoisonReason::Dimension, "a cube descriptor with fewer than six slices is implemented only for sampling, mip-0 loads and dimension queries; stores, atomics and loads at a mip level through it are not implemented");
+    if (decoded.cube && (storage || !base.sampledOnly) && descriptorIsShortCube(descriptor) && (table || (gcn && storage) || !base.shortCubeCompatible)) {
+        return rejectImage(PoisonReason::Dimension, "a cube descriptor with fewer than six slices is not implemented for BY2 and BY4 accesses, for loads, stores, atomics and dimension queries through an image table, or for GCN stores, atomics and loads at a mip level");
     }
     decoded.fmask = IsFmaskTextureFormat(format);
     if (decoded.fmask && !base.fmaskCompatible) return rejectImage(PoisonReason::Fmask, "FMASK requires a direct 32-bit image load");
@@ -3857,7 +3862,7 @@ bool ResourceMaterializer::StorageReadCandidate(const ImageResource& storage, co
     if (storage.conversionFormat == IrBufferFormat::Invalid) return storage.numericClass == sampled.numericClass && (sampled.numericClass == IrTextureNumericClass::Uint || sampled.numericClass == IrTextureNumericClass::Float);
     if (storage.numericClass != IrTextureNumericClass::Uint) return false;
     if (sampled.numericClass == IrTextureNumericClass::Sint) return rawSintFormat(storage.conversionFormat);
-    return sampled.numericClass == IrTextureNumericClass::Float && rawFloat16Format(storage.conversionFormat);
+    return sampled.numericClass == IrTextureNumericClass::Float && (rawFloat16Format(storage.conversionFormat) || packedFloatFormat(storage.conversionFormat));
 }
 
 std::uint32_t ResourceMaterializer::VolumeGatherState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index) {

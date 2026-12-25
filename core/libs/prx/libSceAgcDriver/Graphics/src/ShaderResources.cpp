@@ -1273,7 +1273,9 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         return native;
     }
     CaptureTrace::Log("sampled-lookup address=%llx width=%u height=%u dcc=%llx", static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, static_cast<unsigned long long>(resource.dccAddress));
-    RequireNoMultisampleTarget(resource.baseAddress, guestBytes != 0 ? static_cast<std::size_t>(guestBytes) : (markClamped.clamped ? static_cast<std::size_t>(SurfaceGuestBytes(resource)) : 1u), "a texture read");
+    const auto readBytes = guestBytes != 0 ? static_cast<std::size_t>(guestBytes) : (markClamped.clamped ? static_cast<std::size_t>(SurfaceGuestBytes(resource)) : 1u);
+    PublishMultisampleColorUnderGpuRead_nid_no_patch(resource.baseAddress, readBytes);
+    RequireNoMultisampleTarget(resource.baseAddress, readBytes, "a texture read");
     if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->BoundKeptBytes();
     Require(!layerRows || !DepthSurfaceAt(resource.baseAddress), "sampling a native depth surface as a 1D array past maxImageArrayLayers is not implemented");
     if (auto depth = layerRows ? nullptr : DepthSurfaceTexture(context, words, resource, components)) {
@@ -1744,6 +1746,7 @@ std::shared_ptr<Texture> provedSampledLookup(const Context& context, SampledLook
         if (StorageTexture::AnyPendingOverlaps(range) || StorageTexture::PendingSerial() != serial) return nullptr;
         proof.pendingSerial = serial;
     }
+    PublishMultisampleColorUnderGpuRead_nid_no_patch(address, static_cast<std::size_t>(proof.surfaceBytes));
     if (GuestMemory::CollectWrites(address, bytes) == 0 || !GuestMemory::UnchangedSince(address, bytes, proof.record.generation)) return nullptr;
     RequireNoMultisampleTarget(address, static_cast<std::size_t>(proof.surfaceBytes), "a texture read");
     if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->BoundKeptBytes();
@@ -5643,6 +5646,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
     for (const auto& range : describedRanges) {
         if (!range.imageTable) {
             if (range.storedWords) claimStoredMultisampleMemory(context, DecodeTextureResource(*range.storedWords), range.bytes, range.storedMip);
+            PublishMultisampleColorUnderGpuRead_nid_no_patch(range.address, static_cast<std::size_t>(range.bytes));
             RequireNoMultisampleColorTarget(range.address, static_cast<std::size_t>(range.bytes), "a cached image access");
         }
         if (!cpuWriters) continue;
@@ -6677,10 +6681,11 @@ DescriptorCache::SetAllocation DescriptorCache::Allocate(VkDescriptorSetLayout l
     allocation.pNext = variableCount.has_value() ? &variableInfo : nullptr;
     allocation.descriptorSetCount = 1;
     allocation.pSetLayouts = &layout;
-    if (!fits) {
-        const auto same = std::find_if(kept.begin(), kept.end(), [&](const SetAllocation& set) {
-            return set.layout == layout && set.updateAfterBind == updateAfterBind && set.variableCount == variableCount && std::equal(set.sizes.begin(), set.sizes.end(), sizes.begin(), sizes.end(), [](const VkDescriptorPoolSize& a, const VkDescriptorPoolSize& b) { return a.type == b.type && a.descriptorCount == b.descriptorCount; });
-        });
+    const auto reusable = [&](const SetAllocation& set) {
+        return set.layout == layout && set.updateAfterBind == updateAfterBind && set.variableCount == variableCount && std::equal(set.sizes.begin(), set.sizes.end(), sizes.begin(), sizes.end(), [](const VkDescriptorPoolSize& a, const VkDescriptorPoolSize& b) { return a.type == b.type && a.descriptorCount == b.descriptorCount; });
+    };
+    const auto allocateDedicated = [&]() -> SetAllocation {
+        const auto same = std::find_if(kept.begin(), kept.end(), reusable);
         if (same != kept.end()) {
             dedicated.insert(same->pool);
             auto reused = std::move(*same);
@@ -6708,7 +6713,8 @@ DescriptorCache::SetAllocation DescriptorCache::Allocate(VkDescriptorSetLayout l
         ++stats.dedicatedPools;
         ++stats.sets;
         return created;
-    }
+    };
+    if (!fits) return allocateDedicated();
     auto& chain = updateAfterBind ? updateAfterBindPools : pools;
     for (std::size_t index = chain.size(); index != 0; --index) {
         auto& pool = chain[index - 1];
@@ -6732,7 +6738,16 @@ DescriptorCache::SetAllocation DescriptorCache::Allocate(VkDescriptorSetLayout l
     poolInfo.pPoolSizes = ChainPoolCreateSizes.data();
     chain.reserve(chain.size() + 1);
     VkDescriptorPool pool = VK_NULL_HANDLE;
-    Check(context.Function<PFN_vkCreateDescriptorPool>("vkCreateDescriptorPool")(context.device, &poolInfo, nullptr, &pool), "vkCreateDescriptorPool");
+    const auto created = context.Function<PFN_vkCreateDescriptorPool>("vkCreateDescriptorPool")(context.device, &poolInfo, nullptr, &pool);
+    if (updateAfterBind && (created == VK_ERROR_FRAGMENTATION || created == VK_ERROR_OUT_OF_DEVICE_MEMORY || created == VK_ERROR_OUT_OF_POOL_MEMORY)) {
+        std::erase_if(kept, [&](const SetAllocation& set) {
+            if (!set.updateAfterBind || reusable(set)) return false;
+            destroyPool(context.device, set.pool, nullptr);
+            return true;
+        });
+        return allocateDedicated();
+    }
+    Check(created, "vkCreateDescriptorPool");
     chain.push_back({pool});
     ++stats.pools;
     allocation.descriptorPool = pool;
@@ -7371,7 +7386,9 @@ std::shared_ptr<Texture> ShaderResources::fastTexture(ImageRecord& record) {
     // between the stages marks them uncompressed).
     const auto address = record.resource.baseAddress;
     const auto bytes = static_cast<std::size_t>(record.entryBytes);
-    RequireNoMultisampleColorTarget(address, static_cast<std::size_t>(record.guestBytes), "a texture read");
+    const auto surfaceBytes = std::max<std::size_t>(static_cast<std::size_t>(record.guestBytes), 1u);
+    PublishMultisampleColorUnderGpuRead_nid_no_patch(address, surfaceBytes);
+    RequireNoMultisampleColorTarget(address, surfaceBytes, "a texture read");
     if (DepthSurfaceAt(address) || !FlushDepthPlanes(address, bytes).empty()) return nullptr;
     const auto collected = GuestMemory::CollectWrites(address, bytes);
     if (collected == 0) return nullptr;
@@ -7734,6 +7751,10 @@ void ShaderResources::addSamplerTable(const ShaderRecompiler::DescriptorBinding&
                 const auto elementWords = std::span<const std::uint32_t, 4>(binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4u, 4u);
                 const bool integerBorder = binding.samplerIntegerBorder.at(element);
                 auto resource = DecodeSamplerResource(elementWords, false, false, integerBorder);
+                for (std::uint32_t axis = 0u; axis < 3u; ++axis) {
+                    const auto clamp = (elementWords[0] >> (axis * 3u)) & 7u;
+                    Require(clamp != 4u && clamp != 5u && clamp != 7u, "a sampler table entry using half-border or mirrored-border addressing needs guest border coordinate handling, which is not implemented");
+                }
                 resource.compareEnable = binding.samplerDepthCompare.at(element);
                 Sampler::Validate(context, resource);
                 Require(!Sampler::ShaderAppliesLodBias(resource), "a sampler table entry with a LOD bias beyond the sampler limit needs a per-entry shader bias, which is not implemented");
@@ -9361,13 +9382,19 @@ void ShaderResources::CompleteDrawUse(DrawUse& use) const {
 }
 
 void ShaderResources::BindDrawUse(VkCommandBuffer commands, VkPipelineLayout layout, const DrawUse* use) const {
-    if (use == nullptr || use->bindings == nullptr) {
-        Bind(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout);
-        return;
-    }
+    PrepareDrawUse(use);
+    RecordDrawUse(commands, layout, use);
+}
+
+void ShaderResources::PrepareDrawUse(const DrawUse* use) const {
     requireGuestBuffers();
-    const auto set = use->bindings->allocation.set;
-    const auto fragmentSet = use->bindings->fragmentAllocation.set;
+    if (use == nullptr || use->bindings == nullptr) prepareFaultSlot();
+}
+
+void ShaderResources::RecordDrawUse(VkCommandBuffer commands, VkPipelineLayout layout, const DrawUse* use) const {
+    const bool own = use == nullptr || use->bindings == nullptr;
+    const auto set = own ? _set : use->bindings->allocation.set;
+    const auto fragmentSet = own ? fragment.set : use->bindings->fragmentAllocation.set;
     if (set != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
     if (fragmentSet != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet, 1, &fragmentSet, 0, nullptr);
 }
@@ -9398,6 +9425,7 @@ void ShaderResources::requireGuestBuffers(std::span<const MovedBuffer> moved) co
         const auto address = override != moved.end() ? override->address : item.address;
         const auto bytes = override != moved.end() ? override->size : item.size;
         RequireNoResidentDepthRead_nid_no_patch(address, bytes, htileClear, true, item.written ? DepthReadCause::Write : DepthReadCause::Access);
+        PublishMultisampleColorUnderGpuRead_nid_no_patch(address, bytes);
         RequireNoMultisampleColorTarget(address, bytes, "a shader buffer access");
     }
 }
@@ -9605,10 +9633,11 @@ bool ShaderResources::DescriptorRangesOverlap(std::uint64_t address, std::size_t
     return guestMemory.DescriptorRangesOverlap(address, bytes, superseded);
 }
 
-void ShaderResources::RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out, bool dataWritten) const {
+void ShaderResources::RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out, bool dataWritten, bool unknownImageReads) const {
     out.clear();
     guestMemory.RunAccesses(out);
     if (usesBda) out.push_back({0, std::numeric_limits<std::uint64_t>::max(), Recorder::RunAccessWritten});
+    if (unknownImageReads) out.push_back(Recorder::RunAccessAnyImageRead);
     for (const auto& [image, written] : StorageImages()) {
         const auto handle = reinterpret_cast<std::uint64_t>(image);
         out.push_back({handle, handle + 1, Recorder::RunAccessImage | (written ? Recorder::RunAccessWritten : 0u)});

@@ -7,6 +7,7 @@
 #include "PipelineSpecialization.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
+#include <spirv/unified1/GLSL.std.450.h>
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -441,7 +442,8 @@ std::uint32_t boundElements(SpirvEmitterState& state, std::uint32_t block, std::
     const auto length = state.module.AllocateId();
     state.module.AddFunction(spv::OpArrayLength, TypeU32(state), length, block, 0u);
     if (!state.exactRobustLoads) return length;
-    return Select(state, TypeU32(state), nonzero(state, length), length, ConstantU32(state, addressableElements));
+    const auto last = Binary(state, spv::OpISub, TypeU32(state), length, ConstantU32(state, 1u));
+    return EmitAddU32(state, EmitGlsl<GLSLstd450UMin, IrType::U32>(state, last, ConstantU32(state, addressableElements - 1u)), ConstantU32(state, 1u));
 }
 
 std::uint32_t withoutWrap(SpirvEmitterState& state, std::uint32_t guest, std::uint32_t descriptorByte) {
@@ -608,7 +610,7 @@ std::uint32_t byteBuffers(SpirvEmitterState& state) {
     state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationDescriptorSet, state.fragmentDescriptorSet && stage == IrShaderStage::Pixel ? RuntimeAbi::FragmentDescriptorSet : RuntimeAbi::DescriptorSet);
     state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationBinding, NativeBinding(stage, DescriptorBindingKind::Buffers));
     state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationAliased);
-    if (state.storageBufferU64Variable == 0u && state.storageBufferCoherentVariable == 0u) state.module.AddAnnotation(spv::OpDecorate, state.storageBufferVariable, spv::DecorationAliased);
+    if (!state.program.Info().bdaWrites && state.storageBufferU64Variable == 0u && state.storageBufferCoherentVariable == 0u) state.module.AddAnnotation(spv::OpDecorate, state.storageBufferVariable, spv::DecorationAliased);
     if (state.requirements.coherentBuffers) state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationCoherent);
     state.storageBufferU8Variable = variable;
     return variable;

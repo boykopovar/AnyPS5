@@ -321,6 +321,7 @@ struct Context {
     std::mutex* settleQueueMutex = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties2 memoryProperties2 = nullptr;
     VkDeviceSize (*cacheReclaim)(VkDeviceSize bytes, bool newImage) = nullptr;
+    VkDeviceSize (*retainedImageReclaim)(const Context& context, VkDeviceSize bytes) = nullptr;
     static constexpr std::chrono::milliseconds FruitlessReclaimPause{100};
     std::shared_ptr<std::atomic<std::chrono::steady_clock::rep>> reclaimPausedUntil = std::make_shared<std::atomic<std::chrono::steady_clock::rep>>(0);
     RenderCache* renderCache = nullptr;
@@ -381,7 +382,6 @@ struct Context {
     std::uint32_t imageTableCapacity = 0;
     std::uint32_t samplerTableCapacity = 0;
     bool individuallyFreeDescriptorSets = false;
-    bool detileWordGroupsFaulty = false;
     bool hostImportsInHeapUsage = false;
     bool queryBatchesNeedFence = false;
     bool tessellationPipelineCache = true;
@@ -584,11 +584,22 @@ struct Context {
                 latched = true;
             }
         };
+        auto wanted = bytes + (report.usage > report.budget ? report.usage - report.budget : 0u);
+        if (retainedImageReclaim != nullptr) {
+            const auto released = retainedImageReclaim(*this, wanted);
+            if (released != 0) {
+                static std::atomic<std::uint64_t> releases{0}, releasedBytes{0};
+                const auto count = releases.fetch_add(1) + 1;
+                const auto total = releasedBytes.fetch_add(released) + released;
+                if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] %s: released %llu bytes of retained image memory for an allocation over the budget; %llu releases, %llu MiB in total\n", what, static_cast<unsigned long long>(released), static_cast<unsigned long long>(count), static_cast<unsigned long long>(total >> 20u));
+                if (released >= wanted || ReportedHeap(heap).Fits(bytes)) return type;
+                wanted -= released;
+            }
+        }
         if (cacheReclaim != nullptr) {
             const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
             if (now >= reclaimPausedUntil->load(std::memory_order_relaxed)) {
                 scope.skipped = false;
-                const auto wanted = bytes + (report.usage > report.budget ? report.usage - report.budget : 0u);
                 const auto released = cacheReclaim(wanted, true);
                 if (released >= wanted) return type;
                 if (released == 0) {
