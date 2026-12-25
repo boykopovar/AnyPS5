@@ -17973,6 +17973,25 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
                 const auto discarded = PipelineJournalTotals();
                 Require(discarded.loadedRecipes == 0 && discarded.loadedModules == 0, "a journal in previous format " + std::to_string(previousFormat) + " was loaded");
             }
+            {
+                std::ofstream file(journalFile, std::ios::binary | std::ios::trunc);
+                file.write(reinterpret_cast<const char*>(currentJournal.data()), static_cast<std::streamsize>(currentJournal.size()));
+                const std::array<char, 8> tornTail{};
+                file.write(tornTail.data(), tornTail.size());
+                file.close();
+                Require(file.good(), "cannot write the journal of another process with a torn tail");
+            }
+            auto shared = module(6);
+            shared.bindings.push_back(makeBinding(Role::GuestBuffers, 0, 1, std::vector<std::uint32_t>(4)));
+            const auto beforeShared = PipelineJournalTotals();
+            RecordComputePipeline(shared, false);
+            FlushPipelineJournal();
+            const auto afterShared = PipelineJournalTotals();
+            std::vector<std::byte> sharedJournal;
+            Require(ShaderRecompiler::ReadWholeFile(journalFile, sharedJournal), "cannot read the shared journal");
+            Require(afterShared.writeFailures == beforeShared.writeFailures && afterShared.recordedCompute == beforeShared.recordedCompute + 1, "the pipeline was not recorded into the journal another process started");
+            Require(sharedJournal.size() == currentJournal.size() + afterShared.writtenBytes - beforeShared.writtenBytes && std::ranges::equal(std::span(sharedJournal).first(currentJournal.size()), currentJournal),
+                    "the append replaced the journal another process started or kept its torn tail");
         }
         ClearCachedPipelines(context.device);
     }
@@ -18743,6 +18762,81 @@ void deferredRelinkAfterClearTests() {
     Require(mock.live == 0, "deferred relink after clear leaked Vulkan objects");
 }
 
+void setJournalEnvironment(const std::filesystem::path& directory) {
+#ifdef _WIN32
+    _putenv_s("ANYPS5_NO_SHADER_CACHE", "0");
+    _wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", directory.c_str());
+    _putenv_s("APS5_NO_PIPELINE_JOURNAL", "0");
+    _putenv_s("APS5_PIPELINE_JOURNAL_THREADS", "1");
+#else
+    setenv("ANYPS5_NO_SHADER_CACHE", "0", 1);
+    setenv("ANYPS5_SHADER_CACHE_DIR", directory.string().c_str(), 1);
+    setenv("APS5_NO_PIPELINE_JOURNAL", "0", 1);
+    setenv("APS5_PIPELINE_JOURNAL_THREADS", "1", 1);
+#endif
+}
+
+void startAbsentJournal() {
+    std::filesystem::create_directories(AgcDriver::Graphics::PipelineJournalPath().parent_path());
+    const auto replay = AgcDriver::Graphics::StartPipelineJournalReplay({}, 0x5eed'0000'0000'0003ull, {});
+    Require(replay != nullptr, "the replay of the absent journal did not start");
+    replay->Wait();
+    Require(!std::filesystem::exists(AgcDriver::Graphics::PipelineJournalPath()), "the journal exists before a process recorded a pipeline");
+}
+
+ShaderRecompiler::PipelineIdentity recordJournalModule(std::uint32_t salt) {
+    using namespace AgcDriver::Graphics;
+    ShaderRecompiler::RecompileResult result{};
+    result.runtimeAbiVersion = ShaderRecompiler::RuntimeAbi::Version;
+    result.spirv = {0x07230203u, 0x00010300u, salt, 1u, 0u};
+    const auto before = PipelineJournalTotals();
+    RecordComputePipeline(result, false);
+    FlushPipelineJournal();
+    const auto after = PipelineJournalTotals();
+    Require(after.recordedCompute == before.recordedCompute + 1 && after.writeFailures == before.writeFailures, "the compute pipeline was not recorded");
+    return DescribedPipelineIdentity(result);
+}
+
+void pipelineJournalSharedStartPeer() {
+    startAbsentJournal();
+    static_cast<void>(recordJournalModule(1u));
+}
+
+void pipelineJournalSharedStartTests(const std::string& program) {
+    using namespace AgcDriver::Graphics;
+    const auto root = std::filesystem::temp_directory_path() / ("aps5-pipeline-journal-shared-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(root);
+    struct Cleanup {
+        std::filesystem::path directory;
+        ~Cleanup() {
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup{root};
+    setJournalEnvironment(root);
+    startAbsentJournal();
+    const auto path = PipelineJournalPath();
+    Require(std::system(("\"" + program + "\" --pipeline-journal-shared-start-peer").c_str()) == 0, "the other process did not record its pipeline");
+    std::vector<std::byte> started;
+    Require(ShaderRecompiler::ReadWholeFile(path, started) && !started.empty(), "cannot read the journal the other process started");
+    {
+        std::ofstream file(path, std::ios::binary | std::ios::app);
+        const std::array<char, 8> tornTail{};
+        file.write(tornTail.data(), tornTail.size());
+        file.close();
+        Require(file.good(), "cannot append a torn tail to the journal of the other process");
+    }
+    const auto before = PipelineJournalTotals();
+    const auto identity = recordJournalModule(2u);
+    const auto written = PipelineJournalTotals().writtenBytes - before.writtenBytes;
+    std::vector<std::byte> shared;
+    Require(ShaderRecompiler::ReadWholeFile(path, shared) && shared.size() >= started.size() && std::ranges::equal(std::span(shared).first(started.size()), started),
+            "the append replaced the journal the other process started");
+    Require(shared.size() == started.size() + written, "the append kept the torn tail of the other process");
+    const auto recipes = ReadJournalPipelineRecipes(path);
+    Require(recipes && recipes->keys.size() == 2 && std::ranges::any_of(recipes->keys, [&](const auto& key) { return key.first == identity; }), "the shared journal does not hold the pipelines of both processes");
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     _putenv_s("APS5_PIN_WAIT_MS", "200");
@@ -18889,6 +18983,15 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--command-batch-fence-failure") {
             commandBatchFenceFailureTests();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-journal-shared-start-peer") {
+            pipelineJournalSharedStartPeer();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-journal-shared-start") {
+            pipelineJournalSharedStartTests(argv[0]);
+            std::puts("pipeline journal shared start tests passed");
             return 0;
         }
         if (argc == 2 && (std::string_view(argv[1]) == "--pipeline-journal" || std::string_view(argv[1]) == "--pipeline-journal-long-paths" || std::string_view(argv[1]) == "--pipeline-journal-extended-paths")) {
