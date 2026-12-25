@@ -8519,6 +8519,89 @@ void verifyAdjustedTableSamplerDword3() {
     expectFailure([&] { static_cast<void>(GetResourcePlan(TableRequest(mixed, userData))); }, "GetSamplerResource dword 0 is not a valid runtime value", "adjusted table sampler: an image_sample sharing an image_sample_a's table S# whose dword 3 holds a ballot was accepted");
 }
 
+void verifyAdjustedCarriedSampler() {
+    using namespace ShaderRecompiler;
+    static TableTexture texture;
+    alignas(4096) static TableGuest guest;
+    std::fill(guest.heap.begin(), guest.heap.end(), std::array<std::uint32_t, 8>{});
+    guest.heap[0] = TableT(texture.bytes.data(), TableFormat8888UNorm, TableType2D);
+    guest.heap[1] = guest.heap[0];
+    FillTableSrt(guest, guest.heap.data(), 32u, 4u);
+    const auto userData = TableUserData(guest);
+    constexpr std::uint32_t Plain = 0xf09c0f08u;
+    constexpr std::uint32_t Adjusted = 0xf0800f09u;
+    const std::array<std::uint32_t, 5> adjustment{0x7d8a0080u, 0x8720ff6au, 0x000000ffu, 0x8f208c20u, 0x880b200bu};
+    const auto loop = [&](bool beforeSample, bool afterRead, std::uint32_t sample) {
+        std::vector<std::uint32_t> code{0xf4080100u, 0xfa000000u, 0xf4080300u, 0xfa000020u, 0xf4080700u, 0xfa000030u, 0xbe910380u, 0xf42c0502u, 0xfa000040u, 0xbf068180u};
+        const auto header = code.size();
+        const std::uint32_t skipped = 5u + (beforeSample ? 5u : 0u);
+        code.insert(code.end(), {0x9310a011u, 0xbf840000u | skipped, 0xbf8cc07fu});
+        if (beforeSample) code.insert(code.end(), adjustment.begin(), adjustment.end());
+        code.insert(code.end(), {sample, 0x00450000u, 0xe0700000u, 0x80070000u, 0xf42c0502u, 0x20000000u, 0xf4280202u, 0x20000000u, 0xbf8cc07fu});
+        if (afterRead) code.insert(code.end(), adjustment.begin(), adjustment.end());
+        code.insert(code.end(), {0x80118111u, 0xbf0a8211u});
+        const auto back = static_cast<std::uint32_t>(code.size() + 1u - header);
+        code.insert(code.end(), {0xbf850000u | (0x10000u - back), 0xbf810000u});
+        return code;
+    };
+    const auto planned = [](const RecompileRequest& request, const std::string& name) {
+        try {
+            return GetResourcePlan(request);
+        } catch (const std::runtime_error& error) {
+            throw std::runtime_error(name + " was refused: " + error.what());
+        }
+    };
+    const auto requirePlanned = [&](const RecompileRequest& request, std::optional<std::size_t> buffers, const std::string& name) {
+        const auto resources = planned(request, name);
+        const auto& plan = *resources;
+        require(plan.info.samplers.size() == 1u && plan.info.samplers[0].table != NoTable && plan.descriptorSources.at(plan.info.samplers[0].source).tableColumn.has_value(), (name + " was not planned through a sampler table").c_str());
+        require(!buffers || plan.info.buffers.size() == *buffers, (name + " registered a table descriptor read as a buffer read").c_str());
+        return plan.info.buffers.size();
+    };
+    const auto requireCompiled = [](const RecompileRequest& request, const std::string& name) {
+        const auto compiled = CompileTable(request);
+        require(!compiled.result->spirv.empty() && TableBinding(*compiled.result, DescriptorRole::ImageTable) != nullptr, (name + " did not compile through the image table").c_str());
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+        static_cast<void>(ValidateAndOptimizeSpirv(compiled.result->spirv, request.target.vulkanVersion, request.target.spirvVersion));
+#endif
+    };
+    const auto plain = loop(false, false, Plain);
+    const auto carriedBuffers = requirePlanned(TableRequest(plain, userData), std::nullopt, "carried sampler: an unadjusted S# read on the previous loop iteration");
+    for (const auto& [beforeSample, afterRead, place] : {std::tuple{true, false, "before the sample"}, std::tuple{false, true, "after the read"}, std::tuple{true, true, "after the read and before the sample"}}) {
+        const auto name = std::string("carried sampler: an S# read on the previous loop iteration and adjusted ") + place;
+        const auto adjusted = loop(beforeSample, afterRead, Adjusted);
+        const auto request = TableRequest(adjusted, userData);
+        requirePlanned(request, carriedBuffers, name);
+        requireCompiled(request, name);
+        const auto refused = loop(beforeSample, afterRead, Plain);
+        expectFailure([&] { static_cast<void>(GetResourcePlan(TableRequest(refused, userData))); }, "GetSamplerResource dword 0 is not a valid runtime value", (name + " was accepted for a sample that does not ignore the reserved bits").c_str());
+    }
+
+    const auto nested = [&](bool joined, bool adjusted, std::uint32_t sample) {
+        std::vector<std::uint32_t> code{0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf40c0900u, 0xfa000030u, 0x8f108302u, 0xf4200444u, 0x20000000u, 0xf4200504u, 0x20000004u, 0x8f128411u, 0x8f148414u, 0xf4240b02u, 0x24000008u, 0xf4080616u, 0xfa0000a0u};
+        if (joined) code.insert(code.end(), {0xbf06801cu, 0xbf850003u, 0xf428080cu, 0x28000000u, 0xbf820002u});
+        code.insert(code.end(), {0xf428080cu, 0x28000000u});
+        if (adjusted) code.insert(code.end(), {0x7d8a0080u, 0x872eff6au, 0x000000ffu, 0x8f2e8c2eu, 0x88232e23u});
+        code.insert(code.end(), {sample, 0x01090401u, 0xe0700000u, 0x80070400u, 0xbf810000u});
+        return code;
+    };
+    const auto nestedRequest = [&](const std::vector<std::uint32_t>& code) {
+        auto request = TableRequest(code, userData, 64u);
+        request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {true, false, false}, false, 1u};
+        return request;
+    };
+    const auto nestedPlain = nested(false, false, Plain);
+    const auto nestedBuffers = requirePlanned(nestedRequest(nestedPlain), std::nullopt, "nested sampler: an unadjusted S# behind a runtime V#");
+    const auto nestedAdjusted = nested(false, true, Adjusted);
+    requirePlanned(nestedRequest(nestedAdjusted), nestedBuffers, "nested sampler: an adjusted S# behind a runtime V#");
+    const auto nestedRefused = nested(false, true, Plain);
+    expectFailure([&] { static_cast<void>(GetResourcePlan(nestedRequest(nestedRefused))); }, "GetSamplerResource dword 0 is not a valid runtime value", "nested sampler: a plain sample dropped a ballot from the reserved bits of dword 3");
+    for (const bool adjusted : {false, true}) {
+        const auto joined = nested(true, adjusted, adjusted ? Adjusted : Plain);
+        expectFailure([&] { static_cast<void>(GetResourcePlan(nestedRequest(joined))); }, "GetSamplerResource dword 0 is not a valid runtime value", "nested sampler: an S# joined from two arms behind a runtime V# was planned as a table");
+    }
+}
+
 void verifyAdjustedSamplerWaterfall() {
     using namespace ShaderRecompiler;
     namespace Abi = ImageTableAbi;
@@ -17818,6 +17901,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--adjusted-sampler-waterfall") {
             verifyAdjustedSamplerWaterfall();
             std::cout << "Adjusted sampler waterfall passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--adjusted-carried-sampler") {
+            verifyAdjustedCarriedSampler();
+            std::cout << "Adjusted samplers read behind a loop guard or a runtime V# are planned through their table\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--evaluable-adjusted-sampler") {
