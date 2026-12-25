@@ -16,6 +16,7 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -330,6 +331,32 @@ void FinishWhileProviderBlockedTest() {
     starter.join();
     Require(returned, "Finish blocked while the game metadata lock was held");
     Require(Contains(Read(collector.ReportPath()), "\"kind\": \"assert\""), "the report of the assertion was not written");
+}
+
+void StartDoesNotWaitForGameTest() {
+    Directory executable, user;
+    std::promise<void> loaded;
+    const auto calls = std::make_shared<std::atomic<int>>(0);
+    auto settings = SettingsFor(executable.path, user.path, IdA);
+    settings.game = [calls, ready = loaded.get_future().share()] {
+        RunReport::GameInfo game;
+        if (++*calls == 1) {
+            ready.wait();
+        } else {
+            game.titleId = "PPSA12345";
+        }
+        return game;
+    };
+    RunReport::Collector collector(std::move(settings));
+    const auto begin = std::chrono::steady_clock::now();
+    const bool started = collector.Start();
+    collector.NoteGame();
+    const auto elapsed = std::chrono::steady_clock::now() - begin;
+    loaded.set_value();
+    collector.Finish(RunReport::Exit::Abort, {RunReport::Kind::Assert, RunReport::Reason::Crash, std::nullopt}, std::nullopt);
+    Require(started, "the collector did not start");
+    Require(elapsed < std::chrono::milliseconds(900), "loading waited for a game provider that cannot answer yet");
+    Require(*calls == 2 && Contains(Read(collector.ReportPath()), "\"titleId\": \"PPSA12345\""), "a registration during a read did not read the game again");
 }
 
 void CleanFinishReadsGameOnceTest() {
@@ -1851,6 +1878,7 @@ int main(int argc, char** argv) {
         Run("canary", CanaryTests);
         Run("flag-from-temporary", FlagFromTemporaryTest);
         Run("finish-while-provider-blocked", FinishWhileProviderBlockedTest);
+        Run("start-does-not-wait-for-game", StartDoesNotWaitForGameTest);
         Run("clean-finish-reads-game-once", CleanFinishReadsGameOnceTest);
         Run("parent-link", ParentLinkTest);
         Run("privacy-isolated", PrivacyIsolatedTest);

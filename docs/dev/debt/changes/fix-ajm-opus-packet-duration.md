@@ -1,0 +1,4 @@
+# libSceAjm.native
+
+## change [AJM Opus decoder]
+- [AJM Opus decoder](../../../core/libs/prx/libSceAjm.native/src/Ajm.cpp) (libSceAjm.native, codec 24) - the 12 initialize bytes and the little-endian `u16` packet length come from The Smurfs Dreams (`2, 48000, 0`), Lost Soul Aside (`4, 48000, 1`) and NHL 27 (PPSA34063, `1, 48000, 255`). The third word is taken as the mapping family, as in [KytyPS5](https://github.com/KytyPS5/KytyPS5/blob/984cfcebd141b211aa9e0a8cde63b0ebe652d07a/src/libs/ajm/opus_decoder.h#L11-L15). Family 1 uses [libopus' surround stream counts](https://github.com/xiph/opus/blob/v1.5.2/src/opus_multistream_encoder.c#L47-L55), with channels output in WAVE order instead of Vorbis order. That layout and order, family 255 with one channel as one mono stream, and the invalid family-0 channel count result are not verified on a console. Other rates and families throw.
