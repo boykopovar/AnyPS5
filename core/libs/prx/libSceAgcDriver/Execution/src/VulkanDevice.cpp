@@ -7162,25 +7162,42 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         recordStep(PhaseRecordDataRefresh);
     }
     const Graphics::Recorder::IndirectSite indirectSite{record.programAddress, record.shader != nullptr && record.shader->program != nullptr ? record.shader->program->variantId : 0, arguments, GuestMemory::GpuLockThreadTag()};
-    std::shared_ptr<Graphics::Buffer> threadArguments;
-    if (record.threadGroup != std::array<std::uint32_t, 3>{}) {
-        const bool readsLimit = record.shader->program->dispatchThreadLimit;
-        const auto bound = readsLimit ? resources.boundShaderData(*record.shader, record.bindings.get()) : std::nullopt;
+    std::shared_ptr<Graphics::Buffer> copiedArguments;
+    const std::uint32_t foldThreads = split ? 0u : record.shader->program->groupFoldThreads;
+    const bool threadDimensions = record.threadGroup != std::array<std::uint32_t, 3>{};
+    const bool readsCounts = record.shader->program->dispatchGroupCount;
+    if (threadDimensions || readsCounts) {
+        const bool readsLimit = threadDimensions && record.shader->program->dispatchThreadLimit;
+        const auto bound = readsLimit || readsCounts ? resources.boundShaderData(*record.shader, record.bindings.get()) : std::nullopt;
         const auto data = bound.has_value() ? bound->buffer : VK_NULL_HANDLE;
         const auto limitDword = record.shader->program->imageMetadataDword;
         Graphics::Require(!readsLimit || (data != VK_NULL_HANDLE && limitDword >= 3), "Vulkan dispatch: a thread-dimension dispatch has no ShaderData thread limit");
+        Graphics::Require(!readsCounts || data != VK_NULL_HANDLE, "Vulkan dispatch: an indirect dispatch has no ShaderData group counts");
+        const VkDeviceSize countsByte = readsCounts ? bound->offset + static_cast<VkDeviceSize>(record.shader->program->dispatchGroupCountDword) * sizeof(std::uint32_t) : 0;
         const VkDeviceSize limitByte = readsLimit ? bound->offset + static_cast<VkDeviceSize>(limitDword - 3) * sizeof(std::uint32_t) : 0;
-        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-        if (argumentImport != nullptr) {
-            threadArguments = std::make_shared<Graphics::Buffer>(context, 24, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-            Graphics::Require(recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), threadArguments->DeviceAddress(), &record.threadGroup, &indirectSite), "Vulkan dispatch: thread-dimension indirect arguments need the argument kernel");
-            const VkBufferCopy limit{12, limitByte, 12};
-            if (readsLimit) context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, threadArguments->Handle(), data, 1, &limit);
-            threadArgsComputed = true;
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT | (readsCounts ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0u), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        bool countsCopied = false;
+        if (argumentImport != nullptr && argumentImport->address != 0) {
+            auto copied = std::make_shared<Graphics::Buffer>(context, 32, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            const bool recorded = recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), copied->DeviceAddress(), threadDimensions ? &record.threadGroup : nullptr, &indirectSite, foldThreads);
+            Graphics::Require(recorded || !threadDimensions, "Vulkan dispatch: thread-dimension indirect arguments need the argument kernel");
+            if (recorded) {
+                const VkBufferCopy limit{12, limitByte, 12};
+                if (readsLimit) context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, copied->Handle(), data, 1, &limit);
+                const VkBufferCopy counts{24, countsByte, 8};
+                countsCopied = readsCounts && foldThreads != 0;
+                if (countsCopied) context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, copied->Handle(), data, 1, &counts);
+                threadArgsComputed = true;
+                copiedArguments = std::move(copied);
+            }
         } else if (readsLimit) {
             context.Resolved(&Graphics::DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, data, limitByte, sizeof(record.threadLimit), record.threadLimit.data());
         }
-        if (readsLimit && bound->snapshot == nullptr) resources.forgetShaderDataWords(*record.shader);
+        if (readsCounts && !countsCopied) {
+            constexpr std::array<std::uint32_t, 2> unfolded{};
+            context.Resolved(&Graphics::DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, data, countsByte, sizeof(unfolded), unfolded.data());
+        }
+        if (bound.has_value() && bound->snapshot == nullptr) resources.forgetShaderDataWords(*record.shader);
         covered = 0;
         refreshedOnly = priorCovered;
     }
@@ -7233,14 +7250,14 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     VkBuffer indirectBuffer = argumentImport != nullptr ? argumentImport->buffer : VK_NULL_HANDLE;
     VkDeviceSize indirectOffset = argumentImport != nullptr ? Graphics::HostImportOffset(*argumentImport, arguments) : 0;
     std::weak_ptr<Graphics::Buffer> checkedArguments;
-    if (threadArguments != nullptr) {
-        indirectBuffer = threadArguments->Handle();
+    if (copiedArguments != nullptr) {
+        indirectBuffer = copiedArguments->Handle();
         indirectOffset = 0;
-        checkedArguments = threadArguments;
-        recorder.Keep(std::move(threadArguments));
+        checkedArguments = copiedArguments;
+        recorder.Keep(std::move(copiedArguments));
     } else if (argumentImport != nullptr && argumentImport->address != 0) {
-        auto checked = std::make_shared<Graphics::Buffer>(context, 12, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        if (recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), checked->DeviceAddress(), nullptr, &indirectSite)) {
+        auto checked = std::make_shared<Graphics::Buffer>(context, 32, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        if (recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), checked->DeviceAddress(), nullptr, &indirectSite, foldThreads)) {
             indirectBuffer = checked->Handle();
             indirectOffset = 0;
             checkedArguments = checked;

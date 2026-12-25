@@ -11,6 +11,7 @@
 #include <iostream>
 #include <new>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -22,9 +23,13 @@ using ShaderRecompiler::ShaderStage;
 
 constexpr std::uint32_t Threads = 64;
 constexpr std::size_t BlockBytes = 65536;
+constexpr std::uint32_t FoldedColumns = 2;
+constexpr std::uint32_t FoldedCapacity = FoldedColumns * 65536u;
 std::uint32_t* Output = nullptr;
+alignas(256) std::array<std::uint32_t, FoldedCapacity> GroupOutput{};
 
 alignas(256) constexpr std::array<std::uint32_t, 5> StoreCode{0x34020082u, 0x7e040287u, 0xe0701000u, 0x80010201u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 10> GroupCode{0x8f0a8109u, 0x800a080au, 0x8f0b9009u, 0x880b080bu, 0x7e02020bu, 0x7e04020au, 0x34040482u, 0xe0701000u, 0x80010102u, 0xbf810000u};
 
 std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t count) {
     const auto address = reinterpret_cast<std::uintptr_t>(data);
@@ -36,9 +41,15 @@ std::optional<std::array<std::uint32_t, 3>> OverLimit(const std::uint32_t* limit
         if (limit[axis] == 0xffffffffu) continue;
         std::array<std::uint32_t, 3> groups{1u, 1u, 1u};
         groups[axis] = limit[axis] + 1u;
+        if (axis != 0) groups[0] = limit[0];
         return groups;
     }
     return std::nullopt;
+}
+
+bool Folds(const std::array<std::uint32_t, 3>& groups, const std::uint32_t* limit) {
+    const auto total = static_cast<std::uint64_t>(groups[0]) * groups[1] * groups[2];
+    return total <= limit[0] && total <= 0x7fffffffu && total * Threads <= 0xffffffffu;
 }
 
 std::string Text(const std::array<std::uint32_t, 3>& groups) {
@@ -65,6 +76,55 @@ int Run(AgcDriver::VulkanDevice& device, std::uint32_t* block, std::array<std::u
     const auto outcome = device.DispatchIndirect(result,reinterpret_cast<std::uintptr_t>(block + slot * 64), {}, reinterpret_cast<std::uintptr_t>(code.data()));
     if (wait) device.WaitIdle();
     return outcome.cpuReason;
+}
+
+int RunFolded(AgcDriver::VulkanDevice& device, std::uint32_t* block, std::array<std::uint32_t, 3> groups, std::span<std::uint32_t> output, bool threadDimensions) {
+    std::fill(output.begin(), output.end(), 0xdeadbeefu);
+    std::memcpy(block, groups.data(), sizeof(groups));
+    std::vector<std::uint32_t> userData(8, 0u);
+    const auto descriptor = BufferDescriptor(output.data(), static_cast<std::uint32_t>(output.size()));
+    std::copy(descriptor.begin(), descriptor.end(), userData.begin() + 4);
+    const std::span<const std::uint32_t> code(GroupCode);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+    ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0, {true, true, false}, false, 1};
+    compute.groupFold = true;
+    if (threadDimensions) compute.partialThreads = {~0u, ~0u, ~0u};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+        {64, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, threadDimensions ? 0u : 128u}
+    };
+    request.useCache = false;
+    const auto result = ShaderRecompiler::Recompile(request);
+    const std::array<std::uint32_t, 3> threadGroup = threadDimensions ? std::array<std::uint32_t, 3>{Threads, 1u, 1u} : std::array<std::uint32_t, 3>{};
+    const auto outcome = device.DispatchIndirect(result, reinterpret_cast<std::uintptr_t>(block), {}, reinterpret_cast<std::uintptr_t>(code.data()), nullptr, nullptr, threadGroup);
+    device.WaitIdle();
+    return outcome.cpuReason;
+}
+
+void RequireFold(AgcDriver::VulkanDevice& device, std::uint32_t* block) {
+    const auto* limit = device.WorkGroupCountLimit();
+    const std::array<std::uint32_t, 3> folded{FoldedColumns, limit[1] + 1u, 1u};
+    const auto total = static_cast<std::uint64_t>(folded[0]) * folded[1];
+    if (limit[1] == 0xffffffffu || total > FoldedCapacity || !Folds(folded, limit)) {
+        std::printf("indirect dispatch fold: skipped, %s groups do not fit the test buffer or the device's X limit %u\n", Text(folded).c_str(), limit[0]);
+        return;
+    }
+    const auto output = std::span(GroupOutput).first(static_cast<std::size_t>(total));
+    const auto check = [&](const std::string& what) {
+        for (std::uint32_t group = 0; group < output.size(); ++group) {
+            const auto expected = ((group / FoldedColumns) << 16u) | (group % FoldedColumns);
+            Require(output[group] == expected, what + ": group " + std::to_string(group) + " of " + Text(folded) + " stored " + std::to_string(output[group]) + ", expected " + std::to_string(expected));
+        }
+        Require(Recorder::TakeIndirectFault().empty(), what + ": groups that ran were reported");
+    };
+    Require(RunFolded(device, block, folded, output, false) == 0, "indirect dispatch fold: the counts left the GPU path");
+    check("indirect dispatch fold");
+    const std::array<std::uint32_t, 3> threads{FoldedColumns * Threads - 1u, folded[1], 1u};
+    Require(RunFolded(device, block, threads, output, true) == 0, "indirect dispatch fold: the thread counts left the GPU path");
+    check("indirect dispatch fold of " + Text(threads) + " threads");
+    std::printf("folded: %s groups\n", Text(folded).c_str());
 }
 
 void RequireOutput(std::uint32_t value, const std::string& what) {
@@ -124,6 +184,13 @@ bool Report(AgcDriver::VulkanDevice& device, std::uint32_t* block, const std::ar
     Run(device, block, {1u, 1u, 1u});
     Require(Recorder::TakeIndirectFault().empty(), "indirect dispatch limit: one group after a report was reported");
     RequireOutput(7u, "with one group after a report");
+    const std::array<std::uint32_t, 3> foldedYz{1u, device.WorkGroupCountLimit()[1] + 1u, 1u};
+    if (foldedYz[1] != 0u && Folds(foldedYz, device.WorkGroupCountLimit())) {
+        Run(device, block, foldedYz);
+        Require(Recorder::TakeIndirectFault().empty(), "indirect dispatch limit: " + Text(foldedYz) + " groups, which run folded, were reported");
+        RequireOutput(7u, "with folded " + Text(foldedYz) + " groups");
+    }
+    RequireFold(device, block);
     return true;
 }
 
@@ -156,6 +223,7 @@ int main(int argc, char** argv) {
                 Require(Recorder::TakeIndirectFault().empty(), "indirect dispatch limit: " + Text(*over) + " groups were reported without APS5_CHECK_GPU_INDIRECT");
                 Require(Run(*device, block, {1u, 1u, 1u}) == 0, "indirect dispatch limit: valid counts left the GPU path");
                 RequireOutput(7u, "with one group");
+                RequireFold(*device, block);
             }
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

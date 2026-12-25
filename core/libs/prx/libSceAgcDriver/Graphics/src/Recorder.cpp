@@ -3233,7 +3233,7 @@ void Recorder::EndGpuTiming(std::uint32_t index, std::uint64_t bytes) {
 
 namespace {
 
-constexpr std::uint32_t DispatchArgumentPushBytes = 56;
+constexpr std::uint32_t DispatchArgumentPushBytes = 64;
 AgcDriver::Mutex indirectFaultMutex;
 std::string latchedIndirectFault;
 std::atomic<bool> indirectFaultLatched{false};
@@ -3302,7 +3302,7 @@ bool Recorder::DispatchArgumentsReady() {
     return dispatchArgumentState > 0;
 }
 
-bool Recorder::RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const std::array<std::uint32_t, 3>* threadGroup, const IndirectSite* site) {
+bool Recorder::RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const std::array<std::uint32_t, 3>* threadGroup, const IndirectSite* site, std::uint32_t foldThreads) {
     constexpr std::uint32_t PushBytes = DispatchArgumentPushBytes;
     if (!DispatchArgumentsReady()) return false;
     recordBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -3326,7 +3326,9 @@ bool Recorder::RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress
         std::array<std::uint32_t, 4> limits;
         std::array<std::uint32_t, 4> group;
         VkDeviceAddress fault;
-    } parameters{source, arguments, {limit[0], limit[1], limit[2], threadGroup != nullptr ? 1u : 0u}, {1u, 1u, 1u, siteIndex}, fault};
+        std::uint32_t foldThreads;
+        std::uint32_t padding;
+    } parameters{source, arguments, {limit[0], limit[1], limit[2], threadGroup != nullptr ? 1u : 0u}, {1u, 1u, 1u, siteIndex}, fault, foldThreads, 0u};
     if (threadGroup != nullptr) std::copy(threadGroup->begin(), threadGroup->end(), parameters.group.begin());
     static_assert(sizeof(parameters) == PushBytes);
     function(cmdPushConstants, "vkCmdPushConstants")(commands, dispatchArgumentLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, PushBytes, &parameters);
