@@ -5574,7 +5574,7 @@ bool StorageTexture::keysFillMatches(std::uint64_t address, std::size_t bytes, b
 
 bool StorageTexture::keysReplacedByClear() const {
     const auto keyCount = DccKeyBytes(guestBytes);
-    if (keyCount == 0 || keyCount != DccKeyCount(descriptor, guestBytes) || keyProof.generation == 0 || keyProof.keys != uploadedKeys || !GuestMemory::GpuMutex().HeldByThisThread()) return false;
+    if (keyCount == 0 || keyProof.generation == 0 || keyProof.keys != uploadedKeys || !GuestMemory::GpuMutex().HeldByThisThread()) return false;
     if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(descriptor.dccAddress, keyCount)) return false;
     if (!GuestMemory::CpuWroteSince(descriptor.dccAddress, keyCount, keyProof.generation)) return false;
     const auto keys = ReadDccKeys(descriptor.dccAddress, guestBytes);
