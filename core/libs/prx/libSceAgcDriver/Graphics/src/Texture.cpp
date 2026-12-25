@@ -5543,6 +5543,7 @@ void StorageTexture::MarkDirty() {
         RequireDccKeysWritableForFirstWrite();
         if (!keysReplacedByClear()) MarkDccUncompressed(context, descriptor.dccAddress, guestBytes, DccKeyCount(descriptor, guestBytes));
         uploadedKeys = DccKeys::Uncompressed;
+        holdsKeyClear = true;
     }
     markLayersPending(0, trackedLayers);
 }
@@ -5965,6 +5966,7 @@ void StorageTexture::reconcilePending() {
     std::lock_guard lock(pending.mutex);
     const bool any = anyLayerPending();
     if (!any) {
+        holdsKeyClear = false;
         forgetDrawn();
         pendingSnapshot = {};
         std::fill(pendingSnapshotHeld.begin(), pendingSnapshotHeld.end(), false);
@@ -10264,12 +10266,13 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     // Store only the kept ranges' blocks that changed, so concurrent CPU writes to untouched texels
     // survive; `original` follows for the stored layers (the others' guest bytes are unchanged).
     const auto current = host.Bytes();
+    const auto refusesSince = holdsKeyClear ? std::numeric_limits<std::uint64_t>::max() : decidedAt;
     for (const auto& [from, to] : stores) {
         for (auto at = from; at < to;) {
             const auto next = std::min(to, (at & ~(block - 1)) + block);
             const auto offset = static_cast<std::size_t>(at - descriptor.baseAddress);
             const auto length = static_cast<std::size_t>(next - at);
-            if (GuestMemory::WriteChangedCommittedIfCpuUnchanged(at, current.subspan(offset, length), std::span<const std::byte>(original).subspan(offset, length), decidedAt)) std::memcpy(original.data() + offset, current.data() + offset, length);
+            if (GuestMemory::WriteChangedCommittedIfCpuUnchanged(at, current.subspan(offset, length), std::span<const std::byte>(original).subspan(offset, length), refusesSince)) std::memcpy(original.data() + offset, current.data() + offset, length);
             else skippedLayer[std::min<std::uint32_t>(trackedLayers - 1, static_cast<std::uint32_t>((at - descriptor.baseAddress) / trackedLayerBytes))] = true;
             at = next;
         }
