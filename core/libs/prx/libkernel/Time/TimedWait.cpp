@@ -1125,10 +1125,10 @@ void SleepUntil(std::uint64_t deadlineNanos) {
 #endif
 }
 
-bool SleepNanosUnlessChanged(std::uint64_t nanos, const std::atomic<std::uint64_t>& counter, std::uint64_t observed) {
+bool SleepNanosUnlessChanged(std::uint64_t nanos, const std::atomic<std::uint64_t>& counter, std::uint64_t observed, [[maybe_unused]] std::uint64_t requestedNanos) {
     const std::uint64_t deadlineNanos = NowNanos() + nanos;
 #ifdef _WIN32
-    if (Coarse() || nanos < SHORT_SLEEP_NANOS) {
+    if (Coarse() || requestedNanos < SHORT_SLEEP_NANOS) {
         SleepNanos(nanos);
         return false;
     }

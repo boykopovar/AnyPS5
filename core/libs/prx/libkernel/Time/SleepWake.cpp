@@ -54,7 +54,7 @@ bool Sleep(std::uint64_t nanos, Request& request) {
         }
         if (state.earlyWakes < EARLY_WAKES_PER_RUN) {
             state.sleeping = true;
-            early = TimedWait::SleepNanosUnlessChanged(nanos, completions, *request.observed);
+            early = TimedWait::SleepNanosUnlessChanged(nanos, completions, *request.observed, request.nanos);
             state.sleeping = false;
             if (early) ++state.earlyWakes;
             woken = true;

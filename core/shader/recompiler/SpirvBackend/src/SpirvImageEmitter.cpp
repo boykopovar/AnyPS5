@@ -1898,7 +1898,7 @@ StorageReadAlias StorageReadAliasFor(SpirvEmitterState& state, const ImageEmitAc
     if (alias.image == NoTable || alias.image >= info.runtimeImageModes.size()) return {};
     const auto& modes = info.runtimeImageModes[alias.image];
     for (std::uint32_t index = 0u; index < modes.size(); ++index) {
-        if ((formatless || modes[index].atomic64) && ResourceMaterializer::StorageReadCandidate(modes[index], access.image)) alias.modes.push_back(index);
+        if ((formatless || modes[index].atomic) && ResourceMaterializer::StorageReadCandidate(modes[index], access.image)) alias.modes.push_back(index);
     }
     return alias;
 }
@@ -1930,9 +1930,19 @@ std::uint32_t StorageReadTexel(SpirvEmitterState& state, std::uint32_t image, co
         state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), loaded, low, high, ConstantU32(state, 0u), ConstantU32(state, 1u));
         return loaded;
     }
-    state.module.EmitCapability(spv::CapabilityStorageImageReadWithoutFormat);
+    if (!mode.atomic) state.module.EmitCapability(spv::CapabilityStorageImageReadWithoutFormat);
     const auto raw = state.module.AllocateId();
     state.module.AddFunction(spv::OpImageRead, ImageVectorType(state, mode.numericClass, 4), raw, descriptor, coord);
+    if (mode.atomic) {
+        if (numericClass == IrTextureNumericClass::Uint) return raw;
+        if (numericClass == IrTextureNumericClass::Sint) return Unary(state, spv::OpBitcast, ImageVectorType(state, numericClass, 4), raw);
+        const auto word = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), word, raw, 0u);
+        const auto zero = ConstantF32Value(state, 0.0f);
+        const auto texel = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, ImageVectorType(state, numericClass, 4), texel, Unary(state, spv::OpBitcast, TypeF32(state), word), zero, zero, ConstantF32Value(state, 1.0f));
+        return texel;
+    }
     if (mode.conversionFormat == IrBufferFormat::Invalid || (numericClass == IrTextureNumericClass::Uint && GetImageFormatInfo(mode.conversionFormat).packedBitfield)) return raw;
     const auto format = GetFormatInfo(mode.conversionFormat);
     const bool sint = numericClass == IrTextureNumericClass::Sint;
