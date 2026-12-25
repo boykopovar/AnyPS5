@@ -3344,9 +3344,10 @@ std::atomic<std::uint32_t>& RegisterReadLogsOpen() {
 }
 
 bool SplitsAlternateAlpha(const State& state) {
-    for (std::size_t index = 0; index < state.colors.size() && index < state.blends.size(); ++index) {
-        const auto& blend = state.blends[index];
-        if (state.colors[index].componentMapping != 0xecu || !blend.blendEnable) continue;
+    for (const auto& color : state.colors) {
+        if (color.componentMapping != 0xecu || color.exportIndex >= state.blends.size()) continue;
+        const auto& blend = state.blends[color.exportIndex];
+        if (!blend.blendEnable) continue;
         if (blend.srcColorBlendFactor != blend.srcAlphaBlendFactor || blend.dstColorBlendFactor != blend.dstAlphaBlendFactor || blend.colorBlendOp != blend.alphaBlendOp) return true;
     }
     return false;
