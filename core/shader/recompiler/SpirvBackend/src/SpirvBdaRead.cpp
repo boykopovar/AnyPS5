@@ -126,6 +126,7 @@ std::uint32_t EmitBdaByteLoop(SpirvEmitterState& state, std::uint32_t address, s
 }
 
 std::uint32_t EmitBdaBytes(SpirvEmitterState& state, std::uint32_t address, std::uint32_t bytes, std::uint32_t instruction, std::uint32_t accessMask) {
+    if ((accessMask & spv::MemoryAccessVolatileMask) != 0u) EmitCoherentLoadBarrier(state);
     if (bytes == 1u) return EmitBdaByte(state, address, instruction, accessMask);
     return EmitBdaByteLoop(state, address, ConstantU32(state, bytes), instruction, accessMask);
 }
@@ -636,6 +637,7 @@ std::array<std::uint32_t, 4> EmitAnchoredBdaRead(SpirvEmitterState& state, const
         const auto byteType = state.module.Type(spv::OpTypeInt, 8u, 0u);
         const auto bytePointer = TypePointer(state, spv::StorageClassPhysicalStorageBuffer, byteType);
         auto value = ConstantU32(state, 0u);
+        if (coherent) EmitCoherentLoadBarrier(state);
         for (std::uint32_t byte = 0; byte < bytes; ++byte) {
             const auto element = byte == 0u ? translated : Binary(state, spv::OpIAdd, u64, translated, BdaConstant(state, byte));
             const auto pointer = state.module.AllocateId();
@@ -683,6 +685,7 @@ std::uint32_t EmitBdaReadBytes(SpirvValueEmitContext& ctx, const IrValue& inst, 
     const auto overflow = Binary(state, spv::OpUGreaterThan, TypeBool(state), address, Binary(state, spv::OpISub, u64, BdaConstant(state, std::numeric_limits<std::uint64_t>::max()), Unary(state, spv::OpUConvert, u64, bytes)));
     EmitIfCondition(state, overflow, [&] { RecordBdaFault(state, address, bytes, instruction, BdaAbi::FaultReason::Overflow); });
     StopBdaInvocationIf(state, overflow);
+    if (BdaCoherent(state, inst)) EmitCoherentLoadBarrier(state);
     return EmitBdaByteLoop(state, address, bytes, instruction, BdaAccessMask(state, inst));
 }
 

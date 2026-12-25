@@ -307,16 +307,19 @@ bool CoherentLoadNeedsBarrier(SpirvEmitterState& state) {
     return state.coherentLoopLoadBarriers && InLoop(state);
 }
 
+void EmitCoherentLoadBarrier(SpirvEmitterState& state) {
+    if (!CoherentLoadNeedsBarrier(state)) return;
+    const auto semantics = static_cast<std::uint32_t>(spv::MemorySemanticsAcquireReleaseMask) | static_cast<std::uint32_t>(spv::MemorySemanticsWorkgroupMemoryMask);
+    state.module.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, semantics));
+}
+
 void EmitCoherentLoad(SpirvEmitterState& state, std::uint32_t value, std::uint32_t pointer, std::uint32_t memoryAccess) {
     static const bool atomicLoads = std::getenv("APS5_COHERENT_ATOMIC_LOADS") != nullptr;
     if (atomicLoads) {
         state.module.AddFunction(spv::OpAtomicLoad, TypeU32(state), value, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u));
         return;
     }
-    if (CoherentLoadNeedsBarrier(state)) {
-        const auto semantics = static_cast<std::uint32_t>(spv::MemorySemanticsAcquireReleaseMask) | static_cast<std::uint32_t>(spv::MemorySemanticsWorkgroupMemoryMask);
-        state.module.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, semantics));
-    }
+    EmitCoherentLoadBarrier(state);
     state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer, memoryAccess);
 }
 

@@ -146,6 +146,7 @@ std::uint32_t EmitValueOrZero(SpirvEmitterState& state, std::uint32_t condition,
 std::uint32_t LdsStorageDwords(const SpirvEmitterState& state);
 bool LoadsSelectable(const SpirvEmitterState& state, const MemoryResourceAccess& access);
 bool CoherentLoadNeedsBarrier(SpirvEmitterState& state);
+void EmitCoherentLoadBarrier(SpirvEmitterState& state);
 void EmitCoherentLoad(SpirvEmitterState& state, std::uint32_t value, std::uint32_t pointer, std::uint32_t memoryAccess);
 std::uint32_t GuardedElementIndex(SpirvEmitterState& state, const MemoryResourceAccess& access, std::uint32_t condition, std::uint32_t index);
 std::uint32_t EmitStorageBufferElementPointer(SpirvEmitterState& state, const MemoryResourceAccess& access, std::uint32_t index, std::uint32_t pointerType);
