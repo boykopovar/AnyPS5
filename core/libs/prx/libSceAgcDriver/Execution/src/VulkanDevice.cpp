@@ -3384,7 +3384,7 @@ VulkanDevice::PipelineWarmTotals VulkanDevice::WarmPipelineJournal() {
         state->warmStarted = true;
         if (!state->warmStop.stop_requested()) {
             Graphics::PipelineJournalHooks hooks{[this](const ShaderRecompiler::RecompileResult& shader, bool pushConstants, std::stop_token stop) { return warmComputePipeline(shader, pushConstants, stop); }, true};
-            state->journalReplay = Graphics::StartPipelineJournalReplay(graphicsContext(), Graphics::PipelineJournalDeviceFingerprint(state->properties), std::move(hooks));
+            state->journalReplay = Graphics::StartPipelineJournalReplay(graphicsContext(), JournalDeviceFingerprint(), std::move(hooks));
         }
         replay = state->journalReplay;
     }
