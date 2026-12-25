@@ -16,8 +16,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
@@ -148,15 +150,65 @@ const bool g_observerRegistered = [] {
     return true;
 }();
 
+struct WaitStateLock {
+    std::mutex& mutex;
+#ifndef _WIN32
+    std::optional<TimedWait::DeliveryDeferral> deferral{};
+#endif
+
+    void lock() {
+#ifndef _WIN32
+        deferral.emplace();
+#endif
+        mutex.lock();
+    }
+
+    void unlock() {
+        mutex.unlock();
+#ifndef _WIN32
+        deferral.reset();
+        TimedWait::DeliverDeferred();
+#endif
+    }
+};
+
+struct KsemWaiterExit {
+    std::shared_ptr<Ksem>* owner;
+    bool* cleaned;
+};
+
+void ReleaseKsemWaiterOnThreadExit(void* raw) {
+    auto* context = static_cast<KsemWaiterExit*>(raw);
+    std::shared_ptr<Ksem> ksem = std::move(*context->owner);
+    if (!ksem) return;
+    *context->cleaned = true;
+    std::lock_guard lock(ksem->lock);
+    --ksem->waiters;
+    if (ksem->count > 0 && ksem->waiters > 0) ksem->available.NotifyOne();
+}
+
 int Wait(std::intptr_t id, bool once, const KernelTimespec* abstime) {
-    const auto ksem = Find(id);
+    auto ksem = Find(id);
     if (!ksem) return Fail(GuestEinval);
-    std::unique_lock lock(ksem->lock);
+    WaitStateLock stateLock{ksem->lock};
+    std::unique_lock lock(stateLock);
     if (ksem->dead.load()) return Fail(GuestEinval);
     ksem->accessed = Timestamp();
     if (ksem->count == 0) {
         if (once) return Fail(GuestEagain);
         ++ksem->waiters;
+        bool cleanedUp = false;
+        struct WaiterGuard {
+            Ksem* ksem;
+            bool* cleaned;
+            ~WaiterGuard() {
+                if (*cleaned) return;
+                --ksem->waiters;
+            }
+        } waiterGuard{ksem.get(), &cleanedUp};
+        KsemWaiterExit exitContext{&ksem, &cleanedUp};
+        TimedWait::ThreadExitCleanup exitCleanup;
+        exitCleanup.Register(ReleaseKsemWaiterOnThreadExit, &exitContext);
         bool ready = true;
         if (abstime == nullptr) {
             ksem->available.Wait(lock, [&] { return ksem->count > 0; });
@@ -179,7 +231,7 @@ int Wait(std::intptr_t id, bool once, const KernelTimespec* abstime) {
                 ksem->available.WaitUntil(lock, TimedWait::DeadlineNanos(usec));
             }
         }
-        --ksem->waiters;
+        exitCleanup.Unregister();
         if (!ready) return Fail(GuestEtimedout);
     }
     --ksem->count;
