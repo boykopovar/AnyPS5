@@ -219,6 +219,8 @@ void TestLargeItems() {
     for (std::int32_t index = 0; index < 6; ++index) {
         items[index].key = 6 - index;
         items[index].tag = index;
+        for (std::size_t byte = 0; byte < sizeof(items[index].padding); ++byte)
+            items[index].padding[byte] = static_cast<unsigned char>(index * 31 + byte + 1);
     }
     std::int32_t status = 0;
     uprv_sortArray_nid_postfix(items, 6, sizeof(LargeItem), CompareLargeKeys, nullptr, 1, &status);
@@ -226,6 +228,10 @@ void TestLargeItems() {
     for (std::int32_t index = 0; index < 6; ++index)
         Require(items[index].key == index + 1 && items[index].tag == 5 - index,
                 "sortArray large items: the stable order and payload survive the one-item chunk path");
+    for (std::int32_t index = 0; index < 6; ++index)
+        for (std::size_t byte = 0; byte < sizeof(items[index].padding); ++byte)
+            Require(items[index].padding[byte] == static_cast<unsigned char>(items[index].tag * 31 + byte + 1),
+                    "sortArray large items: every byte of each item is moved");
 }
 
 }
