@@ -7,6 +7,7 @@
 #include <bitset>
 #include <cstdint>
 #include <initializer_list>
+#include <map>
 #include <utility>
 
 namespace ShaderRecompiler {
@@ -61,11 +62,13 @@ public:
     void SyncVectorWindow(bool toWindow) { ir.SyncVectorWindow(toWindow); }
     void TranslateCodeTableLoad(const RdnaInstruction& instruction, const ControlFlowGraph::CodeTableLoad& table);
     void TranslateUnlinkedCall(const RdnaInstruction& instruction);
+    bool TranslateSelectedTargetLiteral(const RdnaInstruction& instruction, const SplitStateAbi::Plan& plan);
     void TranslateSplitState(const SplitStateAbi::Plan& plan, const SplitStateAbi::Point& point);
     IrValue* ReadOperand(const RdnaOperand& operand, IrType type) { return readOperand(operand, type); }
     void WriteOperand(const RdnaOperand& operand, IrValue* value) { writeOperand(operand, value); }
 
 private:
+    std::map<std::uint32_t, std::uint32_t> selectedTargetOffsets;
     struct AddressOperands {
         IrValue* resource = nullptr;
         IrValue* low = nullptr;

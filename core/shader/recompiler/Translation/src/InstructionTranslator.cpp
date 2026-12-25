@@ -929,6 +929,7 @@ IrProgram InstructionTranslator::Translate(const RdnaProgram& decoded, const Con
             const auto& instruction = decoded.instructions[index];
             if (index != cfgBlock.instructionBegin) splitPoints(decoded.instructions[index - 1u].programCounter, true);
             splitPoints(instruction.programCounter, false);
+            if (options.splitState != nullptr && context.TranslateSelectedTargetLiteral(instruction, *options.splitState)) return;
             if (isCodeTableLoad(cfg, instruction.programCounter)) {
                 const auto table = std::find_if(cfg.codeTableLoads.begin(), cfg.codeTableLoads.end(), [&](const auto& entry) { return entry.programCounter == instruction.programCounter; });
                 if (table == cfg.codeTableLoads.end()) throw std::runtime_error("missing shader code table values");

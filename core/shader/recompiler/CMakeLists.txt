@@ -397,6 +397,7 @@ function(add_shader_recompiler target runtimeTarget)
             SplitStateAbi::TotalSlots
             SplitStateAbi::TargetSlot
             SplitStateAbi::SlotCount
+            SplitStateAbi::Decode
             LoadStamp
             StoreStamp
             WriteFileAtomically

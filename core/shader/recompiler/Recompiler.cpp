@@ -384,6 +384,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         splitState.plan.points = splitState.points;
         splitState.plan.registers = splitState.registers;
         splitState.plan.assumed = splitState.assumed;
+        splitState.plan.targetLiterals = splitState.targetLiterals;
         translateOptions.splitState = &splitState.plan;
     }
     auto program = translator.Translate(decoded, cfg, translateOptions);

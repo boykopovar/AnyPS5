@@ -172,6 +172,10 @@ std::uint32_t SplitStateElement(SpirvEmitterState& state, std::uint32_t slot) {
 }
 
 void EmitLoadSplitState(SpirvValueEmitContext& ctx, const IrValue& inst) {
+    if (const IrValue* slot = inst.Argument(0)->Resolve(); slot->HasImmediate() && (slot->ImmediateU32() & SplitStateAbi::HeaderSlotFlag) != 0u) {
+        ctx.Define(inst, LoadSplitStateWord(ctx.state, ConstantU32(ctx.state, slot->ImmediateU32() & ~SplitStateAbi::HeaderSlotFlag)));
+        return;
+    }
     ctx.Define(inst, LoadSplitStateWord(ctx.state, SplitStateElement(ctx.state, ctx.Arg(inst, 0u))));
 }
 

@@ -1466,7 +1466,7 @@ std::uint32_t branchWord(std::uint32_t opcode, std::size_t from, std::size_t to,
     return opcode | (static_cast<std::uint32_t>(offset) & 0xffffu);
 }
 
-std::vector<std::uint32_t> expandProgramCounterReads(std::span<const std::uint32_t> code, std::uint64_t address) {
+std::vector<std::uint32_t> expandProgramCounterReads(std::span<const std::uint32_t> code, std::uint64_t address, std::vector<std::uint32_t>& literals) {
     constexpr auto Inside = std::numeric_limits<std::size_t>::max();
     std::vector<RdnaInstruction> instructions;
     std::vector<std::size_t> moved(code.size() + 1u, Inside);
@@ -1492,6 +1492,7 @@ std::vector<std::uint32_t> expandProgramCounterReads(std::span<const std::uint32
         if (instruction.op == RdnaOpcode::SGetpcB64) {
             const auto value = address + instruction.programCounter + 4u;
             const auto reg = instruction.destination.reg;
+            literals.push_back(static_cast<std::uint32_t>(expanded.size()));
             expanded.insert(expanded.end(), {0xbe8003ffu | (reg << 16u), static_cast<std::uint32_t>(value), 0xbe8003ffu | ((reg + 1u) << 16u), static_cast<std::uint32_t>(value >> 32u)});
             continue;
         }
@@ -1823,6 +1824,7 @@ LinkedCalls LinkCalls(const RdnaProgram& program, std::span<const UserDataCall> 
     const auto end = instructionEndProgramCounter(program.instructions.back()) / 4u;
     std::vector<std::uint32_t> linked(program.code.begin(), program.code.begin() + end);
     std::vector<std::uint32_t> fallbacks;
+    std::vector<std::uint32_t> literals;
     const auto callWord = [&](std::uint32_t programCounter, const char* kind) {
         const auto index = instructionIndexOfProgramCounter(program, programCounter);
         if (index == InvalidControlFlowId || program.instructions[index].op != RdnaOpcode::SSwappcB64 || program.instructions[index].wordCount != 1u) {
@@ -1846,7 +1848,8 @@ LinkedCalls LinkCalls(const RdnaProgram& program, std::span<const UserDataCall> 
         const auto original = linked[word];
         const auto count = callees.size();
         std::vector<std::vector<std::uint32_t>> codes;
-        for (const auto& callee : callees) codes.push_back(expandProgramCounterReads(callee.code, callee.target));
+        std::vector<std::vector<std::uint32_t>> readers(count);
+        for (std::size_t callee = 0; callee < count; ++callee) codes.push_back(expandProgramCounterReads(callees[callee].code, callees[callee].target, readers[callee]));
         const auto relays = 2u * (tableCalls.size() - call - 1u);
         std::vector<std::size_t> path;
         for (const auto& [position, block] : stations) path.push_back(position + 2u * (call - block - 1u));
@@ -1873,8 +1876,10 @@ LinkedCalls LinkCalls(const RdnaProgram& program, std::span<const UserDataCall> 
         for (std::size_t callee = 0; callee < count; ++callee) {
             for (const bool sccOne : {false, true}) {
                 const auto next = sccOne ? one(callee + 1u) : segments[callee + 1u];
+                literals.push_back(static_cast<std::uint32_t>(linked.size() * 4u) | SplitStateAbi::TargetCompareLow);
                 linked.insert(linked.end(), {0xbf07ff00u | table.targetRegister, static_cast<std::uint32_t>(callees[callee].target)});
                 branch(0xbf850000u, next);
+                literals.push_back(static_cast<std::uint32_t>(linked.size() * 4u) | SplitStateAbi::TargetCompareHigh);
                 linked.insert(linked.end(), {0xbf07ff00u | (table.targetRegister + 1u), static_cast<std::uint32_t>(callees[callee].target >> 32u)});
                 branch(0xbf850000u, next);
                 if (sccOne) linked.push_back(0xbf068080u);
@@ -1882,6 +1887,10 @@ LinkedCalls LinkCalls(const RdnaProgram& program, std::span<const UserDataCall> 
             }
             linked.push_back(0xbb000001u | (table.linkRegister << 16u));
             branch(0xbf820000u, back(callee));
+            for (const auto reader : readers[callee]) {
+                literals.push_back(static_cast<std::uint32_t>((linked.size() + reader) * 4u) | SplitStateAbi::TargetAddressLow);
+                literals.push_back(static_cast<std::uint32_t>((linked.size() + reader + 2u) * 4u) | SplitStateAbi::TargetAddressHigh);
+            }
             linked.insert(linked.end(), codes[callee].begin(), codes[callee].end());
             station();
         }
@@ -1893,7 +1902,7 @@ LinkedCalls LinkCalls(const RdnaProgram& program, std::span<const UserDataCall> 
         branch(0xbf820000u, back(count));
     }
     linked.push_back(0xbf9f0000u);
-    return {std::move(linked), std::move(fallbacks)};
+    return {std::move(linked), std::move(fallbacks), std::move(literals)};
 }
 
 namespace {
@@ -2368,9 +2377,9 @@ void replaceInstruction(std::vector<std::uint32_t>& words, const RdnaProgram& pr
     words[programCounter / 4u] = word;
 }
 
-SplitTableCallProgram splitProgram(std::vector<std::uint32_t> code, const TableCall& call, std::span<const std::uint32_t> vectors, std::uint64_t selectedTarget, std::initializer_list<SplitStateAbi::Point> points) {
+SplitTableCallProgram splitProgram(std::vector<std::uint32_t> code, const TableCall& call, std::span<const std::uint32_t> vectors, std::uint64_t selectedTarget, std::initializer_list<SplitStateAbi::Point> points, std::span<const std::uint32_t> literals = {}) {
     const std::vector<SplitStateAbi::Point> stored(points);
-    return {std::move(code), SplitStateAbi::Encode({stored, vectors, static_cast<std::uint32_t>(vectors.size()), call.targetRegister, selectedTarget})};
+    return {std::move(code), SplitStateAbi::Encode({stored, vectors, static_cast<std::uint32_t>(vectors.size()), call.targetRegister, selectedTarget, {}, literals})};
 }
 
 }
@@ -2406,7 +2415,7 @@ SplitTableCallPrograms BuildSplitTableCallPrograms(const RdnaProgram& program, c
         for (const auto fallback : linked.fallbacks) linked.code[fallback / 4u] = NopWord;
         programs.callees.push_back(splitProgram(std::move(linked.code), call, vectors, callee.target, {
             {split.exitProgramCounter, false, Action::SaveSelected, Area::Exit},
-        }));
+        }, linked.targetLiterals));
     }
     auto resume = words;
     replaceInstruction(resume, program, split.callProgramCounter, NopWord);
@@ -2584,9 +2593,9 @@ void leaveBeforeCallees(std::vector<std::uint32_t>& code, std::uint32_t linkedWo
 
 namespace {
 
-SplitTableCallProgram continuationProgram(std::vector<std::uint32_t> code, const TableCallContinuationFrame& frame, std::uint64_t selected, std::initializer_list<SplitStateAbi::Point> points, std::span<const std::uint32_t> assumed = {}) {
+SplitTableCallProgram continuationProgram(std::vector<std::uint32_t> code, const TableCallContinuationFrame& frame, std::uint64_t selected, std::initializer_list<SplitStateAbi::Point> points, std::span<const std::uint32_t> assumed = {}, std::span<const std::uint32_t> literals = {}) {
     const std::vector<SplitStateAbi::Point> stored(points);
-    return {std::move(code), SplitStateAbi::Encode({stored, frame.continuation.registers, frame.slots, frame.call.targetRegister, selected, assumed})};
+    return {std::move(code), SplitStateAbi::Encode({stored, frame.continuation.registers, frame.slots, frame.call.targetRegister, selected, assumed, literals})};
 }
 
 }
@@ -2662,7 +2671,7 @@ SplitTableCallProgram BuildTableCallContinuationCallee(const TableCallContinuati
         {frame.startStub * 4u, false, Action::LoadTarget, Area::Exit},
         {frame.go * 4u, false, Action::LoadState, Area::Exit},
         {frame.returnProgramCounter, false, Action::SaveState, Area::Exit},
-    }, frame.continuation.assumed);
+    }, frame.continuation.assumed, linked.targetLiterals);
 }
 
 SplitTableCallPrograms BuildTableCallContinuation(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, const TableCallContinuation& continuation) {

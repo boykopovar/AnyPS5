@@ -495,6 +495,58 @@ void TranslationContext::vPermlane16B32(const RdnaInstruction& inst, bool x16) {
     writeRawU32(inst.destination, result);
 }
 
+bool TranslationContext::TranslateSelectedTargetLiteral(const RdnaInstruction& decoded, const SplitStateAbi::Plan& plan) {
+    using namespace SplitStateAbi;
+    static const bool enabled = std::getenv("APS5_NO_SPLIT_RUNTIME_TARGET") == nullptr;
+    if (!enabled || plan.selectedTarget == 0u || decoded.wordCount != 2u) return false;
+    const auto recorded = std::ranges::find_if(plan.targetLiterals, [&](std::uint32_t literal) { return (literal & ~TargetLiteralKindMask) == decoded.programCounter; });
+    if (recorded == plan.targetLiterals.end()) return false;
+    const auto kind = *recorded & TargetLiteralKindMask;
+    RdnaInstruction inst = decoded;
+    inst.destination = destinationOperand(decoded);
+    currentOpcode = inst.op;
+    currentProgramCounter = inst.programCounter;
+    currentInstruction = &inst;
+    const auto word = inst.rawWords[0];
+    const auto literal = inst.rawWords[1];
+    const auto targetLow = static_cast<std::uint32_t>(plan.selectedTarget);
+    const auto targetHigh = static_cast<std::uint32_t>(plan.selectedTarget >> 32u);
+    const auto header = [&](std::uint32_t dword) -> IrValue& { return ir.Emit(IrOpcode::LoadSplitState, IrType::U32, {&ir.Constant(HeaderSlotFlag | dword)}); };
+    const auto compare = [&](std::uint32_t reg, std::uint32_t dword) {
+        IrValue& value = ir.GetScalarReg(static_cast<ScalarReg>(reg));
+        emitCompareResult(inst, IrU1(ir.INotEqual(value, header(dword))), true, false);
+        return true;
+    };
+    const auto mismatch = [&] { return std::runtime_error("the split part's target literal at program counter " + std::to_string(decoded.programCounter) + " is not the instruction the builder recorded"); };
+    if (kind == TargetCompareLow) {
+        if (word != (0xbf07ff00u | plan.targetRegister) || literal != targetLow) throw mismatch();
+        return compare(plan.targetRegister, SelectedTargetDword);
+    }
+    if (kind == TargetCompareHigh) {
+        if (word != (0xbf07ff00u | (plan.targetRegister + 1u)) || literal != targetHigh) throw mismatch();
+        return compare(plan.targetRegister + 1u, SelectedTargetDword + 1u);
+    }
+    if ((word & 0xff80ffffu) != 0xbe8003ffu) throw mismatch();
+    const auto reg = (word >> 16u) & 0x7fu;
+    if (kind == TargetAddressLow) {
+        const auto offset = literal - targetLow;
+        selectedTargetOffsets[reg + 1u] = offset;
+        IrValue& low = ir.IAdd(header(SelectedTargetDword), ir.Constant(offset));
+        writeOperand(inst.destination, &low);
+        return true;
+    }
+    const auto pending = selectedTargetOffsets.find(reg);
+    if (pending == selectedTargetOffsets.end()) throw mismatch();
+    const auto offset = pending->second;
+    selectedTargetOffsets.erase(pending);
+    if (literal != static_cast<std::uint32_t>((plan.selectedTarget + offset) >> 32u)) throw mismatch();
+    IrValue& baseLow = header(SelectedTargetDword);
+    IrValue& carry = ir.Select(ir.ULessThan(ir.IAdd(baseLow, ir.Constant(offset)), baseLow), ir.Constant(1u), ir.Constant(0u));
+    IrValue& high = ir.IAdd(header(SelectedTargetDword + 1u), carry);
+    writeOperand(inst.destination, &high);
+    return true;
+}
+
 void TranslationContext::TranslateSplitState(const SplitStateAbi::Plan& plan, const SplitStateAbi::Point& point) {
     using namespace SplitStateAbi;
     const auto base = AreaBase(point.area, plan.vectorCount);
@@ -521,8 +573,10 @@ void TranslationContext::TranslateSplitState(const SplitStateAbi::Plan& plan, co
         return;
     }
     case Action::SaveSelected: {
-        IrValue& low = ir.IEqual(load(target), ir.Constant(static_cast<std::uint32_t>(plan.selectedTarget)));
-        IrValue& high = ir.IEqual(load(target + 1u), ir.Constant(static_cast<std::uint32_t>(plan.selectedTarget >> 32u)));
+        static const bool enabled = std::getenv("APS5_NO_SPLIT_RUNTIME_TARGET") == nullptr;
+        const bool runtimeTarget = enabled && !plan.targetLiterals.empty();
+        IrValue& low = ir.IEqual(load(target), runtimeTarget ? load(HeaderSlotFlag | SelectedTargetDword) : ir.Constant(static_cast<std::uint32_t>(plan.selectedTarget)));
+        IrValue& high = ir.IEqual(load(target + 1u), runtimeTarget ? load(HeaderSlotFlag | (SelectedTargetDword + 1u)) : ir.Constant(static_cast<std::uint32_t>(plan.selectedTarget >> 32u)));
         saveVectors(ir.LogicalAnd(low, high));
         return;
     }

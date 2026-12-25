@@ -1,4 +1,5 @@
 #include "ControlFlow/RequestSerializer.hpp"
+#include "SplitStateAbi.hpp"
 #include "PipelineSpecialization.hpp"
 
 #include <algorithm>
@@ -199,6 +200,24 @@ void VerifyTessellationInstancePatches() {
     Require(ShaderRecompiler::TessellationInstancePatches(request) == 4u);
 }
 
+}
+
+std::vector<std::uint8_t> Version69Bytes(std::vector<std::uint8_t> bytes) {
+    Require(bytes.size() > 4u && bytes[4] == 86u);
+    const auto replay = ShaderRecompiler::RequestSerializer{}.Deserialize(EncodeBase64(bytes));
+    const std::ptrdiff_t barycentrics = replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics ? 1 : 0;
+    bytes.erase(bytes.end() - 3 - barycentrics, bytes.end() - barycentrics);
+    bytes[4] = 69u;
+    return bytes;
+}
+
+std::vector<std::uint8_t> Version68Bytes(std::vector<std::uint8_t> bytes) {
+    Require(bytes.size() > 4u && bytes[4] == 69u);
+    const auto replay = ShaderRecompiler::RequestSerializer{}.Deserialize(EncodeBase64(bytes));
+    const std::size_t barycentrics = replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics ? 1u : 0u;
+    bytes.erase(bytes.end() - static_cast<std::ptrdiff_t>(1u + barycentrics));
+    bytes[4] = 68u;
+    return bytes;
 }
 
 std::vector<std::uint8_t> Version67Bytes(std::vector<std::uint8_t> bytes) {
@@ -1419,11 +1438,30 @@ void VerifySplitState() {
     request.target.meshInlineFunctions = true;
     const auto encoded = serializer.Serialize(request);
     auto bytes = DecodeBase64(encoded);
-    Require(bytes[4] == 68u);
+    Require(bytes[4] == 86u && bytes[bytes.size() - 4u] == 0u && bytes[bytes.size() - 3u] == 0u && bytes[bytes.size() - 2u] == 1u && bytes.back() == 0u);
+    ShaderRecompiler::RecompileRequest planned{};
+    const std::vector<std::uint32_t> withoutLiterals{1u, 14u, 0x20000u, 0u, 0x100u, 1u, 0x100u, 0u, 0u, 0u, 0u};
+    planned.context.splitState = withoutLiterals;
+    const auto version69 = Version69Bytes(DecodeBase64(serializer.Serialize(planned)));
+    const auto version68 = Version68Bytes(version69);
+    const auto version67 = Version67Bytes(version68);
+    const std::vector<std::uint32_t> upgraded{1u, 14u, 0x20000u, 0u, 0x100u, 1u, 0x100u, 0u, 0u, 0u, 0u, 0u};
+    for (const auto& legacy : {Version64Bytes(version68), Version65Bytes(version68), Version66Bytes(version67), version67, version68, version69}) {
+        const auto upgrade = serializer.Deserialize(EncodeBase64(legacy));
+        Require(std::ranges::equal(upgrade.request.context.splitState, upgraded));
+        const auto plan = ShaderRecompiler::SplitStateAbi::Decode(upgrade.request.context.splitState);
+        Require(plan.targetLiterals.empty() && plan.points.size() == 1u && plan.assumed.size() == 1u && plan.plan.selectedTarget == 0x20000u);
+    }
+    planned.gcnGuestShaders = true;
+    planned.target.bindlessImages = true;
+    const auto both = serializer.Serialize(planned);
+    const auto bothReplay = serializer.Deserialize(both);
+    const auto bothBytes = DecodeBase64(both);
+    Require(bothBytes[bothBytes.size() - 4u] == 2u && bothReplay.request.target.bindlessImages && bothReplay.request.gcnGuestShaders == true && std::ranges::equal(bothReplay.request.context.splitState, withoutLiterals));
     const auto replay = serializer.Deserialize(encoded);
     Require(std::ranges::equal(replay.request.context.splitState, state));
     Require(replay.request.target.meshInlineFunctions);
-    const auto legacy = serializer.Deserialize(EncodeBase64(Version64Bytes(bytes)));
+    const auto legacy = serializer.Deserialize(EncodeBase64(Version64Bytes(Version68Bytes(Version69Bytes(bytes)))));
     Require(std::ranges::equal(legacy.request.context.splitState, state));
     Require(!legacy.request.target.meshInlineFunctions);
     Require(serializer.Serialize(replay.request) == encoded);
@@ -1438,7 +1476,11 @@ void VerifySplitState() {
         }
         Require(rejected);
     }
-    bytes.resize(bytes.size() - 21u - 4u * state.size());
+    request.target.descriptorLimits = ShaderRecompiler::DescriptorTargetLimits{1u << 20u, 1u << 19u};
+    const auto limited = serializer.Serialize(request);
+    Require(ShaderRecompiler::RequestSerializer::Version(limited) == 86u && serializer.Deserialize(limited).request.target.descriptorLimits.has_value() == ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true));
+    Require(serializer.Serialize(serializer.Deserialize(limited).request) == limited);
+    bytes.resize(bytes.size() - 25u - 4u * state.size());
     bytes[4] = 63u;
     Require(serializer.Deserialize(EncodeBase64(bytes)).request.context.splitState.empty());
 }

@@ -1475,6 +1475,7 @@ struct SplitTableCallParts {
     std::mutex mutex;
     std::vector<std::shared_ptr<const ShaderRecompiler::SourceHandle>> handles;
     std::vector<std::pair<bool, bool>> samples;
+    std::unordered_map<std::size_t, std::shared_ptr<const ShaderRecompiler::SplitTableCallProgram>> canonical;
 };
 
 namespace {
@@ -1649,6 +1650,14 @@ std::optional<std::size_t> SplitTableCallPartOf(const SplitTableCallParts& parts
     return found->second;
 }
 
+std::uint64_t SplitTableCallPartTarget(SplitTableCallParts& parts, std::size_t part) {
+    std::lock_guard lock(parts.mutex);
+    for (const auto& [target, index] : parts.partOf) {
+        if (index == part) return target;
+    }
+    return 0u;
+}
+
 std::uint32_t SplitTableCallTargetSlot(const SplitTableCallParts& parts) {
     return ShaderRecompiler::SplitStateAbi::TargetSlot(parts.vectorCount);
 }
@@ -1658,6 +1667,36 @@ std::uint32_t SplitTableCallStateSlots(const SplitTableCallParts& parts) {
 }
 
 namespace {
+
+constexpr std::uint64_t CanonicalSplitTarget = 0x00007ffea5a50000ull;
+
+std::shared_ptr<const ShaderRecompiler::SplitTableCallProgram> CanonicalizeSplitTarget(const ShaderRecompiler::SplitTableCallProgram& program, std::uint64_t target) {
+    if (target == 0u || program.plan.size() < 4u || (static_cast<std::uint64_t>(program.plan[3]) << 32u | program.plan[2]) != target) return nullptr;
+    auto copy = std::make_shared<ShaderRecompiler::SplitTableCallProgram>(program);
+    auto& plan = copy->plan;
+    const auto targetRegister = plan[1];
+    const auto low = static_cast<std::uint32_t>(target);
+    const auto high = static_cast<std::uint32_t>(target >> 32u);
+    const auto canonicalLow = static_cast<std::uint32_t>(CanonicalSplitTarget);
+    const auto canonicalHigh = static_cast<std::uint32_t>(CanonicalSplitTarget >> 32u);
+    auto& code = copy->code;
+    const auto decoded = ShaderRecompiler::SplitStateAbi::Decode(plan);
+    if (decoded.targetLiterals.empty()) return nullptr;
+    std::uint32_t offset = 0;
+    for (const auto literal : decoded.targetLiterals) {
+        const auto word = (literal & ~ShaderRecompiler::SplitStateAbi::TargetLiteralKindMask) / 4u + 1u;
+        require(word < code.size(), "a split part's target literal lies outside its code");
+        switch (literal & ShaderRecompiler::SplitStateAbi::TargetLiteralKindMask) {
+        case ShaderRecompiler::SplitStateAbi::TargetCompareLow: require(code[word] == low && code[word - 1u] == (0xbf07ff00u | targetRegister), "a split part's target compare differs from its plan"); code[word] = canonicalLow; break;
+        case ShaderRecompiler::SplitStateAbi::TargetCompareHigh: require(code[word] == high && code[word - 1u] == (0xbf07ff00u | (targetRegister + 1u)), "a split part's target compare differs from its plan"); code[word] = canonicalHigh; break;
+        case ShaderRecompiler::SplitStateAbi::TargetAddressLow: offset = code[word] - low; code[word] = canonicalLow + offset; break;
+        default: require(code[word] == static_cast<std::uint32_t>((target + offset) >> 32u), "a split part's target address differs from its plan"); code[word] = static_cast<std::uint32_t>((CanonicalSplitTarget + offset) >> 32u); break;
+        }
+    }
+    plan[2] = canonicalLow;
+    plan[3] = canonicalHigh;
+    return copy;
+}
 
 ShaderRecompiler::PreparedShaderInvocation SplitTableCallPartInvocation(SplitTableCallParts& parts, std::size_t part, const ShaderRecompiler::RecompileRequest& request) {
     require(part < parts.programs.size(), "split table call part is out of range");
@@ -1672,6 +1711,21 @@ ShaderRecompiler::PreparedShaderInvocation SplitTableCallPartInvocation(SplitTab
         std::lock_guard lock(parts.mutex);
         if (parts.programs[part] == nullptr) parts.programs[part] = std::move(built);
         program = parts.programs[part];
+    }
+    static const bool canonicalTarget = std::getenv("APS5_NO_SPLIT_RUNTIME_TARGET") == nullptr;
+    if (canonicalTarget) {
+        std::shared_ptr<const ShaderRecompiler::SplitTableCallProgram> canonical;
+        {
+            std::lock_guard lock(parts.mutex);
+            if (const auto found = parts.canonical.find(part); found != parts.canonical.end()) canonical = found->second;
+        }
+        if (canonical == nullptr) {
+            canonical = CanonicalizeSplitTarget(*program, SplitTableCallPartTarget(parts, part));
+            if (canonical == nullptr) canonical = program;
+            std::lock_guard lock(parts.mutex);
+            canonical = parts.canonical.emplace(part, canonical).first->second;
+        }
+        program = canonical;
     }
     auto source = request;
     source.shader.code = program->code;

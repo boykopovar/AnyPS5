@@ -500,6 +500,7 @@ public:
         std::uint32_t lanesPerGroup = 0;
         std::vector<std::uint64_t> selectTargets;
         bool selectBegin = false;
+        std::uint64_t selectedTarget = 0;
     };
     void SetSplitSlice(const std::optional<SplitSlice>& slice);
     std::span<const std::uint32_t> SplitTargets();
