@@ -120,31 +120,34 @@ void RequireHostPages() {
 
     SetOpenUrls("always");
     Require(!noticeAfter(open));
-    Require(!noticeAfter([&] { return sceWebBrowserDialogOpenForPredeterminedContent(&param, &allowList); }));
+    Require(noticeAfter([&] { return sceWebBrowserDialogOpenForPredeterminedContent(&param, &allowList); }));
+    Require(launcher.Count() == 1);
     Require(!noticeAfter([&] { return libSceWebBrowserDialogUnknown_8r4EJ3FiX4w_nid_no_patch(&param); }));
-    Require(launcher.launched == std::vector<std::string>(3, page) && confirmation.Count() == 0);
+    Require(launcher.launched == std::vector<std::string>(2, page) && confirmation.Count() == 0);
 
     SetOpenUrls("ask");
+    Require(noticeAfter([&] { return sceWebBrowserDialogOpenForPredeterminedContent(&param, &allowList); }));
+    Require(launcher.Count() == 2 && confirmation.Count() == 0);
     Require(!noticeAfter(open));
-    Require(launcher.Count() == 4 && confirmation.asked == std::vector<std::string>{page});
+    Require(launcher.Count() == 3 && confirmation.asked == std::vector<std::string>{page});
     confirmation.answer = false;
     Require(!noticeAfter(open));
-    Require(launcher.Count() == 4 && confirmation.Count() == 2);
+    Require(launcher.Count() == 3 && confirmation.Count() == 2);
     confirmation.answer = true;
     confirmation.available = false;
     Require(noticeAfter(open));
-    Require(launcher.Count() == 4 && confirmation.Count() == 3);
+    Require(launcher.Count() == 3 && confirmation.Count() == 3);
     confirmation.available = true;
 
     SetOpenUrls("always");
     launcher.result = false;
     Require(noticeAfter(open));
-    Require(launcher.Count() == 5);
+    Require(launcher.Count() == 4);
     launcher.result = true;
 
     const auto refused = [&] {
         Require(noticeAfter(open));
-        Require(launcher.Count() == 5 && confirmation.Count() == 3);
+        Require(launcher.Count() == 4 && confirmation.Count() == 3);
     };
     param.size = sizeof(param) - 8;
     refused();
@@ -160,14 +163,14 @@ void RequireHostPages() {
     }
     param.url = longest.c_str();
     Require(!noticeAfter(open));
-    Require(launcher.Count() == 6 && launcher.launched.back() == longest);
+    Require(launcher.Count() == 5 && launcher.launched.back() == longest);
 
     param.url = page.c_str();
     for (std::size_t attempt = 0; attempt < OPEN_URL_MAX_ATTEMPTS; ++attempt) Require(sceWebBrowserDialogOpen(&param) == 0);
-    Require(launcher.Count() == 6 + OPEN_URL_MAX_ATTEMPTS);
+    Require(launcher.Count() == 5 + OPEN_URL_MAX_ATTEMPTS);
     Require(sceWebBrowserDialogOpen(&param) == 0);
     Require(sceSystemServiceLaunchWebBrowser(page.c_str()) == static_cast<int>(0x8002002Du));
-    Require(launcher.Count() == 6 + OPEN_URL_MAX_ATTEMPTS);
+    Require(launcher.Count() == 5 + OPEN_URL_MAX_ATTEMPTS);
 
     SetOpenUrls(nullptr);
     SystemServiceSetUrlHandlers_nid_no_patch(nullptr, nullptr, nullptr);

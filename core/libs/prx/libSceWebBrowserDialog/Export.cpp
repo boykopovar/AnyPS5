@@ -228,7 +228,7 @@ int APS5_VABI sceWebBrowserDialogOpenForPredeterminedContent(const void* param, 
     g_status = COMMON_DIALOG_STATUS_FINISHED;
     g_open = true;
     lock.unlock();
-    ShowPage(param, __func__);
+    PsnDialogNoticeOffer_nid_postfix(PsnDialogNoticeKind::GenericFeature);
     return 0;
 }
 
