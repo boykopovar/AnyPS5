@@ -9274,6 +9274,24 @@ void verifyBindlessHeapLowering() {
     require(refusal.find("its descriptor address is known only at run time") != std::string::npos, ("bindless heap fallback: a runtime T# address paired with a nested sampler table was not refused by the resource analysis: " + refusal).c_str());
 }
 
+void verifyBindlessGcnHeapLowering() {
+    using namespace ShaderRecompiler;
+    const std::vector<std::uint32_t> code{0xc0820100u, 0xc0840104u, 0xc0860108u, 0xc08e010cu, 0x7e200500u, 0x8f108510u, 0xc2ca0410u, 0xf09c0f00u, 0x00450000u, 0xe0700000u, 0x80070000u, 0xbf810000u};
+    const GuestShaderMode gcn(true);
+    static TableTexture texture;
+    alignas(4096) static TableGuest guest;
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(texture.bytes.data())) >> 8u;
+    std::fill(guest.heap.begin(), guest.heap.end(), std::array<std::uint32_t, 8>{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u) | (10u << 20u), 0x0000c003u, 0x90800facu, 0x00006000u, 0u, 0u, 0u});
+    FillTableSrt(guest, guest.heap.data(), 32u, 4u);
+    const auto userData = TableUserData(guest);
+    auto request = TableRequest(code, userData);
+    request.target.bindlessImages = true;
+    const auto compiled = CompileTable(request);
+    require(compiled.result && compiled.result->bindlessHeap, "bindless GCN heap lowering: the image table of a GCN shader was not lowered to the bindless heap");
+    require(TableBinding(*compiled.result, DescriptorRole::ImageTable) == nullptr, "bindless GCN heap lowering: bindless lowering kept an ImageTable binding");
+    std::cout << "Bindless GCN heap lowering passed\n";
+}
+
 void verifyMeshRuntimeImageAddress() {
     using namespace ShaderRecompiler;
     static TableTexture texture;
@@ -17998,6 +18016,7 @@ int main(int argc, char** argv) {
             verifyWaterfallImageTable();
             verifySplitWaterfallImageTable();
             verifyBindlessHeapLowering();
+            verifyBindlessGcnHeapLowering();
             verifyMeshRuntimeImageAddress();
             std::cout << "Image table keys, maps, records and registration passed\n";
             return 0;
@@ -18139,6 +18158,7 @@ int main(int argc, char** argv) {
         verifyWaterfallImageTable();
         verifySplitWaterfallImageTable();
         verifyBindlessHeapLowering();
+        verifyBindlessGcnHeapLowering();
         verifyMeshRuntimeImageAddress();
         verifyDescriptorPhis();
         verifyUniformTableImage();

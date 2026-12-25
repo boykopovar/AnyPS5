@@ -12,6 +12,8 @@
 #include "Optimization/DescriptorBindingBuilder.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/SrtWalker.hpp"
+#include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "BindlessImageAbi.hpp"
 #include "DeviceImageTableAbi.hpp"
 #include "ImageTableAbi.hpp"
@@ -126,6 +128,7 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     ShaderRecompiler::DescriptorValue descriptor;
     descriptor.dwordCount = Abi::DescriptorWords;
     std::copy_n(key.begin(), Abi::DescriptorWords, descriptor.dwords.begin());
+    if (ShaderRecompiler::GcnGuestShaders()) descriptor.dwords = ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(descriptor.dwords.data(), 8u));
     if (!found->image.r128) {
         ShaderRecompiler::SrtImageViewIdentity identity;
         ShaderMemory::NormalizeImageView(nullptr, context.limits.maxImageArrayLayers, descriptor.dwords, identity);
