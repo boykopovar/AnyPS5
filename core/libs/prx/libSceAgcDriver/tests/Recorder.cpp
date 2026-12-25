@@ -4304,6 +4304,101 @@ bool settleInitialDccCommitterTests(const Device& device) {
     if (failure) std::rethrow_exception(failure);
     return passed;
 }
+
+bool windowsSettleFailureTests(const Device& device) {
+    using namespace AgcDriver::GuestMemory;
+    const auto& base = device.GetContext();
+    constexpr std::size_t bytes = std::size_t{2} << 20;
+    if (base.hostImportAlignment == 0 || base.hostImportAlignment > 65536 || base.settleQueue == VK_NULL_HANDLE || !WriteWatched()) {
+        std::cout << "skipped, private host imports or a settle queue are unavailable\n";
+        return false;
+    }
+    std::lock_guard gpu(GpuMutex());
+    PrepareImportWatch(base);
+    if (!settledImportsWatchPrivate(base)) {
+        std::cout << "skipped, host imports of watched private memory are compared\n";
+        return false;
+    }
+    ClearHostImports(base.device);
+    SettleWaitFailure failure{};
+    failure.resolve = base.deviceProc;
+    failure.device = base.device;
+    void* block = AllocateWatched(bytes, 65536);
+    Require(block != nullptr, "no watched block for the Windows immediate settle test");
+    struct Backing {
+        const Context& base;
+        SettleWaitFailure& failure;
+        void* block;
+        std::size_t bytes;
+        bool added = false;
+        ~Backing() {
+            failure.result = VK_SUCCESS;
+            failure.submitResult = VK_SUCCESS;
+            failure.idleResult = VK_SUCCESS;
+            try {
+                ClearHostImports(base.device);
+            } catch (const std::exception& error) {
+                std::cerr << "Windows immediate settle failure cleanup did not finish: " << error.what() << '\n';
+            }
+            settleWaitFailure = nullptr;
+            if (added) {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(block);
+            }
+            ReleaseWatched(block, bytes);
+        }
+    } backing{base, failure, block, bytes};
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+        backing.added = true;
+    }
+    settleWaitFailure = &failure;
+    auto context = base;
+    context.deviceProc = settleWaitDeviceProc;
+    context.functions = nullptr;
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    struct Case {
+        const char* name;
+        VkResult waitResult;
+        VkResult submitResult;
+        VkResult idleResult;
+        const char* message;
+    };
+    const Case cases[] = {
+        {"wait lost, idle lost", VK_ERROR_DEVICE_LOST, VK_SUCCESS, VK_ERROR_DEVICE_LOST, "AGC graphics: vkWaitForFences (settle): Vulkan result -4"},
+        {"submit lost", VK_SUCCESS, VK_ERROR_DEVICE_LOST, VK_SUCCESS, "AGC graphics: vkQueueSubmit (settle): Vulkan result -4"},
+        {"wait out of memory, idle lost", VK_ERROR_OUT_OF_HOST_MEMORY, VK_SUCCESS, VK_ERROR_DEVICE_LOST, "AGC graphics: vkQueueWaitIdle (settle): Vulkan result -4"},
+        {"wait out of memory, idle ok", VK_ERROR_OUT_OF_HOST_MEMORY, VK_SUCCESS, VK_SUCCESS, ""},
+    };
+    for (const auto& item : cases) {
+        failure.result = item.waitResult;
+        failure.submitResult = item.submitResult;
+        failure.idleResult = item.idleResult;
+        failure.waits = failure.submits = failure.idles = 0;
+        std::string error;
+        bool imported = false;
+        try {
+            imported = HostImportFor(context, address, bytes) != nullptr;
+        } catch (const std::exception& caught) {
+            error = caught.what();
+        }
+        const auto waits = failure.waits;
+        const auto submits = failure.submits;
+        failure.result = VK_SUCCESS;
+        failure.submitResult = VK_SUCCESS;
+        failure.idleResult = VK_SUCCESS;
+        Require(error == item.message && !imported && waits + submits > 0,
+            std::string("Windows immediate settle case '") + item.name + "' reported '" + error + "' instead of '" + item.message + "' (imported=" + (imported ? "yes" : "no") + ", waits=" + std::to_string(waits) + ", submits=" + std::to_string(submits) + ")");
+        ClearHostImports(base.device);
+    }
+    const auto* after = HostImportFor(context, address, bytes);
+    Require(after != nullptr && !after->unwatched, "an import without an injected settle failure did not succeed after the failure cases");
+    ClearHostImports(base.device);
+    std::cout << "Windows immediate settle failures propagate device loss and preserve the first failing step\n";
+    return true;
+}
+
 #endif
 
 bool dmaBufSettleFailureTests(const Device& device) {
@@ -23279,6 +23374,7 @@ int main(int argc, char** argv) {
             return settleWriteOrderTests(device) ? 0 : 77;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--settle-wait-failure-only") return settleWaitFailureTests(device) ? 0 : 77;
+        if (argc == 2 && std::string_view(argv[1]) == "--windows-settle-failure-only") return windowsSettleFailureTests(device) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--settle-first-use-only") return settleFirstUseTests(device) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--settle-earlier-import-only") return settleEarlierImportTests(device) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--settle-retire-only") return settleRetireTests(device) ? 0 : 77;
