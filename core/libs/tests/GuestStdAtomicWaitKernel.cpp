@@ -2,6 +2,7 @@
 #include "prx/libc/include/PreciseWait.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -131,6 +132,55 @@ int main() {
     libcxxWaiter.join();
     Require(libcxxWoken.load() && _ZNSt3__123__libcpp_atomic_monitorEPVKNS_17__cxx_atomic_implIlNS_22__cxx_atomic_base_implIlEEEE_nid_postfix(&libcxx) == 6,
             "libc++ notify one wakes the waiter after a changed value");
+
+    std::atomic<std::uint8_t> narrow{0};
+    const auto monitor = _ZNSt3__123__libcpp_atomic_monitorEPVKv_nid_postfix;
+    const auto waitLocation = _ZNSt3__120__libcpp_atomic_waitEPVKvl_nid_postfix;
+    const auto observed = monitor(&narrow);
+    waitLocation(&narrow, observed - 1);
+    _ZNSt3__123__cxx_atomic_notify_oneEPVKv_nid_postfix(&narrow);
+    Require(monitor(&narrow) != observed, "a libc++ location notification changes the monitored value without waiters");
+    waitLocation(&narrow, observed);
+
+    std::atomic<int> released{0};
+    const auto awaitChange = [&] {
+        while (narrow.load() == 0) {
+            const auto value = monitor(&narrow);
+            if (narrow.load() != 0) break;
+            waitLocation(&narrow, value);
+        }
+        released.fetch_add(1);
+    };
+    for (const auto notify : {_ZNSt3__123__cxx_atomic_notify_allEPVKv_nid_postfix, _ZNSt3__123__cxx_atomic_notify_oneEPVKv_nid_postfix}) {
+        narrow.store(0);
+        released.store(0);
+        std::array<std::thread, 4> waiters;
+        for (auto& thread : waiters) thread = std::thread(awaitChange);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        Require(released.load() == 0, "libc++ location waiters block while the value matches");
+        narrow.store(1);
+        notify(&narrow);
+        for (auto& thread : waiters) thread.join();
+        Require(released.load() == 4, "a libc++ location notification wakes every waiter");
+    }
+
+    std::atomic<std::int16_t> turn{0};
+    const auto play = [&](std::int16_t own) {
+        for (int round = 0; round < 20000; ++round) {
+            while (turn.load() != own) {
+                const auto value = monitor(&turn);
+                if (turn.load() == own) break;
+                waitLocation(&turn, value);
+            }
+            turn.store(static_cast<std::int16_t>(1 - own));
+            _ZNSt3__123__cxx_atomic_notify_oneEPVKv_nid_postfix(&turn);
+        }
+    };
+    std::thread first(play, 0);
+    std::thread second(play, 1);
+    first.join();
+    second.join();
+    Require(turn.load() == 0, "two libc++ location waiters exchange every turn");
 
     bool threwHnsOverflow = false;
     try {
