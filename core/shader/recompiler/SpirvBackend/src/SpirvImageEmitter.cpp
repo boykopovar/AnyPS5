@@ -1898,7 +1898,7 @@ StorageReadAlias StorageReadAliasFor(SpirvEmitterState& state, const ImageEmitAc
     if (alias.image == NoTable || alias.image >= info.runtimeImageModes.size()) return {};
     const auto& modes = info.runtimeImageModes[alias.image];
     for (std::uint32_t index = 0u; index < modes.size(); ++index) {
-        if ((formatless || modes[index].atomic64) && ResourceMaterializer::StorageReadCandidate(modes[index], access.image)) alias.modes.push_back(index);
+        if ((formatless || modes[index].atomic) && ResourceMaterializer::StorageReadCandidate(modes[index], access.image)) alias.modes.push_back(index);
     }
     return alias;
 }
@@ -1930,9 +1930,19 @@ std::uint32_t StorageReadTexel(SpirvEmitterState& state, std::uint32_t image, co
         state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), loaded, low, high, ConstantU32(state, 0u), ConstantU32(state, 1u));
         return loaded;
     }
-    state.module.EmitCapability(spv::CapabilityStorageImageReadWithoutFormat);
+    if (!mode.atomic) state.module.EmitCapability(spv::CapabilityStorageImageReadWithoutFormat);
     const auto raw = state.module.AllocateId();
     state.module.AddFunction(spv::OpImageRead, ImageVectorType(state, mode.numericClass, 4), raw, descriptor, coord);
+    if (mode.atomic) {
+        if (numericClass == IrTextureNumericClass::Uint) return raw;
+        if (numericClass == IrTextureNumericClass::Sint) return Unary(state, spv::OpBitcast, ImageVectorType(state, numericClass, 4), raw);
+        const auto word = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), word, raw, 0u);
+        const auto zero = ConstantF32Value(state, 0.0f);
+        const auto texel = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, ImageVectorType(state, numericClass, 4), texel, Unary(state, spv::OpBitcast, TypeF32(state), word), zero, zero, ConstantF32Value(state, 1.0f));
+        return texel;
+    }
     if (mode.conversionFormat == IrBufferFormat::Invalid || (numericClass == IrTextureNumericClass::Uint && GetImageFormatInfo(mode.conversionFormat).packedBitfield)) return raw;
     const auto format = GetFormatInfo(mode.conversionFormat);
     const bool sint = numericClass == IrTextureNumericClass::Sint;
@@ -2576,11 +2586,11 @@ SampleSetup MakeSampleSetup(SpirvValueEmitContext& ctx, const ImageEmitAccess& a
     if (dref && access.image.conversionFormat != IrBufferFormat::Invalid) {
         ctx.Fail(access.inst, "uses depth comparison with a packed integer image");
     }
-    const bool filtered = !dref && access.inst.Opcode() == IrOpcode::ImageSampleRaw;
+    const bool filtered = !dref && (access.inst.Opcode() == IrOpcode::ImageSampleRaw || access.inst.Opcode() == IrOpcode::ImageGatherRaw);
     if (!filtered && ImageConversionFormat(access.image).type == SpirvFormatComponentType::Unorm) {
         ctx.Fail(access.inst, "samples or gathers a converted unorm image, which needs filtering in the shader and is not implemented");
     }
-    if (ImageConversionFormat(access.image).type == SpirvFormatComponentType::Float) {
+    if (ImageConversionFormat(access.image).type == SpirvFormatComponentType::Float && !(filtered && IsConvertedSampleTextureFormat(access.image.conversionFormat))) {
         ctx.Fail(access.inst, "samples or gathers a converted float image, which needs filtering in the shader and is not implemented");
     }
     auto coord = CoordF32(ctx, access, layout.coord, dimensionInfo.coordinateComponents, AddressDimension(access).coordinateComponents);
@@ -2722,6 +2732,11 @@ void EmitGatherOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
     if (setup.dref && (access.image.emulatedCompare & EmulatedCompare::Enabled) != 0u) {
         if (HasFlag(mem, RdnaImageSampleFlagGatherHorizontal)) ctx.Fail(access.inst, "is a horizontal comparison gather of a color texture, which is not implemented");
         EmitEmulatedSample(ctx, access, setup, false, true);
+        return;
+    }
+    if (!setup.dref && IsConvertedSampleTextureFormat(access.image.conversionFormat)) {
+        if (HasFlag(mem, RdnaImageSampleFlagGatherHorizontal)) ctx.Fail(access.inst, "is a horizontal gather of a converted image, which is not implemented");
+        EmitEmulatedSample(ctx, access, setup, true, true);
         return;
     }
     if (dimension == RdnaImageDimension::Dim1D || dimension == RdnaImageDimension::Dim1DArray || access.image.remappedDepth1D) {
@@ -2912,12 +2927,23 @@ void EmitEmulatedSample(SpirvValueEmitContext& ctx, const ImageEmitAccess& acces
     };
     if (gather) {
         const auto half = f32Constant(0.5f);
-        const auto x0 = Binary(state, spv::OpIAdd, i32, Unary(state, spv::OpConvertFToS, i32, ext(f32, GLSLstd450Floor, {Binary(state, spv::OpFSub, f32, scaledU, half)})), offsetX);
-        const auto y0 = Binary(state, spv::OpIAdd, i32, Unary(state, spv::OpConvertFToS, i32, ext(f32, GLSLstd450Floor, {Binary(state, spv::OpFSub, f32, scaledV, half)})), offsetY);
+        const auto corner = [&](std::uint32_t scaled) {
+            auto centre = Binary(state, spv::OpFSub, f32, scaled, half);
+            if (converted) {
+                const auto steps = Binary(state, spv::OpFMul, f32, centre, f32Constant(256.0f));
+                const auto whole = ext(f32, GLSLstd450Floor, {steps});
+                const auto up = ext(f32, GLSLstd450Step, {half, Binary(state, spv::OpFSub, f32, steps, whole)});
+                centre = Binary(state, spv::OpFMul, f32, Binary(state, spv::OpFAdd, f32, whole, up), f32Constant(1.0f / 256.0f));
+            }
+            return Unary(state, spv::OpConvertFToS, i32, ext(f32, GLSLstd450Floor, {centre}));
+        };
+        const auto x0 = Binary(state, spv::OpIAdd, i32, corner(scaledU), offsetX);
+        const auto y0 = Binary(state, spv::OpIAdd, i32, corner(scaledV), offsetY);
         const auto x1 = Binary(state, spv::OpIAdd, i32, x0, ConstantI32(state, 1));
         const auto y1 = Binary(state, spv::OpIAdd, i32, y0, ConstantI32(state, 1));
+        const auto component = converted ? ImageGatherComponent(EffectiveDmask(mem)) : 0u;
         const auto gathered = state.module.AllocateId();
-        state.module.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 4), gathered, compareTexel(x0, y1)[0], compareTexel(x1, y1)[0], compareTexel(x1, y0)[0], compareTexel(x0, y0)[0]);
+        state.module.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 4), gathered, compareTexel(x0, y1)[component], compareTexel(x1, y1)[component], compareTexel(x1, y0)[component], compareTexel(x0, y0)[component]);
         ctx.Define(access.inst, ResultVector(ctx, access, gathered, IrTextureNumericClass::Float, false, true));
         return;
     }
@@ -2973,7 +2999,7 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         EmitEmulatedSample(ctx, access, setup, false, false);
         return;
     }
-    if (!setup.dref && IsConvertedUnormTextureFormat(image.conversionFormat)) {
+    if (!setup.dref && IsConvertedSampleTextureFormat(image.conversionFormat)) {
         EmitEmulatedSample(ctx, access, setup, true, false);
         return;
     }
