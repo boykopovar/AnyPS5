@@ -21,7 +21,7 @@ bool roundsProductSeparately(const RdnaInstruction& inst) {
 
 bool TranslationContext::flushesInHardware(const RdnaInstruction& inst) const {
     const std::uint32_t declaredRound = floatMode.has_value() ? floatMode->floatMode & 3u : 0u;
-    if (declaredRound != 0u || (rounding.value & 3u) != 0u || (rounding.unknown & 3u) != 0u || inst.family == RdnaInstructionFamily::VOP3P) return false;
+    if (declaredRound != 0u || (rounding.value & 3u) != 0u || (rounding.unknown & 3u) != 0u || (inst.family == RdnaInstructionFamily::VOP3P && inst.op != RdnaOpcode::VFmaF32)) return false;
     switch (inst.op) {
     case RdnaOpcode::VAddF32:
     case RdnaOpcode::VSubF32:
@@ -75,6 +75,8 @@ std::uint32_t TranslationContext::f32DenormalFlushFor(const RdnaInstruction& ins
     case RdnaOpcode::VFloorF32:
     case RdnaOpcode::VCeilF32:
     case RdnaOpcode::VFrexpMantF32:
+    case RdnaOpcode::VSinF32:
+    case RdnaOpcode::VCosF32:
         if (floatMode.has_value() && ((floatMode->floatMode >> 4u) & 3u) == 2u) return 1u;
         if (floatMode.has_value() && ((floatMode->floatMode >> 4u) & 3u) == 1u) {
             if (inst.op == RdnaOpcode::VFrexpMantF32) return 0u;
@@ -85,15 +87,23 @@ std::uint32_t TranslationContext::f32DenormalFlushFor(const RdnaInstruction& ins
         }
         flush = 3u;
         break;
-    case RdnaOpcode::VSinF32:
-    case RdnaOpcode::VCosF32:
-        flush = 3u;
-        break;
+    case RdnaOpcode::VMadF32:
     case RdnaOpcode::VMacF32:
     case RdnaOpcode::VMadmkF32:
     case RdnaOpcode::VMadakF32:
     case RdnaOpcode::VFmaF32:
-        if (roundsProductSeparately(inst)) break;
+        if (roundsProductSeparately(inst)) {
+            const auto isMode1Or2 = [](const std::optional<ShaderFloatMode>& mode) {
+                if (!mode.has_value()) return false;
+                const std::uint32_t denormals = (mode->floatMode >> 4u) & 3u;
+                return denormals == 1u || denormals == 2u;
+            };
+            if (!isMode1Or2(declaredFloatMode) && !isMode1Or2(floatMode)) return 0u;
+            if (directedF32Rounding()) {
+                throw std::runtime_error("f32 multiply-add at pc " + std::to_string(inst.programCounter) + " in f32 denormal mode 1 or 2 with FLOAT_MODE rounding " + std::to_string(floatMode->floatMode & 3u) + " needs f32 directed rounding, which is not implemented");
+            }
+            return 3u;
+        }
         if (floatMode.has_value() && (floatMode->floatMode & 3u) == 0u) {
             const std::uint32_t denormals = (floatMode->floatMode >> 4u) & 3u;
             if (denormals == 1u || denormals == 2u) {
@@ -158,7 +168,7 @@ std::uint32_t TranslationContext::f32DenormalFlushFor(const RdnaInstruction& ins
         break;
     case RdnaOpcode::VMadMixloF16:
     case RdnaOpcode::VMadMixhiF16:
-        if (floatMode.has_value() && (floatMode->floatMode & 3u) == 0u) {
+        if (floatMode.has_value()) {
             const std::uint32_t denormals = (floatMode->floatMode >> 4u) & 3u;
             if (denormals == 2u) return 1u;
             if (denormals == 1u) {

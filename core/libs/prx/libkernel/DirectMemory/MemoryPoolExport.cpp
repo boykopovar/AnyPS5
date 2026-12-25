@@ -7,6 +7,7 @@
 #include <mutex>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "DirectMemory.hpp"
 
 namespace {
@@ -17,7 +18,6 @@ constexpr int DefinedProtection = 0x3F7;
 struct PoolState {
     std::mutex mutex;
     size_t expandedBytes = 0;
-    size_t committedBytes = 0;
 };
 
 PoolState& Pool() {
@@ -27,28 +27,6 @@ PoolState& Pool() {
 
 bool PageAligned(uint64_t v) { return (v & (PS5_PAGE_SIZE - 1)) == 0; }
 
-int PoolCommit(void* addr, uint64_t len, int type, int prot) {
-    if (!addr || len == 0 || !PageAligned(reinterpret_cast<uintptr_t>(addr)) || !PageAligned(len)) return SCE_KERNEL_ERROR_EINVAL;
-    const int ret = DoMtypeprotect(addr, static_cast<size_t>(len), type, prot);
-    if (ret == 0) {
-        PoolState& pool = Pool();
-        std::lock_guard<std::mutex> lock(pool.mutex);
-        pool.committedBytes += static_cast<size_t>(len);
-    }
-    return ret;
-}
-
-int PoolDecommit(void* addr, uint64_t len) {
-    if (!addr || len == 0 || !PageAligned(reinterpret_cast<uintptr_t>(addr)) || !PageAligned(len)) return SCE_KERNEL_ERROR_EINVAL;
-    const int ret = DoMprotect(addr, static_cast<size_t>(len), 0);
-    if (ret == 0) {
-        PoolState& pool = Pool();
-        std::lock_guard<std::mutex> lock(pool.mutex);
-        pool.committedBytes -= static_cast<size_t>(len) < pool.committedBytes ? static_cast<size_t>(len) : pool.committedBytes;
-    }
-    return ret;
-}
-
 template <typename TFunction>
 int Guarded(TFunction function) {
     try {
@@ -56,6 +34,20 @@ int Guarded(TFunction function) {
     } catch (const std::exception&) {
         return SCE_KERNEL_ERROR_EINVAL;
     }
+}
+
+int PoolCommit(void* addr, uint64_t len, int type, int prot) {
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(addr);
+    if (!addr || len == 0 || !PageAligned(lo) || !PageAligned(len) || len > UINTPTR_MAX - lo) return SCE_KERNEL_ERROR_EINVAL;
+    RequireProtectTarget(addr, static_cast<size_t>(len), prot);
+    return Guarded([&] { return DoMtypeprotect(addr, static_cast<size_t>(len), type, prot, true, PoolCommitment::Commit); });
+}
+
+int PoolDecommit(void* addr, uint64_t len) {
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(addr);
+    if (!addr || len == 0 || !PageAligned(lo) || !PageAligned(len) || len > UINTPTR_MAX - lo) return SCE_KERNEL_ERROR_EINVAL;
+    RequireProtectTarget(addr, static_cast<size_t>(len), 0);
+    return Guarded([&] { return DoMprotect(addr, static_cast<size_t>(len), 0, true, PoolCommitment::Decommit); });
 }
 
 }  // namespace
@@ -74,43 +66,57 @@ int APS5_VABI sceKernelMemoryPoolBatch(const KernelMemoryPoolBatchEntry* entries
  }
  int done = 0;
  int ret = 0;
- for (; done < num_entries; ++done) {
-  KernelMemoryPoolBatchEntry e;
-  {
-   const int savedErrno = errno;
-   const bool read = GuestCopyIn_nid_no_patch(&e, entries + done, sizeof(e));
-   errno = savedErrno;
-   if (!read) {
-    ret = SCE_KERNEL_ERROR_EFAULT;
-    break;
+ const auto copyDone = [&] {
+  return num_entries_out == nullptr || GuestCopyOut_nid_no_patch(num_entries_out, &done, sizeof(done));
+ };
+ try {
+  for (; done < num_entries; ++done) {
+   KernelMemoryPoolBatchEntry e;
+   {
+    const int savedErrno = errno;
+    const bool read = GuestCopyIn_nid_no_patch(&e, entries + done, sizeof(e));
+    errno = savedErrno;
+    if (!read) {
+     ret = SCE_KERNEL_ERROR_EFAULT;
+     break;
+    }
    }
-  }
-  ret = Guarded([&] {
    switch (e.op) {
-    case 1: return PoolCommit(e.commit.addr, e.commit.len, e.commit.type, e.commit.prot);
-    case 2: return PoolDecommit(e.decommit.addr, e.decommit.len);
-    case 3: return DoMprotect(e.protect.addr, static_cast<size_t>(e.protect.len), e.protect.prot & DefinedProtection);
-    case 4: return DoMtypeprotect(e.type_protect.addr, static_cast<size_t>(e.type_protect.len), e.type_protect.type, e.type_protect.prot);
-    default: return SCE_KERNEL_ERROR_EINVAL;
+    case 1:
+     ret = PoolCommit(e.commit.addr, e.commit.len, e.commit.type, e.commit.prot);
+     break;
+    case 2:
+     ret = PoolDecommit(e.decommit.addr, e.decommit.len);
+     break;
+    case 3:
+     RequireProtectTarget(e.protect.addr, static_cast<size_t>(e.protect.len), e.protect.prot & DefinedProtection);
+     ret = Guarded([&] { return DoMprotect(e.protect.addr, static_cast<size_t>(e.protect.len), e.protect.prot & DefinedProtection); });
+     break;
+    case 4:
+     RequireProtectTarget(e.type_protect.addr, static_cast<size_t>(e.type_protect.len), e.type_protect.prot);
+     ret = Guarded([&] { return DoMtypeprotect(e.type_protect.addr, static_cast<size_t>(e.type_protect.len), e.type_protect.type, e.type_protect.prot); });
+     break;
+    default:
+     ret = SCE_KERNEL_ERROR_EINVAL;
+     break;
    }
-  });
-  if (ret != 0) break;
+   if (ret != 0) break;
+  }
+ } catch (...) {
+  copyDone();
+  throw;
  }
- if (num_entries_out != nullptr) {
-  const bool copied = GuestCopyOut_nid_no_patch(num_entries_out, &done, sizeof(done));
-  if (!copied) return SCE_KERNEL_ERROR_EFAULT;
- }
- return ret;
+ return copyDone() ? ret : SCE_KERNEL_ERROR_EFAULT;
 }
 
 int APS5_VABI sceKernelMemoryPoolCommit(void* addr, size_t len, int type, int prot, int flags) {
  (void)flags;
- return Guarded([&] { return PoolCommit(addr, len, type, prot); });
+ return PoolCommit(addr, len, type, prot);
 }
 
 int APS5_VABI sceKernelMemoryPoolDecommit(void* addr, size_t len, int flags) {
  (void)flags;
- return Guarded([&] { return PoolDecommit(addr, len); });
+ return PoolDecommit(addr, len);
 }
 
 int APS5_VABI sceKernelMemoryPoolExpand(int64_t search_start, int64_t search_end, size_t len, size_t alignment, int64_t* phys_addr_out) {
@@ -138,19 +144,23 @@ int APS5_VABI sceKernelMemoryPoolGetBlockStats(KernelMemoryPoolBlockStats* outpu
  {
   std::lock_guard<std::mutex> lock(pool.mutex);
   const size_t total = (pool.expandedBytes + kPoolBlockSize - 1) / kPoolBlockSize;
-  const size_t used = (pool.committedBytes + kPoolBlockSize - 1) / kPoolBlockSize;
+  const size_t used = (PoolCommittedBytes() + kPoolBlockSize - 1) / kPoolBlockSize;
   stats.available_flushed_blocks = static_cast<int32_t>(total > used ? total - used : 0);
   stats.allocated_flushed_blocks = static_cast<int32_t>(used);
  }
- return GuestCopyOut_nid_no_patch(output, &stats, sizeof(stats)) ? 0 : SCE_KERNEL_ERROR_EFAULT;
+ const int savedErrno = errno;
+ const bool copied = GuestCopyOut_nid_no_patch(output, &stats, sizeof(stats));
+ errno = savedErrno;
+ return copied ? 0 : SCE_KERNEL_ERROR_EFAULT;
 }
 
 int APS5_VABI sceKernelMemoryPoolReserve(void* addr_in, size_t len, size_t alignment, int flags, void** addr_out) {
  if (!addr_out || len == 0 || !PageAligned(len) || (alignment != 0 && !PageAligned(alignment))) {
   return SCE_KERNEL_ERROR_EINVAL;
  }
- const bool writable = GuestCopyOut_nid_no_patch(addr_out, &addr_in, sizeof(addr_in));
- if (!writable) return SCE_KERNEL_ERROR_EFAULT;
+ constexpr int MapFixed = 0x10;
+ if (addr_in != nullptr && (flags & MapFixed) != 0 && FixedReserveValid(addr_in, len, alignment)) GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr_in, len);
+ if (!GuestCopyOut_nid_no_patch(addr_out, &addr_in, sizeof(addr_in))) return SCE_KERNEL_ERROR_EFAULT;
  void* reserved = addr_in;
  const int ret = Guarded([&] { return DoReserveVirtual(&reserved, len, flags, alignment); });
  if (ret != 0) return ret;

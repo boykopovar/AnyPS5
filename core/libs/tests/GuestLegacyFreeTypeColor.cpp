@@ -1,5 +1,16 @@
 #include "prx/libfreetype/libfreetype.hpp"
 #include "prx/libSceFreeType/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#include <sys/mman.h>
+#include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_COLOR_H
@@ -8,6 +19,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 namespace {
 
@@ -70,6 +82,20 @@ void CheckLayers(FreeType::GuestFaceRec* guest, FT_Face native, std::uint32_t ba
     }
 }
 
+std::uintptr_t g_glyphAddr = 0;
+std::uintptr_t g_colorAddr = 0;
+std::uintptr_t g_iterAddr = 0;
+std::size_t g_glyphHits = 0;
+std::size_t g_colorHits = 0;
+std::size_t g_iterHits = 0;
+
+void ColorHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_glyphAddr && bytes == sizeof(std::uint32_t)) ++g_glyphHits;
+    if (address == g_colorAddr && bytes == sizeof(std::uint32_t)) ++g_colorHits;
+    if (address == g_iterAddr && bytes == sizeof(LegacyFreeType::GuestLayerIterator)) ++g_iterHits;
+    errno = EIO;
+}
+
 }
 
 int main() {
@@ -126,7 +152,83 @@ int main() {
     Require(FT_Get_Color_Glyph_Layer_nid_postfix(guest, 1, &glyph, &color, reinterpret_cast<LegacyFreeType::GuestLayerIterator*>(0x10)) == 0);
     Require(errno == 71);
 
+    {
+#ifdef _WIN32
+        const std::size_t pageSize = 4096;
+        void* mapping = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(mapping != nullptr);
+#else
+        const long configuredPageSize = sysconf(_SC_PAGESIZE);
+        const std::size_t pageSize = static_cast<std::size_t>(configuredPageSize > 0 ? configuredPageSize : 4096);
+        void* mapping = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapping != MAP_FAILED);
+#endif
+        auto* base = static_cast<char*>(mapping);
+        auto* mappedGlyph = reinterpret_cast<std::uint32_t*>(base);
+        auto* mappedColor = reinterpret_cast<std::uint32_t*>(base + 64);
+        auto* mappedIterator = reinterpret_cast<LegacyFreeType::GuestLayerIterator*>(base + 128);
+        *mappedGlyph = 0;
+        *mappedColor = 0;
+        *mappedIterator = {};
+        g_glyphAddr = reinterpret_cast<std::uintptr_t>(mappedGlyph);
+        g_colorAddr = reinterpret_cast<std::uintptr_t>(mappedColor);
+        g_iterAddr = reinterpret_cast<std::uintptr_t>(mappedIterator);
+        g_glyphHits = 0;
+        g_colorHits = 0;
+        g_iterHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ColorHostWriteHook);
+        errno = 71;
+        Require(FT_Get_Color_Glyph_Layer_nid_postfix(guest, 1, mappedGlyph, mappedColor, nullptr) == 0);
+        Require(errno == 71);
+        Require(g_glyphHits == 1 && g_colorHits == 1);
+        g_glyphHits = 0;
+        g_colorHits = 0;
+        g_iterHits = 0;
+        errno = 71;
+        Require(FT_Get_Color_Glyph_Layer_nid_postfix(nullptr, 1, mappedGlyph, mappedColor, mappedIterator) == 0);
+        Require(errno == 71);
+        Require(g_glyphHits == 1 && g_colorHits == 1 && g_iterHits == 2);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+#ifndef _WIN32
+        if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(mapping, pageSize);
+            if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize)) {
+                const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+                *mappedGlyph = 0;
+                *mappedColor = 0;
+                *mappedIterator = {};
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize, ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize, ignore, nullptr);
+                Require(FT_Get_Color_Glyph_Layer_nid_postfix(guest, 1, mappedGlyph, mappedColor, mappedIterator) == 1);
+                Require(*mappedGlyph == 2 && *mappedColor == 0 && mappedIterator->num_layers == 2);
+            }
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(mapping, pageSize);
+        }
+        munmap(mapping, pageSize);
+#else
+        VirtualFree(mapping, 0, MEM_RELEASE);
+#endif
+    }
+
     Require(FT_Done_Face_nid_postfix(guest) == 0 && FT_Done_Face(native) == 0);
+
+    constexpr std::size_t secondLayer = 524;
+    for (const auto [glyphId, paletteIndex] : {std::pair<std::uint8_t, std::uint8_t>{4, 1}, {3, 2}}) {
+        auto invalid = ColorFont;
+        invalid[secondLayer + 1] = glyphId;
+        invalid[secondLayer + 3] = paletteIndex;
+        Require(FT_New_Memory_Face_nid_postfix(guestLibrary, invalid.data(), static_cast<std::int64_t>(invalid.size()), 0, &guest) == 0);
+        Require(FT_New_Memory_Face(nativeLibrary, invalid.data(), static_cast<FT_Long>(invalid.size()), 0, &native) == 0);
+        CheckLayers(guest, native, 1);
+        LegacyFreeType::GuestLayerIterator layers{};
+        std::uint32_t layerGlyph = 0x1234;
+        std::uint32_t layerColor = 0x5678;
+        Require(FT_Get_Color_Glyph_Layer_nid_postfix(guest, 1, &layerGlyph, &layerColor, &layers) == 1);
+        Require(FT_Get_Color_Glyph_Layer_nid_postfix(guest, 1, &layerGlyph, &layerColor, &layers) == 0);
+        Require(layerGlyph == glyphId && layerColor == paletteIndex && layers.layer == 1);
+        Require(FT_Done_Face_nid_postfix(guest) == 0 && FT_Done_Face(native) == 0);
+    }
+
     Require(FT_Done_FreeType_nid_postfix(guestLibrary) == 0 && FT_Done_FreeType(nativeLibrary) == 0);
     return 0;
 }

@@ -1,4 +1,6 @@
 import argparse
+import errno
+import io
 import json
 import os
 import stat
@@ -102,6 +104,32 @@ def queue_timeline(path, text):
             temporary.unlink(missing_ok=True)
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -113,18 +141,26 @@ def main(argv=None):
     parser.add_argument("--gap-ms", type=int, default=200)
     args = parser.parse_args(argv)
     try:
-        if os.path.realpath(args.timeline) == os.path.realpath(args.path) or (args.path.exists() and os.path.samefile(args.timeline, args.path)):
+        path = args.path
+        if path.is_symlink():
+            try:
+                path = path.resolve()
+            except RuntimeError as error:
+                raise ValueError(f"symbolic link loop: {args.path}") from error
+            if path.is_symlink():
+                raise ValueError(f"symbolic link loop: {args.path}")
+        if os.path.realpath(args.timeline) == os.path.realpath(path) or (path.exists() and os.path.samefile(args.timeline, path)):
             raise ValueError("the command file must be separate from the timeline JSON")
-        if args.path.is_dir():
+        if path.is_dir():
             raise ValueError(f"{args.path} is a directory")
-        if not args.path.parent.is_dir():
-            raise ValueError(f"directory does not exist: {args.path.parent}")
+        if not path.parent.is_dir():
+            raise ValueError(f"directory does not exist: {path.parent}")
         document = load_timeline(args.timeline)
-        text = compile_timeline(document, next_sequence(args.path), args.repeat, args.gap_ms)
-        queue_timeline(args.path, text)
+        text = compile_timeline(document, next_sequence(path), args.repeat, args.gap_ms)
+        queue_timeline(path, text)
     except (OSError, ValueError, RecursionError) as error:
         parser.exit(2, f"pad_timeline: {error}\n")
-    print(f"Queued {len(text.splitlines()) - 1} timed events in {args.path}")
+    write_stdout(f"Queued {len(text.splitlines()) - 1} timed events in {args.path}\n")
 
 
 if __name__ == "__main__":

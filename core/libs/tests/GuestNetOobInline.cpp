@@ -28,11 +28,22 @@ static int NativeAtMark(std::uintptr_t socket) {
 #ifdef _WIN32
     unsigned long mark = 0;
     Require(::ioctlsocket(static_cast<SOCKET>(socket), SIOCATMARK, &mark) == 0);
+    return mark == 0;
 #else
     int mark = 0;
     Require(::ioctl(static_cast<int>(socket), SIOCATMARK, &mark) == 0);
-#endif
     return mark != 0;
+#endif
+}
+
+static void RequireNativeMark(int descriptor, std::uintptr_t native, std::source_location location = std::source_location::current()) {
+    for (;;) {
+        const int before = NativeAtMark(native);
+        const int mark = sockatmark_nid_postfix(descriptor);
+        if (NativeAtMark(native) != before) continue;
+        Require(mark == before, location);
+        return;
+    }
 }
 
 static void CheckFlag(int socket, int expected) {
@@ -104,7 +115,7 @@ int main() {
             const int on = 1;
             Require(sceNetSetsockopt(socket, 0xffff, 0x100, &on, 3) == static_cast<int>(0x80410116u));
             Require(*sceNetErrnoLoc() == 22);
-            Require(sceNetSetsockopt(socket, 0xffff, 0x100, nullptr, 4) == static_cast<int>(0x80410116u));
+            Require(sceNetSetsockopt(socket, 0xffff, 0x100, nullptr, 4) == static_cast<int>(0x8041010eu));
         }
         CheckFlag(client, 0);
         std::array<std::uint8_t, 28> address{};
@@ -132,11 +143,11 @@ int main() {
         Require(::send(native, "!", 1, MSG_OOB) == 1);
         Require(::send(native, "B", 1, 0) == 1);
         std::array<char, 3> received{};
-        Require(sockatmark_nid_postfix(accepted) == NativeAtMark(acceptedNative));
+        RequireNativeMark(accepted, acceptedNative);
         Require(sceNetRecv(accepted, received.data(), 1, 0) == 1);
-        Require(sockatmark_nid_postfix(accepted) == NativeAtMark(acceptedNative));
+        RequireNativeMark(accepted, acceptedNative);
         Require(sceNetRecv(accepted, received.data() + 1, 1, 0) == 1);
-        Require(sockatmark_nid_postfix(accepted) == NativeAtMark(acceptedNative));
+        RequireNativeMark(accepted, acceptedNative);
         Require(sceNetRecv(accepted, received.data() + 2, 1, 0) == 1);
         Require(std::memcmp(received.data(), "A!B", 3) == 0);
         const int off = 0;

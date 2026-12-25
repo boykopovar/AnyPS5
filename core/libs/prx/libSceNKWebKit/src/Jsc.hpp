@@ -101,6 +101,7 @@ struct OpaqueJSContextGroup {
     JSValue weakRefDerefFunc = JS_UNDEFINED;
     JSClassID callbackObjectClassId = 0;
     JSClassID callbackCallableClassId = 0;
+    JSClassID dateConstructorClassId = 0;
     JSAtom toStringTagAtom = JS_ATOM_NULL;
     JSAtom toPrimitiveAtom = JS_ATOM_NULL;
     JSAtom hasInstanceAtom = JS_ATOM_NULL;
@@ -253,8 +254,12 @@ JSAtom JsStringToAtom(JSContext* qctx, const GuestJSString* str);
 GuestJSString* AtomToJsString(JSContext* qctx, JSAtom atom);
 std::string AtomToUtf8(JSContext* qctx, JSAtom atom);
 
+OpaqueJSWeakObjectMap* CreateWeakObjectMap(OpaqueJSContext* ctx, void* privateData, JSWeakMapDestroyedCallback callback);
+
 void CapturePendingException(OpaqueJSContext* ctx, JSValueRef* exception);
+void InstallDateConstructor(OpaqueJSContextGroup* group, JSContext* qctx);
 void SetExceptionValue(OpaqueJSContext* ctx, JSValueRef* exception, JSValue excVal);
+void InstallRegExpLegacyProperties(JSContext* qctx);
 void RegisterCallbackClasses(OpaqueJSContextGroup* group);
 void DefineToPrimitive(OpaqueJSContext* ctx, JSValueConst target, bool forGlobalObject);
 void RunClassInitialize(OpaqueJSContext* ctx, OpaqueJSValue* objHandle, OpaqueJSClass* jsClass);

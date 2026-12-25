@@ -84,10 +84,18 @@ struct DirectoryState {
     std::mutex mutex;
     std::filesystem::path path;
     bool virtualNamespace = false;
+    bool archiveOnly = false;
     bool nativeBacked = false;
     std::vector<DirectoryEntry> entries;
     std::size_t cursor = 0;
     bool loaded = false;
+    std::uint32_t archiveHandle = 0;
+    std::mutex lockMutex;
+    int lock = 0;
+
+    ~DirectoryState() {
+        if (lock != 0) AppArchiveLock_nid_no_patch(archiveHandle, &lock, 8);
+    }
 };
 
 std::mutex g_mutex;
@@ -246,6 +254,7 @@ void Load(DirectoryState& state, int fd) {
             Add(state, name, static_cast<std::uint64_t>(entryStatus.st_ino), EntryType(entryPath, followLinks));
         }
 #else
+        const bool followLinks = InsideApp0_nid_no_patch(directoryPath);
         for (std::filesystem::directory_iterator it(directoryPath, error), end; it != end; it.increment(error)) {
             if (error) throw std::system_error(error, "read directory descriptor");
             const auto utf8Name = it->path().filename().u8string();
@@ -255,8 +264,14 @@ void Load(DirectoryState& state, int fd) {
                 if (errno == ENOENT) continue;
                 throw std::system_error(errno, std::generic_category(), "stat directory entry");
             }
-            Add(state, name, static_cast<std::uint64_t>(entryStatus.st_ino), DirectoryEntryType(it->symlink_status(error)));
+            auto type = it->symlink_status(error);
             if (error) throw std::system_error(error, "stat directory entry");
+            if (followLinks && std::filesystem::is_symlink(type)) {
+                std::error_code targetError;
+                const auto target = it->status(targetError);
+                if (std::filesystem::is_directory(target) || std::filesystem::is_regular_file(target)) type = target;
+            }
+            Add(state, name, static_cast<std::uint64_t>(entryStatus.st_ino), DirectoryEntryType(type));
         }
         if (error) throw std::system_error(error, "read directory descriptor");
 #endif
@@ -325,6 +340,8 @@ int OpenDirectoryDescriptor(const std::filesystem::path& path) {
     AppArchiveNode archiveNode{};
     const bool archiveDirectory = AppArchiveLookup_nid_no_patch(path, &archiveNode) && archiveNode.Directory;
     state->virtualNamespace = archiveDirectory;
+    state->archiveOnly = archiveDirectory && !hostDirectory;
+    state->archiveHandle = archiveNode.Handle;
 #ifdef _WIN32
     state->nativeBacked = hostDirectory;
 #else
@@ -354,6 +371,22 @@ bool IsDirectoryDescriptor(int fd) {
 bool IsVirtualDirectoryDescriptor(int fd) {
     const auto state = Find(fd);
     return state && state->virtualNamespace;
+}
+
+bool IsArchiveOnlyDirectoryDescriptor(int fd) {
+    const auto state = Find(fd);
+    return state && state->archiveOnly;
+}
+
+int LockAppArchiveEntry(int fd, int operation) {
+    constexpr int GuestEbadf = 9;
+    if (const auto state = Find(fd); state && state->virtualNamespace) {
+        std::lock_guard lock(state->lockMutex);
+        return AppArchiveLock_nid_no_patch(state->archiveHandle, &state->lock, operation);
+    }
+    int error = GuestEbadf;
+    AppArchiveDescriptorLock_nid_no_patch(fd, operation, &error);
+    return error;
 }
 
 bool IsNativeDirectoryDescriptor(int fd) {

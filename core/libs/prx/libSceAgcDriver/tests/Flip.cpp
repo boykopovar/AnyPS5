@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentMode.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SwapchainImages.hpp"
 #include "prx/libc/include/Shutdown.hpp"
@@ -32,6 +33,21 @@
 #define APS5_CLOSE close
 #define APS5_FILENO fileno
 #endif
+
+namespace AgcDriver::DriverDetail {
+
+struct DriverTestAccess {
+    static bool FlipSubmissionHeld() {
+        return Driver::Get().flipHolders.load(std::memory_order_acquire) != 0;
+    }
+    static bool TitleHeld() {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.mutex);
+        return driver.idleWaiters != 0;
+    }
+};
+
+}
 
 namespace {
 
@@ -598,6 +614,31 @@ void testCpuFlipBehindReadyingFlip() {
         check(order->changed.wait_for(lock, std::chrono::seconds(5), [&] { return order->entered; }), "the GPU flip did not reach its output");
     }
     cpuFlip(8);
+    if (APS5_ENABLE_TIMING_LOG) {
+        std::thread samePort([&] { cpuFlip(7); });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!AgcDriver::DriverDetail::DriverTestAccess::FlipSubmissionHeld() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        const bool heldSubmission = AgcDriver::DriverDetail::DriverTestAccess::FlipSubmissionHeld();
+        bool noneLanded = false;
+        {
+            std::lock_guard lock(order->mutex);
+            noneLanded = order->landed.empty();
+            order->block = false;
+        }
+        order->changed.notify_all();
+        samePort.join();
+        check(heldSubmission, "the CPU flip did not wait for the preceding queued flip");
+        check(noneLanded, "a profiled CPU flip bypassed the held GPU flip");
+        check(landedWithin(3, std::chrono::seconds(5)), "the profiled flips did not all reach their outputs");
+        {
+            std::lock_guard lock(order->mutex);
+            check(order->landed == std::vector<std::uint32_t>({71, 81, 72}), "the profiled flips reached their outputs out of order");
+        }
+        AgcDriverWaitIdle_nid_postfix();
+        AgcDriverUnregisterVideoOutput_nid_postfix(7, held);
+        AgcDriverUnregisterVideoOutput_nid_postfix(8, other);
+        return;
+    }
     check(landedWithin(1, std::chrono::seconds(5)), "a CPU flip waited for another port's flip that was still being readied");
     cpuFlip(7);
     {
@@ -616,6 +657,62 @@ void testCpuFlipBehindReadyingFlip() {
     AgcDriverUnregisterVideoOutput_nid_postfix(8, other);
 }
 
+void testHeldFlipOfClosedOutput(bool reopen, bool withWait) {
+    auto gate = std::make_shared<Output>();
+    auto closed = std::make_shared<Output>();
+    auto replacement = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(8, gate);
+    AgcDriverRegisterVideoOutput_nid_postfix(7, closed);
+    {
+        std::lock_guard lock(gate->state->mutex);
+        gate->state->gate = true;
+        gate->state->waiting = false;
+    }
+    std::string error;
+    std::thread title([&] {
+        try {
+            std::array<std::uint32_t, 4> wait{0xc0021018, 8, 0, 0};
+            Packet packet{wait.data(), static_cast<std::uint32_t>(wait.size()), 0, {}};
+            check(sceAgcDriverSubmitDcb(&packet) == 0, "rendering wait submission failed");
+            std::array<std::uint32_t, 2> nop{0xc0001000, 0};
+            packet = {nop.data(), static_cast<std::uint32_t>(nop.size()), 0, {}};
+            for (int submission = 0; submission < 12; ++submission) check(sceAgcDriverSubmitDcb(&packet) == 0, "empty submission failed");
+            if (withWait) {
+                std::array<std::uint32_t, 10> words{0xc0021018, 7, 0, 0, 0xc004105c, 7, 0, 1, 0, 0};
+                packet = {words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+                check(sceAgcDriverSubmitDcb(&packet) == 0, "held flip submission failed");
+            } else {
+                AgcDriverSubmitFlip_nid_postfix(AgcDriver::FlipInfo{7, 0, 1, 0});
+            }
+        } catch (const std::exception& caught) {
+            error = caught.what();
+        }
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool held = false;
+    while (!(held = AgcDriver::DriverDetail::DriverTestAccess::TitleHeld()) && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    AgcDriverUnregisterVideoOutput_nid_postfix(7, closed);
+    if (reopen) AgcDriverRegisterVideoOutput_nid_postfix(7, replacement);
+    {
+        std::lock_guard lock(gate->state->mutex);
+        gate->state->gate = false;
+    }
+    gate->state->changed.notify_all();
+    title.join();
+    check(held, "the title was not held behind the blocked queue");
+    if (!error.empty()) throw std::runtime_error("a held flip of a closed output failed: " + error);
+    AgcDriverWaitIdle_nid_postfix();
+    check(closed->state->ready == 0 && closed->state->failed == 0, "a closed output received a flip that was held while it closed");
+    check(replacement->state->ready == 0 && replacement->state->failed == 0, "a reopened output received the flip of the output it replaced");
+    if (reopen) {
+        submitFlip(7);
+        AgcDriverWaitIdle_nid_postfix();
+        check(replacement->state->ready == 1, "a reopened output did not receive its own flip");
+        AgcDriverUnregisterVideoOutput_nid_postfix(7, replacement);
+    }
+    AgcDriverUnregisterVideoOutput_nid_postfix(8, gate);
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "present-mode") {
@@ -627,6 +724,14 @@ int main(int argc, char** argv) {
             testCpuFlipBehindReadyingFlip();
             LibcRunShutdown_nid_postfix();
             std::puts("AGC CPU flip ready order test passed");
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "held-closed-output") {
+            for (const bool reopen : {true, false}) {
+                for (const bool withWait : {false, true}) testHeldFlipOfClosedOutput(reopen, withWait);
+            }
+            LibcRunShutdown_nid_postfix();
+            std::puts("AGC held flip of a closed output test passed");
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "failure-log") {

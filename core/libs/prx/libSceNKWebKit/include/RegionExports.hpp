@@ -428,8 +428,6 @@ static_assert(sizeof(FilterOperation) == 16);
 struct DefaultFilterOperation : public FilterOperation {
     FilterOperationType m_representedType{FilterOperationType::Default};
     std::uint8_t m_subPad[7]{0, 0, 0, 0, 0, 0, 0};
-
-    FilterOperationType representedType() const { return m_representedType; }
 };
 
 static_assert(sizeof(DefaultFilterOperation) == 24);
@@ -537,7 +535,7 @@ static_assert(sizeof(TranslateTransformOperation) == 40);
 static_assert(sizeof(TransformOperationRef) == 8);
 static_assert(std::is_trivially_copyable_v<TransformOperationRef>);
 
-class Region {
+class RegionStorage {
 public:
     struct Span {
         int y{0};
@@ -611,6 +609,8 @@ public:
     IntRect m_bounds;
     std::unique_ptr<Shape> m_shape;
 };
+
+using Region = RegionStorage;
 
 static_assert(sizeof(Region) == 24);
 static_assert(offsetof(Region, m_bounds) == 0);

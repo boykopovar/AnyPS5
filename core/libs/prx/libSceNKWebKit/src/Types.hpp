@@ -13,10 +13,16 @@
 
 namespace NKWebKit {
 
+class BundleBackForwardList;
+class BundleBackForwardListItem;
+class BundlePageGroup;
+class BundlePage;
+
 std::optional<std::u16string> DecodeUtf8(const char* text, std::size_t length);
 std::optional<std::u16string> DecodeUtf8(const char* text);
 std::string EncodeUtf8(std::u16string_view text);
 std::size_t ConvertUtf16ToUtf8(std::u16string_view text, char* buffer, std::size_t bufferSize, bool strict);
+std::vector<const void*> CopyGuestRefs(const void* const* values, std::size_t count, const char* function);
 
 class String final : public ObjectOf<ObjectType::String> {
 public:
@@ -193,6 +199,17 @@ public:
     bool historyClearedForTesting = false;
     bool resourceLoadStatisticsCleared = false;
     std::uint32_t resourceLoadStatisticsNotifyCount = 0;
+
+    struct OriginAccessEntry {
+        std::string sourceOrigin;
+        std::string destinationProtocol;
+        std::string destinationHost;
+        bool allowDestinationSubdomains = false;
+
+        bool operator==(const OriginAccessEntry&) const = default;
+    };
+
+    std::vector<OriginAccessEntry> originAccessAllowList;
 };
 
 class BundleFrame final : public ObjectOf<ObjectType::BundleFrame> {
@@ -238,15 +255,30 @@ public:
     Retained<BundleFrame> documentFrame;
     Retained<BundleFrame> htmlIFrameElementContentFrame;
     Retained<String> htmlInputElementValue;
+    bool htmlInputElementAutoFillAvailable = false;
     bool htmlInputElementAutoFilled = false;
     bool htmlInputElementAutoFilledAndViewable = false;
     bool htmlInputElementSpellcheckEnabled = true;
     bool htmlInputElementLastChangeWasUserEdit = false;
     bool htmlTextAreaElementLastChangeWasUserEdit = false;
+    std::uint8_t htmlInputElementAutoFillButtonType = 0;
+    std::uint8_t htmlInputElementLastAutoFillButtonType = 0;
+    RectValue elementBounds{{0.0, 0.0}, {0.0, 0.0}};
+};
+
+class Image final : public ObjectOf<ObjectType::Image> {
+public:
+    explicit Image(int width = 0, int height = 0) : width(width), height(height) {}
+
+    int width = 0;
+    int height = 0;
 };
 
 class BundleHitTestResult final : public ObjectOf<ObjectType::BundleHitTestResult> {
 public:
+    Retained<BundleFrame> frame;
+    Retained<BundleFrame> targetFrame;
+    Retained<Image> image;
     Retained<URL> absoluteImageURL;
     Retained<URL> absoluteLinkURL;
     Retained<URL> absoluteMediaURL;
@@ -281,6 +313,18 @@ public:
     std::uint64_t renderTreeSize = 0;
     bool isFullScreen = false;
     bool hasComposition = false;
+    Retained<Object> topOverhangImage;
+    Retained<Object> bottomOverhangImage;
+    std::uint64_t paintedObjectsCounterThreshold = 0;
+    bool hasLocalDataForURL = false;
+    bool isUsingDarkAppearance = false;
+    double pageZoomFactor = 1.0;
+    double textZoomFactor = 1.0;
+};
+
+class BundlePageGroup final : public ObjectOf<ObjectType::BundlePageGroup> {
+public:
+    Retained<String> identifier;
 };
 
 class Download final : public ObjectOf<ObjectType::Download> {
@@ -410,6 +454,30 @@ public:
     }
 };
 
+class IconDatabase final : public ObjectOf<ObjectType::IconDatabase> {
+public:
+    std::map<std::string, std::string> pageURLToIconURL;
+    std::map<std::string, std::vector<std::uint8_t>> iconURLToData;
+    std::map<std::string, std::uint32_t> iconRetainCounts;
+    bool checkIntegrityBeforeOpening = false;
+    bool closed = false;
+    bool cleanupEnabled = false;
+    const void* client = nullptr;
+};
+
+class UserMediaPermissionCheck final : public ObjectOf<ObjectType::UserMediaPermissionCheck> {
+public:
+    bool completed = false;
+    Retained<String> userMediaID;
+    bool allowed = false;
+
+    void SetUserMediaAccessInfo(Retained<String> id, bool isAllowed) {
+        completed = true;
+        userMediaID = std::move(id);
+        allowed = isAllowed;
+    }
+};
+
 class UserMediaPermissionRequest final : public ObjectOf<ObjectType::UserMediaPermissionRequest> {
 public:
     bool decided = false;
@@ -454,14 +522,10 @@ public:
     Retained<String> mimeType;
     Retained<URL> provisionalURL;
     Retained<URL> unreachableURL;
-};
-
-class Image final : public ObjectOf<ObjectType::Image> {
-public:
-    explicit Image(int width, int height) : width(width), height(height) {}
-
-    int width = 0;
-    int height = 0;
+    Retained<Object> page;
+    Retained<Data> mainResourceData;
+    Retained<Data> webArchive;
+    bool isStopped = false;
 };
 
 class NavigationAction final : public ObjectOf<ObjectType::NavigationAction> {
@@ -491,11 +555,11 @@ public:
 
 class AuthenticationChallenge final : public ObjectOf<ObjectType::AuthenticationChallenge> {
 public:
-    std::string requestURL;
-    Retained<AuthenticationDecisionListener> decisionListener;
+    std::optional<std::string> requestURL;
+    Retained<AuthenticationDecisionListener> decisionListener = Make<AuthenticationDecisionListener>();
     int previousFailureCount = 0;
-    Retained<Object> proposedCredential;
-    Retained<Object> protectionSpace;
+    mutable Retained<Object> proposedCredential;
+    mutable Retained<Object> protectionSpace;
     bool isForMainResource = false;
     bool isInMainFrame = false;
 };
@@ -543,6 +607,20 @@ public:
     SizeValue size{ 0.0, 0.0 };
 };
 
+struct WKGeolocationProviderBase {
+    std::uint32_t version;
+    const void* clientInfo;
+};
+
+class GeolocationManager final : public ObjectOf<ObjectType::GeolocationManager> {
+public:
+    WKGeolocationProviderBase provider{0, nullptr};
+    bool hasProvider = false;
+    Retained<Object> lastPosition;
+    bool hasError = false;
+    std::u16string lastErrorMessage;
+};
+
 class ContentRuleListStore final : public ObjectOf<ObjectType::ContentRuleListStore> {
 public:
     std::u16string path;
@@ -555,6 +633,12 @@ public:
 
     Decision decision = Decision::None;
     Retained<Object> policies;
+};
+
+class FormSubmissionListener final : public ObjectOf<ObjectType::FormSubmissionListener> {
+public:
+    std::function<void()> completionHandler;
+    bool continued = false;
 };
 
 }  // namespace NKWebKit

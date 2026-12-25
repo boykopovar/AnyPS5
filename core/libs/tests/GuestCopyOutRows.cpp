@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -110,11 +112,51 @@ static void UnwritableDestinations() {
     Require(errno == 71);
 }
 
+static void GuestReadableChecks() {
+    std::uint8_t* pages = MapPages(3);
+    Protect(pages + 4096);
+#ifdef _WIN32
+    DWORD old = 0;
+    Require(VirtualProtect(pages + 8192, 4096, PAGE_READONLY, &old));
+#else
+    Require(mprotect(pages + 8192, 4096, PROT_READ) == 0);
+#endif
+    errno = 71;
+    Require(GuestReadable_nid_no_patch(nullptr, 0));
+    Require(GuestReadable_nid_no_patch(pages, 4096));
+    Require(GuestReadable_nid_no_patch(pages + 8192, 4096));
+    Require(!GuestReadable_nid_no_patch(nullptr, 1));
+    Require(!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(0x10), 16));
+    Require(!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(UINTPTR_MAX - 4), 8));
+    Require(!GuestReadable_nid_no_patch(pages + 4096, 16));
+    Require(!GuestReadable_nid_no_patch(pages + 4096 - 16, 32));
+    Require(!GuestReadable_nid_no_patch(pages + 8192 - 16, 32));
+    Require(errno == 71);
+    Unmap(pages, 3);
+}
+
+static void GuestFaultChecks() {
+    const auto beforeCalls = NotImplementedCalls_nid_no_patch();
+    bool threw = false;
+    try {
+        GuestFault_nid_no_patch("test_guest_fault_input");
+    } catch (const std::runtime_error& error) {
+        const std::string what = error.what();
+        threw = what.find("test_guest_fault_input") != std::string::npos &&
+            what.find("faults on") != std::string::npos &&
+            what.find("GuestCopyOutRows.cpp") != std::string::npos;
+    }
+    Require(threw);
+    Require(NotImplementedCalls_nid_no_patch() == beforeCalls);
+}
+
 int main() {
     StridedRows();
     ManyRows();
     EmptyCopies();
     RowsAroundAHole();
     UnwritableDestinations();
+    GuestReadableChecks();
+    GuestFaultChecks();
     return 0;
 }
