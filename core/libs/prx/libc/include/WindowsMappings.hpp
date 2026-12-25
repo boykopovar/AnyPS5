@@ -402,6 +402,19 @@ public:
         return memory.State == MEM_COMMIT && (memory.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
     }
 
+    MEMORY_BASIC_INFORMATION QuerySettled(std::uintptr_t address) {
+        std::lock_guard lock(mutex);
+        return query(address);
+    }
+
+    bool ReadSettled(std::uintptr_t source, void* destination, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        const auto memory = query(source);
+        if (memory.State != MEM_COMMIT || (memory.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
+        SIZE_T copied = 0;
+        return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(source), destination, bytes, &copied) != 0 && copied == bytes;
+    }
+
     bool ResidentSpan(std::uintptr_t address, std::size_t bytes, std::uintptr_t* start, std::uintptr_t* end) {
         std::lock_guard lock(mutex);
         auto run = residentRuns.upper_bound(address);
