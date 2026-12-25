@@ -1951,7 +1951,7 @@ void driverTests(const Device& device) {
             return std::string();
         };
         Require(handle(Variant::Compare, point) != handle(0u, point) && handle(Variant::Compare, point) == handle(Variant::Compare, point), "the compare variant did not take its own sampler");
-        Require(handle(Variant::PointFilter, linear) == handle(0u, std::array<std::uint32_t, 4>{linear[0], linear[1], ShaderRecompiler::PointFilteredSamplerWord(linear[0], linear[2]), linear[3]}) && handle(Variant::PointFilter, linear) != handle(0u, linear), "the point-filter variant did not take the point-filtered sampler");
+        Require(handle(Variant::PointFilter, linear) == handle(0u, point) && handle(Variant::PointFilter, linear) != handle(0u, linear), "the point-filter variant did not take the point-filtered sampler");
         Require(handle(Variant::IntegerView, black) != handle(0u, black) && handle(Variant::IntegerView, point) == handle(0u, point), "the integer variant did not split the samplers with a border only");
         Require(refusal(0u, white).find("opaque white border") != std::string::npos && handle(Variant::OpaqueWhite, white) != handle(0u, black), "the opaque-white variant does not decide an opaque-white border");
         Require(refusal(Variant::NumericMismatch, black).find("numeric class of its sampler's border color is unknown") != std::string::npos && handle(Variant::NumericMismatch, point) == handle(0u, point), "the numeric-mismatch variant does not refuse exactly the samplers with a border");
