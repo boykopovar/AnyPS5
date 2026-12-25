@@ -59,6 +59,7 @@ extern "C" int CopyGuestPath_nid_no_patch(const char* source, std::string& desti
 
 extern "C" std::filesystem::path ResolvePath_nid_no_patch(const char* path);
 extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& directory, const char* path, std::filesystem::path& resolved);
+extern "C" const char* SetResolutionBase_nid_no_patch(const char* base) noexcept;
 extern "C" bool GuestReadable_nid_no_patch(const void* source, std::size_t bytes);
 extern "C" bool GuestWritable_nid_no_patch(void* destination, std::size_t bytes);
 extern "C" bool GuestExecutableAddress_nid_no_patch(std::uintptr_t address);
@@ -76,6 +77,9 @@ extern "C" std::filesystem::path ResolvePathOrRelinkedModule_nid_no_patch(const 
 extern "C" std::filesystem::path ResolvePreferredModulePath_nid_no_patch(const char* path);
 extern "C" std::filesystem::path ResolveArchivedPath_nid_no_patch(const char* path, bool module = false);
 extern "C" std::filesystem::path ResolveDiskPath_nid_no_patch(const char* path);
+#ifndef _WIN32
+extern "C" bool InsideApp0_nid_no_patch(const std::filesystem::path& directory);
+#endif
 extern "C" std::filesystem::path RelinkedModulePath_nid_no_patch(const std::filesystem::path& path);
 extern "C" int SetWorkingDirectory_nid_no_patch(const char* resolved);
 extern "C" bool FinalPathComponentIsDot_nid_no_patch(const char* path);

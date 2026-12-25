@@ -1,10 +1,12 @@
 #include "Decoder/Jpeg.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -14,6 +16,21 @@
 #define STBI_ONLY_JPEG
 #define STBI_NO_STDIO
 #include "stb_image.h"
+
+static std::size_t allocationLimit = INT_MAX;
+static std::size_t largestAllocation = 0;
+
+void* operator new(std::size_t size) {
+    largestAllocation = std::max(largestAllocation, size);
+    if (size <= allocationLimit) {
+        if (void* memory = std::malloc(size != 0 ? size : 1)) return memory;
+    }
+    throw std::bad_alloc();
+}
+
+void operator delete(void* memory) noexcept { std::free(memory); }
+
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -77,6 +94,78 @@ static void RequireFullScaleMatchesStbi(const std::vector<std::uint8_t>& jpeg, s
     const auto image = Decoder::Jpeg::Decode(jpeg);
     Require(image && image->width == width && image->height == height && image->channels == channels);
     Require(image->pixels == pixels);
+}
+
+static void RequireOversizedHalfWidthChromaRefused(std::vector<std::uint8_t> jpeg) {
+    constexpr std::uint8_t frame[]{0xFF, 0xC0, 0x00, 0x11, 0x08};
+    const auto header = std::search(jpeg.begin(), jpeg.end(), std::begin(frame), std::end(frame));
+    Require(jpeg.end() - header > 9);
+    const std::uint8_t size[]{40000 >> 8, 40000 & 0xFF, 40000 >> 8, 40000 & 0xFF};
+    std::copy(std::begin(size), std::end(size), header + std::size(frame));
+    std::vector<std::uint8_t> output(4096);
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t channels = 0;
+    largestAllocation = 0;
+    Require(!Decoder::Jpeg::Decode(jpeg).has_value());
+    Require(!Decoder::Jpeg::DecodeInto(jpeg, 1, Decoder::Jpeg::PixelFormat::Rgb, output, 0, width, height, channels));
+    Require(largestAllocation <= INT_MAX);
+}
+
+static void RequireHalfWidthChromaWithoutMemoryMatchesStbi(const std::vector<std::uint8_t>& jpeg) {
+    int stbiWidth = 0;
+    int stbiHeight = 0;
+    int stbiChannels = 0;
+    const std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> expected(
+        stbi_load_from_memory(jpeg.data(), static_cast<int>(jpeg.size()), &stbiWidth, &stbiHeight, &stbiChannels, 0),
+        stbi_image_free);
+    Require(expected && stbiChannels == 3);
+    std::vector<std::uint8_t> output(static_cast<std::size_t>(stbiWidth) * stbiHeight * 3);
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t channels = 0;
+    allocationLimit = output.size() - 1;
+    const bool decoded = Decoder::Jpeg::DecodeInto(jpeg, 1, Decoder::Jpeg::PixelFormat::Rgb, output, 0, width, height, channels);
+    allocationLimit = INT_MAX;
+    Require(decoded && std::equal(output.begin(), output.end(), expected.get()));
+}
+
+static void RequireHalfWidthChromaInterpolation() {
+    using Decoder::Jpeg::PixelFormat;
+    struct Case { std::vector<std::uint8_t> cr; std::vector<std::uint8_t> red; };
+    const Case cases[]{{{128, 128, 228}, {128, 128, 128, 163, 233, 255}},
+                       {{128, 128, 228}, {128, 128, 128, 163, 233}},
+                       {{228, 128, 128}, {255, 233, 163, 128, 128, 128}},
+                       {{128, 128, 128, 128, 128, 128, 128, 128, 228}, {128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 163, 233, 255}}};
+    for (const Case& half : cases) {
+        const std::size_t width = half.red.size();
+        std::vector<std::uint8_t> planes(half.cr.size() * 3, 128);
+        planes.insert(planes.end(), half.cr.begin(), half.cr.end());
+        const auto jpeg = Decoder::Jpeg::EncodePlanarYuv(planes, static_cast<std::uint32_t>(width), 1, 100, Decoder::Jpeg::Sampling::Yuv422, 0, 0);
+        const auto image = Decoder::Jpeg::Decode(jpeg);
+        Require(image && image->width == width && image->height == 1 && image->channels == 3);
+        const auto decode = [&](PixelFormat format, std::size_t bytesPerPixel) {
+            std::vector<std::uint8_t> pixels(width * bytesPerPixel);
+            std::uint32_t decodedWidth = 0;
+            std::uint32_t decodedHeight = 0;
+            std::uint32_t decodedChannels = 0;
+            Require(Decoder::Jpeg::DecodeInto(jpeg, 1, format, pixels, 0, decodedWidth, decodedHeight, decodedChannels));
+            Require(decodedWidth == width && decodedHeight == 1 && decodedChannels == 3);
+            return pixels;
+        };
+        const auto rgb = decode(PixelFormat::Rgb, 3);
+        const auto rgba = decode(PixelFormat::Rgba, 4);
+        const auto bgra = decode(PixelFormat::Bgra, 4);
+        const auto gray = decode(PixelFormat::Gray, 1);
+        Require(image->pixels == rgb);
+        for (std::size_t x = 0; x < width; ++x) {
+            const std::uint8_t* pixel = &rgb[x * 3];
+            Require(Difference(pixel[0], half.red[x]) <= 4);
+            Require(rgba[x * 4] == pixel[0] && rgba[x * 4 + 1] == pixel[1] && rgba[x * 4 + 2] == pixel[2] && rgba[x * 4 + 3] == 0xFF);
+            Require(bgra[x * 4] == pixel[2] && bgra[x * 4 + 1] == pixel[1] && bgra[x * 4 + 2] == pixel[0] && bgra[x * 4 + 3] == 0xFF);
+            Require(gray[x] == (77 * pixel[0] + 150 * pixel[1] + 29 * pixel[2] + 128) >> 8);
+        }
+    }
 }
 
 int main() {
@@ -203,9 +292,14 @@ int main() {
         Require(boxError(odd, 31, 23, 3, *scaled, denominator) < 8);
     }
 
+    RequireHalfWidthChromaInterpolation();
     auto jpeg422 = Decoder::Jpeg::Encode(odd, 31, 23, 3, 90, Decoder::Jpeg::Sampling::Yuv422);
-    RequireFullScaleMatchesStbi(jpeg422, 31, 23, 3);
+    const auto image422 = Decoder::Jpeg::Decode(jpeg422);
+    Require(image422 && image422->width == 31 && image422->height == 23 && image422->channels == 3);
+    Require(boxError(odd, 31, 23, 3, *image422, 1) < 4);
     Require(IsJpeg(jpeg422));
+    RequireOversizedHalfWidthChromaRefused(jpeg422);
+    RequireHalfWidthChromaWithoutMemoryMatchesStbi(jpeg422);
     jpeg422.resize(jpeg422.size() - 2);
     RequireFullScaleMatchesStbi(jpeg422, 31, 23, 3);
 

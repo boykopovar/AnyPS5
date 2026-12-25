@@ -1,0 +1,8 @@
+if(BUILD_TESTING AND (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE))
+    add_test_executable(guest_equeue_exit_in_wait_handler_tests ${LIBS_INCLUDE_DIR}/tests/GuestEqueueExitInWaitHandler.cpp)
+    target_include_directories(guest_equeue_exit_in_wait_handler_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_equeue_exit_in_wait_handler_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_equeue_exit_in_wait_handler_tests)
+    add_test(NAME guest_equeue_exit_in_wait_handler COMMAND guest_equeue_exit_in_wait_handler_tests)
+    set_tests_properties(guest_equeue_exit_in_wait_handler PROPERTIES TIMEOUT 20 ENVIRONMENT_MODIFICATION "APS5_COARSE_TIMED_WAITS=unset:")
+endif()

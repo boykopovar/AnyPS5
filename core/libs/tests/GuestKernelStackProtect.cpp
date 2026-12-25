@@ -244,25 +244,33 @@ static void* APS5_VABI HoldThreadHeap(void* arg) {
 }
 
 static void CheckPinnedLaterPart(std::uintptr_t low) {
-    auto stack = GuestAllocations::GuestAllocationsLookup_nid_postfix(low, false);
-    Require(stack != nullptr && stack->allocationAddress % Page == 0 && stack->allocationAddress > Page);
-    const auto earlier = static_cast<std::uintptr_t>(stack->allocationAddress) - Page;
+    std::uintptr_t earlier = 0;
+    {
+        const auto stack = GuestAllocations::GuestAllocationsLookup_nid_postfix(low, false);
+        Require(stack != nullptr && stack->allocationAddress % Page == 0 && stack->allocationAddress > Page);
+        earlier = static_cast<std::uintptr_t>(stack->allocationAddress) - Page;
+    }
     Require(reinterpret_cast<std::uintptr_t>(pageBelowWorkerStack) <= earlier);
     Require(munmap_nid_postfix(pageBelowWorkerStack, Page) == 0);
     Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(earlier, false) == nullptr);
     Require(mmap_nid_postfix(reinterpret_cast<void*>(earlier), Page, 3, 0x1012, -1, 0) == reinterpret_cast<void*>(earlier));
-    pinProbe.earlier = earlier;
-    pinProbe.earlierBefore = QueryPage(earlier).raw;
-    pinProbe.pin = std::move(stack);
-    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&ReleaseStackPin);
-    const int protectedRange = mprotect_nid_postfix(reinterpret_cast<void*>(earlier), low + GuardBytes - earlier, 0x11);
-    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
-    Require(protectedRange == 0);
-    Require(pinProbe.waits != 0);
-    Require(!pinProbe.earlierChanged);
-    Require(!QueryPage(earlier).writable && !QueryPage(low).writable);
-    Require(mprotect_nid_postfix(reinterpret_cast<void*>(low), GuardBytes, 3) == 0);
-    Require(QueryPage(low).writable);
+    for (const int protection : {0x11, 0}) {
+        pinProbe = {};
+        pinProbe.earlier = earlier;
+        pinProbe.earlierBefore = QueryPage(earlier).raw;
+        pinProbe.pin = GuestAllocations::GuestAllocationsLookup_nid_postfix(low, false);
+        Require(pinProbe.pin != nullptr);
+        GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&ReleaseStackPin);
+        const int protectedRange = mprotect_nid_postfix(reinterpret_cast<void*>(earlier), low + GuardBytes - earlier, protection);
+        GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+        Require(protectedRange == 0);
+        Require(pinProbe.waits != 0);
+        Require(!pinProbe.earlierChanged);
+        Require(!QueryPage(earlier).writable && !QueryPage(low).writable);
+        Require(mprotect_nid_postfix(reinterpret_cast<void*>(earlier), Page, 3) == 0);
+        Require(mprotect_nid_postfix(reinterpret_cast<void*>(low), GuardBytes, 3) == 0);
+        Require(QueryPage(earlier).writable && QueryPage(low).writable);
+    }
     Require(munmap_nid_postfix(reinterpret_cast<void*>(earlier), Page) == 0);
 }
 #endif
@@ -619,8 +627,6 @@ int main(int argc, char** argv) {
     ProtectStack(0);
 #endif
 #ifdef __linux__
-    // The first thread object maps a guest heap span. A thread that lives until the end keeps that
-    // span and its own stack below this page, so the worker's stack follows the page directly.
     std::atomic<unsigned> workerDone{0};
     Pthread heapThread = nullptr;
     Require(scePthreadCreate(&heapThread, nullptr, HoldThreadHeap, &workerDone, nullptr) == SCE_OK);

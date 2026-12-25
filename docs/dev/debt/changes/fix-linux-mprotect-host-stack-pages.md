@@ -1,0 +1,5 @@
+# libkernel
+
+## change [sceKernelMprotect, sceKernelMtypeprotect]
+
+- [sceKernelMprotect, sceKernelMtypeprotect](../../../core/libs/prx/libkernel/DirectMemory/DirectMemory.cpp) (libkernel) - on a PS5 (firmware 13.60) both, and `mprotect`, change the mapped parts of a range, skip its gaps and return 0, also when the range starts in a gap or is wholly unmapped, as here. On the console `sceKernelMtypeprotect` over a range with any flexible page returns `0x8002002d` and changes nothing; here it changes the pages and returns 0, since flexible memory mapped through `mmap` is not tracked. The batch map and memory pool protect operations still return `EINVAL` for an unmapped start, which was not measured. Every part is checked for a GPU or image pin before the first is protected, stack parts only when they lose read access; a host failure in a later part leaves the earlier parts changed. On Linux a guest thread stack's host guard and frames, with the 16 KiB pages they share outside the stack, are skipped as gaps, where the console's guard is guest memory.
