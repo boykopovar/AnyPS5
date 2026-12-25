@@ -10937,6 +10937,34 @@ void comparedTableMemoTests() {
     std::puts("compared table memo tests passed");
 }
 
+std::size_t tableWalks = 0;
+
+void countTableWalk(int point) {
+    tableWalks += point == 1 ? 1u : 0u;
+}
+
+void comparedTableCollectTests() {
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    if (!AgcDriver::GuestMemory::WriteWatched()) return;
+    MixedTable memory;
+    {
+        ComparedTable table(memory.Addresses());
+        const auto built = table.UseInNextEpoch();
+        Require(table.Use().reused == 1u, "a table with tracked and compared textures was not reused");
+        tableWalks = 0;
+        AgcDriver::GuestMemory::SetObservationHookForTest(&countTableWalk);
+        const auto collected = table.UseInNextEpoch();
+        AgcDriver::GuestMemory::SetObservationHookForTest(nullptr);
+        Require(collected.reused == 1u && collected.skipped == MixedTable::Untracked && collected.textures == built.textures, "a table with compared textures was not reused in the next epoch");
+        Require(tableWalks == 1u, "a table with compared textures collected its one tracked range in " + std::to_string(tableWalks) + " walks");
+        storeTexel(memory.tracked.Address(130u * ComparedTable::TexelBytes), 0x3f800000u);
+        const auto stored = table.UseInNextEpoch();
+        Require(stored.resolved == 1u && stored.textures[130] != built.textures[130], "the merged collection hid a CPU store into a tracked texture beside compared ones");
+    }
+    Require(mock.live == 0, "the collected table leaked Vulkan objects");
+    std::puts("compared table collect tests passed");
+}
+
 struct ModuleShape {
     bool fragment = false;
     std::optional<std::uint32_t> fragmentMode;
@@ -18988,6 +19016,10 @@ int main(int argc, char** argv) {
 #endif
         if (argc == 2 && std::string_view(argv[1]) == "--compared-table-memo") {
             comparedTableMemoTests();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--compared-table-collect") {
+            comparedTableCollectTests();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-vram-summary") {
