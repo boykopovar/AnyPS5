@@ -43,8 +43,8 @@ private:
         PadInputState state{};
         std::array<bool, SDL_CONTROLLER_BUTTON_MAX> hostButtons{};
         std::array<Sint16, SDL_CONTROLLER_AXIS_MAX> hostAxes{};
-        std::array<bool, SDL_CONTROLLER_BUTTON_MAX> sharedButtons{};
-        std::array<bool, SDL_CONTROLLER_AXIS_MAX> sharedAxes{};
+        std::array<bool, SDL_CONTROLLER_BUTTON_MAX> polledButtons{};
+        std::array<bool, SDL_CONTROLLER_AXIS_MAX> polledAxes{};
         std::uint32_t outputSequence = 0;
         PadOutputState outputState{};
         bool outputPending = false;
@@ -78,6 +78,7 @@ private:
     PadInputState sampleController(int slot);
     void readHost(int slot);
     void readBindings(int slot);
+    void readPolled(int slot);
     PadInputState handOff(int slot, PadInputState state);
     void applyOutput();
     void enableSensors(int slot);
