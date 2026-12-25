@@ -1,13 +1,17 @@
 #include "prx/libSceNpManager/include/AdditionalExports.hpp"
 #include "prx/libSceNpManager/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include <cerrno>
 
 namespace {
 
 template <typename TValue>
 TValue ReadAt(const void* object, std::size_t offset, const char* function) {
     TValue value{};
-    if (!GuestCopyIn_nid_no_patch(&value, static_cast<const std::byte*>(object) + offset, sizeof(value))) NotImplemented_nid_no_patch(function);
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&value, static_cast<const std::byte*>(object) + offset, sizeof(value));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(function);
     return value;
 }
 

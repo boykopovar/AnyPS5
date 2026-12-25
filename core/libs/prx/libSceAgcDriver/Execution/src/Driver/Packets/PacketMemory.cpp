@@ -405,6 +405,24 @@ bool Driver::copyOnGpuBehindPendingSource(const Pm4::MemoryCopy& copy, std::uint
     return true;
 }
 
+std::vector<std::byte> Driver::knownCopySource(const Pm4::MemoryCopy& copy) {
+    static const bool enabled = std::getenv("APS5_PIPELINE_COPY_AT_COMMIT") == nullptr && std::getenv("APS5_CPU_STORES") == nullptr;
+    constexpr std::size_t knownCopyLimit = 65536;
+    if (!enabled || copy.bytes > knownCopyLimit) return {};
+    std::vector<std::byte> bytes(copy.bytes);
+    const auto queued = DrawPipeline::Queue0().StoredBytes(copy.source, copy.bytes, bytes);
+    if (queued == DrawPipeline::QueuedWrite::Stored) return bytes;
+    if (queued == DrawPipeline::QueuedWrite::Unknown) return {};
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{copy.source, copy.source + copy.bytes}}};
+    if (Graphics::StorageTexture::AnyPendingOverlaps(range) || Graphics::AnyShadowedOverlaps(copy.source, copy.bytes)) return {};
+    if (!Graphics::Recorder::SnapshotWriteOverlaps(copy.source, copy.bytes)) {
+        GuestMemory::Read(copy.source, bytes, 1);
+        return bytes;
+    }
+    if (Graphics::Recorder::LookupStoredBytes(copy.source, bytes)) return bytes;
+    return {};
+}
+
 bool Driver::enqueueDmaPacket(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue, const QueueState& state) {
     if (opcode != 0x50 || queue != 0 || packet.size() < 7 || !DrawPipeline::Active() || !deferredLabels().labels.empty()) return false;
     const auto source = ((packet[1] >> 29u) & 3u) | ((packet[6] >> 24u) & 4u) | ((packet[6] >> 25u) & 8u);
@@ -453,6 +471,16 @@ bool Driver::enqueueDmaPacket(std::span<const std::uint32_t> packet, std::uint32
     if (Pm4::DmaSource(packet) == 0 || Pm4::DmaSource(packet) == 3) Graphics::RequireNoMultisampleTarget(packet[2] | (static_cast<std::uint64_t>(packet[3]) << 32u), packet[6] & 0x3ffffffu, "a DMA copy");
     const auto copy = Pm4::DecodeMemoryCopy(packet);
     if (!copy.has_value() || copy->destination % 4 != 0 || copy->bytes % 4 != 0 || !GuestMemory::Accessible(reinterpret_cast<const void*>(copy->source), copy->bytes) || !GuestMemory::Accessible(reinterpret_cast<const void*>(copy->destination), copy->bytes, true)) return false;
+    if (auto known = knownCopySource(*copy); !known.empty()) {
+        auto queued = known;
+        DrawPipeline::Queue0().EnqueueStore([this, queue, address = copy->destination, bytes = std::move(known)] {
+            GuestMemory::SetCurrentPacket(0x50, queue);
+            Graphics::NoteCopyDestination(address, bytes.size());
+            commitStore(queue, address, bytes);
+        }, copy->destination, std::move(queued));
+        ++dmaCopiesOfKnownBytes;
+        return true;
+    }
     DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::DmaCopy, [this, queue, copy = *copy] {
         DrawPipeline::Queue0().ReleaseRunningReads();
         GuestMemory::SetCurrentPacket(0x50, queue);

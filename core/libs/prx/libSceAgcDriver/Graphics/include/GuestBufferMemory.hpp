@@ -211,6 +211,8 @@ bool ReadTrappableHostImportCovers(const Context& context, std::uint64_t address
 std::vector<std::pair<std::uint64_t, std::uint64_t>> HostImportsRefusedOverReadTraps();
 bool ComparedHostImportCovers(const Context& context, std::uint64_t address, std::size_t bytes);
 bool RewatchSampledRange(std::uint64_t address, std::size_t bytes);
+std::size_t SampledRewatchesLeft();
+bool SampledRewatchDue(std::uint64_t address, std::size_t bytes);
 std::uint64_t HostImportSetGeneration();
 struct RegisteredPiece {
     std::uint64_t address;
@@ -385,7 +387,7 @@ struct HeapMirrorHold {
 };
 HeapMirrorHold HeapMirrorsWithin(std::uint64_t begin, std::uint64_t end);
 void ClearSnapshotCopies(VkDevice device);
-std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own);
+std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own, bool addressStores = false);
 void ClearImageMirrors(VkDevice device);
 void ClearHostImports(VkDevice device, bool retiringDevice = false);
 void ClearResidentRanges(VkDevice device);
@@ -531,6 +533,7 @@ public:
     bool CopiedWritesOverlap(std::uint64_t address, std::size_t bytes) const;
     // Guest ranges the shader may write through descriptors, as [begin, end).
     const std::vector<std::pair<std::uint64_t, std::uint64_t>>& Writes() const { return writes; }
+    std::span<const std::pair<std::uint64_t, std::uint64_t>> DeclaredWrites() const { return {writes.data(), addressStores ? declaredWrites : writes.size()}; }
     // Whether any written range lives in a copied buffer, so a write-back must run once the GPU is done.
     bool HasCopiedWrites() const;
     // Reports writes into host-imported memory (made by the GPU in place, or copied back into it by
