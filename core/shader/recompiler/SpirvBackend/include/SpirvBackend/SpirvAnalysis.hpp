@@ -41,6 +41,7 @@ struct SpirvRequirements {
     bool imageAtomicLocks = false;
     bool narrowImageAtomicLocks = false;
     bool sharedInt64Atomics = false;
+    bool orderedLdsLanes = false;
     bool float64 = false;
     bool float64NeedsDevice = false;
     bool float64Rounded = false;

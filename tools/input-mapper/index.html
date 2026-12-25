@@ -43,6 +43,10 @@
                     <div id="controller-remaps"></div>
                 </details>
                 <details class="configuration-editor">
+                    <summary data-i18n="controllerAxes">Controller sticks and triggers</summary>
+                    <div id="axis-remaps"></div>
+                </details>
+                <details class="configuration-editor">
                     <summary data-i18n="inputSettings">Input settings</summary>
                     <p id="input-settings-help" class="hint" data-i18n="inputSettingsHelp">Leave a setting blank to inherit its value. Separate ToggleActions button names with commas.</p>
                     <div id="input-setting-values"></div>
@@ -78,6 +82,14 @@
             <button type="submit" value="cancel" data-i18n="keepEditing" autofocus>Keep editing</button>
             <button type="submit" value="discard" data-i18n="discard">Discard changes</button>
         </form>
+    </dialog>
+    <dialog id="draft-dialog" aria-labelledby="draft-title" aria-describedby="draft-help">
+        <h2 id="draft-title" data-i18n="draftTitle">Restore unsaved changes?</h2>
+        <p id="draft-help" data-i18n="draftHelp">This tab has a draft from before the reload. Restore it to keep editing, or discard it to start fresh.</p>
+        <div class="export-actions">
+            <button id="restore-draft" class="primary" type="button" data-i18n="restoreDraft" autofocus>Restore draft</button>
+            <button id="discard-draft" type="button" data-i18n="discard">Discard changes</button>
+        </div>
     </dialog>
     <div id="language-control" hidden></div>
     <dialog id="picker-dialog" aria-labelledby="picker-title">

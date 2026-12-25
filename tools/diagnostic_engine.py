@@ -28,6 +28,7 @@ TOOLS = "trace_digest trace_timeline performance_capture performance_compare run
 COMMANDS = "guide capabilities discover list doctor analyze summary findings compare capture timeline gui".split()
 COMMANDS.extend(("aggregate", "evidence", "history"))
 SECTIONS = "cpu gpu waits frames performance memory libraries audio metadata quality findings additional".split()
+COMMANDS.append("readiness")
 
 
 class DiagnosticError(Exception):
@@ -142,6 +143,26 @@ WORKFLOWS = {
 }
 
 
+def coverage_advice(items, workflows):
+    advice = {
+        "libraries": "Collect a run report with missing function coverage and check coverage.missing.",
+        "memory": "Include a memory mapping log covering the address and time of the stop.",
+        "audio": "Include the AudioOut log from the same run.",
+        "gpu": "Collect a trace with GPU timing events. Shader totals cannot establish GPU time.",
+        "budget": "Check the local trace digest capabilities before applying a frame budget.",
+        "metadata": "Include a run report from this build and title.",
+    }
+    missing = {section for flow in workflows.values() for section in flow["unavailable"]}
+    results = [{"section": section, "next": advice.get(section, "Capture a performance trace around the same scene.")}
+               for section in sorted(missing)]
+    for item in items:
+        for warning in item["quality"]["warnings"]:
+            action = ("Repeat a shorter capture around the event to reduce loss." if item["kind"] != "report"
+                      else "Check run.incomplete, run.recovered and truncated counts. Repeat with a clean shutdown.")
+            results.append({"kind": item["kind"], "warning": warning, "next": action})
+    return results
+
+
 def guide_context(options):
     options = copy.copy(options)
     options.full = False
@@ -182,7 +203,7 @@ def guide_context(options):
         findings = sorted((f for item in items for f in item["findings"]), key=lambda f: (f["severity"], f["id"]))
         context["findings"] = [{k: f[k] for k in ("id", "category", "severity")} for f in findings[:options.top]]
         context["findings_omitted"] = max(0, len(findings) - options.top)
-    return context
+    return context, items
 
 
 def guide_steps(topic, context, options, capabilities):
@@ -218,7 +239,7 @@ def guide_steps(topic, context, options, capabilities):
 
 def diagnostic_guide(options):
     available = capabilities()
-    context = guide_context(options) if options.input else {}
+    context, items = guide_context(options) if options.input else ({}, [])
     result = {"manual": "docs/dev/TRACING.md#anyps5-diagnostics",
               "usage": "Append each argument array to python tools/diagnostics.py. Replace INPUT and AFTER with local paths.",
               "checks": ["Read status, errors, quality and omitted. Exit 7 can carry partial evidence.",
@@ -231,6 +252,10 @@ def diagnostic_guide(options):
     if options.topic:
         topics = [options.topic]
     result["workflows"] = {topic: guide_steps(topic, context, options, available) for topic in topics}
+    if context:
+        advice = coverage_advice(items, result["workflows"])
+        result["coverage_advice"] = advice[:options.top]
+        result["advice_omitted"] = max(0, len(advice) - options.top)
     result["budget"] = available["budget"]
     if any("frames" in WORKFLOWS[topic][1] for topic in topics):
         result["budget_hint"] = ("Set --budget-ms to 1000 divided by target FPS." if available["budget"]
@@ -631,7 +656,7 @@ def compare_captures(before, after):
             "status": "complete" if before["status"] == after["status"] == "complete" else "incomplete"}
 
 
-def launch_capture(options):
+def capture_plan(options):
     exe = options.exe.resolve(strict=True)
     cwd = (options.cwd or exe.parent).resolve(strict=True)
     if not exe.is_file() or not cwd.is_dir() or (os.name == "nt" and exe.suffix.lower() != ".exe"):
@@ -643,6 +668,31 @@ def launch_capture(options):
     kind = "frames" if options.profile == "frames" else "seconds"
     window = (options.delay, options.duration)
     env, removed = capture.clean_environment(os.environ, {}, folder, kind, window)
+    return exe, cwd, folder, kind, window, env, removed
+
+
+def check_readiness(options):
+    import shutil
+
+    exe, cwd, folder, _, window, _, removed = capture_plan(options)
+    if not os.access(exe, os.X_OK) or not os.access(cwd, os.X_OK):
+        raise ValueError("cannot execute file or enter working directory")
+    if os.path.lexists(folder):
+        raise ValueError("choose a new capture directory")
+    parent = next((path for path in folder.parents if os.path.lexists(path)), None)
+    if parent is None or not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
+        raise ValueError("output parent must be a writable directory")
+    warnings = []
+    if options.profile == "performance" and options.timeout <= sum(window):
+        warnings.append("Allow time for startup, delay and the entire capture window before timeout")
+    return {"executable": exe.name, "profile": options.profile, "window": window, "removed": removed,
+            "free_bytes": shutil.disk_usage(parent).free, "warnings": warnings,
+            "limitations": ["No process launched or files written. Runtime support and actual writes are unverified."]}
+
+
+def launch_capture(options):
+    exe, cwd, folder, kind, window, env, removed = capture_plan(options)
+
     import queue
     import threading
 
@@ -743,7 +793,37 @@ def timeline(options):
 
 
 SENSITIVE = re.compile(r"token|password|secret|authorization|credential|api.?key|cookie|^env|user|email|run.?id", re.I)
-PRIVATE = re.compile(r"(?i)(?:[a-z]:[\\/]|/|\\\\|bearer\s|[\w.+-]+@|gh[pousr]_|github_pat_|sk-)[^\n]*")
+PRIVATE = re.compile(r"(?i)(?:[a-z]:[\\/]|/|\\\\|bearer\s|(?<![\w.+-])[\w.+-]+@|gh[pousr]_|github_pat_|sk-)[^\n]*")
+GUEST_LIBRARY = r"libSce[A-Z]\w{0,63}(?:\.guest)?(?:\.s?prx)?"
+GUEST_FUNCTION = r"(?:_{0,2}sce[A-Z]|_{1,2}Z)\w{0,255}"
+PUBLIC = re.compile(
+    rf"(?:lib\w{{1,64}}|\?)!{GUEST_FUNCTION}|{GUEST_FUNCTION}|{GUEST_LIBRARY}"
+    rf"|Called (?:lib\w{{1,64}} )?{GUEST_FUNCTION}, which is not implemented\.", re.ASCII)
+
+
+def sanitize_finding(value):
+    category, separator, subject = value.partition("/")
+    if separator and category in ("stop", "missing", "loss", "budget", "audio"):
+        return category + separator + sanitize(subject)
+    return sanitize(value)
+
+
+def sanitize_comparison(row, labels):
+    result = sanitize(row, report=False, labels=labels)
+    if isinstance(row, dict):
+        for key in ("new", "no_longer_observed"):
+            entries = row.get(key)
+            if isinstance(entries, list) and all(isinstance(entry, str) for entry in entries):
+                result[key] = [sanitize_finding(entry) for entry in entries]
+    return result
+
+
+def sanitize_text(value):
+    if SENSITIVE.search(value):
+        return "[redacted]"
+    if re.fullmatch(r"(?:core|relinker|tools)/(?:[\w-]+/)*[\w-]+\.(?:cpp|hpp|c|h|py)(?::[0-9]+)?", value):
+        return value
+    return PRIVATE.sub("[redacted]", value)
 
 
 def sanitize(value, *, report=True, labels=None):
@@ -762,7 +842,12 @@ def sanitize(value, *, report=True, labels=None):
                 label += "-"
             if label != key:
                 labels[id(result), key] = label
-            result[label] = "[redacted]" if sensitive else sanitize(child, report=False, labels=labels)
+            if report and key == "comparisons" and isinstance(child, list):
+                result[label] = [sanitize_comparison(row, labels) for row in child]
+            elif key in ("artifact", "baseline", "candidate") and isinstance(child, str):
+                result[label] = sanitize_text(child)
+            else:
+                result[label] = "[redacted]" if sensitive else sanitize(child, report=False, labels=labels)
         if report and isinstance(value.get("omitted"), dict):
             paths = {}
             for pointer, count in value["omitted"].items():
@@ -788,11 +873,7 @@ def sanitize(value, *, report=True, labels=None):
     if isinstance(value, list):
         return [sanitize(v, report=False, labels=labels) for v in value]
     if isinstance(value, str):
-        if SENSITIVE.search(value):
-            return "[redacted]"
-        if re.fullmatch(r"(?:core|relinker|tools)/(?:[\w-]+/)*[\w-]+\.(?:cpp|hpp|c|h|py)(?::[0-9]+)?", value):
-            return value
-        return PRIVATE.sub("[redacted]", value)
+        return value if PUBLIC.fullmatch(value) else sanitize_text(value)
     return value
 
 
@@ -821,7 +902,7 @@ def report_view(result, options):
             if options.section != "findings" and options.section not in item:
                 item["unavailable"] = options.section
     if options.section in (None, "findings"):
-        result["findings"] = sorted(findings, key=lambda x: (x["severity"], x["id"]))
+        result["findings"] = sorted(findings, key=lambda x: x["severity"])
     if options.command == "findings" or options.section == "findings":
         del result["artifacts"]
     return result if options.full else bounded(result, limit)

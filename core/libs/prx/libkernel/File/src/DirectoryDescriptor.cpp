@@ -254,6 +254,7 @@ void Load(DirectoryState& state, int fd) {
             Add(state, name, static_cast<std::uint64_t>(entryStatus.st_ino), EntryType(entryPath, followLinks));
         }
 #else
+        const bool followLinks = InsideApp0_nid_no_patch(directoryPath);
         for (std::filesystem::directory_iterator it(directoryPath, error), end; it != end; it.increment(error)) {
             if (error) throw std::system_error(error, "read directory descriptor");
             const auto utf8Name = it->path().filename().u8string();
@@ -263,8 +264,14 @@ void Load(DirectoryState& state, int fd) {
                 if (errno == ENOENT) continue;
                 throw std::system_error(errno, std::generic_category(), "stat directory entry");
             }
-            Add(state, name, static_cast<std::uint64_t>(entryStatus.st_ino), DirectoryEntryType(it->symlink_status(error)));
+            auto type = it->symlink_status(error);
             if (error) throw std::system_error(error, "stat directory entry");
+            if (followLinks && std::filesystem::is_symlink(type)) {
+                std::error_code targetError;
+                const auto target = it->status(targetError);
+                if (std::filesystem::is_directory(target) || std::filesystem::is_regular_file(target)) type = target;
+            }
+            Add(state, name, static_cast<std::uint64_t>(entryStatus.st_ino), DirectoryEntryType(type));
         }
         if (error) throw std::system_error(error, "read directory descriptor");
 #endif

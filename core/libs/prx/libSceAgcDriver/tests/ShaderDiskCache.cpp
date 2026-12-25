@@ -480,6 +480,7 @@ CompiledVariant sampleVariant() {
     info.bindings.pushDataStartDword = 2;
     info.bindings.memoryOffsetDword = 1;
     info.bindings.memoryOffsetCount = 5;
+    info.bindings.sampledImageStateCount = 4;
     info.bindings.stencilReferenceDword = 23u;
     info.bindings.userDataRegisters = {4, 5, 9};
     info.bindings.descriptors = {{DescriptorBindingKind::Buffers, {0, 1}}, {DescriptorBindingKind::FlattenedSrt, {}}};
@@ -1108,6 +1109,7 @@ void verifyKeySensitivity() {
     changes("the check of spanned waves kept past an OpUnreachable", [](SampleRequest& sample) { sample.request.target.spannedUnreachableVerify = true; });
     changes("inlined span reads in two-lane modules", [](SampleRequest& sample) { sample.request.target.twoLaneSpanReadInline = true; });
     changes("unrolled address lookup exits", [](SampleRequest& sample) { sample.request.target.allowBdaLookupUnroll = true; });
+    changes("NaN repairs kept inline", [](SampleRequest& sample) { sample.request.target.inlineNanRepairs = true; });
     changes("per-request GCN decoding enabled", [](SampleRequest& sample) { sample.request.gcnGuestShaders = true; });
     changes("the workgroup size limit", [](SampleRequest& sample) { sample.request.target.maxWorkgroupSize[2] = 128; });
     changes("the invocation limit", [](SampleRequest& sample) { sample.request.target.maxWorkgroupInvocations = 512; });
@@ -1464,7 +1466,7 @@ int runSwitchedSpecialized(const std::string& name) {
 void verifySpecializedSwitch(const char* self) {
     ShaderDiskCache::StoreSpecialized(SwitchedSpecializedKey, SwitchedSpecializedWords);
     ShaderDiskCache::Flush();
-    for (const std::string name : {"APS5_NO_NAN_PAYLOAD_ELIMINATION", "APS5_RUNTIME_TYPED_BUFFER_FORMAT", "APS5_RUNTIME_FORMATTED_BUFFER_FORMAT"}) {
+    for (const std::string name : {"APS5_NO_NAN_PAYLOAD_ELIMINATION", "APS5_RUNTIME_TYPED_BUFFER_FORMAT", "APS5_RUNTIME_FORMATTED_BUFFER_FORMAT", "APS5_RUNTIME_WRITTEN_FORMATTED_BUFFER_FORMAT"}) {
         if (std::getenv(name.c_str()) != nullptr) continue;
         setEnvironment(name.c_str(), "1");
         const std::string command = "\"" + std::string(self) + "\" --specialized-switch " + name;
@@ -2143,7 +2145,7 @@ void verifySpecializationLiveness() {
     emit(spv::OpLabel, {11u});
     emit(spv::OpLoad, {3u, 12u, 8u});
     emit(spv::OpIMul, {3u, 13u, 12u, 7u});
-    emit(spv::OpIAdd, {3u, 14u, 13u, 7u});
+    emit(spv::OpIAdd, {3u, 14u, 13u, 12u});
     emit(spv::OpCopyObject, {3u, 15u, 12u});
     emit(spv::OpCopyObject, {3u, 16u, 15u});
     emit(spv::OpIAdd, {3u, 17u, 16u, 7u});
@@ -3888,6 +3890,7 @@ void verifyEntryRefresh() {
     CompiledVariant stale;
     file = readEntry(path);
     require(DecodeEntry(file, key, stale) == LoadStatus::Stale && stale.artifact.spirv == variant.artifact.spirv && stale.finalStepInput == variant.finalStepInput, "an entry left with one run's header over another run's metadata is not offered as stale with its words");
+    secondRefresh.reset();
     require(firstRefresh == nullptr, "the run whose header ended over the other run's metadata reported a plain hit");
     require(Persist(key, first) != nullptr && DecodeEntry(readEntry(path), key, decoded) == LoadStatus::Loaded, "the run that saw the mixed entry did not write it whole");
     requireSameVariant(first, decoded, "whole write after two refreshes");
@@ -3943,17 +3946,23 @@ void verifyEntryRefresh() {
     requireSameVariant(longest, decoded, "refresh over slack");
     require(Persist(key, variant) != nullptr && readEntry(path).size() == EncodeEntry(key, variant).size(), "a whole write did not remove the slack");
 
-    require(WriteFileAtomically(path, older), "cannot write the stale entry to be replaced");
-    auto replacement = variant;
-    replacement.artifact.descriptorFaults += 7u;
-    const auto replacementFile = EncodeEntry(key, replacement);
-    SetRefreshProbe([&](const std::filesystem::path& patched) { require(WriteFileAtomically(patched, replacementFile), "cannot replace the entry during its refresh"); });
-    const auto raced = Refresh(key, variant);
-    SetRefreshProbe({});
+    bool replacesOpenEntries = true;
 #ifdef _WIN32
-    if (!PosixReplaceUnsupported(path.parent_path()))
+    if (PosixReplaceUnsupported(path.parent_path())) {
+        std::fprintf(stderr, "shader disk cache: %s has no POSIX rename (ERROR_INVALID_PARAMETER), so an entry cannot be replaced while a refresh patches it; skipping those cases\n", path.parent_path().string().c_str());
+        replacesOpenEntries = false;
+    }
 #endif
-    require(raced == nullptr && readEntry(path) == replacementFile, "a refresh of an entry replaced while it was patched reported success");
+    if (replacesOpenEntries) {
+        require(WriteFileAtomically(path, older), "cannot write the stale entry to be replaced");
+        auto replacement = variant;
+        replacement.artifact.descriptorFaults += 7u;
+        const auto replacementFile = EncodeEntry(key, replacement);
+        SetRefreshProbe([&](const std::filesystem::path& patched) { require(WriteFileAtomically(patched, replacementFile), "cannot replace the entry during its refresh"); });
+        const auto raced = Refresh(key, variant);
+        SetRefreshProbe({});
+        require(raced == nullptr && readEntry(path) == replacementFile, "a refresh of an entry replaced while it was patched reported success");
+    }
 
     const std::vector<std::byte> specializedKey{std::byte{0x73}, std::byte{0x70}, std::byte{0x65}, std::byte{0x63}, std::byte{0x52}};
     const std::vector<std::uint32_t> specializedWords{0x07230203u, 0x00010600u, 0u, 16u, 0u, 0x00020011u, 5u};
@@ -3976,6 +3985,7 @@ void verifyEntryRefresh() {
     require(WriteFileAtomically(specializedPath, damagedSpecialized), "cannot write the specialized entry with damaged words");
     require(!RefreshSpecialized(specializedKey, specializedWords, {0x99u, 0xaau}) && readEntry(specializedPath) == damagedSpecialized, "a specialized refresh patched the header over words damaged on disk");
 
+    if (!replacesOpenEntries) return;
     auto otherSpecializedWords = specializedWords;
     otherSpecializedWords.back() = 6u;
     StoreSpecialized(specializedKey, otherSpecializedWords, {0x99u, 0xabu});
@@ -3985,10 +3995,67 @@ void verifyEntryRefresh() {
     SetRefreshProbe([&](const std::filesystem::path& patched) { require(WriteFileAtomically(patched, replacementSpecialized), "cannot replace the specialized entry during its refresh"); });
     const bool racedSpecialized = RefreshSpecialized(specializedKey, specializedWords, {0x99u, 0xaau});
     SetRefreshProbe({});
-#ifdef _WIN32
-    if (!PosixReplaceUnsupported(specializedPath.parent_path()))
-#endif
     require(!racedSpecialized && readEntry(specializedPath) == replacementSpecialized, "a specialized refresh of an entry replaced while it was patched reported success");
+}
+
+void verifyCachedImageComponents(bool warm) {
+    constexpr std::array code{0x7e3c02ffu, 0x3fa00000u, 0x7e3e02ffu, 0x3f000000u, 0xf0800808u,
+                              0x00610a1eu, 0x34060082u, 0xe0701000u, 0x80000a03u, 0xbf810000u};
+    constexpr std::array caps{1u, 11u, 43u, 44u, 45u, 46u, 49u, 50u, 55u, 56u, 61u, 62u, 63u, 64u, 65u, 66u, 67u, 68u, 5302u, 5307u, 4448u, 5347u};
+    constexpr std::array<std::string_view, 3> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage", "SPV_EXT_descriptor_indexing"};
+    const SpirvTarget target{0x00402000u, 0x00010400u, 32u, 1u, caps, extensions, false, {1024, 1024, 64}, 1024, 65536};
+    const ShaderComputeStageInfo compute{{32u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+    for (const auto pushBytes : {128u, 0u}) {
+        std::shared_ptr<const SourceHandle> handle;
+        PipelineIdentity first;
+        std::vector<std::uint32_t> firstWords;
+        for (const auto selector : {7u, 1u, 0u, 4u, 1u, 7u}) {
+            const auto swizzle = 0x1acu | (selector << 9);
+            const std::array<std::uint32_t, 16> user{0x100000u, 0, 256, 0x31016facu, 0x2000u,
+                (56u << 20) | (3u << 30), 7u, 0x90000000u | swizzle, 0, 0, 0, 0, 0x92u};
+            RecompileRequest request{{ShaderStage::Compute, 0x8000u, code, 0, {}},
+                {32u, 0u, user, compute, std::nullopt, std::nullopt, {}}, target, {0, 0, 0, pushBytes}};
+            if (!handle) handle = PrepareShader(request);
+            const auto invocation = PreparedShaderInvocation::TryCreate(request, handle);
+            require(invocation.has_value(), "cached image request lost its prepared handle");
+            SrtRuntime runtime;
+            runtime.userData = user;
+            runtime.shaderBase = request.shader.codeAddress;
+            const auto result = invocation->Materialize(*invocation->Capture(runtime));
+            const auto module = result->spirv.Words();
+            if (firstWords.empty()) {
+                first = result->Identity();
+                firstWords.assign(module.begin(), module.end());
+                auto changed = *result;
+                constexpr std::size_t generatorWord = 2;
+                changed.spirv[generatorWord] ^= 1u;
+                require(changed.Identity() != first, "equal-sized distinct module contents shared an identity");
+                changed = *result;
+                changed.specialization.push_back({0xcafeu, 1u});
+                require(changed.Identity() != first, "retained specialization did not affect identity");
+            }
+            require(!first.Empty() && result->Identity() == first && std::ranges::equal(firstWords, module),
+                    "image selector changed module content or pipeline identity");
+            std::vector<std::uint32_t> words(result->pushConstants.size() / sizeof(std::uint32_t));
+            if (pushBytes) {
+                require(result->pushConstants.size() == words.size() * sizeof(std::uint32_t) && !words.empty(), "missing push data");
+                std::memcpy(words.data(), result->pushConstants.data(), result->pushConstants.size());
+            } else {
+                const auto data = std::ranges::find(result->bindings, DescriptorRole::ShaderData, &DescriptorBinding::role);
+                require(data != result->bindings.end() && words.empty(), "missing storage data");
+                words.assign(data->guestDescriptor.begin(), data->guestDescriptor.end());
+            }
+            const auto expected = swizzle | ((selector == 1 ? 192u : selector == 0 ? 64u : 0u) << 12);
+            require(result->shaderDataDwords == 18 && words.size() == 18 && words.at(17) == expected,
+                    "cached dispatch lost its image component word at dword 17");
+        }
+        std::cout << "pushBytes=" << pushBytes << " identity=" << first.low << "/" << first.high << '\n';
+    }
+    ShaderDiskCache::Flush();
+    const auto counts = ShaderDiskCache::Totals();
+    std::cout << "planHits=" << counts.planHits << " variantHits=" << counts.hits << " variantMisses=" << counts.misses << '\n';
+    if (warm) require(counts.planHits && counts.hits >= 2 && counts.misses == 0, "warm component test missed disk entries");
+
 }
 
 void verifyDefaultDirectory(const std::filesystem::path& self) {
@@ -4045,6 +4112,10 @@ int main(int argc, char** argv) {
             verifyPrebuiltPackOwnership(directory);
             verifyPrebuiltDynamicOffsets(directory);
             std::filesystem::remove_all(directory);
+            return 0;
+        }
+        if (argc == 2 && (std::string_view(argv[1]) == "--seed-image-components" || std::string_view(argv[1]) == "--load-image-components")) {
+            verifyCachedImageComponents(std::string_view(argv[1]) == "--load-image-components");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--resource-plan-codec") {
@@ -4111,6 +4182,8 @@ int main(int argc, char** argv) {
         verifyPersist();
         verifyReleaseMapped();
         verifyMappedBytes();
+        require(RunSelf(ArgumentPath(argv, 0), "--seed-image-components") == 0, "could not seed the image component cache");
+        require(RunSelf(ArgumentPath(argv, 0), "--load-image-components") == 0, "could not reuse the image component cache");
         verifyAcrossProcesses(ArgumentPath(argv, 0));
         verifyFrontEndVersions();
         verifyFrontEndReuse(ArgumentPath(argv, 0));

@@ -82,6 +82,36 @@ void CheckLongLanguageTag() {
     }
 }
 
+void CheckKeywordFailure(const std::string& locale, std::int32_t expectedStatus) {
+    const std::string expected = locale.substr(0, locale.find('@') + 1);
+    for (const std::int32_t capacity : {0, 2, 64}) {
+        std::array<char, 80> buffer{};
+        buffer.fill('Q');
+        std::int32_t status = 0;
+        const auto length = uloc_canonicalize(locale.c_str(), buffer.data(), capacity, &status);
+        assert(length == static_cast<std::int32_t>(expected.size()));
+        assert(status == expectedStatus);
+        const auto copied = static_cast<std::size_t>(std::min(capacity, length));
+        assert(std::memcmp(buffer.data(), expected.data(), copied) == 0);
+        for (std::size_t index = copied; index < buffer.size(); ++index) assert(buffer[index] == 'Q');
+    }
+}
+
+void CheckKeywordFailures() {
+    for (const char* locale : {"en@a=", "en@a= ;b=c", "en@=b", "en@ =b", "en@a=b;;c=d", "en@a=b;c", "en@a=b;c;d=e"})
+        CheckKeywordFailure(locale, 3);
+    CheckKeywordFailure("en@abcdefghijklmnopqrstuvwxy=1", 5);
+    CheckKeywordFailure("en@a                        =1", 5);
+    std::string many = "en@";
+    for (char name = 'a'; name < 'a' + 25; ++name) many += std::string(1, name) + "=1;";
+    std::array<char, 160> buffer{};
+    std::int32_t status = 0;
+    assert(uloc_canonicalize(many.c_str(), buffer.data(), 160, &status) == static_cast<std::int32_t>(many.size()) - 1);
+    assert(status == 0 && many.compare(0, many.size() - 1, buffer.data()) == 0);
+    CheckKeywordFailure(many + "a=2", 5);
+    CheckKeywordFailure(many + "z=2", 5);
+}
+
 void CheckKeyword(const char* locale, const char* keyword, const char* expected,
                   std::int32_t expectedStatus = 0) {
     for (const std::int32_t capacity : {0, 1, 2, 3, 4, 5, 8, 64}) {
@@ -213,6 +243,8 @@ int main() {
         {"x-foo", "x-foo"}, {"I_Enochian", "i-enochian"}, {"x-foo_US", "x-foo"}, {"X-", "x-"},
         {"i-klingon-Latn-DE", "i-klingon"}, {"x", "x"}, {"i.utf8", "i"},
         {"i-hakka_MT_XEMXIJA", "i-hakka"}, {"I-hakka_MX", "i-hakka"}, {"X-KLINGON_us_SANJOSE", "x-klingon"},
+        {"ROOT", ""}, {"root@kw=foo", "root"}, {"root_US", "root"}, {"Root-Latn", "root"}, {"root.utf8", "root"},
+        {"UND", ""}, {"und_US", ""}, {"Und-Latn", ""}, {"und@kw=foo", ""}, {"und.utf8", "und"}, {"undx", "undx"},
     });
     Check(uloc_getCountry, true, {
         {"en", ""}, {"en_US", "US"}, {"en-US", "US"}, {"zh_Hant_TW", "TW"},
@@ -220,7 +252,7 @@ int main() {
         {"en__POSIX", ""}, {"sr_Latn_RS@currency=EUR", "RS"}, {"eng_USA", "US"},
         {"de-deu", "DE"}, {"zho_Hant_TWN", "TW"}, {"sr_Latn_SRB", "RS"}, {"en_XYZ", "XYZ"},
         {"en_XEA", "XEA"}, {"en_a1", "A1"}, {"en_12", "12"}, {"en_1ab", "1AB"},
-        {"en__US", ""}, {"en_Latn__US", ""}, {"x-foo_US", "US"}, {"i-klingon-Latn-DE", "DE"},
+        {"en__US", ""}, {"en_Latn__US", ""}, {"x-foo_US", "US"}, {"i-klingon-Latn-DE", "DE"}, {"root_US", "US"}, {"und_US", "US"},
         {"I-hakka_MX", "MX"}, {"X-KLINGON_us_SANJOSE", "US"},
     });
     Check(uloc_getScript, true, {
@@ -241,6 +273,11 @@ int main() {
         {"x-elmer", ""}, {"en-a-bbb-x-foo", "en"}, {"i-klingon@currency=EUR", "i-klingon"},
         {"x-private@currency=EUR", "x-private"}, {"x_foo", "x-foo"}, {"i-klingon.utf8", "i-klingon.utf8"},
         {"zh_YUE", "zh_YUE"}, {"art_LOJBAN", "art__LOJBAN"},
+        {"root@kw=foo", "root"}, {"root_US", "root_US"}, {"root.utf8", "root.utf8"}, {"und.utf8", "und.utf8"},
+        {"und_US", "_US"}, {"und@kw=foo", ""},
+        {"no@ny", "no@ny"}, {"no-no.utf32@B", "no_NO.utf32@B"}, {"qz-qz@Euro", "qz_QZ@Euro"},
+        {"en_GB@EURO", "en_GB@EURO"}, {"no-no-ny.utf8@B", "no_NO_NY.utf8@B"}, {"mr@", "mr@"},
+        {"en@a;b", "en@a;b"}, {"en@a;b=c", "en"}, {"en@currency=EUR", "en"},
     });
     Check(uloc_canonicalize, false, {
         {"EN-us", "en_US"}, {"eN_LatN_us", "en_Latn_US"},
@@ -249,6 +286,20 @@ int main() {
         {"de_DE@currency=EUR;collation=phonebook", "de_DE@collation=phonebook;currency=EUR"},
         {"fr@collation=phonebook", "fr@collation=phonebook"},
         {"deu_DEU@currency=EUR", "de_DE@currency=EUR"},
+        {"en_Hant_IL_VALLEY_GIRL@ currency = EUR; calendar = Japanese ;", "en_Hant_IL_VALLEY_GIRL@calendar=Japanese;currency=EUR"},
+        {"es_ES_PREEURO@CALendar=Japanese", "es_ES_PREEURO@calendar=Japanese"},
+        {"es_ES_EURO@SHOUT=zipeedeedoodah", "es_ES_EURO@shout=zipeedeedoodah"},
+        {"en@currency=USD;currency=EUR", "en@currency=USD"}, {"en@b=1;a=2;B=3", "en@a=2;b=1"},
+        {"en@a1=x;a=y", "en@a=y;a1=x"}, {"en@c u r=U S", "en@cur=U S"}, {"en@a=1;", "en@a=1"},
+        {"en@a=1;  ", "en@a=1"}, {"en@a;b=c", "en"}, {"en@a=b=c;d==", "en@a=b=c;d=="},
+        {"en@abcdefghijklmnopqrstuvwx=1", "en@abcdefghijklmnopqrstuvwx=1"},
+        {"no@ny", "no__NY"}, {"no-no.utf32@B", "no_NO_B"}, {"qz-qz@Euro", "qz_QZ_EURO"},
+        {"root@kw=foo", "root@kw=foo"}, {"ROOT@kw=foo", "root@kw=foo"}, {"root_US", "root_US"}, {"root.utf8", "root"},
+        {"und.utf8", "und"}, {"und_US", "_US"}, {"und@kw=foo", "@kw=foo"}, {"@calendar=gregorian", "@calendar=gregorian"},
+        {"en_GB@EURO", "en_GB_EURO"}, {"no-no-ny.utf8@B", "no_NO_NY_B"}, {"en@", "en__"},
+        {"en_Latn@FOO", "en_Latn_FOO"}, {"en_Latn_US@FOO", "en_Latn_US_FOO"},
+        {"art@lojban", "jbo"}, {"zh@yue", "zh__YUE"}, {"en@a;b", "en__A;B"},
+        {"en@a-b,c", "en__A_B_C"}, {"en@foo.bar", "en__FOO"}, {"en@foo@bar", "en__FOO"}, {"@FOO", "__FOO"},
         {"en-12", "en_12"}, {"en__US", "en__US"},
         {"en-u-attr2-attr1", "en@attribute=attr1-attr2"}, {"de-DE-x-ab", "de_DE@x=ab"},
         {"en-u-ca-buddhist", "en@calendar=buddhist"}, {"en-u-ca-gregory-nu-thai", "en@calendar=gregorian;numbers=thai"},
@@ -267,15 +318,19 @@ int main() {
         {"zh_YUE_FOO", "zh_YUE_FOO"}, {"zh_MIN", "zh_MIN"}, {"yue", "yue"},
     });
     CheckLongLanguageTag();
+    CheckKeywordFailures();
     const std::string defaultName(uloc_getDefault());
     const std::string defaultWithEncoding = defaultName + ".utf8";
     const std::string defaultWithKeyword = defaultName + "@currency=EUR";
     const std::string defaultWithKeywords = defaultName + "@collation=phonebook;currency=EUR";
+    const std::string defaultWithVariant = defaultName + "@foo";
+    const std::string defaultCanonicalVariant = defaultName + "__FOO";
     Check(uloc_getBaseName, false, {
         {"i-default_US", defaultName.c_str()},
         {"i-default-extra", "en"},
         {"i-default.utf8", defaultWithEncoding.c_str()},
         {"i-default@currency=EUR", defaultName.c_str()},
+        {"i-default@foo", defaultWithVariant.c_str()},
         {"i-default-extra@currency=EUR", defaultName.c_str()},
         {"i-default_US.utf8@currency=EUR", defaultWithEncoding.c_str()},
     });
@@ -284,6 +339,7 @@ int main() {
         {"i-default-extra", "en@x=i-default-extra"},
         {"i-default.utf8", defaultName.c_str()},
         {"i-default@currency=EUR", defaultWithKeyword.c_str()},
+        {"i-default@foo", defaultCanonicalVariant.c_str()},
         {"i-default-extra@currency=EUR", defaultWithKeyword.c_str()},
         {"i-default@currency=EUR;collation=phonebook", defaultWithKeywords.c_str()},
     });

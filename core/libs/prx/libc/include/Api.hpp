@@ -10,6 +10,7 @@
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestDirectory.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
+#include "prx/libc/include/GuestEmutls.hpp"
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libc/include/exceptions/Unwind.hpp"
 #include "prx/libc/include/exceptions/Runtime.hpp"
@@ -160,6 +161,30 @@ namespace Libcxx { extern const CategoryObject SystemCategory; }
 
 struct LibcxxSystemErrorObject { ExceptionObject base; LibcxxErrorCode code; };
 
+struct LibcxxFutureErrorObject { ExceptionObject base; LibcxxErrorCode code; };
+
+struct LibcxxAssocSubState {
+    const void* vtable;
+    std::int64_t sharedOwners;
+    GuestLibcxxExceptionPointer exception;
+    PthreadMutex mutex;
+    PthreadCond condition;
+    std::uint32_t state;
+};
+
+struct LibcxxAssocSubStateVtable {
+    std::ptrdiff_t offset;
+    const TypeRecord* type;
+    void (APS5_VABI *destroy)(LibcxxAssocSubState*);
+    void (APS5_VABI *deleteObject)(LibcxxAssocSubState*);
+    void (APS5_VABI *onZeroShared)(LibcxxAssocSubState*);
+    void (APS5_VABI *execute)(LibcxxAssocSubState*);
+};
+
+struct LibcxxPromiseVoid { LibcxxAssocSubState* state; };
+
+struct LibcxxFutureVoid { LibcxxAssocSubState* state; };
+
 struct FutureErrorObject { const void* vtable; GuestLocale::String message; ErrorCode code; };
 
 }
@@ -244,6 +269,7 @@ char* APS5_VABI gets_s_nid_postfix(char* buffer, std::size_t size);
 void* APS5_VABI __cxa_demangle_nid_postfix(const char* mangled, char* buf, std::size_t* len, int* status);
 int APS5_VABI __cxa_thread_atexit_impl_nid_postfix(void (APS5_VABI *func)(void*), void* arg, void* dso);
 int APS5_VABI __cxa_thread_atexit_nid_postfix(void (APS5_VABI *func)(void*), void* arg, void* dso);
+void* APS5_VABI __emutls_get_address_nid_postfix(GuestEmutlsControl* control);
 int APS5_VABI LibcInternalExtCxaThreadAtexit_nid_postfix(void (APS5_VABI *destructor)(void*), void* object, void* moduleId);
 const std::error_category* APS5_VABI _ZSt17iostream_categoryv_nid_postfix();
 const std::error_category* APS5_VABI IostreamCategory_nid_no_patch();
@@ -1465,6 +1491,13 @@ void* APS5_VABI memmem_nid_postfix(const void* haystack, size_t haystacklen, con
 int APS5_VABI strcmp_nid_postfix(const char* s1, const char* s2);
 int APS5_VABI strncmp_nid_postfix(const char* s1, const char* s2, size_t n);
 size_t APS5_VABI strlen_nid_postfix(const char* s);
+void APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9__grow_byEmmmmmm_nid_postfix(
+    void* string, std::uint64_t oldCapacity, std::uint64_t deltaCapacity, std::uint64_t oldSize,
+    std::uint64_t copied, std::uint64_t deleted, std::uint64_t added);
+void* APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSERKS5__nid_postfix(
+    void* string, const void* source);
+void* APS5_VABI _ZNSt3__1plIcNS_11char_traitsIcEENS_9allocatorIcEEEENS_12basic_stringIT_T0_T1_EEPKS6_RKS9__nid_postfix(
+    void* result, const char* left, const void* right);
 void* APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5eraseEmm_nid_postfix(
     void* string, std::uint64_t position, std::uint64_t count);
 void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE9__grow_byEmmmmmm_nid_postfix(
@@ -2017,6 +2050,24 @@ void APS5_VABI _ZNSt3__112system_errorC1ENS_10error_codeERKNS_12basic_stringIcNS
 void APS5_VABI _ZNSt3__112system_errorD1Ev_nid_postfix(LibcException::LibcxxSystemErrorObject* self) noexcept;
 void APS5_VABI _ZNSt3__112system_errorD2Ev_nid_postfix(LibcException::LibcxxSystemErrorObject* self) noexcept;
 [[noreturn]] void APS5_VABI _ZNSt3__120__throw_system_errorEiPKc_nid_postfix(int value, const char* what);
+extern const LibcException::TypeRecord _ZTINSt3__112future_errorE_nid_postfix;
+void APS5_VABI _ZNSt3__112future_errorC1ENS_10error_codeE_nid_postfix(LibcException::LibcxxFutureErrorObject* self, LibcException::LibcxxErrorCode code);
+void APS5_VABI _ZNSt3__112future_errorD1Ev_nid_postfix(LibcException::LibcxxFutureErrorObject* self) noexcept;
+const LibcException::CategoryObject* APS5_VABI _ZNSt3__115future_categoryEv_nid_postfix() noexcept;
+extern const LibcException::TypeRecord _ZTINSt3__117__assoc_sub_stateE_nid_postfix;
+extern const LibcException::LibcxxAssocSubStateVtable _ZTVNSt3__117__assoc_sub_stateE_nid_postfix;
+void APS5_VABI _ZNSt3__117__assoc_sub_state4waitEv_nid_postfix(LibcException::LibcxxAssocSubState* self);
+void APS5_VABI _ZNSt3__117__assoc_sub_state10__sub_waitERNS_11unique_lockINS_5mutexEEE_nid_postfix(LibcException::LibcxxAssocSubState* self, void* lock);
+void APS5_VABI _ZNSt3__117__assoc_sub_state9set_valueEv_nid_postfix(LibcException::LibcxxAssocSubState* self);
+void APS5_VABI _ZNSt3__117__assoc_sub_state13set_exceptionESt13exception_ptr_nid_postfix(LibcException::LibcxxAssocSubState* self, const GuestLibcxxExceptionPointer* exception);
+void APS5_VABI _ZNSt3__117__assoc_sub_state16__on_zero_sharedEv_nid_postfix(LibcException::LibcxxAssocSubState* self) noexcept;
+void APS5_VABI _ZNSt3__16futureIvEC1EPNS_17__assoc_sub_stateE_nid_postfix(LibcException::LibcxxFutureVoid* self, LibcException::LibcxxAssocSubState* state);
+void APS5_VABI _ZNSt3__16futureIvED1Ev_nid_postfix(LibcException::LibcxxFutureVoid* self) noexcept;
+void APS5_VABI _ZNSt3__17promiseIvEC1Ev_nid_postfix(LibcException::LibcxxPromiseVoid* self);
+void APS5_VABI _ZNSt3__17promiseIvED1Ev_nid_postfix(LibcException::LibcxxPromiseVoid* self) noexcept;
+LibcException::LibcxxFutureVoid* APS5_VABI _ZNSt3__17promiseIvE10get_futureEv_nid_postfix(LibcException::LibcxxFutureVoid* result, LibcException::LibcxxPromiseVoid* self);
+void APS5_VABI _ZNSt3__17promiseIvE9set_valueEv_nid_postfix(LibcException::LibcxxPromiseVoid* self);
+void APS5_VABI _ZNSt3__17promiseIvE13set_exceptionESt13exception_ptr_nid_postfix(LibcException::LibcxxPromiseVoid* self, const GuestLibcxxExceptionPointer* exception);
 const LibcException::CategoryObject* APS5_VABI _ZNSt3__117iostream_categoryEv_nid_postfix() noexcept;
 extern const LibcException::TypeRecord _ZTINSt3__18ios_base7failureE_nid_postfix;
 extern const LibcException::ExceptionVtable _ZTVNSt3__18ios_base7failureE_nid_postfix;

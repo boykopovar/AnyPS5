@@ -16,7 +16,8 @@
 #include <thread>
 
 namespace {
-const char* defaultName = "Main speakers";
+constexpr const char* outputs[] = {"Main speakers", "USB headset"};
+const char* defaultName = outputs[0];
 std::string openedName;
 SDL_AudioDeviceID device = 0;
 bool unplugged = false;
@@ -152,13 +153,63 @@ void CheckAdvancesWithoutOutputStayBounded() {
     failNextOpens = 0;
     Require(sceAudioOut2ContextDestroy(context) == 0, "the bounded context was not destroyed");
 }
+
+void SetRequestedOutput(const char* name) {
+#ifdef _WIN32
+    _putenv_s("ANYPS5_AUDIO_DEVICE", name);
+#else
+    setenv("ANYPS5_AUDIO_DEVICE", name, 1);
+#endif
+}
+
+void CheckRequestedOutput(const char* requested, const char* first, const char* afterDefaultChange) {
+    SetRequestedOutput(requested);
+    defaultName = outputs[0];
+    unplugged = false;
+    const int openedBefore = opened;
+    AudioOut2ContextParam params{};
+    Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
+    params.queue_depth = 4;
+    AudioOut2ContextHandle context = 0;
+    Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &context) == 0, "the context for a requested output was not created");
+    Require(opened == openedBefore + 1 && openedName == first, "the context did not open the output ANYPS5_AUDIO_DEVICE selects");
+    defaultName = "TV";
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    Require(sceAudioOut2ContextPush(context, 0) == 0, "a push to a requested output failed");
+    Require(openedName == afterDefaultChange && opened == openedBefore + (openedName == first ? 1 : 2), "the context did not keep to the output ANYPS5_AUDIO_DEVICE selects");
+    Require(sceAudioOut2ContextDestroy(context) == 0, "the context for a requested output was not destroyed");
+}
+
+void CheckRequestedOutputRetriesItsFirstOpen() {
+    SetRequestedOutput(outputs[1]);
+    defaultName = outputs[0];
+    unplugged = false;
+    failNextOpens = 1;
+    failDelay = std::chrono::milliseconds(0);
+    const int openedBefore = opened;
+    const int failedBefore = failedOpens;
+    AudioOut2ContextParam params{};
+    Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
+    params.queue_depth = 64;
+    AudioOut2ContextHandle context = 0;
+    Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &context) == 0, "the context for a busy requested output was not created");
+    Require(failedOpens == failedBefore + 1 && opened == openedBefore, "the context did not try the requested output first");
+    for (std::uint32_t push = 0; push < params.queue_depth; ++push) Require(sceAudioOut2ContextPush(context, 0) == 0, "a push without the requested output failed");
+    std::uint32_t level = 0;
+    std::uint32_t available = 0;
+    Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0 && level > 0, "a context waiting for the requested output reported an empty queue");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    Require(sceAudioOut2ContextPush(context, 0) == 0, "a push a second after the failed first open failed");
+    Require(opened == openedBefore + 1 && openedName == outputs[1], "the context did not retry the requested output after its first open failed");
+    Require(sceAudioOut2ContextDestroy(context) == 0, "the context for a busy requested output was not destroyed");
+}
 }
 
 int InitializeSdlAudio_nid_no_patch() { return 0; }
 bool WasapiDefaultOutputAbsent_nid_no_patch() { return false; }
 extern "C" Uint32 SDLCALL SDL_WasInit(Uint32) { return SDL_INIT_AUDIO; }
 extern "C" int SDLCALL SDL_GetNumAudioDevices(int) { return 2; }
-extern "C" const char* SDLCALL SDL_GetAudioDeviceName(int, int) { return "Main speakers"; }
+extern "C" const char* SDLCALL SDL_GetAudioDeviceName(int index, int) { return outputs[index]; }
 extern "C" int SDLCALL SDL_GetAudioDeviceSpec(int, int, SDL_AudioSpec* spec) { *spec = {}; spec->channels = 2; return 0; }
 extern "C" const char* SDLCALL SDL_GetCurrentAudioDriver() { return "wasapi"; }
 extern "C" const char* SDLCALL SDL_GetError() { return "test error"; }
@@ -171,7 +222,7 @@ extern "C" int SDLCALL SDL_GetDefaultAudioInfo(char** name, SDL_AudioSpec* spec,
 }
 extern "C" void SDLCALL SDL_free(void* memory) { std::free(memory); }
 extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int capture, const SDL_AudioSpec* desired, SDL_AudioSpec* obtained, int) {
-    Require(capture == 0 && name != nullptr && std::string_view(name) == defaultName, "the main output was not opened on the default output by name");
+    Require(capture == 0 && name != nullptr && (std::string_view(name) == defaultName || std::string_view(name) == outputs[1]), "the main output was not opened by the name of an output");
     if (failNextOpens > 0) {
         --failNextOpens;
         ++failedOpens;
@@ -199,6 +250,11 @@ extern "C" void SDLCALL SDL_ClearQueuedAudio(SDL_AudioDeviceID) {}
 
 int main() {
     try {
+#ifdef _WIN32
+        SetRequestedOutput("");
+#else
+        unsetenv("ANYPS5_AUDIO_DEVICE");
+#endif
         Require(sceAudioOut2Initialize() == 0, "AudioOut2 did not initialize");
         CheckOutputThatAppearsLater();
         AudioOut2ContextParam params{};
@@ -238,6 +294,9 @@ int main() {
         Require(sceAudioOut2ContextDestroy(context) == 0 && closed == 4, "the output was not closed with its context");
         CheckAdvancedPushWithoutOutput();
         CheckAdvancesWithoutOutputStayBounded();
+        CheckRequestedOutput("USB headset", "USB headset", "USB headset");
+        CheckRequestedOutput("Not connected", "Main speakers", "TV");
+        CheckRequestedOutputRetriesItsFirstOpen();
         std::puts("AudioOut2 default output tests passed");
         return 0;
     } catch (const std::exception& error) {

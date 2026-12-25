@@ -1,7 +1,9 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelDeadlines.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
@@ -153,8 +155,10 @@ void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue
         countLabelOutcome(reason);
         if (reason != 0 && reason != 5) {
             if (reason != 1 && reason != 7 && localDevice != nullptr) localDevice->WaitIdle();
-            GuestMemory::Write(label.address, bytes, 4);
+            FrameRecorder::StoreGpuBytes(label.address, bytes, 4);
             KernelWakeSleepers_nid_no_patch();
+        } else {
+            FrameRecorder::NoteGpuStore(label.address, bytes);
         }
         noteLabelStore(label.address, bytes, stamp, queue);
     }
@@ -254,6 +258,18 @@ bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegio
         return false;
     }
     ++captureChecks;
+    if (DrawPipeline::HoldsKnownStores() && compared.empty()) {
+        auto& pipeline = DrawPipeline::Queue0();
+        const auto answered = [&](const ShaderRecompiler::MemoryRegion& region) {
+            if (region.bytes.empty() || !pipeline.Overlaps(region.guestAddress, region.bytes.size())) return false;
+            std::vector<DrawPipeline::Range> unwritten;
+            if (!pipeline.LeavesBytes(region.guestAddress, region.bytes, &unwritten)) return false;
+            return std::none_of(unwritten.begin(), unwritten.end(), [&](const DrawPipeline::Range& part) { return GuestMemory::CompareMapped(part.first, region.bytes.subspan(part.first - region.guestAddress, part.second - part.first)) == GuestMemory::Compare::Differs; });
+        };
+        if (std::any_of(regions.begin(), regions.end(), answered)) {
+            return std::any_of(regions.begin(), regions.end(), [&](const ShaderRecompiler::MemoryRegion& region) { return !region.bytes.empty() && !answered(region) && GuestMemory::CompareMapped(region.guestAddress, region.bytes) == GuestMemory::Compare::Differs; });
+        }
+    }
     const bool mark = compared.size() == regions.size();
     std::vector<VouchedRegions> vouched;
     if (linking != nullptr && vouchedValidation() && !validateLegacy()) linking->VouchRegions(regions, vouched);

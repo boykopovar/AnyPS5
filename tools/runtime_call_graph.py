@@ -5,6 +5,10 @@ import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import trace_digest
+
 
 OFFSET = re.compile(r"0x[0-9a-f]+\Z")
 
@@ -106,7 +110,7 @@ def _image_label(image):
 
 
 def _cell(value):
-    return " ".join(str(value).split()).replace("|", r"\|")
+    return trace_digest.table_cell(" ".join(str(value).split()))
 
 
 def _select_edges(graph, limit, consumer, provider, library, unresolved_only):

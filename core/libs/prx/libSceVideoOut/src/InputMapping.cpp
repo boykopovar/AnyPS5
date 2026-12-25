@@ -22,6 +22,9 @@
 
 namespace {
 
+constexpr double MinStickSaturationPercent = 50.0;
+constexpr double MaxStickSaturationPercent = 100.0;
+
 struct InputAction {
     std::string_view name;
     Pad::InputControl control;
@@ -142,6 +145,28 @@ Pad::PadButton parsePadButton(std::string_view name) {
     throw std::runtime_error("unknown pad button '" + std::string(name) + "'");
 }
 
+SDL_GameControllerAxis parseControllerAxis(const std::string& name) {
+    const auto axis = name.starts_with('+') || name.starts_with('-')
+        ? SDL_CONTROLLER_AXIS_INVALID : SDL_GameControllerGetAxisFromString(name.c_str());
+    if (axis == SDL_CONTROLLER_AXIS_INVALID) throw std::runtime_error("unknown SDL controller axis '" + name + "'");
+    return axis;
+}
+
+Pad::ControllerAxisTarget parseControllerAxisTarget(SDL_GameControllerAxis axis, std::string_view value) {
+    const auto normalized = upper(value);
+    if (normalized == "NONE") return {};
+    if (axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
+        return {.button = parsePadButton(value)};
+    }
+    const bool inverted = normalized.starts_with('-');
+    const auto name = std::string_view(normalized).substr(inverted ? 1 : 0);
+    if (name == "LEFTSTICKX") return {.stick = Pad::StickAxis::LeftX, .inverted = inverted};
+    if (name == "LEFTSTICKY") return {.stick = Pad::StickAxis::LeftY, .inverted = inverted};
+    if (name == "RIGHTSTICKX") return {.stick = Pad::StickAxis::RightX, .inverted = inverted};
+    if (name == "RIGHTSTICKY") return {.stick = Pad::StickAxis::RightY, .inverted = inverted};
+    throw std::runtime_error("unknown stick axis '" + std::string(value) + "'");
+}
+
 std::uint32_t parsePadChord(std::string_view value) {
     std::uint32_t mask = 0;
     std::size_t start = 0;
@@ -247,6 +272,8 @@ Pad::InputBinding parseBinding(const InputAction& action, std::string_view sourc
 enum class InputSetting {
     LeftStickDeadzone,
     RightStickDeadzone,
+    LeftStickSaturation,
+    RightStickSaturation,
     MouseSensitivity,
     MouseVerticalScale,
     MouseCurve,
@@ -269,6 +296,8 @@ struct InputSettingName {
 constexpr auto settingNames = std::array{
     InputSettingName{"LeftStickDeadzone", InputSetting::LeftStickDeadzone},
     InputSettingName{"RightStickDeadzone", InputSetting::RightStickDeadzone},
+    InputSettingName{"LeftStickSaturation", InputSetting::LeftStickSaturation},
+    InputSettingName{"RightStickSaturation", InputSetting::RightStickSaturation},
     InputSettingName{"MouseSensitivity", InputSetting::MouseSensitivity},
     InputSettingName{"MouseVerticalScale", InputSetting::MouseVerticalScale},
     InputSettingName{"MouseCurve", InputSetting::MouseCurve},
@@ -346,6 +375,8 @@ void applySetting(Pad::InputSettings& settings, InputSetting setting, const std:
     switch (setting) {
         case InputSetting::LeftStickDeadzone: settings.leftStickDeadzonePercent = parseDeadzonePercent(value); break;
         case InputSetting::RightStickDeadzone: settings.rightStickDeadzonePercent = parseDeadzonePercent(value); break;
+        case InputSetting::LeftStickSaturation: settings.leftStickSaturationPercent = parseNumber(value, "LeftStickSaturation", MinStickSaturationPercent, MaxStickSaturationPercent); break;
+        case InputSetting::RightStickSaturation: settings.rightStickSaturationPercent = parseNumber(value, "RightStickSaturation", MinStickSaturationPercent, MaxStickSaturationPercent); break;
         case InputSetting::MouseSensitivity: settings.mouseSensitivity = parseMouseSensitivity(value); break;
         case InputSetting::MouseVerticalScale: settings.mouseVerticalScale = parseNumber(value, "mouse vertical scale", 0.1, 10.0); break;
         case InputSetting::MouseCurve: settings.mouseCurve = parseNumber(value, "mouse curve", 0.2, 5.0); break;
@@ -399,6 +430,7 @@ void applyInputStream(Pad::InputConfiguration& configuration, std::istream& file
     std::unordered_set<std::string> overriddenActions;
     std::array<bool, settingNames.size()> configuredSettings{};
     std::array<bool, SDL_CONTROLLER_BUTTON_MAX> configuredControllerButtons{};
+    std::array<bool, SDL_CONTROLLER_AXIS_MAX> configuredControllerAxes{};
     bool configuredToggleActions = false;
     std::string line;
     std::size_t lineNumber = 0;
@@ -426,6 +458,19 @@ void applyInputStream(Pad::InputConfiguration& configuration, std::istream& file
                 invalidLine(source, lineNumber, error.what());
             }
             configuredControllerButtons[index] = true;
+            continue;
+        }
+        if (colon != std::string_view::npos && upper(trim(actionName.substr(0, colon))) == "SDLAXIS") {
+            const std::string name(trim(actionName.substr(colon + 1)));
+            try {
+                const auto axis = parseControllerAxis(name);
+                const auto index = static_cast<std::size_t>(axis);
+                if (configuredControllerAxes[index]) throw std::runtime_error("SDL controller axis '" + name + "' is set more than once");
+                configuration.controllerAxes[index] = parseControllerAxisTarget(axis, value);
+                configuredControllerAxes[index] = true;
+            } catch (const std::runtime_error& error) {
+                invalidLine(source, lineNumber, error.what());
+            }
             continue;
         }
         if (upper(actionName) == "TOGGLEACTIONS") {
@@ -556,15 +601,17 @@ bool Pad::TryLoadInputMapping(std::string_view titleId, InputConfiguration& conf
     return true;
 }
 
-std::array<std::uint8_t, 2> Pad::StickWithDeadzone(std::int16_t x, std::int16_t y, int deadzonePercent) {
+std::array<std::uint8_t, 2> Pad::StickWithDeadzone(std::int16_t x, std::int16_t y, int deadzonePercent, double saturationPercent) {
     if (deadzonePercent < 0 || deadzonePercent > MaxStickDeadzonePercent) throw std::invalid_argument("Pad: stick deadzone out of range");
-    if (deadzonePercent == 0) return {stickByte(x), stickByte(y)};
+    if (!(saturationPercent >= MinStickSaturationPercent && saturationPercent <= MaxStickSaturationPercent)) throw std::invalid_argument("Pad: stick saturation out of range");
+    if (deadzonePercent == 0 && saturationPercent == MaxStickSaturationPercent) return {stickByte(x), stickByte(y)};
     const double normalizedX = std::max(x / 32767.0, -1.0);
     const double normalizedY = std::max(y / 32767.0, -1.0);
     const double magnitude = std::hypot(normalizedX, normalizedY);
     const double deadzone = deadzonePercent / 100.0;
     if (magnitude <= deadzone) return {stickByte(0), stickByte(0)};
-    const double scale = (magnitude - deadzone) / (1.0 - deadzone) / magnitude;
+    const double range = (1.0 - deadzone) * (saturationPercent / 100.0);
+    const double scale = (magnitude - deadzone) / range / magnitude;
     const auto axis = [scale](double value) {
         return stickByte(static_cast<std::int32_t>(std::lround(std::clamp(value * scale, -1.0, 1.0) * 32767.0)));
     };

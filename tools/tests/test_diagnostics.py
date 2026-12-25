@@ -41,6 +41,15 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertIn("gui", engine.capabilities()["unavailable"])
         self.assertIn("tools", self.cli("list", "--additional"))
 
+    def test_readiness(self):
+        out = self.folder / "unused"
+        args = ["readiness", "--exe", sys.executable, "--timeout", "1", "--output", out]
+        self.assertTrue(self.cli(*args)["warnings"])
+        self.assertFalse(out.exists())
+        out.mkdir()
+        self.cli(*args, code=3)
+        self.assertTrue(self.cli("guide", "performance", "--input", self.trace)["coverage_advice"])
+
     def test_guide_workflows(self):
         import diagnostics
         topics = self.cli("guide", "--compact")["topics"]
@@ -89,6 +98,28 @@ class DiagnosticsTests(unittest.TestCase):
                 self.assertEqual(any("--budget-ms" in args for args in workflow["steps"]), available)
                 self.assertEqual("budget" in workflow["unavailable"], not available)
 
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        broken = self.folder / "bad.json.gz"
+        broken.write_bytes(gzip.compress(b"[]")[:10] + b"\x07" * 12)
+        with tempfile.TemporaryDirectory() as directory:
+            existing = Path(directory) / "existing.txt"
+            existing.write_text("", encoding="utf-8")
+            cases = [(name, [sys.executable, str(CLI), name], 0) for name in ("list", "capabilities", "discover", "doctor")]
+            cases.append(("list --output existing", [sys.executable, str(CLI), "list", "--output", str(existing)], 3))
+            cases.append(("analyze partial capture", [sys.executable, str(CLI), "analyze", str(self.folder)], 7))
+            for name, command, status in cases:
+                with self.subTest(command=name):
+                    plain = subprocess.run(command, capture_output=True, timeout=60)
+                    self.assertEqual(plain.returncode, status, plain.stderr)
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    try:
+                        result = subprocess.run(command, stdout=write_fd, stderr=subprocess.PIPE, timeout=60)
+                    finally:
+                        os.close(write_fd)
+                    self.assertEqual(result.returncode, plain.returncode, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+                    self.assertNotIn(b"Traceback", result.stderr)
     def test_partial_corrupt_capture(self):
         broken = self.folder / "bad.json.gz"
         broken.write_bytes(gzip.compress(b"[]")[:10] + b"\x07" * 12)
@@ -328,6 +359,64 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(result["findings"][1]["evidence"]["calls"], 2)
         self.assertEqual(len(self.cli("findings", path, "--severity", "high")["findings"]), 1)
         self.assertTrue(self.cli("compare", FIXTURES / "stop-none.json", path)["comparisons"][0]["new"])
+
+    def test_sanitized_comparison_names_its_findings(self):
+        for name, subject in (("stop-crash.json", "stop/crash"),
+                              ("stop-missing-function.json", "missing/libSceNpTrophy!sceNpTrophyCreateContext")):
+            pair = [FIXTURES / "stop-none.json", FIXTURES / name]
+            for files, key in ((pair, "new"), (pair[::-1], "no_longer_observed")):
+                plain, clean = (self.cli("compare", *files, *flags)["comparisons"][0][key] for flags in ((), ("--sanitize",)))
+                self.assertIn(subject, plain)
+                self.assertEqual(clean, plain)
+
+    def test_sanitize_keeps_guest_names_and_masks_private_text(self):
+        for value in ("sceUserServiceInitialize", "sceNpAuthGetIdTokenV3", "_sceKernelAddUserEvent", "libSceUserService",
+                      "libSceUserService.guest.prx", "libSceHttp2.sprx", "libSceHttp2!sceHttp2SetCookieBox",
+                      "?!sceUserServiceGetEvent", "Called libSceHttp2 sceHttp2SetCookieBox, which is not implemented."):
+            self.assertEqual(engine.sanitize([value]), [value])
+        for value in ("user_name", "libby_user_token", "libsecret_token.prx", "Zsecret_token", "sce_user_token",
+                      "sceUserServiceInitialize password=private", "tools/user_alice.py"):
+            self.assertEqual(engine.sanitize(value), "[redacted]")
+        self.assertEqual(engine.sanitize("core/libs/prx/libSceNet/Export.cpp:12"), "core/libs/prx/libSceNet/Export.cpp:12")
+        for value, clean in (({"file": "audio/alice.wav"}, {"file": "audio[redacted]"}),
+                             ({"artifact": "sceUserAlice", "subject": "sceUserServiceInitialize"},
+                              {"artifact": "[redacted]", "subject": "sceUserServiceInitialize"}),
+                             ({"baseline": "sceUserAlice", "candidate": "trace.json"}, {"baseline": "[redacted]", "candidate": "trace.json"}),
+                             ({"comparability": "custom", "new": [1]}, {"comparability": "custom", "new": [1]}),
+                             ({"comparability": "custom", "new": ["audio/alice.wav"]}, {"comparability": "custom", "new": ["audio[redacted]"]}),
+                             ({"comparisons": [{"new": ["audio/alice.wav"]}]}, {"comparisons": [{"new": ["audio[redacted]"]}]})):
+            self.assertEqual(engine.sanitize({"additional": value}), {"additional": clean})
+        for row, clean in (({"new": ["audio/a"]}, {"new": ["audio/a"]}), ("audio/a", "audio[redacted]"),
+                           ({"new": ["audio/a", 1], "no_longer_observed": None}, {"new": ["audio[redacted]", 1], "no_longer_observed": None})):
+            self.assertEqual(engine.sanitize({"comparisons": [row]}), {"comparisons": [clean]})
+
+    def test_sanitize_splits_the_category_of_comparison_findings_only_once(self):
+        def compared(finding):
+            return engine.sanitize({"comparisons": [{"comparability": "unverified", "new": [finding],
+                                                     "no_longer_observed": []}]})["comparisons"][0]["new"][0]
+        for value in ("missing/?!sceUserServiceGetEvent", "loss/Dropped events"):
+            self.assertEqual(compared(value), value)
+        for value in ("missing//home/private/file", "stop/password=private", "audio//Users/private", "stop/C:\\Users\\private"):
+            self.assertRegex(compared(value), r"^(?:missing|stop|audio)/\[redacted\]$")
+        self.assertEqual(compared("stop/" * 5000 + "crash"), "stop/stop[redacted]")
+        self.assertEqual(compared("stop/" + "a" * 1000000), "stop/" + "a" * 1000000)
+        self.assertEqual(engine.sanitize("written by alice.b+c@example.com today"), "written by [redacted]")
+
+    def test_summary_findings_keep_most_called_functions(self):
+        data = json.loads((FIXTURES / "stop-missing-function.json").read_text(encoding="utf8"))
+        data["missing"]["functions"] = [
+            {"library": "libSceAudioOut", "name": "sceAudioOutOpen", "calls": 2},
+            {"library": "libSceVideoOut", "name": "sceVideoOutGetResolutionStatus", "calls": 3},
+            {"library": "libSceGnmDriver", "name": "sceGnmDrawIndexAuto", "calls": 500},
+            {"library": "libSceNpCommon", "name": "sceNpCommonFoo", "calls": 7},
+            {"library": "libSceNpTrophy", "name": "sceNpTrophyCreateContext", "calls": 1},
+        ]
+        path = self.folder / "report.json"
+        path.write_text(json.dumps(data), encoding="utf8")
+        summary = self.cli("summary", path)
+        self.assertEqual([item["subject"] for item in summary["findings"]][1:], [
+            "libSceGnmDriver!sceGnmDrawIndexAuto", "libSceNpCommon!sceNpCommonFoo"])
+        self.assertEqual(summary["omitted"], {"/findings": 3})
 
     def test_timeline_thread_filter_preserves_capture_window(self):
         events = [
@@ -593,8 +682,12 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
         window = diagnostics_gui.Window(root)
         root.clipboard_clear = mock.Mock()
         root.clipboard_append = mock.Mock()
-        for action in ("startup", "analyze", "summary"):
+        for action in ("startup", "analyze", "summary", "show_guide", "run_guide_step"):
             window.path.set(str(self.trace))
+            if action == "analyze":
+                window.full.set(True)
+            if action == "summary":
+                self.assertEqual(window.analyzed, (str(self.trace), window.budget()))
             if action != "startup":
                 getattr(window, action)()
             deadline = time.monotonic() + 60
@@ -602,6 +695,18 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
                 root.update()
                 time.sleep(.02)
             self.assertIsNone(window.child)
+        self.assertEqual(window.tabs.index("current"), 2)
+        self.assertIn(window.step.get(), window.details.get("1.0", "end"))
+        self.assertIn("investigations", window.guide.get("1.0", "end"))
+        with mock.patch.object(window, "start") as start:
+            window.run_guide_step()
+            start.assert_called_once_with("analyze", str(self.trace), "--section", window.step.get())
+            window.path.set("different")
+            window.run_guide_step()
+            self.assertEqual(start.call_count, 1)
+            window.path.set(str(self.trace))
+        self.assertIn("errors_omitted", window.guide.get("1.0", "end"))
+        self.assertIn("advice_omitted", window.guide.get("1.0", "end"))
         window.tabs.select(0)
         window.copy_row()
         root.clipboard_append.assert_called_once()

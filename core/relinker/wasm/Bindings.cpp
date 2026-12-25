@@ -88,7 +88,7 @@ emscripten::val Convert(const emscripten::val& request, const emscripten::val& c
         input.OutputPath = Io::NativePath("/output/" + request["outputName"].as<std::string>());
         if (input.OutputPath.parent_path() != "/output") throw std::invalid_argument("Invalid output name");
         input.ModuleRoot = "/input";
-        input.RuntimeDirectories = {input.ModuleRoot / "Media/Modules", input.ModuleRoot / "Media/Plugins"};
+        input.RuntimeDirectories = {input.ModuleRoot, input.ModuleRoot / "Media/Modules", input.ModuleRoot / "Media/Plugins"};
         auto expanded = remaining;
         const auto readImage = [&](const emscripten::val& bytes) {
             auto image = ReadBytes(bytes, remaining);
@@ -104,7 +104,7 @@ emscripten::val Convert(const emscripten::val& request, const emscripten::val& c
         for (unsigned index = 0; index < count; ++index) {
             const auto module = modules[index];
             const auto path = Io::NativePath(module["name"].as<std::string>());
-            const auto parent = input.ModuleRoot / path.parent_path();
+            const auto parent = (input.ModuleRoot / path).parent_path();
             if (path.is_absolute() || path.lexically_normal() != path || path.begin() == path.end() ||
                 (*path.begin() != "sce_module" && *path.begin() != "sce_modules" && *path.begin() != "prx" &&
                  std::ranges::find(input.RuntimeDirectories, parent) == input.RuntimeDirectories.end())) throw std::invalid_argument("Invalid module path");

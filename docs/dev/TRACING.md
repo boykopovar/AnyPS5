@@ -236,7 +236,7 @@ A title's `files` in `tools/titles.json` adds files to its prepared folders befo
 ## CSV exports
 
 - `tools/performance_csv.py <baseline> <candidate>` exports a performance comparison as CSV. Empty metric cells mean the value was not reported. `--require-matching-context` rejects differences in recorded configuration and machine or title metadata. Verify scene and input separately. `--spreadsheet-safe` modifies formula-like text cells for spreadsheet import.
-- `tools/trace_intervals_csv.py <summary>` exports the trace interval summaries as CSV. `--require-complete` requires at least one interval, a consistent capture identity, no dropped events, and contiguous interval times and present numbers.
+- `tools/trace_intervals_csv.py <summary>` exports the trace interval summaries as CSV, with the MiB moved per present in total (`transfer_mib_per_present`) and by reason (`<reason>_mib_per_present`, empty for a line without `transfer_bytes`, as on Linux and macOS). `--require-complete` requires at least one interval, a consistent capture identity, no dropped events, and contiguous interval times and present numbers.
   Without this option, a file with no interval rows produces only the CSV header. Use `--require-complete` in scripts
   that need a usable capture. It requires an explicit `trace_dropped: false` in each interval.
   CSV rows follow the interval records in file order. `identity_changed` compares each row with the preceding
@@ -332,6 +332,15 @@ as exhaustive. `--against` checks both inputs using the comparison rules below.
 `unavailable` lists absent sections and optional budget support. The guide only adds a frame
 budget to suggested commands when the installed digest supports it. Use `guide --full` for all
 workflows. The topic index and static workflows need no input files.
+
+### Check capture settings and inspect evidence
+
+In the desktop window, open a report, choose a topic or keep **auto**, then select **Guide**.
+Read the proposed checks and missing evidence. Choose a section and select **View evidence**.
+The original report remains available. To check the recording fields without launching anything,
+select **Check setup** or run `python tools/diagnostics.py readiness --exe PATH --output NEW_DIRECTORY`.
+This checks the capture window, directory and permissions, and reports free space.
+Only an actual recording can confirm runtime support.
 
 ### Choose an investigation
 

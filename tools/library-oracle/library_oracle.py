@@ -1,8 +1,13 @@
 import argparse
 import hashlib
+import http.client
 import os
+import re
 import subprocess
 import sys
+import tempfile
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -23,6 +28,8 @@ FAMILIES = {
 }
 KINDS = ("skip", "diff", "throw", "crash", "hang", "missing", "badspec")
 FAULTS = {"hang": "crash"}
+SKIPPED = 77
+UNAVAILABLE = (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError)
 
 
 def cache_directory(environment):
@@ -33,16 +40,52 @@ def cache_directory(environment):
     return root / "anyps5-library-oracle"
 
 
+def cached(family, path):
+    for _ in range(100):
+        try:
+            return hashlib.sha256(path.read_bytes()).hexdigest() == FAMILIES[family]
+        except FileNotFoundError:
+            return False
+        except PermissionError:
+            time.sleep(0.02)
+    return False
+
+
+def store(family, path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    output = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f"{family}.", suffix=".part", delete=False)
+    partial = Path(output.name)
+    try:
+        with output:
+            output.write(data)
+        try:
+            partial.rename(path)
+        except FileExistsError:
+            if not cached(family, path):
+                partial.replace(path)
+    except OSError:
+        if not cached(family, path):
+            raise
+    finally:
+        partial.unlink(missing_ok=True)
+
+
 def fetch(family, cache, opener=urllib.request.urlopen):
-    path = cache / f"{family}.golden.tsv"
-    if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == FAMILIES[family]:
+    path = cache / f"{family}-{FAMILIES[family][:12]}.golden.tsv"
+    if cached(family, path):
         return path
-    with opener(SOURCE.format(family), timeout=60) as response:
-        data = response.read()
+    try:
+        with opener(SOURCE.format(family), timeout=20) as response:
+            data = response.read()
+    except UNAVAILABLE as error:
+        if cached(family, path):
+            return path
+        if path.is_file():
+            raise SystemExit(f"{family}: {path} cannot be read or does not match the pinned digest, and could not be downloaded again: {error}") from error
+        raise
     if hashlib.sha256(data).hexdigest() != FAMILIES[family]:
         raise SystemExit(f"{family}: the downloaded measurements do not match the pinned digest")
-    cache.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
+    store(family, path, data)
     return path
 
 
@@ -55,16 +98,31 @@ def load_known(path):
             continue
         fields = line.split("\t")
         if len(fields) < 2 or fields[1] not in KINDS:
-            raise SystemExit(f"{path}:{number}: expected 'id<TAB>kind<TAB>reason' with kind one of {', '.join(KINDS)}")
-        known[fields[0]] = (fields[1], fields[2] if len(fields) > 2 else "")
+            raise SystemExit(f"{path}:{number}: expected 'id<TAB>kind<TAB>reason<TAB>values' with kind one of {', '.join(KINDS)}")
+        known[fields[0]] = (*fields[1:4], "", "")[:3]
     return known
+
+
+def different_values(detail):
+    return " ".join(f"{field}={value}" for field, value in re.findall(r" (retn?|a\d+) console=\S+ anyps5=(\S+)", detail))
+
+
+def is_known(entry, kind, detail):
+    if entry is None or FAULTS.get(entry[0], entry[0]) != FAULTS.get(kind, kind):
+        return False
+    if kind != "diff":
+        return True
+    values = re.escape(entry[2]).replace(r"\*", r"\S*")
+    return bool(values) and re.fullmatch(values, different_values(detail)) is not None
 
 
 def write_known(path, known, findings, ran_cases):
     rows = {key: value for key, value in known.items() if value[0] == "skip" or key not in ran_cases}
-    for case, (kind, _) in findings.items():
-        rows[case] = (kind, known.get(case, (kind, ""))[1])
-    lines = [f"{case}\t{kind}\t{reason}".rstrip("\t") for case, (kind, reason) in sorted(rows.items())]
+    for case, (kind, detail) in findings.items():
+        entry = known.get(case)
+        values = entry[2] if is_known(entry, kind, detail) else different_values(detail) if kind == "diff" else ""
+        rows[case] = (kind, entry[1] if entry else "", values)
+    lines = ["\t".join((case, *row)).rstrip("\t") for case, row in sorted(rows.items())]
     with path.open("w", encoding="utf-8", newline="\n") as output:
         output.write("".join(line + "\n" for line in lines))
 
@@ -132,8 +190,9 @@ def classify(known, findings, ran_cases):
     new, expected, stale = [], [], []
     for case, (kind, detail) in sorted(findings.items()):
         entry = known.get(case)
-        (expected if entry and FAULTS.get(entry[0], entry[0]) == FAULTS.get(kind, kind) else new).append((case, kind, detail, entry[1] if entry else ""))
-    for case, (kind, reason) in sorted(known.items()):
+        note = f"{' '.join(filter(None, (entry[0], entry[2])))}: {entry[1]}" if entry else ""
+        (expected if is_known(entry, kind, detail) else new).append((case, kind, detail, note))
+    for case, (kind, reason, _) in sorted(known.items()):
         if kind != "skip" and case not in findings and case in ran_cases:
             stale.append((case, kind, reason))
     return new, expected, stale
@@ -204,6 +263,7 @@ def main(argv=None):
     parser.add_argument("--replay", type=Path, help="the library_oracle_replay executable (default: found under BUILD)")
     parser.add_argument("--known", type=Path, default=HERE / "known.tsv")
     parser.add_argument("--timeout", type=positive_seconds, default=60)
+    parser.add_argument("--skip-offline", action="store_true", help=f"exit with {SKIPPED} when the measurements are not cached and cannot be downloaded")
     parser.add_argument("--write-known", action="store_true", help="record every current finding in the known file, keeping existing reasons")
     args = parser.parse_args(argv)
     unknown = sorted(set(args.families) - set(FAMILIES))
@@ -213,30 +273,44 @@ def main(argv=None):
     modules = args.modules or args.build / "core" / "libs" / "libs" / "unpatched"
     binary = args.replay or default_replay(args.build)
     known = load_known(args.known)
-    skip = {case for case, (kind, _) in known.items() if kind == "skip"}
+    skip = {case for case, (kind, *_) in known.items() if kind == "skip"}
     cache = cache_directory(os.environ)
-    findings, ran_cases, failed = {}, set(), False
+    findings, ran_cases, offline, idle = {}, set(), [], []
     for family in families:
-        golden = fetch(family, cache)
+        try:
+            golden = fetch(family, cache)
+        except UNAVAILABLE as error:
+            if not args.skip_offline:
+                raise
+            print(f"skipped, the {family} measurements are not cached and could not be downloaded: {error}")
+            offline.append(family)
+            continue
         found, summary = replay(binary, modules, golden, skip, args.timeout)
         print(f"{family}: {summary}")
+        if re.search(r"\bcompared 0\b", summary):
+            idle.append(family)
         findings.update(found)
         ran_cases |= case_ids(golden) - skip
+    if len(offline) == len(families):
+        return SKIPPED
     note = missing_warning(binary, modules, findings)
     if note:
         print(note)
-    if args.write_known:
+    if args.write_known and not idle:
         write_known(args.known, known, findings, ran_cases)
         print(f"wrote {len(findings)} findings to {args.known}")
-        return 0
+        return SKIPPED if offline else 0
     new, expected, stale = classify(known, findings, ran_cases)
-    for case, kind, detail, reason in new:
-        failed = True
-        print(f"NEW {kind}\t{case}\t{detail}" + (f"\t(known as something else: {reason})" if reason else ""))
+    for case, kind, detail, note in new:
+        print(f"NEW {kind}\t{case}\t{detail}" + (f"\t(known as something else, {note})" if note else ""))
     for case, kind, reason in stale:
         print(f"NOW MATCHES\t{case}\t(known {kind}: {reason}); remove it from {args.known.name}")
     print(f"{len(expected)} known findings, {len(new)} new, {len(stale)} now matching")
-    return 1 if failed else 0
+    for family in idle:
+        print(f"{family}: no case was compared")
+    if new or idle:
+        return 1
+    return SKIPPED if offline else 0
 
 
 if __name__ == "__main__":

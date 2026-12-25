@@ -212,6 +212,36 @@ test('unknown, malformed and duplicate controller remaps report their line', () 
     assert.throws(() => serialize([], [], [{button: 'a', destination: 'Cross'}, {button: 'A', destination: 'None'}]), /set more than once/);
 });
 
+test('controller axis remaps survive editing and exporting an imported INI', () => {
+    const source = 'sdlaxis: LEFTX = rightstickx\nSDLAxis:righty = -RIGHTSTICKY\nSDLAxis:rightx = none\nSDLAxis:lefttrigger = r2\nSDLAxis:righttrigger = Cross\nSDLButton:a = Circle\n';
+    const imported = parseIni(source);
+    assert.deepEqual(imported.errors, []);
+    assert.deepEqual(imported.axisRemaps, [
+        {axis: 'leftx', destination: 'RightStickX'}, {axis: 'righty', destination: '-RightStickY'}, {axis: 'rightx', destination: 'None'},
+        {axis: 'lefttrigger', destination: 'R2'}, {axis: 'righttrigger', destination: 'Cross'}
+    ]);
+    const exported = serialize([], [], imported.controllerRemaps, imported.axisRemaps);
+    assert.equal(exported, 'SDLButton:a = Circle\nSDLAxis:leftx = RightStickX\nSDLAxis:righty = -RightStickY\nSDLAxis:rightx = None\nSDLAxis:lefttrigger = R2\nSDLAxis:righttrigger = Cross\n');
+    assert.deepEqual(parseIni(exported).axisRemaps, imported.axisRemaps);
+});
+
+test('unknown, malformed and duplicate controller axis remaps report their line', () => {
+    const source = 'SDLAxis:leftx = LeftStickX\nSDLAxis:LeftX = None\nSDLAxis:a = LeftStickX\nSDLAxis:-lefty = LeftStickY\nSDLAxis:lefty = Cross\nSDLAxis:rightx = --RightStickX\nSDLAxis:lefttrigger = LeftStickX\nSDLAxis:righttrigger = -R2\n';
+    const imported = parseIni(source);
+    assert.deepEqual(imported.errors, [
+        {line: 2, message: 'SDLAxis:leftx is set more than once.'},
+        {line: 3, message: "Unknown SDL controller axis 'a'."},
+        {line: 4, message: "Unknown SDL controller axis '-lefty'."},
+        {line: 5, message: 'SDLAxis:lefty: expected a stick axis or None.'},
+        {line: 6, message: 'SDLAxis:rightx: expected a stick axis or None.'},
+        {line: 7, message: 'SDLAxis:lefttrigger: expected a PlayStation button or None.'},
+        {line: 8, message: 'SDLAxis:righttrigger: expected a PlayStation button or None.'}
+    ]);
+    assert.deepEqual(imported.axisRemaps, [{axis: 'leftx', destination: 'LeftStickX'}]);
+    assert.throws(() => serialize([], [], [], [{axis: 'a', destination: 'Cross'}]), /Unknown SDL controller axis/);
+    assert.throws(() => serialize([], [], [], 'leftx'), /must be a list/);
+});
+
 test('binding errors name the action without the spaces around it', () => {
     assert.deepEqual(parseIni('Cross = KEY:\n  Cross  = PAD:x\nFoo bar = KEY:A\n').errors, [
         {line: 1, message: 'Cross: Unknown or empty KEY value.'},
@@ -272,7 +302,7 @@ test('out-of-range and malformed setting values report their line', () => {
 test('setting values that underflow to zero are refused like the native parser', () => {
     for (const value of ['1e-400', '-1e-400', '0.5E-400', '.1e-999', '10e-401']) {
         const message = 'MouseSmoothingMs must be a number from 0 to 500.';
-        assert.deepEqual(parseIni(`MouseSmoothingMs = ${value}`), {entries: [], settings: [], controllerRemaps: [], errors: [{line: 1, message}], warnings: []}, value);
+        assert.deepEqual(parseIni(`MouseSmoothingMs = ${value}`), {entries: [], settings: [], controllerRemaps: [], axisRemaps: [], errors: [{line: 1, message}], warnings: []}, value);
         assert.deepEqual(validateSettings([{name: 'MouseSmoothingMs', value}]), {errors: [{index: 0, message}], settings: []}, value);
         assert.throws(() => serialize([], [{name: 'MouseSmoothingMs', value}]), {message}, value);
     }

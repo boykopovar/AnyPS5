@@ -1,5 +1,9 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/File/include/FileFlags.hpp"
 #include "SceTypes.hpp"
 #include <chrono>
 #include <cstdint>
@@ -318,5 +322,293 @@ int main() {
 #ifdef _WIN32
     DeleteFileW(std::filesystem::path(linkPath).c_str());
 #endif
+    const auto escapePath = std::filesystem::path("..") / (root.filename().string() + "-escape.txt");
+    {
+        std::ofstream escape(escapePath);
+        escape << "escape fixture";
+    }
+    const auto escapeTime = std::filesystem::last_write_time(escapePath);
+    const auto inRootPath = std::filesystem::path(root.filename().string() + "-inroot.txt");
+    {
+        std::ofstream inroot(inRootPath);
+        inroot << "in-root fixture";
+    }
+    const int descriptor = sceKernelOpen(root.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(descriptor >= 0, "open guest directory descriptor");
+    const KernelTimeval escapeTimes[2]{{1600000000, 0}, {1600000001, 0}};
+    const auto escapeName = "../../" + escapePath.filename().string();
+    const int escaped = futimesat_nid_postfix(descriptor, escapeName.c_str(), escapeTimes);
+    Require(std::filesystem::last_write_time(escapePath) == escapeTime, "dirfd-relative .. does not leave the guest root");
+    Require(escaped == -1 && *__error_nid_postfix() == 2, "dirfd-relative .. reports ENOENT for the clamped target");
+    const KernelTimeval inRootTimes[2]{{1700000000, 0}, {1700000001, 0}};
+    Require(futimesat_nid_postfix(descriptor, ("../../" + inRootPath.filename().string()).c_str(), inRootTimes) == 0, "dirfd-relative .. reaches the guest root");
+    FileStat inRootStatus{};
+    Require(stat_nid_postfix(inRootPath.string().c_str(), &inRootStatus) == 0 && Same(inRootStatus.st_mtim, inRootTimes[1]),
+        "dirfd-relative .. updates the in-root target");
+    Require(close_nid_postfix(descriptor) == 0, "close guest directory descriptor");
+    const int rootDescriptor = sceKernelOpen("/", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(rootDescriptor >= 0, "open guest root descriptor");
+    const auto inRootTime = std::filesystem::last_write_time(inRootPath);
+    const KernelTimeval rootedTimes[2]{{1750000000, 0}, {1750000001, 0}};
+    for (const auto argument : {"\\" + inRootPath.filename().string(), std::string("\\\\server\\share\\x")}) {
+        *__error_nid_postfix() = 0;
+        Require(futimesat_nid_postfix(rootDescriptor, argument.c_str(), rootedTimes) == -1 && *__error_nid_postfix() == 2,
+            "a leading backslash dirfd argument reports ENOENT");
+    }
+    Require(std::filesystem::last_write_time(inRootPath) == inRootTime, "a leading backslash dirfd argument leaves the guest-root file alone");
+    Require(close_nid_postfix(rootDescriptor) == 0, "close guest root descriptor");
+#ifndef _WIN32
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto linkRoot = std::filesystem::path("anyps5-futimesat-link-root-" + stamp);
+    const auto linkRootTarget = std::filesystem::path("anyps5-futimesat-link-target-" + stamp + ".txt");
+    const auto linkSubDirectory = linkRoot / "sub";
+    Require(std::filesystem::create_directories(linkSubDirectory), "create link-root fixture");
+    { std::ofstream file(linkRootTarget); file << "guest root target"; }
+    { std::ofstream file(linkSubDirectory / "target.txt"); file << "descriptor target"; }
+    const auto linkSubTime = std::filesystem::last_write_time(linkSubDirectory / "target.txt");
+    std::error_code linkError;
+    std::filesystem::create_directory_symlink("../..", linkSubDirectory / "link", linkError);
+    Require(!linkError, "link the descriptor to the guest root");
+    const int linkDescriptor = sceKernelOpen(linkSubDirectory.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(linkDescriptor >= 0, "open the link-root descriptor");
+    const KernelTimeval linkTimes[2]{{1800000000, 0}, {1800000001, 0}};
+    const std::string linkArgument = "link/../" + linkRootTarget.filename().string();
+    Require(futimesat_nid_postfix(linkDescriptor, linkArgument.c_str(), linkTimes) == 0, "dirfd-relative .. after a root link resolves");
+    FileStat linkStatus{};
+    Require(stat_nid_postfix(linkRootTarget.string().c_str(), &linkStatus) == 0 && Same(linkStatus.st_mtim, linkTimes[1]),
+        "a root link clamps .. to the guest root target");
+    Require(std::filesystem::last_write_time(linkSubDirectory / "target.txt") == linkSubTime, "a root link leaves the descriptor target alone");
+    Require(close_nid_postfix(linkDescriptor) == 0, "close the link-root descriptor");
+    Require(std::filesystem::remove(linkRootTarget), "remove the link-root target fixture");
+    Require(std::filesystem::remove_all(linkRoot) != 0, "remove the link-root fixture");
+
+    const auto anchorRoot = std::filesystem::path("anyps5-futimesat-anchor-root-" + stamp);
+    const auto anchorTarget = std::filesystem::path("anyps5-futimesat-anchor-target-" + stamp + ".txt");
+    const auto anchorSubDirectory = anchorRoot / "sub";
+    Require(std::filesystem::create_directories(anchorSubDirectory), "create anchor-root fixture");
+    { std::ofstream file(anchorTarget); file << "anchored root target"; }
+    { std::ofstream file(anchorSubDirectory / "target.txt"); file << "anchored descriptor target"; }
+    const auto anchorSubTime = std::filesystem::last_write_time(anchorSubDirectory / "target.txt");
+    std::error_code anchorError;
+    std::filesystem::create_directory_symlink("../..", anchorSubDirectory / "link", anchorError);
+    Require(!anchorError, "link the anchored descriptor to the guest root");
+    const int anchorDescriptor = sceKernelOpen(anchorSubDirectory.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(anchorDescriptor >= 0, "open the anchor-root descriptor");
+    BlockPathAlias_nid_no_patch(anchorRoot.string().c_str());
+    const KernelTimeval anchorTimes[2]{{1900000000, 0}, {1900000001, 0}};
+    const std::string anchorArgument = "link/../" + anchorTarget.filename().string();
+    Require(futimesat_nid_postfix(anchorDescriptor, anchorArgument.c_str(), anchorTimes) == 0, "anchored dirfd-relative .. after a root link resolves");
+    FileStat anchorStatus{};
+    Require(stat_nid_postfix(anchorTarget.string().c_str(), &anchorStatus) == 0 && Same(anchorStatus.st_mtim, anchorTimes[1]),
+        "an anchored root link clamps .. to the guest root target");
+    Require(std::filesystem::last_write_time(anchorSubDirectory / "target.txt") == anchorSubTime, "an anchored root link leaves the descriptor target alone");
+    Require(close_nid_postfix(anchorDescriptor) == 0, "close the anchor-root descriptor");
+    Require(std::filesystem::remove(anchorTarget), "remove the anchor-root target fixture");
+    Require(std::filesystem::remove_all(anchorRoot) != 0, "remove the anchor-root fixture");
+
+    const auto unmappedDirectory = std::filesystem::canonical(std::filesystem::current_path()).parent_path() / ("anyps5-futimesat-unmapped-" + stamp);
+    Require(std::filesystem::create_directory(unmappedDirectory), "create unmapped fixture");
+    { std::ofstream file(unmappedDirectory / "hidden.txt"); file << "host target"; }
+    const auto unmappedTime = std::filesystem::last_write_time(unmappedDirectory / "hidden.txt");
+    const auto unmappedLink = std::filesystem::path("anyps5-futimesat-unmapped-link-" + stamp);
+    std::error_code unmappedError;
+    std::filesystem::create_directory_symlink(unmappedDirectory, unmappedLink, unmappedError);
+    Require(!unmappedError, "link the unmapped fixture");
+    const int unmappedDescriptor = sceKernelOpen(unmappedLink.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(unmappedDescriptor >= 0, "open the unmapped descriptor");
+    const KernelTimeval unmappedTimes[2]{{2000000000, 0}, {2000000001, 0}};
+    Require(futimesat_nid_postfix(unmappedDescriptor, "hidden.txt", unmappedTimes) == 0, "an unmapped descriptor updates its own file");
+    Require(std::filesystem::last_write_time(unmappedDirectory / "hidden.txt") != unmappedTime, "an unmapped descriptor updates the file in its host directory");
+    const auto unmappedEscape = std::filesystem::path("anyps5-futimesat-unmapped-secret-" + stamp + ".txt");
+    { std::ofstream file(unmappedDirectory.parent_path() / unmappedEscape); file << "host secret"; }
+    const auto unmappedEscapeTime = std::filesystem::last_write_time(unmappedDirectory.parent_path() / unmappedEscape);
+    *__error_nid_postfix() = 0;
+    Require(futimesat_nid_postfix(unmappedDescriptor, ("../" + unmappedEscape.filename().string()).c_str(), unmappedTimes) == -1 && *__error_nid_postfix() == 2,
+        "an unmapped descriptor rejects a parent traversal");
+    Require(std::filesystem::last_write_time(unmappedDirectory.parent_path() / unmappedEscape) == unmappedEscapeTime,
+        "an unmapped descriptor does not update a host parent file");
+    Require(std::filesystem::remove(unmappedDirectory.parent_path() / unmappedEscape), "remove the unmapped escape fixture");
+    Require(close_nid_postfix(unmappedDescriptor) == 0, "close the unmapped descriptor");
+    Require(unlink_nid_postfix(unmappedLink.string().c_str()) == 0, "remove the unmapped link");
+    Require(std::filesystem::remove_all(unmappedDirectory) != 0, "remove the unmapped fixture");
+
+    const auto confinedDirectory = std::filesystem::canonical(std::filesystem::current_path()).parent_path() / ("anyps5-futimesat-confined-" + stamp);
+    Require(std::filesystem::create_directory(confinedDirectory), "create confined fixture");
+    Require(std::filesystem::create_directories(confinedDirectory / "inner"), "create confined inner fixture");
+    { std::ofstream file(confinedDirectory / "hidden.txt"); file << "host target"; }
+    const auto confinedTime = std::filesystem::last_write_time(confinedDirectory / "hidden.txt");
+    const auto confinedSecretName = "anyps5-futimesat-confined-secret-" + stamp + ".txt";
+    const auto confinedSecret = confinedDirectory.parent_path() / confinedSecretName;
+    { std::ofstream file(confinedSecret); file << "host secret"; }
+    const auto confinedSecretTime = std::filesystem::last_write_time(confinedSecret);
+    std::error_code confinedError;
+    std::filesystem::create_directory_symlink(".", confinedDirectory / "self", confinedError);
+    Require(!confinedError, "link the confined descriptor directory to itself");
+    std::filesystem::create_directory_symlink(".", confinedDirectory / "inner" / "self", confinedError);
+    Require(!confinedError, "link the confined inner directory to itself");
+    std::filesystem::create_directory_symlink("inner", confinedDirectory / "childlink", confinedError);
+    Require(!confinedError, "link the confined child directory");
+    const auto confinedLink = std::filesystem::path("anyps5-futimesat-confined-link-" + stamp);
+    std::filesystem::create_directory_symlink(confinedDirectory, confinedLink, confinedError);
+    Require(!confinedError, "link the confined fixture");
+    const int confinedDescriptor = sceKernelOpen(confinedLink.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(confinedDescriptor >= 0, "open the confined descriptor");
+    const KernelTimeval confinedTimes[2]{{2700000000, 0}, {2700000001, 0}};
+    const std::string confinedEscape = "self/../" + confinedSecretName;
+    *__error_nid_postfix() = 0;
+    Require(futimesat_nid_postfix(confinedDescriptor, confinedEscape.c_str(), confinedTimes) == -1 && *__error_nid_postfix() == 2,
+        "a confined descriptor rejects a symlinked parent traversal");
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(confinedDescriptor, confinedEscape.c_str(), SCE_KERNEL_O_RDONLY) == -1 && *__error_nid_postfix() == 2,
+        "a confined descriptor rejects a symlinked parent traversal in openat");
+    FileStat confinedStatus{};
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(confinedDescriptor, confinedEscape.c_str(), &confinedStatus, 0) == -1 && *__error_nid_postfix() == 2,
+        "a confined descriptor rejects a symlinked parent traversal in fstatat");
+    const std::string confinedNested = "inner/self/../../" + confinedSecretName;
+    *__error_nid_postfix() = 0;
+    Require(futimesat_nid_postfix(confinedDescriptor, confinedNested.c_str(), confinedTimes) == -1 && *__error_nid_postfix() == 2,
+        "a confined descriptor rejects a nested symlinked parent traversal");
+    Require(std::filesystem::last_write_time(confinedSecret) == confinedSecretTime, "a confined descriptor leaves the host parent file alone");
+    Require(futimesat_nid_postfix(confinedDescriptor, "hidden.txt", confinedTimes) == 0, "a confined descriptor updates its own file");
+    Require(std::filesystem::last_write_time(confinedDirectory / "hidden.txt") != confinedTime, "a confined descriptor updates the file in its host directory");
+    Require(futimesat_nid_postfix(confinedDescriptor, "self/hidden.txt", confinedTimes) == 0, "a confined descriptor follows a child link");
+    Require(futimesat_nid_postfix(confinedDescriptor, "childlink/../hidden.txt", confinedTimes) == 0, "a confined descriptor allows a parent step inside its directory");
+    Require(futimesat_nid_postfix(confinedDescriptor, "inner/../hidden.txt", confinedTimes) == 0, "a confined descriptor allows a lexical parent step at its directory");
+    const std::filesystem::path confinedSpelling = confinedDirectory.parent_path() / ("anyps5-futimesat-confined-alias-" + stamp);
+    std::filesystem::create_directory_symlink(confinedDirectory, confinedSpelling, confinedError);
+    Require(!confinedError, "link the confined descriptor directory spelling");
+    std::filesystem::path confinedResolved;
+    Require(ResolvePathInDirectory_nid_no_patch(confinedSpelling, confinedEscape.c_str(), confinedResolved) == 2,
+        "a symlinked descriptor spelling rejects a symlinked parent traversal");
+    Require(ResolvePathInDirectory_nid_no_patch(confinedSpelling, "hidden.txt", confinedResolved) == 0,
+        "a symlinked descriptor spelling resolves its child");
+    Require(std::filesystem::remove(confinedSpelling), "remove the confined descriptor directory spelling");
+    Require(std::filesystem::last_write_time(confinedDirectory.parent_path() / confinedSecretName) == confinedSecretTime,
+        "a confined descriptor never updates the host parent file");
+    Require(sceKernelClose(confinedDescriptor) == 0, "close the confined descriptor");
+    Require(unlink_nid_postfix(confinedLink.string().c_str()) == 0, "remove the confined link");
+    Require(std::filesystem::remove(confinedSecret), "remove the confined secret fixture");
+    Require(std::filesystem::remove_all(confinedDirectory) != 0, "remove the confined fixture");
+
+    const auto slashRoot = std::filesystem::path("anyps5-futimesat-backslash-" + stamp);
+    const auto slashWrongDirectory = slashRoot / "a" / "b";
+    const auto slashRealDirectory = slashRoot / std::string("a\\b");
+    Require(std::filesystem::create_directories(slashWrongDirectory), "create backslash fixture");
+    Require(std::filesystem::create_directories(slashRealDirectory), "create the literal backslash directory");
+    { std::ofstream file(slashWrongDirectory / "target.txt"); file << "wrong target"; }
+    { std::ofstream file(slashRealDirectory / "target.txt"); file << "real target"; }
+    const auto slashWrongTime = std::filesystem::last_write_time(slashWrongDirectory / "target.txt");
+    const auto slashRealTime = std::filesystem::last_write_time(slashRealDirectory / "target.txt");
+    const auto slashLink = slashRoot / "link";
+    std::error_code slashError;
+    std::filesystem::create_directory_symlink(std::filesystem::absolute(slashRealDirectory), slashLink, slashError);
+    Require(!slashError, "link the literal backslash directory");
+    const int slashDescriptor = sceKernelOpen(slashLink.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(slashDescriptor >= 0, "open the backslash descriptor");
+    const KernelTimeval slashTimes[2]{{2200000000, 0}, {2200000001, 0}};
+    Require(futimesat_nid_postfix(slashDescriptor, "target.txt", slashTimes) == 0, "a descriptor spelling with a backslash keeps its host identity");
+    Require(std::filesystem::last_write_time(slashRealDirectory / "target.txt") != slashRealTime, "a backslash descriptor updates its own directory");
+    Require(std::filesystem::last_write_time(slashWrongDirectory / "target.txt") == slashWrongTime, "a backslash descriptor does not update the alternate directory");
+    Require(close_nid_postfix(slashDescriptor) == 0, "close the backslash descriptor");
+    Require(std::filesystem::remove_all(slashRoot) != 0, "remove the backslash fixture");
+
+    const auto parentRoot = std::filesystem::path("anyps5-futimesat-linkparent-" + stamp);
+    const auto parentSub = parentRoot / "sub";
+    const auto parentActual = parentRoot / "actual";
+    const auto parentBackslash = parentActual / std::string("a\\b");
+    Require(std::filesystem::create_directories(parentSub), "create link-parent descriptor directory");
+    Require(std::filesystem::create_directories(parentBackslash), "create link-parent backslash target directory");
+    { std::ofstream file(parentActual / "target.txt"); file << "link target parent"; }
+    { std::ofstream file(parentSub / "target.txt"); file << "descriptor target"; }
+    const auto parentSubTime = std::filesystem::last_write_time(parentSub / "target.txt");
+    std::error_code parentError;
+    std::filesystem::create_directory_symlink(std::filesystem::absolute(parentBackslash), parentSub / "link", parentError);
+    Require(!parentError, "link the backslash target directory");
+    const int parentDescriptor = sceKernelOpen(parentSub.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(parentDescriptor >= 0, "open the link-parent descriptor");
+    const KernelTimeval parentTimes[2]{{2400000000, 0}, {2400000001, 0}};
+    Require(futimesat_nid_postfix(parentDescriptor, "link/../target.txt", parentTimes) == 0, "dirfd-relative .. after a backslash link resolves");
+    FileStat parentStatus{};
+    Require(stat_nid_postfix((parentActual / "target.txt").string().c_str(), &parentStatus) == 0 && Same(parentStatus.st_mtim, parentTimes[1]),
+        "a backslash link resolves .. to the link target's parent");
+    Require(std::filesystem::last_write_time(parentSub / "target.txt") == parentSubTime, "a backslash link leaves the descriptor target alone");
+    Require(close_nid_postfix(parentDescriptor) == 0, "close the link-parent descriptor");
+    Require(std::filesystem::remove_all(parentRoot) != 0, "remove the link-parent fixture");
+
+    const auto longRoot = std::filesystem::path("anyps5-futimesat-long-" + stamp);
+    const auto longDirectory = longRoot / std::string(70, 'a') / std::string(70, 'b');
+    std::string longArgument(250, 'c');
+    auto longTargetDirectory = longDirectory / std::string(250, 'c');
+    for (const char fill : {'d', 'e', 'f'}) {
+        longArgument += "/" + std::string(250, fill);
+        longTargetDirectory /= std::string(250, fill);
+    }
+    longArgument += "/target.txt";
+    const auto longTarget = longTargetDirectory / "target.txt";
+    Require(longDirectory.generic_string().size() + longArgument.size() + 2 >= 1024, "the long fixture reaches the guest path limit");
+    Require(std::filesystem::create_directories(longTargetDirectory), "create the long fixture");
+    { std::ofstream file(longTarget); file << "long target"; }
+    const auto longTime = std::filesystem::last_write_time(longTarget);
+    const int longDescriptor = sceKernelOpen(longDirectory.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(longDescriptor >= 0, "open the long fixture descriptor");
+    const KernelTimeval longTimes[2]{{2300000000, 0}, {2300000001, 0}};
+    Require(futimesat_nid_postfix(longDescriptor, longArgument.c_str(), longTimes) == 0, "a long relative argument is measured without the descriptor prefix");
+    Require(std::filesystem::last_write_time(longTarget) != longTime, "the long relative argument updates its target");
+    Require(close_nid_postfix(longDescriptor) == 0, "close the long fixture descriptor");
+    Require(std::filesystem::remove_all(longRoot) != 0, "remove the long fixture");
+
+    const auto missingRoot = std::filesystem::path("anyps5-futimesat-noparent-" + stamp);
+    const std::string missingLead = missingRoot.generic_string();
+    const std::size_t missingFill = 298 - missingLead.size() - 183;
+    Require(missingFill >= 1 && missingFill <= 255, "the missing fixture fits the 300-byte descriptor prefix");
+    const auto missingDirectory = missingRoot / std::string(90, 'g') / std::string(90, 'h') / std::string(missingFill, 'i');
+    Require(missingDirectory.generic_string().size() + 2 == 300, "the missing fixture descriptor prefix is 300 bytes");
+    Require(std::filesystem::create_directories(missingDirectory), "create the missing fixture descriptor directory");
+    const int missingDescriptor = sceKernelOpen(missingDirectory.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(missingDescriptor >= 0, "open the missing fixture descriptor");
+    const KernelTimeval missingTimes[2]{{2500000000, 0}, {2500000001, 0}};
+    *__error_nid_postfix() = 0;
+    Require(futimesat_nid_postfix(missingDescriptor, std::string(256, 'z').c_str(), missingTimes) == -1 && *__error_nid_postfix() == 63,
+        "a long final component with an existing parent directory reports ENAMETOOLONG");
+    const std::string missingArgument =
+        std::string(253, 'j') + "/" + std::string(253, 'k') + "/" + std::string(252, 'l') + "/" + std::string(256, 'z');
+    Require(missingArgument.size() == 1017, "the missing fixture argument stays under the 1024-byte limit");
+    Require(missingArgument.rfind('/') != std::string::npos && missingArgument.size() - missingArgument.rfind('/') - 1 >= 256,
+        "the missing fixture final component exceeds 255 bytes");
+    *__error_nid_postfix() = 0;
+    Require(futimesat_nid_postfix(missingDescriptor, missingArgument.c_str(), missingTimes) == -1 && *__error_nid_postfix() == 2,
+        "a long argument with a missing parent reports the host operation's ENOENT");
+    Require(close_nid_postfix(missingDescriptor) == 0, "close the missing fixture descriptor");
+    Require(std::filesystem::remove_all(missingRoot) != 0, "remove the missing fixture");
+
+    const auto prefixRoot = std::filesystem::path("anyps5-futimesat-prefix-" + stamp);
+    const auto prefixDirectory = prefixRoot / "inner";
+    const auto prefixShadow = std::filesystem::path("anyps5-futimesat-prefix-shadow-" + stamp);
+    Require(std::filesystem::create_directories(prefixDirectory), "create the prefix fixture descriptor directory");
+    Require(std::filesystem::create_directory(prefixShadow), "create the prefix fixture shadow directory");
+    { std::ofstream file(prefixDirectory / "target.txt"); file << "prefix target"; }
+    const auto prefixTime = std::filesystem::last_write_time(prefixDirectory / "target.txt");
+    const int prefixDescriptor = sceKernelOpen(prefixDirectory.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(prefixDescriptor >= 0, "open the prefix fixture descriptor");
+    const std::string prefixComponent(300, 'p');
+    const std::string prefixSpelling = "anyps5-futimesat-prefix-step-" + stamp;
+    const std::string prefixMount = "/" + prefixSpelling + "/" + prefixComponent;
+    AddPathAlias_nid_no_patch(prefixMount.c_str(), std::filesystem::canonical(prefixDirectory).string().c_str());
+    AddPathAlias_nid_no_patch(prefixRoot.generic_string().c_str(), std::filesystem::canonical(prefixShadow).string().c_str());
+    const KernelTimeval prefixTimes[2]{{2600000000, 0}, {2600000001, 0}};
+    *__error_nid_postfix() = 0;
+    Require(futimesat_nid_postfix(prefixDescriptor, "target.txt", prefixTimes) == 0,
+        "a descriptor spelling with a component over 255 bytes does not underflow the recursive length check");
+    Require(std::filesystem::last_write_time(prefixDirectory / "target.txt") != prefixTime,
+        "a descriptor spelling with a component over 255 bytes reaches its host target");
+    RemovePathAlias_nid_no_patch(prefixMount.c_str());
+    RemovePathAlias_nid_no_patch(prefixRoot.generic_string().c_str());
+    Require(close_nid_postfix(prefixDescriptor) == 0, "close the prefix fixture descriptor");
+    Require(std::filesystem::remove_all(prefixRoot) != 0, "remove the prefix fixture");
+    Require(std::filesystem::remove_all(prefixShadow) != 0, "remove the prefix fixture shadow");
+#endif
+    Require(std::filesystem::remove(escapePath), "remove escape fixture");
+    Require(std::filesystem::remove(inRootPath), "remove in-root fixture");
     std::filesystem::remove_all(root);
 }
