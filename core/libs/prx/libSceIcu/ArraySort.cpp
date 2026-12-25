@@ -36,13 +36,19 @@ void WriteElement(char* destination, const char* source, std::size_t bytes) {
         throw std::invalid_argument("uprv_sortArray: unwritable array element");
 }
 
+char* ElementAt(char* array, std::int32_t index, std::size_t itemBytes) {
+    return array + static_cast<std::size_t>(index) * itemBytes;
+}
+
 void InsertionSort(char* array, std::int32_t length, std::int32_t itemSize, Comparator cmp, const void* context) {
+    constexpr std::size_t chunkBytes = 16 * 1024;
     const std::size_t itemBytes = static_cast<std::size_t>(itemSize);
+    const std::size_t bufferBytes = chunkBytes > itemBytes ? chunkBytes : itemBytes;
+    const std::int32_t chunkItems = static_cast<std::int32_t>(bufferBytes / itemBytes);
     std::vector<char> pivot(itemBytes);
-    std::vector<char> moved;
-    std::vector<char> probe;
+    std::vector<char> buffer(bufferBytes);
     for (std::int32_t j = 1; j < length; ++j) {
-        char* item = array + j * itemSize;
+        char* item = ElementAt(array, j, itemBytes);
         std::int32_t insertionPoint = uprv_stableBinarySearch_nid_postfix(array, j, item, itemSize, cmp, context);
         if (insertionPoint < 0) {
             insertionPoint = ~insertionPoint;
@@ -50,16 +56,23 @@ void InsertionSort(char* array, std::int32_t length, std::int32_t itemSize, Comp
             ++insertionPoint;
         }
         if (insertionPoint < j) {
-            const std::size_t movedBytes = static_cast<std::size_t>(j - insertionPoint) * itemBytes;
             ReadElement(pivot.data(), item, itemBytes);
-            moved.resize(movedBytes);
-            ReadElement(moved.data(), array + insertionPoint * itemSize, movedBytes);
-            probe.resize(movedBytes);
-            ReadElement(probe.data(), array + (insertionPoint + 1) * itemSize, movedBytes);
-            WriteElement(array + insertionPoint * itemSize, moved.data(), itemBytes);
-            WriteElement(array + (insertionPoint + 1) * itemSize, probe.data(), movedBytes);
-            WriteElement(array + (insertionPoint + 1) * itemSize, moved.data(), movedBytes);
-            WriteElement(array + insertionPoint * itemSize, pivot.data(), itemBytes);
+            for (std::int32_t first = insertionPoint; first <= j;) {
+                const std::int32_t take = (j - first + 1) < chunkItems ? (j - first + 1) : chunkItems;
+                const std::size_t bytes = static_cast<std::size_t>(take) * itemBytes;
+                ReadElement(buffer.data(), ElementAt(array, first, itemBytes), bytes);
+                WriteElement(ElementAt(array, first, itemBytes), buffer.data(), bytes);
+                first += take;
+            }
+            for (std::int32_t offset = j - insertionPoint; offset > 0;) {
+                const std::int32_t take = offset < chunkItems ? offset : chunkItems;
+                offset -= take;
+                const std::int32_t first = insertionPoint + offset;
+                const std::size_t bytes = static_cast<std::size_t>(take) * itemBytes;
+                ReadElement(buffer.data(), ElementAt(array, first, itemBytes), bytes);
+                WriteElement(ElementAt(array, first + 1, itemBytes), buffer.data(), bytes);
+            }
+            WriteElement(ElementAt(array, insertionPoint, itemBytes), pivot.data(), itemBytes);
         }
     }
 }
@@ -70,20 +83,20 @@ void SubQuickSort(char* array, std::int32_t start, std::int32_t limit, std::int3
     std::int32_t left, right;
     do {
         if ((start + MinQsort) >= limit) {
-            InsertionSort(array + start * itemSize, limit - start, itemSize, cmp, context);
+            InsertionSort(ElementAt(array, start, itemBytes), limit - start, itemSize, cmp, context);
             break;
         }
         left = start;
         right = limit;
-        ReadElement(px, array + ((start + limit) / 2) * itemSize, itemBytes);
+        ReadElement(px, ElementAt(array, (start + limit) / 2, itemBytes), itemBytes);
         do {
-            while (cmp(context, array + left * itemSize, px) < 0) ++left;
-            while (cmp(context, px, array + (right - 1) * itemSize) < 0) --right;
+            while (cmp(context, ElementAt(array, left, itemBytes), px) < 0) ++left;
+            while (cmp(context, px, ElementAt(array, right - 1, itemBytes)) < 0) --right;
             if (left < right) {
                 --right;
                 if (left < right) {
-                    char* const leftAddress = array + left * itemSize;
-                    char* const rightAddress = array + right * itemSize;
+                    char* const leftAddress = ElementAt(array, left, itemBytes);
+                    char* const rightAddress = ElementAt(array, right, itemBytes);
                     ReadElement(pw, leftAddress, itemBytes);
                     ReadElement(pt, rightAddress, itemBytes);
                     WriteElement(rightAddress, pt, itemBytes);
@@ -133,7 +146,8 @@ void APS5_VABI uprv_sortArray_nid_postfix(void* array, std::int32_t length, std:
         }
         std::vector<char> scratch(3 * static_cast<std::size_t>(itemSize));
         SubQuickSort(static_cast<char*>(array), 0, length, itemSize, cmp, context,
-                     scratch.data(), scratch.data() + itemSize, scratch.data() + 2 * itemSize);
+                     scratch.data(), scratch.data() + static_cast<std::size_t>(itemSize),
+                     scratch.data() + 2 * static_cast<std::size_t>(itemSize));
     } catch (const std::bad_alloc&) {
         writeError(MemoryAllocationError);
     }

@@ -188,6 +188,16 @@ void TestGuardedArray() {
 #endif
 }
 
+void TestStableSortAcrossChunks() {
+    std::vector<Item> items;
+    for (std::int32_t index = 0; index < 3000; ++index) items.push_back(Item{3000 - index, index});
+    std::int32_t status = 0;
+    uprv_sortArray_nid_postfix(items.data(), static_cast<std::int32_t>(items.size()), sizeof(Item), CompareKeys, nullptr, 1, &status);
+    Require(status == 0, "sortArray chunks: a valid call succeeds");
+    for (std::size_t index = 0; index < items.size(); ++index)
+        Require(items[index].key == static_cast<std::int32_t>(index) + 1, "sortArray chunks: keys are ordered after chunked shifts");
+}
+
 }
 
 int main() {
@@ -195,6 +205,7 @@ int main() {
     TestStableInsertionKeepsEqualItemsInOrder();
     TestStableSortOfNineOrMoreItems();
     TestNonStableQuicksortOrdersKeys();
+    TestStableSortAcrossChunks();
     TestUnreadableStatus();
     TestUnwritableStatus();
     TestGuardedArray();
