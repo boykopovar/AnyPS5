@@ -52,6 +52,9 @@ constexpr std::uint32_t Standard64KB = 0x09;
 constexpr std::uint32_t ImageWidth = 128;
 constexpr std::uint32_t ImageHeight = 120;
 constexpr std::uint8_t Sentinel = 0xc7;
+constexpr std::uint32_t DepthInfo32Float = 3u | (24u << 4u);
+constexpr std::uint32_t DepthTestAlwaysAndWrite = 0x76u;
+constexpr float DrawnDepth = 0.5f;
 constexpr std::array<std::uint32_t, 3> Indices{0, 1, 2};
 constexpr std::size_t VertexOffset = 0x2000;
 constexpr std::uint32_t ComputeQueue = 0x30;
@@ -65,6 +68,7 @@ constexpr std::uint32_t DrawnWord = 0xffffffffu;
 std::byte* ColorMemory = nullptr;
 std::byte* Pool = nullptr;
 std::byte* Copied = nullptr;
+std::byte* DepthPlane = nullptr;
 
 alignas(256) constexpr std::array<std::uint32_t, 10> VertexCode{
     0xe0382000, 0x80020005, 0xe0382010, 0x80020405, 0xbf8c3f70,
@@ -196,13 +200,14 @@ std::vector<std::uint32_t> ImageWrite() {
     return words;
 }
 
-std::vector<std::uint32_t> Draw(const void* vertices, std::size_t count, const void* indices, const RegisteredShader& pixel, std::span<const std::uint32_t> pixelData, const std::byte* target) {
+std::vector<std::uint32_t> Draw(const void* vertices, std::size_t count, const void* indices, const RegisteredShader& pixel, std::span<const std::uint32_t> pixelData, const std::byte* target, const std::vector<std::pair<std::uint32_t, std::uint32_t>>& context = {}) {
     const auto colorAddress = reinterpret_cast<std::uintptr_t>(target);
     const auto indexAddress = reinterpret_cast<std::uintptr_t>(indices);
     const auto vertexAddress = reinterpret_cast<std::uintptr_t>(VertexCode.data());
     const auto pixelAddress = reinterpret_cast<std::uintptr_t>(pixel.shader.code);
     std::vector<std::uint32_t> words;
     for (const auto& [offset, value] : ContextBaseline) SetRegister(words, SetContextReg, offset, value);
+    for (const auto& [offset, value] : context) SetRegister(words, SetContextReg, offset, value);
     SetRegister(words, SetContextReg, 0x207, DistanceVector);
     SetRegister(words, SetContextReg, 0x318, static_cast<std::uint32_t>(colorAddress >> 8u));
     SetRegister(words, SetContextReg, 0x390, static_cast<std::uint32_t>(colorAddress >> 40u));
@@ -261,8 +266,8 @@ void WriteImageBehindQueuedDraw(const char* what) {
     }
 }
 
-std::vector<std::uint32_t> CopyPool(std::size_t bytes) {
-    const auto source = reinterpret_cast<std::uintptr_t>(Pool);
+std::vector<std::uint32_t> CopyFrom(const void* memory, std::size_t bytes) {
+    const auto source = reinterpret_cast<std::uintptr_t>(memory);
     const auto destination = reinterpret_cast<std::uintptr_t>(Copied);
     return {0xc0055000u, 0u, static_cast<std::uint32_t>(source), static_cast<std::uint32_t>(source >> 32u), static_cast<std::uint32_t>(destination), static_cast<std::uint32_t>(destination >> 32u), static_cast<std::uint32_t>(bytes)};
 }
@@ -413,13 +418,42 @@ void CopyPendingImage(std::size_t bytes, const char* phase) {
     Require(AgcDriver::Graphics::StorageTexture::AnyPending(), std::string("queued index read: ") + phase + ": the image write left no pending result to order against");
     GateOpen = false;
     GateUntilQueued();
-    Submit(CopyPool(bytes), phase);
+    Submit(CopyFrom(Pool, bytes), phase);
     RequireHeldRange(poolAddress, bytes, "copy source");
     GateOpen = true;
     WaitForCommits();
     AgcDriverWaitIdle_nid_postfix();
     LandPool();
     RequireCopiedImage(bytes, phase);
+}
+
+std::vector<std::pair<std::uint32_t, std::uint32_t>> DepthRegisters() {
+    const auto address = reinterpret_cast<std::uintptr_t>(DepthPlane);
+    const auto low = static_cast<std::uint32_t>(address >> 8u);
+    const auto high = static_cast<std::uint32_t>(address >> 40u);
+    return {
+        {0x000, 0}, {0x002, 0}, {0x005, 0}, {0x007, ((Height - 1u) << 16u) | (Width - 1u)}, {0x00a, 0}, {0x00b, 0},
+        {0x010, DepthInfo32Float}, {0x011, 0}, {0x012, low}, {0x014, low}, {0x01a, high}, {0x01c, high}, {0x01e, 0}, {0x200, DepthTestAlwaysAndWrite},
+    };
+}
+
+void CopyDrawnDepth(std::size_t bytes, bool together, const char* phase) {
+    std::memset(DepthPlane, Sentinel, PoolBytes);
+    std::memset(Copied, 0, PoolBytes);
+    ResetPool();
+    GateOpen = !together;
+    if (together) GateUntilQueued();
+    Submit(Draw(Vertices.data(), Vertices.size(), Pool, PixelShader, {}, ColorMemory, DepthRegisters()), phase);
+    if (!together) AgcDriverWaitIdle_nid_postfix();
+    Submit(CopyFrom(DepthPlane, bytes), phase);
+    GateOpen = true;
+    WaitForCommits();
+    AgcDriverWaitIdle_nid_postfix();
+    std::vector<float> copied(bytes / sizeof(float));
+    AgcDriver::GuestMemory::Read(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Copied)), std::as_writable_bytes(std::span(copied)));
+    const auto drawn = static_cast<std::size_t>(std::count(copied.begin(), copied.end(), DrawnDepth));
+    const auto expected = std::min<std::size_t>(copied.size(), static_cast<std::size_t>(Width) * Height);
+    Require(drawn == expected, std::string("queued index read: ") + phase + ": the copy of " + std::to_string(bytes) + " bytes holds " + std::to_string(drawn) + " texels of the depth drawn before it, expected " + std::to_string(expected));
 }
 
 }
@@ -440,8 +474,10 @@ int main() {
         ColorMemory = AllocateWatched(2 * Block);
         Pool = AllocateWatched(PoolBytes);
         Copied = AllocateWatched(PoolBytes);
+        DepthPlane = AllocateWatched(PoolBytes);
         GuestAllocations::Mutation().Add(Pool, PoolBytes, true, true, true);
         GuestAllocations::Mutation().Add(Copied, PoolBytes, true, true, true);
+        GuestAllocations::Mutation().Add(DepthPlane, PoolBytes, true, true, true);
         Register(VertexShader, VertexCode.data(), sizeof(VertexCode), 2);
         Register(PixelShader, PixelCode.data(), sizeof(PixelCode), 1);
         Register(PixelLoadShader, PixelLoadCode.data(), sizeof(PixelLoadCode), 1);
@@ -524,6 +560,8 @@ int main() {
         Require(PoolWord(ConstantTexelWord + 8) == ConstantTexelValue, "queued index read: the earlier image's results beside the draw's buffer store were lost");
         DrawOverEarlierTarget(1, "the draw that loads an earlier draw's color target through a buffer");
         DrawOverEarlierTarget(2, "the draw that loads the color target of two earlier draws through a buffer");
+        CopyDrawnDepth(PoolBytes, false, "a copy out of a depth plane drawn in an earlier submission");
+        CopyDrawnDepth(PoolBytes, true, "a copy out of a depth plane whose draw is still queued");
         std::puts("queued index read vs. deferred storage write-back tests passed");
         AgcDriverShutdown_nid_postfix();
         return 0;
