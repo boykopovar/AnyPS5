@@ -200,6 +200,7 @@ public:
 
 private:
     enum class TableState { Queued, Reading, Prepared, Done };
+    enum class InstallPhase { Tables, Misses, OwnSamplers, OtherSamplers };
     struct Tracked {
         std::uint64_t id = 0;
         BindlessTableRegistration registration;
@@ -226,6 +227,7 @@ private:
         std::uint64_t perUseEpoch = ~std::uint64_t{0};
         std::vector<BindlessUse> keyUses;
         std::uint64_t samplerEpoch = ~std::uint64_t{0};
+        std::optional<std::uint64_t> partialSamplerSurfaceEpoch;
     };
     struct TableReadJob {
         std::uint64_t id;
@@ -282,12 +284,16 @@ private:
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
     bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> slots = std::nullopt);
     bool evictUnserved(Recorder& recorder, std::size_t wanted);
-    bool evictSampler(Recorder& recorder);
+    bool evictSamplers(Recorder& recorder, std::size_t wanted);
+    std::size_t keysToInstall() const;
+    void enterPhase(InstallPhase next);
     std::uint64_t currentBudget();
     void redecode(Tracked& table, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
-    void completeSamplers(Tracked& table, Recorder& recorder, Lock& lock);
+    void completeSamplers(Tracked& table, Recorder& recorder, Lock& lock, bool afterMisses);
+    bool commitSamplers(const std::set<DeviceImageKeys::Key>& keys, InstallPhase installPhase, const Tracked* primed, Recorder& recorder, Lock& lock);
     std::set<DeviceImageKeys::Key> samplerKeys(const Tracked& table) const;
+    std::optional<std::set<DeviceImageKeys::Key>> ownSamplerKeys(const Tracked& table) const;
     SamplerVariants::iterator variantOf(const DeviceImageKeys::Key& key, const DeviceImageValue& value);
     void holdVariant(SamplerVariants::iterator variant);
     void releaseVariant(SamplerVariants::iterator variant);
@@ -326,7 +332,8 @@ private:
     std::map<const void*, OwnerRef> owners;
     std::set<DeviceImageKeys::Key> retiring;
     std::vector<std::uint64_t> serving;
-    bool resolvingMisses = false;
+    InstallPhase phase = InstallPhase::Tables;
+    std::span<const BindlessPrepared> installing;
     std::set<DeviceImageKeys::Key> perUseKeys;
     std::set<DeviceImageKeys::Key> permanentRefusals;
     SamplerVariants samplerVariants;
