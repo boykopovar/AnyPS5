@@ -97,8 +97,13 @@
 #include "prx/libSceNKWebKit/include/MediaExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfMediaTimeRangeExports.hpp"
 #include "prx/libSceNKWebKit/src/WtfTextAbi.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -111,6 +116,16 @@ using WTF::MediaTime;
 
 bool HasFlag(const MediaTime& time, unsigned flag) {
     return time.m_timeFlags & flag;
+}
+
+MediaTime ReadTime(const std::uint8_t* bytes) {
+    std::int64_t value = 0;
+    std::uint32_t scale = 0;
+    std::uint8_t flags = 0;
+    std::memcpy(&value, bytes, sizeof(value));
+    std::memcpy(&scale, bytes + offsetof(MediaTime, m_timeScale), sizeof(scale));
+    std::memcpy(&flags, bytes + offsetof(MediaTime, m_timeFlags), sizeof(flags));
+    return MediaTime(value, scale, flags);
 }
 
 std::string JSONNumber(double value) {
@@ -149,7 +164,13 @@ extern "C" {
 
 String APS5_VABI _ZNK3WTF14MediaTimeRange12toJSONStringEv(const MediaTimeRange* self) {
     if (!self) throw std::invalid_argument("null WTF::MediaTimeRange");
-    return Make("{\"start\":" + JSONObject(self->start) + ",\"end\":" + JSONObject(self->end) + "}");
+    std::uint8_t bytes[sizeof(MediaTimeRange)]{};
+    const int savedErrno = errno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(self, sizeof(bytes));
+    const bool readable = GuestReadable_nid_no_patch(self, sizeof(bytes)) && GuestCopyIn_nid_no_patch(bytes, self, sizeof(bytes));
+    errno = savedErrno;
+    if (!readable) throw std::invalid_argument("WTF::MediaTimeRange::toJSONString: unreadable MediaTimeRange");
+    return Make("{\"start\":" + JSONObject(ReadTime(bytes)) + ",\"end\":" + JSONObject(ReadTime(bytes + sizeof(MediaTime))) + "}");
 }
 
 }

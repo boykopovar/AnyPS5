@@ -429,7 +429,7 @@ if(BUILD_TESTING)
         target_compile_options(guest_kernel_sys_paths_tests PRIVATE -fasynchronous-unwind-tables)
         target_link_options(guest_kernel_sys_paths_tests PRIVATE -static -static-libgcc -static-libstdc++)
     endif()
-    set(kernelSysPathsCases statfs symlinkat symlinkat_errors futimesat readlink_limits readlinkat_limits)
+    set(kernelSysPathsCases statfs symlinkat symlinkat_errors futimesat readlink_limits readlinkat_limits dirfd_clamps dirfd_symlink_clamps)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         # Mount namespaces exist only on Linux; elsewhere this case can only skip.
         list(APPEND kernelSysPathsCases readlink_remounts)
@@ -446,10 +446,11 @@ if(BUILD_TESTING)
     endforeach()
     set_tests_properties(guest_kernel_sys_paths_symlinkat guest_kernel_sys_paths_symlinkat_patched
         guest_kernel_sys_paths_readlink_limits guest_kernel_sys_paths_readlink_limits_patched
-        guest_kernel_sys_paths_readlinkat_limits guest_kernel_sys_paths_readlinkat_limits_patched PROPERTIES SKIP_RETURN_CODE 77)
+        guest_kernel_sys_paths_readlinkat_limits guest_kernel_sys_paths_readlinkat_limits_patched
+        guest_kernel_sys_paths_dirfd_symlink_clamps guest_kernel_sys_paths_dirfd_symlink_clamps_patched PROPERTIES SKIP_RETURN_CODE 77)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set_tests_properties(guest_kernel_sys_paths_readlink_remounts guest_kernel_sys_paths_readlink_remounts_patched
-            PROPERTIES SKIP_RETURN_CODE 77)
+            PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     endif()
 
     add_test_executable(guest_kernel_mapper_export_parity_tests tests/GuestKernelMapperExportParity.cpp)
@@ -1097,6 +1098,12 @@ if(BUILD_TESTING)
         add_test(NAME undeliverable_host_exception COMMAND undeliverable_host_exception_tests $<TARGET_FILE:libc>)
         set_tests_properties(undeliverable_host_exception PROPERTIES
             PASS_REGULAR_EXPRESSION "C\\+\\+ exception St9bad_alloc raised on thread [0-9]+ cannot be delivered: 0x[0-9a-f]+ undeliverable_host_exception_tests\\.exe\\+0x[0-9a-f]+ has no unwind data")
+    endif()
+
+    if(MINGW AND Python3_Interpreter_FOUND AND ANYPS5_MINGW_DWARF_EXCEPTIONS)
+        add_test(NAME mingw_unwind_probe COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/tools/check_mingw_unwind.py --compiler ${CMAKE_CXX_COMPILER} --dwarf 1)
+        set_tests_properties(mingw_unwind_probe PROPERTIES TIMEOUT 30)
     endif()
 
     add_test_executable(guest_kernel_sys_uuid_tests tests/GuestKernelSysUuid.cpp)

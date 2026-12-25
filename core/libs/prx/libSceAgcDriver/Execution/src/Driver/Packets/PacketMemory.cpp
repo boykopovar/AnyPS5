@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
@@ -55,6 +56,16 @@ std::optional<Pm4::MemoryCopy> decodeCopy(std::span<const std::uint32_t> packet)
     return std::nullopt;
 }
 
+bool dmaCopiesToMemory(std::span<const std::uint32_t> packet) {
+    if (packet.size() < 7) return false;
+    const auto destination = Pm4::DmaDestination(packet);
+    return Pm4::DmaSource(packet) != Pm4::DmaSourceData && (destination == 0u || destination == 3u) && Pm4::DmaBytes(packet) != 0;
+}
+
+void noteDmaCopyDestination(std::span<const std::uint32_t> packet) {
+    if (dmaCopiesToMemory(packet)) Graphics::NoteCopyDestination(dmaAddress(packet[4], packet[5]), static_cast<std::size_t>(Pm4::DmaBytes(packet)));
+}
+
 }
 
 bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue, std::span<const std::uint32_t> packet, std::uint32_t header, std::uint32_t opcode, std::optional<std::uint32_t> interrupt, bool& wroteOnGpu, bool& endOfPipeInterrupt, bool& interruptDeferred, bool& drawPacket, bool& sampleDump) {
@@ -84,7 +95,8 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                 if (localDevice != nullptr && submission.queue == 0 && Graphics::StorageTexture::StoreDrawnLinear("label") != 0) workOpen = true;
                 const auto kind = opcode == 0x49 ? LabelWriteKind::Completion : LabelWriteKind::Store;
                 reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label->address, bytes, stamp, submission.queue, true, kind) : 4;
-                if (reason == 1 || reason == 7) GuestMemory::Write(label->address, bytes, 4);
+                if (reason == 1 || reason == 7) FrameRecorder::StoreGpuBytes(label->address, bytes, 4);
+                else if (reason == 0 || reason == 5) FrameRecorder::NoteGpuStore(label->address, bytes);
                 if (reason == 0 || reason == 1 || reason == 5 || reason == 7) {
                     noteLabelStore(label->address, bytes, stamp, submission.queue);
                     Graphics::Recorder::CloseLabelGroup(GuestMemory::TrackerGeneration());
@@ -113,12 +125,15 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
         }
     }
     if (opcode == 0x50 && packet.size() >= 7) {
+        const bool literalFill = Pm4::DmaSource(packet) == 2 && Pm4::DmaDestination(packet) != 1;
+        if ((literalFill || dmaCopiesToMemory(packet)) && DrawPipeline::Active() && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x50, "dma_ledger");
         if (Pm4::DmaSource(packet) == 0 || Pm4::DmaSource(packet) == 3) Graphics::RequireNoMultisampleTarget(packet[2] | (static_cast<std::uint64_t>(packet[3]) << 32u), packet[6] & 0x3ffffffu, "a DMA copy");
         if (Pm4::DmaSource(packet) == 2 && Pm4::DmaDestination(packet) != 1) {
             const auto address = packet[4] | (static_cast<std::uint64_t>(packet[5]) << 32u);
             Graphics::NoteDepthMetadataFill(address, packet[6] & 0x3ffffffu, packet[2]);
             Graphics::NoteColorMetadataFill(address, packet[6] & 0x3ffffffu, packet[2]);
         }
+        noteDmaCopyDestination(packet);
     }
     if (!drainAll && !endOfPipeInterrupt && (opcode == 0x49 || opcode == 0x37)) {
         if (const auto label = Pm4::DecodeLabelWrite(packet)) {
@@ -144,9 +159,10 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                 const auto kind = opcode == 0x49 ? LabelWriteKind::Completion : LabelWriteKind::Store;
                 const auto reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label->address, bytes, stamp, submission.queue, true, kind) : 4;
                 wroteOnGpu = reason == 0 || reason == 5;
+                if (wroteOnGpu) FrameRecorder::NoteGpuStore(label->address, bytes);
                 if (reason == 1 || reason == 7) {
 
-                    GuestMemory::Write(label->address, bytes, 4);
+                    FrameRecorder::StoreGpuBytes(label->address, bytes, 4);
                     wroteOnGpu = true;
                 }
                 if (wroteOnGpu) noteLabelStore(label->address, bytes, stamp, submission.queue);
@@ -199,12 +215,13 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                 const auto reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(store->address, bytes, stamp, submission.queue) : 4;
                 if (reason == 0 || reason == 1 || reason == 5 || reason == 7) noteLabelStore(store->address, bytes, stamp, submission.queue, false);
                 if (reason == 0 || reason == 5) {
+                    FrameRecorder::NoteGpuStore(store->address, bytes);
                     if (reason == 0) ++storesOnGpu;
                     else ++storesBehindCompletions;
                     wroteOnGpu = true;
                     drained = false;
                 } else if (reason == 1 || reason == 7 || (reason == 3 && opcode == 0x40 && Pm4::CopyDataSource(packet) == Pm4::CopyDataGpuClockSource && !localDevice->StoresPendingOver(store->address, bytes.size()))) {
-                    GuestMemory::Write(store->address, bytes, 1);
+                    FrameRecorder::StoreGpuBytes(store->address, bytes);
                     if (reason == 7) ++storesSyncedUnimported;
                     else ++storesOnCpu;
                     wroteOnGpu = true;
@@ -340,7 +357,8 @@ void Driver::dumpSampleCounters(std::uint64_t address, std::uint32_t blocks) {
     for (std::uint64_t db = 0; db < Pm4::SampleDumpBlocks; ++db) {
         if (((blocks >> db) & 1u) == 0) continue;
         const std::uint64_t value = ready | (db == first ? samples : 0u);
-        GuestMemory::Write(address + db * Pm4::SampleDumpStride, std::as_bytes(std::span(&value, 1)).first(Pm4::SampleDumpBlockBytes), 8);
+        const auto bytes = std::as_bytes(std::span(&value, 1)).first(Pm4::SampleDumpBlockBytes);
+        FrameRecorder::StoreGpuBytes(address + db * Pm4::SampleDumpStride, bytes, 8);
     }
 }
 
@@ -387,6 +405,24 @@ bool Driver::copyOnGpuBehindPendingSource(const Pm4::MemoryCopy& copy, std::uint
     return true;
 }
 
+std::vector<std::byte> Driver::knownCopySource(const Pm4::MemoryCopy& copy) {
+    static const bool enabled = std::getenv("APS5_PIPELINE_COPY_AT_COMMIT") == nullptr && std::getenv("APS5_CPU_STORES") == nullptr;
+    constexpr std::size_t knownCopyLimit = 65536;
+    if (!enabled || copy.bytes > knownCopyLimit) return {};
+    std::vector<std::byte> bytes(copy.bytes);
+    const auto queued = DrawPipeline::Queue0().StoredBytes(copy.source, copy.bytes, bytes);
+    if (queued == DrawPipeline::QueuedWrite::Stored) return bytes;
+    if (queued == DrawPipeline::QueuedWrite::Unknown) return {};
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{copy.source, copy.source + copy.bytes}}};
+    if (Graphics::StorageTexture::AnyPendingOverlaps(range) || Graphics::AnyShadowedOverlaps(copy.source, copy.bytes)) return {};
+    if (!Graphics::Recorder::SnapshotWriteOverlaps(copy.source, copy.bytes)) {
+        GuestMemory::Read(copy.source, bytes, 1);
+        return bytes;
+    }
+    if (Graphics::Recorder::LookupStoredBytes(copy.source, bytes)) return bytes;
+    return {};
+}
+
 bool Driver::enqueueDmaPacket(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue, const QueueState& state) {
     if (opcode != 0x50 || queue != 0 || packet.size() < 7 || !DrawPipeline::Active() || !deferredLabels().labels.empty()) return false;
     const auto source = ((packet[1] >> 29u) & 3u) | ((packet[6] >> 24u) & 4u) | ((packet[6] >> 25u) & 8u);
@@ -421,7 +457,7 @@ bool Driver::enqueueDmaPacket(std::span<const std::uint32_t> packet, std::uint32
         DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::DmaWrite, [this, queue, address, bytes = std::move(bytes), gds, metadataFill, fillAddress, fillBytes, pattern] {
             GuestMemory::SetCurrentPacket(0x50, queue);
             if (gds) {
-                GuestMemory::Write(address, bytes, 1);
+                FrameRecorder::StoreGpuBytes(address, bytes);
                 return;
             }
             if (metadataFill) {
@@ -435,9 +471,20 @@ bool Driver::enqueueDmaPacket(std::span<const std::uint32_t> packet, std::uint32
     if (Pm4::DmaSource(packet) == 0 || Pm4::DmaSource(packet) == 3) Graphics::RequireNoMultisampleTarget(packet[2] | (static_cast<std::uint64_t>(packet[3]) << 32u), packet[6] & 0x3ffffffu, "a DMA copy");
     const auto copy = Pm4::DecodeMemoryCopy(packet);
     if (!copy.has_value() || copy->destination % 4 != 0 || copy->bytes % 4 != 0 || !GuestMemory::Accessible(reinterpret_cast<const void*>(copy->source), copy->bytes) || !GuestMemory::Accessible(reinterpret_cast<const void*>(copy->destination), copy->bytes, true)) return false;
+    if (auto known = knownCopySource(*copy); !known.empty()) {
+        auto queued = known;
+        DrawPipeline::Queue0().EnqueueStore([this, queue, address = copy->destination, bytes = std::move(known)] {
+            GuestMemory::SetCurrentPacket(0x50, queue);
+            Graphics::NoteCopyDestination(address, bytes.size());
+            commitStore(queue, address, bytes);
+        }, copy->destination, std::move(queued));
+        ++dmaCopiesOfKnownBytes;
+        return true;
+    }
     DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::DmaCopy, [this, queue, copy = *copy] {
         DrawPipeline::Queue0().ReleaseRunningReads();
         GuestMemory::SetCurrentPacket(0x50, queue);
+        Graphics::NoteCopyDestination(copy.destination, copy.bytes);
         constexpr std::size_t gpuStoreLimit = 65536;
         if (copy.bytes > gpuStoreLimit) {
             GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Copy);
@@ -497,12 +544,13 @@ void Driver::commitStore(std::uint32_t queue, std::uint64_t address, std::span<c
         reason = localDevice->WriteLabelOnGpu(address, bytes, stamp, queue);
     }
     if (reason == 0 || reason == 5 || reason == 6) {
+        FrameRecorder::NoteGpuStore(address, bytes);
         noteLabelStore(address, bytes, stamp, queue, false);
         if (reason == 0) ++storesOnGpu;
         else ++storesBehindCompletions;
     } else {
         if (reason != 1 && reason != 7 && localDevice != nullptr) localDevice->WaitIdle();
-        GuestMemory::Write(address, bytes, 1);
+        FrameRecorder::StoreGpuBytes(address, bytes);
         noteLabelStore(address, bytes, stamp != 0 ? stamp : ++eventSerial, queue, false);
         if (reason == 7) ++storesSyncedUnimported;
         else ++storesOnCpu;
@@ -581,8 +629,10 @@ void Driver::commitLabel(std::uint32_t queue, std::uint32_t opcode, std::uint64_
         reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(address, bytes, stamp, queue, true, kind) : 4;
         if (reason != 0 && reason != 5 && reason != 6) {
             if (reason != 1 && reason != 7 && localDevice != nullptr) localDevice->WaitIdle();
-            GuestMemory::Write(address, bytes, 4);
+            FrameRecorder::StoreGpuBytes(address, bytes, 4);
             KernelWakeSleepers_nid_no_patch();
+        } else {
+            FrameRecorder::NoteGpuStore(address, bytes);
         }
         noteLabelStore(address, bytes, stamp, queue);
         Graphics::Recorder::CloseLabelGroup(GuestMemory::TrackerGeneration());

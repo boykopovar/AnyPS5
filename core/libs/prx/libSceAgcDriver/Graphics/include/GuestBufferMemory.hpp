@@ -110,6 +110,7 @@ struct HostImportRequesterCounts {
     std::uint64_t refusedBytes = 0;
     std::uint64_t failed = 0;
     std::uint64_t remembered = 0;
+    std::uint64_t deferredByHostStores = 0;
 };
 
 struct HostImportCounts {
@@ -163,7 +164,7 @@ std::vector<HostImportCopy> ExistingHostImportCopies(const Context& context, std
 void RequireGpuLockBeforeImports(const char* where);
 bool ImportsHeldByThisThread();
 bool WatchedAfterSettle(const Context& context, std::uint64_t address, std::size_t bytes);
-void SettleOwnImports(const Context& context, std::uint64_t address, std::size_t bytes);
+bool SettleOwnImports(const Context& context, std::uint64_t address, std::size_t bytes);
 std::shared_ptr<HostImport> UnregisteredHostImport(const Context& context, std::uint64_t address, std::size_t bytes);
 void SetHostImportWindow(std::uint64_t bytes);
 // Tests: the window of one large registered range (64 MiB) and the import budget (0: the configured one).
@@ -218,6 +219,7 @@ struct RegisteredPiece {
 };
 bool RegisteredReadableCovers(std::uint64_t address, std::size_t bytes, std::vector<RegisteredPiece>* pieces = nullptr);
 std::uint64_t RegisteredReadableEnd(std::uint64_t address);
+std::uint64_t RegisteredReadableRunEnd(std::uint64_t address, std::uint64_t bytes);
 
 // A persistent device copy of one registered range of the main guest image (which cannot be host
 // imported); see GuestBufferMemory.cpp.
@@ -343,6 +345,9 @@ struct AddressSpaceStats {
     std::uint64_t heapRetryRetakes = 0;
     std::uint64_t releasesWithoutRoom = 0;
     std::uint64_t rebuiltGrowthRelease = 0;
+    std::uint64_t updated = 0;
+    std::uint64_t updateKeptRanges = 0;
+    std::uint64_t updateRanges = 0;
 };
 AddressSpaceStats AddressSpaceCounters();
 
@@ -370,6 +375,10 @@ struct AddressStoreStats {
     std::uint64_t maskedBytes = 0;
 };
 AddressStoreStats AddressStoreCounters();
+// Bytes of writable GPU copies written back through a GPU readback since the process started.
+std::uint64_t CopyReadbackBytes();
+// Tests only: reads a writable copy back even when its buffer is already in cached host memory.
+void ForceCopyReadback(bool force);
 std::uint64_t SnapshotMismatches();
 struct HeapMirrorHold {
     std::uint64_t mirrors = 0;
@@ -378,7 +387,7 @@ struct HeapMirrorHold {
 };
 HeapMirrorHold HeapMirrorsWithin(std::uint64_t begin, std::uint64_t end);
 void ClearSnapshotCopies(VkDevice device);
-std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own);
+std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own, bool addressStores = false);
 void ClearImageMirrors(VkDevice device);
 void ClearHostImports(VkDevice device, bool retiringDevice = false);
 void ClearResidentRanges(VkDevice device);
@@ -467,10 +476,11 @@ public:
     bool WasEvicted(std::uint64_t address) const;
     void RecordEvicted(std::uint64_t address);
     void AllowAddressStores() { addressStores = true; }
+    bool AllowsAddressStores() const { return addressStores; }
     void AllowShadowOverlay() { shadowOverlayAllowed = true; }
     bool HasShadowOverlays() const { return !shadowOverlays.empty(); }
     void FilterShadowOverlayWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> pages) const;
-    void NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages, std::vector<std::pair<std::uint64_t, std::uint64_t>> coarse = {}, std::uint64_t generation = 0, bool complete = true);
+    void NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages, std::uint64_t generation = 0, bool complete = true);
     struct StoreSpan {
         std::uint64_t begin = 0;
         std::uint64_t end = 0;
@@ -501,7 +511,9 @@ public:
     void Upload(bool addressable);
     void UploadPrepare(bool addressable);
     void UploadFinish(bool addressable, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear = std::nullopt);
-    VkDescriptorBufferInfo Descriptor(std::uint64_t address, std::size_t bytes, std::uint32_t& adjustment) const;
+    static constexpr std::uint32_t DwordBytes = 4;
+    static constexpr std::uint32_t WidestAtomicBytes = 8;
+    VkDescriptorBufferInfo Descriptor(std::uint64_t address, std::size_t bytes, std::uint32_t& adjustment, std::uint32_t elementBytes = DwordBytes) const;
     static std::uint64_t ViewBytes(std::uint64_t bytes, std::uint32_t adjustment);
     std::vector<ShaderRecompiler::BdaAbi::Range> AddressRanges() const;
     // The BDA table of the cached address space when it serves this upload alone (an address-based
@@ -523,6 +535,7 @@ public:
     bool CopiedWritesOverlap(std::uint64_t address, std::size_t bytes) const;
     // Guest ranges the shader may write through descriptors, as [begin, end).
     const std::vector<std::pair<std::uint64_t, std::uint64_t>>& Writes() const { return writes; }
+    std::span<const std::pair<std::uint64_t, std::uint64_t>> DeclaredWrites() const { return {writes.data(), addressStores ? declaredWrites : writes.size()}; }
     // Whether any written range lives in a copied buffer, so a write-back must run once the GPU is done.
     bool HasCopiedWrites() const;
     // Reports writes into host-imported memory (made by the GPU in place, or copied back into it by
@@ -631,6 +644,7 @@ private:
         std::vector<std::pair<std::uint64_t, std::uint64_t>> backed {};
         std::uint64_t lastView = 0;
         std::uint64_t bufferEnd = 0;
+        std::uint32_t alignmentLead = 0;
         // Set when the region is served by an image mirror: nothing is copied; writable mirrors are
         // written back by comparing with the mirror's shadow. Kept alive here for recorded work.
         std::shared_ptr<ImageMirror> mirror {};
@@ -667,6 +681,7 @@ private:
         bool resident = false;
         bool residentOnly = false;
         bool overlay = false;
+        bool partialOverlay = false;
         bool adaptiveInPlace = false;
         bool sharedShadow = false;
         std::shared_ptr<void> passShadow;
@@ -701,6 +716,7 @@ private:
     // range inside a base region of the space adds nothing: the region serves it, as today's merge
     // of the two did.
     void addDescriptorRegion(std::uint64_t address, std::size_t bytes, bool atomic, bool swept, bool readOnly);
+    void alignRegionsForAtomics();
     static bool servesView(const Region& region, std::uint64_t view);
     static bool sparseHeapCandidate(const Region& region);
     bool bindSparseMirror(Region& region, const GuestAllocations::Lease& lease);
@@ -721,12 +737,13 @@ private:
     bool stagingWanted(const Region& region, bool addressable) const;
     StagingWindow stagingWindow(const Region& region, bool addressable) const;
     bool adaptiveInPlace(const Region& region, bool use) const;
+    bool overlayStagingAvailable(bool readOnly) const;
     bool overlayCandidate(const Region& inside, bool readOnly) const;
     void resolveOverlays();
     bool bindableInPlace(std::uint64_t offset, bool addressable) const;
     // Records the import-to-buffer copies of the given gpuCopy regions into the open batch, with
     // the barriers that order them after earlier recorded writes and before the shaders reading them.
-    void recordGpuCopies(std::span<Region* const> copies, bool addressable);
+    void recordGpuCopies(std::span<Region* const> copies, bool addressable, bool fresh);
     void addAddressStoreSpans();
     bool joinPassShadows(Recorder& recorder, std::span<Region* const> copies);
     std::shared_ptr<Buffer> regionShadow(Region& region, bool addressable) const;
@@ -749,7 +766,6 @@ private:
     std::vector<ShadowBdaOverlay> shadowOverlays;
     std::size_t declaredWrites = 0;
     std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> storedPages;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> coarseStoredPages;
     std::vector<StorePage> storePageEntries;
     GuestAllocations::Lease lease;
     // The cached address space this build maps through (its lease pins the ranges); `regions` then
@@ -797,6 +813,7 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> pendingReferenceCopies;
     std::vector<std::pair<std::uint64_t, std::shared_ptr<Buffer>>> heapReferenceCopies;
     std::vector<std::pair<std::uint64_t, std::shared_ptr<Buffer>>> heapReadbacks;
+    std::vector<std::pair<std::uint64_t, std::shared_ptr<Buffer>>> copyReadbacks;
     std::vector<std::uint64_t> evictedRanges;
     // UploadPrepare ran (regions are frozen); `uploaded` once UploadFinish ran.
     bool prepared = false;

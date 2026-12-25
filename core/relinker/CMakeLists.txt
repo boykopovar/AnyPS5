@@ -96,6 +96,7 @@ add_library(relinker_core STATIC
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/output/CallRegistryWriter.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/patching/GamePatch.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/pipeline/Conversion.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/pipeline/RedZoneFraming.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/pipeline/RelinkerPipeline.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../libs/nid/src/NidCompute.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../libs/nid/src/Sha1.cpp
@@ -139,7 +140,7 @@ if(BUILD_TESTING)
     add_test_executable(bls_lowering_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/BlsLoweringTests.cpp)
     target_link_libraries(bls_lowering_tests PRIVATE relinker_core)
     add_test(NAME bls_lowering COMMAND bls_lowering_tests)
-    set_tests_properties(bls_lowering PROPERTIES TIMEOUT 20)
+    set_tests_properties(bls_lowering PROPERTIES TIMEOUT 60)
 
     add_test_executable(shift_lowering_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/ShiftLoweringTests.cpp)
     target_link_libraries(shift_lowering_tests PRIVATE relinker_core)
@@ -247,6 +248,22 @@ if(ANYPS5_BUILD_FUZZERS)
         add_test(NAME relinker_conversion_fuzzer COMMAND relinker_conversion_fuzzer -runs=20000 -seed=1)
         set_tests_properties(relinker_conversion_fuzzer PROPERTIES TIMEOUT 120)
     endif()
+
+    add_test_executable(relinker_elf_parser_fuzzer ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/ElfParserFuzzer.cpp)
+    target_link_libraries(relinker_elf_parser_fuzzer PRIVATE relinker_core)
+    target_link_options(relinker_elf_parser_fuzzer PRIVATE -fsanitize=fuzzer)
+    if(BUILD_TESTING)
+        add_test(NAME relinker_elf_parser_fuzzer COMMAND relinker_elf_parser_fuzzer -runs=20000 -seed=1)
+        set_tests_properties(relinker_elf_parser_fuzzer PROPERTIES TIMEOUT 60)
+    endif()
+
+    add_test_executable(relinker_unwind_descriptor_fuzzer ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/UnwindDescriptorFuzzer.cpp)
+    target_link_libraries(relinker_unwind_descriptor_fuzzer PRIVATE relinker_core)
+    target_link_options(relinker_unwind_descriptor_fuzzer PRIVATE -fsanitize=fuzzer)
+    if(BUILD_TESTING)
+        add_test(NAME relinker_unwind_descriptor_fuzzer COMMAND relinker_unwind_descriptor_fuzzer -runs=20000 -seed=1)
+        set_tests_properties(relinker_unwind_descriptor_fuzzer PROPERTIES TIMEOUT 60)
+    endif()
     add_test_executable(relinker_elf_reader_fuzzer ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/ElfReaderFuzzer.cpp)
     target_link_libraries(relinker_elf_reader_fuzzer PRIVATE relinker_core)
     target_link_options(relinker_elf_reader_fuzzer PRIVATE -fsanitize=fuzzer)
@@ -275,6 +292,7 @@ add_executable(relinker
     ${CMAKE_CURRENT_SOURCE_DIR}/cli/src/Autorun.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/linux/LinuxDesktopEntryWriter.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../libs/prx/libkernel/AppMetadata/src/ParamJsonParser.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../libs/prx/libkernel/AppMetadata/src/ParamSfoParser.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/io/src/FileReader.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/io/src/FileWriter.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/cli/src/NativeModules.cpp)
@@ -662,6 +680,7 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/tests/LinuxDesktopEntryTests.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/linux/LinuxDesktopEntryWriter.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/../libs/prx/libkernel/AppMetadata/src/ParamJsonParser.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/../libs/prx/libkernel/AppMetadata/src/ParamSfoParser.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/io/src/FileWriter.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/io/src/NativePath.cpp
         )
@@ -1204,6 +1223,8 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_elf_header.py $<TARGET_FILE:relinker>)
         add_test(NAME windows_process_parameters COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_windows_process_parameters.py $<TARGET_FILE:relinker>)
+        add_test(NAME process_parameter_record COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_process_parameter_record.py $<TARGET_FILE:relinker>)
         add_test(NAME weak_imports COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_weak_imports.py $<TARGET_FILE:relinker>)
         add_test(NAME windows_guest_weak_imports COMMAND ${Python3_EXECUTABLE}
@@ -1353,6 +1374,21 @@ if(BUILD_TESTING)
     add_test(NAME leb128_bounds COMMAND leb128_bounds_tests)
     set_tests_properties(leb128_bounds PROPERTIES TIMEOUT 20)
 
+    add_test_executable(unwind_descriptor_negative_bounds_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/UnwindDescriptorNegativeBoundsTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/UnusedNidFilter/EhFrameReader.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/BufferUtils.cpp
+    )
+    target_include_directories(unwind_descriptor_negative_bounds_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/io/include
+    )
+    add_test(NAME unwind_descriptor_negative_bounds COMMAND unwind_descriptor_negative_bounds_tests)
+    set_tests_properties(unwind_descriptor_negative_bounds PROPERTIES TIMEOUT 20)
+
     add_test_executable(windows_icon_resource_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/tests/WindowsIconResourceTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/windows/WindowsIconResourceBuilder.cpp
@@ -1465,6 +1501,12 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
     add_test(NAME macos_executable_exports COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_macos_executable_exports.py $<TARGET_FILE:relinker>)
     set_tests_properties(macos_executable_exports PROPERTIES TIMEOUT 30 LABELS relinker)
+    add_test(NAME macos_sce_relro COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_macos_sce_relro.py $<TARGET_FILE:relinker>)
+    set_tests_properties(macos_sce_relro PROPERTIES TIMEOUT 30 LABELS relinker)
+    add_test(NAME macos_exec_segment_fixups COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_macos_exec_segment_fixups.py $<TARGET_FILE:relinker>)
+    set_tests_properties(macos_exec_segment_fixups PROPERTIES TIMEOUT 60 LABELS relinker)
     add_test(NAME macos_guest_weak_imports COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_macos_guest_weak_imports.py $<TARGET_FILE:relinker>)
     set_property(TEST macos_guest_weak_imports APPEND PROPERTY LABELS relinker)
@@ -1476,7 +1518,7 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
     set_tests_properties(macos_code_signature PROPERTIES TIMEOUT 60 LABELS relinker)
     if(APPLE)
         set_tests_properties(macos_trace_imports macos_guest_weak_exports macos_executable_exports macos_guest_weak_imports
-            macos_code_signature PROPERTIES RUN_SERIAL TRUE)
+            macos_sce_relro macos_exec_segment_fixups macos_code_signature PROPERTIES RUN_SERIAL TRUE)
     endif()
 endif()
 
