@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Graphics/include/GuestMirror.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
@@ -36,6 +37,7 @@ struct TableEntry {
     std::uint32_t writtenWords;
     bool trackWrites;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> spaceKeys;
+    bool filtered = false;
 };
 
 struct TableCache {
@@ -156,7 +158,7 @@ VkDeviceSize faultStride(const Context& context, VkDeviceSize bytes) {
 
 VkDeviceSize faultSlotBytes(const Context& context, bool shared, bool reportOnly, std::uint32_t words) {
     namespace Abi = ShaderRecompiler::BdaAbi;
-    if (shared && reportOnly) return sizeof(Abi::Fault);
+    if (shared && reportOnly) return Abi::ReportBytes;
     const auto bytes = Abi::WrittenBufferBytes(words);
     Require(bytes <= context.limits.maxStorageBufferRange, "BDA written-page record exceeds the device storage buffer range");
     if (!shared || bytes == Abi::FaultBufferBytes || bytes > FaultChunkBytes) return bytes;
@@ -169,21 +171,21 @@ VkDeviceSize faultSlotBytes(const Context& context, bool shared, bool reportOnly
 
 bool faultSlotClean(std::span<const std::byte> bytes) {
     namespace Abi = ShaderRecompiler::BdaAbi;
-    if (bytes.size() < Abi::FaultBufferBytes) return std::all_of(bytes.begin(), bytes.end(), [](std::byte value) { return value == std::byte{0}; });
-    std::array<std::uint32_t, Abi::WrittenPageMapWord> head{};
-    std::memcpy(head.data(), bytes.data(), sizeof(head));
-    std::uint32_t guard = 0;
-    std::memcpy(&guard, bytes.data() + Abi::SrtGuardWord * sizeof(std::uint32_t), sizeof(guard));
-    return guard == 0 && std::all_of(head.begin(), head.end(), [](std::uint32_t word) { return word == 0; });
+    const auto zero = [&](std::size_t from, std::size_t to) { return std::all_of(bytes.begin() + static_cast<std::ptrdiff_t>(std::min(from, bytes.size())), bytes.begin() + static_cast<std::ptrdiff_t>(std::min(to, bytes.size())), [](std::byte value) { return value == std::byte{0}; }); };
+    if (!zero(0, sizeof(Abi::Fault))) return false;
+    if (bytes.size() < Abi::FaultBufferBytes) return zero(Abi::ReportBytes, bytes.size());
+    constexpr auto word = sizeof(std::uint32_t);
+    return zero(Abi::WrittenDirtyWord * word, Abi::WrittenPageMapWord * word) && zero(Abi::SrtGuardWord * word, (Abi::SrtGuardWord + 1) * word);
 }
 
 void clearFaultSlot(std::span<std::byte> bytes) {
     namespace Abi = ShaderRecompiler::BdaAbi;
+    std::memset(bytes.data(), 0, std::min(bytes.size(), sizeof(Abi::Fault)));
     if (bytes.size() < Abi::FaultBufferBytes) {
-        std::memset(bytes.data(), 0, bytes.size());
+        if (bytes.size() > Abi::ReportBytes) std::memset(bytes.data() + Abi::ReportBytes, 0, bytes.size() - Abi::ReportBytes);
         return;
     }
-    std::memset(bytes.data(), 0, (Abi::SrtGuardWord + 1) * sizeof(std::uint32_t));
+    std::memset(bytes.data() + Abi::WrittenDirtyWord * sizeof(std::uint32_t), 0, (Abi::SrtGuardWord + 1 - Abi::WrittenDirtyWord) * sizeof(std::uint32_t));
     std::memset(bytes.data() + Abi::WrittenPoolWord * sizeof(std::uint32_t), 0, bytes.size() - Abi::WrittenPoolWord * sizeof(std::uint32_t));
 }
 
@@ -379,6 +381,7 @@ bool BdaResources::TakeFaultSlot(const Context& context) {
     if (writeStatsEnabled()) std::fprintf(stderr, "[bda-written] allocated slot=%llu bytes, chunk=%zu bytes, shared=%u\n", static_cast<unsigned long long>(slotBytes), chunk->buffer->Size(), static_cast<unsigned>(shared));
     ++arena.counts.held;
     if (retake) ++arena.counts.retaken;
+    attachMirror();
     bool spare = false;
     for (auto it = arena.chunks.begin(); reclaimed && it != arena.chunks.end();) {
         if ((*it)->free.size() != (*it)->slots || !std::exchange(spare, true)) {
@@ -409,6 +412,8 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
     const auto spans = memory.AddressStoreSpans();
     privateSlot = !spans.empty();
     takeTable(context, memory);
+    mirrorAllowed = !memory.HasShadowOverlays();
+    mirror = memory.ServicedMirror();
     if (!spans.empty()) {
         pageSlots = StorePageSlots();
         pageBase = spans.front().begin / Abi::StorePageBytes * Abi::StorePageBytes;
@@ -460,6 +465,7 @@ void BdaResources::Retable(const Context& context, const GuestBufferMemory& memo
     const auto previousGuard = tableGuardSerial;
     const auto previousWords = writtenWords;
     table.reset();
+    const auto previousFiltered = tableFiltered;
     try {
         takeTable(context, memory);
     } catch (...) {
@@ -467,8 +473,11 @@ void BdaResources::Retable(const Context& context, const GuestBufferMemory& memo
         tableBytes = previousBytes;
         tableGuardSerial = previousGuard;
         writtenWords = previousWords;
+        tableFiltered = previousFiltered;
         throw;
     }
+    mirrorAllowed = !memory.HasShadowOverlays();
+    attachMirror();
 }
 
 void BdaResources::takeTable(const Context& context, const GuestBufferMemory& memory) {
@@ -492,6 +501,7 @@ void BdaResources::takeTable(const Context& context, const GuestBufferMemory& me
             if (auto shared = it->buffer.lock(); shared != nullptr) {
                 tableBytes = shared->Bytes().size();
                 tableGuardSerial = guardSerial;
+                tableFiltered = it->filtered;
                 ++cache.hits;
                 ++cache.classes.spaceTables;
                 writtenWords = it->writtenWords;
@@ -505,6 +515,7 @@ void BdaResources::takeTable(const Context& context, const GuestBufferMemory& me
     }
     auto filtered = ExcludeMultisampleTargetRanges(context.device, addressRanges, guardSerial);
     tableGuardSerial = guardSerial;
+    tableFiltered = filtered.has_value();
     const auto& ranges = filtered.has_value() ? *filtered : addressRanges;
     Require(ranges.size() <= std::numeric_limits<std::uint32_t>::max(), "BDA table range count overflow");
     Require(ranges.size() <= (std::numeric_limits<std::size_t>::max() - sizeof(ShaderRecompiler::BdaAbi::Header)) / sizeof(ShaderRecompiler::BdaAbi::Range), "BDA table size overflow");
@@ -579,7 +590,7 @@ void BdaResources::takeTable(const Context& context, const GuestBufferMemory& me
             cache.device = context.device;
         }
         auto cachedRanges = filtered.has_value() ? std::move(*filtered) : cached.has_value() ? *cached->ranges : std::move(built);
-        cache.entries.push_front({hash, std::move(cachedRanges), table, writtenWords, trackWrites, {}});
+        cache.entries.push_front({hash, std::move(cachedRanges), table, writtenWords, trackWrites, {}, tableFiltered});
         if (serial != 0) cache.entries.front().spaceKeys.emplace_back(serial, guardSerial);
         while (cache.entries.size() > tableCacheEntries()) cache.entries.pop_back();
     }
@@ -611,6 +622,49 @@ void BdaResources::attachStorePages() const {
     words[Abi::StorePageBaseWord + 1] = static_cast<std::uint32_t>(pageBase >> 32u);
     words[Abi::StorePageSlotsWord] = pageSlots;
     words[Abi::StorePageOverflowWord] = 0;
+}
+
+void BdaResources::ShareMirror(const BdaResources& from) {
+    mirror = from.mirror;
+    mirrorAllowed = from.mirrorAllowed;
+    tableFiltered = from.tableFiltered;
+    attachMirror();
+}
+
+void BdaResources::attachMirror() const {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    if (faultChunk == nullptr) return;
+    const auto bytes = faultBytes();
+    if (bytes.size() < Abi::ReportBytes) return;
+    auto* words = reinterpret_cast<std::uint32_t*>(bytes.data());
+    const bool enabled = mirror != nullptr && mirrorAllowed && !tableFiltered && mirror->TableAddress() != 0 && mirror->Address() != 0;
+    const auto put = [&](std::uint32_t word, std::uint64_t value) {
+        words[word] = static_cast<std::uint32_t>(value);
+        words[word + 1] = static_cast<std::uint32_t>(value >> 32u);
+    };
+    put(Abi::MirrorTableWord, enabled ? mirror->TableAddress() : 0u);
+    put(Abi::MirrorBaseWord, enabled ? mirror->Base() : 0u);
+    put(Abi::MirrorAddressWord, enabled ? mirror->Address() : 0u);
+    words[Abi::MirrorBlocksWord] = enabled ? static_cast<std::uint32_t>(mirror->Blocks()) : 0u;
+    std::memset(words + Abi::MirrorMissWord, 0, (Abi::MirrorMissSlots + Abi::MirrorHitSlots) * sizeof(std::uint32_t));
+}
+
+void BdaResources::collectMirrorMisses(const BdaResources& record) const {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    if (record.faultChunk == nullptr) return;
+    const auto bytes = record.faultBytes();
+    if (bytes.size() < Abi::ReportBytes) return;
+    auto* words = reinterpret_cast<std::uint32_t*>(bytes.data());
+    std::vector<std::uint32_t> blocks;
+    for (std::uint32_t slot = 0; slot < Abi::MirrorMissSlots; ++slot) {
+        if (const auto missed = std::exchange(words[Abi::MirrorMissWord + slot], 0u); missed != 0u) blocks.push_back(missed - 1u);
+    }
+    if (!blocks.empty() && record.mirror != nullptr) record.mirror->NoteMisses(blocks, static_cast<std::uint32_t>(blocks.size()));
+    std::vector<std::uint32_t> hits;
+    for (std::uint32_t slot = 0; slot < Abi::MirrorHitSlots; ++slot) {
+        if (const auto used = std::exchange(words[Abi::MirrorHitWord + slot], 0u); used != 0u) hits.push_back(used - 1u);
+    }
+    if (!hits.empty() && record.mirror != nullptr) record.mirror->NoteHits(hits);
 }
 
 void BdaResources::RecordStorePageGather(Recorder& recorder) const {
@@ -708,6 +762,7 @@ void BdaResources::CheckUse(const BdaResources* record) const {
 void BdaResources::checkFault(const BdaResources& record, const GuestBufferMemory* memory) const {
     if (record.faultChunk == nullptr) return;
     record.collectStorePages();
+    collectMirrorMisses(record);
     if (!reportOnly) markWrittenPages(record, memory);
     ShaderRecompiler::BdaAbi::Fault report{};
     std::memcpy(&report, record.faultBytes().data(), sizeof(report));
@@ -725,6 +780,7 @@ void BdaResources::checkFault(const BdaResources& record, const GuestBufferMemor
         std::fprintf(stderr, "[gpu] loop guard: the loop exit at pc 0x%x of shader 0x%llx ran past %u evaluations\n", report.instruction, static_cast<unsigned long long>(report.address), report.bytes);
         std::memset(record.faultBytes().data(), 0, record.faultBytes().size());
         record.attachStorePages();
+        record.attachMirror();
         return;
     }
     if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::ImageTable) {

@@ -147,6 +147,7 @@ void GuestArenaSetHostWriteHook_nid_no_patch(void (*hook)(std::uintptr_t address
 void GuestArenaSetHostReadHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));
 void GuestArenaSetArmGate_nid_no_patch(bool (*gate)());
 void GuestArenaSetWriteSink_nid_no_patch(void (*sink)(std::uintptr_t begin, std::uintptr_t end) noexcept);
+bool GuestArenaCanArmWriteNotices_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 bool GuestArenaArmWriteNotices_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 bool GuestArenaWriteNoticesArmed_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 std::uint64_t GuestArenaWriteNoticePages_nid_no_patch();

@@ -22,6 +22,8 @@ public:
         VkSemaphore signal = VK_NULL_HANDLE;
         std::uint64_t signalValue = 0;
         VkResult* result = nullptr;
+        VkSemaphore bindWait = VK_NULL_HANDLE;
+        std::uint64_t bindWaitValue = 0;
     };
 
     static bool Enabled();

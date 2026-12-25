@@ -436,6 +436,7 @@ public:
     // Ends and submits the open batch without waiting.
     void Submit();
     void HoldNextSubmit(VkSemaphore semaphore, std::uint64_t value);
+    void WaitBeforeNextSubmit(VkSemaphore semaphore, std::uint64_t value);
     bool SubmitHeld() const;
     // Submits the open batch and returns the serial of the newest submitted batch (0 when nothing was
     // ever submitted); WaitSerial(serial) then covers all recorded work.
@@ -657,6 +658,8 @@ public:
     // The function the flush hook calls, on the accessing thread (which may hold the GPU mutex),
     // when an access overlaps one of that thread's queued labels; it records them. Set once.
     static void SetQueuedLabelRecorder(void (*recorder)());
+    using WriteObserver = void (*)(std::uint64_t begin, std::uint64_t end);
+    static void SetWriteObserver(WriteObserver observer);
     static void FailNextSubmitsForTest(unsigned count);
     static void FailNextOpensForTest(unsigned count);
     static void FailNextDiscardRegistrationsForTest(unsigned count);
@@ -1239,6 +1242,8 @@ private:
     mutable std::uint64_t reachedSerial = 0;
     VkSemaphore submitHold = VK_NULL_HANDLE;
     std::uint64_t submitHoldValue = 0;
+    VkSemaphore submitWait = VK_NULL_HANDLE;
+    std::uint64_t submitWaitValue = 0;
     std::uint64_t heldSerial = 0;
     struct ProgressWatcher;
     std::unique_ptr<ProgressWatcher> progressWatcher;

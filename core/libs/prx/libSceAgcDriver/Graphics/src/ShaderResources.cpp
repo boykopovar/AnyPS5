@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestMirror.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
@@ -4512,6 +4513,7 @@ void ShaderResources::noteReusable() {
         // bit set, so the two spaces never collide.
         const bool imported = serial != 0;
         if (serial == 0) serial = ImageMirrorSerial(context, begin, static_cast<std::size_t>(end - begin));
+        if (serial == 0) serial = GuestMirrorSerial(context, begin, static_cast<std::size_t>(end - begin));
         if (serial == 0) return;
         directRegions.push_back({begin, end, serial});
         mirrored = mirrored || !imported;
@@ -6284,6 +6286,15 @@ void ShaderResources::reportVerifiedWork(const ProofWorkTrace& work) const {
 }
 
 bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofReport* report) {
+    if (auto* recorder = Recorder::Active(); recorder != nullptr && guestMemory.ServicedMirror() != nullptr) {
+        const std::lock_guard lock(GuestMemory::GpuMutex());
+        GuestMirror::ServiceActive(*recorder);
+        if (!guestMemory.ServeMirrorRegions(*recorder)) {
+            if (report != nullptr) *report = {ProofPath::Full, ProofFailure::Changed};
+            proved.epoch = 0;
+            return false;
+        }
+    }
     if (!registeredImageViewsCurrent(registeredImageViews)) {
         if (report != nullptr) *report = {ProofPath::Full, ProofFailure::Other};
         proved.epoch = 0;
@@ -6688,6 +6699,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
         for (const auto& region : directRegions) {
             auto serial = HostImportSerial(context, region.begin, static_cast<std::size_t>(region.end - region.begin), true);
             if (serial == 0) serial = ImageMirrorSerial(context, region.begin, static_cast<std::size_t>(region.end - region.begin));
+            if (serial == 0) serial = GuestMirrorSerial(context, region.begin, static_cast<std::size_t>(region.end - region.begin));
             if (serial != region.serial) return false;
             if (region.regionEnd != 0) {
                 const auto committed = GuestMemory::DescribeCommitted(region.begin, static_cast<std::size_t>(region.regionEnd - region.begin));
@@ -10140,6 +10152,7 @@ std::shared_ptr<ShaderResources::DrawUse> ShaderResources::BeginDrawUse(Recorder
     }
     use->record = std::make_shared<BdaResources>(context, faultReportOnly);
     use->record->KeepBytes(recorder);
+    use->record->ShareMirror(*bda);
     use->record->NoteUse(recorder.Device() == context.device ? recorder.OpenSerial() : std::numeric_limits<std::uint64_t>::max());
     if (separateBindings) {
         use->bindings = std::make_shared<DrawBindings>();
@@ -10209,6 +10222,13 @@ void ShaderResources::requireGuestBuffers(std::span<const MovedBuffer> moved) co
         PublishMultisampleColorUnderGpuRead_nid_no_patch(address, bytes);
         RequireNoMultisampleColorTarget(address, bytes, "a shader buffer access");
     }
+}
+
+void ShaderResources::ServiceGuestMirror() const {
+    auto* recorder = Recorder::Active();
+    if (recorder == nullptr || !GuestMirror::Existing(context.device)) return;
+    const std::lock_guard lock(GuestMemory::GpuMutex());
+    GuestMirror::ServiceActive(*recorder);
 }
 
 void ShaderResources::Bind(VkCommandBuffer commands, VkPipelineBindPoint bindPoint, VkPipelineLayout layout) const {

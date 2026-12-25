@@ -1424,6 +1424,14 @@ void GuestArenaSetWriteSink_nid_no_patch(void (*sink)(std::uintptr_t begin, std:
 #endif
 }
 
+bool GuestArenaCanArmWriteNotices_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+#ifdef _WIN32
+    return WindowsMappings::Get().CanArmNotices(address, bytes);
+#else
+    return bytes != 0 && bytes <= UINTPTR_MAX - address && GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix();
+#endif
+}
+
 static std::atomic<std::uint64_t> writeNoticePages{0};
 
 bool GuestArenaArmWriteNotices_nid_no_patch(std::uintptr_t address, std::size_t bytes) {

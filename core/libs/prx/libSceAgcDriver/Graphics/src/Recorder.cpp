@@ -4983,9 +4983,24 @@ void Recorder::OnWriteComplete(std::uint64_t address, std::size_t bytes, std::fu
     writeBackCompletions.fetch_add(1, std::memory_order_acq_rel);
 }
 
+namespace {
+
+std::atomic<Recorder::WriteObserver> writeObserver{nullptr};
+
+void observeWrite(std::uint64_t address, std::size_t bytes) {
+    if (const auto observer = writeObserver.load(std::memory_order_acquire); observer != nullptr) observer(address, address + bytes);
+}
+
+}
+
+void Recorder::SetWriteObserver(WriteObserver observer) {
+    writeObserver.store(observer, std::memory_order_release);
+}
+
 bool Recorder::noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel, int value, std::int64_t word, bool openNote) {
     CaptureTrace::Log("buffer-write batch=%llu address=%llx bytes=%zu label=%d", static_cast<unsigned long long>(submissions + 1), static_cast<unsigned long long>(address), bytes, ownLabel);
     if (bytes == 0) return false;
+    observeWrite(address, bytes);
     GuestMemory::ForgetKnownZero(address, bytes);
     ensureOpen();
     const auto end = address + bytes;
@@ -5022,6 +5037,7 @@ void Recorder::noteWriteOn(Batch& batch, std::uint64_t address, std::size_t byte
     // when the batch finishes, and the hook must sync for a CPU read until then). The generation
     // moves as well, so a poller re-consults the label table for a completion label.
     markCpuWork(batch);
+    observeWrite(address, bytes);
     batch.writes.emplace_back(address, address + bytes);
     batch.writeNotes.push_back(++writeNoteCount);
     if (published != nullptr && !SnapshotCovers(published.get(), address, address + bytes)) published = nullptr;
@@ -5967,6 +5983,12 @@ void Recorder::HoldNextSubmit(VkSemaphore semaphore, std::uint64_t value) {
     submitHoldValue = value;
 }
 
+void Recorder::WaitBeforeNextSubmit(VkSemaphore semaphore, std::uint64_t value) {
+    Require(submitWait == VK_NULL_HANDLE || submitWait == semaphore, "two semaphores asked the recorder's next submit to wait");
+    submitWait = semaphore;
+    submitWaitValue = std::max(submitWaitValue, value);
+}
+
 bool Recorder::SubmitHeld() const {
     return submitHold != VK_NULL_HANDLE || (heldSerial != 0 && unsignaled(heldSerial));
 }
@@ -6055,14 +6077,26 @@ void Recorder::Submit() {
     }
     VkTimelineSemaphoreSubmitInfoKHR timelineInfo{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO_KHR};
     const VkSemaphore hold = std::exchange(submitHold, VK_NULL_HANDLE);
-    const std::uint64_t holdValue = submitHoldValue;
-    VkPipelineStageFlags holdStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    std::array<VkSemaphore, 2> waits{};
+    std::array<std::uint64_t, 2> waitValues{};
+    const std::array<VkPipelineStageFlags, 2> waitStages{VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT};
+    std::uint32_t waitCount = 0;
     if (hold != VK_NULL_HANDLE) {
-        submission.waitSemaphoreCount = 1;
-        submission.pWaitSemaphores = &hold;
-        submission.pWaitDstStageMask = &holdStage;
-        timelineInfo.waitSemaphoreValueCount = 1;
-        timelineInfo.pWaitSemaphoreValues = &holdValue;
+        waits[waitCount] = hold;
+        waitValues[waitCount++] = submitHoldValue;
+    }
+    const auto bindWait = std::exchange(submitWait, VK_NULL_HANDLE);
+    const auto bindWaitValue = std::exchange(submitWaitValue, 0);
+    if (bindWait != VK_NULL_HANDLE) {
+        waits[waitCount] = bindWait;
+        waitValues[waitCount++] = bindWaitValue;
+    }
+    if (waitCount != 0) {
+        submission.waitSemaphoreCount = waitCount;
+        submission.pWaitSemaphores = waits.data();
+        submission.pWaitDstStageMask = waitStages.data();
+        timelineInfo.waitSemaphoreValueCount = waitCount;
+        timelineInfo.pWaitSemaphoreValues = waitValues.data();
     }
     if (timeline != VK_NULL_HANDLE) {
         timelineInfo.signalSemaphoreValueCount = 1;
@@ -6070,7 +6104,7 @@ void Recorder::Submit() {
         submission.signalSemaphoreCount = 1;
         submission.pSignalSemaphores = &timeline;
     }
-    if (hold != VK_NULL_HANDLE || timeline != VK_NULL_HANDLE) submission.pNext = &timelineInfo;
+    if (waitCount != 0 || timeline != VK_NULL_HANDLE) submission.pNext = &timelineInfo;
     const bool holdsQueries = batch->queries != VK_NULL_HANDLE || batch->samples != VK_NULL_HANDLE || !batch->endedSamples.empty() || batch->segments != VK_NULL_HANDLE;
     if (context.queryBatchesNeedFence && batch->fence == VK_NULL_HANDLE && holdsQueries) batch->fence = takeFence();
     DestroyDeferredAtIdle(context);
@@ -6084,7 +6118,7 @@ void Recorder::Submit() {
         if (QueueSubmitter::Enabled()) {
             auto& submitter = QueueSubmitter::For(context.device, context.queue, function(queueSubmit, "vkQueueSubmit"));
             batch->submitResult = VK_SUCCESS;
-            batch->submitPosition = submitter.Enqueue({batch->commands, batch->fence, hold, holdValue, timeline, serial, &batch->submitResult});
+            batch->submitPosition = submitter.Enqueue({batch->commands, batch->fence, hold, hold != VK_NULL_HANDLE ? submitHoldValue : 0, timeline, serial, &batch->submitResult, bindWait, bindWaitValue});
             batch->submitter = &submitter;
             if (batchTrace != nullptr) submitEnd = std::chrono::steady_clock::now();
         } else {

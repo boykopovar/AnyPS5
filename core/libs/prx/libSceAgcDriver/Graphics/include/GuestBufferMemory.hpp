@@ -225,6 +225,7 @@ std::uint64_t RegisteredReadableRunEnd(std::uint64_t address, std::uint64_t byte
 // A persistent device copy of one registered range of the main guest image (which cannot be host
 // imported); see GuestBufferMemory.cpp.
 struct ImageMirror;
+class GuestMirror;
 class Recorder;
 class StorageTexture;
 
@@ -472,6 +473,8 @@ public:
     void AllowPassStaging() { passStaging = true; }
     void DisallowAddressStaging() { addressStaging = false; }
     void AllowAdjustedRegions() { adjustedRegions = true; }
+    const std::shared_ptr<GuestMirror>& ServicedMirror() const { return guestMirror; }
+    bool ServeMirrorRegions(Recorder& recorder) const;
     std::vector<const ImageMirror*> HeldMirrors() const;
     bool EvictMirror(const std::shared_ptr<ImageMirror>& mirror);
     bool WasEvicted(std::uint64_t address) const;
@@ -685,6 +688,10 @@ private:
         bool partialOverlay = false;
         bool adaptiveInPlace = false;
         bool sharedShadow = false;
+        bool readOnlyView = false;
+        bool guestMirror = false;
+        bool mirrorCandidate = false;
+        VkDeviceAddress guestMirrorAddress = 0;
         std::shared_ptr<void> passShadow;
     };
 
@@ -721,6 +728,10 @@ private:
     static bool servesView(const Region& region, std::uint64_t view);
     static bool sparseHeapCandidate(const Region& region);
     bool bindSparseMirror(Region& region, const GuestAllocations::Lease& lease);
+    bool guestMirrorCandidate(const Region& region, bool addressable) const;
+    bool guestMirrorDefers(const Region& region, bool addressable);
+    bool guestMirrorReachable(bool addressable) const;
+    void refuseMirrorWrites(GuestMirror& mirror, Recorder& recorder, bool addressable) const;
     // Gives a region a buffer of its own with its bytes (guest memory for host-backed and writable
     // ranges, plus the write-back's reference copy for a range a descriptor writes; else its snapshot).
     void copyRegion(Region& region, bool addressable);
@@ -758,6 +769,7 @@ private:
     void publishIntoMirrors();
     std::vector<MirrorPublishEntry> mirrorPublishes;
     Context context;
+    std::shared_ptr<GuestMirror> guestMirror;
     bool stagingAllowed = false;
     bool passStaging = false;
     bool addressStaging = true;

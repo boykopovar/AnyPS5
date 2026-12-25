@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_RESIDENTMIRROR_HPP
 
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -21,6 +22,32 @@ using GuestRuns = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
 GuestRuns GuestNonzeroBlocks(const GuestRuns& candidates);
 bool GuestBytesZero(std::uint64_t begin, std::uint64_t end);
 void SetResidentAddressSpaceLimit(std::uint64_t bytes);
+bool ReserveResidentAddressSpace(const Context& context, std::uint64_t bytes);
+void ReleaseResidentAddressSpace(const Context& context, std::uint64_t bytes);
+std::uint64_t HeapMirrorBudgetBytes();
+bool TakeGuestMirrorBytes(std::uint64_t bytes);
+void ReturnGuestMirrorBytes(std::uint64_t bytes) noexcept;
+std::uint64_t TakeGuestMirrorDemand();
+std::uint64_t GuestMirrorHeldBytes();
+
+struct ResidentBlock {
+    void* slab = nullptr;
+    std::uint32_t index = 0;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0;
+};
+
+std::shared_ptr<ResidentMemory> SharedResidentMemory(const Context& context, std::uint32_t type, std::uint32_t mask);
+ResidentBlock TakeResidentBlock(ResidentMemory& memory);
+void PutResidentBlock(ResidentMemory& memory, const ResidentBlock& block) noexcept;
+std::shared_ptr<Buffer> ResidentStaging(const Context& context, std::size_t bytes);
+struct SparseBindOptions {
+    const std::atomic<bool>* abandon = nullptr;
+    VkSemaphore signal = VK_NULL_HANDLE;
+    std::uint64_t value = 0;
+    bool graphicsQueue = false;
+};
+bool SubmitResidentBinds(const Context& context, VkBuffer buffer, std::span<const VkSparseMemoryBind> binds, const SparseBindOptions& options = {});
 void SetHeapMirrorBudget(std::uint64_t bytes);
 void SetDeviceHeapFullForTests(bool full);
 void SetHeapMirrorSlabReserveForTests(std::uint64_t bytes);

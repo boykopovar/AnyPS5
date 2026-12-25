@@ -3587,7 +3587,7 @@ void faultSlotTests(const Context& shared, const BdaTestAccess& access) {
         reportChunks.insert(reports.back()->Fault().buffer);
     }
     std::snprintf(message, sizeof(message), "64 report-only BdaResources hold %zu fault chunks with %llu-byte slots", reportChunks.size(), static_cast<unsigned long long>(reports.front()->Fault().range));
-    Require(reportChunks.size() == 1 && reports.front()->Fault().range == sizeof(ShaderRecompiler::BdaAbi::Fault), message);
+    Require(reportChunks.size() == 1 && reports.front()->Fault().range == ShaderRecompiler::BdaAbi::ReportBytes, message);
     Require(!sameFaultMemory(reports[0]->Fault(), reports[1]->Fault()), "two report-only BdaResources share fault memory");
     writeUnmappedFault(slotBytes(access, reports[0]->Fault()), 0x7fff55550000ULL);
     writeUnmappedFault(slotBytes(access, reports[1]->Fault()), 0x7fff66660000ULL);
@@ -3606,7 +3606,7 @@ void faultSlotTests(const Context& shared, const BdaTestAccess& access) {
     ShaderResources rectResources(disabled, rectStages, ColorTarget{}, 0, 0, 0, {});
     const auto rectSlot = access.descriptor(rectList.control.bindings.front().binding);
     std::snprintf(message, sizeof(message), "the rect-list check, which writes only the fault report, was bound %llu bytes of fault buffer", static_cast<unsigned long long>(rectSlot.range));
-    Require(rectSlot.range == sizeof(ShaderRecompiler::BdaAbi::Fault), message);
+    Require(rectSlot.range == ShaderRecompiler::BdaAbi::ReportBytes, message);
     writeUnmappedFault(slotBytes(access, rectSlot), 0x7fff77770000ULL);
     reject([&] { rectResources.CheckFaults(); }, "address=0x7fff77770000");
 }

@@ -265,6 +265,7 @@ public:
                 shared->aliases.push_back(base + at);
                 shared->aliasStamp = aliasSerial.fetch_add(1, std::memory_order_acq_rel) + 1;
                 invalidate(*shared);
+                sharedViewMade.store(true, std::memory_order_release);
                 const auto created = views.emplace(base + at, View{std::move(shared), protection, {}, 0, false, 0, owned, offset + done + at, 0, 0, false, std::move(slot)}).first;
                 if (created->second.page->comparedWhenShared) created->second.unreported = allSubpages;
             }
@@ -371,6 +372,13 @@ public:
                 if (unreported) view.unreported &= static_cast<std::uint8_t>(~bit);
             }
         }
+    }
+
+    bool CanArmNotices(std::uintptr_t address, std::size_t bytes) {
+        if (bytes == 0 || bytes > UINTPTR_MAX - address) return false;
+        if (!sharedViewMade.load(std::memory_order_acquire) && !armPrivateBlocks()) return false;
+        std::lock_guard lock(mutex);
+        return visitNoticed(address, address + bytes, [&](std::uintptr_t block) { return noticeable(block); }, [&](SharedPage& page, std::uint8_t) { return noticeable(page); });
     }
 
     bool ArmNotices(std::uintptr_t address, std::size_t bytes) {
@@ -1160,6 +1168,7 @@ private:
     static constexpr std::size_t ArmedBlockLimit = std::size_t{1} << 20;
 
     static inline std::atomic<bool (*)()> armGate{nullptr};
+    std::atomic<bool> sharedViewMade{false};
     static inline std::atomic<void (*)(std::uintptr_t)> armHook{nullptr};
     static inline std::atomic<void (*)(std::uintptr_t, std::uintptr_t) noexcept> writeSink{nullptr};
     static inline std::atomic<bool> privateBlocksArmed{false};
@@ -2186,6 +2195,7 @@ private:
             view.slot = std::move(slot);
             view.slot->stored = true;
             view.resident = false;
+            sharedViewMade.store(true, std::memory_order_release);
             view.aliasDemoted = alias;
             view.unreported = view.page->comparedWhenShared ? allSubpages : std::uint8_t{0};
             view.seen.fill(0);

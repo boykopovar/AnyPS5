@@ -178,6 +178,95 @@ std::uint32_t DefineBdaStorePagePointer(SpirvEmitterState& state) {
     return function;
 }
 
+std::uint32_t DefineBdaResident(SpirvEmitterState& state) {
+    const auto u32 = TypeU32(state);
+    const auto u64 = TypeScalarU64(state);
+    const auto boolean = TypeBool(state);
+    const auto constant = [&](std::uint32_t value) { return ConstantU32(state, value); };
+    const auto binary = [&](std::uint32_t op, std::uint32_t type, std::uint32_t left, std::uint32_t right) { return Binary(state, op, type, left, right); };
+    const auto none = BdaConstant(state, 0u);
+    const auto function = state.module.AllocateId();
+    state.module.AddName(function, "bda_resident_pointer");
+    state.module.AddFunction(spv::OpFunction, u64, function, spv::FunctionControlDontInlineMask, state.module.Type(spv::OpTypeFunction, u64, u64, u32));
+    const auto address = state.module.AllocateId();
+    const auto bytes = state.module.AllocateId();
+    state.module.AddFunction(spv::OpFunctionParameter, u64, address);
+    state.module.AddFunction(spv::OpFunctionParameter, u32, bytes);
+    const auto entry = state.module.AllocateId();
+    EmitLabel(state, entry);
+    const auto table = LoadFaultAddress(state, BdaAbi::MirrorTableWord);
+    const auto mirrorBase = LoadFaultAddress(state, BdaAbi::MirrorBaseWord);
+    const auto mirrorBlocks = Unary(state, spv::OpUConvert, u64, LoadFaultWord(state, BdaAbi::MirrorBlocksWord));
+    const auto relative = binary(spv::OpISub, u64, address, mirrorBase);
+    const auto block = binary(spv::OpShiftRightLogical, u64, relative, BdaConstant(state, BdaAbi::MirrorBlockShift));
+    const auto within = binary(spv::OpIAdd, u32, Unary(state, spv::OpUConvert, u32, binary(spv::OpBitwiseAnd, u64, relative, BdaConstant(state, BdaAbi::MirrorBlockBytes - 1u))), bytes);
+    auto inWindow = binary(spv::OpLogicalAnd, boolean, binary(spv::OpINotEqual, boolean, table, none), binary(spv::OpUGreaterThanEqual, boolean, address, mirrorBase));
+    inWindow = binary(spv::OpLogicalAnd, boolean, inWindow, binary(spv::OpULessThan, boolean, block, mirrorBlocks));
+    inWindow = binary(spv::OpLogicalAnd, boolean, inWindow, binary(spv::OpULessThanEqual, boolean, within, constant(BdaAbi::MirrorBlockBytes)));
+    const auto lookup = state.module.AllocateId();
+    const auto done = state.module.AllocateId();
+    state.module.AddFunction(spv::OpSelectionMerge, done, spv::SelectionControlMaskNone);
+    state.module.AddFunction(spv::OpBranchConditional, inWindow, lookup, done);
+    EmitLabel(state, lookup);
+    const auto pointer = state.module.AllocateId();
+    state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, binary(spv::OpIAdd, u64, table, binary(spv::OpShiftLeftLogical, u64, block, BdaConstant(state, 2u))));
+    const auto entryValue = state.module.AllocateId();
+    state.module.AddFunction(spv::OpLoad, u32, entryValue, pointer, spv::MemoryAccessAlignedMask, 4u);
+    const auto resident = binary(spv::OpLogicalAnd, boolean, binary(spv::OpINotEqual, boolean, entryValue, constant(BdaAbi::MirrorNotResident)), binary(spv::OpINotEqual, boolean, entryValue, constant(BdaAbi::MirrorRefused)));
+    const auto hit = state.module.AllocateId();
+    const auto missed = state.module.AllocateId();
+    const auto resolved = state.module.AllocateId();
+    state.module.AddFunction(spv::OpSelectionMerge, resolved, spv::SelectionControlMaskNone);
+    state.module.AddFunction(spv::OpBranchConditional, resident, hit, missed);
+    EmitLabel(state, hit);
+    {
+        const auto scope = constant(spv::ScopeDevice);
+        const auto relaxed = constant(spv::MemorySemanticsMaskNone);
+        const auto used = binary(spv::OpIAdd, u32, Unary(state, spv::OpUConvert, u32, block), constant(1u));
+        const auto slot = binary(spv::OpBitwiseAnd, u32, used, constant(BdaAbi::MirrorHitSlots - 1u));
+        for (std::uint32_t index = 0; index < BdaAbi::MirrorHitSlots; ++index) {
+            EmitIfCondition(state, binary(spv::OpIEqual, boolean, slot, constant(index)), [&] {
+                const auto seen = state.module.AllocateId();
+                state.module.AddFunction(spv::OpAtomicLoad, u32, seen, BdaWord(state, state.faultBufferVariable, constant(BdaAbi::MirrorHitWord + index)), scope, relaxed);
+                EmitIfCondition(state, binary(spv::OpIEqual, boolean, seen, constant(0u)), [&] {
+                    state.module.AddFunction(spv::OpAtomicStore, BdaWord(state, state.faultBufferVariable, constant(BdaAbi::MirrorHitWord + index)), scope, relaxed, used);
+                });
+            });
+        }
+    }
+    const auto served = binary(spv::OpIAdd, u64, LoadFaultAddress(state, BdaAbi::MirrorAddressWord), relative);
+    const auto hitEnd = state.currentLabel;
+    state.module.AddFunction(spv::OpBranch, resolved);
+    EmitLabel(state, missed);
+    EmitIfCondition(state, binary(spv::OpIEqual, boolean, entryValue, constant(BdaAbi::MirrorNotResident)), [&] {
+        const auto scope = constant(spv::ScopeDevice);
+        const auto relaxed = constant(spv::MemorySemanticsMaskNone);
+        const auto missedBlock = binary(spv::OpIAdd, u32, Unary(state, spv::OpUConvert, u32, block), constant(1u));
+        const auto slot = binary(spv::OpBitwiseAnd, u32, missedBlock, constant(BdaAbi::MirrorMissSlots - 1u));
+        for (std::uint32_t index = 0; index < BdaAbi::MirrorMissSlots; ++index) {
+            EmitIfCondition(state, binary(spv::OpIEqual, boolean, slot, constant(index)), [&] {
+                const auto seen = state.module.AllocateId();
+                state.module.AddFunction(spv::OpAtomicLoad, u32, seen, BdaWord(state, state.faultBufferVariable, constant(BdaAbi::MirrorMissWord + index)), scope, relaxed);
+                EmitIfCondition(state, binary(spv::OpIEqual, boolean, seen, constant(0u)), [&] {
+                    state.module.AddFunction(spv::OpAtomicStore, BdaWord(state, state.faultBufferVariable, constant(BdaAbi::MirrorMissWord + index)), scope, relaxed, missedBlock);
+                });
+            });
+        }
+    });
+    const auto missedEnd = state.currentLabel;
+    state.module.AddFunction(spv::OpBranch, resolved);
+    EmitLabel(state, resolved);
+    const auto found = state.module.AllocateId();
+    state.module.AddFunction(spv::OpPhi, u64, found, served, hitEnd, none, missedEnd);
+    state.module.AddFunction(spv::OpBranch, done);
+    EmitLabel(state, done);
+    const auto result = state.module.AllocateId();
+    state.module.AddFunction(spv::OpPhi, u64, result, found, resolved, none, entry);
+    state.module.AddFunction(spv::OpReturnValue, result);
+    state.module.AddFunction(spv::OpFunctionEnd);
+    return function;
+}
+
 // (u64 address, u32 bytes, u32 instruction) -> u64 device address of the range holding all the bytes,
 std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool recordFaults, std::uint32_t permission = BdaAbi::Read, bool rangeResult = false) {
     const auto u32 = TypeU32(state);
@@ -246,6 +335,18 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
         {binary(spv::OpIEqual, boolean, bytes, constant(0)), BdaAbi::FaultReason::Overflow},
         {binary(spv::OpULessThanEqual, boolean, end, address), BdaAbi::FaultReason::Overflow},
     });
+    if (permission == BdaAbi::Read && !rangeResult && state.bdaResidentFunction != 0) {
+        const auto served = state.module.AllocateId();
+        state.module.AddFunction(spv::OpFunctionCall, u64, served, state.bdaResidentFunction, address, bytes);
+        const auto isServed = binary(spv::OpINotEqual, boolean, served, BdaConstant(state, 0u));
+        const auto hit = state.module.AllocateId();
+        const auto searched = state.module.AllocateId();
+        state.module.AddFunction(spv::OpSelectionMerge, searched, spv::SelectionControlMaskNone);
+        state.module.AddFunction(spv::OpBranchConditional, isServed, hit, searched);
+        EmitLabel(state, hit);
+        leave(served);
+        EmitLabel(state, searched);
+    }
     const auto header = state.module.AllocateId();
     const auto body = state.module.AllocateId();
     const auto continuation = state.module.AllocateId();
@@ -344,6 +445,7 @@ void DefineGetBdaPointer(SpirvEmitterState& state) {
         state.bdaStorePageFunction = DefineBdaStorePagePointer(state);
         if (StageOf(state) == IrShaderStage::Compute) state.bdaStorePageSpecialization = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::StorePages, 0u);
     }
+    if (state.faultBufferVariable != 0 && state.bdaResidentFunction == 0) state.bdaResidentFunction = DefineBdaResident(state);
     state.bdaPointerFunction = DefineBdaLookup(state, "get_bda_pointer", true);
     if (!BdaByteReadsForced()) state.bdaProbeFunction = DefineBdaLookup(state, "probe_bda_pointer", false);
     DefineBdaDwordReadFunctions(state);
