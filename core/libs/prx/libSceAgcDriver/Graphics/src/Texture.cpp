@@ -6637,6 +6637,14 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
     for (const auto& texture : flush) {
         if (texture->readTrapped.load(std::memory_order_acquire)) trapped.push_back(texture.get());
     }
+    if (flush.size() > 1) {
+        std::lock_guard lock(pending.mutex);
+        for (auto it = std::next(flush.begin()); it != flush.end(); ++it) {
+            auto& texture = **it;
+            if (!texture.dirty && texture.anyLayerPending() && std::any_of(flush.begin(), it, [&](const std::shared_ptr<StorageTexture>& earlier) { return earlier->overlaps(texture.descriptor.baseAddress, static_cast<std::size_t>(texture.guestBytes)); })) texture.listPending();
+        }
+        BumpPendingSerial();
+    }
     const auto previousReason = std::exchange(flushReason, reason);
     for (const auto& texture : flush) {
         try {
