@@ -566,7 +566,7 @@ public:
             for (auto page = address / TextureService::PageBytes; page <= (address + words.size() * 4u - 1u) / TextureService::PageBytes; ++page) fired = armed.erase(page) != 0u || fired;
         }
         if (fired) AgcDriver::PushChannel::Notify(address & ~(TextureService::PageBytes - 1u), (address + words.size() * 4u + TextureService::PageBytes - 1u) & ~(TextureService::PageBytes - 1u), AgcDriver::PushNotice::Store);
-        std::memcpy(reinterpret_cast<void*>(address), words.data(), words.size() * 4u);
+        Write(address, words);
         return fired;
     }
     std::uint64_t Arms() {
@@ -1893,7 +1893,12 @@ void neighbourNoticeTests(const Device& device) {
     AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
     const auto written = service.Totals();
     Require(written.reproved - quiet.reproved == 1u, "neighbour notices: a title write into one of two surfaces in one 64 KiB block re-proved " + std::to_string(written.reproved - quiet.reproved) + " entries");
-    Require(written.noticesBeside - quiet.noticesBeside >= 1u, "neighbour notices: the unwritten neighbour was not skipped by page");
+    Require((written.noticesBeside - quiet.noticesBeside) + (written.noticesFiltered - quiet.noticesFiltered) >= 1u, "neighbour notices: the unwritten neighbour was neither skipped by page nor found unchanged");
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(service.Totals().reproved == written.reproved && service.Totals().oldEntries == 0u, "neighbour notices: a quiet serve after the write re-proved an entry or found one unarmed");
+    std::memset(reinterpret_cast<void*>(second + 64u), 0x5a, 16u);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(service.Totals().reproved - written.reproved == 1u, "neighbour notices: a title write into the neighbour that was armed again did not re-prove it once");
     recorder.Sync();
     std::cout << "neighbour notices: a title write into one of two surfaces in one 64 KiB block re-proves only that surface's entry\n";
 }

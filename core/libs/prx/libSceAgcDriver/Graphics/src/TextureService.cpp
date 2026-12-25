@@ -1684,12 +1684,17 @@ void TextureService::drainNotices() {
                 ++totals.noticesBeside;
                 return;
             }
-            if (!collected) {
-                memory->Collect(blockBegin, static_cast<std::size_t>(PushSubscription::BlockBytes));
-                collected = true;
-            }
             const auto bytes = static_cast<std::size_t>(resolution.bytes);
             const auto inputBytes = static_cast<std::size_t>(resolution.inputBytes);
+            if (!memory->Armed(resolution.address, bytes) || (inputBytes != 0u && !memory->Armed(resolution.inputAddress, inputBytes))) {
+                static_cast<void>(memory->Arm(resolution.address, bytes));
+                if (inputBytes != 0u) static_cast<void>(memory->Arm(resolution.inputAddress, inputBytes));
+                collected = false;
+            }
+            if (!collected) {
+                memory->CollectNow(blockBegin, static_cast<std::size_t>(PushSubscription::BlockBytes));
+                collected = true;
+            }
             const bool inputQuiet = inputBytes == 0u || (memory->Armed(resolution.inputAddress, inputBytes) && memory->Unchanged(resolution.inputAddress, inputBytes, resolution.inputGeneration));
             if (inputQuiet && memory->Armed(resolution.address, bytes) && memory->Unchanged(resolution.address, bytes, resolution.generation) && resolver->Current(resolution)) {
                 ++totals.noticesFiltered;

@@ -5,7 +5,6 @@
 #include "SceTypes.hpp"
 #ifdef _WIN32
 #include "ProcessParametersFixture.hpp"
-#include <array>
 #endif
 #include <cstdint>
 #include <cstdio>
@@ -109,8 +108,7 @@ void NullOutputs() {
 
 #ifdef _WIN32
 void ArmedHeapReports() {
-    static std::array<std::byte, 0x40> process{};
-    Require(ProcessParametersFixture::Install(process.data(), process.size()), "the process parameters could not be installed");
+    Require(ProcessParametersFixture::Install(reinterpret_cast<std::byte*>(GetModuleHandleW(nullptr)), 0), "the process parameters could not be installed");
     constexpr std::size_t Block = 0x10000;
     auto* const heap = static_cast<unsigned char*>(malloc_nid_postfix(4 * Block));
     Require(heap != nullptr, "heap allocation failed");

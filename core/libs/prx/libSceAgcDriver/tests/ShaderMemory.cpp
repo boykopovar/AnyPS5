@@ -8880,7 +8880,8 @@ void verifyBindlessTablePushReuse() {
     heap[2] = heap[1];
     heap[3] = heap[0];
     FillTableSrt(guest, heap.data(), 32u, 4u);
-    auto request = TableRequest(TableWholeCode, TableUserData(guest));
+    const auto userData = TableUserData(guest);
+    auto request = TableRequest(TableWholeCode, userData);
     request.target.bindlessImages = true;
     const auto capture = [&] {
         const auto before = ResourceMaterializer::TableReuse();
