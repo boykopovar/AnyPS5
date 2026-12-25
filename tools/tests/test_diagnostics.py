@@ -41,6 +41,15 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertIn("gui", engine.capabilities()["unavailable"])
         self.assertIn("tools", self.cli("list", "--additional"))
 
+    def test_readiness(self):
+        out = self.folder / "unused"
+        args = ["readiness", "--exe", sys.executable, "--timeout", "1", "--output", out]
+        self.assertTrue(self.cli(*args)["warnings"])
+        self.assertFalse(out.exists())
+        out.mkdir()
+        self.cli(*args, code=3)
+        self.assertTrue(self.cli("guide", "performance", "--input", self.trace)["coverage_advice"])
+
     def test_guide_workflows(self):
         import diagnostics
         topics = self.cli("guide", "--compact")["topics"]
@@ -631,8 +640,12 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
         window = diagnostics_gui.Window(root)
         root.clipboard_clear = mock.Mock()
         root.clipboard_append = mock.Mock()
-        for action in ("startup", "analyze", "summary"):
+        for action in ("startup", "analyze", "summary", "show_guide", "run_guide_step"):
             window.path.set(str(self.trace))
+            if action == "analyze":
+                window.full.set(True)
+            if action == "summary":
+                self.assertEqual(window.analyzed, (str(self.trace), window.budget()))
             if action != "startup":
                 getattr(window, action)()
             deadline = time.monotonic() + 60
@@ -640,6 +653,18 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
                 root.update()
                 time.sleep(.02)
             self.assertIsNone(window.child)
+        self.assertEqual(window.tabs.index("current"), 2)
+        self.assertIn(window.step.get(), window.details.get("1.0", "end"))
+        self.assertIn("investigations", window.guide.get("1.0", "end"))
+        with mock.patch.object(window, "start") as start:
+            window.run_guide_step()
+            start.assert_called_once_with("analyze", str(self.trace), "--section", window.step.get())
+            window.path.set("different")
+            window.run_guide_step()
+            self.assertEqual(start.call_count, 1)
+            window.path.set(str(self.trace))
+        self.assertIn("errors_omitted", window.guide.get("1.0", "end"))
+        self.assertIn("advice_omitted", window.guide.get("1.0", "end"))
         window.tabs.select(0)
         window.copy_row()
         root.clipboard_append.assert_called_once()

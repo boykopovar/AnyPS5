@@ -1006,6 +1006,17 @@ VkBlendFactor alphaFactorWithOpaqueDestination(VkBlendFactor factor) {
     }
 }
 
+VkBlendFactor alphaFactorOnRedChannel(VkBlendFactor factor) {
+    switch (factor) {
+        case VK_BLEND_FACTOR_DST_ALPHA: return VK_BLEND_FACTOR_DST_COLOR;
+        case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+        case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE: return VK_BLEND_FACTOR_ONE;
+        case VK_BLEND_FACTOR_CONSTANT_COLOR: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+        case VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+        default: return factor;
+    }
+}
+
 bool secondSource(VkBlendFactor factor) {
     return factor == VK_BLEND_FACTOR_SRC1_COLOR || factor == VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR || factor == VK_BLEND_FACTOR_SRC1_ALPHA || factor == VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
 }
@@ -2302,16 +2313,16 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 state.srcAlphaBlendFactor = blendFactor(alpha & 0x1fu);
                 state.dstAlphaBlendFactor = blendFactor((alpha >> 8u) & 0x1fu);
                 state.alphaBlendOp = blendOp((alpha >> 5u) & 7u);
-                if ((mapping & 3u) == 3u) {
-                    state.srcColorBlendFactor = state.srcAlphaBlendFactor;
-                    state.dstColorBlendFactor = state.dstAlphaBlendFactor;
-                    state.colorBlendOp = state.alphaBlendOp;
-                }
                 if (opaqueDestination) {
                     state.srcColorBlendFactor = colorFactorWithOpaqueDestination(state.srcColorBlendFactor);
                     state.dstColorBlendFactor = colorFactorWithOpaqueDestination(state.dstColorBlendFactor);
                     state.srcAlphaBlendFactor = alphaFactorWithOpaqueDestination(state.srcAlphaBlendFactor);
                     state.dstAlphaBlendFactor = alphaFactorWithOpaqueDestination(state.dstAlphaBlendFactor);
+                }
+                if ((mapping & 3u) == 3u) {
+                    state.srcColorBlendFactor = alphaFactorOnRedChannel(state.srcAlphaBlendFactor);
+                    state.dstColorBlendFactor = alphaFactorOnRedChannel(state.dstAlphaBlendFactor);
+                    state.colorBlendOp = state.alphaBlendOp;
                 }
                 const auto constantAlpha = [](VkBlendFactor factor) { return factor == VK_BLEND_FACTOR_CONSTANT_ALPHA || factor == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA; };
                 const auto anyConstant = [&](VkBlendFactor factor) { return constantAlpha(factor) || factor == VK_BLEND_FACTOR_CONSTANT_COLOR || factor == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR; };
@@ -2324,8 +2335,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             if (!reversed && mapping != 0xecu && state.colorBlendOp != VK_BLEND_OP_MIN && state.colorBlendOp != VK_BLEND_OP_MAX && (constantColor(state.srcColorBlendFactor) || constantColor(state.dstColorBlendFactor))) {
                 for (std::uint32_t i = 0; i < 3; ++i) {
                     if ((state.colorWriteMask & (1u << i)) == 0) continue;
-                    const std::uint32_t sourceChannel = (mapping == 0xe4u || mapping == 0xc6u) ? ((mapping >> (2u * i)) & 3u) : i;
-                    recordBlendConstant(i, readFloat(cx, 0x105 + sourceChannel));
+                    recordBlendConstant(i, readFloat(cx, 0x105 + ((mapping >> (2u * i)) & 3u)));
                 }
             }
             if (mapping == 0xecu) {

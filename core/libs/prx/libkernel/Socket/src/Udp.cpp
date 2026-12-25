@@ -11,6 +11,7 @@
 #include <iphlpapi.h>
 #include <fcntl.h>
 #include <io.h>
+#include "prx/libc/include/WindowsDescriptor.hpp"
 #else
 #include <sys/socket.h>
 #include <sys/ioctl.h>
@@ -1042,7 +1043,7 @@ constexpr int FilePipeLocalInformationClass = 24;
 constexpr ULONG PipeClosingState = 4;
 constexpr ULONG PipeAtomicBytes = 512;
 bool QueryPipe(int descriptor, const char* function, ACCESS_MASK& access, PipeLocalInformation& pipe) {
-    const auto handle = reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor));
+    const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
     if (handle == INVALID_HANDLE_VALUE || GetFileType(handle) != FILE_TYPE_PIPE) return false;
     static const auto query = reinterpret_cast<QueryInformationFile>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile")));
@@ -1050,7 +1051,7 @@ bool QueryPipe(int descriptor, const char* function, ACCESS_MASK& access, PipeLo
     PipeIoStatus status{};
     if (query(handle, &status, &access, sizeof(access), FileAccessInformationClass) < 0 ||
         query(handle, &status, &pipe, sizeof(pipe), FilePipeLocalInformationClass) < 0) {
-        if (reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor)) != handle || GetFileType(handle) != FILE_TYPE_PIPE) return false;
+        if (WindowsDescriptorHandle_nid_no_patch(descriptor) != handle || GetFileType(handle) != FILE_TYPE_PIPE) return false;
         throw std::runtime_error(std::string(function) + ": querying pipe descriptor " + std::to_string(descriptor) + " failed");
     }
     return true;
@@ -3862,6 +3863,39 @@ static bool SocketErrorPending(NativeSocket descriptor) {
 }
 #endif
 
+#ifdef _WIN32
+static bool HostNullDevice(HANDLE handle) {
+    struct DeviceInformation {
+        ULONG type;
+        ULONG characteristics;
+    };
+    using QueryVolumeInformation = LONG(NTAPI*)(HANDLE, PipeIoStatus*, void*, ULONG, int);
+    constexpr int DeviceInformationClass = 4;
+    constexpr ULONG NullDeviceType = 0x15;
+    static const auto query = reinterpret_cast<QueryVolumeInformation>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryVolumeInformationFile")));
+    if (!query) throw std::runtime_error("poll: NtQueryVolumeInformationFile is unavailable");
+    PipeIoStatus status{};
+    DeviceInformation device{};
+    return query(handle, &status, &device, sizeof(device), DeviceInformationClass) >= 0 && device.type == NullDeviceType;
+}
+
+static bool PollUnsupported(int descriptor) {
+    if (IsMessageQueueDescriptor_nid_no_patch(descriptor)) return true;
+    const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    const DWORD type = GetFileType(handle);
+    return type != FILE_TYPE_DISK && type != FILE_TYPE_PIPE && !HostNullDevice(handle) && WindowsDescriptorHandle_nid_no_patch(descriptor) == handle;
+}
+
+static bool PollKindRecorded(int descriptor) {
+    std::shared_ptr<void> owner;
+    std::uintptr_t value = 0;
+    return Find(descriptor) || KernelFindSocketNative_nid_no_patch(descriptor, &owner, &value) || IsKqueueDescriptor_nid_no_patch(descriptor)
+        || IsKsemDescriptor_nid_no_patch(descriptor) || File::IsNullDevice(descriptor) || File::IsRandomDevice(descriptor) || File::IsVnode(descriptor);
+}
+#endif
+
 static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count, int timeout) {
     if (timeout < -1) return Fail(22);
     if (count && !descriptors) return Fail(14);
@@ -3932,6 +3966,13 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
                     ++ready;
                     continue;
                 }
+#ifdef _WIN32
+                if (!PollUnsupported(entry.descriptor)) {
+                    if (PollKindRecorded(entry.descriptor) || PipeReadiness(entry.descriptor, entry.events, revents)) --i;
+                    else pipes.push_back(i);
+                    continue;
+                }
+#endif
                 throw std::runtime_error("poll: descriptor " + std::to_string(entry.descriptor) + " is neither a socket, a pipe, a file, a directory nor a kqueue");
             }
             pipes.push_back(i);
@@ -4105,6 +4146,7 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
     constexpr bool waitsForUrgent = false;
 #endif
 #ifdef _WIN32
+    std::vector<bool> pipeReplaced(pipes.size());
     const bool fastSlices = !pipes.empty() || !kqueues.empty();
 #else
     const bool fastSlices = !kqueues.empty() || waitsForUrgent;
@@ -4131,9 +4173,12 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
         }
         const bool urgent = anyUrgentPending();
 #ifdef _WIN32
-        for (const auto index : pipes) {
-            auto& entry = descriptors[index];
-            PipeReadiness(entry.descriptor, entry.events, entry.revents);
+        for (std::size_t i = 0; i < pipes.size(); ++i) {
+            auto& entry = descriptors[pipes[i]];
+            const bool replaced = !PipeReadiness(entry.descriptor, entry.events, entry.revents);
+            if (replaced && pipeReplaced[i] && (PollUnsupported(entry.descriptor) || PollKindRecorded(entry.descriptor) || !DescriptorIsOpen_nid_no_patch(entry.descriptor)))
+                return repollAfterReuse();
+            pipeReplaced[i] = replaced;
             if (entry.revents) ++checkedReady;
         }
 #endif
