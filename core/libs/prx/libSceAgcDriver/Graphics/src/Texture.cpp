@@ -36,6 +36,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #ifdef _WIN32
 #include "prx/libc/include/GuestArena.hpp"
@@ -73,10 +74,50 @@
 
 namespace AgcDriver::Graphics {
 
+namespace {
+
+using SampledHeapBytes = std::array<std::uint64_t, VK_MAX_MEMORY_HEAPS>;
+
+struct SampledMemoryCounters {
+    std::mutex mutex;
+    std::map<VkDevice, SampledHeapBytes> devices;
+};
+
+SampledMemoryCounters& SampledMemoryCounter() {
+    static auto& counts = *new SampledMemoryCounters;
+    return counts;
+}
+
+}
+
 OwnedImage::~OwnedImage() {
     if (image) context.Function<PFN_vkDestroyImage>("vkDestroyImage")(context.device, image, nullptr);
     if (allocation) allocation.Reset();
     else ReleaseImageMemory(context, memory, memoryBytes, memoryType);
+    if (!countedSampled) return;
+    auto& counters = SampledMemoryCounter();
+    std::lock_guard lock(counters.mutex);
+    const auto entry = counters.devices.find(context.device);
+    auto& heaps = entry->second;
+    heaps[*MemoryHeap()] -= memoryBytes;
+    if (std::all_of(heaps.begin(), heaps.end(), [](auto bytes) { return bytes == 0; })) counters.devices.erase(entry);
+}
+
+std::optional<std::uint32_t> OwnedImage::MemoryHeap() const {
+    if (memoryBytes == 0 || memoryType >= std::min<std::uint32_t>(context.memory.memoryTypeCount, VK_MAX_MEMORY_TYPES)) return std::nullopt;
+    const auto heap = context.memory.memoryTypes[memoryType].heapIndex;
+    if (heap >= std::min<std::uint32_t>(context.memory.memoryHeapCount, VK_MAX_MEMORY_HEAPS)) return std::nullopt;
+    return heap;
+}
+
+void OwnedImage::CountSampled() {
+    if (countedSampled) return;
+    const auto heap = MemoryHeap();
+    if (!heap) return;
+    auto& counters = SampledMemoryCounter();
+    std::lock_guard lock(counters.mutex);
+    counters.devices[context.device][*heap] += memoryBytes;
+    countedSampled = true;
 }
 
 void OwnedImage::Allocate(const Context& device, const VkImageCreateInfo& imageInfo, const char* operation, bool newImage, bool budgeted) {
@@ -310,7 +351,18 @@ struct LiveImages {
     MapImportGate::LeafMutex<AgcDriver::Mutex> mutex;
     std::vector<StorageTexture*> textures;
     std::atomic<std::uint64_t> budgetBytes{0};
+    std::map<VkDevice, std::array<std::uint64_t, VK_MAX_MEMORY_HEAPS>> heapBytes;
 };
+
+void countLiveHeapBytes(LiveImages& live, const StorageTexture& texture, bool added) {
+    const auto heap = texture.MemoryHeap();
+    if (!heap) return;
+    const auto device = texture.Device();
+    auto& heaps = live.heapBytes[device];
+    if (added) heaps[*heap] += texture.BudgetBytes();
+    else heaps[*heap] -= std::min(heaps[*heap], texture.BudgetBytes());
+    if (std::all_of(heaps.begin(), heaps.end(), [](auto bytes) { return bytes == 0; })) live.heapBytes.erase(device);
+}
 
 std::atomic<void (*)()> publishHookForTest{nullptr};
 std::atomic<void (*)()> flushSelectedHookForTest{nullptr};
@@ -442,15 +494,23 @@ void RecordExpandBlit(const Context& context, VkCommandBuffer commands, VkImage 
     context.Function<PFN_vkCmdBlitImage>("vkCmdBlitImage")(commands, source, sourceLayout, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<std::uint32_t>(regions.size()), regions.data(), VK_FILTER_NEAREST);
 }
 
-std::atomic<std::uint64_t>& SampledMemoryCounter() {
-    static std::atomic<std::uint64_t> bytes{0};
-    return bytes;
-}
-
 }
 
 std::uint64_t SampledTextureMemory() {
-    return SampledMemoryCounter().load(std::memory_order_relaxed);
+    auto& counters = SampledMemoryCounter();
+    std::lock_guard lock(counters.mutex);
+    std::uint64_t total = 0;
+    for (const auto& entry : counters.devices) {
+        for (const auto bytes : entry.second) total += bytes;
+    }
+    return total;
+}
+
+std::array<std::uint64_t, VK_MAX_MEMORY_HEAPS> SampledTextureMemory(VkDevice device) {
+    auto& counters = SampledMemoryCounter();
+    std::lock_guard lock(counters.mutex);
+    const auto entry = counters.devices.find(device);
+    return entry == counters.devices.end() ? SampledHeapBytes{} : entry->second;
 }
 
 static bool DecodeRdna2Bc1(std::uint32_t guestFormat) {
@@ -568,6 +628,7 @@ static VkDeviceSize BindSparseLevels(const Context& context, OwnedImage& owned, 
         std::unique_lock<GuestMemory::GpuMutexType> gpuLock;
         if (ownQueue) queueLock = std::unique_lock(*context.sparseQueueMutex);
         else gpuLock = std::unique_lock(GuestMemory::GpuMutex());
+        const QueueAccess access(ownQueue ? VK_NULL_HANDLE : context.queue);
         submitted = context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse")(ownQueue ? context.sparseQueue : context.queue, 1, &bind, fence);
         if (submitted == VK_SUCCESS) waited = context.Function<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &fence, VK_TRUE, UINT64_MAX);
     }
@@ -588,7 +649,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
     const auto started = profile && layerRows ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     try {
         const bool decodeBc1 = !depthCompare && DecodeRdna2Bc1(descriptor.format);
-        const auto colorFormat = decodeBc1 ? VK_FORMAT_R8G8B8A8_UNORM : SampledTextureFormat(context, descriptor.format);
+        const auto colorFormat = decodeBc1 ? VK_FORMAT_R8G8B8A8_UNORM : depthCompare ? ComparedTextureFormat(context, descriptor.format) : SampledTextureFormat(context, descriptor.format);
         const bool srgbExpand = !depthCompare && SrgbExpandsToRgba8(context, descriptor.format);
         const bool nativeDepth = colorFormat == VK_FORMAT_D24_UNORM_S8_UINT || colorFormat == VK_FORMAT_D32_SFLOAT_S8_UINT;
         Require(!depthCompare || nativeDepth || colorFormat == VK_FORMAT_R32_SFLOAT || colorFormat == VK_FORMAT_R16_UNORM, "comparison sampling requires an R32 float or R16 unorm depth texture");
@@ -596,7 +657,8 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
         const auto vkFormat = depthCompare && !nativeDepth ? (colorFormat == VK_FORMAT_R32_SFLOAT ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_D16_UNORM) : colorFormat;
         const VkImageAspectFlags aspect = depthCompare || nativeDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
         const VkImageAspectFlags barrierAspect = nativeDepth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : aspect;
-        const bool depthToFloat = descriptor.format == 141u && colorFormat == VK_FORMAT_R32_SFLOAT;
+        const bool unpackDepthStencil = !depthCompare && IsUnpackedDepthStencilFormat(descriptor.format);
+        const bool depthToFloat = depthCompare && IsUnpackedDepthStencilFormat(descriptor.format) && colorFormat == VK_FORMAT_R32_SFLOAT;
         if (IsBlockCompressed(descriptor.format)) {
             Require(decodeBc1 || context.textureCompressionBC, "device does not support BC compressed textures");
         }
@@ -658,7 +720,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
             else uploaded.push_back({layer, static_cast<std::uint64_t>(packed - packedSlabs->begin()) * slabBytes, uploaded.size() * sliceLinearBytes});
         }
         const auto linearBytes = sliceLinearBytes * uploaded.size();
-        const std::uint64_t copyScale = decodeBc1 ? 8u : 1u;
+        const std::uint64_t copyScale = decodeBc1 ? 8u : unpackDepthStencil ? 2u : 1u;
         Require(std::max(sliceLinearBytes, linearBytes) <= std::numeric_limits<std::size_t>::max() / copyScale, "sampled texture upload buffer size overflows");
 
         const bool depth1D = depthCompare && (descriptor.dimension == TextureDimension::k1D || descriptor.dimension == TextureDimension::k1DArray);
@@ -848,15 +910,15 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
                 }
             }
             const bool depth32Extract = descriptor.format == 146u;
-            if (IsRepackedTextureFormat(descriptor.format) || depthToFloat || depth32Extract) {
-                const auto repack = depth32Extract ? TextureRepack::Depth32Stride : depthToFloat ? TextureRepack::DepthToFloat : TextureRepackFor(descriptor.format);
-                if (depth32Extract && repacked == nullptr) repacked = recorder != nullptr ? recorder->UploadScratchBuffer(Recorder::UploadScratch::Repack, static_cast<std::size_t>(linearBytes)) : std::make_shared<DeviceBuffer>(context, static_cast<std::size_t>(linearBytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            if (!uploaded.empty() && (IsRepackedTextureFormat(descriptor.format) || depthToFloat || depth32Extract || unpackDepthStencil)) {
+                const auto repack = depth32Extract ? TextureRepack::Depth32Stride : unpackDepthStencil ? TextureRepack::DepthStencilToFloat : depthToFloat ? TextureRepack::DepthToFloat : TextureRepackFor(descriptor.format);
+                if ((depth32Extract || unpackDepthStencil) && repacked == nullptr) repacked = recorder != nullptr ? recorder->UploadScratchBuffer(Recorder::UploadScratch::Repack, static_cast<std::size_t>(linearBytes * copyScale)) : std::make_shared<DeviceBuffer>(context, static_cast<std::size_t>(linearBytes * copyScale), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
                 RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
                 for (const auto& slot : uploaded) {
                     for (auto level = firstLevel + firstUploaded; level <= lastLevel && level < mips.size(); ++level) {
                         if (!geometry.HasLayer(level, slot.layer)) continue;
                         const auto offset = slot.linearOffset + mips[level].linearOffset;
-                        detiler.DispatchRepack(commands, linear->Handle(), offset, repacked != nullptr ? repacked->Handle() : linear->Handle(), offset, mips[level].linearSize, repack);
+                        detiler.DispatchRepack(commands, linear->Handle(), offset, repacked != nullptr ? repacked->Handle() : linear->Handle(), offset * copyScale, mips[level].linearSize, repack);
                     }
                 }
             }
@@ -935,7 +997,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
             for (std::uint32_t row = 0; row < rowLayers * 2u; ++row) {
                 const auto layer = descriptor.baseArray + row / 2u;
                 VkBufferImageCopy region{};
-                region.bufferOffset = static_cast<std::uint64_t>(layer) * sliceLinearBytes + mips[0].linearOffset;
+                region.bufferOffset = (static_cast<std::uint64_t>(layer) * sliceLinearBytes + mips[0].linearOffset) * copyScale;
                 region.bufferRowLength = mips[0].pitchBytes / BytesPerElement(descriptor.format) * BlockWidth(descriptor.format);
                 region.imageSubresource = {aspect, 0, 0, 1};
                 region.imageOffset = {0, static_cast<std::int32_t>(row), 0};
@@ -994,7 +1056,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
                     char name[64];
                     std::snprintf(name, sizeof(name), "texture_%llx_%d.raw", static_cast<unsigned long long>(descriptor.baseAddress), count++);
                     if (std::FILE* file = std::fopen(name, "wb")) {
-                        const auto dumpFormat = decodeBc1 ? VK_FORMAT_BC1_RGBA_UNORM_BLOCK : vkFormat;
+                        const auto dumpFormat = decodeBc1 ? VK_FORMAT_BC1_RGBA_UNORM_BLOCK : unpackDepthStencil ? VK_FORMAT_D24_UNORM_S8_UINT : vkFormat;
                         const auto& mip = mips[firstLevel + firstUploaded];
                         const std::uint32_t header[3] = {mip.pitchBytes / static_cast<std::uint32_t>(elementBytes), mip.height, static_cast<std::uint32_t>(dumpFormat)};
                         std::fwrite(header, sizeof(header), 1, file);
@@ -1037,8 +1099,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
                 AgcDriver::ProfilePrint_nid_no_patch("[texture] layer rows 0x%llx: %u slices of %u texels as a %ux%u image in %.2f ms (%llu layer-row textures, %.0f ms in all)\n", static_cast<unsigned long long>(descriptor.baseAddress), rowLayers, descriptor.width, descriptor.width, rowLayers * 2u, ms, static_cast<unsigned long long>(++totals.layerRows), totals.layerRowsMs);
             }
         }
-        countedBytes = allocationBytes;
-        SampledMemoryCounter().fetch_add(countedBytes, std::memory_order_relaxed);
+        owned->CountSampled();
     } catch (...) {
         release();
         throw;
@@ -1062,7 +1123,7 @@ bool Texture::CanDepthCopyFrom(const StorageTexture& source, const GuestTextureR
 }
 
 bool Texture::CanBlockCopyFrom(const StorageTexture& source, const GuestTextureResource& descriptor) {
-    if (DecodeRdna2Bc1(descriptor.format)) return false;
+    if (DecodeRdna2Bc1(descriptor.format) || IsUnpackedDepthStencilFormat(descriptor.format)) return false;
     const auto& from = source.Descriptor();
     if (descriptor.dimension == TextureDimension::k3D) {
         if (IsBlockCompressed(descriptor.format) || IsBlockCompressed(from.format) || IsRepackedTextureFormat(descriptor.format) || BytesPerElement(from.format) != BytesPerElement(descriptor.format)) return false;
@@ -1151,6 +1212,7 @@ Texture::Texture(const Context& context, const std::shared_ptr<StorageTexture>& 
         viewRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount};
         createFirstLayerView(descriptor, viewInfo);
         prepareBaseLevelView(descriptor, viewInfo);
+        owned->CountSampled();
     } catch (...) {
         release();
         throw;
@@ -1209,6 +1271,7 @@ Texture::Texture(const Context& context, const std::shared_ptr<StorageTexture>& 
         createFirstLayerView(descriptor, viewInfo);
         prepareBaseLevelView(descriptor, viewInfo);
         prepareSrgbView(viewInfo);
+        owned->CountSampled();
     } catch (...) {
         release();
         throw;
@@ -1270,6 +1333,7 @@ Texture::Texture(const Context& context, const std::shared_ptr<StorageTexture>& 
         prepareBaseLevelView(descriptor, viewInfo);
         static_cast<void>(components);
         depthCopyTextures.fetch_add(1, std::memory_order_relaxed);
+        owned->CountSampled();
     } catch (...) {
         release();
         throw;
@@ -1317,8 +1381,7 @@ Texture::Texture(const Context& context, const std::shared_ptr<StorageTexture>& 
         createFirstLayerView(descriptor, viewInfo);
         prepareBaseLevelView(descriptor, viewInfo);
         sourceDescriptor = descriptor;
-        countedBytes = allocationBytes;
-        SampledMemoryCounter().fetch_add(countedBytes, std::memory_order_relaxed);
+        owned->CountSampled();
     } catch (...) {
         release();
         throw;
@@ -1515,7 +1578,7 @@ bool Texture::CanCopyFrom(const StorageTexture& source, const GuestTextureResour
     if (IsBlockCompressed(descriptor.format) || IsBlockCompressed(from.format)) return false;
     // Same memory, same layout, same texel size: the GPU copy reinterprets the texels exactly as a
     // guest read through the sampled descriptor would.
-    if (IsRepackedTextureFormat(descriptor.format)) return false;
+    if (IsRepackedTextureFormat(descriptor.format) || IsUnpackedDepthStencilFormat(descriptor.format)) return false;
     return descriptor.baseAddress == from.baseAddress && descriptor.pipeBankXor == from.pipeBankXor && descriptor.width == from.width && descriptor.height == from.height && SameSurfaceLayout(descriptor, from) && ArrayLayersServeView(from, descriptor) && descriptor.tileMode == from.tileMode && descriptor.mipCount <= from.mipCount && BytesPerElement(descriptor.format) == BytesPerElement(from.format) && BlockWidth(descriptor.format) == BlockWidth(from.format) && source.AllowsSampledFormat(descriptor.format);
 }
 
@@ -1707,7 +1770,6 @@ void Texture::release() noexcept {
     // The image and its memory go with the last holder: this texture, or the batch still uploading it.
     owned.reset();
     image = VK_NULL_HANDLE;
-    SampledMemoryCounter().fetch_sub(std::exchange(countedBytes, 0), std::memory_order_relaxed);
 }
 
 VkImageView Texture::View() const {
@@ -2238,6 +2300,7 @@ std::shared_ptr<StorageTexture> StorageTexture::CreateWithStorageFormat(const Co
         std::lock_guard lock(live.mutex);
         live.textures.push_back(texture.get());
         live.budgetBytes.fetch_add(texture->BudgetBytes(), std::memory_order_relaxed);
+        countLiveHeapBytes(live, *texture, true);
     }
     if (profile) {
         auto& totals = Profile();
@@ -7040,7 +7103,10 @@ void StorageTexture::FlushDumpSelected(const char* reason) {
             if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Recording()) recorder->Submit();
             for (const auto& texture : selected) {
                 const auto& context = texture->context;
-                Check(context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device), "private image readback wait");
+                {
+                    const QueueAccess access(context.queue);
+                    Check(context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device), "private image readback wait");
+                }
                 Buffer host(context, static_cast<std::size_t>(texture->sliceLinearBytes * texture->arrayLayers), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
                 CommandBatch batch(context);
                 const auto commands = batch.Handle();
@@ -8795,6 +8861,18 @@ std::shared_ptr<StorageTexture> StorageTexture::FindLive(std::uint64_t address, 
     return nullptr;
 }
 
+std::pair<VkDeviceSize, VkDeviceSize> StorageTexture::CachedMemoryOnHeap(VkDevice device, std::uint32_t heap) {
+    auto& live = Live();
+    std::lock_guard lock(live.mutex);
+    std::pair<VkDeviceSize, VkDeviceSize> total{};
+    for (const auto* texture : live.textures) {
+        if (texture->context.device != device || !texture->Cached() || texture->MemoryHeap() != heap) continue;
+        total.first += texture->AllocationBytes();
+        total.second += texture->BudgetBytes();
+    }
+    return total;
+}
+
 void StorageTexture::stampStored(std::uint64_t from, std::uint64_t to) {
     const auto stamp = GuestMemory::MarkWritten(from, static_cast<std::size_t>(to - from));
     if (to <= descriptor.baseAddress || from >= descriptor.baseAddress + guestBytes) return;
@@ -8855,6 +8933,22 @@ std::vector<std::pair<std::shared_ptr<StorageTexture>, std::vector<bool>>> Stora
 
 std::uint64_t StorageTexture::LiveBudgetBytes() {
     return Live().budgetBytes.load(std::memory_order_relaxed);
+}
+
+std::uint64_t StorageTexture::LiveBudgetBytes(VkDevice device, std::uint32_t heap) {
+    auto& live = Live();
+    std::lock_guard lock(live.mutex);
+    const auto entry = live.heapBytes.find(device);
+    return entry == live.heapBytes.end() || heap >= VK_MAX_MEMORY_HEAPS ? 0 : entry->second[heap];
+}
+
+std::optional<std::uint32_t> StorageTexture::MemoryHeap() const {
+    if (!imageAllocation) return std::nullopt;
+    const auto type = imageAllocation.MemoryType();
+    if (type >= std::min<std::uint32_t>(context.memory.memoryTypeCount, VK_MAX_MEMORY_TYPES)) return std::nullopt;
+    const auto heap = context.memory.memoryTypes[type].heapIndex;
+    if (heap >= std::min<std::uint32_t>(context.memory.memoryHeapCount, VK_MAX_MEMORY_HEAPS)) return std::nullopt;
+    return heap;
 }
 
 std::pair<std::size_t, std::uint64_t> StorageTexture::LiveUncached(VkDevice device) {
@@ -10171,7 +10265,10 @@ StorageTexture::~StorageTexture() {
     {
         auto& live = Live();
         std::lock_guard lock(live.mutex);
-        if (std::erase(live.textures, this) != 0) live.budgetBytes.fetch_sub(BudgetBytes(), std::memory_order_relaxed);
+        if (std::erase(live.textures, this) != 0) {
+            live.budgetBytes.fetch_sub(BudgetBytes(), std::memory_order_relaxed);
+            countLiveHeapBytes(live, *this, false);
+        }
     }
     // Cache eviction flushes first; anything still pending here is being torn down with the device.
     {

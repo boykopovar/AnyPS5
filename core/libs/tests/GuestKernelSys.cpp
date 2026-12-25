@@ -480,6 +480,20 @@ void CheckUnreadablePaths(const std::string& renameSource, int directory) {
     Require(!std::filesystem::exists("unused-link") && !std::filesystem::exists("unused-symlink") && !std::filesystem::exists("unused-rename"));
 }
 
+void CheckReservedNameInDirectoryDescriptor(const std::filesystem::path& root) {
+    constexpr const char* name = "\xC3\x9C" "bung:1?.sav";
+    constexpr std::int64_t seconds = 1000000000;
+    const int directory = sceKernelOpen(root.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    const int file = openat_nid_postfix(directory, name, SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL | SCE_KERNEL_O_WRONLY, 0666);
+    Require(directory >= 0 && file >= 0 && sceKernelClose(file) == 0);
+    const KernelTimeval times[2] = {{seconds, 0}, {seconds, 0}};
+    Require(futimesat_nid_postfix(directory, name, times) == 0);
+    FileStat status{};
+    const auto path = root.string() + "/" + name;
+    Require(sceKernelStat(path.c_str(), &status) == 0 && status.st_mtim.tv_sec == seconds);
+    Require(sceKernelUnlink(path.c_str()) == 0 && sceKernelClose(directory) == 0);
+}
+
 void CheckSymlinkTargetRestrictions(const std::filesystem::path& root) {
     const auto created = (root / "rejected").string();
     for (const auto& target : {std::string("a/../b"), std::string("a/../../x"), std::string("/abs")})
@@ -519,6 +533,12 @@ void CheckSymlinkTargetRestrictions(const std::filesystem::path& root) {
         Require(symlink_nid_postfix("..", parent.c_str()) == 0 && links(parent, "..") && readsFile((climb / "parent" / "file.txt").string()));
         const auto parentDangling = (climb / "dangling").string();
         Require(symlink_nid_postfix("../missing/x", parentDangling.c_str()) == 0 && links(parentDangling, "../missing/x"));
+        const auto reservedTarget = (climb / "deeper").string() + "/re:a?l.txt";
+        const int reservedFile = sceKernelOpen(reservedTarget.c_str(), SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL | SCE_KERNEL_O_WRONLY, 0666);
+        Require(reservedFile >= 0 && sceKernelWrite(reservedFile, "x", 1) == 1 && sceKernelClose(reservedFile) == 0);
+        const auto reserved = (climb / "reserved").string();
+        Require(symlink_nid_postfix("deeper/re:a?l.txt", reserved.c_str()) == 0 && links(reserved, "deeper/re:a?l.txt") && readsFile(reserved));
+        Require(RemoveSymlink(reserved) && sceKernelUnlink(reservedTarget.c_str()) == 0);
         const auto mount = "/anyps5-symlink-climb-mount";
         AddPathAlias_nid_no_patch(mount, std::filesystem::absolute(climb).string().c_str());
         Require(symlink_nid_postfix("deeper/../up", (std::string(mount) + "/kept").c_str()) == 0 && readsFile((climb / "kept").string()));
@@ -3088,6 +3108,7 @@ int main() {
     Require(symlink_nid_postfix("original.bin", (root / "missing" / "symbolic").string().c_str()) == -1 && Error() == 2);
     Require(symlink_nid_postfix(nullptr, symbolic.c_str()) == -1 && Error() == 14);
     Require(symlink_nid_postfix("original.bin", "") == -1 && Error() == 2);
+    CheckReservedNameInDirectoryDescriptor(root);
     CheckSymlinkTargetRestrictions(root);
     const int base = sceKernelOpen(root.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Require(base >= 0);
