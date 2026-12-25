@@ -3388,14 +3388,17 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         return EmitValueIfElse(state, useGradients, resultType, [&] {
             const auto bias = Select(state, f32, beyondLimit, guestBias, ZeroF32(state));
             auto biased = arguments;
+            const auto nanToZero = [&](std::uint32_t value) { return Select(state, f32, Unary(state, spv::OpIsNan, TypeBool(state), value), ZeroF32(state), value); };
             if ((mask & spv::ImageOperandsLodMask) != 0u) {
-                biased.front() = clampLod(Binary(state, spv::OpFAdd, f32, unclampedLod, bias));
+                const auto lod = HasFlag(mem, RdnaImageSampleFlagLod) ? nanToZero(unclampedLod) : unclampedLod;
+                biased.front() = clampLod(Binary(state, spv::OpFAdd, f32, lod, bias));
                 return emitSample(coord, mask, biased, sampleOpcode);
             }
             auto gradMask = mask;
             auto total = bias;
             if ((mask & spv::ImageOperandsBiasMask) != 0u) {
-                total = Binary(state, spv::OpFAdd, f32, total, biased.front());
+                const auto shaderBias = EmitGlsl<GLSLstd450FClamp, IrType::F32>(state, nanToZero(biased.front()), ConstantF32Value(state, -16.0f), ConstantF32Value(state, 16.0f - 1.0f / 256.0f));
+                total = Binary(state, spv::OpFAdd, f32, total, shaderBias);
                 biased.erase(biased.begin());
                 gradMask &= ~static_cast<std::uint32_t>(spv::ImageOperandsBiasMask);
             }
