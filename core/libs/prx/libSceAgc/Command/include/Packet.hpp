@@ -10,6 +10,8 @@
 
 namespace Agc::Command {
 
+inline constexpr std::uint32_t PredicatedHeaderFlag = 1u;
+
 class CommandBufferAllocationScope {
 public:
     explicit CommandBufferAllocationScope(const CommandBuffer* buffer);
