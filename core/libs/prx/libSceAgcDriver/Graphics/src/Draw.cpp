@@ -2,6 +2,8 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileSettings.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
@@ -714,6 +716,7 @@ void recordCmaskClear(const Context& context, Recorder& recorder, const HostImpo
     StorageTexture::FlushPending(address, bytes, nullptr, "fast-clear materialization");
     if (AnyShadowedOverlaps(address, bytes)) PublishShadow(address, bytes, PublishScope::Whole, PublishReason::Keys);
     recorder.FlushKeyStoresOverlapping(address, bytes);
+    recorder.FlushStoresOverlapping(address, bytes);
     const auto commands = recorder.Commands(PassBreak::Metadata);
     if (resident != nullptr && !resident->Cached()) recorder.KeepBytes(resident.get(), static_cast<std::size_t>(resident->BudgetBytes()));
     recorder.Keep(resident);
@@ -2922,7 +2925,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         fetchOf[i] = fetches.size();
         fetches.push_back({address, address + bytes, stride, attribute.fetchIndex, DecodeVertexFormat(attribute).alignment});
         const auto recordBytes = static_cast<std::uint64_t>(fields[2]) * stride;
-        const auto validBytes = stride != 0 && VertexBufferOutOfBoundsSelect(attribute) != 1u ? std::min(recordBytes, static_cast<std::uint64_t>(bytes)) : static_cast<std::uint64_t>(bytes);
+        const auto validBytes = stride != 0 && VertexBufferOutOfBoundsSelect(attribute) == 0u ? std::min(recordBytes, static_cast<std::uint64_t>(bytes)) : static_cast<std::uint64_t>(bytes);
         fetchValid.push_back(static_cast<std::size_t>(validBytes));
         fetchLimit.push_back(args == nullptr ? std::max<std::uint64_t>(VertexDescriptorEnd(attribute, widened), address + bytes) : address + bytes);
         fetchBindingEnd.push_back(address + bindingBytes);
@@ -5617,18 +5620,19 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         const auto built = resources->SetLayouts();
         Require(described.layouts.main == built.main && described.layouts.fragment == built.fragment && described.layouts.split == built.split && std::ranges::equal(described.mainKey, built.mainKey) && std::ranges::equal(described.fragmentKey, built.fragmentKey), "set layouts described from the shaders differ from the draw's");
     }
+    const auto attachmentLayout = lean ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     auto& stencilReplay = prepared.stencilReplay;
     for (const auto reference : stencilReferences) {
         auto selected = pipelineState;
         selected.stencilReplayReference = reference;
         selected.stencilFront.reference = reference;
         selected.stencilBack.reference = reference;
-        auto selectedPipeline = stencilReplay.empty() ? CachedPipeline(context, selected, inputs.VertexLayout(), *resources, shaders, lean ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) : stencilReplay.front().second;
+        auto selectedPipeline = stencilReplay.empty() ? CachedPipeline(context, selected, inputs.VertexLayout(), *resources, shaders, attachmentLayout) : stencilReplay.front().second;
         Require(!selectedPipeline->SplitsFaces() && !selectedPipeline->SplitsSecondChannel(), "stencil replay refuses pipeline face or channel splits");
+        if (stencilReplay.empty()) RecordGraphicsPipelineInputs(context, selected, inputs.VertexLayout(), resources->SetLayouts(), shaders, attachmentLayout, selectedPipeline);
         stencilReplay.emplace_back(reference, std::move(selectedPipeline));
     }
     auto& pipeline = prepared.pipeline;
-    const auto attachmentLayout = lean ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     if (!stencilReplay.empty()) {
         pipeline = stencilReplay.front().second;
     } else {
@@ -5649,6 +5653,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             }
         }
         if (!repeated && pipeline == nullptr) pipeline = CachedPipeline(context, pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout, nullptr, &storeHash);
+        RecordGraphicsPipelineInputs(context, pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout, pipeline);
         if (memoized) rememberShape(context, prepared.shape, targets, repeated ? nullptr : &pipeline, storeHash, inputs.VertexLayout(), layouts, shaders, attachmentLayout, inputs.fragmentOutputs);
     }
     // Resident targets' views are stable while their storage image lives, so the framebuffer is
@@ -5804,6 +5809,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
             recipe->targetViews = targetViews;
             recipe->passKey = DrawRenderPassKey(context, state, targetViews);
             recipe->vertexInput = inputs.VertexLayout();
+            recipe->attachmentLayout = lean ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             recipe->pushStages = PushConstantStages(shaders);
             if (recipe->pushStages != 0) {
                 recipe->pushBytes = AssemblePushConstants(shaders);
@@ -6277,7 +6283,9 @@ DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParam
                         prepared.masked->color = window.color;
                     }
                     const auto& pipelineState = prepared.masked.has_value() ? *prepared.masked : window;
-                    prepared.pipeline = CachedPipeline(context, pipelineState, prepared.inputs.VertexLayout(), prepared.resolved.resources->SetLayouts(), shaders, VK_IMAGE_LAYOUT_GENERAL);
+                    const auto layouts = prepared.resolved.resources->SetLayouts();
+                    prepared.pipeline = CachedPipeline(context, pipelineState, prepared.inputs.VertexLayout(), layouts, shaders, VK_IMAGE_LAYOUT_GENERAL);
+                    RecordGraphicsPipelineInputs(context, pipelineState, prepared.inputs.VertexLayout(), layouts, shaders, VK_IMAGE_LAYOUT_GENERAL, prepared.pipeline);
                     prepared.framebuffer = prepared.pipeline->AcquireFramebuffer(prepared.targetViews, prepared.framebufferOwners, window.renderExtent, window.renderLayers);
                     recordDrawWork(context, window, draw, shaders, prepared);
                     base += window.renderLayers;
@@ -6496,6 +6504,8 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     // same objects), so AcquireFramebuffer only runs when the list evicted it.
     auto pipeline = recipe.pipeline.lock();
     if (pipeline == nullptr) return miss(DrawRecipeMiss::ObjectsGone);
+    RecordGraphicsPipelineInputs(context, recipe.masked ? *recipe.masked : state, recipe.vertexInput,
+                                 resources->SetLayouts(), shaders, recipe.attachmentLayout, pipeline);
     if (recipe.hasDepth && writesDepthTarget(state)) {
         const auto unwrittenRendered = NoteDepthSurfaceWrite(context, *state.depth);
         if (state.rasterizerDiscard && unwrittenRendered) NoteDepthSurfaceRendered(context, *state.depth, *unwrittenRendered);
@@ -6579,10 +6589,12 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
         Require(pass.source.has_value() && pass.targets.size() == 1, "CB resolve without its source and destination");
         const auto& destination = pass.targets.front();
         Require(!ColorTileModeIsLinear(destination.tileMode) && context.detiler != nullptr, "CB resolve into a target without a resident image is not implemented");
-        const auto resident = CachedStorageSurface(context, SurfaceForTarget(destination));
+        auto surface = SurfaceForTarget(destination);
+        if (destination.arrayLastSlice != 0 && ColorTileModeIsXor(destination.tileMode)) surface.pipeBankXor ^= ColorSliceXor(destination, destination.arraySlice);
+        const auto resident = CachedStorageSurface(context, surface);
         Require(resident->Attachable(), "storage format cannot be a color attachment");
         resident->RequireDccKeysWritableForFirstWrite();
-        ResolveMultisampleTarget(context, *pass.source, *resident, destination.format, destination.mip);
+        ResolveMultisampleTarget(context, *pass.source, *resident, destination.format, destination.mip, destination.depthSlice);
         return;
     }
     if (pass.mode == ColorMetadataPass::Mode::FmaskDecompress) {

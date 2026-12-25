@@ -3252,6 +3252,12 @@ void verifySnapshotAllocationMoves() {
             "snapshot allocation moves: after the page holding T# was remapped during the capture, the snapshot kept the T# read before the remap");
 }
 
+class GcnGuestShaderScope {
+public:
+    GcnGuestShaderScope() { ShaderRecompiler::SetGcnGuestShaders(true); }
+    ~GcnGuestShaderScope() { ShaderRecompiler::SetGcnGuestShaders(false); }
+};
+
 void verifyUnsetFormatImageMaterialization() {
     using namespace ShaderRecompiler;
     constexpr std::array<std::uint32_t, 8> measuredImage{0xffffffffu, 0xffffffffu, 0x00000019u, 0xc0017901u, 0x00000342u, 0xc8000000u, 0xc0064900u, 0x0000062fu};
@@ -3312,6 +3318,27 @@ void verifyUnsetFormatImageMaterialization() {
     expectInvalidType(2u, "a reserved TYPE 2 T# with an unset format was accepted as a null image");
     expectInvalidType(7u, "a reserved TYPE 7 T# with an unset format was accepted as a null image");
     expectInvalidType(15u, "an unimplemented TYPE 15 T# with an unset format was accepted as a null image");
+
+    GcnGuestShaderScope gcn;
+    sampled.dimension = RdnaImageDimension::Dim2D;
+    const auto gcnImage = [](std::uint32_t dataFormat, std::uint32_t numberFormat) {
+        return std::array<std::uint32_t, 8>{0x00001000u, (dataFormat << 20u) | (numberFormat << 26u), 0x0003c00fu, 0x90800facu, 0x0001e000u, 0u, 0u, 0u};
+    };
+    const auto bound = materialize(gcnImage(10u, 0u), sampled);
+    require(bound.images.size() == 1u && bound.images[0].dwords[0] == 0x00001000u && ((bound.images[0].dwords[1] >> 20u) & 0x1ffu) == 56u, "a GCN 8_8_8_8 UNORM T# did not materialize as format 56");
+    const auto unbound = materialize(gcnImage(0u, 0u), sampled);
+    require(unbound.images.size() == 1u && unbound.images[0].dwords == DescriptorValue{}.dwords, "a GCN T# with DATA_FORMAT INVALID did not materialize as a null image");
+    struct UnsupportedFormat { std::uint32_t data; std::uint32_t number; const char* message; };
+    constexpr std::array<UnsupportedFormat, 5> unsupportedFormats{{
+        {22u, 7u, "a GCN X24_8_32 FLOAT T# was accepted as a null image"},
+        {32u, 0u, "a GCN GB_GR UNORM T# was accepted as a null image"},
+        {33u, 0u, "a GCN BG_RG UNORM T# was accepted as a null image"},
+        {57u, 0u, "a GCN 4_4 UNORM T# was accepted as a null image"},
+        {10u, 10u, "a GCN 8_8_8_8 UBNORM T# was accepted as a null image"},
+    }};
+    for (const auto& format : unsupportedFormats) {
+        expectFailure([&] { static_cast<void>(materialize(gcnImage(format.data, format.number), sampled)); }, "runtime image descriptor is invalid", format.message);
+    }
 }
 
 template <class TAction>
@@ -8100,6 +8127,22 @@ void verifyImageTableRegistration() {
     const auto colorRegions = colorMemory.Regions();
     colorRequest.context.memory = colorRegions;
     expectFailure([&] { static_cast<void>(Recompile(colorRequest, *colorCapture)); }, "comparison sampling of a color texture through a sampler table is not implemented", "image table registration: a color compare through a sampler table was accepted");
+    for (const std::uint32_t format : {44u, 131u}) {
+        const auto converted = TableT(texture.bytes.data(), format, TableType2D);
+        std::copy(converted.begin(), converted.end(), guest.srt.begin() + 4);
+        for (const std::uint32_t instruction : {0xf09c0f08u, 0xf11c0108u}) {
+            auto convertedCode = colorCompareCode;
+            convertedCode[10] = instruction;
+            auto convertedRequest = TableRequest(convertedCode, userData);
+            convertedRequest.context.convertedSamples = true;
+            AgcDriver::ShaderMemory convertedMemory({});
+            const auto convertedCapture = convertedMemory.Capture(convertedRequest);
+            const auto convertedRegions = convertedMemory.Regions();
+            convertedRequest.context.memory = convertedRegions;
+            expectFailure([&] { static_cast<void>(Recompile(convertedRequest, *convertedCapture)); }, "sampling of a converted image through a sampler table is not implemented", "image table registration: a converted image was read through a sampler table");
+        }
+    }
+    std::copy(direct.begin(), direct.end(), guest.srt.begin() + 4);
     guest.heap[1] = guest.heap[0];
     auto samplerCode = colorCompareCode;
     samplerCode[9] = 0x20000020u;
@@ -8837,6 +8880,79 @@ void verifyPointerChainImageTable() {
     auto armOffsetRequest = TableRequest(armOffsetCode, userData);
     armOffsetRequest.shader.codeAddress = 0x3b000u;
     expectFailure([&] { static_cast<void>(GetResourcePlan(armOffsetRequest)); }, "GetImageResource dword 0 is not a valid runtime value", "pointer chain image table: a phi whose arms compute their own table offset was planned as a table");
+}
+
+void verifyPointerHopRuntimeHeap() {
+    using namespace ShaderRecompiler;
+    static TableTexture textures[2];
+    alignas(4096) static std::array<std::uint32_t, 16> root{};
+    alignas(4096) static std::array<std::uint32_t, 256u * 4u> records{};
+    alignas(4096) static std::array<std::array<std::uint32_t, 32>, 3> links{};
+    alignas(4096) static std::array<std::array<std::uint32_t, 16>, 3> descriptors{};
+    static std::array<std::uint32_t, 8> keys{};
+    static std::array<std::uint32_t, 4> output{};
+    const auto address = [](const void* pointer) { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pointer)); };
+    const auto keysV = TableV(keys.data(), 0u, static_cast<std::uint32_t>(sizeof(keys)));
+    const auto outputV = TableV(output.data(), 0u, static_cast<std::uint32_t>(sizeof(output)));
+    const auto recordsV = TableV(records.data(), 0u, static_cast<std::uint32_t>(sizeof(records)));
+    std::copy(keysV.begin(), keysV.end(), root.begin());
+    std::copy(outputV.begin(), outputV.end(), root.begin() + 4);
+    std::copy(recordsV.begin(), recordsV.end(), root.begin() + 12);
+    const auto store = [](std::uint32_t* at, std::uint64_t pointer) {
+        at[0] = static_cast<std::uint32_t>(pointer);
+        at[1] = static_cast<std::uint32_t>(pointer >> 32u);
+    };
+    for (std::uint32_t record = 0; record < 3u; record++) {
+        const auto descriptor = TableT(textures[record & 1u].bytes.data(), TableFormat8888UNorm, TableType2D);
+        std::copy(descriptor.begin(), descriptor.end(), descriptors[record].begin());
+        std::copy(descriptor.begin(), descriptor.end(), descriptors[record].begin() + 8);
+        store(records.data() + record * 4u + 2u, address(links[record].data()));
+        store(links[record].data() + 18u, address(descriptors[record].data()));
+    }
+    const std::array<std::uint32_t, 2> userData{static_cast<std::uint32_t>(address(root.data())), static_cast<std::uint32_t>(address(root.data()) >> 32u)};
+    const std::vector<std::uint32_t> indirectCode{0xf4080200u, 0xfa000000u, 0xf4080700u, 0xfa000010u, 0xf4080800u, 0xfa000020u, 0xf4080100u, 0xfa000030u, 0x7e200500u,
+        0x8f108210u, 0xf4200444u, 0x20000000u, 0x8711ff11u, 0x000000ffu, 0x8f128411u, 0xf4240b02u, 0x24000008u, 0xf4040b96u, 0xfa000048u, 0xf40c0917u,
+        0xfa000020u, 0xf09c0f08u, 0x01090000u, 0xe0700000u, 0x80070000u, 0xbf810000u};
+    auto sharedCode = indirectCode;
+    sharedCode.insert(sharedCode.begin() + 21, {0xf40c0c17u, 0x20000000u});
+    sharedCode.insert(sharedCode.end() - 1, {0xf09c0f08u, 0x010c0400u, 0xe0700004u, 0x80070400u});
+    const auto hopMemory = [](const IrResourcePlan& plan) {
+        std::vector<const MemoryInfo*> found;
+        for (const auto& memory : plan.memoryInfo) {
+            if (memory.kind == ResourceKind::ScalarAddress && (memory.offset == 0x48u || memory.offset == 0x4cu)) found.push_back(&memory);
+        }
+        return found;
+    };
+
+    auto indirect = TableRequest(indirectCode, userData);
+    indirect.shader.codeAddress = 0x3c000u;
+    indirect.target.bindlessImages = true;
+    const auto indirectPlan = GetResourcePlan(indirect);
+    require(indirectPlan->info.images.size() == 1u && indirectPlan->descriptorSources.at(indirectPlan->info.images[0].source).tableColumn->indirect, "pointer hop runtime heap: the T# behind the pointer hop was not planned as an indirect column");
+    const auto indirectHops = hopMemory(*indirectPlan);
+    require(!indirectHops.empty() && std::ranges::all_of(indirectHops, [](const MemoryInfo* memory) { return memory->planningOnly; }), "pointer hop runtime heap: a pointer hop without a runtime consumer still reads through BDA");
+    const auto indirectCompiled = CompileTable(indirect);
+    require(indirectCompiled.result && indirectCompiled.result->bindlessHeap, "pointer hop runtime heap: the indirect column was not lowered to the bindless heap");
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+    static_cast<void>(ValidateAndOptimizeSpirv(indirectCompiled.result->spirv, indirect.target.vulkanVersion, indirect.target.spirvVersion));
+#endif
+
+    auto shared = TableRequest(sharedCode, userData);
+    shared.shader.codeAddress = 0x3d000u;
+    shared.target.bindlessImages = true;
+    const auto sharedPlan = GetResourcePlan(shared);
+    require(sharedPlan->info.images.size() == 2u, "pointer hop runtime heap: the indirect and runtime T#s were not planned as two images");
+    const auto columnOf = [&](std::uint32_t image) { return *sharedPlan->descriptorSources.at(sharedPlan->info.images.at(image).source).tableColumn; };
+    const auto first = columnOf(0u);
+    const auto second = columnOf(1u);
+    require((first.indirect && second.dynamic && second.address) || (second.indirect && first.dynamic && first.address), "pointer hop runtime heap: the shared pointer did not feed one indirect and one runtime address column");
+    const auto sharedHops = hopMemory(*sharedPlan);
+    require(!sharedHops.empty() && std::ranges::none_of(sharedHops, [](const MemoryInfo* memory) { return memory->planningOnly; }), "pointer hop runtime heap: a pointer hop feeding runtime heap words was suppressed as planning-only");
+    const auto sharedCompiled = CompileTable(shared);
+    require(sharedCompiled.result && sharedCompiled.result->bindlessHeap, "pointer hop runtime heap: the shared pointer columns were not lowered to the bindless heap");
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+    static_cast<void>(ValidateAndOptimizeSpirv(sharedCompiled.result->spirv, shared.target.vulkanVersion, shared.target.spirvVersion));
+#endif
 }
 
 void verifyWaterfallImageTable() {
@@ -11776,7 +11892,7 @@ void verifyPixelRequestSerialization() {
     for (std::size_t bytes = 0; bytes < 45u; ++bytes) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(requestPrefix(encoded, mappingOffset + bytes))); }, "truncated data", "a truncated pixel mapping, packing, dual-source, alpha-to-coverage, stencil reference export flag, primitive class, layer export, dither or front-face flag, quad pixel mask or quad sample mask was accepted");
     }
-    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUYAAAA=", "NVNQQUsAAAA=", "NVNQQVQAAAA=", "NVNQQVwAAAA=", "NVNQQV4AAAA="}) {
+    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUYAAAA=", "NVNQQUsAAAA=", "NVNQQVQAAAA=", "NVNQQV4AAAA="}) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(unsupported)); }, "serialization version", "an unsupported request version was accepted");
     }
     static constexpr std::string_view version18Request{
@@ -15698,12 +15814,6 @@ void verifyFmaskImageMode() {
     expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)); }, "FMASK requires a direct 32-bit image load", "an incompatible FMASK operation was accepted");
 }
 
-class GcnGuestShaderScope {
-public:
-    GcnGuestShaderScope() { ShaderRecompiler::SetGcnGuestShaders(true); }
-    ~GcnGuestShaderScope() { ShaderRecompiler::SetGcnGuestShaders(false); }
-};
-
 void verifySharedRuntimeImageModes() {
     using namespace ShaderRecompiler;
     ImageResource sampled;
@@ -17884,6 +17994,7 @@ int main(int argc, char** argv) {
             verifySelectedRecordUniformIndex();
             verifyChainedTableOffset();
             verifyPointerChainImageTable();
+            verifyPointerHopRuntimeHeap();
             verifyWaterfallImageTable();
             verifySplitWaterfallImageTable();
             verifyBindlessHeapLowering();
@@ -18024,6 +18135,7 @@ int main(int argc, char** argv) {
         verifyPointerTableOffsetCarry();
         verifyChainedTableOffset();
         verifyPointerChainImageTable();
+        verifyPointerHopRuntimeHeap();
         verifyWaterfallImageTable();
         verifySplitWaterfallImageTable();
         verifyBindlessHeapLowering();

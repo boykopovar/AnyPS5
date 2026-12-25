@@ -44,6 +44,7 @@ enum class RuntimeSwitch : std::size_t {
     NoPendingWriteBlocks,
     VerifyPendingWriteBlocks,
     NoSnapshotDigest,
+    AsyncSubmit,
     NoDigestAliasMemo,
     NoResidentRanges,
     NoHashedRecordIndices,
@@ -54,6 +55,7 @@ enum class RuntimeSwitch : std::size_t {
     KeepInputMirrors,
     NoHtileHiZAfterState,
     NoParallelTableCompare,
+    NoTableCompareSkip,
     Count,
 };
 
