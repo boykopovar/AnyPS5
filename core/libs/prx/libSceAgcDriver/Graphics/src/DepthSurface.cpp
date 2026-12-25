@@ -3778,7 +3778,7 @@ void takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
                 surface.depthMark = std::max(surface.depthMark, owner->depthMark);
             } else {
                 surface.stencilFill = owner->stencilFill;
-                if (surface.target.samples == 1u && surface.target.htileAddress != owner->target.htileAddress && !surface.stencilFill.has_value()) surface.stencilFill = owner->clearStencil;
+                if (surface.target.samples == 1u && surface.htileTarget.htileAddress != owner->htileTarget.htileAddress && !surface.stencilFill.has_value()) surface.stencilFill = owner->clearStencil;
                 surface.stencilMark = std::max(surface.stencilMark, owner->stencilMark);
             }
             if (!created || (aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? surface.depthFill.has_value() : surface.stencilFill.has_value())) surface.pendingClear |= aspect;
@@ -6631,7 +6631,8 @@ bool noteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::siz
     bool completionCandidate = false;
     for (const auto& surface : surfaces()) {
         if (!surface->active->load(std::memory_order_acquire)) continue;
-        if (surface->target.htileAddress != 0u && htileAddress < surface->target.htileAddress + DepthHtileBytes(surface->target) && surface->target.htileAddress < htileAddress + bytes) surface->expanded = false;
+        const auto& htile = surface->htileTarget;
+        if (htile.htileAddress != 0u && htileAddress < htile.htileAddress + DepthHtileBytes(htile) && htile.htileAddress < htileAddress + bytes) surface->expanded = false;
         if (surface->samplingActive && surface->target.htileAddress == htileAddress) {
             const auto& metadata = surface->sampling.initial[1];
             if (surface->target.stencilAddress != 0u) surface->sampling.Refuse("native multisample depth HTILE mask clear of a stencil surface is not implemented");
@@ -6650,7 +6651,7 @@ bool noteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::siz
             existing = true;
             continue;
         }
-        if (!HtileFillCovers(surface->target, htileAddress, bytes)) continue;
+        if (!HtileFillCovers(htile, htileAddress, bytes)) continue;
         if (surface->target.samples != 1u) surface->sampling.Refuse("native multisample depth fast-clear transition is not implemented");
         surface->NoteHtileClear(VK_IMAGE_ASPECT_DEPTH_BIT);
         existing = true;
@@ -7125,7 +7126,8 @@ void NoteDepthMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32
         const auto& target = surface->target;
         const bool touched = std::any_of(surface->sampling.initial.begin(), surface->sampling.initial.end(), [&](const auto& range) { return address < range.address + range.bytes && range.address < address + bytes && planeMappedUnder(surface->active, range, address, bytes); });
         const bool htileUnmapped = surface->samplingActive && surface->sampling.initial.size() > 1u && !planeMappedUnder(surface->active, surface->sampling.initial[1], address, bytes);
-        if (touched || surface->Overlaps(address, bytes) || (target.htileAddress != 0u && address < target.htileAddress + DepthHtileBytes(target) && target.htileAddress < address + bytes && !htileUnmapped)) surface->expanded = false;
+        const auto& htile = surface->htileTarget;
+        if (touched || surface->Overlaps(address, bytes) || (htile.htileAddress != 0u && address < htile.htileAddress + DepthHtileBytes(htile) && htile.htileAddress < address + bytes && !htileUnmapped)) surface->expanded = false;
         if (surface->samplingActive && target.stencilAddress != 0u && !target.htileStencil && target.htileDepthOnly && surface->sampling.initial.size() > 2u) {
             const auto& plane = surface->sampling.initial[2];
             if (address < plane.address + plane.bytes && plane.address < address + bytes && planeMappedUnder(surface->active, plane, address, bytes)) {
@@ -7191,7 +7193,7 @@ void NoteDepthMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32
             surface->sampling.Refuse("native multisample depth metadata fill transition is not implemented");
             if (!HtileFillCovers(target, address, bytes)) surface->htilePartlyFilled = true;
         }
-        if (const auto& htile = surface->htileTarget; HtileFillCovers(htile, address, bytes)) {
+        if (HtileFillCovers(htile, address, bytes)) {
             const VkImageAspectFlags written = VK_IMAGE_ASPECT_DEPTH_BIT | (htile.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
             surface->ForgetClear(written);
             surface->NoteHtileClear(HtileFillClears(pattern, htile.htileStencil));

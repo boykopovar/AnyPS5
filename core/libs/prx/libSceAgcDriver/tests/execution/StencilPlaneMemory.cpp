@@ -144,6 +144,58 @@ void CheckReboundHtile(AgcDriver::VulkanDevice& device, const DepthFastClearHarn
     Require(Holding(stencil, 0x18u) == StencilBytes, "a fill of a depth-only HTILE cleared the stencil of a surface that had stencil in its HTILE before");
 }
 
+void CheckClearOfFormerHtile(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle) {
+    constexpr float Drawn = 0.5f;
+    auto* blocks = static_cast<std::byte*>(AllocateBlocks(DepthBytes + StencilBytes + 2u * Block));
+    auto* depth = reinterpret_cast<float*>(blocks);
+    auto* stencil = reinterpret_cast<std::uint8_t*>(blocks + DepthBytes);
+    auto* htiles = reinterpret_cast<std::uint32_t*>(blocks + DepthBytes + StencilBytes);
+    std::fill(depth, depth + PlaneTexels, 0.0f);
+    Fill(stencil, 0u);
+    std::fill(htiles, htiles + 2u * Block / sizeof(*htiles), 0xffffffffu);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto formerHtile = reinterpret_cast<std::uintptr_t>(htiles);
+    Surface surface{reinterpret_cast<std::uintptr_t>(depth), reinterpret_cast<std::uintptr_t>(stencil), formerHtile, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, swizzle};
+    const DrawOptions write{.depthTest = true, .depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS};
+    Require(Draw(device, shaders, surface, write, PlaneExtent, Colors) == PlaneTexels, "the draw with the first HTILE did not cover the plane");
+    surface.htile = formerHtile + Block;
+    Require(Draw(device, shaders, surface, write, PlaneExtent, Colors) == PlaneTexels, "the draw with the second HTILE did not cover the plane");
+    static_cast<void>(AgcDriver::Graphics::NoteHtileDepthClear(formerHtile, AgcDriver::Graphics::HtileMetadataBytes(PlaneExtent)));
+    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(surface.depth, DepthBytes));
+    device.WaitIdle();
+    Require(std::count(depth, depth + PlaneTexels, Drawn) == static_cast<std::ptrdiff_t>(PlaneTexels), "a shader clear of an HTILE the surface no longer uses cleared its depth");
+}
+
+void CheckStencilClearHandedOver(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle) {
+    constexpr std::uint8_t OwnerClear = 0x22u;
+    constexpr std::uint8_t NextClear = 0x33u;
+    auto* blocks = static_cast<std::byte*>(AllocateBlocks(2u * DepthBytes + StencilBytes + 2u * Block));
+    auto* depth = reinterpret_cast<float*>(blocks);
+    auto* stencil = reinterpret_cast<std::uint8_t*>(blocks + 2u * DepthBytes);
+    auto* htiles = reinterpret_cast<std::uint32_t*>(blocks + 2u * DepthBytes + StencilBytes);
+    const auto htileBytes = AgcDriver::Graphics::HtileMetadataBytes(PlaneExtent);
+    std::fill(depth, depth + 2u * DepthBytes / sizeof(float), 1.0f);
+    Fill(stencil, 0u);
+    std::fill(htiles, htiles + 2u * Block / sizeof(*htiles), 0xffffffffu);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto stencilBase = reinterpret_cast<std::uintptr_t>(stencil);
+    const auto sharedHtile = reinterpret_cast<std::uintptr_t>(htiles);
+    const auto clearedHtile = sharedHtile + Block;
+    const DrawOptions replace{.depthTest = true, .depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .stencilTest = true, .stencil = Stencil(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, 0x18u)};
+    Surface owner{reinterpret_cast<std::uintptr_t>(depth), stencilBase, sharedHtile, true, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, OwnerClear, swizzle};
+    Require(Draw(device, shaders, owner, replace, PlaneExtent, Colors) == PlaneTexels, "the owner's draw with the shared HTILE did not cover the plane");
+    owner.htile = clearedHtile;
+    Require(Draw(device, shaders, owner, replace, PlaneExtent, Colors) == PlaneTexels, "the owner's draw with its own HTILE did not cover the plane");
+    std::fill(htiles + Block / sizeof(*htiles), htiles + (Block + htileBytes) / sizeof(*htiles), 0u);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    AgcDriver::Graphics::NoteDepthMetadataFill(clearedHtile, htileBytes, 0u);
+    const Surface next{owner.depth + DepthBytes, stencilBase, sharedHtile, true, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, NextClear, swizzle};
+    Require(Draw(device, shaders, next, {.depthTest = false, .stencilTest = false}, PlaneExtent, Colors) == PlaneTexels, "the draw of the next surface did not cover the plane");
+    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(stencilBase, StencilBytes));
+    device.WaitIdle();
+    Require(Holding(stencil, OwnerClear) == StencilBytes, "a stencil clear handed to another surface did not keep the clear value of the surface it was made for");
+}
+
 void CheckGuestWriteBeforeRepeatedClears(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle) {
     auto* blocks = static_cast<std::byte*>(AllocateBlocks(DepthBytes + StencilBytes + Block));
     auto* depth = reinterpret_cast<float*>(blocks);
@@ -296,6 +348,8 @@ int main() {
         CheckConsumedStencilClear(*device, shaders, swizzle, true);
         CheckConsumedStencilClear(*device, shaders, swizzle, false);
         CheckReboundHtile(*device, shaders, swizzle);
+        CheckClearOfFormerHtile(*device, shaders, swizzle);
+        CheckStencilClearHandedOver(*device, shaders, swizzle);
         CheckGuestWriteBeforeRepeatedClears(*device, shaders, swizzle);
 
         std::size_t readOnlyFailures = 0;
