@@ -411,6 +411,7 @@ WorkingDirectory& Directories() {
     static auto* state = new WorkingDirectory;
     return *state;
 }
+thread_local const char* g_resolutionBase = nullptr;
 std::optional<std::filesystem::path> ProvidedPath(const WorkingDirectory& state, const std::vector<std::string>& names, const AliasState& aliases) {
     const auto relative = TrimSlashes(JoinNames(names).c_str());
     PathProvider provide = nullptr;
@@ -739,7 +740,7 @@ std::filesystem::path Resolve(WorkingDirectory& state, const char* path, const A
     if (std::filesystem::path input(text); input.has_root_name()) return PathOrRelinkedModule(input, module);
 #endif
     if (text.empty() || text.front() != '/') {
-        const auto current = GuestFileName::FromHost(state.current.lexically_relative(state.root).generic_string());
+        const auto current = g_resolutionBase ? std::string(g_resolutionBase) : GuestFileName::FromHost(state.current.lexically_relative(state.root).generic_string());
         text = (current == "." ? std::string() : current) + "/" + text;
     }
     std::vector<std::string> names;
@@ -992,22 +993,26 @@ extern "C" int CopyGuestString_nid_no_patch(const char* source, std::size_t maxi
     if (source == nullptr) return 14;
     const auto address = reinterpret_cast<std::uintptr_t>(source);
     std::vector<char> bytes;
-    try {
-        bytes.resize(maximum);
-    } catch (const std::bad_alloc&) {
-        return 12;
-    }
     std::size_t offset = 0;
-    while (offset < bytes.size()) {
+    while (offset < maximum) {
         if (address > std::numeric_limits<std::uintptr_t>::max() - offset) return 14;
         const auto current = address + offset;
         const auto pageRemaining = HostPageSize() - current % HostPageSize();
-        const auto count = std::min(pageRemaining, bytes.size() - offset);
+        const auto count = std::min(pageRemaining, maximum - offset);
+        try {
+            bytes.resize(offset + count);
+        } catch (const std::bad_alloc&) {
+            return 12;
+        } catch (const std::length_error&) {
+            return 12;
+        }
         if (!CopyGuestBytes(bytes.data() + offset, reinterpret_cast<const void*>(current), count)) return 14;
         if (const auto* end = static_cast<const char*>(std::memchr(bytes.data() + offset, 0, count))) {
             try {
                 destination.assign(bytes.data(), static_cast<std::size_t>(end - bytes.data()));
             } catch (const std::bad_alloc&) {
+                return 12;
+            } catch (const std::length_error&) {
                 return 12;
             }
             return 0;
@@ -1279,6 +1284,10 @@ extern "C" void BlockPathAlias_nid_no_patch(const char* guestPrefix) {
     aliases.blocked.push_back(prefix);
 }
 
+extern "C" const char* SetResolutionBase_nid_no_patch(const char* base) noexcept {
+    return std::exchange(g_resolutionBase, base);
+}
+
 static std::filesystem::path ResolveLocked(const char* path, ModuleLookup module, bool archived) {
     if (!path) { APS5_INVALID_ARG_EX; }
     if (archived) AppArchiveReady_nid_no_patch();
@@ -1337,6 +1346,20 @@ static bool GuestConfinedPath(const std::filesystem::path& directory, const std:
     }
     return true;
 }
+
+#ifndef _WIN32
+extern "C" bool InsideApp0_nid_no_patch(const std::filesystem::path& directory) {
+    const RestoreErrno restore;
+    std::error_code error;
+    const auto app0 = std::filesystem::weakly_canonical(ResolveDiskPath_nid_no_patch("/app0"), error);
+    if (error || app0.empty()) return false;
+    const auto canonical = std::filesystem::weakly_canonical(directory, error);
+    if (error) return false;
+    const auto relative = canonical.lexically_relative(app0);
+    return !relative.empty() && *relative.begin() != "..";
+}
+#endif
+
 extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& directory, const char* path, std::filesystem::path& resolved) {
     const RestoreErrno restore;
     try {
