@@ -2809,6 +2809,16 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
         set_tests_properties(guest_dup PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
+    add_test_executable(guest_null_device_tests ${LIBS_INCLUDE_DIR}/tests/GuestNullDevice.cpp)
+    target_include_directories(guest_null_device_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_null_device_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_null_device_tests)
+    add_test(NAME guest_null_device COMMAND guest_null_device_tests)
+    set_tests_properties(guest_null_device PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_null_device PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
     add_test_executable(guest_kqueue_tests ${LIBS_INCLUDE_DIR}/tests/GuestKqueue.cpp)
     target_include_directories(guest_kqueue_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_kqueue_tests PRIVATE libkernel libc)

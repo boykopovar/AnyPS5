@@ -79,9 +79,20 @@ static std::optional<GuestFileMode> ParseFileMode(std::string_view mode) {
 }
 
 #ifdef _WIN32
+static const std::filesystem::path NullDevicePath = "NUL";
+#else
+static const std::filesystem::path NullDevicePath = "/dev/null";
+#endif
+
+static bool IsNullDevicePath(std::string_view path) {
+    return path == "/dev/null";
+}
+
+#ifdef _WIN32
 static constexpr DWORD AppendOnlyAccess = FILE_GENERIC_WRITE & ~FILE_WRITE_DATA;
 
 static std::optional<std::wstring> HostOpenName(const std::filesystem::path& path) {
+    if (path == NullDevicePath) return path.native();
     std::error_code pathError;
     const auto resolved = NativeVerbatimPath_nid_no_patch(path, pathError);
     if (pathError) { errno = pathError.default_error_condition().value(); return std::nullopt; }
@@ -97,6 +108,7 @@ static int OpenNativeDescriptor(const std::filesystem::path& path, const std::st
     const DWORD desired = update ? GENERIC_READ | writes : access == 'r' ? GENERIC_READ : writes;
     const DWORD disposition = access == 'r' ? OPEN_EXISTING
         : nativeMode.find('x') != std::string::npos ? CREATE_NEW : access == 'w' ? CREATE_ALWAYS : OPEN_ALWAYS;
+    if (disposition == CREATE_NEW && path == NullDevicePath) { errno = EEXIST; return -1; }
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
     const auto filename = HostOpenName(path);
     if (!filename) return -1;
@@ -480,12 +492,6 @@ static bool IsRandomDevicePath(std::string_view path) {
     return path == "/dev/random" || path == "/dev/urandom";
 }
 
-#ifdef _WIN32
-static const std::filesystem::path NullDevicePath = "NUL";
-#else
-static const std::filesystem::path NullDevicePath = "/dev/null";
-#endif
-
 static std::FILE* OpenNullDevice() {
     return std::fopen(NullDevicePath.string().c_str(), "rb");
 }
@@ -645,7 +651,9 @@ FileStream* APS5_VABI freopen_nid_postfix(const char* filename, const char* mode
             return stream;
         }
         std::filesystem::path path;
-        if (const int error = *filename ? ResolvePathError_nid_no_patch(filename, path) : 2) {
+        const bool nullDevice = IsNullDevicePath(filename);
+        if (nullDevice) path = NullDevicePath;
+        else if (const int error = *filename ? ResolvePathError_nid_no_patch(filename, path) : 2) {
             if (stream->IsHostStandard()) stream->Detach();
             else if (stream->IsOpen()) static_cast<void>(stream->CloseNativeUnderGate_nid_no_patch());
             RetireFileStream_nid_no_patch(stream);
@@ -679,7 +687,7 @@ FileStream* APS5_VABI freopen_nid_postfix(const char* filename, const char* mode
 #endif
         if (reopened) {
             if (parsed->append) static_cast<void>(std::fseek(stream->GetHandle(), 0, SEEK_END));
-            if (!path.empty() && parsed->writes) RecordWrittenPath_nid_no_patch(path);
+            if (!path.empty() && parsed->writes && !nullDevice) RecordWrittenPath_nid_no_patch(path);
             PublishFileStreamReopen_nid_no_patch(stream, *reservation);
             cleanup.committed = true;
             return stream;
@@ -782,9 +790,11 @@ FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) 
         return stream.release();
     }
     std::filesystem::path fpath;
-    if (const int error = *filename ? ResolvePathError_nid_no_patch(filename, fpath, false, true) : 2) { errno = error; return nullptr; }
+    const bool nullDevice = IsNullDevicePath(filename);
+    if (nullDevice) fpath = NullDevicePath;
+    else if (const int error = *filename ? ResolvePathError_nid_no_patch(filename, fpath, false, true) : 2) { errno = error; return nullptr; }
     if (const auto archived = OpenArchivedStream(fpath, *parsed)) return *archived;
-    if (parsed->native.front() != 'r')
+    if (parsed->native.front() != 'r' && !nullDevice)
         if (const int error = AppArchiveCreateError_nid_no_patch(fpath)) { errno = error; return nullptr; }
     std::unique_ptr<std::FILE, int (*)(std::FILE*)> handle(OpenNative(fpath, parsed->native), std::fclose);
     if (!handle) {
@@ -803,7 +813,7 @@ FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) 
     }
     // APS5_LOG_OUT("success: \"%s\"", abs_path.c_str());
     if (parsed->append) static_cast<void>(std::fseek(handle.get(), 0, SEEK_END));
-    if (parsed->writes) RecordWrittenPath_nid_no_patch(fpath);
+    if (parsed->writes && !nullDevice) RecordWrittenPath_nid_no_patch(fpath);
     auto preallocatedGate = std::make_shared<FileStreamGate>();
     auto stream = std::make_unique<FileStream>(handle.get(), true, FileStream::Registration::Deferred);
     stream->Register_nid_no_patch(std::move(preallocatedGate));
