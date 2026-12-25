@@ -1757,6 +1757,22 @@ void skipsLeavesEnteredFromAnotherExecutableSegment() {
     for (const auto& site : sites) require(site.Address >= Base + 11, "a leaf that code in another executable segment jumps into midway was framed");
 }
 
+void keepsJumpsFromAnotherExecutableSegmentToANestedFdeOutOfPatches() {
+    constexpr std::uint64_t Nested = 4;
+    std::vector<std::uint8_t> bytes{0x55, 0x48, 0x89, 0xe5, 0x48, 0x89, 0x7d, 0xf8, 0x48, 0x8b, 0x45, 0xf8, 0x5d, 0xc3};
+    const auto leafEnd = Base + bytes.size();
+    bytes.resize(0x20, 0xcc);
+    const std::vector<std::uint8_t> other{0x48, 0x89, 0x7c, 0x24, 0xf8, 0xe9, 0xfa, 0xef, 0xff, 0xff};
+    append(bytes, other);
+    bytes.resize(0x40, 0xcc);
+    const std::vector<Domain::ProgramHeader> segments{{1, 5, 0, Base, Base, 0x20, 0x20, 16}, {1, 5, 0x20, Base + 0x1000, Base + 0x1000, 0x20, 0x20, 16}};
+    const std::vector<Codegen::RedZoneFunction> functions{{Base, leafEnd}, {Base + Nested, leafEnd}, {Base + 0x1000, Base + 0x1000 + other.size()}};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(bytes, segments, functions, {}, report, displacements);
+    for (const auto& site : sites) require(site.Address >= Base + Nested || site.Address + site.Length <= Base + Nested, "a patch covers a nested function that code in another executable segment jumps to");
+}
+
 int main() {
     try {
         framesRedZoneLeaf();
@@ -1844,6 +1860,7 @@ int main() {
         skipsLeavesThatCodeInADataRangeInsideAnFdeBranchesInto();
         framesLeavesInASegmentWhoseEndWrapsTheAddressSpace();
         skipsLeavesEnteredFromAnotherExecutableSegment();
+        keepsJumpsFromAnotherExecutableSegmentToANestedFdeOutOfPatches();
         skipsPartsOfSplitFunctionsThatAJumpTableEntersMidway();
         readsAWholeJumpTableWhenTheBoundComparesAnotherRegister();
         readsPastAJumpTableEntryIntoAPartThatJumpsBack();

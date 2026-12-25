@@ -1047,8 +1047,9 @@ void frameSegment(
     std::optional<std::uint8_t> comparedRegister;
     std::optional<std::uint64_t> bound;
     std::set<std::uint8_t> boundCopies;
+    const auto targetsFromOtherSegments = targets;
     const auto collectTargets = [&](const bool tolerant) {
-        targets.clear();
+        targets = targetsFromOtherSegments;
         decodedGaps.clear();
         decodedTo = 0;
         reserved.clear();
