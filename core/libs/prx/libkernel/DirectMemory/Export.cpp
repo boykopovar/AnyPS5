@@ -113,19 +113,27 @@ struct NamedRange {
  std::string name;
 };
 
-std::mutex g_rangeNameLock;
-std::map<uintptr_t, NamedRange> g_rangeNames;
+struct RangeNameState {
+ std::mutex lock;
+ std::map<uintptr_t, NamedRange> names;
+};
+
+RangeNameState& RangeNames() {
+ static auto* state = new RangeNameState;
+ return *state;
+}
 
 void EraseRangeNames(uintptr_t start, uintptr_t end) {
- auto it = g_rangeNames.lower_bound(start);
- if (it != g_rangeNames.begin() && std::prev(it)->second.end > start) --it;
- while (it != g_rangeNames.end() && it->first < end) {
-  if (it->second.end > end) g_rangeNames.emplace(end, NamedRange{it->second.end, it->second.name});
+ auto& names = RangeNames().names;
+ auto it = names.lower_bound(start);
+ if (it != names.begin() && std::prev(it)->second.end > start) --it;
+ while (it != names.end() && it->first < end) {
+  if (it->second.end > end) names.emplace(end, NamedRange{it->second.end, it->second.name});
   if (it->first < start) {
    it->second.end = start;
    ++it;
   } else {
-   it = g_rangeNames.erase(it);
+   it = names.erase(it);
   }
  }
 }
@@ -160,9 +168,9 @@ int NameVirtualRange(const void* addr, uint64_t len, std::string name) {
  const auto start = reinterpret_cast<uintptr_t>(addr);
  if (!addr || len == 0 || len > UINTPTR_MAX - start) return SCE_KERNEL_ERROR_EINVAL;
  GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
- std::lock_guard lock(g_rangeNameLock);
+ std::lock_guard lock(RangeNames().lock);
  EraseRangeNames(start, start + len);
- g_rangeNames.emplace(start, NamedRange{start + len, std::move(name)});
+ RangeNames().names.emplace(start, NamedRange{start + len, std::move(name)});
  return 0;
 }
 
@@ -186,9 +194,9 @@ static int WriteMapSlot(void** addr, void* mapped) {
 }
 
 void ApplyRangeName(uintptr_t address, VirtualQueryInfo* info) {
- std::lock_guard lock(g_rangeNameLock);
- auto next = g_rangeNames.upper_bound(address);
- if (next != g_rangeNames.begin()) {
+ std::lock_guard lock(RangeNames().lock);
+ auto next = RangeNames().names.upper_bound(address);
+ if (next != RangeNames().names.begin()) {
   const auto containing = std::prev(next);
   if (address < containing->second.end) {
    info->start = std::max<uintptr_t>(info->start, containing->first);
@@ -198,7 +206,7 @@ void ApplyRangeName(uintptr_t address, VirtualQueryInfo* info) {
   }
   info->start = std::max<uintptr_t>(info->start, containing->second.end);
  }
- if (next != g_rangeNames.end()) info->end = std::min<uintptr_t>(info->end, next->first);
+ if (next != RangeNames().names.end()) info->end = std::min<uintptr_t>(info->end, next->first);
 }
 
 void ReleaseClaimedDirectMemory(int64_t start, size_t len) {
@@ -321,7 +329,7 @@ void ReleaseFlexibleMappingRange(std::uintptr_t address, size_t len) {
 }
 
 void DropRangeNames(std::uintptr_t address, size_t len) {
- std::lock_guard lock(g_rangeNameLock);
+ std::lock_guard lock(RangeNames().lock);
  EraseRangeNames(address, address + len);
 }
 
@@ -512,7 +520,7 @@ int APS5_VABI sceKernelMunmap(uint64_t vaddr, size_t len) {
  if (result == 0) {
   _releaseFlexible(static_cast<uintptr_t>(vaddr), len);
   ForgetLockedRange(static_cast<uintptr_t>(vaddr), end);
-  std::lock_guard lock(g_rangeNameLock);
+  std::lock_guard lock(RangeNames().lock);
   EraseRangeNames(static_cast<uintptr_t>(vaddr), end);
  }
  return result;
@@ -783,7 +791,7 @@ int APS5_VABI sceKernelClearVirtualRangeName(const void* addr, uint64_t len) {
  if (!RangeNameBoundsValid(start, len)) return SCE_KERNEL_ERROR_EINVAL;
  if (len == 0) return 0;
  GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
- std::lock_guard lock(g_rangeNameLock);
+ std::lock_guard lock(RangeNames().lock);
  EraseRangeNames(start, start + len);
  return 0;
 }
