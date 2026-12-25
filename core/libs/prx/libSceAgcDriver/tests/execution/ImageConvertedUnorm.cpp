@@ -1,6 +1,8 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
@@ -22,7 +24,9 @@
 #include <cstring>
 #include <iostream>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -38,6 +42,7 @@ constexpr std::uint32_t UnormFormat = 30;
 constexpr std::uint32_t UintFormat = 34;
 constexpr std::uint32_t FloatFormat = 43;
 constexpr std::uint32_t NativeFloatFormat = 36;
+constexpr std::uint32_t AlphaFloatFormat = 131;
 constexpr std::size_t FloatOffset = 40960;
 constexpr std::size_t Float36Offset = 45056;
 constexpr std::uint32_t SwizzleXYZ1 = 0x3acu;
@@ -46,6 +51,8 @@ constexpr std::uint32_t SwizzleZYX1 = 0x32eu;
 constexpr std::uint32_t SwizzleX011 = 0x244u;
 constexpr std::uint32_t SwizzleYXZ1 = 0x3a5u;
 constexpr std::uint32_t SwizzleXYZW = 0xfacu;
+constexpr std::uint32_t SwizzleWZYX = 0x977u;
+constexpr std::uint32_t SwizzleX01W = 0xe44u;
 constexpr std::uint32_t D16 = 0x80000000u;
 constexpr std::uint32_t DivisionUlps = 3;
 constexpr std::size_t BlockBytes = 65536;
@@ -102,12 +109,33 @@ constexpr std::array<std::uint32_t, 13> SampleAtCode(std::uint32_t step, std::ui
     };
 }
 
+constexpr std::array<std::uint32_t, 23> LoadSampleCode() {
+    std::array<std::uint32_t, 23> code{};
+    const auto load = LoadCode(0xfu, 0u);
+    const auto sample = SamplerCode(0xf09c0f08u);
+    std::copy(load.begin(), load.end() - 1, code.begin());
+    std::copy(sample.begin(), sample.end(), code.begin() + load.size() - 1u);
+    return code;
+}
+
 alignas(256) constexpr std::array<std::uint32_t, 10> RoundTrip{
     0x7e080218u, 0x343c0885u, 0x4a3c3d00u, 0x7e3e0280u, 0xf0001708u, 0x00010a1eu, 0xbf8c3f70u, 0xf0201708u,
     0x00040a1eu, 0xbf810000u,
 };
 
 alignas(256) constexpr auto LoadXyzw = LoadCode(0xfu, 0u);
+alignas(256) constexpr auto LoadPck = [] {
+    auto code = LoadCode(0x1u, 0u);
+    code[9] = 0xf0081108u;
+    return code;
+}();
+alignas(256) constexpr auto GetLod = SamplerCode(0xf1800308u);
+alignas(256) constexpr auto GatherHorizontal = SamplerCode(0xf1840108u);
+alignas(256) constexpr auto AtomicAdd = [] {
+    auto code = StoreCode(0x1u, 0u);
+    code[6] = 0xf0440108u;
+    return code;
+}();
 alignas(256) constexpr auto LoadXyz = LoadCode(0x7u, 0u);
 alignas(256) constexpr auto LoadXy = LoadCode(0x3u, 0u);
 alignas(256) constexpr auto LoadD16 = LoadCode(0xfu, D16);
@@ -117,6 +145,7 @@ alignas(256) constexpr auto StoreXz = StoreCode(0x5u, 0u);
 alignas(256) constexpr auto StoreD16 = StoreCode(0x7u, D16);
 alignas(256) constexpr auto StoreXzD16 = StoreCode(0x5u, D16);
 alignas(256) constexpr auto SampleLz = SamplerCode(0xf09c0f08u);
+alignas(256) constexpr auto LoadSample = LoadSampleCode();
 alignas(256) constexpr auto SampleAt = SampleAtCode(SampleStep, SampleStart);
 alignas(256) constexpr auto SampleWrapped = SampleAtCode(SampleStep, WrappedStart);
 alignas(256) constexpr auto SampleOffGrid = SampleAtCode(OffGridStep, SampleStart);
@@ -234,6 +263,15 @@ std::uint32_t StoreField(std::uint32_t bits, std::uint32_t maximum) {
     return static_cast<std::uint32_t>(std::nearbyint(static_cast<double>(value) * maximum));
 }
 
+std::uint32_t Packed16StoreField(std::uint32_t bits, std::uint32_t maximum) {
+    const auto value = std::bit_cast<float>(bits);
+    if (!(value > 0.0f)) return 0u;
+    if (value >= 1.0f) return maximum;
+    const auto product = static_cast<double>(value) * static_cast<double>(maximum);
+    const auto floored = std::floor(product);
+    return static_cast<std::uint32_t>(floored) + (product - floored >= 0.5 ? 1u : 0u);
+}
+
 void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::array<std::uint32_t, 8>& texture, const std::array<std::uint32_t, 4>& extra, std::uint32_t groups, const std::array<std::uint32_t, 8>& target = {}) {
     Output.fill(0xdeadbeefu);
     std::vector<std::uint32_t> userData(24, 0u);
@@ -283,7 +321,7 @@ void CheckRoundTrip(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
     }
 }
 
-void CheckStore(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::span<const std::uint32_t> code, std::uint32_t dmask, const std::string& what, bool d16 = false) {
+void CheckStore(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::span<const std::uint32_t> code, std::uint32_t dmask, const std::string& what, bool d16 = false, std::uint32_t swizzle = SwizzleXYZ1) {
     std::fill(texels, texels + Threads * 4u, static_cast<std::uint8_t>(0xa5u));
     Input.fill(0u);
     std::array<std::uint32_t, Threads> expected{};
@@ -302,7 +340,7 @@ void CheckStore(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::span
             expected[tid] |= StoreField(d16 ? HalfToFloatBits(values[component]) : values[component], component == 2u ? 1023u : 2047u) << (component * 11u);
         }
     }
-    Run(device, code, TextureDescriptor(texels, UnormFormat, SwizzleXYZ1, Threads), BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u)), 1);
+    Run(device, code, TextureDescriptor(texels, UnormFormat, swizzle, Threads), BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u)), 1);
     AgcDriver::Graphics::StorageTexture::FlushPending(reinterpret_cast<std::uintptr_t>(texels), Threads * 4u, nullptr, "test");
     device.WaitIdle();
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
@@ -689,7 +727,7 @@ std::uint32_t UnsignedTexel(std::uint32_t index, const UnsignedPackedLayout& lay
 Expected UnsignedSelected(std::uint32_t texel, const UnsignedPackedLayout& layout, std::uint32_t selector) {
     if (selector == 0u) return {0u, 0u};
     if (selector == 1u) return {layout.unorm ? 0x3f800000u : 1u, 0u};
-    const auto channel = selector - 4u;
+    const auto channel = (selector - 4u) % layout.components;
     const auto maximum = (1u << layout.widths[channel]) - 1u;
     const auto field = (texel >> layout.offsets[channel]) & maximum;
     if (!layout.unorm) return {field, 0u};
@@ -743,11 +781,21 @@ void CheckUnsignedPacked32(AgcDriver::VulkanDevice& device, std::uint8_t* texels
             }
         }
     }
-    if (layout.unorm && layout.components == 3u) RequireRefused(device, LoadXyzw, texels, SwizzleXYZW, {}, "channel the converted image format does not have", label + " missing W", format);
+    if (layout.components == 3u) {
+        Run(device, LoadXyzw, TextureDescriptor(texels, format, SwizzleXYZW, LoadWidth), {}, LoadGroups);
+        check(SwizzleXYZW, 0xfu, "load of the missing W through an identity DST_SEL");
+        Run(device, LoadXy, TextureDescriptor(texels, format, SwizzleXYZW, LoadWidth), {}, LoadGroups);
+        check(SwizzleXYZW, 0x3u, "load DMASK through an identity DST_SEL that selects the missing W");
+    }
+    if (layout.unorm && layout.components == 3u) {
+        RequireRefused(device, LoadXyzw, texels, 7u | (5u << 3u) | (6u << 6u) | (4u << 9u), {}, "selects a channel the converted image format does not have", label + " missing W through a DST_SEL that is not the identity", format);
+        RequireRefused(device, sampleCenters[0], texels, SwizzleXYZW, PointSampler, "selects a channel the converted image format does not have", label + " sample of the missing W through an identity DST_SEL", format);
+        RequireRefused(device, LoadSample, texels, SwizzleXYZW, PointSampler, "selects a channel the converted image format does not have", label + " load and sample of one image through an identity DST_SEL", format);
+    }
     alignas(256) static constexpr auto storeAll = StoreCode(0xfu, 0u);
-    for (std::uint32_t pass = 0u; pass < 4u; ++pass) {
-        const auto swizzle = pass == 2u ? reverse : identity;
-        const auto mask = pass == 3u ? 0x5u : 0xfu;
+    for (std::uint32_t pass = 0u; pass < (layout.components == 3u ? 5u : 4u); ++pass) {
+        const auto swizzle = pass == 2u ? reverse : pass == 4u ? SwizzleXYZW : identity;
+        const auto mask = pass == 3u ? 0x5u : pass == 4u ? 0x7u : 0xfu;
         auto* target = texels + StoreOffset;
         std::fill(target - 256u, target + Threads * 4u + 256u, static_cast<std::uint8_t>(0xa5u));
         std::array<std::uint32_t, Threads> expected{};
@@ -761,13 +809,13 @@ void CheckUnsignedPacked32(AgcDriver::VulkanDevice& device, std::uint8_t* texels
                 const auto value = UnsignedSelected(raw, layout, selector);
                 Input[tid * 4u + slot++] = value.bits;
                 if (selector >= 4u) {
-                    const auto field = selector - 4u;
+                    const auto field = (selector - 4u) % layout.components;
                     const auto maximum = (1u << layout.widths[field]) - 1u;
                     expected[tid] |= (layout.unorm ? StoreField(value.bits, maximum) : value.bits & maximum) << layout.offsets[field];
                 }
             }
         }
-        Run(device, mask == 0x5u ? StoreXz : storeAll, TextureDescriptor(target, format, swizzle, Threads), BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u)), 1u);
+        Run(device, mask == 0x5u ? StoreXz : mask == 0x7u ? StoreXyz : storeAll, TextureDescriptor(target, format, swizzle, Threads), BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u)), 1u);
         AgcDriver::Graphics::StorageTexture::FlushPending(reinterpret_cast<std::uintptr_t>(target), Threads * 4u, nullptr, "test");
         device.WaitIdle();
         for (std::uint32_t tid = 0u; tid < Threads; ++tid) {
@@ -811,8 +859,10 @@ void CheckPacked16(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::u
     alignas(256) static constexpr auto store = StoreCode(0xfu, 0u);
     auto* written = texels + StoreOffset;
     alignas(256) static constexpr auto storeHalf = StoreCode(0xfu, D16);
-    constexpr std::array halfValues{0x0000u, 0x3c00u, 0x3800u, 0x3400u, 0xbc00u, 0x4000u, 0x7c00u, 0x7e00u};
-    constexpr std::array halfFloats{0.0f, 1.0f, 0.5f, 0.25f, -1.0f, 2.0f, INFINITY, NAN};
+    const bool tiesUp = format == 133u || format == 134u || format == 136u;
+    const std::array halfwayInputs{std::nextafter(0.5f, 0.0f), 0.5f, std::nextafter(0.5f, 1.0f)};
+    constexpr std::array halfValues{0x0000u, 0x3c00u, 0x3800u, 0x3400u, 0xbc00u, 0x4000u, 0x7c00u, 0x7e00u, 0x37ffu, 0x3801u};
+    constexpr std::array halfFloats{0.0f, 1.0f, 0.5f, 0.25f, -1.0f, 2.0f, INFINITY, NAN, 0.499755859375f, 0.50048828125f};
     for (std::uint32_t pass = 0; pass < 5u; ++pass) {
         std::fill_n(written - 16, Threads * 2u + 32u, std::uint8_t{0xa5});
         const auto swizzle = pass == 3u ? SwizzleZYX1 : SwizzleXYZW;
@@ -825,6 +875,9 @@ void CheckPacked16(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::u
                 if (((dmask >> component) & 1u) == 0u) continue;
                 auto value = StoreValues[(tid + component * 3u + pass * 4u) % StoreValues.size()];
                 if (tid == 0u) value = std::bit_cast<std::uint32_t>(pass == 0u ? std::array{1.0f, 0.5f, 0.25f, 1.0f}[component] : std::array{0.25f, 1.0f, 0.5f, 0.0f}[component]);
+                if (pass == 0u && tid > 0u && tid <= halfwayInputs.size() && widths[component] == 1u) {
+                    value = std::bit_cast<std::uint32_t>(halfwayInputs[tid - 1u]);
+                }
                 if (pass == 2u) {
                     const auto index = (tid + component * 3u) % halfValues.size();
                     value = std::bit_cast<std::uint32_t>(halfFloats[index]);
@@ -834,7 +887,12 @@ void CheckPacked16(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::u
                 }
                 ++slot;
                 const auto selected = (swizzle >> (component * 3u)) & 7u;
-                if (selected >= 4u && widths[selected - 4u] != 0u) expected[tid] |= static_cast<std::uint16_t>(StoreField(value, (1u << widths[selected - 4u]) - 1u) << offsets[selected - 4u]);
+                if (selected >= 4u && widths[selected - 4u] != 0u) {
+                    const auto field = selected - 4u;
+                    const auto maximum = (1u << widths[field]) - 1u;
+                    const auto stored = tiesUp ? Packed16StoreField(value, maximum) : StoreField(value, maximum);
+                    expected[tid] |= static_cast<std::uint16_t>(stored << offsets[field]);
+                }
             }
         }
         auto* reference = texels + FloatOffset;
@@ -851,8 +909,298 @@ void CheckPacked16(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::u
         AgcDriver::Graphics::StorageTexture::FlushPending(reinterpret_cast<std::uintptr_t>(written), Threads * 2u, nullptr, "test");
         device.WaitIdle();
         Require(std::all_of(written - 16, written, [](auto byte) { return byte == 0xa5; }) && std::all_of(written + Threads * 2u, written + Threads * 2u + 16u, [](auto byte) { return byte == 0xa5; }), "packed image_store changed guard bytes");
-        Require(std::memcmp(written, expected.data(), Threads * 2u) == 0, "packed image_store write-back differs for format " + std::to_string(format));
+        for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+            std::uint16_t actual = 0;
+            std::memcpy(&actual, written + tid * 2u, sizeof(actual));
+            Require(actual == expected[tid], "packed image_store write-back differs for format " + std::to_string(format) +
+                        ", pass " + std::to_string(pass) + ", lane " + std::to_string(tid) +
+                        ": got " + std::to_string(actual) + ", expected " + std::to_string(expected[tid]));
+        }
     }
+}
+
+AgcDriver::Graphics::GuestTextureResource PackedClearDescriptor(std::uint8_t* data, std::uint32_t format, std::uint32_t height = 128u) {
+    using namespace AgcDriver::Graphics;
+    GuestTextureResource descriptor{};
+    descriptor.baseAddress = reinterpret_cast<std::uintptr_t>(data);
+    descriptor.width = 256;
+    descriptor.height = height;
+    descriptor.mipCount = 1;
+    descriptor.tileMode = TextureTileMode::kLinear;
+    descriptor.dimension = TextureDimension::k2D;
+    descriptor.format = format;
+    return descriptor;
+}
+
+void CheckPacked16Clear(const AgcDriver::Graphics::Context& context, AgcDriver::Graphics::Recorder& recorder,
+    AgcDriver::Graphics::StorageTexture& texture, const std::uint8_t* data, std::size_t bytes) {
+    using namespace AgcDriver::Graphics;
+    constexpr std::uint32_t word = 0xd543d543u;
+    constexpr std::array pattern{word, word, word, word};
+    const char* refusal = nullptr;
+    const bool cleared = texture.FillClear(pattern, StorageTexture::WholeImage, refusal);
+    Require(cleared, refusal != nullptr ? refusal : "the packed storage image could not be cleared");
+    texture.WriteBack();
+    recorder.Submit();
+    Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "wait for packed storage clear");
+    for (std::size_t offset = 0; offset < bytes; offset += sizeof(word)) {
+        std::uint32_t actual;
+        std::memcpy(&actual, data + offset, sizeof(actual));
+        Require(actual == word, "packed image clear changed the texel bytes for format " + std::to_string(texture.Descriptor().format) + " at " + std::to_string(offset));
+    }
+}
+
+void CheckPacked16Clear(AgcDriver::VulkanDevice& device, std::uint32_t format) {
+    using namespace AgcDriver::Graphics;
+    GuestBlock block;
+    std::fill_n(block.Data(), BlockBytes, std::uint8_t{0x5a});
+    const auto context = device.graphicsContext();
+    Recorder recorder(context);
+    recorder.Activate();
+    const auto texture = StorageTexture::Create(context, *context.detiler, PackedClearDescriptor(block.Data(), format), 0);
+    CheckPacked16Clear(context, recorder, *texture, block.Data(), BlockBytes);
+}
+
+constexpr VkFormat PackedTestFormat = VK_FORMAT_A1R5G5B5_UNORM_PACK16;
+constexpr VkImageCreateFlags PackedTestFlags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+enum class PackedStorageCase { Fallback, Refuse, Portability, MipExtent, UintOnly };
+struct PackedStorageCreateIntercept {};
+
+struct PackedStorageProbe {
+    VkPhysicalDevice physical = VK_NULL_HANDLE;
+    PFN_vkGetPhysicalDeviceFormatProperties features = nullptr;
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 query = nullptr;
+    PFN_vkGetDeviceProcAddr deviceProc = nullptr;
+    VkImageUsageFlags usage = 0;
+    bool acceptNative = false;
+    bool uintOnly = false;
+    bool refuseFallback = false;
+    bool refuseCreation = false;
+    bool useList = false;
+    std::uint32_t mipLimit = 0;
+    std::uint32_t expectedInterceptedMips = 0;
+    std::uint32_t nativeQueries = 0;
+    std::uint32_t fallbackQueries = 0;
+    std::uint32_t creations = 0;
+    VkImage image = VK_NULL_HANDLE;
+    std::vector<VkFormat> views;
+};
+
+PackedStorageProbe packedStorageProbe;
+
+VKAPI_ATTR void VKAPI_CALL ProbePackedStorageFeatures(VkPhysicalDevice, VkFormat format, VkFormatProperties* properties) {
+    const auto& probe = packedStorageProbe;
+    probe.features(probe.physical, format, properties);
+    constexpr VkFormatFeatureFlags copies = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    if (probe.uintOnly && format == VK_FORMAT_R5G5B5A1_UNORM_PACK16) properties->optimalTilingFeatures &= ~copies;
+    if (probe.refuseFallback && format == PackedTestFormat) properties->optimalTilingFeatures |= copies | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    if (probe.refuseFallback && format == VK_FORMAT_R16_UINT) properties->optimalTilingFeatures |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+}
+
+void CheckPackedFormatList(const void* chain, bool expected) {
+    Require((chain != nullptr) == expected, "packed storage query or creation used the wrong view-list mode");
+    if (chain == nullptr) return;
+    const auto& list = *static_cast<const VkImageFormatListCreateInfo*>(chain);
+    Require(list.sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO && list.viewFormatCount == 2, "packed storage has the wrong view list");
+    const std::span formats(list.pViewFormats, list.viewFormatCount);
+    Require(std::ranges::find(formats, PackedTestFormat) != formats.end() && std::ranges::find(formats, VK_FORMAT_R16_UINT) != formats.end(),
+        "packed storage view list lacks its original or backing format");
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL ProbePackedStorageFormat(VkPhysicalDevice, const VkPhysicalDeviceImageFormatInfo2* requested,
+    VkImageFormatProperties2* properties) {
+    auto& probe = packedStorageProbe;
+    Require(requested->type == VK_IMAGE_TYPE_2D && requested->tiling == VK_IMAGE_TILING_OPTIMAL &&
+        requested->usage == probe.usage && requested->flags == PackedTestFlags, "packed storage query changed the creation parameters");
+    if (requested->format == PackedTestFormat) {
+        ++probe.nativeQueries;
+        CheckPackedFormatList(requested->pNext, false);
+        return probe.acceptNative ? probe.query(probe.physical, requested, properties) : VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    Require(requested->format == VK_FORMAT_R16_UINT, "packed storage queried an unexpected fallback");
+    ++probe.fallbackQueries;
+    CheckPackedFormatList(requested->pNext, probe.useList);
+    if (probe.refuseFallback) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    const auto result = probe.query(probe.physical, requested, properties);
+    if (result == VK_SUCCESS && probe.mipLimit != 0) properties->imageFormatProperties.maxMipLevels = std::min(properties->imageFormatProperties.maxMipLevels, probe.mipLimit);
+    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL ProbePackedStorageCreate(VkDevice device, const VkImageCreateInfo* info, const VkAllocationCallbacks* allocator, VkImage* image) {
+    auto& probe = packedStorageProbe;
+    ++probe.creations;
+    Require(!probe.refuseCreation && info->format == (probe.acceptNative ? PackedTestFormat : VK_FORMAT_R16_UINT) && info->usage == probe.usage && info->flags == PackedTestFlags,
+        "packed storage created an image with unsupported parameters");
+    CheckPackedFormatList(info->pNext, probe.useList);
+    if (probe.expectedInterceptedMips != 0) {
+        Require(info->mipLevels == probe.expectedInterceptedMips, "packed storage changed the requested mip count");
+        throw PackedStorageCreateIntercept{};
+    }
+    const auto create = reinterpret_cast<PFN_vkCreateImage>(probe.deviceProc(device, "vkCreateImage"));
+    const auto result = create(device, info, allocator, image);
+    if (result == VK_SUCCESS) probe.image = *image;
+    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL ProbePackedStorageView(VkDevice device, const VkImageViewCreateInfo* info, const VkAllocationCallbacks* allocator, VkImageView* view) {
+    auto& probe = packedStorageProbe;
+    if (info->image == probe.image) probe.views.push_back(info->format);
+    const auto create = reinterpret_cast<PFN_vkCreateImageView>(probe.deviceProc(device, "vkCreateImageView"));
+    return create(device, info, allocator, view);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL ProbePackedStorageProc(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkCreateImage") == 0) return reinterpret_cast<PFN_vkVoidFunction>(ProbePackedStorageCreate);
+    if (std::strcmp(name, "vkCreateImageView") == 0) return reinterpret_cast<PFN_vkVoidFunction>(ProbePackedStorageView);
+    return packedStorageProbe.deviceProc(device, name);
+}
+
+void CheckPackedStorageRejection(const AgcDriver::Graphics::Context& context, const AgcDriver::Graphics::GuestTextureResource& descriptor,
+    std::string_view expected) {
+    auto& probe = packedStorageProbe;
+    const auto creations = probe.creations;
+    probe.refuseCreation = true;
+    std::string error;
+    try {
+        static_cast<void>(AgcDriver::Graphics::StorageTexture::Create(context, *context.detiler, descriptor, 0));
+    } catch (const std::runtime_error& failure) {
+        error = failure.what();
+    }
+    Require(probe.creations == creations, "rejecting packed storage reached vkCreateImage");
+    Require(error.find(expected) != std::string::npos && error.find("not implemented") != std::string::npos,
+        "packed storage rejection did not report " + std::string(expected) + ": " + error);
+}
+
+int CheckPackedStorageFallback(AgcDriver::VulkanDevice& device, PackedStorageCase test) {
+    using namespace AgcDriver::Graphics;
+    auto context = device.graphicsContext();
+    auto& probe = packedStorageProbe;
+    probe.physical = context.physical;
+    probe.features = context.formatProperties;
+    probe.query = context.imageFormatProperties2;
+    probe.deviceProc = context.deviceProc;
+    probe.refuseFallback = test == PackedStorageCase::Refuse;
+    probe.acceptNative = test == PackedStorageCase::Portability;
+    probe.uintOnly = test == PackedStorageCase::UintOnly;
+    probe.useList = context.imageFormatList && !probe.uintOnly && !probe.acceptNative;
+    if (probe.refuseFallback || probe.uintOnly) {
+        context.physical = reinterpret_cast<VkPhysicalDevice>(&probe);
+        context.formatProperties = ProbePackedStorageFeatures;
+        context.memoryProperties2 = nullptr;
+        context.imageViewFormatReinterpretation = probe.refuseFallback;
+    }
+    if (probe.acceptNative) context.imageViewFormatReinterpretation = false;
+    if (test == PackedStorageCase::MipExtent) probe.mipLimit = 2;
+    const auto format = probe.uintOnly ? 135u : 134u;
+    const auto storageFormat = probe.uintOnly ? VK_FORMAT_R16_UINT : PackedTestFormat;
+    const auto selectedFormat = HostStorageFormat(context, ResolveTextureFormat(format));
+    if (!probe.refuseFallback && !probe.uintOnly && selectedFormat != storageFormat) {
+        std::puts("packed storage case skipped: needs native packed sampling and transfers and R16_UINT storage");
+        return VulkanTestSkipped;
+    }
+    Require(selectedFormat == storageFormat, "the packed storage fixture selected the wrong storage format");
+    VkFormatProperties formatProperties{};
+    context.formatProperties(context.physical, storageFormat, &formatProperties);
+    const bool colorAttachment = (formatProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
+    probe.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+        (colorAttachment ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u);
+    if (probe.acceptNative) {
+        if (!colorAttachment) {
+            std::puts("packed storage portability case skipped: needs native packed color attachments");
+            return VulkanTestSkipped;
+        }
+        probe.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+        const VkPhysicalDeviceImageFormatInfo2 requested{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, nullptr,
+            PackedTestFormat, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, probe.usage, PackedTestFlags};
+        VkImageFormatProperties2 properties{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+        const auto result = probe.query(probe.physical, &requested, &properties);
+        const auto& limits = properties.imageFormatProperties;
+        if (result != VK_SUCCESS || limits.maxExtent.width < 256u || limits.maxExtent.height < 128u || limits.maxExtent.depth < 1u ||
+            limits.maxMipLevels < 1u || limits.maxArrayLayers < 1u || (limits.sampleCounts & VK_SAMPLE_COUNT_1_BIT) == 0) {
+            std::puts("packed storage portability case skipped: the exact native packed attachment image is unsupported");
+            return VulkanTestSkipped;
+        }
+    }
+    context.imageFormatProperties2 = ProbePackedStorageFormat;
+    context.deviceProc = ProbePackedStorageProc;
+
+    if (test == PackedStorageCase::Refuse) {
+        GuestBlock block;
+        CheckPackedStorageRejection(context, PackedClearDescriptor(block.Data(), format), "storage image format " + std::to_string(PackedTestFormat) + " with usage ");
+        Require(probe.nativeQueries == 1 && probe.fallbackQueries == 1, "refusing both formats missed a query");
+        return 0;
+    }
+    if (test == PackedStorageCase::Portability) {
+        GuestBlock block;
+        std::fill_n(block.Data(), BlockBytes, std::uint8_t{0x5a});
+        const auto texture = StorageTexture::Create(context, *context.detiler, PackedClearDescriptor(block.Data(), format), 0);
+        Require(probe.nativeQueries == 1 && probe.fallbackQueries == 0 && probe.creations == 1 && texture->ImageFormat() == PackedTestFormat,
+            "the portability case did not create its native packed backing");
+        Require(texture->AttachmentView(PackedTestFormat, 0, 0, 1, 0) != VK_NULL_HANDLE, "the native packed attachment view was refused");
+        Require(texture->AllowsViewFormat(VK_FORMAT_R5G5B5A1_UNORM_PACK16), "matching packed components in a different order were refused");
+        const auto views = probe.views.size();
+        std::string reason;
+        try {
+            static_cast<void>(texture->StorageView(0, false, true));
+        } catch (const std::runtime_error& failure) {
+            reason = failure.what();
+        }
+        Require(probe.views.size() == views &&
+            reason == "storage image view format " + std::to_string(VK_FORMAT_R16_UINT) + " for backing format " + std::to_string(PackedTestFormat) + " not implemented",
+            "the packed image did not refuse the incompatible UINT view at creation");
+        return 0;
+    }
+
+    const auto createAndClear = [&](std::uint32_t height) {
+        GuestBlock block;
+        std::fill_n(block.Data(), BlockBytes, std::uint8_t{0x5a});
+        Recorder recorder(context);
+        recorder.Activate();
+        probe.views.clear();
+        const auto texture = StorageTexture::Create(context, *context.detiler, PackedClearDescriptor(block.Data(), format, height), 0);
+        Require(texture->ImageFormat() == VK_FORMAT_R16_UINT, "packed storage did not use the UINT backing");
+        static_cast<void>(texture->StorageView(0, false, true));
+        if (probe.uintOnly) {
+            Require(!probe.views.empty() && std::ranges::all_of(probe.views, [](VkFormat view) { return view == VK_FORMAT_R16_UINT; }) && !texture->AllowsSampledFormat(format),
+                "UINT-only packed storage exposed a reinterpreted view");
+        } else {
+            Require(std::ranges::find(probe.views, PackedTestFormat) != probe.views.end() &&
+                std::ranges::find(probe.views, VK_FORMAT_R16_UINT) != probe.views.end(), "packed storage did not create its original and UINT views");
+        }
+        CheckPacked16Clear(context, recorder, *texture, block.Data(), 256u * height * sizeof(std::uint16_t));
+    };
+    createAndClear(128);
+    if (probe.uintOnly) {
+        Require(probe.nativeQueries == 0 && probe.fallbackQueries == 1 && probe.creations == 1, "UINT-only packed storage tried a packed backing");
+        return 0;
+    }
+    if (test == PackedStorageCase::MipExtent) {
+        GuestBlock block;
+        auto descriptor = PackedClearDescriptor(block.Data(), format, 1);
+        descriptor.width = 1;
+        descriptor.mipCount = probe.mipLimit;
+        probe.expectedInterceptedMips = descriptor.mipCount;
+        try {
+            static_cast<void>(StorageTexture::Create(context, *context.detiler, descriptor, 0));
+            Require(false, "the over-chain mip request bypassed the creation probe");
+        } catch (const PackedStorageCreateIntercept&) {
+        }
+        probe.expectedInterceptedMips = 0;
+        Require(probe.creations == 2, "the over-chain mip request did not reach creation");
+        descriptor.mipCount = probe.mipLimit + 1u;
+        CheckPackedStorageRejection(context, descriptor, "storage image format " + std::to_string(PackedTestFormat) + " with usage ");
+        Require(probe.nativeQueries == 1 && probe.fallbackQueries == 1, "the mip requests repeated a cached query");
+        return 0;
+    }
+    createAndClear(64);
+    Require(probe.nativeQueries == 1 && probe.fallbackQueries == 1 && probe.creations == 2, "packed storage did not reuse the queried limits across image extents");
+    if (probe.useList) {
+        probe.useList = false;
+        context.imageFormatList = false;
+        createAndClear(128);
+        Require(probe.nativeQueries == 1 && probe.fallbackQueries == 2 && probe.creations == 3, "the packed fallback without a format list did not get its own cached query");
+    }
+    return 0;
 }
 
 bool SameDepth24(std::uint32_t bits, std::uint32_t depth) {
@@ -861,24 +1209,245 @@ bool SameDepth24(std::uint32_t bits, std::uint32_t depth) {
 }
 
 void CheckDepth24(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
+    const bool usesFloatFallback = AgcDriver::Graphics::SampledTextureFormat(device.graphicsContext(), 141u) == VK_FORMAT_R32_SFLOAT;
+    const auto depthTexel = [](std::uint32_t index) {
+        constexpr auto firstPower = LoadWidth / 2u;
+        return index >= firstPower && index < firstPower + 24u ? 1u << (index - firstPower) : LoadTexel(index);
+    };
     for (std::uint32_t index = 0; index < LoadWidth; ++index) {
-        const auto texel = LoadTexel(index);
+        const auto texel = depthTexel(index);
         std::memcpy(texels + index * 4u, &texel, 4u);
     }
     Run(device, LoadXyzw, TextureDescriptor(texels, 141u, SwizzleXYZW, LoadWidth), {}, LoadGroups);
     for (std::uint32_t index = 0; index < LoadWidth; ++index) {
-        const auto depth = LoadTexel(index) & 0xffffffu;
-        Require(SameDepth24(Output[index * 4u], depth), "image_load of 8_24_UNORM reads the wrong depth for format 141: " + Hex(Output[index * 4u]) + " for texel " + Hex(LoadTexel(index)));
+        const auto depth = depthTexel(index) & 0xffffffu;
+        if (usesFloatFallback) {
+            const auto expected = static_cast<float>(static_cast<double>(depth) / 16777215.0);
+            Require(Output[index * 4u] == std::bit_cast<std::uint32_t>(expected), "R32_SFLOAT fallback rounded depth incorrectly for " + Hex(depth));
+        }
+        Require(SameDepth24(Output[index * 4u], depth), "image_load of 8_24_UNORM reads the wrong depth for format 141: " + Hex(Output[index * 4u]) + " for texel " + Hex(depthTexel(index)));
         Require(Output[index * 4u + 1u] == 0u && Output[index * 4u + 2u] == 0u && Output[index * 4u + 3u] == 0x3f800000u, "image_load of 8_24_UNORM must give G=0 B=0 A=1 for format 141");
     }
     Run(device, SampleLz, TextureDescriptor(texels, 141u, SwizzleXYZW, LoadWidth), PointSampler, 1);
-    const auto depth = LoadTexel(0) & 0xffffffu;
+    const auto depth = depthTexel(0) & 0xffffffu;
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         Require(SameDepth24(Output[tid * 4u], depth), "image_sample_lz of 8_24_UNORM reads the wrong depth for format 141");
         Require(Output[tid * 4u + 1u] == 0u && Output[tid * 4u + 2u] == 0u && Output[tid * 4u + 3u] == 0x3f800000u, "image_sample_lz of 8_24_UNORM must give G=0 B=0 A=1 for format 141");
     }
 }
 
+void CheckDepth32(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
+    for (std::uint32_t index = 0; index < LoadWidth; ++index) {
+        const std::uint32_t depth = 0x3f000000u | (LoadTexel(index) & 0x7fffffu);
+        const std::uint32_t stencil = 0xdeada0u | (index & 0xffu);
+        std::memcpy(texels + index * 8u, &depth, 4u);
+        std::memcpy(texels + index * 8u + 4u, &stencil, 4u);
+    }
+    Run(device, LoadXyzw, TextureDescriptor(texels, 146u, SwizzleXYZW, LoadWidth), {}, LoadGroups);
+    for (std::uint32_t index = 0; index < LoadWidth; ++index) {
+        const std::uint32_t depth = 0x3f000000u | (LoadTexel(index) & 0x7fffffu);
+        Require(Output[index * 4u] == depth, "image_load of X24_8_32_FLOAT reads the wrong depth for format 146: " + Hex(Output[index * 4u]) + " for texel " + Hex(depth));
+        Require(Output[index * 4u + 1u] == 0u && Output[index * 4u + 2u] == 0u && Output[index * 4u + 3u] == 0x3f800000u, "image_load of X24_8_32_FLOAT must give G=0 B=0 A=1 for format 146");
+    }
+    Run(device, SampleLz, TextureDescriptor(texels, 146u, SwizzleXYZW, LoadWidth), PointSampler, 1);
+    const auto depth = 0x3f000000u | (LoadTexel(0) & 0x7fffffu);
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        Require(Output[tid * 4u] == depth, "image_sample_lz of X24_8_32_FLOAT reads the wrong depth for format 146");
+        Require(Output[tid * 4u + 1u] == 0u && Output[tid * 4u + 2u] == 0u && Output[tid * 4u + 3u] == 0x3f800000u, "image_sample_lz of X24_8_32_FLOAT must give G=0 B=0 A=1 for format 146");
+    }
+}
+
+}
+
+std::uint32_t AlphaFloatTexel(std::uint32_t index) {
+    const auto value = index & 1023u;
+    const auto scrambled = (value * 37u) & 1023u;
+    if (index < 1024u) return value | (((1023u - value) & 1023u) << 10u) | (scrambled << 20u) | ((value & 3u) << 30u);
+    return ((1023u - value) & 1023u) | (scrambled << 10u) | (value << 20u) | ((3u - (value & 3u)) << 30u);
+}
+
+double AlphaFloatChannel(std::uint32_t bits) {
+    const auto exponent = static_cast<int>(bits >> 6u);
+    const auto mantissa = static_cast<int>(bits & 63u);
+    return exponent == 0 ? std::ldexp(static_cast<double>(mantissa), -12) : std::ldexp(static_cast<double>(64 + mantissa), exponent - 13);
+}
+
+void CheckAlphaFloatLoad(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint32_t swizzle, const std::string& what) {
+    for (std::uint32_t index = 0; index < LoadWidth; ++index) {
+        const auto texel = AlphaFloatTexel(index);
+        std::memcpy(texels + index * 4u, &texel, 4u);
+    }
+    Run(device, LoadXyzw, TextureDescriptor(texels, AlphaFloatFormat, swizzle, LoadWidth), {}, LoadGroups);
+    std::array<std::array<bool, 1024>, 3> seen{};
+    for (std::uint32_t index = 0; index < LoadWidth; ++index) {
+        const auto texel = AlphaFloatTexel(index);
+        std::array<std::uint32_t, 4> fields{texel & 1023u, (texel >> 10u) & 1023u, (texel >> 20u) & 1023u, texel >> 30u};
+        for (std::uint32_t component = 0; component < 3u; ++component) seen[component][fields[component]] = true;
+        for (std::uint32_t component = 0; component < 4u; ++component) {
+            const auto selector = (swizzle >> (component * 3u)) & 7u;
+            const auto actual = Output[index * 4u + component];
+            if (selector == 0u || selector == 1u) {
+                Require(actual == (selector == 0u ? 0u : 0x3f800000u), what + ": texel " + std::to_string(index) + " component " + std::to_string(component) + " is " + Hex(actual) + ", expected a constant");
+                continue;
+            }
+            const auto source = selector - 4u;
+            if (source < 3u) {
+                const auto expected = std::bit_cast<std::uint32_t>(static_cast<float>(AlphaFloatChannel(fields[source])));
+                Require(actual == expected, what + ": texel " + std::to_string(index) + " component " + std::to_string(component) + " is " + Hex(actual) + ", expected " + Hex(expected));
+            } else {
+                const auto expected = std::bit_cast<std::uint32_t>(static_cast<float>(static_cast<double>(fields[3]) / 3.0));
+                const auto distance = actual > expected ? actual - expected : expected - actual;
+                Require(distance <= (fields[3] == 0u || fields[3] == 3u ? 0u : 1u), what + ": texel " + std::to_string(index) + " alpha is " + Hex(actual) + ", expected " + Hex(expected));
+            }
+        }
+    }
+    for (const auto& channel : seen) {
+        Require(std::ranges::all_of(channel, [](bool value) { return value; }), what + ": the texels do not cover every 10-bit channel value");
+    }
+}
+
+void CheckAlphaFloatLoadD16(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
+    for (std::uint32_t index = 0; index < LoadWidth; ++index) {
+        const auto texel = AlphaFloatTexel(index);
+        std::memcpy(texels + index * 4u, &texel, 4u);
+    }
+    Run(device, LoadD16, TextureDescriptor(texels, AlphaFloatFormat, SwizzleXYZ1, LoadWidth), {}, LoadGroups);
+    for (std::uint32_t index = 0; index < LoadWidth; ++index) {
+        const auto texel = AlphaFloatTexel(index);
+        for (std::uint32_t component = 0; component < 4u; ++component) {
+            const auto expected = component == 3u ? 1.0 : AlphaFloatChannel((texel >> (component * 10u)) & 1023u);
+            const auto actual = ResultHalf(index, component);
+            Require(static_cast<double>(std::bit_cast<float>(HalfToFloatBits(actual))) == expected, "image_load d16 of R10_G10_B10_A2_FLOAT: texel " + std::to_string(index) + " component " + std::to_string(component) + " is " + Hex(actual));
+        }
+    }
+}
+
+alignas(256) std::array<std::uint32_t, 18> PlaneCode{};
+constexpr std::uint32_t PlaneWidth = 64;
+constexpr std::uint32_t PlaneHeight = 4;
+constexpr float PlaneStepU = 3.0f / PlaneWidth;
+constexpr float PlaneStepV = 1.0f / PlaneHeight;
+constexpr std::int32_t PlaneOffsetX = -5;
+constexpr std::int32_t PlaneOffsetY = 2;
+constexpr std::uint32_t OpSampleLz = 0xf09c0f08u;
+constexpr std::uint32_t OpGatherLz = 0xf11c0008u;
+constexpr std::uint32_t OpGatherLzO = 0xf15c0008u;
+constexpr std::uint32_t OpGather = 0xf1000008u;
+
+struct PlaneFormat {
+    std::uint32_t format;
+    std::uint32_t swizzle;
+    std::array<std::uint32_t, 4> bits;
+    std::array<std::uint32_t, 4> shifts;
+    std::uint32_t components;
+};
+
+constexpr std::array<PlaneFormat, 5> PlaneFormats{{
+    {AlphaFloatFormat, SwizzleXYZW, {10u, 10u, 10u, 2u}, {0u, 10u, 20u, 30u}, 4u},
+    {AlphaFloatFormat, SwizzleWZYX, {10u, 10u, 10u, 2u}, {0u, 10u, 20u, 30u}, 4u},
+    {UnormFormat, SwizzleXYZ1, {11u, 11u, 10u, 0u}, {0u, 11u, 22u, 0u}, 3u},
+    {37u, SwizzleZYX1, {10u, 11u, 11u, 0u}, {0u, 10u, 21u, 0u}, 3u},
+    {44u, SwizzleXYZW, {2u, 10u, 10u, 10u}, {0u, 2u, 12u, 22u}, 4u},
+}};
+
+struct PlaneCoordinates {
+    float startU;
+    float startV;
+};
+
+double PlaneChannel(const PlaneFormat& layout, std::uint32_t texel, std::uint32_t component) {
+    const auto selector = (layout.swizzle >> (component * 3u)) & 7u;
+    if (selector < 2u) return selector;
+    const auto source = selector - 4u;
+    const auto maximum = (1u << layout.bits[source]) - 1u;
+    const auto field = (texel >> layout.shifts[source]) & maximum;
+    return layout.format == AlphaFloatFormat && source < 3u ? AlphaFloatChannel(field) : static_cast<double>(field) / maximum;
+}
+
+void CheckPlaneAccess(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const PlaneFormat& layout, std::uint32_t operation, const std::array<std::uint32_t, 4>& sampler, const PlaneCoordinates& coordinates, const std::string& what) {
+    const bool gather = operation != OpSampleLz;
+    const bool offset = operation == OpGatherLzO;
+    const bool wrap = (sampler[0] & 7u) == 0u;
+    const bool linear = sampler[2] != 0u;
+    std::array<std::uint32_t, PlaneWidth * PlaneHeight> plane{};
+    for (std::uint32_t index = 0; index < plane.size(); ++index) plane[index] = (index + 1u) * 0x9e3779b1u ^ (index << 7u);
+    std::memcpy(texels, plane.data(), sizeof(plane));
+    auto texture = TextureDescriptor(texels, layout.format, layout.swizzle, PlaneWidth);
+    texture[2] |= (PlaneHeight - 1u) << 14u;
+    const auto texelAt = [&](std::int64_t x, std::int64_t y) {
+        const auto addressX = wrap ? ((x % PlaneWidth) + PlaneWidth) % PlaneWidth : std::clamp<std::int64_t>(x, 0, PlaneWidth - 1);
+        const auto addressY = std::clamp<std::int64_t>(y, 0, PlaneHeight - 1);
+        return plane[static_cast<std::size_t>(addressY * PlaneWidth + addressX)];
+    };
+    const auto bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
+    const auto packedOffset = (static_cast<std::uint32_t>(PlaneOffsetX) & 63u) | ((static_cast<std::uint32_t>(PlaneOffsetY) & 63u) << 8u);
+    for (std::uint32_t channel = 0; channel < (gather ? 4u : 1u); ++channel) {
+        const auto instruction = gather ? operation | (1u << (channel + 8u)) : operation;
+        PlaneCode = {
+            0x34060084u, 0x7e2602ffu, packedOffset, 0x7e280d00u, 0x102a28ffu, bits(PlaneStepV), 0x062a2affu, bits(coordinates.startV),
+            0x102828ffu, bits(PlaneStepU), 0x062828ffu, bits(coordinates.startU), instruction, offset ? 0x00610a13u : 0x00610a14u, 0xbf8c3f70u, 0xe0781000u,
+            0x80000a03u, 0xbf810000u,
+        };
+        Run(device, PlaneCode, texture, sampler, 1);
+        for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+            const auto x = static_cast<double>(static_cast<float>(tid) * PlaneStepU + coordinates.startU) * PlaneWidth;
+            const auto y = static_cast<double>(static_cast<float>(tid) * PlaneStepV + coordinates.startV) * PlaneHeight;
+            const auto snapped = [](double value) { return std::floor((value - 0.5) * 256.0 + 0.5) / 256.0; };
+            std::array<double, 4> expected{};
+            if (gather) {
+                const auto left = static_cast<std::int64_t>(std::floor(snapped(x))) + (offset ? PlaneOffsetX : 0);
+                const auto top = static_cast<std::int64_t>(std::floor(snapped(y))) + (offset ? PlaneOffsetY : 0);
+                expected = {PlaneChannel(layout, texelAt(left, top + 1), channel), PlaneChannel(layout, texelAt(left + 1, top + 1), channel), PlaneChannel(layout, texelAt(left + 1, top), channel), PlaneChannel(layout, texelAt(left, top), channel)};
+            } else {
+                for (std::uint32_t component = 0; component < 4u; ++component) {
+                    if (!linear) {
+                        expected[component] = PlaneChannel(layout, texelAt(static_cast<std::int64_t>(std::floor(x)), static_cast<std::int64_t>(std::floor(y))), component);
+                        continue;
+                    }
+                    const auto left = static_cast<std::int64_t>(std::floor(x - 0.5));
+                    const auto top = static_cast<std::int64_t>(std::floor(y - 0.5));
+                    const auto weightX = std::nearbyint((x - 0.5 - static_cast<double>(left)) * 256.0) / 256.0;
+                    const auto weightY = std::nearbyint((y - 0.5 - static_cast<double>(top)) * 256.0) / 256.0;
+                    const auto row = [&](std::int64_t line) { return PlaneChannel(layout, texelAt(left, line), component) * (1.0 - weightX) + PlaneChannel(layout, texelAt(left + 1, line), component) * weightX; };
+                    expected[component] = row(top) * (1.0 - weightY) + row(top + 1) * weightY;
+                }
+            }
+            for (std::uint32_t component = 0; component < 4u; ++component) {
+                const auto actual = static_cast<double>(std::bit_cast<float>(Output[tid * 4u + component]));
+                Require(std::fabs(actual - expected[component]) <= 1.0e-6 * std::max(1.0, std::fabs(expected[component])), what + " of format " + std::to_string(layout.format) + ": channel " + std::to_string(channel) + " thread " + std::to_string(tid) + " component " + std::to_string(component) + " is " + std::to_string(actual) + ", expected " + std::to_string(expected[component]));
+            }
+        }
+    }
+}
+
+void CheckPlanes(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
+    constexpr PlaneCoordinates inside{0.3f / PlaneWidth, 0.7f / PlaneHeight};
+    constexpr PlaneCoordinates outside{-7.7f / PlaneWidth, -1.2f / PlaneHeight};
+    constexpr PlaneCoordinates distant{(32769.0f + 127.0f / 256.0f) / PlaneWidth, 0.7f / PlaneHeight};
+    constexpr PlaneCoordinates belowCentre{2.499f / PlaneWidth, 1.499f / PlaneHeight};
+    for (const auto& layout : PlaneFormats) {
+        CheckPlaneAccess(device, texels, layout, OpGatherLz, PointSampler, inside, "image_gather4_lz");
+        CheckPlaneAccess(device, texels, layout, OpGatherLz, WrapBilinearSampler, outside, "wrapped image_gather4_lz");
+        CheckPlaneAccess(device, texels, layout, OpGatherLz, BilinearSampler, belowCentre, "image_gather4_lz just below a texel centre");
+        CheckPlaneAccess(device, texels, layout, OpGatherLz, WrapBilinearSampler, distant, "image_gather4_lz past 32768 texels");
+        CheckPlaneAccess(device, texels, layout, OpGatherLzO, BilinearSampler, inside, "image_gather4_lz_o");
+        CheckPlaneAccess(device, texels, layout, OpGather, BilinearSampler, inside, "image_gather4 of one level");
+        CheckPlaneAccess(device, texels, layout, OpSampleLz, PointSampler, inside, "point image_sample_lz");
+        CheckPlaneAccess(device, texels, layout, OpSampleLz, BilinearSampler, inside, "bilinear image_sample_lz");
+        CheckPlaneAccess(device, texels, layout, OpSampleLz, WrapBilinearSampler, outside, "wrapped bilinear image_sample_lz");
+        RequireRefused(device, GatherHorizontal, texels, layout.swizzle, PointSampler, "horizontally gathering", "image_gather4h", layout.format);
+    }
+}
+
+void CheckAlphaFloat(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
+    CheckAlphaFloatLoadD16(device, texels);
+    CheckAlphaFloatLoad(device, texels, SwizzleXYZW, "image_load of R10_G10_B10_A2_FLOAT X Y Z W");
+    CheckAlphaFloatLoad(device, texels, SwizzleWZYX, "image_load of R10_G10_B10_A2_FLOAT W Z Y X");
+    CheckAlphaFloatLoad(device, texels, SwizzleX01W, "image_load of R10_G10_B10_A2_FLOAT X 0 1 W");
+    RequireRefused(device, StoreXyz, texels, SwizzleXYZW, BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u)), "writes or packs a 10_10_10_2 float image", "image_store", AlphaFloatFormat);
+    RequireRefused(device, GetLod, texels, SwizzleXYZW, PointSampler, "querying LOD of a converted image", "image_get_lod", AlphaFloatFormat);
+    RequireRefused(device, LoadPck, texels, SwizzleXYZW, {}, "writes or packs a 10_10_10_2 float image", "image_load_pck", AlphaFloatFormat);
+    RequireRefused(device, AtomicAdd, texels + StoreOffset, SwizzleXYZW, BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u)), "atomic image descriptor uses an unsupported format 131", "image_atomic_add", AlphaFloatFormat);
 }
 
 int main(int argc, char** argv) {
@@ -893,15 +1462,52 @@ int main(int argc, char** argv) {
             CheckUnsignedPacked32(*device, texels, format);
             return 0;
         }
+        const std::array packedCases{
+            std::pair{"--packed16-fallback", PackedStorageCase::Fallback},
+            std::pair{"--packed16-refuse", PackedStorageCase::Refuse},
+            std::pair{"--packed16-portability", PackedStorageCase::Portability},
+            std::pair{"--packed16-mip-extent", PackedStorageCase::MipExtent},
+            std::pair{"--packed16-uint-only", PackedStorageCase::UintOnly},
+        };
+        for (const auto& [flag, test] : packedCases) {
+            if (argc != 2 || std::string_view(argv[1]) != flag) continue;
+            if ((test == PackedStorageCase::Fallback || test == PackedStorageCase::MipExtent) && !device->graphicsContext().imageViewFormatReinterpretation) {
+                std::puts("packed storage case skipped: needs imageViewFormatReinterpretation");
+                return VulkanTestSkipped;
+            }
+            return CheckPackedStorageFallback(*device, test);
+        }
         if (argc == 3 && std::string(argv[1]) == "--packed16") {
             const auto format = static_cast<std::uint32_t>(std::stoul(argv[2]));
             Require(format == 133u || format == 134u || format == 135u || format == 136u, "unsupported packed storage test format");
+            const auto context = device->graphicsContext();
+            const auto native = AgcDriver::Graphics::ResolveTextureFormat(format);
+            if (!context.imageViewFormatReinterpretation && AgcDriver::Graphics::HostStorageFormat(context, native) == native) {
+                std::puts("native packed storage case skipped: needs imageViewFormatReinterpretation");
+                return VulkanTestSkipped;
+            }
             CheckPacked16(*device, texels, format);
+            CheckPacked16Clear(*device, format);
             std::cout << "Packed 16-bit storage image tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--alpha-float") {
+            CheckAlphaFloat(*device, texels);
+            std::cout << "R10_G10_B10_A2_FLOAT image tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--planes") {
+            CheckPlanes(*device, texels);
+            std::puts("converted image sample and gather tests passed");
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--depth24") {
             CheckDepth24(*device, texels);
+            std::cout << "Depth-stencil format tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--depth32") {
+            CheckDepth32(*device, texels);
             std::cout << "Depth-stencil format tests passed\n";
             return 0;
         }
@@ -943,7 +1549,7 @@ int main(int argc, char** argv) {
         CheckStore(*device, texels + StoreOffset, StoreD16, 0x7u, "image_store d16 dmask:0x7", true);
         CheckStore(*device, texels + StoreOffset, StoreXzD16, 0x5u, "image_store d16 dmask:0x5", true);
         RequireRefused(*device, LoadXyzw, texels, SwizzleXYZW, {}, "selects a channel the converted image format does not have", "image_load with DST_SEL X Y Z W");
-        RequireRefused(*device, StoreXyz, texels + StoreOffset, SwizzleXYZW, BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u)), "selects a channel the converted image format does not have", "image_store with DST_SEL X Y Z W");
+        CheckStore(*device, texels + StoreOffset, StoreXyz, 0x7u, "image_store dmask:0x7 with DST_SEL X Y Z W", false, SwizzleXYZW);
         std::puts("image converted unorm tests passed");
         return 0;
     } catch (const std::exception& error) {

@@ -1,10 +1,14 @@
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "IntermediateRepresentation/IrMetadata/ShaderInfo.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "PipelineSpecialization.hpp"
 #include "Recompiler.hpp"
+#include "TextureLodFidelity.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
@@ -15,6 +19,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <set>
 #include <span>
 #include <string>
@@ -42,8 +47,12 @@ constexpr std::uint32_t Gradients = 4;
 constexpr std::uint32_t Clamps = 4;
 constexpr std::uint32_t Format8888UNorm = 56;
 constexpr std::uint32_t Type2D = 9;
+constexpr std::uint32_t ForceDegamma = 1u << 20u;
+constexpr std::uint32_t LargeSize = 512;
+constexpr std::uint32_t LargeLevels = 10;
 alignas(256) std::array<std::uint32_t, Threads * Words> Buffer{};
 alignas(256) std::array<std::uint8_t, 16384> Texels{};
+alignas(256) std::array<std::uint8_t, 2u << 20u> LargeTexels{};
 
 alignas(256) constexpr std::array<std::uint32_t, 87> Code{
     0x34020087, 0xe0301000, 0x80000501, 0xe0301004, 0x80000601, 0xe0301008, 0x80000701, 0xe030100c,
@@ -84,6 +93,7 @@ struct Case {
     std::uint32_t mipFilter = 1u;
     std::int32_t bias = 0;
     std::uint32_t filters = 0;
+    std::uint32_t forced = 0;
 };
 
 struct Sample {
@@ -141,22 +151,22 @@ std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t by
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
 }
 
-std::array<std::uint32_t, 8> TextureDescriptor(const void* data, std::uint32_t minLod, std::uint32_t baseLevel, std::uint32_t lastLevel = Levels - 1u) {
+std::array<std::uint32_t, 8> TextureDescriptor(const void* data, std::uint32_t minLod, std::uint32_t baseLevel, std::uint32_t lastLevel = Levels - 1u, std::uint32_t size = Size, std::uint32_t levels = Levels) {
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data));
     return {
         static_cast<std::uint32_t>(address >> 8u),
-        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (minLod << 8u) | (Format8888UNorm << 20u) | (((Size - 1u) & 3u) << 30u),
-        ((Size - 1u) >> 2u) | ((Size - 1u) << 14u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (minLod << 8u) | (Format8888UNorm << 20u) | (((size - 1u) & 3u) << 30u),
+        ((size - 1u) >> 2u) | ((size - 1u) << 14u),
         0xfacu | (baseLevel << 12u) | (lastLevel << 16u) | (Type2D << 28u),
         0u,
-        (Levels - 1u) << 4u,
+        (levels - 1u) << 4u,
         0u,
         0u,
     };
 }
 
 std::array<std::uint32_t, 4> SamplerDescriptor(const Case& item) {
-    return {0u, item.maxLod << 12u, (static_cast<std::uint32_t>(item.bias) & 0x3fffu) | item.filters | (item.mipFilter << 26u), 0u};
+    return {item.forced, item.maxLod << 12u, (static_cast<std::uint32_t>(item.bias) & 0x3fffu) | item.filters | (item.mipFilter << 26u), 0u};
 }
 
 ShaderRecompiler::RecompileRequest Request(std::span<const std::uint32_t> code, const ShaderRecompiler::SpirvTarget& target, const std::vector<std::uint32_t>& userData, std::span<const ShaderRecompiler::MemoryRegion> memory, bool cached) {
@@ -202,7 +212,11 @@ std::uint32_t Level(float lambda, float floor, float maxLod, std::uint32_t last,
 }
 
 std::string Describe(const Case& item) {
-    return "T# MIN_LOD " + std::to_string(item.minLod) + " over BASE_LEVEL " + std::to_string(item.baseLevel) + " with S# MAX_LOD " + std::to_string(item.maxLod) + ", mip filter " + std::to_string(item.mipFilter) + " and LOD bias " + std::to_string(item.bias);
+    return "T# MIN_LOD " + std::to_string(item.minLod) + " over BASE_LEVEL " + std::to_string(item.baseLevel) + " with S# MAX_LOD " + std::to_string(item.maxLod) + ", mip filter " + std::to_string(item.mipFilter) + " and LOD bias " + std::to_string(item.bias) + (item.forced != 0u ? ", through FORCE_DEGAMMA" : "");
+}
+
+float LinearToSrgb(float value) {
+    return value <= 0.0031308f ? value * 12.92f : 1.055f * std::pow(value, 1.0f / 2.4f) - 0.055f;
 }
 
 void Check(const Case& item, std::size_t results) {
@@ -234,7 +248,8 @@ void Check(const Case& item, std::size_t results) {
             const std::uint32_t size = Size >> level;
             const std::array<std::uint32_t, 4> expected{level, Wrap(sample.x >> level, offsets[index][0], size), Wrap(sample.y >> level, offsets[index][1], size), 255u};
             for (std::uint32_t component = 0; component < 4u; ++component) {
-                const float value = std::bit_cast<float>(Buffer[tid * Words + ResultWord + index * 4u + component]) * 255.0f;
+                const float sampled = std::bit_cast<float>(Buffer[tid * Words + ResultWord + index * 4u + component]);
+                const float value = (item.forced != 0u && component < 3u ? LinearToSrgb(sampled) : sampled) * 255.0f;
                 Require(std::lround(value) == static_cast<long>(expected[component]), std::string(names[index]) + " with " + Describe(item) + ": thread " + std::to_string(tid) + " component " + std::to_string(component) + " is " + std::to_string(value) + ", expected " + std::to_string(expected[component]));
             }
         }
@@ -370,11 +385,33 @@ void CheckSpirvLanes(const ShaderRecompiler::SpirvTarget& deviceTarget) {
     Require(MinLodSpecIds(ShaderRecompiler::GetPreparedArtifact(*shader).spirv.Words()) == std::set<std::uint32_t>{ShaderRecompiler::PipelineSpecialization::MinLodBase}, "a target with the shader clamp does not declare exactly the image's minimum LOD specialization constant");
 }
 
+VkDeviceSize AllocationOf(const AgcDriver::Graphics::Context& context, std::uint32_t baseLevel) {
+    const auto words = TextureDescriptor(LargeTexels.data(), 0u, baseLevel, LargeLevels - 1u, LargeSize, LargeLevels);
+    const auto texture = AgcDriver::Graphics::CachedSampledTexture(context, words);
+    Require(texture != nullptr, "base level trim: the " + std::to_string(LargeSize) + "x" + std::to_string(LargeSize) + " T# with BASE_LEVEL " + std::to_string(baseLevel) + " was not sampled");
+    return texture->AllocationBytes();
+}
+
+void CheckBaseLevelAllocation(const AgcDriver::VulkanDevice& device, bool trimmed) {
+    const auto mips = AgcDriver::Graphics::ComputeMipLayout(AgcDriver::Graphics::TextureTileMode::kLinear, Format8888UNorm, LargeSize, LargeSize, LargeLevels);
+    Require(AgcDriver::Graphics::ComputeSurfaceSize(mips, 1) <= LargeTexels.size(), "base level trim: the mip chain does not fit the texel storage");
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto context = device.graphicsContext();
+    AgcDriver::Graphics::ClearCachedTextures(context.device);
+    const auto whole = AllocationOf(context, 0u);
+    const auto based = AllocationOf(context, 2u);
+    AgcDriver::Graphics::ClearCachedTextures(context.device);
+    const auto sizes = "the " + std::to_string(LargeSize) + "x" + std::to_string(LargeSize) + " T# with BASE_LEVEL 2 allocates " + std::to_string(based) + " bytes and the one with BASE_LEVEL 0 " + std::to_string(whole);
+    if (trimmed) Require(based * 4u <= whole, "base level trim: " + sizes + ", so levels 0 and 1, which the view cannot reach, were allocated");
+    else Require(based == whole, "base level trim with APS5_NO_BASE_LEVEL_TRIM=1: " + sizes + ", so the whole chain was not kept");
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
         const bool shaderLane = argc > 1 && std::strcmp(argv[1], "--shader-lane") == 0;
+        const bool untrimmed = argc > 1 && std::strcmp(argv[1], "--untrimmed") == 0;
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (!TargetHasCapability(device->Target(), spv::CapabilityMinLod)) {
@@ -391,19 +428,26 @@ int main(int argc, char** argv) {
             return VulkanTestSkipped;
         }
         CheckSpirvLanes(device->Target());
+        CheckBaseLevelAllocation(*device, !untrimmed);
         FillTexture();
-        for (const auto& item : {Case{0u, 0u}, Case{0x200u, 0u}, Case{0x200u, 1u}, Case{0x200u, 0u, 0x300u}}) RunAndCheck(*device, Code, 6u, item, false);
+        for (const auto& item : {Case{0u, 0u}, Case{0x200u, 0u}, Case{0x200u, 1u}, Case{0x200u, 0u, 0x300u}, Case{0u, 2u}, Case{0x300u, 2u}, Case{0u, 3u, 0x100u}, Case{0x400u, 3u}, Case{0u, 4u}, Case{0x200u, 0u, 0xfffu, 1u, 0, 0u, ForceDegamma}, Case{0x300u, 2u, 0xfffu, 1u, 0, 0u, ForceDegamma}}) RunAndCheck(*device, Code, 6u, item, false);
         if (!shaderClamp) RunAndCheck(*device, GradientCode, 1u, Case{0x100u, 1u, 0xfffu, 1u, -128}, false);
         if (!shaderClamp) RunAndCheck(*device, GradientCode, 1u, Case{0x200u, 0u, 0xfffu, 1u, -256}, false);
         if (!shaderClamp) RunAndCheck(*device, Code, 6u, Case{0u, 0u, 0xfffu, 1u, 256}, false);
-        RunAndCheck(*device, Code, 6u, Case{0x100u, 1u, 0xfffu, 1u, -96}, false);
-        for (const auto& item : {Case{0x200u, 0u}, Case{0u, 0u}, Case{0x300u, 0u}, Case{0x200u, 1u}, Case{0x100u, 0u}}) RunAndCheck(*device, Code, 6u, item, true);
-        for (const auto& item : {Pairing{0x300u, 0u, {0u, 0u, 0u, 0u}}, Pairing{0x300u, 1u, {0u, 0u, 1u << 26u, 0u}}, Pairing{0x300u, 0u, {0u, 0u, (1u << 20u) | (1u << 22u), 0u}}, Pairing{0x300u, 0u, {0u, 0u, 0x3f00u, 0u}}, Pairing{0x300u, 0u, {0u, 0u, 0u, 0u}, 0x300u, 4u}}) {
+        try {
+            RunAndCheck(*device, Code, 6u, Case{0x100u, 1u, 0xfffu, 1u, -192}, false);
+        } catch (const std::exception& error) {
+            const auto remap = TextureLodFidelity::Find(*device, TextureLodFidelity::Path::Gradient);
+            if (!remap) throw;
+            std::printf("skipped the LOD bias -192 case, which needs the fractional LOD 0.25 (%s): %s\n", error.what(), TextureLodFidelity::Reason(TextureLodFidelity::Path::Gradient, *remap).c_str());
+        }
+        for (const auto& item : {Case{0x200u, 0u}, Case{0u, 0u}, Case{0x300u, 0u}, Case{0x200u, 1u}, Case{0x100u, 0u}, Case{0x300u, 2u}}) RunAndCheck(*device, Code, 6u, item, true);
+        for (const auto& item : {Pairing{0x300u, 0u, {0u, 0u, 0u, 0u}}, Pairing{0x300u, 1u, {0u, 0u, 1u << 26u, 0u}}, Pairing{0x400u, 2u, {0u, 0u, 1u << 26u, 0u}}, Pairing{0x300u, 0u, {0u, 0u, (1u << 20u) | (1u << 22u), 0u}}, Pairing{0x300u, 0u, {0u, 0u, 0x3f00u, 0u}}, Pairing{0x300u, 0u, {0u, 0u, 0u, 0u}, 0x300u, 4u}}) {
             RunPairing(*device, item);
             CheckPairing(item);
         }
         if (shaderClamp) {
-            for (const auto& item : {Case{0x1c0u, 0u}, Case{0x2c0u, 1u}}) RunAndCheck(*device, Code, 6u, item, false);
+            for (const auto& item : {Case{0x1c0u, 0u}, Case{0x2c0u, 1u}, Case{0x3c0u, 2u}}) RunAndCheck(*device, Code, 6u, item, false);
             RunAndCheck(*device, GradientCode, 1u, Case{0x1c0u, 0u}, false);
             for (const auto& item : {Case{0x1c0u, 0u}, Case{0u, 0u}, Case{0x2c0u, 1u}}) RunAndCheck(*device, Code, 6u, item, true);
             RequireRejected(*device, Case{0x200u, 0u, 0x100u}, "above the maximum LOD of 256/256 of S# 0, which is not implemented");

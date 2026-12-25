@@ -188,12 +188,16 @@ def main():
                 ("weak-import", True, False, False, False, False, False),
                 ("weak-definition", False, True, False, False, False, False),
                 ("data", False, False, True, False, False, False),
+                ("untyped-function-export", False, False, False, False, False, False),
+                ("untyped-object-export", False, False, True, False, False, False),
                 ("zero-address", False, False, False, True, False, False),
                 ("tls", False, False, True, False, True, False),
                 ("protected-definition", False, False, False, False, False, True)):
             first = tls_module(11) if tls else module(11, data=data)
             second = tls_module(22) if tls else module(22, weak=weak_definition, data=data)
             consumer = tls_module(owner="b.prx") if tls else module(owner="b.prx", weak=weak, data=data)
+            if label.startswith("untyped-"):
+                second[0x2298 + 4] = 0x10
             if zero:
                 second = at_zero(second)
             if protected:

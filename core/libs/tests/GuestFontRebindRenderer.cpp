@@ -1,11 +1,17 @@
 #include "FontFixture.hpp"
 #include "prx/libSceFont/include/Api.hpp"
+#include "prx/libSceFont/include/FontDriver.hpp"
 #include "prx/libSceFont/include/FontTypes.hpp"
 #include "prx/libSceFontFt/include/Api.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
+#ifdef _WIN32
+#include "prx/libc/include/GuestTimeZoneName.hpp"
+#include <string>
+#include <windows.h>
+#endif
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -14,6 +20,41 @@ static void Check(bool value, int line) {
     }
 }
 #define Require(value) Check((value), __LINE__)
+
+#ifdef _WIN32
+static void VerifyGuestTimeZoneNameToUtf8() {
+    Require(GuestTimeZoneNameToUtf8(nullptr, CP_UTF8).empty());
+    Require(GuestTimeZoneNameToUtf8("", CP_UTF8).empty());
+    Require(GuestTimeZoneNameToUtf8("", 1252u).empty());
+    Require(GuestTimeZoneNameToUtf8("UTC", CP_UTF8) == "UTC");
+    Require(GuestTimeZoneNameToUtf8("UTC", 1252u) == "UTC");
+    Require(GuestTimeZoneNameToUtf8("\xE9", 1252u) == "\xC3\xA9");
+    Require(GuestTimeZoneNameToUtf8("UTC", CP_UTF7) == "UTC");
+    Require(GuestTimeZoneNameToUtf8("+AOk-", CP_UTF7) == "\xC3\xA9");
+
+    const std::string invalidByte("\xFF", 1);
+    const std::string invalidByteResult = GuestTimeZoneNameToUtf8(invalidByte.c_str(), CP_UTF8);
+    Require(invalidByteResult == invalidByte);
+    Require(invalidByteResult != "\xEF\xBF\xBD");
+
+    const std::string overlongSequence("\xC0\xAF", 2);
+    const std::string overlongResult = GuestTimeZoneNameToUtf8(overlongSequence.c_str(), CP_UTF8);
+    Require(overlongResult == overlongSequence);
+    Require(overlongResult != "\xEF\xBF\xBD\xEF\xBF\xBD");
+
+    SetLastError(12345u);
+    Require(GuestTimeZoneNameToUtf8("UTC", 0xFFFFFFFFu) == "UTC");
+    Require(GetLastError() == 12345u);
+
+    SetLastError(12345u);
+    Require(GuestTimeZoneNameToUtf8(invalidByte.c_str(), CP_UTF8) == invalidByte);
+    Require(GetLastError() == 12345u);
+
+    SetLastError(12345u);
+    Require(GuestTimeZoneNameToUtf8("+AOk-", CP_UTF7) == "\xC3\xA9");
+    Require(GetLastError() == 12345u);
+}
+#endif
 
 static int allocations = 0;
 static void* APS5_VABI Allocate(void*, std::uint32_t size) {
@@ -55,6 +96,14 @@ int main() {
     Require(sceFontRebindRenderer(font) == SCE_FONT_OK);
     Require(sceFontRebindRenderer(font) == SCE_FONT_OK);
     Require(sceFontRebindRenderer(secondFont) == SCE_FONT_OK);
+    auto* nativeRenderer = static_cast<Font::RendererNative*>(renderer);
+    const std::uint16_t rendererMagic = nativeRenderer->magic;
+    Require(rendererMagic == Font::RENDERER_MAGIC);
+    nativeRenderer->magic = static_cast<std::uint16_t>(rendererMagic ^ 1);
+    Require(sceFontRebindRenderer(font) == SCE_FONT_ERROR_FATAL);
+    Require(sceFontRebindRenderer(secondFont) == SCE_FONT_ERROR_FATAL);
+    nativeRenderer->magic = rendererMagic;
+    Require(sceFontRebindRenderer(font) == SCE_FONT_OK);
 
     Require(sceFontUnbindRenderer(font) == SCE_FONT_OK);
     Require(sceFontRebindRenderer(font) == SCE_FONT_ERROR_NOT_BOUND_RENDERER);
@@ -68,4 +117,7 @@ int main() {
     Require(sceFontDestroyLibrary(&library) == SCE_FONT_OK);
     Require(allocations == 0);
     Require(sceFontMemoryTerm(&memory) == SCE_FONT_OK);
+#ifdef _WIN32
+    VerifyGuestTimeZoneNameToUtf8();
+#endif
 }

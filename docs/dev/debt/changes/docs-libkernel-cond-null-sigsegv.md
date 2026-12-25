@@ -1,0 +1,5 @@
+# libkernel
+
+## change [pthread_cond_init, pthread_cond_wait, pthread_cond_timedwait, pthread_cond_reltimedwait_np, pthread_cond_signal, pthread_cond_broadcast]
+
+- [pthread_cond_init, pthread_cond_wait, pthread_cond_timedwait, pthread_cond_reltimedwait_np, pthread_cond_signal, pthread_cond_broadcast](../../../core/libs/prx/libkernel/Pthread/Posix/Cond.cpp) (libkernel) - the wait calls return `EINVAL` (22) for a null condition variable or mutex as a host-safety fallback: their console behavior is unmeasured, and FreeBSD 11.4 `thr_cond.c` dereferences both (only `abstime == NULL` and the `tv_nsec` check in `_pthread_cond_timedwait` follow FreeBSD). `pthread_cond_init`, `pthread_cond_signal`, `pthread_cond_broadcast` and `pthread_cond_destroy` call `GuestFault_nid_no_patch` for a null condition variable, where a payload process on a PS5 (firmware 11.60, two runs each, prototypes assumed) took `SIGSEGV`; a title process may differ. A non-null pointer that is not accessible is not checked in any of them, except that `pthread_cond_timedwait` copies `abstime` in.

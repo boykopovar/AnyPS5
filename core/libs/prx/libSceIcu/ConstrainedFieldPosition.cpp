@@ -1,6 +1,10 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libSceIcu/FormattedValueBackend.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestPtr.hpp"
 #include "prx/libc/include/General.hpp"
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <new>
 
@@ -25,44 +29,43 @@ struct Position {
     std::int32_t limit = 0;
     std::int32_t category = CategoryUndefined;
     Constraint constraint = Constraint::None;
+    std::int64_t context = 0;
 };
 
 template <typename T>
-bool GuestCopyInPreservingErrno(T& out, const void* source) {
-    const int savedErrno = errno;
-    const bool ok = GuestCopyIn_nid_no_patch(&out, source, sizeof(T));
-    errno = savedErrno;
-    return ok;
+bool GuestCopyIn(T& out, const void* source) {
+    return GuestPtr<const T>(source).CopyIn(out);
 }
 
 template <typename T>
-bool GuestCopyOutPreservingErrno(void* destination, const T& value) {
-    const int savedErrno = errno;
-    const bool ok = GuestCopyOut_nid_no_patch(destination, &value, sizeof(T));
-    errno = savedErrno;
-    return ok;
+bool GuestCopyOut(void* destination, const T& value) {
+    return GuestPtr<T>(destination).CopyOut(value);
 }
 
-bool GuestWritablePreservingErrno(void* destination, std::size_t bytes) {
+bool GuestWritable(void* destination, std::size_t bytes) {
     const int savedErrno = errno;
-    const bool ok = GuestWritable_nid_no_patch(destination, bytes);
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(destination, bytes);
+        writable = guard.Open() && GuestWritable_nid_no_patch(destination, bytes);
+    }
     errno = savedErrno;
-    return ok;
+    return writable;
 }
 
 Position* Validate(const UConstrainedFieldPosition* handle, std::int32_t* error, const char* caller) {
     if (!error) APS5_INVALID_ARG_EX;
     std::int32_t currentError = 0;
-    if (!GuestCopyInPreservingErrno(currentError, error)) NotImplemented_nid_no_patch(caller);
+    if (!GuestCopyIn(currentError, error)) GuestFault_nid_no_patch(caller);
     if (currentError > 0) return nullptr;
     if (!handle) {
-        if (!GuestCopyOutPreservingErrno(error, IllegalArgumentError)) NotImplemented_nid_no_patch(caller);
+        if (!GuestCopyOut(error, IllegalArgumentError)) GuestFault_nid_no_patch(caller);
         return nullptr;
     }
     std::int32_t magic = 0;
-    if (!GuestCopyInPreservingErrno(magic, handle)) NotImplemented_nid_no_patch(caller);
+    if (!GuestCopyIn(magic, handle)) GuestFault_nid_no_patch(caller);
     if (magic != Magic) {
-        if (!GuestCopyOutPreservingErrno(error, InvalidFormatError)) NotImplemented_nid_no_patch(caller);
+        if (!GuestCopyOut(error, InvalidFormatError)) GuestFault_nid_no_patch(caller);
         return nullptr;
     }
     return reinterpret_cast<Position*>(const_cast<UConstrainedFieldPosition*>(handle));
@@ -70,17 +73,34 @@ Position* Validate(const UConstrainedFieldPosition* handle, std::int32_t* error,
 
 }
 
+std::int8_t Icu::NextFieldPosition(const void* value, UConstrainedFieldPosition* handle, std::int32_t* status, const char* caller) {
+    Position before{};
+    if (!GuestCopyIn(before, handle)) GuestFault_nid_no_patch(caller);
+    FormattedValueBackend::PositionState state{before.category, before.field, before.start, before.limit, before.context,
+                                               static_cast<std::int8_t>(before.constraint)};
+    const bool found = FormattedValueBackend::NextPosition(value, state, status);
+    Position after = before;
+    after.category = state.category;
+    after.field = state.field;
+    after.start = state.start;
+    after.limit = state.limit;
+    after.context = state.context;
+    if ((after.category != before.category || after.field != before.field || after.start != before.start ||
+         after.limit != before.limit || after.context != before.context) &&
+        !GuestCopyOut(handle, after)) {
+        GuestFault_nid_no_patch(caller);
+    }
+    return found ? 1 : 0;
+}
+
 extern "C" {
 
 UConstrainedFieldPosition* APS5_VABI ucfpos_open_nid_postfix(std::int32_t* error) {
-    if (error && !GuestWritablePreservingErrno(error, sizeof(*error))) {
-        NotImplemented_nid_no_patch(__func__);
-    }
     auto* position = new (std::nothrow) Position();
     if (!position) {
         if (!error) APS5_INVALID_ARG_EX;
-        if (!GuestCopyOutPreservingErrno(error, MemoryAllocationError)) {
-            NotImplemented_nid_no_patch(__func__);
+        if (!GuestCopyOut(error, MemoryAllocationError)) {
+            GuestFault_nid_no_patch(__func__);
         }
         return nullptr;
     }
@@ -124,13 +144,13 @@ void APS5_VABI ucfpos_getIndexes_nid_postfix(const UConstrainedFieldPosition* ha
     const auto* position = Validate(handle, error, __func__);
     if (!position) return;
     if (!start || !limit) APS5_INVALID_ARG_EX;
-    if (!GuestWritablePreservingErrno(start, sizeof(*start)) ||
-        !GuestWritablePreservingErrno(limit, sizeof(*limit))) {
-        NotImplemented_nid_no_patch(__func__);
+    if (!GuestWritable(start, sizeof(*start)) ||
+        !GuestWritable(limit, sizeof(*limit))) {
+        GuestFault_nid_no_patch(__func__);
     }
-    if (!GuestCopyOutPreservingErrno(start, position->start) ||
-        !GuestCopyOutPreservingErrno(limit, position->limit)) {
-        NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyOut(start, position->start) ||
+        !GuestCopyOut(limit, position->limit)) {
+        GuestFault_nid_no_patch(__func__);
     }
 }
 

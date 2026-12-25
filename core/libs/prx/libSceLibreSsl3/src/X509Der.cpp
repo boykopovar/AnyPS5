@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/X509EncodingInternal.hpp"
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
@@ -52,23 +53,34 @@ static_assert(offsetof(LibreSslAsn1Object, data) == 24);
 template <typename T>
 T CopyIn(const T* source, int line) {
     T value{};
-    const int savedErrno = errno;
     const bool ok = GuestCopyIn_nid_no_patch(&value, source, sizeof(value));
-    errno = savedErrno;
     if (!ok) NotImplementedAt_nid_no_patch("i2d_X509", __FILE__, line);
     return value;
+}
+
+std::size_t CheckedElementSize(std::size_t content) {
+    std::size_t lengthBytes = 1;
+    if (content >= 0x80) {
+        for (std::size_t rest = content; rest != 0; rest >>= 8) ++lengthBytes;
+    }
+    const auto overhead = lengthBytes + 1;
+    const auto limit = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    if (content > limit - overhead) throw std::overflow_error("i2d_X509: encoding exceeds INT_MAX bytes");
+    return content + overhead;
 }
 
 void AppendGuestBytes(std::vector<unsigned char>& output, const unsigned char* source, std::int64_t length, const char* what) {
     if (length < 0) throw std::invalid_argument(std::string("i2d_X509: negative ") + what + " length");
     if (length == 0) return;
-    if (!source) throw std::invalid_argument(std::string("i2d_X509: null ") + what + " data");
+    const auto limit = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    if (static_cast<std::uint64_t>(length) > limit) throw std::overflow_error("i2d_X509: encoding exceeds INT_MAX bytes");
     const auto size = static_cast<std::size_t>(length);
     const auto offset = output.size();
+    if (offset > limit || size > limit - offset) throw std::overflow_error("i2d_X509: encoding exceeds INT_MAX bytes");
+    static_cast<void>(CheckedElementSize(offset + size));
+    if (!source) throw std::invalid_argument(std::string("i2d_X509: null ") + what + " data");
     output.resize(offset + size);
-    const int savedErrno = errno;
     const bool ok = GuestCopyIn_nid_no_patch(output.data() + offset, source, size);
-    errno = savedErrno;
     if (!ok) NotImplementedAt_nid_no_patch("i2d_X509", __FILE__, __LINE__);
 }
 
@@ -85,6 +97,9 @@ void AppendLength(std::vector<unsigned char>& output, std::size_t length) {
 }
 
 void AppendElement(std::vector<unsigned char>& output, int tag, bool constructed, const std::vector<unsigned char>& content) {
+    const auto elementSize = CheckedElementSize(content.size());
+    const auto limit = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    if (output.size() > limit - elementSize) throw std::overflow_error("i2d_X509: encoding exceeds INT_MAX bytes");
     output.push_back(static_cast<unsigned char>(tag | (constructed ? Constructed : 0)));
     AppendLength(output, content.size());
     output.insert(output.end(), content.begin(), content.end());
@@ -100,12 +115,11 @@ void AppendObject(std::vector<unsigned char>& output, const void* guestObject) {
 
 std::vector<unsigned char> BitStringContent(const LibreSsl3Asn1String& bits) {
     if (bits.length < 0) throw std::invalid_argument("i2d_X509: negative signature length");
-    if (bits.length == std::numeric_limits<int>::max()) return {};
     std::vector<unsigned char> data;
     AppendGuestBytes(data, bits.data, bits.length, "signature");
     std::size_t used = data.size();
     int unused = 0;
-    if ((bits.flags & BitsLeftFlag) != 0) {
+    if (bits.length > 0 && (bits.flags & BitsLeftFlag) != 0) {
         unused = static_cast<int>(bits.flags & 0x07);
     } else {
         while (used > 0 && data[used - 1] == 0) --used;
@@ -125,7 +139,13 @@ std::vector<unsigned char> BitStringContent(const LibreSsl3Asn1String& bits) {
 
 void AppendBitString(std::vector<unsigned char>& output, const LibreSsl3Asn1String* guestBits) {
     if (!guestBits) return;
-    AppendElement(output, TypeBitString, false, BitStringContent(CopyIn(guestBits, __LINE__)));
+    const auto bits = CopyIn(guestBits, __LINE__);
+    if (bits.length < 0) throw std::invalid_argument("i2d_X509: negative signature length");
+    const auto elementSize = CheckedElementSize(static_cast<std::size_t>(bits.length) + 1);
+    const auto limit = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    if (output.size() > limit - elementSize) throw std::overflow_error("i2d_X509: encoding exceeds INT_MAX bytes");
+    static_cast<void>(CheckedElementSize(output.size() + elementSize));
+    AppendElement(output, TypeBitString, false, BitStringContent(bits));
 }
 
 bool IsStringType(int type) {
@@ -179,9 +199,15 @@ void AppendAlgorithm(std::vector<unsigned char>& output, const LibreSsl3X509Algo
 
 void AppendCertificateInfo(std::vector<unsigned char>& output, const LibreSsl3CertificateInfo* guestInfo) {
     if (!guestInfo) return;
-    const auto encoding = CopyIn(reinterpret_cast<const Encoding*>(guestInfo->encoding), __LINE__);
-    if (encoding.modified != 0)
-        NotImplementedAt_nid_no_patch("i2d_X509: re-encoding a modified certificate info", __FILE__, __LINE__);
+    const auto info = CopyIn(guestInfo, __LINE__);
+    const auto encoding = CopyIn(reinterpret_cast<const Encoding*>(info.encoding), __LINE__);
+    if (encoding.modified != 0) {
+        std::vector<unsigned char> algorithm;
+        AppendAlgorithm(algorithm, static_cast<const LibreSsl3X509Algor*>(info.signature));
+        const auto encoded = LibreSsl3Internal::EncodeCertificateInfo_nid_no_patch(guestInfo, algorithm);
+        output.insert(output.end(), encoded.begin(), encoded.end());
+        return;
+    }
     AppendGuestBytes(output, encoding.bytes, encoding.length, "cached certificate info");
 }
 
@@ -218,9 +244,7 @@ extern "C" int APS5_VABI i2d_X509_nid_postfix(const LibreSsl3Certificate* certif
         if (!written) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     }
     unsigned char* const next = allocated ? allocated : target + encoded.size();
-    const int savedErrno = errno;
     const bool stored = GuestCopyOut_nid_no_patch(output, &next, sizeof(next));
-    errno = savedErrno;
     if (!stored) {
         if (allocated) free_nid_postfix(allocated);
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);

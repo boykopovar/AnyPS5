@@ -49,6 +49,7 @@ constexpr std::uint32_t TargetHeight = 32;
 constexpr std::uint32_t Images = 8;
 constexpr std::uint32_t Key = 3;
 constexpr std::uint32_t Other = 5;
+constexpr std::uint32_t NullFormat = 1;
 
 alignas(256) constexpr std::array<std::uint32_t, 6> VertexCode{0xe0382000u, 0x80000005u, 0xbf8c3f70u, 0xf80008cfu, 0x03020100u, 0xbf810000u};
 
@@ -59,6 +60,11 @@ alignas(256) constexpr std::array<std::uint32_t, 16> PixelTableCode{
 
 alignas(256) constexpr std::array<std::uint32_t, 11> PixelArrayCode{
     0xf42c0300u, 0xfa000060u, 0x7e140280u, 0x7e160280u, 0xbf8cc07fu, 0xf0000f08u, 0x0003100au, 0xbf8c3f70u, 0xf800180fu, 0x13121110u, 0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 19> PixelNullFormatCode{
+    0xf42c0300u, 0xfa000020u, 0xf42c0500u, 0xfa000040u, 0xf42c0700u, 0xfa000060u, 0x7e140280u, 0x7e160280u, 0xbf8cc07fu, 0xf0000108u,
+    0x0003100au, 0xf0000108u, 0x0005110au, 0xf0000108u, 0x0007120au, 0xbf8c3f70u, 0xf800180fu, 0x10111012u, 0xbf810000u,
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 7> StoreCode{
@@ -157,9 +163,9 @@ Scene& NewScene() {
     return *Scenes.emplace_back(std::make_unique<Scene>());
 }
 
-void Build(AgcDriver::VulkanDevice& device, Scene& scene, bool arrays = false) {
+void Build(AgcDriver::VulkanDevice& device, Scene& scene, bool arrays = false, bool nullFormat = false) {
     const auto target = device.Target();
-    const std::uint32_t stride = arrays ? 8u : 4u;
+    const std::uint32_t stride = arrays || nullFormat ? 8u : 4u;
     for (std::uint32_t image = 0; image < Images; ++image) {
         std::fill_n(scene.Texels(image), TexelWidth * TexelHeight, image == Key ? 1.0f : 0.0f);
         if (arrays) {
@@ -170,6 +176,7 @@ void Build(AgcDriver::VulkanDevice& device, Scene& scene, bool arrays = false) {
             std::copy(words.begin(), words.end(), scene.Table() + image * stride);
         }
     }
+    if (nullFormat) scene.Table()[NullFormat * stride + 1u] &= ~(0x1ffu << 20u);
     std::vector<std::uint32_t> vertexUserData(4, 0u);
     auto* triangle = reinterpret_cast<std::array<float, 4>*>(scene.Constants() + 64);
     std::copy(Triangle.begin(), Triangle.end(), triangle);
@@ -192,7 +199,7 @@ void Build(AgcDriver::VulkanDevice& device, Scene& scene, bool arrays = false) {
     pixel.targetOutputMode[0] = 9;
     pixel.targetExportMapping.fill(0xe4u);
     std::vector<std::uint32_t> pixelUserData(12, 0u);
-    const std::span<const std::uint32_t> code = arrays ? std::span<const std::uint32_t>(PixelArrayCode) : std::span<const std::uint32_t>(PixelTableCode);
+    const std::span<const std::uint32_t> code = nullFormat ? std::span<const std::uint32_t>(PixelNullFormatCode) : arrays ? std::span<const std::uint32_t>(PixelArrayCode) : std::span<const std::uint32_t>(PixelTableCode);
     const auto tableWords = Buffer(scene.Table(), Images * stride * 4u);
     std::copy(tableWords.begin(), tableWords.end(), pixelUserData.begin());
     pixelUserData[4] = Key;
@@ -466,6 +473,37 @@ void Imported(AgcDriver::VulkanDevice& device) {
     Settle(device, scene, "import (after)");
 }
 
+void SetSnapshotLimit(const char* mib) {
+#ifdef _WIN32
+    _putenv_s("APS5_DRAW_SNAPSHOT_MAX_MIB", mib);
+#else
+    setenv("APS5_DRAW_SNAPSHOT_MAX_MIB", mib, 1);
+#endif
+}
+
+void ClearTarget() {
+    std::memset(Target->base, 0, TargetBytes);
+}
+
+void ReboundWithoutSnapshot(AgcDriver::VulkanDevice& device) {
+    SetSnapshotLimit("0");
+    auto& scene = NewScene();
+    Build(device, scene);
+    Settle(device, scene, "rebound without snapshot");
+    SetSnapshotLimit("64");
+    {
+        std::lock_guard lock(GuestMemory::GpuMutex());
+        AgcDriver::Graphics::ClearCachedTextures(device.Device());
+    }
+    ClearTarget();
+    auto outcome = Draw(device, scene);
+    Require(outcome.rebound >= 1.0 && outcome.brightest == 255u, "rebound without snapshot: the draw after its textures left the cache did not re-bind them and sample the key texel (" + outcome.Describe() + ")");
+    ClearTarget();
+    outcome = Draw(device, scene);
+    Require(outcome.brightest == 255u, "rebound without snapshot: the draw after the re-bind lost the key texel (" + outcome.Describe() + ")");
+    Settle(device, scene, "rebound without snapshot (after)");
+}
+
 void ArraySlices(AgcDriver::VulkanDevice& device) {
     auto& scene = NewScene();
     Build(device, scene, true);
@@ -477,6 +515,17 @@ void ArraySlices(AgcDriver::VulkanDevice& device) {
     outcome = Draw(device, scene);
     Require(outcome.brightest == 0u && outcome.rebound == 0.0 && outcome.fallback == 0.0 && outcome.builds == 0.0, "array: a write to another slice of a 2D array read as 2D re-bound the element the draw reads from its base slice (" + outcome.Describe() + ")");
     Settle(device, scene, "array (after)", 0u);
+}
+
+void NullFormatSlot(AgcDriver::VulkanDevice& device) {
+    auto& scene = NewScene();
+    Build(device, scene, false, true);
+    Settle(device, scene, "null format");
+    Fill(scene.Texels(Key), 0.5f);
+    auto outcome = Draw(device, scene);
+    Require(outcome.brightest == 127u || outcome.brightest == 128u, "null format: a CPU write to a texture bound after a T# without a format did not sample its new texels (" + outcome.Describe() + ")");
+    Require(outcome.partial == 1.0 && outcome.bumped == 1.0 && outcome.fallback == 0.0 && outcome.builds == 0.0, "null format: expected one bumped element re-resolved by the index without a fallback (" + outcome.Describe() + ")");
+    Settle(device, scene, "null format (after)", outcome.brightest);
 }
 
 void OverflowedHistory(AgcDriver::VulkanDevice& device) {
@@ -527,7 +576,7 @@ int main(int argc, char** argv) {
         TargetBytes = AgcDriver::Graphics::ColorTargetLayout(TargetWidth, TargetHeight, AgcDriver::Graphics::ColorTileMode::RenderTarget, 4).Bytes();
         GuestBlocks target((TargetBytes + BlockBytes - 1) / BlockBytes * BlockBytes);
         Target = &target;
-        const std::array<std::pair<const char*, std::function<void(AgcDriver::VulkanDevice&)>>, 11> cases{{{"cpu", &CpuWrite}, {"table", &TableWord}, {"pending", &PendingWrite}, {"remap", &Remap}, {"compared", &Compared}, {"driver", &DriverStore}, {"unwatch", &UnwatchRange}, {"release", &Released}, {"import", &Imported}, {"array", &ArraySlices}, {"overflow", &OverflowedHistory}}};
+        const std::array<std::pair<const char*, std::function<void(AgcDriver::VulkanDevice&)>>, 13> cases{{{"cpu", &CpuWrite}, {"table", &TableWord}, {"pending", &PendingWrite}, {"remap", &Remap}, {"compared", &Compared}, {"driver", &DriverStore}, {"unwatch", &UnwatchRange}, {"release", &Released}, {"import", &Imported}, {"rebound", &ReboundWithoutSnapshot}, {"array", &ArraySlices}, {"nullformat", &NullFormatSlot}, {"overflow", &OverflowedHistory}}};
         for (const auto& [name, run] : cases) {
             if (!args.empty() && std::find(args.begin(), args.end(), name) == args.end()) continue;
             run(*device);

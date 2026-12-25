@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 namespace Relinker {
@@ -135,6 +136,9 @@ std::vector<ProgramHeader> ElfReader::ReadProgramHeaders() const {
     if (!_rangeFits(header.ProgramHeaderOffset, tableSize, _fileBuffer.size())) {
         throw RelinkerException("FileByteOffset out of bounds", header.ProgramHeaderOffset);
     }
+    if (header.ProgramHeaderCount == PN_XNUM) {
+        throw RelinkerException("Extended program header counts are not supported", 0x38);
+    }
 
     std::vector<ProgramHeader> headers;
     FileByteOffset offset = header.ProgramHeaderOffset;
@@ -152,8 +156,12 @@ std::vector<ProgramHeader> ElfReader::ReadProgramHeaders() const {
 
         if (ph.Type == PT_LOAD && ph.FileSize > ph.MemorySize)
             throw RelinkerException("PT_LOAD file size exceeds memory size", ph.Offset);
+        if (ph.Type == PT_LOAD && ph.MemorySize > std::numeric_limits<std::uint64_t>::max() - ph.MappedAddress)
+            throw RelinkerException("PT_LOAD address range overflow", ph.MappedAddress);
         if (ph.Type == PT_LOAD && !_rangeFits(ph.Offset, ph.FileSize, _fileBuffer.size()))
             throw RelinkerException("Segment offset out of bounds", ph.Offset);
+        if (ph.Type == PT_LOAD && ph.Alignment > 1 && !std::has_single_bit(ph.Alignment))
+            throw RelinkerException("PT_LOAD alignment is not a power of two", ph.Offset);
 
         headers.push_back(ph);
         offset += header.ProgramHeaderEntrySize;
@@ -176,6 +184,10 @@ std::vector<ProgramHeader> ElfReader::ReadProgramHeaders() const {
             covered = true;
         }
         if (!covered) {
+            if (relro.MemorySize > std::numeric_limits<std::uint64_t>::max() - relro.MappedAddress)
+                throw RelinkerException("PT_SCE_RELRO address range overflow", relro.MappedAddress);
+            if (relro.Alignment > 1 && !std::has_single_bit(relro.Alignment))
+                throw RelinkerException("PT_SCE_RELRO alignment is not a power of two", relro.Offset);
             auto protection = relro;
             protection.Type = PT_GNU_RELRO;
             protection.Flags = PF_R;
@@ -223,22 +235,43 @@ std::vector<ProgramHeader> ElfReader::ReadProgramHeaders() const {
 }
 
 std::vector<SectionHeader> ElfReader::ReadSectionHeaders() const {
+    return _readSectionHeaders(true);
+}
+
+std::vector<SectionHeader> ElfReader::_readSectionHeaders(const bool resolveNames) const {
     const ElfHeader header = ReadHeader();
-    if (header.SectionHeaderCount != 0 && header.SectionHeaderEntrySize != kShdrEntrySize) {
+    std::uint64_t sectionCount = header.SectionHeaderCount;
+    std::uint64_t stringIndex = header.SectionHeaderStringIndex;
+    const bool extendedCount = sectionCount == 0 && header.SectionHeaderOffset != 0;
+    const bool extendedStringIndex = stringIndex == SHN_XINDEX && header.SectionHeaderOffset != 0;
+    if (extendedCount || extendedStringIndex) {
+        if (header.SectionHeaderEntrySize != kShdrEntrySize) {
+            throw RelinkerException("Invalid ELF section header entry size: expected 64 bytes", 0x3a);
+        }
+        if (!_rangeFits(header.SectionHeaderOffset, kShdrEntrySize, _fileBuffer.size())) {
+            throw RelinkerException("Section header table out of bounds", header.SectionHeaderOffset);
+        }
+        if (extendedCount) sectionCount = _readU64At(header.SectionHeaderOffset + kShdrSizeOffset);
+        if (extendedStringIndex) stringIndex = _readU32At(header.SectionHeaderOffset + kShdrLinkOffset);
+    }
+    if (sectionCount != 0 && header.SectionHeaderEntrySize != kShdrEntrySize) {
         throw RelinkerException("Invalid ELF section header entry size: expected 64 bytes", 0x3a);
     }
-    const ByteCount tableSize = static_cast<ByteCount>(header.SectionHeaderCount) * header.SectionHeaderEntrySize;
+    if (sectionCount > _fileBuffer.size() / kShdrEntrySize) {
+        throw RelinkerException("Section header table out of bounds", header.SectionHeaderOffset);
+    }
+    const ByteCount tableSize = sectionCount * header.SectionHeaderEntrySize;
     if (!_rangeFits(header.SectionHeaderOffset, tableSize, _fileBuffer.size())) {
         throw RelinkerException("Section header table out of bounds", header.SectionHeaderOffset);
     }
-    if (header.SectionHeaderStringIndex != 0 && header.SectionHeaderStringIndex >= header.SectionHeaderCount) {
+    if (stringIndex != 0 && stringIndex >= sectionCount) {
         throw RelinkerException("Section header string table index out of bounds", 0x3e);
     }
 
     std::vector<SectionHeader> headers;
     FileByteOffset offset = header.SectionHeaderOffset;
 
-    for (std::uint16_t i = 0; i < header.SectionHeaderCount; ++i) {
+    for (std::uint64_t i = 0; i < sectionCount; ++i) {
         SectionHeader sh;
         const std::uint32_t nameOffset = _readU32At(offset);
         sh.Type = _readU32At(offset + 0x04);
@@ -252,7 +285,7 @@ std::vector<SectionHeader> ElfReader::ReadSectionHeaders() const {
         sh.EntrySize = _readU64At(offset + kShdrEntSizeOffset);
 
         if ((sh.Type == SHT_SYMTAB || sh.Type == SHT_DYNSYM || sh.Type == SHT_RELA || sh.Type == SHT_REL || sh.Type == SHT_DYNAMIC)
-            && sh.Link >= header.SectionHeaderCount) {
+            && sh.Link >= sectionCount) {
             throw RelinkerException("Section link index out of bounds", offset + kShdrLinkOffset);
         }
 
@@ -262,6 +295,10 @@ std::vector<SectionHeader> ElfReader::ReadSectionHeaders() const {
 
         if ((sh.Type == SHT_SYMTAB || sh.Type == SHT_DYNSYM) && sh.EntrySize != kSymEntrySize) {
             throw RelinkerException("Invalid symbol table entry size", offset + kShdrEntSizeOffset);
+        }
+
+        if (sh.Type == SHT_DYNAMIC && sh.EntrySize != kDynEntrySize) {
+            throw RelinkerException("Invalid dynamic section entry size", offset + kShdrEntSizeOffset);
         }
 
         if (sh.Type == SHT_RELA && sh.EntrySize != kRelaEntrySize) {
@@ -278,7 +315,7 @@ std::vector<SectionHeader> ElfReader::ReadSectionHeaders() const {
             }
         }
 
-        sh.Name = sh.Type == SHT_NULL ? "" : _resolveShdrName(nameOffset, header);
+        if (resolveNames && sh.Type != SHT_NULL) sh.Name = _resolveShdrName(nameOffset, header, stringIndex);
 
         headers.push_back(sh);
         offset += header.SectionHeaderEntrySize;
@@ -287,13 +324,25 @@ std::vector<SectionHeader> ElfReader::ReadSectionHeaders() const {
     return headers;
 }
 
-std::string ElfReader::_resolveShdrName(std::uint32_t nameOffset, const ElfHeader& header) const {
-    if (header.SectionHeaderStringIndex == 0) {
+std::uint64_t ElfReader::ReadDynamicSymbolCount(const FileByteOffset symbolOffset, const std::uint32_t minimum) const {
+    const auto sections = _readSectionHeaders(false);
+    const auto symbols = std::find_if(sections.begin(), sections.end(), [&](const auto& section) {
+        return section.Type == SHT_DYNSYM && section.Offset == symbolOffset;
+    });
+    if (symbols == sections.end()) return minimum;
+    const auto size = symbols->SectionSize;
+    if (size % kSymEntrySize != 0 || size / kSymEntrySize < minimum)
+        throw RelinkerException("Invalid dynamic symbol count", symbolOffset);
+    return size / kSymEntrySize;
+}
+
+std::string ElfReader::_resolveShdrName(std::uint32_t nameOffset, const ElfHeader& header, const std::uint64_t stringIndex) const {
+    if (stringIndex == 0) {
         return "";
     }
 
     FileByteOffset shstrOffset = header.SectionHeaderOffset +
-                        (header.SectionHeaderStringIndex * header.SectionHeaderEntrySize);
+                        (stringIndex * header.SectionHeaderEntrySize);
 
     if (_readU32At(shstrOffset + kShdrTypeOffset) != SHT_STRTAB) {
         throw RelinkerException("Section names do not reference a string table", shstrOffset);
@@ -308,6 +357,9 @@ std::string ElfReader::_resolveShdrName(std::uint32_t nameOffset, const ElfHeade
     }
     if (nameOffset >= strTableSize) {
         throw RelinkerException("Section name offset out of bounds", nameOffset);
+    }
+    if (_fileBuffer[strTableOffset] != 0 || _fileBuffer[strTableOffset + strTableSize - 1] != 0) {
+        throw RelinkerException("Section name string table must begin and end with a null byte", strTableOffset);
     }
     const auto first = _fileBuffer.begin() + strTableOffset + nameOffset;
     const auto end = _fileBuffer.begin() + strTableOffset + strTableSize;

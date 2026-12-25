@@ -1,0 +1,18 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_sleep_hold_tests ${LIBS_INCLUDE_DIR}/tests/GuestSleepHold.cpp)
+    target_include_directories(guest_sleep_hold_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_sleep_hold_tests PRIVATE libkernel libc)
+    target_compile_definitions(guest_sleep_hold_tests PRIVATE APS5_SLEEP_HOLD_TESTING)
+    configure_windows_unwind(guest_sleep_hold_tests)
+    add_test(NAME guest_sleep_hold COMMAND guest_sleep_hold_tests)
+    add_test(NAME guest_sleep_hold_default COMMAND guest_sleep_hold_tests)
+    set_tests_properties(guest_sleep_hold guest_sleep_hold_default PROPERTIES TIMEOUT 60)
+    set_tests_properties(guest_sleep_hold PROPERTIES ENVIRONMENT "APS5_SLEEP_HOLD=1")
+    set_tests_properties(guest_sleep_hold_default PROPERTIES ENVIRONMENT_MODIFICATION "APS5_SLEEP_HOLD=unset:")
+    if(WIN32)
+        set_tests_properties(guest_sleep_hold PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+        set_tests_properties(guest_sleep_hold_default PROPERTIES ENVIRONMENT_MODIFICATION
+            "APS5_SLEEP_HOLD=unset:;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+endif()

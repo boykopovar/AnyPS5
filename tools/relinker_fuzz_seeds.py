@@ -1,7 +1,11 @@
 import argparse
+import errno
 import importlib
 import inspect
+import io
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -13,8 +17,8 @@ SELECTORS = (0, 1, 2, 4)
 
 def without_arguments(function):
     for parameter in inspect.signature(function).parameters.values():
-        positional = parameter.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
-        if positional and parameter.default is inspect.Parameter.empty:
+        variadic = parameter.kind in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD)
+        if not variadic and parameter.default is inspect.Parameter.empty:
             return False
     return True
 
@@ -40,6 +44,32 @@ def images():
                 yield f"{path.stem}-{name}", bytes(data)
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Write relinker test fixtures as relinker_conversion_fuzzer seeds")
     parser.add_argument("output", type=Path)
@@ -61,13 +91,19 @@ def main(argv=None):
     try:
         for name, data in images():
             for selector in selectors:
-                (arguments.output / f"{name}-{selector}").write_bytes(bytes([selector]) + data)
+                with tempfile.TemporaryDirectory(dir=arguments.output) as temporary:
+                    seed = Path(temporary) / "seed"
+                    seed.write_bytes(bytes([selector]) + data)
+                    seed.replace(arguments.output / f"{name}-{selector}")
                 count += 1
     except OSError as error:
         parser.error(str(error))
-    print(f"{count} seeds written to {arguments.output}")
+    write_stdout(f"{count} seeds written to {arguments.output}\n")
     return 0
 
 
 if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     sys.exit(main())

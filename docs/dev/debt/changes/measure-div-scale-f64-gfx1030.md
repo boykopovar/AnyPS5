@@ -1,0 +1,5 @@
+# shader
+
+## change [v_div_scale_f64 in denormal modes 0, 1 and 2]
+
+- [v_div_scale_f64 in denormal modes 0, 1 and 2](../../../core/shader/recompiler/Translation/src/Float64Instructions.cpp) is not measured on the PS5's gfx1013. Its inputs flush to a zero of their sign when bit 0 of the `FLOAT_MODE` f16/f64 denormal field is clear (0, 2); a flushed src1 or src2 gives the default NaN 0xfff8000000000000, a flushed src0 alone a signed zero. A rescaled src0 is scaled by 2^128 or 2^-128 and rounded in the f64 round mode as `v_ldexp_f64` is, a result tiny before rounding becoming a signed zero when bit 1 is clear (0, 1); scaling a nonzero src0 whose exponent field is below 117 down gives the round mode's overflow result instead. Measured on RDNA2 (gfx1036, AMD Windows driver 32.0.21045.29003) in every f64 denormal and round mode at IEEE 0 and 1 over 55.6 million results with no mismatch; gfx1030 and gfx1101 agree on the overflow and the flush. Shaders without a known float mode round to nearest even and keep tiny results.

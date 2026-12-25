@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## change [Buffer descriptors past the range limit]
+
+- [Buffer descriptors past the range limit](../../../core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp) (libSceAgcDriver) - a buffer V# whose size is over `maxStorageBufferRange` is bound only up to the end of the readable registered allocation holding its base when that allocation ends before the limit; a V# over an allocation that reaches the limit still throws. Without `nullDescriptor`, those at unregistered bases share one 16-byte buffer, which keeps stores. A V# within its offset adjustment of the limit is bound by the limit rounded down to a DWORD, so its last bytes are past the bound range. Titles leave such words in descriptor slots their shaders do not reach on the path taken (PPSA10528 binds `c8010002 2c6bec20 c0053c00 04000013`, about 33 TB from an address above the user address space). What the console returns for an access past the bound range is not known; here the device's robust buffer access decides. Follows the review of #3202, not measured on hardware.

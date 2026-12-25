@@ -80,7 +80,8 @@ int main() {
         _ZSt14_Atomic_assertPKcS0__nid_postfix(nullptr, "atomic_load");
     } catch (const std::runtime_error& error) {
         threw = true;
-        Require(std::string(error.what()).find("null string") != std::string::npos);
+        const std::string message = error.what();
+        Require(message.starts_with("fputs_nid_postfix") && message.find("faults on") != std::string::npos);
     }
     Require(threw);
 

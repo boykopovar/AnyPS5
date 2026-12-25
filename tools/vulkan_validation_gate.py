@@ -1,8 +1,10 @@
 import argparse
 import collections
 import contextlib
+import errno
 import functools
 import hashlib
+import io
 import json
 import math
 import os
@@ -17,12 +19,14 @@ import xml.etree.ElementTree as ET
 
 FORCED = {"ANYPS5_REQUIRE_VULKAN": "1", "ANYPS5_NO_SHADER_CACHE": "1",
           "VK_INSTANCE_LAYERS": "VK_LAYER_KHRONOS_validation", "VK_LOADER_DEBUG": "layer"}
-PUBLIC_ENV = ("ANYPS5_GPU", "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_LAYER_PATH")
+PUBLIC_ENV = ("ANYPS5_GPU", "ANYPS5_GPU_INDEX", "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_LAYER_PATH")
 DIAGNOSTIC = re.compile(r"\b(VUID-[A-Za-z0-9_-]+|SYNC-HAZARD-[A-Za-z0-9_-]+)")
-UNASSIGNED = re.compile(r"\[\s*(UNASSIGNED-[^]\r\n]+?)\s*\]|Validation (?:Error|Warning):\s*\[\s*((?!\s|VUID-|SYNC-HAZARD-|UNASSIGNED-)[^]\r\n]+?)\s*\]")
-MESSAGE = re.compile(r"Validation (?:Error|Warning):|(?:VUID-|SYNC-HAZARD-)[\w-]+\s*\((?:ERROR|WARNING)\s*/")
+VALIDATION_ID = re.compile(
+    r"Validation (?:Error|(?:Performance )?Warning):\s*\[\s*([^]\r\n]+?)\s*\]"
+    rf"|{DIAGNOSTIC.pattern}\s*\((?:ERROR|WARNING)\s*/")
 MISSING_LAYER = "was not found but was requested by env var VK_INSTANCE_LAYERS"
 INSERTED_LAYER = 'Insert instance layer "VK_LAYER_KHRONOS_validation"'
+DRAIN_SECONDS = 10
 
 if os.name == "nt":
     import ctypes
@@ -65,7 +69,6 @@ if os.name == "nt":
     KILL_ON_JOB_CLOSE, LIMITS, ACCOUNTING = 0x2000, 9, 1
     PROCESS_SET_QUOTA_AND_TERMINATE = 0x0101
     INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-    DRAIN_SECONDS = 10
 
 
 class GateError(Exception):
@@ -81,7 +84,7 @@ def positive(value):
 
 def git(source, *arguments):
     return subprocess.run(["git", "-C", str(source), *arguments], capture_output=True,
-                          text=True, check=True).stdout.strip()
+                          text=True, encoding="utf-8", check=True).stdout.removesuffix("\n")
 
 
 def identity(source, expected):
@@ -133,9 +136,11 @@ def guard():
         raise
 
 
-def contain(pid):
+def contain(pid, prepare=None):
     job = new_job()
     try:
+        if prepare is not None:
+            prepare(job)
         process = win32("OpenProcess", PROCESS_SET_QUOTA_AND_TERMINATE, False, pid)
         try:
             win32("AssignProcessToJobObject", job, process)
@@ -222,6 +227,32 @@ def run_in_job(command, log, environment, timeout):
         return code
 
 
+def kill_group(process):
+    deadline = time.monotonic() + DRAIN_SECONDS
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+        return
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        if sys.platform != "darwin":
+            raise
+    with contextlib.suppress(OSError):
+        process.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=max(0.0, deadline - time.monotonic()))
+    while True:
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        if time.monotonic() >= deadline:
+            raise GateError("command process group remains after termination")
+        time.sleep(0.02)
+
+
 def run(command, log, environment, timeout):
     if os.name == "nt":
         return run_in_job(command, log, environment, timeout)
@@ -231,10 +262,7 @@ def run(command, log, environment, timeout):
         try:
             return process.wait(timeout=timeout)
         finally:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            kill_group(process)
             process.wait()
 
 
@@ -269,7 +297,12 @@ def artifact_hashes(build, tests, runtime):
         if not path.is_relative_to(build) or not path.exists():
             raise GateError(f"runtime path must exist inside the build: {relative}")
         if path.is_dir():
-            paths.update(p.resolve() for p in path.rglob("*") if p.is_file())
+            for entry in path.rglob("*"):
+                resolved = entry.resolve()
+                if not resolved.is_relative_to(build):
+                    raise GateError(f"runtime path resolves outside the build: {entry}")
+                if resolved.is_file():
+                    paths.add(resolved)
         else:
             paths.add(path)
     hashes = {}
@@ -289,7 +322,7 @@ def check_timeouts(tests, limit):
                 raise GateError(f"{test['name']}: TIMEOUT_AFTER_MATCH can restart the requested test timeout")
             if prop["name"] == "TIMEOUT":
                 value = prop["value"]
-                if type(value) not in (int, float) or not math.isfinite(value) or not 0 < value <= limit:
+                if type(value) not in (int, float) or not 0 < value <= limit or not math.isfinite(value):
                     raise GateError(f"{test['name']}: TIMEOUT must be positive and at most {limit} seconds")
 
 
@@ -307,14 +340,15 @@ def parse_report(path, expected):
         inserted = False
         for channel in ("system-out", "system-err"):
             for line in (case.findtext(channel) or "").splitlines():
-                if MESSAGE.search(line):
-                    messages.update(DIAGNOSTIC.findall(line))
-                    messages.update(first or other for first, other in UNASSIGNED.findall(line))
+                if match := VALIDATION_ID.search(line):
+                    diagnostic = (match.group(1) or match.group(2)).strip()
+                    if diagnostic:
+                        messages[diagnostic] += 1
                 if MISSING_LAYER in line:
                     missing.append(line)
                 inserted = inserted or INSERTED_LAYER in line
         failed = (case.find("failure") is not None or case.find("error") is not None
-                  or case.find("skipped") is not None or case.get("status") in ("disabled", "notrun"))
+                  or case.find("skipped") is not None or case.get("status", "run") != "run")
         if failed or missing or not inserted:
             problems.append(name)
         results[name] = {"diagnostics": dict(messages), "missing_layers": missing, "layer_inserted": inserted,
@@ -344,6 +378,32 @@ def compare(iterations):
 
 def save(output, report):
     (output / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def main(argv=None):
@@ -463,7 +523,7 @@ def main(argv=None):
         report.update(compare(report["iterations"]))
         report["status"] = "complete"
         save(output, report)
-        print(f"{len(names)} tests, {args.repeat} iterations per build; report: {output / 'report.json'}")
+        write_stdout(f"{len(names)} tests, {args.repeat} iterations per build; report: {output / 'report.json'}\n")
         return report["exit_code"]
     except (GateError, OSError, RuntimeError, ValueError, KeyError, ET.ParseError, subprocess.SubprocessError) as error:
         report["error"] = str(error)

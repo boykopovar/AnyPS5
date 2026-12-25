@@ -75,6 +75,37 @@ class BenchmarkCompareTests(unittest.TestCase):
                 self.series_run("B2", "candidate", "2", [2000] * 500),
                 self.series_run("A2", "baseline", "2", [2500] * 400)]
 
+    def test_capture_changed_while_reading_is_rejected(self):
+        path = self.write_capture(compressed=False)
+        before = path.stat()
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns - 2_000_000_000))
+        after = path.stat()
+        with patch.object(benchmark_compare.os, "fstat", side_effect=[before, after]):
+            with self.assertRaisesRegex(ValueError, "input changed while reading"):
+                benchmark_compare.read_benchmark_json(path)
+
+    def test_exponent_overflow_in_an_extension_is_rejected_as_nonfinite_json(self):
+        path = self.root / "capture.json"
+        path.write_text('{"extension":{"time":1e999}}', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "non-finite JSON number"):
+            benchmark_compare.read_benchmark_json(path)
+
+    def test_series_rejects_a_capture_path_containing_nul_at_validation(self):
+        path = self.write_series([{"id": "A", "arm": "baseline", "pair": "1", "capture": "bad\0.json"}])
+        with self.assertRaisesRegex(ValueError, "capture contains a NUL character"):
+            benchmark_compare.load_benchmark_series(path)
+
+    def test_case_variants_of_full_git_hashes_do_not_indicate_build_drift(self):
+        for length in (40, 64):
+            with self.subTest(length=length):
+                sha = "a" * length
+                runs = [self.series_run("A1", "baseline", "1", [1000], sha),
+                        self.series_run("B1", "candidate", "1", [2000]),
+                        self.series_run("A2", "baseline", "2", [3000], sha.upper()),
+                        self.series_run("B2", "candidate", "2", [4000])]
+                report = benchmark_compare.compare_benchmark_runs(self.write_series(runs), require_matching_context=True)
+                self.assertEqual(report["runs"][2]["summary"]["metadata"]["commit"], sha.upper())
+
     def cli(self, *arguments):
         status = 0
         with patch.object(sys, "stdout", new_callable=io.StringIO) as output, \
@@ -163,6 +194,11 @@ class BenchmarkCompareTests(unittest.TestCase):
         for key in ("fps", "mean_frame_ms", "gpu_busy_ms_per_frame"):
             self.assertIsNone(metrics[key])
         self.assertTrue(all(value is None for value in metrics["frame_ms"].values()))
+
+    def test_zero_frame_interval_does_not_claim_a_serialization_mismatch(self):
+        result = self.summarize(benchmark_capture([benchmark_interval([])]))
+        self.assertTrue(any("no recorded frame intervals" in warning for warning in result["warnings"]))
+        self.assertFalse(any("serialization precision" in warning for warning in result["warnings"]))
 
     def test_zero_microsecond_frames_are_legal_without_infinite_throughput(self):
         metrics = self.summarize(benchmark_capture([benchmark_interval([0, 0], end=0.001)]))["metrics"]
@@ -315,6 +351,25 @@ class BenchmarkCompareTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     benchmark_compare.compare_benchmark_runs(path, require_matching_context=True)
 
+    def test_trace_output_directory_is_not_comparison_context(self):
+        for directories in (("baseline", "candidate"), (None, "candidate"), ("baseline", None)):
+            with self.subTest(directories=directories):
+                runs = self.abba()[:2]
+                environments = []
+                for run, directory in zip(runs, directories):
+                    capture = self.root / run["capture"]
+                    data = json.loads(gzip.decompress(capture.read_bytes()))
+                    if directory is not None:
+                        data["env"]["APS5_TRACE_DIR"] = directory
+                    environments.append(data["env"])
+                    self.write_capture(capture.name, data)
+                result = self.cli("compare", self.write_series(runs), "--require-matching-context", "--json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertEqual(report["configuration_differences"], [])
+                self.assertEqual(report["aggregate"]["complete_pairs"], 1)
+                self.assertEqual([run["summary"]["metadata"]["env"] for run in report["runs"]], environments)
+
     def test_same_context_different_arm_commits_is_allowed_but_arm_drift_is_reported(self):
         path = self.write_series(self.abba())
         self.assertEqual(benchmark_compare.compare_benchmark_runs(path, True)["configuration_differences"], [])
@@ -410,6 +465,29 @@ class BenchmarkCompareTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             benchmark_compare.compare_benchmark_runs(self.write_series(runs))
 
+    def test_reserialized_capture_cannot_count_as_an_independent_run(self):
+        runs = self.abba()[:2]
+        first, second = (self.root / attempt["capture"] for attempt in runs)
+        capture = json.loads(gzip.decompress(first.read_bytes()))
+        capture["title"] = "Fixture 界"
+        original = json.dumps(capture, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        first.write_bytes(gzip.compress(original, mtime=0))
+        manifest = self.write_series(runs)
+        representations = (
+            json.dumps(capture, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+            json.dumps(capture, ensure_ascii=False, indent=2),
+            json.dumps(capture, ensure_ascii=True, separators=(",", ":")),
+            json.dumps(capture, ensure_ascii=False, indent=4).replace("\n", "\r\n"),
+        )
+        for number, text in enumerate(representations):
+            for encoding in ("utf-8", "utf-8-sig"):
+                for compress in (False, True):
+                    with self.subTest(layout=number, encoding=encoding, compress=compress):
+                        serialized = text.encode(encoding)
+                        second.write_bytes(gzip.compress(serialized, mtime=1) if compress else serialized)
+                        with self.assertRaisesRegex(ValueError, "duplicate capture evidence"):
+                            benchmark_compare.compare_benchmark_runs(manifest)
+
     def test_series_run_manifest_and_total_frame_limits(self):
         path = self.write_series(self.abba())
         for constant, limit in (("MAX_RUNS", 3), ("MAX_MANIFEST_BYTES", 16), ("MAX_TOTAL_FRAMES", 1000)):
@@ -423,6 +501,21 @@ class BenchmarkCompareTests(unittest.TestCase):
         path.write_bytes(compressed)
         with patch.object(benchmark_compare, "MAX_MANIFEST_BYTES", 1024), self.assertRaises(ValueError):
             benchmark_compare.compare_benchmark_runs(path)
+
+    def test_invalid_manifest_encoding_or_json_names_the_manifest(self):
+        for raw, expected in ((b"{not json", "Expecting property name"), (b"\xff\xfe not json", "utf-8")):
+            with self.subTest(raw=raw):
+                path = self.root / "series.json"
+                path.write_bytes(raw)
+                with self.assertRaises(ValueError) as caught:
+                    benchmark_compare.load_benchmark_series(path)
+                self.assertIn(str(path), str(caught.exception))
+                self.assertIn(expected, str(caught.exception))
+                result = self.cli("compare", path)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(str(path), result.stderr)
+                self.assertIn(expected, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
 
     def test_duplicate_manifest_json_fields_fail(self):
         path = self.write_series(self.abba()[:2])
@@ -503,6 +596,21 @@ class BenchmarkCompareTests(unittest.TestCase):
             result = self.cli("compare", series, "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.root / "sentinel").exists())
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        capture = self.write_capture()
+        script = str(Path(benchmark_compare.__file__).resolve())
+        for options in ([], ["--json"]):
+            with self.subTest(options=options):
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run([sys.executable, script, "summarize", str(capture), *options],
+                                            stdout=write_fd, stderr=subprocess.PIPE)
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b"")
 
     def test_real_entrypoint_handles_unicode_and_error_status(self):
         capture = self.write_capture("capture λ.json.gz")
@@ -667,6 +775,54 @@ class BenchmarkContextTests(unittest.TestCase):
         self.assertIsNone(context["memory_mib"])
         self.assertEqual(context["selection.ordinals"], [])
         self.assertFalse([key for key in context if key.startswith("env.")])
+
+
+class WriteStdoutTests(unittest.TestCase):
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = benchmark_compare.sys.stdout
+        try:
+            benchmark_compare.sys.stdout = None
+            benchmark_compare.write_stdout("output")
+        finally:
+            benchmark_compare.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = benchmark_compare.sys.stdout
+        try:
+            broken = BrokenPipe()
+            benchmark_compare.sys.stdout = broken
+            with patch.object(benchmark_compare.os, "open", side_effect=OSError(24, "too many open files")):
+                benchmark_compare.write_stdout("output")
+            self.assertIsNot(benchmark_compare.sys.stdout, broken)
+            benchmark_compare.sys.stdout.flush()
+        finally:
+            benchmark_compare.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = benchmark_compare.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            benchmark_compare.sys.stdout = broken
+            with patch.object(benchmark_compare.os, "open", return_value=devnull), \
+                    patch.object(benchmark_compare.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                benchmark_compare.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(benchmark_compare.sys.stdout, broken)
+            benchmark_compare.sys.stdout.flush()
+        finally:
+            benchmark_compare.sys.stdout = original
 
 
 if __name__ == "__main__":

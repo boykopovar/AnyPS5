@@ -1,13 +1,19 @@
+#include "ProcessParametersFixture.hpp"
 #include "prx/libSceSystemService/include/SystemService.hpp"
 #include "SceTypes.hpp"
 #include "prx/libSceSystemService/SystemService.hpp"
 #include "prx/libSceUserService/UserService.hpp"
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <string_view>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
@@ -17,15 +23,42 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
+#include <spawn.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#endif
+
+#ifndef _WIN32
+extern char** environ;
 #endif
 
 namespace {
 
 constexpr int browserUnavailable = static_cast<int>(0x8002002Du);
+constexpr int appMessagingNullPointer = static_cast<int>(0x80C50004u);
+constexpr int appMessagingNoMessage = static_cast<int>(0x80C50005u);
+constexpr std::size_t appMessageSize = 8216;
+constexpr std::uint32_t LastSdkWithSplashHideSuspendConfirmation = 0x024FFFFFu;
+constexpr std::uint32_t FirstSdkWithoutSplashHideSuspendConfirmation = 0x02500000u;
+
+alignas(16) std::array<std::byte, 0x40> process{};
+
+void SetSdkVersion(std::uint32_t version) {
+    std::memcpy(process.data() + 0x10, &version, sizeof(version));
+}
 
 void Require(bool value) { if (!value) std::abort(); }
+
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 
 template<typename TCall>
 bool Throws(TCall call) {
@@ -147,6 +180,11 @@ void TestRunningAppUser() {
     TestRunningAppAnswer<std::int32_t>(sceLncUtilGetAppLaunchedUser, USER_SERVICE_INITIAL_USER_ID, Sentinel, LNC_UTIL_ERROR_INVALID_ARGUMENT);
     TestRunningAppAnswer<std::int32_t>(sceSystemServiceGetAppLaunchedUser, USER_SERVICE_INITIAL_USER_ID, Sentinel, LNC_UTIL_ERROR_INVALID_ARGUMENT);
     TestRunningAppAnswer<std::int32_t>(sceShellCoreUtilGetUserFocus, USER_SERVICE_INITIAL_USER_ID, Sentinel, SHELL_CORE_UTIL_ERROR_INVALID_ARGUMENT);
+    const std::int32_t runningAppId = sceSystemServiceGetAppIdOfRunningBigApp();
+    errno = 71;
+    Require(sceLncUtilGetAppLaunchedUser(runningAppId, reinterpret_cast<std::int32_t*>(0x10)) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(sceSystemServiceGetAppLaunchedUser(runningAppId, reinterpret_cast<std::int32_t*>(0x10)) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(errno == 71);
 }
 
 void TestShellCoreUtilLeafCalls() {
@@ -175,10 +213,127 @@ void TestShellCoreUtilLeafCalls() {
     }
 }
 
+constexpr const char* titleContextMode = "--title-context";
+constexpr const char* titleContextTitleId = "PPSA97358";
+
+unsigned long CurrentProcessId() {
+#ifdef _WIN32
+    return GetCurrentProcessId();
+#else
+    return static_cast<unsigned long>(getpid());
+#endif
+}
+
+#ifdef _WIN32
+std::wstring QuoteWindowsArgument(const std::wstring& argument) {
+    std::wstring quoted = L"\"";
+    std::size_t backslashes = 0;
+    for (const wchar_t character : argument) {
+        if (character == L'\\') {
+            ++backslashes;
+            continue;
+        }
+        if (character == L'"') quoted.append(backslashes * 2 + 1, L'\\');
+        else quoted.append(backslashes, L'\\');
+        backslashes = 0;
+        quoted += character;
+    }
+    quoted.append(backslashes * 2, L'\\');
+    quoted += L'"';
+    return quoted;
+}
+#endif
+
+int RunTitleContext(const char* program, const std::filesystem::path& directory) {
+#ifdef _WIN32
+    (void)program;
+    wchar_t executable[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, executable, MAX_PATH) == 0) return -1;
+    std::wstring command = QuoteWindowsArgument(executable) + L' ' + QuoteWindowsArgument(L"--title-context") + L' ' + QuoteWindowsArgument(directory.wstring());
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    if (CreateProcessW(executable, command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &child) == 0) return -1;
+    DWORD code = static_cast<DWORD>(-1);
+    if (WaitForSingleObject(child.hProcess, INFINITE) == WAIT_OBJECT_0) GetExitCodeProcess(child.hProcess, &code);
+    else TerminateProcess(child.hProcess, code);
+    CloseHandle(child.hThread);
+    CloseHandle(child.hProcess);
+    return static_cast<int>(code);
+#else
+    char* arguments[] = {const_cast<char*>(program), const_cast<char*>(titleContextMode), const_cast<char*>(directory.c_str()), nullptr};
+    pid_t child = 0;
+    if (posix_spawnp(&child, program, nullptr, nullptr, arguments, environ) != 0) return -1;
+    int status = 0;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status)) return -1;
+    return WEXITSTATUS(status);
+#endif
+}
+
+int TitleContextChecks(const char* directory) {
+    std::filesystem::current_path(directory);
+    Require(sceLncUtilInitialize() == SYSTEM_SERVICE_OK);
+    Require(sceLncUtilGetAppId(titleContextTitleId) == SYSTEM_SERVICE_RUNNING_APP_ID);
+    bool launched = false;
+    Require(sceLncUtilIsAppLaunched(titleContextTitleId, &launched) == SYSTEM_SERVICE_OK && launched);
+    return 0;
+}
+
+void TestLncUtilInitialize(const char* program) {
+    constexpr std::int32_t Sentinel = 0x5a5a5a5a;
+    bool launched = true;
+    std::int32_t appIds[2] = {Sentinel, Sentinel};
+    std::uint32_t count = 0xdeadbeefu;
+    Require(sceLncUtilGetAppId("PPSA00001") == LNC_UTIL_ERROR_NOT_INITIALIZED);
+    Require(sceLncUtilGetAppId(nullptr) == SYSTEM_SERVICE_INVALID_TITLE_APP_ID);
+    Require(sceLncUtilGetAppId("PPSA0000") == SYSTEM_SERVICE_INVALID_TITLE_APP_ID);
+    Require(sceLncUtilIsAppLaunched("PPSA00001", &launched) == LNC_UTIL_ERROR_NOT_INITIALIZED && launched);
+    Require(sceLncUtilIsAppLaunched(nullptr, &launched) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(sceLncUtilIsAppLaunched("PPSA00001", nullptr) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(sceLncUtilGetAppIdListOfBigApp(appIds, 1, &count) == LNC_UTIL_ERROR_NOT_INITIALIZED);
+    Require(sceSystemServiceGetAppIdListOfBigApp(appIds, 1, &count) == LNC_UTIL_ERROR_NOT_INITIALIZED);
+    Require(appIds[0] == Sentinel && appIds[1] == Sentinel && count == 0xdeadbeefu);
+    Require(sceLncUtilGetAppIdListOfBigApp(nullptr, 1, &count) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(sceSystemServiceGetAppIdListOfBigApp(appIds, 4, &count) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(appIds[0] == Sentinel && appIds[1] == Sentinel && count == 0xdeadbeefu);
+    Require(sceLncUtilInitialize() == SYSTEM_SERVICE_OK);
+    Require(sceLncUtilInitialize() == SYSTEM_SERVICE_OK);
+    Require(sceLncUtilInitialize() == SYSTEM_SERVICE_OK);
+    Require(sceLncUtilGetAppIdListOfBigApp(appIds, 1, &count) == SYSTEM_SERVICE_OK);
+    Require(count == 1 && appIds[0] == sceSystemServiceGetAppIdOfRunningBigApp());
+    appIds[0] = Sentinel;
+    count = 0xdeadbeefu;
+    Require(sceSystemServiceGetAppIdListOfBigApp(appIds, 1, &count) == SYSTEM_SERVICE_OK);
+    Require(count == 1 && appIds[0] == sceSystemServiceGetAppIdOfRunningBigApp());
+    const auto root = std::filesystem::temp_directory_path() / ("guest system service title " + std::to_string(CurrentProcessId()));
+    std::filesystem::remove_all(root);
+    Require(std::filesystem::create_directories(root / "app0" / "sce_sys"));
+    {
+        std::ofstream param(root / "app0" / "sce_sys" / "param.json", std::ios::binary);
+        param << "{\n  \"contentId\": \"IV0000-PPSA97358_00-XPSEMU0000000000\",\n  \"localizedParameters\": {\"defaultLanguage\": \"en-US\", \"en-US\": {\"titleName\": \"XPSemu\"}},\n  \"titleId\": \"" << titleContextTitleId << "\"\n}\n";
+        Require(static_cast<bool>(param));
+    }
+    Require(RunTitleContext(program, root) == 0);
+    std::filesystem::remove_all(root);
+}
+void TestAppMessagingTryReceiveMsg() {
+    Require(sceAppMessagingTryReceiveMsg(nullptr) == appMessagingNullPointer);
+    alignas(8) unsigned char message[appMessageSize];
+    std::memset(message, 0x5a, sizeof(message));
+    Require(sceAppMessagingTryReceiveMsg(reinterpret_cast<AppMessagingMessage*>(message)) == appMessagingNoMessage);
+    Require(sceAppMessagingTryReceiveMsg(reinterpret_cast<AppMessagingMessage*>(message)) == appMessagingNoMessage);
+    for (unsigned char byte : message) Require(byte == 0x5a);
+}
+
 void TestRunningAppState() {
     TestRunningAppAnswer<bool>(sceLncUtilIsAppSuspended, false, true, LNC_UTIL_ERROR_INVALID_ARGUMENT);
     TestRunningAppAnswer<bool>(sceSystemServiceIsAppSuspended, false, true, LNC_UTIL_ERROR_INVALID_ARGUMENT);
     TestRunningAppAnswer<bool>(sceLncUtilIsSpeculativeLaunch, false, true, LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    const std::int32_t runningAppId = sceSystemServiceGetAppIdOfRunningBigApp();
+    errno = 71;
+    Require(sceLncUtilIsAppSuspended(runningAppId, reinterpret_cast<bool*>(0x10)) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(sceSystemServiceIsAppSuspended(runningAppId, reinterpret_cast<bool*>(0x10)) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(errno == 71);
     errno = 71;
     Require(sceLncUtilIsSpeculativeLaunch(sceSystemServiceGetAppIdOfRunningBigApp(), reinterpret_cast<bool*>(0x10)) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
     Require(errno == 71);
@@ -222,10 +377,22 @@ void TestRunningBigApp() {
 void TestRemoteSharePlayCpuBudget() {
     Require(Throws(sceShellCoreUtilAcquireRemotePlayCpuBudget));
     Require(Throws(sceShellCoreUtilReleaseRemotePlayCpuBudget));
-    Require(Throws(sceShellCoreUtilIsRemotePlayCpuBudgetAcquired));
+    for (int call = 0; call < 2; ++call) {
+        const int remote = sceShellCoreUtilIsRemotePlayCpuBudgetAcquired();
+        Require(remote == static_cast<int>(0x80020000u) && (remote & 0xff) == 0);
+    }
     Require(Throws(sceShellCoreUtilAcquireSharePlayCpuBudget));
     Require(Throws(sceShellCoreUtilReleaseSharePlayCpuBudget));
-    Require(Throws(sceShellCoreUtilIsSharePlayCpuBudgetAcquired));
+    for (int call = 0; call < 2; ++call) {
+        const int share = sceShellCoreUtilIsSharePlayCpuBudgetAcquired();
+        Require(share == static_cast<int>(0x80020000u) && (share & 0xff) == 0);
+    }
+}
+
+void TestBgmCpuBudget() {
+    Require(!sceShellCoreUtilIsBgmCpuBudgetAcquired());
+    Require(!sceShellCoreUtilIsBgmCpuBudgetAvailable());
+    Require(!sceSystemServiceIsBgmCpuBudgetAvailable());
 }
 
 void TestPlayerDialogParam() {
@@ -236,15 +403,17 @@ void TestPlayerDialogParam() {
     std::memset(expected + 0xc, 0xff, 4);
     Require(std::memcmp(buffer, expected, sizeof(expected)) == 0);
     for (std::size_t i = sizeof(expected); i < sizeof(buffer); ++i) Require(buffer[i] == 0xab);
-    bool threw = false;
+    bool faulted = false;
     try {
         sceSystemServiceInitializePlayerDialogParam(nullptr);
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        faulted = std::strncmp(message, "sceSystemServiceInitializePlayerDialogParam", 43) == 0
+            && std::strstr(message, "faults on") != nullptr;
     }
-    Require(threw);
+    Require(faulted);
     errno = 71;
-    threw = false;
+    bool threw = false;
     try {
         sceSystemServiceInitializePlayerDialogParam(reinterpret_cast<SystemServicePlayerDialogParam*>(0x10));
     } catch (const std::invalid_argument&) {
@@ -278,6 +447,23 @@ void TestSuspendConfirmationDialog() {
     Require(sceShellCoreUtilGetSuspendConfirmationDialogFlag(runningAppId));
 }
 
+void TestHideSplashScreen() {
+    const int runningAppId = sceSystemServiceGetAppIdOfRunningBigApp();
+    SetSdkVersion(LastSdkWithSplashHideSuspendConfirmation);
+    Require(sceSystemServiceDisableSuspendConfirmationDialog() == SYSTEM_SERVICE_OK);
+    Require(sceSystemServiceHideSplashScreen() == SYSTEM_SERVICE_OK);
+    Require(sceShellCoreUtilGetSuspendConfirmationDialogFlag(runningAppId));
+    Require(sceSystemServiceHideSplashScreen() == SYSTEM_SERVICE_OK);
+    Require(sceShellCoreUtilGetSuspendConfirmationDialogFlag(runningAppId));
+    SetSdkVersion(FirstSdkWithoutSplashHideSuspendConfirmation);
+    Require(sceSystemServiceDisableSuspendConfirmationDialog() == SYSTEM_SERVICE_OK);
+    Require(sceSystemServiceHideSplashScreen() == SYSTEM_SERVICE_OK);
+    Require(!sceShellCoreUtilGetSuspendConfirmationDialogFlag(runningAppId));
+    Require(sceSystemServiceEnableSuspendConfirmationDialog() == SYSTEM_SERVICE_OK);
+    Require(sceSystemServiceHideSplashScreen() == SYSTEM_SERVICE_OK);
+    Require(sceShellCoreUtilGetSuspendConfirmationDialogFlag(runningAppId));
+}
+
 void TestGpuLoadEmulationMode() {
     const int runningAppId = sceSystemServiceGetAppIdOfRunningBigApp();
     Require(sceSystemServiceGetGpuLoadEmulationMode() == 1);
@@ -306,15 +492,90 @@ void TestGpuLoadEmulationMode() {
     Require(sceSystemServiceSetGpuLoadEmulationMode(1) == SYSTEM_SERVICE_OK);
 }
 
+void TestOpenChallengeActivity() {
+    Require(sceSystemServiceOpenChallengeActivity(nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    SystemServiceChallengeActivityParam param{sizeof(param), "activity", USER_SERVICE_INITIAL_USER_ID, 0, 0, 0};
+    Require(sceSystemServiceOpenChallengeActivity(&param) == SYSTEM_SERVICE_OK);
+    param.screen = 1;
+    param.cohort = -3;
+    Require(sceSystemServiceOpenChallengeActivity(&param) == SYSTEM_SERVICE_OK);
+    param.screen = 2;
+    Require(sceSystemServiceOpenChallengeActivity(&param) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    param.screen = 0xffffffffu;
+    Require(sceSystemServiceOpenChallengeActivity(&param) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    param.screen = 0;
+    param.activityId = "";
+    Require(sceSystemServiceOpenChallengeActivity(&param) == SYSTEM_SERVICE_OK);
+    param.activityId = nullptr;
+    Require(sceSystemServiceOpenChallengeActivity(&param) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    param.activityId = "activity";
+    for (const std::uint64_t size : {std::uint64_t{0}, std::uint64_t{0x18}, std::uint64_t{0x21}, ~std::uint64_t{0}}) {
+        param.size = size;
+        Require(sceSystemServiceOpenChallengeActivity(&param) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    }
+    PageBeforeHole page;
+    char* sizeOnly = page.Tail(sizeof(std::uint64_t));
+    const std::uint64_t wrongSize = 0x18;
+    std::memcpy(sizeOnly, &wrongSize, sizeof(wrongSize));
+    Require(sceSystemServiceOpenChallengeActivity(reinterpret_cast<const SystemServiceChallengeActivityParam*>(sizeOnly)) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    const std::uint64_t rightSize = sizeof(SystemServiceChallengeActivityParam);
+    std::memcpy(sizeOnly, &rightSize, sizeof(rightSize));
+    errno = 71;
+    Require(sceSystemServiceOpenChallengeActivity(reinterpret_cast<const SystemServiceChallengeActivityParam*>(sizeOnly)) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    Require(errno == 71);
 }
 
-int main() {
+void TestOpenTournamentOccurrence() {
+    Require(sceSystemServiceOpenTournamentOccurrence(nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    SystemServiceTournamentOccurrenceParam param{sizeof(param), "tournament", USER_SERVICE_INITIAL_USER_ID, 0, "occurrence"};
+    Require(sceSystemServiceOpenTournamentOccurrence(&param) == SYSTEM_SERVICE_OK);
+    param.occurrenceId = nullptr;
+    Require(sceSystemServiceOpenTournamentOccurrence(&param) == SYSTEM_SERVICE_OK);
+    param.occurrenceId = "occurrence";
+    param.tournamentId = "";
+    Require(sceSystemServiceOpenTournamentOccurrence(&param) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    param.tournamentId = nullptr;
+    Require(sceSystemServiceOpenTournamentOccurrence(&param) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    param.tournamentId = "tournament";
+    for (const std::uint64_t size : {std::uint64_t{0}, std::uint64_t{0x18}, std::uint64_t{0x21}, ~std::uint64_t{0}}) {
+        param.size = size;
+        Require(sceSystemServiceOpenTournamentOccurrence(&param) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    }
+    param.size = sizeof(param);
+    PageBeforeHole page;
+    param.tournamentId = page.Tail(0);
+    errno = 71;
+    Require(sceSystemServiceOpenTournamentOccurrence(&param) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    Require(errno == 71);
+    char* last = page.Tail(1);
+    *last = 'T';
+    param.tournamentId = last;
+    Require(sceSystemServiceOpenTournamentOccurrence(&param) == SYSTEM_SERVICE_OK);
+}
+
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "abnormal-termination-without-info") == 0) {
+        static_cast<void>(sceSystemServiceReportAbnormalTermination(nullptr));
+        std::puts("sceSystemServiceReportAbnormalTermination returned");
+        return 0;
+    }
+    if (argc == 3 && std::string_view(argv[1]) == titleContextMode) return TitleContextChecks(argv[2]);
+    const std::uint64_t processSize = process.size();
+    const std::uint32_t processMagic = 0x4942524f;
+    std::memcpy(process.data(), &processSize, sizeof(processSize));
+    std::memcpy(process.data() + 8, &processMagic, sizeof(processMagic));
+    SetSdkVersion(FirstSdkWithoutSplashHideSuspendConfirmation);
+    Require(ProcessParametersFixture::Install(process.data(), process.size()));
     TestShellCoreUtilLeafCalls();
+    TestLncUtilInitialize(argv[0]);
+    TestAppMessagingTryReceiveMsg();
     Require(sceSystemServicePowerTick() == SYSTEM_SERVICE_OK);
     Require(sceSystemServicePowerTick() == SYSTEM_SERVICE_OK);
-    Require(sceSystemServiceReportAbnormalTermination(nullptr) == SYSTEM_SERVICE_OK);
     int info = 0;
-    Require(sceSystemServiceReportAbnormalTermination(&info) == SYSTEM_SERVICE_OK);
+    Require(sceSystemServiceReportAbnormalTermination(&info) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    Require(sceSystemServiceReportAbnormalTermination(reinterpret_cast<const void*>(0x10)) == SYSTEM_SERVICE_ERROR_PARAMETER);
     Require(sceSystemServiceDisableMusicPlayer() == SYSTEM_SERVICE_OK);
     Require(sceSystemServiceDisableMusicPlayer() == SYSTEM_SERVICE_OK);
     Require(sceSystemServiceReenableMusicPlayer() == SYSTEM_SERVICE_OK);
@@ -326,7 +587,8 @@ int main() {
     Require(sceSystemServiceReenableMediaPlay() == SYSTEM_SERVICE_OK);
     Require(sceSystemServiceShowControllerSettings() == SYSTEM_SERVICE_OK);
     Require(sceSystemServiceShowDisplaySafeAreaSettings() == SYSTEM_SERVICE_OK);
-    Require(sceSystemServiceOpenChallengeActivity() == SYSTEM_SERVICE_OK);
+    TestOpenChallengeActivity();
+    TestOpenTournamentOccurrence();
     Require(sceSystemServiceLaunchWebBrowser("http:") == browserUnavailable);
     Require(sceSystemServiceLaunchWebBrowser("https:") == browserUnavailable);
     Require(sceSystemServiceLaunchWebBrowser("psno:") == browserUnavailable);
@@ -338,12 +600,16 @@ int main() {
     browserUri += 'a';
     Require(sceSystemServiceLaunchWebBrowser(browserUri.c_str()) == static_cast<int>(0x80a10007));
     TestLncUtilLaunchApp();
-    Require(LaunchAppThrows("PPSA99109", nullptr, nullptr));
+    constexpr int gameProcess = static_cast<int>(0x8094000fu);
+    Require(sceSystemServiceLaunchApp("PPSA99109", nullptr, nullptr) == gameProcess);
     Require(LaunchAppThrows(nullptr, nullptr, nullptr));
+    for (const char* malformed : {"", "PPSA9910", "PPSA991090"}) Require(LaunchAppThrows(malformed, nullptr, nullptr));
     const char* launchArguments[] = {"--backup", nullptr};
     unsigned char launchParam[0x20];
     std::memset(launchParam, 0x5a, sizeof(launchParam));
-    Require(LaunchAppThrows("PPSA99110", launchArguments, launchParam));
+    errno = 71;
+    Require(sceSystemServiceLaunchApp("PPSA99110", launchArguments, launchParam) == gameProcess);
+    Require(errno == 71);
     for (unsigned char byte : launchParam) Require(byte == 0x5a);
     Require(std::strcmp(launchArguments[0], "--backup") == 0 && launchArguments[1] == nullptr);
     const char* childArguments[] = {"/app0/child.bin", nullptr};
@@ -354,9 +620,7 @@ int main() {
     Require(Throws([] { return sceSystemServiceAddLocalProcessForPsmKit(nullptr, nullptr, nullptr); }));
     Require(Throws([] { return sceSystemServiceKillLocalProcessForPsmKit(1); }));
     Require(sceSystemServiceGetHdrToneMapLuminance(nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
-    errno = 71;
-    Require(sceSystemServiceGetHdrToneMapLuminance(reinterpret_cast<SystemServiceHdrToneMapLuminance*>(0x10)) == SYSTEM_SERVICE_ERROR_PARAMETER);
-    Require(errno == 71);
+    Require(Faults([] { sceSystemServiceGetHdrToneMapLuminance(reinterpret_cast<SystemServiceHdrToneMapLuminance*>(0x10)); }));
     SystemServiceHdrToneMapLuminance luminance{-1.0f, -1.0f, -1.0f};
     Require(sceSystemServiceGetHdrToneMapLuminance(&luminance) == SYSTEM_SERVICE_OK);
     Require(luminance.max_full_frame_tone_map_luminance == 100.0f);
@@ -400,24 +664,20 @@ int main() {
     Require(sceSystemServiceParamGetString(SYSTEM_SERVICE_PARAM_ID_SYSTEM_NAME, tail, 600) == SYSTEM_SERVICE_ERROR_PARAMETER);
     Require(errno == 71);
 
-    Require(sceSystemServiceGetStatus(nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    Require(Faults([] { sceSystemServiceGetStatus(nullptr); }));
+    Require(Faults([] { sceSystemServiceGetStatus(reinterpret_cast<SystemServiceStatus*>(0x10)); }));
     SystemServiceStatus status;
     std::memset(&status, 0x5a, sizeof(status));
-    errno = 71;
-    Require(sceSystemServiceGetStatus(reinterpret_cast<SystemServiceStatus*>(0x10)) == SYSTEM_SERVICE_ERROR_PARAMETER);
-    Require(errno == 71);
     Require(sceSystemServiceGetStatus(&status) == SYSTEM_SERVICE_OK);
     Require(status.event_num == 0 && !status.is_system_ui_overlaid && !status.is_in_background_execution && !status.is_vr_play_area_overlaid);
     for (unsigned char byte : status.reserved) Require(byte == 0);
     Require(sceSystemServiceGetDisplaySafeAreaInfo(nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
-    errno = 71;
-    Require(sceSystemServiceGetDisplaySafeAreaInfo(reinterpret_cast<SystemServiceDisplaySafeAreaInfo*>(0x10)) == SYSTEM_SERVICE_ERROR_PARAMETER);
-    Require(errno == 71);
+    Require(Faults([] { sceSystemServiceGetDisplaySafeAreaInfo(reinterpret_cast<SystemServiceDisplaySafeAreaInfo*>(0x10)); }));
     SystemServiceDisplaySafeAreaInfo safeArea;
     std::memset(&safeArea, 0x5a, sizeof(safeArea));
     Require(sceSystemServiceGetDisplaySafeAreaInfo(&safeArea) == SYSTEM_SERVICE_OK);
     Require(safeArea.ratio == 1.0f);
-    for (unsigned char byte : safeArea.reserved) Require(byte == 0);
+    for (unsigned char byte : safeArea.reserved) Require(byte == 0x5a);
     Require(sceSystemServiceGetNoticeScreenSkipFlag(nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
     errno = 71;
     Require(sceSystemServiceGetNoticeScreenSkipFlag(reinterpret_cast<bool*>(0x10)) == SYSTEM_SERVICE_ERROR_PARAMETER);
@@ -435,7 +695,9 @@ int main() {
     TestRunningAppUser();
     TestRunningAppState();
     TestRemoteSharePlayCpuBudget();
+    TestBgmCpuBudget();
     TestPlayerDialogParam();
     TestGpuLoadEmulationMode();
     TestSuspendConfirmationDialog();
+    TestHideSplashScreen();
 }

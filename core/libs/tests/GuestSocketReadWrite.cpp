@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
@@ -126,7 +127,10 @@ int main() {
     Require(Readable(server, In | Hup) && read_nid_postfix(server, received, sizeof(received)) == 0);
     Require(sceKernelRead(server, received, sizeof(received)) == 0);
     std::int64_t written = 0;
-    for (int i = 0; i < 100 && written >= 0; ++i) written = write_nid_postfix(server, request, sizeof(request));
+    for (int i = 0; i < 2000 && written >= 0; ++i) {
+        written = write_nid_postfix(server, request, sizeof(request));
+        if (written >= 0) Require(sceKernelUsleep_nid_postfix(1000) == 0);
+    }
     Require(written == -1 && *__error_nid_postfix() == 32);
     Require(close_nid_postfix(server) == 0);
     *__error_nid_postfix() = 0;

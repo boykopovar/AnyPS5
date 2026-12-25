@@ -22,6 +22,7 @@
 #include <vector>
 #include <barrier>
 #include <algorithm>
+#include <chrono>
 
 
 namespace {
@@ -30,6 +31,7 @@ constexpr int ReadWrite = 2;
 constexpr int Create = 0x200;
 constexpr int Exclusive = 0x800;
 constexpr std::int64_t RaceSize = 4096;
+constexpr std::size_t MappingSize = 0x4000;
 
 void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(std::string(message) + " (guest errno=" + std::to_string(*__error_nid_postfix()) + ")");
@@ -77,24 +79,43 @@ void RequireNoAdministratorsAccess(HANDLE handle) {
         "named shared-memory object grants access to the Administrators group");
 }
 
-void RequireNoUnlinkedFiles(const std::string& name) {
+void VerifyNamespaceIsolation() {
+    const std::wstring userSid = L"S-1-5-21-1000-2000-3000-1001";
+    const auto unelevated = File::WindowsSharedMemoryNamespaceDirectoryName_nid_no_patch(userSid, false);
+    const auto elevated = File::WindowsSharedMemoryNamespaceDirectoryName_nid_no_patch(userSid, true);
+    const auto otherUser = File::WindowsSharedMemoryNamespaceDirectoryName_nid_no_patch(L"S-1-5-21-2000-3000-4000-1001", false);
+    Require(unelevated != elevated, "elevated and UAC-filtered tokens share a namespace");
+    Require(unelevated != otherUser, "different user SIDs share a namespace");
+    const auto current = File::WindowsSharedMemoryNamespaceDirectoryNameForCurrentProcess_nid_no_patch();
+    Require(current.starts_with(L"AnyPS5-shm-S-1-5-") &&
+            (current.ends_with(L"-elevated") || current.ends_with(L"-unelevated")),
+            "the current process shared-memory namespace does not contain its user SID and elevation state");
+}
+
+bool HasUnlinkedFile(const std::string& name) {
     const auto digest = Nid::Sha1(std::vector<std::uint8_t>(name.begin(), name.end()));
     std::string prefix;
     for (const auto byte : digest) {
         prefix += "0123456789abcdef"[byte >> 4];
         prefix += "0123456789abcdef"[byte & 15];
     }
-    const auto directory = std::filesystem::temp_directory_path() / L"AnyPS5" / L"shm";
-    if (!std::filesystem::exists(directory)) return;
-    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-        const auto filename = entry.path().filename().string();
-        Require(!filename.starts_with(prefix + "-unlinked-"),
-                "closing the last descriptor did not reap its unlinked host object");
+    const auto directory = std::filesystem::temp_directory_path() /
+        File::WindowsSharedMemoryNamespaceDirectoryNameForCurrentProcess_nid_no_patch();
+    if (!std::filesystem::exists(directory)) return false;
+    for (const auto& entry : std::filesystem::directory_iterator(directory))
+        if (entry.path().filename().string().starts_with(prefix + "-unlinked-")) return true;
+    return false;
+}
+
+void RequireNoUnlinkedFiles(const std::string& name) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (HasUnlinkedFile(name)) {
+        Require(std::chrono::steady_clock::now() < deadline, "closing the last descriptor did not reap its unlinked host object");
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 }
 
-void VerifyUntrackedDescriptor(int descriptor) {
-    Require(File::IsSharedMemoryDescriptor_nid_no_patch(descriptor), "named descriptor was not tracked");
+HANDLE OpenHostFile(int descriptor) {
     std::vector<wchar_t> path(32768);
     const DWORD length = ::GetFinalPathNameByHandleW(reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor)),
         path.data(), static_cast<DWORD>(path.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
@@ -102,6 +123,49 @@ void VerifyUntrackedDescriptor(int descriptor) {
     const HANDLE handle = ::CreateFileW(path.data(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     Require(handle != INVALID_HANDLE_VALUE, "opening an untracked handle to the named file failed");
+    return handle;
+}
+
+void VerifyUnlinkedFileRemoval(const std::string& name) {
+    for (const bool mapped : {false, true}) {
+        for (const bool unlinkFirst : {false, true}) {
+            const std::string object = name + (mapped ? "-mapped" : "-opened") + (unlinkFirst ? "-unlink-close" : "-close-unlink");
+            const int descriptor = shm_open_nid_postfix(object.c_str(), ReadWrite | Create | Exclusive, 0600);
+            Require(descriptor >= 0 && ftruncate_nid_postfix(descriptor, MappingSize) == 0, "creating the unlinked-file object failed");
+            HANDLE handle = INVALID_HANDLE_VALUE;
+            char* view = nullptr;
+            if (mapped) {
+                view = static_cast<char*>(mmap_nid_postfix(nullptr, MappingSize, 3, 1, descriptor, 0));
+                Require(view != reinterpret_cast<char*>(-1), "mapping the unlinked-file object failed");
+                view[0] = 'm';
+            } else {
+                handle = OpenHostFile(descriptor);
+            }
+            if (unlinkFirst) {
+                Require(shm_unlink_nid_postfix(object.c_str()) == 0, "unlinking an open object failed");
+                Require(File::IsSharedMemoryDescriptor_nid_no_patch(descriptor), "unlinking an open object lost its shared-memory classification");
+                auto* code = static_cast<char*>(mmap_nid_postfix(nullptr, MappingSize, 5, 1, descriptor, 0));
+                Require(code != reinterpret_cast<char*>(-1), "mapping an unlinked object with execute access failed");
+                Require(!mapped || code[0] == 'm', "an executable mapping of an unlinked object does not share its contents");
+                Require(munmap_nid_postfix(code, MappingSize) == 0, "unmapping the executable mapping failed");
+            }
+            Require(close_nid_postfix(descriptor) == 0, "closing the unlinked-file object failed");
+            if (!unlinkFirst) Require(shm_unlink_nid_postfix(object.c_str()) == 0, "unlinking a closed object failed");
+            if (mapped) {
+                view[MappingSize - 1] = 'n';
+                Require(view[0] == 'm' && view[MappingSize - 1] == 'n', "the mapping of an unlinked and closed object lost its contents");
+                Require(munmap_nid_postfix(view, MappingSize) == 0, "unmapping the unlinked-file object failed");
+            } else {
+                Require(::CloseHandle(handle) != FALSE, "closing the untracked handle failed");
+            }
+            RequireNoUnlinkedFiles(object);
+        }
+    }
+}
+
+void VerifyUntrackedDescriptor(int descriptor) {
+    Require(File::IsSharedMemoryDescriptor_nid_no_patch(descriptor), "named descriptor was not tracked");
+    const HANDLE handle = OpenHostFile(descriptor);
     const int untracked = ::_open_osfhandle(reinterpret_cast<std::intptr_t>(handle), _O_RDONLY | _O_BINARY);
     if (untracked < 0) ::CloseHandle(handle);
     Require(untracked >= 0, "creating an untracked descriptor failed");
@@ -240,9 +304,42 @@ void VerifyResizeReadPosition(const std::string& name) {
     RequireNoUnlinkedFiles(name);
 }
 
+void VerifyLargeObject(const std::string& name) {
+    const int descriptor = shm_open_nid_postfix(name.c_str(), ReadWrite | Create | Exclusive, 0600);
+    Require(descriptor >= 0, "creating the large object failed");
+    const auto handle = reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor));
+    DWORD returned = 0;
+    if (::DeviceIoControl(handle, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &returned, nullptr)) {
+        for (const std::int64_t size : {std::int64_t{0x80000040}, std::int64_t{0x100000040}, std::int64_t{0x17fffffff}}) {
+            LARGE_INTEGER end{};
+            end.QuadPart = size;
+            Require(::SetFilePointerEx(handle, end, nullptr, FILE_BEGIN) && ::SetEndOfFile(handle), "sizing the large object failed");
+            Require(lseek_nid_postfix(descriptor, 0, 2) == size, "seek to the end of a large object returned the wrong position");
+            Require(lseek_nid_postfix(descriptor, size - 48, 0) == size - 48, "seek near the end of a large object failed");
+            const char bytes[100]{};
+            Require(write_nid_postfix(descriptor, bytes, sizeof(bytes)) == 48, "write near the end of a large object was not bounded by its size");
+            Require(lseek_nid_postfix(descriptor, 0, 1) == size, "bounded write left the wrong position in a large object");
+            Require(lseek_nid_postfix(descriptor, -16, 2) == size - 16, "seek back from the end of a large object failed");
+            Require(pwrite_nid_disambig1_nid_postfix(descriptor, "x", 1, size - 1) == 1, "positioned write at the last byte of a large object failed");
+            Require(pwrite_nid_disambig1_nid_postfix(descriptor, "x", 1, size) == 0, "positioned write at the end of a large object extended it");
+            Require(lseek_nid_postfix(descriptor, 0, 0) == 0 && write_nid_postfix(descriptor, bytes, 16) == 16,
+                    "write at the start of a large object failed");
+            *__error_nid_postfix() = 0;
+            Require(lseek_nid_postfix(descriptor, size + 1, 0) == -1 && *__error_nid_postfix() == 22,
+                    "seek past the end of a large object did not fail with EINVAL");
+            struct _stat64 status{};
+            Require(::_fstat64(descriptor, &status) == 0 && status.st_size == size, "writes changed the size of a large object");
+        }
+    } else {
+        std::fprintf(stderr, "named shared memory: no sparse files on the temporary volume, large-object checks skipped\n");
+    }
+    Require(shm_unlink_nid_postfix(name.c_str()) == 0 && close_nid_postfix(descriptor) == 0, "large-object cleanup failed");
+    RequireNoUnlinkedFiles(name);
+}
+
 void Run(std::string_view selection) {
     if (selection == "all") {
-        for (const auto part : {"basic", "reuse", "resize_read", "resize_write"}) Run(part);
+        for (const auto part : {"basic", "reuse", "resize_read", "resize_write", "unlinked_file"}) Run(part);
         return;
     }
     const std::string base = "/anyps5-windows-named-" + std::to_string(::GetCurrentProcessId()) + "-" + std::to_string(::GetTickCount64());
@@ -259,6 +356,10 @@ void Run(std::string_view selection) {
         VerifyResizeReadPosition(base + "-resize-read");
         return;
     }
+    if (selection == "unlinked_file") {
+        VerifyUnlinkedFileRemoval(base + "-unlinked-file");
+        return;
+    }
     if (selection == "resize_write") {
         const std::string raceName = base + "-cross-process-race";
         const int raceDescriptor = shm_open_nid_postfix(raceName.c_str(), ReadWrite | Create | Exclusive, 0600);
@@ -271,6 +372,7 @@ void Run(std::string_view selection) {
     }
     Require(selection == "basic", "unknown named shared-memory test selection");
     VerifyAnonymousDescriptorClassification();
+    VerifyLargeObject(base + "-large");
     const std::string name = base + "-lifecycle";
     Require(shm_unlink_nid_postfix(name.c_str()) == -1 && *__error_nid_postfix() == 2,
             "new test name unexpectedly existed");
@@ -652,7 +754,7 @@ int main(int argumentCount, char** arguments) {
         if (argumentCount == 3 && std::string_view(arguments[1]) == "--race")
             return RunResizeWriteRace(arguments[2]) ? 0 : 1;
         const std::string_view selection = argumentCount == 3 ? arguments[2] : "all";
-        Require(selection == "all" || selection == "basic" || selection == "reuse" || selection == "resize_read" || selection == "resize_write",
+        Require(selection == "all" || selection == "basic" || selection == "reuse" || selection == "resize_read" || selection == "resize_write" || selection == "unlinked_file",
                 "unknown named shared-memory test selection");
         if (argumentCount == 2 || argumentCount == 3) {
             const std::string_view option = arguments[1];
@@ -662,6 +764,7 @@ int main(int argumentCount, char** arguments) {
         } else {
             Require(argumentCount == 1, "invalid named shared-memory test arguments");
         }
+        VerifyNamespaceIsolation();
         Run(selection);
         return 0;
     } catch (const std::exception& error) {

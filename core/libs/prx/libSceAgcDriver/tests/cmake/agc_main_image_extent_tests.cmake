@@ -1,0 +1,7 @@
+if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test_executable(agc_main_image_extent_tests EXCLUDE_FROM_ALL tests/MainImageExtent.cpp)
+    target_include_directories(agc_main_image_extent_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(agc_main_image_extent_tests PRIVATE libSceAgcDriver libc)
+    set_target_properties(agc_main_image_extent_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
+    add_test(NAME agc_main_image_extent COMMAND agc_main_image_extent_tests)
+endif()

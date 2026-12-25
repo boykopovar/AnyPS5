@@ -8,7 +8,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <future>
+#include <stdexcept>
 #include <thread>
 #ifdef _WIN32
 #include <windows.h>
@@ -37,6 +39,16 @@ static constexpr int DETACH_DETACHED = 1;
 static constexpr int DETACHED_THREADS = 32;
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+template <typename Call>
+static bool Faults(Call call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
+    }
+    return false;
+}
 
 struct ReportedAttributes {
     int priority = 0;
@@ -90,7 +102,7 @@ static void CheckGuardSize() {
 
     Require(scePthreadAttrInit(&attr) == SCE_OK);
     Require(scePthreadAttrGetguardsize(&attr, nullptr) == SCE_KERNEL_ERROR_EINVAL);
-    Require(scePthreadAttrGetguardsize(&attr, &guardSize) == SCE_OK && guardSize == 4096);
+    Require(scePthreadAttrGetguardsize(&attr, &guardSize) == SCE_OK && guardSize == 16384);
 
     for (const std::size_t size : std::array<std::size_t, 5>{0, 4096, 8192, 16384, 65536}) {
         Require(scePthreadAttrSetguardsize(&attr, size) == SCE_OK);
@@ -190,6 +202,7 @@ static void CheckSchedPolicyAndStackGetters() {
         Require(pthread_attr_getstackaddr_nid_postfix(invalid, &address) == GUEST_EINVAL && address == &policy);
         Require(pthread_attr_getstack_nid_postfix(invalid, &address, &size) == GUEST_EINVAL && address == &policy && size == 7);
         Require(scePthreadAttrGetstack(invalid, &address, &size) == SCE_KERNEL_ERROR_EINVAL && address == &policy && size == 7);
+        Require(scePthreadAttrSetstackaddr(invalid, &policy) == SCE_KERNEL_ERROR_EINVAL);
     }
     int policy = -1;
     void* address = &policy;
@@ -200,6 +213,9 @@ static void CheckSchedPolicyAndStackGetters() {
     Require(pthread_attr_getstack_nid_postfix(&live, &address, nullptr) == GUEST_EINVAL && address == &policy);
     Require(scePthreadAttrGetstack(&live, nullptr, &size) == SCE_KERNEL_ERROR_EINVAL && size == 7);
     Require(scePthreadAttrGetstack(&live, &address, nullptr) == SCE_KERNEL_ERROR_EINVAL && address == &policy);
+    Require(scePthreadAttrSetstackaddr(&live, nullptr) == SCE_KERNEL_ERROR_EINVAL);
+    Require(scePthreadAttrSetstackaddr(&live, &size) == SCE_OK);
+    Require(pthread_attr_getstackaddr_nid_postfix(&live, &address) == 0 && address == &size);
     Require(scePthreadAttrDestroy(&live) == SCE_OK);
 }
 
@@ -542,19 +558,21 @@ static void CheckBadPointers() {
         Require(*__error_nid_postfix() == 42);
         Require(pthread_attr_setstack_nid_postfix(attrs, &value, STACK_SIZE) == GUEST_EFAULT);
         Require(scePthreadAttrSetstack(attrs, &value, STACK_SIZE) == SCE_KERNEL_ERROR_EFAULT);
+        Require(scePthreadAttrSetstackaddr(attrs, &value) == SCE_KERNEL_ERROR_EFAULT);
+        Require(scePthreadAttrSetstackaddr(attrs, nullptr) == SCE_KERNEL_ERROR_EFAULT);
         Require(pthread_attr_setsolosched_np_nid_postfix(attrs, 0) == GUEST_EFAULT);
         Require(pthread_attr_destroy_nid_postfix(attrs) == GUEST_EFAULT);
 
         PthreadAttr attr = nullptr;
         Require(pthread_attr_init_nid_postfix(&attr) == 0);
-        Require(pthread_attr_getdetachstate_nid_postfix(&attr, ints) == GUEST_EFAULT);
-        Require(pthread_attr_getguardsize_nid_postfix(&attr, sizes) == GUEST_EFAULT);
-        Require(pthread_attr_getinheritsched_nid_postfix(&attr, ints) == GUEST_EFAULT);
-        Require(pthread_attr_getschedparam_nid_postfix(&attr, params) == GUEST_EFAULT);
-        Require(pthread_attr_getschedpolicy_nid_postfix(&attr, ints) == GUEST_EFAULT);
-        Require(pthread_attr_getscope_nid_postfix(&attr, ints) == GUEST_EFAULT);
-        Require(pthread_attr_getstacksize_nid_postfix(&attr, sizes) == GUEST_EFAULT);
-        Require(pthread_attr_setschedparam_nid_postfix(&attr, params) == GUEST_EFAULT);
+        Require(Faults([&] { pthread_attr_getdetachstate_nid_postfix(&attr, ints); }));
+        Require(Faults([&] { pthread_attr_getguardsize_nid_postfix(&attr, sizes); }));
+        Require(Faults([&] { pthread_attr_getinheritsched_nid_postfix(&attr, ints); }));
+        Require(Faults([&] { pthread_attr_getschedparam_nid_postfix(&attr, params); }));
+        Require(Faults([&] { pthread_attr_getschedpolicy_nid_postfix(&attr, ints); }));
+        Require(Faults([&] { pthread_attr_getscope_nid_postfix(&attr, ints); }));
+        Require(Faults([&] { pthread_attr_getstacksize_nid_postfix(&attr, sizes); }));
+        Require(Faults([&] { pthread_attr_setschedparam_nid_postfix(&attr, params); }));
         Require(pthread_attr_getstack_nid_postfix(&attr, static_cast<void**>(pointer), sizes) == GUEST_EFAULT);
         Require(pthread_attr_getstack_nid_postfix(&attr, &stackAddress, sizes) == GUEST_EFAULT);
         *__error_nid_postfix() = 42;

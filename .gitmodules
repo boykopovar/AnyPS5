@@ -67,6 +67,9 @@
 [submodule "3rdparty/vgmstream"]
 	path = 3rdparty/vgmstream
 	url = https://github.com/vgmstream/vgmstream.git
+[submodule "3rdparty/jemalloc"]
+	path = 3rdparty/jemalloc
+	url = https://github.com/jemalloc/jemalloc.git
 [submodule "3rdparty/ogg"]
 	path = 3rdparty/ogg
 	url = https://github.com/xiph/ogg.git
@@ -113,3 +116,6 @@
 [submodule "3rdparty/libpng"]
 	path = 3rdparty/libpng
 	url = https://github.com/pnggroup/libpng.git
+[submodule "3rdparty/libyuv"]
+	path = 3rdparty/libyuv
+	url = https://chromium.googlesource.com/libyuv/libyuv

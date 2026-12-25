@@ -14,7 +14,7 @@ struct FormatInfo {
     bool sint32;
 };
 
-constexpr std::array<FormatInfo, 102> kFormatInfoTable {{
+constexpr std::array<FormatInfo, 110> kFormatInfoTable {{
     {IrBufferFormat::Format8UNorm, true, false, false},
     {IrBufferFormat::Format8SNorm, true, false, false},
     {IrBufferFormat::Format8UScaled, true, false, false},
@@ -45,11 +45,17 @@ constexpr std::array<FormatInfo, 102> kFormatInfoTable {{
     {IrBufferFormat::Format16_16SInt, true, false, true},
     {IrBufferFormat::Format16_16Float, true, false, false},
     {IrBufferFormat::Format11_11_10UNorm, true, true, false},
+    {IrBufferFormat::Format11_11_10SNorm, true, false, false},
+    {IrBufferFormat::Format11_11_10SInt, true, false, true},
     {IrBufferFormat::Format11_11_10UInt, true, true, false},
     {IrBufferFormat::Format11_11_10Float, true, true, false},
     {IrBufferFormat::Format10_11_11UNorm, true, true, false},
     {IrBufferFormat::Format10_11_11UInt, true, true, false},
     {IrBufferFormat::Format10_11_11Float, true, true, false},
+    {IrBufferFormat::Format10_11_11SNorm, true, false, false},
+    {IrBufferFormat::Format10_11_11SInt, true, false, true},
+    {IrBufferFormat::Format2_10_10_10SNorm, true, false, false},
+    {IrBufferFormat::Format2_10_10_10SInt, true, false, true},
     {IrBufferFormat::Format2_10_10_10UNorm, true, true, false},
     {IrBufferFormat::Format2_10_10_10UInt, true, true, false},
     {IrBufferFormat::Format10_10_10_2UNorm, true, false, false},
@@ -57,6 +63,7 @@ constexpr std::array<FormatInfo, 102> kFormatInfoTable {{
     {IrBufferFormat::Format10_10_10_2UScaled, true, false, false},
     {IrBufferFormat::Format10_10_10_2SScaled, true, false, false},
     {IrBufferFormat::Format10_10_10_2UInt, true, true, false},
+    {IrBufferFormat::Format6E4Float, true, true, false},
     {IrBufferFormat::Format10_10_10_2SInt, true, false, true},
     {IrBufferFormat::Format8_8_8_8UNorm, true, false, false},
     {IrBufferFormat::Format8_8_8_8SNorm, true, false, false},
@@ -90,6 +97,7 @@ constexpr std::array<FormatInfo, 102> kFormatInfoTable {{
     {IrBufferFormat::Format4_4_4_4UNorm, true, false, false},
     {IrBufferFormat::Format8_24UNorm, true, false, false},
     {IrBufferFormat::Format4_4UNorm, true, false, false},
+    {IrBufferFormat::FormatX24_8_32Float, true, false, false},
     {IrBufferFormat::Fmask8_S2_F1, true, false, false},
     {IrBufferFormat::Fmask8_S4_F1, true, false, false},
     {IrBufferFormat::Fmask8_S8_F1, true, false, false},
@@ -146,8 +154,12 @@ std::optional<FmaskLayout> FmaskLayoutOf(IrBufferFormat format) {
         case IrBufferFormat::Fmask8_S4_F2: return FmaskLayout{4u, 2u, 2u, 8u};
         case IrBufferFormat::Fmask8_S4_F4: return FmaskLayout{4u, 4u, 2u, 8u};
         case IrBufferFormat::Fmask16_S8_F2: return FmaskLayout{8u, 2u, 2u, 16u};
+        case IrBufferFormat::Fmask16_S16_F1: return FmaskLayout{16u, 1u, 1u, 16u};
+        case IrBufferFormat::Fmask32_S16_F2: return FmaskLayout{16u, 2u, 2u, 32u};
         case IrBufferFormat::Fmask32_S8_F4: return FmaskLayout{8u, 4u, 4u, 32u};
         case IrBufferFormat::Fmask32_S8_F8: return FmaskLayout{8u, 8u, 4u, 32u};
+        case IrBufferFormat::Fmask64_S16_F4: return FmaskLayout{16u, 4u, 4u, 64u};
+        case IrBufferFormat::Fmask64_S16_F8: return FmaskLayout{16u, 8u, 4u, 64u};
         default: return std::nullopt;
     }
 }
@@ -167,8 +179,17 @@ bool IsConvertedUnormTextureFormat(IrBufferFormat format) {
     return format == IrBufferFormat::Format11_11_10UNorm || format == IrBufferFormat::Format10_11_11UNorm || format == IrBufferFormat::Format2_10_10_10UNorm;
 }
 
+bool IsConvertedSampleTextureFormat(IrBufferFormat format) {
+    return IsConvertedUnormTextureFormat(format) || format == IrBufferFormat::Format6E4Float;
+}
+
+bool IsConvertedSignedTextureFormat(IrBufferFormat format) {
+    return format == IrBufferFormat::Format11_11_10SNorm || format == IrBufferFormat::Format11_11_10SInt || format == IrBufferFormat::Format10_11_11SNorm || format == IrBufferFormat::Format10_11_11SInt || format == IrBufferFormat::Format2_10_10_10SNorm || format == IrBufferFormat::Format2_10_10_10SInt;
+}
+
 IrBufferFormat RemapTextureFormat(IrBufferFormat format) {
-    return IsConvertedUnormTextureFormat(format) || format == IrBufferFormat::Format10_11_11UInt || format == IrBufferFormat::Format2_10_10_10UInt || format == IrBufferFormat::Format11_11_10UInt || format == IrBufferFormat::Format11_11_10Float || format == IrBufferFormat::Format10_11_11Float ? IrBufferFormat::Format32UInt : format;
+    if (IsConvertedSignedTextureFormat(format)) return IrBufferFormat::Format32UInt;
+    return IsConvertedUnormTextureFormat(format) || format == IrBufferFormat::Format10_11_11UInt || format == IrBufferFormat::Format2_10_10_10UInt || format == IrBufferFormat::Format11_11_10UInt || format == IrBufferFormat::Format11_11_10Float || format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format6E4Float ? IrBufferFormat::Format32UInt : format;
 }
 
 IrBufferFormat RemapStorageTextureFormat(IrBufferFormat format) {
@@ -243,7 +264,10 @@ std::uint32_t GcnImageFormat(std::uint32_t dataFormat, std::uint32_t numberForma
 }
 
 std::array<std::uint32_t, 8> GcnImageWords(std::span<const std::uint32_t, 8> gcn) {
-    const auto format = GcnImageFormat((gcn[1] >> 20u) & 0x3fu, (gcn[1] >> 26u) & 0xfu);
+    constexpr std::uint32_t UnsupportedGcnFormats = 0x180u;
+    const auto dataFormat = (gcn[1] >> 20u) & 0x3fu;
+    const auto converted = GcnImageFormat(dataFormat, (gcn[1] >> 26u) & 0xfu);
+    const auto format = converted == 0u && dataFormat != 0u ? UnsupportedGcnFormats | dataFormat : converted;
     const auto width = gcn[2] & 0x3fffu;
     const auto height = (gcn[2] >> 14u) & 0x3fffu;
     const auto type = gcn[3] >> 28u;

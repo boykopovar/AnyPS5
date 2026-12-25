@@ -1,4 +1,5 @@
 #include "prx/libSceVideoRecordingP/include/Api.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -117,12 +118,6 @@ int ReadDuration2(const VideoRecordingParam2* param, std::uint32_t* duration) {
     return readable ? 0 : ErrorInvalidArgument;
 }
 
-std::uint32_t CompiledSdkVersion() {
-    std::int32_t version = 0;
-    if (sceKernelGetCompiledSdkVersion(&version) != 0) return 0xffffffffu;
-    return static_cast<std::uint32_t>(version);
-}
-
 int Authority() {
     KernelAuthInfo info{};
     if (get_authinfo_nid_postfix(0, &info) != 0) return -1;
@@ -147,10 +142,9 @@ int APS5_VABI sceVideoRecordingClose(int discard) {
 }
 
 int APS5_VABI sceVideoRecordingCloseByHandle(VideoRecordingContext* handle, int discard) {
- (void)handle;
  (void)discard;
- NotImplemented_nid_no_patch(__func__);
- return 0;
+ if (handle == nullptr) return ErrorInvalidArgument;
+ return ErrorNotOpen;
 }
 
 int APS5_VABI sceVideoRecordingCopyBGRAtoNV12(void* dst, const void* src, uint32_t width, uint32_t height) {
@@ -294,7 +288,7 @@ int APS5_VABI sceVideoRecordingQueryMemSize2(const VideoRecordingParam2* param) 
     std::uint32_t duration = 0;
     if (const int status = ReadDuration2(param, &duration); status < 0) return status;
     if (duration > MaximumDuration) return ErrorInvalidArgument;
-    const std::uint32_t sdk = CompiledSdkVersion();
+    const std::uint32_t sdk = ApplicationCompiledSdkVersion();
     const bool large = LargeRecorder();
     const std::uint32_t extra = sdk < SdkLargeHeap ? 0x40000 : large ? 0xc0000 : 0x80000;
     if (sdk < SdkLateBase) return static_cast<int>(duration * 0x278 + 0x22680 + extra);
@@ -309,8 +303,7 @@ int APS5_VABI sceVideoRecordingRestModeProcessGetStatus(void) {
 
 int APS5_VABI sceVideoRecordingRestModeProcessStart(void* param) {
  (void)param;
- NotImplemented_nid_no_patch(__func__);
- return 0;
+ return static_cast<int>(0x80a80002);
 }
 
 int APS5_VABI sceVideoRecordingSendCommand(int cmd, const void* param) {
@@ -367,8 +360,11 @@ int APS5_VABI sceVideoRecordingGetCopyrightImageMemory(void** addr, std::size_t*
     return ErrorNotPresent;
 }
 
-int APS5_VABI sceVideoRecordingCloseWithTruncationByHandle() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceVideoRecordingCloseWithTruncationByHandle(VideoRecordingContext* handle, int discard, int truncation, unsigned int mode) {
+ (void)discard;
+ const int limit = (mode & 2u) != 0 ? -60000 : -60;
+ if (mode > 3 || handle == nullptr || truncation > 0 || truncation < limit) return ErrorInvalidArgument;
+ NotImplemented_nid_no_patch(__func__);
 }
 
 

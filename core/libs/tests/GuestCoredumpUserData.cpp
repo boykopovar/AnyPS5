@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -39,6 +40,16 @@ bool Throws(TCall call, const char* function) {
     return false;
 }
 
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try { call(); }
+    catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 void RequireWritesRefused(const std::array<unsigned char, 64>& region) {
     Require(sceCoredumpWriteUserData(region.data(), region.size()) == NotInCoredumpHandler);
     Require(sceCoredumpWriteUserData(region.data(), 1) == NotInCoredumpHandler);
@@ -67,14 +78,17 @@ void RequireWriteLoadRefused() {
     Require(wrong.load() == 0);
 }
 
-void RequireAttachesRefused(const std::array<unsigned char, 64>& region) {
-    Require(sceCoredumpAttachUserFile(1, "/app0/eboot.bin") == NotInCoredumpHandler);
-    Require(sceCoredumpAttachUserFile(0xFFFFFFFFu, "") == NotInCoredumpHandler);
-    Require(sceCoredumpAttachMemoryRegionAsUserFile(999, region.data(), region.size(), "region.txt") == NotInCoredumpHandler);
-    Require(sceCoredumpAttachMemoryRegionAsUserFile(0, region.data(), 1, "") == NotInCoredumpHandler);
+void RequireAttaches(const std::array<unsigned char, 64>& region, int expected) {
+    Require(sceCoredumpAttachUserFile(1, "/app0/eboot.bin") == expected);
+    Require(sceCoredumpAttachUserFile(0xFFFFFFFFu, "") == expected);
+    Require(sceCoredumpAttachMemoryRegionAsUserFile(999, region.data(), region.size(), "region.txt") == expected);
+    Require(sceCoredumpAttachMemoryRegionAsUserFile(0, region.data(), 1, "") == expected);
+    const std::string longName(4096, 'n');
+    Require(sceCoredumpAttachUserFile(0, longName.c_str()) == expected);
+    Require(sceCoredumpAttachMemoryRegionAsUserFile(0, region.data(), region.size(), longName.c_str()) == expected);
     int fromThread = 0;
     std::thread([&] { fromThread = sceCoredumpAttachMemoryRegionAsUserFile(2, region.data(), region.size(), "thread.txt"); }).join();
-    Require(fromThread == NotInCoredumpHandler);
+    Require(fromThread == expected);
 }
 
 void RequireSecondRegistrationRefused() {
@@ -134,13 +148,16 @@ int main() {
     for (const std::size_t stackSize : {std::size_t{0}, std::size_t{0x3fff}, std::size_t{0x20000000}, SIZE_MAX}) {
         Require(sceCoredumpRegisterCoredumpHandler(reinterpret_cast<std::uint64_t>(&Handler), stackSize, 0) == InvalidArgument);
     }
-    Require(sceCoredumpAttachUserFile(0x40000000u, "") == NotInCoredumpHandler);
+    Require(sceCoredumpAttachUserFile(0x40000000u, "") == 0);
 
     Require(NotInCoredumpHandler < 0);
     Require(sceCoredumpSetUserDataType(0) == 0);
     RequireWriteLoadRefused();
     RequireWritesRefused(region);
-    RequireAttachesRefused(region);
+    RequireAttaches(region, 0);
+    const auto* unreadableName = reinterpret_cast<const char*>(std::uintptr_t{0x10});
+    Require(Faults([&] { sceCoredumpAttachUserFile(0, unreadableName); }, "sceCoredumpAttachUserFile"));
+    Require(Faults([&] { sceCoredumpAttachMemoryRegionAsUserFile(0, region.data(), 0x1618, unreadableName); }, "sceCoredumpAttachMemoryRegionAsUserFile"));
     sceCoredumpDebugTextOut(text, static_cast<int>(sizeof(text) - 1));
     sceCoredumpDebugTextOut(text, 8);
     sceCoredumpDebugTextOut(text, 0);
@@ -153,7 +170,7 @@ int main() {
     Require(sceCoredumpAttachUserFile(0x40000000u, "") == InvalidArgument);
     Require(sceCoredumpAttachMemoryRegionAsUserFile(0x40000000u, nullptr, -1, "") == InvalidArgument);
     RequireWritesRefused(region);
-    RequireAttachesRefused(region);
+    RequireAttaches(region, NotInCoredumpHandler);
     sceCoredumpDebugTextOut(text, static_cast<int>(sizeof(text) - 1));
 
     Require(!handlerRan);
@@ -166,10 +183,10 @@ int main() {
     Require(sceCoredumpWriteUserData(region.data(), SIZE_MAX) == InvalidArgument);
     Require(Throws([&] { sceCoredumpDebugTextOut(nullptr, 4); }, "sceCoredumpDebugTextOut"));
     Require(Throws([&] { sceCoredumpDebugTextOut(text, -1); }, "sceCoredumpDebugTextOut"));
-    const auto* unreadable = reinterpret_cast<const char*>(std::uintptr_t{0x10});
-    sceCoredumpDebugTextOut(unreadable, 0);
-    Require(sceCoredumpAttachUserFile(1, unreadable) == InvalidArgument);
-    Require(Throws([&] { sceCoredumpDebugTextOut(unreadable, 4); }, "sceCoredumpDebugTextOut"));
+    sceCoredumpDebugTextOut(unreadableName, 0);
+    Require(Faults([&] { sceCoredumpAttachUserFile(1, unreadableName); }, "sceCoredumpAttachUserFile"));
+    Require(Faults([&] { sceCoredumpAttachMemoryRegionAsUserFile(1, region.data(), region.size(), unreadableName); }, "sceCoredumpAttachMemoryRegionAsUserFile"));
+    Require(Throws([&] { sceCoredumpDebugTextOut(unreadableName, 4); }, "sceCoredumpDebugTextOut"));
     RequireEarlyTerminatorSkipsUnreadableMiddle();
     Require(sceCoredumpAttachUserFile(1, nullptr) == InvalidArgument);
     Require(sceCoredumpAttachMemoryRegionAsUserFile(1, nullptr, region.size(), "a.txt") == NotInCoredumpHandler);
@@ -179,7 +196,7 @@ int main() {
 
     Require(sceCoredumpUnregisterCoredumpHandler() == 0);
     RequireWritesRefused(region);
-    RequireAttachesRefused(region);
+    RequireAttaches(region, 0);
     Require(region == original);
     Require(sceCoredumpUnregisterCoredumpHandler() == static_cast<int>(0x81180001u));
     Require(sceCoredumpAttachUserFile(0x40000000u, "") == InvalidArgument);

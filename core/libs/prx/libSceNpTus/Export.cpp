@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "SceTypes.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 
 static constexpr int SCE_NP_ERROR_SIGNED_OUT = static_cast<int>(0x80550006);
@@ -26,6 +27,7 @@ static constexpr std::size_t MAX_REQUESTS = 256;
 static constexpr int MAX_SLOTS = 64;
 static constexpr int MAX_USERS = 101;
 static constexpr int MAX_FRIENDS = 100;
+static constexpr std::uint32_t FRIENDS_ZERO_SDK_VERSION = 0x05500000;
 static constexpr std::int32_t TSS_MAX_SLOT_ID = 15;
 static constexpr std::uint64_t TSS_MAX_SIZE = 64 * 1024;
 static constexpr std::int32_t OPETYPE_EQUAL = 1;
@@ -87,7 +89,15 @@ struct FriendsOptParam {
     std::uint32_t* hits;
 };
 
-int ValidateFriendsA(std::int32_t slotId, std::int32_t sortType, std::int32_t minSortType, std::int32_t maxSortType, const void* array, std::uint64_t arraySize, int arrayLen, std::uint64_t entrySize, std::uint64_t longEntrySize, const FriendsOptParam* option) {
+bool ZeroFriendsArray(void* array, std::uint64_t size) {
+    static constexpr std::array<std::uint8_t, MAX_FRIENDS * DATA_STATUS_ENTRY_SIZE_LONG> zeros{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(array, zeros.data(), static_cast<std::size_t>(size));
+    errno = savedErrno;
+    return copied;
+}
+
+int ValidateFriendsA(std::int32_t slotId, std::int32_t sortType, std::int32_t minSortType, std::int32_t maxSortType, void* array, std::uint64_t arraySize, int arrayLen, std::uint64_t entrySize, std::uint64_t longEntrySize, const FriendsOptParam* option) {
     if (!array) return SCE_NP_COMMUNITY_ERROR_INSUFFICIENT_ARGUMENT;
     if (arrayLen == 0) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
     if (option) {
@@ -101,6 +111,7 @@ int ValidateFriendsA(std::int32_t slotId, std::int32_t sortType, std::int32_t mi
     if (arrayLen > MAX_FRIENDS) return SCE_NP_COMMUNITY_ERROR_TOO_MANY_NPID;
     const auto count = static_cast<std::uint64_t>(arrayLen);
     if (arrayLen < 0 || (arraySize != count * entrySize && arraySize != count * longEntrySize)) return SCE_NP_COMMUNITY_ERROR_INVALID_ALIGNMENT;
+    if (ApplicationCompiledSdkVersion() >= FRIENDS_ZERO_SDK_VERSION && !ZeroFriendsArray(array, arraySize)) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
     if (slotId < 0) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
     return 0;
 }
@@ -262,8 +273,9 @@ int APS5_VABI sceNpTusAddAndGetVariableAAsync(int reqId, std::uint64_t targetAcc
     return StartOffline(reqId);
 }
 
-int APS5_VABI sceNpTusSetThreadParam(void) {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceNpTusSetThreadParam(int priority, std::uint64_t affinity) {
+    (void)priority;
+    (void)affinity;
     return 0;
 }
 
@@ -418,14 +430,17 @@ int APS5_VABI sceNpTusDeleteMultiSlotDataVUser(int reqId, const NpOnlineId* targ
     return Complete(reqId, sceNpTusDeleteMultiSlotDataVUserAsync(reqId, targetVirtualUserId, slotIds, arrayLen, option));
 }
 
-int APS5_VABI sceNpTssGetStorage(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpTssGetStorageAsync(int reqId, std::int32_t slot, void* data, std::uint64_t maxSize, std::uint64_t* contentLength, const void* option) {
+    (void)data;
+    (void)maxSize;
+    (void)contentLength;
+    if (const int error = TssOptionError(option)) return error;
+    if (slot < 0) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
+    return StartOffline(reqId);
 }
 
-int APS5_VABI sceNpTssGetStorageAsync(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpTssGetStorage(int reqId, std::int32_t slot, void* data, std::uint64_t maxSize, std::uint64_t* contentLength, const void* option) {
+    return Complete(reqId, sceNpTssGetStorageAsync(reqId, slot, data, maxSize, contentLength, option));
 }
 
 int APS5_VABI sceNpTusGetDataForCrossSaveVUserAsync(int reqId, const NpOnlineId* targetVirtualUserId, std::int32_t slotId, void* dataStatus, std::uint64_t dataStatusSize, void* data, std::uint64_t recvSize, void* option) {

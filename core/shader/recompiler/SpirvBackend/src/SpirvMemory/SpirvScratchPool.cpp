@@ -112,10 +112,12 @@ void EmitScratchPoolAcquire(SpirvEmitterState& state) {
         EmitLabel(state, merge);
         const auto slot = LoadU32(state, state.scratchPoolCandidateVariable);
         state.module.AddFunction(spv::OpAtomicStore, PoolWord(state, EmitAddU32(state, slots, slot)), device, ConstantU32(state, 0u), ConstantU32(state, InvocationsPerGroup(state)));
-        state.module.AddFunction(spv::OpStore, state.scratchPoolSlotVariable, slot);
+        const auto slotPointer = state.requirements.ldsSharedInt64Atomics ? EmitWorkgroupU32ElementPointer(state, state.scratchPoolSlotVariable, ConstantU32(state, 0u)) : state.scratchPoolSlotVariable;
+        state.module.AddFunction(spv::OpStore, slotPointer, slot);
     });
     state.module.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeWorkgroup), device, ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsUniformMemoryMask | spv::MemorySemanticsWorkgroupMemoryMask));
-    state.scratchPoolSlot = LoadU32(state, state.scratchPoolSlotVariable);
+    const auto slotPointer = state.requirements.ldsSharedInt64Atomics ? EmitWorkgroupU32ElementPointer(state, state.scratchPoolSlotVariable, ConstantU32(state, 0u)) : state.scratchPoolSlotVariable;
+    state.scratchPoolSlot = LoadU32(state, slotPointer);
     const auto header = EmitBinaryU32(state, spv::OpIMul, slots, ConstantU32(state, HeaderWordsPerSlot));
     const auto slotBase = EmitAddU32(state, header, EmitBinaryU32(state, spv::OpIMul, state.scratchPoolSlot, ConstantU32(state, slotDwords)));
     for (std::uint32_t half = 0; half < state.laneCount; half++) {
@@ -135,6 +137,7 @@ std::uint32_t EmitScratchPoolElementPointer(SpirvEmitterState& state, std::uint3
 void EmitReturnReleasingScratch(SpirvEmitterState& state) {
     if (ScratchPoolActive(state)) {
         const auto device = ConstantU32(state, spv::ScopeDevice);
+        if (state.ldsLockFences) state.module.AddFunction(spv::OpMemoryBarrier, device, ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsUniformMemoryMask));
         const auto previous = state.module.AllocateId();
         state.module.AddFunction(spv::OpAtomicIDecrement, TypeU32(state), previous, PoolWord(state, EmitAddU32(state, state.scratchPoolSlotCount, state.scratchPoolSlot)), device, ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsUniformMemoryMask));
         EmitIfCondition(state, EmitCompareU32Constant(state, spv::OpIEqual, previous, 1u), [&] {

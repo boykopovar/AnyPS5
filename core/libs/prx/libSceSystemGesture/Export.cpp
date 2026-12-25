@@ -11,7 +11,6 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <vector>
 
 static constexpr int SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT = static_cast<int>(0x80890001);
 static constexpr int SCE_SYSTEM_GESTURE_ERROR_INVALID_HANDLE = static_cast<int>(0x80890006);
@@ -32,10 +31,7 @@ struct RecognizerState {
 static_assert(sizeof(RecognizerState) <= sizeof(SystemGestureTouchRecognizer));
 
 bool loadRecognizerState(const SystemGestureTouchRecognizer* recognizer, RecognizerState& state) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(&state, recognizer->reserve, sizeof(state));
-    errno = savedErrno;
-    return copied;
+    return GuestCopyIn_nid_no_patch(&state, recognizer->reserve, sizeof(state));
 }
 
 constexpr std::int32_t TOUCH_STATE_BEGIN = 1;
@@ -58,7 +54,8 @@ struct TrackedTouch {
 std::mutex primitiveTouchMutex;
 struct GestureContext {
     std::int32_t handle = 0;
-    std::vector<TrackedTouch> touches;
+    std::array<TrackedTouch, 4> touches{};
+    std::size_t touchCount = 0;
     std::array<std::uint8_t, TOUCH_AREA_SIZE> touchArea{};
     bool touchAreaConfigured = false;
 };
@@ -68,8 +65,11 @@ bool gestureInitialized = false;
 std::uint16_t gestureGeneration = 0;
 
 GestureContext* findGestureContext(std::int32_t gestureHandle) {
-    const auto found = std::find_if(gestureContexts.begin(), gestureContexts.end(), [gestureHandle](const GestureContext& context) { return context.handle != 0 && context.handle == gestureHandle; });
-    return found == gestureContexts.end() ? nullptr : &*found;
+    if (gestureHandle == 0) return nullptr;
+    const std::size_t index = static_cast<std::uint32_t>(gestureHandle) & 0xffu;
+    if (index >= gestureContexts.size()) return nullptr;
+    GestureContext& context = gestureContexts[index];
+    return context.handle == gestureHandle ? &context : nullptr;
 }
 
 struct TouchSample {
@@ -77,30 +77,50 @@ struct TouchSample {
     SystemGestureVector2 position;
 };
 
-std::vector<TouchSample> reportSamples(const PadData& report) {
-    std::vector<TouchSample> samples;
+struct TouchSampleBatch {
+    std::array<TouchSample, 2> items{};
+    std::size_t count = 0;
+};
+
+TouchSampleBatch reportSamples(const PadData& report) {
+    TouchSampleBatch batch;
     const std::uint8_t count = report.touch_data_touch_num;
-    if (count > 0)
-        samples.push_back(TouchSample{report.touch_data_touch0_id,
-            SystemGestureVector2{static_cast<float>(report.touch_data_touch0_x), static_cast<float>(report.touch_data_touch0_y)}});
-    if (count > 1)
-        samples.push_back(TouchSample{report.touch_data_touch1_id,
-            SystemGestureVector2{static_cast<float>(report.touch_data_touch1_x), static_cast<float>(report.touch_data_touch1_y)}});
-    return samples;
+    if (count > 0) {
+        batch.items[batch.count++] = TouchSample{report.touch_data_touch0_id,
+            SystemGestureVector2{static_cast<float>(report.touch_data_touch0_x), static_cast<float>(report.touch_data_touch0_y)}};
+    }
+    if (count > 1) {
+        batch.items[batch.count++] = TouchSample{report.touch_data_touch1_id,
+            SystemGestureVector2{static_cast<float>(report.touch_data_touch1_x), static_cast<float>(report.touch_data_touch1_y)}};
+    }
+    return batch;
 }
 
-void sampleReport(std::vector<TrackedTouch>& primitiveTouches, const PadData& report) {
-    std::erase_if(primitiveTouches, [](const TrackedTouch& touch) { return touch.eventState == TOUCH_STATE_END; });
-    for (TrackedTouch& touch : primitiveTouches) {
-        touch.sampled = false;
-        touch.isUpdated = false;
+void sampleReport(GestureContext& context, const PadData& report) {
+    std::size_t kept = 0;
+    for (std::size_t i = 0; i < context.touchCount; ++i) {
+        if (context.touches[i].eventState == TOUCH_STATE_END) continue;
+        context.touches[kept] = context.touches[i];
+        context.touches[kept].sampled = false;
+        context.touches[kept].isUpdated = false;
+        ++kept;
     }
+    context.touchCount = kept;
     const std::uint64_t time = report.timestamp;
-    for (const TouchSample& sample : reportSamples(report)) {
-        const auto tracked = std::find_if(primitiveTouches.begin(), primitiveTouches.end(),
-            [&](const TrackedTouch& touch) { return touch.primitiveId == sample.primitiveId; });
-        if (tracked == primitiveTouches.end()) {
-            TrackedTouch touch{};
+    const TouchSampleBatch samples = reportSamples(report);
+    for (std::size_t s = 0; s < samples.count; ++s) {
+        const TouchSample& sample = samples.items[s];
+        TrackedTouch* tracked = nullptr;
+        for (std::size_t i = 0; i < context.touchCount; ++i) {
+            if (context.touches[i].primitiveId == sample.primitiveId) {
+                tracked = &context.touches[i];
+                break;
+            }
+        }
+        if (tracked == nullptr) {
+            if (context.touchCount >= context.touches.size()) continue;
+            TrackedTouch& touch = context.touches[context.touchCount++];
+            touch = TrackedTouch{};
             touch.primitiveId = sample.primitiveId;
             touch.eventState = TOUCH_STATE_BEGIN;
             touch.isUpdated = true;
@@ -109,7 +129,6 @@ void sampleReport(std::vector<TrackedTouch>& primitiveTouches, const PadData& re
             touch.currentPosition = sample.position;
             touch.pressedTime = time;
             touch.updatedTime = time;
-            primitiveTouches.push_back(touch);
             continue;
         }
         const SystemGestureVector2 previous = tracked->currentPosition;
@@ -121,7 +140,8 @@ void sampleReport(std::vector<TrackedTouch>& primitiveTouches, const PadData& re
         tracked->sampled = true;
         tracked->updatedTime = time;
     }
-    for (TrackedTouch& touch : primitiveTouches) {
+    for (std::size_t i = 0; i < context.touchCount; ++i) {
+        TrackedTouch& touch = context.touches[i];
         if (touch.sampled) continue;
         touch.deltaVector = SystemGestureVector2{0.0f, 0.0f};
         touch.deltaTime = time >= touch.updatedTime ? time - touch.updatedTime : 0;
@@ -161,7 +181,7 @@ int APS5_VABI sceSystemGestureClose(int32_t gestureHandle) {
     if (!gestureInitialized) return static_cast<int>(0x80890003);
     auto* context = findGestureContext(gestureHandle);
     if (!context) return SCE_SYSTEM_GESTURE_ERROR_INVALID_HANDLE;
-    context->touches.clear();
+    context->touchCount = 0;
     context->touchArea = {};
     context->touchAreaConfigured = false;
     context->handle = 0;
@@ -202,12 +222,11 @@ int APS5_VABI sceSystemGestureGetPrimitiveTouchEventByIndex(int32_t gestureHandl
     std::lock_guard lock(primitiveTouchMutex);
     if (!gestureInitialized) return static_cast<int>(0x80890003);
     if (!event) return SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT;
-    if (!findGestureContext(gestureHandle)) return SCE_SYSTEM_GESTURE_ERROR_INVALID_HANDLE;
-    if (index >= findGestureContext(gestureHandle)->touches.size()) return SCE_SYSTEM_GESTURE_ERROR_INDEX_OUT_OF_ARRAY;
-    const SystemGesturePrimitiveTouchEvent ev = buildPrimitiveTouchEvent(findGestureContext(gestureHandle)->touches[index]);
-    const int savedErrno = errno;
+    const auto* context = findGestureContext(gestureHandle);
+    if (!context) return SCE_SYSTEM_GESTURE_ERROR_INVALID_HANDLE;
+    if (index >= context->touchCount) return SCE_SYSTEM_GESTURE_ERROR_INDEX_OUT_OF_ARRAY;
+    const SystemGesturePrimitiveTouchEvent ev = buildPrimitiveTouchEvent(context->touches[index]);
     const bool copied = GuestCopyOut_nid_no_patch(event, &ev, sizeof(ev));
-    errno = savedErrno;
     if (!copied) return SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT;
     return 0;
 }
@@ -216,14 +235,18 @@ int APS5_VABI sceSystemGestureGetPrimitiveTouchEventByPrimitiveID(int32_t gestur
     std::lock_guard lock(primitiveTouchMutex);
     if (!gestureInitialized) return static_cast<int>(0x80890003);
     if (!event) return SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT;
-    if (!findGestureContext(gestureHandle)) return SCE_SYSTEM_GESTURE_ERROR_INVALID_HANDLE;
-    const auto tracked = std::find_if(findGestureContext(gestureHandle)->touches.begin(), findGestureContext(gestureHandle)->touches.end(),
-        [&](const TrackedTouch& touch) { return touch.primitiveId == primitiveId; });
-    if (tracked == findGestureContext(gestureHandle)->touches.end()) return static_cast<int>(0x80890005);
+    const auto* context = findGestureContext(gestureHandle);
+    if (!context) return SCE_SYSTEM_GESTURE_ERROR_INVALID_HANDLE;
+    const TrackedTouch* tracked = nullptr;
+    for (std::size_t i = 0; i < context->touchCount; ++i) {
+        if (context->touches[i].primitiveId == primitiveId) {
+            tracked = &context->touches[i];
+            break;
+        }
+    }
+    if (!tracked) return static_cast<int>(0x80890005);
     const SystemGesturePrimitiveTouchEvent ev = buildPrimitiveTouchEvent(*tracked);
-    const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(event, &ev, sizeof(ev));
-    errno = savedErrno;
     if (!copied) return SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT;
     return 0;
 }
@@ -232,8 +255,9 @@ int APS5_VABI sceSystemGestureGetPrimitiveTouchEvents(int32_t gestureHandle, Sys
     std::lock_guard lock(primitiveTouchMutex);
     if (!gestureInitialized) return static_cast<int>(0x80890003);
     if (!eventBuffer || !capacityOfBuffer || !numberOfEvent) return SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT;
-    if (!findGestureContext(gestureHandle)) return SCE_SYSTEM_GESTURE_ERROR_INVALID_HANDLE;
-    const std::uint32_t reported = static_cast<std::uint32_t>(std::min<std::size_t>(findGestureContext(gestureHandle)->touches.size(), capacityOfBuffer));
+    const auto* context = findGestureContext(gestureHandle);
+    if (!context) return SCE_SYSTEM_GESTURE_ERROR_INVALID_HANDLE;
+    const std::uint32_t reported = static_cast<std::uint32_t>(std::min<std::size_t>(context->touchCount, capacityOfBuffer));
     std::uint32_t originalNumberOfEvent = 0;
     const int savedErrno = errno;
     if (!GuestCopyIn_nid_no_patch(&originalNumberOfEvent, numberOfEvent, sizeof(originalNumberOfEvent))) {
@@ -241,8 +265,8 @@ int APS5_VABI sceSystemGestureGetPrimitiveTouchEvents(int32_t gestureHandle, Sys
         return SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT;
     }
     if (reported > 0) {
-        std::vector<SystemGesturePrimitiveTouchEvent> events(reported);
-        for (std::uint32_t i = 0; i < reported; ++i) events[i] = buildPrimitiveTouchEvent(findGestureContext(gestureHandle)->touches[i]);
+        std::array<SystemGesturePrimitiveTouchEvent, 4> events;
+        for (std::uint32_t i = 0; i < reported; ++i) events[i] = buildPrimitiveTouchEvent(context->touches[i]);
         if (!GuestCopyOut_nid_no_patch(eventBuffer, events.data(), sizeof(SystemGesturePrimitiveTouchEvent) * reported)) {
             errno = savedErrno;
             return SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT;
@@ -259,8 +283,9 @@ int APS5_VABI sceSystemGestureGetPrimitiveTouchEvents(int32_t gestureHandle, Sys
 int APS5_VABI sceSystemGestureGetPrimitiveTouchEventsCount(int32_t gestureHandle) {
     std::lock_guard lock(primitiveTouchMutex);
     if (!gestureInitialized) return static_cast<int>(0x80890003);
-    if (!findGestureContext(gestureHandle)) return SCE_SYSTEM_GESTURE_ERROR_INVALID_HANDLE;
-    return static_cast<int>(findGestureContext(gestureHandle)->touches.size());
+    const auto* context = findGestureContext(gestureHandle);
+    if (!context) return SCE_SYSTEM_GESTURE_ERROR_INVALID_HANDLE;
+    return static_cast<int>(context->touchCount);
 }
 
 int APS5_VABI sceSystemGestureGetTouchEventByEventID(int32_t gestureHandle, const SystemGestureTouchRecognizer* recognizer, uint32_t eventId, SystemGestureTouchEvent* event) {
@@ -292,9 +317,7 @@ int APS5_VABI sceSystemGestureGetTouchEvents(int32_t gestureHandle, const System
     if (!findGestureContext(gestureHandle)) return SCE_SYSTEM_GESTURE_ERROR_INVALID_HANDLE;
     if (!numberOfEvent) return SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT;
     const std::uint32_t count = 0;
-    const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(numberOfEvent, &count, sizeof(count));
-    errno = savedErrno;
     if (!copied) return SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT;
     return 0;
 }
@@ -349,7 +372,7 @@ int32_t APS5_VABI sceSystemGestureOpen(int32_t inputType, const void* param) {
         if (context.handle != 0) continue;
         ++gestureGeneration;
         if (gestureGeneration == 0) gestureGeneration = 1;
-        context.touches.clear();
+        context.touchCount = 0;
         context.touchArea = {};
         context.touchAreaConfigured = false;
         context.handle = static_cast<std::int32_t>(1191182336u + (static_cast<std::uint32_t>(gestureGeneration) << 8) + index);
@@ -369,8 +392,9 @@ int APS5_VABI sceSystemGestureRemoveTouchRecognizer(int32_t gestureHandle, Syste
 int APS5_VABI sceSystemGestureResetPrimitiveTouchRecognizer(int32_t gestureHandle) {
     std::lock_guard lock(primitiveTouchMutex);
     if (!gestureInitialized) return static_cast<int>(0x80890003);
-    if (!findGestureContext(gestureHandle)) return SCE_SYSTEM_GESTURE_ERROR_INVALID_HANDLE;
-    findGestureContext(gestureHandle)->touches.clear();
+    auto* context = findGestureContext(gestureHandle);
+    if (!context) return SCE_SYSTEM_GESTURE_ERROR_INVALID_HANDLE;
+    context->touchCount = 0;
     return 0;
 }
 
@@ -406,7 +430,7 @@ int APS5_VABI sceSystemGestureUpdatePrimitiveTouchRecognizer(int32_t gestureHand
         const bool readReport = GuestCopyIn_nid_no_patch(&report, localInput.pad_data_buffer, sizeof(report));
         errno = savedErrno;
         if (!readReport) return SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT;
-        sampleReport(context->touches, report);
+        sampleReport(*context, report);
     }
     return 0;
 }
@@ -459,9 +483,7 @@ int APS5_VABI sceSystemGestureSetTouchAreaInformation(int32_t gestureHandle, con
     auto* context = findGestureContext(gestureHandle);
     if (!context) return SCE_SYSTEM_GESTURE_ERROR_INVALID_HANDLE;
     std::array<std::uint8_t, TOUCH_AREA_SIZE> touchArea{};
-    const int savedErrno = errno;
     const bool readArea = GuestCopyIn_nid_no_patch(touchArea.data(), information, touchArea.size());
-    errno = savedErrno;
     if (!readArea) return SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT;
     context->touchArea = touchArea;
     context->touchAreaConfigured = true;

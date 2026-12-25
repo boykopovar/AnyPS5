@@ -1,5 +1,7 @@
 import argparse
+import errno
 import fnmatch
+import io
 import os
 import re
 import secrets
@@ -7,32 +9,38 @@ import stat
 import sys
 from pathlib import Path
 
-CHECK = re.compile(r"^//(Have (include|includes|function|symbol|library) |Test |Result of (TRY_COMPILE|TRY_RUN|try_run\(\)|TEST_BIG_ENDIAN|check_)|CHECK_TYPE_SIZE: )")
-ENTRY = re.compile(r"^([^#/:][^:]*):([A-Z]+)=(.*)$")
+CHECK = re.compile(r"^//(Have (include|includes|function|symbol|library|variable) |Test |Result of (TRY_COMPILE|TRY_RUN|try_run\(\)|TEST_BIG_ENDIAN|check_)|CHECK_TYPE_SIZE: )")
+ENTRY = re.compile(r"^([^#:][^:]*):([A-Z]+)=(.*)$")
 QUOTED_ENTRY = re.compile(r'^"(.*)":([A-Z]+)=(.*)$')
 QUOTED_DELIMITER = re.compile(r'":[A-Z]+=')
 
 
-def checks(cache):
+def checks(cache, *, for_seed=True):
+    cache = Path(cache)
+    if not stat.S_ISREG(cache.stat().st_mode):
+        raise OSError("configure cache must be a regular file")
     found, doc = {}, []
-    for line in Path(cache).read_text(encoding="utf-8-sig").split("\n"):
-        if line.startswith("//"):
-            doc.append(line)
-            continue
-        if QUOTED_ENTRY.match(line) and len(QUOTED_DELIMITER.findall(line)) > 1:
-            match = None
-        else:
-            match = QUOTED_ENTRY.match(line) or ENTRY.match(line)
-        if match and match.group(2) == "INTERNAL" and doc and CHECK.match(doc[0]):
-            help_text = "".join("\n" + line[4:] if line.startswith("//\\n") else line[2:] for line in doc)
-            value = match.group(3)
-            if len(value) >= 2 and value[0] == value[-1] == "'":
-                value = value[1:-1]
-            found[match.group(1)] = (value, help_text)
-        doc = []
+    with cache.open(encoding="utf-8-sig") as source:
+        for raw in source:
+            line = raw.removesuffix("\n")
+            if line.startswith("//"):
+                doc.append(line)
+                continue
+            quoted = QUOTED_ENTRY.match(line)
+            match = (None if len(QUOTED_DELIMITER.findall(line)) > 1 else quoted) if quoted else ENTRY.match(line)
+            if match:
+                name, kind, value = match.groups()
+                if kind == "INTERNAL" and doc and CHECK.match(doc[0]):
+                    help_text = "".join("\n" + line[4:] if line.startswith("//\\n") else line[2:] for line in doc)
+                    if len(value) >= 2 and value[0] == value[-1] == "'":
+                        value = value[1:-1]
+                    found[name] = (value, help_text)
+                else:
+                    found.pop(name, None)
+            doc = []
     architecture_sizes = {name for name, (value, doc) in found.items()
                           if value == "0" and doc.startswith("CHECK_TYPE_SIZE: ")}
-    if architecture_sizes:
+    if for_seed and architecture_sizes:
         return {name: entry for name, entry in found.items()
                 if name not in architecture_sizes and not entry[1].startswith("Result of TRY_COMPILE")}
     return found
@@ -48,6 +56,8 @@ def write_seed(path, text):
         metadata = destination.stat()
     except FileNotFoundError:
         metadata = None
+    if metadata is not None and not stat.S_ISREG(metadata.st_mode):
+        raise OSError(f"Seed output must be a regular file: {path}")
     if metadata is not None and os.name == "nt" and metadata.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY:
         raise PermissionError(f"Seed output is read-only: {path}")
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -76,6 +86,32 @@ def render(found):
                    for name, (value, doc) in sorted(found.items()))
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -96,10 +132,16 @@ def main(argv=None):
             results = checks(Path(args.cache))
         except (OSError, UnicodeDecodeError) as error:
             parser.error(f"{args.cache}: {error}")
-        sys.stdout.write(render(selected(results, args.include, args.exclude)))
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(newline="\n")
+        write_stdout(render(selected(results, args.include, args.exclude)))
         return 0
     cache, seed = Path(args.cache), Path(args.seed)
-    if os.path.realpath(cache) == os.path.realpath(seed) or (cache.exists() and seed.exists() and cache.samefile(seed)):
+    try:
+        same_seed = os.path.realpath(cache) == os.path.realpath(seed) or (cache.exists() and seed.exists() and cache.samefile(seed))
+    except OSError as error:
+        parser.error(str(error))
+    if same_seed:
         parser.error("seed output would overwrite the input cache")
     try:
         results = checks(cache)
@@ -110,7 +152,7 @@ def main(argv=None):
         write_seed(seed, render(found))
     except OSError as error:
         parser.error(f"{seed}: {error}")
-    print(f"{len(found)} check results")
+    write_stdout(f"{len(found)} check results\n")
     return 0
 
 

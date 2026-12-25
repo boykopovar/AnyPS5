@@ -1,4 +1,5 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
 #include <cerrno>
@@ -7,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <source_location>
 #include <stdexcept>
 #include <string>
@@ -67,6 +69,64 @@ struct ReadOnlyPage {
 #else
         munmap(address, size);
 #endif
+    }
+};
+
+template<typename T>
+class MappedObject {
+public:
+    MappedObject() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        const std::size_t page = info.dwPageSize;
+        size_ = ((sizeof(T) + page - 1) / page) * page;
+        base_ = VirtualAlloc(nullptr, size_, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(base_ != nullptr);
+#else
+        const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        size_ = ((sizeof(T) + page - 1) / page) * page;
+        base_ = mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(base_ != MAP_FAILED);
+#endif
+        new (base_) T{};
+    }
+    ~MappedObject() {
+        if (!base_)
+            return;
+        get()->~T();
+#ifdef _WIN32
+        VirtualFree(base_, 0, MEM_RELEASE);
+#else
+        munmap(base_, size_);
+#endif
+    }
+    MappedObject(const MappedObject&) = delete;
+    MappedObject& operator=(const MappedObject&) = delete;
+    T* get() const { return static_cast<T*>(base_); }
+    T& ref() const { return *get(); }
+
+private:
+    void* base_ = nullptr;
+    std::size_t size_ = 0;
+};
+
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteSize = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     }
 };
 
@@ -147,7 +207,8 @@ void TestObserverConstructor() {
 
 void TestMoveConstructor() {
     void* const observer = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x2000));
-    WebRtcPeerConnectionDependencies source{};
+    MappedObject<WebRtcPeerConnectionDependencies> sourceObj;
+    auto& source = sourceObj.ref();
     _ZN6webrtc26PeerConnectionDependenciesC1EPNS_22PeerConnectionObserverE_nid_postfix(&source, observer);
     FakeOwned objects[8]{};
     for (std::size_t i = 0; i < 8; ++i)
@@ -161,7 +222,8 @@ void TestMoveConstructor() {
     source.networkControllerFactory = &objects[6];
     source.trials = &objects[7];
 
-    WebRtcPeerConnectionDependencies destination{};
+    MappedObject<WebRtcPeerConnectionDependencies> destinationObj;
+    auto& destination = destinationObj.ref();
     std::memset(&destination, 0xAA, sizeof(destination));
     errno = EACCES;
     _ZN6webrtc26PeerConnectionDependenciesC1EOS0__nid_postfix(&destination, &source);
@@ -193,7 +255,8 @@ void TestMoveConstructor() {
     _ZN6webrtc26PeerConnectionDependenciesD1Ev_nid_postfix(&destination);
     Require(destroyed == "76543210");
 
-    WebRtcPeerConnectionDependencies intact{};
+    MappedObject<WebRtcPeerConnectionDependencies> intactObj;
+    auto& intact = intactObj.ref();
     _ZN6webrtc26PeerConnectionDependenciesC1EPNS_22PeerConnectionObserverE_nid_postfix(&intact, observer);
     intact.allocator = &objects[0];
     intact.trials = &objects[7];
@@ -228,22 +291,35 @@ void TestMoveConstructor() {
 
     ReadOnlyPage readOnly;
     auto* const readOnlyDeps = static_cast<WebRtcPeerConnectionDependencies*>(readOnly.address);
-    errno = EXDEV;
-    Require(ThrowsInvalid([&] {
-        _ZN6webrtc26PeerConnectionDependenciesC1EOS0__nid_postfix(readOnlyDeps, &intact);
-    }));
-    Require(errno == EXDEV);
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnlyDeps);
+        g_expectedHostWriteSize = sizeof(WebRtcPeerConnectionDependencies);
+        g_expectedHostWriteHits = 0;
+        errno = EXDEV;
+        Require(ThrowsInvalid([&] {
+            _ZN6webrtc26PeerConnectionDependenciesC1EOS0__nid_postfix(readOnlyDeps, &intact);
+        }));
+        Require(g_expectedHostWriteHits == 1 && errno == EXDEV);
+    }
     Require(intact.allocator == &objects[0]);
     Require(intact.trials == &objects[7]);
 
-    WebRtcPeerConnectionDependencies untouched{};
+    MappedObject<WebRtcPeerConnectionDependencies> untouchedObj;
+    auto& untouched = untouchedObj.ref();
     std::memset(&untouched, 0x77, sizeof(untouched));
     WebRtcPeerConnectionDependencies snapshot = untouched;
-    errno = ENOMEM;
-    Require(ThrowsInvalid([&] {
-        _ZN6webrtc26PeerConnectionDependenciesC1EOS0__nid_postfix(&untouched, readOnlyDeps);
-    }));
-    Require(errno == ENOMEM);
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnlyDeps);
+        g_expectedHostWriteSize = sizeof(WebRtcPeerConnectionDependencies);
+        g_expectedHostWriteHits = 0;
+        errno = ENOMEM;
+        Require(ThrowsInvalid([&] {
+            _ZN6webrtc26PeerConnectionDependenciesC1EOS0__nid_postfix(&untouched, readOnlyDeps);
+        }));
+        Require(g_expectedHostWriteHits == 1 && errno == ENOMEM);
+    }
     Require(std::memcmp(&untouched, &snapshot, sizeof(untouched)) == 0);
 
     auto* const unmapped = reinterpret_cast<WebRtcPeerConnectionDependencies*>(static_cast<std::uintptr_t>(0x10));
@@ -254,7 +330,8 @@ void TestMoveConstructor() {
 }
 
 void TestDestructor() {
-    WebRtcPeerConnectionDependencies dependencies{};
+    MappedObject<WebRtcPeerConnectionDependencies> dependenciesObj;
+    auto& dependencies = dependenciesObj.ref();
     void* const sentinelObserver = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x1234));
     _ZN6webrtc26PeerConnectionDependenciesC1EPNS_22PeerConnectionObserverE_nid_postfix(&dependencies, sentinelObserver);
 
@@ -340,10 +417,16 @@ void TestDestructor() {
     }));
 
     ReadOnlyPage readOnly;
+    const ScopedHostWriteHook hook;
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly.address);
+    g_expectedHostWriteSize = sizeof(WebRtcPeerConnectionDependencies);
+    g_expectedHostWriteHits = 0;
+    errno = 71;
     Require(ThrowsInvalid([&] {
         _ZN6webrtc26PeerConnectionDependenciesD1Ev_nid_postfix(
             static_cast<WebRtcPeerConnectionDependencies*>(readOnly.address));
     }));
+    Require(g_expectedHostWriteHits == 1 && errno == 71);
 }
 
 }

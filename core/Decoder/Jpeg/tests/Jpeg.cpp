@@ -1,12 +1,36 @@
 #include "Decoder/Jpeg.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
+#include <new>
 #include <stdexcept>
 #include <utility>
 #include <vector>
+
+#define STB_IMAGE_STATIC
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#define STBI_NO_STDIO
+#include "stb_image.h"
+
+static std::size_t allocationLimit = INT_MAX;
+static std::size_t largestAllocation = 0;
+
+void* operator new(std::size_t size) {
+    largestAllocation = std::max(largestAllocation, size);
+    if (size <= allocationLimit) {
+        if (void* memory = std::malloc(size != 0 ? size : 1)) return memory;
+    }
+    throw std::bad_alloc();
+}
+
+void operator delete(void* memory) noexcept { std::free(memory); }
+
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -45,6 +69,103 @@ static FrameInfo ReadFrame(const std::vector<std::uint8_t>& jpeg) {
         offset += length;
     }
     std::abort();
+}
+
+static void RequireFullScaleMatchesStbi(const std::vector<std::uint8_t>& jpeg, std::uint32_t width,
+                                        std::uint32_t height, std::uint32_t channels) {
+    int stbiWidth = 0;
+    int stbiHeight = 0;
+    int stbiChannels = 0;
+    const std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> expected(
+        stbi_load_from_memory(jpeg.data(), static_cast<int>(jpeg.size()), &stbiWidth, &stbiHeight, &stbiChannels, 0),
+        stbi_image_free);
+    Require(expected && stbiWidth == static_cast<int>(width) && stbiHeight == static_cast<int>(height) &&
+            stbiChannels == static_cast<int>(channels));
+
+    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(width) * height * channels);
+    std::uint32_t decodedWidth = 0;
+    std::uint32_t decodedHeight = 0;
+    std::uint32_t decodedChannels = 0;
+    const auto format = channels == 1 ? Decoder::Jpeg::PixelFormat::Gray : Decoder::Jpeg::PixelFormat::Rgb;
+    Require(Decoder::Jpeg::DecodeInto(jpeg, 1, format, pixels, 0, decodedWidth, decodedHeight, decodedChannels));
+    Require(decodedWidth == width && decodedHeight == height && decodedChannels == channels);
+    Require(std::equal(pixels.begin(), pixels.end(), expected.get()));
+
+    const auto image = Decoder::Jpeg::Decode(jpeg);
+    Require(image && image->width == width && image->height == height && image->channels == channels);
+    Require(image->pixels == pixels);
+}
+
+static void RequireOversizedHalfWidthChromaRefused(std::vector<std::uint8_t> jpeg) {
+    constexpr std::uint8_t frame[]{0xFF, 0xC0, 0x00, 0x11, 0x08};
+    const auto header = std::search(jpeg.begin(), jpeg.end(), std::begin(frame), std::end(frame));
+    Require(jpeg.end() - header > 9);
+    const std::uint8_t size[]{40000 >> 8, 40000 & 0xFF, 40000 >> 8, 40000 & 0xFF};
+    std::copy(std::begin(size), std::end(size), header + std::size(frame));
+    std::vector<std::uint8_t> output(4096);
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t channels = 0;
+    largestAllocation = 0;
+    Require(!Decoder::Jpeg::Decode(jpeg).has_value());
+    Require(!Decoder::Jpeg::DecodeInto(jpeg, 1, Decoder::Jpeg::PixelFormat::Rgb, output, 0, width, height, channels));
+    Require(largestAllocation <= INT_MAX);
+}
+
+static void RequireHalfWidthChromaWithoutMemoryMatchesStbi(const std::vector<std::uint8_t>& jpeg) {
+    int stbiWidth = 0;
+    int stbiHeight = 0;
+    int stbiChannels = 0;
+    const std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> expected(
+        stbi_load_from_memory(jpeg.data(), static_cast<int>(jpeg.size()), &stbiWidth, &stbiHeight, &stbiChannels, 0),
+        stbi_image_free);
+    Require(expected && stbiChannels == 3);
+    std::vector<std::uint8_t> output(static_cast<std::size_t>(stbiWidth) * stbiHeight * 3);
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t channels = 0;
+    allocationLimit = output.size() - 1;
+    const bool decoded = Decoder::Jpeg::DecodeInto(jpeg, 1, Decoder::Jpeg::PixelFormat::Rgb, output, 0, width, height, channels);
+    allocationLimit = INT_MAX;
+    Require(decoded && std::equal(output.begin(), output.end(), expected.get()));
+}
+
+static void RequireHalfWidthChromaInterpolation() {
+    using Decoder::Jpeg::PixelFormat;
+    struct Case { std::vector<std::uint8_t> cr; std::vector<std::uint8_t> red; };
+    const Case cases[]{{{128, 128, 228}, {128, 128, 128, 163, 233, 255}},
+                       {{128, 128, 228}, {128, 128, 128, 163, 233}},
+                       {{228, 128, 128}, {255, 233, 163, 128, 128, 128}},
+                       {{128, 128, 128, 128, 128, 128, 128, 128, 228}, {128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 163, 233, 255}}};
+    for (const Case& half : cases) {
+        const std::size_t width = half.red.size();
+        std::vector<std::uint8_t> planes(half.cr.size() * 3, 128);
+        planes.insert(planes.end(), half.cr.begin(), half.cr.end());
+        const auto jpeg = Decoder::Jpeg::EncodePlanarYuv(planes, static_cast<std::uint32_t>(width), 1, 100, Decoder::Jpeg::Sampling::Yuv422, 0, 0);
+        const auto image = Decoder::Jpeg::Decode(jpeg);
+        Require(image && image->width == width && image->height == 1 && image->channels == 3);
+        const auto decode = [&](PixelFormat format, std::size_t bytesPerPixel) {
+            std::vector<std::uint8_t> pixels(width * bytesPerPixel);
+            std::uint32_t decodedWidth = 0;
+            std::uint32_t decodedHeight = 0;
+            std::uint32_t decodedChannels = 0;
+            Require(Decoder::Jpeg::DecodeInto(jpeg, 1, format, pixels, 0, decodedWidth, decodedHeight, decodedChannels));
+            Require(decodedWidth == width && decodedHeight == 1 && decodedChannels == 3);
+            return pixels;
+        };
+        const auto rgb = decode(PixelFormat::Rgb, 3);
+        const auto rgba = decode(PixelFormat::Rgba, 4);
+        const auto bgra = decode(PixelFormat::Bgra, 4);
+        const auto gray = decode(PixelFormat::Gray, 1);
+        Require(image->pixels == rgb);
+        for (std::size_t x = 0; x < width; ++x) {
+            const std::uint8_t* pixel = &rgb[x * 3];
+            Require(Difference(pixel[0], half.red[x]) <= 4);
+            Require(rgba[x * 4] == pixel[0] && rgba[x * 4 + 1] == pixel[1] && rgba[x * 4 + 2] == pixel[2] && rgba[x * 4 + 3] == 0xFF);
+            Require(bgra[x * 4] == pixel[2] && bgra[x * 4 + 1] == pixel[1] && bgra[x * 4 + 2] == pixel[0] && bgra[x * 4 + 3] == 0xFF);
+            Require(gray[x] == (77 * pixel[0] + 150 * pixel[1] + 29 * pixel[2] + 128) >> 8);
+        }
+    }
 }
 
 int main() {
@@ -171,10 +292,145 @@ int main() {
         Require(boxError(odd, 31, 23, 3, *scaled, denominator) < 8);
     }
 
+    RequireHalfWidthChromaInterpolation();
+    auto jpeg422 = Decoder::Jpeg::Encode(odd, 31, 23, 3, 90, Decoder::Jpeg::Sampling::Yuv422);
+    const auto image422 = Decoder::Jpeg::Decode(jpeg422);
+    Require(image422 && image422->width == 31 && image422->height == 23 && image422->channels == 3);
+    Require(boxError(odd, 31, 23, 3, *image422, 1) < 4);
+    Require(IsJpeg(jpeg422));
+    RequireOversizedHalfWidthChromaRefused(jpeg422);
+    RequireHalfWidthChromaWithoutMemoryMatchesStbi(jpeg422);
+    jpeg422.resize(jpeg422.size() - 2);
+    RequireFullScaleMatchesStbi(jpeg422, 31, 23, 3);
+
+    std::vector<std::uint8_t> grayTexture(width * height);
+    for (std::uint32_t y = 0; y < height; ++y) {
+        for (std::uint32_t x = 0; x < width; ++x) {
+            grayTexture[y * width + x] = static_cast<std::uint8_t>(x * 29 + y * 43 + x * y * 7);
+        }
+    }
+    const auto grayTextureJpeg = Decoder::Jpeg::Encode(grayTexture, width, height, 1, 90);
+    RequireFullScaleMatchesStbi(grayTextureJpeg, width, height, 1);
+
     Require(!Decoder::Jpeg::DecodeScaled({}, 2).has_value());
     Require(!Decoder::Jpeg::DecodeScaled(garbage, 2).has_value());
     const std::vector<std::uint8_t> truncated(rgbJpeg.begin(), rgbJpeg.begin() + static_cast<std::ptrdiff_t>(rgbJpeg.size() / 2));
     Require(!Decoder::Jpeg::DecodeScaled(truncated, 2).has_value());
+
+    struct PlanarCase { Decoder::Jpeg::Sampling sampling; std::uint32_t horizontal; std::uint32_t vertical; };
+    for (const PlanarCase planar : {PlanarCase{Decoder::Jpeg::Sampling::Yuv444, 1, 1}, PlanarCase{Decoder::Jpeg::Sampling::Yuv422, 2, 1},
+                                    PlanarCase{Decoder::Jpeg::Sampling::Yuv420, 2, 2}}) {
+        constexpr std::uint32_t planarWidth = 31;
+        constexpr std::uint32_t planarHeight = 23;
+        const std::uint32_t lumaWidth = (planarWidth + planar.horizontal - 1) / planar.horizontal * planar.horizontal;
+        const std::uint32_t lumaHeight = (planarHeight + planar.vertical - 1) / planar.vertical * planar.vertical;
+        const std::uint32_t chromaWidth = lumaWidth / planar.horizontal;
+        const std::uint32_t chromaHeight = lumaHeight / planar.vertical;
+        const auto lumaAt = [](std::uint32_t x, std::uint32_t y) { return static_cast<std::uint8_t>(40 + 4 * x + 3 * y); };
+        const auto chromaAt = [](std::uint32_t component, std::uint32_t x, std::uint32_t y) {
+            return static_cast<std::uint8_t>(component == 1 ? 100 + 2 * x + y : 160 - x - 2 * y);
+        };
+        std::vector<std::uint8_t> planes(lumaWidth * lumaHeight + 2 * chromaWidth * chromaHeight);
+        for (std::uint32_t y = 0; y < lumaHeight; ++y) {
+            for (std::uint32_t x = 0; x < lumaWidth; ++x) planes[y * lumaWidth + x] = lumaAt(std::min(x, planarWidth - 1), std::min(y, planarHeight - 1));
+        }
+        for (std::uint32_t component = 1; component < 3; ++component) {
+            std::uint8_t* plane = planes.data() + lumaWidth * lumaHeight + (component - 1) * chromaWidth * chromaHeight;
+            for (std::uint32_t y = 0; y < chromaHeight; ++y) {
+                for (std::uint32_t x = 0; x < chromaWidth; ++x) plane[y * chromaWidth + x] = chromaAt(component, x, y);
+            }
+        }
+        const auto encoded = Decoder::Jpeg::EncodePlanarYuv(planes, planarWidth, planarHeight, 100, planar.sampling, 0, 0);
+        const auto decoded = Decoder::Jpeg::DecodePlanarYuv(encoded, 1);
+        Require(decoded.has_value() && decoded->components == 3 && decoded->width == planarWidth && decoded->height == planarHeight);
+        Require(decoded->planeWidths[0] == lumaWidth && decoded->planeHeights[0] == lumaHeight);
+        for (std::uint32_t component = 0; component < 3; ++component) {
+            const std::uint32_t planeWidth = component == 0 ? lumaWidth : chromaWidth;
+            const std::uint32_t planeHeight = component == 0 ? lumaHeight : chromaHeight;
+            Require(decoded->planeWidths[component] == planeWidth && decoded->planeHeights[component] == planeHeight);
+            Require(decoded->planes[component].size() == static_cast<std::size_t>(planeWidth) * planeHeight);
+            const std::uint32_t visibleWidth = component == 0 ? planarWidth : (planarWidth + planar.horizontal - 1) / planar.horizontal;
+            const std::uint32_t visibleHeight = component == 0 ? planarHeight : (planarHeight + planar.vertical - 1) / planar.vertical;
+            for (std::uint32_t y = 0; y < visibleHeight; ++y) {
+                for (std::uint32_t x = 0; x < visibleWidth; ++x) {
+                    const std::uint8_t expected = component == 0 ? lumaAt(x, y) : chromaAt(component, x, y);
+                    Require(Difference(expected, decoded->planes[component][y * planeWidth + x]) <= 3);
+                }
+            }
+        }
+        for (const std::uint32_t denominator : {2u, 4u, 8u}) {
+            const auto scaled = Decoder::Jpeg::DecodePlanarYuv(encoded, denominator);
+            Require(scaled.has_value() && scaled->components == 3);
+            Require(scaled->width == Decoder::Jpeg::ScaledDimension(planarWidth, denominator) && scaled->height == Decoder::Jpeg::ScaledDimension(planarHeight, denominator));
+            Require(scaled->planeWidths[0] >= scaled->width && scaled->planeHeights[0] >= scaled->height);
+            Require(scaled->planeWidths[0] == scaled->planeWidths[1] * planar.horizontal && scaled->planeHeights[0] == scaled->planeHeights[1] * planar.vertical);
+        }
+    }
+
+    const auto grayPlanar = Decoder::Jpeg::DecodePlanarYuv(grayJpeg, 1);
+    Require(grayPlanar.has_value() && grayPlanar->components == 1 && grayPlanar->width == width && grayPlanar->height == height);
+    Require(grayPlanar->planeWidths[1] == 0 && grayPlanar->planes[1].empty() && grayPlanar->planes[2].empty());
+    Require(grayPlanar->planeWidths[0] == width && grayPlanar->planeHeights[0] == height);
+    totalError = 0;
+    for (std::size_t i = 0; i < gray.size(); ++i) totalError += Difference(gray[i], grayPlanar->planes[0][i]);
+    Require(totalError / static_cast<long>(gray.size()) < 4);
+    for (const std::uint32_t denominator : {0u, 3u, 16u}) {
+        Require(ThrowsInvalidArgument([&] { Decoder::Jpeg::DecodePlanarYuv(rgbJpeg, denominator); }));
+    }
+    Require(!Decoder::Jpeg::DecodePlanarYuv({}, 1).has_value());
+    Require(!Decoder::Jpeg::DecodePlanarYuv(garbage, 1).has_value());
+    Require(!Decoder::Jpeg::DecodePlanarYuv(truncated, 1).has_value());
+
+    std::vector<std::uint8_t> rgba(width * height * 4);
+    std::vector<std::uint8_t> bgra(width * height * 4);
+    for (std::size_t i = 0; i < static_cast<std::size_t>(width) * height; ++i) {
+        rgba[i * 4 + 0] = rgb[i * 3 + 0];
+        rgba[i * 4 + 1] = rgb[i * 3 + 1];
+        rgba[i * 4 + 2] = rgb[i * 3 + 2];
+        rgba[i * 4 + 3] = 0x7F;
+        bgra[i * 4 + 0] = rgb[i * 3 + 2];
+        bgra[i * 4 + 1] = rgb[i * 3 + 1];
+        bgra[i * 4 + 2] = rgb[i * 3 + 0];
+        bgra[i * 4 + 3] = 0x33;
+    }
+    const auto rgbaJpeg = Decoder::Jpeg::Encode(rgba, width, height, Decoder::Jpeg::PixelFormat::Rgba, 90);
+    const auto bgraJpeg = Decoder::Jpeg::Encode(bgra, width, height, Decoder::Jpeg::PixelFormat::Bgra, 90);
+    Require(rgbaJpeg == rgbJpeg);
+    Require(bgraJpeg == rgbJpeg);
+
+    const std::uint32_t customPitch = width * 4 + 16;
+    std::vector<std::uint8_t> decodedRgba(static_cast<std::size_t>(customPitch) * height, 0x55);
+    std::vector<std::uint8_t> decodedBgra(static_cast<std::size_t>(customPitch) * height, 0x55);
+    std::uint32_t outW = 0;
+    std::uint32_t outH = 0;
+    std::uint32_t outC = 0;
+    Require(Decoder::Jpeg::DecodeInto(rgbJpeg, 1, Decoder::Jpeg::PixelFormat::Rgba, decodedRgba, customPitch, outW, outH, outC));
+    Require(outW == width && outH == height && outC == 3);
+    Require(Decoder::Jpeg::DecodeInto(rgbJpeg, 1, Decoder::Jpeg::PixelFormat::Bgra, decodedBgra, customPitch, outW, outH, outC));
+    Require(outW == width && outH == height && outC == 3);
+    for (std::uint32_t y = 0; y < height; ++y) {
+        for (std::uint32_t x = 0; x < width; ++x) {
+            const std::size_t srcIdx = (static_cast<std::size_t>(y) * width + x) * 3;
+            const std::size_t dstIdx = static_cast<std::size_t>(y) * customPitch + static_cast<std::size_t>(x) * 4;
+            Require(decodedRgba[dstIdx + 0] == rgbImage->pixels[srcIdx + 0]);
+            Require(decodedRgba[dstIdx + 1] == rgbImage->pixels[srcIdx + 1]);
+            Require(decodedRgba[dstIdx + 2] == rgbImage->pixels[srcIdx + 2]);
+            Require(decodedRgba[dstIdx + 3] == 0xFF);
+            Require(decodedBgra[dstIdx + 0] == rgbImage->pixels[srcIdx + 2]);
+            Require(decodedBgra[dstIdx + 1] == rgbImage->pixels[srcIdx + 1]);
+            Require(decodedBgra[dstIdx + 2] == rgbImage->pixels[srcIdx + 0]);
+            Require(decodedBgra[dstIdx + 3] == 0xFF);
+        }
+        for (std::uint32_t pad = width * 4; pad < customPitch; ++pad) {
+            Require(decodedRgba[static_cast<std::size_t>(y) * customPitch + pad] == 0x55);
+            Require(decodedBgra[static_cast<std::size_t>(y) * customPitch + pad] == 0x55);
+        }
+    }
+
+    std::vector<std::uint8_t> decodedGray(static_cast<std::size_t>(width) * height);
+    Require(Decoder::Jpeg::DecodeInto(grayJpeg, 1, Decoder::Jpeg::PixelFormat::Gray, decodedGray, 0, outW, outH, outC));
+    Require(outW == width && outH == height && outC == 1);
+    Require(decodedGray == grayImage->pixels);
 
     return 0;
 }
