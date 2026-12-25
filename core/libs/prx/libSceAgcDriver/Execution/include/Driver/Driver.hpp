@@ -194,6 +194,7 @@ private:
     static bool copySegment(Submission& submission, const std::uint32_t* guest, std::size_t words, std::size_t& budget, std::size_t depth, const std::uint32_t* origin = nullptr);
     static bool copyLink(Submission& submission, const std::uint32_t* guest, std::size_t words, std::size_t& budget, std::size_t depth, const std::uint32_t*& chained, std::size_t& chainedWords, const std::uint32_t* origin);
     static void readRegisterLists(Submission& submission);
+    bool settleStoresOver(std::uint32_t queue, std::uint64_t address, std::size_t bytes, std::uint64_t copiedAt, bool copiedUnderWrite);
     bool refreshIndirectSegment(Submission& submission, std::size_t index);
     void waitForFlipRoom(const Submission& submission);
     void waitForSubmissionRoom(std::unique_lock<std::mutex>& lock);
@@ -217,8 +218,13 @@ private:
     void runQueueCensus();
     void stopQueueCensus();
     void reportQueueCensus(const char* reason, bool failing);
-    void reserveOutputs(Submission& submission, const std::map<std::uint32_t, std::shared_ptr<IVideoOutput>>* submittedTo = nullptr);
-    void executeRewindTail(const Submission& stalled);
+    void reserveOutputs(Submission& submission, const std::map<std::uint32_t, std::shared_ptr<IVideoOutput>>* submittedTo, const Submission::PreparedWaits* atSubmit = nullptr);
+    void executeRewindTail(Submission& stalled);
+    void executeCommandsAt(Submission& source, PerformanceTimer& timing, bool rewritten = false);
+    bool executeRewrittenRoot(Submission& submission);
+    bool rootRewritten(Submission& submission);
+    bool prepareRootWaits(Submission& submission, const Submission& current);
+    bool queueBusy(std::uint32_t queue);
     void enqueue(Submission submission);
     void noteHeldAtSubmit(Submission& submission, std::size_t cursor);
     static void forgetUnfinishedWrites(QueueWorker& worker, const Submission& submission);
