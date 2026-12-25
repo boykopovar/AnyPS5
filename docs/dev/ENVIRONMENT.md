@@ -1073,4 +1073,5 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 
 | Name | Kind | Source | Default | Description |
 |------|------|--------|---------|-------------|
+| `ANYPS5_CTEST_BASE_SHA` | string | `tools/select_tests.py` |  | Windows pull-request base commit from the eligibility job, as a lowercase 40-digit hexadecimal SHA. Enables selection by test name for verdict-only edits. Unset or invalid uses broad selection for those edits. |
 | `ANYPS5_NID_DB` | string | `tools/nid_names.py` | (unset: `aerolib.csv` in `anyps5-nid-db` under the system temp directory, downloaded when missing) | NID database CSV that `tools/nid_names.py` reads when `--db` is not given; see its `--db` help |
