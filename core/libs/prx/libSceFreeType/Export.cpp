@@ -38,6 +38,7 @@ unsigned long StreamRead(FT_Stream stream, unsigned long offset, unsigned char* 
     auto* bridge = static_cast<GuestStreamBridge*>(stream->descriptor.pointer);
     bridge->guest->pos = stream->pos;
     const auto read = bridge->guest->read(bridge->guest, offset, buffer, count);
+    if (!count) return read != 0;
     return static_cast<unsigned long>(std::min<std::uint64_t>(read, count));
 }
 
@@ -122,14 +123,29 @@ std::int64_t OpenFaceIndex(std::int64_t faceIndex) {
 
 FT_Pos HostPosition(std::int64_t value) {
     if (value < std::numeric_limits<FT_Pos>::min() || value > std::numeric_limits<FT_Pos>::max()) {
-        throw std::runtime_error("FT_Render_Glyph: an outline coordinate outside the host FT_Pos range is not implemented");
+        throw std::runtime_error("FreeType: a glyph slot value outside the host FT_Pos range is not implemented");
     }
     return static_cast<FT_Pos>(value);
 }
 
-void WriteBackOutline(GuestFace& face) {
+void WriteBackMetrics(const GuestGlyphSlotRec& guest, FT_GlyphSlotRec& host) {
+    const auto& metrics = guest.metrics;
+    host.metrics = {HostPosition(metrics.width), HostPosition(metrics.height), HostPosition(metrics.horiBearingX), HostPosition(metrics.horiBearingY),
+        HostPosition(metrics.horiAdvance), HostPosition(metrics.vertBearingX), HostPosition(metrics.vertBearingY), HostPosition(metrics.vertAdvance)};
+    host.linearHoriAdvance = HostPosition(guest.linearHoriAdvance);
+    host.linearVertAdvance = HostPosition(guest.linearVertAdvance);
+    host.advance = {HostPosition(guest.advance.x), HostPosition(guest.advance.y)};
+    host.bitmap_left = guest.bitmap_left;
+    host.bitmap_top = guest.bitmap_top;
+    host.lsb_delta = HostPosition(guest.lsb_delta);
+    host.rsb_delta = HostPosition(guest.rsb_delta);
+}
+
+void WriteBackSlot(GuestFace& face) {
     const FT_GlyphSlot host = face.host->glyph;
-    if (!host || host->format != FT_GLYPH_FORMAT_OUTLINE) return;
+    if (!host) return;
+    WriteBackMetrics(face.slot, *host);
+    if (host->format != FT_GLYPH_FORMAT_OUTLINE) return;
     const auto& guest = face.slot.outline;
     auto& outline = host->outline;
     if (guest.n_points != outline.n_points || guest.n_contours != outline.n_contours || guest.tags != outline.tags || guest.contours != outline.contours ||
@@ -711,7 +727,7 @@ int APS5_VABI FT_Load_Char_nid_postfix(GuestFaceRec* face, std::uint64_t charCod
 
 int APS5_VABI FT_Render_Glyph_nid_postfix(GuestGlyphSlotRec* slot, std::int32_t render_mode) {
     GuestFace* owner = FaceOf(slot);
-    if (owner) WriteBackOutline(*owner);
+    if (owner) WriteBackSlot(*owner);
     const FT_Error error = FT_Render_Glyph(owner ? owner->host->glyph : nullptr, static_cast<FT_Render_Mode>(render_mode));
     if (owner) SyncSlot(*owner);
     return error;
@@ -719,14 +735,14 @@ int APS5_VABI FT_Render_Glyph_nid_postfix(GuestGlyphSlotRec* slot, std::int32_t 
 
 void APS5_VABI FT_GlyphSlot_Oblique_nid_postfix(GuestGlyphSlotRec* slot) {
     GuestFace* owner = FaceOf(slot);
-    if (owner) WriteBackOutline(*owner);
+    if (owner) WriteBackSlot(*owner);
     FT_GlyphSlot_Oblique(owner ? owner->host->glyph : nullptr);
     if (owner) SyncSlot(*owner);
 }
 
 void APS5_VABI FT_GlyphSlot_Embolden_nid_postfix(GuestGlyphSlotRec* slot) {
     GuestFace* owner = FaceOf(slot);
-    if (owner) WriteBackOutline(*owner);
+    if (owner) WriteBackSlot(*owner);
     FT_GlyphSlot_Embolden(owner ? owner->host->glyph : nullptr);
     if (owner) SyncSlot(*owner);
 }
@@ -734,7 +750,7 @@ void APS5_VABI FT_GlyphSlot_Embolden_nid_postfix(GuestGlyphSlotRec* slot) {
 FT_GlyphSlot FreeTypeGlyphSlotHost_nid_no_patch(GuestGlyphSlotRec* slot) {
     GuestFace* owner = FaceOf(slot);
     if (!owner) return nullptr;
-    WriteBackOutline(*owner);
+    WriteBackSlot(*owner);
     return owner->host->glyph;
 }
 
