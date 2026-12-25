@@ -1694,7 +1694,7 @@ int HtileHiZPatchAfterClear(AgcDriver::VulkanDevice& device) {
         bool took = false;
         std::uint32_t first = 0;
     };
-    const auto run = [&](std::optional<std::uint32_t> filled, bool record, bool keep, bool storeBetween = false) {
+    const auto run = [&](std::optional<std::uint32_t> filled, bool record, bool keep, bool storeBetween = false, bool retireBetween = false) {
         Block depth(BlockBytes);
         Block htile(BlockBytes);
         const Harness::Surface surface{depth.Address(), 0u, htile.Address(), false, VK_FORMAT_D32_SFLOAT};
@@ -1710,6 +1710,7 @@ int HtileHiZPatchAfterClear(AgcDriver::VulkanDevice& device) {
             after = HtileHiZPatchAfter(context, HtileClearedHiZPatch{htile.Address(), bytes, 0u, false});
             if (storeBetween) Require(device.FillBuffer(htile.Address(), 4096u, std::array<std::uint32_t, 4>{0xfffc000fu, 0xfffc000fu, 0xfffc000fu, 0xfffc000fu}), "the HTILE write between the Hi-Z patch's inference and its dispatch was not recorded on the GPU");
         }
+        if (retireBetween) device.WaitIdle();
         outcome.known = after.has_value();
         if (record) DispatchHtileHiZWholeWord(device, htile.Address(), bytes / 16u, 0u);
         if (keep && after.has_value()) device.NoteHtileMask(*after);
@@ -1845,6 +1846,9 @@ int HtileHiZPatchAfterClear(AgcDriver::VulkanDevice& device) {
     const auto storedBetween = run(0u, true, true, true);
     std::printf("a write between the Hi-Z patch's inference over a pending fill of 0 and its dispatch: known=%d took=%d cleared=%d waited=%d first=0x%08x\n", storedBetween.known, storedBetween.took, storedBetween.cleared, storedBetween.waited, storedBetween.first);
     Require(storedBetween.known && !storedBetween.took && !storedBetween.cleared, "a depth bind took an HTILE Hi-Z after-state inferred over a pending fill although another write over the HTILE was recorded between the inference and the patch");
+    const auto retiredBetween = run(0u, true, true, true, true);
+    std::printf("a write between the Hi-Z patch's inference over a pending fill of 0 and its dispatch, both batches retired before the patch: known=%d took=%d cleared=%d waited=%d first=0x%08x\n", retiredBetween.known, retiredBetween.took, retiredBetween.cleared, retiredBetween.waited, retiredBetween.first);
+    Require(retiredBetween.known && !retiredBetween.took && !retiredBetween.cleared, "a depth bind took an HTILE Hi-Z after-state inferred over a pending fill whose batch retired, with another write over the HTILE recorded and retired between the inference and the patch");
     const auto finishedFill = [&] {
         Block depth(BlockBytes);
         Block htile(BlockBytes);
