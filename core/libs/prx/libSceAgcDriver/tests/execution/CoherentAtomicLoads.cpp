@@ -11,6 +11,8 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -63,37 +65,77 @@ std::array<std::uint32_t, 6> WaitUserData() {
     return {descriptor[0], descriptor[1], descriptor[2], descriptor[3], static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)};
 }
 
+struct AddressedCase {
+    const char* name;
+    std::span<const std::uint32_t> code;
+    bool inLoop;
+};
+
+std::size_t ReachableBarriers(std::span<const std::uint32_t> spirv) {
+    struct Function {
+        std::size_t barriers = 0;
+        std::vector<std::uint32_t> callees;
+    };
+    std::unordered_map<std::uint32_t, Function> functions;
+    std::uint32_t entry = 0;
+    Function* current = nullptr;
+    for (std::size_t cursor = 5; cursor < spirv.size();) {
+        const auto length = spirv[cursor] >> 16u;
+        Require(length != 0 && length <= spirv.size() - cursor, "coherent addressed loads: truncated SPIR-V instruction");
+        const auto op = spirv[cursor] & 0xffffu;
+        if (op == spv::OpEntryPoint) entry = spirv[cursor + 2];
+        if (op == spv::OpFunction) current = &functions[spirv[cursor + 2]];
+        if (op == spv::OpMemoryBarrier && current != nullptr) ++current->barriers;
+        if (op == spv::OpFunctionCall && current != nullptr) current->callees.push_back(spirv[cursor + 3]);
+        cursor += length;
+    }
+    Require(functions.contains(entry), "coherent addressed loads: the entry point has no function");
+    std::vector<std::uint32_t> pending{entry};
+    std::unordered_set<std::uint32_t> seen{entry};
+    std::size_t barriers = 0;
+    while (!pending.empty()) {
+        const auto& function = functions.at(pending.back());
+        pending.pop_back();
+        barriers += function.barriers;
+        for (const auto callee : function.callees) {
+            if (seen.insert(callee).second) pending.push_back(callee);
+        }
+    }
+    return barriers;
+}
+
 void CheckAddressedLoads(AgcDriver::VulkanDevice& device) {
+    alignas(256) static const auto dwordLoop = [] {
+        auto code = AddressedHalfwordCode;
+        code[18] = 0xdc319004u;
+        return code;
+    }();
+    alignas(256) static constexpr std::array<std::uint32_t, 11> dwordOnce{
+        0xbe8c0404u, 0x360000bfu, 0x343e0082u, 0xdc319000u, 0x1e0c001fu, 0xbf8c3f70u, 0x7e040300u, 0x7e06031eu, 0xe0706000u, 0x80000302u, 0xbf810000u,
+    };
+    alignas(256) static constexpr std::array<std::uint32_t, 11> halfwordOnce{
+        0xbe8c0404u, 0x360000bfu, 0x343e0082u, 0xdc299000u, 0x1e0c001fu, 0xbf8c3f70u, 0x7e040300u, 0x7e06031eu, 0xe0706000u, 0x80000302u, 0xbf810000u,
+    };
+    const std::array<AddressedCase, 4> cases{{{"halfword in a loop", AddressedHalfwordCode, true}, {"dword in a loop", dwordLoop, true}, {"halfword outside loops", halfwordOnce, false}, {"dword outside loops", dwordOnce, false}}};
     const auto registers = WaitUserData();
     const std::vector<std::uint32_t> userData(registers.begin(), registers.end());
-    const std::span<const std::uint32_t> code(AddressedHalfwordCode);
-    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{64, 1, 1}, 0, {false, false, false}, false, 1};
-    std::size_t otherBarriers = 0;
-    for (const bool barriers : {false, true}) {
-        ShaderRecompiler::RecompileRequest request{
-            {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
-            {64, 0, userData, compute, std::nullopt, std::nullopt, memory},
-            device.Target(),
-            {0, 0, 0, 128}
-        };
-        request.useCache = false;
-        request.target.coherentLoopLoadBarriers = barriers;
-        const auto result = ShaderRecompiler::Recompile(request);
-        const auto spirv = result.spirv.Words();
-        std::size_t volatileLoads = 0;
-        std::size_t memoryBarriers = 0;
-        for (std::size_t cursor = 5; cursor < spirv.size();) {
-            const auto length = spirv[cursor] >> 16u;
-            Require(length != 0 && length <= spirv.size() - cursor, "coherent addressed loads: truncated SPIR-V instruction");
-            const auto op = spirv[cursor] & 0xffffu;
-            if (op == spv::OpLoad && length > 4u && (spirv[cursor + 4] & spv::MemoryAccessVolatileMask) != 0u) ++volatileLoads;
-            if (op == spv::OpMemoryBarrier) ++memoryBarriers;
-            cursor += length;
+    for (const auto& item : cases) {
+        const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(item.code.data()), std::as_bytes(item.code)}}};
+        std::array<std::size_t, 2> reachable{};
+        for (const bool barriers : {false, true}) {
+            ShaderRecompiler::RecompileRequest request{
+                {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(item.code.data()), item.code, 0, {}},
+                {64, 0, userData, compute, std::nullopt, std::nullopt, memory},
+                device.Target(),
+                {0, 0, 0, 128}
+            };
+            request.useCache = false;
+            request.target.coherentLoopLoadBarriers = barriers;
+            const auto result = ShaderRecompiler::Recompile(request);
+            reachable[barriers] = ReachableBarriers(result.spirv.Words());
         }
-        Require(volatileLoads != 0u, "coherent addressed loads: the glc halfword load in the waiting loop is not a volatile load");
-        if (!barriers) otherBarriers = memoryBarriers;
-        else Require(memoryBarriers > otherBarriers, "coherent addressed loads: the glc halfword load in the waiting loop has no barrier");
+        Require(item.inLoop ? reachable[1] > reachable[0] : reachable[1] == reachable[0], std::string("coherent addressed loads: ") + item.name + (item.inLoop ? " has no barrier" : " has a barrier it does not need"));
     }
 }
 

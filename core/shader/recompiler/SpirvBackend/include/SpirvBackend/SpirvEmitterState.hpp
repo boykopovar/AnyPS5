@@ -291,8 +291,8 @@ struct SpirvEmitterState {
     std::array<std::uint32_t, 8> roundedFmaScaleF64Functions {};
     std::uint32_t integerF64FromF32Function = 0;
     std::uint32_t integerF32FromF64Function = 0;
-    std::array<std::array<std::uint32_t, 2>, 2> bdaDwordReadFunctions {};
-    std::array<std::array<std::uint32_t, 2>, 2> bdaSpanReadFunctions {};
+    std::array<std::array<std::uint32_t, 3>, 2> bdaDwordReadFunctions {};
+    std::array<std::array<std::uint32_t, 3>, 2> bdaSpanReadFunctions {};
     std::unordered_map<const IrValue*, std::pair<std::uint32_t, std::uint32_t>> bdaGroupedLoads;
     struct BdaAnchor {
         std::uint32_t lowRegister = 0;
