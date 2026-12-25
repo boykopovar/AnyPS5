@@ -9,6 +9,7 @@ namespace {
 thread_local bool countingAllocations = false;
 thread_local std::size_t countedAllocations = 0;
 thread_local std::size_t allocationsBeforeFailure = SIZE_MAX;
+thread_local int failAfter = -1;
 
 }
 
@@ -36,7 +37,16 @@ extern "C" void StopAllocationFailures_nid_no_patch() noexcept {
     allocationsBeforeFailure = SIZE_MAX;
 }
 
+extern "C" void SetAllocationFailureCountdown_nid_no_patch(int countdown) noexcept {
+    failAfter = countdown;
+}
+
 extern "C" void* __wrap__Znwy(std::size_t bytes) {
+    if (failAfter == 0) {
+        failAfter = -1;
+        throw std::bad_alloc();
+    }
+    if (failAfter > 0) --failAfter;
     if (allocationsBeforeFailure != SIZE_MAX) {
         if (allocationsBeforeFailure == 0) throw std::bad_alloc();
         --allocationsBeforeFailure;
