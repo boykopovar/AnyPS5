@@ -13867,6 +13867,7 @@ void verifyUnnormalizedSamplers() {
                 case spv::OpConvertUToF:
                 case spv::OpConvertSToF:
                 case spv::OpBitcast:
+                case spv::OpCopyObject:
                     producers[words[cursor + 2]].assign(words.begin() + cursor + 3, words.begin() + cursor + count);
                     break;
                 case spv::OpSelect:
@@ -13916,6 +13917,17 @@ void verifyUnnormalizedSamplers() {
         require(foldedSamples(oneD.spirv.Words()), "unnormalized texel offsets: a 1D offset was not added to the coordinate");
     }
     const auto constantLz = offsetProgram(0xf0dc0f08u, 0xffu, 0x3du | (2u << 8u));
+    for (const bool trunc : {false, true}) {
+        auto mcSampler = unnormalized;
+        mcSampler[0] |= (1u << 19u) | (static_cast<std::uint32_t>(trunc) << 27u);
+        for (const std::uint32_t source : {0xffu, 0x100u}) {
+            for (const std::uint32_t mimg : {0xf0dc0f00u, 0xf0dc0f08u, 0xf0d00f08u, 0xf0c00f08u, 0xf0d40f08u, 0xf0c40f08u}) {
+                const auto code = offsetProgram(mimg, source, 0x3du | (2u << 8u));
+                const auto data = imageData(mcSampler, mimg == 0xf0dc0f00u ? Type1D : Type2D, Format8888UNorm, 0u);
+                expectFailure([&] { static_cast<void>(recompile(code, data)); }, "uses MC_COORD_TRUNC with texel offsets", "unnormalized MC samplers: an unmeasured offset ordering was accepted");
+            }
+        }
+    }
     const auto foldedLz = recompile(constantLz, userData(unnormalized), 0x48000u);
     require(proven(foldedLz, true), "unnormalized texel offsets: image_sample_lz_o through an unnormalized S# was not flagged");
     auditSpirv(foldedLz.spirv.Words());
@@ -16013,6 +16025,7 @@ public:
             if (op == spv::OpCompositeExtract) extracted[words[cursor + 2]] = words[cursor + 3];
             if (op == spv::OpSelect) selected[words[cursor + 2]] = words[cursor + 4];
             if (op == spv::OpConstant && length == 4u) constants[words[cursor + 2]] = words[cursor + 3];
+            if (op == spv::OpCopyObject) copies[words[cursor + 2]] = words[cursor + 3];
             if (op == spv::OpBitcast || op == spv::OpFSub || op == spv::OpISub || op == spv::OpConvertUToF || op == spv::OpConvertFToU) sources[words[cursor + 2]] = words[cursor + 3];
             for (std::size_t operand = 3; (op == spv::OpCompositeConstruct || op == spv::OpConstantComposite) && operand < length; ++operand) composites[words[cursor + 2]].push_back(words[cursor + operand]);
             if (length > 2u && op != spv::OpTypeVector && op != spv::OpTypeImage && op != spv::OpTypeSampledImage && op != spv::OpStore && op != spv::OpDecorate && op != spv::OpMemberDecorate && op != spv::OpName && op != spv::OpImageWrite) resultTypes[words[cursor + 2]] = words[cursor + 1];
@@ -16037,6 +16050,7 @@ public:
 
     std::uint32_t Root(std::uint32_t id) const {
         while (true) {
+            id = Original(id);
             if (const auto constant = constants.find(id); constant != constants.end()) return constant->second;
             const auto source = sources.find(id);
             if (source == sources.end()) return 0xffffffffu;
@@ -16045,6 +16059,7 @@ public:
     }
 
     std::vector<std::uint32_t> Components(std::uint32_t id) const {
+        id = Original(id);
         const auto composite = composites.find(id);
         if (composite == composites.end()) return {Root(id)};
         std::vector<std::uint32_t> roots;
@@ -16074,11 +16089,21 @@ public:
     std::vector<Fetch> fetches;
 
 private:
+    std::uint32_t Original(std::uint32_t id) const {
+        for (std::size_t depth = 0; depth <= copies.size(); ++depth) {
+            const auto copy = copies.find(id);
+            if (copy == copies.end()) return id;
+            id = copy->second;
+        }
+        return 0xffffffffu;
+    }
+
     std::map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> images;
     std::map<std::uint32_t, std::uint32_t> sampledImages;
     std::map<std::uint32_t, std::uint32_t> multisampled;
     std::map<std::uint32_t, std::uint32_t> resultTypes;
     std::map<std::uint32_t, std::uint32_t> constants;
+    std::map<std::uint32_t, std::uint32_t> copies;
     std::map<std::uint32_t, std::uint32_t> sources;
     std::map<std::uint32_t, std::uint32_t> extracted;
     std::map<std::uint32_t, std::uint32_t> selected;

@@ -325,7 +325,7 @@ struct UnnormalizedProof {
     std::vector<bool> scaledSamplers;
     std::vector<bool> imagesScaled;
     std::vector<bool> samplersIgnoreCoordinates;
-    std::vector<std::uint32_t> mirroredAxes;
+    std::vector<std::uint32_t> coordinateControl;
     std::vector<std::uint32_t> halfBorderAxes;
 };
 
@@ -384,6 +384,14 @@ UnnormalizedProof ProveUnnormalized(const ShaderInfo& info, const ResourceSnapsh
                 failUnnormalized(reason);
             }
             if (image.constantSwizzle) continue;
+            const auto& samplerWords = snapshot.samplers[r].dwords;
+            if ((samplerWords[0] & (1u << 19u)) != 0u) {
+                if ((sampler.uses & SamplerUseOffset) != 0u) failUnnormalized("uses MC_COORD_TRUNC with texel offsets");
+                const auto supportedClamp = [](std::uint32_t clamp) { return clamp <= 3u || clamp == 6u; };
+                if (!supportedClamp(samplerWords[0] & 7u) || (image.dimension == RdnaImageDimension::Dim2D && !supportedClamp((samplerWords[0] >> 3u) & 7u))) failUnnormalized("uses MC_COORD_TRUNC with an unimplemented clamp mode");
+                if (sampler.forcePointFiltering || IsConvertedUnormTextureFormat(image.conversionFormat)) failUnnormalized("uses MC_COORD_TRUNC with shader-emulated texture filtering");
+                if (((samplerWords[0] >> 29u) & 3u) != 0u) failUnnormalized("uses MC_COORD_TRUNC with a min or max reduction");
+            }
             sampled = true;
             proof.images[pair.image] = true;
         }
@@ -398,10 +406,12 @@ UnnormalizedProof ProveUnnormalized(const ShaderInfo& info, const ResourceSnapsh
         const auto clampX = snapshot.samplers[r].dwords[0] & 7u;
         const auto clampY = (snapshot.samplers[r].dwords[0] >> 3u) & 7u;
         const auto mirrors = [](std::uint32_t clamp) { return clamp == 1u || clamp == 3u || clamp == 5u || clamp == 7u; };
+        proof.coordinateControl[r] = (mirrors(clampX) ? 1u : 0u) | (mirrors(clampY) ? 2u : 0u);
         const auto halfBorder = [](std::uint32_t clamp) { return clamp == 4u || clamp == 5u; };
-        proof.mirroredAxes[r] = (mirrors(clampX) ? 1u : 0u) | (mirrors(clampY) ? 2u : 0u);
-        proof.scaledSamplers[r] = proof.mirroredAxes[r] == 0u && SamplesScaledIfUnnormalized(sampler) && (filterWords[2] & 0x3fffu) == 0u && ((filterWords[2] >> 26u) & 3u) == 1u && spatialFilter == ((filterWords[2] >> 22u) & 3u) && spatialFilter <= 1u && ((filterWords[0] >> 29u) & 3u) == 0u;
         proof.halfBorderAxes[r] = (halfBorder(clampX) ? 1u : 0u) | (halfBorder(clampY) ? 2u : 0u);
+        const auto& words = snapshot.samplers[r].dwords;
+        if ((words[0] & (1u << 19u)) != 0u) proof.coordinateControl[r] |= (1u | (((words[0] >> 27u) & 1u) << 1u) | ((((words[2] >> 20u) & 3u) == 1u ? 1u : 0u) << 2u)) << 2u;
+        proof.scaledSamplers[r] = proof.coordinateControl[r] == 0u && SamplesScaledIfUnnormalized(sampler) && (filterWords[2] & 0x3fffu) == 0u && ((filterWords[2] >> 26u) & 3u) == 1u && spatialFilter == ((filterWords[2] >> 22u) & 3u) && spatialFilter <= 1u && ((filterWords[0] >> 29u) & 3u) == 0u;
     }
     for (std::uint32_t resource = 0; resource < info.images.size(); resource++) {
         bool exact = proof.images[resource];
@@ -582,7 +592,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             plan.specialization.push_back({PipelineSpecialization::UnnormalizedScaledBase + index, mode == 0u ? 0u : mode | ((words[1] & 0xfffu) << 2u) | (((words[1] >> 12u) & 0xfffu) << 14u)});
         }
         if (MirrorsIfUnnormalized(info.samplers[index])) {
-            plan.specialization.push_back({PipelineSpecialization::MirrorUnnormalizedBase + index, unnormalized.mirroredAxes[index]});
+            plan.specialization.push_back({PipelineSpecialization::MirrorUnnormalizedBase + index, unnormalized.coordinateControl[index]});
             plan.specialization.push_back({PipelineSpecialization::HalfBorderUnnormalizedBase + index, unnormalized.halfBorderAxes[index]});
         }
         if (info.samplers[index].table != NoTable) continue;
