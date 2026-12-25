@@ -730,6 +730,7 @@ void recordCmaskClear(const Context& context, Recorder& recorder, const HostImpo
     StorageTexture::FlushPending(address, bytes, nullptr, "fast-clear materialization");
     if (AnyShadowedOverlaps(address, bytes)) PublishShadow(address, bytes, PublishScope::Whole, PublishReason::Keys);
     recorder.FlushKeyStoresOverlapping(address, bytes);
+    recorder.FlushStoresOverlapping(address, bytes);
     const auto commands = recorder.Commands(PassBreak::Metadata);
     if (resident != nullptr && !resident->Cached()) recorder.KeepBytes(resident.get(), static_cast<std::size_t>(resident->BudgetBytes()));
     recorder.Keep(resident);
@@ -4636,9 +4637,13 @@ AttachmentMemo& attachmentMemo() {
     return HostThreadLocal<AttachmentMemo, AttachmentMemoStorage>();
 }
 
-bool PassAttachmentMemoEnabled() {
-    return !RuntimeSwitches::Set(RuntimeSwitch::NoPassAttachmentMemo) && ShaderResources::EpochProofs();
 }
+
+bool PassAttachmentMemoEnabled() {
+    return !RuntimeSwitches::Set(RuntimeSwitch::NoPassAttachmentMemo) && DrawPipelineEnabled() && ShaderResources::EpochProofs();
+}
+
+namespace {
 
 bool VerifyPassAttachments() {
     static const bool verify = std::getenv("APS5_VERIFY_PASS_ATTACHMENTS") != nullptr;
