@@ -110,6 +110,10 @@ void TestSystemCommandsAndQueries() {
 
     Require(sceNgs2SystemRunCommands(system, nullptr, 0) == SCE_NGS2_OK);
     Require(sceNgs2SystemRunCommands(system, reinterpret_cast<const void*>(0x10), 1) == InvalidOutAddress);
+    CommandRecord hugeCmd{};
+    hugeCmd.id = 0xf00000;
+    Require(sceNgs2SystemRunCommands(system, &hugeCmd, 0x1000000000000000ULL) == InvalidOutAddress);
+    Require(sceNgs2SystemRunCommands(system, &hugeCmd, 0x100000000000ULL) == InvalidOutAddress);
 
     CommandRecord badCmd{};
     badCmd.id = 0x123456;
@@ -241,6 +245,10 @@ void TestRackCommandsAndQueries() {
 
     Require(sceNgs2RackRunCommands(rack, nullptr, 0) == SCE_NGS2_OK);
     Require(sceNgs2RackRunCommands(rack, reinterpret_cast<const void*>(0x10), 1) == InvalidOutAddress);
+    CommandRecord hugeRackCmd{};
+    hugeRackCmd.id = 0xf10000;
+    Require(sceNgs2RackRunCommands(rack, &hugeRackCmd, 0x1000000000000000ULL) == InvalidOutAddress);
+    Require(sceNgs2RackRunCommands(rack, &hugeRackCmd, 0x100000000000ULL) == InvalidOutAddress);
 
     CommandRecord badRackCmd{};
     badRackCmd.id = 0xf00000;

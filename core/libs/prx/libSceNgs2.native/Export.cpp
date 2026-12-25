@@ -146,6 +146,8 @@ int APS5_VABI sceNgs2SystemRunCommands(uintptr_t system_handle, const void* comm
     if (system == nullptr) return NGS2_ERROR_INVALID_SYSTEM_HANDLE;
     if (count == 0) return 0;
     if (commands == nullptr) return NGS2_ERROR_INVALID_OUT_ADDRESS;
+    if (count > std::vector<Ngs2CommandRecord>().max_size()) return NGS2_ERROR_INVALID_OUT_ADDRESS;
+    if (!GuestReadable_nid_no_patch(commands, count * sizeof(Ngs2CommandRecord))) return NGS2_ERROR_INVALID_OUT_ADDRESS;
     std::vector<Ngs2CommandRecord> records(count);
     if (!ReadGuestBytes(records.data(), commands, count * sizeof(Ngs2CommandRecord))) return NGS2_ERROR_INVALID_OUT_ADDRESS;
     for (std::size_t i = 0; i < count; ++i) {
@@ -279,6 +281,8 @@ int APS5_VABI sceNgs2RackRunCommands(uintptr_t rack_handle, const void* commands
     if (rack == nullptr) return NGS2_ERROR_INVALID_RACK_HANDLE;
     if (count == 0) return 0;
     if (commands == nullptr) return NGS2_ERROR_INVALID_OUT_ADDRESS;
+    if (count > std::vector<Ngs2CommandRecord>().max_size()) return NGS2_ERROR_INVALID_OUT_ADDRESS;
+    if (!GuestReadable_nid_no_patch(commands, count * sizeof(Ngs2CommandRecord))) return NGS2_ERROR_INVALID_OUT_ADDRESS;
     std::vector<Ngs2CommandRecord> records(count);
     if (!ReadGuestBytes(records.data(), commands, count * sizeof(Ngs2CommandRecord))) return NGS2_ERROR_INVALID_OUT_ADDRESS;
     for (std::size_t i = 0; i < count; ++i) {
@@ -418,6 +422,8 @@ int APS5_VABI sceNgs2StreamRunCommands(uintptr_t stream_handle, const void* comm
     if (Ngs2FindStream(stream_handle) == nullptr) return NGS2_ERROR_INVALID_STREAM_HANDLE;
     if (commands == nullptr && count != 0) return NGS2_ERROR_INVALID_STREAM_COMMANDS;
     if (count == 0) return 0;
+    if (count > std::vector<Ngs2CommandRecord>().max_size()) return NGS2_ERROR_INVALID_STREAM_COMMANDS;
+    if (!GuestReadable_nid_no_patch(commands, count * sizeof(Ngs2CommandRecord))) return NGS2_ERROR_INVALID_STREAM_COMMANDS;
     std::vector<Ngs2CommandRecord> records(count);
     if (!ReadGuestBytes(records.data(), commands, count * sizeof(Ngs2CommandRecord))) return NGS2_ERROR_INVALID_STREAM_COMMANDS;
     for (std::size_t i = 0; i < count; ++i) {
