@@ -1166,6 +1166,9 @@ int GuestSockets::DuplicateTo(int descriptor, int target) {
             }
         }
     }
+#ifdef _WIN32
+    EdgeWatch::RunRaceHook();
+#endif
     EqueueDescriptorClosed(target);
     {
         std::lock_guard lock(socketsMutex);
@@ -1985,6 +1988,12 @@ bool GuestSockets::Ready(int descriptor, bool write, std::int64_t* data, bool* e
 }
 
 #ifdef _WIN32
+std::weak_ptr<const void> GuestSockets::Identity(int descriptor) {
+    std::lock_guard lock(socketsMutex);
+    const auto found = sockets.find(descriptor);
+    return found == sockets.end() ? std::weak_ptr<const void>{} : std::weak_ptr<const void>(found->second);
+}
+
 bool GuestSockets::MeasureTraffic(int descriptor, bool write, Traffic& traffic) {
     std::shared_ptr<Socket> socket;
     {

@@ -52,6 +52,7 @@ private:
 #ifdef _WIN32
     GuestSockets::Traffic Measure() const;
 
+    std::weak_ptr<const void> m_socket;
     std::shared_ptr<PipeTraffic> m_pipe;
     std::int64_t m_pipeIdentity = 0;
     GuestSockets::Traffic m_seen;

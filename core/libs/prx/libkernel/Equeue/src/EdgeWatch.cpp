@@ -190,7 +190,8 @@ std::shared_ptr<Watch> Watch::Open(std::intptr_t, std::intptr_t guestDescriptor,
     auto watch = std::make_shared<Watch>(std::numeric_limits<int>::max());
     watch->m_guestDescriptor = static_cast<int>(guestDescriptor);
     watch->m_writeInterest = write;
-    if (!GuestSockets::IsOpen(watch->m_guestDescriptor)) {
+    watch->m_socket = GuestSockets::Identity(watch->m_guestDescriptor);
+    if (watch->m_socket.expired()) {
         RunRaceHook();
         if (!PipeIdentity(watch->m_guestDescriptor, watch->m_pipeIdentity)) {
             return nullptr;
@@ -210,7 +211,8 @@ Watch::~Watch() {
 
 bool Watch::Replaced() const {
     if (!m_pipe) {
-        return !GuestSockets::IsOpen(m_guestDescriptor);
+        const auto socket = GuestSockets::Identity(m_guestDescriptor);
+        return socket.owner_before(m_socket) || m_socket.owner_before(socket);
     }
     std::int64_t identity = 0;
     return !PipeIdentity(m_guestDescriptor, identity) || identity != m_pipeIdentity;
@@ -245,10 +247,10 @@ std::optional<bool> Watch::TakeEdge() {
         m_seen = {};
         return false;
     }
-    if (m_pipe && Replaced()) {
+    auto traffic = Measure();
+    if (Replaced()) {
         return std::nullopt;
     }
-    auto traffic = Measure();
     if (!traffic.settled && m_wasReady && !eof) {
         const auto now = std::chrono::steady_clock::now();
         if (!m_unsettledSince) {

@@ -2990,6 +2990,25 @@ static void PipeReplacedWhileRegistering() {
     for (const int descriptor : {pipe[0], pipe[1], other[0], other[1], kq}) Require(close_nid_postfix(descriptor) == 0);
 }
 
+static void SocketReplacedDuringAPoll() {
+    const int kq = kqueue_nid_postfix();
+    int watched[2];
+    int other[2];
+    char buffer[8]{};
+    Require(socketpair_nid_postfix(Unix, Stream, 0, watched) == 0 && socketpair_nid_postfix(Unix, Stream, 0, other) == 0);
+    Require(Apply(kq, Change(static_cast<std::uintptr_t>(watched[0]), EvfiltRead, EvAdd | EvClear)) == 0);
+    Require(send_nid_postfix(watched[1], "a", 1, 0) == 1);
+    ExpectEvents(kq, 1, "the first byte of a socket that is replaced");
+    Require(send_nid_postfix(other[1], "bcd", 3, 0) == 3 && recv_nid_postfix(other[0], buffer, 2, 0) == 2);
+    const int during = EventsAroundReceive(kq, PollInRace, [&] { Require(dup2_nid_postfix(other[0], watched[0]) == watched[0]); });
+    if (during != 0) {
+        ++missedEdges;
+        std::fprintf(stderr, "kqueue edges: %d events of a replaced socket's watch for the socket that took its number\n", during);
+    }
+    ExpectEvents(kq, 0, "a replaced socket, whose watch is gone");
+    for (const int descriptor : {watched[0], watched[1], other[0], other[1], kq}) Require(close_nid_postfix(descriptor) == 0);
+}
+
 static void ReplacedPipeEdges() {
     const int kq = kqueue_nid_postfix();
     int pipe[2];
@@ -3026,6 +3045,7 @@ int main(int argc, char** argv) {
         ReadsOutsideTheLibraryKeepLaterEdges();
         PipeReplacedWhileRegistering();
         ReplacedPipeEdges();
+        SocketReplacedDuringAPoll();
 #endif
         return missedEdges == 0 ? 0 : 1;
     }

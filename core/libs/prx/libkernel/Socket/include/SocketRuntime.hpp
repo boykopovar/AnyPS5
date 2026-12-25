@@ -42,6 +42,7 @@ struct Traffic {
     bool settled = true;
 };
 bool MeasureTraffic(int descriptor, bool write, Traffic& traffic);
+std::weak_ptr<const void> Identity(int descriptor);
 #endif
 struct Interest {
     int descriptor;
