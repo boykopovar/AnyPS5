@@ -413,7 +413,7 @@ int main(int argc, char** argv) {
         if (localtime_r_nid_postfix(&sample, &local) == nullptr) return 77;
         const std::int64_t expectedOffset = std::strcmp(zone, "America/New_York") == 0 ? -18000
             : std::strcmp(zone, "Europe/Rome") == 0 ? 3600 : std::numeric_limits<std::int64_t>::min();
-        if (local.tm_gmtoff != expectedOffset) return 77;
+        if (timegm_nid_postfix(&local) - sample != expectedOffset) return 77;
     }
     JSGlobalContextRef ctx = JSGlobalContextCreate(nullptr);
     Eval(ctx, "var thrown = null; 0");
