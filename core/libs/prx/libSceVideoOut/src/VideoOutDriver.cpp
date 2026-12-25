@@ -294,6 +294,7 @@ public:
         request->outputHandle = info.handle;
         request->flipMode = static_cast<int>(info.mode);
         request->flipArg = info.argument;
+        request->submitTsc = sceKernelReadTsc();
         std::vector<std::shared_ptr<FlipRequest>> held;
         std::lock_guard queueLock(queue->mutex);
         if (queue->failure) std::rethrow_exception(queue->failure);
@@ -362,13 +363,13 @@ public:
         {
             std::lock_guard lock(queue->mutex);
             if (!queue->failure) queue->failure = error;
+            queue->changed.NotifyAll();
         }
         {
             std::lock_guard lock(cfg->mutex);
             if (!cfg->failure) cfg->failure = error;
             cfg->vblankCond.notify_all();
         }
-        queue->changed.NotifyAll();
     }
 
 private:
@@ -380,12 +381,19 @@ private:
 
 FlipRequest::~FlipRequest() {
     if (!reserved) return;
-    std::lock_guard lock(cfg->mutex);
-    ReleaseLocked();
+    bool released = false;
+    {
+        std::lock_guard lock(cfg->mutex);
+        released = ReleaseLocked();
+    }
+    if (released) {
+        std::lock_guard queueLock(queue->mutex);
+        queue->changed.NotifyAll();
+    }
 }
 
-void FlipRequest::ReleaseLocked() noexcept {
-    if (!reserved || terminal) return;
+bool FlipRequest::ReleaseLocked() noexcept {
+    if (!reserved || terminal) return false;
     --cfg->flipStatus.flipPendingNum;
     --queue->reservations;
     if (index >= 0) {
@@ -398,14 +406,19 @@ void FlipRequest::ReleaseLocked() noexcept {
         capture->state.compare_exchange_strong(pending, FlipCapture::NotShown);
     }
     cfg->vblankCond.notify_all();
+    return true;
 }
 
 void FlipRequest::Cancel() noexcept {
+    bool released = false;
     {
         std::lock_guard lock(cfg->mutex);
-        ReleaseLocked();
+        released = ReleaseLocked();
     }
-    queue->changed.NotifyAll();
+    if (released) {
+        std::lock_guard queueLock(queue->mutex);
+        queue->changed.NotifyAll();
+    }
 }
 
 void FlipRequest::GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>& frameTiming) {
@@ -420,7 +433,7 @@ void FlipRequest::GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>& frameT
         std::lock_guard lock(cfg->mutex);
         cfg->CheckAlive();
         if (cfg->Closed()) {
-            ReleaseLocked();
+            if (ReleaseLocked()) queue->changed.NotifyAll();
             return;
         }
         if (replaced) return;
@@ -447,9 +460,12 @@ void FlipRequest::GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>& frameT
 
 void FlipRequest::Fail(std::exception_ptr error) noexcept {
     if (!error) std::terminate();
-    std::lock_guard lock(cfg->mutex);
-    if (!cfg->failure) cfg->failure = error;
-    ReleaseLocked();
+    {
+        std::lock_guard lock(cfg->mutex);
+        if (!cfg->failure) cfg->failure = error;
+        ReleaseLocked();
+    }
+    std::lock_guard queueLock(queue->mutex);
     queue->changed.NotifyAll();
 }
 
@@ -566,6 +582,7 @@ int VideoOutDriver::Open(int busType) {
         generation = previous->generation + 1;
     }
     auto cfg = std::make_shared<VideoOutConfig>();
+    cfg->handle = handle;
     cfg->generation = generation;
     cfg->busType = busType;
     cfg->opened = true;
@@ -601,9 +618,9 @@ bool VideoOutDriver::close(int handle) {
         cfg->opened = false;
         cfg->closing = true;
         master = std::move(cfg->flipMaster);
-        const auto removeEvents = [](const auto& events, int kind) {
+        const auto removeEvents = [handle](const auto& events, int kind) {
             for (const auto& event : events) {
-                const auto result = EqueueDeleteEvent_nid_postfix(event.eq, static_cast<uintptr_t>(kind), EVFILT_VIDEO_OUT);
+                const auto result = EqueueDeleteEvent_nid_postfix(event.eq, VideoOutEventIdent(kind, handle), EVFILT_VIDEO_OUT);
                 require(result == EQUEUE_OK || result == SCE_KERNEL_ERROR_EBADF || result == SCE_KERNEL_ERROR_ENOENT, "event removal during close failed");
             }
         };
@@ -735,7 +752,7 @@ void VideoOutDriver::triggerEvents(VideoOutConfig& cfg, int eventKind, void* tri
     else throw std::runtime_error("VideoOut: unknown event kind");
     for (auto it = events->begin(); it != events->end();) {
         require(it->generation == cfg.generation, "stale event registration");
-        const auto result = EqueueTriggerEvent_nid_postfix(it->eq, static_cast<uintptr_t>(eventKind), EVFILT_VIDEO_OUT, triggerData);
+        const auto result = EqueueTriggerEvent_nid_postfix(it->eq, VideoOutEventIdent(eventKind, cfg.handle), EVFILT_VIDEO_OUT, triggerData);
         if (result == SCE_KERNEL_ERROR_EBADF || result == SCE_KERNEL_ERROR_ENOENT) it = events->erase(it);
         else {
             require(result == EQUEUE_OK, "event delivery failed");
@@ -930,7 +947,9 @@ void VideoOutDriver::finishFlipLocked(FlipRequest& req) {
     ++req.cfg->flipStatus.count;
     req.cfg->flipStatus.processTime = sceKernelGetProcessTime();
     req.cfg->flipStatus.processTimeCounter = sceKernelGetProcessTimeCounter();
+    req.cfg->flipStatus.tsc = sceKernelReadTsc();
     req.cfg->flipStatus.flipArg = req.flipArg;
+    req.cfg->flipStatus.submitTsc = req.submitTsc;
     const auto previous = req.cfg->flipStatus.currentBuffer;
     if (previous >= 0) {
         auto& label = req.cfg->bufferLabels[previous];
@@ -1197,6 +1216,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
             }
             if (current) {
                 current.reset();
+                std::lock_guard lock(flipQueue->mutex);
                 flipQueue->changed.NotifyAll();
             }
         }
@@ -1234,6 +1254,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
     } catch (...) {
         std::lock_guard lock(flipQueue->mutex);
         if (!flipQueue->failure) flipQueue->failure = std::current_exception();
+        flipQueue->changed.NotifyAll();
     }
     hdrProbe.Release();
     OnMainThread([&] {
