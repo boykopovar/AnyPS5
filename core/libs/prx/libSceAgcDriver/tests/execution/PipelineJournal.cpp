@@ -1252,6 +1252,7 @@ int CompileOnlyReplayTests() {
     Block compute(BlockBytes);
     Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
     const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
+    std::optional<ShaderRecompiler::DescriptorTargetLimits> recordedLimits;
     {
         const auto lockPath = directory / "pipelines.journal.users";
         std::filesystem::remove(lockPath);
@@ -1284,6 +1285,8 @@ int CompileOnlyReplayTests() {
         Require(device != nullptr, "the journal recording device could not be opened");
         Require(Use::TryAcquire(directory, Use::Mode::Exclusive) == nullptr, "a warm can claim the cache during device use");
         device->WaitForPipelineJournalReplay();
+        recordedLimits = device->Target().descriptorLimits;
+        Require(recordedLimits.has_value() == ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true), "the recording device's descriptor limits do not follow APS5_RUNTIME_DESCRIPTOR_FIELDS");
         const auto code = ComputeCode(0);
         device->Dispatch(CompileCompute(*device, code, AddressWords(compute), 32), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
         Draw(*device, DecodeTarget(target), Program(red));
@@ -1313,6 +1316,7 @@ int CompileOnlyReplayTests() {
     const auto before = Snapshot();
     {
         AgcDriver::VulkanDevice warm(CompileOnly{CompileOnly::Warm::Build});
+        Require(warm.Target().descriptorLimits == recordedLimits, "a compile-only device describes other descriptor limits than the recording device");
         const auto totals = warm.WarmPipelineJournal();
         Require(totals.needed == 1 && totals.created == 1 && totals.skipped == 0 && totals.refused == 0, "the compile-only device did not create its one compute pipeline");
         const auto after = Snapshot();
@@ -1372,6 +1376,7 @@ int CompileOnlyReplayTests() {
         Require(runtime != nullptr, "the runtime device requesting the bindless heap could not be opened");
         runtime->WaitForPipelineJournalReplay();
         AgcDriver::VulkanDevice heap(CompileOnly{CompileOnly::Warm::Build});
+        Require(heap.Target().descriptorLimits == runtime->Target().descriptorLimits, "a compile-only device requesting the bindless heap describes other descriptor limits than the runtime device");
         Require(heap.BindlessUnsupportedReason() == runtime->BindlessUnsupportedReason() && heap.Target().bindlessImages == runtime->Target().bindlessImages,
                 "a compile-only device requesting the bindless heap decided differently from the runtime device: '" + heap.BindlessUnsupportedReason() + "' and '" + runtime->BindlessUnsupportedReason() + "'");
     }
