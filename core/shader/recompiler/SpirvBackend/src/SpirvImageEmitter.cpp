@@ -1869,17 +1869,18 @@ void EmitByReadOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
         texelMemory.componentCount = components;
         const ImageEmitAccess texelAccess{access.inst, texelMemory, access.image, access.address};
         std::uint32_t words[4] = {ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0)};
-        for (std::uint32_t element = 0; element < elements; ++element) {
+        std::uint32_t texelBits = 0;
+        if (packed) {
+            const auto info = PackedTexelFormat(ctx, access);
+            for (std::uint32_t component = 0; component < info.componentCount; ++component) texelBits += info.componentBits[component];
+        }
+        for (std::uint32_t element = 0; texelBits * elements <= 32u && element < elements; ++element) {
             const auto column = Binary(state, spv::OpIAdd, TypeU32(state), first, ConstantU32(state, element));
             const auto coord = state.module.AllocateId();
             state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 2), coord, column, row);
             const auto color = state.module.AllocateId();
             state.module.AddFunction(spv::OpImageFetch, ImageVectorType(state, access.image.numericClass, 4), color, image, coord, spv::ImageOperandsLodMask, queryLod);
             if (packed) {
-                const auto info = PackedTexelFormat(ctx, access);
-                std::uint32_t texelBits = 0;
-                for (std::uint32_t component = 0; component < info.componentCount; ++component) texelBits += info.componentBits[component];
-                if (texelBits * elements > 32u) ctx.Fail(access.inst, "is a MIMG PCK2/PCK4 load whose elements do not fit one dword");
                 const auto raw = state.module.AllocateId();
                 state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), raw, PackedImageTexel(ctx, access, color), 0u);
                 const auto bits = Binary(state, spv::OpBitwiseAnd, TypeU32(state), raw, ConstantU32(state, texelBits == 32u ? 0xffffffffu : (1u << texelBits) - 1u));
@@ -5346,18 +5347,37 @@ void EmitImageBvhIntersectRay(SpirvValueEmitContext& ctx, const IrValue& inst) {
             }
             const auto pc = uint(inst.Flags<MemoryFlags>().pc);
             const auto bytes = uint(count * 4u);
-            const auto physical = state.module.AllocateId();
-            state.module.AddFunction(spv::OpFunctionCall, u64, physical, state.bdaProbeFunction, nodeAddress, bytes, pc);
-            const auto mapped = both(op(spv::OpINotEqual, boolean, physical, BdaConstant(state, 0u)), op(spv::OpIEqual, boolean, op(spv::OpBitwiseAnd, u64, physical, BdaConstant(state, 3u)), BdaConstant(state, 0u)));
+            const auto probe = [&](std::uint32_t address, std::uint32_t length) {
+                const auto physical = state.module.AllocateId();
+                state.module.AddFunction(spv::OpFunctionCall, u64, physical, state.bdaProbeFunction, address, length, pc);
+                return physical;
+            };
+            const auto usable = [&](std::uint32_t physical) {
+                return both(op(spv::OpINotEqual, boolean, physical, BdaConstant(state, 0u)), op(spv::OpIEqual, boolean, op(spv::OpBitwiseAnd, u64, physical, BdaConstant(state, 3u)), BdaConstant(state, 0u)));
+            };
+            constexpr std::uint32_t splitDwords = 16u;
+            const auto physical = probe(nodeAddress, bytes);
+            auto mapped = usable(physical);
+            std::array<std::uint32_t, 2> parts{physical, physical};
+            if (count > splitDwords) {
+                const auto whole = mapped;
+                const auto part = [&](std::uint32_t offset, std::uint32_t length) {
+                    return EmitValueIfElse(state, whole, u64, [&] { return op(spv::OpIAdd, u64, physical, BdaConstant(state, offset)); }, [&] { return probe(op(spv::OpIAdd, u64, nodeAddress, BdaConstant(state, offset)), uint(length)); });
+                };
+                parts = {part(0u, splitDwords * 4u), part(splitDwords * 4u, (count - splitDwords) * 4u)};
+                mapped = both(usable(parts[0]), usable(parts[1]));
+            }
             const auto unmapped = Unary(state, spv::OpLogicalNot, boolean, mapped);
             EmitIfCondition(state, unmapped, [&] { RecordBdaFault(state, nodeAddress, bytes, pc, BdaAbi::FaultReason::Unmapped); });
             StopBdaInvocationIf(state, unmapped);
             for (std::uint32_t first = 0; first < count; first += 4u) {
                 const auto quad = EmitValueOrDefaultIfCondition(state, mapped, result4, ConstantU32CompositeZero(state, 4u), [&] {
                     std::array<std::uint32_t, 4> values{};
+                    const bool upper = first >= splitDwords;
+                    const auto base = parts[upper ? 1u : 0u];
                     for (std::uint32_t i = 0; i < 4u; ++i) {
                         const auto pointer = state.module.AllocateId();
-                        state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, op(spv::OpIAdd, u64, physical, BdaConstant(state, (first + i) * 4u)));
+                        state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, op(spv::OpIAdd, u64, base, BdaConstant(state, (first + i - (upper ? splitDwords : 0u)) * 4u)));
                         values[i] = state.module.AllocateId();
                         state.module.AddFunction(spv::OpLoad, u32, values[i], pointer, spv::MemoryAccessAlignedMask, 4u);
                     }
