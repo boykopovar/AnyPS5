@@ -36,10 +36,23 @@ struct Variant {
     CondExecWriter write;
     PatchFunction setEnd;
     PatchFunction setCommandAddress;
+    const char* setEndName;
+    const char* setCommandAddressName;
 };
 
 void check(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+template <typename TAction>
+bool faults(TAction action, const char* function) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 const volatile std::uint32_t* at(std::uintptr_t address) {
@@ -259,11 +272,23 @@ void testSetCommandAddressPacketAtUnalignedAddress(const Variant& variant) {
 void testInvalidGuestPointers(const Variant& variant) {
     auto* const unmapped = reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10});
     errno = 71;
-    check(variant.setEnd(unmapped, at(0x1000u)) == InvalidPacket, "SetEnd accepted unmapped cmd pointer");
+    check(faults([&] { variant.setEnd(unmapped, at(0x1000u)); }, variant.setEndName), "SetEnd did not fault on an unmapped cmd pointer");
     check(errno == 71, "SetEnd unmapped cmd modified errno");
     errno = 71;
-    check(variant.setCommandAddress(unmapped, at(0x1000u)) == InvalidPacket, "SetCommandAddress accepted unmapped cmd pointer");
+    check(faults([&] { variant.setCommandAddress(unmapped, at(0x1000u)); }, variant.setCommandAddressName), "SetCommandAddress did not fault on an unmapped cmd pointer");
     check(errno == 71, "SetCommandAddress unmapped cmd modified errno");
+
+    {
+        PageMapping noAccessMapping(1);
+        noAccessMapping.protectNoAccess(0);
+        auto* const noAccessCmd = reinterpret_cast<std::uint32_t*>(noAccessMapping.base);
+        errno = 71;
+        check(faults([&] { variant.setEnd(noAccessCmd, at(endAfter(noAccessCmd, 2))); }, variant.setEndName), "SetEnd did not fault on a no-access cmd page");
+        check(errno == 71, "SetEnd no-access cmd modified errno");
+        errno = 71;
+        check(faults([&] { variant.setCommandAddress(noAccessCmd, at(0x1000u)); }, variant.setCommandAddressName), "SetCommandAddress did not fault on a no-access cmd page");
+        check(errno == 71, "SetCommandAddress no-access cmd modified errno");
+    }
 
     for (const std::uintptr_t offset : {std::uintptr_t{1u}, std::uintptr_t{2u}}) {
         expectInvalidPacket(variant, [=](std::uint32_t* packet) {
@@ -340,8 +365,8 @@ void testInvalidGuestPointers(const Variant& variant) {
 
 int main() {
     try {
-        for (const Variant& variant : {Variant{sceAgcDcbCondExec, sceAgcCondExecPatchSetEnd, sceAgcCondExecPatchSetCommandAddress},
-                                       Variant{sceAgcAcbCondExec, sceAgcAsyncCondExecPatchSetEnd, sceAgcAsyncCondExecPatchSetCommandAddress}}) {
+        for (const Variant& variant : {Variant{sceAgcDcbCondExec, sceAgcCondExecPatchSetEnd, sceAgcCondExecPatchSetCommandAddress, "sceAgcCondExecPatchSetEnd", "sceAgcCondExecPatchSetCommandAddress"},
+                                       Variant{sceAgcAcbCondExec, sceAgcAsyncCondExecPatchSetEnd, sceAgcAsyncCondExecPatchSetCommandAddress, "sceAgcAsyncCondExecPatchSetEnd", "sceAgcAsyncCondExecPatchSetCommandAddress"}}) {
             testSetEnd(variant);
             testSetEndPacketAtUnalignedAddress(variant);
             testSetCommandAddressPacketAtUnalignedAddress(variant);

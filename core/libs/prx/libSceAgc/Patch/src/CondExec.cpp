@@ -12,13 +12,16 @@ namespace {
 
 constexpr int InvalidPacket = static_cast<int>(0x8a6c000cu);
 
-bool ReadCondExecPacket(const std::uint32_t* cmd, std::array<std::uint32_t, 5>& words) {
+bool ReadCondExecPacket(const std::uint32_t* cmd, std::array<std::uint32_t, 5>& words, const char* function) {
     if (cmd == nullptr) {
         return false;
     }
     const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(words.data(), cmd, sizeof(words));
+    std::uint32_t header = 0;
+    const bool headerCopied = GuestCopyIn_nid_no_patch(&header, cmd, sizeof(header));
+    const bool copied = headerCopied && GuestCopyIn_nid_no_patch(words.data(), cmd, sizeof(words));
     errno = savedErrno;
+    if (!headerCopied) GuestFault_nid_no_patch(function);
     return copied && ((words[0] >> 8u) & 0xffu) == 0x22u;
 }
 
@@ -31,9 +34,9 @@ bool WriteCondExecWords(std::uint32_t* cmd, std::size_t wordOffset, const std::u
     return copied;
 }
 
-int SetCommandAddress(std::uint32_t* cmd, const volatile std::uint32_t* command) {
+int SetCommandAddress(std::uint32_t* cmd, const volatile std::uint32_t* command, const char* function) {
     std::array<std::uint32_t, 5> words{};
-    if (!ReadCondExecPacket(cmd, words)) {
+    if (!ReadCondExecPacket(cmd, words, function)) {
         return InvalidPacket;
     }
     const auto address = reinterpret_cast<std::uintptr_t>(command);
@@ -44,9 +47,9 @@ int SetCommandAddress(std::uint32_t* cmd, const volatile std::uint32_t* command)
     return WriteCondExecWords(cmd, 1, patched.data(), patched.size()) ? 0 : InvalidPacket;
 }
 
-int SetEnd(std::uint32_t* cmd, const volatile std::uint32_t* buffer) {
+int SetEnd(std::uint32_t* cmd, const volatile std::uint32_t* buffer, const char* function) {
     std::array<std::uint32_t, 5> words{};
-    if (!ReadCondExecPacket(cmd, words)) {
+    if (!ReadCondExecPacket(cmd, words, function)) {
         return InvalidPacket;
     }
     const std::uint32_t byteDelta = static_cast<std::uint32_t>(
@@ -61,19 +64,19 @@ int SetEnd(std::uint32_t* cmd, const volatile std::uint32_t* buffer) {
 extern "C" {
 
 int APS5_VABI sceAgcCondExecPatchSetCommandAddress(uint32_t* cmd, const volatile uint32_t* command) {
-    return SetCommandAddress(cmd, command);
+    return SetCommandAddress(cmd, command, __func__);
 }
 
 int APS5_VABI sceAgcCondExecPatchSetEnd(uint32_t* cmd, const volatile uint32_t* buffer) {
-    return SetEnd(cmd, buffer);
+    return SetEnd(cmd, buffer, __func__);
 }
 
 int APS5_VABI sceAgcAsyncCondExecPatchSetCommandAddress(std::uint32_t* cmd, const volatile std::uint32_t* command) {
-    return SetCommandAddress(cmd, command);
+    return SetCommandAddress(cmd, command, __func__);
 }
 
 int APS5_VABI sceAgcAsyncCondExecPatchSetEnd(std::uint32_t* cmd, const volatile std::uint32_t* buffer) {
-    return SetEnd(cmd, buffer);
+    return SetEnd(cmd, buffer, __func__);
 }
 
 }
