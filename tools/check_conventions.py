@@ -986,7 +986,6 @@ def heading_anchors(text):
 
     def record(title):
         title = MARKDOWN_LINK.sub(r"\1", title).lower()
-        title = re.sub(r"\s", " ", title)
         base = "".join("-" if ch == " " else ch for ch in title if ch.isalnum() or ch in "-_ ")
         count = seen.get(base, 0)
         anchor = f"{base}-{count}" if count else base
