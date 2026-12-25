@@ -272,6 +272,7 @@ ShaderRecompiler::ShaderVertexStageInfo DecodeBehindQueuedStore(const void* rang
 
 void FinisherDecodeReadsBehindAQueuedStore() {
     WaitEmpty();
+    AttribTable[0] = 0x2cu << 5u;
     std::vector<AgcDriver::Graphics::DecodeRead> reads;
     ShaderRecompiler::ShaderVertexStageInfo info;
     bool onFinisher = false;
