@@ -491,6 +491,12 @@ std::string FormatHostReport(const HostFacts& original) {
         output += "[unavailable]\n";
         for (const auto& item : unavailable) output += item + "\n";
     }
+    if (facts.gpu) {
+        output += "[memory]\n";
+        line(output, "host_visible_device_local_mib", std::to_string(facts.gpu->memory.hostVisibleDeviceLocalMiB));
+        line(output, "host_import_alignment", facts.gpu->memory.hostImportAlignment == 0 ? "unsupported" : std::to_string(facts.gpu->memory.hostImportAlignment));
+        line(output, "placed_maps", facts.gpu->memory.placedMaps ? "supported" : "unsupported");
+    }
     return output;
 }
 
