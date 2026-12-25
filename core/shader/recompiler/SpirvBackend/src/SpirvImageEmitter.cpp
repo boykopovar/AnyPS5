@@ -2482,7 +2482,12 @@ void EmitAtomicOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     if (access.image.table == NoTable) {
         const auto ignored = ImageAtomicsIgnored(state, access.mem.resource);
         condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, Unary(state, spv::OpLogicalNot, TypeBool(state), ignored));
-        skipped = Select(state, resultType, ignored, ctx.Arg(access.inst, 2), skipped);
+        auto selector = ignored;
+        if (wide) {
+            selector = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 2u), selector, ignored, ignored);
+        }
+        skipped = Select(state, resultType, selector, ctx.Arg(access.inst, 2), skipped);
     }
     if (NarrowImageAtomicBits(access.image) != 0u) {
         ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, resultType, skipped, [&]() { return LockedNarrowImageAtomic(ctx, access); }));
