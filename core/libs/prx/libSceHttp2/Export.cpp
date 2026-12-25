@@ -105,7 +105,7 @@ static void ObserveAsync(int request, GuestSceHttp2Test::AsyncPhase phase) {
 }
 
 static void CompleteAsync(const std::shared_ptr<Http2AsyncState>& state,
-    const std::shared_ptr<Http2AsyncOperation>& operation, const char* function, int req_id,
+    const std::shared_ptr<Http2AsyncOperation>& operation, int req_id,
     const Http2AsyncOption* option, int result, std::exception_ptr failure,
     void* output = nullptr, const std::vector<std::uint8_t>* staged = nullptr) {
     std::lock_guard lock(state->mutex);
@@ -120,14 +120,7 @@ static void CompleteAsync(const std::shared_ptr<Http2AsyncState>& state,
             const std::shared_lock lock(g_asyncHooksMutex);
             if (g_asyncPublishHook) g_asyncPublishHook(g_asyncPublishHookData);
         }
-        if (option && sceKernelTriggerUserEvent(option->equeue, option->user_event_id, option->user_data) != 0 &&
-            !operation->completion.failure) {
-            try {
-                NotImplemented_nid_no_patch(function);
-            } catch (...) {
-                operation->completion.failure = std::current_exception();
-            }
-        }
+        if (option) sceKernelTriggerUserEvent(option->equeue, option->user_event_id, option->user_data);
     } catch (...) {
     }
     ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::Published);
@@ -470,7 +463,7 @@ int APS5_VABI sceHttp2ReadDataAsync(int req_id, void* data, size_t size, void* k
             } catch (...) {
                 failure = std::current_exception();
             }
-            CompleteAsync(state, operation, "sceHttp2ReadDataAsync", req_id, async ? &*async : nullptr, result, std::move(failure), data, &staged);
+            CompleteAsync(state, operation, req_id, async ? &*async : nullptr, result, std::move(failure), data, &staged);
         });
         state->active.splice(state->active.end(), registration);
     }
@@ -514,7 +507,7 @@ int APS5_VABI sceHttp2SendRequestAsync(int req_id, const void* post_data, size_t
         } catch (...) {
             failure = std::current_exception();
         }
-        CompleteAsync(state, operation, __func__, req_id, async ? &*async : nullptr, result, std::move(failure));
+        CompleteAsync(state, operation, req_id, async ? &*async : nullptr, result, std::move(failure));
         return 0;
     }
     std::thread worker;
@@ -530,7 +523,7 @@ int APS5_VABI sceHttp2SendRequestAsync(int req_id, const void* post_data, size_t
             } catch (...) {
                 failure = std::current_exception();
             }
-            CompleteAsync(state, operation, "sceHttp2SendRequestAsync", req_id, async ? &*async : nullptr, result, std::move(failure));
+            CompleteAsync(state, operation, req_id, async ? &*async : nullptr, result, std::move(failure));
         });
         state->active.splice(state->active.end(), registration);
     }
