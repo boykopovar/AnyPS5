@@ -1079,6 +1079,29 @@ void fullTests(const Device& device) {
     std::cout << "full key table: " << afterSecond.evicted << " idle entries evicted for the served table, the evicted table completed again on its next use, an oversized table refused\n";
 }
 
+void samplerTableEntryTests(const Device& device) {
+    constexpr std::uint32_t TableImages = 16u;
+    constexpr std::uint32_t TableSamplers = 32u;
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    std::vector<BindlessUse> uses;
+    for (std::uint32_t sampler = 0; sampler < TableSamplers; ++sampler) uses.push_back({InterfaceId, Abi::TableSamplerClass, {0u, sampler << 12u, 0u, 0u}});
+    auto registration = fixture.Registration(0u, TableImages);
+    registration.uses = Abi::TableUses(uses);
+    const std::array<std::uint64_t, 1> served{service.Register(registration)};
+    service.Serve(served, recorder);
+    const auto totals = service.Totals();
+    Require(totals.entries >= TableImages, "the images of a table read through a sampler table were not created");
+    Require(totals.entries <= TableImages + TableSamplers, std::to_string(TableImages) + " images read through a table of " + std::to_string(TableSamplers) + " samplers hold " + std::to_string(totals.entries) + " key table entries");
+    recorder.Sync();
+    std::cout << "sampler table: " << totals.entries << " entries for " << TableImages << " images and " << TableSamplers << " samplers\n";
+}
+
 void serveSubmitTests(const Device& device) {
     Fixture fixture(device, 64u, 64u);
     Recorder recorder(fixture.context, device.Timeline());
@@ -2424,6 +2447,7 @@ int main(int argc, char** argv) {
         lazyTests(*device);
         stormTests(*device);
         fullTests(*device);
+        samplerTableEntryTests(*device);
         serveSubmitTests(*device);
         perUseTests(*device);
         descriptorReuseTests(*device);
