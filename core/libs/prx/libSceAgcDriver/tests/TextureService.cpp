@@ -2170,12 +2170,14 @@ void driverTests(const Device& device) {
         const auto floatVariant = imageVariant(22u, Interface);
         Require((floatVariant & (Variant::IntegerView | Variant::PointFilter | Variant::Compare)) == 0u, "a 32_FLOAT image half carries sampler variant " + std::to_string(floatVariant));
         Require((imageVariant(22u, compareInterface) & Variant::Compare) != 0u, "the image half of a depth-compare read does not carry the compare variant");
-        auto mismatched = std::make_shared<ShaderRecompiler::BindlessInterface>(ShaderRecompiler::BindlessInterface{Interface, image, modes});
-        mismatched->image.atomic = true;
-        AgcDriver::Graphics::DriverBindlessResolver mismatchedResolver(cached, [&](std::uint64_t) { return mismatched; });
-        const auto mismatchedHalf = mismatchedResolver.Commit(mismatchedResolver.Prepare(Abi::MakeImageKey(GuestDescriptor(block.Surface(5u), GuestBlock::SurfaceSide, 22u), {Interface, Abi::TableSamplerClass, {}})));
-        Require((mismatchedHalf.value.samplerSlot & (Variant::NumericMismatch | Variant::IntegerView)) == Variant::NumericMismatch, "a float view under an integer mode carries sampler variant " + std::to_string(mismatchedHalf.value.samplerSlot));
-        Require(!refusal(mismatchedHalf.value.samplerSlot, black).empty(), "a border S# was accepted for an image half whose view and mode disagree");
+        ShaderRecompiler::ImageResource depthBitsImage = image;
+        depthBitsImage.depthBitsCompatible = true;
+        const auto depthBitsInterface = ResourceMaterializer::RegisterBindlessInterface(depthBitsImage, ResourceMaterializer::RuntimeImageModes(depthBitsImage));
+        auto depthBits = GuestDescriptor(block.Surface(5u), GuestBlock::SurfaceSide, 20u);
+        depthBits[3] = (depthBits[3] & ~(0x1fu << 20u)) | (24u << 20u);
+        const auto depthBitsVariant = resolver.Commit(resolver.Prepare(Abi::MakeImageKey(depthBits, {depthBitsInterface, Abi::TableSamplerClass, {}}))).value.samplerSlot;
+        Require((depthBitsVariant & (Variant::NumericMismatch | Variant::IntegerView)) == (Variant::NumericMismatch | Variant::IntegerView), "the image half of depth bits read as floats through an integer view carries sampler variant " + std::to_string(depthBitsVariant));
+        Require(refusal(depthBitsVariant, black).find("numeric class of its sampler's border color is unknown") != std::string::npos && refusal(depthBitsVariant, point).empty(), "the image half of depth bits does not refuse exactly the samplers with a border");
         std::cout << "driver sampler halves: every variant bit decides the sampler it should\n";
     }
     {
