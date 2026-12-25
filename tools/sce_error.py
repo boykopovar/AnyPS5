@@ -153,6 +153,7 @@ def scan_file(path, prx_root, repo_root):
     results = []
     kernel = {}
     for line_no, line in enumerate(text.splitlines(), 1):
+        line = line.partition("//")[0]
         if not any(token in line for token in ("0x8", "0X8", "-", "SCE_KERNEL_ERROR_")):
             continue
         match = CONST_DECL.match(line) or DEFINE_DECL.match(line) or ENUM_DECL.match(line)
