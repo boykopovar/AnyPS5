@@ -261,7 +261,6 @@ int APS5_VABI WKPageSetPageFormClient();
 int APS5_VABI WKPageSetPageInjectedBundleClient();
 int APS5_VABI WKPageSetPageUIClient();
 int APS5_VABI WKPageSetScaleFactor();
-int APS5_VABI WKPageTryClose();
 int APS5_VABI WKPageTryRestoreScrollPosition();
 int APS5_VABI WKPageValidateCommand();
 int APS5_VABI WKPreferencesGetQTKitEnabled();

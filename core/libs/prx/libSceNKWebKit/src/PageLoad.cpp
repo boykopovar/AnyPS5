@@ -295,6 +295,11 @@ void APS5_VABI WKPageSetPageStateClient(const void* pageRef, const WKPageClientB
     loader.SetStateClient(NKWebKit::ReadClient<WKPageStateClientV0>(client, __func__));
 }
 
+bool APS5_VABI WKPageTryClose(const void* pageRef) {
+    NKWebKit::PageLoader::OfMutable(pageRef, __func__);
+    return true;
+}
+
 void APS5_VABI WKPageStopLoading(const void* pageRef) {
     NKWebKit::PageLoader::OfMutable(pageRef, __func__).StopLoading();
 }

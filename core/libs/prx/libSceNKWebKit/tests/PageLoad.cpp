@@ -1363,6 +1363,21 @@ void TestClientVersions() {
     Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'x'");
 }
 
+void TestTryClose() {
+    Scene scene("try close");
+    Require(WKPageTryClose(scene.page));
+    scene.Load("<p>text");
+    scene.Turn();
+    scene.TakeEvents();
+    Require(WKPageTryClose(scene.page));
+    scene.Turn();
+    RequireEvents(scene, "");
+    Require(PageText(scene.page).find("comm 'H/a'") != std::string::npos);
+    Require(Stopped([&] { scene.Load("<body onunload='stay()'>"); }).starts_with("WKPageLoadHTMLString: a document with"));
+    WKPageClose(scene.page);
+    Require(WKPageTryClose(scene.page));
+}
+
 void TestClose() {
     {
         Scene scene("close at start", true);
@@ -3124,6 +3139,7 @@ int main() {
     TestLoaderClient();
     TestClientVersions();
     TestNavigationClientBeforeAnUnreadablePage();
+    TestTryClose();
     TestClose();
     TestStartOfAView();
     TestRelatedPages();

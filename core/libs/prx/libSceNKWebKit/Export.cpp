@@ -8746,10 +8746,6 @@ int APS5_VABI WKPageSetScaleFactor() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKPageTryClose() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI WKPageTryRestoreScrollPosition() {
     NotImplemented_nid_no_patch(__func__);
 }
