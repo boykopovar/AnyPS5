@@ -324,12 +324,16 @@ void CheckBaseLevelGuard(const Context& context, GuestBlock& block) {
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto texture = CachedSampledTexture(context, words);
     Require(texture != nullptr && CachedSampledTexture(context, words) == texture, "base level guard: an unchanged texture was not reused");
+    const auto minLodWords = Descriptor(block.Address(), MinLodLevel);
+    const auto minLod = CachedSampledTexture(context, minLodWords);
+    Require(minLod != nullptr && CachedSampledTexture(context, minLodWords) == minLod, "base level guard: an unchanged texture with a minimum LOD was not reused");
     ColorTarget target{};
     target.extent = {64, 64};
     target.samples = 1;
     target.coverageSamples = 4;
     target.fmaskAddress = block.Address() + geometry.mips[0].tiledOffset + BlockAlignment;
     GuardOneFragmentFmask(context, target);
+    Require(CachedSampledTexture(context, minLodWords) == minLod, "base level guard: a level a minimum LOD hides, held by a multisampled target, ended the reuse of its texture");
     bool refused = false;
     try {
         static_cast<void>(CachedSampledTexture(context, words));

@@ -1820,7 +1820,7 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
     const auto& record = lookupLog().back();
     if (!MemoizableSampledLookup(record, *texture) || StorageTexture::PendingSerial() != pendingSerial || HostImportSetGeneration() != imports || GuestAllocations::GuestAllocationsGeneration_nid_postfix() != allocations || GuestMemory::UnwatchSerial() != unwatched || DepthSurfaceOverlaps(context.device, record.resource.baseAddress, record.bytes)) return texture;
     if (memo.proofs.size() >= SampledLookupMemoEntries) memo.proofs.clear();
-    memo.proofs.insert_or_assign(key, SampledLookupProof{texture, MakeTextureKey(context.device, words, components, depthCompare), record, SurfaceGuestBytes(record.resource), pendingSerial, imports, allocations, unwatched});
+    memo.proofs.insert_or_assign(key, SampledLookupProof{texture, MakeTextureKey(context.device, words, components, depthCompare), record, record.resource.baseLevel != 0u ? SurfaceGuestBytes(record.resource) : record.bytes, pendingSerial, imports, allocations, unwatched});
     return texture;
 }
 
@@ -7373,7 +7373,9 @@ std::shared_ptr<Texture> ShaderResources::fastTexture(ImageRecord& record) {
     const auto bytes = static_cast<std::size_t>(record.entryBytes);
     RequireNoMultisampleColorTarget(address, static_cast<std::size_t>(record.guestBytes), "a texture read");
     if (DepthSurfaceAt(address) || !FlushDepthPlanes(address, bytes).empty()) return nullptr;
-    if (GuestMemory::CollectWrites(address, bytes) == 0) return nullptr;
+    const auto collected = GuestMemory::CollectWrites(address, bytes);
+    if (collected == 0) return nullptr;
+    const auto generation = record.generation != 0 ? record.generation : collected;
     if (PendingStorageOverlaps(address, bytes, record.source.get())) return nullptr;
     auto keys = DccKeys::Uncompressed;
     if (record.resource.dccAddress != 0) {
@@ -7401,9 +7403,9 @@ std::shared_ptr<Texture> ShaderResources::fastTexture(ImageRecord& record) {
     std::lock_guard lock(cache.mutex);
     const auto it = findSampledEntry(cache, context.device, record.words, record.components);
     if (it == cache.entries.end() || it->texture != record.texture || it->committed.has_value() || it->address != address || it->surfaceBytes != record.entryBytes) return nullptr;
-    if (it->source == nullptr) it->generation = record.generation;
+    if (it->source == nullptr) it->generation = generation;
     touchTexture(cache, it);
-    logLookup({record.texture.get(), record.resource, record.entryBytes, keys, record.source != nullptr ? 0 : record.generation, record.source.get()});
+    logLookup({record.texture.get(), record.resource, record.entryBytes, keys, record.source != nullptr ? 0 : generation, record.source.get()});
     outcome.hit = true;
     return std::move(record.texture);
 }
