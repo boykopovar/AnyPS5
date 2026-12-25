@@ -163,6 +163,47 @@ void HeldWaitAfterRewrite(const GuestBlock& block) {
     Require(Load(block, MarkerOffset) == 1, "the wait after the rewritten indirect buffer did not pass once the label was 1 again");
 }
 
+void HeldWaitAfterPacketStore(const GuestBlock& block, const std::string& name, const std::vector<std::uint32_t>& store) {
+    Store(block, MarkerOffset, 0);
+    Store(block, LabelOffset, 1);
+    const auto label = block.At(LabelOffset);
+    const auto marker = block.At(MarkerOffset);
+    auto words = store;
+    const auto wait = Pm4(0x3c, {0x13, Low(label), High(label), 1, 0xffffffffu, 0x19});
+    words.insert(words.end(), wait.begin(), wait.end());
+    const auto done = Pm4(0x37, {0x500u, Low(marker), High(marker), 1});
+    words.insert(words.end(), done.begin(), done.end());
+    Packet dcb{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    Require(sceAgcDriverSubmitDcb(&dcb) == 0, "the submission with a wait after a " + name + " failed");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    bool blocked = false;
+    std::uint32_t early = 0;
+    while (!blocked && early == 0 && std::chrono::steady_clock::now() < deadline) {
+        std::array<AgcDriver::AwaitedWait, 8> waits{};
+        const auto count = AgcDriverAwaitedWaits_nid_postfix(waits.data(), waits.size());
+        blocked = std::any_of(waits.begin(), waits.begin() + static_cast<std::ptrdiff_t>(count), [&](const AgcDriver::AwaitedWait& awaited) { return awaited.address == label && awaited.reference == 1; });
+        AgcDriver::GuestMemory::FlushGpuWrites(marker, sizeof(std::uint32_t));
+        early = Load(block, MarkerOffset);
+        if (!blocked && early == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    AgcDriver::GuestMemory::FlushGpuWrites(label, sizeof(std::uint32_t));
+    const auto stored = Load(block, LabelOffset);
+    Store(block, LabelOffset, 1);
+    AgcDriverWaitIdle_nid_postfix();
+    AgcDriver::GuestMemory::FlushGpuWrites(marker, sizeof(std::uint32_t));
+    Require(early == 0, "a wait on a label that a " + name + " before it sets to 0 passed on the value 1 it held at submission");
+    Require(blocked, "the wait after a " + name + " did not block on the label within 10 s");
+    Require(stored == 0, "the wait after a " + name + " blocked before the store set the label to 0: the label is " + std::to_string(stored));
+    Require(Load(block, MarkerOffset) == 1, "the wait after a " + name + " did not pass once the label was 1 again");
+}
+
+void HeldWaitAfterPacketStores(const GuestBlock& block) {
+    const auto label = block.At(LabelOffset);
+    HeldWaitAfterPacketStore(block, "COPY_DATA", Pm4(0x40, {0x100205u, 0, 0, Low(label), High(label)}));
+    HeldWaitAfterPacketStore(block, "DMA_DATA", Pm4(0x50, {0x40000000u, 0, 0, Low(label), High(label), 4}));
+    HeldWaitAfterPacketStore(block, "68-byte WRITE_DATA", Pm4(0x37, {0x500u, Low(label), High(label), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
+}
+
 void NestedRewrite(const GuestBlock& block, std::uint32_t marker, const std::vector<std::uint32_t>& after = {}) {
     std::array<std::uint32_t, CommandWords> fillers{};
     fillers.fill(Filler);
@@ -472,6 +513,7 @@ int main() {
         Run(block, 0x5eed0001u, true);
         Run(block, 0x5eed0002u, false);
         HeldWaitAfterRewrite(block);
+        HeldWaitAfterPacketStores(block);
         NestedRewrite(block, 0x5eed0003u);
         InvalidRewrite(block);
         CpuRewriteAfterSubmit(block, true);
