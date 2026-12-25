@@ -1110,10 +1110,9 @@ void CompileOnlyReplayTests() {
         AgcDriver::Graphics::FlushPipelineJournal();
     }
     const auto directory = journalPath.parent_path();
-    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-        const auto name = entry.path().filename().string();
-        if (name.starts_with("vk-pipelines-") && name.ends_with(".bin")) std::filesystem::remove(entry.path());
-    }
+    const auto recordedBlobs = PipelineBlobs(directory);
+    for (const auto& [name, bytes] : recordedBlobs) std::filesystem::remove(directory / name);
+    if (recordedBlobs.empty()) std::puts("the driver returns no pipeline cache that can be saved: the compile-only device's file is not checked");
     const auto journalBytes = ReadFileBytes(journalPath);
     const auto before = Snapshot();
     {
@@ -1133,7 +1132,7 @@ void CompileOnlyReplayTests() {
     }
     Require(ReadFileBytes(journalPath) == journalBytes, "compile-only build changed the journal");
     const auto blobs = PipelineBlobs(directory);
-    Require(!blobs.empty() && std::ranges::any_of(blobs, [](const auto& blob) { return !blob.second.empty(); }), "the compile-only device did not save its pipeline cache");
+    Require(recordedBlobs.empty() || std::ranges::any_of(blobs, [](const auto& blob) { return !blob.second.empty(); }), "the compile-only device did not save its pipeline cache");
     {
         AgcDriver::VulkanDevice dryRun(CompileOnly{CompileOnly::Warm::DryRun});
         const auto totals = dryRun.WarmPipelineJournal();

@@ -109,6 +109,7 @@ public:
                 Require(block != nullptr, "cannot reserve resident test memory");
                 residentSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
                 Require(residentSection != nullptr, "cannot create resident test memory");
+                GuestArena::GuestArenaForgetSection_nid_postfix(residentSection);
                 GuestArena::GuestArenaMapDirect_nid_postfix(block, bytes, residentSection, 0, PAGE_READWRITE);
             } else if (shared) {
                 Require(block != nullptr, "cannot reserve shared test memory");
