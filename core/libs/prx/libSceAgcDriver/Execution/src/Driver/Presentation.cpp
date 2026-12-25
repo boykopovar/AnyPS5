@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <shared_mutex>
+#include <stdexcept>
 
 namespace AgcDriver::DriverDetail {
 
@@ -101,7 +102,6 @@ void Driver::TracePresent(std::uint32_t width, std::uint32_t height) {
 }
 
 void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buffer, const DisplayBuffer* plane, bool opaque, void (*gpuReady)(void*), void* context) {
-    if (PerformanceTrace::Configured()) PerformanceTrace::Present(window.width, window.height, device.Load().get());
     PerformanceContext timingContext(window.timing.get());
     PerformanceTimer timing("Driver.Present");
     static thread_local bool pinned = false;
@@ -119,9 +119,13 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
     static const std::size_t inFlight = VulkanDevice::FlipInFlight();
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     std::shared_ptr<VulkanDevice> presenting;
+    std::uint32_t traceWidth = 0;
+    std::uint32_t traceHeight = 0;
+    std::uint64_t traceSerial = 0;
     timing.Mark("validate");
     try {
         std::shared_lock use(deviceReplacement);
+        if (PerformanceTrace::TraceFailed()) throw std::runtime_error("a trace session failed earlier in this run; its measurements are incomplete");
         if (const auto bindless = device.Load(); bindless != nullptr && bindless->Window() == window.context && bindless->TextureServiceRunning()) {
             bindless->BindlessPresentWait();
             timing.Mark("bindless_wait");
@@ -137,6 +141,7 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
             timing.Mark("gpu_mutex_wait");
             require(device != nullptr && device->Window() == window.context, "presentation window is not attached to the device");
             presenting = device;
+            presenting->TakePresentTrace(traceWidth, traceHeight, traceSerial);
             checkShaderHotReload();
             timing.Mark("device_setup");
             std::uint32_t drawableWidth = 0;
@@ -213,6 +218,13 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
         }
         gpuReady(context);
         timing.Mark("release_and_callback");
+        if (PerformanceTrace::Configured() && presenting->TakePresentTrace(traceWidth, traceHeight, traceSerial)) {
+            try {
+                PerformanceTrace::Present(traceWidth, traceHeight, presenting.get(), traceSerial);
+            } catch (...) {
+                if (!PerformanceTrace::SessionStarted()) throw;
+            }
+        }
         TracyZone::MarkFrame();
         if (profile) reportPresents(waitedMs, inFlight);
         CheckFailure();

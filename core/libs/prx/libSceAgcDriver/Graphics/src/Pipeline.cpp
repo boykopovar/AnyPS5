@@ -70,7 +70,10 @@ bool LogicOpFormat(VkFormat format) {
         case VK_FORMAT_R16G16B16A16_UINT:
         case VK_FORMAT_R32_UINT:
         case VK_FORMAT_R32G32_UINT:
-        case VK_FORMAT_R32G32B32A32_UINT: return true;
+        case VK_FORMAT_R32G32B32A32_UINT:
+        case VK_FORMAT_R32_SINT:
+        case VK_FORMAT_R32G32_SINT:
+        case VK_FORMAT_R32G32B32A32_SINT: return true;
         default: return false;
     }
 }
@@ -408,6 +411,17 @@ void ValidateLineWidth(const Context& context, float width) {
     Require(granularity > 0.0f ? std::abs(steps - std::round(steps)) <= 1.0e-3f : width == low, "a line polygon mode needs a width the device supports: " + describe() + " is not a whole number of granularity steps from the range's low end");
 }
 
+float LinePrimitiveWidth(const Context& context, float width) {
+    if (width == 1.0f || !context.wideLines) return 1.0f;
+    const auto low = context.limits.lineWidthRange[0];
+    const auto high = context.limits.lineWidthRange[1];
+    const auto granularity = context.limits.lineWidthGranularity;
+    if (!(granularity > 0.0f)) return low;
+    const auto lastStep = std::floor((high - low) / granularity + 1.0e-3f);
+    const auto step = std::min(std::round((std::clamp(width, low, high) - low) / granularity), lastStep);
+    return std::min(low + step * granularity, high);
+}
+
 void ValidateViewport(const Context& context, const VkViewport& viewport) {
     Require(std::isfinite(viewport.minDepth) && std::isfinite(viewport.maxDepth), "non-finite viewport depth range");
     Require(context.depthRangeUnrestricted || (viewport.minDepth >= 0 && viewport.minDepth <= 1 && viewport.maxDepth >= 0 && viewport.maxDepth <= 1), "viewport depth outside [0, 1] requires VK_EXT_depth_range_unrestricted");
@@ -516,6 +530,10 @@ constexpr VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT PixelWave32Subg
 
 using ColorWriteMasks = std::array<VkColorComponentFlags, MaxColorWriteMasks>;
 
+bool blendsAlternateTarget(const State& state, std::size_t exportIndex) {
+    return state.blends[exportIndex].blendEnable && std::any_of(state.colors.begin(), state.colors.end(), [&](const ColorTarget& color) { return color.exportIndex == exportIndex && color.componentMapping == 0xecu; });
+}
+
 ColorWriteMasks channelWriteMasks(const State& state, std::span<const VkPipelineColorBlendAttachmentState> blends, bool secondChannel) {
     Require(blends.size() == state.blends.size() && blends.size() <= MaxColorWriteMasks, "color write masks disagree with the color attachments");
     ColorWriteMasks masks{};
@@ -523,7 +541,7 @@ ColorWriteMasks channelWriteMasks(const State& state, std::span<const VkPipeline
     for (std::size_t index = 0; index < blends.size(); ++index) {
         auto mask = blends[index].colorWriteMask;
         if (alternateAlpha) {
-            const bool split = index < state.colors.size() && state.colors[index].componentMapping == 0xecu && state.blends[index].blendEnable;
+            const bool split = blendsAlternateTarget(state, index);
             const VkColorComponentFlags green = VK_COLOR_COMPONENT_G_BIT;
             if (!split) mask = secondChannel ? 0u : mask;
             else mask &= secondChannel ? green : ~green;
@@ -867,6 +885,7 @@ PipelineLibraryPath libraryRefusal(const Context& context, const State& state, s
     if (state.stages.tessellation && !context.tessellationPipelineCache) return Path::TessellationWithoutCache;
     if (state.depthBiasPerFace) return Path::DepthBiasPerFace;
     if (state.rectList) return Path::RectList;
+    if (DrawsLinePrimitives(state)) return Path::LinePrimitives;
     if (BarycentricPatches(state, shaders)) return Path::BarycentricPatches;
     if (SplitsAlternateAlpha(state)) return Path::AlternateAlpha;
     if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->functionLdsBuffer; })) return Path::FunctionLdsBuffer;
@@ -1240,7 +1259,13 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
         Require(state.polygonMode == VK_POLYGON_MODE_FILL || context.fillModeNonSolid, "a point or line polygon mode needs the fillModeNonSolid feature");
         Require(state.polygonMode != VK_POLYGON_MODE_POINT || context.maintenance5, "a point polygon mode needs VK_KHR_maintenance5 for its one-pixel point size");
-        ValidateLineWidth(context, state.lineWidth);
+        const bool linePrimitives = DrawsLinePrimitives(state);
+        const auto lineWidth = linePrimitives ? LinePrimitiveWidth(context, state.lineWidth) : state.lineWidth;
+        if (!linePrimitives) ValidateLineWidth(context, state.lineWidth);
+        if (std::abs(lineWidth - state.lineWidth) > 1.0e-3f) {
+            static std::atomic<bool> reported{false};
+            if (!reported.exchange(true)) std::fprintf(stderr, "[gpu] lines of %g pixels are drawn %g pixels wide, the nearest width the device supports\n", state.lineWidth, lineWidth);
+        }
         raster.polygonMode = state.polygonMode;
         raster.rasterizerDiscardEnable = state.rasterizerDiscard ? VK_TRUE : VK_FALSE;
         if (renderOverride.forceWireframe) {
@@ -1261,7 +1286,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         raster.cullMode = renderOverride.disableCull ? VK_CULL_MODE_NONE : (state.depthBiasPerFace ? VK_CULL_MODE_BACK_BIT : state.cullMode);
         raster.frontFace = state.frontFace;
         raster.depthBiasEnable = depthBias;
-        raster.lineWidth = state.lineWidth;
+        raster.lineWidth = lineWidth;
         VkPipelineRasterizationConservativeStateCreateInfoEXT conservative{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT};
         conservative.conservativeRasterizationMode = state.conservativeRasterization;
         if (state.conservativeRasterization != VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT) {
@@ -1313,8 +1338,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             Require(!(state.depth && (state.depthWrite || (state.stencilTest && (!keepsStencil(state.stencilFront) || !keepsStencil(state.stencilBack))))) && !state.depthBiasPerFace, "blending into a two-channel color target with the alternate component order and a separate alpha blend from a draw that writes depth or stencil is not implemented");
             Require(!ShadersWriteMemory(shaders), "blending into a two-channel color target with the alternate component order and a separate alpha blend from a draw whose shaders write memory is not implemented");
             for (std::size_t index = 0; index < secondChannels.size(); ++index) {
-                const bool split = index < state.colors.size() && state.colors[index].componentMapping == 0xecu && state.blends[index].blendEnable;
-                if (!split) continue;
+                if (!blendsAlternateTarget(state, index)) continue;
                 secondChannels[index].srcColorBlendFactor = state.blends[index].srcAlphaBlendFactor;
                 secondChannels[index].dstColorBlendFactor = state.blends[index].dstAlphaBlendFactor;
                 secondChannels[index].colorBlendOp = state.blends[index].alphaBlendOp;
@@ -1582,7 +1606,10 @@ void Pipeline::Continue(CommandState& recording, const State& state, const State
         setLibraryState(recording, state);
         return;
     }
-    if (depthBias) recording.SetDepthBias(context, HostDepthBiasConstant(context, state.depth->format, state.depthBiasConstant), state.depthBiasClamp, state.depthBiasSlope);
+    if (depthBias) {
+        const auto constant = HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.depthBiasConstant);
+        recording.SetDepthBias(context, constant.value, state.depthBiasClamp, state.depthBiasSlope, constant.representation);
+    }
     if (!depthBounds) return;
     const auto [minDepthBounds, maxDepthBounds] = HostDepthBounds(context, state);
     recording.SetDepthBounds(context, minDepthBounds, maxDepthBounds);
@@ -1593,7 +1620,8 @@ void Pipeline::setLibraryState(CommandState& recording, const State& state) cons
     const auto [minDepthBounds, maxDepthBounds] = depthBounds ? HostDepthBounds(context, state) : std::pair{0.0f, 1.0f};
     recording.SetCullMode(context, overrideNoCull ? VK_CULL_MODE_NONE : state.cullMode);
     recording.SetFrontFace(context, state.frontFace);
-    recording.SetDepthBias(context, depthBias ? HostDepthBiasConstant(context, state.depth->format, state.depthBiasConstant) : 0.0f, depthBias ? state.depthBiasClamp : 0.0f, depthBias ? state.depthBiasSlope : 0.0f);
+    const auto constant = depthBias ? HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.depthBiasConstant) : DepthBiasConstant{0.0f, VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT};
+    recording.SetDepthBias(context, constant.value, depthBias ? state.depthBiasClamp : 0.0f, depthBias ? state.depthBiasSlope : 0.0f, constant.representation);
     if (dynamicDepthBiasEnable) recording.SetDepthBiasEnable(context, depthBias);
     recording.SetDepthBounds(context, minDepthBounds, maxDepthBounds);
     recording.SetDepthTestEnable(context, depth && state.depthTest && !overrideNoDepthTest);
@@ -1656,7 +1684,8 @@ void Pipeline::ContinueBackFaces(CommandState& recording, const State& state, co
     recording.BindPipeline(context, backFaces, dynamicSlots);
     setColorWriteMasks(recording, state, masked, false);
     setViewports(recording, state);
-    recording.SetDepthBias(context, HostDepthBiasConstant(context, state.depth->format, state.backDepthBiasConstant), state.depthBiasClamp, state.backDepthBiasSlope);
+    const auto constant = HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.backDepthBiasConstant);
+    recording.SetDepthBias(context, constant.value, state.depthBiasClamp, state.backDepthBiasSlope, constant.representation);
     if (depthBounds) {
         const auto [minDepthBounds, maxDepthBounds] = HostDepthBounds(context, state);
         recording.SetDepthBounds(context, minDepthBounds, maxDepthBounds);

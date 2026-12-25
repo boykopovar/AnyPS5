@@ -1034,14 +1034,16 @@ int APS5_VABI sceRudpPollCancel(int pollId) {
     if (poll == g_polls.end()) {
         return RUDP_ERROR_INVALID_POLL_ID;
     }
-    if (poll->second.waiters == 0) {
+    if (poll->second.waiters == 0 && poll->second.draining == 0) {
         poll->second.cancelPending = true;
         return 0;
     }
-    ++poll->second.cancels;
-    poll->second.draining += poll->second.waiters;
-    poll->second.waiters = 0;
-    g_polls_changed.NotifyAll();
+    if (poll->second.waiters > 0) {
+        ++poll->second.cancels;
+        poll->second.draining += poll->second.waiters;
+        poll->second.waiters = 0;
+        g_polls_changed.NotifyAll();
+    }
     g_polls_changed.Wait(lk, [pollId] {
         if (!g_inited) {
             return true;
