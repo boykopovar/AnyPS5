@@ -4572,6 +4572,17 @@ void cmaskTests() {
     largeSliced.context[0x31b] = (1u << 13u) | 1u;
     const auto largeSliceTarget = DecodeColorBuffer(largeSliced.context, 0);
     Require(largeSliceTarget.cmaskFastClear && largeSliceTarget.cmaskAddress == largeCmaskChainBase + 2u * CmaskLayout::Alignment && largeSliceTarget.cmaskBytes == 2u * CmaskLayout::Alignment && largeSliceTarget.cmaskSlice == 1u, "a slice of a multiblock fast-clear target did not step by the CMASK of a whole slice");
+    for (const auto& [attrib, samples, expected] : {std::tuple{0u, 1u, 0x100000ull}, std::tuple{0x12000u, 4u, 0x400000ull}}) {
+        auto sampledSliced = largeSliced;
+        sampledSliced.context[0x3b0] = (511u << 14u) | 511u;
+        sampledSliced.context[0x31d] = attrib;
+        sampledSliced.context[0x31b] = 0u;
+        const auto first = DecodeColorBuffer(sampledSliced.context, 0);
+        sampledSliced.context[0x31b] = (1u << 13u) | 1u;
+        const auto second = DecodeColorBuffer(sampledSliced.context, 0);
+        Require(first.samples == samples && second.samples == samples && second.cmaskFastClear, "a slice of a " + std::to_string(samples) + "-sample fast-clear array did not decode with its samples");
+        Require(second.surfaceAddress - first.surfaceAddress == expected, "slice 1 of a " + std::to_string(samples) + "-sample 512x512 4-byte color array starts " + std::to_string(second.surfaceAddress - first.surfaceAddress) + " bytes after slice 0, expected " + std::to_string(expected));
+    }
     auto mipmappedArray = mipmapped;
     mipmappedArray.context[0x3b8] = 0x0dc6c000u | 3u;
     const auto mipmappedArrayFirst = DecodeColorBuffer(mipmappedArray.context, 0);
