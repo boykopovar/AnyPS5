@@ -733,7 +733,8 @@ private:
     void noteGpuWrite(std::uint32_t first, std::uint32_t count);
     void keepGuestNewer(const std::vector<bool>& layers, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer);
     void releaseReadTraps(bool sharingPages);
-    bool sharesPagesWithReadTrap() const;
+    std::pair<std::uint64_t, std::uint64_t> cutStores(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer) const;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> newerPendingRanges(const std::vector<bool>& layers) const;
     void storeTrappedOverlaps(const char* reason);
     void storeLayers(const std::vector<bool>& layers);
     bool unchangedSinceBaseline(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;

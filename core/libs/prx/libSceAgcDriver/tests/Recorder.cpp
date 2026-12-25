@@ -11132,9 +11132,7 @@ bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
     return true;
 }
 
-std::uint8_t* neighborTrapPage = nullptr;
 std::uint8_t* lateGuestWrite = nullptr;
-bool trappedAtSnapshot = false;
 
 bool storeBesideLabelTrapTests(const Device& device, Recorder& recorder) {
     using namespace AgcDriver::GuestMemory;
@@ -11241,7 +11239,6 @@ bool storeBesideLabelTrapTests(const Device& device, Recorder& recorder) {
     };
     struct Hooks {
         ~Hooks() {
-            StorageTexture::SetStoreSnapshotHookForTest(nullptr);
             StorageTexture::SetStorePreparedHookForTest(nullptr);
         }
     } hooks;
@@ -11254,18 +11251,15 @@ bool storeBesideLabelTrapTests(const Device& device, Recorder& recorder) {
     const auto store = [&] { return StorageTexture::FlushPending(large.baseAddress, largeBytes, nullptr, "idle", PublishScope::None); };
     const auto guestWord = [&](std::size_t at) { return memory + at * unit + 0x8000; };
     const auto blocks = (0x800 + largeBytes + unit - 1) / unit;
-    neighborTrapPage = memory;
-    trappedAtSnapshot = false;
-    StorageTexture::SetStoreSnapshotHookForTest([](std::uint64_t, std::size_t) { trappedAtSnapshot = PageInaccessible(neighborTrapPage); });
     trapLabel(0x61, 0x40);
     for (std::size_t at = 0; at + 1 < blocks; ++at) std::memset(guestWord(at), 0x5a, 4);
     std::memset(memory + 0x800 + largeBytes - 4, 0x5a, 4);
     Require(PageInaccessible(memory), "the guest writes to the large image opened the trapped page");
     static_cast<void>(store());
+    Require(PageInaccessible(memory), "a store that stored nothing released the trap of a neighboring image");
     settle();
     Require(StorageTexture::FindPending(large.baseAddress, largeBytes) == nullptr, "a store whose blocks all belong to the CPU left the large image pending");
     Require(labelHolds(0x61), "a read of a label next to a store that stored nothing did not see its pending result");
-    Require(trappedAtSnapshot, "a store released the trap of a neighboring image before it knew that it stores anything");
     for (std::size_t at = 0; at + 1 < blocks; ++at) Require(std::count(guestWord(at), guestWord(at) + 4, std::uint8_t{0x5a}) == 4 && guestWord(at)[4] == 0x55, "a store whose blocks all belong to the CPU changed guest memory");
 
     static_cast<void>(largeImage->Refresh());
