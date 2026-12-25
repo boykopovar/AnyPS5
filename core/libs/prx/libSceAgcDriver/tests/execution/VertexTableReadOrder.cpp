@@ -276,16 +276,23 @@ void FinisherDecodeReadsBehindAQueuedStore() {
     std::vector<AgcDriver::Graphics::DecodeRead> reads;
     ShaderRecompiler::ShaderVertexStageInfo info;
     bool onFinisher = false;
+    const auto drains = DrawPipeline::Queue0().DecodeDrains();
+    const auto gate = Hold(BufferTable.data(), 16, [] {
+        BufferTable[0] = 0xd000u;
+        BufferTable[2] = 48u;
+    });
     DrawFinisher::Get().Enqueue([&] {
         onFinisher = DrawFinisher::OnFinisherThread();
-        info = DecodeBehindQueuedStore(BufferTable.data(), 16, [] {
-            BufferTable[0] = 0xd000u;
-            BufferTable[2] = 48u;
-        }, reads);
+        info = Decode(reads);
     });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (DrawFinisher::Busy() && DrawPipeline::Queue0().DecodeDrains() == drains && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool drained = DrawPipeline::Queue0().DecodeDrains() == drains + 1;
+    gate->release.store(true, std::memory_order_release);
     DrawFinisher::Get().Drain();
     check(onFinisher, "the decode did not run on the draw finisher");
     check(info.resources[0].fields[0] == 0xd000u && info.resources[0].fields[2] == 48u, "the draw finisher read the vertex buffer V# before the queued store into the vertex buffer table");
+    check(drained, "the decode on the draw finisher did not drain the pipeline for the queued store into the vertex buffer table");
     WaitEmpty();
 }
 
