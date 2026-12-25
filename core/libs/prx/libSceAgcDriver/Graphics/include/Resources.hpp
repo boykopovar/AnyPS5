@@ -26,6 +26,7 @@ public:
     // shadows of GuestBufferMemory) has no mapping and its bytes move by GPU copies alone.
     std::span<std::byte> Bytes();
     std::size_t Size() const { return size; }
+    VkDeviceSize AllocationBytes() const { return allocationBytes; }
     bool Mapped() const { return mapping != nullptr; }
     // Whether the CPU reads the mapping through its cache; reads of other host memory are very slow.
     bool HostCached() const { return (context.memory.memoryTypes[memoryType].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0; }
