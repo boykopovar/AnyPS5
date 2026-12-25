@@ -92,6 +92,7 @@ std::mutex s_mutex;
 std::condition_variable s_readyToRun;
 std::deque<std::function<void()>> s_currentIteration;
 std::deque<std::function<void()>> s_nextIteration;
+std::deque<std::function<void()>> s_dueTimers;
 bool s_pendingTasks = false;
 
 enum class Status { Clear, Stopping };
@@ -111,13 +112,14 @@ public:
         s_runningLoops.pop_back();
     }
 
-    bool StartIteration() {
+    bool StartIteration(std::deque<std::function<void()>>& firedTimers) {
         std::unique_lock<std::mutex> lock(s_mutex);
         s_readyToRun.wait(lock, [this] { return s_pendingTasks || !s_currentIteration.empty() || status == Status::Stopping; });
         if (status == Status::Stopping) return false;
         s_pendingTasks = false;
         s_currentIteration.insert(s_currentIteration.end(), std::make_move_iterator(s_nextIteration.begin()), std::make_move_iterator(s_nextIteration.end()));
         s_nextIteration.clear();
+        firedTimers = std::exchange(s_dueTimers, {});
         return true;
     }
 
@@ -145,6 +147,15 @@ void DispatchOnMainRunLoop(std::function<void()> task) {
     s_readyToRun.notify_all();
 }
 
+void FireTimerOnMainRunLoop(std::function<void()> timer) {
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        s_dueTimers.push_back(std::move(timer));
+        s_pendingTasks = true;
+    }
+    s_readyToRun.notify_all();
+}
+
 }  // namespace NKWebKit
 
 extern "C" {
@@ -156,7 +167,9 @@ void APS5_VABI WKRunLoopInitializeMain() {
 void APS5_VABI WKRunLoopRunMain() {
     if (!_ZN3WTF13isMainRunLoopEv()) NotImplemented_nid_no_patch("WKRunLoopRunMain: the run loop of another thread than the main thread");
     RunningLoop loop;
-    while (loop.StartIteration()) {
+    std::deque<std::function<void()>> firedTimers;
+    while (loop.StartIteration(firedTimers)) {
+        for (const auto& timer : firedTimers) timer();
         while (const auto task = TakeTask()) task();
     }
 }

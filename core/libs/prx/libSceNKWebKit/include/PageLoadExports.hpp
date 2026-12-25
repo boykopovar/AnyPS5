@@ -249,6 +249,8 @@ struct WKPageStateClientV0 {
     WKPageStateCallback didSwapWebProcesses;
 };
 
+using WKPagePostPresentationUpdateFunction = void (APS5_VABI*)(const void* error, void* context);
+
 extern "C" {
 
 const void* APS5_VABI WKContextGetApplicationCacheManager(const void* contextRef);
@@ -261,6 +263,7 @@ const void* APS5_VABI WKErrorCopyLocalizedDescription(const void* errorRef);
 std::int32_t APS5_VABI WKErrorGetErrorCode(const void* errorRef);
 const void* APS5_VABI WKFrameGetCertificateInfo(const void* frameRef);
 const void* APS5_VABI WKInspectorGetPage(const void* inspectorRef);
+void APS5_VABI WKPageCallAfterNextPresentationUpdate(const void* pageRef, void* context, WKPagePostPresentationUpdateFunction callback);
 const void* APS5_VABI WKPageGetBackForwardList(const void* pageRef);
 const void* APS5_VABI WKPageGetContext(const void* pageRef);
 const void* APS5_VABI WKPageGetFocusedFrame(const void* pageRef);

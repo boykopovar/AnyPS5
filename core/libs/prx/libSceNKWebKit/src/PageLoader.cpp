@@ -538,6 +538,26 @@ void PageLoader::StopLoading() {
     if (hasRunningProcess()) post(&PageLoader::webPageStopLoading);
 }
 
+void PageLoader::CallAfterNextPresentationUpdate(WKPagePostPresentationUpdateFunction callback, void* context) {
+    if (!hasRunningProcess()) {
+        const auto error = Make<Error>(u"", 0, u"", "");
+        return callback(error.Get(), context);
+    }
+    presentationCallback.emplace(callback, context);
+    FireTimerOnMainRunLoop([link = link] {
+        if (!link->page) return;
+        const auto protectedPage = Retained<Page>::Share(link->page);
+        protectedPage->loader->didPresent();
+    });
+}
+
+void PageLoader::didPresent() {
+    if (!presentationCallback) return;
+    const auto [callback, context] = *presentationCallback;
+    callback(nullptr, context);
+    presentationCallback.reset();
+}
+
 bool PageLoader::ShouldKeepCurrentBackForwardListItem(const BackForwardListItem& item) const {
     if (!loaderClient || !loaderClient->shouldKeepCurrentBackForwardListItemInList) return true;
     return loaderClient->shouldKeepCurrentBackForwardListItemInList(&page, &item, loaderClient->base.clientInfo);
@@ -567,6 +587,7 @@ void PageLoader::Close() {
     page.inspector->page = nullptr;
     if (page.backForwardList) static_cast<BackForwardList&>(*page.backForwardList).Detach();
     disconnectFrame();
+    presentationCallback.reset();
     endQuestions();
     loaderClient.reset();
     navigationClient = {};
@@ -763,6 +784,7 @@ void PageLoader::resetStateAfterProcessExited() {
         if (page.paginationMode) lostPagedDocument = true;
     }
     isAttachedToProcess = false;
+    presentationCallback.reset();
     page.activeDOMObjectsAndAnimationsSuspended = false;
     page.mainFrame = nullptr;
     page.focusedFrame = nullptr;

@@ -142,6 +142,7 @@ public:
     void LoadData(const std::vector<std::uint8_t>& data, const std::string& mimeType, const std::optional<std::u16string>& encoding, std::string baseURL, const char* function);
     void LoadAlternateHTML(const std::vector<std::uint8_t>& data, const std::optional<std::u16string>& encoding, std::string baseURL, const std::optional<std::string>& unreachableURL, const char* function);
     void StopLoading();
+    void CallAfterNextPresentationUpdate(WKPagePostPresentationUpdateFunction callback, void* context);
     bool ShouldKeepCurrentBackForwardListItem(const BackForwardListItem& item) const;
     void DidChangeBackForwardList(const Retained<BackForwardListItem>& added, std::vector<Retained<Object>> removed);
     void FocusMainFrame();
@@ -207,6 +208,7 @@ private:
     void didFinishDocumentLoad(const Load& load);
     void didReachLayoutMilestone();
     void didFinishLoad(const Load& load);
+    void didPresent();
     void didNavigateWithNavigationData(const Load& load);
     void didUpdateHistoryTitle(const Load& load);
     void didReceiveTitle(const std::u16string& title);
@@ -233,6 +235,7 @@ private:
     std::uint64_t lastNavigationID = 0;
     std::vector<Question> openQuestions;
     std::uint64_t lastQuestion = 0;
+    std::optional<std::pair<WKPagePostPresentationUpdateFunction, void*>> presentationCallback;
     bool isHandlingFailedLoad = false;
     bool isLoadingAlternateHTMLForFailedLoad = false;
 

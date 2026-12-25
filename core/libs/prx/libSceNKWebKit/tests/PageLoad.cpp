@@ -1645,6 +1645,67 @@ void TestContentQueries() {
     }
 }
 
+struct Presentation {
+    Scene& scene;
+    std::string name;
+    const Presentation* next = nullptr;
+
+    void Ask() const { WKPageCallAfterNextPresentationUpdate(scene.page, const_cast<Presentation*>(this), &Presented); }
+
+    static void APS5_VABI Presented(const void* error, void* context) {
+        const auto& presentation = *static_cast<const Presentation*>(context);
+        presentation.scene.Add(presentation.name + (error ? ErrorText(error) : ""));
+        if (presentation.next) presentation.next->Ask();
+    }
+};
+
+void APS5_VABI TaskRan(void* context) {
+    static_cast<Scene*>(context)->Add("task");
+}
+
+void TestPresentation() {
+    Scene scene("presentation");
+    const Presentation one{scene, "one"};
+    const Presentation two{scene, "two"};
+    const Presentation both{scene, "both", &one};
+    one.Ask();
+    RequireEvents(scene, "\none '' 0 '' ''");
+    scene.Load("<p>text");
+    scene.Turn();
+    scene.TakeEvents();
+
+    one.Ask();
+    RequireEvents(scene, "");
+    scene.Turn();
+    RequireEvents(scene, "\none");
+    WKRunLoopCallOnMainThread(&TaskRan, &scene);
+    one.Ask();
+    two.Ask();
+    scene.Turn();
+    RequireEvents(scene, "\ntwo\ntask");
+    both.Ask();
+    scene.Turn();
+    RequireEvents(scene, "\nboth");
+    one.Ask();
+    scene.Turn();
+    RequireEvents(scene, "\none");
+
+    one.Ask();
+    WKPageTerminate(scene.page);
+    scene.TakeEvents();
+    two.Ask();
+    scene.Turn();
+    RequireEvents(scene, "\ntwo '' 0 '' ''");
+    scene.Load("<p>text");
+    scene.Turn();
+    scene.TakeEvents();
+    one.Ask();
+    WKPageClose(scene.page);
+    two.Ask();
+    scene.Turn();
+    RequireEvents(scene, "\ntwo '' 0 '' ''");
+}
+
 std::string LivePages() {
     WKContextStatistics statistics{9, 9, 9};
     WKContextGetGlobalStatistics(&statistics);
@@ -2986,6 +3047,7 @@ int main() {
     TestRelatedPages();
     TestContentQueries();
     TestReleaseWithOpenQuestions();
+    TestPresentation();
     TestFrameHandles();
     TestTerminate();
     TestCallsWhileAPageWaitsForAProcess();

@@ -197,6 +197,10 @@ const void* APS5_VABI WKViewGetPage(const void* viewRef) {
     return NKWebKit::Cast<NKWebKit::View>(viewRef, __func__)->page.Get();
 }
 
+void APS5_VABI WKPageCallAfterNextPresentationUpdate(const void* pageRef, void* context, WKPagePostPresentationUpdateFunction callback) {
+    NKWebKit::PageLoader::OfMutable(pageRef, __func__).CallAfterNextPresentationUpdate(callback, context);
+}
+
 const void* APS5_VABI WKPageGetBackForwardList(const void* pageRef) {
     return NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__)->backForwardList.Get();
 }

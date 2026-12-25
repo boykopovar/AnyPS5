@@ -206,7 +206,6 @@ int APS5_VABI WKOpenPanelParametersCopyCapture();
 int APS5_VABI WKOpenPanelParametersGetMediaCaptureType();
 int APS5_VABI WKPageBeginPrinting();
 int APS5_VABI WKPageBlurFocusedNode();
-int APS5_VABI WKPageCallAfterNextPresentationUpdate();
 int APS5_VABI WKPageCenterSelectionInVisibleArea();
 int APS5_VABI WKPageClearSelection();
 int APS5_VABI WKPageComputePagesForPrinting();
