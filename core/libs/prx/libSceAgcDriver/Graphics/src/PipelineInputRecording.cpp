@@ -34,7 +34,7 @@ struct TargetFlag {
     bool ShaderRecompiler::SpirvTarget::*member;
 };
 
-constexpr std::array<TargetFlag, 14> targetFlags{{
+constexpr std::array<TargetFlag, 15> targetFlags{{
     {"pixelWave32Subgroups", &ShaderRecompiler::SpirvTarget::pixelWave32Subgroups},
     {"robustBufferAccess2", &ShaderRecompiler::SpirvTarget::robustBufferAccess2},
     {"exactRobustLoads", &ShaderRecompiler::SpirvTarget::exactRobustLoads},
@@ -44,6 +44,7 @@ constexpr std::array<TargetFlag, 14> targetFlags{{
     {"deviceAtomicWorkgroupMemoryBarriers", &ShaderRecompiler::SpirvTarget::deviceAtomicWorkgroupMemoryBarriers},
     {"meshWindowBuffer", &ShaderRecompiler::SpirvTarget::meshWindowBuffer},
     {"float16HostNans", &ShaderRecompiler::SpirvTarget::float16HostNans},
+    {"float16FusedFma", &ShaderRecompiler::SpirvTarget::float16FusedFma},
     {"meshInlineFunctions", &ShaderRecompiler::SpirvTarget::meshInlineFunctions},
     {"spannedShuffleThroughMemory", &ShaderRecompiler::SpirvTarget::spannedShuffleThroughMemory},
     {"spannedUnreachableStays", &ShaderRecompiler::SpirvTarget::spannedUnreachableStays},
