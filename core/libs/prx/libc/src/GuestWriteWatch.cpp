@@ -2096,6 +2096,7 @@ public:
         for (const auto& [hostBegin, hostEnd] : _hostWrites)
             if (hostBegin < last && first < hostEnd) return false;
         if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& other) { return other.first < last && first < other.last; })) return false;
+        GuestArena::WindowsMappings::Get().OpenNotices(first, last);
         if (!readWrite(first, last)) return false;
         if (!protect(first, last, PAGE_NOACCESS)) {
             protect(first, last, PAGE_READWRITE);

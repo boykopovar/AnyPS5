@@ -170,7 +170,14 @@ bool brokenSource(WriteBumpSource source) {
     return broken[static_cast<std::size_t>(source)];
 }
 
+std::atomic<WriteNoticeListener> noticeListener{nullptr};
+
+void notifyListener(std::uint64_t address, std::uint64_t bytes, WriteBumpSource source) {
+    if (const auto listener = noticeListener.load(std::memory_order_acquire); listener != nullptr && bytes != 0) listener(address, bytes, source);
+}
+
 void bumpSubscriptions(std::uint64_t address, std::uint64_t bytes, WriteBumpSource source) {
+    notifyListener(address, bytes, source);
     auto& index = Index();
     if (bytes == 0 || index.live.load(std::memory_order_acquire) == 0 || brokenSource(source)) return;
     static const bool timed = std::getenv("APS5_PROFILE_DRAW") != nullptr;
@@ -232,6 +239,10 @@ void releaseSubscription(WriteSubscription* subscription) {
     delete subscription;
 }
 
+}
+
+void SetWriteNoticeListener(WriteNoticeListener listener) {
+    noticeListener.store(listener, std::memory_order_release);
 }
 
 bool WriteIndexEnabled() {
@@ -1163,9 +1174,14 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
                 std::fprintf(stderr, "[query] 0x%llx range 0x%zx: base 0x%llx size 0x%llx state 0x%lx protect 0x%lx type 0x%lx %.0f us gen %llu from +0x%llx\n", static_cast<unsigned long long>(cursor), bytes, reinterpret_cast<unsigned long long>(memory.BaseAddress), static_cast<unsigned long long>(memory.RegionSize), memory.State, memory.Protect, memory.Type, us, static_cast<unsigned long long>(GuestAllocations::GuestAllocationsGeneration_nid_postfix()), ModuleOffset(__builtin_return_address(0)));
             }
         }
-        const auto base = reinterpret_cast<std::uintptr_t>(memory.BaseAddress);
+        auto base = reinterpret_cast<std::uintptr_t>(memory.BaseAddress);
         if (memory.RegionSize > std::numeric_limits<std::uintptr_t>::max() - base || base + memory.RegionSize <= cursor) return false;
-        const auto regionEnd = base + memory.RegionSize;
+        auto regionEnd = base + memory.RegionSize;
+        if (memory.Type == MEM_PRIVATE && memory.Protect == PAGE_READONLY) {
+            constexpr std::uintptr_t guestPage = 0x4000;
+            base = std::max(base, cursor & ~(guestPage - 1));
+            regionEnd = std::min(regionEnd, (cursor & ~(guestPage - 1)) + guestPage);
+        }
         std::uint32_t logicalProtection = memory.Protect;
         GuestArena::GuestArenaProtection_nid_postfix(cursor, &logicalProtection);
         const auto protection = logicalProtection & 0xffu;
@@ -2189,6 +2205,7 @@ struct WriteTracker {
         }
         if (cpu) leaf.cpuBlocks[block % LeafBlocks] = stampGeneration;
         if (stored) bumpSubscriptions(blockBegin(block), WriteBlockBytes, kind == StampKind::Driver ? WriteBumpSource::Driver : WriteBumpSource::Cpu);
+        else notifyListener(blockBegin(block), WriteBlockBytes, WriteBumpSource::Cpu);
     }
 };
 

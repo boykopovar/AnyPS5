@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PushChannel.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
@@ -330,11 +331,16 @@ public:
     void IdleRemaps() {
         GuestBlock block;
         const auto target = Target(block);
+        AgcDriver::PushSubscription notices;
+        notices.Hold(target.address, target.address + 4096u);
         for (unsigned cycle = 0; cycle < 32; ++cycle) {
+            static_cast<void>(notices.TakeProducerWrites());
             {
                 std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
                 Require(MultisampleTargetView(context, target) != VK_NULL_HANDLE, "an idle MSAA target has no view");
             }
+            const auto writes = notices.TakeProducerWrites();
+            Require(std::any_of(writes.begin(), writes.end(), [&](const AgcDriver::PushProducerWrite& write) { return write.begin <= target.address && target.address < write.end && write.producer != nullptr; }), "drawing into an MSAA target gave no notice over its color memory");
             Sync();
             block.Unmap();
             if (cycle != 31) block.Map();

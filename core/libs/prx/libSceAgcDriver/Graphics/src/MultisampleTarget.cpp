@@ -20,6 +20,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTextureLayout.hpp"
 #include "IntermediateRepresentation/IrMetadata/BufferFormat.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PushChannel.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
@@ -472,8 +473,19 @@ public:
         context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, destinationStage, 0, 0, nullptr, 0, nullptr, 1, &toGeneral);
     }
 
+    void PushContent() const {
+        if (!PushChannel::Live()) return;
+        PushChannel::NoteProducerWrite(target.address, target.address + guardedColorBytes(target), this);
+    }
+
+    void NoteContent() {
+        ++contents;
+        PushContent();
+    }
+
     void makeStorable(Recorder& recorder) {
         if ((usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0) return;
+        PushContent();
         const auto storable = allocate(usage | VK_IMAGE_USAGE_STORAGE_BIT, storageFlags);
         const auto source = image;
         recordToGeneral(recorder.Commands(PassBreak::Copy), storable.image);
@@ -542,7 +554,7 @@ public:
         });
         cleared = clear;
         drawn = false;
-        ++contents;
+        NoteContent();
     }
 
     void Recreate(const ColorTarget& use) {
@@ -559,7 +571,7 @@ public:
         const auto initial = initialDccClear(use, true);
         cleared = initial;
         drawn = false;
-        ++contents;
+        NoteContent();
         recordCommands(context, [&](VkCommandBuffer commands, Recorder* recorder) {
             RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
             const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -611,7 +623,7 @@ public:
         });
         storageWritten = true;
         drawn = true;
-        ++contents;
+        NoteContent();
         return selectedView;
     }
 
@@ -759,6 +771,7 @@ public:
             }
         });
         active->store(false, std::memory_order_release);
+        PushContent();
     }
 
     void NoteMetadataFill(std::uint64_t fillAddress, std::size_t fillBytes, std::uint32_t pattern) {
@@ -1356,6 +1369,10 @@ std::shared_mutex& guardedMutex() {
     return mutex;
 }
 
+void noteRetired(const GuardedRange& range) {
+    PushChannel::NoteProducerWrite(range.address, range.address + range.bytes, range.active.get());
+}
+
 std::vector<GuardedRange>& guarded() {
     static std::vector<GuardedRange> ranges;
     return ranges;
@@ -1487,11 +1504,15 @@ RetiredGpuOwners retireGuarded(std::uintptr_t address, std::size_t bytes, bool r
             }
             if (replaced && overlaps) {
                 range.active->store(false, std::memory_order_release);
+                noteRetired(range);
                 if (!range.metadataValid) retired.emplace_back(range.address, range.address + range.bytes);
                 return true;
             }
             if (range.address < address || range.address - address > bytes || range.bytes > bytes - (range.address - address)) return false;
-            if (!range.metadataValid) range.active->store(false, std::memory_order_release);
+            if (!range.metadataValid) {
+                range.active->store(false, std::memory_order_release);
+                noteRetired(range);
+            }
             return true;
         });
         const auto stale = std::erase_if(guarded(), [&](const auto& range) {
@@ -1608,6 +1629,7 @@ std::size_t retireTargetsOver(std::uint64_t address, std::size_t bytes) {
     for (const auto& target : targets()) {
         if (!target->active->load(std::memory_order_acquire) || !footprintOverlaps(*target, address, bytes)) continue;
         target->active->store(false, std::memory_order_release);
+        target->PushContent();
         ++retired;
     }
     return retired;
@@ -2007,6 +2029,7 @@ bool TakeMultisampledSingleClear(std::span<const std::uint32_t> code, std::span<
     const auto resource = DecodeTextureResource(words);
     if (resource.samples < 2) return false;
     NoteMultisampledSingleClear(resource, clear->color);
+    if (PushChannel::Live()) PushChannel::NoteProducerWrite(resource.baseAddress, resource.baseAddress + SurfaceGuestBytes(resource), nullptr);
     return true;
 }
 
@@ -2168,7 +2191,7 @@ SampleOrderTarget MultisampleTargetOrderTarget(const Context& context, const Col
     TargetsLock lock;
     auto& found = acquire(context, target);
     found.drawn = true;
-    ++found.contents;
+    found.NoteContent();
     return {found.image, found.OrderView(), found.orderFormat, target.extent, target.samples, SampleOrderMethod::Storage, found.shared_from_this()};
 }
 
@@ -2178,7 +2201,7 @@ VkImageView MultisampleTargetView(const Context& context, const ColorTarget& tar
     TargetsLock lock;
     auto& acquired = acquire(context, target);
     acquired.drawn = true;
-    ++acquired.contents;
+    acquired.NoteContent();
     if (image != nullptr) *image = acquired.image;
     return acquired.View(target.format);
 }
@@ -2189,7 +2212,7 @@ VkImageView MultisampleTargetView(const Context& context, const ColorTarget& tar
     TargetsLock lock;
     auto& acquired = acquire(context, target);
     acquired.drawn = true;
-    ++acquired.contents;
+    acquired.NoteContent();
     owner = acquired.shared_from_this();
     if (image != nullptr) *image = acquired.image;
     return acquired.View(target.format);
@@ -2203,7 +2226,7 @@ bool RepeatMultisampleTargetView(const Context& context, const ColorTarget& targ
     auto* existing = acquireExisting(context, target, static_cast<const MultisampleTarget*>(owner.get()), image);
     if (existing == nullptr || existing->View(target.format) != view) return false;
     existing->drawn = true;
-    ++existing->contents;
+    existing->NoteContent();
     return true;
 }
 
@@ -2333,6 +2356,7 @@ static void publishTargetColor(const Context& context, const ColorTarget& target
         {
             std::unique_lock lock(guardedMutex());
             owner->active->store(false, std::memory_order_release);
+            owner->PushContent();
             std::erase_if(guarded(), [&](const auto& range) { return range.active == owner->active; });
             guardedGeneration().fetch_add(1, std::memory_order_release);
             anyGuarded().store(!guarded().empty(), std::memory_order_release);
@@ -2694,6 +2718,7 @@ bool MultisampledColorFillAbsorbs(std::uint64_t address, std::size_t bytes, std:
     for (const auto& target : targets()) {
         VkClearColorValue clear{};
         if (!target->active->load(std::memory_order_acquire) || target->target.address != address || MultisampledColorBytes(target->target) != bytes || !MultisampledFillClearColor(target->target, pattern, clear)) continue;
+        target->PushContent();
         absorbed = holdHostOnly(*target) || absorbed;
     }
     return absorbed;
@@ -2703,6 +2728,7 @@ void NoteColorMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32
     TargetsLock lock;
     for (const auto& target : targets()) {
         if (!target->active->load(std::memory_order_acquire)) continue;
+        if (footprintOverlaps(*target, address, bytes)) target->PushContent();
         target->NoteFill(address, bytes, pattern);
         if (target->htileBytes != 0 && address < target->htileAddress + target->htileBytes && target->htileAddress < address + bytes) {
             const auto clear = htileClearFill(target->target, htileRead(pattern, target->target.elementBytes));
@@ -2810,6 +2836,9 @@ void ClaimMultisampleTargetMemory(std::uint64_t address, std::uint64_t bytes) {
     std::vector<std::shared_ptr<std::atomic<bool>>> retired;
     for (const auto& range : guarded()) {
         if (memoryBacked(range) && std::find(retired.begin(), retired.end(), range.active) == retired.end()) retired.push_back(range.active);
+    }
+    for (const auto& range : guarded()) {
+        if (std::find(retired.begin(), retired.end(), range.active) != retired.end()) noteRetired(range);
     }
     for (const auto& active : retired) active->store(false, std::memory_order_release);
     if (std::erase_if(guarded(), [&](const auto& range) { return std::find(retired.begin(), retired.end(), range.active) != retired.end(); }) != 0u) guardedGeneration().fetch_add(1, std::memory_order_release);
@@ -2999,6 +3028,9 @@ void checkMultisampleColorRead(std::uint64_t address, std::size_t bytes, const c
         if (!canRetire(range)) refuse(range);
         retired.push_back(range.active);
     }
+    for (const auto& range : guarded()) {
+        if (std::find(retired.begin(), retired.end(), range.active) != retired.end()) noteRetired(range);
+    }
     for (const auto& active : retired) active->store(false, std::memory_order_release);
     if (std::erase_if(guarded(), [&](const auto& range) { return std::find(retired.begin(), retired.end(), range.active) != retired.end(); }) != 0) guardedGeneration().fetch_add(1, std::memory_order_release);
     if (!retired.empty()) moveGuardSpans();
@@ -3013,6 +3045,9 @@ void RequireNoMultisampleColorTarget(std::uint64_t address, std::size_t bytes, c
 
 void RetireMultisampleColorTarget(const std::shared_ptr<std::atomic<bool>>& active) {
     std::unique_lock lock(guardedMutex());
+    for (const auto& range : guarded()) {
+        if (range.active == active) noteRetired(range);
+    }
     active->store(false, std::memory_order_release);
     if (std::erase_if(guarded(), [&](const auto& range) { return range.active == active; }) != 0u) guardedGeneration().fetch_add(1, std::memory_order_release);
     anyGuarded().store(!guarded().empty(), std::memory_order_release);
@@ -3029,6 +3064,9 @@ void RetireMultisampleColorTargetsOnFmaskWrite(std::uint64_t address, std::size_
         if (std::find(retired.begin(), retired.end(), range.active) == retired.end()) retired.push_back(range.active);
     }
     if (retired.empty()) return;
+    for (const auto& range : guarded()) {
+        if (std::find(retired.begin(), retired.end(), range.active) != retired.end()) noteRetired(range);
+    }
     for (const auto& active : retired) active->store(false, std::memory_order_release);
     std::erase_if(guarded(), [&](const auto& range) {
         if (std::find(retired.begin(), retired.end(), range.active) == retired.end()) return false;
