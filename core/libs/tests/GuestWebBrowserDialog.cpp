@@ -138,16 +138,24 @@ void RequireHostPages() {
     Require(noticeAfter(open));
     Require(launcher.Count() == 3 && confirmation.Count() == 3);
     confirmation.available = true;
+    confirmation.blocking = true;
+    std::thread first([&] { Require(sceWebBrowserDialogOpen(&param) == 0); });
+    confirmation.WaitUntilAsked(4);
+    Require(!noticeAfter(open));
+    Require(launcher.Count() == 3 && confirmation.Count() == 4);
+    confirmation.Release();
+    first.join();
+    Require(launcher.Count() == 4 && confirmation.Count() == 4);
 
     SetOpenUrls("always");
     launcher.result = false;
     Require(noticeAfter(open));
-    Require(launcher.Count() == 4);
+    Require(launcher.Count() == 5);
     launcher.result = true;
 
     const auto refused = [&] {
         Require(noticeAfter(open));
-        Require(launcher.Count() == 4 && confirmation.Count() == 3);
+        Require(launcher.Count() == 5 && confirmation.Count() == 4);
     };
     param.size = sizeof(param) - 8;
     refused();
@@ -163,14 +171,14 @@ void RequireHostPages() {
     }
     param.url = longest.c_str();
     Require(!noticeAfter(open));
-    Require(launcher.Count() == 5 && launcher.launched.back() == longest);
+    Require(launcher.Count() == 6 && launcher.launched.back() == longest);
 
     param.url = page.c_str();
     for (std::size_t attempt = 0; attempt < OPEN_URL_MAX_ATTEMPTS; ++attempt) Require(sceWebBrowserDialogOpen(&param) == 0);
-    Require(launcher.Count() == 5 + OPEN_URL_MAX_ATTEMPTS);
+    Require(launcher.Count() == 6 + OPEN_URL_MAX_ATTEMPTS);
     Require(sceWebBrowserDialogOpen(&param) == 0);
     Require(sceSystemServiceLaunchWebBrowser(page.c_str()) == static_cast<int>(0x8002002Du));
-    Require(launcher.Count() == 5 + OPEN_URL_MAX_ATTEMPTS);
+    Require(launcher.Count() == 6 + OPEN_URL_MAX_ATTEMPTS);
 
     SetOpenUrls(nullptr);
     SystemServiceSetUrlHandlers_nid_no_patch(nullptr, nullptr, nullptr);

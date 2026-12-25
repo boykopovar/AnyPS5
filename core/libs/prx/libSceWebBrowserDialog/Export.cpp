@@ -90,7 +90,7 @@ OpenUrlGateOutcome OpenPageOnHost(const void* param, const char* caller) {
 
 void ShowPage(const void* param, const char* caller) {
     const OpenUrlGateOutcome outcome = OpenPageOnHost(param, caller);
-    if (outcome == OpenUrlGateOutcome::Launched || outcome == OpenUrlGateOutcome::Declined) return;
+    if (outcome == OpenUrlGateOutcome::Launched || outcome == OpenUrlGateOutcome::Declined || outcome == OpenUrlGateOutcome::Busy) return;
     PsnDialogNoticeOffer_nid_postfix(PsnDialogNoticeKind::GenericFeature);
 }
 
