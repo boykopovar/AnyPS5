@@ -202,6 +202,32 @@ void TestStableSortAcrossChunks() {
                 "sortArray chunks: duplicate keys keep their order and the tag payload survives chunked shifts");
 }
 
+struct LargeItem {
+    std::int32_t key;
+    std::int32_t tag;
+    unsigned char padding[4992];
+};
+
+std::int32_t APS5_VABI CompareLargeKeys(const void*, const void* left, const void* right) {
+    const std::int32_t a = static_cast<const LargeItem*>(left)->key;
+    const std::int32_t b = static_cast<const LargeItem*>(right)->key;
+    return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+void TestLargeItems() {
+    LargeItem items[6] = {};
+    for (std::int32_t index = 0; index < 6; ++index) {
+        items[index].key = 6 - index;
+        items[index].tag = index;
+    }
+    std::int32_t status = 0;
+    uprv_sortArray_nid_postfix(items, 6, sizeof(LargeItem), CompareLargeKeys, nullptr, 1, &status);
+    Require(status == 0, "sortArray large items: a valid call succeeds");
+    for (std::int32_t index = 0; index < 6; ++index)
+        Require(items[index].key == index + 1 && items[index].tag == 5 - index,
+                "sortArray large items: the stable order and payload survive the one-item chunk path");
+}
+
 }
 
 int main() {
@@ -210,6 +236,7 @@ int main() {
     TestStableSortOfNineOrMoreItems();
     TestNonStableQuicksortOrdersKeys();
     TestStableSortAcrossChunks();
+    TestLargeItems();
     TestUnreadableStatus();
     TestUnwritableStatus();
     TestGuardedArray();
