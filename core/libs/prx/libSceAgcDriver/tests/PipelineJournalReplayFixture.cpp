@@ -75,6 +75,6 @@ int main() {
               << ShaderRecompiler::RuntimeAbi::Version << ' '
               << AgcDriver::Graphics::PipelineJournalSourceVersion() << ' '
               << device->PipelineJournalFingerprint() << ' '
-              << AgcDriver::Graphics::PipelineJournalFileFormat() << '\n';
+              << AgcDriver::Graphics::PipelineJournalFileFormat << '\n';
     std::cout << "journal other front end " << WriteOtherFrontEnd(AgcDriver::Graphics::PipelineJournalPath()).string() << '\n';
 }

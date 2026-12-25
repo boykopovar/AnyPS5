@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -65,10 +66,13 @@ struct Counters {
 };
 
 [[nodiscard]] std::uint64_t SourceVersion();
+[[nodiscard]] std::vector<std::byte> SwitchKey(const std::function<const char*(const char*)>& environment);
+[[nodiscard]] std::string PipelineJournalName();
 [[nodiscard]] std::uint64_t SourceVersionFor(const NanSpeculationConfig& speculation, bool exactF32);
 [[nodiscard]] std::uint64_t SourceVersionFor(std::uint64_t finalStepVersion, const NanSpeculationConfig& speculation, bool exactF32);
 [[nodiscard]] std::uint64_t FrontVersion();
 [[nodiscard]] std::uint64_t BuildVersion();
+[[nodiscard]] std::uint64_t BuildVersionFor(std::uint64_t sourceVersion, std::uint64_t frontVersion);
 
 void BuildKey(const RecompileRequest& request, std::uint32_t hostSubgroupSize, std::vector<std::byte>& key);
 

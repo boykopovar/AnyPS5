@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestSamplerResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -117,7 +118,6 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
     // ANISO_BIAS only tune how many anisotropic taps the hardware takes; the host filter picks its own.
     static_cast<void>(perfMip);
     static_cast<void>(perfZ);
-    static_cast<void>(truncCoord);
     static_cast<void>(anisoThreshold);
     static_cast<void>(anisoBias);
     const auto reductionMode = toVkReductionMode(filterMode);
@@ -174,6 +174,7 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
     result.minLod = minLod;
     result.maxLod = maxLod;
     result.lodBias = toSignedLodBias(lodBiasRaw);
+    result.truncCoord = truncCoord;
     result.borderColor = border;
     if (border == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT) result.customBorderColor = *tableColor;
     result.reductionMode = reductionMode;
@@ -230,7 +231,7 @@ std::array<std::uint32_t, 4> PinnedLodSamplerWords(std::span<const std::uint32_t
 
 std::optional<std::array<std::uint32_t, 4>> SingleLevelSamplerWords(std::span<const std::uint32_t, 4> words, bool singleLevelImage, bool mipmappedImage) {
     const auto filters = words[2];
-    if (((filters >> 29u) & 1u) == 0 || !singleLevelImage || (!isAnisoFilter((filters >> 20u) & 3u) && !isAnisoFilter((filters >> 22u) & 3u))) return std::nullopt;
+    if (ShaderRecompiler::GcnGuestShaders() || ((filters >> 29u) & 1u) == 0 || !singleLevelImage || (!isAnisoFilter((filters >> 20u) & 3u) && !isAnisoFilter((filters >> 22u) & 3u))) return std::nullopt;
     Require(!mipmappedImage, "guest sampler with ANISO_OVERRIDE is paired with both single-level and mipmapped images in one draw, which is not implemented");
     return std::array<std::uint32_t, 4>{words[0], words[1], filters & ~((2u << 20u) | (2u << 22u)), words[3]};
 }

@@ -83,7 +83,7 @@ static_assert(fieldCount<ShaderRecompiler::DescriptorBinding>() == 31, "Descript
 constexpr std::uint32_t FileMagic = 0x4c4a5041u;
 // Bumped when the recipe codec, CanonicalPipelineState or the store key change in a way the
 // layout guards above do not catch (a field renumbered or reinterpreted at the same size).
-constexpr std::uint32_t FileFormat = 24u;
+static_assert(PipelineRecipeFormat == 23u && PipelineJournalFileFormat == 24u, "journal records store a recipe without its version: raise PipelineJournalFileFormat with PipelineRecipeFormat");
 constexpr std::uint32_t ModuleRecord = 1u;
 constexpr std::uint32_t GraphicsRecord = 2u;
 constexpr std::uint32_t ComputeRecord = 3u;
@@ -550,7 +550,7 @@ std::uint64_t journalVersion() {
 }
 
 FileHeader currentHeader(std::uint64_t device) {
-    return {FileMagic, FileFormat, ShaderRecompiler::RuntimeAbi::Version, 0u, journalVersion(), device};
+    return {FileMagic, PipelineJournalFileFormat, ShaderRecompiler::RuntimeAbi::Version, 0u, journalVersion(), device};
 }
 
 bool isCurrentHeader(const FileHeader& header, std::uint64_t device) {
@@ -1016,7 +1016,7 @@ public:
     }
 
     bool Run(std::function<void()> work, std::size_t bytes) {
-        if (path.empty()) return false;
+        if (!work || path.empty()) return false;
         {
             std::lock_guard lock(mutex);
             if (mismatched.load(std::memory_order_relaxed)) return false;
@@ -1100,8 +1100,8 @@ private:
         if (error) throw std::filesystem::filesystem_error("cannot resolve the pipeline journal directory", directory, error);
         directory = native;
 #endif
-        path = directory / "pipelines.journal";
-        lockPath = directory / "pipelines.journal.lock";
+        path = directory / ShaderRecompiler::ShaderDiskCache::PipelineJournalName();
+        lockPath = directory / (ShaderRecompiler::ShaderDiskCache::PipelineJournalName() + ".lock");
         maxBytes = configured("APS5_PIPELINE_JOURNAL_MAX_MIB", 1024u, std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
         Libc::StartHostThread([this] { run(); }).detach();
     }
@@ -1916,9 +1916,11 @@ State CanonicalPipelineState(const State& state) {
     return canonical;
 }
 
-bool GeneratedPipelineStage(const State& state, ShaderRecompiler::ShaderStage stage) {
+bool GeneratedPipelineStage(const State& state, std::span<const CompiledShader> shaders, ShaderRecompiler::ShaderStage stage) {
     using Stage = ShaderRecompiler::ShaderStage;
-    return (state.rectList && (stage == Stage::TessellationControl || stage == Stage::TessellationEvaluation)) || stage == Stage::Geometry;
+    if (stage == Stage::Geometry) return true;
+    const bool tessellation = stage == Stage::TessellationControl || stage == Stage::TessellationEvaluation;
+    return tessellation && (state.rectList || BarycentricPatches(state, shaders));
 }
 
 GraphicsPipelineRecipe MakeGraphicsPipelineRecipe(const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) {
@@ -1926,7 +1928,7 @@ GraphicsPipelineRecipe MakeGraphicsPipelineRecipe(const State& state, const Vert
     recipe.attachmentLayout = attachmentLayout;
     for (const auto& shader : shaders) {
         Require(shader.program != nullptr, "missing compiled shader");
-        recipe.stages.push_back({shader.stage, shader.program->Identity(), shader.pushConstantOffset, GeneratedPipelineStage(state, shader.stage)});
+        recipe.stages.push_back({shader.stage, shader.program->Identity(), shader.pushConstantOffset, GeneratedPipelineStage(state, shaders, shader.stage)});
     }
     recipe.vertexInput = vertexInput;
     recipe.mainLayoutKey.assign(resources.mainKey.begin(), resources.mainKey.end());
@@ -1975,10 +1977,6 @@ std::uint64_t PipelineJournalSourceVersion() {
     return journalVersion();
 }
 
-std::uint32_t PipelineJournalFileFormat() {
-    return FileFormat;
-}
-
 std::filesystem::path PipelineJournalPath() {
     return Journal::Instance().Path();
 }
@@ -2022,7 +2020,6 @@ static std::filesystem::path NativeJournalPath(const std::filesystem::path& path
 namespace {
 
 struct ComputeJournalScan {
-    std::uint64_t sourceVersion = 0;
     bool complete = false;
     std::vector<JournalComputePipeline> pipelines;
 };
@@ -2038,9 +2035,9 @@ ComputeJournalScan readComputeJournal(const std::filesystem::path& path, bool sa
     FileHeader header{};
     file.read(reinterpret_cast<char*>(&header), sizeof(header));
     Require(file.gcount() == sizeof(header) && header.magic == FileMagic, "not a pipeline journal");
-    Require(header.format == FileFormat && header.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && (!sameSourceVersion || header.sourceVersion == journalVersion()), "the pipeline journal was written by another build");
+    Require(header.format == PipelineJournalFileFormat && header.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && (!sameSourceVersion || header.sourceVersion == journalVersion()), "the pipeline journal was written by another build");
     std::map<ShaderRecompiler::PipelineIdentity, JournalComputePipeline> modules;
-    std::set<std::pair<ShaderRecompiler::PipelineIdentity, bool>> finished;
+    std::map<std::pair<ShaderRecompiler::PipelineIdentity, bool>, std::set<std::uint64_t>> finished;
     auto cursor = padded(sizeof(FileHeader));
     bool validRecords = true;
     for (; cursor <= size && size - cursor >= sizeof(RecordHeader);) {
@@ -2070,21 +2067,22 @@ ComputeJournalScan readComputeJournal(const std::filesystem::path& path, bool sa
             Reader reader(recipeBytes(payload));
             const ShaderRecompiler::PipelineIdentity identity{reader.U64(), reader.U64()};
             const bool pushConstants = reader.Bool();
-            if (reader.Done()) finished.emplace(identity, pushConstants);
+            if (reader.Done()) finished[{identity, pushConstants}].insert(ShaderRecompiler::ShaderDiskCache::BuildVersionFor(header.sourceVersion, frontTag(payload)));
         } else if (record.kind == ComputeRecord) {
             validRecords = false;
         }
         cursor = padded(payloadOffset + record.payloadBytes);
     }
-    ComputeJournalScan result{header.sourceVersion, validRecords && cursor == size, {}};
-    for (const auto& [identity, pushConstants] : finished) {
-        const auto module = modules.find(identity);
+    ComputeJournalScan result{validRecords && cursor == size, {}};
+    for (const auto& [key, buildVersions] : finished) {
+        const auto module = modules.find(key.first);
         if (module == modules.end()) {
             result.complete = false;
             continue;
         }
         result.pipelines.push_back(module->second);
-        result.pipelines.back().pushConstants = pushConstants;
+        result.pipelines.back().pushConstants = key.second;
+        result.pipelines.back().buildVersions.assign(buildVersions.begin(), buildVersions.end());
     }
     return result;
 }
@@ -2097,7 +2095,7 @@ std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::files
     return std::move(scan.pipelines);
 }
 
-std::optional<JournalComputeRecipes> ReadJournalComputeRecipes(const std::filesystem::path& path) {
+std::optional<std::vector<JournalComputePipeline>> ReadJournalComputeRecipes(const std::filesystem::path& path) {
     try {
 #ifdef _WIN32
         std::error_code error;
@@ -2106,12 +2104,9 @@ std::optional<JournalComputeRecipes> ReadJournalComputeRecipes(const std::filesy
 #else
         const auto& native = path;
 #endif
-        const auto scan = readComputeJournal(native, false);
+        auto scan = readComputeJournal(native, false);
         if (!scan.complete) return std::nullopt;
-        JournalComputeRecipes recipes{scan.sourceVersion, {}};
-        recipes.keys.reserve(scan.pipelines.size());
-        for (const auto& pipeline : scan.pipelines) recipes.keys.emplace_back(pipeline.identity, pipeline.pushConstants);
-        return recipes;
+        return std::move(scan.pipelines);
     } catch (const std::exception&) {
         return std::nullopt;
     }

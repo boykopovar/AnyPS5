@@ -23,7 +23,8 @@ static_assert(sizeof(Header) == 32);
 constexpr std::streamoff MaxJournalBytes = 1024ll * 1024 * 1024;
 
 void StageJournal(std::istream& input, const Header& header, std::streamoff size, const std::filesystem::path& directory) {
-    const auto staging = directory / "pipelines.journal.tmp";
+    const auto name = ShaderRecompiler::ShaderDiskCache::PipelineJournalName();
+    const auto staging = directory / (name + ".tmp");
     try {
         std::ofstream output(staging, std::ios::binary);
         if (!output.write(reinterpret_cast<const char*>(&header), sizeof(header))) throw std::runtime_error("could not write staged journal");
@@ -37,7 +38,7 @@ void StageJournal(std::istream& input, const Header& header, std::streamoff size
         if (input.peek() != std::char_traits<char>::eof() || !input.eof() || input.bad()) throw std::runtime_error("journal size changed or read failed");
         output.close();
         if (!output) throw std::runtime_error("could not write staged journal");
-        std::filesystem::rename(staging, directory / "pipelines.journal");
+        std::filesystem::rename(staging, directory / name);
     } catch (...) {
         std::error_code error;
         std::filesystem::remove(staging, error);
@@ -122,7 +123,7 @@ int run(int argc, TChar** argv) {
         input.seekg(0);
         input.read(reinterpret_cast<char*>(&header), sizeof(header));
         if (!input || header.magic != 0x4c4a5041u || header.abi != ShaderRecompiler::RuntimeAbi::Version) throw std::runtime_error("journal header/runtime ABI mismatch");
-        if (header.format != AgcDriver::Graphics::PipelineJournalFileFormat()) throw std::runtime_error("journal format mismatch");
+        if (header.format != AgcDriver::Graphics::PipelineJournalFileFormat) throw std::runtime_error("journal format mismatch");
         if (header.source != AgcDriver::Graphics::PipelineJournalSourceVersion()) throw std::runtime_error("journal source version mismatch");
         if (!std::filesystem::create_directories(root)) throw std::runtime_error("private cache root already exists");
         discardUnstagedCache = true;

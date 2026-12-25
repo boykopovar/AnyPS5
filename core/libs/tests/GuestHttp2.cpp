@@ -427,7 +427,8 @@ int main(int argc, char** argv) {
         Http2AsyncOption bad_option = option;
         bad_option.equeue = -1;
         Require(sceHttp2SendRequestAsync(failed, nullptr, 0, &bad_option, nullptr) == 0);
-        Require(Throws([&] { sceHttp2WaitAsync(failed, &result, nullptr, nullptr); }));
+        Require(sceHttp2WaitAsync(failed, &result, nullptr, nullptr) == 0);
+        Require(result.req_id == failed && result.result == static_cast<int>(0x80431063));
         Require(sceHttp2SendRequestAsync(failed, nullptr, 0, nullptr, nullptr) == 0);
         std::uint32_t zero_timeout = 0;
         Http2AsyncResult polled{};

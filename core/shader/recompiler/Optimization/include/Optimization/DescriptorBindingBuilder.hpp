@@ -10,6 +10,7 @@
 namespace ShaderRecompiler {
 
 std::uint32_t PointFilteredSamplerWord(std::uint32_t word0, std::uint32_t filter);
+DescriptorKind DescriptorKindForBinding(DescriptorBindingKind kind);
 struct PreparedDescriptorBinding {
     DescriptorBinding descriptor;
     std::vector<std::uint32_t> resources;
