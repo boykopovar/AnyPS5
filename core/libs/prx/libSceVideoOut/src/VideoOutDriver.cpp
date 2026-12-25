@@ -827,14 +827,18 @@ void CountVblank_nid_no_patch(VideoOutConfig& cfg, std::uint64_t dueNanos) {
     cfg.vblankStatus.reserved = instant.tsc;
 }
 
-void TakeVblankForFlip_nid_no_patch(VideoOutConfig& cfg, std::uint64_t readyNanos, std::uint64_t nowNanos) {
-    cfg.lastFlipVblank = cfg.vblankStatus.count;
-    const auto shownNanos = readyNanos <= cfg.vblankClockNanos ? cfg.vblankClockNanos : nowNanos;
+void StampFlip_nid_no_patch(VideoOutConfig& cfg, std::uint64_t readyNanos, std::uint64_t vblankNanos, std::uint64_t nowNanos) {
+    const auto shownNanos = readyNanos <= vblankNanos ? vblankNanos : nowNanos;
     cfg.flipClockNanos = shownNanos > cfg.flipClockNanos ? shownNanos : std::max(cfg.flipClockNanos, nowNanos);
 }
 
+void TakeVblankForFlip_nid_no_patch(VideoOutConfig& cfg, std::uint64_t readyNanos, std::uint64_t nowNanos) {
+    cfg.lastFlipVblank = cfg.vblankStatus.count;
+    StampFlip_nid_no_patch(cfg, readyNanos, cfg.vblankClockNanos, nowNanos);
+}
+
 void VideoOutDriver::vblankEnd(std::uint64_t tick, std::uint64_t lateNanos) {
-    const auto dueNanos = KernelGuestClockNanos_nid_no_patch() - lateNanos;
+    const auto dueNanos = KernelGuestClockNanosAgo_nid_no_patch(lateNanos);
     std::lock_guard lock(mutex);
     for (const auto& cfg : contexts) {
         if (!cfg) continue;
@@ -945,7 +949,7 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
     require(req.gpuComplete, "flip submitted before GPU completion");
     finishFlipLocked(req);
     const auto sequence = req.cfg->flipStatus.count;
-    const auto processTimeUs = req.cfg->flipStatus.processTime;
+    const auto processTimeUs = sceKernelGetProcessTime();
     timing.Mark("notify_game");
     const bool mainOutput = req.cfg->busType == VIDEO_OUT_BUS_TYPE_MAIN;
     lock.unlock();
@@ -996,7 +1000,7 @@ void VideoOutDriver::completeSlaveFlip(FlipRequest& req, bool shown) {
         return;
     }
     require(req.ready && req.generation == req.cfg->generation, "stale or incomplete slave flip request");
-    req.cfg->flipClockNanos = std::max(req.cfg->flipClockNanos, KernelGuestClockNanos_nid_no_patch());
+    StampFlip_nid_no_patch(*req.cfg, req.readyClockNanos, req.captor->shownClockNanos, KernelGuestClockNanos_nid_no_patch());
     finishFlipLocked(req);
 }
 
@@ -1032,6 +1036,7 @@ void VideoOutDriver::settleCapturedFlips(FlipRequest& captor) {
     {
         std::lock_guard lock(captor.cfg->mutex);
         shown = captor.flipped;
+        captor.capture->shownClockNanos = captor.cfg->flipClockNanos;
     }
     int pending = FlipCapture::Pending;
     captor.capture->state.compare_exchange_strong(pending, shown ? FlipCapture::Shown : FlipCapture::NotShown);

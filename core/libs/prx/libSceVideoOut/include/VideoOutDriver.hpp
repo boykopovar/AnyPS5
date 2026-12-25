@@ -211,6 +211,7 @@ struct VideoOutConfig {
 };
 
 void CountVblank_nid_no_patch(VideoOutConfig& cfg, std::uint64_t dueNanos);
+void StampFlip_nid_no_patch(VideoOutConfig& cfg, std::uint64_t readyNanos, std::uint64_t vblankNanos, std::uint64_t nowNanos);
 void TakeVblankForFlip_nid_no_patch(VideoOutConfig& cfg, std::uint64_t readyNanos, std::uint64_t nowNanos);
 
 struct FlipQueue;
@@ -218,6 +219,7 @@ struct FlipQueue;
 struct FlipCapture {
     enum State : int { Pending, Shown, NotShown };
     std::atomic<int> state = Pending;
+    std::uint64_t shownClockNanos = 0;
 };
 
 struct FlipRequest final : AgcDriver::IFlipRequest, std::enable_shared_from_this<FlipRequest> {

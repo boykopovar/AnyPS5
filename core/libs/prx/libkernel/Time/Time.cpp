@@ -16,6 +16,7 @@
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
@@ -133,9 +134,17 @@ struct GuestDeadlineWatch {
     GuestDeadlineWatch* next = nullptr;
 };
 
+struct EndedPause {
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    std::uint64_t pausedBefore = 0;
+};
+
 struct GuestClockPause {
     std::mutex mutex;
     unsigned depth = 0;
+    std::array<EndedPause, 64> ended{};
+    std::size_t endedCount = 0;
     GuestDeadlineWatch* deadlines = nullptr;
     std::atomic<std::uint64_t> sequence{0};
     std::atomic<bool> paused{false};
@@ -344,8 +353,11 @@ extern "C" void KernelResumeGuestClock_nid_no_patch() {
     auto& pause = ClockPause();
     std::lock_guard lock(pause.mutex);
     if (pause.depth == 0 || --pause.depth != 0) return;
+    const auto pausedBefore = pause.pausedNanos.load();
+    const auto now = RawMonotonicNanos();
+    pause.ended[pause.endedCount++ % pause.ended.size()] = {pause.pausedAt.load() + pausedBefore, now, pausedBefore};
     pause.sequence.fetch_add(1);
-    pause.pausedNanos.store(RawMonotonicNanos() - pause.pausedAt.load());
+    pause.pausedNanos.store(now - pause.pausedAt.load());
     pause.pausedTicks.store(OrderedTsc() - pause.pausedAtTicks.load());
     pause.paused.store(false);
     pause.sequence.fetch_add(1);
@@ -354,6 +366,24 @@ extern "C" void KernelResumeGuestClock_nid_no_patch() {
 
 extern "C" std::uint64_t KernelGuestClockNanos_nid_no_patch() {
     return PausedRawMonotonicNanos();
+}
+
+extern "C" std::uint64_t KernelGuestClockNanosAgo_nid_no_patch(std::uint64_t hostNanos) {
+    if (!PauseEnabled()) return RawMonotonicNanos() - hostNanos;
+    auto& pause = ClockPause();
+    std::lock_guard lock(pause.mutex);
+    const auto at = RawMonotonicNanos() - hostNanos;
+    auto paused = pause.pausedNanos.load();
+    if (pause.depth != 0 && at >= pause.pausedAt.load() + paused) return pause.pausedAt.load();
+    for (std::size_t newest = 0; newest < std::min(pause.endedCount, pause.ended.size()); ++newest) {
+        const auto& ended = pause.ended[(pause.endedCount - 1 - newest) % pause.ended.size()];
+        if (at >= ended.end) break;
+        paused = ended.pausedBefore;
+        if (at < ended.begin) continue;
+        paused += at - ended.begin;
+        break;
+    }
+    return at - paused;
 }
 
 extern "C" std::uint64_t KernelGuestClockPausedNanos_nid_no_patch() {

@@ -1776,6 +1776,8 @@ void testFlipMaster() {
     check(waitFor(mainCfg, 1, 20), "the first master flip did not complete");
     check(waitFor(overlayCfg, 1, 11), "the newest overlay slave flip did not complete with the master flip");
     check(waitFor(subCfg, 1, 30), "the sub slave flip did not complete with the master flip");
+    check(status(overlayCfg).processTime == status(mainCfg).processTime, "an overlay slave flip that was ready before the master flip's vblank carries another time than the master flip");
+    check(status(subCfg).processTime == status(mainCfg).processTime, "a sub slave flip that was ready before the master flip's vblank carries another time than the master flip");
 
     check(sceVideoOutSubmitFlip(overlayHandle, blank, slaveMode, 12) == 0, "a later overlay slave flip was not accepted");
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
