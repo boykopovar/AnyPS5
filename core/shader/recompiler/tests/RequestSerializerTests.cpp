@@ -1,4 +1,5 @@
 #include "ControlFlow/RequestSerializer.hpp"
+#include "PipelineSpecialization.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1435,7 +1436,7 @@ void VerifyTargetBlendFlags() {
         Require(serializer.Serialize(replay.request) == encoded);
         const bool moved = flags != 0u;
         auto bytes = DecodeBase64(encoded);
-        Require(bytes[4] == (moved ? 83u : 68u));
+        Require(bytes[4] == (moved ? 96u : 68u));
         if (!moved) continue;
         for (const std::uint8_t older : {68u, 69u}) {
             bytes[4] = older;
@@ -1451,6 +1452,10 @@ void VerifyTargetBlendFlags() {
         request.target.bindlessImages = true;
         const auto both = serializer.Deserialize(serializer.Serialize(request));
         Require(both.request.gcnGuestShaders == true && both.request.target.bindlessImages && both.request.context.pixel->targetMerges[0].blend == merge.blend);
+        request.target.descriptorLimits = ShaderRecompiler::DescriptorTargetLimits{1u << 20u, 1u << 19u};
+        const auto limited = serializer.Serialize(request);
+        Require(ShaderRecompiler::RequestSerializer::Version(limited) == 96u && serializer.Deserialize(limited).request.target.descriptorLimits.has_value() == ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true));
+        Require(serializer.Serialize(serializer.Deserialize(limited).request) == limited);
     }
 }
 
@@ -1620,8 +1625,76 @@ void VerifyBindlessGcnGuestShaders() {
     }
 }
 
+void VerifyDescriptorLimits() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    const bool writesLimits = PipelineSpecialization::RuntimeDescriptorFields(true);
+    constexpr std::size_t limitBytes = 24u * sizeof(std::uint32_t) + sizeof(std::uint64_t);
+    const DescriptorTargetLimits limits{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u, 0x00f0e0d0c0b0a090ull};
+    std::vector<std::uint8_t> limitTail;
+    for (std::uint32_t value = 1u; value <= 24u; ++value) {
+        for (std::uint32_t byte = 0u; byte < 4u; ++byte) limitTail.push_back(static_cast<std::uint8_t>(value >> (8u * byte)));
+    }
+    for (std::uint32_t byte = 0u; byte < 8u; ++byte) limitTail.push_back(static_cast<std::uint8_t>(limits.missingPlaceholderHeaps >> (8u * byte)));
+    for (const bool heap : {false, true}) {
+        for (const bool fragmentSubgroups : {false, true}) {
+            for (const auto gcn : {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+                RecompileRequest request{};
+                request.context.convertedSamples = true;
+                request.target.windowSelects = true;
+                request.target.splitWaveGroups = true;
+                request.target.bindlessImages = heap;
+                request.target.bindlessFragmentSubgroups = fragmentSubgroups;
+                request.gcnGuestShaders = gcn;
+                const bool heapOptions = heap || !fragmentSubgroups;
+                const auto plain = serializer.Serialize(request);
+                Require(RequestSerializer::Version(plain) == (heapOptions ? (gcn ? 82u : 74u) : (gcn ? 69u : 68u)));
+                Require(!serializer.Deserialize(plain).request.target.descriptorLimits.has_value());
+                request.target.descriptorLimits = limits;
+                const auto captured = serializer.Serialize(request);
+                Require(writesLimits ? RequestSerializer::Version(captured) == DescriptorLimitsRequestVersion : captured == plain);
+                auto bytes = DecodeBase64(plain);
+                if (heapOptions) bytes.resize(bytes.size() - 2u);
+                if (gcn) bytes.pop_back();
+                bytes[4] = DescriptorLimitsRequestVersion;
+                bytes.push_back(gcn ? (*gcn ? 2u : 1u) : 0u);
+                bytes.push_back(heap ? 1u : 0u);
+                bytes.push_back(fragmentSubgroups ? 1u : 0u);
+                bytes.insert(bytes.end(), limitTail.begin(), limitTail.end());
+                if (writesLimits) Require(captured == EncodeBase64(bytes));
+                const auto replay = serializer.Deserialize(EncodeBase64(bytes));
+                Require(replay.request.target.descriptorLimits == request.target.descriptorLimits && replay.request.gcnGuestShaders == gcn);
+                Require(replay.request.target.bindlessImages == heap && replay.request.target.bindlessFragmentSubgroups == fragmentSubgroups);
+                Require(replay.request.context.convertedSamples && replay.request.target.windowSelects && replay.request.target.splitWaveGroups);
+                Require(serializer.Serialize(replay.request) == captured);
+                for (std::size_t missing = 1u; missing <= limitBytes; missing += 4u) {
+                    auto truncated = bytes;
+                    truncated.resize(truncated.size() - missing);
+                    bool rejected = false;
+                    try {
+                        static_cast<void>(serializer.Deserialize(EncodeBase64(truncated)));
+                    } catch (const std::runtime_error& error) {
+                        rejected = std::string_view(error.what()) == "RequestSerializer: truncated data";
+                    }
+                    Require(rejected);
+                }
+            }
+        }
+    }
+    RecompileRequest mesh{};
+    mesh.shader.stage = ShaderStage::Mesh;
+    mesh.target.descriptorLimits = limits;
+    mesh.graphics.emplace();
+    mesh.graphics->mesh = MeshConfiguration{4u, 21u, 63u, 64u, 21u, 64u, 256u, 0u, 12u, 3u, 5u};
+    const auto encoded = serializer.Serialize(mesh);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(replay.request.graphics.has_value() && replay.request.graphics->mesh.has_value() && replay.request.graphics->mesh->verticesPerPrimitive == 5u);
+    Require(serializer.Serialize(replay.request) == encoded);
+}
+
 int main() {
     VerifyTargetBlendFlags();
+    VerifyDescriptorLimits();
     VerifyBindlessGcnGuestShaders();
     VerifyBindlessTargetFlags();
     VerifyGcnGuestShadersOption();
