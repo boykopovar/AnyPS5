@@ -217,6 +217,10 @@ void PadInput::openStatus(int slot) {
     if (controller == nullptr || SDL_GameControllerGetType(controller) != SDL_CONTROLLER_TYPE_PS5) return;
     const char* path = SDL_GameControllerPath(controller);
     if (path == nullptr) return;
+    if (std::strncmp(path, "/dev/input/", 11) == 0) {
+        APS5_LOG_ERR("Pad: SDL reads the DualSense in slot %d through %s and not through hidraw, so it has no touchpad, light bar or trigger effects", slot, path);
+        return;
+    }
     slots[slot].statusHid = SDL_hid_open_path(path, 0);
     if (slots[slot].statusHid == nullptr) {
         APS5_LOG_ERR("Pad: could not open the DualSense trigger state report (slot %d): %s", slot, SDL_GetError());
@@ -482,19 +486,20 @@ void PadInput::showMouseModeStatus() const {
     AgcDriverPadStatusMouseMode_nid_postfix(shortcut, keyboardMouse.MouseMode());
 }
 
-PadInputState PadInput::sampleController(int slot) const {
+PadInputState PadInput::sampleController(int slot) {
     PadInputState result;
     if (slot < 0 || slot >= PAD_MAX_CONTROLLERS) return result;
     SDL_GameController* controller = slots[slot].controller;
     if (controller == nullptr) return result;
     const auto type = SDL_GameControllerGetType(controller);
-    const bool hasPlayStationLayout = type == SDL_CONTROLLER_TYPE_PS4 || type == SDL_CONTROLLER_TYPE_PS5;
+    const bool hasTouchpadButton = (type == SDL_CONTROLLER_TYPE_PS4 || type == SDL_CONTROLLER_TYPE_PS5)
+        && SDL_GameControllerHasButton(controller, SDL_CONTROLLER_BUTTON_TOUCHPAD) == SDL_TRUE;
     bool touchpadButtonPressed = false;
     for (std::size_t index = 0; index < DefaultControllerButtons.size(); ++index) {
         const auto source = static_cast<SDL_GameControllerButton>(index);
-        const auto defaultButton = source == SDL_CONTROLLER_BUTTON_BACK && hasPlayStationLayout
+        const auto defaultButton = source == SDL_CONTROLLER_BUTTON_BACK && hasTouchpadButton
             ? Pad::PadButton::None : DefaultControllerButtons[index];
-        const auto button = appliedMapping->controllerButtons[index].value_or(defaultButton);
+        const auto button = appliedMapping->ControllerButton(slot, index).value_or(defaultButton);
         if (button == Pad::PadButton::None || SDL_GameControllerGetButton(controller, source) == 0) continue;
         result.buttons |= static_cast<std::uint32_t>(button);
         touchpadButtonPressed |= button == Pad::PadButton::TouchPad && source != SDL_CONTROLLER_BUTTON_TOUCHPAD;
@@ -505,7 +510,7 @@ PadInputState PadInput::sampleController(int slot) const {
     std::uint8_t analogR2 = 0;
     for (std::size_t index = 0; index < DefaultControllerAxes.size(); ++index) {
         const auto axis = static_cast<SDL_GameControllerAxis>(index);
-        const auto target = appliedMapping->controllerAxes[index].value_or(DefaultControllerAxes[index]);
+        const auto target = appliedMapping->ControllerAxis(slot, index).value_or(DefaultControllerAxes[index]);
         const int value = SDL_GameControllerGetAxis(controller, axis);
         if (target.stick) {
             auto& current = stickAxes[static_cast<std::size_t>(*target.stick)];
@@ -529,12 +534,13 @@ PadInputState PadInput::sampleController(int slot) const {
     if (result.analogButtonsL2 != 0) result.buttons |= static_cast<std::uint32_t>(Pad::PadButton::L2);
     if (result.analogButtonsR2 != 0) result.buttons |= static_cast<std::uint32_t>(Pad::PadButton::R2);
 
-    const auto stick = [&stickAxes](Pad::StickAxis xAxis, Pad::StickAxis yAxis, int deadzonePercent) {
+    const auto stick = [&stickAxes](Pad::StickAxis xAxis, Pad::StickAxis yAxis, int deadzonePercent, double saturationPercent) {
         return Pad::StickWithDeadzone(static_cast<std::int16_t>(stickAxes[static_cast<std::size_t>(xAxis)]),
-            static_cast<std::int16_t>(stickAxes[static_cast<std::size_t>(yAxis)]), deadzonePercent);
+            static_cast<std::int16_t>(stickAxes[static_cast<std::size_t>(yAxis)]), deadzonePercent, saturationPercent);
     };
-    const auto left = stick(Pad::StickAxis::LeftX, Pad::StickAxis::LeftY, keyboardMouse.Configuration().settings.leftStickDeadzonePercent);
-    const auto right = stick(Pad::StickAxis::RightX, Pad::StickAxis::RightY, keyboardMouse.Configuration().settings.rightStickDeadzonePercent);
+    const auto& settings = appliedMapping->settings;
+    const auto left = stick(Pad::StickAxis::LeftX, Pad::StickAxis::LeftY, settings.leftStickDeadzonePercent, settings.leftStickSaturationPercent);
+    const auto right = stick(Pad::StickAxis::RightX, Pad::StickAxis::RightY, settings.rightStickDeadzonePercent, settings.rightStickSaturationPercent);
     result.sticks = {left[0], left[1], right[0], right[1]};
     switch (type) {
         case SDL_CONTROLLER_TYPE_PS5: result.deviceKind = 1; break;
@@ -561,7 +567,8 @@ PadInputState PadInput::sampleController(int slot) const {
             result.touch[finger].y = static_cast<std::uint16_t>(std::clamp(y, 0.0f, 1.0f) * (kTouchPadHeight - 1));
         }
     }
-    if (touchpadButtonPressed && !result.touch[0].active && !result.touch[1].active) {
+    slots[slot].touchFromButton = touchpadButtonPressed && !result.touch[0].active && !result.touch[1].active;
+    if (slots[slot].touchFromButton) {
         result.touch[0] = {true, kTouchPadWidth / 2, kTouchPadHeight / 2, 0};
     }
     return result;
@@ -737,12 +744,14 @@ PadInputState PadInput::handOff(int slot, PadInputState state) {
 
 void PadInput::publish(std::uint64_t frame, int slot) {
     if (slot < 0 || slot >= PAD_MAX_CONTROLLERS) return;
+    auto controller = slots[slot].state;
+    if (slots[slot].touchFromButton && (slots[slot].heldThroughCapture & static_cast<std::uint32_t>(Pad::PadButton::TouchPad)) != 0) controller.touch = {};
     if (slot == 0) {
-        const auto composed = port0.Connected() ? keyboardMouse.Compose(slots[0].state) : PadInputState{};
+        const auto composed = port0.Connected() ? keyboardMouse.Compose(controller) : PadInputState{};
         const auto state = handOff(0, composed);
         PadPublishInput_nid_postfix(state);
         if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr) VideoOutTelemetry::EmitPadIfChanged(*telemetry, telemetryFilter, frame, state);
     } else {
-        PadPublishInputForPort_nid_postfix(slot, handOff(slot, slots[slot].state));
+        PadPublishInputForPort_nid_postfix(slot, handOff(slot, controller));
     }
 }
