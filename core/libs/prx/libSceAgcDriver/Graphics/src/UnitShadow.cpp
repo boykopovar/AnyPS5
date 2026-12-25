@@ -14,12 +14,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 
 namespace AgcDriver::Graphics {
@@ -28,7 +30,7 @@ namespace {
 
 constexpr std::uint64_t UnitBytes = 65536;
 constexpr std::size_t ReasonCount = static_cast<std::size_t>(PublishReason::Count);
-constexpr const char* ReasonNames[ReasonCount] = {"hook", "region", "indirect", "copy-src", "copy-dst", "fill", "fill-clear", "label", "keys", "scanout", "validate", "upload", "tail", "evict", "retire", "teardown", "address", "other"};
+constexpr const char* ReasonNames[ReasonCount] = {"hook", "region", "indirect", "copy-src", "copy-dst", "fill", "fill-clear", "label", "keys", "scanout", "validate", "upload", "tail", "evict", "retire", "teardown", "address", "other", "unwatched"};
 
 std::uint64_t BudgetBytes(const Context& context) {
     static const char* text = std::getenv("APS5_UNIT_SHADOW_MIB");
@@ -516,6 +518,36 @@ void verifyPublished(const UnitShadow& shadow, const std::vector<SlabCopies>& co
     }
 }
 
+bool appendProduced(const UnitShadow& shadow, std::uint64_t unit, std::vector<SlabCopies>& copies, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::uint64_t& bytes) {
+    const auto& slab = shadow.slabs[static_cast<std::size_t>(unit / SlabUnits())];
+    const auto [unitBegin, unitEnd] = shadow.UnitRange(unit);
+    bool copied = false;
+    for (const auto& [from, to] : shadow.produced[unit]) {
+        const auto begin = std::max(unitBegin, shadow.UnitBegin(unit) + from);
+        const auto end = std::min(unitEnd, shadow.UnitBegin(unit) + to);
+        if (end <= begin) continue;
+        const VkBufferCopy region{(unit - slab->firstUnit) * UnitBytes + (begin - shadow.UnitBegin(unit)), begin - shadow.importBase + shadow.importLead, end - begin};
+        if (!copies.empty() && copies.back().slab == slab && copies.back().regions.back().dstOffset + copies.back().regions.back().size == region.dstOffset) {
+            copies.back().regions.back().size += region.size;
+            ranges.back().second = end;
+        } else {
+            if (copies.empty() || copies.back().slab != slab) copies.push_back({slab, {}});
+            copies.back().regions.push_back(region);
+            ranges.emplace_back(begin, end);
+        }
+        bytes += end - begin;
+        copied = true;
+    }
+    return copied;
+}
+
+void noteUnwatchedStore(std::uint64_t bytes, std::uint64_t address) {
+    static std::atomic<std::uint64_t> stores{0};
+    const auto count = stores.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (!std::has_single_bit(count)) return;
+    std::fprintf(stderr, "[shadow] #%llu: %llu KiB of a store at 0x%llx went from their slab into guest memory at once: the memory left the write watch during the store\n", static_cast<unsigned long long>(count), static_cast<unsigned long long>(bytes / 1024), static_cast<unsigned long long>(address));
+}
+
 std::atomic<std::uint64_t> publishesInProgress{0};
 
 class PublishInProgress {
@@ -575,24 +607,7 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
                 ++ended;
                 continue;
             }
-            const auto [unitBegin, unitEnd] = shadow->UnitRange(unit);
-            bool copied = false;
-            for (const auto& [from, to] : shadow->produced[unit]) {
-                const auto begin = std::max(unitBegin, shadow->UnitBegin(unit) + from);
-                const auto end = std::min(unitEnd, shadow->UnitBegin(unit) + to);
-                if (end <= begin) continue;
-                const VkBufferCopy region{(unit - slab->firstUnit) * UnitBytes + (begin - shadow->UnitBegin(unit)), begin - shadow->importBase + shadow->importLead, end - begin};
-                if (!copies.empty() && copies.back().slab == slab && copies.back().regions.back().dstOffset + copies.back().regions.back().size == region.dstOffset) {
-                    copies.back().regions.back().size += region.size;
-                    ranges.back().second = end;
-                } else {
-                    if (copies.empty() || copies.back().slab != slab) copies.push_back({slab, {}});
-                    copies.back().regions.push_back(region);
-                    ranges.emplace_back(begin, end);
-                }
-                bytes += end - begin;
-                copied = true;
-            }
+            const bool copied = appendProduced(*shadow, unit, copies, ranges, bytes);
             shadow->published[unit] = 1;
             ++ended;
             if (!copied) continue;
@@ -1042,16 +1057,23 @@ std::vector<ShadowRun> ShadowSources(const Context& context, const HostImport& i
 }
 
 void MarkShadowed(const HostImport& import, std::span<const ShadowedRange> ranges, std::uint64_t generation) {
-    if (!UnitShadowEnabled() || ranges.empty() || generation == 0) return;
+    if (!UnitShadowEnabled() || ranges.empty()) return;
+    const bool watched = generation != 0;
+    std::optional<PublishInProgress> inProgress;
+    if (!watched) inProgress.emplace();
     auto& registry = Registry();
+    std::shared_ptr<UnitShadow> shadow;
+    std::vector<SlabCopies> copies;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> stored;
+    std::uint64_t storedBytes = 0;
     std::uint64_t bytes = 0;
     std::uint64_t lost = 0;
     {
         std::lock_guard lock(registry.mutex);
-        const auto shadow = find(registry, import);
+        shadow = find(registry, import);
         if (shadow == nullptr) return;
         const auto present = Recorder::Presents();
-        bool turnedLive = false;
+        bool changesLive = false;
         for (const auto& [begin, end, slab] : ranges) {
             if (end <= begin) continue;
             bytes += end - begin;
@@ -1066,19 +1088,27 @@ void MarkShadowed(const HostImport& import, std::span<const ShadowedRange> range
                 const auto from = static_cast<std::uint32_t>(std::max(begin, shadow->UnitBegin(unit)) - shadow->UnitBegin(unit));
                 const auto to = static_cast<std::uint32_t>(std::min(end, shadow->UnitBegin(unit + 1)) - shadow->UnitBegin(unit));
                 auto& produced = shadow->produced[unit];
-                if (!shadow->Live(unit)) {
-                    ++shadow->liveUnits;
-                    turnedLive = true;
-                    produced.clear();
-                }
+                const bool live = shadow->Live(unit);
+                if (!live) produced.clear();
                 AddProducedSpan(produced, from, to);
+                if (watched && !live) ++shadow->liveUnits;
+                if (!watched && live) --shadow->liveUnits;
+                changesLive = changesLive || live != watched;
+                if (!watched) appendProduced(*shadow, unit, copies, stored, storedBytes);
                 shadow->generation[unit] = generation;
                 shadow->published[unit] = 0;
                 shadow->DirtySlab(unit);
                 current->lastUse = present;
             }
         }
-        if (turnedLive) liveChanged();
+        if (changesLive) liveChanged();
+    }
+    if (!stored.empty()) {
+        Stats().published[static_cast<std::size_t>(PublishReason::Unwatched)].fetch_add(1, std::memory_order_relaxed);
+        Stats().publishedBytes[static_cast<std::size_t>(PublishReason::Unwatched)].fetch_add(storedBytes, std::memory_order_relaxed);
+        noteUnwatchedStore(storedBytes, stored.front().first);
+        recordCopies(*shadow, copies, stored, storedBytes);
+        if (ShadowVerify()) verifyPublished(*shadow, copies);
     }
     if (lost != 0) {
         Stats().slabLost.fetch_add(lost, std::memory_order_relaxed);
