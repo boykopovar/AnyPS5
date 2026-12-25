@@ -8849,6 +8849,46 @@ void verifyBindlessHeapLowering() {
     const auto invocation = PreparedShaderInvocation::TryCreate(borderRequest, PrepareShader(borderRequest));
     require(invocation.has_value(), "bindless heap fallback: the prepared shader does not match its request");
     require(!invocation->Materialize(*invocation->Capture(borderRuntime))->bindlessHeap, "bindless heap fallback: a prepared shader kept its custom border sampler on the bindless heap");
+
+    std::vector<std::uint32_t> readyCode{0xbf80000cu};
+    readyCode.insert(readyCode.end(), std::begin(TableWholeCode), std::end(TableWholeCode));
+    auto readyRequest = TableRequest(readyCode, userData);
+    readyRequest.target.bindlessImages = true;
+    readyRequest.useCache = true;
+    const auto ready = PreparedShaderInvocation::TryCreate(readyRequest, PrepareShader(readyRequest));
+    require(ready.has_value() && !ready->PlanReleased(), "ready-only border capture: the prepared shader has no plan to capture with");
+    const auto plansBefore = ResourcePlanTotals();
+    const auto plansUnchanged = [&] {
+        const auto plans = ResourcePlanTotals();
+        return plans.heldPlans == plansBefore.heldPlans && plans.heldBytes == plansBefore.heldBytes && plans.evictions == plansBefore.evictions && plans.reloads == plansBefore.reloads;
+    };
+    {
+        AgcDriver::ShaderMemory memory({});
+        const AgcDriver::GuestMemory::RefuseWaits refuse;
+        bool captured = false;
+        try {
+            captured = memory.Capture(*ready) != nullptr;
+        } catch (const AgcDriver::GuestMemory::WouldWait&) {
+        }
+        require(!captured && refuse.Refused() == AgcDriver::GuestMemory::WaitRefusal::Preparation, "ready-only border capture: a custom border sampler that needs a second plan was not refused as unprepared");
+        require(plansUnchanged(), "ready-only border capture: refusing a custom border sampler built, loaded or evicted a plan");
+    }
+    guest.srt[4] = guest.srt[7] = 0u;
+    {
+        AgcDriver::ShaderMemory memory({});
+        const AgcDriver::GuestMemory::RefuseWaits refuse;
+        const auto capture = memory.Capture(*ready);
+        require(capture != nullptr && !capture->bindlessBorderSource && refuse.Refused() == AgcDriver::GuestMemory::WaitRefusal::None, "ready-only border capture: a sampler without a custom border was refused");
+        require(plansUnchanged(), "ready-only border capture: capturing a sampler without a custom border built, loaded or evicted a plan");
+        require(ready->Materialize(*capture)->bindlessHeap, "ready-only border capture: a sampler without a custom border left the bindless heap");
+    }
+    guest.srt[4] = 4u;
+    guest.srt[7] = 3u << 30u;
+    {
+        AgcDriver::ShaderMemory memory({});
+        const auto capture = memory.Capture(*ready);
+        require(capture != nullptr && capture->bindlessBorderSource && ResourcePlanTotals().heldPlans == plansBefore.heldPlans + 1u, "ready-only border capture: a capture that may wait did not build the plan without the bindless heap");
+    }
     guest.srt[4] = guest.srt[7] = 0u;
     require(CompileTable(bindlessRequest).result->bindlessHeap, "bindless heap fallback: the custom border fallback outlived its sampler");
 
