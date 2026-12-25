@@ -5,7 +5,72 @@
 - [Inspector::BackendDispatcher](../../../core/libs/prx/libSceNKWebKit/src/InspectorBackendDispatcher.cpp) (libSceNKWebKit) - not compared with a console module. The object layouts, error texts and reply format follow [InspectorBackendDispatcher.cpp](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/JavaScriptCore/inspector/InspectorBackendDispatcher.cpp#L58-L318) of WebKit 613.1.17 and were compared with a build of WebKit 610.2.8. A request id is a `long` for a program below SDK 6.00, as in that build, and an `int` from 6.00 on. An error code past the table throws where the source reads outside it. The optional id keeps its flag last, where 610 has it first; no header reads it. After a collision its tables step by a second hash, as in 613, while the `JSON` objects of [WtfJsonObject.cpp](../../../core/libs/prx/libSceNKWebKit/src/WtfJsonObject.cpp) step by 1, 2, 3. Null objects throw. Closes when: compared with a console module.
 - [Inspector protocol dispatchers](../../../core/libs/prx/libSceNKWebKit/src/InspectorProtocolExports.cpp) (libSceNKWebKit) - not compared with a console module. The commands of the 22 domains follow the [protocol files](https://github.com/WebKit/WebKit/tree/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/JavaScriptCore/inspector/protocol) of WebKit 613.1.17. 204 of the 218 gave the same replies as a build of WebKit 610.2.8, which lacks the other 14 or has them with other parameters. Where that build differs the 613 text is followed: a handler error with an empty text is still an error, the dispatcher resolves enum strings, and an async callback arrives with one reference. A number outside the `int` range becomes `INT_MIN`, as the target's conversion gives. Closes when: compared with a console module.
 - [Inspector protocol handler calls](../../../core/libs/prx/libSceNKWebKit/src/InspectorProtocol.cpp) (libSceNKWebKit) - all 218 commands call their handlers as in WebKit 613.1.17: the handler returns one `Expected` object through the hidden first argument, as its [generator](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/JavaScriptCore/inspector/scripts/codegen/generate_cpp_backend_dispatcher_implementation.py) writes it. For other programs `BackendDispatcher::dispatch` stops by name: below SDK 6.00 for every domain, because WebKit 610 passes an error string and references to the results, and from SDK 9.00 on for Animation, CSS, Console, DOM, DOMDebugger, Debugger, Network, Page and Runtime, which differ in WebKit 616.1.27. A null handler, a null object or array that the protocol requires in a result, and an enum result outside its type throw. Closes when: the handlers of 610 and 616 are called too and one is compared with a console module.
-- [Inspector deleting destructors](../../../core/libs/prx/libSceNKWebKit/src/InspectorProtocolExports.cpp) (libSceNKWebKit) - `D0` of `SupplementalBackendDispatcher` and the 21 `<Domain>BackendDispatcherHandler` classes ends in `GuestFault` for every object: the classes have pure virtual functions, and the compiler emits only a trap for the deleting destructor of such a class, as a build of WebKit 610.2.8 shows. Closes when: compared with a console module.
+- [Inspector deleting destructors](../../../core/libs/prx/libSceNKWebKit/src/InspectorProtocolExports.cpp) (libSceNKWebKit) - `D0` of `SupplementalBackendDispatcher`, `RemoteControllableTarget`, `RemoteAutomationTarget`, `RemoteInspector::Client` and the 21 `<Domain>BackendDispatcherHandler` classes ends in `GuestFault` for every object: the classes have pure virtual functions, and the compiler emits only a trap for the deleting destructor of such a class, as a build of WebKit 610.2.8 shows. Closes when: compared with a console module.
+- [Inspector::RemoteInspector](../../../core/libs/prx/libSceNKWebKit/src/RemoteInspector.cpp) (libSceNKWebKit) - not compared with a console module. Targets, listings and client capabilities follow [RemoteInspector.cpp](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/JavaScriptCore/inspector/remote/RemoteInspector.cpp#L38-L266) of WebKit 613.1.17 and were compared with a build of WebKit 610.2.8, whose `stop` does not call `closeAutomationSession` yet. No client can connect: `connect`, `setup` and `RemoteInspectorServer::start` stay stubs because they need the run loop and the socket thread. Everything that needs a connection throws. Only Cocoa code pauses for automatic inspection, so `waitingForAutomaticInspection` is always false. The destructor throws if parsers are set. Closes when: compared with a console module and `connect` works.
+- [Inspector remote targets](../../../core/libs/prx/libSceNKWebKit/src/RemoteInspectorTargets.cpp) (libSceNKWebKit) - not compared with a console module. `RemoteControllableTarget`, `RemoteAutomationTarget` and `RemoteInspectionTarget` follow the [headers](https://github.com/WebKit/WebKit/tree/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/JavaScriptCore/inspector/remote) of WebKit 613.1.17 and were compared with a build of WebKit 610.2.8. For a program built for SDK 9.00 or later `RemoteInspectionTarget` has the 24 bytes of WebKit 616.1.27, where the byte at 12 is `Inspectable` (0 is allowed) and the process id of the presenting application stands at 16; that form follows the source only. The flag that 616 adds to `RemoteAutomationTarget` at 13 is always written. Closes when: compared with a console module.
+
+## change [No-op exports]
+- [No-op exports](../../../core/libs/prx/libSceNKWebKit/src/NoOpExports.cpp) (libSceNKWebKit) - 203 exports whose 11.00 body is a bare `ret` still throw (152 C++, 51 C API): no evidence they return `void`. `JSRemoteInspectorServerStart` and `JSRemoteInspectorSetLogToSystemConsole` also throw: upstream they depend on the build or global state (JSRemoteInspector.cpp L72-75, JSRemoteInspectorServer.cpp L33-46). The other 155 bare-`ret` exports are empty: 113 destructors, 2 constructors and 40 declared `void`, among them `JSRemoteInspectorStart`, whose source creates the inspector (L53-58); measured only on 11.00 `libSceNKWebKit.sprx` (SHA-256 `3af992253665387feeb5df90ff27dff683e3aa270cc4d92a0535b46ab18fa20d`). `JSRemoteInspectorSetParentProcessInformation` is `void` by source only ([JSRemoteInspector.cpp](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/JavaScriptCore/API/JSRemoteInspector.cpp#L60-L70)); its 11.00 body was not checked.
+
+## remove | `JSRemoteInspectorStart` | `u2XjomABnhY` |
+
+## remove | `_ZN9Inspector15RemoteInspector11setupFailedEj` | `Oww35T-VZ34` |
+
+## remove | `_ZN9Inspector15RemoteInspector12stopInternalENS0_10StopSourceE` | `yU4Ev02ViDc` |
+
+## remove | `_ZN9Inspector15RemoteInspector12updateTargetEPNS_24RemoteControllableTargetE` | `PVX51Pp3iFo` |
+
+## remove | `_ZN9Inspector15RemoteInspector13startDisabledEv` | `hvtNX8toVTk` |
+
+## remove | `_ZN9Inspector15RemoteInspector14registerTargetEPNS_24RemoteControllableTargetE` | `OyNM6zDYiTo` |
+
+## remove | `_ZN9Inspector15RemoteInspector14setupCompletedEj` | `gY1GiSuGTtU` |
+
+## remove | `_ZN9Inspector15RemoteInspector15pushListingsNowEv` | `5yD7mtyHFIs` |
+
+## remove | `_ZN9Inspector15RemoteInspector15updateTargetMapEPNS_24RemoteControllableTargetE` | `7GlkHqJMVSc` |
+
+## remove | `_ZN9Inspector15RemoteInspector16pushListingsSoonEv` | `4asyR6+TvFE` |
+
+## remove | `_ZN9Inspector15RemoteInspector16unregisterTargetEPNS_24RemoteControllableTargetE` | `cLwJi62oO5E` |
+
+## remove | `_ZN9Inspector15RemoteInspector19sendMessageToRemoteEjRKN3WTF6StringE` | `PnbfogQQRus` |
+
+## remove | `_ZN9Inspector15RemoteInspector19sendMessageToTargetEjPKc` | `caF3ritf1d4` |
+
+## remove | `_ZN9Inspector15RemoteInspector19updateTargetListingERKNS_24RemoteControllableTargetE` | `lCLtbKBM05c` |
+
+## remove | `_ZN9Inspector15RemoteInspector19updateTargetListingEj` | `XQg8Mv1VjjM` |
+
+## remove | `_ZN9Inspector15RemoteInspector24updateClientCapabilitiesEv` | `VheCZrwJ7hg` |
+
+## remove | `_ZN9Inspector15RemoteInspector27clientCapabilitiesDidChangeEv` | `aanMqRmIwds` |
+
+## remove | `_ZN9Inspector15RemoteInspector27updateHasActiveDebugSessionEv` | `Bi4hN2Y66TM` |
+
+## remove | `_ZN9Inspector15RemoteInspector29nextAvailableTargetIdentifierEv` | `cDm890W5EK8` |
+
+## remove | `_ZN9Inspector15RemoteInspector29waitingForAutomaticInspectionEj` | `1LXGEu7l1es` |
+
+## remove | `_ZN9Inspector15RemoteInspector34updateAutomaticInspectionCandidateEPNS_22RemoteInspectionTargetE` | `viUDmJaqUSw` |
+
+## remove | `_ZN9Inspector15RemoteInspector4stopEv` | `nIUaIX+FH2c` |
+
+## remove | `_ZN9Inspector15RemoteInspector5startEv` | `xxNgaOEz9Es` |
+
+## remove | `_ZN9Inspector15RemoteInspector6ClientC2ERKS1_` | `fm5iMf1GSvg` |
+
+## remove | `_ZN9Inspector15RemoteInspector6ClientC2Ev` | `VwdSDjyPJ6s` |
+
+## remove | `_ZN9Inspector15RemoteInspector6ClientD0Ev` | `qM6EjseJ7ro` |
+
+## remove | `_ZN9Inspector15RemoteInspectorC1Ev` | `XK+J28qoso8` |
+
+## remove | `_ZN9Inspector15RemoteInspectorC2Ev` | `9GV+bfjgtYw` |
+
+## remove | `_ZN9Inspector15RemoteInspectorD0Ev` | `akjIhi9hoC4` |
+
+## remove | `_ZN9Inspector15RemoteInspectorD2Ev` | `fRpvLQylHb0` |
 
 ## remove | `_ZN9Inspector17BackendDispatcher12CallbackBase11sendFailureERKN3WTF6StringE` | `uEN6W+91atQ` |
 
@@ -51,6 +116,8 @@
 
 ## remove | `_ZN9Inspector21PageBackendDispatcherC2ERNS_17BackendDispatcherEPNS_28PageBackendDispatcherHandlerE` | `bMH1rw20+e8` |
 
+## remove | `_ZN9Inspector21RemoteInspectorServer9singletonEv` | `T6jaOV62tbI` |
+
 ## remove | `_ZN9Inspector22AuditBackendDispatcher6createERNS_17BackendDispatcherEPNS_29AuditBackendDispatcherHandlerE` | `fYPW6rJM4Lw` |
 
 ## remove | `_ZN9Inspector22AuditBackendDispatcherC1ERNS_17BackendDispatcherEPNS_29AuditBackendDispatcherHandlerE` | `wXfO-QmzhV4` |
@@ -58,6 +125,26 @@
 ## remove | `_ZN9Inspector22AuditBackendDispatcherC2ERNS_17BackendDispatcherEPNS_29AuditBackendDispatcherHandlerE` | `Y5miljnycaI` |
 
 ## remove | `_ZN9Inspector22AuditBackendDispatcherD0Ev` | `Q10zljdilhw` |
+
+## remove | `_ZN9Inspector22RemoteAutomationTarget11setIsPairedEb` | `VyeMG5If2f8` |
+
+## remove | `_ZN9Inspector22RemoteAutomationTargetC2Ev` | `R1UArToVtOY` |
+
+## remove | `_ZN9Inspector22RemoteAutomationTargetD0Ev` | `ewpJla+Xdkk` |
+
+## remove | `_ZN9Inspector22RemoteAutomationTargetD1Ev` | `tA4JXxjzLVA` |
+
+## remove | `_ZN9Inspector22RemoteAutomationTargetD2Ev` | `yk3V1q4WZhI` |
+
+## remove | `_ZN9Inspector22RemoteInspectionTarget30unpauseForInitializedInspectorEv` | `ECv+6+YUPCE` |
+
+## remove | `_ZN9Inspector22RemoteInspectionTargetC2ERKS0_` | `ShZDGe2pqmk` |
+
+## remove | `_ZN9Inspector22RemoteInspectionTargetC2Ev` | `wurmB0Y21Xs` |
+
+## remove | `_ZN9Inspector22RemoteInspectionTargetD1Ev` | `gw6eHbjfARY` |
+
+## remove | `_ZN9Inspector22RemoteInspectionTargetaSERKS0_` | `yWefaqPBkOE` |
 
 ## remove | `_ZN9Inspector23CanvasBackendDispatcherC1ERNS_17BackendDispatcherEPNS_30CanvasBackendDispatcherHandlerE` | `63irgN+Sqf4` |
 
@@ -100,6 +187,22 @@
 ## remove | `_ZN9Inspector24NetworkBackendDispatcherC2ERNS_17BackendDispatcherEPNS_31NetworkBackendDispatcherHandlerE` | `6ahgTYgo898` |
 
 ## remove | `_ZN9Inspector24NetworkBackendDispatcherD0Ev` | `6SKAMuUgdIg` |
+
+## remove | `_ZN9Inspector24RemoteControllableTarget4initEv` | `B6OMnyK7ouA` |
+
+## remove | `_ZN9Inspector24RemoteControllableTarget6updateEv` | `mGd9i+ILujA` |
+
+## remove | `_ZN9Inspector24RemoteControllableTargetC2ERKS0_` | `XRmIkQ5gbwA` |
+
+## remove | `_ZN9Inspector24RemoteControllableTargetC2Ev` | `pngra5JlGpI` |
+
+## remove | `_ZN9Inspector24RemoteControllableTargetD0Ev` | `z1TlnsoaCKY` |
+
+## remove | `_ZN9Inspector24RemoteControllableTargetD1Ev` | `Wyh34qiSCN0` |
+
+## remove | `_ZN9Inspector24RemoteControllableTargetD2Ev` | `Zxwv65E2iCs` |
+
+## remove | `_ZN9Inspector24RemoteControllableTargetaSERKS0_` | `IO2yE8-du0I` |
 
 ## remove | `_ZN9Inspector24RuntimeBackendDispatcher6createERNS_17BackendDispatcherEPNS_31RuntimeBackendDispatcherHandlerE` | `7pQUqytL4AY` |
 
@@ -329,8 +432,28 @@
 
 ## remove | `_ZN9Inspector40ApplicationCacheBackendDispatcherHandlerD0Ev` | `pbs5-GMRRKY` |
 
+## remove | `_ZNK9Inspector15RemoteInspector16listingForTargetERKNS_24RemoteControllableTargetE` | `w+T7oawE1mg` |
+
+## remove | `_ZNK9Inspector15RemoteInspector21hasActiveDebugSessionEv` | `P0V8cbW+Z-E` |
+
+## remove | `_ZNK9Inspector15RemoteInspector26listingForInspectionTargetERKNS_22RemoteInspectionTargetE` | `jsYJFoq3pQo` |
+
+## remove | `_ZNK9Inspector15RemoteInspector6Client11browserNameEv` | `36hv5tEW5cc` |
+
+## remove | `_ZNK9Inspector15RemoteInspector6Client14browserVersionEv` | `NcuyC-lqbs4` |
+
+## remove | `_ZNK9Inspector15RemoteInspector7enabledEv` | `iTANhsf3zHk` |
+
 ## remove | `_ZNK9Inspector17BackendDispatcher12CallbackBase8isActiveEv` | `5nd7FB7MQhE` |
 
 ## remove | `_ZNK9Inspector17BackendDispatcher17hasProtocolErrorsEv` | `ODo1XDHSsx0` |
 
 ## remove | `_ZNK9Inspector17BackendDispatcher8isActiveEv` | `dSs0x+rJyoI` |
+
+## remove | `_ZNK9Inspector22RemoteAutomationTarget8isPairedEv` | `ew8ebxoQMLo` |
+
+## remove | `_ZNK9Inspector22RemoteInspectionTarget20remoteControlAllowedEv` | `QGapaf1-Pp0` |
+
+## remove | `_ZNK9Inspector22RemoteInspectionTarget3urlEv` | `r20Y87D+ibY` |
+
+## remove | `_ZNK9Inspector22RemoteInspectionTarget4nameEv` | `hep5VUibI2A` |

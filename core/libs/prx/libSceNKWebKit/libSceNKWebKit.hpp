@@ -29,6 +29,7 @@
 #include "prx/libSceNKWebKit/include/HistoryItemURLExports.hpp"
 #include "prx/libSceNKWebKit/include/InspectorProtocolExports.hpp"
 #include "prx/libSceNKWebKit/include/InspectorTargetExports.hpp"
+#include "prx/libSceNKWebKit/include/RemoteInspectorExports.hpp"
 #include "prx/libSceNKWebKit/include/IsoBoxExports.hpp"
 #include "prx/libSceNKWebKit/include/BlobDataItemExports.hpp"
 #include "prx/libSceNKWebKit/include/TrackPrivateBaseExports.hpp"
