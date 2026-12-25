@@ -73,6 +73,8 @@ To swap the sticks, assign all four stick axes. When several SDL axes share a de
 
 Use `P1` through `P4` after the first colon to customize one controller slot. These settings follow the assigned player slot, including [serial reservations](#stable-player-assignment). A slot-specific assignment takes priority over an assignment for all slots. A title profile can replace a shared-file assignment in the same scope.
 
+Older builds reject these player-scoped entries. Before rolling back, restore compatible copies of the shared INI and any active per-app profiles, or remove the player-scoped button and axis entries from those files.
+
 ```ini
 SDLButton:a = Cross
 SDLButton:P2:a = Circle
