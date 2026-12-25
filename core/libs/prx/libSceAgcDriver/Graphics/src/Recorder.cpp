@@ -5430,6 +5430,10 @@ std::optional<Recorder::PendingWriteInfo> Recorder::DescribePendingWrite(std::ui
     return std::nullopt;
 }
 
+std::uint64_t Recorder::CurrentWriterProgram() {
+    return currentWriter.program;
+}
+
 Recorder::WriterProgramScope::WriterProgramScope(std::uint64_t program, bool indirect) : previousProgram(currentWriter.program), previousIndirect(currentWriter.indirect) {
     currentWriter.program = program;
     currentWriter.indirect = indirect;
