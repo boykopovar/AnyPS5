@@ -109,6 +109,9 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                 mix(blend.alphaOperation);
                 mix(blend.writeMask);
                 for (const auto word : blend.constants) mix(word);
+                mix(blend.alphaChannel);
+                mix(blend.clampSource);
+                mix(blend.floating);
             }
             mix(pixel.alphaToCoverage);
             mix(static_cast<std::uint64_t>(pixel.rasterPrimitive));

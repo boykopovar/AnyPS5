@@ -268,6 +268,7 @@ private:
             if (!merge.blend.enabled) continue;
             const auto& blend = merge.blend;
             append(key, blend.snorm);
+            if (blend.floating) append(key, std::uint8_t{0xf1u});
             append(key, blend.colorSource);
             append(key, blend.colorDestination);
             append(key, blend.colorOperation);
@@ -276,6 +277,8 @@ private:
             append(key, blend.alphaOperation);
             append(key, blend.writeMask);
             append(key, blend.constants);
+            append(key, blend.alphaChannel);
+            append(key, blend.clampSource);
         }
         append(key, value.sampleOrder);
     }

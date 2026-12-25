@@ -2536,9 +2536,7 @@ void ReversedComponentOrderBlendTests() {
         {0x40000141u, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_MIN, 0u, false},
         {0x40000706u, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, 0u, true},
     }};
-    const std::array<std::pair<std::uint32_t, const char*>, 10> refused{{
-        {0x40000706u, "with a factor of the destination alpha in the color equation"},
-        {0x4000000au, "with a factor of the destination alpha in the color equation"},
+    const std::array<std::pair<std::uint32_t, const char*>, 8> refused{{
         {0x61000008u, "with factors the host blend cannot form from copies of the export is not implemented"},
         {0x61000501u, "with factors the host blend cannot form from copies of the export is not implemented"},
         {0x65050302u, "with factors the host blend cannot form from copies of the export is not implemented"},
@@ -2566,6 +2564,27 @@ void ReversedComponentOrderBlendTests() {
                 Require(direct.shaderCode == code && direct.blend.srcColorBlendFactor == blend.srcColorBlendFactor && direct.blend.dstColorBlendFactor == blend.dstColorBlendFactor && direct.blend.srcAlphaBlendFactor == blend.srcAlphaBlendFactor && direct.blend.dstAlphaBlendFactor == blend.dstAlphaBlendFactor && direct.blend.colorBlendOp == blend.colorBlendOp && direct.blend.alphaBlendOp == blend.alphaBlendOp, std::string(what) + ": TranslateReversedBlend disagrees with DecodeState");
             }
         }
+        for (const auto& [format, number] : {std::pair{10u, 0u}, std::pair{12u, 7u}})
+        for (const bool clamp : {false, true})
+        for (const std::uint32_t control : {0x40000706u, 0x4000000au, 0x65000206u}) {
+            auto queue = reversedBlendQueue(format, number, swap, control);
+            queue.context[0x31c] = clamp ? queue.context[0x31c] | 0x8000u : queue.context[0x31c] & ~0x8000u;
+            const auto state = DecodeState(queue);
+            char what[112];
+            std::snprintf(what, sizeof(what), "CB_BLEND0_CONTROL 0x%08x into color format %u with component mapping 0x%02x, BLEND_CLAMP %d", control, format, mapping, clamp ? 1 : 0);
+            Require(state.colors.size() == 1 && state.colors[0].partialWriteMask == AgcDriver::Graphics::UnclampedBlendMask && state.reversedBlend == 0u, std::string(what) + ": a destination alpha factor in the color equation was not blended in the pixel shader");
+            const auto merges = AgcDriver::Graphics::ExportTargetMerges(state);
+            const std::uint8_t alphaChannel = 0u;
+            Require(merges.size() == 1 && merges[0].blend.enabled && merges[0].blend.alphaChannel == alphaChannel && merges[0].blend.colorSource == static_cast<std::uint8_t>(state.blends.at(0).srcColorBlendFactor) && merges[0].blend.writeMask == state.blends.at(0).colorWriteMask, std::string(what) + ": the pixel shader blend does not read the guest alpha from the channel the target keeps it in");
+            Require(merges[0].blend.clampSource == (clamp && number != 7u), std::string(what) + ": the pixel shader blend does not clamp the source as BLEND_CLAMP asks");
+            Require(merges[0].blend.floating == (number == 7u), std::string(what) + ": the pixel shader blend clamps a float target, or leaves a normalized one unclamped");
+        }
+        expectFailure([&] { DecodeState(reversedBlendQueue(10u, 0u, swap, 0x61410706u)); }, "blending into a color target with a reversed component order");
+        auto volume = reversedBlendQueue(10u, 0u, swap, 0x40000706u);
+        volume.context[0x3b8] = 0x0a000001u;
+        expectFailure([&] { DecodeState(volume); }, "blending a destination alpha factor into a multisampled, packed or volume color target");
+        volume.context[0x3b8] = 0x0a000000u;
+        expectFailure([&] { DecodeState(volume); }, "blending a destination alpha factor into a multisampled, packed or volume color target");
         for (const auto& [control, reason] : refused) {
             const auto queue = reversedBlendQueue(10u, 0u, swap, control);
             expectFailure([&] { DecodeState(queue); }, std::string("blending into a color target with a reversed component order ") + reason);

@@ -548,6 +548,47 @@ void Overdraw(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLa
         [&](const std::array<std::uint8_t, 4>& was) { return was; });
 }
 
+void RunReversed(AgcDriver::VulkanDevice& device, bool floating, std::uint32_t swap) {
+    constexpr std::uint32_t BlendClamp = 1u << 15u;
+    const std::size_t channelBytes = floating ? 2u : 1u;
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, static_cast<std::uint32_t>(4u * channelBytes));
+    Block block(layout.Bytes());
+    AgcDriver::Registers cx;
+    cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
+    cx[0x31b] = 0;
+    cx[0x31c] = (floating ? (12u << 2u) | (7u << 8u) : (10u << 2u) | BlendClamp) | (swap << 11u);
+    cx[0x31d] = 0;
+    cx[0x3b0] = ((Width - 1u) << 14u) | (Height - 1u);
+    cx[0x3b8] = TiledAttrib3;
+    cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
+    auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
+    Require(color.format == (floating ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM) && color.componentMapping == (swap == 2u ? 0x1bu : 0x93u) && color.bytes == block.bytes, "the reversed color target did not decode as expected");
+    color.mergeClampsSource = !floating;
+    std::array<std::uint32_t, 4> initial{};
+    for (std::uint32_t channel = 0; channel < 4u; ++channel) {
+        const bool alpha = ((color.componentMapping >> (2u * channel)) & 3u) == 3u;
+        initial[channel] = floating ? (alpha ? 0x3800u : 0x3400u) : (alpha ? 128u : 64u);
+    }
+    for (std::size_t at = 0; at < block.bytes; at += channelBytes) std::memcpy(block.data + at, &initial[at / channelBytes % 4u], channelBytes);
+    const BlendCase blend{VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, 0xf, {}, false};
+    Draw(device, color, blend, Float32Export, Float32Program({2.0f, 0.5f, 0.25f, 1.5f}));
+    const std::array<std::uint32_t, 4> blended = floating ? std::array<std::uint32_t, 4>{0x3c00u, 0x3400u, 0x3000u, 0x3e00u} : std::array<std::uint32_t, 4>{128u, 64u, 32u, 255u};
+    const auto stored = ReadBack(device, block);
+    for (std::uint32_t y = 0; y < Height; ++y) {
+        for (std::uint32_t x = 0; x < Width; ++x) {
+            for (std::uint32_t channel = 0; channel < 4u; ++channel) {
+                std::uint32_t got = 0;
+                std::memcpy(&got, stored.data() + layout.Offset(x, y) + channel * channelBytes, channelBytes);
+                const auto want = x < ScissorWidth ? blended[(color.componentMapping >> (2u * channel)) & 3u] : initial[channel];
+                if (got == want) continue;
+                char detail[192];
+                std::snprintf(detail, sizeof(detail), "a DST_ALPHA blend into a reversed %s target with COMP_SWAP %u: pixel (%u, %u) channel %u holds 0x%x, expected 0x%x", floating ? "16_16_16_16 float" : "8_8_8_8 UNORM BLEND_CLAMP", swap, x, y, channel, got, want);
+                throw std::runtime_error(detail);
+            }
+        }
+    }
+}
+
 }
 
 int main() {
@@ -626,7 +667,10 @@ int main() {
                 RecoveryAtImageCreation::armed = true;
             });
         Require(RecoveryAtImageCreation::recoveries == 1u && RecoveryAtImageCreation::storageBytes != 0u, "the release at MRT1's image creation did not evict MRT0's resident image");
-        std::printf("unclamped normalized color blend tests passed: %zu UNORM draws, %zu SNORM draws, 2 same-draw overdraws of 16 layers, 3 draws blending two targets each (1 with a texture cache release at MRT1's image creation), 1 refusal without pixel interlock\n", unormCases.size(), snormCases.size());
+        for (const bool floating : {false, true}) {
+            for (const std::uint32_t swap : {2u, 3u}) RunReversed(*device, floating, swap);
+        }
+        std::printf("unclamped normalized color blend tests passed: %zu UNORM draws, %zu SNORM draws, 2 same-draw overdraws of 16 layers, 3 draws blending two targets each (1 with a texture cache release at MRT1's image creation), 4 draws into reversed-order targets, 1 refusal without pixel interlock\n", unormCases.size(), snormCases.size());
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

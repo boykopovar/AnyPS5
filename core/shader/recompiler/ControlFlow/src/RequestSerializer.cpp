@@ -1,5 +1,6 @@
 #include "ControlFlow/RequestSerializer.hpp"
 #include "PipelineSpecialization.hpp"
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <stdexcept>
@@ -12,6 +13,9 @@ constexpr std::uint32_t TargetMergeFlagShift = 16u;
 constexpr std::uint32_t TargetBlendFlag = 1u;
 constexpr std::uint32_t FurtherMergeShift = 1u;
 constexpr std::uint32_t FurtherMergeMask = 7u << FurtherMergeShift;
+constexpr std::uint32_t TargetBlendAlphaChannelFlag = 1u << 4u;
+constexpr std::uint32_t TargetBlendClampSourceFlag = 1u << 5u;
+constexpr std::uint32_t TargetBlendFloatFlag = 1u << 6u;
 
 constexpr char kBase64Alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -383,7 +387,8 @@ void writePixelInfo(Writer& writer, const ShaderPixelStageInfo& info) {
         for (const std::uint32_t word : merge.descriptor) writer.WriteU32(word);
         writer.WriteBool(merge.depthStencilWrites);
         writer.WriteBool(merge.depthStencilTests);
-        writer.WriteU8(static_cast<std::uint8_t>((merge.blend.enabled ? TargetBlendFlag : 0u) | (index == 0u ? further << FurtherMergeShift : 0u)));
+        const bool movedAlpha = merge.blend.enabled && merge.blend.alphaChannel != 3u;
+        writer.WriteU8(static_cast<std::uint8_t>((merge.blend.enabled ? TargetBlendFlag : 0u) | (movedAlpha ? TargetBlendAlphaChannelFlag : 0u) | (merge.blend.enabled && merge.blend.clampSource ? TargetBlendClampSourceFlag : 0u) | (merge.blend.enabled && merge.blend.floating ? TargetBlendFloatFlag : 0u) | (index == 0u ? further << FurtherMergeShift : 0u)));
         if (merge.blend.enabled) {
             const auto& blend = merge.blend;
             writer.WriteBool(blend.snorm);
@@ -395,6 +400,7 @@ void writePixelInfo(Writer& writer, const ShaderPixelStageInfo& info) {
             writer.WriteU8(blend.alphaOperation);
             writer.WriteU8(blend.writeMask);
             for (const std::uint32_t word : blend.constants) writer.WriteU32(word);
+            if (movedAlpha) writer.WriteU8(blend.alphaChannel);
         }
         writer.WriteU8(static_cast<std::uint8_t>(merge.packing));
         writer.WriteU32(merge.blendControl);
@@ -493,7 +499,8 @@ ShaderPixelStageInfo readPixelInfo(Reader& reader, std::uint32_t version) {
         merge.depthStencilWrites = reader.ReadBool();
         merge.depthStencilTests = reader.ReadBool();
         const std::uint32_t flags = version < 55u ? word >> TargetMergeFlagShift : reader.ReadU8();
-        if ((flags & ~(TargetBlendFlag | (index == 0u ? FurtherMergeMask : 0u))) != 0u) throw std::runtime_error("invalid recompile request target merge mask");
+        const std::uint32_t blendFlags = version == 96u ? TargetBlendAlphaChannelFlag | TargetBlendClampSourceFlag | TargetBlendFloatFlag : 0u;
+        if ((flags & ~(TargetBlendFlag | blendFlags | (index == 0u ? FurtherMergeMask : 0u))) != 0u || ((flags & blendFlags) != 0u && (flags & TargetBlendFlag) == 0u)) throw std::runtime_error("invalid recompile request target merge mask");
         count += (flags & FurtherMergeMask) >> FurtherMergeShift;
         if ((flags & TargetBlendFlag) != 0u) {
             auto& blend = merge.blend;
@@ -507,6 +514,9 @@ ShaderPixelStageInfo readPixelInfo(Reader& reader, std::uint32_t version) {
             blend.alphaOperation = reader.ReadU8();
             blend.writeMask = reader.ReadU8();
             for (std::uint32_t& constant : blend.constants) constant = reader.ReadU32();
+            if ((flags & TargetBlendAlphaChannelFlag) != 0u) blend.alphaChannel = reader.ReadU8();
+            blend.clampSource = (flags & TargetBlendClampSourceFlag) != 0u;
+            blend.floating = (flags & TargetBlendFloatFlag) != 0u;
         }
         if (version >= 55u) {
             merge.packing = readColorExportPacking(reader);
@@ -929,6 +939,10 @@ GraphicsCompileContext readGraphicsCompileContext(Reader& reader, DeserializedGr
     return graphics;
 }
 
+bool movedBlend(const RecompileRequest& request) {
+    return request.context.pixel.has_value() && std::ranges::any_of(request.context.pixel->targetMerges, [](const TargetMerge& merge) { return merge.blend.enabled && (merge.blend.alphaChannel != 3u || merge.blend.clampSource || merge.blend.floating); });
+}
+
 }
 
 std::string RequestSerializer::Serialize(const RecompileRequest& request) const {
@@ -936,9 +950,10 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     Writer writer(buffer);
     const bool descriptorLimits = request.target.descriptorLimits.has_value() && PipelineSpecialization::RuntimeDescriptorFields(true);
     writer.WriteU32(0x41505335u);
-    const bool heapOptions = request.target.bindlessImages || !request.target.bindlessFragmentSubgroups;
-    const bool gcnOption = request.gcnGuestShaders.has_value();
-    writer.WriteU32(descriptorLimits ? DescriptorLimitsRequestVersion : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
+    const bool extended = movedBlend(request);
+    const bool heapOptions = extended || request.target.bindlessImages || !request.target.bindlessFragmentSubgroups;
+    const bool gcnOption = extended || request.gcnGuestShaders.has_value();
+    writer.WriteU32(extended ? 96u : descriptorLimits ? DescriptorLimitsRequestVersion : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -1006,11 +1021,12 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.float16HostNans);
     writer.WriteBool(request.target.meshInlineFunctions);
     writer.WriteBool(request.target.splitWaveGroups);
-    if (descriptorLimits || gcnOption) writer.WriteU8(!gcnOption ? 0u : *request.gcnGuestShaders ? 2u : 1u);
+    if (descriptorLimits || gcnOption) writer.WriteU8(!request.gcnGuestShaders.has_value() ? 0u : *request.gcnGuestShaders ? 2u : 1u);
     if (descriptorLimits || heapOptions) {
         writer.WriteBool(request.target.bindlessImages);
         writer.WriteBool(request.target.bindlessFragmentSubgroups);
     }
+    if (extended) writer.WriteBool(descriptorLimits);
     if (descriptorLimits) {
         auto limits = *request.target.descriptorLimits;
         for (const auto* field : descriptorLimitFields(limits)) writer.WriteU32(*field);
@@ -1034,7 +1050,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || (version > 69u && version != 74u && version != 82u && version != DescriptorLimitsRequestVersion) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || (version > 69u && version != 74u && version != 82u && version != DescriptorLimitsRequestVersion && version != 96u) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);
@@ -1129,16 +1145,16 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.target.meshInlineFunctions = reader.ReadBool();
     }
     if (version >= 68u) result.request.target.splitWaveGroups = reader.ReadBool();
-    if (version == 69u || version == 82u || version == DescriptorLimitsRequestVersion) {
+    if (version == 69u || version == 82u || version == DescriptorLimitsRequestVersion || version == 96u) {
         const auto gcnGuestShaders = reader.ReadU8();
         if (gcnGuestShaders > 2u) throw std::runtime_error("RequestSerializer: invalid gcnGuestShaders value");
         if (gcnGuestShaders != 0u) result.request.gcnGuestShaders = gcnGuestShaders == 2u;
     }
-    if (version == 74u || version == 82u || version == DescriptorLimitsRequestVersion) {
+    if (version == 74u || version == 82u || version == DescriptorLimitsRequestVersion || version == 96u) {
         result.request.target.bindlessImages = reader.ReadBool();
         result.request.target.bindlessFragmentSubgroups = reader.ReadBool();
     }
-    if (version == DescriptorLimitsRequestVersion) {
+    if (version == DescriptorLimitsRequestVersion || (version == 96u && reader.ReadBool())) {
         DescriptorTargetLimits limits;
         for (auto* field : descriptorLimitFields(limits)) *field = reader.ReadU32();
         limits.missingPlaceholderHeaps = reader.ReadU64();

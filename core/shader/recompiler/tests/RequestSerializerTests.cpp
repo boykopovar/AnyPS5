@@ -1411,6 +1411,54 @@ void VerifySingleSampleVersion63() {
     }
 }
 
+void VerifyTargetBlendFlags() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    for (std::uint32_t flags = 0; flags < 8u; ++flags) {
+        const std::uint8_t alphaChannel = (flags & 1u) != 0u ? 0u : 3u;
+        const bool clampSource = (flags & 2u) != 0u;
+        const bool floating = (flags & 4u) != 0u;
+        ShaderRecompiler::RecompileRequest request{};
+        request.shader.stage = ShaderRecompiler::ShaderStage::Fragment;
+        ShaderRecompiler::ShaderPixelStageInfo pixel{};
+        ShaderRecompiler::TargetMerge merge{};
+        merge.mask = 0xffffffffu;
+        merge.blend.enabled = true;
+        merge.blend.colorSource = 6u;
+        merge.blend.writeMask = 0xfu;
+        merge.blend.alphaChannel = alphaChannel;
+        merge.blend.clampSource = clampSource;
+        merge.blend.floating = floating;
+        pixel.targetMerges.push_back(merge);
+        request.context.pixel = pixel;
+        const auto encoded = serializer.Serialize(request);
+        const auto replay = serializer.Deserialize(encoded);
+        Require(replay.request.context.pixel.has_value() && replay.request.context.pixel->targetMerges.size() == 1u && replay.request.context.pixel->targetMerges[0].blend == merge.blend);
+        Require(serializer.Serialize(replay.request) == encoded);
+        const bool moved = flags != 0u;
+        auto bytes = DecodeBase64(encoded);
+        Require(bytes[4] == (moved ? 96u : 68u));
+        if (!moved) continue;
+        for (const std::uint8_t older : {68u, 69u}) {
+            bytes[4] = older;
+            bool rejected = false;
+            try {
+                static_cast<void>(serializer.Deserialize(EncodeBase64(bytes)));
+            } catch (const std::runtime_error&) {
+                rejected = true;
+            }
+            Require(rejected);
+        }
+        request.gcnGuestShaders = true;
+        request.target.bindlessImages = true;
+        const auto both = serializer.Deserialize(serializer.Serialize(request));
+        Require(both.request.gcnGuestShaders == true && both.request.target.bindlessImages && both.request.context.pixel->targetMerges[0].blend == merge.blend);
+        request.target.descriptorLimits = ShaderRecompiler::DescriptorTargetLimits{1u << 20u, 1u << 19u};
+        const auto limited = serializer.Serialize(request);
+        Require(ShaderRecompiler::RequestSerializer::Version(limited) == 96u && serializer.Deserialize(limited).request.target.descriptorLimits.has_value() == ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true));
+        Require(serializer.Serialize(serializer.Deserialize(limited).request) == limited);
+    }
+}
+
 void VerifySplitState() {
     const ShaderRecompiler::RequestSerializer serializer;
     const std::vector<std::uint32_t> state{3u, 7u, 11u};
@@ -1645,6 +1693,7 @@ void VerifyDescriptorLimits() {
 }
 
 int main() {
+    VerifyTargetBlendFlags();
     VerifyDescriptorLimits();
     VerifyBindlessGcnGuestShaders();
     VerifyBindlessTargetFlags();
