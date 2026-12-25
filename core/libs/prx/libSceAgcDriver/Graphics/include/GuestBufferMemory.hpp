@@ -550,7 +550,7 @@ public:
     // never calls it (a synchronous draw) stores the staging bytes from the CPU in WriteBack.
     void RecordCopyBacks(Recorder& recorder);
     void DeferCopyBacks(Recorder& recorder);
-    void NotePassShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {});
+    void NotePassShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {}, const std::vector<std::pair<std::uint64_t, std::uint64_t>>* reachList = nullptr);
     struct PassStagingCounts {
         std::uint64_t joined = 0;
         std::uint64_t deferred = 0;
@@ -572,7 +572,7 @@ public:
         return false;
     }
     void MarkStagedWrites() const;
-    void NoteCarriedShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {}) const;
+    void NoteCarriedShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {}, const std::vector<std::pair<std::uint64_t, std::uint64_t>>* reachList = nullptr) const;
     static std::uint64_t CarriedShadowCopies();
     // Whether registered allocations are pinned until write-back (address-based shaders): by this
     // build's own lease, or by the cached address space it holds.
@@ -613,6 +613,7 @@ public:
         std::vector<std::pair<std::uint64_t, std::uint64_t>> own;
     };
     std::optional<SplitReads> SplitInPlaceReads() const;
+    std::optional<SplitReads> SplitAddressStores() const;
     bool InPlaceReadsOverlap(std::uint64_t address, std::size_t bytes) const;
     bool DescriptorRangesOverlap(std::uint64_t address, std::size_t bytes, std::span<const std::pair<std::uint64_t, std::uint64_t>> superseded = {}) const;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> DeviceReads() const;

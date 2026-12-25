@@ -332,7 +332,9 @@ public:
     void NotePendingWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     void NoteStampedWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static constexpr std::int16_t ReachValue = -2;
+    using ReadList = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
     void NotePendingReach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    void NotePendingReachList(std::shared_ptr<const ReadList> ranges);
     struct WriteSource {
         std::uint64_t program = 0;
         std::uint32_t queue = 0;
@@ -384,7 +386,6 @@ public:
     void NotePendingRead(std::uint64_t address, std::size_t bytes, ReadKind kind);
     void NoteGpuCopyAliases(std::uint64_t serial);
     void NotePendingReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, ReadKind kind);
-    using ReadList = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
     void NotePendingReadList(std::shared_ptr<const ReadList> ranges, ReadKind kind);
     static bool ValidReadList(const ReadList& ranges);
     // Whether an unexecuted batch (open, or in flight with its fence unsignaled) reads the range in
@@ -916,6 +917,12 @@ private:
         std::vector<std::int16_t> writeValues;
         std::vector<std::int64_t> writeWords;
         std::vector<WriteSource> writeSources;
+        struct ReachListNote {
+            std::shared_ptr<const ReadList> ranges;
+            std::uint64_t note = 0;
+            WriteSource writer{};
+        };
+        std::vector<ReachListNote> reachLists;
         // In-place reads (see NotePendingRead), dying with the batch: a finished batch's reads are done.
         struct Read {
             std::uint64_t begin;
@@ -1208,6 +1215,7 @@ private:
     void markBehindCompletion(const Batch& batch, std::uint64_t begin, std::uint64_t end);
     // Flags the recorded entries of the dwords overlapping [address, end) as overwritten.
     void markOverwritten(std::uint64_t address, std::uint64_t end);
+    void markOverwrittenList(const ReadList& ranges);
     // Whether a write-back noted after `sequence` overlapped [begin, end); true when the ring no
     // longer reaches back to `sequence` (conservative: the store runs as before).
     bool writtenBackSince(std::uint64_t sequence, std::uint64_t begin, std::uint64_t end);
@@ -1339,6 +1347,8 @@ private:
     std::shared_ptr<Buffer> containingDrawSnapshot(std::uint64_t address, std::size_t bytes, VkDeviceSize* offset);
     mutable std::weak_ptr<const WriteRanges> publishedWriteRanges;
     mutable bool publishedWriteRangesValid = false;
+    mutable std::vector<std::weak_ptr<const ReadList>> publishedReachLists;
+    std::pair<std::weak_ptr<const ReadList>, std::uint64_t> forgottenReachKnownZero{{}, 0};
     void setWriteOnlyHazards(bool present);
     bool hasWriteOnlyHazards = false;
 };

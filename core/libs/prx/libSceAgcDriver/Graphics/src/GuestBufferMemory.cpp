@@ -208,6 +208,7 @@ struct GuestBufferMemory::AddressSpace {
     // The BDA table entries of `base`, in its order.
     std::vector<ShaderRecompiler::BdaAbi::Range> ranges;
     std::shared_ptr<const std::vector<std::pair<std::uint64_t, std::uint64_t>>> directReads;
+    std::shared_ptr<const std::vector<std::pair<std::uint64_t, std::uint64_t>>> addressStores;
     mutable AgcDriver::Mutex tableMutex;
     struct Table {
         std::uint64_t serial;
@@ -6669,6 +6670,7 @@ void GuestBufferMemory::AcquireRegistered() {
             built->lease = old->lease;
             built->copied = old->copied;
             built->directReads = old->directReads;
+            built->addressStores = old->addressStores;
             built->ranges.reserve(built->base.size());
             for (const auto& region : built->base) built->ranges.push_back(addressRange(region));
             planSpaceMirrors(*built);
@@ -7030,10 +7032,15 @@ void GuestBufferMemory::AcquireRegistered() {
                 planSpaceMirrors(*built);
                 {
                     auto reads = std::make_shared<Recorder::ReadList>();
+                    auto stores = std::make_shared<Recorder::ReadList>();
                     for (const auto& region : built->base) {
-                        if (region.direct != nullptr) reads->emplace_back(region.begin, region.end);
+                        if (region.direct != nullptr) {
+                            reads->emplace_back(region.begin, region.end);
+                            if (region.writable) stores->emplace_back(region.begin, inPlaceEnd(region));
+                        }
                     }
                     if (Recorder::ValidReadList(*reads)) built->directReads = std::move(reads);
+                    if (Recorder::ValidReadList(*stores)) built->addressStores = std::move(stores);
                 }
                 {
                     auto outline = std::make_shared<SpaceOutline>();
@@ -9463,6 +9470,18 @@ bool writesOtherView(const GuestViews& views, std::uint64_t begin, std::uint64_t
     return false;
 }
 
+bool writesOtherViewSorted(const GuestViews& views, std::uint64_t begin, std::uint64_t end, const std::vector<std::pair<std::uint64_t, std::uint64_t>>* written) {
+    if (written == nullptr || written->empty()) return false;
+    for (const auto& [from, to] : views) {
+        for (const auto& [low, high] : {std::pair{from, std::min(to, begin)}, std::pair{std::max(from, end), to}}) {
+            if (low >= high) continue;
+            const auto found = std::partition_point(written->begin(), written->end(), [&](const auto& range) { return range.second <= low; });
+            if (found != written->end() && found->first < high) return true;
+        }
+    }
+    return false;
+}
+
 bool carriedShadowsEnabled() {
     static const bool enabled = std::getenv("APS5_NO_CARRIED_SHADOWS") == nullptr;
     return enabled;
@@ -9914,7 +9933,7 @@ void GuestBufferMemory::DeferCopyBacks(Recorder& recorder) {
     }
 }
 
-void GuestBufferMemory::NotePassShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach) {
+void GuestBufferMemory::NotePassShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach, const std::vector<std::pair<std::uint64_t, std::uint64_t>>* reachList) {
     if (!passStaging) return;
     for (auto& region : regions) {
         const auto shadow = std::static_pointer_cast<PassShadow>(std::exchange(region.passShadow, nullptr));
@@ -9922,7 +9941,7 @@ void GuestBufferMemory::NotePassShadows(const Recorder& recorder, std::span<cons
         const auto bytes = static_cast<std::size_t>(region.end - region.begin);
         shadow->importSerial = HostImportSerial(context, region.begin, bytes, false);
         shadow->topology = guestTopology(region.begin, region.end);
-        const bool published = shadow->topology.listing == ViewListing::Listed && !writesOtherView(shadow->topology.views, region.begin, region.end, writes) && !writesOtherView(shadow->topology.views, region.begin, region.end, reach);
+        const bool published = shadow->topology.listing == ViewListing::Listed && !writesOtherView(shadow->topology.views, region.begin, region.end, writes) && !writesOtherView(shadow->topology.views, region.begin, region.end, reach) && !writesOtherViewSorted(shadow->topology.views, region.begin, region.end, reachList);
         shadow->note = published ? newestViewNote(recorder, shadow->topology.views) : 0;
         if (shadow->generation == 0) {
             shadow->generation = GuestMemory::CollectWrites(region.begin, bytes);
@@ -9933,7 +9952,7 @@ void GuestBufferMemory::NotePassShadows(const Recorder& recorder, std::span<cons
     }
 }
 
-void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach) const {
+void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach, const std::vector<std::pair<std::uint64_t, std::uint64_t>>* reachList) const {
     if (!carriedShadowsEnabled()) return;
     auto& shadows = Carried();
     const auto forget = [&](const Region& region) {
@@ -9959,7 +9978,7 @@ void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder, std::span<c
             forget(region);
             continue;
         }
-        if (writesOtherView(topology.views, region.begin, region.end, writes) || writesOtherView(topology.views, region.begin, region.end, reach)) {
+        if (writesOtherView(topology.views, region.begin, region.end, writes) || writesOtherView(topology.views, region.begin, region.end, reach) || writesOtherViewSorted(topology.views, region.begin, region.end, reachList)) {
             forget(region);
             continue;
         }
@@ -11278,6 +11297,15 @@ std::optional<GuestBufferMemory::SplitReads> GuestBufferMemory::SplitInPlaceRead
     SplitReads split{space->directReads, {}};
     for (const auto& region : regions) {
         if (region.direct != nullptr) split.own.emplace_back(region.begin, region.end);
+    }
+    return split;
+}
+
+std::optional<GuestBufferMemory::SplitReads> GuestBufferMemory::SplitAddressStores() const {
+    if (!uploaded || committed || space == nullptr || space->addressStores == nullptr) return std::nullopt;
+    SplitReads split{space->addressStores, {}};
+    for (const auto& region : regions) {
+        if (addressWritable(region)) split.own.emplace_back(region.begin, inPlaceEnd(region));
     }
     return split;
 }

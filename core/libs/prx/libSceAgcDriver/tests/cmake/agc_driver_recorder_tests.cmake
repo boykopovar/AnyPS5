@@ -532,7 +532,7 @@ if(BUILD_TESTING)
     add_test(NAME agc_recorder_newest_note COMMAND agc_driver_recorder_tests --newest-note-only)
     set_tests_properties(agc_recorder_newest_note PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
     add_test(NAME agc_recorder_reach_writer COMMAND agc_driver_recorder_tests --reach-writer-only)
-    set_tests_properties(agc_recorder_reach_writer PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30 ENVIRONMENT "APS5_PROFILE_DRAW=1")
+    set_tests_properties(agc_recorder_reach_writer PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30 ENVIRONMENT "APS5_PROFILE_DRAW=1;APS5_LABEL_TRUST_LATE=1")
     if(WIN32)
         set_tests_properties(agc_recorder_reach_writer PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")

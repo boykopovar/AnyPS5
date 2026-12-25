@@ -4956,6 +4956,22 @@ void Recorder::markOverwritten(std::uint64_t address, std::uint64_t end) {
     }
 }
 
+void Recorder::markOverwrittenList(const ReadList& ranges) {
+    if (ranges.empty()) return;
+    if (recordedLabels.load(std::memory_order_relaxed) == 0 && recordedWideLabels.load(std::memory_order_relaxed) == 0) return;
+    std::lock_guard tableLock(labelTableMutex);
+    for (auto& [address, entry] : labels) {
+        if (entry.overwritten) continue;
+        const auto found = std::partition_point(ranges.begin(), ranges.end(), [&](const auto& range) { return range.second <= address; });
+        if (found != ranges.end() && found->first < address + 4) entry.overwritten = true;
+    }
+    for (auto& [address, entry] : wideLabels) {
+        if (entry.overwritten) continue;
+        const auto found = std::partition_point(ranges.begin(), ranges.end(), [&](const auto& range) { return range.second <= address; });
+        if (found != ranges.end() && found->first < entry.end) entry.overwritten = true;
+    }
+}
+
 void Recorder::NotePendingWrite(std::uint64_t address, std::size_t bytes) {
     if (!noteWrite(address, bytes)) return;
     const std::array ranges{std::pair{address, address + bytes}};
@@ -4988,6 +5004,52 @@ void Recorder::NotePendingReach(std::span<const std::pair<std::uint64_t, std::ui
     notePendingRanges(ranges, ReachValue);
 }
 
+void Recorder::NotePendingReachList(std::shared_ptr<const ReadList> ranges) {
+    if (ranges == nullptr || ranges->empty()) return;
+    if (CaptureTrace::Enabled()) {
+        NotePendingReach(*ranges);
+        return;
+    }
+    const auto sameOwner = [](const std::weak_ptr<const ReadList>& weak, const std::shared_ptr<const ReadList>& shared) {
+        return !weak.owner_before(shared) && !shared.owner_before(weak);
+    };
+    const auto zeroMarks = GuestMemory::KnownZeroMarks();
+    if (!sameOwner(forgottenReachKnownZero.first, ranges) || forgottenReachKnownZero.second != zeroMarks) {
+        for (const auto& [begin, end] : *ranges) {
+            if (end > begin) GuestMemory::ForgetKnownZero(begin, static_cast<std::size_t>(end - begin));
+        }
+        forgottenReachKnownZero = {ranges, zeroMarks};
+    }
+    ensureOpen();
+    const auto note = ++writeNoteCount;
+    markOverwrittenList(*ranges);
+    if (activeRecorder == this) writeGeneration.fetch_add(1, std::memory_order_release);
+    bool added = false;
+    for (auto& existing : open->reachLists) {
+        if (existing.ranges == ranges) {
+            existing.note = note;
+            if (HookSyncProfiled()) existing.writer = NotedWriteSource();
+            added = true;
+            break;
+        }
+    }
+    if (!added) open->reachLists.push_back({ranges, note, HookSyncProfiled() ? NotedWriteSource() : WriteSource{}});
+    const auto previous = pendingWrites.load(std::memory_order_acquire);
+    const auto owned = publishedWriteRanges.lock();
+    const auto alreadyPublished = [&] {
+        return std::any_of(publishedReachLists.begin(), publishedReachLists.end(), [&](const auto& entry) { return sameOwner(entry, ranges); });
+    };
+    if (publishedWriteRangesValid && previous != nullptr && previous == owned && alreadyPublished()) {
+        ++snapshotCovered;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        return;
+    }
+    published = nullptr;
+    publishPendingWrites(*ranges);
+    if (publishedWriteRangesValid && !alreadyPublished()) publishedReachLists.push_back(ranges);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
 void Recorder::notePendingRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, int value) {
     bool publish = false;
     for (const auto& [begin, end] : ranges) {
@@ -5008,6 +5070,7 @@ void Recorder::NoteStampedWrites(std::span<const std::pair<std::uint64_t, std::u
 void Recorder::publishPendingWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> additions) const {
     if (activeRecorder != this) {
         publishedWriteRangesValid = false;
+        publishedReachLists.clear();
         return;
     }
     const auto started = DrawProfiled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -5016,6 +5079,7 @@ void Recorder::publishPendingWrites(std::span<const std::pair<std::uint64_t, std
     const bool extend = !additions.empty() && previous != nullptr && previous == owned && publishedWriteRangesValid &&
         std::all_of(additions.begin(), additions.end(), [](const auto& range) { return range.second > range.first; });
     publishedWriteRangesValid = false;
+    if (!extend) publishedReachLists.clear();
     auto merged = std::make_shared<WriteRanges>();
     if (extend && additions.size() == 1) {
         auto range = additions.front();
@@ -5036,9 +5100,20 @@ void Recorder::publishPendingWrites(std::span<const std::pair<std::uint64_t, std
             merged->insert(merged->end(), previous->begin(), previous->end());
             merged->insert(merged->end(), additions.begin(), additions.end());
         } else {
-            if (open != nullptr) merged->insert(merged->end(), open->writes.begin(), open->writes.end());
-            for (const auto& batch : inFlight) merged->insert(merged->end(), batch->writes.begin(), batch->writes.end());
-            for (const auto* batch : finishing) merged->insert(merged->end(), batch->writes.begin(), batch->writes.end());
+            const auto sameOwner = [](const std::weak_ptr<const ReadList>& weak, const std::shared_ptr<const ReadList>& shared) {
+                return !weak.owner_before(shared) && !shared.owner_before(weak);
+            };
+            const auto appendBatch = [&](const Batch& batch) {
+                merged->insert(merged->end(), batch.writes.begin(), batch.writes.end());
+                for (const auto& reach : batch.reachLists) {
+                    if (std::any_of(publishedReachLists.begin(), publishedReachLists.end(), [&](const auto& entry) { return sameOwner(entry, reach.ranges); })) continue;
+                    publishedReachLists.push_back(reach.ranges);
+                    merged->insert(merged->end(), reach.ranges->begin(), reach.ranges->end());
+                }
+            };
+            if (open != nullptr) appendBatch(*open);
+            for (const auto& batch : inFlight) appendBatch(*batch);
+            for (const auto* batch : finishing) appendBatch(*batch);
         }
         std::sort(merged->begin(), merged->end());
         std::size_t out = 0;
@@ -5060,6 +5135,11 @@ void Recorder::publishPendingWrites(std::span<const std::pair<std::uint64_t, std
 bool Recorder::overlaps(const Batch& batch, std::uint64_t address, std::uint64_t end) {
     for (const auto& [begin, finish] : batch.writes) {
         if (address < finish && begin < end) return true;
+    }
+    for (const auto& reach : batch.reachLists) {
+        const auto& list = *reach.ranges;
+        const auto found = std::partition_point(list.begin(), list.end(), [&](const auto& range) { return range.second <= address; });
+        if (found != list.end() && found->first < end) return true;
     }
     return false;
 }
@@ -5114,6 +5194,12 @@ std::uint64_t Recorder::PendingWriterSerial(std::uint64_t address, std::size_t b
             if (address >= finish || begin >= end) continue;
             if (index < batch.writeNotes.size() && std::find(exceptNotes.begin(), exceptNotes.end(), batch.writeNotes[index]) != exceptNotes.end()) continue;
             return true;
+        }
+        for (const auto& reach : batch.reachLists) {
+            if (std::find(exceptNotes.begin(), exceptNotes.end(), reach.note) != exceptNotes.end()) continue;
+            const auto& list = *reach.ranges;
+            const auto found = std::partition_point(list.begin(), list.end(), [&](const auto& range) { return range.second <= address; });
+            if (found != list.end() && found->first < end) return true;
         }
         return readOverlap(batch, address, end, ReadKind::AddressBased).has_value();
     };
@@ -5224,6 +5310,13 @@ std::uint64_t Recorder::newestNote(std::uint64_t address, std::size_t bytes, boo
         for (std::size_t i = 0; i < batch.writes.size(); ++i) {
             if ((reach || batch.writeValues[i] != ReachValue) && address < batch.writes[i].second && batch.writes[i].first < end) newest = std::max(newest, batch.writeNotes[i]);
         }
+        if (reach) {
+            for (const auto& entry : batch.reachLists) {
+                const auto& list = *entry.ranges;
+                const auto found = std::partition_point(list.begin(), list.end(), [&](const auto& range) { return range.second <= address; });
+                if (found != list.end() && found->first < end) newest = std::max(newest, entry.note);
+            }
+        }
     };
     if (open != nullptr) scan(*open);
     for (const auto& batch : inFlight) scan(*batch);
@@ -5238,6 +5331,12 @@ std::vector<Recorder::PendingWrite> Recorder::PendingWritesOver(std::uint64_t ad
         for (std::size_t i = 0; i < batch.writes.size(); ++i) {
             if (address < batch.writes[i].second && batch.writes[i].first < end) found.push_back({batch.writes[i].first, batch.writes[i].second, batch.writeNotes[i], batch.writeValues[i], batch.writeWords[i]});
         }
+        for (const auto& entry : batch.reachLists) {
+            const auto& list = *entry.ranges;
+            for (auto it = std::partition_point(list.begin(), list.end(), [&](const auto& range) { return range.second <= address; }); it != list.end() && it->first < end; ++it) {
+                found.push_back({it->first, it->second, entry.note, ReachValue, -1});
+            }
+        }
     };
     if (open != nullptr) scan(*open);
     for (const auto& batch : inFlight) scan(*batch);
@@ -5246,8 +5345,12 @@ std::vector<Recorder::PendingWrite> Recorder::PendingWritesOver(std::uint64_t ad
 
 void Recorder::PendingWriteRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const {
     ranges.clear();
-    if (open != nullptr) ranges.insert(ranges.end(), open->writes.begin(), open->writes.end());
-    for (const auto& batch : inFlight) ranges.insert(ranges.end(), batch->writes.begin(), batch->writes.end());
+    const auto append = [&](const Batch& batch) {
+        ranges.insert(ranges.end(), batch.writes.begin(), batch.writes.end());
+        for (const auto& entry : batch.reachLists) ranges.insert(ranges.end(), entry.ranges->begin(), entry.ranges->end());
+    };
+    if (open != nullptr) append(*open);
+    for (const auto& batch : inFlight) append(*batch);
 }
 
 bool Recorder::ReadTracking() {
@@ -5365,7 +5468,7 @@ bool Recorder::PendingReadOverlaps(std::uint64_t address, std::size_t bytes, boo
 Recorder::GuestTouch Recorder::UnfinishedGuestTouch() const {
     const auto touch = [](const Batch& batch) {
         if (!batch.completions.empty() || !batch.validations.empty()) return GuestTouch::Completions;
-        if (!batch.writes.empty() || !batch.labelDwords.empty()) return GuestTouch::Writes;
+        if (!batch.writes.empty() || !batch.reachLists.empty() || !batch.labelDwords.empty()) return GuestTouch::Writes;
         if (batch.run.open || !batch.run.queued.empty() || !batch.keyStores.empty() || batch.queuedDumps != 0) return GuestTouch::Stores;
         if (!batch.reads.empty() || !batch.readLists.empty()) return GuestTouch::Reads;
         return GuestTouch::None;
@@ -5411,6 +5514,11 @@ std::optional<Recorder::PendingWriteInfo> Recorder::DescribePendingWrite(std::ui
         for (const auto& range : batch.writes) {
             if (address < range.second && range.first < end) return &range;
         }
+        for (const auto& entry : batch.reachLists) {
+            const auto& list = *entry.ranges;
+            const auto found = std::partition_point(list.begin(), list.end(), [&](const auto& range) { return range.second <= address; });
+            if (found != list.end() && found->first < end) return &*found;
+        }
         return nullptr;
     };
     const auto hasStore = [&](const Batch& batch) {
@@ -5427,13 +5535,31 @@ std::optional<Recorder::PendingWriteInfo> Recorder::DescribePendingWrite(std::ui
             if (batch.writeValues[i] != ReachValue) return info;
             if (!firstReach.has_value()) firstReach = i;
         }
-        if (!firstReach.has_value()) return info;
+        const std::pair<std::uint64_t, std::uint64_t>* listHit = nullptr;
+        WriteSource listWriter{};
+        if (!firstReach.has_value()) {
+            for (const auto& entry : batch.reachLists) {
+                const auto& list = *entry.ranges;
+                const auto found = std::partition_point(list.begin(), list.end(), [&](const auto& range) { return range.second <= address; });
+                if (found != list.end() && found->first < end) {
+                    listHit = &*found;
+                    listWriter = entry.writer;
+                    break;
+                }
+            }
+            if (listHit == nullptr) return info;
+        }
         for (auto older = olderBegin; older != inFlight.rend(); ++older) {
             if (hasStore(**older)) return info;
         }
         info.reachOnly = true;
-        info.reachBytes = batch.writes[*firstReach].second - batch.writes[*firstReach].first;
-        if (*firstReach < batch.writeSources.size()) info.writer = batch.writeSources[*firstReach];
+        if (firstReach.has_value()) {
+            info.reachBytes = batch.writes[*firstReach].second - batch.writes[*firstReach].first;
+            if (*firstReach < batch.writeSources.size()) info.writer = batch.writeSources[*firstReach];
+        } else {
+            info.reachBytes = listHit->second - listHit->first;
+            info.writer = listWriter;
+        }
         return info;
     };
     // With SyncThrough disabled every hit is a full Sync: the open batch (if any) is submitted and
@@ -6264,10 +6390,21 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
             if (batch->serial != targetSerial) continue;
             targetSubmittedAt = batch->submittedAt;
             targetRanges = batch->writes.size();
+            for (const auto& entry : batch->reachLists) targetRanges += entry.ranges->size();
             for (const auto& range : batch->writes) {
                 if (address < range.second && range.first < end) {
                     hit = range;
                     break;
+                }
+            }
+            if (hit.second == 0) {
+                for (const auto& entry : batch->reachLists) {
+                    const auto& list = *entry.ranges;
+                    const auto found = std::partition_point(list.begin(), list.end(), [&](const auto& range) { return range.second <= address; });
+                    if (found != list.end() && found->first < end) {
+                        hit = *found;
+                        break;
+                    }
                 }
             }
         }

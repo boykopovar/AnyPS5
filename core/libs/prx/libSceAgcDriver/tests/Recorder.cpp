@@ -2294,6 +2294,66 @@ void reachWriterTests(const Device& device, Recorder& recorder) {
     Require(recorder.Idle() && !recorder.PendingWriteOverlaps(0xc0000, 0x100), "the store and reach notes outlived their batches");
 }
 
+void reachListTests(const Device& device, Recorder& recorder) {
+    constexpr std::uint64_t program = 0x8000567800;
+    const auto list = std::make_shared<const Recorder::ReadList>(Recorder::ReadList{{0x140000, 0x150000}, {0x180000, 0x184000}});
+    const std::array<std::byte, 4> labelValue{std::byte{0x2a}, std::byte{0}, std::byte{0}, std::byte{0}};
+    const std::array<std::byte, 8> wideValue{std::byte{0x11}, std::byte{0x22}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}};
+    recorder.NoteLabel(0x140080, labelValue, 100, 0);
+    recorder.NoteLabel(0x160080, labelValue, 100, 0);
+    recorder.NoteLabel(0x180040, wideValue, 100, 0);
+    recorder.NoteLabel(0x190040, wideValue, 100, 0);
+    Recorder::CloseLabelGroup(1);
+    {
+        const Recorder::WriterProgramScope writer(program, true);
+        recorder.NotePendingReachList(list);
+    }
+    Require(recorder.PendingWriteOverlaps(0x140100, 0x10) && recorder.PendingWriteOverlaps(0x183f00, 0x200), "shared reach list did not overlap its ranges");
+    Require(!recorder.PendingWriteOverlaps(0x150000, 0x1000) && !recorder.PendingWriteOverlaps(0x184000, 0x100), "shared reach list overlapped outside its ranges");
+    Require(!recorder.PendingStoreOverlaps(0x140100, 0x10) && !recorder.PendingStoreOverlaps(0x180100, 0x10), "shared reach list counted as a pending store");
+    Require(!recorder.PendingWriteSettled(0x140100, 0x10) && recorder.PendingWriteSettled(0x160000, 0x10), "shared reach list open batch counted as settled");
+    Require(recorder.UnfinishedGuestTouch() == Recorder::GuestTouch::Writes, "shared reach list did not register as unfinished guest writes");
+    const auto firstNote = recorder.NewestWriteNote(0x140100, 0x10);
+    Require(firstNote != 0 && recorder.NewestStoreNote(0x140100, 0x10) == 0, "shared reach list note tracking disagreed with store tracking");
+    const std::array<std::uint64_t, 1> exceptFirst{firstNote};
+    Require(recorder.PendingWriterSerial(0x140100, 0x10) == recorder.OpenSerial(), "shared reach list did not report open writer serial");
+    Require(recorder.PendingWriterSerial(0x140100, 0x10, exceptFirst) == 0, "shared reach list ignored exceptNotes");
+    const auto over = recorder.PendingWritesOver(0x14ff00, 0x200);
+    Require(over.size() == 1 && over[0].begin == 0x140000 && over[0].end == 0x150000 && over[0].note == firstNote && over[0].value == Recorder::ReachValue, "PendingWritesOver missed shared reach list range");
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> allRanges;
+    const auto listedOnce = [&] {
+        recorder.PendingWriteRanges(allRanges);
+        return allRanges.size() == list->size() + 4 && std::all_of(list->begin(), list->end(), [&](const auto& range) { return std::count(allRanges.begin(), allRanges.end(), range) == 1; });
+    };
+    Require(listedOnce(), "PendingWriteRanges did not hold the four labels and each shared reach list entry once");
+    const auto described = recorder.DescribePendingWrite(0x180100, 4, true);
+    Require(described.has_value() && described->open && described->reachOnly && described->reachBytes == 0x4000 && described->writer.program == program && described->writer.indirect, "DescribePendingWrite lost shared reach list attribution");
+    Recorder::LabelRefusal hitRefusal = Recorder::LabelRefusal::None;
+    Recorder::LabelRefusal missRefusal = Recorder::LabelRefusal::None;
+    Recorder::LabelRefusal wideHitRefusal = Recorder::LabelRefusal::None;
+    Recorder::LabelRefusal wideMissRefusal = Recorder::LabelRefusal::None;
+    Require(!recorder.PendingLabel(0x140080, 4, 200, &hitRefusal).has_value() && hitRefusal == Recorder::LabelRefusal::Overwritten, "shared reach list did not mark overlapping 4-byte label overwritten");
+    Require(recorder.PendingLabel(0x160080, 4, 200, &missRefusal).has_value(), "shared reach list marked disjoint 4-byte label overwritten");
+    Require(!recorder.PendingLabel(0x180040, 8, 200, &wideHitRefusal).has_value() && wideHitRefusal == Recorder::LabelRefusal::Overwritten, "shared reach list did not mark overlapping wide label overwritten");
+    Require(recorder.PendingLabel(0x190040, 8, 200, &wideMissRefusal).has_value(), "shared reach list marked disjoint wide label overwritten");
+    {
+        const Recorder::WriterProgramScope writer(program + 0x200, false);
+        recorder.NotePendingReachList(list);
+    }
+    const auto secondNote = recorder.NewestWriteNote(0x140100, 0x10);
+    Require(secondNote > firstNote, "deduplicated shared reach list did not advance note serial");
+    Require(listedOnce(), "deduplicated shared reach list duplicated batch entries");
+    recorder.Submit();
+    recorder.NotePendingReachList(list);
+    Require(recorder.PendingWriteOverlaps(0x140100, 0x10), "shared reach list across batches lost overlap");
+    recorder.NotePendingWrite(0x140100, 0x10);
+    const auto storeOverList = recorder.DescribePendingWrite(0x140100, 4, true);
+    Require(storeOverList.has_value() && !storeOverList->reachOnly && recorder.PendingStoreOverlaps(0x140100, 4), "explicit store over shared reach list counted as reach-only");
+    recorder.Sync();
+    device.WaitQueue();
+    Require(recorder.Idle() && !recorder.PendingWriteOverlaps(0x140100, 0x10) && !recorder.PendingWriteOverlaps(0x180100, 0x10), "shared reach list outlived Sync");
+}
+
 // Completion counting: a write-back completion (OnComplete) is pending until its batch finished;
 // a completion label the GPU also stored (AfterCompletions storedOnGpu) is pending only once a CPU
 // write-back overlapped it (NoteWrittenBack, once per label), one the GPU has no view of from its
@@ -24147,6 +24207,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--reach-writer-only") {
             reachWriterTests(device, recorder);
+            reachListTests(device, recorder);
             std::cout << "Reach writer tests passed\n";
             return 0;
         }
