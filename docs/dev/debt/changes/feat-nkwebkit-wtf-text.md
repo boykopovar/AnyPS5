@@ -3,6 +3,7 @@
 ## add Unknown function info
 
 - [WTF print streams](../../../core/libs/prx/libSceNKWebKit/src/WtfPrintStream.cpp) (libSceNKWebKit) - not compared with a console module. `PrintStream::printf`, `printInternal` and `dumpCharacter` follow [PrintStream.cpp](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WTF/wtf/PrintStream.cpp), and [`StringPrintStream`](../../../core/libs/prx/libSceNKWebKit/src/WtfStringPrintStream.cpp) follows [StringPrintStream.cpp](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WTF/wtf/StringPrintStream.cpp). `TypedArrayMode` has the four values of 613.1.17 ([JSArrayBufferView.cpp](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/JavaScriptCore/runtime/JSArrayBufferView.cpp)) instead of 11.x flags. Faults: an unknown `ClockType` or `TypedArrayMode`, and a formatting error on an empty `StringPrintStream`. Closes when: compared with a console module.
+- [WTF dates and object dumps](../../../core/libs/prx/libSceNKWebKit/src/WtfGregorianDateTime.cpp) (libSceNKWebKit) - not compared with a console module. The `GregorianDateTime` constructors follow [GregorianDateTime.cpp](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WTF/wtf/GregorianDateTime.cpp) of 613.1.17: fractions of a millisecond round down, and beyond the JavaScript range of 8.64e15 ms, for infinity and for NaN the fields are what its double arithmetic gives in a compiled engine, where conversions to `int` stop at the limits. 11.x cuts fractions and gives zeros there. `BitVector::dump`, `MetaAllocatorHandle::dump`, `MediaTime::toJSONString` and `String::numberToStringFixedWidth` give the text of a compiled 610.2.8 engine. Faults: `BitVector::dump` on an empty or deleted hash table value, and `numberToStringFixedWidth` with more than 2^31 places on a number that rounds to zero. Closes when: compared with a console module.
 
 ## remove `_ZN3WTF11PrintStream20printfVariableFormatEPKcz`
 
@@ -67,3 +68,15 @@
 ## remove `_ZN3WTF17StringPrintStreamD1Ev`
 
 ## remove `_ZN3WTF17StringPrintStreamD2Ev`
+
+## remove `_ZN3WTF17GregorianDateTimeC1EdNS_15LocalTimeOffsetE`
+
+## remove `_ZN3WTF17GregorianDateTimeC2EdNS_15LocalTimeOffsetE`
+
+## remove `_ZNK3WTF19MetaAllocatorHandle4dumpERNS_11PrintStreamE`
+
+## remove `_ZN3WTF6String24numberToStringFixedWidthEdj`
+
+## remove `_ZNK3WTF9BitVector4dumpERNS_11PrintStreamE`
+
+## remove `_ZNK3WTF9MediaTime12toJSONStringEv`
