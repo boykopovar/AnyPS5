@@ -323,6 +323,23 @@ static void LongSleepRemainderIgnoresGpuCompletions() {
     }
 }
 
+static void PendingCompletionFollowsTheRequestedLength() {
+    const auto endsEarly = [](std::uint64_t remaining, std::uint64_t requested) {
+        KernelNoteGpuSubmit_nid_no_patch();
+        KernelWakeSleepers_nid_no_patch();
+        SleepWake::Request request{requested};
+        return SleepWake::Sleep(remaining, request);
+    };
+    constexpr std::uint64_t remainder = 20000;
+    Require(endsEarly(Millisecond, Millisecond));
+    Require(endsEarly(remainder, Millisecond));
+    Require(!endsEarly(Millisecond, 2 * Millisecond));
+#ifdef _WIN32
+    Require(!endsEarly(remainder, remainder));
+    Require(endsEarly(remainder, 50000));
+#endif
+}
+
 static void SatisfiedSleepDoesNotSleepThePauseAgain() {
     unsigned calls = 0;
     const auto start = GuestNanos();
@@ -400,7 +417,34 @@ static void HeldSleepKeepsTheEarlyWakeLimit(TSleep sleep) {
 }
 
 template <class TSleep>
+static void CompletionEndsASleepWhileTheClockIsPaused(TSleep sleep) {
+    std::atomic<bool> returned{false};
+    wokeAfterPause.store(false);
+    KernelNoteGpuSubmit_nid_no_patch();
+    KernelWakeSleepers_nid_no_patch();
+    KernelPauseGuestClock_nid_no_patch();
+    std::thread resumer([&] {
+        const auto limit = Clock::now() + std::chrono::seconds(5);
+        while (!returned.load() && Clock::now() < limit) std::this_thread::yield();
+        KernelResumeGuestClock_nid_no_patch();
+    });
+    KernelSetGuestSleepObserverForTests_nid_no_patch(&ObserveSleep);
+    const auto start = GuestNanos();
+    sleep();
+    const auto end = GuestNanos();
+    KernelSetGuestSleepObserverForTests_nid_no_patch(nullptr);
+    returned.store(true);
+    resumer.join();
+    Require(end == start);
+    Require(!wokeAfterPause.load());
+    const auto next = GuestNanos();
+    sleep();
+    Require(GuestNanos() - next >= Millisecond);
+}
+
+template <class TSleep>
 static void ShortSleepKeepsItsCompletionsThroughAHold(TSleep sleep) {
+    CompletionEndsASleepWhileTheClockIsPaused(sleep);
     HeldSleepWithoutACompletionIsFull(sleep);
     CompletionDuringTheResumeWaitEndsTheRetry(sleep);
     HeldSleepKeepsTheEarlyWakeLimit(sleep);
@@ -577,6 +621,7 @@ int main(int argc, char** argv) {
     NanosleepSpanningPauseWaitsOutThePause();
     LibcxxSleepForSpanningPauseWaitsOutThePause();
     LongSleepRemainderIgnoresGpuCompletions();
+    PendingCompletionFollowsTheRequestedLength();
     SatisfiedSleepDoesNotSleepThePauseAgain();
     WokenSleepReturnsAfterAPause();
     ShortSleepKeepsItsCompletionsThroughAHold(&ShortUsleep);
