@@ -327,6 +327,7 @@ public:
     void Evict(const char* reason);
     void Detach();
     bool Dirty() const;
+    bool HasUnstoredResults() const;
     bool CanReclaimCompleted(const Recorder& recorder) const;
     // Stores every pending image overlapping the range, except `except`; returns whether any was.
     // Stores into host-imported memory are recorded (not waited for): a CPU reader syncs afterwards.
