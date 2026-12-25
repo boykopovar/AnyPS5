@@ -7,6 +7,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include "BdaAbi.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
@@ -800,11 +801,40 @@ void DeclaredHeapThenStoreTests(AgcDriver::VulkanDevice& device) {
 
 }
 
+void PipelineClockTests(AgcDriver::VulkanDevice& device) {
+    Require(KernelGuestClockPauseEnabled_nid_no_patch(), "BDA store heap mirror: the pipeline clock test needs APS5_PAUSE_CLOCK_FOR_PIPELINES=1");
+    GuestHeap heap(true);
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    const auto shader = Compile(device, StoreCode, AddressData(heap.Address() + StoreOffset));
+    const auto programAddress = reinterpret_cast<std::uintptr_t>(StoreCode.data());
+    const auto beforeAhead = KernelGuestClockPauseGeneration_nid_no_patch();
+    device.PrebuildComputePipeline(shader, programAddress);
+    Require(device.ComputePipelineReady(shader), "BDA store heap mirror: the store pipeline built ahead is not ready");
+    Require(KernelGuestClockPauseGeneration_nid_no_patch() == beforeAhead, "BDA store heap mirror: a compute pipeline built ahead held the guest clock");
+    const auto dispatch = [&] {
+        const auto created = device.ComputePipelinesCreated();
+        const auto generation = KernelGuestClockPauseGeneration_nid_no_patch();
+        device.Dispatch(shader, 1, 1, 1, {}, programAddress);
+        device.WaitIdle();
+        return std::pair{device.ComputePipelinesCreated() - created, KernelGuestClockPauseGeneration_nid_no_patch() - generation};
+    };
+    const auto [variants, holds] = dispatch();
+    Require(AgcDriver::Graphics::HeapMirrorsWithin(heap.Address(), heap.Address() + HeapBytes).mirrors == 1, "BDA store heap mirror: the pipeline clock heap was not heap mirrored");
+    Require(variants == 1, "BDA store heap mirror: a store into a heap mirror whose base pipeline was built ahead created " + std::to_string(variants) + " compute pipelines, expected only its store pages variant");
+    Require(holds != 0, "BDA store heap mirror: the guest clock ran while the store pages variant of a compute pipeline was built");
+    for (std::uint32_t thread = 0; thread < Threads; ++thread) {
+        Require(heap.Load(StoreOffset + thread * sizeof(std::uint32_t)) == Stored(thread), "BDA store heap mirror: the pipeline clock dispatch lost the store of thread " + std::to_string(thread));
+    }
+    const auto [rebuilt, held] = dispatch();
+    Require(rebuilt == 0 && held == 0, "BDA store heap mirror: a dispatch that reused its store pages variant built " + std::to_string(rebuilt) + " compute pipelines and held the guest clock " + std::to_string(held) + " times");
+}
+
 int main(int argc, char** argv) {
     try {
         const bool budget = argc > 1 && std::string_view(argv[1]) == "--budget";
         const bool storePages = argc > 1 && std::string_view(argv[1]) == "--store-pages";
         const bool storePagesDefault = argc > 1 && std::string_view(argv[1]) == "--store-pages-default";
+        const bool pipelineClock = argc > 1 && std::string_view(argv[1]) == "--pipeline-clock";
         const bool outsideMutex = argc > 1 && std::string_view(argv[1]) == "--store-pages-outside-mutex";
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
@@ -839,6 +869,11 @@ int main(int argc, char** argv) {
                 StorePageTests(*device);
             }
             std::puts("BDA store heap mirror store page tests passed");
+            return 0;
+        }
+        if (pipelineClock) {
+            PipelineClockTests(*device);
+            std::puts("BDA store heap mirror pipeline clock tests passed");
             return 0;
         }
         if (outsideMutex) {

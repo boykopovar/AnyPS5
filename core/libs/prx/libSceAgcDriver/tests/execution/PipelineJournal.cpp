@@ -18,6 +18,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "BindlessImageAbi.hpp"
 #include "ShaderDiskCache.hpp"
@@ -545,9 +546,11 @@ void JournalTests() {
     }
     Require(std::filesystem::exists(journalPath) && std::filesystem::file_size(journalPath) > 0, "the journal file was not written");
     {
+        const auto beforeReplay = KernelGuestClockPauseGeneration_nid_no_patch();
         const auto device = OpenVulkanTestDevice();
         Require(device != nullptr, "the second device could not be opened");
         device->WaitForPipelineJournalReplay();
+        Require(KernelGuestClockPauseGeneration_nid_no_patch() == beforeReplay, "pipeline journal replay held the guest clock");
         const auto replayed = Snapshot();
         Require(replayed.journal.loadedRecipes == 2 && replayed.journal.loadedModules == 3 && replayed.journal.droppedRecords == 0, "the second run did not load the two recorded pipelines and their three modules");
         Require(replayed.journal.replayedGraphics == 1 && replayed.journal.replayedCompute == 1 && replayed.journal.replayRejected == 0 && replayed.journal.replayFailed == 0 && replayed.journal.replayPresent == 0, "the replay did not build one graphics and one compute pipeline");
@@ -1576,6 +1579,42 @@ int main(int argc, char** argv) {
             BackgroundCreateFallback(*device);
             return 0;
         }
+        if (argc == 2 && std::string(argv[1]) == "--pipeline-clock") {
+            const auto before = KernelGuestClockPausedNanos_nid_no_patch();
+            const auto device = OpenVulkanTestDevice();
+            if (!device) return VulkanTestSkipped;
+            Require(KernelGuestClockPauseEnabled_nid_no_patch(), "the test needs pipeline clock holds enabled");
+            Require(KernelGuestClockPausedNanos_nid_no_patch() == before, "opening a device paused guest time during probes");
+            Block output(BlockBytes);
+            std::memset(output.data, NarrowConstantStoreFixture::Fill, output.bytes);
+            const auto code = ComputeCode(0);
+            const auto words = AddressWords(output);
+            const auto address = reinterpret_cast<std::uintptr_t>(code.data());
+            AgcDriver::DriverDetail::ShaderSnapshot snapshot{address, 0, 0, {code.begin(), code.end()}, {}};
+            const std::span<const std::uint32_t> snapshotCode(snapshot.code);
+            const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{address, std::as_bytes(snapshotCode)}}};
+            const ShaderRecompiler::ShaderComputeStageInfo compute{{NarrowConstantStoreFixture::Threads, 1, 1}, 0, {false, false, false}, false, 1, {}};
+            const ShaderRecompiler::RecompileRequest request{
+                {ShaderStage::Compute, address, snapshotCode, 0, {}},
+                {32, 0, words, compute, std::nullopt, std::nullopt, memory},
+                device->Target(), {0, 0, 0, 128}, std::nullopt, false,
+            };
+            AgcDriver::DriverDetail::InvocationFor(snapshot, 0, request, false, nullptr, true);
+            const auto afterPreparation = KernelGuestClockPausedNanos_nid_no_patch();
+            Require(afterPreparation > before, "first-use shader preparation missed its guest clock hold");
+            AgcDriver::DriverDetail::InvocationFor(snapshot, 0, request, false, nullptr, true);
+            Require(KernelGuestClockPausedNanos_nid_no_patch() == afterPreparation, "a prepared shader hit paused guest time");
+            snapshot.prepared->deferredAbis.emplace_back();
+            AgcDriver::DriverDetail::InvocationFor(snapshot, 0, request, false, nullptr, true);
+            const auto afterDeferred = KernelGuestClockPausedNanos_nid_no_patch();
+            Require(snapshot.prepared->deferredAbis.empty() && afterDeferred > afterPreparation, "deferred ABI processing missed its guest clock hold");
+            const auto shader = CompileCompute(*device, code, words, 32);
+            device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+            device->WaitIdle();
+            Require(KernelGuestClockPausedNanos_nid_no_patch() > afterDeferred, "the first queue pipeline missed its guest clock hold");
+            ExpectConstantStore(output, "pipeline clock test");
+            return 0;
+        }
         const auto directory = std::filesystem::temp_directory_path() / ("aps5-pipeline-journal-test-" + std::to_string(std::random_device{}()));
         std::filesystem::create_directories(directory);
         SetEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
@@ -1766,6 +1805,11 @@ int main(int argc, char** argv) {
         if (argc >= 2 && std::string(argv[1]) == "--undecodable-module") {
             UndecodableModuleIsNotExpanded();
             std::puts("pipeline journal undecodable module passed");
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--replay-clock") {
+            Require(KernelGuestClockPauseEnabled_nid_no_patch(), "the test needs pipeline clock holds enabled");
+            JournalTests();
             return 0;
         }
         JournalTests();

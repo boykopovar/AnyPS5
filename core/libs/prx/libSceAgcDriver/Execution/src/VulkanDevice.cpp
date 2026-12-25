@@ -3676,22 +3676,14 @@ bool VulkanDevice::ComputePipelineReady(const ShaderRecompiler::RecompileResult&
 
 namespace {
 thread_local bool buildingAhead = false;
-
-bool PauseClockForPipelines() {
-    static const bool enabled = [] {
-        const auto* value = std::getenv("APS5_PAUSE_CLOCK_FOR_PIPELINES");
-        return value != nullptr && std::strcmp(value, "1") == 0;
-    }();
-    return enabled;
 }
 
-struct PipelineWaitClockPause {
-    const bool paused = !buildingAhead && PauseClockForPipelines();
-    PipelineWaitClockPause() { if (paused) KernelPauseGuestClock_nid_no_patch(); }
-    ~PipelineWaitClockPause() { if (paused) KernelResumeGuestClock_nid_no_patch(); }
-    PipelineWaitClockPause(const PipelineWaitClockPause&) = delete;
-    PipelineWaitClockPause& operator=(const PipelineWaitClockPause&) = delete;
-};
+PipelineBuildClockPause::PipelineBuildClockPause(bool wanted) : paused(wanted && !buildingAhead && KernelGuestClockPauseEnabled_nid_no_patch()) {
+    if (paused) KernelPauseGuestClock_nid_no_patch();
+}
+
+PipelineBuildClockPause::~PipelineBuildClockPause() {
+    if (paused) KernelResumeGuestClock_nid_no_patch();
 }
 
 void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress, bool background) {
@@ -7589,6 +7581,7 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     std::lock_guard lock(objects.splitMutex);
     const std::array<std::uint32_t, 4> key{base[0], base[1], base[2], storePages ? 1u : 0u};
     if (const auto found = objects.splitPipelines.find(key); found != objects.splitPipelines.end()) return found->second;
+    const PipelineBuildClockPause pause(!state->probingFloatControls);
     std::vector<ShaderRecompiler::PipelineSpecializationConstant> replaced;
     for (std::uint32_t component = 0; component < ShaderRecompiler::PipelineSpecialization::WorkgroupOffsetWords; ++component) replaced.push_back({ShaderRecompiler::PipelineSpecialization::WorkgroupOffsetBase + component, base[component]});
     if (storePages) replaced.push_back({ShaderRecompiler::PipelineSpecialization::StorePages, 1u});
@@ -7631,7 +7624,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
             other = pending->second;
         }
         computePipelinesJoined.fetch_add(1, std::memory_order_relaxed);
-        const PipelineWaitClockPause pause;
+        const PipelineBuildClockPause pause(!state->probingFloatControls);
         const CompileBudget::Idle slot;
         const CompileMemory::Idle idle;
         const HostStall::Scope stall(!buildingAhead);
@@ -7642,7 +7635,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
             computePipelinesBackgroundFallbacks.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    const PipelineWaitClockPause pause;
+    const PipelineBuildClockPause pause(!state->probingFloatControls);
     const HostStall::Scope stall(!buildingAhead);
     const auto finish = [&](std::shared_ptr<ComputePipelineObjects> built, std::exception_ptr error) {
         if (pipelineKey.identity.Empty()) {
