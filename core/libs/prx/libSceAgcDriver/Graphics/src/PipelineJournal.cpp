@@ -934,8 +934,8 @@ private:
         if (error) throw std::filesystem::filesystem_error("cannot resolve the pipeline journal directory", directory, error);
         directory = native;
 #endif
-        path = directory / "pipelines.journal";
-        lockPath = directory / "pipelines.journal.lock";
+        path = directory / ShaderRecompiler::ShaderDiskCache::PipelineJournalName();
+        lockPath = directory / (ShaderRecompiler::ShaderDiskCache::PipelineJournalName() + ".lock");
         maxBytes = configured("APS5_PIPELINE_JOURNAL_MAX_MIB", 1024u, std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
         Libc::StartHostThread([this] { run(); }).detach();
     }
@@ -1428,6 +1428,7 @@ public:
     void Cancel() override { stop.request_stop(); }
 
     void Wait() override {
+        std::lock_guard lock(waiting);
         for (auto& worker : workers) {
             if (worker.joinable()) worker.join();
         }
@@ -1548,7 +1549,12 @@ private:
             case ComputePipelineReplayStatus::Built: counters.compute.fetch_add(1, std::memory_order_relaxed); break;
             case ComputePipelineReplayStatus::Present: counters.present.fetch_add(1, std::memory_order_relaxed); break;
             case ComputePipelineReplayStatus::MemoryRefused: counters.memoryRefused.fetch_add(1, std::memory_order_relaxed); break;
+            case ComputePipelineReplayStatus::Skipped: counters.skipped.fetch_add(1, std::memory_order_relaxed); break;
             }
+            return;
+        }
+        if (hooks.computeOnly) {
+            counters.skipped.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         std::vector<const std::pair<const ShaderRecompiler::PipelineIdentity, LoadedModule>*> modules;
@@ -1605,6 +1611,7 @@ private:
 
     Context context;
     PipelineJournalHooks hooks;
+    std::mutex waiting;
     std::vector<std::thread> workers;
     std::once_flag loadOnce;
     LoadedJournal loaded;

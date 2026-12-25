@@ -124,10 +124,11 @@ public:
     [[nodiscard]] virtual bool Done() const = 0;
 };
 
-enum class ComputePipelineReplayStatus { Built, Present, MemoryRefused, Cancelled };
+enum class ComputePipelineReplayStatus { Built, Present, MemoryRefused, Cancelled, Skipped };
 
 struct PipelineJournalHooks {
     std::function<ComputePipelineReplayStatus(const ShaderRecompiler::RecompileResult& shader, bool pushConstants, std::stop_token stop)> compute;
+    bool computeOnly = false;
 };
 
 [[nodiscard]] std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties);

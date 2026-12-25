@@ -372,6 +372,10 @@ struct AddressStoreStats {
     std::uint64_t maskedBytes = 0;
 };
 AddressStoreStats AddressStoreCounters();
+// Bytes of writable GPU copies written back through a GPU readback since the process started.
+std::uint64_t CopyReadbackBytes();
+// Tests only: reads a writable copy back even when its buffer is already in cached host memory.
+void ForceCopyReadback(bool force);
 std::uint64_t SnapshotMismatches();
 struct HeapMirrorHold {
     std::uint64_t mirrors = 0;
@@ -526,6 +530,7 @@ public:
     bool CopiedWritesOverlap(std::uint64_t address, std::size_t bytes) const;
     // Guest ranges the shader may write through descriptors, as [begin, end).
     const std::vector<std::pair<std::uint64_t, std::uint64_t>>& Writes() const { return writes; }
+    std::span<const std::pair<std::uint64_t, std::uint64_t>> DeclaredWrites() const { return {writes.data(), addressStores ? declaredWrites : writes.size()}; }
     // Whether any written range lives in a copied buffer, so a write-back must run once the GPU is done.
     bool HasCopiedWrites() const;
     // Reports writes into host-imported memory (made by the GPU in place, or copied back into it by
@@ -801,6 +806,7 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> pendingReferenceCopies;
     std::vector<std::pair<std::uint64_t, std::shared_ptr<Buffer>>> heapReferenceCopies;
     std::vector<std::pair<std::uint64_t, std::shared_ptr<Buffer>>> heapReadbacks;
+    std::vector<std::pair<std::uint64_t, std::shared_ptr<Buffer>>> copyReadbacks;
     std::vector<std::uint64_t> evictedRanges;
     // UploadPrepare ran (regions are frozen); `uploaded` once UploadFinish ran.
     bool prepared = false;
