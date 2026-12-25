@@ -416,6 +416,17 @@ std::vector<Leaf> relocatedLeaves() {
     };
 }
 
+std::vector<Leaf> runTimeAllocationLeaves() {
+    return {
+        {"leaf filling an allocation of run-time size below a pushed register", {
+            0x56, 0x48, 0x89, 0xe1, 0x48, 0x89, 0xe0, 0x48, 0x2d, 0x00, 0x02, 0x00, 0x00, 0x48, 0x89, 0xc4,
+            0x48, 0x89, 0x7c, 0x24, 0xf8, 0x31, 0xd2, 0x48, 0x89, 0x14, 0x10, 0x48, 0x83, 0xc2, 0x08, 0x48,
+            0x81, 0xfa, 0x00, 0x02, 0x00, 0x00, 0x75, 0xef, 0x48, 0x8b, 0x44, 0x24, 0xf8, 0x48, 0x89, 0xcc,
+            0x5a, 0x48, 0x01, 0xd0, 0xc3,
+        }, kA + kB},
+    };
+}
+
 void writeRel32(std::uint8_t* at, const std::uint64_t target, const std::uint64_t next) {
     const auto displacement = static_cast<std::int64_t>(target) - static_cast<std::int64_t>(next);
     require(displacement >= std::numeric_limits<std::int32_t>::min() && displacement <= std::numeric_limits<std::int32_t>::max(), "a stub jump is out of rel32 range");
@@ -586,6 +597,17 @@ Codegen::RedZoneFrameReport runLeaves(const std::vector<Leaf>& leaves, const std
     return framing.Report;
 }
 
+void verifyUnrelocatedLeaves(const std::vector<Leaf>& leaves) {
+    const auto image = place(leaves);
+    const auto framing = load(image, true, true);
+    for (std::size_t index = 0; index < leaves.size(); ++index) {
+        const auto executed = run(image.Starts[index], false);
+        require(executed.Result == leaves[index].Expected,
+                std::string(leaves[index].Name) + ": returned " + hex(executed.Result) + " after the relocation pass, not " + hex(leaves[index].Expected));
+    }
+    require(framing.Report.Relocated == 0 && framing.Report.Framed == 0, "a leaf with an allocation of run-time size was relocated");
+}
+
 void verifySkippedLeaves(const std::vector<Leaf>& leaves) {
     const auto image = place(leaves);
     const auto framing = load(image, true);
@@ -625,6 +647,7 @@ int main() {
         const auto widened = runLeaves(widenedLeaves());
         require(widened.WidenedPrologues == 8 && widened.WidenedExits == 9 && widened.WidenedOperands == 12, "the leaves with short prologues and exits were framed with " + std::to_string(widened.WidenedPrologues) + " widened prologues, " + std::to_string(widened.WidenedExits) + " widened exits and " + std::to_string(widened.WidenedOperands) + " rsp operands in them, not 8, 9 and 12");
         verifySkippedLeaves(skippedDirectRspLeaves());
+        verifyUnrelocatedLeaves(runTimeAllocationLeaves());
         std::cout << "red-zone framer execution tests passed\n";
         return 0;
     } catch (const SteppingDegraded& error) {
