@@ -149,6 +149,16 @@ template<typename TAction> void RequireThrows(TAction action) {
     Require(false, "unsupported input must throw");
 }
 
+template<typename TAction> bool Faults(TAction action, const char* function) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 std::vector<unsigned char> Hex(std::string_view text) {
     Require(text.size() % 2 == 0, "hex fixture has complete bytes");
     std::vector<unsigned char> bytes;
@@ -537,27 +547,28 @@ void GuestPointerProbes() {
 
     RequireThrows([&] { CMAC_Update_nid_postfix(guardContext, "a", 1); });
     RequireThrows([&] { CMAC_Update_nid_postfix(readOnlyContext, "a", 1); });
-    RequireThrows([&] { CMAC_Update_nid_postfix(context.get(), pages.Guard(), 16); });
-    RequireThrows([&] { CMAC_Update_nid_postfix(context.get(), pages.Guard() - 8, 24); });
+    Require(Faults([&] { CMAC_Update_nid_postfix(context.get(), pages.Guard(), 16); }, "CMAC_Update"), "an unreadable message faults");
+    Require(Faults([&] { CMAC_Update_nid_postfix(context.get(), pages.Guard() - 8, 24); }, "CMAC_Update"), "a partly unreadable message faults");
 
     unsigned char tag[16];
     std::fill(std::begin(tag), std::end(tag), 0xa5);
     std::size_t outLength = 99;
     RequireThrows([&] { CMAC_Final_nid_postfix(guardContext, tag, &outLength); });
     RequireThrows([&] { CMAC_Final_nid_postfix(readOnlyContext, tag, &outLength); });
-    RequireThrows([&] { CMAC_Final_nid_postfix(context.get(), tag, reinterpret_cast<std::size_t*>(pages.ReadOnly())); });
-    RequireThrows([&] { CMAC_Final_nid_postfix(context.get(), tag, reinterpret_cast<std::size_t*>(pages.Guard())); });
-    RequireThrows([&] { CMAC_Final_nid_postfix(context.get(), pages.ReadOnly(), &outLength); });
-    RequireThrows([&] { CMAC_Final_nid_postfix(context.get(), pages.Guard(), &outLength); });
+    Require(Faults([&] { CMAC_Final_nid_postfix(context.get(), tag, reinterpret_cast<std::size_t*>(pages.ReadOnly())); }, "CMAC_Final"), "a read-only length faults");
+    Require(Faults([&] { CMAC_Final_nid_postfix(context.get(), tag, reinterpret_cast<std::size_t*>(pages.Guard())); }, "CMAC_Final"), "an unmapped length faults");
+    Require(Faults([&] { CMAC_Final_nid_postfix(context.get(), pages.ReadOnly(), &outLength); }, "CMAC_Final"), "a read-only tag faults");
+    Require(Faults([&] { CMAC_Final_nid_postfix(context.get(), pages.Guard(), &outLength); }, "CMAC_Final"), "an unmapped tag faults");
     Require(outLength == 99, "rejected final leaves output length unchanged");
     Require(std::all_of(std::begin(tag), std::end(tag), [](auto value) { return value == 0xa5; }), "rejected final leaves the tag alone");
     Require(errno == 73, "guest pointer probes preserve errno");
 
     const auto* unreadable = reinterpret_cast<const void*>(0x10);
-    RequireThrows([&] { CMAC_Update_nid_postfix(context.get(), unreadable, 16); });
-    RequireThrows([&] { CMAC_Update_nid_postfix(context.get(), unreadable, 1); });
-    RequireThrows([&] { CMAC_Update_nid_postfix(context.get(), unreadable, 48); });
-    RequireThrows([&] { CMAC_Final_nid_postfix(context.get(), tag, reinterpret_cast<std::size_t*>(0x10)); });
+    Require(Faults([&] { CMAC_Update_nid_postfix(context.get(), unreadable, 16); }, "CMAC_Update"), "a low message address faults");
+    Require(Faults([&] { CMAC_Update_nid_postfix(context.get(), unreadable, 1); }, "CMAC_Update"), "a short low message address faults");
+    Require(Faults([&] { CMAC_Update_nid_postfix(context.get(), unreadable, 48); }, "CMAC_Update"), "a long low message address faults");
+    Require(Faults([&] { CMAC_Final_nid_postfix(context.get(), tag, reinterpret_cast<std::size_t*>(0x10)); }, "CMAC_Final"), "a low length address faults");
+    Require(errno == 73, "faulting pointers preserve errno");
     RequireThrows([&] { CMAC_Final_nid_postfix(context.get(), reinterpret_cast<unsigned char*>(0x10), nullptr); });
     Require(Final(context.get()) == expectedTag, "rejected probes preserve CMAC state");
 
@@ -571,7 +582,7 @@ void GuestPointerProbes() {
     ProtectOnFinal::targetSize = pages.pageSize;
     ProtectOnFinal::arm = true;
     std::size_t flipLength = 99;
-    RequireThrows([&] { CMAC_Final_nid_postfix(flipContext.get(), pages.base, &flipLength); });
+    Require(Faults([&] { CMAC_Final_nid_postfix(flipContext.get(), pages.base, &flipLength); }, "CMAC_Final"), "a tag that becomes unwritable faults");
     Require(flipLength == 99, "failed tag publication preserves output length");
 #ifdef _WIN32
     {
