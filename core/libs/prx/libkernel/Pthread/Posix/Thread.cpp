@@ -2,6 +2,7 @@
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
 #include "prx/libkernel/Pthread/include/Cond.hpp"
 #include "prx/libkernel/Pthread/include/Rwlock.hpp"
+#include "prx/libkernel/Socket/include/SocketPoll.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include <array>
@@ -478,6 +479,7 @@ struct RegisterPthreadOnLoad {
             reinterpret_cast<decltype(sync.condTimedwait)>(scePthreadCondTimedwait),
             __pthread_cleanup_push_imp_nid_postfix,
             __pthread_cleanup_pop_imp_nid_postfix,
+            KernelReapRaisedDeliveries_nid_no_patch,
         };
         RegisterPthreadSyncForwards_nid_no_patch(&sync);
     }
