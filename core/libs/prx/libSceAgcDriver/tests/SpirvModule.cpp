@@ -5,10 +5,12 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <initializer_list>
 #include <iterator>
 #include <map>
+#include <new>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -24,6 +26,7 @@ using namespace ShaderRecompiler;
 namespace {
 
 int failures = 0;
+std::size_t allocations = 0;
 
 void check(bool condition, const char* what) {
     if (!condition) {
@@ -31,6 +34,20 @@ void check(bool condition, const char* what) {
         ++failures;
     }
 }
+
+}
+
+void* operator new(std::size_t bytes) {
+    ++allocations;
+    if (void* memory = std::malloc(bytes != 0u ? bytes : 1u)) return memory;
+    throw std::bad_alloc();
+}
+
+void operator delete(void* memory) noexcept { std::free(memory); }
+
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
+
+namespace {
 
 std::map<std::uint32_t, std::size_t> opcodeCounts(const std::vector<std::uint32_t>& words) {
     std::map<std::uint32_t, std::size_t> counts;
@@ -298,6 +315,59 @@ void testEmittedWordsAreStable() {
     check(counts.at(spv::OpNop) == 32, "the function body lost instructions");
 }
 
+}
+
+void testValueRoundsDoNotRebuildTheControlFlow() {
+    constexpr std::uint32_t Selections = 64u;
+    constexpr std::uint32_t FewSteps = 2u;
+    constexpr std::uint32_t ManySteps = 12u;
+    const auto allocationsFor = [](std::uint32_t steps) {
+        const auto op = [](std::uint32_t count, spv::Op code) { return (count << 16u) | static_cast<std::uint32_t>(code); };
+        std::uint32_t next = 64u;
+        std::vector<std::uint32_t> words{
+            spv::MagicNumber, 0x00010300u, 0u, 0u, 0u,
+            op(2, spv::OpCapability), spv::CapabilityShader,
+            op(3, spv::OpMemoryModel), spv::AddressingModelLogical, spv::MemoryModelGLSL450,
+            op(5, spv::OpEntryPoint), spv::ExecutionModelGLCompute, 6u, 0x6e69616du, 0u,
+            op(6, spv::OpExecutionMode), 6u, spv::ExecutionModeLocalSize, 1u, 1u, 1u,
+            op(2, spv::OpTypeVoid), 1u,
+            op(4, spv::OpTypeInt), 2u, 32u, 0u,
+            op(2, spv::OpTypeBool), 3u,
+            op(4, spv::OpTypePointer), 4u, spv::StorageClassPrivate, 2u,
+            op(3, spv::OpTypeFunction), 5u, 1u,
+            op(4, spv::OpConstant), 2u, 7u, 0u,
+            op(4, spv::OpVariable), 4u, 8u, spv::StorageClassPrivate,
+            op(5, spv::OpFunction), 1u, 6u, 0u, 5u,
+            op(2, spv::OpLabel), 9u,
+            op(4, spv::OpLoad), 2u, 10u, 8u,
+            op(5, spv::OpUGreaterThan), 3u, 11u, 10u, 7u,
+            op(5, spv::OpBitwiseOr), 2u, 12u, 10u, 7u,
+        };
+        auto value = 12u;
+        for (std::uint32_t step = 0; step < steps; ++step) {
+            words.insert(words.end(), {op(6, spv::OpSelect), 2u, next, 11u, value, 10u});
+            value = next++;
+        }
+        words.insert(words.end(), {op(3, spv::OpStore), 8u, value});
+        for (std::uint32_t selection = 0; selection < Selections; ++selection) {
+            const auto taken = next++;
+            const auto merge = next++;
+            words.insert(words.end(), {op(3, spv::OpSelectionMerge), merge, 0u, op(4, spv::OpBranchConditional), 11u, taken, merge, op(2, spv::OpLabel), taken,
+                op(3, spv::OpStore), 8u, 10u, op(2, spv::OpBranch), merge, op(2, spv::OpLabel), merge});
+        }
+        words.insert(words.end(), {op(1, spv::OpReturn), op(1, spv::OpFunctionEnd)});
+        words[3] = next;
+        const auto before = allocations;
+        const auto specialized = ShaderRecompiler::SpecializeSpirv(words);
+        const auto made = allocations - before;
+        const auto counts = opcodeCounts(specialized);
+        check(!counts.contains(spv::OpSelect) && !counts.contains(spv::OpBitwiseOr) && !counts.contains(spv::OpCopyObject), "a chain of selects between equal values was not folded");
+        check(counts.at(spv::OpLabel) == 2u * Selections + 1u && counts.at(spv::OpBranchConditional) == Selections, "folding values changed undecided selections");
+        return made;
+    };
+    const auto few = allocationsFor(FewSteps);
+    const auto many = allocationsFor(ManySteps);
+    check(many < few + (ManySteps - FewSteps) * Selections, "every round that only folded values rebuilt the blocks of the module");
 }
 
 void testStructExtractsAreNotShuffled() {
@@ -1636,6 +1706,7 @@ int main() {
     testEarlyReturnNestedSelectionKeepsOuterMerge();
     testIdsBeyondTheBoundAreRejected();
     testStructExtractsAreNotShuffled();
+    testValueRoundsDoNotRebuildTheControlFlow();
     testPrivateCompositeTableLoadFolding();
     testSelectTreeOverSpecializedFormatFolds();
     testSpecializedIdentitiesFold();

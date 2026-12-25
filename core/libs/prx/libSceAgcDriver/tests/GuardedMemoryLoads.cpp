@@ -1,6 +1,7 @@
 #define SPV_ENABLE_UTILITY_CODE
 #include <spirv/unified1/spirv.hpp>
 #undef SPV_ENABLE_UTILITY_CODE
+#include <spirv/unified1/GLSL.std.450.h>
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include "SpirvBackend/SpirvEmitter.hpp"
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <iostream>
 #include <map>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -276,6 +278,9 @@ private:
         case spv::OpPhi: return value(phiValues.at(id));
         case spv::OpIAdd: return argument(3) + argument(4);
         case spv::OpISub: return argument(3) - argument(4);
+        case spv::OpExtInst:
+            require(instruction[4] == GLSLstd450UMin, "unsupported extended instruction in access condition");
+            return std::min(argument(5), argument(6));
         case spv::OpIMul: return argument(3) * argument(4);
         case spv::OpShiftLeftLogical:
             require(argument(4) < 32, "undefined shift in access condition");
@@ -500,6 +505,26 @@ int main() {
         expectStore(true, 0, true, 0xfffffff8u, 0xffffffffu, 0x3ffffffeu);
         expectStore(true, 0, true, 64, 64, Unreachable);
         expectStore(true, 0, false, 8, 0xffffffffu, Unreachable);
+    });
+    run("a buffer bound selects nothing on the length, which crashes NVIDIA's compute compiler", [] {
+        const auto selectsLength = [](const std::vector<std::uint32_t>& module) {
+            std::set<std::uint32_t> lengths;
+            bool selected = false;
+            for (std::size_t offset = 5; offset < module.size(); offset += module[offset] >> 16u) {
+                const auto opcode = module[offset] & 0xffffu;
+                if (opcode == spv::OpArrayLength) lengths.insert(module[offset + 2]);
+                if (opcode == spv::OpSelect) selected |= lengths.contains(module[offset + 4]) || lengths.contains(module[offset + 5]);
+            }
+            require(!lengths.empty(), "the access reads no buffer length");
+            return selected;
+        };
+        const LoadCase store{ResourceKind::Buffer, IrOpcode::StoreBufferU32, IrType::Void, 32, 1, IrShaderStage::Compute, false, true, true};
+        const LoadCase atomic{ResourceKind::Buffer, IrOpcode::BufferAtomicIAdd32, IrType::U32, 32, 1, IrShaderStage::Compute, false, true, false, true};
+        for (const auto& test : {store, atomic}) require(!selectsLength(emitLoad(test, true, 8, 0xffffffffu, true, true)), "the bound is an OpSelect of OpArrayLength");
+        for (const std::uint32_t length : {1u, 2u, 3u, BufferDwords, 0x3fffffffu, 0x40000000u}) {
+            const auto expected = length > 2u ? 2u : Unreachable;
+            require(AccessTrace(emitLoad(store, true, 8, 0xffffffffu, true, true), 0, nullptr, length).Run() == std::vector<std::uint32_t>{expected}, "a store of word 2 ignored the length " + std::to_string(length));
+        }
     });
     run("a descriptor offset does not wrap an access to the start of its view", [] {
         const LoadCase store{ResourceKind::Buffer, IrOpcode::StoreBufferU32, IrType::Void, 32, 1, IrShaderStage::Compute, false, true, true};
