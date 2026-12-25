@@ -31,13 +31,23 @@ export const sdlControllerButtons = [
 export const controllerDestinations = [...chordButtons, 'None'];
 
 export const sdlControllerAxes = ['leftx', 'lefty', 'rightx', 'righty', 'lefttrigger', 'righttrigger'];
+export const controllerSlots = ['P1', 'P2', 'P3', 'P4'];
 const stickAxes = ['LeftStickX', 'LeftStickY', 'RightStickX', 'RightStickY'];
 const stickDestinations = [...stickAxes, ...stickAxes.map(axis => `-${axis}`), 'None'];
 export const axisDestinations = axis => axis.endsWith('trigger') ? controllerDestinations : stickDestinations;
 
+function scopedRemapSource(name, sources) {
+    const separator = name.indexOf(':');
+    if (separator < 0) return canonicalValue(name, sources);
+    const player = canonicalValue(asciiTrim(name.slice(0, separator)), controllerSlots);
+    if (!player) throw new Error('Controller slot must be P1, P2, P3 or P4.');
+    const source = canonicalValue(asciiTrim(name.slice(separator + 1)), sources);
+    return source && `${player}:${source}`;
+}
+
 function parseControllerRemap(button, value, used) {
     const name = typeof button === 'string' ? asciiTrim(button) : '';
-    const source = canonicalValue(name, sdlControllerButtons);
+    const source = scopedRemapSource(name, sdlControllerButtons);
     if (!source) throw new Error(`Unknown SDL controller button '${name}'.`);
     if (used.has(source)) throw new Error(`SDLButton:${source} is set more than once.`);
     const destination = canonicalValue(value, controllerDestinations);
@@ -48,7 +58,7 @@ function parseControllerRemap(button, value, used) {
 
 function parseAxisRemap(axis, value, used) {
     const name = typeof axis === 'string' ? asciiTrim(axis) : '';
-    const source = canonicalValue(name, sdlControllerAxes);
+    const source = scopedRemapSource(name, sdlControllerAxes);
     if (!source) throw new Error(`Unknown SDL controller axis '${name}'.`);
     if (used.has(source)) throw new Error(`SDLAxis:${source} is set more than once.`);
     const destinations = axisDestinations(source);

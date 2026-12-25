@@ -4,7 +4,9 @@
 #include "prx/libSceAgc/DcbDraw/include/DrawIndexed.hpp"
 #include "prx/libSceAgc/DcbDraw/include/DrawNonIndexed.hpp"
 #include "prx/libSceAgc/DcbFlow/include/Memory.hpp"
+#include "prx/libSceAgc/Patch/include/Nop.hpp"
 #include "prx/libSceAgc/Patch/include/Rewind.hpp"
+#include "prx/libSceAgc/Predication/include/Predication.hpp"
 #include "prx/libSceAgcDriver/include/AgcDriver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -252,7 +254,19 @@ void testNopPad() {
     check(AgcDriver::Pm4::PacketWords(0xffff1000u) == 1, "the one-dword NOP is not one dword");
     for (const auto queue : {0u, 0x20u}) AgcDriver::Pm4::Validate(std::vector<std::uint32_t>{0xffff1000u}, queue);
     expectFailure([] { AgcDriver::Pm4::Validate(std::vector<std::uint32_t>{0xffff1000u, 0}, 0); }, "filler size");
-    for (const auto header : {0xffff1001u, 0xffff1002u}) check(AgcDriver::Pm4::PacketWords(header) == 0x4001, "a NOP with count 0x3fff and header flags is not sized by its count");
+    check(AgcDriver::Pm4::PacketWords(0xffff1002u) == 0x4001, "a NOP with count 0x3fff and header flags is not sized by its count");
+    for (const std::uint32_t count : {1u, 2u, 5u}) {
+        std::array<std::uint32_t, 8> words{};
+        CommandBuffer buffer{};
+        buffer.bottom = buffer.cursor_up = words.data();
+        buffer.top = buffer.cursor_down = words.data() + words.size();
+        sceAgcSetPacketPredication(sceAgcSetNop(&buffer, count), 1);
+        const std::vector<std::uint32_t> packet(words.data(), buffer.cursor_up);
+        check((packet[0] & 1u) != 0 && AgcDriver::Pm4::PacketWords(packet[0]) == count, "a predicated NOP has another size than its builder wrote");
+        for (const auto queue : {0u, 0x20u}) AgcDriver::Pm4::Validate(packet, queue);
+        AgcDriver::QueueState state;
+        execute(state, packet);
+    }
     AgcDriver::Pm4::Validate(makePacket(0x10, {0}), 0);
     std::vector<std::uint32_t> largest(0x4000, 0);
     largest[0] = 0xfffe1000u;
@@ -373,7 +387,9 @@ void testValidationMessages() {
     check(validationMessage(makePacket(0x10, {0x68750000u}), 0) == "typed user-data and legacy flip markers are not implemented", "the typed user-data NOP message changed");
     check(validationMessage(makePacket(0x10, {0x687500ffu, 1}), 0x20) == "typed user-data and legacy flip markers are not implemented", "the typed user-data NOP message changed on a compute queue");
     check(validationMessage(makePacket(0x10, {0x68740000u}), 0).empty(), "a NOP close to the typed user-data tag was rejected");
-    check(validationMessage(makePacket(0x10, {0}, 1), 0) == "unsupported NOP header flags", "the NOP header flags message changed");
+    check(validationMessage(makePacket(0x10, {0}, 3), 0) == "unsupported NOP header flags", "the NOP header flags message changed");
+    check(validationMessage(makePacket(0x10, {0, 0, 0, 0, 0}, 0x5d), 0) == "unsupported NOP header flags", "a predicated flip was accepted as a NOP");
+    check(validationMessage(makePacket(0x10, {0, 0, 0}, 0x19), 0) == "unsupported NOP header flags", "a predicated rendering wait was accepted as a NOP");
     check(validationMessage(makePacket(0x10, {0}, 2), 0) == "unsupported NOP header flags", "the NOP header flags message changed");
     check(validationMessage(makePacket(0x10, {0}, 4), 0) == "custom packet has no implemented contract in the reference dispatch table", "an unknown custom NOP message changed");
     check(validationMessage(makePacket(0x7a, {0x10000010, 1}), 0) == "indexed register bank selection is not implemented", "indexed bank message changed");
@@ -2364,6 +2380,25 @@ void testPredicatedSubmission() {
     AgcDriverWaitIdle_nid_postfix();
 }
 
+void testPredicatedNopIgnoresPredicate() {
+    constexpr std::uint32_t zPass = 1u << 16u;
+    alignas(16) std::array<std::uint64_t, 2 * AgcDriver::Pm4::SampleDumpBlocks> counters{};
+    alignas(16) std::uint32_t written = 0;
+    std::vector<std::uint32_t> commands;
+    for (const auto& packet : {
+        makePacket(0x46, {0x138, 0x400, 0}),
+        makePacket(0x20, {zPass | 0x100u, low(counters.data()), high(counters.data())}),
+        makePacket(0x10, {0}, 1),
+        makePacket(0x20, {0, 0, 0}),
+        makePacket(0x46, {0x138, 0x400 | (0xffffu << 11u), 0}),
+        makePacket(0x37, {0x100, low(&written), high(&written), 7})
+    }) commands.insert(commands.end(), packet.begin(), packet.end());
+    Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "predicated NOP submission failed");
+    AgcDriverWaitIdle_nid_postfix();
+    check(written == 7, "a predicated NOP stopped the packets that follow it");
+}
+
 std::vector<std::uint32_t> condWrite(std::uint32_t control, const std::uint32_t& poll, std::uint32_t reference, std::uint32_t mask, std::uint32_t& target, std::uint32_t value) {
     return makePacket(0x45, {control, low(&poll), high(&poll), reference, mask, low(&target), high(&target), value});
 }
@@ -4204,6 +4239,7 @@ int main(int argc, char** argv) {
         testRegisterListReadAgainAtExecution();
         testIndexAttributesReadAtExecution();
         testPredicatedSubmission();
+        testPredicatedNopIgnoresPredicate();
         testConditionalSubmission();
         testRejectionReportUsesTheSubmissionQueue();
         testSuspendPointWritesQueuedLabels();

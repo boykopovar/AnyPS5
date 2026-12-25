@@ -30,10 +30,11 @@ AspectFitRect ComputePresentationRect_nid_postfix(std::uint32_t sourceWidth, std
 
 }
 
-enum class PresentationAspect { Keep, Stretch };
+enum class PresentationAspect { Keep, Stretch, Native };
 
 PresentationAspect SelectPresentationAspect(const char* value);
 AspectFitRect ComputePresentationRect(PresentationAspect aspect, std::uint32_t sourceWidth, std::uint32_t sourceHeight, std::uint32_t destinationWidth, std::uint32_t destinationHeight);
+AspectFitRect ComputeOverlayPresentationRect(AspectFitSize overlaySize, AspectFitSize destinationSize, AspectFitSize mainSize);
 }
 
 #endif

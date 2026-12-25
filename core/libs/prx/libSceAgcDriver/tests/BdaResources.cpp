@@ -66,6 +66,7 @@ void addressTableKeyTests() {
     Require(AddressTableKey(written, own) != plain && AddressTableKey(written, own) != AddressTableKey(otherWritten, own), "BDA table keys of builds that differ only in their written ranges are equal");
     Require(AddressTableKey({}, moved) != plain, "BDA table keys of builds whose own region moved are equal");
     Require(AddressTableKey(ownAsWrites, {}) != plain, "written ranges and own regions with the same words give one BDA table key");
+    Require(AddressTableKey(written, {}, true) != AddressTableKey(written, {}), "BDA table keys of builds that differ only in storing through addresses are equal");
 }
 
 void snapshotTableTests(const Context& context, const BdaTestAccess& access) {
@@ -3179,6 +3180,80 @@ void spaceReadAcrossImportsTests(const Context& context, const BdaTestAccess& ac
         if (after.enabled && build == 2) Require(after.hits == before.hits + 1 && after.dissolvedOverlap == before.dissolvedOverlap && after.dissolvedImports == before.dissolvedImports, "a read-only V# across two imports dissolved the cached address space once its imports were joined");
     }
     for (std::size_t index = 0; index < 3; ++index) change(guest + index * piece, false);
+    SetHostImportWindow(0);
+    ::operator delete(block, std::align_val_t{window});
+}
+
+void spaceUpdateTests(const Context& context) {
+    constexpr std::size_t piece = 65536;
+    constexpr std::size_t pieces = 24;
+    constexpr std::size_t window = 4 * piece;
+    if (!AddressSpaceCounters().enabled) return;
+    const bool updates = std::getenv("APS5_NO_SPACE_UPDATE") == nullptr;
+    void* block = ::operator new(pieces * piece, std::align_val_t{window});
+    auto* guest = static_cast<std::uint8_t*>(block);
+    const auto first = reinterpret_cast<std::uintptr_t>(block);
+    std::memset(guest, 0x5a, pieces * piece);
+    auto importing = context;
+    importing.hostImportAlignment = piece;
+    SetHostImportWindow(window);
+    enum class Access { None, Read, Write, Cpu };
+    std::array<Access, pieces> model{};
+    const auto set = [&](std::size_t index, Access access) {
+        auto* range = guest + index * piece;
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (model[index] != Access::None) GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, range);
+        if (access != Access::None) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, range, piece, true, access == Access::Write, access != Access::Cpu);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+        model[index] = access;
+    };
+    const auto check = [&](const std::string& what) {
+        GuestBufferMemory leased(importing);
+        leased.AcquireRegistered();
+        leased.Upload(true);
+        auto ranges = leased.AddressRanges();
+        for (std::size_t index = 0; index < pieces; ++index) {
+            const auto begin = first + index * piece;
+            const bool covered = std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return range.begin <= begin && begin + piece <= range.end; });
+            const bool touched = std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return range.begin < begin + piece && begin < range.end; });
+            const bool mapped = model[index] == Access::Read || model[index] == Access::Write;
+            Require(covered == mapped && touched == mapped, what + ": piece " + std::to_string(index) + (mapped ? " is missing from" : " is still in") + " the address space");
+            if (mapped) Require(HostImportCovers(importing, begin, piece), what + ": piece " + std::to_string(index) + " is mapped without an import");
+        }
+        for (std::size_t index = 1; index < ranges.size(); ++index) Require(ranges[index - 1].end <= ranges[index].begin, what + ": two regions of the address space overlap");
+        leased.WriteBack();
+    };
+    for (std::size_t index = 0; index < pieces; ++index) set(index, index % 8 < 4 ? Access::Write : Access::Read);
+    check("the first build");
+    auto before = AddressSpaceCounters();
+    set(1, Access::None);
+    check("a build after one removal");
+    auto after = AddressSpaceCounters();
+    Require(after.updated == before.updated + (updates ? 1u : 0u), "a build after one removal did not take the address space from the change log");
+    Require(after.updateKeptRanges - before.updateKeptRanges == (updates ? pieces - 4 : 0), "a build after one removal kept " + std::to_string(after.updateKeptRanges - before.updateKeptRanges) + " ranges, expected the " + std::to_string(pieces - 4) + " outside its import window");
+    before = after;
+    set(1, Access::Write);
+    set(9, Access::Read);
+    check("a build after two changes");
+    after = AddressSpaceCounters();
+    Require(after.updated == before.updated + (updates ? 1u : 0u) && after.updateKeptRanges - before.updateKeptRanges == (updates ? pieces - 8 : 0), "a build after changes in two import windows kept " + std::to_string(after.updateKeptRanges - before.updateKeptRanges) + " ranges");
+    std::uint32_t random = 0x2f6e2b1u;
+    const auto next = [&](std::uint32_t limit) {
+        random ^= random << 13u;
+        random ^= random >> 17u;
+        random ^= random << 5u;
+        return random % limit;
+    };
+    before = after;
+    for (std::uint32_t step = 0; step < 200; ++step) {
+        const auto changes = next(3) + 1u;
+        for (std::uint32_t change = 0; change < changes; ++change) set(next(pieces), static_cast<Access>(next(4)));
+        check("step " + std::to_string(step));
+    }
+    after = AddressSpaceCounters();
+    Require(updates ? after.updated - before.updated > 100 : after.updated == before.updated, "only " + std::to_string(after.updated - before.updated) + " of 200 builds after a change took the address space from the change log");
+    std::cout << "address space update tests passed: " << after.updated - before.updated << " of 200 builds updated, " << after.updateKeptRanges - before.updateKeptRanges << " of " << after.updateRanges - before.updateRanges << " ranges kept\n";
+    for (std::size_t index = 0; index < pieces; ++index) set(index, Access::None);
     SetHostImportWindow(0);
     ::operator delete(block, std::align_val_t{window});
 }
@@ -6385,8 +6460,64 @@ void RunHostImportIdleTests(const Context& context) {
     std::cout << "host imports unused for the idle time are released and imported again when used\n";
 }
 
+void atomicBufferPhaseTests(const Context& context) {
+    constexpr std::uint32_t QwordBytes = GuestBufferMemory::WidestAtomicBytes;
+    constexpr std::size_t ViewBytes = 32;
+    auto dwordOffsets = context;
+    dwordOffsets.limits.minStorageBufferOffsetAlignment = GuestBufferMemory::DwordBytes;
+    alignas(64) std::array<std::uint32_t, 16> guest{};
+    const auto address = reinterpret_cast<std::uintptr_t>(guest.data());
+    for (const auto lowest : {address, address + GuestBufferMemory::DwordBytes}) {
+        for (const auto base : {address + GuestBufferMemory::DwordBytes, address + QwordBytes}) {
+            GuestBufferMemory memory(dwordOffsets);
+            memory.AddWritable(lowest, ViewBytes);
+            memory.AddWritable(base, ViewBytes, true);
+            memory.Upload(false);
+            std::uint32_t adjustment = 0;
+            const auto view = memory.Descriptor(base, ViewBytes, adjustment, QwordBytes);
+            Require(view.offset % QwordBytes == 0, "a buffer with atomics is bound off a 64-bit element");
+            Require(adjustment == base % QwordBytes, "a buffer with atomics is adjusted by " + std::to_string(adjustment) + " bytes, its guest base lies " + std::to_string(base % QwordBytes) + " bytes past a 64-bit element");
+        }
+    }
+    for (const auto headroom : {std::uint32_t{0}, GuestBufferMemory::DwordBytes}) {
+        auto limited = dwordOffsets;
+        limited.limits.maxStorageBufferRange = ViewBytes + headroom;
+        GuestBufferMemory memory(limited);
+        memory.AddWritable(address, ViewBytes);
+        memory.AddWritable(address + GuestBufferMemory::DwordBytes, ViewBytes, true);
+        memory.Upload(false);
+        std::uint32_t adjustment = 0;
+        const auto view = memory.Descriptor(address + GuestBufferMemory::DwordBytes, ViewBytes, adjustment, QwordBytes);
+        Require(adjustment == headroom, "a buffer with atomics whose size leaves " + std::to_string(headroom) + " bytes to the device's range limit is adjusted by " + std::to_string(adjustment) + " bytes");
+        Require(view.range == ViewBytes + adjustment, "a buffer with atomics near the device's range limit is bound with " + std::to_string(view.range) + " bytes");
+    }
+    for (const auto headroom : {std::uint32_t{0}, GuestBufferMemory::DwordBytes}) {
+        for (const bool secondView : {false, true}) {
+            auto qwordOffsets = context;
+            qwordOffsets.limits.minStorageBufferOffsetAlignment = QwordBytes;
+            qwordOffsets.limits.maxStorageBufferRange = ViewBytes + headroom;
+            GuestBufferMemory memory(qwordOffsets);
+            const auto base = address + GuestBufferMemory::DwordBytes;
+            memory.AddWritable(base, ViewBytes, true);
+            if (secondView) memory.AddWritable(base, QwordBytes);
+            memory.Upload(false);
+            std::uint32_t adjustment = 0;
+            const auto view = memory.Descriptor(base, ViewBytes, adjustment, QwordBytes);
+            Require(adjustment == headroom && view.range == ViewBytes + headroom, "a lone buffer with atomics whose size leaves " + std::to_string(headroom) + " bytes to the device's range limit is bound with " + std::to_string(view.range) + " bytes, " + std::to_string(adjustment) + " of them below its base");
+        }
+    }
+    GuestBufferMemory memory(dwordOffsets);
+    memory.AddSnapshot({address, std::as_bytes(std::span(guest)).first(GuestBufferMemory::DwordBytes)});
+    memory.AddWritable(address + GuestBufferMemory::DwordBytes, ViewBytes, true);
+    memory.Upload(false);
+    std::uint32_t adjustment = 0;
+    static_cast<void>(memory.Descriptor(address, GuestBufferMemory::DwordBytes, adjustment));
+    Require(adjustment == 0, "a snapshot below a buffer with atomics lost its own region");
+}
+
 void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     faultSlotTests(context, access);
+    atomicBufferPhaseTests(context);
     alignas(64) std::array<std::uint32_t, 16> guest{};
     guest[0] = 123;
     const auto address = reinterpret_cast<std::uintptr_t>(guest.data());
@@ -6623,6 +6754,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     spaceReadListTests(context);
     importWindowTests(context);
     spaceReadAcrossImportsTests(context, access);
+    spaceUpdateTests(context);
     spaceReadAcrossImportsWrittenTests(context);
     spaceReadsAcrossImportsMergedTests(context, access);
     spacePatchedAfterImportChangeTests(context);
