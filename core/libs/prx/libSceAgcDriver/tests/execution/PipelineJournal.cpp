@@ -1440,15 +1440,15 @@ void FrontEndReturnRefreshesUnchangedRecipes() {
         const auto records = ReadJournalRecords(ReadJournal(path));
         Require(!records.empty() && HoldsComputeRecord(records.back(), returning), "the pipeline used after the front-end return is not the newest record");
         const auto again = CompileCompute(*device, ComputeCode(50), words, 32);
-        AgcDriver::Graphics::RecordComputePipeline(again, false);
-        AgcDriver::Graphics::RecordComputePipeline(again, true);
+        const std::array<AgcDriver::Graphics::CompiledShader, 1> stages{{{ShaderRecompiler::ShaderStage::Compute, &again, 0}}};
+        AgcDriver::Graphics::RecordComputePipeline(again, AgcDriver::Graphics::PushConstantStages(stages) != 0);
         AgcDriver::Graphics::FlushPipelineJournal();
-        Require(ReadJournalRecords(ReadJournal(path)).size() == records.size() + 1, "a pipeline already recorded after the front-end return was recorded again");
+        Require(ReadJournalRecords(ReadJournal(path)).size() == records.size(), "a pipeline already recorded after the front-end return was recorded again");
     }
-    SetEnvironment("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", "2");
+    SetEnvironment("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", "1");
     {
         const auto device = OpenVulkanTestDevice();
-        Require(device != nullptr, "the device replaying two pipelines after the front-end return could not be opened");
+        Require(device != nullptr, "the device replaying one pipeline after the front-end return could not be opened");
         device->WaitForPipelineJournalReplay();
         const auto created = device->ComputePipelinesCreated();
         DispatchCode(*device, words, 50);
