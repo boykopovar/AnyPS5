@@ -685,7 +685,8 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
         if (shaderImageMinLod) {
             const auto& words = snapshot.images.at(index).dwords;
             const auto clamp = RelativeMinLod(words)[0];
-            if (clamp != 0u) RequireShaderMinLod(info, snapshot, index, modes.at(imageModes[index]), clamp);
+            const bool comparesColor = info.images[index].depthCompare && (modes.at(imageModes[index]).emulatedCompare & EmulatedCompare::Enabled) != 0u;
+            if (clamp != 0u && !comparesColor) RequireShaderMinLod(info, snapshot, index, modes.at(imageModes[index]), clamp);
             plan.specialization.push_back({PipelineSpecialization::MinLodBase + index, std::bit_cast<std::uint32_t>(static_cast<float>(clamp) / 256.0f)});
         }
         const auto storage = ResourceMaterializer::StorageReadImage(info, index);

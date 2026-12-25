@@ -6990,7 +6990,8 @@ void ShaderResources::addImageBinding(const ShaderRecompiler::DescriptorBinding&
             std::array<std::uint32_t, 4> normalizedWords{};
             if (element < binding.samplerCoordinatesIgnored.size() && binding.samplerCoordinatesIgnored[element]) {
                 std::copy(guestWords.begin(), guestWords.end(), normalizedWords.begin());
-                normalizedWords[0] &= ~(1u << 15u);
+                normalizedWords[0] &= ~((1u << 15u) | (3u << 29u));
+                normalizedWords[2] &= ~(3u << 26u);
                 guestWords = normalizedWords;
             }
             const auto words = guestWords;
