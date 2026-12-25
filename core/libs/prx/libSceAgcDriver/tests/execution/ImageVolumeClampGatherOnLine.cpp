@@ -247,9 +247,12 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        const bool nonConstantOffsets = device->Target().nonConstantImageOffsets;
+        if (!nonConstantOffsets) std::puts("image_sample_*_cl_o cases skipped without VK_KHR_maintenance8");
         FillLine();
         for (std::size_t index = 0; index < Accesses.size(); ++index) {
             const auto& access = Accesses[index];
+            if (HasOffset(access) && !nonConstantOffsets) continue;
             for (std::uint32_t level = 0; level < (access.leveled ? Levels : 1u); ++level) {
                 for (const auto border : {Border::None, Border::White, Border::Table}) {
                     FillInput(access, level);
@@ -264,6 +267,7 @@ int main() {
         Check(gather, 0u);
         Check(gather, 0u, Result + 4u);
         for (const auto& access : Accesses) {
+            if (HasOffset(access) && !nonConstantOffsets) continue;
             FillInput(access, 0u);
             RequireTableRead(*device, Codes[static_cast<std::size_t>(&access - Accesses.data())].words, access.name);
         }
