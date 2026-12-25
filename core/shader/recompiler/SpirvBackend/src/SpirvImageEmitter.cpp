@@ -53,6 +53,7 @@ struct SampleSetup {
     IrTextureNumericClass numericClass;
     bool dref;
     std::uint32_t coord;
+    std::uint32_t unroundedCoord;
 };
 
 std::uint32_t RuntimeImageSwizzle(SpirvEmitterState& state, std::uint32_t resource, std::uint32_t component) {
@@ -2845,7 +2846,7 @@ SampleSetup MakeSampleSetup(SpirvValueEmitContext& ctx, const ImageEmitAccess& a
         if (dref || access.inst.Opcode() != IrOpcode::ImageSampleRaw || (access.mem.imageSampleFlags != RdnaImageSampleFlagLevelZero && access.mem.imageSampleFlags != RdnaImageSampleFlagLod)) ctx.Fail(access.inst, "reads a 1D array laid out as rows of a 2D image other than by image_sample_lz or image_sample_l");
         coord = LayerRowsCoord(ctx, access, coord);
     }
-    SampleSetup setup{dimensionInfo, layout, access.image.numericClass, dref, coord};
+    SampleSetup setup{dimensionInfo, layout, access.image.numericClass, dref, coord, coord};
     const auto& sampler = ctx.state.program.Info().samplers.at(access.mem.sampler);
     const bool pointRoundSampled = sampler.table == NoTable && (sampler.uses & (SamplerUseExplicitLod | SamplerUseImplicitLod | SamplerUseGradient | SamplerUseCompare)) != 0u;
     if (!GcnGuestShaders() && !access.image.cube && !access.image.layerRows && dimensionInfo.multisampled == 0u && access.inst.Opcode() != IrOpcode::ImageGatherRaw && pointRoundSampled) setup.coord = PointRoundSampleCoord(ctx, access, setup);
@@ -3464,7 +3465,7 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         };
         const auto sampleSlices = [&] {
             const auto component = state.module.AllocateId();
-            state.module.AddFunction(spv::OpCompositeExtract, f32, component, coord, 2u);
+            state.module.AddFunction(spv::OpCompositeExtract, f32, component, setup.unroundedCoord, 2u);
             const auto blend = any(VolumeFilter::BlendSlices);
             const auto slices = EmitVolumeSlices(ctx, access, component, any(VolumeFilter::Truncate), any(VolumeFilter::Periodic), blend);
             const auto sampleSlice = [&](std::uint32_t slice) {
