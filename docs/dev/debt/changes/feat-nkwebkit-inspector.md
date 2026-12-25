@@ -14,6 +14,7 @@
 - [JSC::HandleSet](../../../core/libs/prx/libSceNKWebKit/src/JscStrongHandle.cpp) (libSceNKWebKit) - not compared with a console module. Node, block and set follow [HandleSet.h](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/JavaScriptCore/heap/HandleSet.h) and HandleBlock.h of WebKit 613.1.17: 80 bytes with a list for cells and one for all other handles. Contents and order of both lists were equal to a build of WebKit 610.2.8. The set has 128 bytes in WebKit 610 and 48 in 616.1.27, so for programs below SDK 6.00 and from 9.00 on `grow` and every copy, assignment or release of a filled handle stop. A handle made from a `VM` does not exist yet. Closes when: compared with a console module.
 - [Inspector::ConsoleMessage](../../../core/libs/prx/libSceNKWebKit/src/InspectorConsoleMessage.cpp) (libSceNKWebKit) - not compared with a console module. The accessors, `clear` and the destructors of `ConsoleMessage` and `ScriptArguments` behaved like a build of WebKit 610.2.8; the 88-byte layout follows [ConsoleMessage.h](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/JavaScriptCore/inspector/ConsoleMessage.h) of WebKit 613.1.17. In WebKit 608 (SDK 1.00 to 2.70) the type has four bytes, so the text stands at 16; that form is not served. The constructors of `ScriptArguments`, `createScriptArguments` and everything that converts a script value stay stubs because they need the script engine. An index past the arguments throws. Closes when: compared with a console module and the constructors exist.
 - [Inspector::ScriptDebugServer::removeBreakpointActions](../../../core/libs/prx/libSceNKWebKit/src/InspectorScriptDebugServer.cpp) (libSceNKWebKit) - not compared with a console module. The class does not exist in WebKit 613.1.17, so the function, the offset 160 of its table and the search after a hash collision follow [WebKit 610.2.8](https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/JavaScriptCore/inspector/ScriptDebugServer.cpp#L64-L69). 240 sets of colliding ids gave the same buckets as its build. Closes when: compared with a console module.
+- [Inspector::InspectorConsoleAgent](../../../core/libs/prx/libSceNKWebKit/src/InspectorConsoleAgent.cpp) (libSceNKWebKit) - not compared with a console module. It follows [InspectorConsoleAgent.cpp](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/JavaScriptCore/inspector/agents/InspectorConsoleAgent.cpp) of WebKit 613.1.17 and behaved like a build of WebKit 610.2.8 except for the newer source names. Below SDK 6.00 the commands take the error text as an argument and source names are those of 610.2.2; WebKit 608 (below 3.00) has other source and level numbers, not served. Script values, or clearing while injected scripts exist, throw because they need the script engine; `enable` has then dropped the stored messages. A frontend of WebKit 616.1.27 also expects a `reason` in `messagesCleared`, a `timestamp` in `messageAdded` and the stack trace as an object; those are not sent. Closes when: compared with a console module and script values are sent.
 - [Inspector script agents](../../../core/libs/prx/libSceNKWebKit/src/InspectorJavaScriptAgents.cpp) (libSceNKWebKit) - not compared with a console module. The destructors and small functions of `InspectorAuditAgent`, `InspectorHeapAgent`, `InspectorRuntimeAgent` and `InspectorScriptProfilerAgent` follow their [sources](https://github.com/WebKit/WebKit/tree/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/JavaScriptCore/inspector/agents) in WebKit 613.1.17 and behaved like a build of WebKit 610.2.8. The constructors, the functions that start or stop a profiler and `clearHeapSnapshots` stay stubs because they need `JSC::VM`, so no code here creates these agents. `InspectorRuntimeAgent::enable(String&)` has the signature of 610. The heap agent sends the collection type numbers of the WebKit the program was built against (610, 613 or 616), takes all three and stops by name for any other. Closes when: compared with a console module and the constructors exist.
 
 ## change [No-op exports]
@@ -286,6 +287,20 @@
 ## remove | `_ZN9Inspector21InjectedScriptManagerD1Ev` | `dgy+itLNWbM` |
 
 ## remove | `_ZN9Inspector21InjectedScriptManagerD2Ev` | `jPHPessHa1Q` |
+
+## remove | `_ZN9Inspector21InspectorConsoleAgent13discardValuesEv` | `Jw82p29mYBk` |
+
+## remove | `_ZN9Inspector21InspectorConsoleAgent29willDestroyFrontendAndBackendENS_16DisconnectReasonE` | `yqlejW6-6OE` |
+
+## remove | `_ZN9Inspector21InspectorConsoleAgentC1ERNS_12AgentContextE` | `11Kr-BPqNGE` |
+
+## remove | `_ZN9Inspector21InspectorConsoleAgentC2ERNS_12AgentContextE` | `BPsYUrdqw34` |
+
+## remove | `_ZN9Inspector21InspectorConsoleAgentD0Ev` | `Cbgna+rzoKg` |
+
+## remove | `_ZN9Inspector21InspectorConsoleAgentD1Ev` | `8-R5U3iiEI8` |
+
+## remove | `_ZN9Inspector21InspectorConsoleAgentD2Ev` | `9majkc5-mso` |
 
 ## remove | `_ZN9Inspector21InspectorRuntimeAgentD0Ev` | `ilvKlfjyUHo` |
 
@@ -767,6 +782,10 @@
 
 ## remove | `_ZNK9Inspector20InspectorTargetAgent14connectionTypeEv` | `3wDKZRIqEA0` |
 
+## remove | `_ZNK9Inspector21InspectorConsoleAgent22developerExtrasEnabledEv` | `7zFt1IsCMf4` |
+
+## remove | `_ZNK9Inspector21InspectorConsoleAgent7enabledEv` | `2IKm-BXcq9g` |
+
 ## remove | `_ZNK9Inspector22RemoteAutomationTarget8isPairedEv` | `ew8ebxoQMLo` |
 
 ## remove | `_ZNK9Inspector22RemoteInspectionTarget20remoteControlAllowedEv` | `QGapaf1-Pp0` |
@@ -790,6 +809,10 @@
 ## remove | `_ZThn16_N9Inspector20InspectorTargetAgentD0Ev` | `tSxzKJq0HIw` |
 
 ## remove | `_ZThn16_N9Inspector20InspectorTargetAgentD1Ev` | `5U-VsLRlRsY` |
+
+## remove | `_ZThn16_N9Inspector21InspectorConsoleAgentD0Ev` | `wCnSbQWYyP4` |
+
+## remove | `_ZThn16_N9Inspector21InspectorConsoleAgentD1Ev` | `gal08O8mPU4` |
 
 ## remove | `_ZThn16_N9Inspector21InspectorRuntimeAgentD0Ev` | `AqqoCHSoK7Y` |
 
