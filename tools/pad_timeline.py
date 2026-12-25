@@ -1,4 +1,6 @@
 import argparse
+import errno
+import io
 import json
 import os
 import stat
@@ -102,6 +104,32 @@ def queue_timeline(path, text):
             temporary.unlink(missing_ok=True)
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -132,7 +160,7 @@ def main(argv=None):
         queue_timeline(path, text)
     except (OSError, ValueError, RecursionError) as error:
         parser.exit(2, f"pad_timeline: {error}\n")
-    print(f"Queued {len(text.splitlines()) - 1} timed events in {args.path}")
+    write_stdout(f"Queued {len(text.splitlines()) - 1} timed events in {args.path}\n")
 
 
 if __name__ == "__main__":

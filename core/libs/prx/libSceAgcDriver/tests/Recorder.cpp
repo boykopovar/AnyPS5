@@ -43,6 +43,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/Shutdown.hpp"
+#include "prx/libc/include/general/ThreadName.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "tests/TemporaryFile.hpp"
 #include "ResidentPresent.hpp"
@@ -78,6 +79,7 @@
 #include <psapi.h>
 #else
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -107,6 +109,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -1631,6 +1634,7 @@ void unfinishedGuestTouchTests(const Device& device, Recorder& recorder) {
     Require(recorder.UnfinishedGuestTouch() == Touch::Writes, "an open write does not outrank a read");
     recorder.Submit();
     device.WaitQueue();
+    WaitUntilSignaled([&] { return recorder.DescribePendingWrite(0x20000, 0x10); }, "the read and write batch did not signal after the queue went idle");
     Require(!recorder.Idle() && recorder.UnfinishedGuestTouch() == Touch::None, "a signaled batch's read or write still counts");
     recorder.Sync();
     const std::vector<std::pair<std::uint64_t, std::uint64_t>> list{{0x30000, 0x30010}};
@@ -1900,6 +1904,73 @@ void readListTests(const Device& device, Recorder& recorder) {
     recorder.NotePendingReadList(nullptr, Kind::AddressBased);
     Require(!recorder.Recording(), "an empty list opened a batch");
     static_cast<void>(device);
+}
+
+void newestNoteTests(const Device& device, Recorder& recorder) {
+    using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    struct Reactivate {
+        Recorder& recorder;
+        ~Reactivate() { recorder.Activate(); }
+    } reactivate{recorder};
+    std::uint64_t seed = 0x9e3779b97f4a7c15ull;
+    const auto next = [&](std::uint64_t bound) {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return (seed >> 33u) % bound;
+    };
+    std::size_t clear = 0;
+    std::size_t stored = 0;
+    std::size_t reachedOnly = 0;
+    const auto compare = [&](const Recorder& target) {
+        const auto check = [&](std::uint64_t address, std::size_t bytes) {
+            std::uint64_t newest = 0;
+            std::uint64_t store = 0;
+            for (const auto& write : target.PendingWritesOver(address, bytes)) {
+                newest = std::max(newest, write.note);
+                if (write.value != Recorder::ReachValue) store = std::max(store, write.note);
+            }
+            Require(target.NewestWriteNote(address, bytes) == newest, "the newest write note differs from the pending writes over the range");
+            Require(target.NewestStoreNote(address, bytes) == store, "the newest store note differs from the pending stores over the range");
+            clear += newest == 0 ? 1 : 0;
+            stored += store != 0 ? 1 : 0;
+            reachedOnly += newest != 0 && store == 0 ? 1 : 0;
+        };
+        Ranges writes;
+        target.PendingWriteRanges(writes);
+        for (const auto& [begin, end] : writes) {
+            check(begin - 1, 1);
+            check(begin - 1, 2);
+            check(begin, static_cast<std::size_t>(end - begin));
+            check(end - 1, 1);
+            check(end, 1);
+        }
+        for (int query = 0; query < 500; ++query) check(0x3ff000 + next(0x42000), next(0x400));
+    };
+    const auto note = [&](Recorder& target) {
+        const auto address = 0x400000 + next(0x400) * 0x100;
+        const auto bytes = 1 + next(0x180);
+        switch (next(4)) {
+            case 0: target.NotePendingWrite(address, bytes); break;
+            case 1: target.NotePendingFill(address, bytes, 0x5a); break;
+            case 2: target.NotePendingWrites(Ranges{{address, address + bytes}, {address + 0x800, address + 0x810}}); break;
+            default: target.NotePendingReach(Ranges{{address, address + bytes}, {address + 0x1000, address + 0x1040}}); break;
+        }
+    };
+    Recorder other(device.GetContext());
+    other.Activate();
+    for (int batch = 0; batch < 3; ++batch) {
+        for (int write = 0; write < 24; ++write) note(other);
+        compare(other);
+        other.Submit();
+        compare(other);
+    }
+    recorder.Activate();
+    for (int write = 0; write < 24; ++write) {
+        note(other);
+        compare(other);
+    }
+    Require(clear != 0 && stored != 0 && reachedOnly != 0, "the queries miss a kind of answer: the comparison proves too little");
+    other.Sync();
+    Require(other.NewestWriteNote(0x3ff000, 0x50000) == 0 && other.NewestStoreNote(0x3ff000, 0x50000) == 0, "a write note outlived its batch");
 }
 
 struct TestRange {
@@ -10664,6 +10735,21 @@ bool PageInaccessible(const void* page) {
 }
 #endif
 
+bool onReadTrapThread() {
+#ifdef _WIN32
+    using GetThreadDescriptionFunction = HRESULT(WINAPI*)(HANDLE, PWSTR*);
+    static const auto getThreadDescription = ThreadName::Resolve<GetThreadDescriptionFunction>("GetThreadDescription");
+    PWSTR description = nullptr;
+    if (getThreadDescription == nullptr || FAILED(getThreadDescription(GetCurrentThread(), &description)) || description == nullptr) return false;
+    const bool matches = std::wstring_view(description) == L"read traps";
+    LocalFree(description);
+    return matches;
+#else
+    std::array<char, 64> name{};
+    return pthread_getname_np(pthread_self(), name.data(), name.size()) == 0 && std::string_view(name.data()).find("read traps") != std::string_view::npos;
+#endif
+}
+
 bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
     using namespace AgcDriver::GuestMemory;
     constexpr std::size_t unit = 65536;
@@ -10836,16 +10922,42 @@ bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
 
         rewrite(0x5e);
         StorageTexture::StoreReadbackBeforeLabel("readback before label");
-        std::thread flusher([&] { static_cast<void>(StorageTexture::FlushPending(resource.baseAddress, static_cast<std::size_t>(layout.guestBytes), nullptr, "memory access", PublishScope::None)); });
-        while (StorageTexture::AnyPending()) std::this_thread::yield();
-        Require(PageInaccessible(memory + offset), "a trapped image taken for a store gave back its pages before the store");
+        static thread_local std::atomic<bool>* blockedFlag = nullptr;
+        static std::atomic<bool> resolverBlocked{false};
+        resolverBlocked.store(false, std::memory_order_relaxed);
+        std::atomic<bool> flusherBlocked{false};
+        const auto blockedWithin = [](const std::atomic<bool>& blocked) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (!blocked.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+            return blocked.load(std::memory_order_acquire);
+        };
+        SetGpuMutexBlockHookForTest(+[] {
+            if (blockedFlag != nullptr) {
+                blockedFlag->store(true, std::memory_order_release);
+                return;
+            }
+            if (onReadTrapThread()) resolverBlocked.store(true, std::memory_order_release);
+        });
+        std::thread flusher([&] {
+            blockedFlag = &flusherBlocked;
+            static_cast<void>(StorageTexture::FlushPending(resource.baseAddress, static_cast<std::size_t>(layout.guestBytes), nullptr, "memory access", PublishScope::None));
+        });
+        const bool flusherWaited = blockedWithin(flusherBlocked);
+        const bool trapped = flusherWaited && PageInaccessible(memory + offset);
         bool fresh = false;
-        std::thread waiting([&] { fresh = holds(0x5e); });
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::thread waiting;
+        if (trapped) {
+            waiting = std::thread([&] { fresh = holds(0x5e); });
+        }
+        const bool readerWaited = trapped && blockedWithin(resolverBlocked);
+        SetGpuMutexBlockHookForTest(nullptr);
         GpuMutex().unlock();
         flusher.join();
-        waiting.join();
+        if (waiting.joinable()) waiting.join();
         GpuMutex().lock();
+        Require(flusherWaited, "the store of a trapped image never waited for the GPU mutex the test holds");
+        Require(trapped, "a trapped image waiting for its store gave back its pages before the store");
+        Require(readerWaited, "the read traps resolver never waited for the trapped image's store behind the GPU mutex");
         Require(fresh, "a read while a trapped image waited for its store did not see the stored results");
 
         rewrite(0x81);
@@ -17748,6 +17860,53 @@ void graphicsStateTests(const Device& device) {
         recorder.Submit();
         recorder.Sync();
     }
+    {
+        Recorder recorder(context);
+        const auto secondary = reinterpret_cast<VkCommandBuffer>(static_cast<std::uintptr_t>(0x5b000));
+        drawn(recorder, first);
+        expectStateLog(full, "the draw before executing a secondary command buffer");
+        recorder.GraphicsState().ExecuteCommands(context, 1, &secondary);
+        expectStateLog({stateLine("execute", 1u)}, "executing a secondary command buffer");
+        drawn(recorder, first);
+        expectStateLog(full, "the same draw after executing a secondary command buffer");
+        recorder.Submit();
+        recorder.Sync();
+    }
+    std::weak_ptr<void> released;
+    {
+        Recorder recorder(context);
+        const auto secondary = reinterpret_cast<VkCommandBuffer>(static_cast<std::uintptr_t>(0x5b000));
+        drawn(recorder, first);
+        expectStateLog(full, "the draw before a secondary command buffer that cannot be retained");
+        auto release = std::make_shared<int>(0);
+        released = release;
+        Recorder::FailNextSecondaryRetentionsForTest(1);
+        bool refused = false;
+        try {
+            recorder.ExecuteSecondary(secondary, std::move(release));
+        } catch (const std::bad_alloc&) {
+            refused = true;
+        }
+        Recorder::FailNextSecondaryRetentionsForTest(0);
+        Require(refused, "the injected retention failure did not surface");
+        Require(released.expired(), "a secondary command buffer that could not be retained was not released");
+        expectStateLog({}, "a secondary command buffer that could not be retained was executed");
+        release = std::make_shared<int>(0);
+        released = release;
+        stateExecuteRelease = release;
+        stateExecuteReleaseHeld = false;
+        recorder.ExecuteSecondary(secondary, std::move(release));
+        stateExecuteRelease.reset();
+        expectStateLog({stateLine("execute", 1u)}, "executing a retained secondary command buffer");
+        Require(stateExecuteReleaseHeld, "a secondary command buffer was executed without being held");
+        Require(!released.expired(), "the batch did not retain the secondary command buffer it executed");
+        drawn(recorder, first);
+        expectStateLog(full, "the same draw after executing a retained secondary command buffer");
+        recorder.Submit();
+        Require(!released.expired(), "a secondary command buffer was released before its batch completed");
+        recorder.Sync();
+    }
+    Require(released.expired(), "a finished recorder kept the secondary command buffer it executed");
     statePipelines.clear();
     stateLog.clear();
     std::cout << "graphics state through the recorder passed (" << (suppressing ? "suppressing" : "unsuppressed") << ")\n";
@@ -23032,6 +23191,251 @@ void dataRunAccessTests(const Device& device, Recorder& recorder) {
     std::cout << "data run accesses checked\n";
 }
 
+void unknownImageReadRunAccessTests(const Device& device, Recorder& recorder) {
+    const auto& context = device.GetContext();
+    std::unique_lock gpu(GpuMutex());
+    ShaderRecompiler::RecompileResult program;
+    ShaderRecompiler::DescriptorBinding binding;
+    binding.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
+    binding.role = ShaderRecompiler::DescriptorRole::FlattenedSrt;
+    binding.descriptorSet = 0;
+    binding.binding = 0;
+    binding.count = 1;
+    binding.guestDescriptor = {1, 2, 3, 4};
+    program.bindings.push_back(binding);
+    const CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
+    ShaderResources resources(context, shader);
+    std::vector<std::array<std::uint64_t, 3>> accesses;
+    resources.RunAccesses(accesses, false, false);
+    const auto hasAnyImage = [](const std::vector<std::array<std::uint64_t, 3>>& list) {
+        return std::find(list.begin(), list.end(), Recorder::RunAccessAnyImageRead) != list.end();
+    };
+    Require(!hasAnyImage(accesses), "known-image run accesses included wildcard image read");
+    resources.RunAccesses(accesses, false, true);
+    Require(hasAnyImage(accesses), "unknown-image run accesses missed wildcard image read");
+    int ownerA = 0, ownerB = 0, ownerC = 0;
+    const void* a = &ownerA;
+    const void* b = &ownerB;
+    const void* c = &ownerC;
+    const std::array<Recorder::RunAccess, 1> imageWrite{{{0x1000u, 0x1001u, Recorder::RunAccessImage | Recorder::RunAccessWritten}}};
+    const std::array<Recorder::RunAccess, 1> imageRead{{{0x1000u, 0x1001u, Recorder::RunAccessImage}}};
+    const std::array<Recorder::RunAccess, 1> anyImageRead{{Recorder::RunAccessAnyImageRead}};
+    const std::array<Recorder::RunAccess, 2> bufferWrites{{{0x20000u, 0x20100u, Recorder::RunAccessWritten}, {0x3000u, 0x3001u, Recorder::RunAccessBuffer | Recorder::RunAccessWritten}}};
+    const std::array<Recorder::RunAccess, 2> bindlessDisjoint{{Recorder::RunAccessAnyImageRead, {0x30000u, 0x30100u, Recorder::RunAccessWritten}}};
+    const std::array<Recorder::RunAccess, 2> bindlessConflict{{Recorder::RunAccessAnyImageRead, {0x20000u, 0x20100u, 0u}}};
+
+    static_cast<void>(recorder.Commands());
+    recorder.DeferDispatchBarrier(1, std::span<const void* const>(&a, 1), imageWrite);
+    VkAccessFlags covered = 0;
+    VkPipelineStageFlags coveredStages = 0;
+    bool overlapped = true;
+    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&b, 1), anyImageRead, &covered, overlapped, PassBreak::Dispatch, &coveredStages));
+    Require(!overlapped, "unknown image read overlapped an open image write");
+    constexpr VkAccessFlags expectedAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    Require((covered & expectedAccess) == expectedAccess, "flushed dispatch run did not report covered accesses");
+    const VkPipelineStageFlags expectedStages = Recorder::MergeBarriers() ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    Require(coveredStages == expectedStages, "flushed dispatch run reported unexpected covered stages");
+
+    recorder.DeferDispatchBarrier(1, std::span<const void* const>(&a, 1), anyImageRead);
+    overlapped = true;
+    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&b, 1), imageWrite, nullptr, overlapped, PassBreak::Dispatch));
+    Require(!overlapped, "image write overlapped an open unknown image read");
+
+    recorder.DeferDispatchBarrier(1, std::span<const void* const>(&a, 1), bufferWrites);
+    overlapped = false;
+    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&b, 1), bindlessDisjoint, nullptr, overlapped, PassBreak::Dispatch));
+    Require(overlapped, "unknown image read with disjoint buffer did not overlap buffer writes");
+    recorder.DeferDispatchBarrier(1, std::span<const void* const>(&b, 1), bindlessDisjoint);
+    overlapped = true;
+    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&c, 1), bindlessConflict, nullptr, overlapped, PassBreak::Dispatch));
+    Require(!overlapped, "unknown image read with conflicting buffer read overlapped buffer write");
+
+    recorder.DeferDispatchBarrier(1, std::span<const void* const>(&a, 1), imageRead);
+    overlapped = false;
+    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&b, 1), anyImageRead, nullptr, overlapped, PassBreak::Dispatch));
+    Require(overlapped, "unknown image read did not overlap read-only image access");
+    recorder.DeferDispatchBarrier(1, std::span<const void* const>(&b, 1), anyImageRead);
+    overlapped = false;
+    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&c, 1), anyImageRead, nullptr, overlapped, PassBreak::Dispatch));
+    Require(overlapped, "two unknown image reads did not overlap");
+
+    static_cast<void>(recorder.Commands());
+    recorder.MarkCovered(expectedAccess, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, true);
+    covered = 0;
+    coveredStages = 0;
+    static_cast<void>(recorder.Commands(&covered, &coveredStages));
+    Require(covered == expectedAccess && coveredStages == (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT), "stage-scoped MarkCovered did not propagate");
+    static_cast<void>(recorder.Commands(&covered, &coveredStages));
+    Require(covered == 0 && coveredStages == 0, "covered stages survived a Commands call");
+    recorder.MarkCovered(expectedAccess, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, true);
+    covered = 0;
+    static_cast<void>(recorder.Commands(&covered));
+    Require(covered == 0, "access-only Commands leaked stage-scoped coverage");
+    recorder.MarkCovered(expectedAccess, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, false);
+    covered = 0;
+    static_cast<void>(recorder.Commands(&covered));
+    Require(covered == expectedAccess, "access-only Commands dropped ALL_COMMANDS coverage");
+    recorder.NoteGraphicsWrites();
+    Require(recorder.HasUncoveredGraphicsWrites(), "NoteGraphicsWrites did not mark graphics writes pending");
+    recorder.ClearGraphicsWrites();
+    Require(!recorder.HasUncoveredGraphicsWrites(), "ClearGraphicsWrites did not clear graphics writes pending");
+    recorder.RecordUncounted([](CommandState&) {});
+    Require(recorder.HasUncoveredGraphicsWrites(), "RecordUncounted did not mark graphics writes pending");
+    recorder.Submit();
+    Require(recorder.HasUncoveredGraphicsWrites(), "submitted graphics writes did not persist across Submit");
+
+    static_cast<void>(recorder.Commands());
+    recorder.ClearGraphicsWrites();
+    Require(!recorder.HasUncoveredGraphicsWrites(), "ClearGraphicsWrites did not clear pending graphics writes in the open batch");
+    Recorder::FailNextSubmitsForTest(1);
+    bool submitFailed = false;
+    try {
+        recorder.Submit();
+    } catch (const std::exception&) {
+        submitFailed = true;
+    }
+    Require(submitFailed, "injected Submit failure did not throw");
+    Require(recorder.HasUncoveredGraphicsWrites(), "discarded batch lost earlier submitted graphics-write obligation");
+
+    static_cast<void>(recorder.Commands());
+    recorder.ClearGraphicsWrites();
+    recorder.Submit();
+    Require(!recorder.HasUncoveredGraphicsWrites(), "submitted ClearGraphicsWrites did not commit");
+
+    static_cast<void>(recorder.Commands());
+    recorder.NoteGraphicsWrites();
+    Require(recorder.HasUncoveredGraphicsWrites(), "NoteGraphicsWrites did not mark open batch pending");
+    Recorder::FailNextSubmitsForTest(1);
+    submitFailed = false;
+    try {
+        recorder.Submit();
+    } catch (const std::exception&) {
+        submitFailed = true;
+    }
+    Require(submitFailed, "second injected Submit failure did not throw");
+    Require(!recorder.HasUncoveredGraphicsWrites(), "discarded NoteGraphicsWrites leaked into committed graphics-write state");
+
+    recorder.Sync();
+    std::cout << "unknown image read run accesses checked\n";
+}
+
+void forcedStoreHostVisibilityTests(const Device& device) {
+    struct BarrierEvent {
+        bool isUpdate = false;
+        VkPipelineStageFlags srcStage = 0;
+        VkPipelineStageFlags dstStage = 0;
+        VkAccessFlags srcAccess = 0;
+        VkAccessFlags dstAccess = 0;
+    };
+    struct SpyState {
+        PFN_vkGetDeviceProcAddr realGetDeviceProcAddr = nullptr;
+        PFN_vkCmdPipelineBarrier realPipelineBarrier = nullptr;
+        PFN_vkCmdUpdateBuffer realUpdateBuffer = nullptr;
+        std::vector<BarrierEvent> events;
+    };
+    static SpyState* activeSpy = nullptr;
+    SpyState spy;
+    const auto& baseContext = device.GetContext();
+    spy.realGetDeviceProcAddr = baseContext.deviceProc;
+    spy.realPipelineBarrier = baseContext.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+    spy.realUpdateBuffer = baseContext.Function<PFN_vkCmdUpdateBuffer>("vkCmdUpdateBuffer");
+    const auto spyBarrier = [](VkCommandBuffer commandBuffer, VkPipelineStageFlags srcStageMask, VkPipelineStageFlags dstStageMask, VkDependencyFlags dependencyFlags, std::uint32_t memoryBarrierCount, const VkMemoryBarrier* pMemoryBarriers, std::uint32_t bufferMemoryBarrierCount, const VkBufferMemoryBarrier* pBufferMemoryBarriers, std::uint32_t imageMemoryBarrierCount, const VkImageMemoryBarrier* pImageMemoryBarriers) VKAPI_CALL {
+        if (activeSpy != nullptr) {
+            VkAccessFlags srcAccess = 0;
+            VkAccessFlags dstAccess = 0;
+            for (std::uint32_t i = 0; i < memoryBarrierCount; ++i) {
+                srcAccess |= pMemoryBarriers[i].srcAccessMask;
+                dstAccess |= pMemoryBarriers[i].dstAccessMask;
+            }
+            activeSpy->events.push_back({false, srcStageMask, dstStageMask, srcAccess, dstAccess});
+            activeSpy->realPipelineBarrier(commandBuffer, srcStageMask, dstStageMask, dependencyFlags, memoryBarrierCount, pMemoryBarriers, bufferMemoryBarrierCount, pBufferMemoryBarriers, imageMemoryBarrierCount, pImageMemoryBarriers);
+        }
+    };
+    const auto spyUpdate = [](VkCommandBuffer commandBuffer, VkBuffer dstBuffer, VkDeviceSize dstOffset, VkDeviceSize dataSize, const void* pData) VKAPI_CALL {
+        if (activeSpy != nullptr) {
+            activeSpy->events.push_back({true});
+            activeSpy->realUpdateBuffer(commandBuffer, dstBuffer, dstOffset, dataSize, pData);
+        }
+    };
+    static PFN_vkCmdPipelineBarrier barrierFn = nullptr;
+    static PFN_vkCmdUpdateBuffer updateFn = nullptr;
+    barrierFn = spyBarrier;
+    updateFn = spyUpdate;
+    const auto spyProc = [](VkDevice vkDevice, const char* name) VKAPI_CALL -> PFN_vkVoidFunction {
+        if (std::strcmp(name, "vkCmdPipelineBarrier") == 0) return reinterpret_cast<PFN_vkVoidFunction>(barrierFn);
+        if (std::strcmp(name, "vkCmdUpdateBuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(updateFn);
+        return activeSpy->realGetDeviceProcAddr(vkDevice, name);
+    };
+    activeSpy = &spy;
+    struct ClearSpy {
+        ~ClearSpy() { activeSpy = nullptr; }
+    } clearSpy;
+    Context spyContext = baseContext;
+    spyContext.deviceProc = spyProc;
+    std::unique_lock gpu(GpuMutex());
+    Buffer labelBuffer(spyContext, 64, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    Recorder spyRecorder(spyContext);
+    const std::array<std::byte, 4> labelBytes{std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}};
+    constexpr VkAccessFlags dispatchedAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    const auto hasHostLeadingBeforeUpdate = [&] {
+        bool seenHostLeading = false;
+        for (const auto& event : spy.events) {
+            if (event.isUpdate) return seenHostLeading;
+            if ((event.srcStage & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) != 0 && (event.dstStage & (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT)) == (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT) && (event.srcAccess & VK_ACCESS_MEMORY_WRITE_BIT) != 0 && (event.dstAccess & (VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT)) == (VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT)) {
+                seenHostLeading = true;
+            }
+        }
+        return false;
+    };
+    const auto hasAnyHostBeforeUpdate = [&] {
+        for (const auto& event : spy.events) {
+            if (event.isUpdate) return false;
+            if ((event.dstStage & VK_PIPELINE_STAGE_HOST_BIT) != 0 || (event.dstAccess & VK_ACCESS_HOST_READ_BIT) != 0) return true;
+        }
+        return false;
+    };
+
+    static_cast<void>(spyRecorder.Commands());
+    spyRecorder.MarkCovered(dispatchedAccess, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, true);
+    spy.events.clear();
+    spyRecorder.RecordStore(labelBuffer.Handle(), 0, labelBytes, 0x4000u);
+    spyRecorder.FlushStores();
+    static_cast<void>(spyRecorder.Commands());
+    Require(hasHostLeadingBeforeUpdate(), "forced label store after MarkCovered(hostReadOwed=true) missed host-visibility leading barrier");
+    spy.events.clear();
+    spyRecorder.RecordStore(labelBuffer.Handle(), 4, labelBytes, 0x4004u);
+    spyRecorder.FlushStores();
+    static_cast<void>(spyRecorder.Commands());
+    Require(!hasAnyHostBeforeUpdate(), "second forced label store in the same batch re-emitted redundant host leading barrier");
+    spyRecorder.Submit();
+    spyRecorder.Sync();
+
+    int ownerValue = 0;
+    const void* owner = &ownerValue;
+    const std::array<Recorder::RunAccess, 1> bufferWrite{{{0x20000u, 0x20100u, Recorder::RunAccessWritten}}};
+    static_cast<void>(spyRecorder.Commands());
+    spyRecorder.DeferDispatchBarrier(1, std::span<const void* const>(&owner, 1), bufferWrite);
+    spy.events.clear();
+    spyRecorder.RecordStore(labelBuffer.Handle(), 0, labelBytes, 0x4000u);
+    spyRecorder.FlushStores();
+    static_cast<void>(spyRecorder.Commands());
+    if (Recorder::MergeBarriers()) {
+        Require(hasHostLeadingBeforeUpdate(), "forced label store after deferred compute dispatch missed host-visibility leading barrier");
+    }
+    spyRecorder.Submit();
+    spyRecorder.Sync();
+
+    static_cast<void>(spyRecorder.Commands());
+    spy.events.clear();
+    spyRecorder.RecordStore(labelBuffer.Handle(), 0, labelBytes, 0x4000u);
+    spyRecorder.FlushStores();
+    static_cast<void>(spyRecorder.Commands());
+    Require(!hasAnyHostBeforeUpdate(), "forced label store without owed host visibility unexpectedly added host stage to leading barrier");
+    spyRecorder.Submit();
+    spyRecorder.Sync();
+    std::cout << "forced store host visibility checked\n";
+}
+
 int main(int argc, char** argv) {
     _ZSt13set_terminatePFvvE_nid_postfix([] {
         std::fflush(nullptr);
@@ -23486,6 +23890,11 @@ int main(int argc, char** argv) {
             std::cout << "Read list tests passed\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--newest-note-only") {
+            newestNoteTests(device, recorder);
+            std::cout << "Newest note tests passed\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--reach-writer-only") {
             reachWriterTests(device, recorder);
             std::cout << "Reach writer tests passed\n";
@@ -23864,6 +24273,7 @@ int main(int argc, char** argv) {
         readTrackingTests(device, recorder);
         unfinishedGuestTouchTests(device, recorder);
         readListTests(device, recorder);
+        newestNoteTests(device, recorder);
         overlappedRangeTests(recorder);
         spaceWriteSyncTests(device, recorder);
         changedCopyTests(device, recorder);
@@ -23969,6 +24379,8 @@ int main(int argc, char** argv) {
         dataWordPositionsTests();
         dataRefreshTests(device, recorder);
         dataRunAccessTests(device, recorder);
+        unknownImageReadRunAccessTests(device, recorder);
+        forcedStoreHostVisibilityTests(device);
         imageMemoTests(device, recorder);
         minLodTests(device, recorder);
         uploadScratchReuseTests(device, recorder);
