@@ -38,8 +38,6 @@
 
 namespace ShaderRecompiler {
 
-static_assert(ShaderInfo::MaxSamplers <= std::numeric_limits<std::uint64_t>::digits);
-
 namespace {
 
 using ImageTableAbi::PoisonReason;
@@ -77,6 +75,7 @@ ShaderBufferResource decodeBufferDescriptor(const DescriptorValue& value) {
     for (std::uint32_t i = 0; i < 4u; i++) {
         result.fields[i] = value.dwords[i];
     }
+    if (GcnGuestShaders()) result.fields[1] &= GcnBufferWord1Mask;
     return result;
 }
 
@@ -362,8 +361,8 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     }
     const bool storage = base.resourceClass == ImageResourceClass::Storage;
     const bool table = base.table != NoTable;
-    if (decoded.cube && (storage || !base.sampledOnly) && descriptorIsShortCube(descriptor) && (storage || table || !base.shortCubeCompatible)) {
-        return rejectImage(PoisonReason::Dimension, "a cube descriptor with fewer than six slices is implemented only for sampling, mip-0 loads and dimension queries; stores, atomics and loads at a mip level through it are not implemented");
+    if (decoded.cube && (storage || !base.sampledOnly) && descriptorIsShortCube(descriptor) && (table || (gcn && storage) || !base.shortCubeCompatible)) {
+        return rejectImage(PoisonReason::Dimension, "a cube descriptor with fewer than six slices is not implemented for BY2 and BY4 accesses, for loads, stores, atomics and dimension queries through an image table, or for GCN stores, atomics and loads at a mip level");
     }
     decoded.fmask = IsFmaskTextureFormat(format);
     if (decoded.fmask && !base.fmaskCompatible) return rejectImage(PoisonReason::Fmask, "FMASK requires a direct 32-bit image load");
@@ -2557,7 +2556,7 @@ bool VerifyTableResolutionReuse() {
 struct TableImageInput {
     std::uint32_t resource = 0;
     bool reducing = false;
-    std::uint64_t directSamplers = 0;
+    SamplerMask directSamplers;
     ImageResource image;
     std::vector<ImageResource> modes;
 
@@ -2587,10 +2586,10 @@ ImageResource resolutionView(ImageResource image) {
     return image;
 }
 
-std::uint64_t directSamplerMask(const ShaderInfo& info, std::uint32_t resource) {
-    std::uint64_t mask = 0;
+SamplerMask directSamplerMask(const ShaderInfo& info, std::uint32_t resource) {
+    SamplerMask mask;
     for (const auto& pair : info.sampledPairs) {
-        if (pair.image == resource && info.samplers.at(pair.sampler).table == NoTable) mask |= std::uint64_t{1} << pair.sampler;
+        if (pair.image == resource && info.samplers.at(pair.sampler).table == NoTable) mask.Set(pair.sampler);
     }
     return mask;
 }
@@ -2628,7 +2627,7 @@ std::uint64_t resolutionInputsHash(const ShaderInfo& info, const ElementFlags& r
         if (image.table == NoTable) continue;
         mix(resource);
         mix(reducing[resource] ? 1u : 0u);
-        mix(directSamplerMask(info, resource));
+        for (const auto word : directSamplerMask(info, resource).words) mix(word);
         mixImageFields(mix, image);
         const auto& modes = info.runtimeImageModes[resource];
         mix(modes.size());
@@ -2797,9 +2796,9 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
     };
     HashScratchIndex elementIndex{threadScratch<HashSlot, ElementIndexTag>()};
     HashScratchIndex samplerIndex{threadScratch<HashSlot, SamplerIndexTag>()};
-    std::vector<std::uint64_t> directSamplers(info.images.size(), 0u);
+    std::vector<SamplerMask> directSamplers(info.images.size());
     for (const auto& pair : info.sampledPairs) {
-        if (info.samplers.at(pair.sampler).table == NoTable) directSamplers.at(pair.image) |= std::uint64_t{1} << pair.sampler;
+        if (info.samplers.at(pair.sampler).table == NoTable) directSamplers.at(pair.image).Set(pair.sampler);
     }
     const auto reducingSampler = reducingSamplers(info, snapshot);
     std::uint64_t decodes = 0;
@@ -2882,7 +2881,7 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
                 } else {
                     if (!index.has_value()) {
                         index = static_cast<std::uint32_t>(out.elements.size());
-                        out.elements.push_back({element, mode.dimension, mode.depthCompare, kind, 0u, image.atomic, image.atomic64});
+                        out.elements.push_back({element, mode.dimension, mode.depthCompare, kind, SamplerMask{}, image.atomic, image.atomic64});
                         elementIndex.Insert(hash, *index);
                     }
                     out.elements[*index].samplers |= directSamplers[resource];

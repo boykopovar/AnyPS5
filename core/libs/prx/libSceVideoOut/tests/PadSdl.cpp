@@ -541,6 +541,78 @@ void ControllerAxisRemapping(PadInput& padInput, DisplayWindow& window, int devi
     apply("");
 }
 
+void CreatePressesMissingTouchpadButton(PadInput& padInput, DisplayWindow& window, Uint16 product, SDL_GameControllerType type, const char* bindings) {
+    constexpr std::uint32_t TouchPad = 0x100000;
+    SDL_VirtualJoystickDesc desc{};
+    desc.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
+    desc.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
+    desc.naxes = 6;
+    desc.nbuttons = 16;
+    desc.vendor_id = 0x054c;
+    desc.product_id = product;
+    desc.name = "Virtual PlayStation Controller";
+    const int device = SDL_JoystickAttachVirtualEx(&desc);
+    Require(device >= 0);
+    if (bindings != nullptr) {
+        std::array<char, 33> guid{};
+        SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(device), guid.data(), static_cast<int>(guid.size()));
+        Require(SDL_GameControllerAddMapping((std::string(guid.data()) + "," + desc.name + "," + bindings).c_str()) >= 0);
+    }
+    SDL_GameController* controller = SDL_GameControllerOpen(device);
+    Require(controller != nullptr);
+    Require(SDL_GameControllerGetType(controller) == type);
+    Require((SDL_GameControllerHasButton(controller, SDL_CONTROLLER_BUTTON_TOUCHPAD) == SDL_TRUE) == (bindings != nullptr));
+
+    SDL_Event event{};
+    event.type = SDL_CONTROLLERDEVICEADDED;
+    event.cdevice.which = device;
+    padInput.HandleEvent(event, window);
+    Require(padInput.SlotOccupied(0));
+    const auto press = [&](int button) {
+        SDL_Joystick* joystick = SDL_GameControllerGetJoystick(controller);
+        Require(SDL_JoystickSetVirtualButton(joystick, button, 1) == 0);
+        padInput.Update(window);
+        const PadData held = Pad::ReadState(0);
+        Require(SDL_JoystickSetVirtualButton(joystick, button, 0) == 0);
+        padInput.Update(window);
+        const PadData released = Pad::ReadState(0);
+        Require(released.buttons == 0 && released.touch_data_touch_num == 0);
+        return held;
+    };
+    const PadData create = press(4);
+    if (bindings == nullptr) {
+        Require(create.buttons == TouchPad && create.touch_data_touch_num == 1);
+        Require(create.touch_data_touch0_x == kTouchPadWidth / 2 && create.touch_data_touch0_y == kTouchPadHeight / 2);
+        ModalDialogSetPresenter_nid_postfix(true);
+        ModalDialogRequest request;
+        request.message = u"Continue?";
+        request.buttons = {u"Yes", u"No"};
+        Require(ModalDialogOpen_nid_postfix(request));
+        Require(SDL_JoystickSetVirtualButton(SDL_GameControllerGetJoystick(controller), 4, 1) == 0);
+        padInput.Update(window);
+        ModalDialogClose_nid_postfix();
+        ModalDialogReset_nid_postfix();
+        ModalDialogSetPresenter_nid_postfix(false);
+        padInput.Update(window);
+        const PadData afterDialog = Pad::ReadState(0);
+        Require(afterDialog.buttons == 0 && afterDialog.touch_data_touch_num == 0);
+        Require(SDL_JoystickSetVirtualButton(SDL_GameControllerGetJoystick(controller), 4, 0) == 0);
+        padInput.Update(window);
+        const PadData pressedAgain = press(4);
+        Require(pressedAgain.buttons == TouchPad && pressedAgain.touch_data_touch_num == 1);
+    } else {
+        Require(create.buttons == 0 && create.touch_data_touch_num == 0);
+        Require(press(5).buttons == TouchPad);
+    }
+
+    event.type = SDL_CONTROLLERDEVICEREMOVED;
+    event.cdevice.which = SDL_JoystickGetDeviceInstanceID(device);
+    padInput.HandleEvent(event, window);
+    Require(!padInput.SlotOccupied(0));
+    SDL_GameControllerClose(controller);
+    Require(SDL_JoystickDetachVirtual(device) == 0);
+}
+
 }
 
 int main() {
@@ -554,6 +626,15 @@ int main() {
 #else
     std::fputs("pad_sdl: SDL is built without HIDAPI, so a DualSense gets no light bar, touchpad or trigger effects\n", stderr);
     return 1;
+#endif
+#ifdef __linux__
+    SDL_hid_device* const hidraw = SDL_hid_open_path("/dev/null", 0);
+    if (hidraw == nullptr) {
+        std::fputs("pad_sdl: SDL is built without libudev and has no hidraw backend, so a DualSense gets no light bar, touchpad or trigger effects\n", stderr);
+        return 1;
+    }
+    SDL_hid_close(hidraw);
+    Require(SDL_hid_exit() == 0);
 #endif
 
     const auto commandPath = std::filesystem::temp_directory_path() / ("anyps5-pad-sdl-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -694,6 +775,8 @@ int main() {
     InjectedAnswer(padInput, window, commandPath);
     InjectedPressAfterUnreadRelease(padInput, window, commandPath, 3, false);
     InjectedPressAfterUnreadRelease(padInput, window, commandPath, 4, true);
+    CreatePressesMissingTouchpadButton(padInput, window, 0x0ce6, SDL_CONTROLLER_TYPE_PS5, nullptr);
+    CreatePressesMissingTouchpadButton(padInput, window, 0x09cc, SDL_CONTROLLER_TYPE_PS4, "a:b0,back:b4,touchpad:b5,");
 
     Require(SDL_JoystickDetachVirtual(dev1) == 0);
     Require(SDL_JoystickDetachVirtual(dev0) == 0);
