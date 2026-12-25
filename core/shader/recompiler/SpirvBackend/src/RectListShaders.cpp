@@ -3,6 +3,7 @@
 #include "PipelineSpecialization.hpp"
 #include "RuntimeAbi.hpp"
 #include "SpirvBackend/SpirvClipDistances.hpp"
+#include "SpirvBackend/SpirvCullDistances.hpp"
 #include "SpirvBackend/SpirvModule.hpp"
 #include "SpirvBackend/SpirvVertexLayer.hpp"
 #if ANYPS5_ENABLE_SPIRV_TOOLS
@@ -50,7 +51,7 @@ void require(bool condition, const char* message) {
 
 class RectListEmitter {
 public:
-    RectListEmitter(const std::vector<Parameter>& parameters, const Emulation& emulation, spv::ExecutionModel model, std::uint32_t version, std::uint32_t faultBinding, std::uint32_t clipDistances, std::optional<LayerLocations> layer) : builder(version), faultBinding(faultBinding), version(version), clipDistances(clipDistances), layer(layer), parameters(parameters), emulation(emulation) {
+    RectListEmitter(const std::vector<Parameter>& parameters, const Emulation& emulation, spv::ExecutionModel model, std::uint32_t version, std::uint32_t faultBinding, std::uint32_t clipDistances, std::uint32_t cullDistances, std::optional<LayerLocations> layer) : builder(version), faultBinding(faultBinding), version(version), clipDistances(clipDistances), cullDistances(cullDistances), layer(layer), parameters(parameters), emulation(emulation) {
         builder.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
 
         voidType = type(spv::OpTypeVoid);
@@ -88,6 +89,7 @@ public:
     }
 
     std::vector<std::uint32_t> EmitControl(std::uint32_t flatVertex) {
+        PrimitiveCullDistances cullDistance(builder, cullDistances, interfaces);
         defineEntry(spv::ExecutionModelTessellationControl);
         const auto floatOne = constant(floatType, std::bit_cast<std::uint32_t>(1.0f));
 
@@ -101,7 +103,8 @@ public:
 
         const auto hasNanPosition = result(spv::OpLogicalOr, boolType, hasNan[0], result(spv::OpLogicalOr, boolType, hasNan[1], hasNan[2]));
         const auto cullNan = builder.SpecializationConstant(uintType, PipelineSpecialization::RectListCullNan, 1u);
-        const auto culled = result(spv::OpLogicalAnd, boolType, hasNanPosition, result(spv::OpINotEqual, boolType, cullNan, constant(uintType, 0u)));
+        auto culled = result(spv::OpLogicalAnd, boolType, hasNanPosition, result(spv::OpINotEqual, boolType, cullNan, constant(uintType, 0u)));
+        if (cullDistance.Present()) culled = result(spv::OpLogicalOr, boolType, culled, cullDistance.EmitDiscarded());
         const auto level = result(spv::OpSelect, floatType, culled, constant(floatType, 0), floatOne);
         const auto invocation = load(intType, invocationId);
         const auto first = result(spv::OpIEqual, boolType, invocation, intConstant(0));
@@ -481,6 +484,7 @@ private:
     std::uint32_t faultBinding;
     std::uint32_t version;
     std::uint32_t clipDistances;
+    std::uint32_t cullDistances;
     std::optional<LayerLocations> layer;
     std::uint32_t fault = 0;
     const std::vector<Parameter>& parameters;
@@ -559,19 +563,21 @@ RectListShaders BuildRectListShaders(const RecompileResult& vertex, const Recomp
     }
     const auto emulatedSlots = static_cast<std::uint32_t>(emulation.barycentrics.size() + emulation.perVertex.size() * 3u);
     const auto clipDistances = VertexClipDistanceCount(vertex.spirv.Words());
+    const auto cullDistances = VertexCullDistanceCount(vertex.spirv.Words());
+    require(cullDistances == 0u || std::find(target.supportedCapabilities.begin(), target.supportedCapabilities.end(), spv::CapabilityCullDistance) != target.supportedCapabilities.end(), "the vertex cull distances need shaderCullDistance");
     const auto vertexLayer = FindVertexLayerOutput(vertex.spirv.Words());
     const auto reservedSlots = emulatedSlots + (vertexLayer ? 1u : 0u);
     const auto& limits = *target.tessellation;
     const std::uint32_t perVertexComponents = std::min({limits.maxControlPerVertexInputComponents, limits.maxControlPerVertexOutputComponents, limits.maxEvaluationInputComponents, limits.maxEvaluationOutputComponents});
     const std::uint32_t layerComponents = vertexLayer ? 1u : 0u;
     const std::uint32_t fixedLocations = 1u + reservedSlots;
-    const std::uint32_t fixedComponents = (1u + emulatedSlots) * 4u + clipDistances + layerComponents;
+    const std::uint32_t fixedComponents = (1u + emulatedSlots) * 4u + clipDistances + cullDistances + layerComponents;
     const bool fixedFits = perVertexComponents / 4u >= fixedLocations && perVertexComponents >= fixedComponents;
     require(reservedSlots == 0u || fixedFits, "emulated barycentrics and the vertex layer exceed the tessellation interface limits");
     if (const std::size_t capacity = fixedFits ? std::min(perVertexComponents / 4u - fixedLocations, (perVertexComponents - fixedComponents) / 4u) : 0u; parameters.size() > capacity) {
         parameters.resize(capacity);
     }
-    const auto components = static_cast<std::uint32_t>((parameters.size() + emulatedSlots + 1) * 4 + clipDistances + layerComponents);
+    const auto components = static_cast<std::uint32_t>((parameters.size() + emulatedSlots + 1) * 4 + clipDistances + cullDistances + layerComponents);
     require(limits.maxPatchSize >= 4 && components <= limits.maxControlPerVertexInputComponents && components <= limits.maxControlPerVertexOutputComponents && components <= limits.maxEvaluationInputComponents && components <= limits.maxEvaluationOutputComponents && limits.maxControlPerPatchOutputComponents >= 6 && components * 4 + 6 <= limits.maxControlTotalOutputComponents, "tessellation interface exceeds device limits");
     require(clipDistances == 0u || std::find(target.supportedCapabilities.begin(), target.supportedCapabilities.end(), spv::CapabilityClipDistance) != target.supportedCapabilities.end(), "the vertex clip distances need shaderClipDistance");
     require(!vertexLayer || std::find(target.supportedCapabilities.begin(), target.supportedCapabilities.end(), spv::CapabilityShaderViewportIndexLayerEXT) != target.supportedCapabilities.end(), "forwarding the vertex gl_Layer needs VK_EXT_shader_viewport_index_layer");
@@ -592,8 +598,8 @@ RectListShaders BuildRectListShaders(const RecompileResult& vertex, const Recomp
         layer = LayerLocations{vertexLayer->location, static_cast<std::uint32_t>(free - used.begin())};
     }
     const auto faultBinding = RuntimeAbi::BindingNumber(RuntimeAbi::Stage::TessellationControl, RuntimeAbi::Binding::FaultBuffer);
-    RectListEmitter control(parameters, emulation, spv::ExecutionModelTessellationControl, target.spirvVersion, faultBinding, clipDistances, layer);
-    RectListEmitter evaluation(parameters, emulation, spv::ExecutionModelTessellationEvaluation, target.spirvVersion, faultBinding, clipDistances, layer);
+    RectListEmitter control(parameters, emulation, spv::ExecutionModelTessellationControl, target.spirvVersion, faultBinding, clipDistances, cullDistances, layer);
+    RectListEmitter evaluation(parameters, emulation, spv::ExecutionModelTessellationEvaluation, target.spirvVersion, faultBinding, clipDistances, cullDistances, layer);
     RectListShaders shaders;
     shaders.control.spirv = control.EmitControl(0u);
     shaders.control.specialization.push_back({PipelineSpecialization::RectListCullNan, 1u});
@@ -606,7 +612,7 @@ RectListShaders BuildRectListShaders(const RecompileResult& vertex, const Recomp
 #endif
     shaders.lastVertexControl = shaders.control;
     if (layer || std::any_of(parameters.begin(), parameters.end(), [](const Parameter& parameter) { return parameter.flat && !parameter.missing; })) {
-        RectListEmitter lastVertexControl(parameters, emulation, spv::ExecutionModelTessellationControl, target.spirvVersion, faultBinding, clipDistances, layer);
+        RectListEmitter lastVertexControl(parameters, emulation, spv::ExecutionModelTessellationControl, target.spirvVersion, faultBinding, clipDistances, cullDistances, layer);
         shaders.lastVertexControl.spirv = lastVertexControl.EmitControl(2u);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
         shaders.lastVertexControl.spirv = ValidateAndOptimizeSpirv(shaders.lastVertexControl.spirv, target.vulkanVersion, target.spirvVersion);
