@@ -585,7 +585,7 @@ void DepthBitsSelectCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std
     constexpr std::uint32_t borderColors = 3;
     constexpr std::uint32_t opaqueWhite = 2;
     constexpr std::uint32_t stored = 0x12345678u;
-    constexpr std::uint32_t negative = 0x80000001u;
+    constexpr std::uint32_t negative = 0x80800001u;
     auto* guest = block.At(GuestDepthBitsOffset);
     auto* negativeGuest = block.At(GuestDepthBitsOffset + SliceBytes);
     auto* drawn = block.At(DepthBitsOffset);
