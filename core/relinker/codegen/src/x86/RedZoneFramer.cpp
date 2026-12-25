@@ -477,6 +477,7 @@ std::optional<TrampolineSite> relocateLeaf(
         std::vector<std::int64_t> pushedAt(body.size(), 0);
         std::set<std::int64_t> poppedSlots;
         std::vector<std::pair<std::int64_t, bool>> upperOperands;
+        bool rspFromRegister = false;
         std::vector<std::size_t> work{0};
         depthAt[0] = 0;
         const auto reach = [&](const std::size_t k, const std::int64_t depth, const std::optional<std::int64_t> frame, const std::int64_t pushed) {
@@ -543,6 +544,8 @@ std::optional<TrampolineSite> relocateLeaf(
                 }
                 depth = *frame;
                 pushed = depth == 0 ? 0 : -1;
+            } else if (move && move->Destination == kRegRsp && move->Source != kRegRsp) {
+                rspFromRegister = true;
             } else if (!info.IsTwoByteOpcode && info.Opcode == 0xc9 && insn.Length == 1) {
                 if (!frame || *frame < 8) {
                     refusal = "leave without a frame";
@@ -594,6 +597,10 @@ std::optional<TrampolineSite> relocateLeaf(
                 return std::nullopt;
             }
             indirectExits.insert(k);
+        }
+        if (rspFromRegister && !poppedSlots.empty()) {
+            refusal = "rsp set from a register below a pushed register";
+            return std::nullopt;
         }
         for (const auto& [offset, indexed] : upperOperands) {
             const auto slot = poppedSlots.upper_bound(offset);
