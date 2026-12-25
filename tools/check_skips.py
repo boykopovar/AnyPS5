@@ -33,6 +33,9 @@ WINDOWS_PREFIX = "agc"
 
 NO_RESERVED_CORE = "this host reserves no committer core"
 
+LIBRARY_ORACLE_TESTS = tuple(f"library_oracle_{family}" for family in ("kernel", "kernelx", "libc", "posix", "rtc"))
+LIBRARY_ORACLE_OFFLINE = r"skipped, the \w+ measurements are not cached and could not be downloaded: .+"
+
 ENVIRONMENT_LOADER_RETENTION = "environment binding: skipped unload checks because the platform loader retained libkernel; fallback detachment was not verified"
 
 
@@ -82,6 +85,10 @@ def no_reserved_core(name, output):
         return False
     lines = [line.strip() for line in output.splitlines() if line.strip() and not emulator_log_line(line.strip())]
     return lines == [NO_RESERVED_CORE]
+
+
+def library_oracle_offline(name, output):
+    return name in LIBRARY_ORACLE_TESTS and re.fullmatch(LIBRARY_ORACLE_OFFLINE, output.strip()) is not None
 
 
 def skip_summary(output):
@@ -169,12 +176,12 @@ def report(args, found):
             print(f"{name}: {reason}")
         return 0
     if args.job == "windows":
-        unexpected = [name for name, output in found if not name.startswith(WINDOWS_PREFIX) and not symlink_privilege_limitation(name, output) and not device_limitations(output, (NO_DISPLAY, NO_VULKAN_DEVICE, NO_RAW_SOCKET)) and not high_refresh_limitation(output)]
-        expected = f"any {WINDOWS_PREFIX}* test, which the runner has no Vulkan driver for, or a test that reports no display or Vulkan device, a display without a 120 Hz mode or no permission to create a raw socket, or the symlink creation and readlink limit tests reporting unavailable Windows symbolic-link privileges"
+        unexpected = [name for name, output in found if not name.startswith(WINDOWS_PREFIX) and not symlink_privilege_limitation(name, output) and not device_limitations(output, (NO_DISPLAY, NO_VULKAN_DEVICE, NO_RAW_SOCKET)) and not high_refresh_limitation(output) and not library_oracle_offline(name, output)]
+        expected = f"any {WINDOWS_PREFIX}* test, which the runner has no Vulkan driver for, or a test that reports no display or Vulkan device, a display without a 120 Hz mode or no permission to create a raw socket, or the symlink creation and readlink limit tests reporting unavailable Windows symbolic-link privileges, or a library oracle test that could not download its measurements"
     else:
         unexpected = [name for name, output in found if not device_limitations(output, (DEVICE_LIMITATION,)) and not high_refresh_limitation(output)
-                      and not (name == "guest_environment_binding_unload" and environment_loader_retention(output)) and not no_reserved_core(name, output)]
-        expected = "any test that reports the device limitation it needs, such as narrow subgroups, a missing extension, no display for a Vulkan window, a display without a 120 Hz mode or no permission to create a raw socket, or guest_environment_binding_unload reporting loader retention"
+                      and not (name == "guest_environment_binding_unload" and environment_loader_retention(output)) and not no_reserved_core(name, output) and not library_oracle_offline(name, output)]
+        expected = "any test that reports the device limitation it needs, such as narrow subgroups, a missing extension, no display for a Vulkan window, a display without a 120 Hz mode or no permission to create a raw socket, guest_environment_binding_unload reporting loader retention, or a library oracle test that could not download its measurements"
     if args.json:
         grouped = {}
         for name, output in found:

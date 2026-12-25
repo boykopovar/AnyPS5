@@ -114,10 +114,10 @@ struct SpirvBindlessProbe {
     std::uint32_t samplerWords = 0;
     std::uint32_t extra = 0;
     std::uint32_t result = 0;
-    std::uint32_t uniform = 0;
     std::uint32_t invalid = 0;
     std::uint32_t base = 0;
     std::uint32_t unreadable = 0;
+    std::uint32_t samplerUnreadable = 0;
 };
 
 struct SpirvInlineSite {
@@ -166,6 +166,7 @@ struct SpirvEmitterState {
     std::uint32_t hostSubgroupSize = 0;
     bool splitSubgroup = false;
     bool spannedWave = false;
+    bool wholeWaveWorkgroup = false;
     bool narrowWave = false;
     bool narrowWaveExchange = false;
     bool usedNarrowWaveExchange = false;
@@ -177,6 +178,7 @@ struct SpirvEmitterState {
     bool bdaSpanReadInline = false;
     std::uint32_t splitWaves = 1;
     bool allowBdaLookupUnroll = false;
+    bool inlineNanRepairs = false;
     std::uint32_t spannedExchangeVariable = 0;
     std::uint32_t condxchgScratchVariable = 0;
     std::uint32_t condxchgBaseVariable = 0;
@@ -188,6 +190,7 @@ struct SpirvEmitterState {
     bool depthRangeRemap = false;
     std::uint32_t depthRemapClipIndex = 0;
     bool registrationModules = false;
+    bool runtimeImageHeaps = false;
     bool fragmentDescriptorSet = false;
     bool float16DenormPreserve = false;
     bool robustBufferAccess2 = false;
@@ -328,6 +331,8 @@ struct SpirvEmitterState {
     std::uint32_t shaderDataStorageVariable = 0;
     std::uint32_t flattenedSrtVariable = 0;
     std::uint32_t ldsVariable = 0;
+    std::uint32_t ldsU64Variable = 0;
+    std::uint32_t nextWorkgroupOffset = 0;
     std::uint32_t ldsBufferVariable = 0;
     std::uint32_t ldsBufferU64Variable = 0;
     std::uint32_t ldsBufferBase = 0;
@@ -361,12 +366,12 @@ struct SpirvEmitterState {
     std::uint32_t tableSamplerVariable = 0;
     std::uint32_t tableMapVariable = 0;
     bool bindlessImages = false;
+    bool reuseBindlessProbes = false;
     std::vector<SpirvTableImageVariable> bindlessImageVariables;
     std::uint32_t bindlessSamplerVariable = 0;
     std::uint32_t bindlessHeaderVariable = 0;
     std::array<std::uint32_t, 2> bindlessProbeFunctions {};
     std::array<std::uint32_t, 2> bindlessLookupFunctions {};
-    bool bindlessWaveUniform = false;
     bool bindlessQuadUniform = false;
     bool bindlessHoistPlanned = false;
     std::unordered_map<const IrBlock*, const IrBlock*> bindlessDominators;
