@@ -4055,8 +4055,44 @@ void DepthBoundsBiasTests() {
     lineContext.limits.lineWidthRange[1] = 1.0f;
     lineContext.limits.lineWidthGranularity = 0.0f;
     expectFailure([&] { AgcDriver::Graphics::ValidateLineWidth(lineContext, 2.0f); }, "is outside the range");
+    AgcDriver::Graphics::Context primitiveContext{};
+    Require(AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 4.0f) == 1.0f, "a device without wideLines did not draw one-pixel lines");
+    primitiveContext.wideLines = true;
+    primitiveContext.limits.lineWidthRange[0] = 1.0f;
+    primitiveContext.limits.lineWidthRange[1] = 8.0f;
+    primitiveContext.limits.lineWidthGranularity = 0.5f;
+    Require(AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 4.0f) == 4.0f && AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 4.125f) == 4.0f, "a line width was not drawn at the nearest supported step");
+    Require(AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 0.0f) == 1.0f && AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 20.0f) == 8.0f, "a line width outside the device's range was not clamped");
+    primitiveContext.limits.lineWidthRange[1] = 7.3f;
+    for (const auto width : {7.0f, 7.3f, 20.0f}) {
+        const auto drawn = AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, width);
+        Require(drawn == 7.0f, "a line width was drawn past the last whole step of the device's range");
+        AgcDriver::Graphics::ValidateLineWidth(primitiveContext, drawn);
+    }
+    primitiveContext.limits.lineWidthRange[1] = 1.3f;
+    primitiveContext.limits.lineWidthGranularity = 0.1f;
+    AgcDriver::Graphics::ValidateLineWidth(primitiveContext, AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 4.0f));
+    primitiveContext.limits.lineWidthGranularity = 0.0f;
+    Require(AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 4.0f) == 1.0f, "a device with one line width did not draw it");
     queue.context[0x282] = 0u;
     expectFailure([&] { polygonMode(0x128u); }, "a line polygon mode with a zero line width");
+    queue.context[0x282] = 0x20u;
+    queue.context[0x205] = 0u;
+    Require(AgcDriver::Graphics::DecodeState(queue).lineWidth == 1.0f, "PA_SU_LINE_CNTL changed the line width of filled triangles");
+    for (const auto primitive : {2u, 3u}) {
+        queue.userConfig[0x242] = primitive;
+        Require(AgcDriver::Graphics::DecodeState(queue).lineWidth == 4.0f, "a line list or strip was not drawn at the PA_SU_LINE_CNTL width");
+    }
+    AgcDriver::Graphics::State geometryLines{};
+    geometryLines.stages.path = AgcDriver::Graphics::ShaderPath::TessellationGeometry;
+    geometryLines.stages.tessellationGeometry.emplace().outputPrimitiveSize = 2u;
+    geometryLines.lineWidth = 4.0f;
+    for (const auto mode : {VK_POLYGON_MODE_FILL, VK_POLYGON_MODE_LINE, VK_POLYGON_MODE_POINT}) {
+        geometryLines.polygonMode = mode;
+        Require(AgcDriver::Graphics::DrawsLinePrimitives(geometryLines), "the polygon mode changed how lines of a tessellated geometry stage are drawn");
+    }
+    const auto capturePass = AgcDriver::Graphics::TessellationCapturePass(geometryLines);
+    Require(capturePass.rasterizerDiscard && !capturePass.stages.tessellationGeometry && capturePass.lineWidth == 1.0f && geometryLines.lineWidth == 4.0f, "the discarded pass before a tessellated geometry stage kept the line width");
     queue.context[0x282] = 8u;
     queue.userConfig[0x242] = 2;
     Require(polygonMode(0x8u) == VK_POLYGON_MODE_FILL, "a line list took the point polygon mode of its triangles");

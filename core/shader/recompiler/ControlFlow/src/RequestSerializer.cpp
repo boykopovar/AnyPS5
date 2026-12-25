@@ -941,8 +941,9 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteU32(0x41505335u);
     const bool heapOptions = request.target.bindlessImages || !request.target.bindlessFragmentSubgroups;
     const bool gcnOption = request.gcnGuestShaders.has_value();
-    const bool extended = descriptorLimits || graphicsVersion;
-    writer.WriteU32(graphicsVersion ? GraphicsFieldsRequestVersion : descriptorLimits ? DescriptorLimitsRequestVersion : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
+    const bool sharedVersion = request.target.sharedInt64Atomics && !graphicsVersion;
+    const bool extended = descriptorLimits || graphicsVersion || sharedVersion;
+    writer.WriteU32(graphicsVersion ? GraphicsFieldsRequestVersion : sharedVersion ? SharedInt64AtomicsRequestVersion : descriptorLimits ? DescriptorLimitsRequestVersion : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -1016,17 +1017,18 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
         writer.WriteBool(request.target.bindlessFragmentSubgroups);
     }
     const bool writeLimits = descriptorLimits || (graphicsVersion && request.target.descriptorLimits.has_value());
-    if (graphicsVersion) writer.WriteBool(writeLimits);
+    if (graphicsVersion || sharedVersion) writer.WriteBool(writeLimits);
     if (writeLimits) {
         auto limits = *request.target.descriptorLimits;
         for (const auto* field : descriptorLimitFields(limits)) writer.WriteU32(*field);
         writer.WriteU64(limits.missingPlaceholderHeaps);
     }
     if (graphicsVersion) {
-        writer.WriteU32(graphicsFields);
+        writer.WriteU32(graphicsFields | (request.target.sharedInt64Atomics ? GraphicsFieldsSharedInt64Atomics : 0u));
         writer.WriteBool(PipelineSpecialization::RuntimeDescriptorFields(true));
         writer.WriteBool(selectors);
     }
+    if (sharedVersion) writer.WriteBool(true);
     if (request.graphics.has_value() && request.graphics->emulateBarycentrics) writer.WriteBool(true);
     return base64Encode(buffer);
 }
@@ -1046,7 +1048,8 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
     const bool graphicsVersion = version == GraphicsFieldsRequestVersion;
-    const bool extended = version == DescriptorLimitsRequestVersion || graphicsVersion;
+    const bool sharedVersion = version == SharedInt64AtomicsRequestVersion;
+    const bool extended = version == DescriptorLimitsRequestVersion || graphicsVersion || sharedVersion;
     if (version < 1u || (version > 69u && version != 74u && version != 82u && !extended) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
@@ -1151,14 +1154,16 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.target.bindlessImages = reader.ReadBool();
         result.request.target.bindlessFragmentSubgroups = reader.ReadBool();
     }
-    if (version == DescriptorLimitsRequestVersion || (graphicsVersion && reader.ReadBool())) {
+    if (version == DescriptorLimitsRequestVersion || ((graphicsVersion || sharedVersion) && reader.ReadBool())) {
         DescriptorTargetLimits limits;
         for (auto* field : descriptorLimitFields(limits)) *field = reader.ReadU32();
         limits.missingPlaceholderHeaps = reader.ReadU64();
         result.request.target.descriptorLimits = limits;
     }
     if (graphicsVersion) {
-        result.runtimeGraphicsFields = reader.ReadU32();
+        const auto fields = reader.ReadU32();
+        result.request.target.sharedInt64Atomics = (fields & GraphicsFieldsSharedInt64Atomics) != 0u;
+        result.runtimeGraphicsFields = fields & ~GraphicsFieldsSharedInt64Atomics;
         if (*result.runtimeGraphicsFields > RuntimeGraphicsFieldsStride) throw std::runtime_error("RequestSerializer: invalid run-time graphics fields mode");
         result.runtimeDescriptorFields = reader.ReadBool();
         if (reader.ReadBool()) {
@@ -1168,6 +1173,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     } else if (result.request.target.bindlessImages && result.request.shader.stage != ShaderStage::Compute) {
         result.runtimeGraphicsFields = RuntimeGraphicsFieldsOff;
     }
+    if (sharedVersion) result.request.target.sharedInt64Atomics = reader.ReadBool();
     if (version >= 63u && reader.Remaining() != 0u) {
         if (!reader.ReadBool()) throw std::runtime_error("RequestSerializer: a written emulated barycentrics flag is clear");
         if (!result.request.graphics.has_value()) throw std::runtime_error("RequestSerializer: emulated barycentrics without a graphics context");
