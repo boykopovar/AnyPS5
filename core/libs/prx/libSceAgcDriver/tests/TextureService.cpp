@@ -1623,10 +1623,87 @@ void fullPresentTests(const Device& device) {
     service.AfterPresentWait(recorder, 0u);
     service.AfterPresentWait(recorder, 0u);
     Require(service.Totals().queued == 50u, "misses that do not fit were dropped at presentation");
+    Require(fixture.table->Heap().PendingReleases() == 0u, "a miss that does not fit took a heap slot until the batch completes");
     service.Serve(served, recorder);
     Require(missingRecords(fixture, service, 0u, 32u) == 0u, "presentation with a full key table took keys from the served table");
     recorder.Sync();
     std::cout << "presentation with a full key table: 50 misses kept waiting, the served table kept whole\n";
+}
+
+void fullHeapMissTests(const Device& device) {
+    Fixture fixture(device, 64u, 64u, BindlessTable::DefaultRingCapacity, 4u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.lazy = true;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration())};
+    const auto sample = [&](std::uint32_t first, std::uint32_t count) {
+        service.Serve(served, recorder);
+        std::set<std::uint32_t> present;
+        for (auto record = first; record < first + count; ++record) {
+            if (service.Find(fixture.Key(record)).has_value()) present.insert(record);
+        }
+        sampleRecords(fixture, first, count);
+        fixture.Dispatch(recorder, 0x950u);
+        recorder.Sync();
+        Require(wrongTexels(fixture, present, first, count) == 0u, "a draw under a full heap read a texture that is not its record's");
+    };
+    sample(0u, 3u);
+    service.AfterPresentWait(recorder, 0u);
+    Require(missingRecords(fixture, service, 0u, 3u) == 0u, "the first misses did not fill the heap");
+    sample(10u, 4u);
+    const auto before = service.Totals();
+    service.AfterPresentWait(recorder, 0u);
+    const auto after = service.Totals();
+    Require(after.created - before.created == 3u && after.evicted - before.evicted == 3u && after.queued == 1u, "a missed key took the slot of one installed for the same batch instead of waiting");
+    Require(missingRecords(fixture, service, 10u, 4u) == 1u, "the misses that fit a full heap were not all installed");
+    recorder.Sync();
+    std::cout << "misses in a full heap: 3 idle images retired for 3 of 4 misses, the fourth kept waiting\n";
+}
+
+void fullTableAndHeapTests(const Device& device) {
+    Fixture fixture(device, 64u, 64u, BindlessTable::DefaultRingCapacity, 9u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    constexpr std::uint32_t Oversized = 40u;
+    constexpr std::uint32_t Sampled = 6u;
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> large{service.Register(fixture.Registration(0u, Oversized))};
+    const auto rewrite = [&](std::uint32_t pass) {
+        for (std::uint32_t record = 0; record < Oversized; ++record) {
+            fixture.records[record] = {(pass * 8u + record % 8u) % DistinctImages, record, 700000u + pass * Oversized + record, true};
+            fixture.write(record, true);
+        }
+    };
+    for (std::uint32_t pass = 0; pass < 4u; ++pass) {
+        rewrite(pass);
+        for (std::uint32_t draw = 0; draw < 6u; ++draw) {
+            service.Serve(large, recorder);
+            std::set<std::uint32_t> present;
+            for (std::uint32_t record = 0; record < Oversized; ++record) {
+                if (service.Find(fixture.Key(record)).has_value()) present.insert(record);
+            }
+            sampleRecords(fixture, draw % 2u, Sampled);
+            fixture.Dispatch(recorder, 0x960u);
+            if (draw % 2u == 1u) {
+                recorder.Sync();
+                Require(wrongTexels(fixture, present, draw % 2u, Sampled) == 0u, "a table over both limits read a texture that is not its record's");
+                service.AfterPresentWait(recorder, 0u);
+            }
+        }
+        service.Serve(large, recorder);
+        Require(missingRecords(fixture, service, 1u, Sampled) == 0u, "the sampled records of a table over both limits were not installed after they were missed");
+    }
+    const auto counts = service.Totals();
+    Require(counts.onDemandTables == 1u && counts.entries <= 32u && counts.imageSlots <= 8u, "a table over both limits did not stay within them");
+    recorder.Sync();
+    std::cout << "full key table and full heap: 40 records rewritten 4 times over 32 keys and 8 images, served on demand\n";
 }
 
 void fullKeyTableTests(const Device& device) {
@@ -1646,6 +1723,8 @@ void fullKeyTableTests(const Device& device) {
     rewrittenInBatchTests(device);
     oversizedWorkerTests(device);
     fullPresentTests(device);
+    fullHeapMissTests(device);
+    fullTableAndHeapTests(device);
 }
 
 void perUseTests(const Device& device) {

@@ -1145,6 +1145,13 @@ void TextureService::resolveMisses(Recorder& recorder, Lock& lock) {
 }
 
 void TextureService::commitMisses(Recorder& recorder, Lock& lock, bool background) {
+    const bool serve = serveSerial != 0u;
+    if (!serve) serveSerial = recorder.OpenSerial();
+    const auto finish = [&] {
+        if (serve) return;
+        serveSerial = 0u;
+        ++victimEpoch;
+    };
     const auto count = missBatches.size();
     auto batch = missBatches.begin();
     for (std::size_t index = 0; index < count; ++index) {
@@ -1158,12 +1165,14 @@ void TextureService::commitMisses(Recorder& recorder, Lock& lock, bool backgroun
             commitPrepared(*batch, recorder, lock, true);
         } catch (...) {
             account();
+            finish();
             throw;
         }
         account();
         if (batch->empty()) batch = missBatches.erase(batch);
         else ++batch;
     }
+    finish();
 }
 
 void TextureService::refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock) {
