@@ -88,6 +88,7 @@ struct AllocatorState {
     int allocCalls = 0;
     int freeCalls = 0;
     bool fail = false;
+    void* lastBuffer = nullptr;
 };
 
 AllocatorState allocatorState;
@@ -97,6 +98,7 @@ std::int32_t APS5_VABI TrackAlloc(Ngs2ContextBufferInfo* info) {
     if (allocatorState.fail) return static_cast<std::int32_t>(0x8002000Cu);
     info->host_buffer = std::calloc(1, info->host_buffer_size);
     Require(info->host_buffer != nullptr);
+    allocatorState.lastBuffer = info->host_buffer;
     ++allocatorState.live;
     return SCE_NGS2_OK;
 }
@@ -228,6 +230,10 @@ void CheckSystemCreates(const MappedHandles& mapped) {
             Require(errno == 73);
             Require(sceNgs2SystemEnumHandles(nullptr, 0) == systemsBefore);
             Require(mapped.ReadOnlyUntouched() && mapped.StraddlingPrefixUntouched());
+            const auto candidateHandle = reinterpret_cast<uintptr_t>(withAllocator ? allocatorState.lastBuffer : buffer.host_buffer);
+            Require(candidateHandle != 0);
+            Require(sceNgs2SystemLock(candidateHandle) == SCE_NGS2_ERROR_INVALID_SYSTEM_HANDLE);
+            Require(sceNgs2SystemUnlock(candidateHandle) == SCE_NGS2_ERROR_INVALID_SYSTEM_HANDLE);
             const std::vector<int> expectedEvents = withAllocator
                 ? std::vector<int>{10, 11, 10, 20, 11, 21, 31, 30}
                 : std::vector<int>{10, 20, 11, 21, 31, 30};
@@ -248,16 +254,26 @@ void CheckSystemCreates(const MappedHandles& mapped) {
     Require(handle == sentinel && allocatorState.allocCalls == 1 && allocatorState.freeCalls == 0 && allocatorState.live == 0);
 
     allocatorState = {};
+    const int systemsBase = sceNgs2SystemEnumHandles(nullptr, 0);
     Ngs2ContextBufferInfo query{};
     Require(sceNgs2SystemQueryBufferSize(nullptr, &query) == SCE_NGS2_OK);
-    const auto buffer = Buffer(query);
-    uintptr_t directSystem = 0;
-    uintptr_t allocatedSystem = 0;
-    Require(sceNgs2SystemCreate(nullptr, &buffer, &directSystem) == SCE_NGS2_OK && directSystem != 0);
-    Require(sceNgs2SystemCreateWithAllocator(nullptr, &allocator, &allocatedSystem) == SCE_NGS2_OK && allocatedSystem != 0);
-    Require(allocatorState.live == 1);
-    Require(sceNgs2SystemDestroy(allocatedSystem, nullptr) == SCE_NGS2_OK && allocatorState.live == 0);
-    Require(sceNgs2SystemDestroy(directSystem, nullptr) == SCE_NGS2_OK);
+    std::array<Ngs2ContextBufferInfo, 3> directBuffers{Buffer(query), Buffer(query), Buffer(query)};
+    std::array<uintptr_t, 5> systems{};
+    for (std::size_t i = 0; i < systems.size(); ++i) {
+        const int created = (i % 2 == 0) ? sceNgs2SystemCreate(nullptr, &directBuffers[i / 2], &systems[i])
+                                         : sceNgs2SystemCreateWithAllocator(nullptr, &allocator, &systems[i]);
+        Require(created == SCE_NGS2_OK && systems[i] != 0);
+        Require(sceNgs2SystemLock(systems[i]) == SCE_NGS2_OK);
+        Require(sceNgs2SystemUnlock(systems[i]) == SCE_NGS2_OK);
+    }
+    Require(allocatorState.live == 2);
+    Require(sceNgs2SystemEnumHandles(nullptr, 0) == systemsBase + static_cast<int>(systems.size()));
+    for (const auto systemHandle : systems) {
+        Require(sceNgs2SystemDestroy(systemHandle, nullptr) == SCE_NGS2_OK);
+        Require(sceNgs2SystemLock(systemHandle) == SCE_NGS2_ERROR_INVALID_SYSTEM_HANDLE);
+    }
+    Require(allocatorState.live == 0);
+    Require(sceNgs2SystemEnumHandles(nullptr, 0) == systemsBase);
 }
 
 void CheckRackCreates(const MappedHandles& mapped) {
@@ -310,18 +326,23 @@ void CheckRackCreates(const MappedHandles& mapped) {
     allocatorState = {};
     Ngs2ContextBufferInfo query{};
     Require(sceNgs2RackQueryBufferSize(SCE_NGS2_RACK_ID_SUBMIXER, nullptr, &query) == SCE_NGS2_OK);
-    const auto buffer = Buffer(query);
-    uintptr_t directRack = 0;
-    uintptr_t allocatedRack = 0;
-    Require(sceNgs2RackCreate(system, SCE_NGS2_RACK_ID_SUBMIXER, nullptr, &buffer, &directRack) == SCE_NGS2_OK && directRack != 0);
-    Ngs2RackInfo directInfo{};
-    Require(sceNgs2RackGetInfo(directRack, &directInfo, sizeof(directInfo)) == SCE_NGS2_OK);
-    Require(directInfo.uid == firstInfo.uid + 1);
-    Require(sceNgs2RackCreateWithAllocator(system, SCE_NGS2_RACK_ID_SUBMIXER, nullptr, &allocator, &allocatedRack) == SCE_NGS2_OK && allocatedRack != 0);
-    Require(allocatorState.live == 1);
-    Require(sceNgs2SystemEnumRackHandles(system, nullptr, 0) == 3);
-    Require(sceNgs2RackDestroy(allocatedRack, nullptr) == SCE_NGS2_OK && allocatorState.live == 0);
-    Require(sceNgs2RackDestroy(directRack, nullptr) == SCE_NGS2_OK);
+    std::array<Ngs2ContextBufferInfo, 2> directBuffers{Buffer(query), Buffer(query)};
+    std::array<uintptr_t, 4> extraRacks{};
+    for (std::size_t i = 0; i < extraRacks.size(); ++i) {
+        const int created = (i % 2 == 0)
+            ? sceNgs2RackCreate(system, SCE_NGS2_RACK_ID_SUBMIXER, nullptr, &directBuffers[i / 2], &extraRacks[i])
+            : sceNgs2RackCreateWithAllocator(system, SCE_NGS2_RACK_ID_SUBMIXER, nullptr, &allocator, &extraRacks[i]);
+        Require(created == SCE_NGS2_OK && extraRacks[i] != 0);
+        Ngs2RackInfo info{};
+        Require(sceNgs2RackGetInfo(extraRacks[i], &info, sizeof(info)) == SCE_NGS2_OK);
+        Require(info.uid == firstInfo.uid + static_cast<std::uint32_t>(i + 1));
+    }
+    Require(allocatorState.live == 2);
+    Require(sceNgs2SystemEnumRackHandles(system, nullptr, 0) == 1 + static_cast<int>(extraRacks.size()));
+    for (const auto rackHandle : extraRacks) {
+        Require(sceNgs2RackDestroy(rackHandle, nullptr) == SCE_NGS2_OK);
+    }
+    Require(allocatorState.live == 0);
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
 }
 

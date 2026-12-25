@@ -257,7 +257,9 @@ static int CreateRack(Ngs2Handle systemHandle, std::uint32_t rackId, const RackO
     const auto value = reinterpret_cast<Ngs2Handle>(rack);
     bool written = false;
     try {
-        system->racks.reserve(system->racks.size() + 1);
+        if (system->racks.size() == system->racks.capacity()) {
+            system->racks.reserve(std::max<std::size_t>(1, system->racks.capacity() * 2));
+        }
         written = GuestWritable_nid_no_patch(handle, sizeof(*handle)) && WriteGuest(handle, value);
     } catch (...) {
         Ngs2CleanupUserFx(*rack);
