@@ -41,6 +41,10 @@ public:
         writeSink.store(sink, std::memory_order_release);
     }
 
+    static bool PrivateBlocksArmed() {
+        return privateBlocksArmed.load(std::memory_order_acquire);
+    }
+
     static WindowsMappings& Get() {
         static auto* mappings = new WindowsMappings;
         return *mappings;
@@ -1145,6 +1149,7 @@ private:
     static inline std::atomic<bool (*)()> armGate{nullptr};
     static inline std::atomic<void (*)(std::uintptr_t)> armHook{nullptr};
     static inline std::atomic<void (*)(std::uintptr_t, std::uintptr_t) noexcept> writeSink{nullptr};
+    static inline std::atomic<bool> privateBlocksArmed{false};
 
     static void emitStore(std::uintptr_t begin, std::uintptr_t end) noexcept {
         if (const auto sink = writeSink.load(std::memory_order_acquire)) sink(begin, end);
@@ -1225,6 +1230,7 @@ private:
     }
 
     bool closeBlock(std::uintptr_t block) {
+        privateBlocksArmed.store(true, std::memory_order_seq_cst);
         DWORD previous = 0;
         if (!VirtualProtect(reinterpret_cast<void*>(block), ownedBlockBytes, PAGE_READONLY, &previous)) return false;
         if (const auto hook = armHook.load(std::memory_order_acquire)) hook(block);

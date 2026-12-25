@@ -1044,6 +1044,10 @@ void GuestArenaOpenWriteNotices_nid_no_patch(std::uintptr_t first, std::uintptr_
     WindowsMappings::Get().OpenNotices(first, end);
 }
 
+bool GuestArenaPrivateBlocksArmed_nid_no_patch() {
+    return WindowsMappings::PrivateBlocksArmed();
+}
+
 bool GuestArenaCollectWrites_nid_postfix(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear) {
     return WindowsMappings::Get().Collect(address, bytes, pages, count, clear);
 }
@@ -1420,12 +1424,20 @@ void GuestArenaSetWriteSink_nid_no_patch(void (*sink)(std::uintptr_t begin, std:
 #endif
 }
 
+static std::atomic<std::uint64_t> writeNoticePages{0};
+
 bool GuestArenaArmWriteNotices_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
 #ifdef _WIN32
-    return WindowsMappings::Get().ArmNotices(address, bytes);
+    const bool armed = WindowsMappings::Get().ArmNotices(address, bytes);
 #else
-    return GuestWriteWatch::GuestWriteWatchArmWrites_nid_no_patch(address, bytes);
+    const bool armed = GuestWriteWatch::GuestWriteWatchArmWrites_nid_no_patch(address, bytes);
 #endif
+    if (armed) writeNoticePages.fetch_add((address + bytes - 1) / 4096 - address / 4096 + 1, std::memory_order_relaxed);
+    return armed;
+}
+
+std::uint64_t GuestArenaWriteNoticePages_nid_no_patch() {
+    return writeNoticePages.load(std::memory_order_relaxed);
 }
 
 bool GuestArenaWriteNoticesArmed_nid_no_patch(std::uintptr_t address, std::size_t bytes) {

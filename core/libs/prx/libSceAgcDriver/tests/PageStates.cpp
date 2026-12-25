@@ -48,9 +48,9 @@ public:
         GuestArena::GuestArenaRelease_nid_postfix(data, bytes);
     }
 
-    std::byte* Commit(std::size_t offset, std::size_t length = Unit) {
+    std::byte* Commit(std::size_t offset, std::size_t length = Unit, std::size_t allocation = Unit) {
         auto* at = data + offset;
-        GuestArena::GuestArenaCommit_nid_postfix(at, length, PAGE_READWRITE, Unit);
+        GuestArena::GuestArenaCommit_nid_postfix(at, length, PAGE_READWRITE, allocation);
         std::memset(at, 0x5b, length);
         GuestAllocations::Mutation mutation;
         mutation.Add(at, length, true, true, true);
@@ -501,12 +501,38 @@ void CheckForgetStamps() {
     Require(VirtualFree(block, 0, MEM_RELEASE) != 0, "cannot release forget-stamp fixture");
 }
 
+void CheckReadOnlyRuns() {
+    constexpr std::size_t page = 4096;
+    Range range(ChunkGuestBytes);
+    auto* block = range.Commit(0, 4 * Unit, 4 * Unit);
+    auto* readOnly = block + Unit;
+    GuestAllocations::Mutation().Protect(readOnly, 3 * Unit, true, false, true, [&] {
+        DWORD previous = 0;
+        Require(VirtualProtect(readOnly, 3 * Unit, PAGE_READONLY, &previous) != 0, "cannot make the page-state fixture read-only");
+        GuestArena::GuestArenaSetProtection_nid_postfix(reinterpret_cast<std::uintptr_t>(readOnly), 3 * Unit, PAGE_READONLY);
+    });
+    Require(!PageStateCachedForTest(reinterpret_cast<std::uintptr_t>(readOnly), page), "the read-only range was described before its first query");
+    Require(Accessible(readOnly, page) && PageStateCachedForTest(reinterpret_cast<std::uintptr_t>(readOnly), 3 * Unit), "with no private block armed, one query did not describe a whole read-only private range");
+    Require(!Accessible(readOnly, page, true), "a read-only private range is writable");
+
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(+[] { return true; });
+    const auto pagesBefore = GuestArena::GuestArenaWriteNoticePages_nid_no_patch();
+    const bool armed = GuestArena::GuestArenaArmWriteNotices_nid_no_patch(reinterpret_cast<std::uintptr_t>(block), Unit);
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
+    Require(armed && GuestArena::GuestArenaWriteNoticePages_nid_no_patch() - pagesBefore == Unit / page, "arming one private block did not count its pages");
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(block), 4 * Unit);
+    Require(Accessible(block, page, true), "a private block armed for write notices is not writable for the guest");
+    Require(Accessible(readOnly, page) && !Accessible(readOnly, page, true), "a read-only range beside an armed private block took the protection of the block");
+    std::puts("read-only private ranges are described whole until a private block is armed");
+}
+
 int main(int argc, char** argv) {
     try {
         Require(GuestArena::GuestArenaAvailable_nid_postfix(), "page-state fixture needs the guest arena");
         if (argc == 2 && std::string_view(argv[1]) == "--host-region") return CheckHostRegion();
         if (argc == 2 && std::string_view(argv[1]) == "--metadata") CheckMetadata();
         else if (argc == 2 && std::string_view(argv[1]) == "--runs") CheckRuns();
+        else if (argc == 2 && std::string_view(argv[1]) == "--read-only-runs") CheckReadOnlyRuns();
         else if (argc == 2 && std::string_view(argv[1]) == "--forget-stamps") CheckForgetStamps();
         else if (argc == 2 && std::string_view(argv[1]) == "--mapper-window") return CheckMapperWindow() ? 0 : 77;
         else CheckBoundaries();

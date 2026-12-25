@@ -9148,6 +9148,48 @@ void verifyBindlessTablePushReuse() {
 #endif
 }
 
+void verifyHeapOffTableNotices() {
+    using namespace ShaderRecompiler;
+    static TableTexture textures[2];
+    alignas(4096) static TableGuest guest;
+#ifdef _WIN32
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(+[] { return true; });
+#endif
+    const std::span table(reinterpret_cast<std::array<std::uint32_t, 8>*>(AllocateWatchedTable(65536u)), 2048u);
+    std::fill(table.begin(), table.end(), std::array<std::uint32_t, 8>{});
+    table[0] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    table[1] = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+    table[2] = table[1];
+    table[3] = table[0];
+    FillTableSrt(guest, table.data(), 32u, 4u);
+    const auto userData = TableUserData(guest);
+    auto request = TableRequest(TableWholeCode, userData);
+    const auto capture = [&] {
+        AgcDriver::ShaderMemory memory({});
+        static_cast<void>(memory.Capture(request));
+    };
+    const auto before = ResourceMaterializer::TableReuse();
+    capture();
+    const auto first = ResourceMaterializer::TableReuse();
+    capture();
+    const auto second = ResourceMaterializer::TableReuse();
+    require(second.pushed == before.pushed, "heap-off table notices: an image table was reused through the push channel");
+    require(second.unwritten + second.compared != first.unwritten + first.compared, "heap-off table notices: a second capture did not reuse the image table snapshot");
+    require(!AgcDriver::PushChannel::Live(), "heap-off table notices: a capture that reads an image table subscribed to the push channel");
+    require(GuestArena::GuestArenaWriteNoticePages_nid_no_patch() == 0u, "heap-off table notices: a capture that reads an image table armed pages for write notices");
+    table[2] = table[0];
+    request.target.bindlessImages = true;
+    capture();
+    AgcDriver::GuestPushPages pages;
+    const bool trapped = pages.Armed(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(table.data())), 4u * sizeof(table[0]));
+#ifdef _WIN32
+    require(trapped, "heap-off table notices: the same table with the heap on was not trapped");
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
+#endif
+    require(AgcDriver::PushChannel::Live(), "heap-off table notices: the same table with the heap on did not subscribe to the push channel");
+    require((GuestArena::GuestArenaWriteNoticePages_nid_no_patch() != 0u) == trapped, "heap-off table notices: the armed page count does not match the trapped table");
+}
+
 void verifyBindlessHeapLowering() {
     using namespace ShaderRecompiler;
     static TableTexture textures[2];
@@ -17850,6 +17892,11 @@ int main(int argc, char** argv) {
         using namespace ShaderRecompiler;
         if (argc == 2 && std::string_view(argv[1]) == "--table-repeat-counter") {
             verifyTableRepeatCounter();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--heap-off-table-notices") {
+            verifyHeapOffTableNotices();
+            std::cout << "With the heap off, reading an image table subscribes to nothing and arms no page\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-keep") {

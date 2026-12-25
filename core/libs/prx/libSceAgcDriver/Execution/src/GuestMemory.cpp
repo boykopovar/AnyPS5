@@ -1177,7 +1177,7 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
         auto base = reinterpret_cast<std::uintptr_t>(memory.BaseAddress);
         if (memory.RegionSize > std::numeric_limits<std::uintptr_t>::max() - base || base + memory.RegionSize <= cursor) return false;
         auto regionEnd = base + memory.RegionSize;
-        if (memory.Type == MEM_PRIVATE && memory.Protect == PAGE_READONLY) {
+        if (memory.Type == MEM_PRIVATE && memory.Protect == PAGE_READONLY && GuestArena::GuestArenaPrivateBlocksArmed_nid_no_patch()) {
             constexpr std::uintptr_t guestPage = 0x4000;
             base = std::max(base, cursor & ~(guestPage - 1));
             regionEnd = std::min(regionEnd, (cursor & ~(guestPage - 1)) + guestPage);

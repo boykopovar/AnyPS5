@@ -1,6 +1,8 @@
 #include "VulkanTestDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PushChannel.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
@@ -245,7 +247,7 @@ void RunTests() {
     std::cout << "a GPU-written image: " << AgcDriver::Graphics::TextureService::ReprovedTotal() - reprovedBefore << " entries re-proved across the title read-back and the next sample\n";
 
 #ifdef _WIN32
-    const bool arms = std::getenv("APS5_ARM_BLOCKS") != nullptr;
+    const bool arms = std::getenv("APS5_ARM_BLOCKS") != nullptr && AgcDriver::Graphics::BindlessImagesRequested();
     Require(GuestArena::GuestArenaWriteNoticesArmed_nid_no_patch(reinterpret_cast<std::uintptr_t>(first.data), BlockBytes) == arms, arms ? "a sampled image's private block was not armed with private block arming on" : "a sampled image's private block was armed without private block arming");
 #else
     std::cout << "a sampled image's private block " << (GuestArena::GuestArenaWriteNoticesArmed_nid_no_patch(reinterpret_cast<std::uintptr_t>(first.data), BlockBytes) ? "is" : "is not") << " armed for write notices\n";
@@ -283,6 +285,16 @@ void RunTests() {
     WaitDone(slot, "two queues: the store");
     WaitDone(reader, "two queues: the sample behind the label");
     RequireSampled(reader, [](std::uint32_t lane) { return lane; }, "a sample on one queue ordered by a label after a store on another queue");
+
+    const auto noticePages = GuestArena::GuestArenaWriteNoticePages_nid_no_patch();
+    if (!AgcDriver::Graphics::BindlessImagesRequested()) {
+        Require(!AgcDriver::PushChannel::Live(), "with the heap off, a dispatch that reads an image table subscribed to the push channel");
+        Require(noticePages == 0u, "with the heap off, dispatches that read an image table armed " + std::to_string(noticePages) + " pages for write notices");
+    }
+#ifdef _WIN32
+    if (arms) Require(noticePages != 0u, "with the heap and private block arming on, no page was armed for write notices");
+#endif
+    std::cout << noticePages << " pages armed for write notices\n";
 
     first.Unregister();
     second.Unregister();
