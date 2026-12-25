@@ -289,8 +289,8 @@ int OpenDialog(const Param* param, const ExtendedParam* extended, bool withSubIn
     g_dialog.caret = initialText.size();
     g_dialog.keyboard = ImeDialog::PadKeyboardOpen(KeyboardOptions(localParam, extended != nullptr ? &localExtended : nullptr));
     g_dialog.status = StatusRunning;
-    ImeSetHostTextSink_nid_no_patch(&Receive);
     ImeSetHostPreeditSink_nid_no_patch(&ReceivePreedit);
+    ImeSetHostTextSink_nid_no_patch(&Receive);
     ImeSetHostPadSink_nid_no_patch(&ReceivePad);
     ImeSetKeyboardViewProvider_nid_no_patch(&ProvideView);
     return 0;
@@ -385,7 +385,7 @@ int APS5_VABI sceImeDialogInit(const Param* param, const ExtendedParam* extended
 int APS5_VABI sceImeDialogTerm(void) {
     std::lock_guard lock(g_mutex);
     if (g_dialog.status == StatusNone) return ErrorNotInUse;
-    ReleaseInput();
+    if (g_dialog.status == StatusRunning) ReleaseInput();
     g_dialog = Dialog{};
     return 0;
 }
@@ -397,7 +397,7 @@ int APS5_VABI sceImeDialogForTestFunction() {
 int APS5_VABI sceImeDialogForceClose(void) {
     std::lock_guard lock(g_mutex);
     if (g_dialog.status == StatusNone) return ErrorNotInUse;
-    ReleaseInput();
+    if (g_dialog.status == StatusRunning) ReleaseInput();
     g_dialog = Dialog{};
     return 0;
 }

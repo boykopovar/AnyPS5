@@ -1096,7 +1096,7 @@ class InputProtectionTests(unittest.TestCase):
             original = build_module()
             module.write_bytes(original)
             result = subprocess.run([sys.executable, annotate_module.__file__, str(module), "--out", str(root / "report"), "--no-names"],
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("separate from the input", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
@@ -1114,7 +1114,7 @@ class InputProtectionTests(unittest.TestCase):
             invalid = build_module(tags=(GNU_HASH, 5, 6, 10, 11, 23, 2, 20), kind="gnu", bloom_count=3)
             module.write_bytes(invalid)
             result = subprocess.run([sys.executable, annotate_module.__file__, str(module), "--out", str(root / "out"), "--no-names"],
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("GNU hash Bloom filter count 3 is not a power of two", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
@@ -1288,7 +1288,7 @@ class OutputProtectionTests(unittest.TestCase):
             exports = root / "report.exports.txt"
             os.link(imports, exports)
             result = subprocess.run([sys.executable, annotate_module.__file__, str(module), "--out", str(root / "report"), "--no-names"],
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("outputs must name different files", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
@@ -1340,7 +1340,7 @@ class PathResolutionTests(unittest.TestCase):
                     self.skipTest("Windows symbolic-link privileges unavailable")
                 raise
             result = subprocess.run([sys.executable, annotate_module.__file__, str(module), "--out", str(root / "report"), "--no-names"],
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(str(loop), result.stderr)
             self.assertNotIn("Traceback", result.stderr)
@@ -1413,6 +1413,12 @@ class ArgumentAndPathTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             annotate_module.parse_arguments(["lib.prx", "--symbols-json", "--out", "x"])
 
+    def test_parse_arguments_refuses_no_names_with_db(self):
+        with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as raised:
+            annotate_module.parse_arguments(["lib.prx", "--no-names", "--db", "db.csv"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--no-names cannot be combined with --db", errors.getvalue())
+
     def test_resolved_path_follows_a_link_and_accepts_a_missing_file(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1427,6 +1433,91 @@ class ArgumentAndPathTests(unittest.TestCase):
             self.assertEqual(annotate_module.resolved_path(link), target.resolve())
             missing = root / "missing.prx"
             self.assertEqual(annotate_module.resolved_path(missing), missing.resolve())
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "module.prx"
+            path.write_bytes(build_module())
+            for mode in ("--symbols-json", "--symbols-ghidra"):
+                with self.subTest(mode=mode):
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    try:
+                        result = subprocess.run([sys.executable, annotate_module.__file__, str(path), "--no-names", mode],
+                                                stdout=write_fd, stderr=subprocess.PIPE, timeout=30)
+                    finally:
+                        os.close(write_fd)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+
+    def test_closed_output_pipe_keeps_the_annotate_summary_status(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            stream = os.fdopen(write_fd, "w", encoding="utf-8")
+            errors = io.StringIO()
+            try:
+                with mock.patch.object(annotate_module, "gnu_objdump", return_value="objdump"), \
+                        mock.patch.object(annotate_module, "annotate", return_value="1 imports, 0 exports"), \
+                        mock.patch.object(sys, "stdout", stream), mock.patch.object(sys, "stderr", errors):
+                    code = annotate_module.main([str(Path(temporary) / "module.prx"), "--no-names"])
+                stream.close()
+                self.assertEqual(code, 0)
+                self.assertEqual(errors.getvalue(), "")
+            finally:
+                if not stream.closed:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = annotate_module.sys.stdout
+        try:
+            annotate_module.sys.stdout = None
+            annotate_module.write_stdout("output")
+        finally:
+            annotate_module.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = annotate_module.sys.stdout
+        try:
+            broken = BrokenPipe()
+            annotate_module.sys.stdout = broken
+            with mock.patch.object(annotate_module.os, "open", side_effect=OSError(24, "too many open files")):
+                annotate_module.write_stdout("output")
+            self.assertIsNot(annotate_module.sys.stdout, broken)
+            annotate_module.sys.stdout.flush()
+        finally:
+            annotate_module.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = annotate_module.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            annotate_module.sys.stdout = broken
+            with mock.patch.object(annotate_module.os, "open", return_value=devnull), \
+                    mock.patch.object(annotate_module.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                annotate_module.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(annotate_module.sys.stdout, broken)
+            annotate_module.sys.stdout.flush()
+        finally:
+            annotate_module.sys.stdout = original
 
 
 if __name__ == "__main__":
