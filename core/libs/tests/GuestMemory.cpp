@@ -334,6 +334,25 @@ static void CheckMapNamedDirectMemoryNames() {
     }
 }
 
+static void CheckReleaseDropsRangeNames() {
+    constexpr std::size_t length = 0x10000;
+    int (APS5_VABI * const releases[])(std::int64_t, std::size_t) = {sceKernelReleaseDirectMemory, sceKernelCheckedReleaseDirectMemory};
+    for (const auto release : releases) {
+        std::int64_t physical = 0;
+        Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, length * 2, 0x10000, 0, &physical) == 0);
+        void* mapping = nullptr;
+        Require(sceKernelMapNamedDirectMemory(&mapping, length * 2, 3, 0, physical, 0x10000, "before release") == 0);
+        auto* const kept = static_cast<unsigned char*>(mapping) + length;
+        Require(release(physical, length) == 0);
+        Require(std::strcmp(NameAt(kept), "before release") == 0);
+        void* again = mapping;
+        Require(sceKernelMapFlexibleMemory(&again, length, 3, 0x90) == 0 && again == mapping);
+        Require(NameAt(again)[0] == '\0');
+        Require(std::strcmp(NameAt(kept), "before release") == 0);
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), length * 2) == 0);
+        Require(sceKernelReleaseDirectMemory(physical + static_cast<std::int64_t>(length), length) == 0);
+    }
+}
 static void CheckAudioCoprocessorProtection() {
     constexpr std::size_t length = 0x4000;
     void* writable = nullptr;
@@ -552,6 +571,49 @@ static void CheckFlexibleFixedReplacement() {
     Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == before - page * 4);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * 4) == 0);
     Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == before);
+}
+
+static void CheckFixedReplacementDropsRangeNames() {
+    constexpr std::size_t length = 0x10000;
+    constexpr int fixed = 0x10;
+    std::int64_t physical = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, length, 0x10000, 0, &physical) == 0);
+    const auto replace = [&](int method, void* target) {
+        void* mapped = target;
+        switch (method) {
+        case 0: Require(sceKernelMapFlexibleMemory(&mapped, length, 3, fixed) == 0); break;
+        case 1: Require(sceKernelMapDirectMemory(&mapped, length, 3, fixed, physical, 0) == 0); break;
+        case 2: Require(sceKernelMapDirectMemory2(&mapped, length, 0, 3, fixed, physical, 0) == 0); break;
+        case 3: Require(sceKernelMapNamedDirectMemory(&mapped, length, 3, fixed, physical, 0, nullptr) == SCE_KERNEL_ERROR_EFAULT); break;
+        case 4: mapped = mmap_nid_postfix(target, length, 3, 0x1002 | fixed, -1, 0); break;
+        case 5:
+            Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(target) + length / 2, length / 2) == 0);
+            Require(sceKernelMapFlexibleMemory(&mapped, length, 3, fixed) == 0);
+            break;
+        default:
+            Require(sceKernelReserveVirtualRange(&mapped, length, fixed, 0) == 0 && mapped == target);
+            Require(sceKernelMapFlexibleMemory(&mapped, length, 3, fixed) == 0);
+        }
+        Require(mapped == target);
+    };
+    int stale = 0;
+    for (int method = 0; method < 7; ++method) {
+        void* base = nullptr;
+        Require(sceKernelMapNamedFlexibleMemory(&base, length * 3, 3, 0, "replaced") == 0);
+        auto* const middle = static_cast<unsigned char*>(base) + length;
+        Require(sceKernelReleaseFlexibleMemory(middle, length) == 0);
+        Require(std::strcmp(NameAt(middle), "replaced") == 0);
+        replace(method, middle);
+        if (NameAt(middle)[0] != '\0') {
+            std::fprintf(stderr, "replacement %d kept the old range name\n", method);
+            ++stale;
+        }
+        Require(std::strcmp(NameAt(middle - 1), "replaced") == 0);
+        Require(std::strcmp(NameAt(middle + length), "replaced") == 0);
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), length * 3) == 0);
+    }
+    Require(sceKernelReleaseDirectMemory(physical, length) == 0);
+    Require(stale == 0);
 }
 
 static void CheckMunmapScopedFlexibleRelease() {
@@ -3191,8 +3253,10 @@ static void CheckLargeResidentWritesDoNotFault() {
     };
     Require(collect() == bytes / 4096);
     Require(collect() == 0 && collect() == 0);
+    const bool armed = std::getenv("APS5_ARM_RESIDENT") != nullptr;
+    const DWORD settled = armed ? PAGE_READONLY : PAGE_READWRITE;
     MEMORY_BASIC_INFORMATION memory{};
-    Require(VirtualQuery(mapped, &memory, sizeof(memory)) == sizeof(memory) && memory.Protect == PAGE_READWRITE);
+    Require(VirtualQuery(mapped, &memory, sizeof(memory)) == sizeof(memory) && memory.Protect == settled);
     auto* data = static_cast<unsigned char*>(mapped);
     const auto path = std::filesystem::path("anyps5-resident-read-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin");
@@ -3220,7 +3284,7 @@ static void CheckLargeResidentWritesDoNotFault() {
         Require(collect() == 1 && collect() == 0);
     }
     for (unsigned int round = 0; round < 16; ++round) Require(collect() == 0);
-    Require(VirtualQuery(mapped, &memory, sizeof(memory)) == sizeof(memory) && memory.Protect == PAGE_READWRITE);
+    Require(VirtualQuery(mapped, &memory, sizeof(memory)) == sizeof(memory) && memory.Protect == settled);
     const auto before = g_accessViolations;
     const auto handler = AddVectoredExceptionHandler(1, CountAccessViolations);
     Require(handler != nullptr);
@@ -3229,7 +3293,7 @@ static void CheckLargeResidentWritesDoNotFault() {
         Require(collect() == bytes / 4096 && collect() == 0);
     }
     Require(RemoveVectoredExceptionHandler(handler));
-    Require(g_accessViolations == before);
+    Require(g_accessViolations == before + (armed ? 1u : 0u));
     Require(VirtualQuery(mapped, &memory, sizeof(memory)) == sizeof(memory) && memory.Protect == PAGE_READWRITE);
     Require(mprotect_nid_postfix(mapped, bytes, 1) == 0);
     Require(collect() == 0 && collect() == 0);
@@ -5865,11 +5929,11 @@ static void CheckVirtualQuerySplitFlexibleRanges() {
         Require(info.start == reinterpret_cast<std::uintptr_t>(bytes + page * index));
         Require(info.end == info.start + page);
         Require(info.protection == (index == 1 ? 1 : 3));
-        Require(!info.is_committed && info.is_flexible && !info.is_direct);
+        Require(info.is_committed && info.is_flexible && !info.is_direct && !info.is_stack);
     }
-    int local = 0;
     VirtualQueryInfo stack{};
-    Require(sceKernelVirtualQuery(&local, 0, &stack, sizeof(stack)) == 0 && !stack.is_committed && !stack.is_direct);
+    Require(sceKernelVirtualQuery(__builtin_frame_address(0), 0, &stack, sizeof(stack)) == 0);
+    Require(stack.is_committed && stack.is_flexible && stack.is_stack && !stack.is_direct);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(bytes + page), page) == 0);
     for (std::size_t index : {std::size_t{0}, std::size_t{2}}) {
         VirtualQueryInfo info{};
@@ -5906,7 +5970,7 @@ static void CheckVirtualQueryWireLayout() {
     std::memcpy(&end, bytes + 8, sizeof(end));
     std::memcpy(&protection, bytes + 24, sizeof(protection));
     Require(start == reinterpret_cast<std::uintptr_t>(mapped) && end == start + page);
-    Require(protection == 3 && bytes[32] == 0x01);
+    Require(protection == 3 && bytes[32] == 0x11);
     Require(std::memcmp(bytes + 33, name, sizeof(name)) == 0);
     Require(bytes[65] == 0 && bytes[66] == 0);
     Require(std::all_of(bytes + 67, bytes + 72, [](auto byte) { return byte == 0; }));
@@ -6560,15 +6624,15 @@ static void CheckArenaFirstFitAgainstPageModel() {
 
 static int imageData = 1;
 
-static void CheckImagePagesAreNotCommitted() {
+static void CheckImagePagesAreFlexibleAndCommitted() {
     {
         GuestAllocations::Mutation mutation;
         mutation.RegisterMainImage();
     }
-    for (const void* address : {static_cast<const void*>(&imageData), reinterpret_cast<const void*>(&CheckImagePagesAreNotCommitted)}) {
+    for (const void* address : {static_cast<const void*>(&imageData), reinterpret_cast<const void*>(&CheckImagePagesAreFlexibleAndCommitted)}) {
         VirtualQueryInfo info{};
         Require(sceKernelVirtualQuery(address, 0, &info, sizeof(info)) == 0);
-        Require(!info.is_committed && !info.is_flexible && !info.is_direct);
+        Require(info.is_committed && info.is_flexible && !info.is_direct && !info.is_stack);
     }
 }
 
@@ -6630,9 +6694,11 @@ int main(int argc, char** argv) {
     CheckNamedAndHintedMappings();
     CheckVirtualRangeNames();
     CheckMapNamedDirectMemoryNames();
+    CheckReleaseDropsRangeNames();
     CheckVirtualRangeNameBounds();
     CheckInternalNamedFlexibleMapping();
     CheckFlexibleFixedReplacement();
+    CheckFixedReplacementDropsRangeNames();
     CheckMunmapScopedFlexibleRelease();
 #ifndef __APPLE__
     CheckGuestModuleUsesFlexibleMemory();
@@ -6992,5 +7058,5 @@ int main(int argc, char** argv) {
         Require(range.bytes == superpage + page && range.readable && range.writable);
     }
     Require(munmap_nid_postfix(aligned, superpage + page) == 0);
-    CheckImagePagesAreNotCommitted();
+    CheckImagePagesAreFlexibleAndCommitted();
 }

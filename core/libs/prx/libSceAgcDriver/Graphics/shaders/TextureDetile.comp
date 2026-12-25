@@ -284,58 +284,46 @@ void moveElement(uvec2 p) {
 #endif
 }
 
-#ifdef WORD_GROUPS
-shared uint groupWords[32];
-shared uint groupLanes[32];
-shared uint groupDestinations[64];
-
+#ifdef WHOLE_WORDS
 void main() {
-    uvec2 p = gl_GlobalInvocationID.xy + uvec2(params.columnBegin, params.rowBegin);
-    bool inside = p.x < params.width && p.y < params.height;
-    uint lane = gl_LocalInvocationID.y * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
-    uint count = 4u / ELEMENT_BYTES;
-    uint slot = lane / count;
-    uint index = lane % count;
-    uint src = 0u;
-    uint dst = 0u;
-    uint ranged = 0u;
-    bool valid = inside && locate(p, src, dst, ranged);
-    if (index == 0u) {
-        groupWords[slot] = 0u;
-        groupLanes[slot] = 0u;
+    const uint count = 4u / ELEMENT_BYTES;
+    const uint mask = ELEMENT_BYTES == 1u ? 0xffu : 0xffffu;
+    uvec2 p = uvec2(gl_GlobalInvocationID.x * count, gl_GlobalInvocationID.y) + uvec2(params.columnBegin, params.rowBegin);
+    if (p.x >= params.width || p.y >= params.height) {
+        return;
     }
-    groupDestinations[lane] = dst;
-    barrier();
-    if (valid) {
-        uint mask = ELEMENT_BYTES == 1u ? 0xffu : 0xffffu;
+    uint first = 0u;
+    uint word = 0u;
+    bool whole = p.x + count <= params.width;
+    for (uint i = 0u; i < count && whole; ++i) {
+        uint src;
+        uint dst;
+        uint ranged;
+        whole = locate(uvec2(p.x + i, p.y), src, dst, ranged);
+        if (i == 0u) {
+            first = dst;
+            whole = whole && (dst & 3u) == 0u;
+        }
+        whole = whole && dst == first + i * ELEMENT_BYTES;
+        if (whole) {
 #ifdef LINEAR_IMAGE
-        uint value = imageLoad(linearImage, ivec2(p)).x & mask;
+            uint value = imageLoad(linearImage, ivec2(p.x + i, p.y)).x & mask;
 #else
-        uint value = (inputBuffer.data[src >> 2] >> ((src & 3u) * 8u)) & mask;
+            uint value = (inputBuffer.data[src >> 2] >> ((src & 3u) * 8u)) & mask;
 #endif
-        atomicOr(groupWords[slot], value << (index * ELEMENT_BYTES * 8u));
-        atomicOr(groupLanes[slot], 1u << index);
-    }
-    barrier();
-    uint first = groupDestinations[slot * count];
-    bool whole = groupLanes[slot] == (1u << count) - 1u && (first & 3u) == 0u;
-    for (uint i = 1u; i < count; ++i) {
-        whole = whole && groupDestinations[slot * count + i] == first + i * ELEMENT_BYTES;
+            word |= value << (i * ELEMENT_BYTES * 8u);
+        }
     }
     if (whole) {
-        if (index == 0u) {
 #ifdef LINEAR_IMAGE
-            tiledBuffer.data[first >> 2] = groupWords[slot];
+        tiledBuffer.data[first >> 2] = word;
 #else
-            outputBuffer.data[first >> 2] = groupWords[slot];
+        outputBuffer.data[first >> 2] = word;
 #endif
-        }
-    } else if (valid) {
-#ifdef LINEAR_IMAGE
-        loadElement(p, dst);
-#else
-        copyElement(src, dst);
-#endif
+        return;
+    }
+    for (uint i = 0u; i < count && p.x + i < params.width; ++i) {
+        moveElement(uvec2(p.x + i, p.y));
     }
 }
 #else

@@ -471,7 +471,7 @@ std::vector<std::uint32_t> ShaderDataDwordsFor(const IrBindingLayout& layout, st
 
 bool StorageReadFormat(std::span<const std::uint64_t> formats, const DescriptorValue& descriptor) {
     const auto code = (descriptor.dwords[1] >> 20u) & 0x1ffu;
-    return (descriptor.dwords[3] & 0xfffu) == ShaderImageIdentitySwizzle && code / 64u < formats.size() && ((formats[code / 64u] >> (code % 64u)) & 1u) != 0u;
+    return code / 64u < formats.size() && ((formats[code / 64u] >> (code % 64u)) & 1u) != 0u;
 }
 
 const char* BufferFieldsRejection(const BufferResource& buffer, const BufferFields& fields) {
