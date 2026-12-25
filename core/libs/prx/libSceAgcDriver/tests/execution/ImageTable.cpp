@@ -4709,6 +4709,34 @@ void RunPixelRefusalTests(AgcDriver::VulkanDevice& device) {
     std::puts("bindless pixel refusal: a pixel draw that selected a key-determined refusal faulted with its reason, counted once as no-mode, then cached");
 }
 
+void RunForcedDegammaTests(AgcDriver::VulkanDevice& device) {
+    alignas(256) static std::array<std::uint32_t, Width * Height> texels{};
+    texels.fill(0x80808080u);
+    const auto image = Image(texels.data(), Format8888UNorm);
+    auto forced = PointClamp;
+    forced[0] |= 1u << 20u;
+    Keys = {};
+    SetRecord(0, PointClamp, image);
+    const auto requireRed = [](const Outcome& outcome, float expected, const std::string& what) {
+        const auto red = std::bit_cast<float>(outcome.words[0]);
+        Require(red > expected - 0.005f && red < expected + 0.005f, "image table: " + what + " read red " + std::to_string(red) + ", expected " + std::to_string(expected));
+    };
+    const auto runTable = [&](const std::array<std::uint32_t, 4>& sampler) {
+        auto outcome = RunDirectCode(device, TableDirectSamplerCode, sampler, image);
+        Require(!Faulted(outcome) && outcome.bindlessHeap == BindlessHeap() && (outcome.bindlessHeap || outcome.sampledTableBinding), "image table: a forced degamma case did not sample through the requested table path:\n" + outcome.log);
+        return outcome;
+    };
+    requireRed(runTable(PointClamp), 0.501961f, "an entry without FORCE_DEGAMMA");
+    const auto table = runTable(forced);
+    const auto direct = RunDirect(device, forced, image);
+    requireRed(direct, 0.215861f, "the direct control with FORCE_DEGAMMA");
+    requireRed(table, 0.215861f, "an entry with FORCE_DEGAMMA");
+    Require(Group(table, 0) == Group(direct, 0), "image table: an entry with FORCE_DEGAMMA differs from the direct binding of the same words");
+    requireRed(runTable(PointClamp), 0.501961f, "an entry sampled without FORCE_DEGAMMA again");
+    SetClassRecords();
+    std::puts("image table: a sampler that forces degamma decodes a UNORM entry as sRGB");
+}
+
 void RunBindlessTableSamplerTests(AgcDriver::VulkanDevice& device) {
     alignas(256) static std::array<float, Width * Height> samplerTexels{};
     alignas(256) static std::array<float, Width * Height> secondSamplerTexels{};
@@ -5338,6 +5366,7 @@ int main(int argc, char** argv) {
             RunGuardedTableTests(*device);
             RunSelectedRecordTests(*device);
             RunModeTests(*device);
+            RunForcedDegammaTests(*device);
             if (BindlessHeap()) Require(device->BindlessService() != nullptr && device->BindlessService()->Totals().entries != 0u, "image table: the bindless run put no entry into the texture service");
         }
         if (runs(Groups[1])) {
