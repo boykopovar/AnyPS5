@@ -541,8 +541,10 @@ def analyze_capture(path, options):
                         try:
                             if companion.stat().st_size > 4194304:
                                 raise ValueError("oversized companion")
-                            matches = [r for r in digest.load_summary_lines(companion, max_bytes=4194304)
-                                       if r.get("trace") == file.name and "window" in r]
+                            records = [r for r in digest.load_summary_lines(companion, max_bytes=4194304) if "window" in r]
+                            matches = [r for r in records if r.get("trace") == file.name]
+                            if not matches and alternate and not file.with_name(alternate).exists():
+                                matches = [r for r in records if r.get("trace") == alternate]
                             if len(matches) == 1:
                                 performance.check_finite_json(matches[0])
                                 performance.validate(matches[0])
@@ -561,6 +563,7 @@ def analyze_capture(path, options):
                             digest.submits_per_present(summary)
                             digest.gpu_write_waits_per_present(summary)
                             digest.validate_cpu(summary)
+                            digest.validate_transfer_bytes(summary)
                             if not math.isfinite(summary["window"]["ms"] * 1000.0):
                                 raise ValueError("invalid window duration")
                         except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RecursionError):
@@ -793,7 +796,37 @@ def timeline(options):
 
 
 SENSITIVE = re.compile(r"token|password|secret|authorization|credential|api.?key|cookie|^env|user|email|run.?id", re.I)
-PRIVATE = re.compile(r"(?i)(?:[a-z]:[\\/]|/|\\\\|bearer\s|[\w.+-]+@|gh[pousr]_|github_pat_|sk-)[^\n]*")
+PRIVATE = re.compile(r"(?i)(?:[a-z]:[\\/]|/|\\\\|bearer\s|(?<![\w.+-])[\w.+-]+@|gh[pousr]_|github_pat_|sk-)[^\n]*")
+GUEST_LIBRARY = r"libSce[A-Z]\w{0,63}(?:\.guest)?(?:\.s?prx)?"
+GUEST_FUNCTION = r"(?:_{0,2}sce[A-Z]|_{1,2}Z)\w{0,255}"
+PUBLIC = re.compile(
+    rf"(?:lib\w{{1,64}}|\?)!{GUEST_FUNCTION}|{GUEST_FUNCTION}|{GUEST_LIBRARY}"
+    rf"|Called (?:lib\w{{1,64}} )?{GUEST_FUNCTION}, which is not implemented\.", re.ASCII)
+
+
+def sanitize_finding(value):
+    category, separator, subject = value.partition("/")
+    if separator and category in ("stop", "missing", "loss", "budget", "audio"):
+        return category + separator + sanitize(subject)
+    return sanitize(value)
+
+
+def sanitize_comparison(row, labels):
+    result = sanitize(row, report=False, labels=labels)
+    if isinstance(row, dict):
+        for key in ("new", "no_longer_observed"):
+            entries = row.get(key)
+            if isinstance(entries, list) and all(isinstance(entry, str) for entry in entries):
+                result[key] = [sanitize_finding(entry) for entry in entries]
+    return result
+
+
+def sanitize_text(value):
+    if SENSITIVE.search(value):
+        return "[redacted]"
+    if re.fullmatch(r"(?:core|relinker|tools)/(?:[\w-]+/)*[\w-]+\.(?:cpp|hpp|c|h|py)(?::[0-9]+)?", value):
+        return value
+    return PRIVATE.sub("[redacted]", value)
 
 
 def sanitize(value, *, report=True, labels=None):
@@ -812,7 +845,12 @@ def sanitize(value, *, report=True, labels=None):
                 label += "-"
             if label != key:
                 labels[id(result), key] = label
-            result[label] = "[redacted]" if sensitive else sanitize(child, report=False, labels=labels)
+            if report and key == "comparisons" and isinstance(child, list):
+                result[label] = [sanitize_comparison(row, labels) for row in child]
+            elif key in ("artifact", "baseline", "candidate") and isinstance(child, str):
+                result[label] = sanitize_text(child)
+            else:
+                result[label] = "[redacted]" if sensitive else sanitize(child, report=False, labels=labels)
         if report and isinstance(value.get("omitted"), dict):
             paths = {}
             for pointer, count in value["omitted"].items():
@@ -838,11 +876,7 @@ def sanitize(value, *, report=True, labels=None):
     if isinstance(value, list):
         return [sanitize(v, report=False, labels=labels) for v in value]
     if isinstance(value, str):
-        if SENSITIVE.search(value):
-            return "[redacted]"
-        if re.fullmatch(r"(?:core|relinker|tools)/(?:[\w-]+/)*[\w-]+\.(?:cpp|hpp|c|h|py)(?::[0-9]+)?", value):
-            return value
-        return PRIVATE.sub("[redacted]", value)
+        return value if PUBLIC.fullmatch(value) else sanitize_text(value)
     return value
 
 
