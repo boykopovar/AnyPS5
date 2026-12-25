@@ -741,7 +741,7 @@ public:
         GuestMemory::CheckRange(reinterpret_cast<const void*>(target.address), bytes, 1u, true);
         Require(!Recorder::SnapshotWriteOverlaps(target.address, bytes), "pending guest writes overlap native color publication");
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> ranges{{{target.address, end}}};
-        Require(!StorageTexture::AnyPendingOverlaps(ranges), "pending storage image results overlap native color publication");
+        Require(!StorageTexture::AnyPendingInside(ranges), "pending storage image results overlap native color publication");
         const auto used = use->writes.load(std::memory_order_acquire);
         Require(used == 0 || !GuestMemory::Watched(target.address, bytes) || (GuestMemory::UnchangedSinceCollected(target.address, bytes, used) && (snapshot.kept.empty() ? !GuestMemory::StoredOver(target.address, bytes, used) : GuestMemory::DriverStoredRanges_nid_no_patch(target.address, static_cast<std::size_t>(guardedColorBytes(target)), used) == snapshot.kept)), "guest color was written before native multisample publication");
         GuestMemory::StoreOwnBytes(target.address, bytes, [&] {
