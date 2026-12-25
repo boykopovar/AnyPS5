@@ -10153,32 +10153,26 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     // stale unit (dropped, or kept for the CPU) still differs from them, so `original` vouches for
     // the content again only where it did before, or once every unit is stored.
     Require(!unsavedOutsideWatch, unsavedCause);
+    auto left = newerPendingRanges(layers);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> guestWritten;
     const auto readGuest = [&](std::uint32_t layer, bool again) {
         const auto begin = layerBegin(layer);
         const auto held = std::span(original).subspan(static_cast<std::size_t>(begin - descriptor.baseAddress), static_cast<std::size_t>(layerBytes(layer)));
         const std::vector<std::byte> before(again ? held.begin() : held.end(), held.end());
         GuestMemory::ReadCommittedUnsynced(begin, held);
+        if (holdsKeyClear) return;
         GuestMemory::CollectWrittenBlocks(begin, held.size(), decidedAt, guestWritten);
         for (const auto& [from, to] : guestWritten) {
-            const auto written = held.subspan(static_cast<std::size_t>(from - begin), static_cast<std::size_t>(to - from));
-            if (again && std::memcmp(written.data(), before.data() + (from - begin), written.size()) == 0) continue;
-            for (auto& byte : written) byte = ~byte;
+            if (!again || std::memcmp(held.data() + (from - begin), before.data() + (from - begin), static_cast<std::size_t>(to - from)) != 0) left.emplace_back(from, to);
         }
     };
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
         if (layers[layer] && !layerOriginal[layer]) readGuest(layer, false);
     }
     if (const auto hook = storeSnapshotHookForTest.load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
-    auto newer = newerPendingRanges(layers);
     {
         const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::Store);
         GuestMemory::FlushGpuWrites(stores.front().first, static_cast<std::size_t>(stores.back().second - stores.front().first));
-    }
-    cutStores(newer, stores, skippedLayer);
-    if (stores.empty()) {
-        storeNothing();
-        return;
     }
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
         if (!layers[layer]) continue;
@@ -10186,6 +10180,11 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
         const bool written = GuestMemory::WrittenSince(layerBegin(layer), bytes, decidedAt);
         if (written && drawn.rect) skippedLayer[layer] = true;
         if (written || (!layerOriginal[layer] && !GuestMemory::Watched(layerBegin(layer), bytes))) readGuest(layer, true);
+    }
+    cutStores(left, stores, skippedLayer);
+    if (stores.empty()) {
+        storeNothing();
+        return;
     }
     adjacent = adjacentPendingUnchanged(firstBlock, lastBlock);
     DeviceBuffer linear(context, static_cast<std::size_t>(sliceLinearBytes * arrayLayers), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
