@@ -103,6 +103,7 @@ public:
     static void SetBeforeSnapshotValidationForTest(std::function<void()> action, std::function<void()> before = {});
     static void SetSnapshotReadForTest(std::function<void(std::uint64_t, std::span<std::byte>)> action);
     static void SetAdmissionWaitForTest(std::function<void()> wait);
+    static void SetStartDiscardForTest(std::function<void()> action);
     static bool NotingGpuStoresForTest();
     static bool WaitWhileProgressing(const std::function<bool(std::chrono::milliseconds)>& wait, const std::function<std::pair<std::uint64_t, std::uint64_t>()>& progress, std::chrono::milliseconds stall);
     std::chrono::milliseconds Stall() const { return stall; }
@@ -214,6 +215,7 @@ private:
     inline static std::function<void()> beforeSnapshotForTest;
     inline static std::function<void(std::uint64_t, std::span<std::byte>)> snapshotReadForTest;
     inline static std::function<void()> admissionWaitForTest;
+    inline static std::function<void()> startDiscardForTest;
     std::uint64_t unreadableBytes = 0;
     std::uint64_t hostOnlySampleBytes = 0;
     std::uint64_t unwatchedChangedBytes = 0;
@@ -222,6 +224,7 @@ private:
     std::uint64_t lateRanges = 0;
     std::atomic<std::uint64_t> releasesLeftToNextCall{0};
     std::vector<std::string> warnings;
+    std::vector<std::uint64_t> guestClock;
     std::chrono::steady_clock::time_point origin;
     std::chrono::steady_clock::time_point startedAt;
 };

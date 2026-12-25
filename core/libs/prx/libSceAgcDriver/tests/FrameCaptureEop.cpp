@@ -10,6 +10,8 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
+#include "prx/libkernel/include/Api.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
 #include <array>
@@ -27,7 +29,9 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -251,6 +255,68 @@ void testEopFramesCountOnce() {
     checkCapturedFrames(directory);
 }
 
+void submitWords(std::span<const std::uint32_t> words, std::byte* at) {
+    std::memcpy(at, words.data(), words.size_bytes());
+    Packet packet{reinterpret_cast<std::uint32_t*>(at), static_cast<std::uint32_t>(words.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "a submission was refused");
+}
+
+void testClockHeldWhileStoring() {
+    constexpr std::size_t StoredBlocks = 96;
+    const auto directory = captureDirectory();
+    std::filesystem::remove_all(directory);
+    auto* const block = allocate();
+    std::vector<std::byte*> stored(StoredBlocks);
+    for (auto& data : stored) data = allocate();
+    std::mt19937_64 random(1);
+    const auto fill = [&] {
+        for (auto* const data : stored) {
+            for (std::size_t offset = 0; offset < BlockBytes; offset += sizeof(std::uint64_t)) {
+                const auto value = random();
+                std::memcpy(data + offset, &value, sizeof(value));
+            }
+        }
+    };
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+    std::vector<std::uint64_t> clock;
+    const auto submit = [&](std::size_t frame) {
+        fill();
+        AgcDriverWaitIdle_nid_postfix();
+        const auto host = std::chrono::steady_clock::now();
+        const auto title = sceKernelGetProcessTime();
+        submitEopFrame(block, frame);
+        clock.push_back(sceKernelGetProcessTime());
+        const auto hostMicros = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - host).count();
+        const auto titleMicros = static_cast<std::int64_t>(clock.back() - title);
+        check(titleMicros * 2 < hostMicros, "the title's clock ran " + std::to_string(titleMicros) + " us of the " + std::to_string(hostMicros) + " us in which the recorder stored memory at frame " + std::to_string(frame));
+    };
+    const std::array<std::uint32_t, 2> nop{0xc0001000u, 0};
+    submitWords(nop, block + 2048);
+    AgcDriverWaitIdle_nid_postfix();
+    for (std::size_t frame = 0; frame <= CapturedFrames; ++frame) submit(frame);
+    AgcDriverWaitIdle_nid_postfix();
+    for (std::size_t frame = 1; frame < clock.size(); ++frame) {
+        check(clock[frame] > clock[frame - 1], "the title's clock stood still from the store of frame " + std::to_string(frame - 1) + " to the store of frame " + std::to_string(frame));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    check(sceKernelGetProcessTime() > clock.back(), "the title's clock stood still after the store of the last frame");
+    const FrameCaptureReader reader{directory};
+    const std::string key = "\"guest_clock_us\":[";
+    const auto begin = reader.Header().find(key);
+    check(begin != std::string::npos, "the capture header has no title clock: " + reader.Header());
+    std::istringstream list(reader.Header().substr(begin + key.size()));
+    std::vector<std::uint64_t> times;
+    for (std::uint64_t time = 0; list >> time;) {
+        times.push_back(time);
+        if (list.get() != ',') break;
+    }
+    check(times.size() == CapturedFrames + 1, "the capture header holds " + std::to_string(times.size()) + " title times for " + std::to_string(CapturedFrames) + " frames");
+    for (std::size_t frame = 0; frame < times.size(); ++frame) {
+        check(times[frame] <= clock[frame] && (frame == 0 || times[frame] >= clock[frame - 1]), "the title time of frame boundary " + std::to_string(frame) + " lies outside the call that ended the frame");
+    }
+}
+
 void testRewindTailFramesCount() {
     const auto directory = captureDirectory();
     std::filesystem::remove_all(directory);
@@ -334,12 +400,6 @@ void testSettledHoldsAdmissions() {
     submitter.join();
     AgcDriverWaitIdle_nid_postfix();
     check(held, "the driver admitted a submission while a settled hold was taken on an idle driver");
-}
-
-void submitWords(std::span<const std::uint32_t> words, std::byte* at) {
-    std::memcpy(at, words.data(), words.size_bytes());
-    Packet packet{reinterpret_cast<std::uint32_t*>(at), static_cast<std::uint32_t>(words.size()), 0, {}};
-    check(sceAgcDriverSubmitDcb(&packet) == 0, "a submission was refused");
 }
 
 void testParkedResumesRefuseUnsavedState() {
@@ -1486,6 +1546,131 @@ void testBusyStartReadsCommandsAgain() {
     check(get(done) == 2, "the resumed submissions did not run the commands that the live queue read again");
 }
 
+void testBusyStartHoldsTitleClock() {
+    using namespace std::chrono_literals;
+    auto* const recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "the frame recorder is not active");
+    const auto directory = clearCaptureAndTrigger();
+    const auto started = [&] { return std::filesystem::exists(directory / FrameCaptureWriter::MemoryName); };
+    auto* const block = allocate();
+    auto* const labels = reinterpret_cast<std::uint32_t*>(block + BlockBytes / 2);
+    using Clocks = std::array<std::uint64_t, 3>;
+    const auto clocks = [] { return Clocks{sceKernelGetProcessTime(), sceKernelGetProcessTimeCounter(), sceKernelReadTsc()}; };
+    const auto run = [&] {
+        const auto before = clocks();
+        std::this_thread::sleep_for(5ms);
+        const auto after = clocks();
+        return std::ranges::equal(before, after, std::ranges::less{});
+    };
+    const auto stand = [&] {
+        const auto before = clocks();
+        std::this_thread::sleep_for(5ms);
+        return clocks() == before;
+    };
+    struct ClearHooks {
+        ~ClearHooks() {
+            AgcDriver::FrameRecorder::SetAdmissionWaitForTest({});
+            AgcDriver::FrameRecorder::SetBeforeSnapshotValidationForTest({});
+            AgcDriver::FrameRecorder::SetStartDiscardForTest({});
+        }
+    } clearHooks;
+    check(run(), "the title's clocks do not all run before the first start");
+
+    const std::array<std::uint32_t, 2> nop{0xc0001000u, 0};
+    std::memcpy(block + 1024, nop.data(), sizeof(nop));
+    const Packet held{reinterpret_cast<std::uint32_t*>(block + 1024), static_cast<std::uint32_t>(nop.size()), 0, {}};
+    std::optional<HeldCall> call(std::in_place, *recorder, held);
+    check(call->Entered(), "the held call did not reach its acceptance");
+    bool ranWhileSettling = false;
+    AgcDriver::FrameRecorder::SetAdmissionWaitForTest([&] { ranWhileSettling = run(); });
+    const auto beforeTimeout = KernelGuestClockPausedNanos_nid_no_patch();
+    const auto timedOutLog = boundaryLog(*recorder, "a frame boundary while a call was being accepted");
+    const bool heldInTimeout = KernelGuestClockPausedNanos_nid_no_patch() != beforeTimeout;
+    AgcDriver::FrameRecorder::SetAdmissionWaitForTest({});
+    call->Finish();
+    call.reset();
+    AgcDriverWaitIdle_nid_postfix();
+    check(timedOutLog.find("a guest call was still being accepted") != std::string::npos, "the start was not refused for the call still being accepted:\n" + timedOutLog);
+    check(ranWhileSettling && !heldInTimeout, "the title's clocks stood while a busy start waited for the driver to settle");
+    check(run(), "the title's clocks do not all run after a start that timed out");
+
+    bool stoodInSnapshot = false;
+    bool stoodInDiscard = false;
+    auto* control = submitParkedRewind(block + 2048, labels);
+    AgcDriver::FrameRecorder::SetStartDiscardForTest([&] { stoodInDiscard = stand(); });
+    AgcDriver::FrameRecorder::SetBeforeSnapshotValidationForTest([&] {
+        stoodInSnapshot = stand();
+        release(control);
+    });
+    auto last = clocks();
+    const auto refusedLog = boundaryLog(*recorder, "a frame boundary whose parked REWIND is released during the snapshot");
+    AgcDriver::FrameRecorder::SetBeforeSnapshotValidationForTest({});
+    AgcDriverWaitIdle_nid_postfix();
+    check(refusedLog.find("a submission in flight changed while the snapshot was read") != std::string::npos && !started(), "the start was not refused for the wait released during the snapshot:\n" + refusedLog);
+    check(stoodInSnapshot && stoodInDiscard, "the title's clocks ran while a refused start stored the snapshot or dropped it");
+    check(std::ranges::equal(last, clocks(), std::ranges::less_equal{}) && run(), "the title's clocks went back or stood after a refused start");
+
+    stoodInDiscard = false;
+    control = submitParkedRewind(block + 4096, labels + 1);
+    AgcDriver::FrameRecorder::SetBeforeSnapshotValidationForTest([] { throw std::runtime_error("injected snapshot startup failure"); });
+    { std::ofstream(triggerPath()) << 1; }
+    last = clocks();
+    bool failed = false;
+    try {
+        recorder->FrameBoundary();
+    } catch (const std::runtime_error& failure) {
+        failed = std::string_view(failure.what()) == "injected snapshot startup failure";
+    }
+    std::filesystem::remove(triggerPath());
+    AgcDriver::FrameRecorder::SetBeforeSnapshotValidationForTest({});
+    AgcDriver::FrameRecorder::SetStartDiscardForTest({});
+    release(control);
+    AgcDriverWaitIdle_nid_postfix();
+    check(failed && !started(), "the injected failure did not end the start");
+    check(stoodInDiscard, "the title's clocks ran while a failed start dropped its snapshot");
+    check(std::ranges::equal(last, clocks(), std::ranges::less_equal{}) && run(), "the title's clocks went back or stood after a failed start");
+
+    constexpr auto Sleep = 500ms;
+    control = submitParkedRewind(block + 6144, labels + 2);
+    std::uint64_t clockInSnapshot = 0;
+    bool sleptThroughHold = false;
+    std::atomic<bool> sleeping = false;
+    std::atomic<bool> awake = false;
+    std::uint64_t slept = 0;
+    const auto asleepSince = std::chrono::steady_clock::now();
+    auto sleeper = std::async(std::launch::async, [&] {
+        const auto from = sceKernelGetProcessTime();
+        sleeping = true;
+        sceKernelUsleep_nid_postfix(static_cast<KernelUseconds>(std::chrono::microseconds(Sleep).count()));
+        slept = sceKernelGetProcessTime() - from;
+        awake = true;
+    });
+    waitUntil([&] { return sleeping.load(); }, "the title thread did not start to sleep");
+    AgcDriver::FrameRecorder::SetBeforeSnapshotValidationForTest([&] {
+        clockInSnapshot = sceKernelGetProcessTime();
+        stoodInSnapshot = stand();
+        std::this_thread::sleep_until(asleepSince + Sleep + 200ms);
+        sleptThroughHold = !awake;
+    });
+    last = clocks();
+    const auto startedLog = boundaryLog(*recorder, "a frame boundary with a queue parked on a REWIND");
+    AgcDriver::FrameRecorder::SetBeforeSnapshotValidationForTest({});
+    check(started() && startedLog.find("1 submissions in flight resumed at their waits") != std::string::npos, "the capture did not start with the parked queue:\n" + startedLog);
+    check(stoodInSnapshot, "the title's clocks ran while a busy start stored the snapshot");
+    check(std::ranges::equal(last, clocks(), std::ranges::less_equal{}) && run(), "the title's clocks went back or stood after a busy start");
+    check(sleeper.wait_for(10s) == std::future_status::ready, "a title thread that slept into the snapshot did not wake after it");
+    sleeper.get();
+    check(sleptThroughHold && slept >= static_cast<std::uint64_t>(std::chrono::microseconds(Sleep).count()), "a title thread that slept into the snapshot woke after " + std::to_string(slept) + " us of its own time");
+    release(control);
+    AgcDriverWaitIdle_nid_postfix();
+    finishedWithin([&] { recorder->FrameBoundary(); }, "the frame boundary that ends the capture");
+    AgcDriverWaitIdle_nid_postfix();
+    check(run(), "the title's clocks stand after the capture");
+    const FrameCaptureReader reader(directory);
+    check(reader.Version() == FrameCaptureWriter::CallsVersion && reader.Header().find("\"guest_clock_us\":[" + std::to_string(clockInSnapshot) + ",") != std::string::npos,
+          "the capture does not begin at the title time of its snapshot, " + std::to_string(clockInSnapshot) + ": " + reader.Header());
+}
+
 void testWaitingRecorderReportsProgress() {
     auto* const recorder = AgcDriver::FrameRecorder::Active();
     check(recorder != nullptr, "the frame recorder is not active");
@@ -1597,6 +1782,11 @@ int main(int argc, char** argv) {
             std::puts("frame capture waiting log tests passed");
             return 0;
         }
+        if (argc > 1 && std::string(argv[1]) == "clock") {
+            testClockHeldWhileStoring();
+            std::puts("frame capture clock tests passed");
+            return 0;
+        }
         if (argc > 1 && std::string(argv[1]) == "rewind") {
             testRewindTailFramesCount();
             std::puts("frame capture rewind tail tests passed");
@@ -1635,6 +1825,11 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string(argv[1]) == "busy_changed") {
             testSnapshotRefusesReleasedWait();
             std::puts("frame capture snapshot change tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "busy_clock") {
+            testBusyStartHoldsTitleClock();
+            std::puts("frame capture busy start clock tests passed");
             return 0;
         }
         if (argc > 1 && std::string(argv[1]) == "busy_reread") {
