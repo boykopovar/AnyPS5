@@ -174,7 +174,7 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
                 allocation.memoryTypeIndex = *host;
                 memoryType = *host;
             }
-            const auto spillTypes = headroom ? HeadroomSpillTypes(context, requirements.memoryTypeBits, typeBytes) : requirements.memoryTypeBits;
+            const auto spillTypes = headroom ? HeadroomSpillTypes(context, allowedTypes, typeBytes) : requirements.memoryTypeBits;
             if (useSlab) {
                 const auto slot = cache->TakeSlot(context, allocation.memoryTypeIndex, capacity, addressable, spillTypes);
                 memory = slot.memory;

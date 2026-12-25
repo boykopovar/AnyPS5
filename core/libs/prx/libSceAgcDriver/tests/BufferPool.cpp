@@ -650,6 +650,31 @@ void HeadroomSpillKeepsReserve() {
     };
     Expect(!spill(1900 * MiB), "a host-visible buffer checked for headroom spilled into a device-local heap within the last eighth of that heap's budget");
     Expect(spill(1000 * MiB), "a host-visible buffer checked for headroom did not try to spill into a device-local heap with room in its budget");
+    mock = MockDevice{};
+    {
+        mock.typeBits = 0b111u;
+        auto context = budgetContext();
+        context.memory.memoryHeapCount = 3;
+        context.memory.memoryHeaps[2] = {16384 * MiB, 0};
+        context.memory.memoryTypeCount = 3;
+        context.memory.memoryTypes[1].propertyFlags = HostVisible;
+        context.memory.memoryTypes[2] = {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 2};
+        reportedBudget = 2048 * MiB;
+        reportedUsage = 1000 * MiB;
+        reportedSecondBudget = 8000 * MiB;
+        reportedSecondUsage = 0;
+        mock.traceAttempts = true;
+        mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+        setSpill(true);
+        try {
+            static_cast<void>(Buffer::WithinDeviceLocalHeadroom(context, 40 * MiB, usage, HostVisible));
+        } catch (const std::exception&) {
+        }
+        setSpill(false);
+        reportedSecondBudget = 0;
+        Expect(!mock.attemptedTypes.empty() && mock.attemptedTypes.front() == 1, "a coherent host-visible buffer checked for headroom was not first tried in its coherent host type");
+        Expect(std::find(mock.attemptedTypes.begin(), mock.attemptedTypes.end(), 2u) == mock.attemptedTypes.end(), "a coherent host-visible buffer checked for headroom spilled into a memory type that is not host-coherent");
+    }
     reportedBudget = budget;
     reportedUsage = used;
 }
