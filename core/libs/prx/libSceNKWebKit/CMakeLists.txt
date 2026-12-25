@@ -126,6 +126,7 @@ if(BUILD_TESTING)
         set_tests_properties(nkwebkit_wtftext_allocation PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+
 endif()
 
 if(BUILD_TESTING)
