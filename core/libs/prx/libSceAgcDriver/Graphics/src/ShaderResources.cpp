@@ -3963,7 +3963,7 @@ void ShaderResources::buildComplete() {
                             const auto index = binding.imageAllocations[element];
                             if (binding.layout.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER) images.push_back({samplers[index]->Handle(), VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
                             else if (binding.layout.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) images.push_back({VK_NULL_HANDLE, storageAtomic64[index] ? storageTextures[index]->Atomic64View(storageMips[index], storageFirstLayer[index], storageLayered[index]) : storageAtomic[index] ? storageTextures[index]->AtomicView(storageMips[index], storageFirstLayer[index], storageLayered[index]) : storageTextures[index]->StorageView(storageMips[index], storageFirstLayer[index], ShaderRecompiler::RuntimeAbi::UintStorageImageBinding(binding.layout.binding) || storageUint[index], storageLayered[index]), VK_IMAGE_LAYOUT_GENERAL});
-                            else images.push_back({VK_NULL_HANDLE, textureFirstLayer[index] ? textures[index]->FirstLayerView() : arrayViewTextures.contains(index) ? textures[index]->ArrayView() : textures[index]->View(), textures[index]->Layout()});
+                            else images.push_back({VK_NULL_HANDLE, textureSrgb[index] ? textures[index]->SrgbView(textureFirstLayer[index], false) : textureFirstLayer[index] ? textures[index]->FirstLayerView() : arrayViewTextures.contains(index) ? textures[index]->ArrayView() : textures[index]->View(), textures[index]->Layout()});
                         }
                         if (recorded) runs.emplace_back(write.dstArrayElement, write.descriptorCount);
                         writes.push_back(write);
@@ -5373,7 +5373,8 @@ void ShaderResources::subscribeIndex(std::span<const CompiledShader> shaders) {
             const auto index = table.elementTextures[element];
             if (index >= indexElements.size() || (element + 1) * 8u > table.images->guestDescriptor.size()) continue;
             auto& entry = indexElements[index];
-            const auto words = std::span<const std::uint32_t>(table.images->guestDescriptor).subspan(element * 8u, 8u);
+            const auto source = table.representatives.empty() || table.representatives[element] == NoRepresentative ? element : static_cast<std::size_t>(table.representatives[element]);
+            const auto words = std::span<const std::uint32_t>(table.images->guestDescriptor).subspan(source * 8u, 8u);
             std::copy(words.begin(), words.end(), entry.words.begin());
             entry.count = 8;
             entry.shape = element < table.images->imageShapes.size() ? std::optional(table.images->imageShapes[element]) : std::nullopt;
@@ -5465,7 +5466,7 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
         const auto first = std::lower_bound(indexImagePositions.begin(), indexImagePositions.end(), i, [](const ImagePosition& entry, std::size_t texture) { return entry.texture < texture; });
         for (auto entry = first; entry != indexImagePositions.end() && entry->texture == i; ++entry) {
             const auto& current = textures[i];
-            const auto view = entry->table ? (textureFirstLayer[i] ? current->FirstLayerView() : current->View()) : textureSrgb[i] ? current->SrgbView(textureFirstLayer[i], textureBaseLevel[i]) : textureBaseLevel[i] ? current->BaseLevelView() : textureFirstLayer[i] ? current->FirstLayerView() : current->View();
+            const auto view = textureSrgb[i] ? current->SrgbView(textureFirstLayer[i], textureBaseLevel[i]) : entry->table ? (textureFirstLayer[i] ? current->FirstLayerView() : current->View()) : textureBaseLevel[i] ? current->BaseLevelView() : textureFirstLayer[i] ? current->FirstLayerView() : current->View();
             descriptorImages[entry->position] = {VK_NULL_HANDLE, view, current->Layout()};
         }
         rebound = true;
@@ -8081,10 +8082,15 @@ void ShaderResources::resolveImageTables() {
         const auto needsSource = [&](std::uint32_t element) {
             return element < representativeNeeded.size() && representativeNeeded[element];
         };
+        const auto forcesSrgb = [&](std::uint32_t element, const GuestTextureResource& resource) {
+            return ForcesDegammaOn(resource.format, binding.imageSamplers.at(element), stageSamplers);
+        };
         const auto place = [&](std::uint32_t element, std::shared_ptr<Texture> texture, const GuestTextureResource& resource, std::uint64_t guestBytes, bool firstLayer) {
             if (needsSource(element)) representativeSources.emplace(element, resource);
             textures.push_back(std::move(texture));
             textureFirstLayer.push_back(firstLayer);
+            textureBaseLevel.push_back(false);
+            textureSrgb.push_back(forcesSrgb(element, resource));
             describedRanges.push_back({"texture", resource.baseAddress, guestBytes, resource.width, resource.height, resource.format, static_cast<int>(resource.tileMode), resource.dccAddress, true});
             table.elementTextures[element] = textures.size() - 1u;
             item->imageAllocations[static_cast<std::size_t>(table.elementBase) + element] = textures.size() - 1u;
@@ -8093,7 +8099,9 @@ void ShaderResources::resolveImageTables() {
             try {
                 RequireFilterMinmax(context, texture->ViewFormat(), binding.imageSamplers.at(element), stageSamplers);
                 RequireBorderSwizzle(resource.bcSwizzle, binding.imageSamplers.at(element), stageSamplers);
-                static_cast<void>(CheckOpaqueBlackPairing(context, {{texture->ViewComponents(), IsSrgbViewFormat(texture->ViewFormat())}, {resource.dstSelX, resource.dstSelY, resource.dstSelZ, resource.dstSelW}}, binding.imageSamplers.at(element), stageSamplers));
+                const bool forcedSrgb = forcesSrgb(element, resource);
+                if (forcedSrgb && !texture->HasSrgbView()) Require(false, "a texture of guest format " + std::to_string(resource.format) + ", which is not sRGB and has no sRGB view, is sampled through a sampler that forces sRGB decoding, which is not implemented");
+                static_cast<void>(CheckOpaqueBlackPairing(context, {{texture->ViewComponents(), forcedSrgb || IsSrgbViewFormat(texture->ViewFormat())}, {resource.dstSelX, resource.dstSelY, resource.dstSelZ, resource.dstSelW}}, binding.imageSamplers.at(element), stageSamplers));
                 RequireDisablesDegammaOn(resource.format, binding.imageSamplers.at(element), stageSamplers);
                 const auto numeric = ShaderRecompiler::DepthBitsTextureWidth(words[1], words[3]) != 0u ? ShaderRecompiler::IrTextureNumericClass::Float : ShaderRecompiler::SampledTextureNumericClass(static_cast<ShaderRecompiler::IrBufferFormat>(resource.format));
                 const bool integerImage = HasStencil(texture->ViewFormat()) ? numeric == ShaderRecompiler::IrTextureNumericClass::Uint || numeric == ShaderRecompiler::IrTextureNumericClass::Sint : IntegerFormat(texture->ViewFormat());
@@ -8132,8 +8140,12 @@ void ShaderResources::resolveImageTables() {
                 counters.variantRejected.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
-            table.elementTextures[element] = index;
-            item->imageAllocations[static_cast<std::size_t>(table.elementBase) + element] = index;
+            if (forcesSrgb(element, source->second) != textureSrgb[index]) {
+                place(element, textures[index], source->second, SurfaceGuestBytes(source->second), textureFirstLayer[index]);
+            } else {
+                table.elementTextures[element] = index;
+                item->imageAllocations[static_cast<std::size_t>(table.elementBase) + element] = index;
+            }
             counters.variantSubstituted.fetch_add(1, std::memory_order_relaxed);
         };
         struct DecodedEntry {
@@ -8313,8 +8325,8 @@ void ShaderResources::resolveImageTables() {
                     continue;
                 } else if (entry.partner) {
                     const auto index = table.elementTextures[entry.representative];
-                    if (index != std::numeric_limits<std::size_t>::max() && textures[index] != nullptr && textures[index]->HasArrayView()) {
-                        const auto partnerWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(entry.representative) * 8u, 8u);
+                    const auto partnerWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(entry.representative) * 8u, 8u);
+                    if (index != std::numeric_limits<std::size_t>::max() && textures[index] != nullptr && textures[index]->HasArrayView() && !forcesSrgb(element, DecodeTextureResource(partnerWords))) {
                         const auto partnerResource = DecodeTextureResource(partnerWords);
                         reused->bound[element] = bind(element, words, textures[index], partnerResource, DescribeSurface(partnerResource).guestBytes, false);
                         if (reused->bound[element].empty()) {
@@ -8417,8 +8429,8 @@ void ShaderResources::resolveImageTables() {
             if (!partners.empty() && partners[element] != NoRepresentative) {
                 const auto partner = partners[element];
                 const auto index = table.elementTextures[partner];
-                if (index != std::numeric_limits<std::size_t>::max() && textures[index] != nullptr && textures[index]->HasArrayView()) {
-                    const auto partnerWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(partner) * 8u, 8u);
+                const auto partnerWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(partner) * 8u, 8u);
+                if (index != std::numeric_limits<std::size_t>::max() && textures[index] != nullptr && textures[index]->HasArrayView() && !forcesSrgb(element, DecodeTextureResource(partnerWords))) {
                     const auto partnerResource = DecodeTextureResource(partnerWords);
                     if (reusable) {
                         ReusedTableElement shared;
