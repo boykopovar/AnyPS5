@@ -26,12 +26,15 @@ struct TypeTotal {
     std::uint64_t gpu = 0;
     std::uint64_t both = 0;
     std::uint64_t cpuAfterGpu = 0;
+    std::uint64_t unproven = 0;
+    std::uint64_t gpuOnly = 0;
 };
 
 struct Summary {
     std::vector<TypeTotal> types;
     std::uint64_t outsideCpu = 0;
     std::uint64_t outsideGpu = 0;
+    std::uint64_t outsideUnproven = 0;
     bool incomplete = false;
 };
 
