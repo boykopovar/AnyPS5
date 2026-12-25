@@ -440,7 +440,10 @@ static const bool g_timerResolutionRaised = [] {
     PROCESS_POWER_THROTTLING_STATE throttling{};
     throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
     throttling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | (keepTick ? 0 : PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
-    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling, sizeof(throttling));
+    if (SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling, sizeof(throttling)) == 0 && !keepTick) {
+        throttling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling, sizeof(throttling));
+    }
     if (keepTick) return false;
     using NtSetTimerResolutionFn = LONG(WINAPI*)(ULONG, BOOLEAN, PULONG);
     const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");

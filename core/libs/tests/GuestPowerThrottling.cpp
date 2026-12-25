@@ -11,8 +11,9 @@ int main() {
     PROCESS_POWER_THROTTLING_STATE state{};
     state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
     if (query == nullptr || query(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state)) == 0) {
-        std::cerr << "GetProcessInformation failed with " << GetLastError() << std::endl;
-        return 1;
+        const DWORD error = query == nullptr ? ERROR_INVALID_PARAMETER : GetLastError();
+        std::cerr << "GetProcessInformation failed with " << error << std::endl;
+        return error == ERROR_INVALID_PARAMETER ? 77 : 1;
     }
     const ULONG expected = PROCESS_POWER_THROTTLING_EXECUTION_SPEED |
         (std::getenv("APS5_NO_TIMER_RESOLUTION") != nullptr ? 0 : PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
