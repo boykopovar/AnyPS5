@@ -245,7 +245,7 @@ void RunTests() {
     std::cout << "a GPU-written image: " << AgcDriver::Graphics::TextureService::ReprovedTotal() - reprovedBefore << " entries re-proved across the title read-back and the next sample\n";
 
 #ifdef _WIN32
-    const bool arms = std::getenv("APS5_ARM_BLOCKS") != nullptr && std::getenv("APS5_HEAP_WRITE_NOTICES") == nullptr;
+    const bool arms = std::getenv("APS5_ARM_BLOCKS") != nullptr;
     Require(GuestArena::GuestArenaWriteNoticesArmed_nid_no_patch(reinterpret_cast<std::uintptr_t>(first.data), BlockBytes) == arms, arms ? "a sampled image's private block was not armed with private block arming on" : "a sampled image's private block was armed without private block arming");
 #endif
     first.Fill(0x2000u);

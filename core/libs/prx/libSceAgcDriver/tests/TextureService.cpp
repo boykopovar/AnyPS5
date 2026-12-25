@@ -569,10 +569,6 @@ public:
         std::memcpy(reinterpret_cast<void*>(address), words.data(), words.size() * 4u);
         return fired;
     }
-    bool Watched(std::uint64_t, std::size_t) override {
-        return watched;
-    }
-    bool watched = false;
     std::uint64_t Arms() {
         std::lock_guard lock(mutex);
         return arms;
@@ -3173,35 +3169,12 @@ void lateBindingOldTests(const Device& device) {
     old.Serve(oldServed, second);
     const auto oldTotals = old.Totals();
     Require(oldTotals.oldEntries == oldTotals.created && oldTotals.followEntries == 0u && oldTotals.snapshotEntries == 0u, "an entry whose surface could not be armed left the old per-serve check");
-    std::cout << "late binding: entries whose surface could not be armed or watched keep the old per-serve check\n";
-}
-
-void lateBindingSweptTests(const Device& device) {
-    TextureService::Options options;
-    options.worker = false;
-    options.lateBinding = true;
-    Fixture swept(device);
-    Recorder third(swept.context, device.Timeline());
-    third.Activate();
-    swept.memory->armable = false;
-    swept.memory->watched = true;
-    TextureService sweeping(*swept.table, swept.resolver, swept.memory, options);
-    std::unique_lock held(AgcDriver::GuestMemory::GpuMutex());
-    const std::array<std::uint64_t, 1> sweptServed{sweeping.Register(swept.Registration())};
-    sweeping.Serve(sweptServed, third);
-    const auto sweptTotals = sweeping.Totals();
-    Require(sweptTotals.sweptEntries == sweptTotals.created && sweptTotals.snapshotEntries == sweptTotals.created && sweptTotals.oldEntries == 0u, "write-watched memory that could not be armed was not swept: swept " + std::to_string(sweptTotals.sweptEntries));
-    const auto beforeSweep = sweeping.Totals();
-    AgcDriver::GuestMemory::BumpCollectEpoch();
-    sweeping.Serve(sweptServed, third);
-    sweeping.Serve(sweptServed, third);
-    const auto afterSweep = sweeping.Totals();
-    Require(afterSweep.sweeps - beforeSweep.sweeps == 1u && afterSweep.oldChecked == beforeSweep.oldChecked && afterSweep.reproved == beforeSweep.reproved, "two quiet serves after one ordering point did not sweep exactly once: " + std::to_string(afterSweep.sweeps - beforeSweep.sweeps));
-    swept.memory->Touch(swept.resolver->Surface(3u), 64u);
-    AgcDriver::PushChannel::Notify(swept.resolver->Surface(3u), swept.resolver->Surface(3u) + 64u, AgcDriver::PushNotice::Cpu);
-    sweeping.Serve(sweptServed, third);
-    Require(sweeping.Totals().reproved - afterSweep.reproved == Fixture::Records / DistinctImages, "a collect stamp over a swept surface did not re-prove its entries");
-    std::cout << "late binding: write-watched entries that could not be armed are swept once per serve and re-proved on a stamp notice\n";
+    std::array<std::uint32_t, 16> words{};
+    untrapped.memory->Write(untrapped.resolver->Surface(3u), words);
+    old.Serve(oldServed, second);
+    const auto afterWrite = old.Totals();
+    Require(afterWrite.oldChecked > oldTotals.oldChecked && afterWrite.servedStale > oldTotals.servedStale, "a title write to a surface that could not be armed was not found by the next serve");
+    std::cout << "late binding: entries whose surface could not be armed keep the old per-serve check\n";
 }
 
 void lateBindingHandOverTests(const Device& device) {
@@ -3336,7 +3309,6 @@ int main(int argc, char** argv) {
             lateBindingTests(*device);
             lateBindingConvertedTests(*device);
             lateBindingOldTests(*device);
-            lateBindingSweptTests(*device);
             lateBindingHandOverTests(*device);
             lateBindingLineTests(*device);
             return 0;

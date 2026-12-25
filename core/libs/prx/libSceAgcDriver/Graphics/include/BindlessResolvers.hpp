@@ -22,7 +22,6 @@ public:
     bool Mapped(std::uint64_t address, std::size_t bytes) override;
     bool Arm(std::uint64_t address, std::size_t bytes) override;
     bool Armed(std::uint64_t address, std::size_t bytes) override;
-    bool Watched(std::uint64_t address, std::size_t bytes) override;
 
 private:
     GuestPushPages pages;

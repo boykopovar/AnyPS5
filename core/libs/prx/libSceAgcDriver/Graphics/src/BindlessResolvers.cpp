@@ -122,10 +122,6 @@ bool GuestBindlessMemory::Armed(std::uint64_t address, std::size_t bytes) {
     return pages.Armed(address, bytes);
 }
 
-bool GuestBindlessMemory::Watched(std::uint64_t address, std::size_t bytes) {
-    return GuestMemory::Watched(address, bytes);
-}
-
 DriverBindlessResolver::DriverBindlessResolver(const Context& context, InterfaceLookup lookup) : context(context), lookup(lookup != nullptr ? std::move(lookup) : InterfaceLookup(&ShaderRecompiler::ResourceMaterializer::FindBindlessInterface)) {
 }
 

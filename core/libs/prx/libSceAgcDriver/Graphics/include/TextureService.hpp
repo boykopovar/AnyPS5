@@ -142,7 +142,6 @@ public:
     virtual bool Read(std::uint64_t address, std::span<std::uint32_t> words) = 0;
     virtual std::uint64_t Collect(std::uint64_t address, std::size_t bytes) = 0;
     virtual bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) = 0;
-    virtual bool Watched(std::uint64_t address, std::size_t bytes) = 0;
     virtual std::uint64_t MappingSerial() = 0;
     virtual bool Mapped(std::uint64_t address, std::size_t bytes) = 0;
 };
@@ -162,7 +161,6 @@ public:
         std::uint64_t keepPresents = 64u;
         std::size_t maxIdleTables = 4096u;
         bool lateBinding = false;
-        bool sweepWatched = false;
         bool lateLines = false;
         std::uint64_t lateLinePeriodNanoseconds = 10'000'000'000ull;
     };
@@ -223,7 +221,6 @@ public:
         std::uint64_t followEntries = 0;
         std::uint64_t convertedEntries = 0;
         std::uint64_t snapshotEntries = 0;
-        std::uint64_t sweptEntries = 0;
         std::uint64_t oldEntries = 0;
         std::uint64_t oldPerUse = 0;
         std::uint64_t oldShared = 0;
@@ -239,8 +236,6 @@ public:
         std::uint64_t oldChecked = 0;
         std::uint64_t armed = 0;
         std::uint64_t armNanoseconds = 0;
-        std::uint64_t sweeps = 0;
-        std::uint64_t sweepNanoseconds = 0;
         std::uint64_t maxServeNanoseconds = 0;
         std::uint64_t unwaitedPresents = 0;
         std::uint64_t lateLines = 0;
@@ -321,7 +316,6 @@ private:
         std::uint64_t lastUsed = 0;
         std::uint64_t createdFrame = 0;
         Binding binding = Binding::Old;
-        bool swept = false;
         bool dirty = false;
     };
     struct SlotRef {
@@ -373,7 +367,7 @@ private:
     void checkRefusalMapping(Recorder& recorder);
     void retireNow(Recorder& recorder);
     std::size_t queueDepth() const;
-    Binding classify(const BindlessResolution& resolution, bool& swept);
+    Binding classify(const BindlessResolution& resolution);
     void armFor(std::uint64_t address, std::uint64_t bytes);
     void index(const DeviceImageKeys::Key& key, const Entry& entry);
     void unindex(const DeviceImageKeys::Key& key, const Entry& entry);
@@ -383,7 +377,6 @@ private:
     void applyNotice(std::uint64_t begin, std::uint64_t end, PushNotice kind, const void* image);
     PushSubscription::Counts noticeCounts() const;
     void reproveDirty(Recorder& recorder, Lock& lock);
-    void sweep(Lock& lock);
     void hostBytes(Counts& counts) const;
 
     BindlessTable& table;
@@ -434,8 +427,6 @@ private:
     bool takingMisses = false;
     std::unique_ptr<PushSubscription> notices;
     PushBlockIndex<DeviceImageKeys::Key> byBlock;
-    std::multimap<std::uint64_t, std::uint64_t> sweptRanges;
-    std::uint64_t lastSweepBumps = ~std::uint64_t{0};
     std::vector<DeviceImageKeys::Key> dirtyKeys;
     std::uint64_t lateLineAt = 0;
     Counts lateReported;
