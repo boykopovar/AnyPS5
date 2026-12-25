@@ -12,6 +12,7 @@ constexpr auto L2 = static_cast<std::uint32_t>(Pad::PadButton::L2);
 constexpr auto R2 = static_cast<std::uint32_t>(Pad::PadButton::R2);
 constexpr auto Cross = static_cast<std::uint32_t>(Pad::PadButton::Cross);
 constexpr auto Circle = static_cast<std::uint32_t>(Pad::PadButton::Circle);
+constexpr auto TouchPad = static_cast<std::uint32_t>(Pad::PadButton::TouchPad);
 constexpr std::uint32_t HighestLatched = 0x40000000;
 
 struct ExpiryCase {
@@ -157,6 +158,110 @@ void CheckInteractions() {
     Expect("expired press on port 0", 0);
     Expect("recent press on port 1", Circle, 0, 0, 1);
 }
+
+PadInputState Touching(bool left, bool right, std::uint32_t buttons = 0, PadTouchPoint first = {}, PadTouchPoint second = {}) {
+    PadInputState state;
+    state.touchLeft = left;
+    state.touchRight = right;
+    state.buttons = buttons;
+    state.touch = {first, second};
+    return state;
+}
+
+PadData ExpectTouch(const char* name, std::uint32_t buttons, unsigned count, unsigned x = 0, unsigned y = 0) {
+    const auto data = Pad::ReadState(0);
+    if (data.buttons == buttons && data.touch_data_touch_num == count && data.touch_data_touch0_x == x && data.touch_data_touch0_y == y) return data;
+    ++failures;
+    std::fprintf(stderr, "%s: expected buttons %x and %u contacts at %u,%u; got %x, %u at %u,%u\n", name, buttons, count, x, y,
+        data.buttons, data.touch_data_touch_num, data.touch_data_touch0_x, data.touch_data_touch0_y);
+    return data;
+}
+
+void CheckTouchpad() {
+    constexpr PadTouchPoint finger{true, 400, 500, 0};
+    constexpr PadTouchPoint other{true, 1500, 300, 0};
+    const auto tap = [](const PadInputState& pressed) {
+        Begin();
+        PadPublishInputForPort_nid_postfix(0, pressed);
+        nowUs += 50000;
+        Publish(0);
+    };
+    tap(Touching(true, false));
+    ExpectTouch("left half key", TouchPad, 1, kTouchPadWidth / 4, kTouchPadHeight / 2);
+    ExpectTouch("left half key after it was read", 0, 0);
+    tap(Touching(false, true));
+    ExpectTouch("right half key", TouchPad, 1, kTouchPadWidth * 3 / 4, kTouchPadHeight / 2);
+    tap(Touching(false, false, TouchPad, finger));
+    ExpectTouch("click with a finger", TouchPad, 1, 400, 500);
+    ExpectTouch("click after it was read", 0, 0);
+    tap(Touching(false, false, TouchPad, finger, other));
+    const auto both = ExpectTouch("click with two fingers", TouchPad, 2, 400, 500);
+    if (both.touch_data_touch1_x != 1500 || both.touch_data_touch1_y != 300 || both.touch_data_touch1_id == both.touch_data_touch0_id) {
+        ++failures;
+        std::fprintf(stderr, "click with two fingers: the second contact is wrong\n");
+    }
+    tap(Touching(true, false));
+    nowUs += 60000;
+    ExpectTouch("half key read after it expired", 0, 0);
+
+    Begin();
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, finger));
+    const auto resting = ExpectTouch("resting finger", 0, 1, 400, 500);
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, TouchPad, finger));
+    Publish(0);
+    const auto clicked = ExpectTouch("click of a resting finger", TouchPad, 1, 400, 500);
+    if (clicked.touch_data_touch0_id != resting.touch_data_touch0_id) {
+        ++failures;
+        std::fprintf(stderr, "click of a resting finger: the contact changed its id\n");
+    }
+
+    Begin();
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, finger));
+    const auto earlier = ExpectTouch("finger before it lifts", 0, 1, 400, 500);
+    Publish(0);
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, TouchPad, other));
+    Publish(0);
+    const auto later = ExpectTouch("click of the next finger", TouchPad, 1, 1500, 300);
+    if (later.touch_data_touch0_id == earlier.touch_data_touch0_id) {
+        ++failures;
+        std::fprintf(stderr, "click of the next finger: it kept the id of the finger that lifted\n");
+    }
+
+    Begin();
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, TouchPad, finger));
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, other));
+    ExpectTouch("finger that moved after its click", TouchPad, 1, 1500, 300);
+
+    Begin();
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, other));
+    PadPublishInputForPort_nid_postfix(0, Touching(true, false, 0, other));
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, other));
+    ExpectTouch("half key with a finger on the other half", 0, 1, 1500, 300);
+
+    tap(Touching(true, false));
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, other));
+    ExpectTouch("finger that lands after a half key", 0, 1, 1500, 300);
+
+    Begin();
+    PadPublishInputForPort_nid_postfix(0, Touching(true, false, 0, other));
+    PadPublishInputForPort_nid_postfix(0, Touching(true, false, TouchPad, other));
+    PadPublishInputForPort_nid_postfix(0, Touching(true, false, 0, other));
+    ExpectTouch("click of a finger while a half key is held", TouchPad, 1, 1500, 300);
+
+    for (const bool expired : {false, true}) {
+        tap(Touching(false, false, TouchPad, finger));
+        if (expired) nowUs += 60000;
+        PadPublishInputForPort_nid_postfix(0, Touching(true, false));
+        PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, other));
+        ExpectTouch(expired ? "expired click before a half key" : "click before a half key", expired ? 0 : TouchPad, 1, 1500, 300);
+    }
+
+    Begin();
+    Publish(0, 0, 0, true);
+    PadPublishInputForPort_nid_postfix(0, Touching(true, false));
+    Publish(0);
+    ExpectTouch("half key held through captured input", 0, 0);
+}
 }
 
 extern "C" std::uint64_t APS5_VABI sceKernelGetProcessTime() { return nowUs; }
@@ -167,5 +272,6 @@ int main() {
     Pad::Initialize();
     CheckInteractions();
     CheckBoundaries();
+    CheckTouchpad();
     return failures == 0 ? 0 : 1;
 }
