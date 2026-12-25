@@ -5636,13 +5636,13 @@ ShaderResources::IndexOutcome ShaderResources::indexRevalidate(std::span<const C
     return outcome(partial || !replaced.empty() ? IndexOutcome::Partial : IndexOutcome::Accepted);
 }
 
-bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofReport* report) {
+bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofReport* report, const ColorTarget* target) {
     if (!registeredImageViewsCurrent(registeredImageViews)) {
         if (report != nullptr) *report = {ProofPath::Full, ProofFailure::Other};
         provedEpoch = 0;
         return false;
     }
-    requireUnmovedGuestBuffers(shaders);
+    requireUnmovedGuestBuffers(shaders, target);
     if (EpochProofs() && !perUseTextures) {
         const auto epoch = GuestMemory::CollectEpoch();
         const auto proof = GuestMemory::ProofSerial();
@@ -9002,6 +9002,12 @@ ShaderResources::DrawBindings::~DrawBindings() {
     release(fragmentLayout, fragmentAllocation);
 }
 
+std::uint64_t ShaderResources::boundGuestBytes(const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t element, bool written, const ColorTarget* target) const {
+    const auto* words = binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4u;
+    const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
+    return ReadBoundBytes(binding, element, BytesUpToTarget(descriptor.Base48(), guestBufferBytes(binding, element), descriptor.Type() == 3u ? 0u : descriptor.Stride(), written ? nullptr : target), written);
+}
+
 std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target) const {
     std::vector<MovedBuffer> moved;
     std::size_t movedBytes = 0;
@@ -9029,7 +9035,7 @@ std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedR
                 const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
                 const auto address = descriptor.Base48();
                 const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
-                const auto size = ReadBoundBytes(binding, element, BytesUpToTarget(address, guestBufferBytes(binding, element), descriptor.Type() == 3u ? 0u : descriptor.Stride(), written ? nullptr : target), written);
+                const auto size = boundGuestBytes(binding, element, written, target);
                 const auto index = kept->allocations[element];
                 const auto& item = allocations[index];
                 const bool empty = size == 0 || address == 0;
@@ -9136,7 +9142,7 @@ std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedD
             const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
             const auto address = descriptor.Base48();
             const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
-            const auto size = ReadBoundBytes(binding, element, guestBufferBytes(binding, element), written);
+            const auto size = boundGuestBytes(binding, element, written, nullptr);
             const auto& item = allocations[kept->allocations[element]];
             const bool empty = size == 0 || address == 0;
             if (!item.guest) {
@@ -9198,7 +9204,7 @@ bool ShaderResources::MovedInputsPending(const CompiledShader& shader) const {
             const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
             const auto& item = allocations[kept->allocations[element]];
             const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
-            const auto size = ReadBoundBytes(binding, element, guestBufferBytes(binding, element), written);
+            const auto size = boundGuestBytes(binding, element, written, nullptr);
             if (!item.guest || (item.address == descriptor.Base48() && item.size == size)) continue;
             if (OldRangePending(item.address, item.size, item.adjustment)) return true;
         }
@@ -9522,7 +9528,7 @@ void ShaderResources::requireGuestBuffer(std::uint64_t address, std::size_t byte
     RequireNoMultisampleColorTarget(address, bytes, "a shader buffer access");
 }
 
-void ShaderResources::requireUnmovedGuestBuffers(std::span<const CompiledShader> shaders) const {
+void ShaderResources::requireUnmovedGuestBuffers(std::span<const CompiledShader> shaders, const ColorTarget* target) const {
     for (const auto& shader : shaders) {
         if (shader.program == nullptr) continue;
         for (const auto& binding : shader.program->bindings) {
@@ -9532,7 +9538,10 @@ void ShaderResources::requireUnmovedGuestBuffers(std::span<const CompiledShader>
             for (std::uint32_t element = 0; element < binding.count; ++element) {
                 const auto* words = binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4u;
                 const auto& item = allocations[kept->allocations[element]];
-                if (item.guest && item.address == ShaderRecompiler::ShaderBufferResource{{words[0], words[1], words[2], words[3]}}.Base48()) requireGuestBuffer(item.address, item.size, item.written);
+                const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
+                if (!item.guest || item.address != descriptor.Base48()) continue;
+                const auto bytes = std::min<std::uint64_t>(item.size, boundGuestBytes(binding, element, item.written, target));
+                if (bytes != 0u) requireGuestBuffer(item.address, static_cast<std::size_t>(bytes), item.written);
             }
         }
     }

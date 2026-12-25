@@ -498,11 +498,11 @@ public:
         ProofFailure failure = ProofFailure::None;
         bool audited = false;
     };
-    bool Revalidate(std::span<const CompiledShader> shaders, ProofReport* report = nullptr);
+    bool Revalidate(std::span<const CompiledShader> shaders, ProofReport* report = nullptr, const ColorTarget* target = nullptr);
     static bool EpochProofs();
     bool Revalidate(const CompiledShader& shader, ProofReport* report = nullptr) { return Revalidate(std::span<const CompiledShader>(&shader, 1), report); }
     // The proof a recipe hit runs on its template (design_cpu_final M4): Revalidate by that name.
-    bool ProveCurrent(std::span<const CompiledShader> shaders, ProofReport* report = nullptr) { return Revalidate(shaders, report); }
+    bool ProveCurrent(std::span<const CompiledShader> shaders, ProofReport* report = nullptr, const ColorTarget* target = nullptr) { return Revalidate(shaders, report, target); }
     bool ProveCurrent(const CompiledShader& shader, ProofReport* report = nullptr) { return Revalidate(shader, report); }
     // FNV over the ShaderData/FlattenedSrt words, in binding order: of this object's data buffers
     // as the recorded work will find them (maintained by addDataBuffer and RefreshData), and of a
@@ -688,7 +688,8 @@ private:
     std::size_t addDataBuffer(std::span<const std::uint32_t> words);
     void requireGuestBuffers(std::span<const MovedBuffer> moved = {}) const;
     void requireGuestBuffer(std::uint64_t address, std::size_t bytes, bool written) const;
-    void requireUnmovedGuestBuffers(std::span<const CompiledShader> shaders) const;
+    void requireUnmovedGuestBuffers(std::span<const CompiledShader> shaders, const ColorTarget* target) const;
+    std::uint64_t boundGuestBytes(const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t element, bool written, const ColorTarget* target) const;
     bool movedInPlace(Recorder& recorder, const Allocation& item, std::uint64_t address, std::uint64_t size, MovedBuffer& entry, bool counted = true) const;
     // Stage A: the layout entry of an image binding (samplers are taken at once, the sampler cache
     // locks itself); stage B looks the sampled textures and storage images up (resolveImageBinding).

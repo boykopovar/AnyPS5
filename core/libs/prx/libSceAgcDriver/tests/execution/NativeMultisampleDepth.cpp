@@ -773,7 +773,7 @@ std::vector<std::uint32_t> DepthFragmentShader() {
     return module.Finalize();
 }
 
-std::vector<std::uint32_t> DepthFeedbackFragmentShader(std::uint32_t binding, bool sampling, float constantDepth = 0.0f, bool bufferWrite = false) {
+std::vector<std::uint32_t> DepthFeedbackFragmentShader(std::uint32_t binding, bool sampling, float constantDepth = 0.0f, bool bufferWrite = false, bool bufferRead = false) {
     ShaderRecompiler::SpirvModule module;
     module.EmitCapability(spv::CapabilityShader);
     module.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
@@ -795,7 +795,7 @@ std::vector<std::uint32_t> DepthFeedbackFragmentShader(std::uint32_t binding, bo
     const auto coordinate = module.Constant(spv::OpConstantComposite, v2, zero, zero);
     const auto u32 = module.Type(spv::OpTypeInt, 32u, 0u);
     std::uint32_t output = 0u;
-    if (bufferWrite) {
+    if (bufferWrite || bufferRead) {
         const auto values = module.Type(spv::OpTypeRuntimeArray, u32);
         module.AddAnnotation(spv::OpDecorate, values, spv::DecorationArrayStride, 4u);
         const auto block = module.Type(spv::OpTypeStruct, values);
@@ -818,11 +818,16 @@ std::vector<std::uint32_t> DepthFeedbackFragmentShader(std::uint32_t binding, bo
         module.AddFunction(spv::OpImageFetch, v4, fetched, object, coordinate, spv::ImageOperandsSampleMask, zero);
         module.AddFunction(spv::OpCompositeExtract, f32, value, fetched, 0u);
     }
-    if (bufferWrite) {
+    if (bufferWrite || bufferRead) {
         const auto address = module.AllocateId();
         module.AddFunction(spv::OpAccessChain, module.Type(spv::OpTypePointer, spv::StorageClassStorageBuffer, u32), address, output, zero, zero, zero);
-        const auto word = module.Constant(spv::OpConstant, u32, 0x12345678u);
-        module.AddFunction(spv::OpStore, address, word);
+        if (bufferRead) {
+            const auto loaded = module.AllocateId();
+            value = module.AllocateId();
+            module.AddFunction(spv::OpLoad, u32, loaded, address);
+            module.AddFunction(spv::OpBitcast, f32, value, loaded);
+        }
+        if (bufferWrite) module.AddFunction(spv::OpStore, address, module.Constant(spv::OpConstant, u32, 0x12345678u));
     }
     module.AddFunction(spv::OpStore, depth, value);
     module.AddFunction(spv::OpReturn);
@@ -2165,6 +2170,80 @@ bool CheckCachedDrawPublication() {
     }
     std::printf("owner resident after the cached draw: %d, depth samples not in guest memory: %zu\n", DepthSurfaceAt(depth.address) ? 1 : 0, lost);
     Require(lost == 0u, "a cached draw lost published native depth samples");
+    {
+        TargetMemory tailMemory(1u << 20u, true);
+        constexpr std::uint32_t lead = 32u;
+        const auto tail = tailMemory.Address() + 65536u, start = tail - lead;
+        auto reader = writer, raiser = producer;
+        reader.spirv = DepthFeedbackFragmentShader(binding, false, 0.0f, false, true);
+        reader.variantId = 4u;
+        raiser.spirv = DepthFeedbackFragmentShader(binding, false, 0.5f);
+        raiser.variantId = 5u;
+        reader.bindings.back().guestDescriptor = {static_cast<std::uint32_t>(start), static_cast<std::uint32_t>(start >> 32u) | ((lead * 2u) << 16u), 1u, 0x00014204u};
+        reader.bindings.back().bufferWritten = {false};
+        reader.bindings.back().bufferRead = {true};
+        const std::array<CompiledShader, 2> reading{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0u}, {ShaderRecompiler::ShaderStage::Fragment, &reader, push}}};
+        const std::array<CompiledShader, 2> raising{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0u}, {ShaderRecompiler::ShaderStage::Fragment, &raiser, push}}};
+        std::shared_ptr<const AgcDriver::DrawRecipe> readRecipe;
+        TargetMemory resultMemory(1u << 20u, true);
+        std::memset(resultMemory.Data() + bytes, 0, 65536u);
+        auto readState = state;
+        readState.depth->address = resultMemory.Address();
+        readState.depth->htileAddress = resultMemory.Address() + bytes;
+        AgcDriver::GuestMemory::MarkWritten(readState.depth->htileAddress, static_cast<std::size_t>(HtileMetadataBytes(extent)));
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        device->Draw(readState, draw, reading, {}, &readRecipe);
+        device->WaitIdle();
+        const auto readResources = readRecipe != nullptr ? readRecipe->templateRef.lock() : nullptr;
+        Require(readResources != nullptr && readResources->Reusable(), "shortened buffer fixture produced no reusable template");
+        auto tailState = state;
+        tailState.depth->address = tail;
+        tailState.depth->htileAddress = tail + bytes;
+        std::memset(tailMemory.Data() + 65536u + bytes, 0, 65536u);
+        AgcDriver::GuestMemory::MarkWritten(tail + bytes, static_cast<std::size_t>(HtileMetadataBytes(extent)));
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        device->Draw(tailState, draw, raising);
+        device->WaitIdle();
+        Require(DepthSurfaceAt(tail), "shortened buffer fixture produced no native depth owner");
+        const auto stored = [&] {
+            std::uint32_t word = 0u;
+            std::memcpy(&word, tailMemory.Data() + 65536u + static_cast<std::size_t>(layout.Offset(0u, 0u, 0u, 0u)), sizeof(word));
+            return word;
+        };
+        ColorTarget target{};
+        target.address = target.surfaceAddress = tail;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            const auto unpublished = stored();
+            Require(unpublished != std::bit_cast<std::uint32_t>(0.5f), "shortened buffer fixture published its native depth too early");
+            static_cast<void>(readResources->Revalidate(reading, nullptr, &target));
+            Require(DepthSurfaceAt(tail), "a colour target that shortens a cached read-only buffer retired native depth past it");
+            Require(stored() == unpublished, "a cached draw checked a read-only buffer past the colour target that shortens it");
+            static_cast<void>(readResources->Revalidate(reading));
+            Require(stored() == std::bit_cast<std::uint32_t>(0.5f), "a cached draw did not publish native depth under the whole read-only buffer");
+        }
+        std::puts("a colour target that shortens a cached read-only buffer leaves native depth past it alone");
+        raiser.spirv = DepthFeedbackFragmentShader(binding, false, 0.25f);
+        raiser.variantId = 6u;
+        device->Draw(tailState, draw, raising);
+        device->WaitIdle();
+        auto movedReader = reader;
+        movedReader.bindings.back().guestDescriptor[0] = static_cast<std::uint32_t>(tail);
+        movedReader.bindings.back().guestDescriptor[1] = static_cast<std::uint32_t>(tail >> 32u) | ((lead * 2u) << 16u);
+        const std::array<CompiledShader, 2> movedReading{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0u}, {ShaderRecompiler::ShaderStage::Fragment, &movedReader, push}}};
+        const auto movedReplay = device->DrawFromRecipe(readState, draw, movedReading, {}, readRecipe);
+        if (movedReplay == AgcDriver::RecipeOutcome::Rebuild) device->Draw(readState, draw, movedReading);
+        device->WaitIdle();
+        std::uint32_t read = 0u;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            RequireNoResidentDepthRead_nid_no_patch(readState.depth->address, bytes);
+            std::memcpy(&read, resultMemory.Data() + static_cast<std::size_t>(layout.Offset(0u, 0u, 0u, 0u)), sizeof(read));
+        }
+        std::printf("moved read-only buffer over live native depth: recipe %s, guest word %08x, shader read %08x\n", movedReplay == AgcDriver::RecipeOutcome::Recorded ? "recorded" : "rebuilt", stored(), read);
+        Require(stored() == std::bit_cast<std::uint32_t>(0.25f), "a cached draw whose read-only buffer moved onto native depth left its guest bytes stale");
+        Require(read == std::bit_cast<std::uint32_t>(0.25f), "a cached draw whose read-only buffer moved onto native depth read stale bytes");
+    }
     std::printf("Cached draw proof published native depth; buffer store checked, recipe %s\n", replay == AgcDriver::RecipeOutcome::Recorded ? "recorded" : "rebuilt");
     return true;
 }
