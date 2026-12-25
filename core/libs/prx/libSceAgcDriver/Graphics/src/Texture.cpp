@@ -6377,7 +6377,15 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         return scope == PublishScope::None || !AnyShadowedOverlaps(address, bytes);
     };
     if (nothingToStore()) return false;
-    const auto held = [&](const StorageTexture* texture) { return AgcDriver::DriverDetail::DrawPipeline::HeldReads(address, bytes, texture->writePosition); };
+    std::optional<bool> readByQueuedDraw;
+    const auto held = [&](const StorageTexture* texture) {
+        using AgcDriver::DriverDetail::DrawPipeline;
+        if (!readByQueuedDraw.has_value()) readByQueuedDraw = DrawPipeline::HeldReads(address, bytes);
+        if (!*readByQueuedDraw) return false;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> stored;
+        texture->appendStoredLayers(address, bytes, stored);
+        return std::any_of(stored.begin(), stored.end(), [&](const auto& range) { return DrawPipeline::HeldReads(range.first, static_cast<std::size_t>(range.second - range.first), texture->writePosition); });
+    };
     auto& pending = Pending();
     std::unique_lock<GuestMemory::GpuMutexType> selectionHold;
     std::uint64_t selectionWaitNs = 0;
@@ -7298,7 +7306,7 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
     for (const auto& [address, bytes, completionOnly] : tiled) {
         const bool stored = FlushPending(address, bytes, nullptr, reason, PublishScope::Whole, nullptr, false, device);
         if (!completionOnly) {
-            if (stored || !rearmRefused(address, bytes)) occasionalLabelStores.fetch_add(1, std::memory_order_relaxed);
+            if (!rearmRefused(address, bytes)) occasionalLabelStores.fetch_add(1, std::memory_order_relaxed);
         } else if (stored) {
             completionLabelStores.fetch_add(1, std::memory_order_relaxed);
             CaptureTrace::Log("completion-label-storage flip=%llu image=%llx bytes=%zu", static_cast<unsigned long long>(FlipSerial()), static_cast<unsigned long long>(address), bytes);

@@ -5077,6 +5077,11 @@ void settleUntouchedPages(DepthSurface& surface) {
     surface.settledZeroMarks = marks;
 }
 
+bool storeMirror(const StorageTexture& mirror, std::uint64_t begin, std::uint64_t end, const char* reason, PublishScope publish = PublishScope::Whole) {
+    const auto bytes = static_cast<std::size_t>(end - begin);
+    return StorageTexture::FlushPending(begin, bytes, nullptr, reason, publish) && !mirror.PendingOverlapsRange(begin, bytes);
+}
+
 bool stencilWrittenSinceBaseline(const DepthSurface& surface, std::uint64_t begin, std::size_t bytes) {
     if (GuestMemory::Watched(begin, bytes)) {
         GuestMemory::CollectWritesUncached(begin, bytes);
@@ -5094,9 +5099,9 @@ void storeStaleStencil(DepthSurface& surface) {
         retireStencil(surface);
         return;
     }
-    static_cast<void>(surface.StoreStencilPlane(stencilResource(surface.target)));
+    const auto mirror = surface.StoreStencilPlane(stencilResource(surface.target));
     forgetStaleStencil(surface);
-    if (!StorageTexture::FlushPending(begin, bytes, nullptr, "stencil plane store")) return;
+    if (!storeMirror(*mirror, begin, end, "stencil plane store")) return;
     GuestMemory::CollectWrites(begin, bytes);
     surface.NoteStencilStored(GuestMemory::TrackerGeneration());
 }
@@ -5140,7 +5145,7 @@ void retireStoringStale(DepthSurface& surface) {
     retire(surface);
     if (mirror == nullptr) return;
     const auto [begin, end] = surface.UnitHull(units, planeBytes);
-    if (StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "depth plane store")) surface.NoteStored(units, GuestMemory::TrackerGeneration());
+    if (storeMirror(*mirror, begin, end, "depth plane store")) surface.NoteStored(units, GuestMemory::TrackerGeneration());
 }
 }
 
@@ -6052,8 +6057,8 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
         publishStaleHull(planes);
         pruneUnmappedPlanes(marked);
     }
-    for (auto& entry : stored) entry.flushed = StorageTexture::FlushPending(entry.begin, static_cast<std::size_t>(entry.end - entry.begin), nullptr, "depth plane store", publish);
-    for (auto& entry : storedStencils) entry.flushed = StorageTexture::FlushPending(entry.begin, static_cast<std::size_t>(entry.end - entry.begin), nullptr, "stencil plane store", publish);
+    for (auto& entry : stored) entry.flushed = storeMirror(*entry.mirror, entry.begin, entry.end, "depth plane store", publish);
+    for (auto& entry : storedStencils) entry.flushed = storeMirror(*entry.mirror, entry.begin, entry.end, "stencil plane store", publish);
     const auto generation = GuestMemory::TrackerGeneration();
     std::lock_guard lock(surfacesMutex());
     for (const auto& entry : storedStencils) {

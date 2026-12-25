@@ -363,6 +363,26 @@ void RequireHeldRange(std::uint64_t address, std::size_t bytes, const char* what
     Require(held, std::string("queued index read: the queued draw holds no read of its ") + what + " range");
 }
 
+void StoreBetweenTwoReaders() {
+    constexpr std::size_t LaterOffset = 0x4000;
+    auto& queue = AgcDriver::DriverDetail::DrawPipeline::Queue0();
+    const auto earlier = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Pool));
+    const auto later = earlier + LaterOffset;
+    std::atomic<bool> earlierIntact{false};
+    ResetPool();
+    GateOpen = false;
+    GateUntilQueued();
+    queue.Enqueue([&] { earlierIntact = IndicesIntact(); }, {}, 0, {}, {{earlier, earlier + sizeof(Indices)}});
+    WriteImageBehindQueuedDraw("the image write between two queued reads");
+    queue.Enqueue([] {}, {}, 0, {}, {{later, later + sizeof(std::uint32_t)}});
+    const bool stored = AgcDriver::Graphics::StorageTexture::FlushPending(later, sizeof(std::uint32_t));
+    GateOpen = true;
+    WaitForCommits();
+    Require(!stored, "queued index read: a flush over a later read's bytes stored the image over the bytes an earlier queued read still needed");
+    Require(earlierIntact, "queued index read: the earlier of two queued reads saw the image written behind it");
+    LandPool();
+}
+
 std::array<std::uint32_t, 5> PoolBufferAnd(std::uint32_t word) {
     const auto buffer = BufferDescriptor(Pool, 0u, static_cast<std::uint32_t>(PoolBytes));
     return {buffer[0], buffer[1], buffer[2], buffer[3] | RawBounds, word};
@@ -553,6 +573,7 @@ int main() {
         AgcDriverWaitIdle_nid_postfix();
         RequireTriangle("the wait over the held range");
         Require(!VerticesIntact(), "queued index read: the image's results never reached the memory the wait covered");
+        StoreBetweenTwoReaders();
         CopyPendingImage(4096, "the queued copy of the image");
         DrawOverEarlierImage(PixelLoadShader, ConstantTexelValue, "the draw that loads the earlier image's results through a buffer");
         DrawOverEarlierImage(PixelStoreShader, StoredWord, "the draw that stores into the earlier image's memory");
