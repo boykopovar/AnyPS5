@@ -72,6 +72,7 @@ static void ExpectOrder(std::uint32_t attribute, const std::vector<int>& expecte
         ++queued;
         Require(Eventually([&] { return APS5_Test_GetEventFlagWaiterCount(flag) == queued; }), "a waiter did not start to wait");
     }
+    Require(scePthreadSetprio(waiters[0].thread, 400) == SCE_OK, "changing the priority of a queued waiter failed");
     for (std::size_t count = 1; count <= expected.size(); ++count) {
         Require(sceKernelSetEventFlag(flag, 1) == SCE_OK, "setting the flag failed");
         Require(Eventually([&] { return Woken().size() == count; }), "a set did not wake one waiter");

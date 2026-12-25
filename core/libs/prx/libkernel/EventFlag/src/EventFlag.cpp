@@ -422,11 +422,11 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
     }
     if (!WritableForWait(timeout, sizeof(*timeout)) ||
         !WritableForWait(result_pat, sizeof(*result_pat))) return SCE_KERNEL_ERROR_EFAULT;
-    ++flag->_waiters;
     WaiterNode waiter;
     waiter.bitPattern = bit_pattern;
     waiter.waitMode = wait_mode;
     if (flag->_priorityOrder) waiter.priority = scePthreadSelf()->priority.load(std::memory_order_relaxed);
+    ++flag->_waiters;
     flag->pushWaiter(&waiter);
     bool cleanedUp = false;
     struct WaiterGuard {
