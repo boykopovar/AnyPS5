@@ -131,6 +131,7 @@ void RunTwoImageSelectors(AgcDriver::VulkanDevice& device, std::uint32_t pushByt
     const ShaderRecompiler::ShaderComputeStageInfo compute{{32u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
     std::shared_ptr<const ShaderRecompiler::SourceHandle> prepared;
     ShaderRecompiler::PipelineIdentity firstIdentity{};
+    std::vector<std::byte> firstPush;
     const auto before = device.ComputePipelineCounts().created;
     for (const bool constant : {true, false}) {
         bind(16u, 1u, constant ? 0x3acu : 0x9acu);
@@ -147,6 +148,8 @@ void RunTwoImageSelectors(AgcDriver::VulkanDevice& device, std::uint32_t pushByt
         const auto shader = invocation->Materialize(*captured);
         Require(shader != nullptr, "two-image shader materialization failed");
         Require(shader->pushConstants.empty() == (pushBytes == 0u), "two-image shader used the wrong dispatch data path");
+        if (constant) firstPush = shader->pushConstants;
+        else if (pushBytes != 0u) Require(shader->pushConstants != firstPush, "the second image selectors did not travel in push constants");
         const auto identity = AgcDriver::Graphics::DescribedPipelineIdentity(*shader);
         Require(!identity.Empty(), "two-image shader has no compute pipeline identity");
         if (constant) firstIdentity = identity;
