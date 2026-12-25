@@ -37,6 +37,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -617,6 +618,7 @@ public:
     }
     BindlessPrepared Prepare(const DeviceImageKeys::Key& key) override {
         const auto count = ++prepares;
+        if (onPrepare != nullptr) onPrepare(key);
         if (key[Table::SamplerClassWord] == Abi::TableSamplerKeyClass) {
             const std::pair half{key[Abi::SamplerVariantWord], key[Table::SamplerWord + 1u]};
             if (refusedSamplers.contains(half)) throw AgcDriver::Graphics::BindlessKeyRefusal("AGC graphics: the test resolver refuses this sampler table entry");
@@ -640,7 +642,12 @@ public:
     BindlessResolution Commit(const BindlessPrepared& prepared) override {
         ++commits;
         if (prepared.key[Table::SamplerClassWord] == Abi::TableSamplerKeyClass) {
-            auto& sampler = samplers[*std::static_pointer_cast<std::pair<std::uint32_t, std::uint32_t>>(prepared.state)];
+            const auto half = *std::static_pointer_cast<std::pair<std::uint32_t, std::uint32_t>>(prepared.state);
+            if (failSampler == half) {
+                failSampler.reset();
+                throw std::logic_error("injected sampler half failure");
+            }
+            auto& sampler = samplers[half];
             if (sampler == nullptr) sampler = samplerFactory.Create();
             BindlessResolution resolution;
             resolution.sampler = *sampler;
@@ -692,6 +699,8 @@ public:
     std::uint32_t failImage = 0;
     bool remapDuringCommit = false;
     std::function<void()> onCommit;
+    std::function<void(const DeviceImageKeys::Key&)> onPrepare;
+    std::optional<std::pair<std::uint32_t, std::uint32_t>> failSampler;
     std::atomic<std::uint64_t> prepares{0};
     std::atomic<std::uint64_t> commits{0};
     std::atomic<std::uint64_t> refreshes{0};
@@ -1165,8 +1174,7 @@ void samplerTableEntryTests(const Device& device) {
     for (std::uint32_t repeat = 0; repeat < Repeats; ++repeat) service.Serve(served, recorder);
     const auto repeated = service.Totals().serveNanoseconds - totals.serveNanoseconds;
     std::cout << "sampler table: " << totals.entries << " entries, first serve " << static_cast<double>(totals.serveNanoseconds) / 1000.0 << " us, repeated serve " << static_cast<double>(repeated) / 1000.0 / Repeats << " us\n";
-    Require(totals.entries >= TableImages, "the images of a table read through a sampler table were not created");
-    Require(totals.entries <= TableImages + TableSamplers, std::to_string(TableImages) + " images read through a table of " + std::to_string(TableSamplers) + " samplers hold " + std::to_string(totals.entries) + " key table entries");
+    Require(totals.entries == TableImages + TableSamplers, std::to_string(TableImages) + " images read through a table of " + std::to_string(TableSamplers) + " samplers hold " + std::to_string(totals.entries) + " key table entries");
     recorder.Sync();
     std::cout << "sampler table: " << totals.entries << " entries for " << TableImages << " images and " << TableSamplers << " samplers\n";
 }
@@ -1179,22 +1187,29 @@ struct PairReader {
         fixture.SetSampler(record, sampler);
     }
     std::uint32_t Expected(std::uint32_t record) const {
-        const auto image = service.Find(fixture.ImageHalf(record));
-        if (!image.has_value() || image->fault != 0u) return 0u;
         const auto& item = fixture.records[record];
+        if (item.mode == RefusedMode || missing.contains(record)) return 0u;
         const auto texel = Images::Texel(item.image, record & 63u, (record >> 6u) & 63u) + (item.mode & 0xffu);
         const auto found = fixture.resolver->variants.find(item.image);
         const auto variant = found == fixture.resolver->variants.end() ? 0u : found->second;
-        Require(image->samplerSlot == variant, "record " + std::to_string(record) + " holds sampler variant " + std::to_string(image->samplerSlot) + ", expected " + std::to_string(variant));
+        const auto image = service.Find(fixture.ImageHalf(record));
+        Require(image.has_value() && image->fault == 0u && image->samplerSlot == variant, "record " + std::to_string(record) + " has no image half of sampler variant " + std::to_string(variant));
         if ((variant & Abi::SamplerVariant::NoSampler) != 0u) return texel;
+        if (fixture.resolver->refusedSamplers.contains({variant, Fixture::SamplerWords(samplers[record])[1]})) return 0u;
         const auto sampler = service.Find(Fixture::SamplerHalf(variant, samplers[record]));
-        if (!sampler.has_value() || sampler->fault != 0u) return 0u;
-        Require(sampler->slot == 0u && sampler->samplerSlot != 0u, "a sampler half names an image slot or no sampler slot");
+        Require(sampler.has_value() && sampler->fault == 0u && sampler->slot == 0u && sampler->samplerSlot != 0u, "record " + std::to_string(record) + " has no sampler half of variant " + std::to_string(variant) + " and S# " + std::to_string(samplers[record]));
         return texel + ((sampler->samplerSlot & Abi::SlotMask) << 16u);
     }
     void Read(std::string_view what, std::uint32_t pc) {
         std::vector<std::uint32_t> expected(samplers.size());
-        for (std::uint32_t record = 0; record < expected.size(); ++record) expected[record] = Expected(record);
+        std::map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> slots;
+        for (std::uint32_t record = 0; record < expected.size(); ++record) {
+            expected[record] = Expected(record);
+            const auto image = service.Find(fixture.ImageHalf(record));
+            if (expected[record] == 0u || (image->samplerSlot & Abi::SamplerVariant::NoSampler) != 0u) continue;
+            const std::pair half{image->samplerSlot, samplers[record]};
+            Require(slots.emplace(service.Find(Fixture::SamplerHalf(half.first, half.second))->samplerSlot, half).first->second == half, "two sampler halves share a sampler slot");
+        }
         fixture.Dispatch(recorder, pc, 4u);
         recorder.Submit();
         recorder.Sync();
@@ -1209,6 +1224,7 @@ struct PairReader {
     TextureService& service;
     Recorder& recorder;
     std::vector<std::uint32_t> samplers;
+    std::set<std::uint32_t> missing;
 };
 
 void samplerHalfTests(const Device& device) {
@@ -1257,8 +1273,10 @@ void samplerHalfTests(const Device& device) {
     before = service.Totals();
     reader.Choose(7u, 8u);
     service.Serve(served, recorder);
-    Require(service.Totals().created == before.created && reader.Expected(7u) == 0u, "a sampler the registration does not name was resident");
+    Require(service.Totals().created == before.created && !service.Find(Fixture::SamplerHalf(0u, 8u)).has_value(), "a sampler the registration does not name was resident");
+    reader.missing = {7u};
     reader.Read("rewritten sampler before its miss", 0x1004u);
+    reader.missing.clear();
     service.Serve(served, recorder);
     after = service.Totals();
     Require(after.misses - before.misses == 1u && after.created - before.created == 1u && service.Find(Fixture::SamplerHalf(0u, 8u)).has_value() && reader.Expected(7u) != 0u, "a rewritten sampler was not reported and filled as one sampler half");
@@ -1311,7 +1329,9 @@ void samplerLazyTests(const Device& device) {
     const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, 8u, 0u, 2u))};
     service.Serve(served, recorder);
     Require(service.Totals().entries == 0u, "lazy mode created entries before a miss");
+    reader.missing = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u};
     reader.Read("lazy first touch", 0x1201u);
+    reader.missing.clear();
     service.Serve(served, recorder);
     Require(service.Totals().misses == 8u && service.Totals().entries == 8u + 2u * 2u, "lazy mode did not fill 8 image halves and the sampler halves of 2 variants after one miss each: " + std::to_string(service.Totals().misses) + " misses, " + std::to_string(service.Totals().entries) + " entries");
     for (std::uint32_t record = 0; record < 8u; ++record) Require(reader.Expected(record) != 0u, "lazy mode left record " + std::to_string(record) + " without a half");
@@ -1324,13 +1344,109 @@ void samplerLazyTests(const Device& device) {
     reader.Choose(1u, 6u);
     service.Serve(served, recorder);
     const auto created = service.Totals().created;
+    reader.missing = {0u, 1u};
     reader.Read("lazy unregistered samplers", 0x1203u);
+    reader.missing.clear();
     service.Serve(served, recorder);
     Require(service.Totals().created - created == 3u && reader.Expected(0u) != 0u && reader.Expected(1u) != 0u, "one miss of a new image through a sampler the registration does not name did not fill both of its halves: created " + std::to_string(service.Totals().created - created));
     const auto filled = fixture.table->Totals().misses;
     reader.Read("lazy unregistered samplers after the fill", 0x1204u);
     Require(fixture.table->Totals().misses == filled, "a pair filled by one miss missed again");
     std::cout << "sampler halves: lazy mode is exact one serve after the miss\n";
+}
+
+void samplerMissTests(const Device& device) {
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        PairReader reader(fixture, service, recorder, 8u);
+        for (std::uint32_t record = 0; record < 8u; ++record) reader.Choose(record, record % 2u);
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, 8u, 0u, 2u))};
+        service.Serve(served, recorder);
+        reader.Choose(0u, 9u);
+        reader.missing = {0u};
+        reader.Read("unregistered sampler before a failed serve", 0x1501u);
+        reader.missing.clear();
+        fixture.resolver->failSampler = {0u, Fixture::SamplerWords(9u)[1]};
+        bool failed = false;
+        try {
+            service.Serve(served, recorder);
+        } catch (const std::logic_error&) {
+            failed = true;
+        }
+        Require(failed && !service.Find(Fixture::SamplerHalf(0u, 9u)).has_value(), "the injected failure did not reach the missed sampler half");
+        service.Serve(served, recorder);
+        Require(service.Find(Fixture::SamplerHalf(0u, 9u)).has_value(), "a failed serve lost a missed sampler half");
+        reader.Read("unregistered sampler after a failed serve", 0x1502u);
+        Require(fixture.table->Totals().misses == 1u, "a sampler half kept over a failed serve missed again");
+        recorder.FlushDeferredReleases();
+    }
+    {
+        Fixture fixture(device);
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool preparing = false;
+        bool finish = false;
+        const auto serving = std::this_thread::get_id();
+        fixture.records[0] = {5u, 0x41u, 960u, true};
+        const auto late = fixture.ImageHalf(0u);
+        fixture.records[0] = {4u, 0x40u, 959u, true};
+        fixture.write(0u, false);
+        fixture.resolver->onPrepare = [&](const DeviceImageKeys::Key& key) {
+            if (key != late || std::this_thread::get_id() == serving) return;
+            std::unique_lock lock(mutex);
+            preparing = true;
+            changed.notify_all();
+            changed.wait_for(lock, std::chrono::seconds(20), [&] { return finish; });
+        };
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.lazy = true;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        PairReader reader(fixture, service, recorder, 1u);
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, 1u, 0u, 2u))};
+        reader.Choose(0u, 9u);
+        reader.missing = {0u};
+        service.Serve(served, recorder);
+        auto first = fixture.table->HoldRing();
+        reader.Read("first miss of a held ring", 0x1511u);
+        fixture.records[0] = {5u, 0x41u, 960u, true};
+        fixture.write(0u, true);
+        reader.Choose(0u, 10u);
+        service.Serve(served, recorder);
+        auto second = fixture.table->HoldRing();
+        reader.Read("second miss of a held ring", 0x1512u);
+        reader.missing.clear();
+        bool overlapped = false;
+        fixture.resolver->onCommit = [&] {
+            second.reset();
+            std::unique_lock lock(mutex);
+            overlapped = changed.wait_for(lock, std::chrono::seconds(10), [&] { return preparing; });
+        };
+        first.reset();
+        service.Serve(served, recorder);
+        const bool absent = !service.Find(late).has_value();
+        {
+            std::lock_guard lock(mutex);
+            finish = true;
+        }
+        changed.notify_all();
+        Require(overlapped && absent, "the worker did not take the second miss while the serve committed the first");
+        service.Serve(served, recorder);
+        Require(service.Find(late).has_value() && service.Find(Fixture::SamplerHalf(0u, 9u)).has_value(), "a serve left out a missed image or sampler half");
+        Require(service.Find(Fixture::SamplerHalf(0u, 10u)).has_value(), "a serve dropped the sampler half of a miss the worker was still preparing");
+        reader.Read("a miss taken during a serve", 0x1513u);
+        Require(fixture.table->Totals().misses == 2u, "a pair filled from a miss taken during a serve missed again");
+        recorder.FlushDeferredReleases();
+    }
+    std::cout << "sampler halves: a failed serve and a miss taken during a serve keep the missed sampler\n";
 }
 
 void samplerEvictionTests(const Device& device) {
@@ -1384,7 +1500,83 @@ void samplerEvictionTests(const Device& device) {
         Require(fixture.table->Totals().misses == 0u, "a full sampler heap lost a sampler half a served table reads");
         recorder.FlushDeferredReleases();
     }
-    std::cout << "sampler halves: a full key table and a full sampler heap evict idle halves only\n";
+    const auto missUnregistered = [](PairReader& reader, std::span<const std::uint64_t> served, std::uint32_t pc) {
+        for (std::uint32_t record = 0; record < 8u; ++record) reader.Choose(record, record % 4u);
+        reader.service.Serve(served, reader.recorder);
+        reader.Choose(0u, 20u);
+        reader.missing = {0u};
+        reader.Read("unregistered sampler before its miss", pc);
+        reader.missing.clear();
+        reader.service.Serve(served, reader.recorder);
+        reader.Read("unregistered sampler after its miss", pc + 1u);
+        Require(reader.fixture.table->Totals().misses == 1u, "the unregistered sampler did not miss once");
+        Advance(reader.recorder);
+    };
+    for (const bool fullKeys : {true, false}) {
+        const std::string what = fullKeys ? "full key table" : "full sampler heap";
+        Fixture fixture(device, fullKeys ? 64u : DeviceImageKeys::InitialBuckets, fullKeys ? 128u : DeviceImageKeys::MaxBuckets);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        PairReader reader(fixture, service, recorder, 8u);
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, 8u, 0u, 4u))};
+        missUnregistered(reader, served, fullKeys ? 0x1601u : 0x1611u);
+        const std::array<std::uint64_t, 1> idle{service.Register(fixture.PairRegistration(100u, 4u, fullKeys ? 0u : 30u, 4u))};
+        service.Serve(idle, recorder);
+        Advance(recorder);
+        const std::array<std::uint64_t, 2> both{served[0], service.Register(fullKeys ? fixture.PairRegistration(200u, 49u, 0u, 4u) : fixture.PairRegistration(200u, 4u, 100u, 57u))};
+        service.Serve(both, recorder);
+        Require(service.Totals().evicted != 0u, "a " + what + " evicted nothing");
+        Require(service.Find(Fixture::SamplerHalf(0u, 20u)).has_value(), "a " + what + " evicted an unregistered sampler half a served table reads while idle entries were left");
+        reader.Read("unregistered sampler in a " + what, fullKeys ? 0x1603u : 0x1613u);
+        Require(fixture.table->Totals().misses == 1u, "a " + what + " made a served table miss again");
+        recorder.FlushDeferredReleases();
+    }
+    {
+        Fixture fixture(device, 64u, 128u);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        PairReader reader(fixture, service, recorder, 8u);
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, 8u, 0u, 4u))};
+        const std::array<std::uint64_t, 1> idle{service.Register(fixture.PairRegistration(100u, 4u, 20u, 1u))};
+        for (std::uint32_t record = 0; record < 8u; ++record) reader.Choose(record, record == 0u ? 20u : record % 4u);
+        service.Serve(idle, recorder);
+        Advance(recorder);
+        service.Serve(served, recorder);
+        reader.Read("sampler half of an idle table", 0x1631u);
+        Advance(recorder);
+        const std::array<std::uint64_t, 2> both{served[0], service.Register(fixture.PairRegistration(200u, 49u, 0u, 4u))};
+        service.Serve(both, recorder);
+        Require(service.Totals().evicted != 0u && service.Find(Fixture::SamplerHalf(0u, 20u)).has_value(), "a full key table evicted a sampler half that a served table reads and only an idle table registers");
+        reader.Read("sampler half of an idle table in a full key table", 0x1632u);
+        Require(fixture.table->Totals().misses == 0u, "a sampler half that only an idle table registers was missed");
+        recorder.FlushDeferredReleases();
+    }
+    {
+        Fixture fixture(device, 64u, 128u);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        PairReader reader(fixture, service, recorder, 8u);
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, 8u, 0u, 4u))};
+        missUnregistered(reader, served, 0x1621u);
+        const std::array<std::uint64_t, 2> both{served[0], service.Register(fixture.PairRegistration(200u, 52u, 0u, 4u))};
+        service.Serve(both, recorder);
+        Require(service.Totals().evicted == 1u && !service.Find(Fixture::SamplerHalf(0u, 20u)).has_value(), "a key table full of served entries did not give up exactly its one unregistered sampler half");
+        reader.missing = {0u};
+        reader.Read("unregistered sampler given up", 0x1623u);
+        reader.missing.clear();
+        Advance(recorder);
+        service.Serve(served, recorder);
+        Require(service.Find(Fixture::SamplerHalf(0u, 20u)).has_value(), "a sampler half given up by a full key table did not come back after its miss");
+        reader.Read("unregistered sampler back after its miss", 0x1624u);
+        recorder.FlushDeferredReleases();
+    }
+    std::cout << "sampler halves: a full key table and a full sampler heap evict idle halves first and an unregistered half a served table reads last\n";
 }
 
 void serveSubmitTests(const Device& device) {
@@ -1978,6 +2170,12 @@ void driverTests(const Device& device) {
         const auto floatVariant = imageVariant(22u, Interface);
         Require((floatVariant & (Variant::IntegerView | Variant::PointFilter | Variant::Compare)) == 0u, "a 32_FLOAT image half carries sampler variant " + std::to_string(floatVariant));
         Require((imageVariant(22u, compareInterface) & Variant::Compare) != 0u, "the image half of a depth-compare read does not carry the compare variant");
+        auto mismatched = std::make_shared<ShaderRecompiler::BindlessInterface>(ShaderRecompiler::BindlessInterface{Interface, image, modes});
+        mismatched->image.atomic = true;
+        AgcDriver::Graphics::DriverBindlessResolver mismatchedResolver(cached, [&](std::uint64_t) { return mismatched; });
+        const auto mismatchedHalf = mismatchedResolver.Commit(mismatchedResolver.Prepare(Abi::MakeImageKey(GuestDescriptor(block.Surface(5u), GuestBlock::SurfaceSide, 22u), {Interface, Abi::TableSamplerClass, {}})));
+        Require((mismatchedHalf.value.samplerSlot & (Variant::NumericMismatch | Variant::IntegerView)) == Variant::NumericMismatch, "a float view under an integer mode carries sampler variant " + std::to_string(mismatchedHalf.value.samplerSlot));
+        Require(!refusal(mismatchedHalf.value.samplerSlot, black).empty(), "a border S# was accepted for an image half whose view and mode disagree");
         std::cout << "driver sampler halves: every variant bit decides the sampler it should\n";
     }
     {
@@ -2804,6 +3002,7 @@ int main(int argc, char** argv) {
         samplerHalfTests(*device);
         samplerWorkerTests(*device);
         samplerLazyTests(*device);
+        samplerMissTests(*device);
         samplerEvictionTests(*device);
         serveSubmitTests(*device);
         perUseTests(*device);
