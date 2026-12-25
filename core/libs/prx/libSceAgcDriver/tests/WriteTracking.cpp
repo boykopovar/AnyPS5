@@ -452,6 +452,48 @@ void CheckStoredAllSince() {
     }
 }
 
+void CheckScatteredChangedStores() {
+    void* memory = AllocateWatched(3 * Block);
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    const auto second = base + Block;
+    const std::vector<std::byte> original(3 * Block, std::byte{0x11});
+    std::memcpy(memory, original.data(), original.size());
+    CollectWritesUncached(base, 3 * Block);
+    auto current = original;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> expected;
+    const auto change = [&](std::size_t begin, std::size_t end) {
+        std::fill(current.begin() + static_cast<std::ptrdiff_t>(begin), current.begin() + static_cast<std::ptrdiff_t>(end), std::byte{0x22});
+        expected.emplace_back(base + begin, base + end);
+    };
+    for (std::size_t offset = 1; offset + 8 < Block; offset += 3) change(offset, offset + 1);
+    change(Block - 2, Block + 2);
+    change(Block + 40, Block + 48);
+    change(Block + 100, Block + 101);
+    change(2 * Block - 8, 2 * Block - 4);
+    const auto check = [&](const std::string& path, std::uint64_t before) {
+        Require(std::memcmp(memory, current.data(), current.size()) == 0, path + " did not store exactly the changed bytes");
+        Require(!StoredAllSince_nid_no_patch(base, Block, before) && !StoredAllSince_nid_no_patch(base + 100, 3, before), path + " proves coverage of bytes between scattered runs");
+        Require(DriverStoredOver(base, Block, before) && !UnchangedSince(base, Block, before), path + " lost the scattered stores of a block");
+        Require(StoredAllSince_nid_no_patch(second, 2, before) && StoredAllSince_nid_no_patch(second + 40, 8, before) && StoredAllSince_nid_no_patch(second + 100, 1, before) && StoredAllSince_nid_no_patch(second + Block - 8, 4, before), path + " lost the exact coverage of a block with four runs");
+        Require(!StoredAllSince_nid_no_patch(second, 3, before) && !StoredAllSince_nid_no_patch(second + 100, 2, before) && !StoredAllSince_nid_no_patch(second + Block - 9, 5, before), path + " proves coverage of an unchanged byte beside a run");
+        Require(!DriverStoredOver(second + 200, 64, before) && !DriverStoredOver(second + Block, Block, before) && UnchangedSince(second + Block, Block, before), path + " marks bytes it did not store");
+    };
+    auto before = TrackerGeneration();
+    WriteChanged(base, current, original);
+    check("a changed store", before);
+
+    StoreOwnBytes(base, std::span<const std::byte>(original));
+    before = TrackerGeneration();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> stored;
+    WriteChanged(base, current, original, stored);
+    check("a changed store that reports its runs", before);
+    Require(stored == expected, "the reported runs are not the changed bytes");
+
+    before = TrackerGeneration();
+    StoreOwnBytes(base, std::span<const std::byte>(current).first(Block));
+    Require(StoredAllSince_nid_no_patch(base, Block, before), "a whole store after scattered runs does not cover its block");
+}
+
 void CheckSharedBlockProofs() {
     constexpr std::size_t page = 4096;
     void* memory = AllocateWatched(2 * Block);
@@ -3171,6 +3213,289 @@ void CheckAliasAfterConsumedWrite(bool throughFirst) {
 }
 #endif
 
+#ifdef _WIN32
+struct MapperWindow {
+    std::uintptr_t base = 0;
+    std::size_t size = 0;
+
+    MapperWindow() {
+        int error = 0;
+        GuestArena::GuestArenaMapperWindow_nid_no_patch(&base, &size, &error);
+        Require(size != 0, "the AMM window is not reserved: " + std::system_category().message(error));
+    }
+
+    std::uint64_t End() const { return base + size; }
+};
+
+class WindowRange {
+public:
+    static constexpr std::size_t Bytes = 4 * Block;
+
+    explicit WindowRange(std::uint64_t at) : address(at) { Commit(); }
+    ~WindowRange() { Reset(); }
+    WindowRange(const WindowRange&) = delete;
+    WindowRange& operator=(const WindowRange&) = delete;
+
+    std::uint64_t Address() const { return address; }
+    volatile std::uint8_t& operator[](std::size_t offset) const { return reinterpret_cast<volatile std::uint8_t*>(address)[offset]; }
+
+    void Commit() const {
+        GuestArena::GuestArenaCommit_nid_postfix(reinterpret_cast<void*>(address), Bytes, PAGE_READWRITE, Bytes);
+        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(address, Bytes);
+    }
+
+    void Reset() const {
+        GuestArena::GuestArenaReset_nid_postfix(reinterpret_cast<void*>(address), Bytes);
+        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(address, Bytes);
+    }
+
+private:
+    std::uint64_t address;
+};
+
+std::uint64_t CollectNow(std::uint64_t address, std::size_t bytes) {
+    BumpCollectEpoch();
+    return CollectWrites(address, bytes);
+}
+
+void CheckWindowStores() {
+    const MapperWindow window;
+    for (const auto base : {std::uint64_t{window.base}, window.base + window.size / 2, window.End() - WindowRange::Bytes}) {
+        const WindowRange range(base);
+        const auto fresh = CollectNow(base, WindowRange::Bytes);
+        Require(fresh != 0 && Watched(base, WindowRange::Bytes), "committed AMM window memory is not collected");
+        Require(UnchangedSince(base, WindowRange::Bytes, fresh), "AMM window memory nothing wrote reads as changed");
+        const auto stamp = NewestStamp(base, WindowRange::Bytes);
+        Require(stamp != 0 && stamp <= fresh, "committed AMM window memory has no stamp");
+
+        range[Block + 7] = 0x21;
+        const auto written = CollectNow(base, WindowRange::Bytes);
+        Require(written > fresh && CpuWroteSince(base + Block, Block, fresh), "a CPU store into the AMM window was missed");
+        Require(UnchangedSince(base, Block, fresh) && !UnchangedSince(base + Block, Block, fresh) && UnchangedSince(base + 2 * Block, 2 * Block, fresh), "a CPU store into the AMM window did not stamp exactly its block");
+        Require(NewestStamp(base, WindowRange::Bytes) > fresh && NewestStamp(base, Block) == stamp, "a CPU store into the AMM window did not advance exactly its stamp");
+
+        Runs runs;
+        const auto committed = CollectCommittedWrites(base, WindowRange::Bytes, runs);
+        Require(committed != 0 && runs == Runs{{base, base + WindowRange::Bytes}} && UnchangedCommittedSince(runs, committed), "committed AMM window memory reads as changed after its collect");
+        range[3 * Block] = 0x22;
+        Require(CollectNow(base, WindowRange::Bytes) != 0 && !UnchangedCommittedSince(runs, committed), "a CPU store into committed AMM window memory was missed");
+
+        const auto stored = MarkWritten(base + 2 * Block, Block);
+        Require(stored != 0 && StoredAllSince_nid_no_patch(base + 2 * Block, Block, stored - 1), "a driver store into the AMM window is not stamped");
+        Require(!UnchangedSince(base + 2 * Block, Block, stored - 1) && NewestStamp(base, WindowRange::Bytes) == stored, "a driver store into the AMM window did not advance its stamp");
+
+        const auto beforeImport = CollectNow(base, WindowRange::Bytes);
+        Require(ImportWatched(base, WindowRange::Bytes, [&] {
+            range[3 * Block + 4096] = 0x23;
+            return true;
+        }) && Watched(base, WindowRange::Bytes), "an import removed AMM window memory from the write watch");
+        Require(CollectNow(base, WindowRange::Bytes) != 0 && !UnchangedSince(base + 3 * Block, Block, beforeImport), "a CPU store during an AMM window import was missed");
+
+        Unwatch(base + Block, Block);
+        Require(!Watched(base + Block, 4096) && Watched(base, Block) && Watched(base + 2 * Block, 2 * Block), "an unwatched AMM window block did not leave the write watch alone");
+        Require(CollectNow(base, WindowRange::Bytes) == 0, "an unwatched AMM window block is collected");
+        const auto beside = CollectNow(base, Block);
+        const auto driver = TrackerGeneration();
+        Require(MarkWritten(base + Block - 64, 128) == 0 && !UnchangedSince(base, Block, beside), "a driver store across an unwatched AMM window block left its watched neighbour unchanged");
+        Require(NewestStamp(base, Block) > driver, "a driver store across an unwatched AMM window block did not advance its neighbour's stamp");
+        Rewatch(PageSpan(base + Block, Block));
+        Require(Watched(base, WindowRange::Bytes), "a settled AMM window import did not return to the write watch");
+        const auto rewatched = CollectNow(base, WindowRange::Bytes);
+        range[Block] = 0x24;
+        Require(rewatched != 0 && CollectNow(base, WindowRange::Bytes) != 0 && !UnchangedSince(base + Block, Block, rewatched), "a CPU store into rewatched AMM window memory was missed");
+    }
+}
+
+thread_local unsigned windowWalks = 0;
+
+void CountWalk(int point) {
+    if (point == 1) ++windowWalks;
+}
+
+void CheckWindowLastBlock() {
+    const MapperWindow window;
+    const WindowRange range(window.End() - WindowRange::Bytes);
+    const auto last = window.End() - Block;
+    SetObservationHookForTest(&CountWalk);
+    BumpCollectEpoch();
+    const auto collected = CollectWrites(last, Block);
+    Require(collected != 0 && windowWalks == 1, "the last block of the AMM window is not collected");
+    Require(CollectWrites(last, Block) != 0 && windowWalks == 1, "the collect of the last AMM window block was not published");
+    Require(CollectWrites(range.Address(), WindowRange::Bytes) != 0 && windowWalks == 2, "the blocks before the last AMM window block were not collected once");
+    Require(CollectWrites(range.Address(), WindowRange::Bytes) != 0 && windowWalks == 2, "a collect that ends at the AMM window end was not published");
+    SetObservationHookForTest(nullptr);
+    range[WindowRange::Bytes - 1] = 0x31;
+    Require(CollectNow(range.Address(), WindowRange::Bytes) != 0 && !UnchangedSince(last, Block, collected), "a CPU store into the last byte of the AMM window was missed");
+    Require(UnchangedSince(range.Address(), 3 * Block, collected), "a CPU store into the last AMM window block stamped the blocks before it");
+    const auto stored = MarkWritten(window.End() - 4, 4);
+    Require(stored != 0 && NewestStamp(last, Block) == stored && NewestStamp(last, 2 * Block) == stored, "a driver store into the last AMM window bytes did not advance the stamp");
+    Require(MarkWritten(window.End() - 64, 128) == 0 && !UnchangedSince(last, Block, stored), "a driver store across the AMM window end left its last block unchanged");
+    const auto crossed = TrackerGeneration();
+    range[WindowRange::Bytes - 1] = 0x32;
+    Runs written;
+    Require(CollectWrittenBlocks(last, Block, crossed, written) != 0 && written == Runs{{window.End() - 4096, window.End()}}, "a CPU store into the last page of the AMM window is not listed as that page");
+}
+
+void CheckWindowUnmap() {
+    const MapperWindow window;
+    const WindowRange range(window.base);
+    const auto base = range.Address();
+    Runs runs;
+    const auto collected = CollectNow(base, WindowRange::Bytes);
+    const auto committed = CollectCommittedWrites(base, WindowRange::Bytes, runs);
+    Require(collected != 0 && committed != 0 && UnchangedCommittedSince(runs, committed), "committed AMM window memory is not collected");
+    range.Reset();
+    Require(CollectWrites(base, WindowRange::Bytes) == 0 && CollectWritesUncached(base, WindowRange::Bytes) == 0, "AMM window memory unmapped while watched is still collected");
+    range.Commit();
+    Require(CollectNow(base, WindowRange::Bytes) != 0 && !UnchangedSince(base, WindowRange::Bytes, collected) && !UnchangedCommittedSince(runs, committed), "AMM window memory mapped again reads as unchanged");
+    Unwatch(base, WindowRange::Bytes);
+    Require(!Watched(base, Block), "AMM window memory did not leave the write watch");
+    range.Reset();
+    range.Commit();
+    Require(Watched(base, WindowRange::Bytes), "AMM window memory mapped again kept an old exclusion");
+}
+
+void CheckWindowConcurrentWriter() {
+    const MapperWindow window;
+    const WindowRange range(window.End() - WindowRange::Bytes);
+    const auto base = range.Address();
+    std::atomic_ref<std::uint32_t> counter(*reinterpret_cast<std::uint32_t*>(base + 2 * Block + 4096));
+    std::atomic<bool> stop{false};
+    std::thread writer([&] {
+        while (!stop.load(std::memory_order_acquire)) counter.fetch_add(1, std::memory_order_release);
+    });
+    struct Join {
+        std::atomic<bool>& stop;
+        std::thread& writer;
+        ~Join() {
+            stop.store(true, std::memory_order_release);
+            if (writer.joinable()) writer.join();
+        }
+    } join{stop, writer};
+    for (unsigned round = 0; round < 500; ++round) {
+        const auto collected = CollectNow(base, WindowRange::Bytes);
+        Require(collected != 0, "AMM window memory is not collected beside its writer");
+        const auto seen = counter.load(std::memory_order_acquire);
+        while (counter.load(std::memory_order_acquire) == seen) std::this_thread::yield();
+        Require(CollectNow(base, WindowRange::Bytes) != 0 && !UnchangedSince(base + 2 * Block, Block, collected), "a store of a concurrent AMM window writer was missed");
+        Require(UnchangedSince(base, 2 * Block, collected) && UnchangedSince(base + 3 * Block, Block, collected), "a concurrent AMM window writer changed blocks it did not store into");
+    }
+    stop.store(true, std::memory_order_release);
+    writer.join();
+    const auto settled = CollectNow(base, WindowRange::Bytes);
+    Require(CollectNow(base, WindowRange::Bytes) != 0 && UnchangedSince(base, WindowRange::Bytes, settled), "AMM window memory reads as changed after its writer stopped");
+}
+
+void CheckWindowDirectViews() {
+    const MapperWindow window;
+    const std::uint64_t first = window.base;
+    const auto second = first + 64 * Block;
+    struct Views {
+        std::array<std::uint64_t, 2> addresses;
+        HANDLE section;
+        ~Views() {
+            for (const auto address : addresses) GuestArena::GuestArenaReset_nid_postfix(reinterpret_cast<void*>(address), WindowRange::Bytes);
+            if (section == nullptr) return;
+            GuestArena::GuestArenaForgetSection_nid_postfix(section);
+            CloseHandle(section);
+        }
+    } views{{first, second}, CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, WindowRange::Bytes, nullptr)};
+    Require(views.section != nullptr, "cannot create the AMM window backing");
+    const auto map = [&](std::uint64_t address) {
+        GuestArena::GuestArenaMapDirect_nid_postfix(reinterpret_cast<void*>(address), WindowRange::Bytes, views.section, 0, PAGE_READWRITE);
+        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(address, WindowRange::Bytes);
+        Require(Watched(address, WindowRange::Bytes), "a direct memory view in the AMM window is not watched");
+    };
+    map(first);
+    const auto alone = CollectNow(first, WindowRange::Bytes);
+    *reinterpret_cast<volatile std::uint8_t*>(first + 3 * Block) = 0x61;
+    Require(alone != 0 && CollectNow(first, WindowRange::Bytes) != 0 && !UnchangedSince(first + 3 * Block, Block, alone) && UnchangedSince(first, 3 * Block, alone), "a CPU store into a direct memory view in the AMM window did not stamp exactly its block");
+    map(second);
+    const auto shared = CollectNow(second, WindowRange::Bytes);
+    Require(shared != 0 && UnchangedSince(second, WindowRange::Bytes, shared), "a second AMM window view of direct memory is not collected");
+    *reinterpret_cast<volatile std::uint8_t*>(first + 0x5000) = 0x62;
+    Require(CollectNow(second, WindowRange::Bytes) != 0 && !UnchangedSince(second, Block, shared), "a CPU store through one AMM window view of direct memory was missed at the other");
+}
+
+const WindowRange* resetOnCompare = nullptr;
+
+void ResetCompared(std::uint64_t, std::size_t) {
+    if (resetOnCompare != nullptr) resetOnCompare->Reset();
+    resetOnCompare = nullptr;
+}
+
+void CheckWindowCompare() {
+    const MapperWindow window;
+    const WindowRange range(window.base);
+    std::vector<std::byte> expected(2 * Block, std::byte{0x40});
+    const auto at = range.Address() + Block;
+    std::memset(reinterpret_cast<void*>(range.Address()), 0x40, WindowRange::Bytes);
+    Require(CompareMapped(at, expected) == Compare::Equal, "equal AMM window bytes compare unequal");
+    range[2 * Block + 5] = 0x41;
+    Require(CompareMapped(at, expected) == Compare::Differs, "a compare missed an AMM window store");
+    range[2 * Block + 5] = 0x40;
+    resetOnCompare = &range;
+    SetCompareMappedHook(&ResetCompared);
+    const auto raced = CompareMapped(at, expected);
+    SetCompareMappedHook(nullptr);
+    Require(resetOnCompare == nullptr && raced == Compare::Unmapped, "AMM window memory unmapped during its compare was not reported unmapped");
+}
+
+void CheckWindowBesideArena() {
+    constexpr std::uint64_t LeafBytes = std::uint64_t{1} << 32;
+    const MapperWindow window;
+    std::uintptr_t arena = 0;
+    std::size_t arenaBytes = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&arena, &arenaBytes);
+    const auto arenaEnd = std::uint64_t{arena} + arenaBytes;
+    Require((arenaBytes - 1) / LeafBytes < (window.base - arena) / LeafBytes, "the arena and the AMM window share a tracking leaf");
+    Runs written;
+    for (const auto outside : {arenaEnd, arenaEnd + (((window.base - arenaEnd) / 2) & ~(std::uint64_t{Block} - 1)), std::uint64_t{window.base} - Block, window.End()}) {
+        const auto before = NewestStamp(outside, Block);
+        Rewatch(PageSpan(outside, Block));
+        Require(!Watched(outside, 1) && CollectWritesUncached(outside, Block) == 0 && CollectWrittenBlocks(outside, Block, 1, written) == 0, "memory outside the arena and the AMM window is tracked");
+        Require(MarkWritten(outside, Block) == 0 && NewestStamp(outside, Block) > before, "a driver store outside the arena and the AMM window is not noted");
+    }
+    for (const auto edge : {arenaEnd, std::uint64_t{window.base}, window.End()}) Require(!Watched(edge - 4096, 8192) && CollectWrittenBlocks(edge - 4096, 8192, 1, written) == 0, "a range across an end of the arena or the AMM window is tracked");
+    Require(!Watched(arenaEnd - 4096, window.base - arenaEnd + 8192), "a range from the arena into the AMM window is watched");
+
+    const WindowRange range(window.base);
+    const auto top = GuestArena::GuestArenaHighestFree_nid_no_patch(Block, Block);
+    auto* memory = static_cast<volatile std::uint8_t*>(GuestArena::GuestArenaAllocateAtOrAbove_nid_postfix(top, Block, Block));
+    Require(memory != nullptr, "cannot reserve the last free arena block");
+    const auto below = reinterpret_cast<std::uint64_t>(memory);
+    GuestArena::GuestArenaCommit_nid_postfix(reinterpret_cast<void*>(below), Block, PAGE_READWRITE, Block);
+    const auto collectBoth = [&] {
+        BumpCollectEpoch();
+        const auto first = CollectWrites(below, Block);
+        const auto second = CollectWrites(range.Address(), Block);
+        Require(first != 0 && second != 0, "the arena and the AMM window are not collected beside each other");
+        return second;
+    };
+    const auto collected = collectBoth();
+    range[0] = 0x51;
+    const auto stored = collectBoth();
+    Require(!UnchangedSince(range.Address(), Block, collected) && UnchangedSince(below, Block, collected), "a store into the first AMM window block did not stamp exactly it");
+    memory[Block - 1] = 0x52;
+    collectBoth();
+    Require(!UnchangedSince(below, Block, stored) && UnchangedSince(range.Address(), Block, stored), "a store into the last free arena block did not stamp exactly it");
+    GuestArena::GuestArenaReset_nid_postfix(reinterpret_cast<void*>(below), Block);
+    GuestArena::GuestArenaRelease_nid_postfix(reinterpret_cast<void*>(below), Block);
+}
+
+void CheckMapperWindow(std::string_view part) {
+    SetCollectPrefetch(false);
+    if (part == "stores") CheckWindowStores();
+    else if (part == "last-block") CheckWindowLastBlock();
+    else if (part == "unmap") CheckWindowUnmap();
+    else if (part == "concurrent-writer") CheckWindowConcurrentWriter();
+    else if (part == "direct-views") CheckWindowDirectViews();
+    else if (part == "compare") CheckWindowCompare();
+    else if (part == "beside-arena") CheckWindowBesideArena();
+    else Require(false, "unknown AMM window check");
+}
+#endif
+
 int main(int argc, char** argv) {
     try {
 #ifdef _WIN32
@@ -3182,6 +3507,13 @@ int main(int argc, char** argv) {
             std::cout << "no write watching: skipped\n";
             return 77;
         }
+#ifdef _WIN32
+        if (argc == 3 && std::string_view(argv[1]) == "--mapper-window") {
+            CheckMapperWindow(argv[2]);
+            std::cout << "AMM window " << argv[2] << " test passed\n";
+            return 0;
+        }
+#endif
         if (argc == 2 && std::string_view(argv[1]) == "--alias-after-consume") {
 #if defined(__linux__)
             if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
@@ -3272,6 +3604,7 @@ int main(int argc, char** argv) {
 #endif
         CheckRepeatedNeighbourStores();
         CheckStoredAllSince();
+        CheckScatteredChangedStores();
         CheckSharedBlockProofs();
         CheckRepeatedPossibleStores();
         CheckOwnStore();

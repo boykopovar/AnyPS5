@@ -1,3 +1,5 @@
+import io
+import os
 import sys
 from datetime import datetime, timezone
 import subprocess
@@ -470,6 +472,78 @@ class TimestampTests(unittest.TestCase):
 
 
 class MainTests(unittest.TestCase):
+    def test_output_below_a_file_is_rejected_before_the_estimate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            parent = root / "not-a-directory"
+            parent.write_bytes(b"x")
+            output = parent / "progress.json"
+            with patch.object(progress_prs, "estimate") as estimate, \
+                    patch("sys.stderr", io.StringIO()) as errors, self.assertRaises(SystemExit) as raised:
+                progress_prs.main(["--output", str(output)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(str(output), errors.getvalue())
+            self.assertIn(str(parent), errors.getvalue())
+            self.assertNotIn("Traceback", errors.getvalue())
+            estimate.assert_not_called()
+
+    def test_output_stat_error_is_a_usage_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "progress.json"
+            with patch.object(Path, "lstat", side_effect=OSError(36, "File name too long")), \
+                    patch.object(progress_prs, "estimate") as estimate, \
+                    patch("sys.stderr", io.StringIO()) as errors, self.assertRaises(SystemExit) as raised:
+                progress_prs.main(["--output", str(output)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(str(output), errors.getvalue())
+            self.assertIn("File name too long", errors.getvalue())
+            self.assertNotIn("Traceback", errors.getvalue())
+            estimate.assert_not_called()
+
+    def test_write_error_is_named_after_the_estimate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "progress.json"
+            with patch.object(progress_prs, "estimate", return_value={"available": True}) as estimate, \
+                    patch.object(Path, "write_text", side_effect=OSError(13, "Permission denied")), \
+                    patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()) as errors, \
+                    self.assertRaises(SystemExit) as raised:
+                progress_prs.main(["--output", str(output)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(str(output), errors.getvalue())
+            self.assertIn("Permission denied", errors.getvalue())
+            estimate.assert_called_once()
+
+    def test_dangling_output_symlink_is_treated_as_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "progress.json"
+            output.write_bytes(b"old")
+            original_stat = Path.stat
+
+            def stat(path, *, follow_symlinks=True):
+                if path == output and follow_symlinks:
+                    raise FileNotFoundError(2, "No such file or directory")
+                return original_stat(path, follow_symlinks=follow_symlinks)
+
+            with patch.object(Path, "stat", stat), \
+                    patch.object(progress_prs, "estimate", return_value={"available": True}) as estimate, \
+                    patch("sys.stdout", io.StringIO()):
+                code = progress_prs.main(["--output", str(output)])
+            self.assertEqual(code, 0)
+            estimate.assert_called_once()
+
+    def test_directory_creation_error_is_named_after_the_estimate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "nested" / "progress.json"
+            with patch.object(Path, "mkdir", side_effect=OSError(13, "Permission denied")), \
+                    patch.object(progress_prs, "estimate", return_value={"available": True}) as estimate, \
+                    patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()) as errors, \
+                    self.assertRaises(SystemExit) as raised:
+                progress_prs.main(["--output", str(output)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(str(output), errors.getvalue())
+            self.assertIn("Permission denied", errors.getvalue())
+            estimate.assert_called_once()
+
     def test_a_directory_output_is_rejected_before_the_estimate(self):
         with tempfile.TemporaryDirectory() as directory:
             with patch.object(progress_prs, "estimate") as estimate, \
@@ -477,6 +551,73 @@ class MainTests(unittest.TestCase):
                 progress_prs.main(["--output", directory])
             self.assertEqual(raised.exception.code, 2)
             estimate.assert_not_called()
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def run_closed(self, available):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        output = Path(directory.name) / "progress.json"
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        stream = os.fdopen(write_fd, "w", encoding="utf-8")
+        try:
+            with patch.object(progress_prs, "estimate", return_value={"available": available}), \
+                    patch.object(sys, "stdout", stream):
+                return progress_prs.main(["--root", str(Path(directory.name)), "--output", str(output)])
+        finally:
+            stream.close()
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        for available, expected in ((True, 0), (False, 1)):
+            with self.subTest(available=available):
+                self.assertEqual(self.run_closed(available), expected)
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = progress_prs.sys.stdout
+        try:
+            progress_prs.sys.stdout = None
+            progress_prs.write_stdout("output")
+        finally:
+            progress_prs.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = progress_prs.sys.stdout
+        try:
+            broken = BrokenPipe()
+            progress_prs.sys.stdout = broken
+            with patch.object(progress_prs.os, "open", side_effect=OSError(24, "too many open files")):
+                progress_prs.write_stdout("output")
+            self.assertIsNot(progress_prs.sys.stdout, broken)
+            progress_prs.sys.stdout.flush()
+        finally:
+            progress_prs.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = progress_prs.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            progress_prs.sys.stdout = broken
+            with patch.object(progress_prs.os, "open", return_value=devnull), \
+                    patch.object(progress_prs.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                progress_prs.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(progress_prs.sys.stdout, broken)
+            progress_prs.sys.stdout.flush()
+        finally:
+            progress_prs.sys.stdout = original
 
 
 if __name__ == "__main__":

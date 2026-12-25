@@ -175,6 +175,8 @@ static int TestOfflineRequest(bool asynchronous, bool queued) {
         Require(sceHttp2GetStatusCode(invalid, &status) == InvalidId && status == 123);
     }
     if (asynchronous) {
+        auto* const unreadable = reinterpret_cast<Http2AsyncOption*>(std::uintptr_t{0x1000});
+        Require(sceHttp2SendRequestAsync(request, nullptr, 0, unreadable, nullptr) == InvalidValue);
         Require(sceHttp2SendRequestAsync(request, nullptr, 0, queued ? &option : nullptr, nullptr) == 0);
         if (queued) {
             KernelEvent event{};
@@ -185,6 +187,7 @@ static int TestOfflineRequest(bool asynchronous, bool queued) {
         Http2AsyncResult result{};
         Require(sceHttp2WaitAsync(request, &result, nullptr, nullptr) == 0);
         Require(result.req_id == request && result.event_type == 0 && result.result == networkError);
+        Require(sceHttp2ReadDataAsync(request, nullptr, 0, unreadable, nullptr) == InvalidValue);
     } else {
         Require(sceHttp2SendRequest(request, nullptr, 0) == networkError);
     }
@@ -424,7 +427,8 @@ int main(int argc, char** argv) {
         Http2AsyncOption bad_option = option;
         bad_option.equeue = -1;
         Require(sceHttp2SendRequestAsync(failed, nullptr, 0, &bad_option, nullptr) == 0);
-        Require(Throws([&] { sceHttp2WaitAsync(failed, &result, nullptr, nullptr); }));
+        Require(sceHttp2WaitAsync(failed, &result, nullptr, nullptr) == 0);
+        Require(result.req_id == failed && result.result == static_cast<int>(0x80431063));
         Require(sceHttp2SendRequestAsync(failed, nullptr, 0, nullptr, nullptr) == 0);
         std::uint32_t zero_timeout = 0;
         Http2AsyncResult polled{};

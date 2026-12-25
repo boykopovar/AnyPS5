@@ -34,7 +34,9 @@ namespace {
 
 std::atomic<void (*)(std::uint64_t, std::uint64_t)> bufferWaitObserver = nullptr;
 
-constexpr std::uint32_t VideoPitchAlignment = 256;
+constexpr std::uint32_t Ps5VideoPitchAlignment = 256;
+constexpr std::uint32_t Ps4VideoPitchAlignment = 64;
+constexpr std::uint32_t VideoBufferPitchAlignment = std::max(Ps5VideoPitchAlignment, Ps4VideoPitchAlignment);
 constexpr std::uint32_t VideoHeightAlignment = 16;
 constexpr std::uint32_t VideoBufferAlignment = 0x100;
 constexpr std::uint32_t AudioBufferAlignment = 0x10;
@@ -43,6 +45,7 @@ constexpr std::uint32_t AudioMaxChannels = 8;
 constexpr std::uint32_t VideoDecodeAheadFrames = 4;
 constexpr std::uint32_t UnsyncedVideoDecodeAheadFrames = 12;
 constexpr std::uint32_t VideoHeldFrames = 4;
+constexpr std::uint64_t LoopVideoTailToleranceMs = 100;
 constexpr std::size_t VideoPacketLimit = 30;
 constexpr std::size_t AudioPacketLimit = 8;
 constexpr std::size_t AudioOnlyPacketLimit = 30;
@@ -306,7 +309,7 @@ public:
                 decoder.stream = next.stream;
                 return true;
             }
-            if (decoder.video && (AlignUp(static_cast<std::uint32_t>(parameters->width), VideoPitchAlignment) > pitch || AlignUp(static_cast<std::uint32_t>(parameters->height), VideoHeightAlignment) > bufferHeight)) return false;
+            if (decoder.video && (AlignUp(static_cast<std::uint32_t>(parameters->width), VideoBufferPitchAlignment) > bufferPitch || AlignUp(static_cast<std::uint32_t>(parameters->height), VideoHeightAlignment) > bufferHeight)) return false;
             if (!decoder.video && (parameters->ch_layout.nb_channels <= 0 || parameters->ch_layout.nb_channels > static_cast<int>(AudioMaxChannels))) return false;
             decoder.switchTo = next.stream;
             if (!reposition) reposition = Reposition{clockMillis(), false};
@@ -621,6 +624,20 @@ private:
         return true;
     }
 
+    bool loopsBeforeVideoEnds(const Frame& next) const {
+        if (!next.seamless || next.epoch <= clockEpoch || clockEpoch < minEpoch || video.stream < 0 || !followsClockLocked()) return false;
+        const auto endsLater = [&](std::uint64_t end) { return presentationClock.Now() + static_cast<double>(LoopVideoTailToleranceMs) < static_cast<double>(end); };
+        const auto& frames = video.frames;
+        const bool decoderAdvances = !video.free.empty() || (frames.size() > 1 && frames[0].epoch == clockEpoch && frames[1].epoch == clockEpoch);
+        if (video.epoch < next.epoch && decoderAdvances) {
+            const auto entry = std::ranges::find(streams, video.stream.load(), &StreamEntry::stream);
+            return entry == streams.end() || entry->info.duration == 0 || endsLater(entry->info.duration);
+        }
+        const auto queued = std::find_if(frames.rbegin(), frames.rend(), [&](const Frame& frame) { return frame.epoch == clockEpoch; });
+        const Frame* last = queued != frames.rend() ? &*queued : video.current ? &*video.current : nullptr;
+        return last && last->epoch == clockEpoch && endsLater(last->info.timestamp + frameDuration());
+    }
+
     bool takeAudio(AvPlayerFrameInfoEx& info) {
         if (!started || paused || audio.stream < 0 || speed != NormalSpeed || (reposition && reposition->announce)) return false;
         auto& frames = audio.frames;
@@ -629,6 +646,7 @@ private:
             reconcileExhaustedAudioClock();
             return false;
         }
+        if (loopsBeforeVideoEnds(frames.front())) return false;
         if (holdForLoopWarning(frames.front().epoch)) return false;
         const auto epoch = frames.front().epoch;
         const bool unsynced = syncMode != SyncModeDefault;
@@ -645,6 +663,10 @@ private:
         if (shouldRebase) presentationClock.Rebase(timestamp);
         if (exhausted) markAudioClockReconciled();
         return true;
+    }
+
+    std::uint32_t videoPitch(std::uint32_t width) const {
+        return AlignUp(width, settings.ps4Process ? Ps4VideoPitchAlignment : Ps5VideoPitchAlignment);
     }
 
     AvPlayerStreamInfo createStreamInfo(const AVStream& stream, std::optional<float> avcAspect) const {
@@ -677,7 +699,7 @@ private:
             auto& picture = info.details.video;
             const auto width = static_cast<std::uint32_t>(parameters->width);
             const auto height = static_cast<std::uint32_t>(parameters->height);
-            const auto streamPitch = AlignUp(width, VideoPitchAlignment);
+            const auto streamPitch = videoPitch(width);
             picture.width = basic.details.video.width;
             picture.height = basic.details.video.height;
             picture.aspect_ratio = basic.details.video.aspect_ratio;
@@ -725,7 +747,7 @@ private:
         std::uint32_t alignment = 0;
         if (decoder.video) {
             if (decoder.context->width <= 0 || decoder.context->height <= 0) return SCE_AVPLAYER_ERROR_NOT_SUPPORTED;
-            const std::uint64_t alignedPitch = AlignUp64(static_cast<std::uint32_t>(decoder.context->width), VideoPitchAlignment);
+            const std::uint64_t alignedPitch = AlignUp64(static_cast<std::uint32_t>(decoder.context->width), VideoBufferPitchAlignment);
             const std::uint64_t alignedHeight = AlignUp64(static_cast<std::uint32_t>(decoder.context->height), VideoHeightAlignment);
             if (alignedPitch > std::numeric_limits<std::uint32_t>::max() ||
                 alignedHeight > std::numeric_limits<std::uint32_t>::max() ||
@@ -736,7 +758,7 @@ private:
             if (pixels > std::numeric_limits<std::uint64_t>::max() / 3 || pixels * 3 / 2 > std::numeric_limits<std::uint32_t>::max()) {
                 return SCE_AVPLAYER_ERROR_NOT_SUPPORTED;
             }
-            pitch = static_cast<std::uint32_t>(alignedPitch);
+            bufferPitch = static_cast<std::uint32_t>(alignedPitch);
             bufferHeight = static_cast<std::uint32_t>(alignedHeight);
             decoder.bufferSize = static_cast<std::uint32_t>(pixels * 3 / 2);
             count = settings.videoBuffers;
@@ -1126,15 +1148,18 @@ private:
         }
         const auto width = static_cast<std::uint32_t>(frame.width);
         const auto height = static_cast<std::uint32_t>(frame.height);
-        if (AlignUp64(width, VideoPitchAlignment) > pitch || AlignUp64(height, VideoHeightAlignment) > bufferHeight) {
-            APS5_LOG_ERR("Video frame %ux%u exceeds the %ux%u output buffers", width, height, pitch, bufferHeight);
+        if (AlignUp64(width, VideoBufferPitchAlignment) > bufferPitch || AlignUp64(height, VideoHeightAlignment) > bufferHeight) {
+            APS5_LOG_ERR("Video frame %ux%u exceeds the %ux%u output buffers", width, height, bufferPitch, bufferHeight);
             events.OnError();
             return false;
         }
+        const auto pitch = videoPitch(width);
+        const auto alignedHeight = AlignUp(height, VideoHeightAlignment);
         std::uint8_t* buffer = nullptr;
         if (const auto acquired = acquireBuffer(decoder, epoch, buffer); acquired != Acquire::Buffer) return acquired == Acquire::Stale;
-        auto* chroma = buffer + static_cast<std::size_t>(pitch) * bufferHeight;
-        scaler = sws_getCachedContext(scaler, frame.width, frame.height, static_cast<AVPixelFormat>(frame.format), frame.width, frame.height, AV_PIX_FMT_NV12, SWS_BILINEAR, nullptr, nullptr, nullptr);
+        auto* chroma = buffer + static_cast<std::size_t>(pitch) * alignedHeight;
+        const auto samples = frame.format == AV_PIX_FMT_YUVJ420P ? AV_PIX_FMT_YUV420P : static_cast<AVPixelFormat>(frame.format);
+        scaler = sws_getCachedContext(scaler, frame.width, frame.height, samples, frame.width, frame.height, AV_PIX_FMT_NV12, SWS_BILINEAR, nullptr, nullptr, nullptr);
         std::uint8_t* planes[4] = {buffer, chroma, nullptr, nullptr};
         const int strides[4] = {static_cast<int>(pitch), static_cast<int>(pitch), 0, 0};
         if (!scaler || sws_scale(scaler, frame.data, frame.linesize, 0, frame.height, planes, strides) < 0) {
@@ -1144,12 +1169,11 @@ private:
             return false;
         }
         const auto chromaHeight = (height + 1) / 2;
-        for (std::uint32_t row = height; row < bufferHeight; ++row) std::memcpy(buffer + static_cast<std::size_t>(row) * pitch, buffer + static_cast<std::size_t>(height - 1) * pitch, pitch);
-        for (std::uint32_t row = chromaHeight; row < bufferHeight / 2; ++row) std::memcpy(chroma + static_cast<std::size_t>(row) * pitch, chroma + static_cast<std::size_t>(chromaHeight - 1) * pitch, pitch);
+        for (std::uint32_t row = height; row < alignedHeight; ++row) std::memcpy(buffer + static_cast<std::size_t>(row) * pitch, buffer + static_cast<std::size_t>(height - 1) * pitch, pitch);
+        for (std::uint32_t row = chromaHeight; row < alignedHeight / 2; ++row) std::memcpy(chroma + static_cast<std::size_t>(row) * pitch, chroma + static_cast<std::size_t>(chromaHeight - 1) * pitch, pitch);
         Frame output{buffer, {}, epoch, seamless};
         auto& info = output.info;
         const auto alignedWidth = AlignUp(width, VideoHeightAlignment);
-        const auto alignedHeight = AlignUp(height, VideoHeightAlignment);
         info.p_data = buffer;
         info.timestamp = timestamp;
         info.details.video.width = alignedWidth;
@@ -1180,10 +1204,12 @@ private:
         }
         std::uint64_t epoch = 0;
         std::uint64_t skipBefore = 0;
+        bool seamless = false;
         {
             std::lock_guard lock(mutex);
             epoch = decoder.epoch;
             skipBefore = decoder.skipBefore;
+            seamless = decoder.seamless;
         }
         int firstSample = 0;
         if (skipBefore > timestamp) {
@@ -1218,7 +1244,7 @@ private:
             if (const auto acquired = acquireBuffer(decoder, epoch, buffer); acquired != Acquire::Buffer) return acquired == Acquire::Stale;
             const auto size = static_cast<std::uint32_t>(samples * channels * static_cast<int>(sizeof(std::int16_t)));
             std::memcpy(buffer, sampleBuffer.data() + static_cast<std::size_t>(offset) * static_cast<std::size_t>(channels), size);
-            Frame chunk{buffer, {}, epoch, false};
+            Frame chunk{buffer, {}, epoch, seamless};
             chunk.info.p_data = buffer;
             chunk.info.timestamp = timestamp + static_cast<std::uint64_t>(offset) * 1000 / static_cast<std::uint64_t>(frame.sample_rate);
             chunk.info.details.audio.channel_count = static_cast<std::uint16_t>(channels);
@@ -1278,7 +1304,7 @@ private:
     std::uint64_t lastPresented = 0;
     Clock presentationClock;
 
-    std::uint32_t pitch = 0;
+    std::uint32_t bufferPitch = 0;
     std::uint32_t bufferHeight = 0;
     SwsContext* scaler = nullptr;
     SwrContext* resampler = nullptr;
