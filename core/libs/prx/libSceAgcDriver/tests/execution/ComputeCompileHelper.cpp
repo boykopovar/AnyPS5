@@ -75,6 +75,8 @@ constexpr const char* FailingHelperOutput = "compute compile helper test: a line
 constexpr int FailingHelperCode = 0x2a;
 constexpr const char* HelperStartupLine = "compute compile helper test: a startup line before the helper's own error";
 
+constexpr std::array<const char*, 4> InheritedSwitches{"APS5_BINDLESS_IMAGES", "APS5_RUNTIME_DESCRIPTOR_FIELDS", "APS5_COMPUTE_COMPILE_HELPER", "APS5_PIPELINE_STATS"};
+
 std::filesystem::path WithSuffix(const std::filesystem::path& path, const char* suffix) {
     auto result = path;
     result += suffix;
@@ -121,6 +123,14 @@ int FailAsHelper(const std::filesystem::path& capturePath) {
     if (mode == "sleep") {
         WriteProcessId(capturePath);
         std::this_thread::sleep_for(30s);
+        return 0;
+    }
+    if (mode == "switches") {
+        std::ofstream values(WithSuffix(capturePath, ".switches"), std::ios::binary);
+        for (const char* name : InheritedSwitches) {
+            const char* value = std::getenv(name);
+            values << (value != nullptr ? value : "unset") << '\n';
+        }
         return 0;
     }
     if (mode == "hold") {
@@ -176,6 +186,36 @@ int CheckFailingHelperReason(const char* self) {
     Require(error.find(FailingHelperMessage) != std::string::npos, "the helper failure does not carry the helper's stderr: " + error);
     Require(error.find(FailingHelperOutput) != std::string::npos, "the helper failure does not carry what the helper printed to its standard output: " + error);
     std::cout << "compute compile helper failure reason: " << error << '\n';
+    return 0;
+}
+
+int CheckHelperInheritsDeviceSwitches(const char* self) {
+    const auto helper = std::filesystem::absolute(self);
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-compute-helper-switches-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(directory);
+    const auto capture = directory / "capture.aps5cp";
+    std::ofstream(capture, std::ios::binary) << "switches\n";
+    for (const char* name : InheritedSwitches) {
+#ifdef _WIN32
+        Require(_putenv_s(name, "1") == 0, std::string("could not set ") + name);
+#else
+        Require(setenv(name, "1", 1) == 0, std::string("could not set ") + name);
+#endif
+    }
+    std::string error;
+    const bool ran = AgcDriver::VulkanDevice::RunComputeCompileHelperProcess(helper, capture, directory / "capture.vkcache", error);
+    std::vector<std::string> values;
+    {
+        std::ifstream stream(WithSuffix(capture, ".switches"), std::ios::binary);
+        for (std::string line; std::getline(stream, line);) values.push_back(line);
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(directory, ignored);
+    Require(ran && values.size() == InheritedSwitches.size(), "the helper did not report its switches: " + error);
+    Require(values[0] == "1" && values[1] == "1", "the helper did not inherit the switches that select its device's descriptor limits, so it could describe another device than its parent");
+    Require(values[2] == "unset", "the helper inherited the setting that starts helpers");
+    Require(values[3] == "unset", "the helper inherited the setting that captures pipeline statistics");
+    std::cout << "compute compile helper inherits the switches that select its device\n";
     return 0;
 }
 
@@ -1147,6 +1187,7 @@ int main(int argc, char** argv) {
     }
     try {
         if (argc == 2 && std::strcmp(argv[1], "--inherit") == 0) return CheckHelperInheritsOnlyItsOutput(argv[0]);
+        if (argc == 2 && std::strcmp(argv[1], "--device-switches") == 0) return CheckHelperInheritsDeviceSwitches(argv[0]);
         if (argc == 2 && std::strcmp(argv[1], "--failing-helper") == 0) return CheckFailingHelperReason(argv[0]);
         if (argc == 2 && std::strcmp(argv[1], "--silent-helper") == 0) return CheckSilentHelperRunsOnceMore(argv[0]);
         if (argc == 2 && std::strcmp(argv[1], "--scheduler") == 0) return CheckHelperScheduler();
@@ -1188,6 +1229,7 @@ int main(int argc, char** argv) {
         const auto helperCount = device->ComputePipelinesCompiledByHelper();
         const bool cacheControl = device->PipelineCreationCacheControl();
         AgcDriver::VulkanDevice compiler(AgcDriver::VulkanDevice::CompileOnly{});
+        Require(compiler.Target().descriptorLimits == device->Target().descriptorLimits && compiler.Target().bindlessImages == device->Target().bindlessImages, "the helper's kind of device describes other descriptor limits than the device that starts it");
         const auto capture = compiler.DescribeComputePipeline(compiled, true);
         const auto first = compiler.ReplayComputePipeline(capture, {}, false, true, true);
         const bool cacheHeader = first.cache.size() >= 32u;
