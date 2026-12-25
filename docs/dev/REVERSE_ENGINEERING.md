@@ -250,4 +250,9 @@ unimplemented. Rerun startup to confirm whether the original failure is gone.
   even when no code symbols were found.
 - `python3 tools/nid_names.py --from-file symbols.txt --json` computes NIDs for a UTF-8 list without a database.
   Put one symbol name per nonempty line. Repeat `--from-file` for several files or pass `--from-file -` to read stdin.
+- `tools/sce_error.py <query>` looks up the SCE error codes defined in `core/libs/prx`. A query is a hexadecimal code,
+  a signed decimal code or part of a name: `python3 tools/sce_error.py 0x80020016`,
+  `python3 tools/sce_error.py EINVAL --library libkernel`.
+  An unknown code lists the libraries that use its facility. `--facilities` lists every facility, and `--conflicts` lists
+  names with more than one code and codes with more than one name in a library. Add `--json` for machine-readable output.
 - `tools/inspect_self.py <input>` prints the SELF record and inner ELF header metadata as JSON. It does not validate a conversion or decrypt segments.

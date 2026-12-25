@@ -400,11 +400,12 @@ public:
         bool changed = true;
         while (changed) {
             changed = fold();
-            changed |= prune();
+            if (!controlFlowSettled) changed |= prune();
             changed |= propagateCopies();
             if (!changed) {
                 removeUnreachableBlocks();
                 changed = mergeSinglePredecessorBlocks();
+                controlFlowSettled &= !changed;
             }
             if (!changed) {
                 shareConstants();
@@ -550,6 +551,7 @@ private:
     bool fold() {
         bool changed = false;
         bool function = false;
+        std::size_t decided = 0;
         IdTable<std::pair<std::uint32_t, std::uint32_t>> extracts;
         extracts.Reset(bound);
         IdTable<std::uint32_t> bitcasts;
@@ -562,6 +564,7 @@ private:
             if (op == spv::OpFunction) function = true;
             if (op == spv::OpFunctionEnd) function = false;
             if (!function) continue;
+            if ((op == spv::OpBranchConditional || op == spv::OpSwitch) && value(instruction.at(1)).has_value()) ++decided;
             if ((op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain) && instruction.size() == 5u && privateTables.contains(instruction[3])) {
                 if (const auto index = value(instruction[4])) constPointers.emplace(instruction[2], std::pair{privateTables.at(instruction[3]), *index});
             }
@@ -649,6 +652,10 @@ private:
             instruction.clear();
             changed = true;
         }
+        if (decided != decidedBranches) {
+            decidedBranches = decided;
+            controlFlowSettled = false;
+        }
         return changed;
     }
 
@@ -697,6 +704,7 @@ private:
         loopMerges.Reset(bound);
         std::map<std::uint32_t, std::uint32_t> continueHeaders;
         std::size_t selectionProofBudget = instructions.size();
+        bool selectionProofsComplete = true;
         for (const auto& [label, indices] : blocks) {
             selectionProofBudget += instructions[indices.back()].size();
             for (const auto index : indices) {
@@ -711,7 +719,10 @@ private:
             }
         }
         const auto chargeSelectionProof = [&](std::size_t cost) {
-            if (cost > selectionProofBudget) return false;
+            if (cost > selectionProofBudget) {
+                selectionProofsComplete = false;
+                return false;
+            }
             selectionProofBudget -= cost;
             return true;
         };
@@ -873,6 +884,7 @@ private:
                 changed = true;
             }
         }
+        controlFlowSettled = !changed && selectionProofsComplete;
         return changed;
     }
 
@@ -1296,6 +1308,8 @@ private:
     std::vector<Instruction> constants;
     IdOnlyExtInstImports extInstImports;
     std::uint32_t bound = 0;
+    std::size_t decidedBranches = 0;
+    bool controlFlowSettled = false;
     IdTable<ScalarType> types;
     IdTable<std::uint32_t> values;
     IdTable<std::uint32_t> resultTypes;

@@ -685,6 +685,10 @@ bool BufferPool::evictOldestImage(std::vector<BufferAllocation>& evicted) {
     return true;
 }
 
+VkDeviceSize ReleaseRetainedImageMemory(const Context& context, VkDeviceSize bytes) {
+    return context.bufferPool != nullptr ? context.bufferPool->ReleaseRetainedImages(bytes) : 0;
+}
+
 VkDeviceSize BufferPool::RetainedFloor() {
 #ifdef _WIN32
     static const VkDeviceSize floor = [] {

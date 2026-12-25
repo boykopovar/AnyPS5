@@ -189,6 +189,7 @@ bool BarycentricPatches(const State& state, std::span<const CompiledShader> shad
 bool ForwardsVertexLayer(const State& state, std::span<const CompiledShader> shaders);
 bool ReadsFrontFacing(std::span<const CompiledShader> shaders);
 bool LastVertexPatches(const State& state, std::span<const CompiledShader> shaders, bool provokingVertexLast, bool tessellation, bool primitiveListRestart, bool indexed);
+bool LastVertexPerVertexInputs(const State& state, std::span<const CompiledShader> shaders, bool provokingVertexLast);
 bool BarycentricGeometryRoute(const ShaderRecompiler::RecompileResult& vertex, bool lastVertexPatches, bool geometryShaders, bool tessellation);
 bool ValidateSampleLocations(const Context& context, const State& state);
 

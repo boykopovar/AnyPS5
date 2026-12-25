@@ -459,8 +459,9 @@ ThickLayout ComputeThickLayout(TextureTileMode tileMode, std::uint32_t format, s
 
 namespace {
 
-std::uint32_t GcnLevelSlices(std::uint32_t slices, std::uint32_t level, bool pow2Pad, bool volume) {
-    if (!volume || level == 0) return slices;
+std::uint32_t GcnLevelSlices(std::uint32_t slices, std::uint32_t level, std::uint32_t mipCount, bool pow2Pad, bool volume) {
+    if (!volume) return pow2Pad && mipCount > 1u ? std::bit_ceil(slices) : slices;
+    if (level == 0) return slices;
     const auto levelSlices = std::max(slices >> level, 1u);
     return pow2Pad ? std::bit_ceil(levelSlices) : levelSlices;
 }
@@ -529,7 +530,7 @@ std::vector<TileMipLayout> ComputeGcnMipLayout(TextureTileMode tileMode, std::ui
         mip.tail = false;
         mip.tailX = 0;
         mip.tailY = 0;
-        offset += mip.tiledSize * GcnLevelSlices(layers, level, pow2Pad, volume);
+        offset += mip.tiledSize * GcnLevelSlices(layers, level, mipCount, pow2Pad, volume);
         linearOffset += mip.tiledSize;
     }
     return mips;
@@ -783,7 +784,7 @@ SurfaceGeometry describeGcnSurface(const GuestTextureResource& descriptor) {
     geometry.mips = ComputeGcnMipLayout(descriptor.tileMode, descriptor.format, descriptor.width, descriptor.height, descriptor.gcnPitch, descriptor.gcnPow2Pad, descriptor.mipCount, descriptor.gcnLinearGeneral, geometry.layers, volume);
     geometry.imageLayers = volume ? 1u : geometry.layers;
     geometry.imageDepth = volume ? geometry.layers : 1u;
-    geometry.guestBytes = geometry.mips.back().tiledOffset + geometry.mips.back().tiledSize * GcnLevelSlices(geometry.layers, descriptor.mipCount - 1u, descriptor.gcnPow2Pad, volume);
+    geometry.guestBytes = geometry.mips.back().tiledOffset + geometry.mips.back().tiledSize * GcnLevelSlices(geometry.layers, descriptor.mipCount - 1u, descriptor.mipCount, descriptor.gcnPow2Pad, volume);
     geometry.layerBytes = geometry.guestBytes / geometry.layers;
     for (const auto& mip : geometry.mips) geometry.sliceLinearBytes = std::max(geometry.sliceLinearBytes, mip.linearOffset + mip.linearSize);
     return geometry;

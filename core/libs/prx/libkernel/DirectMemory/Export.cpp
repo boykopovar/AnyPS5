@@ -120,11 +120,13 @@ void EraseRangeNames(uintptr_t start, uintptr_t end) {
  auto it = g_rangeNames.lower_bound(start);
  if (it != g_rangeNames.begin() && std::prev(it)->second.end > start) --it;
  while (it != g_rangeNames.end() && it->first < end) {
-  const auto rangeStart = it->first;
-  const auto range = it->second;
-  it = g_rangeNames.erase(it);
-  if (rangeStart < start) g_rangeNames.emplace(rangeStart, NamedRange{start, range.name});
-  if (range.end > end) it = g_rangeNames.emplace(end, NamedRange{range.end, range.name}).first;
+  if (it->second.end > end) g_rangeNames.emplace(end, NamedRange{it->second.end, it->second.name});
+  if (it->first < start) {
+   it->second.end = start;
+   ++it;
+  } else {
+   it = g_rangeNames.erase(it);
+  }
  }
 }
 
@@ -316,6 +318,11 @@ void ForgetLockedRange(uintptr_t start, uintptr_t end) {
 
 void ReleaseFlexibleMappingRange(std::uintptr_t address, size_t len) {
     _releaseFlexible(address, len);
+}
+
+void DropRangeNames(std::uintptr_t address, size_t len) {
+ std::lock_guard lock(g_rangeNameLock);
+ EraseRangeNames(address, address + len);
 }
 
 size_t DirectMemorySize() {
@@ -581,13 +588,15 @@ static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info
   int memoryType = 0;
   const bool direct = QueryDirectMapping(std::max<uintptr_t>(address, info->start), &directStart, &directEnd, &physicalOffset, &memoryType);
   info->is_direct = direct ? 1u : 0u;
-  info->is_flexible = !direct && best->releasable ? 1u : 0u;
+  const bool pooled = GuestPoolCommit(std::max<uintptr_t>(address, info->start));
+  info->is_pooled = pooled ? 1u : 0u;
+  info->is_flexible = !direct && !pooled && best->releasable ? 1u : 0u;
   if (direct) {
    info->start = std::max(info->start, directStart);
    info->end = std::min(info->end, directEnd);
    info->memory_type = memoryType;
   }
-  info->is_committed = direct ? 1u : 0u;
+  info->is_committed = direct || pooled ? 1u : 0u;
   ApplyRangeName(std::max<uintptr_t>(address, info->start), info);
   if (direct) info->offset = physicalOffset + info->start - directStart;
   return 0;

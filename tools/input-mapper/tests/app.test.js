@@ -664,6 +664,34 @@ test('controller overrides can be added, edited, disabled and inherited alongsid
     assert.equal(app.get('preview').value, '');
 });
 
+test('stick and trigger overrides can be imported, edited and inherited', async t => {
+    const app = await setup(t, 'axis-remaps');
+    const control = name => app.get('axis-remaps').children.find(item => item.querySelector('span').textContent === `SDLAxis:${name}`).querySelector('select');
+    const assign = (name, destination) => {
+        const select = control(name);
+        select.value = destination;
+        select.dispatchEvent(new Event('change'));
+    };
+    await app.importFile('game.ini', 'SDLButton:a = Circle\nSDLAxis:righty = -RightStickY\n');
+    assert.equal(control('righty').value, '-RightStickY');
+    assert.equal(control('leftx').value, '');
+    assert.ok(control('lefttrigger').children.some(option => option.value === 'Cross'));
+    assert.ok(!control('leftx').children.some(option => option.value === 'Cross'));
+    assign('lefttrigger', 'R2');
+    assign('righty', 'None');
+    assert.equal(app.get('preview').value, 'SDLButton:a = Circle\nSDLAxis:righty = None\nSDLAxis:lefttrigger = R2\n');
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
+    assign('lefttrigger', '');
+    assign('righty', '');
+    assert.equal(app.get('preview').value, 'SDLButton:a = Circle\n');
+    app.setDialogDecision('discard');
+    assign('leftx', '-LeftStickX');
+    app.get('reset').click();
+    await setImmediate();
+    assert.equal(control('leftx').value, '');
+    assert.equal(app.get('preview').value, '');
+});
+
 test('restoring an imported controller override clears the discard prompt', async t => {
     const app = await setup(t, 'restored-controller-remap');
     await app.importFile('anyps5-input.ini', 'SDLButton:a = Circle\nSDLButton:b = Cross\n');

@@ -1,11 +1,14 @@
 #include "prx/libSceVdecSavc/libSceVdecSavc.hpp"
+#include "GuardedBuffer.hpp"
 
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -260,6 +263,12 @@ void CheckCreateRefusals() {
     Require(Create(config, record, header, &handle) == Invalid, "create accepted a first block smaller than its header");
     Require(handle == Sentinel, "a check before the decoder set-up wrote the handle");
 
+    errno = 71;
+    Require(Create(reserved, record, memory, reinterpret_cast<void**>(0x10)) == Invalid, "a first-word refusal wrote an unwritable handle");
+    Require(Create(config, record, noBase, reinterpret_cast<void**>(0x10)) == Invalid, "a missing block address wrote an unwritable handle");
+    Require(Create(config, record, header, reinterpret_cast<void**>(0x10)) == Invalid, "a short header wrote an unwritable handle");
+    Require(errno == 71, "an early refusal changed errno");
+
     const auto refusedWithHandle = [&](const SdecConfig& rowConfig, const SdecRecord& rowRecord, const SdecMemory& rowMemory, int expected, const char* message) {
         void* rowHandle = Sentinel;
         Require(Create(rowConfig, rowRecord, rowMemory, &rowHandle) == expected, message);
@@ -294,11 +303,72 @@ void CheckCreateRefusals() {
     const SdecRecord twoInstances = Record(0, 0);
     refusedWithHandle(config, twoInstances, memory, MemoryMismatch, "create accepted memory queried for one instance with two");
 
+    {
+        GuardedBuffer guarded;
+        auto* const partialConfig = guarded.At<std::byte>(sizeof(std::uint32_t));
+        const std::uint32_t firstWord = 1;
+        std::memcpy(partialConfig, &firstWord, sizeof(firstWord));
+        errno = 71;
+        Require(sceSdecCreateSw(reinterpret_cast<const SdecConfig*>(partialConfig), &attributes, &record, &memory, &handle) == Invalid, "a non-zero first word with an unreadable configuration tail was not refused");
+        Require(errno == 71, "a partial configuration changed errno");
+    }
+    {
+        GuardedBuffer guarded;
+        auto* const partialMemory = guarded.At<std::byte>(sizeof(std::uint64_t) * 2);
+        SdecMemoryBlock firstBlock{};
+        firstBlock.size = 0x1000;
+        std::memcpy(partialMemory, &firstBlock, sizeof(std::uint64_t) * 2);
+        errno = 71;
+        Require(sceSdecCreateSw(&config, &attributes, &record, reinterpret_cast<const SdecMemory*>(partialMemory), &handle) == Invalid, "a missing first block address with an unreadable memory tail was not refused");
+        Require(errno == 71, "a partial memory record changed errno");
+    }
+    {
+        GuardedBuffer guarded;
+        auto* const partialMemory = guarded.At<std::byte>(sizeof(std::uint64_t) * 2);
+        SdecMemoryBlock firstBlock{};
+        firstBlock.base = 0x1000;
+        firstBlock.size = 0x37;
+        std::memcpy(partialMemory, &firstBlock, sizeof(std::uint64_t) * 2);
+        void* partialHandle = Sentinel;
+        errno = 71;
+        Require(Faults([&] { sceSdecCreateSw(&config, &attributes, &record, reinterpret_cast<const SdecMemory*>(partialMemory), &partialHandle); }, "sceSdecCreateSw"), "a short first block with an unreadable memory tail did not fault");
+        Require(partialHandle == Sentinel && errno == 71, "the partial memory fault wrote the handle or changed errno");
+    }
+    SdecMemory huge = memory;
+    huge.blocks[0].size = std::numeric_limits<std::uint64_t>::max();
+    bool hugeReachedSetup = false;
+    try {
+        (void)Create(config, record, huge, &handle);
+    } catch (const std::runtime_error& error) {
+        hugeReachedSetup = std::strcmp(error.what(), "sceSdecCreateSw decoder setup not implemented") == 0;
+    }
+    Require(hugeReachedSetup, "a first block near UINT64_MAX was rejected as a memory mismatch");
     errno = 71;
-    Require(sceSdecCreateSw(reinterpret_cast<const SdecConfig*>(0x10), &attributes, &record, &memory, &handle) == Invalid, "create accepted an unmapped configuration");
-    Require(sceSdecCreateSw(&config, &attributes, &record, reinterpret_cast<const SdecMemory*>(0x10), &handle) == Invalid, "create accepted an unmapped memory record");
-    Require(Create(config, record, small, reinterpret_cast<void**>(0x10)) == Invalid, "create failed on an unwritable handle");
-    Require(errno == 71, "errno changed across unmapped creates");
+    Require(Faults([&] { Create(config, record, first, reinterpret_cast<void**>(0x10)); }, "sceSdecCreateSw"), "an unwritable handle on a CheckCreate refusal did not fault");
+    Require(errno == 71, "a CheckCreate refusal changed errno");
+
+    errno = 71;
+    Require(Faults([&] { sceSdecCreateSw(reinterpret_cast<const SdecConfig*>(0x10), &attributes, &record, &memory, &handle); }, "sceSdecCreateSw"), "an unmapped configuration did not fault");
+    Require(errno == 71, "an unmapped configuration changed errno");
+    errno = 71;
+    Require(Faults([&] { sceSdecCreateSw(&config, &attributes, reinterpret_cast<const SdecRecord*>(0x10), &memory, &handle); }, "sceSdecCreateSw"), "an unmapped record did not fault");
+    Require(errno == 71, "an unmapped record changed errno");
+    errno = 71;
+    Require(Faults([&] { sceSdecCreateSw(&config, &attributes, &record, reinterpret_cast<const SdecMemory*>(0x10), &handle); }, "sceSdecCreateSw"), "an unmapped memory record did not fault");
+    Require(errno == 71, "an unmapped memory record changed errno");
+    void* refusalHandle = Sentinel;
+    errno = 71;
+    Require(Faults([&] { Create(config, record, small, reinterpret_cast<void**>(0x10)); }, "sceSdecCreateSw"), "an unwritable handle refusal did not fault");
+    Require(errno == 71, "an unwritable handle refusal changed errno");
+    errno = 71;
+    Require(sceSdecCreateSw(&reserved, &attributes, reinterpret_cast<const SdecRecord*>(0x10), reinterpret_cast<const SdecMemory*>(0x10), &refusalHandle) == Invalid, "a non-zero first word read an unmapped later pointer");
+    Require(refusalHandle == Sentinel && errno == 71, "a non-zero first word wrote the handle or changed errno");
+    errno = 71;
+    Require(sceSdecCreateSw(&config, &attributes, reinterpret_cast<const SdecRecord*>(0x10), &noBase, &refusalHandle) == Invalid, "a missing block address read an unmapped record");
+    Require(refusalHandle == Sentinel && errno == 71, "a missing block address wrote the handle or changed errno");
+    errno = 71;
+    Require(sceSdecCreateSw(&config, &attributes, reinterpret_cast<const SdecRecord*>(0x10), &small, &refusalHandle) == Invalid, "a short first block read an unmapped record");
+    Require(refusalHandle == nullptr && errno == 71, "a short first block did not clear the handle or changed errno");
 }
 
 }

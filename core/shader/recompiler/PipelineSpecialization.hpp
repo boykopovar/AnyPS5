@@ -52,11 +52,11 @@ inline constexpr std::uint32_t AtomicLockTableWords = 2u;
 inline constexpr std::uint32_t HeapCountBase = 8256u;
 inline constexpr std::uint32_t MipCountBase = 8320u;
 inline constexpr std::uint32_t CubeFaceLimitBase = 8448u;
-inline constexpr std::uint32_t MsaaArrayQueryBase = 8704u;
+inline constexpr std::uint32_t DescriptorQueryBase = 8704u;
 inline constexpr std::uint32_t StoreQuantizeBase = 12288u;
 inline constexpr std::uint32_t StoreQuantizeWords = 4u;
 inline constexpr std::uint32_t DescriptorIndexBase = 16384u;
-inline constexpr std::uint32_t DescriptorIndexStride = 128u;
+inline constexpr std::uint32_t DescriptorIndexStride = 256u;
 inline constexpr std::uint32_t FoldOffsetBase = 57344u;
 inline constexpr std::uint32_t UnnormalizedBaseLevelBase = 57408u;
 inline constexpr std::uint32_t UnnormalizedScaledBase = 57472u;
@@ -72,6 +72,7 @@ inline constexpr std::uint32_t VolumeGatherBase = 58176u;
 inline constexpr std::uint32_t GatherImageShapeBase = 58432u;
 inline constexpr std::uint32_t StorageReadBase = 58560u;
 inline constexpr std::uint32_t HalfBorderUnnormalizedBase = 58688u;
+inline constexpr std::uint32_t GatherBorderBase = 59328u;
 
 inline constexpr std::uint32_t DescriptorIndex(std::uint32_t binding, std::uint32_t element) {
     return DescriptorIndexBase + binding * DescriptorIndexStride + element;
@@ -98,8 +99,9 @@ inline bool RuntimeBufferFormat(bool compute, bool descriptorFormatted, bool typ
     static const bool enabled = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_FORMAT") == nullptr;
     static const bool typedFormat = std::getenv("APS5_RUNTIME_TYPED_BUFFER_FORMAT") != nullptr;
     static const bool formattedFormat = std::getenv("APS5_RUNTIME_FORMATTED_BUFFER_FORMAT") != nullptr;
+    static const bool writtenFormattedFormat = std::getenv("APS5_RUNTIME_WRITTEN_FORMATTED_BUFFER_FORMAT") != nullptr;
     if (!compute || !enabled) return false;
-    if (descriptorFormatted) return formattedFormat && readOnly;
+    if (descriptorFormatted) return formattedFormat && (readOnly || writtenFormattedFormat);
     return !typed || typedFormat;
 }
 

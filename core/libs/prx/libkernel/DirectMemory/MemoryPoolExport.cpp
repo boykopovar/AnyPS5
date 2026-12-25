@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <cstddef>
 #include <exception>
-#include <map>
 #include <mutex>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
@@ -19,8 +18,6 @@ constexpr int DefinedProtection = 0x3F7;
 struct PoolState {
     std::mutex mutex;
     size_t expandedBytes = 0;
-    size_t committedBytes = 0;
-    std::map<uintptr_t, uintptr_t> committedRanges;
 };
 
 PoolState& Pool() {
@@ -29,61 +26,6 @@ PoolState& Pool() {
 }
 
 bool PageAligned(uint64_t v) { return (v & (PS5_PAGE_SIZE - 1)) == 0; }
-
-void AddCommittedRange(PoolState& pool, uintptr_t lo, uintptr_t hi) {
-    auto it = pool.committedRanges.lower_bound(lo);
-    std::map<uintptr_t, uintptr_t>::iterator target;
-    if (it != pool.committedRanges.begin() && std::prev(it)->second >= lo) {
-        target = std::prev(it);
-    } else if (it != pool.committedRanges.end() && it->first == lo) {
-        target = it;
-    } else {
-        target = pool.committedRanges.emplace_hint(it, lo, lo);
-    }
-
-    uintptr_t mergedHi = std::max(hi, target->second);
-    size_t overlap = 0;
-    if (target->second > lo) {
-        overlap += static_cast<size_t>(std::min(hi, target->second) - lo);
-    }
-    auto cur = std::next(target);
-    while (cur != pool.committedRanges.end() && cur->first <= hi) {
-        mergedHi = std::max(mergedHi, cur->second);
-        if (cur->first < hi) {
-            overlap += static_cast<size_t>(std::min(hi, cur->second) - cur->first);
-        }
-        cur = pool.committedRanges.erase(cur);
-    }
-    target->second = mergedHi;
-    pool.committedBytes += static_cast<size_t>(hi - lo) - overlap;
-}
-
-void RemoveCommittedRange(PoolState& pool, uintptr_t lo, uintptr_t hi) {
-    auto right = pool.committedRanges.lower_bound(hi);
-    if (right != pool.committedRanges.begin()) {
-        auto last = std::prev(right);
-        if (last->second > hi) {
-            pool.committedRanges.emplace_hint(right, hi, last->second);
-            last->second = hi;
-        }
-    }
-
-    auto it = pool.committedRanges.lower_bound(lo);
-    if (it != pool.committedRanges.begin() && std::prev(it)->second > lo) {
-        --it;
-    }
-    while (it != pool.committedRanges.end() && it->first < hi) {
-        const uintptr_t overlapLo = std::max(lo, it->first);
-        const uintptr_t overlapHi = it->second;
-        pool.committedBytes -= static_cast<size_t>(overlapHi - overlapLo);
-        if (it->first < lo) {
-            it->second = lo;
-            ++it;
-        } else {
-            it = pool.committedRanges.erase(it);
-        }
-    }
-}
 
 template <typename TFunction>
 int Guarded(TFunction function) {
@@ -98,32 +40,14 @@ int PoolCommit(void* addr, uint64_t len, int type, int prot) {
     const uintptr_t lo = reinterpret_cast<uintptr_t>(addr);
     if (!addr || len == 0 || !PageAligned(lo) || !PageAligned(len) || len > UINTPTR_MAX - lo) return SCE_KERNEL_ERROR_EINVAL;
     RequireProtectTarget(addr, static_cast<size_t>(len), prot);
-    return Guarded([&] {
-        const int ret = DoMtypeprotect(addr, static_cast<size_t>(len), type, prot);
-        if (ret == 0) {
-            const uintptr_t hi = lo + static_cast<uintptr_t>(len);
-            PoolState& pool = Pool();
-            std::lock_guard<std::mutex> lock(pool.mutex);
-            AddCommittedRange(pool, lo, hi);
-        }
-        return ret;
-    });
+    return Guarded([&] { return DoMtypeprotect(addr, static_cast<size_t>(len), type, prot, true, PoolCommitment::Commit); });
 }
 
 int PoolDecommit(void* addr, uint64_t len) {
     const uintptr_t lo = reinterpret_cast<uintptr_t>(addr);
     if (!addr || len == 0 || !PageAligned(lo) || !PageAligned(len) || len > UINTPTR_MAX - lo) return SCE_KERNEL_ERROR_EINVAL;
     RequireProtectTarget(addr, static_cast<size_t>(len), 0);
-    return Guarded([&] {
-        const int ret = DoMprotect(addr, static_cast<size_t>(len), 0);
-        if (ret == 0) {
-            const uintptr_t hi = lo + static_cast<uintptr_t>(len);
-            PoolState& pool = Pool();
-            std::lock_guard<std::mutex> lock(pool.mutex);
-            RemoveCommittedRange(pool, lo, hi);
-        }
-        return ret;
-    });
+    return Guarded([&] { return DoMprotect(addr, static_cast<size_t>(len), 0, true, PoolCommitment::Decommit); });
 }
 
 }  // namespace
@@ -220,7 +144,7 @@ int APS5_VABI sceKernelMemoryPoolGetBlockStats(KernelMemoryPoolBlockStats* outpu
  {
   std::lock_guard<std::mutex> lock(pool.mutex);
   const size_t total = (pool.expandedBytes + kPoolBlockSize - 1) / kPoolBlockSize;
-  const size_t used = (pool.committedBytes + kPoolBlockSize - 1) / kPoolBlockSize;
+  const size_t used = (PoolCommittedBytes() + kPoolBlockSize - 1) / kPoolBlockSize;
   stats.available_flushed_blocks = static_cast<int32_t>(total > used ? total - used : 0);
   stats.allocated_flushed_blocks = static_cast<int32_t>(used);
  }

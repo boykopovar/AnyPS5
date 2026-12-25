@@ -1880,6 +1880,7 @@ void APS5_VABI scePthreadExit(void* retval) {
         throw std::runtime_error("scePthreadExit: current thread is not registered");
     auto* self = CurrentGuestState().current;
     CurrentGuestState().exiting = true;
+    TimedWait::RunThreadExitCleanup();
 #ifdef _WIN32
     TimedWait::ReleaseAbandonedWaits();
 #endif

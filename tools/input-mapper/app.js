@@ -1,7 +1,7 @@
 import {actions, actionsForInput, asciiTrim, canonicalValue, chordButtons, defaults, groups, inputFilename, inputTitleId, mouseValues, typesForAction, wheelValues} from './mapping.js';
 import {exportableKeys} from './keys.js';
 import {captureKey} from './capture.js';
-import {controllerDestinations, mouseStickTargets, parseIni, sdlControllerButtons, serialize, settings as settingDefinitions, validate, validateSettings} from './validation.js';
+import {axisDestinations, controllerDestinations, mouseStickTargets, parseIni, sdlControllerAxes, sdlControllerButtons, serialize, settings as settingDefinitions, validate, validateSettings} from './validation.js';
 import {diagnostic, initialLocale, locales, translate} from './i18n.js';
 import {createDropdown} from './dropdown.js';
 
@@ -9,13 +9,16 @@ const byId = id => document.getElementById(id);
 let entries = [];
 let settings = [];
 let controllerRemaps = [];
-const configurationText = () => serialize(entries, settings, controllerRemaps);
+let axisRemaps = [];
+const configurationText = () => serialize(entries, settings, controllerRemaps, axisRemaps);
 const settingValue = name => settings.find(setting => setting.name === name)?.value ?? '';
 const controllerRemapValue = button => controllerRemaps.find(remap => remap.button === button)?.destination ?? '';
+const axisRemapValue = axis => axisRemaps.find(remap => remap.axis === axis)?.destination ?? '';
 const mappingSnapshot = () => JSON.stringify([
     actions.flatMap(action => entries.filter(entry => entry.action === action)),
     settingDefinitions.map(({name}) => settingValue(name)),
-    sdlControllerButtons.map(controllerRemapValue)
+    sdlControllerButtons.map(controllerRemapValue),
+    sdlControllerAxes.map(axisRemapValue)
 ]);
 const snapshot = () => ({
     mapping: mappingSnapshot(),
@@ -291,29 +294,40 @@ function renderBinding(entry, position) {
     return row;
 }
 
+function remapRow(name, destinations, current, assign) {
+    const row = element('label');
+    const source = element('span', name);
+    source.dir = 'ltr';
+    const select = element('select');
+    for (const destination of ['', ...destinations]) {
+        const option = element('option', destination || t('noOverride'));
+        option.value = destination;
+        select.append(option);
+    }
+    select.value = current;
+    select.addEventListener('change', () => {
+        assign(select.value);
+        updateOutput();
+    });
+    row.append(source, select);
+    return row;
+}
+
 function renderControllerRemaps() {
-    byId('controller-remaps').replaceChildren(...sdlControllerButtons.map(button => {
-        const row = element('label');
-        const source = element('span', `SDLButton:${button}`);
-        source.dir = 'ltr';
-        const select = element('select');
-        for (const destination of ['', ...controllerDestinations]) {
-            const option = element('option', destination || t('noOverride'));
-            option.value = destination;
-            select.append(option);
-        }
-        select.value = controllerRemapValue(button);
-        select.addEventListener('change', () => {
-            const destination = select.value;
+    byId('controller-remaps').replaceChildren(...sdlControllerButtons.map(button =>
+        remapRow(`SDLButton:${button}`, controllerDestinations, controllerRemapValue(button), destination => {
             const remap = controllerRemaps.find(item => item.button === button);
             if (!destination) controllerRemaps = controllerRemaps.filter(item => item.button !== button);
             else if (remap) remap.destination = destination;
             else controllerRemaps.push({button, destination});
-            updateOutput();
-        });
-        row.append(source, select);
-        return row;
-    }));
+        })));
+    byId('axis-remaps').replaceChildren(...sdlControllerAxes.map(axis =>
+        remapRow(`SDLAxis:${axis}`, axisDestinations(axis), axisRemapValue(axis), destination => {
+            const remap = axisRemaps.find(item => item.axis === axis);
+            if (!destination) axisRemaps = axisRemaps.filter(item => item.axis !== axis);
+            else if (remap) remap.destination = destination;
+            else axisRemaps.push({axis, destination});
+        })));
 }
 
 function renderInputSettings() {
@@ -531,6 +545,7 @@ byId('reset').addEventListener('click', async () => {
     entries = [];
     settings = [];
     controllerRemaps = [];
+    axisRemaps = [];
     byId('profile-title-id').value = '';
     savedConfiguration = snapshot();
     importReport = undefined;
@@ -573,6 +588,7 @@ byId('file').addEventListener('change', async event => {
         entries = result.entries;
         settings = result.settings;
         controllerRemaps = result.controllerRemaps;
+        axisRemaps = result.axisRemaps;
         savedConfiguration.mapping = mappingSnapshot();
         if (titleId !== undefined) savedConfiguration.titleId = titleId;
         renderControllerRemaps();

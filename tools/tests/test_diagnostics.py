@@ -351,6 +351,22 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(len(self.cli("findings", path, "--severity", "high")["findings"]), 1)
         self.assertTrue(self.cli("compare", FIXTURES / "stop-none.json", path)["comparisons"][0]["new"])
 
+    def test_summary_findings_keep_most_called_functions(self):
+        data = json.loads((FIXTURES / "stop-missing-function.json").read_text(encoding="utf8"))
+        data["missing"]["functions"] = [
+            {"library": "libSceAudioOut", "name": "sceAudioOutOpen", "calls": 2},
+            {"library": "libSceVideoOut", "name": "sceVideoOutGetResolutionStatus", "calls": 3},
+            {"library": "libSceGnmDriver", "name": "sceGnmDrawIndexAuto", "calls": 500},
+            {"library": "libSceNpCommon", "name": "sceNpCommonFoo", "calls": 7},
+            {"library": "libSceNpTrophy", "name": "sceNpTrophyCreateContext", "calls": 1},
+        ]
+        path = self.folder / "report.json"
+        path.write_text(json.dumps(data), encoding="utf8")
+        summary = self.cli("summary", path)
+        self.assertEqual([item["subject"] for item in summary["findings"]][1:], [
+            "libSceGnmDriver!sceGnmDrawIndexAuto", "libSceNpCommon!sceNpCommonFoo"])
+        self.assertEqual(summary["omitted"], {"/findings": 3})
+
     def test_timeline_thread_filter_preserves_capture_window(self):
         events = [
             {"ph": "M", "tid": 1, "name": "thread_name", "args": {"name": "worker"}},

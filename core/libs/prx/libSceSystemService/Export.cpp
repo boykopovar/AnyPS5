@@ -726,10 +726,11 @@ extern "C" void SystemServiceSetUrlHandlers_nid_no_patch(IUrlLauncher* launcher,
 }
 
 int APS5_VABI sceSystemServiceLaunchApp(const char* titleId, const char* const* arguments, const void* param) {
- (void)titleId;
  (void)arguments;
  (void)param;
- NotImplemented_nid_no_patch("sceSystemServiceLaunchApp: launching another application");
+ std::string localTitle;
+ if (!ReadTitleId(titleId, &localTitle)) NotImplemented_nid_no_patch("sceSystemServiceLaunchApp: malformed title ID");
+ return LNC_UTIL_ERROR_GAME_PROCESS;
 }
 
 int APS5_VABI sceSystemServiceDisableMusicPlayer(void) {

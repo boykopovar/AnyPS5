@@ -132,9 +132,23 @@ inline void ReportDeviceLost() {
     if (lock && DeviceLostHook() && !reported.exchange(true)) DeviceLostHook()();
 }
 
+class VulkanCallError : public std::runtime_error {
+public:
+    VulkanCallError(VkResult result, const char* operation)
+        : std::runtime_error(std::string("AGC graphics: ") + operation + ": Vulkan result " + std::to_string(result)), result(result) {}
+
+    bool AllocationFailed() const {
+        return result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY ||
+            result == VK_ERROR_TOO_MANY_OBJECTS;
+    }
+
+private:
+    VkResult result;
+};
+
 inline void Check(VkResult result, const char* operation) {
     if (result == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
-    if (result != VK_SUCCESS) throw std::runtime_error(std::string("AGC graphics: ") + operation + ": Vulkan result " + std::to_string(result));
+    if (result != VK_SUCCESS) throw VulkanCallError(result, operation);
 }
 
 inline VkShaderModule CreateShaderModule(PFN_vkCreateShaderModule create, VkDevice device, bool graphicsPipelineLibrary, const std::uint32_t* code, std::size_t bytes, const char* operation) {
@@ -307,6 +321,7 @@ struct Context {
     std::mutex* settleQueueMutex = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties2 memoryProperties2 = nullptr;
     VkDeviceSize (*cacheReclaim)(VkDeviceSize bytes, bool newImage) = nullptr;
+    VkDeviceSize (*retainedImageReclaim)(const Context& context, VkDeviceSize bytes) = nullptr;
     static constexpr std::chrono::milliseconds FruitlessReclaimPause{100};
     std::shared_ptr<std::atomic<std::chrono::steady_clock::rep>> reclaimPausedUntil = std::make_shared<std::atomic<std::chrono::steady_clock::rep>>(0);
     RenderCache* renderCache = nullptr;
@@ -570,11 +585,22 @@ struct Context {
                 latched = true;
             }
         };
+        auto wanted = bytes + (report.usage > report.budget ? report.usage - report.budget : 0u);
+        if (retainedImageReclaim != nullptr) {
+            const auto released = retainedImageReclaim(*this, wanted);
+            if (released != 0) {
+                static std::atomic<std::uint64_t> releases{0}, releasedBytes{0};
+                const auto count = releases.fetch_add(1) + 1;
+                const auto total = releasedBytes.fetch_add(released) + released;
+                if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] %s: released %llu bytes of retained image memory for an allocation over the budget; %llu releases, %llu MiB in total\n", what, static_cast<unsigned long long>(released), static_cast<unsigned long long>(count), static_cast<unsigned long long>(total >> 20u));
+                if (released >= wanted || ReportedHeap(heap).Fits(bytes)) return type;
+                wanted -= released;
+            }
+        }
         if (cacheReclaim != nullptr) {
             const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
             if (now >= reclaimPausedUntil->load(std::memory_order_relaxed)) {
                 scope.skipped = false;
-                const auto wanted = bytes + (report.usage > report.budget ? report.usage - report.budget : 0u);
                 const auto released = cacheReclaim(wanted, true);
                 if (released >= wanted) return type;
                 if (released == 0) {

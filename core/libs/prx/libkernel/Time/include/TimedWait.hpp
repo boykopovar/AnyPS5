@@ -42,9 +42,35 @@ public:
 
 void DeliverDeferred();
 
+struct ThreadExitCleanupNode {
+    ThreadExitCleanupNode* next = nullptr;
+    void (*run)(void*) = nullptr;
+    void* argument = nullptr;
+};
+
+void RegisterThreadExitCleanup(ThreadExitCleanupNode* node, void (*run)(void*), void* argument);
+void UnregisterThreadExitCleanup(ThreadExitCleanupNode* node);
+void RunThreadExitCleanup();
+
+class ThreadExitCleanup {
+public:
+    ThreadExitCleanup() = default;
+    ~ThreadExitCleanup() { UnregisterThreadExitCleanup(&node); }
+    ThreadExitCleanup(const ThreadExitCleanup&) = delete;
+    ThreadExitCleanup& operator=(const ThreadExitCleanup&) = delete;
+
+    void Register(void (*run)(void*), void* argument) {
+        RegisterThreadExitCleanup(&node, run, argument);
+    }
+    void Unregister() { UnregisterThreadExitCleanup(&node); }
+
+private:
+    ThreadExitCleanupNode node{};
+};
+
 #ifdef _WIN32
-void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* targetFinished, void (*run)(void*), void* argument);
-void ReapDeliveryDrain();
+void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* targetFinished, bool (*run)(void*), void* argument);
+bool ReapDeliveryDrain();
 std::size_t DeliveryDrainPending();
 void SetDeliveryDrainPostHook(void (*hook)());
 

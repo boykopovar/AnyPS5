@@ -334,13 +334,14 @@ VkPipeline TextureDetiler::pipeline(TextureTileMode tileMode, std::uint32_t elem
     return result;
 }
 
-std::uint32_t TextureDetiler::layerBankXor(TextureTileMode tileMode, std::uint32_t elementBytes, const TileMipLayout& layout, std::uint32_t layer) {
+std::uint32_t TextureDetiler::surfaceXor(TextureTileMode tileMode, std::uint32_t elementBytes, const TileMipLayout& layout, std::uint32_t layer, std::uint32_t pipeBankXor) {
+    if (!IsGcnTiled(tileMode)) return pipeBankXor;
     if (layout.gcnMicroTiled || !IsGcnMacroTiled(tileMode)) return 0u;
     const auto key = (static_cast<std::uint32_t>(tileMode) << 8u) | elementBytes;
     for (const auto& entry : gcnGeometries) {
-        if (entry.first == key) return GcnLayerBankXor(entry.second, layer);
+        if (entry.first == key) return GcnLayerBankXor(entry.second, layer, pipeBankXor);
     }
-    return GcnLayerBankXor(gcnGeometries.emplace_back(key, GcnTiling(tileMode, elementBytes)).second, layer);
+    return GcnLayerBankXor(gcnGeometries.emplace_back(key, GcnTiling(tileMode, elementBytes)).second, layer, pipeBankXor);
 }
 
 void TextureDetiler::checkWindow(const TileMipLayout& layout, const DetileWindow& window, std::uint32_t& columnEnd, std::uint32_t& rowEnd) const {
@@ -413,7 +414,7 @@ void TextureDetiler::Dispatch(VkCommandBuffer commands, TextureTileMode tileMode
     push.linearBase = window.linearBase;
     push.columnBegin = window.columnBegin;
     push.rowBegin = window.rowBegin;
-    push.pipeBankXor = window.pipeBankXor ^ layerBankXor(tileMode, elementBytes, layout, slice);
+    push.pipeBankXor = surfaceXor(tileMode, elementBytes, layout, slice, window.pipeBankXor);
     push.splitStride = layout.gcnSplitStride;
     context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &push);
     const auto groupsX = (columnEnd - window.columnBegin + 7u) / 8u;
@@ -687,7 +688,7 @@ void TextureDetiler::DispatchImage(VkCommandBuffer commands, TextureTileMode til
     push.linearBase = 0;
     push.columnBegin = window.columnBegin;
     push.rowBegin = window.rowBegin;
-    push.pipeBankXor = window.pipeBankXor ^ layerBankXor(tileMode, elementBytes, layout, slice);
+    push.pipeBankXor = surfaceXor(tileMode, elementBytes, layout, slice, window.pipeBankXor);
     push.splitStride = layout.gcnSplitStride;
     context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, imagePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &push);
     const auto groupsX = (columnEnd - window.columnBegin + 7u) / 8u;

@@ -44,10 +44,20 @@ struct InputSettings {
     bool mouseControlsRightStick = true;
 };
 
+enum class StickAxis : std::uint8_t { LeftX, LeftY, RightX, RightY };
+
+struct ControllerAxisTarget {
+    std::optional<StickAxis> stick;
+    bool inverted = false;
+    PadButton button = PadButton::None;
+    bool operator==(const ControllerAxisTarget& other) const = default;
+};
+
 struct InputConfiguration {
     std::vector<InputBinding> bindings;
     InputSettings settings;
     std::array<std::optional<PadButton>, SDL_CONTROLLER_BUTTON_MAX> controllerButtons{};
+    std::array<std::optional<ControllerAxisTarget>, SDL_CONTROLLER_AXIS_MAX> controllerAxes{};
     std::uint32_t toggleButtons = 0;
 };
 

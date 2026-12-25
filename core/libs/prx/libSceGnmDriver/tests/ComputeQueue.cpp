@@ -60,6 +60,7 @@ struct Memory {
     alignas(256) std::uint32_t outer[32];
     alignas(256) std::uint32_t inner[16];
     alignas(256) std::uint32_t innermost[8];
+    alignas(256) std::uint32_t levels[5][16];
     alignas(256) volatile std::uint32_t released;
     alignas(256) volatile std::uint64_t releasedWide;
     alignas(256) volatile std::uint32_t afterPrefetch;
@@ -191,13 +192,20 @@ void TestComputeQueues() {
     words.clear();
     WriteData(words, &memory.wrapped, 6);
     const auto packetEnd = Put(memory.ringA, offset, words);
-    Require(ExpectFailure([&] { sceGnmDingDong(first, (offset + 3) % RingWords); }).find("inside a packet") != std::string::npos,
-        "an offset inside a packet did not throw");
-    Require(memory.readA == offset && packetEnd != offset, "an offset inside a packet moved the read offset");
-    const auto rewindEnd = Put(memory.ringA, packetEnd, {Type3(0x59, 1), 0u});
-    Require(ExpectFailure([&] { sceGnmDingDong(first, rewindEnd); }).find("REWIND") != std::string::npos, "a REWIND packet in the ring did not throw");
+    Require(sceGnmDingDong(first, (offset + 3) % RingWords) == 0, "an offset inside a packet failed");
     AgcDriverWaitIdle_nid_postfix();
-    Require(memory.readA == offset && memory.wrapped == 3, "a ring with a REWIND packet was submitted in part");
+    Require(memory.wrapped == 3, "an offset inside a packet ran the packet");
+    Require(sceGnmDingDong(first, packetEnd) == 0, "an offset completing a packet failed");
+    AgcDriverWaitIdle_nid_postfix();
+    Require(memory.wrapped == 6 && memory.readA == packetEnd, "a packet completed by a later offset did not run");
+    words.clear();
+    WriteData(words, &memory.wrapped, 9);
+    const auto beforeRewind = Put(memory.ringA, packetEnd, words);
+    const auto rewindEnd = Put(memory.ringA, beforeRewind, {Type3(0x59, 1), 0u});
+    Require(ExpectFailure([&] { sceGnmDingDong(first, rewindEnd); }).find("a REWIND packet in the ring") != std::string::npos,
+        "a REWIND packet with its valid bit clear in the ring did not throw");
+    AgcDriverWaitIdle_nid_postfix();
+    Require(memory.readA == packetEnd && memory.wrapped == 6, "a ring with an unreleased REWIND packet was submitted in part");
 
     constexpr int Invalid = static_cast<int>(0x80d17000u);
     Require(sceGnmMapComputeQueue(0, 0, memory.ringB, RingWords, &memory.readB) == Invalid + 0xff,
@@ -227,14 +235,20 @@ void TestComputeQueues() {
     const int last = sceGnmMapComputeQueue(6, 7, memory.ringB, RingWords, &memory.readB);
     Require(last > 0 && last != first && last != second, "pipe 6, queue 7 did not get its own queue id");
     Require(sceGnmUnmapComputeQueue(last) == 1, "sceGnmUnmapComputeQueue of pipe 6, queue 7 failed");
-    Require(ExpectFailure([&] { sceGnmDingDong(first, RingWords); }).find("past the end") != std::string::npos, "an offset past the end of the ring did not throw");
     Require(ExpectFailure([&] { sceGnmDingDong(0x7fffffffu, 0); }).find("not mapped") != std::string::npos, "an unknown queue id did not throw");
     Require(sceGnmUnmapComputeQueue(second) == 1, "sceGnmUnmapComputeQueue failed");
     Require(ExpectFailure([&] { sceGnmDingDong(second, 0); }).find("not mapped") != std::string::npos, "sceGnmDingDong after sceGnmUnmapComputeQueue did not throw");
     Require(ExpectFailure([&] { sceGnmUnmapComputeQueue(second); }).find("not mapped") != std::string::npos, "unmapping a queue twice did not throw");
     Require(sceGnmUnmapComputeQueue(first) == 1, "sceGnmUnmapComputeQueue of the first ring failed");
+    for (std::size_t at = 0; at < RingWords; at += 2) {
+        memory.ringA[at] = Type3(OpNop, 1);
+        memory.ringA[at + 1] = 0;
+    }
+    memory.readA = 0;
     const int again = sceGnmMapComputeQueue(0, 0, memory.ringA, RingWords, &memory.readA);
     Require(again > 0, "a pipe and queue could not be mapped again after sceGnmUnmapComputeQueue");
+    Require(sceGnmDingDong(again, RingWords) == 0, "an offset at the end of the ring failed");
+    Require(memory.readA == RingWords, "an offset at the end of the ring did not leave the read offset at the ring size");
     Require(sceGnmUnmapComputeQueue(again) == 1, "sceGnmUnmapComputeQueue of the remapped ring failed");
 }
 
@@ -318,11 +332,13 @@ void TestCalledBuffers() {
 
     words.clear();
     WriteData(words, &memory.refused, 1);
-    const auto innermostWords = Fill(memory.innermost, words);
-    Fill(memory.inner, Call(memory.innermost, innermostWords));
-    Fill(memory.outer, Call(memory.inner, 4));
-    const auto deep = Put(memory.ringA, offset, Call(memory.outer, 4));
-    Require(ExpectFailure([&] { sceGnmDingDong(queue, deep); }).find("more than two levels") != std::string::npos, "a call three levels below the ring did not throw");
+    const auto fifthWords = Fill(memory.levels[4], words);
+    Fill(memory.levels[3], Call(memory.levels[4], fifthWords));
+    Fill(memory.levels[2], Call(memory.levels[3], 4));
+    Fill(memory.levels[1], Call(memory.levels[2], 4));
+    Fill(memory.levels[0], Call(memory.levels[1], 4));
+    const auto deep = Put(memory.ringA, offset, Call(memory.levels[0], 4));
+    Require(ExpectFailure([&] { sceGnmDingDong(queue, deep); }).find("more than four levels") != std::string::npos, "a call five levels below the ring did not throw");
     Require(sceGnmUnmapComputeQueue(queue) == 1, "sceGnmUnmapComputeQueue failed");
 
     queue = sceGnmMapComputeQueue(0, 0, memory.ringA, RingWords, &memory.readA);
@@ -496,6 +512,124 @@ void TestOrderedGdsWithGraphics() {
     Require(sceGnmUnmapComputeQueue(queue) == 1, "sceGnmUnmapComputeQueue failed");
 }
 
+void TestDingDongOffsetsRewindAndDepth() {
+    GuestBlock block;
+    auto& memory = block.Data();
+
+    std::memset(memory.ringA, 0, sizeof(memory.ringA));
+    memory.readA = 0;
+    memory.direct = 0;
+    int queue = sceGnmMapComputeQueue(0, 0, memory.ringA, RingWords, &memory.readA);
+    Require(queue > 0, "sceGnmMapComputeQueue did not return a queue id");
+    for (std::size_t at = 0; at < RingWords; at += 2) {
+        memory.ringA[at] = Type3(OpNop, 1);
+        memory.ringA[at + 1] = 0;
+    }
+    Require(sceGnmDingDong(queue, RingWords) == 0, "sceGnmDingDong at the end of the ring failed");
+    AgcDriverWaitIdle_nid_postfix();
+    Require(memory.readA == RingWords, "sceGnmDingDong at the end of the ring did not leave the read offset at the ring size");
+    std::vector<std::uint32_t> words;
+    WriteData(words, &memory.direct, 7);
+    std::memcpy(memory.ringA, words.data(), words.size() * sizeof(std::uint32_t));
+    Require(sceGnmDingDong(queue, RingWords + 1) == 0, "sceGnmDingDong past the end of the ring failed");
+    AgcDriverWaitIdle_nid_postfix();
+    Require(memory.direct == 0, "sceGnmDingDong past the end of the ring wrapped and ran a packet");
+    Require(memory.readA == RingWords, "sceGnmDingDong past the end of the ring did not leave the read offset at the ring size");
+    Require(sceGnmUnmapComputeQueue(queue) == 1, "sceGnmUnmapComputeQueue failed");
+
+    std::memset(memory.ringA, 0, sizeof(memory.ringA));
+    memory.readA = 0;
+    memory.direct = 0;
+    queue = sceGnmMapComputeQueue(0, 0, memory.ringA, RingWords, &memory.readA);
+    Require(queue > 0, "sceGnmMapComputeQueue did not return a queue id");
+    words.clear();
+    WriteData(words, &memory.direct, 8);
+    const auto packetEnd = Put(memory.ringA, 0, words);
+    Require(sceGnmDingDong(queue, 1) == 0, "sceGnmDingDong inside a packet failed");
+    AgcDriverWaitIdle_nid_postfix();
+    Require(memory.direct == 0, "an offset inside a packet ran the packet");
+    Require(sceGnmDingDong(queue, packetEnd) == 0, "sceGnmDingDong completing a packet failed");
+    AgcDriverWaitIdle_nid_postfix();
+    Require(memory.direct == 8 && memory.readA == packetEnd, "a packet completed by a later offset did not run");
+    Require(sceGnmUnmapComputeQueue(queue) == 1, "sceGnmUnmapComputeQueue failed");
+
+    std::memset(memory.ringA, 0, sizeof(memory.ringA));
+    memory.readA = 0;
+    memory.direct = 0;
+    memory.indirect = 0;
+    queue = sceGnmMapComputeQueue(0, 0, memory.ringA, RingWords, &memory.readA);
+    Require(queue > 0, "sceGnmMapComputeQueue did not return a queue id");
+    words.clear();
+    WriteData(words, &memory.direct, 1);
+    words.insert(words.end(), {Type3(0x59, 1), 0x80000000u});
+    WriteData(words, &memory.indirect, 2);
+    const auto ringOffset = Put(memory.ringA, 0, words);
+    Require(sceGnmDingDong(queue, ringOffset) == 0, "sceGnmDingDong with a REWIND whose valid bit is set in the ring failed");
+    AgcDriverWaitIdle_nid_postfix();
+    Require(memory.direct == 1, "the packet before a REWIND in the ring did not run");
+    Require(memory.indirect == 2, "the packet after a REWIND in the ring did not run");
+    Require(memory.readA == ringOffset, "the read offset was not moved past a REWIND in the ring");
+    Require(sceGnmUnmapComputeQueue(queue) == 1, "sceGnmUnmapComputeQueue failed");
+
+    std::memset(memory.ringA, 0, sizeof(memory.ringA));
+    memory.readA = 0;
+    memory.direct = 0;
+    memory.indirect = 0;
+    memory.wrapped = 0;
+    queue = sceGnmMapComputeQueue(0, 0, memory.ringA, RingWords, &memory.readA);
+    Require(queue > 0, "sceGnmMapComputeQueue did not return a queue id");
+    words.clear();
+    WriteData(words, &memory.direct, 3);
+    words.insert(words.end(), {Type3(0x59, 1), 0x80000000u});
+    WriteData(words, &memory.indirect, 4);
+    const auto calledWords = Fill(memory.outer, words);
+    words = Call(memory.outer, calledWords);
+    WriteData(words, &memory.wrapped, 5);
+    const auto calledOffset = Put(memory.ringA, 0, words);
+    Require(sceGnmDingDong(queue, calledOffset) == 0, "sceGnmDingDong with a REWIND whose valid bit is set in a called buffer failed");
+    AgcDriverWaitIdle_nid_postfix();
+    Require(memory.direct == 3, "the packet before a REWIND in a called buffer did not run");
+    Require(memory.indirect == 4, "the packet after a REWIND in a called buffer did not run");
+    Require(memory.wrapped == 5, "the ring packet after a call to a buffer with a REWIND did not run");
+    Require(memory.readA == calledOffset, "the read offset was not moved past a call to a buffer with a REWIND");
+    Require(sceGnmUnmapComputeQueue(queue) == 1, "sceGnmUnmapComputeQueue failed");
+
+    std::memset(memory.ringA, 0, sizeof(memory.ringA));
+    memory.readA = 0;
+    memory.direct = 0;
+    memory.indirect = 0;
+    memory.wrapped = 0;
+    memory.independent = 0;
+    queue = sceGnmMapComputeQueue(0, 0, memory.ringA, RingWords, &memory.readA);
+    Require(queue > 0, "sceGnmMapComputeQueue did not return a queue id");
+    words.clear();
+    WriteData(words, &memory.independent, 4);
+    const auto fourthWords = Fill(memory.levels[3], words);
+    words.clear();
+    WriteData(words, &memory.wrapped, 3);
+    const auto thirdCall = Call(memory.levels[3], fourthWords);
+    words.insert(words.end(), thirdCall.begin(), thirdCall.end());
+    const auto thirdWords = Fill(memory.levels[2], words);
+    words.clear();
+    WriteData(words, &memory.indirect, 2);
+    const auto secondCall = Call(memory.levels[2], thirdWords);
+    words.insert(words.end(), secondCall.begin(), secondCall.end());
+    const auto secondWords = Fill(memory.levels[1], words);
+    words.clear();
+    WriteData(words, &memory.direct, 1);
+    const auto firstCall = Call(memory.levels[1], secondWords);
+    words.insert(words.end(), firstCall.begin(), firstCall.end());
+    const auto firstWords = Fill(memory.levels[0], words);
+    const auto chainOffset = Put(memory.ringA, 0, Call(memory.levels[0], firstWords));
+    Require(sceGnmDingDong(queue, chainOffset) == 0, "sceGnmDingDong with a command buffer four levels below the ring failed");
+    AgcDriverWaitIdle_nid_postfix();
+    Require(memory.direct == 1, "a packet at the first level below the ring did not run");
+    Require(memory.indirect == 2, "a packet at the second level below the ring did not run");
+    Require(memory.wrapped == 3, "a packet at the third level below the ring did not run");
+    Require(memory.independent == 4, "a write at the fourth level below the ring did not run");
+    Require(memory.readA == chainOffset, "the read offset was not moved past a call four levels below the ring");
+    Require(sceGnmUnmapComputeQueue(queue) == 1, "sceGnmUnmapComputeQueue failed");
+}
 }
 
 int main(int argc, char** argv) {
@@ -510,6 +644,7 @@ int main(int argc, char** argv) {
         }
         TestComputeQueues();
         TestCalledBuffers();
+        TestDingDongOffsetsRewindAndDepth();
         TestPriorityQueues();
         TestWorkloadDingDong();
         TestComputeEvents();

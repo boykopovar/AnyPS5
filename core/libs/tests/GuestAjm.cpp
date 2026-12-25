@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <opus.h>
 #include <stdexcept>
 #include <string>
@@ -2095,6 +2096,67 @@ void TestOpusIntegerOutput(std::uint32_t context) {
     for (const auto instance : {s16, s32, floating}) Require(sceAjmInstanceDestroy(context, instance) == 0);
 }
 
+void TestOpusPacketDuration(std::uint32_t context) {
+    constexpr int frames = 960;
+    constexpr int channels = 2;
+    struct Part {
+        int application;
+        int bandwidth;
+        int bitrate;
+        int firstConfig;
+        int lastConfig;
+    };
+    constexpr Part parts[] = {
+        {OPUS_APPLICATION_VOIP, OPUS_BANDWIDTH_NARROWBAND, 16000, 0, 3},
+        {OPUS_APPLICATION_VOIP, OPUS_BANDWIDTH_WIDEBAND, 20000, 8, 11},
+        {OPUS_APPLICATION_VOIP, OPUS_BANDWIDTH_FULLBAND, 32000, 14, 15},
+        {OPUS_APPLICATION_RESTRICTED_LOWDELAY, OPUS_BANDWIDTH_FULLBAND, 96000, 28, 31},
+    };
+    const auto instance = CreateOpus(context, 2);
+    int error = OPUS_OK;
+    const std::unique_ptr<OpusDecoder, decltype(&opus_decoder_destroy)> decoder(opus_decoder_create(48000, channels, &error), opus_decoder_destroy);
+    Require(decoder && error == OPUS_OK);
+    int at = 0;
+    for (const auto& part : parts) {
+        const std::unique_ptr<OpusEncoder, decltype(&opus_encoder_destroy)> encoder(opus_encoder_create(48000, channels, part.application, &error), opus_encoder_destroy);
+        Require(encoder && error == OPUS_OK);
+        Require(opus_encoder_ctl(encoder.get(), OPUS_SET_BITRATE(part.bitrate)) == OPUS_OK);
+        Require(opus_encoder_ctl(encoder.get(), OPUS_SET_BANDWIDTH(part.bandwidth)) == OPUS_OK);
+        Require(opus_encoder_ctl(encoder.get(), OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE)) == OPUS_OK);
+        for (int block = 0; block < 4; ++block, at += frames) {
+            std::array<float, frames * channels> samples{};
+            for (int frame = 0; frame < frames; ++frame) {
+                samples[frame * channels] = 0.4f * std::sin((at + frame) * 0.031f);
+                samples[frame * channels + 1] = 0.25f * std::cos((at + frame) * 0.073f);
+            }
+            std::uint8_t packet[1277];
+            const int bytes = opus_encode_float(encoder.get(), samples.data(), frames, packet + 2, sizeof(packet) - 2);
+            Require(bytes > 0);
+            const int config = packet[2] >> 3;
+            if (config < part.firstConfig || config > part.lastConfig) throw std::runtime_error("AJM Opus packet duration: unexpected encoder configuration " + std::to_string(config));
+            packet[0] = static_cast<std::uint8_t>(bytes);
+            packet[1] = static_cast<std::uint8_t>(bytes >> 8);
+            std::array<float, frames * channels> expected{};
+            Require(opus_decode_float(decoder.get(), packet + 2, bytes, expected.data(), frames, 0) == frames);
+            std::array<float, frames * channels> pcm{};
+            DecodeSideband sideband{};
+            RunDecode(context, instance, packet, bytes + 2, pcm.data(), sizeof(pcm), sideband);
+            Require(sideband.result == 0 && sideband.inputConsumed == bytes + 2);
+            if (sideband.outputWritten != static_cast<std::int32_t>(sizeof(pcm)))
+                throw std::runtime_error("AJM Opus configuration " + std::to_string(config) + " block " + std::to_string(block) + ": expected " +
+                                         std::to_string(sizeof(pcm)) + " bytes, got " + std::to_string(sideband.outputWritten));
+            Require(sideband.totalDecodedSamples == static_cast<std::uint64_t>(at + frames));
+            Require(pcm == expected);
+        }
+    }
+    constexpr std::uint8_t overlong[] = {3, 0, 0x1f, 63, 0};
+    std::array<std::uint8_t, 4> room{};
+    DecodeSideband sideband{};
+    RunDecode(context, instance, overlong, sizeof(overlong), room.data(), room.size(), sideband);
+    if (sideband.result != 2 || sideband.inputConsumed != 0 || sideband.outputWritten != 0)
+        throw std::runtime_error("AJM Opus overlong packet: result " + std::to_string(sideband.result) + ", consumed " + std::to_string(sideband.inputConsumed));
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
 void TestInstanceHandleLifetime(std::uint32_t context) {
     const auto live = CreateOpus(context);
     const auto reference = CreateOpus(context);
@@ -3993,6 +4055,7 @@ int main(int argc, char** argv) {
     TestOpusInputBeyondStatedData(context, true);
     TestOpusPacketPastReadableInput(context);
     TestOpusIntegerOutput(context);
+    TestOpusPacketDuration(context);
     TestDecodeSingle(context);
     TestDecodeSplit(context);
     TestMp3DecodePacketsWithinOutput(context);
