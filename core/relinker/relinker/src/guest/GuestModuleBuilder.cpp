@@ -524,6 +524,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         const auto executableExports = macos ? std::set<std::string>{} : ExportedNames(dynamic);
         for (std::size_t module = 0; module < images.size(); ++module) {
             auto& image = images[module];
+            std::set<std::string> aliased;
             for (std::size_t index = 1; index < image.Symbols.size(); ++index) {
                 const auto& symbol = image.Symbols[index];
                 const bool exported = symbol.Section != 0 && (symbol.Info >> 4) != 0 && symbol.Visibility != 1 && symbol.Visibility != 2;
@@ -532,7 +533,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                     rename(image.Dynamic.DynSymData, image.Dynamic.DynStrData, index, bound == importBindings[module].end() ? symbol.Name : bound->second);
                 }
                 const auto shared = sharedExports.find(symbol.Name);
-                if (exported && shared != sharedExports.end() && shared->second.contains(module))
+                if (exported && shared != sharedExports.end() && shared->second.contains(module) && aliased.insert(symbol.Name).second)
                     image.BindingAliases.emplace_back(index, symbol.Name + "#module" + std::to_string(module) + GuestSymbolSuffix);
             }
             if (!macos) BindNamedImportsByNid(image, executableExports);
