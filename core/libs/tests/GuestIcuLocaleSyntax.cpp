@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <source_location>
 #include <stdexcept>
 #include <string_view>
@@ -330,6 +331,65 @@ void CheckGuestKeywordStrings() {
 #endif
 }
 
+void CheckGuestVariantStrings() {
+#ifdef _WIN32
+    const std::size_t pageSize = 4096;
+    auto* pages = static_cast<char*>(VirtualAlloc(nullptr, 3 * pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(pages != nullptr);
+#else
+    const std::size_t pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE) > 0 ? sysconf(_SC_PAGESIZE) : 4096);
+    void* mapping = mmap(nullptr, 3 * pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapping != MAP_FAILED);
+    auto* pages = static_cast<char*>(mapping);
+#endif
+    std::memset(pages, 'Q', 3 * pageSize);
+    char* const readOnlyLocale = pages;
+    char* const readOnlyResult = pages + pageSize;
+    char* const writableResult = pages + 2 * pageSize;
+    std::strcpy(readOnlyLocale, "en_US_POSIX");
+#ifdef _WIN32
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(readOnlyLocale, pageSize, PAGE_READONLY, &oldProtect) != 0);
+    Require(VirtualProtect(readOnlyResult, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    Require(mprotect(readOnlyLocale, pageSize, PROT_READ) == 0);
+    Require(mprotect(readOnlyResult, pageSize, PROT_READ) == 0);
+#endif
+    const auto* const unmapped = reinterpret_cast<char*>(std::uintptr_t{0x10});
+    auto rejectsKeepingErrno = [](auto call) {
+        errno = 71;
+        bool caught = false;
+        try { call(); }
+        catch (const std::invalid_argument&) { caught = true; }
+        return caught && errno == 71;
+    };
+    std::array<char, 32> buffer;
+    buffer.fill('Q');
+    const auto before = buffer;
+    std::int32_t status = 0;
+    Require(rejectsKeepingErrno([&] { uloc_getVariant_nid_postfix(unmapped, buffer.data(), 32, &status); }));
+    Require(status == 0 && buffer == before);
+    Require(rejectsKeepingErrno([&] { uloc_getVariant_nid_postfix(unmapped, nullptr, 0, &status); }));
+    Require(status == 0);
+    Require(rejectsKeepingErrno([&] { uloc_getVariant_nid_postfix("en_US_POSIX", readOnlyResult, 32, &status); }));
+    Require(status == 0 && readOnlyResult[0] == 'Q');
+    Require(uloc_getVariant_nid_postfix(readOnlyLocale, writableResult, 32, &status) == 5 && status == 0);
+    Require(std::strcmp(writableResult, "POSIX") == 0);
+    status = 0;
+    Require(rejectsKeepingErrno([&] { uloc_getVariant_nid_postfix("en_US_POSIX", readOnlyResult, 3, &status); }));
+    Require(status == 0 && readOnlyResult[0] == 'Q');
+    buffer.fill('Q');
+    status = 0;
+    Require(uloc_getVariant_nid_postfix("en_US_POSIX", buffer.data(), std::numeric_limits<std::int32_t>::max(), &status) == 5);
+    Require(status == 0 && std::strcmp(buffer.data(), "POSIX") == 0);
+    Require(std::all_of(buffer.begin() + 6, buffer.end(), [](char value) { return value == 'Q'; }));
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(mapping, 3 * pageSize);
+#endif
+}
+
 }
 
 int main() {
@@ -338,4 +398,5 @@ int main() {
     CheckKeywordErrors();
     CheckGuestStatus();
     CheckGuestKeywordStrings();
+    CheckGuestVariantStrings();
 }

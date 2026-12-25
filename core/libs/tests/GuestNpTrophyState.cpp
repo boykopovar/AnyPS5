@@ -1,6 +1,8 @@
 #include "prx/libSceNpTrophy/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -133,6 +135,24 @@ void TestValidRecords(int handle) {
     Require(sceNpTrophyDestroyContext(context) == 0, "destroy the new record context");
 }
 
+bool Recorded(const char* guest) {
+    const auto paths = WrittenPaths_nid_no_patch();
+    return std::find(paths.begin(), paths.end(), ResolvePath_nid_no_patch(guest).lexically_normal()) != paths.end();
+}
+
+void TestSyncedRecord(int handle) {
+    std::filesystem::remove_all(StatePath.parent_path());
+    SyncWrittenPaths_nid_no_patch();
+    const auto context = CreateContext();
+    Require(sceNpTrophyRegisterContext(context, handle, 0) == 0, "register before the synced unlock");
+    Require(!Recorded("/_trophy/trophy03.1"), "registration recorded a write");
+    int platinum = -1;
+    Require(sceNpTrophyUnlockTrophy(context, handle, 1, &platinum) == 0 && Read(StatePath) == "1\n", "store the synced unlock");
+    Require(Recorded("/_trophy/trophy03.1"), "sceKernelSync does not flush the unlock record");
+    Require(Recorded("/_trophy"), "sceKernelSync does not flush the new trophy directory");
+    Require(sceNpTrophyDestroyContext(context) == 0, "destroy the synced record context");
+}
+
 }
 
 int main() {
@@ -146,6 +166,7 @@ int main() {
     TestMalformedRecords(handle);
     TestUnreadableRecord(handle);
     TestValidRecords(handle);
+    TestSyncedRecord(handle);
     Require(sceNpTrophyDestroyHandle(handle) == 0, "destroy the handle");
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);

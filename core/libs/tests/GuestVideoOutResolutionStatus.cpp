@@ -21,6 +21,25 @@ static constexpr std::uint64_t PIXEL_FORMAT = 0x8000000022000000ull;
 
 static void Require(bool value) { if (!value) std::abort(); }
 
+static void SetOutputResolution(const char* value) {
+#ifdef _WIN32
+    Require(_putenv_s("APS5_OUTPUT_RESOLUTION", value) == 0);
+#else
+    Require(setenv("APS5_OUTPUT_RESOLUTION", value, 1) == 0);
+#endif
+}
+
+static void RequireSize(int handle, std::uint32_t width, std::uint32_t height, std::uint32_t resolution) {
+    VideoOutResolutionStatus status;
+    std::memset(&status, 0xff, sizeof(status));
+    Require(sceVideoOutGetResolutionStatus(handle, &status) == 0);
+    Require(status.fullWidth == width && status.fullHeight == height);
+    Require(status.paneWidth == width && status.paneHeight == height);
+    VideoOutOutputStatus output{};
+    Require(sceVideoOutGetOutputStatus(handle, &output) == 0);
+    Require(output.resolution == resolution);
+}
+
 static bool Rejects(int handle, VideoOutResolutionStatus* status) {
     try {
         sceVideoOutGetResolutionStatus(handle, status);
@@ -30,17 +49,9 @@ static bool Rejects(int handle, VideoOutResolutionStatus* status) {
     return false;
 }
 
-static bool RejectsOutputStatus(int handle, VideoOutOutputStatus* status) {
-    try {
-        sceVideoOutGetOutputStatus(handle, status);
-    } catch (const std::runtime_error&) {
-        return true;
-    }
-    return false;
-}
-
 int main() {
     VideoOutTestEnvironment environment;
+    SetOutputResolution("1920x1080");
     int handle = 0;
     try {
         handle = sceVideoOutOpen(SYSTEM_USER, MAIN_BUS, 0, nullptr);
@@ -50,20 +61,40 @@ int main() {
         return 77;
     }
     Require(handle > 0);
+    RequireSize(handle, 1920, 1080, 1);
+    SetOutputResolution("3840x2160");
+    RequireSize(handle, 3840, 2160, 2);
+    SetOutputResolution("2560x1440");
+    RequireSize(handle, 3840, 2160, 2);
+    SetOutputResolution("3440x1440");
+    RequireSize(handle, 3840, 2160, 2);
+    SetOutputResolution("1920x1200");
+    RequireSize(handle, 1920, 1080, 1);
+    SetOutputResolution("2560x1080");
+    RequireSize(handle, 1920, 1080, 1);
+    SetOutputResolution("3840x1080");
+    RequireSize(handle, 1920, 1080, 1);
+    SetOutputResolution("1280x720");
+    RequireSize(handle, 1920, 1080, 1);
+    SetOutputResolution("1920x1080");
 
     std::array<std::byte, 96> fresh;
     fresh.fill(std::byte{0xff});
     Require(sceVideoOutGetOutputStatusWithVrr(handle, fresh.data()) == NO_BUFFERS_REGISTERED);
     for (const auto byte : fresh) Require(byte == std::byte{0xff});
-    std::vector<std::byte> allocation(16u * 1024u * 1024u);
+    std::vector<std::byte> allocation(40u * 1024u * 1024u);
     const auto aligned = (reinterpret_cast<std::uintptr_t>(allocation.data()) + 65535u) & ~static_cast<std::uintptr_t>(65535u);
     VideoOutBuffers buffers{reinterpret_cast<void*>(aligned), nullptr, {nullptr, nullptr}};
     VideoOutBufferAttribute2 attribute{};
-    attribute.width = 1920;
-    attribute.height = 1080;
+    attribute.width = 3840;
+    attribute.height = 2160;
     attribute.pixel_format = PIXEL_FORMAT;
     attribute.tiling_mode = TILING_MODE_LINEAR;
     Require(sceVideoOutRegisterBuffers2(handle, 0, 0, &buffers, 1, &attribute, 0, nullptr) == 0);
+    RequireSize(handle, 1920, 1080, 1);
+    SetOutputResolution("3840x2160");
+    RequireSize(handle, 3840, 2160, 2);
+    SetOutputResolution("1920x1080");
 
     VideoOutResolutionStatus status;
     std::memset(&status, 0xff, sizeof(status));
@@ -113,19 +144,19 @@ int main() {
 
     Require(Rejects(handle, nullptr));
     Require(Rejects(-1, nullptr));
-    Require(Rejects(0, &status));
-    Require(Rejects(-1, &status));
-    Require(Rejects(NEVER_OPENED_HANDLE, &status));
+    Require(sceVideoOutGetResolutionStatus(0, &status) == static_cast<int>(0x8029000Bu));
+    Require(sceVideoOutGetResolutionStatus(-1, &status) == static_cast<int>(0x8029000Bu));
+    Require(sceVideoOutGetResolutionStatus(NEVER_OPENED_HANDLE, &status) == static_cast<int>(0x8029000Bu));
 
-    Require(RejectsOutputStatus(handle, nullptr));
-    Require(RejectsOutputStatus(-1, nullptr));
-    Require(RejectsOutputStatus(0, &output));
-    Require(RejectsOutputStatus(-1, &output));
-    Require(RejectsOutputStatus(NEVER_OPENED_HANDLE, &output));
+    Require(sceVideoOutGetOutputStatus(handle, nullptr) == static_cast<int>(0x80290002u));
+    Require(sceVideoOutGetOutputStatus(-1, nullptr) == static_cast<int>(0x80290002u));
+    Require(sceVideoOutGetOutputStatus(0, &output) == static_cast<int>(0x8029000Bu));
+    Require(sceVideoOutGetOutputStatus(-1, &output) == static_cast<int>(0x8029000Bu));
+    Require(sceVideoOutGetOutputStatus(NEVER_OPENED_HANDLE, &output) == static_cast<int>(0x8029000Bu));
 
     Require(sceVideoOutClose(handle) == 0);
-    Require(Rejects(handle, &status));
-    Require(RejectsOutputStatus(handle, &output));
+    Require(sceVideoOutGetResolutionStatus(handle, &status) == static_cast<int>(0x8029000Bu));
+    Require(sceVideoOutGetOutputStatus(handle, &output) == static_cast<int>(0x8029000Bu));
     Require(sceVideoOutGetOutputStatusWithVrr(handle, vrr.data()) == static_cast<int>(0x8029000Bu));
     Require(sceVideoOutGetOutputStatusWithVrr(handle, nullptr) == static_cast<int>(0x80290002u));
     LibcRunShutdown_nid_postfix();

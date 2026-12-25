@@ -220,6 +220,7 @@ std::array<std::uint32_t, 4> SamplerDescriptor() {
 }
 
 void Dispatch(AgcDriver::VulkanDevice& device, const std::uint8_t* texels, std::uint32_t minLodLevel) {
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     std::vector<std::uint32_t> userData(16, 0u);
     const auto buffer = BufferDescriptor(Buffer.data(), static_cast<std::uint32_t>(Buffer.size() * 4u));
     const auto texture = TextureDescriptor(texels, minLodLevel);

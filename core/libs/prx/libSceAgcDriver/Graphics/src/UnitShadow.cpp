@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -39,10 +40,7 @@ std::uint64_t BudgetBytes(const Context& context) {
             budget = UnitShadowBudget(context.memory, nullptr);
             return;
         }
-        VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-        VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
-        properties.pNext = &reported;
-        context.memoryProperties2(context.physical, &properties);
+        const auto reported = context.ReportedBudget();
         budget = UnitShadowBudget(context.memory, &reported);
     });
     return budget;
@@ -88,6 +86,7 @@ struct UnitShadow {
     std::uint64_t importBase = 0;
     std::uint64_t importBytes = 0;
     VkBuffer importBuffer = VK_NULL_HANDLE;
+    VkDeviceAddress importAddress = 0;
     std::uint64_t importLead = 0;
     std::uint64_t base = 0;
     // Per unit: 0 = never shadowed, else the tracker generation the slab bytes are current at;
@@ -101,13 +100,86 @@ struct UnitShadow {
     std::vector<std::uint64_t> slabFailedUntil;
     std::uint32_t liveUnits = 0;
 
+    struct SlabOverlay {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        VkDeviceAddress deviceAddress = 0;
+        std::uint64_t generation = 0;
+    };
+    struct SlabCache {
+        bool dirty = true;
+        bool hasFallback = false;
+        std::uint32_t liveUnits = 0;
+        std::uint64_t liveBegin = 0;
+        std::uint64_t liveEnd = 0;
+        std::uint64_t minGeneration = 0;
+        std::uint64_t verifiedGen = 0;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> runs;
+        std::vector<SlabOverlay> overlays;
+    };
+    std::vector<SlabCache> slabCache;
+
     std::uint64_t Units() const { return generation.size(); }
     std::uint64_t UnitBegin(std::uint64_t unit) const { return base + unit * UnitBytes; }
     std::uint64_t UnitOf(std::uint64_t address) const { return (address - base) / UnitBytes; }
     std::uint64_t ImportEnd() const { return importBase + importBytes; }
-    // The unit's bytes inside the import.
     std::pair<std::uint64_t, std::uint64_t> UnitRange(std::uint64_t unit) const { return {std::max(UnitBegin(unit), importBase), std::min(UnitBegin(unit + 1), ImportEnd())}; }
     bool Live(std::uint64_t unit) const { return generation[unit] != 0 && published[unit] == 0; }
+    void DirtySlab(std::uint64_t unit) {
+        const auto idx = static_cast<std::size_t>(unit / SlabUnits());
+        if (idx < slabCache.size()) slabCache[idx].dirty = true;
+    }
+    void DirtySlabs(std::uint64_t first, std::uint64_t last) {
+        if (first > last || slabCache.empty()) return;
+        const auto s0 = static_cast<std::size_t>(first / SlabUnits());
+        const auto s1 = std::min(slabCache.size() - 1, static_cast<std::size_t>(last / SlabUnits()));
+        for (auto s = s0; s <= s1; ++s) slabCache[s].dirty = true;
+    }
+    void RefreshSlabCache(std::size_t slabIndex) {
+        auto& cache = slabCache[slabIndex];
+        if (!cache.dirty) return;
+        cache.dirty = false;
+        cache.hasFallback = false;
+        cache.liveUnits = 0;
+        cache.liveBegin = 0;
+        cache.liveEnd = 0;
+        cache.minGeneration = std::numeric_limits<std::uint64_t>::max();
+        cache.verifiedGen = 0;
+        cache.runs.clear();
+        cache.overlays.clear();
+        const auto firstUnit = static_cast<std::uint64_t>(slabIndex) * SlabUnits();
+        const auto lastUnit = std::min<std::uint64_t>(Units(), firstUnit + SlabUnits());
+        const auto& slab = slabs[slabIndex];
+        const bool slabValid = slab != nullptr && slab->deviceAddress != 0 && importAddress != 0;
+        for (auto unit = firstUnit; unit < lastUnit; ++unit) {
+            if (!Live(unit)) continue;
+            ++cache.liveUnits;
+            const auto [unitBegin, unitEnd] = UnitRange(unit);
+            if (cache.liveUnits == 1) cache.liveBegin = unitBegin;
+            cache.liveEnd = unitEnd;
+            cache.minGeneration = std::min(cache.minGeneration, generation[unit]);
+            if (!cache.runs.empty() && cache.runs.back().second + 1 == unit) {
+                cache.runs.back().second = unit;
+            } else {
+                cache.runs.emplace_back(unit, unit);
+            }
+            const auto& prod = produced[unit];
+            const bool fullUnit = prod.size() == 1 && UnitBegin(unit) + prod.front().first <= unitBegin && UnitBegin(unit) + prod.front().second >= unitEnd;
+            if (!slabValid || !fullUnit) {
+                cache.hasFallback = true;
+                continue;
+            }
+            if (unitEnd <= unitBegin) continue;
+            const VkDeviceAddress slabAddr = slab->deviceAddress + (unit - slab->firstUnit) * UnitBytes + (unitBegin - UnitBegin(unit));
+            if (!cache.overlays.empty() && cache.overlays.back().end == unitBegin && cache.overlays.back().deviceAddress + (cache.overlays.back().end - cache.overlays.back().begin) == slabAddr) {
+                cache.overlays.back().end = unitEnd;
+                cache.overlays.back().generation = std::min(cache.overlays.back().generation, generation[unit]);
+            } else {
+                cache.overlays.push_back({unitBegin, unitEnd, slabAddr, generation[unit]});
+            }
+        }
+        if (cache.liveUnits == 0) cache.minGeneration = 0;
+    }
     void Recount() {
         std::uint32_t live = 0;
         for (std::uint64_t unit = 0; unit < Units(); ++unit) live += Live(unit) ? 1u : 0u;
@@ -204,6 +276,7 @@ std::shared_ptr<UnitShadow> findOrCreate(Shadows& registry, const Context& conte
     shadow->importBase = import.base;
     shadow->importBytes = import.bytes;
     shadow->importBuffer = import.buffer;
+    shadow->importAddress = import.address;
     shadow->importLead = import.lead;
     shadow->base = import.base & ~(UnitBytes - 1);
     const auto units = (import.base + import.bytes - shadow->base + UnitBytes - 1) / UnitBytes;
@@ -213,6 +286,7 @@ std::shared_ptr<UnitShadow> findOrCreate(Shadows& registry, const Context& conte
     const auto slabs = (units + SlabUnits() - 1) / SlabUnits();
     shadow->slabs.assign(static_cast<std::size_t>(slabs), nullptr);
     shadow->slabFailedUntil.assign(static_cast<std::size_t>(slabs), 0);
+    shadow->slabCache.assign(static_cast<std::size_t>(slabs), {});
     registry.byBase.emplace(import.base, shadow);
     return shadow;
 }
@@ -220,26 +294,72 @@ std::shared_ptr<UnitShadow> findOrCreate(Shadows& registry, const Context& conte
 // One tracker query over units [first, last]: `changed[k]` (k = unit - first) whether a block
 // stamp exceeds the unit's generation (a generation of 0 reads as changed), `cpu[k]` whether a
 // collect made it (a CPU store).
-void changedUnits(const UnitShadow& shadow, std::uint64_t first, std::uint64_t last, std::vector<std::uint8_t>& changed, std::vector<std::uint8_t>& cpu) {
+void changedUnits(const UnitShadow& shadow, std::uint64_t first, std::uint64_t last, std::vector<std::uint8_t>& changed, std::vector<std::uint8_t>& cpu, std::uint64_t* observedGeneration = nullptr) {
     const auto count = static_cast<std::size_t>(last - first + 1);
     changed.assign(count, 1);
     cpu.assign(count, 1);
+    if (observedGeneration != nullptr) *observedGeneration = 0;
     const auto begin = std::max(shadow.UnitBegin(first), shadow.importBase);
     const auto end = std::min(shadow.UnitBegin(last + 1), shadow.ImportEnd());
     if (end <= begin) return;
-    GuestMemory::ChangedBlocks(begin, static_cast<std::size_t>(end - begin), std::span(shadow.generation).subspan(static_cast<std::size_t>(first), count), changed, cpu);
+    GuestMemory::ChangedBlocks(begin, static_cast<std::size_t>(end - begin), std::span(shadow.generation).subspan(static_cast<std::size_t>(first), count), changed, cpu, observedGeneration);
+}
+
+constexpr std::uint8_t UnitNotCollected = 2;
+static_assert(UnitNotCollected != GuestMemory::BlockWritten && UnitNotCollected != GuestMemory::BlockUnchanged);
+
+void collectUnits(const UnitShadow& shadow, std::uint64_t first, std::uint64_t last, std::vector<std::uint64_t>& failedUnits) {
+    const auto begin = std::max(shadow.UnitBegin(first), shadow.importBase);
+    const auto end = std::min(shadow.UnitBegin(last + 1), shadow.ImportEnd());
+    if (end <= begin || GuestMemory::CollectWrites(begin, static_cast<std::size_t>(end - begin)) != 0) return;
+    if (first == last) {
+        failedUnits.push_back(first);
+        return;
+    }
+    const auto middle = first + (last - first) / 2;
+    collectUnits(shadow, first, middle, failedUnits);
+    collectUnits(shadow, middle + 1, last, failedUnits);
+}
+
+bool anyUnitIn(const std::vector<std::uint64_t>& units, std::uint64_t first, std::uint64_t last) {
+    const auto found = std::lower_bound(units.begin(), units.end(), first);
+    return found != units.end() && *found <= last;
+}
+
+void changedCollectedUnits(const UnitShadow& shadow, std::uint64_t first, std::uint64_t last, const std::vector<std::uint64_t>& failedUnits, std::vector<std::uint8_t>& changed, std::vector<std::uint8_t>& cpu, std::uint64_t* observedGeneration = nullptr) {
+    auto failed = std::lower_bound(failedUnits.begin(), failedUnits.end(), first);
+    if (failed == failedUnits.end() || *failed > last) {
+        changedUnits(shadow, first, last, changed, cpu, observedGeneration);
+        return;
+    }
+    if (observedGeneration != nullptr) *observedGeneration = 0;
+    const auto count = static_cast<std::size_t>(last - first + 1);
+    changed.assign(count, UnitNotCollected);
+    cpu.assign(count, 0);
+    std::vector<std::uint8_t> changedPart, cpuPart;
+    for (auto from = first; from <= last;) {
+        const auto stop = failed != failedUnits.end() && *failed <= last ? *failed++ : last + 1;
+        if (stop > from) {
+            changedUnits(shadow, from, stop - 1, changedPart, cpuPart);
+            std::copy(changedPart.begin(), changedPart.end(), changed.begin() + static_cast<std::ptrdiff_t>(from - first));
+            std::copy(cpuPart.begin(), cpuPart.end(), cpu.begin() + static_cast<std::ptrdiff_t>(from - first));
+        }
+        from = stop + 1;
+    }
 }
 
 std::shared_ptr<ShadowSlab> makeSlab(const Context& context, std::uint64_t firstUnit, std::uint32_t units) {
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = static_cast<VkDeviceSize>(units) * UnitBytes;
-    info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | (context.bufferDeviceAddress ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0u);
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VkBuffer buffer = VK_NULL_HANDLE;
     if (context.Function<PFN_vkCreateBuffer>("vkCreateBuffer")(context.device, &info, nullptr, &buffer) != VK_SUCCESS) return nullptr;
     VkMemoryRequirements requirements{};
     context.Function<PFN_vkGetBufferMemoryRequirements>("vkGetBufferMemoryRequirements")(context.device, buffer, &requirements);
+    const VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
     VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    if (context.bufferDeviceAddress) allocation.pNext = &flags;
     allocation.allocationSize = requirements.size;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     try {
@@ -256,7 +376,12 @@ std::shared_ptr<ShadowSlab> makeSlab(const Context& context, std::uint64_t first
         context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, buffer, nullptr);
         return nullptr;
     }
-    return std::make_shared<ShadowSlab>(context, buffer, memory, firstUnit, units);
+    VkDeviceAddress deviceAddress = 0;
+    if (context.bufferDeviceAddress) {
+        const VkBufferDeviceAddressInfo addressInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buffer};
+        deviceAddress = context.Function<PFN_vkGetBufferDeviceAddressKHR>("vkGetBufferDeviceAddressKHR")(context.device, &addressInfo);
+    }
+    return std::make_shared<ShadowSlab>(context, buffer, memory, firstUnit, units, deviceAddress);
 }
 
 struct SlabCopies {
@@ -283,7 +408,7 @@ bool recordCopiesOnCpu(const UnitShadow& shadow, const std::vector<SlabCopies>& 
         std::uint64_t size;
     };
     std::vector<Piece> pieces;
-    const auto commands = recorder->Commands();
+    const auto commands = recorder->Commands(PassBreak::Copy);
     const auto timing = recorder->BeginGpuTiming(Recorder::CommandClass::ShadowPublish);
     constexpr VkAccessFlags transferAccess = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, transferAccess);
@@ -328,9 +453,10 @@ void recordCopies(const UnitShadow& shadow, const std::vector<SlabCopies>& copie
     std::unique_ptr<CommandBatch> batch;
     VkCommandBuffer commands = VK_NULL_HANDLE;
     VkAccessFlags covered = 0;
+    VkPipelineStageFlags coveredStages = 0;
     auto timing = Recorder::NoTiming;
     if (recorder != nullptr) {
-        commands = recorder->Commands(&covered);
+        commands = recorder->Commands(PassBreak::Copy, &covered, &coveredStages);
         timing = recorder->BeginGpuTiming(CommandClass::ShadowPublish);
         if (Recorder::BarrierValidate()) recorder->NoteAccess(CommandClass::ShadowPublish, Recorder::Access{{}, ranges, {}, VK_PIPELINE_STAGE_TRANSFER_BIT});
     } else {
@@ -340,7 +466,8 @@ void recordCopies(const UnitShadow& shadow, const std::vector<SlabCopies>& copie
     // The retile that filled the slab (its trailing barrier covers transfer reads and writes) and
     // every earlier import writer precede the copies; the CopyBuffer merge rule.
     constexpr VkAccessFlags transferAccess = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    if (recorder != nullptr && (covered & transferAccess) == transferAccess && Recorder::MergeBarriers()) {
+    const bool transferStageCovered = (coveredStages & (VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)) != 0;
+    if (recorder != nullptr && transferStageCovered && (covered & transferAccess) == transferAccess && Recorder::MergeBarriers()) {
         Recorder::CountMerged(CommandClass::ShadowPublish);
     } else {
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, transferAccess);
@@ -473,7 +600,10 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
             ++units;
         }
         shadow->liveUnits -= ended;
-        if (ended != 0) liveChanged();
+        if (ended != 0) {
+            shadow->DirtySlabs(first, last);
+            liveChanged();
+        }
     }
     if (units == 0) return 0;
     Stats().published[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
@@ -540,6 +670,7 @@ bool evictOne(Shadows& registry) {
         victim->published[unit] = 0;
     }
     victim->Recount();
+    victim->DirtySlabs(firstUnit, lastUnit);
     liveChanged();
     registry.liveBytes -= SlabBytes(*slab);
     --registry.liveSlabs;
@@ -561,6 +692,10 @@ std::uint64_t UnitShadowBudget(const VkPhysicalDeviceMemoryProperties& memory, c
 bool UnitShadowEnabled() {
     static const bool enabled = std::getenv("APS5_NO_UNIT_SHADOW") == nullptr && GuestMemory::WriteWatched();
     return enabled;
+}
+
+std::uint64_t PublishedAddressBytes() {
+    return Stats().publishedBytes[static_cast<std::size_t>(PublishReason::Address)].load(std::memory_order_relaxed);
 }
 
 bool ShadowVerify() {
@@ -589,7 +724,7 @@ PublishReason PublishReasonFor(const char* flushReason) {
     return PublishReason::Other;
 }
 
-ShadowSlab::ShadowSlab(const Context& context, VkBuffer buffer, VkDeviceMemory memory, std::uint64_t firstUnit, std::uint32_t units) : context(context), buffer(buffer), memory(memory), firstUnit(firstUnit), units(units) {}
+ShadowSlab::ShadowSlab(const Context& context, VkBuffer buffer, VkDeviceMemory memory, std::uint64_t firstUnit, std::uint32_t units, VkDeviceAddress deviceAddress) : context(context), buffer(buffer), memory(memory), firstUnit(firstUnit), units(units), deviceAddress(deviceAddress) {}
 
 ShadowSlab::~ShadowSlab() {
     if (buffer != VK_NULL_HANDLE) context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, buffer, nullptr);
@@ -636,20 +771,6 @@ std::size_t PublishShadow(std::uint64_t address, std::size_t bytes, PublishScope
 
 namespace {
 
-bool anyShadowedLocked(const Shadows& registry, std::uint64_t address, std::size_t bytes) {
-    if (bytes == 0) return false;
-    const auto end = bytes > std::numeric_limits<std::uint64_t>::max() - address ? std::numeric_limits<std::uint64_t>::max() : address + bytes;
-    return anyOverlapping(registry, address, end, [&](const std::shared_ptr<UnitShadow>& shadow) {
-        if (shadow->liveUnits == 0) return false;
-        const auto begin = std::max(address, shadow->importBase);
-        const auto stop = std::min(end, shadow->ImportEnd());
-        for (auto unit = shadow->UnitOf(begin); unit <= shadow->UnitOf(stop - 1); ++unit) {
-            if (shadow->Live(unit)) return true;
-        }
-        return false;
-    });
-}
-
 std::shared_ptr<const LiveRanges> currentLiveRanges() {
     auto& registry = Registry();
     std::lock_guard lock(registry.mutex);
@@ -693,18 +814,22 @@ bool AnyPublishInProgress() {
 }
 
 bool AnyShadowedOverlaps(std::uint64_t address, std::size_t bytes) {
-    if (!UnitShadowEnabled() || bytes == 0) return false;
-    auto& registry = Registry();
-    std::lock_guard lock(registry.mutex);
-    return anyShadowedLocked(registry, address, bytes);
+    return !LiveUnitsClear(address, bytes);
 }
 
 bool AnyShadowedOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     if (!UnitShadowEnabled() || ranges.empty()) return false;
-    auto& registry = Registry();
-    std::lock_guard lock(registry.mutex);
+    auto& copy = ThreadScratch<std::shared_ptr<const LiveRanges>, LiveRangesTag>();
+    const auto serial = liveSerial.load(std::memory_order_acquire);
+    if (copy == nullptr || copy->serial != serial) {
+        auto published = publishedLive.load(std::memory_order_acquire);
+        copy = published != nullptr && published->serial == serial ? std::move(published) : currentLiveRanges();
+    }
+    if (copy->ranges.empty()) return false;
     for (const auto& [begin, end] : ranges) {
-        if (end > begin && anyShadowedLocked(registry, begin, static_cast<std::size_t>(end - begin))) return true;
+        if (end <= begin) continue;
+        const auto it = std::upper_bound(copy->ranges.begin(), copy->ranges.end(), begin, [](std::uint64_t value, const std::pair<std::uint64_t, std::uint64_t>& range) { return value < range.second; });
+        if (it != copy->ranges.end() && it->first < end) return true;
     }
     return false;
 }
@@ -786,6 +911,7 @@ std::optional<ShadowDestination> ShadowDestinationFor(const Context& context, co
         }
         if (shadow->slabs[slabIndex] == nullptr) {
             shadow->slabs[slabIndex] = slab;
+            if (slabIndex < shadow->slabCache.size()) shadow->slabCache[slabIndex].dirty = true;
             registry.liveBytes += SlabBytes(*slab);
             registry.peakBytes = std::max(registry.peakBytes, registry.liveBytes);
             ++registry.liveSlabs;
@@ -948,6 +1074,7 @@ void MarkShadowed(const HostImport& import, std::span<const ShadowedRange> range
                 AddProducedSpan(produced, from, to);
                 shadow->generation[unit] = generation;
                 shadow->published[unit] = 0;
+                shadow->DirtySlab(unit);
                 current->lastUse = present;
             }
         }
@@ -991,7 +1118,10 @@ void RetireShadow(VkDevice device, const HostImport& import, const std::function
             }
         }
         shadow->Recount();
-        if (dropped != 0) liveChanged();
+        if (dropped != 0) {
+            if (shadow->Units() != 0) shadow->DirtySlabs(0, shadow->Units() - 1);
+            liveChanged();
+        }
     }
     if (dropped != 0) Stats().droppedOnRetire.fetch_add(dropped, std::memory_order_relaxed);
     std::size_t published = 0;
@@ -1016,6 +1146,395 @@ void RetireShadow(VkDevice device, const HostImport& import, const std::function
     if (TraceEnabled()) std::fprintf(stderr, "[shadow] retire import 0x%llx+0x%llx: %zu units published, %llu dropped (memory no longer registered)\n", static_cast<unsigned long long>(import.base), static_cast<unsigned long long>(import.bytes), published, static_cast<unsigned long long>(dropped));
     registry.byBase.erase(found);
     liveChanged();
+}
+
+bool RetireShadowReadsRegistered(const HostImport& import) {
+    if (!UnitShadowEnabled()) return false;
+    auto& registry = Registry();
+    std::lock_guard lock(registry.mutex);
+    const auto shadow = find(registry, import);
+    if (shadow == nullptr || shadow->liveUnits == 0) return false;
+    for (std::uint64_t unit = 0; unit < shadow->Units(); ++unit) {
+        if (!shadow->Live(unit)) continue;
+        const auto [begin, end] = shadow->UnitRange(unit);
+        if (end > begin) return true;
+    }
+    return false;
+}
+
+std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uint64_t address, std::size_t bytes, bool writable) {
+    if (!UnitShadowEnabled() || bytes == 0) return {};
+    const auto end = bytes > std::numeric_limits<std::uint64_t>::max() - address ? std::numeric_limits<std::uint64_t>::max() : address + bytes;
+    if (end <= address) return {};
+    const bool useCache = !RuntimeSwitches::Set(RuntimeSwitch::NoShadowOverlayCache);
+    struct LiveCandidate {
+        std::shared_ptr<UnitShadow> shadow;
+        std::uint64_t first = 0;
+        std::uint64_t last = 0;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> liveRuns;
+        std::vector<std::uint64_t> failedUnits;
+        std::vector<std::size_t> slabs;
+    };
+    std::vector<LiveCandidate> candidates;
+    {
+        auto& registry = Registry();
+        std::lock_guard lock(registry.mutex);
+        anyOverlapping(registry, address, end, [&](const std::shared_ptr<UnitShadow>& shadow) {
+            if (shadow->context.device != device || shadow->liveUnits == 0) return false;
+            const auto begin = std::max(address, shadow->importBase);
+            const auto stop = std::min(end, shadow->ImportEnd());
+            if (stop <= begin) return false;
+            const auto first = shadow->UnitOf(begin);
+            const auto last = shadow->UnitOf(stop - 1);
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> liveRuns;
+            std::vector<std::size_t> slabs;
+            if (useCache && !shadow->slabCache.empty()) {
+                const auto firstSlab = static_cast<std::size_t>(first / SlabUnits());
+                const auto lastSlab = std::min(shadow->slabCache.size() - 1, static_cast<std::size_t>(last / SlabUnits()));
+                for (auto s = firstSlab; s <= lastSlab; ++s) {
+                    shadow->RefreshSlabCache(s);
+                    const auto& cache = shadow->slabCache[s];
+                    if (cache.liveUnits == 0) continue;
+                    bool addedSlab = false;
+                    for (const auto& [r0, r1] : cache.runs) {
+                        const auto c0 = std::max(r0, first);
+                        const auto c1 = std::min(r1, last);
+                        if (c0 > c1) continue;
+                        if (!addedSlab) {
+                            slabs.push_back(s);
+                            addedSlab = true;
+                        }
+                        if (!liveRuns.empty() && liveRuns.back().second + 1 == c0) {
+                            liveRuns.back().second = c1;
+                        } else {
+                            liveRuns.emplace_back(c0, c1);
+                        }
+                    }
+                }
+            } else {
+                std::uint64_t seen = 0;
+                for (auto unit = first; unit <= last && seen < shadow->liveUnits; ++unit) {
+                    if (!shadow->Live(unit)) continue;
+                    ++seen;
+                    if (!liveRuns.empty() && liveRuns.back().second + 1 == unit) {
+                        liveRuns.back().second = unit;
+                    } else {
+                        liveRuns.emplace_back(unit, unit);
+                    }
+                }
+            }
+            if (!liveRuns.empty()) candidates.push_back({shadow, first, last, std::move(liveRuns), {}, std::move(slabs)});
+            return false;
+        });
+    }
+    if (candidates.empty()) return {};
+    for (auto& candidate : candidates) {
+        for (const auto& [runFirst, runLast] : candidate.liveRuns) collectUnits(*candidate.shadow, runFirst, runLast, candidate.failedUnits);
+    }
+    struct Fallback {
+        std::shared_ptr<UnitShadow> shadow;
+        std::uint64_t first = 0;
+        std::uint64_t last = 0;
+        std::vector<std::uint8_t> selected;
+    };
+    std::vector<Fallback> fallbacks;
+    std::vector<ShadowBdaOverlay> overlays;
+    const auto present = Recorder::Presents();
+    {
+        auto& registry = Registry();
+        std::lock_guard lock(registry.mutex);
+        std::vector<std::uint8_t> changed, cpu;
+        if (useCache) {
+            std::vector<GuestMemory::UnchangedQuery> queries;
+            std::vector<std::vector<std::size_t>> queryIndices(candidates.size());
+            constexpr std::size_t NoQuery = std::numeric_limits<std::size_t>::max();
+            for (std::size_t ci = 0; ci < candidates.size(); ++ci) {
+                const auto& candidate = candidates[ci];
+                const auto& shadow = candidate.shadow;
+                queryIndices[ci].assign(candidate.slabs.size(), NoQuery);
+                for (std::size_t si = 0; si < candidate.slabs.size(); ++si) {
+                    const auto s = candidate.slabs[si];
+                    const bool wasDirty = shadow->slabCache[s].dirty;
+                    if (wasDirty) shadow->RefreshSlabCache(s);
+                    const auto& cache = shadow->slabCache[s];
+                    if (cache.liveUnits == 0) continue;
+                    const auto& slab = shadow->slabs[s];
+                    const bool slabFailed = !cache.runs.empty() && anyUnitIn(candidate.failedUnits, cache.runs.front().first, cache.runs.back().second);
+                    if (!wasDirty && !slabFailed && !cache.hasFallback && slab != nullptr && slab->deviceAddress != 0 && shadow->importAddress != 0 && address <= cache.liveBegin && end >= cache.liveEnd && cache.liveEnd > cache.liveBegin) {
+                        queryIndices[ci][si] = queries.size();
+                        const auto checkGen = cache.verifiedGen != 0 ? cache.verifiedGen : cache.minGeneration;
+                        queries.push_back({cache.liveBegin, static_cast<std::size_t>(cache.liveEnd - cache.liveBegin), checkGen});
+                    }
+                }
+            }
+            std::vector<std::uint8_t> unchanged(queries.size(), 0);
+            if (!queries.empty()) GuestMemory::BlocksUnchangedSince(queries, unchanged);
+            for (std::size_t ci = 0; ci < candidates.size(); ++ci) {
+                const auto& candidate = candidates[ci];
+                const auto& shadow = candidate.shadow;
+                bool droppedStale = false;
+                for (std::size_t si = 0; si < candidate.slabs.size(); ++si) {
+                    const auto s = candidate.slabs[si];
+                    const auto& cache = shadow->slabCache[s];
+                    if (cache.liveUnits == 0) continue;
+                    const auto qIdx = queryIndices[ci][si];
+                    if (qIdx != NoQuery && unchanged[qIdx] != 0) {
+                        const auto& slab = shadow->slabs[s];
+                        slab->lastUse = present;
+                        std::shared_ptr<ShadowSlabPin> pin;
+                        if (writable) pin = std::make_shared<ShadowSlabPin>(slab);
+                        for (const auto& ov : cache.overlays) {
+                            overlays.push_back({ov.begin, ov.end, ov.deviceAddress, shadow->importBase, shadow->importAddress, ov.generation, slab, pin});
+                        }
+                        continue;
+                    }
+                    std::shared_ptr<ShadowSlabPin> slabPin;
+                    bool slabDroppedStale = false;
+                    bool slabHadFallback = false;
+                    bool anyRunChecked = false;
+                    std::uint64_t minObservedGen = std::numeric_limits<std::uint64_t>::max();
+                    for (const auto& [r0, r1] : cache.runs) {
+                        const auto runFirst = std::max(r0, candidate.first);
+                        const auto runLast = std::min(r1, candidate.last);
+                        if (runFirst > runLast) continue;
+                        std::uint64_t observedGen = 0;
+                        changedCollectedUnits(*shadow, runFirst, runLast, candidate.failedUnits, changed, cpu, &observedGen);
+                        anyRunChecked = true;
+                        minObservedGen = std::min(minObservedGen, observedGen);
+                        std::vector<std::uint8_t> selected;
+                        bool anyFallback = false;
+                        for (auto unit = runFirst; unit <= runLast; ++unit) {
+                            if (!shadow->Live(unit)) continue;
+                            const auto k = static_cast<std::size_t>(unit - runFirst);
+                            if (changed[k] == UnitNotCollected) {
+                                fallbacks.push_back({shadow, unit, unit, {1}});
+                                slabHadFallback = true;
+                                continue;
+                            }
+                            if (changed[k] == GuestMemory::BlockWritten) {
+                                shadow->generation[unit] = 0;
+                                shadow->published[unit] = 0;
+                                shadow->DirtySlab(unit);
+                                (cpu[k] != 0 ? Stats().staleDroppedCpu : Stats().staleDroppedDriver).fetch_add(1, std::memory_order_relaxed);
+                                slabDroppedStale = true;
+                                droppedStale = true;
+                                continue;
+                            }
+                            const auto& slab = shadow->slabs[s];
+                            const auto [unitBegin, unitEnd] = shadow->UnitRange(unit);
+                            const auto& produced = shadow->produced[unit];
+                            const bool fullUnit = produced.size() == 1 && shadow->UnitBegin(unit) + produced.front().first <= unitBegin && shadow->UnitBegin(unit) + produced.front().second >= unitEnd;
+                            if (slab == nullptr || slab->deviceAddress == 0 || shadow->importAddress == 0 || !fullUnit) {
+                                if (selected.empty()) selected.assign(static_cast<std::size_t>(runLast - runFirst + 1), 0);
+                                selected[k] = 1;
+                                anyFallback = true;
+                                slabHadFallback = true;
+                                continue;
+                            }
+                            slab->lastUse = present;
+                            std::shared_ptr<ShadowSlabPin> pin;
+                            if (writable) {
+                                if (slabPin == nullptr) slabPin = std::make_shared<ShadowSlabPin>(slab);
+                                pin = slabPin;
+                            }
+                            for (const auto& [from, to] : produced) {
+                                const auto sBegin = std::max(unitBegin, shadow->UnitBegin(unit) + from);
+                                const auto sEnd = std::min(unitEnd, shadow->UnitBegin(unit) + to);
+                                if (sEnd <= sBegin) continue;
+                                const VkDeviceAddress slabAddr = slab->deviceAddress + (unit - slab->firstUnit) * UnitBytes + (sBegin - shadow->UnitBegin(unit));
+                                if (!overlays.empty() && overlays.back().end == sBegin && overlays.back().slab == slab && overlays.back().deviceAddress + (overlays.back().end - overlays.back().begin) == slabAddr && overlays.back().importBase == shadow->importBase && overlays.back().importAddress == shadow->importAddress) {
+                                    overlays.back().end = sEnd;
+                                    overlays.back().generation = std::min(overlays.back().generation, shadow->generation[unit]);
+                                } else {
+                                    overlays.push_back({sBegin, sEnd, slabAddr, shadow->importBase, shadow->importAddress, shadow->generation[unit], slab, pin});
+                                }
+                            }
+                        }
+                        if (anyFallback) fallbacks.push_back({shadow, runFirst, runLast, std::move(selected)});
+                    }
+                    if (!slabDroppedStale && !slabHadFallback && !cache.hasFallback && !shadow->slabCache[s].dirty && anyRunChecked && minObservedGen != 0 && minObservedGen != std::numeric_limits<std::uint64_t>::max() && address <= cache.liveBegin && end >= cache.liveEnd) {
+                        shadow->slabCache[s].verifiedGen = minObservedGen;
+                    }
+                }
+                if (droppedStale) {
+                    shadow->Recount();
+                    liveChanged();
+                }
+            }
+        } else {
+            for (const auto& candidate : candidates) {
+                const auto& shadow = candidate.shadow;
+                bool droppedStale = false;
+                std::map<const ShadowSlab*, std::shared_ptr<ShadowSlabPin>> slabPins;
+                for (const auto& [runFirst, runLast] : candidate.liveRuns) {
+                    changedCollectedUnits(*shadow, runFirst, runLast, candidate.failedUnits, changed, cpu);
+                    std::vector<std::uint8_t> selected;
+                    bool anyFallback = false;
+                    for (auto unit = runFirst; unit <= runLast; ++unit) {
+                        if (!shadow->Live(unit)) continue;
+                        const auto k = static_cast<std::size_t>(unit - runFirst);
+                        if (changed[k] == UnitNotCollected) {
+                            fallbacks.push_back({shadow, unit, unit, {1}});
+                            continue;
+                        }
+                        if (changed[k] == GuestMemory::BlockWritten) {
+                            shadow->generation[unit] = 0;
+                            shadow->published[unit] = 0;
+                            shadow->DirtySlab(unit);
+                            (cpu[k] != 0 ? Stats().staleDroppedCpu : Stats().staleDroppedDriver).fetch_add(1, std::memory_order_relaxed);
+                            droppedStale = true;
+                            continue;
+                        }
+                        const auto& slab = shadow->slabs[static_cast<std::size_t>(unit / SlabUnits())];
+                        const auto [unitBegin, unitEnd] = shadow->UnitRange(unit);
+                        const auto& produced = shadow->produced[unit];
+                        const bool fullUnit = produced.size() == 1 && shadow->UnitBegin(unit) + produced.front().first <= unitBegin && shadow->UnitBegin(unit) + produced.front().second >= unitEnd;
+                        if (slab == nullptr || slab->deviceAddress == 0 || shadow->importAddress == 0 || !fullUnit) {
+                            if (selected.empty()) selected.assign(static_cast<std::size_t>(runLast - runFirst + 1), 0);
+                            selected[k] = 1;
+                            anyFallback = true;
+                            continue;
+                        }
+                        slab->lastUse = present;
+                        std::shared_ptr<ShadowSlabPin> pin;
+                        if (writable) {
+                            auto& cachedPin = slabPins[slab.get()];
+                            if (cachedPin == nullptr) cachedPin = std::make_shared<ShadowSlabPin>(slab);
+                            pin = cachedPin;
+                        }
+                        for (const auto& [from, to] : produced) {
+                            const auto sBegin = std::max(unitBegin, shadow->UnitBegin(unit) + from);
+                            const auto sEnd = std::min(unitEnd, shadow->UnitBegin(unit) + to);
+                            if (sEnd <= sBegin) continue;
+                            const VkDeviceAddress slabAddr = slab->deviceAddress + (unit - slab->firstUnit) * UnitBytes + (sBegin - shadow->UnitBegin(unit));
+                            if (!overlays.empty() && overlays.back().end == sBegin && overlays.back().slab == slab && overlays.back().deviceAddress + (overlays.back().end - overlays.back().begin) == slabAddr && overlays.back().importBase == shadow->importBase && overlays.back().importAddress == shadow->importAddress) {
+                                overlays.back().end = sEnd;
+                                overlays.back().generation = std::min(overlays.back().generation, shadow->generation[unit]);
+                            } else {
+                                overlays.push_back({sBegin, sEnd, slabAddr, shadow->importBase, shadow->importAddress, shadow->generation[unit], slab, pin});
+                            }
+                        }
+                    }
+                    if (anyFallback) fallbacks.push_back({shadow, runFirst, runLast, std::move(selected)});
+                }
+                if (droppedStale) {
+                    shadow->Recount();
+                    liveChanged();
+                }
+            }
+        }
+    }
+    for (const auto& fb : fallbacks) publishUnits(fb.shadow, fb.first, fb.last, fb.selected, PublishReason::Address);
+    std::sort(overlays.begin(), overlays.end(), [](const ShadowBdaOverlay& a, const ShadowBdaOverlay& b) { return a.begin < b.begin; });
+    return overlays;
+}
+
+void FilterShadowOverlayWrites(VkDevice device, std::span<const ShadowBdaOverlay> overlays, std::span<const std::pair<std::uint64_t, std::uint64_t>> writtenPages) {
+    if (overlays.empty() || writtenPages.empty()) return;
+    struct Overlap {
+        std::uint64_t importBase = 0;
+        VkDeviceAddress importAddress = 0;
+        std::uint64_t cBegin = 0;
+        std::uint64_t cEnd = 0;
+    };
+    std::vector<Overlap> overlaps;
+    for (const auto& [wBegin, wEnd] : writtenPages) {
+        if (wEnd <= wBegin) continue;
+        auto it = std::lower_bound(overlays.begin(), overlays.end(), wBegin, [](const ShadowBdaOverlay& ov, std::uint64_t addr) { return ov.end <= addr; });
+        for (; it != overlays.end() && it->begin < wEnd; ++it) {
+            const auto cBegin = std::max(wBegin, it->begin);
+            const auto cEnd = std::min(wEnd, it->end);
+            if (cEnd <= cBegin) continue;
+            const auto unitBegin = std::max(it->begin, cBegin & ~(UnitBytes - 1));
+            const auto roundedEnd = (cEnd - 1) & ~(UnitBytes - 1);
+            const auto unitEnd = roundedEnd > std::numeric_limits<std::uint64_t>::max() - UnitBytes ? it->end : std::min(it->end, roundedEnd + UnitBytes);
+            if (unitEnd > unitBegin) overlaps.push_back({it->importBase, it->importAddress, unitBegin, unitEnd});
+        }
+    }
+    if (overlaps.empty()) return;
+    std::sort(overlaps.begin(), overlaps.end(), [](const Overlap& a, const Overlap& b) {
+        if (a.importBase != b.importBase) return a.importBase < b.importBase;
+        if (a.importAddress != b.importAddress) return a.importAddress < b.importAddress;
+        if (a.cBegin != b.cBegin) return a.cBegin < b.cBegin;
+        return a.cEnd < b.cEnd;
+    });
+    std::size_t mergedCount = 0;
+    for (const auto& overlap : overlaps) {
+        if (mergedCount != 0 && overlaps[mergedCount - 1].importBase == overlap.importBase && overlaps[mergedCount - 1].importAddress == overlap.importAddress && overlaps[mergedCount - 1].cEnd >= overlap.cBegin) {
+            overlaps[mergedCount - 1].cEnd = std::max(overlaps[mergedCount - 1].cEnd, overlap.cEnd);
+        } else {
+            overlaps[mergedCount++] = overlap;
+        }
+    }
+    overlaps.resize(mergedCount);
+    for (const auto& overlap : overlaps) {
+        GuestMemory::CollectWritesUncached(overlap.cBegin, static_cast<std::size_t>(overlap.cEnd - overlap.cBegin));
+    }
+    auto& registry = Registry();
+    std::lock_guard lock(registry.mutex);
+    std::vector<std::uint8_t> changed, cpu;
+    bool cleared = false;
+    for (const auto& overlap : overlaps) {
+        const auto found = registry.byBase.find(overlap.importBase);
+        if (found == registry.byBase.end()) continue;
+        const auto& shadow = found->second;
+        if (shadow->context.device != device || shadow->importAddress != overlap.importAddress) continue;
+        const auto first = shadow->UnitOf(overlap.cBegin);
+        const auto last = shadow->UnitOf(overlap.cEnd - 1);
+        changedUnits(*shadow, first, last, changed, cpu);
+        std::uint32_t dropped = 0;
+        for (auto unit = first; unit <= last; ++unit) {
+            const auto k = static_cast<std::size_t>(unit - first);
+            if (shadow->Live(unit) && changed[k] == GuestMemory::BlockWritten) {
+                shadow->generation[unit] = 0;
+                shadow->published[unit] = 0;
+                (cpu[k] != 0 ? Stats().staleDroppedCpu : Stats().staleDroppedDriver).fetch_add(1, std::memory_order_relaxed);
+                ++dropped;
+            }
+        }
+        if (dropped != 0) {
+            shadow->liveUnits -= dropped;
+            shadow->DirtySlabs(first, last);
+            cleared = true;
+        }
+    }
+    if (cleared) liveChanged();
+}
+
+void AdvanceShadowOverlayWrites(VkDevice device, std::span<const ShadowBdaOverlay> overlays, std::span<const std::pair<std::uint64_t, std::uint64_t>> writtenPages, std::uint64_t newGeneration) {
+    if (overlays.empty() || writtenPages.empty() || newGeneration == 0) return;
+    auto& registry = Registry();
+    std::lock_guard lock(registry.mutex);
+    std::vector<std::uint8_t> changed, cpu;
+    bool updated = false;
+    for (const auto& [wBegin, wEnd] : writtenPages) {
+        if (wEnd <= wBegin) continue;
+        auto it = std::lower_bound(overlays.begin(), overlays.end(), wBegin, [](const ShadowBdaOverlay& ov, std::uint64_t addr) { return ov.end <= addr; });
+        for (; it != overlays.end() && it->begin < wEnd; ++it) {
+            const auto found = registry.byBase.find(it->importBase);
+            if (found == registry.byBase.end()) continue;
+            const auto& shadow = found->second;
+            if (shadow->context.device != device || shadow->importAddress != it->importAddress) continue;
+            const auto cBegin = std::max(wBegin, it->begin);
+            const auto cEnd = std::min(wEnd, it->end);
+            if (cEnd <= cBegin) continue;
+            const auto first = shadow->UnitOf(cBegin);
+            const auto last = shadow->UnitOf(cEnd - 1);
+            changedUnits(*shadow, first, last, changed, cpu);
+            for (auto unit = first; unit <= last; ++unit) {
+                const auto k = static_cast<std::size_t>(unit - first);
+                if (cpu[k] != 0 || shadow->generation[unit] == 0) continue;
+                if (shadow->generation[unit] >= it->generation && shadow->generation[unit] < newGeneration && shadow->published[unit] == 0) {
+                    const auto [uBegin, uEnd] = shadow->UnitRange(unit);
+                    if (!GuestMemory::CpuUnchangedSinceLastCollect(uBegin, static_cast<std::size_t>(uEnd - uBegin), shadow->generation[unit])) continue;
+                    shadow->generation[unit] = newGeneration;
+                    shadow->DirtySlab(unit);
+                    updated = true;
+                }
+            }
+        }
+    }
+    if (updated) liveChanged();
 }
 
 void PublishAllShadows(const Context& context, PublishReason reason) {

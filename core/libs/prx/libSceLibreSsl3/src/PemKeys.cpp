@@ -126,6 +126,7 @@
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -133,6 +134,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -477,20 +479,121 @@ void EncodeFinal(EncodeContext& context, unsigned char* out, int* outLength) {
     *outLength = static_cast<int>(written);
 }
 
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() { errno = saved; }
+};
+
+bool ValidSpan(const void* pointer, std::size_t bytes) {
+    if (!pointer) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    return address <= std::numeric_limits<std::uintptr_t>::max() - bytes;
+}
+
+template <typename T>
+bool CopyIn(const void* source, T& destination) {
+    ErrnoGuard guard;
+    if (!ValidSpan(source, sizeof(T))) return false;
+    return GuestCopyIn_nid_no_patch(&destination, source, sizeof(T));
+}
+
+class CheckedWrite {
+public:
+    CheckedWrite(void* destination, std::size_t bytes) : destination_(destination), bytes_(bytes) {
+        ErrnoGuard guard;
+        if (bytes_ == 0) {
+            valid_ = destination_ != nullptr;
+            return;
+        }
+        if (!ValidSpan(destination_, bytes_)) return;
+        hostWrite_.emplace(destination_, bytes_);
+        valid_ = GuestWritable_nid_no_patch(destination_, bytes_);
+    }
+
+    bool Valid() const { return valid_; }
+
+    bool Write(const void* source, std::size_t bytes) const {
+        if (!valid_ || bytes != bytes_) return false;
+        if (bytes == 0) return true;
+        ErrnoGuard guard;
+        return GuestCopyOut_nid_no_patch(destination_, source, bytes);
+    }
+
+private:
+    void* destination_ = nullptr;
+    std::size_t bytes_ = 0;
+    std::optional<GuestArena::HostWrite> hostWrite_;
+    bool valid_ = false;
+};
+
+struct ClearAndFreeGuard {
+    unsigned char* pointer = nullptr;
+    std::size_t length = 0;
+
+    ~ClearAndFreeGuard() {
+        if (pointer != nullptr) {
+            ClearBytes(pointer, length);
+            free_nid_postfix(pointer);
+        }
+    }
+};
+
+template <typename T, typename FreeFn>
+void ReplaceGuestOutput(T** slot, T* replacement, FreeFn freePrevious, const char* function) {
+    if (slot == nullptr) return;
+    T* previous = nullptr;
+    if (!CopyIn(slot, previous))
+        throw std::invalid_argument(std::string(function) + ": unreadable key output");
+    {
+        CheckedWrite slotWrite(slot, sizeof(previous));
+        if (!slotWrite.Valid() || !slotWrite.Write(&replacement, sizeof(replacement)))
+            throw std::invalid_argument(std::string(function) + ": unwritable key output");
+    }
+    if (previous != nullptr) freePrevious(previous);
+}
+
 int BioGets(LibreSsl::Bio* bio, char* buffer, int size) {
-    if (bio == nullptr || bio->method == nullptr || bio->method->gets == nullptr) {
+    if (bio == nullptr) {
         LibreSslPutError_nid_no_patch(BioLibrary, AnyFunction, BioUnsupportedMethod);
         return -2;
     }
-    const auto callback = bio->callback;
+    LibreSsl::Bio localBio {};
+    if (!CopyIn(bio, localBio))
+        throw std::invalid_argument("PEM_read_bio: unreadable BIO");
+    if (localBio.method == nullptr) {
+        LibreSslPutError_nid_no_patch(BioLibrary, AnyFunction, BioUnsupportedMethod);
+        return -2;
+    }
+    LibreSsl::BioMethod localMethod {};
+    if (!CopyIn(localBio.method, localMethod))
+        throw std::invalid_argument("PEM_read_bio: unreadable BIO method");
+    if (localMethod.gets == nullptr) {
+        LibreSslPutError_nid_no_patch(BioLibrary, AnyFunction, BioUnsupportedMethod);
+        return -2;
+    }
+    const auto callback = localBio.callback;
     int result = 0;
     if (callback && (result = static_cast<int>(callback(bio, BioCallbackGets, buffer, size, 0, 1))) <= 0)
         return result;
-    if (!bio->initialized) {
+    if (callback) {
+        if (!CopyIn(bio, localBio))
+            throw std::invalid_argument("PEM_read_bio: unreadable BIO");
+        if (localBio.method == nullptr) {
+            LibreSslPutError_nid_no_patch(BioLibrary, AnyFunction, BioUnsupportedMethod);
+            return -2;
+        }
+        if (!CopyIn(localBio.method, localMethod))
+            throw std::invalid_argument("PEM_read_bio: unreadable BIO method");
+        if (localMethod.gets == nullptr) {
+            LibreSslPutError_nid_no_patch(BioLibrary, AnyFunction, BioUnsupportedMethod);
+            return -2;
+        }
+    }
+    if (!localBio.initialized) {
         LibreSslPutError_nid_no_patch(BioLibrary, AnyFunction, BioUninitialized);
         return -2;
     }
-    result = bio->method->gets(bio, buffer, size);
+    result = localMethod.gets(bio, buffer, size);
     if (callback)
         result = static_cast<int>(callback(bio, BioCallbackGets | BioCallbackReturn, buffer, size, 0, result));
     return result;
@@ -686,14 +789,15 @@ int WritePem(LibreSsl::Bio* bio, const char* name, const char* header, const uns
     if (!failed && headerLength > 0)
         failed = WriteBytes(bio, header, headerLength) != headerLength || WriteBytes(bio, "\n", 1) != 1;
 
-    unsigned char* buffer = nullptr;
+    ClearAndFreeGuard bufferGuard {nullptr, PemWriteBufferLength};
     if (!failed) {
-        buffer = static_cast<unsigned char*>(malloc_nid_postfix(PemWriteBufferLength));
-        if (buffer == nullptr) {
+        bufferGuard.pointer = static_cast<unsigned char*>(malloc_nid_postfix(PemWriteBufferLength));
+        if (bufferGuard.pointer == nullptr) {
             reason = ErrRMallocFailure;
             failed = true;
         }
     }
+    unsigned char* buffer = bufferGuard.pointer;
     int read = 0;
     int remaining = length;
     while (!failed && remaining > 0) {
@@ -717,8 +821,6 @@ int WritePem(LibreSsl::Bio* bio, const char* name, const char* header, const uns
             && WriteBytes(bio, reinterpret_cast<const char*>(buffer), finalLength) != finalLength)
             failed = true;
     }
-    if (buffer != nullptr) ClearBytes(buffer, PemWriteBufferLength);
-    free_nid_postfix(buffer);
     if (!failed)
         failed = WriteBytes(bio, "-----END ", 9) != 9 || WriteBytes(bio, name, nameLength) != nameLength
             || WriteBytes(bio, "-----\n", 6) != 6;
@@ -730,61 +832,35 @@ int WritePem(LibreSsl::Bio* bio, const char* name, const char* header, const uns
 }
 
 int WritePkcs8PrivateKey(LibreSsl::Bio* bio, const LibreSsl3EvpPkey* key) {
-    auto* p8inf = EVP_PKEY2PKCS8_nid_postfix(key);
+    std::unique_ptr<LibreSsl3Pkcs8PrivKeyInfo, decltype(&PKCS8_PRIV_KEY_INFO_free_nid_postfix)> p8inf(
+        EVP_PKEY2PKCS8_nid_postfix(key), PKCS8_PRIV_KEY_INFO_free_nid_postfix);
     if (p8inf == nullptr) {
         PutPemError(PemErrorConvertingPrivateKey);
         return 0;
     }
-    const int estimated = i2d_PKCS8_PRIV_KEY_INFO_nid_postfix(p8inf, nullptr);
+    const int estimated = i2d_PKCS8_PRIV_KEY_INFO_nid_postfix(p8inf.get(), nullptr);
     if (estimated < 0 || static_cast<std::size_t>(estimated) + 20
             > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) {
         PutPemError(ErrRAsn1Lib);
-        PKCS8_PRIV_KEY_INFO_free_nid_postfix(p8inf);
         return 0;
     }
-    auto* data = static_cast<unsigned char*>(malloc_nid_postfix(static_cast<std::size_t>(estimated) + 20));
-    if (data == nullptr) {
+    const std::size_t allocationSize = static_cast<std::size_t>(estimated) + 20;
+    ClearAndFreeGuard dataGuard {
+        static_cast<unsigned char*>(malloc_nid_postfix(allocationSize)),
+        allocationSize,
+    };
+    if (dataGuard.pointer == nullptr) {
         PutPemError(ErrRMallocFailure);
-        PKCS8_PRIV_KEY_INFO_free_nid_postfix(p8inf);
         return 0;
     }
-    unsigned char* cursor = data;
-    const int encoded = i2d_PKCS8_PRIV_KEY_INFO_nid_postfix(p8inf, &cursor);
+    unsigned char* cursor = dataGuard.pointer;
+    const int encoded = i2d_PKCS8_PRIV_KEY_INFO_nid_postfix(p8inf.get(), &cursor);
     if (encoded <= 0) {
         PutPemError(ErrRAsn1Lib);
-        ClearBytes(data, static_cast<std::size_t>(estimated) + 20);
-        free_nid_postfix(data);
-        PKCS8_PRIV_KEY_INFO_free_nid_postfix(p8inf);
         return 0;
     }
-    const int written = WritePem(bio, Pkcs8InfLabel, "", data, encoded);
-    ClearBytes(data, static_cast<std::size_t>(estimated) + 20);
-    free_nid_postfix(data);
-    PKCS8_PRIV_KEY_INFO_free_nid_postfix(p8inf);
+    const int written = WritePem(bio, Pkcs8InfLabel, "", dataGuard.pointer, encoded);
     return written > 0 ? 1 : 0;
-}
-
-template<typename T>
-bool CopyGuestInPreservingErrno(T& destination, const T* source) {
-    const int savedErrno = errno;
-    const bool ok = GuestCopyIn_nid_no_patch(&destination, source, sizeof(T));
-    errno = savedErrno;
-    return ok;
-}
-
-template<typename T>
-bool CopyGuestOutPreservingErrno(T* destination, const T& value) {
-    const int savedErrno = errno;
-    const bool ok = GuestCopyOut_nid_no_patch(destination, &value, sizeof(T));
-    errno = savedErrno;
-    return ok;
-}
-
-bool GuestWritablePreservingErrno(void* destination, std::size_t bytes) {
-    const int savedErrno = errno;
-    const bool ok = GuestWritable_nid_no_patch(destination, bytes);
-    errno = savedErrno;
-    return ok;
 }
 
 }
@@ -802,17 +878,15 @@ LibreSsl3EvpPkey* APS5_VABI PEM_read_bio_PrivateKey_nid_disambig1_nid_postfix(Li
     if (!ReadKeyBytes(bio, AnyPrivateKeyLabel, name, data, length)) return nullptr;
 
     const unsigned char* cursor = data.data();
-    LibreSsl3EvpPkey* ret = nullptr;
+    std::unique_ptr<LibreSsl3EvpPkey, decltype(&EVP_PKEY_free_nid_disambig1_nid_postfix)> ret(
+        nullptr, EVP_PKEY_free_nid_disambig1_nid_postfix);
     int suffixLength = 0;
     if (name == Pkcs8InfLabel) {
-        auto* p8inf = d2i_PKCS8_PRIV_KEY_INFO_nid_postfix(nullptr, &cursor, length);
+        std::unique_ptr<LibreSsl3Pkcs8PrivKeyInfo, decltype(&PKCS8_PRIV_KEY_INFO_free_nid_postfix)> p8inf(
+            d2i_PKCS8_PRIV_KEY_INFO_nid_postfix(nullptr, &cursor, length), PKCS8_PRIV_KEY_INFO_free_nid_postfix);
         if (p8inf != nullptr) {
-            ret = EVP_PKCS82PKEY_nid_postfix(p8inf);
-            if (key != nullptr) {
-                EVP_PKEY_free_nid_disambig1_nid_postfix(*key);
-                *key = ret;
-            }
-            PKCS8_PRIV_KEY_INFO_free_nid_postfix(p8inf);
+            ret.reset(EVP_PKCS82PKEY_nid_postfix(p8inf.get()));
+            ReplaceGuestOutput(key, ret.get(), EVP_PKEY_free_nid_disambig1_nid_postfix, "PEM_read_bio_PrivateKey");
         }
     } else if (name == EncryptedPrivateKeyLabel) {
         EncryptedPrivateKeyUnsupported();
@@ -820,11 +894,14 @@ LibreSsl3EvpPkey* APS5_VABI PEM_read_bio_PrivateKey_nid_disambig1_nid_postfix(Li
         const PkeyAmeth* ameth = FindAmethByString(name.c_str(), suffixLength);
         if (ameth != nullptr && ameth->oldPrivDecode) {
             if (ameth->type != RsaType && ameth->type != EcType) OldPrivateKeyDecodeUnsupported();
-            ret = DecodeTraditionalPrivateKey_nid_no_patch(ameth->type, key, &cursor, length);
+            ret.reset(DecodeTraditionalPrivateKey_nid_no_patch(ameth->type, nullptr, &cursor, length));
+            if (ret != nullptr) {
+                ReplaceGuestOutput(key, ret.get(), EVP_PKEY_free_nid_disambig1_nid_postfix, "PEM_read_bio_PrivateKey");
+            }
         }
     }
     if (ret == nullptr) PutPemError(ErrRAsn1Lib);
-    return ret;
+    return ret.release();
 }
 
 LibreSsl3Rsa* APS5_VABI PEM_read_RSAPrivateKey_nid_disambig1_nid_postfix(
@@ -845,15 +922,7 @@ LibreSsl3Rsa* APS5_VABI PEM_read_RSAPrivateKey_nid_disambig1_nid_postfix(
         EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(key.get()), RSA_free_nid_disambig1_nid_postfix);
     key.reset();
     if (decoded.get() == nullptr) return nullptr;
-    if (rsa != nullptr) {
-        LibreSsl3Rsa* previous = nullptr;
-        if (!CopyGuestInPreservingErrno(previous, rsa) || !GuestWritablePreservingErrno(rsa, sizeof(previous))) {
-            NotImplemented_nid_no_patch(__func__);
-        }
-        if (previous != nullptr) RSA_free_nid_disambig1_nid_postfix(previous);
-        LibreSsl3Rsa* replacement = decoded.get();
-        if (!CopyGuestOutPreservingErrno(rsa, replacement)) NotImplemented_nid_no_patch(__func__);
-    }
+    ReplaceGuestOutput(rsa, decoded.get(), RSA_free_nid_disambig1_nid_postfix, "PEM_read_RSAPrivateKey");
     return decoded.release();
 }
 
@@ -868,9 +937,14 @@ LibreSsl3EvpPkey* APS5_VABI PEM_read_bio_PUBKEY_nid_postfix(LibreSsl::Bio* bio, 
     if (!ReadKeyBytes(bio, PublicKeyLabel, name, data, length)) return nullptr;
 
     const unsigned char* cursor = data.data();
-    LibreSsl3EvpPkey* ret = d2i_PUBKEY_nid_postfix(key, &cursor, length);
-    if (ret == nullptr) PutPemError(ErrRAsn1Lib);
-    return ret;
+    std::unique_ptr<LibreSsl3EvpPkey, decltype(&EVP_PKEY_free_nid_disambig1_nid_postfix)> ret(
+        d2i_PUBKEY_nid_postfix(nullptr, &cursor, length), EVP_PKEY_free_nid_disambig1_nid_postfix);
+    if (ret == nullptr) {
+        PutPemError(ErrRAsn1Lib);
+        return nullptr;
+    }
+    ReplaceGuestOutput(key, ret.get(), EVP_PKEY_free_nid_disambig1_nid_postfix, "PEM_read_bio_PUBKEY");
+    return ret.release();
 }
 
 int APS5_VABI PEM_write_bio_PrivateKey_nid_postfix(LibreSsl::Bio* bio, LibreSsl3EvpPkey* key,
@@ -882,6 +956,14 @@ int APS5_VABI PEM_write_bio_PrivateKey_nid_postfix(LibreSsl::Bio* bio, LibreSsl3
     static_cast<void>(userData);
     if (cipher != nullptr) EncryptedPrivateKeyUnsupported();
     if (key == nullptr) throw std::invalid_argument("PEM_write_bio_PrivateKey: null key");
+    LibreSsl3EvpPkey localKey {};
+    if (!CopyIn(key, localKey))
+        throw std::invalid_argument("PEM_write_bio_PrivateKey: unreadable key");
+    if (bio != nullptr) {
+        LibreSsl::Bio localBio {};
+        if (!CopyIn(bio, localBio))
+            throw std::invalid_argument("PEM_write_bio_PrivateKey: unreadable BIO");
+    }
     return WritePkcs8PrivateKey(bio, key);
 }
 

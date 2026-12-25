@@ -1013,6 +1013,136 @@ int main() {
             cieUnterminatedRejected = std::string(error.what()).find("unterminated LEB128 value") != std::string::npos;
         }
         Require(cieUnterminatedRejected);
-        std::cout << "86 unwind record cases passed\n";
+        std::vector<std::uint8_t> validLsdaBytes(0x400, 0);
+        Io::WriteU32(validLsdaBytes, 0x200, 25);
+        validLsdaBytes[0x208] = 1;
+        std::copy(std::begin(ciePrefix), std::end(ciePrefix), validLsdaBytes.begin() + 0x209);
+        validLsdaBytes[0x212] = 0;
+        Io::WriteU64(validLsdaBytes, 0x213, 0x1000);
+        validLsdaBytes[0x21B] = 0x03;
+        validLsdaBytes[0x21C] = 0;
+        Io::WriteU32(validLsdaBytes, 0x220, 29);
+        Io::WriteU32(validLsdaBytes, 0x224, 0x24);
+        Io::WriteU64(validLsdaBytes, 0x228, 0x1000);
+        Io::WriteU64(validLsdaBytes, 0x230, 0x20);
+        validLsdaBytes[0x238] = 4;
+        Io::WriteU32(validLsdaBytes, 0x239, 0x280);
+        validLsdaBytes[0x280] = 0xFF;
+        validLsdaBytes[0x281] = 0xFF;
+        validLsdaBytes[0x282] = 3;
+        validLsdaBytes[0x283] = 13;
+        Io::WriteU32(validLsdaBytes, 0x284, 0);
+        Io::WriteU32(validLsdaBytes, 0x288, 0x10);
+        Io::WriteU32(validLsdaBytes, 0x28C, 0x40);
+        validLsdaBytes[0x290] = 0;
+        validLsdaBytes[0x300] = 1;
+        validLsdaBytes[0x302] = 3;
+        Io::WriteU64(validLsdaBytes, 0x304, 0x200);
+        Io::WriteU32(validLsdaBytes, 0x30C, 1);
+        Io::WriteU64(validLsdaBytes, 0x310, 0x1000);
+        Io::WriteU64(validLsdaBytes, 0x318, 0x220);
+        Domain::ProgramHeader validLsdaLoad{}; validLsdaLoad.Type = 1; validLsdaLoad.Flags = 4; validLsdaLoad.FileSize = validLsdaBytes.size(); validLsdaLoad.MemorySize = validLsdaBytes.size(); validLsdaLoad.Alignment = 8;
+        Domain::ProgramHeader validLsdaEh = validLsdaLoad; validLsdaEh.Type = 0x6474E550; validLsdaEh.Offset = 0x300; validLsdaEh.MappedAddress = 0x300; validLsdaEh.FileSize = 32; validLsdaEh.MemorySize = 32; validLsdaEh.Alignment = 4;
+        const auto validLsdaFuncs = Relinker::UnusedNidFilter::ReadExceptionFunctions(validLsdaBytes, {validLsdaLoad, validLsdaEh}, {}, {});
+        Require(validLsdaFuncs.size() == 1 && validLsdaFuncs[0].ExtraTargets.size() == 2 && validLsdaFuncs[0].ExtraTargets[1] == 0x1040);
+        auto lsdaTruncatedBytes = validLsdaBytes;
+        lsdaTruncatedBytes[0x283] = 10;
+        bool lsdaTruncatedRejected = false;
+        try { Relinker::UnusedNidFilter::ReadExceptionFunctions(lsdaTruncatedBytes, {validLsdaLoad, validLsdaEh}, {}, {}); }
+        catch (const Domain::RelinkerException& error) {
+            lsdaTruncatedRejected = std::string(error.what()).find("LSDA call-site table size mismatch") != std::string::npos;
+        }
+        Require(lsdaTruncatedRejected);
+        auto lsdaTableSizeOobBytes = validLsdaBytes;
+        lsdaTableSizeOobBytes[0x283] = 0x80;
+        lsdaTableSizeOobBytes[0x284] = 0x10;
+        bool lsdaTableSizeOobRejected = false;
+        try { Relinker::UnusedNidFilter::ReadExceptionFunctions(lsdaTableSizeOobBytes, {validLsdaLoad, validLsdaEh}, {}, {}); }
+        catch (const Domain::RelinkerException& error) {
+            lsdaTableSizeOobRejected = std::string(error.what()).find("invalid LSDA table size") != std::string::npos;
+        }
+        Require(lsdaTableSizeOobRejected);
+        auto lsdaTableExceedsBytes = validLsdaBytes;
+        lsdaTableExceedsBytes[0x283] = 0x80;
+        lsdaTableExceedsBytes[0x284] = 0x03;
+        bool lsdaTableExceedsRejected = false;
+        try { Relinker::UnusedNidFilter::ReadExceptionFunctions(lsdaTableExceedsBytes, {validLsdaLoad, validLsdaEh}, {}, {}); }
+        catch (const Domain::RelinkerException& error) {
+            lsdaTableExceedsRejected = std::string(error.what()).find("unwind range is not file-backed") != std::string::npos;
+        }
+        Require(lsdaTableExceedsRejected);
+        auto lsdaCallEncodingBytes = validLsdaBytes;
+        lsdaCallEncodingBytes[0x282] = 0x13;
+        bool lsdaCallEncodingRejected = false;
+        try { Relinker::UnusedNidFilter::ReadExceptionFunctions(lsdaCallEncodingBytes, {validLsdaLoad, validLsdaEh}, {}, {}); }
+        catch (const Domain::RelinkerException& error) {
+            lsdaCallEncodingRejected = std::string(error.what()).find("unsupported LSDA call-site encoding") != std::string::npos;
+        }
+        Require(lsdaCallEncodingRejected);
+        auto cieAugMultiByteBytes = Fixture();
+        Io::WriteU32(cieAugMultiByteBytes, 64, 14);
+        cieAugMultiByteBytes[73] = 'z';
+        cieAugMultiByteBytes[74] = 0;
+        cieAugMultiByteBytes[75] = 1;
+        cieAugMultiByteBytes[76] = 0x78;
+        cieAugMultiByteBytes[77] = 16;
+        cieAugMultiByteBytes[78] = 0x80;
+        cieAugMultiByteBytes[79] = 0x01;
+        bool cieAugMultiByteRejected = false;
+        try { Relinker::UnusedNidFilter::ReadExceptionFunctions(cieAugMultiByteBytes, {augLoad, augEh}, {}, {}); }
+        catch (const Domain::RelinkerException& error) {
+            cieAugMultiByteRejected = std::string(error.what()).find("CIE augmentation exceeds record") != std::string::npos;
+        }
+        Require(cieAugMultiByteRejected);
+        auto makeSignedFde = [](const std::uint8_t ptrEncoding, const std::uint64_t expectedBegin, const std::vector<std::uint8_t>& fdePayload) {
+            auto bytes = Fixture();
+            Io::WriteU64(bytes, 16, expectedBegin);
+            Io::WriteU32(bytes, 64, 13);
+            bytes[72] = 1;
+            bytes[73] = 'z';
+            bytes[74] = 'R';
+            bytes[75] = 0;
+            bytes[76] = 1;
+            bytes[77] = 0x78;
+            bytes[78] = 16;
+            bytes[79] = 1;
+            bytes[80] = ptrEncoding;
+            const auto fdeLen = std::max<std::uint32_t>(8, static_cast<std::uint32_t>(4 + fdePayload.size() + 1));
+            Io::WriteU32(bytes, 96, fdeLen);
+            Io::WriteU32(bytes, 100, 36);
+            std::copy(fdePayload.begin(), fdePayload.end(), bytes.begin() + 104);
+            bytes[104 + fdePayload.size()] = 0;
+            return bytes;
+        };
+        auto pcrelSdata4Payload = [](const std::int32_t beginDelta, const std::int32_t sizeVal) {
+            std::vector<std::uint8_t> payload(8, 0);
+            Io::WriteU32(payload, 0, static_cast<std::uint32_t>(beginDelta));
+            Io::WriteU32(payload, 4, static_cast<std::uint32_t>(sizeVal));
+            return payload;
+        };
+        const auto validSignedRegions = Relinker::UnusedNidFilter::ReadExceptionFunctions(
+            makeSignedFde(0x1B, 0x2000, pcrelSdata4Payload(0x2000 - 0x1068, 0x10)),
+            {augLoad, augEh}, {}, {});
+        Require(validSignedRegions.size() == 1 && validSignedRegions[0].Begin == 0x2000 && validSignedRegions[0].End == 0x2010);
+        const auto expectNegativeFdeRangeRejected = [&](const std::vector<std::uint8_t>& candidate) {
+            bool rejected = false;
+            try { Relinker::UnusedNidFilter::ReadExceptionFunctions(candidate, {augLoad, augEh}, {}, {}); }
+            catch (const Domain::RelinkerException& error) {
+                rejected = std::string(error.what()).find("inconsistent FDE function range") != std::string::npos;
+            }
+            Require(rejected);
+        };
+        expectNegativeFdeRangeRejected(makeSignedFde(0x1B, 0x2000, pcrelSdata4Payload(0x2000 - 0x1068, -0x3000)));
+        expectNegativeFdeRangeRejected(makeSignedFde(0x1B, 0, pcrelSdata4Payload(-0x1068, -4)));
+        std::vector<std::uint8_t> sdata2Payload(4, 0);
+        Io::WriteU16(sdata2Payload, 0, 0x100);
+        Io::WriteU16(sdata2Payload, 2, static_cast<std::uint16_t>(static_cast<std::int16_t>(-0x200)));
+        expectNegativeFdeRangeRejected(makeSignedFde(0x0A, 0x100, sdata2Payload));
+        expectNegativeFdeRangeRejected(makeSignedFde(0x09, 0x10, {0x10, 0x60}));
+        std::vector<std::uint8_t> sdata8Payload(16, 0);
+        Io::WriteU64(sdata8Payload, 0, 0x100);
+        Io::WriteU64(sdata8Payload, 8, static_cast<std::uint64_t>(static_cast<std::int64_t>(-0x200)));
+        expectNegativeFdeRangeRejected(makeSignedFde(0x0C, 0x100, sdata8Payload));
+        std::cout << "98 unwind record cases passed\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

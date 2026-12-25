@@ -1,5 +1,6 @@
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "FreeTypeQueryOutputFixture.hpp"
 
 #include FT_MODULE_H
@@ -23,6 +24,10 @@ void Require(bool condition, std::source_location location = std::source_locatio
     }
 }
 
+void ClobberErrno(std::uintptr_t, std::size_t) {
+    errno = 99;
+}
+
 void CheckVersion(GuestLibrary* guest, FT_Library native) {
     std::array<FT_Int, 3> expected{};
     FT_Library_Version(native, &expected[0], &expected[1], &expected[2]);
@@ -43,6 +48,7 @@ void CheckVersion(GuestLibrary* guest, FT_Library native) {
 }
 
 static void CheckVersionProtection(GuestLibrary* library) {
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
     QueryOutputFixture::Pages pages;
     for (std::size_t selected = 0; selected < 3; ++selected) {
         pages.Reject(sizeof(std::int32_t), [&](void* pointer) {
@@ -51,29 +57,32 @@ static void CheckVersionProtection(GuestLibrary* library) {
             std::array outputs{&values[0], &values[1], &values[2]};
             outputs[selected] = static_cast<std::int32_t*>(pointer);
             bool refused = false;
+            errno = 71;
             try {
                 FT_Library_Version_nid_postfix(library, outputs[0], outputs[1], outputs[2]);
             } catch (const std::invalid_argument&) {
                 refused = true;
             }
-            return refused && values == before;
+            return refused && errno == 71 && values == before;
         });
     }
     FT_Int major = 0;
     FT_Library_Version(library ? library->host : nullptr, &major, nullptr, nullptr);
     pages.Accept(sizeof(std::int32_t), [&](void* pointer) {
         auto* output = static_cast<std::int32_t*>(pointer);
+        errno = 71;
         FT_Library_Version_nid_postfix(library, output, nullptr, nullptr);
-        return *output == major;
+        return errno == 71 && *output == major;
     });
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
 }
 
-static bool RefusesAsNotImplemented(const char* function, auto call) {
+static bool RefusesAsFault(const char* function, auto call) {
     errno = 71;
     try {
         call();
     } catch (const std::runtime_error& error) {
-        return errno == 71 && std::string(error.what()) == std::string(function) + " not implemented";
+        return errno == 71 && std::string(error.what()).starts_with(std::string(function) + " called with an input the console module faults on");
     }
     return false;
 }
@@ -96,7 +105,7 @@ static void CheckUnreadableLibrary() {
         FT_Library_Version_nid_postfix(unreadable, &values[0], &values[1], &values[2]);
     }));
     Require(values == before);
-    Require(RefusesAsNotImplemented("FT_Get_TrueType_Engine_Type_nid_postfix", [&] {
+    Require(RefusesAsFault("FT_Get_TrueType_Engine_Type_nid_postfix", [&] {
         FT_Get_TrueType_Engine_Type_nid_postfix(unreadable);
     }));
     alignas(std::max_align_t) std::array<std::byte, 64> misalignedStorage{};
@@ -105,7 +114,7 @@ static void CheckUnreadableLibrary() {
         FT_Library_Version_nid_postfix(misaligned, &values[0], &values[1], &values[2]);
     }));
     Require(values == before);
-    Require(RefusesAsNotImplemented("FT_Get_TrueType_Engine_Type_nid_postfix", [&] {
+    Require(RefusesAsFault("FT_Get_TrueType_Engine_Type_nid_postfix", [&] {
         FT_Get_TrueType_Engine_Type_nid_postfix(misaligned);
     }));
 }

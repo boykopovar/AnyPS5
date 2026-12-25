@@ -4,7 +4,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_conventions
@@ -205,14 +204,16 @@ class DocLinkTests(unittest.TestCase):
 
 
 class RemovedDocLinkGitTests(unittest.TestCase):
-    def check_revision(self, base, head):
+    def check_revision(self, base, head, environment=None):
+        if environment is None:
+            environment = os.environ
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repository(root, base, head)
             return subprocess.run(
                 [sys.executable, str(Path(check_conventions.__file__)), "--base", "base", "--head", "HEAD"],
                 cwd=root, capture_output=True, encoding="utf-8", errors="strict",
-                env={key: value for key, value in os.environ.items()
+                env={key: value for key, value in environment.items()
                      if key not in ("GITHUB_ACTIONS", "GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY")},
             )
 
@@ -220,10 +221,10 @@ class RemovedDocLinkGitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             summary = Path(directory) / "summary.md"
             event = Path(directory) / "event.json"
-            with patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_PATH": str(event),
-                                         "GITHUB_STEP_SUMMARY": str(summary)}):
-                base = {"README.md": "See [guide](docs/user/old/).\n", "docs/user/old/guide.md": "Guide\n"}
-                result = self.check_revision(base, {"docs/user/old/guide.md": None})
+            environment = dict(os.environ, GITHUB_ACTIONS="true", GITHUB_EVENT_PATH=str(event),
+                               GITHUB_STEP_SUMMARY=str(summary))
+            base = {"README.md": "See [guide](docs/user/old/).\n", "docs/user/old/guide.md": "Guide\n"}
+            result = self.check_revision(base, {"docs/user/old/guide.md": None}, environment)
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertEqual(result.stdout.count("[doc-link]"), 1, result.stdout)
             self.assertNotIn("::error", result.stdout)
@@ -271,6 +272,22 @@ class RemovedDocLinkGitTests(unittest.TestCase):
         result = self.check_revision(base, head)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("[doc-link]", result.stdout)
+
+
+class LinkSyntaxTests(unittest.TestCase):
+    def test_link_syntax_keeps_ordinary_links_and_blanks_code_spans(self):
+        text = "see [a](b.md) and `[x](y)`"
+        blanked = check_conventions.link_syntax(text)
+        self.assertIn("[a](b.md)", blanked)
+        self.assertNotIn("[x](y)", blanked)
+        self.assertEqual(len(blanked), len(text))
+
+    def test_link_syntax_blanks_a_fenced_block_and_keeps_line_count(self):
+        text = "```\n[x](y)\n```\n[a](b.md)\n"
+        blanked = check_conventions.link_syntax(text)
+        self.assertNotIn("[x](y)", blanked)
+        self.assertIn("[a](b.md)", blanked)
+        self.assertEqual(blanked.count("\n"), text.count("\n"))
 
 
 if __name__ == "__main__":

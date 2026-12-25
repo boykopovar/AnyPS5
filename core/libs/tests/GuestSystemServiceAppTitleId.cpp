@@ -93,6 +93,11 @@ void CheckNullBuffers(int runningAppId) {
     Require(sceSystemServiceGetMainAppTitleId(nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
     Require(GetAppIdRejects(nullptr));
     Require(IsAppLaunchedRejects(nullptr));
+    const auto* const unreadableTitleId = reinterpret_cast<const char*>(0x10);
+    errno = 71;
+    Require(GetAppIdRejects(unreadableTitleId));
+    Require(errno == 71);
+    Require(IsAppLaunchedRejects(unreadableTitleId));
 }
 
 void CheckKnownTitle(int runningAppId) {
@@ -175,6 +180,7 @@ int main(int argc, char** argv) {
     Require(argc == 2);
     const std::string_view mode = argv[1];
     const int runningAppId = sceSystemServiceGetAppIdOfRunningBigApp();
+    Require(sceLncUtilInitialize() == SYSTEM_SERVICE_OK);
     if (mode == "known") CheckKnownTitle(runningAppId);
     else if (mode == "long") CheckLongTitle(runningAppId);
     else if (mode == "missing") CheckMissingMetadata(runningAppId);

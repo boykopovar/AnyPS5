@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <numbers>
 #include <stdexcept>
 #include <string>
@@ -123,31 +124,52 @@ static std::uint32_t Samples(float milliseconds, float rate) {
 }
 
 static void Ramp(float* samples, float from, float to, std::uint32_t grain, const float* source, bool accumulate) {
+    if (from == to) {
+        if (accumulate) {
+            for (std::uint32_t i = 0; i < grain; ++i) samples[i] += source[i] * to;
+        } else {
+            for (std::uint32_t i = 0; i < grain; ++i) samples[i] = source[i] * to;
+        }
+        return;
+    }
     const float step = (to - from) / static_cast<float>(grain);
     float gain = from;
-    for (std::uint32_t i = 0; i < grain; i++) {
-        const float value = source[i] * (from == to ? to : gain);
-        samples[i] = accumulate ? samples[i] + value : value;
-        gain += step;
+    if (accumulate) {
+        for (std::uint32_t i = 0; i < grain; ++i) {
+            samples[i] += source[i] * gain;
+            gain += step;
+        }
+    } else {
+        for (std::uint32_t i = 0; i < grain; ++i) {
+            samples[i] = source[i] * gain;
+            gain += step;
+        }
     }
 }
 
-static void RunTaps(const Ngs2ReverbState& reverb, const Ngs2ReverbTaps& taps, const float* input, std::uint32_t grain, float* early, float* late) {
+static void RunTaps(const Ngs2ReverbState& reverb, const Ngs2ReverbTaps& taps, const float* __restrict__ input, std::uint32_t grain, float* __restrict__ early, float* __restrict__ late) {
     const auto size = static_cast<std::uint32_t>(reverb.ring.size());
-    std::fill(early, early + grain, 0.0f);
-    std::fill(late, late + grain, 0.0f);
-    for (std::uint32_t tap = 0; tap <= EARLY_TAPS; tap++) {
-        float* out = tap < EARLY_TAPS ? early : late;
+    const float* const ringData = reverb.ring.data();
+    const std::uint32_t cursor = reverb.ringCursor;
+    std::fill_n(early, grain, 0.0f);
+    std::fill_n(late, grain, 0.0f);
+    for (std::uint32_t tap = 0; tap <= EARLY_TAPS; ++tap) {
+        float* __restrict__ out = tap < EARLY_TAPS ? early : late;
         const float gain = taps.gains[tap];
         const std::uint32_t delay = taps.delays[tap];
-        std::uint32_t read = (reverb.ringCursor + size - delay) % size;
-        for (std::uint32_t i = 0; i < grain; i++) {
-            if (i < delay) {
-                out[i] += reverb.ring[read] * gain;
-                read = read + 1 == size ? 0 : read + 1;
-            } else {
-                out[i] += input[i - delay] * gain;
-            }
+        const std::uint32_t ringCount = std::min(grain, delay);
+        std::uint32_t read = (cursor + size - delay) % size;
+        std::uint32_t i = 0;
+        while (i < ringCount) {
+            const std::uint32_t chunk = std::min(ringCount - i, size - read);
+            const float* __restrict__ src = ringData + read;
+            for (std::uint32_t k = 0; k < chunk; ++k) out[i + k] += src[k] * gain;
+            i += chunk;
+            read += chunk;
+            if (read == size) read = 0;
+        }
+        for (; i < grain; ++i) {
+            out[i] += input[i - delay] * gain;
         }
     }
 }
@@ -292,29 +314,59 @@ static void RunCustomRoomFilter(const Ngs2ReverbState& reverb, Ngs2ReverbChannel
     }
 }
 
-static void RunComb(Ngs2Comb& comb, const float* input, float* output, std::uint32_t grain) {
+static void RunComb(Ngs2Comb& comb, const float* __restrict__ input, float* __restrict__ output, std::uint32_t grain) {
     const auto length = static_cast<std::uint32_t>(comb.buffer.size());
-    for (std::uint32_t i = 0; i < grain; i++) {
-        const float emphasized = input[i] * comb.emphasis + comb.previous * comb.emphasisBack;
-        comb.previous = input[i];
-        const float delayed = comb.buffer[comb.cursor];
-        comb.lowpass = delayed * comb.lowpassIn + comb.lowpass * comb.lowpassBack;
-        const float back = (delayed * comb.direct + comb.lowpass * comb.filtered) * comb.feedback;
-        comb.buffer[comb.cursor] = emphasized + back;
-        output[i] = back;
-        comb.cursor = comb.cursor + 1 == length ? 0 : comb.cursor + 1;
+    float* __restrict__ buf = comb.buffer.data();
+    std::uint32_t cursor = comb.cursor;
+    const float emphasis = comb.emphasis;
+    const float emphasisBack = comb.emphasisBack;
+    const float lowpassIn = comb.lowpassIn;
+    const float lowpassBack = comb.lowpassBack;
+    const float direct = comb.direct;
+    const float filtered = comb.filtered;
+    const float feedback = comb.feedback;
+    float previous = comb.previous;
+    float lowpass = comb.lowpass;
+    std::uint32_t pos = 0;
+    while (pos < grain) {
+        const std::uint32_t chunk = std::min(grain - pos, length - cursor);
+        for (std::uint32_t k = 0; k < chunk; ++k) {
+            const float in = input[pos + k];
+            const float emphasized = in * emphasis + previous * emphasisBack;
+            previous = in;
+            const float delayed = buf[cursor + k];
+            lowpass = delayed * lowpassIn + lowpass * lowpassBack;
+            const float back = (delayed * direct + lowpass * filtered) * feedback;
+            buf[cursor + k] = emphasized + back;
+            output[pos + k] = back;
+        }
+        pos += chunk;
+        cursor += chunk;
+        if (cursor == length) cursor = 0;
     }
+    comb.cursor = cursor;
+    comb.previous = previous;
+    comb.lowpass = lowpass;
 }
 
-static void RunAllpass(Ngs2Allpass& allpass, float gain, float* samples, std::uint32_t grain) {
+static void RunAllpass(Ngs2Allpass& allpass, float gain, float* __restrict__ samples, std::uint32_t grain) {
     const auto length = static_cast<std::uint32_t>(allpass.buffer.size());
-    for (std::uint32_t i = 0; i < grain; i++) {
-        const float delayed = allpass.buffer[allpass.cursor];
-        const float stored = delayed * gain + samples[i];
-        allpass.buffer[allpass.cursor] = stored;
-        samples[i] = delayed - gain * stored;
-        allpass.cursor = allpass.cursor + 1 == length ? 0 : allpass.cursor + 1;
+    float* __restrict__ buf = allpass.buffer.data();
+    std::uint32_t cursor = allpass.cursor;
+    std::uint32_t pos = 0;
+    while (pos < grain) {
+        const std::uint32_t chunk = std::min(grain - pos, length - cursor);
+        for (std::uint32_t k = 0; k < chunk; ++k) {
+            const float delayed = buf[cursor + k];
+            const float stored = delayed * gain + samples[pos + k];
+            buf[cursor + k] = stored;
+            samples[pos + k] = delayed - gain * stored;
+        }
+        pos += chunk;
+        cursor += chunk;
+        if (cursor == length) cursor = 0;
     }
+    allpass.cursor = cursor;
 }
 
 static void MixDown(const float* input, std::uint32_t channels, std::uint32_t grain, float* mono, const Ngs2ReverbState& reverb) {
@@ -356,8 +408,12 @@ static bool ProcessReverb(const std::vector<float>& source, std::vector<float>& 
         Reset(reverb);
         reverb.changed = true;
     }
-    reverb.input = source;
-    const auto& input = reverb.input;
+    const bool aliasInput = &source == &dest && inputChannels == channels;
+    if (aliasInput) {
+        reverb.input.resize(source.size());
+        if (!source.empty()) std::memcpy(reverb.input.data(), source.data(), source.size() * sizeof(float));
+    }
+    const auto& input = aliasInput ? reverb.input : source;
     auto& mono = reverb.mono;
     auto& early = reverb.early;
     auto& late = reverb.late;
@@ -385,6 +441,7 @@ static bool ProcessReverb(const std::vector<float>& source, std::vector<float>& 
         oldLate.resize(grain);
         RunTaps(reverb, reverb.taps, mono.data(), grain, oldEarly.data(), oldLate.data());
         ApplyParams(reverb, rate);
+        UpdateRoomFilter(reverb, rate);
         RunTaps(reverb, reverb.taps, mono.data(), grain, early.data(), late.data());
         Ramp(early.data(), 0.0f, 1.0f, grain, early.data(), false);
         Ramp(early.data(), 1.0f, 0.0f, grain, oldEarly.data(), true);
@@ -393,14 +450,20 @@ static bool ProcessReverb(const std::vector<float>& source, std::vector<float>& 
     } else {
         RunTaps(reverb, reverb.taps, mono.data(), grain, early.data(), late.data());
     }
-    for (std::uint32_t i = 0; i < grain; i++) {
-        reverb.ring[reverb.ringCursor] = mono[i];
-        reverb.ringCursor = reverb.ringCursor + 1 == reverb.ring.size() ? 0 : reverb.ringCursor + 1;
+    const auto ringSize = static_cast<std::uint32_t>(reverb.ring.size());
+    std::uint32_t ringCursor = reverb.ringCursor;
+    std::uint32_t writtenRing = 0;
+    while (writtenRing < grain) {
+        const std::uint32_t chunk = std::min(grain - writtenRing, ringSize - ringCursor);
+        std::memcpy(reverb.ring.data() + ringCursor, mono.data() + writtenRing, chunk * sizeof(float));
+        writtenRing += chunk;
+        ringCursor += chunk;
+        if (ringCursor == ringSize) ringCursor = 0;
     }
+    reverb.ringCursor = ringCursor;
     auto& combs = reverb.combSamples;
     combs.resize(static_cast<std::size_t>(COMBS) * grain);
     for (std::uint32_t i = 0; i < COMBS; i++) RunComb(reverb.combs[i], late.data(), combs.data() + static_cast<std::size_t>(i) * grain, grain);
-    UpdateRoomFilter(reverb, rate);
     const auto& params = reverb.params;
     bool audible = false;
     for (std::uint32_t channel = 0; channel < channels; channel++) {
@@ -425,13 +488,26 @@ static bool ProcessReverb(const std::vector<float>& source, std::vector<float>& 
             for (std::uint32_t n = 0; n < grain; n++) out[n] = early[n] * reverb.earlyGain + tail[n] * reverb.lateGain;
             if (reverb.custom && reverb.roomFilter) {
                 RunCustomRoomFilter(reverb, state, out, grain);
-            } else {
+            } else if (reverb.roomFilter) {
+                const float b0 = reverb.roomB0;
+                const float a1 = reverb.roomA1;
+                const float a2 = reverb.roomA2;
+                float y1 = state.y1;
+                float y2 = state.y2;
                 for (std::uint32_t n = 0; n < grain; n++) {
-                    const float y = reverb.roomFilter ? reverb.roomB0 * out[n] + reverb.roomA1 * state.y1 + reverb.roomA2 * state.y2 : out[n];
-                    state.y2 = state.y1;
-                    state.y1 = y;
+                    const float y = b0 * out[n] + a1 * y1 + a2 * y2;
+                    y2 = y1;
+                    y1 = y;
                     out[n] = y;
                 }
+                state.y1 = y1;
+                state.y2 = y2;
+            } else if (grain >= 2) {
+                state.y2 = out[grain - 2];
+                state.y1 = out[grain - 1];
+            } else if (grain == 1) {
+                state.y2 = state.y1;
+                state.y1 = out[0];
             }
         }
         const float wet = excluded ? 0.0f : params.wet;

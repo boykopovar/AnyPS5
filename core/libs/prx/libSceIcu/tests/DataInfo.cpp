@@ -1,5 +1,6 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "unicode/udata.h"
+#include "udatamem.h"
 #include <array>
 #include <bit>
 #include <cerrno>
@@ -11,7 +12,14 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -122,6 +130,42 @@ void CompareValid(std::uint16_t sourceSize, bool sourceBigEndian, std::uint16_t 
     Require(std::memcmp(&actual, &expected, sizeof(actual)) == 0, "wrapper matches ICU 68 copy and byte-order semantics");
 }
 
+template<typename TAction>
+void RequireFault(const char* function, TAction action, const char* message) {
+    try {
+        action();
+    } catch (const std::exception& error) {
+        Require(std::string_view(error.what()).starts_with(std::string(function) + " called with an input the console module faults on"),
+                message);
+        return;
+    }
+    Require(false, message);
+}
+
+struct ReadOnlyPage {
+    void* base = nullptr;
+    std::size_t size = 4096;
+
+    ReadOnlyPage() {
+#ifdef _WIN32
+        base = VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+        Require(base != nullptr, "read-only page");
+#else
+        size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        base = mmap(nullptr, size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(base != MAP_FAILED, "read-only page");
+#endif
+    }
+
+    ~ReadOnlyPage() {
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, size);
+#endif
+    }
+};
+
 void CheckAbsentData(std::uint16_t requested) {
     for (bool nullData : {false, true}) {
         GuestDataMemory data{};
@@ -137,6 +181,50 @@ void CheckAbsentData(std::uint16_t requested) {
 
 using OpenedData = std::unique_ptr<UDataMemory, decltype(&udata_close_nid_postfix)>;
 
+void CheckAccessors(UDataMemory* data) {
+    auto* const memory = reinterpret_cast<Icu::DataMemory*>(data);
+    errno = 73;
+    const std::int32_t length = udata_getLength_nid_postfix(memory);
+    const void* const raw = udata_getRawMemory_nid_postfix(memory);
+    Require(errno == 73, "accessors preserve errno");
+    Require(length == udata_getLength(data), "length matches bundled ICU");
+    Require(raw == udata_getRawMemory(data), "raw memory matches bundled ICU");
+    Require(raw == data->pHeader, "raw memory starts at the header");
+    Require(udata_getMemory(data) != nullptr, "payload exists");
+    if (length >= 0) {
+        std::uint16_t headerSize = 0;
+        std::memcpy(&headerSize, raw, sizeof(headerSize));
+        Require(length == data->length - headerSize, "length excludes the data header");
+        Require(static_cast<const std::uint8_t*>(udata_getMemory(data)) ==
+            static_cast<const std::uint8_t*>(raw) + headerSize, "payload follows the header");
+    }
+}
+
+void CheckAbsentAccessors() {
+    Require(udata_getLength_nid_postfix(nullptr) == -1, "absent memory has no length");
+    Require(udata_getLength_nid_postfix(nullptr) == udata_getLength(nullptr), "absent length matches ICU");
+    Require(udata_getRawMemory_nid_postfix(nullptr) == nullptr, "absent memory has no raw pointer");
+    Require(udata_getRawMemory_nid_postfix(nullptr) == udata_getRawMemory(nullptr), "absent raw pointer matches ICU");
+
+    GuestDataMemory data{};
+    Require(udata_getLength_nid_postfix(reinterpret_cast<Icu::DataMemory*>(&data)) == -1,
+            "memory without a header has no length");
+    Require(udata_getRawMemory_nid_postfix(reinterpret_cast<Icu::DataMemory*>(&data)) == nullptr,
+            "memory without a header has no raw pointer");
+
+    HeaderStorage header = MakeGuestHeader(20, HostBigEndian);
+    data.header = &header;
+    data.length = 100;
+    Require(udata_getLength_nid_postfix(reinterpret_cast<Icu::DataMemory*>(&data)) == 76,
+            "length subtracts the header size");
+    Require(udata_getRawMemory_nid_postfix(reinterpret_cast<Icu::DataMemory*>(&data)) == &header,
+            "raw pointer is the header address");
+
+    data.length = -1;
+    Require(udata_getLength_nid_postfix(reinterpret_cast<Icu::DataMemory*>(&data)) == -1,
+            "unknown length stays unknown");
+}
+
 void CheckOpenedData(UDataMemory* data) {
     Require(data != nullptr, "native data handle");
     Icu::DataInfo info{};
@@ -144,6 +232,7 @@ void CheckOpenedData(UDataMemory* data) {
     udata_getInfo_nid_postfix(reinterpret_cast<Icu::DataMemory*>(data), &info);
     Require(info.size == sizeof(info) && std::memcmp(info.dataFormat, "Nrm2", 4) == 0, "normalization metadata");
     Require(udata_getMemory(data) != nullptr, "normalization payload");
+    CheckAccessors(data);
 }
 
 void CheckDataOpen() {
@@ -178,6 +267,17 @@ void CheckDataOpen() {
     status = U_ZERO_ERROR;
     Require(!udata_open_nid_postfix(unreadable, unreadable, "", &status)
             && status == U_ILLEGAL_ARGUMENT_ERROR, "empty name skips path and type");
+
+    auto* unreadableStatus = reinterpret_cast<std::int32_t*>(std::uintptr_t{1});
+    RequireFault("udata_open_nid_postfix", [&] { udata_open_nid_postfix(nullptr, "nrm", "nfkc", unreadableStatus); },
+                 "unreadable status faults");
+    const ReadOnlyPage page;
+    auto* readOnlyStatus = static_cast<std::int32_t*>(page.base);
+    RequireFault("udata_open_nid_postfix", [&] { udata_open_nid_postfix(nullptr, "nrm", missingName.c_str(), readOnlyStatus); },
+                 "unwritable status faults when ICU stores an error");
+    RequireFault("udata_open_nid_postfix", [&] { udata_open_nid_postfix(nullptr, "nrm", "", readOnlyStatus); },
+                 "unwritable status faults for an empty name");
+    Require(*readOnlyStatus == U_ZERO_ERROR, "read-only status stays zero");
 }
 
 struct ChoiceContext {
@@ -225,6 +325,18 @@ void CheckDataChoice() {
         caught = true;
     }
     Require(caught && status == U_ZERO_ERROR, "callback exception returns to the guest caller");
+
+    auto* unreadableStatus = reinterpret_cast<std::int32_t*>(std::uintptr_t{1});
+    RequireFault("udata_openChoice_nid_postfix",
+                 [&] { udata_openChoice_nid_postfix(nullptr, choice.type, choice.name, SelectData, &choice, unreadableStatus); },
+                 "unreadable choice status faults");
+    const ReadOnlyPage page;
+    auto* readOnlyStatus = static_cast<std::int32_t*>(page.base);
+    choice.accept = false;
+    RequireFault("udata_openChoice_nid_postfix",
+                 [&] { udata_openChoice_nid_postfix(nullptr, choice.type, choice.name, SelectData, &choice, readOnlyStatus); },
+                 "unwritable choice status faults when the callback rejects the data");
+    Require(*readOnlyStatus == U_ZERO_ERROR, "read-only choice status stays zero");
 }
 
 }
@@ -245,4 +357,5 @@ int main() {
 
     CheckDataOpen();
     CheckDataChoice();
+    CheckAbsentAccessors();
 }

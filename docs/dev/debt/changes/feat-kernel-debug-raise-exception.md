@@ -1,0 +1,5 @@
+# libkernel
+
+## change [sceKernelDebugRaiseException and sceKernelDebugRaiseExceptionOnReleaseMode]
+
+- [sceKernelDebugRaiseException and sceKernelDebugRaiseExceptionOnReleaseMode](../../../core/libs/prx/libkernel/System/src/Exception.cpp) (libkernel) return `SCE_KERNEL_ERROR_EINVAL` when the second argument is nonzero, as the firmware 4.03 stubs do (0x26670/0x26690, 0x20 bytes: `0x80020016` when `rsi != 0`, else syscall `0x259` with kind 3 or 4 and the sign-extended first argument). The release-mode raise throws, modeling the unconsumed raise that ends the process; PPSA10665's libc exit tail relies on it. The plain raise returns 0 — the firmware 13.42 libScePosixForWebKit `mmap_np` ENOMEM path and libSceAgcDriver's `sceAgcDriverUnknown_yuO+lNrj+Do` call it and continue — but whether retail skips the kind-3 raise or survives it unconsumed is unmeasured, as is the debugger-consumed return for either and whether `sceKernelInstallExceptionHandler` handlers observe them; nine titles' libc call them at 15 to 17 sites, three per build with `ud2` after. Closes when: measured on a PS5

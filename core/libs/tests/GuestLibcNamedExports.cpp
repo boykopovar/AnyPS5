@@ -6,6 +6,7 @@
 
 #ifndef _WIN32
 #include <csignal>
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -70,6 +71,8 @@ int main() {
     const pid_t child = fork();
     Require(child >= 0);
     if (child == 0) {
+        const rlimit noCore{1, 1};
+        setrlimit(RLIMIT_CORE, &noCore);
         __cxa_call_unexpected_nid_postfix(nullptr);
         std::_Exit(1);
     }

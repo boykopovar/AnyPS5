@@ -213,18 +213,18 @@ int main() {
     try {
         initstate_nid_postfix(1, nullptr, 128);
 
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        threw = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
     }
-    Require(threw, "initstate with a null state must throw");
+    Require(threw, "initstate with a null state must report a guest fault");
     threw = false;
     try {
         setstate_nid_postfix(nullptr);
 
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        threw = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
     }
-    Require(threw, "setstate with a null state must throw");
+    Require(threw, "setstate with a null state must report a guest fault");
     const std::uint16_t knownSeed[3] = {1, 2, 3};
     std::uint16_t knownCopy[3] = {1, 2, 3};
     const double knownNext = erand48_nid_postfix(knownCopy);

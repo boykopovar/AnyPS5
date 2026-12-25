@@ -22,9 +22,7 @@ extern "C" {
 
 int APS5_VABI sceUsbStorageDialogInitialize(void) {
     if (g_status.load() != COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_ALREADY_INITIALIZED;
-    const auto* process = static_cast<const std::byte*>(ApplicationProcessParameters_nid_no_patch());
-    std::uint32_t sdkVersion;
-    std::memcpy(&sdkVersion, process + 16, sizeof(sdkVersion));
+    const std::uint32_t sdkVersion = ApplicationCompiledSdkVersion();
     int expected = COMMON_DIALOG_STATUS_NONE;
     if (!g_status.compare_exchange_strong(expected, COMMON_DIALOG_STATUS_INITIALIZED)) return COMMON_DIALOG_ERROR_ALREADY_INITIALIZED;
     g_sdkVersion = sdkVersion;
@@ -38,7 +36,7 @@ int APS5_VABI sceUsbStorageDialogOpen(const UsbStorageDialogParam* param) {
     const int savedErrno = errno;
     if (!GuestCopyIn_nid_no_patch(&local, param, sizeof(local))) {
         errno = savedErrno;
-        return COMMON_DIALOG_ERROR_ARG_NULL;
+        GuestFault_nid_no_patch(__func__);
     }
     errno = savedErrno;
     if (!ValidateCommonDialogBaseParam(local.base, reinterpret_cast<std::uintptr_t>(param))) return COMMON_DIALOG_ERROR_INVALID_ARGUMENT;
@@ -75,7 +73,7 @@ int APS5_VABI sceUsbStorageDialogGetResult(UsbStorageDialogResult* result) {
         if (!GuestCopyOut_nid_no_patch(&result->result, &notFinished, sizeof(notFinished)) ||
             !GuestCopyOut_nid_no_patch(&result->status, &zeroStatus, sizeof(zeroStatus))) {
             errno = savedErrno;
-            return COMMON_DIALOG_ERROR_INVALID_ARGUMENT;
+            GuestFault_nid_no_patch(__func__);
         }
         errno = savedErrno;
         return 0;
@@ -88,7 +86,7 @@ int APS5_VABI sceUsbStorageDialogGetResult(UsbStorageDialogResult* result) {
         if (!GuestCopyIn_nid_no_patch(&size, &result->size, sizeof(size)) ||
             !GuestCopyIn_nid_no_patch(&currentResult, &result->result, sizeof(currentResult))) {
             errno = savedErrno;
-            return COMMON_DIALOG_ERROR_INVALID_ARGUMENT;
+            GuestFault_nid_no_patch(__func__);
         }
         errno = savedErrno;
         if (size != sizeof(*result) || currentResult != COMMON_DIALOG_ERROR_RESULT_NONE) return COMMON_DIALOG_ERROR_INVALID_ARGUMENT;
@@ -97,7 +95,7 @@ int APS5_VABI sceUsbStorageDialogGetResult(UsbStorageDialogResult* result) {
     const int savedErrno = errno;
     if (!GuestCopyOut_nid_no_patch(&result->result, &cancelResult, sizeof(cancelResult))) {
         errno = savedErrno;
-        return COMMON_DIALOG_ERROR_INVALID_ARGUMENT;
+        GuestFault_nid_no_patch(__func__);
     }
     errno = savedErrno;
     return COMMON_DIALOG_RESULT_USER_CANCELED;

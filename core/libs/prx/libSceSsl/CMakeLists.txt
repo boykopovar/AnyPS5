@@ -111,11 +111,17 @@ if(BUILD_TESTING)
     configure_windows_unwind(guest_ssl_context_lifetime_tests)
     add_test(NAME guest_ssl_context_lifetime COMMAND guest_ssl_context_lifetime_tests)
     set_tests_properties(guest_ssl_context_lifetime PROPERTIES TIMEOUT 30)
+    add_test_executable(guest_ssl_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestSslBounds.cpp)
+    target_include_directories(guest_ssl_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_ssl_bounds_tests PRIVATE libSceSsl libc)
+    configure_windows_unwind(guest_ssl_bounds_tests)
+    add_test(NAME guest_ssl_bounds COMMAND guest_ssl_bounds_tests)
+    set_tests_properties(guest_ssl_bounds PROPERTIES TIMEOUT 30)
     if(WIN32)
         target_link_libraries(guest_ssl_transport_tests PRIVATE bcrypt ws2_32)
         target_link_libraries(guest_ssl_context_lifetime_tests PRIVATE bcrypt ws2_32)
         target_link_libraries(guest_ssl_system_roots_tests PRIVATE bcrypt ws2_32)
-        set_tests_properties(guest_ssl guest_ssl_load guest_ssl_ps5_readers guest_ssl_context_lifetime guest_ssl_transport_kernel guest_ssl_transport_net
+        set_tests_properties(guest_ssl guest_ssl_load guest_ssl_bounds guest_ssl_ps5_readers guest_ssl_context_lifetime guest_ssl_transport_kernel guest_ssl_transport_net
             guest_ssl_system_roots_system guest_ssl_system_roots_context guest_ssl_system_roots_empty guest_ssl_system_roots_blank PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceSsl>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNet>")
     endif()

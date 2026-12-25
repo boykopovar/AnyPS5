@@ -14,6 +14,7 @@ inline constexpr std::int32_t InvalidHandle = static_cast<std::int32_t>(0x811100
 inline constexpr std::int32_t DeviceDisconnected = static_cast<std::int32_t>(0x81110004);
 inline constexpr std::int32_t ParameterNull = static_cast<std::int32_t>(0x81110008);
 inline constexpr std::int32_t ParameterInvalid = static_cast<std::int32_t>(0x81110009);
+inline constexpr std::int32_t AudioNotOpened = static_cast<std::int32_t>(0x81110102);
 inline constexpr std::int32_t UnsupportedFeature = static_cast<std::int32_t>(0x81110016);
 inline constexpr std::uint32_t StartupStateSdkVersion = 0x04500000;
 

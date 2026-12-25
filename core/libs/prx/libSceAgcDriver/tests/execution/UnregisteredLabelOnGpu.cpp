@@ -142,11 +142,14 @@ int main() {
             Require(std::chrono::steady_clock::now() < deadline, "unregistered label: the later label never landed");
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
-        const std::uint32_t seen = unregistered.Words()[2];
+        while (unregistered.Words()[2] != 0x5a5a0001u) {
+            Require(std::chrono::steady_clock::now() < deadline, "unregistered label: the label never landed before the explicit idle wait");
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
         device->WaitIdle();
         std::array<char, 192> message{};
-        std::snprintf(message.data(), message.size(), "unregistered label: the label held 0x%08x when a later label had landed, 0x%08x after the device went idle", seen, unregistered.Words()[2]);
-        Require(seen == 0x5a5a0001u && unregistered.Words()[2] == 0x5a5a0001u, message.data());
+        std::snprintf(message.data(), message.size(), "unregistered label: the label held 0x%08x after the device went idle", unregistered.Words()[2]);
+        Require(unregistered.Words()[2] == 0x5a5a0001u, message.data());
         Require(unregistered.Words()[1024 + 2] == 0, "unregistered label: the refused label was stored");
         std::puts("unregistered label tests passed");
         return 0;

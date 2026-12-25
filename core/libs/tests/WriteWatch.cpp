@@ -504,6 +504,11 @@ void CheckReadTrap() {
     Require(ReadOnThread(region.base + 3 * page) == 0x44 && TakeTrapCalls().size() == 1, "a resolver that brackets its stores as a host write does not resolve its trap");
     log.bracket = false;
 
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(2), page), "cannot set a read trap");
+    Require(GuestWriteWatchHandleFault_nid_postfix(region.Address(2) + 1), "a handled fault on a trapped page is not resolved");
+    Require(TakeTrapCalls(&threads).size() == 1 && threads[0] != std::this_thread::get_id(), "a handled fault on a trapped page does not resolve its trap once on the resolver thread");
+    Require(PageProtection(region.base + 2 * page) == (PROT_READ | PROT_WRITE) && region.base[2 * page + 1] == 0x44, "a handled fault on a trapped page does not give the resolver's bytes back");
+
     Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(0), page), "cannot set a read trap");
     Require(GuestWriteWatchUnregister_nid_postfix(region.base, region.bytes), "cannot unregister the test region");
     Require(PageProtection(region.base) == (PROT_READ | PROT_WRITE), "unregistering a trapped page does not give back its protection");

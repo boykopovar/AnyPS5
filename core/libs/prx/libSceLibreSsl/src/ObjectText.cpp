@@ -205,9 +205,7 @@ std::string GuestShortName(const char* name, const char* function) {
     char chunk[Page];
     for (;;) {
         const std::size_t size = Page - address % Page;
-        const int savedErrno = errno;
         const bool copied = GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address), size);
-        errno = savedErrno;
         if (!copied) throw std::invalid_argument(std::string(function) + ": unreadable name");
         const auto* end = static_cast<const char*>(std::memchr(chunk, '\0', size));
         text.append(chunk, end ? static_cast<std::size_t>(end - chunk) : size);
@@ -235,6 +233,21 @@ int LibreSslObjectNid_nid_no_patch(const LibreSslAsn1Object* object) {
         else return entry.nid;
     }
     return 0;
+}
+
+const LibreSslAsn1Object* LibreSslObjectByNid_nid_no_patch(int nid) {
+    if (nid >= 0 && nid < LibreSslObjectCount) {
+        const LibreSslAsn1Object& object = LibreSslObjects_nid_no_patch[nid];
+        if (nid != 0 && object.nid == 0) {
+            LibreSslPutError_nid_no_patch(ObjectLibrary, AnyFunction, UnknownNid);
+            return nullptr;
+        }
+        return &object;
+    }
+    if (!LibreSslAddedObjectsExist_nid_no_patch()) return nullptr;
+    const LibreSslAsn1Object* object = LibreSslAddedObjectByNid_nid_no_patch(nid);
+    if (!object) LibreSslPutError_nid_no_patch(ObjectLibrary, AnyFunction, UnknownNid);
+    return object;
 }
 
 const char* LibreSslObjectShortName_nid_no_patch(int nid) {

@@ -1,8 +1,10 @@
 #include "Mixer.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <vector>
 
 static void Require(bool value, const char* message) {
@@ -105,6 +107,19 @@ int main() {
     Require(surround8_out.size() == 2 && surround8_out[0] == 10192 && surround8_out[1] == 12606,
             "8 channel downmix folds rear surrounds into stereo");
 
+    std::int16_t surround24[48];
+    for (int frame = 0; frame < 2; ++frame) {
+        for (int channel = 0; channel < 24; ++channel) {
+            surround24[frame * 24 + channel] = channel < 8 ? surround8[channel] : 20000;
+        }
+    }
+    Audio3dInternal::Source surround24_source{surround24, 2, 24, false, 1.0f, 0.0f};
+    std::vector<std::int16_t> surround24_out;
+    Audio3dInternal::MixFrame(&surround24_source, 1, 2, surround24_out);
+    Require(surround24_out.size() == 4 && surround24_out[0] == 10192 && surround24_out[1] == 12606
+            && surround24_out[2] == 10192 && surround24_out[3] == 12606,
+            "24 channel downmix reads only the first eight channels of each frame");
+
     std::int16_t surround5[5] = {1000, 2000, 3000, 0, 4000};
     Audio3dInternal::Source surround5_source{surround5, 1, 5, false, 1.0f, 0.0f};
     std::vector<std::int16_t> surround5_out;
@@ -170,6 +185,131 @@ int main() {
     Audio3dInternal::MixFrame(&surround7_source, 1, 1, surround7_out);
     Require(surround7_out.size() == 2 && surround7_out[0] == 10192 && surround7_out[1] == 7657,
             "7 channel downmix folds center and surround channels");
+
+    float nan_and_finite[2] = {std::numeric_limits<float>::quiet_NaN(), 0.5f};
+    Audio3dInternal::Source nan_source{nan_and_finite, 1, 2, true, 1.0f, 0.0f};
+    Require(Audio3dInternal::ReadSample(nan_source, 0, 0) == 0.0f, "NaN float sample reads as zero");
+    Require(Audio3dInternal::ReadSample(nan_source, 0, 1) == 0.5f, "finite float sample beside NaN is preserved");
+    std::vector<std::int16_t> nan_out;
+    Audio3dInternal::MixFrame(&nan_source, 1, 1, nan_out);
+    Require(nan_out.size() == 2 && nan_out[0] == 0 && nan_out[1] == 16384,
+            "NaN float sample mixes as silence without poisoning other channels");
+
+    float inf_samples[2] = {std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
+    Audio3dInternal::Source inf_source{inf_samples, 1, 2, true, 1.0f, 0.0f};
+    std::vector<std::int16_t> inf_out;
+    Audio3dInternal::MixFrame(&inf_source, 1, 1, inf_out);
+    Require(inf_out.size() == 2 && inf_out[0] == 32767 && inf_out[1] == -32767,
+            "positive and negative infinity float samples clamp to full scale");
+
+    float pos_inf[2] = {std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()};
+    float neg_inf_zero[2] = {-std::numeric_limits<float>::infinity(), 0.0f};
+    Audio3dInternal::Source inf_cancel_sources[2] = {
+        {pos_inf, 1, 2, true, 1.0f, 0.0f},
+        {neg_inf_zero, 1, 2, true, 1.0f, 0.0f},
+    };
+    std::vector<std::int16_t> inf_cancel_out;
+    Audio3dInternal::MixFrame(inf_cancel_sources, 2, 1, inf_cancel_out);
+    Require(inf_cancel_out.size() == 2 && inf_cancel_out[0] == 0 && inf_cancel_out[1] == 32767,
+            "opposing infinities across sources sanitize NaN sum while clamping remaining channel");
+
+    Audio3dInternal::Source nan_pan{floats, 1, 2, true, 1.0f, std::numeric_limits<float>::quiet_NaN()};
+    std::vector<std::int16_t> nan_pan_out;
+    Audio3dInternal::MixFrame(&nan_pan, 1, 1, nan_pan_out);
+    Require(nan_pan_out.size() == 2 && nan_pan_out[0] == 16384 && nan_pan_out[1] == -16384,
+            "NaN pan mixes centered");
+
+    Audio3dInternal::Source nan_gain{floats, 1, 2, true, std::numeric_limits<float>::quiet_NaN(), 0.0f};
+    std::vector<std::int16_t> nan_gain_out;
+    Audio3dInternal::MixFrame(&nan_gain, 1, 1, nan_gain_out);
+    Require(nan_gain_out.size() == 2 && nan_gain_out[0] == 0 && nan_gain_out[1] == 0,
+            "NaN gain produces silence");
+
+    float inf_and_one[2] = {std::numeric_limits<float>::infinity(), 1.0f};
+    Audio3dInternal::Source zero_gain_inf{inf_and_one, 1, 2, true, 0.0f, 0.0f};
+    std::vector<std::int16_t> zero_gain_inf_out;
+    Audio3dInternal::MixFrame(&zero_gain_inf, 1, 1, zero_gain_inf_out);
+    Require(zero_gain_inf_out.size() == 2 && zero_gain_inf_out[0] == 0 && zero_gain_inf_out[1] == 0,
+            "zero gain over infinity produces silence");
+
+    float inf_and_half[2] = {std::numeric_limits<float>::infinity(), 0.5f};
+    Audio3dInternal::Source panned_inf{inf_and_half, 1, 2, true, 1.0f, 1.0f};
+    std::vector<std::int16_t> panned_inf_out;
+    Audio3dInternal::MixFrame(&panned_inf, 1, 1, panned_inf_out);
+    Require(panned_inf_out.size() == 2 && panned_inf_out[0] == 0 && panned_inf_out[1] == 16384,
+            "hard right pan over left infinity sanitizes zero-multiplied NaN");
+
+    float g = 0.0f;
+    float p = 0.0f;
+    Audio3dInternal::SpatializeObject(-1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, false, false, g, p);
+    Require(std::fabs(g - 1.0f) < 1e-4f && std::fabs(p - (-1.0f)) < 1e-4f, "left position pans hard left");
+    Audio3dInternal::SpatializeObject(1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, false, false, g, p);
+    Require(std::fabs(g - 1.0f) < 1e-4f && std::fabs(p - 1.0f) < 1e-4f, "right position pans hard right");
+    Audio3dInternal::SpatializeObject(0.0f, 0.0f, 2.0f, 1.0f, 0.0f, 1.0f, false, false, g, p);
+    Require(std::fabs(g - 0.5f) < 1e-4f && std::fabs(p) < 1e-4f, "front distance 2 attenuates by half and centers");
+    Audio3dInternal::SpatializeObject(0.0f, 0.0f, -2.0f, 1.0f, 0.0f, 1.0f, false, false, g, p);
+    Require(g < 0.5f && g > 0.3f && std::fabs(p) < 1e-4f, "rear position attenuates slightly more than front");
+    Audio3dInternal::SpatializeObject(1.0f, 0.0f, 0.0f, 0.8f, 0.5f, 1.0f, false, false, g, p);
+    Require(std::fabs(g - 0.8f) < 1e-4f && std::fabs(p - 0.5f) < 1e-4f, "spread pulls pan toward center");
+    Audio3dInternal::SpatializeObject(1.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, true, false, g, p);
+    Require(p > 0.6f && p < 0.8f, "height aware reduces pan with elevation");
+    Audio3dInternal::SpatializeObject(5.0f, 0.0f, 0.0f, 0.6f, 0.0f, 1.0f, false, true, g, p);
+    Require(std::fabs(g - 0.6f) < 1e-4f && std::fabs(p) < 1e-4f, "passthrough bypasses spatialization");
+
+    float g_far = 0.0f;
+    float p_far = 0.0f;
+    Audio3dInternal::SpatializeObject(1e20f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, false, false, g_far, p_far);
+    Require(std::isfinite(g_far) && g_far > 0.0f && g_far < 1e-19f && std::fabs(p_far - 1.0f) < 1e-4f,
+            "large finite position attenuates monotonically and preserves pan");
+
+    const float flt_max = std::numeric_limits<float>::max();
+    float g_max_axis = 0.0f;
+    float p_max_axis = 0.0f;
+    Audio3dInternal::SpatializeObject(flt_max, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, false, false, g_max_axis, p_max_axis);
+    Require(std::isfinite(g_max_axis) && g_max_axis >= 0.0f && g_max_axis < g_far && std::fabs(p_max_axis - 1.0f) < 1e-4f,
+            "FLT_MAX axis position attenuates monotonically without overflow jump");
+
+    float g_max_diag = 0.0f;
+    float p_max_diag = 0.0f;
+    Audio3dInternal::SpatializeObject(flt_max, flt_max, flt_max, 1.0f, 0.0f, 1.0f, false, false, g_max_diag, p_max_diag);
+    Require(std::isfinite(g_max_diag) && g_max_diag >= 0.0f && g_max_diag <= g_max_axis && std::fabs(p_max_diag - 0.70710678f) < 1e-4f,
+            "FLT_MAX diagonal position avoids intermediate norm and horiz overflow");
+
+    float g_max_diag_height = 0.0f;
+    float p_max_diag_height = 0.0f;
+    Audio3dInternal::SpatializeObject(flt_max, flt_max, -flt_max, 1.0f, 0.0f, 1.0f, true, false, g_max_diag_height, p_max_diag_height);
+    Require(std::isfinite(g_max_diag_height) && g_max_diag_height >= 0.0f && g_max_diag_height <= g_max_diag && std::fabs(p_max_diag_height - 0.57735027f) < 1e-4f,
+            "FLT_MAX rear height-aware position attenuates cleanly without NaN");
+
+    float g_nan = 0.0f;
+    float p_nan = 1.0f;
+    Audio3dInternal::SpatializeObject(std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f, 0.75f, 0.0f, 1.0f, false, false, g_nan, p_nan);
+    Require(std::fabs(g_nan - 0.75f) < 1e-4f && std::fabs(p_nan) < 1e-4f,
+            "NaN coordinate safely falls back without NaN propagation");
+
+    float g_inf = 1.0f;
+    float p_inf = 1.0f;
+    Audio3dInternal::SpatializeObject(std::numeric_limits<float>::infinity(), 0.0f, 0.0f, 0.75f, 0.0f, 1.0f, false, false, g_inf, p_inf);
+    Require(g_inf == 0.0f && p_inf == 0.0f,
+            "infinite coordinate attenuates to silence without NaN");
+
+    float g_tiny = 0.0f;
+    float p_tiny = 1.0f;
+    Audio3dInternal::SpatializeObject(1e-7f, 0.0f, 0.0f, 0.75f, 0.0f, 1.0f, false, false, g_tiny, p_tiny);
+    Require(std::fabs(g_tiny - 0.75f) < 1e-4f && std::fabs(p_tiny) < 1e-4f,
+            "tiny distance safely falls back to full gain and center pan");
+
+    std::int16_t bed_samples[2] = {4000, 4000};
+    std::int16_t obj_samples[1] = {8000};
+    Audio3dInternal::SpatializeObject(1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, false, false, g, p);
+    Audio3dInternal::Source combined[2] = {
+        {bed_samples, 1, 2, false, 1.0f, 0.0f},
+        {obj_samples, 1, 1, false, g, p},
+    };
+    std::vector<std::int16_t> combined_out;
+    Audio3dInternal::MixFrame(combined, 2, 1, combined_out);
+    Require(combined_out.size() == 2 && combined_out[0] == 4000 && combined_out[1] == 12000,
+            "bed and hard-right object mix simultaneously");
 
     return 0;
 }
