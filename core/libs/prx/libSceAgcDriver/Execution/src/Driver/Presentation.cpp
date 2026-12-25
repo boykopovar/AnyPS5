@@ -129,6 +129,7 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
         bool presentable = false;
         bool trailing = false;
         bool queueUnlocked = false;
+        bool finished = false;
         double waitedMs = 0;
         {
             GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Present);
@@ -175,6 +176,7 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
             }
             if (submitted && syncFlip) {
                 waitedMs = presenting->FinishPresent();
+                finished = true;
                 timing.Mark("render_fence_wait");
             }
             if (submitted && (syncFlip || inFlight != 0)) {
@@ -195,10 +197,12 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
         }
         if (trailing) {
             waitedMs += presenting->FinishPresent();
+            finished = true;
             timing.Mark("render_fence_wait");
         }
         if (submitted) {
             waitedMs = presenting->FinishPresent();
+            finished = true;
             timing.Mark("render_fence_wait");
 
             if (presenting->PresentsOnOwnQueue()) {
@@ -209,6 +213,16 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
                 presenting->QueuePresent();
             }
             timing.Mark("queue_present");
+        }
+        if (!finished) {
+            std::uint64_t workSerial = 0;
+            {
+                GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Present);
+                std::lock_guard lock(GuestMemory::GpuMutex());
+                workSerial = presenting->SubmitAndEpoch();
+            }
+            waitRecordedWork(presenting, workSerial);
+            timing.Mark("dropped_frame_wait");
         }
         gpuReady(context);
         timing.Mark("release_and_callback");

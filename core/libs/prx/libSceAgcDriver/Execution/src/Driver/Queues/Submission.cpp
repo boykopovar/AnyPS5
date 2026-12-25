@@ -785,9 +785,11 @@ void Driver::holdFlipBehindWork(const std::shared_ptr<FlipWork>& earlier) {
 }
 
 void Driver::waitFlipWork(std::uint64_t workSerial) {
-    if (workSerial == 0) return;
-    auto localDevice = device.Load();
-    if (localDevice == nullptr) return;
+    waitRecordedWork(device.Load(), workSerial);
+}
+
+void Driver::waitRecordedWork(std::shared_ptr<VulkanDevice> localDevice, std::uint64_t workSerial) {
+    if (localDevice == nullptr || workSerial == 0) return;
     if (localDevice->CanWaitUnlocked()) {
         try {
             localDevice->WaitRecorded(workSerial);
