@@ -293,6 +293,16 @@ int main() {
         return stats.removedSelects == 1u && chainKept && clamped.Argument(0)->Opcode() != IrOpcode::NanPropagateF32;
     });
 
+    passed &= run("a condition shared by every step of a mask chain is evaluated once per step", [] {
+        Builder b;
+        auto& sum = b.nanRule(IrOpcode::FPAdd32, b.unknown(), b.unknown());
+        IrValue* mask = &b.emit(IrOpcode::IEqual32, IrType::Bool, {&b.unknown(), &b.constant(1u)});
+        for (int step = 0; step < 24; ++step) mask = &b.emit(IrOpcode::LogicalAnd, IrType::Bool, {mask, mask});
+        b.keep(b.saturate(b.select(*mask, sum, b.unknown())));
+        const auto stats = b.eliminate();
+        return stats.removedSelects >= 1u && !sum.HasUses() && stats.conditionSteps != 0u && stats.conditionSteps < 4096u;
+    });
+
     passed &= run("bit work on conditional repair remains observable through a clamp", [] {
         Builder b;
         auto& repaired = b.conditionalNanRule(b.unknown(), b.unknown());
@@ -330,6 +340,30 @@ int main() {
         auto& below = b.emit(IrOpcode::FPOrdLessThan32, IrType::Bool, {&b.f32(sum), &b.f32(b.constant(0x3f000000u))});
         b.keep(b.select(b.emit(IrOpcode::LogicalOr, IrType::Bool, {&infinite, &below}), b.constant(1u), b.constant(0u)));
         return b.eliminate().removedSelects >= 1u && !sum.HasUses();
+    });
+
+    passed &= run("a NaN test in one iteration does not hide a payload carried from the iteration before", [] {
+        for (const bool carried : {true, false}) {
+            Builder b;
+            auto& entry = *b.block;
+            auto& loop = b.program.CreateBlock();
+            auto& exit = b.program.CreateBlock();
+            b.program.BlockOrder().push_back(&loop);
+            b.program.BlockOrder().push_back(&exit);
+            entry.AddBranch(&loop);
+            loop.AddBranch(&loop);
+            loop.AddBranch(&exit);
+            b.block = &loop;
+            auto& previous = b.emit(IrOpcode::Phi, IrType::U32, {});
+            auto& sum = b.nanRule(IrOpcode::FPAdd32, b.unknown(), b.unknown());
+            auto& next = b.emit(IrOpcode::IAdd32, IrType::U32, {&sum, &b.constant(1u)});
+            previous.AddPhiOperand(&entry, &b.constant(0u));
+            previous.AddPhiOperand(&loop, &next);
+            b.keep(b.select(b.isNan(sum), b.constant(0u), carried ? previous : next));
+            const auto stats = b.eliminate();
+            if (carried ? stats.removedSelects != 0u || !sum.HasUses() : stats.removedSelects == 0u || sum.HasUses()) return false;
+        }
+        return true;
     });
 
     passed &= run("a flush to a signed zero passes a NaN through unchanged", [] {
