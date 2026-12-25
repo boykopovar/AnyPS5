@@ -1488,6 +1488,10 @@ private:
         if (found == zeroPages.end()) return false;
         const auto bit = (page & (chunkBytes - 1)) >> 12;
         if ((found->second[bit >> 6] >> (bit & 63) & 1) == 0) return false;
+        return holdsOnlyZeros(page);
+    }
+
+    static bool holdsOnlyZeros(std::uintptr_t page) {
         thread_local std::array<std::uint64_t, 512> bytes{};
         SIZE_T read = 0;
         if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(page), bytes.data(), sizeof(bytes), &read) || read != sizeof(bytes)) return false;
@@ -1828,7 +1832,7 @@ private:
         const auto first = from & ~std::uintptr_t{4095};
         const auto peeked = hearing != nullptr ? peekWrites(first, stop) : std::vector<std::uintptr_t>{};
         std::vector<std::uintptr_t> blanks;
-        std::copy_if(peeked.begin(), peeked.end(), std::back_inserter(blanks), [&](std::uintptr_t page) { return stillZero(page); });
+        std::copy_if(peeked.begin(), peeked.end(), std::back_inserter(blanks), [](std::uintptr_t page) { return holdsOnlyZeros(page); });
         if (run.fresh == 0 && collection == Collection::All && armPrivateBlocks()) {
             auto cursor = first;
             while (cursor < stop) {

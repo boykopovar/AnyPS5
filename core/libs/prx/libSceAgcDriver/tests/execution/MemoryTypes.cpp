@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/MemoryTypes.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
@@ -520,6 +521,23 @@ void LeavesADemotedMappingUncounted() {
     Require(seen.cpu == 0 && seen.unproven == Page * 2, "a collect after a demotion: " + Describe(seen));
 }
 
+void LeavesARealImportOfUntouchedMemoryUncounted() {
+    const auto device = OpenVulkanTestDevice();
+    if (!device) return;
+    using namespace AgcDriver::Graphics;
+    auto context = device->graphicsContext();
+    Allocation a(MiB * 4, TypeB);
+    Mapping mapping(a.Physical(), MiB * 4);
+    MemoryTypes::Forget();
+    for (const auto& [offset, bytes] : {std::pair{std::size_t{0}, MiB * 2}, std::pair{MiB, MiB * 2}, std::pair{std::size_t{0}, MiB * 4}}) {
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        Require(HostImportFor(context, mapping.Address() + offset, bytes, ImportRequester::Access) != nullptr, "cannot import untouched direct memory");
+    }
+    Collect(mapping.Address(), MiB * 4);
+    const auto seen = SeenOver(mapping.Address(), MiB * 4);
+    Require(seen.cpu == 0, "a real import of memory nobody touched: " + Describe(seen));
+}
+
 void CountsFirstCollectsByTheirStores(std::uintptr_t collected) {
     LeavesAnUntouchedFirstCollectUncounted(collected);
     LeavesAReadBeforeTheFirstCollectUnproven();
@@ -614,6 +632,7 @@ int Hooks() {
     Require(refused == 0 && mapping.Data()[Page] == 1 && mapping.Data()[Page + LedgerPage * 2] == 2, "a ledger allocation failure interrupted a held write-back");
     Require(MemoryTypes::Summarize().incomplete, "a write the ledger could not record did not mark the report incomplete");
     CountsFirstCollectsByTheirStores(base);
+    LeavesARealImportOfUntouchedMemoryUncounted();
     GuestMemory::SetWriterHook(nullptr);
     MemoryTypes::Forget();
     std::puts("memory type hook tests passed");
