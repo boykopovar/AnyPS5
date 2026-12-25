@@ -46,6 +46,7 @@ public:
     static Capacities DeviceCapacities(const Context& context);
     static StageReservation PerDrawReservation(const Context& context);
     static std::optional<std::string> Unfit(const Capacities& capacities);
+    static bool SupportsLayout(const Context& context, const Capacities& capacities, VkShaderStageFlags stages);
     static LayoutBindings Bindings(const Capacities& capacities, VkShaderStageFlags stages);
     VkDescriptorSetLayout Layout(VkShaderStageFlags stages);
     VkDescriptorSetLayout EmptyLayout();
@@ -60,7 +61,7 @@ public:
     bool Live(Array array, std::uint32_t slot) const;
     std::uint32_t LiveSlots(Array array) const;
     std::uint32_t PendingReleases() const;
-    std::uint32_t PendingReleases(Array array) const;
+    bool HasFreeSlot(Array array) const;
     void Bind(VkCommandBuffer commands, VkPipelineBindPoint bindPoint, VkPipelineLayout pipelineLayout, VkShaderStageFlags stages);
 
 private:

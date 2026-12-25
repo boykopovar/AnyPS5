@@ -51,7 +51,6 @@ public:
     DescriptorHeap& Heap() { return heap; }
     std::uint64_t HeaderAddress() const;
     DeviceImageKeys::Insertion Insert(const Key& key, const DeviceImageValue& value);
-    DeviceImageKeys::Insertion InsertWithValue(const Key& key, const DeviceImageKeys::MakeValue& makeValue);
     std::uint32_t InsertAfterRetiring(const Key& key, const DeviceImageKeys::MakeValue& makeValue, const std::function<bool(const Key&)>& drop);
     std::optional<DeviceImageValue> Find(const Key& key) const;
     std::uint32_t Retire(const std::function<bool(const Key&, const DeviceImageValue&)>& drop);

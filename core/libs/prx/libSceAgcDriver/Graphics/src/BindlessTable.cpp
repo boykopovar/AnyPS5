@@ -93,11 +93,6 @@ DeviceImageKeys::Insertion BindlessTable::Insert(const Key& key, const DeviceIma
     return keys.Insert(key, value);
 }
 
-DeviceImageKeys::Insertion BindlessTable::InsertWithValue(const Key& key, const DeviceImageKeys::MakeValue& makeValue) {
-    std::lock_guard lock(mutex);
-    return keys.InsertWithValue(key, makeValue);
-}
-
 std::uint32_t BindlessTable::InsertAfterRetiring(const Key& key, const DeviceImageKeys::MakeValue& makeValue, const std::function<bool(const Key&)>& drop) {
     std::lock_guard lock(mutex);
     const auto dropped = keys.InsertAfterRetiring(key, makeValue, drop);

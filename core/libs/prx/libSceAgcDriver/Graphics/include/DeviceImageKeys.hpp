@@ -31,7 +31,6 @@ public:
     enum class Insertion { Inserted, Updated, Full };
     Insertion Insert(const Key& key, const DeviceImageValue& value);
     using MakeValue = std::function<DeviceImageValue()>;
-    Insertion InsertWithValue(const Key& key, const MakeValue& makeValue);
     std::uint32_t InsertAfterRetiring(const Key& key, const MakeValue& makeValue, const std::function<bool(const Key&)>& drop);
     void Clear();
     std::uint32_t Retain(const std::function<bool(const Key&)>& keep);
@@ -55,6 +54,7 @@ public:
     }
 
 private:
+    Insertion InsertWithValue(const Key& key, const MakeValue& makeValue);
     std::optional<std::uint32_t> locate(const Key& key) const;
     std::optional<std::uint32_t> place(std::vector<std::uint32_t>& target, const Key& key, std::vector<std::uint32_t>* moved = nullptr, const std::function<void()>& beforeWrite = {}) const;
     bool copyEntries(std::vector<std::uint32_t>& target, const std::function<bool(const Key&)>& keep, std::uint32_t& kept) const;
