@@ -20,11 +20,13 @@ def snapshot(directory):
 def main():
     executable = str(Path(sys.argv[1]).resolve())
     mode = sys.argv[2]
-    assert mode in ('plain', 'plain-long', 'plain-no-prune', 'plain-cap', 'plain-seed', 'extended', 'extended-long', 'device', 'device-long')
+    assert mode in ('plain', 'plain-long', 'plain-no-prune', 'plain-cap', 'plain-seed', 'plain-lock', 'extended', 'extended-long', 'device', 'device-long')
     if mode == 'plain-cap':
         return cap_scenario(executable)
     if mode == 'plain-seed':
         return seed_scenario(executable)
+    if mode == 'plain-lock':
+        return lock_scenario(executable)
     assert os.name == 'nt' or mode.startswith('plain')
     no_prune = mode == 'plain-no-prune'
     sandbox = Path(tempfile.mkdtemp(prefix='aps5-housekeeping-')).resolve()
@@ -259,6 +261,137 @@ def seed_scenario(executable):
         assert not older.exists(), 'the last kept pipeline cache file or its folder survived its seed marker'
         assert listing(current) == sorted(['last-used', 'shader.bin', seeded + '.seeded', fresh + '.seeded']), 'housekeeping changed the active version'
         print('plain-seed: the newest copy of each pipeline cache file outlived its version until the active version was seeded')
+    finally:
+        assert sandbox.parent == temporary and sandbox.name.startswith('aps5-housekeeping-')
+        shutil.rmtree(native(sandbox))
+
+
+def acquire_shared_lock(lock_path):
+    if os.name == 'nt':
+        import ctypes
+        from ctypes import wintypes
+
+        class Overlapped(ctypes.Structure):
+            _fields_ = [
+                ('Internal', ctypes.c_void_p),
+                ('InternalHigh', ctypes.c_void_p),
+                ('Offset', wintypes.DWORD),
+                ('OffsetHigh', wintypes.DWORD),
+                ('hEvent', wintypes.HANDLE),
+            ]
+
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        ]
+        kernel32.LockFileEx.restype = wintypes.BOOL
+        kernel32.LockFileEx.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+            wintypes.DWORD, ctypes.POINTER(Overlapped),
+        ]
+        kernel32.UnlockFileEx.restype = wintypes.BOOL
+        kernel32.UnlockFileEx.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+            ctypes.POINTER(Overlapped),
+        ]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        invalid_handle = ctypes.c_void_p(-1).value
+        handle = kernel32.CreateFileW(str(lock_path), 0x80000000 | 0x40000000, 1 | 2 | 4, None, 4, 0x80, None)
+        assert handle != invalid_handle, f'CreateFileW failed: {ctypes.get_last_error()}'
+        overlapped = Overlapped()
+        if not kernel32.LockFileEx(handle, 1, 0, 1, 0, ctypes.byref(overlapped)):
+            err = ctypes.get_last_error()
+            kernel32.CloseHandle(handle)
+            raise AssertionError(f'LockFileEx failed: {err}')
+
+        def release():
+            ov = Overlapped()
+            kernel32.UnlockFileEx(handle, 0, 1, 0, ctypes.byref(ov))
+            kernel32.CloseHandle(handle)
+
+        return release
+
+    import fcntl
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise
+
+    def release():
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    return release
+
+
+def lock_scenario(executable):
+    sandbox = Path(tempfile.mkdtemp(prefix='aps5-housekeeping-')).resolve()
+    temporary = Path(tempfile.gettempdir()).resolve()
+    try:
+        root = native(sandbox / 'cache')
+        environment = dict(os.environ, ANYPS5_NO_SHADER_CACHE='0', ANYPS5_SHADER_CACHE_DIR=str(root))
+        environment.pop('APS5_SHADER_CACHE_NO_PRUNE', None)
+        environment.pop('APS5_SHADER_CACHE_MAX_MB', None)
+
+        def run():
+            result = subprocess.run([executable, '--housekeeping-safety'], cwd=sandbox, env=environment,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                    errors='replace', timeout=5)
+            assert result.returncode == 0, result.stdout
+            return result.stdout
+
+        match = re.search(r'housekeeping version ([0-9a-f]{16})', run())
+        assert match
+        version = match.group(1)
+        current = root / version
+        now = time.time()
+        old = now - 30 * 24 * 3600
+        others = [digit + version[1:] for digit in '0123' if digit != version[0]]
+
+        def make_folder(name, mtime, kib):
+            folder = root / name
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / 'shader.bin').write_bytes(b'x' * (kib * 1024))
+            (folder / 'last-used').write_bytes(b'')
+            os.utime(folder / 'last-used', (mtime, mtime))
+            return folder
+
+        locked_stale = make_folder(others[0], old, 16)
+        unlocked_stale = make_folder(others[1], old, 16)
+        release = acquire_shared_lock(root / (others[0] + '.lock'))
+        try:
+            run()
+            assert (locked_stale / 'shader.bin').exists(), 'housekeeping removed a locked stale cache folder'
+            assert not unlocked_stale.exists(), 'housekeeping did not remove an unlocked stale cache folder'
+        finally:
+            release()
+
+        run()
+        assert not locked_stale.exists(), 'housekeeping did not remove a stale cache folder after its lock was released'
+
+        (current / 'shader.bin').write_bytes(b'x' * (600 * 1024))
+        locked_cap = make_folder(others[0], now - 3600, 600)
+        unlocked_cap = make_folder(others[2], now - 2 * 3600, 600)
+        environment['APS5_SHADER_CACHE_MAX_MB'] = '1'
+        release = acquire_shared_lock(root / (others[0] + '.lock'))
+        try:
+            run()
+            assert (locked_cap / 'shader.bin').exists(), 'size cap removed a locked cache folder'
+            assert not unlocked_cap.exists(), 'size cap did not remove an unlocked cache folder'
+        finally:
+            release()
+
+        run()
+        assert not locked_cap.exists(), 'size cap did not remove a cache folder after its lock was released'
+        print('plain-lock: locked key folders skipped during stale and cap pruning, removed once unlocked')
     finally:
         assert sandbox.parent == temporary and sandbox.name.startswith('aps5-housekeeping-')
         shutil.rmtree(native(sandbox))
