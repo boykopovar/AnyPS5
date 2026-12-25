@@ -948,15 +948,6 @@ double APS5_VABI _ZN3WTF17double_conversion23StringToDoubleConverter14StringToDo
 double APS5_VABI _ZN3WTF17double_conversion23StringToDoubleConverter14StringToDoubleEPKtmPm(const std::uint16_t* buffer, std::size_t length, std::size_t* processedCharactersCount);
 double APS5_VABI _ZN3WTF18charactersToDoubleEPKDsmPb(const char16_t* data, std::size_t length, bool* ok);
 double APS5_VABI _ZN3WTF18charactersToDoubleEPKhmPb(const unsigned char* data, std::size_t length, bool* ok);
-int APS5_VABI _ZN3WTF21MemoryPressureHandler12setPageCountEj();
-int APS5_VABI _ZN3WTF21MemoryPressureHandler13releaseMemoryENS_8CriticalENS_11SynchronousE();
-int APS5_VABI _ZN3WTF21MemoryPressureHandler24currentMemoryUsagePolicyEv();
-int APS5_VABI _ZN3WTF21MemoryPressureHandler26endSimulatedMemoryPressureEv();
-int APS5_VABI _ZN3WTF21MemoryPressureHandler26triggerMemoryPressureEventEb();
-int APS5_VABI _ZN3WTF21MemoryPressureHandler28beginSimulatedMemoryPressureEv();
-int APS5_VABI _ZN3WTF21MemoryPressureHandler33setShouldUsePeriodicMemoryMonitorEb();
-int APS5_VABI _ZN3WTF21MemoryPressureHandler7installEv();
-int APS5_VABI _ZN3WTF21MemoryPressureHandler9singletonEv();
 void APS5_VABI _ZN3WTF25activateSignalHandlersForENS_6SignalE();
 double APS5_VABI _ZN3WTF37parseDateFromNullTerminatedCharactersEPKc(const char* dateString);
 double APS5_VABI _ZN3WTF37parseDateFromNullTerminatedCharactersEPKcRb(const char* dateString, bool* isLocalTime);
