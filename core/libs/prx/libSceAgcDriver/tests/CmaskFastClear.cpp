@@ -153,6 +153,15 @@ void run(AgcDriver::VulkanDevice& device, ColorTileMode mode, const std::string&
 }
 
 void queuedClear(AgcDriver::VulkanDevice& device) {
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint32_t, 4> pattern{Stale, Stale, Stale, Stale};
+        if (!device.FillBuffer(blockIn(OtherStorage), sizeof(pattern), pattern)) {
+            std::printf("the case of a clear queued between draws is left out, the device does not import guest memory\n");
+            return;
+        }
+        device.WaitIdle();
+    }
     const auto color = target(ColorTileMode::RenderTarget);
     prepare(color, [](std::uint32_t, std::uint32_t) { return false; });
     draw(device, color, {{0, 0}, {Width, Height}});
