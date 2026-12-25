@@ -30,10 +30,20 @@ static constexpr int ShortestRounds = 20;
 static constexpr std::size_t ReusedHandles = 64;
 #else
 static constexpr int ShortestRounds = 200;
+static constexpr int RaisedRounds = 40;
+static constexpr auto RaiseStep = std::chrono::microseconds(25);
+static constexpr auto DuringSleep = std::chrono::microseconds(900);
 #endif
 
 static std::atomic<bool> started{false};
 static std::atomic<bool> slept{false};
+#ifndef _WIN32
+static std::atomic<bool> recording{false};
+static std::atomic<bool> handled{false};
+static std::atomic<bool> stopped{false};
+static std::atomic<std::chrono::steady_clock::time_point> sleepBegan{};
+static std::atomic<std::chrono::steady_clock::duration> handledAfter{};
+#endif
 
 static void Check(bool value, const char* what) {
     if (value) return;
@@ -50,7 +60,16 @@ static void Await(const std::atomic<bool>& flag, const char* what) {
     }
 }
 
-static void APS5_VABI ExitingHandler(int, void*) { scePthreadExit(nullptr); }
+static void APS5_VABI ExitingHandler(int, void*) {
+#ifndef _WIN32
+    if (recording.load()) {
+        handledAfter.store(std::chrono::steady_clock::now() - sleepBegan.load());
+        handled.store(true);
+        return;
+    }
+#endif
+    scePthreadExit(nullptr);
+}
 
 static void* APS5_VABI Sleeper(void* micros) {
     const auto sleep = *static_cast<const KernelUseconds*>(micros);
@@ -74,6 +93,37 @@ static void ExitInSleep(KernelUseconds micros) {
     Check(scePthreadJoin(thread, nullptr) == 0, "join");
 }
 
+#ifndef _WIN32
+static void* APS5_VABI RaisedSleeper(void*) {
+    while (!stopped.load()) {
+        sleepBegan.store(std::chrono::steady_clock::now());
+        started.store(true);
+        Check(sceKernelUsleep_nid_postfix(WakeableMicros) == 0, "a sleep with a raise");
+    }
+    return nullptr;
+}
+
+static void RaiseInSleep() {
+    Pthread thread = nullptr;
+    started.store(false);
+    recording.store(true);
+    Check(scePthreadCreate(&thread, nullptr, RaisedSleeper, nullptr, "raised") == 0, "create a raised sleeper");
+    Await(started, "the raised sleeper did not start");
+    int during = 0;
+    for (int round = 0; round < RaisedRounds; ++round) {
+        std::this_thread::sleep_for(round * RaiseStep);
+        handled.store(false);
+        Check(sceKernelRaiseException(thread, SigUsr1) == 0, "raise into a sleep");
+        Await(handled, "a raise into a sleep was not delivered");
+        if (handledAfter.load() < DuringSleep) ++during;
+    }
+    stopped.store(true);
+    Check(scePthreadJoin(thread, nullptr) == 0, "join the raised sleeper");
+    recording.store(false);
+    Check(during >= RaisedRounds / 4, "raises into a sleep were held back until the sleep had ended");
+}
+#endif
+
 static void WakeSleepers() {
     std::atomic<bool> woken{false};
     std::thread waker([&] {
@@ -94,6 +144,9 @@ static void SleepAgain() {
 
 int main() {
     Check(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(&ExitingHandler)) == 0, "install the handler");
+#ifndef _WIN32
+    RaiseInSleep();
+#endif
     for (const auto& [micros, rounds] : {std::pair{WakeableMicros, Rounds}, std::pair{ShortestMicros, ShortestRounds}}) {
         for (int round = 0; round < rounds; ++round) {
             ExitInSleep(micros);
