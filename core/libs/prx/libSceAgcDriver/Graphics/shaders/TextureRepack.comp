@@ -23,6 +23,15 @@ void main() {
         return;
     }
     const uint word = source[push.sourceBase / 4u + index];
+    if (push.mode == 4u) {
+        const uint depth24 = word & 0xffffffu;
+        const uint stencil = word >> 24u;
+        const uint shift = 7u - uint(max(findMSB(stencil), 0));
+        const float normalized = float(((stencil << shift) * 0x01010101u) | 1u) * uintBitsToFloat((95u - shift) << 23u);
+        destination[push.destinationBase / 4u + index * 2u] = floatBitsToUint(float(depth24) * 5.9604644775390625e-8) + uint(depth24 != 0u);
+        destination[push.destinationBase / 4u + index * 2u + 1u] = stencil == 0u ? 0u : floatBitsToUint(normalized);
+        return;
+    }
     if (push.mode == 0u) {
         destination[push.destinationBase / 4u + index] = ((word >> 21u) & 0x7ffu) | (((word >> 10u) & 0x7ffu) << 11u) | ((word & 0x3ffu) << 22u);
     } else if (push.mode == 2u) {
