@@ -1242,8 +1242,8 @@ void testPredicatedPatches() {
         } catch (const std::exception& error) {
             throw std::runtime_error(std::string("a patch refused a predicated packet: ") + name + ": " + error.what());
         }
-        check(predicated.words != plain.words, "a patch cleared the predicate bit");
-        check(sceAgcSetRangePredication(predicated.words.data(), predicated.buffer.cursor_up, 0) == 0 && predicated.words == plain.words, "a patch of a predicated packet wrote other words");
+        check(sceAgcSetRangePredication(plain.words.data(), plain.buffer.cursor_up, 1) == 0, "a patched packet was not predicated");
+        check(predicated.words == plain.words, "a patch of a predicated packet cleared a predicate bit or wrote other words");
     };
     const auto address = reinterpret_cast<std::uint64_t>(target.data());
     for (const std::uint8_t size : {0, 1}) {
