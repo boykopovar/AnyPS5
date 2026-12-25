@@ -162,8 +162,10 @@ struct PthreadSyncForwards_nid_no_patch {
     int (APS5_VABI* condTimedwait)(void**, void**, unsigned int);
     void (APS5_VABI* cleanupPush)(void (APS5_VABI*)(void*), void*, void*);
     void (APS5_VABI* cleanupPop)(int);
+    bool (*reapRaised)();
 };
 extern "C" void RegisterPthreadSyncForwards_nid_no_patch(const PthreadSyncForwards_nid_no_patch* forwards);
+extern "C" void ReapRaisedDeliveries_nid_no_patch();
 
 #define APS5_INVALID_ARG_EX throw std::invalid_argument(std::string(__func__) + ": invalid argument")
 
