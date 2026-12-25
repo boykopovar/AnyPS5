@@ -1,6 +1,7 @@
 import contextlib
 import errno
 import io
+import os
 import sys
 import tempfile
 import unittest
@@ -301,6 +302,40 @@ class EnvReferenceTests(unittest.TestCase):
                           'auto c = std::getenv("APS5_REAL");\n'
                           'auto d = os.getenv("APS5_PYTHON");\n', encoding="utf-8")
         self.assertEqual(set(env_reference.reads([root / "core"])), {"APS5_REAL", "APS5_PYTHON"})
+
+    def test_tool_scripts_are_read_through_environ_get(self):
+        root = self.fixture()
+        (root / "tools").mkdir()
+        source = root / "tools" / "nid_names.py"
+        source.write_text('parser.add_argument("--db", default=os.environ.get("ANYPS5_NID_DB"))\n'
+                          'other = os.environ.get(NAME)\n', encoding="utf-8")
+        found = env_reference.reads([root / "tools"])
+        self.assertEqual(found, {"ANYPS5_NID_DB": [(source.as_posix(), 1, "string", "")]})
+
+    def test_environ_get_accepts_single_quotes(self):
+        root = self.fixture()
+        (root / "tools").mkdir()
+        source = root / "tools" / "single.py"
+        source.write_text("value = os.environ.get('ANYPS5_SINGLE', '1')\n", encoding="utf-8")
+        found = env_reference.reads([root / "tools"])
+        self.assertEqual({name: [site[:3] for site in sites] for name, sites in found.items()},
+                         {"ANYPS5_SINGLE": [(source.as_posix(), 1, "string")]})
+
+    def test_tool_fixtures_are_skipped_for_relative_and_absolute_roots(self):
+        root = self.fixture()
+        (root / "tools" / "tests").mkdir(parents=True)
+        (root / "tools" / "real.py").write_text('os.environ.get("ANYPS5_REAL")\n', encoding="utf-8")
+        (root / "tools" / "tests" / "test_real.py").write_text('os.environ.get("ANYPS5_FIXTURE")\n', encoding="utf-8")
+        previous = os.getcwd()
+        os.chdir(root)
+        try:
+            for scan_root in ("tools", "./tools", ".", root / "tools", root):
+                with self.subTest(root=str(scan_root)):
+                    names = set(env_reference.reads([scan_root]))
+                    self.assertIn("ANYPS5_REAL", names)
+                    self.assertNotIn("ANYPS5_FIXTURE", names)
+        finally:
+            os.chdir(previous)
 
     def test_switch_on_reads_a_constant_and_a_literal_name(self):
         root = self.fixture()
