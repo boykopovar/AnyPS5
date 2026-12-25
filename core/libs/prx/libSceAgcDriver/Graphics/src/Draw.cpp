@@ -831,7 +831,7 @@ bool materializeGcnCmaskClear(const Context& context, const ColorTarget& color, 
         return false;
     }
     const char* refusal = nullptr;
-    const bool filled = color.mipCount == 1 && resident != nullptr && clearToTexel(*resident, texel, color.elementBytes, refusal);
+    const bool filled = color.mipCount == 1 && color.arrayLastSlice == 0 && resident != nullptr && clearToTexel(*resident, texel, color.elementBytes, refusal);
     if (!filled) {
         StorageTexture::FlushPending(color.address, color.bytes, nullptr, "fast-clear materialization");
         const ColorTargetLayout surface(color.extent.width, color.extent.height, color.tileMode, color.elementBytes);
@@ -908,8 +908,11 @@ std::uint64_t colorViewBytes(const ColorTarget& color, std::uint64_t layerBytes)
 }
 
 bool materializeCmaskClear(const Context& context, const ColorTarget& color, const std::shared_ptr<StorageTexture>& resident) {
-    if (color.cmaskAddress == 0 || color.arrayLastSlice == 0 || color.samples > 1 || ColorTileModeIsGcn(color.tileMode)) return materializeCmaskClearOf(context, color, resident);
-    const auto sliceBytes = ComputeSurfaceSize(ComputeElementMipLayout(ColorTextureTileMode(color.tileMode), color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, color.mipCount), 1);
+    if (color.cmaskAddress == 0 || color.arrayLastSlice == 0 || color.samples > 1) return materializeCmaskClearOf(context, color, resident);
+    const bool gcn = ColorTileModeIsGcn(color.tileMode);
+    const auto tileMode = ColorTextureTileMode(color.tileMode);
+    const auto cmaskSliceBytes = gcn ? color.cmaskBytes : color.cmaskSliceBytes;
+    const auto sliceBytes = gcn ? color.bytes : ComputeSurfaceSize(ComputeElementMipLayout(tileMode, color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, color.mipCount), 1);
     GuestMemory::CheckRange(reinterpret_cast<const void*>(color.address), sliceBytes * (color.layers - 1u) + color.bytes, 1, true);
     bool filled = false;
     for (std::uint32_t layer = 0; layer < color.layers; ++layer) {
@@ -918,7 +921,8 @@ bool materializeCmaskClear(const Context& context, const ColorTarget& color, con
         one.address += layer * sliceBytes;
         one.arraySlice += layer;
         if (ColorTileModeIsXor(color.tileMode)) one.pipeBankXor ^= ColorSliceXor(color, color.arraySlice + layer);
-        one.cmaskAddress += layer * color.cmaskSliceBytes;
+        if (IsGcnMacroTiled(tileMode)) one.pipeBankXor = GcnLayerBankXor(GcnTiling(tileMode, color.elementBytes), color.arraySlice + layer, color.gcnBaseSwizzle);
+        one.cmaskAddress += layer * cmaskSliceBytes;
         if (color.dccAddress != 0) one.dccAddress += layer * (color.dccPipeAligned ? DccKeyCount(ColorTextureTileMode(color.tileMode), color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, sliceBytes) : DccKeyBytes(sliceBytes));
         one.cmaskSlice = color.cmaskSlice + layer;
         filled = materializeCmaskClearOf(context, one, resident) || filled;
@@ -6591,7 +6595,7 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
         }
         ClaimMultisampleTargetMemory(color.MemoryAddress(), colorViewBytes(color, color.bytes));
         if (color.cmaskAddress != 0) {
-            const auto resident = color.arrayLastSlice != 0 && !ColorTileModeIsGcn(color.tileMode) ? nullptr : metadataPassResident(context, color);
+            const auto resident = color.arrayLastSlice != 0 ? nullptr : metadataPassResident(context, color);
             if (materializeCmaskClear(context, color, resident) && resident != nullptr) resident->MarkDirty();
         }
         if (color.dccAddress == 0) continue;
