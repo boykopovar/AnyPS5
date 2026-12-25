@@ -532,6 +532,10 @@ struct HostImports {
     std::uint64_t credited = 0;
     std::uint64_t creditedBytes = 0;
     bool heapRetrying = false;
+#ifdef _WIN32
+    bool splitMixed = false;
+    bool mixedDeferred = false;
+#endif
     std::uint64_t budgetChecks = 0;
     // Bumped whenever an import is dropped, so HostImport pointers taken under the lock earlier can be
     // reused while it is unchanged.
@@ -2842,11 +2846,13 @@ std::uint64_t mappedPieceEnd(const HostImports& state, std::uint64_t cursor, std
     return end;
 }
 
-std::vector<ImportPiece> mixedImportPieces(const Context& context, HostImports& state, const std::shared_ptr<const GuestAllocations::Range>& range, const GuestAllocations::Lease& lease) {
+constexpr std::size_t MixedKindsBeforeAlias = 64;
+
+std::vector<ImportPiece> mixedImportPieces(const Context& context, HostImports& state, const std::shared_ptr<const GuestAllocations::Range>& range, const GuestAllocations::Lease& lease, std::size_t largest = std::numeric_limits<std::size_t>::max()) {
     const auto alignment = context.hostImportAlignment;
     if (!SplitsMixedImports() || alignment == 0 || range->address % alignment != 0 || range->bytes % alignment != 0) return {};
     const auto kinds = importKinds(*range, alignment);
-    if (kinds.empty() || (kinds.size() == 1 && !kinds.front().shared)) return {};
+    if (kinds.size() > largest || kinds.empty() || (kinds.size() == 1 && !kinds.front().shared)) return {};
     std::vector<ImportPiece> pieces;
     for (const auto& [begin, end, shared] : kinds) {
         for (auto cursor = begin; cursor < end;) {
@@ -3107,6 +3113,10 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         if (stepDown && !pages.shared) {
             state.failedBlocks.insert_or_assign(std::pair{base, bytes}, ImportFailure{base, bytes, GuestAllocations::Mapped(entry.ranges.begin(), entry.ranges.end())});
             return importAllocation(context, state, address, lease, requester, end, evict);
+        }
+        if (state.splitMixed && !joined && !pages.shared && entry.ranges.size() == 1) {
+            state.mixedDeferred = true;
+            return nullptr;
         }
         if (aliasOverlapsDirectImport(state, base, bytes)) return nullptr;
         std::erase_if(state.gateRefusals, [&](const auto& refusal) { return refusal.first.first < base + bytes && base < refusal.first.first + refusal.first.second; });
@@ -6854,7 +6864,22 @@ void GuestBufferMemory::AcquireRegistered() {
                 auto& state = Imports();
                 std::lock_guard lock(state.mutex);
                 const auto refusals = state.budgetRefusals;
+#ifdef _WIN32
+                state.mixedDeferred = false;
+                {
+                    struct SplitScope {
+                        bool& active;
+                        ~SplitScope() { active = false; }
+                    } split{state.splitMixed = SplitsMixedImports()};
+                    entry = importAllocation(context, state, range->address, lease, ImportRequester::Build, 0, false);
+                }
+                if (entry == nullptr && state.mixedDeferred) {
+                    pieces = mixedImportPieces(context, state, range, lease, MixedKindsBeforeAlias);
+                    if (pieces.empty()) entry = importAllocation(context, state, range->address, lease, ImportRequester::Build, 0, false);
+                }
+#else
                 entry = importAllocation(context, state, range->address, lease, ImportRequester::Build, 0, false);
+#endif
                 overBudget = state.budgetRefusals != refusals;
                 covering = entry;
                 if (entry != nullptr) {
@@ -6862,7 +6887,7 @@ void GuestBufferMemory::AcquireRegistered() {
                     coveredEnd = entry->base + entry->bytes;
                 }
 #ifdef _WIN32
-                if (entry == nullptr && !overBudget) pieces = mixedImportPieces(context, state, range, lease);
+                if (entry == nullptr && pieces.empty() && !overBudget) pieces = mixedImportPieces(context, state, range, lease);
 #endif
             }
             if (importable && mirrorsEnabled() && entry == nullptr && pieces.empty()) {

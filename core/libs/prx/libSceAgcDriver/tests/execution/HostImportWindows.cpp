@@ -502,16 +502,17 @@ void PartialResidentAliasDispatch(AgcDriver::VulkanDevice& device, bool left) {
 #endif
 }
 
-Outcome MixedMemoryIsImportedInPieces(bool left, std::size_t views) {
+Outcome MixedMemoryIsImportedInPieces(bool left, std::size_t views, bool whole = false) {
 #ifdef _WIN32
     auto device = OpenVulkanTestDevice();
     if (!device) return Outcome::NoDevice;
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
     if (context.hostImportAlignment == 0) return Outcome::NoImport;
     const bool splits = std::getenv("APS5_NO_MIXED_IMPORT_SPLIT") == nullptr;
+    if (whole && !splits) return Outcome::Passed;
     constexpr std::size_t page = GuestAlignment;
     const std::size_t bytes = (3 + views) * page;
-    const std::size_t registered = (2 + views) * page;
+    const std::size_t registered = whole ? bytes : (2 + views) * page;
     auto* data = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, 0x200000));
     Require(data != nullptr, "mixed memory: cannot reserve the block");
     struct Cleanup {
@@ -538,7 +539,7 @@ Outcome MixedMemoryIsImportedInPieces(bool left, std::size_t views) {
     for (std::size_t view = 0; view < views; ++view) GuestArena::GuestArenaMap_nid_postfix(data + shared + view * page, page, cleanup.section, shared + view * page, PAGE_READWRITE);
     GuestArena::GuestArenaMapDirect_nid_postfix(data + resident, 3 * page, cleanup.section, resident, PAGE_READWRITE);
     std::memset(data, 0x37, bytes);
-    auto* const range = data + (left ? page : 0);
+    auto* const range = data + (left && !whole ? page : 0);
     GuestAllocations::Mutation().Add(range, registered, true, true, true);
     cleanup.range = range;
     const auto first = reinterpret_cast<std::uintptr_t>(range);
@@ -556,6 +557,10 @@ Outcome MixedMemoryIsImportedInPieces(bool left, std::size_t views) {
         Require(!splits || space.SpaceOnly(), "mixed memory: the address space still copies the block");
         Require(Graphics::HostImportCovers(context, reinterpret_cast<std::uintptr_t>(data + shared), views * page) == splits, splits ? "mixed memory: adjacent mapped views are not imported together" : "mixed memory: adjacent mapped views are imported though splitting is off");
         space.WriteBack();
+    }
+    if (splits) {
+        MEMORY_BASIC_INFORMATION info{};
+        Require(VirtualQuery(data + resident, &info, sizeof(info)) == sizeof(info) && info.Type == MEM_PRIVATE, "mixed memory: the import moved the private pages into shared views");
     }
     Require(!Graphics::HostImportCovers(context, first, registered), "mixed memory: one import spans private and mapped pages");
 #endif
@@ -638,7 +643,9 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--mixed-memory") {
             for (const bool left : {false, true}) {
                 for (const std::size_t views : {1, 3}) {
-                    if (MixedMemoryIsImportedInPieces(left, views) != Outcome::Passed) return VulkanTestSkipped;
+                    for (const bool whole : {false, true}) {
+                        if (MixedMemoryIsImportedInPieces(left, views, whole) != Outcome::Passed) return VulkanTestSkipped;
+                    }
                 }
             }
             std::puts("mixed memory import tests passed");
