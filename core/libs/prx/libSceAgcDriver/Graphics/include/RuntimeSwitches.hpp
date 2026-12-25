@@ -53,6 +53,7 @@ enum class RuntimeSwitch : std::size_t {
     SplitWaveGroups,
     NoShadowOverlayCache,
     KeepInputMirrors,
+    NoHtileHiZAfterState,
     NoParallelTableCompare,
     Count,
 };
@@ -63,6 +64,8 @@ const char* Name(RuntimeSwitch id);
 bool Set(RuntimeSwitch id);
 void Assign(RuntimeSwitch id, bool set);
 std::optional<RuntimeSwitch> Find(std::string_view name);
+void AssignFromProfile(RuntimeSwitch id);
+bool SetByProfile(RuntimeSwitch id);
 
 }
 

@@ -60,6 +60,7 @@ constexpr std::uint32_t TargetHeight = 32;
 constexpr std::uint32_t Images = 8;
 constexpr std::uint32_t Key = 3;
 constexpr std::uint32_t Other = 5;
+constexpr std::uint32_t NullFormat = 1;
 
 alignas(256) constexpr std::array<std::uint32_t, 6> VertexCode{0xe0382000u, 0x80000005u, 0xbf8c3f70u, 0xf80008cfu, 0x03020100u, 0xbf810000u};
 
@@ -73,6 +74,11 @@ alignas(256) constexpr std::array<std::uint32_t, 11> PixelArrayCode{
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 4> DepthPixelCode{0x7e0002f2u, 0xf8001890u, 0x00000000u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 19> PixelNullFormatCode{
+    0xf42c0300u, 0xfa000020u, 0xf42c0500u, 0xfa000040u, 0xf42c0700u, 0xfa000060u, 0x7e140280u, 0x7e160280u, 0xbf8cc07fu, 0xf0000108u,
+    0x0003100au, 0xf0000108u, 0x0005110au, 0xf0000108u, 0x0007120au, 0xbf8c3f70u, 0xf800180fu, 0x10111012u, 0xbf810000u,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 7> StoreCode{
     0x7e040300u, 0x7e060280u, 0x7e0202ffu, 0x12345678u, 0xf0200108u, 0x00020102u, 0xbf810000u,
 };
@@ -169,9 +175,9 @@ Scene& NewScene(std::size_t tableBytes = BlockBytes) {
     return *Scenes.emplace_back(std::make_unique<Scene>(tableBytes));
 }
 
-void Build(AgcDriver::VulkanDevice& device, Scene& scene, bool arrays = false, std::uint32_t tableSpan = 0) {
+void Build(AgcDriver::VulkanDevice& device, Scene& scene, bool arrays = false, bool nullFormat = false, std::uint32_t tableSpan = 0) {
     const auto target = device.Target();
-    const std::uint32_t stride = arrays ? 8u : 4u;
+    const std::uint32_t stride = arrays || nullFormat ? 8u : 4u;
     for (std::uint32_t image = 0; image < Images; ++image) {
         std::fill_n(scene.Texels(image), TexelWidth * TexelHeight, image == Key ? 1.0f : 0.0f);
         if (arrays) {
@@ -182,6 +188,7 @@ void Build(AgcDriver::VulkanDevice& device, Scene& scene, bool arrays = false, s
             std::copy(words.begin(), words.end(), scene.Table() + image * stride);
         }
     }
+    if (nullFormat) scene.Table()[NullFormat * stride + 1u] &= ~(0x1ffu << 20u);
     std::vector<std::uint32_t> vertexUserData(4, 0u);
     auto* triangle = reinterpret_cast<std::array<float, 4>*>(scene.Constants() + 64);
     std::copy(Triangle.begin(), Triangle.end(), triangle);
@@ -204,7 +211,7 @@ void Build(AgcDriver::VulkanDevice& device, Scene& scene, bool arrays = false, s
     pixel.targetOutputMode[0] = 9;
     pixel.targetExportMapping.fill(0xe4u);
     std::vector<std::uint32_t> pixelUserData(12, 0u);
-    const std::span<const std::uint32_t> code = arrays ? std::span<const std::uint32_t>(PixelArrayCode) : std::span<const std::uint32_t>(PixelTableCode);
+    const std::span<const std::uint32_t> code = nullFormat ? std::span<const std::uint32_t>(PixelNullFormatCode) : arrays ? std::span<const std::uint32_t>(PixelArrayCode) : std::span<const std::uint32_t>(PixelTableCode);
     const auto tableWords = Buffer(scene.Table(), tableSpan != 0 ? tableSpan : Images * stride * 4u);
     std::copy(tableWords.begin(), tableWords.end(), pixelUserData.begin());
     pixelUserData[4] = Key;
@@ -336,7 +343,7 @@ void TableWord(AgcDriver::VulkanDevice& device) {
 void DepthPlane(AgcDriver::VulkanDevice& device) {
     using AgcDriver::Graphics::ShaderResources;
     auto& scene = NewScene(2u * BlockBytes);
-    Build(device, scene, false, static_cast<std::uint32_t>(2u * BlockBytes));
+    Build(device, scene, false, false, static_cast<std::uint32_t>(2u * BlockBytes));
     Settle(device, scene, "depth plane");
     const auto table = reinterpret_cast<std::uintptr_t>(scene.table.base);
     auto depth = scene.state;
@@ -590,6 +597,17 @@ void ArraySlices(AgcDriver::VulkanDevice& device) {
     Settle(device, scene, "array (after)", 0u);
 }
 
+void NullFormatSlot(AgcDriver::VulkanDevice& device) {
+    auto& scene = NewScene();
+    Build(device, scene, false, true);
+    Settle(device, scene, "null format");
+    Fill(scene.Texels(Key), 0.5f);
+    auto outcome = Draw(device, scene);
+    Require(outcome.brightest == 127u || outcome.brightest == 128u, "null format: a CPU write to a texture bound after a T# without a format did not sample its new texels (" + outcome.Describe() + ")");
+    Require(outcome.partial == 1.0 && outcome.bumped == 1.0 && outcome.fallback == 0.0 && outcome.builds == 0.0, "null format: expected one bumped element re-resolved by the index without a fallback (" + outcome.Describe() + ")");
+    Settle(device, scene, "null format (after)", outcome.brightest);
+}
+
 void OverflowedHistory(AgcDriver::VulkanDevice& device) {
     static_cast<void>(device);
     GuestBlocks blocks(3u * BlockBytes);
@@ -638,7 +656,7 @@ int main(int argc, char** argv) {
         TargetBytes = AgcDriver::Graphics::ColorTargetLayout(TargetWidth, TargetHeight, AgcDriver::Graphics::ColorTileMode::RenderTarget, 4).Bytes();
         GuestBlocks target((TargetBytes + BlockBytes - 1) / BlockBytes * BlockBytes);
         Target = &target;
-        const std::array<std::pair<const char*, std::function<void(AgcDriver::VulkanDevice&)>>, 13> cases{{{"cpu", &CpuWrite}, {"table", &TableWord}, {"depth", &DepthPlane}, {"pending", &PendingWrite}, {"remap", &Remap}, {"compared", &Compared}, {"driver", &DriverStore}, {"unwatch", &UnwatchRange}, {"release", &Released}, {"import", &Imported}, {"rebound", &ReboundWithoutSnapshot}, {"array", &ArraySlices}, {"overflow", &OverflowedHistory}}};
+        const std::array<std::pair<const char*, std::function<void(AgcDriver::VulkanDevice&)>>, 14> cases{{{"cpu", &CpuWrite}, {"table", &TableWord}, {"depth", &DepthPlane}, {"pending", &PendingWrite}, {"remap", &Remap}, {"compared", &Compared}, {"driver", &DriverStore}, {"unwatch", &UnwatchRange}, {"release", &Released}, {"import", &Imported}, {"rebound", &ReboundWithoutSnapshot}, {"array", &ArraySlices}, {"nullformat", &NullFormatSlot}, {"overflow", &OverflowedHistory}}};
         for (const auto& [name, run] : cases) {
             if (!args.empty() && std::find(args.begin(), args.end(), name) == args.end()) continue;
             if (args.empty() && std::string_view(name) == "depth" && !AgcDriver::Graphics::ShaderResources::EpochProofs()) {
