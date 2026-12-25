@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <vector>
 #include <set>
+#include <stdexcept>
 #include <atomic>
 #include <array>
 #include <chrono>
@@ -22,6 +23,17 @@
 #include <utility>
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+template <typename TCall>
+static bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
 
 static void CheckTrackerLightBar(int handle) {
     std::uint32_t sequence = 0;
@@ -582,28 +594,28 @@ static void CheckHandleQueries(int user, int handle) {
 
 static void CheckSetParameterGuestMemory(int handle) {
     errno = 91;
-    Require(scePadSetVibration(handle, reinterpret_cast<const PadVibrationParam*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadSetVibration(handle, reinterpret_cast<const PadVibrationParam*>(0x10)); }, "scePadSetVibration"));
     Require(errno == 91);
     errno = 92;
-    Require(scePadSetVibrationForce(handle, reinterpret_cast<const PadVibrationParam*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadSetVibrationForce(handle, reinterpret_cast<const PadVibrationParam*>(0x10)); }, "scePadSetVibrationForce"));
     Require(errno == 92);
     errno = 93;
-    Require(scePadSetLightBar(handle, reinterpret_cast<const PadLightBarParam*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadSetLightBar(handle, reinterpret_cast<const PadLightBarParam*>(0x10)); }, "scePadSetLightBar"));
     Require(errno == 93);
     errno = 94;
-    Require(scePadSetVolumeGain(handle, reinterpret_cast<const PadVolumeGain*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadSetVolumeGain(handle, reinterpret_cast<const PadVolumeGain*>(0x10)); }, "scePadSetVolumeGain"));
     Require(errno == 94);
     PadDeviceClassData classData;
     std::memset(&classData, 0xaa, sizeof(classData));
     errno = 95;
-    Require(scePadDeviceClassParseData(handle, reinterpret_cast<const PadData*>(0x10), &classData) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadDeviceClassParseData(handle, reinterpret_cast<const PadData*>(0x10), &classData); }, "scePadDeviceClassParseData"));
     Require(errno == 95);
     for (std::size_t index = 0; index < sizeof(classData); ++index) {
         Require(reinterpret_cast<const std::uint8_t*>(&classData)[index] == 0xaa);
     }
     const PadData padData{};
     errno = 96;
-    Require(scePadDeviceClassParseData(handle, &padData, reinterpret_cast<PadDeviceClassData*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadDeviceClassParseData(handle, &padData, reinterpret_cast<PadDeviceClassData*>(0x10)); }, "scePadDeviceClassParseData"));
     Require(errno == 96);
     const PadVibrationParam vibration{9, 10};
     const PadLightBarParam color{11, 12, 13};
@@ -1959,6 +1971,85 @@ static void CheckPortZeroWithdrawn() {
     if (!wasOpen) Require(scePadClose_nid_postfix(handle) == PAD_OK);
 }
 
+static void CheckShortReadsReturnNewestInput(int handle) {
+    PadData drained[64]{};
+    PadData sample{};
+    PadInputState moving;
+    moving.hasMotion = true;
+    const auto publish = [&moving](int reports) {
+        for (int report = 0; report < reports; ++report) {
+            moving.gyro[1] += 0.01f;
+            ++moving.sticks[0];
+            PadPublishInput_nid_postfix(moving);
+        }
+    };
+    scePadRead_nid_postfix(handle, drained, 64);
+    for (int frame = 0; frame < 40; ++frame) {
+        publish(3);
+        Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+        Require(sample.left_stick_x == moving.sticks[0]);
+    }
+
+    moving.sticks[0] = 0;
+    publish(5);
+    PadData several[3]{};
+    Require(scePadRead_nid_postfix(handle, several, 3) == 3);
+    for (int index = 0; index < 3; ++index) Require(several[index].left_stick_x == index + 3);
+
+    const PadInputState released = moving;
+    std::array<PadInputState, 6> contacts{};
+    contacts.fill(released);
+    contacts[0].buttons = static_cast<std::uint32_t>(Pad::PadButton::Cross);
+    contacts[1].touchLeft = true;
+    contacts[2].touchRight = true;
+    contacts[3].touch[0].active = true;
+    contacts[4].touch[1].active = true;
+    contacts[5].intercepted = true;
+    const auto touched = [](const PadData& data) { return data.buttons != 0 || data.touch_data_touch_num != 0; };
+    for (const auto& contact : contacts) {
+        for (const int held : {3, 70}) {
+            publish(4);
+            moving = contact;
+            publish(held);
+            Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+            Require(touched(sample) && sample.left_stick_x == moving.sticks[0]);
+            moving = released;
+            publish(2);
+            Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+            Require(!touched(sample) && sample.left_stick_x == moving.sticks[0]);
+
+            moving = contact;
+            publish(held);
+            moving = released;
+            publish(2);
+            Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+            Require(touched(sample));
+            Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+            Require(!touched(sample) && sample.left_stick_x == moving.sticks[0]);
+        }
+    }
+    PadPublishInput_nid_postfix(PadInputState{});
+    scePadRead_nid_postfix(handle, drained, 64);
+}
+
+static void CheckShortReadsKeepTheRotation(int handle) {
+    PadData drained[64]{};
+    PadData sample{};
+    Require(scePadSetMotionSensorState(handle, true) == PAD_OK);
+    Require(scePadResetOrientation(handle) == PAD_OK);
+    scePadRead_nid_postfix(handle, drained, 64);
+    for (const float rate : {1.0f, 1.01f, 1.02f, 0.0f}) {
+        PadInputState turning;
+        turning.hasMotion = true;
+        turning.gyro = {0.0f, 0.0f, rate};
+        PadPublishInput_nid_postfix(turning);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+    Require(sample.angular_velocity_z == 0.0f && sample.orientation_z > 0.01f);
+    Require(scePadSetMotionSensorState(handle, false) == PAD_OK);
+}
+
 static void CheckQueuedMotionSampleTimes(int handle) {
     PadData drained[64]{};
     PadData queued[4]{};
@@ -2193,6 +2284,8 @@ int main() {
     CheckExtControllerInformation(handle);
     CheckPartialTrigger();
     CheckReadQueue(handle);
+    CheckShortReadsReturnNewestInput(handle);
+    CheckShortReadsKeepTheRotation(handle);
     CheckQueuedMotionSampleTimes(handle);
     CheckTapBetweenReads();
     CheckCaptureHidesEarlierInput();
