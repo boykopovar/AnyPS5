@@ -5273,18 +5273,37 @@ void EmitImageBvhIntersectRay(SpirvValueEmitContext& ctx, const IrValue& inst) {
             }
             const auto pc = uint(inst.Flags<MemoryFlags>().pc);
             const auto bytes = uint(count * 4u);
-            const auto physical = state.module.AllocateId();
-            state.module.AddFunction(spv::OpFunctionCall, u64, physical, state.bdaProbeFunction, nodeAddress, bytes, pc);
-            const auto mapped = both(op(spv::OpINotEqual, boolean, physical, BdaConstant(state, 0u)), op(spv::OpIEqual, boolean, op(spv::OpBitwiseAnd, u64, physical, BdaConstant(state, 3u)), BdaConstant(state, 0u)));
+            const auto probe = [&](std::uint32_t address, std::uint32_t length) {
+                const auto physical = state.module.AllocateId();
+                state.module.AddFunction(spv::OpFunctionCall, u64, physical, state.bdaProbeFunction, address, length, pc);
+                return physical;
+            };
+            const auto usable = [&](std::uint32_t physical) {
+                return both(op(spv::OpINotEqual, boolean, physical, BdaConstant(state, 0u)), op(spv::OpIEqual, boolean, op(spv::OpBitwiseAnd, u64, physical, BdaConstant(state, 3u)), BdaConstant(state, 0u)));
+            };
+            constexpr std::uint32_t splitDwords = 16u;
+            const auto physical = probe(nodeAddress, bytes);
+            auto mapped = usable(physical);
+            std::array<std::uint32_t, 2> parts{physical, physical};
+            if (count > splitDwords) {
+                const auto whole = mapped;
+                const auto part = [&](std::uint32_t offset, std::uint32_t length) {
+                    return EmitValueIfElse(state, whole, u64, [&] { return op(spv::OpIAdd, u64, physical, BdaConstant(state, offset)); }, [&] { return probe(op(spv::OpIAdd, u64, nodeAddress, BdaConstant(state, offset)), uint(length)); });
+                };
+                parts = {part(0u, splitDwords * 4u), part(splitDwords * 4u, (count - splitDwords) * 4u)};
+                mapped = both(usable(parts[0]), usable(parts[1]));
+            }
             const auto unmapped = Unary(state, spv::OpLogicalNot, boolean, mapped);
             EmitIfCondition(state, unmapped, [&] { RecordBdaFault(state, nodeAddress, bytes, pc, BdaAbi::FaultReason::Unmapped); });
             StopBdaInvocationIf(state, unmapped);
             for (std::uint32_t first = 0; first < count; first += 4u) {
                 const auto quad = EmitValueOrDefaultIfCondition(state, mapped, result4, ConstantU32CompositeZero(state, 4u), [&] {
                     std::array<std::uint32_t, 4> values{};
+                    const bool upper = first >= splitDwords;
+                    const auto base = parts[upper ? 1u : 0u];
                     for (std::uint32_t i = 0; i < 4u; ++i) {
                         const auto pointer = state.module.AllocateId();
-                        state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, op(spv::OpIAdd, u64, physical, BdaConstant(state, (first + i) * 4u)));
+                        state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, op(spv::OpIAdd, u64, base, BdaConstant(state, (first + i - (upper ? splitDwords : 0u)) * 4u)));
                         values[i] = state.module.AllocateId();
                         state.module.AddFunction(spv::OpLoad, u32, values[i], pointer, spv::MemoryAccessAlignedMask, 4u);
                     }
