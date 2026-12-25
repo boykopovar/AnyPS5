@@ -71,6 +71,13 @@ std::optional<BufferAllocation> TakeDeviceBuffer(BufferPool& cache, const Contex
     return pooled;
 }
 
+std::uint32_t TypesWithProperties(const Context& context, std::uint32_t types, VkMemoryPropertyFlags properties) {
+    for (std::uint32_t type = 0; type < context.memory.memoryTypeCount; ++type) {
+        if ((context.memory.memoryTypes[type].propertyFlags & properties) != properties) types &= ~(1u << type);
+    }
+    return types;
+}
+
 std::uint32_t HeadroomSpillTypes(const Context& context, std::uint32_t types, VkDeviceSize bytes) {
     for (std::uint32_t type = 0; type < VK_MAX_MEMORY_TYPES; ++type) {
         if ((types & (1u << type)) != 0 && !context.DeviceLocalHeadroom(type, bytes)) types &= ~(1u << type);
@@ -154,12 +161,20 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
         } else {
             allocation.memoryTypeIndex = context.BufferMemoryType(requirements.memoryTypeBits, properties, useSlab ? BufferPool::SlabBlockBytes(capacity) : allocation.allocationSize);
             memoryType = allocation.memoryTypeIndex;
-            if (headroom && !context.DeviceLocalHeadroom(allocation.memoryTypeIndex, useSlab ? BufferPool::SlabBlockBytes(capacity) : allocation.allocationSize)) {
-                context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, buffer, nullptr);
-                buffer = VK_NULL_HANDLE;
-                return;
+            const auto typeBytes = useSlab ? BufferPool::SlabBlockBytes(capacity) : allocation.allocationSize;
+            const auto mapped = properties & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            const auto allowedTypes = headroom ? TypesWithProperties(context, requirements.memoryTypeBits, mapped) : requirements.memoryTypeBits;
+            if (headroom && !context.DeviceLocalHeadroom(allocation.memoryTypeIndex, typeBytes)) {
+                const auto host = mapped != 0 ? context.HostMemoryTypeWithRoom(allowedTypes, typeBytes) : std::nullopt;
+                if (!host) {
+                    context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, buffer, nullptr);
+                    buffer = VK_NULL_HANDLE;
+                    return;
+                }
+                allocation.memoryTypeIndex = *host;
+                memoryType = *host;
             }
-            const auto spillTypes = headroom ? HeadroomSpillTypes(context, requirements.memoryTypeBits, useSlab ? BufferPool::SlabBlockBytes(capacity) : allocation.allocationSize) : requirements.memoryTypeBits;
+            const auto spillTypes = headroom ? HeadroomSpillTypes(context, requirements.memoryTypeBits, typeBytes) : requirements.memoryTypeBits;
             if (useSlab) {
                 const auto slot = cache->TakeSlot(context, allocation.memoryTypeIndex, capacity, addressable, spillTypes);
                 memory = slot.memory;

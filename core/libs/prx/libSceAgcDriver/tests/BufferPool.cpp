@@ -729,6 +729,17 @@ void StagingHeadroom() {
         const auto host = Buffer::WithinDeviceLocalHeadroom(context, 40 * MiB, usage, HostVisible);
         Expect(host != nullptr && mock.memoryTypes.at(MemoryOf(host->Handle())) == 1, "a host-visible buffer in a host heap was refused for the device-local heap's headroom");
     }
+    mock = MockDevice{};
+    {
+        auto context = budgetContext();
+        context.memory.memoryTypes[0] = {HostVisible | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0};
+        context.memory.memoryTypes[1] = {HostVisible, 1};
+        constexpr auto usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        reportedBudget = 2048 * MiB;
+        reportedUsage = 1900 * MiB;
+        const auto host = Buffer::WithinDeviceLocalHeadroom(context, 40 * MiB, usage, HostVisible);
+        Expect(host != nullptr && mock.memoryTypes.at(MemoryOf(host->Handle())) == 1, "a host-visible buffer whose first memory type is in a device-local heap within the last eighth of its budget was not made in a host heap with room");
+    }
 }
 
 void BothHeapsOverBudget() {
