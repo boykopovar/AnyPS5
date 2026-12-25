@@ -359,6 +359,31 @@ void ResidentTests(AgcDriver::VulkanDevice& device) {
     CheckStores(written, "a stamped block that did not change");
 }
 
+void DiscardedBatchTests(AgcDriver::VulkanDevice& device) {
+    GuestHeap read(false);
+    GuestHeap written(true);
+    const OutputBlock output;
+    for (std::uint32_t thread = 0; thread * ThreadStride < Block; ++thread) read.Store(thread * ThreadStride, Pattern(thread));
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    Dispatch(device, read, written, output);
+    CheckReads(output, "before the discarded batch", false);
+    Require(AgcDriver::Graphics::HeapMirrorsWithin(read.Address(), read.Address() + HeapBytes).resident != 0, "resident heap mirror: discarded batch: the read heap has no resident mirror");
+    constexpr std::uint32_t Rewritten = 0x13572468u;
+    read.Store(0, Rewritten);
+    AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(1u);
+    Dispatch(device, read, written, output, false);
+    bool discarded = false;
+    try {
+        device.WaitIdle();
+    } catch (const std::exception& error) {
+        discarded = std::string(error.what()).find("injected failure") != std::string::npos;
+    }
+    AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(0u);
+    Require(discarded, "resident heap mirror: discarded batch: the batch was not discarded");
+    Dispatch(device, read, written, output);
+    Require(output.Data()[0] == Rewritten, "resident heap mirror: after a discarded batch: thread 0 read " + Hex(output.Data()[0]) + " at heap offset 0x0, expected " + Hex(Rewritten));
+}
+
 void StagingChunkTests(AgcDriver::VulkanDevice& device) {
     constexpr std::uint64_t LargeBytes = 48u << 20u;
     constexpr std::uint64_t ChunkBoundary = 32u << 20u;
@@ -1281,6 +1306,7 @@ int main() {
         }
         if (sparse) FullDeviceHeapTests(*device);
         if (sparse) FullDeviceHeapPastReserveTests(*device);
+        if (sparse) DiscardedBatchTests(*device);
         std::puts("resident heap mirror tests passed");
         return 0;
     } catch (const std::exception& error) {
