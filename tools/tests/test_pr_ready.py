@@ -76,6 +76,13 @@ class BlockerTests(unittest.TestCase):
         checks = PASSING + [("intake", "completed", "failure"), ("labels", "in_progress", None), ("eligibility", "queued", None)]
         self.assertEqual(pr_ready.blockers(make(checks=checks)), [])
 
+    def test_only_a_failed_import_check_blocks(self):
+        for conclusion, reasons in (("action_required", []), ("neutral", []), ("success", []),
+                                    ("failure", ["failing: Import resolution evidence"])):
+            with self.subTest(conclusion=conclusion):
+                checks = PASSING + [("Import resolution evidence", "completed", conclusion)]
+                self.assertEqual(pr_ready.blockers(make(checks=checks)), reasons)
+
     def test_the_conflict_label_job_does_not_block(self):
         for state, conclusion in (("in_progress", None), ("completed", "cancelled"), ("completed", "failure")):
             with self.subTest(conclusion=conclusion):

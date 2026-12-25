@@ -215,8 +215,10 @@ class FileStream {
     signed char seekableCache = -1;
 #ifdef _WIN32
     char* pushbackBuffer = nullptr;
+    bool bufferHoldsPushback = false;
 
     void ReleasePushbackBuffer(std::FILE* native) {
+        bufferHoldsPushback = false;
         if (!pushbackBuffer) return;
         if (native) {
             auto* state = reinterpret_cast<UcrtStreamState*>(native);
@@ -815,12 +817,25 @@ public:
 #ifdef _WIN32
         auto* native = GetHandle();
         const NativeStreamLock lock(native);
-        if (value != EOF) MakePushbackRoomUnlocked();
+        if (value != EOF) {
+            MakePushbackRoomUnlocked();
+            bufferHoldsPushback = true;
+        }
         return ::_ungetc_nolock(value, native);
 #else
         return std::ungetc(value, GetHandle());
 #endif
     }
+
+#ifdef _WIN32
+    void DropPushbackBuffer() {
+        if (!bufferHoldsPushback || !IsRegularFile()) return;
+        bufferHoldsPushback = false;
+        auto* state = reinterpret_cast<UcrtStreamState*>(GetHandle());
+        state->pointer = state->base;
+        state->count = 0;
+    }
+#endif
 
     void KeepDirectoryReadError(bool failed) {
         if (failed && directory && (__atomic_load_n(&_guest.flags, __ATOMIC_RELAXED) & 0x40) != 0) errno = 21;
