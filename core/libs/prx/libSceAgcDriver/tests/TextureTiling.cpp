@@ -520,6 +520,7 @@ void gcnTilingTests() {
             const auto geometry = GcnTiling(ColorTextureTileMode(mode), bytes);
             const auto width = geometry.blockWidth * 2u;
             const auto height = geometry.blockHeight;
+            Require(ColorTargetLayout(width, height, mode, bytes).Alignment() == (bytes == 16u ? 16384u : 32768u), "a PS4 2D-tiled color base is not aligned to one pass over the pipes and banks");
             for (std::uint32_t slice = 0; slice < 6u; ++slice) {
                 const ColorTargetLayout layout(width, height, mode, bytes, GcnLayerBankXor(geometry, slice));
                 for (std::uint32_t y = 0; y < height; ++y) {
@@ -531,8 +532,8 @@ void gcnTilingTests() {
             }
         }
     }
-    reject([] { ColorTargetLayout(64u, 64u, ColorTileMode::GcnThin1D, 4u, 1u << 11u); }, "bank bits of a 2D-tiled mode");
-    reject([] { ColorTargetLayout(128u, 64u, ColorTileMode::GcnThin2D, 4u, 1u << 8u); }, "bank bits of a 2D-tiled mode");
+    reject([] { ColorTargetLayout(64u, 64u, ColorTileMode::GcnThin1D, 4u, 1u << 11u); }, "pipe and bank bits of a 2D-tiled mode");
+    reject([] { ColorTargetLayout(128u, 64u, ColorTileMode::GcnThin2D, 4u, 1u << 7u); }, "pipe and bank bits of a 2D-tiled mode");
     reject([] { ColorTargetLayout(64u, 4u, ColorTileMode::GcnLinear, 4u, 1u << 11u); }, "whole 256-byte units of XOR swizzle blocks");
 }
 

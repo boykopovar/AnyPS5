@@ -52,6 +52,7 @@ void TranslationContext::bufferLoadToLds(const RdnaInstruction& inst, const Memo
 }
 
 bool TranslationContext::bufferLoad(const RdnaInstruction& inst) {
+    if (inst.addr64) return flatLoad(inst);
     MemoryInfo memory = bufferMemoryInfoFromInstruction(inst);
     memory.coherent = inst.glc || inst.dlc;
     IrOpcode opcode;
@@ -169,6 +170,7 @@ bool TranslationContext::bufferStoreFormatD16(const RdnaInstruction& inst) {
 }
 
 bool TranslationContext::bufferStore(const RdnaInstruction& inst) {
+    if (inst.addr64) return flatStore(inst);
     MemoryInfo memory = bufferMemoryInfoFromInstruction(inst);
     memory.coherent = inst.glc || inst.dlc;
     IrValue* resource = getBufferResource(memory);
