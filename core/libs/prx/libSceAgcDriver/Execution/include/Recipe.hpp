@@ -59,17 +59,6 @@ struct Recipe {
 // object went away, the caller runs the ordinary path (the recipe is re-attached after it).
 enum class RecipeOutcome { Recorded, Rebuild, RecorderLost };
 
-// What a recorded draw needs to record again from its draw-cache hit without looking anything up
-// (design_cpu_final M8, step 8b): the resource-cache template the draw's stages were served with
-// (weak, as a dispatch recipe's), its pipeline and framebuffer (weak, R10: the pipeline store owns
-// the pipeline and destroys it with its device (ClearCachedPipelines), the pipeline owns its
-// framebuffer list; a recipe outlives a device replacement in the draw cache, so an owning
-// reference would destroy the objects against a dead VkDevice), the resident targets (weak: a hit
-// proves them on the stored objects while they are still Cached()) with their attachment views,
-// and the per-draw derivations of the compiled stages and the state: the vertex input layout, the
-// push constant block, the state with the unwritten outputs masked, the fragment outputs and the
-// pipeline stages. Built at the end of a recorded, cacheable, reusable, non-indirect draw and
-// attached to the draw entry's matched stage variants; immutable.
 struct DrawRecipe {
     struct MultisampleAttachment {
         std::weak_ptr<void> owner;

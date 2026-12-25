@@ -3218,9 +3218,6 @@ ResolvedResources resolveDrawResources(const Context& context, const State& stat
     return resolved;
 }
 
-// A GPU-side indirect draw's records (Draw's recorded path; a recipe draw has none) as recordDraw
-// takes them: the arguments, how they are read, their host imports and, on the CPU path, the
-// records read.
 struct IndirectRecord {
     const Pm4::DrawParameters::IndirectDraw* args = nullptr;
     std::optional<IndirectDrawPath> path = IndirectDrawPath::Gpu;
@@ -3229,6 +3226,38 @@ struct IndirectRecord {
     std::span<const Pm4::DrawArguments> records;
     double readMs = 0;
 };
+
+IndirectDrawPath indirectRecordPath(const Context& context, Recorder* recorder, const DrawInputs& inputs, IndirectRecord& indirect, bool fromRecipe) {
+    const auto* args = indirect.args;
+    const auto rangeBytes = args->RangeBytes();
+    Require(rangeBytes <= std::numeric_limits<std::size_t>::max(), "indirect draw record range overflow");
+    static const bool gpuIndirectDraws = std::getenv("APS5_NO_GPU_INDIRECT_DRAW") == nullptr;
+    const auto decide = [&](std::uint64_t address, std::size_t bytes, const HostImport*& import) {
+        if (fromRecipe && StorageTexture::AnyPendingInside(address, bytes, nullptr)) return IndirectDrawPath::PendingImage;
+        if (StorageTexture::FlushPending(address, bytes, nullptr, "indirect draw arguments")) {
+            if (recorder != nullptr) {
+                Recorder::CountSync(2);
+                recorder->Sync();
+            }
+            return IndirectDrawPath::PendingImage;
+        }
+        if (recorder != nullptr && recorder->PendingLabelIn(address, bytes)) return IndirectDrawPath::PendingLabelOrCopy;
+        const auto overlaps = [&](const auto& writer) { return writer->CopiedWritesOverlap(address, bytes); };
+        if (context.copiedWriters != nullptr && std::any_of(context.copiedWriters->begin(), context.copiedWriters->end(), overlaps)) return IndirectDrawPath::PendingLabelOrCopy;
+        if (std::any_of(DrawCopiedWriters()->begin(), DrawCopiedWriters()->end(), overlaps)) return IndirectDrawPath::PendingLabelOrCopy;
+        if ((import = HostImportFor(context, address, bytes)) == nullptr) return IndirectDrawPath::NotImported;
+        static const bool settledReads = std::getenv("APS5_NO_SETTLED_INDIRECT_READ") == nullptr;
+        if (settledReads && recorder != nullptr && !LeaseWritesPending() && !Recorder::SnapshotWriteOverlaps(address, bytes) && !recorder->QueuedStoreOverlaps(address, bytes) && recorder->PendingWriteSettled(address, bytes)) return IndirectDrawPath::Settled;
+        return IndirectDrawPath::Gpu;
+    };
+    if (!gpuIndirectDraws) return IndirectDrawPath::Disabled;
+    if (inputs.listRestartPrimitive != 0) return IndirectDrawPath::FeatureGap;
+    const auto path = decide(args->arguments, static_cast<std::size_t>(rangeBytes), indirect.argumentImport);
+    if (path != IndirectDrawPath::Gpu || !args->countIndirect) return path;
+    Require(context.drawIndirectCount, "indirect draw count without VK_KHR_draw_indirect_count must be resolved by the driver");
+    const auto countPath = decide(args->countAddress, 4, indirect.countImport);
+    return countPath == IndirectDrawPath::Settled ? path : countPath;
+}
 
 struct ResolvedIndirectRecord {
     std::uint32_t count = 0;
@@ -5395,39 +5424,11 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         indirect.path.reset();
         indirect.records = *args->capturedRecords;
     } else if (args != nullptr) {
-        static const bool gpuIndirectDraws = std::getenv("APS5_NO_GPU_INDIRECT_DRAW") == nullptr;
-        const auto decide = [&](std::uint64_t address, std::size_t bytes, const HostImport*& import) {
-            if (StorageTexture::FlushPending(address, bytes, nullptr, "indirect draw arguments")) {
-                if (recorder != nullptr) {
-                    Recorder::CountSync(2);
-                    recorder->Sync();
-                }
-                return IndirectDrawPath::PendingImage;
-            }
-            if (recorder != nullptr && recorder->PendingLabelIn(address, bytes)) return IndirectDrawPath::PendingLabelOrCopy;
-            const auto overlaps = [&](const auto& writer) { return writer->CopiedWritesOverlap(address, bytes); };
-            if (context.copiedWriters != nullptr && std::any_of(context.copiedWriters->begin(), context.copiedWriters->end(), overlaps)) return IndirectDrawPath::PendingLabelOrCopy;
-            if (std::any_of(DrawCopiedWriters()->begin(), DrawCopiedWriters()->end(), overlaps)) return IndirectDrawPath::PendingLabelOrCopy;
-            if ((import = HostImportFor(context, address, bytes)) == nullptr) return IndirectDrawPath::NotImported;
-            static const bool settledReads = std::getenv("APS5_NO_SETTLED_INDIRECT_READ") == nullptr;
-            if (settledReads && recorder != nullptr && !LeaseWritesPending() && !Recorder::SnapshotWriteOverlaps(address, bytes) && !recorder->QueuedStoreOverlaps(address, bytes) && recorder->PendingWriteSettled(address, bytes)) return IndirectDrawPath::Settled;
-            return IndirectDrawPath::Gpu;
-        };
-        const auto rangeBytes = args->RangeBytes();
-        if (rangeBytes == 0) {
+        if (args->RangeBytes() == 0) {
             report(" indirect draw without records");
             return false;
         }
-        Require(rangeBytes <= std::numeric_limits<std::size_t>::max(), "indirect draw record range overflow");
-        if (!stencilReferences.empty()) indirect.path = IndirectDrawPath::StencilReplay;
-        else if (!gpuIndirectDraws) indirect.path = IndirectDrawPath::Disabled;
-        else if (inputs.listRestartPrimitive != 0) indirect.path = IndirectDrawPath::FeatureGap;
-        else indirect.path = decide(args->arguments, static_cast<std::size_t>(rangeBytes), indirect.argumentImport);
-        if (indirect.path == IndirectDrawPath::Gpu && args->countIndirect) {
-            Require(context.drawIndirectCount, "indirect draw count without VK_KHR_draw_indirect_count must be resolved by the driver");
-            const auto countPath = decide(args->countAddress, 4, indirect.countImport);
-            if (countPath != IndirectDrawPath::Settled) indirect.path = countPath;
-        }
+        indirect.path = !stencilReferences.empty() ? IndirectDrawPath::StencilReplay : indirectRecordPath(context, recorder, inputs, indirect, false);
         if (!shaders.empty() && shaders.front().program != nullptr) {
             const bool writerPending = indirect.path == IndirectDrawPath::PendingImage || indirect.path == IndirectDrawPath::PendingLabelOrCopy;
             NoteIndirectRecordsRead(shaders.front().program->variantId, indirect.path != IndirectDrawPath::Gpu && indirect.path != IndirectDrawPath::QuadList && !writerPending);
@@ -5719,11 +5720,8 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
         record.masked = prepared.masked.has_value() ? &*prepared.masked : nullptr;
         recordDraw(context, state, draw, shaders, inputs, record, outcome, timer, ownWaitedMs, prepared.trace);
         if (prepared.passAttachments) rememberAttachments(context, state, prepared);
-        // The recipe for the caller's draw-cache entry (design_cpu_final M8, rule R3 for draws):
-        // only a template the resource cache serves under this content key (reusable: no lease,
-        // no copied writes, every direct region import- or mirror-served) of a direct draw, so a
-        // hit's proof is the template's ProveCurrent and nothing needs completion work.
-        if (recipeOut != nullptr && DrawRecipes() && cacheable && contentKey != nullptr && !outcome.waited && args == nullptr && resources->Reusable() && !resources->SpaceReuse() && !pipeline->ReordersSamples() && state.depthAnchorSamples == 0 && !prepared.maskedDepth &&
+        const bool reusableDraw = args == nullptr || (!completion && !args->capturedRecords && indirect.path == IndirectDrawPath::Gpu);
+        if (recipeOut != nullptr && DrawRecipes() && cacheable && contentKey != nullptr && !outcome.waited && reusableDraw && resources->Reusable() && !resources->SpaceReuse() && !pipeline->ReordersSamples() && state.depthAnchorSamples == 0 && !prepared.maskedDepth &&
             (!multisampled || std::ranges::all_of(targets, &TargetBinding::multisampled))) {
             auto recipe = std::make_shared<DrawRecipe>();
             recipe->device = context.device;
@@ -6307,7 +6305,11 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
         }
         return result;
     };
-    Require(!draw.indirect, "a draw recipe covers direct draws only");
+    if (draw.indirect) {
+        const auto& args = *draw.indirect;
+        if (args.capturedRecords || args.RangeBytes() == 0 || (args.countIndirect && !context.drawIndirectCount)) return miss(DrawRecipeMiss::NotRecordable);
+        if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program == nullptr || !shader.program->stencilReferences.empty(); })) return miss(DrawRecipeMiss::NotRecordable);
+    }
     auto* recorder = Recorder::Active();
     if (state.quadList || StripPatches(state, shaders) || !RecordDraws() || recorder == nullptr || DumpTargetLimit() != 0) return miss(DrawRecipeMiss::NotRecordable);
     if (recipe.hasDepth != state.depth.has_value()) return miss(DrawRecipeMiss::TargetGone);
@@ -6414,6 +6416,13 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     resources->RequireStorageDccKeysWritable();
     const auto moved = resources->MovedReadOnlyBuffers(shaders, *recorder, &state.color);
     if (!moved.has_value()) return miss(DrawRecipeMiss::Buffers);
+    IndirectRecord indirect;
+    if (draw.indirect) {
+        if (resources->NeedsCompletion()) return miss(DrawRecipeMiss::NotRecordable);
+        indirect.args = &*draw.indirect;
+        indirect.path = indirectRecordPath(context, recorder, inputs, indirect, true);
+        if (indirect.path != IndirectDrawPath::Gpu) return miss(DrawRecipeMiss::NotRecordable);
+    }
     if (multisampled) {
         const auto& sources = resources->MultisampleSources();
         for (const auto& color : state.colors) {
@@ -6447,6 +6456,10 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     const auto recordStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     BorrowedDraw record{resources, pipeline, framebuffer};
     record.recorder = recorder;
+    if (draw.indirect) {
+        record.indirect = &indirect;
+        NoteIndirectRecordsRead(shaders.front().program->variantId, false);
+    }
     record.masked = recipe.masked.has_value() ? &*recipe.masked : nullptr;
     record.completion = outcome.completion;
     record.moved = *moved;

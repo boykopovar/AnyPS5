@@ -37,9 +37,6 @@ struct DrawTraceContext {
 
 enum class DrawResult { Handled, NeedsIndividualRecords, RecorderLost };
 
-// `recipe`, when given, receives the DrawRecipe a recorded, cacheable, reusable, non-indirect draw
-// built for its draw-cache entry (design_cpu_final M8; null otherwise, and always under
-// APS5_NO_DRAW_RECIPE=1).
 struct PreparedDraw;
 struct PreparedDrawRelease {
     void operator()(PreparedDraw* prepared) const noexcept;

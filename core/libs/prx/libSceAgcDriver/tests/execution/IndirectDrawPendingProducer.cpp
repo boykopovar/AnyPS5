@@ -105,7 +105,7 @@ const std::vector<std::pair<std::uint32_t, std::uint32_t>> ContextBaseline{
     {0xb4, 0}, {0xb5, std::bit_cast<std::uint32_t>(1.0f)}, {0x114, 0}, {0x113, std::bit_cast<std::uint32_t>(1.0f)},
 };
 
-enum class Shape { Direct, Indexed, IndexedCount };
+enum class Shape { Direct, Indexed, DirectMulti, IndexedMulti, IndexedCount };
 
 enum class Producer { Writer, Reader };
 
@@ -196,7 +196,18 @@ void ReadRecord(std::vector<std::uint32_t>& words) {
     Dispatch(words, AddressReaderCode.data(), userData);
 }
 
-std::vector<std::uint32_t> Commands(Shape shape, bool produce, bool disjointReadOnly = false) {
+struct Records {
+    std::uintptr_t base = PoolAt(0);
+    std::uint32_t offset = RecordOffset;
+    std::uint32_t count = 1u;
+    std::uintptr_t countAddress = PoolAt(CountOffset);
+};
+
+std::vector<std::uint32_t> Commands(Shape shape, bool produce, Records records = {}, bool disjointReadOnly = false) {
+    if (disjointReadOnly) {
+        records.base = reinterpret_cast<std::uintptr_t>(ReadOnlyRecords);
+        records.offset = 0u;
+    }
     std::vector<std::uint32_t> words;
     if (produce && disjointReadOnly) Produce(words, SinkOffset, {static_cast<std::uint32_t>(Indices.size()), 1u, 0u});
     else if (produce && shape == Shape::IndexedCount) Produce(words, CountOffset, {1u, 0u, 0u});
@@ -228,21 +239,24 @@ std::vector<std::uint32_t> Commands(Shape shape, bool produce, bool disjointRead
     const auto vertices = PoolAt(VertexOffset);
     const std::array<std::uint32_t, 4> descriptor{Low(vertices), (High(vertices) & 0xffffu) | (static_cast<std::uint32_t>(sizeof(Vertex)) << 16u), static_cast<std::uint32_t>(Vertices.size()), 0x01016facu};
     for (std::uint32_t i = 0; i < descriptor.size(); ++i) SetRegister(words, SetShReg, 0x08c + i, descriptor[i]);
-    const auto indirectBase = disjointReadOnly ? reinterpret_cast<std::uintptr_t>(ReadOnlyRecords) : PoolAt(0);
-    const auto indirectOffset = disjointReadOnly ? 0u : static_cast<std::uint32_t>(RecordOffset);
-    words.insert(words.end(), {0xc0021100u, 1u, Low(indirectBase), High(indirectBase)});
+    words.insert(words.end(), {0xc0021100u, 1u, Low(records.base), High(records.base)});
     SetRegister(words, SetUconfigReg, 0x24a, 0u);
     if (shape == Shape::Direct) {
-        words.insert(words.end(), {0xc0032400u, indirectOffset, 0u, 0u, 2u});
+        words.insert(words.end(), {0xc0032400u, records.offset, 0u, 0u, 2u});
+        return words;
+    }
+    if (shape == Shape::DirectMulti) {
+        words.insert(words.end(), {0xc0082c00u, records.offset, 0u, 0u, 0u, records.count, 0u, 0u, 16u, 2u});
         return words;
     }
     words.insert(words.end(), {0xc0012600u, Low(PoolAt(0)), High(PoolAt(0))});
     SetRegister(words, SetUconfigReg, 0x243, 0x401u);
     if (shape == Shape::Indexed) {
-        words.insert(words.end(), {0xc0032500u, static_cast<std::uint32_t>(RecordOffset), 0u, 0u, 0u});
+        words.insert(words.end(), {0xc0032500u, records.offset, 0u, 0u, 0u});
     } else {
-        const auto count = PoolAt(CountOffset);
-        words.insert(words.end(), {0xc0083800u, static_cast<std::uint32_t>(RecordOffset), 0u, 0u, 1u << 30u, 1u, Low(count), High(count), 20u, 0u});
+        const auto count = shape == Shape::IndexedCount ? records.countAddress : 0u;
+        const auto flags = shape == Shape::IndexedCount ? 1u << 30u : 0u;
+        words.insert(words.end(), {0xc0083800u, records.offset, 0u, 0u, flags, records.count, Low(count), High(count), 20u, 0u});
     }
     return words;
 }
@@ -283,11 +297,68 @@ std::size_t WrittenPixels() {
 void Submit(const Case& test, Shape shape, bool produce) {
     std::vector<std::uint32_t> words;
     if (produce && test.producer == Producer::Reader) ReadRecord(words);
-    const auto commands = Commands(shape, produce && test.producer == Producer::Writer, test.disjointReadOnly);
+    const auto commands = Commands(shape, produce && test.producer == Producer::Writer, {}, test.disjointReadOnly);
     words.insert(words.end(), commands.begin(), commands.end());
     Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
     Require(sceAgcDriverSubmitDcb(&packet) == 0, std::string(test.name) + ": the submission failed");
     AgcDriverWaitIdle_nid_postfix();
+}
+
+void CheckRecipe(Shape shape, const char* name, bool gpu) {
+    const bool counted = shape == Shape::IndexedCount;
+    const bool multi = shape == Shape::DirectMulti || shape == Shape::IndexedMulti || counted;
+    const auto stride = shape == Shape::DirectMulti ? 16u : 20u;
+    alignas(256) static std::array<std::uint32_t, 10> unimported{};
+    static const std::uint32_t unimportedCount = 2;
+    enum class Step { Warm, Reuse, MoveArguments, MoveCount, Empty, Unimported, Label };
+    Records current;
+    current.count = multi ? 2u : 1u;
+    for (const auto step : {Step::Warm, Step::Warm, Step::Reuse, Step::MoveArguments, Step::MoveCount,
+                            Step::Empty, Step::Unimported, Step::Reuse, Step::Label, Step::Reuse}) {
+        ResetPool(false);
+        std::memset(ColorMemory, 0, ColorBytes);
+        if (step == Step::MoveArguments) current.offset += 64u;
+        if (step == Step::MoveCount) current.countAddress += 16u;
+        auto records = current;
+        const bool draw = step != Step::MoveArguments && step != Step::Empty;
+        const bool fallback = step == Step::Unimported;
+        const bool labelWrite = step == Step::Label;
+        const std::uint32_t count = draw && !labelWrite ? 2u : 1u;
+        std::memcpy(reinterpret_cast<void*>(records.countAddress), &count, sizeof(count));
+        std::vector<std::uint32_t> words{0xc0001300u, static_cast<std::uint32_t>(Indices.size())};
+        const auto second = multi ? stride : 0u;
+        if (fallback && !counted) {
+            records.base = reinterpret_cast<std::uintptr_t>(unimported.data());
+            records.offset = 0;
+            unimported.fill(0u);
+            unimported[second / 4u] = 3u;
+            unimported[second / 4u + 1u] = 1u;
+        } else {
+            if (fallback) records.countAddress = reinterpret_cast<std::uintptr_t>(&unimportedCount);
+            Produce(words, records.offset + second, {3u, counted || (draw && !labelWrite) ? 1u : 0u, 0u});
+        }
+        if (labelWrite) {
+            const auto address = counted ? records.countAddress : PoolAt(records.offset + second + 4);
+            words.insert(words.end(), {0xc0064900u, 0x514u, (1u << 29u) | (2u << 24u), Low(address), High(address), counted ? 2u : 1u, 0u, 0u});
+        }
+        const auto commands = Commands(shape, false, records);
+        words.insert(words.end(), commands.begin(), commands.end());
+        const auto hits = AgcDriver::VulkanDevice::DrawRecipeHits();
+        AgcDriver::Graphics::TakeVkDrawCounts();
+        Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+        Require(sceAgcDriverSubmitDcb(&packet) == 0, "indirect recipe submission failed");
+        AgcDriverWaitIdle_nid_postfix();
+        const auto calls = AgcDriver::Graphics::TakeVkDrawCounts();
+        const auto reused = AgcDriver::VulkanDevice::DrawRecipeHits() - hits;
+        const auto label = std::string(name) + " step " + std::to_string(static_cast<unsigned>(step));
+        Require(WrittenPixels() == (draw ? Width * Height : 0u), label + " used the wrong argument or count");
+        if (gpu && !fallback && (!labelWrite || calls.indirect != 0)) {
+            Require(calls.indirect != 0, label + " did not issue an indirect command");
+            if (step != Step::Warm) Require(reused == 1, label + " missed the GPU draw recipe");
+        } else {
+            Require(calls.indirect == 0 && reused == 0, label + " reused a recipe for a CPU-resolved draw");
+        }
+    }
 }
 
 void PrimeCpuPath(const Case& test) {
@@ -360,19 +431,26 @@ CaseResult Run(const Case& test, bool hostImportAvailable) {
 }
 
 int main(int argc, char** argv) {
+    const bool recipes = argc > 1 && std::string(argv[1]) == "--recipes";
+    if (!recipes) {
 #ifdef _WIN32
-    _putenv_s("APS5_PROFILE_DRAW", "1");
+        _putenv_s("APS5_PROFILE_DRAW", "1");
 #else
-    setenv("APS5_PROFILE_DRAW", "1", 1);
+        setenv("APS5_PROFILE_DRAW", "1", 1);
 #endif
+    }
     const bool disabled = argc > 1 && std::string(argv[1]) == "--gpu-indirect-disabled";
     try {
         if (disabled) Require(std::getenv("APS5_NO_GPU_INDIRECT_DRAW") != nullptr, "--gpu-indirect-disabled needs APS5_NO_GPU_INDIRECT_DRAW=1");
         bool hostImportAvailable = false;
+        bool gpu = false;
+        bool gpuCount = false;
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
             hostImportAvailable = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device).hostImportAlignment != 0;
+            gpu = hostImportAvailable && std::getenv("APS5_NO_GPU_INDIRECT_DRAW") == nullptr;
+            gpuCount = gpu && device->DrawIndirectSupport().count && device->DrawIndirectSupport().multi;
         }
         ColorMemory = AllocateWatched(2 * Block);
         Pool = AllocateWatched(PoolBytes);
@@ -382,6 +460,17 @@ int main(int argc, char** argv) {
         Register(VertexShader, VertexCode.data(), sizeof(VertexCode), 2);
         Register(PixelShader, PixelCode.data(), sizeof(PixelCode), 1);
         for (std::size_t i = 0; i < Vertices.size(); ++i) Vertices[i] = {{PositionX[i], PositionY[i], 0.5f, 1.0f}, {-1.0f, -1.0f, -1.0f, 0.0f}};
+        if (recipes) {
+            GuestAllocations::Mutation().Add(ColorMemory, 2 * Block, true, true, true);
+            CheckRecipe(Shape::Direct, "DrawIndirect", gpu);
+            CheckRecipe(Shape::Indexed, "DrawIndexIndirect", gpu);
+            CheckRecipe(Shape::DirectMulti, "DrawIndirectMulti", gpu);
+            CheckRecipe(Shape::IndexedMulti, "DrawIndexIndirectMulti", gpu);
+            CheckRecipe(Shape::IndexedCount, "DrawIndexIndirectMulti with count", gpuCount);
+            AgcDriverShutdown_nid_postfix();
+            std::cout << "indirect draw recipes passed\n";
+            return 0;
+        }
         const std::vector<Case> cases = disabled ? std::vector<Case>{DisabledRecords} : std::vector<Case>{GpuPath, GpuPathAfterSettled, GpuPathDisjointWritingLease, CpuRecords, CpuCount, CpuRecordsReadOnly};
         std::size_t failed = 0;
         std::size_t gpuAssertionsSkipped = 0;
