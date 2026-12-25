@@ -244,7 +244,10 @@ static void CopyNativeStat(const NativeStat& st, FileStat* sb) {
     sb->st_birthtim.tv_nsec = static_cast<std::int64_t>(st.st_birthtim.tv_nsec);
 #endif
 #endif
-    if ((sb->st_mode & 0170000) == 0040000) sb->st_blksize = 0x10000;
+    constexpr std::uint16_t TypeMask = 0170000;
+    constexpr std::uint16_t DirectoryType = 0040000;
+    constexpr std::uint16_t RegularType = 0100000;
+    if ((sb->st_mode & TypeMask) == DirectoryType || (sb->st_mode & TypeMask) == RegularType) sb->st_blksize = File::GuestFilesystemBlockSize;
 }
 
 namespace File {
