@@ -160,8 +160,4 @@ int APS5_VABI _ZN6Dinkum7codecvt10_Cvt_checkEmm_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI _ZNKSt24_Iostream_error_category7messageEi_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
 }
