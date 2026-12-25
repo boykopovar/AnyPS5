@@ -701,6 +701,19 @@ void gpuTests(const Device& device) {
     Require(staleRefused, "a slot was released twice");
     const auto fresh = table.Heap().AllocateImage(DescriptorHeap::Array::SampledImages, fixture.images->View(9u), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     Require(Abi::SlotIndex(fresh) != retiredIndex, "a slot was reused before its retire serial completed");
+    const auto unpublished = table.Heap().AllocateImage(DescriptorHeap::Array::SampledImages, fixture.images->View(10u), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    table.Heap().Rollback(DescriptorHeap::Array::SampledImages, unpublished);
+    Require(!table.Heap().Live(DescriptorHeap::Array::SampledImages, unpublished) && table.Heap().PendingReleases() == 1u, "a rolled back slot stayed live or waited for a retire serial");
+    const auto rolledAgain = table.Heap().AllocateImage(DescriptorHeap::Array::SampledImages, fixture.images->View(10u), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    Require(Abi::SlotIndex(rolledAgain) == Abi::SlotIndex(unpublished) && Abi::SlotGeneration(rolledAgain) != Abi::SlotGeneration(unpublished), "a rolled back slot was not reused at once with a new generation");
+    bool staleRollbackRefused = false;
+    try {
+        table.Heap().Rollback(DescriptorHeap::Array::SampledImages, unpublished);
+    } catch (const std::runtime_error&) {
+        staleRollbackRefused = true;
+    }
+    Require(staleRollbackRefused, "a slot was rolled back through a stale generation");
+    table.Heap().Rollback(DescriptorHeap::Array::SampledImages, rolledAgain);
     table.Publish(recorder);
     Require(table.Heap().PendingReleases() == 1u, "a slot was freed while its batch was open");
     auto* slotWords = reinterpret_cast<std::uint32_t*>(fixture.slotList->Bytes().data());
@@ -795,6 +808,56 @@ void discardTests(const Device& device) {
     Require(failures == 0u, std::to_string(failures) + " invocations read a key table whose publication was discarded with its batch");
     Require(!table.TakeMisses().empty(), "a pending seen-table clear was lost when its batch submission failed");
     std::cout << "discarded publication tests passed\n";
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+}
+
+void publishFailureTests(const Device& device) {
+    constexpr std::uint32_t Records = 256u;
+    constexpr std::uint32_t Missing = 16u;
+    constexpr std::uint32_t Groups = 4u;
+    constexpr std::uint32_t Threads = Groups * 64u;
+    constexpr std::uint32_t Iterations = 4u;
+    constexpr std::uint32_t Victim = 3u;
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    Fixture fixture(device, Records, Missing, 1u << 10u);
+    auto& table = *fixture.table;
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    std::vector<std::uint32_t> imageOf(fixture.total, ~0u);
+    std::vector<std::uint32_t> modeOf(fixture.total, 0u);
+    for (std::uint32_t record = 0; record < Records; ++record) {
+        imageOf[record] = record % DistinctImages;
+        modeOf[record] = RecordMode(record);
+    }
+    auto results = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
+    table.Publish(recorder);
+    fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *results, 0x880u), Groups);
+    recorder.OweHostRead();
+    recorder.Submit();
+    recorder.Sync();
+    Require(Mismatches(results->Bytes(), Threads, [&](std::uint32_t id) { return fixture.Expected(id, Iterations, false, imageOf, modeOf); }, "initial lookup before a failed publication") == 0u, "initial lookup before a failed publication failed");
+
+    const auto dropped = table.Retire([&](const Table::Key& key, const DeviceImageValue&) { return key == RecordKey(Victim); });
+    Require(dropped == 1u && !table.Find(RecordKey(Victim)).has_value(), "retiring the victim key did not drop exactly its entry");
+    imageOf[Victim] = ~0u;
+    Recorder::FailNextOpensForTest(1u);
+    bool failed = false;
+    try {
+        table.Publish(recorder);
+    } catch (const std::exception&) {
+        failed = true;
+    }
+    Recorder::FailNextOpensForTest(0u);
+    Require(failed, "the injected batch-open failure did not fail the publication");
+    table.Publish(recorder);
+    fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *results, 0x881u), Groups);
+    recorder.OweHostRead();
+    recorder.Submit();
+    recorder.Sync();
+    const auto failures = Mismatches(results->Bytes(), Threads, [&](std::uint32_t id) { return fixture.Expected(id, Iterations, false, imageOf, modeOf); }, "lookup after a failed publication");
+    Require(failures == 0u, std::to_string(failures) + " invocations read a retired entry whose failed publication was never retried");
+    std::cout << "failed publication retry tests passed\n";
     recorder.Sync();
     recorder.FlushDeferredReleases();
 }
@@ -1203,6 +1266,7 @@ int main(int argc, char** argv) {
         growthTests(*device);
         displacementTests(*device);
         discardTests(*device);
+        publishFailureTests(*device);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "bindless table test failed: " << error.what() << '\n';

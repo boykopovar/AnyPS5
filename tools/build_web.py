@@ -137,7 +137,7 @@ def publish_libraries(output, release=None):
             release = load_release(response)
     release = release_metadata(release)
     tag = release["tag_name"]
-    if not re.fullmatch(r"v[0-9A-Za-z][0-9A-Za-z._-]*", tag):
+    if not re.fullmatch(r"v[0-9A-Za-z][0-9A-Za-z._-]*", tag) or tag.endswith("."):
         raise ValueError("Invalid release tag")
     manifest = {"tag": tag, "url": release["html_url"], "platforms": {}}
     assets = library_assets(release)
@@ -176,8 +176,8 @@ def publish_libraries(output, release=None):
                     parts = file.filename.removesuffix("/").split("/")
                     if (file.orig_filename != file.filename or not file.filename.startswith("libs/")
                             or any(ord(char) < 32 or char in '\\<>:"|?*' for char in file.filename)
-                            or any(part in ("..", ".", "") or part.endswith((".", " "))
-                                   or re.match(r"(?:con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3])(?:\.|$)", part, re.IGNORECASE)
+                            or any(part in ("..", ".", "") or len(part.encode("utf-8")) > 255 or part.endswith((".", " "))
+                                   or re.match(r"(?:con|conin\$|conout\$|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3]) *(?:\.|$)", part, re.IGNORECASE)
                                    for part in parts)):
                         raise ValueError("Invalid library archive layout")
                     name = file.filename.rstrip("/").lower()

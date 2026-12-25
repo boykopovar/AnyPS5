@@ -27,6 +27,9 @@ std::uint32_t EmitAtomicLockPointer(SpirvEmitterState& state, std::uint32_t inde
 std::uint32_t EmitGdsAtomicLockPointer(SpirvEmitterState& state);
 std::uint32_t EmitQwordAtomicLockPointer(SpirvEmitterState& state, std::uint32_t guest);
 std::uint32_t EmitLdsBufferU64Pointer(SpirvEmitterState& state, std::uint32_t index);
+std::uint32_t EmitLdsSharedU64Pointer(SpirvEmitterState& state, std::uint32_t index);
+std::uint32_t DefineWorkgroupU32Array(SpirvEmitterState& state, const char* name, std::uint32_t count);
+std::uint32_t EmitWorkgroupU32ElementPointer(SpirvEmitterState& state, std::uint32_t variable, std::uint32_t index);
 MemoryResourceAccess PrepareMemoryResourceAccess(SpirvEmitterState& state, const MemoryInfo& mem);
 std::uint32_t EmitMemoryElementIndex(SpirvEmitterState& state, const MemoryResourceAccess& access, std::uint32_t rawIndex);
 std::uint32_t EmitMemoryElementInBounds(SpirvEmitterState& state, const MemoryResourceAccess& access, std::uint32_t index);

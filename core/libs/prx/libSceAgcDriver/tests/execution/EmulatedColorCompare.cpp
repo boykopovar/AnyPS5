@@ -63,6 +63,7 @@ constexpr std::uint32_t FilterAnisoPoint = 2;
 constexpr std::uint32_t FilterAnisoBilinear = 3;
 constexpr std::uint32_t LargeLodBias = 0x1facu;
 constexpr std::uint32_t MatchingField = 0xffffffffu;
+constexpr std::uint64_t UnmappedAddress = 0x00000f0000000000ull;
 constexpr std::array<std::uint8_t, 4> Red{0, 64, 128, 255};
 
 alignas(256) std::array<float, Threads * 3> Input{};
@@ -72,6 +73,7 @@ alignas(256) std::array<float, Threads * 4> Output{};
 std::uint32_t Swizzle = 0xfacu;
 std::uint32_t Levels = 1u;
 std::uint32_t MinLod = 0u;
+std::uint64_t TextureAddress = 0u;
 std::optional<bool> ShaderMinLod;
 alignas(256) std::array<std::uint32_t, Threads * 3> Extra{};
 alignas(4096) std::array<std::uint8_t, 65536> Texels{};
@@ -157,7 +159,7 @@ struct Sampler {
 std::optional<Sampler> SecondSampler;
 
 std::array<std::uint32_t, 8> TextureDescriptor(std::uint32_t format, bool cube = false, bool layered = false) {
-    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Texels.data()));
+    const auto address = TextureAddress != 0u ? TextureAddress : static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Texels.data()));
     return {
         static_cast<std::uint32_t>(address >> 8u),
         static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (MinLod << 8u) | (format << 20u) | (((Side - 1u) & 3u) << 30u),
@@ -416,6 +418,10 @@ void RunForms(AgcDriver::VulkanDevice& device) {
         RunQuad(device, reduced, ExplicitLodCode, {0u, 1u, 0u, 1u}, "reduction " + std::to_string(reduction) + " with a linear mip filter");
     }
     Levels = 1u;
+    TextureAddress = UnmappedAddress;
+    RunQuad(device, sampler, QuadCode, {0u, 1u, 0u, 1u}, "comparison of a texture at an unmapped address");
+    RunQuad(device, sampler, SecondChannelGatherCode, {1u, 1u, 1u, 1u}, "comparison gather of a texture at an unmapped address");
+    TextureAddress = 0u;
     RunQuad(device, sampler, HalfCode, {0x00010000u, 0x00010000u, Untouched, Untouched}, "16-bit results");
     RunQuad(device, sampler, GatherCode, {0u, 0u, 0u, 0u}, "gather of the red channel");
     RunQuad(device, sampler, SecondChannelGatherCode, {1u, 1u, 1u, 1u}, "gather of a constant-one channel");
