@@ -37,7 +37,6 @@ struct LockedCalendar {
     std::unique_lock<std::mutex> lock;
 };
 
-std::mutex g_defaultLocaleMutex;
 std::mutex g_calendarsMutex;
 std::unordered_map<const void*, std::shared_ptr<CalendarSlot>> g_calendars;
 
@@ -290,7 +289,7 @@ std::int32_t APS5_VABI ucal_getTimeZoneDisplayName_nid_postfix(const void* cal, 
     if (!Backend::HasZoneNames()) NotImplemented_nid_no_patch(__func__);
     RequireLikelySubtags(__func__);
     const auto requested = locale ? ReadText(locale, -1, __func__) : std::string();
-    const std::lock_guard localeLock(g_defaultLocaleMutex);
+    const std::lock_guard localeLock(Icu::hostDefaultLocaleMutex);
     const auto guestLocale = AdoptGuestLocale();
     const auto& localeText = locale ? requested : guestLocale;
     std::int32_t outgoing = incoming;
@@ -316,7 +315,7 @@ UCalendar* APS5_VABI ucal_open_nid_postfix(const char16_t* zoneId, std::int32_t 
     auto outgoing = incoming;
     void* calendar = nullptr;
     {
-        const std::lock_guard localeLock(g_defaultLocaleMutex);
+        const std::lock_guard localeLock(Icu::hostDefaultLocaleMutex);
         const auto guestLocale = AdoptGuestLocale();
         calendar = Backend::Open(zoneId ? zone.c_str() : nullptr, static_cast<std::int32_t>(zone.size()),
                                  (locale ? requested : guestLocale).c_str(), calendarType, &outgoing);
@@ -343,7 +342,7 @@ void APS5_VABI ucal_setGregorianChange_nid_postfix(UCalendar* cal, UDate date, s
     if (std::isnan(date) && Backend::SupportsGregorianChange(calendar.slot->handle)) NotImplemented_nid_no_patch(__func__);
     auto outgoing = incoming;
     {
-        const std::lock_guard localeLock(g_defaultLocaleMutex);
+        const std::lock_guard localeLock(Icu::hostDefaultLocaleMutex);
         AdoptGuestLocale();
         Backend::SetGregorianChange(calendar.slot->handle, date, &outgoing);
     }
