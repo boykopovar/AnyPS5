@@ -94,11 +94,6 @@ public:
 std::mutex controlMutex;
 std::uintptr_t nextIndex = 0;
 #ifdef _WIN32
-// Windows runs the host's thread_local destructor list (which carries the guest's thread_local destructors,
-// see __cxa_thread_atexit) after the fiber local storage callbacks, so the table cannot be freed from a
-// callback: guest destructors still use the blocks. The table sits in a plain slot and its deletion is
-// registered on that same list when the table is made, which is before the guest registers a destructor for a
-// block of it, so the guest's destructors run first.
 DWORD InstancesSlot() {
     static const DWORD slot = TlsAlloc();
     if (slot == TLS_OUT_OF_INDEXES) throw std::runtime_error("__emutls_get_address: thread slot allocation failed");
@@ -114,8 +109,11 @@ ThreadInstances& Instances() {
     const auto slot = InstancesSlot();
     if (auto* existing = static_cast<ThreadInstances*>(TlsGetValue(slot))) return *existing;
     auto created = std::make_unique<ThreadInstances>();
-    if (__cxa_thread_atexit_impl_nid_postfix(DeleteInstances, created.get(), nullptr) != 0) throw std::bad_alloc{};
     if (!TlsSetValue(slot, created.get())) throw std::runtime_error("__emutls_get_address: thread slot registration failed");
+    if (__cxa_thread_atexit_impl_nid_postfix(DeleteInstances, created.get(), nullptr) != 0) {
+        TlsSetValue(slot, nullptr);
+        throw std::bad_alloc{};
+    }
     return *created.release();
 }
 #else

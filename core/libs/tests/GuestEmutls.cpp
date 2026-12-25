@@ -36,7 +36,6 @@ std::atomic<bool> DestructorRan{false};
 std::atomic<bool> DestructorSawBlock{false};
 int ThreadAtexitModule = 0;
 
-// a guest thread_local destructor: the block must still be the thread's own, with its content, when it runs
 void APS5_VABI GuestDestructor(void* object) {
     auto* bytes = static_cast<std::byte*>(object);
     bool intact = bytes == DestructorBlock;
