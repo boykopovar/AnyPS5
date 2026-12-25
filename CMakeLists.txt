@@ -445,7 +445,7 @@ if(BUILD_TESTING)
                 set(shader_cache_sources_test_name shader_cache_runtime_sources_shard_${shard})
             endif()
             add_test(NAME ${shader_cache_sources_test_name} COMMAND ${Python3_EXECUTABLE}
-                ${shader_cache_sources_test_source}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_shader_cache_runtime_sources.py
                 ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler ${CMAKE_COMMAND} --shard ${shard}/${shader_cache_sources_shards})
             set_tests_properties(${shader_cache_sources_test_name} PROPERTIES TIMEOUT 180)
         endforeach()
