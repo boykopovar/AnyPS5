@@ -56,6 +56,7 @@ struct DrawOptions {
     bool depthBias = false;
     float depthBiasConstant = 0.0f;
     bool rasterizerDiscard = false;
+    VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 };
 
 inline std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t stride, std::uint32_t count) {
@@ -138,7 +139,7 @@ inline std::uint32_t Draw(AgcDriver::VulkanDevice& device, const Shaders& compil
     state.depthBiasConstant = options.depthBiasConstant;
     state.rasterizerDiscard = options.rasterizerDiscard;
     state.renderExtent = extent;
-    state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    state.topology = options.topology;
     state.viewport = {0, static_cast<float>(extent.height), static_cast<float>(extent.width), -static_cast<float>(extent.height), options.minDepth, options.maxDepth};
     state.negativeOneToOne = false;
     state.scissor = {{0, 0}, extent};
