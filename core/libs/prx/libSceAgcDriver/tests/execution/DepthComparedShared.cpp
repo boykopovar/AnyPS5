@@ -507,6 +507,29 @@ void WritePageDuringStore(std::uint64_t address, std::size_t) {
     planeWrittenDuringStore = 0;
 }
 
+void RestoreAfterRefusedStore(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, DirectMemory& memory) {
+    memory.FillUnit(0, 1.0f);
+    memory.FillUnit(1, 1.0f);
+    memory.CheckTracking("the plane whose store is refused");
+    Require(AgcDriver::GuestMemory::ImportWatched(memory.Address(), Bytes, [] { return true; }), "cannot mark the plane whose store is refused for comparison when shared");
+    alignas(256) std::array<std::byte, static_cast<std::size_t>(Width) * Height * 4> pixels{};
+    const DepthFastClearHarness::Surface surface{memory.Address(), 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, XorSwizzleMode(TextureTileMode::kZ64KBX)};
+    Require(DepthFastClearHarness::Draw(device, shaders, surface, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}, Extent, pixels) == Width * Height, "the draw before a refused store did not cover the plane");
+    static std::uint64_t refusedUnit;
+    refusedUnit = memory.Address();
+    StorageTexture::SetStoreRoundTripHookForTest([](std::uint64_t, std::size_t) { std::fill_n(reinterpret_cast<float*>(refusedUnit), UnitTexels, 0.75f); });
+    FlushDepthPlanes(memory.Address(), Bytes);
+    StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+    device.WaitIdle();
+    memory.RequireUnit(0, 0.75f, "a store replaced the unit the guest wrote during it");
+    memory.RequireUnit(1, 0.5f, "a store with one refused unit lost the other");
+    memory.Share();
+    memory.CheckTracking("the shared plane after a refused store");
+    memory.FillUnit(0, 1.0f, true);
+    const auto passed = DepthFastClearHarness::Draw(device, shaders, surface, {}, Extent, pixels);
+    Require(passed == UnitTexels, "after the guest put back the bytes from before a refused store a draw at depth 0.5 passed LESS over " + std::to_string(passed) + " texels instead of that unit");
+}
+
 void WriteDuringStore(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, DirectMemory& depthMemory, DirectMemory& stencilMemory) {
     for (const std::size_t unit : {0u, 1u}) {
         depthMemory.FillUnit(unit, 1.0f);
@@ -592,6 +615,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
         }
         if (mode == "--write-during-store") {
             WriteDuringStore(*device, shaders, shared, owners);
+            RestoreAfterRefusedStore(*device, shaders, resident);
             return 0;
         }
         if (mode == "--late-cpu-write") {
