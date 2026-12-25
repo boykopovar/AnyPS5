@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessResolvers.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
@@ -1535,6 +1536,34 @@ void samplerEvictionTests(const Device& device) {
         recorder.FlushDeferredReleases();
     }
     {
+        Fixture fixture(device);
+        for (std::uint32_t record = 110u; record < 114u; ++record) fixture.resolver->variants[fixture.records[record].image] = Abi::SamplerVariant::Compare;
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        PairReader reader(fixture, service, recorder, 8u);
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, 8u, 0u, 4u))};
+        const std::array<std::uint64_t, 1> shared{service.Register(fixture.PairRegistration(100u, 4u, 20u, 1u))};
+        const std::array<std::uint64_t, 1> idle{service.Register(fixture.PairRegistration(110u, 4u, 30u, 8u))};
+        for (std::uint32_t record = 0; record < 8u; ++record) reader.Choose(record, record == 0u ? 20u : record % 4u);
+        service.Serve(shared, recorder);
+        Advance(recorder);
+        service.Serve(idle, recorder);
+        Advance(recorder);
+        for (std::uint32_t record = 110u; record < 114u; ++record) fixture.memory->Unmap(fixture.resolver->Surface(fixture.records[record].image), TextureService::PageBytes);
+        service.Revalidate(recorder);
+        const std::array<std::uint64_t, 2> both{served[0], service.Register(fixture.PairRegistration(200u, 4u, 100u, 45u))};
+        service.Serve(both, recorder);
+        std::uint32_t left = 0;
+        for (std::uint32_t sampler = 30u; sampler < 38u; ++sampler) left += service.Find(Fixture::SamplerHalf(Abi::SamplerVariant::Compare, sampler)).has_value() ? 1u : 0u;
+        Require(service.Totals().evicted != 0u && left < 8u, "a full sampler heap evicted none of the halves of a variant without images");
+        Require(service.Find(Fixture::SamplerHalf(0u, 20u)).has_value(), "a full sampler heap evicted a sampler half that a served table reads and only an idle table registers before halves of a variant without images");
+        reader.Read("sampler half of an idle table in a full sampler heap", 0x1641u);
+        Require(fixture.table->Totals().misses == 0u, "a full sampler heap made a served table miss");
+        recorder.FlushDeferredReleases();
+    }
+    {
         Fixture fixture(device, 64u, 128u);
         Recorder recorder(fixture.context, device.Timeline());
         recorder.Activate();
@@ -1578,6 +1607,122 @@ void samplerEvictionTests(const Device& device) {
         recorder.FlushDeferredReleases();
     }
     std::cout << "sampler halves: a full key table and a full sampler heap evict idle halves first and an unregistered half a served table reads last\n";
+}
+
+void samplerWorkerEvictionTests(const Device& device) {
+    Fixture fixture(device, 64u, 128u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    PairReader reader(fixture, service, recorder, 8u);
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, 8u, 0u, 4u))};
+    for (std::uint32_t record = 0; record < 8u; ++record) reader.Choose(record, record % 4u);
+    service.Serve(served, recorder);
+    reader.Choose(0u, 20u);
+    reader.missing = {0u};
+    reader.Read("unregistered sampler before the worker evicts", 0x1701u);
+    reader.missing.clear();
+    const auto half = Fixture::SamplerHalf(0u, 20u);
+    for (std::uint32_t attempt = 0; attempt < 5000u && !service.Find(half).has_value(); ++attempt) {
+        service.Serve(served, recorder);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Require(service.Find(half).has_value(), "a missed sampler half did not arrive with the worker running");
+    Advance(recorder);
+    const std::array<std::uint64_t, 1> idle{service.Register(fixture.PairRegistration(100u, 4u, 0u, 4u))};
+    service.Serve(idle, recorder);
+    Advance(recorder);
+    service.Serve(served, recorder);
+    const auto before = service.Totals();
+    Require(before.evicted == 0u, "the key table evicted before the worker filled it");
+    const auto primed = service.Register(fixture.PairRegistration(200u, 49u, 0u, 4u));
+    gpu.unlock();
+    const bool done = service.WaitPrimed(primed, 20000u);
+    gpu.lock();
+    const auto after = service.Totals();
+    Require(done && after.workerCommitted - before.workerCommitted == 49u && after.evicted != 0u, "the worker did not evict while it primed a table into a full key table");
+    for (std::uint32_t record = 200u; record < 249u; ++record) Require(service.Find(fixture.ImageHalf(record)).has_value(), "the table the worker primed lost an image half to its own eviction");
+    Require(service.Find(half).has_value(), "the worker evicted an unregistered sampler half a served table reads while idle entries were left");
+    reader.Read("halves after the worker evicted", 0x1702u);
+    Require(fixture.table->Totals().misses == 1u, "eviction on the worker made a served table miss again");
+    recorder.FlushDeferredReleases();
+    std::cout << "sampler halves: the worker evicts " << after.evicted << " idle entries and keeps the halves a served table reads\n";
+}
+
+void samplerReleaseTests(const Device& device) {
+    TextureService::Options options;
+    options.worker = false;
+    {
+        Fixture fixture(device);
+        for (std::uint32_t record = 12u; record < 40u; ++record) fixture.resolver->variants[fixture.records[record].image] = Abi::SamplerVariant::Compare;
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        options.budgetBytes = 16u * TextureService::PageBytes;
+        options.idleSubmits = 1u;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        PairReader reader(fixture, service, recorder, 8u);
+        const std::array<std::uint64_t, 1> older{service.Register(fixture.PairRegistration(12u, 28u, 0u, 4u))};
+        const std::array<std::uint64_t, 1> newer{service.Register(fixture.PairRegistration(0u, 12u, 0u, 4u))};
+        for (std::uint32_t record = 0; record < 8u; ++record) reader.Choose(record, record == 0u ? 20u : record % 4u);
+        service.Serve(older, recorder);
+        Advance(recorder);
+        service.Serve(newer, recorder);
+        reader.missing = {0u};
+        reader.Read("unregistered sampler before the budget", 0x1801u);
+        reader.missing.clear();
+        service.Serve(newer, recorder);
+        Require(service.Totals().entries == 40u + 2u * 4u + 1u && service.Totals().pinnedBytes == 40u * TextureService::PageBytes, "sampler halves count towards the budget");
+        Advance(recorder);
+        Advance(recorder);
+        service.Revalidate(recorder);
+        const auto counts = service.Totals();
+        Require(counts.evicted == 28u && counts.pinnedBytes == 12u * TextureService::PageBytes, "budget eviction did not take exactly the 28 idle image halves: " + std::to_string(counts.evicted) + " evicted, " + std::to_string(counts.pinnedBytes) + " bytes pinned");
+        for (std::uint32_t record = 0; record < 40u; ++record) Require(service.Find(fixture.ImageHalf(record)).has_value() == (record < 12u), "budget eviction did not keep the 12 most recently served image halves");
+        for (std::uint32_t sampler = 0; sampler < 4u; ++sampler) Require(service.Find(Fixture::SamplerHalf(0u, sampler)).has_value() && service.Find(Fixture::SamplerHalf(Abi::SamplerVariant::Compare, sampler)).has_value(), "budget eviction released a sampler half, which owns no image bytes");
+        service.Serve(newer, recorder);
+        reader.Read("halves after budget eviction", 0x1802u);
+        const auto created = service.Totals().created;
+        service.Serve(older, recorder);
+        Require(service.Totals().created - created == 28u, "serving a table again after budget eviction did not create exactly its image halves");
+        for (std::uint32_t record = 12u; record < 40u; ++record) Require(service.Find(fixture.ImageHalf(record)).has_value(), "an image half evicted by the budget did not come back when its table was served");
+        Require(fixture.table->Totals().misses == 1u, "budget eviction made a served table miss a half");
+        recorder.FlushDeferredReleases();
+    }
+    {
+        Fixture fixture(device);
+        fixture.resolver->variants[3u] = Abi::SamplerVariant::Compare;
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        options.budgetBytes = 0u;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        PairReader reader(fixture, service, recorder, 8u);
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, 8u, 0u, 4u))};
+        const std::array<std::uint64_t, 1> other{service.Register(fixture.PairRegistration(1040u, 4u, 20u, 1u))};
+        for (std::uint32_t record = 0; record < 8u; ++record) reader.Choose(record, record == 0u ? 20u : record % 4u);
+        service.Serve(other, recorder);
+        service.Serve(served, recorder);
+        reader.Read("halves before the unmap", 0x1811u);
+        const auto entries = service.Totals().entries;
+        fixture.memory->Unmap(fixture.resolver->Surface(3u), TextureService::PageBytes);
+        fixture.memory->Unmap(fixture.Address(1040u), 4u * 32u);
+        service.Revalidate(recorder);
+        Require(service.Totals().unmapped == 2u && service.Totals().entries == entries - 1u && !service.Find(fixture.ImageHalf(3u)).has_value(), "unmapping one surface and one table did not drop exactly that table and that surface's image half: " + std::to_string(service.Totals().unmapped) + " unmapped, " + std::to_string(entries - service.Totals().entries) + " entries dropped");
+        for (std::uint32_t sampler = 0; sampler < 4u; ++sampler) Require(service.Find(Fixture::SamplerHalf(0u, sampler)).has_value() && service.Find(Fixture::SamplerHalf(Abi::SamplerVariant::Compare, sampler)).has_value(), "unmapping a surface released a sampler half");
+        Require(service.Find(Fixture::SamplerHalf(0u, 20u)).has_value(), "unmapping a table released a sampler half another table reads");
+        service.Publish(recorder);
+        reader.missing = {3u};
+        reader.Read("halves after the unmap", 0x1812u);
+        reader.missing.clear();
+        fixture.memory->Remap();
+        service.Serve(served, recorder);
+        reader.Read("halves after the surface was mapped again", 0x1813u);
+        Require(fixture.table->Totals().misses == 1u, "an unmap made a served table miss more than the image half it lost");
+        recorder.FlushDeferredReleases();
+    }
+    std::cout << "sampler halves: the budget and an unmap release image halves only, and what is read stays exact\n";
 }
 
 void serveSubmitTests(const Device& device) {
@@ -2182,6 +2327,16 @@ void driverTests(const Device& device) {
             const auto half = resolver.Commit(resolver.Prepare(Abi::MakeImageKey(GuestDescriptor(block.Surface(5u), 64u, format), {Interface, Abi::TableSamplerClass, {}})));
             Require((half.value.samplerSlot & Variant::NumericMismatch) == 0u, "the host view of format " + std::to_string(format) + " and its runtime mode disagree on whether its texels are integers");
         }
+        AgcDriver::Graphics::DepthTarget depth{block.Surface(6u), block.Surface(7u), {GuestBlock::SurfaceSide, GuestBlock::SurfaceSide}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
+        depth.depthSwizzle = AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX);
+        Require(AgcDriver::Graphics::DepthSurfaceView(cached, depth, true, true) != VK_NULL_HANDLE, "the depth surface has no attachment view");
+        const auto stencil = resolver.Commit(resolver.Prepare(Abi::MakeImageKey(GuestDescriptor(block.Surface(7u), GuestBlock::SurfaceSide, 5u), {Interface, Abi::TableSamplerClass, {}})));
+        const auto stencilVariant = stencil.value.samplerSlot;
+        Require(std::static_pointer_cast<AgcDriver::Graphics::Texture>(stencil.owner)->ViewFormat() == VK_FORMAT_D32_SFLOAT_S8_UINT, "the 8_UINT T# of a stencil plane did not resolve to its native depth surface");
+        Require((stencilVariant & Variant::NumericMismatch) != 0u && (stencilVariant & Variant::IntegerView) == 0u, "the image half of a native stencil plane read as integers carries sampler variant " + std::to_string(stencilVariant));
+        Require(refusal(stencilVariant, black).find("numeric class of its sampler's border color is unknown") != std::string::npos && refusal(stencilVariant, point).empty(), "a native stencil plane does not refuse exactly the samplers with a border");
+        recorder.Sync();
+        AgcDriver::Graphics::ClearDepthSurfaces(context.device);
         std::cout << "driver sampler halves: every variant bit decides the sampler it should\n";
     }
     {
@@ -3010,6 +3165,8 @@ int main(int argc, char** argv) {
         samplerLazyTests(*device);
         samplerMissTests(*device);
         samplerEvictionTests(*device);
+        samplerWorkerEvictionTests(*device);
+        samplerReleaseTests(*device);
         serveSubmitTests(*device);
         perUseTests(*device);
         descriptorReuseTests(*device);
