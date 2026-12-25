@@ -1837,17 +1837,18 @@ void EmitByReadOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
         texelMemory.componentCount = components;
         const ImageEmitAccess texelAccess{access.inst, texelMemory, access.image, access.address};
         std::uint32_t words[4] = {ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0)};
-        for (std::uint32_t element = 0; element < elements; ++element) {
+        std::uint32_t texelBits = 0;
+        if (packed) {
+            const auto info = PackedTexelFormat(ctx, access);
+            for (std::uint32_t component = 0; component < info.componentCount; ++component) texelBits += info.componentBits[component];
+        }
+        for (std::uint32_t element = 0; texelBits * elements <= 32u && element < elements; ++element) {
             const auto column = Binary(state, spv::OpIAdd, TypeU32(state), first, ConstantU32(state, element));
             const auto coord = state.module.AllocateId();
             state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 2), coord, column, row);
             const auto color = state.module.AllocateId();
             state.module.AddFunction(spv::OpImageFetch, ImageVectorType(state, access.image.numericClass, 4), color, image, coord, spv::ImageOperandsLodMask, queryLod);
             if (packed) {
-                const auto info = PackedTexelFormat(ctx, access);
-                std::uint32_t texelBits = 0;
-                for (std::uint32_t component = 0; component < info.componentCount; ++component) texelBits += info.componentBits[component];
-                if (texelBits * elements > 32u) ctx.Fail(access.inst, "is a MIMG PCK2/PCK4 load whose elements do not fit one dword");
                 const auto raw = state.module.AllocateId();
                 state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), raw, PackedImageTexel(ctx, access, color), 0u);
                 const auto bits = Binary(state, spv::OpBitwiseAnd, TypeU32(state), raw, ConstantU32(state, texelBits == 32u ? 0xffffffffu : (1u << texelBits) - 1u));
