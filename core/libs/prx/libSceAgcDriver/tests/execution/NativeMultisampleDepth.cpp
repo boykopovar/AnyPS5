@@ -3689,6 +3689,7 @@ void CheckClearDispatchSupersedesPlaneWrites(Context context, std::uint32_t frag
     std::printf("Native depth samples=%u: a %s write to the depth plane before a full HTILE clear dispatch is superseded by it, and one after it still refuses\n", fragments, queued ? "queued" : "landed");
 }
 
+#ifndef _WIN32
 void CheckClearOverReleasedDepthPlane(Context context, std::uint32_t fragments) {
     const VkExtent2D extent{129u, 3u};
     const auto depthBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, fragments));
@@ -3751,6 +3752,7 @@ void CheckClearOverReleasedDepthPlane(Context context, std::uint32_t fragments) 
         std::printf("Native depth samples=%u: a %s released depth plane stays current through host result capture and a whole HTILE clear\n", fragments, middle ? "partly" : "fully");
     }
 }
+#endif
 
 void CheckInitialOwner(Context context, VkFormat format, std::uint32_t samples, bool one, bool depthOnly) {
     constexpr VkExtent2D extent{5u, 3u};
@@ -7844,6 +7846,10 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--released-depth-plane-clear") {
+#ifdef _WIN32
+            std::puts("skipped, the released depth plane fixture needs an unwatched host range, and host imports are compared here, not write-watched");
+            return VulkanTestSkipped;
+#else
             std::uint32_t checked = 0u;
             for (const auto samples : {2u, 4u, 8u}) {
                 if (!DepthSupported(context, VK_FORMAT_D32_SFLOAT_S8_UINT, samples)) continue;
@@ -7852,6 +7858,7 @@ int main(int argc, char** argv) {
             }
             Require(checked != 0u, "no sampled multisampled D32S8 depth for the released depth plane clear check");
             return 0;
+#endif
         }
         if (argc == 2 && std::string_view(argv[1]) == "--expand-gate") {
             const auto supported = [&](std::uint32_t samples, bool stencilPlane) { return DepthSupported(context, stencilPlane ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT, samples) && (!stencilPlane || (context.limits.framebufferStencilSampleCounts & samples) != 0u); };
