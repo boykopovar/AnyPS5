@@ -3304,6 +3304,9 @@ int main() {
 #ifndef _WIN32
     Require((std::filesystem::status(root / "file.txt").permissions() & std::filesystem::perms::all) ==
         (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write | std::filesystem::perms::group_read | std::filesystem::perms::others_read));
+    Require(fchmodat_nid_postfix(-100, (root / "file.txt").string().c_str(), 07777, 0) == 0);
+    Require((std::filesystem::status(root / "file.txt").permissions() &
+        (std::filesystem::perms::set_uid | std::filesystem::perms::set_gid | std::filesystem::perms::sticky_bit)) == std::filesystem::perms::none);
 #endif
     Require(fchmodat_nid_postfix(base, "missing.bin", 0600, 0) == -1 && Error() == 2);
     Require(fchmodat_nid_postfix(base, nullptr, 0600, 0) == -1 && Error() == 14);

@@ -4,6 +4,7 @@
 #include "RdnaDecoder/DiagnosticSink.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "CacheKey.hpp"
+#include "PipelineSpecialization.hpp"
 #include "ShaderCachePack.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "SpirvBackend/src/SpirvInstructionOperands.hpp"
@@ -36,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <deque>
 #include <fstream>
 #include <limits>
@@ -98,7 +100,7 @@ static_assert(sizeof(ShaderInvocation) == 264, "ShaderInvocation changed: update
 #if defined(__cpp_lib_atomic_shared_ptr)
 static_assert(sizeof(RecompileResult) == 632, "RecompileResult changed: update EncodeResult and DecodeResult");
 #endif
-static_assert(sizeof(DescriptorBinding) == 1016, "DescriptorBinding changed: update the binding encoder");
+static_assert(sizeof(DescriptorBinding) == 1128, "DescriptorBinding changed: update the binding encoder");
 static_assert(sizeof(VertexAttribute) == 32, "VertexAttribute changed: update the attribute encoder");
 static_assert(sizeof(VertexInput) == 16, "VertexInput changed: update the vertex input encoder");
 static_assert(sizeof(FragmentParameter) == 16, "FragmentParameter changed: update the parameter encoder");
@@ -118,7 +120,7 @@ static_assert(sizeof(BindingLayout) == 16, "BindingLayout changed: update BuildK
 static_assert(sizeof(IrResourcePlan) == 792, "IrResourcePlan changed: update EncodePlan and DecodePlan");
 static_assert(sizeof(IrValue) == 144, "IrValue changed: update the plan value encoder");
 static_assert(sizeof(GuestRegister) == 8, "GuestRegister changed: update the plan value encoder");
-static_assert(sizeof(MemoryInfo) == 80, "MemoryInfo changed: update the plan encoder");
+static_assert(sizeof(MemoryInfo) == 84, "MemoryInfo changed: update the plan encoder");
 static_assert(sizeof(DescriptorSource) == 248, "DescriptorSource changed: update the plan encoder");
 static_assert(sizeof(TableColumn) == 144, "TableColumn changed: update the plan encoder");
 static_assert(sizeof(KeyDomain) == 16, "KeyDomain changed: update the plan encoder");
@@ -158,7 +160,7 @@ static_assert(fieldCount<StageInput>() == 5, "StageInput changed: update the inf
 static_assert(fieldCount<StageOutput>() == 4, "StageOutput changed: update the info encoder");
 static_assert(fieldCount<IrResourcePlan>() == 25, "IrResourcePlan changed: update EncodePlan and DecodePlan");
 static_assert(fieldCount<GuestRegister>() == 2, "GuestRegister changed: update the plan value encoder");
-static_assert(fieldCount<MemoryInfo>() == 32, "MemoryInfo changed: update the plan encoder");
+static_assert(fieldCount<MemoryInfo>() == 33, "MemoryInfo changed: update the plan encoder");
 static_assert(fieldCount<DescriptorSource>() == 4, "DescriptorSource changed: update the plan encoder");
 static_assert(fieldCount<TableColumn>() == 23, "TableColumn changed: update the plan encoder");
 static_assert(fieldCount<KeyDomain>() == 4, "KeyDomain changed: update the plan encoder");
@@ -560,8 +562,10 @@ void encodeBinding(Writer& writer, const DescriptorBinding& binding) {
     writer.Flags(binding.bufferAtomic);
     writer.Flags(binding.bufferWritten);
     writer.Flags(binding.samplerUnnormalized);
+    writer.Flags(binding.samplerScaledUnnormalized);
     writer.Flags(binding.imageUnnormalized);
     writer.Flags(binding.imageUnnormalizedBaseLevel);
+    writer.Flags(binding.imageUnnormalizedScaled);
     writer.Flags(binding.samplerIntegerBorder);
     writer.Flags(binding.samplerCoordinatesIgnored);
     writer.Values(std::span<const std::uint64_t>(binding.imageSamplers));
@@ -594,8 +598,10 @@ void decodeBinding(Reader& reader, DescriptorBinding& binding) {
     reader.Flags(binding.bufferAtomic);
     reader.Flags(binding.bufferWritten);
     reader.Flags(binding.samplerUnnormalized);
+    reader.Flags(binding.samplerScaledUnnormalized);
     reader.Flags(binding.imageUnnormalized);
     reader.Flags(binding.imageUnnormalizedBaseLevel);
+    reader.Flags(binding.imageUnnormalizedScaled);
     reader.Flags(binding.samplerIntegerBorder);
     reader.Flags(binding.samplerCoordinatesIgnored);
     reader.Values(binding.imageSamplers);
@@ -805,7 +811,7 @@ void encodeInvocation(Writer& writer, const ShaderInvocation& invocation) {
         out.Value(table.base);
         out.Value(table.records);
         out.Value(table.stride);
-        out.List(table.uses, [](Writer& use, const BindlessImageAbi::TableUse& entry) {
+        out.List(table.uses.Values(), [](Writer& use, const BindlessImageAbi::TableUse& entry) {
             use.Value(entry.interfaceId);
             use.Value(entry.samplerClass);
             for (const auto word : entry.sampler) use.Value(word);
@@ -858,15 +864,18 @@ void decodeInvocation(Reader& reader, ShaderInvocation& invocation) {
     });
     reader.Value(invocation.imageTableShader);
     reader.Value(invocation.imageTableFaults);
-    reader.List(invocation.bindlessTables, 24, [](Reader& in, BindlessImageAbi::TableRegistration& table) {
+    std::set<BindlessImageAbi::TableUses> useLists;
+    reader.List(invocation.bindlessTables, 24, [&](Reader& in, BindlessImageAbi::TableRegistration& table) {
         in.Value(table.base);
         in.Value(table.records);
         in.Value(table.stride);
-        in.List(table.uses, 28, [](Reader& use, BindlessImageAbi::TableUse& entry) {
+        std::vector<BindlessImageAbi::TableUse> uses;
+        in.List(uses, 28, [](Reader& use, BindlessImageAbi::TableUse& entry) {
             use.Value(entry.interfaceId);
             use.Value(entry.samplerClass);
             for (auto& word : entry.sampler) use.Value(word);
         });
+        table.uses = *useLists.emplace(std::move(uses)).first;
         in.Value(table.dwords);
     });
 }
@@ -879,6 +888,7 @@ void encodeLayout(Writer& writer, const IrBindingLayout& layout) {
     writer.Value(layout.dispatchThreadLimit);
     writer.Value(layout.runtimeImageCount);
     writer.Value(layout.runtimeStateDwords);
+    writer.Value(layout.sampledImageStateCount);
     writer.Values(std::span<const std::uint32_t>(layout.userDataRegisters));
     writer.List(layout.descriptors, [](Writer& out, const IrDescriptorBinding& descriptor) {
         out.Value(descriptor.kind);
@@ -894,6 +904,7 @@ void decodeLayout(Reader& reader, IrBindingLayout& layout) {
     reader.Value(layout.dispatchThreadLimit);
     reader.Value(layout.runtimeImageCount);
     reader.Value(layout.runtimeStateDwords);
+    reader.Value(layout.sampledImageStateCount);
     reader.Values(layout.userDataRegisters);
     reader.List(layout.descriptors, 12, [](Reader& in, IrDescriptorBinding& descriptor) {
         in.Value(descriptor.kind);
@@ -1237,6 +1248,7 @@ void encodeMemoryInfo(Writer& out, const MemoryInfo& memory) {
     out.Value(memory.flushDenormals);
     out.Value(memory.flushDenormalResults);
     out.Value(memory.descriptorWebArm);
+    out.Value(memory.orderedConditionalExchange);
 }
 
 void decodeMemoryInfo(Reader& in, MemoryInfo& memory) {
@@ -1272,6 +1284,7 @@ void decodeMemoryInfo(Reader& in, MemoryInfo& memory) {
     in.Value(memory.flushDenormals);
     in.Value(memory.flushDenormalResults);
     in.Value(memory.descriptorWebArm);
+    in.Value(memory.orderedConditionalExchange);
 }
 
 bool encodePlan(Writer& writer, const IrResourcePlan& plan) {
@@ -1786,19 +1799,26 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_VERIFY_TABLE_RESOLUTION_REUSE",
 };
 
-const std::vector<std::byte>& switchKey() {
-    static const std::vector<std::byte> key = [] {
-        std::vector<std::byte> bytes;
-        Writer writer(bytes);
-        for (const auto name : Generated::RecompilerSwitches) {
-            if (std::find(std::begin(NeutralSwitches), std::end(NeutralSwitches), name) != std::end(NeutralSwitches)) continue;
-            const char* value = std::getenv(std::string(name).c_str());
-            if (value == nullptr) continue;
-            writer.Text(std::string(name));
-            writer.Text(value);
+std::vector<std::byte> switchKeyFor(const std::function<const char*(const char*)>& environment) {
+    std::vector<std::byte> bytes;
+    Writer writer(bytes);
+    for (const auto name : Generated::RecompilerSwitches) {
+        if (std::find(std::begin(NeutralSwitches), std::end(NeutralSwitches), name) != std::end(NeutralSwitches)) continue;
+        const std::string text(name);
+        const char* value = environment(text.c_str());
+        if (value == nullptr) continue;
+        if (name == PipelineSpecialization::RuntimeDescriptorFieldsSwitch) {
+            if (!PipelineSpecialization::SwitchValueOn(value)) continue;
+            value = "1";
         }
-        return bytes;
-    }();
+        writer.Text(text);
+        writer.Text(value);
+    }
+    return bytes;
+}
+
+const std::vector<std::byte>& switchKey() {
+    static const auto key = switchKeyFor([](const char* name) -> const char* { return std::getenv(name); });
     return key;
 }
 
@@ -2482,6 +2502,16 @@ DiskStore& store() {
 
 std::uint64_t SourceVersion() {
     return SourceVersionFor(NanSpeculation(), ExactF32Arithmetic());
+}
+
+std::vector<std::byte> SwitchKey(const std::function<const char*(const char*)>& environment) {
+    return switchKeyFor(environment);
+}
+
+std::string PipelineJournalName() {
+    if (!PipelineSpecialization::RuntimeDescriptorFields(true)) return "pipelines.journal";
+    static const auto runtimeFields = HashBytes(switchKeyFor([](const char* name) -> const char* { return std::string_view(name) == PipelineSpecialization::RuntimeDescriptorFieldsSwitch ? "1" : nullptr; }));
+    return "pipelines-" + hex(runtimeFields) + ".journal";
 }
 
 std::uint64_t SourceVersionFor(const NanSpeculationConfig& speculation, bool exactF32) {

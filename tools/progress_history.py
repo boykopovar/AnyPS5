@@ -505,6 +505,8 @@ def main(argv=None):
     if args.csv:
         outputs.append(args.output / "history.csv")
     try:
+        if args.output.exists() and not args.output.is_dir():
+            raise ValueError(f"{args.output}: report output must be a directory")
         for index, path in enumerate(outputs):
             if (path.exists() or path.is_symlink()) and not path.is_file():
                 raise ValueError(f"{path}: report destination must be a regular file")

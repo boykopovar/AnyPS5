@@ -475,7 +475,7 @@ constexpr std::array<OpcodeMeta, static_cast<std::size_t>(IrOpcode::Count)> Meta
     makeMeta("SharedAtomicFAdd32", U32, U32, U32, U1),
     makeMeta("SharedAtomicCmpst32", U32, U32, U32, U32, U1),
     makeMeta("SharedAtomicCmpstF32", U32, U32, U32, U32, U1),
-    makeMeta("SharedAtomicMskor32", U32, U32, U32, U32, U1),
+    makeMeta("SharedAtomicMskor32", U32, U32, U32, U32, U1, U1),
     makeMeta("SharedAtomicWrap32", U32, U32, U32, U32, U1),
     makeMeta("SharedAtomicSwap64", U64, U32, U64, U1),
     makeMeta("SharedAtomicIAdd64", U64, U32, U64, U1),
