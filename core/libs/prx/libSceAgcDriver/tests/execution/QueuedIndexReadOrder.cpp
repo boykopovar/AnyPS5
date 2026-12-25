@@ -573,6 +573,7 @@ int main() {
         AgcDriverWaitIdle_nid_postfix();
         RequireTriangle("the wait over the held range");
         Require(!VerticesIntact(), "queued index read: the image's results never reached the memory the wait covered");
+        LandPool();
         StoreBetweenTwoReaders();
         CopyPendingImage(4096, "the queued copy of the image");
         DrawOverEarlierImage(PixelLoadShader, ConstantTexelValue, "the draw that loads the earlier image's results through a buffer");

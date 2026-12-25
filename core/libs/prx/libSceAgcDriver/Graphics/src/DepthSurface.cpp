@@ -1523,13 +1523,13 @@ public:
         GuestMemory::Read(begin, stencilBaseline);
     }
 
-    void MarkStencilStale(bool written = false) {
+    void MarkStencilStale(bool written = false, std::optional<std::uint64_t> position = std::nullopt) {
         if (!StencilMirrorable()) return;
         const auto [begin, end] = staleStencilRange(*this);
         if (stencilBaseline.size() != static_cast<std::size_t>(end - begin) || (written && !GuestMemory::EqualsCommittedUnsynced(begin, stencilBaseline))) TakeStencilBaseline();
         stencilStale = true;
         stencilMark = nextPlaneSerial();
-        stencilPosition = AgcDriver::DriverDetail::DrawPipeline::StreamPosition();
+        stencilPosition = position.has_value() ? *position : AgcDriver::DriverDetail::DrawPipeline::StreamPosition();
         noteStalePlane(begin, end);
     }
 
@@ -3797,7 +3797,7 @@ void takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
         }
     }
     if (compatible && aspect == VK_IMAGE_ASPECT_STENCIL_BIT && surface.StencilMirrorable() && owner->stencilStale) {
-        surface.MarkStencilStale();
+        surface.MarkStencilStale(false, (clearAspects & aspect) != 0 ? std::nullopt : std::optional(owner->stencilPosition));
         retireStencil(*owner);
     }
     entry = {&surface, ++planeBinds};
@@ -5621,7 +5621,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
         surface->NoteDrawn(NextRecordOrder());
         noteStalePlane(plane, plane + planeBytes);
     }
-    if (stencilWritten || created || stencilRebound) surface->MarkStencilStale(stencilWritten);
+    if (stencilWritten || ((created || stencilRebound) && !surface->stencilStale)) surface->MarkStencilStale(stencilWritten);
 }
 
 VkImageView layeredDepthView(const Context& context, const DepthTarget& target, bool depthWritten, bool stencilTested, bool stencilWritten) {
