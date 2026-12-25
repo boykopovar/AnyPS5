@@ -78,6 +78,12 @@ void PathStatus() {
         Check(access_nid_postfix(path, 1) == -1 && *__error_nid_postfix() == GuestEacces);
     }
     Check(access_nid_postfix(NullDevice, 6) == 0);
+    for (const char* path : {"/dev/random", "/dev/urandom"}) {
+        for (const int mode : {2, 3, 6}) {
+            *__error_nid_postfix() = 0;
+            Check(access_nid_postfix(path, mode) == -1 && *__error_nid_postfix() == GuestEacces);
+        }
+    }
 }
 
 void Reopen() {

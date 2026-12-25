@@ -52,8 +52,7 @@ extern "C" int GuestAccess_nid_no_patch(const char* path, int mode) {
     if (randomDevice || copy == "/dev/null") {
         constexpr int ExecuteAccess = 1;
         constexpr int WriteAccess = 2;
-        if ((mode & ExecuteAccess) != 0) { errno = 13; return -1; }
-        if (randomDevice && (mode & WriteAccess) != 0) throw std::runtime_error("access: writing to " + copy + " is not implemented");
+        if ((mode & (randomDevice ? ExecuteAccess | WriteAccess : ExecuteAccess)) != 0) { errno = 13; return -1; }
         return 0;
     }
     try {
