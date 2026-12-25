@@ -404,11 +404,28 @@ void Reads() {
     int available = 0;
     Check(ioctl_nid_postfix(fd, ReadableRequest, &available) == 0 && available == static_cast<int>(BigSize - 135546));
 
+    const int kq = kqueue_nid_postfix();
+    KernelEvent change{};
+    change.ident = static_cast<std::uintptr_t>(fd);
+    change.filter = -1;
+    change.flags = 1;
+    KernelEvent event{};
+    Check(kq >= 0 && kevent_nid_postfix(kq, &change, 1, &event, 1, nullptr) == 1);
+    Check(event.ident == change.ident && event.filter == -1 && event.data == static_cast<std::intptr_t>(BigSize - 135546));
+    Check(close_nid_postfix(kq) == 0);
+
     Check(sceKernelLseek(fd, -7, 2) == static_cast<std::int64_t>(BigSize - 7));
     Check(sceKernelRead(fd, buffer.data(), 100) == 7 && std::equal(buffer.begin(), buffer.begin() + 7, expected.end() - 7));
     Check(sceKernelRead(fd, buffer.data(), 100) == 0);
     Check(sceKernelLseek(fd, -1, 0) == SCE_KERNEL_ERROR_EINVAL);
     Check(sceKernelLseek(fd, 0, 1) == static_cast<std::int64_t>(BigSize));
+    Check(sceKernelLseek(fd, 100, 3) == 100 && sceKernelLseek(fd, 0, 1) == 100);
+    Check(lseek_nid_postfix(fd, BigSize - 1, 3) == static_cast<std::int64_t>(BigSize - 1));
+    for (const int whence : {3, 4}) {
+        for (const std::int64_t offset : {static_cast<std::int64_t>(BigSize), std::int64_t{-1}}) Check(sceKernelLseek(fd, offset, whence) == SCE_KERNEL_ERROR_ENXIO);
+    }
+    Check(sceKernelLseek(fd, 0, 1) == static_cast<std::int64_t>(BigSize - 1));
+    Check(sceKernelLseek(fd, 100, 4) == static_cast<std::int64_t>(BigSize) && sceKernelLseek(fd, 0, 1) == static_cast<std::int64_t>(BigSize));
     Check(sceKernelWrite(fd, "x", 1) == SCE_KERNEL_ERROR_EBADF);
 
     FileStat status{};
