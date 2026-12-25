@@ -1,5 +1,6 @@
 #include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestFileName.hpp"
 
 #include <zarchive/zarchivereader.h>
 
@@ -72,8 +73,18 @@ bool ArchiveRelative(const Archive& archive, const std::filesystem::path& hostPa
         if (name.empty() || name == ".") continue;
         if (name == "..") return false;
         if (!relative.empty()) relative += '/';
-        relative += name;
+        const auto member = relative + name;
+        relative = archive.reader->LookUp(member) == ZARCHIVE_INVALID_NODE ? relative + GuestFileName::FromHost(name) : member;
     }
+    return true;
+}
+
+bool LookUpMember(const Archive& archive, const std::string& relative, AppArchiveNode& node) {
+    const auto handle = archive.reader->LookUp(relative);
+    if (handle == ZARCHIVE_INVALID_NODE) return false;
+    node.Handle = handle;
+    node.Directory = archive.reader->IsDirectory(handle);
+    node.Size = node.Directory ? 0 : archive.reader->GetFileSize(handle);
     return true;
 }
 
@@ -123,13 +134,7 @@ bool AppArchiveLookup_nid_no_patch(const std::filesystem::path& hostPath, AppArc
     auto& archive = Opened();
     if (!archive.reader) return false;
     std::string relative;
-    if (!ArchiveRelative(archive, hostPath, relative)) return false;
-    const auto handle = archive.reader->LookUp(relative);
-    if (handle == ZARCHIVE_INVALID_NODE) return false;
-    node->Handle = handle;
-    node->Directory = archive.reader->IsDirectory(handle);
-    node->Size = node->Directory ? 0 : archive.reader->GetFileSize(handle);
-    return true;
+    return ArchiveRelative(archive, hostPath, relative) && LookUpMember(archive, relative, *node);
 }
 
 std::uint64_t AppArchiveRead_nid_no_patch(std::uint32_t handle, std::uint64_t offset, void* buffer, std::uint64_t length) {
@@ -162,13 +167,14 @@ std::vector<AppArchiveDirectoryEntry> AppArchiveListDirectory_nid_no_patch(const
     AppArchiveNode directory{};
     if (!AppArchiveLookup_nid_no_patch(hostPath, &directory) || !directory.Directory)
         throw std::invalid_argument("AppArchiveListDirectory: path is not an app0.zar directory");
+    const auto& archive = Opened();
+    std::string relative;
+    if (!ArchiveRelative(archive, hostPath, relative)) throw std::logic_error("AppArchiveListDirectory: " + hostPath.string() + " left app0.zar");
+    if (!relative.empty()) relative += '/';
     auto entries = AppArchiveList_nid_no_patch(directory.Handle);
     for (auto& entry : entries) {
         AppArchiveNode node{};
-        std::u8string name;
-        name.reserve(entry.Name.size());
-        for (const unsigned char value : entry.Name) name.push_back(static_cast<char8_t>(value));
-        if (!AppArchiveLookup_nid_no_patch(hostPath / std::filesystem::path(name), &node))
+        if (!LookUpMember(archive, relative + entry.Name, node))
             throw std::runtime_error("app0.zar is damaged: directory child " + entry.Name + " cannot be looked up");
         entry.Handle = node.Handle;
         entry.Size = node.Size;
@@ -180,7 +186,7 @@ std::vector<AppArchiveDirectoryEntry> AppArchiveListUnshadowedDirectory_nid_no_p
     auto entries = AppArchiveListDirectory_nid_no_patch(hostPath);
     entries.erase(std::remove_if(entries.begin(), entries.end(), [&hostNames](const AppArchiveDirectoryEntry& entry) {
         return std::any_of(hostNames.begin(), hostNames.end(), [&entry](const std::string& name) {
-            return SameComponent(name, entry.Name);
+            return SameComponent(name, GuestFileName::FromHost(entry.Name));
         });
     }), entries.end());
     return entries;
