@@ -155,6 +155,7 @@
 #include "prx/libSceNKWebKit/include/EmptyLoaderErrorExports.hpp"
 #include "prx/libSceNKWebKit/include/AdClickAttributionExports.hpp"
 #include "prx/libSceNKWebKit/include/DocumentStateExports.hpp"
+#include "prx/libSceNKWebKit/include/DocumentUrlExports.hpp"
 #include "prx/libSceNKWebKit/include/DomExports.hpp"
 #include "prx/libSceNKWebKit/include/NodeTraversalExports.hpp"
 #include "prx/libSceNKWebKit/include/FrameTreeExports.hpp"

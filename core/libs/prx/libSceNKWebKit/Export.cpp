@@ -19830,10 +19830,6 @@ int APS5_VABI _ZN7WebCore8Document14implementationEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore8Document14setDocumentURIERKN3WTF6StringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore8Document15allDocumentsMapEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -25102,10 +25098,6 @@ int APS5_VABI _ZNK7WebCore8DOMTimer24intervalClampedToMinimumEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore8Document11completeURLERKN3WTF6StringENS_22ScriptExecutionContext9ForceUTF8E() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore8Document11windowProxyEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -25135,10 +25127,6 @@ int APS5_VABI _ZNK7WebCore8Document21haveStylesheetsLoadedEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore8Document29originIdentifierForPasteboardEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore8Document29useElevatedUserInterfaceLevelEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -25148,10 +25136,6 @@ int APS5_VABI _ZNK7WebCore8Document31defaultCharsetForLegacyBindingsEv() {
 }
 
 int APS5_VABI _ZNK7WebCore8Document42shouldBypassMainWorldContentSecurityPolicyEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Document6domainEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
