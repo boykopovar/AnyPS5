@@ -363,7 +363,7 @@ void CopyDrawnDepth(std::size_t bytes, bool together, const char* phase) {
     Submit(Draw(Vertices.data(), Vertices.size(), DepthRegisters()), phase);
     if (!together) AgcDriverWaitIdle_nid_postfix();
     Submit(CopyFrom(DepthPlane, bytes), phase);
-    GateOpen = true;
+    if (together) WaitForHeldRange(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(DepthPlane)), bytes, "depth copy source");
     WaitForCommits();
     AgcDriverWaitIdle_nid_postfix();
     std::vector<float> copied(bytes / sizeof(float));
