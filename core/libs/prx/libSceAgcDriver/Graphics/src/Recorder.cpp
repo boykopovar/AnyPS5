@@ -3,6 +3,7 @@
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileCounter.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
@@ -557,6 +558,7 @@ std::atomic<std::uint64_t> publishGeneration{0};
 std::atomic<std::uint64_t> completionLabels{0};
 std::atomic<std::uint64_t> completionStores{0};
 std::atomic<std::uint64_t> writeBackCompletions{0};
+std::atomic<std::uint64_t> parkSleeps{0};
 std::atomic<std::uint64_t> validationCompletions{0};
 std::atomic<std::uint64_t> completionStoresSkipped{0};
 std::atomic<std::uint64_t> completionStoresRun{0};
@@ -596,6 +598,7 @@ bool ProcTable() {
 AgcDriver::Mutex labelTableMutex;
 std::atomic<unsigned> injectedSubmitFailures{0};
 std::atomic<unsigned> injectedDiscardRegistrationFailures{0};
+std::atomic<unsigned> injectedSecondaryRetentionFailures{0};
 Recorder* labelTableOwner = nullptr;
 // The ranges of the calling worker's queued labels (NoteQueuedLabel, cleared by
 // ForgetQueuedLabels): the flush hook, on the same thread, has them recorded before an access that
@@ -1668,14 +1671,27 @@ std::uint64_t Recorder::PendingWriteBackCompletions() {
     return writeBackCompletions.load(std::memory_order_acquire) + validationCompletions.load(std::memory_order_acquire);
 }
 
+std::uint64_t Recorder::ParkSleeps() {
+    return parkSleeps.load(std::memory_order_relaxed);
+}
+
+void Recorder::NoteParkSleep() {
+    parkSleeps.fetch_add(1, std::memory_order_relaxed);
+}
+
 std::uint64_t Recorder::RecordedWorkSinceSubmit() {
     return workSinceSubmit.load(std::memory_order_relaxed);
 }
 
 bool Recorder::NoteGuestWork(VkCommandBuffer commands) {
+    GuestMemory::AssertGpuLockHeld("Recorder::NoteGuestWork");
     if (open == nullptr || open->commands != commands) return false;
     open->guestWork = true;
     return true;
+}
+
+bool Recorder::OpenGuestWorkForTest() const {
+    return open != nullptr && open->guestWork;
 }
 
 void Recorder::CountRecordedWork() {
@@ -1801,6 +1817,7 @@ void CommandState::SetViewports(const Context& context, std::span<const VkViewpo
 }
 
 void CommandState::ExecuteCommands(const Context& context, std::uint32_t count, const VkCommandBuffer* buffers) {
+    Invalidate();
     context.tracked(&DeviceFunctions::cmdExecuteCommands, "vkCmdExecuteCommands")(commands, count, buffers);
     Invalidate();
 }
@@ -3338,6 +3355,7 @@ std::uint64_t Recorder::SamplesTotal() {
 }
 
 void Recorder::NoteSampledDraw(VkCommandBuffer commands) {
+    GuestMemory::AssertGpuLockHeld("Recorder::NoteSampledDraw");
     if (open == nullptr) return;
     if (segmentMode()) {
         if (countingSamples && !sampledDrawsHeld && commands == open->commands && !open->segmentActive) beginSegment(*open);
@@ -4165,6 +4183,20 @@ void Recorder::Keep(std::shared_ptr<void> object, std::size_t bytes) {
     ensureOpen();
     Retain(object);
     open->keptBytes += bytes;
+}
+
+void Recorder::ExecuteSecondary(VkCommandBuffer commands, std::shared_ptr<void> release) {
+    retainSecondary(std::move(release));
+    GraphicsState().ExecuteCommands(context, 1, &commands);
+}
+
+void Recorder::retainSecondary(std::shared_ptr<void> release) {
+    if (injectedSecondaryRetentionFailures.load(std::memory_order_relaxed) != 0 && injectedSecondaryRetentionFailures.fetch_sub(1, std::memory_order_relaxed) != 0) throw std::bad_alloc();
+    Keep(std::move(release));
+}
+
+void Recorder::FailNextSecondaryRetentionsForTest(unsigned count) {
+    injectedSecondaryRetentionFailures.store(count, std::memory_order_relaxed);
 }
 
 bool Recorder::KeepWithOutstanding(const std::shared_ptr<void>& object) noexcept {
@@ -5104,6 +5136,7 @@ std::uint64_t Recorder::NewestStoreNote(std::uint64_t address, std::size_t bytes
 
 std::uint64_t Recorder::newestNote(std::uint64_t address, std::size_t bytes, bool reach) const {
     if (bytes == 0) return 0;
+    if (published != nullptr && !SnapshotOverlaps(published.get(), address, bytes)) return 0;
     const auto end = address + bytes;
     std::uint64_t newest = 0;
     const auto scan = [&](const Batch& batch) {
@@ -5522,7 +5555,7 @@ void Recorder::AfterCompletions(std::uint64_t address, std::span<const std::byte
         }
         completionStoresRun.fetch_add(1, std::memory_order_relaxed);
         GuestMemory::CheckRange(reinterpret_cast<const void*>(address), copy.size(), 4, true);
-        GuestMemory::StoreOwnBytes(address, copy);
+        GuestMemory::StoreOwnBytes(address, copy, [&] { FrameRecorder::NoteGpuStore(address, copy); });
     });
     // Counted per batch and counted down when the batch finishes, on every exit path of finish()
     // (a label whose range became unmapped is reported there, and a lost device throws before the

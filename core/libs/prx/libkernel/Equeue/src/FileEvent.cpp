@@ -44,6 +44,7 @@
 namespace {
 
 constexpr int GUEST_EBADF = 9;
+constexpr int GUEST_EEXIST = 17;
 constexpr int GUEST_ENODEV = 19;
 constexpr int GUEST_EINVAL = 22;
 #ifdef __APPLE__
@@ -760,7 +761,7 @@ void SetVnodeNotes(KernelEqueueEvent& event, std::uint32_t fflags) {
     static_cast<VnodeWatch*>(event.filter.data)->SetInterest(fflags);
 }
 
-int AddVnodeEvent(const KernelEqueueRef& queue, int descriptor, std::uint32_t fflags, std::uint16_t flags, void* udata) {
+int AddVnodeEvent(const KernelEqueueRef& queue, int descriptor, std::uint32_t fflags, std::uint16_t flags, void* udata, bool enabled) {
     if (const int error = VnodeDescriptorError(descriptor)) {
         return error;
     }
@@ -778,6 +779,7 @@ int AddVnodeEvent(const KernelEqueueRef& queue, int descriptor, std::uint32_t ff
     }
     KernelEqueueEvent event{};
     event.event.ident = static_cast<std::uintptr_t>(descriptor);
+    event.enabled = enabled;
     event.event.filter = EVFILT_VNODE;
     event.event.flags = flags;
     event.event.udata = udata;
@@ -785,7 +787,7 @@ int AddVnodeEvent(const KernelEqueueRef& queue, int descriptor, std::uint32_t ff
     event.filter.owner = watch;
     event.filter.triggerFunc = TriggerVnode;
     event.filter.deleteEventFunc = StopVnode;
-    const int result = queue->AddEvent(event);
+    const int result = queue->AddEvent(event, true);
     bool registered = false;
     if (result == EQUEUE_OK) {
         queue->EditEvent(event.event.ident, EVFILT_VNODE, [&registered, &watch](KernelEqueueEvent& added) {
@@ -819,14 +821,17 @@ int APS5_VABI sceKernelAddFileEvent(KernelEqueue eq, int fd, int watch, void* ud
         return SceKernelError(error);
     }
     RequireVnodeNotes(notes);
-    const int edited = queue->EditEvent(static_cast<std::uintptr_t>(fd), EVFILT_VNODE, [notes, udata](KernelEqueueEvent& event) {
-        event.event.udata = udata;
-        SetVnodeNotes(event, notes);
-    });
-    if (edited != SCE_KERNEL_ERROR_ENOENT) {
-        return edited;
-    }
-    const int error = AddVnodeEvent(queue, fd, notes, EV_CLEAR, udata);
+    int error = 0;
+    do {
+        const int edited = queue->EditEvent(static_cast<std::uintptr_t>(fd), EVFILT_VNODE, [notes, udata](KernelEqueueEvent& event) {
+            event.event.udata = udata;
+            SetVnodeNotes(event, notes);
+        });
+        if (edited != SCE_KERNEL_ERROR_ENOENT) {
+            return edited;
+        }
+        error = AddVnodeEvent(queue, fd, notes, EV_CLEAR, udata);
+    } while (error == GUEST_EEXIST);
     return error == 0 ? EQUEUE_OK : SceKernelError(error);
 }
 

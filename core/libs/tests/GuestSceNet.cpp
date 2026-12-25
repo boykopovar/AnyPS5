@@ -3126,7 +3126,7 @@ static void CheckTcpFlagOptions() {
         Require(read(listener, option) == 0);
         Require(sceNetSetsockopt(listener, 6, option, &on, sizeof(on)) == 0 && read(listener, option) == bit);
         Require(Failed(sceNetSetsockopt(listener, 6, option, &off, sizeof(off) - 1), 22));
-        Require(Failed(sceNetSetsockopt(listener, 6, option, nullptr, sizeof(off)), 22) && read(listener, option) == bit);
+        Require(Failed(sceNetSetsockopt(listener, 6, option, nullptr, sizeof(off)), 14) && read(listener, option) == bit);
         Require(sceNetSetsockopt(listener, 6, option, &off, sizeof(off)) == 0 && read(listener, option) == 0);
         int value = 0;
         std::uint32_t size = sizeof(value);
