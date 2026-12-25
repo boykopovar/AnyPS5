@@ -2118,9 +2118,9 @@ void EmitProgram(SpirvEmitterState& state) {
     DefineTranscendentalFunctions(state);
     {
         std::size_t totalInstructions = 0u;
-        bool hasBarrierOrWave = state.spannedWave && std::ranges::any_of(program.Metadata().blockInfo, [](const BlockInfo& info) {
+        bool hasBarrierOrWave = state.waveStoreBarriers || (state.spannedWave && std::ranges::any_of(program.Metadata().blockInfo, [](const BlockInfo& info) {
             return info.terminator.kind == TerminatorKind::ConditionalBranch && IsWaveMaskBranch(info.terminator.condition);
-        });
+        }));
         for (const IrBlock* block : program.BlockOrder()) {
             totalInstructions += block->Instructions().size();
             if (!state.spannedWave || hasBarrierOrWave) continue;
