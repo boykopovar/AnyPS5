@@ -13,6 +13,7 @@
 #include "SceTypes.hpp"
 #include "prx/libSceAjm.native/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel_sys/include/AdditionalExports.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
 
@@ -121,6 +122,7 @@ bool CopyOutPreserveErrno(void* dst, const void* src, std::size_t bytes) {
 
 bool ProbeGuestReadable(const void* address, std::size_t bytes) {
     try {
+        GuestArena::GuestArenaPrepareHostRead_nid_no_patch(address, bytes);
         return GuestReadable_nid_no_patch(address, bytes);
     } catch (...) {
         return false;
@@ -413,6 +415,7 @@ int APS5_VABI sceSrcUtilityResample(void* handle, std::int32_t inputSamples, con
     const std::size_t frameBytes = static_cast<std::size_t>(channels) * sizeof(float);
     const std::size_t inBytes = static_cast<std::size_t>(inputSamples) * frameBytes;
     const std::size_t outBytes = static_cast<std::size_t>(maxOutputSamples) * frameBytes;
+    if (outBytes > 0 && !ProbeGuestWritable(outputBuffer, outBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
     if (inBytes > 0 && !ProbeGuestReadable(inputBuffer, inBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
     std::vector<std::uint8_t> inLocal;
     try {
@@ -421,7 +424,6 @@ int APS5_VABI sceSrcUtilityResample(void* handle, std::int32_t inputSamples, con
         return SRC_UTILITY_ERROR_INVALID_POINTER;
     }
     if (inBytes > 0 && !CopyInPreserveErrno(inLocal.data(), inputBuffer, inBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    if (outBytes > 0 && !ProbeGuestWritable(outputBuffer, outBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
     std::vector<std::uint8_t> outLocal;
     try {
         outLocal.resize(outBytes);
