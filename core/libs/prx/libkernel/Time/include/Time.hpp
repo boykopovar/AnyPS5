@@ -11,6 +11,12 @@
 using RealtimeClockHookForTesting = int (*)(KernelTimespec*);
 #endif
 
+struct KernelGuestInstant {
+    std::uint64_t processTime = 0;
+    std::uint64_t processTimeCounter = 0;
+    std::uint64_t tsc = 0;
+};
+
 extern "C" {
 
     std::uint64_t APS5_VABI sceKernelGetProcessTime();
@@ -47,6 +53,7 @@ extern "C" {
     void KernelResumeGuestClock_nid_no_patch();
     std::uint64_t KernelGuestClockNanos_nid_no_patch();
     std::uint64_t KernelGuestClockPausedNanos_nid_no_patch();
+    void KernelGuestInstantAt_nid_no_patch(std::uint64_t guestClockNanos, KernelGuestInstant* instant);
     std::uint64_t KernelGuestClockPauseGeneration_nid_no_patch();
     void KernelWaitGuestClockResume_nid_no_patch(std::uint64_t generation, std::uint64_t deadline, bool cancellable);
     void KernelSetGuestSleepObserverForTests_nid_no_patch(void (*observer)(bool wokeAfterPause));

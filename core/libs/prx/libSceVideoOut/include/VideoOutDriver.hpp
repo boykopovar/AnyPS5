@@ -164,6 +164,7 @@ struct VideoOutConfig {
     std::stop_token shutdownToken = LibcShutdownToken_nid_postfix();
     int flipRate = 0;
     uint64_t lastFlipVblank = 0;
+    std::uint64_t vblankClockNanos = 0;
     std::chrono::steady_clock::time_point lastTimingFlip{};
     uint64_t outputMode = VIDEO_OUT_OUTPUT_MODE_DEFAULT;
     float gamma = 1.0f;
@@ -196,6 +197,8 @@ struct VideoOutConfig {
         if (Closed()) throw std::runtime_error("VideoOut: port is closed");
     }
 };
+
+void CountVblank_nid_no_patch(VideoOutConfig& cfg, std::uint64_t dueNanos);
 
 struct FlipQueue;
 
@@ -286,7 +289,7 @@ private:
     bool close(int handle);
     void presentLoop(std::stop_token token, std::promise<void>& started);
     void vblankLoop(std::stop_token token);
-    void vblankEnd(std::uint64_t tick);
+    void vblankEnd(std::uint64_t tick, std::uint64_t lateNanos);
     void updateDisplayRefreshRate();
     void processFlip(FlipRequest& req);
     void parkSlaveFlip(std::shared_ptr<FlipRequest> req);

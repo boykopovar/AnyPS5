@@ -811,22 +811,30 @@ void VideoOutDriver::pollHostHdr() {
     }
 }
 
-void VideoOutDriver::vblankEnd(std::uint64_t tick) {
+void CountVblank_nid_no_patch(VideoOutConfig& cfg, std::uint64_t dueNanos) {
+    require(cfg.vblankStatus.count != std::numeric_limits<uint64_t>::max(), "vblank counter overflow");
+    cfg.vblankClockNanos = std::max(cfg.vblankClockNanos, dueNanos);
+    KernelGuestInstant instant;
+    KernelGuestInstantAt_nid_no_patch(cfg.vblankClockNanos, &instant);
+    ++cfg.preVblankStatus.count;
+    cfg.preVblankStatus.processTime = instant.processTime;
+    cfg.preVblankStatus.processTimeCounter = instant.processTimeCounter;
+    ++cfg.vblankStatus.count;
+    cfg.vblankStatus.processTime = instant.processTime;
+    cfg.vblankStatus.processTimeCounter = instant.processTimeCounter;
+    cfg.vblankStatus.reserved = instant.tsc;
+}
+
+void VideoOutDriver::vblankEnd(std::uint64_t tick, std::uint64_t lateNanos) {
+    const auto dueNanos = KernelGuestClockNanos_nid_no_patch() - lateNanos;
     std::lock_guard lock(mutex);
     for (const auto& cfg : contexts) {
         if (!cfg) continue;
         std::lock_guard cfgLock(cfg->mutex);
         if (!cfg->opened || cfg->failure) continue;
         if (cfg->outputMode != VIDEO_OUT_OUTPUT_MODE_119_88HZ && tick % 2 != 0) continue;
-        require(cfg->vblankStatus.count != std::numeric_limits<uint64_t>::max(), "vblank counter overflow");
-        ++cfg->preVblankStatus.count;
-        cfg->preVblankStatus.processTime = sceKernelGetProcessTime();
-        cfg->preVblankStatus.processTimeCounter = sceKernelGetProcessTimeCounter();
+        CountVblank_nid_no_patch(*cfg, dueNanos);
         triggerEvents(*cfg, VIDEO_OUT_EVENT_PRE_VBLANK_START, reinterpret_cast<void*>(cfg->preVblankStatus.count));
-        ++cfg->vblankStatus.count;
-        cfg->vblankStatus.processTime = sceKernelGetProcessTime();
-        cfg->vblankStatus.processTimeCounter = sceKernelGetProcessTimeCounter();
-        cfg->vblankStatus.reserved = sceKernelReadTsc();
         triggerEvents(*cfg, VIDEO_OUT_EVENT_VBLANK, reinterpret_cast<void*>(cfg->vblankStatus.count));
         cfg->vblankCond.notify_all();
     }
@@ -1277,7 +1285,8 @@ void VideoOutDriver::vblankLoop(std::stop_token token) {
                 std::lock_guard lock(flipQueue->mutex);
                 if (token.stop_requested() || flipQueue->failure) return;
             }
-            vblankEnd(static_cast<std::uint64_t>(frame));
+            const auto late = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - next).count();
+            vblankEnd(static_cast<std::uint64_t>(frame), late > 0 ? static_cast<std::uint64_t>(late) : 0);
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "[videoout] vblank failed: %s\n", error.what());

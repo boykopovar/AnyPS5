@@ -219,12 +219,15 @@ static std::uint64_t PausedTsc() {
     }
 }
 
-static std::uint64_t GetMonotonicNanos() {
-    if (TimeScale() == 1.0) return PausedRawMonotonicNanos();
+static std::uint64_t ScaledMonotonicNanos(std::uint64_t raw) {
+    if (TimeScale() == 1.0) return raw;
     const auto origin = ClockOrigin();
-    const auto raw = PausedRawMonotonicNanos();
     if (raw < origin) return origin - static_cast<std::uint64_t>(static_cast<double>(origin - raw) * TimeScale());
     return origin + static_cast<std::uint64_t>(static_cast<double>(raw - origin) * TimeScale());
+}
+
+static std::uint64_t GetMonotonicNanos() {
+    return ScaledMonotonicNanos(PausedRawMonotonicNanos());
 }
 
 extern "C" bool KernelGuestClockPauseEnabled_nid_no_patch() {
@@ -478,6 +481,25 @@ std::uint64_t APS5_VABI sceKernelGetProcessTimeCounter() {
 
 std::uint64_t APS5_VABI sceKernelGetProcessTimeCounterFrequency() {
     return sceKernelGetTscFrequency();
+}
+
+void KernelGuestInstantAt_nid_no_patch(std::uint64_t guestClockNanos, KernelGuestInstant* instant) {
+    constexpr std::uint64_t closeReadNanos = 2000;
+    constexpr int readAttempts = 16;
+    const auto start = GetStartNanos();
+    const auto scaled = ScaledMonotonicNanos(guestClockNanos);
+    const auto elapsed = scaled > start ? scaled - start : 0;
+    instant->processTime = elapsed / 1000ULL;
+    instant->processTimeCounter = TicksFromNanos(elapsed, sceKernelGetTscFrequency());
+    const auto frequency = HostTscFrequency_nid_no_patch();
+    std::uint64_t now = 0;
+    std::uint64_t ticks = 0;
+    for (int attempt = 0; attempt < readAttempts; ++attempt) {
+        now = PausedRawMonotonicNanos();
+        ticks = sceKernelReadTsc();
+        if (PausedRawMonotonicNanos() - now <= closeReadNanos) break;
+    }
+    instant->tsc = now >= guestClockNanos ? ticks - TicksFromNanos(now - guestClockNanos, frequency) : ticks + TicksFromNanos(guestClockNanos - now, frequency);
 }
 
 static std::string DescribeCallSite(const void* caller) {
