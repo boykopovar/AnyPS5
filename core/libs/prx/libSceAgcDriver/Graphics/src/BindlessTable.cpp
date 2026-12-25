@@ -135,14 +135,13 @@ void BindlessTable::Publish(Recorder& recorder) {
         const auto commands = recorder.Commands(PassBreak::Upload);
         if (discardBatch != batch) {
             batchClearedSeen = false;
-            recorder.OnDiscard([this] {
+            recorder.OnDiscard([this, batch] {
                 std::lock_guard discardLock(mutex);
                 republish = true;
                 discardBatch = 0u;
-                if (std::exchange(batchClearedSeen, false)) {
-                    std::lock_guard ringLock(rings->mutex);
-                    rings->clearSeen = true;
-                }
+                std::lock_guard ringLock(rings->mutex);
+                std::erase_if(rings->batches, [&](const auto& entry) { return entry.second == batch; });
+                if (std::exchange(batchClearedSeen, false)) rings->clearSeen = true;
             });
             discardBatch = batch;
         }
@@ -314,6 +313,7 @@ BindlessTable::Counts BindlessTable::Totals() const {
         counts.misses = rings->written;
         counts.dropped = rings->dropped;
         counts.lateMisses = rings->lateMisses;
+        counts.pendingRings = rings->batches.size();
     }
     counts.entries = keys.Entries();
     counts.buckets = keys.Buckets();

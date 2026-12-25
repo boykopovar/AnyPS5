@@ -1294,6 +1294,23 @@ public:
         return armed;
     }
 
+    std::uintptr_t Extent(std::uintptr_t address, std::uintptr_t limit, bool* armed) {
+        const std::lock_guard lock(_lock);
+        reconcile();
+        auto run = _armed.upper_bound(address);
+        if (run != _armed.begin() && std::prev(run)->second.end > address) --run;
+        while (run != _armed.end() && run->second.open) ++run;
+        *armed = run != _armed.end() && run->first <= address;
+        if (!*armed) return run == _armed.end() ? limit : std::min(limit, run->first);
+        auto stop = run->second.end;
+        for (++run; run != _armed.end() && run->first == stop && !run->second.open; ++run) stop = run->second.end;
+        return std::min(limit, stop);
+    }
+
+    std::uint64_t Changes() const {
+        return _changes.load(std::memory_order_acquire);
+    }
+
     bool Armed(std::uintptr_t begin, std::uintptr_t end) {
         const std::lock_guard lock(_lock);
         reconcile();
@@ -3012,7 +3029,9 @@ public:
             _alreadyArmed.fetch_add(1, std::memory_order_relaxed);
             return (last - first) / PageBytes;
         }
-        for (const auto& [gapBegin, gapEnd] : unarmedGaps(first, last, armed)) {
+        const auto gaps = unarmedGaps(first, last, armed);
+        const auto hold = GuestArena::WindowsMappings::Get().HoldArming();
+        for (const auto& [gapBegin, gapEnd] : gaps) {
             for (auto cursor = gapBegin; cursor < gapEnd;) {
                 MEMORY_BASIC_INFORMATION memory{};
                 if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory)) break;
@@ -3066,6 +3085,22 @@ public:
         }
         if (cursor < last) gaps.emplace_back(cursor, last);
         return gaps;
+    }
+
+    std::uintptr_t Extent(std::uintptr_t address, std::uintptr_t limit, bool* armed) {
+        const std::lock_guard lock(_lock);
+        auto run = _armed.upper_bound(address);
+        if (run != _armed.begin() && std::prev(run)->second.end > address) --run;
+        while (run != _armed.end() && run->second.open) ++run;
+        *armed = run != _armed.end() && run->first <= address;
+        if (!*armed) return run == _armed.end() ? limit : std::min(limit, run->first);
+        auto stop = run->second.end;
+        for (++run; run != _armed.end() && run->first == stop && !run->second.open; ++run) stop = run->second.end;
+        return std::min(limit, stop);
+    }
+
+    std::uint64_t Changes() const {
+        return _changes.load(std::memory_order_acquire);
     }
 
     bool Armed(std::uintptr_t begin, std::uintptr_t end) {
@@ -3771,6 +3806,24 @@ bool GuestWriteWatchWritesArmed_nid_postfix(std::uintptr_t address, std::size_t 
     static_cast<void>(address);
     static_cast<void>(bytes);
     return false;
+#endif
+}
+
+std::uint64_t GuestWriteWatchWriteTrapChanges_nid_no_patch() {
+#if defined(APS5_WINDOWS_READ_TRAPS) || defined(APS5_LINUX_READ_TRAPS)
+    return WriteTraps::Get().Changes();
+#else
+    return 0;
+#endif
+}
+
+std::uintptr_t GuestWriteWatchWriteTrapExtent_nid_no_patch(std::uintptr_t address, std::uintptr_t limit, bool* armed) {
+    *armed = false;
+#if defined(APS5_WINDOWS_READ_TRAPS) || defined(APS5_LINUX_READ_TRAPS)
+    return address < limit && WriteTraps::Get().Active() ? WriteTraps::Get().Extent(address, limit, armed) : limit;
+#else
+    static_cast<void>(address);
+    return limit;
 #endif
 }
 

@@ -1161,6 +1161,7 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
             static_cast<void>(emit(PageRun{cursor, end, false, false}));
             return true;
         }
+        const auto trapChanges = GuestWriteWatch::GuestWriteWatchWriteTrapChanges_nid_no_patch();
         if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory)) return false;
         // Debug aid: APS5_TRACE_QUERY prints every 16th page query with its cost.
         static const bool traceQuery = std::getenv("APS5_TRACE_QUERY") != nullptr;
@@ -1173,22 +1174,36 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
         }
         const auto base = reinterpret_cast<std::uintptr_t>(memory.BaseAddress);
         if (memory.RegionSize > std::numeric_limits<std::uintptr_t>::max() - base || base + memory.RegionSize <= cursor) return false;
-        const auto regionEnd = base + memory.RegionSize;
+        auto regionEnd = base + memory.RegionSize;
+        auto recordBegin = base;
         std::uint32_t logicalProtection = memory.Protect;
-        GuestArena::GuestArenaProtection_nid_postfix(cursor, &logicalProtection);
+        bool trapped = false;
+        if (memory.State == MEM_COMMIT && memory.Protect == PAGE_READONLY && GuestWriteWatch::GuestWriteWatchWriteTrapsActive_nid_no_patch()) {
+            recordBegin = cursor & ~static_cast<std::uintptr_t>(PageBytes - 1);
+            regionEnd = GuestWriteWatch::GuestWriteWatchWriteTrapExtent_nid_no_patch(cursor, regionEnd, &trapped);
+            if (!trapped && GuestWriteWatch::GuestWriteWatchWriteTrapChanges_nid_no_patch() != trapChanges) continue;
+        }
+        if (trapped) logicalProtection = PAGE_READWRITE;
+        else GuestArena::GuestArenaProtection_nid_postfix(cursor, &logicalProtection);
         const auto protection = logicalProtection & 0xffu;
         const bool committed = memory.State == MEM_COMMIT && (memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
         const bool readable = committed && readableProtection(protection);
         const bool writable = readable && writableProtection(protection);
         const auto next = std::min(end, regionEnd);
         if ((memory.Protect & PAGE_GUARD) == 0 && !(memory.State == MEM_COMMIT && memory.Protect == PAGE_NOACCESS)) {
-            pages.record(base, regionEnd, readable, writable, generation, access);
+            pages.record(recordBegin, regionEnd, readable, writable, generation, access);
         }
         if (!emit(PageRun{cursor, next, readable, writable})) return true;
         cursor = next;
 #else
         const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
         const auto access = pages.accessSerial.load(std::memory_order_acquire);
+        const auto trapChanges = GuestWriteWatch::GuestWriteWatchWriteTrapChanges_nid_no_patch();
+        const auto applyTraps = [&](std::uintptr_t& next, bool readable, bool& writable) {
+            if (!readable || writable || !GuestWriteWatch::GuestWriteWatchWriteTrapsActive_nid_no_patch()) return true;
+            next = GuestWriteWatch::GuestWriteWatchWriteTrapExtent_nid_no_patch(cursor, next, &writable);
+            return writable || GuestWriteWatch::GuestWriteWatchWriteTrapChanges_nid_no_patch() == trapChanges;
+        };
         const auto recordRun = [&](std::uintptr_t next, bool readable, bool writable) {
             constexpr auto mask = static_cast<std::uintptr_t>(PageBytes - 1);
             pages.record(cursor & ~mask, (next + mask) & ~mask, readable, writable, generation, access);
@@ -1208,8 +1223,9 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
                     continue;
                 }
                 const bool readable = (query.vma_flags & PROCMAP_QUERY_VMA_READABLE) != 0;
-                const bool writable = readable && (query.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) != 0;
+                bool writable = readable && (query.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) != 0;
                 auto next = std::min<std::uintptr_t>(end, query.vma_end);
+                if (!applyTraps(next, readable, writable)) continue;
 #if defined(__linux__)
                 if (readable || !readTrapped(cursor, next)) recordRun(next, readable, writable);
 #else
@@ -1275,6 +1291,7 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
             continue;
         }
         auto next = std::min(end, run.last);
+        if (!applyTraps(next, run.readable, run.writable)) continue;
 #if defined(__linux__)
         if (run.readable || !readTrapped(cursor, next)) recordRun(next, run.readable, run.writable);
 #else

@@ -230,6 +230,53 @@ void CheckReadArmRace() {
     std::printf("read and arm race: %d read traps taken while another thread armed the page, no armed run left over a writable page\n", taken);
 }
 
+void CheckBlockArmRace() {
+    GuestArena::GuestArenaSetArmGate_nid_no_patch([] { return true; });
+    struct Gate {
+        ~Gate() { GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr); }
+    } gate;
+    Region region(Block);
+    const auto collect = [&] {
+        std::array<void*, 16> pages{};
+        std::size_t count = pages.size();
+        Require(GuestArena::GuestArenaCollectWrites_nid_postfix(region.Address(), Block, pages.data(), &count, true), "a private block was not collected");
+        return count;
+    };
+    const auto settle = [&] {
+        GuestWriteWatchDisarmWrites_nid_postfix(region.Address(), Block);
+        GuestArena::GuestArenaSetProtection_nid_postfix(region.Address(), Block, PAGE_READWRITE);
+        static_cast<void>(collect());
+        for (int walk = 0; walk < 2; ++walk) Require(collect() == 0u, "a clean private block reported writes");
+        Require(Protection(region.base) == PAGE_READWRITE, "a private block was armed before its last clean walk");
+    };
+    settle();
+    static_cast<void>(collect());
+    Require(Protection(region.base) == PAGE_READONLY, "a clean private block was not armed");
+    Require(GuestWriteWatchArmWrites_nid_postfix(region.Address(5), Page) == 0u, "a page of a block armed for write collection was armed again");
+    Require(Protection(region.base) == PAGE_READONLY, "a refused arm opened a block armed for write collection");
+    for (int round = 0; round < 4000; ++round) {
+        settle();
+        std::atomic<int> ready{0};
+        const auto meet = [&] {
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (ready.load(std::memory_order_acquire) != 2) {}
+        };
+        std::thread walker([&] {
+            meet();
+            static_cast<void>(collect());
+        });
+        meet();
+        static_cast<void>(GuestWriteWatchArmWrites_nid_postfix(region.Address(5), Page));
+        walker.join();
+        const bool trapped = GuestWriteWatchWritesArmed_nid_postfix(region.Address(5), Page);
+        const bool block = Protection(region.base) == PAGE_READONLY;
+        Require(!trapped || !block, "a page and the block around it were armed by both write trackers in round " + std::to_string(round));
+        const auto before = notices.load();
+        region.base[5 * Page] = static_cast<std::uint8_t>(round);
+        Require(notices.load() == before + (trapped ? 1u : 0u), "a store to a trapped page beside a block arm pushed no notice");
+    }
+}
+
 void CheckReadTrap() {
     Region region(Block);
     Require(GuestWriteWatchArmWrites_nid_postfix(region.Address(), Page) == 1u, "a page was not armed");
@@ -441,6 +488,7 @@ int main(int argc, char** argv) {
         else if (mode == "host") CheckHostWrite();
         else if (mode == "readtrap") CheckReadTrap();
         else if (mode == "readarmrace") CheckReadArmRace();
+        else if (mode == "blockarmrace") CheckBlockArmRace();
         else if (mode == "import") CheckImport();
         else if (mode == "reset") CheckReset();
         else if (mode == "refused") CheckRefused();

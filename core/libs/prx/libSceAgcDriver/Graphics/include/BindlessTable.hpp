@@ -72,6 +72,7 @@ public:
         std::uint64_t retired = 0;
         std::uint64_t seenClears = 0;
         std::uint64_t lateMisses = 0;
+        std::uint64_t pendingRings = 0;
         std::uint32_t entries = 0;
         std::uint32_t buckets = 0;
     };

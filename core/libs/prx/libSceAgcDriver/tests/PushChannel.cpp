@@ -1,5 +1,7 @@
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PushChannel.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -153,6 +155,30 @@ bool hostStackTests() {
     return true;
 }
 
+bool mixedAccessTests() {
+    constexpr std::size_t Page = 4096u;
+    if (!GuestWriteWatch::GuestWriteWatchWriteTrapsAvailable_nid_postfix()) return false;
+    for (const bool trappedFirst : {true, false}) {
+        auto* base = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(Block, Block));
+        Require(base != nullptr, "cannot reserve guest memory");
+        const auto address = reinterpret_cast<std::uintptr_t>(base);
+        GuestArena::GuestArenaCommit_nid_postfix(base, Block, 0x04u, Block);
+        GuestArena::GuestArenaSetProtection_nid_postfix(address + Page, Page, 0x02u);
+        for (const std::size_t page : {0u, 2u}) Require(GuestWriteWatch::GuestWriteWatchArmWrites_nid_postfix(address + page * Page, Page) == 1u, "a page beside a read-only page was not armed");
+        const auto writable = [&](std::size_t page) { return AgcDriver::GuestMemory::Accessible(base + page * Page, Page, true); };
+        if (trappedFirst) Require(writable(0u), "an armed page beside a read-only page reads as not writable");
+        Require(!writable(1u), "a read-only page between two armed pages reads as writable");
+        Require(writable(0u) && writable(2u), "a read-only page between two armed pages made them read as not writable");
+        Require(!AgcDriver::GuestMemory::Accessible(base, 3u * Page, true) && AgcDriver::GuestMemory::Accessible(base, 3u * Page), "a range over armed and read-only pages has the wrong access");
+        base[2u * Page] = 1u;
+        Require(writable(2u) && !writable(1u), "a fired page changed the access of its read-only neighbour");
+        GuestWriteWatch::GuestWriteWatchDisarmWrites_nid_postfix(address, Block);
+        GuestArena::GuestArenaReset_nid_postfix(base, Block);
+        GuestArena::GuestArenaRelease_nid_postfix(base, Block);
+    }
+    return true;
+}
+
 void blockIndexTests() {
     PushBlockIndex<int> index;
     const int first = 1;
@@ -183,8 +209,9 @@ int main() {
         fanOutTests();
         coverageTests();
         blockIndexTests();
+        const bool mixed = mixedAccessTests();
         const bool stack = hostStackTests();
-        std::cout << "push channel tests passed" << (stack ? "" : " (the calling thread's stack is outside the guest window)") << "\n";
+        std::cout << "push channel tests passed" << (stack ? "" : " (the calling thread's stack is outside the guest window)") << (mixed ? "" : " (write traps are not available)") << "\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

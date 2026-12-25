@@ -368,6 +368,10 @@ public:
         writeNotice.store(notice, std::memory_order_release);
     }
 
+    auto HoldArming() {
+        return std::unique_lock(mutex);
+    }
+
     bool NoticeArmed(std::uintptr_t address, std::size_t bytes) {
         if (bytes == 0) return false;
         std::lock_guard lock(mutex);

@@ -53,6 +53,8 @@ void GuestWriteWatchOpenWriteTraps_nid_postfix(std::uintptr_t address, std::size
 void GuestWriteWatchSetWriteTrapSink_nid_postfix(void (*sink)(std::uintptr_t begin, std::uintptr_t end, unsigned reason));
 void GuestWriteWatchWriteTrapCounts_nid_postfix(std::uint64_t* fired, std::uint64_t* nanoseconds, std::uint64_t* armedPages, std::uint64_t* hostOpened, std::uint64_t* rearms);
 bool GuestWriteWatchWriteTrapsActive_nid_no_patch();
+std::uint64_t GuestWriteWatchWriteTrapChanges_nid_no_patch();
+std::uintptr_t GuestWriteWatchWriteTrapExtent_nid_no_patch(std::uintptr_t address, std::uintptr_t limit, bool* armed);
 int GuestWriteWatchBeginQuietWrite_nid_no_patch(const void* pointer, std::size_t bytes);
 void GuestWriteWatchEndQuietWrite_nid_no_patch(int slot);
 void GuestWriteWatchWriteTrapState_nid_no_patch(bool* installed, bool* everArmed, std::size_t* registered, std::size_t* quiet);

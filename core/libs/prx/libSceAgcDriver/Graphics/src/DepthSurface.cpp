@@ -5240,7 +5240,10 @@ void RequireNoResidentDepthRead_nid_no_patch(std::uint64_t address, std::size_t 
     for (const auto& range : depthGuards()) {
         if (!overlaps(range) || !range.active->load(std::memory_order_acquire)) continue;
         const bool replaced = cause == DepthReadCause::Attachment || cause == DepthReadCause::Write || (cause == DepthReadCause::Reuse && std::ranges::find(tookGuest, range.active) != tookGuest.end());
-        if (replaced || !range.hostEverWritten->load(std::memory_order_acquire)) range.active->store(false, std::memory_order_release);
+        if (replaced || !range.hostEverWritten->load(std::memory_order_acquire)) {
+            range.active->store(false, std::memory_order_release);
+            PushChannel::NoteProducerWrite(range.address, range.address + range.bytes, nullptr);
+        }
     }
     const auto removed = std::erase_if(depthGuards(), [](const auto& range) { return !range.active->load(std::memory_order_acquire); });
     publishDepthGuards(removed != 0);
@@ -5332,6 +5335,7 @@ static std::size_t retireDepthOver(std::uintptr_t address, std::size_t bytes, bo
         if (retired) {
             range.active->store(false, std::memory_order_release);
             range.hostWritten->store(false, std::memory_order_release);
+            PushChannel::NoteProducerWrite(range.address, range.address + range.bytes, nullptr);
         }
     }
     const auto removed = std::erase_if(depthGuards(), [](const auto& range) { return !range.active->load(std::memory_order_acquire); });
