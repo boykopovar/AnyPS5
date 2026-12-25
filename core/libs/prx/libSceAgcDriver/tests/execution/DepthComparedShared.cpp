@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -497,6 +498,62 @@ void WriteBackRecorder(const Context& context, DirectMemory& memory, std::string
     Require(matches, "write-back snapshot did not contain both depth units");
 }
 
+std::uint64_t planeWrittenDuringStore = 0;
+std::array<std::byte, Page> bytesWrittenDuringStore{};
+
+void WritePageDuringStore(std::uint64_t address, std::size_t) {
+    if (address != planeWrittenDuringStore) return;
+    std::ranges::copy(bytesWrittenDuringStore, reinterpret_cast<std::byte*>(address + Bytes));
+    planeWrittenDuringStore = 0;
+}
+
+void WriteDuringStore(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, DirectMemory& depthMemory, DirectMemory& stencilMemory) {
+    for (const std::size_t unit : {0u, 1u}) {
+        depthMemory.FillUnit(unit, 1.0f);
+        stencilMemory.FillUnit(unit, 0.0f);
+    }
+    for (auto* memory : {&depthMemory, &stencilMemory}) {
+        Require(AgcDriver::GuestMemory::ImportWatched(memory->Address(), Bytes, [] { return true; }), "cannot mark the planes written during their store for comparison when shared");
+        memory->Share();
+        memory->CheckTracking("the shared plane written during its store");
+    }
+    alignas(256) std::array<std::byte, static_cast<std::size_t>(Width) * Height * 4> pixels{};
+    const DepthFastClearHarness::Surface surface{depthMemory.Address(), stencilMemory.Address(), 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, XorSwizzleMode(TextureTileMode::kZ64KBX)};
+    const auto draw = [&](const DepthFastClearHarness::DrawOptions& options) { return DepthFastClearHarness::Draw(device, shaders, surface, options, Extent, pixels); };
+    const auto stencil = [](VkCompareOp compare, VkStencilOp pass, std::uint32_t reference) { return VkStencilOpState{VK_STENCIL_OP_KEEP, pass, VK_STENCIL_OP_KEEP, compare, 0xffu, 0xffu, reference}; };
+    const auto store = [&](std::uint64_t plane, std::size_t bytes, const std::string& name) {
+        planeWrittenDuringStore = plane;
+        StorageTexture::SetStoreRoundTripHookForTest(&WritePageDuringStore);
+        const bool stored = !FlushDepthPlanes(plane, bytes).empty();
+        StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        device.WaitIdle();
+        Require(stored && std::exchange(planeWrittenDuringStore, 0) == 0, "the shared " + name + " plane was not stored through the CPU");
+        Require(std::memcmp(reinterpret_cast<const void*>(plane), bytesWrittenDuringStore.data(), Page) == 0, "a store of the shared " + name + " plane replaced what the guest wrote during it");
+    };
+    const auto drawBoth = [&](float depth, std::uint32_t reference) {
+        const auto passed = draw({.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .stencilTest = true, .stencil = stencil(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, reference), .minDepth = depth, .maxDepth = depth});
+        Require(passed == Width * Height, "a draw before the guest writes during the stores did not cover the planes");
+    };
+    drawBoth(0.25f, 0x2au);
+    for (const auto* memory : {&depthMemory, &stencilMemory}) FlushDepthPlanes(memory->Address(), Bytes);
+    device.WaitIdle();
+    drawBoth(0.5f, 0x18u);
+
+    std::ranges::fill(std::span(reinterpret_cast<float*>(bytesWrittenDuringStore.data()), Page / sizeof(float)), 0.75f);
+    store(depthMemory.Address(), Bytes, "depth");
+    auto passed = draw({.minDepth = 0.6f, .maxDepth = 0.6f});
+    Require(passed == Page / sizeof(float), "a draw at depth 0.6 passed LESS over " + std::to_string(passed) + " texels instead of those the guest wrote 0.75 into during the store");
+
+    bytesWrittenDuringStore.fill(std::byte{0x05});
+    store(stencilMemory.Address(), Block, "stencil");
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(stencilMemory.Address());
+    const auto kept = Width * Height - static_cast<std::uint32_t>(std::count(bytes, bytes + Block, std::uint8_t{0x18}));
+    Require(kept != 0 && kept <= Page, "the guest's page and the stored stencil do not make up the plane");
+    passed = draw({.depthTest = false, .stencilTest = true, .stencil = stencil(VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_KEEP, 0x05u)});
+    Require(passed == kept, "a draw found the stencil the guest wrote during the store in " + std::to_string(passed) + " texels instead of " + std::to_string(kept));
+    std::puts("guest writes into shared depth and stencil planes during their stores reach the depth surface");
+}
+
 }
 #endif
 
@@ -531,6 +588,10 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
         const auto shaders = DepthFastClearHarness::Compile(*device);
         if (mode == "--completion-unmap") {
             CompletionUnmap(*device, shaders, shared);
+            return 0;
+        }
+        if (mode == "--write-during-store") {
+            WriteDuringStore(*device, shaders, shared, owners);
             return 0;
         }
         if (mode == "--late-cpu-write") {
