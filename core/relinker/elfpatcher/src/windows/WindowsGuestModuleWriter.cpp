@@ -97,7 +97,7 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteWindows(const Relinker::GuestI
         relocations.push_back(rva);
     }
     for (const auto& header : guest.Headers) {
-        if (header.Type != 0x6474e550) continue;
+        if (header.Type != 0x6474e550 || header.FileSize == 0) continue;
         std::vector<std::uint8_t> metadata(4);
         Io::WriteU32(metadata, 0, image.GetRva(header.MappedAddress, header.FileSize));
         sections.push_back({".ehmeta", nextRva, SectionRead | 0x40u, std::move(metadata)});

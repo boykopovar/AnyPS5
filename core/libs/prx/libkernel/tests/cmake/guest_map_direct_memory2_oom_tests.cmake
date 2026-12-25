@@ -1,0 +1,7 @@
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test_executable(guest_map_direct_memory2_oom_tests ${LIBS_INCLUDE_DIR}/tests/GuestMapDirectMemory2Oom.cpp)
+    target_include_directories(guest_map_direct_memory2_oom_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_map_direct_memory2_oom_tests PRIVATE libkernel libc)
+    add_test(NAME guest_map_direct_memory2_oom COMMAND guest_map_direct_memory2_oom_tests)
+    set_tests_properties(guest_map_direct_memory2_oom PROPERTIES TIMEOUT 60)
+endif()
