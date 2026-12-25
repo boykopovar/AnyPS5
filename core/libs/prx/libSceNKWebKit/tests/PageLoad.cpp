@@ -5,6 +5,7 @@
 #include "prx/libSceNKWebKit/src/PageLoader.hpp"
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
+#include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 #include "prx/libc/include/General.hpp"
 #include "tests/ProcessParametersFixture.hpp"
 
@@ -1443,6 +1444,72 @@ void TestLoadsOfAClosedPage() {
         scene.Turn();
         Require(countDocuments() == before);
     }
+}
+
+std::vector<NKWebKit::WebCoreAbi::Document*> AllDocuments() {
+    using Traits = NKWebKit::Dom::DocumentsMapTraits;
+    const auto range = _ZN7WebCore8Document12allDocumentsEv();
+    std::vector<NKWebKit::WebCoreAbi::Document*> documents;
+    for (const auto* entry = range.begin.position; entry != range.end.position; ++entry)
+        if (!Traits::IsEmpty(*entry) && !Traits::IsDeleted(*entry)) documents.push_back(entry->document);
+    return documents;
+}
+
+std::string TitleElementOf(const NKWebKit::WebCoreAbi::Document& document) {
+    namespace Dom = NKWebKit::Dom;
+    for (const Dom::Node* node = document.firstChild; node; node = Dom::NextInTree(*node, nullptr))
+        if (Dom::HasElementName(*node, Dom::ElementName::HTML_title)) return NKWebKit::EncodeUtf8(Dom::UnitsOf(Dom::TextContent(*node, false).impl));
+    return "no title";
+}
+
+void TestDocumentsAProgramCanFind() {
+    const auto textOf = [](const NKWebKit::WtfAbi::String& string) { return NKWebKit::EncodeUtf8(NKWebKit::Dom::UnitsOf(string.impl)); };
+    const ProgramOf program(0x06000000);
+    Require(AllDocuments().empty());
+    {
+        Scene scene("the documents that a program can find");
+        Require(AllDocuments().empty());
+        LoadBytes(scene, "<title>caf\xe9</title><input autofocus>", "text/html", "latin1");
+        scene.Turn();
+        Require(AllDocuments().size() == 1);
+        auto* document = AllDocuments().front();
+        Require(TitleElementOf(*document) == "caf\xc3\xa9");
+        Require(textOf(_ZNK7WebCore8Document6domainEv(document)) == "example.test");
+        Require(textOf(_ZNK7WebCore8Document29originIdentifierForPasteboardEv(document)) == "https://example.test");
+        Require(textOf(_ZNK7WebCore8Document28characterSetWithUTF8FallbackEv(document)) == "windows-1252");
+        Require(textOf(_ZNK7WebCore8Document11contentTypeEv(document)) == "text/html");
+        const auto relative = NKWebKit::WtfAbi::MakeString(u"/x?\u00e9");
+        const auto url = _ZNK7WebCore8Document11completeURLERKN3WTF6StringENS_22ScriptExecutionContext9ForceUTF8E(document, &relative, false);
+        Require(NKWebKit::WtfAbi::EqualsLiteral(url.impl, "https://example.test/x?%E9"));
+        Require(Stopped([&] { _ZN7WebCore8Document13activeElementEv(document); }) == "WebCore::TreeScope::focusedElementInScope not implemented");
+        Require(Stopped([&] { _ZN7WebCore8Document19accessSVGExtensionsEv(document); }) == "WebCore::Page::isVisible not implemented");
+
+        LoadBytes(scene, "hello", "text/plain", nullptr);
+        scene.Turn();
+        Require(AllDocuments().size() == 1);
+        document = AllDocuments().front();
+        Require(TitleElementOf(*document) == "no title" && textOf(_ZNK7WebCore8Document11contentTypeEv(document)) == "text/plain");
+    }
+    RunUntilIdle();
+    Require(AllDocuments().empty());
+}
+
+void TestOriginOfALocalPage() {
+    const auto originAfter = [](void (APS5_VABI* set)(const void*, bool), bool value) {
+        Scene scene("the origin of a local page");
+        const void* preferences = WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page));
+        if (set) set(preferences, value);
+        scene.Load("x", "file:///app0/x.html");
+        scene.Turn();
+        if (set) set(preferences, !value);
+        const auto& origin = NKWebKit::Dom::SecurityOriginOf(*AllDocuments().front());
+        return NKWebKit::EncodeUtf8(NKWebKit::Dom::UnitsOf(_ZNK7WebCore14SecurityOrigin8toStringEv(&origin).impl));
+    };
+    const ProgramOf program(0x06000000);
+    Require(originAfter(nullptr, false) == "null");
+    Require(originAfter(&WKPreferencesSetFileAccessFromFileURLsAllowed, true) == "file://");
+    Require(originAfter(&WKPreferencesSetUniversalAccessFromFileURLsAllowed, true) == "file://");
+    Require(originAfter(&WKPreferencesSetWebSecurityEnabled, false) == "file://");
 }
 
 void TestContentsOfPlainText() {
@@ -3279,6 +3346,8 @@ int main() {
     TestBytesBeforeTheCommit();
     TestDocumentOfAClosedPage();
     TestLoadsOfAClosedPage();
+    TestDocumentsAProgramCanFind();
+    TestOriginOfALocalPage();
     TestContentsOfPlainText();
     TestTerminate();
     TestCallsWhileAPageWaitsForAProcess();

@@ -7188,10 +7188,6 @@ int APS5_VABI _ZN7WebCore30InspectorInstrumentationWebKit31shouldInterceptRespon
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore8Document13svgExtensionsEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore9FrameView18layoutViewportRectEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -19810,10 +19806,6 @@ int APS5_VABI _ZN7WebCore8Document11styleSheetsEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore8Document12allDocumentsEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore8Document12updateLayoutEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -19827,10 +19819,6 @@ int APS5_VABI _ZN7WebCore8Document13setDesignModeERKN3WTF6StringE() {
 }
 
 int APS5_VABI _ZN7WebCore8Document14implementationEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore8Document15allDocumentsMapEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -19874,10 +19862,6 @@ int APS5_VABI _ZN7WebCore8Document18registerCollectionERNS_14HTMLCollectionE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore8Document19accessSVGExtensionsEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore8Document19caretRangeFromPointEii() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -19910,10 +19894,6 @@ int APS5_VABI _ZN7WebCore8Document22scrollingElementForAPIEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore8Document24addMediaCanStartListenerERNS_21MediaCanStartListenerE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore8Document24createElementForBindingsERKN3WTF10AtomStringE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -19935,10 +19915,6 @@ int APS5_VABI _ZN7WebCore8Document26pageSizeAndMarginsInPixelsEiRNS_7IntSizeERiS
 }
 
 int APS5_VABI _ZN7WebCore8Document26textManipulationControllerEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore8Document27removeMediaCanStartListenerERNS_21MediaCanStartListenerE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -19995,10 +19971,6 @@ int APS5_VABI _ZN7WebCore8Document7pluginsEv() {
 }
 
 int APS5_VABI _ZN7WebCore8Document7scriptsEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore8Document8postTaskEONS_22ScriptExecutionContext4TaskE() {
     NotImplemented_nid_no_patch(__func__);
 }
 

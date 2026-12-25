@@ -154,6 +154,7 @@
 #include "prx/libSceNKWebKit/include/YarrRegularExpressionExports.hpp"
 #include "prx/libSceNKWebKit/include/EmptyLoaderErrorExports.hpp"
 #include "prx/libSceNKWebKit/include/AdClickAttributionExports.hpp"
+#include "prx/libSceNKWebKit/include/DocumentRegistryExports.hpp"
 #include "prx/libSceNKWebKit/include/DocumentStateExports.hpp"
 #include "prx/libSceNKWebKit/include/DocumentUrlExports.hpp"
 #include "prx/libSceNKWebKit/include/DomExports.hpp"
