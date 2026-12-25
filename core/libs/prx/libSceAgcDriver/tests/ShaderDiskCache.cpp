@@ -1072,6 +1072,7 @@ void verifyKeySensitivity() {
     changes("inlined span reads in two-lane modules", [](SampleRequest& sample) { sample.request.target.twoLaneSpanReadInline = true; });
     changes("unrolled address lookup exits", [](SampleRequest& sample) { sample.request.target.allowBdaLookupUnroll = true; });
     changes("NaN repairs kept inline", [](SampleRequest& sample) { sample.request.target.inlineNanRepairs = true; });
+    changes("native 64-bit shared memory atomics", [](SampleRequest& sample) { sample.request.target.sharedInt64Atomics = true; });
     changes("per-request GCN decoding enabled", [](SampleRequest& sample) { sample.request.gcnGuestShaders = true; });
     changes("the workgroup size limit", [](SampleRequest& sample) { sample.request.target.maxWorkgroupSize[2] = 128; });
     changes("the invocation limit", [](SampleRequest& sample) { sample.request.target.maxWorkgroupInvocations = 512; });

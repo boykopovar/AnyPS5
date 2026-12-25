@@ -3,6 +3,7 @@
 #include "PipelineSpecialization.hpp"
 #include "StencilReplay.hpp"
 #include "SpirvBackend/SpirvEmitterHelpers.hpp"
+#include "SpirvBackend/SpirvMemory/SpirvBufferAccess.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvTypes.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvConstants.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvDescriptors.hpp"
@@ -772,8 +773,12 @@ void DefineScratchPool(SpirvEmitterState& state) {
     state.module.AddAnnotation(spv::OpDecorate, state.scratchPoolVariable, spv::DecorationDescriptorSet, ScratchPoolDescriptorSet);
     state.module.AddAnnotation(spv::OpDecorate, state.scratchPoolVariable, spv::DecorationBinding, 0u);
     state.module.AddAnnotation(spv::OpDecorate, state.scratchPoolVariable, spv::DecorationCoherent);
-    state.scratchPoolSlotVariable = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassWorkgroup, TypeU32(state)), spv::StorageClassWorkgroup);
-    state.module.AddName(state.scratchPoolSlotVariable, "scratch_pool_slot");
+    if (state.requirements.ldsSharedInt64Atomics) {
+        state.scratchPoolSlotVariable = DefineWorkgroupU32Array(state, "scratch_pool_slot", 1u);
+    } else {
+        state.scratchPoolSlotVariable = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassWorkgroup, TypeU32(state)), spv::StorageClassWorkgroup);
+        state.module.AddName(state.scratchPoolSlotVariable, "scratch_pool_slot");
+    }
     if (state.spirvVersion >= 0x00010400u) {
         state.interfaceVariables.push_back(state.scratchPoolVariable);
         state.interfaceVariables.push_back(state.scratchPoolSlotVariable);

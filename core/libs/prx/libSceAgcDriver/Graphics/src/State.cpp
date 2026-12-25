@@ -2042,7 +2042,9 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     result.cullMode = ((raster & 1u) != 0 ? VK_CULL_MODE_FRONT_BIT : 0u) | ((raster & 2u) != 0 ? VK_CULL_MODE_BACK_BIT : 0u);
     if (result.rectList) result.cullMode = VK_CULL_MODE_NONE;
     result.polygonMode = decodePolygonMode(cx, raster, result, pointsOrLines);
-    if (result.polygonMode == VK_POLYGON_MODE_LINE) result.lineWidth = static_cast<float>(find(cx, 0x282)->second & 0xffffu) / 8.0f;
+    if (result.polygonMode == VK_POLYGON_MODE_LINE || DrawsLinePrimitives(result)) {
+        if (const auto line = find(cx, 0x282); line != cx.end()) result.lineWidth = static_cast<float>(line->second & 0xffffu) / 8.0f;
+    }
     if ((raster & 0x1800u) != 0 && result.depth) decodeDepthBias(cx, raster, result);
     result.frontFace = (raster & 4u) != 0 ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
     result.provokingVertexMode = (raster & (1u << 19u)) != 0 ? VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT : VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
@@ -2632,6 +2634,19 @@ ShaderRecompiler::RasterPrimitive RasterPrimitiveOf(const State& state) {
         case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: return ShaderRecompiler::RasterPrimitive::Line;
         default: return ShaderRecompiler::RasterPrimitive::Triangle;
     }
+}
+
+bool DrawsLinePrimitives(const State& state) {
+    return RasterPrimitiveOf(state) == ShaderRecompiler::RasterPrimitive::Line;
+}
+
+State TessellationCapturePass(const State& state) {
+    auto pass = state;
+    pass.stages.path = ShaderPath::Tessellation;
+    pass.stages.tessellationGeometry.reset();
+    pass.rasterizerDiscard = true;
+    pass.lineWidth = 1.0f;
+    return pass;
 }
 
 std::array<std::uint8_t, 8> ExportMappings(const State& state) {
