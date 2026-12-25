@@ -410,6 +410,7 @@ WorkingDirectory& Directories() {
     static auto* state = new WorkingDirectory;
     return *state;
 }
+thread_local const char* g_resolutionBase = nullptr;
 std::optional<std::filesystem::path> ProvidedPath(const WorkingDirectory& state, const std::vector<std::string>& names, const AliasState& aliases) {
     const auto relative = TrimSlashes(JoinNames(names).c_str());
     PathProvider provide = nullptr;
@@ -738,7 +739,7 @@ std::filesystem::path Resolve(WorkingDirectory& state, const char* path, const A
     if (std::filesystem::path input(text); input.has_root_name()) return PathOrRelinkedModule(input, module);
 #endif
     if (text.empty() || text.front() != '/') {
-        const auto current = state.current.lexically_relative(state.root).generic_string();
+        const auto current = g_resolutionBase ? std::string(g_resolutionBase) : state.current.lexically_relative(state.root).generic_string();
         text = (current == "." ? std::string() : current) + "/" + text;
     }
     std::vector<std::string> names;
@@ -1280,6 +1281,10 @@ extern "C" void BlockPathAlias_nid_no_patch(const char* guestPrefix) {
     std::erase_if(aliases.entries, [&](const auto& entry) { return SameName(entry.first, prefix); });
     std::erase_if(aliases.blocked, [&](const auto& entry) { return SameName(entry, prefix); });
     aliases.blocked.push_back(prefix);
+}
+
+extern "C" const char* SetResolutionBase_nid_no_patch(const char* base) noexcept {
+    return std::exchange(g_resolutionBase, base);
 }
 
 static std::filesystem::path ResolveLocked(const char* path, ModuleLookup module, bool archived) {
