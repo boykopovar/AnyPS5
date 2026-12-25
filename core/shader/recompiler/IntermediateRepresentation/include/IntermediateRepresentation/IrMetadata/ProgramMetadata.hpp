@@ -39,6 +39,7 @@ struct IrProgramMetadata {
     bool pixelIteratesSamples = false;
     bool barycentricEmulation = false;
     bool barycentricBuiltinsUnnormalized = false;
+    bool barycentricBuiltinsReadFragCoord = false;
     bool invalidatesCaches = false;
     std::vector<IrValue*> dynamicReads;
     std::vector<NanSpeculationCheck> nanSpeculationChecks;
@@ -64,6 +65,7 @@ struct IrProgramMetadata {
     bool splitState = false;
     std::vector<std::uint32_t> liftedOffsets;
     std::vector<std::uint32_t> liftedOffsetValues;
+    bool wholeWaveWorkgroup = false;
     std::uint32_t tessellationControlStride = 0;
     std::uint32_t tessellationPatchStride = 0;
     std::uint32_t tessellationGeometryItemDwords = 0;

@@ -68,6 +68,11 @@ void testFingerprints() {
     check(RegisterStateKey(queue, false, true, nullptr, &parts) != beforeRuntimeKey, "runtime-register mutation did not change the key");
     check(parts.userDataRegisters != beforeRuntimeMutation.userDataRegisters && parts.auxiliaryRegisters == beforeRuntimeMutation.auxiliaryRegisters && parts.stableRegisters == beforeRuntimeMutation.stableRegisters, "user-data register change was not isolated");
     queue = QueueState{};
+    queue.context[0x2d3] = 64;
+    const auto beforeAmplification = RegisterStateKey(queue);
+    queue.context[0x2d3] = 32;
+    check(RegisterStateKey(queue) != beforeAmplification, "a changed GE_NGG_SUBGRP_CNTL kept the draw key");
+    queue = QueueState{};
     auto reference = baselineRegisterStateKey(queue);
     auto tracked = RegisterStateKey(queue);
     const auto compare = [&] {
