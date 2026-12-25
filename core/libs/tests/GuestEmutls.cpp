@@ -28,6 +28,26 @@ static void Reject(F&& call, std::source_location location = std::source_locatio
     Require(rejected, location);
 }
 
+namespace {
+
+GuestEmutlsControl* DestructorControl = nullptr;
+std::byte* DestructorBlock = nullptr;
+std::atomic<bool> DestructorRan{false};
+std::atomic<bool> DestructorSawBlock{false};
+int ThreadAtexitModule = 0;
+
+// a guest thread_local destructor: the block must still be the thread's own, with its content, when it runs
+void APS5_VABI GuestDestructor(void* object) {
+    auto* bytes = static_cast<std::byte*>(object);
+    bool intact = bytes == DestructorBlock;
+    for (std::size_t i = 0; i < 16; ++i) intact = intact && bytes[i] == static_cast<std::byte>(0x30 + i);
+    intact = intact && __emutls_get_address_nid_postfix(DestructorControl) == object;
+    DestructorSawBlock.store(intact);
+    DestructorRan.store(true);
+}
+
+}
+
 int main() {
     std::array<std::byte, 32> initial{};
     for (std::size_t i = 0; i < initial.size(); ++i)
@@ -114,4 +134,16 @@ int main() {
         }
     });
     reverseOrder.join();
+
+    GuestEmutlsControl destructed{16, 16, 0, nullptr};
+    DestructorControl = &destructed;
+    std::thread destructors([&] {
+        auto* bytes = static_cast<std::byte*>(__emutls_get_address_nid_postfix(&destructed));
+        Require(bytes != nullptr);
+        for (std::size_t i = 0; i < 16; ++i) bytes[i] = static_cast<std::byte>(0x30 + i);
+        DestructorBlock = bytes;
+        Require(__cxa_thread_atexit_nid_postfix(GuestDestructor, bytes, &ThreadAtexitModule) == 0);
+    });
+    destructors.join();
+    Require(DestructorRan.load() && DestructorSawBlock.load());
 }
