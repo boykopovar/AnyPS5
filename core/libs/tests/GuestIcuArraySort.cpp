@@ -190,12 +190,16 @@ void TestGuardedArray() {
 
 void TestStableSortAcrossChunks() {
     std::vector<Item> items;
-    for (std::int32_t index = 0; index < 3000; ++index) items.push_back(Item{3000 - index, index});
+    for (std::int32_t index = 0; index < 3000; ++index) items.push_back(Item{index % 3, index});
+    std::vector<Item> expected;
+    for (std::int32_t key = 0; key < 3; ++key)
+        for (std::int32_t index = key; index < 3000; index += 3) expected.push_back(Item{key, index});
     std::int32_t status = 0;
     uprv_sortArray_nid_postfix(items.data(), static_cast<std::int32_t>(items.size()), sizeof(Item), CompareKeys, nullptr, 1, &status);
     Require(status == 0, "sortArray chunks: a valid call succeeds");
     for (std::size_t index = 0; index < items.size(); ++index)
-        Require(items[index].key == static_cast<std::int32_t>(index) + 1, "sortArray chunks: keys are ordered after chunked shifts");
+        Require(items[index].key == expected[index].key && items[index].tag == expected[index].tag,
+                "sortArray chunks: duplicate keys keep their order and the tag payload survives chunked shifts");
 }
 
 }
