@@ -2017,6 +2017,10 @@ static void CheckRecvmsgStreamNameSkip() {
     Require(sceNetGetsockname(datagramReceiver, datagramAddress.data(), &datagramSize) == 0);
     Require(sceNetSetsockopt(datagramReceiver, 0xffff, 0x1200, &nonblocking, sizeof(nonblocking)) == 0);
     Require(sceNetSendto(datagramSender, payload, sizeof(payload), 0, datagramAddress.data(), datagramAddress.size()) == sizeof(payload));
+    char peeked[sizeof(payload)]{};
+    const auto datagramDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (sceNetRecv(datagramReceiver, peeked, sizeof(peeked), 2) != static_cast<std::int64_t>(sizeof(payload)) && std::chrono::steady_clock::now() < datagramDeadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     NetMsghdr datagramMessage{name, 16, vectors, 1, nullptr, 0, -1};
     Require(Failed(sceNetRecvmsg(datagramReceiver, &datagramMessage, 0), 14));
     Require(datagramMessage.name_length == 16 && datagramMessage.flags == -1);

@@ -178,6 +178,7 @@ struct SpirvEmitterState {
     bool bdaSpanReadInline = false;
     std::uint32_t splitWaves = 1;
     bool allowBdaLookupUnroll = false;
+    bool inlineNanRepairs = false;
     std::uint32_t spannedExchangeVariable = 0;
     std::uint32_t condxchgScratchVariable = 0;
     std::uint32_t condxchgBaseVariable = 0;
@@ -189,6 +190,7 @@ struct SpirvEmitterState {
     bool depthRangeRemap = false;
     std::uint32_t depthRemapClipIndex = 0;
     bool registrationModules = false;
+    bool runtimeImageHeaps = false;
     bool fragmentDescriptorSet = false;
     bool float16DenormPreserve = false;
     bool robustBufferAccess2 = false;
