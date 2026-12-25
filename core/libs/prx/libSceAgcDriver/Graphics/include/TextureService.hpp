@@ -200,7 +200,7 @@ public:
 
 private:
     enum class TableState { Queued, Reading, Prepared, Done };
-    enum class InstallPhase { Tables, Misses, OwnSamplers, OtherSamplers };
+    enum class InstallPhase { Tables, Misses, Samplers };
     struct Tracked {
         std::uint64_t id = 0;
         BindlessTableRegistration registration;
@@ -227,7 +227,6 @@ private:
         std::uint64_t perUseEpoch = ~std::uint64_t{0};
         std::vector<BindlessUse> keyUses;
         std::uint64_t samplerEpoch = ~std::uint64_t{0};
-        std::optional<std::uint64_t> partialSamplerSurfaceEpoch;
     };
     struct TableReadJob {
         std::uint64_t id;
@@ -255,7 +254,10 @@ private:
         std::size_t operator()(const DeviceImageKeys::Key& key) const noexcept;
     };
     using Lock = std::unique_lock<std::mutex>;
-    using SamplerVariants = std::map<std::pair<std::uint64_t, std::uint32_t>, std::size_t>;
+    struct SamplerHalves {
+        std::set<DeviceImageKeys::Key> keys;
+        bool imagesResident = true;
+    };
 
     void workerLoop();
     TableReadJob beginRead(Tracked& tracked);
@@ -291,12 +293,7 @@ private:
     void redecode(Tracked& table, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
     void completeSamplers(Tracked& table, Recorder& recorder, Lock& lock, bool afterMisses);
-    bool commitSamplers(const std::set<DeviceImageKeys::Key>& keys, InstallPhase installPhase, const Tracked* primed, Recorder& recorder, Lock& lock);
-    std::set<DeviceImageKeys::Key> samplerKeys(const Tracked& table) const;
-    std::optional<std::set<DeviceImageKeys::Key>> ownSamplerKeys(const Tracked& table) const;
-    SamplerVariants::iterator variantOf(const DeviceImageKeys::Key& key, const DeviceImageValue& value);
-    void holdVariant(SamplerVariants::iterator variant);
-    void releaseVariant(SamplerVariants::iterator variant);
+    SamplerHalves samplerHalves(const Tracked& table) const;
     void revalidateServed(Tracked& table, Recorder& recorder, Lock& lock);
     void resolveMisses(Recorder& recorder, Lock& lock);
     void commitMisses(Recorder& recorder, Lock& lock, bool background);
@@ -336,7 +333,6 @@ private:
     std::span<const BindlessPrepared> installing;
     std::set<DeviceImageKeys::Key> perUseKeys;
     std::set<DeviceImageKeys::Key> permanentRefusals;
-    SamplerVariants samplerVariants;
     std::set<std::string> reportedReasons;
     std::vector<std::string> rejections;
     std::map<DeviceImageKeys::Key, std::uint32_t> rejectionIndex;

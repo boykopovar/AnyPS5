@@ -1652,7 +1652,7 @@ void samplerLazyTests(const Device& device) {
     reader.Read("lazy first touch", 0x1201u);
     reader.missing.clear();
     service.Serve(served, recorder);
-    Require(service.Totals().misses == 8u && service.Totals().entries == 8u + 2u * 2u, "lazy mode did not fill 8 image halves and the sampler halves of 2 variants after one miss each: " + std::to_string(service.Totals().misses) + " misses, " + std::to_string(service.Totals().entries) + " entries");
+    Require(service.Totals().misses == 8u && service.Totals().entries == 8u + 3u, "lazy mode did not fill 8 image halves and the 3 sampler halves they were read with after one miss each: " + std::to_string(service.Totals().misses) + " misses, " + std::to_string(service.Totals().entries) + " entries");
     for (std::uint32_t record = 0; record < 8u; ++record) Require(reader.Expected(record) != 0u, "lazy mode left record " + std::to_string(record) + " without a half");
     const auto misses = fixture.table->Totals().misses;
     reader.Read("lazy after the fill", 0x1202u);
@@ -1871,7 +1871,7 @@ void samplerEvictionTests(const Device& device) {
         Advance(recorder);
         for (std::uint32_t record = 110u; record < 114u; ++record) fixture.memory->Unmap(fixture.resolver->Surface(fixture.records[record].image), TextureService::PageBytes);
         service.Revalidate(recorder);
-        const std::array<std::uint64_t, 2> both{served[0], service.Register(fixture.PairRegistration(200u, 4u, 100u, 45u))};
+        const std::array<std::uint64_t, 2> both{served[0], service.Register(fixture.PairRegistration(200u, 4u, 100u, 52u))};
         service.Serve(both, recorder);
         std::uint32_t left = 0;
         for (std::uint32_t sampler = 30u; sampler < 38u; ++sampler) left += service.Find(Fixture::SamplerHalf(Abi::SamplerVariant::Compare, sampler)).has_value() ? 1u : 0u;
@@ -2629,14 +2629,16 @@ void splitLateVariantTests(const Device& device) {
     options.worker = false;
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
-    const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, 20u, 0u, 6u))};
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, 16u, 0u, 6u))};
     service.Serve(served, recorder);
-    dispatchOwnSamplers(fixture, recorder, 300u, 4u, 40u, 0x1851u);
+    dispatchOwnSamplers(fixture, recorder, 300u, 8u, 40u, 0x1851u);
     fixture.resolver->variants[image] = Abi::SamplerVariant::Compare;
+    const auto evicted = service.Totals().evicted;
     service.Serve(served, recorder);
-    Require(service.Totals().misses == 4u && service.Totals().queued != 0u, "the misses did not fill the key table before the served image changed its variant");
+    Require(service.Totals().evicted - evicted == 6u, "6 sampler halves in a full key table evicted " + std::to_string(service.Totals().evicted - evicted) + " entries");
+    Require(service.Totals().misses == 8u && service.Totals().queued != 0u, "the misses did not fill the key table before the served image changed its variant");
     Require(service.Totals().onDemandTables == 0u, "misses of the same pass put a table on demand whose image changed its variant after them");
-    Require(missingHalves(fixture, service, 0u, 20u, 0u, 6u) == 0u && missingHalves(fixture, service, 0u, 0u, 0u, 6u, Abi::SamplerVariant::Compare) == 0u, "a served table was left without the sampler halves of its image's new variant");
+    Require(missingHalves(fixture, service, 0u, 16u, 0u, 6u) == 0u && missingHalves(fixture, service, 0u, 0u, 0u, 6u, Abi::SamplerVariant::Compare) == 0u, "a served table was left without the sampler halves of its image's new variant");
     sampleRecords(fixture, 0u, Fixture::Records);
     PairReader reader(fixture, service, recorder, 8u);
     for (std::uint32_t record = 0; record < 8u; ++record) reader.Choose(record, record % 6u);
@@ -2667,16 +2669,16 @@ void splitForeignVariantTests(const Device& device) {
         const auto compare = service.Register(fixture.PairRegistration(100u, 4u, 20u, 1u));
         const std::array<std::uint64_t, 2> two{plain, compare};
         service.Serve(two, recorder);
-        Require(service.Totals().entries == 30u, "two tables of different variants did not get the sampler halves of both while there was room: " + std::to_string(service.Totals().entries) + " entries");
+        Require(service.Totals().entries == 25u, "two tables of different variants did not get exactly the sampler halves of their own images' variants: " + std::to_string(service.Totals().entries) + " entries");
         const std::array<std::uint64_t, 3> three{plain, compare, service.Register(fixture.PairRegistration(200u, 7u, 0u, 4u))};
         service.Serve(three, recorder);
         Require(service.Totals().onDemandTables == 0u, "sampler halves of a variant that no image of their table has put a table on demand");
         Require(missingHalves(fixture, service, 0u, 16u, 0u, 4u) == 0u && missingHalves(fixture, service, 200u, 7u, 0u, 4u) == 0u && missingHalves(fixture, service, 100u, 4u, 20u, 1u, Abi::SamplerVariant::Compare) == 0u, "three tables whose own halves fill the key table exactly were not all whole");
         dispatchPairs(fixture, recorder, 200u, 7u, 3u, 0x1861u);
-        Require(wrongPairs(fixture, service, 200u, 7u, 3u) == 0u, "a table did not read its pairs after halves of another variant gave way");
+        Require(wrongPairs(fixture, service, 200u, 7u, 3u) == 0u, "a table did not read its pairs beside images of another variant");
         recorder.FlushDeferredReleases();
     }
-    std::cout << "variants of other tables: their sampler halves are taken while there is room, give way first and do not count for the largest table\n";
+    std::cout << "variants of other tables: a table takes no sampler halves for them and they do not count for the largest table\n";
 }
 
 void splitNamedMissTests(const Device& device) {
@@ -2687,14 +2689,19 @@ void splitNamedMissTests(const Device& device) {
     options.worker = false;
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> other{service.Register(fixture.PairRegistration(0u, 1u, 10u, 2u))};
+    const std::array<std::uint64_t, 1> wide{service.Register(fixture.PairRegistration(0u, 28u, 0u, 4u))};
     const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, 28u, 0u, 3u))};
+    service.Serve(other, recorder);
+    Advance(recorder);
+    service.Serve(wide, recorder);
+    Require(missingHalves(fixture, service, 0u, 28u, 0u, 4u) == 0u && missingHalves(fixture, service, 0u, 0u, 10u, 2u) == 2u, "the wide table did not take the place of the other table's sampler halves");
     service.Serve(served, recorder);
     dispatchOwnSamplers(fixture, recorder, 0u, 2u, 10u, 0x1871u);
-    static_cast<void>(service.Register(fixture.PairRegistration(200u, 1u, 10u, 2u)));
     const auto before = service.Totals();
     service.Serve(served, recorder);
     const auto after = service.Totals();
-    Require(after.misses - before.misses == 2u && after.created - before.created == 1u && after.evicted == before.evicted, "one missed sampler half took the place of another that was missed in the same pass");
+    Require(after.misses - before.misses == 2u && after.created - before.created == 1u && after.evicted - before.evicted == 1u, "one missed sampler half took the place of another that was missed in the same pass");
     Require(after.onDemandTables == 0u && missingHalves(fixture, service, 0u, 28u, 0u, 3u) == 0u && missingHalves(fixture, service, 0u, 0u, 10u, 2u) == 1u, "two missed sampler halves did not leave one resident beside the whole served table");
     recorder.FlushDeferredReleases();
     std::cout << "missed sampler halves that another table registers: they do not evict each other within one pass\n";
@@ -2778,8 +2785,7 @@ void splitRewrittenVariantTests(const Device& device) {
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
     const std::array<std::uint64_t, 2> served{service.Register(fixture.PairRegistration(0u, 20u, 0u, 4u)), service.Register(fixture.PairRegistration(100u, 4u, 20u, 1u))};
     service.Serve(served, recorder);
-    service.Serve(served, recorder);
-    Require(service.Totals().entries == 32u && missingHalves(fixture, service, 0u, 0u, 0u, 4u, Abi::SamplerVariant::Compare) == 1u, "the key table did not run out of room among the sampler halves of the other table's variant");
+    Require(missingHalves(fixture, service, 0u, 0u, 0u, 4u, Abi::SamplerVariant::Compare) == 4u, "a table got sampler halves of a variant none of its images has");
     fixture.records[5] = fixture.records[100];
     fixture.write(5u, true);
     service.Serve(served, recorder);
@@ -2789,26 +2795,183 @@ void splitRewrittenVariantTests(const Device& device) {
     std::cout << "rewritten record: the sampler halves of a variant the table did not have before are completed\n";
 }
 
-void splitLateNeighbourTests(const Device& device) {
-    Fixture fixture(device, 64u, 64u);
-    const auto image = fixture.records[102u].image;
-    fixture.resolver->dcc = {image};
+void otherVariantHeapTests(const Device& device) {
+    Fixture fixture(device);
+    for (std::uint32_t record = 100u; record < 104u; ++record) fixture.resolver->variants[fixture.records[record].image] = Abi::SamplerVariant::Compare;
     Recorder recorder(fixture.context, device.Timeline());
     recorder.Activate();
     TextureService::Options options;
     options.worker = false;
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
-    const std::array<std::uint64_t, 2> served{service.Register(fixture.PairRegistration(0u, 16u, 0u, 4u)), service.Register(fixture.PairRegistration(100u, 4u, 20u, 2u))};
-    service.Serve(served, recorder);
-    dispatchOwnSamplers(fixture, recorder, 300u, 4u, 40u, 0x1891u);
-    fixture.resolver->variants[image] = Abi::SamplerVariant::Compare;
-    service.Serve(served, recorder);
-    Require(service.Totals().onDemandTables == 0u && missingHalves(fixture, service, 0u, 16u, 0u, 4u) == 0u && missingHalves(fixture, service, 100u, 4u, 20u, 2u) == 0u, "a late variant took a half of the served tables");
-    Require(missingHalves(fixture, service, 0u, 0u, 0u, 4u, Abi::SamplerVariant::Compare) == 4u, "sampler halves of another table's variant took the place of misses of the same pass");
-    Require(missingHalves(fixture, service, 0u, 0u, 20u, 2u, Abi::SamplerVariant::Compare) == 0u, "a table did not get the sampler halves of its image's new variant after another table found no room for them");
+    const std::array<std::uint64_t, 1> idle{service.Register(fixture.PairRegistration(100u, 4u, 50u, 1u))};
+    service.Serve(idle, recorder);
+    Advance(recorder);
+    const auto table = service.Register(fixture.PairRegistration(0u, 4u, 0u, 30u));
+    const std::array<std::uint64_t, 1> alone{table};
+    service.Serve(alone, recorder);
+    const std::array<std::uint64_t, 2> both{table, service.Register(fixture.PairRegistration(200u, 4u, 100u, 10u))};
+    try {
+        service.Serve(both, recorder);
+    } catch (const std::exception& error) {
+        throw std::runtime_error(std::string("sampler halves of a variant that only an idle image has made a serve fail: ") + error.what());
+    }
+    Require(missingHalves(fixture, service, 0u, 4u, 0u, 30u) == 0u && missingHalves(fixture, service, 200u, 4u, 100u, 10u) == 0u, "two tables that fit the sampler heap were not whole beside an idle image of another variant");
+    recorder.Sync();
     recorder.FlushDeferredReleases();
-    std::cout << "late variant of the second table: its sampler halves find room that the first table's optional ones do not\n";
+    std::cout << "sampler heap: an idle image of another variant takes no sampler slots for the served tables\n";
+}
+
+void splitAbsentImagesTests(const Device& device) {
+    Fixture fixture(device, 64u, 64u);
+    for (std::uint32_t record = 0; record < 10u; ++record) fixture.resolver->variants[fixture.records[record].image] = Abi::SamplerVariant::Compare;
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto large = service.Register(fixture.PairRegistration(0u, 20u, 0u, 2u));
+    const auto small = service.Register(fixture.PairRegistration(100u, 4u, 20u, 4u));
+    const std::array<std::uint64_t, 1> first{large};
+    const std::array<std::uint64_t, 1> second{small};
+    const std::array<std::uint64_t, 2> both{large, small};
+    for (std::uint32_t round = 0; round < 3u; ++round) {
+        service.Serve(first, recorder);
+        service.Serve(second, recorder);
+        service.Serve(first, recorder);
+        service.Serve(both, recorder);
+        Require(service.Totals().onDemandTables == 0u, "two tables that fill the key table exactly put one on demand in round " + std::to_string(round));
+        Require(missingHalves(fixture, service, 0u, 20u, 0u, 2u) == 0u && missingHalves(fixture, service, 0u, 0u, 0u, 2u, Abi::SamplerVariant::Compare) == 0u && missingHalves(fixture, service, 100u, 4u, 20u, 4u) == 0u, "two tables that fill the key table exactly were not both whole");
+    }
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+    std::cout << "tables served together after one lost its images: both whole in an exactly full key table\n";
+}
+
+void splitUnservedImagesTests(const Device& device) {
+    Fixture fixture(device, 64u, 64u);
+    for (std::uint32_t record = 100u; record < 104u; ++record) fixture.resolver->variants[fixture.records[record].image] = Abi::SamplerVariant::Compare;
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> earlier{service.Register(fixture.PairRegistration(200u, 6u, 0u, 1u))};
+    const std::array<std::uint64_t, 2> served{service.Register(fixture.PairRegistration(0u, 16u, 0u, 4u)), service.Register(fixture.PairRegistration(100u, 4u, 20u, 1u))};
+    service.Serve(earlier, recorder);
+    service.Serve(served, recorder);
+    Require(missingHalves(fixture, service, 0u, 16u, 0u, 4u) == 0u && missingHalves(fixture, service, 100u, 4u, 20u, 1u, Abi::SamplerVariant::Compare) == 0u, "the served tables were not whole");
+    Require(service.Totals().evicted == 0u && missingHalves(fixture, service, 200u, 6u, 0u, 1u) == 0u, "sampler halves of another table's variant evicted " + std::to_string(service.Totals().evicted) + " halves of a table served earlier in the batch");
+    Require(service.Totals().entries == 31u, "served tables got sampler halves that none of their images reads: " + std::to_string(service.Totals().entries) + " entries, expected 31");
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+    std::cout << "tables of different variants: each gets the sampler halves of its own images' variants only and evicts nothing for others\n";
+}
+
+void splitOtherVariantReadTests(const Device& device) {
+    Fixture fixture(device);
+    fixture.resolver->variants[fixture.records[100u].image] = Abi::SamplerVariant::Compare;
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 2> served{service.Register(fixture.PairRegistration(0u, 8u, 0u, 4u)), service.Register(fixture.PairRegistration(100u, 1u, 20u, 1u))};
+    service.Serve(served, recorder);
+    const auto half = Fixture::SamplerHalf(Abi::SamplerVariant::Compare, 3u);
+    const auto texel = [&] { return reinterpret_cast<const std::uint32_t*>(fixture.results->Bytes().data())[0]; };
+    const auto& item = fixture.records[100u];
+    const auto plain = Images::Texel(item.image, 100u & 63u, (100u >> 6u) & 63u) + (item.mode & 0xffu);
+    dispatchPairs(fixture, recorder, 100u, 1u, 3u, 0x18a1u);
+    Require(!service.Find(half).has_value() && texel() == 0u && fixture.table->Totals().misses == 0u + 1u, "another table's S# with an image was not reported once and read as null");
+    service.Serve(served, recorder);
+    const auto value = service.Find(half);
+    Require(value.has_value(), "a miss of another table's S# did not install its sampler half in the next serve");
+    dispatchPairs(fixture, recorder, 100u, 1u, 3u, 0x18a2u);
+    Require(texel() == plain + ((value->samplerSlot & Abi::SlotMask) << 16u) && fixture.table->Totals().misses == 1u, "another table's S# with an image was not read after its miss");
+    recorder.FlushDeferredReleases();
+    std::cout << "another table's S#: null and reported once, exact from the next serve on\n";
+}
+
+void splitDeferredImageTests(const Device& device) {
+    Fixture fixture(device);
+    const auto image = fixture.records[3u].image;
+    fixture.resolver->variants[image] = Abi::SamplerVariant::Compare;
+    fixture.resolver->failImage = image;
+    fixture.resolver->failCommits = 1u;
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, 8u, 0u, 4u))};
+    service.Serve(served, recorder);
+    service.Serve(served, recorder);
+    Require(service.Totals().deferredKeys == 1u && missingHalves(fixture, service, 0u, 8u, 0u, 4u) == 0u, "a deferred image half did not arrive");
+    Require(missingHalves(fixture, service, 0u, 0u, 0u, 4u, Abi::SamplerVariant::Compare) == 0u, "a deferred image half arrived without the sampler halves of its variant");
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+    std::cout << "deferred image: the sampler halves of its variant follow it\n";
+}
+
+void splitReturnedImageTests(const Device& device) {
+    Fixture fixture(device, 64u, 64u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> table{service.Register(fixture.PairRegistration(0u, 20u, 0u, 4u))};
+    const std::array<std::uint64_t, 1> other{service.Register(fixture.PairRegistration(100u, 10u, 0u, 1u))};
+    service.Serve(table, recorder);
+    Advance(recorder);
+    service.Serve(other, recorder);
+    std::uint32_t evicted = 0;
+    for (std::uint32_t record = 0; record < 20u; ++record) {
+        if (service.Find(fixture.ImageHalf(record)).has_value()) continue;
+        fixture.resolver->variants[fixture.records[record].image] = Abi::SamplerVariant::Compare;
+        ++evicted;
+    }
+    Require(evicted != 0u && evicted < 20u && missingHalves(fixture, service, 0u, 0u, 0u, 4u) == 0u, "the other table did not evict some image halves only");
+    service.Serve(table, recorder);
+    Require(service.Totals().onDemandTables == 0u && missingHalves(fixture, service, 0u, 20u, 0u, 4u) == 0u && missingHalves(fixture, service, 0u, 0u, 0u, 4u, Abi::SamplerVariant::Compare) == 0u, "evicted images that came back with another variant did not bring its sampler halves");
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+    std::cout << "evicted images back with another variant: the served table gets the sampler halves of that variant\n";
+}
+
+void splitIdleMissTests(const Device& device) {
+    Fixture fixture(device, 64u, 64u);
+    fixture.resolver->variants[fixture.records[300u].image] = Abi::SamplerVariant::Compare;
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto table = service.Register(fixture.PairRegistration(0u, 8u, 0u, 4u));
+    const std::array<std::uint64_t, 1> alone{table};
+    const std::array<std::uint64_t, 1> idle{service.Register(fixture.PairRegistration(200u, 8u, 10u, 1u))};
+    service.Serve(alone, recorder);
+    dispatchPairs(fixture, recorder, 300u, 1u, 40u, 0x18b1u);
+    service.Serve(alone, recorder);
+    const auto present = [&] { return service.Find(fixture.ImageHalf(300u)).has_value() && service.Find(Fixture::SamplerHalf(Abi::SamplerVariant::Compare, 40u)).has_value(); };
+    Require(present(), "a miss did not install both halves");
+    Advance(recorder);
+    service.Serve(idle, recorder);
+    Advance(recorder);
+    const std::array<std::uint64_t, 2> both{table, service.Register(fixture.PairRegistration(100u, 10u, 0u, 4u))};
+    service.Serve(both, recorder);
+    Require(service.Totals().evicted != 0u && service.Totals().onDemandTables == 0u, "the second table did not need the room of idle entries");
+    Require(present(), "a missed pair lost a half while entries of an idle table were left");
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+    std::cout << "idle entries: a missed sampler half outlives those of an idle table, like its image half\n";
 }
 
 void fullKeyTableTests(const Device& device) {
@@ -2837,12 +3000,18 @@ void fullKeyTableTests(const Device& device) {
     splitMissPassTests(device);
     for (const bool fullHeap : {false, true}) splitMissOrderTests(device, fullHeap);
     splitLateVariantTests(device);
-    splitLateNeighbourTests(device);
     splitForeignVariantTests(device);
     splitRewrittenVariantTests(device);
     splitEvictionBatchTests(device);
     splitNamedMissTests(device);
     splitWorkerMissTests(device);
+    splitIdleMissTests(device);
+    otherVariantHeapTests(device);
+    splitAbsentImagesTests(device);
+    splitUnservedImagesTests(device);
+    splitOtherVariantReadTests(device);
+    splitDeferredImageTests(device);
+    splitReturnedImageTests(device);
 }
 
 void perUseTests(const Device& device) {
