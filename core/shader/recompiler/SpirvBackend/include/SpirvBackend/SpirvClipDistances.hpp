@@ -44,8 +44,6 @@ namespace ShaderRecompiler {
 
 [[nodiscard]] inline std::uint32_t VertexClipDistanceCount(std::span<const std::uint32_t> words) { return VertexDistanceCount(words, spv::BuiltInClipDistance, "gl_ClipDistance"); }
 
-[[nodiscard]] inline std::uint32_t VertexCullDistanceCount(std::span<const std::uint32_t> words) { return VertexDistanceCount(words, spv::BuiltInCullDistance, "gl_CullDistance"); }
-
 }
 
 #endif
