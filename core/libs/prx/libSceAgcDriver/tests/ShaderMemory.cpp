@@ -13490,6 +13490,7 @@ void verifyUnnormalizedSamplers() {
     constexpr std::uint32_t Type2D = 9;
     constexpr std::uint32_t Type3D = 10;
     constexpr std::uint32_t TypeCube = 11;
+    constexpr std::uint32_t Type1DArray = 12;
     constexpr std::uint32_t Type2DArray = 13;
     struct alignas(256) Texture { std::array<std::uint8_t, 4096> bytes{}; };
     static Texture texture;
@@ -13830,6 +13831,37 @@ void verifyUnnormalizedSamplers() {
         cursor += count;
     }
     require(proven(pixelOffsetNormalized, false) && implicitMasks.size() == 1u && (implicitMasks[0] & (spv::ImageOperandsConstOffsetMask | spv::ImageOperandsOffsetMask)) != 0u, "unnormalized texel offsets: a normalized pixel image_sample_o is not an implicit-LOD sample with its offset");
+
+    const auto offsetSamples = [](std::span<const std::uint32_t> words) {
+        std::size_t samples = 0;
+        std::size_t offsets = 0;
+        for (std::size_t cursor = 5; cursor < words.size();) {
+            const auto count = words[cursor] >> 16u;
+            require(count != 0 && count <= words.size() - cursor, "array texel offsets: truncated SPIR-V instruction");
+            const auto op = words[cursor] & 0xffffu;
+            if (op == spv::OpImageSampleImplicitLod || op == spv::OpImageSampleExplicitLod) {
+                ++samples;
+                if (count > 5u && (words[cursor + 5] & (spv::ImageOperandsConstOffsetMask | spv::ImageOperandsOffsetMask)) != 0u) ++offsets;
+            }
+            cursor += count;
+        }
+        return samples != 0u && samples == offsets;
+    };
+    std::uint64_t arrayAddress = 0x60000u;
+    for (const auto& [type, dimension, depth] : {std::tuple{Type1DArray, 0x20u, 5u}, std::tuple{Type2DArray, 0x28u, 5u}}) {
+        const auto arrayData = imageData(normalized, type, Format8888UNorm, depth);
+        pixel.context.userData = arrayData;
+        for (const std::uint32_t mimg : {0xf0c00f00u, 0xf0d40f00u, 0xf0c80f00u}) {
+            for (const std::uint32_t source : {0xffu, 0x103u}) {
+                std::vector<std::uint32_t> code{0x7e020200u | source};
+                if (source == 0xffu) code.push_back(0x00000201u);
+                code.insert(code.end(), {0x7e080280u, 0x7e0a0280u, 0x7e0c0280u, 0x7e0e0280u, 0x7e100280u, mimg | dimension, 0x00400801u, 0xf800180fu, 0x0b0a0908u, 0xbf810000u});
+                pixel.shader = {ShaderStage::Fragment, arrayAddress += 0x1000u, code, 0, {}};
+                require(offsetSamples(Recompile(pixel).spirv.Words()), "array texel offsets: a pixel image_sample_o, _b_o or _d_o of an array image lost its offset");
+            }
+        }
+        require(offsetSamples(recompile(offsetProgram(0xf0c80f00u | dimension, 0xffu, 0x00000201u), arrayData).spirv.Words()), "array texel offsets: a compute image_sample_d_o of an array image lost its offset");
+    }
 }
 
 void verifyNullVolumeUnnormalizedSampler() {
