@@ -330,6 +330,7 @@ std::shared_ptr<DrawEntry> Driver::relocateDrawEntry(const std::shared_ptr<DrawE
             copy->donor = variant->donor != nullptr ? variant->donor : variant;
             copy->words = CapturedWords(*variant);
             copy->forgetSerial = variant->forgetSerial;
+            copy->registeredViews = variant->registeredViews;
             copy->compiled = variant->compiled;
             copy->meshIndexDescriptor = variant->meshIndexDescriptor;
             copy->shader = variant->shader;

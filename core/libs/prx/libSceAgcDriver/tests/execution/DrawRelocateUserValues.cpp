@@ -26,6 +26,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -50,6 +51,11 @@ struct DriverTestAccess {
     static std::uint64_t AliasedKey(std::uint64_t alias) {
         const auto found = Driver::Get().drawAliases.find(alias);
         return found == Driver::Get().drawAliases.end() ? 0u : found->second;
+    }
+    static std::shared_ptr<DrawEntry> Relocate(const std::shared_ptr<DrawEntry>& donor, std::span<const DrawUserPatch> patches) {
+        std::uint64_t refused = 0;
+        auto relocated = Driver::relocateDrawEntry(donor, patches, refused);
+        return refused == 0 ? relocated : nullptr;
     }
     static void Forget(std::uint64_t key, std::uint64_t alias, std::uint64_t identity) {
         Driver::Get().drawCache.erase(key);
@@ -367,6 +373,49 @@ void ForwardedWordsReachTheReusedDraw() {
     Require(after.hits > start.hits, "draws that differ only in forwarded user words never reused the cached draw (" + std::to_string(after.lookups - start.lookups) + " lookups)");
 }
 
+void RelocatedStagesKeepTheirRegisteredViews() {
+    alignas(4096) static std::array<std::byte, 8192> texels{};
+    GuestAllocations::Mutation().Add(texels.data(), texels.size(), true, false, true);
+    const auto address = reinterpret_cast<std::uintptr_t>(texels.data());
+    ShaderRecompiler::RegisteredImageView view;
+    {
+        const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(address, false);
+        Require(range != nullptr, "the registered image range was not found");
+        view.address = address;
+        view.rangeAddress = range->address;
+        view.rangeBytes = range->bytes;
+        view.allocationAddress = range->allocationAddress;
+        view.allocationBytes = range->allocationBytes;
+        view.backingSerial = range->backingSerial;
+        view.hasRange = true;
+        view.readable = range->readable;
+        view.writable = range->writable;
+        view.gpu = range->gpu;
+    }
+
+    const auto variant = Variant(std::make_shared<RecompileResult>());
+    variant->forwardedWords = 1u;
+    variant->registeredViews = std::make_shared<const std::vector<ShaderRecompiler::RegisteredImageView>>(std::vector{view});
+    auto decode = std::make_shared<DrawDecode>();
+    decode->programs = {VertexProgram(SwappcCode.data())};
+    auto donor = std::make_shared<DrawEntry>();
+    donor->decode = decode;
+    donor->stages = {{variant}};
+    const std::array<AgcDriver::DriverDetail::DrawUserPatch, 1> patches{{{0u, 0u, decode->programs[0].userData[0] + 1u}}};
+    const auto relocated = DriverTestAccess::Relocate(donor, patches);
+    Require(relocated != nullptr && relocated->stages.size() == 1u && relocated->stages[0].size() == 1u && relocated->stages[0][0] != variant, "a forwarded word did not relocate the stage");
+    const auto& views = relocated->stages[0][0]->registeredViews;
+    Require(views != nullptr && views->size() == 1u, "the relocated stage lost its registered image views");
+    Require(AgcDriver::DriverDetail::CaptureRegisteredViewsCurrent(*views), "the relocated stage's registered image views are not current");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(texels.data());
+        mutation.Add(texels.data(), texels.size() / 2, true, false, true);
+    }
+    Require(!AgcDriver::DriverDetail::CaptureRegisteredViewsCurrent(*views), "the relocated stage's registered image views stayed current after their range was resized");
+    GuestAllocations::Mutation().Remove(texels.data());
+}
+
 void BufferValueWordsKeyByNothing() {
     const RelocatableUserWord word{4u, {}, true, 0u};
     bool readable = true;
@@ -469,6 +518,7 @@ int main() {
         BufferValueWordsArePatchedInTheirBinding();
         BufferValueWordsKeyByNothing();
         ForwardedWordsExcludeEveryInterpretedWord();
+        RelocatedStagesKeepTheirRegisteredViews();
         HighCalleeWordsLearnDeltaOffsets();
         {
             const auto device = OpenVulkanTestDevice();
