@@ -11,6 +11,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -36,8 +37,12 @@ template<typename TAction> static void RequireThrows(TAction action, std::source
     Require(false, location);
 }
 
-template<typename TAction> static void RequireNotImplemented(TAction action, std::source_location location = std::source_location::current()) {
-    try { action(); } catch (const std::runtime_error&) { return; }
+template<typename TAction> static void RequireFault(TAction action, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()).find("faults on") != std::string_view::npos) return;
+    }
     Require(false, location);
 }
 
@@ -207,16 +212,16 @@ static void TestSingleStatus() {
 
 static void TestGuestPointers() {
     errno = 73;
-    RequireNotImplemented([] { OCSP_response_status_nid_postfix(reinterpret_cast<const LibreSslOcspResponse*>(0x10)); });
+    RequireFault([] { OCSP_response_status_nid_postfix(reinterpret_cast<const LibreSslOcspResponse*>(0x10)); });
     Require(errno == 73);
     LibreSslOcspResponse badStatusResponse {reinterpret_cast<Asn1String*>(0x10), nullptr};
     errno = 73;
-    RequireNotImplemented([&] { OCSP_response_status_nid_postfix(&badStatusResponse); });
+    RequireFault([&] { OCSP_response_status_nid_postfix(&badStatusResponse); });
     Require(errno == 73);
     Asn1String badDataValue {1, Enumerated, reinterpret_cast<unsigned char*>(0x10), 0};
     LibreSslOcspResponse badDataResponse {&badDataValue, nullptr};
     errno = 73;
-    RequireNotImplemented([&] { OCSP_response_status_nid_postfix(&badDataResponse); });
+    RequireFault([&] { OCSP_response_status_nid_postfix(&badDataResponse); });
     Require(errno == 73);
 
     Asn1String revoked {}, thisUpdate {}, nextUpdate {}, other {};
@@ -234,42 +239,42 @@ static void TestGuestPointers() {
     ReadOnlyPage roInt(&reason, sizeof(reason));
 
     errno = 73;
-    RequireNotImplemented([&] { OCSP_single_get0_status_nid_postfix(reinterpret_cast<const LibreSslOcspSingleResponse*>(0x10),
+    RequireFault([&] { OCSP_single_get0_status_nid_postfix(reinterpret_cast<const LibreSslOcspSingleResponse*>(0x10),
         &reason, &revocationTime, &thisResult, &nextResult); });
     Require(errno == 73 && reason == 77 && revocationTime == &other && thisResult == &other && nextResult == &other);
 
     LibreSslOcspSingleResponse badStatusSingle {nullptr, reinterpret_cast<LibreSslOcspCertStatus*>(0x10), &thisUpdate, &nextUpdate, nullptr};
     errno = 73;
-    RequireNotImplemented([&] { OCSP_single_get0_status_nid_postfix(&badStatusSingle, &reason, &revocationTime, &thisResult, &nextResult); });
+    RequireFault([&] { OCSP_single_get0_status_nid_postfix(&badStatusSingle, &reason, &revocationTime, &thisResult, &nextResult); });
     Require(errno == 73 && reason == 77 && revocationTime == &other && thisResult == &other && nextResult == &other);
 
     LibreSslOcspCertStatus badRevokedStatus {1, reinterpret_cast<void*>(0x10)};
     LibreSslOcspSingleResponse badRevokedSingle {nullptr, &badRevokedStatus, &thisUpdate, &nextUpdate, nullptr};
     errno = 73;
-    RequireNotImplemented([&] { OCSP_single_get0_status_nid_postfix(&badRevokedSingle, &reason, &revocationTime, &thisResult, &nextResult); });
+    RequireFault([&] { OCSP_single_get0_status_nid_postfix(&badRevokedSingle, &reason, &revocationTime, &thisResult, &nextResult); });
     Require(errno == 73 && reason == 77 && revocationTime == &other && thisResult == &other && nextResult == &other);
 
     LibreSslOcspRevokedInfo badReasonRevoked {&revoked, reinterpret_cast<Asn1String*>(0x10)};
     LibreSslOcspCertStatus badReasonStatus {1, &badReasonRevoked};
     LibreSslOcspSingleResponse badReasonSingle {nullptr, &badReasonStatus, &thisUpdate, &nextUpdate, nullptr};
     errno = 73;
-    RequireNotImplemented([&] { OCSP_single_get0_status_nid_postfix(&badReasonSingle, &reason, &revocationTime, &thisResult, &nextResult); });
+    RequireFault([&] { OCSP_single_get0_status_nid_postfix(&badReasonSingle, &reason, &revocationTime, &thisResult, &nextResult); });
     Require(errno == 73 && reason == 77 && revocationTime == &other && thisResult == &other && nextResult == &other);
 
     errno = 73;
-    RequireNotImplemented([&] { OCSP_single_get0_status_nid_postfix(&single, &reason, roPtr.As<Asn1String*>(), &thisResult, &nextResult); });
+    RequireFault([&] { OCSP_single_get0_status_nid_postfix(&single, &reason, roPtr.As<Asn1String*>(), &thisResult, &nextResult); });
     Require(errno == 73 && reason == 77 && thisResult == &other && nextResult == &other);
 
     errno = 73;
-    RequireNotImplemented([&] { OCSP_single_get0_status_nid_postfix(&single, roInt.As<int>(), &revocationTime, &thisResult, &nextResult); });
+    RequireFault([&] { OCSP_single_get0_status_nid_postfix(&single, roInt.As<int>(), &revocationTime, &thisResult, &nextResult); });
     Require(errno == 73 && revocationTime == &other && thisResult == &other && nextResult == &other);
 
     errno = 73;
-    RequireNotImplemented([&] { OCSP_single_get0_status_nid_postfix(&single, &reason, &revocationTime, roPtr.As<Asn1String*>(), &nextResult); });
+    RequireFault([&] { OCSP_single_get0_status_nid_postfix(&single, &reason, &revocationTime, roPtr.As<Asn1String*>(), &nextResult); });
     Require(errno == 73 && reason == 77 && revocationTime == &other && nextResult == &other);
 
     errno = 73;
-    RequireNotImplemented([&] { OCSP_single_get0_status_nid_postfix(&single, &reason, &revocationTime, &thisResult, roPtr.As<Asn1String*>()); });
+    RequireFault([&] { OCSP_single_get0_status_nid_postfix(&single, &reason, &revocationTime, &thisResult, roPtr.As<Asn1String*>()); });
     Require(errno == 73 && reason == 77 && revocationTime == &other && thisResult == &other);
 }
 

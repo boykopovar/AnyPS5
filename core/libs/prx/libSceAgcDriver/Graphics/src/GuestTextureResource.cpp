@@ -1,8 +1,10 @@
+#include <atomic>
 #include <cstdio>
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
+#include "prx/libc/include/PrimedSharedMutex.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <array>
@@ -65,6 +67,7 @@ TextureTileMode resolveGcnTileMode(std::uint32_t index) {
         case 10u: return TextureTileMode::kGcnDisplay2D;
         case 14u: return TextureTileMode::kGcnThin2D;
         case 19u: return TextureTileMode::kGcnThick1D;
+        case 20u: return TextureTileMode::kGcnThick2D;
         default: throw std::runtime_error("AGC graphics: PS4 texture tile mode index " + std::to_string(index) + " (3D or thick) is not implemented");
     }
 }
@@ -79,12 +82,14 @@ std::uint64_t descriptorBaseAddress(std::span<const std::uint32_t> words) {
     return base << 8u;
 }
 
-std::uint64_t normalizedDescriptorBaseAddress(std::uint64_t baseAddress, TextureTileMode tileMode, std::uint32_t* pipeBankXor) {
+std::uint64_t normalizedDescriptorBaseAddress(std::uint64_t baseAddress, TextureTileMode tileMode, std::uint32_t format, bool multisampled, std::uint32_t* pipeBankXor) {
     auto xorBytes = 0u;
     if (XorSwizzleMode(tileMode) != 0) {
         xorBytes = static_cast<std::uint32_t>(baseAddress & (tileMode == TextureTileMode::kS4KBX || tileMode == TextureTileMode::kD4KBX ? 0xfffu : 0xffffu));
-        baseAddress -= xorBytes;
+    } else if (baseAddress % 32768u != 0 && !multisampled && IsGcnMacroTiled(tileMode) && !IsGcnDepthTiled(tileMode)) {
+        xorBytes = GcnBaseSwizzle(GcnTiling(tileMode, BytesPerElement(format)), baseAddress);
     }
+    baseAddress -= xorBytes;
     if (pipeBankXor != nullptr) *pipeBankXor = xorBytes;
     return baseAddress;
 }
@@ -102,12 +107,29 @@ TextureDimension resolveDimension(std::uint32_t raw) {
     }
 }
 
-bool ZeroTail(std::span<const std::uint32_t> words) {
-    return words[4] == 0u && words[5] == 0u && words[6] == 0u && words[7] == 0u;
+bool ZeroTailOutsideArrayPitch(std::span<const std::uint32_t> words) {
+    return words[4] == 0u && (words[5] & ~0xfu) == 0u && words[6] == 0u && words[7] == 0u;
 }
 
 bool SameLevels(const TileMipLayout& a, const TileMipLayout& b) {
     return a.tiledOffset == b.tiledOffset && a.tiledSize == b.tiledSize && a.width == b.width && a.height == b.height && a.blocksPerRow == b.blocksPerRow && a.pitchBytes == b.pitchBytes && a.tail == b.tail && a.tailX == b.tailX && a.tailY == b.tailY;
+}
+
+std::array<std::uint32_t, 8> ViewedLevelsAsSurface(const std::array<std::uint32_t, 8>& words) {
+    const auto baseLevel = (words[3] >> 12u) & 0xfu;
+    const auto levels = ((words[3] >> 16u) & 0xfu) - baseLevel;
+    const auto width = (((words[1] >> 30u) & 0x3u) | ((words[2] & 0xfffu) << 2u)) + 1u;
+    const auto height = ((words[2] >> 14u) & 0x3fffu) + 1u;
+    const auto minLod = (words[1] >> 8u) & 0xfffu;
+    const auto widthMinus1 = std::max(width >> baseLevel, 1u) - 1u;
+    const auto heightMinus1 = std::max(height >> baseLevel, 1u) - 1u;
+    const auto rebasedMinLod = minLod > baseLevel * 256u ? minLod - baseLevel * 256u : 0u;
+    auto rebased = words;
+    rebased[1] = (words[1] & ~((0xfffu << 8u) | (0x3u << 30u))) | (rebasedMinLod << 8u) | ((widthMinus1 & 0x3u) << 30u);
+    rebased[2] = (words[2] & ~(0xfffu | (0x3fffu << 14u))) | ((widthMinus1 >> 2u) & 0xfffu) | ((heightMinus1 & 0x3fffu) << 14u);
+    rebased[3] = (words[3] & ~(0xffu << 12u)) | (levels << 16u);
+    rebased[5] = (words[5] & ~(0xfu << 4u)) | (levels << 4u);
+    return rebased;
 }
 
 std::optional<std::array<std::uint32_t, 8>> R128ResidentLevelWords(std::span<const std::uint32_t> words) {
@@ -115,19 +137,9 @@ std::optional<std::array<std::uint32_t, 8>> R128ResidentLevelWords(std::span<con
     const auto lastLevel = (words[3] >> 16u) & 0xfu;
     const auto typeRaw = (words[3] >> 28u) & 0xfu;
     if (baseLevel == 0u || baseLevel > lastLevel || (typeRaw != 8u && typeRaw != 9u)) return std::nullopt;
-    const std::array<std::uint32_t, 8> chainWords{words[0], words[1], words[2], words[3], 0u, lastLevel << 4u, 0u, 0u};
-    const auto width = (((words[1] >> 30u) & 0x3u) | ((words[2] & 0xfffu) << 2u)) + 1u;
-    const auto height = ((words[2] >> 14u) & 0x3fffu) + 1u;
-    const auto minLod = (words[1] >> 8u) & 0xfffu;
-    const auto widthMinus1 = std::max(width >> baseLevel, 1u) - 1u;
-    const auto heightMinus1 = std::max(height >> baseLevel, 1u) - 1u;
-    const auto rebasedMinLod = minLod > baseLevel * 256u ? minLod - baseLevel * 256u : 0u;
+    const std::array<std::uint32_t, 8> chainWords{words[0], words[1], words[2], words[3], 0u, lastLevel << 4u, 0u, ShaderRecompiler::GcnGuestShaders() ? words[7] : 0u};
     const auto levels = lastLevel - baseLevel;
-    auto rebased = chainWords;
-    rebased[1] = (words[1] & ~((0xfffu << 8u) | (0x3u << 30u))) | (rebasedMinLod << 8u) | ((widthMinus1 & 0x3u) << 30u);
-    rebased[2] = (words[2] & ~(0xfffu | (0x3fffu << 14u))) | ((widthMinus1 >> 2u) & 0xfffu) | ((heightMinus1 & 0x3fffu) << 14u);
-    rebased[3] = (words[3] & ~(0xffu << 12u)) | (levels << 16u);
-    rebased[5] = levels << 4u;
+    const auto rebased = ViewedLevelsAsSurface(chainWords);
     try {
         const auto chain = DescribeSurface(DecodeTextureResource(chainWords));
         const auto view = DescribeSurface(DecodeTextureResource(rebased));
@@ -141,25 +153,58 @@ std::optional<std::array<std::uint32_t, 8>> R128ResidentLevelWords(std::span<con
     return rebased;
 }
 
+std::optional<std::array<std::uint32_t, 8>> LevelPastLastMipWords(std::span<const std::uint32_t> words, const GuestTextureResource& surface) {
+    constexpr std::uint32_t DeepestLevel = 14u;
+    const auto level = surface.baseLevel;
+    if (surface.lastLevel != level || level > DeepestLevel || surface.gcnPitch != 0u || surface.dccAddress != 0u) return std::nullopt;
+    if (surface.dimension == TextureDimension::k3D || surface.dimension == TextureDimension::k2DMsaa) return std::nullopt;
+    if (surface.dimension == TextureDimension::k2D && (words[4] & 0x1fffu) != 0u) return std::nullopt;
+    auto own = surface;
+    own.width = std::max(surface.width >> level, 1u);
+    own.height = std::max(surface.height >> level, 1u);
+    own.mipCount = own.allocatedMipCount = 1u;
+    own.baseLevel = own.lastLevel = 0u;
+    const auto chained = ComputeMipLayout(surface.tileMode, surface.format, surface.width, surface.height, level + 1u).at(level);
+    const auto alone = DescribeSurface(own);
+    if (chained.tail && (surface.mipCount > 1u || ZeroTailOutsideArrayPitch(words))) return std::nullopt;
+    if (chained.blocksPerRow != alone.mips.front().blocksPerRow) return std::nullopt;
+    if (alone.layers > 1u && alone.layerBytes != DescribeSurface(surface).layerBytes) return std::nullopt;
+    std::array<std::uint32_t, 8> viewed{};
+    std::copy(words.begin(), words.end(), viewed.begin());
+    return ViewedLevelsAsSurface(viewed);
+}
+
 std::uint64_t descriptorBase(std::span<const std::uint32_t> words) {
     return (static_cast<std::uint64_t>(words[0]) | (static_cast<std::uint64_t>(words[1]) << 32u)) & (ShaderRecompiler::GcnGuestShaders() ? 0x3fffffffffull : 0xffffffffffull);
 }
 
 }
 
+TextureTileMode GcnTileMode(std::uint32_t index) {
+    return resolveGcnTileMode(index);
+}
+
 std::optional<std::uint64_t> TextureResourceAllocationAddress(std::span<const std::uint32_t> words) {
     const auto baseAddress = descriptorBaseAddress(words);
     if (baseAddress == 0) return std::nullopt;
     const bool gcn = ShaderRecompiler::GcnGuestShaders();
-    TextureTileMode tileMode;
+    const auto type = static_cast<ShaderRecompiler::ImageType>((words[3] >> 28u) & 0xfu);
+    const bool multisampled = (type == ShaderRecompiler::ImageType::Color2DMsaa || type == ShaderRecompiler::ImageType::Color2DMsaaArray) && ((words[3] >> 16u) & 0xfu) != 0u;
     try {
-        tileMode = resolveDescriptorTileMode(words, gcn);
+        const auto normalized = normalizedDescriptorBaseAddress(baseAddress, resolveDescriptorTileMode(words, gcn), (words[1] >> 20u) & 0x1ffu, multisampled, nullptr);
+        if (normalized == 0) return std::nullopt;
+        return normalized;
     } catch (const std::runtime_error&) {
         return std::nullopt;
     }
-    const auto normalized = normalizedDescriptorBaseAddress(baseAddress, tileMode, nullptr);
-    if (normalized == 0) return std::nullopt;
-    return normalized;
+}
+
+std::array<std::uint32_t, 8> R128TextureWords(std::span<const std::uint32_t> words) {
+    Require(words.size() == 8, "guest texture descriptor must contain 8 dwords");
+    const std::array<std::uint32_t, 8> chain{words[0], words[1], words[2], words[3], 0u, ((words[3] >> 16u) & 0xfu) << 4u, 0u, ShaderRecompiler::GcnGuestShaders() ? words[7] : 0u};
+    if (IsNullTextureResource(chain)) return chain;
+    if (const auto resident = R128ResidentLevelWords(words)) return *resident;
+    return chain;
 }
 
 bool IsNullTextureResource(std::span<const std::uint32_t> words) {
@@ -176,6 +221,16 @@ bool IsNullSampledTextureResource(std::span<const std::uint32_t> words) {
     return format == 0u || format == 0x1ffu;
 }
 
+void ClearIgnoredTextureFields(std::span<std::uint32_t, 8> words) {
+    const auto typeRaw = (words[3] >> 28u) & 0xfu;
+    const auto format = (words[1] >> 20u) & 0x1ffu;
+    if (ShaderRecompiler::GcnGuestShaders() || (typeRaw != 8u && typeRaw != 9u) || ShaderRecompiler::IsFmaskTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(format))) return;
+    words[4] &= ~(0x1fffu << 16u);
+    if (typeRaw != 8u) return;
+    words[2] &= ~(0x3fffu << 14u);
+    words[4] &= ~0x1fffu;
+}
+
 GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descriptor) {
     Require(descriptor.size() == 8, "guest texture descriptor must contain 8 dwords");
     const bool gcn = ShaderRecompiler::GcnGuestShaders();
@@ -183,6 +238,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     std::copy(descriptor.begin(), descriptor.end(), local.begin());
     const auto gcnTiling = gcn ? local[7] : 0u;
     if (gcn) local[6] = local[7] = 0u;
+    ClearIgnoredTextureFields(local);
     const std::span<const std::uint32_t> words(local);
 
     auto baseAddress = descriptorBase(words) << 8u;
@@ -233,15 +289,14 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     // reports which mips were wanted. Nothing is reported back here, which only affects what the title
     // chooses to stream, not what this access returns.
     if (minLodWarn != 0 || mipStatsCntId != 0 || mipStatsCntEn) {
-        static bool reported = false;
-        if (!reported) {
-            reported = true;
+        static std::atomic_flag reported;
+        if (!reported.test_and_set(std::memory_order_relaxed)) {
             std::fprintf(stderr, "[gpu] texture streaming feedback (LOD warning / mip statistics) is not reported\n");
         }
     }
     Require(!cornerSample, "guest texture descriptor uses corner sampling which is not implemented");
     Require(!prtDefColor, "guest texture descriptor uses a partially resident default color which is not implemented");
-    Require(arrayPitch == 0, "guest texture descriptor uses a nonzero array pitch which is not implemented");
+    Require(!gcn || arrayPitch == 0, "guest texture descriptor uses a nonzero array pitch which is not implemented");
     Require(!iterate256 || (typeRaw == 14u && tileModeRaw == 24u && (format == 7u || format == 22u)), "guest texture descriptor ITERATE_256 is implemented only for multisampled Z depth");
     static_cast<void>(maxUncompBlkSize);
     static_cast<void>(maxCompBlkSize);
@@ -249,9 +304,8 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     // only the fast-clear keys in DCC metadata change what a read returns (see DccMetadata.hpp).
     static_cast<void>(writeCompress);
     if (dccColorTransf) {
-        static bool reported = false;
-        if (!reported) {
-            reported = true;
+        static std::atomic_flag reported;
+        if (!reported.test_and_set(std::memory_order_relaxed)) {
             std::fprintf(stderr, "[gpu] texture DCC color transform is ignored (word6=0x%08x word7=0x%08x)\n", words[6], words[7]);
         }
     }
@@ -272,6 +326,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     }
 
     const auto describe = [&] { return " (format " + std::to_string(format) + ", " + std::to_string(width) + "x" + std::to_string(height) + "x" + std::to_string(depth + 1) + ", type " + std::to_string(typeRaw) + (gcn ? ", PS4 tile index " + std::to_string(ShaderRecompiler::GcnImageTilingIndex(gcnTiling)) : ", tile " + std::to_string(tileModeRaw)) + ", mips " + std::to_string(baseLevel) + ".." + std::to_string(lastLevel) + " of " + std::to_string(maxMip + 1) + ")"; };
+    const auto requireDescribed = [&](bool condition, const char* reason) { if (!condition) Require(false, std::string(reason) + describe()); };
     TextureTileMode tileMode;
     TextureDimension dimension;
     try {
@@ -283,7 +338,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     std::uint32_t samples = 1;
     if (dimension == TextureDimension::k2DMsaa && baseLevel == 0 && lastLevel == 0 && maxMip == 0) dimension = TextureDimension::k2D;
     if (dimension == TextureDimension::k2DMsaa) {
-        Require(baseLevel == 0 && lastLevel >= 1u && lastLevel <= 4u && maxMip == lastLevel, "guest multisampled texture descriptor does not hold the same sample count of 2 to 16 in its last level and its last mip, which is not implemented" + describe());
+        requireDescribed(baseLevel == 0 && lastLevel >= 1u && lastLevel <= 4u && maxMip == lastLevel, "guest multisampled texture descriptor does not hold the same sample count of 2 to 16 in its last level and its last mip, which is not implemented");
         samples = 1u << lastLevel;
         lastLevel = 0;
         maxMip = 0;
@@ -292,7 +347,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     // hardware never addresses them, so the view ends at the surface's last level.
     if (baseLevel <= maxMip) lastLevel = std::min(lastLevel, maxMip);
     std::uint32_t pipeBankXor = 0;
-    baseAddress = normalizedDescriptorBaseAddress(baseAddress, tileMode, &pipeBankXor);
+    baseAddress = normalizedDescriptorBaseAddress(baseAddress, tileMode, format, samples > 1u, &pipeBankXor);
     Require(baseAddress != 0, "guest texture descriptor has a null base address");
 
     std::uint32_t linearPitch = 0;
@@ -302,10 +357,10 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
             break;
         case TextureDimension::k2D:
             if (depth != 0 && tileMode == TextureTileMode::kLinear) {
-                Require(!IsBlockCompressed(format) && maxMip == 0 && baseArray == 0, "guest 2D linear texture descriptor sets a pitch on a block-compressed, mipmapped or base-array surface, which is not implemented" + describe());
+                requireDescribed(!IsBlockCompressed(format) && maxMip == 0 && baseArray == 0, "guest 2D linear texture descriptor sets a pitch on a block-compressed, mipmapped or base-array surface, which is not implemented");
                 const auto elementsPerPitchUnit = 256u / BytesPerElement(format);
                 const auto defaultPitch = (width + elementsPerPitchUnit - 1u) / elementsPerPitchUnit * elementsPerPitchUnit;
-                Require(!ShaderRecompiler::GcnGuestShaders() || depth + 1u == defaultPitch, "guest 2D linear texture descriptor of a PS4 guest sets a custom pitch other than its default pitch, which is not implemented" + describe());
+                requireDescribed(!ShaderRecompiler::GcnGuestShaders() || depth + 1u == defaultPitch, "guest 2D linear texture descriptor of a PS4 guest sets a custom pitch other than its default pitch, which is not implemented");
                 const auto pitch = (std::max(depth + 1u, width) + elementsPerPitchUnit - 1u) / elementsPerPitchUnit * elementsPerPitchUnit;
                 linearPitch = pitch == defaultPitch ? 0u : pitch;
                 depth = 0;
@@ -318,6 +373,8 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
         case TextureDimension::k3D:
             // word4 DEPTH holds the depth minus one; BASE_ARRAY has no meaning for volumes.
             Require(baseArray == 0, "guest 3D texture descriptor has a nonzero base array");
+            requireDescribed(arrayPitch <= 1u, "guest 3D texture descriptor uses an ARRAY_PITCH other than 0 (SRV) or 1 (UAV), which is not implemented");
+            requireDescribed(arrayPitch == 0u || baseLevel == 0u, "guest 3D texture descriptor in UAV mode (ARRAY_PITCH 1) binds a level other than 0, whose DEPTH counts the slices of that level, which is not implemented");
             break;
         case TextureDimension::k2DArray:
             Require(baseArray <= depth, "guest 2D array texture descriptor has a base array past its last array slice");
@@ -325,7 +382,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
         case TextureDimension::k1DArray:
             Require(height == 1, "guest 1D array texture descriptor has a nonzero height");
             Require(baseArray <= depth, "guest 1D array texture descriptor has a base array past its last array slice");
-            Require(gcn || tileMode == TextureTileMode::kLinear || tileMode == TextureTileMode::kZ64KBX || tileMode == TextureTileMode::kR64KBX, "guest 1D array texture descriptor uses a tile mode other than linear, Z or R, which 1D resources cannot use" + describe());
+            requireDescribed(gcn || tileMode == TextureTileMode::kLinear || tileMode == TextureTileMode::kZ64KBX || tileMode == TextureTileMode::kR64KBX, "guest 1D array texture descriptor uses a tile mode other than linear, Z or R, which 1D resources cannot use");
             break;
         case TextureDimension::kCube:
             Require(width == height, "guest cube texture descriptor is not square");
@@ -364,15 +421,18 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
         result.gcnPitch = ShaderRecompiler::GcnImagePitch(gcnTiling);
         result.gcnPow2Pad = ShaderRecompiler::GcnImagePow2Pad(gcnTiling);
         result.gcnLinearGeneral = ShaderRecompiler::GcnImageTilingIndex(gcnTiling) == 31u;
-        Require(result.gcnPitch >= width, "PS4 texture descriptor has a pitch below its width" + describe());
+        requireDescribed(result.gcnPitch >= width, "PS4 texture descriptor has a pitch below its width");
     }
     result.linearPitch = linearPitch;
     if (baseLevel > maxMip) {
         const bool fits = LevelsFitAllocation(result, lastLevel + 1u);
-        if (!fits && ZeroTail(words)) {
+        if (!fits && ZeroTailOutsideArrayPitch(words)) {
             if (const auto resident = R128ResidentLevelWords(words)) return DecodeTextureResource(*resident);
         }
-        Require(fits, "guest texture descriptor starts past the surface's last mip level at levels that would move the surface's own" + describe());
+        if (!fits) {
+            if (const auto level = LevelPastLastMipWords(words, result)) return DecodeTextureResource(*level);
+        }
+        requireDescribed(fits, "guest texture descriptor starts past the surface's last mip level at levels that would move the surface's own");
         result.mipCount = lastLevel + 1u;
     }
     return result;
@@ -383,7 +443,7 @@ namespace {
 using RejectionKey = std::array<std::uint32_t, 9>;
 
 struct RememberedRejections {
-    std::shared_mutex mutex;
+    PrimedSharedMutex mutex;
     std::map<RejectionKey, std::shared_ptr<const std::string>> entries;
 };
 
@@ -485,7 +545,7 @@ bool DescriptorSingleLevel(std::span<const std::uint32_t> words) {
 bool FirstLayerDescriptor(std::span<const std::uint32_t> words, std::array<std::uint32_t, 8>& narrowed) {
     if (words.size() != narrowed.size()) return false;
     const auto resource = DecodeTextureResource(words);
-    if (resource.dimension != TextureDimension::k2DArray || resource.depthOrLastArray <= resource.baseArray) return false;
+    if ((resource.dimension != TextureDimension::k2DArray && resource.dimension != TextureDimension::k1DArray) || resource.depthOrLastArray <= resource.baseArray) return false;
     std::copy(words.begin(), words.end(), narrowed.begin());
     narrowed[4] = (narrowed[4] & ~0x1fffu) | resource.baseArray;
     return true;
@@ -507,9 +567,14 @@ bool MatchesGuestDimension(ShaderRecompiler::DescriptorImageShape shape, Texture
 
 bool ArrayLayersServeView(const GuestTextureResource& surface, const GuestTextureResource& view) {
     if (view.dimension == surface.dimension && view.depthOrLastArray == surface.depthOrLastArray) return true;
+    if (surface.dimension == TextureDimension::k2D) return view.dimension == TextureDimension::k2DArray && view.baseArray == 0 && view.depthOrLastArray == 0;
     if (surface.dimension != TextureDimension::k2DArray) return false;
     if (view.dimension == TextureDimension::k2D) return view.baseArray == 0;
     return view.dimension == TextureDimension::k2DArray && view.depthOrLastArray <= surface.depthOrLastArray;
+}
+
+TextureDimension StorageDimension(const GuestTextureResource& resource) {
+    return resource.dimension == TextureDimension::k2DArray && resource.baseArray == 0 && resource.depthOrLastArray == 0 ? TextureDimension::k2D : resource.dimension;
 }
 
 }

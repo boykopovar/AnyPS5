@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -77,6 +78,26 @@ class ReportTests(unittest.TestCase):
             path = Path(directory) / "junit.xml"
             path.write_text(text, encoding="utf-8")
             return gate.parse_report(path, {"probe"})
+
+    def test_ctest_failure_status_cannot_pass_without_a_failure_element(self):
+        for status in ("fail", "notrun", "disabled", "None"):
+            with self.subTest(status=status):
+                tests, problems = self.report(
+                    f'<testsuite><testcase name="probe" status="{status}"><system-out>{gate.INSERTED_LAYER}'
+                    '</system-out></testcase></testsuite>')
+                self.assertTrue(tests["probe"]["failed_or_skipped"])
+                self.assertEqual(problems, ["probe"])
+
+    def test_validation_identifier_counts_exclude_prose_and_spec_links(self):
+        tests, problems = self.report(
+            '<testsuite><testcase name="probe"><system-out>' + gate.INSERTED_LAYER + '\n'
+            'Validation Error: [ VUID-Actual-1 ] see VUID-Other-2 and https://example.test/#VUID-Actual-1\n'
+            'VUID-Legacy-3 (ERROR / SPEC): refers to VUID-Other-2\n'
+            'Validation Error: [ SYNC-HAZARD-WRITE_AFTER_WRITE ] related [ UNASSIGNED-Other ]\n'
+            '</system-out></testcase></testsuite>')
+        self.assertEqual(problems, [])
+        self.assertEqual(tests["probe"]["diagnostics"], {
+            "VUID-Actual-1": 1, "VUID-Legacy-3": 1, "SYNC-HAZARD-WRITE_AFTER_WRITE": 1})
 
     def test_test_body_messages_are_distinct_from_configuration_echoes(self):
         text = '<testsuite><testcase name="probe"><system-out>'
@@ -173,6 +194,29 @@ class ReportTests(unittest.TestCase):
                                iteration("candidate", "probe", {"VUID-A-1": 1})])
         self.assertEqual(report["new_diagnostics"], {"probe": ["VUID-A-1"]})
         self.assertEqual(report["exit_code"], 1)
+
+    def test_nested_runtime_link_cannot_add_an_artifact_outside_the_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            build = root / "build"
+            runtime = build / "runtime" / "nested"
+            runtime.mkdir(parents=True)
+            external = root / "external"
+            external.mkdir()
+            (external / "runtime.dll").write_bytes(b"external runtime")
+            internal = runtime / "internal.dll"
+            internal.write_bytes(b"internal runtime")
+            self.assertEqual(set(gate.artifact_hashes(build, [], ["runtime"])), {str(internal)})
+            link = runtime / "linked"
+            if os.name == "nt":
+                junction = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(external)],
+                                          capture_output=True, timeout=10)
+                if junction.returncode:
+                    self.skipTest(f"junctions unavailable: {junction.stderr!r}")
+            else:
+                link.symlink_to(external, target_is_directory=True)
+            with self.assertRaisesRegex(gate.GateError, "linked"):
+                gate.artifact_hashes(build, [], ["runtime"])
 
     def test_relative_executable_follows_the_test_working_directory(self):
         for mode in ("default", "absolute", "relative"):
@@ -380,6 +424,76 @@ class IntegrationTests(FixtureTests):
             self.assertTrue((self.root / "evidence" / side / "iteration-1.xml").is_file())
 
 
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        baseline = self.source("base-pipe")
+        candidate = self.source("head-pipe")
+        output = self.root / "evidence"
+        arguments = ["--baseline", str(baseline[0]), baseline[1], "--candidate", str(candidate[0]), candidate[1],
+                     "--output", str(output), "--target", "fixture", "--tests", ".*", "--gpu", "fixture"]
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        stream = os.fdopen(write_fd, "w", encoding="utf-8")
+        errors = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(errors):
+                code = gate.main(arguments)
+            stream.close()
+            self.assertEqual(code, 0, errors.getvalue())
+            self.assertNotIn("Traceback", errors.getvalue())
+        finally:
+            if not stream.closed:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = gate.sys.stdout
+        try:
+            gate.sys.stdout = None
+            gate.write_stdout("output")
+        finally:
+            gate.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = gate.sys.stdout
+        try:
+            broken = BrokenPipe()
+            gate.sys.stdout = broken
+            with unittest.mock.patch.object(gate.os, "open", side_effect=OSError(24, "too many open files")):
+                gate.write_stdout("output")
+            self.assertIsNot(gate.sys.stdout, broken)
+            gate.sys.stdout.flush()
+        finally:
+            gate.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = gate.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            gate.sys.stdout = broken
+            with unittest.mock.patch.object(gate.os, "open", return_value=devnull), \
+                    unittest.mock.patch.object(gate.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                gate.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(gate.sys.stdout, broken)
+            gate.sys.stdout.flush()
+        finally:
+            gate.sys.stdout = original
+
+
 class ValidationTests(FixtureTests):
     def test_ctest_success_with_validation_errors_is_a_gate_failure(self):
         code, report = self.execute(self.source("base"), self.source("head", "Validation Error: [ VUID-Fixture-00001 ] synthetic"), "--repeat", "1")
@@ -536,6 +650,49 @@ class CommandTests(FixtureTests):
                 self.assertTrue(ready.exists())
                 time.sleep(max(0, deadline - time.time()) + .1)
                 self.assertFalse(marker.exists())
+
+    @contextlib.contextmanager
+    def denied_group_kill(self, platform, denied_probes, drain):
+        real_killpg = os.killpg
+        signals = []
+
+        def killpg(group, number):
+            signals.append(number)
+            if number == signal.SIGKILL or denied_probes is None or len(signals) <= denied_probes + 1:
+                raise PermissionError("not allowed")
+            real_killpg(group, number)
+
+        with unittest.mock.patch.object(gate.sys, "platform", platform), \
+                unittest.mock.patch.object(gate.os, "killpg", killpg), \
+                unittest.mock.patch.object(gate, "DRAIN_SECONDS", drain):
+            yield signals
+
+    def run_finished_command(self):
+        return gate.run([sys.executable, "-c", "pass"], self.root / "denied.log", os.environ, 5)
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_darwin_denied_group_kill_reaps_the_command_and_waits_for_its_group(self):
+        command = [sys.executable, "-c", "import time; time.sleep(30)"]
+        with self.denied_group_kill("darwin", denied_probes=2, drain=5) as signals:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                gate.run(command, self.root / "denied.log", os.environ, 0.2)
+        self.assertEqual(signals, [signal.SIGKILL, 0, 0, 0])
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_darwin_denied_group_kill_fails_while_the_group_remains(self):
+        with self.denied_group_kill("darwin", denied_probes=None, drain=0.2) as signals:
+            with self.assertRaisesRegex(gate.GateError, "process group remains after termination"):
+                self.run_finished_command()
+        self.assertEqual(signals[0], signal.SIGKILL)
+        self.assertTrue(signals[1:])
+        self.assertEqual(set(signals[1:]), {0})
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_denied_group_kill_outside_darwin_still_fails(self):
+        with self.denied_group_kill("linux", denied_probes=None, drain=0.2) as signals:
+            with self.assertRaises(PermissionError):
+                self.run_finished_command()
+        self.assertEqual(signals, [signal.SIGKILL])
 
     def test_symlink_loops_are_setup_errors(self):
         try:
@@ -923,6 +1080,29 @@ class ArgumentTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
                 gate.positive(value)
 
+    def refuse(self, extra, message):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "evidence"
+            arguments = ["--baseline", directory, "0" * 40, "--candidate", directory, "0" * 40,
+                         "--output", str(output), "--target", "fixture", "--tests", ".*", "--gpu", "fixture", *extra]
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+                gate.main(arguments)
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(f"error: {message}", stderr.getvalue())
+            self.assertFalse(output.exists())
+
+    def test_repeat_below_one_is_refused_before_output_creation(self):
+        for value in ("0", "-3"):
+            with self.subTest(value=value):
+                self.refuse(["--repeat", value], "--repeat must be positive")
+
+    def test_cmake_arguments_other_than_cache_definitions_are_refused_before_output_creation(self):
+        for value in ("-GNinja", "-DNAME", "-D1NAME=value", "-Dname:bool=ON", "CMAKE_BUILD_TYPE=Debug"):
+            with self.subTest(value=value):
+                self.refuse([f"--cmake-arg={value}"], "--cmake-arg accepts only -D cache definitions")
+        self.refuse(["--cmake-arg=-DNAME=ON", "--cmake-arg=-UNAME"], "--cmake-arg accepts only -D cache definitions")
+
 
 
 class IdentityTests(unittest.TestCase):
@@ -941,6 +1121,11 @@ class IdentityTests(unittest.TestCase):
             with self.assertRaisesRegex(gate.GateError, "full lowercase"):
                 gate.identity(root, "abc123")
 
+    def test_identity_refuses_an_uppercase_non_hex_or_short_commit(self):
+        for expected in ("A" * 40, "g" * 40, "0" * 39):
+            with self.subTest(expected=expected), self.assertRaisesRegex(gate.GateError, "full lowercase"):
+                gate.identity(Path("."), expected)
+
     def test_identity_refuses_a_head_that_differs(self):
         with tempfile.TemporaryDirectory() as directory:
             root, _ = self.make_repo(directory)
@@ -950,6 +1135,13 @@ class IdentityTests(unittest.TestCase):
     def test_identity_accepts_the_expected_clean_head(self):
         with tempfile.TemporaryDirectory() as directory:
             root, head = self.make_repo(directory)
+            self.assertEqual(gate.identity(root, head), {"source": str(root), "commit": head})
+
+    def test_identity_accepts_a_root_that_ends_in_whitespace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source "
+            source.mkdir()
+            root, head = self.make_repo(source)
             self.assertEqual(gate.identity(root, head), {"source": str(root), "commit": head})
 
 

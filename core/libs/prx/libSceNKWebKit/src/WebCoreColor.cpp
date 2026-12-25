@@ -1,7 +1,9 @@
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreTypes.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -49,6 +51,17 @@ Color* StoreColor(Color* result, const Color& value, const char* function) {
     return result;
 }
 
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() { errno = saved; }
+};
+
+bool IsGuestWritable(void* address, std::size_t size) {
+    const ErrnoGuard errnoGuard;
+    const GuestArena::HostWrite guard(address, size);
+    return guard.Open() && GuestWritable_nid_no_patch(address, size);
+}
+
 }  // namespace
 }  // namespace WebCore
 
@@ -59,7 +72,7 @@ void APS5_VABI _ZN7WebCore5ColorC1EOS0_(WebCore::Color* self, WebCore::Color&& o
     if (WebCore::IsOutOfLine(source)) {
         throw std::invalid_argument("OutOfLine Color unsupported");
     }
-    if (!GuestWritable_nid_no_patch(&other, sizeof(other))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!WebCore::IsGuestWritable(&other, sizeof(other))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     if (!GuestCopyOut_nid_no_patch(self, &source, sizeof(source))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     const WebCore::Color moved{};
     if (!GuestCopyOut_nid_no_patch(&other, &moved, sizeof(moved))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
@@ -71,7 +84,7 @@ void APS5_VABI _ZN7WebCore5ColorC2EOS0_(WebCore::Color* self, WebCore::Color&& o
     if (WebCore::IsOutOfLine(source)) {
         throw std::invalid_argument("OutOfLine Color unsupported");
     }
-    if (!GuestWritable_nid_no_patch(&other, sizeof(other))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!WebCore::IsGuestWritable(&other, sizeof(other))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     if (!GuestCopyOut_nid_no_patch(self, &source, sizeof(source))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     const WebCore::Color moved{};
     if (!GuestCopyOut_nid_no_patch(&other, &moved, sizeof(moved))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
@@ -106,7 +119,7 @@ WebCore::Color* APS5_VABI _ZN7WebCore5ColoraSEOS0_(WebCore::Color* self, WebCore
     if (target.m_colorAndFlags == source.m_colorAndFlags) {
         return self;
     }
-    if (!GuestWritable_nid_no_patch(&other, sizeof(other))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!WebCore::IsGuestWritable(&other, sizeof(other))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     if (!GuestCopyOut_nid_no_patch(self, &source, sizeof(source))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     const WebCore::Color moved{};
     if (!GuestCopyOut_nid_no_patch(&other, &moved, sizeof(moved))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);

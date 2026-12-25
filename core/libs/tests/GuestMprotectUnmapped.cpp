@@ -198,6 +198,9 @@ int main(int argc, char** argv) {
     Require(ProtectionAt(tail) == ProtectRead, "the mapped part before a trailing gap must be protected");
     Require(munmap_nid_postfix(tail, Page) == 0, "munmap of the remaining page failed");
     Require(Protect(tail, Page * 2, ProtectRead) == 0, "a range over pages that were all unmapped must succeed");
+    Require(Protect(nullptr, Page, ProtectRead) == 0, "a range at NULL must succeed and change nothing");
+    Require(Protect(reinterpret_cast<const void*>(16), Page - 16, ProtectReadWrite) == 0, "an unaligned range inside the first page must succeed");
+    Require(Protect(reinterpret_cast<const void*>(Page * 4), std::numeric_limits<std::uintptr_t>::max() - Page * 2, ProtectRead) == static_cast<int>(0x80020016), "a range whose page-rounded end wraps must fail with EINVAL");
 
     std::int64_t physical = -1;
     Require(sceKernelAllocateDirectMemory(0, std::numeric_limits<std::int64_t>::max(), Page * 3, 0, 0, &physical) == 0, "direct memory allocation failed");

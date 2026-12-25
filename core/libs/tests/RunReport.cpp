@@ -3,7 +3,9 @@
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <clocale>
 #include <csignal>
@@ -13,15 +15,25 @@
 #include <future>
 #include <iostream>
 #include <iterator>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
 #include <pthread.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -105,8 +117,11 @@ void ToggleTests() {
     Require(!ResolveToggle(flag("off"), flag("1")).enabled, "the environment variable beat the flag");
     const auto invalid = ResolveToggle(flag("maybe"), flag("0"));
     Require(!invalid.enabled && invalid.warnings.size() == 1, "an invalid flag did not warn and fall to the environment variable");
+    Require(Contains(invalid.warnings[0], "expected on or off"), "the invalid --aps5-report warning did not list accepted values");
     const auto invalidBoth = ResolveToggle(flag("yes"), flag("2"));
     Require(invalidBoth.enabled && !invalidBoth.explicitlyOn && invalidBoth.warnings.size() == 2, "two invalid values did not warn twice and fall to the default");
+    Require(Contains(invalidBoth.warnings[0], "expected on or off") && Contains(invalidBoth.warnings[1], "expected 1 or 0"),
+            "invalid toggle warnings did not list accepted values for flag and environment");
     Require(ResolveToggle(std::nullopt, flag("off")).enabled && ResolveToggle(std::nullopt, flag("off")).warnings.size() == 1, "APS5_REPORT=off is not the documented 0|1");
     Require(ResolveToggle(flag("1"), none).enabled && ResolveToggle(flag("1"), none).warnings.size() == 1, "--aps5-report=1 is not the documented on|off");
     const std::vector<std::string> arguments{"game", "--other", "--aps5-report=off", "--aps5-report=on", "--aps5-reports=off"};
@@ -153,7 +168,7 @@ void SerializeTests() {
     for (const char* part : {"{\n  \"format\": \"anyps5-report\",\n  \"version\": 1,\n  \"generated\": \"2026-10-29T12:00:00Z\",\n  \"anyps5\": {\n    \"commit\": \"40f2a9c3d1b7e5864a0c9d2e7f13b5a8c6d49e01\",\n    \"release\": \"v0.1.3\",\n    \"modified\": false\n  },\n",
                              "  \"game\": {\n    \"titleId\": \"PPSA12345\",\n    \"contentId\": null,\n    \"contentVersion\": \"01.002.000\",\n    \"name\": \"Example \\\"Game\\\"\"\n  },\n",
                              "  \"system\": {\n    \"os\": \"linux\",\n    \"osVersion\": null,\n    \"cpu\": null,\n    \"ramGiB\": null,\n    \"gpu\": null\n  },\n",
-                             "  \"run\": {\n    \"id\": \"0123456789abcdef0123456789abcdef\",\n    \"seconds\": 12.500,\n    \"exit\": \"clean\",\n    \"exitCode\": 0,\n    \"stage\": \"unknown\",\n    \"milestones\": {},\n    \"framesPresented\": 0,\n    \"averageFps\": null,\n    \"fpsWindowSeconds\": null,\n    \"frameMs\": null,\n    \"recovered\": false,\n    \"incomplete\": false\n  },\n",
+                             "  \"run\": {\n    \"id\": \"0123456789abcdef0123456789abcdef\",\n    \"seconds\": 12.500,\n    \"exit\": \"clean\",\n    \"exitCode\": 0,\n    \"stage\": \"unknown\",\n    \"milestones\": {},\n    \"framesPresented\": 0,\n    \"averageFps\": null,\n    \"fpsWindowSeconds\": null,\n    \"frameMs\": null,\n    \"longestFrameMs\": null,\n    \"recovered\": false,\n    \"incomplete\": false\n  },\n",
                              "  \"coverage\": {\n    \"milestones\": false,\n    \"missing\": false,\n    \"shaders\": false,\n    \"unsupported\": false,\n    \"imageFormats\": false,\n    \"descriptors\": false\n  },\n",
                              "  \"truncated\": {\n    \"functions\": 0,\n    \"unsupported\": 0,\n    \"imageFormats\": 0,\n    \"descriptors\": 0\n  },\n  \"missing\": {\n    \"functions\": []\n  },\n",
                              "  \"shaders\": {\n    \"compiled\": 0,\n    \"failed\": 0,\n    \"unsupported\": [],\n    \"imageFormats\": [],\n    \"descriptors\": []\n  },\n",
@@ -316,6 +331,32 @@ void FinishWhileProviderBlockedTest() {
     starter.join();
     Require(returned, "Finish blocked while the game metadata lock was held");
     Require(Contains(Read(collector.ReportPath()), "\"kind\": \"assert\""), "the report of the assertion was not written");
+}
+
+void StartDoesNotWaitForGameTest() {
+    Directory executable, user;
+    std::promise<void> loaded;
+    const auto calls = std::make_shared<std::atomic<int>>(0);
+    auto settings = SettingsFor(executable.path, user.path, IdA);
+    settings.game = [calls, ready = loaded.get_future().share()] {
+        RunReport::GameInfo game;
+        if (++*calls == 1) {
+            ready.wait();
+        } else {
+            game.titleId = "PPSA12345";
+        }
+        return game;
+    };
+    RunReport::Collector collector(std::move(settings));
+    const auto begin = std::chrono::steady_clock::now();
+    const bool started = collector.Start();
+    collector.NoteGame();
+    const auto elapsed = std::chrono::steady_clock::now() - begin;
+    loaded.set_value();
+    collector.Finish(RunReport::Exit::Abort, {RunReport::Kind::Assert, RunReport::Reason::Crash, std::nullopt}, std::nullopt);
+    Require(started, "the collector did not start");
+    Require(elapsed < std::chrono::milliseconds(900), "loading waited for a game provider that cannot answer yet");
+    Require(*calls == 2 && Contains(Read(collector.ReportPath()), "\"titleId\": \"PPSA12345\""), "a registration during a read did not read the game again");
 }
 
 void CleanFinishReadsGameOnceTest() {
@@ -1109,6 +1150,18 @@ void ObservationsTest() {
     collector.NoteShader(1);
     collector.NoteShader(2);
     collector.NoteMissingFunction("libSceNpTrophy", "sceNpTrophyCreateContext", "core/libs/prx/libSceNpTrophy/a.cpp:10");
+    collector.NoteMissingFunction("libTest", "fnCallers", "", "eboot.bin+0x1000");
+    collector.NoteMissingFunction("libTest", "fnCallers", "", "eboot.bin+0x1000");
+    collector.NoteMissingFunction("libTest", "fnCallers", "", "eboot.bin+0x2000");
+    for (int index = 0; index < 8; ++index) {
+        collector.NoteMissingFunction("libTest", "fnCallerValidation", "", "Invalid Guest" + std::to_string(index) + "+0x1000");
+    }
+    collector.NoteMissingFunction("libTest", "fnCallerValidation", "", "KnownGuest+0x112c");
+    for (int index = 0; index < 10; ++index) {
+        collector.NoteMissingFunction(
+            "libTest", "fnCallerCap", "",
+            "Guest" + std::to_string(index) + "+0x1000");
+    }
     collector.NoteMissingFunction("libSceNpTrophy", "sceNpTrophyCreateContext", "core/libs/prx/libSceNpTrophy/a.cpp:10");
     collector.NoteMissingFunction("", "legacyCaller", "");
     collector.NoteUnsupportedInstruction("VOP3", "V_CVT_PK_U8_F32", 256, "core/shader/recompiler/Translator/src/Vop3.cpp:812");
@@ -1117,6 +1170,22 @@ void ObservationsTest() {
     collector.NoteDescriptor(4, RunReport::Status::Accepted, 0);
     collector.NoteDescriptor(4, RunReport::Status::Accepted, 0);
     collector.Finish(RunReport::Exit::Clean, {}, 0);
+    const auto callerReport = Read(collector.ReportPath());
+    Require(Contains(callerReport, "KnownGuest+0x112c"),
+        "eight invalid callers consumed the caller limit before the valid caller was recorded");
+    Require(Contains(callerReport, "eboot.bin+0x1000") && Contains(callerReport, "eboot.bin+0x2000"),
+        "distinct caller offsets were not retained");
+    const auto firstCaller = callerReport.find("eboot.bin+0x1000");
+    Require(callerReport.find("eboot.bin+0x1000", firstCaller + 1) == std::string::npos,
+        "a duplicate caller was serialized more than once");
+
+    for (int index = 0; index < 8; ++index) {
+        const auto caller = "Guest" + std::to_string(index) + "+0x1000";
+        Require(Contains(callerReport, caller), "one of the first eight callers was omitted: " + caller);
+    }
+    Require(!Contains(callerReport, "Guest8+0x1000") &&
+            !Contains(callerReport, "Guest9+0x1000"),
+        "the caller list exceeded its eight-entry limit");
     const auto text = Read(collector.ReportPath());
     for (const char* part : {"\"stage\": \"presents\"", "\"loaded\":", "\"started\":", "\"firstDraw\":", "\"firstPresent\":", "\"framesPresented\": 5", "\"compiled\": 3", "\"failed\": 1", "\"cacheHits\": 1",
                              "\"library\": \"libSceNpTrophy\",\n        \"name\": \"sceNpTrophyCreateContext\",\n        \"calls\": 2", "\"library\": null,\n        \"name\": \"legacyCaller\"",
@@ -1230,6 +1299,37 @@ void FrameTimesReportTest() {
     Require(Contains(RunReport::Serialize(report, RunReport::HostIdentifiers{}), "\"p99\": 3.000"), "covered frame percentiles must be written");
 }
 
+void LongestFrameTest() {
+    Directory executable, user;
+    RunReport::Collector collector(Covered(executable.path, user.path, IdA));
+    Require(collector.Start(), "the collector did not start");
+    collector.NoteFramePresented();
+    collector.Finish(RunReport::Exit::Clean, {}, 0);
+    Require(Contains(Read(collector.ReportPath()), "\"longestFrameMs\": null"), "one frame gives no longest frame");
+    Directory second, other;
+    RunReport::Collector stalled(Covered(second.path, other.path, IdB));
+    Require(stalled.Start(), "the collector did not start");
+    stalled.NoteFramePresented();
+    stalled.NoteFramePresented();
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    stalled.NoteFramePresented();
+    stalled.NoteFramePresented();
+    stalled.Finish(RunReport::Exit::Clean, {}, 0);
+    const auto text = Read(stalled.ReportPath());
+    const auto at = text.find("\"longestFrameMs\": ");
+    Require(at != std::string::npos, "the longest frame is missing: " + text);
+    Require(std::stod(text.substr(at + 18u)) >= 55.0, "the longest frame is not the stall: " + text);
+    RunReport::Report report;
+    report.observed.framesPresented = 3;
+    report.observed.longestFrameMs = 2.0e9;
+    Require(Contains(RunReport::Serialize(report, RunReport::HostIdentifiers{}), "\"longestFrameMs\": null"), "a longest frame out of range must not be written");
+    report.observed.longestFrameMs = 12.5;
+    report.observed.coverage.milestones = false;
+    Require(Contains(RunReport::Serialize(report, RunReport::HostIdentifiers{}), "\"longestFrameMs\": null"), "a run without milestone coverage must not show its longest frame");
+    report.observed.coverage.milestones = true;
+    Require(Contains(RunReport::Serialize(report, RunReport::HostIdentifiers{}), "\"longestFrameMs\": 12.500"), "a covered longest frame must be written");
+}
+
 void CompileTimeTest() {
     Directory executable, user;
     RunReport::Collector collector(Covered(executable.path, user.path, IdA));
@@ -1284,19 +1384,52 @@ void RecipeRedactionTest() {
 void RecipeEnvironmentTest() {
     Require(RunReport::RecipeVariableAllowed("ANYPS5_GPU"), "an ANYPS5 variable is kept");
     Require(!RunReport::RecipeVariableAllowed("PATH"), "a variable outside ANYPS5_ is not recorded");
-    Require(!RunReport::RecipeVariableAllowed("anyps5_gpu"), "the prefix is case sensitive");
+#ifdef _WIN32
+    Require(RunReport::RecipeVariableAllowed("anyps5_gpu"), "Windows ANYPS5 names are case insensitive");
+#else
+    Require(!RunReport::RecipeVariableAllowed("anyps5_gpu"), "Linux ANYPS5 names are case sensitive");
+#endif
     for (const char* name : {"ANYPS5_API_TOKEN", "ANYPS5_KEYFILE", "ANYPS5_DB_PASSWORD", "ANYPS5_client_secret", "ANYPS5_secret", "ANYPS5_PSN_PASSCODE", "ANYPS5_NP_AUTH", "ANYPS5_SESSION_COOKIE"}) {
         Require(!RunReport::RecipeVariableAllowed(name), std::string("a secret-named variable was allowed: ") + name);
     }
     const RunReport::EnvironmentVariables all{{"ANYPS5_ZETA", "1"}, {"ANYPS5_API_TOKEN", "x"}, {"HOME", "/root"}, {"ANYPS5_ALPHA", "0"}};
     const auto kept = RunReport::RecipeEnvironment(all);
     Require(kept == RunReport::EnvironmentVariables({{"ANYPS5_ALPHA", "0"}, {"ANYPS5_ZETA", "1"}}), "the recipe keeps sorted ANYPS5 variables only");
+    const RunReport::EnvironmentVariables mixed{{"anyps5_gpu", "GPU"}, {"AnYpS5_ApI_ToKeN", "hidden"}};
+#ifdef _WIN32
+    Require(RunReport::RecipeEnvironment(mixed) == RunReport::EnvironmentVariables({{"anyps5_gpu", "GPU"}}),
+            "Windows recipe keeps mixed-case settings with their original names and rejects secrets");
+#else
+    Require(RunReport::RecipeEnvironment(mixed).empty(), "Linux recipe requires exact-case prefixes");
+#endif
     for (const auto& [name, value] : RunReport::ProcessEnvironment()) {
         Require(RunReport::RecipeVariableAllowed(name), "the captured environment holds a name the recipe may not record: " + name);
     }
+#ifdef _WIN32
+    Require(SetEnvironmentVariableW(L"AnYpS5_ReCiPe_CaSe_TeSt", L"2") != 0, "the mixed-case Windows canary was not set");
+    Require(SetEnvironmentVariableW(L"AnYpS5_ReCiPe_Api_ToKeN", L"hidden") != 0, "the secret Windows canary was not set");
+    Require(SetEnvironmentVariableW(L"AnYpS5_ReCiPe_UtF8_TeSt", L"\u00e9") != 0, "the UTF-8 Windows canary was not set");
+    const auto process = RunReport::ProcessEnvironment();
+    SetEnvironmentVariableW(L"AnYpS5_ReCiPe_CaSe_TeSt", nullptr);
+    SetEnvironmentVariableW(L"AnYpS5_ReCiPe_Api_ToKeN", nullptr);
+    SetEnvironmentVariableW(L"AnYpS5_ReCiPe_UtF8_TeSt", nullptr);
+    Require(std::ranges::find(process, std::pair<std::string, std::string>{"AnYpS5_ReCiPe_CaSe_TeSt", "2"}) != process.end(),
+            "the Windows process recipe missed a mixed-case ANYPS5 variable");
+    Require(std::ranges::none_of(process, [](const auto& entry) { return entry.first == "AnYpS5_ReCiPe_Api_ToKeN"; }),
+            "the Windows process recipe included a mixed-case secret");
+    Require(std::ranges::find(process, std::pair<std::string, std::string>{"AnYpS5_ReCiPe_UtF8_TeSt", "\xc3\xa9"}) != process.end(),
+            "the Windows process recipe lost a UTF-8 value");
+#endif
     Require(RunReport::ConfigFileNames({{"ANYPS5_INPUT_CONFIG", "/home/a/pad/input.json"}, {"ANYPS5_GPU", "x"}}) == std::vector<std::string>({"input.json"}),
             "only the input config is recorded, by file name");
     Require(RunReport::ConfigFileNames({{"ANYPS5_INPUT_CONFIG", ""}}).empty(), "an empty config path names no file");
+#ifdef _WIN32
+    Require(RunReport::ConfigFileNames({{"AnYpS5_InPuT_CoNfIg", "/home/a/pad/input.json"}}) == std::vector<std::string>({"input.json"}),
+            "a mixed-case Windows input config is recorded by file name");
+#else
+    Require(RunReport::ConfigFileNames({{"AnYpS5_InPuT_CoNfIg", "/home/a/pad/input.json"}}).empty(),
+            "Linux input config names are case sensitive");
+#endif
 }
 
 void RecipeSerializeTest() {
@@ -1316,8 +1449,76 @@ void RecipeSerializeTest() {
     Require(Contains(text, "\"ANYPS5_GPU\": \"AMD Radeon\"") && Contains(text, "\"ANYPS5_INPUT_CONFIG\": \"[redacted]\""), "environment values are redacted per value: " + text);
     Require(Contains(text, "\"configFiles\": [\n    \"pad.json\"\n  ]") && Contains(text, "\"commit\": \"" + std::string(40u, 'b') + "\""), "config names or the build commit are missing: " + text);
     Require(!Contains(text, "alice"), "a user name reached the recipe: " + text);
+    Require(Contains(text, "\"input\": {\n    \"recording\": null,\n    \"recordingTruncated\": false,\n    \"script\": null,\n    \"scriptLoopMs\": null,\n    \"replay\": null,\n    \"record\": null,\n    \"live\": false,\n    \"keyboardIgnored\": false\n  }"),
+            "a run without input settings must say so: " + text);
+    recipe.input.script = "alice-route.txt";
+    recipe.input.scriptLoopMs = 500;
+    recipe.input.live = true;
+    recipe.recording = "anyps5-pad.txt";
+    recipe.recordingTruncated = true;
+    const auto input = RunReport::SerializeRecipe(recipe, host);
+    Require(Contains(input, "\"recording\": \"anyps5-pad.txt\",\n    \"recordingTruncated\": true") && Contains(input, "\"scriptLoopMs\": 500") && Contains(input, "\"live\": true"),
+            "the input settings are missing: " + input);
+    Require(Contains(input, "\"script\": \"[redacted]\"") && !Contains(input, "alice"), "an input file name is filtered like any value: " + input);
     recipe.environment = {{"ANYPS5_API_TOKEN", "hidden"}};
     Require(!Contains(RunReport::SerializeRecipe(recipe, host), "hidden"), "a secret variable value reached the recipe");
+}
+
+void InputSetupTest() {
+    std::map<std::string, std::string> set;
+    const auto read = [&](const char* name) -> std::optional<std::string> {
+        const auto found = set.find(name);
+        if (found == set.end()) return std::nullopt;
+        return found->second;
+    };
+    auto input = RunReport::InputSetupFrom(read);
+    Require(!input.script && !input.replay && !input.record && !input.scriptLoopMs && !input.live && !input.keyboardIgnored, "no input variable gives an empty setup");
+    set = {{"APS5_PAD_SCRIPT", "/home/someone/routes/menu.txt"},
+           {"APS5_PAD_SCRIPT_LOOP_MS", "250"},
+           {"APS5_PAD_REPLAY", "C:\\Users\\someone\\play.txt"},
+           {"APS5_PAD_RECORD", "out.txt"},
+           {"APS5_PAD_INPUT_FILE", "/tmp/anyps5-pad"},
+           {"APS5_NO_PAD_INPUT", ""}};
+    input = RunReport::InputSetupFrom(read);
+    Require(input.script == "menu.txt" && input.replay == "play.txt" && input.record == "out.txt", "only the file names of the input files are kept");
+    Require(input.scriptLoopMs == 250 && input.live && input.keyboardIgnored, "the loop, the live input and the ignored keyboard were not read");
+    set = {{"APS5_PAD_SCRIPT_LOOP_MS", "250"}, {"APS5_PAD_SCRIPT_LIVE", "/tmp/live"}, {"APS5_PAD_INPUT_FILE", ""}};
+    input = RunReport::InputSetupFrom(read);
+    Require(!input.scriptLoopMs && input.live, "a loop without a script means nothing, and the live script is live input");
+    set = {{"APS5_PAD_SCRIPT", "a.txt"}, {"APS5_PAD_SCRIPT_LOOP_MS", "ten"}};
+    Require(!RunReport::InputSetupFrom(read).scriptLoopMs, "a loop that is not a number is left out");
+}
+
+void PadInputFileTest() {
+    Directory executable, user;
+    const std::string recording = "APS5_PAD_RECORDING 1\n0 0 128 128 128 128 0 0\n250 4000 128 128 128 128 0 0\n";
+    RunReport::Collector collector(Covered(executable.path, user.path, IdA));
+    Require(collector.Start(), "the collector did not start");
+    collector.NotePadInput(recording.substr(0, 21));
+    collector.NotePadInput(recording.substr(21));
+    collector.Finish(RunReport::Exit::Clean, {}, 0);
+    const auto folder = collector.ReportPath().parent_path();
+    Require(Read(folder / "anyps5-pad.txt") == recording, "the controller input was not written beside the report as it came");
+    Require(Contains(Read(folder / "anyps5-recipe.json"), "\"recording\": \"anyps5-pad.txt\",\n    \"recordingTruncated\": false"), "the recipe does not name the recording");
+
+    RunReport::Collector next(Covered(executable.path, user.path, IdB));
+    Require(next.Start(), "the second collector did not start");
+    next.Finish(RunReport::Exit::Clean, {}, 0);
+    Require(!fs::exists(folder / "anyps5-pad.txt"), "an earlier run's controller input was left beside a report without any");
+    Require(Contains(Read(folder / "anyps5-recipe.json"), "\"recording\": null"), "a run without input named a recording");
+
+    RunReport::Collector full(Covered(executable.path, user.path, IdA));
+    Require(full.Start(), "the third collector did not start");
+    const std::string line = "1000 4000 128 128 128 128 0 0\n";
+    full.NotePadInput("APS5_PAD_RECORDING 1\n");
+    for (std::size_t written = 21; written + line.size() <= RunReport::PadInputLimit; written += line.size()) full.NotePadInput(line);
+    full.NotePadInput(line);
+    full.NotePadInput("1\n");
+    bool truncated = false;
+    const auto kept = full.PadInput(&truncated);
+    Require(truncated && kept.size() <= RunReport::PadInputLimit && kept.ends_with(line), "the input past the limit must be dropped whole lines at a time");
+    full.Finish(RunReport::Exit::Clean, {}, 0);
+    Require(Contains(Read(folder / "anyps5-recipe.json"), "\"recordingTruncated\": true"), "the recipe does not say the recording was cut short");
 }
 
 void RecipeFileTest() {
@@ -1399,16 +1600,76 @@ void Dump(const fs::path& directory) {
     fs::copy_file(collector.ReportPath(), directory / "collector-clean.json", fs::copy_options::overwrite_existing);
 }
 
-#ifndef _WIN32
+#ifdef _WIN32
+int RunChild(const fs::path& executable, const fs::path& directory, const std::string& mode) {
+    std::wstring environment;
+    if (wchar_t* strings = GetEnvironmentStringsW()) {
+        for (const wchar_t* entry = strings; *entry != L'\0'; entry += std::wcslen(entry) + 1) {
+            if (_wcsnicmp(entry, L"APS5_REPORT=", 12) != 0) environment.append(entry).push_back(L'\0');
+        }
+        FreeEnvironmentStringsW(strings);
+    }
+    environment.append(L"APS5_REPORT=1").push_back(L'\0');
+    environment.push_back(L'\0');
+    std::wstring command = L"\"" + executable.wstring() + L"\" --child " + fs::path(mode).wstring();
+    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+    const HANDLE null = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr);
+    Require(null != INVALID_HANDLE_VALUE, "could not open NUL");
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput = null;
+    startup.hStdError = null;
+    PROCESS_INFORMATION process{};
+    const BOOL created = CreateProcessW(executable.wstring().c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_UNICODE_ENVIRONMENT, environment.data(),
+        directory.wstring().c_str(), &startup, &process);
+    CloseHandle(null);
+    Require(created != FALSE, "could not start the child process");
+    WaitForSingleObject(process.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(process.hProcess, &code);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return static_cast<int>(code);
+}
+
+bool EndedThroughAbort(int status) {
+    return status == 3 || static_cast<DWORD>(status) == 0xC0000409u;
+}
+
+bool ExitedWith(int status, int code) {
+    return status == code;
+}
+
+void RunOnThread(void* (*body)(void*)) {
+    std::thread(body, nullptr).join();
+}
+#else
+void RunOnThread(void* (*body)(void*)) {
+    pthread_t thread;
+    pthread_create(&thread, nullptr, body, nullptr);
+    pthread_join(thread, nullptr);
+}
+
 int RunChild(const fs::path& executable, const fs::path& directory, const std::string& mode, const std::string& arguments = "", const std::string& environment = "APS5_REPORT=1") {
     const auto command = "cd '" + directory.string() + "' && " + environment + " exec '" + executable.string() + "' --child " + mode + " " + arguments + " 2>/dev/null";
     return std::system(command.c_str());
 }
 
+bool EndedThroughAbort(int status) {
+    return (WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT) || (WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGABRT);
+}
+
+bool ExitedWith(int status, int code) {
+    return WIFEXITED(status) && WEXITSTATUS(status) == code;
+}
+#endif
+
 fs::path Self;
 
 fs::path CopySelf(const Directory& directory) {
-    const auto copy = directory.path / "game";
+    const auto copy = directory.path / ("game" + Self.extension().string());
     fs::copy_file(Self, copy);
     return copy;
 }
@@ -1416,6 +1677,36 @@ fs::path CopySelf(const Directory& directory) {
 std::string Report(const Directory& directory) {
     return Read(directory.path / "anyps5-report.json");
 }
+
+void UncaughtMissingFunctionTest(const std::string& mode) {
+    Directory directory;
+    const int status = RunChild(CopySelf(directory), directory.path, mode);
+    Require(EndedThroughAbort(status), "the " + mode + " run did not end through abort");
+    const auto text = Report(directory);
+    for (const char* part : {"\"exit\": \"abort\"", "\"reason\": \"runtime-stop\"", "\"kind\": \"missing-function\"", "\"message\": \"Called sceNpUncaught, which is not implemented.\"", "\"name\": \"sceNpUncaught\"", "\"calls\": 1"}) {
+        Require(Contains(text, part), "the report of the " + mode + " run that ended in std::terminate lacks " + part + ": " + text);
+    }
+}
+
+void ChildUncaughtMissingFunctionTest() {
+    UncaughtMissingFunctionTest("uncaught-missing-function");
+}
+
+void ChildRestoredTerminateHandlerTest() {
+    UncaughtMissingFunctionTest("restored-terminate-handler");
+}
+
+void ChildTerminateHandlerExitTest() {
+    Directory directory;
+    const int status = RunChild(CopySelf(directory), directory.path, "terminate-handler-exits");
+    Require(ExitedWith(status, 3), "the run whose own terminate handler exits with 3 did not exit with 3");
+    const auto text = Report(directory);
+    for (const char* part : {"\"exit\": \"clean\"", "\"exitCode\": 3", "\"reason\": \"guest-exit\""}) {
+        Require(Contains(text, part), std::string("the report of the run whose terminate handler exits lacks ") + part + ": " + text);
+    }
+}
+
+#ifndef _WIN32
 
 void ChildExitTest() {
     Directory directory;
@@ -1441,26 +1732,6 @@ void ChildMissingFunctionTest() {
     const auto text = Report(directory);
     for (const char* part : {"\"kind\": \"none\"", "\"exit\": \"clean\"", "\"name\": \"sceNpCaught\"", "\"calls\": 1", "\"missing\": true"}) {
         Require(Contains(text, part), std::string("the report of the caught missing function lacks ") + part + ": " + text);
-    }
-}
-
-void ChildUncaughtMissingFunctionTest() {
-    Directory directory;
-    const int status = RunChild(CopySelf(directory), directory.path, "uncaught-missing-function");
-    Require((WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT) || (WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGABRT), "the run that left an unimplemented function uncaught did not end through abort");
-    const auto text = Report(directory);
-    for (const char* part : {"\"exit\": \"abort\"", "\"reason\": \"runtime-stop\"", "\"kind\": \"missing-function\"", "\"message\": \"Called sceNpUncaught, which is not implemented.\"", "\"name\": \"sceNpUncaught\"", "\"calls\": 1"}) {
-        Require(Contains(text, part), std::string("the report of the run that ended in std::terminate lacks ") + part + ": " + text);
-    }
-}
-
-void ChildTerminateHandlerExitTest() {
-    Directory directory;
-    const int status = RunChild(CopySelf(directory), directory.path, "terminate-handler-exits");
-    Require(WIFEXITED(status) && WEXITSTATUS(status) == 3, "the run whose own terminate handler exits with 3 did not exit with 3");
-    const auto text = Report(directory);
-    for (const char* part : {"\"exit\": \"clean\"", "\"exitCode\": 3", "\"reason\": \"guest-exit\""}) {
-        Require(Contains(text, part), std::string("the report of the run whose terminate handler exits lacks ") + part + ": " + text);
     }
 }
 
@@ -1497,6 +1768,67 @@ void GuestRootIsNotFixedAtLoadTest() {
     Require(SamePath(fs::path(resolved).parent_path(), directory.path / "later"), "the guest root was fixed when the library loaded, not at the first path lookup: " + resolved);
 }
 
+int ExecuteChild(const fs::path& executable, const fs::path& directory, std::vector<std::string> arguments, std::vector<std::string> environment) {
+    std::vector<char*> argumentPointers, environmentPointers;
+    for (auto& argument : arguments) argumentPointers.push_back(argument.data());
+    argumentPointers.push_back(nullptr);
+    for (auto& entry : environment) environmentPointers.push_back(entry.data());
+    environmentPointers.push_back(nullptr);
+    const std::string folder = directory.string();
+    const std::string program = executable.string();
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    Require(child >= 0, "fork failed");
+    if (child == 0) {
+        const int null = open("/dev/null", O_WRONLY);
+        if (null >= 0) dup2(null, STDERR_FILENO);
+        if (chdir(folder.c_str()) == 0) execve(program.c_str(), argumentPointers.data(), environmentPointers.data());
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    return status;
+}
+
+void ChildRecipeCaptureTest() {
+    Directory directory;
+    const auto copy = CopySelf(directory);
+    const std::string nonAscii = "h\xc3\xa9llo \xe2\x98\x83";
+    const std::vector<std::string> arguments{copy.string(), "--child", "recipe", nonAscii, "", "two words", "bad\xff"};
+    std::vector<std::string> environment{"APS5_REPORT=1", "PATH=/usr/bin:/bin", "ANYPS5_GPU=Radeon \xc3\xa9", "ANYPS5_EMPTY=", "ANYPS5_NOEQUALS", "=ANYPS5_LEADING=x",
+        "ANYPS5_DUP=zfirst", "ANYPS5_DUP=asecond", "ANYPS5_PAIR=b=c", "ANYPS5_API_TOKEN=hidden", "anyps5_lower=x", "ANYPS5_INPUT_CONFIG=/tmp/pads/pad.json"};
+    constexpr int many = 300;
+    for (int index = 0; index < many; ++index) {
+        char entry[40];
+        std::snprintf(entry, sizeof(entry), "ANYPS5_MANY_%03d=v%03d", index, index);
+        environment.emplace_back(entry);
+    }
+    for (const char* name : {"USER", "USERNAME", "LOGNAME", "HOME", "USERPROFILE", "HOSTNAME", "COMPUTERNAME"}) {
+        if (const char* value = std::getenv(name)) environment.push_back(std::string(name) + "=" + value);
+    }
+    const auto host = RunReport::CurrentHostIdentifiers();
+    const auto kept = [&](const std::string& value) { return RunReport::RedactedValue(value, host); };
+    const int status = ExecuteChild(copy, directory.path, arguments, environment);
+    Require(WIFEXITED(status) && WEXITSTATUS(status) == 0, "the recipe child did not exit normally");
+    const auto text = Read(directory.path / "anyps5-recipe.json");
+    Require(Contains(text, "\"argv\": [\n    \"[redacted]\",\n    \"" + kept("--child") + "\",\n    \"" + kept("recipe") + "\",\n    \"" + kept(nonAscii) + "\",\n    \"[redacted]\",\n    \"" + kept("two words") + "\",\n    \"[redacted]\"\n  ]"),
+        "argv is not recorded in order as the process received it, with the path, the empty and the invalid UTF-8 argument redacted: " + text);
+    std::string expected = "\"environment\": {\n    \"ANYPS5_DUP\": \"" + kept("zfirst") + "\",\n    \"ANYPS5_EMPTY\": \"[redacted]\",\n    \"ANYPS5_GPU\": \"" + kept("Radeon \xc3\xa9") + "\",\n    \"ANYPS5_INPUT_CONFIG\": \"[redacted]\",\n";
+    for (int index = 0; index < many; ++index) {
+        char value[8];
+        std::snprintf(value, sizeof(value), "v%03d", index);
+        char entry[32];
+        std::snprintf(entry, sizeof(entry), "    \"ANYPS5_MANY_%03d\": \"", index);
+        expected += entry + kept(value) + "\",\n";
+    }
+    expected += "    \"ANYPS5_PAIR\": \"" + kept("b=c") + "\"\n  }";
+    Require(Contains(text, expected), "the environment is not the sorted ANYPS5 variables the process received, each with the value getenv reads: " + text);
+    for (const char* absent : {"NOEQUALS", "LEADING", "asecond", "hidden", "API_TOKEN", "anyps5_lower", "PATH", "APS5_REPORT"}) {
+        Require(!Contains(text, absent), std::string("the recipe records what it must not: ") + absent + ": " + text);
+    }
+    Require(Contains(text, "\"configFiles\": [\n    \"" + kept("pad.json") + "\"\n  ]"), "the input config file name is missing: " + text);
+}
+
 void LibraryFromSourceTest() {
     Directory directory;
     RunChild(CopySelf(directory), directory.path, "library-path");
@@ -1516,10 +1848,30 @@ int main(int argc, char** argv) {
             Dump(argv[2]);
             return 0;
         }
-#ifndef _WIN32
         const std::string first = argc > 1 ? argv[1] : "";
         if (first == "--child" && argc > 2) {
+#ifdef _WIN32
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+#else
+            const rlimit noCore{1, 1};
+            setrlimit(RLIMIT_CORE, &noCore);
+#endif
             const std::string mode = argv[2];
+            if (mode == "uncaught-missing-function") {
+                RunOnThread([](void*) -> void* { NotImplemented_nid_no_patch("sceNpUncaught"); return nullptr; });
+                return 0;
+            }
+            if (mode == "restored-terminate-handler") {
+                _ZSt13set_terminatePFvvE_nid_postfix(_ZSt13set_terminatePFvvE_nid_postfix([] { LibcExit_nid_no_patch(3); }));
+                RunOnThread([](void*) -> void* { NotImplemented_nid_no_patch("sceNpUncaught"); return nullptr; });
+                return 0;
+            }
+            if (mode == "terminate-handler-exits") {
+                _ZSt13set_terminatePFvvE_nid_postfix([] { LibcExit_nid_no_patch(3); });
+                RunOnThread([](void*) -> void* { NotImplemented_nid_no_patch("sceNpHandled"); return nullptr; });
+                return 0;
+            }
+#ifndef _WIN32
             if (mode == "exit") LibcExit_nid_no_patch(7);
             if (mode == "library-path") {
                 LibcRunReportMissingFunction_nid_no_patch("fnX_nid_postfix", "/home/x/core/libs/prx/libA/sub/prx/libB/c.cpp", 5);
@@ -1552,6 +1904,10 @@ int main(int argc, char** argv) {
                 LibcRunReportFinishExit_nid_no_patch(0);
                 return 0;
             }
+            if (mode == "recipe") {
+                LibcRunReportFinishExit_nid_no_patch(0);
+                return 0;
+            }
             if (mode == "enabled") {
                 std::ofstream("enabled.txt") << (LibcRunReportEnabled_nid_no_patch() ? "1" : "0");
                 return 0;
@@ -1561,29 +1917,18 @@ int main(int argc, char** argv) {
                 LibcRunReportFinishExit_nid_no_patch(0);
                 return 0;
             }
-            if (mode == "uncaught-missing-function") {
-                pthread_t thread;
-                pthread_create(&thread, nullptr, [](void*) -> void* { NotImplemented_nid_no_patch("sceNpUncaught"); return nullptr; }, nullptr);
-                pthread_join(thread, nullptr);
-                return 0;
-            }
-            if (mode == "terminate-handler-exits") {
-                _ZSt13set_terminatePFvvE_nid_postfix([] { LibcExit_nid_no_patch(3); });
-                pthread_t thread;
-                pthread_create(&thread, nullptr, [](void*) -> void* { NotImplemented_nid_no_patch("sceNpHandled"); return nullptr; }, nullptr);
-                pthread_join(thread, nullptr);
-                return 0;
-            }
             if (mode == "caught-missing-function") {
                 try { NotImplemented_nid_no_patch("sceNpCaught_nid_postfix"); } catch (const std::exception&) {}
                 LibcRunReportFinishExit_nid_no_patch(0);
                 return 0;
             }
             std::raise(SIGKILL);
+#else
+            TerminateProcess(GetCurrentProcess(), 137);
+#endif
             return 3;
         }
         Self = fs::absolute(argv[0]);
-#endif
         Run("toggle", ToggleTests);
         Run("privacy", PrivacyTests);
         Run("serialize", SerializeTests);
@@ -1595,6 +1940,7 @@ int main(int argc, char** argv) {
         Run("canary", CanaryTests);
         Run("flag-from-temporary", FlagFromTemporaryTest);
         Run("finish-while-provider-blocked", FinishWhileProviderBlockedTest);
+        Run("start-does-not-wait-for-game", StartDoesNotWaitForGameTest);
         Run("clean-finish-reads-game-once", CleanFinishReadsGameOnceTest);
         Run("parent-link", ParentLinkTest);
         Run("privacy-isolated", PrivacyIsolatedTest);
@@ -1637,6 +1983,7 @@ int main(int argc, char** argv) {
         Run("frame-percentile", FramePercentileTest);
         Run("frame-ring-wiring", FrameRingWiringTest);
         Run("frame-times-report", FrameTimesReportTest);
+        Run("longest-frame", LongestFrameTest);
         Run("compile-time-total", CompileTimeTest);
         Run("compile-time-report", CompileTimeReportTest);
         Run("slow-compile-count", SlowCompileTest);
@@ -1644,16 +1991,20 @@ int main(int argc, char** argv) {
         Run("recipe-environment", RecipeEnvironmentTest);
         Run("recipe-serialize", RecipeSerializeTest);
         Run("recipe-file", RecipeFileTest);
+        Run("input-setup", InputSetupTest);
+        Run("pad-input-file", PadInputFileTest);
+        Run("child-uncaught-missing-function", ChildUncaughtMissingFunctionTest);
+        Run("child-restored-terminate-handler", ChildRestoredTerminateHandlerTest);
+        Run("child-terminate-handler-exits", ChildTerminateHandlerExitTest);
 #ifndef _WIN32
         Run("child-exit", ChildExitTest);
         Run("child-flag", ChildFlagTest);
         Run("child-library-from-source", LibraryFromSourceTest);
+        Run("child-recipe-capture", ChildRecipeCaptureTest);
         Run("child-enabled", ChildEnabledTest);
         Run("child-gpu", ChildGpuTest);
         Run("child-guest-root-not-fixed-at-load", GuestRootIsNotFixedAtLoadTest);
         Run("child-missing-function", ChildMissingFunctionTest);
-        Run("child-uncaught-missing-function", ChildUncaughtMissingFunctionTest);
-        Run("child-terminate-handler-exits", ChildTerminateHandlerExitTest);
 #endif
         std::printf("run report tests: %d passed, %d failed, %d not run\n", passed, failed, notRun);
         if (passed + failed + notRun == 0) {

@@ -121,6 +121,7 @@ struct Case {
     bool masked = false;
     bool fault = false;
     bool wrappedIndex = false;
+    std::uint32_t oob = 0;
 };
 
 constexpr Case Cases[]{
@@ -136,6 +137,9 @@ constexpr Case Cases[]{
     {"wrapped offset", 1024, 16, false, true},
     {"structured", 1024, 37, false, false, 16},
     {"structured partial", 1024, 10, false, false, 6},
+    {"structured index bounds", 1024, 10, false, false, 6, false, false, false, 1},
+    {"structured records bounds", 1024, 10, false, false, 6, false, false, false, 2},
+    {"structured no records", 1024, 0, false, false, 6, false, false, false, 2},
     {"masked EXEC", 1024, 1024, false, false, 0, true},
     {"offset wrap canceled by index", 1024, 0xffffffffu, false, false, 0, false, false, true}};
 
@@ -172,7 +176,7 @@ void Run(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::uint32_t compo
     std::vector<std::uint32_t> expected(TotalBytes / 4u, Guard);
     for (std::size_t index = 0; index < OutputBase / 4u; ++index) expected[index] = 0x52000000u + static_cast<std::uint32_t>(index) * 0x00010203u;
     expected[0] = test.records;
-    expected[1] = test.stride != 0u ? 0x01016facu : 0x31016facu;
+    expected[1] = test.stride != 0u ? 0x01016facu | test.oob << 28u : 0x31016facu;
     std::memcpy(guest.Data(), expected.data(), TotalBytes);
     const auto descriptor = reinterpret_cast<std::uintptr_t>(guest.Data());
     const auto input = descriptor + test.base;
@@ -201,7 +205,8 @@ void Run(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::uint32_t compo
         for (std::uint32_t component = 0; component < components; ++component) {
             const std::uint32_t offset = (test.wrappedIndex ? 0xfffffff8u : test.wrap ? 0xfffffffcu : test.stride != 0u ? 0u : lane * 16u) + component * 4u;
             std::uint32_t value = 0;
-            const bool inBounds = test.stride != 0u ? lane < test.records && offset < test.stride : test.records >= 4u && offset <= test.records - 4u && (!test.swizzle || test.wrappedIndex || offset <= 1020u);
+            const bool structuredInBounds = test.oob == 2u ? test.records != 0u : lane < test.records && (test.oob == 1u || offset + 4u <= test.stride);
+            const bool inBounds = test.stride != 0u ? structuredInBounds : test.records >= 4u && offset <= test.records - 4u && (!test.swizzle || test.wrappedIndex || offset <= 1020u);
             if (inBounds) {
                 const auto physical = test.base + (test.wrappedIndex ? offset + 8u : test.stride != 0u ? lane * test.stride + offset : offset * (test.swizzle ? 8u : 1u));
                 std::memcpy(&value, reinterpret_cast<const std::byte*>(expected.data()) + physical, 4u);
@@ -227,24 +232,36 @@ int main(int argc, char** argv) {
         if (!device) return VulkanTestSkipped;
         GuestBlock guest;
         if (argc > 2 && std::string_view(argv[2]) == "--fault") {
-            const Case test{"unmapped", TotalBytes - 4, 16, false, false, 0, false, true};
+            const std::vector<std::string_view> options(argv + 3, argv + argc);
+            const bool barrier = std::ranges::find(options, "--barrier") != options.end();
+            const bool fallback = std::ranges::find(options, "--fallback") != options.end();
+            const Case test{fallback ? "unmapped fallback" : "unmapped", TotalBytes - 4, fallback ? 12u : 16u, false, false, 0, false, true};
             char address[48];
             std::snprintf(address, sizeof(address), "address=0x%llx", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(guest.Data()) + TotalBytes));
             StderrCapture log;
             std::string message;
             try {
-                Run(*device, guest, components, 64u, false, argc > 3, test, false);
+                Run(*device, guest, components, 64u, false, barrier, test, false);
             } catch (const std::runtime_error& error) {
                 message = error.what();
             }
             message += log.Finish();
             Require(message.find("BDA access failed:") != std::string::npos && message.find(address) != std::string::npos && message.find("instruction=0x1c") != std::string::npos && message.find("bytes=1 ") != std::string::npos && message.find("reason=1") != std::string::npos, "runtime buffer span fault lost its address, PC, width or reason: " + message);
-            std::puts("runtime buffer span fault preserves unmapped address, instruction and byte width");
+            const std::span output(guest.Data() + OutputBase / 4u, Threads * 4u);
+            const auto written = std::ranges::count_if(output, [](std::uint32_t value) { return value != Guard; });
+            Require(written == 0, "runtime buffer spans: " + std::string(test.name) + (barrier ? " barrier" : "") + " faulting lanes still wrote " + std::to_string(written) + " output dwords");
+            std::puts("runtime buffer span fault preserves unmapped address, instruction and byte width and keeps the faulting lanes from writing");
             return 0;
         }
+        const auto selectedWave = argc > 3 ? static_cast<std::uint32_t>(std::strtoul(argv[3], nullptr, 10)) : 0u;
+        Require(argc <= 3 || selectedWave == 32u || selectedWave == 64u, "runtime buffer spans: invalid wave size");
+        const auto selectedCoherent = argc > 4 ? std::string_view(argv[4]) : std::string_view{};
+        Require(argc <= 4 || selectedCoherent == "0" || selectedCoherent == "1", "runtime buffer spans: invalid coherence selection");
         unsigned checked = 0;
         for (const auto wave : {32u, 64u}) {
+            if (selectedWave != 0u && wave != selectedWave) continue;
             for (const bool coherent : {false, true}) {
+                if (!selectedCoherent.empty() && coherent != (selectedCoherent == "1")) continue;
                 for (const bool barrier : {false, true}) {
                     if (argc == 1 && barrier) continue;
                     for (const auto& test : Cases) {
@@ -254,6 +271,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        Require(checked != 0u, "runtime buffer spans: no case selected");
         std::printf("runtime buffer x%u span tests passed: %u alignment/bounds/swizzle/wrap/split/coherent/barrier/EXEC/structured cases\n", components, checked);
         return 0;
     } catch (const std::exception& error) {

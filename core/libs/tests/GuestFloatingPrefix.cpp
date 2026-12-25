@@ -40,6 +40,36 @@ static void RequireInvalidArgument(TAction action, const char* message) {
 template<typename TChar>
 using Prefix = int (APS5_VABI*)(const TChar**, TChar**);
 
+using HostWriteHook = void (*)(std::uintptr_t, std::size_t);
+using SetHostWriteHook = void (*)(HostWriteHook);
+
+namespace {
+
+std::uintptr_t g_expectedCursorAddress = 0;
+std::size_t g_expectedCursorBytes = 0;
+std::size_t g_cursorHostWriteHits = 0;
+std::uintptr_t g_expectedEndAddress = 0;
+std::size_t g_expectedEndBytes = 0;
+std::size_t g_endHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedCursorAddress && bytes == g_expectedCursorBytes) ++g_cursorHostWriteHits;
+    if (address == g_expectedEndAddress && bytes == g_expectedEndBytes) ++g_endHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    SetHostWriteHook setHook;
+    explicit ScopedHostWriteHook(SetHostWriteHook fn) : setHook(fn) {
+        setHook(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        setHook(nullptr);
+    }
+};
+
+}
+
 struct Case {
     const char* text;
     int code;
@@ -283,6 +313,106 @@ static void CheckGuestPointers(Prefix<TChar> function) {
 }
 
 template<typename TChar>
+static void CheckHostWriteGuard(Prefix<TChar> function, SetHostWriteHook setHook) {
+    const ScopedHostWriteHook scopedHook(setHook);
+    const auto nanText = Text<TChar>("nan");
+    const auto numText = Text<TChar>("12.5e4");
+
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t page = info.dwPageSize;
+    auto* roPage = static_cast<unsigned char*>(VirtualAlloc(nullptr, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(roPage != nullptr, "hostwrite readonly allocation");
+    DWORD previous = 0;
+#else
+    const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    auto* roPage = static_cast<unsigned char*>(mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(roPage != MAP_FAILED, "hostwrite readonly allocation");
+#endif
+
+    const TChar* textPtr = nanText.data();
+    std::memcpy(roPage, &textPtr, sizeof(textPtr));
+    TChar* endPlaceholder = nullptr;
+    std::memcpy(roPage + sizeof(textPtr), &endPlaceholder, sizeof(endPlaceholder));
+
+#ifdef _WIN32
+    Require(VirtualProtect(roPage, page, PAGE_READONLY, &previous) != 0, "hostwrite readonly protection");
+#else
+    Require(mprotect(roPage, page, PROT_READ) == 0, "hostwrite readonly protection");
+#endif
+
+    TChar sentinel{};
+    TChar* endValue = &sentinel;
+    auto* roCursor = reinterpret_cast<const TChar**>(roPage);
+    auto* roEnd = reinterpret_cast<TChar**>(roPage + sizeof(textPtr));
+
+    g_expectedCursorAddress = reinterpret_cast<std::uintptr_t>(roCursor);
+    g_expectedCursorBytes = sizeof(const TChar*);
+    g_expectedEndAddress = reinterpret_cast<std::uintptr_t>(&endValue);
+    g_expectedEndBytes = sizeof(TChar*);
+    g_cursorHostWriteHits = 0;
+    g_endHostWriteHits = 0;
+    errno = 71;
+    RequireInvalidArgument([&] { function(roCursor, &endValue); }, "hostwrite readonly cursor");
+    Require(errno == 71, "hostwrite readonly cursor preserves errno");
+    Require(g_cursorHostWriteHits == 1 && g_endHostWriteHits == 0, "hostwrite readonly cursor hits");
+    Require(endValue == &sentinel, "hostwrite readonly cursor leaves end untouched");
+
+    const TChar* cursorNan = nanText.data();
+    g_expectedCursorAddress = reinterpret_cast<std::uintptr_t>(&cursorNan);
+    g_expectedEndAddress = reinterpret_cast<std::uintptr_t>(roEnd);
+    g_cursorHostWriteHits = 0;
+    g_endHostWriteHits = 0;
+    errno = 72;
+    RequireInvalidArgument([&] { function(&cursorNan, roEnd); }, "hostwrite readonly end on nan");
+    Require(errno == 72, "hostwrite readonly end on nan preserves errno");
+    Require(g_cursorHostWriteHits == 1 && g_endHostWriteHits == 1, "hostwrite readonly end on nan hits");
+    Require(cursorNan == nanText.data(), "hostwrite readonly end on nan leaves cursor untouched");
+
+    const TChar* cursorNum = numText.data();
+    g_expectedCursorAddress = reinterpret_cast<std::uintptr_t>(&cursorNum);
+    g_expectedEndAddress = reinterpret_cast<std::uintptr_t>(roEnd);
+    g_cursorHostWriteHits = 0;
+    g_endHostWriteHits = 0;
+    errno = 73;
+    RequireInvalidArgument([&] { function(&cursorNum, roEnd); }, "hostwrite readonly end on numeric");
+    Require(errno == 73, "hostwrite readonly end on numeric preserves errno");
+    Require(g_cursorHostWriteHits == 1 && g_endHostWriteHits == 1, "hostwrite readonly end on numeric hits");
+    Require(cursorNum == numText.data(), "hostwrite readonly end on numeric leaves cursor untouched");
+
+    cursorNan = nanText.data();
+    endValue = &sentinel;
+    g_expectedCursorAddress = reinterpret_cast<std::uintptr_t>(&cursorNan);
+    g_expectedEndAddress = reinterpret_cast<std::uintptr_t>(&endValue);
+    g_cursorHostWriteHits = 0;
+    g_endHostWriteHits = 0;
+    errno = EBUSY;
+    Require(function(&cursorNan, &endValue) == 4, "hostwrite valid nan code");
+    Require(errno == EBUSY, "hostwrite valid nan preserves errno");
+    Require(g_cursorHostWriteHits == 2 && g_endHostWriteHits == 2, "hostwrite valid nan hits");
+    Require(cursorNan == nanText.data() + 3 && endValue == nanText.data() + 3, "hostwrite valid nan outputs");
+
+    cursorNum = numText.data();
+    endValue = &sentinel;
+    g_expectedCursorAddress = reinterpret_cast<std::uintptr_t>(&cursorNum);
+    g_expectedEndAddress = reinterpret_cast<std::uintptr_t>(&endValue);
+    g_cursorHostWriteHits = 0;
+    g_endHostWriteHits = 0;
+    errno = EBUSY;
+    Require(function(&cursorNum, &endValue) == 1, "hostwrite valid numeric code");
+    Require(errno == EBUSY, "hostwrite valid numeric preserves errno");
+    Require(g_cursorHostWriteHits == 2 && g_endHostWriteHits == 1, "hostwrite valid numeric hits");
+    Require(cursorNum == numText.data() && endValue == &sentinel, "hostwrite valid numeric outputs");
+
+#ifdef _WIN32
+    Require(VirtualFree(roPage, 0, MEM_RELEASE) != 0, "hostwrite readonly release");
+#else
+    Require(munmap(roPage, page) == 0, "hostwrite readonly release");
+#endif
+}
+
+template<typename TChar>
 static void CheckConcurrent(Prefix<TChar> function) {
     std::array<std::thread, 4> workers;
     for (auto& worker : workers) {
@@ -315,25 +445,30 @@ int main(int argc, char** argv) {
     Require(length != 0 && length < loaded.size() && std::filesystem::equivalent(path, std::filesystem::path(loaded.data())), "wrong libc loaded");
     if (startup) Require(startup == library, "startup libc differs");
     const auto function = reinterpret_cast<void*>(GetProcAddress(library, symbol.c_str()));
+    const auto setHostWriteHook = reinterpret_cast<SetHostWriteHook>(GetProcAddress(library, "GuestArenaSetHostWriteHook_nid_no_patch"));
 #else
     const auto library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!library) std::fprintf(stderr, "%s\n", dlerror());
     Require(library != nullptr, "load libc");
     const auto function = dlsym(library, symbol.c_str());
+    const auto setHostWriteHook = reinterpret_cast<SetHostWriteHook>(dlsym(library, "GuestArenaSetHostWriteHook_nid_no_patch"));
 #endif
     if (!function) std::fprintf(stderr, "Missing %s (%s)\n", name.c_str(), symbol.c_str());
     Require(function != nullptr, "cannot exercise missing prefix parser");
+    Require(setHostWriteHook != nullptr, "missing GuestArenaSetHostWriteHook_nid_no_patch");
     if (wide) {
         const auto prefix = reinterpret_cast<Prefix<char16_t>>(function);
         Check(prefix);
         CheckNull(prefix);
         CheckGuestPointers(prefix);
+        CheckHostWriteGuard(prefix, setHostWriteHook);
         CheckConcurrent(prefix);
     } else {
         const auto prefix = reinterpret_cast<Prefix<char>>(function);
         Check(prefix);
         CheckNull(prefix);
         CheckGuestPointers(prefix);
+        CheckHostWriteGuard(prefix, setHostWriteHook);
         CheckConcurrent(prefix);
     }
     std::printf("%s: prefix codes, pointer updates, input/output bounds, null arguments and guarded reads passed\n", name.c_str());

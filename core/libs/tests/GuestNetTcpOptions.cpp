@@ -104,10 +104,10 @@ int main() {
                 std::uint32_t size = 4;
                 std::array<std::uint8_t, 8> bytes;
                 bytes.fill(0xa5);
-                Require(NetFails(sceNetGetsockopt(socket, TcpLevel, option, nullptr, &size), Invalid) && size == 4);
-                Require(NetFails(sceNetGetsockopt(socket, TcpLevel, option, bytes.data(), nullptr), Invalid));
+                Require(sceNetGetsockopt(socket, TcpLevel, option, nullptr, &size) == 0 && size == 0);
+                Require(NetFails(sceNetGetsockopt(socket, TcpLevel, option, bytes.data(), nullptr), Fault));
                 Require(std::all_of(bytes.begin(), bytes.end(), [](auto value) { return value == 0xa5; }));
-                Require(NetFails(sceNetSetsockopt(socket, TcpLevel, option, nullptr, sizeof(int)), Invalid));
+                Require(NetFails(sceNetSetsockopt(socket, TcpLevel, option, nullptr, sizeof(int)), Fault));
                 Require(NetFails(sceNetSetsockopt(socket, TcpLevel, option, nullptr, 0), Invalid));
                 Require(KernelFails(setsockopt_nid_postfix(socket, TcpLevel, option, nullptr, sizeof(int)), Fault));
                 Require(KernelFails(setsockopt_nid_postfix(socket, TcpLevel, option, nullptr, 0), Invalid) && *sceNetErrnoLoc() == Invalid);
@@ -124,12 +124,25 @@ int main() {
             }
             CheckState(socket, defaultMaximumSegment, DefaultKeepIdle, DefaultKeepInterval, DefaultKeepCount);
 
-            for (const int unsupported : {TcpNoPush, TcpNoOptions, TcpOption80, 0x7777, 0x7fffffff}) {
+            for (const auto [option, bit] : {std::array{TcpNoPush, 0x1000}, std::array{TcpNoOptions, 0x8}, std::array{TcpOption80, 0x10000}}) {
+                CheckOption(socket, option, 0);
+                Require(SetNet(socket, option, 7));
+                CheckOption(socket, option, bit);
+                Require(SetKernel(socket, option, 0));
+                CheckOption(socket, option, 0);
+                Require(SetKernel(socket, option, 1));
+                CheckOption(socket, option, bit);
+                CheckOption(other, option, 0);
+                Require(SetNet(socket, option, 0));
+                CheckOption(socket, option, 0);
+            }
+
+            for (const int unsupported : {0x7777, 0x7fffffff}) {
                 const int one = 1;
                 Require(NetFails(sceNetSetsockopt(socket, TcpLevel, unsupported, &one, sizeof(one)), NoProtocolOption));
                 Require(KernelFails(setsockopt_nid_postfix(socket, TcpLevel, unsupported, &one, sizeof(one)), NoProtocolOption) &&
                     *sceNetErrnoLoc() == NoProtocolOption);
-                CheckGetFailure(socket, unsupported, Invalid, NoProtocolOption);
+                CheckGetFailure(socket, unsupported, NoProtocolOption, NoProtocolOption);
             }
 
             Require(SetNet(socket, TcpKeepIdle, 1));

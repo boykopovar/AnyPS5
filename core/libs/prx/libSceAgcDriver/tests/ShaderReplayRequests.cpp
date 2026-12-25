@@ -1,10 +1,12 @@
 #include "BdaAbi.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
+#include "PipelineSpecialization.hpp"
 #include "Recompiler.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <array>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <span>
@@ -16,6 +18,12 @@
 int main(int argc, char** argv) try {
     if (argc != 2) return 2;
     using namespace ShaderRecompiler;
+#ifdef _WIN32
+    const bool runtimeFields = _putenv_s(PipelineSpecialization::RuntimeDescriptorFieldsSwitch, "1") == 0;
+#else
+    const bool runtimeFields = setenv(PipelineSpecialization::RuntimeDescriptorFieldsSwitch, "1", 1) == 0;
+#endif
+    if (!runtimeFields || !PipelineSpecialization::RuntimeDescriptorFields(true)) throw std::runtime_error("cannot turn on run-time descriptor fields to write a request captured with them");
     const std::filesystem::path directory = argv[1];
     std::filesystem::create_directories(directory);
     const std::vector<std::uint32_t> code{0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xbf8cc07fu, 0xbf068010u, 0xbf850006u, 0xf40c0200u, 0xfa000000u, 0xbf8cc07fu, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
@@ -50,6 +58,16 @@ int main(int argc, char** argv) try {
         file << RequestSerializer{}.Serialize(request);
         if (!file) throw std::runtime_error("cannot write synthetic replay request");
     }
+    {
+        srt[20] = 0u;
+        auto captured = request;
+        captured.target.descriptorLimits = DescriptorTargetLimits{1u << 20u, 1u << 20u, 1u << 20u, 1u << 20u, 1u << 20u, 1u << 20u, 1u << 20u, 1u << 20u, 1u << 20u, 1u << 20u, 1u << 20u, 1u << 20u};
+        const auto text = RequestSerializer{}.Serialize(captured);
+        if (RequestSerializer::Version(text) != DescriptorLimitsRequestVersion || RequestSerializer::Version(RequestSerializer{}.Serialize(request)) == DescriptorLimitsRequestVersion) throw std::runtime_error("a request with descriptor limits and one without did not take the two request versions");
+        std::ofstream file(directory / "runtime_fields.req", std::ios::binary);
+        file << text;
+        if (!file) throw std::runtime_error("cannot write synthetic replay request");
+    }
     const std::array<std::uint32_t, 19> ldsCode{
         0x34040082u, 0x4a020081u, 0xd8340000u, 0x00000102u, 0xbf8cc07fu, 0xbf8a0000u, 0x7da800ffu, 0x00000080u,
         0xbf880006u, 0xd8d80200u, 0x03000002u, 0xbf8cc07fu, 0x4a020701u, 0xd8340000u, 0x00000102u, 0xbefe03c1u,
@@ -64,7 +82,7 @@ int main(int argc, char** argv) try {
     lds.target.vulkanVersion = 0x00403000u;
     lds.target.spirvVersion = 0x00010600u;
     lds.target.subgroupSize = 32u;
-    lds.target.bdaAbiVersion = 1u;
+    lds.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
     lds.target.supportedCapabilities = ldsCapabilities;
     lds.target.supportedExtensions = ldsExtensions;
     lds.target.maxWorkgroupSize = {1024u, 1024u, 64u};

@@ -1,0 +1,5 @@
+# libc
+
+## change [`fopen` and `freopen` of /dev/random and /dev/urandom]
+
+- [`fopen` and `freopen` of /dev/random and /dev/urandom](../../../core/libs/prx/libc/src/FileAndHeap.cpp) (libc) for reading return a stream whose `fread` returns host OS entropy. Its byte reads (`fgetc`, `getc`, `getchar`, `__srget` and the `_unlocked` forms) [return](../../../core/libs/prx/libc/src/StandardStreams.cpp) one entropy byte each and touch neither `errno` nor the indicators, as [`randomdev_read`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/sys/dev/random/randomdev.c#L160-L173) fills every request. `fputc`, `putc`, `putchar`, their `_unlocked` forms, `__swbuf`, `putw`, `fwrite`, `fputs`, `puts`, `fprintf`, `vfprintf`, the `_s` printf forms, `fputwc`, `putwc`, `putwchar` and `fputws` fail as on a read-only stream, setting only the error indicator. Only the exact paths are recognised, `setvbuf`, `feof`, `ferror`, `clearerr`, the lock functions and `fclose` work, `fflush` returns 0, and every other stream function throws, as does opening them for writing

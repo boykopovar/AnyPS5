@@ -105,6 +105,11 @@ static void CheckCallocAndReallocContents() {
     };
     zeroed("calloc(8, 8)", 8, 8);
     zeroed("calloc(16, 4)", 16, 4);
+    *__error_nid_postfix() = Untouched;
+    void* small = calloc_nid_postfix(4, 4);
+    if (small == nullptr) report("calloc(4, 4) errno control", "returned NULL");
+    else if (*__error_nid_postfix() != Untouched) report("calloc(4, 4) errno control", "changed errno");
+    free_nid_postfix(small);
 
     auto* block = static_cast<unsigned char*>(malloc_nid_postfix(24));
     if (block == nullptr) {
@@ -173,9 +178,11 @@ int main() {
     expectNull("malloc(SIZE_MAX - 0x1008e)", Untouched, [] { return malloc_nid_postfix(LastPlainFailure + 1); });
     expectNull("malloc(SIZE_MAX - 0x1008f)", InvalidArgument, [] { return malloc_nid_postfix(LastPlainFailure); });
     expectNull("malloc(PTRDIFF_MAX + 1)", InvalidArgument, [] { return malloc_nid_postfix(HalfPlusOne); });
-    expectNull("calloc(SIZE_MAX, 2)", NoMemory, [] { return calloc_nid_postfix(Max, 2); });
-    expectNull("calloc(2^33, 2^33)", NoMemory, [] { return calloc_nid_postfix(std::size_t{1} << 33, std::size_t{1} << 33); });
-    expectNull("calloc(SIZE_MAX / 2 + 1, 2)", NoMemory, [] { return calloc_nid_postfix(HalfPlusOne, 2); });
+    expectNull("calloc(SIZE_MAX, 2)", Untouched, [] { return calloc_nid_postfix(Max, 2); });
+    expectNull("calloc(2^33, 2^33)", Untouched, [] { return calloc_nid_postfix(std::size_t{1} << 33, std::size_t{1} << 33); });
+    expectNull("calloc(SIZE_MAX / 2 + 1, 2)", Untouched, [] { return calloc_nid_postfix(HalfPlusOne, 2); });
+    expectNull("calloc(2^62, 4) product 0", Untouched, [] { return calloc_nid_postfix(std::size_t{1} << 62, 4); });
+    expectNull("calloc(2^62 + 4, 4) product 16", Untouched, [] { return calloc_nid_postfix((std::size_t{1} << 62) + 4, 4); });
     expectNull("calloc(1, SIZE_MAX - 0x1008e)", Untouched, [] { return calloc_nid_postfix(1, LastPlainFailure + 1); });
     expectNull("calloc(PTRDIFF_MAX + 1, 1)", InvalidArgument, [] { return calloc_nid_postfix(HalfPlusOne, 1); });
     expectNull("realloc(NULL, SIZE_MAX)", Untouched, [] { return realloc_nid_postfix(nullptr, Max); });

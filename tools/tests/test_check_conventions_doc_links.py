@@ -4,7 +4,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_conventions
@@ -205,14 +204,16 @@ class DocLinkTests(unittest.TestCase):
 
 
 class RemovedDocLinkGitTests(unittest.TestCase):
-    def check_revision(self, base, head):
+    def check_revision(self, base, head, environment=None):
+        if environment is None:
+            environment = os.environ
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repository(root, base, head)
             return subprocess.run(
                 [sys.executable, str(Path(check_conventions.__file__)), "--base", "base", "--head", "HEAD"],
                 cwd=root, capture_output=True, encoding="utf-8", errors="strict",
-                env={key: value for key, value in os.environ.items()
+                env={key: value for key, value in environment.items()
                      if key not in ("GITHUB_ACTIONS", "GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY")},
             )
 
@@ -220,10 +221,10 @@ class RemovedDocLinkGitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             summary = Path(directory) / "summary.md"
             event = Path(directory) / "event.json"
-            with patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_PATH": str(event),
-                                         "GITHUB_STEP_SUMMARY": str(summary)}):
-                base = {"README.md": "See [guide](docs/user/old/).\n", "docs/user/old/guide.md": "Guide\n"}
-                result = self.check_revision(base, {"docs/user/old/guide.md": None})
+            environment = dict(os.environ, GITHUB_ACTIONS="true", GITHUB_EVENT_PATH=str(event),
+                               GITHUB_STEP_SUMMARY=str(summary))
+            base = {"README.md": "See [guide](docs/user/old/).\n", "docs/user/old/guide.md": "Guide\n"}
+            result = self.check_revision(base, {"docs/user/old/guide.md": None}, environment)
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertEqual(result.stdout.count("[doc-link]"), 1, result.stdout)
             self.assertNotIn("::error", result.stdout)

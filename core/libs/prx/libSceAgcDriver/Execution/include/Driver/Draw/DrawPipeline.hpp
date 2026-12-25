@@ -10,17 +10,26 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <thread>
 #include <span>
+#include <unordered_map>
 #include <string>
 #include <utility>
 #include <vector>
 
+namespace AgcDriver {
+
+class FrameTiming;
+
+}
+
 namespace AgcDriver::DriverDetail {
 
 class DrawPipeline {
+    friend struct DrawPipelineReportProbe;
 public:
     using Commit = std::function<void()>;
     using Range = std::pair<std::uint64_t, std::uint64_t>;
@@ -46,7 +55,13 @@ public:
     static std::size_t Depth();
     static std::size_t ResumeDepth();
     static std::size_t QueuedItems();
-    static bool& Active();
+    static bool DueCheckQueuedBehindCommit();
+    class ActiveFlag {
+    public:
+        operator bool() const;
+        ActiveFlag& operator=(bool active);
+    };
+    static ActiveFlag Active() { return {}; }
     static std::atomic<std::uint64_t>& EpochToken();
     static void FollowEpoch(std::uint64_t token);
     static void NoteEpochSince(std::uint64_t token, std::uint64_t since);
@@ -56,7 +71,8 @@ public:
     void Enqueue(CommitKind kind, Commit commit, std::vector<Range> writes, std::uint64_t labelAddress = 0, std::vector<std::byte> labelBytes = {}, std::vector<Range> reads = {}, bool draw = false);
     void EnqueueStore(Commit commit, std::uint64_t address, std::vector<std::byte> bytes);
     static void NoteDrawKey(std::uint64_t key, std::uint64_t shape);
-    void Drain(DrainReason reason, std::uint32_t opcode = 0x100);
+    void Drain(DrainReason reason, std::uint32_t opcode = 0x100, const char* site = nullptr);
+    void DrainWrites(std::span<const Range> ranges, DrainReason reason, std::uint32_t opcode = 0x100, const char* site = nullptr);
     void Stop();
     void ReleaseRetired();
     static std::uint64_t DrainRequestsByOpcode(std::uint32_t opcode);
@@ -74,17 +90,23 @@ public:
     std::uint64_t DrainWaits() const { return drainWaits.load(std::memory_order_acquire); }
     void NoteDecodeDrain() { decodeDrains.fetch_add(1, std::memory_order_relaxed); }
     std::uint64_t DecodeDrains() const { return decodeDrains.load(std::memory_order_relaxed); }
+    void NoteDecodeDrainSkip() { decodeDrainSkips.fetch_add(1, std::memory_order_relaxed); }
+    std::uint64_t DecodeDrainSkips() const { return decodeDrainSkips.load(std::memory_order_relaxed); }
     std::optional<std::uint64_t> PendingLabel(std::uint64_t address, std::size_t bytes);
     static bool HeldReads(std::uint64_t address, std::size_t bytes);
     std::uint64_t CommitterThread() const { return committerThread.load(std::memory_order_acquire); }
     static std::uint64_t HeldReadQueries();
     void ReleaseRunningReads();
     QueuedWrite StoredBytes(std::uint64_t address, std::size_t bytes, std::span<std::byte> out);
+    bool LeavesBytes(std::uint64_t address, std::span<const std::byte> bytes, std::vector<Range>* unwritten = nullptr);
+    static bool HoldsKnownStores() { return knownStores.load(std::memory_order_acquire) != 0; }
 
     static bool MetadataPassesPipelined();
     static void CountPipelinedMetadataPass();
     static std::uint64_t PipelinedMetadataPasses();
     static std::uint64_t CommitClockReads();
+    static FrameTiming* BackgroundTiming();
+    static FrameTiming* ThreadTiming();
 private:
     struct Item {
         Commit commit;
@@ -100,6 +122,9 @@ private:
     void enqueue(Item item);
     void run();
     void rethrowFailure();
+    void countDrainRequest(DrainReason reason, std::uint32_t opcode);
+    void countDrain(DrainReason reason, std::uint32_t opcode, std::chrono::steady_clock::time_point start);
+    void reportIfDue(std::chrono::steady_clock::time_point now);
     void report(std::chrono::steady_clock::time_point now);
     void countWrites(const std::vector<Range>& writes, bool added);
     void releaseWatch(Watch& watch);
@@ -121,9 +146,12 @@ private:
     std::atomic<std::uint64_t> producerWaits{0};
     std::atomic<std::uint64_t> drainWaits{0};
     std::atomic<std::uint64_t> decodeDrains{0};
+    std::atomic<std::uint64_t> decodeDrainSkips{0};
     std::uint64_t reportedDecodeDrains = 0;
+    std::uint64_t reportedDecodeDrainSkips = 0;
     std::uint32_t producersWaiting = 0;
     std::uint32_t drainersWaiting = 0;
+    std::uint64_t retirementAwaited = std::numeric_limits<std::uint64_t>::max();
     bool committerWaiting = false;
     bool stopped = false;
     bool closing = false;
@@ -142,6 +170,7 @@ private:
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(DrainReason::Count)> reasonRequests{};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(CommitKind::Count)> kindCommits{};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(CommitKind::Count)> kindNs{};
+    static std::atomic<std::uint64_t> knownStores;
     std::uint64_t depthSum = 0;
     std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
 };
@@ -157,17 +186,29 @@ public:
         std::vector<Range> writes;
         std::uint64_t labelAddress = 0;
         std::vector<std::byte> labelBytes;
+        bool countedUnknown = false;
+        std::vector<Range> countedWrites;
     };
+    struct PendingBlockCounts {
+        std::uint64_t answered = 0, verified = 0;
+    };
+    static bool PendingWriteBlocks();
+    static bool VerifyPendingWriteBlocks();
+    static PendingBlockCounts PendingBlockTotals();
     enum class LabelLookup : std::uint8_t { NotHeld, Value, Unknown };
     static bool Overlap();
     bool PendingOverlaps(std::uint64_t begin, std::uint64_t end);
     LabelLookup PendingLabel(std::uint64_t address, std::size_t bytes, std::uint64_t& value);
     bool PendingOverlapsAny(std::span<const Range> ranges);
     bool PendingKey(std::uint64_t key, std::uint64_t shape);
-    enum class DrainSite : std::uint32_t { Lookup, Reads, Packet, Kept, Count };
+    enum class DrainSite : std::uint32_t { Lookup, Reads, Packet, Kept, Commit, Count };
     static void NoteDrain(DrainSite site, bool drained);
     static std::string DrainText();
     static void NoteDrainedOpcode(std::uint32_t opcode, bool besideCommits);
+    static void GuardStores();
+    static void UnguardStores();
+    static std::uint64_t UnorderedStores();
+    static void HoldJobsUntilDrainForTest(bool hold);
     static DrawFinisher& Get();
     static bool Enabled();
     static bool OnFinisherThread();
@@ -182,11 +223,19 @@ private:
     DrawFinisher() = default;
     void run();
     inline static std::atomic<std::size_t> outstanding{0};
+    inline static std::atomic<bool> holdJobsUntilDrain{false};
+    inline static std::atomic<bool> drainRequested{false};
     std::mutex mutex;
     std::condition_variable wake;
     std::condition_variable idle;
     std::deque<Job> jobs;
     std::deque<Pending> pending;
+    void countPendingWrites(Pending& held);
+    void uncountPendingWrites(Pending& held);
+    bool pendingBlocksClear(std::span<const Range> ranges) const;
+    std::unordered_map<std::uint64_t, std::uint32_t> pendingWriteBlocks;
+    std::size_t pendingUnknownJobs = 0;
+    std::size_t pendingWideRanges = 0;
     std::vector<Job> ran;
     std::exception_ptr failure;
     bool running = false;

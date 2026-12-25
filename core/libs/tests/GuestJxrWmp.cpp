@@ -58,8 +58,10 @@ void RequireThrows(TAction action, int line) {
 }
 #define RequireThrow(type, action) RequireThrows<type>(action, __LINE__)
 
+constexpr std::int64_t Failed = -1;
 constexpr std::int64_t OutOfMemory = -101;
 constexpr std::int64_t InvalidArgument = -105;
+constexpr std::int64_t UnsupportedFormat = -106;
 constexpr std::int64_t OutOfSequence = -109;
 constexpr std::int64_t NotYetImplemented = -2;
 constexpr std::uint32_t Width = 32;
@@ -196,7 +198,7 @@ void TestCreate() {
     Require(PKCreateCodecFactory_nid_postfix(&factory, 0x0101) == 0);
     auto* codecs = static_cast<Jxr::CodecFactory*>(factory);
     void* created = nullptr;
-    Require(codecs->createCodec(&JxrGuest_IID_PKImageWmpEncode_nid_no_patch, &created) == 0 && created != nullptr);
+    Require(codecs->createCodec(&IID_PKImageWmpEncode_nid_no_patch, &created) == 0 && created != nullptr);
     auto* fromFactory = static_cast<Jxr::ImageEncode*>(created);
     Require(fromFactory->initialize == encoder->initialize && fromFactory->release == encoder->release);
     Require(fromFactory->transcode == encoder->transcode && fromFactory->wmp == 1);
@@ -212,8 +214,21 @@ void TestCreate() {
     Require(decoder->copy != base->copy && decoder->getColorContext != base->getColorContext);
     Require(decoder->getDescriptiveMetadata != base->getDescriptiveMetadata && decoder->release != base->release);
     void* decoded = nullptr;
-    Require(codecs->createCodec(&JxrGuest_IID_PKImageWmpDecode_nid_no_patch, &decoded) == 0 && decoded != nullptr);
+    Require(codecs->createCodec(&IID_PKImageWmpDecode_nid_no_patch, &decoded) == 0 && decoded != nullptr);
     Require(static_cast<Decoder*>(decoded)->copy == decoder->copy);
+
+    void* converter = nullptr;
+    Require(codecs->createFormatConverter(&converter) == 0 && converter != nullptr);
+    auto* converterFunctions = static_cast<Jxr::FormatConverter*>(converter);
+    Require(converterFunctions->initialize != nullptr && converterFunctions->initializeConvert != nullptr);
+    Require(converterFunctions->getPixelFormat != nullptr && converterFunctions->getSourcePixelFormat != nullptr);
+    Require(converterFunctions->getSize != nullptr && converterFunctions->getResolution != nullptr);
+    Require(converterFunctions->copy != nullptr && converterFunctions->convert != nullptr);
+    Require(converterFunctions->release != nullptr);
+    Require(converterFunctions->decoder == nullptr);
+    Require(std::all_of(std::begin(converterFunctions->pixelFormat.bytes), std::end(converterFunctions->pixelFormat.bytes),
+                        [](std::uint8_t value) { return value == 0; }));
+    Require(converterFunctions->release(reinterpret_cast<Jxr::FormatConverter**>(&converter)) == 0 && converter == nullptr);
 
     Require(decoder->release(reinterpret_cast<Decoder**>(&decoded)) == 0 && decoded == nullptr);
     Require(decoder->release(nullptr) == 0);
@@ -224,11 +239,24 @@ void TestCreate() {
     Require(PKFree_nid_postfix(reinterpret_cast<void**>(&generic)) == 0);
     Require(codecs->release(reinterpret_cast<Jxr::CodecFactory**>(&factory)) == 0);
 
+    void* streamFactory = nullptr;
+    Require(PKCreateFactory_nid_postfix(&streamFactory, 0x0101) == 0 && streamFactory != nullptr);
+    auto* streamFunctions = static_cast<Jxr::Factory*>(streamFactory);
+    Require(streamFunctions->createStream != nullptr && streamFunctions->createStreamFromFilename != nullptr);
+    Require(streamFunctions->createStreamFromMemory != nullptr && streamFunctions->release != nullptr);
+    Jxr::PlainStream* stream = nullptr;
+    Require(streamFunctions->createStream(&stream) == 0 && stream != nullptr);
+    Require(stream->initializeFromFilename == nullptr && stream->release == nullptr && stream->file == nullptr);
+    Require(PKFree_nid_postfix(reinterpret_cast<void**>(&stream)) == 0 && stream == nullptr);
+    Require(streamFunctions->release(&streamFunctions) == 0 && streamFunctions == nullptr);
+
     failCalloc = true;
     Jxr::ImageEncode* failedEncoder = reinterpret_cast<Jxr::ImageEncode*>(1);
     Require(PKImageEncode_Create_WMP_nid_postfix(&failedEncoder) == OutOfMemory && failedEncoder == nullptr);
     void* failedDecoder = nullptr;
     Require(PKImageDecode_Create_WMP_nid_postfix(&failedDecoder) == OutOfMemory && failedDecoder == nullptr);
+    void* failedFactory = reinterpret_cast<void*>(1);
+    Require(PKCreateFactory_nid_postfix(&failedFactory, 0x0101) == OutOfMemory && failedFactory == nullptr);
     failCalloc = false;
     RequireThrow(std::invalid_argument, [] { PKImageEncode_Create_WMP_nid_postfix(nullptr); });
     RequireThrow(std::invalid_argument, [] { PKImageDecode_Create_WMP_nid_postfix(nullptr); });
@@ -261,7 +289,7 @@ std::vector<std::uint8_t> Encode(std::int32_t alpha, std::int32_t banded, bool m
     auto* encoder = CreateEncoder();
     Require(encoder->initialize(encoder, stream, parameters.data(), parameters.size()) == 0);
     Require(encoder->stream == stream);
-    const auto format = alpha ? JxrGuest_GUID_PKPixelFormat32bppBGRA_nid_no_patch : JxrGuest_GUID_PKPixelFormat24bppBGR_nid_no_patch;
+    const auto format = alpha ? GUID_PKPixelFormat32bppBGRA_nid_no_patch : GUID_PKPixelFormat24bppBGR_nid_no_patch;
     Require(encoder->setPixelFormat(encoder, format) == 0);
     Require(encoder->setSize(encoder, Width, Height) == 0);
     if (metadata) {
@@ -315,8 +343,8 @@ void TestDecode(std::vector<std::uint8_t> encoded, std::uint32_t bytesPerPixel, 
     Require(decoder->initialize(decoder, stream) == 0 && decoder->stream == stream);
     JxrGuestGuid format{};
     Require(decoder->getPixelFormat(decoder, &format) == 0);
-    const auto& expectedFormat = bytesPerPixel == 4 ? JxrGuest_GUID_PKPixelFormat32bppBGRA_nid_no_patch
-                                                    : JxrGuest_GUID_PKPixelFormat24bppBGR_nid_no_patch;
+    const auto& expectedFormat = bytesPerPixel == 4 ? GUID_PKPixelFormat32bppBGRA_nid_no_patch
+                                                    : GUID_PKPixelFormat24bppBGR_nid_no_patch;
     Require(std::memcmp(&format, &expectedFormat, sizeof(format)) == 0);
     std::int32_t width = 0;
     std::int32_t height = 0;
@@ -382,7 +410,7 @@ void TestCaption(std::vector<std::uint16_t> caption, bool banded, bool shortOnly
     auto* stream = MemoryStream(output, output.size());
     auto* encoder = CreateEncoder();
     Require(encoder->initialize(encoder, stream, parameters.data(), parameters.size()) == 0);
-    Require(encoder->setPixelFormat(encoder, JxrGuest_GUID_PKPixelFormat24bppBGR_nid_no_patch) == 0);
+    Require(encoder->setPixelFormat(encoder, GUID_PKPixelFormat24bppBGR_nid_no_patch) == 0);
     Require(encoder->setSize(encoder, Width, Height) == 0);
     Require(encoder->setDescriptiveMetadata(encoder, description.data()) == 0);
     const auto blocksWithCaption = liveBlocks;
@@ -489,7 +517,7 @@ void TestTranscode(std::vector<std::uint8_t> encoded, std::uint8_t alphaMode) {
 
     void* generic = nullptr;
     Require(PKImageDecode_Create_nid_postfix(&generic) == 0);
-    std::memcpy(static_cast<std::byte*>(generic) + 112, &JxrGuest_GUID_PKPixelFormat24bppBGR_nid_no_patch,
+    std::memcpy(static_cast<std::byte*>(generic) + 112, &GUID_PKPixelFormat24bppBGR_nid_no_patch,
                 sizeof(JxrGuestGuid));
     std::vector<std::uint8_t> unused(Capacity);
     auto* other = MemoryStream(unused, unused.size());
@@ -530,7 +558,7 @@ void TestRefusals() {
     auto* sequenceStream = MemoryStream(sequenceBuffer, sequenceBuffer.size());
     encoder = CreateEncoder();
     Require(encoder->initialize(encoder, sequenceStream, parameters.data(), parameters.size()) == 0);
-    Require(encoder->setPixelFormat(encoder, JxrGuest_GUID_PKPixelFormat24bppBGR_nid_no_patch) == 0);
+    Require(encoder->setPixelFormat(encoder, GUID_PKPixelFormat24bppBGR_nid_no_patch) == 0);
     Require(encoder->setSize(encoder, Width, Height) == 0);
     Require(encoder->writePixelsBandedBegin(encoder, nullptr) == 0);
     RequireThrow(std::logic_error, [&] { encoder->writePixelsBandedBegin(encoder, nullptr); });
@@ -546,6 +574,29 @@ void TestRefusals() {
     RequireThrow(std::invalid_argument, [&] { decoder->getRawStream(decoder, &raw); });
     RequireThrow(std::invalid_argument, [&] { decoder->getColorContext(decoder, nullptr, nullptr); });
     Require(decoder->release(&decoder) == 0);
+    Require(liveBlocks == blocksBefore);
+}
+
+void TestForeignSignatures(const std::vector<std::uint8_t>& encoded) {
+    const auto blocksBefore = liveBlocks;
+    constexpr std::uint8_t codestreamSignature[] = {'W', 'M', 'P', 'H', 'O', 'T', 'O', 0};
+    std::vector<std::uint8_t> container(encoded.size(), 0xff);
+    auto codestream = encoded;
+    const auto signature = std::search(codestream.begin(), codestream.end(), std::begin(codestreamSignature),
+                                       std::end(codestreamSignature));
+    Require(signature != codestream.end());
+    std::fill_n(signature, sizeof(codestreamSignature), std::uint8_t{0xff});
+    struct Foreign {
+        std::vector<std::uint8_t>* image;
+        std::int64_t refusal;
+    };
+    for (const auto& [image, refusal] : {Foreign{&container, UnsupportedFormat}, Foreign{&codestream, Failed}}) {
+        auto* stream = MemoryStream(*image, image->size());
+        auto* decoder = CreateDecoder();
+        Require(decoder->initialize(decoder, stream) == refusal);
+        Require(decoder->release(&decoder) == 0 && decoder == nullptr);
+        Require(stream->close(&stream) == 0 && stream == nullptr);
+    }
     Require(liveBlocks == blocksBefore);
 }
 
@@ -571,7 +622,7 @@ void TestColorContextReplacementOom() {
     auto* stream = MemoryStream(output, output.size());
     auto* encoder = CreateEncoder();
     Require(encoder->initialize(encoder, stream, parameters.data(), parameters.size()) == 0);
-    Require(encoder->setPixelFormat(encoder, JxrGuest_GUID_PKPixelFormat24bppBGR_nid_no_patch) == 0);
+    Require(encoder->setPixelFormat(encoder, GUID_PKPixelFormat24bppBGR_nid_no_patch) == 0);
     Require(encoder->setSize(encoder, Width, Height) == 0);
 
     const auto blocksBeforeContext = liveBlocks;
@@ -632,6 +683,7 @@ int main() {
     TestTranscode(plain, 0);
     TestTranscode(alpha, 2);
     TestRefusals();
+    TestForeignSignatures(plain);
     for (bool banded : {false, true}) {
         TestCaption({0}, banded, true);
         TestCaption({'a', 0}, banded, true);

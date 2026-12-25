@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -7,6 +8,8 @@
 #include <cstring>
 #include <limits>
 #include <source_location>
+#include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -206,6 +209,35 @@ void CheckSamples() {
     Require(std::all_of(sample.begin(), sample.end(), [](auto value) { return value == sentinel; }));
 }
 
+template<class TCall>
+void RequireGuestFault(TCall call, const char* function, std::source_location location = std::source_location::current()) {
+    const auto notImplemented = NotImplementedCalls_nid_no_patch();
+    bool faulted = false;
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        faulted = std::string(error.what()).starts_with(std::string(function) + " called with an input the console module faults on");
+    }
+    Require(faulted && NotImplementedCalls_nid_no_patch() == notImplemented, location);
+}
+
+void CheckGuestPointers() {
+    auto* unreadable = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
+    std::array<std::int32_t, 4> scripts{};
+    std::array<char16_t, 4> sample{};
+    RequireGuestFault([&] { uscript_getScript_nid_postfix('A', unreadable); }, "uscript_getScript_nid_postfix");
+    RequireGuestFault([&] { uscript_getScriptExtensions_nid_postfix('A', scripts.data(), 4, unreadable); },
+                      "uscript_getScriptExtensions_nid_postfix");
+    RequireGuestFault([&] { uscript_getSampleString_nid_postfix(25, sample.data(), 4, unreadable); }, "uscript_getSampleString_nid_postfix");
+    RequireGuestFault([&] { uscript_getSampleString_nid_postfix(25, sample.data(), 4, nullptr); }, "uscript_getSampleString_nid_postfix");
+    std::int32_t status = 0;
+    RequireGuestFault([&] { uscript_getScriptExtensions_nid_postfix('A', unreadable, 4, &status); },
+                      "uscript_getScriptExtensions_nid_postfix");
+    RequireGuestFault([&] { uscript_getSampleString_nid_postfix(25, reinterpret_cast<char16_t*>(unreadable), 4, &status); },
+                      "uscript_getSampleString_nid_postfix");
+    Require(status == 0);
+}
+
 }
 
 int main() {
@@ -213,4 +245,5 @@ int main() {
     CheckExtensions();
     CheckMetadata();
     CheckSamples();
+    CheckGuestPointers();
 }

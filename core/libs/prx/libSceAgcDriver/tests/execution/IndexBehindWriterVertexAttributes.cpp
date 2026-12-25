@@ -1,3 +1,5 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
@@ -5,11 +7,13 @@
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
+#include "BatchHold.hpp"
 #include "VulkanTestDevice.hpp"
 #include "../WatchedBlock.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -19,9 +23,29 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
 
+namespace AgcDriver::DriverDetail {
+
+struct DriverTestAccess {
+    static void UseDevice(std::shared_ptr<VulkanDevice> device) {
+        Driver::Get().device = std::move(device);
+    }
+
+    static void CommitIndexedDraw(const std::shared_ptr<VulkanDevice>& device, const Graphics::State& state, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders) {
+        Driver::Get().commitDraw(device, 0, state, draw, shaders, {}, {}, {}, 0, {}, {}, 0, nullptr, std::nullopt, true);
+    }
+};
+
+}
+
 namespace {
+
+using AgcDriver::DriverDetail::DrawPipeline;
+using AgcDriver::DriverDetail::DriverTestAccess;
+using AgcDriver::GuestMemory::GpuMutex;
 
 using AgcDriver::Graphics::IndexBehindWriter;
 using AgcDriver::Graphics::Require;
@@ -34,7 +58,7 @@ constexpr std::uint32_t Height = 32;
 constexpr std::uint32_t Records = 16;
 constexpr std::uint32_t Stride = 32;
 constexpr std::uint32_t Format = 77;
-constexpr std::uint32_t OutOfBoundsSelect = 2;
+constexpr auto FormatBytes = static_cast<std::uint32_t>(4u * sizeof(float));
 constexpr std::uint32_t Unwritten = 0xdeadbeefu;
 constexpr std::size_t BlockBytes = 65536;
 constexpr std::size_t IndexOffset = 4096;
@@ -61,9 +85,9 @@ std::array<std::uint32_t, 4> Pattern(const std::array<std::uint16_t, 8>& indices
     return pattern;
 }
 
-std::array<std::uint32_t, 4> VertexBufferDescriptor() {
+std::array<std::uint32_t, 4> VertexBufferDescriptor(std::uint32_t select, std::uint32_t records) {
     const auto address = reinterpret_cast<std::uintptr_t>(Elements.front().data());
-    return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (Stride << 16u), Records, (0x0104dfacu & ~0x7ffffu) | (Format << 12u) | 0xfacu | (OutOfBoundsSelect << 28u)};
+    return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (Stride << 16u), records, (0x0104dfacu & ~0x7ffffu) | (Format << 12u) | 0xfacu | (select << 28u)};
 }
 
 std::array<std::uint32_t, 4> OutputDescriptor() {
@@ -77,7 +101,7 @@ struct Program {
     std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{};
 };
 
-std::unique_ptr<Program> Compile(AgcDriver::VulkanDevice& device) {
+std::unique_ptr<Program> Compile(AgcDriver::VulkanDevice& device, std::uint32_t select, std::uint32_t records) {
     std::vector<std::uint32_t> userData(12, 0u);
     userData[0] = 0x10000000u;
     userData[1] = 0x00000001u;
@@ -85,7 +109,7 @@ std::unique_ptr<Program> Compile(AgcDriver::VulkanDevice& device) {
     std::copy(output.begin(), output.end(), userData.begin() + 4);
     ShaderRecompiler::ShaderVertexStageInfo info{};
     info.resourcesNum = 1;
-    info.resources[0].fields = VertexBufferDescriptor();
+    info.resources[0].fields = VertexBufferDescriptor(select, records);
     info.resourcesDst[0] = {8, 4, 0, 0};
     info.fetchAttribReg = 8;
     info.fetchBufferReg = 10;
@@ -150,8 +174,50 @@ std::array<std::uint32_t, Records * 4u> Expected() {
     return expected;
 }
 
-std::array<std::uint32_t, Records * 4u> Run(AgcDriver::VulkanDevice& device, const Program& program, std::uint64_t indices, bool behindWriter, const std::string& what) {
-    RuntimeSwitches::Assign(RuntimeSwitch::IndexInPlaceBehindWriter, behindWriter);
+void CommitBehindHeldIndexWriter(const std::shared_ptr<AgcDriver::VulkanDevice>& device, const AgcDriver::Graphics::State& state, const AgcDriver::Pm4::DrawParameters& draw, const Program& program, std::span<const std::uint32_t, 4> pattern) {
+    const auto context = device->graphicsContext();
+    auto& recorder = *context.recorder;
+    BatchHold hold(context.device);
+    DriverTestAccess::UseDevice(device);
+    struct ResetDevice {
+        ~ResetDevice() { DriverTestAccess::UseDevice({}); }
+    } resetDevice;
+    std::uint64_t initialSubmissions;
+    {
+        std::lock_guard gpu(GpuMutex());
+        Require(device->FillBuffer(draw.indexAddress, sizeof(GpuIndices), pattern), "the index producer was not recorded on the GPU");
+        Require(device->OpenWriteOverlaps(draw.indexAddress, sizeof(GpuIndices)), "the index producer was not pending in the open batch");
+        initialSubmissions = recorder.Submissions();
+        hold.Arm(recorder);
+    }
+
+    auto& pipeline = DrawPipeline::Queue0();
+    pipeline.Enqueue(DrawPipeline::CommitKind::Draw, [&] {
+        DriverTestAccess::CommitIndexedDraw(device, state, draw, program.shaders);
+    }, {}, 0, {}, {{draw.indexAddress, draw.indexAddress + sizeof(GpuIndices)}}, true);
+
+    bool acquiredDuringWait = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+        {
+            std::unique_lock gpu(GpuMutex(), std::try_to_lock);
+            if (gpu && recorder.Submissions() > initialSubmissions && recorder.SubmitHeld()) {
+                acquiredDuringWait = true;
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto release = hold.Release();
+    pipeline.Drain(DrawPipeline::DrainReason::Packet);
+    device->WaitIdle();
+    Require(release == VK_SUCCESS, "could not release the held index producer");
+    Require(acquiredDuringWait, "the draw committer held the GPU mutex while the index producer was blocked");
+    Require(AgcDriver::Graphics::Recorder::Active() == &recorder, "the indexed draw did not retain its recorder");
+}
+
+std::array<std::uint32_t, Records * 4u> Run(const std::shared_ptr<AgcDriver::VulkanDevice>& device, const Program& program, std::uint64_t indices, bool requestInPlace, bool expectInPlace, const std::string& what, bool resume = false) {
+    RuntimeSwitches::Assign(RuntimeSwitch::IndexInPlaceBehindWriter, requestInPlace);
     std::memcpy(reinterpret_cast<void*>(indices), StaleIndices.data(), sizeof(StaleIndices));
     Pixels.fill(std::byte{0x40});
     Output.fill(Unwritten);
@@ -159,16 +225,18 @@ std::array<std::uint32_t, Records * 4u> Run(AgcDriver::VulkanDevice& device, con
     const auto state = DrawState();
     const AgcDriver::Pm4::DrawParameters draw{indices, DrawnIndices, 2, 1, 0, true, 0, 0};
     const auto before = AgcDriver::Graphics::IndexBehindWriterCounts();
-    {
-        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        Require(device.FillBuffer(indices, sizeof(GpuIndices), pattern), what + ": the fill of the index range was not recorded on the GPU");
-        Require(device.OpenWriteOverlaps(indices, sizeof(GpuIndices)), what + ": the fill of the index range is not a pending write in the open batch");
-        device.Draw(state, draw, program.shaders);
+    if (resume) {
+        CommitBehindHeldIndexWriter(device, state, draw, program, pattern);
+    } else {
+        std::lock_guard gpu(GpuMutex());
+        Require(device->FillBuffer(indices, sizeof(GpuIndices), pattern), what + ": the fill of the index range was not recorded on the GPU");
+        Require(device->OpenWriteOverlaps(indices, sizeof(GpuIndices)), what + ": the fill of the index range is not a pending write in the open batch");
+        device->Draw(state, draw, program.shaders);
     }
     const auto after = AgcDriver::Graphics::IndexBehindWriterCounts();
-    device.WaitIdle();
+    device->WaitIdle();
     for (std::size_t outcome = 0; outcome < after.size(); ++outcome) {
-        const auto expected = behindWriter && outcome == static_cast<std::size_t>(IndexBehindWriter::Taken) ? 1u : 0u;
+        const auto expected = expectInPlace && outcome == static_cast<std::size_t>(IndexBehindWriter::Taken) ? 1u : 0u;
         Require(after[outcome] - before[outcome] == expected, what + ": index behind writer outcome " + std::to_string(outcome) + " counted " + std::to_string(after[outcome] - before[outcome]) + ", expected " + std::to_string(expected));
     }
     Require(std::memcmp(reinterpret_cast<const void*>(indices), GpuIndices.data(), sizeof(GpuIndices)) == 0, what + ": guest memory does not hold the indices the GPU wrote");
@@ -182,13 +250,17 @@ std::array<std::uint32_t, Records * 4u> Run(AgcDriver::VulkanDevice& device, con
     return Output;
 }
 
-int Test(AgcDriver::VulkanDevice& device) {
-    const auto context = device.graphicsContext();
+int Test(const std::shared_ptr<AgcDriver::VulkanDevice>& device, bool resume) {
+    const auto context = device->graphicsContext();
+    if (resume && (context.recorder == nullptr || !context.recorder->HasTimeline())) {
+        std::puts("skipped, unlocked indexed draw requires Vulkan timeline semaphores");
+        return VulkanTestSkipped;
+    }
     if (context.hostImportAlignment == 0) {
         std::puts("skipped, host imports are unavailable: indices behind a pending GPU writer are read in place from one");
         return VulkanTestSkipped;
     }
-    if (context.limits.maxDrawIndexedIndexValue != std::numeric_limits<std::uint32_t>::max()) {
+    if (!resume && context.limits.maxDrawIndexedIndexValue != std::numeric_limits<std::uint32_t>::max()) {
         std::puts("skipped, the device limits indexed draws: indices behind a pending GPU writer need the full index range");
         return VulkanTestSkipped;
     }
@@ -216,7 +288,7 @@ int Test(AgcDriver::VulkanDevice& device) {
             }
             AgcDriver::Graphics::HostImportFor(device.graphicsContext(), reinterpret_cast<std::uint64_t>(block), BlockBytes);
         }
-    } unregister{device, block};
+    } unregister{*device, block};
     const bool configured = RuntimeSwitches::Set(RuntimeSwitch::IndexInPlaceBehindWriter);
     struct Restore {
         bool configured;
@@ -226,22 +298,37 @@ int Test(AgcDriver::VulkanDevice& device) {
         const auto value = static_cast<float>(record);
         Elements[record] = {value * 0.125f - 1.0f, 0.75f - value * 0.0625f, 0.5f, 1.0f + value, 0.0f, 0.0f, 0.0f, 0.0f};
     }
-    const auto program = Compile(device);
     const auto indices = reinterpret_cast<std::uint64_t>(block) + IndexOffset;
-    const auto behind = Run(device, *program, indices, true, "indices bound behind their GPU writer");
-    const auto copied = Run(device, *program, indices, false, "indices read after their GPU writer");
-    Require(behind == copied, "the draw behind the GPU writer of its indices fetched other vertex attributes than the draw after it");
+    if (resume) {
+        const auto program = Compile(*device, 0, Records);
+        Run(device, *program, indices, false, false, "indexed draw resumed after the unlocked wait", true);
+        return 0;
+    }
+    struct Case {
+        std::uint32_t select;
+        std::uint32_t records;
+        bool expectInPlace;
+    };
+    for (const auto& test : {Case{0, Records, true}, Case{2, 1, false}, Case{3, FormatBytes, false}}) {
+        const auto program = Compile(*device, test.select, test.records);
+        const auto name = "OOB_SELECT " + std::to_string(test.select);
+        const auto behind = Run(device, *program, indices, true, test.expectInPlace, name + ", index in-place enabled");
+        const auto copied = Run(device, *program, indices, false, false, name + ", index in-place disabled");
+        Require(behind == copied, name + ": the in-place switch changed fetched vertex attributes");
+    }
     return 0;
 }
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
-        const auto device = OpenVulkanTestDevice();
+        const bool resume = argc == 2 && std::string_view(argv[1]) == "--wait-resume";
+        Require(argc == 1 || resume, "unknown indexed draw test case");
+        const std::shared_ptr<AgcDriver::VulkanDevice> device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        const auto result = Test(*device);
-        if (result == 0) std::puts("index behind writer vertex attribute tests passed");
+        const auto result = Test(device, resume);
+        if (result == 0) std::puts(resume ? "indexed draw resumed and recorded after its unlocked wait" : "index behind writer vertex attribute tests passed");
         return result;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -77,7 +77,6 @@
 #include "prx/libc/include/Api.hpp"
 
 #include <cmath>
-#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -198,19 +197,40 @@ void SkipSpacesAndComments(const char*& string) {
 }
 
 int FindMonth(const char* monthString) {
-    char needle[4];
-    for (int i = 0; i < 3; ++i) {
-        if (!*monthString) return -1;
-        needle[i] = ToLower(*monthString++);
+    const unsigned char c0 = static_cast<unsigned char>(monthString[0]);
+    if (!c0) return -1;
+    const unsigned char c1 = static_cast<unsigned char>(monthString[1]);
+    if (!c1) return -1;
+    const unsigned char c2 = static_cast<unsigned char>(monthString[2]);
+    if (!c2) return -1;
+    const char l0 = ToLower(static_cast<char>(c0));
+    const char l1 = ToLower(static_cast<char>(c1));
+    const char l2 = ToLower(static_cast<char>(c2));
+    switch (l0) {
+    case 'j':
+        if (l1 == 'a' && l2 == 'n') return 0;
+        if (l1 == 'u') {
+            if (l2 == 'n') return 5;
+            if (l2 == 'l') return 6;
+        }
+        return -1;
+    case 'f': return l1 == 'e' && l2 == 'b' ? 1 : -1;
+    case 'm':
+        if (l1 == 'a') {
+            if (l2 == 'r') return 2;
+            if (l2 == 'y') return 4;
+        }
+        return -1;
+    case 'a':
+        if (l1 == 'p' && l2 == 'r') return 3;
+        if (l1 == 'u' && l2 == 'g') return 7;
+        return -1;
+    case 's': return l1 == 'e' && l2 == 'p' ? 8 : -1;
+    case 'o': return l1 == 'c' && l2 == 't' ? 9 : -1;
+    case 'n': return l1 == 'o' && l2 == 'v' ? 10 : -1;
+    case 'd': return l1 == 'e' && l2 == 'c' ? 11 : -1;
+    default: return -1;
     }
-    needle[3] = '\0';
-    const char* haystack = "janfebmaraprmayjunjulaugsepoctnovdec";
-    const char* found = std::strstr(haystack, needle);
-    if (found) {
-        const auto position = static_cast<int>(found - haystack);
-        if (position % 3 == 0) return position / 3;
-    }
-    return -1;
 }
 
 bool ParseInt(const char* string, char** stopPosition, int* result) {
@@ -457,23 +477,47 @@ NKWebKit::WtfAbi::String APS5_VABI _ZN3WTF21makeRFC2822DateStringEjjjjjjji(
     int offsetHours = absoluteOffset / 60;
     int offsetMinutes = absoluteOffset % 60;
     char buffer[64];
-    int written = std::snprintf(
-        buffer,
-        sizeof(buffer),
-        "%s, %u %s %u %02u:%02u:%02u %c%02d%02d",
-        WeekdayNames[dayOfWeek],
-        day,
-        MonthNames[month],
-        year,
-        hours,
-        minutes,
-        seconds,
-        sign,
-        offsetHours,
-        offsetMinutes);
-    if (written < 0 || static_cast<std::size_t>(written) >= sizeof(buffer)) {
-        throw std::runtime_error("WTF::makeRFC2822DateString: format failed");
+    char* out = buffer;
+    const char* const weekday = WeekdayNames[dayOfWeek];
+    out[0] = weekday[0];
+    out[1] = weekday[1];
+    out[2] = weekday[2];
+    out[3] = ',';
+    out[4] = ' ';
+    out += 5;
+    if (day >= 10) *out++ = static_cast<char>('0' + day / 10);
+    *out++ = static_cast<char>('0' + day % 10);
+    *out++ = ' ';
+    const char* const monthName = MonthNames[month];
+    out[0] = monthName[0];
+    out[1] = monthName[1];
+    out[2] = monthName[2];
+    out[3] = ' ';
+    out += 4;
+    if (year == 0) {
+        *out++ = '0';
+    } else {
+        char digits[16];
+        int count = 0;
+        for (unsigned v = year; v > 0; v /= 10) digits[count++] = static_cast<char>('0' + v % 10);
+        while (count > 0) *out++ = digits[--count];
     }
-    return _ZN3WTF6String8fromUTF8EPKhm(reinterpret_cast<const unsigned char*>(buffer), static_cast<std::size_t>(written));
+    *out++ = ' ';
+    out[0] = static_cast<char>('0' + hours / 10);
+    out[1] = static_cast<char>('0' + hours % 10);
+    out[2] = ':';
+    out[3] = static_cast<char>('0' + minutes / 10);
+    out[4] = static_cast<char>('0' + minutes % 10);
+    out[5] = ':';
+    out[6] = static_cast<char>('0' + seconds / 10);
+    out[7] = static_cast<char>('0' + seconds % 10);
+    out[8] = ' ';
+    out[9] = sign;
+    out[10] = static_cast<char>('0' + offsetHours / 10);
+    out[11] = static_cast<char>('0' + offsetHours % 10);
+    out[12] = static_cast<char>('0' + offsetMinutes / 10);
+    out[13] = static_cast<char>('0' + offsetMinutes % 10);
+    out += 14;
+    return _ZN3WTF6String8fromUTF8EPKhm(reinterpret_cast<const unsigned char*>(buffer), static_cast<std::size_t>(out - buffer));
 }
 }

@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -204,6 +205,24 @@ void PositionExportLayoutTests() {
     Require(PositionExportLayout(&snapshot, 2, std::span(snapshot.code).subspan(2), 0x0040000fu) == 0x0040000fu, "a program at an offset was answered from the cache of its snapshot");
     constexpr std::array<std::uint32_t, 1> PaddedTail{0u};
     Require(PositionExportLayout(nullptr, 0, PaddedTail, 0x0040000fu) == 0x0040000fu, "an undecodable registered tail lost the guest's position export bits");
+    constexpr std::array<std::uint32_t, 2> TrapTemporarySource{0x80008073u, 0xbf810000u};
+    bool undecodable = false;
+    try {
+        static_cast<void>(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(TrapTemporarySource));
+    } catch (const std::invalid_argument& error) {
+        undecodable = std::string(error.what()).find("operand code 115") != std::string::npos;
+    }
+    Require(undecodable, "the program reading ttmp7 decodes, so it no longer covers an undecodable operand");
+    Require(PositionExportLayout(nullptr, 0, TrapTemporarySource, 0x0040000fu) == 0x0040000fu, "a program with an undecodable operand lost the guest's position export bits instead of leaving its refusal to the recompile");
+    constexpr std::array<std::uint32_t, 3> UnknownVopcSdwa{0x7c8000f9u, 0x00000000u, 0xbf810000u};
+    bool unsupported = false;
+    try {
+        static_cast<void>(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(UnknownVopcSdwa));
+    } catch (const ShaderRecompiler::UnsupportedInstructionError&) {
+        unsupported = true;
+    }
+    Require(unsupported, "VOPC opcode 0x40 under SDWA no longer throws UnsupportedInstructionError, so the program no longer covers an unimplemented VOPC SDWA opcode");
+    Require(PositionExportLayout(nullptr, 0, UnknownVopcSdwa, 0x0040000fu) == 0x0040000fu, "a program with an unimplemented VOPC SDWA opcode lost the guest's position export bits instead of leaving its refusal to the recompile");
 }
 
 }

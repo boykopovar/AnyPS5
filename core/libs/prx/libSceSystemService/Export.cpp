@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -27,6 +26,7 @@
 #include <unistd.h>
 #endif
 #include "prx/libc/include/Shutdown.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "SceTypes.hpp"
 #include "LoadExec.hpp"
 #include "prx/libc/include/General.hpp"
@@ -37,8 +37,13 @@
 #include "prx/libSceSystemService/SystemService.hpp"
 #include "prx/libSceSystemService/HostUrlBackends.hpp"
 #include "prx/libSceSystemService/DateTimeLocale.hpp"
+#include "prx/libSceSystemService/NoticeScreenSkipStore.hpp"
 #include "prx/libSceUserService/UserService.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
+
+extern "C" {
+[[noreturn]] void abort_nid_postfix(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
+}
 
 namespace {
 
@@ -49,10 +54,12 @@ std::atomic<IUrlConfirmation*> g_urlConfirmation{&g_defaultUrlConfirmation};
 SteadyUrlClock g_steadyUrlClock;
 OpenUrlGate g_urlGate(g_steadyUrlClock);
 
+std::atomic<bool> LncUtilInitialized{false};
+
+bool LncUtilReady() { return LncUtilInitialized.load(std::memory_order_relaxed); }
+
 int OpenWebBrowserUrl(const char* uri) {
-    const OpenUrlMode mode = OpenUrlModeFromEnvironment("sceSystemServiceLaunchWebBrowser");
-    if (mode == OpenUrlMode::Never) return SCE_KERNEL_ERROR_EOPNOTSUPP;
-    const OpenUrlGateOutcome outcome = g_urlGate.Run(mode, uri, *g_urlLauncher.load(), *g_urlConfirmation.load());
+    const OpenUrlGateOutcome outcome = SystemServiceOpenHostUrl_nid_no_patch(uri, "sceSystemServiceLaunchWebBrowser");
     return outcome == OpenUrlGateOutcome::Launched ? SYSTEM_SERVICE_OK : SCE_KERNEL_ERROR_EOPNOTSUPP;
 }
 
@@ -67,12 +74,7 @@ constexpr MeasuredParameter RegistryParameters[] = {
     {208, 0}, {209, 1}, {210, 71}, {211, 0}, {212, 0}, {213, 0}, {300, 0},
 };
 
-struct ConsoleTimeZone {
-    int minutes;
-    bool summer;
-};
-
-ConsoleTimeZone HostTimeZone() {
+SystemServiceDateTime::ConsoleTimeZone HostTimeZone() {
     const std::time_t now = std::time(nullptr);
     std::tm local{};
 #if defined(_WIN32)
@@ -81,18 +83,7 @@ ConsoleTimeZone HostTimeZone() {
     const bool converted = localtime_r(&now, &local) != nullptr;
 #endif
     if (!converted) throw std::runtime_error("sceSystemServiceParamGetInt: the host local time is unavailable");
-    const std::chrono::sys_days date = std::chrono::year{local.tm_year + 1900} / std::chrono::month{static_cast<unsigned>(local.tm_mon + 1)} / std::chrono::day{static_cast<unsigned>(local.tm_mday)};
-    const auto localSeconds = date.time_since_epoch() + std::chrono::hours{local.tm_hour} + std::chrono::minutes{local.tm_min} + std::chrono::seconds{local.tm_sec};
-    const auto offset = std::chrono::duration_cast<std::chrono::minutes>(localSeconds - std::chrono::seconds{now});
-    const bool summer = local.tm_isdst > 0;
-#if defined(_WIN32)
-    long daylightBias = 0;
-    _get_dstbias(&daylightBias);
-    const int summerMinutes = summer ? static_cast<int>(-daylightBias / 60) : 0;
-#else
-    const int summerMinutes = summer ? 60 : 0;
-#endif
-    return {static_cast<int>(offset.count()) - summerMinutes, summer};
+    return SystemServiceDateTime::ToConsoleTimeZone(now, local);
 }
 
 std::mutex appSuspendBlockMutex;
@@ -156,11 +147,12 @@ HostLaunch PrepareLaunch(const char* path, const char* const* arguments) {
 }
 
 void StartHostExecutable(HostLaunch& launch) {
+    const auto directory = HostExecutable::LaunchDirectory("sceSystemServiceLoadExec");
     LogFileRelease_nid_no_patch();
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
-    if (!CreateProcessW(launch.executable.c_str(), launch.commandLine.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &process)) {
+    if (!CreateProcessW(launch.executable.c_str(), launch.commandLine.data(), nullptr, nullptr, TRUE, 0, nullptr, directory.c_str(), &startup, &process)) {
         throw std::runtime_error("sceSystemServiceLoadExec: CreateProcessW failed with error " + std::to_string(GetLastError()));
     }
     CloseHandle(process.hThread);
@@ -217,6 +209,25 @@ void StartHostExecutable(HostLaunch&) {}
 #endif
 
 constexpr std::size_t TitleIdBufferSize = 10;
+constexpr std::size_t LoadExecArgumentLimit = 65536;
+
+bool CopyLoadExecArguments(const char* const* arguments, std::vector<std::string>& values, std::vector<const char*>& pointers) {
+    values.clear();
+    pointers.clear();
+    if (arguments == nullptr) return true;
+    for (std::size_t index = 0;; ++index) {
+        const char* guest = nullptr;
+        if (!GuestCopyIn_nid_no_patch(&guest, arguments + index, sizeof(guest))) return false;
+        if (guest == nullptr) break;
+        std::string value;
+        if (CopyGuestString_nid_no_patch(guest, LoadExecArgumentLimit, value) != 0) return false;
+        values.push_back(std::move(value));
+    }
+    pointers.reserve(values.size() + 1);
+    for (const auto& value : values) pointers.push_back(value.c_str());
+    pointers.push_back(nullptr);
+    return true;
+}
 
 std::string RunningTitleId() {
     const AppTitleId titleId = GetAppTitleId_nid_postfix();
@@ -288,6 +299,7 @@ int ListRunningBigApp(const std::string& caller, std::int32_t* appIds, std::uint
     static_cast<void>(caller);
     if (appIds == nullptr || count == nullptr) return LNC_UTIL_ERROR_INVALID_ARGUMENT;
     if (capacity >= BigAppListCapacityLimit) return LNC_UTIL_ERROR_INVALID_ARGUMENT;
+    if (!LncUtilReady()) return LNC_UTIL_ERROR_NOT_INITIALIZED;
     std::int32_t currentId = 0;
     std::uint32_t currentCount = 0;
     const int savedErrno = errno;
@@ -333,8 +345,21 @@ int GetGpuLoadEmulationModeOfApp(const char* caller, std::int32_t appId) {
 
 std::atomic<bool> SuspendConfirmationDialogEnabled{true};
 
+constexpr std::uint32_t FirstSdkWithoutSplashHideSuspendConfirmation = 0x02500000u;
+
 std::atomic<bool> AccessibilityZoomLocked{false};
-std::atomic<bool> NoticeScreenSkipFlag{false};
+
+std::filesystem::path NoticeScreenSkipRecordFile(const char* caller) {
+    if (!NoticeScreenSkipPersistFromEnvironment(caller)) return {};
+    const std::string titleId = RunningTitleId();
+    if (!NoticeScreenSkipRecordableTitleId(titleId)) throw std::runtime_error(std::string(caller) + ": title ID \"" + titleId + "\" cannot name a notice screen skip record");
+    return std::filesystem::absolute(std::filesystem::path("anyps5-notice-skip") / titleId);
+}
+
+NoticeScreenSkipStore& NoticeScreenSkip(const char* caller) {
+    static NoticeScreenSkipStore store(NoticeScreenSkipRecordFile(caller));
+    return store;
+}
 
 }
 
@@ -401,9 +426,13 @@ int APS5_VABI sceSystemServiceLoadExec(const char* guestPath, const char* const*
     const char* const path = copiedPath.c_str();
     if (!*path) return SYSTEM_SERVICE_ERROR_PARAMETER;
     if (std::strcmp(path, "exit") == 0) LibcExitWithoutHandlers_nid_no_patch(0);
-    auto launch = PrepareLaunch(path, arguments);
+    std::vector<std::string> copiedArgumentValues;
+    std::vector<const char*> copiedArgumentPointers;
+    if (!CopyLoadExecArguments(arguments, copiedArgumentValues, copiedArgumentPointers)) return SYSTEM_SERVICE_ERROR_PARAMETER;
+    const char* const* const hostArguments = arguments == nullptr ? nullptr : copiedArgumentPointers.data();
+    auto launch = PrepareLaunch(path, hostArguments);
 #if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
-    LoadConvertedExecutable_nid_no_patch(std::filesystem::path(launch.executable), arguments);
+    LoadConvertedExecutable_nid_no_patch(std::filesystem::path(launch.executable), hostArguments);
 #endif
     LibcStartExit_nid_postfix();
     LibcRunShutdown_nid_postfix();
@@ -420,12 +449,8 @@ int APS5_VABI sceSystemServiceGetDisplaySafeAreaInfo(SystemServiceDisplaySafeAre
  if (info == nullptr) {
   return SYSTEM_SERVICE_ERROR_PARAMETER;
  }
- SystemServiceDisplaySafeAreaInfo localInfo{};
- localInfo.ratio = 1.0f;
- const bool copied = GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo));
- if (!copied) {
-  return SYSTEM_SERVICE_ERROR_PARAMETER;
- }
+ const float ratio = 1.0f;
+ if (!GuestCopyOut_nid_no_patch(info, &ratio, sizeof(ratio))) GuestFault_nid_no_patch(__func__);
  return SYSTEM_SERVICE_OK;
 }
 
@@ -442,10 +467,7 @@ int APS5_VABI sceSystemServiceGetHdrToneMapLuminance(SystemServiceHdrToneMapLumi
  localLuminance.max_tone_map_luminance = AgcDriver::ToneMapPeakNits(hdr);
  localLuminance.max_full_frame_tone_map_luminance = hdr.available ? hdr.display.maxFullFrameLuminance : AgcDriver::SdrToneMapLuminanceNits;
  localLuminance.min_tone_map_luminance = hdr.available ? hdr.display.minLuminance : 0.0f;
- const bool copied = GuestCopyOut_nid_no_patch(luminance, &localLuminance, sizeof(localLuminance));
- if (!copied) {
-  return SYSTEM_SERVICE_ERROR_PARAMETER;
- }
+ if (!GuestCopyOut_nid_no_patch(luminance, &localLuminance, sizeof(localLuminance))) GuestFault_nid_no_patch(__func__);
  AgcDriverNoteReportedToneMapPeak_nid_postfix(localLuminance.max_tone_map_luminance);
  return SYSTEM_SERVICE_OK;
 }
@@ -454,7 +476,7 @@ int APS5_VABI sceSystemServiceGetNoticeScreenSkipFlag(bool* value) {
  if (value == nullptr) {
   return SYSTEM_SERVICE_ERROR_PARAMETER;
  }
- const bool localValue = NoticeScreenSkipFlag.load(std::memory_order_relaxed);
+ const bool localValue = NoticeScreenSkip("sceSystemServiceGetNoticeScreenSkipFlag").Raised();
  const bool copied = GuestCopyOut_nid_no_patch(value, &localValue, sizeof(localValue));
  if (!copied) {
   return SYSTEM_SERVICE_ERROR_PARAMETER;
@@ -463,13 +485,9 @@ int APS5_VABI sceSystemServiceGetNoticeScreenSkipFlag(bool* value) {
 }
 
 int APS5_VABI sceSystemServiceGetStatus(SystemServiceStatus* status) {
- if (status == nullptr) {
-  return SYSTEM_SERVICE_ERROR_PARAMETER;
- }
  SystemServiceStatus localStatus{};
- const bool copied = GuestCopyOut_nid_no_patch(status, &localStatus, sizeof(localStatus));
- if (!copied) {
-  return SYSTEM_SERVICE_ERROR_PARAMETER;
+ if (!GuestCopyOut_nid_no_patch(status, &localStatus, sizeof(localStatus))) {
+  GuestFault_nid_no_patch(__func__);
  }
  return SYSTEM_SERVICE_OK;
 }
@@ -484,8 +502,8 @@ int APS5_VABI sceLncUtilBlockAppSuspend(const char* reason) {
 int APS5_VABI sceLncUtilUnblockAppSuspend(const char* reason) {
     std::lock_guard lock(appSuspendBlockMutex);
     if (appSuspendBlocks == 0) return SCE_KERNEL_ERROR_EBUSY;
-    if (reason == nullptr) NotImplemented_nid_no_patch("sceLncUtilUnblockAppSuspend with a null reason while a block is held");
     --appSuspendBlocks;
+    if (reason == nullptr) GuestFault_nid_no_patch(__func__);
     return SYSTEM_SERVICE_OK;
 }
 
@@ -554,7 +572,9 @@ bool APS5_VABI sceSystemStateMgrIsShellUIShutdownInProgress() {
 }
 
 int APS5_VABI sceShellCoreUtilGetSocialScreenStatus(bool* active) {
-    return WriteStatusOrRefuse(active, false, SHELL_CORE_UTIL_ERROR_INVALID_ARGUMENT);
+    const bool value = false;
+    if (!GuestCopyOut_nid_no_patch(active, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
+    return SYSTEM_SERVICE_OK;
 }
 
 int APS5_VABI sceShellCoreUtilIsEyeToEyeDistanceAdjusted(std::uint32_t userId, std::uint8_t* adjusted) {
@@ -596,6 +616,7 @@ int APS5_VABI sceLncUtilIsPs2Emu(bool* emulated) {
 }
 
 int APS5_VABI sceSystemServiceHideSplashScreen(void) {
+ if (ApplicationCompiledSdkVersion() < FirstSdkWithoutSplashHideSuspendConfirmation) SuspendConfirmationDialogEnabled.store(true, std::memory_order_relaxed);
  return SYSTEM_SERVICE_OK;
 }
 
@@ -621,10 +642,7 @@ int APS5_VABI sceSystemServiceParamGetInt(int paramId, int* value) {
    localValue = measured->value;
   }
  }
- const bool copied = GuestCopyOut_nid_no_patch(value, &localValue, sizeof(localValue));
- if (!copied) {
-  return SYSTEM_SERVICE_ERROR_PARAMETER;
- }
+ if (!GuestCopyOut_nid_no_patch(value, &localValue, sizeof(localValue))) GuestFault_nid_no_patch(__func__);
  return SYSTEM_SERVICE_OK;
 }
 
@@ -656,25 +674,18 @@ int APS5_VABI sceSystemServiceReceiveEvent(SystemServiceEvent* event) {
  return SYSTEM_SERVICE_ERROR_NO_EVENT;
 }
 
-int APS5_VABI sceAppMessagingTryReceiveMsg(AppMessagingMessage* message) {
- if (message == nullptr) {
-  return APP_MESSAGING_ERROR_NULL_POINTER;
- }
- return APP_MESSAGING_ERROR_NO_MESSAGE;
-}
-
 int APS5_VABI sceSystemServiceReportAbnormalTermination(const void* info) {
- (void)info;
- return SYSTEM_SERVICE_OK;
+ if (info != nullptr) return SYSTEM_SERVICE_ERROR_PARAMETER;
+ abort_nid_postfix(0, 0, 0, 0, 0, 0);
 }
 
 int APS5_VABI sceSystemServiceSetNoticeScreenSkipFlag(void) {
- NoticeScreenSkipFlag.store(true, std::memory_order_relaxed);
+ NoticeScreenSkip("sceSystemServiceSetNoticeScreenSkipFlag").Raise();
  return SYSTEM_SERVICE_OK;
 }
 
 void APS5_VABI sceSystemServiceInitializePlayerDialogParam(SystemServicePlayerDialogParam* param) {
- if (param == nullptr) APS5_INVALID_ARG_EX;
+ if (param == nullptr) GuestFault_nid_no_patch(__func__);
  SystemServicePlayerDialogParam local{};
  local.size = sizeof(local);
  local.user_id = -1;
@@ -706,6 +717,12 @@ int APS5_VABI sceSystemServiceLaunchWebBrowser(const char* uri) {
     return OpenWebBrowserUrl(text);
 }
 
+extern "C" OpenUrlGateOutcome SystemServiceOpenHostUrl_nid_no_patch(const char* url, const char* caller) {
+    const OpenUrlMode mode = OpenUrlModeFromEnvironment(caller);
+    if (mode == OpenUrlMode::Never) return OpenUrlGateOutcome::Disabled;
+    return g_urlGate.Run(mode, url, *g_urlLauncher.load(), *g_urlConfirmation.load());
+}
+
 extern "C" void SystemServiceSetUrlHandlers_nid_no_patch(IUrlLauncher* launcher, IUrlConfirmation* confirmation, IUrlClock* clock) {
     g_urlLauncher = launcher != nullptr ? launcher : &g_defaultUrlLauncher;
     g_urlConfirmation = confirmation != nullptr ? confirmation : &g_defaultUrlConfirmation;
@@ -713,26 +730,51 @@ extern "C" void SystemServiceSetUrlHandlers_nid_no_patch(IUrlLauncher* launcher,
 }
 
 int APS5_VABI sceSystemServiceLaunchApp(const char* titleId, const char* const* arguments, const void* param) {
- (void)titleId;
  (void)arguments;
  (void)param;
- NotImplemented_nid_no_patch("sceSystemServiceLaunchApp: launching another application");
+ std::string localTitle;
+ if (!ReadTitleId(titleId, &localTitle)) NotImplemented_nid_no_patch("sceSystemServiceLaunchApp: malformed title ID");
+ return LNC_UTIL_ERROR_GAME_PROCESS;
 }
 
 int APS5_VABI sceSystemServiceDisableMusicPlayer(void) {
  return SYSTEM_SERVICE_OK;
 }
 
-int APS5_VABI sceSystemServiceOpenChallengeActivity(void) {
+static_assert(sizeof(SystemServiceChallengeActivityParam) == 32);
+static_assert(offsetof(SystemServiceChallengeActivityParam, activityId) == 8);
+static_assert(offsetof(SystemServiceChallengeActivityParam, userId) == 16);
+static_assert(offsetof(SystemServiceChallengeActivityParam, screen) == 20);
+static_assert(offsetof(SystemServiceChallengeActivityParam, cohort) == 24);
+
+int APS5_VABI sceSystemServiceOpenChallengeActivity(const SystemServiceChallengeActivityParam* param) {
+ if (param == nullptr) return SYSTEM_SERVICE_ERROR_PARAMETER;
+ const int savedErrno = errno;
+ std::uint64_t size = 0;
+ SystemServiceChallengeActivityParam local{};
+ const bool copied = GuestCopyIn_nid_no_patch(&size, param, sizeof(size)) && size == sizeof(local) &&
+                     GuestCopyIn_nid_no_patch(&local, param, sizeof(local));
+ errno = savedErrno;
+ if (!copied || local.size != sizeof(local) || local.activityId == nullptr || local.screen > 1) return SYSTEM_SERVICE_ERROR_PARAMETER;
  return SYSTEM_SERVICE_OK;
 }
 
 static_assert(sizeof(SystemServiceTournamentOccurrenceParam) == 32);
-static_assert(offsetof(SystemServiceTournamentOccurrenceParam, occurrenceId) == 8);
+static_assert(offsetof(SystemServiceTournamentOccurrenceParam, tournamentId) == 8);
 static_assert(offsetof(SystemServiceTournamentOccurrenceParam, userId) == 16);
-static_assert(offsetof(SystemServiceTournamentOccurrenceParam, context) == 24);
+static_assert(offsetof(SystemServiceTournamentOccurrenceParam, occurrenceId) == 24);
 
 int APS5_VABI sceSystemServiceOpenTournamentOccurrence(const SystemServiceTournamentOccurrenceParam* param) {
+ if (param == nullptr) return SYSTEM_SERVICE_ERROR_PARAMETER;
+ const int savedErrno = errno;
+ std::uint64_t size = 0;
+ SystemServiceTournamentOccurrenceParam local{};
+ char first = '\0';
+ const bool copied = GuestCopyIn_nid_no_patch(&size, param, sizeof(size)) && size == sizeof(local) &&
+                     GuestCopyIn_nid_no_patch(&local, param, sizeof(local)) && local.size == sizeof(local) &&
+                     local.tournamentId != nullptr && GuestCopyIn_nid_no_patch(&first, local.tournamentId, sizeof(first));
+ errno = savedErrno;
+ if (!copied || first == '\0') return SYSTEM_SERVICE_ERROR_PARAMETER;
  return SYSTEM_SERVICE_OK;
 }
 
@@ -753,6 +795,7 @@ int APS5_VABI sceSystemServiceShowControllerSettings(void) {
 }
 
 int APS5_VABI sceLncUtilInitialize() {
+ LncUtilInitialized.store(true, std::memory_order_relaxed);
  return SYSTEM_SERVICE_OK;
 }
 
@@ -780,12 +823,16 @@ int APS5_VABI sceLncUtilGetAppTitleId(std::int32_t appId, char* titleId) {
 }
 
 int APS5_VABI sceLncUtilGetAppId(const char* titleId) {
+ std::string localTitle;
+ if (!ReadTitleId(titleId, &localTitle)) return SYSTEM_SERVICE_INVALID_TITLE_APP_ID;
+ if (!LncUtilReady()) return LNC_UTIL_ERROR_NOT_INITIALIZED;
  return sceSystemServiceGetAppId(titleId);
 }
 
 int APS5_VABI sceLncUtilIsAppLaunched(const char* titleId, bool* launched) {
     std::string localTitle;
     if (!ReadTitleId(titleId, &localTitle) || launched == nullptr) return LNC_UTIL_ERROR_INVALID_ARGUMENT;
+ if (!LncUtilReady()) return LNC_UTIL_ERROR_NOT_INITIALIZED;
  static_cast<void>(sceSystemServiceGetAppId(titleId));
  const bool localLaunched = true;
  const bool copied = GuestCopyOut_nid_no_patch(launched, &localLaunched, sizeof(localLaunched));

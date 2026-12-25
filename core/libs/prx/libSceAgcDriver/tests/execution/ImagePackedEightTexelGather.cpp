@@ -100,8 +100,7 @@ void FillInput() {
 
 std::uint8_t TexelByte(std::int32_t x, std::int32_t y, std::uint32_t c) {
     const auto cx = static_cast<std::uint32_t>(std::clamp(x, 0, static_cast<int>(Width) - 1));
-    const auto cy = static_cast<std::uint32_t>(std::max(y, 0));
-    if (cy >= Height) return 0u;
+    const auto cy = static_cast<std::uint32_t>(std::clamp(y, 0, static_cast<int>(Height) - 1));
     return static_cast<std::uint8_t>(((cy * Width + cx) * 4u + c + 1u) & 0xffu);
 }
 

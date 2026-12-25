@@ -4,6 +4,7 @@
 
 #include <cerrno>
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/Shutdown.hpp"
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -236,11 +237,13 @@ void WarnMissingSystemFont(std::uint32_t fontSetType) {
     static std::once_flag warned;
     std::call_once(warned, [&] {
         std::fprintf(stderr, "[libSceFont] no file for system font set 0x%08X in %s. Titles that lay out text in system fonts can fail far from here without them: put the console's fonts or the Noto substitutes from docs/user/USAGE.md there, or set ANYPS5_SYSTEM_FONTS to their directory.\n", fontSetType, SystemFontDirectory().string().c_str());
+        LibcSetCrashHint_nid_no_patch("system fonts are missing (see the libSceFont warning above): a title that lays out text in them can fail far from the cause; put the console's fonts or the Noto substitutes from docs/user/USAGE.md in the font directory, or set ANYPS5_SYSTEM_FONTS");
     });
 }
 
 void CopyStyleToCache(FontHandleNative* font) {
     std::memcpy(&font->cached_style.state, &font->style, sizeof(StyleStateBlock));
+    font->cached_style.cache_flags_and_direction &= 0xFFFF0000u;
 }
 
 template <typename TCall>
@@ -506,7 +509,12 @@ int APS5_VABI sceFontCloseFont(FontHandle fontHandle) {
         ReleaseFontLock(font, fontLock);
         return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
     }
-    ReleaseFontObjectsForHandle(font);
+    const int closeRc = ReleaseFontObjectsForHandle(font);
+    if (closeRc != SCE_FONT_OK) {
+        ReleaseLibraryLock(library, libraryLock);
+        ReleaseFontLock(font, fontLock);
+        return closeRc;
+    }
     const std::uint16_t flags = font->flags;
     if ((flags & HANDLE_OWNED) != 0) UnlinkFontFromLibrary(library, fontHandle);
     RemoveState(fontHandle);
@@ -523,27 +531,29 @@ int APS5_VABI sceFontCloseFont(FontHandle fontHandle) {
 int APS5_VABI sceFontGetLibrary(FontHandle fontHandle, FontLibrary* pLibrary) {
     const auto* font = GetNativeFont(fontHandle);
     if (!font || font->magic != HANDLE_MAGIC) {
-        if (pLibrary && !CopyOutGuest(pLibrary, FontLibrary{})) return SCE_FONT_ERROR_INVALID_PARAMETER;
+        if (pLibrary && !CopyOutGuest(pLibrary, FontLibrary{})) GuestFault_nid_no_patch(__func__);
         return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
     }
-    if (!pLibrary || !CopyOutGuest(pLibrary, font->library)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!pLibrary) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!CopyOutGuest(pLibrary, font->library)) GuestFault_nid_no_patch(__func__);
     return SCE_FONT_OK;
 }
 
 int APS5_VABI sceFontGetFontGlyphsCount(FontHandle fontHandle, std::uint32_t* glyphsCount) {
     const auto* font = GetNativeFont(fontHandle);
     if (!font || font->magic != HANDLE_MAGIC) {
-        if (glyphsCount) CopyOutGuest(glyphsCount, std::uint32_t{0});
+        if (glyphsCount && !CopyOutGuest(glyphsCount, std::uint32_t{0})) GuestFault_nid_no_patch(__func__);
         return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
     }
-    if (!glyphsCount || !CopyOutGuest(glyphsCount, std::uint32_t{0})) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!glyphsCount) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!CopyOutGuest(glyphsCount, std::uint32_t{0})) GuestFault_nid_no_patch(__func__);
     std::uint32_t count = 0;
     const int rc = CallOpenFontObject(fontHandle, [&](const SysDriver& driver, FontObj* obj) {
         if (!driver.glyphs_count) return SCE_FONT_ERROR_FATAL;
         return driver.glyphs_count(obj, &count);
     });
     if (rc != SCE_FONT_OK) count = 0;
-    if (!CopyOutGuest(glyphsCount, count)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!CopyOutGuest(glyphsCount, count)) GuestFault_nid_no_patch(__func__);
     return rc;
 }
 
