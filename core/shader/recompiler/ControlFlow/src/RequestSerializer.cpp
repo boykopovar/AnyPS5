@@ -363,7 +363,13 @@ void writePixelInfo(Writer& writer, const ShaderPixelStageInfo& info) {
     } else if (info.ditheredAlphaToCoverage && info.ditheredAlphaSamples != 2u && info.ditheredAlphaSamples != 8u) {
         throw std::runtime_error("RequestSerializer: invalid dithered alpha-to-coverage sample count");
     }
-    writer.WriteU8(dither);
+    if (info.ditheredAlphaPixelOrder != 0xe4u) {
+        if (!info.ditheredAlphaToCoverage || dither == 2u || dither == 3u) throw std::runtime_error("RequestSerializer: a dithered alpha pixel order without rounded alpha-to-coverage");
+        writer.WriteU8(dither | 0x80u);
+        writer.WriteU8(info.ditheredAlphaPixelOrder);
+    } else {
+        writer.WriteU8(dither);
+    }
     writer.WriteBool(info.frontFaceAllBits);
     writer.WriteU8(info.quadPixelMask);
     for (const std::uint16_t mask : info.quadSampleMask) writer.WriteU32(mask);
@@ -458,7 +464,12 @@ ShaderPixelStageInfo readPixelInfo(Reader& reader, std::uint32_t version) {
     if (version >= 19u) info.rasterPrimitive = readRasterPrimitive(reader);
     if (version >= 23u) info.layerExported = reader.ReadBool();
     if (version >= 25u) {
-        const auto dither = reader.ReadU8();
+        auto dither = reader.ReadU8();
+        if (version == 87u && (dither & 0x80u) != 0u) {
+            dither &= 0x7fu;
+            info.ditheredAlphaPixelOrder = reader.ReadU8();
+            if (info.ditheredAlphaPixelOrder == 0xe4u || (dither != 1u && dither != 4u)) throw std::runtime_error("RequestSerializer: invalid dithered alpha pixel order");
+        }
         if (dither > (version >= 63u ? 4u : version >= 47u ? 2u : 1u)) throw std::runtime_error("RequestSerializer: invalid alpha-to-coverage dither value");
         info.ditheredAlphaToCoverage = dither != 0u;
         info.ditheredAlphaSamples = dither >= 3u ? 1u : dither == 2u ? 2u : 8u;
@@ -932,13 +943,14 @@ GraphicsCompileContext readGraphicsCompileContext(Reader& reader, DeserializedGr
 }
 
 std::string RequestSerializer::Serialize(const RecompileRequest& request) const {
+    const bool pixelOrder = request.context.pixel.has_value() && request.context.pixel->ditheredAlphaPixelOrder != 0xe4u;
     std::string buffer;
     Writer writer(buffer);
     const bool descriptorLimits = request.target.descriptorLimits.has_value() && PipelineSpecialization::RuntimeDescriptorFields(true);
     writer.WriteU32(0x41505335u);
-    const bool heapOptions = request.target.bindlessImages || !request.target.bindlessFragmentSubgroups;
-    const bool gcnOption = request.gcnGuestShaders.has_value();
-    writer.WriteU32(descriptorLimits ? DescriptorLimitsRequestVersion : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
+    const bool heapOptions = pixelOrder || request.target.bindlessImages || !request.target.bindlessFragmentSubgroups;
+    const bool gcnOption = pixelOrder || request.gcnGuestShaders.has_value();
+    writer.WriteU32(pixelOrder ? 87u : descriptorLimits ? DescriptorLimitsRequestVersion : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -1006,11 +1018,12 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.float16HostNans);
     writer.WriteBool(request.target.meshInlineFunctions);
     writer.WriteBool(request.target.splitWaveGroups);
-    if (descriptorLimits || gcnOption) writer.WriteU8(!gcnOption ? 0u : *request.gcnGuestShaders ? 2u : 1u);
+    if (descriptorLimits || gcnOption) writer.WriteU8(!request.gcnGuestShaders.has_value() ? 0u : *request.gcnGuestShaders ? 2u : 1u);
     if (descriptorLimits || heapOptions) {
         writer.WriteBool(request.target.bindlessImages);
         writer.WriteBool(request.target.bindlessFragmentSubgroups);
     }
+    if (pixelOrder) writer.WriteBool(descriptorLimits);
     if (descriptorLimits) {
         auto limits = *request.target.descriptorLimits;
         for (const auto* field : descriptorLimitFields(limits)) writer.WriteU32(*field);
@@ -1034,7 +1047,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || (version > 69u && version != 74u && version != 82u && version != DescriptorLimitsRequestVersion) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || (version > 69u && version != 74u && version != 82u && version != DescriptorLimitsRequestVersion && version != 87u) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);
@@ -1129,16 +1142,16 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.target.meshInlineFunctions = reader.ReadBool();
     }
     if (version >= 68u) result.request.target.splitWaveGroups = reader.ReadBool();
-    if (version == 69u || version == 82u || version == DescriptorLimitsRequestVersion) {
+    if (version == 69u || version == 82u || version == DescriptorLimitsRequestVersion || version == 87u) {
         const auto gcnGuestShaders = reader.ReadU8();
         if (gcnGuestShaders > 2u) throw std::runtime_error("RequestSerializer: invalid gcnGuestShaders value");
         if (gcnGuestShaders != 0u) result.request.gcnGuestShaders = gcnGuestShaders == 2u;
     }
-    if (version == 74u || version == 82u || version == DescriptorLimitsRequestVersion) {
+    if (version == 74u || version == 82u || version == DescriptorLimitsRequestVersion || version == 87u) {
         result.request.target.bindlessImages = reader.ReadBool();
         result.request.target.bindlessFragmentSubgroups = reader.ReadBool();
     }
-    if (version == DescriptorLimitsRequestVersion) {
+    if (version == DescriptorLimitsRequestVersion || (version == 87u && reader.ReadBool())) {
         DescriptorTargetLimits limits;
         for (auto* field : descriptorLimitFields(limits)) *field = reader.ReadU32();
         limits.missingPlaceholderHeaps = reader.ReadU64();
