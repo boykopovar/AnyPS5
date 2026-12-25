@@ -859,7 +859,7 @@ bool materializeCmaskClearOf(const Context& context, const ColorTarget& color, c
         static_cast<void>(readCmask(color, layout, codes));
     }
     auto* recorder = Recorder::Active();
-    if (resident != nullptr && context.detiler != nullptr && recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread()) {
+    if (color.dccAddress == 0 && resident != nullptr && context.detiler != nullptr && recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread()) {
         const auto* import = HostImportFor(context, color.cmaskAddress, bytes);
         const auto view = import != nullptr ? resident->ElementView() : VK_NULL_HANDLE;
         if (view != VK_NULL_HANDLE) {
@@ -874,7 +874,19 @@ bool materializeCmaskClearOf(const Context& context, const ColorTarget& color, c
         proveCmask(color.cmaskAddress, bytes, collected);
         return false;
     }
-    Require(color.dccAddress == 0, "CMASK fast clear of a DCC color target, whose clear belongs in its DCC keys");
+    if (color.dccAddress != 0) {
+        const auto keys = CurrentDccKeys(color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
+        if (IsDccClear(keys) && std::memcmp(clearTexel(color, keys).data(), clearTexel(color, DccKeys::ClearRegister).data(), color.elementBytes) == 0) {
+            const std::vector<std::byte> expanded(bytes, std::byte{0xff});
+            GuestMemory::Write(color.cmaskAddress, expanded, CmaskLayout::Alignment);
+            proveCmask(color.cmaskAddress, bytes, GuestMemory::CollectWrites(color.cmaskAddress, bytes));
+            return false;
+        }
+        const auto tiles = static_cast<std::size_t>(layout.TilesX()) * layout.TilesY();
+        char text[384];
+        std::snprintf(text, sizeof(text), "AGC graphics: CMASK fast clear of the DCC color target 0x%llx (%ux%u, %u-byte elements, tile mode %u, %u samples, %zu of %zu tiles cleared, DCC keys %s, clear words 0x%08x 0x%08x), whose clear belongs in its DCC keys", static_cast<unsigned long long>(color.address), color.extent.width, color.extent.height, color.elementBytes, static_cast<unsigned>(color.tileMode), color.coverageSamples, state == CmaskState::Cleared ? tiles : cleared.size(), tiles, DccKeysName(keys), color.clearWords[0], color.clearWords[1]);
+        throw std::runtime_error(text);
+    }
     const auto texel = clearTexel(color, DccKeys::ClearRegister);
     const char* refusal = nullptr;
     const bool filled = state == CmaskState::Cleared && color.mipCount == 1 && color.arrayLastSlice == 0 && resident != nullptr && clearToTexel(*resident, texel, color.elementBytes, refusal);
@@ -907,6 +919,7 @@ bool materializeCmaskClear(const Context& context, const ColorTarget& color, con
         one.arraySlice += layer;
         if (ColorTileModeIsXor(color.tileMode)) one.pipeBankXor ^= ColorSliceXor(color, color.arraySlice + layer);
         one.cmaskAddress += layer * color.cmaskSliceBytes;
+        if (color.dccAddress != 0) one.dccAddress += layer * (color.dccPipeAligned ? DccKeyCount(ColorTextureTileMode(color.tileMode), color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, sliceBytes) : DccKeyBytes(sliceBytes));
         one.cmaskSlice = color.cmaskSlice + layer;
         filled = materializeCmaskClearOf(context, one, resident) || filled;
     }
@@ -3004,20 +3017,23 @@ std::shared_ptr<StorageTexture> refreshResidentTarget(const Context& context, co
     const auto lookupStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto walkedBefore = profile ? GuestMemory::ThreadCollectedBytes() : 0;
     std::shared_ptr<StorageTexture> resident;
-    try {
-        resident = lookup();
-        if (resident != nullptr) {
-            resident->RequireDccKeysWritableForFirstWrite();
-            materializeRegisterClear(context, color, *resident);
+    const auto attempt = [&](const auto& step) {
+        try {
+            step();
+        } catch (const std::exception& error) {
+            resident = nullptr;
+            static AgcDriver::Mutex reportMutex;
+            static std::set<std::uint64_t> reported;
+            std::lock_guard lock(reportMutex);
+            if (reported.insert(color.address).second) std::fprintf(stderr, "[gpu] color target 0x%llx stays non-resident: %s\n", static_cast<unsigned long long>(color.address), error.what());
         }
-    } catch (const std::exception& error) {
-        resident = nullptr;
-        static AgcDriver::Mutex reportMutex;
-        static std::set<std::uint64_t> reported;
-        std::lock_guard lock(reportMutex);
-        if (reported.insert(color.address).second) std::fprintf(stderr, "[gpu] color target 0x%llx stays non-resident: %s\n", static_cast<unsigned long long>(color.address), error.what());
-    }
+    };
+    attempt([&] {
+        resident = lookup();
+        if (resident != nullptr) resident->RequireDccKeysWritableForFirstWrite();
+    });
     if (resident != nullptr) materializeCmaskClear(context, color, resident);
+    if (resident != nullptr) attempt([&] { materializeRegisterClear(context, color, *resident); });
     if (resident != nullptr) materializeMipClear(context, color, resident);
     if (profile) {
         const auto lookupUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - lookupStart).count();
@@ -5812,10 +5828,12 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     VkBuffer argumentBuffer = VK_NULL_HANDLE;
     VkDeviceSize argumentOffset = 0;
     bool rewritten = false;
+    if (recorded) recorder->NoteGraphicsWrites();
     VkMemoryBarrier upload{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    upload.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+    upload.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | (recorded ? VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT : VkAccessFlags{0});
     upload.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | inputs.shaderStages, 0, 1, &upload, 0, nullptr, 0, nullptr);
+    const VkPipelineStageFlags uploadSrcStage = VK_PIPELINE_STAGE_HOST_BIT | (recorded ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VkPipelineStageFlags{0});
+    context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, uploadSrcStage, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | inputs.shaderStages, 0, 1, &upload, 0, nullptr, 0, nullptr);
     countBarrier();
     if (heap) {
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
