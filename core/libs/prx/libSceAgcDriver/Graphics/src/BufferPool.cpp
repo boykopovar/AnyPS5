@@ -929,7 +929,7 @@ VkDeviceSize BufferPool::trim(std::optional<std::uint32_t> heap, bool* kept) {
         {
             std::lock_guard lock(slabMutex);
             const auto empty = [](const auto& entry) { return entry.second->used == 0; };
-            const auto onHeap = [&](const auto& entry) { return typeOnHeap(static_cast<std::uint32_t>(entry.second->slab >> 40u)); };
+            const auto onHeap = [&](const auto& entry) { return typeOnHeap(entry.second->memoryType); };
             const auto found = std::find_if(slabBlocks.begin(), slabBlocks.end(), [&](const auto& entry) { return empty(entry) && onHeap(entry); });
             if (found == slabBlocks.end()) {
                 if (kept != nullptr && std::any_of(slabBlocks.begin(), slabBlocks.end(), [&](const auto& entry) { return empty(entry) && !onHeap(entry); })) *kept = true;
