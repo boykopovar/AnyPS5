@@ -43,7 +43,7 @@ def phase_report(label, started, detail=""):
 def report_compiler_cache():
     try:
         subprocess.run(["ccache", "--show-stats"], check=False)
-    except OSError:
+    except Exception:
         pass
 
 
@@ -361,78 +361,87 @@ def ctest_resolutions(build_dir, targets_by_name, selected=None):
 
 def run(build_dir, selected, targets_by_name, output_log=None, script_tests=(), changed_wrappers=(), required_inputs=(), library_build=None):
     total = time.perf_counter()
-    build_libs, changed_libraries = library_build if library_build is not None else (True, set())
-    if build_libs:
-        label, detail = "build libs", "requested_targets=1"
-        started = phase_start(label, detail)
-        try:
-            build_targets(build_dir, [("libs",)], "libs")
-        finally:
-            phase_report(label, started, detail)
-    elif changed_libraries:
-        label, detail = "build changed library targets", f"requested_targets={len(changed_libraries)}"
-        started = phase_start(label, detail)
-        try:
-            build_targets(build_dir, list(chunks(sorted(changed_libraries, key=str.casefold))), label)
-        finally:
-            phase_report(label, started, detail)
-    else:
-        label, detail = "build libraries", "requested_targets=0, no product source changed"
-        phase_report(label, phase_start(label, detail), detail)
-    indices = set()
-    if script_tests or changed_wrappers:
-        started = phase_start("script test discovery")
-        indices = set(script_test_indices(build_dir, script_tests, changed_wrappers))
-        phase_report("script test discovery", started, f"selected_indices={len(indices)}")
-    selected_names = set(selected)
-    if selected:
-        batches = list(chunks(selected))
-        selected_detail = f"requested_targets={len(selected)}, batches={len(batches)}"
-        started = phase_start("build selected test targets", selected_detail)
-        try:
-            build_targets(build_dir, batches, "selected test targets")
-        finally:
-            phase_report("build selected test targets", started, selected_detail)
-        started = phase_start("ctest discovery")
-        resolutions = ctest_resolutions(build_dir, targets_by_name, selected_names)
-        phase_report("ctest discovery", started, f"resolved_tests={len(resolutions)}")
-        missing = sorted(selected_names - {owner for owner, _ in resolutions.values()})
-        if missing:
-            raise ValueError("no ctest registration resolved for: " + ", ".join(missing))
-        indices.update(index for _, index in resolutions.values())
-    if not indices:
+    try:
+        build_libs, changed_libraries = library_build if library_build is not None else (True, set())
         if build_libs:
-            print("No core/libs test sources changed; the changed product sources were built through the libs target")
-        elif changed_libraries:
-            print("No core/libs test sources changed; the changed product sources were built through their own targets")
-        else:
-            print("No core/libs test sources changed")
-        phase_report("total", total)
-        return
-    with ctest_index_file("0,0,0," + ",".join(map(str, sorted(indices)))) as selection:
-        started = phase_start("scheduled test owner discovery")
-        owners, scheduled_count = scheduled_test_owners(build_dir, selection, targets_by_name)
-        additional = (owners | set(required_inputs)) - selected_names
-        phase_report("scheduled test owner discovery", started,
-                     f"owner_targets={len(owners)}, additional_owner_targets={len(additional)}")
-        if additional:
-            batches = list(chunks(sorted(additional, key=str.casefold)))
-            additional_detail = f"requested_targets={len(additional)}, batches={len(batches)}"
-            started = phase_start("build additional test owners", additional_detail)
+            label, detail = "build libs", "requested_targets=1"
+            started = phase_start(label, detail)
             try:
-                build_targets(build_dir, batches, "additional test owners")
+                build_targets(build_dir, [("libs",)], "libs")
             finally:
-                phase_report("build additional test owners", started, additional_detail)
-        report_compiler_cache()
-        ctest_detail = f"scheduled_tests={scheduled_count}, selected_indices={len(indices)}"
-        started = phase_start("ctest", ctest_detail)
-        try:
-            subprocess.run(["ctest", "--test-dir", str(build_dir), "--output-on-failure", "--timeout", "120",
-                            "--parallel", "4", "--no-tests=error", "--repeat", "until-pass:2", "-I", selection,
-                            *(["--output-log", str(output_log)] if output_log else [])], check=True)
-        finally:
-            phase_report("ctest", started, ctest_detail)
-    phase_report("total", total)
+                phase_report(label, started, detail)
+        elif changed_libraries:
+            label, detail = "build changed library targets", f"requested_targets={len(changed_libraries)}"
+            started = phase_start(label, detail)
+            try:
+                build_targets(build_dir, list(chunks(sorted(changed_libraries, key=str.casefold))), label)
+            finally:
+                phase_report(label, started, detail)
+        else:
+            label, detail = "build libraries", "requested_targets=0, no product source changed"
+            phase_report(label, phase_start(label, detail), detail)
+        indices = set()
+        if script_tests or changed_wrappers:
+            started = phase_start("script test discovery")
+            try:
+                indices = set(script_test_indices(build_dir, script_tests, changed_wrappers))
+            finally:
+                phase_report("script test discovery", started, f"selected_indices={len(indices)}")
+        selected_names = set(selected)
+        if selected:
+            batches = list(chunks(selected))
+            selected_detail = f"requested_targets={len(selected)}, batches={len(batches)}"
+            started = phase_start("build selected test targets", selected_detail)
+            try:
+                build_targets(build_dir, batches, "selected test targets")
+            finally:
+                phase_report("build selected test targets", started, selected_detail)
+            started = phase_start("ctest discovery")
+            resolutions = {}
+            try:
+                resolutions = ctest_resolutions(build_dir, targets_by_name, selected_names)
+            finally:
+                phase_report("ctest discovery", started, f"resolved_tests={len(resolutions)}")
+            missing = sorted(selected_names - {owner for owner, _ in resolutions.values()})
+            if missing:
+                raise ValueError("no ctest registration resolved for: " + ", ".join(missing))
+            indices.update(index for _, index in resolutions.values())
+        if not indices:
+            if build_libs:
+                print("No core/libs test sources changed; the changed product sources were built through the libs target")
+            elif changed_libraries:
+                print("No core/libs test sources changed; the changed product sources were built through their own targets")
+            else:
+                print("No core/libs test sources changed")
+            return
+        with ctest_index_file("0,0,0," + ",".join(map(str, sorted(indices)))) as selection:
+            started = phase_start("scheduled test owner discovery")
+            owners = set()
+            try:
+                owners, scheduled_count = scheduled_test_owners(build_dir, selection, targets_by_name)
+            finally:
+                phase_report("scheduled test owner discovery", started,
+                             f"owner_targets={len(owners)}, additional_owner_targets={len((owners | set(required_inputs)) - selected_names)}")
+            additional = (owners | set(required_inputs)) - selected_names
+            if additional:
+                batches = list(chunks(sorted(additional, key=str.casefold)))
+                additional_detail = f"requested_targets={len(additional)}, batches={len(batches)}"
+                started = phase_start("build additional test owners", additional_detail)
+                try:
+                    build_targets(build_dir, batches, "additional test owners")
+                finally:
+                    phase_report("build additional test owners", started, additional_detail)
+            ctest_detail = f"scheduled_tests={scheduled_count}, selected_indices={len(indices)}"
+            report_compiler_cache()
+            started = phase_start("ctest", ctest_detail)
+            try:
+                subprocess.run(["ctest", "--test-dir", str(build_dir), "--output-on-failure", "--timeout", "120",
+                                "--parallel", "4", "--no-tests=error", "--repeat", "until-pass:2", "-I", selection,
+                                *(["--output-log", str(output_log)] if output_log else [])], check=True)
+            finally:
+                phase_report("ctest", started, ctest_detail)
+    finally:
+        phase_report("total", total)
 
 
 def main(argv=None):

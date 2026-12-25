@@ -7,11 +7,85 @@ import re
 import stat
 import subprocess
 import sys
+import time
+from collections import Counter
+from heapq import nlargest
 
 from check_test_registration import INCLUDED_SOURCE, cpp_source
 from performance_compare import unique_json_object
 
 BUILD_WIDE_PREFIXES = ("3rdparty/", "cmake/", ".gitmodules")
+
+
+def phase_start(label, detail=""):
+    suffix = f" ({detail})" if detail else ""
+    print(f"[ci-timing] starting {label}{suffix}", flush=True)
+    return time.perf_counter()
+
+
+def phase_report(label, started, detail=""):
+    elapsed = time.perf_counter() - started
+    suffix = f" ({detail})" if detail else ""
+    print(f"[ci-timing] {label}: {elapsed:.1f} s{suffix}", flush=True)
+    return elapsed
+
+
+def report_compiler_cache():
+    try:
+        subprocess.run(["ccache", "--show-stats"], check=False)
+    except Exception:
+        pass
+
+
+def ninja_log_entries(build_dir):
+    try:
+        with (build_dir / ".ninja_log").open("rb") as log:
+            if log.readline().rstrip() in (b"# ninja log v5", b"# ninja log v6", b"# ninja log v7"):
+                return Counter(log)
+    except FileNotFoundError:
+        return Counter()
+    except OSError:
+        pass
+    return None
+
+
+def report_ninja_steps(build_dir, previous, phase):
+    if previous is None:
+        return
+    current = ninja_log_entries(build_dir)
+    if current is None:
+        return
+    steps = {}
+    for line, count in current.items():
+        if count <= previous.get(line, 0):
+            continue
+        match = re.fullmatch(rb"(\d{1,10})\t(\d{1,10})\t-?\d+\t([^\t\r\n]+)\t([0-9a-fA-F]+)\r?\n", line)
+        if not match:
+            continue
+        start, end, output, command_hash = match.groups()
+        elapsed = int(end) - int(start)
+        if elapsed >= 0:
+            steps.setdefault((start, end, command_hash), (elapsed, output))
+    for elapsed, output in nlargest(10, steps.values()):
+        name = output.decode("utf-8", errors="backslashreplace")
+        print(f"[ci-timing] {phase} Ninja step: {elapsed} ms {name!a}", flush=True)
+
+
+def build_targets_timed(build_dir, batches, phase):
+    previous = ninja_log_entries(build_dir)
+    try:
+        for index, batch in enumerate(batches, 1):
+            if len(batches) > 1:
+                label = f"{phase} batch {index}/{len(batches)}"
+                detail = f"requested_targets={len(batch)}"
+                started = phase_start(label, detail)
+            try:
+                subprocess.run(["cmake", "--build", str(build_dir), "--parallel", "3", "--target", *batch], check=True)
+            finally:
+                if len(batches) > 1:
+                    phase_report(label, started, detail)
+    finally:
+        report_ninja_steps(build_dir, previous, phase)
 
 
 def object_document(value, path, name):
@@ -314,6 +388,7 @@ def main(argv=None):
     parser.add_argument("changed_paths", nargs="?", type=Path)
     parser.add_argument("--list-only", action="store_true")
     args = parser.parse_args(argv)
+    total = time.perf_counter()
     try:
         source_root, targets = read_reply(Path(os.path.realpath(args.build_dir)))
         changed_paths = read_changed_paths(args.changed_paths) if args.changed_paths else None
@@ -325,11 +400,18 @@ def main(argv=None):
         print("\n".join(selected))
         if not args.list_only:
             from select_tests import chunks
-            for batch in chunks(selected):
-                subprocess.run(["cmake", "--build", str(args.build_dir), "--parallel", "3", "--target", *batch], check=True)
+            batches = list(chunks(selected))
+            started = phase_start("build host-only test targets", f"requested_targets={len(selected)}, batches={len(batches)}")
+            try:
+                build_targets_timed(args.build_dir, batches, "host-only test targets")
+            finally:
+                phase_report("build host-only test targets", started, f"requested_targets={len(selected)}, batches={len(batches)}")
+            report_compiler_cache()
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError, subprocess.CalledProcessError) as error:
         print(f"{parser.prog}: {error}", file=sys.stderr)
         return 1
+    finally:
+        phase_report("total", total)
     return 0
 
 

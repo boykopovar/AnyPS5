@@ -1246,6 +1246,18 @@ class NinjaBuildTimings(unittest.TestCase):
                     self.assertEqual(error.exception.cmd[-1], failing)
                     self.assertEqual([line for line in output.getvalue().splitlines() if "Ninja step:" in line], expected)
 
+    def test_discovery_failure_keeps_the_original_error_and_still_reports_the_phase(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            output = io.StringIO()
+            boom = RuntimeError("ctest exploded")
+            with mock.patch.object(build_changed_guest_tests.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
+                    mock.patch.object(build_changed_guest_tests, "ctest_resolutions", side_effect=boom), \
+                    contextlib.redirect_stdout(output), self.assertRaises(RuntimeError) as error:
+                build_changed_guest_tests.run(build, ["selected"], {})
+            self.assertIs(error.exception, boom)
+            self.assertIn("ctest discovery", output.getvalue())
+
 
 if __name__ == "__main__":
     with contextlib.redirect_stdout(io.StringIO()):
