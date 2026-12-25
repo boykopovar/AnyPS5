@@ -45,6 +45,7 @@ namespace ShaderRecompiler {
     };
 
     inline constexpr std::uint32_t DescriptorLimitsRequestVersion = 83u;
+    inline constexpr std::uint32_t InstanceStepRequestVersion = 99u;
 
     class RequestSerializer {
     public:

@@ -346,6 +346,99 @@ std::string SerializeVersion56(const ShaderRecompiler::RecompileRequest& request
     return EncodeBase64(bytes);
 }
 
+void VerifyInstanceStepRate() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    for (const std::uint32_t rate : {1u, 2u, 7u, 0xffffffffu}) {
+        for (const auto gcn : {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+            for (const bool barycentrics : {false, true}) {
+                ShaderRecompiler::RecompileRequest request{};
+                request.context.vertex = ShaderRecompiler::ShaderVertexStageInfo{};
+                request.context.vertex->instanceStepRate = rate;
+                request.gcnGuestShaders = gcn;
+                if (barycentrics) {
+                    request.graphics.emplace();
+                    request.graphics->emulateBarycentrics = true;
+                }
+                const auto encoded = serializer.Serialize(request);
+                const auto replay = serializer.Deserialize(encoded);
+                Require(replay.request.context.vertex.has_value() && replay.request.context.vertex->instanceStepRate == rate);
+                Require(replay.vertex.has_value() && replay.vertex->instanceStepRate == rate);
+                Require(replay.request.gcnGuestShaders == gcn);
+                Require((replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics) == barycentrics);
+                Require(serializer.Serialize(replay.request) == encoded);
+                auto bytes = DecodeBase64(encoded);
+                if (rate == 1u) {
+                    Require(bytes[4] == (gcn.has_value() ? 69u : 68u));
+                    continue;
+                }
+                Require(bytes[4] == ShaderRecompiler::InstanceStepRequestVersion);
+                if (barycentrics) continue;
+                for (std::size_t missing = 1u; missing <= 8u; ++missing) {
+                    auto truncated = bytes;
+                    truncated.resize(truncated.size() - missing);
+                    bool rejected = false;
+                    try {
+                        static_cast<void>(serializer.Deserialize(EncodeBase64(truncated)));
+                    } catch (const std::runtime_error& error) {
+                        rejected = std::string_view(error.what()) == "RequestSerializer: truncated data";
+                    }
+                    Require(rejected);
+                }
+                bytes.resize(bytes.size() - 4u);
+                Require(bytes.back() == 0u);
+                bytes.resize(bytes.size() - 3u);
+                Require(bytes.back() == (gcn.has_value() ? (*gcn ? 2u : 1u) : 0u));
+                bytes[4] = 69u;
+                const auto legacy69 = serializer.Deserialize(EncodeBase64(bytes));
+                Require(legacy69.request.context.vertex->instanceStepRate == 1u && legacy69.vertex->instanceStepRate == 1u && legacy69.request.gcnGuestShaders == gcn);
+                bytes.pop_back();
+                bytes[4] = 68u;
+                const auto legacy68 = serializer.Deserialize(EncodeBase64(bytes));
+                Require(legacy68.request.context.vertex->instanceStepRate == 1u && legacy68.vertex->instanceStepRate == 1u && !legacy68.request.gcnGuestShaders.has_value());
+                request.context.vertex->instanceStepRate = 1u;
+                request.gcnGuestShaders.reset();
+                Require(DecodeBase64(serializer.Serialize(request)) == bytes);
+            }
+        }
+    }
+}
+
+void VerifyInstanceStepRateWithTargetForms() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    const bool writesLimits = PipelineSpecialization::RuntimeDescriptorFields(true);
+    const DescriptorTargetLimits limits{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u, 0x00f0e0d0c0b0a090ull};
+    for (const bool heap : {false, true}) {
+        for (const bool fragmentSubgroups : {false, true}) {
+            for (const auto gcn : {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+                for (const bool limited : {false, true}) {
+                    RecompileRequest request{};
+                    request.context.vertex = ShaderVertexStageInfo{};
+                    request.target.bindlessImages = heap;
+                    request.target.bindlessFragmentSubgroups = fragmentSubgroups;
+                    request.gcnGuestShaders = gcn;
+                    if (limited) request.target.descriptorLimits = limits;
+                    const auto plain = serializer.Serialize(request);
+                    const bool heapOptions = heap || !fragmentSubgroups;
+                    const bool written = limited && writesLimits;
+                    Require(RequestSerializer::Version(plain) == (written ? DescriptorLimitsRequestVersion : heapOptions ? (gcn ? 82u : 74u) : (gcn ? 69u : 68u)));
+                    request.context.vertex->instanceStepRate = 3u;
+                    const auto encoded = serializer.Serialize(request);
+                    Require(RequestSerializer::Version(encoded) == InstanceStepRequestVersion);
+                    const auto replay = serializer.Deserialize(encoded);
+                    Require(replay.request.context.vertex.has_value() && replay.request.context.vertex->instanceStepRate == 3u && replay.vertex->instanceStepRate == 3u);
+                    Require(replay.request.target.bindlessImages == heap && replay.request.target.bindlessFragmentSubgroups == fragmentSubgroups && replay.request.gcnGuestShaders == gcn);
+                    Require(replay.request.target.descriptorLimits.has_value() == written && (!written || replay.request.target.descriptorLimits == request.target.descriptorLimits));
+                    Require(serializer.Serialize(replay.request) == encoded);
+                    const auto bytes = DecodeBase64(encoded);
+                    const std::size_t tail = 4u + (written ? 24u * sizeof(std::uint32_t) + sizeof(std::uint64_t) : 0u);
+                    Require(bytes[bytes.size() - tail - 1u] == (written ? 1u : 0u));
+                }
+            }
+        }
+    }
+}
+
 void VerifyTargetOptions() {
     const ShaderRecompiler::RequestSerializer serializer;
     for (const bool fixed : {true, false}) {
@@ -1654,5 +1747,7 @@ int main() {
     VerifyReplayOptions();
     VerifySingleSampleVersion63();
     VerifyTargetOptions();
+    VerifyInstanceStepRate();
+    VerifyInstanceStepRateWithTargetForms();
     return VerifyVersion56Compatibility();
 }
