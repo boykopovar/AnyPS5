@@ -4011,6 +4011,73 @@ void lateBindingLineTests(const Device& device) {
     std::cout << "late binding: the late-binding line prints from serves when no present comes, from the present path, and once per period across both\n";
 }
 
+void lateBindingEvictionTests(const Device& device) {
+    std::array<std::uint32_t, 4> texels{5u, 6u, 7u, 8u};
+    TextureService::Options options;
+    options.worker = false;
+    options.lateBinding = true;
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        Fixture fixture(device, 64u, 64u);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        constexpr std::uint32_t Count = 20u;
+        const std::array<std::uint64_t, 1> first{service.Register(fixture.Registration(0u, Count))};
+        const std::array<std::uint64_t, 1> second{service.Register(fixture.Registration(100u, Count))};
+        const auto batch = recorder.OpenSerial();
+        service.Serve(first, recorder);
+        service.Serve(second, recorder);
+        const auto evicted = service.Totals();
+        const auto gone = missingRecords(fixture, service, 0u, Count);
+        Require(recorder.OpenSerial() == batch && evicted.servingEvictions != 0u && gone != 0u && missingRecords(fixture, service, 100u, Count) == 0u, "the second table of a batch did not take the room of late-bound entries of the first");
+        Require(evicted.snapshotEntries == evicted.entries && evicted.oldEntries == 0u, "retired late-bound entries stayed in the binding counts: " + std::to_string(evicted.snapshotEntries) + " of " + std::to_string(evicted.entries));
+        for (std::uint32_t record = 0; record < Count; ++record) static_cast<void>(fixture.memory->TitleWrite(fixture.resolver->Surface(fixture.records[record].image) + 64u, texels));
+        service.Serve(second, recorder);
+        const auto noticed = service.Totals();
+        Require(noticed.reproved - evicted.reproved == Count - gone, "title writes over retired and kept entries re-proved " + std::to_string(noticed.reproved - evicted.reproved) + " entries, " + std::to_string(Count - gone) + " are kept");
+        recorder.Sync();
+        service.Serve(first, recorder);
+        Require(missingRecords(fixture, service, 0u, Count) == 0u, "a table whose late-bound entries were retired was not served whole again");
+        const auto again = service.Totals();
+        for (std::uint32_t record = 0; record < Count; ++record) Require(fixture.memory->TitleWrite(fixture.resolver->Surface(fixture.records[record].image) + 64u, texels), "an entry installed again after its retirement was not armed");
+        service.Serve(first, recorder);
+        Require(service.Totals().reproved - again.reproved == Count, "title writes did not re-prove every entry installed again after its retirement: " + std::to_string(service.Totals().reproved - again.reproved));
+        recorder.Sync();
+        std::cout << "late binding with a full key table: " << gone << " late-bound entries retired inside a batch, notices over them ignored, installed again and re-proved\n";
+    }
+    {
+        Fixture fixture(device, 64u, 64u, BindlessTable::DefaultRingCapacity, 6u);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        const std::array<std::uint64_t, 1> idle{service.Register(fixture.Registration(10u, 3u))};
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 2u))};
+        service.Serve(idle, recorder);
+        Advance(recorder);
+        recorder.Sync();
+        service.Serve(served, recorder);
+        Advance(recorder);
+        recorder.Sync();
+        Require(service.Totals().imageSlots == 5u, "the two tables did not fill the heap");
+        std::uint32_t named = 10u;
+        for (std::uint32_t record = 11u; record < 13u; ++record) {
+            if (fixture.Key(record) < fixture.Key(named)) named = record;
+        }
+        fixture.records[1] = fixture.records[named];
+        fixture.write(1u, true);
+        fixture.resolver->reused = {fixture.records[0].image};
+        Require(fixture.memory->TitleWrite(fixture.resolver->Surface(fixture.records[0].image) + 64u, texels), "a title write to an armed surface did not fire");
+        const auto before = service.Totals();
+        service.Serve(served, recorder);
+        const auto after = service.Totals();
+        Require(after.reproved - before.reproved == 1u && after.evicted != before.evicted, "a re-prove that views another image did not take a slot of a full heap");
+        Require(service.Find(fixture.Key(named)).has_value() && after.created == before.created, "a re-prove retired an entry that the rewritten table of the same serve names");
+        recorder.Sync();
+        std::cout << "late binding with a full heap: a re-prove takes the slot of an entry that no served table names after its rewrite\n";
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         const std::string_view mode = argc >= 2 ? argv[1] : "";
@@ -4057,6 +4124,7 @@ int main(int argc, char** argv) {
             lateBindingOldTests(*device);
             lateBindingHandOverTests(*device);
             lateBindingLineTests(*device);
+            lateBindingEvictionTests(*device);
             return 0;
         }
         serviceTests(*device);

@@ -675,7 +675,7 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
     placed->second = Entry{value, std::move(resolution), lastUsed, frame, binding, false};
     index(placed->first, placed->second);
     countBinding(placed->second, true);
-    if (binding == Binding::Old) ++surfaceEpoch;
+    ++(binding == Binding::Old ? surfaceEpoch : victimEpoch);
     if (!stagedPerUse.empty() && binding == Binding::Old && perUseKeys.insert(stagedPerUse.extract(stagedPerUse.begin())).inserted) ++perUseEpoch;
 }
 
@@ -689,7 +689,7 @@ BindlessResolution TextureService::take(const DeviceImageKeys::Key& key) {
     entries.erase(found);
     permanentRefusals.erase(key);
     missedKeys.erase(key);
-    if (old) ++surfaceEpoch;
+    ++(old ? surfaceEpoch : victimEpoch);
     if (perUseKeys.erase(key) != 0u) ++perUseEpoch;
     return resolution;
 }
@@ -1509,10 +1509,6 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
         serveSerial = serial;
         ++victimEpoch;
         try {
-            if (options.lateBinding) {
-                drainNotices();
-                reproveDirty(recorder, lock);
-            }
             for (const auto id : served) {
                 auto& tracked = tables.at(id);
                 if (tracked.state == TableState::Done && tracked.unmapped && !options.lazy && memory->Mapped(tracked.registration.base, static_cast<std::size_t>(tracked.span))) {
@@ -1521,6 +1517,10 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
                 }
                 if (tracked.state == TableState::Done) redecode(tracked, lock);
                 else prepareServedTable(tracked, lock);
+            }
+            if (options.lateBinding) {
+                drainNotices();
+                reproveDirty(recorder, lock);
             }
             for (const auto id : served) {
                 auto& tracked = tables.at(id);
