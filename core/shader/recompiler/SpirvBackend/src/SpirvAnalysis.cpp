@@ -448,23 +448,27 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
             } else if (IsFloat64Opcode(inst->Opcode())) {
                 requirements.float64 = true;
                 requirements.float64NeedsDevice = requirements.float64NeedsDevice || !IsIntegerFloat64Opcode(inst->Opcode());
-                requirements.float64Rounded = requirements.float64Rounded || inst->Opcode() == IrOpcode::FPAddRound64 || inst->Opcode() == IrOpcode::FPMulRound64;
+                requirements.float64Rounded = requirements.float64Rounded || inst->Opcode() == IrOpcode::FPAddRound64 || inst->Opcode() == IrOpcode::FPMulRound64 || inst->Opcode() == IrOpcode::FPFmaRound64 || inst->Opcode() == IrOpcode::FPFmaScaleRound64;
             }
             if (addressAccess != AddressAccess::None) {
                 const auto memoryIndex = inst->Flags<MemoryFlags>().index;
                 if (memoryIndex >= program.Resources().memoryInfo.size()) {
                     throw std::runtime_error("address operation has invalid memory metadata");
                 }
-                if (program.Resources().memoryInfo.at(memoryIndex).kind == ResourceKind::Scratch) {
+                const auto& memory = program.Resources().memoryInfo.at(memoryIndex);
+                if (!memory.planningOnly) {
+                    requirements.coherentAddresses = requirements.coherentAddresses || memory.coherent;
+                }
+                if (memory.kind == ResourceKind::Scratch) {
                     if (program.Info().scratchDwords == 0u) {
                         throw std::runtime_error("scratch operation has no per-thread storage");
                     }
                     requirements.functionScratch = true;
                 }
-                if (program.Resources().memoryInfo.at(memoryIndex).kind == ResourceKind::Flat && program.Resources().stage == IrShaderStage::Compute && program.Info().scratchDwords != 0u) {
+                if (memory.kind == ResourceKind::Flat && program.Resources().stage == IrShaderStage::Compute && program.Info().scratchDwords != 0u) {
                     requirements.functionScratch = true;
                 }
-                if (program.Resources().memoryInfo.at(memoryIndex).kind == ResourceKind::Flat && program.Resources().stage == IrShaderStage::Compute && addressAccess == AddressAccess::Atomic && inst->Type() == IrType::U64) {
+                if (memory.kind == ResourceKind::Flat && program.Resources().stage == IrShaderStage::Compute && addressAccess == AddressAccess::Atomic && inst->Type() == IrType::U64) {
                     requirements.ldsLock = true;
                     requirements.subgroupBallot = true;
                 }
@@ -475,10 +479,11 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
                     throw std::runtime_error("buffer operation has invalid memory metadata");
                 }
                 const auto& memory = program.Resources().memoryInfo.at(memoryIndex);
-                requirements.coherentBuffers = requirements.coherentBuffers || (memory.coherent && !memory.gpuDescriptor);
-                const bool pair = inst->Opcode() == IrOpcode::LoadBufferU32x2 || inst->Opcode() == IrOpcode::StoreBufferU32x2;
-                requirements.coherentBufferPairs = requirements.coherentBufferPairs || (pair && memory.coherent && !memory.gpuDescriptor);
                 if (!memory.planningOnly) {
+                    requirements.coherentBuffers = requirements.coherentBuffers || (memory.coherent && !memory.gpuDescriptor);
+                    requirements.coherentAddresses = requirements.coherentAddresses || (memory.coherent && memory.gpuDescriptor);
+                    const bool pair = inst->Opcode() == IrOpcode::LoadBufferU32x2 || inst->Opcode() == IrOpcode::StoreBufferU32x2;
+                    requirements.coherentBufferPairs = requirements.coherentBufferPairs || (pair && memory.coherent && !memory.gpuDescriptor);
                     requirements.subgroupLocalInvocationId = requirements.subgroupLocalInvocationId || program.Resources().stage == IrShaderStage::Compute;
                 }
             }
@@ -497,12 +502,19 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
                 if (index >= program.Resources().memoryInfo.size()) {
                     throw std::runtime_error("shared operation has invalid memory metadata");
                 }
-                const auto kind = program.Resources().memoryInfo.at(index).kind;
+                const auto& memory = program.Resources().memoryInfo.at(index);
+                const auto kind = memory.kind;
+                if (program.Resources().stage == IrShaderStage::Compute && inst->Opcode() == IrOpcode::SharedAtomicMskor32 && memory.orderedConditionalExchange) {
+                    requirements.orderedLdsLanes = true;
+                }
                 if (kind != ResourceKind::Lds && kind != ResourceKind::Gds) {
                     throw std::runtime_error("shared operation has invalid resource kind");
                 }
                 if (sharedAccess == SharedAccess::Atomic && inst->Type() == IrType::U64 && kind == ResourceKind::Gds) {
                     requirements.gdsInt64Atomics = true;
+                }
+                if (kind == ResourceKind::Gds && (sharedAccess == SharedAccess::Atomic || sharedAccess == SharedAccess::Append || sharedAccess == SharedAccess::Consume)) {
+                    requirements.gdsAtomics = true;
                 }
                 if (program.Resources().stage != IrShaderStage::Compute && program.Resources().stage != IrShaderStage::Mesh && kind == ResourceKind::Lds) {
                     requirements.functionLds = true;
@@ -530,6 +542,9 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
                 requirements.readFirstLane = requirements.readFirstLane || inst->Opcode() == IrOpcode::ReadFirstLane;
                 if (inst->Opcode() == IrOpcode::DppMoveU32) {
                     requirements.subgroupLocalInvocationId = true;
+                }
+                if (inst->Opcode() == IrOpcode::ReadFirstLane) {
+                    requirements.subgroupLocalInvocationId = requirements.subgroupLocalInvocationId || program.Resources().stage != IrShaderStage::TessellationControl;
                 }
                 break;
             }
@@ -642,7 +657,7 @@ std::unordered_set<const IrValue*> WaveUniformValues(const IrProgram& program) {
 }
 
 bool IsIntegerFloat64Opcode(IrOpcode opcode) {
-    return opcode == IrOpcode::FPAdd64 || opcode == IrOpcode::FPMul64 || opcode == IrOpcode::FPAddRound64 || opcode == IrOpcode::FPMulRound64 || opcode == IrOpcode::ConvertF32F64 || opcode == IrOpcode::ConvertF64F32;
+    return opcode == IrOpcode::FPAdd64 || opcode == IrOpcode::FPMul64 || opcode == IrOpcode::FPAddRound64 || opcode == IrOpcode::FPMulRound64 || opcode == IrOpcode::FPFmaRound64 || opcode == IrOpcode::FPFmaScaleRound64 || opcode == IrOpcode::ConvertF32F64 || opcode == IrOpcode::ConvertF64F32;
 }
 
 }

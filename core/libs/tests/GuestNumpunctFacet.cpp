@@ -69,6 +69,17 @@ void RequireThrows(Function function) {
     Require(thrown);
 }
 
+template<class Function>
+void RequireGuestFault(Function function, const char* name) {
+    bool thrown = false;
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        thrown = std::strncmp(error.what(), name, std::strlen(name)) == 0 && std::strstr(error.what(), "faults on") != nullptr;
+    }
+    Require(thrown);
+}
+
 const GuestLocale::FacetVtable* NumpunctVtable() {
     return reinterpret_cast<const GuestLocale::FacetVtable*>(&_ZTVSt8numpunctIcE_nid_postfix[2]);
 }
@@ -171,6 +182,29 @@ void CheckLocinfoConstructors() {
             _ZNSt8numpunctIcED1Ev_nid_postfix(&facet);
         }
     }
+
+    SonyLconv* conventions = localeconv_nid_postfix();
+    const SonyLconv saved = *conventions;
+    char decimalPoint[] = ",";
+    char thousandsSep[] = ".";
+    char grouping[] = "\3";
+    conventions->decimal_point = decimalPoint;
+    conventions->thousands_sep = thousandsSep;
+    conventions->grouping = grouping;
+    for (const LocinfoConstructor construct : {static_cast<LocinfoConstructor>(_ZNSt8numpunctIcEC1ERKSt8_Locinfomb_nid_postfix), static_cast<LocinfoConstructor>(NumpunctConstructFromLocinfo_nid_no_patch)}) {
+        for (const bool isDefault : {false, true}) {
+            Facet facet{};
+            ResetHeapRecord();
+            construct(&facet, &locinfo.storage, 4, isDefault);
+            Require(allocatedCount == 3 && releasedCount == 0);
+            Require(std::strcmp(facet.grouping, isDefault ? "" : "\3") == 0);
+            Require(facet.decimalPoint == (isDefault ? '.' : ','));
+            Require(facet.thousandsSep == (isDefault ? ',' : '.'));
+            _ZNSt8numpunctIcED1Ev_nid_postfix(&facet);
+        }
+    }
+    *conventions = saved;
+    ResetHeapRecord();
 }
 
 void CheckNamedConstructors() {
@@ -224,12 +258,19 @@ void CheckDestructors() {
 void CheckNullFacet() {
     const Locinfo locinfo;
     ResetHeapRecord();
-    RequireThrows<std::invalid_argument>([] { _ZNSt8numpunctIcE5_TidyEv_nid_postfix(nullptr); });
-    RequireThrows<std::invalid_argument>([&] { _ZNSt8numpunctIcE5_InitERKSt8_Locinfob_nid_postfix(nullptr, &locinfo.storage, false); });
+    RequireGuestFault([] { _ZNSt8numpunctIcE5_TidyEv_nid_postfix(nullptr); }, "_ZNSt8numpunctIcE5_TidyEv_nid_postfix");
+    RequireGuestFault([&] { _ZNSt8numpunctIcE5_InitERKSt8_Locinfob_nid_postfix(nullptr, &locinfo.storage, false); }, "_ZNSt8numpunctIcE5_InitERKSt8_Locinfob_nid_postfix");
+    RequireThrows<std::invalid_argument>([&] { NumpunctInit_nid_no_patch(nullptr, &locinfo.storage, false); });
     RequireThrows<std::invalid_argument>([] { _ZNSt8numpunctIcEC1Em_nid_postfix(nullptr, 0); });
     RequireThrows<std::invalid_argument>([] { _ZNSt8numpunctIcEC2Em_nid_postfix(nullptr, 0); });
     RequireThrows<std::invalid_argument>([&] { _ZNSt8numpunctIcEC1ERKSt8_Locinfomb_nid_postfix(nullptr, &locinfo.storage, 0, false); });
     RequireThrows<std::invalid_argument>([&] { NumpunctConstructFromLocinfo_nid_no_patch(nullptr, &locinfo.storage, 0, false); });
+    Facet invalid{};
+    RequireThrows<std::invalid_argument>([&] { _ZNSt8numpunctIcE5_InitERKSt8_Locinfob_nid_postfix(&invalid, nullptr, false); });
+    RequireThrows<std::invalid_argument>([&] { NumpunctInit_nid_no_patch(&invalid, nullptr, false); });
+    RequireThrows<std::invalid_argument>([&] { _ZNSt8numpunctIcEC1ERKSt8_Locinfomb_nid_postfix(&invalid, nullptr, 0, false); });
+    RequireThrows<std::invalid_argument>([&] { NumpunctConstructFromLocinfo_nid_no_patch(&invalid, nullptr, 0, false); });
+    Require(invalid.base.vtable == nullptr && invalid.base.references == 0);
     RequireThrows<std::invalid_argument>([] { NumpunctConstructNamed_nid_no_patch(nullptr, "C", 0, false); });
     RequireThrows<std::invalid_argument>([] { _ZNSt8numpunctIcEC2EPKcmb_nid_postfix(nullptr, "C", 0, false); });
     RequireThrows<std::invalid_argument>([] { _ZNSt8numpunctIcED1Ev_nid_postfix(nullptr); });

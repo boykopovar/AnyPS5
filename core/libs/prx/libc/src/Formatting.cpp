@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <algorithm>
+#include <array>
 #include <cstdarg>
 #include <cctype>
 #include <initializer_list>
@@ -104,6 +105,32 @@ int FormatBounded(char* buffer, std::size_t size, const char* format, std::va_li
 }
 #endif
 
+int FormatPlain(char* buffer, std::size_t size, const char* format, const void* arguments) {
+#ifdef _WIN32
+    return LibcDetail::FormatWindows(buffer, size, format, arguments);
+#else
+    return FormatBounded(buffer, size, format, *reinterpret_cast<std::va_list*>(const_cast<void*>(arguments)));
+#endif
+}
+
+int FormatIntoGuest(char* buffer, std::size_t size, const char* format, const void* arguments) {
+    if (buffer == nullptr || size == 0) return FormatPlain(buffer, size, format, arguments);
+    std::array<char, 512> local;
+    local[0] = 0;
+    const int result = FormatPlain(local.data(), local.size(), format, arguments);
+    const std::size_t length = result < 0 ? std::strlen(local.data()) : static_cast<std::size_t>(result);
+    const std::size_t stored = std::min(length, size - 1);
+    if (stored < local.size()) {
+        std::memcpy(buffer, local.data(), stored);
+    } else {
+        const auto text = std::make_unique_for_overwrite<char[]>(stored + 1);
+        FormatPlain(text.get(), stored + 1, format, arguments);
+        std::memcpy(buffer, text.get(), stored);
+    }
+    buffer[stored] = 0;
+    return result;
+}
+
 bool IsWideScan(const std::string& length, char conversion) {
     return conversion == 'S' || conversion == 'C' || (length == "l" && (conversion == 's' || conversion == 'c' || conversion == '['));
 }
@@ -129,21 +156,34 @@ bool HasGuestWideScan(const char* format) {
 }
 
 
-bool HasNarrowScan(const char* format, const char* conversions) {
+#ifndef _WIN32
+bool RequiresGuestStreamScan(const char* format) {
     if (format == nullptr) return false;
+    bool assignment = false;
+    bool leadingSuppression = false;
+    bool supported = true;
     while ((format = std::strchr(format, '%')) != nullptr) {
         ++format;
         if (*format == '%') { ++format; continue; }
         const char* digits = format;
         while (std::isdigit(static_cast<unsigned char>(*format))) ++format;
-        if (*format == '$') ++format;
-        else format = digits;
-        if (*format == '*') ++format;
+        if (*format == '$') {
+            supported = false;
+            ++format;
+        } else {
+            format = digits;
+        }
+        const bool suppressed = *format == '*';
+        if (suppressed) ++format;
         while (std::isdigit(static_cast<unsigned char>(*format))) ++format;
         const char* length = format;
         while (*format && std::strchr("hljztL", *format)) ++format;
-        if (*format != '\0' && std::strchr(conversions, *format) != nullptr &&
-                (*format != 'c' || !(format - length == 1 && *length == 'l'))) return true;
+        if (*format == 'c' && !(format - length == 1 && *length == 'l')) return true;
+        if (*format != 'n') {
+            leadingSuppression |= !assignment && suppressed;
+            assignment |= !suppressed;
+        }
+        supported &= *format && std::strchr("diouxXaAeEfFgGcspn[", *format);
         if (*format == '[') {
             ++format;
             if (*format == '^') ++format;
@@ -152,12 +192,13 @@ bool HasNarrowScan(const char* format, const char* conversions) {
         }
         if (*format) ++format;
     }
+#if defined(__GLIBC__)
+    return supported && leadingSuppression;
+#else
+    (void)leadingSuppression;
+    (void)supported;
     return false;
-}
-
-#ifndef _WIN32
-bool HasNarrowCharacterScan(const char* format) {
-    return HasNarrowScan(format, "c");
+#endif
 }
 #endif
 
@@ -309,18 +350,48 @@ bool DecimalOutOfRange(const std::string& field) {
     return errno == ERANGE && (std::isinf(value) || value == 0.0L);
 }
 
+constexpr unsigned char QuietLongDoubleNaN[10]{0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0x7f};
+
 template <typename T>
 void StoreDefaultNaN(void* target, std::size_t bytes) {
     T value{};
     std::memcpy(&value, target, std::min(bytes, sizeof(value)));
     if (!std::isnan(value)) return;
     if (bytes == 10) {
-        constexpr unsigned char quiet[10]{0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0x7f};
-        std::memcpy(target, quiet, sizeof(quiet));
+        std::memcpy(target, QuietLongDoubleNaN, sizeof(QuietLongDoubleNaN));
     } else {
         value = std::numeric_limits<T>::quiet_NaN();
         std::memcpy(target, &value, bytes);
     }
+}
+
+void StoreQuietNaN(void* target, const std::string& length) {
+    if (length == "L") {
+        std::memcpy(target, QuietLongDoubleNaN, sizeof(QuietLongDoubleNaN));
+    } else if (length == "l") {
+        const double value = std::numeric_limits<double>::quiet_NaN();
+        std::memcpy(target, &value, sizeof(value));
+    } else {
+        const float value = std::numeric_limits<float>::quiet_NaN();
+        std::memcpy(target, &value, sizeof(value));
+    }
+}
+
+std::ptrdiff_t NanSequenceLength(const char* text, unsigned long width) {
+    const std::size_t limit = width == 0 ? std::numeric_limits<std::size_t>::max() : width;
+    std::size_t index = text[0] == '+' || text[0] == '-' ? 1 : 0;
+    for (const char letter : {'n', 'a', 'n'}) {
+        if ((text[index] | 0x20) != letter) return 0;
+        ++index;
+    }
+    if (index >= limit || text[index] != '(') return 0;
+    for (++index; index < limit; ++index) {
+        const char character = text[index];
+        if (character == ')') return static_cast<std::ptrdiff_t>(index + 1);
+        const char lower = static_cast<char>(character | 0x20);
+        if (!(character >= '0' && character <= '9') && !(lower >= 'a' && lower <= 'z') && character != '_') return -1;
+    }
+    return -1;
 }
 
 std::string ScanLength(const std::string& length, char conversion) {
@@ -351,13 +422,14 @@ public:
 };
 
 class StreamSource {
+    FileStream* const stream;
     std::FILE* const file;
     std::ptrdiff_t consumed = 0;
 
 public:
     static constexpr bool Contiguous = false;
 
-    explicit StreamSource(std::FILE* native) : file(native) {}
+    StreamSource(FileStream* guest, std::FILE* native) : stream(guest), file(native) {}
 
     int Peek() const {
         const int next = ReadHost([this] { return std::fgetc(file); });
@@ -372,7 +444,7 @@ public:
 
     void PutBack(int byte) {
         if (byte == EOF) return;
-        if (std::ungetc(byte, file) == EOF) throw std::runtime_error("wide scan character pushback failed");
+        if (stream->PushBack(byte) == EOF) throw std::runtime_error("wide scan character pushback failed");
         --consumed;
     }
 
@@ -407,7 +479,7 @@ public:
             }
         }
         for (unsigned long index = read; index > 0; --index) {
-            if (std::ungetc(static_cast<unsigned char>(ahead[index - 1]), file) == EOF) throw std::runtime_error("float scan prefix pushback failed");
+            if (stream->PushBack(static_cast<unsigned char>(ahead[index - 1])) == EOF) throw std::runtime_error("float scan prefix pushback failed");
         }
         return malformed;
     }
@@ -646,6 +718,17 @@ int ScanSource(TSource source, const char* format, bool secure, NextPointer next
             if (prefix == HexPrefix::InputFailure) return finish(converted ? assigned : EOF);
             if (prefix == HexPrefix::MatchingFailure) return finish(assigned);
         }
+        if constexpr (TSource::Contiguous) if (floating) {
+            const std::ptrdiff_t sequence = NanSequenceLength(source.Remaining(), width);
+            if (sequence < 0) return finish(assigned);
+            if (sequence > 0) {
+                if (!suppress) StoreQuietNaN(target, length);
+                source.Advance(sequence);
+                converted = true;
+                if (!suppress) ++assigned;
+                continue;
+            }
+        }
         if constexpr (!TSource::Contiguous) if (floating && source.MalformedFloatAhead(width)) return finish(assigned);
         const int savedError = errno;
         int consumed = -1;
@@ -717,7 +800,7 @@ int ScanGuestStream(FileStream* stream, const char* format, NextPointer nextPoin
     auto* native = GetNativeStream(stream);
     stream->Orientation(-1);
     if (!stream->SwitchToReading()) return EOF;
-    const int result = ScanSource(StreamSource(native), format, secure, nextPointer, nextCapacity);
+    const int result = ScanSource(StreamSource(stream, native), format, secure, nextPointer, nextCapacity);
     stream->SyncStatus();
     stream->KeepDirectoryReadError(result == -1);
     return result;
@@ -782,7 +865,7 @@ static int WriteFormatted(const std::string& text, int count, std::FILE* native)
 int APS5_VABI vfprintf_nid_postfix(FileStream* stream, const char* format, VaList* args) {
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) { errno = 9; return -1; }
-    auto* native = GetNativeStream(stream);
+    auto* native = GetStreamHandle(stream);
     stream->Orientation(-1);
     if (!stream->SwitchToWriting()) return -1;
 #ifdef _WIN32
@@ -801,7 +884,16 @@ int APS5_VABI vfprintf_nid_postfix(FileStream* stream, const char* format, VaLis
     va_copy(copy, *reinterpret_cast<std::va_list*>(args));
     const int previousError = errno;
     errno = 0;
+#ifdef __APPLE__
+    ::flockfile(native);
+    const bool streamFailed = (native->_flags & __SERR) != 0;
+    native->_flags &= static_cast<short>(~__SERR);
+#endif
     const int result = std::vfprintf(native, format, copy);
+#ifdef __APPLE__
+    if (streamFailed) native->_flags |= __SERR;
+    ::funlockfile(native);
+#endif
     errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError;
     va_end(copy);
 #endif
@@ -835,7 +927,7 @@ int APS5_VABI fscanf_nid_postfix(FileStream* stream, const char* format, ...) {
     std::string quadHead;
     format = CutAtQuadScanDirective(format, quadHead);
 #ifndef _WIN32
-    if (HasNarrowCharacterScan(format)) {
+    if (RequiresGuestStreamScan(format)) {
         std::va_list args;
         va_start(args, format);
         const int result = ScanGuestStream(stream, format, [&] { return va_arg(args, void*); }, [] { return 0u; }, false);
@@ -851,13 +943,13 @@ int APS5_VABI fscanf_nid_postfix(FileStream* stream, const char* format, ...) {
 #ifdef _WIN32
     __builtin_sysv_va_list args;
     __builtin_sysv_va_start(args, format);
-    const int result = HasGuestWideScan(format) ? ScanSource(StreamSource(native), format, false, [&] { return __builtin_va_arg(args, void*); }, [] { return 0u; })
+    const int result = HasGuestWideScan(format) ? ScanSource(StreamSource(stream, native), format, false, [&] { return __builtin_va_arg(args, void*); }, [] { return 0u; })
                                                 : ReadHost([&] { return LibcDetail::ScanFileWindows_nid_no_patch(native, format, args); });
     __builtin_sysv_va_end(args);
 #else
     std::va_list args;
     va_start(args, format);
-    const int result = HasGuestWideScan(format) ? ScanSource(StreamSource(native), format, false, [&] { return va_arg(args, void*); }, [] { return 0u; })
+    const int result = HasGuestWideScan(format) ? ScanSource(StreamSource(stream, native), format, false, [&] { return va_arg(args, void*); }, [] { return 0u; })
                                                 : ReadHost([&] { return HostVfscanf(native, format, args); });
     va_end(args);
 #endif
@@ -893,7 +985,7 @@ int APS5_VABI libc_printf_nid_postfix(const char* format, ...) {
 int APS5_VABI snprintf_nid_postfix(char* buffer, size_t size, const char* format, ...) {
     __builtin_sysv_va_list args;
     __builtin_sysv_va_start(args, format);
-    const int result = LibcDetail::FormatWindows(buffer, size, format, args);
+    const int result = FormatIntoGuest(buffer, size, format, args);
     __builtin_sysv_va_end(args);
     return result;
 }
@@ -901,12 +993,17 @@ int APS5_VABI snprintf_nid_postfix(char* buffer, size_t size, const char* format
 int APS5_VABI sprintf_nid_postfix(char* buffer, const char* format, ...) {
     __builtin_sysv_va_list args;
     __builtin_sysv_va_start(args, format);
-    const int result = LibcDetail::FormatWindows(buffer, SIZE_MAX, format, args);
+    const int result = FormatIntoGuest(buffer, SIZE_MAX, format, args);
     __builtin_sysv_va_end(args);
     return result;
 }
 
 #else
+
+static int PrintHost(const char* format, std::va_list args) {
+    auto* output = GuestStandardOutputForWriting_nid_no_patch();
+    return output ? std::vfprintf(output, format, args) : -1;
+}
 
 int APS5_VABI printf_nid_postfix(const char* format, ...) {
     const FileStreamOperation_nid_no_patch operation(&_Stdout_nid_postfix);
@@ -914,7 +1011,7 @@ int APS5_VABI printf_nid_postfix(const char* format, ...) {
     std::va_list args;
     va_start(args, format);
     _Stdout_nid_postfix.Orientation(-1);
-    const int result = RequiresGuestFormatting(format) ? LibcDetail::PrintWindows(format, args) : std::vfprintf(GuestStandardOutputFile_nid_no_patch(), format, args);
+    const int result = RequiresGuestFormatting(format) ? LibcDetail::PrintWindows(format, args) : PrintHost(format, args);
     va_end(args);
     return result;
 }
@@ -925,7 +1022,7 @@ int APS5_VABI libc_printf_nid_postfix(const char* format, ...) {
     std::va_list args;
     va_start(args, format);
     _Stdout_nid_postfix.Orientation(-1);
-    const int result = RequiresGuestFormatting(format) ? LibcDetail::PrintWindows(format, args) : std::vfprintf(GuestStandardOutputFile_nid_no_patch(), format, args);
+    const int result = RequiresGuestFormatting(format) ? LibcDetail::PrintWindows(format, args) : PrintHost(format, args);
     va_end(args);
     return result;
 }
@@ -933,7 +1030,7 @@ int APS5_VABI libc_printf_nid_postfix(const char* format, ...) {
 int APS5_VABI snprintf_nid_postfix(char* buffer, size_t size, const char* format, ...) {
     std::va_list args;
     va_start(args, format);
-    const int result = FormatBounded(buffer, size, format, args);
+    const int result = FormatIntoGuest(buffer, size, format, args);
     va_end(args);
     return result;
 }
@@ -941,7 +1038,7 @@ int APS5_VABI snprintf_nid_postfix(char* buffer, size_t size, const char* format
 int APS5_VABI sprintf_nid_postfix(char* buffer, const char* format, ...) {
     std::va_list args;
     va_start(args, format);
-    const int result = RequiresGuestFormatting(format) ? LibcDetail::FormatWindows(buffer, SIZE_MAX, format, args) : std::vsprintf(buffer, format, args);
+    const int result = FormatIntoGuest(buffer, SIZE_MAX, format, args);
     va_end(args);
     return result;
 }
@@ -1008,31 +1105,24 @@ int APS5_VABI vprintf_nid_postfix(const char* str, VaList* c) {
     if (RequiresGuestFormatting(str)) return LibcDetail::PrintWindows(str, c);
     std::va_list copy;
     va_copy(copy, *reinterpret_cast<std::va_list*>(c));
-    const int result = std::vfprintf(GuestStandardOutputFile_nid_no_patch(), str, copy);
+    const int result = PrintHost(str, copy);
     va_end(copy);
     return result;
 #endif
+}
+
+int GuestStandardOutputPrint_nid_no_patch(const char* format, const void* args) {
+    const FileStreamOperation_nid_no_patch operation(&_Stdout_nid_postfix);
+    if (!operation.Open()) { errno = 9; return -1; }
+    return LibcDetail::PrintWindows(format, args);
 }
 
 int APS5_VABI vsprintf_nid_postfix(char* str, const char* format, VaList* args) {
-#ifdef _WIN32
-    return LibcDetail::FormatWindows(str, SIZE_MAX, format, args);
-#else
-    if (RequiresGuestFormatting(format)) return LibcDetail::FormatWindows(str, SIZE_MAX, format, args);
-    std::va_list copy;
-    va_copy(copy, *reinterpret_cast<std::va_list*>(args));
-    const int result = std::vsprintf(str, format, copy);
-    va_end(copy);
-    return result;
-#endif
+    return FormatIntoGuest(str, SIZE_MAX, format, args);
 }
 
 int APS5_VABI vsnprintf_nid_postfix(char* str, size_t size, const char* format, VaList* c) {
-#ifdef _WIN32
-    return LibcDetail::FormatWindows(str, size, format, c);
-#else
-    return FormatBounded(str, size, format, *reinterpret_cast<std::va_list*>(c));
-#endif
+    return FormatIntoGuest(str, size, format, c);
 }
 
 static int FormatTerminated(const char* badArgument, const char* badFormat, const char* overflow, char* buffer, size_t size, const char* format, const void* args) {
@@ -1088,7 +1178,7 @@ static int WriteSecure(FileStream* stream, const char* format, const void* args)
     if (stream == nullptr || format == nullptr || args == nullptr) return -1;
     const FileStreamOperation_nid_no_patch operation(stream);
     if (!operation.Open()) { errno = 9; return -1; }
-    auto* native = GetNativeStream(stream);
+    auto* native = GetStreamHandle(stream);
     stream->Orientation(-1);
     if (!stream->SwitchToWriting()) return -1;
     std::string text;
@@ -1203,7 +1293,7 @@ int APS5_VABI printf_s_nid_postfix(const char* format, ...) {
 int APS5_VABI puts_nid_postfix(const char* s) {
     const FileStreamOperation_nid_no_patch operation(&_Stdout_nid_postfix);
     if (!operation.Open()) { errno = 9; return -1; }
-    auto* native = GetNativeStream(&_Stdout_nid_postfix);
+    auto* native = GetStreamHandle(&_Stdout_nid_postfix);
     _Stdout_nid_postfix.Orientation(-1);
     if (!_Stdout_nid_postfix.SwitchToWriting()) return EOF;
     if (std::fputs(s, native) < 0 || std::fputc('\n', native) == EOF) return EOF;
@@ -1216,7 +1306,7 @@ int APS5_VABI vfscanf_nid_postfix(FileStream* stream, const char* format, VaList
     std::string quadHead;
     format = CutAtQuadScanDirective(format, quadHead);
 #ifndef _WIN32
-    if (HasNarrowCharacterScan(format)) {
+    if (RequiresGuestStreamScan(format)) {
         LibcDetail::FormatArguments arguments(args);
         return ScanGuestStream(stream, format, [&] { return arguments.Next<void*>(); }, [] { return 0u; }, false);
     }
@@ -1229,7 +1319,7 @@ int APS5_VABI vfscanf_nid_postfix(FileStream* stream, const char* format, VaList
     int result = 0;
     if (HasGuestWideScan(format)) {
         LibcDetail::FormatArguments arguments(args);
-        result = ScanSource(StreamSource(native), format, false, [&] { return arguments.Next<void*>(); }, [] { return 0u; });
+        result = ScanSource(StreamSource(stream, native), format, false, [&] { return arguments.Next<void*>(); }, [] { return 0u; });
     } else {
 #ifdef _WIN32
         result = ReadHost([&] { return LibcDetail::ScanFileWindows_nid_no_patch(native, format, args); });

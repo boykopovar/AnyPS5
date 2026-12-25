@@ -33,6 +33,17 @@ test('search finds exact built-in keyboard and full input bindings', () => {
     assert.deepEqual(actionsForInput('   ', []), new Set());
 });
 
+test('search accepts the same spacing as INI input sources', () => {
+    const {entries, errors} = parseIni('Screenshot = PAD : R1 + L1\nCross = KEY : Keypad :\n');
+    assert.deepEqual(errors, []);
+    assert.deepEqual(actionsForInput('KEY: F7', entries), new Set(['ToggleMouse']));
+    assert.deepEqual(actionsForInput('MOUSE : Left', entries), new Set(['Square']));
+    assert.deepEqual(actionsForInput('WHEEL\t:\tDown', entries), new Set(['Down']));
+    assert.deepEqual(actionsForInput('PAD : R1 + L1', entries), new Set(['Screenshot']));
+    assert.deepEqual(actionsForInput('KEY : Keypad :', entries), new Set(['Cross']));
+    assert.deepEqual(actionsForInput('Keypad :', entries), new Set(['Cross']));
+});
+
 test('search uses configured alternatives in place of built-ins', () => {
     const {entries} = parseIni('Square = KEY:J\nCross = KEY:Return\nCross = MOUSE:Left\nScreenshot = PAD:L1+R1\n');
     assert.deepEqual(actionsForInput('j', entries), new Set(['Square']));
@@ -201,6 +212,36 @@ test('unknown, malformed and duplicate controller remaps report their line', () 
     assert.throws(() => serialize([], [], [{button: 'a', destination: 'Cross'}, {button: 'A', destination: 'None'}]), /set more than once/);
 });
 
+test('controller axis remaps survive editing and exporting an imported INI', () => {
+    const source = 'sdlaxis: LEFTX = rightstickx\nSDLAxis:righty = -RIGHTSTICKY\nSDLAxis:rightx = none\nSDLAxis:lefttrigger = r2\nSDLAxis:righttrigger = Cross\nSDLButton:a = Circle\n';
+    const imported = parseIni(source);
+    assert.deepEqual(imported.errors, []);
+    assert.deepEqual(imported.axisRemaps, [
+        {axis: 'leftx', destination: 'RightStickX'}, {axis: 'righty', destination: '-RightStickY'}, {axis: 'rightx', destination: 'None'},
+        {axis: 'lefttrigger', destination: 'R2'}, {axis: 'righttrigger', destination: 'Cross'}
+    ]);
+    const exported = serialize([], [], imported.controllerRemaps, imported.axisRemaps);
+    assert.equal(exported, 'SDLButton:a = Circle\nSDLAxis:leftx = RightStickX\nSDLAxis:righty = -RightStickY\nSDLAxis:rightx = None\nSDLAxis:lefttrigger = R2\nSDLAxis:righttrigger = Cross\n');
+    assert.deepEqual(parseIni(exported).axisRemaps, imported.axisRemaps);
+});
+
+test('unknown, malformed and duplicate controller axis remaps report their line', () => {
+    const source = 'SDLAxis:leftx = LeftStickX\nSDLAxis:LeftX = None\nSDLAxis:a = LeftStickX\nSDLAxis:-lefty = LeftStickY\nSDLAxis:lefty = Cross\nSDLAxis:rightx = --RightStickX\nSDLAxis:lefttrigger = LeftStickX\nSDLAxis:righttrigger = -R2\n';
+    const imported = parseIni(source);
+    assert.deepEqual(imported.errors, [
+        {line: 2, message: 'SDLAxis:leftx is set more than once.'},
+        {line: 3, message: "Unknown SDL controller axis 'a'."},
+        {line: 4, message: "Unknown SDL controller axis '-lefty'."},
+        {line: 5, message: 'SDLAxis:lefty: expected a stick axis or None.'},
+        {line: 6, message: 'SDLAxis:rightx: expected a stick axis or None.'},
+        {line: 7, message: 'SDLAxis:lefttrigger: expected a PlayStation button or None.'},
+        {line: 8, message: 'SDLAxis:righttrigger: expected a PlayStation button or None.'}
+    ]);
+    assert.deepEqual(imported.axisRemaps, [{axis: 'leftx', destination: 'LeftStickX'}]);
+    assert.throws(() => serialize([], [], [], [{axis: 'a', destination: 'Cross'}]), /Unknown SDL controller axis/);
+    assert.throws(() => serialize([], [], [], 'leftx'), /must be a list/);
+});
+
 test('binding errors name the action without the spaces around it', () => {
     assert.deepEqual(parseIni('Cross = KEY:\n  Cross  = PAD:x\nFoo bar = KEY:A\n').errors, [
         {line: 1, message: 'Cross: Unknown or empty KEY value.'},
@@ -261,7 +302,7 @@ test('out-of-range and malformed setting values report their line', () => {
 test('setting values that underflow to zero are refused like the native parser', () => {
     for (const value of ['1e-400', '-1e-400', '0.5E-400', '.1e-999', '10e-401']) {
         const message = 'MouseSmoothingMs must be a number from 0 to 500.';
-        assert.deepEqual(parseIni(`MouseSmoothingMs = ${value}`), {entries: [], settings: [], controllerRemaps: [], errors: [{line: 1, message}], warnings: []}, value);
+        assert.deepEqual(parseIni(`MouseSmoothingMs = ${value}`), {entries: [], settings: [], controllerRemaps: [], axisRemaps: [], errors: [{line: 1, message}], warnings: []}, value);
         assert.deepEqual(validateSettings([{name: 'MouseSmoothingMs', value}]), {errors: [{index: 0, message}], settings: []}, value);
         assert.throws(() => serialize([], [{name: 'MouseSmoothingMs', value}]), {message}, value);
     }
@@ -474,6 +515,20 @@ test('capture maps physical positions and distinguishes modifiers and keypad', (
     assert.equal(captureKey({code: 'KeyQ', key: 'a'}).value, 'Q');
 });
 
+test('dedicated editing keys capture and round trip as SDL scancodes', () => {
+    const keys = {
+        Again: 'Again', Copy: 'Copy', Cut: 'Cut', Find: 'Find', Open: 'Execute',
+        Paste: 'Paste', Props: 'CrSel', Select: 'Select', Undo: 'Undo'
+    };
+    for (const [code, value] of Object.entries(keys)) {
+        const captured = captureKey({code, key: 'Unidentified'});
+        assert.deepEqual(captured, {value}, code);
+        const text = serialize([binding('Cross', 'KEY', captured.value)]);
+        assert.deepEqual(parseIni(text).entries, [binding('Cross', 'KEY', value)], code);
+    }
+    assert.deepEqual(captureKey({code: 'KeyC', key: 'c', ctrlKey: true}), {value: 'C'});
+});
+
 test('captured media and browser keys round trip through INI bindings', () => {
     const keys = {
         MediaTrackNext: 'AudioNext', MediaTrackPrevious: 'AudioPrev', MediaStop: 'AudioStop',
@@ -527,6 +582,9 @@ test('capture rejects out-of-range function keys and numpad keys', () => {
 });
 
 test('capture rejects missing identifiers, composition and unsafe punctuation', () => {
+    const enter = {code: 'Enter', key: 'Enter', isComposing: false};
+    assert.match(captureKey({...enter, keyCode: 229}).error, /Composition and dead keys are ambiguous/u);
+    assert.deepEqual(captureKey({...enter, keyCode: 13}), {value: 'Return'});
     for (const event of [{code: 'Unidentified'}, {key: 'a'}, {code: 'IntlBackslash'}, {code: 'Semicolon'}, {code: 'KeyA', isComposing: true}, {code: 'Quote', key: 'Dead'}, {code: 'KeyA', key: 'Process'}]) {
         assert.ok(captureKey(event).error);
     }

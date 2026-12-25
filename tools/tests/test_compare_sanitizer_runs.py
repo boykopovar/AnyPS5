@@ -60,6 +60,23 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(result["recovered"][0]["report"], "old report")
         self.assertEqual((result["format"], result["baseline"], result["current"]), (1, "ASan", "UBSan"))
 
+    def test_closed_reader_preserves_comparison_status(self):
+        import os
+
+        baseline = self.write(report(entry("draw")), "baseline.json")
+        for outcome, expected in (("passed", 0), ("failed", 1)):
+            current = self.write(report(entry("draw", outcome)))
+            for flags in ([], ["--json"]):
+                with self.subTest(outcome=outcome, flags=flags):
+                    reader, writer = os.pipe()
+                    os.close(reader)
+                    with os.fdopen(writer, "wb") as pipe:
+                        run = subprocess.run([sys.executable, comparison.__file__, baseline, current, *flags],
+                                             stdout=pipe, stderr=subprocess.PIPE, timeout=10)
+                    self.assertEqual(run.returncode, expected, run.stderr)
+                    self.assertEqual(run.stderr, b"")
+
+
     def test_exit_one_for_a_new_unexpected_failure(self):
         result = self.cli(self.write(report(entry("x")), "before.json"),
                           self.write(report(entry("x", "failed", report="SUMMARY: AddressSanitizer: overflow"))), "--json")
@@ -202,17 +219,24 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(result.stdout, "")
 
     def test_real_sanitizer_report_outputs_compare_end_to_end(self):
+        known = self.root / "known.txt"
+        known.write_text("tracked address tracked issue\n", encoding="utf-8")
         paths = []
-        for name, outcomes in (("baseline", {"fixed": True, "new": False}), ("current", {"fixed": False, "new": True})):
+        runs = (("baseline", {"fixed": "fail", "new": "run", "tracked": "fail"}),
+                ("current", {"fixed": "run", "new": "fail", "tracked": "notrun"}))
+        for name, outcomes in runs:
             suite = ET.Element("testsuite")
-            for test, failed in outcomes.items():
-                case = ET.SubElement(suite, "testcase", name=test, status="fail" if failed else "run")
-                if failed:
+            for test, status in outcomes.items():
+                case = ET.SubElement(suite, "testcase", name=test, status=status)
+                if status == "fail":
                     ET.SubElement(case, "failure")
                     ET.SubElement(case, "system-out").text = "SUMMARY: AddressSanitizer: heap-buffer-overflow"
+                elif status == "notrun":
+                    ET.SubElement(case, "skipped", message="Unable to find executable")
             xml = self.root / f"{name}.xml"
             ET.ElementTree(suite).write(xml, encoding="utf-8")
-            produced = subprocess.run([sys.executable, str(TOOLS / "sanitizer_report.py"), str(xml), "--json", "--title", name],
+            produced = subprocess.run([sys.executable, str(TOOLS / "sanitizer_report.py"), str(xml), "--json", "--title", name,
+                                       "--known", str(known), "--sanitizer", "address"],
                                       capture_output=True, encoding="utf-8", timeout=10)
             self.assertEqual(produced.returncode, 1, produced.stderr)
             path = self.root / f"{name}.json"
@@ -221,7 +245,8 @@ class ComparisonTests(unittest.TestCase):
         result = self.cli(*paths, "--json")
         self.assertEqual(result.returncode, 1, result.stderr)
         data = json.loads(result.stdout)
-        self.assertEqual([item["name"] for item in data["new_unexpected"]], ["new"])
+        self.assertEqual([item["name"] for item in data["new_unexpected"]], ["new", "tracked"])
+        self.assertEqual(data["new_unexpected"][1]["known_reason"], "tracked issue")
         self.assertEqual([item["name"] for item in data["recovered"]], ["fixed"])
         self.assertIn("heap-buffer-overflow", data["recovered"][0]["report"])
 

@@ -52,10 +52,25 @@ std::int32_t APS5_VABI uloc_getVariant_nid_postfix(const char* locale, char* res
                                                  std::int32_t capacity, std::int32_t* status) {
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return 0;
-    if (!locale) locale = Icu::DefaultLocaleName();
+    const std::string localeText = locale ? ReadText(locale, Unbounded, __func__, "locale")
+                                          : std::string(Icu::DefaultLocaleName());
     if (!result && capacity > 0) APS5_INVALID_ARG_EX;
     auto local = static_cast<UErrorCode>(incoming);
-    const auto length = uloc_getVariant(locale, result, capacity, &local);
+    const auto fullCapacity = static_cast<std::size_t>(capacity > 0 ? capacity : 0);
+    std::size_t hostCapacity = 1;
+    if (capacity > 0) {
+        UErrorCode probe = U_ZERO_ERROR;
+        const auto measured = uloc_getVariant(localeText.c_str(), nullptr, 0, &probe);
+        hostCapacity = (std::min)(fullCapacity, static_cast<std::size_t>(measured < 0 ? 0 : measured) + 1);
+    }
+    std::vector<char> host(hostCapacity, '\0');
+    const auto callCapacity = capacity > 0 ? static_cast<std::int32_t>(hostCapacity) : capacity;
+    const auto length = uloc_getVariant(localeText.c_str(), host.data(), callCapacity, &local);
+    if (fullCapacity != 0 && length >= 0 && (U_SUCCESS(local) || local == U_BUFFER_OVERFLOW_ERROR)) {
+        const auto bytes = (std::min)(hostCapacity, (std::min)(fullCapacity, static_cast<std::size_t>(length) + 1));
+        if (!GuestCopyOut_nid_no_patch(result, host.data(), bytes))
+            throw std::invalid_argument(std::string(__func__) + ": unwritable result");
+    }
     WriteStatus(status, incoming, local, __func__);
     return length;
 }

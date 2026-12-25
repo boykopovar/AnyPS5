@@ -76,6 +76,7 @@ struct Counters {
 
 Counters CountersForTest();
 std::uint32_t WaitingPublishersForTest();
+std::uint32_t WaitingImportsForTest();
 std::uint32_t DrainingImportsForTest();
 void CountRetry() noexcept;
 void SetUnlockedHookForTest(void (*hook)());

@@ -79,6 +79,11 @@ class PresentMonCompareTests(unittest.TestCase):
     def compare(self, data):
         return presentmon_compare.compare_presentmon_series(*self.write_series(data))
 
+    def test_csv_decimal_accepts_a_sixty_four_character_value(self):
+        value = "0." + "0" * 61 + "5"
+        self.assertEqual(len(value), 64)
+        self.assertEqual(presentmon_compare.csv_decimal(value, "t"), presentmon_compare.Decimal(value))
+
     def test_pinned_capture_rejects_changes_during_a_read(self):
         path = self.root / "capture.csv"
         path.write_bytes(b"snapshot")
@@ -127,6 +132,17 @@ class PresentMonCompareTests(unittest.TestCase):
         baseline = list(presentmon_compare.presentmon_stream(raw, run))
         self.assertTrue(baseline)
         self.assertEqual(list(presentmon_compare.presentmon_stream(bom + b"\r\n" + csv_data, run)), baseline)
+
+    def test_csv_ignores_empty_data_lines(self):
+        run = self.captured_pair()[0]
+        raw = (self.root / run["capture"]).read_bytes()
+        header, separator, rows = raw.partition(b"\r\n")
+        self.assertTrue(separator)
+        expected = list(presentmon_compare.presentmon_stream(raw, run))
+        first, between, remaining = rows.partition(separator)
+        self.assertTrue(between and remaining)
+        with_blanks = header + separator * 2 + first + separator * 2 + remaining + separator
+        self.assertEqual(list(presentmon_compare.presentmon_stream(with_blanks, run)), expected)
 
     def test_exact_window_and_intervals_from_selected_process_and_swapchain(self):
         runs = self.captured_pair()

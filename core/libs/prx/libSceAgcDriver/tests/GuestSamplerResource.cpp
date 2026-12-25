@@ -1,4 +1,5 @@
 #include "GraphicsTests.hpp"
+#include "AllocationCounter.hpp"
 #include "Optimization/DescriptorBindingBuilder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestSamplerResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
@@ -325,17 +326,9 @@ void RunNonSeamlessCubeTests(const Fields& base) {
     context.nonSeamlessCubeMap = true;
     Require((createSampler(context, decoded).flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT) != 0u, "a non-seamless cube sampler was created without VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT");
     Require(createSampler(context, DecodeSamplerResource(pack(base))).flags == 0u, "a seamless sampler was created with flags");
-    const std::array honored{std::make_shared<Sampler>(context, decoded)};
-    Require(!honored[0]->RequiresNonSeamlessCube(), "a sampler created with the non-seamless flag still restricts cube textures");
-    RequireNonSeamlessCube(true, 0b1u, honored);
 
     context.nonSeamlessCubeMap = false;
     Require(createSampler(context, decoded).flags == 0u, "a sampler set the non-seamless flag without the device feature");
-    const std::array unsupported{std::make_shared<Sampler>(context, DecodeSamplerResource(pack(base))), std::make_shared<Sampler>(context, decoded)};
-    Require(unsupported[1]->RequiresNonSeamlessCube(), "a non-seamless sampler without the device feature does not restrict cube textures");
-    RequireNonSeamlessCube(false, 0b11u, unsupported);
-    RequireNonSeamlessCube(true, 0b01u, unsupported);
-    reject([&] { RequireNonSeamlessCube(true, 0b10u, unsupported); }, "disables seamless cube filtering, which needs VK_EXT_non_seamless_cube_map");
 }
 
 void RunMirrorOnceTests(const Fields& base) {
@@ -625,7 +618,26 @@ void RunPairedSamplerTests() {
     Require(visited(0u, 64u).empty(), "an image paired with no sampler visited one");
 }
 
+#ifdef APS5_AGC_ALLOCATION_COUNT
+void RunSamplerBorderColorMessageTests() {
+    Fields fields;
+    fields.clampX = 4;
+    fields.borderColorType = 3;
+    const auto words = pack(fields);
+    const BorderColor color{0x3f000000u, 0x3e800000u, 0x3e000000u, 0x3f800000u};
+    BeginAllocationCount_nid_no_patch();
+    for (std::uint32_t index = 0; index < 64u; ++index)
+        Require(DecodeSamplerResource(words, false, false, false, &color).borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
+                "a border color read from the table must decode to the custom border color");
+    const auto allocations = EndAllocationCount_nid_no_patch();
+    Require(allocations == 0u, "AGC graphics: a sampler that reads its border color from the table must build no failure message: 64 decodes allocated " + std::to_string(allocations) + " times");
+}
+#endif
+
 void RunGuestSamplerResourceTests() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    RunSamplerBorderColorMessageTests();
+#endif
     RunPairedSamplerTests();
     Fields base;
     auto result = DecodeSamplerResource(pack(base));
@@ -644,7 +656,7 @@ void RunGuestSamplerResourceTests() {
     result = DecodeSamplerResource(pack(nearest));
     Require(result.magFilter == VK_FILTER_NEAREST && result.minFilter == VK_FILTER_NEAREST, "filter 0 must decode to nearest");
     Require(result.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST, "mip filter 0 must decode to nearest mipmap mode");
-    Require(result.minLod == 0.0f && result.maxLod == 1.0f / 256.0f, "disabled mip filtering must hold the level at the base while its LOD range still reaches minification");
+    Require(result.minLod == 0.0f && result.maxLod == 0.25f, "disabled mip filtering must hold the level at the base while its LOD range still reaches minification");
     Fields nearestHeld = nearest;
     nearestHeld.maxLodRaw = 0;
     result = DecodeSamplerResource(pack(nearestHeld));
@@ -653,12 +665,12 @@ void RunGuestSamplerResourceTests() {
     nearestMinified.xyMinFilter = 1;
     nearestMinified.minLodRaw = 0x200;
     result = DecodeSamplerResource(pack(nearestMinified));
-    Require(result.magFilter == VK_FILTER_NEAREST && result.minFilter == VK_FILTER_LINEAR && result.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST && result.minLod == 1.0f / 256.0f && result.maxLod == 1.0f / 256.0f, "disabled mip filtering with a MIN_LOD above 0 must stay minified at the base level");
+    Require(result.magFilter == VK_FILTER_NEAREST && result.minFilter == VK_FILTER_LINEAR && result.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST && result.minLod == 0.25f && result.maxLod == 0.25f, "disabled mip filtering with a MIN_LOD above 0 must stay minified at the base level");
     Fields nearestInverted = nearest;
     nearestInverted.minLodRaw = 0x200;
     nearestInverted.maxLodRaw = 0x100;
     result = DecodeSamplerResource(pack(nearestInverted));
-    Require(result.minLod == 0.0f && result.maxLod == 0.0f, "disabled mip filtering with MIN_LOD past MAX_LOD must keep a zero LOD range");
+    Require(result.minLod == 0.25f && result.maxLod == 0.25f, "disabled mip filtering with MIN_LOD past MAX_LOD must stay minified at the base level");
 
     Fields addressModes = base;
     addressModes.clampX = 0;
@@ -677,13 +689,19 @@ void RunGuestSamplerResourceTests() {
     result = DecodeSamplerResource(pack(aniso));
     Require(result.anisotropyEnable, "anisotropic filter must enable anisotropy");
     Require(nearlyEqual(result.maxAnisotropy, 8.0f), "anisotropy ratio 3 must decode to 8x");
-    aniso.maxAnisoRatio = 5;
-    rejectFields(aniso, "unknown anisotropy ratio");
+    for (std::uint32_t ratio = 5; ratio < 8u; ++ratio) {
+        aniso.maxAnisoRatio = ratio;
+        result = DecodeSamplerResource(pack(aniso));
+        Require(result.anisotropyEnable && result.maxAnisotropy == 1.0f, "anisotropy ratios 5 to 7 must decode to 1x");
+    }
 
-    Fields badLod = base;
-    badLod.minLodRaw = 100;
-    badLod.maxLodRaw = 50;
-    rejectFields(badLod, "minimum LOD past its maximum LOD");
+    Fields invertedLod = base;
+    invertedLod.minLodRaw = 100;
+    invertedLod.maxLodRaw = 50;
+    result = DecodeSamplerResource(pack(invertedLod));
+    Require(result.minLod == 100.0f / 256.0f && result.maxLod == 100.0f / 256.0f, "MIN_LOD past MAX_LOD must hold the LOD at MIN_LOD");
+    invertedLod.maxLodRaw = 0;
+    Require(!HoldsLodAtZero(pack(invertedLod)), "MIN_LOD past a zero MAX_LOD must not hold the LOD at 0");
 
     const std::array<std::uint32_t, 4> capturedSampler{0u, 0x00fff000u, 0x09000000u, 0u};
     const auto captured = DecodeSamplerResource(capturedSampler);
@@ -753,12 +771,18 @@ void RunGuestSamplerResourceTests() {
     unnormalizedMinLod.minLodRaw = 0x100;
     unnormalizedMinLod.maxLodRaw = 0x400;
     requireUnnormalized(DecodeSamplerResource(pack(unnormalizedMinLod), true), "unnormalized S# with a minimum LOD");
+    unnormalizedMinLod.maxLodRaw = 0x80;
+    rejectUnnormalized(unnormalizedMinLod, "minimum LOD past its maximum LOD");
 
     Fields unequalFilters = unnormalizedBase;
     unequalFilters.xyMinFilter = 0;
     const auto unequal = DecodeSamplerResource(pack(unequalFilters), true);
     requireUnnormalized(unequal, "unnormalized S# with different min and mag filters");
     Require(unequal.magFilter == VK_FILTER_LINEAR && unequal.minFilter == VK_FILTER_LINEAR, "unnormalized coordinates must use mag filter for both filters");
+    unequalFilters.minLodRaw = 1;
+    const auto minified = DecodeSamplerResource(pack(unequalFilters), true);
+    requireUnnormalized(minified, "unnormalized S# with different min and mag filters and a minimum LOD");
+    Require(minified.magFilter == VK_FILTER_NEAREST && minified.minFilter == VK_FILTER_NEAREST, "unnormalized coordinates with a minimum LOD above 0 must use min filter for both filters");
     Fields unnormalizedAniso = unnormalizedBase;
     unnormalizedAniso.xyMagFilter = 2;
     unnormalizedAniso.xyMinFilter = 2;

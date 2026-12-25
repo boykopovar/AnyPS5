@@ -332,7 +332,7 @@ std::uint64_t SkippedBetweenDispatches(bool afterFlush, bool queue0) {
     return Overlapped() - before;
 }
 
-std::pair<std::uint64_t, std::uint64_t> MovedDispatchStaysOutOfRun(bool movedFirst, bool conflict, bool queue0) {
+std::pair<std::uint64_t, std::uint64_t> MovedDispatchInRun(bool movedFirst, bool conflict, bool queue0) {
     Clear();
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) Spare[lane] = lane + 7u;
     auto words = Header();
@@ -361,6 +361,19 @@ std::pair<std::uint64_t, std::uint64_t> MovedDispatchStaysOutOfRun(bool movedFir
     Expect(Copied, 7, "moved dispatch read result");
     Expect(conflict ? Spare : Targets[2], 1, "dispatch paired with moved dispatch");
     return {joined, moved};
+}
+
+void OrderedTemplateRefreshHostVisible(bool queue0) {
+    Clear();
+    auto words = Header();
+    AddUserSgprs(words, 4);
+    for (std::uint32_t build = 0; build < Builds; ++build) {
+        if (build != 0) AddPartialFlush(words);
+        AddBuffer(words, 0x240u, Targets[build]);
+        AddDispatch(words, StoreCodes[0]);
+    }
+    Submit(words, queue0);
+    for (std::uint32_t build = 0; build < Builds; ++build) Expect(Targets[build], 1, "ordered refreshed template dispatch, target " + std::to_string(build + 1));
 }
 
 }
@@ -407,6 +420,7 @@ int main(int argc, char** argv) {
                 const auto ordered = RunBuilds(true, queue0);
                 check(ordered == 0, where + "dispatches ordered by partial flushes, round " + std::to_string(round + 1) + ": " + std::to_string(ordered) + " joined a run, expected 0");
                 SameBuildTwice(queue0);
+                OrderedTemplateRefreshHostVisible(queue0);
                 const auto dependent = ReadAfterWrite(true, queue0);
                 check(dependent == 0, where + "a dispatch reading what the previous unordered one wrote, round " + std::to_string(round + 1) + ": " + std::to_string(dependent) + " joined a run, expected 0");
                 const auto afterRead = WriteAfterAccess(true, queue0);
@@ -431,9 +445,10 @@ int main(int argc, char** argv) {
                 const auto skippedUnordered = SkippedBetweenDispatches(false, queue0);
                 check(skippedUnordered == disjointExpected, where + "skipped dispatch without flush, round " + std::to_string(round + 1) + ": " + std::to_string(skippedUnordered) + " joined a run, expected " + std::to_string(disjointExpected));
                 for (const auto [movedFirst, conflict] : std::array<std::pair<bool, bool>, 3>{{{true, true}, {true, false}, {false, false}}}) {
-                    const auto [movedJoined, movedHits] = MovedDispatchStaysOutOfRun(movedFirst, conflict, queue0);
+                    const auto [movedJoined, movedHits] = MovedDispatchInRun(movedFirst, conflict, queue0);
                     movedChecked += movedHits;
-                    if (conflict || movedHits != 0) check(movedJoined == 0, where + "moved dispatch stayed out of run, round " + std::to_string(round + 1) + ": " + std::to_string(movedJoined) + " joined a run, expected 0");
+                    const auto movedExpected = conflict ? 0u : disjointExpected;
+                    if (conflict || movedHits != 0) check(movedJoined == movedExpected, where + (conflict ? "dispatch over a moved dispatch's buffer" : "dispatch disjoint from a moved dispatch") + ", round " + std::to_string(round + 1) + ": " + std::to_string(movedJoined) + " joined a run, expected " + std::to_string(movedExpected));
                 }
             }
         }

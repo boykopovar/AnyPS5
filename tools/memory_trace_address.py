@@ -1,5 +1,7 @@
 import argparse
 import codecs
+import errno
+import os
 import re
 import sys
 from collections import deque
@@ -21,8 +23,10 @@ OPERATIONS = (
     "protect",
     "unmap released view",
     "unmap",
+    "reserve within existing reservation",
     "reserve",
 )
+OPERATION = re.compile("(" + "|".join(map(re.escape, OPERATIONS)) + ") ")
 
 
 @dataclass(frozen=True)
@@ -40,15 +44,18 @@ def parse_events(lines):
 
 def iter_events(lines):
     for number, line in enumerate(lines, 1):
+        if "[memory]" not in line:
+            continue
         for text in line.rstrip("\r\n").split("\r"):
             match = TRACE_PREFIX.match(text)
             if match is None:
                 continue
             detail = text[match.end():]
-            operation = next((item for item in OPERATIONS if detail.startswith(item + " ")), None)
-            if operation is None:
+            token = OPERATION.match(detail)
+            if token is None:
                 continue
-            address = RANGE.match(detail, len(operation) + 1)
+            operation = token[1]
+            address = RANGE.match(detail, token.end())
             if address is None:
                 raise ValueError(f"line {number}: {operation} event has no address range")
             start = 0 if address["address"] == "(nil)" else int(address["address"], 16)
@@ -135,9 +142,21 @@ def main(argv=None):
                 output = render_events(iter_events(source), args.trace, start, size, args.limit)
             except ValueError as error:
                 raise ValueError(f"{args.trace}: {error}") from error
-        sys.stdout.write(output)
     except (OSError, ValueError) as error:
         parser.error(str(error))
+    try:
+        sys.stdout.write(output)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            parser.error(str(error))
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
     return 0
 
 

@@ -17,6 +17,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
@@ -191,6 +192,11 @@ static void SelectsNetSocketUrgentData() {
 }
 
 int main() {
+    const char* skip = std::getenv("APS5_SKIP_TIMING_TESTS");
+    if (skip != nullptr && skip[0] != '\0' && skip[0] != '0') {
+        std::puts("guest select urgent data tests skipped (APS5_SKIP_TIMING_TESTS)");
+        return 77;
+    }
 #ifdef _WIN32
     WSADATA data;
     Require(WSAStartup(MAKEWORD(2, 2), &data) == 0);

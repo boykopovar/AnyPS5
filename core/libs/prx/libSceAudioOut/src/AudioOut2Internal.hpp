@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <optional>
@@ -106,18 +107,21 @@ struct AudioOut2Context {
     std::mutex deviceLock;
     std::string defaultOutput;
     std::chrono::steady_clock::time_point nextDefaultOutputCheck;
+    std::chrono::steady_clock::time_point nextDeviceRetry;
     HostGainRamp hostGain{AUDIO_OUT2_SAMPLE_RATE / 100};
     // Stereo float mix of the ports for one grain.
     std::vector<float> mix;
     // Mixed stereo frames the device has not played yet; it plays silence until the cushion is mixed.
     std::deque<float> output;
     bool priming = true;
+    std::chrono::steady_clock::time_point lastPush{};
     bool advancedMode = false;
     std::condition_variable_any grainReady;
     std::deque<AudioOut2Grain> advancedGrains;
     std::deque<AudioOut2Grain> pendingGrains;
     std::deque<std::chrono::steady_clock::time_point> pendingSince;
     SDL_AudioDeviceID padDevice = 0;
+    std::atomic<bool> hasPadDevice{false};
     float padSpeakerFallbackGain = 1.0f;
     std::chrono::steady_clock::time_point nextPadProbe;
     AudioOut2PadLayout padLayout;
@@ -138,11 +142,12 @@ struct AudioOut2Context {
     float summaryPeak = 0.0f;
     std::chrono::steady_clock::time_point summaryStart;
     bool deviceBacked = false;
+    bool destroyed = false;
     std::atomic<std::uint32_t> publishedQueueLevel{0};
     std::optional<std::chrono::steady_clock::time_point> clockForTest;
 };
 
-AudioOut2Context* AudioOut2FindContext(AudioOut2ContextHandle ctx);
+std::shared_ptr<AudioOut2Context> AudioOut2FindContext(AudioOut2ContextHandle ctx);
 void AudioOut2DestroyAllContexts();
 
 // Mixes every port of the context that carries PCM data into out (stereo float, frames frames), summing

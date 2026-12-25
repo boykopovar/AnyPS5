@@ -285,6 +285,7 @@ struct Predication {
     std::uint32_t operation = 0;
     bool executeWhenSet = false;
     bool runWhenUnwritten = false;
+    std::optional<bool> snapshot;
 };
 
 struct QueueState {
@@ -306,6 +307,7 @@ struct QueueState {
     std::uint32_t sampleDumpBlocks = AllSampleDumpBlocks;
     std::optional<std::array<std::uint32_t, 2>> splitRenderExtent;
     bool splitPrepare = false;
+    bool splitCensusCounted = false;
 
     void ClearContext() {
         context = ClearStateContextRegisters();

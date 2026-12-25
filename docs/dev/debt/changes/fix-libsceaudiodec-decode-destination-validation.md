@@ -1,0 +1,5 @@
+# libSceAudiodec
+
+## add Functional
+
+- [sceAudiodecDecode destinations](../../../core/libs/prx/libSceAudiodec/Export.cpp) (libSceAudiodec) - destinations are probed before decode, so an unwritable one answers its bad-pointer error without consuming the unit; a retry returns its audio. A read-only destination gets the host-safety fallback errors; console unmeasured. The PCM probe covers min(`ui_pcm_size`, the largest frame), not the declared size the oversized tests pin. Probes are skipped below the per-channel bound, keeping the pinned `ERROR_INVALID_PCM_SIZE`: MP3 576 samples (MPEG1 1152), M4AAC 960, times the sample width; 960 is a lower bound, not an emitted frame: the wrapper always writes frameLengthFlag 0, so the decoder emits 1024 (2048 for HE). Every accepted Layer III unit produces at least 576 samples per channel, including a Xing/Info unit (576 samples, 1152 bytes at 16-bit mono), because the library decodes raw packets without the demuxer's skip-samples trim, so no accepted unit decodes below the threshold.

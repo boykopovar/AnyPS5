@@ -75,6 +75,8 @@ inline constexpr std::uint32_t PF_W = 0x2;
 inline constexpr std::uint32_t PF_R = 0x4;
 inline constexpr std::uint32_t ET_EXEC = 2;
 inline constexpr std::uint32_t ET_DYN = 3;
+inline constexpr std::uint8_t ELFOSABI_NONE = 0;
+inline constexpr std::uint8_t ELFOSABI_GNU = 3;
 inline constexpr std::uint32_t PT_SCE_DYNLIBDATA = 0x61000000;
 inline constexpr std::uint32_t PT_OS_PROCPARAM = 0x61000001;
 inline constexpr std::uint32_t PT_OS_RELRO = 0x61000010;
@@ -149,6 +151,7 @@ inline constexpr std::uint32_t R_X86_64_32 = 10;
 inline constexpr std::uint32_t R_X86_64_DTPMOD64 = 16;
 inline constexpr std::uint32_t R_X86_64_DTPOFF64 = 17;
 inline constexpr std::uint32_t R_X86_64_TPOFF64 = 18;
+inline constexpr std::uint32_t R_X86_64_TLSDESC = 36;
 inline constexpr std::uint32_t R_X86_64_IRELATIVE = 37;
 
 inline constexpr std::uint8_t STB_LOCAL = 0;

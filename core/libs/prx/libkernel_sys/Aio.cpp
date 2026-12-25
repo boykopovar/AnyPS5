@@ -442,24 +442,29 @@ int APS5_VABI aio_suspend_nid_postfix(const GuestAiocb* const* list, int count, 
         if (!GuestCopyIn_nid_no_patch(&localTimeout, timeout, sizeof(localTimeout))) return Fail(GuestEfault);
         const auto wait = WaitTime(localTimeout);
         if (!wait) return Fail(GuestEinval);
-        deadline = TimedWait::NowNanos() + static_cast<std::uint64_t>(wait->count());
+        const std::uint64_t now = TimedWait::NowNanos();
+        const auto delta = static_cast<std::uint64_t>(wait->count());
+        deadline = delta > std::numeric_limits<std::uint64_t>::max() - now ? std::numeric_limits<std::uint64_t>::max() : now + delta;
     }
     auto& aio = Instance();
     std::unique_lock lock(aio.lock);
     if (!aio.used) return Fail(GuestEagain);
     if (count == 0) return 0;
-    for (;;) {
+    const auto ready = [&]() {
         bool listed = false;
         for (const auto& job : aio.all) {
             for (int index = 0; index < count; ++index) {
                 if (job->user != jobs[index]) continue;
                 listed = true;
-                if (job->state == State::Done) return 0;
+                if (job->state == State::Done) return true;
             }
         }
-        if (!listed) return 0;
+        return !listed;
+    };
+    for (;;) {
+        if (ready()) return 0;
         if (!deadline) aio.changed.Wait(lock);
-        else if (!aio.changed.WaitUntil(lock, *deadline)) return Fail(GuestEagain);
+        else if (!aio.changed.WaitUntil(lock, *deadline)) return ready() ? 0 : Fail(GuestEagain);
     }
 }
 
@@ -483,7 +488,9 @@ std::int64_t APS5_VABI aio_waitcomplete_nid_postfix(GuestAiocb** result, const K
         if (!poll) {
             const auto wait = WaitTime(localTimeout);
             if (!wait) return Fail(GuestEinval);
-            deadline = TimedWait::NowNanos() + static_cast<std::uint64_t>(wait->count());
+            const std::uint64_t now = TimedWait::NowNanos();
+            const auto delta = static_cast<std::uint64_t>(wait->count());
+            deadline = delta > std::numeric_limits<std::uint64_t>::max() - now ? std::numeric_limits<std::uint64_t>::max() : now + delta;
         }
     }
     auto& aio = Instance();

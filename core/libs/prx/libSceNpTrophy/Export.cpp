@@ -154,31 +154,38 @@ bool IsUnlocked(const TrophyFlagArray& flags, int id) {
 }
 
 void LoadState(Context& context) {
-    context.unlockedFlags = {};
-    context.unlockedCount = 0;
+    TrophyFlagArray flags{};
+    std::uint32_t count = 0;
     std::error_code error;
     const bool exists = std::filesystem::exists(context.state, error);
     if (error) throw std::filesystem::filesystem_error("sceNpTrophy: cannot check the unlock state", context.state, error);
-    if (!exists) return;
+    if (!exists) {
+        context.unlockedFlags = {};
+        context.unlockedCount = 0;
+        return;
+    }
     if (!std::filesystem::is_regular_file(context.state, error)) throw std::runtime_error("sceNpTrophy: cannot read the unlock state " + context.state.string());
     std::ifstream file(context.state);
     if (!file) throw std::runtime_error("sceNpTrophy: cannot read the unlock state " + context.state.string());
     for (;;) {
         file >> std::ws;
         if (file.bad()) throw std::runtime_error("sceNpTrophy: cannot read the unlock state " + context.state.string());
-        if (file.eof()) return;
+        if (file.eof()) break;
         int id = 0;
         if (!(file >> id)) throw std::runtime_error("sceNpTrophy: malformed unlock state " + context.state.string());
-        if (id >= 0 && id < context.trophies && !IsUnlocked(context.unlockedFlags, id)) {
-            context.unlockedFlags.bits[id >> 5] |= 1u << (id & 31);
-            ++context.unlockedCount;
+        if (id >= 0 && id < context.trophies && !IsUnlocked(flags, id)) {
+            flags.bits[id >> 5] |= 1u << (id & 31);
+            ++count;
         }
     }
+    context.unlockedFlags = flags;
+    context.unlockedCount = count;
 }
 
 void SaveState(const Context& context, const TrophyFlagArray& flags) {
-    std::filesystem::create_directories(context.state.parent_path());
-    const auto temporary = context.state.string() + ".tmp";
+    const auto directory = context.state.parent_path();
+    if (std::filesystem::create_directories(directory)) RecordWrittenPath_nid_no_patch(directory);
+    const auto temporary = ResolvePath_nid_no_patch(("/_trophy/" + context.state.filename().string() + ".tmp").c_str());
     {
         std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
         for (std::size_t word = 0; word < 4; ++word) {
@@ -192,10 +199,11 @@ void SaveState(const Context& context, const TrophyFlagArray& flags) {
             file.close();
             std::error_code removeError;
             std::filesystem::remove(temporary, removeError);
-            throw std::runtime_error("sceNpTrophy: cannot write the unlock state " + temporary);
+            throw std::runtime_error("sceNpTrophy: cannot write the unlock state " + temporary.string());
         }
     }
     std::filesystem::rename(temporary, context.state);
+    RecordWrittenPath_nid_no_patch(context.state);
 }
 
 int Lookup(int contextId, int handle, Context*& context) {
@@ -311,7 +319,7 @@ int APS5_VABI sceNpTrophyRegisterContext(int contextId, int handle, std::uint64_
     context->trophies = entries->trophies;
     context->groups = entries->groups;
     std::snprintf(name, sizeof(name), "trophy%02u.%d", context->serviceLabel, context->userId);
-    context->state = std::filesystem::path("_trophy") / name;
+    context->state = ResolvePath_nid_no_patch((std::string("/_trophy/") + name).c_str());
     LoadState(*context);
     context->registered = true;
     return 0;
@@ -568,7 +576,7 @@ int APS5_VABI sceNpTrophyConfigHasGroupFeature(const std::uint8_t* config) {
 int APS5_VABI sceNpTrophyGroupArrayGetNum(const std::uint32_t* groupArray) {
     std::uint32_t groups = 0;
     const bool copied = GuestCopyIn_nid_no_patch(&groups, groupArray, sizeof(groups));
-    if (!copied) NotImplemented_nid_no_patch(__func__);
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return std::popcount(groups);
 }
 
@@ -630,7 +638,7 @@ int APS5_VABI sceNpTrophyIntNetSyncTitles(void) {
 int APS5_VABI sceNpTrophyNumInfoGetTotal(const std::uint32_t* numInfo) {
     std::array<std::uint32_t, 4> counts{};
     const bool copied = GuestCopyIn_nid_no_patch(counts.data(), numInfo, sizeof(counts));
-    if (!copied) NotImplemented_nid_no_patch(__func__);
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return static_cast<int>(counts[0] + counts[1] + counts[2] + counts[3]);
 }
 
@@ -639,7 +647,7 @@ int APS5_VABI sceNpTrophySetInfoGetTrophyFlagArray(const std::uint8_t* setInfo, 
     const int savedErrno = errno;
     const bool read = GuestCopyIn_nid_no_patch(localInput.data(), setInfo, localInput.size());
     errno = savedErrno;
-    if (!read) NotImplemented_nid_no_patch(__func__);
+    if (!read) GuestFault_nid_no_patch(__func__);
     std::array<std::uint8_t, 16> localFlags{};
     int count = 0;
     for (std::size_t index = 0; index < 16; ++index) {
@@ -648,14 +656,14 @@ int APS5_VABI sceNpTrophySetInfoGetTrophyFlagArray(const std::uint8_t* setInfo, 
     }
     const bool written = GuestCopyOut_nid_no_patch(flagArray, localFlags.data(), localFlags.size());
     errno = savedErrno;
-    if (!written) NotImplemented_nid_no_patch(__func__);
+    if (!written) GuestFault_nid_no_patch(__func__);
     return count;
 }
 
 int APS5_VABI sceNpTrophySetInfoGetTrophyNum(const std::uint8_t* setInfo) {
     std::array<std::uint8_t, 64> flags{};
     const bool copied = GuestCopyIn_nid_no_patch(flags.data(), setInfo, sizeof(flags));
-    if (!copied) NotImplemented_nid_no_patch(__func__);
+    if (!copied) GuestFault_nid_no_patch(__func__);
     int count = 0;
     for (std::size_t index = 0; index < 64; ++index) count += std::popcount(flags[index]);
     return count;

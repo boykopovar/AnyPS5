@@ -143,10 +143,7 @@ namespace AgcDriver::Graphics {
         info.borderColor = descriptor.borderColor;
         opaqueBlackBorder = ReadsOpaqueBlackBorder(descriptor);
         info.unnormalizedCoordinates = descriptor.unnormalizedCoordinates ? VK_TRUE : VK_FALSE;
-        if (descriptor.nonSeamlessCube) {
-            if (context.nonSeamlessCubeMap) info.flags |= VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT;
-            else requiresNonSeamlessCube = true;
-        }
+        if (descriptor.nonSeamlessCube && context.nonSeamlessCubeMap) info.flags |= VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT;
         VkSamplerCustomBorderColorCreateInfoEXT custom{VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT};
         if (descriptor.borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT) {
             Require(context.customBorderColorSamplers != nullptr, "custom border color samplers are not counted on this device");
@@ -196,10 +193,10 @@ namespace AgcDriver::Graphics {
 
     SamplerCache::SamplerCache(std::size_t capacity) : capacity(std::max<std::size_t>(capacity, 1)) {}
 
-    std::shared_ptr<Sampler> SamplerCache::Get(const Context& context, std::span<const std::uint32_t> words, bool compareEnable, bool unnormalizedProven, bool forceDegammaPaired, bool integerBorder, const std::optional<BorderComponentMapping>& borderMapping, const BorderColor* tableColor) {
+    std::shared_ptr<Sampler> SamplerCache::Get(const Context& context, std::span<const std::uint32_t> words, bool compareEnable, bool unnormalizedProven, bool forceDegammaPaired, bool integerBorder, const std::optional<BorderComponentMapping>& borderMapping, const BorderColor* tableColor, bool scaledUnnormalized) {
         Require(words.size() == 4, "guest sampler descriptor must contain 4 dwords");
         const auto color = tableColor != nullptr ? *tableColor : BorderColor{};
-        const std::array<std::uint32_t, 9> key{words[0], words[1], words[2], words[3], (compareEnable ? 1u : 0u) | (unnormalizedProven ? 2u : 0u) | (integerBorder ? 4u : 0u) | (tableColor != nullptr ? 8u : 0u) | (BorderMappingKey(borderMapping) << 4u), color[0], color[1], color[2], color[3]};
+        const std::array<std::uint32_t, 10> key{words[0], words[1], words[2], words[3], (compareEnable ? 1u : 0u) | (unnormalizedProven ? 2u : 0u) | (integerBorder ? 4u : 0u) | (tableColor != nullptr ? 8u : 0u) | (BorderMappingKey(borderMapping) << 4u), color[0], color[1], color[2], color[3], scaledUnnormalized ? 1u : 0u};
         std::lock_guard lock(mutex);
         ++clock;
         if (const auto found = entries.find(key); found != entries.end()) {
@@ -209,7 +206,7 @@ namespace AgcDriver::Graphics {
             return found->second.sampler;
         }
         ++misses;
-        auto resource = DecodeSamplerResource(words, unnormalizedProven, forceDegammaPaired, integerBorder, tableColor);
+        auto resource = DecodeSamplerResource(words, unnormalizedProven, forceDegammaPaired, integerBorder, tableColor, scaledUnnormalized);
         resource.compareEnable = compareEnable;
         if (resource.borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT && context.customBorderColorSamplers != nullptr &&
             context.customBorderColorSamplers->load() >= context.maxCustomBorderColorSamplers) {
@@ -252,11 +249,6 @@ namespace AgcDriver::Graphics {
     }
     bool Sampler::DisablesDegamma() const {
         return disablesDegamma;
-    }
-
-
-    bool Sampler::RequiresNonSeamlessCube() const {
-        return requiresNonSeamlessCube;
     }
 
     bool ForcesDegammaOn(std::uint32_t guestFormat, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers) {
@@ -325,13 +317,6 @@ namespace AgcDriver::Graphics {
         return true;
     }
 
-    void RequireNonSeamlessCube(bool cube, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers) {
-        if (!cube) return;
-        for (auto mask = samplerMask; mask != 0u; mask &= mask - 1u) {
-            const auto element = static_cast<std::uint32_t>(std::countr_zero(mask));
-            if (element < samplers.size() && samplers[element]->RequiresNonSeamlessCube()) Require(false, "a cube texture is sampled through a sampler that disables seamless cube filtering, which needs VK_EXT_non_seamless_cube_map");
-        }
-    }
     void RequireDisablesDegammaOn(std::uint32_t guestFormat, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers) {
         if (!IsSrgbTextureFormat(guestFormat)) return;
         for (auto mask = samplerMask; mask != 0u; mask &= mask - 1u) {

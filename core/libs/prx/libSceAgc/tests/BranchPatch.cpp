@@ -4,10 +4,18 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -162,6 +170,32 @@ void testMalformedPackets() {
     }
 }
 
+void testUnmappedAndReadOnlyTargetPackets() {
+    Storage storage;
+    static const std::array<std::uint32_t, 14> readOnly{0xc00c3f00u};
+    check(storage.packet[0] == readOnly[0], "read-only branch fixture header differs from a branch packet");
+    auto* unmapped = reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10});
+    auto* readOnlyPacket = const_cast<std::uint32_t*>(readOnly.data());
+    errno = 71;
+    expectFailure([&] { sceAgcBranchPatchSetThenTarget(unmapped, targetAt(0x2000u), 1); });
+    check(errno == 71, "unmapped then target patch mutated errno");
+    expectFailure([&] { sceAgcBranchPatchSetThenTarget(readOnlyPacket, targetAt(0x2000u), 1); });
+    check(errno == 71, "read-only then target patch mutated errno");
+    expectFailure([&] { sceAgcBranchPatchSetElseTarget(unmapped, targetAt(0x2000u), 1); });
+    check(errno == 71, "unmapped else target patch mutated errno");
+    expectFailure([&] { sceAgcBranchPatchSetElseTarget(readOnlyPacket, targetAt(0x2000u), 1); });
+    check(errno == 71, "read-only else target patch mutated errno");
+    expectFailure([&] { sceAgcBranchPatchSetThenTarget_0300(unmapped, 1, targetAt(0x2000u), 1); });
+    check(errno == 71, "unmapped 3.00 then target patch mutated errno");
+    expectFailure([&] { sceAgcBranchPatchSetThenTarget_0300(readOnlyPacket, 1, targetAt(0x2000u), 1); });
+    check(errno == 71, "read-only 3.00 then target patch mutated errno");
+    expectFailure([&] { sceAgcBranchPatchSetElseTarget_0300(unmapped, 1, targetAt(0x2000u), 1); });
+    check(errno == 71, "unmapped 3.00 else target patch mutated errno");
+    expectFailure([&] { sceAgcBranchPatchSetElseTarget_0300(readOnlyPacket, 1, targetAt(0x2000u), 1); });
+    check(errno == 71, "read-only 3.00 else target patch mutated errno");
+    check(std::all_of(readOnly.begin() + 1, readOnly.end(), [](std::uint32_t word) { return word == 0u; }), "a target patch of a read-only packet changed it");
+}
+
 }
 
 void testUnmappedCompareAddressPacket() {
@@ -174,6 +208,89 @@ void testUnmappedCompareAddressPacket() {
     check(readOnly[2] == 0 && readOnly[3] == 0, "a compare address patch of a read-only packet changed it");
 }
 
+class SplitPagePair {
+public:
+    SplitPagePair() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        memory = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2 * pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        check(memory != nullptr, "VirtualAlloc failed");
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        check(size > 0, "sysconf(_SC_PAGESIZE) failed");
+        pageSize = static_cast<std::size_t>(size);
+        void* mapped = mmap(nullptr, 2 * pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        check(mapped != MAP_FAILED, "mmap failed");
+        memory = static_cast<std::uint8_t*>(mapped);
+#endif
+    }
+
+    ~SplitPagePair() {
+#ifdef _WIN32
+        if (memory != nullptr) VirtualFree(memory, 0, MEM_RELEASE);
+#else
+        if (memory != nullptr) munmap(memory, 2 * pageSize);
+#endif
+    }
+
+    SplitPagePair(const SplitPagePair&) = delete;
+    SplitPagePair& operator=(const SplitPagePair&) = delete;
+
+    std::uint32_t* PacketEndingWordsAfterBoundary(std::size_t wordsBeforeBoundary) const {
+        return reinterpret_cast<std::uint32_t*>(memory + pageSize - wordsBeforeBoundary * sizeof(std::uint32_t));
+    }
+
+    void SetSecondPageReadOnly(bool readOnly) {
+#ifdef _WIN32
+        DWORD previous = 0;
+        check(VirtualProtect(memory + pageSize, pageSize, readOnly ? PAGE_READONLY : PAGE_READWRITE, &previous) != 0, "VirtualProtect failed");
+#else
+        check(mprotect(memory + pageSize, pageSize, readOnly ? PROT_READ : (PROT_READ | PROT_WRITE)) == 0, "mprotect failed");
+#endif
+    }
+
+private:
+    std::uint8_t* memory = nullptr;
+    std::size_t pageSize = 0;
+};
+
+void testCrossPageReadOnlyBoundary() {
+    SplitPagePair pages;
+    {
+        auto* packet = pages.PacketEndingWordsAfterBoundary(3);
+        Storage templateStorage;
+        std::memcpy(packet, templateStorage.packet, 14 * sizeof(std::uint32_t));
+        const std::uint32_t originalWord2 = packet[2];
+        const std::uint32_t originalWord3 = packet[3];
+        pages.SetSecondPageReadOnly(true);
+        errno = 71;
+        expectFailure([&] { sceAgcBranchPatchSetCompareAddress(packet, compareAt(0x00007654fedcba98ull)); });
+        check(errno == 71, "cross-page compare address patch mutated errno");
+        check(packet[2] == originalWord2 && packet[3] == originalWord3, "cross-page compare address patch modified packet before failing");
+        pages.SetSecondPageReadOnly(false);
+        check(sceAgcBranchPatchSetCompareAddress(packet, compareAt(0x00007654fedcba98ull)) == 0, "writable cross-page compare address patch failed");
+        check(packet[2] == 0xfedcba98u && packet[3] == 0x7654u, "writable cross-page compare address patch wrote wrong words");
+    }
+    {
+        auto* packet = pages.PacketEndingWordsAfterBoundary(9);
+        Storage templateStorage;
+        std::memcpy(packet, templateStorage.packet, 14 * sizeof(std::uint32_t));
+        const std::uint32_t originalWord8 = packet[8];
+        const std::uint32_t originalWord9 = packet[9];
+        const std::uint32_t originalWord10 = packet[10];
+        pages.SetSecondPageReadOnly(true);
+        errno = 71;
+        expectFailure([&] { sceAgcBranchPatchSetThenTarget(packet, targetAt(0x0000456789abcdecull), 0x123u); });
+        check(errno == 71, "cross-page target patch mutated errno");
+        check(packet[8] == originalWord8 && packet[9] == originalWord9 && packet[10] == originalWord10, "cross-page target patch modified packet before failing");
+        pages.SetSecondPageReadOnly(false);
+        check(sceAgcBranchPatchSetThenTarget(packet, targetAt(0x0000456789abcdecull), 0x123u) == 0, "writable cross-page target patch failed");
+        check(packet[8] == 0x89abcdecu && packet[9] == 0x4567u && packet[10] == 0x10000123u, "writable cross-page target patch wrote wrong words");
+    }
+}
+
 int main() {
     try {
         testWriter();
@@ -182,6 +299,8 @@ int main() {
         testLowAddressBits();
         testCompareAddress();
         testUnmappedCompareAddressPacket();
+        testUnmappedAndReadOnlyTargetPackets();
+        testCrossPageReadOnlyBoundary();
         testTarget(sceAgcBranchPatchSetThenTarget, 8, 0x10000000u, "then target setter wrote the wrong words");
         testTarget(sceAgcBranchPatchSetElseTarget, 11, 0x20000000u, "else target setter wrote the wrong words");
         testTargetWithCachePolicy(sceAgcBranchPatchSetThenTarget_0300, 8, "3.00 then target setter wrote the wrong words");

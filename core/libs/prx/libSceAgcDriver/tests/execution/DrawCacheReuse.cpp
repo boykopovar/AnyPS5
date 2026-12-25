@@ -211,6 +211,31 @@ void StageDataHitsRefreshTheirWords(bool libraries) {
     Require(BrightestColorByte() == 255, mode + ": the draw of constant 1.0 wrote " + std::to_string(BrightestColorByte()) + ", expected 255");
 }
 
+void OversizedEntriesAreNotInserted() {
+    using AgcDriver::DriverDetail::Driver;
+    constexpr std::uint64_t MiB = std::uint64_t{1} << 20u;
+    Require(Driver::DrawCacheEntryLimit(256 * MiB, nullptr) == 0 && Driver::DrawCacheEntryLimit(256 * MiB, "") == 0, "a draw-cache entry was limited without APS5_DRAW_CACHE_ENTRY_BYTES");
+    Require(Driver::DrawCacheEntryLimit(256 * MiB, "1048576") == MiB && Driver::DrawCacheEntryLimit(256 * MiB, "0") == 0, "APS5_DRAW_CACHE_ENTRY_BYTES did not set the draw-cache entry limit, with 0 for none");
+    Registered(TriangleVertexHeader, TriangleVertexCode.data(), sizeof(TriangleVertexCode), 2);
+    Registered(ConstantPixelHeader, ConstantPixelCode.data(), sizeof(ConstantPixelCode), 1);
+    ColorMemory.fill(std::byte{0});
+    PixelConstant[0] = 0.25f;
+    const auto limit = AgcDriver::DriverDetail::Driver::DrawCacheEntryBytes();
+    Require(limit != 0, "the entry limit run did not set APS5_DRAW_CACHE_ENTRY_BYTES");
+    const auto before = AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
+    const auto rejected = SubmitConstantDraws(3);
+    const auto counts = std::to_string(rejected.lookups - before.lookups) + " lookups, " + std::to_string(rejected.inserts - before.inserts) + " inserts, " + std::to_string(rejected.hits - before.hits) + " hits, " + std::to_string(rejected.oversized - before.oversized) + " entries over the limit";
+    Require(rejected.lookups - before.lookups == 3 && rejected.oversized - before.oversized == 2, "three draws under a " + std::to_string(limit) + " byte entry limit made " + counts + ", expected 3 lookups and the two insert attempts over the limit");
+    Require(rejected.oversizedBytes - before.oversizedBytes > 2 * limit, "the two entries over the limit were counted as " + std::to_string(rejected.oversizedBytes - before.oversizedBytes) + " bytes, expected more than the limit each");
+    Require(rejected.inserts == before.inserts && rejected.hits == before.hits && AgcDriver::DriverDetail::Driver::Get().DrawCacheSize().entries == 0, "an entry over the limit was cached: " + counts);
+    Require(rejected.stageDataInserts == before.stageDataInserts && rejected.stageDataPositions == before.stageDataPositions, "entries over the limit were counted as " + std::to_string(rejected.stageDataInserts - before.stageDataInserts) + " stage inserts with " + std::to_string(rejected.stageDataPositions - before.stageDataPositions) + " data positions, expected none");
+    Require(BrightestColorByte() == 64, "the draws of constant 0.25 whose entries were not kept wrote " + std::to_string(BrightestColorByte()) + ", expected 64");
+    PixelConstant[0] = 1.0f;
+    const auto next = SubmitConstantDraws(1);
+    Require(next.hits == rejected.hits && next.oversized - rejected.oversized == 1, "a draw after its entry was refused hit the cache or was not refused again");
+    Require(BrightestColorByte() == 255, "the draw of constant 1.0 after its entry was refused wrote " + std::to_string(BrightestColorByte()) + ", expected 255");
+}
+
 void RefreshedStageDataVerifies() {
     Registered(TriangleVertexHeader, TriangleVertexCode.data(), sizeof(TriangleVertexCode), 2);
     Registered(ConstantPixelHeader, ConstantPixelCode.data(), sizeof(ConstantPixelCode), 1);
@@ -643,6 +668,8 @@ int main(int argc, char** argv) {
         if (!libraries && std::getenv("APS5_NO_GPL") == nullptr) return VulkanTestSkipped;
         if (std::getenv("APS5_VERIFY_DRAW_ENTRIES") != nullptr) {
             RefreshedStageDataVerifies();
+        } else if (argc == 2 && std::string_view(argv[1]) == "--entry-limit") {
+            OversizedEntriesAreNotInserted();
         } else if (argc == 2 && std::string_view(argv[1]) == "--finisher-prepare-switch") {
             using AgcDriver::Graphics::RuntimeSwitch;
             namespace Switches = AgcDriver::Graphics::RuntimeSwitches;

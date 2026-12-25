@@ -18,6 +18,7 @@ extern "C" {
 static void Require(bool value) { if (!value) std::abort(); }
 
 static void APS5_VABI Handler(int, int, int, void*) {}
+static int APS5_VABI SocketHandler(int, int, const std::uint8_t*, std::uint32_t, const void*, std::uint32_t, void*) { return 0; }
 
 static void CheckOptions(int context) {
     constexpr int invalidArgument = static_cast<int>(0x80770004u);
@@ -120,7 +121,7 @@ int main() {
 
     Require(sceRudpEnableInternalIOThread(0, 0) == notInitialized);
 
-    Require(sceRudpSetEventHandler(Handler, nullptr) == notInitialized);
+    Require(sceRudpSetEventHandler(SocketHandler, nullptr) == notInitialized);
 
     Require(sceRudpBind(0, 0, 0, 0) == notInitialized);
     Require(sceRudpBind(12345, 0, 0, 0) == notInitialized);
@@ -251,7 +252,7 @@ int main() {
     Require(readStatus[0] == 4);
     for (std::size_t i = 1; i < sizeof(readStatus); ++i) Require(readStatus[i] == 0xdd);
 
-    Require(sceRudpSetEventHandler(Handler, nullptr) == 0);
+    Require(sceRudpSetEventHandler(SocketHandler, nullptr) == 0);
     {
         int listener = -1;
         Require(sceRudpCreateContext(Handler, nullptr, &listener) == 0);

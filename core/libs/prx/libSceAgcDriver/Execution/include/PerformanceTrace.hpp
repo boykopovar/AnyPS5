@@ -95,6 +95,40 @@ inline SubmitWaitCounts SubmitWaitCountsSince(const SubmitWaitCounts& now, const
     return result;
 }
 
+enum class TransferReason : std::size_t {
+    BufferUpload,
+    InputMirror,
+    ResidentMirror,
+    ResidentMirrorReadback,
+    StagingCopyIn,
+    StagingCopyBack,
+    BufferWriteBack,
+    StorageImageWriteBack,
+    DetileUpload,
+    HostImportBound,
+    DrawInput,
+    DrawInputMirror,
+    ColorTargetUpload,
+    ColorTargetWriteBack,
+    PresentUpload,
+};
+
+inline constexpr std::array<std::string_view, 15> TransferReasonNames{
+    "buffer_upload", "input_mirror", "resident_mirror", "resident_mirror_readback", "staging_copy_in",
+    "staging_copy_back", "buffer_write_back", "storage_image_write_back", "detile_upload", "host_import_bound",
+    "draw_input", "draw_input_mirror", "color_target_upload", "color_target_write_back", "present_upload",
+};
+
+static_assert(TransferReasonNames.size() == static_cast<std::size_t>(TransferReason::PresentUpload) + 1);
+
+using TransferBytes = std::array<std::uint64_t, TransferReasonNames.size()>;
+
+inline TransferBytes TransferBytesSince(const TransferBytes& now, const TransferBytes& before) {
+    TransferBytes result{};
+    for (std::size_t index = 0; index < result.size(); ++index) result[index] = now[index] - before[index];
+    return result;
+}
+
 class TraceWindow {
 public:
     using Clock = std::chrono::steady_clock;
@@ -275,6 +309,7 @@ public:
         std::uint64_t eventsLost = 0;
         std::optional<Clock::time_point> eventsFullAt;
         bool totalsFull = false;
+        std::optional<Clock::duration> cpu;
     };
 
     inline static const std::atomic<bool> AlwaysBuffering{true};
@@ -299,6 +334,10 @@ public:
         }
         if (length < MinimumSlice) folded += length;
         else append({scope, stage, begin, length, TraceBatchTag});
+    }
+
+    void AddBatchDetail(const char* scope, const char* stage, Clock::time_point begin, Clock::time_point end, std::uint64_t batch) {
+        if (batch != 0 && buffering.load(std::memory_order_relaxed)) append({scope, stage, begin, end - begin, batch});
     }
 
     void Count(const char* scope, std::uint64_t amount = 1) {
@@ -401,10 +440,12 @@ struct TraceSummary {
     std::uint64_t ownedDrawUnbound = 0;
     std::optional<Allocations> allocations;
     std::optional<SubmitWaitCounts> submitWaits;
+    std::optional<TransferBytes> transferBytes;
     std::string trace;
     std::optional<std::pair<double, double>> interval;
     std::optional<TraceHost> host;
     std::optional<TraceTitle> title;
+    std::optional<std::chrono::steady_clock::duration> processCpu;
 };
 
 struct TraceBenchInterval {
@@ -535,7 +576,7 @@ private:
 };
 
 struct TraceGpuRange {
-    const char* name;
+    std::string name;
     double beginNs;
     double endNs;
     std::uint64_t batch = 0;
@@ -568,6 +609,7 @@ public:
 
     TraceSummary summary;
     std::vector<TraceThread::Clock::time_point> presents;
+    std::vector<std::uint64_t> firstBatches;
     std::vector<TraceThread::Snapshot> threads;
     std::uint64_t process = 0;
     std::size_t presenter = 0;
@@ -623,7 +665,7 @@ public:
         return stage == nullptr ? std::string(scope) : std::string(scope) + "." + stage;
     }
 
-    static std::string Events(std::uint64_t process, Clock::time_point origin, std::span<const TraceThread::Snapshot> threads, std::size_t presenter, std::span<const Clock::time_point> presents, std::uint64_t firstPresent) {
+    static std::string Events(std::uint64_t process, Clock::time_point origin, std::span<const TraceThread::Snapshot> threads, std::size_t presenter, std::span<const Clock::time_point> presents, std::uint64_t firstPresent, std::span<const std::uint64_t> firstBatches = {}) {
         std::string output = "{\"traceEvents\":[\n";
         bool first = true;
         const auto event = [&](std::string_view name, const char* phase, Clock::time_point at, std::size_t tid) {
@@ -666,7 +708,13 @@ public:
         }
         for (std::size_t index = 0; index + 1 < presents.size(); ++index) {
             event("present", "i", presents[index], presenter + 1);
-            output += ",\"s\":\"g\",\"args\":{\"present\":" + std::to_string(firstPresent + index) + "}}";
+            output += ",\"s\":\"g\",\"args\":{\"present\":" + std::to_string(firstPresent + index);
+            if (index < firstBatches.size() && firstBatches[index] != 0) output += ",\"first_batch\":" + std::to_string(firstBatches[index]);
+            output += "}}";
+        }
+        if (presents.size() > 1) {
+            event("present window end", "i", presents.back(), presenter + 1);
+            output += ",\"s\":\"g\"}";
         }
         output += "\n]}\n";
         return output;
@@ -681,7 +729,7 @@ public:
             const auto begin = map(range.beginNs);
             const auto end = map(range.endNs);
             if (end <= begin || begin < origin) continue;
-            slices.push_back({range.name, nullptr, begin, end - begin, range.batch});
+            slices.push_back({range.name.c_str(), nullptr, begin, end - begin, range.batch});
         }
         return slices;
     }
@@ -704,7 +752,7 @@ public:
     static bool GraphicsTrackScope(const std::string_view scope) {
         return scope == "Graphics.RenderPass" || scope == "Graphics.RenderPass.Continued" ||
                scope.starts_with("Graphics.RenderPass.Close.") || scope.starts_with("Graphics.Barrier.") ||
-               scope.starts_with("Graphics.BarrierMerged.") || scope == "Graphics.Copy" || scope == "Graphics.Copy.bytes";
+               scope.starts_with("Graphics.BarrierMerged.") || scope.starts_with("Graphics.DirectCensus.") || scope == "Graphics.Copy" || scope == "Graphics.Copy.bytes";
     }
 
     static std::string Summary(const TraceSummary& summary, std::span<const TraceThread::Snapshot> threads, std::span<const Clock::time_point> presents) {
@@ -744,6 +792,21 @@ public:
         output += ",\"presents\":" + std::to_string(count);
         output += ",\"frame_ms\":{\"p50\":" + number(percentile(0.5)) + ",\"p90\":" + number(percentile(0.9)) + ",\"p99\":" + number(percentile(0.99)) + ",\"max\":" + number(frames.empty() ? 0.0 : frames.back()) + "}";
         output += ",\"gpu_busy_ms_per_present\":" + number(summary.gpuBusyMs * perPresent);
+        if (summary.processCpu) output += ",\"process_cpu_ms_per_present\":" + number(milliseconds(*summary.processCpu) * perPresent);
+        std::map<std::string, Clock::duration> threadCpu;
+        for (const auto& thread : threads)
+            if (thread.cpu) threadCpu[thread.name] += *thread.cpu;
+        if (summary.processCpu || !threadCpu.empty()) {
+            output += ",\"thread_cpu_ms_per_present\":{";
+            bool firstCpu = true;
+            for (const auto& [name, length] : threadCpu) {
+                if (!firstCpu) output += ',';
+                firstCpu = false;
+                AppendString(output, name);
+                output += ':' + number(milliseconds(length) * perPresent);
+            }
+            output += '}';
+        }
 
         output += ",\"worker_busy_pct\":{";
         bool firstWorker = true;
@@ -878,6 +941,23 @@ public:
             const double waitMs = static_cast<double>(counts.gpuWriteWaitNs) / 1e6;
             output += ",\"gpu_write_waits\":{\"count\":" + std::to_string(counts.gpuWriteWaits) + ",\"ms\":" + number(waitMs) + '}';
             output += ",\"gpu_write_waits_per_present\":{\"count\":" + number(static_cast<double>(counts.gpuWriteWaits) * perPresent) + ",\"ms\":" + number(waitMs * perPresent) + '}';
+        }
+        if (summary.transferBytes) {
+            const auto& bytes = *summary.transferBytes;
+            std::uint64_t total = 0;
+            for (const auto value : bytes) total += value;
+            const auto emitTransfers = [&](const char* field, const auto& format) {
+                output += ",\"";
+                output += field;
+                output += "\":{";
+                for (std::size_t index = 0; index < bytes.size(); ++index) {
+                    AppendString(output, TransferReasonNames[index]);
+                    output += ':' + format(bytes[index]) + ',';
+                }
+                output += "\"total\":" + format(total) + '}';
+            };
+            emitTransfers("transfer_bytes", [](std::uint64_t value) { return std::to_string(value); });
+            emitTransfers("transfer_bytes_per_present", [&](std::uint64_t value) { return number(static_cast<double>(value) * perPresent); });
         }
         output += ",\"trace_dropped\":";
         output += dropped ? "true" : "false";
@@ -1026,7 +1106,11 @@ public:
     static void BindThread(const char* name, std::size_t capacity = TraceThread::DefaultCapacity);
     static void Present(std::uint32_t width, std::uint32_t height, const VulkanDevice* device);
 
-    static void GpuRange(const char* name, double beginNs, double endNs, std::uint64_t batch = 0);
+    static void GpuRange(std::string_view name, double beginNs, double endNs, std::uint64_t batch = 0);
+
+    static bool CapturingEvents() {
+        return buffering.load(std::memory_order_relaxed);
+    }
 
     static bool Recording() {
         return AgcDriverTraceRecording_nid_postfix();
@@ -1067,6 +1151,16 @@ public:
     }
 
     static Allocations AllocationTotals();
+    static void Transferred(TransferReason reason, std::uint64_t bytes) {
+#ifdef _WIN32
+        if (bytes != 0 && Recording()) AddTransferred(reason, bytes);
+#else
+        static_cast<void>(reason);
+        static_cast<void>(bytes);
+#endif
+    }
+
+    static TransferBytes TransferredBytes();
 
     class SubmitCauseScope {
     public:
@@ -1113,9 +1207,10 @@ private:
     static SubmitCause ExchangeSubmitCause(SubmitCause cause);
     static void AddSubmitted();
     static void AddGpuWriteWait(std::chrono::steady_clock::duration waited);
+    static void AddTransferred(TransferReason reason, std::uint64_t bytes);
 
-    static void OpenInterval(std::chrono::steady_clock::time_point now, std::uint64_t present, const Allocations& allocations);
-    static Allocations FlushInterval(std::chrono::steady_clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device);
+    static void OpenInterval(std::chrono::steady_clock::time_point now, std::uint64_t present, const Allocations& allocations, const TransferBytes& transfers);
+    static Allocations FlushInterval(std::chrono::steady_clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device, const TransferBytes& transfers);
 
     static std::atomic<bool> recording;
     static std::atomic<std::uint64_t> ownedDrawUnbound;
@@ -1124,6 +1219,7 @@ private:
     static std::atomic<std::uint64_t> gpuWriteWaits;
     static std::atomic<std::uint64_t> gpuWriteWaitNs;
     static thread_local SubmitCause submitCause;
+    static std::array<std::atomic<std::uint64_t>, TransferReasonNames.size()> transferred;
     static std::atomic<bool> buffering;
     inline static std::atomic<std::uint64_t> presentCount{0};
     static thread_local TraceThread* local;

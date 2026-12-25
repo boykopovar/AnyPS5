@@ -301,6 +301,10 @@ static int NativeTruncate(const std::filesystem::path& path, std::int64_t length
     ::_close(descriptor);
     return err;
 }
+int File::TruncateOpenedFile(int descriptor) {
+    const auto handle = reinterpret_cast<HANDLE>(WithoutParameterHandler([descriptor] { return ::_get_osfhandle(descriptor); }));
+    return handle == INVALID_HANDLE_VALUE ? EBADF : TruncateThroughWriter(handle, 0);
+}
 static int SetTimes(HANDLE handle, const KernelTimeval* times) {
     FILETIME access{}, modified{};
     if (times == nullptr) {
@@ -376,6 +380,17 @@ bool File::LimitSharedMemoryWrite_nid_no_patch(int descriptor, std::size_t& size
     return true;
 }
 
+static int NativeWriteErrno(DWORD error) {
+    switch (error) {
+        case ERROR_ACCESS_DENIED: return EBADF;
+        case ERROR_DISK_FULL:
+        case ERROR_HANDLE_DISK_FULL: return ENOSPC;
+        case ERROR_FILE_TOO_LARGE:
+        case ERROR_INVALID_PARAMETER: return EFBIG;
+        default: return EIO;
+    }
+}
+
 static std::int64_t NativePositionedTransfer(int descriptor, void* buf, std::size_t nbytes, std::int64_t offset, bool write) {
     if (write) {
         if (File::HasFixedSizeWrites(descriptor)) {
@@ -411,11 +426,13 @@ static std::int64_t NativePositionedTransfer(int descriptor, void* buf, std::siz
         overlapped.OffsetHigh = static_cast<DWORD>(at >> 32u);
         DWORD moved = 0;
         auto* const data = static_cast<char*>(buf) + done;
-        if (!(write ? ::WriteFile(handle, data, static_cast<DWORD>(part), &moved, &overlapped)
-                    : ::ReadFile(handle, data, static_cast<DWORD>(part), &moved, &overlapped))) {
-            error = ::GetLastError();
-            break;
-        }
+        GuestArena::RetryWhileReplaced([&] {
+            const BOOL succeeded = write ? ::WriteFile(handle, data, static_cast<DWORD>(part), &moved, &overlapped)
+                                         : ::ReadFile(handle, data, static_cast<DWORD>(part), &moved, &overlapped);
+            error = succeeded ? ERROR_SUCCESS : ::GetLastError();
+            return GuestArena::HostRefusedBuffer(error);
+        });
+        if (error != ERROR_SUCCESS) break;
         done += moved;
         if (moved < part) break;
     } while (done < nbytes);
@@ -423,8 +440,9 @@ static std::int64_t NativePositionedTransfer(int descriptor, void* buf, std::siz
         throw std::runtime_error("NativePositioned: cannot restore the file offset");
     }
     if (error != ERROR_SUCCESS && done == 0) {
-        if (!write && error == ERROR_HANDLE_EOF) return 0;
-        errno = error == ERROR_ACCESS_DENIED ? EBADF : EIO;
+        const bool pastLimit = error == ERROR_INVALID_PARAMETER && nbytes > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max() - offset);
+        if (!write && (error == ERROR_HANDLE_EOF || pastLimit)) return 0;
+        errno = write ? NativeWriteErrno(error) : error == ERROR_ACCESS_DENIED ? EBADF : EIO;
         return -1;
     }
     return static_cast<std::int64_t>(done);
@@ -432,6 +450,9 @@ static std::int64_t NativePositionedTransfer(int descriptor, void* buf, std::siz
 std::int64_t NativePositioned_nid_no_patch(int descriptor, void* buf, std::size_t nbytes, std::int64_t offset, bool write) {
     const auto positioned = File::LockPositionedTransfer(descriptor);
     return NativePositionedTransfer(descriptor, buf, nbytes, offset, write);
+}
+bool File::IsDiskHandle(void* handle) {
+    return ::GetFileType(handle) == FILE_TYPE_DISK;
 }
 std::int64_t File::WriteAtEnd(int descriptor, const void* buf, std::size_t nbytes) {
     const auto handle = reinterpret_cast<HANDLE>(WithoutParameterHandler([descriptor] { return ::_get_osfhandle(descriptor); }));
@@ -447,10 +468,14 @@ std::int64_t File::WriteAtEnd(int descriptor, const void* buf, std::size_t nbyte
         end.Offset = 0xFFFFFFFF;
         end.OffsetHigh = 0xFFFFFFFF;
         DWORD moved = 0;
-        if (!::WriteFile(handle, static_cast<const char*>(buf) + done, static_cast<DWORD>(part), &moved, &end)) {
+        DWORD error = ERROR_SUCCESS;
+        GuestArena::RetryWhileReplaced([&] {
+            error = ::WriteFile(handle, static_cast<const char*>(buf) + done, static_cast<DWORD>(part), &moved, &end) ? ERROR_SUCCESS : ::GetLastError();
+            return GuestArena::HostRefusedBuffer(error);
+        });
+        if (error != ERROR_SUCCESS) {
             if (done != 0) break;
-            const DWORD error = ::GetLastError();
-            errno = error == ERROR_ACCESS_DENIED ? EBADF : error == ERROR_DISK_FULL || error == ERROR_HANDLE_DISK_FULL ? ENOSPC : EIO;
+            errno = NativeWriteErrno(error);
             return -1;
         }
         done += moved;
@@ -475,12 +500,15 @@ static std::int64_t NativeTransferBuffer(int descriptor, void* buf, std::size_t 
             if (appended != -2) return appended;
         }
     }
-    if (WindowsDescriptorHandle_nid_no_patch(descriptor) == INVALID_HANDLE_VALUE) {
+    const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
+    if (handle == INVALID_HANDLE_VALUE) {
         errno = EBADF;
         return -1;
     }
-    if (!write) return ::_read(descriptor, buf, static_cast<unsigned int>(nbytes));
-    const int result = ::_write(descriptor, buf, static_cast<unsigned int>(nbytes));
+    const int result = File::TransferDescriptor(handle, [&] {
+        return write ? ::_write(descriptor, buf, static_cast<unsigned int>(nbytes)) : ::_read(descriptor, buf, static_cast<unsigned int>(nbytes));
+    });
+    if (!write) return result;
     if (result < 0 && (_doserrno == ERROR_NO_DATA || _doserrno == ERROR_BROKEN_PIPE) && ::GetFileType(reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor))) == FILE_TYPE_PIPE) {
         errno = EPIPE;
         File::NoteBrokenPipeWrite();
@@ -537,6 +565,14 @@ static int NativeFtruncate(int descriptor, std::int64_t length) {
 }
 static int NativeTruncate(const std::filesystem::path& path, std::int64_t length) {
     return ::truncate(path.c_str(), static_cast<off_t>(length)) == 0 ? 0 : errno;
+}
+int File::TruncateOpenedFile(int descriptor) {
+#ifdef __APPLE__
+    char path[PATH_MAX];
+    return ::fcntl(descriptor, F_GETPATH, path) == 0 ? NativeTruncate(path, 0) : errno;
+#else
+    return NativeTruncate("/proc/self/fd/" + std::to_string(descriptor), 0);
+#endif
 }
 static int NativeUtimes(const std::filesystem::path& path, const KernelTimeval* times, bool followLink = true) {
     if (times == nullptr) return followLink ? ::utimes(path.c_str(), nullptr) : ::lutimes(path.c_str(), nullptr);
@@ -830,6 +866,15 @@ static bool NativeIsPipe(int descriptor) {
 #endif
 }
 
+#ifdef __APPLE__
+static int NativeSync(int descriptor) {
+    if (::fsync(descriptor) == 0) return 0;
+    const int error = errno;
+    errno = error == ENOTSUP && NativeIsPipe(descriptor) ? EINVAL : error;
+    return -1;
+}
+#endif
+
 static int FillStatfs(const struct statvfs& host, bool noexec, KernelStatfs* fs);
 
 static int NativeFstatfs(int descriptor, KernelStatfs* fs) {
@@ -988,7 +1033,8 @@ int File::DuplicateFrom(int fd, int start) {
     if (duplicate < 0) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
     DuplicateKsemDescriptor(fd, duplicate);
     File::DuplicateDirectoryDescriptor(fd, duplicate);
-    if (File::IsRandomDevice(fd)) File::RememberRandomDevice(duplicate);
+    if (File::IsRandomDevice(fd)) File::RememberRandomDevice(duplicate, fd);
+    if (File::IsNullDevice(fd)) File::RememberNullDevice(duplicate);
     File::ShareDescriptor(fd, duplicate);
     return duplicate;
 #endif
@@ -1288,7 +1334,8 @@ int APS5_VABI dup_nid_postfix(int d) {
     if (duplicate < 0) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
     DuplicateKsemDescriptor(d, duplicate);
     File::DuplicateDirectoryDescriptor(d, duplicate);
-    if (File::IsRandomDevice(d)) File::RememberRandomDevice(duplicate);
+    if (File::IsRandomDevice(d)) File::RememberRandomDevice(duplicate, d);
+    if (File::IsNullDevice(d)) File::RememberNullDevice(duplicate);
     File::ShareDescriptor(d, duplicate);
     DuplicateJitSharedMemory(d, duplicate);
     return duplicate;
@@ -1320,6 +1367,7 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
         return to;
     }
     const bool sourceIsRandom = File::IsRandomDevice(from);
+    const bool sourceIsNull = File::IsNullDevice(from);
     if (from != to && IsKqueueDescriptor_nid_no_patch(from)) throw std::runtime_error(std::string(__func__) + ": duplicating a kqueue descriptor is not supported");
 #ifdef _WIN32
     if (WithoutParameterHandler([from] { return ::_get_osfhandle(from) == -1 ? -1 : 0; }) != 0) return PosixFailure(GUEST_EBADF);
@@ -1340,7 +1388,8 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     File::ForgetRandomDevice(to);
     File::ForgetSharedMemoryDescriptor_nid_no_patch(to);
     File::DuplicateSharedMemoryDescriptor_nid_no_patch(from, to);
-    if (sourceIsRandom) File::RememberRandomDevice(to);
+    if (sourceIsRandom) File::RememberRandomDevice(to, from);
+    if (sourceIsNull) File::RememberNullDevice(to);
     positioned.unlock();
     File::ShareDescriptor(from, to);
     DuplicateJitSharedMemory(from, to);
@@ -1360,7 +1409,8 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     EqueueDescriptorClosed(to);
     GuestSockets::Forget(to);
     File::ForgetRandomDevice(to);
-    if (sourceIsRandom) File::RememberRandomDevice(to);
+    if (sourceIsRandom) File::RememberRandomDevice(to, from);
+    if (sourceIsNull) File::RememberNullDevice(to);
     File::ShareDescriptor(from, to);
     DuplicateJitSharedMemory(from, to);
     DuplicateKsemDescriptor(from, to);
@@ -1384,7 +1434,15 @@ static bool HoldsSharedFlock(int descriptor) {
 #endif
 
 int APS5_VABI flock_nid_postfix(int d, int operation) {
-    if (File::IsVirtualDirectoryDescriptor(d)) return PosixFailure(GUEST_EISDIR);
+    const int type = operation & 8 ? 8 : operation & 2 ? 2 : operation & 1 ? 1 : 0;
+    if (File::IsVirtualDirectoryDescriptor(d) || File::IsArchivedFile(d)) {
+        const int error = type == 0 ? GUEST_EBADF : File::LockAppArchiveEntry(d, type | (operation & 4));
+        return error == 0 ? 0 : PosixFailure(error);
+    }
+    if (File::IsRandomDevice(d)) {
+        const int error = type == 0 ? GUEST_EBADF : File::LockRandomDevice(d, type | (operation & 4));
+        return error == 0 ? 0 : PosixFailure(error);
+    }
     if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d) || File::IsSharedMemoryDescriptor_nid_no_patch(d)) return PosixFailure(GUEST_EOPNOTSUPP);
     File::RefuseArchivedFile(d, "flock");
 #ifdef _WIN32
@@ -1396,7 +1454,6 @@ int APS5_VABI flock_nid_postfix(int d, int operation) {
     if (::fstat(d, &status) != 0) return PosixFailure(GUEST_EBADF);
     if (S_ISFIFO(status.st_mode)) return PosixFailure(GUEST_EOPNOTSUPP);
 #endif
-    const int type = operation & 8 ? 8 : operation & 2 ? 2 : operation & 1 ? 1 : 0;
     if (type == 0) return PosixFailure(GUEST_EBADF);
 #ifdef __linux__
     std::unique_lock serial(g_flockTransitions, std::defer_lock);
@@ -1423,14 +1480,36 @@ int APS5_VABI flock_nid_postfix(int d, int operation) {
     return 0;
 }
 
+static int ArchiveStatfs(KernelStatfs* fs) {
+    if (const int error = NativeStatfs(AppArchivePath_nid_no_patch(), fs)) return error;
+    fs->f_version = KERNEL_STATFS_VERSION;
+    fs->f_flags |= KERNEL_MNT_RDONLY;
+    return 0;
+}
+
+bool ArchivePathStatfs_nid_no_patch(const std::filesystem::path& path, KernelStatfs* fs, int* error) {
+    if (AppArchivePath_nid_no_patch().empty()) return false;
+    if (AppArchiveOnly_nid_no_patch(path)) {
+        *error = !path.has_filename() && !AppArchiveHasDirectory_nid_no_patch(path) ? GUEST_ENOTDIR : ArchiveStatfs(fs);
+        return true;
+    }
+    if (!AppArchiveHasFilePrefix_nid_no_patch(path.parent_path())) return false;
+    *error = GUEST_ENOTDIR;
+    return true;
+}
+
 int APS5_VABI _fstatfs_nid_postfix(int d, KernelStatfs* buf) {
-    if (File::IsVirtualDirectoryDescriptor(d)) return PosixFailure(GUEST_EOPNOTSUPP);
     if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d) || File::IsSharedMemoryDescriptor_nid_no_patch(d)) return PosixFailure(GUEST_EINVAL);
     if (d < 0) return PosixFailure(GUEST_EBADF);
-    File::RefuseArchivedFile(d, "fstatfs");
     KernelStatfs result{};
     result.f_version = KERNEL_STATFS_VERSION;
-    if (const int error = NativeFstatfs(d, &result)) return PosixFailure(error);
+    if (File::IsArchivedFile(d) || AppArchiveMaterializedDescriptor_nid_no_patch(d, nullptr) || File::IsArchiveOnlyDirectoryDescriptor(d)) {
+        if (const int error = ArchiveStatfs(&result)) return PosixFailure(error);
+    } else if (File::IsVirtualDirectoryDescriptor(d)) {
+        const auto directory = File::DirectoryDescriptorPath(d);
+        if (!directory) return PosixFailure(GUEST_EBADF);
+        if (const int error = NativeStatfs(*directory, &result)) return PosixFailure(error);
+    } else if (const int error = NativeFstatfs(d, &result)) return PosixFailure(error);
     if (!GuestCopyOut_nid_no_patch(buf, &result, sizeof(result))) return PosixFailure(GUEST_EFAULT);
     return 0;
 }
@@ -1441,8 +1520,13 @@ int PosixStatfs_nid_no_patch(const char* path, KernelStatfs* buf) {
     if (const int error = PathError(path, copy)) return PosixFailure(error);
     path = copy.c_str();
     std::filesystem::path native;
-    if (const int error = ResolvePathError_nid_no_patch(path, native)) return PosixFailure(error);
-    AppArchiveRefuseOnly_nid_no_patch(native, path, "statfs");
+    if (const int error = ResolvePathError_nid_no_patch(path, native, false, true)) return PosixFailure(error);
+    KernelStatfs result{};
+    int archiveError = 0;
+    if (ArchivePathStatfs_nid_no_patch(native, &result, &archiveError)) {
+        if (archiveError) return PosixFailure(archiveError);
+        return GuestCopyOut_nid_no_patch(buf, &result, sizeof(result)) ? 0 : PosixFailure(GUEST_EFAULT);
+    }
 #ifdef _WIN32
     const auto lookupPath = VerbatimLookupPath(native);
     std::error_code error;
@@ -1453,7 +1537,6 @@ int PosixStatfs_nid_no_patch(const char* path, KernelStatfs* buf) {
         return PosixFailure(GUEST_ENOTDIR);
     }
 #endif
-    KernelStatfs result{};
     result.f_version = KERNEL_STATFS_VERSION;
     if (const int error = NativeStatfs(native, &result)) return PosixFailure(error);
     return GuestCopyOut_nid_no_patch(buf, &result, sizeof(result)) ? 0 : PosixFailure(GUEST_EFAULT);
@@ -1516,7 +1599,6 @@ int APS5_VABI sceKernelFtruncate(int d, int64_t length) {
 
 int64_t APS5_VABI lseek_nid_postfix(int d, int64_t offset, int whence) {
     if (!GuestSockets::IsOpen(d) && !DescriptorIsOpen_nid_no_patch(d)) return PosixFailure(GUEST_EBADF);
-    if ((whence < 0 || whence > 2) && !IsKsemDescriptor(d)) return PosixFailure(GUEST_EINVAL);
     return PosixResult(sceKernelLseek(d, offset, whence));
 }
 
@@ -1664,14 +1746,17 @@ int APS5_VABI stat_nid_postfix(const char* path, FileStat* sb) {
 }
 
 int APS5_VABI lstat_nid_postfix(const char* path, FileStat* sb) {
+    const int savedErrno = *__error_nid_postfix();
     std::string copy;
     if (const int error = PathError(path, copy)) return PosixFailure(error);
     path = copy.c_str();
     std::filesystem::path native;
-    if (const int error = ResolvePathError_nid_no_patch(path, native, true)) return PosixFailure(error);
+    if (const int error = ResolvePathError_nid_no_patch(path, native, true, true)) return PosixFailure(error);
     FileStat result{};
-    if (!File::FillLinkStat(native, &result)) return PosixResult(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno));
+    if (!File::FillArchivedStat(native, &result) && !File::FillLinkStat(native, &result))
+        return PosixResult(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno));
     if (!GuestCopyOut_nid_no_patch(sb, &result, sizeof(result))) return PosixFailure(GUEST_EFAULT);
+    *__error_nid_postfix() = savedErrno;
     return 0;
 }
 
@@ -1736,7 +1821,7 @@ static int KernelFsync(int fd) {
     if (File::IsVirtualDirectoryDescriptor(fd)) return SceErrorFromErrno(GUEST_EISDIR);
     if (GuestSockets::IsOpen(fd) || IsKqueueDescriptor_nid_no_patch(fd) || IsKsemDescriptor(fd) || File::IsSharedMemoryDescriptor_nid_no_patch(fd)) return SceErrorFromErrno(GUEST_EINVAL);
     if (File::IsArchivedFile(fd) || AppArchiveMaterializedDescriptor_nid_no_patch(fd, nullptr)) return 0;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     if (NativeSync(fd) != 0) return SceErrorFromErrno(errno);
 #else
     if (::fsync(fd) != 0) return SceErrorFromErrno(errno);
@@ -1752,10 +1837,8 @@ static int KernelFdatasync(int fd) {
     if (File::IsVirtualDirectoryDescriptor(fd)) return SceErrorFromErrno(GUEST_EISDIR);
     if (GuestSockets::IsOpen(fd) || IsKqueueDescriptor_nid_no_patch(fd) || IsKsemDescriptor(fd) || File::IsSharedMemoryDescriptor_nid_no_patch(fd)) return SceErrorFromErrno(GUEST_EINVAL);
     if (File::IsArchivedFile(fd) || AppArchiveMaterializedDescriptor_nid_no_patch(fd, nullptr)) return 0;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     if (NativeSync(fd) != 0) return SceErrorFromErrno(errno);
-#elif defined(__APPLE__)
-    if (::fsync(fd) != 0) return SceErrorFromErrno(errno);
 #else
     if (::fdatasync(fd) != 0) return SceErrorFromErrno(errno);
 #endif
@@ -1794,15 +1877,8 @@ static int KernelGetdirentries(int fd, char* buf, int nbytes, int64_t* basep) {
 
 static bool InsideApp0(int fd) {
     const int savedErrno = errno;
-    const bool inside = [fd] {
-        const auto directory = File::DirectoryDescriptorPath(fd);
-        if (!directory) return false;
-        std::error_code error;
-        const auto app0 = std::filesystem::weakly_canonical(ResolveDiskPath_nid_no_patch("/app0"), error);
-        if (error || app0.empty()) return false;
-        const auto relative = directory->lexically_relative(app0);
-        return !relative.empty() && *relative.begin() != "..";
-    }();
+    const auto directory = File::DirectoryDescriptorPath(fd);
+    const bool inside = directory && InsideApp0_nid_no_patch(*directory);
     errno = savedErrno;
     return inside;
 }
@@ -2125,7 +2201,6 @@ static std::int64_t TransferIovecs(int d, const KernelIovec* guestIov, int iovcn
         if (iov[i].base == nullptr && iov[i].length != 0) return SceErrorFromErrno(GUEST_EFAULT);
         total += iov[i].length;
     }
-    if (offset != nullptr && *offset >= 0 && total > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max() - *offset)) return SceErrorFromErrno(GUEST_EINVAL);
     if (offset != nullptr) {
         if (const auto error = PositionedGuestSocketError(d); error != 0) return error;
     }
@@ -2170,7 +2245,7 @@ static std::int64_t TransferIovecs(int d, const KernelIovec* guestIov, int iovcn
         auto* base = static_cast<char*>(iov[i].base);
         for (std::size_t position = 0; position < iov[i].length;) {
             const auto chunk = std::min<std::size_t>(iov[i].length - position, std::numeric_limits<int>::max());
-            const auto result = offset != nullptr ? NativePositionedTransfer(d, base + position, chunk, *offset + done, write) : NativeTransferBuffer(d, base + position, chunk, write);
+            const auto result = offset != nullptr ? NativePositionedTransfer(d, base + position, chunk, static_cast<std::int64_t>(static_cast<std::uint64_t>(*offset) + static_cast<std::uint64_t>(done)), write) : NativeTransferBuffer(d, base + position, chunk, write);
             if (result < 0) return done != 0 && !(write && errno == EPIPE) ? done : SceErrorFromErrno(errno);
             done += result;
             position += static_cast<std::size_t>(result);
@@ -2551,7 +2626,8 @@ int PosixUtimesAt_nid_no_patch(int directory, const char* path, const KernelTime
     int error = 0;
     const char* base = GetDirectoryDescriptorPath_nid_no_patch(directory, &error);
     if (!base) return PosixFailure(error);
-    const auto native = std::filesystem::path(base) / std::filesystem::path(reinterpret_cast<const char8_t*>(path));
+    std::filesystem::path native;
+    if (const int resolveError = ResolvePathInDirectory_nid_no_patch(std::filesystem::path(reinterpret_cast<const char8_t*>(base)), path, native)) return PosixFailure(resolveError);
     if (NativeUtimes(native, times) != 0) return PosixFailure(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno) & 0xffff);
     return 0;
 }

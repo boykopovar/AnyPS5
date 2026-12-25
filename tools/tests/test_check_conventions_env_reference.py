@@ -16,7 +16,7 @@ DOC_TEXT = "| `APS5_DOCUMENTED` | presence |\n| `APS5_GONE` | presence |\n"
 
 def repository(root, base, head, target=None):
     def git(*args):
-        subprocess.run(["git", "-c", f"safe.directory={root}", "-c", "user.name=Conventions Test",
+        subprocess.run(["git", "-c", f"safe.directory={root}", "-c", "core.autocrlf=false", "-c", "user.name=Conventions Test",
                         "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
                        cwd=root, capture_output=True, check=True)
 
@@ -27,7 +27,7 @@ def repository(root, base, head, target=None):
                 target.unlink()
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(text, encoding="utf-8")
+            target.write_bytes(text.encode("utf-8"))
 
     git("init", "-q")
     apply(base)
@@ -193,6 +193,73 @@ class EnvReferenceDiffTests(unittest.TestCase):
         head = {SAMPLE: "int unrelated;\n"}
         self.assertEqual(self.run_case(base, head), [("env-reference", DOC, 0,
                                                     "APS5_DOCUMENTED has a row but the code no longer reads it")])
+
+    def test_getenv_in_a_comment_does_not_keep_a_removed_getenv_row(self):
+        base = {DOC: DOC_TEXT, SAMPLE: 'auto value = std::getenv("APS5_DOCUMENTED");\n'}
+        head = {SAMPLE: '// std::getenv("APS5_DOCUMENTED");\n'}
+        self.assertEqual(self.run_case(base, head), [("env-reference", DOC, 0,
+                                                    "APS5_DOCUMENTED has a row but the code no longer reads it")])
+
+    def test_apostrophe_in_if_zero_does_not_hide_a_later_live_getenv(self):
+        other = "core/Other.cpp"
+        base = {
+            DOC: DOC_TEXT,
+            SAMPLE: 'auto value = std::getenv("APS5_DOCUMENTED");\n',
+            other: '#if 0\nit\'s disabled\n#endif\nauto keep = std::getenv("APS5_DOCUMENTED");\n#if 0\ndon\'t remove\n#endif\n',
+        }
+        self.assertEqual(self.run_case(base, {SAMPLE: "int unrelated;\n"}), [])
+
+    def test_apostrophe_in_if_zero_does_not_hide_a_later_identifier_getenv(self):
+        other = "core/Other.cpp"
+        base = {
+            DOC: DOC_TEXT,
+            SAMPLE: 'auto value = std::getenv("APS5_DOCUMENTED");\n',
+            other: ('constexpr const char* ReadName = "APS5_DOCUMENTED";\n'
+                    '#if 0\nit\'s disabled\n#endif\nauto keep = std::getenv(ReadName);\n#if 0\ndon\'t remove\n#endif\n'),
+        }
+        self.assertEqual(self.run_case(base, {SAMPLE: "int unrelated;\n"}), [])
+
+    def test_included_textual_headers_are_checked_in_source_verification(self):
+        for suffix in (".inc", ".tpp"):
+            header = f"core/libs/prx/libSceExample/Table{suffix}"
+            with self.subTest(suffix=suffix, case="dropping-row"):
+                base = {DOC: DOC_TEXT, header: 'auto keep = std::getenv("APS5_DOCUMENTED");\n'}
+                head = {DOC: "| `APS5_GONE` | presence |\n"}
+                self.assertEqual(self.run_case(base, head), [("env-reference", DOC, 0,
+                                                            "APS5_DOCUMENTED is still read by the code but this pull request removes its row")])
+            with self.subTest(suffix=suffix, case="removing-other-read"):
+                base = {
+                    DOC: DOC_TEXT,
+                    SAMPLE: 'auto value = std::getenv("APS5_DOCUMENTED");\n',
+                    header: 'auto keep = std::getenv("APS5_DOCUMENTED");\n',
+                }
+                self.assertEqual(self.run_case(base, {SAMPLE: "int unrelated;\n"}), [])
+            with self.subTest(suffix=suffix, case="commented-only"):
+                base = {
+                    DOC: DOC_TEXT,
+                    SAMPLE: 'auto value = std::getenv("APS5_DOCUMENTED");\n',
+                    header: '// auto keep = std::getenv("APS5_DOCUMENTED");\n',
+                }
+                self.assertEqual(self.run_case(base, {SAMPLE: "int unrelated;\n"}), [("env-reference", DOC, 0,
+                                                            "APS5_DOCUMENTED has a row but the code no longer reads it")])
+
+    def test_spliced_char_literal_does_not_hide_a_later_live_getenv(self):
+        other = "core/Other.cpp"
+        for newline in ("\n", "\r\n"):
+            for literal in (
+                f"'\\{newline}x'",
+                f"'\\\\{newline}''",
+                f"'\\\\{newline}\\{newline}''",
+                f"'\\\\\\{newline}'",
+                f"'\\\\{newline}n'",
+            ):
+                with self.subTest(newline=newline, literal=literal):
+                    base = {
+                        DOC: DOC_TEXT,
+                        SAMPLE: 'auto value = std::getenv("APS5_DOCUMENTED");\n',
+                        other: f"auto c = {literal}; auto keep = std::getenv(\"APS5_DOCUMENTED\"); auto d = 'y';\n",
+                    }
+                    self.assertEqual(self.run_case(base, {SAMPLE: "int unrelated;\n"}), [])
 
     def test_removing_the_last_multiline_switch_on_read_reports_its_row(self):
         base = {DOC: DOC_TEXT, SAMPLE: 'auto value = SwitchOn(\n    "APS5_DOCUMENTED");\n'}

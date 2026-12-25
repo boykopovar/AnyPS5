@@ -208,6 +208,7 @@ std::unordered_map<StoreKey, Entry, StoreKeyHash, StoreKeyEqual> Store;
 std::int32_t LastCacheId = 0;
 bool UserServiceStarted = false;
 std::uint8_t CacheSharing = 1;
+bool CacheInfoActive = false;
 
 bool CopySystemPath(const char* path, std::string& destination) {
     return CopyGuestString_nid_no_patch(path, 0x401, destination) == 0 && destination.size() <= 0x400;
@@ -459,9 +460,12 @@ CacheControl ParseCacheControl(const Headers& headers) {
                 name = trimmed;
             } else if (eq + 1 == trimmed.size()) {
                 name = trimmed.substr(0, eq);
-            } else if (trimmed.find('=', eq + 1) == std::string_view::npos) {
-                name = trimmed.substr(0, eq);
-                value = trimmed.substr(eq + 1);
+            } else {
+                const auto second = trimmed.find('=', eq + 1);
+                if (second == std::string_view::npos || second + 1 == trimmed.size()) {
+                    name = trimmed.substr(0, eq);
+                    value = trimmed.substr(eq + 1, second - eq - 1);
+                }
             }
         }
         if (!value.empty()) {
@@ -650,11 +654,26 @@ Decision Validate(const Headers& requestHeaders, Entry& entry) {
 
 int ConvertHeaders(std::size_t count, const HttpCacheHeader* source, Headers& headers) {
     if (source == nullptr) return count != 0 ? ErrorInvalidValue : 0;
+    if (count > std::numeric_limits<std::size_t>::max() / sizeof(HttpCacheHeader)) return ErrorInvalidValue;
+    const int savedErrno = errno;
     headers.reserve(headers.size() + std::min<std::size_t>(count, 256));
     for (std::size_t i = 0; i < count; ++i) {
-        if (source[i].name == nullptr || source[i].value == nullptr) return ErrorInvalidValue;
-        Append(headers, source[i].name, source[i].value);
+        HttpCacheHeader localHeader{};
+        if (!GuestCopyIn_nid_no_patch(&localHeader, source + i, sizeof(localHeader)) ||
+            localHeader.name == nullptr || localHeader.value == nullptr) {
+            errno = savedErrno;
+            return ErrorInvalidValue;
+        }
+        std::string name;
+        std::string value;
+        if (CopyGuestString_nid_no_patch(localHeader.name, 65536, name) != 0 ||
+            CopyGuestString_nid_no_patch(localHeader.value, 65536, value) != 0) {
+            errno = savedErrno;
+            return ErrorInvalidValue;
+        }
+        Append(headers, name, value);
     }
+    errno = savedErrno;
     return 0;
 }
 
@@ -734,6 +753,124 @@ bool FillResponse(Request& request, const Entry& entry, HttpCacheResponse* respo
     localResponse.headers = ExportHeaders(request, entry.headers);
     localResponse.contentLength = entry.pending ? 0 : entry.body.size();
     return GuestCopyOut_nid_no_patch(response, &localResponse, sizeof(localResponse));
+}
+
+bool PoolHeadersSize(const Headers& headers, std::size_t& size) {
+    if (headers.size() > std::numeric_limits<std::size_t>::max() / sizeof(HttpCacheHeader)) return false;
+    size = headers.size() * sizeof(HttpCacheHeader);
+    for (const auto& header : headers) {
+        if (header.name.size() >= std::numeric_limits<std::size_t>::max() - size) return false;
+        size += header.name.size() + 1;
+        if (header.value.size() >= std::numeric_limits<std::size_t>::max() - size) return false;
+        size += header.value.size() + 1;
+    }
+    return true;
+}
+
+bool PoolResponseSize(const Entry& entry, std::size_t& size) {
+    return PoolHeadersSize(entry.headers, size);
+}
+
+bool PoolAddress(void* pool, std::size_t offset, void*& address) {
+    const auto base = reinterpret_cast<std::uintptr_t>(pool);
+    if (offset > std::numeric_limits<std::uintptr_t>::max() - base) return false;
+    address = reinterpret_cast<void*>(base + offset);
+    return true;
+}
+
+bool ClearPoolRegion(void* pool, std::size_t offset, std::size_t size) {
+    constexpr std::array<std::uint8_t, 4096> zeroes{};
+    while (size != 0) {
+        void* destination = nullptr;
+        const std::size_t count = std::min(zeroes.size(), size);
+        if (!PoolAddress(pool, offset, destination) || !GuestCopyOut_nid_no_patch(destination, zeroes.data(), count)) return false;
+        offset += count;
+        size -= count;
+    }
+    return true;
+}
+
+bool FillPoolResponse(const Entry& entry, HttpCacheResponse* response, void* pool, std::size_t poolSize, std::size_t poolOffset = 0, bool clearRemainder = true) {
+    std::size_t requiredSize = 0;
+    if (!PoolResponseSize(entry, requiredSize) || poolOffset > poolSize || requiredSize > poolSize - poolOffset) return false;
+    const std::size_t clearSize = clearRemainder ? poolSize - poolOffset : requiredSize;
+    if (!ClearPoolRegion(pool, poolOffset, clearSize)) return false;
+
+    std::vector<HttpCacheHeader> headers;
+    headers.reserve(entry.headers.size());
+    std::size_t stringOffset = poolOffset + entry.headers.size() * sizeof(HttpCacheHeader);
+    for (const auto& header : entry.headers) {
+        void* nameAddress = nullptr;
+        if (!PoolAddress(pool, stringOffset, nameAddress)) return false;
+        const char* name = static_cast<const char*>(nameAddress);
+        stringOffset += header.name.size() + 1;
+        void* valueAddress = nullptr;
+        if (!PoolAddress(pool, stringOffset, valueAddress)) return false;
+        const char* value = static_cast<const char*>(valueAddress);
+        stringOffset += header.value.size() + 1;
+        headers.push_back(HttpCacheHeader{name, value});
+    }
+    void* headerAddress = nullptr;
+    if (!headers.empty() && (!PoolAddress(pool, poolOffset, headerAddress) || !GuestCopyOut_nid_no_patch(headerAddress, headers.data(), headers.size() * sizeof(HttpCacheHeader)))) return false;
+
+    stringOffset = poolOffset + entry.headers.size() * sizeof(HttpCacheHeader);
+    for (const auto& header : entry.headers) {
+        void* destination = nullptr;
+        if (!PoolAddress(pool, stringOffset, destination) || !GuestCopyOut_nid_no_patch(destination, header.name.c_str(), header.name.size() + 1)) return false;
+        stringOffset += header.name.size() + 1;
+        if (!PoolAddress(pool, stringOffset, destination) || !GuestCopyOut_nid_no_patch(destination, header.value.c_str(), header.value.size() + 1)) return false;
+        stringOffset += header.value.size() + 1;
+    }
+
+    HttpCacheResponse localResponse{};
+    localResponse.statusCode = entry.status;
+    localResponse.headerCount = entry.headers.size();
+    void* responseHeaders = nullptr;
+    if (!PoolAddress(pool, poolOffset, responseHeaders)) return false;
+    localResponse.headers = static_cast<const HttpCacheHeader*>(responseHeaders);
+    localResponse.contentLength = entry.pending ? 0 : entry.body.size();
+    return GuestCopyOut_nid_no_patch(response, &localResponse, sizeof(localResponse));
+}
+
+bool PoolRequestSize(const RequestData& request, std::size_t& size) {
+    if (!PoolHeadersSize(request.headers, size) || request.url.size() >= std::numeric_limits<std::size_t>::max() - size) return false;
+    size += request.url.size() + 1;
+    return true;
+}
+
+bool FillPoolNextRequest(const RequestData& next, HttpCacheRequest* nextRequest, void* pool, std::size_t poolSize, std::size_t size) {
+    if (size > poolSize || !ClearPoolRegion(pool, 0, size)) return false;
+    std::vector<HttpCacheHeader> headers;
+    headers.reserve(next.headers.size());
+    std::size_t stringOffset = next.headers.size() * sizeof(HttpCacheHeader);
+    for (const auto& header : next.headers) {
+        void* nameAddress = nullptr;
+        if (!PoolAddress(pool, stringOffset, nameAddress)) return false;
+        const char* name = static_cast<const char*>(nameAddress);
+        stringOffset += header.name.size() + 1;
+        void* valueAddress = nullptr;
+        if (!PoolAddress(pool, stringOffset, valueAddress)) return false;
+        const char* value = static_cast<const char*>(valueAddress);
+        stringOffset += header.value.size() + 1;
+        headers.push_back(HttpCacheHeader{name, value});
+    }
+    if (!headers.empty() && !GuestCopyOut_nid_no_patch(pool, headers.data(), headers.size() * sizeof(HttpCacheHeader))) return false;
+    stringOffset = next.headers.size() * sizeof(HttpCacheHeader);
+    for (const auto& header : next.headers) {
+        void* destination = nullptr;
+        if (!PoolAddress(pool, stringOffset, destination) || !GuestCopyOut_nid_no_patch(destination, header.name.c_str(), header.name.size() + 1)) return false;
+        stringOffset += header.name.size() + 1;
+        if (!PoolAddress(pool, stringOffset, destination) || !GuestCopyOut_nid_no_patch(destination, header.value.c_str(), header.value.size() + 1)) return false;
+        stringOffset += header.value.size() + 1;
+    }
+    void* urlAddress = nullptr;
+    if (!PoolAddress(pool, stringOffset, urlAddress) || !GuestCopyOut_nid_no_patch(urlAddress, next.url.c_str(), next.url.size() + 1)) return false;
+    HttpCacheRequest localNext{};
+    localNext.method = next.method;
+    localNext.url = static_cast<const char*>(urlAddress);
+    localNext.headerCount = next.headers.size();
+    localNext.headers = static_cast<const HttpCacheHeader*>(pool);
+    return GuestCopyOut_nid_no_patch(nextRequest, &localNext, sizeof(localNext));
 }
 
 bool FillNextRequest(Request& request, const RequestData& next, HttpCacheRequest* nextRequest) {
@@ -899,17 +1036,27 @@ struct RollbackSnapshot {
     }
 };
 
+static bool CopyInUrl(const char* src, std::string& out) {
+    if (src == nullptr) return false;
+    const ErrnoGuard guard;
+    return CopyGuestString_nid_no_patch(src, 65536, out) == 0;
+}
+
 }
 
 extern "C" {
 
 int APS5_VABI sceHttpCacheEnableCacheInfo(bool enable) {
-    NotImplemented_nid_no_patch(__func__);
+    std::lock_guard lock(Mutex);
+    CacheInfoActive = enable;
+    return 0;
 }
 
 int APS5_VABI sceHttpCacheUnregisterCacheInfoUrl(const char* url) {
     if (url == nullptr) return ErrorInvalidValue;
-    return ErrorCacheInfoDisabled;
+    std::lock_guard lock(Mutex);
+    if (!CacheInfoActive) return ErrorCacheInfoDisabled;
+    return 0;
 }
 
 
@@ -995,12 +1142,6 @@ int APS5_VABI sceHttpCacheInit(std::size_t poolSize) {
     return cacheId;
 }
 
-static bool CopyInUrl(const char* src, std::string& out) {
-    if (src == nullptr) return false;
-    const ErrnoGuard guard;
-    return CopyGuestString_nid_no_patch(src, 65536, out) == 0;
-}
-
 static int ConvertRequest(const HttpCacheRequest& request, RequestData& data, const char* what) {
     if (const int status = ConvertHeaders(request.headerCount, request.headers, data.headers); status != 0) return status;
     if (request.url == nullptr) NotImplemented_nid_no_patch(what);
@@ -1056,6 +1197,7 @@ int APS5_VABI sceHttpCacheRetrieve(std::int32_t requestId, const HttpCacheReques
 }
 
 int APS5_VABI sceHttpCacheRetrieveWithMemoryPool(std::int32_t requestId, const HttpCacheRequest* request, HttpCacheResponse* response, HttpCacheRequest* nextRequest, std::int32_t* result, void* pool, std::size_t* requiredSize, std::size_t poolSize) {
+    const ErrnoGuard guard;
     std::lock_guard lock(Mutex);
     Request* state = FindRequest(requestId);
     if (state == nullptr) return ErrorNotFound;
@@ -1077,8 +1219,37 @@ int APS5_VABI sceHttpCacheRetrieveWithMemoryPool(std::int32_t requestId, const H
     const std::int32_t retrieveResult = RetrieveFor(*state, std::move(data), found, next);
     if (!GuestCopyOut_nid_no_patch(result, &retrieveResult, sizeof(retrieveResult))) return snapshot.Rollback();
     if (retrieveResult != ResultHit && retrieveResult != ResultRevalidate) return 0;
-    if (pool != nullptr && response == nullptr) return ErrorInvalidValue;
-    NotImplemented_nid_no_patch("sceHttpCacheRetrieveWithMemoryPool sizing or filling a pool");
+    if (retrieveResult == ResultHit) {
+        if (!found) return ErrorInvalidValue;
+        std::size_t size = 0;
+        if (!PoolResponseSize(*found, size)) return ErrorInvalidValue;
+        if (pool == nullptr) return GuestCopyOut_nid_no_patch(requiredSize, &size, sizeof(size)) ? 0 : ErrorInvalidValue;
+        if (response == nullptr || poolSize < size) return ErrorInvalidValue;
+        return FillPoolResponse(*found, response, pool, poolSize) ? 0 : ErrorInvalidValue;
+    }
+
+    if (next == nullptr) return ErrorInvalidValue;
+    std::size_t requestSize = 0;
+    if (!PoolRequestSize(*next, requestSize)) return ErrorInvalidValue;
+    const bool includeResponse = found && StaleUsable(found.get());
+    if (pool == nullptr) {
+        std::size_t size = requestSize;
+        if (includeResponse) {
+            std::size_t responseSize = 0;
+            if (!PoolResponseSize(*found, responseSize) || responseSize > std::numeric_limits<std::size_t>::max() - size) return ErrorInvalidValue;
+            size += responseSize;
+        }
+        return GuestCopyOut_nid_no_patch(requiredSize, &size, sizeof(size)) ? 0 : ErrorInvalidValue;
+    }
+    if (nextRequest == nullptr) return ErrorInvalidValue;
+    if (poolSize < requestSize || !FillPoolNextRequest(*next, nextRequest, pool, poolSize, requestSize)) return ErrorInvalidValue;
+    if (!includeResponse) return 0;
+    if (response == nullptr) return ErrorInvalidValue;
+    std::size_t responseSize = 0;
+    if (!PoolResponseSize(*found, responseSize) || responseSize > std::numeric_limits<std::size_t>::max() - requestSize) return ErrorInvalidValue;
+    const std::size_t totalSize = requestSize + responseSize;
+    if (poolSize < totalSize) return ErrorInvalidValue;
+    return FillPoolResponse(*found, response, pool, poolSize, requestSize, false) ? 0 : ErrorInvalidValue;
 }
 
 int APS5_VABI sceHttpCacheRevalidate(std::int32_t requestId, const HttpCacheResponseHeader* header, HttpCacheResponse* response, std::int32_t* result) {
@@ -1108,10 +1279,11 @@ int APS5_VABI sceHttpCacheRevalidateWithMemoryPool(std::int32_t requestId, const
     if (pool == nullptr && requiredSize == nullptr) return ErrorInvalidValue;
     if (header == nullptr) {
         if (result == nullptr) return ErrorInvalidValue;
-        NotImplemented_nid_no_patch("sceHttpCacheRevalidateWithMemoryPool without a response header");
     }
     ResponseData received;
-    if (const int status = MakeResponse(header, received); status != 0) return status;
+    if (header != nullptr) {
+        if (const int status = MakeResponse(header, received); status != 0) return status;
+    }
     if (result == nullptr) return ErrorInvalidValue;
     std::optional<StoreKey> storeKey;
     if (state->hasStore && state->current) storeKey = KeyFor(*state);
@@ -1120,8 +1292,11 @@ int APS5_VABI sceHttpCacheRevalidateWithMemoryPool(std::int32_t requestId, const
     const std::int32_t revalidateResult = Revalidate(*state, received, found);
     if (!GuestCopyOut_nid_no_patch(result, &revalidateResult, sizeof(revalidateResult))) return snapshot.Rollback();
     if (!found) return 0;
-    if (pool != nullptr && response == nullptr) return ErrorInvalidValue;
-    NotImplemented_nid_no_patch("sceHttpCacheRevalidateWithMemoryPool sizing or filling a pool");
+    std::size_t size = 0;
+    if (!PoolResponseSize(*found, size)) return ErrorInvalidValue;
+    if (pool == nullptr) return GuestCopyOut_nid_no_patch(requiredSize, &size, sizeof(size)) ? 0 : snapshot.Rollback();
+    if (response == nullptr || poolSize < size) return ErrorInvalidValue;
+    return FillPoolResponse(*found, response, pool, poolSize) ? 0 : ErrorInvalidValue;
 }
 
 int APS5_VABI sceHttpCacheSetCacheSharing(std::uint8_t enabled) {
@@ -1249,7 +1424,10 @@ int APS5_VABI sceHttpCacheClearAllUserTags(std::int32_t cacheId, const std::int3
 }
 
 int APS5_VABI sceHttpCacheClearCacheInfo(std::int32_t userId) {
-    return ErrorCacheInfoDisabled;
+    std::lock_guard lock(Mutex);
+    if (!CacheInfoActive) return ErrorCacheInfoDisabled;
+    if (userId != SharedUser && !RegisteredUser(userId)) return ErrorInvalidUser;
+    return 0;
 }
 
 int APS5_VABI sceHttpCacheDebugSetUrl() {
@@ -1266,7 +1444,16 @@ int APS5_VABI sceHttpCacheRemoveTag(std::int32_t cacheId, std::int32_t userId, c
     std::lock_guard lock(Mutex);
     if (FindCache(cacheId) == nullptr) return ErrorNotFound;
     if (tag == nullptr || target == nullptr) return ErrorNotFound;
-    NotImplemented_nid_no_patch(__func__);
+    std::string copiedTag;
+    if (CopyTag(tag, copiedTag) != 0) return ErrorInvalidValue;
+    const char* urlPointer = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&urlPointer, static_cast<const std::byte*>(target) + offsetof(HttpCacheRequest, url), sizeof(urlPointer))) return ErrorInvalidValue;
+    if (urlPointer == nullptr) return ErrorInvalidValue;
+    std::string copiedUrl;
+    if (!CopyInUrl(urlPointer, copiedUrl)) return ErrorInvalidValue;
+    for (auto& [key, entry] : Store) {
+        if (key.user == userId && key.url == copiedUrl && entry.tag == copiedTag) entry.tag.clear();
+    }
     return 0;
 }
 

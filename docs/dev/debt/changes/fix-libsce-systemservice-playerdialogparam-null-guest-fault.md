@@ -1,0 +1,5 @@
+# libSceSystemService
+
+## change [sceSystemServiceInitializePlayerDialogParam]
+
+- [sceSystemServiceInitializePlayerDialogParam](../../../core/libs/prx/libSceSystemService/Export.cpp) (libSceSystemService) - a title process is unmeasured, so the field names and the mode/target account fields, whose effects are unmeasured, follow [SharpProspero's struct](https://github.com/SvenGDK/SharpProspero/blob/5dfdb4b0b166e83dc9ae275001afb695f12c7174/src/SharpProspero/Interop/SystemService/SystemService.cs#L637-L655), and the `void` return [its declaration](https://github.com/SvenGDK/SharpProspero/blob/5dfdb4b0b166e83dc9ae275001afb695f12c7174/src/SharpProspero/Interop/SystemService/SystemService.cs#L419-L426); a [prosper](https://github.com/mattias800/prosper/blob/40d95db32efe1ad00106a5b9a84e018fffa9ecff/prosper/tests/data/console_oracle/nethttp.golden.tsv#L46) console run and a PS5 payload process (firmware 11.60) show the same 0x40 bytes (size 0x40, user ID -1 at 0xC, zeros); `rax` held no error code.

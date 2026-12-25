@@ -1,9 +1,13 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/Pkcs7.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +15,7 @@
 #include <ctime>
 #include <limits>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace {
@@ -21,6 +26,12 @@ constexpr int BadObjectHeader = 102;
 constexpr int MallocFailure = 65;
 
 constexpr char DecodeCaller[] = "d2i_SSL_SESSION";
+constexpr char EncodeCaller[] = "i2d_SSL_SESSION";
+
+constexpr int GuestStringTooLong = 63;
+constexpr int GuestStringUnreadable = 14;
+constexpr std::size_t FirstHostnameLimit = 256;
+constexpr std::size_t EncodingLimit = static_cast<std::size_t>(std::numeric_limits<int>::max());
 
 constexpr std::uint64_t SessionAsn1Version = 1;
 constexpr std::uint64_t DefaultSessionTimeout = 3;
@@ -109,6 +120,23 @@ bool EncodePeerCertificate(const void* peerCertificate, std::vector<unsigned cha
     return true;
 }
 
+bool ReadHostname(const char* source, std::string& hostname) {
+    for (std::size_t limit = FirstHostnameLimit; limit <= EncodingLimit; limit *= 2) {
+        const int result = CopyGuestString_nid_no_patch(source, limit, hostname);
+        if (result == 0) return true;
+        if (result == GuestStringUnreadable) GuestFault_nid_no_patch(EncodeCaller);
+        if (result != GuestStringTooLong) return false;
+    }
+    return false;
+}
+
+bool ReadTicket(const LibreSsl3SslSession& session, std::vector<unsigned char>& ticket) {
+    if (session.tlsextTicklen > EncodingLimit) return false;
+    ticket.resize(static_cast<std::size_t>(session.tlsextTicklen));
+    if (!GuestCopyIn_nid_no_patch(ticket.data(), session.tlsextTick, ticket.size())) GuestFault_nid_no_patch(EncodeCaller);
+    return true;
+}
+
 bool EncodeSession(const LibreSsl3SslSession& session, std::vector<unsigned char>& encoded) {
     if (session.sslVersion < 0) return false;
     if (session.masterKeyLength > MasterKeyCapacity) return false;
@@ -143,6 +171,22 @@ bool EncodeSession(const LibreSsl3SslSession& session, std::vector<unsigned char
 
     if (session.verifyResult != 0)
         AppendIntegerElement(content, VerifyResultTag, static_cast<std::uint64_t>(session.verifyResult));
+
+    if (session.tlsextHostname) {
+        std::string hostname;
+        if (!ReadHostname(session.tlsextHostname, hostname)) return false;
+        AppendTaggedOctetString(content, HostnameTag,
+            std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(hostname.data()), hostname.size()));
+    }
+
+    if (session.tlsextTickLifetimeHint != 0)
+        AppendIntegerElement(content, LifetimeTag, session.tlsextTickLifetimeHint);
+
+    if (session.tlsextTick) {
+        std::vector<unsigned char> ticket;
+        if (!ReadTicket(session, ticket)) return false;
+        AppendTaggedOctetString(content, TicketTag, ticket);
+    }
 
     encoded.clear();
     AppendTlv(encoded, SequenceTag, content);
@@ -244,6 +288,34 @@ bool CopyIntoArray(std::span<const unsigned char> source, unsigned char* destina
     return true;
 }
 
+void ReleaseCertificate(void* certificate) {
+    if (!certificate) return;
+    auto* const x509 = static_cast<LibreSsl3X509*>(certificate);
+    const GuestArena::HostWrite write(&x509->references, sizeof(x509->references));
+    if (!write.Open() || !GuestWritable_nid_no_patch(&x509->references, sizeof(x509->references)))
+        GuestFault_nid_no_patch(DecodeCaller);
+    std::atomic_ref<std::int32_t> references(x509->references);
+    if (references.fetch_sub(1, std::memory_order_acq_rel) > 1) return;
+    FreeCertificate_nid_no_patch(x509);
+}
+
+void ReleaseFields(const LibreSsl3SslSession& session) {
+    ReleaseCertificate(session.peerCert);
+    free_nid_postfix(session.tlsextHostname);
+    free_nid_postfix(session.tlsextTick);
+}
+
+void ClearFields(LibreSsl3SslSession& session) {
+    session.peerCert = nullptr;
+    session.tlsextHostname = nullptr;
+    session.tlsextTick = nullptr;
+}
+
+void FreeSession(LibreSsl3SslSession* session) {
+    ReleaseFields(*session);
+    free_nid_postfix(session);
+}
+
 bool DecodeSession(std::span<const unsigned char> input, std::span<const unsigned char>& rest,
     LibreSsl3SslSession& session) {
     Tlv sequence;
@@ -286,11 +358,14 @@ bool DecodeSession(std::span<const unsigned char> input, std::span<const unsigne
     session.timeout = static_cast<std::int64_t>(DefaultSessionTimeout);
     if (timeout != 0) session.timeout = static_cast<std::int64_t>(timeout);
 
-    session.peerCert = nullptr;
     Tlv peerCertificate;
     bool present = false;
     if (!ReadOptional(content, PeerCertificateTag, peerCertificate, present)) return false;
-    if (present) NotImplemented_nid_no_patch(DecodeCaller);
+    if (present) {
+        std::span<const unsigned char> certificate = peerCertificate.content;
+        session.peerCert = DecodeCertificate_nid_no_patch(certificate);
+        if (!session.peerCert) return false;
+    }
 
     session.sidCtxLength = 0;
     std::span<const unsigned char> sessionIdContext;
@@ -307,15 +382,30 @@ bool DecodeSession(std::span<const unsigned char> input, std::span<const unsigne
 
     std::span<const unsigned char> hostname;
     if (!ReadOptionalOctets(content, HostnameTag, hostname, present)) return false;
-    if (present) NotImplemented_nid_no_patch(DecodeCaller);
+    if (present) {
+        if (std::find(hostname.begin(), hostname.end(), 0) != hostname.end()) return false;
+        auto* copy = static_cast<char*>(malloc_nid_postfix(hostname.size() + 1));
+        if (!copy) return false;
+        if (!hostname.empty()) std::memcpy(copy, hostname.data(), hostname.size());
+        copy[hostname.size()] = '\0';
+        session.tlsextHostname = copy;
+    }
 
     std::uint64_t lifetime = 0;
     if (!ReadOptionalInteger(content, LifetimeTag, lifetime, 0)) return false;
-    if (lifetime != 0) NotImplemented_nid_no_patch(DecodeCaller);
+    if (lifetime > std::numeric_limits<std::uint32_t>::max()) return false;
+    session.tlsextTickLifetimeHint = static_cast<std::uint32_t>(lifetime);
 
     std::span<const unsigned char> ticket;
     if (!ReadOptionalOctets(content, TicketTag, ticket, present)) return false;
-    if (present) NotImplemented_nid_no_patch(DecodeCaller);
+    if (present) session.tlsextTicklen = 0;
+    if (present && !ticket.empty()) {
+        auto* copy = static_cast<unsigned char*>(malloc_nid_postfix(ticket.size()));
+        if (!copy) return false;
+        std::memcpy(copy, ticket.data(), ticket.size());
+        session.tlsextTick = copy;
+        session.tlsextTicklen = ticket.size();
+    }
 
     rest = input;
     return true;
@@ -378,21 +468,31 @@ LibreSsl3SslSession* APS5_VABI d2i_SSL_SESSION_nid_postfix(
 
     LibreSsl3SslSession session{};
     if (existing) {
-        if (!GuestCopyIn_nid_no_patch(&session, existing, sizeof(session))) NotImplemented_nid_no_patch(__func__);
+        if (!GuestCopyIn_nid_no_patch(&session, existing, sizeof(session))) GuestFault_nid_no_patch(__func__);
     } else {
         session.references = 1;
     }
+    const LibreSsl3SslSession previous = session;
+    ClearFields(session);
 
     std::span<const unsigned char> remaining(start, static_cast<std::size_t>(length));
     std::span<const unsigned char> rest;
-    if (!DecodeSession(remaining, rest, session)) return nullptr;
+    if (!DecodeSession(remaining, rest, session)) {
+        ReleaseFields(session);
+        return nullptr;
+    }
 
     LibreSsl3SslSession* decoded = existing;
     if (decoded) {
-        if (!GuestCopyOut_nid_no_patch(decoded, &session, sizeof(session))) NotImplemented_nid_no_patch(__func__);
+        if (!GuestCopyOut_nid_no_patch(decoded, &session, sizeof(session))) {
+            ReleaseFields(session);
+            GuestFault_nid_no_patch(__func__);
+        }
+        ReleaseFields(previous);
     } else {
         decoded = static_cast<LibreSsl3SslSession*>(calloc_nid_postfix(1, sizeof(LibreSsl3SslSession)));
         if (!decoded) {
+            ReleaseFields(session);
             PutError(MallocFailure);
             return nullptr;
         }
@@ -401,14 +501,39 @@ LibreSsl3SslSession* APS5_VABI d2i_SSL_SESSION_nid_postfix(
 
     const auto* end = start + (static_cast<std::size_t>(length) - rest.size());
     if (!GuestCopyOut_nid_no_patch(input, &end, sizeof(end))) {
-        if (!existing) free_nid_postfix(decoded);
-        NotImplemented_nid_no_patch(__func__);
+        if (!existing) FreeSession(decoded);
+        GuestFault_nid_no_patch(__func__);
     }
     if (output && !GuestCopyOut_nid_no_patch(output, &decoded, sizeof(decoded))) {
-        if (!existing) free_nid_postfix(decoded);
-        NotImplemented_nid_no_patch(__func__);
+        if (!existing) FreeSession(decoded);
+        GuestFault_nid_no_patch(__func__);
     }
     return decoded;
+}
+
+void APS5_VABI SSL_SESSION_free_nid_disambig1_nid_postfix(LibreSsl3SslSession* session) {
+    if (!session) return;
+    {
+        const GuestArena::HostWrite write(&session->references, sizeof(session->references));
+        if (!write.Open() || !GuestWritable_nid_no_patch(&session->references, sizeof(session->references)))
+            GuestFault_nid_no_patch(__func__);
+        std::atomic_ref<std::int32_t> references(session->references);
+        if (references.fetch_sub(1, std::memory_order_acq_rel) > 1) return;
+    }
+    void* peerCertificate = nullptr;
+    char* tlsextHostname = nullptr;
+    unsigned char* tlsextTick = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&peerCertificate, &session->peerCert, sizeof(peerCertificate)) ||
+        !GuestCopyIn_nid_no_patch(&tlsextHostname, &session->tlsextHostname, sizeof(tlsextHostname)) ||
+        !GuestCopyIn_nid_no_patch(&tlsextTick, &session->tlsextTick, sizeof(tlsextTick)))
+        GuestFault_nid_no_patch(__func__);
+    ReleaseCertificate(peerCertificate);
+    free_nid_postfix(tlsextHostname);
+    free_nid_postfix(tlsextTick);
+    if (!GuestWritable_nid_no_patch(session, sizeof(*session))) GuestFault_nid_no_patch(__func__);
+    auto* const bytes = reinterpret_cast<volatile unsigned char*>(session);
+    for (std::size_t i = 0; i < sizeof(*session); ++i) bytes[i] = 0;
+    free_nid_postfix(session);
 }
 
 }

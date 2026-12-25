@@ -61,10 +61,15 @@ static void LongDirectory(const std::filesystem::path& host) {
     longTree.clear();
 }
 #endif
-int main() {
+int main(int argc, char** argv) {
     const std::array<void*, 10> api{reinterpret_cast<void*>(&Allocate), reinterpret_cast<void*>(&Release), reinterpret_cast<void*>(&Unused),
         reinterpret_cast<void*>(&Unused), reinterpret_cast<void*>(&Unused), reinterpret_cast<void*>(&Unused), reinterpret_cast<void*>(&Unused)};
     ApplicationHeapRegister_nid_no_patch(api.data());
+    if (argc == 2 && std::strcmp(argv[1], "--root-only") == 0) {
+        char path[1024];
+        Require(getcwd_nid_postfix(path, sizeof(path)) == path && std::strcmp(path, "/") == 0);
+        return 0;
+    }
     const auto host = std::filesystem::canonical(std::filesystem::current_path());
     char path[1024];
     Require(getcwd_nid_postfix(path, sizeof(path)) == path && std::strcmp(path, "/") == 0);

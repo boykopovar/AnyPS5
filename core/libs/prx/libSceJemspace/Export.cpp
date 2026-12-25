@@ -5,14 +5,21 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <jemalloc/jemalloc.h>
+#include <limits>
+#include <memory>
 #include <mutex>
 
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+
+extern "C" bool JemspaceUnmapPages_nid_no_patch(void* address, std::size_t bytes);
+
 namespace {
 struct Space {
     extent_hooks_t hooks;
@@ -27,6 +34,17 @@ struct Space {
 };
 static_assert(sizeof(Space) == 152);
 static_assert(offsetof(Space, limit) == 104);
+static_assert(offsetof(Space, arena) == 144);
+static_assert(offsetof(Space, flags) == 148);
+bool CopyGuestIn(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return copied;
+}
+bool ReadArena(const void* space, unsigned& arena) {
+    return CopyGuestIn(&arena, static_cast<const std::byte*>(space) + offsetof(Space, arena), sizeof(arena));
+}
 struct StatsOutput {
     StatsWriter write;
     void* opaque;
@@ -40,17 +58,20 @@ void Peaks(Space& s) {
     s.peakCommitted = std::max(s.peakCommitted, s.committed);
     s.peakReserved = std::max(s.peakReserved, s.reserved);
 }
+bool CanCommit(const Space& s, std::size_t bytes) {
+    const auto limit = s.limit ? s.limit : std::numeric_limits<std::uint64_t>::max();
+    return s.committed <= limit && bytes <= limit - s.committed;
+}
 void* Map(Space& s, void* address, std::size_t bytes, std::size_t alignment) {
     void* p = address;
     if (sceKernelMapNamedFlexibleMemory(&p, bytes, 2, address ? 16 : 0, s.name.data()) != 0) {
         return nullptr;
     }
     if ((address && p == address) ||
-        (!address && (alignment == 0 || (reinterpret_cast<std::uintptr_t>(p) & (alignment - 1)) == 0))) {
+        (!address && p && (alignment == 0 || (reinterpret_cast<std::uintptr_t>(p) & (alignment - 1)) == 0))) {
         return p;
     }
-    sceKernelMunmap(reinterpret_cast<std::uintptr_t>(p), bytes);
-    if (address) {
+    if ((p && JemspaceUnmapPages_nid_no_patch(p, bytes)) || address) {
         return nullptr;
     }
     void* reserved = nullptr;
@@ -58,21 +79,27 @@ void* Map(Space& s, void* address, std::size_t bytes, std::size_t alignment) {
         return nullptr;
     }
     void* mapped = reserved;
-    if (sceKernelMapNamedFlexibleMemory(&mapped, bytes, 2, 16, s.name.data()) != 0) {
-        mapped = reinterpret_cast<void*>(-1);
+    if (sceKernelMapNamedFlexibleMemory(&mapped, bytes, 2, 16, s.name.data()) == 0) {
+        if (mapped == reserved) {
+            return mapped;
+        }
+        if (mapped) {
+            JemspaceUnmapPages_nid_no_patch(mapped, bytes);
+        }
     }
-    if (mapped == reinterpret_cast<void*>(-1)) {
-        sceKernelMunmap(reinterpret_cast<std::uintptr_t>(reserved), bytes);
-        return nullptr;
-    }
-    return mapped;
+    JemspaceUnmapPages_nid_no_patch(reserved, bytes);
+    return nullptr;
 }
 void* AllocateExtent(extent_hooks_t* h, void* address, std::size_t bytes, std::size_t alignment, bool* zero,
                      bool* commit, unsigned) {
     auto& s = *reinterpret_cast<Space*>(h);
-    bytes = (bytes + 16383) & ~std::size_t(16383);
+    constexpr std::size_t pageMask = 16383;
+    if (bytes > std::numeric_limits<std::size_t>::max() - pageMask) {
+        return nullptr;
+    }
+    bytes = (bytes + pageMask) & ~pageMask;
     if (*commit) {
-        if (s.limit && bytes + s.committed > s.limit) {
+        if (!CanCommit(s, bytes)) {
             return nullptr;
         }
         void* p = Map(s, address, bytes, alignment);
@@ -90,7 +117,9 @@ void* AllocateExtent(extent_hooks_t* h, void* address, std::size_t bytes, std::s
         return nullptr;
     }
     if (address && p != address) {
-        sceKernelMunmap(reinterpret_cast<std::uintptr_t>(p), bytes);
+        if (p) {
+            JemspaceUnmapPages_nid_no_patch(p, bytes);
+        }
         return nullptr;
     }
     if (p) {
@@ -101,21 +130,23 @@ void* AllocateExtent(extent_hooks_t* h, void* address, std::size_t bytes, std::s
 }
 bool DeallocateExtent(extent_hooks_t* h, void* address, std::size_t bytes, bool committed, unsigned) {
     auto& s = *reinterpret_cast<Space*>(h);
-    if (sceKernelMunmap(reinterpret_cast<std::uintptr_t>(address), bytes) == 0) {
-        s.reserved -= bytes;
-        if (committed) {
-            s.committed -= bytes;
-        }
-        Peaks(s);
+    if (sceKernelMunmap(reinterpret_cast<std::uintptr_t>(address), bytes) != 0) {
+        return true;
+    }
+    s.reserved -= bytes;
+    if (committed) {
+        s.committed -= bytes;
     }
     return false;
 }
 void DestroyExtent(extent_hooks_t* h, void* address, std::size_t bytes, bool committed, unsigned arena) {
-    DeallocateExtent(h, address, bytes, committed, arena);
+    if (DeallocateExtent(h, address, bytes, committed, arena)) {
+        std::fprintf(stderr, "Jemspace extent release failed while destroying arena %u\n", arena);
+    }
 }
 bool CommitExtent(extent_hooks_t* h, void* address, std::size_t, std::size_t offset, std::size_t bytes, unsigned) {
     auto& s = *reinterpret_cast<Space*>(h);
-    if (!Map(s, static_cast<std::byte*>(address) + offset, bytes, 0)) {
+    if (!CanCommit(s, bytes) || !Map(s, static_cast<std::byte*>(address) + offset, bytes, 0)) {
         return true;
     }
     s.committed += bytes;
@@ -131,7 +162,7 @@ bool DecommitExtent(extent_hooks_t* h, void* address, std::size_t, std::size_t o
     }
     if (p != expected) {
         if (p) {
-            sceKernelMunmap(reinterpret_cast<std::uintptr_t>(p), bytes);
+            JemspaceUnmapPages_nid_no_patch(p, bytes);
         }
         return true;
     }
@@ -139,38 +170,48 @@ bool DecommitExtent(extent_hooks_t* h, void* address, std::size_t, std::size_t o
     Peaks(s);
     return false;
 }
-bool PurgeExtent(extent_hooks_t* h, void* address, std::size_t, std::size_t offset, std::size_t bytes, unsigned) {
-    auto& s = *reinterpret_cast<Space*>(h);
-    if (sceKernelMunmap(reinterpret_cast<std::uintptr_t>(static_cast<std::byte*>(address) + offset), bytes) != 0) {
-        return true;
-    }
-    s.committed -= bytes;
-    s.reserved -= bytes;
-    Peaks(s);
-    return false;
-}
-bool RejectPurge(extent_hooks_t*, void*, std::size_t, std::size_t, std::size_t, unsigned) {
-    return true;
-}
 extent_hooks_t Hooks() {
     return {AllocateExtent, DeallocateExtent, DestroyExtent, CommitExtent, DecommitExtent,
-            PurgeExtent,    RejectPurge,      nullptr,       nullptr};
+            nullptr,        nullptr,          nullptr,       nullptr};
 }
-int Flags(void* space) {
-    return space ? static_cast<Space*>(space)->flags : 0;
+int Flags(void* space, const char* function) {
+    if (!space) {
+        return 0;
+    }
+    unsigned flags = 0;
+    if (!CopyGuestIn(&flags, static_cast<const std::byte*>(space) + offsetof(Space, flags), sizeof(flags))) {
+        GuestFault_nid_no_patch(function);
+    }
+    return static_cast<int>(flags);
 }
 int Alignment(std::size_t a) {
     const auto m = a - 1;
     return m ? std::countr_zero(m) + 1 : 0;
 }
+struct JemspaceDeleter {
+    void operator()(void* allocation) const {
+        anyps5_jemspace_free(allocation);
+    }
+};
 }
 extern "C" {
 void* APS5_VABI sceJemspaceCreate(const char* name, std::size_t limit, unsigned flags) {
-    std::lock_guard lock(apiMutex);
     if (flags) {
         std::fwrite("sceJemspaceCreate(): flags must be 0\n", 37, 1, stderr);
         return nullptr;
     }
+    char copiedName[32] = {};
+    if (name) {
+        for (std::size_t index = 0;; ++index) {
+            if (reinterpret_cast<std::uintptr_t>(name) > std::numeric_limits<std::uintptr_t>::max() - index)
+                GuestFault_nid_no_patch(__func__);
+            char byte = 0;
+            if (!GuestCopyIn_nid_no_patch(&byte, name + index, 1)) GuestFault_nid_no_patch(__func__);
+            if (index < sizeof(copiedName) - 1) copiedName[index] = byte;
+            if (byte == '\0') break;
+        }
+    }
+    std::lock_guard lock(apiMutex);
     auto* s = static_cast<Space*>(malloc_nid_postfix(sizeof(Space)));
     if (!s) {
         std::fputs("sceJemspaceCreate(): Failed to allocate memory\n", stderr);
@@ -178,10 +219,7 @@ void* APS5_VABI sceJemspaceCreate(const char* name, std::size_t limit, unsigned 
     }
     s->hooks = Hooks();
     s->name.fill(0);
-    if (name) {
-        const auto n = std::min<std::size_t>(std::strlen(name), 31);
-        std::memcpy(s->name.data(), name, n);
-    }
+    std::memcpy(s->name.data(), copiedName, sizeof(copiedName) - 1);
     s->limit = limit;
     s->committed = 0;
     s->reserved = 0;
@@ -203,19 +241,24 @@ int APS5_VABI sceJemspaceDestroy(void* p) {
     if (!p) {
         return 22;
     }
+    unsigned arena = 0;
+    if (!ReadArena(p, arena)) {
+        GuestFault_nid_no_patch(__func__);
+    }
     auto* s = static_cast<Space*>(p);
     char command[64];
-    std::snprintf(command, sizeof(command), "arena.%u.destroy", s->arena);
+    std::snprintf(command, sizeof(command), "arena.%u.destroy", arena);
     const int error = anyps5_jemspace_mallctl(command, nullptr, nullptr, nullptr, 0);
     if (error) {
         std::fprintf(stderr, "jemallctl() with arenas.destroy failed. error = %s\n", std::strerror(error));
+        return 0;
     }
     free_nid_postfix(s);
     return 0;
 }
 void* APS5_VABI sceJemspaceMalloc(void* p, std::size_t size) {
     std::lock_guard lock(apiMutex);
-    return anyps5_jemspace_mallocx(size, Flags(p));
+    return anyps5_jemspace_mallocx(size, Flags(p, __func__));
 }
 int APS5_VABI sceJemspaceFree(void*, void* allocation) {
     std::lock_guard lock(apiMutex);
@@ -224,20 +267,20 @@ int APS5_VABI sceJemspaceFree(void*, void* allocation) {
 }
 void* APS5_VABI sceJemspaceCalloc(void* p, std::size_t count, std::size_t size) {
     std::lock_guard lock(apiMutex);
-    return anyps5_jemspace_mallocx(count * size, Flags(p) | MALLOCX_ZERO);
+    return anyps5_jemspace_mallocx(count * size, Flags(p, __func__) | MALLOCX_ZERO);
 }
 void* APS5_VABI sceJemspaceMemalign(void* p, std::size_t alignment, std::size_t size) {
     std::lock_guard lock(apiMutex);
-    return anyps5_jemspace_mallocx(size, Flags(p) | Alignment(alignment));
+    return anyps5_jemspace_mallocx(size, Flags(p, __func__) | Alignment(alignment));
 }
 void* APS5_VABI sceJemspaceRealloc(void* p, void* allocation, std::size_t size) {
     std::lock_guard lock(apiMutex);
-    const auto flags = Flags(p);
+    const auto flags = Flags(p, __func__);
     return allocation ? anyps5_jemspace_rallocx(allocation, size, flags) : anyps5_jemspace_mallocx(size, flags);
 }
 void* APS5_VABI sceJemspaceReallocalign(void* p, void* allocation, std::size_t alignment, std::size_t size) {
     std::lock_guard lock(apiMutex);
-    const auto flags = Flags(p) | Alignment(alignment);
+    const auto flags = Flags(p, __func__) | Alignment(alignment);
     return allocation ? anyps5_jemspace_rallocx(allocation, size, flags) : anyps5_jemspace_mallocx(size, flags);
 }
 int APS5_VABI sceJemspacePosixMemalign(void* p, void** allocation, std::size_t alignment, std::size_t size) {
@@ -245,11 +288,19 @@ int APS5_VABI sceJemspacePosixMemalign(void* p, void** allocation, std::size_t a
     if (!std::has_single_bit(alignment)) {
         return 22;
     }
-    void* value = anyps5_jemspace_mallocx(size, Flags(p) | Alignment(alignment));
-    if (!value) {
+    std::unique_ptr<void, JemspaceDeleter> owner(anyps5_jemspace_mallocx(size, Flags(p, __func__) | Alignment(alignment)));
+    if (!owner) {
         return 12;
     }
-    *allocation = value;
+    const int savedErrno = errno;
+    void* value = owner.get();
+    const bool stored = GuestCopyOut_nid_no_patch(allocation, &value, sizeof(value));
+    errno = savedErrno;
+    if (!stored) {
+        owner.reset();
+        GuestFault_nid_no_patch(__func__);
+    }
+    owner.release();
     return 0;
 }
 std::size_t APS5_VABI sceJemspaceMallocUsableSize(const void* allocation) {
@@ -259,7 +310,11 @@ std::size_t APS5_VABI sceJemspaceMallocUsableSize(const void* allocation) {
 int APS5_VABI sceJemspacePurge(void* p) {
     std::lock_guard lock(apiMutex);
     char command[64];
-    std::snprintf(command, sizeof(command), "arena.%u.purge", p ? static_cast<Space*>(p)->arena : 4096U);
+    unsigned arena = 4096U;
+    if (p && !ReadArena(p, arena)) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    std::snprintf(command, sizeof(command), "arena.%u.purge", arena);
     const int error = anyps5_jemspace_mallctl(command, nullptr, nullptr, nullptr, 0);
     if (error) {
         std::fprintf(stderr, "jemallctl() with arenas.purge failed. error = %s\n", std::strerror(error));
@@ -279,9 +334,11 @@ void APS5_VABI sceJemspaceGetStats(const void* p, void* stats) {
     if (!p || !stats) {
         return;
     }
-    const auto* source = static_cast<const std::byte*>(p) + 104;
-    auto* dest = static_cast<std::byte*>(stats);
-    std::memmove(dest, source, 32);
-    std::memmove(dest + 32, source + 32, 8);
+    std::byte first[32];
+    std::byte second[8];
+    if (!CopyGuestIn(first, static_cast<const std::byte*>(p) + 104, sizeof(first))) GuestFault_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(stats, first, sizeof(first))) GuestFault_nid_no_patch(__func__);
+    if (!CopyGuestIn(second, static_cast<const std::byte*>(p) + 136, sizeof(second))) GuestFault_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(static_cast<std::byte*>(stats) + 32, second, sizeof(second))) GuestFault_nid_no_patch(__func__);
 }
 }

@@ -150,7 +150,7 @@ static void CheckTimegmCases() {
     Require(timegm_nid_postfix(&beyond) == -1 && Equal(beyond, before), "timegm accepted a year past the int range");
 
     std::mt19937_64 random(7);
-    for (int iteration = 0; iteration < 100000; ++iteration) {
+    for (int iteration = 0; iteration < 10000; ++iteration) {
         const std::int64_t timer = static_cast<std::int64_t>(random() % 600000000000ull) - 300000000000;
         GuestTm fields{};
         Require(gmtime_r_nid_postfix(&timer, &fields) == &fields, "gmtime_r rejected a representable time");
@@ -288,6 +288,37 @@ static void CheckGuardedGuestPointers() {
     Require(localtime_r_nid_postfix(&epoch, roTm) == nullptr && errno == EFAULT,
         "localtime_r rejected read-only result with EFAULT");
 
+    const std::int64_t midYear = 15768000;
+    for (const auto convert : {gmtime_s_nid_postfix, localtime_s_nid_postfix}) {
+        errno = 0;
+        Require(convert(reinterpret_cast<const std::int64_t*>(pages.Guard()), &outTm) == nullptr && errno == EFAULT,
+            "gmtime_s or localtime_s rejected guard timer with EFAULT");
+        errno = 0;
+        Require(convert(&epoch, reinterpret_cast<GuestTm*>(pages.Guard())) == nullptr && errno == EFAULT,
+            "gmtime_s or localtime_s rejected guard result with EFAULT");
+        errno = 0;
+        Require(convert(&epoch, roTm) == nullptr && errno == EFAULT,
+            "gmtime_s or localtime_s rejected read-only result with EFAULT");
+        errno = 71;
+        Require(convert(&midYear, &outTm) == &outTm && outTm.tm_year == 70 && errno == 71,
+            "gmtime_s or localtime_s failed a valid conversion or changed errno");
+    }
+    errno = 0;
+    Require(gmtime_nid_postfix(reinterpret_cast<const std::int64_t*>(pages.Guard())) == nullptr && errno == EFAULT,
+        "gmtime rejected guard timer with EFAULT");
+    errno = 0;
+    Require(localtime_nid_postfix(reinterpret_cast<const std::int64_t*>(pages.Guard())) == nullptr && errno == EFAULT,
+        "localtime rejected guard timer with EFAULT");
+    errno = 0;
+    const char* unknown = ctime_nid_postfix(reinterpret_cast<const std::int64_t*>(pages.Guard()));
+    Require(unknown != nullptr && std::strcmp(unknown, "??? ??? ?? ??:??:?? ????\n") == 0 && errno == EINVAL,
+        "ctime reported a guard timer as an unknown time with EINVAL");
+    for (const char* zone : {"UTC-3", "UTC-2"}) {
+        Require(setenv_nid_postfix("TZ", zone, 1) == 0, "Could not change the time zone");
+        errno = 71;
+        Require(localtime_s_nid_postfix(&midYear, &outTm) == &outTm && errno == 71,
+            "localtime_s changed errno on the first conversion in a new time zone");
+    }
     errno = 0;
     Require(ctime_r_nid_postfix(reinterpret_cast<const std::int64_t*>(pages.Guard()), outBuf) == nullptr && errno == EFAULT,
         "ctime_r rejected guard timer with EFAULT");

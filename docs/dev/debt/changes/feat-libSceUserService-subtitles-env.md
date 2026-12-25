@@ -1,0 +1,5 @@
+# libSceUserService
+
+## change [sceUserServiceGetGamePresets]
+
+- [sceUserServiceGetGamePresets](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - system-wide game presets (difficulty, view inversion, subtitles, audio language) of a user's profile are unmeasured and not modelled, so all fields are reported as 0 ("not specified") allowing titles to use their defaults, including `display_sub_titles` when `ANYPS5_SUBTITLES` is unset or empty. Setting `ANYPS5_SUBTITLES=on` reports 2 (show them) and `ANYPS5_SUBTITLES=off` reports 1 (hide them). The values 1 and 2 are read from the disassembly of a native PS5 title that maps 1 to its subtitles-off setting and 2 to its subtitles-on setting and keeps its own default for 0; the console's own encoding is not measured. PS5 firmware 13.42 disassembly verifies that checking a null presets pointer (returning 0x80960005, USER_SERVICE_ERROR_INVALID_ARGUMENT) precedes any user login check before dispatching IPC 0x30026; returning 0x80960009 (USER_SERVICE_ERROR_NOT_LOGGED_IN) for an unlogged user with a valid presets pointer is assumed from the service.

@@ -15,8 +15,10 @@
 #include <fstream>
 #include <limits>
 #include <source_location>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -31,6 +33,7 @@ constexpr int Ebadf = 9;
 constexpr int Efault = 14;
 constexpr int Eexist = 17;
 constexpr int Einval = 22;
+constexpr int Enfile = 23;
 constexpr int Eagain = 35;
 constexpr int Emsgsize = 40;
 constexpr int Etimedout = 60;
@@ -366,6 +369,34 @@ void ConcurrentSetattr() {
     Require(close_nid_postfix(queue) == 0 && kmq_unlink_nid_postfix(name.c_str()) == 0);
 }
 
+void QueueLimit() {
+    const auto base = Name("limit");
+    std::vector<int> queues;
+    for (int i = 0; i < 100; ++i) {
+        const auto name = base + "-" + std::to_string(i);
+        queues.push_back(kmq_open_nid_postfix(name.c_str(), ORdwr | OCreat, 0600, nullptr));
+        Require(queues.back() >= 0);
+    }
+    const auto first = base + "-0";
+    const auto extra = base + "-x";
+    Require(kmq_open_nid_postfix(extra.c_str(), ORdwr | OCreat, 0600, nullptr) == -1 && Error() == Enfile);
+    Require(kmq_open_nid_postfix(extra.c_str(), ORdwr | OCreat | OExcl, 0600, nullptr) == -1 && Error() == Enfile);
+    const int again = kmq_open_nid_postfix(first.c_str(), ORdwr | OCreat, 0600, nullptr);
+    Require(again >= 0 && close_nid_postfix(again) == 0);
+    Require(kmq_unlink_nid_postfix(first.c_str()) == 0);
+    Require(kmq_open_nid_postfix(extra.c_str(), ORdwr | OCreat, 0600, nullptr) == -1 && Error() == Enfile);
+    Require(close_nid_postfix(queues[0]) == 0);
+    const int created = kmq_open_nid_postfix(extra.c_str(), ORdwr | OCreat, 0600, nullptr);
+    Require(created >= 0 && close_nid_postfix(created) == 0 && kmq_unlink_nid_postfix(extra.c_str()) == 0);
+    for (int i = 1; i < 100; ++i) {
+        const auto name = base + "-" + std::to_string(i);
+        Require(close_nid_postfix(queues[i]) == 0 && kmq_unlink_nid_postfix(name.c_str()) == 0);
+    }
+    const auto fresh = Name("limitfresh");
+    const int last = kmq_open_nid_postfix(fresh.c_str(), ORdwr | OCreat, 0600, nullptr);
+    Require(last >= 0 && close_nid_postfix(last) == 0 && kmq_unlink_nid_postfix(fresh.c_str()) == 0);
+}
+
 class UnreadablePage {
 public:
     UnreadablePage() {
@@ -454,6 +485,34 @@ void BadPointers() {
     Require(close_nid_postfix(queue) == 0 && kmq_unlink_nid_postfix(name.c_str()) == 0);
 }
 
+#ifdef _WIN32
+template <typename TCall>
+bool ThrowsWith(TCall call, const std::string& prefix) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).rfind(prefix, 0) == 0;
+    }
+    return false;
+}
+
+void RequireNonblockingUnimplemented(int descriptor) {
+    int enable = 1;
+    Require(ThrowsWith([descriptor] { fcntl_nid_postfix(descriptor, 4, ONonblock); }, "fcntl: changing O_NONBLOCK on a character device is not implemented"));
+    Require(ThrowsWith([descriptor, &enable] { ioctl_nid_postfix(descriptor, 0x8004667e, &enable); }, "ioctl: changing O_NONBLOCK on a character device is not implemented"));
+}
+
+void DescriptorNonblockingUnimplemented() {
+    const auto name = Name("nonblocking");
+    const int queue = kmq_open_nid_postfix(name.c_str(), ORdwr | OCreat, 0600, nullptr);
+    Require(queue >= 0);
+    const int copy = dup_nid_postfix(queue);
+    Require(copy >= 0);
+    RequireNonblockingUnimplemented(queue);
+    RequireNonblockingUnimplemented(copy);
+    Require(close_nid_postfix(copy) == 0 && close_nid_postfix(queue) == 0 && kmq_unlink_nid_postfix(name.c_str()) == 0);
+}
+#endif
 }
 
 int main() {
@@ -469,6 +528,10 @@ int main() {
     NullBuffer();
     FarDeadline();
     ConcurrentSetattr();
+    QueueLimit();
+#ifdef _WIN32
+    DescriptorNonblockingUnimplemented();
+#endif
     std::puts("message queues passed");
     return 0;
 }

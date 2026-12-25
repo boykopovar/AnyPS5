@@ -39,6 +39,7 @@ ROOT_TAGS = {
 }
 CLWB_TRAILING = bytes.fromhex("66 0f ae 37 c3")
 EXTRQ_ENTRY = bytes.fromhex("66 0f 78 c0 07 03 c3")
+RIP_REL_JMP_ENTRY = bytes.fromhex("ff 25 1a 00 00 00")
 TRAILING_DATA = b"\x5c" * 32 + b"\x36" * 32 + bytes.fromhex("66 0f 78 c0 07 03")
 LATER_FUNCTION = 0x300
 RED_ZONE_LEAF = bytes.fromhex("53 41 56 41 57 48 89 7c 24 f0 48 8b 04 24 48 8b 44 24 08 41 5f 41 5e 5b c3")
@@ -238,6 +239,22 @@ def trailing_flush_fixture():
     return image, plt
 
 
+def root_rip_relative_jmp_after_code_fixture(root_tags):
+    image, plt = fixture(plt_at=PLT_BEFORE_CODE)
+    root = FUNCTION + FUNCTION_SIZE
+    image[root:root + 0x30] = b"\x90" * 0x30
+    image[root:root + len(RIP_REL_JMP_ENTRY)] = RIP_REL_JMP_ENTRY
+    image[root + 0x20:root + 0x20 + len(TRAILING_DATA)] = TRAILING_DATA
+    struct.pack_into("<Q", image, ROOT_ARRAY, root)
+    tags = root_tags(root)
+    count = struct.unpack_from("<Q", image, 120 + 32)[0] // 16
+    for index, tag in enumerate(tags + [(0, 0)]):
+        struct.pack_into("<qQ", image, 0x400 + (count - 1 + index) * 16, *tag)
+    size = (count + len(tags)) * 16
+    struct.pack_into("<QQ", image, 120 + 32, size, size)
+    return image, plt
+
+
 def root_extrq_after_code_fixture(root_tags):
     image, plt = fixture(plt_at=PLT_BEFORE_CODE)
     root = FUNCTION + FUNCTION_SIZE
@@ -322,6 +339,9 @@ def main():
                 run(relinker, work, name, root_extrq_after_code_fixture(root_tags), flags=flags)
                 output = (work / (name + ".out")).read_bytes()
                 assert EXTRQ_ENTRY not in output and UNDECODABLE in output, name
+            name = "sce-fini-rip-rel-jmp-after-code-" + system
+            run(relinker, work, name, root_rip_relative_jmp_after_code_fixture(ROOT_TAGS["fini"]), flags=flags)
+            assert TRAILING_DATA in (work / (name + ".out")).read_bytes(), name
             for name, sce_block in (("sce", True), ("sysv", False)):
                 built = fixture(sce_block=sce_block, gap_embedded_data=True)
                 run(relinker, work, name + "-gap-embedded-data-" + system, built, flags=flags)

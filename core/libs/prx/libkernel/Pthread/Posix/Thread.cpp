@@ -15,6 +15,7 @@
 #include "../include/Pthread.hpp"
 #include "Common.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include <atomic>
 #include <mutex>
 #include <cstring>
@@ -271,10 +272,14 @@ void APS5_VABI pthread_exit_nid_postfix(void* value) {
 
 int APS5_VABI scePthreadGetschedparam(Pthread thread, int* policy, KernelSchedParam* param) {
     if (!policy || !param) return SCE_KERNEL_ERROR_EINVAL;
-    const auto live = LockLiveGuestThread(thread);
-    if (!live) return SCE_KERNEL_ERROR_ESRCH;
-    const int currentPolicy = thread->schedPolicy.load(std::memory_order_relaxed);
-    const KernelSchedParam current{thread->priority.load(std::memory_order_relaxed)};
+    int currentPolicy = 0;
+    KernelSchedParam current{};
+    {
+        const auto live = LockLiveGuestThread(thread);
+        if (!live) return SCE_KERNEL_ERROR_ESRCH;
+        currentPolicy = thread->schedPolicy.load(std::memory_order_relaxed);
+        current.sched_priority = thread->priority.load(std::memory_order_relaxed);
+    }
     if (!GuestCopyOut_nid_no_patch(param, &current, sizeof(current)) ||
         !GuestCopyOut_nid_no_patch(policy, &currentPolicy, sizeof(currentPolicy)))
         return SCE_KERNEL_ERROR_EFAULT;
@@ -291,17 +296,18 @@ int APS5_VABI scePthreadSetschedparam(Pthread thread, int policy, const KernelSc
     if (!live) return SCE_KERNEL_ERROR_ESRCH;
     thread->schedPolicy.store(policy, std::memory_order_relaxed);
     thread->priority.store(requested.sched_priority, std::memory_order_relaxed);
+    ApplyHostThreadPriority(thread, requested.sched_priority);
     return 0;
 }
 
 int APS5_VABI pthread_getschedparam_nid_postfix(Pthread thread, int* policy, KernelSchedParam* param) {
-    if (!policy || !param) return PosixThread::GUEST_EINVAL;
+    if (!thread || !policy || !param) return PosixThread::GUEST_EINVAL;
     int currentPolicy = 0;
     KernelSchedParam currentParam{};
     if (const int error = PosixThread::ToErrno(scePthreadGetschedparam(thread, &currentPolicy, &currentParam))) return error;
     if (!GuestCopyOut_nid_no_patch(policy, &currentPolicy, sizeof(currentPolicy)) ||
         !GuestCopyOut_nid_no_patch(param, &currentParam, sizeof(currentParam)))
-        return PosixThread::GUEST_EFAULT;
+        GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -315,13 +321,9 @@ static std::unique_lock<std::mutex> SchedTarget(int pid, Pthread& thread, const 
         thread = scePthreadSelf();
         return LockLiveGuestThread(thread);
     }
-#ifndef __APPLE__
     auto lock = LockMainGuestThread_nid_no_patch(thread);
     if (lock.owns_lock()) return lock;
     throw std::runtime_error(std::string(function) + ": the own pid selects the main thread, which has not called scePthreadSelf or has exited");
-#else
-    throw std::runtime_error(std::string(function) + ": the own pid selects the guest main thread, which is not identified on macOS");
-#endif
 }
 
 static int SchedFailure(int error) {
@@ -364,6 +366,7 @@ int APS5_VABI sched_setparam_nid_postfix(int pid, const KernelSchedParam* param)
         throw std::runtime_error("sched_setparam: the thread's policy " + std::to_string(policy) + " is neither SCHED_FIFO nor SCHED_RR, for which the answer of a PS5 is unmeasured");
     if (!InSchedRange(policy, requested.sched_priority)) return SchedFailure(PosixThread::GUEST_EPERM);
     thread->priority.store(requested.sched_priority, std::memory_order_relaxed);
+    ApplyHostThreadPriority(thread, requested.sched_priority);
     return 0;
 }
 
@@ -420,7 +423,7 @@ int APS5_VABI pthread_join_nid_postfix(Pthread thread, void** value) {
 int APS5_VABI pthread_timedjoin_np_nid_postfix(Pthread thread, void** value, const KernelTimespec* abstime) {
     if (abstime == nullptr) return PosixThread::GUEST_EINVAL;
     KernelTimespec deadline{};
-    if (!GuestCopyIn_nid_no_patch(&deadline, abstime, sizeof(deadline))) return PosixThread::GUEST_EFAULT;
+    if (!GuestCopyIn_nid_no_patch(&deadline, abstime, sizeof(deadline))) GuestFault_nid_no_patch(__func__);
     if (deadline.tv_sec < 0 || deadline.tv_nsec < 0 || deadline.tv_nsec >= 1000000000)
         return PosixThread::GUEST_EINVAL;
     return PosixThread::ToErrno(JoinThread_nid_no_patch(thread, value, &deadline));
@@ -471,6 +474,10 @@ struct RegisterPthreadOnLoad {
             reinterpret_cast<decltype(sync.detach)>(scePthreadDetach),
             reinterpret_cast<decltype(sync.join)>(scePthreadJoin),
             scePthreadYield,
+            reinterpret_cast<decltype(sync.mutexTimedlock)>(scePthreadMutexTimedlock),
+            reinterpret_cast<decltype(sync.condTimedwait)>(scePthreadCondTimedwait),
+            __pthread_cleanup_push_imp_nid_postfix,
+            __pthread_cleanup_pop_imp_nid_postfix,
         };
         RegisterPthreadSyncForwards_nid_no_patch(&sync);
     }
@@ -479,10 +486,7 @@ const RegisterPthreadOnLoad gRegisterPthread;
 }
 
 int APS5_VABI pthread_rename_np_nid_postfix(Pthread thread, const char* name) {
-    if (!thread || !name) return PosixThread::ToErrno(scePthreadRename(thread, name));
-    std::string copy;
-    if (const int error = CopyGuestString_nid_no_patch(name, 32, copy)) return error;
-    return PosixThread::ToErrno(scePthreadRename(thread, copy.c_str()));
+    return PosixThread::ToErrno(scePthreadRename(thread, name));
 }
 
 int APS5_VABI pthread_getname_np_nid_postfix(Pthread thread, char* name) {
@@ -548,9 +552,12 @@ int APS5_VABI pthread_setprio_nid_postfix(Pthread thread, int prio) {
 }
 
 int APS5_VABI pthread_setschedparam_nid_postfix(Pthread thread, int policy, const KernelSchedParam* param) {
-    if (!param) return PosixThread::GUEST_EINVAL;
+    if (!thread) return PosixThread::GUEST_EINVAL;
     KernelSchedParam requested{};
-    if (!GuestCopyIn_nid_no_patch(&requested, param, sizeof(requested))) return PosixThread::GUEST_EFAULT;
+    if (!GuestCopyIn_nid_no_patch(&requested, param, sizeof(requested))) {
+        if (!LockLiveGuestThread(thread)) return PosixThread::GUEST_ESRCH;
+        GuestFault_nid_no_patch(__func__);
+    }
     return PosixThread::ToErrno(scePthreadSetschedparam(thread, policy, &requested));
 }
 
@@ -566,15 +573,17 @@ void APS5_VABI pthread_yield_nid_postfix(void) {
 
 unsigned int APS5_VABI sleep_nid_postfix(unsigned int seconds) {
     ThreadCancel::Check();
-    {
-        const auto deadline = TimedWait::DeadlineNanos(static_cast<std::uint64_t>(seconds) * 1000000ULL);
+    SleepGuestNanos(static_cast<std::uint64_t>(seconds) * 1000000000ULL, true, [](std::uint64_t nanos) {
+        const auto deadline = TimedWait::DeadlineNanos((nanos + 999ULL) / 1000ULL);
         std::mutex mutex;
         TimedWait::Condition condition;
         std::unique_lock lock(mutex);
         while (!ThreadCancel::Requested()) {
             if (!ThreadCancel::Wait(condition, lock, deadline)) break;
         }
-    }
+        lock.unlock();
+        ThreadCancel::Check();
+    });
     ThreadCancel::Check();
     return 0;
 }

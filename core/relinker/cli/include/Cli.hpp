@@ -18,6 +18,7 @@ struct Args {
     bool skipSceModule = false;
     bool toIntel = false;
     bool toRosetta = false;
+    bool toRosettaReportHostFeatures = false;
     bool toAvx = false;
     bool frameRedZone = false;
     bool writeRegistry = false;
@@ -33,6 +34,7 @@ struct Args {
     std::optional<std::uint64_t> windowsFixedBase;
     bool traceImports = false;
     std::optional<std::uint64_t> linuxFixedBase;
+    bool linuxPageZeroAlias = false;
     std::optional<std::uint64_t> macosFixedBase;
     std::uint32_t unusedFilterLevel = 0;
     std::string inputPath;

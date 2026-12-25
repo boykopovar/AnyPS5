@@ -12,7 +12,7 @@
 
 #ifdef _WIN32
 #include <Windows.h>
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -86,24 +86,24 @@ void CheckPartiallyAccessibleTitleSecret() {
     for (std::size_t i = 0; i < pageSize; ++i)
         Require(pages[pageSize + i] == std::byte{0x5a}, "Windows failed clear does not modify protected page");
     Require(VirtualFree(pages, 0, MEM_RELEASE) != 0, "Windows page release");
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
     const long configuredPageSize = sysconf(_SC_PAGESIZE);
-    Require(configuredPageSize >= 0x80, "Linux page size");
+    Require(configuredPageSize >= 0x80, "POSIX page size");
     const std::size_t pageSize = static_cast<std::size_t>(configuredPageSize);
     void* mapping = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
                          -1, 0);
-    Require(mapping != MAP_FAILED, "Linux page mapping");
+    Require(mapping != MAP_FAILED, "POSIX page mapping");
     auto* pages = static_cast<std::byte*>(mapping);
     std::memset(pages, 0x5a, pageSize * 2);
-    Require(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0, "Linux page protection");
+    Require(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0, "POSIX page protection");
     _ZN3sce2np13NpTitleSecret5ClearEv(pages + pageSize - 0x48);
     for (std::size_t i = 0; i < pageSize - 0x40; ++i)
-        Require(pages[i] == std::byte{0x5a}, "Linux clear stays within target prefix");
+        Require(pages[i] == std::byte{0x5a}, "POSIX clear stays within target prefix");
     Require(mprotect(pages + pageSize, pageSize, PROT_READ | PROT_WRITE) == 0,
-            "Linux page protection restore");
+            "POSIX page protection restore");
     for (std::size_t i = 0; i < pageSize; ++i)
-        Require(pages[pageSize + i] == std::byte{0x5a}, "Linux clear does not modify protected page");
-    Require(munmap(mapping, pageSize * 2) == 0, "Linux page unmapping");
+        Require(pages[pageSize + i] == std::byte{0x5a}, "POSIX clear does not modify protected page");
+    Require(munmap(mapping, pageSize * 2) == 0, "POSIX page unmapping");
 #endif
 }
 

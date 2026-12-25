@@ -4,7 +4,7 @@ if(BUILD_TESTING)
     target_link_libraries(guest_select_urgent_data_tests PRIVATE libSceNet libkernel libc)
     configure_windows_unwind(guest_select_urgent_data_tests)
     add_test(NAME guest_select_urgent_data COMMAND guest_select_urgent_data_tests)
-    set_tests_properties(guest_select_urgent_data PROPERTIES TIMEOUT 20)
+    set_tests_properties(guest_select_urgent_data PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77)
     if(WIN32)
         target_link_libraries(guest_select_urgent_data_tests PRIVATE ws2_32)
         set_tests_properties(guest_select_urgent_data PROPERTIES ENVIRONMENT_MODIFICATION

@@ -121,21 +121,6 @@ int APS5_VABI kmq_notify_nid_postfix(void) {
     return 0;
 }
 
-int APS5_VABI ksem_close_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI ksem_open_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI ksem_unlink_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI ktrace_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -306,18 +291,19 @@ int APS5_VABI pthread_set_user_context_np_nid_postfix(void) {
 }
 
 int APS5_VABI pthread_single_np_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
+    pthread_suspend_all_np_nid_postfix();
     return 0;
 }
 
-int APS5_VABI pthread_suspend_all_np_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI pthread_suspend_all_np_nid_postfix(void) {
+    SuspendAllGuestThreads_nid_no_patch();
+    scePthreadTestcancel();
 }
 
-int APS5_VABI pthread_suspend_np_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI pthread_suspend_np_nid_postfix(Pthread thread) {
+    constexpr int GuestEinval = 22;
+    if (!thread) return GuestEinval;
+    return SuspendGuestThread_nid_no_patch(thread);
 }
 
 int APS5_VABI pthread_suspend_user_context_np_nid_postfix(void) {
@@ -846,7 +832,8 @@ int APS5_VABI sceKernelGetKqueueFromEqueue(KernelEqueue eq, int* kq) {
     const int savedErrno = errno;
     const bool written = GuestCopyOut_nid_no_patch(kq, &descriptor, sizeof(descriptor));
     errno = savedErrno;
-    return written ? 0 : SCE_KERNEL_ERROR_EINVAL;
+    if (!written) GuestFault_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceKernelGetMemoryPstate(void) {
@@ -1804,18 +1791,16 @@ int APS5_VABI scePthreadSetconcurrency(int level) {
 }
 
 int APS5_VABI scePthreadSingle(void) {
-    NotImplemented_nid_no_patch(__func__);
+    return SceResult(pthread_single_np_nid_postfix());
+}
+
+int APS5_VABI scePthreadSuspend(Pthread thread) {
+    if (pthread_suspend_np_nid_postfix(thread) != 0) NotImplemented_nid_no_patch("scePthreadSuspend: the error of a null, finished or calling thread");
     return 0;
 }
 
-int APS5_VABI scePthreadSuspend(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI scePthreadSuspendAll(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI scePthreadSuspendAll(void) {
+    pthread_suspend_all_np_nid_postfix();
 }
 
 int APS5_VABI scePthreadTimedjoin(Pthread thread, void** value, KernelUseconds usec) {
@@ -1845,11 +1830,6 @@ int APS5_VABI sched_setscheduler_nid_postfix(int pid, int, const KernelSchedPara
 }
 
 int APS5_VABI set_phys_fmem_limit_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sigqueue_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }

@@ -108,8 +108,11 @@ struct Submission {
         std::shared_ptr<const PreparedWaits> waits{};
         std::uint64_t copiedAt = 0;
         bool copiedUnderWrite = false;
+        std::size_t copiedWords = 0;
+        std::shared_ptr<const std::vector<std::uint32_t>> source{};
     };
     std::vector<IndirectSegment> indirectSegments;
+    std::size_t loweredPackets = 0;
 };
 
 struct QueueWorker {
@@ -119,6 +122,7 @@ struct QueueWorker {
     std::unordered_map<std::uint64_t, std::uint32_t> unfinishedWrites;
     std::uint64_t executingWaitFree = 0;
     bool executingWaits = false;
+    bool executing = false;
     alignas(64) std::atomic<std::uint64_t> executingPacket{0};
     QueueCensusSegment census;
     std::thread thread;

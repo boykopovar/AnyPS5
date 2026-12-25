@@ -2,12 +2,16 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelDeadlines.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "ThreadOwned.hpp"
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
+#include <vector>
 
 namespace AgcDriver::DriverDetail {
 
@@ -144,13 +148,16 @@ void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue
     for (const auto& label : labels) {
         const auto bytes = std::span<const std::byte>(label.bytes).first(label.size);
         const auto stamp = ++eventSerial;
-        const int reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label.address, bytes, stamp, queue, first) : 4;
+        const auto kind = label.completion ? LabelWriteKind::Completion : LabelWriteKind::Store;
+        const int reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label.address, bytes, stamp, queue, first, kind) : 4;
         first = false;
         countLabelOutcome(reason);
         if (reason != 0 && reason != 5) {
             if (reason != 1 && reason != 7 && localDevice != nullptr) localDevice->WaitIdle();
-            GuestMemory::Write(label.address, bytes, 4);
+            FrameRecorder::StoreGpuBytes(label.address, bytes, 4);
             KernelWakeSleepers_nid_no_patch();
+        } else {
+            FrameRecorder::NoteGpuStore(label.address, bytes);
         }
         noteLabelStore(label.address, bytes, stamp, queue);
     }
@@ -220,6 +227,7 @@ bool Driver::recordQueuedLabelsAfterCapture(std::uint32_t queue, std::span<const
 namespace {
 
 std::atomic<void (*)()> captureCheckHook{nullptr};
+std::atomic<void (*)()> drawEntryHook{nullptr};
 
 struct RecapturingTag {};
 using Recapturing = HostThreadSlot<bool, RecapturingTag>;
@@ -234,8 +242,21 @@ void Driver::runCaptureCheckHook() {
     if (const auto hook = captureCheckHook.load(std::memory_order_acquire)) hook();
 }
 
-bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegion> regions, std::span<Graphics::GuestMemorySnapshot> compared, const PreparedShaderState::UserDataLink* linking) {
+void Driver::SetDrawEntryHook(void (*hook)()) {
+    drawEntryHook.store(hook, std::memory_order_release);
+}
+
+void Driver::runDrawEntryHook() {
+    if (const auto hook = drawEntryHook.load(std::memory_order_acquire)) hook();
+}
+
+bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegion> regions, std::span<Graphics::GuestMemorySnapshot> compared, const PreparedShaderState::UserDataLink* linking, bool required) {
     if (Recapturing::Get()) return false;
+    if (!required && !unsatisfiedWaitPending()) {
+        ++captureChecksSkipped;
+        return false;
+    }
+    ++captureChecks;
     const bool mark = compared.size() == regions.size();
     std::vector<VouchedRegions> vouched;
     if (linking != nullptr && vouchedValidation() && !validateLegacy()) linking->VouchRegions(regions, vouched);
@@ -245,6 +266,43 @@ bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegio
             if (mark) compared[i].compared = true;
             continue;
         }
+#ifndef _WIN32
+        constexpr std::uint64_t PageMask = ~std::uint64_t{4095};
+        const auto page = regions[i].guestAddress & PageMask;
+        const auto onPage = [&](std::size_t at) { return !regions[at].bytes.empty() && (regions[at].guestAddress & PageMask) == page && ((regions[at].guestAddress + regions[at].bytes.size() - 1u) & PageMask) == page; };
+        std::size_t last = i;
+        std::uint64_t low = regions[i].guestAddress;
+        std::uint64_t high = regions[i].guestAddress + regions[i].bytes.size();
+        if (onPage(i)) {
+            const auto nextVouched = range < vouched.size() ? vouched[range].begin : regions.size();
+            while (last + 1u < regions.size() && last + 1u < nextVouched && onPage(last + 1u)) {
+                ++last;
+                low = std::min(low, regions[last].guestAddress);
+                high = std::max<std::uint64_t>(high, regions[last].guestAddress + regions[last].bytes.size());
+            }
+        }
+        if (last > i) {
+            struct PageCompareScratch {};
+            auto& copy = HostThreadLocal<std::vector<std::byte>, PageCompareScratch>();
+            if (copy.size() < high - low) copy.resize(4096u);
+            for (std::size_t at = i; at <= last; ++at) GuestMemory::NoteCompareMapped(regions[at].guestAddress, regions[at].bytes.size());
+            if (GuestMemory::CopyMapped(low, std::span(copy).first(high - low)) == GuestMemory::Compare::Equal) {
+                for (std::size_t at = i; at <= last; ++at) {
+                    if (std::memcmp(copy.data() + (regions[at].guestAddress - low), regions[at].bytes.data(), regions[at].bytes.size()) != 0) return true;
+                    if (mark) compared[at].compared = true;
+                }
+                i = last;
+                continue;
+            }
+            for (std::size_t at = i; at <= last; ++at) {
+                const auto outcome = GuestMemory::CompareMapped(regions[at].guestAddress, regions[at].bytes);
+                if (outcome == GuestMemory::Compare::Differs) return true;
+                if (mark && outcome == GuestMemory::Compare::Equal) compared[at].compared = true;
+            }
+            i = last;
+            continue;
+        }
+#endif
         const auto outcome = GuestMemory::CompareMapped(regions[i].guestAddress, regions[i].bytes);
         if (outcome == GuestMemory::Compare::Differs) return true;
         if (mark && outcome == GuestMemory::Compare::Equal) compared[i].compared = true;
