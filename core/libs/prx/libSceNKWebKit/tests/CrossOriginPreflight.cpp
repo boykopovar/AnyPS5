@@ -27,6 +27,8 @@
 #include <unistd.h>
 #endif
 
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
+
 using NKWebKit::HttpAbi::HTTPHeaderMap;
 using NKWebKit::HttpAbi::HTTPHeaderName;
 using NKWebKit::WebCoreAbi::CrossOriginAccessControlCheckDisabler;
@@ -1102,6 +1104,7 @@ static void TestGuestPointers() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000u);
     TestSingleton();
     TestLifetime();
     TestStatusAndAccessCheck();
