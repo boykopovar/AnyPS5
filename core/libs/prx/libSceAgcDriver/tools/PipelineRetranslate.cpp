@@ -230,8 +230,13 @@ RetranslateReport RetranslateComputeInputs(const Graphics::PipelineInputsContent
     if (!StoreComplete(source)) throw std::runtime_error("the source pipeline input store is incomplete or incompatible");
     if (!device.BindPipelineJournal()) throw std::runtime_error("the target pipeline journal could not be bound");
     const auto outputPath = Graphics::PipelineInputsPath();
-    const auto existing = Graphics::ReadPipelineInputs(outputPath, {}, Graphics::PipelineInputReadMode::Metadata);
+    auto existing = Graphics::ReadPipelineInputs(outputPath, {}, {}, Graphics::PipelineInputReadMode::Metadata);
     if (!TargetStoreRecoverable(existing)) throw std::runtime_error("the target pipeline input store is incomplete or incompatible");
+    if (existing.headerValid && existing.format != Graphics::PipelineInputsFormat) {
+        if (existing.validBytes != existing.bytes) std::filesystem::resize_file(outputPath, existing.validBytes);
+        Graphics::UpgradePipelineInputs(outputPath);
+        existing = Graphics::ReadPipelineInputs(outputPath, {}, {}, Graphics::PipelineInputReadMode::Metadata);
+    }
 
     std::set<RecordedRequestKey> needed;
     for (const auto& recipe : source.compute) needed.emplace(recipe.request, recipe.output);

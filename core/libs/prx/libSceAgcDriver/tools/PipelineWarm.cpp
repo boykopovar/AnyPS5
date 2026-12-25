@@ -336,7 +336,7 @@ int Run(const Options& options) {
             return InUse;
         }
         if (std::filesystem::equivalent(sourcePath, AgcDriver::Graphics::PipelineInputsFile(directory), error)) throw std::runtime_error("the source pipeline input store is the target's own store");
-        captured = AgcDriver::Graphics::ReadPipelineInputs(sourcePath, {}, AgcDriver::Graphics::PipelineInputReadMode::Metadata);
+        captured = AgcDriver::Graphics::ReadPipelineInputs(sourcePath, {}, {}, AgcDriver::Graphics::PipelineInputReadMode::Metadata);
         if (!captured->headerValid || captured->validBytes != captured->bytes) throw std::runtime_error("the source pipeline input store is unreadable or incomplete");
     }
     if (watchdog.Stopped()) {
