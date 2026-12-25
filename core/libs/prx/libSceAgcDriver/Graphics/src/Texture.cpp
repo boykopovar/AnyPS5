@@ -1,5 +1,6 @@
 #include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/EpochProofCounters.hpp"
 #include "prx/libSceAgcDriver/Execution/include/AsyncLog.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
@@ -74,10 +75,50 @@
 
 namespace AgcDriver::Graphics {
 
+namespace {
+
+using SampledHeapBytes = std::array<std::uint64_t, VK_MAX_MEMORY_HEAPS>;
+
+struct SampledMemoryCounters {
+    std::mutex mutex;
+    std::map<VkDevice, SampledHeapBytes> devices;
+};
+
+SampledMemoryCounters& SampledMemoryCounter() {
+    static auto& counts = *new SampledMemoryCounters;
+    return counts;
+}
+
+}
+
 OwnedImage::~OwnedImage() {
     if (image) context.Function<PFN_vkDestroyImage>("vkDestroyImage")(context.device, image, nullptr);
     if (allocation) allocation.Reset();
     else ReleaseImageMemory(context, memory, memoryBytes, memoryType);
+    if (!countedSampled) return;
+    auto& counters = SampledMemoryCounter();
+    std::lock_guard lock(counters.mutex);
+    const auto entry = counters.devices.find(context.device);
+    auto& heaps = entry->second;
+    heaps[*MemoryHeap()] -= memoryBytes;
+    if (std::all_of(heaps.begin(), heaps.end(), [](auto bytes) { return bytes == 0; })) counters.devices.erase(entry);
+}
+
+std::optional<std::uint32_t> OwnedImage::MemoryHeap() const {
+    if (memoryBytes == 0 || memoryType >= std::min<std::uint32_t>(context.memory.memoryTypeCount, VK_MAX_MEMORY_TYPES)) return std::nullopt;
+    const auto heap = context.memory.memoryTypes[memoryType].heapIndex;
+    if (heap >= std::min<std::uint32_t>(context.memory.memoryHeapCount, VK_MAX_MEMORY_HEAPS)) return std::nullopt;
+    return heap;
+}
+
+void OwnedImage::CountSampled() {
+    if (countedSampled) return;
+    const auto heap = MemoryHeap();
+    if (!heap) return;
+    auto& counters = SampledMemoryCounter();
+    std::lock_guard lock(counters.mutex);
+    counters.devices[context.device][*heap] += memoryBytes;
+    countedSampled = true;
 }
 
 void OwnedImage::Allocate(const Context& device, const VkImageCreateInfo& imageInfo, const char* operation, bool newImage, bool budgeted) {
@@ -311,7 +352,18 @@ struct LiveImages {
     MapImportGate::LeafMutex<AgcDriver::Mutex> mutex;
     std::vector<StorageTexture*> textures;
     std::atomic<std::uint64_t> budgetBytes{0};
+    std::map<VkDevice, std::array<std::uint64_t, VK_MAX_MEMORY_HEAPS>> heapBytes;
 };
+
+void countLiveHeapBytes(LiveImages& live, const StorageTexture& texture, bool added) {
+    const auto heap = texture.MemoryHeap();
+    if (!heap) return;
+    const auto device = texture.Device();
+    auto& heaps = live.heapBytes[device];
+    if (added) heaps[*heap] += texture.BudgetBytes();
+    else heaps[*heap] -= std::min(heaps[*heap], texture.BudgetBytes());
+    if (std::all_of(heaps.begin(), heaps.end(), [](auto bytes) { return bytes == 0; })) live.heapBytes.erase(device);
+}
 
 std::atomic<void (*)()> publishHookForTest{nullptr};
 std::atomic<void (*)()> flushSelectedHookForTest{nullptr};
@@ -443,15 +495,23 @@ void RecordExpandBlit(const Context& context, VkCommandBuffer commands, VkImage 
     context.Function<PFN_vkCmdBlitImage>("vkCmdBlitImage")(commands, source, sourceLayout, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<std::uint32_t>(regions.size()), regions.data(), VK_FILTER_NEAREST);
 }
 
-std::atomic<std::uint64_t>& SampledMemoryCounter() {
-    static std::atomic<std::uint64_t> bytes{0};
-    return bytes;
-}
-
 }
 
 std::uint64_t SampledTextureMemory() {
-    return SampledMemoryCounter().load(std::memory_order_relaxed);
+    auto& counters = SampledMemoryCounter();
+    std::lock_guard lock(counters.mutex);
+    std::uint64_t total = 0;
+    for (const auto& entry : counters.devices) {
+        for (const auto bytes : entry.second) total += bytes;
+    }
+    return total;
+}
+
+std::array<std::uint64_t, VK_MAX_MEMORY_HEAPS> SampledTextureMemory(VkDevice device) {
+    auto& counters = SampledMemoryCounter();
+    std::lock_guard lock(counters.mutex);
+    const auto entry = counters.devices.find(device);
+    return entry == counters.devices.end() ? SampledHeapBytes{} : entry->second;
 }
 
 static bool DecodeRdna2Bc1(std::uint32_t guestFormat) {
@@ -1040,8 +1100,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
                 AgcDriver::ProfilePrint_nid_no_patch("[texture] layer rows 0x%llx: %u slices of %u texels as a %ux%u image in %.2f ms (%llu layer-row textures, %.0f ms in all)\n", static_cast<unsigned long long>(descriptor.baseAddress), rowLayers, descriptor.width, descriptor.width, rowLayers * 2u, ms, static_cast<unsigned long long>(++totals.layerRows), totals.layerRowsMs);
             }
         }
-        countedBytes = allocationBytes;
-        SampledMemoryCounter().fetch_add(countedBytes, std::memory_order_relaxed);
+        owned->CountSampled();
     } catch (...) {
         release();
         throw;
@@ -1154,6 +1213,7 @@ Texture::Texture(const Context& context, const std::shared_ptr<StorageTexture>& 
         viewRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount};
         createFirstLayerView(descriptor, viewInfo);
         prepareBaseLevelView(descriptor, viewInfo);
+        owned->CountSampled();
     } catch (...) {
         release();
         throw;
@@ -1212,6 +1272,7 @@ Texture::Texture(const Context& context, const std::shared_ptr<StorageTexture>& 
         createFirstLayerView(descriptor, viewInfo);
         prepareBaseLevelView(descriptor, viewInfo);
         prepareSrgbView(viewInfo);
+        owned->CountSampled();
     } catch (...) {
         release();
         throw;
@@ -1273,6 +1334,7 @@ Texture::Texture(const Context& context, const std::shared_ptr<StorageTexture>& 
         prepareBaseLevelView(descriptor, viewInfo);
         static_cast<void>(components);
         depthCopyTextures.fetch_add(1, std::memory_order_relaxed);
+        owned->CountSampled();
     } catch (...) {
         release();
         throw;
@@ -1320,8 +1382,7 @@ Texture::Texture(const Context& context, const std::shared_ptr<StorageTexture>& 
         createFirstLayerView(descriptor, viewInfo);
         prepareBaseLevelView(descriptor, viewInfo);
         sourceDescriptor = descriptor;
-        countedBytes = allocationBytes;
-        SampledMemoryCounter().fetch_add(countedBytes, std::memory_order_relaxed);
+        owned->CountSampled();
     } catch (...) {
         release();
         throw;
@@ -1710,7 +1771,6 @@ void Texture::release() noexcept {
     // The image and its memory go with the last holder: this texture, or the batch still uploading it.
     owned.reset();
     image = VK_NULL_HANDLE;
-    SampledMemoryCounter().fetch_sub(std::exchange(countedBytes, 0), std::memory_order_relaxed);
 }
 
 VkImageView Texture::View() const {
@@ -2241,6 +2301,7 @@ std::shared_ptr<StorageTexture> StorageTexture::CreateWithStorageFormat(const Co
         std::lock_guard lock(live.mutex);
         live.textures.push_back(texture.get());
         live.budgetBytes.fetch_add(texture->BudgetBytes(), std::memory_order_relaxed);
+        countLiveHeapBytes(live, *texture, true);
     }
     if (profile) {
         auto& totals = Profile();
@@ -3177,12 +3238,12 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
     const bool profile = LookupOutcomes::Profiled();
     auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const bool scoped = firstLayer != 0 || lastLayer != trackedLayers;
-    const bool epochProofs = ShaderResources::EpochProofs();
+    const bool epochProofs = ShaderResources::EpochProofs() && !ProofWorkTrace::Active();
     const auto epoch = epochProofs ? GuestMemory::CollectEpoch() : 0;
     if (epoch != 0 && provedEpoch.load(std::memory_order_relaxed) == epoch && provedProof.load(std::memory_order_relaxed) == GuestMemory::ProofSerial() && provedPending.load(std::memory_order_relaxed) == PendingSerial() && !ChangedOutsideWatch()) {
         NoteProved();
         refreshesProved.fetch_add(1, std::memory_order_relaxed);
-        epochRefreshes.fetch_add(1, std::memory_order_relaxed);
+        EpochProofCounts().storageReuses.Add();
         return true;
     }
     const auto proofBefore = GuestMemory::ProofSerial();
@@ -3505,6 +3566,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
         if (profile) LookupOutcomes::Add(stamped ? LookupOutcomes::RefreshUnchanged : LookupOutcomes::RefreshCompared, start);
         return true;
     }
+    ProofWorkTrace::Note(ProofWork::StorageUpload);
     CaptureTrace::Log("refresh image=%llx bytes=%llu generation=%llu dirty=%d keysChanged=%d cpuWrote=%d", static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(guestBytes), static_cast<unsigned long long>(generation), dirty, keysChanged, cpuWrote);
     // Debug aid: APS5_TRACE_UPLOAD names why a storage image is uploaded again.
     static const bool traceUpload = std::getenv("APS5_TRACE_UPLOAD") != nullptr;
@@ -3750,6 +3812,11 @@ bool StorageTexture::ServesKeysAt(std::uint64_t dccAddress, bool alphaOnMsb) con
         return ProvedClearKeys(named, guestBytes, slot->proof);
     };
     return KeysServeSurface(descriptor.dccAddress, uploadedKeys, filledKeys, dccAddress, readFollowed, readNamed);
+}
+
+std::array<std::pair<std::uint64_t, std::uint64_t>, 2> StorageTexture::KeySpansServing(std::uint64_t dccAddress) const {
+    const auto span = [&](std::uint64_t address) { return address != 0 ? std::pair<std::uint64_t, std::uint64_t>{address, address + DccKeyBytes(guestBytes)} : std::pair<std::uint64_t, std::uint64_t>{}; };
+    return {span(descriptor.dccAddress), span(dccAddress != descriptor.dccAddress ? dccAddress : 0)};
 }
 
 namespace {
@@ -8801,6 +8868,18 @@ std::shared_ptr<StorageTexture> StorageTexture::FindLive(std::uint64_t address, 
     return nullptr;
 }
 
+std::pair<VkDeviceSize, VkDeviceSize> StorageTexture::CachedMemoryOnHeap(VkDevice device, std::uint32_t heap) {
+    auto& live = Live();
+    std::lock_guard lock(live.mutex);
+    std::pair<VkDeviceSize, VkDeviceSize> total{};
+    for (const auto* texture : live.textures) {
+        if (texture->context.device != device || !texture->Cached() || texture->MemoryHeap() != heap) continue;
+        total.first += texture->AllocationBytes();
+        total.second += texture->BudgetBytes();
+    }
+    return total;
+}
+
 void StorageTexture::stampStored(std::uint64_t from, std::uint64_t to) {
     const auto stamp = GuestMemory::MarkWritten(from, static_cast<std::size_t>(to - from));
     if (to <= descriptor.baseAddress || from >= descriptor.baseAddress + guestBytes) return;
@@ -8861,6 +8940,22 @@ std::vector<std::pair<std::shared_ptr<StorageTexture>, std::vector<bool>>> Stora
 
 std::uint64_t StorageTexture::LiveBudgetBytes() {
     return Live().budgetBytes.load(std::memory_order_relaxed);
+}
+
+std::uint64_t StorageTexture::LiveBudgetBytes(VkDevice device, std::uint32_t heap) {
+    auto& live = Live();
+    std::lock_guard lock(live.mutex);
+    const auto entry = live.heapBytes.find(device);
+    return entry == live.heapBytes.end() || heap >= VK_MAX_MEMORY_HEAPS ? 0 : entry->second[heap];
+}
+
+std::optional<std::uint32_t> StorageTexture::MemoryHeap() const {
+    if (!imageAllocation) return std::nullopt;
+    const auto type = imageAllocation.MemoryType();
+    if (type >= std::min<std::uint32_t>(context.memory.memoryTypeCount, VK_MAX_MEMORY_TYPES)) return std::nullopt;
+    const auto heap = context.memory.memoryTypes[type].heapIndex;
+    if (heap >= std::min<std::uint32_t>(context.memory.memoryHeapCount, VK_MAX_MEMORY_HEAPS)) return std::nullopt;
+    return heap;
 }
 
 std::pair<std::size_t, std::uint64_t> StorageTexture::LiveUncached(VkDevice device) {
@@ -10177,7 +10272,10 @@ StorageTexture::~StorageTexture() {
     {
         auto& live = Live();
         std::lock_guard lock(live.mutex);
-        if (std::erase(live.textures, this) != 0) live.budgetBytes.fetch_sub(BudgetBytes(), std::memory_order_relaxed);
+        if (std::erase(live.textures, this) != 0) {
+            live.budgetBytes.fetch_sub(BudgetBytes(), std::memory_order_relaxed);
+            countLiveHeapBytes(live, *this, false);
+        }
     }
     // Cache eviction flushes first; anything still pending here is being torn down with the device.
     {
