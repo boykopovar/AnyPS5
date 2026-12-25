@@ -59,6 +59,17 @@ void Require(bool condition, const char* message) {
     }
 }
 
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 struct StateCall {
     int calls;
     int userId;
@@ -1369,6 +1380,19 @@ void CheckUnknownFieldComparisons() {
         left.second = value;
         Require(libSceNpManagerUnknown__minus_OrDVMqLIG4_nid_no_patch(&left) == value, "-OrDVMqLIG4 returns the 64 bits at +8");
     }
+
+    const auto* const unmapped = reinterpret_cast<const void*>(std::uintptr_t{0x10});
+    errno = 71;
+    Require(Faults([&] { libSceNpManagerUnknown_Gv4cB8leZaU_nid_no_patch(unmapped, 0); }, "Gv4cB8leZaU"), "Gv4cB8leZaU faults on an unreadable object");
+    Require(Faults([&] { libSceNpManagerUnknown_j6YmS_minus_P2zAA_nid_no_patch(unmapped, &right); }, "j6YmS_minus_P2zAA"), "j6YmS-P2zAA faults on an unreadable first object");
+    Require(Faults([&] { libSceNpManagerUnknown_j6YmS_minus_P2zAA_nid_no_patch(&left, unmapped); }, "j6YmS_minus_P2zAA"), "j6YmS-P2zAA faults on an unreadable second object");
+    Require(Faults([&] { libSceNpManagerUnknown_b1nDsAsD4Fo_nid_no_patch(unmapped, &right); }, "b1nDsAsD4Fo"), "b1nDsAsD4Fo faults on an unreadable first object");
+    Require(Faults([&] { libSceNpManagerUnknown_b1nDsAsD4Fo_nid_no_patch(&plain, unmapped); }, "b1nDsAsD4Fo"), "b1nDsAsD4Fo faults on an unreadable second object");
+    Require(Faults([&] { libSceNpManagerUnknown_BQA2KNZr2H0_nid_no_patch(unmapped, &right); }, "BQA2KNZr2H0"), "BQA2KNZr2H0 faults on an unreadable first object");
+    Require(Faults([&] { libSceNpManagerUnknown_BQA2KNZr2H0_nid_no_patch(&plain, unmapped); }, "BQA2KNZr2H0"), "BQA2KNZr2H0 faults on an unreadable second object");
+    Require(Faults([&] { libSceNpManagerUnknown__minus_OrDVMqLIG4_nid_no_patch(unmapped); }, "minus_OrDVMqLIG4"), "-OrDVMqLIG4 faults on an unreadable object");
+    Require(Faults([&] { libSceNpManagerUnknown__minus_OrDVMqLIG4_nid_no_patch(nullptr); }, "minus_OrDVMqLIG4"), "-OrDVMqLIG4 faults on a null object");
+    Require(errno == 71, "an unreadable object leaves errno");
 }
 
 NpTitleId TitleIdFrom(const char* text) {
