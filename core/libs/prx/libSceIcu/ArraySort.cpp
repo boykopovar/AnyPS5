@@ -26,19 +26,21 @@ constexpr std::int32_t MinQsort = 9;
 
 using Comparator = std::int32_t (APS5_VABI*)(const void*, const void*, const void*);
 
-void ReadElement(char* destination, const char* source, std::int32_t itemSize) {
-    if (!GuestCopyIn_nid_no_patch(destination, source, static_cast<std::size_t>(itemSize)))
+void ReadElement(char* destination, const char* source, std::size_t bytes) {
+    if (!GuestCopyIn_nid_no_patch(destination, source, bytes))
         throw std::invalid_argument("uprv_sortArray: unreadable array element");
 }
 
-void WriteElement(char* destination, const char* source, std::int32_t itemSize) {
-    if (!GuestCopyOut_nid_no_patch(destination, source, static_cast<std::size_t>(itemSize)))
+void WriteElement(char* destination, const char* source, std::size_t bytes) {
+    if (!GuestCopyOut_nid_no_patch(destination, source, bytes))
         throw std::invalid_argument("uprv_sortArray: unwritable array element");
 }
 
 void InsertionSort(char* array, std::int32_t length, std::int32_t itemSize, Comparator cmp, const void* context) {
-    std::vector<char> pivot(static_cast<std::size_t>(itemSize));
-    std::vector<char> moved(static_cast<std::size_t>(itemSize));
+    const std::size_t itemBytes = static_cast<std::size_t>(itemSize);
+    std::vector<char> pivot(itemBytes);
+    std::vector<char> moved;
+    std::vector<char> probe;
     for (std::int32_t j = 1; j < length; ++j) {
         char* item = array + j * itemSize;
         std::int32_t insertionPoint = uprv_stableBinarySearch_nid_postfix(array, j, item, itemSize, cmp, context);
@@ -48,18 +50,23 @@ void InsertionSort(char* array, std::int32_t length, std::int32_t itemSize, Comp
             ++insertionPoint;
         }
         if (insertionPoint < j) {
-            ReadElement(pivot.data(), item, itemSize);
-            for (std::int32_t k = j; k > insertionPoint; --k) {
-                ReadElement(moved.data(), array + (k - 1) * itemSize, itemSize);
-                WriteElement(array + k * itemSize, moved.data(), itemSize);
-            }
-            WriteElement(array + insertionPoint * itemSize, pivot.data(), itemSize);
+            const std::size_t movedBytes = static_cast<std::size_t>(j - insertionPoint) * itemBytes;
+            ReadElement(pivot.data(), item, itemBytes);
+            moved.resize(movedBytes);
+            ReadElement(moved.data(), array + insertionPoint * itemSize, movedBytes);
+            probe.resize(movedBytes);
+            ReadElement(probe.data(), array + (insertionPoint + 1) * itemSize, movedBytes);
+            WriteElement(array + insertionPoint * itemSize, moved.data(), itemBytes);
+            WriteElement(array + (insertionPoint + 1) * itemSize, probe.data(), movedBytes);
+            WriteElement(array + (insertionPoint + 1) * itemSize, moved.data(), movedBytes);
+            WriteElement(array + insertionPoint * itemSize, pivot.data(), itemBytes);
         }
     }
 }
 
 void SubQuickSort(char* array, std::int32_t start, std::int32_t limit, std::int32_t itemSize, Comparator cmp, const void* context,
-                  char* px, char* pw, char* pt) {
+                  char* px, char* cx, char* cy) {
+    const std::size_t itemBytes = static_cast<std::size_t>(itemSize);
     std::int32_t left, right;
     do {
         if ((start + MinQsort) >= limit) {
@@ -68,27 +75,39 @@ void SubQuickSort(char* array, std::int32_t start, std::int32_t limit, std::int3
         }
         left = start;
         right = limit;
-        ReadElement(px, array + ((start + limit) / 2) * itemSize, itemSize);
+        ReadElement(px, array + ((start + limit) / 2) * itemSize, itemBytes);
         do {
-            while (cmp(context, array + left * itemSize, px) < 0) ++left;
-            while (cmp(context, px, array + (right - 1) * itemSize) < 0) --right;
+            for (;;) {
+                ReadElement(cx, array + left * itemSize, itemBytes);
+                if (!(cmp(context, cx, px) < 0)) break;
+                ++left;
+            }
+            for (;;) {
+                ReadElement(cy, array + (right - 1) * itemSize, itemBytes);
+                if (!(cmp(context, px, cy) < 0)) break;
+                --right;
+            }
             if (left < right) {
                 --right;
                 if (left < right) {
-                    ReadElement(pw, array + left * itemSize, itemSize);
-                    ReadElement(pt, array + right * itemSize, itemSize);
-                    WriteElement(array + left * itemSize, pt, itemSize);
-                    WriteElement(array + right * itemSize, pw, itemSize);
+                    char* const leftAddress = array + left * itemSize;
+                    char* const rightAddress = array + right * itemSize;
+                    ReadElement(cx, leftAddress, itemBytes);
+                    ReadElement(cy, rightAddress, itemBytes);
+                    WriteElement(rightAddress, cy, itemBytes);
+                    WriteElement(leftAddress, cx, itemBytes);
+                    WriteElement(leftAddress, cy, itemBytes);
+                    WriteElement(rightAddress, cx, itemBytes);
                 }
                 ++left;
             }
         } while (left < right);
 
         if ((right - start) < (limit - left)) {
-            if (start < right - 1) SubQuickSort(array, start, right, itemSize, cmp, context, px, pw, pt);
+            if (start < right - 1) SubQuickSort(array, start, right, itemSize, cmp, context, px, cx, cy);
             start = left;
         } else {
-            if (left < limit - 1) SubQuickSort(array, left, limit, itemSize, cmp, context, px, pw, pt);
+            if (left < limit - 1) SubQuickSort(array, left, limit, itemSize, cmp, context, px, cx, cy);
             limit = right;
         }
     } while (start < limit - 1);

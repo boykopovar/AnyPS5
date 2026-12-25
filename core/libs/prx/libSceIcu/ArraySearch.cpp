@@ -8,23 +8,41 @@
 //   Corporation and others.  All Rights Reserved.
 //
 
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceIcu/include/LegacyExports.hpp"
+
+#include <cstddef>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace {
 
 constexpr std::int32_t MinQsort = 9;
 
+void ReadElement(char* destination, const char* source, std::size_t bytes) {
+    if (!GuestCopyIn_nid_no_patch(destination, source, bytes))
+        throw std::invalid_argument("uprv_stableBinarySearch: unreadable array element");
+}
+
 }
 
 extern "C" {
 
-std::int32_t APS5_VABI uprv_stableBinarySearch_nid_postfix(char* array, std::int32_t limit, void* item, std::int32_t itemSize, std::int32_t (APS5_VABI* cmp)(const void*, const void*, const void*), const void* context) {
+std::int32_t APS5_VABI uprv_stableBinarySearch_nid_postfix(char* array, std::int32_t limit, void* item, std::int32_t itemSize,
+                                                            std::int32_t (APS5_VABI* cmp)(const void*, const void*, const void*),
+                                                            const void* context) {
+    const std::size_t itemBytes = static_cast<std::size_t>(itemSize);
+    std::vector<char> itemCopy(itemBytes);
+    std::vector<char> element(itemBytes);
+    ReadElement(itemCopy.data(), static_cast<const char*>(item), itemBytes);
     std::int32_t start = 0;
     bool found = false;
 
     while ((limit - start) >= MinQsort) {
         const std::int32_t i = (start + limit) / 2;
-        const std::int32_t diff = cmp(context, item, array + i * itemSize);
+        ReadElement(element.data(), array + i * itemSize, itemBytes);
+        const std::int32_t diff = cmp(context, itemCopy.data(), element.data());
         if (diff == 0) {
             found = true;
             start = i + 1;
@@ -36,7 +54,8 @@ std::int32_t APS5_VABI uprv_stableBinarySearch_nid_postfix(char* array, std::int
     }
 
     while (start < limit) {
-        const std::int32_t diff = cmp(context, item, array + start * itemSize);
+        ReadElement(element.data(), array + start * itemSize, itemBytes);
+        const std::int32_t diff = cmp(context, itemCopy.data(), element.data());
         if (diff == 0) {
             found = true;
         } else if (diff < 0) {
