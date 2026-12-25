@@ -147,34 +147,34 @@ static void ObserveSleep(bool woke) {
     sleepEntry.compare_exchange_strong(expected, GuestNanos());
 }
 
-static void* APS5_VABI CompleteSleepWorker(void*) {
+static void* APS5_VABI CancellableSleepWorker(void*) {
+    usleep_nid_postfix(20000);
+    return nullptr;
+}
+
+static void* APS5_VABI CompleteUsleepWorker(void*) {
     sceKernelUsleep_nid_postfix(20000);
     return nullptr;
 }
 
-static void CancelSleepBeforeClockResumes() {
+static void* APS5_VABI CompleteNanosleepWorker(void*) {
+    const KernelTimespec request{0, 20000000};
+    sceKernelNanosleep(&request, nullptr);
+    return nullptr;
+}
+
+static void CancelSleepDuringPause(PthreadEntry entry, bool cancelBeforeResume) {
     sleepEntry.store(NotSleeping);
     wokeAfterPause.store(false);
     Pthread worker = nullptr;
     KernelPauseGuestClock_nid_no_patch();
     KernelSetGuestSleepObserverForTests_nid_no_patch(&ObserveSleep);
-    Require(pthread_create_nid_postfix(&worker, nullptr, CompleteSleepWorker, nullptr) == 0);
+    Require(pthread_create_nid_postfix(&worker, nullptr, entry, nullptr) == 0);
     const auto observeDeadline = Clock::now() + std::chrono::seconds(2);
-    bool waitingForResume = false;
-    while (Clock::now() < observeDeadline) {
-        if (wokeAfterPause.load()) {
-            {
-                std::lock_guard lock(worker->cancelLock);
-                waitingForResume = worker->cancelWait != nullptr;
-            }
-            if (waitingForResume) {
-                KernelPauseGuestClock_nid_no_patch();
-                KernelResumeGuestClock_nid_no_patch();
-                break;
-            }
-        }
+    while (!wokeAfterPause.load() && Clock::now() < observeDeadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    const bool waitingForResume = wokeAfterPause.load();
     Require(pthread_cancel_nid_postfix(worker) == 0);
     KernelTimespec deadline{};
     Require(clock_gettime_nid_postfix(0, &deadline) == 0);
@@ -184,7 +184,16 @@ static void CancelSleepBeforeClockResumes() {
     KernelResumeGuestClock_nid_no_patch();
     KernelSetGuestSleepObserverForTests_nid_no_patch(nullptr);
     if (joined != 0) Require(pthread_join_nid_postfix(worker, &result) == 0);
-    Require(waitingForResume && joined == 0 && result == reinterpret_cast<void*>(std::uintptr_t{1}));
+    Require(waitingForResume && (joined == 0) == cancelBeforeResume && result == reinterpret_cast<void*>(std::uintptr_t{1}));
+}
+
+static void CancelSleepBeforeClockResumes() {
+    CancelSleepDuringPause(CancellableSleepWorker, true);
+}
+
+static void CancelledKernelSleepsWaitForTheClockResume() {
+    CancelSleepDuringPause(CompleteUsleepWorker, false);
+    CancelSleepDuringPause(CompleteNanosleepWorker, false);
 }
 
 template <class TSleep>
@@ -249,12 +258,12 @@ static void LibcxxSleepForSpanningPauseWaitsOutThePause() {
 }
 
 static void SleepStartedInNestedPauseWaitsForTheOuterResume() {
+    KernelPauseGuestClock_nid_no_patch();
+    KernelPauseGuestClock_nid_no_patch();
+    const auto held = GuestNanos();
     sleepEntry.store(NotSleeping);
     wokeAfterPause.store(false);
-    KernelPauseGuestClock_nid_no_patch();
-    KernelPauseGuestClock_nid_no_patch();
     KernelSetGuestSleepObserverForTests_nid_no_patch(&ObserveSleep);
-    std::atomic<bool> finished{false};
     std::uint64_t guestStart = 0;
     std::uint64_t guestEnd = 0;
     Clock::time_point end;
@@ -263,21 +272,19 @@ static void SleepStartedInNestedPauseWaitsForTheOuterResume() {
         Require(usleep_nid_postfix(20000) == 0);
         end = Clock::now();
         guestEnd = GuestNanos();
-        finished.store(true);
     });
-    const auto observeDeadline = Clock::now() + std::chrono::seconds(2);
-    while (!wokeAfterPause.load() && Clock::now() < observeDeadline) std::this_thread::yield();
-    const bool enteredDuringPause = wokeAfterPause.load();
-    const auto held = GuestNanos();
+    const auto timeout = Clock::now() + std::chrono::seconds(5);
+    while (sleepEntry.load() == NotSleeping || !wokeAfterPause.load()) {
+        Require(Clock::now() < timeout);
+        std::this_thread::yield();
+    }
+    Require(sleepEntry.load() == held);
     KernelResumeGuestClock_nid_no_patch();
-    std::this_thread::sleep_for(std::chrono::milliseconds(60));
-    const bool returnedBeforeOuterResume = finished.load();
-    const bool outerStillHoldsTime = GuestNanos() == held;
+    Require(GuestNanos() == held);
     const auto resumingAt = Clock::now();
     KernelResumeGuestClock_nid_no_patch();
     sleeper.join();
     KernelSetGuestSleepObserverForTests_nid_no_patch(nullptr);
-    Require(enteredDuringPause && !returnedBeforeOuterResume && outerStillHoldsTime);
     Require(end > resumingAt);
     Require(RealNanos(end - resumingAt) >= 20 * Millisecond);
     Require(guestEnd - guestStart >= 20 * Millisecond);
@@ -601,6 +608,7 @@ int main(int argc, char** argv) {
     ClockStaysMonotonicWhileToggled();
     SleepWithoutPauseTakesRealTime();
     CancelSleepBeforeClockResumes();
+    CancelledKernelSleepsWaitForTheClockResume();
     SleepSpanningPauseWaitsOutThePause();
     SleepStartedInNestedPauseWaitsForTheOuterResume();
     NanosleepSpanningPauseWaitsOutThePause();
