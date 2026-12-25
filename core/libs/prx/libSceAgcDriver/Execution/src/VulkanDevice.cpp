@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameDumpIo.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineSpecialization.hpp"
+#include "PipelineSpecialization.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
@@ -808,9 +809,11 @@ struct VulkanDevice::State {
     bool updateUnusedWhilePending = false;
     bool bindlessImages = false;
     std::string bindlessUnsupported;
+    bool nullDescriptor = false;
     std::unique_ptr<Graphics::BindlessTable> bindlessTable;
     std::unique_ptr<Graphics::TextureService> textureService;
     VkPhysicalDeviceDescriptorIndexingPropertiesEXT descriptorIndexingProperties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES_EXT};
+    bool recordsAfterBindLimits = false;
     bool imageInt64Atomics = false;
     bool bufferInt64Atomics = false;
     bool viewportIndexLayer = false;
@@ -2633,7 +2636,8 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         state->runtimeDescriptorArray = descriptorIndexingFeatures.runtimeDescriptorArray == VK_TRUE;
         state->storageImageUpdateAfterBind = descriptorIndexingFeatures.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE;
         state->updateUnusedWhilePending = descriptorIndexingFeatures.descriptorBindingUpdateUnusedWhilePending == VK_TRUE;
-        if (state->storageBufferUpdateAfterBind || state->sampledImageUpdateAfterBind || (compileOnly && state->storageImageUpdateAfterBind) || Graphics::BindlessImagesRequested()) {
+        state->recordsAfterBindLimits = state->storageBufferUpdateAfterBind || state->sampledImageUpdateAfterBind || Graphics::BindlessImagesRequested();
+        if (state->recordsAfterBindLimits || (compileOnly && state->storageImageUpdateAfterBind)) {
             VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &state->descriptorIndexingProperties};
             state->InstanceFunction<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")(selected, &properties);
         }
@@ -2949,8 +2953,9 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
             state->probeCompiles = true;
         }
     }
+    state->nullDescriptor = robustness2.nullDescriptor == VK_TRUE;
     if (Graphics::BindlessImagesRequested()) {
-        const Graphics::BindlessFeatureSupport support{true, robustness2.nullDescriptor == VK_TRUE, state->runtimeDescriptorArray, state->descriptorBindingPartiallyBound, state->descriptorIndexing, state->descriptorIndexing, state->sampledImageUpdateAfterBind, state->storageImageUpdateAfterBind, state->updateUnusedWhilePending, enabled.shaderSampledImageArrayDynamicIndexing == VK_TRUE, state->properties.limits.maxBoundDescriptorSets};
+        const Graphics::BindlessFeatureSupport support{true, state->nullDescriptor, state->runtimeDescriptorArray, state->descriptorBindingPartiallyBound, state->descriptorIndexing, state->descriptorIndexing, state->sampledImageUpdateAfterBind, state->storageImageUpdateAfterBind, state->updateUnusedWhilePending, enabled.shaderSampledImageArrayDynamicIndexing == VK_TRUE, state->properties.limits.maxBoundDescriptorSets};
         Graphics::Context limits{};
         limits.limits = state->properties.limits;
         limits.descriptorIndexing = state->descriptorIndexing;
@@ -2976,9 +2981,23 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         }
     }
     deviceInfo.pNext = &bdaFeatures;
-    auto shaderProfile = std::make_unique<const ShaderDeviceProfile>(buildTarget(), deviceInfo, state->properties.limits);
     check(state->InstanceFunction<PFN_vkCreateDevice>("vkCreateDevice")(selected, &deviceInfo, nullptr, &state->device), "vkCreateDevice");
-    state->shaderProfile = std::move(shaderProfile);
+    if (state->bindlessImages) {
+        Graphics::Context heapContext{};
+        heapContext.device = state->device;
+        heapContext.deviceProc = state->deviceProc;
+        heapContext.limits = state->properties.limits;
+        describeDescriptorIndexing(heapContext);
+        const auto capacities = Graphics::DescriptorHeap::DeviceCapacities(heapContext);
+        const VkShaderStageFlags graphicsStages = VK_SHADER_STAGE_ALL_GRAPHICS | (state->meshShader ? VK_SHADER_STAGE_MESH_BIT_EXT : 0u);
+        if (!Graphics::DescriptorHeap::SupportsLayout(heapContext, capacities, VK_SHADER_STAGE_COMPUTE_BIT) ||
+            !Graphics::DescriptorHeap::SupportsLayout(heapContext, capacities, graphicsStages)) {
+            state->bindlessUnsupported = "support for the bindless descriptor set layout";
+            state->bindlessImages = false;
+            std::fprintf(stderr, "[bindless] APS5_BINDLESS_IMAGES=1 is ignored: the device lacks %s\n", state->bindlessUnsupported.c_str());
+        }
+    }
+    state->shaderProfile = std::make_unique<const ShaderDeviceProfile>(buildTarget(), deviceInfo, state->properties.limits);
     if (compileOnly) {
         if (state->warm == CompileOnly::Warm::None) {
             state->bufferPool = std::make_shared<Graphics::BufferPool>(graphicsContext());
@@ -4248,16 +4267,15 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
     // A queued label store over the range lands before the fill (program order).
     recorder.FlushStoresOverlapping(address, bytes);
     VkAccessFlags covered = 0;
-    const auto commands = recorder.Commands(Graphics::PassBreak::Fill, &covered);
+    VkPipelineStageFlags coveredStages = 0;
+    const auto commands = recorder.Commands(Graphics::PassBreak::Fill, &covered, &coveredStages);
     const auto timing = recorder.BeginGpuTiming(CommandClass::Fill);
     if (Graphics::Recorder::BarrierValidate()) {
         const std::pair<std::uint64_t, std::uint64_t> range{address, address + bytes};
         recorder.NoteAccess(CommandClass::Fill, Graphics::Recorder::Access{{}, std::span(&range, 1), {}, VK_PIPELINE_STAGE_TRANSFER_BIT});
     }
-    // Every earlier recorded read or write of the range precedes the fill (WAR by the execution
-    // dependency, WAW by the writes made available), whichever stage made it; the previous
-    // command's trailing barrier already did that when it covered transfer writes.
-    if ((covered & VK_ACCESS_TRANSFER_WRITE_BIT) != 0 && Graphics::Recorder::MergeBarriers()) {
+    const bool transferStageCovered = (coveredStages & (VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)) != 0;
+    if (transferStageCovered && (covered & VK_ACCESS_TRANSFER_WRITE_BIT) != 0 && Graphics::Recorder::MergeBarriers()) {
         Graphics::Recorder::CountMerged(CommandClass::Fill);
     } else {
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -4666,18 +4684,16 @@ VulkanDevice::CopyOutcome VulkanDevice::CopyBuffer(std::uint64_t destination, st
     recorder.FlushStoresOverlapping(source, bytes);
     recorder.FlushStoresOverlapping(destination, bytes);
     VkAccessFlags covered = 0;
-    const auto commands = recorder.Commands(Graphics::PassBreak::Copy, &covered);
-    // The class range covers the barriers too; the program-keyed range inside it is the transfer.
+    VkPipelineStageFlags coveredStages = 0;
+    const auto commands = recorder.Commands(Graphics::PassBreak::Copy, &covered, &coveredStages);
     const auto classTiming = recorder.BeginGpuTiming(CommandClass::Copy);
     if (Graphics::Recorder::BarrierValidate()) {
         const std::pair<std::uint64_t, std::uint64_t> read{source, source + bytes}, written{destination, destination + bytes};
         recorder.NoteAccess(CommandClass::Copy, Graphics::Recorder::Access{std::span(&read, 1), std::span(&written, 1), {}, VK_PIPELINE_STAGE_TRANSFER_BIT});
     }
-    // Every earlier recorded read or write of either range precedes the transfer, whichever stage
-    // made it, and host stores (the CPU copies above, the game's) are visible to it; the previous
-    // command's trailing barrier already did that when it covered transfer reads and writes.
     constexpr VkAccessFlags transferAccess = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    if ((covered & transferAccess) == transferAccess && Graphics::Recorder::MergeBarriers()) {
+    const bool transferStageCovered = (coveredStages & (VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)) != 0;
+    if (transferStageCovered && (covered & transferAccess) == transferAccess && Graphics::Recorder::MergeBarriers()) {
         Graphics::Recorder::CountMerged(CommandClass::Copy);
     } else {
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, transferAccess);
@@ -5880,6 +5896,20 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.srgbDecodeFormats = state->srgbDecodeFormats & ~state->srgbCopyFormats;
     target.storageReadFormats = state->storageReadFormats;
     target.maxImageArrayLayers = limits.maxImageArrayLayers;
+    if (ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true)) {
+        Graphics::Context tables{};
+        tables.physical = state->physical;
+        tables.formatProperties = state->InstanceFunction<PFN_vkGetPhysicalDeviceFormatProperties>("vkGetPhysicalDeviceFormatProperties");
+        tables.imageFormatProperties = state->InstanceFunction<PFN_vkGetPhysicalDeviceImageFormatProperties>("vkGetPhysicalDeviceImageFormatProperties");
+        tables.limits = limits;
+        describeDescriptorIndexing(tables);
+        const auto heap = state->bindlessImages ? Graphics::DescriptorHeap::DeviceCapacities(tables) : Graphics::DescriptorHeap::Capacities{};
+        const auto afterBind = state->recordsAfterBindLimits ? state->descriptorIndexingProperties : VkPhysicalDeviceDescriptorIndexingPropertiesEXT{};
+        const auto missingPlaceholders = Graphics::MissingPlaceholderHeaps(state->nullDescriptor, state->storageImageMultisample, state->imageInt64Atomics, [&](const Graphics::PlaceholderImageShape& shape) { return Graphics::PlaceholderImageSupported(tables, shape); });
+        target.descriptorLimits = ShaderRecompiler::DescriptorTargetLimits{limits.maxPerStageResources, limits.maxPerStageDescriptorStorageBuffers, limits.maxPerStageDescriptorSampledImages, limits.maxPerStageDescriptorStorageImages, limits.maxPerStageDescriptorSamplers, limits.maxDescriptorSetStorageBuffers, limits.maxDescriptorSetSampledImages, limits.maxDescriptorSetStorageImages, limits.maxDescriptorSetSamplers, tables.imageTableCapacity, Graphics::StorageTableCapacity(tables), tables.samplerTableCapacity,
+            heap.samplers, heap.sampledImages, heap.storageImages, afterBind.maxPerStageUpdateAfterBindResources, afterBind.maxPerStageDescriptorUpdateAfterBindStorageBuffers, afterBind.maxPerStageDescriptorUpdateAfterBindSampledImages, afterBind.maxPerStageDescriptorUpdateAfterBindStorageImages, afterBind.maxPerStageDescriptorUpdateAfterBindSamplers,
+            afterBind.maxDescriptorSetUpdateAfterBindStorageBuffers, afterBind.maxDescriptorSetUpdateAfterBindSampledImages, afterBind.maxDescriptorSetUpdateAfterBindStorageImages, afterBind.maxDescriptorSetUpdateAfterBindSamplers, missingPlaceholders};
+    }
     target.vertexSubgroups = (state->subgroup.supportedStages & VK_SHADER_STAGE_VERTEX_BIT) != 0;
     target.tessellationEvaluationSubgroups = (state->subgroup.supportedStages & VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT) != 0;
     target.pixelWave32Subgroups = state->pixelWave32;
@@ -5948,6 +5978,20 @@ Graphics::Context VulkanDevice::graphicsContext() const {
     static const bool noCache = std::getenv("APS5_NO_CONTEXT_CACHE") != nullptr;
     if (state->contextReady && !noCache) return state->context;
     return buildContext();
+}
+
+void VulkanDevice::describeDescriptorIndexing(Graphics::Context& context) const {
+    context.descriptorIndexing = state->descriptorIndexing;
+    context.descriptorIndexingLimits = state->descriptorIndexingProperties;
+    context.runtimeDescriptorArray = state->runtimeDescriptorArray;
+    context.partiallyBound = state->descriptorBindingPartiallyBound;
+    context.variableDescriptorCount = state->descriptorBindingVariableDescriptorCount;
+    context.sampledImageUpdateAfterBind = state->sampledImageUpdateAfterBind;
+    context.storageBufferUpdateAfterBind = state->storageBufferUpdateAfterBind;
+    context.imageTableCapacity = Graphics::ImageTableCapacity(context);
+    context.samplerTableCapacity = Graphics::SamplerTableCapacity(context);
+    context.imageTableUpdateAfterBind = Graphics::ImageTableUpdateAfterBind(context);
+    context.samplerTableUpdateAfterBind = Graphics::SamplerTableUpdateAfterBind(context);
 }
 
 Graphics::Context VulkanDevice::buildContext() const {
@@ -6044,18 +6088,8 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.exactRobustLoads = state->exactRobustLoads;
     context.copiedWriters = state->copiedWriters.get();
     context.functions = state->functionsReady ? &state->deviceFunctions : nullptr;
-    context.descriptorIndexing = state->descriptorIndexing;
-    context.descriptorIndexingLimits = state->descriptorIndexingProperties;
     context.imageInt64Atomics = state->imageInt64Atomics;
-    context.runtimeDescriptorArray = state->runtimeDescriptorArray;
-    context.partiallyBound = state->descriptorBindingPartiallyBound;
-    context.variableDescriptorCount = state->descriptorBindingVariableDescriptorCount;
-    context.sampledImageUpdateAfterBind = state->sampledImageUpdateAfterBind;
-    context.storageBufferUpdateAfterBind = state->storageBufferUpdateAfterBind;
-    context.imageTableCapacity = ImageTableCapacity(context);
-    context.samplerTableCapacity = SamplerTableCapacity(context);
-    context.imageTableUpdateAfterBind = ImageTableUpdateAfterBind(context);
-    context.samplerTableUpdateAfterBind = SamplerTableUpdateAfterBind(context);
+    describeDescriptorIndexing(context);
     context.geometryShader = state->geometryShader;
     context.multiViewport = state->multiViewport;
     context.largePoints = state->largePoints;
@@ -7260,11 +7294,12 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     bool unordered = false;
     const auto overlapQueue = Graphics::Recorder::TakeDispatchOrder(unordered);
     const auto* groupLimit = state->properties.limits.maxComputeWorkGroupCount;
-    const bool overlapCapable = !split && !record.shader->program->bindlessHeap && overlapQueue != 0 && Graphics::Recorder::DispatchOverlapEnabled() && arguments == 0 && argumentImport == nullptr && record.threadGroup == std::array<std::uint32_t, 3>{} && record.shader->program->workgroupMemoryDwords == 0 && state->checkpointMarker == nullptr && state->bufferMarker == nullptr && record.x <= groupLimit[0] && record.y <= groupLimit[1] && record.z <= groupLimit[2] && !resources.HasHostGpuCopies();
+    const bool overlapCapable = !split && overlapQueue != 0 && Graphics::Recorder::DispatchOverlapEnabled() && arguments == 0 && argumentImport == nullptr && record.threadGroup == std::array<std::uint32_t, 3>{} && record.shader->program->workgroupMemoryDwords == 0 && state->checkpointMarker == nullptr && state->bufferMarker == nullptr && record.x <= groupLimit[0] && record.y <= groupLimit[1] && record.z <= groupLimit[2] && !resources.HasHostGpuCopies();
     std::vector<Graphics::Recorder::RunAccess> runAccesses;
-    if (overlapCapable) resources.RunAccesses(runAccesses, record.dataRefresh != RecordedDispatch::DataRefresh::None);
+    if (overlapCapable) resources.RunAccesses(runAccesses, record.dataRefresh != RecordedDispatch::DataRefresh::None, record.shader->program->bindlessHeap);
     if (overlapCapable && record.bindings != nullptr) resources.MovedRunAccesses(*record.bindings, runAccesses);
     VkAccessFlags covered = 0;
+    VkPipelineStageFlags coveredStages = 0;
     bool overlapped = false;
     const std::array<const void*, 2> runOwners{record.resources.get(), resources.MemoryOwner()};
     if (record.shader->program->bindlessHeap) {
@@ -7273,10 +7308,16 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
         Graphics::ServeBindlessTables(context, recorder, record.shader->program->bindlessTables);
     }
-    const auto commands = overlapCapable && unordered ? recorder.OverlapCommands(overlapQueue, runOwners, runAccesses, &covered, overlapped, Graphics::PassBreak::Dispatch) : recorder.Commands(Graphics::PassBreak::Dispatch, &covered);
+    const auto commands = overlapCapable && unordered ? recorder.OverlapCommands(overlapQueue, runOwners, runAccesses, &covered, overlapped, Graphics::PassBreak::Dispatch, &coveredStages) : recorder.Commands(Graphics::PassBreak::Dispatch, &covered, &coveredStages);
     constexpr VkAccessFlags runLeadingCovered = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    if (overlapCapable && !overlapped && (covered & runLeadingCovered) != runLeadingCovered) covered = 0;
+    const VkPipelineStageFlags requiredStages = overlapCapable ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    const bool stagesCovered = (coveredStages & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) != 0 || (coveredStages & requiredStages) == requiredStages;
+    if (!overlapped && (!stagesCovered || (overlapCapable && (covered & runLeadingCovered) != runLeadingCovered))) covered = 0;
     if (record.shader->program->bindlessHeap) covered = 0;
+    constexpr VkAccessFlags shaderAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    const bool priorCovered = !overlapped && barrierElision && (covered & shaderAccess) == shaderAccess;
+    bool refreshedOnly = false;
+    bool threadArgsComputed = false;
     recordStep(PhaseRecordCommands);
     recorder.Keep(record.objects);
     if (record.resources != nullptr) record.resources->KeepStorageImageBytes(recorder);
@@ -7298,6 +7339,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         if (timer.profile && record.shader->program != nullptr && record.shader->program->bindings.size() != resources.BindingCount()) ++d.templateByNumber;
         if (differs && (record.resourceKeyMatched ? resources.refreshData(commands, *record.shader, &recorder) : resources.RefreshData(commands, *record.shader, &recorder))) {
             covered = 0;
+            refreshedOnly = priorCovered;
             ++d.templateRefreshed;
             d.templateRevalidateMs += record.revalidateMs;
             record.refreshed = true;
@@ -7321,11 +7363,13 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
             Graphics::Require(recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), threadArguments->DeviceAddress(), &record.threadGroup, &indirectSite), "Vulkan dispatch: thread-dimension indirect arguments need the argument kernel");
             const VkBufferCopy limit{12, limitByte, 12};
             if (readsLimit) context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, threadArguments->Handle(), data, 1, &limit);
+            threadArgsComputed = true;
         } else if (readsLimit) {
             context.Resolved(&Graphics::DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, data, limitByte, sizeof(record.threadLimit), record.threadLimit.data());
         }
         if (readsLimit && bound->snapshot == nullptr) resources.forgetShaderDataWords(*record.shader);
         covered = 0;
+        refreshedOnly = priorCovered;
     }
     using CommandClass = Graphics::Recorder::CommandClass;
     if (Graphics::Recorder::BarrierValidate()) {
@@ -7346,8 +7390,6 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         recorder.EndGpuTiming(timing, 12);
         recorder.NotePendingRead(arguments, 12, Graphics::Recorder::ReadKind::Indirect);
     }
-    // Results of earlier recorded work are visible to this dispatch, its own to everything after.
-    constexpr VkAccessFlags shaderAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     if (overlapped) {
         if (record.refreshed) {
             Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT);
@@ -7360,7 +7402,19 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         const auto timing = recorder.BeginGpuTiming(CommandClass::DispatchLeading);
         const VkPipelineStageFlags leadingStages = overlapCapable ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         const VkAccessFlags leadingAccess = overlapCapable ? VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, leadingStages, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, leadingAccess);
+        if (!barrierElision) {
+            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, leadingStages, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, leadingAccess);
+            recorder.ClearGraphicsWrites();
+        } else if (refreshedOnly) {
+            const VkPipelineStageFlags srcStage = threadArgsComputed ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT;
+            const VkAccessFlags srcAccess = threadArgsComputed ? VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
+            Graphics::RecordMemoryBarrier(context, commands, srcStage, leadingStages, srcAccess, leadingAccess | VK_ACCESS_UNIFORM_READ_BIT);
+        } else if (recorder.HasUncoveredGraphicsWrites()) {
+            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, leadingStages, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, leadingAccess);
+            recorder.ClearGraphicsWrites();
+        } else {
+            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, leadingStages, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, leadingAccess);
+        }
         Graphics::Recorder::CountBarriers(CommandClass::DispatchLeading);
         recorder.EndGpuTiming(timing);
         ++d.preBarriersRecorded;
@@ -7550,12 +7604,22 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         resources.CopyBacksAfterRun(record.resources);
     } else {
         const auto trailingTiming = recorder.BeginGpuTiming(CommandClass::DispatchTrailing);
-        constexpr VkAccessFlags dispatchedAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
-        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, dispatchedAccess);
-        Graphics::Recorder::CountBarriers(CommandClass::DispatchTrailing);
-        recorder.EndGpuTiming(gpuTiming);
-        recorder.EndGpuTiming(trailingTiming);
-        recorder.MarkCovered(dispatchedAccess);
+        if (barrierElision) {
+            constexpr VkAccessFlags dispatchedAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            constexpr VkPipelineStageFlags dispatchedStages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dispatchedStages, VK_ACCESS_SHADER_WRITE_BIT, dispatchedAccess);
+            Graphics::Recorder::CountBarriers(CommandClass::DispatchTrailing);
+            recorder.EndGpuTiming(gpuTiming);
+            recorder.EndGpuTiming(trailingTiming);
+            recorder.MarkCovered(dispatchedAccess, dispatchedStages, true);
+        } else {
+            constexpr VkAccessFlags dispatchedAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, dispatchedAccess);
+            Graphics::Recorder::CountBarriers(CommandClass::DispatchTrailing);
+            recorder.EndGpuTiming(gpuTiming);
+            recorder.EndGpuTiming(trailingTiming);
+            recorder.MarkCovered(dispatchedAccess);
+        }
     }
     recordStep(PhaseRecordBind);
     const auto htileDispatch = record.htileClear.has_value() ? std::make_shared<Graphics::HtileClearDispatch>() : nullptr;
