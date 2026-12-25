@@ -10,6 +10,8 @@
 
 namespace NKWebKit {
 
+class Page;
+
 class BackForwardListItem final : public ObjectOf<ObjectType::BackForwardListItem> {
 public:
     BackForwardListItem() = default;
@@ -27,9 +29,16 @@ public:
     BackForwardList(std::vector<Retained<BackForwardListItem>> entries, std::optional<std::size_t> currentIndex)
         : entries(std::move(entries)), currentIndex(currentIndex) {}
 
+    std::size_t BackCount() const;
+    std::size_t ForwardCount() const;
+    void AddItem(Retained<BackForwardListItem> item);
+    void Clear();
+    void Detach();
+
     std::vector<Retained<BackForwardListItem>> entries;
     std::optional<std::size_t> currentIndex;
     bool attached = true;
+    Page* page = nullptr;
 };
 
 }  // namespace NKWebKit

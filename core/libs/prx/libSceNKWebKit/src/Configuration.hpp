@@ -46,8 +46,6 @@ public:
 
 class Page : public ObjectOf<ObjectType::Page> {
 public:
-    bool canGoBack = false;
-    bool canGoForward = false;
     bool isSuspended = false;
     bool isControlledByAutomation = false;
     bool mediaCaptureEnabled = true;

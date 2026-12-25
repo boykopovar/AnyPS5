@@ -78,6 +78,7 @@
 
 namespace NKWebKit {
 
+class BackForwardListItem;
 class Page;
 
 struct WebProcess {
@@ -115,11 +116,15 @@ private:
 struct DocumentLoad {
     Retained<Navigation> navigation;
     std::string url;
+    std::optional<std::string> unreachableURL;
     std::string mimeType;
     std::optional<std::u16string> title;
     bool usesDefaultEncoding = false;
     bool isEmpty = false;
     bool usesNetwork = false;
+    bool reloadsCurrentItem = false;
+
+    bool IsAlternate() const { return unreachableURL && !unreachableURL->empty(); }
 };
 
 class PageLoader {
@@ -134,7 +139,10 @@ public:
 
     void InitializeWebPage();
     void LoadData(const std::vector<std::uint8_t>& data, const std::string& mimeType, const std::optional<std::u16string>& encoding, std::string baseURL, const char* function);
+    void LoadAlternateHTML(const std::vector<std::uint8_t>& data, const std::optional<std::u16string>& encoding, std::string baseURL, const std::optional<std::string>& unreachableURL, const char* function);
     void StopLoading();
+    bool ShouldKeepCurrentBackForwardListItem(const BackForwardListItem& item) const;
+    void DidChangeBackForwardList(const Retained<BackForwardListItem>& added, std::vector<Retained<Object>> removed);
     void FocusMainFrame();
     void Close();
     void Terminate();
@@ -154,7 +162,7 @@ public:
     void SetLoaderClient(const WKPageLoaderClientV6& client) { loaderClient = client; }
 
 private:
-    using Load = std::shared_ptr<const DocumentLoad>;
+    using Load = std::shared_ptr<DocumentLoad>;
 
     struct Link {
         Page* page;
@@ -172,6 +180,7 @@ private:
     void answerQuestion(std::uint64_t question, bool isFromWebPage);
     void endQuestions();
     void endQuestionsWithCommit();
+    Load readLoad(const std::vector<std::uint8_t>& data, const std::string& mimeType, const std::optional<std::u16string>& encoding, const std::string& baseURL, const char* function) const;
     void launchProcess(const char* function);
     void leaveProcess();
     void disconnectFrame();
@@ -218,10 +227,13 @@ private:
     std::uint64_t lastNavigationID = 0;
     std::vector<Question> openQuestions;
     std::uint64_t lastQuestion = 0;
+    bool isHandlingFailedLoad = false;
+    bool isLoadingAlternateHTMLForFailedLoad = false;
 
     Load policyLoad;
     Load provisionalLoad;
     Load documentLoad;
+    Retained<BackForwardListItem> currentItem;
 };
 
 }  // namespace NKWebKit

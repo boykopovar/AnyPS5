@@ -129,8 +129,7 @@ std::string AddressOf(const void* urlRef, const char* function) {
     return url ? url->text : std::string();
 }
 
-void LoadString(const void* pageRef, const void* stringRef, const char* mimeType, std::string baseURL, const char* function) {
-    auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, function);
+std::vector<std::uint8_t> CodeUnitsOf(const void* stringRef, const char* function) {
     const auto text = StringOf(stringRef, function).value_or(std::u16string());
     std::vector<std::uint8_t> data;
     data.reserve(text.size() * 2);
@@ -138,7 +137,18 @@ void LoadString(const void* pageRef, const void* stringRef, const char* mimeType
         data.push_back(static_cast<std::uint8_t>(unit));
         data.push_back(static_cast<std::uint8_t>(unit >> 8));
     }
-    loader.LoadData(data, mimeType, u"utf-16", std::move(baseURL), function);
+    return data;
+}
+
+void LoadString(const void* pageRef, const void* stringRef, const char* mimeType, std::string baseURL, const char* function) {
+    auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, function);
+    loader.LoadData(CodeUnitsOf(stringRef, function), mimeType, u"utf-16", std::move(baseURL), function);
+}
+
+void LoadAlternateString(const void* pageRef, const void* stringRef, const void* baseURLRef, const void* unreachableURLRef, const char* function) {
+    auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, function);
+    const auto unreachableURL = unreachableURLRef ? std::optional(AddressOf(unreachableURLRef, function)) : std::nullopt;
+    loader.LoadAlternateHTML(CodeUnitsOf(stringRef, function), u"utf-16", AddressOf(baseURLRef, function), unreachableURL, function);
 }
 
 void LoadData(const void* pageRef, const void* dataRef, const void* mimeTypeRef, const void* encodingRef, const void* baseURLRef, const char* function) {
@@ -245,6 +255,14 @@ std::uint64_t APS5_VABI WKPageGetRenderTreeSize(const void* pageRef) {
     const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
     if (page->loader) page->loader->RequireNoRenderTree(__func__);
     return 0;
+}
+
+void APS5_VABI WKPageLoadAlternateHTMLString(const void* pageRef, const void* htmlStringRef, const void* baseURLRef, const void* unreachableURLRef) {
+    LoadAlternateString(pageRef, htmlStringRef, baseURLRef, unreachableURLRef, __func__);
+}
+
+void APS5_VABI WKPageLoadAlternateHTMLStringWithUserData(const void* pageRef, const void* htmlStringRef, const void* baseURLRef, const void* unreachableURLRef, const void*) {
+    LoadAlternateString(pageRef, htmlStringRef, baseURLRef, unreachableURLRef, __func__);
 }
 
 void APS5_VABI WKPageLoadData(const void* pageRef, const void* dataRef, const void* mimeTypeRef, const void* encodingRef, const void* baseURLRef) {

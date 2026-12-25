@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <source_location>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -23,6 +25,18 @@ void RequireInvalidArgument(Function function) {
     try {
         function();
     } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
+}
+
+template<class Function>
+void RequireNotImplemented(Function function) {
+    bool threw = false;
+    try {
+        function();
+    } catch (const std::invalid_argument&) {
+    } catch (const std::runtime_error&) {
         threw = true;
     }
     Require(threw);
@@ -47,14 +61,28 @@ int main() {
     Require(WKPageIsPinnedToTopSide(pageRef));
     Require(WKPageIsPinnedToBottomSide(pageRef));
 
-    page->canGoBack = true;
-    page->canGoForward = true;
+    const auto entry = NKWebKit::Retained<NKWebKit::BackForwardListItem>::Share(item.Get());
+    const auto list = NKWebKit::Make<NKWebKit::BackForwardList>(std::vector{entry, entry}, 0);
+    page->backForwardList = NKWebKit::Retained<NKWebKit::Object>::Share(list.Get());
+    Require(!WKPageCanGoBack(pageRef));
+    Require(WKPageCanGoForward(pageRef));
+    RequireNotImplemented([&] { WKPageGoForward(pageRef); });
+    list->currentIndex = 1;
+    Require(WKPageCanGoBack(pageRef));
+    Require(!WKPageCanGoForward(pageRef));
+    RequireNotImplemented([&] { WKPageGoBack(pageRef); });
+    page->isClosed = true;
+    WKPageGoBack(pageRef);
+    page->isClosed = false;
+    list->Detach();
+    Require(!WKPageCanGoBack(pageRef));
+    Require(!page->navigatedBack && !page->navigatedForward);
+    page->backForwardList = nullptr;
+
     page->isPinnedToLeftSide = false;
     page->isPinnedToRightSide = false;
     page->isPinnedToTopSide = false;
     page->isPinnedToBottomSide = false;
-    Require(WKPageCanGoBack(pageRef));
-    Require(WKPageCanGoForward(pageRef));
     Require(!WKPageIsPinnedToLeftSide(pageRef));
     Require(!WKPageIsPinnedToRightSide(pageRef));
     Require(!WKPageIsPinnedToTopSide(pageRef));

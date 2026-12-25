@@ -522,6 +522,7 @@ public:
     Retained<String> mimeType;
     Retained<URL> provisionalURL;
     Retained<URL> unreachableURL;
+    Retained<URL> lastUnreachableURL;
     Object* page = nullptr;
     Retained<CertificateInfo> certificateInfo;
     Retained<Data> mainResourceData;
