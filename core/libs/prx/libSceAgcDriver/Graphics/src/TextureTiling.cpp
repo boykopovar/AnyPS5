@@ -909,7 +909,9 @@ std::optional<std::uint64_t> BaseLevelGuestBytes(const GuestTextureResource& des
 }
 
 bool HoldsViewedLevels(const GuestTextureResource& descriptor, std::uint64_t surfaceBytes, std::uint64_t heldBytes) {
-    return heldBytes == surfaceBytes || BaseLevelGuestBytes(descriptor) == heldBytes;
+    if (heldBytes == surfaceBytes || BaseLevelGuestBytes(descriptor) == heldBytes) return true;
+    const auto residency = MinLodResidentLevels(descriptor);
+    return residency.has_value() && residency->bytes == heldBytes;
 }
 
 bool LevelsFitAllocation(const GuestTextureResource& surface, std::uint32_t levels) {
