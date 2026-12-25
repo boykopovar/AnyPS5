@@ -33,6 +33,7 @@ READER_TOKENS = {
     "EnvInt": ("EnvInt",),
     "configured": ("configured", "PipelineSwitch"),
     "SwitchOn": ("SwitchOn",),
+    "environ.get": ("environ.get",),
     "environmentCount": ("environmentCount",),
     "EnvironmentNumber": ("EnvironmentNumber",),
     "GetEnvironmentVariableA": ("GetEnvironmentVariableA",),
@@ -47,9 +48,10 @@ ALL_READER_TOKENS = tuple(dict.fromkeys(token for tokens in READER_TOKENS.values
 
 PREFIXES = ("APS5_", "ANYPS5_")
 DOC = "docs/dev/ENVIRONMENT.md"
-ROOTS = ("core",)
+ROOTS = ("core", "tools")
 EXTENSIONS = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp", ".tpp", ".py"}
 SKIP = {"build", "build-linux", "build-relinker", "3rdparty", ".git"}
+FIXTURE_PREFIXES = ("tools/tests/",)
 
 INTEGER_READERS = {"kibSetting", "MaskFromEnvironment", "EnvInt", "configured", "environmentCount", "EnvironmentNumber",
                    "MebibytesFromEnvironment"}
@@ -92,6 +94,7 @@ def forms(prefixes=PREFIXES):
         ("addWideString", re.compile(r'\baddWideString\(\s*u"(?P<name>' + name + r')"\s*\)')),
         ("MebibytesFromEnvironment", re.compile(r'\bMebibytesFromEnvironment\(\s*"(?P<name>' + name + r')"'
                                                 r'\s*,\s*(?:(?P<default>[+-]?' + INTEGER + r')[uUlL]*\s*(?=[,)]))?')),
+        ("environ.get", re.compile(r'\benviron\.get\(\s*(?P<quote>["\'])(?P<name>' + name + r')(?P=quote)')),
         ("EnvironmentPath", re.compile(r'\bEnvironmentPath\(\s*L"(?P<name>' + name + r')"\s*,\s*"(?P=name)"\s*\)')),
         ("ReadVariable", re.compile(r'\bReadVariable\(\s*"(?P<name>' + name + r')"(?=\s*,)')),
         ("CapturedEnvironmentEntry", re.compile(r'[A-Za-z_]\w*(?:\s*\[\s*[^\]]*\s*\])?\s*\.first\s*==\s*'
@@ -225,13 +228,15 @@ def source_files(root):
     if not root.is_dir():
         return
     paths = []
+    root_name = root.resolve().name
     for current, dirs, files in os.walk(root):
         dirs[:] = [name for name in dirs if name not in SKIP]
         current_path = Path(current)
         for filename in files:
             if "." in filename:
                 path = current_path / filename
-                if path.suffix in EXTENSIONS:
+                inside = path.relative_to(root).as_posix()
+                if path.suffix in EXTENSIONS and not (inside.startswith(FIXTURE_PREFIXES) or f"{root_name}/{inside}".startswith(FIXTURE_PREFIXES)):
                     paths.append(path)
     paths.sort()
     yield from paths
@@ -824,7 +829,7 @@ def reads_from_sources(raw_sources, prefixes=PREFIXES):
             uncommented_cache[path] = text
         return text
 
-    quoted_prefixes = (tuple('"' + prefix for prefix in prefixes)
+    quoted_prefixes = (tuple(quote + prefix for prefix in prefixes for quote in "\"'")
                        if prefixes and all(prefix and not prefix[0].isspace() for prefix in prefixes) else None)
     declared = {}
     all_declared_idents = set()
@@ -948,6 +953,34 @@ def table(found, out):
         out.write("\n")
 
 
+def listed(path, prefixes=PREFIXES):
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return set(re.findall(r'^[ \t]*\{"(' + _name(prefixes) + r')",[ \t]*"[^"\n]*"\},[ \t]*$', text, re.M))
+
+
+def check_header(found, header, prefixes, out):
+    names = listed(header, prefixes)
+    if names is None:
+        out.write(f"error: cannot read {header}\n")
+        return 1
+    read = set(found)
+    missing = sorted(read - names)
+    extra = sorted(names - read)
+    for name in missing:
+        source, number, _, _ = found[name][0]
+        out.write(f"error: {name} is read at {source}:{number} but is not listed in {header}\n")
+    for name in extra:
+        out.write(f"error: {name} is listed in {header} but the code does not read it\n")
+    if missing or extra:
+        out.write(f"{len(missing)} name(s) unlisted, {len(extra)} listed but not read\n")
+        return 1
+    out.write(f"{len(found)} name(s), all listed\n")
+    return 0
+
+
 def check(found, doc, prefixes, out):
     names = documented(doc, prefixes)
     if names is None:
@@ -1020,6 +1053,8 @@ def report(argv):
     output.add_argument("--table", action="store_true",
                         help="emit the reference table rows, grouped by library")
     parser.add_argument("--doc", default=DOC, help="reference document to check (default: %(default)s)")
+    parser.add_argument("--header", default=None,
+                        help="compare the names the code reads with the quoted names of a generated header")
     parser.add_argument("--root", action="append", default=None,
                         help="directory to scan (default: %s); repeatable" % ", ".join(ROOTS))
     parser.add_argument("--prefix", action="append", default=None,
@@ -1036,6 +1071,8 @@ def report(argv):
     except ValueError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
+    if args.header:
+        return check_header(found, args.header, prefixes, sys.stdout)
     if args.check:
         return check(found, args.doc, prefixes, sys.stdout)
     if args.table:
