@@ -1583,14 +1583,19 @@ static int GuestFtruncate(int d, int64_t length, bool watched) {
     }
     if (File::IsArchivedFile(d)) return PosixFailure(GUEST_EINVAL);
     const auto change = [&] { return NativeFtruncate(d, length); };
+    const auto truncate = [&] {
+        const int shared = File::TruncateSharedMemory_nid_no_patch(d, length);
+        if (shared != -2) return shared;
+        return watched ? ChangeWatchedAttributes(d, length, change) : change();
+    };
 #ifdef _WIN32
-    int error = watched ? ChangeWatchedAttributes(d, length, change) : change();
+    int error = truncate();
     if (error != 0) {
         if (error == EACCES) error = GUEST_EINVAL;
         return PosixFailure(SceErrorFromErrno(error) & 0xffff);
     }
 #else
-    if ((watched ? ChangeWatchedAttributes(d, length, change) : change()) != 0) {
+    if (truncate() != 0) {
         return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
     }
 #endif
