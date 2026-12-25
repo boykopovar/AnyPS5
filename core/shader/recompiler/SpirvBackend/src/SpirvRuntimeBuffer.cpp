@@ -421,8 +421,9 @@ RuntimeAddress byteAddressWithContext(SpirvValueEmitContext& context, const Runt
     const auto selectedByte = Select(state, u32, resource.swizzle, swizzled, linear);
     auto byte = prepared.noSoffset ? selectedByte : add(selectedByte, prepared.soffset);
     if (prepared.alignDword) byte = Binary(state, spv::OpBitwiseAnd, u32, byte, constant(~3u));
-    const auto structured = both(state, prepared.indexInBounds, less(offset, resource.stride));
-    const auto rawSelected = Select(state, boolean, resource.swizzle, both(state, prepared.rawIndexInBounds, fits(offset, resource.stride)), fits(offset, prepared.rawRecords));
+    const auto withinStride = fits(offset, resource.stride);
+    const auto structured = both(state, prepared.indexInBounds, withinStride);
+    const auto rawSelected = Select(state, boolean, resource.swizzle, prepared.noSoffset ? structured : both(state, prepared.rawIndexInBounds, withinStride), fits(offset, prepared.rawRecords));
     const auto raw = prepared.noSoffset ? rawSelected : both(state, prepared.soffsetInBounds, rawSelected);
     auto inBounds = Select(state, boolean, prepared.modeZero, structured, prepared.indexInBounds);
     inBounds = Select(state, boolean, prepared.modeBelowTwo, inBounds, Select(state, boolean, prepared.modeTwo, prepared.hasRecords, raw));
