@@ -14,7 +14,15 @@
 #include <string_view>
 #include <utility>
 #include <vector>
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <sys/mman.h>
 #endif
 
@@ -341,8 +349,16 @@ static void RunUnmappedArrayViewTests() {
         GuestAllocations::Mutation mutation;
         mutation.Add(registered, registeredBytes, true, false, true);
     }
+    constexpr std::size_t reservedBytes = std::size_t{1} << 37u;
+#ifdef _WIN32
+    void* const reserved = VirtualAlloc(nullptr, reservedBytes, MEM_RESERVE, PAGE_NOACCESS);
+    Require(reserved != nullptr, "the unmapped view test could not reserve its address range");
+#else
+    void* const reserved = mmap(nullptr, reservedBytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    Require(reserved != MAP_FAILED, "the unmapped view test could not reserve its address range");
+#endif
     GuestTextureResource view{};
-    view.baseAddress = 0x7e0000000000ull;
+    view.baseAddress = (reinterpret_cast<std::uintptr_t>(reserved) + 65535u) & ~std::uintptr_t{65535u};
     view.width = 2560;
     view.height = 1440;
     view.format = 20;
@@ -366,6 +382,7 @@ static void RunUnmappedArrayViewTests() {
     Require(UnmappedArrayViewSlice(keyed).dccAddress == keyed.dccAddress + 64u * alignedKeys, "a huge pipe-aligned DCC array view read as one slice did not keep the keys of that slice");
     auto mipped = keyed;
     mipped.mipCount = 2;
+    Require(SurfaceGuestBytes(mipped) <= reservedBytes - 65536u, "the unmapped view test reserved less than its largest view");
     const auto mippedSlice = UnmappedArrayViewSlice(mipped);
     Require(mippedSlice.baseAddress == mipped.baseAddress && mippedSlice.baseArray == 64u && mippedSlice.dccAddress == mipped.dccAddress, "a huge DCC array view with mip levels was rebased");
     auto small = view;
@@ -404,6 +421,11 @@ static void RunUnmappedArrayViewTests() {
     plain.baseArray = 0;
     plain.depthOrLastArray = 0;
     Require(UnmappedArrayViewSlice(plain).depthOrLastArray == 0u, "a 2D view was changed by the unmapped array view clamp");
+#ifdef _WIN32
+    VirtualFree(reserved, 0, MEM_RELEASE);
+#else
+    munmap(reserved, reservedBytes);
+#endif
     GuestAllocations::Mutation mutation;
     mutation.Remove(registered);
 }
@@ -1186,6 +1208,21 @@ void RunGuestTextureResourceTests() {
     Require(gcnResult.baseAddress == 0x100000u, "a PS4 T# took MTYPE_L2 above its 38-bit base as address bits");
     Require(gcnNull, "a PS4 T# with a zero base and MTYPE_L2 set was not classified as null");
     Require(gcnAllocation && *gcnAllocation == gcnResult.baseAddress, "a PS4 T# with MTYPE_L2 set looked up its allocation at an address other than its 38-bit base");
+
+    const auto gcnBase = [](std::uint32_t tilingIndex, std::uint32_t base) {
+        const std::array<std::uint32_t, 8> words{base, 0x1cc00000u, 127u | (63u << 14u), 0x90000facu | (tilingIndex << 20u), 127u << 13u, 0u, 0u, 0u};
+        const auto converted = ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(words));
+        ShaderRecompiler::SetGcnGuestShaders(true);
+        const auto resource = DecodeTextureResource(converted);
+        const auto allocation = TextureResourceAllocationAddress(converted);
+        ShaderRecompiler::SetGcnGuestShaders(false);
+        Require(allocation == resource.baseAddress, "a PS4 T# looked up its allocation at an address other than its base without the swizzle");
+        return std::pair{resource.baseAddress, resource.pipeBankXor};
+    };
+    Require(gcnBase(14u, 0x000010a0u) == std::pair<std::uint64_t, std::uint32_t>{0x108000u, 4u << 11u}, "a 2D-tiled PS4 T# took the bank swizzle of its base as address bits");
+    Require(gcnBase(14u, 0x000010e2u) == std::pair<std::uint64_t, std::uint32_t>{0x108000u, (12u << 11u) | (2u << 8u)}, "a 2D-tiled PS4 T# took the pipe swizzle of its base as address bits");
+    Require(gcnBase(14u, 0x00001080u) == std::pair<std::uint64_t, std::uint32_t>{0x108000u, 0u}, "bit 15 of a 2D-tiled PS4 T# base is an address bit, not a bank bit");
+    Require(gcnBase(13u, 0x000010a0u) == std::pair<std::uint64_t, std::uint32_t>{0x10a000u, 0u}, "a 1D-tiled PS4 T# has no bank swizzle in its base");
 
     const std::array<std::pair<std::uint32_t, TextureTileMode>, 4> gcnOneDArrayModes{{{5u, TextureTileMode::kGcnThin1D}, {9u, TextureTileMode::kGcnDisplay1D}, {13u, TextureTileMode::kGcnThin1D}, {14u, TextureTileMode::kGcnThin2D}}};
     for (const auto& [tilingIndex, expectedMode] : gcnOneDArrayModes) {
