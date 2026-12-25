@@ -3374,9 +3374,9 @@ bool TableCurrent(ReusedTable& table) {
         const auto guarded = [](std::uint64_t address, std::size_t bytes) {
             return !HostOnlySampleRanges(address, bytes).empty() || !FlushDepthPlanes(address, bytes).empty();
         };
-        bool collected = !table.mappingRanges.empty() && table.mappingRanges.size() < table.queries.size();
+        bool collected = !table.trackedRanges.empty() && table.trackedRanges.size() < table.queries.size();
         if (collected) {
-            for (const auto& [begin, end] : table.mappingRanges) {
+            for (const auto& [begin, end] : table.trackedRanges) {
                 const auto bytes = static_cast<std::size_t>(end - begin);
                 if (guarded(begin, bytes)) return false;
                 if (collectWrites(begin, bytes) != 0) continue;
