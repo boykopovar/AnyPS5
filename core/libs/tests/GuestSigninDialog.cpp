@@ -1,8 +1,10 @@
 #include "prx/libSceSigninDialog/include/Api.hpp"
 #include "prx/libSceUserService/UserService.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <cstdint>
 #include <cerrno>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 
@@ -43,6 +45,17 @@ void RequireInvalidParamsRejected(int status) {
     RequireRejected({16, 0, {0, 0}}, kErrInvalidUserId, status);
     RequireRejected({16, user + 0x100, {0, 0}}, kErrInvalidUserId, status);
     RequireRejected({0, USER_SERVICE_USER_ID_INVALID, {0, 0}}, kErrParamInvalid, status);
+
+    GuardedBuffer guarded;
+    const SigninParam valid{16, user, {0, 0}};
+    for (std::size_t readable = 4; readable < sizeof(valid); readable += 4) {
+        auto* truncated = guarded.At(readable);
+        std::memcpy(truncated, &valid, readable);
+        errno = 71;
+        Require(sceSigninDialogOpen(truncated) == kErrParamInvalid);
+        Require(errno == 71);
+        Require(sceSigninDialogGetStatus() == status);
+    }
 }
 
 }

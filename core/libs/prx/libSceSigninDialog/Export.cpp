@@ -74,7 +74,7 @@ int APS5_VABI sceSigninDialogInitialize(void) {
 }
 
 int APS5_VABI sceSigninDialogOpen(const void* param) {
- const int status = g_status.load();
+ int status = g_status.load();
  if (status == COMMON_DIALOG_STATUS_NONE) return SIGNIN_DIALOG_ERROR_NOT_INITIALIZED;
  if (status == COMMON_DIALOG_STATUS_RUNNING) return SIGNIN_DIALOG_ERROR_INVALID_STATE;
  if (param == nullptr) return SIGNIN_DIALOG_ERROR_PARAM_INVALID;
@@ -85,7 +85,10 @@ int APS5_VABI sceSigninDialogOpen(const void* param) {
  if (!readable) return SIGNIN_DIALOG_ERROR_PARAM_INVALID;
  if (localParam.size != sizeof(localParam) || localParam.reserved[0] != 0 || localParam.reserved[1] != 0) return SIGNIN_DIALOG_ERROR_PARAM_INVALID;
  if (!IsLoggedIn(localParam.userId)) return SIGNIN_DIALOG_ERROR_INVALID_USER_ID;
- g_status = COMMON_DIALOG_STATUS_FINISHED;
+ while (!g_status.compare_exchange_weak(status, COMMON_DIALOG_STATUS_FINISHED)) {
+  if (status == COMMON_DIALOG_STATUS_NONE) return SIGNIN_DIALOG_ERROR_NOT_INITIALIZED;
+  if (status == COMMON_DIALOG_STATUS_RUNNING) return SIGNIN_DIALOG_ERROR_INVALID_STATE;
+ }
  return 0;
 }
 
