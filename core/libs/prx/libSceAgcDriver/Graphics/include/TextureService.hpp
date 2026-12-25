@@ -283,7 +283,8 @@ private:
     void revalidateServed(Tracked& table, Recorder& recorder, Lock& lock);
     void resolveMisses(Recorder& recorder, Lock& lock);
     void commitMisses(Recorder& recorder, Lock& lock, bool background);
-    std::vector<DeviceImageMiss> unresolved(std::span<const DeviceImageMiss> misses) const;
+    std::vector<DeviceImageKeys::Key> unresolved(std::span<const DeviceImageMiss> misses);
+    void completeMissedSamplers(Recorder& recorder, Lock& lock);
     void stageMisses(Lock& lock);
     void refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock);
     void checkMapping(Recorder& recorder);
@@ -304,6 +305,7 @@ private:
     std::deque<std::uint64_t> queue;
     std::vector<DeviceImageMiss> unpreparedMisses;
     std::list<std::vector<BindlessPrepared>> missBatches;
+    std::set<std::pair<DeviceImageKeys::Key, std::array<std::uint32_t, ShaderRecompiler::DeviceImageTableAbi::SamplerWords>>> missedSamplers;
     std::unordered_map<DeviceImageKeys::Key, Entry, KeyHash> entries;
     std::unordered_set<DeviceImageKeys::Key, KeyHash> missedKeys;
     std::map<VkImageView, SlotRef> imageSlots;

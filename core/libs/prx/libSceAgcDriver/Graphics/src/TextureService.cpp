@@ -412,7 +412,7 @@ void TextureService::workerLoop() {
             std::fprintf(stderr, "[bindless] texture service miss preparation: %s\n", error.what());
             continue;
         }
-        const bool work = !missBatches.empty() || preparedTables != 0;
+        const bool work = !missBatches.empty() || !missedSamplers.empty() || preparedTables != 0;
         lock.unlock();
         if (!work) continue;
         auto& gpu = GuestMemory::GpuMutex();
@@ -1077,11 +1077,19 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
     }
 }
 
-std::vector<DeviceImageMiss> TextureService::unresolved(std::span<const DeviceImageMiss> misses) const {
-    std::vector<DeviceImageMiss> fresh;
+std::vector<DeviceImageKeys::Key> TextureService::unresolved(std::span<const DeviceImageMiss> misses) {
+    std::vector<DeviceImageKeys::Key> fresh;
+    std::set<DeviceImageKeys::Key> seen;
     fresh.reserve(misses.size());
     for (const auto& miss : misses) {
-        if (!entries.contains(miss.key)) fresh.push_back(miss);
+        auto key = miss.key;
+        if (key[Abi::SamplerClassWord] == Heap::TableImageKeyClass) {
+            std::array<std::uint32_t, Abi::SamplerWords> sampler{};
+            std::copy_n(key.begin() + Abi::SamplerWord, Abi::SamplerWords, sampler.begin());
+            std::fill_n(key.begin() + Abi::SamplerWord, Abi::SamplerWords, 0u);
+            missedSamplers.emplace(key, sampler);
+        }
+        if (!entries.contains(key) && seen.insert(key).second) fresh.push_back(key);
     }
     return fresh;
 }
@@ -1100,7 +1108,7 @@ void TextureService::stageMisses(Lock& lock) {
         lock.unlock();
         std::vector<BindlessPrepared> prepared;
         prepared.reserve(fresh.size());
-        for (const auto& miss : fresh) prepared.push_back(prepare(miss.key));
+        for (const auto& key : fresh) prepared.push_back(prepare(key));
         lock.lock();
         if (!prepared.empty()) missBatches.emplace_back(std::move(prepared));
         totals.misses += unpreparedMisses.size();
@@ -1141,6 +1149,27 @@ void TextureService::commitMisses(Recorder& recorder, Lock& lock, bool backgroun
         if (batch->empty()) batch = missBatches.erase(batch);
         else ++batch;
     }
+    completeMissedSamplers(recorder, lock);
+}
+
+void TextureService::completeMissedSamplers(Recorder& recorder, Lock& lock) {
+    if (missedSamplers.empty()) return;
+    std::set<DeviceImageKeys::Key> wanted;
+    std::erase_if(missedSamplers, [&](const auto& missed) {
+        const auto found = entries.find(missed.first);
+        if (found == entries.end()) return missBatches.empty();
+        if (found->second.value.fault != 0u || (found->second.value.samplerSlot & Heap::SamplerVariant::NoSampler) != 0u) return true;
+        const auto key = Heap::MakeSamplerKey(found->second.value.samplerSlot, missed.second);
+        if (!entries.contains(key)) wanted.insert(key);
+        return true;
+    });
+    if (wanted.empty()) return;
+    std::vector<BindlessPrepared> prepared;
+    prepared.reserve(wanted.size());
+    lock.unlock();
+    for (const auto& key : wanted) prepared.push_back(prepare(key));
+    lock.lock();
+    commitPrepared(prepared, recorder, lock, true);
 }
 
 void TextureService::refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock) {

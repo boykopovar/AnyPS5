@@ -62,7 +62,7 @@ uint hashFinish(uint hash) {
     return hash ^ (hash >> 16u);
 }
 
-bool lookup(uint key[15], out uvec4 hit) {
+bool lookup(uint key[15], uint reported[15], out uvec4 hit) {
     hit = uvec4(0u);
     Words header = Words(p.header);
     uint64_t table = packUint2x32(uvec2(header.words[1], header.words[2]));
@@ -85,11 +85,11 @@ bool lookup(uint key[15], out uvec4 hit) {
     if (seenSlots != 0u) {
         Seen seen = Seen(packUint2x32(uvec2(header.words[7], header.words[8])));
         uint tag = 0x811c9dc5u;
-        for (uint word = 0u; word < KeyWords; ++word) tag = (tag ^ key[word]) * 0x01000193u;
+        for (uint word = 0u; word < KeyWords; ++word) tag = (tag ^ reported[word]) * 0x01000193u;
         tag |= 1u;
         bool settled = false;
         for (uint step = 0u; step < 8u && !settled; ++step) {
-            uint index = (hash + step) & (seenSlots - 1u);
+            uint index = ((p.mode == 4u ? hash ^ tag : hash) + step) & (seenSlots - 1u);
             uint current = atomicAdd(seen.words[index], 0u);
             if (current == 0u) current = atomicCompSwap(seen.words[index], 0u, tag);
             if (current == 0u || current == tag) {
@@ -102,7 +102,7 @@ bool lookup(uint key[15], out uvec4 hit) {
     Ring ring = Ring(packUint2x32(uvec2(header.words[4], header.words[5])));
     uint at = atomicAdd(ring.count, 1u);
     if (at < header.words[6]) {
-        for (uint word = 0u; word < KeyWords; ++word) ring.records[at * RecordWords + word] = key[word];
+        for (uint word = 0u; word < KeyWords; ++word) ring.records[at * RecordWords + word] = reported[word];
         ring.records[at * RecordWords + KeyWords] = p.pc;
     }
     return false;
@@ -132,9 +132,15 @@ void main() {
             key[8] = p.interfaceLow;
             key[9] = p.interfaceHigh;
             for (uint word = 10u; word < KeyWords; ++word) key[word] = 0u;
-            if (p.mode == 4u) key[10] = TableImageKeyClass;
+            uint reported[15] = key;
+            if (p.mode == 4u) {
+                key[10] = TableImageKeyClass;
+                reported = key;
+                Words samplerWords = Words(p.samplers + uint64_t(record) * 16ul);
+                for (uint word = 0u; word < 4u; ++word) reported[11u + word] = samplerWords.words[word];
+            }
             uvec4 hit;
-            bool found = lookup(key, hit);
+            bool found = lookup(key, reported, hit);
             slot = hit.x & SlotMask;
             modeWord = hit.y;
             if (p.mode == 4u) {
@@ -143,10 +149,9 @@ void main() {
                     for (uint word = 0u; word < KeyWords; ++word) key[word] = 0u;
                     key[9] = hit.w;
                     key[10] = TableSamplerKeyClass;
-                    Words samplerWords = Words(p.samplers + uint64_t(record) * 16ul);
-                    for (uint word = 0u; word < 4u; ++word) key[11u + word] = samplerWords.words[word];
+                    for (uint word = 11u; word < KeyWords; ++word) key[word] = reported[word];
                     uvec4 paired;
-                    if (!lookup(key, paired) || paired.z != 0u) continue;
+                    if (!lookup(key, key, paired) || paired.z != 0u) continue;
                     modeWord += (paired.w & SlotMask) << 16u;
                 }
             }

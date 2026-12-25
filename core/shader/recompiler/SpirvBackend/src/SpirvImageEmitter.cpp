@@ -4130,7 +4130,8 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
             state.module.AddFunction(spv::OpStore, foundVariable, ConstantU32CompositeZero(state, 4u));
             search(samplerKey);
         });
-        for (std::uint32_t word = 0; full && word < Table::KeyWords; ++word) key[word] = Select(state, u32, samplerWanted, samplerKey[word], key[word]);
+        for (std::uint32_t word = 0; full && word < Table::SamplerWord; ++word) key[word] = Select(state, u32, samplerWanted, samplerKey[word], key[word]);
+        std::copy_n(samplerRead.begin(), Table::SamplerWords, key.begin() + Table::SamplerWord);
     }
     const auto found = load(foundVariable, uvec4);
     const auto present = binary(spv::OpINotEqual, boolean, BindlessExtract(state, found, 3u), constant(0u));
@@ -4151,7 +4152,7 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
             state.module.AddFunction(spv::OpStore, claimVariable, unset);
             state.module.AddFunction(spv::OpStore, settledVariable, unset);
             state.module.AddFunction(spv::OpStore, stepVariable, constant(0u));
-            const auto seenHash = load(hashVariable, u32);
+            const auto seenHash = addressed ? binary(spv::OpBitwiseXor, u32, load(hashVariable, u32), tag) : load(hashVariable, u32);
             const auto seenMask = binary(spv::OpISub, u32, seenSlots, constant(1u));
             const auto seenHeader = state.module.AllocateId();
             const auto seenBody = state.module.AllocateId();

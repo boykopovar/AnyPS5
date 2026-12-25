@@ -822,7 +822,9 @@ void pairedLookupTests(const Device& device) {
     Require(Mismatches(results->Bytes(), Threads, expected(false), "paired lookup") == 0u, "the image and sampler halves of a table sampler's lookup read wrong results");
     std::set<Table::Key> missed;
     for (const auto& miss : table.TakeMisses()) missed.insert(miss.key);
-    Require(missed == std::set<Table::Key>{PairImageKey(MissingImage), PairSamplerKey(MissingSampler)}, "a paired lookup did not report exactly the missing image half and the missing sampler half: " + std::to_string(missed.size()) + " keys");
+    auto missingImage = PairImageKey(MissingImage);
+    std::ranges::copy(PairSampler(MissingImage), missingImage.begin() + Table::SamplerWord);
+    Require(missed == std::set<Table::Key>{missingImage, PairSamplerKey(MissingSampler)}, "a paired lookup did not report exactly the missing image half and the missing sampler half: " + std::to_string(missed.size()) + " keys");
     fixture.InsertPair(MissingImage);
     fixture.InsertPair(MissingSampler);
     run(0x992u);

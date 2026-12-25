@@ -1161,6 +1161,10 @@ void samplerTableEntryTests(const Device& device) {
     const std::array<std::uint64_t, 1> served{service.Register(registration)};
     service.Serve(served, recorder);
     const auto totals = service.Totals();
+    constexpr std::uint32_t Repeats = 256u;
+    for (std::uint32_t repeat = 0; repeat < Repeats; ++repeat) service.Serve(served, recorder);
+    const auto repeated = service.Totals().serveNanoseconds - totals.serveNanoseconds;
+    std::cout << "sampler table: " << totals.entries << " entries, first serve " << static_cast<double>(totals.serveNanoseconds) / 1000.0 << " us, repeated serve " << static_cast<double>(repeated) / 1000.0 / Repeats << " us\n";
     Require(totals.entries >= TableImages, "the images of a table read through a sampler table were not created");
     Require(totals.entries <= TableImages + TableSamplers, std::to_string(TableImages) + " images read through a table of " + std::to_string(TableSamplers) + " samplers hold " + std::to_string(totals.entries) + " key table entries");
     recorder.Sync();
@@ -1314,6 +1318,17 @@ void samplerLazyTests(const Device& device) {
     const auto misses = fixture.table->Totals().misses;
     reader.Read("lazy after the fill", 0x1202u);
     Require(fixture.table->Totals().misses == misses, "lazy mode missed a sampler half its registration names");
+    reader.Choose(0u, 7u);
+    fixture.records[1] = {1u, 0x31u, 950u, true};
+    fixture.write(1u, true);
+    reader.Choose(1u, 6u);
+    const auto created = service.Totals().created;
+    reader.Read("lazy unregistered samplers", 0x1203u);
+    service.Serve(served, recorder);
+    Require(service.Totals().created - created == 3u && reader.Expected(0u) != 0u && reader.Expected(1u) != 0u, "one miss of a new image through a sampler the registration does not name did not fill both of its halves: created " + std::to_string(service.Totals().created - created));
+    const auto filled = fixture.table->Totals().misses;
+    reader.Read("lazy unregistered samplers after the fill", 0x1204u);
+    Require(fixture.table->Totals().misses == filled, "a pair filled by one miss missed again");
     std::cout << "sampler halves: lazy mode is exact one serve after the miss\n";
 }
 
