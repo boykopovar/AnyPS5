@@ -1352,7 +1352,12 @@ void ShaderStageTests() {
         fast.context[0x2ab] = 4;
         fast.shader[0x8a] = 0x022c0245;
         fast.shader[0x8b] = 0x9002a;
-        const auto state = AgcDriver::Graphics::DecodeState(fast);
+        std::vector<AgcDriver::Graphics::RegisterRead> fastLog;
+        const auto state = [&] {
+            const AgcDriver::Graphics::RegisterReadLogScope logScope(&fastLog);
+            return AgcDriver::Graphics::DecodeState(fast);
+        }();
+        for (const auto read : fastLog) Require(AgcDriver::Graphics::DrawKeyCovers(read), "DrawKeyRegisters lacks a fast-launch register the decoder reads: " + std::to_string(read.offset));
         Require(state.stages.path == AgcDriver::Graphics::ShaderPath::Geometry && state.stages.vertexWaveSize == 32 && state.stages.mesh, "a fast-launch draw did not decode as wave32 geometry");
         const auto& mesh = *state.stages.mesh;
         Require(mesh.inputPrimitive == 1 && mesh.primitivesPerGroup == 1 && mesh.verticesPerGroup == 1 && mesh.maxVertices == 32 && mesh.maxPrimitives == 64 && mesh.threadsPerGroup == 64 && mesh.ldsSizeDwords == 128 && mesh.verticesPerPrimitive == 32, "a fast-launch subgroup did not decode as one point amplified by PRIM_AMP_FACTOR");
@@ -12303,6 +12308,16 @@ void barycentricEmulationTests() {
     };
     Require(!memberBuiltIn(patches.control, spv::BuiltInClipDistance) && !memberBuiltIn(patches.evaluation, spv::BuiltInClipDistance), "a generated tessellation stage declares clip distances the vertex shader does not write");
     Require(variableBuiltIn(clippedPatches.control, spv::BuiltInClipDistance) && memberBuiltIn(clippedPatches.control, spv::BuiltInClipDistance), "the generated control stage does not read the vertex clip distances as a separate built-in variable and pass them on in its per-vertex block");
+    expectFailure([&] { static_cast<void>(BuildBarycentricGeometryShader(clipped, fragment, target, limits)); }, "need shaderClipDistance");
+    const std::array<std::uint32_t, 3> geometryClipCapabilities{spv::CapabilityShader, spv::CapabilityGeometry, spv::CapabilityClipDistance};
+    auto geometryClipTarget = target;
+    geometryClipTarget.supportedCapabilities = geometryClipCapabilities;
+    const auto clippedGeometry = BuildBarycentricGeometryShader(clipped, fragment, geometryClipTarget, limits);
+    Require(VariableBuiltIns(geometry, spv::BuiltInClipDistance) == 0u && !DeclaresCapability(geometry, spv::CapabilityClipDistance), "the generated geometry stage declares clip distances the vertex shader does not write");
+    Require(VariableBuiltIns(clippedGeometry, spv::BuiltInClipDistance) == 2u && DeclaresCapability(clippedGeometry, spv::CapabilityClipDistance), "the generated geometry stage does not take and forward the vertex clip distances");
+    const std::array<CompiledShader, 3> clippedGeometryShaders{{{ShaderStage::Vertex, &clipped, 0}, {ShaderStage::Geometry, &clippedGeometry, 0}, {ShaderStage::Fragment, &fragment, 0}}};
+    ValidateShaders(clippedGeometryShaders, state, subgroup, false, false, false, true, false, false, true);
+    expectFailure([&] { ValidateShaders(clippedGeometryShaders, state, subgroup, false, false, false, true); }, "needs shaderClipDistance");
     Require(memberBuiltIn(clippedPatches.evaluation, spv::BuiltInClipDistance) && !variableBuiltIn(clippedPatches.evaluation, spv::BuiltInClipDistance), "the generated evaluation stage does not keep the clip distances in its per-vertex blocks");
     const std::array<CompiledShader, 4> clippedShaders{{{ShaderStage::Vertex, &clipped, 0}, {ShaderStage::TessellationControl, &clippedPatches.control, 0}, {ShaderStage::TessellationEvaluation, &clippedPatches.evaluation, 0}, {ShaderStage::Fragment, &fragment, 0}}};
     ValidateShaders(clippedShaders, state, subgroup, false, false, false, false, false, false, true);
@@ -14162,6 +14177,49 @@ void LastVertexPatchTests() {
     Require(!LastVertexPatches(base, std::span(shaders).first(1), false, true, false, false), "a draw without a pixel shader took the tessellation patches");
     const std::array<CompiledShader, 2> missing{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, nullptr, 0}}};
     Require(!LastVertexPatches(base, missing, false, true, false, false), "a draw without a compiled pixel shader took the tessellation patches");
+}
+
+void LastVertexPerVertexInputTests() {
+    using namespace AgcDriver::Graphics;
+    auto base = DecodeState(makeState());
+    base.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+    base.stages = {};
+    base.stages.path = ShaderPath::Vertex;
+    base.rectList = false;
+    base.primitiveRestart = false;
+    base.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    ShaderRecompiler::RecompileResult vertex{};
+    ShaderRecompiler::RecompileResult fragment{};
+    fragment.fragmentParameters = {{0, 0, true, false, false}, {1, 1, true, false, true}};
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+    Require(LastVertexPerVertexInputs(base, shaders, true), "a pass-through input read only at P0 kept its flat input with the last provoking vertex");
+    Require(!LastVertexPerVertexInputs(base, shaders, false), "a device without provokingVertexLast did not leave the draw to the tessellation patches");
+    auto state = base;
+    state.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
+    Require(!LastVertexPerVertexInputs(state, shaders, true), "a pass-through input read only at P0 lost its flat input with the first provoking vertex");
+    for (const auto topology : {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN}) {
+        state = base;
+        state.topology = topology;
+        Require(LastVertexPerVertexInputs(state, shaders, true), "a triangle strip or fan did not read its pass-through input per vertex");
+    }
+    for (const auto topology : {VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST}) {
+        state = base;
+        state.topology = topology;
+        Require(!LastVertexPerVertexInputs(state, shaders, true), "a topology without generated barycentric stages read its pass-through input per vertex");
+    }
+    state = base;
+    state.rectList = true;
+    Require(!LastVertexPerVertexInputs(state, shaders, true), "a rect list read its pass-through input per vertex");
+    for (const auto path : {ShaderPath::Tessellation, ShaderPath::Geometry}) {
+        state = base;
+        state.stages.path = path;
+        Require(!LastVertexPerVertexInputs(state, shaders, true), "a draw outside the vertex path read its pass-through input per vertex");
+    }
+    fragment.fragmentParameters = {{0, 0, true, false, false}, {1, 1, false, true, true}};
+    Require(!LastVertexPerVertexInputs(base, shaders, true), "a flat input beside a per-vertex pass-through input was recompiled");
+    Require(!LastVertexPerVertexInputs(base, std::span(shaders).first(1), true), "a draw without a pixel shader was recompiled");
+    const std::array<CompiledShader, 2> missing{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, nullptr, 0}}};
+    Require(!LastVertexPerVertexInputs(base, missing, true), "a draw without a compiled pixel shader was recompiled");
 }
 
 void UnobservedProvokingVertexTests() {
@@ -19093,6 +19151,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--unobserved-provoking-vertex") {
             UnobservedProvokingVertexTests();
             LastVertexPatchTests();
+            LastVertexPerVertexInputTests();
             ProvokingVertexTests();
             std::cout << "Unobserved provoking vertex checks passed\n";
             return 0;
