@@ -6664,10 +6664,11 @@ DescriptorCache::SetAllocation DescriptorCache::Allocate(VkDescriptorSetLayout l
     allocation.pNext = variableCount.has_value() ? &variableInfo : nullptr;
     allocation.descriptorSetCount = 1;
     allocation.pSetLayouts = &layout;
-    if (!fits) {
-        const auto same = std::find_if(kept.begin(), kept.end(), [&](const SetAllocation& set) {
-            return set.layout == layout && set.updateAfterBind == updateAfterBind && set.variableCount == variableCount && std::equal(set.sizes.begin(), set.sizes.end(), sizes.begin(), sizes.end(), [](const VkDescriptorPoolSize& a, const VkDescriptorPoolSize& b) { return a.type == b.type && a.descriptorCount == b.descriptorCount; });
-        });
+    const auto reusable = [&](const SetAllocation& set) {
+        return set.layout == layout && set.updateAfterBind == updateAfterBind && set.variableCount == variableCount && std::equal(set.sizes.begin(), set.sizes.end(), sizes.begin(), sizes.end(), [](const VkDescriptorPoolSize& a, const VkDescriptorPoolSize& b) { return a.type == b.type && a.descriptorCount == b.descriptorCount; });
+    };
+    const auto allocateDedicated = [&]() -> SetAllocation {
+        const auto same = std::find_if(kept.begin(), kept.end(), reusable);
         if (same != kept.end()) {
             dedicated.insert(same->pool);
             auto reused = std::move(*same);
@@ -6695,7 +6696,8 @@ DescriptorCache::SetAllocation DescriptorCache::Allocate(VkDescriptorSetLayout l
         ++stats.dedicatedPools;
         ++stats.sets;
         return created;
-    }
+    };
+    if (!fits) return allocateDedicated();
     auto& chain = updateAfterBind ? updateAfterBindPools : pools;
     for (std::size_t index = chain.size(); index != 0; --index) {
         auto& pool = chain[index - 1];
@@ -6719,7 +6721,16 @@ DescriptorCache::SetAllocation DescriptorCache::Allocate(VkDescriptorSetLayout l
     poolInfo.pPoolSizes = ChainPoolCreateSizes.data();
     chain.reserve(chain.size() + 1);
     VkDescriptorPool pool = VK_NULL_HANDLE;
-    Check(context.Function<PFN_vkCreateDescriptorPool>("vkCreateDescriptorPool")(context.device, &poolInfo, nullptr, &pool), "vkCreateDescriptorPool");
+    const auto created = context.Function<PFN_vkCreateDescriptorPool>("vkCreateDescriptorPool")(context.device, &poolInfo, nullptr, &pool);
+    if (updateAfterBind && (created == VK_ERROR_FRAGMENTATION || created == VK_ERROR_OUT_OF_DEVICE_MEMORY || created == VK_ERROR_OUT_OF_POOL_MEMORY)) {
+        std::erase_if(kept, [&](const SetAllocation& set) {
+            if (!set.updateAfterBind || reusable(set)) return false;
+            destroyPool(context.device, set.pool, nullptr);
+            return true;
+        });
+        return allocateDedicated();
+    }
+    Check(created, "vkCreateDescriptorPool");
     chain.push_back({pool});
     ++stats.pools;
     allocation.descriptorPool = pool;
@@ -7718,6 +7729,10 @@ void ShaderResources::addSamplerTable(const ShaderRecompiler::DescriptorBinding&
                 const auto elementWords = std::span<const std::uint32_t, 4>(binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4u, 4u);
                 const bool integerBorder = binding.samplerIntegerBorder.at(element);
                 auto resource = DecodeSamplerResource(elementWords, false, false, integerBorder);
+                for (std::uint32_t axis = 0u; axis < 3u; ++axis) {
+                    const auto clamp = (elementWords[0] >> (axis * 3u)) & 7u;
+                    Require(clamp != 4u && clamp != 5u && clamp != 7u, "a sampler table entry using half-border or mirrored-border addressing needs guest border coordinate handling, which is not implemented");
+                }
                 resource.compareEnable = binding.samplerDepthCompare.at(element);
                 Sampler::Validate(context, resource);
                 Require(!Sampler::ShaderAppliesLodBias(resource), "a sampler table entry with a LOD bias beyond the sampler limit needs a per-entry shader bias, which is not implemented");
@@ -9589,10 +9604,11 @@ bool ShaderResources::DescriptorRangesOverlap(std::uint64_t address, std::size_t
     return guestMemory.DescriptorRangesOverlap(address, bytes, superseded);
 }
 
-void ShaderResources::RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out, bool dataWritten) const {
+void ShaderResources::RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out, bool dataWritten, bool unknownImageReads) const {
     out.clear();
     guestMemory.RunAccesses(out);
     if (usesBda) out.push_back({0, std::numeric_limits<std::uint64_t>::max(), Recorder::RunAccessWritten});
+    if (unknownImageReads) out.push_back(Recorder::RunAccessAnyImageRead);
     for (const auto& [image, written] : StorageImages()) {
         const auto handle = reinterpret_cast<std::uint64_t>(image);
         out.push_back({handle, handle + 1, Recorder::RunAccessImage | (written ? Recorder::RunAccessWritten : 0u)});

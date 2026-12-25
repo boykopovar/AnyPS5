@@ -22,6 +22,9 @@
 
 namespace {
 
+constexpr double MinStickSaturationPercent = 50.0;
+constexpr double MaxStickSaturationPercent = 100.0;
+
 struct InputAction {
     std::string_view name;
     Pad::InputControl control;
@@ -269,6 +272,8 @@ Pad::InputBinding parseBinding(const InputAction& action, std::string_view sourc
 enum class InputSetting {
     LeftStickDeadzone,
     RightStickDeadzone,
+    LeftStickSaturation,
+    RightStickSaturation,
     MouseSensitivity,
     MouseVerticalScale,
     MouseCurve,
@@ -291,6 +296,8 @@ struct InputSettingName {
 constexpr auto settingNames = std::array{
     InputSettingName{"LeftStickDeadzone", InputSetting::LeftStickDeadzone},
     InputSettingName{"RightStickDeadzone", InputSetting::RightStickDeadzone},
+    InputSettingName{"LeftStickSaturation", InputSetting::LeftStickSaturation},
+    InputSettingName{"RightStickSaturation", InputSetting::RightStickSaturation},
     InputSettingName{"MouseSensitivity", InputSetting::MouseSensitivity},
     InputSettingName{"MouseVerticalScale", InputSetting::MouseVerticalScale},
     InputSettingName{"MouseCurve", InputSetting::MouseCurve},
@@ -368,6 +375,8 @@ void applySetting(Pad::InputSettings& settings, InputSetting setting, const std:
     switch (setting) {
         case InputSetting::LeftStickDeadzone: settings.leftStickDeadzonePercent = parseDeadzonePercent(value); break;
         case InputSetting::RightStickDeadzone: settings.rightStickDeadzonePercent = parseDeadzonePercent(value); break;
+        case InputSetting::LeftStickSaturation: settings.leftStickSaturationPercent = parseNumber(value, "LeftStickSaturation", MinStickSaturationPercent, MaxStickSaturationPercent); break;
+        case InputSetting::RightStickSaturation: settings.rightStickSaturationPercent = parseNumber(value, "RightStickSaturation", MinStickSaturationPercent, MaxStickSaturationPercent); break;
         case InputSetting::MouseSensitivity: settings.mouseSensitivity = parseMouseSensitivity(value); break;
         case InputSetting::MouseVerticalScale: settings.mouseVerticalScale = parseNumber(value, "mouse vertical scale", 0.1, 10.0); break;
         case InputSetting::MouseCurve: settings.mouseCurve = parseNumber(value, "mouse curve", 0.2, 5.0); break;
@@ -592,15 +601,17 @@ bool Pad::TryLoadInputMapping(std::string_view titleId, InputConfiguration& conf
     return true;
 }
 
-std::array<std::uint8_t, 2> Pad::StickWithDeadzone(std::int16_t x, std::int16_t y, int deadzonePercent) {
+std::array<std::uint8_t, 2> Pad::StickWithDeadzone(std::int16_t x, std::int16_t y, int deadzonePercent, double saturationPercent) {
     if (deadzonePercent < 0 || deadzonePercent > MaxStickDeadzonePercent) throw std::invalid_argument("Pad: stick deadzone out of range");
-    if (deadzonePercent == 0) return {stickByte(x), stickByte(y)};
+    if (!(saturationPercent >= MinStickSaturationPercent && saturationPercent <= MaxStickSaturationPercent)) throw std::invalid_argument("Pad: stick saturation out of range");
+    if (deadzonePercent == 0 && saturationPercent == MaxStickSaturationPercent) return {stickByte(x), stickByte(y)};
     const double normalizedX = std::max(x / 32767.0, -1.0);
     const double normalizedY = std::max(y / 32767.0, -1.0);
     const double magnitude = std::hypot(normalizedX, normalizedY);
     const double deadzone = deadzonePercent / 100.0;
     if (magnitude <= deadzone) return {stickByte(0), stickByte(0)};
-    const double scale = (magnitude - deadzone) / (1.0 - deadzone) / magnitude;
+    const double range = (1.0 - deadzone) * (saturationPercent / 100.0);
+    const double scale = (magnitude - deadzone) / range / magnitude;
     const auto axis = [scale](double value) {
         return stickByte(static_cast<std::int32_t>(std::lround(std::clamp(value * scale, -1.0, 1.0) * 32767.0)));
     };

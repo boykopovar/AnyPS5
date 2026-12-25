@@ -564,6 +564,83 @@ static void CheckFlushWhileReading() {
     std::filesystem::remove(filename);
 }
 
+static void ExpectNext(FileStream* stream, std::string_view expected, const char* call, const char* mode) {
+    char next[8]{};
+    const auto count = fread_nid_postfix(next, 1, expected.size(), stream);
+    if (std::string_view(next, count) == expected) return;
+    std::fprintf(stderr, "%s on a \"%s\" stream kept the pushed-back input: read \"%.*s\", expected \"%.*s\"\n",
+        call, mode, static_cast<int>(count), next, static_cast<int>(expected.size()), expected.data());
+    std::abort();
+}
+
+static void CheckSeekDropsPushback() {
+    const auto filename = "anyps5-seek-pushback-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    { std::ofstream seed(filename, std::ios::binary); seed << "0123456789"; Require(seed.good()); }
+    for (const char* mode : {"r", "rb", "r+b"}) {
+        FileStream* stream = fopen_nid_postfix(filename.c_str(), mode);
+        Require(stream != nullptr);
+        const auto pushAfter = [&](int count) {
+            Require(fseeko_nid_postfix(stream, 0, SEEK_SET) == 0);
+            for (int index = 0; index < count; ++index) Require(fgetc_nid_postfix(stream) == '0' + index);
+            Require(ungetc_nid_postfix('Z', stream) == 'Z');
+        };
+        pushAfter(2);
+        Require(fseek_nid_postfix(stream, 0, SEEK_CUR) == 0);
+        ExpectNext(stream, "1234", "fseek(0, SEEK_CUR)", mode);
+        pushAfter(5);
+        Require(fseeko_nid_postfix(stream, -2, SEEK_CUR) == 0);
+        ExpectNext(stream, "2345", "fseeko(-2, SEEK_CUR)", mode);
+        pushAfter(2);
+        Require(fseek_nid_postfix(stream, 1, SEEK_SET) == 0);
+        ExpectNext(stream, "1234", "fseek(1, SEEK_SET)", mode);
+        pushAfter(2);
+        Require(fseek_nid_postfix(stream, -9, SEEK_END) == 0);
+        ExpectNext(stream, "1234", "fseek(-9, SEEK_END)", mode);
+        pushAfter(1);
+        Require(ftello_nid_postfix(stream) == 0 && fseeko_nid_postfix(stream, 0, SEEK_SET) == 0);
+        ExpectNext(stream, "0123", "fseeko to the ftello position", mode);
+        pushAfter(2);
+        const std::int64_t position = 1;
+        Require(fsetpos_nid_postfix(stream, &position) == 0);
+        ExpectNext(stream, "1234", "fsetpos", mode);
+        pushAfter(2);
+        rewind_nid_postfix(stream);
+        ExpectNext(stream, "0123", "rewind", mode);
+        pushAfter(2);
+        Require(fgetc_nid_postfix(stream) == 'Z' && fseek_nid_postfix(stream, 1, SEEK_SET) == 0);
+        ExpectNext(stream, "1234", "fseek after the pushed-back byte was read", mode);
+        pushAfter(3);
+        if (ungetc_nid_postfix('Y', stream) == 'Y') {
+            Require(fseek_nid_postfix(stream, 1, SEEK_SET) == 0);
+            ExpectNext(stream, "1234", "fseek after two pushbacks", mode);
+        }
+        Require(fseeko_nid_postfix(stream, 0, SEEK_SET) == 0 && getwc_nid_postfix(stream) == u'0' && ungetwc_nid_postfix(u'W', stream) == u'W');
+        Require(fseek_nid_postfix(stream, 0, SEEK_SET) == 0);
+        ExpectNext(stream, "0123", "fseek after ungetwc", mode);
+        pushAfter(2);
+        Require(fseek_nid_postfix(stream, -5, SEEK_CUR) == -1 && *__error_nid_postfix() == 22);
+        Require(fseek_nid_postfix(stream, 0, 7) == -1 && *__error_nid_postfix() == 22);
+        ExpectNext(stream, "Z234", "a failed fseek", mode);
+        Require(fclose_nid_postfix(stream) == 0);
+    }
+    std::filesystem::remove(filename);
+}
+
+static void CheckReopenForgetsPushback() {
+#ifdef _WIN32
+    const auto filename = "anyps5-reopen-pushback-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    { std::ofstream seed(filename, std::ios::binary); seed << "0123456789"; Require(seed.good()); }
+    FileStream* stream = fopen_nid_postfix(filename.c_str(), "rb");
+    Require(stream != nullptr && fgetc_nid_postfix(stream) == '0' && ungetc_nid_postfix('Z', stream) == 'Z');
+    Require(freopen_nid_postfix(filename.c_str(), "rb", stream) == stream && fgetc_nid_postfix(stream) == '0');
+    { std::fstream rewrite(filename, std::ios::binary | std::ios::in | std::ios::out); rewrite << "abcdefghij"; Require(rewrite.good()); }
+    Require(fseek_nid_postfix(stream, 0, SEEK_CUR) == 0);
+    ExpectNext(stream, "1234", "fseek(0, SEEK_CUR) after freopen", "rb");
+    Require(fclose_nid_postfix(stream) == 0);
+    std::filesystem::remove(filename);
+#endif
+}
+
 static bool CheckBinaryModes() {
     const auto directory = "anyps5-byte-stream-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     Require(std::filesystem::create_directory(directory));
@@ -1064,6 +1141,8 @@ int main(int argc, char** argv) {
     CheckDescriptorAccessModes();
     Require(_Getmbcurmax_nid_postfix() == 3 && ___mb_cur_max_nid_postfix() == 1);
     CheckFlushWhileReading();
+    CheckSeekDropsPushback();
+    CheckReopenForgetsPushback();
     for (const int negative : {-1, -2, INT_MIN}) {
         *__error_nid_postfix() = 1234;
         Require(fdopen_nid_postfix(negative, "rb") == nullptr && *__error_nid_postfix() == 1234);

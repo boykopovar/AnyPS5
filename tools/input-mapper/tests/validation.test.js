@@ -39,6 +39,20 @@ test('an exclusive minimum rejects its bound and non-finite numbers', () => {
     }
 });
 
+test('stick saturation accepts and preserves decimal percentages in both settings', () => {
+    for (const name of ['LeftStickSaturation', 'RightStickSaturation']) {
+        assert.equal(findSetting(name.toLowerCase()), setting(name));
+        assert.ok(setting(name));
+        assert.equal(setting(name).builtin, '100');
+        for (const value of ['50', '80.5', '100']) {
+            assert.equal(settingValue(setting(name), value), '');
+        }
+        for (const value of ['49.9', '100.1', 'Infinity']) {
+            assert.equal(settingValue(setting(name), value), `${name} must be a number from 50 to 100.`);
+        }
+    }
+});
+
 test('an inclusive minimum accepts its bound and rejects values below it', () => {
     assert.equal(settingValue(setting('MouseVerticalScale'), '0.1'), '');
     assert.equal(settingValue(setting('MouseVerticalScale'), '10'), '');

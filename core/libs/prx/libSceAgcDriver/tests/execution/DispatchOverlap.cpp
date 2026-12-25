@@ -195,6 +195,19 @@ void SameBuildTwice() {
     Expect(Spare, 1, "one build twice, second target");
 }
 
+void OrderedTemplateRefreshHostVisible() {
+    Clear();
+    auto words = Header();
+    AddUserSgprs(words, 4);
+    for (std::uint32_t build = 0; build < Builds; ++build) {
+        if (build != 0) AddPartialFlush(words);
+        AddBuffer(words, 0x240u, Targets[build]);
+        AddDispatch(words, StoreCodes[0]);
+    }
+    Submit(words);
+    for (std::uint32_t build = 0; build < Builds; ++build) Expect(Targets[build], 1, "ordered refreshed template dispatch, target " + std::to_string(build + 1));
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -217,6 +230,7 @@ int main(int argc, char** argv) {
             const auto ordered = RunBuilds(true);
             check(ordered == 0, "dispatches ordered by partial flushes, round " + std::to_string(round + 1) + ": " + std::to_string(ordered) + " joined a run, expected 0");
             SameBuildTwice();
+            OrderedTemplateRefreshHostVisible();
             const auto dependent = ReadAfterWrite(true);
             check(dependent == 0, "a dispatch reading what the previous unordered one wrote, round " + std::to_string(round + 1) + ": " + std::to_string(dependent) + " joined a run, expected 0");
             const auto afterRead = WriteAfterAccess(true);

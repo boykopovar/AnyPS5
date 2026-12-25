@@ -382,7 +382,6 @@ struct Context {
     std::uint32_t imageTableCapacity = 0;
     std::uint32_t samplerTableCapacity = 0;
     bool individuallyFreeDescriptorSets = false;
-    bool detileWordGroupsFaulty = false;
     bool hostImportsInHeapUsage = false;
     bool queryBatchesNeedFence = false;
     bool tessellationPipelineCache = true;
