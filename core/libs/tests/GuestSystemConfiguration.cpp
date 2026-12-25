@@ -74,27 +74,6 @@ static void CheckPageSizeSysctl() {
     Require(sysctl_nid_postfix(mib, 2, &value, &length, &value, sizeof(value)) == -1 && *__error_nid_postfix() == 1);
     Require(sysctlbyname_nid_postfix("hw.pagesize", &value, &length, &value, sizeof(value)) == -1 && *__error_nid_postfix() == 1);
 }
-static void CheckPhysicalMemorySysctl(int number, const char* name) {
-    const int mib[] = {6, number};
-    const std::uint64_t expected = static_cast<std::uint64_t>(sysconf_nid_postfix(121)) * 0x4000;
-    *__error_nid_postfix() = 13;
-    std::size_t length = 0;
-    Require(sysctl_nid_postfix(mib, 2, nullptr, &length, nullptr, 0) == 0 && length == sizeof(std::uint64_t));
-    std::uint64_t value = 0;
-    length = sizeof(value);
-    Require(sysctl_nid_postfix(mib, 2, &value, &length, nullptr, 0) == 0 && value == expected && length == sizeof(std::uint64_t));
-    value = 0;
-    length = 16;
-    Require(sysctlbyname_nid_postfix(name, &value, &length, nullptr, 0) == 0 && value == expected && length == sizeof(std::uint64_t));
-    Require(*__error_nid_postfix() == 13);
-    unsigned char bytes[8] = {0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa};
-    length = 4;
-    Require(sysctlbyname_nid_postfix(name, bytes, &length, nullptr, 0) == -1 && *__error_nid_postfix() == 12);
-    Require(length == 4 && bytes[4] == 0xaa);
-    length = sizeof(value);
-    Require(sysctl_nid_postfix(mib, 2, &value, &length, &value, sizeof(value)) == -1 && *__error_nid_postfix() == 1);
-    Require(sysctlbyname_nid_postfix(name, &value, &length, &value, sizeof(value)) == -1 && *__error_nid_postfix() == 1);
-}
 static void CheckModelSysctl() {
     const int mib[] = {6, 2};
     *__error_nid_postfix() = 13;
@@ -703,13 +682,15 @@ static void CheckLoadAverageSysctl() {
     Require(sysctl_nid_postfix(mib, 2, &load, &length, &load, sizeof(load)) == -1 && *__error_nid_postfix() == 1);
 }
 static void CheckLeafWithTrailingComponent() {
-    const int leaves[][2] = {{6, 3}, {6, 2}, {6, 5}, {6, 7}, {1, 21}, {1, 24}, {1, 37}, {1, 46}, {1, 50}, {2, 2}};
+    const int leaves[][2] = {{6, 3}, {6, 2}, {6, 5}, {6, 7}, {6, 12}, {1, 21}, {1, 24}, {1, 37}, {1, 46}, {1, 50}, {2, 2}};
     for (const auto& leaf : leaves) {
         const int mib[] = {leaf[0], leaf[1], 0};
         char buffer[8] = {};
         std::size_t length = sizeof(buffer);
         *__error_nid_postfix() = 13;
         Require(sysctl_nid_postfix(mib, 3, buffer, &length, nullptr, 0) == -1 && *__error_nid_postfix() == 20);
+        Require(length == sizeof(buffer));
+        *__error_nid_postfix() = 13;
         Require(sysctl_nid_postfix(mib, 3, buffer, &length, buffer, sizeof(buffer)) == -1 && *__error_nid_postfix() == 20);
         Require(length == sizeof(buffer));
     }
@@ -1246,10 +1227,7 @@ static void CheckNameToMib() {
     Require(sysctlnametomib_nid_postfix("hw.realmem", mib, &size) == 0 && size == 2);
     std::uint64_t realmem = 0;
     length = sizeof(realmem);
-    Require(sysctl_nid_postfix(mib, static_cast<std::uint32_t>(size), &realmem, &length, nullptr, 0) == 0);
-    std::uint64_t namedRealmem = 0;
-    length = sizeof(namedRealmem);
-    Require(sysctlbyname_nid_postfix("hw.realmem", &namedRealmem, &length, nullptr, 0) == 0 && realmem == namedRealmem);
+    Require(sysctl_nid_postfix(mib, static_cast<std::uint32_t>(size), &realmem, &length, nullptr, 0) == -1 && *__error_nid_postfix() == 2);
     size = 4;
     Require(sysctlnametomib_nid_postfix("kern.proc.pathname", mib, &size) == 0 && size == 3);
     mib[3] = -1;
@@ -1463,8 +1441,6 @@ int main() {
     CheckProcessorCountSysctl();
     CheckSysctlPointerFaults();
     CheckPageSizeSysctl();
-    CheckPhysicalMemorySysctl(5, "hw.physmem");
-    CheckPhysicalMemorySysctl(12, "hw.realmem");
     CheckModelSysctl();
     CheckMeasuredIntegerSysctl();
     CheckTscFrequencySysctl();

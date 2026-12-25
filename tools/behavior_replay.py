@@ -13,8 +13,12 @@ or null for Output. Output data becomes silence. Only signed 16-bit stereo
 """
 
 import argparse
+import errno
+import io
 import json
 import math
+import os
+import sys
 from collections import defaultdict
 from pathlib import Path
 
@@ -186,6 +190,32 @@ def generate_regression(rows):
     return "\n".join(lines + ["    return 0;", "}", ""])
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
@@ -196,6 +226,8 @@ def main():
     mode.add_argument("--cases", action="store_true")
     mode.add_argument("--generate", type=Path)
     args = parser.parse_args()
+    if args.generate and args.atol != 0:
+        parser.error("--atol is only used when comparing captures")
     try:
         if args.generate and not args.actual:
             code = generate_regression(calls(args.reference))
@@ -204,7 +236,7 @@ def main():
         elif args.actual and not args.generate:
             mode = "cases" if args.cases else "threads" if args.per_thread else "sequence"
             result = compare_behavior(calls(args.reference), calls(args.actual), mode, args.atol)
-            print(json.dumps(result, indent=2))
+            write_stdout(json.dumps(result, indent=2) + "\n")
             if result["mismatches"]:
                 raise SystemExit(1)
         else:

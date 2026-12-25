@@ -31,6 +31,14 @@ template<typename TAction> static void RequireThrows(TAction action, std::source
     Require(false, location);
 }
 
+template<typename TAction> static bool Faults(const char* name, TAction action) {
+    try { action(); } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strncmp(message, name, std::strlen(name)) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 static std::string NameOf(std::size_t length) { return std::string(length, 'a'); }
 
 static void TestMutex() {
@@ -41,7 +49,7 @@ static void TestMutex() {
     Require(pthread_mutex_lock_nid_postfix(&mutex) == 0);
     Require(pthread_mutex_setname_np_nid_postfix(&mutex, "held") == GuestEagain && mutex->_name == "first");
     Require(pthread_mutex_unlock_nid_postfix(&mutex) == 0);
-    RequireThrows([] { pthread_mutex_setname_np_nid_postfix(nullptr, "mutex"); });
+    Require(Faults("pthread_mutex_setname_np_nid_postfix", [] { pthread_mutex_setname_np_nid_postfix(nullptr, "mutex"); }));
     Require(pthread_mutex_destroy_nid_postfix(&mutex) == 0);
     RequireThrows([&] { pthread_mutex_setname_np_nid_postfix(&mutex, "destroyed"); });
     PthreadMutex fresh = nullptr;
@@ -178,11 +186,11 @@ static void TestBarrier() {
     Require(pthread_barrier_setname_np_nid_postfix(&barrier, "first") == 0 && barrier->name == "first");
     Require(pthread_barrier_wait_nid_postfix(&barrier) == -1);
     Require(pthread_barrier_setname_np_nid_postfix(&barrier, "second") == GuestEagain && barrier->name == "first");
-    RequireThrows([] { pthread_barrier_setname_np_nid_postfix(nullptr, "barrier"); });
+    Require(Faults("pthread_barrier_setname_np_nid_postfix", [] { pthread_barrier_setname_np_nid_postfix(nullptr, "barrier"); }));
     Require(pthread_barrier_destroy_nid_postfix(&barrier) == 0);
-    RequireThrows([&] { pthread_barrier_setname_np_nid_postfix(&barrier, "destroyed"); });
+    Require(Faults("pthread_barrier_setname_np_nid_postfix", [&] { pthread_barrier_setname_np_nid_postfix(&barrier, "destroyed"); }));
     PthreadBarrierPrivate* unset = nullptr;
-    RequireThrows([&] { pthread_barrier_setname_np_nid_postfix(&unset, "unset"); });
+    Require(Faults("pthread_barrier_setname_np_nid_postfix", [&] { pthread_barrier_setname_np_nid_postfix(&unset, "unset"); }));
 }
 
 int main() {

@@ -491,6 +491,28 @@ void TestCapturedSessions() {
     Require(allocations.empty());
 }
 
+void TestSessionFree() {
+    const Bytes captured = CapturedTls12Session();
+    const unsigned char* cursor = nullptr;
+    LibreSsl3SslSession* session = Decode(captured, cursor);
+    Require(session != nullptr);
+    Require(session->references == 1);
+    Require(SSL_SESSION_up_ref_nid_postfix(session) == 1);
+    Require(session->references == 2);
+    SSL_SESSION_free_nid_disambig1_nid_postfix(session);
+    Require(session->references == 1);
+    Require(std::string_view(session->tlsextHostname) == Hostname);
+    Require(session->peerCert != nullptr);
+    Require(!allocations.empty());
+    SSL_SESSION_free_nid_disambig1_nid_postfix(session);
+    Require(allocations.empty());
+    SSL_SESSION_free_nid_disambig1_nid_postfix(nullptr);
+    RequireFault([] {
+        SSL_SESSION_free_nid_disambig1_nid_postfix(reinterpret_cast<LibreSsl3SslSession*>(std::uintptr_t{1}));
+    });
+    Require(allocations.empty());
+}
+
 void TestFieldRoundTrips() {
     LibreSsl3X509* peer = DecodeFixtureCertificate();
     const std::size_t baseline = allocations.size();
@@ -1326,6 +1348,7 @@ int main() {
     TestDecodeIntoExisting();
     TestPeerCertificate();
     TestCapturedSessions();
+    TestSessionFree();
     TestFieldRoundTrips();
     TestLibreSslFieldRules();
     TestPeerCertificateFailures();

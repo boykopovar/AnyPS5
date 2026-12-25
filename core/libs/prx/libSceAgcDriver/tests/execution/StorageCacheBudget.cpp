@@ -129,6 +129,52 @@ void CompletedDirtyImage(AgcDriver::VulkanDevice& device, std::uint64_t base, bo
     Require(*reinterpret_cast<const std::uint32_t*>(base) == 0x3f800000u, "reclaim lost the completed shader store");
 }
 
+void SharedImageReclaim(AgcDriver::VulkanDevice& device, std::uint64_t base) {
+    using AgcDriver::Graphics::ShaderResources;
+    const auto second = base + SurfaceBytes;
+    const auto third = second + SurfaceBytes;
+    const auto cached = [](std::uint64_t address) { return StorageTexture::FindLive(address, SurfaceBytes) != nullptr; };
+    auto& resources = AgcDriver::Graphics::SharedResourceCache();
+    std::uint64_t budget = 0;
+    const auto takeReader = [&] {
+        const auto image = Store(device, base, 0, false);
+        Require(image != nullptr && image->Dirty(), "the completed writer did not leave dirty storage");
+        budget = 2u * image->BudgetBytes();
+        std::vector<std::shared_ptr<ShaderResources>> taken;
+        Require(resources.TryRemoveImage(image.get(), &taken) && taken.size() == 1u, "the dispatch did not leave one cached resource set reading its image");
+        return std::move(taken.front());
+    };
+    auto used = takeReader();
+    auto unused = takeReader();
+    Require(used != unused, "the second dispatch reused the resource set taken out of the cache");
+    const std::weak_ptr<ShaderResources> kept = unused;
+    resources.Insert({0xffffffffu, 1u}, used);
+    resources.Insert({0xffffffffu, 2u}, std::move(unused));
+    unused.reset();
+    Require(kept.use_count() == 1, "the unused resource set has an owner besides the cache");
+    AgcDriver::Graphics::OverrideCacheBudgetForTest(budget);
+    const auto submit = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(Recorder::Active() != nullptr && Recorder::Active()->Recording(), "the unrelated writes are not recording");
+        device.SubmitRecorded(true);
+    };
+    Record(device, second);
+    Record(device, third);
+    Require(StorageTexture::LiveBudgetBytes() > budget, "the three images fit the storage budget");
+    submit();
+    const bool imageKept = cached(base);
+    const bool setKept = !kept.expired();
+    used.reset();
+    Record(device, third);
+    submit();
+    const bool reclaimed = !cached(base);
+    device.WaitIdle();
+    Require(imageKept, "submission reclaimed an image that a resource set in use reads");
+    Require(setKept, "submission dropped an unused resource set although another set in use keeps its image");
+    Require(reclaimed && kept.expired(), "submission did not reclaim the image after its last user finished");
+    Require(*reinterpret_cast<const std::uint32_t*>(base) == 0x3f800000u, "reclaim lost the completed shader store");
+}
+
 int RetainedBatch() {
 #ifdef _WIN32
     Require(_putenv_s("APS5_TEXTURE_CACHE_MIB", "32") == 0, "cannot set the test cache budget");
@@ -296,7 +342,8 @@ int main(int argc, char** argv) {
         const bool retainedImageBudget = argc == 2 && std::string(argv[1]) == "--retained-image-budget";
         const bool cachedCompletedDirtyImage = argc == 2 && std::string(argv[1]) == "--completed-dirty-image-cached";
         const bool completedDirtyImage = argc == 2 && std::string(argv[1]) == "--completed-dirty-image";
-        Require(argc == 1 || budgetOnly || retainedImageBudget || completedDirtyImage || cachedCompletedDirtyImage, "storage cache budget: unknown arguments");
+        const bool sharedImageReclaim = argc == 2 && std::string(argv[1]) == "--shared-image-reclaim";
+        Require(argc == 1 || budgetOnly || retainedImageBudget || completedDirtyImage || cachedCompletedDirtyImage || sharedImageReclaim, "storage cache budget: unknown arguments");
 #ifdef _WIN32
         Require(_putenv_s("APS5_TEXTURE_CACHE_MIB", "32") == 0, "cannot set the test cache budget");
 #else
@@ -322,6 +369,11 @@ int main(int argc, char** argv) {
         try {
             if (completedDirtyImage || cachedCompletedDirtyImage) {
                 CompletedDirtyImage(*device, base, cachedCompletedDirtyImage);
+                release();
+                return 0;
+            }
+            if (sharedImageReclaim) {
+                SharedImageReclaim(*device, base);
                 release();
                 return 0;
             }

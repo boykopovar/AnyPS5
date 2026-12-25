@@ -24,22 +24,22 @@ int toPosix(int result) {
 extern "C" {
 
 int APS5_VABI pthread_cond_destroy_nid_postfix(PthreadCond* cond) {
-    if (!cond) return PosixThread::GUEST_EINVAL;
+    if (!cond) GuestFault_nid_no_patch(__func__);
     return toPosix(scePthreadCondDestroy(cond));
 }
 
 int APS5_VABI pthread_cond_broadcast_nid_postfix(PthreadCond* cond) {
-    if (!cond) return PosixThread::GUEST_EINVAL;
+    if (!cond) GuestFault_nid_no_patch(__func__);
     return toPosix(scePthreadCondBroadcast(cond));
 }
 
 int APS5_VABI pthread_cond_init_nid_postfix(PthreadCond* cond, const PthreadCondattr* attr) {
-    if (!cond) return PosixThread::GUEST_EINVAL;
+    if (!cond) GuestFault_nid_no_patch(__func__);
     return toPosix(scePthreadCondInit(cond, attr, nullptr));
 }
 
 int APS5_VABI pthread_cond_signal_nid_postfix(PthreadCond* cond) {
-    if (!cond) return PosixThread::GUEST_EINVAL;
+    if (!cond) GuestFault_nid_no_patch(__func__);
     return toPosix(scePthreadCondSignal(cond));
 }
 
