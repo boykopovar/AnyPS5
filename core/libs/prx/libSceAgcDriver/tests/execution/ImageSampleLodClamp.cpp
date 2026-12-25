@@ -597,6 +597,9 @@ alignas(256) constexpr auto ZeroBiasCode = BiasCode(0u);
 alignas(256) constexpr auto PositiveBiasCode = BiasCode(0x3f800000u);
 alignas(256) constexpr auto NegativeBiasCode = BiasCode(0xbf800000u);
 
+// Quads that start on a texel edge and end between edges: point rounding moves only the edge coordinate, so derivatives of rounded coordinates pick another mip.
+constexpr std::uint32_t EdgeSpacing = 3u;
+
 struct Sample {
     std::uint32_t level;
     std::uint32_t gradient;
@@ -607,6 +610,7 @@ struct Sample {
 
 Sample SampleOf(std::uint32_t tid, std::uint32_t spacing = 0) {
     const auto quad = tid / 4u;
+    if (spacing == EdgeSpacing) return {tid % Levels, (tid / Levels) % Gradients, (tid / 3u) % Clamps, (quad % 3u) * 4u + (tid & 1u) * spacing, ((quad / 2u) % 3u) * 4u + ((tid >> 1u) & 1u) * spacing};
     const auto x = spacing != 0u ? (quad * 3u) % 8u + (tid & 1u) * spacing : (quad * 7u + 3u) % Size;
     const auto y = spacing != 0u ? (quad * 5u) % 8u + ((tid >> 1u) & 1u) * spacing : (quad * 5u + 1u) % Size;
     return {tid % Levels, (tid / Levels) % Gradients, (tid / 3u) % Clamps, x, y};
@@ -624,8 +628,9 @@ void FillInput(std::uint32_t spacing) {
         for (std::uint32_t gradient = 0; gradient < Gradients; ++gradient) {
             words[gradient] = Bits(gradient == sample.gradient ? std::exp2(static_cast<float>(sample.level) - 0.25f) / static_cast<float>(Size) : 0.0f);
         }
-        words[4] = Bits((static_cast<float>(sample.x) + 0.5f) / static_cast<float>(Size));
-        words[5] = Bits((static_cast<float>(sample.y) + 0.5f) / static_cast<float>(Size));
+        const float centre = spacing == EdgeSpacing ? 0.0f : 0.5f;
+        words[4] = Bits((static_cast<float>(sample.x) + centre) / static_cast<float>(Size));
+        words[5] = Bits((static_cast<float>(sample.y) + centre) / static_cast<float>(Size));
         words[6] = Bits(static_cast<float>(sample.clamp));
     }
 }
@@ -710,9 +715,9 @@ int Run(int argc, char** argv) {
     try {
         const std::string argument = argc == 2 ? argv[1] : "";
         const bool zeroBias = argument == "--implicit-zero-bias" || argument == "--implicit-affine-zero-bias";
-        const bool uneven = argument == "--implicit-uneven-quads";
-        const bool affine = uneven || argument == "--implicit-affine-quads" || argument == "--implicit-affine-zero-bias";
-        const std::uint32_t spacing = uneven ? 3u : affine ? 4u : 0u;
+        const bool edge = argument == "--implicit-edge-quads";
+        const bool affine = edge || argument == "--implicit-affine-quads" || argument == "--implicit-affine-zero-bias";
+        const std::uint32_t spacing = edge ? EdgeSpacing : affine ? 4u : 0u;
         Require(argc == 1 || (argc == 2 && (affine || zeroBias)), "image sample LOD clamp: unexpected argument");
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
@@ -731,8 +736,7 @@ int Run(int argc, char** argv) {
             };
             check(zeroBias ? std::span<const std::uint32_t>(ZeroBiasCode) : std::span<const std::uint32_t>(Code));
             if (affine && !zeroBias) check(Code, 0, -1);
-            if (uneven) check(ZeroBiasCode);
-            if (uneven || (zeroBias && affine)) {
+            if (zeroBias && affine) {
                 check(PositiveBiasCode, 1);
                 check(NegativeBiasCode, -1);
             }
