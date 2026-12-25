@@ -3228,6 +3228,7 @@ struct ReusedTable {
     std::vector<GuestMemory::UnchangedQuery> queries;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> mappingRanges;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> trackedRanges;
     std::vector<GuestMemory::UnchangedQuery> trackedProof;
     std::uint64_t trackedProofImports = 0;
     std::vector<std::uint64_t> imageSamplers;
@@ -3256,7 +3257,8 @@ std::size_t ReusedTableBytes(const ReusedTable& table) {
     const auto depthFlags = table.depthCompare.size();
     std::size_t bytes = sizeof(table) + reserved(table.words) + reserved(table.shapes) + reserved(table.elements) +
         reserved(table.queries) + reserved(table.ranges) + reserved(table.imageSamplers) + reserved(table.samplers) +
-        reserved(table.bound) + reserved(table.representatives) + reserved(table.cachedEntries) + reserved(table.order);
+        reserved(table.bound) + reserved(table.representatives) + reserved(table.cachedEntries) + reserved(table.order) +
+        reserved(table.trackedRanges) + reserved(table.trackedProof);
     if (depthFlags > 64u) bytes += 8u * ((depthFlags - 1u) / 64u + 1u);
     const std::weak_ptr<Texture> noTexture;
     constexpr auto textureAllocation = sizeof(Texture) + 2u * sizeof(std::weak_ptr<Texture>) + alignof(Texture);
@@ -3379,13 +3381,13 @@ bool TableCurrent(ReusedTable& table) {
         if (StorageTexture::AnyPendingOverlaps(table.ranges) || StorageTexture::PendingSerial() != serial) return false;
         table.pendingSerial = serial;
     }
-    const bool memoize = epoch != 0 && !table.mappingRanges.empty() && table.mappingRanges.size() < table.queries.size();
+    const bool memoize = epoch != 0 && !table.trackedRanges.empty() && table.trackedRanges.size() < table.queries.size();
     const auto proofGeneration = memoize ? GuestMemory::TrackerGeneration() : 0;
     if (!GuestMemory::UnchangedSinceAll(table.queries) || table.state != CurrentTableState() || GuestAllocations::GuestAllocationsRetiring_nid_no_patch()) return false;
     table.trackedProof.clear();
     if (proofGeneration > 1 && StorageTexture::PendingSerial() == serial && HostImportSetGeneration() == imports) {
-        table.trackedProof.reserve(table.mappingRanges.size());
-        for (const auto& [begin, end] : table.mappingRanges) {
+        table.trackedProof.reserve(table.trackedRanges.size());
+        for (const auto& [begin, end] : table.trackedRanges) {
             table.trackedProof.push_back({begin, static_cast<std::size_t>(end - begin), proofGeneration - 1u});
         }
         table.trackedProofImports = imports;
@@ -8695,6 +8697,7 @@ void ShaderResources::resolveImageTables() {
                 if (fresh.shareable && std::none_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) {
                     return element.resource.fmaskCmaskAddress != 0;
                 })) {
+                    fresh.trackedRanges = MergedTableRanges(fresh.ranges);
                     auto mapped = fresh.ranges;
                     for (const auto& element : fresh.elements) {
                         if (element.compared) mapped.emplace_back(element.resource.baseAddress, element.resource.baseAddress + element.guestBytes);
