@@ -34,6 +34,17 @@ inline void RequireWritableGuest(void* pointer, std::size_t size, const char* fu
     if (!isWritable) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 }
 
+inline void RequireReadableGuest(const void* pointer, std::size_t size, const char* function) {
+    if (!GuestReadable_nid_no_patch(pointer, size)) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+template<typename T>
+T& CheckedGuest(T* object, const char* function) {
+    if constexpr (std::is_const_v<T>) RequireReadableGuest(object, sizeof(T), function);
+    else RequireWritableGuest(object, sizeof(T), function);
+    return *object;
+}
+
 template<typename T>
 class LoadedGuest {
 public:
