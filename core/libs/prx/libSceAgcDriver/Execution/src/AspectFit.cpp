@@ -50,6 +50,18 @@ AspectFitRect ComputePresentationRect(PresentationAspect aspect, std::uint32_t s
     return AspectFitRect{0, 0, destinationWidth, destinationHeight};
 }
 
+AspectFitRect ComputeOverlayPresentationRect(AspectFitSize overlaySize, AspectFitSize destinationSize, AspectFitSize mainSize) {
+    const auto aspect = configuredAspect();
+    if (aspect != PresentationAspect::Native || mainSize.width == 0 || mainSize.height == 0) {
+        return ComputePresentationRect(aspect, overlaySize.width, overlaySize.height, destinationSize.width, destinationSize.height);
+    }
+    const auto main = ComputePresentationRect(aspect, mainSize.width, mainSize.height, destinationSize.width, destinationSize.height);
+    auto overlay = ComputeContainRect_nid_postfix(overlaySize.width, overlaySize.height, main.width, main.height);
+    overlay.x += main.x;
+    overlay.y += main.y;
+    return overlay;
+}
+
 extern "C" {
 
 double ComputeContainScale_nid_postfix(std::uint32_t sourceWidth, std::uint32_t sourceHeight, std::uint32_t boundsWidth, std::uint32_t boundsHeight, bool allowUpscale) {

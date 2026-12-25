@@ -582,7 +582,7 @@ void passConvertsPq(const Context& context, PresentationPass& pass, const Source
     }
 }
 
-std::vector<std::byte> overlayPresent(const Context& context, PresentationPass& pass, PresentationPass& planes, const Source& main, const Image* mainImage, const Source& overlay, const Image* overlayImage, VkExtent2D extent) {
+std::vector<std::byte> overlayPresent(const Context& context, PresentationPass& pass, PresentationPass& planes, const Source& main, const Image* mainImage, const Source& overlay, const Image* overlayImage, VkExtent2D extent, bool capture = false) {
     Image destination(context, VK_FORMAT_B8G8R8A8_UNORM, extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     const auto bytes = static_cast<std::size_t>(extent.width) * extent.height * 4;
     Buffer readback(context, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -602,7 +602,8 @@ std::vector<std::byte> overlayPresent(const Context& context, PresentationPass& 
         }
         if (overlayImage != nullptr) planes.Bind(1, overlayImage->Handle(), overlay.width, overlay.height, overlay.pixelFormat, AgcDriver::SdrToneMapLuminanceNits);
         else planes.BindTexels(1, commands, overlay.words, overlay.width, overlay.height, overlay.pixelFormat, AgcDriver::SdrToneMapLuminanceNits);
-        planes.RecordOverlay(commands, 1, destination.Handle(), VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, extent, loaded, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
+        planes.RecordOverlay(commands, 1, destination.Handle(), VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, extent, loaded, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, capture,
+                             mainImage != nullptr ? AgcDriver::AspectFitSize{main.width, main.height} : AgcDriver::AspectFitSize{});
         readImage(context, commands, destination, readback);
         batch.SubmitAndWait();
     }
@@ -995,6 +996,21 @@ void nativePresentTests(const Context& context) {
     const VkExtent2D small{100, 100};
     Require(largestDifference(convertPathPresent(context, source, small), passPresent(context, pass, source, *resident, small, VK_FORMAT_B8G8R8A8_UNORM)) <= 2,
             "native downscale differs from the filtered blit");
+
+    PresentationPass planes(context, 2);
+    for (const auto overlayExtent : {VkExtent2D{400, 260}, VkExtent2D{100, 65}}) {
+        const auto overlay = makeSource(Bgra8, VK_FORMAT_B8G8R8A8_UNORM, overlayExtent.width, overlayExtent.height, 0x0f0f0f0fu, true);
+        const auto overlayImage = residentImage(context, overlay);
+        const auto captured = overlayPresent(context, pass, planes, source, resident.get(), overlay, overlayImage.get(), {source.width, source.height}, true);
+        auto expected = drawn;
+        const auto rowBytes = static_cast<std::size_t>(source.width) * 4;
+        for (std::uint32_t y = 0; y < source.height; ++y) {
+            std::memcpy(expected.data() + (static_cast<std::size_t>(y + 12) * large.width + 18) * 4,
+                        captured.data() + static_cast<std::size_t>(y) * rowBytes, rowBytes);
+        }
+        Require(overlayPresent(context, pass, planes, source, resident.get(), overlay, overlayImage.get(), large) == expected,
+                "native overlay of a different size does not match the centered capture");
+    }
 }
 
 void stageExtentTests() {
