@@ -496,6 +496,40 @@ static int WaylandWindowTest(bool expectTimeout) {
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
     return 0;
 }
+
+static bool ReachesSize(const DisplayWindow& window, HostWindowSize wanted) {
+    constexpr auto AnswerTime = std::chrono::seconds(5);
+    const auto deadline = std::chrono::steady_clock::now() + AnswerTime;
+    for (;;) {
+        SDL_PumpEvents();
+        HostWindowSize size;
+        SDL_GetWindowSize(window.Handle(), &size.width, &size.height);
+        if (size == wanted) return true;
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        SDL_Delay(1);
+    }
+}
+
+static int WaylandBorderlessTest() {
+    OwnedDirectory owned;
+    Require(SDL_InitSubSystem(SDL_INIT_VIDEO) == 0, SDL_GetError());
+    {
+        DisplayWindow window;
+        window.Ensure(640, 360);
+        HostWindowSize before;
+        SDL_GetWindowSize(window.Handle(), &before.width, &before.height);
+        SDL_Rect display{};
+        Require(SDL_GetDisplayBounds(SDL_GetWindowDisplayIndex(window.Handle()), &display) == 0, SDL_GetError());
+        window.ToggleBorderless();
+        Require(Fullscreen(window), "F2 did not ask the compositor for a fullscreen window");
+        Require(ReachesSize(window, HostWindowSize{display.w, display.h}), "F2 did not size the window to its display");
+        window.ToggleBorderless();
+        Require(!Fullscreen(window), "leaving borderless kept the window fullscreen");
+        Require(ReachesSize(window, before), "leaving borderless did not restore the windowed size");
+    }
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    return 0;
+}
 #endif
 
 int main(int argc, char** argv) {
@@ -504,6 +538,7 @@ int main(int argc, char** argv) {
 #ifdef __linux__
     if (argc > 1 && std::strcmp(argv[1], "server-decoration") == 0) return WaylandWindowTest(false);
     if (argc > 1 && std::strcmp(argv[1], "configure-timeout") == 0) return WaylandWindowTest(true);
+    if (argc > 1 && std::strcmp(argv[1], "borderless") == 0) return WaylandBorderlessTest();
     if (argc > 1 && std::strcmp(argv[1], "libdecor-configure") == 0) return WaylandWindowTest(false);
     if (argc > 1 && std::strcmp(argv[1], "libdecor-retry") == 0) return WaylandWindowTest(false);
 #endif

@@ -17,6 +17,7 @@
 #include <thread>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -45,6 +46,11 @@ int initialDisplayIndex() {
     const auto count = SDL_GetNumVideoDisplays();
     require(end != value && *end == '\0' && index >= 0 && index < count, "ANYPS5_DISPLAY_INDEX is not a connected display index");
     return static_cast<int>(index);
+}
+
+bool hostPlacesWindows() {
+    const char* driver = SDL_GetCurrentVideoDriver();
+    return driver != nullptr && std::strcmp(driver, "wayland") == 0;
 }
 
 void applyAppIcon(SDL_Window* window) {
@@ -190,6 +196,11 @@ void DisplayWindow::ToggleBorderless() {
 }
 
 void DisplayWindow::enterBorderless() {
+    if (hostPlacesWindows()) {
+        hostWindow->SetFullscreen(true);
+        borderless = true;
+        return;
+    }
     const auto displayIndex = SDL_GetWindowDisplayIndex(window);
     require(displayIndex >= 0, SDL_GetError());
     SDL_Rect bounds{};
@@ -210,6 +221,11 @@ void DisplayWindow::enterBorderless() {
 }
 
 void DisplayWindow::leaveBorderless() {
+    if (hostPlacesWindows()) {
+        hostWindow->SetFullscreen(false);
+        borderless = false;
+        return;
+    }
     SDL_SetWindowBordered(window, SDL_TRUE);
     if (windowedRect.width > 0 && windowedRect.height > 0) {
         SDL_SetWindowSize(window, windowedRect.width, windowedRect.height);
