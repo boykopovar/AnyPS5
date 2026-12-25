@@ -11808,8 +11808,16 @@ void verifyPositionExportComponents() {
     }};
     for (const auto& test : cases) {
         for (std::uint32_t component = 0; component < 4; ++component) {
-            const auto output = ShaderRecompiler::DecodePositionExportComponent(test.control, 1u, component);
+            const auto output = ShaderRecompiler::DecodePositionExportComponent(test.control, 1u, component, false);
             require(output.clipDistance == test.clip[component] && output.cullDistance == test.cull[component], "PA_CL_VS_OUT_CNTL decoded a position component to the wrong clip or cull distance");
+        }
+    }
+    constexpr std::uint32_t layerAndViewport = (1u << 18u) | (1u << 19u) | (1u << 21u);
+    for (const bool gcn : {false, true}) {
+        for (std::uint32_t component = 0; component < 4; ++component) {
+            const auto output = ShaderRecompiler::DecodePositionExportComponent(layerAndViewport, 1u, component, gcn);
+            require(output.layer == (component == 2u), "the misc vector's render target index was not read from z");
+            require(output.viewport == (component == (gcn ? 3u : 2u)), "the misc vector's viewport index was read from the wrong component");
         }
     }
 }
