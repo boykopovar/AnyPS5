@@ -4,6 +4,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
+#include "prx/libc/include/GuestFileName.hpp"
 #include "prx/libc/include/AppArchive.hpp"
 #include <dirent.h>
 #include <unistd.h>
@@ -159,7 +160,7 @@ bool ReadNative(NativeDirectory* native, std::filesystem::path& component, std::
     }
     component = fileName;
     const auto utf8 = component.u8string();
-    name.assign(utf8.begin(), utf8.end());
+    name = GuestFileName::FromHost(std::string(utf8.begin(), utf8.end()));
     inode = fileId != 0 ? WindowsFileNumber_nid_no_patch(fileId) : StableFileNumber(native->seed, fileName);
     return true;
 }

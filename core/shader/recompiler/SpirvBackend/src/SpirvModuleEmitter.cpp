@@ -402,6 +402,51 @@ std::uint32_t EmitAttributeValue(SpirvEmitterState& state, std::uint32_t attr, s
     return bits;
 }
 
+std::uint32_t SelectParameterDeltaNan(SpirvEmitterState& state, std::uint32_t lhsF32, std::uint32_t rhsF32, std::uint32_t otherBits) {
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto lhsBits = Unary(state, spv::OpBitcast, u32, lhsF32);
+    const auto rhsBits = Unary(state, spv::OpBitcast, u32, rhsF32);
+    const auto isNan = [&](std::uint32_t bits) { return Binary(state, spv::OpUGreaterThan, boolean, Binary(state, spv::OpBitwiseAnd, u32, bits, ConstantU32(state, 0x7fffffffu)), ConstantU32(state, 0x7f800000u)); };
+    const auto lhsNan = isNan(lhsBits);
+    const auto anyNan = Binary(state, spv::OpLogicalOr, boolean, lhsNan, isNan(rhsBits));
+    const auto negatedRhs = Binary(state, spv::OpBitwiseXor, u32, rhsBits, ConstantU32(state, 0x80000000u));
+    const auto nanBits = Binary(state, spv::OpBitwiseOr, u32, Select(state, u32, lhsNan, lhsBits, negatedRhs), ConstantU32(state, 0x00400000u));
+    return Select(state, u32, anyNan, nanBits, otherBits);
+}
+
+std::uint32_t EmitParameterDeltaF32(SpirvEmitterState& state, std::uint32_t lhsF32, std::uint32_t rhsF32) {
+    const auto u32 = TypeU32(state);
+    const auto f32 = TypeF32(state);
+    const auto boolean = TypeBool(state);
+    const auto rawBits = Unary(state, spv::OpBitcast, u32, Binary(state, spv::OpFSub, f32, lhsF32, rhsF32));
+    if (!state.program.Metadata().directedF32Interpolation) {
+        return rawBits;
+    }
+    const auto lhsBits = Unary(state, spv::OpBitcast, u32, lhsF32);
+    const auto rhsBits = Unary(state, spv::OpBitcast, u32, rhsF32);
+    const auto lhsMag = Binary(state, spv::OpBitwiseAnd, u32, lhsBits, ConstantU32(state, 0x7fffffffu));
+    const auto rhsMag = Binary(state, spv::OpBitwiseAnd, u32, rhsBits, ConstantU32(state, 0x7fffffffu));
+    if (state.float32DenormPreserve && !state.float32FlushToZero) {
+        return SelectParameterDeltaNan(state, lhsF32, rhsF32, rawBits);
+    }
+    const auto scaleUp = [&](std::uint32_t bits, std::uint32_t mag) {
+        const auto sign = Binary(state, spv::OpBitwiseAnd, u32, bits, ConstantU32(state, 0x80000000u));
+        const auto subnormal = Unary(state, spv::OpBitcast, u32, Binary(state, spv::OpFMul, f32, Unary(state, spv::OpConvertUToF, f32, mag), ConstantF32(state, 0x15000000u)));
+        const auto normal = Binary(state, spv::OpIAdd, u32, bits, ConstantU32(state, 0x20000000u));
+        const auto isSubnormal = Binary(state, spv::OpULessThan, boolean, mag, ConstantU32(state, 0x00800000u));
+        return Unary(state, spv::OpBitcast, f32, Select(state, u32, isSubnormal, Binary(state, spv::OpBitwiseOr, u32, sign, subnormal), normal));
+    };
+    const auto diffBits = Unary(state, spv::OpBitcast, u32, Binary(state, spv::OpFSub, f32, scaleUp(lhsBits, lhsMag), scaleUp(rhsBits, rhsMag)));
+    const auto diffMag = Binary(state, spv::OpBitwiseAnd, u32, diffBits, ConstantU32(state, 0x7fffffffu));
+    const auto normal = Binary(state, spv::OpISub, u32, diffBits, ConstantU32(state, 0x20000000u));
+    const auto units = Unary(state, spv::OpConvertFToU, u32, Binary(state, spv::OpFMul, f32, Unary(state, spv::OpBitcast, f32, diffMag), ConstantF32(state, 0x6a000000u)));
+    const auto subnormal = Binary(state, spv::OpBitwiseOr, u32, Binary(state, spv::OpBitwiseAnd, u32, diffBits, ConstantU32(state, 0x80000000u)), units);
+    const auto unscaled = Select(state, u32, Binary(state, spv::OpUGreaterThanEqual, boolean, diffMag, ConstantU32(state, 0x20800000u)), normal, subnormal);
+    const auto bothSmall = Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpULessThan, boolean, lhsMag, ConstantU32(state, 0x1f800000u)), Binary(state, spv::OpULessThan, boolean, rhsMag, ConstantU32(state, 0x1f800000u)));
+    return SelectParameterDeltaNan(state, lhsF32, rhsF32, Select(state, u32, bothSmall, unscaled, rawBits));
+}
+
 std::uint32_t EmitInterpolationParameterValue(SpirvEmitterState& state, std::uint32_t attr, std::uint32_t chan, std::uint32_t mode) {
     if (state.inputInfo.pixel == nullptr) {
         throw std::runtime_error("interpolation parameter refers to an undefined attribute");
@@ -424,11 +469,9 @@ std::uint32_t EmitInterpolationParameterValue(SpirvEmitterState& state, std::uin
         return value;
     };
     const auto selectedVertex = (mode + 1u) % 3u;
-    std::uint32_t value = loadVertex(selectedVertex);
+    const std::uint32_t value = loadVertex(selectedVertex);
     if (!PixelParameterIsCustom(state, attr) && mode < 2u) {
-        const auto delta = state.module.AllocateId();
-        state.module.AddFunction(spv::OpFSub, TypeF32(state), delta, value, loadVertex(0u));
-        value = delta;
+        return EmitParameterDeltaF32(state, value, loadVertex(0u));
     }
     const auto bits = state.module.AllocateId();
     state.module.AddFunction(spv::OpBitcast, TypeU32(state), bits, value);
@@ -462,9 +505,11 @@ std::uint32_t EmitInterpolationParameterF16Value(SpirvEmitterState& state, std::
     if (mode == 2u) {
         return value;
     }
+    const auto origin = loadVertex(0u);
     const auto delta = state.module.AllocateId();
-    state.module.AddFunction(spv::OpFSub, TypeF32(state), delta, value, loadVertex(0u));
-    return EmitF16BitsToF32(state, EmitConvertF16F32(state, delta));
+    state.module.AddFunction(spv::OpFSub, TypeF32(state), delta, value, origin);
+    const auto picked = Unary(state, spv::OpBitcast, TypeF32(state), SelectParameterDeltaNan(state, value, origin, Unary(state, spv::OpBitcast, TypeU32(state), delta)));
+    return EmitF16BitsToF32(state, EmitConvertF16F32(state, picked));
 }
 
 std::uint32_t MrtOutputMode(const SpirvEmitterState& state, const ExportInfo& exp) {
@@ -1985,6 +2030,15 @@ void EmitF16DenormPreserve(SpirvEmitterState& state) {
     state.module.EmitCapability(spv::CapabilityDenormPreserve);
     state.module.AddExecutionMode(state.mainFunc, spv::ExecutionModeDenormPreserve, 16u);
     state.f16DenormPreserveEmitted = true;
+    if (state.coupledF16F64Denorms) EmitF64DenormPreserve(state);
+}
+
+void EmitF64DenormPreserve(SpirvEmitterState& state) {
+    if (state.f64DenormPreserveEmitted) return;
+    state.module.EmitCapability(spv::CapabilityDenormPreserve);
+    state.module.AddExecutionMode(state.mainFunc, spv::ExecutionModeDenormPreserve, 64u);
+    state.f64DenormPreserveEmitted = true;
+    if (state.coupledF16F64Denorms) EmitF16DenormPreserve(state);
 }
 
 static std::uint32_t UnpackF16BitsToF32(SpirvEmitterState& state, std::uint32_t bits, bool nanBits) {
@@ -2064,9 +2118,9 @@ void EmitProgram(SpirvEmitterState& state) {
     DefineTranscendentalFunctions(state);
     {
         std::size_t totalInstructions = 0u;
-        bool hasBarrierOrWave = state.spannedWave && std::ranges::any_of(program.Metadata().blockInfo, [](const BlockInfo& info) {
+        bool hasBarrierOrWave = state.waveStoreBarriers || (state.spannedWave && std::ranges::any_of(program.Metadata().blockInfo, [](const BlockInfo& info) {
             return info.terminator.kind == TerminatorKind::ConditionalBranch && IsWaveMaskBranch(info.terminator.condition);
-        });
+        }));
         for (const IrBlock* block : program.BlockOrder()) {
             totalInstructions += block->Instructions().size();
             if (!state.spannedWave || hasBarrierOrWave) continue;
