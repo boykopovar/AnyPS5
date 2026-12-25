@@ -1508,16 +1508,19 @@ void EraseReservations(const void* addr, size_t len) {
     TakeReservationRanges(g_poolCommits, start, start + len);
 }
 
-void MovePoolCommitment(const void* addr, size_t len, PoolCommitment commitment) {
+GuestAllocations::Spans MovePoolCommitment(const void* addr, size_t len, PoolCommitment commitment) {
     const auto start = reinterpret_cast<std::uintptr_t>(addr);
     const auto end = start + len;
+    GuestAllocations::Spans decommitted;
     std::lock_guard lock(g_reservationLock);
     if (commitment == PoolCommitment::Commit) {
         g_poolCommits.merge(TakeReservationRanges(g_reservations, start, end));
     } else if (commitment == PoolCommitment::Decommit) {
         auto taken = TakeReservationRanges(g_poolCommits, start, end);
+        for (const auto& [first, range] : taken) decommitted.emplace_back(first, range.end - first);
         while (!taken.empty()) ReturnReservationRange(taken.extract(taken.begin()));
     }
+    return decommitted;
 }
 
 static std::uint64_t ReservationMappingSerial([[maybe_unused]] const GuestAllocations::Mutation& mutation,
@@ -2268,6 +2271,7 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart, 
         mutation.ForRegistered(pointer, bytes, [&](const void* span, std::size_t spanBytes) { spans.emplace_back(reinterpret_cast<std::uintptr_t>(span), spanBytes); });
         if (requireMappedStart && (spans.empty() || spans.front().first != reinterpret_cast<std::uintptr_t>(pointer))) return SCE_KERNEL_ERROR_EINVAL;
     } while (mutation.WaitedForPins(spans, deadline));
+    GuestAllocations::Spans runs;
     for (const auto& [spanAddress, spanBytes] : spans) {
         const auto* span = reinterpret_cast<const void*>(spanAddress);
         mutation.Protect(span, spanBytes, (prot & 3) != 0, (prot & 2) != 0, (prot & GuestProtGpuReadWrite) != 0, (prot & GuestProtGpuWrite) != 0, [&] {
@@ -2279,10 +2283,13 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart, 
 #endif
         });
         RecordProtection(span, spanBytes, prot);
-        MovePoolCommitment(span, spanBytes, commitment);
+        for (const auto& [start, length] : MovePoolCommitment(span, spanBytes, commitment)) ForgetMap(reinterpret_cast<const void*>(start), length);
+        if (!runs.empty() && runs.back().first + runs.back().second == spanAddress) runs.back().second += spanBytes;
+        else runs.emplace_back(spanAddress, spanBytes);
     }
-    if (commitment == PoolCommitment::Commit) RecordMap(pointer, bytes, prot);
-    if (commitment == PoolCommitment::Decommit) ForgetMap(pointer, bytes);
+    if (commitment == PoolCommitment::Commit) {
+        for (const auto& [start, length] : runs) RecordMap(reinterpret_cast<const void*>(start), length, prot);
+    }
     return 0;
 }
 
@@ -2575,13 +2582,18 @@ bool QueryDirectMapping(std::uintptr_t address, std::uintptr_t* start, std::uint
         *start = it->first;
         *end = it->second.end;
         phys = it->second.phys + (address - it->first);
-        const auto sameRun = [&](std::uintptr_t at) {
-            const auto after = g_directMappings.upper_bound(at);
-            if (after == g_directMappings.begin()) return false;
-            const auto& [pieceStart, piece] = *std::prev(after);
-            return at < piece.end && piece.phys + (at - pieceStart) + address == phys + at;
+        const auto oneRun = [&] {
+            auto piece = g_directMappings.upper_bound(mapStart);
+            if (piece == g_directMappings.begin()) return false;
+            --piece;
+            for (auto cursor = mapStart; cursor < mapEnd; ++piece) {
+                if (piece == g_directMappings.end() || piece->first > cursor || piece->second.end <= cursor) return false;
+                if (piece->second.phys + (cursor - piece->first) + address != phys + cursor) return false;
+                cursor = piece->second.end;
+            }
+            return true;
         };
-        if (mapStart < mapEnd && sameRun(mapStart) && sameRun(mapEnd - 1)) {
+        if (mapStart < mapEnd && oneRun()) {
             *start = mapStart;
             *end = mapEnd;
         }

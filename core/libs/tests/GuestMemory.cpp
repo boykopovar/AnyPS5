@@ -926,6 +926,44 @@ static void CheckVirtualQueryReportsOneRangePerPoolCommit() {
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), poolBytes) == 0);
 }
 
+static void CheckVirtualQueryKeepsRangesApartAfterPoolCalls() {
+    constexpr std::size_t page = 0x4000;
+    constexpr std::size_t pages = 4;
+    void* reserved = nullptr;
+    Require(sceKernelReserveVirtualRange(&reserved, page * pages, 0, 0) == 0);
+    auto* const base = static_cast<unsigned char*>(reserved);
+
+    MapFixedPages(base, 0, 3, 3, -1);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base + page), page) == 0);
+    Require(sceKernelMemoryPoolCommit(base, page * 3, 0, 3, 0) == 0);
+    RequireRange(base, 0, 0, 1, 3);
+    RequireRange(base, 2, 2, 3, 3);
+
+    MapFixedPages(base, 0, 3, 3, -1);
+    Require(sceKernelMemoryPoolDecommit(base + page, page, 0) == 0);
+    RequireRange(base, 1, 1, 2, 0);
+    Require(sceKernelMprotect(base + page, page, 3) == 0);
+    for (std::size_t index = 0; index < 3; ++index) RequireRange(base, index, 0, 3, 3);
+
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * (pages + 2), 0, 0, &phys) == 0);
+    MapFixedPages(base, 0, pages, 3, phys);
+    MapFixedPages(base, 1, 2, 3, phys + static_cast<std::int64_t>(page * pages));
+    Require(sceKernelMemoryPoolCommit(base, page * pages, 0, 3, 0) == 0);
+    const auto requireDirect = [&](std::size_t index, std::size_t first, std::size_t last, std::size_t physicalPage, std::source_location location = std::source_location::current()) {
+        VirtualQueryInfo info{};
+        Require(sceKernelVirtualQuery(base + index * page, 0, &info, sizeof(info)) == 0, location);
+        Require(info.start == reinterpret_cast<std::uintptr_t>(base) + first * page && info.end == reinterpret_cast<std::uintptr_t>(base) + last * page, location);
+        Require(info.is_direct == 1 && info.offset == static_cast<std::uint64_t>(phys) + physicalPage * page, location);
+    };
+    requireDirect(0, 0, 1, 0);
+    requireDirect(1, 1, 3, pages);
+    requireDirect(2, 1, 3, pages);
+    requireDirect(3, 3, 4, 3);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * pages) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page * (pages + 2)) == 0);
+}
+
 static void CheckVirtualQueryReadsOneState() {
     constexpr std::size_t page = 0x4000;
     constexpr std::size_t pages = 8;
@@ -6924,6 +6962,7 @@ int main(int argc, char** argv) {
     CheckVirtualQueryReportsOneRangePerMap();
     CheckVirtualQueryKeepsSeparateMapsApart();
     CheckVirtualQueryReportsOneRangePerPoolCommit();
+    CheckVirtualQueryKeepsRangesApartAfterPoolCalls();
     CheckVirtualQueryReadsOneState();
     CheckVirtualQueryReadsItsNeighboursOnce();
     CheckVirtualQueryOfADirectMapAcrossAllocations();
