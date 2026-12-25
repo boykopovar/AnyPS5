@@ -8578,7 +8578,7 @@ bool StorageTexture::clearByKeysFill(DccKeys keys, std::uint8_t key) {
     return true;
 }
 
-std::vector<std::pair<std::uint64_t, std::uint64_t>> StorageTexture::BytesBetweenTexels(std::uint32_t layer) const {
+std::vector<std::pair<std::uint64_t, std::uint64_t>> StorageTexture::bytesBetweenTexels(std::uint32_t layer) const {
     constexpr std::uint64_t FillGranule = 16;
     constexpr std::uint64_t JoinedDistance = 65536;
     const auto first = layer == WholeImage ? std::uint64_t{0} : geometry.GuestLayerOffset(layer);
@@ -8593,7 +8593,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> StorageTexture::BytesBetwee
     return joined;
 }
 
-bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::uint32_t layer, const char*& refusal, bool allowRegisterClear) {
+bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::uint32_t layer, const char*& refusal, bool allowRegisterClear, const FillBytes& fillBetweenTexels) {
     // Debug aid (APS5_TRACE_FILL_COVER=1): the first layer covers refused, with the surface, the
     // pattern and the generation the refusal was memoized at (ClassifyFill's layerRefusedGeneration).
     static const bool trace = std::getenv("APS5_TRACE_FILL_COVER") != nullptr;
@@ -8665,6 +8665,11 @@ bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::u
         refusal = "layer alignment";
         return false;
     }
+    const auto betweenTexels = fillBetweenTexels ? bytesBetweenTexels(layer) : std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
+    if (layer != WholeImage && trackedLayers == 1 && !betweenTexels.empty()) {
+        refusal = "bytes between texels";
+        return false;
+    }
     // Other images over the range hold content the fill supersedes: stamped below, they re-upload
     // at their next use (behind this image's write-back), and never from a matching `original`,
     // since the fill leaves the bytes a CPU-path upload copied as they are.
@@ -8687,6 +8692,7 @@ bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::u
     // A neighbour's results shadowed in the range's edge units reach the import before the stamp
     // below makes those units stale (nothing for a 64 KiB-multiple surface).
     PublishShadow(begin, bytes, PublishScope::PartialUnits, PublishReason::FillClear);
+    for (const auto& [from, to] : betweenTexels) fillBetweenTexels(from, static_cast<std::size_t>(to - from));
     GuestMemory::MarkWritten(begin, bytes);
     const auto commands = recorder->Commands(PassBreak::Fill);
     const auto timing = recorder->BeginGpuTiming(Recorder::CommandClass::FillClear);

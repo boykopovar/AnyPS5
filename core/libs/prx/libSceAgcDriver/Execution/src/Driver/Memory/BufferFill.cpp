@@ -443,11 +443,10 @@ void Driver::storeBufferFill(std::uint32_t queueId, std::uint64_t base, std::siz
         } else {
 
             Graphics::StorageTexture::FlushPending(base, bytes, coverage.image.get(), "buffer fill", Graphics::PublishScope::PartialUnits);
-            for (const auto& [begin, end] : coverage.image->BytesBetweenTexels(coverage.layer)) {
-                const auto size = static_cast<std::size_t>(end - begin);
-                if (!localDevice->FillBuffer(begin, size, pattern)) fillOnCpu(begin, size);
-            }
-            cleared = coverage.image->FillClear(pattern, coverage.layer, refusal);
+            cleared = coverage.image->FillClear(pattern, coverage.layer, refusal, false, [&](std::uint64_t address, std::size_t size) {
+                if (localDevice->FillBuffer(address, size, pattern)) FrameRecorder::NoteGpuFill(address, size, pattern);
+                else fillOnCpu(address, size);
+            });
         }
     }
     phase(FillClearPhase);

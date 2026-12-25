@@ -44,9 +44,9 @@ using AgcDriver::Graphics::StorageTexture;
 constexpr std::uint32_t Threads = 64;
 constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t Type2D = 9, Type3D = 10, Type2DArray = 13;
-constexpr std::uint32_t TileLinear = 0, TileS64KBX = 25, TileR64KBX = 27;
+constexpr std::uint32_t TileLinear = 0, TileS4KB = 5, TileS64KBX = 25, TileR64KBX = 27;
 constexpr std::size_t BlockBytes = 65536;
-constexpr std::size_t MemoryBytes = 16 * BlockBytes;
+constexpr std::size_t MemoryBytes = 80 * BlockBytes;
 constexpr std::uint32_t Before = 0x37373737u;
 constexpr std::uint32_t Pattern = 0x3f000000u;
 
@@ -163,6 +163,26 @@ void Check(AgcDriver::VulkanDevice& device, const Surface& surface) {
     Require(std::ranges::count(guest.Words().first(skipped / sizeof(std::uint32_t)), Pattern) == 0, "the fill of the last layer wrote into the layer before it");
 }
 
+void CheckNeighbourLayer(AgcDriver::VulkanDevice& device) {
+    const GuestMemoryBlock guest;
+    const Surface surface{"first layer that ends inside a 64 KiB block", Type2DArray, TileS4KB, 1080, 520, 2, false};
+    const auto geometry = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(Descriptor(surface, guest.Address())));
+    Require(geometry.guestBytes <= MemoryBytes, "the surface does not fit the guest memory");
+    const auto filled = static_cast<std::size_t>(geometry.layerBytes);
+    Require(filled % BlockBytes != 0, "the layers share no block, so nothing is tested");
+    StoreTexels(device, surface, guest.Address(), 0);
+    Require(StorageTexture::ClassifyFill(guest.Address(), filled).cover == StorageTexture::FillCover::Layer, "the fill does not cover one layer of a live image, so nothing is tested");
+    AgcDriver::DriverDetail::DriverTestAccess::StoreBufferFill(device, guest.Address(), filled, Pattern);
+    StorageTexture::FlushPending(guest.Address(), MemoryBytes, nullptr, "test");
+    device.WaitIdle();
+    const auto first = guest.Words().first(filled / sizeof(std::uint32_t));
+    const auto second = guest.Words().subspan(first.size(), first.size());
+    const auto stored = std::ranges::count_if(second, [](std::uint32_t word) { return word >= Value(0, 0) && word < Value(0, Threads); });
+    std::printf("%s: %zu bytes filled, %lld of %u texels of the next layer in guest memory\n", surface.name, filled, static_cast<long long>(stored), Threads);
+    Require(stored == Threads, "the fill of one layer lost the pending texels of the next one");
+    Require(std::ranges::count(first, Pattern) == static_cast<std::ptrdiff_t>(first.size()), "the filled layer holds something else than the fill");
+}
+
 }
 
 int main() {
@@ -177,6 +197,7 @@ int main() {
                 Surface{"last layer of an array", Type2DArray, TileR64KBX, 150, 100, 2, true},
             };
             for (const auto& surface : Surfaces) Check(*device, surface);
+            CheckNeighbourLayer(*device);
         }
         LibcRunShutdown_nid_postfix();
         std::puts("storage fill between texels tests passed");
