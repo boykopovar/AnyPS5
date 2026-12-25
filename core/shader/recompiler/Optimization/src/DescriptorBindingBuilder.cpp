@@ -782,6 +782,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
         plan.specialization.push_back({PipelineSpecialization::CubeFaceLimitBase + index, ResourceMaterializer::ShortCubeFaceLimit(snapshot.images.at(index))});
         const auto& words = snapshot.images.at(index).dwords;
         const auto clamp = RelativeMinLod(words)[0];
+        const bool comparesColor = info.images[index].depthCompare && (modes.at(imageModes[index]).emulatedCompare & EmulatedCompare::Enabled) != 0u;
         bool pointRounded = false;
         for (const auto& pair : info.sampledPairs) {
             if (pair.image == index && pair.sampler < pointStates.size() && pointStates[pair.sampler] != 0u) {
@@ -789,7 +790,6 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
                 break;
             }
         }
-        const bool comparesColor = info.images[index].depthCompare && (modes.at(imageModes[index]).emulatedCompare & EmulatedCompare::Enabled) != 0u;
         if (shaderImageMinLod && clamp != 0u && !comparesColor) RequireShaderMinLod(info, snapshot, index, modes.at(imageModes[index]), clamp);
         plan.specialization.push_back({PipelineSpecialization::MinLodBase + index,
                                        shaderImageMinLod || pointRounded ? std::bit_cast<std::uint32_t>(static_cast<float>(clamp) / 256.0f) : 0u});
