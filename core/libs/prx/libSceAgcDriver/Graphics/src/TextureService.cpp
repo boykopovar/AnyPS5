@@ -742,6 +742,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
 
 std::size_t TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock, bool missed) {
     std::size_t index = 0;
+    bool evictedForAllocation = false;
     std::vector<BindlessPrepared> deferred;
     const auto keepDeferred = [&] {
         const auto count = deferred.size();
@@ -773,6 +774,19 @@ std::size_t TextureService::commitPrepared(std::vector<BindlessPrepared>& prepar
                 }
             }
             lock.lock();
+            if (retry && refusal.empty() && !evictedForAllocation) {
+                evictedForAllocation = true;
+                const auto held = pinnedBytes;
+                const auto before = totals.evicted;
+                evictIdle(recorder, 0u, idleSerial(recorder), pinnedBytes / 4u * 3u, false);
+                ++failedAllocationEvictions;
+                if (failedAllocationEvictions <= 5u || (failedAllocationEvictions & (failedAllocationEvictions - 1u)) == 0u) {
+                    const auto room = options.deviceRoomSource ? options.deviceRoomSource() : DeviceRoom{};
+                    char free[64] = "no memory budget report";
+                    if (room.budget != 0u) std::snprintf(free, sizeof(free), "%llu MiB of device memory free", static_cast<unsigned long long>(room.free >> 20u));
+                    std::fprintf(stderr, "[bindless] a texture allocation failed with %s: the table dropped %llu idle entries (%.1f of %.1f MiB of textures held) before the texture is tried again (%llu times)\n", free, static_cast<unsigned long long>(totals.evicted - before), static_cast<double>(held - std::min(held, pinnedBytes)) / static_cast<double>(1u << 20u), static_cast<double>(held) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(failedAllocationEvictions));
+                }
+            }
             if (!refusal.empty()) {
                 resolution = {};
                 const bool permanent = item.permanent && refusal == item.refusal;
@@ -1122,6 +1136,22 @@ std::uint64_t TextureService::currentBudget() {
     if (options.budgetSource) {
         if (const auto live = options.budgetSource(); live != 0) budgetBytes = live;
     }
+    if (!options.deviceRoomSource) return budgetBytes;
+    const auto room = options.deviceRoomSource();
+    if (room.budget == 0u) return budgetBytes;
+    const auto low = std::max(LowFreeFloor, room.budget / 10u);
+    const auto high = std::max(HighFreeFloor, low + low / 2u);
+    if (roomShort != (room.free < (roomShort ? high : low))) {
+        roomShort = !roomShort;
+        if (roomShort) ++roomShortStarts;
+        if (roomShortStarts <= 5u || (roomShortStarts & (roomShortStarts - 1u)) == 0u) {
+            if (roomShort)
+                std::fprintf(stderr, "[bindless] free device memory %llu MiB of a %llu MiB budget is below %llu MiB: the table drops its oldest idle entries at each check until more than %llu MiB is free (%.1f MiB of textures held, %llu times)\n", static_cast<unsigned long long>(room.free >> 20u), static_cast<unsigned long long>(room.budget >> 20u), static_cast<unsigned long long>(low >> 20u), static_cast<unsigned long long>(high >> 20u), static_cast<double>(pinnedBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(roomShortStarts));
+            else
+                std::fprintf(stderr, "[bindless] free device memory %llu MiB is above %llu MiB: the table keeps its idle entries again (%.1f MiB of textures held)\n", static_cast<unsigned long long>(room.free >> 20u), static_cast<unsigned long long>(high >> 20u), static_cast<double>(pinnedBytes) / static_cast<double>(1u << 20u));
+        }
+    }
+    budgetBytes = roomShort ? (pinnedBytes > 1u ? pinnedBytes - 1u : 0u) : pinnedBytes + room.free - std::min(room.free, low);
     return budgetBytes;
 }
 

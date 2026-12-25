@@ -99,12 +99,21 @@ public:
     static constexpr std::uint64_t PageBytes = 4096u;
     static constexpr std::size_t MaxRejectionDetails = 64u;
 
+    static constexpr std::uint64_t LowFreeFloor = 2ull << 30u;
+    static constexpr std::uint64_t HighFreeFloor = 3584ull << 20u;
+
+    struct DeviceRoom {
+        std::uint64_t free = 0;
+        std::uint64_t budget = 0;
+    };
+
     struct Options {
         bool lazy = false;
         bool worker = true;
         std::uint32_t commitChunk = 256u;
         std::uint64_t budgetBytes = 0;
         std::function<std::uint64_t()> budgetSource;
+        std::function<DeviceRoom()> deviceRoomSource;
         std::uint64_t idleSubmits = 64u;
         std::uint64_t keepPresents = 64u;
         std::size_t maxIdleTables = 4096u;
@@ -316,6 +325,9 @@ private:
     std::uint64_t surfaceEpoch = 0;
     std::uint64_t pinnedBytes = 0;
     std::uint64_t budgetBytes = 0;
+    bool roomShort = false;
+    std::uint64_t roomShortStarts = 0;
+    std::uint64_t failedAllocationEvictions = 0;
     std::uint64_t lastRings = 0;
     std::uint64_t lastDropped = 0;
     std::uint64_t lastRecords = 0;
