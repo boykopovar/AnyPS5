@@ -411,8 +411,9 @@ RuntimeAddress byteAddressWithContext(SpirvValueEmitContext& context, const Runt
     const auto selectedByte = Select(state, u32, resource.swizzle, swizzled, linear);
     auto byte = prepared.noSoffset ? selectedByte : add(selectedByte, prepared.soffset);
     if (prepared.alignDword) byte = Binary(state, spv::OpBitwiseAnd, u32, byte, constant(~3u));
-    const auto structured = both(state, prepared.indexInBounds, less(offset, resource.stride));
-    const auto rawSelected = Select(state, boolean, resource.swizzle, both(state, prepared.rawIndexInBounds, fits(offset, resource.stride)), fits(offset, prepared.rawRecords));
+    const auto withinStride = fits(offset, resource.stride);
+    const auto structured = both(state, prepared.indexInBounds, withinStride);
+    const auto rawSelected = Select(state, boolean, resource.swizzle, prepared.noSoffset ? structured : both(state, prepared.rawIndexInBounds, withinStride), fits(offset, prepared.rawRecords));
     const auto raw = prepared.noSoffset ? rawSelected : both(state, prepared.soffsetInBounds, rawSelected);
     auto inBounds = Select(state, boolean, prepared.modeZero, structured, prepared.indexInBounds);
     inBounds = Select(state, boolean, prepared.modeBelowTwo, inBounds, Select(state, boolean, prepared.modeTwo, prepared.hasRecords, raw));
@@ -1517,7 +1518,7 @@ std::uint32_t EmitRuntimeBufferLoad(SpirvValueEmitContext& context, const IrValu
             std::array<std::uint32_t, 4> values{};
             for (std::uint32_t component = 0; component < components; ++component) {
                 const auto access = spanRead ? spanAddresses[component] : addressWithContext(context, instruction, resource, prepared, component * 4u, memory.dataBits / 8u);
-                values[component] = memory.gpuDescriptor ? EmitValueOrZeroIfCondition(state, access.inBounds, [&] { return readBuffer(context, instruction, access.guest, memory.dataBits); })
+                values[component] = memory.gpuDescriptor ? (memory.dataBits == 32u ? EmitBdaGuardedDwordRead(context, instruction, access.guest, access.inBounds) : EmitValueOrZeroIfCondition(state, access.inBounds, [&] { return readBuffer(context, instruction, access.guest, memory.dataBits); }))
                                                          : memory.dataBits == 16u ? readBufferHalf(context, instruction, access.guest, access.inBounds)
                                                                                   : readBuffer(context, instruction, access.guest, memory.dataBits, access.inBounds);
             }

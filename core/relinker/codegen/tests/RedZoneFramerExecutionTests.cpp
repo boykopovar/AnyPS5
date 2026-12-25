@@ -383,16 +383,50 @@ std::vector<Leaf> widenedLeaves() {
     };
 }
 
+std::vector<Leaf> branchingLeaves() {
+    return {
+        {"leaf without pushes whose ret follows its loop branch", {
+            0x48, 0x89, 0x7c, 0x24, 0xf0, 0x31, 0xc0, 0xb9, 0x08, 0x00, 0x00, 0x00,
+            0x48, 0x03, 0x44, 0x24, 0xf0, 0xff, 0xc9, 0x75, 0xf7, 0xc3,
+        }, 8 * kA},
+        {"leaf without pushes whose first ret follows a jb over it", {
+            0x48, 0x89, 0x7c, 0x24, 0xf0, 0x48, 0x89, 0x74, 0x24, 0xf8, 0x48, 0x8b, 0x44, 0x24, 0xf0,
+            0x48, 0x39, 0xf7, 0x72, 0x01, 0xc3, 0x48, 0x03, 0x44, 0x24, 0xf8, 0xc3,
+        }, kA + kB},
+        {"leaf without pushes whose prologue takes in a test and a je", {
+            0x48, 0x85, 0xff, 0x74, 0x0e, 0x48, 0x89, 0x7c, 0x24, 0xf0, 0x48, 0x8b, 0x44, 0x24, 0xf0,
+            0x48, 0x01, 0xf0, 0xc3, 0xb8, 0x07, 0x00, 0x00, 0x00, 0xc3,
+        }, kA + kB},
+        {"leaf pushing rbx that leaves through a jump to the next leaf", {
+            0x53, 0x48, 0x89, 0x7c, 0x24, 0xf0, 0x48, 0x8b, 0x5c, 0x24, 0xf0, 0x48, 0x01, 0xda,
+            0x5b, 0xe9, 0x1c, 0x00, 0x00, 0x00,
+        }, kA + kB + kC},
+        {"leaf spilling its second and third arguments that the jump reaches", {
+            0x48, 0x89, 0x54, 0x24, 0xf8, 0x48, 0x89, 0x74, 0x24, 0xf0, 0x48, 0x8b, 0x44, 0x24, 0xf8,
+            0x48, 0x03, 0x44, 0x24, 0xf0, 0xc3,
+        }, kB + kC},
+    };
+}
+
+std::vector<Leaf> calledLeaves() {
+    return {
+        {"leaf without pushes framed through its entry, as a je targets its ret", {
+            0x48, 0x89, 0x7c, 0x24, 0xf0, 0x48, 0x89, 0xf0, 0x48, 0x85, 0xf6, 0x74, 0x05,
+            0x48, 0x8b, 0x44, 0x24, 0xf0, 0xc3,
+        }, kA},
+        {"leaf whose jne lands on its 1-byte ret after a spill below rsp", {
+            0x48, 0x89, 0x7c, 0x24, 0xf0, 0x48, 0x8b, 0x44, 0x24, 0xf0, 0x48, 0x39, 0xf7, 0x75, 0x03,
+            0x48, 0x01, 0xf0, 0xc3,
+        }, kA},
+    };
+}
+
 std::vector<Leaf> relocatedLeaves() {
     return {
         {"leaf without prologue pushes that pushes and pops rbx around its spill below rsp", {
             0x48, 0x89, 0x7c, 0x24, 0xf0, 0x53, 0x48, 0x89, 0xf3, 0x48, 0x8b, 0x44, 0x24, 0xf8,
             0x48, 0x01, 0xd8, 0x5b, 0x48, 0x03, 0x44, 0x24, 0xf0, 0xc3,
         }, 2 * kA + kB},
-        {"leaf whose jne lands on its 1-byte ret after a spill below rsp", {
-            0x48, 0x89, 0x7c, 0x24, 0xf0, 0x48, 0x8b, 0x44, 0x24, 0xf0, 0x48, 0x39, 0xf7, 0x75, 0x03,
-            0x48, 0x01, 0xf0, 0xc3,
-        }, kA},
         {"frame-pointer leaf allocating with sub in its body and leaving through leave", {
             0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10, 0x48, 0x89, 0x7d, 0xe0, 0x48, 0x89, 0x34, 0x24,
             0x48, 0x8b, 0x45, 0xe0, 0x48, 0x03, 0x04, 0x24, 0xc9, 0xc3,
@@ -621,9 +655,13 @@ int main() {
         const auto backward = runLeaves(backwardStubbedLeaves());
         require(backward.OperandStubs == 2 && backward.StubbedOperands == 3 && backward.MovedOperands == 5, "the leaves comparing at rsp before a branch were framed with " + std::to_string(backward.OperandStubs) + " operand stubs carrying " + std::to_string(backward.StubbedOperands) + " rsp operands and " + std::to_string(backward.MovedOperands) + " moved in place, not 2 carrying 3 and 5");
         const auto relocated = runLeaves(relocatedLeaves(), {}, true);
-        require(relocated.RelocatedOperands == 16, "the relocated leaves moved " + std::to_string(relocated.RelocatedOperands) + " rsp operands, not 16");
+        require(relocated.RelocatedOperands == 14, "the relocated leaves moved " + std::to_string(relocated.RelocatedOperands) + " rsp operands, not 14");
         const auto widened = runLeaves(widenedLeaves());
         require(widened.WidenedPrologues == 8 && widened.WidenedExits == 9 && widened.WidenedOperands == 12, "the leaves with short prologues and exits were framed with " + std::to_string(widened.WidenedPrologues) + " widened prologues, " + std::to_string(widened.WidenedExits) + " widened exits and " + std::to_string(widened.WidenedOperands) + " rsp operands in them, not 8, 9 and 12");
+        const auto branching = runLeaves(branchingLeaves());
+        require(branching.Exits == 7, "the branching leaves were framed with " + std::to_string(branching.Exits) + " exits, not 7");
+        const auto called = runLeaves(calledLeaves());
+        require(called.FramedByCall == 2 && called.Exits == 0, "the leaves whose ret a branch targets were framed with " + std::to_string(called.FramedByCall) + " leaves framed through their entry and " + std::to_string(called.Exits) + " exits, not 2 and 0");
         verifySkippedLeaves(skippedDirectRspLeaves());
         std::cout << "red-zone framer execution tests passed\n";
         return 0;

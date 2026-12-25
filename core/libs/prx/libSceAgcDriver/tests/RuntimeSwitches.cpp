@@ -203,6 +203,29 @@ int rotated() {
     return 0;
 }
 
+int profiled() {
+    try {
+        Require(AgcDriver::Graphics::AbAtPresent(1, 0.0).empty(), "the A/B printed before its start");
+        RuntimeSwitches::AssignFromProfile(RuntimeSwitch::NoTargetMemo);
+        RuntimeSwitches::Assign(RuntimeSwitch::NoTargetMemo, false);
+        RuntimeSwitches::Assign(RuntimeSwitch::NoBarrierBatch, true);
+        auto lines = AgcDriver::Graphics::AbAtPresent(3, 1.0);
+        Require(lines.size() == 2 && lines[0] == "[ab] in-run A/B: phases of 5.0 s from present 3, settle 2.0 s; A: APS5_NO_TARGET_MEMO set, APS5_NO_BARRIER_BATCH unset; B: APS5_NO_TARGET_MEMO unset, APS5_NO_BARRIER_BATCH set; set by a profile in arm A: APS5_NO_TARGET_MEMO set\n", "the start line does not name the profile's setting: " + (lines.empty() ? std::string() : lines.front()));
+        Require(lines[1] == "[ab] phase A 0 begins at present 3 (t 1.000 s): APS5_NO_TARGET_MEMO set, APS5_NO_BARRIER_BATCH unset\n", "phase A is not the resolved configuration: " + lines[1]);
+        Require(RuntimeSwitches::Set(RuntimeSwitch::NoTargetMemo) && !RuntimeSwitches::Set(RuntimeSwitch::NoBarrierBatch), "phase A did not apply the environment and the profile");
+        lines = AgcDriver::Graphics::AbAtPresent(5, 6.0);
+        Require(lines.size() == 1 && lines[0] == "[ab] phase B 1 begins at present 5 (t 6.000 s): APS5_NO_TARGET_MEMO unset, APS5_NO_BARRIER_BATCH set\n", "phase B did not toggle the resolved configuration: " + (lines.empty() ? std::string() : lines.front()));
+        Require(!RuntimeSwitches::Set(RuntimeSwitch::NoTargetMemo) && RuntimeSwitches::Set(RuntimeSwitch::NoBarrierBatch), "phase B did not toggle the listed switches");
+        lines = AgcDriver::Graphics::AbAtPresent(7, 11.5);
+        Require(lines.size() == 1 && RuntimeSwitches::Set(RuntimeSwitch::NoTargetMemo) && !RuntimeSwitches::Set(RuntimeSwitch::NoBarrierBatch), "phase A did not come back to the resolved configuration");
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "FAILED: %s\n", error.what());
+        return 1;
+    }
+    std::printf("runtime switch baseline test passed\n");
+    return 0;
+}
+
 int refused() {
     SetEnvironment("APS5_AB", "5:APS5_FULL_BARRIERS");
     try {
@@ -230,6 +253,15 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_AB_SETTLE", nullptr);
         SetEnvironment("APS5_AB_ROTATE", "1");
         return rotated();
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "profiled") {
+        SetEnvironment("APS5_NO_TARGET_MEMO", nullptr);
+        SetEnvironment("APS5_NO_BARRIER_BATCH", nullptr);
+        SetEnvironment("APS5_AB", "5:APS5_NO_TARGET_MEMO+APS5_NO_BARRIER_BATCH");
+        SetEnvironment("APS5_AB_START", "3");
+        SetEnvironment("APS5_AB_SETTLE", nullptr);
+        SetEnvironment("APS5_AB_ROTATE", nullptr);
+        return profiled();
     }
     try {
         SetEnvironment("APS5_NO_BARRIER_BATCH", "1");

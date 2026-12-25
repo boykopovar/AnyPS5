@@ -253,6 +253,12 @@ void testRestart() {
     expectHit(queue, plainDraw(), "non-indexed draw while restart is off");
 
     DriverTestAccess::Reset();
+    auto matchAllBits = queue;
+    matchAllBits.userConfig.insert_or_assign(0x24bu, 2u);
+    const auto withoutReset = run(matchAllBits, indexedDraw(2));
+    check(allowed(withoutReset), "MATCH_ALL_BITS without RESET_EN was treated as primitive restart: " + describe(withoutReset));
+
+    DriverTestAccess::Reset();
     auto restart = restartState();
     expectAllowRecorded(restart, indexedDraw(2), "restart with all ones");
     expectHit(restart, indexedDraw(2), "restart repeat");
@@ -349,7 +355,7 @@ const Registers& bankOf(const QueueState& queue, int bank) {
 }
 
 bool restartOn(const QueueState& queue) {
-    return queue.userConfig.contains(0x24bu) && queue.userConfig.at(0x24bu) != 0;
+    return queue.userConfig.contains(0x24bu) && (queue.userConfig.at(0x24bu) & 1u) != 0;
 }
 
 std::optional<std::uint32_t> resetIndexOf(const QueueState& queue) {

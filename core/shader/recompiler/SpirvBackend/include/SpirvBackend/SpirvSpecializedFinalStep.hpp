@@ -224,15 +224,18 @@ namespace ShaderRecompiler {
     return compact;
 }
 
-[[nodiscard]] inline std::vector<std::uint32_t> FinishSpecializedSpirv(std::span<const std::uint32_t> words, std::uint32_t vulkanVersion, std::uint32_t spirvVersion, bool allowOffsetTextureOperand, bool specialize) {
+[[nodiscard]] inline std::vector<std::uint32_t> FinishSpecializedSpirv(std::span<const std::uint32_t> words, std::uint32_t vulkanVersion, std::uint32_t spirvVersion, bool allowOffsetTextureOperand, bool specialize, void (*beforeLastValidation)(std::vector<std::uint32_t>&) = nullptr) {
 #if ANYPS5_ENABLE_SPIRV_TOOLS
-    const auto optimized = ValidateAndOptimizeSpirv(words, vulkanVersion, spirvVersion, allowOffsetTextureOperand, true, specialize);
-    return ValidateAndOptimizeSpirv(NormalizeSpirvConstants(DropUnusedDescriptors(optimized)), vulkanVersion, spirvVersion, allowOffsetTextureOperand, false);
+    const auto optimized = ValidateAndOptimizeSpirv(words, vulkanVersion, spirvVersion, allowOffsetTextureOperand, true, specialize, true);
+    auto finished = NormalizeSpirvConstants(DropUnusedDescriptors(optimized));
+    if (beforeLastValidation != nullptr) beforeLastValidation(finished);
+    return ValidateAndOptimizeSpirv(finished, vulkanVersion, spirvVersion, allowOffsetTextureOperand, false);
 #else
     static_cast<void>(vulkanVersion);
     static_cast<void>(spirvVersion);
     static_cast<void>(allowOffsetTextureOperand);
     static_cast<void>(specialize);
+    static_cast<void>(beforeLastValidation);
     return NormalizeSpirvConstants(DropUnusedDescriptors(words));
 #endif
 }

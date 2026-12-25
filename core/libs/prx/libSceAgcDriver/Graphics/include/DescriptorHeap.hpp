@@ -6,10 +6,16 @@
 #include <cstdint>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace AgcDriver::Graphics {
+
+class DescriptorHeapExhausted : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 class DescriptorHeap {
 public:
@@ -50,6 +56,7 @@ public:
     std::uint32_t AllocateSampler(VkSampler sampler);
     std::uint32_t AllocateImage(Array array, VkImageView view, VkImageLayout layout);
     void Release(Array array, std::uint32_t slot, std::uint64_t retireSerial);
+    void Rollback(Array array, std::uint32_t slot);
     std::uint32_t Collect(std::uint64_t completedSerial);
     bool Live(Array array, std::uint32_t slot) const;
     std::uint32_t LiveSlots(Array array) const;
@@ -80,6 +87,7 @@ private:
     std::uint32_t allocate(Array array, const VkDescriptorImageInfo& entry);
     void write(const View& target, Array array, std::uint32_t first, std::uint32_t count);
     void writeHeader(const View& target);
+    void recycle(Array array, std::uint32_t slot);
     void release() noexcept;
 
     Context context;
