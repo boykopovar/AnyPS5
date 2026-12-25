@@ -1821,10 +1821,6 @@ std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemor
     return compiled;
 }
 
-void ForEachSplitTableCallPart(std::size_t count, const std::function<void(std::size_t)>& work) {
-    RunParallel(count, work);
-}
-
 namespace {
 
 struct PendingPreparation {
@@ -2321,8 +2317,7 @@ void PrebuildStageLibrary(const std::shared_ptr<VulkanDevice>& device, const Gra
     SubmitLibraryPrebuild([device, stages, stage, result = std::move(result), pushOffset] {
         const std::array<Graphics::CompiledShader, 1> shaders{{{stage, result.get(), pushOffset}}};
         try {
-            const CompileMemory::Background admission(PipelineCompileMemory(), result->spirv.size() * sizeof(std::uint32_t));
-            if (admission.Admitted()) static_cast<void>(device->PrebuildGraphicsLibraries(stages, shaders));
+            static_cast<void>(device->PrebuildGraphicsLibrariesAhead(stages, shaders));
         } catch (const std::exception& error) {
             APS5_LOG_OUT("shader library prebuild skipped: %s", error.what());
         }
