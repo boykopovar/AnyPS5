@@ -963,7 +963,7 @@ void PageLoader::didCommitLoad(const Load& load) {
     frame->title = nullptr;
     frame->mimeType = String::FromUtf8(load->mimeType.c_str());
     frame->isDisplayingMarkupDocument = load->mimeType == "text/html";
-    if (page.view && frame->page) page.view->pageScaleFactor = 1.0;
+    if (frame->page) page.pageScaleFactor = 1.0;
 
     pageLoadState.CommitChanges();
     if (loaderClient) callLoaderClient(&WKPageLoaderClientV0::didCommitLoadForFrame, frame);

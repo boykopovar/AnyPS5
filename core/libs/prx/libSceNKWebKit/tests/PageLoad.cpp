@@ -340,6 +340,8 @@ void TestFirstPage() {
     RequireEvents(scene, "");
 
     WKViewSetPageScaleFactor(scene.view, 2.0);
+    WKPageSetCustomBackingScaleFactor(scene.page, 1.5);
+    Require(WKPageGetScaleFactor(scene.page) == 2.0 && WKViewGetPageScaleFactor(scene.view) == 2.0);
     scene.Load("<title>  One \n two </title><p>text");
     scene.Add("returned");
     RequireEvents(scene, R"(
@@ -362,7 +364,7 @@ settled active 'H/a' prov - comm 'H/a' pend - title 'One two' prog 1.00 | frame 
     const auto* frame = WKPageGetMainFrame(scene.page);
     Require(WKPageGetFocusedFrame(scene.page) == frame && WKFrameGetPage(frame) == scene.page && WKFrameIsMainFrame(frame));
     Require(WKFrameIsDisplayingMarkupDocument(frame));
-    Require(WKViewGetPageScaleFactor(scene.view) == 1.0);
+    Require(WKViewGetPageScaleFactor(scene.view) == 1.0 && WKPageGetScaleFactor(scene.page) == 1.0 && WKPageGetBackingScaleFactor(scene.page) == 1.5);
     Require(WKPageGetProcessIdentifier(scene.page) != 0 && WKPageGetPageCount(scene.page) == 0);
 }
 

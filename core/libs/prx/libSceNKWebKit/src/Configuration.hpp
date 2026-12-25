@@ -82,6 +82,8 @@ public:
     bool rubberBandsAtTop = true;
     double pageZoomFactor = 1.0;
     double textZoomFactor = 1.0;
+    double pageScaleFactor = 1.0;
+    std::optional<float> customDeviceScaleFactor;
     bool supportsTextZoom = true;
     bool isClosed = false;
     bool activeDOMObjectsAndAnimationsSuspended = false;
