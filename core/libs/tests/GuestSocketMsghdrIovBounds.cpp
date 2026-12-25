@@ -230,6 +230,61 @@ int main() {
     Require(_recvmsg_nid_postfix(client, &twinRecvMsg, 0) == 4, "_recvmsg failed");
     Require(std::memcmp(twinRecv, "TWIN", 4) == 0, "twinRecv content mismatch");
 
+    {
+        alignas(8) unsigned char rights[24]{};
+        const std::uint32_t rightsLength = 20;
+        const int rightsLevel = SolSocket;
+        const int rightsType = 1;
+        std::memcpy(rights, &rightsLength, 4);
+        std::memcpy(rights + 4, &rightsLevel, 4);
+        std::memcpy(rights + 8, &rightsType, 4);
+        std::memcpy(rights + 16, &client, 4);
+        char payload[] = "abc";
+        KernelIovec payloadIov{payload, 3};
+        GuestMsghdr controlMsg{};
+        controlMsg.iov = &payloadIov;
+        controlMsg.iovLength = 1;
+        controlMsg.control = rights;
+        controlMsg.controlLength = sizeof(rights);
+        *__error_nid_postfix() = 0;
+        Require(sendmsg_nid_postfix(client, &controlMsg, MsgNoSignal) == -1 && *__error_nid_postfix() == ErrorInvalid,
+            "sendmsg with SCM_RIGHTS on a TCP socket did not fail with EINVAL");
+        Require(_sendmsg_nid_postfix(server, &controlMsg, 0) == -1 && *__error_nid_postfix() == ErrorInvalid,
+            "_sendmsg with SCM_RIGHTS on an accepted TCP socket did not fail with EINVAL");
+        char nothing[4]{};
+        Require(recv_nid_postfix(server, nothing, sizeof(nothing), MsgDontWait) == -1 && *__error_nid_postfix() == ErrorWouldBlock,
+            "the TCP peer received data from a failed sendmsg");
+        Require(recv_nid_postfix(client, nothing, sizeof(nothing), MsgDontWait) == -1 && *__error_nid_postfix() == ErrorWouldBlock,
+            "the TCP client received data from a failed sendmsg");
+        controlMsg.iovLength = 0;
+        Require(sendmsg_nid_postfix(client, &controlMsg, 0) == -1 && *__error_nid_postfix() == ErrorInvalid,
+            "a zero-byte sendmsg with control data on a TCP socket did not fail with EINVAL");
+        controlMsg.iovLength = 1;
+        const int unknownType = 99;
+        std::memcpy(rights + 8, &unknownType, 4);
+        Require(sendmsg_nid_postfix(client, &controlMsg, 0) == -1 && *__error_nid_postfix() == ErrorInvalid,
+            "an unknown control message on a TCP socket did not fail with EINVAL");
+        controlMsg.controlLength = 8;
+        Require(sendmsg_nid_postfix(client, &controlMsg, 0) == -1 && *__error_nid_postfix() == ErrorInvalid,
+            "a control length below a cmsghdr on a TCP socket did not fail with EINVAL");
+        controlMsg.controlLength = 2049;
+        Require(sendmsg_nid_postfix(client, &controlMsg, 0) == -1 && *__error_nid_postfix() == ErrorInvalid,
+            "a control length above MCLBYTES on a TCP socket did not fail with EINVAL");
+        controlMsg.control = reinterpret_cast<void*>(static_cast<std::uintptr_t>(8));
+        controlMsg.controlLength = 24;
+        Require(sendmsg_nid_postfix(client, &controlMsg, 0) == -1 && *__error_nid_postfix() == ErrorFault,
+            "unreadable control data on a TCP socket did not fail with EFAULT");
+        controlMsg.control = rights;
+        payloadIov.base = reinterpret_cast<void*>(static_cast<std::uintptr_t>(8));
+        Require(sendmsg_nid_postfix(client, &controlMsg, 0) == -1 && *__error_nid_postfix() == ErrorFault,
+            "unreadable data with control data on a TCP socket did not fail with EFAULT");
+        char after[] = "ok";
+        Require(send_nid_postfix(client, after, 2, 0) == 2, "send after the failed sendmsg calls failed");
+        char received[4]{};
+        Require(recv_nid_postfix(server, received, sizeof(received), 0) == 2 && std::memcmp(received, "ok", 2) == 0,
+            "the TCP peer did not receive only the plain send");
+    }
+
     Require(close_nid_postfix(server) == 0 && close_nid_postfix(client) == 0 &&
         close_nid_postfix(listener) == 0, "close tcp sockets failed");
 

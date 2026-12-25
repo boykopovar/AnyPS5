@@ -11,6 +11,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -37,6 +43,21 @@ void RequireInvalidArgument(TAction action, const char* message) {
         return;
     }
     Require(false, message);
+}
+
+template<typename TFunction>
+TFunction Exported(const char* name, TFunction linked) {
+#ifdef _WIN32
+    (void)linked;
+    const HMODULE module = GetModuleHandleA("libSceJxr.prx");
+    Require(module != nullptr, "libSceJxr.prx module not loaded");
+    const auto resolved = reinterpret_cast<TFunction>(reinterpret_cast<void*>(GetProcAddress(module, name)));
+    Require(resolved != nullptr, name);
+    return resolved;
+#else
+    (void)name;
+    return linked;
+#endif
 }
 
 void* APS5_VABI Allocate(std::size_t size) {
@@ -105,7 +126,33 @@ void Factory() {
     Require(PKFree_nid_postfix(&stream) == 0 && !stream, "stream release fails");
 
     Require(factory->release(&factory) == 0 && !factory, "factory release fails");
+
+    const int blocksBeforeDirectRelease = liveBlocks;
+    void* directFactory = nullptr;
+    Require(PKCreateFactory_nid_postfix(&directFactory, 0x0101) == 0 && directFactory, "direct factory creation fails");
+    Require(liveBlocks == blocksBeforeDirectRelease + 1, "direct factory is not one guest block");
+    Require(reinterpret_cast<void*>(static_cast<Jxr::Factory*>(directFactory)->release) ==
+                reinterpret_cast<void*>(Exported("PKCreateFactory_Release_nid_postfix",
+                                                 &PKCreateFactory_Release_nid_postfix)),
+            "factory release slot mismatch");
+    Require(PKCreateFactory_Release_nid_postfix(&directFactory) == 0 && !directFactory, "direct factory release fails");
+    Require(liveBlocks == blocksBeforeDirectRelease, "direct factory release leaks");
+    Require(PKCreateFactory_Release_nid_postfix(&directFactory) == 0 && !directFactory, "repeat factory release fails");
+    Require(liveBlocks == blocksBeforeDirectRelease, "repeat factory release alters block count");
+    Require(PKCreateFactory_Release_nid_postfix(nullptr) == 0, "null PKCreateFactory_Release failed");
+    errno = 71;
+    RequireInvalidArgument([] { PKCreateFactory_Release_nid_postfix(reinterpret_cast<void**>(0x10)); },
+                           "unmapped PKCreateFactory_Release pointer is accepted");
+    Require(errno == 71, "PKCreateFactory_Release unmapped pointer changed errno");
+
+    Require(PKFree_nid_postfix(nullptr) == 0, "null PKFree failed");
+    errno = 71;
+    RequireInvalidArgument([] { PKFree_nid_postfix(reinterpret_cast<void**>(0x10)); }, "unmapped PKFree pointer is accepted");
+    Require(errno == 71, "PKFree unmapped pointer changed errno");
     RequireInvalidArgument([] { PKCreateFactory_nid_postfix(nullptr, 0); }, "null factory pointer is accepted");
+    errno = 71;
+    RequireInvalidArgument([] { PKCreateFactory_nid_postfix(reinterpret_cast<void**>(0x10), 0); }, "unmapped factory pointer is accepted");
+    Require(errno == 71, "PKCreateFactory unmapped pointer changed errno");
     RequireInvalidArgument([] { PKCreateFactory_CreateStream_nid_postfix(nullptr); }, "null stream pointer is accepted");
 
     failAllocation = true;
@@ -117,12 +164,18 @@ void Factory() {
 }
 
 void Codecs() {
+    const int blocks = liveBlocks;
     void* raw = nullptr;
     Require(PKCreateCodecFactory_nid_postfix(&raw, 0x0101) == 0 && raw, "codec factory creation fails");
+    Require(liveBlocks == blocks + 1, "codec factory is not one guest block");
     auto* factory = static_cast<Jxr::CodecFactory*>(raw);
     Require(factory->createCodec != nullptr, "CreateCodec slot");
     Require(factory->createFormatConverter != nullptr, "CreateFormatConverter slot");
     Require(factory->release != nullptr, "Release slot");
+    Require(reinterpret_cast<void*>(factory->release) ==
+                reinterpret_cast<void*>(Exported("PKCreateCodecFactory_Release_nid_postfix",
+                                                 &PKCreateCodecFactory_Release_nid_postfix)),
+            "Release slot target mismatch");
     Require(reinterpret_cast<void* const*>(factory)[3] == nullptr && reinterpret_cast<void* const*>(factory)[4] == reinterpret_cast<void*>(factory->release), "Release is not at offset 0x20 behind an empty slot");
 
     void* codec = reinterpret_cast<void*>(1);
@@ -147,6 +200,13 @@ void Codecs() {
     Require(value->decoder == nullptr, "converter decoder is set");
     Require(PKFree_nid_postfix(&converter) == 0 && !converter, "converter release fails");
     RequireInvalidArgument([&] { factory->createFormatConverter(nullptr); }, "null converter pointer is accepted");
+    errno = 71;
+    RequireInvalidArgument([&] { factory->createFormatConverter(reinterpret_cast<void**>(0x10)); }, "unmapped converter pointer is accepted");
+    Require(errno == 71, "createFormatConverter unmapped pointer changed errno");
+    RequireInvalidArgument([] { PKCreateCodecFactory_nid_postfix(nullptr, 0); }, "null codec factory pointer is accepted");
+    errno = 71;
+    RequireInvalidArgument([] { PKCreateCodecFactory_nid_postfix(reinterpret_cast<void**>(0x10), 0); }, "unmapped codec factory pointer is accepted");
+    Require(errno == 71, "PKCreateCodecFactory unmapped pointer changed errno");
 
     failAllocation = true;
     converter = reinterpret_cast<void*>(1);
@@ -155,7 +215,20 @@ void Codecs() {
     Require(PKCreateCodecFactory_nid_postfix(&failed, 0) == OutOfMemory && !failed, "codec factory allocation failure code");
     failAllocation = false;
 
-    Require(factory->release(&factory) == 0 && !factory, "codec factory release fails");
+    Require(factory->release(&factory) == 0 && !factory && liveBlocks == blocks, "codec factory release fails");
+
+    void* directFactory = nullptr;
+    Require(PKCreateCodecFactory_nid_postfix(&directFactory, 0x0101) == 0 && directFactory, "direct codec factory creation fails");
+    Require(liveBlocks == blocks + 1, "direct codec factory is not one guest block");
+    Require(PKCreateCodecFactory_Release_nid_postfix(&directFactory) == 0 && !directFactory, "direct codec factory release fails");
+    Require(liveBlocks == blocks, "direct codec factory release leaks");
+
+    Require(PKCreateCodecFactory_Release_nid_postfix(nullptr) == 0 && liveBlocks == blocks, "null codec factory release failed");
+    void* emptyFactory = nullptr;
+    Require(PKCreateCodecFactory_Release_nid_postfix(&emptyFactory) == 0 && !emptyFactory && liveBlocks == blocks, "empty codec factory release failed");
+    errno = 71;
+    RequireInvalidArgument([] { PKCreateCodecFactory_Release_nid_postfix(reinterpret_cast<void**>(0x10)); }, "unmapped codec factory release pointer is accepted");
+    Require(errno == 71, "PKCreateCodecFactory_Release unmapped pointer changed errno");
 }
 
 bool HasFileSlots(const Jxr::Stream* stream) {

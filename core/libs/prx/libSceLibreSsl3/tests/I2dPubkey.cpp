@@ -4,6 +4,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -13,6 +14,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -42,7 +44,6 @@ constexpr int ErrLibEc = 16;
 constexpr int ErrLibX509 = 11;
 
 constexpr int ErrREcLib = 16;
-constexpr int ErrRPassedNullParameter = 67;
 constexpr int EcRMissingParameters = 124;
 constexpr int X509RUnsupportedAlgorithm = 111;
 constexpr int X509RPublicKeyEncodeError = 126;
@@ -164,6 +165,18 @@ void TestRsaRoundTrip() {
     EVP_PKEY_free_nid_disambig1_nid_postfix(key);
 }
 
+void TestAssignedRsa() {
+    LibreSsl3EvpPkey* decoded = DecodeSpki(RsaSpkiDer);
+    LibreSsl3Rsa* rsa = EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(decoded);
+    Require(rsa != nullptr);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(decoded);
+
+    LibreSsl3EvpPkey* key = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(key != nullptr && EVP_PKEY_assign_nid_postfix(key, RsaType, rsa) == 1);
+    RequireEncodedKey(key, RsaSpkiDer);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(key);
+}
+
 void TestEcP256RoundTrip() {
     LibreSsl3EvpPkey* key = DecodeSpki(P256SpkiDer);
     Require(key->type == EcType);
@@ -272,6 +285,17 @@ void TestMissingMethod() {
     key->method = savedMethod;
     Require(i2d_PUBKEY_nid_postfix(key, nullptr) == static_cast<int>(RsaSpkiDer.size()));
     EVP_PKEY_free_nid_disambig1_nid_postfix(key);
+}
+
+void RequireFault(LibreSsl3EvpPkey* key) {
+    bool faulted = false;
+    try {
+        i2d_PUBKEY_nid_postfix(key, nullptr);
+    } catch (const std::runtime_error& error) {
+        faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    Require(faulted);
+    Require(ERR_get_error_nid_postfix() == 0);
 }
 
 void RequireNotImplemented(LibreSsl3EvpPkey* key) {
@@ -441,7 +465,23 @@ void TestUnsupportedKeyTypes() {
     key->type = DsaType;
     RequireNotImplemented(key);
     key->type = RsaPssType;
+    {
+        const int size = i2d_PUBKEY_nid_postfix(key, nullptr);
+        Require(size == static_cast<int>(RsaSpkiDer.size()) - 2);
+        std::vector<unsigned char> encoded(RsaSpkiDer.size() - 2);
+        unsigned char* cursor = encoded.data();
+        Require(i2d_PUBKEY_nid_postfix(key, &cursor) == size && cursor == encoded.data() + encoded.size());
+        const std::array<unsigned char, 13> expectedAlgorithm{
+            0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a};
+        Require(encoded[0] == 0x30 && encoded[1] == 0x82 && encoded[2] == 0x01 && encoded[3] == 0x20);
+        Require(std::equal(expectedAlgorithm.begin(), expectedAlgorithm.end(), encoded.begin() + 4));
+        Require(std::equal(RsaSpkiDer.begin() + 19, RsaSpkiDer.end(), encoded.begin() + 17));
+    }
+    auto* rsa = static_cast<LibreSsl3Rsa*>(key->key);
+    void* const savedPss = rsa->pss;
+    rsa->pss = reinterpret_cast<void*>(std::uintptr_t{1});
     RequireNotImplemented(key);
+    rsa->pss = savedPss;
     key->type = savedType;
     EVP_PKEY_free_nid_disambig1_nid_postfix(key);
 
@@ -450,7 +490,8 @@ void TestUnsupportedKeyTypes() {
     EcKey* secp521 = EC_KEY_new_by_curve_name_nid_postfix(Secp521r1);
     Require(secp521 != nullptr);
     Require(EVP_PKEY_assign_nid_postfix(ecKey, EcType, secp521) == 1);
-    RequireNotImplemented(ecKey);
+    ERR_clear_error_nid_postfix();
+    RequireFault(ecKey);
     EVP_PKEY_free_nid_disambig1_nid_postfix(ecKey);
 }
 
@@ -461,9 +502,7 @@ void TestEcWithoutPublicKey() {
     Require(ec != nullptr && ec->publicKey == nullptr);
     Require(EVP_PKEY_assign_nid_postfix(key, EcType, ec) == 1);
     ERR_clear_error_nid_postfix();
-    Require(i2d_PUBKEY_nid_postfix(key, nullptr) == -1);
-    ExpectError(ErrLibEc, ErrRPassedNullParameter);
-    ExpectError(ErrLibX509, X509RPublicKeyEncodeError);
+    RequireFault(key);
     EVP_PKEY_free_nid_disambig1_nid_postfix(key);
 }
 
@@ -493,6 +532,7 @@ int main() {
     };
     ApplicationHeapRegister_nid_no_patch(heapApi.data());
     TestRsaRoundTrip();
+    TestAssignedRsa();
     TestEcP256RoundTrip();
     TestEcP384RoundTrip();
     TestNullKey();

@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -53,6 +55,29 @@ struct HostWriteGuard {
     HostWriteGuard& operator=(const HostWriteGuard&) = delete;
 };
 
+bool CreatingFromStreamFaults(const void* stream) {
+    if (!stream) return true;
+    const auto* record = static_cast<const unsigned char*>(stream);
+    FreeType::GuestStreamIoFunc read = nullptr;
+    if (!GuestCopyInPreservingErrno(read, record + offsetof(FreeType::GuestStreamRec, read))) return true;
+    if (read) return false;
+    std::uint8_t* base = nullptr;
+    std::uint64_t size = 0;
+    if (!GuestCopyInPreservingErrno(base, record + offsetof(FreeType::GuestStreamRec, base)) ||
+        !GuestCopyInPreservingErrno(size, record + offsetof(FreeType::GuestStreamRec, size))) {
+        return true;
+    }
+    std::array<std::uint8_t, 4> tag{};
+    const auto length = static_cast<std::uint32_t>(size);
+    if (!base || length < tag.size() || length >= (1u << 31)) return false;
+    if (!GuestCopyInPreservingErrno(tag, base)) return true;
+    constexpr std::array<std::array<std::uint8_t, 4>, 4> SingleFontTags{{{0, 1, 0, 0}, {'O', 'T', 'T', 'O'}, {'t', 'r', 'u', 'e'}, {'t', 'y', 'p', '1'}}};
+    constexpr std::uint32_t OffsetTableBytes = 12;
+    std::uint16_t tableCount = 0;
+    return length >= OffsetTableBytes && std::ranges::find(SingleFontTags, tag) != SingleFontTags.end() &&
+           !GuestCopyInPreservingErrno(tableCount, base + tag.size());
+}
+
 void APS5_VABI FinalizeCachedFace(void* object) {
     if (!object) return;
     std::remove_reference_t<decltype(FreeType::GuestFaceRec::generic)> generic{};
@@ -69,8 +94,14 @@ hb_face_t* APS5_VABI hb_ft_face_create_cached_nid_postfix(FreeType::GuestFaceRec
     if (!face) GuestFault_nid_no_patch(__func__);
     FreeType::GuestFaceRec guestFace{};
     if (!GuestCopyInPreservingErrno(guestFace, face)) GuestFault_nid_no_patch(__func__);
+    auto* const genericAddress = reinterpret_cast<unsigned char*>(face) + offsetof(FreeType::GuestFaceRec, generic);
     const auto* owner = static_cast<const FreeType::GuestFace*>(guestFace.internal);
-    if (!owner || &owner->rec != face) GuestFault_nid_no_patch(__func__);
+    if (!owner || &owner->rec != face) {
+        if (!guestFace.generic.data || guestFace.generic.finalizer != FinalizeCachedFace) {
+            if (CreatingFromStreamFaults(guestFace.stream) || !HostWriteGuard(genericAddress, sizeof(guestFace.generic)).writable) GuestFault_nid_no_patch(__func__);
+        }
+        NotImplemented_nid_no_patch(__func__);
+    }
     FT_Face host = nullptr;
     bool finalized = true;
     if (!GuestCopyInPreservingErrno(host, &owner->host) ||
@@ -81,7 +112,6 @@ hb_face_t* APS5_VABI hb_ft_face_create_cached_nid_postfix(FreeType::GuestFaceRec
 
     auto generic = guestFace.generic;
     if (!generic.data || generic.finalizer != FinalizeCachedFace) {
-        auto* const genericAddress = reinterpret_cast<unsigned char*>(face) + offsetof(FreeType::GuestFaceRec, generic);
         const HostWriteGuard writeGuard(genericAddress, sizeof(generic));
         if (!writeGuard.writable) GuestFault_nid_no_patch(__func__);
         if (generic.finalizer) generic.finalizer(face);
@@ -96,8 +126,15 @@ hb_face_t* APS5_VABI hb_ft_face_create_cached_nid_postfix(FreeType::GuestFaceRec
 
 std::uint32_t APS5_VABI hb_icu_script_to_script_nid_postfix(std::int32_t scriptCode) {
     if (scriptCode < 0 || static_cast<std::size_t>(scriptCode) >= HarfBuzz::IcuScriptNames.size()) return HB_SCRIPT_INVALID;
-    const auto name = HarfBuzz::IcuScriptNames[static_cast<std::size_t>(scriptCode)];
-    return hb_script_from_string(name.data(), static_cast<int>(name.size()));
+    static const std::array<std::uint32_t, HarfBuzz::IcuScriptNames.size()> table = [] {
+        std::array<std::uint32_t, HarfBuzz::IcuScriptNames.size()> values{};
+        for (std::size_t i = 0; i < HarfBuzz::IcuScriptNames.size(); ++i) {
+            const auto name = HarfBuzz::IcuScriptNames[i];
+            values[i] = hb_script_from_string(name.data(), static_cast<int>(name.size()));
+        }
+        return values;
+    }();
+    return table[static_cast<std::size_t>(scriptCode)];
 }
 
 std::uint32_t APS5_VABI hb_ot_tag_to_script_nid_postfix(std::uint32_t tag) {

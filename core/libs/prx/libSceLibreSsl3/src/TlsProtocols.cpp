@@ -4,6 +4,7 @@
 #include <array>
 #include <cerrno>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -28,15 +29,17 @@ bool EqualName(std::string_view text, std::string_view name) {
     return true;
 }
 
-std::string ReadGuestText(const char* text, const char* caller) {
+bool ReadGuestText(const char* text, std::string& copied, const char* caller) {
     const int savedErrno = errno;
-    std::string copied;
-    int error = CopyGuestString_nid_no_patch(text, 65536, copied);
-    if (error == 63) error = CopyGuestString_nid_no_patch(text, 1u << 20, copied);
+    std::size_t limit = 65536;
+    int error = CopyGuestString_nid_no_patch(text, limit, copied);
+    while (error == 63 && limit <= std::numeric_limits<std::size_t>::max() / 2) {
+        limit *= 2;
+        error = CopyGuestString_nid_no_patch(text, limit, copied);
+    }
     errno = savedErrno;
     if (error == 14) GuestFault_nid_no_patch(caller);
-    if (error != 0) NotImplemented_nid_no_patch(caller);
-    return copied;
+    return error == 0;
 }
 
 bool TryWriteProtocols(std::uint32_t* protocols, std::uint32_t value) {
@@ -50,7 +53,8 @@ extern "C" int APS5_VABI tls_config_parse_protocols_nid_postfix(std::uint32_t* p
         if (!TryWriteProtocols(protocols, SupportedProtocols)) GuestFault_nid_no_patch(__func__);
         return 0;
     }
-    const std::string guestText = ReadGuestText(text, __func__);
+    std::string guestText;
+    if (!ReadGuestText(text, guestText, __func__)) return -1;
     char* const copy = strdup_nid_postfix(guestText.c_str());
     if (!copy) return -1;
     std::string_view remaining(copy);

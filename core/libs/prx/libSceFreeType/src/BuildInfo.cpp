@@ -39,18 +39,7 @@ FT_Library ReadGuestLibraryOrFault(GuestLibrary* library, const char* func) {
     return host;
 }
 
-}
-
-extern "C" {
-
-void APS5_VABI FT_Library_Version_nid_postfix(FreeType::GuestLibrary* library, std::int32_t* major, std::int32_t* minor, std::int32_t* patch) {
-    FT_Int hostMajor = 0;
-    FT_Int hostMinor = 0;
-    FT_Int hostPatch = 0;
-    FT_Library_Version(ReadGuestLibraryVersion(library), &hostMajor, &hostMinor, &hostPatch);
-    const std::int32_t outMajor = hostMajor;
-    const std::int32_t outMinor = hostMinor;
-    const std::int32_t outPatch = hostPatch;
+void WriteVersion(std::int32_t* major, std::int32_t* minor, std::int32_t* patch, std::int32_t outMajor, std::int32_t outMinor, std::int32_t outPatch) {
     const ErrnoGuard guard{};
     GuestArena::HostWrite majorWrite(major, major ? sizeof(*major) : 0);
     GuestArena::HostWrite minorWrite(minor, minor ? sizeof(*minor) : 0);
@@ -65,6 +54,24 @@ void APS5_VABI FT_Library_Version_nid_postfix(FreeType::GuestLibrary* library, s
         (patch && !GuestCopyOut_nid_no_patch(patch, &outPatch, sizeof(outPatch)))) {
         throw std::invalid_argument("FT_Library_Version: unwritable output");
     }
+}
+
+}
+
+extern "C" {
+
+void APS5_VABI FT_Library_Version_nid_postfix(FreeType::GuestLibrary* library, std::int32_t* major, std::int32_t* minor, std::int32_t* patch) {
+    FT_Int hostMajor = 0;
+    FT_Int hostMinor = 0;
+    FT_Int hostPatch = 0;
+    FT_Library_Version(ReadGuestLibraryVersion(library), &hostMajor, &hostMinor, &hostPatch);
+    WriteVersion(major, minor, patch, hostMajor, hostMinor, hostPatch);
+}
+
+void APS5_VABI FreeTypeLibraryVersion_nid_no_patch(FreeType::GuestLibrary* library, std::int32_t* major, std::int32_t* minor, std::int32_t* patch,
+                                                   std::int32_t libraryMajor, std::int32_t libraryMinor, std::int32_t libraryPatch) {
+    const bool present = ReadGuestLibraryVersion(library) != nullptr;
+    WriteVersion(major, minor, patch, present ? libraryMajor : 0, present ? libraryMinor : 0, present ? libraryPatch : 0);
 }
 
 std::int32_t APS5_VABI FT_Get_TrueType_Engine_Type_nid_postfix(FreeType::GuestLibrary* library) {

@@ -186,6 +186,36 @@ void RequireThrows(TAction action, std::source_location location = std::source_l
     Require(false, location);
 }
 
+template <typename TAction>
+void RequireFault(TAction action, const char* function, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        Require(message.starts_with(function) && message.find("faults on") != std::string::npos, location);
+        return;
+    }
+    Require(false, location);
+}
+
+template <typename TAction>
+void RequireUnmodelled(TAction action, const char* what, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        Require(std::string(error.what()).find(what) != std::string::npos, location);
+        return;
+    }
+    Require(false, location);
+}
+
+std::atomic<int> bioCallbackCalls{0};
+
+std::int64_t APS5_VABI CountBioCallback(LibreSsl::Bio*, int, const char*, int, std::int64_t, std::int64_t result) {
+    ++bioCallbackCalls;
+    return result;
+}
+
 unsigned int Library(std::uint64_t code) { return static_cast<unsigned int>(code >> 24) & ErrorLibraryMask; }
 unsigned int Function(std::uint64_t code) { return static_cast<unsigned int>(code >> 12) & 0xfff; }
 unsigned int Reason(std::uint64_t code) { return static_cast<unsigned int>(code) & 0xfff; }
@@ -450,6 +480,37 @@ void TestHandshakeRecordsVerifyResult() {
     });
 }
 
+void TestHandshakeRecordsHelloRandoms() {
+    Tls unstarted(false);
+    const LibreSslTls::HelloRandoms none{};
+    Require(unstarted.Randoms().client == none.client && unstarted.Randoms().server == none.server);
+    LibreSslTls::HelloRandoms serverView;
+    Gate captured;
+    Scenario scenario;
+    scenario.server = [&](Tls& tls, int) {
+        serverView = tls.Randoms();
+        captured.Open();
+    };
+    Serve(scenario, [&](int fd) {
+        Client client(fd);
+        const auto* state = static_cast<const unsigned char*>(client.ssl->s3);
+        const std::array<unsigned char, Ssl3Size> zero{};
+        Require(std::memcmp(state, zero.data(), Ssl3InternalPointer) == 0, "SSL3 state starts empty");
+        client.Connect();
+        captured.Wait();
+        const auto& clientRandom = serverView.client;
+        const auto& serverRandom = serverView.server;
+        Require(std::memcmp(state + Ssl3ClientRandom, clientRandom.data(), clientRandom.size()) == 0, "client random at offset 40");
+        Require(std::memcmp(state + Ssl3ServerRandom, serverRandom.data(), serverRandom.size()) == 0, "server random at offset 8");
+        Require(std::memcmp(clientRandom.data(), zero.data(), clientRandom.size()) != 0, "client random is set");
+        Require(std::memcmp(serverRandom.data(), zero.data(), serverRandom.size()) != 0, "server random is set");
+        Require(clientRandom != serverRandom, "the randoms differ");
+        Require(std::memcmp(state, zero.data(), Ssl3ServerRandom) == 0, "flags stay clear");
+        Require(std::memcmp(state + Ssl3ClientRandom + clientRandom.size(), zero.data(),
+                            Ssl3InternalPointer - Ssl3ClientRandom - clientRandom.size()) == 0, "the rest of SSL3 state stays clear");
+    });
+}
+
 void TestChainShapes() {
     Scenario withAuthority;
     const std::string chain = std::string(LeafCertificate) + AuthorityCertificate;
@@ -497,6 +558,92 @@ void TestEchoBothWays() {
         Require(SSL_write_nid_postfix(client.ssl, &byte, -1) == -1);
         RequireQueuedError(76, ErrorInternalError);
     });
+}
+
+void TestHandshakeOverNewSocketBio() {
+    const auto payload = Pattern(4096, 13);
+    Scenario scenario;
+    scenario.server = [&](Tls& tls, int) {
+        std::vector<std::uint8_t> received(payload.size());
+        ReadExact(tls, received.data(), received.size());
+        WriteAll(tls, received.data(), received.size());
+    };
+    Serve(scenario, [&](int fd) {
+        Client client(fd);
+        auto* bio = BIO_new_socket_nid_postfix(fd, 0);
+        Require(bio != nullptr);
+        SSL_set_bio_nid_postfix(client.ssl, bio, bio);
+        Require(SSL_get_fd_nid_postfix(client.ssl) == fd);
+        client.Connect();
+        bioCallbackCalls = 0;
+        bio->callback = CountBioCallback;
+        RequireUnmodelled([&] { SSL_write_nid_postfix(client.ssl, "x", 1); }, "a BIO callback is set");
+        bio->callback = nullptr;
+        Require(bioCallbackCalls == 0);
+        WriteSsl(client.ssl, payload);
+        std::vector<std::uint8_t> received(payload.size());
+        ReadSsl(client.ssl, received.data(), received.size());
+        Require(received == payload && &client.Bio() == bio);
+    });
+}
+
+void TestBioCallbackStopsBeforeTransport() {
+    Listener listener;
+    const int fd = ConnectTo(listener.port);
+    const int peer = accept_nid_postfix(listener.fd, nullptr, nullptr);
+    Require(peer >= 0);
+    MakeNonBlocking(fd);
+    MakeNonBlocking(peer);
+    bioCallbackCalls = 0;
+    {
+        Client client(fd);
+        client.NameHost();
+        client.Bio().callback = CountBioCallback;
+        RequireUnmodelled([&] { SSL_connect_nid_postfix(client.ssl); }, "a BIO callback is set");
+        client.Bio().callback = nullptr;
+        auto* bio = BIO_new_socket_nid_postfix(fd, 0);
+        Require(bio != nullptr);
+        bio->callback = CountBioCallback;
+        SSL_set_bio_nid_postfix(client.ssl, bio, bio);
+        Require(SSL_get_fd_nid_postfix(client.ssl) == fd);
+        RequireUnmodelled([&] { SSL_connect_nid_postfix(client.ssl); }, "a BIO callback is set");
+        bio->callback = nullptr;
+    }
+    Require(bioCallbackCalls == 0);
+    std::uint8_t byte = 0;
+    Require(recv_nid_postfix(peer, &byte, 1, 0) == -1 && *__error_nid_postfix() == WouldBlockCode(), "no byte reached the peer");
+    close_nid_postfix(peer);
+    close_nid_postfix(fd);
+}
+
+void TestFilterBioStopsBeforeTransport() {
+    constexpr int SetSsl = 109;
+    Listener listener;
+    const int fd = ConnectTo(listener.port);
+    const int peer = accept_nid_postfix(listener.fd, nullptr, nullptr);
+    Require(peer >= 0);
+    MakeNonBlocking(fd);
+    MakeNonBlocking(peer);
+    for (const bool newSocketBio : {false, true}) {
+        Client inner(fd);
+        if (newSocketBio) {
+            auto* bio = BIO_new_socket_nid_postfix(fd, 0);
+            Require(bio != nullptr);
+            SSL_set_bio_nid_postfix(inner.ssl, bio, bio);
+        }
+        auto* filter = BIO_new_nid_postfix(BIO_f_ssl_nid_postfix());
+        Require(filter != nullptr);
+        Require(BIO_ctrl_nid_postfix(filter, SetSsl, 0, inner.ssl) == 1 && filter->next == inner.ssl->rbio);
+        Client outer(fd);
+        SSL_set_bio_nid_postfix(outer.ssl, filter, filter);
+        outer.NameHost();
+        Require(SSL_get_fd_nid_postfix(outer.ssl) == fd);
+        RequireUnmodelled([&] { SSL_connect_nid_postfix(outer.ssl); }, "a filter BIO is in front of the socket");
+    }
+    std::uint8_t byte = 0;
+    Require(recv_nid_postfix(peer, &byte, 1, 0) == -1 && *__error_nid_postfix() == WouldBlockCode(), "no byte reached the peer");
+    close_nid_postfix(peer);
+    close_nid_postfix(fd);
 }
 
 void TestPeekPendingAndPartialRead() {
@@ -875,9 +1022,25 @@ void TestUninitializedAndInvalidCalls() {
     bio.flags = BioFlagRead;
     Require(SSL_get_error_nid_postfix(ssl, 0) == SslErrorSyscall);
     Require(SSL_get_error_nid_postfix(ssl, 3) == SslErrorNone);
+    ssl->rbio = nullptr;
+    ssl->internal->rwstate = RwReading;
+    RequireFault([&] { SSL_get_error_nid_postfix(ssl, -1); }, "SSL_get_error_nid_postfix");
+    ssl->wbio = reinterpret_cast<void*>(std::uintptr_t{0x10});
+    ssl->internal->rwstate = RwWriting;
+    RequireFault([&] { SSL_get_error_nid_postfix(ssl, -1); }, "SSL_get_error_nid_postfix");
     ssl->internal->rwstate = RwNothing;
     ssl->rbio = savedRead;
     ssl->wbio = savedWrite;
+    LibreSslSslInternal* const savedInternal = ssl->internal;
+    ssl->internal = nullptr;
+    RequireFault([&] { SSL_connect_nid_postfix(ssl); }, "SSL_connect_nid_postfix");
+    RequireFault([&] { SSL_accept_nid_postfix(ssl); }, "SSL_accept_nid_postfix");
+    RequireFault([&] { SSL_read_nid_postfix(ssl, buffer, 1); }, "SSL_read_nid_postfix");
+    RequireFault([&] { SSL_peek_nid_postfix(ssl, buffer, 1); }, "SSL_peek_nid_postfix");
+    RequireFault([&] { SSL_write_nid_postfix(ssl, buffer, 1); }, "SSL_write_nid_postfix");
+    RequireFault([&] { SSL_shutdown_nid_postfix(ssl); }, "SSL_shutdown_nid_postfix");
+    RequireFault([&] { SSL_get_error_nid_postfix(ssl, -1); }, "SSL_get_error_nid_postfix");
+    ssl->internal = savedInternal;
 
     LibreSslPutError_nid_no_patch(ErrorLibrarySys, 1, 2);
     Require(SSL_get_error_nid_postfix(ssl, -1) == SslErrorSyscall);
@@ -887,16 +1050,16 @@ void TestUninitializedAndInvalidCalls() {
     Require(SSL_get_error_nid_postfix(ssl, 1) == SslErrorNone);
     ERR_clear_error_nid_postfix();
 
-    RequireThrows([&] { SSL_connect_nid_postfix(nullptr); });
-    RequireThrows([&] { SSL_accept_nid_postfix(nullptr); });
-    RequireThrows([&] { SSL_read_nid_postfix(nullptr, buffer, 1); });
-    RequireThrows([&] { SSL_peek_nid_postfix(nullptr, buffer, 1); });
-    RequireThrows([&] { SSL_write_nid_postfix(nullptr, buffer, 1); });
-    RequireThrows([&] { SSL_shutdown_nid_postfix(nullptr); });
-    RequireThrows([&] { SSL_pending_nid_postfix(nullptr); });
-    RequireThrows([&] { SSL_pending_nid_postfix(reinterpret_cast<const LibreSslSsl*>(0x10)); });
-    RequireThrows([&] { SSL_get_error_nid_postfix(nullptr, 0); });
-    RequireThrows([&] { SSL_get_error_nid_postfix(reinterpret_cast<const LibreSslSsl*>(0x10), 0); });
+    RequireFault([&] { SSL_connect_nid_postfix(nullptr); }, "SSL_connect_nid_postfix");
+    RequireFault([&] { SSL_accept_nid_postfix(nullptr); }, "SSL_accept_nid_postfix");
+    RequireFault([&] { SSL_read_nid_postfix(nullptr, buffer, 1); }, "SSL_read_nid_postfix");
+    RequireFault([&] { SSL_peek_nid_postfix(nullptr, buffer, 1); }, "SSL_peek_nid_postfix");
+    RequireFault([&] { SSL_write_nid_postfix(nullptr, buffer, 1); }, "SSL_write_nid_postfix");
+    RequireFault([&] { SSL_shutdown_nid_postfix(nullptr); }, "SSL_shutdown_nid_postfix");
+    RequireFault([&] { SSL_pending_nid_postfix(nullptr); }, "SSL_pending_nid_postfix");
+    RequireFault([&] { SSL_pending_nid_postfix(reinterpret_cast<const LibreSslSsl*>(0x10)); }, "SSL_pending_nid_postfix");
+    RequireFault([&] { SSL_get_error_nid_postfix(nullptr, 0); }, "SSL_get_error_nid_postfix");
+    RequireFault([&] { SSL_get_error_nid_postfix(reinterpret_cast<const LibreSslSsl*>(0x10), 0); }, "SSL_get_error_nid_postfix");
     Require(SSL_get_error_nid_postfix(nullptr, 1) == SslErrorNone);
     RequireThrows([&] { SSL_ctrl_nid_postfix(nullptr, CtrlSetTlsExtHostName, 0, nullptr); });
 
@@ -1161,6 +1324,99 @@ std::vector<std::uint8_t> ReceiveRecord(int fd) {
     }
     Require(record.size() == expected);
     return record;
+}
+
+void SendAll(int fd, const std::vector<std::uint8_t>& bytes) {
+    std::size_t total = 0;
+    RetryUntil([&] {
+        const std::int64_t count = send_nid_postfix(fd, bytes.data() + total, bytes.size() - total, 0);
+        if (count > 0) total += static_cast<std::size_t>(count);
+        return total == bytes.size();
+    }, "the relay could not send");
+}
+
+void Forward(int from, int to) {
+    std::array<std::uint8_t, 4096> bytes;
+    const std::int64_t count = recv_nid_postfix(from, bytes.data(), bytes.size(), 0);
+    if (count > 0) SendAll(to, std::vector<std::uint8_t>(bytes.begin(), bytes.begin() + count));
+}
+
+void TestConnectRecordsClientRandomBeforeServerHello() {
+    Listener listener;
+    const int fd = ConnectTo(listener.port);
+    const int peer = accept_nid_postfix(listener.fd, nullptr, nullptr);
+    Require(peer >= 0);
+    MakeNonBlocking(fd);
+    MakeNonBlocking(peer);
+    {
+        Client client(fd);
+        client.NameHost();
+        Require(SSL_connect_nid_postfix(client.ssl) == -1 && SSL_get_error_nid_postfix(client.ssl, -1) == SslErrorWantRead);
+        const auto hello = ReceiveRecord(peer);
+        Require(hello[0] == 22 && hello[5] == 1, "the client sent a ClientHello");
+        const auto* state = static_cast<const unsigned char*>(client.ssl->s3);
+        const std::array<unsigned char, Ssl3Size> zero{};
+        Require(std::memcmp(state + Ssl3ClientRandom, hello.data() + 11, 32) == 0, "client random of the sent ClientHello at offset 40");
+        Require(std::memcmp(state + Ssl3ClientRandom, zero.data(), 32) != 0, "client random is set");
+        Require(std::memcmp(state, zero.data(), Ssl3ClientRandom) == 0, "server random stays clear before the ServerHello");
+    }
+    close_nid_postfix(peer);
+    close_nid_postfix(fd);
+}
+
+void TestEngineRandomsAsHellosPass() {
+    for (const bool split : {false, true}) {
+        Listener clientSide;
+        Listener serverSide;
+        const int clientFd = ConnectTo(clientSide.port);
+        const int clientPeer = accept_nid_postfix(clientSide.fd, nullptr, nullptr);
+        const int serverPeer = ConnectTo(serverSide.port);
+        const int serverFd = accept_nid_postfix(serverSide.fd, nullptr, nullptr);
+        Require(clientPeer >= 0 && serverFd >= 0);
+        for (const int fd : {clientFd, clientPeer, serverPeer, serverFd}) MakeNonBlocking(fd);
+        {
+            Tls client(false);
+            client.SetSocket(clientFd);
+            Tls server(true);
+            server.SetSocket(serverFd);
+            server.UseCertificate(reinterpret_cast<const unsigned char*>(SelfCertificate), std::strlen(SelfCertificate),
+                reinterpret_cast<const unsigned char*>(SelfKey), std::strlen(SelfKey));
+            const LibreSslTls::HelloRandoms none{};
+            const LibreSslTls::HelloRandoms& clientView = client.Randoms();
+            const LibreSslTls::HelloRandoms& serverView = server.Randoms();
+            Require(client.Handshake() == EngineResult::WantRead);
+            auto hello = ReceiveRecord(clientPeer);
+            Require(std::memcmp(hello.data() + 11, clientView.client.data(), 32) == 0 && clientView.client != none.client,
+                    "the client holds the random of the ClientHello it sent");
+            Require(clientView.server == none.server, "the client has no server random before the ServerHello");
+            if (split) {
+                constexpr std::size_t head = 20;
+                const std::size_t rest = hello.size() - 5 - head;
+                std::vector<std::uint8_t> records(hello.begin(), hello.begin() + 5 + head);
+                records[3] = 0;
+                records[4] = static_cast<std::uint8_t>(head);
+                records.insert(records.end(), {hello[0], hello[1], hello[2], static_cast<std::uint8_t>(rest >> 8), static_cast<std::uint8_t>(rest)});
+                records.insert(records.end(), hello.begin() + 5 + head, hello.end());
+                hello = records;
+            }
+            SendAll(serverPeer, hello);
+            RetryUntil([&] { return server.Handshake() == EngineResult::WantRead && server.BytesSent() > 0; }, "the server did not answer the ClientHello");
+            Require(serverView.server != none.server, "the server holds the random of the ServerHello it sent");
+            Require(serverView.client == (split ? none.client : clientView.client), "the server holds the client random of a ClientHello whose first record holds it");
+            EngineResult clientResult = EngineResult::WantRead;
+            EngineResult serverResult = EngineResult::WantRead;
+            RetryUntil([&] {
+                Forward(serverPeer, clientPeer);
+                Forward(clientPeer, serverPeer);
+                if (clientResult != EngineResult::Done) clientResult = client.Handshake();
+                if (serverResult != EngineResult::Done) serverResult = server.Handshake();
+                return clientResult == EngineResult::Done && serverResult == EngineResult::Done;
+            }, "the relayed handshake did not finish");
+            Require(clientView.client == serverView.client && clientView.server == serverView.server, "both sides hold the same randoms after the handshake");
+            Require(clientView.client != clientView.server, "the randoms differ");
+        }
+        for (const int fd : {clientFd, clientPeer, serverPeer, serverFd}) close_nid_postfix(fd);
+    }
 }
 
 void TestInterruptedTransfer() {
@@ -1521,6 +1777,9 @@ int main(int argc, char** argv) {
     InitializeHeap();
     if (handshake) {
         Run(TestHandshakeRecordsVerifyResult);
+        Run(TestHandshakeRecordsHelloRandoms);
+        Run(TestConnectRecordsClientRandomBeforeServerHello);
+        Run(TestEngineRandomsAsHellosPass);
         Run(TestChainShapes);
         Run(TestVerifyPeerRejectsUntrustedCertificate);
         Run(TestUninitializedAndInvalidCalls);
@@ -1529,6 +1788,9 @@ int main(int argc, char** argv) {
     }
     if (data) {
         Run(TestEchoBothWays);
+        Run(TestHandshakeOverNewSocketBio);
+        Run(TestBioCallbackStopsBeforeTransport);
+        Run(TestFilterBioStopsBeforeTransport);
         Run(TestPeekPendingAndPartialRead);
         Run(TestNonBlockingHandshakeAndRead);
         Run(TestWantWriteRetryRules);

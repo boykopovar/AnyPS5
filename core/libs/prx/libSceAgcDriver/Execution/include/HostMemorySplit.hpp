@@ -50,6 +50,13 @@ struct HostHeapUsage {
     HostMemoryCount largeBlocks;
 };
 
+struct HostHeapAllocation {
+    std::uintptr_t base;
+    std::uintptr_t heap;
+    std::uint64_t committed;
+    bool large;
+};
+
 struct HostMemorySplit {
     std::uint64_t privateBytes = 0;
     std::uint64_t guest = 0;
@@ -75,7 +82,7 @@ struct HostMemorySplit {
     double residencyMs = 0;
 };
 
-HostMemorySplit MeasureHostMemorySplit(std::span<const HostMemoryRange> guestRanges, std::uintptr_t guestModule);
+HostMemorySplit MeasureHostMemorySplit(std::span<const HostMemoryRange> guestRanges, std::uintptr_t guestModule, std::vector<HostHeapAllocation>* heapAllocations = nullptr);
 std::string FormatHostMemorySplit(const HostMemorySplit& split);
 
 }

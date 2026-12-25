@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -88,9 +87,7 @@ struct NativeInstance {
     std::uint32_t surroundChannelInterleaveOrder = 0;
     Audiodec::At9Format at9{};
     std::unique_ptr<Audiodec::Decoder> decoder;
-    std::vector<std::uint8_t> pendingAu;
-    std::vector<std::uint8_t> pendingPcm;
-    Audiodec::DecodeResult pendingResult{};
+    Audiodec::CapacityRetry retry;
 };
 
 struct NativeContext {
@@ -275,24 +272,8 @@ int LoadDecodeInfo(const AudiodecCtrl& localCtrl, std::uint32_t codecType, InfoB
 
 Audiodec::DecodeResult DecodeChunk(NativeInstance& instance, const std::uint8_t* au, std::size_t auSize,
                                   std::vector<std::uint8_t>& pcm, std::size_t pcmSize) {
-    using Audiodec::DecodeStatus;
-    if (!instance.pendingAu.empty()) {
-        if (auSize < instance.pendingAu.size()) return {DecodeStatus::PartialInput};
-        if (!std::equal(instance.pendingAu.begin(), instance.pendingAu.end(), au)) return {DecodeStatus::InvalidData};
-        if (instance.pendingPcm.size() > pcmSize) return {DecodeStatus::NotEnoughRoom};
-        pcm = std::move(instance.pendingPcm);
-        instance.pendingAu.clear();
-        return instance.pendingResult;
-    }
     if (instance.codecType == TypeAt9) return instance.decoder->Decode(au, auSize, pcm, pcmSize);
-
-    auto result = instance.decoder->Decode(au, auSize, pcm, std::numeric_limits<std::size_t>::max());
-    if (result.status != DecodeStatus::Ok || result.produced <= pcmSize) return result;
-
-    instance.pendingAu.assign(au, au + result.consumed);
-    instance.pendingPcm = std::move(pcm);
-    instance.pendingResult = result;
-    return {DecodeStatus::NotEnoughRoom};
+    return instance.retry.Decode(*instance.decoder, au, auSize, pcm, pcmSize);
 }
 
 int DecodeInternal(const void* context, std::uint32_t handle, AudiodecCtrl* ctrl, std::int32_t priority, std::uint32_t decode2) {
@@ -353,6 +334,13 @@ int DecodeInternal(const void* context, std::uint32_t handle, AudiodecCtrl* ctrl
             if (!CopyInBytes(auData.data() + old, au + old, auData.size() - old)) return AudiodecErrorInvalidAuPointer;
         }
     }
+
+    const std::size_t bsiSize = instance.codecType == TypeAt9 ? sizeof(info.at9)
+                                : instance.codecType == TypeMp3 ? sizeof(info.mp3) : sizeof(info.m4aac);
+    if (!WritableGuest(localCtrl.pBsiInfo, bsiSize)) return AudiodecErrorInvalidBsiInfoPointer;
+    if (!WritableGuest(localCtrl.pAuInfo, sizeof(auInfo))) return AudiodecErrorInvalidAuInfoPointer;
+    if (!WritableGuest(localCtrl.pPcmItem, sizeof(pcmItem))) return AudiodecErrorInvalidPcmItemPointer;
+    if (!WritableGuest(pcmItem.p_pcm_addr, pcmItem.ui_pcm_size)) return AudiodecErrorInvalidPcmPointer;
 
     std::size_t totalConsumed = 0;
     std::vector<std::uint8_t> totalPcm;
@@ -495,8 +483,7 @@ int APS5_VABI sceAudiodecClearContextEx(void* context, std::uint32_t handle) {
         return AudiodecErrorInvalidHandle;
     }
     found->second->decoder->Reset();
-    found->second->pendingAu.clear();
-    found->second->pendingPcm.clear();
+    found->second->retry.Clear();
     return 0;
 }
 
@@ -672,16 +659,23 @@ int APS5_VABI sceAudiodecGetContext(void* out) {
 int APS5_VABI sceAudiodecInitialize(void* context) {
     if (context == nullptr) return AudiodecErrorArgument;
     const auto address = reinterpret_cast<std::uintptr_t>(context);
-    if (address > UINTPTR_MAX - 0x1Fu) return AudiodecErrorArgument;
+    if (address > UINTPTR_MAX - 0x1Fu) GuestFault_nid_no_patch(__func__);
     const std::lock_guard contextsLock(g_contextsMutex);
     ContextIds ids{};
+    bool unwritable = false;
     const int status = [&] {
         if (const int result = RetryService([&] { return sceAjmiInitialize(0, &ids[0]); }); result != 0) return result;
         if (const int result = RetryService([&] { return sceAjmInitialize(0, &ids[1]); }); result != 0) return result;
-        if (!WriteGuest(static_cast<ContextIds*>(context), ids)) return AjmInvalidContextPointer;
+        if (!WriteGuest(static_cast<ContextIds*>(context), ids)) {
+            unwritable = true;
+            return AudiodecErrorArgument;
+        }
         const auto lockAddress = (address + 0xFu) & ~static_cast<std::uintptr_t>(7u);
         const std::array<std::uint32_t, 2> flags{};
-        if (!WriteGuest(reinterpret_cast<std::array<std::uint32_t, 2>*>(lockAddress + 8u), flags)) return AudiodecErrorArgument;
+        if (!WriteGuest(reinterpret_cast<std::array<std::uint32_t, 2>*>(lockAddress + 8u), flags)) {
+            unwritable = true;
+            return AudiodecErrorArgument;
+        }
         auto* const lock = reinterpret_cast<PthreadRwlock*>(lockAddress);
         const auto [entry, inserted] = g_contexts.try_emplace(ids[1], NativeContext{ids[0], lock});
         if (!inserted) return AjmInvalidContext;
@@ -693,6 +687,7 @@ int APS5_VABI sceAudiodecInitialize(void* context) {
         if (ids[0] != 0) RetryService([&] { return sceAjmiFinalize(ids[0]); });
         if (ids[1] != 0) RetryService([&] { return sceAjmFinalize(ids[1]); });
     }
+    if (unwritable) GuestFault_nid_no_patch(__func__);
     return status;
 }
 

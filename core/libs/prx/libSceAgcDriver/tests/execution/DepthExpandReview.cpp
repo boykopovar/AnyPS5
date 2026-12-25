@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
@@ -80,6 +81,13 @@ alignas(256) constexpr std::array<std::uint32_t, 4> PixelCode{
 constexpr std::array<std::uint32_t, 10> LoadCode{
     0x34020084u, 0xe0381000u, 0x80000201u, 0xbf8c3f70u, 0xf0001f08u, 0x00020602u, 0xbf8c3f70u, 0xe0781000u, 0x80010601u, 0xbf810000u,
 };
+
+alignas(256) constexpr std::array<std::uint32_t, 40> HtileHiZWholeWordCode{
+    0xbfa00002u, 0xd7460008u, 0x04010a05u, 0xe0382000u, 0x80000008u, 0xbf8c3f70u, 0x360e048fu, 0x3612068fu,
+    0x360c028fu, 0x360a008fu, 0x7d840ef9u, 0x06868680u, 0x7d8412f9u, 0x06868880u, 0x7d840cf9u, 0x06868a80u,
+    0x7d840a80u, 0xd5010006u, 0x00180902u, 0xd5010007u, 0x00200903u, 0xd5010005u, 0x00280901u, 0xd5010004u,
+    0x01a80900u, 0x7d8a04f9u, 0x06068406u, 0x7d8a0707u, 0x7d8a02f9u, 0x06068605u, 0x7d8a00f9u, 0x06068804u,
+    0x88ea6a04u, 0x88ea6a06u, 0x88ea6a08u, 0xbefe046au, 0xbf880002u, 0xe0782000u, 0x80000408u, 0xbf810000u};
 
 constexpr std::array<std::uint32_t, 8> BufferLoadCode{
     0x34020082u, 0xe0301000u, 0x80000201u, 0xbf8c3f70u, 0x34020084u, 0xe0701000u, 0x80010201u, 0xbf810000u,
@@ -751,6 +759,34 @@ void StencilMoved(TexelReader& reader, bool depthMoves) {
 
 }
 
+void HtileHiZPatchThroughDispatch() {
+    const auto surfaces = NewSurfaces();
+    Submit(Draw(surfaces, DepthDrawn(surfaces, Gradient, NoStencilInfo)), "HTILE Hi-Z patch dispatch: first depth draw");
+    auto* kernel = NewBlock(Block);
+    std::memcpy(kernel, HtileHiZWholeWordCode.data(), sizeof(HtileHiZWholeWordCode));
+    constexpr auto records = static_cast<std::uint32_t>(Block / 16u);
+    const std::array<std::uint32_t, 5> userData{static_cast<std::uint32_t>(surfaces.htile), (static_cast<std::uint32_t>(surfaces.htile >> 32u) & 0xffffu) | (16u << 16u), records, 0x01016facu, 0u};
+    std::vector<std::uint32_t> words;
+    const auto code = Address(kernel);
+    SetRegister(words, SetShReg, 0x20c, static_cast<std::uint32_t>(code >> 8u));
+    SetRegister(words, SetShReg, 0x20d, static_cast<std::uint32_t>(code >> 40u) & 0xffu);
+    SetRegister(words, SetShReg, 0x207, 32u);
+    SetRegister(words, SetShReg, 0x208, 1u);
+    SetRegister(words, SetShReg, 0x209, 1u);
+    SetRegister(words, SetShReg, 0x213, (static_cast<std::uint32_t>(userData.size()) << 1u) | (1u << 7u));
+    for (std::uint32_t i = 0; i < userData.size(); ++i) SetRegister(words, SetShReg, 0x240 + i, userData[i]);
+    words.insert(words.end(), {0xc0000000u | (3u << 16u) | (DispatchDirect << 8u), records / 32u, 1u, 1u, 1u});
+    const auto draw = Draw(surfaces, DepthDrawn(surfaces, SecondGradient, NoStencilInfo));
+    words.insert(words.end(), draw.begin(), draw.end());
+    const auto before = HtileHiZPatchCounts();
+    const auto waits = Recorder::HookWaits();
+    Submit(std::move(words), "HTILE Hi-Z patch dispatch: the patch and a depth draw in one DCB");
+    const auto after = HtileHiZPatchCounts();
+    const bool waited = Recorder::HookWaits() != waits;
+    std::printf("an HTILE Hi-Z patch sent through the PM4 dispatch path, then a depth draw: %llu matched, %llu after-states registered, %llu binds took one, waited=%d\n", static_cast<unsigned long long>(after.matched - before.matched), static_cast<unsigned long long>(after.registered - before.registered), static_cast<unsigned long long>(after.taken - before.taken), waited);
+    Require(after.matched == before.matched + 1u && after.registered == before.registered + 1u && after.taken == before.taken + 1u && !waited, "an HTILE Hi-Z patch sent through the PM4 dispatch path did not register its after-state for the next depth bind, or that bind waited for the GPU");
+}
+
 int main(int argc, char** argv) {
     try {
         if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
@@ -774,6 +810,12 @@ int main(int argc, char** argv) {
             TerminateProcess(GetCurrentProcess(), 0);
 #endif
             std::_Exit(0);
+        }
+        if (argc > 1 && std::string_view(argv[1]) == "--htile-hiz-patch-dispatch") {
+            HtileHiZPatchThroughDispatch();
+            AgcDriverShutdown_nid_postfix();
+            std::puts("depth expand review HTILE Hi-Z patch dispatch test passed");
+            return 0;
         }
         DepthOnlySurface(reader);
         StencilKept(reader);

@@ -99,9 +99,11 @@ private:
     bool advanceAxes(Clock::time_point now);
     bool isToggleBinding(const InputBinding& binding) const;
     bool bindingHeld(std::size_t index) const;
+    bool turboOn(std::size_t index) const;
 
     InputConfiguration configuration;
     std::vector<bool> pressed;
+    std::vector<Clock::time_point> pressedAt;
     std::vector<Clock::time_point> wheelReleaseTimes;
     ToggleLatch toggles;
     MouseStick mouse;
@@ -121,7 +123,9 @@ private:
     int viewportWidth = 0;
     int viewportHeight = 0;
     std::optional<PadTouchPoint> mouseTouch;
+    bool mouseTouchChanged = false;
     std::optional<PadTouchPoint> touchAt(int x, int y) const;
+    void setMouseTouch(std::optional<PadTouchPoint> next);
     std::uint32_t padButtons = 0;
 };
 

@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include <array>
 #include <cerrno>
@@ -123,9 +124,13 @@ void GuestPointers() {
     const ScopedHostWriteHook hostWriteHook;
     auto rejectsRuntime = [](auto&& call) {
         errno = 71;
+        const auto notImplemented = NotImplementedCalls_nid_no_patch();
         try {
             call();
-        } catch (const std::runtime_error&) {
+        } catch (const std::runtime_error& error) {
+            Require(std::strstr(error.what(), " called with an input the console module faults on") != nullptr,
+                    "faulted guest pointer reports a guest fault");
+            Require(NotImplementedCalls_nid_no_patch() == notImplemented, "faulted guest pointer did not reach NotImplemented_nid_no_patch");
             Require(errno == 71, "errno preserved across rejected guest pointer");
             return;
         }
@@ -167,14 +172,13 @@ void GuestPointers() {
     Require(position != nullptr, "open valid");
     ucfpos_constrainField_nid_postfix(position, 4, 2, &error);
 
-    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(badInt);
-    g_expectedHostWriteHits = 0;
-    rejectsRuntime([&] { ucfpos_open_nid_postfix(badInt); });
-    Require(g_expectedHostWriteHits == 1, "open bad error opens HostWrite");
-    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roErrorZero);
-    g_expectedHostWriteHits = 0;
-    rejectsRuntime([&] { ucfpos_open_nid_postfix(roErrorZero); });
-    Require(g_expectedHostWriteHits == 1, "open ro error opens HostWrite");
+    for (auto* ignoredError : {badInt, roErrorZero}) {
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(ignoredError);
+        g_expectedHostWriteHits = 0;
+        auto* ignored = ucfpos_open_nid_postfix(ignoredError);
+        Require(ignored != nullptr && g_expectedHostWriteHits == 0, "open does not touch the error unless allocation fails");
+        ucfpos_close_nid_postfix(ignored);
+    }
     rejectsRuntime([&] { ucfpos_close_nid_postfix(badHandle); });
     rejectsRuntime([&] { ucfpos_getCategory_nid_postfix(position, badInt); });
     rejectsRuntime([&] { ucfpos_getCategory_nid_postfix(badHandle, &error); });
@@ -211,7 +215,7 @@ void GuestPointers() {
     g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(&error);
     g_expectedHostWriteHits = 0;
     auto* opened = ucfpos_open_nid_postfix(&error);
-    Require(opened != nullptr && g_expectedHostWriteHits == 1 && errno == EBUSY, "open opens HostWrite and preserves host errno");
+    Require(opened != nullptr && g_expectedHostWriteHits == 0 && errno == EBUSY, "open leaves the error alone and preserves host errno");
     std::int32_t outStart = -1;
     std::int32_t outLimit = -1;
     g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(&outStart);

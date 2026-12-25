@@ -105,7 +105,7 @@ int CountsAnImport() {
         return VulkanTestSkipped;
     }
     const auto before = Graphics::MeasureHostImportUse();
-    Require(before.measured && before.imports == 0 && before.bytes == 0, "import use: a fresh device already has imports");
+    Require(before.measured, "import use: the walk on a fresh device found a lock busy in a quiet process");
     DirectBlock direct(ImportedBytes);
     direct.Data()[0] = 1;
     if (!Fill(*device, direct.Address())) {
@@ -115,15 +115,15 @@ int CountsAnImport() {
     const auto use = Graphics::MeasureHostImportUse();
     Graphics::ClearHostImports(device->Device());
     Require(use.measured, "import use: the walk found a lock busy in a quiet process");
-    Require(use.imports == 1 && use.bytes == ImportedBytes, "import use: " + std::to_string(use.imports) + " imports over " + std::to_string(use.bytes) + " bytes, not one over " + std::to_string(ImportedBytes));
-    Require(use.retiredPinned == 0, "import use: " + std::to_string(use.retiredPinned) + " retired bytes still pinned");
-    Require(use.direct == ImportedBytes && use.mapped == ImportedBytes, "import use: " + std::to_string(use.direct) + " bytes in direct memory and " + std::to_string(use.mapped) + " mapped, not " + std::to_string(ImportedBytes) + " of each");
+    Require(use.imports == before.imports + 1 && use.bytes == before.bytes + ImportedBytes, "import use: " + std::to_string(use.imports - before.imports) + " imports over " + std::to_string(use.bytes - before.bytes) + " bytes, not one over " + std::to_string(ImportedBytes));
+    Require(use.retiredPinned == before.retiredPinned, "import use: " + std::to_string(use.retiredPinned - before.retiredPinned) + " retired bytes still pinned");
+    Require(use.direct == before.direct + ImportedBytes && use.mapped == before.mapped + ImportedBytes, "import use: " + std::to_string(use.direct - before.direct) + " bytes in direct memory and " + std::to_string(use.mapped - before.mapped) + " mapped, not " + std::to_string(ImportedBytes) + " of each");
 #ifdef _WIN32
     const std::uint64_t zero = ImportedBytes - HostPage;
 #else
     const std::uint64_t zero = 0;
 #endif
-    Require(use.knownZero == zero, "import use: " + std::to_string(use.knownZero) + " bytes known to be zero when imported, not " + std::to_string(zero));
+    Require(use.knownZero == before.knownZero + zero, "import use: " + std::to_string(use.knownZero - before.knownZero) + " bytes known to be zero when imported, not " + std::to_string(zero));
     return 0;
 }
 

@@ -1,4 +1,5 @@
 #include "prx/libc/include/LibcxxIosInit.hpp"
+#include "prx/libc/include/LibcxxStreamVtables.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
@@ -18,37 +19,8 @@ constexpr std::uint32_t SkipWhitespace = 0x1000;
 constexpr int EraseEvent = 0;
 constexpr int ImbueEvent = 1;
 
-using Callback = void (APS5_VABI*)(int event, void* stream, int index);
-
-struct IosBase {
-    const void* vtable;
-    std::uint32_t flags;
-    std::int64_t precision;
-    std::int64_t width;
-    std::uint32_t state;
-    std::uint32_t exceptions;
-    void* buffer;
-    LibcxxLocale locale;
-    const Callback* callbacks;
-    const int* callbackIndexes;
-    std::uint64_t callbackCount;
-    std::uint64_t callbackCapacity;
-    void* integers;
-    std::uint64_t integerCount;
-    std::uint64_t integerCapacity;
-    void* pointers;
-    std::uint64_t pointerCount;
-    std::uint64_t pointerCapacity;
-};
-
-static_assert(offsetof(IosBase, precision) == 0x10);
-static_assert(offsetof(IosBase, state) == 0x20);
-static_assert(offsetof(IosBase, buffer) == 0x28);
-static_assert(offsetof(IosBase, locale) == 0x30);
-static_assert(offsetof(IosBase, callbackCount) == 0x48);
-static_assert(offsetof(IosBase, integers) == 0x58);
-static_assert(offsetof(IosBase, pointers) == 0x70);
-static_assert(sizeof(IosBase) == 0x88);
+using Callback = GuestLocale::LibcxxIosCallback;
+using IosBase = GuestLocale::LibcxxIosBase;
 
 [[noreturn]] void Inaccessible() {
     throw std::invalid_argument("libc++ ios_base: inaccessible guest object");
@@ -153,8 +125,10 @@ void* APS5_VABI _ZNSt3__18ios_base5imbueERKNS_6localeE_nid_postfix(void* result,
     return result;
 }
 
-void APS5_VABI _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev_nid_postfix(void* self) {
+void APS5_VABI _ZNSt3__18ios_baseD2Ev_nid_postfix(void* self) {
     if (Read(Member(self, &IosBase::locale)).imp == nullptr) return;
+    const void* const addressPoint = &_ZTVNSt3__18ios_baseE_nid_postfix.destructors;
+    Write(Member(self, &IosBase::vtable), addressPoint);
     Notify(self, EraseEvent);
     auto base = Read(static_cast<const IosBase*>(self));
     _ZNSt3__16localeD1Ev_nid_postfix(&base.locale);
@@ -162,6 +136,28 @@ void APS5_VABI _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev_nid_postfix(void* 
     free_nid_postfix(const_cast<int*>(base.callbackIndexes));
     free_nid_postfix(base.integers);
     free_nid_postfix(base.pointers);
+}
+
+void APS5_VABI _ZNSt3__18ios_baseD1Ev_nid_postfix(void* self) {
+    _ZNSt3__18ios_baseD2Ev_nid_postfix(self);
+}
+
+void APS5_VABI _ZNSt3__18ios_baseD0Ev_nid_postfix(void* self) {
+    _ZNSt3__18ios_baseD2Ev_nid_postfix(self);
+    _ZdlPv_nid_postfix(self);
+}
+
+void APS5_VABI _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev_nid_postfix(void* self) {
+    _ZNSt3__18ios_baseD2Ev_nid_postfix(self);
+}
+
+void APS5_VABI _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED1Ev_nid_postfix(void* self) {
+    _ZNSt3__18ios_baseD2Ev_nid_postfix(self);
+}
+
+void APS5_VABI _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED0Ev_nid_postfix(void* self) {
+    _ZNSt3__18ios_baseD2Ev_nid_postfix(self);
+    _ZdlPv_nid_postfix(self);
 }
 
 }

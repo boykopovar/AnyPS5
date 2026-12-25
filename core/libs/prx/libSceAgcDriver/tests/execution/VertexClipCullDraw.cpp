@@ -214,6 +214,15 @@ void PositionExportLayoutTests() {
     }
     Require(undecodable, "the program reading ttmp7 decodes, so it no longer covers an undecodable operand");
     Require(PositionExportLayout(nullptr, 0, TrapTemporarySource, 0x0040000fu) == 0x0040000fu, "a program with an undecodable operand lost the guest's position export bits instead of leaving its refusal to the recompile");
+    constexpr std::array<std::uint32_t, 3> UnknownVopcSdwa{0x7c8000f9u, 0x00000000u, 0xbf810000u};
+    bool unsupported = false;
+    try {
+        static_cast<void>(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(UnknownVopcSdwa));
+    } catch (const ShaderRecompiler::UnsupportedInstructionError&) {
+        unsupported = true;
+    }
+    Require(unsupported, "VOPC opcode 0x40 under SDWA no longer throws UnsupportedInstructionError, so the program no longer covers an unimplemented VOPC SDWA opcode");
+    Require(PositionExportLayout(nullptr, 0, UnknownVopcSdwa, 0x0040000fu) == 0x0040000fu, "a program with an unimplemented VOPC SDWA opcode lost the guest's position export bits instead of leaving its refusal to the recompile");
 }
 
 }
