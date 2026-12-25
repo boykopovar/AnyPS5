@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -295,6 +296,18 @@ int TwoPendingWriteBack(GuestSurface& surface) {
         Require(hookCalls.load(std::memory_order_relaxed) == 2, "two pending write-back: the direct write-back stored an image other than the two over the surface");
         Require(StorageTexture::FindPending(outerResource.baseAddress, outerBytes) == nullptr, "two pending write-back: the outer image stayed pending after its direct write-back");
         Require(StorageTexture::FindPending(innerResource.baseAddress, innerBytes) == nullptr, "two pending write-back: the inner image stayed pending after the outer image's direct write-back");
+        inner->MarkWholeWritten();
+        outer->MarkWholeWritten();
+        outerStores.store(0, std::memory_order_relaxed);
+        innerStores.store(0, std::memory_order_relaxed);
+        StorageTexture::SetStoreRoundTripHookForTest(&CountStoresByImage);
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            inner->WriteBack();
+        }
+        StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        std::printf("two pending write-back: under a newer image the inner image was stored %llu times and the newer one %llu times\n", static_cast<unsigned long long>(innerStores.load(std::memory_order_relaxed)), static_cast<unsigned long long>(outerStores.load(std::memory_order_relaxed)));
+        Require(innerStores.load(std::memory_order_relaxed) == 0 && outerStores.load(std::memory_order_relaxed) == 1, "two pending write-back: an image wholly under a newer pending one took a GPU round trip of its own, or the newer one was not stored once");
     }
     device->WaitIdle();
     std::puts("two pending write-back test passed");
@@ -324,9 +337,10 @@ struct PendingPair {
     bool innerNewer;
     bool outerSaved;
     bool evicted;
+    bool guestWrites;
 };
 
-void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device, const PendingPair& pair) {
+void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device, const PendingPair& pair, bool together) {
     const auto context = device.graphicsContext();
     const auto outerResource = StorageSurface(surface.Address(), 2u * Width);
     auto innerResource = StorageSurface(surface.Address() + pair.innerOffset, pair.innerExtent);
@@ -357,18 +371,60 @@ void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device
     inner->MarkWholeWritten();
     if (!pair.innerNewer) writeOuter();
     Require(StorageTexture::FindPending(outerResource.baseAddress, SurfaceBytes) == outer && StorageTexture::FindPending(innerResource.baseAddress, innerBytes) == inner, "overlapping pending images: the two images are not pending side by side");
-    if (pair.evicted) outer->Evict("cache eviction");
+    const auto guestOffset = pair.innerOffset + 0x2000;
+    if (pair.guestWrites) {
+        hookCalls.store(0, std::memory_order_relaxed);
+        hookBegin.store(surface.Address() + guestOffset, std::memory_order_relaxed);
+        hookEnd.store(surface.Address() + guestOffset + 0x1000, std::memory_order_relaxed);
+        storeHookPoint.store(1, std::memory_order_relaxed);
+        AgcDriver::GuestMemory::SetConditionalStoreHookForTest(&GuestWritesDuringStore);
+    }
+    if (together) StorageTexture::FlushPending(surface.Address(), SurfaceBytes);
+    else if (pair.evicted) outer->Evict("cache eviction");
     else outer->WriteBack();
+    AgcDriver::GuestMemory::SetConditionalStoreHookForTest(nullptr);
     auto expected = outerTexels;
     if (pair.innerNewer) std::ranges::copy(innerTexels, expected.begin() + static_cast<std::ptrdiff_t>(pair.innerOffset));
+    if (pair.guestWrites) {
+        Require(hookCalls.load(std::memory_order_relaxed) == 1, "overlapping pending images: the guest did not write during the store of the inner image");
+        std::fill_n(expected.begin() + static_cast<std::ptrdiff_t>(guestOffset), 0x1000, std::byte{GuestPattern});
+    }
     std::vector<std::byte> stored(SurfaceBytes);
     AgcDriver::GuestMemory::Read(surface.Address(), stored);
     std::array<std::size_t, 2> wrong{};
     for (std::size_t at = 0; at < SurfaceBytes; ++at) wrong[at >= pair.innerOffset && at < pair.innerOffset + innerBytes ? 1 : 0] += stored[at] != expected[at] ? 1u : 0u;
-    std::printf("overlapping pending images, %s: %zu of %zu shared bytes and %zu other bytes do not hold the newest results\n", pair.name, wrong[1], innerBytes, wrong[0]);
+    std::printf("overlapping pending images, %s, %s: %zu of %zu shared bytes and %zu other bytes do not hold the newest results\n", pair.name, together ? "one flush of both" : "one of the two stored", wrong[1], innerBytes, wrong[0]);
     Require(StorageTexture::FindPending(surface.Address(), SurfaceBytes) == nullptr, "overlapping pending images: a read left an image pending");
     Require(wrong[1] == 0, "overlapping pending images: the store of one image left the older results of the other in guest memory");
     Require(wrong[0] == 0, "overlapping pending images: the store of one image lost its results beside the other");
+}
+
+void StoreMixedUnits(GuestSurface& surface, AgcDriver::VulkanDevice& device, bool together) {
+    const auto context = device.graphicsContext();
+    const auto resource = StorageSurface(surface.Address(), 2u * Width);
+    const auto create = [&](std::span<const std::byte> texels) {
+        FillGuest(surface, 0, texels);
+        auto texture = StorageTexture::Create(context, *context.detiler, resource, 0);
+        device.WaitIdle();
+        return texture;
+    };
+    const auto firstTexels = Texels(SurfaceBytes, 10);
+    const auto secondTexels = Texels(SurfaceBytes, 11);
+    const auto first = create(firstTexels);
+    const auto second = create(secondTexels);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    FillGuest(surface, 0, Texels(SurfaceBytes, 3));
+    first->MarkUnitsWritten({true, false});
+    second->MarkWholeWritten();
+    first->MarkUnitsWritten({false, true});
+    if (together) StorageTexture::FlushPending(surface.Address(), SurfaceBytes);
+    else first->WriteBack();
+    std::vector<std::byte> stored(SurfaceBytes);
+    AgcDriver::GuestMemory::Read(surface.Address(), stored);
+    const bool older = std::ranges::equal(std::span<const std::byte>(stored).first(UnitBytes), std::span<const std::byte>(secondTexels).first(UnitBytes));
+    const bool newer = std::ranges::equal(std::span<const std::byte>(stored).subspan(UnitBytes), std::span<const std::byte>(firstTexels).subspan(UnitBytes));
+    std::printf("overlapping pending images, each newer in one unit, %s: the units hold the newest results: %s, %s\n", together ? "one flush of both" : "one of the two stored", older ? "yes" : "no", newer ? "yes" : "no");
+    Require(older && newer, "overlapping pending images: two images that are each newer in one unit left older results in guest memory");
 }
 
 void StoreBesideNeighbor(GuestSurface& surface, AgcDriver::VulkanDevice& device) {
@@ -405,6 +461,40 @@ void StoreBesideNeighbor(GuestSurface& surface, AgcDriver::VulkanDevice& device)
     std::printf("overlapping pending images, an older image that also covers a neighbor: the image is stored: %s, the neighbor's older results stay out: %s\n", imageStored ? "yes" : "no", sharedStored ? "yes" : "no");
     Require(imageStored, "overlapping pending images: the store beside a neighbor lost results");
     Require(sharedStored, "overlapping pending images: the store of an older neighbor replaced newer results");
+}
+
+void StoreBesideGuestWrite(GuestSurface& surface, const AgcDriver::Graphics::Context& context, bool overlapped) {
+    auto resource = StorageSurface(surface.Address(), 60);
+    resource.tileMode = TextureTileMode::kLinear;
+    const auto imageBytes = static_cast<std::size_t>(DescribeSurface(resource).guestBytes);
+    const auto pageEnd = (imageBytes + 0xfff) & ~std::size_t{0xfff};
+    Require(imageBytes < pageEnd && pageEnd <= SurfaceBytes, "overlapping pending images: the image beside a guest write does not end inside a page");
+    const auto texels = Texels(imageBytes, 9);
+    FillGuest(surface, 0, texels);
+    const auto image = StorageTexture::Create(context, *context.detiler, resource, 0);
+    auto olderResource = StorageSurface(surface.Address(), 32);
+    olderResource.width = 32;
+    olderResource.tileMode = TextureTileMode::kStandard4KB;
+    const auto older = StorageTexture::Create(context, *context.detiler, olderResource, 0);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    FillGuest(surface, 0, Texels(SurfaceBytes, 3));
+    if (overlapped) older->MarkWholeWritten();
+    image->MarkWholeWritten();
+    hookBegin.store(surface.Address() + imageBytes, std::memory_order_relaxed);
+    hookEnd.store(surface.Address() + pageEnd, std::memory_order_relaxed);
+    hookCalls.store(0, std::memory_order_relaxed);
+    StorageTexture::SetStoreSnapshotHookForTest(&GuestWritesDuringRoundTrip);
+    image->WriteBack();
+    StorageTexture::SetStoreSnapshotHookForTest(nullptr);
+    Require(hookCalls.load(std::memory_order_relaxed) != 0, "overlapping pending images: the store beside a guest write did not reach its snapshot");
+    std::vector<std::byte> stored(pageEnd);
+    AgcDriver::GuestMemory::Read(surface.Address(), stored);
+    std::size_t missing = 0;
+    for (std::size_t at = 0; at < imageBytes; ++at) missing += stored[at] != texels[at] ? 1u : 0u;
+    const auto lost = CountNot(std::span<const std::byte>(stored).subspan(imageBytes), GuestPattern);
+    std::printf("overlapping pending images, a guest write to 0x%zx bytes after a 0x%zx-byte image%s behind its snapshot: %zu image bytes are missing and %zu written bytes were lost\n", pageEnd - imageBytes, imageBytes, overlapped ? " over an older one" : "", missing, lost);
+    Require(missing == 0, "overlapping pending images: a guest write after the image and its snapshot kept the image's results out of guest memory");
+    Require(lost == 0, "overlapping pending images: the store overwrote a guest write after the image and its snapshot");
 }
 
 void StoreDrawnRectangle(GuestSurface& surface, const AgcDriver::Graphics::Context& context) {
@@ -446,22 +536,40 @@ int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
         std::puts("overlapping pending images test skipped: the guest surface is not write-watched");
         return VulkanTestSkipped;
     }
+    if (imported) {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        if (AgcDriver::Graphics::HostImportFor(device->graphicsContext(), surface.Address(), SurfaceBytes) == nullptr) {
+            std::puts("overlapping pending images test skipped: the guest surface has no host import");
+            return VulkanTestSkipped;
+        }
+    }
     constexpr auto whole = TextureTileMode::kStandard64KB;
     constexpr auto small = TextureTileMode::kStandard4KB;
     constexpr std::array pairs{
-        PendingPair{"an older image over a whole unit", UnitBytes, Width, whole, false, false, false},
-        PendingPair{"an older image over a whole unit, stored at eviction", UnitBytes, Width, whole, false, false, true},
-        PendingPair{"an older image over a page", UnitBytes + 0x3000, 32, small, false, false, false},
-        PendingPair{"an older image over a unit with saved guest bytes", UnitBytes, Width, whole, false, true, false},
-        PendingPair{"an older image over a unit with saved guest bytes, stored at eviction", UnitBytes, Width, whole, false, true, true},
-        PendingPair{"a newer image over a whole unit", UnitBytes, Width, whole, true, false, false},
-        PendingPair{"a newer image over a page", UnitBytes + 0x3000, 32, small, true, false, false},
-        PendingPair{"a newer image over a page, stored at eviction", UnitBytes + 0x3000, 32, small, true, false, true},
-        PendingPair{"a newer image over a page of a unit with saved guest bytes", UnitBytes + 0x3000, 32, small, true, true, false},
+        PendingPair{"an older image over a whole unit", UnitBytes, Width, whole, false, false, false, false},
+        PendingPair{"an older image over a whole unit, stored at eviction", UnitBytes, Width, whole, false, false, true, false},
+        PendingPair{"an older image over a page", UnitBytes + 0x3000, 32, small, false, false, false, false},
+        PendingPair{"an older image over a unit with saved guest bytes", UnitBytes, Width, whole, false, true, false, false},
+        PendingPair{"an older image over a unit with saved guest bytes, stored at eviction", UnitBytes, Width, whole, false, true, true, false},
+        PendingPair{"a newer image over a whole unit", UnitBytes, Width, whole, true, false, false, false},
+        PendingPair{"a newer image over a page", UnitBytes + 0x3000, 32, small, true, false, false, false},
+        PendingPair{"a newer image over a page, stored at eviction", UnitBytes + 0x3000, 32, small, true, false, true, false},
+        PendingPair{"a newer image over a page of a unit with saved guest bytes", UnitBytes + 0x3000, 32, small, true, true, false, false},
+        PendingPair{"an older image over a whole unit with a guest write during its store", UnitBytes, Width, whole, false, false, false, true},
+        PendingPair{"an older image over a unit with saved guest bytes and a guest write during its store", UnitBytes, Width, whole, false, true, false, true},
     };
     if (!imported) {
-        for (const auto& pair : pairs) {
-            StoreOverlappingPair(surface, *device, pair);
+        for (const bool together : {false, true}) {
+            for (const auto& pair : pairs) {
+                if (together && pair.evicted) continue;
+                StoreOverlappingPair(surface, *device, pair, together);
+                device->WaitIdle();
+            }
+            StoreMixedUnits(surface, *device, together);
+            device->WaitIdle();
+        }
+        for (const bool overlapped : {false, true}) {
+            StoreBesideGuestWrite(surface, device->graphicsContext(), overlapped);
             device->WaitIdle();
         }
         StoreDrawnRectangle(surface, device->graphicsContext());
