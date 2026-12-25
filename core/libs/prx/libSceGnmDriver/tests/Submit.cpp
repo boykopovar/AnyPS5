@@ -141,6 +141,11 @@ void TestAddEqEvent() {
     for (std::uint64_t id = 0; id < 7u; ++id)
         Require(sceGnmDeleteEqEvent(eq, id) == 0, "compute pipe event " + std::to_string(id) + " was not deleted");
     Require(sceGnmDeleteEqEvent(eq, 0x40) == 0, "the graphics end-of-pipe event was not deleted");
+    for (const std::uint64_t id : {0x00ull, 0x06ull, 0x07ull, 0x08ull, 0x40ull, 0x59ull, 0x84ull, 0xffull, 0x1000ull, 0x100000000ull, 0xffffffffffffffffull})
+        Require(sceGnmDeleteEqEvent(eq, id) == static_cast<int>(0x80020002u), "deleting unregistered event id " + std::to_string(id) + " did not return 0x80020002");
+    Require(sceGnmAddEqEvent(eq, 3, &tags[3]) == 0, "compute pipe event 3 was not registered again");
+    Require(sceGnmDeleteEqEvent(eq, 3) == 0, "compute pipe event 3 was not deleted again");
+    Require(sceGnmDeleteEqEvent(eq, 3) == static_cast<int>(0x80020002u), "deleting compute pipe event 3 twice did not return 0x80020002");
     Require(deleteEqueue(eq) == 0, "event queue deletion failed");
 }
 
