@@ -2974,6 +2974,108 @@ void splitIdleMissTests(const Device& device) {
     std::cout << "idle entries: a missed sampler half outlives those of an idle table, like its image half\n";
 }
 
+void splitRereadTableTests(const Device& device) {
+    Fixture fixture(device, 64u, 64u);
+    for (std::uint32_t record = 100u; record < 104u; ++record) fixture.resolver->variants[fixture.records[record].image] = Abi::SamplerVariant::Compare;
+    fixture.memory->Unmap(fixture.Address(100u), 4u * 32u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(100u, 4u, 0u, 4u))};
+    service.Serve(served, recorder);
+    Require(missingHalves(fixture, service, 0u, 0u, 0u, 4u, Abi::SamplerVariant::Compare) == 4u, "a table over unmapped memory got sampler halves of images it cannot name yet");
+    fixture.memory->Remap();
+    service.Serve(served, recorder);
+    Require(missingHalves(fixture, service, 100u, 4u, 0u, 4u, Abi::SamplerVariant::Compare) == 0u, "a table read again after its memory was mapped did not get the sampler halves of its images");
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+    std::cout << "table read again: the sampler halves follow the images it names after its memory was mapped\n";
+}
+
+void splitBlockedWindowTests(const Device& device) {
+    constexpr std::uint32_t Buckets = 256u;
+    const auto home = [](const Table::Key& key) { return static_cast<std::uint32_t>(Table::Hash(key)) & (Buckets - 1u); };
+    const auto steer = [&](Fixture& fixture, std::uint32_t record, std::uint32_t window, bool inside) {
+        for (std::uint32_t salt = 500000u + record * 65536u;; ++salt) {
+            fixture.records[record].salt = salt;
+            const auto distance = (home(fixture.ImageHalf(record)) - window) & (Buckets - 1u);
+            if (inside ? distance == 0u : distance >= 20u && distance <= 200u) break;
+        }
+        fixture.write(record, true);
+    };
+    const auto away = [&](std::uint32_t variant, std::uint32_t sampler, std::uint32_t window) {
+        const auto distance = (home(Fixture::SamplerHalf(variant, sampler)) - window) & (Buckets - 1u);
+        return distance >= 20u && distance <= 200u;
+    };
+    TextureService::Options options;
+    options.worker = false;
+    {
+        Fixture fixture(device, Buckets, Buckets);
+        std::uint32_t sampler = 1u;
+        while (!away(0u, sampler, home(Fixture::SamplerHalf(Abi::SamplerVariant::Compare, sampler)))) ++sampler;
+        const auto half = Fixture::SamplerHalf(Abi::SamplerVariant::Compare, sampler);
+        steer(fixture, 0u, home(half), false);
+        for (std::uint32_t record = 100u; record < 164u; ++record) steer(fixture, record, home(half), false);
+        for (std::uint32_t record = 300u; record < 300u + Table::ProbeSteps; ++record) steer(fixture, record, home(half), true);
+        const auto image = fixture.records[0u].image;
+        fixture.resolver->dcc = {image};
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint64_t, 1> table{service.Register(fixture.PairRegistration(0u, 1u, sampler, 1u))};
+        const std::array<std::uint64_t, 1> other{service.Register(fixture.PairRegistration(100u, 64u, sampler, 1u))};
+        service.Serve(table, recorder);
+        dispatchPairs(fixture, recorder, 300u, Table::ProbeSteps, sampler, 0x18c1u);
+        service.Serve(other, recorder);
+        Require(missingHalves(fixture, service, 300u, Table::ProbeSteps, sampler, 1u) == 0u && missingHalves(fixture, service, 100u, 64u, sampler, 1u) == 0u, "the misses did not fill the probe window beside the other table");
+        fixture.resolver->variants[image] = Abi::SamplerVariant::Compare;
+        const auto before = service.Totals();
+        service.Serve(table, recorder);
+        const auto after = service.Totals();
+        Require(after.onDemandTables == 0u && service.Find(half).has_value(), "a sampler half whose probe window misses fill was not installed");
+        Require(after.servingEvictions - before.servingEvictions == 7u, "a blocked probe window behind 65 other entries took " + std::to_string(after.servingEvictions - before.servingEvictions) + " eviction rounds, expected 7 rounds of 1 to 64 entries");
+        recorder.FlushDeferredReleases();
+    }
+    {
+        Fixture fixture(device, Buckets, Buckets);
+        fixture.resolver->sharedSampler = true;
+        const auto half = Fixture::SamplerHalf(0u, 1u);
+        const auto registration = [&](std::uint32_t record, std::uint32_t count, std::uint32_t& sampler, bool inside) {
+            std::vector<BindlessUse> uses;
+            for (; uses.size() < count; ++sampler) {
+                if (inside ? home(Fixture::SamplerHalf(0u, sampler)) == home(half) : away(0u, sampler, home(half))) uses.push_back({InterfaceId, Abi::TableSamplerClass, Fixture::SamplerWords(sampler)});
+            }
+            auto result = fixture.Registration(record, 1u);
+            result.uses = Abi::TableUses(uses);
+            return result;
+        };
+        for (const auto record : {0u, 1u, 2u}) steer(fixture, record, home(half), false);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        std::uint32_t sampler = 2u;
+        const std::array<std::uint64_t, 1> ahead{service.Register(registration(1u, 40u, sampler, false))};
+        const std::array<std::uint64_t, 1> window{service.Register(registration(2u, Table::ProbeSteps, sampler, true))};
+        const std::array<std::uint64_t, 1> table{service.Register(fixture.PairRegistration(0u, 1u, 1u, 1u))};
+        service.Serve(ahead, recorder);
+        Advance(recorder);
+        service.Serve(window, recorder);
+        Require(service.Totals().entries == 58u && service.Totals().evicted == 0u, "the sampler halves did not fill the probe window beside the 40 others");
+        Advance(recorder);
+        service.Serve(table, recorder);
+        Require(service.Totals().onDemandTables == 0u && service.Find(half).has_value(), "a sampler half whose probe window other sampler halves fill was not installed");
+        Require(service.Totals().evicted == 58u, "eviction rounds of 1 to 32 sampler halves in front of a blocked probe window evicted " + std::to_string(service.Totals().evicted) + " entries, expected 2 images and all 56 sampler halves");
+        recorder.Sync();
+        recorder.FlushDeferredReleases();
+    }
+    std::cout << "blocked probe window under the load limit: opened in rounds that double, 7 for 65 entries in front of it\n";
+}
+
 void fullKeyTableTests(const Device& device) {
     fullTests(device);
     crowdedTests(device);
@@ -3005,6 +3107,8 @@ void fullKeyTableTests(const Device& device) {
     splitEvictionBatchTests(device);
     splitNamedMissTests(device);
     splitWorkerMissTests(device);
+    splitRereadTableTests(device);
+    splitBlockedWindowTests(device);
     splitIdleMissTests(device);
     otherVariantHeapTests(device);
     splitAbsentImagesTests(device);

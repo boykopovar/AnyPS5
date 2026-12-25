@@ -201,6 +201,10 @@ public:
 private:
     enum class TableState { Queued, Reading, Prepared, Done };
     enum class InstallPhase { Tables, Misses, Samplers };
+    struct SamplerVariants {
+        std::set<std::pair<std::uint64_t, std::uint32_t>> values;
+        bool imagesResident = true;
+    };
     struct Tracked {
         std::uint64_t id = 0;
         BindlessTableRegistration registration;
@@ -227,6 +231,8 @@ private:
         std::uint64_t perUseEpoch = ~std::uint64_t{0};
         std::vector<BindlessUse> keyUses;
         std::uint64_t samplerEpoch = ~std::uint64_t{0};
+        SamplerVariants variants;
+        std::uint64_t variantEpoch = ~std::uint64_t{0};
     };
     struct TableReadJob {
         std::uint64_t id;
@@ -254,10 +260,6 @@ private:
         std::size_t operator()(const DeviceImageKeys::Key& key) const noexcept;
     };
     using Lock = std::unique_lock<std::mutex>;
-    struct SamplerHalves {
-        std::set<DeviceImageKeys::Key> keys;
-        bool imagesResident = true;
-    };
 
     void workerLoop();
     TableReadJob beginRead(Tracked& tracked);
@@ -293,7 +295,9 @@ private:
     void redecode(Tracked& table, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
     void completeSamplers(Tracked& table, Recorder& recorder, Lock& lock, bool afterMisses);
-    SamplerHalves samplerHalves(const Tracked& table) const;
+    bool addVariant(SamplerVariants& variants, const DeviceImageKeys::Key& key) const;
+    SamplerVariants scanVariants(const Tracked& table) const;
+    static std::set<DeviceImageKeys::Key> samplerKeys(const Tracked& table, const SamplerVariants& variants);
     void revalidateServed(Tracked& table, Recorder& recorder, Lock& lock);
     void resolveMisses(Recorder& recorder, Lock& lock);
     void commitMisses(Recorder& recorder, Lock& lock, bool background);
