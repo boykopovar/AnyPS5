@@ -546,6 +546,10 @@ struct PermlaneFlags {
     bool boundControl = false;
 };
 
+struct WaitcntFlags {
+    bool stores = false;
+};
+
 struct FloatConvertFlags {
     bool nanPayloadUnused = false;
 };
@@ -559,6 +563,10 @@ struct ExportFlags {
     std::uint32_t index = 0;
     std::uint32_t pc = 0;
 };
+
+[[nodiscard]] constexpr bool IsUndefinedOpcode(IrOpcode opcode) {
+    return opcode == IrOpcode::UndefU1 || opcode == IrOpcode::UndefU8 || opcode == IrOpcode::UndefU16 || opcode == IrOpcode::UndefU32 || opcode == IrOpcode::UndefU64;
+}
 
 [[nodiscard]] std::size_t IrOpcodeOperandCount(IrOpcode opcode);
 

@@ -498,16 +498,27 @@ struct Streamer<CommandId::CmdSetCheckpointNV> : Copies {
     }
 };
 
+struct DepthBiasHeader {
+    VkDepthBiasInfoEXT info;
+    VkDepthBiasRepresentationInfoEXT representation;
+    bool represented;
+};
+
 template<>
 struct Streamer<CommandId::CmdSetDepthBias2EXT> : Copies {
     static void Append(CommandStream& stream, const VkDepthBiasInfoEXT* info) {
-        if (info->pNext != nullptr) {
-            direct<CommandId::CmdSetDepthBias2EXT>(stream, chainOf(info->pNext), info);
+        const auto* representation = chainOf(info->pNext) == VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT ? static_cast<const VkDepthBiasRepresentationInfoEXT*>(info->pNext) : nullptr;
+        const void* rest = representation != nullptr ? representation->pNext : info->pNext;
+        if (rest != nullptr) {
+            direct<CommandId::CmdSetDepthBias2EXT>(stream, chainOf(rest), info);
             return;
         }
         stream.Emplace([](const std::byte* payload, VkCommandBuffer target, const CommandFunctions& functions) {
-            functions.CmdSetDepthBias2EXT(target, &unpack<VkDepthBiasInfoEXT>(payload));
-        }, *info);
+            const auto& header = unpack<DepthBiasHeader>(payload);
+            auto info = header.info;
+            info.pNext = header.represented ? &header.representation : nullptr;
+            functions.CmdSetDepthBias2EXT(target, &info);
+        }, DepthBiasHeader{*info, representation != nullptr ? *representation : VkDepthBiasRepresentationInfoEXT{}, representation != nullptr});
     }
 };
 

@@ -992,6 +992,13 @@ struct Exact<CommandId::CmdSetDepthBias2EXT> {
         put(commands);
         put(info->sType);
         putNext(info->pNext);
+        if (info->pNext != nullptr) {
+            const auto& representation = *static_cast<const VkDepthBiasRepresentationInfoEXT*>(info->pNext);
+            put(representation.sType);
+            putNext(representation.pNext);
+            put(representation.depthBiasRepresentation);
+            put(representation.depthBiasExact);
+        }
         put(info->depthBiasConstantFactor);
         put(info->depthBiasClamp);
         put(info->depthBiasSlopeFactor);
@@ -1130,6 +1137,8 @@ struct Sources {
     VkRenderingInfoKHR renderingWithoutStencil;
     std::array<VkCommandBuffer, 3> secondaries;
     VkDepthBiasInfoEXT depthBias;
+    VkDepthBiasInfoEXT representedDepthBias;
+    VkDepthBiasRepresentationInfoEXT depthBiasRepresentation;
     std::array<VkShaderStageFlagBits, 3> stages;
     std::array<VkShaderEXT, 3> shaders;
     std::array<VkDescriptorImageInfo, 4> imageInfos;
@@ -1192,6 +1201,9 @@ void prepare(Sources& sources) {
     sources.renderingWithoutStencil.pStencilAttachment = nullptr;
     for (auto& value : sources.secondaries) fill(value, next);
     structured(sources.depthBias, VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT, next);
+    structured(sources.representedDepthBias, VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT, next);
+    structured(sources.depthBiasRepresentation, VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT, next);
+    sources.representedDepthBias.pNext = &sources.depthBiasRepresentation;
     sources.stages = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
     for (auto& value : sources.shaders) fill(value, next);
     for (auto& value : sources.imageInfos) fill(value, next);
@@ -1251,6 +1263,7 @@ void recordEverySpecializedCommand(VkCommandBuffer commands, const Sources& sour
     exactThunk<CommandId::CmdExecuteCommands>()(commands, 3, sources.secondaries.data());
     exactThunk<CommandId::CmdSetCheckpointNV>()(commands, &sources.secondaries[1]);
     exactThunk<CommandId::CmdSetDepthBias2EXT>()(commands, &sources.depthBias);
+    exactThunk<CommandId::CmdSetDepthBias2EXT>()(commands, &sources.representedDepthBias);
     exactThunk<CommandId::CmdBindShadersEXT>()(commands, 3, sources.stages.data(), sources.shaders.data());
     exactThunk<CommandId::CmdBindShadersEXT>()(commands, 2, sources.stages.data(), nullptr);
     exactThunk<CommandId::CmdPushDescriptorSetKHR>()(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, fake<VkPipelineLayout>(64), 1, 5, sources.writes.data());
@@ -1279,7 +1292,7 @@ void SpecializedStreamersKeepEveryArgument() {
     const auto commandsAt = capturedCommands;
     Require(expected.size() > 2000, "the direct recording captured only " + std::to_string(expected.size()) + " bytes");
     const auto commands = commandsAt.size();
-    Require(commands == 32, "the direct recording captured " + std::to_string(commands) + " commands");
+    Require(commands == 33, "the direct recording captured " + std::to_string(commands) + " commands");
     CommandStream stream(exact);
     captured.clear();
     recordEverySpecializedCommand(stream.Handle(), sources);

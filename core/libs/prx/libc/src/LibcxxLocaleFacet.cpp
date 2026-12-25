@@ -130,6 +130,27 @@ const LibcException::TypeRecord SharedCountType {
 
 }
 
+namespace GuestLocale {
+
+std::size_t LibcxxClassicFacetIndex_nid_no_patch(LibcxxLocaleId& facet) {
+    auto flag = FlagRef(reinterpret_cast<std::uintptr_t>(&facet));
+    auto state = flag.load(std::memory_order_acquire);
+    while (state != OnceComplete) {
+        if (state == OnceUnset) {
+            if (!flag.compare_exchange_weak(state, OnceRunning, std::memory_order_acquire)) continue;
+            facet.id = static_cast<std::int32_t>(nextLocaleId.fetch_add(1) + 1u);
+            flag.store(OnceComplete, std::memory_order_release);
+            break;
+        }
+        if (state != OnceRunning) APS5_INVALID_ARG_EX;
+        std::this_thread::yield();
+        state = flag.load(std::memory_order_acquire);
+    }
+    return static_cast<std::size_t>(facet.id) - 1;
+}
+
+}
+
 extern "C" {
 
 void APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5imbueERKNS_6localeE_nid_postfix(void*, const void*) {}
