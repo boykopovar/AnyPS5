@@ -720,9 +720,26 @@ static void VerifyEqueueDeleteEvent() {
     Require(sceKernelDeleteEqueue(fresh) == SCE_OK);
 }
 
+static void VerifyFaultedWaitKeepsEvents() {
+    KernelEqueue eq = 0;
+    KernelEvent events[2]{};
+    int count = -1;
+    const KernelUseconds poll = 0;
+    Require(sceKernelCreateEqueue(&eq, "faulted wait") == SCE_OK);
+    Require(sceKernelAddUserEventEdge(eq, 9) == SCE_OK);
+    Require(sceKernelTriggerUserEvent(eq, 9, nullptr) == SCE_OK);
+    Require(sceKernelWaitEqueue(eq, events, 2, reinterpret_cast<int*>(1), &poll) == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelWaitEqueue(eq, events, 2, &count, &poll) == SCE_OK && count == 1 && sceKernelGetEventId(&events[0]) == 9);
+    Require(sceKernelTriggerUserEvent(eq, 9, nullptr) == SCE_OK);
+    Require(sceKernelWaitEqueue(eq, reinterpret_cast<KernelEvent*>(1), 2, &count, &poll) == SCE_KERNEL_ERROR_EFAULT && count == 0);
+    Require(sceKernelWaitEqueue(eq, events, 2, &count, &poll) == SCE_OK && count == 1 && sceKernelGetEventId(&events[0]) == 9);
+    Require(sceKernelDeleteEqueue(eq) == SCE_OK);
+}
+
 int main() {
     VerifyInvalidQueueAttributes();
     VerifyFailedWaitClearsCount();
+    VerifyFaultedWaitKeepsEvents();
     VerifyStaleHandleRefusedAfterDescriptorReuse();
     VerifyEqueueDeleteEvent();
     VerifyPeriodicTimer();

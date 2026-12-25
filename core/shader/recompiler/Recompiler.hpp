@@ -145,7 +145,8 @@ enum class ColorExportPacking : std::uint8_t {
     UintMask16,
     UintClamp10_10_10_2,
     UintMask10_10_10_2,
-    Sint
+    Sint,
+    Unorm4_4_4_4Truncated
 };
 
 enum class RasterPrimitive : std::uint8_t {
@@ -310,6 +311,7 @@ inline constexpr std::uint32_t InterpolationQuiet = 1u;
 inline constexpr std::uint32_t InterpolationFlush32 = 2u;
 inline constexpr std::uint32_t InterpolationFlush16 = 4u;
 inline constexpr std::uint32_t InterpolationRound16Shift = 3u;
+inline constexpr std::uint32_t InterpolationRound32Shift = 5u;
 
 struct GuestContext {
     std::uint32_t waveSize;
@@ -353,6 +355,36 @@ struct TessellationTargetLimits {
     std::uint32_t maxControlTotalOutputComponents;
     std::uint32_t maxEvaluationInputComponents;
     std::uint32_t maxEvaluationOutputComponents;
+};
+
+struct DescriptorTargetLimits {
+    std::uint32_t stageResources = 0;
+    std::uint32_t stageStorageBuffers = 0;
+    std::uint32_t stageSampledImages = 0;
+    std::uint32_t stageStorageImages = 0;
+    std::uint32_t stageSamplers = 0;
+    std::uint32_t setStorageBuffers = 0;
+    std::uint32_t setSampledImages = 0;
+    std::uint32_t setStorageImages = 0;
+    std::uint32_t setSamplers = 0;
+    std::uint32_t imageTable = 0;
+    std::uint32_t storageTable = 0;
+    std::uint32_t samplerTable = 0;
+    std::uint32_t heapSamplers = 0;
+    std::uint32_t heapSampledImages = 0;
+    std::uint32_t heapStorageImages = 0;
+    std::uint32_t afterBindStageResources = 0;
+    std::uint32_t afterBindStageStorageBuffers = 0;
+    std::uint32_t afterBindStageSampledImages = 0;
+    std::uint32_t afterBindStageStorageImages = 0;
+    std::uint32_t afterBindStageSamplers = 0;
+    std::uint32_t afterBindSetStorageBuffers = 0;
+    std::uint32_t afterBindSetSampledImages = 0;
+    std::uint32_t afterBindSetStorageImages = 0;
+    std::uint32_t afterBindSetSamplers = 0;
+    std::uint64_t missingPlaceholderHeaps = 0;
+
+    bool operator==(const DescriptorTargetLimits& other) const = default;
 };
 
 struct SpirvTarget {
@@ -401,6 +433,7 @@ struct SpirvTarget {
     bool ldsLockFences = false;
     bool deviceAtomicWorkgroupMemoryBarriers = false;
     bool fragmentBarycentricBuiltins = false;
+    bool barycentricBuiltinsReadFragCoord = false;
     bool meshWindowBuffer = false;
     bool hostInterpolationFirst = false;
     bool shaderImageMinLod = false;
@@ -413,9 +446,12 @@ struct SpirvTarget {
     bool spannedUnreachableStays = false;
     bool spannedUnreachableVerify = false;
     bool bindlessImages = false;
+    bool bindlessFragmentSubgroups = true;
     bool twoLaneSpanReadInline = false;
+    std::optional<DescriptorTargetLimits> descriptorLimits;
     bool runtimeBufferDescriptors = false;
     bool allowBdaLookupUnroll = false;
+    bool inlineNanRepairs = false;
 };
 
 struct BindingLayout {
@@ -747,10 +783,12 @@ struct DescriptorBinding {
     // (a producer that does not fill it) must be treated as written.
     ElementFlags bufferWritten;
     ElementFlags samplerUnnormalized;
+    ElementFlags samplerScaledUnnormalized;
     ElementFlags samplerIntegerBorder;
     ElementFlags samplerCoordinatesIgnored;
     ElementFlags imageUnnormalized;
     ElementFlags imageUnnormalizedBaseLevel;
+    ElementFlags imageUnnormalizedScaled;
     std::vector<std::uint64_t> imageSamplers;
     ElementFlags bufferRead;
     std::vector<std::uint32_t> bufferExtent;
@@ -969,6 +1007,7 @@ struct CompiledShaderArtifact {
     bool dispatchThreadLimit = false;
     std::uint32_t splitStateLanes = 0;
     std::uint32_t scratchPoolSlotDwords = 0;
+    std::uint32_t geometryItemDwords = 0;
     std::vector<std::uint32_t> parameterExports;
     std::vector<FragmentParameter> fragmentParameters;
     BarycentricEmulation barycentricEmulation;
@@ -1096,6 +1135,7 @@ struct MeshOutputBudget {
 
 [[nodiscard]] RecompileResult Recompile(const RecompileRequest& request);
 [[nodiscard]] std::string SpecializationConstantName(std::uint32_t id);
+[[nodiscard]] std::vector<std::uint64_t> SpecializedModuleKey(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants);
 
 struct ResourceCapture;
 [[nodiscard]] std::shared_ptr<const RecompileResult> Recompile(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit = nullptr);
