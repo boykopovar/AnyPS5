@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
+#include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -249,10 +250,14 @@ int main() {
         if (!device) return VulkanTestSkipped;
         const bool nonConstantOffsets = device->Target().nonConstantImageOffsets;
         if (!nonConstantOffsets) std::puts("image_sample_*_cl_o cases skipped without VK_KHR_maintenance8");
+        const auto& capabilities = device->Target().supportedCapabilities;
+        const bool lodClamps = std::find(capabilities.begin(), capabilities.end(), static_cast<std::uint32_t>(spv::CapabilityMinLod)) != capabilities.end();
+        if (!lodClamps) std::puts("image_sample_*_cl cases skipped without shaderResourceMinLod");
+        const auto runs = [&](const Access& access) { return (nonConstantOffsets || !HasOffset(access)) && (lodClamps || !access.leveled); };
         FillLine();
         for (std::size_t index = 0; index < Accesses.size(); ++index) {
             const auto& access = Accesses[index];
-            if (HasOffset(access) && !nonConstantOffsets) continue;
+            if (!runs(access)) continue;
             for (std::uint32_t level = 0; level < (access.leveled ? Levels : 1u); ++level) {
                 for (const auto border : {Border::None, Border::White, Border::Table}) {
                     FillInput(access, level);
@@ -267,7 +272,7 @@ int main() {
         Check(gather, 0u);
         Check(gather, 0u, Result + 4u);
         for (const auto& access : Accesses) {
-            if (HasOffset(access) && !nonConstantOffsets) continue;
+            if (!runs(access)) continue;
             FillInput(access, 0u);
             RequireTableRead(*device, Codes[static_cast<std::size_t>(&access - Accesses.data())].words, access.name);
         }
