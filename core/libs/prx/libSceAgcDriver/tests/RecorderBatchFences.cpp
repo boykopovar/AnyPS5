@@ -1,6 +1,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #ifdef APS5_AGC_ALLOCATION_COUNT
 #include "AllocationCounter.hpp"
@@ -66,6 +68,8 @@ struct Entry {
 
 struct MockDevice {
     std::uintptr_t next = 1;
+    VkDevice device = VK_NULL_HANDLE;
+    VkQueue graphicsQueue = VK_NULL_HANDLE;
     std::thread::id owner;
     std::map<VkFence, bool> signaled;
     std::vector<Entry> queue;
@@ -386,8 +390,8 @@ PFN_vkVoidFunction VKAPI_CALL mockProc(VkDevice, const char* name) {
 
 Context mockContext(VkDriverId driver) {
     Context context{};
-    context.device = reinterpret_cast<VkDevice>(mock.next++);
-    context.queue = reinterpret_cast<VkQueue>(mock.next++);
+    context.device = mock.device = reinterpret_cast<VkDevice>(mock.next++);
+    context.queue = mock.graphicsQueue = reinterpret_cast<VkQueue>(mock.next++);
     context.deviceProc = mockProc;
     context.queryBatchesNeedFence = QueryBatchesNeedFence(driver);
     return context;
@@ -653,6 +657,94 @@ void SubmitAllocationFailures(Mode mode) {
     Expect(mode, failed != 0, what + ": no allocation of a submission failed");
     Expect(mode, discarded == 0, what + ": " + Count(discarded) + " batches were discarded");
     Expect(mode, std::all_of(completions.begin(), completions.end(), [](unsigned count) { return count == 1; }), what + ": a batch's completion did not run exactly once");
+    ExpectNoLeaks(mode);
+#else
+    static_cast<void>(mode);
+#endif
+}
+
+struct QueuedSubmits {
+    QueuedSubmits() { RuntimeSwitches::Assign(RuntimeSwitch::AsyncSubmit, true); }
+    ~QueuedSubmits() {
+        QueueSubmitter::RetireDevice(mock.device);
+        RuntimeSwitches::Assign(RuntimeSwitch::AsyncSubmit, false);
+    }
+    static void Drain() {
+        if (auto* submitter = QueueSubmitter::Existing(mock.graphicsQueue)) submitter->Drain();
+    }
+};
+
+void QueuedSubmitFailure(Mode mode, VkResult result, bool sync) {
+    const std::string what = std::string(result == VK_ERROR_DEVICE_LOST ? "a queued submission that lost the device" : "a failed queued submission") + (sync ? " before a sync" : " before a teardown");
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    std::array<unsigned, 3> completed{};
+    std::array<unsigned, 3> discarded{};
+    {
+        const QueuedSubmits queued;
+        const auto recorder = Make(mode);
+        for (int index = 0; index < 3; ++index) {
+            if (index == 1) {
+                QueuedSubmits::Drain();
+                mock.submitResult = result;
+            }
+            recorder->OnComplete([&completed, index] { ++completed[index]; });
+            recorder->OnDiscard([&discarded, index] { ++discarded[index]; });
+            Batch(*recorder, index);
+        }
+        QueuedSubmits::Drain();
+        Expect(mode, recorder->InFlightBatches() == 3 && mock.submits == 1, what + ": the batches behind it did not stay in flight");
+        Expect(mode, !Settled(*recorder, 1) && !Settled(*recorder, 2), what + ": a batch that never reached the GPU counted as settled");
+        if (sync) {
+            for (std::size_t left = 2; left-- > 0;) {
+                bool named = false;
+                try {
+                    recorder->Sync();
+                } catch (const std::exception& error) {
+                    named = std::string_view(error.what()).find("vkQueueSubmit recorder") != std::string_view::npos;
+                }
+                Expect(mode, named && recorder->InFlightBatches() == left, what + ": a sync did not report it on its own batch");
+            }
+        }
+    }
+    Expect(mode, completed == std::array<unsigned, 3>{1, 0, 0}, what + ": the completions ran " + Count(completed[0]) + ", " + Count(completed[1]) + " and " + Count(completed[2]) + " times");
+    Expect(mode, discarded == std::array<unsigned, 3>{0, 1, 1}, what + ": the discard actions ran " + Count(discarded[0]) + ", " + Count(discarded[1]) + " and " + Count(discarded[2]) + " times");
+    ExpectNoLeaks(mode);
+}
+
+void QueuedSubmitAllocationFailures(Mode mode) {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    const std::string what = "a queued submission whose allocations failed";
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    constexpr int Batches = 40;
+    std::array<unsigned, Batches> completed{};
+    std::array<unsigned, Batches> discarded{};
+    unsigned rejected = 0;
+    {
+        const QueuedSubmits queued;
+        const auto recorder = Make(mode);
+        for (int index = 0; index < Batches; ++index) {
+            recorder->NotePendingWrite(Address(index), Length);
+            recorder->OnComplete([&completed, index] { ++completed[index]; });
+            recorder->OnDiscard([&discarded, index] { ++discarded[index]; });
+            for (std::size_t failAfter = 0; recorder->Recording(); ++failAfter) {
+                FailAllocationsAfter_nid_no_patch(failAfter);
+                try {
+                    recorder->Submit();
+                } catch (const std::bad_alloc&) {
+                }
+                StopAllocationFailures_nid_no_patch();
+            }
+            rejected += discarded[index];
+        }
+        recorder->Sync();
+        Expect(mode, recorder->Idle(), what + ": a sync left batches in flight");
+    }
+    Expect(mode, rejected != 0, what + ": no batch was rejected at the queue");
+    bool once = true;
+    for (int index = 0; index < Batches; ++index) once = once && completed[index] + discarded[index] == 1;
+    Expect(mode, once, what + ": a batch was not completed or discarded exactly once");
     ExpectNoLeaks(mode);
 #else
     static_cast<void>(mode);
@@ -1427,6 +1519,11 @@ int main() {
             LockedSyncThrough(mode);
             SubmitFailure(mode);
             SubmitAllocationFailures(mode);
+            for (const auto result : {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_DEVICE_LOST}) {
+                QueuedSubmitFailure(mode, result, true);
+                QueuedSubmitFailure(mode, result, false);
+            }
+            QueuedSubmitAllocationFailures(mode);
             SubmitDrainFailure(mode);
             FailedWait(mode, VK_ERROR_DEVICE_LOST);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY);

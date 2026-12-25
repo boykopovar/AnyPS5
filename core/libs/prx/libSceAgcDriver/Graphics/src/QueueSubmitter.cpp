@@ -140,13 +140,14 @@ std::uint64_t QueueSubmitter::Enqueue(const Job& job) {
         std::unique_lock lock(mutex);
         drained.wait(lock, [&] { return jobs.size() < MaxQueuedJobs || stopping; });
         if (stopping) throw std::runtime_error("AGC graphics: a batch was queued on the queue submitter of a retired device");
-        position = ++enqueued;
+        position = enqueued + 1;
         if (stoppedWith != VK_SUCCESS) {
-            taken = position;
+            enqueued = taken = position;
             fail(job, position, stoppedWith);
             return position;
         }
         jobs.push_back(job);
+        enqueued = position;
         wake = sleeping;
     }
     if (wake) ready.notify_one();
