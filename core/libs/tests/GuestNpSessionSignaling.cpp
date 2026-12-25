@@ -99,10 +99,16 @@ int main() {
     Require(contextId == 0, "invalid context2 parameter wrote an id");
     Require(sceNpSessionSignalingCreateContext(reinterpret_cast<const SessionSignalingContextParam1*>(contextParam), nullptr) == InvalidArgument, "null context id");
     Require(sceNpSessionSignalingCreateContext2(reinterpret_cast<const SessionSignalingContextParam2*>(contextParam), nullptr) == InvalidArgument, "null context2 id");
-    Require(sceNpSessionSignalingCreateContext2(reinterpret_cast<const SessionSignalingContextParam2*>(contextParam), &contextId) == 0, "context creation failed");
-    const auto firstId = contextId;
     unsigned char manualParam[0x28] = {};
     std::uint32_t manualId = 0x5A5A5A5Au;
+    const std::int32_t refusedSetupUser = 1;
+    std::memcpy(manualParam, &refusedSetupUser, sizeof(refusedSetupUser));
+    Require(sceNpSessionSignalingManualUdpCreateJoin(manualParam, &manualId, nullptr) == NpSignedOut, "refused manual UDP create-join did not keep NpManager's answer");
+    Require(sceNpSessionSignalingManualUdpJoin(manualParam, "name", &manualId, nullptr) == NpSignedOut, "refused manual UDP join did not keep NpManager's answer");
+    Require(manualId == 0x5A5A5A5Au, "a refused manual UDP call wrote the id");
+    Require(sceNpSessionSignalingCreateContext2(reinterpret_cast<const SessionSignalingContextParam2*>(contextParam), &contextId) == 0, "context creation failed");
+    Require(contextId == 1000, "a refused manual UDP setup advanced the first slot's next context id");
+    const auto firstId = contextId;
     Require(sceNpSessionSignalingManualUdpCreateJoin(nullptr, &manualId, nullptr) == InvalidArgument, "manual UDP create-join without a parameter");
     Require(sceNpSessionSignalingManualUdpCreateJoin(manualParam, nullptr, &manualId) == InvalidArgument, "manual UDP create-join without an id output");
     Require(sceNpSessionSignalingManualUdpJoin(nullptr, "name", &manualId, nullptr) == InvalidArgument, "manual UDP join without a parameter");
@@ -130,7 +136,7 @@ int main() {
         std::memcpy(contextParam, &userId, sizeof(userId));
         Require(sceNpSessionSignalingCreateContext2(reinterpret_cast<const SessionSignalingContextParam2*>(contextParam), &otherContexts[userId - 1]) == 0, "create remaining contexts");
     }
-    Require(otherContexts[0] == firstId + 1 + 3 * 10, "three refused manual UDP calls did not each release the next slot");
+    Require(otherContexts[0] == firstId + 1, "three refused manual UDP calls advanced the next slot's context id");
     const std::int32_t overflowUser = 10;
     std::memcpy(contextParam, &overflowUser, sizeof(overflowUser));
     Require(sceNpSessionSignalingCreateContext2(reinterpret_cast<const SessionSignalingContextParam2*>(contextParam), &contextId) == ContextLimit, "context limit");
