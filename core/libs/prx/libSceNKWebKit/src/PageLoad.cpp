@@ -303,6 +303,11 @@ void APS5_VABI WKPageSetPageNavigationClient(const void* pageRef, const WKPageCl
     loader.SetNavigationClient(ReadClient<WKPageNavigationClientV3, WKPageNavigationClientV0, WKPageNavigationClientV1, WKPageNavigationClientV2>(client, __func__, latestSize));
 }
 
+void APS5_VABI WKPageSetPagePolicyClient(const void* pageRef, const WKPageClientBase* client) {
+    auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, __func__);
+    loader.SetPolicyClient(ReadClient<WKPagePolicyClientV2, WKPagePolicyClientV0, WKPagePolicyClientV1>(client, __func__));
+}
+
 void APS5_VABI WKPageSetPageStateClient(const void* pageRef, const WKPageClientBase* client) {
     auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, __func__);
     loader.SetStateClient(ReadClient<WKPageStateClientV0>(client, __func__));

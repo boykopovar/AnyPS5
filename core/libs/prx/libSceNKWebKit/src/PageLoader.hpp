@@ -160,6 +160,7 @@ public:
     void SetStateClient(const WKPageStateClientV0& client) { pageLoadState.SetClient(client); }
     void SetNavigationClient(const WKPageNavigationClientV3& client) { navigationClient = client; }
     void SetLoaderClient(const WKPageLoaderClientV6& client) { loaderClient = client; }
+    void SetPolicyClient(const WKPagePolicyClientV2& client) { policyClient = client; }
 
 private:
     using Load = std::shared_ptr<DocumentLoad>;
@@ -190,6 +191,7 @@ private:
     bool swapsProcess(const std::string& address) const;
     void setUpPolicyListener(const Load& load, FramePolicyListener& listener);
     void receivedPolicyDecision(const Load& load, const FramePolicyListener& listener);
+    void askPolicyClient(const Load& load, const Retained<FramePolicyListener>& listener) const;
     void callNavigationClient(WKPageNavigationCallback WKPageNavigationClientV0::*callback, const Load& load);
     void callLoaderClient(WKPageFrameLoadCallback WKPageLoaderClientV0::*callback, const Retained<Frame>& frame);
 
@@ -217,6 +219,7 @@ private:
     PageLoadState pageLoadState;
     WKPageNavigationClientV3 navigationClient{};
     std::optional<WKPageLoaderClientV6> loaderClient;
+    std::optional<WKPagePolicyClientV2> policyClient;
     std::shared_ptr<WebProcess> process;
     bool isAttachedToProcess = false;
     bool isWebPageClosed = false;

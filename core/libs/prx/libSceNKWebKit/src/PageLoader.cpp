@@ -303,6 +303,8 @@ namespace {
 constexpr std::size_t kMaximumTitleLength = 1000;
 constexpr std::int32_t kErrorCancelled = 302;
 constexpr std::uint32_t kTerminationRequestedByClient = 2;
+constexpr std::uint32_t kNavigationTypeOther = 5;
+constexpr std::int32_t kNoMouseButton = -2;
 
 enum FrameState : std::uint32_t { kFrameProvisional = 0, kFrameCommitted = 1, kFrameFinished = 2 };
 
@@ -548,6 +550,7 @@ void PageLoader::Close() {
     endQuestions();
     loaderClient.reset();
     navigationClient = {};
+    policyClient.reset();
     page.focusedFrame = nullptr;
     const std::size_t shutdownPreventingScope = ProgramWebKitVersion() == WebKitVersion::V610 ? 0 : 1;
     process->shutdownPreventingScopes += shutdownPreventingScope;
@@ -814,6 +817,26 @@ void PageLoader::receivedPolicyDecision(const Load& load, const FramePolicyListe
     else post(answer);
 }
 
+void PageLoader::askPolicyClient(const Load& load, const Retained<FramePolicyListener>& listener) const {
+    const auto client = *policyClient;
+    const auto frame = page.mainFrame;
+    const auto requestOf = [&load] {
+        auto request = Make<URLRequest>(Make<URL>(load->url));
+        request->firstPartyForCookies = Make<URL>(load->url);
+        return request;
+    };
+    const auto originalRequest = requestOf();
+    const auto request = requestOf();
+    if (client.decidePolicyForNavigationAction_deprecatedForUseWithV0)
+        client.decidePolicyForNavigationAction_deprecatedForUseWithV0(&page, frame.Get(), kNavigationTypeOther, 0, kNoMouseButton, request.Get(), listener.Get(), nullptr, client.base.clientInfo);
+    else if (client.decidePolicyForNavigationAction_deprecatedForUseWithV1)
+        client.decidePolicyForNavigationAction_deprecatedForUseWithV1(&page, frame.Get(), kNavigationTypeOther, 0, kNoMouseButton, frame.Get(), request.Get(), listener.Get(), nullptr, client.base.clientInfo);
+    else if (client.decidePolicyForNavigationAction)
+        client.decidePolicyForNavigationAction(&page, frame.Get(), kNavigationTypeOther, 0, kNoMouseButton, frame.Get(), originalRequest.Get(), request.Get(), listener.Get(), nullptr, client.base.clientInfo);
+    else
+        listener->Answer(FramePolicyListener::Decision::Use);
+}
+
 void PageLoader::callNavigationClient(WKPageNavigationCallback WKPageNavigationClientV0::*callback, const Load& load) {
     const auto function = navigationClient.*callback;
     if (function) function(&page, load->navigation.Get(), nullptr, navigationClient.base.clientInfo);
@@ -841,7 +864,9 @@ void PageLoader::decidePolicyForNavigationAction(const Load& load) {
     const auto action = Make<NavigationAction>();
     const auto listener = Make<FramePolicyListener>();
     setUpPolicyListener(load, *listener);
-    if (navigationClient.decidePolicyForNavigationAction)
+    if (policyClient)
+        askPolicyClient(load, listener);
+    else if (navigationClient.decidePolicyForNavigationAction)
         navigationClient.decidePolicyForNavigationAction(&page, action.Get(), listener.Get(), nullptr, navigationClient.base.clientInfo);
     else
         listener->Answer(FramePolicyListener::Decision::Use);

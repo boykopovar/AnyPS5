@@ -1187,6 +1187,111 @@ void TestPolicy() {
     }
 }
 
+struct PolicyScene : Scene {
+    using Scene::Scene;
+
+    void Asked(const char* name, const void* pageRef, const void* frame, std::uint32_t type, std::uint32_t modifiers, std::int32_t button, const void* originatingFrame, const void* originalRequest, const void* request, const void* asked) {
+        Require(pageRef == page && frame && frame == WKPageGetMainFrame(page) && type == 5 && modifiers == 0 && button == -2);
+        Require(WKGetTypeID(asked) == WKFramePolicyListenerGetTypeID() && request != originalRequest);
+        if (listener) WKRelease(listener);
+        listener = WKRetain(asked);
+        const auto text = [](const void* ref) {
+            const Owned url(WKURLRequestCopyURL(ref));
+            Require(Quoted(Owned(WKURLRequestCopyHTTPMethod(ref))) == "'GET'");
+            Require(Quoted(Owned(WKURLRequestCopyFirstPartyForCookies(ref)), nullptr) == Quoted(Owned(WKRetain(url.Get())), nullptr));
+            return Quoted(Owned(WKRetain(url.Get())), nullptr);
+        };
+        Add(std::string(name) + " " + text(request) + (originalRequest ? " original " + text(originalRequest) : "") + (originatingFrame ? originatingFrame == frame ? " same frame" : " other frame" : ""));
+        if (const auto hook = std::exchange(hooks[Policy], nullptr)) hook(*this);
+        else WKFramePolicyListenerUse(listener);
+    }
+
+    void ListenToPolicy(int version, bool hasV0, bool hasV1, bool hasV2);
+};
+
+PolicyScene& PolicySceneOf(const void* clientInfo) { return *const_cast<PolicyScene*>(static_cast<const PolicyScene*>(clientInfo)); }
+
+void APS5_VABI DecideV0(const void* page, const void* frame, std::uint32_t type, std::uint32_t modifiers, std::int32_t button, const void* request, const void* listener, const void* userData, const void* clientInfo) {
+    Require(!userData);
+    PolicySceneOf(clientInfo).Asked("v0", page, frame, type, modifiers, button, nullptr, nullptr, request, listener);
+}
+
+void APS5_VABI DecideV1(const void* page, const void* frame, std::uint32_t type, std::uint32_t modifiers, std::int32_t button, const void* originatingFrame, const void* request, const void* listener, const void* userData, const void* clientInfo) {
+    Require(!userData);
+    PolicySceneOf(clientInfo).Asked("v1", page, frame, type, modifiers, button, originatingFrame, nullptr, request, listener);
+}
+
+void APS5_VABI DecideV2(const void* page, const void* frame, std::uint32_t type, std::uint32_t modifiers, std::int32_t button, const void* originatingFrame, const void* originalRequest, const void* request, const void* listener, const void* userData, const void* clientInfo) {
+    Require(!userData);
+    PolicySceneOf(clientInfo).Asked("v2", page, frame, type, modifiers, button, originatingFrame, originalRequest, request, listener);
+}
+
+void PolicyScene::ListenToPolicy(int version, bool hasV0, bool hasV1, bool hasV2) {
+    WKPagePolicyClientV2 client{};
+    client.base = {version, this};
+    client.decidePolicyForNewWindowAction = client.decidePolicyForResponse_deprecatedForUseWithV0 = client.unableToImplementPolicy = client.decidePolicyForResponse = &Unused;
+    if (hasV0) client.decidePolicyForNavigationAction_deprecatedForUseWithV0 = &DecideV0;
+    if (hasV1) client.decidePolicyForNavigationAction_deprecatedForUseWithV1 = &DecideV1;
+    if (hasV2) client.decidePolicyForNavigationAction = &DecideV2;
+    WKPageSetPagePolicyClient(page, &client.base);
+}
+
+void TestPolicyClient() {
+    const auto question = [](PolicyScene& scene) {
+        scene.TakeEvents();
+        scene.Load("<p>x", "https://example.test/a b");
+        scene.Turn();
+        const auto events = scene.TakeEvents();
+        const auto start = events.find("\nv"), end = events.find("\n. ", start);
+        Require(events.ends_with("finish") && events.find("policy") == std::string::npos);
+        return start == std::string::npos ? "not asked" : events.substr(start + 1, end - start - 1);
+    };
+    {
+        PolicyScene scene("policy client versions");
+        scene.ListenToNavigation(true);
+        scene.ListenToPolicy(2, false, false, true);
+        Require(question(scene) == "v2 'H/a%20b' original 'H/a%20b' same frame");
+        scene.ListenToPolicy(2, false, true, true);
+        Require(question(scene) == "v1 'H/a%20b' same frame");
+        scene.ListenToPolicy(2, true, true, true);
+        Require(question(scene) == "v0 'H/a%20b'");
+        scene.ListenToPolicy(1, false, true, true);
+        Require(question(scene) == "v1 'H/a%20b' same frame");
+        scene.ListenToPolicy(1, false, false, true);
+        Require(question(scene) == "not asked");
+        scene.ListenToPolicy(0, false, true, true);
+        Require(question(scene) == "not asked");
+        scene.ListenToPolicy(3, true, true, true);
+        Require(question(scene) == "not asked");
+        scene.ListenToPolicy(2, true, false, false);
+        WKPageSetPagePolicyClient(scene.page, nullptr);
+        Require(question(scene) == "not asked");
+        Require(Faults([&] { scene.ListenToPolicy(-1, false, false, false); }));
+        Require(Faults([&] { WKPageSetPagePolicyClient(scene.page, reinterpret_cast<const WKPageClientBase*>(8)); }));
+    }
+    {
+        PolicyScene scene("policy client answers");
+        scene.ListenToPolicy(2, false, false, true);
+        scene.hooks[Policy] = [](Scene& at) { WKFramePolicyListenerIgnore(at.listener); at.Add("answered"); };
+        scene.Load("<p>x");
+        scene.Turn();
+        RequireEvents(scene, std::string(kLoadCall) + "\nv2 'H/a' original 'H/a' same frame\nanswered\n. wLoad wAct wProg dProg dAct dLoad");
+        scene.hooks[Policy] = [](Scene& at) { WKPageSetPagePolicyClient(at.page, nullptr); };
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        RequireEvents(scene, std::string(kNextLoadCall) + "\nv2 'H/a' original 'H/a' same frame");
+        WKFramePolicyListenerUse(scene.listener);
+        scene.Turn();
+        RequireEvents(scene, kLoad);
+        scene.ListenToPolicy(2, false, false, true);
+        scene.hooks[Policy] = [](Scene& at) { WKPageClose(at.page); };
+        scene.Load("<p>x");
+        scene.Turn();
+        Require(scene.TakeEvents().ends_with("\nv2 'H/a' original 'H/a' same frame"));
+        scene.ListenToPolicy(2, false, false, true);
+    }
+}
+
 void TestLoaderClient() {
     Scene scene("loader client");
     scene.ListenToFrames();
@@ -2824,6 +2929,7 @@ int main() {
     TestDeclaredEncodings();
     TestDefaultEncoding();
     TestPolicy();
+    TestPolicyClient();
     TestLoaderClient();
     TestClientVersions();
     TestNavigationClientBeforeAnUnreadablePage();
