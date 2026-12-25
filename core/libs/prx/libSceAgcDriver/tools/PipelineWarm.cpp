@@ -301,8 +301,8 @@ int Run(const Options& options) {
     }
     const auto directory = AgcDriver::Graphics::PipelineJournalDirectory();
     std::error_code error;
-    if (!std::filesystem::is_regular_file(directory / "pipelines.journal", error)) {
-        std::fprintf(stderr, "pipeline warm: %s has no pipeline journal; nothing to warm\n", directory.string().c_str());
+    if (const auto file = AgcDriver::PipelineWarm::WarmFile(directory); !std::filesystem::is_regular_file(file, error)) {
+        std::fprintf(stderr, "pipeline warm: no pipeline journal at %s; nothing to warm (APS5_RUNTIME_DESCRIPTOR_FIELDS is part of the name)\n", file.string().c_str());
         return NothingToWarm;
     }
     const auto available = AvailableBytes();
@@ -377,7 +377,7 @@ int main(int argc, char** argv) {
         const auto options = AgcDriver::PipelineWarm::Parse(arguments);
         if (options.help) {
             std::cout << "agc_pipeline_warm --cache-root DIRECTORY [--key HEX] [--workers N] [--dry-run] [--probe] [--stop-free-mib M] [--kill-free-mib M] [--reserve-mib M] [--memory-cap-mib M] [--cpu-percent P] [--no-job]\n"
-                         "Creates the compute pipelines recorded in DIRECTORY/<key>/pipelines.journal on a compile-only device and merges them into the pipeline cache the title loads.\n"
+                         "Creates the compute pipelines recorded in DIRECTORY/<key>/pipelines.journal, or pipelines-<hash>.journal with APS5_RUNTIME_DESCRIPTOR_FIELDS=1, on a compile-only device and merges them into the pipeline cache the title loads.\n"
                          "Run it with the title's environment switches and never while the title runs. --dry-run lists the records; --probe also asks the driver whether each would compile.\n"
                          "--cpu-percent caps the CPU rate of the job object the tool runs in on Windows; --no-job runs it without one, and other hosts refuse --cpu-percent.\n"
                          "On Windows that job object also enforces the memory cap, so --no-job runs without a cap and refuses --memory-cap-mib.\n"
