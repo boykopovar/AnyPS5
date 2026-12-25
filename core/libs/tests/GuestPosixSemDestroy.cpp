@@ -17,6 +17,8 @@ namespace {
 constexpr int guestEinval = 22;
 constexpr int guestEtimedout = 60;
 constexpr int attempts = 20;
+constexpr int guestCreate = 0x200;
+constexpr char semaphoreName[] = "/closedwhilewaited";
 constexpr std::chrono::milliseconds settle{50};
 constexpr std::chrono::milliseconds waitLength{600};
 constexpr std::chrono::milliseconds waitTolerance{20};
@@ -87,6 +89,30 @@ bool TimedWait() {
     return true;
 }
 
+bool NamedWait() {
+    Waiter waiter;
+    void* const sem = sem_open_nid_postfix(semaphoreName, guestCreate, 0777, 0);
+    Require(sem != nullptr, "the named semaphore was not created");
+    auto result = std::async(std::launch::async, [&waiter, sem] {
+        waiter.entered.store(true);
+        const auto usec = static_cast<std::uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(waitLength).count());
+        waiter.error = sem_reltimedwait_np_nid_postfix(sem, usec) == 0 ? 0 : *__error_nid_postfix();
+        waiter.returned.store(true);
+        return waiter.error;
+    });
+    WaitForEntry(waiter);
+    Require(sem_unlink_nid_postfix(semaphoreName) == 0, "the named semaphore was not unlinked");
+    auto close = std::async(std::launch::async, [sem] { return sem_close_nid_postfix(sem); });
+    Require(close.wait_for(destroyLimit) == std::future_status::ready, "sem_close waited for a thread that waits on the semaphore");
+    Require(close.get() == 0, "sem_close failed while a thread waits on the semaphore");
+    const bool closedInTime = !waiter.returned.load();
+    Require(result.wait_for(returnLimit) == std::future_status::ready, "the timed wait did not return after its semaphore was closed");
+    const int error = result.get();
+    if (!closedInTime || error == guestEinval) return false;
+    Require(error == guestEtimedout, "the timed wait did not report ETIMEDOUT after its semaphore was closed");
+    return true;
+}
+
 void* APS5_VABI WaitUntilCancelled(void* argument) {
     auto* waiter = static_cast<Waiter*>(argument);
     waiter->entered.store(true);
@@ -123,7 +149,8 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--untimed") == 0) run = UntimedWait;
     if (argc == 2 && std::strcmp(argv[1], "--timed") == 0) run = TimedWait;
     if (argc == 2 && std::strcmp(argv[1], "--cancelled") == 0) run = CancelledWait;
-    Require(run != nullptr, "usage: guest_posix_sem_destroy_tests --untimed | --timed | --cancelled");
+    if (argc == 2 && std::strcmp(argv[1], "--named") == 0) run = NamedWait;
+    Require(run != nullptr, "usage: guest_posix_sem_destroy_tests --untimed | --timed | --cancelled | --named");
     for (int attempt = 0; attempt < attempts; ++attempt) {
         if (run()) std::_Exit(0);
     }
