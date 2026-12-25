@@ -881,6 +881,16 @@ int RunGuestWriteDuringStore(AgcDriver::VulkanDevice& device, std::uint8_t* bloc
     std::printf("guest write during the store of a cleared surface: %zu texels beside it do not hold the image, %zu of %zu written bytes are kept\n", wrong, kept, LateWriteBytes);
     Require(wrong == 0, "guest write during the store of a cleared surface: texels that memory never held were left out of the store under uncompressed keys");
     Require(kept == LateWriteBytes, "guest write during the store of a cleared surface: the store overwrote the guest's bytes");
+    std::memset(texels, OldValue, SurfaceBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Dispatch(device, WriteCode, writeData);
+    lateWrites = 0;
+    StorageTexture::SetStoreRoundTripHookForTest(&WriteDuringStore);
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test guest write during the next store of the surface");
+    StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+    device.WaitIdle();
+    Require(lateWrites == 1, "guest write during the next store of the surface: the store made no GPU round trip of its own");
+    Require(Count(texels, SurfaceBytes, OldValue) == SurfaceBytes - LateWriteBytes && Count(texels + LateWriteOffset, LateWriteBytes, LateWriteValue) == LateWriteBytes, "guest write during the next store of the surface: the block was not left to the guest although memory held its texels");
     return 0;
 }
 
