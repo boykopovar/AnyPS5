@@ -76,6 +76,7 @@ struct SpirvShape {
 enum class ComputeBuildOrigin { AtUse, Ahead, JournalReplay };
 
 SpirvShape DescribeSpirvShape(std::span<const std::uint32_t> words);
+[[nodiscard]] std::string SpirvTargetRefusal(std::span<const std::uint32_t> spirv, const ShaderRecompiler::SpirvTarget& target);
 std::string ComputePipelineBuildDetails(std::uint64_t program, ComputeBuildOrigin origin, const SpirvShape& shape);
 
 class VulkanUnavailable final : public std::runtime_error {

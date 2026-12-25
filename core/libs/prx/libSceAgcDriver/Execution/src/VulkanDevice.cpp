@@ -572,6 +572,8 @@ bool SharedOnlyInt64Atomics(std::span<const std::uint32_t> words) {
     return true;
 }
 
+}
+
 std::string SpirvTargetRefusal(std::span<const std::uint32_t> spirv, const ShaderRecompiler::SpirvTarget& target) {
     if (spirv.size() < 5u) return "SPIR-V module has no header";
     if (spirv[1] > target.spirvVersion) return "SPIR-V version exceeds enabled device support";
@@ -588,6 +590,8 @@ std::string SpirvTargetRefusal(std::span<const std::uint32_t> spirv, const Shade
     }
     return {};
 }
+
+namespace {
 
 bool CreateComputePipeline(VkDevice device, PFN_vkCreateComputePipelines create, VkPipelineCache cache, VkShaderModule module, std::uint64_t spirvBytes, VkPipelineLayout layout, VkPipelineCreateFlags flags, VkPipelineShaderStageCreateFlags stageFlags, const VkSpecializationInfo* specialization, std::uint32_t subgroupSize, VkPipeline* pipeline, Graphics::PipelineCacheSynchronization* synchronization = nullptr) {
     VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
