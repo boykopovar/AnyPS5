@@ -24,9 +24,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <iostream>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -99,7 +101,7 @@ void ReleaseLoose(std::uint8_t* memory, std::size_t bytes) {
 
 class GuestBlock {
 public:
-    GuestBlock(bool looseTexels) : tableBytes(RoundUp(static_cast<std::size_t>(Records) * Stride)), texelBytes(RoundUp(static_cast<std::size_t>(Records + Spare) * TextureBytes)), total(tableBytes + (looseTexels ? 0u : texelBytes)) {
+    GuestBlock(bool looseTexels, std::uint32_t watchedTextures = 0u) : tableBytes(RoundUp(static_cast<std::size_t>(Records) * Stride)), texelBytes(RoundUp(static_cast<std::size_t>(Records + Spare) * TextureBytes)), total(tableBytes + (looseTexels ? RoundUp(static_cast<std::size_t>(watchedTextures) * TextureBytes) : texelBytes)), watched(watchedTextures) {
 #ifdef _WIN32
         block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(total, PageBytes));
         if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, total, PAGE_READWRITE, total);
@@ -142,12 +144,13 @@ public:
     }
 
     std::uint32_t* Table() const { return reinterpret_cast<std::uint32_t*>(block); }
-    float* Texels(std::uint32_t texture) const { return reinterpret_cast<float*>(texels + static_cast<std::size_t>(texture) * TextureBytes); }
+    float* Texels(std::uint32_t texture) const { return reinterpret_cast<float*>((texture < watched ? block + tableBytes : texels) + static_cast<std::size_t>(texture) * TextureBytes); }
 
 private:
     std::size_t tableBytes;
     std::size_t texelBytes;
     std::size_t total;
+    std::uint32_t watched;
     std::uint8_t* block = nullptr;
     std::uint8_t* loose = nullptr;
     std::uint8_t* texels = nullptr;
@@ -210,6 +213,7 @@ std::vector<std::uint32_t> Row(const float* texels) {
 struct Step {
     std::uint64_t compared;
     std::uint64_t used;
+    std::uint64_t skipped;
 };
 
 Step Sample(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t record, const float* expected, const std::string& what) {
@@ -218,15 +222,11 @@ Step Sample(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileRe
     const auto red = Dispatch(device, result, record, milliseconds);
     const auto after = AgcDriver::Graphics::ImageTableReuses();
     Require(red == Row(expected), "image table large: " + what + " sampled the wrong texels");
-    std::printf("image table large: %s: %.1f ms, %llu compared ahead, %llu used\n", what.c_str(), milliseconds, static_cast<unsigned long long>(after.precompared - before.precompared), static_cast<unsigned long long>(after.precompareUsed - before.precompareUsed));
-    return {after.precompared - before.precompared, after.precompareUsed - before.precompareUsed};
+    std::printf("image table large: %s: %.1f ms, %llu compared ahead, %llu used, %llu lookups skipped\n", what.c_str(), milliseconds, static_cast<unsigned long long>(after.precompared - before.precompared), static_cast<unsigned long long>(after.precompareUsed - before.precompareUsed), static_cast<unsigned long long>(after.lookupsSkipped - before.lookupsSkipped));
+    return {after.precompared - before.precompared, after.precompareUsed - before.precompareUsed, after.lookupsSkipped - before.lookupsSkipped};
 }
 
-void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose) {
-    AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoParallelTableCompare, !parallel);
-    const std::string mode = std::string(loose ? "outside the write watch" : "inside the write watch") + (parallel ? ", parallel compare" : ", sequential compare");
-    std::printf("image table large: %s\n", mode.c_str());
-    GuestBlock block(loose);
+ShaderRecompiler::RecompileResult SetUpTable(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     for (std::uint32_t texture = 0; texture < Records + Spare; ++texture) Fill(block, texture, 0.25f);
     for (std::uint32_t texture = 0; texture < Records; ++texture) {
         SetRecord(block, texture, texture);
@@ -238,7 +238,16 @@ void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose) {
     std::copy(keys.begin(), keys.end(), Srt.begin() + 4);
     const auto output = Buffer(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
     std::copy(output.begin(), output.end(), Srt.begin() + 8);
-    const auto result = Compile(device, block);
+    return Compile(device, block);
+}
+
+void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose, bool skip) {
+    AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoParallelTableCompare, !parallel);
+    AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoTableCompareSkip, !skip);
+    const std::string mode = std::string(loose ? "outside the write watch" : "inside the write watch") + (parallel ? ", parallel compare" : ", sequential compare") + (skip ? ", lookups skipped on a proof" : ", no skipped lookups");
+    std::printf("image table large: %s\n", mode.c_str());
+    GuestBlock block(loose);
+    const auto result = SetUpTable(device, block);
 
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto first = Sample(device, result, 5, block.Texels(5), "the first dispatch over the table");
@@ -246,14 +255,19 @@ void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose) {
     const auto second = Sample(device, result, 9, block.Texels(9), "the same table in the next epoch");
     if (!parallel) Require(first.used == 0u && second.used == 0u, "image table large: a parallel compare was used with the switch off");
     if (parallel && loose) Require(second.compared != 0u && second.used != 0u, "image table large: the next epoch's build over unwatched memory did not compare its entries ahead and use the results");
+    Require(first.skipped == 0u && second.skipped == 0u, "image table large: a build that resolved the table skipped lookups");
 
+    const bool skipping = parallel && loose && skip;
     const auto again = Sample(device, result, 11, block.Texels(11), "the same table in the same epoch");
-    if (parallel && loose) Require(again.compared != 0u && again.used != 0u, "image table large: the same-epoch build over unwatched memory did not compare its entries ahead and use the results");
+    if (skipping) Require(again.compared != 0u && again.skipped >= again.compared / 2u && again.used == 0u, "image table large: the reused table did not skip the lookups its compares proved");
+    else Require(again.skipped == 0u, "image table large: lookups were skipped with the skip off, the compare off or the memory watched");
 
     if (loose) {
         Fill(block, 21, 0.625f);
-        Sample(device, result, 21, block.Texels(21), "an entry the CPU wrote in the same epoch");
-        Sample(device, result, 22, block.Texels(22), "the table again after the same-epoch write");
+        const auto stale = Sample(device, result, 21, block.Texels(21), "an entry the CPU wrote in the same epoch");
+        if (skipping) Require(stale.skipped + 1u == again.skipped, "image table large: the skip did not leave exactly the written entry to a full lookup");
+        const auto renewed = Sample(device, result, 22, block.Texels(22), "the table again after the same-epoch write");
+        if (skipping) Require(renewed.skipped == again.skipped, "image table large: the written entry was not skipped again after its lookup");
         Sample(device, result, 21, block.Texels(21), "the written entry once more");
     }
 
@@ -276,6 +290,62 @@ void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose) {
     Sample(device, changed, 47, block.Texels(47), "the other written entry");
 }
 
+Step SampleOnQueue(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t record, const float* expected, const std::string& what) {
+    Step step{};
+    std::exception_ptr failure;
+    std::thread queue([&] {
+        try {
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            step = Sample(device, result, record, expected, what);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    });
+    queue.join();
+    if (failure) std::rethrow_exception(failure);
+    return step;
+}
+
+void RunMixed(AgcDriver::VulkanDevice& device, bool skip) {
+    constexpr std::uint32_t Watched = 64u;
+    AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoParallelTableCompare, false);
+    AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoTableCompareSkip, !skip);
+    std::printf("image table large: watched and unwatched entries in one table used from other queues, %s\n", skip ? "lookups skipped on a proof" : "no skipped lookups");
+    GuestBlock block(true, Watched);
+    const auto result = SetUpTable(device, block);
+
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Sample(device, result, 100, block.Texels(100), "the first dispatch over the mixed table");
+    const auto shared = SampleOnQueue(device, result, 101, block.Texels(101), "the mixed table on another queue");
+    Require(shared.compared != 0u, "image table large: another queue did not compare the unwatched entries of the mixed table");
+    if (skip) Require(shared.skipped == shared.compared && shared.used == 0u, "image table large: another queue did not skip the lookups its own compares proved");
+    else Require(shared.skipped == 0u && shared.used != 0u, "image table large: another queue skipped lookups with the skip off");
+
+    Fill(block, 200, 0.625f);
+    const auto unwatched = SampleOnQueue(device, result, 200, block.Texels(200), "an unwatched entry the CPU wrote before another queue");
+    if (skip) Require(unwatched.skipped + 1u == shared.skipped, "image table large: another queue did not leave exactly the written entry to a full lookup");
+
+    Fill(block, 7, 0.75f);
+    const auto watched = SampleOnQueue(device, result, 7, block.Texels(7), "a watched entry the CPU wrote before another queue");
+    Require(watched.skipped == 0u, "image table large: a table was reused after the CPU wrote one of its watched entries");
+    if (!skip) return;
+
+    const auto settled = SampleOnQueue(device, result, 102, block.Texels(102), "the rebuilt mixed table on another queue");
+    Require(settled.skipped == shared.skipped, "image table large: the rebuilt mixed table did not skip its unwatched entries");
+    auto* elsewhere = AllocateLoose(PageBytes);
+    Require(elsewhere != nullptr, "image table large: cannot allocate memory outside the table");
+    GuestAllocations::Mutation().Add(elsewhere, PageBytes, true, true, true);
+    const auto disjoint = SampleOnQueue(device, result, 103, block.Texels(103), "the mixed table after a mapping change elsewhere");
+    auto* page = reinterpret_cast<std::uint8_t*>(AddressOf(block.Texels(Records / 2u)) / PageBytes * PageBytes);
+    GuestAllocations::Mutation().Add(page, PageBytes, true, true, true);
+    const auto remapped = SampleOnQueue(device, result, 104, block.Texels(104), "the mixed table after a mapping change over an unwatched entry");
+    GuestAllocations::Mutation().Remove(page);
+    GuestAllocations::Mutation().Remove(elsewhere);
+    ReleaseLoose(elsewhere, PageBytes);
+    Require(disjoint.skipped == settled.skipped, "image table large: a mapping change outside the table stopped the skip");
+    Require(remapped.skipped == 0u, "image table large: a lookup was skipped after a mapping change over its entry");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -289,9 +359,14 @@ int main(int argc, char** argv) {
             return VulkanTestSkipped;
         }
         for (const bool loose : {false, true}) {
-            for (const bool parallel : {true, false}) Run(*device, parallel, loose);
+            Run(*device, true, loose, true);
+            Run(*device, true, loose, false);
+            Run(*device, false, loose, true);
         }
+        RunMixed(*device, true);
+        RunMixed(*device, false);
         AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoParallelTableCompare, false);
+        AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoTableCompareSkip, false);
         std::puts("image table large tests passed");
         return 0;
     } catch (const std::exception& error) {

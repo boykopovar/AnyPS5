@@ -31,11 +31,11 @@ std::int64_t DescriptorPosition(std::FILE* native) {
 #endif
 }
 
-void SeekDescriptor(std::FILE* native, std::int64_t position) {
+bool SeekDescriptor(std::FILE* native, std::int64_t position) {
 #ifdef _WIN32
-    ::_lseeki64(::_fileno(native), position, SEEK_SET);
+    return ::_lseeki64(::_fileno(native), position, SEEK_SET) >= 0;
 #else
-    ::fseeko(native, static_cast<off_t>(position), SEEK_SET);
+    return ::fseeko(native, static_cast<off_t>(position), SEEK_SET) == 0;
 #endif
 }
 
@@ -59,6 +59,7 @@ extern "C" int APS5_VABI fpurge_nid_postfix(FileStream* stream) {
         }
     }
     stream->ClearPushback();
+    bool synchronized = true;
 #ifdef _WIN32
     stream->DropPushbackBuffer();
     auto* state = reinterpret_cast<UcrtStreamState*>(native);
@@ -66,19 +67,23 @@ extern "C" int APS5_VABI fpurge_nid_postfix(FileStream* stream) {
     state->count = 0;
 #elif defined(__linux__)
     if (resume < 0) ::__fpurge(native);
+    else synchronized = SeekDescriptor(native, resume) && std::fflush(native) == 0;
 #else
     if (resume < 0 && ::fpurge(native) != 0) return -1;
 #endif
+    const int syncError = errno;
     std::size_t restored = 0;
-    if (resume >= 0) {
+    if (resume >= 0 && synchronized) {
+#if !defined(__linux__)
         SeekDescriptor(native, resume);
+#endif
         for (const char byte : kept) {
             if (stream->PushBack(static_cast<unsigned char>(byte)) == EOF) break;
             ++restored;
         }
     }
-    const bool complete = restored == kept.size();
-    const int restoreError = errno;
+    const bool complete = synchronized && restored == kept.size();
+    const int restoreError = synchronized ? errno : syncError;
     kept.resize(restored);
     stream->GuestState().position = stream->GuestState().buffer;
     stream->RefreshUnlockedStatus();

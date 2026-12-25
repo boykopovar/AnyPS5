@@ -66,6 +66,7 @@ void addressTableKeyTests() {
     Require(AddressTableKey(written, own) != plain && AddressTableKey(written, own) != AddressTableKey(otherWritten, own), "BDA table keys of builds that differ only in their written ranges are equal");
     Require(AddressTableKey({}, moved) != plain, "BDA table keys of builds whose own region moved are equal");
     Require(AddressTableKey(ownAsWrites, {}) != plain, "written ranges and own regions with the same words give one BDA table key");
+    Require(AddressTableKey(written, {}, true) != AddressTableKey(written, {}), "BDA table keys of builds that differ only in storing through addresses are equal");
 }
 
 void snapshotTableTests(const Context& context, const BdaTestAccess& access) {
@@ -6385,8 +6386,64 @@ void RunHostImportIdleTests(const Context& context) {
     std::cout << "host imports unused for the idle time are released and imported again when used\n";
 }
 
+void atomicBufferPhaseTests(const Context& context) {
+    constexpr std::uint32_t QwordBytes = GuestBufferMemory::WidestAtomicBytes;
+    constexpr std::size_t ViewBytes = 32;
+    auto dwordOffsets = context;
+    dwordOffsets.limits.minStorageBufferOffsetAlignment = GuestBufferMemory::DwordBytes;
+    alignas(64) std::array<std::uint32_t, 16> guest{};
+    const auto address = reinterpret_cast<std::uintptr_t>(guest.data());
+    for (const auto lowest : {address, address + GuestBufferMemory::DwordBytes}) {
+        for (const auto base : {address + GuestBufferMemory::DwordBytes, address + QwordBytes}) {
+            GuestBufferMemory memory(dwordOffsets);
+            memory.AddWritable(lowest, ViewBytes);
+            memory.AddWritable(base, ViewBytes, true);
+            memory.Upload(false);
+            std::uint32_t adjustment = 0;
+            const auto view = memory.Descriptor(base, ViewBytes, adjustment, QwordBytes);
+            Require(view.offset % QwordBytes == 0, "a buffer with atomics is bound off a 64-bit element");
+            Require(adjustment == base % QwordBytes, "a buffer with atomics is adjusted by " + std::to_string(adjustment) + " bytes, its guest base lies " + std::to_string(base % QwordBytes) + " bytes past a 64-bit element");
+        }
+    }
+    for (const auto headroom : {std::uint32_t{0}, GuestBufferMemory::DwordBytes}) {
+        auto limited = dwordOffsets;
+        limited.limits.maxStorageBufferRange = ViewBytes + headroom;
+        GuestBufferMemory memory(limited);
+        memory.AddWritable(address, ViewBytes);
+        memory.AddWritable(address + GuestBufferMemory::DwordBytes, ViewBytes, true);
+        memory.Upload(false);
+        std::uint32_t adjustment = 0;
+        const auto view = memory.Descriptor(address + GuestBufferMemory::DwordBytes, ViewBytes, adjustment, QwordBytes);
+        Require(adjustment == headroom, "a buffer with atomics whose size leaves " + std::to_string(headroom) + " bytes to the device's range limit is adjusted by " + std::to_string(adjustment) + " bytes");
+        Require(view.range == ViewBytes + adjustment, "a buffer with atomics near the device's range limit is bound with " + std::to_string(view.range) + " bytes");
+    }
+    for (const auto headroom : {std::uint32_t{0}, GuestBufferMemory::DwordBytes}) {
+        for (const bool secondView : {false, true}) {
+            auto qwordOffsets = context;
+            qwordOffsets.limits.minStorageBufferOffsetAlignment = QwordBytes;
+            qwordOffsets.limits.maxStorageBufferRange = ViewBytes + headroom;
+            GuestBufferMemory memory(qwordOffsets);
+            const auto base = address + GuestBufferMemory::DwordBytes;
+            memory.AddWritable(base, ViewBytes, true);
+            if (secondView) memory.AddWritable(base, QwordBytes);
+            memory.Upload(false);
+            std::uint32_t adjustment = 0;
+            const auto view = memory.Descriptor(base, ViewBytes, adjustment, QwordBytes);
+            Require(adjustment == headroom && view.range == ViewBytes + headroom, "a lone buffer with atomics whose size leaves " + std::to_string(headroom) + " bytes to the device's range limit is bound with " + std::to_string(view.range) + " bytes, " + std::to_string(adjustment) + " of them below its base");
+        }
+    }
+    GuestBufferMemory memory(dwordOffsets);
+    memory.AddSnapshot({address, std::as_bytes(std::span(guest)).first(GuestBufferMemory::DwordBytes)});
+    memory.AddWritable(address + GuestBufferMemory::DwordBytes, ViewBytes, true);
+    memory.Upload(false);
+    std::uint32_t adjustment = 0;
+    static_cast<void>(memory.Descriptor(address, GuestBufferMemory::DwordBytes, adjustment));
+    Require(adjustment == 0, "a snapshot below a buffer with atomics lost its own region");
+}
+
 void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     faultSlotTests(context, access);
+    atomicBufferPhaseTests(context);
     alignas(64) std::array<std::uint32_t, 16> guest{};
     guest[0] = 123;
     const auto address = reinterpret_cast<std::uintptr_t>(guest.data());

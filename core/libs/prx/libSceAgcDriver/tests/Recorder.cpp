@@ -43,6 +43,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/Shutdown.hpp"
+#include "prx/libc/include/general/ThreadName.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "tests/TemporaryFile.hpp"
 #include "ResidentPresent.hpp"
@@ -78,6 +79,7 @@
 #include <psapi.h>
 #else
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -107,6 +109,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -2722,8 +2725,30 @@ void unlandedOwnStoreWaitTests(Recorder& recorder) {
     memory[16] = 0x101;
     recorder.NoteLabel(at(16), lowAndHighBit, 216, consumer);
     Require(passes(waitPacket(&memory[16], 0x101, ~0u), consumer), "an own store of the value memory already holds held the wait");
+    alignas(8) static volatile std::uint32_t block[24]{};
+    const auto inBlock = [](std::size_t word) { return reinterpret_cast<std::uint64_t>(&block[word]); };
+    std::array<std::byte, sizeof(block)> blockReset{};
+    static_assert(sizeof(blockReset) > Recorder::LabelTableBytes);
+    for (auto& word : block) word = 1;
+    recorder.NoteLabel(inBlock(0), blockReset, 217, consumer);
+    Require(!passes(waitPacket(&block[2], 1, ~0u), consumer), "a wait passed on memory its own queue's unlanded large store changes");
+    Require(!passes(waitPacket64(&block[22], 0x100000001ull, ~0ull), consumer), "an 8-byte wait passed on memory the end of its own queue's unlanded large store changes");
+    Require(ownMask(inBlock(2), 4, producer) == 0 && passes(waitPacket(&block[2], 1, ~0u), producer), "another queue's unlanded large store held a wait as its own");
+    recorder.NoteLabel(inBlock(2), one, 218, producer);
+    Require(passes(waitPacket(&block[2], 1, ~0u), consumer), "a later store of another queue inside an own large store did not release the wait");
+    TagGpuLockThread(producer);
+    Recorder::NoteQueuedLabel(inBlock(4), one, 219, producer);
+    TagGpuLockThread(tag);
+    Require(passes(waitPacket(&block[4], 1, ~0u), consumer), "a newer queued store of another queue inside an own large store did not release the wait");
+    Recorder::ForgetQueuedLabels();
+    recorder.NotePendingWrite(inBlock(6), 4);
+    Require(ownMask(inBlock(6), 4, consumer) == 0, "an overwritten own large store is reported");
+    recorder.NoteLabel(inBlock(0), blockReset, 220, consumer);
+    recorder.NoteLabel(inBlock(0), blockReset, 221, producer);
+    Require(passes(waitPacket(&block[8], 1, ~0u), consumer), "an own large store another queue's newer large store replaced held the wait");
     recorder.Sync();
     Require(passes(waitPacket(&memory[0], 1, ~0u), consumer) && passes(waitPacket64(&memory[6], 1, ~0ull), consumer) && passes(waitPacket64(&memory[10], 1, ~0ull), consumer), "an own store held a wait after its batch was reaped");
+    Require(passes(waitPacket(&block[10], 1, ~0u), consumer), "an own large store held a wait after its batch was reaped");
 }
 
 void largeLabelTests(Recorder& recorder) {
@@ -10732,6 +10757,21 @@ bool PageInaccessible(const void* page) {
 }
 #endif
 
+bool onReadTrapThread() {
+#ifdef _WIN32
+    using GetThreadDescriptionFunction = HRESULT(WINAPI*)(HANDLE, PWSTR*);
+    static const auto getThreadDescription = ThreadName::Resolve<GetThreadDescriptionFunction>("GetThreadDescription");
+    PWSTR description = nullptr;
+    if (getThreadDescription == nullptr || FAILED(getThreadDescription(GetCurrentThread(), &description)) || description == nullptr) return false;
+    const bool matches = std::wstring_view(description) == L"read traps";
+    LocalFree(description);
+    return matches;
+#else
+    std::array<char, 64> name{};
+    return pthread_getname_np(pthread_self(), name.data(), name.size()) == 0 && std::string_view(name.data()).find("read traps") != std::string_view::npos;
+#endif
+}
+
 bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
     using namespace AgcDriver::GuestMemory;
     constexpr std::size_t unit = 65536;
@@ -10904,16 +10944,42 @@ bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
 
         rewrite(0x5e);
         StorageTexture::StoreReadbackBeforeLabel("readback before label");
-        std::thread flusher([&] { static_cast<void>(StorageTexture::FlushPending(resource.baseAddress, static_cast<std::size_t>(layout.guestBytes), nullptr, "memory access", PublishScope::None)); });
-        while (StorageTexture::AnyPending()) std::this_thread::yield();
-        Require(PageInaccessible(memory + offset), "a trapped image taken for a store gave back its pages before the store");
+        static thread_local std::atomic<bool>* blockedFlag = nullptr;
+        static std::atomic<bool> resolverBlocked{false};
+        resolverBlocked.store(false, std::memory_order_relaxed);
+        std::atomic<bool> flusherBlocked{false};
+        const auto blockedWithin = [](const std::atomic<bool>& blocked) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (!blocked.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+            return blocked.load(std::memory_order_acquire);
+        };
+        SetGpuMutexBlockHookForTest(+[] {
+            if (blockedFlag != nullptr) {
+                blockedFlag->store(true, std::memory_order_release);
+                return;
+            }
+            if (onReadTrapThread()) resolverBlocked.store(true, std::memory_order_release);
+        });
+        std::thread flusher([&] {
+            blockedFlag = &flusherBlocked;
+            static_cast<void>(StorageTexture::FlushPending(resource.baseAddress, static_cast<std::size_t>(layout.guestBytes), nullptr, "memory access", PublishScope::None));
+        });
+        const bool flusherWaited = blockedWithin(flusherBlocked);
+        const bool trapped = flusherWaited && PageInaccessible(memory + offset);
         bool fresh = false;
-        std::thread waiting([&] { fresh = holds(0x5e); });
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::thread waiting;
+        if (trapped) {
+            waiting = std::thread([&] { fresh = holds(0x5e); });
+        }
+        const bool readerWaited = trapped && blockedWithin(resolverBlocked);
+        SetGpuMutexBlockHookForTest(nullptr);
         GpuMutex().unlock();
         flusher.join();
-        waiting.join();
+        if (waiting.joinable()) waiting.join();
         GpuMutex().lock();
+        Require(flusherWaited, "the store of a trapped image never waited for the GPU mutex the test holds");
+        Require(trapped, "a trapped image waiting for its store gave back its pages before the store");
+        Require(readerWaited, "the read traps resolver never waited for the trapped image's store behind the GPU mutex");
         Require(fresh, "a read while a trapped image waited for its store did not see the stored results");
 
         rewrite(0x81);
