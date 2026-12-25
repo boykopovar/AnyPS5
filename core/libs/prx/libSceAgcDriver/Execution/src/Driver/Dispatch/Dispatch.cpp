@@ -499,6 +499,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                     if (resolvedAhead().empty()) gateOpened() = true;
                     return;
                 }
+                if (const auto after = Graphics::HtileHiZPatchAfter(localDevice->graphicsContext(), *patch)) htileMask = *after;
             }
         }
         if (DrawPipeline::Active() && !pipelineCandidate) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "not_candidate");
@@ -1037,7 +1038,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         bool queued = plain;
         drainSite = "item_not_plain";
         if (queued && lateItem) {
-            queued = std::none_of(captured.begin(), captured.end(), [](const auto& region) { return DrawPipeline::Queue0().Overlaps(region.guestAddress, region.bytes.size()); });
+            queued = std::all_of(captured.begin(), captured.end(), [](const auto& region) { return DrawPipeline::Queue0().LeavesBytes(region.guestAddress, region.bytes); });
             if (!queued) NoteItemFallback(ItemFallback::Reads);
             if (!queued) drainSite = "item_reads_queued";
         } else if (!plain) {
