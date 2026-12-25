@@ -2725,8 +2725,30 @@ void unlandedOwnStoreWaitTests(Recorder& recorder) {
     memory[16] = 0x101;
     recorder.NoteLabel(at(16), lowAndHighBit, 216, consumer);
     Require(passes(waitPacket(&memory[16], 0x101, ~0u), consumer), "an own store of the value memory already holds held the wait");
+    alignas(8) static volatile std::uint32_t block[24]{};
+    const auto inBlock = [](std::size_t word) { return reinterpret_cast<std::uint64_t>(&block[word]); };
+    std::array<std::byte, sizeof(block)> blockReset{};
+    static_assert(sizeof(blockReset) > Recorder::LabelTableBytes);
+    for (auto& word : block) word = 1;
+    recorder.NoteLabel(inBlock(0), blockReset, 217, consumer);
+    Require(!passes(waitPacket(&block[2], 1, ~0u), consumer), "a wait passed on memory its own queue's unlanded large store changes");
+    Require(!passes(waitPacket64(&block[22], 0x100000001ull, ~0ull), consumer), "an 8-byte wait passed on memory the end of its own queue's unlanded large store changes");
+    Require(ownMask(inBlock(2), 4, producer) == 0 && passes(waitPacket(&block[2], 1, ~0u), producer), "another queue's unlanded large store held a wait as its own");
+    recorder.NoteLabel(inBlock(2), one, 218, producer);
+    Require(passes(waitPacket(&block[2], 1, ~0u), consumer), "a later store of another queue inside an own large store did not release the wait");
+    TagGpuLockThread(producer);
+    Recorder::NoteQueuedLabel(inBlock(4), one, 219, producer);
+    TagGpuLockThread(tag);
+    Require(passes(waitPacket(&block[4], 1, ~0u), consumer), "a newer queued store of another queue inside an own large store did not release the wait");
+    Recorder::ForgetQueuedLabels();
+    recorder.NotePendingWrite(inBlock(6), 4);
+    Require(ownMask(inBlock(6), 4, consumer) == 0, "an overwritten own large store is reported");
+    recorder.NoteLabel(inBlock(0), blockReset, 220, consumer);
+    recorder.NoteLabel(inBlock(0), blockReset, 221, producer);
+    Require(passes(waitPacket(&block[8], 1, ~0u), consumer), "an own large store another queue's newer large store replaced held the wait");
     recorder.Sync();
     Require(passes(waitPacket(&memory[0], 1, ~0u), consumer) && passes(waitPacket64(&memory[6], 1, ~0ull), consumer) && passes(waitPacket64(&memory[10], 1, ~0ull), consumer), "an own store held a wait after its batch was reaped");
+    Require(passes(waitPacket(&block[10], 1, ~0u), consumer), "an own large store held a wait after its batch was reaped");
 }
 
 void largeLabelTests(Recorder& recorder) {
@@ -6843,6 +6865,43 @@ bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
     Require(buildInPlace(1024, true, 0, 32), "a dispatch touching 32 KiB of a read and written 12 MiB raw element staged all of it");
     Require(buildInPlace((12u << 20u) / 32u, true, 0, 0), "a raw element without an access extent was staged");
     Require(std::all_of(static_cast<const std::byte*>(block), static_cast<const std::byte*>(block) + bytes, [](std::byte value) { return value == std::byte{0x11}; }), "a staged copy-back changed the guest bytes");
+    if (std::getenv("APS5_NO_CHANGED_COPY_BACK") == nullptr && (context.pushDescriptors || context.bufferDeviceAddress)) {
+        const auto element = address + 4096;
+        constexpr std::size_t elementBytes = 1u << 20u;
+        const auto word = [&](std::size_t index) { return std::atomic_ref<std::uint32_t>(reinterpret_cast<std::uint32_t*>(element)[index]); };
+        ClearResidentRanges(context.device);
+        GuestBufferMemory memory(context);
+        memory.AllowDeviceStaging();
+        memory.AddWritable(element, elementBytes, false, false);
+        memory.UploadPrepare(false);
+        const auto refusedBefore = StagingShadowsRefused();
+        SetDeviceLocalFullForTests(true);
+        try {
+            memory.UploadFinish(false);
+        } catch (...) {
+            SetDeviceLocalFullForTests(false);
+            throw;
+        }
+        SetDeviceLocalFullForTests(false);
+        Require(memory.InPlaceReads().empty(), "a written 1 MiB element was bound in place when device-local memory filled after its staging shadow was made");
+        Require(StagingShadowsRefused() > refusedBefore, "full device-local memory did not refuse the copy-back snapshot of a staged 1 MiB element");
+        std::uint32_t adjustment = 0;
+        const auto view = memory.Descriptor(element, elementBytes, adjustment);
+        const auto commands = recorder.Commands();
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, view.buffer, view.offset + adjustment + 0x4000u, 0x1000u, 0x22222222u);
+        recorder.Sync();
+        word(1).store(0x33333333u, std::memory_order_release);
+        if (AgcDriver::GuestMemory::CollectEpoch() != 0u) AgcDriver::GuestMemory::BumpCollectEpoch();
+        memory.RecordCopyBacks(recorder);
+        recorder.Sync();
+        memory.MarkDirectWrites(recorder);
+        memory.WriteBack();
+        Require(word(0x1000).load(std::memory_order_acquire) == 0x22222222u && word(0x13ff).load(std::memory_order_acquire) == 0x22222222u, "a staged element without room in device-local memory for its copy-back snapshot lost what the GPU stored");
+        if (std::getenv("APS5_CHANGED_COPY_ALWAYS") == nullptr) Require(word(1).load(std::memory_order_acquire) == 0x33333333u, "a staged element without room in device-local memory for its copy-back snapshot rolled back a CPU store made between its copy-in and its copy-back");
+        else Require(word(1).load(std::memory_order_acquire) == 0x11111111u, "with APS5_CHANGED_COPY_ALWAYS a staged element without room in device-local memory for its copy-back snapshot kept a CPU store instead of storing its copy-in");
+        Require(word(0).load(std::memory_order_acquire) == 0x11111111u && word(0x1400).load(std::memory_order_acquire) == 0x11111111u, "a staged element without room in device-local memory for its copy-back snapshot changed bytes nobody stored");
+    }
     {
         GuestAllocations::Mutation mutation;
         mutation.Remove(block);

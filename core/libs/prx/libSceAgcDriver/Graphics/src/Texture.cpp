@@ -7937,7 +7937,7 @@ std::uint64_t StorageTexture::PublishIntoMirror(const MirrorTarget& target, std:
         const auto unitEnd = unitBegin + layerBytes(layer);
         layers[layer] = std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return range.first < unitEnd && unitBegin < range.second; });
     }
-    const auto* storedLayers = trackedLayers == arrayLayers && trackedLayers > 1 ? &layers : nullptr;
+    const auto* storedLayers = !blockUnits && trackedLayers == arrayLayers && trackedLayers > 1 ? &layers : nullptr;
     const auto hullBegin = ranges.front().first;
     const auto hullEnd = ranges.back().second;
     std::uint64_t publishedBytes = 0;
