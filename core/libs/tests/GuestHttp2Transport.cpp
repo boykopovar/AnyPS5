@@ -2522,6 +2522,32 @@ void AsyncWithoutQueue(int ssl) {
     Require(server.Negotiated(), "queueless async h2 ALPN");
 }
 
+void AsyncUnregisteredEvent(int ssl) {
+    std::fprintf(stderr, "HTTP2 async unregistered event scenario\n");
+    Server server(Mode::Normal, "/another", 302, "localhost");
+    Client client(ssl);
+    Require(sceHttp2SslEnableOption(client.tmpl, 0x4) == 0, "verify unregistered event host name");
+    client.Create(server.Url("localhost"));
+    KernelEqueue eq = 0;
+    Require(sceKernelCreateEqueue(&eq, "http2-async") == 0, "unregistered event equeue");
+    int tag = 0;
+    Http2AsyncOption option{};
+    option.equeue = eq;
+    option.user_event_id = client.request;
+    option.user_data = &tag;
+    Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, &option, nullptr) == 0, "unregistered event send submission");
+    Http2AsyncResult result{};
+    Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0, "unregistered event send completion");
+    Require(result.req_id == client.request && result.result == 0 && result.event_type == 0, "unregistered event send result");
+    std::array<char, 64> buffer{};
+    Require(sceHttp2ReadDataAsync(client.request, buffer.data(), buffer.size(), &option, nullptr) == 0, "unregistered event read submission");
+    Http2AsyncResult readResult{};
+    Require(sceHttp2WaitAsync(client.request, &readResult, nullptr, nullptr) == 0, "unregistered event read completion");
+    Require(readResult.req_id == client.request && readResult.result == 13 && readResult.event_type == 1, "unregistered event read result");
+    server.Join();
+    Require(sceKernelDeleteEqueue(eq) == 0, "delete unregistered event equeue");
+}
+
 struct AsyncQueue {
     KernelEqueue eq = 0;
     int tag = 0;
@@ -3916,6 +3942,7 @@ int main(int argc, char** argv) {
         Async(ssl);
         AsyncWithoutQueue(ssl);
         AsyncOptionalArguments(ssl);
+        AsyncUnregisteredEvent(ssl);
         AsyncBlockingWait(ssl);
         AsyncOverallDeadline(ssl);
         AsyncDelete(ssl, false);
