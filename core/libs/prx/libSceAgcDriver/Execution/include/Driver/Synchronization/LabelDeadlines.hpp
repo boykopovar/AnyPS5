@@ -2,11 +2,15 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_DRIVER_SYNCHRONIZATION_LABELDEADLINES_HPP
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <string_view>
 
 namespace AgcDriver::DriverDetail {
+
+inline constexpr std::chrono::microseconds DefaultLabelIdle{4000};
 
 struct LabelDeadlines {
     std::chrono::microseconds waiter;
@@ -33,8 +37,25 @@ inline LabelDeadlines ReadLabelDeadlines(const char* flushUs, const char* idleUs
     };
 
     const int waiter = parse(flushUs, batchSubmit ? 100 : 250);
-    const int idle = parse(idleUs, waiter);
+    const int idle = parse(idleUs, static_cast<int>(DefaultLabelIdle.count()));
     return {std::chrono::microseconds(waiter), std::chrono::microseconds(std::max(waiter, idle))};
+}
+
+inline std::atomic<std::uint32_t> activeLabelWaiters{0};
+
+struct ActiveLabelWaiter {
+    ActiveLabelWaiter() { activeLabelWaiters.fetch_add(1u, std::memory_order_relaxed); }
+    ~ActiveLabelWaiter() { activeLabelWaiters.fetch_sub(1u, std::memory_order_relaxed); }
+    ActiveLabelWaiter(const ActiveLabelWaiter&) = delete;
+    ActiveLabelWaiter& operator=(const ActiveLabelWaiter&) = delete;
+};
+
+inline std::uint32_t ActiveLabelWaiterCount() {
+    return activeLabelWaiters.load(std::memory_order_relaxed);
+}
+
+inline std::chrono::microseconds EffectiveLabelIdleDeadline(const LabelDeadlines& deadlines) {
+    return ActiveLabelWaiterCount() != 0 ? deadlines.waiter : deadlines.idle;
 }
 
 }
