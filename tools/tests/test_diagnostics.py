@@ -41,6 +41,15 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertIn("gui", engine.capabilities()["unavailable"])
         self.assertIn("tools", self.cli("list", "--additional"))
 
+    def test_readiness(self):
+        out = self.folder / "unused"
+        args = ["readiness", "--exe", sys.executable, "--timeout", "1", "--output", out]
+        self.assertTrue(self.cli(*args)["warnings"])
+        self.assertFalse(out.exists())
+        out.mkdir()
+        self.cli(*args, code=3)
+        self.assertTrue(self.cli("guide", "performance", "--input", self.trace)["coverage_advice"])
+
     def test_guide_workflows(self):
         import diagnostics
         topics = self.cli("guide", "--compact")["topics"]
@@ -351,6 +360,22 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(len(self.cli("findings", path, "--severity", "high")["findings"]), 1)
         self.assertTrue(self.cli("compare", FIXTURES / "stop-none.json", path)["comparisons"][0]["new"])
 
+    def test_summary_findings_keep_most_called_functions(self):
+        data = json.loads((FIXTURES / "stop-missing-function.json").read_text(encoding="utf8"))
+        data["missing"]["functions"] = [
+            {"library": "libSceAudioOut", "name": "sceAudioOutOpen", "calls": 2},
+            {"library": "libSceVideoOut", "name": "sceVideoOutGetResolutionStatus", "calls": 3},
+            {"library": "libSceGnmDriver", "name": "sceGnmDrawIndexAuto", "calls": 500},
+            {"library": "libSceNpCommon", "name": "sceNpCommonFoo", "calls": 7},
+            {"library": "libSceNpTrophy", "name": "sceNpTrophyCreateContext", "calls": 1},
+        ]
+        path = self.folder / "report.json"
+        path.write_text(json.dumps(data), encoding="utf8")
+        summary = self.cli("summary", path)
+        self.assertEqual([item["subject"] for item in summary["findings"]][1:], [
+            "libSceGnmDriver!sceGnmDrawIndexAuto", "libSceNpCommon!sceNpCommonFoo"])
+        self.assertEqual(summary["omitted"], {"/findings": 3})
+
     def test_timeline_thread_filter_preserves_capture_window(self):
         events = [
             {"ph": "M", "tid": 1, "name": "thread_name", "args": {"name": "worker"}},
@@ -615,8 +640,12 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
         window = diagnostics_gui.Window(root)
         root.clipboard_clear = mock.Mock()
         root.clipboard_append = mock.Mock()
-        for action in ("startup", "analyze", "summary"):
+        for action in ("startup", "analyze", "summary", "show_guide", "run_guide_step"):
             window.path.set(str(self.trace))
+            if action == "analyze":
+                window.full.set(True)
+            if action == "summary":
+                self.assertEqual(window.analyzed, (str(self.trace), window.budget()))
             if action != "startup":
                 getattr(window, action)()
             deadline = time.monotonic() + 60
@@ -624,6 +653,18 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
                 root.update()
                 time.sleep(.02)
             self.assertIsNone(window.child)
+        self.assertEqual(window.tabs.index("current"), 2)
+        self.assertIn(window.step.get(), window.details.get("1.0", "end"))
+        self.assertIn("investigations", window.guide.get("1.0", "end"))
+        with mock.patch.object(window, "start") as start:
+            window.run_guide_step()
+            start.assert_called_once_with("analyze", str(self.trace), "--section", window.step.get())
+            window.path.set("different")
+            window.run_guide_step()
+            self.assertEqual(start.call_count, 1)
+            window.path.set(str(self.trace))
+        self.assertIn("errors_omitted", window.guide.get("1.0", "end"))
+        self.assertIn("advice_omitted", window.guide.get("1.0", "end"))
         window.tabs.select(0)
         window.copy_row()
         root.clipboard_append.assert_called_once()

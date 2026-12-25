@@ -34,6 +34,20 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_depth_plane_cpu_store_after_idle_flush PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_driver_depth_plane_first_read_of_untouched_planes COMMAND agc_driver_depth_plane_partial_store_tests --first-read-of-untouched-planes)
+    set_tests_properties(agc_driver_depth_plane_first_read_of_untouched_planes PROPERTIES
+            ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_HOST_IMPORT=1" TIMEOUT 30 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_depth_plane_first_read_of_untouched_planes PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_test(NAME agc_driver_depth_plane_first_read_of_untouched_cleared_depth COMMAND agc_driver_depth_plane_partial_store_tests --first-read-of-untouched-cleared-depth)
+    set_tests_properties(agc_driver_depth_plane_first_read_of_untouched_cleared_depth PROPERTIES
+            ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_HOST_IMPORT=1" TIMEOUT 30 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_depth_plane_first_read_of_untouched_cleared_depth PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_driver_depth_plane_unmapped_plane COMMAND agc_driver_depth_plane_partial_store_tests --unmapped-plane)
     set_tests_properties(agc_driver_depth_plane_unmapped_plane PROPERTIES
             ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" TIMEOUT 30 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")

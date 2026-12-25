@@ -99,6 +99,10 @@ const void* ApplicationProcessParameters_nid_no_patch() {
         for (std::uint16_t index = 0; index < image->dlpi_phnum; ++index) {
             const auto& header = image->dlpi_phdr[index];
             if (header.p_type != 0x61000001) continue;
+            if (result.parameters == nullptr && header.p_filesz == 0 && header.p_memsz == 0) {
+                result.parameters = ApplicationEmptyProcessParameters_nid_no_patch();
+                continue;
+            }
             if (result.parameters != nullptr || header.p_filesz < 0x40) {
                 result.invalid = true;
                 return 1;
