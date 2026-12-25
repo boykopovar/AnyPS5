@@ -1517,7 +1517,7 @@ std::uint32_t EmitRuntimeBufferLoad(SpirvValueEmitContext& context, const IrValu
             std::array<std::uint32_t, 4> values{};
             for (std::uint32_t component = 0; component < components; ++component) {
                 const auto access = spanRead ? spanAddresses[component] : addressWithContext(context, instruction, resource, prepared, component * 4u, memory.dataBits / 8u);
-                values[component] = memory.gpuDescriptor ? EmitValueOrZeroIfCondition(state, access.inBounds, [&] { return readBuffer(context, instruction, access.guest, memory.dataBits); })
+                values[component] = memory.gpuDescriptor ? (memory.dataBits == 32u ? EmitBdaGuardedDwordRead(context, instruction, access.guest, access.inBounds) : EmitValueOrZeroIfCondition(state, access.inBounds, [&] { return readBuffer(context, instruction, access.guest, memory.dataBits); }))
                                                          : memory.dataBits == 16u ? readBufferHalf(context, instruction, access.guest, access.inBounds)
                                                                                   : readBuffer(context, instruction, access.guest, memory.dataBits, access.inBounds);
             }
