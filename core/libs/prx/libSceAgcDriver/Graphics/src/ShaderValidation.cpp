@@ -118,9 +118,9 @@ struct Module {
             Require(input == (stage == Stage::TessellationEvaluation), "invalid tessellation level direction");
             return;
         }
-        if (stage == Stage::Geometry && value == spv::BuiltInClipDistance && input) {
+        if (stage == Stage::Geometry && (value == spv::BuiltInClipDistance || value == spv::BuiltInCullDistance) && input) {
             const auto signature = Signature(type);
-            Require(signature.size() == 6 && signature.starts_with("f32[") && signature[4] >= '1' && signature[4] <= '8' && signature[5] == ']', "invalid geometry clip distance input");
+            Require(signature.size() == 6 && signature.starts_with("f32[") && signature[4] >= '1' && signature[4] <= '8' && signature[5] == ']', "invalid geometry clip or cull distance input");
             return;
         }
         if (stage == Stage::Geometry && value != spv::BuiltInClipDistance) {
@@ -146,7 +146,7 @@ struct Module {
             }
             if (stage == Stage::TessellationControl || stage == Stage::TessellationEvaluation) {
                 if (stage == Stage::TessellationEvaluation && !input && value == spv::BuiltInLayer && layerOutput && (signature == "u32" || signature == "i32")) return;
-                const bool clipInput = value == spv::BuiltInClipDistance && signature.size() == 6 && signature.starts_with("f32[") && signature[4] >= '1' && signature[4] <= '8' && signature[5] == ']';
+                const bool clipInput = (value == spv::BuiltInClipDistance || (value == spv::BuiltInCullDistance && stage == Stage::TessellationControl)) && signature.size() == 6 && signature.starts_with("f32[") && signature[4] >= '1' && signature[4] <= '8' && signature[5] == ']';
                 Require(input && (clipInput || (value == spv::BuiltInPosition && signature == "f32x4") || (value == spv::BuiltInTessCoord && stage == Stage::TessellationEvaluation && signature == "f32x3") || ((value == spv::BuiltInInvocationId || value == spv::BuiltInPrimitiveId || value == spv::BuiltInPatchVertices) && (signature == "i32" || signature == "u32"))), "unsupported tessellation built-in");
                 return;
             }
@@ -287,7 +287,7 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
                     capability == spv::CapabilityStencilExportEXT;
 
                 if ((vertex || control || evaluation || geometry || mesh) && (capability == spv::CapabilityClipDistance || capability == spv::CapabilityCullDistance)) {
-                    if (!(capability == spv::CapabilityClipDistance ? shaderClipDistance : (vertex || evaluation || mesh) && shaderCullDistance)) {
+                    if (!(capability == spv::CapabilityClipDistance ? shaderClipDistance : shaderCullDistance)) {
                         char word[16];
                         std::snprintf(word, sizeof(word), "0x%08x", state.paClVsOutCntl);
                         Require(false, std::string("vertex clip or cull distance needs shaderClipDistance or shaderCullDistance, which the device lacks (PA_CL_VS_OUT_CNTL=") + word + ")");
@@ -309,7 +309,7 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
                     (fragment && sampleRateShading && capability == spv::CapabilityInterpolationFunction) ||
                     capability == spv::CapabilityImageMSArray ||
                     capability == spv::CapabilityStorageImageMultisample ||
-                    ((vertex || evaluation || mesh) && shaderCullDistance && capability == spv::CapabilityCullDistance) ||
+                    ((vertex || control || evaluation || geometry || mesh) && shaderCullDistance && capability == spv::CapabilityCullDistance) ||
                     capability == spv::CapabilityStorageImageWriteWithoutFormat ||
                     capability == spv::CapabilityStorageImageReadWithoutFormat ||
                     capability == spv::CapabilityStorageImageExtendedFormats ||

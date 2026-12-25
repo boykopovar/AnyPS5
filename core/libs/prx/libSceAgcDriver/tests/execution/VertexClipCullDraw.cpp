@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -62,13 +63,18 @@ std::byte* AllocateWatched(std::size_t bytes) {
     return static_cast<std::byte*>(block);
 }
 
-alignas(256) constexpr std::array<std::uint32_t, 10> VertexCode{
+alignas(256) constexpr std::array<std::uint32_t, 12> VertexCode{
     0xe0382000, 0x80020005, 0xe0382010, 0x80020405, 0xbf8c3f70,
-    0xf80000cf, 0x03020100, 0xf80008df, 0x07060504, 0xbf810000,
+    0xf80000cf, 0x03020100, 0xf80008df, 0x07060504, 0xf800020f, 0x03020100, 0xbf810000,
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 7> PixelCode{
     0x7e0002f2, 0x7e0202f2, 0x7e0402f2, 0x7e0602f2, 0xf800080f, 0x03020100, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 12> CornerPixelCode{
+    0xbefc0300, 0xc8120000, 0xc8160101, 0xd5410000, 0x03c90104, 0xd5410001,
+    0x03c90105, 0x7e0402f2, 0x7e0602f2, 0xf800180f, 0x03020100, 0xbf810000,
 };
 
 struct Vertex {
@@ -80,6 +86,11 @@ constexpr std::array<float, 3> PositionX{-3.0f, 1.0f, 1.0f};
 constexpr std::array<float, 3> PositionY{-1.0f, -1.0f, 3.0f};
 constexpr std::array<float, 3> Negative{-1.0f, -1.0f, -1.0f};
 constexpr std::array<float, 3> Mixed{-1.0f, 1.0f, -1.0f};
+constexpr std::array<float, 3> RectangleX{-1.0f, 1.0f, -1.0f};
+constexpr std::array<float, 3> RectangleY{-1.0f, -1.0f, 1.0f};
+constexpr std::array<float, 3> NegativeCorners{-3.0f, -1.0f, -1.0f};
+constexpr std::uint32_t TriangleList = 4u;
+constexpr std::uint32_t RectangleList = 17u;
 
 enum class Visible { All, None, X, Y };
 
@@ -90,13 +101,17 @@ struct Step {
     std::array<float, 3> component0;
     std::array<float, 3> component1;
     std::array<float, 3> component2;
+    std::uint32_t primitive = TriangleList;
 };
 
-const std::array<Step, 4> Steps{{
+const std::array<Step, 7> Steps{{
     {"no enable bits", DistanceVector, Visible::All, Negative, Negative, Negative},
     {"clip plane 0 from component 0", DistanceVector | 0x1u, Visible::X, PositionX, Negative, Negative},
     {"cull plane 0 from component 2, not every vertex negative", DistanceVector | 0x400u, Visible::All, Negative, Negative, Mixed},
     {"clip plane 1 alone, from component 1", DistanceVector | 0x2u, Visible::Y, Negative, PositionY, Negative},
+    {"cull plane 0 from component 0, every vertex negative", DistanceVector | 0x100u, Visible::None, Negative, Mixed, Mixed},
+    {"rectangle, cull plane 0 from component 0, every vertex negative and the fourth corner positive", DistanceVector | 0x100u, Visible::None, NegativeCorners, Mixed, Mixed, RectangleList},
+    {"rectangle, cull plane 0 from component 2, not every vertex negative", DistanceVector | 0x400u, Visible::All, Negative, Negative, Mixed, RectangleList},
 }};
 
 struct RegisteredShader {
@@ -143,12 +158,13 @@ void SetRegister(std::vector<std::uint32_t>& words, std::uint32_t opcode, std::u
     words.push_back(value);
 }
 
-std::vector<std::uint32_t> Frame(const Step& step, const std::array<Vertex, 3>& vertices) {
+std::vector<std::uint32_t> Frame(const Step& step, const std::array<Vertex, 3>& vertices, std::span<const std::uint32_t> pixelCode) {
     const auto colorAddress = reinterpret_cast<std::uintptr_t>(ColorMemory);
     const auto vertexAddress = reinterpret_cast<std::uintptr_t>(VertexCode.data());
-    const auto pixelAddress = reinterpret_cast<std::uintptr_t>(PixelCode.data());
+    const auto pixelAddress = reinterpret_cast<std::uintptr_t>(pixelCode.data());
     std::vector<std::uint32_t> words;
     for (const auto& [offset, value] : ContextBaseline) SetRegister(words, SetContextReg, offset, value);
+    SetRegister(words, SetContextReg, 0x191, 0u);
     SetRegister(words, SetContextReg, 0x207, step.control);
     SetRegister(words, SetContextReg, 0x318, static_cast<std::uint32_t>(colorAddress >> 8u));
     SetRegister(words, SetContextReg, 0x390, static_cast<std::uint32_t>(colorAddress >> 40u));
@@ -162,7 +178,7 @@ std::vector<std::uint32_t> Frame(const Step& step, const std::array<Vertex, 3>& 
     SetRegister(words, SetContextReg, 0x82, extent);
     SetRegister(words, SetContextReg, 0x91, extent);
     SetRegister(words, SetContextReg, 0x95, extent);
-    SetRegister(words, SetUconfigReg, 0x242, 4u);
+    SetRegister(words, SetUconfigReg, 0x242, step.primitive);
     SetRegister(words, SetShReg, 0x008, static_cast<std::uint32_t>(pixelAddress >> 8u));
     SetRegister(words, SetShReg, 0x009, static_cast<std::uint32_t>(pixelAddress >> 40u));
     SetRegister(words, SetShReg, 0x00b, 0u);
@@ -231,6 +247,9 @@ int main(int argc, char** argv) {
     try {
         const bool noKey = argc > 1 && std::string(argv[1]) == "no-key";
         if (noKey) Require(std::getenv("APS5_NO_DRAW_KEY") != nullptr, "the no-key run must start with APS5_NO_DRAW_KEY set");
+        const bool corners = argc > 1 && std::string(argv[1]) == "corners";
+        if (corners) Require(std::getenv("APS5_NO_FRAGMENT_SHADER_BARYCENTRIC") != nullptr, "the corner run must start with APS5_NO_FRAGMENT_SHADER_BARYCENTRIC set");
+        const auto pixelCode = corners ? std::span<const std::uint32_t>(CornerPixelCode) : std::span<const std::uint32_t>(PixelCode);
         PositionExportLayoutTests();
         bool cullDistance = false;
         {
@@ -241,16 +260,17 @@ int main(int argc, char** argv) {
         if (!cullDistance) std::puts("cull distance steps skipped, the device has no shaderCullDistance");
         ColorMemory = AllocateWatched(2 * Block);
         Register(VertexShader, VertexCode.data(), sizeof(VertexCode), 2);
-        Register(PixelShader, PixelCode.data(), sizeof(PixelCode), 1);
+        Register(PixelShader, pixelCode.data(), static_cast<std::uint32_t>(pixelCode.size_bytes()), 1);
         for (const auto& step : Steps) {
             if (!cullDistance && (step.control & CullDistanceEnables) != 0u) continue;
             std::array<Vertex, 3> vertices{};
             for (std::size_t i = 0; i < vertices.size(); ++i) {
-                vertices[i] = {{PositionX[i], PositionY[i], 0.5f, 1.0f}, {step.component0[i], step.component1[i], step.component2[i], 0.0f}};
+                const bool rectangle = step.primitive == RectangleList;
+                vertices[i] = {{rectangle ? RectangleX[i] : PositionX[i], rectangle ? RectangleY[i] : PositionY[i], 0.5f, 1.0f}, {step.component0[i], step.component1[i], step.component2[i], 0.0f}};
             }
             std::fill_n(ColorMemory, ColorBytes, std::byte{0});
             EndOfPipe = 0;
-            auto words = Frame(step, vertices);
+            auto words = Frame(step, vertices, pixelCode);
             Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
             Require(sceAgcDriverSubmitDcb(&packet) == 0, std::string("DCB submission failed for ") + step.name);
             AgcDriverWaitIdle_nid_postfix();
