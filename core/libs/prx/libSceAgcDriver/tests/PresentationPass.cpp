@@ -967,6 +967,36 @@ void stretchWiringTests() {
     Require(!PresentationUpscaler::Upscales(1920, 1080, {1280, 720}), "a stretched downscale upscales");
 }
 
+void nativeWiringTests() {
+    Require(!AgcDriver::PresentationStretches_nid_postfix(), "native stretches the presentation");
+    const auto rect = AgcDriver::ComputePresentationRect_nid_postfix(1920, 1080, 3840, 2160);
+    Require(rect.x == 960 && rect.y == 540 && rect.width == 1920 && rect.height == 1080, "native does not center the display buffer at its own size");
+    const auto size = AgcDriver::ComputePresentationSize_nid_postfix(1920, 1080, 3840, 2160);
+    Require(size.width == rect.width && size.height == rect.height, "native mouse mapping has a different size from the presentation");
+    Require(!PresentationUpscaler::Upscales(1920, 1080, {3840, 2160}), "native activates FSR for a larger window");
+}
+
+void nativePresentTests(const Context& context) {
+    PresentationPass pass(context, 1);
+    const auto source = makeSource(Bgra8, VK_FORMAT_B8G8R8A8_UNORM, 200, 130);
+    const auto resident = residentImage(context, source);
+    const auto reference = convertPathPresent(context, source, {source.width, source.height});
+    const VkExtent2D large{237, 155};
+    const auto drawn = passPresent(context, pass, source, *resident, large, VK_FORMAT_B8G8R8A8_UNORM);
+    const std::array black{std::byte{0}, std::byte{0}, std::byte{0}, std::byte{255}};
+    for (std::uint32_t y = 0; y < large.height; ++y) {
+        for (std::uint32_t x = 0; x < large.width; ++x) {
+            const auto offset = (static_cast<std::size_t>(y) * large.width + x) * 4;
+            const bool inside = x >= 18 && x < 218 && y >= 12 && y < 142;
+            const auto* expected = inside ? reference.data() + (static_cast<std::size_t>(y - 12) * source.width + x - 18) * 4 : black.data();
+            Require(std::equal(expected, expected + 4, drawn.data() + offset), "native presentation changes a source pixel or a black border");
+        }
+    }
+    const VkExtent2D small{100, 100};
+    Require(largestDifference(convertPathPresent(context, source, small), passPresent(context, pass, source, *resident, small, VK_FORMAT_B8G8R8A8_UNORM)) <= 2,
+            "native downscale differs from the filtered blit");
+}
+
 void stageExtentTests() {
     const auto same = [](VkExtent2D a, VkExtent2D b) { return a.width == b.width && a.height == b.height; };
     Require(PresentationUpscaler::Upscales(960, 540, {1920, 1080}) && same(PresentationUpscaler::StageExtent(960, 540, {1920, 1080}), {960, 540}), "a 2x upscale does not stage the display buffer at its own size");
@@ -1443,12 +1473,15 @@ int main(int argc, char** argv) {
         const bool fsr = argc == 2 && std::string_view(argv[1]) == "--fsr";
         const bool fsrCostMode = argc == 2 && std::string_view(argv[1]) == "--fsr-cost";
         const bool stretch = argc == 2 && std::string_view(argv[1]) == "--stretch";
+        const bool native = argc == 2 && std::string_view(argv[1]) == "--native";
         if (fsr) {
             upscaleModeTests();
             stageExtentTests();
             exitDependencyTests();
         } else if (stretch) {
             stretchWiringTests();
+        } else if (native) {
+            nativeWiringTests();
         } else if (!fsrCostMode) {
             letterboxBandTests();
             aspectTests();
@@ -1467,6 +1500,13 @@ int main(int argc, char** argv) {
             overlayPlaneTests(device->GetContext());
             overlayCaptureKeepsAspect(device->GetContext());
             std::cout << "stretched presentation, overlay plane and capture tests passed\n";
+            return 0;
+        }
+        if (native) {
+            nativePresentTests(device->GetContext());
+            overlayPlaneTests(device->GetContext());
+            overlayCaptureKeepsAspect(device->GetContext());
+            std::cout << "native presentation, overlay plane and capture tests passed\n";
             return 0;
         }
         if (fsr) {
