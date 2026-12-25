@@ -2,10 +2,14 @@
 #define CORE_SHADER_RECOMPILER_BINDLESSIMAGEABI_HPP
 
 #include "DeviceImageTableAbi.hpp"
+#include <algorithm>
 #include <array>
 #include <compare>
 #include <cstdint>
+#include <initializer_list>
+#include <memory>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace ShaderRecompiler::BindlessImageAbi {
@@ -78,11 +82,36 @@ struct TableUse {
     auto operator<=>(const TableUse& other) const = default;
 };
 
+class TableUses {
+public:
+    TableUses() = default;
+    TableUses(std::initializer_list<TableUse> uses) : TableUses(std::vector<TableUse>(uses)) {}
+    explicit TableUses(std::vector<TableUse> uses) : values(std::make_shared<const std::vector<TableUse>>(std::move(uses))) {}
+
+    const std::vector<TableUse>& Values() const {
+        static const std::vector<TableUse> empty;
+        return values ? *values : empty;
+    }
+    auto begin() const { return Values().begin(); }
+    auto end() const { return Values().end(); }
+    bool empty() const { return Values().empty(); }
+    std::size_t size() const { return Values().size(); }
+    const TableUse* data() const { return Values().data(); }
+    bool operator==(const TableUses& other) const { return values == other.values || std::ranges::equal(Values(), other.Values()); }
+    std::strong_ordering operator<=>(const TableUses& other) const {
+        if (values == other.values) return std::strong_ordering::equal;
+        return std::lexicographical_compare_three_way(begin(), end(), other.begin(), other.end());
+    }
+
+private:
+    std::shared_ptr<const std::vector<TableUse>> values;
+};
+
 struct TableRegistration {
     std::uint64_t base = 0;
     std::uint32_t records = 0;
     std::uint32_t stride = Table::DescriptorWords * 4u;
-    std::vector<TableUse> uses;
+    TableUses uses;
     std::uint32_t dwords = Table::DescriptorWords;
 
     bool operator==(const TableRegistration& other) const = default;

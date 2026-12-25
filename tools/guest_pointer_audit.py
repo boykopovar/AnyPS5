@@ -585,7 +585,7 @@ def main(argv=None):
     parser.add_argument("--require-zero", action="store_true", help="exit 1 when any finding is reported")
     args = parser.parse_args(argv)
     available = {path.name for path in PRX.iterdir() if path.is_dir() and not path.is_symlink()}
-    names = args.libraries or sorted(available)
+    names = list(dict.fromkeys(args.libraries)) or sorted(available)
     missing = [name for name in names if name not in available]
     if missing:
         parser.error(f"not a library under core/libs/prx: {', '.join(missing)}")

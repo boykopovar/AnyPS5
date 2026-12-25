@@ -1,4 +1,6 @@
 import gzip
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -62,6 +64,34 @@ class TrackerTests(unittest.TestCase):
         for items in ({}, [None], [record, record], [dict(record, number=True)], [dict(record, state="bad")]):
             with self.assertRaises(ValueError):
                 tracker.pull_snapshot(items)
+
+    def test_non_utf8_tracker_error_names_the_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "Jos\u00e9" / "tracker-\u00e9.md"
+            try:
+                path.parent.mkdir()
+            except UnicodeEncodeError:
+                path = Path(folder) / "tracker.md"
+            path.write_bytes(b"\xff\xfe| `a` | Data | |\n")
+            with self.assertRaises(ValueError) as caught:
+                tracker.read_input(path)
+            self.assertIn(str(path), str(caught.exception))
+            self.assertIn("utf-8", str(caught.exception))
+            env = dict(os.environ, PYTHONIOENCODING="utf-8")
+            result = subprocess.run([sys.executable, str(Path(tracker.__file__)), str(path)],
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, env=env)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(str(path), result.stderr)
+            self.assertIn("utf-8", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+    def test_oversized_input_error_names_the_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "tracker.md"
+            path.write_bytes(gzip.compress(b"x" * 4194305))
+            with self.assertRaises(ValueError) as caught:
+                tracker.read_input(path)
+            self.assertIn(str(path), str(caught.exception))
 
     def test_size_and_truncation(self):
         with tempfile.TemporaryDirectory() as folder:

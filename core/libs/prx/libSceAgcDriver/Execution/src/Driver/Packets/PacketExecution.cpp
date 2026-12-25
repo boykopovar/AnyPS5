@@ -76,7 +76,8 @@ bool keepsDrawPipeline(std::span<const std::uint32_t> packet, std::uint32_t head
     if (header == FlipPacketHeader || header == RenderingWaitPacketHeader) return false;
     if (Pm4::DrawOpcode(opcode)) return true;
     switch (opcode) {
-        case 0x11: case 0x12: case 0x13: case 0x20: case 0x26: case 0x2a: case 0x2f: case 0x3f: case 0x42: case 0x58: case 0x59: case 0x69: case 0x76: case 0x79: case 0x7a: case 0x81: case 0x8e: return true;
+        case 0x11: case 0x12: case 0x13: case 0x26: case 0x2a: case 0x2f: case 0x3f: case 0x42: case 0x58: case 0x59: case 0x69: case 0x76: case 0x79: case 0x7a: case 0x81: case 0x8e: return true;
+        case 0x20: return !Pm4::SnapshotsPredicate(packet) || !DrawPipeline::Queue0().Overlaps(packet[2] | (static_cast<std::uint64_t>(packet[3]) << 32u), sizeof(std::uint64_t));
         case 0x46: return packet.size() >= 2 && (packet[1] & 0x3fu) != 0x39u;
         case 0x37: return Pm4::WriteDataToRegister(packet);
         case 0x15: return orderedFills();
@@ -126,7 +127,7 @@ bool sealsWriteOnly(std::span<const std::uint32_t> packet, std::uint32_t opcode)
     if (opcode == 0x58) return true;
     if (opcode != 0x46 || packet.size() < 2) return false;
     switch (packet[1] & 0x3fu) {
-        case 0x07: case 0x0f: case 0x10: case 0x16: case 0x2a: case 0x2c: case 0x2e: case 0x31: return true;
+        case 0x06: case 0x07: case 0x0f: case 0x10: case 0x16: case 0x2a: case 0x2c: case 0x2e: case 0x31: return true;
         default: return false;
     }
 }
@@ -429,7 +430,7 @@ void Driver::execute(Submission& submission) {
         }
         timing.Mark("pipeline_prepare");
         if (pipelined && DrawPipeline::Queue0().Busy() && !keepsDrawPipeline(packet, header, opcode)) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, header == FlipPacketHeader ? 0xffu : opcode, packetDrainSite(packet, header, opcode));
-        if (pipelined && predicated && DrawPipeline::Queue0().Busy() && DrawPipeline::Queue0().Overlaps(queue.predication.address, Pm4::PredicationBytes(queue.predication))) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, opcode, "predication");
+        if (pipelined && predicated && !queue.predication.snapshot && DrawPipeline::Queue0().Busy() && DrawPipeline::Queue0().Overlaps(queue.predication.address, Pm4::PredicationBytes(queue.predication))) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, opcode, "predication");
         timing.Mark("pipeline_drain");
         std::shared_lock deviceUse(deviceReplacement, std::defer_lock);
         if (opcode != 0x3c && opcode != 0x93 && header != RenderingWaitPacketHeader && header != FlipPacketHeader) deviceUse.lock();
@@ -437,12 +438,15 @@ void Driver::execute(Submission& submission) {
         timing.Mark("device_lock");
         GuestMemory::SetCurrentPacket(header == FlipPacketHeader ? 0xffffu : opcode, submission.queue);
         CaptureTrace::Log("packet submission=%llu queue=%x offset=%zu header=%08x words=%zu", static_cast<unsigned long long>(submission.serial), submission.queue, cursor, header, packet.size());
-        if (predicated) {
+        const auto readPredicate = [&] {
             landPendingWaits(submission.queue);
             recordQueuedLabelsBeforeRead(submission.queue);
             const bool passes = Pm4::PredicationPasses(queue);
             publishReadPoint();
-            if (!passes) {
+            return passes;
+        };
+        if (predicated) {
+            if (!(queue.predication.snapshot ? *queue.predication.snapshot : readPredicate())) {
                 cursor = opcode == 0x3f ? submission.conditionalEnds.at(cursor) : nextCursor;
                 continue;
             }
@@ -714,6 +718,7 @@ void Driver::execute(Submission& submission) {
                     if (const auto label = Pm4::ExecuteReleaseMem(packet)) noteLabelStore(label->address, label->Bytes(), ++eventSerial, submission.queue);
                 } else {
                     Pm4::Execute(packet, queue);
+                    if (Pm4::SnapshotsPredicate(packet)) queue.predication.snapshot = readPredicate();
                     if (opcode == 0x37) {
                         if (const auto label = Pm4::DecodeLabelWrite(packet)) noteLabelStore(label->address, label->Bytes(), ++eventSerial, submission.queue);
                     }

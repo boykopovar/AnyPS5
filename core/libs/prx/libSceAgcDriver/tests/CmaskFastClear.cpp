@@ -31,9 +31,12 @@ constexpr std::uint32_t Stale = 0x5a5a5a5au;
 constexpr std::uint32_t Clear = 0x11223344u;
 constexpr std::uint32_t Drawn = 0xffffffffu;
 
-alignas(4096) std::array<std::byte, 2 * 65536> SurfaceStorage{};
+alignas(4096) std::array<std::byte, 3 * 65536> SurfaceStorage{};
 const std::span<std::byte, 65536> Surface{reinterpret_cast<std::byte*>((reinterpret_cast<std::uintptr_t>(SurfaceStorage.data()) + 65535u) & ~std::uintptr_t{65535u}), 65536};
 alignas(4096) std::array<std::uint8_t, 4096> Cmask{};
+alignas(4096) std::array<std::uint8_t, 4096> Keys{};
+alignas(4096) std::array<std::uint8_t, 2 * 4096> LayerCmask{};
+alignas(4096) std::array<std::uint8_t, 2 * 4096> LayerKeys{};
 
 ColorTarget target(ColorTileMode mode, std::uint32_t slice = 0) {
     const ColorTargetLayout layout(Width, Height, mode, 4);
@@ -167,6 +170,83 @@ void expectRefused(const std::function<void()>& action, const std::string& messa
     throw std::runtime_error(what + ": was not refused");
 }
 
+void dccTarget(AgcDriver::VulkanDevice& device) {
+    auto color = target(ColorTileMode::RenderTarget);
+    color.dccAddress = reinterpret_cast<std::uintptr_t>(Keys.data());
+    Keys.fill(0xffu);
+    prepare(color, [](std::uint32_t tileX, std::uint32_t tileY) { return tileX == 7 && tileY == 1; });
+    expectRefused([&] { eliminate(device, color); }, "CMASK fast clear of the DCC color target", "a DCC target with a fast-cleared CMASK tile");
+    expectRefused([&] { eliminate(device, color); }, "1 of 16 tiles cleared, DCC keys uncompressed", "a DCC target with a fast-cleared CMASK tile");
+    prepare(color, [](std::uint32_t, std::uint32_t) { return false; });
+    eliminate(device, color);
+    expect(device, color, [](std::uint32_t, std::uint32_t) { return Stale; }, "a DCC target with an expanded CMASK eliminated");
+    Keys.fill(0x00u);
+    prepare(color, [](std::uint32_t, std::uint32_t) { return true; });
+    expectRefused([&] { eliminate(device, color); }, "16 of 16 tiles cleared, DCC keys 0000, clear words 0x11223344", "a DCC 0000 clear under a CMASK clear of another color");
+    color.clearWords = {0, 0};
+    eliminate(device, color);
+    expect(device, color, [](std::uint32_t, std::uint32_t) { return 0u; }, "a DCC 0000 clear under a CMASK clear of the same color eliminated");
+    color.clearWords = {Clear, 0};
+    Keys.fill(0x20u);
+    prepare(color, [](std::uint32_t tileX, std::uint32_t) { return tileX < 3; });
+    eliminate(device, color);
+    expect(device, color, [](std::uint32_t, std::uint32_t) { return Clear; }, "a DCC register clear under a partial CMASK clear eliminated");
+}
+
+void dccTargetDrawn(AgcDriver::VulkanDevice& device) {
+    auto color = target(ColorTileMode::RenderTarget);
+    color.dccAddress = reinterpret_cast<std::uintptr_t>(Keys.data());
+    const auto all = [](std::uint32_t, std::uint32_t) { return true; };
+    const auto left = [](std::uint32_t x, std::uint32_t) { return x < 20 ? Drawn : Clear; };
+    for (int round = 0; round < 2; ++round) {
+        Keys.fill(0x20u);
+        prepare(color, all);
+        draw(device, color, {{0, 0}, {20, Height}});
+        expect(device, color, left, "a DCC register clear under a CMASK clear drawn over its left part, round " + std::to_string(round));
+    }
+    Keys.fill(0xffu);
+    prepare(color, all);
+    const auto mask = Cmask;
+    expectRefused([&] { draw(device, color, {{0, 0}, {20, Height}}); }, "CMASK fast clear of the DCC color target", "a draw into a DCC target with a fast-cleared CMASK");
+    Require(Cmask == mask, "a refused CMASK fast clear of a drawn DCC target changed the CMASK");
+}
+
+void dccTargetPipeAligned(AgcDriver::VulkanDevice& device) {
+    auto color = target(ColorTileMode::RenderTarget);
+    color.dccAddress = reinterpret_cast<std::uintptr_t>(Keys.data());
+    color.dccPipeAligned = true;
+    color.clearWords = {0, 0};
+    const auto all = [](std::uint32_t, std::uint32_t) { return true; };
+    Keys.fill(0xffu);
+    std::fill_n(Keys.begin(), color.bytes / 256u, std::uint8_t{0});
+    prepare(color, all);
+    const auto mask = Cmask;
+    expectRefused([&] { eliminate(device, color); }, "CMASK fast clear of the DCC color target", "a pipe-aligned DCC target whose keys past the first 256 are not cleared");
+    Require(Cmask == mask, "a refused CMASK fast clear of a pipe-aligned DCC target changed the CMASK");
+    Keys.fill(0x00u);
+    eliminate(device, color);
+    expect(device, color, [](std::uint32_t, std::uint32_t) { return 0u; }, "a pipe-aligned DCC 0000 clear under a CMASK clear of the same color eliminated");
+}
+
+void dccTargetLayers(AgcDriver::VulkanDevice& device) {
+    auto color = target(ColorTileMode::RenderTarget);
+    color.dccAddress = reinterpret_cast<std::uintptr_t>(LayerKeys.data());
+    color.dccPipeAligned = true;
+    color.clearWords = {0, 0};
+    color.cmaskAddress = reinterpret_cast<std::uintptr_t>(LayerCmask.data());
+    color.cmaskSliceBytes = LayerCmask.size() / 2;
+    color.arrayLastSlice = 1;
+    color.layers = 2;
+    const auto keys = [](std::uint8_t first, std::uint8_t second) {
+        std::fill_n(LayerKeys.begin(), LayerKeys.size() / 2, first);
+        std::fill_n(LayerKeys.begin() + LayerKeys.size() / 2, LayerKeys.size() / 2, second);
+        LayerCmask.fill(0u);
+    };
+    keys(0x00u, 0xffu);
+    expectRefused([&] { eliminate(device, color); }, "DCC keys uncompressed", "a layer with a fast-cleared CMASK and uncompressed DCC keys behind a cleared layer");
+    Require(std::all_of(LayerCmask.begin() + LayerCmask.size() / 2, LayerCmask.end(), [](std::uint8_t value) { return value == 0u; }), "the refused layer's CMASK was changed");
+}
+
 void oneFragment(AgcDriver::VulkanDevice& device) {
     auto color = target(ColorTileMode::RenderTarget);
     color.coverageSamples = 4;
@@ -199,18 +279,28 @@ int main() {
             GuestAllocations::Mutation mutation;
             mutation.Add(SurfaceStorage.data(), SurfaceStorage.size(), true, true, true);
             mutation.Add(Cmask.data(), Cmask.size(), true, true, true);
+            mutation.Add(Keys.data(), Keys.size(), true, true, true);
+            mutation.Add(LayerCmask.data(), LayerCmask.size(), true, true, true);
+            mutation.Add(LayerKeys.data(), LayerKeys.size(), true, true, true);
         }
         run(*device, ColorTileMode::Linear, "linear");
         run(*device, ColorTileMode::RenderTarget, "SW_64KB_R_X");
         for (const std::uint32_t slice : {1u, 2u, 3u, 8u}) run(*device, ColorTileMode::RenderTarget, "SW_64KB_R_X", slice);
         unknownCode(*device);
         oneFragment(*device);
+        dccTarget(*device);
+        dccTargetDrawn(*device);
+        dccTargetPipeAligned(*device);
+        dccTargetLayers(*device);
         device->WaitIdle();
         device.reset();
         {
             GuestAllocations::Mutation mutation;
             mutation.Remove(SurfaceStorage.data());
             mutation.Remove(Cmask.data());
+            mutation.Remove(Keys.data());
+            mutation.Remove(LayerCmask.data());
+            mutation.Remove(LayerKeys.data());
         }
         std::cout << "CMASK fast clear draw and eliminate tests passed\n";
         return 0;

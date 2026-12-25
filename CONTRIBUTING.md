@@ -63,6 +63,41 @@ python3 tools/check_conventions.py
 
 To check the pull request title and description the same way before opening it, add `--title "<title>" --body <file>`, where the file holds the description written from the template. HTML comments in it, such as the hints of the template, are ignored.
 
+### Regression tests to run for a change
+
+A regression in these areas can give a title wrong data without a crash. When a change touches one, run its tests with the change applied and name the system and the result in `Tested`. A skipped or unregistered test is not a pass. This is not a separate merge requirement, and it does not replace the full suite.
+
+| Change | Tests | What they catch |
+|---|---|---|
+| Loose-file lookup under `/app0` and `/hostapp` | `guest_kernel_app_archive_plain` | a file found under the wrong root |
+| Save data mount, commit or unmount | `guest_savedata_backup_recovery_transactions` | an uncommitted save published, or a committed one lost |
+| FIOS overlay selection | `guest_fios2_overlay_reads` | bytes read from the wrong overlay |
+| Pad button state | `guest_pad`, `pad_press_expiry` | a short press lost or held too long |
+| AudioOut2 port buffers | `audio_out2_port_buffers` | queued samples lost or overwritten before they play |
+| libSceRtc | `guest_rtc`, `guest_rtc_bounds` | wrong dates or tick order |
+
+```
+ctest --test-dir build -R "^(guest_pad|pad_press_expiry)$" --no-tests=error --output-on-failure
+```
+
+A change to a library below also replays the results measured on a PS5 for it. [Reverse engineering](docs/dev/REVERSE_ENGINEERING.md) describes the setup and the compiler DLLs that Windows needs.
+
+| Library | Families |
+|---|---|
+| libc | `libc` |
+| libkernel | `kernel kernelx posix` |
+| libSceRtc | `rtc` |
+| libSceAgc packet builders | `agc agcbuild` |
+| libSceNet, libSceHttp, libSceSystemService | `nethttp` |
+| libSceUserService | `userservice` |
+
+```
+cmake --build build --target library_oracle_replay libs
+python3 tools/library-oracle/library_oracle.py kernel kernelx posix
+```
+
+It fails on a result that differs from the console and is not in [known.tsv](tools/library-oracle/known.tsv). Fix a new difference instead of listing it, unless the entry explains why it is intended or cannot be compared. A listed case also passes when its wrong result changes, so check those by hand if you touch their function. Only some functions are measured, so a pass says nothing about the others. The `library_oracle` test in CTest checks only the script and does not replace this.
+
 ## Branches and pull requests
 
 The [pull request template](.github/pull_request_template.md) is the checklist for these rules.
@@ -87,6 +122,7 @@ The [pull request template](.github/pull_request_template.md) is the checklist f
 - The PR overlap comment lists open pull requests that change the same lines or exports, or that say they fix the same issue; agree with their authors which one goes first and declare it with `Depends on`.
 - `tools/pr_overlap.py` lists the open pull requests through the GitHub CLI, so `gh` must be on `PATH` and signed in (`gh auth login`) or given a `GH_TOKEN`. It merges them with `git merge-tree --write-tree`, which needs Git 2.38 or newer.
 - Run the tests before opening the pull request and describe what was tested (OS, title or homebrew).
+- A pull request that changes import resolution (`core/relinker/`, `core/libs/nid/`, `tools/import_audit.py` or `tools/nid_names.py`) merges only after `guest_import_audit` has run and passed on its current head on both Linux and Windows. The test compares what the native loader does and what the import audit reports with separate expected results, so it catches an import that fails at startup while the audit reports it as resolved. A skipped job or test does not count; a maintainer's manual run that includes the head does. Run it with `ctest --test-dir build -R "^guest_import_audit$" --no-tests=error -V` after building the current head, with `build-relinker` instead of `build` for the [relinker-only build](docs/dev/BUILD.md#relinker-only); it is registered only on x86-64 Linux and Windows with Python 3. The `Import resolution evidence` check reports the CI results but is always neutral, so read its text. It is missing when a change touches only files it does not track, such as `core/relinker/CMakeLists.txt`; the rule still applies, and the results are then in the logs of the jobs that ran the test, or of a maintainer's manual run that includes the head. The larger import test matrix is advisory.
 - For a new tool or a change to its workflow, say who uses it and what task it helps them complete. If the tool is new, distinguish intended users from those who have tried it. Give one example in `Tested` with the input, the command or steps and the result. Say whether you ran a title or used a shared capture or a test fixture when relevant.
 - A pull request that claims a change in speed shows the summary lines of `main` and of the change, from the same machine and scene, and attaches the traces, captured as the [Performance report](.github/ISSUE_TEMPLATE/performance.yml) issue form describes. A slow scene is reported with the same form. A pull request titled `perf(...)` or `perf:` is labeled `perf`, and `perf numbers missing` until its description holds two valid summary lines with different commits. A `perf(tools)`, `perf(ci)` or `perf(build)` pull request has no title to capture, so it is labeled `perf` only and reports its own before and after timings.
 - Changes to the AGC driver, the shader recompiler or VideoOut run the same focused tests on `main` and the change with `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`, `VK_LOADER_DEBUG=layer`, `ANYPS5_NO_SHADER_CACHE=1` and `ANYPS5_REQUIRE_VULKAN=1` using `ctest -V` from the same machine and GPU, confirm each log shows the loader inserting the layer (`Insert instance layer "VK_LAYER_KHRONOS_validation"`) and neither reports `was not found but was requested by env var VK_INSTANCE_LAYERS` (the test programs register no debug messenger, so the loader prints either line only with `VK_LOADER_DEBUG=layer`), confirm the change introduces no new `VUID-` validation errors compared with `main`, and name each GPU the GPU tests ran on (vendor, model, driver, OS) on the `GPUs tested` checklist line. CI runs these tests only on lavapipe, and hardware drivers fail where lavapipe and other vendors pass, so a reviewer can ask for a run on another vendor before merging. Use a validation layer at least as new as the `3rdparty/Vulkan-Headers` submodule (`VK_HEADER_VERSION` 335, i.e. layer 1.4.335 or newer); an older layer does not know the `pNext` structs the driver chains (for example `VK_KHR_shader_fma`) and logs a spurious `VUID-VkDeviceCreateInfo-pNext-pNext` that fails every GPU test.

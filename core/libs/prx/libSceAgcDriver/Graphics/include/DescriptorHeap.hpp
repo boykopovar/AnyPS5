@@ -4,7 +4,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include <array>
 #include <cstdint>
-#include <deque>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -73,7 +72,7 @@ private:
         std::vector<std::uint32_t> generations;
         std::vector<bool> live;
         std::vector<std::uint32_t> free;
-        std::deque<Retired> retired;
+        std::vector<Retired> retired;
     };
     const View& view(VkShaderStageFlags stages);
     std::uint32_t allocate(Array array, const VkDescriptorImageInfo& entry);
@@ -88,7 +87,7 @@ private:
     VkDescriptorSetLayout emptyLayout = VK_NULL_HANDLE;
     VkDescriptorBufferInfo header{VK_NULL_HANDLE, 0, 0};
     mutable std::mutex mutex;
-    std::deque<View> views;
+    std::vector<View> views;
     std::array<Slots, static_cast<std::size_t>(Array::Count)> arrays;
 };
 

@@ -103,6 +103,65 @@ void CheckOtherCondition() {
     Require(Selects(result, p.condition, &kept, &inner), "a select nested under a different condition was folded");
 }
 
+void CheckPhisOfDifferentMerges() {
+    IrProgram program;
+    for (std::uint32_t id = 0; id < 5u; ++id) {
+        auto& block = program.CreateBlock();
+        program.BlockOrder().push_back(&block);
+        BlockInfo info;
+        info.id = id;
+        info.terminator.kind = TerminatorKind::Return;
+        program.Metadata().blockInfo.push_back(info);
+    }
+    const auto& blocks = program.BlockOrder();
+    program.SetEntryBlock(*blocks[0]);
+    IrBuilder builder(program);
+    builder.SetInsertionPoint(*blocks[0]);
+    auto& lane = builder.Emit(IrOpcode::LaneId, IrType::U32, {});
+    auto& kept = builder.Emit(IrOpcode::IAdd32, IrType::U32, {&lane, &builder.Constant(1u)});
+    auto& written = builder.Emit(IrOpcode::IAdd32, IrType::U32, {&lane, &builder.Constant(2u)});
+    const auto below = [&](std::uint32_t limit) -> IrValue& {
+        return builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(limit)});
+    };
+    const auto writeUnless = [&](std::uint32_t head, IrValue& condition) -> IrValue& {
+        blocks[head]->AddBranch(blocks[head + 2u]);
+        blocks[head]->AddBranch(blocks[head + 1u]);
+        blocks[head + 1u]->AddBranch(blocks[head + 2u]);
+        auto& headInfo = program.Metadata().blockInfo[head];
+        headInfo.terminator.kind = TerminatorKind::ConditionalBranch;
+        headInfo.terminator.trueBlock = head + 2u;
+        headInfo.terminator.falseBlock = head + 1u;
+        headInfo.condition = &condition;
+        auto& writeInfo = program.Metadata().blockInfo[head + 1u];
+        writeInfo.terminator.kind = TerminatorKind::Branch;
+        writeInfo.terminator.trueBlock = head + 2u;
+        builder.SetInsertionPoint(*blocks[head + 2u]);
+        auto& phi = builder.Emit(IrOpcode::Phi, IrType::U32, {});
+        phi.AddPhiOperand(blocks[head], &kept);
+        phi.AddPhiOperand(blocks[head + 1u], &written);
+        return phi;
+    };
+    auto& first = writeUnless(0u, below(4u));
+    auto& second = writeUnless(2u, below(8u));
+    auto& selector = below(16u);
+    auto& select = builder.Emit(IrOpcode::SelectU32, IrType::U32, {&selector, &first, &second});
+    auto& reference = builder.Emit(IrOpcode::ReferenceU32, IrType::Void, {&select});
+    ValidateProgram(program, true);
+    ConstantFolder{}.Fold(program);
+    DeadCodeEliminator{}.RemoveIdentities(program);
+    DeadCodeEliminator{}.Eliminate(program);
+    ValidateProgram(program, true);
+    Require(Selects(reference.Argument(0)->Resolve(), &selector, &first, &second), "a select between phis of different merge blocks was folded to one of them");
+}
+
+void CheckEqualConstants() {
+    Program p;
+    auto& first = p.builder.Constant(7u);
+    auto& second = p.builder.Constant(7u);
+    const auto* result = p.folded(p.select(*p.condition, first, second));
+    Require(result->HasImmediate() && result->ImmediateU32() == 7u, "a select between two equal constants was not folded");
+}
+
 }
 
 int main() {
@@ -112,6 +171,8 @@ int main() {
         CheckChain();
         CheckEqualArms();
         CheckOtherCondition();
+        CheckEqualConstants();
+        CheckPhisOfDifferentMerges();
         std::puts("constant select tests passed");
         return 0;
     } catch (const std::exception& error) {

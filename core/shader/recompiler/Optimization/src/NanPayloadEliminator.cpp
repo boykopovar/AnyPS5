@@ -1026,7 +1026,8 @@ private:
             }
             return {result, result == Difference::Equal || result == Difference::NanPayloadF16Both || !resultSingle ? NanCause{} : resultCause};
         }
-        if (opcode == IrOpcode::Identity || opcode == IrOpcode::Phi) return {worst, worst == Difference::NanPayloadF16Both ? NanCause{} : single};
+        if (opcode == IrOpcode::Phi) return {worst, {}};
+        if (opcode == IrOpcode::Identity) return {worst, worst == Difference::NanPayloadF16Both ? NanCause{} : single};
         if (isLogical(opcode)) {
             if (single.value != nullptr && conditionWhenNan(&user, SortedTieMembers{&TiesOf(single)}).has_value()) return {Difference::Equal, {}};
             return {Difference::Arbitrary, single};

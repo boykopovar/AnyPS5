@@ -300,6 +300,13 @@ class CTestBundlePathTests(BundleFixture, unittest.TestCase):
         self.assertEqual(Path(result["directory"]), self.directory)
         self.assertEqual((self.directory / "published/ctest.log").read_bytes(), b"log\n")
 
+    def test_github_output_error_names_the_output_path(self):
+        output = self.directory / "manifest.json"
+        with self.assertRaises(ValueError) as raised:
+            self.prepare_fixture(output=output)
+        self.assertIn(str(output), str(raised.exception))
+        self.assertFalse(self.directory.exists())
+
     def test_github_output_cannot_alias_bundle_files(self):
         for index, name in enumerate(("manifest.json", "ctest.xml", "ctest.log", "published/output")):
             directory = self.root / f"alias-{index}"

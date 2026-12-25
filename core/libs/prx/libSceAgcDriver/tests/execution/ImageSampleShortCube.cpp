@@ -129,13 +129,13 @@ void CheckSamples(AgcDriver::VulkanDevice& device, std::uint32_t baseArray, std:
     }
 }
 
-void CheckLoads(AgcDriver::VulkanDevice& device, std::uint32_t baseArray, std::uint32_t depth, std::uint32_t y) {
+void CheckLoads(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::string& name, std::uint32_t baseArray, std::uint32_t depth, std::uint32_t y) {
     for (std::uint32_t face = 0; face < Faces; ++face) {
         Buffer.fill(0xdeadbeefu);
-        Run(device, LoadCode, baseArray, depth, Buffer.data(), static_cast<std::uint32_t>(Buffer.size() * 4u), {face, y, 0u, 0u}, Threads);
+        Run(device, code, baseArray, depth, Buffer.data(), static_cast<std::uint32_t>(Buffer.size() * 4u), {face, y, 0u, 0u}, Threads);
         const auto slice = baseArray + face;
         const float expected = slice <= depth ? static_cast<float>(slice + 1u) : 0.0f;
-        const std::string where = "image_load cube" + Row(baseArray, depth) + " at y " + std::to_string(y) + ", face " + std::to_string(face) + ": ";
+        const std::string where = name + " cube" + Row(baseArray, depth) + " at y " + std::to_string(y) + ", face " + std::to_string(face) + ": ";
         for (std::uint32_t tid = 0; tid < Threads; ++tid) {
             const float value = std::bit_cast<float>(Buffer[tid]);
             Require(value == expected, where + "lane " + std::to_string(tid) + " read " + std::to_string(value) + ", expected " + std::to_string(expected) + (slice <= depth ? " (slice " + std::to_string(slice) + ")" : " (slice " + std::to_string(slice) + " is past DEPTH)"));
@@ -162,17 +162,6 @@ void CheckResinfo2D(AgcDriver::VulkanDevice& device, std::uint32_t baseArray, st
     Require(Query[3] == 1u, where + "level count " + std::to_string(Query[3]) + ", expected 1");
 }
 
-void CheckMipLoadRejected(AgcDriver::VulkanDevice& device) {
-    Buffer.fill(0u);
-    try {
-        Run(device, MipLoadCode, 0u, 4u, Buffer.data(), static_cast<std::uint32_t>(Buffer.size() * 4u), {0u, 0u, 0u, 0u}, Threads);
-    } catch (const std::exception& error) {
-        Require(std::string_view(error.what()).find("fewer than six slices") != std::string_view::npos, std::string("image_load_mip through a cube with five slices failed for another reason: ") + error.what());
-        return;
-    }
-    throw std::runtime_error("image_load_mip through a cube with five slices was accepted, but hardware loads stop at DEPTH");
-}
-
 constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 6> ShortRows{{{0u, 4u}, {0u, 3u}, {0u, 1u}, {1u, 3u}, {2u, 5u}, {2u, 6u}}};
 
 }
@@ -184,11 +173,13 @@ int main() {
         FillTexture();
         for (const auto [baseArray, depth] : {std::pair{0u, 5u}, std::pair{0u, 0u}, std::pair{0u, 4u}, std::pair{0u, 3u}, std::pair{0u, 1u}, std::pair{2u, 6u}, std::pair{2u, 5u}}) CheckSamples(*device, baseArray, depth);
         for (const auto [baseArray, depth] : ShortRows) {
-            for (const auto y : {0u, Size - 1u}) CheckLoads(*device, baseArray, depth, y);
+            for (const auto y : {0u, Size - 1u}) {
+                CheckLoads(*device, LoadCode, "image_load", baseArray, depth, y);
+                CheckLoads(*device, MipLoadCode, "image_load_mip", baseArray, depth, y);
+            }
             CheckResinfo(*device, baseArray, depth);
             CheckResinfo2D(*device, baseArray, depth);
         }
-        CheckMipLoadRejected(*device);
         std::puts("image sample short cube tests passed");
         return 0;
     } catch (const std::exception& error) {

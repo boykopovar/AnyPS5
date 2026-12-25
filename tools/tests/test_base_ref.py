@@ -90,8 +90,20 @@ class BaseRefTests(unittest.TestCase):
         self.commit("first")
         with self.assertRaises(ValueError) as caught:
             base_ref.resolve(self.repo)
+        self.assertIn(str(self.repo.resolve()), str(caught.exception))
         for candidate in base_ref.CANDIDATES:
             self.assertIn(candidate, str(caught.exception))
+
+    def test_no_base_branch_resolves_a_relative_repository_path(self):
+        self.commit("first")
+        previous = os.getcwd()
+        try:
+            os.chdir(self.repo.parent)
+            with self.assertRaises(ValueError) as caught:
+                base_ref.resolve(self.repo.name)
+        finally:
+            os.chdir(previous)
+        self.assertIn(str(self.repo.resolve()), str(caught.exception))
 
 
 class ResolveTests(unittest.TestCase):

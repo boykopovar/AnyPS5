@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <thread>
 
@@ -16,6 +17,17 @@ static void RequireException(TFunction function) {
         return;
     }
     std::abort();
+}
+
+template<typename TFunction>
+static bool Faults(const char* function, TFunction functionCall) {
+    try {
+        functionCall();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 static Uint128 Make(std::uint64_t high, std::uint64_t low) { return (static_cast<Uint128>(high) << 64) | low; }
@@ -34,11 +46,11 @@ static void CheckLockFree() {
 static void CheckGenericTraps() {
     alignas(16) unsigned char object[24] = {};
     unsigned char other[24] = {};
-    RequireException<std::runtime_error>([&] { __atomic_load_nid_postfix(sizeof(object), object, other, 5); });
-    RequireException<std::runtime_error>([&] { __atomic_store_nid_postfix(sizeof(object), object, other, 5); });
-    RequireException<std::runtime_error>([&] { __atomic_exchange_nid_postfix(sizeof(object), object, other, other, 5); });
-    RequireException<std::runtime_error>(
-        [&] { __atomic_compare_exchange_nid_postfix(sizeof(object), object, other, other, 5, 5); });
+    Require(Faults("__atomic_load_nid_postfix", [&] { __atomic_load_nid_postfix(sizeof(object), object, other, 5); }));
+    Require(Faults("__atomic_store_nid_postfix", [&] { __atomic_store_nid_postfix(sizeof(object), object, other, 5); }));
+    Require(Faults("__atomic_exchange_nid_postfix", [&] { __atomic_exchange_nid_postfix(sizeof(object), object, other, other, 5); }));
+    Require(Faults("__atomic_compare_exchange_nid_postfix",
+        [&] { __atomic_compare_exchange_nid_postfix(sizeof(object), object, other, other, 5, 5); }));
 }
 
 static void CheckSixteenByteInvalidTargets() {

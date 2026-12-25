@@ -59,6 +59,12 @@ void TestRemoteTargets() {
     Require(_ZNK9Inspector22RemoteInspectionTarget22remoteDebuggingAllowedEv(&target));
     Require(Throws([] { _ZNK9Inspector22RemoteInspectionTarget22remoteDebuggingAllowedEv(nullptr); }));
     Require(Throws([] { _ZNK9Inspector22RemoteAutomationTarget20remoteControlAllowedEv(nullptr); }));
+    Require(Throws([] {
+        _ZNK9Inspector22RemoteInspectionTarget22remoteDebuggingAllowedEv(reinterpret_cast<const RemoteTarget*>(std::uintptr_t{0x10}));
+    }));
+    Require(Throws([] {
+        _ZNK9Inspector22RemoteAutomationTarget20remoteControlAllowedEv(reinterpret_cast<const RemoteTarget*>(std::uintptr_t{0x10}));
+    }));
 }
 
 void TestRemoteAutomationTargetCopy() {

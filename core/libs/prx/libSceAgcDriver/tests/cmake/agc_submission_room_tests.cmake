@@ -1,0 +1,7 @@
+if(BUILD_TESTING)
+    add_test_executable(agc_submission_room_tests tests/SubmissionRoom.cpp)
+    configure_host_test_executable(agc_submission_room_tests)
+    target_include_directories(agc_submission_room_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    add_test(NAME agc_submission_room COMMAND agc_submission_room_tests)
+    set_tests_properties(agc_submission_room PROPERTIES TIMEOUT 10)
+endif()

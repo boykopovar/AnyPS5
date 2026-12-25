@@ -332,6 +332,30 @@ int main() {
         return b.eliminate().removedSelects >= 1u && !sum.HasUses();
     });
 
+    passed &= run("a NaN test in one iteration does not hide a payload carried from the iteration before", [] {
+        for (const bool carried : {true, false}) {
+            Builder b;
+            auto& entry = *b.block;
+            auto& loop = b.program.CreateBlock();
+            auto& exit = b.program.CreateBlock();
+            b.program.BlockOrder().push_back(&loop);
+            b.program.BlockOrder().push_back(&exit);
+            entry.AddBranch(&loop);
+            loop.AddBranch(&loop);
+            loop.AddBranch(&exit);
+            b.block = &loop;
+            auto& previous = b.emit(IrOpcode::Phi, IrType::U32, {});
+            auto& sum = b.nanRule(IrOpcode::FPAdd32, b.unknown(), b.unknown());
+            auto& next = b.emit(IrOpcode::IAdd32, IrType::U32, {&sum, &b.constant(1u)});
+            previous.AddPhiOperand(&entry, &b.constant(0u));
+            previous.AddPhiOperand(&loop, &next);
+            b.keep(b.select(b.isNan(sum), b.constant(0u), carried ? previous : next));
+            const auto stats = b.eliminate();
+            if (carried ? stats.removedSelects != 0u || !sum.HasUses() : stats.removedSelects == 0u || sum.HasUses()) return false;
+        }
+        return true;
+    });
+
     passed &= run("a flush to a signed zero passes a NaN through unchanged", [] {
         Builder b;
         auto& sum = b.nanRule(IrOpcode::FPAdd32, b.unknown(), b.unknown());

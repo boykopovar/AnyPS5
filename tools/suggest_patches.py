@@ -120,7 +120,11 @@ def read_catalog(directory, object_pairs_hook=None, *, strict_numbers=False):
 
 def load_catalog(directory, title, version):
     entries = []
-    for number, entry in enumerate(read_catalog(directory, object_pairs_hook=unique_json_keys, strict_numbers=True), 1):
+    try:
+        found = read_catalog(directory, object_pairs_hook=unique_json_keys, strict_numbers=True)
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"{Path(directory) / 'index.json'}: {error}") from error
+    for number, entry in enumerate(found, 1):
         if not isinstance(entry, dict) or (entry.get("titleId"), entry.get("contentVersion")) != (title, version):
             continue
         entries.append((number, entry))
@@ -303,15 +307,19 @@ def main(argv=None):
         return code
     prefix = "No verified catalog entries" if args.list_verified else "No recommendation"
     try:
-        metadata = json.loads(args.param_json.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_keys, parse_constant=finite_json_number, parse_float=finite_json_number)
+        try:
+            metadata = json.loads(args.param_json.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_keys, parse_constant=finite_json_number, parse_float=finite_json_number)
+        except (ValueError, RecursionError) as error:
+            raise ValueError(f"{args.param_json}: {error}") from error
         if not isinstance(metadata, dict):
             raise ValueError("param.json must be an object")
         title = metadata.get("titleId")
         version = metadata.get("contentVersion")
         if not isinstance(title, str) or not title or not isinstance(version, str) or not version:
             raise ValueError("param.json needs nonempty titleId and contentVersion")
-        if not args.input.is_file() or not args.relinker.is_file():
-            raise ValueError("input and relinker must be files")
+        invalid = [str(path) for path in (args.input, args.relinker) if not path.is_file()]
+        if invalid:
+            raise ValueError("input and relinker must be files: " + ", ".join(invalid))
         if args.skip_sce_module and args.sce_module_path:
             raise ValueError("--skip-sce-module conflicts with --sce-module-path")
         if args.timeout_seconds <= 0:
@@ -320,7 +328,7 @@ def main(argv=None):
             raise ValueError(f"timeout-seconds must be at most {threading.TIMEOUT_MAX:.0f}")
         root = resolve_path(args.sce_module_path or args.input.parent)
         if not root.is_dir():
-            raise ValueError("module parent must be a directory")
+            raise ValueError(f"module parent must be a directory: {root}")
         for executable in args.executable:
             confined(root, executable)
         catalog = resolve_path(args.catalog)

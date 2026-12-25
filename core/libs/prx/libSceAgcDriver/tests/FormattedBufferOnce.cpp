@@ -180,7 +180,7 @@ int main() {
         const auto guarded = compileStores(guardedStores);
         const auto scalar = compileStores(scalarSum);
         Check(guarded == 2u, "two stores across an ended-wave branch emitted " + std::to_string(guarded) + " OpArrayLength instructions (expected 2)");
-        Check(scalar == 3u, "two scalar reads and a store of their sum emitted " + std::to_string(scalar) + " OpArrayLength instructions (expected 3)");
+        Check(scalar == 2u, "two scalar reads and a store of their sum emitted " + std::to_string(scalar) + " OpArrayLength instructions (expected 2)");
 #endif
         const auto gpuThree = Compile(3, false, true);
         Check(gpuThree.functions == gpuOne.functions && gpuThree.calls > gpuOne.calls, "formatted buffer once: two more formatted loads from a GPU-selected descriptor emitted " + std::to_string(gpuThree.functions - gpuOne.functions) + " more functions, expected calls to the shared one");

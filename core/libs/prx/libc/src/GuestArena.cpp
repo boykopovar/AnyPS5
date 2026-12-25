@@ -1233,11 +1233,22 @@ bool GuestArenaResidentSpan_nid_postfix(std::uintptr_t address, std::size_t byte
     return WindowsMappings::Get().ResidentSpan(address, bytes, start, end);
 }
 
+void GuestArenaSetArmResident_nid_no_patch(bool on) {
+    WindowsMappings::Get().SetArmResident(on);
+}
+
+bool armCompared() {
+    static const bool arm = std::getenv("APS5_ARM_COMPARED") != nullptr;
+    return arm;
+}
+
 void GuestArenaCompareWhenShared_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    if (armCompared()) return;
     WindowsMappings::Get().CompareWhenShared(address, bytes);
 }
 
 void GuestArenaCompareResidentWhenShared_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    if (armCompared()) return;
     WindowsMappings::Get().CompareWhenShared(address, bytes, true);
 }
 
@@ -1380,6 +1391,14 @@ bool GuestArenaWriteWatched_nid_postfix() {
 
 void GuestArenaSetHostWriteHook_nid_no_patch(void (*hook)(std::uintptr_t, std::size_t)) {
     Hooks::hostWriteHook.store(hook, std::memory_order_release);
+}
+
+void GuestArenaSetArmGate_nid_no_patch(bool (*gate)()) {
+#ifdef _WIN32
+    WindowsMappings::SetArmGate(gate);
+#else
+    static_cast<void>(gate);
+#endif
 }
 
 void GuestArenaSetAccessObserver_nid_postfix(void (*callback)(std::uintptr_t address, std::size_t bytes)) {
@@ -1544,7 +1563,12 @@ bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 #endif
     GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, bytes);
 #ifdef _WIN32
-    if (WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes)) return true;
+    try {
+        if (WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes)) return true;
+    } catch (...) {
+        GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+        throw;
+    }
     GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
     return false;
 #else
@@ -1596,6 +1620,20 @@ void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 #endif
     GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
 }
+
+#ifdef _WIN32
+bool GuestArenaBeginPointerImport_nid_no_patch(const void* pointer, std::size_t bytes) {
+    return WindowsMappings::Get().BeginPointerImport(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+}
+
+void GuestArenaEndPointerImport_nid_no_patch(const void* pointer, std::size_t bytes) {
+    WindowsMappings::Get().EndPointerImport(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+}
+
+bool GuestArenaHostStoresOverlap_nid_no_patch(const void* pointer, std::size_t bytes) {
+    return WindowsMappings::Get().HostStoresOverlap(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+}
+#endif
 
 #ifndef _WIN32
 namespace {

@@ -237,6 +237,72 @@ class PackageHeadersSymlinkTests(unittest.TestCase):
         with patch.object(Path, "is_symlink", return_value=True):
             with self.assertRaisesRegex(RuntimeError, "Symbolic link loop"):
                 package_headers.resolved_path(self.lib_dir / "fake_loop.hpp")
+class StripCommentsAndRawTests(unittest.TestCase):
+    def strip(self, text):
+        return package_headers._strip_comments_and_raw(text)
+
+    def test_a_line_comment_becomes_spaces_and_keeps_the_newline(self):
+        text = "int a; // note\nint b;\n"
+        stripped = self.strip(text)
+        self.assertNotIn("note", stripped)
+        self.assertIn("int a;", stripped)
+        self.assertIn("int b;", stripped)
+        self.assertEqual(len(stripped), len(text))
+        self.assertEqual(stripped.count("\n"), text.count("\n"))
+
+    def test_a_block_comment_keeps_the_extent_of_its_span(self):
+        text = "a /* xx\nyy */ b\n"
+        stripped = self.strip(text)
+        self.assertNotIn("xx", stripped)
+        self.assertNotIn("yy", stripped)
+        self.assertEqual(len(stripped), len(text))
+        self.assertEqual(stripped.count("\n"), text.count("\n"))
+
+    def test_a_line_comment_does_not_open_a_block(self):
+        text = "int a; // /* b\nint c;\n"
+        stripped = self.strip(text)
+        self.assertNotIn("/*", stripped)
+        self.assertIn("int c;", stripped)
+        self.assertEqual(stripped.count("\n"), text.count("\n"))
+
+    def test_a_string_keeps_its_content_and_its_comment_like_text(self):
+        text = 'const char* s = "not // a comment /* or this */";\n'
+        self.assertEqual(self.strip(text), text)
+
+    def test_a_string_is_kept_while_the_comment_after_it_is_dropped(self):
+        stripped = self.strip('const char* s = "kept"; // dropped\n')
+        self.assertIn('"kept"', stripped)
+        self.assertNotIn("dropped", stripped)
+
+    def test_a_raw_string_is_blanked_with_its_prefix(self):
+        self.assertEqual(self.strip('auto s = R"x(a // b)x";\n'), "auto s = " + " " * 13 + ";\n")
+
+    def test_a_prefixed_raw_string_is_recognised(self):
+        self.assertEqual(self.strip('auto s = u8R"q(line)q";\n'), "auto s = " + " " * 13 + ";\n")
+
+    def test_a_char_literal_keeps_its_quote_from_starting_a_string(self):
+        stripped = self.strip("char q = '\"'; // first\nchar r = '\"'; // second\n")
+        self.assertIn("'\"'", stripped)
+        self.assertNotIn("first", stripped)
+        self.assertNotIn("second", stripped)
+
+    def test_an_unterminated_block_comment_leaves_the_text_alone(self):
+        text = "a /* b\nc\nd\n"
+        self.assertEqual(self.strip(text), text)
+
+    def test_text_without_a_trigger_is_returned_unchanged(self):
+        text = "int a = 1;\n"
+        self.assertEqual(self.strip(text), text)
+
+    def test_a_line_comment_that_ends_the_text_is_blanked(self):
+        text = "int a; // end"
+        stripped = self.strip(text)
+        self.assertNotIn("end", stripped)
+        self.assertEqual(len(stripped), len(text))
+
+    def test_blank_span_pads_every_line_of_a_multiline_span(self):
+        self.assertEqual(package_headers._blank_span("abc\nde", 0, 6), "   \n  ")
+        self.assertEqual(package_headers._blank_span("/*x*/", 0, 5), "     ")
 
 
 class PackageHeadersPublicAndResolvedTests(unittest.TestCase):

@@ -67,7 +67,7 @@ int SelectUntilSignal(int nfds, void* readfds, void* writefds, void* exceptfds, 
         }
         const int result = KernelSelectCheckedSets_nid_no_patch(scanned, readfds, writefds, exceptfds, &slice);
         if (result != 0) return result;
-        if (SetSignalMaskCatching_nid_no_patch(nullptr, nullptr) != 0) {
+        if (SetSignalMaskCatching_nid_no_patch(nullptr, nullptr) != 0 || KernelReapRaisedDeliveries_nid_no_patch()) {
             if (!Restore(readfds, read, bytes) || !Restore(writefds, write, bytes) || !Restore(exceptfds, except, bytes)) return Fault();
             *__error_nid_postfix() = Eintr;
             return -1;

@@ -51,6 +51,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -1543,7 +1544,7 @@ void testDefaults() {
 constexpr std::size_t PairEntryBytes = 8;
 constexpr std::size_t CompactEntryBytes = 12;
 
-std::uint32_t colourTargetBlock(const void* root, std::size_t entryBytes) {
+std::pair<std::uint32_t, const ShaderRegister*> contextDefaults(const void* root, std::size_t entryBytes, std::uint32_t type) {
     const auto* bytes = static_cast<const unsigned char*>(root);
     ShaderRegister** contextBlocks = nullptr;
     const unsigned char* types = nullptr;
@@ -1563,17 +1564,29 @@ std::uint32_t colourTargetBlock(const void* root, std::size_t entryBytes) {
         bankIndex &= 0x3ffu;
         if ((bankIndex & 3u) == 0)
             ++contexts;
-        if (key != 0x38e92c91u)
+        if (key != type)
             continue;
-        check((bankIndex & 3u) == 0, "MRT0 defaults are not in the context bank");
+        check((bankIndex & 3u) == 0, "register defaults of a context type are not in the context bank");
         block = bankIndex >> 2;
         ++matches;
     }
-    check(matches == 1 && block < contexts && contextBlocks[block] != nullptr, "MRT0 defaults key is missing, repeated or outside the context blocks");
+    check(matches == 1 && block < contexts && contextBlocks[block] != nullptr, "a register defaults key is missing, repeated or outside the context blocks");
+    return {block, contextBlocks[block]};
+}
+
+std::uint32_t colourTargetBlock(const void* root, std::size_t entryBytes) {
+    const auto [block, registers] = contextDefaults(root, entryBytes, 0x38e92c91u);
     constexpr std::array<std::uint32_t, 16> offsets{0x318, 0x31b, 0x31c, 0x31d, 0x31e, 0x31f, 0x321, 0x323, 0x324, 0x325, 0x390, 0x398, 0x3a0, 0x3a8, 0x3b0, 0x3b8};
     for (std::size_t i = 0; i < offsets.size(); ++i)
-        check(contextBlocks[block][i].offset == offsets[i], "MRT0 defaults block does not hold the colour target registers");
+        check(registers[i].offset == offsets[i], "MRT0 defaults block does not hold the colour target registers");
     return block;
+}
+
+void testBlendColourDefaults(const void* root, std::size_t entryBytes) {
+    const auto* registers = contextDefaults(root, entryBytes, 0x43fbd769u).second;
+    constexpr std::array<std::uint32_t, 4> offsets{0x105, 0x107, 0x106, 0x108};
+    for (std::size_t i = 0; i < offsets.size(); ++i)
+        check(registers[i].offset == offsets[i] && registers[i].value == 0, "blend colour defaults are not red, blue, green, alpha");
 }
 
 void testDefaultsTypes() {
@@ -1584,6 +1597,10 @@ void testDefaultsTypes() {
     check(colourTargetBlock(sceAgcGetRegisterDefaults2(10), CompactEntryBytes) == 73, "versioned MRT0 defaults are not block 73 of the compact 128-entry table");
     for (std::uint32_t version = 4; version < 14; ++version)
         colourTargetBlock(sceAgcGetRegisterDefaults2(version), CompactEntryBytes);
+
+    testBlendColourDefaults(legacy, PairEntryBytes);
+    for (std::uint32_t version = 0; version < 14; ++version)
+        testBlendColourDefaults(sceAgcGetRegisterDefaults2(version), CompactEntryBytes);
 
     const auto checkCompactTypes = [](const void* root, std::uint32_t count, std::uint32_t key,
                                       std::uint32_t packedType, std::uint32_t extra) {

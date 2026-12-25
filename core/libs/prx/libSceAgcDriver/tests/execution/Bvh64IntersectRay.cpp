@@ -39,6 +39,7 @@ constexpr std::uint64_t NodeBytes = 64;
 constexpr std::uint32_t LastNode = 6;
 constexpr std::uint32_t Invalid = 0xffffffffu;
 constexpr std::uint32_t BoxSort = 0x80000000u;
+constexpr std::uint32_t BvhType = 8;
 constexpr std::uint32_t TriangleId = 0x00abc123u;
 constexpr std::array<std::uint32_t, 4> Box32Children{0x1000u, 0x1001u, 0x1002u, 0x1003u};
 constexpr std::array<std::uint32_t, 4> Box16Children{0x2000u, 0x2001u, 0x2002u, 0x2003u};
@@ -116,18 +117,26 @@ constexpr std::uint32_t Pointer(std::uint32_t node, std::uint32_t type) {
 }
 
 constexpr std::array<std::uint32_t, 4> Missed{Invalid, Invalid, Invalid, Invalid};
+constexpr std::array<std::uint32_t, 4> PastEndTriangle{0x7f800000u, 0x3f800000u, Invalid, 0u};
+constexpr std::array<std::uint32_t, 4> PastEndBarycentrics{0x7f800000u, 0x3f800000u, 0u, 0u};
 
-constexpr std::array<Case, 10> Cases{{
+constexpr std::array<Case, 16> Cases{{
     {Pointer(2, 5), Long, {Box32Children[2], Box32Children[0], Invalid, Invalid}, {Box32Children[2], Box32Children[0], Invalid, Invalid}},
     {Pointer(4, 4), Long, {Box16Children[2], Box16Children[0], Invalid, Invalid}, {Box16Children[2], Box16Children[0], Invalid, Invalid}},
     {Pointer(1, 0), Forward, {0xc0a00000u, 0xbf800000u, TriangleId, 1u}, {0xc0a00000u, 0xbf800000u, 0xbf000000u, 0xbf000000u}},
     {Pointer(1, 1), Forward, {0x7f800000u, 0x3f800000u, TriangleId + 1u, 0u}, {0xff800000u, 0xbf800000u, 0x3f000000u, 0xbf400000u}},
     {Pointer(1, 7), Long, Missed, Missed},
     {Pointer(6, 5), Long, Missed, Missed},
-    {Pointer(7, 0), Forward, Missed, Missed},
+    {Pointer(7, 0), Forward, PastEndTriangle, PastEndBarycentrics},
     {Pointer(2, 5), Short, {Box32Children[2], Invalid, Invalid, Invalid}, {Box32Children[2], Invalid, Invalid, Invalid}},
     {Pointer(1, 2), Forward, {0x7f800000u, 0x3f800000u, TriangleId + 2u, 0u}, {0x7f800000u, 0x3f800000u, 0x3fc00000u, 0x3f400000u}},
     {Pointer(1, 3), Forward, {0x41200000u, 0x40000000u, TriangleId + 3u, 1u}, {0x41200000u, 0x40000000u, 0x3f000000u, 0x3f000000u}},
+    {Pointer(7, 1), Forward, PastEndTriangle, PastEndBarycentrics},
+    {Pointer(7, 3), Long, PastEndTriangle, PastEndBarycentrics},
+    {Pointer(0x100000, 2), Forward, PastEndTriangle, PastEndBarycentrics},
+    {Pointer(7, 4), Long, Missed, Missed},
+    {Pointer(7, 5), Long, Missed, Missed},
+    {Pointer(7, 6), Long, Missed, Missed},
 }};
 
 constexpr std::array<std::array<float, 6>, 4> Boxes{{
@@ -251,19 +260,18 @@ std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t by
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
 }
 
-std::array<std::uint32_t, 4> BvhDescriptor(std::uint64_t base, std::uint64_t lastNode, bool barycentric) {
-    return {static_cast<std::uint32_t>(base >> 8u), static_cast<std::uint32_t>((base >> 40u) & 0xffu) | BoxSort, static_cast<std::uint32_t>(lastNode), static_cast<std::uint32_t>((lastNode >> 32u) & 0x3ffu) | (barycentric ? 1u << 24u : 0u)};
+std::array<std::uint32_t, 4> BvhDescriptor(std::uint64_t base, std::uint64_t lastNode, bool barycentric, std::uint32_t type) {
+    return {static_cast<std::uint32_t>(base >> 8u), static_cast<std::uint32_t>((base >> 40u) & 0xffu) | BoxSort, static_cast<std::uint32_t>(lastNode), static_cast<std::uint32_t>((lastNode >> 32u) & 0x3ffu) | (barycentric ? 1u << 24u : 0u) | (type << 28u)};
 }
 
-void Run(AgcDriver::VulkanDevice& device, const GuestBlock& guest, bool addressInPointer, bool barycentric) {
-    const auto address = guest.Address();
+void Run(AgcDriver::VulkanDevice& device, std::uint64_t address, bool addressInPointer, bool barycentric, std::uint32_t type) {
     FillInput(addressInPointer ? address >> 3u : 0u);
     Output.fill(0xdeadbeefu);
     std::vector<std::uint32_t> userData(16, 0u);
     const auto input = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u));
     const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(Output.size() * 4u));
-    const auto narrow = BvhDescriptor(address, LastNode, barycentric);
-    const auto wide = addressInPointer ? BvhDescriptor(0u, address / NodeBytes + LastNode, barycentric) : narrow;
+    const auto narrow = BvhDescriptor(address, LastNode, barycentric, type);
+    const auto wide = addressInPointer ? BvhDescriptor(0u, address / NodeBytes + LastNode, barycentric, type) : narrow;
     std::copy(input.begin(), input.end(), userData.begin());
     std::copy(output.begin(), output.end(), userData.begin() + 4);
     std::copy(narrow.begin(), narrow.end(), userData.begin() + 8);
@@ -335,8 +343,8 @@ bool RunFault(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::uint32_t 
     std::vector<std::uint32_t> userData(16, 0u);
     const auto input = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u));
     const auto outputDescriptor = BufferDescriptor(results, static_cast<std::uint32_t>(Threads * Record * 4u));
-    const auto narrow = BvhDescriptor(fault, LastNode, false);
-    const auto wide = BvhDescriptor(0u, fault / NodeBytes + LastNode, false);
+    const auto narrow = BvhDescriptor(fault, LastNode, false, BvhType);
+    const auto wide = BvhDescriptor(0u, fault / NodeBytes + LastNode, false, BvhType);
     std::copy(input.begin(), input.end(), userData.begin());
     std::copy(outputDescriptor.begin(), outputDescriptor.end(), userData.begin() + 4);
     std::copy(narrow.begin(), narrow.end(), userData.begin() + 8);
@@ -370,11 +378,11 @@ bool RunFault(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::uint32_t 
     return changed != 0u;
 }
 
-void Check(bool addressInPointer, bool barycentric) {
-    const std::string mode = std::string(addressInPointer ? "address in the node pointer" : "base in the descriptor") + (barycentric ? ", barycentrics" : ", triangle ids");
+void Check(bool addressInPointer, bool barycentric, std::uint32_t type) {
+    const std::string mode = std::string(addressInPointer ? "address in the node pointer" : "base in the descriptor") + (barycentric ? ", barycentrics" : ", triangle ids") + ", descriptor type " + std::to_string(type);
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         const auto& test = Cases[tid % Cases.size()];
-        const auto& expected = barycentric ? test.barycentric : test.expected;
+        const auto expected = type < BvhType ? std::array<std::uint32_t, 4>{} : barycentric ? test.barycentric : test.expected;
         for (std::uint32_t form = 0; form < Forms; ++form) {
             for (std::uint32_t dword = 0; dword < 4u; ++dword) {
                 const auto actual = Output[tid * Record + form * 4u + dword];
@@ -399,9 +407,19 @@ int main() {
         FillNodes(guest);
         for (const bool barycentric : {false, true}) {
             for (const bool addressInPointer : {true, false}) {
-                Run(*device, guest, addressInPointer, barycentric);
-                Check(addressInPointer, barycentric);
+                for (const std::uint32_t type : {8u, 15u, 7u, 0u}) {
+                    Run(*device, guest.Address(), addressInPointer, barycentric, type);
+                    Check(addressInPointer, barycentric, type);
+                }
             }
+        }
+        Run(*device, 0u, false, false, 0u);
+        Check(false, false, 0u);
+        const auto unmapped = guest.Address() + BlockBytes;
+        Require(!GuestAllocations::Mutation().Overlaps(reinterpret_cast<const void*>(unmapped), NodeBytes * (LastNode + 2u)), "bvh64 intersect ray: the unmapped nodes are registered");
+        for (const bool addressInPointer : {true, false}) {
+            Run(*device, unmapped, addressInPointer, false, 0u);
+            Check(addressInPointer, false, 0u);
         }
         const auto native = device->Target();
         const auto split = device->ComputeTarget(32);

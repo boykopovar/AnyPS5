@@ -22,7 +22,7 @@
 
 ## change [EmitSetAttribute](../../../core/shader/recompiler/SpirvBackend/src/SpirvModuleEmitter.cpp)
 
-- [EmitSetAttribute](../../../core/shader/recompiler/SpirvBackend/src/SpirvModuleEmitter.cpp) clips primitives with a (0,0,0,0) clip-pos vertex via an extra `gl_ClipDistance` element on VS/TES, matching Radeon 610M (RDNA2, RADV) and llvmpipe; without it NVIDIA 615.78.08 draws at viewport centre. Measured for triangle strip/list and (0,0,0,0) points (610M skips, NVIDIA draws centre, llvmpipe draws top-left); lines are clipped by the same element and unmeasured. Mesh, GS, and generated barycentric GS omit it; generated rect-list and barycentric tess stages forward VS's array; VS/TES already using all 8 guest clip+cull distances omit it (NVIDIA 615.78.08 draws centre); devices without `shaderClipDistance` throw on VS compile. PS5 rasteriser unmeasured.
+- [EmitSetAttribute](../../../core/shader/recompiler/SpirvBackend/src/SpirvModuleEmitter.cpp) clips primitives with a (0,0,0,0) clip-pos vertex via an extra `gl_ClipDistance` element on VS/TES, matching Radeon 610M (RDNA2, RADV) and llvmpipe; without it NVIDIA 615.78.08 draws at viewport centre. Measured for triangle strip/list and (0,0,0,0) points (610M skips, NVIDIA draws centre, llvmpipe draws top-left); lines are clipped by the same element and unmeasured. Mesh and GS omit it; generated rect-list, barycentric GS and barycentric tess stages forward VS's array; VS/TES already using all 8 guest clip+cull distances omit it (NVIDIA 615.78.08 draws centre); devices without `shaderClipDistance` throw on VS compile. PS5 rasteriser unmeasured.
 
 ## change [PERSP_SAMPLE and LINEAR_SAMPLE](../../../core/shader/recompiler/Translation/src/InstructionTranslator.cpp)
 

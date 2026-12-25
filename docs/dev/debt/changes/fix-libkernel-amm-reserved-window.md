@@ -31,4 +31,4 @@
 
 ## add Functional
 
-- [AMM pages in the write tracker](../../../core/libs/prx/libSceAgcDriver/Execution/src/GuestMemory.cpp) (libSceAgcDriver) - on Windows the write tracker and owned-draw proofs cover only the user arena, so AMM pages are re-uploaded at every use; frame captures record them as host ranges that replay does not restore
+- [AMM pages in owned-draw proofs and frame captures](../../../core/libs/prx/libSceAgcDriver/Execution/src/FrameRecorder.cpp) (libSceAgcDriver) - on Windows owned-draw proofs cover only the user arena, so a vertex or index buffer in the AMM window that left the write watch is copied again at every draw; frame captures record AMM pages as host ranges, so stores into AMM pages the GPU cannot see get no deltas
