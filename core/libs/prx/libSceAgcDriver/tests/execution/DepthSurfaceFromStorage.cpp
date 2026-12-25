@@ -56,7 +56,7 @@ constexpr std::uint32_t TileDepth64KB = 0x18;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type2DArray = 13;
 constexpr std::size_t PlaneBytes = 65536;
-constexpr std::size_t BlockBytes = 110 * PlaneBytes;
+constexpr std::size_t BlockBytes = 112 * PlaneBytes;
 constexpr std::uint32_t RowPasses = 15;
 
 alignas(256) constexpr std::array<std::uint32_t, 9> StoreRowCode{
@@ -382,6 +382,45 @@ void PaddingOutOfRangeCase(AgcDriver::VulkanDevice& device, const DepthFastClear
     WritePattern(plane, false, pipeBankXor);
     BindWithoutUnrestrictedRange(device, ZPlane(plane, pipeBankXor), PatternExtent);
     RequirePattern(device, shaders, plane, false, what, pipeBankXor);
+}
+
+void DiscardedSeedCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane, bool written) {
+    const std::string what = std::string("a D32 depth surface over a 0.25 plane, bound ") + (written ? "for depth writes" : "read-only") + " in a batch a failed submit discarded";
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    FillPlane(plane, 0.25f);
+    AgcDriver::Graphics::DepthTarget target{Address(plane), 0, {Width, Height}, VK_FORMAT_D32_SFLOAT, 1.0f};
+    target.depthSwizzle = ZSwizzle();
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        auto* recorder = AgcDriver::Graphics::Recorder::Active();
+        if (recorder == nullptr || recorder->Device() != context.device) {
+            std::printf("not checked: %s: no active recorder of this device holds the bind\n", what.c_str());
+            return;
+        }
+        recorder->Submit();
+        Require(AgcDriver::Graphics::DepthSurfaceView(context, target, written) != VK_NULL_HANDLE, what + ": the bind has no view");
+        Require(recorder->Recording(), what + ": the bind recorded nothing");
+        AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(1);
+        bool failed = false;
+        try {
+            recorder->Submit();
+        } catch (const std::runtime_error&) {
+            failed = true;
+        }
+        AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(0);
+        Require(failed, what + ": the submit did not fail");
+    }
+    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(Address(plane), PlaneBytes));
+    device.WaitIdle();
+    AgcDriver::GuestMemory::FlushGpuWrites(Address(plane), PlaneBytes);
+    std::size_t changed = 0;
+    for (std::size_t offset = 0; offset < PlaneBytes; offset += sizeof(float)) {
+        float depth;
+        std::memcpy(&depth, plane + offset, sizeof(depth));
+        changed += depth != 0.25f;
+    }
+    if (changed != 0) failures.push_back(what + ": " + std::to_string(changed) + " texels of the plane in guest memory no longer hold 0.25");
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, ZPlane(plane), {}), 0, what + ", bound again and tested LESS at 0.5");
 }
 
 void SeedUnderMultisampleColorCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane) {
@@ -747,6 +786,8 @@ int main() {
         OutOfRangePlaneCase(*device, shaders, block.Plane(103), 0x40000000u, "a new D32 depth surface over a 0.25 plane with one texel of 2.0, bound without VK_EXT_depth_range_unrestricted, tested LESS at 0.5");
         OutOfRangePlaneCase(*device, shaders, block.Plane(108), 0x7fc00000u, "a new D32 depth surface over a 0.25 plane with one NaN texel, bound without VK_EXT_depth_range_unrestricted, tested LESS at 0.5");
         PaddingOutOfRangeCase(*device, shaders, block.Plane(104), "a new 192x136 D32 depth surface with pipe/bank XOR 0xcf00 and -1.0 in its block padding, bound without VK_EXT_depth_range_unrestricted, tested LESS at 0.5");
+        DiscardedSeedCase(*device, shaders, block.Plane(110), false);
+        DiscardedSeedCase(*device, shaders, block.Plane(111), true);
         SeedUnderMultisampleColorCase(*device, block.Plane(109));
 
         if (!failures.empty()) {

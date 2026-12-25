@@ -5619,6 +5619,23 @@ void claimTargetPlanes(const DepthTarget& target) {
     if (target.htileAddress != 0u) ClaimMultisampleTargetMemory(target.htileAddress, HtileMetadataBytes(target.extent));
 }
 
+void abandonSurface(const std::shared_ptr<std::atomic<bool>>& active) {
+    std::lock_guard lock(surfacesMutex());
+    active->store(false, std::memory_order_release);
+    const auto found = std::ranges::find_if(surfaces(), [&](const auto& surface) { return surface->active == active; });
+    if (found != surfaces().end()) retire(**found);
+}
+
+void seedFromMemory(const Context& context, DepthSurface& surface) {
+    try {
+        surface.SyncFromMemory(mirrorResource(surface.target), false, false, true);
+        if (auto* recorder = RecorderFor(context)) recorder->OnDiscard([active = surface.active] { abandonSurface(active); });
+    } catch (...) {
+        abandonSurface(surface.active);
+        throw;
+    }
+}
+
 void bindSurface(const Context& context, DepthSurface* surface, const DepthTarget& target, bool created, bool cleared, VkImageAspectFlags htileCleared, bool depthWritten, bool stencilTested, bool stencilWritten, std::span<DepthSurface* const> drawing) {
     if (surface->retired) surfacesSerial.fetch_add(1, std::memory_order_release);
     surface->retired = false;
@@ -5639,7 +5656,10 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     if (!created) surface->NoteHtileClear(htileCleared);
     settleUntouchedPages(*surface);
     const bool depthCleared = created && (clearAspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
-    if (mirrorable(target)) surface->SyncFromMemory(mirrorResource(target), false, depthCleared, created && !depthSupplied && !depthCleared && target.htileAddress == 0);
+    if (mirrorable(target)) {
+        if (created && !depthSupplied && !depthCleared && target.htileAddress == 0) seedFromMemory(context, *surface);
+        else surface->SyncFromMemory(mirrorResource(target), false, depthCleared);
+    }
     if (surface->StencilMirrorable()) surface->SyncStencilFromMemory(stencilResource(target));
     surface->TakeStencilStorage();
     surface->ApplyFastClear();
