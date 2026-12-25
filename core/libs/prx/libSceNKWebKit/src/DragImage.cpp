@@ -14,7 +14,7 @@ namespace {
 
 using NKWebKit::WebCoreAbi::DragImage;
 using NKWebKit::WebCoreAbi::Optional;
-using NKWebKit::WebCoreAbi::Path;
+using Path = NKWebKit::WebCoreAbi::DragImagePath;
 using NKWebKit::WebCoreAbi::TextIndicatorData;
 
 DragImage* Checked(DragImage* self, const char* operation) {

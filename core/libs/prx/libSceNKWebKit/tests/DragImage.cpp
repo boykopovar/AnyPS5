@@ -13,7 +13,7 @@
 
 using NKWebKit::WebCoreAbi::DragImage;
 using NKWebKit::WebCoreAbi::Image;
-using NKWebKit::WebCoreAbi::Path;
+using Path = NKWebKit::WebCoreAbi::DragImagePath;
 using NKWebKit::WebCoreAbi::PathImpl;
 using NKWebKit::WebCoreAbi::PathLineTo;
 using NKWebKit::WebCoreAbi::PathRoundedRect;
