@@ -31,6 +31,7 @@
 #include "prx/libSceNKWebKit/include/InspectorConsoleMessageExports.hpp"
 #include "prx/libSceNKWebKit/include/InspectorFrontendDispatcherExports.hpp"
 #include "prx/libSceNKWebKit/include/InspectorInjectedScriptExports.hpp"
+#include "prx/libSceNKWebKit/include/InspectorJavaScriptAgentsExports.hpp"
 #include "prx/libSceNKWebKit/include/InspectorProtocolExports.hpp"
 #include "prx/libSceNKWebKit/include/InspectorScriptDebugServerExports.hpp"
 #include "prx/libSceNKWebKit/include/InspectorTargetExports.hpp"

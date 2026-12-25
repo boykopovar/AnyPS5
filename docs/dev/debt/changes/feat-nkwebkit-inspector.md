@@ -5,7 +5,7 @@
 - [Inspector::BackendDispatcher](../../../core/libs/prx/libSceNKWebKit/src/InspectorBackendDispatcher.cpp) (libSceNKWebKit) - not compared with a console module. The object layouts, error texts and reply format follow [InspectorBackendDispatcher.cpp](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/JavaScriptCore/inspector/InspectorBackendDispatcher.cpp#L58-L318) of WebKit 613.1.17 and were compared with a build of WebKit 610.2.8. A request id is a `long` for a program below SDK 6.00, as in that build, and an `int` from 6.00 on. An error code past the table throws where the source reads outside it. The optional id keeps its flag last, where 610 has it first; no header reads it. After a collision its tables step by a second hash, as in 613, while the `JSON` objects of [WtfJsonObject.cpp](../../../core/libs/prx/libSceNKWebKit/src/WtfJsonObject.cpp) step by 1, 2, 3. Null objects throw. Closes when: compared with a console module.
 - [Inspector protocol dispatchers](../../../core/libs/prx/libSceNKWebKit/src/InspectorProtocolExports.cpp) (libSceNKWebKit) - not compared with a console module. The commands of the 22 domains follow the [protocol files](https://github.com/WebKit/WebKit/tree/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/JavaScriptCore/inspector/protocol) of WebKit 613.1.17. 204 of the 218 gave the same replies as a build of WebKit 610.2.8, which lacks the other 14 or has them with other parameters. Where that build differs the 613 text is followed: a handler error with an empty text is still an error, the dispatcher resolves enum strings, and an async callback arrives with one reference. A number outside the `int` range becomes `INT_MIN`, as the target's conversion gives. Closes when: compared with a console module.
 - [Inspector protocol handler calls](../../../core/libs/prx/libSceNKWebKit/src/InspectorProtocol.cpp) (libSceNKWebKit) - all 218 commands call their handlers as in WebKit 613.1.17: the handler returns one `Expected` object through the hidden first argument, as its [generator](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/JavaScriptCore/inspector/scripts/codegen/generate_cpp_backend_dispatcher_implementation.py) writes it. For other programs `BackendDispatcher::dispatch` stops by name: below SDK 6.00 for every domain, because WebKit 610 passes an error string and references to the results, and from SDK 9.00 on for Animation, CSS, Console, DOM, DOMDebugger, Debugger, Network, Page and Runtime, which differ in WebKit 616.1.27. A null handler, a null object or array that the protocol requires in a result, and an enum result outside its type throw. Closes when: the handlers of 610 and 616 are called too and one is compared with a console module.
-- [Inspector deleting destructors](../../../core/libs/prx/libSceNKWebKit/src/InspectorProtocolExports.cpp) (libSceNKWebKit) - `D0` of `SupplementalBackendDispatcher`, `InspectorTarget`, `RemoteControllableTarget`, `RemoteAutomationTarget`, `RemoteInspector::Client`, `InjectedScriptModule` and the 21 `<Domain>BackendDispatcherHandler` classes ends in `GuestFault` for every object: the classes have pure virtual functions, and the compiler emits only a trap for the deleting destructor of such a class, as a build of WebKit 610.2.8 shows. Closes when: compared with a console module.
+- [Inspector deleting destructors](../../../core/libs/prx/libSceNKWebKit/src/InspectorProtocolExports.cpp) (libSceNKWebKit) - `D0` of `SupplementalBackendDispatcher`, `InspectorTarget`, `RemoteControllableTarget`, `RemoteAutomationTarget`, `RemoteInspector::Client`, `InjectedScriptModule`, the 21 `<Domain>BackendDispatcherHandler` classes, `InspectorAuditAgent` and `InspectorRuntimeAgent` with their thunks ends in `GuestFault` for every object: the classes have pure virtual functions, and the compiler emits only a trap for the deleting destructor of such a class, as a build of WebKit 610.2.8 shows. Closes when: compared with a console module.
 - [Inspector::RemoteInspector](../../../core/libs/prx/libSceNKWebKit/src/RemoteInspector.cpp) (libSceNKWebKit) - not compared with a console module. It follows [RemoteInspector.cpp](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/JavaScriptCore/inspector/remote/RemoteInspector.cpp#L38-L266) of WebKit 613.1.17 and was compared with a build of WebKit 610.2.8, whose `stop` does not call `closeAutomationSession`. Below SDK 6.00 the client table and the key order of a listing follow the source of 610.2.2 only. The client of WebKit 608 (SDK 1.00 to 2.70), which has six functions, is not served. `connect`, `setup` and `RemoteInspectorServer::start` stay stubs: they need the run loop and the socket thread. Everything that needs a connection throws. Only Cocoa code pauses for automatic inspection, so `waitingForAutomaticInspection` is always false. The destructor throws if parsers are set. Closes when: compared with a console module and `connect` works.
 - [Inspector remote targets](../../../core/libs/prx/libSceNKWebKit/src/RemoteInspectorTargets.cpp) (libSceNKWebKit) - not compared with a console module. `RemoteControllableTarget`, `RemoteAutomationTarget` and `RemoteInspectionTarget` follow the [headers](https://github.com/WebKit/WebKit/tree/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/JavaScriptCore/inspector/remote) of WebKit 613.1.17 and were compared with a build of WebKit 610.2.8. For a program built for SDK 9.00 or later `RemoteInspectionTarget` has the 24 bytes of WebKit 616.1.27, where the byte at 12 is `Inspectable` (0 is allowed) and the process id of the presenting application stands at 16; that form follows the source only. The flag that 616 adds to `RemoteAutomationTarget` at 13 is always written. WebKit 608 (SDK 1.00 to 2.70) has other numbers for the target types; that form is not served. Closes when: compared with a console module.
 - [Inspector frontend events](../../../core/libs/prx/libSceNKWebKit/src/InspectorFrontendDispatchers.cpp) (libSceNKWebKit) - not compared with a console module. The 55 events follow the [protocol files](https://github.com/WebKit/WebKit/tree/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/JavaScriptCore/inspector/protocol) of WebKit 613.1.17 and gave the same messages as a build of WebKit 610.2.8. `customElementStateChanged` and `recordingStarted` take the enum numbers of WebKit 610, 613 and 616, which do not overlap, and stop by name for any other. Closes when: compared with a console module.
@@ -14,6 +14,7 @@
 - [JSC::HandleSet](../../../core/libs/prx/libSceNKWebKit/src/JscStrongHandle.cpp) (libSceNKWebKit) - not compared with a console module. Node, block and set follow [HandleSet.h](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/JavaScriptCore/heap/HandleSet.h) and HandleBlock.h of WebKit 613.1.17: 80 bytes with a list for cells and one for all other handles. Contents and order of both lists were equal to a build of WebKit 610.2.8. The set has 128 bytes in WebKit 610 and 48 in 616.1.27, so for programs below SDK 6.00 and from 9.00 on `grow` and every copy, assignment or release of a filled handle stop. A handle made from a `VM` does not exist yet. Closes when: compared with a console module.
 - [Inspector::ConsoleMessage](../../../core/libs/prx/libSceNKWebKit/src/InspectorConsoleMessage.cpp) (libSceNKWebKit) - not compared with a console module. The accessors, `clear` and the destructors of `ConsoleMessage` and `ScriptArguments` behaved like a build of WebKit 610.2.8; the 88-byte layout follows [ConsoleMessage.h](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/JavaScriptCore/inspector/ConsoleMessage.h) of WebKit 613.1.17. In WebKit 608 (SDK 1.00 to 2.70) the type has four bytes, so the text stands at 16; that form is not served. The constructors of `ScriptArguments`, `createScriptArguments` and everything that converts a script value stay stubs because they need the script engine. An index past the arguments throws. Closes when: compared with a console module and the constructors exist.
 - [Inspector::ScriptDebugServer::removeBreakpointActions](../../../core/libs/prx/libSceNKWebKit/src/InspectorScriptDebugServer.cpp) (libSceNKWebKit) - not compared with a console module. The class does not exist in WebKit 613.1.17, so the function, the offset 160 of its table and the search after a hash collision follow [WebKit 610.2.8](https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/JavaScriptCore/inspector/ScriptDebugServer.cpp#L64-L69). 240 sets of colliding ids gave the same buckets as its build. Closes when: compared with a console module.
+- [Inspector script agents](../../../core/libs/prx/libSceNKWebKit/src/InspectorJavaScriptAgents.cpp) (libSceNKWebKit) - not compared with a console module. The destructors and small functions of `InspectorAuditAgent`, `InspectorHeapAgent`, `InspectorRuntimeAgent` and `InspectorScriptProfilerAgent` follow their [sources](https://github.com/WebKit/WebKit/tree/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/JavaScriptCore/inspector/agents) in WebKit 613.1.17 and behaved like a build of WebKit 610.2.8. The constructors, the functions that start or stop a profiler and `clearHeapSnapshots` stay stubs because they need `JSC::VM`, so no code here creates these agents. `InspectorRuntimeAgent::enable(String&)` has the signature of 610. The heap agent sends the collection type numbers of the WebKit the program was built against (610, 613 or 616), takes all three and stops by name for any other. Closes when: compared with a console module and the constructors exist.
 
 ## change [No-op exports]
 - [No-op exports](../../../core/libs/prx/libSceNKWebKit/src/NoOpExports.cpp) (libSceNKWebKit) - 203 exports whose 11.00 body is a bare `ret` still throw (152 C++, 51 C API): no evidence they return `void`. `JSRemoteInspectorServerStart` and `JSRemoteInspectorSetLogToSystemConsole` also throw: upstream they depend on the build or global state (JSRemoteInspector.cpp L72-75, JSRemoteInspectorServer.cpp L33-46). The other 155 bare-`ret` exports are empty: 113 destructors, 2 constructors and 40 declared `void`, among them `JSRemoteInspectorStart`, whose source creates the inspector (L53-58); measured only on 11.00 `libSceNKWebKit.sprx` (SHA-256 `3af992253665387feeb5df90ff27dff683e3aa270cc4d92a0535b46ab18fa20d`). `JSRemoteInspectorSetParentProcessInformation` is `void` by source only ([JSRemoteInspector.cpp](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/JavaScriptCore/API/JSRemoteInspector.cpp#L60-L70)); its 11.00 body was not checked.
@@ -172,6 +173,24 @@
 
 ## remove | `_ZN9Inspector18InjectedScriptHostD2Ev` | `igYCKlMX2RI` |
 
+## remove | `_ZN9Inspector18InspectorHeapAgent17didGarbageCollectEN3JSC15CollectionScopeE` | `FuyOGJaB15A` |
+
+## remove | `_ZN9Inspector18InspectorHeapAgent18willGarbageCollectEv` | `sUpnddNKE3A` |
+
+## remove | `_ZN9Inspector18InspectorHeapAgent29dispatchGarbageCollectedEventENS_8Protocol4Heap17GarbageCollection4TypeEN3WTF7SecondsES6_` | `NQ4SAyyv9yk` |
+
+## remove | `_ZN9Inspector18InspectorHeapAgentD0Ev` | `cbxQvl0FscU` |
+
+## remove | `_ZN9Inspector18InspectorHeapAgentD1Ev` | `nC0Zgj4tVAY` |
+
+## remove | `_ZN9Inspector18InspectorHeapAgentD2Ev` | `t7Sao1Z9Vgc` |
+
+## remove | `_ZN9Inspector19InspectorAuditAgentD0Ev` | `QRVGV6+ykOU` |
+
+## remove | `_ZN9Inspector19InspectorAuditAgentD1Ev` | `seiFdosfod4` |
+
+## remove | `_ZN9Inspector19InspectorAuditAgentD2Ev` | `6jTdIXHSF4E` |
+
 ## remove | `_ZN9Inspector20CSSBackendDispatcher6createERNS_17BackendDispatcherEPNS_27CSSBackendDispatcherHandlerE` | `hEA4jRhQHeE` |
 
 ## remove | `_ZN9Inspector20CSSBackendDispatcherC1ERNS_17BackendDispatcherEPNS_27CSSBackendDispatcherHandlerE` | `LN2PdsxVp4k` |
@@ -267,6 +286,12 @@
 ## remove | `_ZN9Inspector21InjectedScriptManagerD1Ev` | `dgy+itLNWbM` |
 
 ## remove | `_ZN9Inspector21InjectedScriptManagerD2Ev` | `jPHPessHa1Q` |
+
+## remove | `_ZN9Inspector21InspectorRuntimeAgentD0Ev` | `ilvKlfjyUHo` |
+
+## remove | `_ZN9Inspector21InspectorRuntimeAgentD1Ev` | `TJmeruk9Dh4` |
+
+## remove | `_ZN9Inspector21InspectorRuntimeAgentD2Ev` | `ME+KyIgladA` |
 
 ## remove | `_ZN9Inspector21PageBackendDispatcher6createERNS_17BackendDispatcherEPNS_28PageBackendDispatcherHandlerE` | `QUJD3ow+ARM` |
 
@@ -536,6 +561,14 @@
 
 ## remove | `_ZN9Inspector28HeapBackendDispatcherHandlerD0Ev` | `k4HfprWhc0Q` |
 
+## remove | `_ZN9Inspector28InspectorScriptProfilerAgent17didEvaluateScriptEN3WTF7SecondsEN3JSC15ProfilingReasonE` | `2SiHIPaxvxw` |
+
+## remove | `_ZN9Inspector28InspectorScriptProfilerAgent8addEventEN3WTF7SecondsES2_N3JSC15ProfilingReasonE` | `CCjsMjCwCWE` |
+
+## remove | `_ZN9Inspector28InspectorScriptProfilerAgentD0Ev` | `ikTNlkIaVhU` |
+
+## remove | `_ZN9Inspector28InspectorScriptProfilerAgentD1Ev` | `XAqBKPLfJnQ` |
+
 ## remove | `_ZN9Inspector28PageBackendDispatcherHandlerC2ERKS0_` | `Eh7uskcjFl4` |
 
 ## remove | `_ZN9Inspector28PageBackendDispatcherHandlerC2Ev` | `xAE5zO3kEi0` |
@@ -730,6 +763,8 @@
 
 ## remove | `_ZNK9Inspector18InjectedScriptBase31hasAccessToInspectedScriptStateEv` | `gNQcjhVwM+U` |
 
+## remove | `_ZNK9Inspector19InspectorAuditAgent14hasActiveAuditEv` | `Dcu5h6UKIKE` |
+
 ## remove | `_ZNK9Inspector20InspectorTargetAgent14connectionTypeEv` | `3wDKZRIqEA0` |
 
 ## remove | `_ZNK9Inspector22RemoteAutomationTarget8isPairedEv` | `ew8ebxoQMLo` |
@@ -740,10 +775,40 @@
 
 ## remove | `_ZNK9Inspector22RemoteInspectionTarget4nameEv` | `hep5VUibI2A` |
 
+## remove | `_ZNK9Inspector28InspectorScriptProfilerAgent18isAlreadyProfilingEv` | `tH-+IbGsGNE` |
+
 ## remove | `_ZThn16_N9Inspector14InspectorAgentD0Ev` | `UQzEKNbOEzI` |
 
 ## remove | `_ZThn16_N9Inspector14InspectorAgentD1Ev` | `EbEbBKHhqvM` |
 
+## remove | `_ZThn16_N9Inspector18InspectorHeapAgentD0Ev` | `6ZG4asYB-+M` |
+
+## remove | `_ZThn16_N9Inspector18InspectorHeapAgentD1Ev` | `L+EQZi9lhrE` |
+
+## remove | `_ZThn16_N9Inspector19InspectorAuditAgentD0Ev` | `OqPy5+E3JrY` |
+
 ## remove | `_ZThn16_N9Inspector20InspectorTargetAgentD0Ev` | `tSxzKJq0HIw` |
 
 ## remove | `_ZThn16_N9Inspector20InspectorTargetAgentD1Ev` | `5U-VsLRlRsY` |
+
+## remove | `_ZThn16_N9Inspector21InspectorRuntimeAgentD0Ev` | `AqqoCHSoK7Y` |
+
+## remove | `_ZThn16_N9Inspector21InspectorRuntimeAgentD1Ev` | `TxVzovyEODc` |
+
+## remove | `_ZThn16_N9Inspector28InspectorScriptProfilerAgentD0Ev` | `dbzPEmNY4C0` |
+
+## remove | `_ZThn16_N9Inspector28InspectorScriptProfilerAgentD1Ev` | `8h1tiaq-9Fc` |
+
+## remove | `_ZThn24_N9Inspector18InspectorHeapAgent17didGarbageCollectEN3JSC15CollectionScopeE` | `pyCXumhqCwA` |
+
+## remove | `_ZThn24_N9Inspector18InspectorHeapAgent18willGarbageCollectEv` | `uvdBMpdVn1A` |
+
+## remove | `_ZThn24_N9Inspector18InspectorHeapAgentD1Ev` | `kyf-GqSLmwg` |
+
+## remove | `_ZThn24_N9Inspector28InspectorScriptProfilerAgent17didEvaluateScriptEN3WTF7SecondsEN3JSC15ProfilingReasonE` | `wOPGv1BomT4` |
+
+## remove | `_ZThn24_N9Inspector28InspectorScriptProfilerAgentD0Ev` | `ei92h4vDiPU` |
+
+## remove | `_ZThn24_N9Inspector28InspectorScriptProfilerAgentD1Ev` | `G4J2MwKCa2Q` |
+
+## remove | `_ZThn24_NK9Inspector28InspectorScriptProfilerAgent18isAlreadyProfilingEv` | `W5zgLuJ-xXU` |
