@@ -200,10 +200,15 @@ void MultiRangeRetiring(const Region& region) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (Since(before, spans, current) && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
     Require(!Since(before, spans, current), "the multi-range mutation did not wait for the second lease");
-    Spans retiring;
-    spans.clear();
-    const bool answered = GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(before, spans, current, &retiring);
-    const bool bothRetiring = Covers(retiring, region.At(0), region.At(0x4000)) && Covers(retiring, region.At(0x8000), region.At(0xc000));
+    bool answered = false;
+    bool bothRetiring = false;
+    do {
+        Spans retiring;
+        spans.clear();
+        answered = GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(before, spans, current, &retiring);
+        bothRetiring = Covers(retiring, region.At(0), region.At(0x4000)) && Covers(retiring, region.At(0x8000), region.At(0xc000));
+        if (!bothRetiring) std::this_thread::yield();
+    } while (answered && !bothRetiring && std::chrono::steady_clock::now() < deadline);
     const auto rechecked = GuestAllocationsPinReadable_nid_no_patch(region.At(0), 0x1000);
     second.reset();
     mutator.join();
