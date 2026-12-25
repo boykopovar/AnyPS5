@@ -152,6 +152,18 @@ void TestCleanContentType() {
     Require(!absent->platformRequestUpdated);
 }
 
+void TestCleanReleasesAtoms() {
+    const auto* text = reinterpret_cast<const unsigned char*>("https://atom.example/");
+    auto* request = NewRequest();
+    String atom = _ZN3WTF14AtomStringImpl3addEPKhj(text, 21);
+    _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(request, HTTPHeaderName::Referer, &atom);
+    Require(atom.impl->refCount == 4);
+    atom = String();
+    Clean(request, 0);
+    Require(Header(*request, HTTPHeaderName::Referer) == "<null>");
+    Require(!_ZN3WTF14AtomStringImpl6lookUpEPKhj(text, 21).impl);
+}
+
 void TestCleanRejects() {
     Require(Throws([] { Clean(nullptr, 0); }));
     for (const std::uint8_t keep : {std::uint8_t(0), std::uint8_t(0x3F), std::uint8_t(0xFF)}) {
@@ -219,6 +231,7 @@ void TestUpdateRejects() {
 int main() {
     TestClean();
     TestCleanContentType();
+    TestCleanReleasesAtoms();
     TestCleanRejects();
     TestUpdate();
     TestUpdateRejects();
