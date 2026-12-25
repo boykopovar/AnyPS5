@@ -134,14 +134,14 @@ int APS5_VABI sceNpCommerceDialogGetResult(NpCommerceDialogResult* result) {
      !GuestCopyOut_nid_no_patch(&result->authorized, &authorized, sizeof(authorized)) ||
      !GuestCopyOut_nid_no_patch(&result->userData, &userData, sizeof(userData))) {
   errno = savedErrno;
-  return COMMON_DIALOG_ERROR_INVALID_ARGUMENT;
+  GuestFault_nid_no_patch(__func__);
  }
  const auto sdkVersion = ApplicationCompiledSdkVersion();
  if (sdkVersion >= 0x01700000) {
   const std::uint8_t zeroReserved[sizeof(result->reserved)] = {0};
   if (!GuestCopyOut_nid_no_patch(result->reserved, zeroReserved, sizeof(zeroReserved))) {
    errno = savedErrno;
-   return COMMON_DIALOG_ERROR_INVALID_ARGUMENT;
+   GuestFault_nid_no_patch(__func__);
   }
  }
  errno = savedErrno;

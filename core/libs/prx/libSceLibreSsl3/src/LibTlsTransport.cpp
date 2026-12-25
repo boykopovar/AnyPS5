@@ -162,7 +162,7 @@ struct Session {
 #else
         mbedtls_ssl_conf_max_tls_version(&config, MBEDTLS_SSL_VERSION_TLS1_2);
 #endif
-        if (!client) {
+        if (!client || (settings.cert && settings.certLength) || (settings.key && settings.keyLength)) {
             if (settings.cert && settings.certLength) {
                 const auto pem = NulTerminated(settings.cert, settings.certLength);
                 result = mbedtls_x509_crt_parse(&certificate, pem.data(), pem.size());
@@ -393,9 +393,6 @@ int TlsTransportConnect_nid_no_patch(TlsContext* context, int socket, const char
     if (!TlsTransportGetConfig_nid_no_patch(context, &settings) || settings.role != TlsRole::Client) {
         TlsTransportSetError_nid_no_patch(context, "not a client context");
         return -1;
-    }
-    if ((settings.cert && settings.certLength) || (settings.key && settings.keyLength)) {
-        throw std::runtime_error("tls_connect_socket: client certificates and keys are not implemented");
     }
     if (settings.ciphers != nullptr) {
         throw std::runtime_error("tls_connect_socket: configured ciphers are not implemented");

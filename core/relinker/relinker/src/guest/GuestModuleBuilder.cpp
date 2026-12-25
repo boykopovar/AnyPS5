@@ -126,7 +126,7 @@ std::string ModuleStem(std::string name, const bool windows) {
 
 }
 
-std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path& inputPath, const std::filesystem::path& outputPath, Domain::SysVDynamicSection& dynamic, const bool windows, const bool macos, const bool toIntel, const Codegen::Amd64OnlyTarget target, ISyscallScanner& syscallScanner, const bool lazyBinding, const bool omitUnavailableDependencies, const std::string& runPath, const std::set<std::string>& excludedModules, const std::filesystem::path& root, const std::vector<std::filesystem::path>& runtimeDirectories, std::vector<GuestModuleInput> modules, Domain::IProgress& progress, const bool functionSymbolRoots, const std::set<std::string>& executableModuleNames, const bool rosettaReportHostFeatures) const {
+std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path& inputPath, const std::filesystem::path& outputPath, Domain::SysVDynamicSection& dynamic, const bool windows, const bool macos, const bool toIntel, const Codegen::Amd64OnlyTarget target, ISyscallScanner& syscallScanner, const bool lazyBinding, const bool omitUnavailableDependencies, const std::string& runPath, const std::set<std::string>& excludedModules, const std::filesystem::path& root, const std::vector<std::filesystem::path>& runtimeDirectories, std::vector<GuestModuleInput> modules, Domain::IProgress& progress, const bool functionSymbolRoots, const std::set<std::string>& executableModuleNames, const bool rosettaReportHostFeatures, const std::vector<std::string>& unavailableModules) const {
     std::vector<std::filesystem::path> paths;
     std::map<std::filesystem::path, GuestImage> discovered;
     const auto normalizedInput = Io::NormalizePath(inputPath);
@@ -171,8 +171,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
     };
     std::sort(paths.begin(), paths.end());
     paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
-    if (paths.empty()) return {};
-    if (lazyBinding) throw Domain::RelinkerException("Guest modules require eager binding; --lazy-binding is incompatible");
+    if (!paths.empty() && lazyBinding) throw Domain::RelinkerException("Guest modules require eager binding; --lazy-binding is incompatible");
     std::vector<GuestImage> images;
     std::unordered_map<std::string, std::vector<GuestExport>> exports;
     std::map<std::string, std::set<std::size_t>> sharedExports;
@@ -234,6 +233,13 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         const auto file = windowsGuestFiles.find(FoldFilename(name));
         return file == windowsGuestFiles.end() ? guestNames.end() : guestNames.emplace(name, file->second).first;
     };
+    std::set<std::string> unavailableNames;
+    std::set<std::string> unavailableStems;
+    for (const auto& name : unavailableModules) {
+        unavailableNames.insert(windows ? FoldFilename(name) : name);
+        const auto stem = ModuleStem(name, windows);
+        if (!stem.empty()) unavailableStems.insert(stem);
+    }
     const auto resolveIdentity = [&](const std::string& name) {
         if (findGuest(name) != guestNames.end()) return;
         std::size_t match = images.size();
@@ -245,7 +251,14 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         }
         if (match != images.size()) guestNames.emplace(name, match);
     };
-    for (const auto& name : missingNeeded) resolveIdentity(name);
+    const auto unavailableSelf = [&](const std::string& name) {
+        return !unavailableNames.empty() && !excludedModules.contains(name) && findGuest(name) == guestNames.end() &&
+               (unavailableNames.contains(windows ? FoldFilename(name) : name) || unavailableStems.contains(ModuleStem(name, windows)));
+    };
+    for (const auto& name : missingNeeded) {
+        resolveIdentity(name);
+        if (unavailableSelf(name)) throw Domain::RelinkerException("Required SELF module unavailable: " + name);
+    }
     for (const auto& image : images) for (const auto& name : image.Dependencies) resolveIdentity(name);
     const auto rejectSharedImport = [&](const std::string& name, const std::string& importer, const std::set<std::size_t>* scope = nullptr) {
         const auto shared = sharedExports.find(name);
@@ -275,6 +288,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
     for (const auto& image : images) for (const auto& name : image.Dependencies) noteExecutableModule(name);
     for (const auto& name : executableModuleNames)
         if (!matchedExecutableModules.contains(name)) progress.Message("Warning: --executable-module " + name + " matches no needed module");
+    if (paths.empty()) return {};
     const auto onExecutable = [&](const std::string& name) { return dynamic.ModulesOnExecutable.contains(name); };
     std::map<std::string, std::uint8_t> executableExportTypes;
     for (std::size_t index = 1; !dynamic.ModulesOnExecutable.empty() && index < dynamic.DynSymData.size() / 24; ++index) {
@@ -556,16 +570,23 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
     }
     std::set<std::pair<std::size_t, std::string>> reportedDependencies;
     const auto unavailableUnused = [&](std::size_t index, const std::string& dependency) {
-        if (!runDirectoriesExist || findGuest(dependency) != guestNames.end()) return false;
+        if (findGuest(dependency) != guestNames.end()) return false;
+        const bool unavailable = unavailableSelf(dependency);
+        if (!runDirectoriesExist && !unavailable) return false;
         const auto stem = ModuleStem(dependency, windows);
-        if (stem.empty()) return false;
         const auto& symbols = images[index].Symbols;
-        if (std::any_of(symbols.begin(), symbols.end(), [&](const auto& symbol) { return symbol.Section == 0 && !symbol.Library.empty() && (symbol.Library == dependency || symbol.Library == stem || ModuleStem(symbol.Library, windows) == stem); })) return false;
+        const bool imported = std::any_of(symbols.begin(), symbols.end(), [&](const auto& symbol) {
+            return symbol.Section == 0 && !symbol.Library.empty() &&
+                   (symbol.Library == dependency || (!stem.empty() && (symbol.Library == stem || ModuleStem(symbol.Library, windows) == stem)));
+        });
+        if (imported && unavailable) throw Domain::RelinkerException("Required SELF module unavailable: " + dependency);
+        if (imported || stem.empty() || !runDirectoriesExist) return false;
         const auto file = hostLibrary(dependency);
         for (const auto& directory : runDirectories) {
             std::error_code error;
-            const bool exists = std::filesystem::exists(directory / file, error);
-            if (exists || error) return false;
+            const auto status = std::filesystem::status(directory / file, error);
+            if (std::filesystem::is_regular_file(status) || !std::filesystem::status_known(status) ||
+                status.type() == std::filesystem::file_type::unknown) return false;
         }
         if (reportedDependencies.emplace(index, dependency).second) {
             const auto subject = Io::Utf8Path(images[index].SourcePath) + " needs " + dependency + ", which no module or run path library provides and from which it imports nothing";

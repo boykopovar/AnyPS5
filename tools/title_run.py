@@ -29,7 +29,7 @@ from package_release import native_auxiliary_runtimes, windows_runtime
 OUTCOMES = ("relink-failed", "crashed", "exited", "stalled", "frame-unreadable", "blank", "rendering")
 TITLE_ID = re.compile(r"[A-Z]{4}[0-9]{5}")
 TITLE_FIELDS = {"relink": list, "fixed_base": str, "executables": list, "seconds": int, "env": dict, "pad": dict, "files": dict, "hostapp_from_app0": bool, "smoke": bool}
-FILE_ROOTS = ("app0", "data", "download0")
+FILE_ROOTS = ("app0", "data", "download0", "_sd")
 FIXED_BASE_FLAGS = {"windows": "--windows-fixed-base", "linux": "--linux-fixed-base", "macos": "--macos-fixed-base"}
 PAD_FIELDS = {"events", "after_s", "repeat", "gap_ms"}
 PAD_AFTER_SECONDS = 5
@@ -293,7 +293,7 @@ def relink_args(entry, platform, intel_host=False):
     return args
 
 
-ERROR = re.compile(r"what\(\):|FAIL:|FATAL|not implemented|unhandled exception|DEVICE_LOST|has not reached submission|Failed to load module:|error while loading shared libraries:")
+ERROR = re.compile(r"what\(\):|libc\+\+abi(?:\.dylib)?: terminating(?![\w-])|FAIL:|FATAL|not implemented|unhandled exception|DEVICE_LOST|has not reached submission|Failed to load module:|error while loading shared libraries:")
 WARNINGS = ("destroyed with GPU results pending", "guest memory changed while GPU results were pending")
 STALL_SECONDS = 20
 MAX_WINDOW_MS = int(sys.float_info.max)

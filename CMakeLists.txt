@@ -61,16 +61,6 @@ function(add_test_executable target)
         set_property(GLOBAL APPEND PROPERTY ANYPS5_TEST_EXECUTABLES ${target})
         target_link_options(${target} PRIVATE LINKER:--wrap=main)
         target_link_options(${target} PRIVATE LINKER:--disable-high-entropy-va)
-        if(ATE_NO_RUNTIME_DLL_STAGING)
-            get_filename_component(_nostage_compiler_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
-            foreach(runtime libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll)
-                if(EXISTS "${_nostage_compiler_dir}/${runtime}")
-                    add_custom_command(TARGET ${target} POST_BUILD
-                        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_nostage_compiler_dir}/${runtime}" "$<TARGET_FILE_DIR:${target}>/"
-                        VERBATIM)
-                endif()
-            endforeach()
-        endif()
     endif()
     if(WIN32 AND NOT CMAKE_VERSION VERSION_LESS 3.21 AND NOT ATE_NO_RUNTIME_DLL_STAGING)
         add_custom_command(TARGET ${target} POST_BUILD
@@ -128,6 +118,7 @@ if(BUILD_TESTING)
             endif()
             foreach(directory IN LISTS testRuntimeDirectories)
                 file(COPY "${testCompilerDirectory}/${runtimeName}" DESTINATION "${directory}")
+                file(COPY "${testCompilerDirectory}/${runtimeName}" DESTINATION "${directory}/nostage")
             endforeach()
         endforeach()
         if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.28)
@@ -407,6 +398,17 @@ if(BUILD_TESTING)
         core/shader/recompiler/ControlFlow/include)
     add_test(NAME shader_image_overwrite_proof COMMAND shader_image_overwrite_proof_tests)
     set_tests_properties(shader_image_overwrite_proof PROPERTIES TIMEOUT 20)
+    file(GLOB shaderDecoderSources CONFIGURE_DEPENDS core/shader/recompiler/RdnaDecoder/src/*.cpp)
+    add_test_executable(shader_decoder_llvm_reference_tests
+        core/shader/recompiler/tests/DecoderLlvmReference.cpp
+        ${shaderDecoderSources})
+    target_include_directories(shader_decoder_llvm_reference_tests PRIVATE
+        core/shader/recompiler
+        core/shader/recompiler/IntermediateRepresentation/include
+        core/shader/recompiler/RdnaDecoder/include
+        core/shader/recompiler/ControlFlow/include)
+    add_test(NAME shader_decoder_llvm_reference COMMAND shader_decoder_llvm_reference_tests)
+    set_tests_properties(shader_decoder_llvm_reference PROPERTIES TIMEOUT 20)
     add_test_executable(pad_command_file_tests core/libs/prx/libScePad/tests/InputCommandFile.cpp)
     target_include_directories(pad_command_file_tests PRIVATE core/libs)
     add_test(NAME pad_command_file COMMAND pad_command_file_tests)
@@ -504,6 +506,9 @@ if(BUILD_TESTING)
         add_test(NAME progress_history_date_window COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_history.py HistoryDateWindowTests)
         set_tests_properties(progress_history_date_window PROPERTIES TIMEOUT 20)
+        add_test(NAME import_evidence COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_import_evidence.py)
+        set_tests_properties(import_evidence PROPERTIES TIMEOUT 30)
         add_test(NAME pr_ready COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_ready.py)
         set_tests_properties(pr_ready PROPERTIES TIMEOUT 30)
@@ -519,7 +524,7 @@ if(BUILD_TESTING)
         set_tests_properties(progress_history_output PROPERTIES TIMEOUT 20)
         add_test(NAME progress_history_helpers COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_history.py
-            LocationAndSeriesTests UtcDayTests SpreadTests LabelledTests ShaderCountsTests)
+            LocationAndSeriesTests UtcDayTests SpreadTests LabelledTests ShaderCountsTests ClosedPipeTests)
         set_tests_properties(progress_history_helpers PROPERTIES TIMEOUT 20)
         add_test(NAME progress_report COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress.py)
@@ -611,6 +616,12 @@ if(BUILD_TESTING)
         add_test(NAME base_ref_resolve COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_base_ref.py)
         set_tests_properties(base_ref_resolve PROPERTIES TIMEOUT 60)
+        add_test(NAME package_headers_package COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_package_headers_package.py)
+        set_tests_properties(package_headers_package PROPERTIES TIMEOUT 60)
+        add_test(NAME run_job_manager_cli_path COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_run_job_manager_reference.py)
+        set_tests_properties(run_job_manager_cli_path PROPERTIES TIMEOUT 60)
         add_test(NAME unwrap_self COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_unwrap_self.py)
         add_test(NAME tools_compile_plan COMMAND ${Python3_EXECUTABLE}
@@ -721,9 +732,16 @@ if(BUILD_TESTING)
         add_test(NAME conventions_debt_length COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_debt_length.py)
         set_tests_properties(conventions_debt_length PROPERTIES TIMEOUT 20)
-        add_test(NAME conventions_debt_fragments COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_debt_fragments.py)
-        set_tests_properties(conventions_debt_fragments PROPERTIES TIMEOUT 20)
+        foreach(shard RANGE 0 3)
+            if(shard EQUAL 0)
+                set(conventions_debt_fragments_test_name conventions_debt_fragments)
+            else()
+                set(conventions_debt_fragments_test_name conventions_debt_fragments_shard_${shard})
+            endif()
+            add_test(NAME ${conventions_debt_fragments_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_debt_fragments.py --shard ${shard}/4)
+            set_tests_properties(${conventions_debt_fragments_test_name} PROPERTIES TIMEOUT 20)
+        endforeach()
         add_test(NAME conventions_debt_labels COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_debt_labels.py)
         set_tests_properties(conventions_debt_labels PROPERTIES TIMEOUT 20)
@@ -746,6 +764,9 @@ if(BUILD_TESTING)
         add_test(NAME unbuilt_exports COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_unbuilt_exports.py)
         set_tests_properties(unbuilt_exports PROPERTIES TIMEOUT 20)
+        add_test(NAME check_emutls_imports COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_emutls_imports.py)
+        set_tests_properties(check_emutls_imports PROPERTIES TIMEOUT 20)
         add_test(NAME test_script_registration COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_test_registration.py --scripts)
         set_tests_properties(test_script_registration PROPERTIES TIMEOUT 60)
@@ -794,9 +815,15 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_skips.py SkipCliOutputTests)
         set_tests_properties(check_skips check_skips_privilege check_skips_ctest_policy
             check_skips_device_policy check_skips_cli_output PROPERTIES TIMEOUT 20)
+        add_test(NAME tools_decoder_reference COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_decoder_reference.py)
+        set_tests_properties(tools_decoder_reference PROPERTIES TIMEOUT 20)
         add_test(NAME relinker_seed_manifest COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_relinker_seed_manifest.py)
         set_tests_properties(relinker_seed_manifest PROPERTIES TIMEOUT 20)
+        add_test(NAME relinker_benchmark_arguments COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_relinker_benchmark_arguments.py)
+        set_tests_properties(relinker_benchmark_arguments PROPERTIES TIMEOUT 20)
         add_test(NAME sanitizer_report COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_sanitizer_report.py)
         set_tests_properties(sanitizer_report PROPERTIES TIMEOUT 20)
@@ -860,6 +887,15 @@ if(BUILD_TESTING)
         add_test(NAME configure_seed_parsing COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_configure_seed.py ChecksParsingTests)
         set_tests_properties(configure_seed_parsing PROPERTIES TIMEOUT 20)
+        add_test(NAME configure_seed_selection COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_configure_seed.py SelectionTests)
+        set_tests_properties(configure_seed_selection PROPERTIES TIMEOUT 20)
+        add_test(NAME configure_seed_render_line COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_configure_seed.py RenderLineTests)
+        set_tests_properties(configure_seed_render_line PROPERTIES TIMEOUT 20)
+        add_test(NAME configure_seed_write_seed COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_configure_seed.py WriteSeedTests)
+        set_tests_properties(configure_seed_write_seed PROPERTIES TIMEOUT 20)
         add_test(NAME vulkan_validation_gate_reports COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_vulkan_validation_gate.py ReportTests)
         add_test(NAME vulkan_validation_gate_encoding COMMAND ${Python3_EXECUTABLE}
@@ -968,6 +1004,10 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_errors.py)
         add_test(NAME pr_overlap_branch_scan COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_branch_scan.py BranchScanTests)
+        add_test(NAME pr_overlap_branch_scan_probes COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_branch_scan.py BranchProbeTests)
+        add_test(NAME pr_overlap_branch_scan_cache COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_branch_scan.py BranchCacheTests)
         add_test(NAME pr_overlap_branch_scan_paths COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_branch_scan.py BranchPathTests)
         add_test(NAME pr_overlap_branch_scan_selection COMMAND ${Python3_EXECUTABLE}
@@ -1231,15 +1271,25 @@ if(BUILD_TESTING)
         add_test(NAME presentmon_compare COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_presentmon_compare.py)
         set_tests_properties(presentmon_compare PROPERTIES TIMEOUT 30)
+        add_test(NAME presentmon_manifest_path COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_presentmon_manifest_path.py)
+        set_tests_properties(presentmon_manifest_path PROPERTIES TIMEOUT 30)
         add_test(NAME benchmark_compare COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_benchmark_compare.py)
         set_tests_properties(benchmark_compare PROPERTIES TIMEOUT 30)
         add_test(NAME frame_replay_report COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_replay_report.py)
         set_tests_properties(frame_replay_report PROPERTIES TIMEOUT 30)
-        add_test(NAME frame_replay_compare COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_replay_compare.py)
-        set_tests_properties(frame_replay_compare PROPERTIES TIMEOUT 30)
+        foreach(shard RANGE 0 2)
+            if(shard EQUAL 0)
+                set(frame_replay_compare_test_name frame_replay_compare)
+            else()
+                set(frame_replay_compare_test_name frame_replay_compare_shard_${shard})
+            endif()
+            add_test(NAME ${frame_replay_compare_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_replay_compare.py --shard ${shard}/3)
+            set_tests_properties(${frame_replay_compare_test_name} PROPERTIES TIMEOUT 30)
+        endforeach()
         add_test(NAME title_run COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_title_run.py)
         set_tests_properties(title_run PROPERTIES TIMEOUT 60)
@@ -1259,6 +1309,9 @@ if(BUILD_TESTING)
         add_test(NAME relinker_fuzz_seeds COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_relinker_fuzz_seeds.py)
         set_tests_properties(relinker_fuzz_seeds PROPERTIES TIMEOUT 20)
+        add_test(NAME relinker_benchmark_image COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_relinker_benchmark_image.py)
+        set_tests_properties(relinker_benchmark_image PROPERTIES TIMEOUT 20)
         foreach(ctest_bundle_class Prepare Finish Path Cli CMake Repeat)
             string(TOLOWER "${ctest_bundle_class}" ctest_bundle_group)
             add_test(NAME ctest_bundle_${ctest_bundle_group} COMMAND ${Python3_EXECUTABLE}
@@ -1357,6 +1410,13 @@ if(NOT ANYPS5_USE_SYSTEM_DEPS)
             message(FATAL_ERROR "SDL has no XRandR support, so X11 display refresh rates cannot be queried. "
                 "Install libxrandr-dev (Debian, Ubuntu) or libXrandr-devel (Fedora, openSUSE), "
                 "enable SDL_X11_XRANDR, then rerun configuration.")
+        endif()
+        get_directory_property(ANYPS5_SDL_LIBUDEV DIRECTORY 3rdparty/SDL2 DEFINITION HAVE_LIBUDEV_H)
+        if(NOT ANYPS5_SDL_LIBUDEV)
+            unset(HAVE_LIBUDEV_HEADER CACHE)
+            message(FATAL_ERROR "SDL found no libudev development files, so it cannot open controllers through hidraw "
+                "and a DualSense or DualShock 4 gets no touchpad, light bar or trigger effects. "
+                "Install libudev-dev (Debian, Ubuntu) or systemd-devel (Fedora, openSUSE), then rerun configuration.")
         endif()
         get_directory_property(ANYPS5_SDL_PIPEWIRE DIRECTORY 3rdparty/SDL2 DEFINITION HAVE_PIPEWIRE)
         get_directory_property(ANYPS5_SDL_PULSEAUDIO DIRECTORY 3rdparty/SDL2 DEFINITION HAVE_PULSEAUDIO)

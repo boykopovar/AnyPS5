@@ -2,6 +2,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/AppArchiveFixture.hpp"
 #include "tests/CommandLineArgument.hpp"
 #include <cerrno>
 #include <cstdint>
@@ -554,7 +555,8 @@ static int CheckChunkdefsRejected(const std::filesystem::path& root) {
     return 0;
 }
 
-static void RunLayout(const std::filesystem::path& self, const char* mode, std::initializer_list<std::pair<const char*, std::string>> files) {
+static void RunLayout(const std::filesystem::path& self, const char* mode,
+    std::initializer_list<std::pair<const char*, std::string>> files, std::string_view archivedChunkdefs = {}) {
     auto root = std::filesystem::temp_directory_path() / ("guest_playgo_" + std::to_string(std::random_device{}()));
     root += u8"_\u00e9\u6e2c";
     std::filesystem::remove_all(root);
@@ -562,6 +564,10 @@ static void RunLayout(const std::filesystem::path& self, const char* mode, std::
     for (const auto& [name, content] : files) {
         const auto directory = std::string_view(name) == "playgo-chunkdefs.xml" ? root / "app0" : root / "app0" / "sce_sys";
         std::ofstream(directory / name, std::ios::binary).write(content.data(), static_cast<std::streamsize>(content.size()));
+    }
+    if (!archivedChunkdefs.empty()) {
+        AppArchiveFixture::WriteArchive(root / "app0.zar",
+            {{"playgo-chunkdefs.xml", {archivedChunkdefs.begin(), archivedChunkdefs.end()}}});
     }
 #ifdef _WIN32
     const std::wstring arguments = L"\"" + self.native() + L"\" " + std::filesystem::path(mode).native() + L" \"" + root.native() + L"\"";
@@ -618,13 +624,16 @@ int main(int argc, char** argv) {
     RunLayout(ArgumentPath(argv, 0), "--scenario-only-explicit", {{"playgo-scenario.json", "{}"}});
     RunLayout(ArgumentPath(argv, 0), "--package-chunk-table", {{"playgo-chunk.dat", ChunkTableFile("plgo")}});
     RunLayout(ArgumentPath(argv, 0), "--scenario-with-chunk-table", {{"playgo-chunk.dat", ChunkTableFile()}, {"playgo-scenario.json", "{}"}});
-    RunLayout(ArgumentPath(argv, 0), "--chunkdefs", {{"playgo-chunkdefs.xml", R"xml(
+    const std::string chunkdefs = R"xml(
 <chunkdefs default_chunk = '2'>
     <!-- <chunk id="65535"/> -->
     <chunk label="second" id = '7'/>
     <chunk
         id="11"/>
-</chunkdefs>)xml"}});
+</chunkdefs>)xml";
+    RunLayout(ArgumentPath(argv, 0), "--chunkdefs", {{"playgo-chunkdefs.xml", chunkdefs}});
+    RunLayout(ArgumentPath(argv, 0), "--chunkdefs", {}, chunkdefs);
+    RunLayout(ArgumentPath(argv, 0), "--chunkdefs", {{"playgo-chunkdefs.xml", chunkdefs}}, "<chunkdefs><chunk id='1'/></chunkdefs>");
     std::int64_t eta = -1;
     std::int32_t speed = -1;
     PlayGoInitParams fixtureInit{};

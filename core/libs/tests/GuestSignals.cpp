@@ -281,6 +281,16 @@ static void CheckSiginfoDelivery() {
     Require(SameSet(infoSeen.mask, GuestSignalSet{{(1u << 27) | (1u << 29), 0, 1u << 5, 0}}));
     CheckInfo(30, 0x10007);
 
+    GuestPollDescriptor ignored{-1, 0x1, 0x40};
+    for (const bool empty : {true, false}) {
+        sender.result = -1;
+        Require(scePthreadCreate(&senderThread, nullptr, SuspendSend, &sender, nullptr) == 0);
+        *__error_nid_postfix() = 0;
+        Require(poll_nid_postfix(empty ? nullptr : &ignored, empty ? 0u : 1u, -1) == -1 && *__error_nid_postfix() == 4);
+        Require(scePthreadJoin(senderThread, nullptr) == 0 && sender.result == 0);
+        CheckInfo(30, 0x10007);
+    }
+
     constexpr std::int64_t timerValue = 0x123456789abcdefLL;
     const GuestSigaction timerInfo{infoCallback, 0x40, {}};
     Require(sigaction_nid_postfix(31, &timerInfo, nullptr) == 0);

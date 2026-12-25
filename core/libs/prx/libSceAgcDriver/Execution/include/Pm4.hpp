@@ -116,6 +116,7 @@ bool IsTagMarker(std::span<const std::uint32_t> packet);
 bool GcnReleaseRunsAsWritten(std::span<const std::uint32_t> packet);
 inline bool Predicated(std::uint32_t header) { return !FillerPacket(header) && (header & 1u) != 0; }
 bool PredicationPasses(const QueueState& queue);
+bool SnapshotsPredicate(std::span<const std::uint32_t> packet);
 std::size_t PredicationBytes(const Predication& predication);
 bool WaitSatisfied(std::span<const std::uint32_t> packet);
 // WaitSatisfied for a polling loop: the caller has validated the address once, so the value is read
@@ -181,6 +182,7 @@ inline std::uint32_t CopyDataSource(std::span<const std::uint32_t> packet) { ret
 inline std::uint32_t CopyDataDestination(std::span<const std::uint32_t> packet) { return ((packet[1] >> 8u) & 0xfu) << 1u; }
 inline bool CopyDataImmediate(std::uint32_t source) { return source >= 10 && source != CopyDataGpuClockSource; }
 inline bool CopyDataToRegister(std::span<const std::uint32_t> packet) { return ((packet[1] >> 8u) & 0xfu) == 0; }
+inline bool WriteDataToRegister(std::span<const std::uint32_t> packet) { return packet.size() > 1 && ((packet[1] >> 8u) & 0xfu) == 0; }
 inline std::size_t CopyDataBytes(std::span<const std::uint32_t> packet) { return (packet[1] & 0x10000u) != 0 ? 8 : 4; }
 inline constexpr std::uint32_t RewindValid = 0x80000000u;
 inline constexpr std::uint32_t RewindOffloadEnable = 0x01000000u;

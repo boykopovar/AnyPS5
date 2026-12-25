@@ -73,14 +73,14 @@ def report(argv):
         headers = public_headers(root)
         license_file = root / "LICENSE"
         if not license_file.is_file() or license_file.stat().st_size == 0:
-            raise ValueError("Missing project license")
+            raise ValueError(f"Missing project license: {license_file}")
         inputs = [(path, "include/anyps5/" + path.relative_to(libs).as_posix()) for path in headers]
         inputs.append((license_file, "LICENSE"))
         entries = []
         for path, destination in sorted(inputs, key=lambda entry: entry[1]):
             size, digest = hash_input(path)
             if destination == "LICENSE" and size == 0:
-                raise ValueError("Missing project license")
+                raise ValueError(f"Missing project license: {license_file}")
             entries.append({"path": destination, "size": size, "sha256": digest})
     except (OSError, ValueError, RuntimeError) as error:
         parser.error(str(error))

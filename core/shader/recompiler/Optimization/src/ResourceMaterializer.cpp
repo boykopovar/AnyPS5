@@ -8,6 +8,7 @@
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "RdnaDecoder/DiagnosticSink.hpp"
 #include "SpirvBackend/SpirvBufferFormat.hpp"
+#include "IntermediateRepresentation/IdMap.hpp"
 #include "ThreadOwned.hpp"
 #include "ImageTableAbi.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
@@ -97,6 +98,10 @@ bool rawSintFormat(IrBufferFormat format) {
 
 bool rawFloat16Format(IrBufferFormat format) {
     return format == IrBufferFormat::Format16Float || format == IrBufferFormat::Format16_16Float || format == IrBufferFormat::Format16_16_16_16Float;
+}
+
+bool packedFloatFormat(IrBufferFormat format) {
+    return format == IrBufferFormat::Format11_11_10Float || format == IrBufferFormat::Format10_11_11Float;
 }
 
 bool nullImageDescriptor(const DescriptorValue& descriptor) {
@@ -226,6 +231,20 @@ bool validImageDescriptor(const DescriptorValue& descriptor, bool r128) {
     return true;
 }
 
+bool queryableImageDescriptor(const DescriptorValue& descriptor, bool r128) {
+    if (!validImageDescriptor(descriptor, r128)) return false;
+    const auto type = rawImageType(descriptor);
+    const bool layered = type == ImageType::Cube || type == ImageType::Color1DArray || type == ImageType::Color2DArray || type == ImageType::Color2DMsaaArray;
+    if (layered && (descriptor.dwords[4] & 0x1fffu) < ((descriptor.dwords[4] >> 16u) & 0x1fffu)) return false;
+    return ((descriptor.dwords[3] >> 12u) & 0xfu) <= ((descriptor.dwords[3] >> 16u) & 0xfu);
+}
+
+bool minLodHidesLevel(const DescriptorValue& descriptor) {
+    const auto type = rawImageType(descriptor);
+    const auto firstLevel = type == ImageType::Color2DMsaa || type == ImageType::Color2DMsaaArray ? 0u : (descriptor.dwords[3] >> 12u) & 0xfu;
+    return ((descriptor.dwords[1] >> 16u) & 0xfu) > firstLevel;
+}
+
 std::uint32_t storageMipCount(const ImageResource& base, const DescriptorValue& descriptor) {
     if (base.mipMode != ImageMipMode::DynamicStorage || nullImageDescriptor(base, descriptor)) {
         return 1u;
@@ -287,14 +306,14 @@ bool viewsPastLayerLimit(const DescriptorValue& descriptor, std::uint32_t limit)
     return limit != 0u && baseArray <= lastArray && lastArray - baseArray >= limit;
 }
 
-ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const ImageResource& base, std::uint32_t srgbDecodeFormats, bool gcn) {
+ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const ImageResource& base, std::uint32_t srgbDecodeFormats, bool gcn, bool asBound = false) {
     ImageDecode result;
     auto& decoded = result.decoded;
     decoded.mipCount = storageMipCount(base, descriptor);
     if (decoded.mipCount == 0u) {
         return rejectImage(PoisonReason::InvalidFormat, "storage image descriptor has an invalid mip range");
     }
-    if (nullImageDescriptor(base, descriptor)) {
+    if (!asBound && nullImageDescriptor(base, descriptor)) {
         decoded.numericClass = base.atomic ? IrTextureNumericClass::Uint : IrTextureNumericClass::Float;
         decoded.dimension = RdnaImageDimension::Dim2D;
         decoded.cube = false;
@@ -305,6 +324,9 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     }
     if (!validImageDescriptor(descriptor, base.r128)) {
         return rejectImage(invalidImageReason(descriptor), "image descriptor is invalid");
+    }
+    if (rawImageType(descriptor) == ImageType::Color2DMsaaArray && (descriptor.dwords[4] & 0x1fffu) < ((descriptor.dwords[4] >> 16u) & 0x1fffu)) {
+        return rejectImage(PoisonReason::Dimension, "multisampled array base slice exceeds its last slice");
     }
     const bool queryLayers = base.dimension == RdnaImageDimension::Dim1D && base.dimensionQueryOnly && rawImageType(descriptor) == ImageType::Color2DArray;
     decoded.dimension = descriptorDimension(descriptor, queryLayers ? RdnaImageDimension::Dim2DArray : base.dimension);
@@ -340,8 +362,8 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     }
     const bool storage = base.resourceClass == ImageResourceClass::Storage;
     const bool table = base.table != NoTable;
-    if (decoded.cube && (storage || !base.sampledOnly) && descriptorIsShortCube(descriptor) && (storage || table || !base.shortCubeCompatible)) {
-        return rejectImage(PoisonReason::Dimension, "a cube descriptor with fewer than six slices is implemented only for sampling, mip-0 loads and dimension queries; stores, atomics and loads at a mip level through it are not implemented");
+    if (decoded.cube && (storage || !base.sampledOnly) && descriptorIsShortCube(descriptor) && (table || (gcn && storage) || !base.shortCubeCompatible)) {
+        return rejectImage(PoisonReason::Dimension, "a cube descriptor with fewer than six slices is not implemented for BY2 and BY4 accesses, for loads, stores, atomics and dimension queries through an image table, or for GCN stores, atomics and loads at a mip level");
     }
     decoded.fmask = IsFmaskTextureFormat(format);
     if (decoded.fmask && !base.fmaskCompatible) return rejectImage(PoisonReason::Fmask, "FMASK requires a direct 32-bit image load");
@@ -372,9 +394,10 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
         const bool packedSixteen = format == IrBufferFormat::Format16UNorm || format == IrBufferFormat::Format16UInt || format == IrBufferFormat::Format16SInt || format == IrBufferFormat::Format8_8UNorm || format == IrBufferFormat::Format8_8UInt || format == IrBufferFormat::Format8_8SInt;
         const bool measured = base.packed ? packedEight || (base.byElements == 2u && packedSixteen)
                                           : base.byElements == 4u ? base.byComponents == 1u && eightBit : base.byElements == 2u && (base.byComponents == 1u ? eightBit || sixteenBit : base.byComponents == 2u && eightBitPair);
-        if (!measured || (storage && table) || ((!base.packed || storage) && descriptorImageSwizzle(descriptor) != ShaderImageIdentitySwizzle) || rawImageType(descriptor) != ImageType::Color2D) {
+        if (!measured || (storage && table) || (storage && descriptorImageSwizzle(descriptor) != ShaderImageIdentitySwizzle) || rawImageType(descriptor) != ImageType::Color2D) {
             return rejectImage(PoisonReason::InvalidFormat, base.packed ? "MIMG PCK2/PCK4 requires a 2D UNORM, UINT or SINT image whose elements fill one dword: R8, R16 or RG8 for PCK2, R8 for PCK4"
-                                                                     : "MIMG BY2/BY4 requires an identity-swizzled 2D image whose elements fill one dword: R8, R16 or RG8 for BY2, R8 for BY4");
+                                                                     : storage ? "MIMG BY2/BY4 stores require an identity-swizzled 2D image whose elements fill one dword: R8, R16 or RG8 for BY2, R8 for BY4"
+                                                                     : "MIMG BY2/BY4 loads require a 2D image whose elements fill one dword: R8, R16 or RG8 for BY2, R8 for BY4");
         }
         if (!base.packed) decoded.byTexelBytes = eightBit ? 1u : 2u;
     }
@@ -382,6 +405,14 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     const auto remappedFormat = storage ? RemapStorageTextureFormat(format) : RemapTextureFormat(format);
     const bool alphaFloat = format == IrBufferFormat::Format6E4Float;
     decoded.conversionFormat = remappedFormat != format && !nativeRepacked ? format : IrBufferFormat::Invalid;
+    if (IsConvertedSignedTextureFormat(format)) {
+        if (!base.srgbDecodeCompatible || base.depthCompare || table || base.packed || base.byElements != 0u) return rejectImage(PoisonReason::Conversion, "converted signed images require direct unpacked image loads or stores");
+        if (format != IrBufferFormat::Format2_10_10_10SNorm && format != IrBufferFormat::Format2_10_10_10SInt) {
+            for (std::uint32_t component = 0u; component < 4u; ++component) {
+                if (((descriptorImageSwizzle(descriptor) >> (component * 3u)) & 7u) == 7u) return rejectImage(PoisonReason::Conversion, "selects a channel the converted image format does not have");
+            }
+        }
+    }
     if (IsConvertedUnormTextureFormat(format) || alphaFloat || ((format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format11_11_10Float) && !nativeRepacked)) {
         const bool floating = alphaFloat || format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format11_11_10Float;
         if (alphaFloat && (base.written || base.packed)) return rejectImage(PoisonReason::Conversion, "writes or packs a 10_10_10_2 float image, which is not implemented");
@@ -407,7 +438,7 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     }
     const bool wideSint = format == IrBufferFormat::Format32SInt || format == IrBufferFormat::Format32_32SInt || format == IrBufferFormat::Format32_32_32_32SInt;
     const bool narrowSint = format == IrBufferFormat::Format8SInt || format == IrBufferFormat::Format16SInt || format == IrBufferFormat::Format8_8SInt || format == IrBufferFormat::Format16_16SInt || format == IrBufferFormat::Format8_8_8_8SInt || format == IrBufferFormat::Format16_16_16_16SInt;
-    const bool packedNarrowSint = format == IrBufferFormat::Format16SInt || format == IrBufferFormat::Format8_8SInt || format == IrBufferFormat::Format16_16SInt;
+    const bool packedNarrowSint = format == IrBufferFormat::Format16SInt || format == IrBufferFormat::Format8_8SInt || format == IrBufferFormat::Format16_16SInt || format == IrBufferFormat::Format8SInt || format == IrBufferFormat::Format8_8_8_8SInt || format == IrBufferFormat::Format16_16_16_16SInt;
     const bool rawSintStorage = storage && (wideSint || (narrowSint && (!base.packed || packedNarrowSint))) && base.written && !base.read && !base.atomic;
     const bool rawPackedStorage = storage && base.packed && base.written && !base.read && !base.atomic && (format == IrBufferFormat::Format8UNorm || format == IrBufferFormat::Format8SNorm || format == IrBufferFormat::Format16UNorm || format == IrBufferFormat::Format16SNorm || format == IrBufferFormat::Format16Float || format == IrBufferFormat::Format8_8UNorm || format == IrBufferFormat::Format8_8SNorm || format == IrBufferFormat::Format16_16UNorm || format == IrBufferFormat::Format16_16SNorm || format == IrBufferFormat::Format16_16Float || format == IrBufferFormat::Format8_8_8_8UNorm || format == IrBufferFormat::Format8_8_8_8SNorm || format == IrBufferFormat::Format16_16_16_16UNorm || format == IrBufferFormat::Format16_16_16_16SNorm || format == IrBufferFormat::Format16_16_16_16Float);
     const bool rawFloat16Storage = storage && base.written && !base.read && !base.atomic &&
@@ -871,7 +902,7 @@ public:
         bool completed = false;
         for (std::uint32_t attempt = 0; attempt < 3u; ++attempt) {
             parentKeysRemaining = ImageTableAbi::MaxParentKeys;
-            nestedKeysRemaining = ImageTableAbi::MaxNestedKeys;
+            nestedChildren.clear();
             parentScans.clear();
             if (attempt != 0u) {
                 columns.clear();
@@ -889,6 +920,7 @@ public:
             for (const auto& sampler : plan.info.samplers) {
                 if (sampler.table != NoTable) Snapshot(sampler.source, sampler.table);
             }
+            ReadNestedChildren();
             if (!checkEpoch || runtime.descriptorScope(runtime.userContext, 0u) == invalidationsBefore) {
                 completed = true;
                 break;
@@ -1827,26 +1859,71 @@ private:
                 records.words[key] = found->second;
                 continue;
             }
-            ColumnRecords child;
+            NestedChild child;
+            child.column = &column;
             const auto heap = decodeBufferDescriptor(value);
             if (heap.Type() != 0u) {
                 child.fault = ImageTableAbi::PoisonCode(static_cast<std::uint32_t>(PoisonReason::NotBuffer));
             } else {
                 child.base = heap.Base48();
                 child.size = heap.GetSize();
-                child.records = ImageTableAbi::ScalarBufferRecords(column.addend, column.stride, column.offset, child.size);
+                child.records = std::min(ImageTableAbi::ScalarBufferRecords(column.addend, column.stride, column.offset, child.size), ImageTableAbi::KeyRecords(column.maxKey, column.stride));
                 if (child.size != 0u) {
                     tables.ranges.emplace_back(child.base, child.size);
                     records.readRanges.emplace_back(child.base, child.size);
                 }
-                ReadColumn(column, child, nestedKeysRemaining, false);
-                nestedKeysRemaining -= child.keys;
             }
-            const auto index = static_cast<std::uint32_t>(tables.nested.size());
-            if (!child.sealed) Seal(child);
-            tables.nested.push_back(CopyRecords(child));
+            const auto index = static_cast<std::uint32_t>(nestedChildren.size());
+            nestedChildren.push_back(child);
             children.emplace(value.dwords, index);
             records.words[key] = index;
+        }
+    }
+
+    std::vector<std::uint32_t> NestedKeyLimits() const {
+        std::vector<std::uint32_t> limits;
+        limits.reserve(nestedChildren.size());
+        std::uint64_t wanted = 0;
+        for (const auto& child : nestedChildren) {
+            limits.push_back(child.records);
+            wanted += child.records;
+        }
+        if (wanted <= ImageTableAbi::MaxNestedKeys) return limits;
+        auto ascending = limits;
+        std::sort(ascending.begin(), ascending.end());
+        std::uint32_t remaining = ImageTableAbi::MaxNestedKeys;
+        auto unserved = static_cast<std::uint32_t>(ascending.size());
+        for (const auto records : ascending) {
+            if (records > remaining / unserved) break;
+            remaining -= records;
+            --unserved;
+        }
+        const auto share = remaining / unserved;
+        auto extra = remaining % unserved;
+        for (auto& limit : limits) {
+            if (limit <= share) continue;
+            limit = share;
+            if (extra != 0u) {
+                ++limit;
+                --extra;
+            }
+        }
+        return limits;
+    }
+
+    void ReadNestedChildren() {
+        const auto limits = NestedKeyLimits();
+        tables.nested.reserve(nestedChildren.size());
+        for (std::size_t index = 0; index < nestedChildren.size(); ++index) {
+            const auto& child = nestedChildren[index];
+            ColumnRecords records;
+            records.base = child.base;
+            records.size = child.size;
+            records.records = child.records;
+            records.fault = child.fault;
+            if (records.fault == 0u) ReadColumn(*child.column, records, limits[index], false);
+            if (!records.sealed) Seal(records);
+            tables.nested.push_back(CopyRecords(records));
         }
     }
 
@@ -1899,13 +1976,21 @@ private:
         std::uint32_t keys = 0;
     };
 
+    struct NestedChild {
+        const TableColumn* column = nullptr;
+        std::uint64_t base = 0;
+        std::uint64_t size = 0;
+        std::uint32_t records = 0;
+        std::uint32_t fault = 0;
+    };
+
     const IrResourcePlan& plan;
     const SrtRuntime& runtime;
     SrtWalker& walker;
     const std::vector<std::uint8_t>& activeSources;
     ImageTableSnapshot& tables;
     std::uint32_t parentKeysRemaining = ImageTableAbi::MaxParentKeys;
-    std::uint32_t nestedKeysRemaining = ImageTableAbi::MaxNestedKeys;
+    std::vector<NestedChild> nestedChildren;
     std::vector<ParentScan> parentScans;
     std::map<std::uint32_t, ColumnRecords> columns;
     HashScratchIndex wordsIndex{threadScratch<HashSlot, WordsIndexTag>()};
@@ -2408,7 +2493,7 @@ std::shared_ptr<ColumnDecode> columnDecode(const SharedValues<DescriptorValue>& 
     return chosen;
 }
 
-RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn);
+RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn, bool asBound = false);
 
 std::uint32_t decodeTableEntry(const ImageResource& image, std::span<const ImageResource> modes, const DescriptorValue& words, std::uint64_t interfaceId, bool gcn, std::uint64_t& decodes, std::uint64_t& decodesShared) {
     if (interfaceId != 0u && words.dwordCount == 8u) {
@@ -2775,6 +2860,9 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
                         case IrBufferFormat::Format16SInt: viewFormat = IrBufferFormat::Format16UInt; break;
                         case IrBufferFormat::Format8_8SInt: viewFormat = IrBufferFormat::Format8_8UInt; break;
                         case IrBufferFormat::Format16_16SInt: viewFormat = IrBufferFormat::Format16_16UInt; break;
+                        case IrBufferFormat::Format8SInt: viewFormat = IrBufferFormat::Format8UInt; break;
+                        case IrBufferFormat::Format8_8_8_8SInt: viewFormat = IrBufferFormat::Format8_8_8_8UInt; break;
+                        case IrBufferFormat::Format16_16_16_16SInt: viewFormat = IrBufferFormat::Format16_16_16_16UInt; break;
                         case IrBufferFormat::Format32SInt: viewFormat = IrBufferFormat::Format32UInt; break;
                         case IrBufferFormat::Format32_32SInt: viewFormat = IrBufferFormat::Format32_32UInt; break;
                         case IrBufferFormat::Format32_32_32_32SInt: viewFormat = IrBufferFormat::Format32_32_32_32UInt; break;
@@ -2782,7 +2870,7 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
                     }
                     element[1] = (element[1] & ~(0x1ffu << 20u)) | (static_cast<std::uint32_t>(viewFormat) << 20u);
                 }
-                if (mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits || image.packed) element[3] = (element[3] & ~0xfffu) | ShaderImageIdentitySwizzle;
+                if (mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits || image.packed || image.byElements != 0u) element[3] = (element[3] & ~0xfffu) | ShaderImageIdentitySwizzle;
                 const auto kind = DescriptorBindingForImage(mode);
                 const auto hash = hashWords(element, (static_cast<std::uint64_t>(image.atomic64) << 25u) ^ (static_cast<std::uint64_t>(image.atomic) << 24u) ^ (static_cast<std::uint64_t>(mode.dimension) << 16u) ^ (static_cast<std::uint64_t>(mode.depthCompare) << 8u) ^ static_cast<std::uint64_t>(kind));
                 auto index = elementIndex.Find(hash, [&](std::uint32_t known) {
@@ -2977,6 +3065,57 @@ ResolvedImageTables ResourceMaterializer::ResolveImageTables(const ShaderInfo& i
     return resolveImageTables(info, snapshot, memoKey, GcnGuestShaders());
 }
 
+std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::UnboundImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot) {
+    namespace Abi = ImageTableAbi;
+    const auto count = imageTableCount(info);
+    if (count == 0u) return ResolveImageTablesShared(info, snapshot, 0u);
+    checkImageTables(info, snapshot, count);
+    const auto reasonBit = [](std::uint32_t code) {
+        const auto reason = code & ~Abi::PoisonFlag;
+        if (reason >= static_cast<std::uint32_t>(PoisonReason::Count)) throw std::runtime_error("image table snapshot has an unknown poison code");
+        return std::uint64_t{1} << reason;
+    };
+    const auto captured = [&](const ImageTableColumnSnapshot& column) {
+        if (column.codes.size() != column.keys) throw std::runtime_error("image table snapshot has a truncated map");
+        const bool byPointer = column.nested || column.pointerKeyed;
+        if (byPointer && column.pointers.size() != column.keys) throw std::runtime_error("pointer-keyed image table snapshot has no pointer for each record");
+        std::uint64_t reasons = column.fault != 0u ? reasonBit(column.fault) : 0u;
+        if (byPointer) reasons |= std::uint64_t{1} << static_cast<std::uint32_t>(PoisonReason::Unmapped);
+        std::uint32_t flags = 0;
+        for (const auto code : column.codes) flags |= code;
+        if ((flags & Abi::PoisonFlag) == 0u) return reasons;
+        for (std::uint32_t key = 0; key < column.keys; key++) {
+            if ((column.codes[key] & Abi::PoisonFlag) != 0u && !(byPointer && column.pointers[key] == Abi::UncapturedPointer)) reasons |= reasonBit(column.codes[key]);
+        }
+        return reasons;
+    };
+    std::uint64_t nested = 0;
+    for (const auto& column : snapshot.tables.nested) nested |= captured(column);
+    auto out = std::make_shared<ResolvedImageTables>();
+    out->poison.push_back({{}, 0u, NoTable, PoisonReason::OutsideSnapshot});
+    out->poison.push_back({{}, 0u, NoTable, PoisonReason::OutsideDomain});
+    const auto append = [&](std::uint32_t resource, std::uint32_t table) {
+        const auto& column = snapshot.tables.tables.at(table);
+        auto reasons = captured(column) | (column.nested && column.fault == 0u ? nested : 0u);
+        reasons &= ~(std::uint64_t{1} << static_cast<std::uint32_t>(PoisonReason::OutsideDomain));
+        for (; reasons != 0u; reasons &= reasons - 1u) out->poison.push_back({{}, 0u, resource, static_cast<PoisonReason>(std::countr_zero(reasons))});
+    };
+    for (std::uint32_t resource = 0; resource < info.images.size(); resource++) {
+        if (info.images[resource].table != NoTable) append(resource, info.images[resource].table);
+    }
+    for (std::uint32_t resource = 0; resource < info.samplers.size(); resource++) {
+        if (info.samplers[resource].table != NoTable) append(resource, info.samplers[resource].table);
+    }
+    if (VerifyTableResolutionReuse()) {
+        const auto resolved = resolveImageTables(info, snapshot, 0u, GcnGuestShaders());
+        for (const auto reason : {PoisonReason::Unmapped, PoisonReason::Inactive}) {
+            const auto holds = [&](const ResolvedImageTables& tables) { return std::ranges::any_of(tables.poison, [&](const ImageTablePoisonRecord& record) { return record.reason == reason; }); };
+            if (holds(resolved) != holds(*out)) throw std::runtime_error("an unbound image table reports other unmapped or inactive entries than resolving it");
+        }
+    }
+    return out;
+}
+
 std::uint32_t ResourceMaterializer::ImageTableCount(const ShaderInfo& info) {
     return imageTableCount(info);
 }
@@ -3088,7 +3227,7 @@ std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& imag
     mix(image.mipCount);
     mix(static_cast<std::uint64_t>(image.conversionFormat));
     mix(image.shaderSwizzle);
-    mix((image.read ? 1u : 0u) | (image.written ? 2u : 0u) | (image.atomic ? 4u : 0u) | (image.atomic64 ? 8u : 0u) | (image.depthCompare ? 16u : 0u) | (image.cube ? 32u : 0u) | (image.r128 ? 64u : 0u) | (image.srgbDecode ? 128u : 0u));
+    mix((image.read ? 1u : 0u) | (image.written ? 2u : 0u) | (image.atomic ? 4u : 0u) | (image.atomic64 ? 8u : 0u) | (image.depthCompare ? 16u : 0u) | (image.cube ? 32u : 0u) | (image.r128 ? 64u : 0u) | (image.srgbDecode ? 128u : 0u) | (image.narrowAtomicCompatible ? 256u : 0u));
     mix((image.srgbDecodeCompatible ? 1u : 0u) | (image.depthBits ? 2u : 0u) | (image.depthUnorm16 ? 4u : 0u) | (image.packed ? 8u : 0u) | (image.fmaskCompatible ? 16u : 0u) | (image.depthBitsCompatible ? 32u : 0u) | (image.constantSwizzle ? 64u : 0u) | (image.constantSwizzleCompatible ? 128u : 0u));
     mix((image.flatVolumeCompatible ? 1u : 0u) | (image.flatLineCompatible ? 2u : 0u) | (image.foldTexelOffsetsOnly ? 4u : 0u) | (image.table != NoTable ? 8u : 0u) | (image.cubeFaceCompatible ? 16u : 0u) | (image.singleMipPlaneBiasCompatible ? 32u : 0u) | (image.flatVolumeLineCompatible ? 64u : 0u) | (image.volumeArraySampleCompatible ? 128u : 0u));
     mix((image.adjustedSample ? 1u : 0u) | (image.dimensionQueryOnly ? 2u : 0u) | (image.sampledOnly ? 4u : 0u) | (image.convertedSamples ? 8u : 0u) | (image.remappedDepth1D ? 16u : 0u) | (image.gathered ? 32u : 0u) | (image.layerRowsCompatible ? 64u : 0u) | (image.layerRows ? 128u : 0u) | (image.cubeTexelOffsetsOnly ? 256u : 0u));
@@ -3136,7 +3275,7 @@ BindlessInterfaceRegistry& bindlessInterfaces() {
 }
 
 bool ResourceMaterializer::BindlessCandidate(const ImageResource& image, IrShaderStage stage) {
-    if (stage == IrShaderStage::Unknown || stage == IrShaderStage::Fetch || stage == IrShaderStage::Mesh) return false;
+    if (stage == IrShaderStage::Unknown || stage == IrShaderStage::Fetch) return false;
     return image.table != NoTable && !image.nestedTable && !image.packed && image.byElements == 0u && image.resourceClass == ImageResourceClass::Sampled && image.tableOperation == TableOperation::Supported;
 }
 
@@ -3259,7 +3398,7 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
         }
         if (!image.sampledOnly) tableUses.insert(Bindless::TableUse{id, Bindless::NoSamplerClass, {}});
     }
-    std::map<std::tuple<std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t>, std::set<Bindless::TableUse>> runs;
+    std::map<std::tuple<std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t>, Bindless::TableUses> runs;
     for (const auto& [table, tableUses] : uses) {
         if (tableUses.empty()) continue;
         const auto& column = columns[table];
@@ -3267,10 +3406,18 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
         if (dwords == 0u || dwords > Bindless::Table::DescriptorWords) continue;
         const bool linear = !column.indirect && column.stride >= dwords * 4u && column.stride % 4u == 0u;
         const auto stride = linear ? column.stride : DescriptorBytes;
+        const Bindless::TableUses shared(std::vector<Bindless::TableUse>(tableUses.begin(), tableUses.end()));
         std::uint64_t first = 0;
         std::uint32_t count = 0;
         const auto flush = [&] {
-            if (count != 0u) runs[{first, count, stride, dwords}].insert(tableUses.begin(), tableUses.end());
+            if (count != 0u) {
+                const auto [run, inserted] = runs.try_emplace({first, count, stride, dwords}, shared);
+                if (!inserted && run->second != shared) {
+                    std::vector<Bindless::TableUse> combined;
+                    std::ranges::set_union(run->second.Values(), shared.Values(), std::back_inserter(combined));
+                    run->second = Bindless::TableUses(std::move(combined));
+                }
+            }
             count = 0;
         };
         for (std::uint32_t key = 0; key < column.codes.size(); ++key) {
@@ -3291,7 +3438,7 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
     }
     std::vector<Bindless::TableRegistration> out;
     out.reserve(runs.size());
-    for (const auto& [run, runUses] : runs) out.push_back({std::get<0>(run), std::get<1>(run), std::get<2>(run), std::vector<Bindless::TableUse>(runUses.begin(), runUses.end()), std::get<3>(run)});
+    for (const auto& [run, runUses] : runs) out.push_back({std::get<0>(run), std::get<1>(run), std::get<2>(run), runUses, std::get<3>(run)});
     return out;
 }
 
@@ -3314,6 +3461,7 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
         mode.mipCount = mode.mipMode == ImageMipMode::DynamicStorage ? RuntimeAbi::StorageMipSlots : 1u;
         mode.shaderSwizzle = ShaderImageIdentitySwizzle;
         if (conversion == IrBufferFormat::Format11_11_10UNorm || conversion == IrBufferFormat::Format10_11_11UNorm || conversion == IrBufferFormat::Format11_11_10Float || conversion == IrBufferFormat::Format10_11_11Float) mode.shaderSwizzle = 0x2acu;
+        if (IsConvertedSignedTextureFormat(conversion) && conversion != IrBufferFormat::Format2_10_10_10SNorm && conversion != IrBufferFormat::Format2_10_10_10SInt) mode.shaderSwizzle = 0x2acu;
         modes.push_back(mode);
         if (gcn) {
             if (depth || conversion == FmaskExpansion || packed != IrBufferFormat::Invalid || image.byElements != 0u) return;
@@ -3441,7 +3589,7 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
             if (info.packedBitfield || info.componentCount == 0u || (storage && info.byteSize == 12u)) continue;
             if (image.byElements != 0u && info.byteSize * 8u * image.byElements > 32u) continue;
             const bool rawPacked = format == IrBufferFormat::Format8UNorm || format == IrBufferFormat::Format8SNorm || format == IrBufferFormat::Format16UNorm || format == IrBufferFormat::Format16SNorm || format == IrBufferFormat::Format16Float || format == IrBufferFormat::Format8_8UNorm || format == IrBufferFormat::Format8_8SNorm || format == IrBufferFormat::Format16_16UNorm || format == IrBufferFormat::Format16_16SNorm || format == IrBufferFormat::Format16_16Float || format == IrBufferFormat::Format8_8_8_8UNorm || format == IrBufferFormat::Format8_8_8_8SNorm || format == IrBufferFormat::Format16_16_16_16UNorm || format == IrBufferFormat::Format16_16_16_16SNorm || format == IrBufferFormat::Format16_16_16_16Float;
-            const bool rawSint = format == IrBufferFormat::Format32SInt || format == IrBufferFormat::Format32_32SInt || format == IrBufferFormat::Format32_32_32_32SInt || format == IrBufferFormat::Format16SInt || format == IrBufferFormat::Format8_8SInt || format == IrBufferFormat::Format16_16SInt;
+            const bool rawSint = format == IrBufferFormat::Format32SInt || format == IrBufferFormat::Format32_32SInt || format == IrBufferFormat::Format32_32_32_32SInt || format == IrBufferFormat::Format16SInt || format == IrBufferFormat::Format8_8SInt || format == IrBufferFormat::Format16_16SInt || format == IrBufferFormat::Format8SInt || format == IrBufferFormat::Format8_8_8_8SInt || format == IrBufferFormat::Format16_16_16_16SInt;
             const auto numeric = storage && (rawSint || rawPacked) ? IrTextureNumericClass::Uint : SampledTextureNumericClass(format);
             bool supported = numeric != IrTextureNumericClass::Unsupported && (!storage || numeric != IrTextureNumericClass::Sint);
             for (std::uint32_t component = 0u; component < info.componentCount; ++component) {
@@ -3471,6 +3619,11 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
                 append(IrTextureNumericClass::Uint, IrBufferFormat::Format11_11_10Float, IrBufferFormat::Invalid, false, false);
                 append(IrTextureNumericClass::Uint, IrBufferFormat::Format10_11_11Float, IrBufferFormat::Invalid, false, false);
                 if (!image.written) append(IrTextureNumericClass::Uint, IrBufferFormat::Format6E4Float, IrBufferFormat::Invalid, false, false);
+                if (!table && image.byElements == 0u) {
+                    for (const auto format : {IrBufferFormat::Format11_11_10SNorm, IrBufferFormat::Format11_11_10SInt, IrBufferFormat::Format10_11_11SNorm, IrBufferFormat::Format10_11_11SInt, IrBufferFormat::Format2_10_10_10SNorm, IrBufferFormat::Format2_10_10_10SInt}) {
+                        append(IrTextureNumericClass::Uint, format, IrBufferFormat::Invalid, false, false);
+                    }
+                }
             }
             if (storage) {
                 for (const auto format : {IrBufferFormat::Format5_6_5UNorm, IrBufferFormat::Format5_5_5_1UNorm, IrBufferFormat::Format1_5_5_5UNorm, IrBufferFormat::Format4_4_4_4UNorm}) {
@@ -3557,6 +3710,14 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
         }
         modes = std::move(split);
     }
+    if (!gcn && image.dimension != RdnaImageDimension::Dim2DMsaaArray) {
+        auto query = image;
+        query.dimension = RdnaImageDimension::Dim2DMsaaArray;
+        query.numericClass = IrTextureNumericClass::Float;
+        query.mipCount = 1u;
+        query.shaderSwizzle = ShaderImageIdentitySwizzle;
+        if (ResourceMaterializer::DescriptorOnlyQuery(query)) modes.push_back(query);
+    }
     if (modes.empty() && !table) throw std::runtime_error("image instruction has no supported runtime modes");
     const auto unnormalized = [](const ImageResource& mode) { return ResourceMaterializer::UnnormalizedSampleMismatch(mode) == nullptr; };
     const auto takesOffsets = [&](const ImageResource& mode) { return mode.cube || (!image.cubeTexelOffsetsOnly && unnormalized(mode)); };
@@ -3588,13 +3749,13 @@ const char* ResourceMaterializer::UnnormalizedSampleMismatch(const ImageResource
     return nullptr;
 }
 
-RuntimeImageModeMatch ResourceMaterializer::TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes) {
-    return tryRuntimeImageMode(image, descriptor, modes, GcnGuestShaders());
+RuntimeImageModeMatch ResourceMaterializer::TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool asBound) {
+    return tryRuntimeImageMode(image, descriptor, modes, GcnGuestShaders(), asBound);
 }
 
 namespace {
 
-RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn) {
+RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn, bool asBound) {
     RuntimeImageModeMatch result;
     const auto reject = [&](PoisonReason reason, std::string detail) {
         result.reason = reason;
@@ -3603,11 +3764,18 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
     };
     if (descriptor.dwordCount != 8u) throw std::runtime_error("runtime image descriptor must contain eight dwords");
     if (modes.empty()) throw std::runtime_error("prepared runtime image modes are missing");
-    if (nullImageDescriptor(image, descriptor)) {
+    if (!asBound && nullImageDescriptor(image, descriptor)) {
         result.mode = 0u;
         return result;
     }
-    const auto inspected = inspectImageDescriptor(descriptor, image, image.srgbDecodeFormats, gcn);
+    const auto inspected = inspectImageDescriptor(descriptor, image, image.srgbDecodeFormats, gcn, asBound);
+    const auto query = std::ranges::find_if(modes, ResourceMaterializer::DescriptorOnlyQuery);
+    const bool answerable = query != modes.end() && queryableImageDescriptor(descriptor, image.r128);
+    const auto answerFromDescriptor = [&] {
+        result.mode = static_cast<std::uint32_t>(query - modes.begin());
+        return result;
+    };
+    if (answerable && (inspected.reason.has_value() || rawImageType(descriptor) == ImageType::Color2DMsaaArray || minLodHidesLevel(descriptor))) return answerFromDescriptor();
     if (inspected.reason.has_value()) return reject(*inspected.reason, inspected.detail);
     const auto& decoded = inspected.decoded;
     const auto format = rawImageFormat(descriptor);
@@ -3645,6 +3813,7 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
             return result;
         }
     }
+    if (answerable) return answerFromDescriptor();
     if (image.dimension == RdnaImageDimension::Dim1D && decoded.dimension != RdnaImageDimension::Dim1D) return reject(PoisonReason::Dimension, "image address has too few coordinate components");
     if (image.cubeTexelOffsetsOnly) return reject(PoisonReason::UnsupportedOperation, "image sample or gather with a texel offset that is not a constant takes only cube images, whose texel offsets RDNA2 ignores, without VK_KHR_maintenance8 and shaderImageGatherExtended");
     if (image.foldTexelOffsetsOnly) return reject(PoisonReason::UnsupportedOperation, "image sample with a texel offset that is not a constant takes only images an unnormalized S# can sample or cube images without VK_KHR_maintenance8 and shaderImageGatherExtended");
@@ -3692,7 +3861,7 @@ bool ResourceMaterializer::StorageReadCandidate(const ImageResource& storage, co
     if (storage.conversionFormat == IrBufferFormat::Invalid) return storage.numericClass == sampled.numericClass && (sampled.numericClass == IrTextureNumericClass::Uint || sampled.numericClass == IrTextureNumericClass::Float);
     if (storage.numericClass != IrTextureNumericClass::Uint) return false;
     if (sampled.numericClass == IrTextureNumericClass::Sint) return rawSintFormat(storage.conversionFormat);
-    return sampled.numericClass == IrTextureNumericClass::Float && rawFloat16Format(storage.conversionFormat);
+    return sampled.numericClass == IrTextureNumericClass::Float && (rawFloat16Format(storage.conversionFormat) || packedFloatFormat(storage.conversionFormat));
 }
 
 std::uint32_t ResourceMaterializer::VolumeGatherState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index) {
@@ -3726,6 +3895,10 @@ std::uint32_t ResourceMaterializer::VolumeGatherState(const ShaderInfo& info, co
 
 std::uint32_t ResourceMaterializer::EmulatedCompareState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index) {
     return emulatedCompareState(info, snapshot, index);
+}
+
+bool ResourceMaterializer::DescriptorOnlyQuery(const ImageResource& image) {
+    return !GcnGuestShaders() && image.dimension == RdnaImageDimension::Dim2DMsaaArray && image.dimensionQueryOnly && image.table == NoTable && image.resourceClass == ImageResourceClass::Sampled && !image.written && !image.atomic && !image.depthCompare;
 }
 
 std::uint32_t ResourceMaterializer::ShortCubeFaceLimit(const DescriptorValue& descriptor) {
@@ -3899,6 +4072,13 @@ std::vector<const IrValue*> pathToMemoryRead(const IrValue& handle) {
     return {};
 }
 
+struct PlanValueCopy {
+    IrValue* clone = nullptr;
+    bool copied = false;
+    bool closed = false;
+    bool opened = false;
+};
+
 void ownPlanValues(IrResourcePlan& plan) {
     std::vector<IrValue**> roots;
     for (auto& source : plan.descriptorSources) {
@@ -3912,9 +4092,16 @@ void ownPlanValues(IrResourcePlan& plan) {
     std::unordered_set<const IrValue*> whole;
     std::unordered_set<const IrValue*> linked;
     for (;;) {
-        std::unordered_map<const IrValue*, IrValue*> clones;
-        std::unordered_set<const IrValue*> closed;
-        std::unordered_set<const IrValue*> opened;
+        IdMap<IrValue, PlanValueCopy> copies;
+        const auto copyOf = [&](const IrValue* value) -> PlanValueCopy& {
+            copies.Emplace(value, {});
+            return *copies.Find(value);
+        };
+        const auto cloneOf = [&](const IrValue* value) {
+            const auto& copy = copies.At(value);
+            if (!copy.copied) throw std::out_of_range("a resource plan value was not copied");
+            return copy.clone;
+        };
         std::unordered_set<const IrValue*> handles;
         std::vector<const IrValue*> phis;
         std::vector<const IrValue*> order;
@@ -3926,13 +4113,14 @@ void ownPlanValues(IrResourcePlan& plan) {
             const auto value = pending.back().first;
             const auto closure = pending.back().second || whole.contains(value);
             pending.pop_back();
-            if (clones.emplace(value, nullptr).second) order.push_back(value);
+            auto& copy = copyOf(value);
+            if (!std::exchange(copy.copied, true)) order.push_back(value);
             auto reads = closure ? Detail::EvaluatorReads::Closure : Detail::Evaluator::Reads(plan, *value);
             if (reads == Detail::EvaluatorReads::Nothing && linked.contains(value)) reads = Detail::EvaluatorReads::Arguments;
-            if (reads == Detail::EvaluatorReads::Nothing || closed.contains(value)) continue;
+            if (reads == Detail::EvaluatorReads::Nothing || copy.closed) continue;
             if (closure) {
-                closed.insert(value);
-            } else if (!opened.insert(value).second) {
+                copy.closed = true;
+            } else if (std::exchange(copy.opened, true)) {
                 continue;
             } else if (value->IsPhi()) {
                 phis.push_back(value);
@@ -3943,7 +4131,7 @@ void ownPlanValues(IrResourcePlan& plan) {
             if (!closure && reads == Detail::EvaluatorReads::Closure && value->ArgumentCount() != 0u && value->Argument(0) != nullptr) {
                 const auto* handle = value->Argument(0)->Resolve();
                 handles.insert(handle);
-                if (opened.insert(handle).second) {
+                if (!std::exchange(copyOf(handle).opened, true)) {
                     for (const auto* argument : handle->Arguments()) {
                         if (argument != nullptr) pending.emplace_back(argument, false);
                     }
@@ -3957,7 +4145,7 @@ void ownPlanValues(IrResourcePlan& plan) {
             clone->SetFlags(value->Flags<std::uint64_t>());
             if (value->HasImmediate()) clone->SetImmediateU64(value->ImmediateU64());
             clone->SetRegister(value->Register());
-            clones[value] = clone;
+            copies.Find(value)->clone = clone;
         }
         std::vector<std::unique_ptr<IrBlock>> blockStorage;
         std::unordered_map<const IrBlock*, IrBlock*> blocks;
@@ -3970,35 +4158,36 @@ void ownPlanValues(IrResourcePlan& plan) {
             return clone;
         };
         for (const auto* value : order) {
-            const auto count = closed.contains(value) || opened.contains(value) ? value->ArgumentCount() : 0u;
+            const auto& copy = copies.At(value);
+            const auto count = copy.closed || copy.opened ? value->ArgumentCount() : 0u;
             std::vector<IrValue*> arguments;
             std::vector<IrBlock*> phiBlocks;
             arguments.reserve(count);
             if (value->IsPhi()) phiBlocks.reserve(count);
             for (std::size_t index = 0; index < count; index++) {
                 const auto* argument = value->Argument(index);
-                arguments.push_back(argument == nullptr ? nullptr : clones.at(argument));
+                arguments.push_back(argument == nullptr ? nullptr : cloneOf(argument));
                 if (value->IsPhi()) phiBlocks.push_back(blockFor(value->PhiBlock(index)));
             }
-            clones.at(value)->SetDetachedOperands(std::move(arguments), std::move(phiBlocks));
+            copy.clone->SetDetachedOperands(std::move(arguments), std::move(phiBlocks));
         }
         const auto resolvesAlike = [&](const IrValue* phi) {
             try {
                 const auto* expected = ResolveInvariantPhi(plan, const_cast<IrValue*>(phi));
-                const auto* copied = ResolveInvariantPhi(plan, clones.at(phi));
+                const auto* copied = ResolveInvariantPhi(plan, cloneOf(phi));
                 if (expected == nullptr) return copied == nullptr;
-                const auto found = clones.find(expected);
-                return found != clones.end() && found->second == copied;
+                const auto* found = copies.Find(expected);
+                return found != nullptr && found->copied && found->clone == copied;
             } catch (const std::exception&) {
                 return false;
             }
         };
         bool grown = false;
         for (const auto* phi : phis) {
-            if (!closed.contains(phi) && !resolvesAlike(phi)) grown = whole.insert(phi).second || grown;
+            if (!copies.At(phi).closed && !resolvesAlike(phi)) grown = whole.insert(phi).second || grown;
         }
         for (const auto* handle : handles) {
-            if (closed.contains(handle) || Detail::LoadedFromMemory(*clones.at(handle))) continue;
+            if (copies.At(handle).closed || Detail::LoadedFromMemory(*cloneOf(handle))) continue;
             const auto path = pathToMemoryRead(*handle);
             bool linkedStep = false;
             for (const auto* step : path) linkedStep = linked.insert(step).second || linkedStep;
@@ -4008,7 +4197,7 @@ void ownPlanValues(IrResourcePlan& plan) {
         plan.valueStorage = std::move(storage);
         plan.blockStorage = std::move(blockStorage);
         for (auto* root : roots) {
-            if (*root != nullptr) *root = clones.at(*root);
+            if (*root != nullptr) *root = cloneOf(*root);
         }
         plan.denseValueIds = true;
         return;

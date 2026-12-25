@@ -19,7 +19,7 @@ struct KernelSemaWaiter {
     std::int32_t need;
     bool released = false;
     int priority = 0;
-    TimedWait::Condition wake;
+    TimedWait::SingleWaiterCondition wake;
 };
 
 struct KernelSemaPrivate {

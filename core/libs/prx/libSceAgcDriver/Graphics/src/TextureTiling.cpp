@@ -459,8 +459,9 @@ ThickLayout ComputeThickLayout(TextureTileMode tileMode, std::uint32_t format, s
 
 namespace {
 
-std::uint32_t GcnLevelSlices(std::uint32_t slices, std::uint32_t level, bool pow2Pad, bool volume) {
-    if (!volume || level == 0) return slices;
+std::uint32_t GcnLevelSlices(std::uint32_t slices, std::uint32_t level, std::uint32_t mipCount, bool pow2Pad, bool volume) {
+    if (!volume) return pow2Pad && mipCount > 1u ? std::bit_ceil(slices) : slices;
+    if (level == 0) return slices;
     const auto levelSlices = std::max(slices >> level, 1u);
     return pow2Pad ? std::bit_ceil(levelSlices) : levelSlices;
 }
@@ -514,7 +515,7 @@ std::vector<TileMipLayout> ComputeGcnMipLayout(TextureTileMode tileMode, std::ui
             rowElements = AlignUp(rowElements, pitchAlign);
             while (static_cast<std::uint64_t>(rowElements) * rows % sliceAlign != 0) rowElements += pitchAlign;
         }
-        if (level == 0) Require(rowElements == (pitch + texelWidth - 1u) / texelWidth, "PS4 texture pitch " + std::to_string(pitch) + " is not padded the way its tile mode pads a row (" + std::to_string(rowElements * texelWidth) + ")");
+        if (level == 0 && rowElements != (pitch + texelWidth - 1u) / texelWidth) Require(false, "PS4 texture pitch " + std::to_string(pitch) + " is not padded the way its tile mode pads a row (" + std::to_string(rowElements * texelWidth) + ")");
         auto& mip = mips[level];
         mip.width = TexelLevelDimension(width, level, texelWidth);
         mip.height = TexelLevelDimension(height, level, texelHeight);
@@ -529,7 +530,7 @@ std::vector<TileMipLayout> ComputeGcnMipLayout(TextureTileMode tileMode, std::ui
         mip.tail = false;
         mip.tailX = 0;
         mip.tailY = 0;
-        offset += mip.tiledSize * GcnLevelSlices(layers, level, pow2Pad, volume);
+        offset += mip.tiledSize * GcnLevelSlices(layers, level, mipCount, pow2Pad, volume);
         linearOffset += mip.tiledSize;
     }
     return mips;
@@ -733,7 +734,7 @@ SurfaceGeometry describeGcnVolume(const GuestTextureResource& descriptor) {
         if (thin) while ((rowElements * rows * bytes) % 256u != 0) rowElements += 8u;
         const auto thickness = thin ? 1u : 4u;
         const auto slabs = (levelDepth + thickness - 1u) / thickness;
-        if (level == 0) Require(rowElements == descriptor.gcnPitch, "PS4 volume pitch " + std::to_string(descriptor.gcnPitch) + " is not padded to the thick micro tile");
+        if (level == 0 && rowElements != descriptor.gcnPitch) Require(false, "PS4 volume pitch " + std::to_string(descriptor.gcnPitch) + " is not padded to the thick micro tile");
         auto& mip = geometry.mips[level];
         mip.width = TexelLevelDimension(descriptor.width, level, texelWidth);
         mip.height = TexelLevelDimension(descriptor.height, level, texelHeight);
@@ -760,7 +761,7 @@ SurfaceGeometry describeGcnVolume(const GuestTextureResource& descriptor) {
 
 SurfaceGeometry describeGcnMultisampled(const GuestTextureResource& descriptor) {
     Require(GcnMultisampleTiled(descriptor.tileMode), "PS4 multisampled textures outside the depth tile modes and the 2D color tile modes are not implemented");
-    Require(descriptor.samples == 2u || descriptor.samples == 4u || descriptor.samples == 8u, "a PS4 multisampled texture of " + std::to_string(descriptor.samples) + " samples is not implemented");
+    if (descriptor.samples != 2u && descriptor.samples != 4u && descriptor.samples != 8u) Require(false, "a PS4 multisampled texture of " + std::to_string(descriptor.samples) + " samples is not implemented");
     Require(descriptor.mipCount == 1u && descriptor.baseArray == 0u && descriptor.depthOrLastArray == 0u, "PS4 multisampled texture mip levels or array layers are not implemented");
     Require(!IsBlockCompressed(descriptor.format), "a PS4 multisampled block-compressed texture is not implemented");
     SurfaceGeometry geometry;
@@ -783,7 +784,7 @@ SurfaceGeometry describeGcnSurface(const GuestTextureResource& descriptor) {
     geometry.mips = ComputeGcnMipLayout(descriptor.tileMode, descriptor.format, descriptor.width, descriptor.height, descriptor.gcnPitch, descriptor.gcnPow2Pad, descriptor.mipCount, descriptor.gcnLinearGeneral, geometry.layers, volume);
     geometry.imageLayers = volume ? 1u : geometry.layers;
     geometry.imageDepth = volume ? geometry.layers : 1u;
-    geometry.guestBytes = geometry.mips.back().tiledOffset + geometry.mips.back().tiledSize * GcnLevelSlices(geometry.layers, descriptor.mipCount - 1u, descriptor.gcnPow2Pad, volume);
+    geometry.guestBytes = geometry.mips.back().tiledOffset + geometry.mips.back().tiledSize * GcnLevelSlices(geometry.layers, descriptor.mipCount - 1u, descriptor.mipCount, descriptor.gcnPow2Pad, volume);
     geometry.layerBytes = geometry.guestBytes / geometry.layers;
     for (const auto& mip : geometry.mips) geometry.sliceLinearBytes = std::max(geometry.sliceLinearBytes, mip.linearOffset + mip.linearSize);
     return geometry;
@@ -907,7 +908,7 @@ bool LevelsFitAllocation(const GuestTextureResource& surface, std::uint32_t leve
 
 GuestTextureResource ViewedArrayWindow(const GuestTextureResource& viewed, bool keysReadAsStored) {
     const bool layered = viewed.dimension == TextureDimension::k2DArray || viewed.dimension == TextureDimension::k1DArray || viewed.dimension == TextureDimension::kCube;
-    if (!layered || viewed.baseArray == 0 || viewed.baseArray > viewed.depthOrLastArray || (viewed.dccAddress != 0 && !keysReadAsStored)) return viewed;
+    if (!layered || viewed.baseArray == 0 || viewed.baseArray > viewed.depthOrLastArray || (viewed.dccAddress != 0 && !keysReadAsStored) || IsGcnMacroTiled(viewed.tileMode)) return viewed;
     std::uint32_t sliceMask = 0;
     if (const auto xorMode = XorSwizzleMode(viewed.tileMode); xorMode != 0u) {
         const auto* equation = FindTextureSwizzleEquation(xorMode, BytesPerElement(viewed.format));
@@ -919,7 +920,7 @@ GuestTextureResource ViewedArrayWindow(const GuestTextureResource& viewed, bool 
     const auto first = viewed.baseArray & ~sliceMask;
     if (first == 0) return viewed;
     const auto geometry = DescribeSurface(viewed);
-    if (geometry.thick || geometry.layers != viewed.depthOrLastArray + 1u) return viewed;
+    if (geometry.thick || geometry.levelMajor || geometry.layers != viewed.depthOrLastArray + 1u) return viewed;
     auto window = viewed;
     window.baseAddress = viewed.baseAddress + geometry.GuestLayerOffset(first);
     window.depthOrLastArray = viewed.depthOrLastArray - first;

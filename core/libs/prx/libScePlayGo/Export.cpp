@@ -5,6 +5,7 @@
 #include <charconv>
 #include <mutex>
 #include "SceTypes.hpp"
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/General.hpp"
 #include <cstdlib>
 #include <cstring>
@@ -138,9 +139,25 @@ static void ReadChunkElements(ChunkTable& table, const xmlNode* node, bool& foun
     }
 }
 
-static void ReadChunkDefinitions(ChunkTable& table, std::istream& file) {
-    const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    if (text.size() > std::numeric_limits<int>::max())
+static bool ReadChunkDefinitions(ChunkTable& table) {
+    constexpr auto maxSize = std::numeric_limits<int>::max();
+    const auto path = ResolveArchivedPath_nid_no_patch("/app0/playgo-chunkdefs.xml");
+    std::string text;
+    if (AppArchiveOnly_nid_no_patch(path)) {
+        AppArchiveNode node{};
+        if (!AppArchiveLookup_nid_no_patch(path, &node) || node.Directory)
+            throw std::runtime_error("scePlayGo: cannot open playgo-chunkdefs.xml in app0.zar");
+        if (node.Size > maxSize)
+            throw std::runtime_error("scePlayGo: playgo-chunkdefs.xml is too large to parse");
+        text.resize(static_cast<std::size_t>(node.Size));
+        if (AppArchiveRead_nid_no_patch(node.Handle, 0, text.data(), node.Size) != node.Size)
+            throw std::runtime_error("scePlayGo: cannot read playgo-chunkdefs.xml in app0.zar");
+    } else {
+        std::ifstream file(path);
+        if (!file) return false;
+        text.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    }
+    if (text.size() > maxSize)
         throw std::runtime_error("scePlayGo: playgo-chunkdefs.xml is too large to parse");
     constexpr int flags = XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING;
     const std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
@@ -151,6 +168,7 @@ static void ReadChunkDefinitions(ChunkTable& table, std::istream& file) {
     bool foundDefault = false;
     ReadChunkElements(table, xmlDocGetRootElement(doc.get()), foundDefault);
     table.defined = true;
+    return true;
 }
 
 struct ErrnoGuard {
@@ -162,23 +180,17 @@ static const ChunkTable& Chunks() {
     static const ChunkTable chunks = [] {
         const ErrnoGuard errnoGuard;
         ChunkTable table;
-        std::ifstream file(ResolvePath_nid_no_patch("/app0/playgo-chunkdefs.xml"));
-        if (!file) {
-            if (ReadPackageChunks(table)) return table;
-            if (ReadExplicitChunks(table)) return table;
-            table.scenario = std::ifstream(ResolvePath_nid_no_patch("/app0/sce_sys/playgo-scenario.json")).good();
-            if (table.scenario) {
-                for (uint32_t id = 1; id < PLAYGO_SCENARIO_CHUNK_COUNT; ++id) table.ids.insert(static_cast<uint16_t>(id));
-                return table;
-            }
-            RejectUnreadablePlayGoFiles();
-            const char* configured = std::getenv("APS5_PLAYGO_UNLISTED_CHUNKS");
-            if (configured == nullptr || configured[0] == '\0') {
-                for (uint16_t id = 1; id < NoPlayGoFilesChunkBound; ++id) table.ids.insert(id);
-            }
+        if (ReadChunkDefinitions(table) || ReadPackageChunks(table) || ReadExplicitChunks(table)) return table;
+        table.scenario = std::ifstream(ResolvePath_nid_no_patch("/app0/sce_sys/playgo-scenario.json")).good();
+        if (table.scenario) {
+            for (uint32_t id = 1; id < PLAYGO_SCENARIO_CHUNK_COUNT; ++id) table.ids.insert(static_cast<uint16_t>(id));
             return table;
         }
-        ReadChunkDefinitions(table, file);
+        RejectUnreadablePlayGoFiles();
+        const char* configured = std::getenv("APS5_PLAYGO_UNLISTED_CHUNKS");
+        if (configured == nullptr || configured[0] == '\0') {
+            for (uint16_t id = 1; id < NoPlayGoFilesChunkBound; ++id) table.ids.insert(id);
+        }
         return table;
     }();
     return chunks;

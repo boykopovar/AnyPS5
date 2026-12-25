@@ -26,6 +26,7 @@ class Window:
         self.path = tk.StringVar()
         self.filter = tk.StringVar()
         self.status = tk.StringVar(value="Open a trace, summary, memory log or run report")
+        self.full = tk.BooleanVar(value=False)
         self.safe = tk.BooleanVar(value=True)
         self.fields = {}
         setup = ttk.LabelFrame(root, text="Record a relinked executable • Stop terminates the launched process")
@@ -60,6 +61,7 @@ class Window:
                             ("Copy AI Summary", self.summary), ("Copy selected", self.copy_row),
                             ("Copy function", lambda: self.copy_row(True))])
         ttk.Checkbutton(line, text="Sanitize exports", variable=self.safe).pack(side="left")
+        ttk.Checkbutton(line, text="All analysis rows", variable=self.full).pack(side="left")
         ttk.Label(line, text="Filter").pack(side="left", padx=5)
         ttk.Entry(line, textvariable=self.filter).pack(fill="x", expand=True)
         line = self.row()
@@ -152,12 +154,17 @@ class Window:
         self.status.set("Copied JSON")
 
     def copy_row(self, function=False):
+        if self.tabs.index("current") not in (1, 2, 3):
+            return
         rows = self.selection()
         if rows:
             self.copy([x.get("evidence", {}).get("name", x.get("subject", x.get("name"))) for x in rows] if function else rows)
 
     def export(self):
         data = self.tools if self.tabs.index("current") == 3 else self.report
+        if not data:
+            self.status.set("No current data to export")
+            return
         path = filedialog.asksaveasfilename(defaultextension=".json")
         if path:
             try:
@@ -180,8 +187,9 @@ class Window:
         self.tabs.select(2)
 
     def open_output(self):
-        value = self.fields["Output (new)"].get() or self.path.get()
-        if value:
+        for value in (self.fields["Output (new)"].get(), self.path.get()):
+            if not value:
+                continue
             folder = Path(value).resolve()
             if folder.is_file():
                 folder = folder.parent
@@ -191,6 +199,9 @@ class Window:
         self.status.set("Choose an existing capture or record a new one first")
 
     def open(self, folder):
+        if self.child:
+            self.status.set("Operation in progress. Cancel or wait for completion.")
+            return
         path = filedialog.askdirectory() if folder else filedialog.askopenfilename()
         if path:
             self.path.set(path)
@@ -202,7 +213,7 @@ class Window:
 
     def analyze(self):
         if self.path.get():
-            self.start("analyze", self.path.get(), *self.budget())
+            self.start("analyze", self.path.get(), *self.budget(), *(["--full"] if self.full.get() else []))
 
     def summary(self):
         if not self.report.get("omitted") and getattr(self, "analyzed", None) == (self.path.get(), self.budget()):
@@ -213,7 +224,7 @@ class Window:
     def compare(self, folder):
         path = filedialog.askdirectory() if folder else filedialog.askopenfilename()
         if path and self.path.get():
-            self.start("compare", self.path.get(), path, *self.budget())
+            self.start("compare", self.path.get(), path, *self.budget(), *(["--full"] if self.full.get() else []))
 
     def timeline(self):
         path = filedialog.asksaveasfilename(defaultextension=".html")
@@ -241,7 +252,16 @@ class Window:
             self.status.set("Operation in progress. Cancel or wait for completion.")
             return
         self.operation = command
-        self.source = (args[0], list(args[1:])) if command == "analyze" else None
+        self.source = (args[0], [arg for arg in args[1:] if arg != "--full"]) if command == "analyze" else None
+        if command == "analyze" and not getattr(self, "automatic", False):
+            self.analyzed = None
+            self.report = {}
+            self.tools = [x for x in self.tools if x["status"] != "output"]
+            self.evidence_rows = []
+            self.populate()
+            self.display(self.details, {})
+            self.display(self.overview, {})
+            self.display(self.raw, {})
         self.temp = tempfile.TemporaryDirectory()
         self.signal = Path(self.temp.name) / "cancel"
         if command == "capture":
@@ -260,9 +280,25 @@ class Window:
         self.root.after(75, self.finish)
 
     def collect(self):
-        out, err = self.child.communicate()
         try:
-            self.inbox.put(json.loads(out))
+            out, err = self.child.communicate()
+        except (OSError, ValueError) as error:
+            try:
+                if getattr(self, "operation", None) == "capture":
+                    self.signal.touch()
+                    self.child.wait(timeout=6)
+                else:
+                    self.child.kill()
+                    self.child.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired) as cleanup:
+                error = f"{error}. Check process {self.child.pid}: {cleanup}"
+            self.inbox.put({"status": "error", "errors": [str(error)]})
+            return
+        try:
+            result = json.loads(out)
+            if not isinstance(result, dict) or not isinstance(result.get("status"), str):
+                raise ValueError
+            self.inbox.put(result)
         except ValueError:
             self.inbox.put({"status": "error", "errors": [err.decode(errors="replace") or "Cancelled"]})
 
@@ -271,6 +307,7 @@ class Window:
             self.root.after(75, self.finish)
             return
         data = self.inbox.get()
+        late = self.operation == "capture" and self.signal.exists() and data["status"] != "error"
         self.child = None
         self.temp.cleanup()
         self.progress.stop()
@@ -307,9 +344,15 @@ class Window:
             self.tabs.select(0)
             if self.operation == "capture":
                 self.path.set(self.destination)
-                if data["status"] == "complete":
-                    self.analyze()
-                    if data.get("process_left_running"):
+                if late:
+                    self.status.set("Stop arrived after recording ended. " + self.status.get())
+                elif data["status"] == "complete":
+                    self.automatic = True
+                    try:
+                        self.analyze()
+                    finally:
+                        self.automatic = False
+                    if self.child and data.get("process_left_running"):
                         self.status.set(f"Analyzing. Process {data['pid']} is still running.")
         self.populate()
 

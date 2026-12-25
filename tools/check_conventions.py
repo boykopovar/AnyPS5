@@ -1,5 +1,6 @@
 import argparse
 import bisect
+import html
 import io
 import itertools
 import json
@@ -651,6 +652,21 @@ class Check:
             offset = end + 2 + size
         return blobs
 
+    def merged_with_target(self, path, ours):
+        theirs = self.blob(path)
+        if ours is None:
+            return theirs
+        ancestor = git("cat-file", "blob", f"{self.base}:{path}", text=False) if self.status[path] == "M" else b""
+        if ancestor == ours:
+            return theirs
+        union = ["--union"] if is_debt(path) and path != DEBT else []
+        with tempfile.TemporaryDirectory() as directory:
+            files = [Path(directory, name) for name in ("ours", "ancestor", "theirs")]
+            for file, data in zip(files, (ours, ancestor, theirs)):
+                file.write_bytes(data)
+            result = subprocess.run(["git", "-c", "merge.conflictStyle=merge", "merge-file", "-p", *union, *files], capture_output=True)
+        return theirs if result.returncode else result.stdout
+
     def debt_fragments(self):
         import debt_fold
         changed = {path for path, status in self.status.items() if status != "D" and is_debt_fragment(path)}
@@ -666,7 +682,7 @@ class Check:
                 if status == "D":
                     merged.pop(path, None)
                 else:
-                    merged[path] = self.blob(path)
+                    merged[path] = self.merged_with_target(path, target.get(path))
 
         def write(root, files):
             for path, data in files.items():
@@ -1238,7 +1254,7 @@ def allowed_notes(path):
         return False
     if p.suffix.lower() not in NOTES:
         return None
-    return path in ("README.md", "CONTRIBUTING.md") or p.parts[0] == ".github" or p.parts[:2] in (("docs", "dev"), ("docs", "user"))
+    return path in ("README.md", "CONTRIBUTING.md") or p.parts[0] == ".github" or p.parts[:2] in (("docs", "dev"), ("docs", "user"), ("docs", "translations"))
 
 
 def python_comments(text):
@@ -1613,6 +1629,10 @@ def function_body(lines, start):
     return None if span is None else span[0]
 
 
+def summary_cell(text):
+    return re.sub(r"([\\`*_\[\]|~:])", r"\\\1", html.escape(text, quote=False))
+
+
 def output(check, repo):
     errors = 0
     rows = []
@@ -1628,8 +1648,7 @@ def output(check, repo):
         else:
             print(f"{path or '(pull request)'}{f':{line}' if line else ''}: {level}: [{rule}] {text}")
         where = f"`{path}:{line}`" if line else f"`{path}`" if path else ""
-        cell = text.replace("|", "\\|")
-        rows.append(f"| {level} | [{rule}](https://github.com/{repo}/blob/main/{doc}) | {where} | {cell} |")
+        rows.append(f"| {level} | [{rule}](https://github.com/{repo}/blob/main/{doc}) | {where} | {summary_cell(text)} |")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as out:

@@ -1635,7 +1635,8 @@ static void* StartNativeThread(void* opaque) {
 extern "C" {
 
 int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, PthreadEntry entry, void* arg, const char* name) {
-    if (!thread || !entry) throw std::runtime_error("scePthreadCreate: null arg");
+    if (!thread) GuestFault_nid_no_patch(__func__);
+    if (!entry) throw std::runtime_error("scePthreadCreate: null arg");
     Pthread previous = nullptr;
     if (!GuestCopyIn_nid_no_patch(&previous, thread, sizeof(previous)) || !GuestCopyOut_nid_no_patch(thread, &previous, sizeof(previous)))
         return SCE_KERNEL_ERROR_EFAULT;
@@ -1879,6 +1880,10 @@ void APS5_VABI scePthreadExit(void* retval) {
         throw std::runtime_error("scePthreadExit: current thread is not registered");
     auto* self = CurrentGuestState().current;
     CurrentGuestState().exiting = true;
+    TimedWait::RunThreadExitCleanup();
+#ifdef _WIN32
+    TimedWait::ReleaseAbandonedWaits();
+#endif
     while (CurrentGuestState().cleanupHandlers) __pthread_cleanup_pop_imp_nid_postfix(1);
     finishThread(self, retval);
     CurrentGuestState().current = nullptr;
@@ -2112,13 +2117,14 @@ int APS5_VABI scePthreadSetaffinity(Pthread thread, KernelCpumask mask) {
 
 int APS5_VABI scePthreadSetcancelstate(int state, int* old_state) {
     if (state != GUEST_CANCEL_ENABLE && state != GUEST_CANCEL_DISABLE) return SCE_KERNEL_ERROR_EINVAL;
+    const int previous = CurrentGuestState().cancelState;
+    CurrentGuestState().cancelState = state;
     if (old_state) {
         const int savedErrno = errno;
-        const bool copied = GuestCopyOut_nid_no_patch(old_state, &CurrentGuestState().cancelState, sizeof(int));
+        const bool copied = GuestCopyOut_nid_no_patch(old_state, &previous, sizeof(previous));
         errno = savedErrno;
-        if (!copied) return SCE_KERNEL_ERROR_EFAULT;
+        if (!copied) GuestFault_nid_no_patch(__func__);
     }
-    CurrentGuestState().cancelState = state;
     if (CurrentGuestState().cancelType == GUEST_CANCEL_ASYNCHRONOUS) ThreadCancel::Check();
     return SCE_OK;
 }

@@ -1,0 +1,9 @@
+# shader
+
+## change [Buffer loads without GLC or DLC]
+
+- [Buffer loads without GLC or DLC](../../../core/shader/recompiler/SpirvBackend/src/SpirvAnalysis.cpp) (shader recompiler) are not coherent in a program that has live GLC or DLC accesses and no `buffer_gl0_inv`, `buffer_gl1_inv`, `s_gl1_inv`, `s_dcache_inv`, `s_dcache_discard` or `s_dcache_discard_x2`: only GLC/DLC loads (including `s_load_*` and `s_buffer_load_*`), stores and atomics use coherent views, and plain BDA/buffer loads promote only when live coherent accesses coexist with an invalidation (`s_dcache_wb` does not invalidate). On `gfx1010` ([hardware oracle](../HW_ORACLE.md)), `dlc` scalar loads bypass clean K$/GL1 without flushing dirty K$, `glc` flushes dirty K$ and reaches GL1, and `glc dlc` reaches GL2; unmeasured on `gfx1013`. Closes when: compared with native `gfx1013`.
+
+## add Functional
+
+- [Scalar data cache discard and write-back](../../../core/shader/recompiler/Translation/src/MemoryInstructions/MemoryInstructionDispatch.cpp) (`s_dcache_discard`, `s_dcache_discard_x2`, `s_dcache_wb`) do not model dropping dirty `s_store*` writes or keeping K$ valid after `s_dcache_wb`, and are unmeasured on native `gfx1013`: discards emit control no-ops setting `invalidatesCaches`, `s_dcache_wb` emits a no-op, and [ScalarBufferInstructions](../../../core/shader/recompiler/Translation/src/MemoryInstructions/ScalarBufferInstructions.cpp) marks `glc`/`dlc` scalar loads coherent. On `gfx1010` ([HW oracle](../HW_ORACLE.md)), `s_dcache_discard` drops one 64B K$ line (even dirty), `s_dcache_discard_x2` drops two (`line(addr)`, `+64`) masking `[1:0]` on base/`soffset`/offset separately, `s_dcache_inv` keeps dirty writes, `s_dcache_wb` writes back keeping K$ valid, and `s_gl1_inv` drops GL1 only. Closes when: dirty discards and K$ retention are modelled and compared with native `gfx1013`.

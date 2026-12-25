@@ -492,6 +492,14 @@ void CheckCharIntegers() {
                 && pointerFacet != nullptr
                 && pointerFacet->vtable != nullptr,
             "num_get::get(pointer) obtains a callable facet");
+        bool rejectedSlot = false;
+        try {
+            _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(
+                reinterpret_cast<GuestLocale::Facet**>(std::uintptr_t{0x10}), &pointerLocale);
+        } catch (const std::invalid_argument&) {
+            rejectedSlot = true;
+        }
+        Require(rejectedSlot, "num_get::_Getcat rejects an unreadable facet slot");
 
         const auto getPointer = Export<NumGetExport<void*>>("my9ujasm6-0");
         std::int32_t state = 0;

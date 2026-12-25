@@ -158,6 +158,7 @@ struct RdnaInstruction {
     RdnaOperand destination2{};
     std::uint32_t sourceCount = 0;
     std::uint32_t secondaryOffset = 0;
+    bool offsetFromAddress = false;
     std::uint32_t dataComponents = 0;
     std::uint32_t dataBits = 32;
     std::uint32_t dataFormat = 0;
