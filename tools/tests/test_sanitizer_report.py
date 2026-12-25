@@ -41,6 +41,15 @@ class SanitizerReportTests(unittest.TestCase):
             code = sanitizer_report.main([str(arg) for arg in args])
         return code, stdout.getvalue(), stderr.getvalue()
 
+    def test_sanitizer_requires_known(self):
+        path = self.write(suite(case("ok")))
+        with contextlib.redirect_stdout(io.StringIO()) as output, \
+                contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as raised:
+            sanitizer_report.main([str(path), "--sanitizer", "address"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertEqual(output.getvalue(), "")
+        self.assertIn("--sanitizer needs --known", errors.getvalue())
+
     def test_stdout_and_stderr_have_separate_diagnostic_lines(self):
         split = "<system-out>ERROR: Address</system-out><system-err>Sanitizer: overflow</system-err>"
         whole = "<system-out>progress</system-out><system-err>ERROR: AddressSanitizer: overflow</system-err>"
@@ -267,6 +276,17 @@ class SanitizerReportTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(stdout, "")
         self.assertTrue(stderr.startswith("sanitizer_report: "))
+
+    def test_undecodable_known_file_names_the_file(self):
+        known = Path(self.directory.name) / "known.txt"
+        known.write_bytes(b"\xff\xfe fiber address stack switch\n")
+        junit = self.write(suite(case("fiber")))
+        code, stdout, stderr = self.run_main(junit, "--known", known, "--sanitizer", "address")
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn(str(known), stderr)
+        self.assertTrue(stderr.startswith("sanitizer_report: "))
+        self.assertNotIn("Traceback", stderr)
 
     def write_known(self, *lines):
         return self.write("\n".join(lines) + "\n", "known.txt")

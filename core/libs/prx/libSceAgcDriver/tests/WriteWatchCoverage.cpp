@@ -150,6 +150,34 @@ void checkAgainstModel(bool summarize) {
 
 }
 
+void checkSpans(bool summarize) {
+    using AgcDriver::GuestMemory::WriteWatchSpans;
+    constexpr std::uint64_t base = 0x10000;
+    constexpr std::uint64_t window = 0x80000000000;
+    constexpr std::size_t block = 65536;
+    constexpr std::size_t page = 4096;
+    WriteWatchSpans spans;
+    spans.Initialize(base, 4 * block, summarize);
+    require(spans.Covers(base, 4 * block) && !spans.Covers(window, page) && !spans.Contains(window, page) && !spans.Overlaps(window, page), "a window that was not added is watched");
+    require(!spans.Exclude(window, block) && !spans.Restore(window, block), "a window that was not added changed");
+    spans.AddWindow(window, 8 * block, summarize);
+    require(spans.Covers(window, 8 * block) && spans.Contains(window, 8 * block), "the added window is not watched");
+    require(!spans.Covers(window - 1, 2) && !spans.Contains(window + 8 * block - 1, 2) && !spans.Covers(window, 0), "a range across an end of the window is watched");
+    require(spans.Overlaps(window - 1, 2) && spans.Overlaps(window + 8 * block - 1, 2) && !spans.Overlaps(window - block, block) && !spans.Overlaps(window + 8 * block, block), "the window overlaps other memory than its own");
+    require(!spans.Contains(base + 4 * block, 1) && !spans.Overlaps(base + 4 * block, window - base - 4 * block), "memory between the arena and the window is watched");
+    require(!spans.Contains(base, window - base + page) && !spans.Covers(base, window - base + page), "a range from the arena into the window is watched");
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    require(spans.ExcludedSpan(base + page, page, &begin, &end) && begin == base && end == base + block, "the span of an arena page is not its block beside a window");
+    require(spans.ExcludedSpan(window + block + page, page, &begin, &end) && begin == window + block && end == window + 2 * block, "the span of a window page is not its block");
+    require(!spans.ExcludedSpan(window - block, block, &begin, &end), "memory below the window has a span");
+    require(spans.ExcludedSpan(base + block, window - base, &begin, &end) && begin == base + block && end == window + block, "the span of a range from the arena into the window does not reach both");
+    require(spans.Exclude(window + block + page, 2 * page, 5) && spans.Covers(base, 4 * block), "excluding window pages changed the arena");
+    require(!spans.Covers(window, 2 * block) && spans.Covers(window, block + page) && spans.Covers(window + block + 3 * page, 6 * block), "excluding window pages changed other window pages");
+    require(!spans.Restore(window, 8 * block, 5) && spans.Restore(window, 8 * block, 6) && spans.Covers(window, 8 * block), "window pages did not follow the mapping generations");
+    require(spans.Exclude(base, block, 5) && !spans.Covers(base, block) && spans.Covers(window, 8 * block) && spans.Restore(base, block, 6), "excluding arena pages changed the window");
+}
+
 int main(int argc, char** argv) {
     try {
         const bool summarize = argc < 2 || std::string_view(argv[1]) != "--no-summary";
@@ -273,6 +301,7 @@ int main(int argc, char** argv) {
         }
         require(coverage.ExcludedSpan(base + 3 * page, page, &spanBegin, &spanEnd) && spanBegin == base && spanEnd == base + block, "the span of an excluded page is not its whole block");
         checkAgainstModel(summarize);
+        checkSpans(summarize);
         std::cout << "write watch coverage passed\n";
         return 0;
     } catch (const std::exception& error) {

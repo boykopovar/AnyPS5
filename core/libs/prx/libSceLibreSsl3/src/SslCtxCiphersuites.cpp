@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -61,6 +62,16 @@ bool ReadGuestText(const char* text, std::string& copied, const char* caller) {
     return error == 0;
 }
 
+bool ParentContext(const LibreSsl3SslCtx* context, const char* caller) {
+    const void* method = nullptr;
+    const int savedErrno = errno;
+    const bool read = GuestCopyIn_nid_no_patch(&method, reinterpret_cast<const unsigned char*>(context) + offsetof(LibreSsl3SslCtx, method), sizeof(method));
+    errno = savedErrno;
+    if (!read) GuestFault_nid_no_patch(caller);
+    return method == TLS_client_method_nid_postfix() || method == SSLv23_server_method_nid_postfix() ||
+           method == DTLSv1_client_method_nid_postfix() || method == DTLSv1_server_method_nid_postfix();
+}
+
 LibreSsl3SslCtx ValidateWritableContext(LibreSsl3SslCtx* context, const char* caller) {
     LibreSsl3SslCtx copy{};
     const int savedErrno = errno;
@@ -92,6 +103,7 @@ extern "C" int APS5_VABI SSL_CTX_set_ciphersuites_nid_postfix(LibreSsl3SslCtx* c
     if (!ReadGuestText(ciphersuites, guestText, __func__)) return NoMatch(nullptr);
     auto* const stack = sk_new_nid_postfix(nullptr);
     if (!stack) return NoMatch(nullptr);
+    bool selected = false;
     if (!guestText.empty()) {
         std::string_view remaining(guestText);
         for (;;) {
@@ -99,16 +111,24 @@ extern "C" int APS5_VABI SSL_CTX_set_ciphersuites_nid_postfix(LibreSsl3SslCtx* c
             const std::uint64_t* const id = FindCipherSuite(remaining.substr(0, separator));
             if (!id) return NoMatch(stack);
             if (*id != Unsupported && !sk_push_nid_postfix(stack, CipherIdPointer(*id))) return NoMatch(stack);
+            selected = selected || *id != Unsupported;
             if (separator == std::string_view::npos) break;
             remaining.remove_prefix(separator + 1);
         }
     }
     LibreSsl3SslCtx guestContext{};
+    bool parent = false;
     try {
-        guestContext = ValidateWritableContext(context, __func__);
+        parent = ParentContext(context, __func__);
+        if (!parent) guestContext = ValidateWritableContext(context, __func__);
     } catch (...) {
         sk_free_nid_postfix(stack);
         throw;
+    }
+    if (parent) {
+        sk_free_nid_postfix(stack);
+        if (selected) NotImplemented_nid_no_patch("SSL_CTX_set_ciphersuites with TLS 1.3 suites on a libSceLibreSsl context");
+        return 1;
     }
     WriteCipherList(context, stack, __func__);
     sk_free_nid_postfix(static_cast<LibreSslStack*>(guestContext.cipherListTls13));

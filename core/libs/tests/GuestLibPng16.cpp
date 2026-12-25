@@ -183,9 +183,14 @@ Stream Encode() {
     return stream;
 }
 
-void Decode(Stream stream) {
+void Decode(Stream stream, bool setLimits = false) {
     png_structp png = png_create_read_struct_nid_postfix(PNG_LIBPNG_VER_STRING, nullptr, OnError, OnWarning);
     png_infop info = png_create_info_struct_nid_postfix(png);
+    if (setLimits) {
+        png_set_user_limits_nid_postfix(png, Width, Height);
+        Require(png_get_user_width_max_nid_postfix(png) == Width, "user width limit");
+        Require(png_get_user_height_max_nid_postfix(png) == Height, "user height limit");
+    }
     png_set_read_fn_nid_postfix(png, &stream, ReadBytes);
     png_read_info_nid_postfix(png, info);
     CheckHeader(png, info);
@@ -519,6 +524,72 @@ void BenignError() {
     Require(writePng == nullptr && GuestPngJumpCount_nid_no_patch() == 0, "benign write destroy releases jump record");
 }
 
+void ConvertToRfc1123Buffer() {
+    struct Case {
+        png_time time;
+        const char* expected;
+    };
+    const std::array<Case, 4> cases{{
+        {{1970, 1, 1, 0, 0, 0}, "1 Jan 1970 00:00:00 +0000"},
+        {{2024, 2, 29, 12, 34, 56}, "29 Feb 2024 12:34:56 +0000"},
+        {{2040, 6, 15, 23, 59, 59}, "15 Jun 2040 23:59:59 +0000"},
+        {{9999, 12, 31, 23, 59, 60}, "31 Dec 9999 23:59:60 +0000"},
+    }};
+    for (const auto& item : cases) {
+        std::array<char, 29> out{};
+        out.fill(0x7f);
+        Require(png_convert_to_rfc1123_buffer_nid_postfix(out.data(), &item.time) == 1, "rfc1123 buffer accepted");
+        Require(std::memcmp(out.data(), item.expected, std::strlen(item.expected) + 1) == 0, "rfc1123 buffer text and terminator");
+    }
+    const png_time valid{1970, 1, 1, 0, 0, 0};
+    Require(png_convert_to_rfc1123_buffer_nid_postfix(nullptr, &valid) == 0, "rfc1123 null output rejected");
+    const std::array<png_time, 8> invalid{{
+        {10000, 1, 1, 0, 0, 0},
+        {1970, 0, 1, 0, 0, 0},
+        {1970, 13, 1, 0, 0, 0},
+        {1970, 1, 0, 0, 0, 0},
+        {1970, 1, 32, 0, 0, 0},
+        {1970, 1, 1, 24, 0, 0},
+        {1970, 1, 1, 0, 60, 0},
+        {1970, 1, 1, 0, 0, 61},
+    }};
+    for (const auto& time : invalid) {
+        std::array<char, 29> out{};
+        out.fill(0x7f);
+        Require(png_convert_to_rfc1123_buffer_nid_postfix(out.data(), &time) == 0, "rfc1123 invalid time rejected");
+        bool unchanged = true;
+        for (const char value : out) unchanged = unchanged && value == 0x7f;
+        Require(unchanged, "rfc1123 invalid time leaves output");
+    }
+}
+
+void BuildGrayscalePalette() {
+    const png_color sentinel{0xaa, 0xbb, 0xcc};
+    struct Case {
+        int bitDepth;
+        std::size_t count;
+        int step;
+    };
+    const std::array<Case, 4> cases{{
+        {1, 2, 0xff},
+        {2, 4, 0x55},
+        {4, 16, 0x11},
+        {8, 256, 1},
+    }};
+    for (const auto& item : cases) {
+        std::array<png_color, 257> palette{};
+        palette.fill(sentinel);
+        png_build_grayscale_palette_nid_postfix(item.bitDepth, palette.data());
+        for (std::size_t i = 0; i < item.count; ++i) {
+            const png_byte expected = static_cast<png_byte>(i * item.step);
+            Require(palette[i].red == expected && palette[i].green == expected && palette[i].blue == expected, "grayscale palette entry");
+        }
+        for (std::size_t i = item.count; i < palette.size(); ++i)
+            Require(palette[i].red == sentinel.red && palette[i].green == sentinel.green && palette[i].blue == sentinel.blue, "grayscale palette canary");
+    }
+    png_build_grayscale_palette_nid_postfix(8, nullptr);
+}
+
 }
 
 int main() {
@@ -526,6 +597,7 @@ int main() {
     const Stream stream = Encode();
     Require(stream.flushes > 0, "guest flush");
     Decode(stream);
+    Decode(stream, true);
     DecodeTruncated(stream);
     JumpRecordsAreReleased();
     TeardownError();
@@ -538,5 +610,7 @@ int main() {
     ChunkWarning();
     ChunkBenignError();
     BenignError();
+    ConvertToRfc1123Buffer();
+    BuildGrayscalePalette();
     return 0;
 }

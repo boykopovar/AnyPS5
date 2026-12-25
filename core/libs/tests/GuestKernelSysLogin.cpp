@@ -1,18 +1,24 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/FileStream.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <source_location>
 #include <stdexcept>
 #include <string>
 
 extern "C" {
+extern FileStream* __stderrp_nid_postfix;
 void LoginNameForTest_nid_no_patch(const char* name);
 }
 
@@ -173,6 +179,43 @@ void LoopbackRefusal() {
 }
 #endif
 
+void PerrorStreamStateSync() {
+    const std::string filename = "anyps5-perror-state-sync-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".tmp";
+    {
+        std::ofstream out(filename, std::ios::binary | std::ios::trunc);
+        Require(out.is_open());
+        out.write("0123456789", 10);
+        Require(out.good());
+    }
+
+    Require(freopen_nid_postfix(filename.c_str(), "r", __stderrp_nid_postfix) == __stderrp_nid_postfix);
+    clearerr_nid_postfix(__stderrp_nid_postfix);
+    *__error_nid_postfix() = 2;
+    perror_nid_postfix("readonly");
+    Require((__stderrp_nid_postfix->GuestState().flags & 0x40) != 0);
+    Require(ferror_nid_postfix(__stderrp_nid_postfix) != 0);
+    Require(*__error_nid_postfix() == 2);
+
+    Require(freopen_nid_postfix(filename.c_str(), "r+", __stderrp_nid_postfix) == __stderrp_nid_postfix);
+    Require(fgetc_nid_postfix(__stderrp_nid_postfix) == '0');
+    *__error_nid_postfix() = 2;
+    perror_nid_postfix("upd");
+    Require(fflush_nid_postfix(__stderrp_nid_postfix) == 0);
+    Require((__stderrp_nid_postfix->GuestState().flags & 0x40) == 0);
+    Require(ferror_nid_postfix(__stderrp_nid_postfix) == 0);
+    Require(errno == 2);
+
+    Require(fclose_nid_postfix(__stderrp_nid_postfix) == 0);
+    std::string contents;
+    {
+        std::ifstream in(filename, std::ios::binary);
+        Require(in.is_open());
+        contents.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    Require(std::filesystem::remove(filename));
+    Require(contents.find("upd: No such file or directory\n") != std::string::npos);
+}
+
 }
 
 int main() {
@@ -181,6 +224,7 @@ int main() {
 #ifdef _WIN32
     LoopbackRefusal();
 #endif
+    PerrorStreamStateSync();
     std::puts("getlogin passed");
     return 0;
 }

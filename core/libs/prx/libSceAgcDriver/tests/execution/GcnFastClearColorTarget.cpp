@@ -2,8 +2,10 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -26,6 +28,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -163,6 +166,8 @@ constexpr Case ProofSmall{75u * Slot, 76u * Slot};
 constexpr Case ProofLarge{77u * Slot, 76u * Slot};
 constexpr Case SplitSmall{93u * Slot, 94u * Slot};
 constexpr Case SplitLarge{95u * Slot, 94u * Slot};
+constexpr Case PendingFill{96u * Slot, 97u * Slot};
+constexpr Case Layered{98u * Slot, 100u * Slot};
 
 AgcDriver::Graphics::ColorTarget DecodeTarget(const LowBlock& block, const Case& at) {
     AgcDriver::Registers cx;
@@ -186,13 +191,14 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const LowBlock& block, const Case&
     return target;
 }
 
-AgcDriver::Graphics::ColorTarget DecodeTiledTarget(const LowBlock& block, const Case& at, std::uint32_t size = TiledWidth, std::size_t slice = 0) {
+AgcDriver::Graphics::ColorTarget DecodeTiledTarget(const LowBlock& block, const Case& at, std::uint32_t size = TiledWidth, std::size_t slice = 0, std::uint32_t layers = 1) {
     const auto cmaskSlice = slice != 0u ? slice : static_cast<std::size_t>((size + 511u) / 512u * 512u) * ((size + 255u) / 256u * 256u) / 128u;
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(block.At(at.color) >> 8u);
     cx[0x319] = size / 8u - 1u;
     cx[0x31a] = size * size / 64u - 1u;
-    cx[0x31b] = 0u;
+    cx[0x207] = layers > 1u ? 1u << 18u : 0u;
+    cx[0x31b] = (layers - 1u) << 13u;
     cx[0x31c] = (Format8888 << 2u) | BlendClamp | FastClear;
     cx[0x31d] = Thin2D;
     cx[0x31f] = static_cast<std::uint32_t>(block.At(at.cmask) >> 8u);
@@ -201,6 +207,7 @@ AgcDriver::Graphics::ColorTarget DecodeTiledTarget(const LowBlock& block, const 
     cx[0x324] = 0u;
     const auto target = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
     Require(target.samples == 1u && target.cmaskFastClear && target.cmaskAddress == block.At(at.cmask) && target.cmaskBytes == cmaskSlice && target.bytes == static_cast<std::size_t>(size) * size * 4u && target.tileMode == AgcDriver::Graphics::ColorTileMode::GcnThin2D, "the fast-cleared GCN target did not decode as a 2D thin target with the CB_COLOR_CMASK_SLICE Mesa gives it");
+    Require(target.layers == layers, "the fast-cleared 2D thin GCN target did not decode with every slice of its color view");
     return target;
 }
 
@@ -478,7 +485,72 @@ int main() {
         Require(splitMismatches == 0u, "the fast clear eliminate of a 512x512 2D thin GCN target, after a 128x128 target materialized tile (0,0) of the same CMASK, did not store the clear color in tile (32,0) alone: " + std::to_string(splitMismatches) + " texels differ");
         Require(AllBytes(Stored(block.At(SplitLarge.cmask), TiledCmaskBytes), 0xffu), "the fast clear eliminate of a 512x512 2D thin GCN target after a 128x128 target materialized part of its CMASK did not expand it");
 
-        std::printf("GCN single-sample fast clear tests passed: a cleared CMASK materializes the clear color under a draw (%zu clear, %zu drawn texels), an expanded CMASK keeps the texels, mixed codes are refused, an eliminate stores the clear color, a 4-sample 1-fragment target clears under code 0, keeps its texels under code 0xc and refuses code 0x5, a draw into slice 1 of a single-sample or 1-fragment array clears that slice through its own CMASK and keeps slice 0, a partial CMASK of a 2D thin target clears only its tiles in the addrlib tile order, codes 1 to 3 of a single-sample target are fast clears, code 0x5 and a partial CMASK smaller than addrlib's padded CMASK are refused, a larger target clears a tile that a smaller target over the same CMASK did not cover, and a smaller target that materializes its own tiles keeps the clear of a tile outside it\n", clearedRed, clearedGreen);
+        const auto pendingTarget = DecodeTiledTarget(block, PendingFill, SmallTiledSize, TiledCmaskBytes);
+        const auto pendingCmask = block.At(PendingFill.cmask);
+        Fill(block.At(PendingFill.color), static_cast<std::size_t>(SmallTiledSize) * SmallTiledSize * 4u, Blue);
+        Fill(pendingCmask, TiledCmaskBytes, std::array<std::uint8_t, 1>{0xff});
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            const std::array<std::uint32_t, 4> clearCode{0u, 0u, 0u, 0u};
+            Require(device->FillBuffer(pendingCmask, TiledCmaskBytes, clearCode), "the fast clear code was not filled into the GCN CMASK on the GPU");
+            const auto* recorder = AgcDriver::Graphics::Recorder::Active();
+            Require(recorder != nullptr, "no recorder holds the GPU fill of the GCN CMASK");
+            const auto filled = recorder->PendingWritesOver(pendingCmask, TiledCmaskBytes);
+            const auto fill = std::find_if(filled.begin(), filled.end(), [&](const AgcDriver::Graphics::Recorder::PendingWrite& write) { return write.word == 0 && write.begin <= pendingCmask && write.end >= pendingCmask + TiledCmaskBytes; });
+            Require(fill != filled.end(), "the GPU fill of the GCN CMASK was not noted as a pending word fill");
+            const auto note = fill->note;
+            AgcDriver::Graphics::ColorMetadataPass pass{};
+            pass.mode = AgcDriver::Graphics::ColorMetadataPass::Mode::EliminateFastClear;
+            pass.targets = {pendingTarget};
+            device->ColorMetadataPass(pass);
+            const auto after = recorder->PendingWritesOver(pendingCmask, TiledCmaskBytes);
+            Require(std::any_of(after.begin(), after.end(), [&](const AgcDriver::Graphics::Recorder::PendingWrite& write) { return write.note == note; }), "the fast clear eliminate of a GCN target waited for the GPU fill of its CMASK instead of taking the CMASK from the fill");
+        }
+        device->WaitIdle();
+        Require(Count(Stored(block.At(PendingFill.color), static_cast<std::size_t>(SmallTiledSize) * SmallTiledSize * 4u), Red) == SmallTiledSize * SmallTiledSize, "the fast clear eliminate of a GCN target whose CMASK a pending GPU fill cleared did not store the clear color in every texel");
+        std::vector<std::uint8_t> expandedPending(TiledCmaskBytes, 0u);
+        const AgcDriver::Graphics::GcnCmaskLayout pendingLayout(SmallTiledSize, SmallTiledSize);
+        for (std::uint32_t tileY = 0; tileY < pendingLayout.TilesY(); ++tileY) {
+            for (std::uint32_t tileX = 0; tileX < pendingLayout.TilesX(); ++tileX) {
+                const auto nibble = pendingLayout.Nibble(tileX, tileY);
+                expandedPending[nibble / 2u] |= static_cast<std::uint8_t>(0xfu << ((nibble % 2u) * 4u));
+            }
+        }
+        Require(Stored(pendingCmask, TiledCmaskBytes) == expandedPending, "the fast clear eliminate of a GCN target whose CMASK a pending GPU fill cleared did not expand the CMASK nibbles of its tiles alone");
+
+        constexpr std::uint32_t Layers = 2;
+        constexpr std::size_t LayerBytes = static_cast<std::size_t>(SmallTiledSize) * SmallTiledSize * 4u;
+        const auto layeredTarget = DecodeTiledTarget(block, Layered, SmallTiledSize, TiledCmaskBytes, Layers);
+        Fill(block.At(Layered.color), Layers * LayerBytes, Blue);
+        Fill(block.At(Layered.cmask), Layers * TiledCmaskBytes, std::array<std::uint8_t, 1>{0x00});
+        Eliminate(*device, layeredTarget);
+        for (std::uint32_t layer = 0; layer < Layers; ++layer) {
+            const auto red = Count(Stored(block.At(Layered.color) + layer * LayerBytes, LayerBytes), Red);
+            Require(red == SmallTiledSize * SmallTiledSize, "the fast clear eliminate of a two-layer 2D thin GCN target stored the clear color in " + std::to_string(red) + " of the " + std::to_string(SmallTiledSize * SmallTiledSize) + " texels of layer " + std::to_string(layer));
+            Require(Stored(block.At(Layered.cmask) + layer * TiledCmaskBytes, TiledCmaskBytes) == expandedPending, "the fast clear eliminate of a two-layer 2D thin GCN target did not expand the CMASK nibbles of layer " + std::to_string(layer));
+        }
+
+        std::vector<std::uint8_t> layerMasks(Layers * TiledCmaskBytes, 0xffu);
+        const auto layerNibble = pendingLayout.Nibble(1u, 0u);
+        layerMasks[TiledCmaskBytes + layerNibble / 2u] &= static_cast<std::uint8_t>(~(0xfu << ((layerNibble % 2u) * 4u)));
+        Fill(block.At(Layered.color), Layers * LayerBytes, Blue);
+        Fill(block.At(Layered.cmask), layerMasks.size(), layerMasks);
+        Eliminate(*device, layeredTarget);
+        Require(Count(Stored(block.At(Layered.color), LayerBytes), Blue) == SmallTiledSize * SmallTiledSize, "the fast clear eliminate of a two-layer 2D thin GCN target whose CMASK clears a tile of layer 1 changed layer 0");
+        const auto layerTexels = Stored(block.At(Layered.color) + LayerBytes, LayerBytes);
+        const auto layerXor = AgcDriver::Graphics::GcnLayerBankXor(AgcDriver::Graphics::GcnTiling(AgcDriver::Graphics::TextureTileMode::kGcnThin2D, 4u), 1u);
+        Require(layerXor != 0u, "layer 1 of a 2D thin GCN array has no bank rotation to test");
+        const AgcDriver::Graphics::ColorTargetLayout layerSurface(SmallTiledSize, SmallTiledSize, AgcDriver::Graphics::ColorTileMode::GcnThin2D, 4u, layerXor);
+        std::size_t layerMismatches = 0;
+        for (std::uint32_t y = 0; y < SmallTiledSize; ++y) {
+            for (std::uint32_t x = 0; x < SmallTiledSize; ++x) {
+                const auto& expected = x / 8u == 1u && y / 8u == 0u ? Red : Blue;
+                if (!std::equal(expected.begin(), expected.end(), layerTexels.begin() + static_cast<std::ptrdiff_t>(layerSurface.Offset(x, y)))) ++layerMismatches;
+            }
+        }
+        Require(layerMismatches == 0u, "the fast clear eliminate of a two-layer 2D thin GCN target whose CMASK clears tile (1,0) of layer 1 did not store the clear color in that tile alone, through the bank rotation of layer 1: " + std::to_string(layerMismatches) + " texels differ");
+        Require(AllBytes(Stored(block.At(Layered.cmask), Layers * TiledCmaskBytes), 0xffu), "the fast clear eliminate of a two-layer 2D thin GCN target whose CMASK clears a tile of layer 1 did not expand it");
+        std::printf("GCN single-sample fast clear tests passed: a cleared CMASK materializes the clear color under a draw (%zu clear, %zu drawn texels), an expanded CMASK keeps the texels, mixed codes are refused, an eliminate stores the clear color, a 4-sample 1-fragment target clears under code 0, keeps its texels under code 0xc and refuses code 0x5, a draw into slice 1 of a single-sample or 1-fragment array clears that slice through its own CMASK and keeps slice 0, a partial CMASK of a 2D thin target clears only its tiles in the addrlib tile order, codes 1 to 3 of a single-sample target are fast clears, code 0x5 and a partial CMASK smaller than addrlib's padded CMASK are refused, a larger target clears a tile that a smaller target over the same CMASK did not cover, a smaller target that materializes its own tiles keeps the clear of a tile outside it, an eliminate over a CMASK that a pending GPU fill cleared takes the CMASK from the fill without waiting for it and expands only its tiles' nibbles, and an eliminate of a two-layer 2D thin target clears each layer through its own CMASK and bank rotation\n", clearedRed, clearedGreen);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

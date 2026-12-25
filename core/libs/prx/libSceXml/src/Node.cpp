@@ -89,17 +89,15 @@ bool NodeHasAttributes(const XmlNode* self) {
     return GenerationHasAttributes(*generation, self->id);
 }
 
-XmlNodeId* NodeRelative(XmlNodeId* result, const XmlNode* self, NodeQuery query) {
+XmlNodeId* NodeRelative(XmlNodeId* result, const XmlNode* self, NodeQuery query, const char* function) {
     if (self == nullptr || result == nullptr) throw std::invalid_argument("sce::Xml::Dom::Node: null object");
     if (self->document == nullptr) {
-        result->first = nullptr;
-        result->second = nullptr;
-        result->flag = 0;
+        WriteInvalidNodeId(result, function);
         return result;
     }
     Generation* generation = static_cast<Generation*>(self->document);
     if (!generation->alive) throw std::logic_error("sce::Xml::Dom::Node: reading a node after its builder parsed again or terminated reads freed memory in 13.42");
-    return GenerationNode(result, *generation, query, self->id);
+    return GenerationNode(result, *generation, query, self->id, function);
 }
 
 namespace {
@@ -118,32 +116,30 @@ Generation* LiveGeneration(XmlString* result, const XmlNode* self) {
     return generation;
 }
 
-XmlString* SetConstant(XmlString* result, const char* text, std::size_t size) {
-    result->buffer = text;
-    result->size = size;
-    return result;
+XmlString* SetConstant(XmlString* result, const char* text, std::size_t size, const char* function) {
+    return WriteResultString(result, text, size, function);
 }
 
 }
 
-XmlString* NodeName(XmlString* result, const XmlNode* self) {
+XmlString* NodeName(XmlString* result, const XmlNode* self, const char* function) {
     Generation* generation = LiveGeneration(result, self);
-    if (generation == nullptr) return SetConstant(result, nullptr, 0);
+    if (generation == nullptr) return SetConstant(result, nullptr, 0, function);
     switch (GenerationNodeType(*generation, self->id)) {
-    case DeclarationNode: return SetConstant(result, DeclarationName, sizeof(DeclarationName) - 1);
-    case ElementNode: return GenerationString(result, *generation, StringQuery::NodeName, self->id);
-    case AttributeNode: return GenerationString(result, *generation, StringQuery::AttributeName, self->id);
-    default: return SetConstant(result, nullptr, 0);
+    case DeclarationNode: return SetConstant(result, DeclarationName, sizeof(DeclarationName) - 1, function);
+    case ElementNode: return GenerationString(result, *generation, StringQuery::NodeName, self->id, function);
+    case AttributeNode: return GenerationString(result, *generation, StringQuery::AttributeName, self->id, function);
+    default: return SetConstant(result, nullptr, 0, function);
     }
 }
 
-XmlString* NodeValue(XmlString* result, const XmlNode* self) {
+XmlString* NodeValue(XmlString* result, const XmlNode* self, const char* function) {
     Generation* generation = LiveGeneration(result, self);
-    if (generation == nullptr) return SetConstant(result, nullptr, 0);
+    if (generation == nullptr) return SetConstant(result, nullptr, 0, function);
     switch (GenerationNodeType(*generation, self->id)) {
-    case DeclarationNode: return SetConstant(result, DeclarationValue, sizeof(DeclarationValue) - 1);
-    case AttributeNode: return GenerationString(result, *generation, StringQuery::AttributeValue, self->id);
-    default: return GenerationString(result, *generation, StringQuery::Text, self->id);
+    case DeclarationNode: return SetConstant(result, DeclarationValue, sizeof(DeclarationValue) - 1, function);
+    case AttributeNode: return GenerationString(result, *generation, StringQuery::AttributeValue, self->id, function);
+    default: return GenerationString(result, *generation, StringQuery::Text, self->id, function);
     }
 }
 

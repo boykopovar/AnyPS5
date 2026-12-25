@@ -1,10 +1,15 @@
+#include "AllocationCounter.hpp"
 #include "prx/libSceAgcDriver/Execution/include/MeshWorkGroupLimits.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "BdaTests.hpp"
 #include "GraphicsTests.hpp"
 #include "CommandStateLog.hpp"
+#ifdef APS5_AGC_ALLOCATION_COUNT
+#include "AllocationCounter.hpp"
+#endif
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
@@ -17,6 +22,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "ShaderDiskCache.hpp"
 #include "ShaderCacheDirectory.hpp"
@@ -40,6 +47,7 @@
 #include "ImageTableAbi.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include "SpirvBackend/SpirvVertexLayer.hpp"
+#include "AllocationCounter.hpp"
 #include <spirv/unified1/GLSL.std.450.h>
 #include <limits>
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -67,6 +75,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <random>
 #include <initializer_list>
 #include <iostream>
@@ -136,6 +145,46 @@ void expectFailure(TAction action, std::string_view reason) {
         return;
     }
     throw std::runtime_error("expected graphics rejection: " + std::string(reason));
+}
+
+void stateDecodeMessageFreeTests() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    BeginAllocationCount_nid_no_patch();
+    AllocateForCount_nid_no_patch(2048);
+    const auto control = EndAllocationCount_nid_no_patch();
+    Require(control == 1, "the AGC allocation counter must observe a known allocation");
+    const auto allocationsOf = [](const AgcDriver::QueueState& queue) {
+        static_cast<void>(AgcDriver::Graphics::DecodeState(queue));
+        BeginAllocationCount_nid_no_patch();
+        for (int index = 0; index < 64; ++index) static_cast<void>(AgcDriver::Graphics::DecodeState(queue));
+        return EndAllocationCount_nid_no_patch();
+    };
+    auto attachmentFree = makeState();
+    attachmentFree.context[0x8e] = 0;
+    const auto attachmentFreeAllocations = allocationsOf(attachmentFree);
+    Require(attachmentFreeAllocations == 0, "a state decode without color targets allocated " + std::to_string(attachmentFreeAllocations) + " times over 64 draws");
+    const auto baseline = allocationsOf(makeState());
+    const auto noExtra = [&](const char* name, const AgcDriver::QueueState& queue) {
+        const auto allocations = allocationsOf(queue);
+        Require(allocations == baseline, std::string("a ") + name + " state decode allocated " + std::to_string(allocations) + " times over 64 draws, more than the " + std::to_string(baseline) + " of a plain color decode");
+    };
+    auto packed = makeState();
+    packed.context[0x31c] = (packed.context.at(0x31c) & ~0x7cu) | (6u << 2u);
+    packed.context[0x1b3] = 2;
+    packed.context[0x1b4] = 2;
+    noExtra("10_11_11 unorm", packed);
+    for (std::uint32_t i = 0; i < 4; ++i) packed.context[0x105 + i] = 0;
+    packed.context[0x1e0] = 0x40050504u;
+    noExtra("blended 10_11_11 unorm", packed);
+    auto unclamped = makeState();
+    unclamped.context[0x31c] = 0x0000000cu;
+    for (std::uint32_t i = 0; i < 4; ++i) unclamped.context[0x105 + i] = 0;
+    unclamped.context[0x1e0] = (1u << 30u) | 4u | (5u << 8u);
+    noExtra("unclamped normalized", unclamped);
+    auto rejected = makeState();
+    rejected.context[0x1c3] = 5;
+    expectFailure([&] { static_cast<void>(AgcDriver::Graphics::DecodeState(rejected)); }, "position export format 5 is unsupported");
+#endif
 }
 
 void inactiveVertexPointSizeTests() {
@@ -1291,7 +1340,12 @@ void ShaderStageTests() {
         fast.context[0x2ab] = 4;
         fast.shader[0x8a] = 0x022c0245;
         fast.shader[0x8b] = 0x9002a;
-        const auto state = AgcDriver::Graphics::DecodeState(fast);
+        std::vector<AgcDriver::Graphics::RegisterRead> fastLog;
+        const auto state = [&] {
+            const AgcDriver::Graphics::RegisterReadLogScope logScope(&fastLog);
+            return AgcDriver::Graphics::DecodeState(fast);
+        }();
+        for (const auto read : fastLog) Require(AgcDriver::Graphics::DrawKeyCovers(read), "DrawKeyRegisters lacks a fast-launch register the decoder reads: " + std::to_string(read.offset));
         Require(state.stages.path == AgcDriver::Graphics::ShaderPath::Geometry && state.stages.vertexWaveSize == 32 && state.stages.mesh, "a fast-launch draw did not decode as wave32 geometry");
         const auto& mesh = *state.stages.mesh;
         Require(mesh.inputPrimitive == 1 && mesh.primitivesPerGroup == 1 && mesh.verticesPerGroup == 1 && mesh.maxVertices == 32 && mesh.maxPrimitives == 64 && mesh.threadsPerGroup == 64 && mesh.ldsSizeDwords == 128 && mesh.verticesPerPrimitive == 32, "a fast-launch subgroup did not decode as one point amplified by PRIM_AMP_FACTOR");
@@ -1508,6 +1562,13 @@ void ShaderStageTests() {
         Require(AgcDriver::Graphics::RasterPrimitiveOf(state) == expected, "tessellation geometry output has the wrong raster primitive class");
     }
     queue.context[0x29b] = 2;
+    queue.context[0x2d5] = 0x602135;
+    {
+        const auto real = AgcDriver::Graphics::DecodeState(queue).stages;
+        Require(real.path == AgcDriver::Graphics::ShaderPath::TessellationGeometry && real.tessellation && real.tessellationGeometry && real.tessellationGeometry->esgsItemSize == 4u, "tessellation routed through a real ES stage (ES_EN 2) was not decoded as tessellation followed by a geometry stage");
+    }
+    queue.context[0x2d5] = 0x60213d;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "reserved LS_EN, ES_EN or VS_EN encoding");
     queue.context[0x2d5] = 0x0260212d;
     expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "unsupported tessellation and geometry routing");
     queue.context[0x2d5] = 0x60012d;
@@ -2207,6 +2268,14 @@ void DisabledColorTests() {
     queue.context[0x002] = 3;
     const auto thirdSlice = AgcDriver::Graphics::DecodeState(queue);
     Require(thirdSlice.depth && thirdSlice.depth->firstSlice == 3 && thirdSlice.depth->address == depthOnly.depth->address + 3u * AgcDriver::Graphics::DepthSliceBytes(depthOnly.depth->extent, 4u), "a depth view of slice 3 lost its slice or its Z offset");
+    Require(thirdSlice.depth->layers == 1u && thirdSlice.renderLayers == 1u, "a depth view of one slice became layered");
+    queue.context[0x002] = 5u << 13u;
+    queue.context[0x207] = 1u << 18u;
+    const auto cube = AgcDriver::Graphics::DecodeState(queue);
+    Require(!cube.hasColorTarget && cube.depth && cube.depth->layers == 6u && cube.depth->address == depthOnly.depth->address && cube.renderLayers == 6u && cube.layerExports == (1u << 18u), "a depth-only layered draw into a depth view of slices 0 to 5 did not render six layers");
+    queue.context[0x207] = 0;
+    const auto unlayeredCube = AgcDriver::Graphics::DecodeState(queue);
+    Require(unlayeredCube.depth && unlayeredCube.depth->layers == 1u && unlayeredCube.renderLayers == 1u && unlayeredCube.layerExports == 0u, "a depth view of six slices without a layer export became layered");
     queue.context[0x002] = 1u << 26u;
     const auto singleLevelMip = AgcDriver::Graphics::DecodeState(queue);
     Require(singleLevelMip.depth && singleLevelMip.depth->address == depthOnly.depth->address && singleLevelMip.depth->extent.width == depthOnly.depth->extent.width && singleLevelMip.depth->extent.height == depthOnly.depth->extent.height, "a depth view mip on a single-level surface did not select its first level");
@@ -2238,13 +2307,19 @@ void DisabledColorTests() {
         mipped.context[0x010] |= 1u << 29u;
         mipped.context[0x005] = 0x300;
         const auto htileSecond = AgcDriver::Graphics::DecodeState(mipped);
-        Require(htileSecond.depth && htileSecond.depth->htileAddress == 0x30000u + 0x8000u, "the HTILE of view mip 1 of a 1024x1024 three-mip chain is not after the smaller levels' meta blocks");
+        const auto htileMipOffset = AgcDriver::Graphics::HtileMetadataBytes({mips.at(2).width, mips.at(2).height});
+        Require(htileSecond.depth && htileSecond.depth->htileAddress == 0x30000u + htileMipOffset, "the HTILE of view mip 1 of a 1024x1024 three-mip chain is not after the smaller levels' meta blocks");
+        const auto htileSlicePitch =
+            AgcDriver::Graphics::HtileMetadataBytes({mips.at(0).width, mips.at(0).height}) +
+            AgcDriver::Graphics::HtileMetadataBytes({mips.at(1).width, mips.at(1).height}) +
+            AgcDriver::Graphics::HtileMetadataBytes({mips.at(2).width, mips.at(2).height});
+        Require(htileSecond.depth->htileSlicePitch == htileSlicePitch, "the HTILE slice pitch does not sum the mip metadata sizes");
         mipped.context[0x002] = 0;
         const auto htileFirst = AgcDriver::Graphics::DecodeState(mipped);
         Require(htileFirst.depth && htileFirst.depth->htileAddress == 0x30000u + 0x10000u, "the HTILE of view mip 0 of a 1024x1024 three-mip chain is not last in the chain");
         mipped.context[0x002] = (1u << 26u) | 1u | (1u << 13u);
         const auto htileSliced = AgcDriver::Graphics::DecodeState(mipped);
-        Require(htileSliced.depth && htileSliced.depth->htileAddress == htileSecond.depth->htileAddress + 0x20000u, "slice 1 of a mip chain's HTILE does not step by the whole chain's HTILE");
+        Require(htileSliced.depth && htileSliced.depth->htileAddress == 0x30000u + htileSlicePitch + htileMipOffset, "slice 1 of a mip chain's HTILE is not at the mip offset within the next HTILE slice");
         mipped.context[0x002] = 2u << 26u;
         mipped.context[0x007] = 0x003f003f;
         expectFailure([&] { AgcDriver::Graphics::DecodeState(mipped); }, "into the packed mip tail is unsupported");
@@ -2714,16 +2789,19 @@ void Color565TargetTests() {
 void SingleChannelSwapBlendTests() {
     auto queue = makeState();
     for (const auto swap : {1u, 2u}) {
+        const std::array<float, 4> constants{float(swap + 1) / 8.0f, 0.25f, 0.375f, 0.5f};
         queue.context[0x31c] = (queue.context[0x31c] & ~((0x1fu << 2u) | (7u << 8u) | (3u << 11u))) | (1u << 2u) | (swap << 11u);
         queue.context[0x8e] = 0xfu;
         for (std::uint32_t i = 0; i < 4; ++i) queue.context[0x105 + i] = std::bit_cast<std::uint32_t>(float(i + 1) / 8.0f);
         queue.context[0x1e0] = (1u << 30u) | 13u;
-        Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == std::array<float, 4>{0.125f, 0.25f, 0.375f, 0.5f}, "a one-channel target with component swap did not keep the constant-colour blend registers");
+        Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == constants, "a one-channel target with component swap did not take its constant-colour blend constant from the exported channel");
         queue.context[0x1e0] = (1u << 30u) | (14u << 8u);
-        Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == std::array<float, 4>{0.125f, 0.25f, 0.375f, 0.5f}, "a one-channel target with component swap did not keep the destination constant-colour blend registers");
-        queue.context[0x1e0] = 0x6001000du;
+        Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == constants, "a one-channel target with component swap did not take its destination constant-colour blend constant from the exported channel");
         queue.context[0x105] = 0x7fc00000u;
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "non-finite register at DWORD 261");
+        Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == constants, "a one-channel target with component swap read the unused red blend constant");
+        queue.context[0x1e0] = 0x6001000du;
+        queue.context[0x105 + swap] = 0x7fc00000u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "non-finite register at DWORD " + std::to_string(0x105u + swap));
         for (std::uint32_t i = 0; i < 4; ++i) queue.context[0x105 + i] = 0x7fc00000u;
         queue.context[0x1e0] = 0x40000504u;
         Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == std::array<float, 4>{}, "non-constant blending on a swapped one-channel target read unused CB_BLEND registers");
@@ -3144,6 +3222,41 @@ void DepthStencilTests() {
     queue.context[0x207] = 1u << 18u;
     const auto layeredSingle = AgcDriver::Graphics::DecodeState(queue);
     Require(layeredSingle.color.address == firstSlice.color.address && layeredSingle.color.arrayAddress == firstSlice.color.address && layeredSingle.color.arrayLastSlice == 1u && layeredSingle.color.layers == 2u && layeredSingle.renderLayers == 2u, "a layered draw into slices 0 to 1 of a surface of one slice did not render them as a two-slice array");
+    {
+        auto layeredDepth = queue;
+        layeredDepth.context[0x200] = 0x36;
+        layeredDepth.context[0x000] = 0;
+        layeredDepth.context[0x010] = 0x80000181;
+        layeredDepth.context[0x011] = 0x20000180;
+        layeredDepth.context[0x012] = 0x100;
+        layeredDepth.context[0x014] = 0x100;
+        layeredDepth.context[0x007] = 0x003f003f;
+        layeredDepth.context[0x00a] = 0;
+        layeredDepth.context[0x00b] = std::bit_cast<std::uint32_t>(1.0f);
+        layeredDepth.context[0x002] = 1u << 13u;
+        const auto withDepth = AgcDriver::Graphics::DecodeState(layeredDepth);
+        Require(withDepth.depth && withDepth.depth->layers == 2u && withDepth.depth->firstSlice == 0u && withDepth.depth->address == 0x10000u && withDepth.renderLayers == 2u && withDepth.color.layers == 2u, "a layered draw into two color slices with a depth view of slices 0 to 1 did not render two depth layers");
+        layeredDepth.context[0x002] = 1u | (2u << 13u);
+        const auto shifted = AgcDriver::Graphics::DecodeState(layeredDepth);
+        Require(shifted.depth && shifted.depth->layers == 2u && shifted.depth->firstSlice == 1u && shifted.depth->address == 0x10000u + AgcDriver::Graphics::DepthSliceBytes(shifted.depth->extent, 2u), "a layered draw with a depth view of slices 1 to 2 did not start its depth layers at slice 1");
+        for (const auto view : {0u, 2u << 13u, 2u | (2u << 13u)}) {
+            layeredDepth.context[0x002] = view;
+            expectFailure([&] { AgcDriver::Graphics::DecodeState(layeredDepth); }, "depth view of another slice count than its color views");
+        }
+        layeredDepth.context[0x002] = 1u << 13u;
+        layeredDepth.context[0x207] = 0;
+        const auto unlayered = AgcDriver::Graphics::DecodeState(layeredDepth);
+        Require(unlayered.depth && unlayered.depth->layers == 1u && unlayered.renderLayers == 1u, "a depth view of two slices without a layer export became layered");
+        layeredDepth.context[0x207] = 1u << 18u;
+        layeredDepth.context[0x010] = 0x80010181;
+        layeredDepth.context[0x007] = 0x00ff00ff;
+        layeredDepth.context[0x002] = 1u << 13u;
+        const auto mipped = AgcDriver::Graphics::DecodeState(layeredDepth);
+        Require(mipped.depth && mipped.depth->layers == 2u && mipped.depth->depthSlicePitch > AgcDriver::Graphics::DepthSliceBytes(mipped.depth->extent, 2u), "a layered depth view of a surface with a second mip level did not carry the slice pitch of the whole mip chain");
+        layeredDepth.context[0x002] = 1u | (2u << 13u);
+        const auto mippedShifted = AgcDriver::Graphics::DecodeState(layeredDepth);
+        Require(mippedShifted.depth && mippedShifted.depth->layers == 2u && mippedShifted.depth->depthSlicePitch == mipped.depth->depthSlicePitch && mippedShifted.depth->address == mipped.depth->address + mipped.depth->depthSlicePitch, "a layered depth view from slice 1 of a surface with a second mip level did not start one slice pitch further");
+    }
     queue.context[0x207] = 0;
     const auto sliced = reinterpret_cast<std::uintptr_t>(sliceMemory.data());
     queue.context[0x318] = static_cast<std::uint32_t>(sliced >> 8u);
@@ -3811,21 +3924,21 @@ void DepthBoundsBiasTests() {
     for (const auto offset : {0x2e0u, 0x2e2u}) queue.context[offset] = bits(32.0f);
     for (const auto offset : {0x2e1u, 0x2e3u}) queue.context[offset] = bits(4.0f);
     state = AgcDriver::Graphics::DecodeState(queue);
-    Require(state.depthBias && state.depthBiasSlope == 2.0f && state.depthBiasConstant == 4.0f && state.depthBiasClamp == 0.5f, "depth bias decode changed");
+    Require(state.depthBias && state.depthBiasSlope == 2.0f && state.depthBiasConstant == 4.0f && state.depthBiasClamp == 0.5f && state.depthBiasUnits == AgcDriver::Graphics::DepthBiasUnits::Float, "depth bias decode changed");
     Require(!state.depthBiasPerFace, "equal front and back depth bias must draw both faces in one pass");
     auto d16Bias = queue;
     d16Bias.context[0x010] = (d16Bias.context.at(0x010) & ~3u) | 1u;
     d16Bias.context[0x011] = 0;
     d16Bias.context[0x2de] = 0x1e9u;
     auto scaledBias = AgcDriver::Graphics::DecodeState(d16Bias);
-    Require(scaledBias.depthBias && scaledBias.depthBiasSlope == 2.0f && scaledBias.depthBiasConstant == 4.0f / 256.0f && scaledBias.depthBiasClamp == 0.5f, "a D16 target with float bias units scaled the constant bias the wrong way");
+    Require(scaledBias.depthBias && scaledBias.depthBiasSlope == 2.0f && scaledBias.depthBiasConstant == 4.0f && scaledBias.depthBiasUnits == AgcDriver::Graphics::DepthBiasUnits::Float && scaledBias.depthBiasClamp == 0.5f, "a D16 target with float bias units did not keep the constant bias in float units");
     d16Bias.context[0x2de] = 0xf0u;
     scaledBias = AgcDriver::Graphics::DecodeState(d16Bias);
-    Require(scaledBias.depthBias && scaledBias.depthBiasSlope == 2.0f && scaledBias.depthBiasConstant == 4.0f && scaledBias.depthBiasClamp == 0.5f, "a D16 target with 16-bit bias units changed the constant bias");
+    Require(scaledBias.depthBias && scaledBias.depthBiasSlope == 2.0f && scaledBias.depthBiasConstant == 4.0f && scaledBias.depthBiasUnits == AgcDriver::Graphics::DepthBiasUnits::Unorm16 && scaledBias.depthBiasClamp == 0.5f, "a D16 target with 16-bit bias units changed the constant bias");
     auto downBias = queue;
     downBias.context[0x2de] = 0xf0u;
     scaledBias = AgcDriver::Graphics::DecodeState(downBias);
-    Require(scaledBias.depthBias && scaledBias.depthBiasConstant == 1024.0f, "a float target with 16-bit bias units scaled the constant bias the wrong way");
+    Require(scaledBias.depthBias && scaledBias.depthBiasConstant == 4.0f && scaledBias.depthBiasUnits == AgcDriver::Graphics::DepthBiasUnits::Unorm16, "a float target with 16-bit bias units did not keep the constant bias in 16-bit units");
     queue.context[0x2e2] = bits(-64.0f);
     queue.context[0x2e3] = bits(8.0f);
     state = AgcDriver::Graphics::DecodeState(queue);
@@ -3866,6 +3979,40 @@ void DepthBoundsBiasTests() {
     };
     Require(polygonMode(0x8u) == VK_POLYGON_MODE_POINT, "POLY_MODE with point fronts and backs did not decode to the point polygon mode");
     Require(polygonMode(0x128u) == VK_POLYGON_MODE_LINE, "POLY_MODE with line fronts and backs did not decode to the line polygon mode");
+    queue.context[0x000] = 1u;
+    for (const auto mode : {0x0100192cu, 0x00001a48u}) {
+        queue.context[0x205] = mode;
+        state = AgcDriver::Graphics::DecodeState(queue);
+        Require(!state.depthBias && !state.depthBiasPerFace, "a depth clear retained a face split");
+    }
+    queue.context[0x000] = 0u;
+    Require(AgcDriver::Graphics::DecodeState(queue).depthBiasPerFace, "a depth clear suppressed per-face bias on the next filled draw");
+    expectFailure([&] { polygonMode(0x0100192cu); }, "per-face depth bias in line polygon mode");
+    Require(polygonMode(0x192au) == VK_POLYGON_MODE_LINE, "a culled back face forced a wireframe split");
+    for (const auto mode : {0x928u, 0x1128u}) {
+        auto zeroBias = queue;
+        zeroBias.context[0x205] = mode;
+        const auto scale = mode == 0x928u ? 0x2e0u : 0x2e2u;
+        zeroBias.context[scale] = bits(-0.0f);
+        zeroBias.context[scale + 1u] = 0u;
+        state = AgcDriver::Graphics::DecodeState(zeroBias);
+        Require(!state.depthBiasPerFace && state.depthBiasSlope == 0.0f && state.depthBiasConstant == 0.0f, "a disabled face forced a split against zero wireframe bias");
+        for (const auto offset : {scale, scale + 1u}) {
+            zeroBias.context[offset] = bits(1.0f);
+            expectFailure([&] { AgcDriver::Graphics::DecodeState(zeroBias); }, "per-face depth bias in line polygon mode");
+            zeroBias.context[offset] = 0u;
+        }
+    }
+    auto wireframe = queue;
+    wireframe.context[0x2e2] = bits(32.0f);
+    wireframe.context[0x2e3] = bits(4.0f);
+    for (const auto mode : {0x0100192cu, 0x0100392cu}) {
+        wireframe.context[0x205] = mode;
+        state = AgcDriver::Graphics::DecodeState(wireframe);
+        Require(state.polygonMode == VK_POLYGON_MODE_LINE && state.lineWidth == 1.0f && state.frontFace == VK_FRONT_FACE_CLOCKWISE, "biased wireframe changed polygon mode, width or winding");
+        Require(state.depthBias && !state.depthBiasPerFace && state.depthBiasSlope == 2.0f && state.depthBiasConstant == 4.0f, "wireframe lost the shared depth bias");
+    }
+    expectFailure([&] { polygonMode(0x2128u); }, "depth bias or nonstandard rasterization");
     Require(polygonMode(0x248u) == VK_POLYGON_MODE_FILL, "POLY_MODE with filled fronts and backs did not decode to the fill polygon mode");
     Require(polygonMode(0x20u) == VK_POLYGON_MODE_FILL, "polygon types without POLY_MODE did not keep the triangles filled");
     Require(polygonMode(0x4au) == VK_POLYGON_MODE_FILL, "the point type of culled back faces changed the filled front faces");
@@ -3873,7 +4020,15 @@ void DepthBoundsBiasTests() {
     expectFailure([&] { polygonMode(0x48u); }, "different front and back polygon modes");
     expectFailure([&] { polygonMode(0x18u); }, "a reserved POLY_MODE");
     expectFailure([&] { polygonMode(0x68u); }, "a reserved polygon type");
-    expectFailure([&] { polygonMode(0x808u); }, "depth bias with a point or line polygon mode");
+    wireframe.context[0x280] = 0x80008u;
+    wireframe.context[0x281] = 0xffff0000u;
+    for (const auto mode : {0x01001808u, 0x01003808u}) {
+        wireframe.context[0x205] = mode;
+        state = AgcDriver::Graphics::DecodeState(wireframe);
+        Require(state.polygonMode == VK_POLYGON_MODE_POINT && state.depthBias && !state.depthBiasPerFace && state.depthBiasSlope == 2.0f && state.depthBiasConstant == 4.0f, "a point polygon mode lost the shared depth bias");
+    }
+    wireframe.context[0x2e3] = bits(8.0f);
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(wireframe); }, "per-face depth bias in point polygon mode");
     queue.context[0x280] = 0x100010u;
     expectFailure([&] { polygonMode(0x8u); }, "a point polygon mode with a point size other than one pixel");
     queue.context[0x280] = 0x80008u;
@@ -3900,8 +4055,44 @@ void DepthBoundsBiasTests() {
     lineContext.limits.lineWidthRange[1] = 1.0f;
     lineContext.limits.lineWidthGranularity = 0.0f;
     expectFailure([&] { AgcDriver::Graphics::ValidateLineWidth(lineContext, 2.0f); }, "is outside the range");
+    AgcDriver::Graphics::Context primitiveContext{};
+    Require(AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 4.0f) == 1.0f, "a device without wideLines did not draw one-pixel lines");
+    primitiveContext.wideLines = true;
+    primitiveContext.limits.lineWidthRange[0] = 1.0f;
+    primitiveContext.limits.lineWidthRange[1] = 8.0f;
+    primitiveContext.limits.lineWidthGranularity = 0.5f;
+    Require(AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 4.0f) == 4.0f && AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 4.125f) == 4.0f, "a line width was not drawn at the nearest supported step");
+    Require(AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 0.0f) == 1.0f && AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 20.0f) == 8.0f, "a line width outside the device's range was not clamped");
+    primitiveContext.limits.lineWidthRange[1] = 7.3f;
+    for (const auto width : {7.0f, 7.3f, 20.0f}) {
+        const auto drawn = AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, width);
+        Require(drawn == 7.0f, "a line width was drawn past the last whole step of the device's range");
+        AgcDriver::Graphics::ValidateLineWidth(primitiveContext, drawn);
+    }
+    primitiveContext.limits.lineWidthRange[1] = 1.3f;
+    primitiveContext.limits.lineWidthGranularity = 0.1f;
+    AgcDriver::Graphics::ValidateLineWidth(primitiveContext, AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 4.0f));
+    primitiveContext.limits.lineWidthGranularity = 0.0f;
+    Require(AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 4.0f) == 1.0f, "a device with one line width did not draw it");
     queue.context[0x282] = 0u;
     expectFailure([&] { polygonMode(0x128u); }, "a line polygon mode with a zero line width");
+    queue.context[0x282] = 0x20u;
+    queue.context[0x205] = 0u;
+    Require(AgcDriver::Graphics::DecodeState(queue).lineWidth == 1.0f, "PA_SU_LINE_CNTL changed the line width of filled triangles");
+    for (const auto primitive : {2u, 3u}) {
+        queue.userConfig[0x242] = primitive;
+        Require(AgcDriver::Graphics::DecodeState(queue).lineWidth == 4.0f, "a line list or strip was not drawn at the PA_SU_LINE_CNTL width");
+    }
+    AgcDriver::Graphics::State geometryLines{};
+    geometryLines.stages.path = AgcDriver::Graphics::ShaderPath::TessellationGeometry;
+    geometryLines.stages.tessellationGeometry.emplace().outputPrimitiveSize = 2u;
+    geometryLines.lineWidth = 4.0f;
+    for (const auto mode : {VK_POLYGON_MODE_FILL, VK_POLYGON_MODE_LINE, VK_POLYGON_MODE_POINT}) {
+        geometryLines.polygonMode = mode;
+        Require(AgcDriver::Graphics::DrawsLinePrimitives(geometryLines), "the polygon mode changed how lines of a tessellated geometry stage are drawn");
+    }
+    const auto capturePass = AgcDriver::Graphics::TessellationCapturePass(geometryLines);
+    Require(capturePass.rasterizerDiscard && !capturePass.stages.tessellationGeometry && capturePass.lineWidth == 1.0f && geometryLines.lineWidth == 4.0f, "the discarded pass before a tessellated geometry stage kept the line width");
     queue.context[0x282] = 8u;
     queue.userConfig[0x242] = 2;
     Require(polygonMode(0x8u) == VK_POLYGON_MODE_FILL, "a line list took the point polygon mode of its triangles");
@@ -4425,6 +4616,38 @@ void cmaskTests() {
     largeSliced.context[0x31b] = (1u << 13u) | 1u;
     const auto largeSliceTarget = DecodeColorBuffer(largeSliced.context, 0);
     Require(largeSliceTarget.cmaskFastClear && largeSliceTarget.cmaskAddress == largeCmaskChainBase + 2u * CmaskLayout::Alignment && largeSliceTarget.cmaskBytes == 2u * CmaskLayout::Alignment && largeSliceTarget.cmaskSlice == 1u, "a slice of a multiblock fast-clear target did not step by the CMASK of a whole slice");
+    for (const auto& [attrib, samples, expected] : {std::tuple{0u, 1u, 0x100000ull}, std::tuple{0x12000u, 4u, 0x400000ull}}) {
+        auto sampledSliced = largeSliced;
+        sampledSliced.context[0x3b0] = (511u << 14u) | 511u;
+        sampledSliced.context[0x31d] = attrib;
+        sampledSliced.context[0x31b] = 0u;
+        const auto first = DecodeColorBuffer(sampledSliced.context, 0);
+        sampledSliced.context[0x31b] = (1u << 13u) | 1u;
+        const auto second = DecodeColorBuffer(sampledSliced.context, 0);
+        Require(first.samples == samples && second.samples == samples && second.cmaskFastClear, "a slice of a " + std::to_string(samples) + "-sample fast-clear array did not decode with its samples");
+        Require(second.surfaceAddress - first.surfaceAddress == expected, "slice 1 of a " + std::to_string(samples) + "-sample 512x512 4-byte color array starts " + std::to_string(second.surfaceAddress - first.surfaceAddress) + " bytes after slice 0, expected " + std::to_string(expected));
+    }
+    auto mipmappedArray = mipmapped;
+    mipmappedArray.context[0x3b8] = 0x0dc6c000u | 3u;
+    const auto mipmappedArrayFirst = DecodeColorBuffer(mipmappedArray.context, 0);
+    Require(mipmappedArrayFirst.cmaskFastClear && mipmappedArrayFirst.cmaskAddress == cmaskChainBase + 0x2000 && mipmappedArrayFirst.cmaskSliceBytes == 3u * CmaskLayout::Alignment && mipmappedArrayFirst.arrayLastSlice == 3u, "slice 0 of a mipmapped fast-clear array did not take the CMASK of its whole mip chain per slice");
+    mipmappedArray.context[0x31b] = (2u << 13u) | 2u;
+    const auto mipmappedArrayThird = DecodeColorBuffer(mipmappedArray.context, 0);
+    Require(mipmappedArrayThird.cmaskFastClear && mipmappedArrayThird.cmaskAddress == cmaskChainBase + 2u * 3u * CmaskLayout::Alignment + 0x2000 && mipmappedArrayThird.cmaskBytes == 4096 && mipmappedArrayThird.cmaskSlice == 2u && mipmappedArrayThird.layers == 1u && mipmappedArrayThird.address > mipmappedArrayFirst.address, "slice 2 of a mipmapped fast-clear array did not decode at addrlib's slice size and base mip 0 offset");
+    mipmappedArray.context[0x31b] = 1u << 13u;
+    mipmappedArray.context[0x207] = 1u << 18u;
+    expectFailure([&] { DecodeColorBuffer(mipmappedArray.context, 0); }, "layered view of a mipmapped color target");
+    auto tailMipmappedArray = tailMipmapped;
+    tailMipmappedArray.context[0x3b8] |= 1u;
+    expectFailure([&] { DecodeColorBuffer(tailMipmappedArray.context, 0); }, "whose mip 0 is in the packed mip tail");
+    auto oneDimensionalMipmappedSlice = mipmapped;
+    oneDimensionalMipmappedSlice.context[0x3b8] &= ~0x03000000u;
+    oneDimensionalMipmappedSlice.context[0x3b0] = (4u << 28u) | (255u << 14u);
+    oneDimensionalMipmappedSlice.context[0x31b] = (2u << 13u) | 2u;
+    expectFailure([&] { DecodeColorBuffer(oneDimensionalMipmappedSlice.context, 0); }, "mipmapped 1D color target");
+    auto dccMipmappedArray = mipmappedArray;
+    dccMipmappedArray.context[0x31c] |= 0x10000000u;
+    expectFailure([&] { DecodeColorBuffer(dccMipmappedArray.context, 0); }, "mipmapped DCC color target");
     auto smallBppMipmapped = mipmapped;
     smallBppMipmapped.context[0x31c] = (mipmapped.context[0x31c] & ~0x7cu) | 4u;
     expectFailure([&] { DecodeColorBuffer(smallBppMipmapped.context, 0); }, "8 or 16 bpp");
@@ -4580,6 +4803,19 @@ void uint16ExportTests() {
 VkSampleCountFlags depthSampleCounts = VK_SAMPLE_COUNT_4_BIT;
 VkResult depthSampleResult = VK_SUCCESS;
 std::uint32_t depthSampleQueries = 0;
+
+VkSampleCountFlags anchorSampledCounts = VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+
+VKAPI_ATTR VkResult VKAPI_CALL anchorDepthProperties(VkPhysicalDevice, VkFormat, VkImageType, VkImageTiling, VkImageUsageFlags usage, VkImageCreateFlags, VkImageFormatProperties* properties) {
+    *properties = {};
+    properties->sampleCounts = (usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0 ? anchorSampledCounts : VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL anchorDepthFormatProperties(VkPhysicalDevice, VkFormat, VkFormatProperties* properties) {
+    *properties = {};
+    properties->optimalTilingFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL sampleLocationDepthProperties(VkPhysicalDevice, VkFormat format, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties* properties) {
     Require(format == VK_FORMAT_D32_SFLOAT && type == VK_IMAGE_TYPE_2D && tiling == VK_IMAGE_TILING_OPTIMAL, "sample location query changed the depth image format or type");
@@ -4936,11 +5172,46 @@ void multisampleTests() {
             change(refused);
             expectFailure([&] { DecodeState(refused); }, reason);
         };
-        constexpr std::string_view writes = "fewer samples than the rasterizer is unsupported for color-writing draws that write depth or stencil";
+        constexpr std::string_view writes = "fewer samples than the rasterizer is unsupported for color-writing draws that write or clear depth";
         constexpr std::string_view tests = "fewer samples than the rasterizer is unsupported for color-writing draws with a depth or depth-bounds test";
-        anchorRefuses([](auto& refused) { refused.context[0x10b] = 0x30u; }, writes);
-        anchorRefuses([](auto& refused) { refused.context[0x10b] = 0x30000u; }, writes);
-        anchorRefuses([](auto& refused) { refused.context[0x000] = 2u; }, writes);
+        const auto stencilWriting = [&](auto change, const std::string& what) {
+            auto writing = anchored;
+            change(writing);
+            const auto decoded = DecodeState(writing);
+            Require(decoded.samples == 4 && decoded.depth && decoded.depth->samples == 2 && decoded.depthAnchorSamples == 2 && !decoded.leadingSamples && decoded.stencilTest && !decoded.depthTest && !decoded.depthWrite && !decoded.depthBoundsTest && AgcDriver::Graphics::DepthStencilWrites(decoded) && decoded.depthAnchorMap[0] == 0x76540010u, what + " over a two-sample depth target under a four-sample rasterizer was not drawn at the four coverage samples over the two stored samples");
+            return decoded;
+        };
+        state = stencilWriting([](auto& writing) { writing.context[0x10b] = 0x30u; writing.context[0x10c] = 0x000fff80u; }, "a color-writing REPLACE of 0x80 under write mask 0x0f");
+        Require(state.stencilFront.passOp == VK_STENCIL_OP_REPLACE && state.stencilFront.reference == 0x80u && state.stencilFront.writeMask == 0x0fu && state.stencilBack.passOp == VK_STENCIL_OP_KEEP, "a front-face REPLACE of 0x80 under write mask 0x0f did not decode as a front REPLACE beside a back KEEP");
+        state = stencilWriting([](auto& writing) { writing.context[0x10b] = 0x30000u; }, "a color-writing back-face REPLACE");
+        Require(state.stencilFront.passOp == VK_STENCIL_OP_KEEP && state.stencilBack.passOp == VK_STENCIL_OP_REPLACE, "a back-face REPLACE with BACKFACE_ENABLE did not decode as a back REPLACE beside a front KEEP");
+        state = stencilWriting([](auto& writing) { writing.context[0x10b] = 0x80u; writing.context[0x10c] = 0x010fff00u; }, "a color-writing INCR_WRAP under write mask 0x0f");
+        Require(state.stencilFront.passOp == VK_STENCIL_OP_INCREMENT_AND_WRAP && state.stencilFront.writeMask == 0x0fu, "ADD_WRAP of 1 under write mask 0x0f did not decode as INCREMENT_AND_WRAP");
+        state = stencilWriting([](auto& writing) { writing.context[0x10b] = 0x70u; writing.context[0x10c] = 0x000fff00u; }, "a color-writing INVERT under write mask 0x0f");
+        Require(state.stencilFront.passOp == VK_STENCIL_OP_INVERT && state.stencilFront.writeMask == 0x0fu, "INVERT under write mask 0x0f did not decode as INVERT");
+        state = stencilWriting([](auto& writing) { writing.context[0x000] = 2u; writing.context[0x00a] = 0x5au; }, "a color-writing stencil clear");
+        Require(state.stencilFront.passOp == VK_STENCIL_OP_REPLACE && state.stencilFront.compareOp == VK_COMPARE_OP_ALWAYS && state.stencilFront.reference == 0x5au && state.stencilBack.passOp == VK_STENCIL_OP_REPLACE && state.stencilBack.reference == 0x5au, "a stencil clear with color writes did not decode as an ALWAYS REPLACE of the clear value on both faces");
+        state = stencilWriting([](auto& writing) { writing.context[0x10b] = 0x5005u; writing.context[0x10c] = 0x01ffff80u; writing.context[0x10d] = 0x01ffff80u; }, "the PPSA01317 World Map draw: two-sided INC_CLAMP on fail, LEQUAL 0x80, write mask 0xff, DB_EQAA 0x00052202 with INTERPOLATE_COMP_Z,");
+        Require(state.stencilFront.failOp == VK_STENCIL_OP_INCREMENT_AND_CLAMP && state.stencilBack.failOp == VK_STENCIL_OP_INCREMENT_AND_CLAMP && state.stencilFront.passOp == VK_STENCIL_OP_KEEP && state.stencilFront.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL && state.stencilBack.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL && state.stencilFront.reference == 0x80u && state.stencilFront.writeMask == 0xffu && state.stencilBack.writeMask == 0xffu, "the PPSA01317 World Map stencil state did not decode as a two-sided INCREMENT_AND_CLAMP on fail against LEQUAL 0x80");
+        {
+            AgcDriver::Graphics::Context writeBack{};
+            writeBack.sampleRateShading = true;
+            writeBack.formatProperties = anchorDepthFormatProperties;
+            writeBack.imageFormatProperties = anchorDepthProperties;
+            writeBack.limits.sampledImageStencilSampleCounts = VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+            const auto savedSampled = anchorSampledCounts;
+            anchorSampledCounts = VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+            const auto readOnly = DecodeState(anchored);
+            Require(AgcDriver::Graphics::DepthAnchorRefusal(writeBack, state).empty() && AgcDriver::Graphics::DepthAnchorRefusal(writeBack, readOnly).empty(), "a device that samples depth and stencil at two and four samples refused a color-writing draw over a two-sample depth target: " + AgcDriver::Graphics::DepthAnchorRefusal(writeBack, state));
+            anchorSampledCounts = VK_SAMPLE_COUNT_2_BIT;
+            Require(AgcDriver::Graphics::DepthAnchorRefusal(writeBack, state).find("cannot be sampled at 4 samples to write the stored samples back") != std::string::npos, "a stencil-writing color draw over a two-sample depth target was not refused on a device that cannot sample its four-sample copy");
+            Require(AgcDriver::Graphics::DepthAnchorRefusal(writeBack, readOnly).empty(), "a stencil-testing color draw that writes no stencil was refused for a four-sample copy it never samples");
+            anchorSampledCounts = VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+            writeBack.limits.sampledImageStencilSampleCounts = VK_SAMPLE_COUNT_2_BIT;
+            Require(AgcDriver::Graphics::DepthAnchorRefusal(writeBack, state).find("its stencil cannot be sampled at 4 samples to write the stored samples back") != std::string::npos, "a stencil-writing color draw over a two-sample depth target was not refused on a device that cannot sample four-sample stencil");
+            anchorSampledCounts = savedSampled;
+        }
+        anchorRefuses([](auto& refused) { refused.context[0x000] = 3u; }, writes);
         auto frontOnly = anchored;
         frontOnly.context[0x200] = 0x00300341u;
         frontOnly.context[0x10b] = 0x30000u;
@@ -4953,9 +5224,12 @@ void multisampleTests() {
         state = DecodeState(unmasked);
         Require(state.depthAnchorSamples == 2 && state.stencilFront.writeMask == 0u && state.stencilBack.writeMask == 0u, "REPLACE under a stencil write mask of 0 was refused as a stencil write for a color-writing draw over a two-sample depth target");
         anchorRefuses([](auto& refused) { refused.context[0x200] = 0x003003c3u; }, tests);
-        anchorRefuses([](auto& refused) { refused.context[0x200] = 0x003003c7u; }, tests);
+        anchorRefuses([](auto& refused) { refused.context[0x200] = 0x003003c7u; }, writes);
+        anchorRefuses([](auto& refused) { refused.context[0x200] = 0x003003c7u; refused.context[0x10b] = 0x30u; }, writes);
         anchorRefuses([](auto& refused) { refused.context[0x200] = 0x003003c9u; refused.context[0x008] = 0u; refused.context[0x009] = 0x3f800000u; }, tests);
-        anchorRefuses([](auto& refused) { refused.context[0x000] = 1u; }, tests);
+        anchorRefuses([](auto& refused) { refused.context[0x000] = 1u; }, writes);
+        anchorRefuses([](auto& refused) { refused.context[0x200] = 0x003003c9u; refused.context[0x10b] = 0x30u; refused.context[0x008] = 0u; refused.context[0x009] = 0x3f800000u; }, tests);
+        anchorRefuses([](auto& refused) { refused.context[0x200] = 0x003003c3u; refused.context[0x10b] = 0x30u; }, tests);
         auto writeWithoutTest = anchored;
         writeWithoutTest.context[0x200] = 0x003003c5u;
         state = DecodeState(writeWithoutTest);
@@ -6649,6 +6923,10 @@ void AlphaToCoverageTargetTests(AgcDriver::QueueState queue) {
         select(format, 4, 0);
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage into an unsigned integer MRT0 target");
     }
+    for (const auto format : {11u, 14u}) {
+        select(format, 5, 0);
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage into a signed integer MRT0 target");
+    }
     for (const auto swap : {0u, 1u, 2u, 3u}) {
         select(4, 5, swap);
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage into a signed integer MRT0 target");
@@ -6894,6 +7172,7 @@ struct MockVulkan {
     std::vector<bool> fragmentLibraryMultisample;
     std::vector<bool> preRasterizationBiasEnableDynamic;
     std::uint32_t pipelineCreateCount = 0;
+    std::uint64_t buildingAtCreate = 0;
     struct DiscardPipeline {
         std::size_t fragmentStages = 0;
         std::uint32_t colorAttachments = ~0u;
@@ -7153,6 +7432,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mockCreateGraphicsPipelines(VkDevice, VkPipelineC
         }
         if (blockOptimizedLink && (infos[0].flags & VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT) != 0) pipelineCreateCondition.wait(lock, [] { return releaseOptimizedLink; });
     }
+    mock.buildingAtCreate = AgcDriver::PerformanceCounters::PipelinesBuilding();
     Require(count == 1, "mock expects exactly one graphics pipeline per call");
     if ((infos[0].flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) == 0) {
         MockVulkan::DiscardPipeline discarding;
@@ -7985,6 +8265,148 @@ void viewAtRangeLimitTests() {
         GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
     }
     ::operator delete(block, std::align_val_t{blockBytes});
+}
+
+void limitDescriptorRunTests() {
+    constexpr std::size_t blockBytes = 131072;
+    constexpr std::size_t firstBytes = 65536;
+    constexpr std::size_t secondBytes = 4096;
+    constexpr std::size_t runTailBytes = 8192;
+    constexpr std::size_t pieceBytes = 4096;
+    auto* block = static_cast<std::byte*>(::operator new(blockBytes, std::align_val_t{firstBytes}));
+    for (std::size_t index = 0; index < blockBytes; ++index) block[index] = static_cast<std::byte>(index * 7u);
+    auto* second = block + firstBytes;
+    auto* readWrite = block + 98304;
+    auto* readOnly = readWrite + pieceBytes;
+    auto* unreadable = block + 114688;
+    {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, block, firstBytes, true, true, true);
+        GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, second, secondBytes, true, true, true);
+        GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, readWrite, pieceBytes, true, true, true);
+        GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, readOnly, pieceBytes, true, false, true);
+        GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, unreadable, pieceBytes, false, false, false);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    }
+    {
+        const auto runEnd = [](const std::byte* at, std::uint64_t bytes) { return AgcDriver::Graphics::RegisteredReadableRunEnd(reinterpret_cast<std::uint64_t>(at), bytes); };
+        const std::weak_ptr<const GuestAllocations::Range> first = GuestAllocations::GuestAllocationsLookup_nid_postfix(reinterpret_cast<std::uintptr_t>(block), false);
+        const std::weak_ptr<const GuestAllocations::Range> next = GuestAllocations::GuestAllocationsLookup_nid_postfix(reinterpret_cast<std::uintptr_t>(second), false);
+        Require(runEnd(block, 0xffffffffu) == reinterpret_cast<std::uint64_t>(second) + secondBytes, "the readable run of two touching allocations did not end at the second");
+        Require(first.use_count() == 1 && next.use_count() == 1, "a readable run query kept a reference to the allocations it answered for");
+        Require(runEnd(block, secondBytes) == reinterpret_cast<std::uint64_t>(second), "a readable run query walked on past an allocation that already covers the bytes asked for");
+        Require(runEnd(readWrite, 0xffffffffu) == reinterpret_cast<std::uint64_t>(readOnly), "the readable run of an allocation went on into a touching one whose access flags differ");
+        Require(runEnd(unreadable, 0xffffffffu) == 0, "an allocation that is not host readable started a readable run");
+    }
+    const auto* base = second + secondBytes - runTailBytes;
+    const auto color = AgcDriver::Graphics::DecodeState(makeState()).color;
+    const auto bound = [&](bool ps4, const std::byte* at, std::uint32_t bytes, std::uint32_t stride = 0) {
+        ShaderRecompiler::SetGcnGuestShaders(ps4);
+        struct Restore {
+            ~Restore() { ShaderRecompiler::SetGcnGuestShaders(false); }
+        } restore;
+        ShaderRecompiler::RecompileResult vertex;
+        ShaderRecompiler::RecompileResult fragment;
+        mock = MockVulkan{};
+        const auto context = mockContext();
+        auto words = vsharp(at, bytes);
+        words[1] |= stride << 16u;
+        vertex.bindings.push_back(makeBinding(Role::GuestBuffers, 0, 1, words));
+        VkDeviceSize range = 0;
+        bool same = false;
+        {
+            AgcDriver::Graphics::ShaderResources resources(context, vertex, fragment, color, 0, 0);
+            const auto& write = findWrite(0);
+            Require(write.buffers.size() == 1, "a V# of the range limit was not bound");
+            range = write.buffers[0].range;
+            same = range <= blockBytes - static_cast<std::size_t>(at - block) && sameBytes(bufferBytes(write.buffers[0].buffer), at, static_cast<std::size_t>(range));
+        }
+        Require(mock.live == 0, "a V# of the range limit leaked Vulkan objects");
+        return std::pair{range, same};
+    };
+    const auto limit = mockContext().limits.maxStorageBufferRange;
+    const auto ps4 = bound(true, base, limit);
+    Require(ps4.first == runTailBytes && ps4.second, "a PS4 title's V# of the range limit was not bound up to the end of the registered run holding its base");
+    const auto longRun = bound(true, block, 0xffffffffu);
+    Require(longRun.first == limit && longRun.second, "a PS4 title's V# past the range limit at the start of a longer registered run was not bound by the limit");
+    constexpr std::uint32_t stride = 0x200;
+    const auto strided = bound(true, block + firstBytes + 0x100 - limit, limit / stride, stride);
+    Require(strided.first == limit && strided.second, "a PS4 title's strided V# of the range limit that ends in the second allocation of its run was cut at the end of the first");
+    const auto ps5 = bound(false, base, limit);
+    Require(ps5.first == limit, "a PS5 title's V# of exactly the range limit was not bound by the limit as before");
+    const auto flagsChange = bound(true, readOnly - 2048, limit);
+    Require(flagsChange.first == 2048 && flagsChange.second, "a PS4 title's V# of the range limit was bound past the allocation holding its base into a touching one whose access flags differ");
+    for (const bool nullDescriptors : {true, false}) {
+        ShaderRecompiler::SetGcnGuestShaders(true);
+        struct Restore {
+            ~Restore() { ShaderRecompiler::SetGcnGuestShaders(false); }
+        } restore;
+        ShaderRecompiler::RecompileResult vertex;
+        ShaderRecompiler::RecompileResult fragment;
+        vertex.bindings.push_back(makeBinding(Role::GuestBuffers, 0, 1, vsharp(unreadable, limit)));
+        mock = MockVulkan{};
+        auto context = mockContext();
+        context.nullDescriptors = nullDescriptors;
+        context.emptyBuffer = reinterpret_cast<VkBuffer>(std::uintptr_t{0x1000});
+        context.oversizedBuffer = reinterpret_cast<VkBuffer>(std::uintptr_t{0x2000});
+        const VkDescriptorBufferInfo expected = nullDescriptors ? VkDescriptorBufferInfo{VK_NULL_HANDLE, 0, VK_WHOLE_SIZE} : VkDescriptorBufferInfo{context.oversizedBuffer, 0, AgcDriver::Graphics::EmptyBufferBytes};
+        {
+            AgcDriver::Graphics::ShaderResources resources(context, vertex, fragment, color, 0, 0);
+            const auto& write = findWrite(0);
+            Require(write.buffers.size() == 1 && write.buffers[0].buffer == expected.buffer && write.buffers[0].offset == expected.offset && write.buffers[0].range == expected.range,
+                    std::string("a PS4 title's V# of the range limit whose base is not host readable was not bound as ") + (nullDescriptors ? "a null descriptor with nullDescriptor" : "the oversized placeholder without nullDescriptor"));
+        }
+        Require(mock.live == 0, "a PS4 title's V# of the range limit whose base is not host readable leaked Vulkan objects");
+    }
+    for (const std::uint32_t type : {0u, 3u}) {
+        ShaderRecompiler::SetGcnGuestShaders(true);
+        struct Restore {
+            ~Restore() { ShaderRecompiler::SetGcnGuestShaders(false); }
+        } restore;
+        ShaderRecompiler::RecompileResult vertex;
+        ShaderRecompiler::RecompileResult fragment;
+        auto words = vsharp(base, limit);
+        words[3] |= type << 30u;
+        auto readOnlyRun = makeBinding(Role::GuestBuffers, 0, 1, words);
+        readOnlyRun.bufferWritten = {false};
+        vertex.bindings.push_back(readOnlyRun);
+        mock = MockVulkan{};
+        const auto context = mockContext();
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            AgcDriver::Graphics::Recorder recorder(context);
+            AgcDriver::Graphics::ShaderResources resources(context, vertex, fragment, color, 0, 0);
+            const std::array<AgcDriver::Graphics::CompiledShader, 2> stages{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+            const auto moved = resources.MovedReadOnlyBuffers(stages, recorder, &color);
+            Require(moved.has_value() && moved->empty(), "a cached build did not reuse the binding of its PS4 V# of the range limit for the same words");
+            auto pastRun = color;
+            pastRun.address = reinterpret_cast<std::uint64_t>(second) + secondBytes + 2048;
+            pastRun.bytes = 4096;
+            bool accepted = true;
+            try {
+                AgcDriver::Graphics::CheckBufferAliases(resources, stages, pastRun, 0, 0);
+            } catch (const std::exception&) {
+                accepted = false;
+            }
+            Require(accepted, std::string("a cached build's alias check refused a render target past the run its ") + (type == 3u ? "indexed " : "") + "PS4 V# of the range limit is bound to");
+            auto inRun = color;
+            inRun.address = reinterpret_cast<std::uint64_t>(second);
+            inRun.bytes = 4096;
+            expectFailure([&] { AgcDriver::Graphics::CheckBufferAliases(resources, stages, inRun, 0, 0); }, "aliases the render target");
+            recorder.Sync();
+        }
+        Require(mock.live == 0, "the cache checks of a PS4 V# of the range limit leaked Vulkan objects");
+    }
+    {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, unreadable);
+        GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, readOnly);
+        GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, readWrite);
+        GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, second);
+        GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, block);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    }
+    ::operator delete(block, std::align_val_t{firstBytes});
 }
 
 void guestBufferViewBytesTests() {
@@ -9159,16 +9581,16 @@ void descriptorCacheTests() {
         const auto reused = cache.Allocate(fittingLayout, fitting, true, 0u);
         Require(reused.pool == chained.pool && mock.variableDescriptorCount == 0u, "reusing an update-after-bind pool lost an empty variable image table");
         cache.Free(reused);
-        const auto rewritten = cache.AllocateRewritten(fittingLayout, fitting, true, 3u);
-        cache.Recycle(fittingLayout, rewritten);
+        auto rewritten = cache.AllocateRewritten(fittingLayout, fitting, true, 3u);
+        cache.Recycle(fittingLayout, std::move(rewritten));
         const std::array<VkDescriptorPoolSize, 2> grown{{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 17}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 5}}};
         const auto larger = cache.AllocateRewritten(fittingLayout, grown, true, 5u);
         Require(larger.set != rewritten.set && mock.variableDescriptorCount == 5u, "a recycled descriptor set served a larger variable image table than it was allocated for");
-        const auto same = cache.AllocateRewritten(fittingLayout, fitting, true, 3u);
+        auto same = cache.AllocateRewritten(fittingLayout, fitting, true, 3u);
         Require(same.set == rewritten.set, "a recycled descriptor set was not reused for a variable image table of its own size");
         AgcDriver::Graphics::DescriptorCache::SetAllocation taken;
         Require(!cache.TakeRewritten(fittingLayout, 3u, taken) && taken.set == VK_NULL_HANDLE, "an empty recycle list served a set");
-        cache.Recycle(fittingLayout, same);
+        cache.Recycle(fittingLayout, std::move(same));
         Require(!cache.TakeRewritten(fittingLayout, 5u, taken) && taken.set == VK_NULL_HANDLE, "a recycled set served another variable image count");
         Require(!cache.TakeRewritten(fittingLayout, std::nullopt, taken) && taken.set == VK_NULL_HANDLE, "a recycled set served a layout without a variable image table");
         Require(cache.TakeRewritten(fittingLayout, 3u, taken) && taken.set == same.set && taken.pool == same.pool && taken.variableCount == std::optional<std::uint32_t>(3u), "a recycled set was not taken back whole");
@@ -9208,6 +9630,164 @@ void descriptorCacheTests() {
         cache.Free(reused);
     }
     Require(mock.live == 0, "the lavapipe descriptor cache leaked a pool or layout");
+}
+
+void descriptorKeptLimitTest() {
+    using AgcDriver::Graphics::DescriptorCache;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.limits.maxDescriptorSetStorageBuffers = 16;
+    context.storageBufferUpdateAfterBind = true;
+    context.descriptorIndexingLimits.maxPerStageDescriptorUpdateAfterBindStorageBuffers = 8192;
+    context.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindStorageBuffers = 8192;
+    context.descriptorIndexingLimits.maxPerStageUpdateAfterBindResources = 16384;
+    {
+        DescriptorCache cache(context);
+        const VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4097, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        const VkDescriptorBindingFlags update = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+        const std::array<std::uint32_t, 4> key{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4097, VK_SHADER_STAGE_FRAGMENT_BIT};
+        const auto layout = cache.Layout(key, std::span(&binding, 1), true, std::span(&update, 1));
+        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4097};
+        std::vector<DescriptorCache::SetAllocation> sets;
+        for (std::size_t i = 0; i != 65537u; ++i) sets.push_back(cache.AllocateRewritten(layout, std::span(&size, 1), true));
+        for (auto& allocation : sets) cache.Recycle(layout, std::move(allocation));
+        Require(cache.Counters().recycledDedicatedSets == 65536u, "the environment setting exceeded the kept descriptor limit");
+    }
+    Require(mock.live == 0, "the retained descriptor limit test leaked a pool or layout");
+}
+
+void descriptorRecycleTests() {
+    using AgcDriver::Graphics::DescriptorCache;
+    using AgcDriver::Graphics::Recorder;
+    using AgcDriver::Graphics::ShaderResources;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.limits.maxDescriptorSetStorageBuffers = 16;
+    context.storageBufferUpdateAfterBind = true;
+    context.descriptorIndexingLimits.maxPerStageDescriptorUpdateAfterBindStorageBuffers = 8192;
+    context.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindStorageBuffers = 8192;
+    context.descriptorIndexingLimits.maxPerStageUpdateAfterBindResources = 16384;
+    context.limits.maxPerStageDescriptorSampledImages = 2048;
+    context.limits.maxDescriptorSetSampledImages = 2048;
+    const auto tableLayout = [](DescriptorCache& cache) {
+        const std::array<VkDescriptorSetLayoutBinding, 2> bindings{{{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4097, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 128, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}}};
+        const std::array<VkDescriptorBindingFlags, 2> flags{VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT};
+        const std::array<std::uint32_t, 9> key{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4097, VK_SHADER_STAGE_FRAGMENT_BIT, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 128, VK_SHADER_STAGE_FRAGMENT_BIT, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT};
+        return cache.Layout(key, bindings, true, flags);
+    };
+    const auto sizedTable = [](std::uint32_t images) { return std::array<VkDescriptorPoolSize, 2>{{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4097}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, images}}}; };
+    {
+        DescriptorCache cache(context);
+        const auto large = tableLayout(cache);
+        const std::int64_t before = mock.live;
+        for (std::uint32_t index = 0; index < 40; ++index) {
+            const auto sizes = sizedTable(index + 1);
+            cache.Recycle(large, cache.AllocateRewritten(large, sizes, true, index + 1));
+        }
+        const auto bounded = cache.Counters();
+        Require(bounded.dedicatedPools == 40 && bounded.liveDedicatedPools == 8 && bounded.recycledDedicatedSets == 8 && bounded.recycledSets == 8 && bounded.recycledKeys == 8, "retired draw sets of new big table sizes kept more dedicated pools than the bound");
+        Require(bounded.liveKept == 0 && static_cast<std::int64_t>(mock.live) == before + 8, "retired draw sets of new big table sizes left more than the bound of pools alive or took the kept sets");
+        const auto repeated = sizedTable(77);
+        auto first = cache.AllocateRewritten(large, repeated, true, 77u);
+        cache.Recycle(large, std::move(first));
+        auto again = cache.AllocateRewritten(large, repeated, true, 77u);
+        const auto reused = cache.Counters();
+        Require(again.set == first.set && again.pool == first.pool && reused.dedicatedPools == 41 && reused.liveDedicatedPools == 8 && reused.recycledDedicatedSets == 7, "a big table of a retired set's size did not take that set and pool");
+        const auto other = sizedTable(78);
+        auto different = cache.AllocateRewritten(large, other, true, 78u);
+        Require(different.pool != again.pool && cache.Counters().dedicatedPools == 42, "a big table of another size took a retired set of a different size");
+        cache.Recycle(large, std::move(different));
+        const auto sizeStorage = again.sizes.data();
+        cache.Recycle(large, std::move(again));
+        for (std::uint32_t cycle = 0; cycle != 16u; ++cycle) {
+            auto warm = cache.AllocateRewritten(large, repeated, true, 77u);
+            Require(warm.sizes.data() == sizeStorage, "dedicated descriptor recycling copied warmed size bookkeeping");
+            cache.Recycle(large, std::move(warm));
+        }
+        const auto chainLayout = [&](std::uint32_t binding) {
+            const VkDescriptorSetLayoutBinding item{binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+            const std::array<std::uint32_t, 4> key{binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT};
+            return cache.Layout(key, std::span(&item, 1));
+        };
+        const std::array<VkDescriptorPoolSize, 1> fitting{{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}}};
+        constexpr std::uint32_t keys = 5000;
+        std::vector<VkDescriptorSetLayout> layouts;
+        for (std::uint32_t index = 0; index < keys; ++index) {
+            layouts.push_back(chainLayout(index));
+            cache.Recycle(layouts.back(), cache.AllocateRewritten(layouts.back(), fitting));
+        }
+        const auto capped = cache.Counters();
+        Require(capped.recycledSets == 4096 + 8 && capped.recycledKeys == 4096 + 8 && capped.recycledDedicatedSets == 8, "retired chain sets of new keys were not capped at the recycle bound");
+        const auto sets = capped.sets;
+        const auto newest = cache.AllocateRewritten(layouts.back(), fitting);
+        Require(cache.Counters().sets == sets && cache.Counters().recycledSets == 4095 + 8, "the most recently retired chain set was not reused for its key");
+        const auto oldest = cache.AllocateRewritten(layouts.front(), fitting);
+        Require(cache.Counters().sets == sets + 1 && cache.Counters().recycledSets == 4095 + 8, "the least recently retired chain set was not the one evicted");
+        cache.Free(newest);
+        cache.Free(oldest);
+    }
+    Require(mock.live == 0, "the recycling descriptor cache leaked a pool or layout");
+    mock = MockVulkan{};
+    {
+        DescriptorCache cache(context);
+        const VkDescriptorSetLayoutBinding item{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        const std::array<std::uint32_t, 4> key{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT};
+        const auto layout = cache.Layout(key, std::span(&item, 1));
+        const std::array<VkDescriptorPoolSize, 1> fitting{{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}}};
+        auto single = cache.AllocateRewritten(layout, fitting);
+        const auto set = single.set;
+        for (std::uint32_t warm = 0; warm != 2u; ++warm) {
+            cache.Recycle(layout, std::move(single));
+            single = cache.AllocateRewritten(layout, fitting);
+        }
+        const auto sets = cache.Counters().sets;
+        BeginTestAllocationCount();
+        for (std::uint32_t cycle = 0; cycle != 16u; ++cycle) {
+            cache.Recycle(layout, std::move(single));
+            single = cache.AllocateRewritten(layout, fitting);
+        }
+        const auto allocations = EndTestAllocationCount();
+        Require(single.set == set && cache.Counters().sets == sets && cache.Counters().recycledSets == 0, "a single retired chain set was not taken back on each warmed cycle");
+        Require(!CountsTestAllocations() || allocations == 0, "16 warmed take and return cycles of a single chain set allocated " + std::to_string(allocations) + " times: the recycle entry or its key's bucket was not reused");
+        cache.Free(single);
+    }
+    Require(mock.live == 0, "the single-set recycling test leaked a pool or layout");
+    mock = MockVulkan{};
+    mock.deferFences = true;
+    {
+        DescriptorCache cache(context);
+        const auto large = tableLayout(cache);
+        const auto sizes = sizedTable(9);
+        std::weak_ptr<ShaderResources::DrawBindings> lifetime;
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            Recorder recorder(context);
+            auto bindings = std::make_shared<ShaderResources::DrawBindings>();
+            bindings->cache = &cache;
+            bindings->layout = large;
+            bindings->allocation = cache.AllocateRewritten(large, sizes, true, 9u);
+            pool = bindings->allocation.pool;
+            const auto set = bindings->allocation.set;
+            lifetime = bindings;
+            recorder.Keep(bindings);
+            bindings.reset();
+            Require(!lifetime.expired() && cache.Counters().liveDedicatedPools == 1 && cache.Counters().recycledDedicatedSets == 0, "a draw set was released while its batch was still recording");
+            recorder.Submit();
+            Require(!recorder.Reap() && recorder.InFlightBatches() == 1, "the deferred batch was reaped before its fence");
+            Require(!lifetime.expired() && mock.descriptorPools.count(pool) == 1 && cache.Counters().liveDedicatedPools == 1 && cache.Counters().recycledDedicatedSets == 0, "a draw set was released while its batch was in flight");
+            const auto concurrent = cache.AllocateRewritten(large, sizes, true, 9u);
+            Require(concurrent.pool != pool && concurrent.set != set, "a draw set still in flight was handed to another draw");
+            cache.Free(concurrent);
+            recorder.Sync();
+            Require(recorder.InFlightBatches() == 0, "the completed batch is still in flight");
+        }
+        Require(lifetime.expired() && mock.descriptorPools.count(pool) == 1 && cache.Counters().recycledDedicatedSets == 1, "a completed batch's draw set did not return to the cache");
+        const auto after = cache.AllocateRewritten(large, sizes, true, 9u);
+        Require(after.pool == pool && cache.Counters().recycledDedicatedSets == 0, "a draw set whose batch completed was not reused for its size");
+        cache.Free(after);
+    }
+    Require(mock.live == 0, "the in-flight descriptor test leaked a pool or layout");
 }
 
 void imageTableAllocationTests() {
@@ -11212,6 +11792,114 @@ void pipelineLibraryDynamicDepthBiasTests() {
     RuntimeSwitches::Assign(RuntimeSwitch::WideLibraryKeys, false);
 }
 
+struct PipelineCacheCompileProbe {
+    ShaderRecompiler::RecompileResult* privateShader = nullptr;
+    ShaderRecompiler::SharedSpirv moduleForPrivateBuild;
+    bool failFirst = false;
+    unsigned attempts = 0;
+};
+
+PipelineCacheCompileProbe pipelineCacheCompileProbe;
+
+void pipelineCacheCompileLockTests() {
+    using namespace AgcDriver::Graphics;
+    using namespace std::chrono_literals;
+    mock = MockVulkan{};
+    pipelineCacheCompileProbe = {};
+    AgcDriver::CompileMemory memory([] { return std::optional<std::uint64_t>{std::uint64_t{1} << 30u}; }, 500ms, 0, {}, 60s);
+    auto context = mockContext();
+    context.compileMemory = &memory;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    context.deviceProc = +[](VkDevice device, const char* name) -> PFN_vkVoidFunction {
+        if (std::strcmp(name, "vkCreateShaderModule") == 0) {
+            return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice device, const VkShaderModuleCreateInfo* info, const VkAllocationCallbacks* allocator, VkShaderModule* module) -> VkResult {
+                if (info->codeSize == 0 && pipelineCacheCompileProbe.privateShader != nullptr) {
+                    pipelineCacheCompileProbe.privateShader->spirv = pipelineCacheCompileProbe.moduleForPrivateBuild;
+                    pipelineCacheCompileProbe.privateShader = nullptr;
+                }
+                return mockCreateShaderModule(device, info, allocator, module);
+            });
+        }
+        if (std::strcmp(name, "vkCreateGraphicsPipelines") == 0) {
+            return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice, VkPipelineCache, std::uint32_t, const VkGraphicsPipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline* pipeline) -> VkResult {
+                if (pipelineCacheCompileProbe.failFirst && ++pipelineCacheCompileProbe.attempts == 1) return VK_ERROR_OUT_OF_HOST_MEMORY;
+                *pipeline = makeHandle<VkPipeline>();
+                ++mock.live;
+                return VK_SUCCESS;
+            });
+        }
+        return sampleLocationProc(device, name);
+    };
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 101;
+    fragment.variantId = 102;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), VK_NULL_HANDLE, false, {}, {}};
+    auto resident = CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders);
+    auto privateVertex = vertex;
+    privateVertex.spirv = ShaderRecompiler::SharedSpirv{};
+    auto privateShaders = shaders;
+    privateShaders.front().program = &privateVertex;
+
+    const auto retries = memory.Retries();
+    std::promise<bool> admitted;
+    auto admissionReady = admitted.get_future();
+    auto background = std::async(std::launch::async, [&] {
+        const AgcDriver::CompileMemory::Background admission(memory, (vertex.spirv.size() + fragment.spirv.size()) * sizeof(std::uint32_t));
+        admitted.set_value(admission.Admitted());
+        if (!admission.Admitted()) return false;
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (memory.Retries() == retries) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(1ms);
+        }
+        return CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders) == resident;
+    });
+    Require(admissionReady.get(), "the background pipeline was not admitted");
+    pipelineCacheCompileProbe.privateShader = &privateVertex;
+    pipelineCacheCompileProbe.moduleForPrivateBuild = vertex.spirv;
+    pipelineCacheCompileProbe.failFirst = true;
+    auto foreground = CachedPipeline(context, State{}, VertexInputLayout{}, resources, privateShaders);
+    Require(background.get(), "the admitted background pipeline could not reach the store");
+    Require(pipelineCacheCompileProbe.attempts == 2 && memory.DrainedRetries() == 1 && memory.ExpiredRetries() == 0, "the foreground retry ran before the background pipeline could leave the store");
+    ClearCachedPipelines(context.device);
+    foreground.reset();
+    resident.reset();
+    Require(mock.live == 0, "pipeline cache compile lock test leaked Vulkan objects");
+}
+
+void pipelineLibraryCompileMemoryTests() {
+    using namespace AgcDriver::Graphics;
+    using AgcDriver::CompileMemory;
+    mock = MockVulkan{};
+    std::uint64_t headroom = 0;
+    CompileMemory memory([&] { return std::optional<std::uint64_t>{headroom}; });
+    auto context = mockContext();
+    context.graphicsPipelineLibrary = true;
+    context.compileMemory = &memory;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 101;
+    fragment.variantId = 102;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), VK_NULL_HANDLE, false, {}, {}};
+    Require(Pipeline::Prebuild(context, State{}, VertexInputLayout{}, resources, shaders), "graphics pipeline library prebuild was skipped");
+    const auto largestPart = std::max(vertex.spirv.size(), fragment.spirv.size()) * sizeof(std::uint32_t);
+    headroom = CompileMemory::BuildBytes + CompileMemory::EstimateHostBytes(largestPart) - 1;
+    Require(!CompileMemory::Background(memory, 0).Admitted(), "background compilation did not leave room for the largest shader library part");
+    ++headroom;
+    {
+        const CompileMemory::Background admission(memory, 0);
+        Require(admission.Admitted(), "background compilation was refused with room for the largest shader library part");
+    }
+    ClearPipelineLibraries(context.device);
+    Require(mock.live == 0, "pipeline library compile memory test leaked Vulkan objects");
+}
+
 void pipelineLibraryClearWaitsForBuildTests() {
     using namespace AgcDriver::Graphics;
     mock = MockVulkan{};
@@ -11380,7 +12068,7 @@ void barycentricEmulationTests() {
     for (std::uint32_t location = 0; location < 11u; ++location) crowded.push_back({location, location, false, true});
     expectFailure([&] { static_cast<void>(LayoutBarycentricEmulation(crowded, {true, false, false})); }, "exceed 32 locations");
 
-    const auto compile = [&](std::span<const std::uint32_t> code, bool barycentric, std::uint32_t secondInput = 0xffffffffu, bool builtins = false) {
+    const auto compile = [&](std::span<const std::uint32_t> code, bool barycentric, std::uint32_t secondInput = 0xffffffffu, bool builtins = false, bool runtimeBuffers = false) {
         auto queue = makeState();
         queue.context[0x1b3] = 0x2u;
         queue.context[0x1b4] = 0x2u;
@@ -11396,6 +12084,7 @@ void barycentricEmulationTests() {
         request.target.subgroupSize = 64;
         request.target.fragmentShaderBarycentricEnabled = barycentric;
         request.target.fragmentBarycentricBuiltins = builtins;
+        request.target.runtimeBufferDescriptors = runtimeBuffers;
         request.layout.pushConstantSizeBytes = 128;
         request.useCache = false;
         return Recompile(request);
@@ -11430,6 +12119,7 @@ void barycentricEmulationTests() {
     Require(decorations(fragment, spv::DecorationLocation) == std::vector<std::uint32_t>{0u}, "the emulated barycentrics were not read from location 0");
     Require(!compile(readsIj, true).barycentricEmulation.active, "a device with the extension emulated barycentrics");
     Require(!compile(interpolates, false).barycentricEmulation.active, "plain v_interp_p1/p2 lost host interpolation");
+    Require(!compile(interpolates, false, 0xffffffffu, false, true).barycentricEmulation.active, "plain v_interp_p1/p2 with run-time buffer descriptors lost host interpolation");
     Require(compile(shiftsIj, false).barycentricEmulation.active, "v_interp_p1/p2 through a changed I lost exact barycentrics");
     static constexpr std::array<std::uint32_t, 6> overwritesI{0xc8080000u, 0xc8090001u, 0x7e0002f2u, 0xf800180fu, 0x02020002u, 0xbf810000u};
     static constexpr std::array<std::uint32_t, 5> accumulatesInI{0xc8000000u, 0xc8010001u, 0xf800180fu, 0x00000000u, 0xbf810000u};
@@ -11668,6 +12358,16 @@ void barycentricEmulationTests() {
     };
     Require(!memberBuiltIn(patches.control, spv::BuiltInClipDistance) && !memberBuiltIn(patches.evaluation, spv::BuiltInClipDistance), "a generated tessellation stage declares clip distances the vertex shader does not write");
     Require(variableBuiltIn(clippedPatches.control, spv::BuiltInClipDistance) && memberBuiltIn(clippedPatches.control, spv::BuiltInClipDistance), "the generated control stage does not read the vertex clip distances as a separate built-in variable and pass them on in its per-vertex block");
+    expectFailure([&] { static_cast<void>(BuildBarycentricGeometryShader(clipped, fragment, target, limits)); }, "need shaderClipDistance");
+    const std::array<std::uint32_t, 3> geometryClipCapabilities{spv::CapabilityShader, spv::CapabilityGeometry, spv::CapabilityClipDistance};
+    auto geometryClipTarget = target;
+    geometryClipTarget.supportedCapabilities = geometryClipCapabilities;
+    const auto clippedGeometry = BuildBarycentricGeometryShader(clipped, fragment, geometryClipTarget, limits);
+    Require(VariableBuiltIns(geometry, spv::BuiltInClipDistance) == 0u && !DeclaresCapability(geometry, spv::CapabilityClipDistance), "the generated geometry stage declares clip distances the vertex shader does not write");
+    Require(VariableBuiltIns(clippedGeometry, spv::BuiltInClipDistance) == 2u && DeclaresCapability(clippedGeometry, spv::CapabilityClipDistance), "the generated geometry stage does not take and forward the vertex clip distances");
+    const std::array<CompiledShader, 3> clippedGeometryShaders{{{ShaderStage::Vertex, &clipped, 0}, {ShaderStage::Geometry, &clippedGeometry, 0}, {ShaderStage::Fragment, &fragment, 0}}};
+    ValidateShaders(clippedGeometryShaders, state, subgroup, false, false, false, true, false, false, true);
+    expectFailure([&] { ValidateShaders(clippedGeometryShaders, state, subgroup, false, false, false, true); }, "needs shaderClipDistance");
     Require(memberBuiltIn(clippedPatches.evaluation, spv::BuiltInClipDistance) && !variableBuiltIn(clippedPatches.evaluation, spv::BuiltInClipDistance), "the generated evaluation stage does not keep the clip distances in its per-vertex blocks");
     const std::array<CompiledShader, 4> clippedShaders{{{ShaderStage::Vertex, &clipped, 0}, {ShaderStage::TessellationControl, &clippedPatches.control, 0}, {ShaderStage::TessellationEvaluation, &clippedPatches.evaluation, 0}, {ShaderStage::Fragment, &fragment, 0}}};
     ValidateShaders(clippedShaders, state, subgroup, false, false, false, false, false, false, true);
@@ -13529,6 +14229,49 @@ void LastVertexPatchTests() {
     Require(!LastVertexPatches(base, missing, false, true, false, false), "a draw without a compiled pixel shader took the tessellation patches");
 }
 
+void LastVertexPerVertexInputTests() {
+    using namespace AgcDriver::Graphics;
+    auto base = DecodeState(makeState());
+    base.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+    base.stages = {};
+    base.stages.path = ShaderPath::Vertex;
+    base.rectList = false;
+    base.primitiveRestart = false;
+    base.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    ShaderRecompiler::RecompileResult vertex{};
+    ShaderRecompiler::RecompileResult fragment{};
+    fragment.fragmentParameters = {{0, 0, true, false, false}, {1, 1, true, false, true}};
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+    Require(LastVertexPerVertexInputs(base, shaders, true), "a pass-through input read only at P0 kept its flat input with the last provoking vertex");
+    Require(!LastVertexPerVertexInputs(base, shaders, false), "a device without provokingVertexLast did not leave the draw to the tessellation patches");
+    auto state = base;
+    state.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
+    Require(!LastVertexPerVertexInputs(state, shaders, true), "a pass-through input read only at P0 lost its flat input with the first provoking vertex");
+    for (const auto topology : {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN}) {
+        state = base;
+        state.topology = topology;
+        Require(LastVertexPerVertexInputs(state, shaders, true), "a triangle strip or fan did not read its pass-through input per vertex");
+    }
+    for (const auto topology : {VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST}) {
+        state = base;
+        state.topology = topology;
+        Require(!LastVertexPerVertexInputs(state, shaders, true), "a topology without generated barycentric stages read its pass-through input per vertex");
+    }
+    state = base;
+    state.rectList = true;
+    Require(!LastVertexPerVertexInputs(state, shaders, true), "a rect list read its pass-through input per vertex");
+    for (const auto path : {ShaderPath::Tessellation, ShaderPath::Geometry}) {
+        state = base;
+        state.stages.path = path;
+        Require(!LastVertexPerVertexInputs(state, shaders, true), "a draw outside the vertex path read its pass-through input per vertex");
+    }
+    fragment.fragmentParameters = {{0, 0, true, false, false}, {1, 1, false, true, true}};
+    Require(!LastVertexPerVertexInputs(base, shaders, true), "a flat input beside a per-vertex pass-through input was recompiled");
+    Require(!LastVertexPerVertexInputs(base, std::span(shaders).first(1), true), "a draw without a pixel shader was recompiled");
+    const std::array<CompiledShader, 2> missing{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, nullptr, 0}}};
+    Require(!LastVertexPerVertexInputs(base, missing, true), "a draw without a compiled pixel shader was recompiled");
+}
+
 void UnobservedProvokingVertexTests() {
     using namespace AgcDriver::Graphics;
     auto last = DecodeState(makeState());
@@ -13857,6 +14600,64 @@ void uintTargetTests() {
     auto unorm = queue;
     unorm.context[0x31c] = (unorm.context.at(0x31c) & ~0x1f7cu) | (4u << 2u) | (7u << 8u);
     Require(AgcDriver::Graphics::DecodeState(unorm).color.packing == ColorExportPacking::None, "a 32-bit float target got the unsigned integer export packing");
+}
+
+void sintTargetTests() {
+    using ShaderRecompiler::ColorExportPacking;
+    for (const auto& [format, vkFormat, bytes] : {std::tuple{11u, VK_FORMAT_R32G32_SINT, 8u}, std::tuple{14u, VK_FORMAT_R32G32B32A32_SINT, 16u}}) {
+        auto wide = makeState();
+        wide.context[0x31c] = (wide.context.at(0x31c) & ~0x1f7cu) | (format << 2u) | (5u << 8u);
+        const auto decoded = AgcDriver::Graphics::DecodeState(wide).color;
+        Require(decoded.format == vkFormat && decoded.elementBytes == bytes && decoded.packing == ColorExportPacking::Sint, "a two or four channel 32-bit SINT target did not get the signed integer export packing");
+    }
+    auto queue = makeState();
+    queue.context[0x31c] = (queue.context.at(0x31c) & ~0x1f7cu) | (4u << 2u) | (5u << 8u);
+    queue.context[0x1e0] = 1u << 30u;
+    for (std::uint32_t i = 0; i < 4; ++i) queue.context[0x105 + i] = 0;
+    const auto state = AgcDriver::Graphics::DecodeState(queue);
+    Require(state.color.format == VK_FORMAT_R32_SINT && state.color.elementBytes == 4 && state.color.bytes == colorMemory.size() && state.color.packing == ColorExportPacking::Sint, "a 32-bit SINT target did not get the signed integer export packing");
+    const auto packings = AgcDriver::Graphics::ExportPackings(state);
+    Require(packings[0] == ColorExportPacking::Sint && std::all_of(packings.begin() + 1, packings.end(), [](ColorExportPacking packing) { return packing == ColorExportPacking::None; }), "export 0 did not carry the signed integer packing");
+    Require(!state.blends.at(0).blendEnable && state.blends.at(0).colorWriteMask != 0, "blending into a SINT target was not dropped");
+    for (const auto exportFormat : {1u, 2u, 3u, 9u}) {
+        queue.context[0x1c5] = exportFormat;
+        const auto exported = AgcDriver::Graphics::DecodeState(queue);
+        Require(exported.color.packing == ColorExportPacking::Sint && AgcDriver::Graphics::ExportPackings(exported)[0] == ColorExportPacking::Sint, "a raw 32-bit export into a SINT target did not get the signed integer packing");
+    }
+    queue.context[0x1c5] = 4u;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "signed integer target");
+    queue.context[0x1c5] = 5u;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "signed integer target");
+    queue.context[0x1c5] = 7u;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "not unsigned integer");
+    auto pair = makeState();
+    pair.context[0x31c] = (pair.context.at(0x31c) & ~0x1f7cu) | (4u << 2u) | (5u << 8u);
+    for (const auto offset : {0x318u, 0x31bu, 0x31cu, 0x31du}) pair.context[offset + 0xfu] = pair.context.at(offset);
+    for (const auto offset : {0x390u, 0x3b0u, 0x3b8u}) pair.context[offset + 1u] = pair.context.at(offset);
+    pair.context[0x31c + 0xfu] = (pair.context.at(0x31c + 0xfu) & ~0x1f7cu) | (12u << 2u) | (7u << 8u) | (1u << 11u);
+    pair.context[0x1c5] = 0x99u;
+    pair.context[0x8e] = pair.context[0x8f] = 0xffu;
+    pair.context[0x1e0] = pair.context[0x1e1] = (1u << 30u) | 13u;
+    for (std::uint32_t i = 0; i < 4; ++i) pair.context[0x105 + i] = std::bit_cast<std::uint32_t>(float(i + 1) / 8.0f);
+    const auto both = AgcDriver::Graphics::DecodeState(pair);
+    Require(both.colors.size() == 2 && !both.blends.at(0).blendEnable && both.blends.at(1).blendEnable && both.blendConstants == std::array<float, 4>{0.375f, 0.25f, 0.125f, 0.5f}, "blending into a SINT target constrained the blend constants of the float target beside it");
+    auto compressedQueue = makeState();
+    compressedQueue.context[0x31c] = (compressedQueue.context.at(0x31c) & ~0x1f7cu) | (4u << 2u) | (5u << 8u);
+    compressedQueue.context[0x1c5] = 1u;
+    compressedQueue.context[0x1b3] = compressedQueue.context[0x1b4] = 0;
+    const auto compressedState = AgcDriver::Graphics::DecodeState(compressedQueue);
+    constexpr std::array<std::uint32_t, 3> compressedCode{0xf8001c0fu, 0x00000504u, 0xbf810000u};
+    const auto compressedRequest = packedExportRequest(compressedQueue, compressedState, compressedCode);
+    auto floatRequest = compressedRequest;
+    floatRequest.context.pixel->targetExportPacking.fill(ColorExportPacking::None);
+    static_cast<void>(ShaderRecompiler::Recompile(floatRequest));
+    expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(compressedRequest)); }, "signed integer");
+    constexpr std::array<std::uint32_t, 3> compressedCodeOther{0xf8001c0fu, 0x00000505u, 0xbf810000u};
+    const auto compressedRequestOther = packedExportRequest(compressedQueue, compressedState, compressedCodeOther);
+    expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(compressedRequestOther)); }, "signed integer");
+    auto floatRequestOther = compressedRequestOther;
+    floatRequestOther.context.pixel->targetExportPacking.fill(ColorExportPacking::None);
+    static_cast<void>(ShaderRecompiler::Recompile(floatRequestOther));
 }
 
 void unorm10_11_11TargetTests() {
@@ -14401,7 +15202,8 @@ void unorm4_4_4_4TargetTests() {
     expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "DCC-compressed 4_4_4_4 unorm color targets");
     changed = queue;
     changed.context[0x31c] |= 0x40000u;
-    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "truncating (ROUND_MODE) 4_4_4_4 unorm color targets");
+    const auto truncating = AgcDriver::Graphics::DecodeState(changed);
+    Require(truncating.color.format == state.color.format && truncating.color.componentMapping == state.color.componentMapping && truncating.color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4Truncated, "a 4_4_4_4 unorm target with ROUND_MODE set did not decode as a truncating packed target");
 
     constexpr std::array<std::uint32_t, 3> code{0xf800180fu, 0x07060504u, 0xbf810000u};
     const auto request = packedExportRequest(queue, state, code);
@@ -14553,7 +15355,7 @@ void float11_11_10TargetTests() {
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &packed, 0}}};
     Require(AgcDriver::Graphics::ValidateShaders(shaders, state, subgroup, false) == std::set<std::uint32_t>{0u}, "the packed float export did not reach attachment 0");
     auto invalid = request;
-    invalid.context.pixel->targetExportPacking[0] = static_cast<ColorExportPacking>(static_cast<std::uint8_t>(ColorExportPacking::UintMask10_10_10_2) + 1u);
+    invalid.context.pixel->targetExportPacking[0] = static_cast<ColorExportPacking>(static_cast<std::uint8_t>(ColorExportPacking::Unorm4_4_4_4Truncated) + 1u);
     expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(invalid)); }, "invalid prepared fragment export packing");
 }
 
@@ -14777,6 +15579,58 @@ void ReversedBlendShaderTests() {
     expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(both)); }, "reversed-order blending cannot be combined with dual-source blending");
 }
 
+void RunShaderValidationMessageTests() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    AgcDriver::Graphics::State state{};
+    state.stages.path = AgcDriver::Graphics::ShaderPath::Vertex;
+    VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+    subgroup.supportedStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    subgroup.supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT;
+    ShaderRecompiler::RecompileResult fragment;
+    fragment.spirv = makeModule({.fragment = true});
+    const auto count = [](auto&& action) {
+        BeginAllocationCount_nid_no_patch();
+        action();
+        return EndAllocationCount_nid_no_patch();
+    };
+    const auto countFailure = [](auto&& action) {
+        BeginAllocationCount_nid_no_patch();
+        try {
+            action();
+        } catch (const std::runtime_error&) {
+        }
+        return EndAllocationCount_nid_no_patch();
+    };
+    const auto validate = [&](ShaderRecompiler::RecompileResult& vertex, bool clip) {
+        const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+        return AgcDriver::Graphics::ValidateShaders(shaders, state, subgroup, false, false, false, false, false, false, clip);
+    };
+    const auto withCapability = [](std::vector<std::uint32_t> words, spv::Capability capability) {
+        const std::uint32_t instruction[2]{(2u << 16u) | static_cast<std::uint32_t>(spv::OpCapability), static_cast<std::uint32_t>(capability)};
+        words.insert(words.begin() + 5, std::begin(instruction), std::end(instruction));
+        return words;
+    };
+    const auto baseWords = makeModule({.parameterOutput = true});
+    ShaderRecompiler::RecompileResult vertex;
+    vertex.spirv = baseWords;
+    ShaderRecompiler::RecompileResult subgroupVertex;
+    subgroupVertex.spirv = withCapability(baseWords, spv::CapabilityGroupNonUniform);
+    ShaderRecompiler::RecompileResult clippedVertex;
+    clippedVertex.spirv = withCapability(baseWords, spv::CapabilityClipDistance);
+    ShaderRecompiler::RecompileResult memoryVertex;
+    memoryVertex.spirv = {spv::MagicNumber, 0x10300, 0, 64, 0, (2u << 16u) | static_cast<std::uint32_t>(spv::OpCapability), static_cast<std::uint32_t>(spv::CapabilityShader), (3u << 16u) | static_cast<std::uint32_t>(spv::OpMemoryModel), spv::AddressingModelLogical, spv::MemoryModelGLSL450, (5u << 16u) | static_cast<std::uint32_t>(spv::OpEntryPoint), spv::ExecutionModelFragment, 1, 0x6e69616du, 0};
+    const auto baseline = count([&] { static_cast<void>(validate(vertex, false)); });
+    const auto subgroupCount = count([&] { static_cast<void>(validate(subgroupVertex, false)); });
+    const auto clipCount = count([&] { static_cast<void>(validate(clippedVertex, true)); });
+    const std::array<AgcDriver::Graphics::CompiledShader, 2> controlShaders{{{ShaderRecompiler::ShaderStage::Fragment, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+    const auto rejectionBaseline = countFailure([&] { static_cast<void>(AgcDriver::Graphics::ValidateShaders(controlShaders, state, subgroup, false, false, false, false, false, false, false)); });
+    const auto memoryCount = countFailure([&] { static_cast<void>(validate(memoryVertex, false)); });
+    Require(subgroupCount == baseline, "a subgroup capability that validates built failure messages: " + std::to_string(subgroupCount) + " allocations against " + std::to_string(baseline) + " baseline allocations");
+    Require(clipCount == baseline, "a clip distance capability that validates built failure messages: " + std::to_string(clipCount) + " allocations against " + std::to_string(baseline) + " baseline allocations");
+    Require(memoryCount == rejectionBaseline, "a valid header, capability and memory model built failure messages before a later rejection: " + std::to_string(memoryCount) + " allocations against " + std::to_string(rejectionBaseline) + " rejection baseline allocations");
+#endif
+}
+
 void validationTests() {
     AgcDriver::Graphics::State state{};
     state.stages.path = AgcDriver::Graphics::ShaderPath::Vertex;
@@ -14973,10 +15827,23 @@ void validationTests() {
         attribute.resource.fields[3] = 0x1004dfacu;
         Require(AgcDriver::Graphics::VertexBufferReadSize(attribute, 3, 1) == 112, "oob_select 1 past the records still spans its fetch");
         attribute.resource.fields[3] = 0x2004dfacu;
-        expectFailure([&] { AgcDriver::Graphics::VertexBufferReadSize(attribute, 3, 1); }, "record count");
-        expectFailure([&] { AgcDriver::Graphics::VertexBufferReadSize(attribute, 3, 1); }, "vertex fetch exceeds descriptor record count: OOB_SELECT 2, stride 32, NUM_RECORDS 3, vertex index 3");
+        Require(AgcDriver::Graphics::VertexBufferReadSize(attribute, 3, 1) == 112, "oob_select 2 checked the index against NUM_RECORDS");
+        Require(AgcDriver::Graphics::VertexBufferReadSize(attribute, 0, 1, 0) == 16, "oob_select 2 index 0 changed");
+        Require(AgcDriver::Graphics::VertexBufferExtent(attribute) == 80, "oob_select 2 indirect extent is not the descriptor's record range");
+        {
+            auto narrow = attribute;
+            narrow.resource.fields[1] = (narrow.resource.fields[1] & 0xffffu) | (12u << 16u);
+            narrow.resource.fields[2] = 303;
+            narrow.resource.fields[3] = (74u << 12u) | (2u << 28u);
+            Require(AgcDriver::Graphics::VertexBufferReadSize(narrow, 319706, 1) == 12u * 319706u + 12u, "oob_select 2 stride 12 index past NUM_RECORDS was rejected");
+            narrow.resource.fields[2] = 0;
+            Require(AgcDriver::Graphics::VertexBufferReadSize(narrow, 1, 1) == 16 && AgcDriver::Graphics::VertexBufferExtent(narrow) == 16, "a zero-record select-2 descriptor did not use the zero binding");
+        }
         attribute.resource.fields[3] = 0x3004dfacu;
         Require(AgcDriver::Graphics::VertexBufferReadSize(attribute, 3, 1) == 16 && AgcDriver::Graphics::VertexBufferExtent(attribute) == 16, "a short select-3 descriptor did not use the zero binding");
+        attribute.resource.fields[2] = 72;
+        Require(AgcDriver::Graphics::VertexBufferReadSize(attribute, 3, 1) == 112, "oob_select 3 with NUM_RECORDS covering the fetch rejected an index");
+        attribute.resource.fields[2] = 3;
         attribute.resource.fields[3] = 77u << 12u;
         attribute.fetchIndex = 1;
         attribute.resource.fields[1] = 0;
@@ -15455,6 +16322,32 @@ void meshLimitTests() {
     AgcDriver::Graphics::ValidateMeshLimits(context, mesh, 96);
 }
 
+void RunMeshLimitsMessageTests() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    AgcDriver::Graphics::Context context{};
+    context.meshLimits.maxMeshWorkGroupInvocations = 128;
+    context.meshLimits.maxMeshWorkGroupSize[0] = 96;
+    context.meshLimits.maxMeshOutputVertices = 256;
+    context.meshLimits.maxMeshOutputPrimitives = 512;
+    context.meshLimits.maxMeshSharedMemorySize = 12284;
+    ShaderRecompiler::MeshConfiguration mesh{
+        .inputPrimitive = 4u,
+        .primitivesPerGroup = 32u,
+        .verticesPerGroup = 96u,
+        .maxVertices = 256u,
+        .maxPrimitives = 512u,
+        .threadsPerGroup = 128u,
+        .ldsSizeDwords = 3071u,
+        .provokingVertex = 0u,
+        .esgsItemSize = 4u,
+    };
+    BeginAllocationCount_nid_no_patch();
+    AgcDriver::Graphics::ValidateMeshLimits(context, mesh, 96);
+    const auto allocations = EndAllocationCount_nid_no_patch();
+    Require(allocations == 0, "a valid mesh shader's limits built failure messages: " + std::to_string(allocations) + " allocations");
+#endif
+}
+
 void debugBranchTests() {
     for (const auto opcode : {0x17u, 0x18u, 0x19u, 0x1au}) Require(recompilesDebugBranch(opcode), "a conditional debug branch did not recompile");
 }
@@ -15802,7 +16695,7 @@ void ResourceContentKeyTests(bool benchmark) {
         images.count = count;
         images.guestDescriptor.resize(static_cast<std::size_t>(count) * 8u);
         for (std::size_t i = 0; i < images.guestDescriptor.size(); ++i) images.guestDescriptor[i] = static_cast<std::uint32_t>(i * 1664525u + 1013904223u);
-        for (auto* bits : {&images.imageWritten, &images.samplerDepthCompare, &images.imageDepthCompare, &images.imageAtomic, &images.samplerUnnormalized, &images.samplerIntegerBorder, &images.imageUnnormalized, &images.imageUnnormalizedBaseLevel, &images.bufferWritten}) {
+        for (auto* bits : {&images.imageWritten, &images.samplerDepthCompare, &images.imageDepthCompare, &images.imageAtomic, &images.samplerUnnormalized, &images.samplerScaledUnnormalized, &images.samplerIntegerBorder, &images.imageUnnormalized, &images.imageUnnormalizedBaseLevel, &images.imageUnnormalizedScaled, &images.bufferWritten}) {
             bits->resize(count);
             for (std::size_t i = 0; i < bits->size(); ++i) (*bits)[i] = i % 3u == 0;
         }
@@ -15835,7 +16728,7 @@ void ResourceContentKeyTests(bool benchmark) {
             Require(ShaderResources::ContentKey(shader, dataWords, movable) != original, "content key ignored the written-buffer mask");
             program.bindings[2].bufferWritten[0] = false;
             if (count != 0) {
-                for (auto* bits : {&program.bindings[0].imageWritten, &program.bindings[0].samplerDepthCompare, &program.bindings[0].imageDepthCompare, &program.bindings[0].imageAtomic, &program.bindings[0].samplerUnnormalized, &program.bindings[0].samplerIntegerBorder, &program.bindings[0].imageUnnormalized, &program.bindings[0].imageUnnormalizedBaseLevel}) {
+                for (auto* bits : {&program.bindings[0].imageWritten, &program.bindings[0].samplerDepthCompare, &program.bindings[0].imageDepthCompare, &program.bindings[0].imageAtomic, &program.bindings[0].samplerUnnormalized, &program.bindings[0].samplerScaledUnnormalized, &program.bindings[0].samplerIntegerBorder, &program.bindings[0].imageUnnormalized, &program.bindings[0].imageUnnormalizedBaseLevel, &program.bindings[0].imageUnnormalizedScaled}) {
                     bits->back().flip();
                     Require(ShaderResources::ContentKey(shader, dataWords, movable) != original, "content key ignored the last packed flag");
                     bits->back().flip();
@@ -15873,6 +16766,39 @@ void ResourceContentKeyTests(bool benchmark) {
 // into a second device) rebuilds the recorded graphics pipeline so the same configuration hits the
 // store, hands the compute result to its hook, recovers a tail torn inside a record's padding and
 // stops when cancelled.
+void pipelineBuildProgressTests() {
+    using namespace AgcDriver::Graphics;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 211;
+    fragment.variantId = 212;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    std::array<std::uint32_t, 1> mainKey{41}, fragmentKey{42};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), makeHandle<VkDescriptorSetLayout>(), true, mainKey, fragmentKey};
+    std::uint64_t building = ~0ull, built = 0, replayDone = ~0ull, replayTotal = ~0ull;
+    AgcDriverPipelineBuildProgress_nid_no_patch(&building, &built, &replayDone, &replayTotal);
+    Require(building == 0 && replayDone == 0 && replayTotal == 0, "an idle driver reported pipelines in flight or a replay");
+    const auto before = built;
+    auto pipeline = CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders);
+    Require(mock.pipelineCreateCount != 0 && mock.buildingAtCreate == 1, "the driver did not count its pipeline build in flight while creating it");
+    AgcDriverPipelineBuildProgress_nid_no_patch(&building, &built, &replayDone, &replayTotal);
+    Require(building == 0 && built == before + 1, "a finished pipeline build stayed in flight or was not counted as built");
+    const auto created = mock.pipelineCreateCount;
+    auto again = CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders);
+    AgcDriverPipelineBuildProgress_nid_no_patch(&building, &built, &replayDone, &replayTotal);
+    Require(again == pipeline && mock.pipelineCreateCount == created && building == 0 && built == before + 1, "a pipeline served from the store was counted as a build");
+    ClearCachedPipelines(context.device);
+    again.reset();
+    pipeline.reset();
+}
+
 void pipelineStoreLazyBufferPoolTests() {
     using namespace AgcDriver::Graphics;
     mock = MockVulkan{};
@@ -15985,7 +16911,7 @@ void pipelineLibraryPathFailureTests() {
     Require(mock.live == 0, "the library path failure tests leaked Vulkan objects");
 }
 
-void pipelineDeferredBuildTests() {
+void pipelineDeferredBuildTests(bool refuseBackground) {
     using namespace AgcDriver::Graphics;
     mock = MockVulkan{};
     auto context = mockContext();
@@ -16028,10 +16954,19 @@ void pipelineDeferredBuildTests() {
         Require(DefersDrawPipelineBuild(context, masked, maskedShaders), "the draw with read-only depth did not defer its build");
     }
     const auto created = mock.pipelineCreateCount;
+    const auto skipped = AgcDriver::PipelineCompileMemory().Skipped();
     std::uint64_t hash = 1;
     {
         const PipelineSetLayouts resources{mainLayout, fragmentLayout, true, *mainKey, fragmentKey};
         Require(ResidentPipelineOrDeferredBuild(context, State{}, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &hash) == nullptr && hash == 0, "a cold deferred pipeline was returned before its build");
+    }
+    if (refuseBackground) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (AgcDriver::PipelineCompileMemory().Skipped() == skipped) {
+            Require(std::chrono::steady_clock::now() < deadline, "the deferred pipeline did not honor the compile reserve");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Require(mock.pipelineCreateCount == created, "Vulkan built the deferred pipeline despite the compile reserve");
     }
     const auto copiedVertex = *vertex;
     vertex.reset();
@@ -16054,6 +16989,104 @@ void pipelineDeferredBuildTests() {
     ClearCachedPipelines(context.device);
     resident.reset();
     Require(mock.live == 0, "deferred pipeline builds leaked Vulkan objects past ClearCachedPipelines");
+}
+
+bool waitUntil(const std::function<bool()>& ready) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!ready()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+void pipelineDeferredBuildStopTests() {
+    using namespace AgcDriver::Graphics;
+    using AgcDriver::CompileMemory;
+    mock = MockVulkan{};
+    CompileMemory memory([] { return std::optional<std::uint64_t>{2 * CompileMemory::BuildBytes}; }, std::chrono::seconds(30));
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.compileMemory = &memory;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 411;
+    fragment.variantId = 412;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    const std::array<std::uint32_t, 1> mainKey{61};
+    const std::array<std::uint32_t, 1> fragmentKey{62};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), makeHandle<VkDescriptorSetLayout>(), true, mainKey, fragmentKey};
+    Require(DefersPipelineBuild(shaders), "APS5_ASYNC_PIPELINE_WORDS=1 did not defer a pipeline with SPIR-V");
+    const auto created = mock.pipelineCreateCount;
+    std::atomic<bool> cleared{false};
+    std::thread clearing;
+    bool parked = false;
+    bool clearedWhileHeld = false;
+    {
+        const CompileMemory::Background hold(memory, 0);
+        Require(hold.Admitted(), "the fixture could not hold a background compile");
+        std::uint64_t hash = 1;
+        Require(ResidentPipelineOrDeferredBuild(context, State{}, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &hash) == nullptr, "a cold deferred pipeline was returned before its build");
+        parked = waitUntil([&] { return memory.BackgroundWaiting() == 1; });
+        clearing = std::thread([&] {
+            ClearCachedPipelines(context.device);
+            cleared.store(true, std::memory_order_release);
+        });
+        clearedWhileHeld = waitUntil([&] { return cleared.load(std::memory_order_acquire); });
+    }
+    clearing.join();
+    Require(parked, "the deferred build did not wait for compile memory admission");
+    Require(clearedWhileHeld, "clearing a device's pipelines waited for a deferred build that was still waiting for compile memory admission");
+    Require(mock.pipelineCreateCount == created, "a deferred build stopped by its device's teardown still created a pipeline");
+    Require(mock.live == 0, "the stopped deferred build leaked Vulkan objects");
+}
+
+void pipelineLibraryRelinkStopTests() {
+    using namespace AgcDriver::Graphics;
+    using AgcDriver::CompileMemory;
+    mock = MockVulkan{};
+    CompileMemory memory([] { return std::optional<std::uint64_t>{2 * CompileMemory::BuildBytes}; }, std::chrono::seconds(30));
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = true;
+    context.compileMemory = &memory;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 421;
+    fragment.variantId = 422;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), VK_NULL_HANDLE, false, {}, {}};
+    std::atomic<bool> cleared{false};
+    std::thread clearing;
+    bool parked = false;
+    bool clearedWhileHeld = false;
+    std::uint64_t optimized = 0;
+    {
+        const CompileMemory::Background hold(memory, 0);
+        Require(hold.Admitted(), "the fixture could not hold a background compile");
+        {
+            const Pipeline linked(context, State{}, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_GENERAL);
+            parked = waitUntil([&] { return memory.BackgroundWaiting() == 1; });
+            optimized = PipelineLibraryCountersOf(context.device).optimized;
+        }
+        clearing = std::thread([&] {
+            ClearCachedPipelines(context.device);
+            cleared.store(true, std::memory_order_release);
+        });
+        clearedWhileHeld = waitUntil([&] { return cleared.load(std::memory_order_acquire); });
+    }
+    clearing.join();
+    Require(parked, "the link-time optimized relink did not wait for compile memory admission");
+    Require(optimized == 0, "the relink was built while compile memory admission was held");
+    Require(clearedWhileHeld, "clearing a device's pipeline libraries waited for a released pipeline's relink that was still waiting for compile memory admission");
+    Require(mock.live == 0, "the stopped relink leaked Vulkan objects");
 }
 
 // The pipeline store's bound without a GPU: 1536 configurations cycled through the default 1024
@@ -16734,23 +17767,61 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         const auto repeated = PipelineJournalTotals();
         Require(repeated.recordedGraphics == recorded.recordedGraphics && repeated.recordedCompute == recorded.recordedCompute && repeated.recordedModules == recorded.recordedModules, "a repeated pipeline was recorded again");
         Require(std::filesystem::file_size(journalFile) > 0, "the journal file is empty");
+        {
+            constexpr auto heldBytes = AgcDriver::CompileMemory::BuildBytes;
+            AgcDriver::CompileMemory memory([] { return std::optional<std::uint64_t>{2 * heldBytes}; }, std::chrono::seconds(30));
+            auto blocked = context;
+            blocked.compileMemory = &memory;
+            const auto until = [](const auto& ready) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (!ready()) {
+                    if (std::chrono::steady_clock::now() >= deadline) return false;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                return true;
+            };
+            const auto beforeCancel = PipelineJournalTotals();
+            std::shared_ptr<PipelineJournalReplay> replay;
+            bool waited = false;
+            bool finishedWithCompileHeld = false;
+            {
+                const AgcDriver::CompileMemory::Background hold(memory, 0);
+                Require(hold.Admitted(), "the fixture could not hold a background compile");
+                replay = StartPipelineJournalReplay(blocked, fingerprint, {[&](const ShaderRecompiler::RecompileResult& shader, bool, std::stop_token stop) {
+                    const AgcDriver::CompileMemory::Background admission(memory, shader.spirv.size() * sizeof(std::uint32_t), stop);
+                    if (stop.stop_requested()) return ComputePipelineReplayStatus::Cancelled;
+                    return admission.Admitted() ? ComputePipelineReplayStatus::Built : ComputePipelineReplayStatus::MemoryRefused;
+                }});
+                Require(replay != nullptr, "the replay for the cancellation fixture did not start");
+                waited = until([&] { return replay->Done() || memory.BackgroundWaiting() == 2; }) && memory.BackgroundWaiting() == 2;
+                replay->Cancel();
+                finishedWithCompileHeld = until([&] { return replay->Done(); });
+            }
+            replay->Wait();
+            Require(waited && finishedWithCompileHeld, "cancelled compute and graphics replay did not leave admission while headroom was still held");
+            const auto afterCancel = PipelineJournalTotals();
+            Require(afterCancel.replayedGraphics == beforeCancel.replayedGraphics && afterCancel.replayedCompute == beforeCancel.replayedCompute && afterCancel.replayMemoryRefused == beforeCancel.replayMemoryRefused, "cancelled admission was counted as a build or a memory refusal");
+        }
         const auto storeBefore = PipelineStoreTotals();
+        const auto progressBefore = PipelineJournalReplayed();
         std::vector<std::byte> receivedWords;
         ShaderRecompiler::RecompileResult received;
         bool receivedPush = false;
         std::uint32_t computeCalls = 0;
         std::mutex computeMutex;
-        PipelineJournalHooks hooks{[&](const ShaderRecompiler::RecompileResult& shader, bool pushConstants) {
+        PipelineJournalHooks hooks{[&](const ShaderRecompiler::RecompileResult& shader, bool pushConstants, std::stop_token) {
             std::lock_guard lock(computeMutex);
             ++computeCalls;
             received = shader;
             receivedPush = pushConstants;
-            return true;
+            return ComputePipelineReplayStatus::Built;
         }};
         auto replay = StartPipelineJournalReplay(context, fingerprint, hooks);
         Require(replay != nullptr, "the replay did not start");
         replay->Wait();
         Require(replay->Done(), "the replay did not finish");
+        const auto progress = PipelineJournalReplayed();
+        Require(progress.running == 0 && progress.total == progressBefore.total + 2 && progress.done == progressBefore.done + 2, "the replay did not count its two entries as its total and as done");
         const auto totals = PipelineJournalTotals();
         Require(totals.loadedRecipes == 2 && totals.loadedModules == 3 && totals.droppedRecords == 0, "the replay did not load the two recorded pipelines and three modules");
         Require(totals.replayedGraphics == 1 && totals.replayedCompute == 1 && totals.replayRejected == 0 && totals.replayFailed == 0, "the replay did not build one graphics and one compute pipeline");
@@ -16836,6 +17907,8 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
             Require(cancelled != nullptr, "the third replay did not start");
             cancelled->Cancel();
             cancelled->Wait();
+            const auto cancelledProgress = PipelineJournalReplayed();
+            Require(cancelledProgress.running == 0 && cancelledProgress.done == cancelledProgress.total, "a cancelled replay left entries it never took counted as pending");
             const auto after = PipelineJournalTotals();
             Require(cancelled->Done() && after.replayFailed == 0 && after.replayRejected == 0 && after.replayedGraphics + after.replayPresent <= before.replayedGraphics + before.replayPresent + 1, "a cancelled replay did not stop cleanly");
         }
@@ -17191,6 +18264,17 @@ void commandStateTests() {
         tracker.SetDepthBias(context, nan, 0.0f, -0.0f);
         tracker.SetDepthBias(context, otherNan, 0.0f, -0.0f);
         expectStateLog({stateLine("bias", 0.0f, 0.0f, 0.0f), stateLine("bias", -0.0f, 0.0f, 0.0f), stateLine("bias", -0.0f, 0.0f, -0.0f), stateLine("bias", nan, 0.0f, -0.0f), stateLine("bias", otherNan, 0.0f, -0.0f)}, "depth bias tuples compared by bit pattern");
+        expectFailure([&] { tracker.SetDepthBias(context, 2.0f, 0.0f, 0.0f, VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT); }, "needs VK_EXT_depth_bias_control");
+        auto controlled = context;
+        controlled.depthBiasControl = true;
+        controlled.depthBiasExact = true;
+        tracker.SetDepthBias(controlled, 2.0f, 0.0f, 0.0f);
+        tracker.SetDepthBias(controlled, 2.0f, 0.0f, 0.0f, VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT);
+        tracker.SetDepthBias(controlled, 2.0f, 0.0f, 0.0f, VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT);
+        tracker.SetDepthBias(controlled, 2.0f, 0.0f, 0.0f, VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT);
+        controlled.depthBiasExact = false;
+        tracker.SetDepthBias(controlled, 3.0f, 0.0f, 0.0f, VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT);
+        expectStateLog({stateLine("bias2", 2.0f, 0.0f, 0.0f, 0u, 1u), stateLine("bias2", 2.0f, 0.0f, 0.0f, 1u, 1u), stateLine("bias2", 2.0f, 0.0f, 0.0f, 2u, 1u), stateLine("bias2", 3.0f, 0.0f, 0.0f, 2u, 0u)}, "depth bias representations through VK_EXT_depth_bias_control, compared with the factors");
         tracker.SetDepthBounds(context, 0.0f, 1.0f);
         tracker.SetDepthBounds(context, 0.0f, 1.0f);
         tracker.SetDepthBounds(context, -0.0f, 1.0f);
@@ -17475,6 +18559,145 @@ void commandStateTests() {
     statePipelines.clear();
 }
 
+std::atomic<bool> g_watchOptimizedAfterClear{false};
+std::atomic<std::uint32_t> g_optimizedAfterClear{0};
+
+void deferredRelinkAfterClearTests() {
+    using namespace AgcDriver::Graphics;
+    const auto saveEnv = [](const char* name) -> std::optional<std::string> {
+        if (const char* value = std::getenv(name); value != nullptr) return std::string(value);
+        return std::nullopt;
+    };
+    const auto prevNoCache = saveEnv("ANYPS5_NO_SHADER_CACHE");
+    const auto prevCacheDir = saveEnv("ANYPS5_SHADER_CACHE_DIR");
+    const auto prevJournalThreads = saveEnv("APS5_PIPELINE_JOURNAL_THREADS");
+    const auto prevJournalEntries = saveEnv("APS5_PIPELINE_JOURNAL_ENTRIES");
+    const auto prevJournalComputeEntries = saveEnv("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES");
+    const auto prevNoJournal = saveEnv("APS5_NO_PIPELINE_JOURNAL");
+    const auto prevNoPipelineCache = saveEnv("APS5_NO_PIPELINE_CACHE");
+    const auto prevNoPipelineLto = saveEnv("APS5_NO_PIPELINE_LTO");
+    const auto root = std::filesystem::temp_directory_path() / ("aps5-deferred-relink-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(root);
+    struct Cleanup {
+        std::filesystem::path directory;
+        std::optional<std::string> noCache;
+        std::optional<std::string> cacheDir;
+        std::optional<std::string> journalThreads;
+        std::optional<std::string> journalEntries;
+        std::optional<std::string> journalComputeEntries;
+        std::optional<std::string> noJournal;
+        std::optional<std::string> noPipelineCache;
+        std::optional<std::string> noPipelineLto;
+        ~Cleanup() {
+            g_watchOptimizedAfterClear.store(false);
+            ShaderRecompiler::ShaderDiskCache::Shutdown();
+            const auto restore = [](const char* name, const std::optional<std::string>& value) {
+#ifdef _WIN32
+                _putenv_s(name, value ? value->c_str() : "");
+#else
+                if (value) setenv(name, value->c_str(), 1);
+                else unsetenv(name);
+#endif
+            };
+            restore("ANYPS5_NO_SHADER_CACHE", noCache);
+            restore("ANYPS5_SHADER_CACHE_DIR", cacheDir);
+            restore("APS5_PIPELINE_JOURNAL_THREADS", journalThreads);
+            restore("APS5_PIPELINE_JOURNAL_ENTRIES", journalEntries);
+            restore("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", journalComputeEntries);
+            restore("APS5_NO_PIPELINE_JOURNAL", noJournal);
+            restore("APS5_NO_PIPELINE_CACHE", noPipelineCache);
+            restore("APS5_NO_PIPELINE_LTO", noPipelineLto);
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup{root, prevNoCache, prevCacheDir, prevJournalThreads, prevJournalEntries, prevJournalComputeEntries, prevNoJournal, prevNoPipelineCache, prevNoPipelineLto};
+#ifdef _WIN32
+    _putenv_s("ANYPS5_NO_SHADER_CACHE", "0");
+    _wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", root.c_str());
+    _putenv_s("APS5_PIPELINE_JOURNAL_THREADS", "1");
+    _putenv_s("APS5_PIPELINE_JOURNAL_ENTRIES", "1");
+    _putenv_s("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", "1");
+    _putenv_s("APS5_NO_PIPELINE_JOURNAL", "0");
+    _putenv_s("APS5_NO_PIPELINE_CACHE", "");
+    _putenv_s("APS5_NO_PIPELINE_LTO", "");
+#else
+    setenv("ANYPS5_NO_SHADER_CACHE", "0", 1);
+    setenv("ANYPS5_SHADER_CACHE_DIR", root.string().c_str(), 1);
+    setenv("APS5_PIPELINE_JOURNAL_THREADS", "1", 1);
+    setenv("APS5_PIPELINE_JOURNAL_ENTRIES", "1", 1);
+    setenv("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", "1", 1);
+    setenv("APS5_NO_PIPELINE_JOURNAL", "0", 1);
+    unsetenv("APS5_NO_PIPELINE_CACHE");
+    unsetenv("APS5_NO_PIPELINE_LTO");
+#endif
+    Require(PipelineJournalEnabled(), "the journal is disabled for the deferred relink test");
+    g_watchOptimizedAfterClear.store(false);
+    g_optimizedAfterClear.store(0);
+    mock = MockVulkan{};
+    const auto functions = CommandStateLog::stateFunctions();
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.functions = &functions;
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = true;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    context.deviceProc = +[](VkDevice device, const char* name) -> PFN_vkVoidFunction {
+        if (std::strcmp(name, "vkCreateGraphicsPipelines") == 0) {
+            return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice device, VkPipelineCache cache, std::uint32_t count, const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines) -> VkResult {
+                if (g_watchOptimizedAfterClear.load(std::memory_order_acquire) && count != 0 && (infos[0].flags & VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT) != 0) {
+                    g_optimizedAfterClear.fetch_add(1u, std::memory_order_relaxed);
+                }
+                return mockCreateGraphicsPipelines(device, cache, count, infos, allocator, pipelines);
+            });
+        }
+        return mockProc(device, name);
+    };
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 601;
+    fragment.variantId = 602;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    auto cache = std::make_unique<DescriptorCache>(context);
+    context.descriptorCache = cache.get();
+    const auto layouts = DescribeSetLayouts(context, shaders);
+    const auto resources = layouts.View();
+    constexpr std::uint64_t fingerprint = 0x5eed'0000'0000'0009ull;
+    {
+        auto absent = StartPipelineJournalReplay(context, fingerprint, {});
+        Require(absent != nullptr, "the initial deferred relink replay did not start");
+        absent->Wait();
+    }
+    static_cast<void>(CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders));
+    FlushPipelineJournal();
+    WaitForOptimizedPipelines(context.device);
+    Require(PipelineLibraryCountersOf(context.device).optimized == 1u, "deferred relink test requires pipeline link-time optimization enabled");
+    ClearCachedPipelines(context.device);
+    auto replay = StartPipelineJournalReplay(context, fingerprint, {});
+    Require(replay != nullptr, "the deferred relink replay did not start");
+    replay->Wait();
+    Require(PipelineJournalTotals().replayedGraphics == 1u, "the deferred relink test did not replay the recorded graphics pipeline");
+    const auto storeBefore = PipelineStoreTotals();
+    auto replayed = CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders);
+    const auto storeAfter = PipelineStoreTotals();
+    Require(replayed != nullptr && storeAfter.hits == storeBefore.hits + 1u && !replayed->Optimized(), "the replayed pipeline did not hit the cache with a deferred optimized relink");
+    ClearCachedPipelines(context.device);
+    g_watchOptimizedAfterClear.store(true, std::memory_order_release);
+    CommandState tracker;
+    tracker.Begin(makeHandle<VkCommandBuffer>());
+    replayed->Continue(tracker, State{});
+    WaitForOptimizedPipelines(context.device);
+    const auto lateLinks = g_optimizedAfterClear.load(std::memory_order_acquire);
+    replayed.reset();
+    ClearPipelineLibraries(context.device);
+    context.descriptorCache = nullptr;
+    cache.reset();
+    CommandStateLog::stateLog.clear();
+    CommandStateLog::statePipelines.clear();
+    Require(lateLinks == 0u, "a deferred optimized relink ran after ClearPipelineLibraries destroyed its libraries");
+    Require(mock.live == 0, "deferred relink after clear leaked Vulkan objects");
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     _putenv_s("APS5_PIN_WAIT_MS", "200");
@@ -17486,6 +18709,11 @@ int main(int argc, char** argv) {
     try {
         if (argc == 3 && std::string_view(argv[1]) == "--depth-surface-refresh") {
             RunDepthSurfaceReuseTests(argv[2]);
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--texture-tiling") {
+            RunTextureTilingTests();
+            std::cout << "Texture tiling checks passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-vram-summary") {
@@ -17514,9 +18742,45 @@ int main(int argc, char** argv) {
             return 77;
 #endif
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--shader-validation-message-free") {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+            RunShaderValidationMessageTests();
+            return 0;
+#else
+            std::fputs("the allocation counter is not built into this binary\n", stderr);
+            return 77;
+#endif
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--texture-descriptor-message-free") {
 #ifdef APS5_AGC_ALLOCATION_COUNT
             RunGuestTextureResourceMessageTests();
+            return 0;
+#else
+            std::fputs("the allocation counter is not built into this binary\n", stderr);
+            return 77;
+#endif
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--state-decode-message-free") {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+            stateDecodeMessageFreeTests();
+            return 0;
+#else
+            std::fputs("the allocation counter is not built into this binary\n", stderr);
+            return 77;
+#endif
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--mesh-limits-message-free") {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+            RunMeshLimitsMessageTests();
+            return 0;
+#else
+            std::fputs("the allocation counter is not built into this binary\n", stderr);
+            return 77;
+#endif
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--texture-tiling-message-free") {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+            RunTextureTilingMessageTests();
             return 0;
 #else
             std::fputs("the allocation counter is not built into this binary\n", stderr);
@@ -17545,6 +18809,14 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--descriptor-cache") {
             descriptorCacheTests();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--descriptor-kept-limit") {
+            descriptorKeptLimitTest();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--descriptor-recycle") {
+            descriptorRecycleTests();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--registered-readable-retiring") {
@@ -17590,6 +18862,20 @@ int main(int argc, char** argv) {
             std::cout << "pipeline library clear waits for active part builds\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-library-compile-memory") {
+            pipelineLibraryCompileMemoryTests();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-cache-compile-lock") {
+            pipelineCacheCompileLockTests();
+            std::cout << "a cached background pipeline completed during a foreground compile retry\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-library-deferred-relink-after-clear") {
+            deferredRelinkAfterClearTests();
+            std::cout << "deferred optimized relink is skipped after pipeline libraries are cleared\n";
+            return 0;
+        }
 #if defined(_WIN32) || defined(__APPLE__)
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-journal-replay-priority") {
             pipelineJournalReplayPriorityTests();
@@ -17607,6 +18893,16 @@ int main(int argc, char** argv) {
             std::cout << "pipeline store bound follows the evicted pipelines that come back\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build-stop") {
+            pipelineDeferredBuildStopTests();
+            std::cout << "a deferred build waiting for compile memory leaves when its device's pipelines are cleared\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-library-relink-stop") {
+            pipelineLibraryRelinkStopTests();
+            std::cout << "a released pipeline's relink waiting for compile memory leaves when its device's libraries are cleared\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build-cache-off") {
             pipelineDeferredBuildCacheOffTests();
             std::cout << "with the pipeline cache off no pipeline build is reported as deferred\n";
@@ -17617,14 +18913,20 @@ int main(int argc, char** argv) {
             std::cout << "a graphics pipeline is counted under its library path only once it is created\n";
             return 0;
         }
-        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build") {
-            pipelineDeferredBuildTests();
+        if (argc == 2 && (std::string_view(argv[1]) == "--pipeline-deferred-build" ||
+                          std::string_view(argv[1]) == "--pipeline-deferred-build-reserve")) {
+            pipelineDeferredBuildTests(std::string_view(argv[1]) == "--pipeline-deferred-build-reserve");
             std::cout << "deferred pipeline builds skip cold draws and store the draw's pipeline\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-store-touch") {
             pipelineStoreTouchTests();
             std::cout << "a touched pipeline is returned as a hit and stays recently used\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-build-progress") {
+            pipelineBuildProgressTests();
+            std::cout << "pipeline builds are counted in flight while created and as built once done\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-store-lazy-buffer-pool") {
@@ -17760,6 +19062,33 @@ int main(int argc, char** argv) {
             Require(mock.live == 0, "the heap mirror run unwatch test leaked Vulkan objects");
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--address-copy-last-resort") {
+#ifdef _WIN32
+            _putenv_s("APS5_ADDRESS_COPY_MAX_MIB", "1");
+            _putenv_s("APS5_NO_LEASE_MIRROR", "1");
+#else
+            setenv("APS5_ADDRESS_COPY_MAX_MIB", "1", 1);
+            setenv("APS5_NO_LEASE_MIRROR", "1", 1);
+#endif
+            mock = MockVulkan{};
+            auto context = mockContext();
+            context.bufferDeviceAddress = true;
+            context.limits.maxStorageBufferRange = 1u << 27;
+            const BdaTestAccess access{
+                [](VkBuffer buffer) -> std::span<std::byte> { return mockBufferMemory(buffer); },
+                {},
+                [](VkDeviceAddress address) {
+                    const auto offset = address - 0x100000000000ULL;
+                    const auto buffer = reinterpret_cast<VkBuffer>(offset / 0x10000);
+                    return mockBufferMemory(buffer).subspan(offset % 0x10000);
+                },
+                {},
+                {}
+            };
+            const bool tested = RunAddressCopyLastResortTests(context, access);
+            Require(mock.live == 0, "the last-resort import test leaked Vulkan objects");
+            return tested ? 0 : 77;
+        }
         if (argc == 2 && (std::string_view(argv[1]) == "--address-copy-cap" || std::string_view(argv[1]) == "--address-copy-cap-remembered" || std::string_view(argv[1]) == "--address-copy-cap-mirror" || std::string_view(argv[1]) == "--unwatched-mirror-import")) {
 #ifdef _WIN32
             _putenv_s("APS5_ADDRESS_COPY_MAX_MIB", "1");
@@ -17787,6 +19116,21 @@ int main(int argc, char** argv) {
                 else RunAddressCopyCapTests(context, access, std::string_view(argv[1]) == "--address-copy-cap-remembered", frames);
                 Require(mock.live == 0, "the address copy cap test leaked Vulkan objects");
             }
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--host-import-idle") {
+#ifdef _WIN32
+            _putenv_s("APS5_HOST_IMPORT_IDLE_MS", "0");
+#else
+            setenv("APS5_HOST_IMPORT_IDLE_MS", "0", 1);
+#endif
+            mock = MockVulkan{};
+            auto context = mockContext();
+            context.bufferDeviceAddress = true;
+            context.limits.maxStorageBufferRange = 1u << 27;
+            RunHostImportIdleTests(context);
+            AgcDriver::Graphics::ClearHostImports(context.device);
+            Require(mock.live == 0, "the host import idle test leaked Vulkan objects");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--host-import-validity") {
@@ -17887,6 +19231,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--unobserved-provoking-vertex") {
             UnobservedProvokingVertexTests();
             LastVertexPatchTests();
+            LastVertexPerVertexInputTests();
             ProvokingVertexTests();
             std::cout << "Unobserved provoking vertex checks passed\n";
             return 0;
@@ -17958,6 +19303,7 @@ int main(int argc, char** argv) {
         pipelineLibraryDynamicDepthBiasTests();
         staticDiscardPipelineTests();
         pipelineLibraryClearWaitsForBuildTests();
+        pipelineLibraryCompileMemoryTests();
         tessellationPipelineLibraryCacheTests();
         framebufferOwnerTests();
         hdrComponentSwapTests();
@@ -17983,6 +19329,7 @@ int main(int argc, char** argv) {
         float11_11_10TargetTests();
         unorm4_4_4_4TargetTests();
         uintTargetTests();
+        sintTargetTests();
         DepthBoundsBiasTests();
         conservativeZExportTests();
         interpolatorSettingsPastCountTests();
@@ -18058,6 +19405,7 @@ int main(int argc, char** argv) {
         unsetFormatStorageImageTests();
         oversizedDescriptorTests();
         viewAtRangeLimitTests();
+        limitDescriptorRunTests();
         guestBufferViewBytesTests();
         descriptorSnapshotTests();
         drawMovedInPlaceTests();
@@ -18142,7 +19490,6 @@ int main(int argc, char** argv) {
         RunColorTargetLayoutTests();
         RunLiveStackAccessTests();
         RunTextureFormatTests();
-        RunTextureTilingTests();
         RunGuestTextureResourceTests();
         RunDepthSurfaceReuseTests();
         RunGuestSamplerResourceTests();

@@ -14,6 +14,15 @@ struct Parameter { void* allocator; void* context; std::size_t bufferSize; std::
 static void Require(bool valid, const char* message) {
     if (!valid) { std::fprintf(stderr, "%s\n", message); std::abort(); }
 }
+static unsigned snapshotFailures = 0;
+static void* APS5_VABI FailSnapshotAllocation(void*, std::size_t, void*) { return nullptr; }
+static void APS5_VABI NotifySnapshotFailure(void*, int error, std::size_t, void*) {
+    Require(static_cast<unsigned>(error) == 0x80848102, "Snapshot allocation must report out of memory");
+    ++snapshotFailures;
+}
+static void* const SnapshotFailureVtable[] = {
+    nullptr, nullptr, reinterpret_cast<void*>(FailSnapshotAllocation), reinterpret_cast<void*>(JsonTest::Free), reinterpret_cast<void*>(NotifySnapshotFailure)
+};
 static const Value& Front(const Value& value) {
     return *_ZNK3sce4Json5Array5frontEv(_ZNK3sce4Json5Value8getArrayEv(&value));
 }
@@ -114,6 +123,29 @@ int main() {
         Require(cross.type == TypeString && std::strcmp(_ZNK3sce4Json6String5c_strEv(_ZNK3sce4Json5Value9getStringEv(&cross)), "retained-key") == 0,
                 "String assignment from an owned object key must copy text before releasing its tree");
         _ZN3sce4Json6Object8iteratorD1Ev(&iterator);
+    }
+    for (bool object : {false, true}) {
+        for (bool assignment : {false, true}) {
+            _ZN3sce4Json5Value5clearEv(&cross);
+            const char* document = object ? "{\"child\":7,\"second\":8}" : "[7,8]";
+            Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm(&cross, document, std::strlen(document)) == 0, "Parse ancestor assignment source");
+            auto* receiver = object ? const_cast<Value*>(_ZNK3sce4Json5ValueixEPKc(&cross, "child"))
+                                    : const_cast<Value*>(&Front(cross));
+            const auto priorFailures = snapshotFailures;
+            allocator.vtable = SnapshotFailureVtable;
+            if (assignment) Require(_ZN3sce4Json5ValueaSERKS1_(receiver, &cross) == receiver, "Assignment must return the receiver");
+            else _ZN3sce4Json5Value3setERKS1_(receiver, &cross);
+            allocator.vtable = JsonTest::AllocatorVtable;
+            Require(snapshotFailures == priorFailures + 1 && receiver->payload == 7 && receiver->parent == &cross,
+                    "A failure to snapshot the ancestor must preserve the receiver");
+            if (assignment) Require(_ZN3sce4Json5ValueaSERKS1_(receiver, &cross) == receiver, "Assignment must return the receiver");
+            else _ZN3sce4Json5Value3setERKS1_(receiver, &cross);
+            const auto* originalChild = object ? _ZNK3sce4Json5ValueixEPKc(receiver, "child") : &Front(*receiver);
+            const auto* originalSecond = object ? _ZNK3sce4Json5ValueixEPKc(receiver, "second") : _ZNK3sce4Json5ValueixEm(receiver, 1);
+            Require(receiver->parent == &cross && originalChild->payload == 7 && originalChild->parent == receiver &&
+                    originalSecond->payload == 8 && originalSecond->parent == receiver,
+                    "Assignment into a descendant must copy the ancestor before converting the receiver");
+        }
     }
     _ZN3sce4Json5ValueD1Ev(&cross);
     _ZN3sce4Json5Value4swapERS1_(&root, &text);

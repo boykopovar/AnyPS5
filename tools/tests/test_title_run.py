@@ -142,7 +142,7 @@ class TitlesTests(unittest.TestCase):
                 title_run.load_titles(path)
 
     def test_files_refuse_colons_in_every_path_component(self):
-        cases = [{f"{root}/asset.bin:note": {"text": ""}} for root in ("app0", "data", "download0")]
+        cases = [{f"{root}/asset.bin:note": {"text": ""}} for root in ("app0", "data", "download0", "_sd")]
         cases += [
             {"app0/nested/asset.bin:note:$DATA": {"text": ""}},
             {"app0/nested/C:asset.bin": {"text": ""}},
@@ -215,6 +215,16 @@ class AnalysisTests(unittest.TestCase):
     def test_warning_counts(self):
         text = "[gpu] storage image 0x1 destroyed with GPU results pending\n" * 2
         self.assertEqual(title_run.warning_counts(text)["destroyed with GPU results pending"], 2)
+
+    def test_first_error_reports_a_libcxxabi_termination(self):
+        text = ("[debug:0] [HUI] program blur built in 5 ms\n"
+                "libc++abi: terminating due to uncaught exception of type AgcDriver::VulkanUnavailable: Vulkan loader: Failed loading libvulkan.1.dylib\n")
+        self.assertEqual(title_run.first_error(text), "libc++abi: terminating due to uncaught exception of type AgcDriver::VulkanUnavailable: Vulkan loader: Failed loading libvulkan.1.dylib")
+        self.assertEqual(title_run.first_error("libc++abi: terminating\n"), "libc++abi: terminating")
+        self.assertEqual(title_run.first_error("libc++abi: warning\nall fine\n"), "")
+        self.assertEqual(title_run.first_error("libc++abi: terminating-handler\nFATAL: abort()\n"), "FATAL: abort()")
+        self.assertEqual(title_run.first_error("libc++abi.dylib: terminating with uncaught exception of type std::runtime_error: lost\n"),
+                         "libc++abi.dylib: terminating with uncaught exception of type std::runtime_error: lost")
 
     def test_first_error_reports_a_module_that_did_not_load(self):
         text = "[time] scheduler tick raised to 0.5 ms\nFailed to load module: libs/libSceSystemService.prx\nGetLastError: 127 - The specified procedure could not be found.\n"
@@ -1626,6 +1636,21 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual((source / "id1/pak0.pak").read_bytes(), b"bundled data")
         self.assertFalse((work / "data/media/clip.mp4").exists())
 
+    def test_save_files_are_staged_beside_the_executable(self):
+        work = self.root / "work"
+        work.mkdir()
+        content = self.root / "content"
+        (content / "save/SaveData1").mkdir(parents=True)
+        (content / "save/SaveData1/slot_0.sav").write_bytes(b"\x00save\xff")
+        (content / "save/SaveData1.param").write_bytes(b"param")
+        files = {"_sd/SaveData1/slot_0.sav": {"content": "save/SaveData1/slot_0.sav"}, "_sd/SaveData1.param": {"content": "save/SaveData1.param"}}
+        title_run.check_files(files)
+
+        self.assertEqual(title_run.stage_files(files, work, content), [])
+
+        self.assertEqual((work / "_sd/SaveData1/slot_0.sav").read_bytes(), b"\x00save\xff")
+        self.assertEqual((work / "_sd/SaveData1.param").read_bytes(), b"param")
+
     def test_files_override_read_only_bundled_assets(self):
         source = package(self.root / "pkg", "PPSA00001")
         content = self.root / "content"
@@ -2839,6 +2864,7 @@ class PadTextTests(unittest.TestCase):
 class CheckFilesTests(unittest.TestCase):
     def test_valid_text_and_content_entries_pass(self):
         title_run.check_files({"app0/a.txt": {"text": "hello"}, "data/b.bin": {"content": "sub/b.bin"}})
+        title_run.check_files({"_sd/SaveData1/slot_0.sav": {"content": "save/SaveData1/slot_0.sav"}, "_sd/SaveData1.param": {"content": "save/SaveData1.param"}})
         title_run.check_files({})
 
     def test_destination_must_be_a_relative_path_under_a_file_root(self):
