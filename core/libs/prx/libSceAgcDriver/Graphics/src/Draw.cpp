@@ -3657,6 +3657,13 @@ bool StencilReplayStrip(const Context& context, const State& state, std::span<co
         std::ranges::all_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && std::ranges::none_of(shader.program->fragmentParameters, [](const ShaderRecompiler::FragmentParameter& parameter) { return parameter.flat || parameter.perVertex || parameter.flatP10 || parameter.flatP20 || parameter.vertexOrder; }); });
 }
 
+struct ResumeSamples {
+    Recorder* recorder;
+    ~ResumeSamples() {
+        if (recorder != nullptr) recorder->ResumeSampledDraws();
+    }
+};
+
 struct StencilReplayPass {
     std::uint32_t word;
     std::uint32_t reference;
@@ -3704,12 +3711,7 @@ void recordStencilReplay(const Context& context, CommandState& recording, const 
     bool bitwise = false;
     auto passes = StencilReplayPasses(state, pipeline, replay, false, bitwise);
     bool held = false;
-    struct ResumeSamples {
-        Recorder* recorder;
-        ~ResumeSamples() {
-            if (recorder != nullptr) recorder->ResumeSampledDraws();
-        }
-    } resume{sampleHolder};
+    const ResumeSamples resume{sampleHolder};
     const auto run = [&](const Pm4::DrawParameters& piece, std::optional<std::uint32_t> firstIndex, bool reversed) {
         std::uint32_t unusedSubdraw = 0;
         if (held) sampleHolder->HoldSampledDraws();
@@ -4175,6 +4177,8 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     }
     if (record.pipeline->SplitsSecondChannel()) {
         record.pipeline->ContinueSecondChannel(rec, state, record.masked);
+        const ResumeSamples resume{recorder};
+        recorder->HoldSampledDraws();
         recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw, std::nullopt, notes);
     }
     };
@@ -5914,6 +5918,8 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     }
     if (pipeline->SplitsSecondChannel()) {
         pipeline->ContinueSecondChannel(recording, state, masked.has_value() ? &*masked : nullptr);
+        const ResumeSamples resume{recorded ? recorder : nullptr};
+        if (recorded) recorder->HoldSampledDraws();
         recordDrawCommands(context, commands, state, draw, inputs, args != nullptr ? &indirect : nullptr, argumentBuffer, argumentOffset, prepared.trace, subdraw);
     }
     if (meshArguments != nullptr && recorded) recorder->Keep(meshArguments);

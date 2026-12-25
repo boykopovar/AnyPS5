@@ -97,7 +97,11 @@ void Append(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::ini
     commands.insert(commands.end(), payload);
 }
 
-void Draw(std::vector<std::uint32_t>& commands, const void* target) {
+constexpr std::uint32_t WholeTarget = 0x28028u;
+constexpr std::uint32_t AlternateAlphaTarget = 0x2880cu;
+constexpr std::uint32_t SeparateAlphaBlend = 0x61010001u;
+
+void Draw(std::vector<std::uint32_t>& commands, const void* target, std::uint32_t colorInfo = WholeTarget, std::uint32_t blend = 0) {
     const auto vertex = reinterpret_cast<std::uintptr_t>(VertexCode.data());
     const auto pixel = reinterpret_cast<std::uintptr_t>(PixelCode.data());
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
@@ -108,9 +112,9 @@ void Draw(std::vector<std::uint32_t>& commands, const void* target) {
         {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
         {0x206, 0x43f}, {0x204, 0x80000}, {0x205, 0x240},
         {0x8e, 0xf}, {0x8f, 0xf}, {0x202, 0xcc0010},
-        {0x1c4, 0}, {0x1c5, 9}, {0x1c3, 4}, {0x31c, 0x28028},
+        {0x1c4, 0}, {0x1c5, 9}, {0x1c3, 4}, {0x31c, colorInfo},
         {0x31b, 0}, {0x31d, 0}, {0x3b0, (63u << 14u) | 3u},
-        {0x3b8, 0x9000000u | (0x1bu << 14u)}, {0x1e0, 0},
+        {0x3b8, 0x9000000u | (0x1bu << 14u)}, {0x1e0, blend},
         {0xc, 0}, {0xd, 0x40040},
         {0x81, 0x80000000}, {0x82, 0x40040},
         {0x90, 0x80000000}, {0x91, 0x40040},
@@ -194,6 +198,24 @@ void DumpsCountTheDrawsBeforeThem(const GuestBlock& guest) {
     Require(dumps == (queued ? 4u : 0u), std::to_string(dumps) + " of 4 dumps were queued behind the draws");
 }
 
+void SplitBlendsCountOnce(const GuestBlock& guest) {
+    auto* slots = guest.Slots();
+    std::vector<std::uint32_t> commands;
+    Dump(commands, &slots[0]);
+    Draw(commands, guest.Target());
+    Dump(commands, &slots[16]);
+    Draw(commands, guest.Target(), AlternateAlphaTarget, SeparateAlphaBlend);
+    Dump(commands, &slots[32]);
+    Draw(commands, guest.Target());
+    Dump(commands, &slots[48]);
+    Submit(commands);
+    const auto whole = Count(slots, 16) - Count(slots, 0);
+    const auto split = Count(slots, 32) - Count(slots, 16);
+    const auto after = Count(slots, 48) - Count(slots, 32);
+    Require(whole != 0 && split == whole, "a draw recorded once per channel of its target counted " + std::to_string(split) + " samples, the same rectangle in one pass " + std::to_string(whole));
+    Require(after == whole, "the draw behind the split one counted " + std::to_string(after) + " samples, expected " + std::to_string(whole));
+}
+
 void ControlledDumpsWriteOnlyTheirBlocks(const GuestBlock& guest) {
     constexpr std::uint64_t untouched = (static_cast<std::uint64_t>(FirstFill) << 32u) | FirstFill;
     auto* slots = guest.Slots();
@@ -240,6 +262,7 @@ int main() {
         {
             const GuestBlock guest;
             DumpsCountTheDrawsBeforeThem(guest);
+            SplitBlendsCountOnce(guest);
             ControlledDumpsWriteOnlyTheirBlocks(guest);
         }
         AgcDriverShutdown_nid_postfix();
