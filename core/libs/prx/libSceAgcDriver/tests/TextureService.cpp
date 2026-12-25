@@ -2509,9 +2509,13 @@ void splitPendingMissTests(const Device& device) {
     options.worker = false;
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> other{service.Register(fixture.PairRegistration(100u, 1u, 0u, 1u))};
+    service.Serve(other, recorder);
+    dispatchPairs(fixture, recorder, 0u, 1u, 40u, 0x1820u);
     const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, 20u, 0u, 12u))};
     service.Serve(served, recorder);
-    Require(service.Totals().entries == 32u, "the served pair table did not fill the key table");
+    Require(service.Totals().entries == 32u && missingHalves(fixture, service, 0u, 20u, 0u, 12u) == 0u, "the served pair table did not fill the key table");
+    Require(service.Totals().queued == 1u && missingHalves(fixture, service, 0u, 0u, 40u, 1u) == 1u, "the sampler half of a miss whose image half was primed since is not pending");
     const auto miss = [&] {
         dispatchPairs(fixture, recorder, 0u, 1u, 40u, 0x1821u);
         service.Serve(served, recorder);
@@ -2527,7 +2531,6 @@ void splitPendingMissTests(const Device& device) {
     miss();
     Require(service.Totals().misses > blocked.misses, "the seen-table clear did not report the pending halves again");
     Require(fixture.resolver->prepares.load() == prepares && service.Totals().queued == 2u, "a pending half was prepared twice");
-    const std::array<std::uint64_t, 1> other{service.Register(fixture.PairRegistration(100u, 1u, 0u, 1u))};
     service.Serve(other, recorder);
     Require(missingHalves(fixture, service, 0u, 0u, 40u, 1u) == 0u, "a blocked sampler half was dropped instead of being installed once there was room");
     Require(missingHalves(fixture, service, 50u, 1u, 41u, 1u) == 0u, "a blocked image half did not bring the sampler half of its miss once there was room");
