@@ -1361,6 +1361,7 @@ void samplerMissTests(const Device& device) {
         Recorder recorder(fixture.context, device.Timeline());
         recorder.Activate();
         TextureService::Options options;
+        options.lazy = true;
         options.worker = false;
         TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
         std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -1369,7 +1370,7 @@ void samplerMissTests(const Device& device) {
         const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, 8u, 0u, 2u))};
         service.Serve(served, recorder);
         reader.Choose(0u, 9u);
-        reader.missing = {0u};
+        reader.missing = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u};
         reader.Read("unregistered sampler before a failed serve", 0x1501u);
         reader.missing.clear();
         fixture.resolver->failSampler = {0u, Fixture::SamplerWords(9u)[1]};
@@ -1379,11 +1380,11 @@ void samplerMissTests(const Device& device) {
         } catch (const std::logic_error&) {
             failed = true;
         }
-        Require(failed && !service.Find(Fixture::SamplerHalf(0u, 9u)).has_value(), "the injected failure did not reach the missed sampler half");
+        Require(failed && service.Find(fixture.ImageHalf(0u)).has_value() && !service.Find(Fixture::SamplerHalf(0u, 9u)).has_value(), "the injected failure did not fall between the image half and the sampler half of one miss");
         service.Serve(served, recorder);
         Require(service.Find(Fixture::SamplerHalf(0u, 9u)).has_value(), "a failed serve lost a missed sampler half");
         reader.Read("unregistered sampler after a failed serve", 0x1502u);
-        Require(fixture.table->Totals().misses == 1u, "a sampler half kept over a failed serve missed again");
+        Require(fixture.table->Totals().misses == 8u, "a sampler half kept over a failed serve missed again");
         recorder.FlushDeferredReleases();
     }
     {
@@ -2176,8 +2177,11 @@ void driverTests(const Device& device) {
         auto depthBits = GuestDescriptor(block.Surface(5u), GuestBlock::SurfaceSide, 20u);
         depthBits[3] = (depthBits[3] & ~(0x1fu << 20u)) | (24u << 20u);
         const auto depthBitsVariant = resolver.Commit(resolver.Prepare(Abi::MakeImageKey(depthBits, {depthBitsInterface, Abi::TableSamplerClass, {}}))).value.samplerSlot;
-        Require((depthBitsVariant & (Variant::NumericMismatch | Variant::IntegerView)) == (Variant::NumericMismatch | Variant::IntegerView), "the image half of depth bits read as floats through an integer view carries sampler variant " + std::to_string(depthBitsVariant));
-        Require(refusal(depthBitsVariant, black).find("numeric class of its sampler's border color is unknown") != std::string::npos && refusal(depthBitsVariant, point).empty(), "the image half of depth bits does not refuse exactly the samplers with a border");
+        Require((depthBitsVariant & (Variant::NumericMismatch | Variant::IntegerView)) == 0u && refusal(depthBitsVariant, black).empty(), "the image half of depth bits read as floats carries sampler variant " + std::to_string(depthBitsVariant));
+        for (const std::uint32_t format : {1u, 5u, 6u, 11u, 12u, 13u, 20u, 21u, 22u, 27u, 28u, 29u, 34u, 36u, 50u, 54u, 60u, 61u, 62u, 63u, 64u, 69u, 70u, 71u, 75u, 76u, 77u}) {
+            const auto half = resolver.Commit(resolver.Prepare(Abi::MakeImageKey(GuestDescriptor(block.Surface(5u), 64u, format), {Interface, Abi::TableSamplerClass, {}})));
+            Require((half.value.samplerSlot & Variant::NumericMismatch) == 0u, "the host view of format " + std::to_string(format) + " and its runtime mode disagree on whether its texels are integers");
+        }
         std::cout << "driver sampler halves: every variant bit decides the sampler it should\n";
     }
     {
