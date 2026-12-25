@@ -4832,6 +4832,28 @@ void RunForcedDegammaTests(AgcDriver::VulkanDevice& device) {
     std::puts("image table: a sampler that forces degamma decodes a UNORM entry as sRGB");
 }
 
+void RunPackedGatherTableSamplerTests(AgcDriver::VulkanDevice& device) {
+    constexpr std::uint32_t Format8888UNorm = 56;
+    alignas(256) static std::array<std::uint32_t, Width * Height> texels{};
+    for (std::uint32_t index = 0; index < texels.size(); ++index) texels[index] = 0x80402001u + index;
+    auto code = TableSamplerCode;
+    code[21] = 0xf1888f08u;
+    Table = {};
+    SetRecord(0, PointClamp, {});
+    SetRecord(1, LinearWrap, {});
+    Keys = {};
+    Keys[1] = 1u;
+    std::copy_n(Image(texels.data(), Format8888UNorm).begin(), 4u, Srt.begin() + 16);
+    const auto outcome = Run(device, code, 2, Lanes, 64);
+    Require(!Faulted(outcome), "image table: a packed gather through a table sampler faulted:\n" + outcome.log);
+    for (std::uint32_t word = 0; word < outcome.words.size(); ++word) {
+        const auto column = std::clamp(static_cast<std::int32_t>(word / 4u % Lanes) + static_cast<std::int32_t>(word % 4u) - 1, 0, static_cast<std::int32_t>(Width) - 1);
+        Require(outcome.words[word] == texels[column], "image table: a packed gather through a table sampler read " + Hex(outcome.words[word]) + " in word " + std::to_string(word) + ", expected " + Hex(texels[column]));
+    }
+    SetClassRecords();
+    std::puts("image table: a packed gather through a table sampler reads its four texels");
+}
+
 void RunBindlessTableSamplerTests(AgcDriver::VulkanDevice& device) {
     alignas(256) static std::array<float, Width * Height> samplerTexels{};
     alignas(256) static std::array<float, Width * Height> secondSamplerTexels{};
@@ -5480,6 +5502,7 @@ int main(int argc, char** argv) {
             RunSelectedRecordTests(*device);
             RunModeTests(*device);
             RunForcedDegammaTests(*device);
+            RunPackedGatherTableSamplerTests(*device);
             if (BindlessHeap()) Require(device->BindlessService() != nullptr && device->BindlessService()->Totals().entries != 0u, "image table: the bindless run put no entry into the texture service");
         }
         if (runs(Groups[1])) {
