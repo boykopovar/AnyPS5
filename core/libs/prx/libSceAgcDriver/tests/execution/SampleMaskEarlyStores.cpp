@@ -81,6 +81,7 @@ struct Pass {
     VkCompareOp depthCompare = VK_COMPARE_OP_ALWAYS;
     VkStencilOpState stencil{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS, 0xffu, 0u, 0u};
     bool probeStores = false;
+    bool maskInShader = false;
 };
 
 struct Built {
@@ -144,11 +145,13 @@ std::unique_ptr<Built> Build(AgcDriver::VulkanDevice& device, const Pass& pass, 
     state.blendConstants = {};
     state.quadSampleMask = pass.quadSampleMask;
     state.pixelEarlyZ = AgcDriver::Graphics::PixelEarlyZ(pass.shaderControl);
+    state.perSampleShading = pass.maskInShader;
 
     const AgcDriver::Registers context{{0x1b3, 0x300u}, {0x1b4, 0x300u}, {0x1b6, 0u}, {0x1c5, 9u}, {0x203, pass.shaderControl}};
     auto pixel = AgcDriver::Graphics::DecodePixelStageInfo(context, AgcDriver::Graphics::ExportMappings(state));
     Require(pixel.earlyZ == state.pixelEarlyZ, "the pixel stage and the decoded state disagree on early Z");
     pixel.quadPixelMask = AgcDriver::Graphics::QuadPixelMask(state);
+    if (pass.maskInShader) pixel.quadSampleMask = AgcDriver::Graphics::QuadSampleMasks(state, {}, false);
     std::vector<std::uint32_t> pixelUserData(4, 0u);
     const auto stores = pass.probeStores ? BufferDescriptor(ProbeStores.data(), 0u, static_cast<std::uint32_t>(sizeof(ProbeStores))) : BufferDescriptor(Stores.data(), 0u, static_cast<std::uint32_t>(sizeof(Stores)));
     std::copy(stores.begin(), stores.end(), pixelUserData.begin());
@@ -187,7 +190,8 @@ Passes Recorded(AgcDriver::VulkanDevice& device, std::span<const Pass> passes, c
     std::vector<std::unique_ptr<Built>> built;
     for (const auto& pass : passes) built.push_back(Build(device, pass, true));
     device.WaitIdle();
-    const auto context = device.graphicsContext();
+    auto context = device.graphicsContext();
+    if (std::ranges::any_of(passes, &Pass::maskInShader)) context.staticSampleMaskStopsShading = false;
     const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     AgcDriver::Graphics::Recorder recorder(context);
     recorder.Activate();
@@ -436,6 +440,27 @@ int main() {
             Check(untouched, nowhere, mask + ", stencil at the masked pixels after the stencil-only write");
             prepare();
         }
+        const std::string emptied = "a per-sample program that stores and writes depth and stencil under an empty sample mask, on a device whose static sample mask does not stop shading";
+        Pass emptyMask;
+        emptyMask.quadSampleMask = {0, 0, 0, 0};
+        emptyMask.maskInShader = true;
+        emptyMask.pixelCode = StoringPixelCode;
+        emptyMask.depthTest = true;
+        emptyMask.depthWrite = true;
+        emptyMask.stencil = written;
+        Recorded(*device, std::array<Pass, 1>{emptyMask}, emptied);
+        CheckStores(nowhere, emptied);
+        Pass depthKept;
+        depthKept.vertices = Between;
+        depthKept.depthTest = true;
+        depthKept.depthCompare = VK_COMPARE_OP_LESS;
+        depthKept.stencil = always;
+        Draw(*device, depthKept);
+        Check(inside, nowhere, emptied + ": depth");
+        Pass referenceKept;
+        referenceKept.stencil = equal;
+        Draw(*device, referenceKept);
+        Check(inside, nowhere, emptied + ": stencil");
         Pass counting;
         counting.quadSampleMask = {1, 0, 0, 1};
         counting.pixelCode = StoringPixelCode;
