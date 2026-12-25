@@ -313,6 +313,7 @@ struct LiveImages {
 
 std::atomic<void (*)()> publishHookForTest{nullptr};
 std::atomic<void (*)()> flushSelectedHookForTest{nullptr};
+std::atomic<void (*)()> flushWaitHookForTest{nullptr};
 std::atomic<void (*)()> flushingHookForTest{nullptr};
 std::atomic<void (*)(std::uint64_t, std::size_t)> pendingHookForTest{nullptr};
 
@@ -6336,6 +6337,7 @@ bool StorageTexture::flushPending(std::uint64_t address, std::size_t bytes, cons
     // another thread releases outside the GPU mutex once the batch completed.
     std::vector<std::shared_ptr<StorageTexture>> flush;
     std::vector<std::uint64_t> ownNotes;
+    bool storedElsewhere = false;
     {
         std::unique_lock lock(pending.mutex);
         while (pending.selectionExcluders != 0 && !GuestMemory::GpuMutex().HeldByThisThread()) {
@@ -6392,6 +6394,7 @@ bool StorageTexture::flushPending(std::uint64_t address, std::size_t bytes, cons
             }
         }
 #endif
+        storedElsewhere = std::any_of(pending.flushing.begin(), pending.flushing.end(), [&](const StorageTexture* texture) { return texture != except && texture != exempt && texture->overlaps(address, bytes); });
         // Still pending for the adjacency rule of writeBack until each one is stored.
         for (const auto& texture : flush) pending.flushing.push_back(texture.get());
         ++pending.flushingChanges;
@@ -6404,13 +6407,16 @@ bool StorageTexture::flushPending(std::uint64_t address, std::size_t bytes, cons
     }
     if (flush.empty()) {
         if (drawnHold.owns_lock()) drawnHold.unlock();
-        const bool stored = WaitForFlushing(address, bytes, except);
+        const bool stored = WaitForFlushing(address, bytes, except) || (storedElsewhere && !GuestMemory::GpuMutex().HeldByThisThread());
         const auto stillPending = [&] {
             std::lock_guard lock(pending.mutex);
             const auto* exempt = Refreshing::Get();
             return std::any_of(pending.textures.begin(), pending.textures.end(), [&](const StorageTexture* texture) { return texture != except && texture != exempt && (device == VK_NULL_HANDLE || texture->context.device == device) && texture->overlaps(address, bytes) && texture->pendingUnitInside(address, bytes); });
         };
-        if (stored && stillPending()) return flushPending(address, bytes, except, reason, scope, published, true, device, gpuAccess);
+        if (stored && stillPending()) {
+            flushPending(address, bytes, except, reason, scope, published, true, device, gpuAccess);
+            return true;
+        }
         // Units shadowed over the range (another image's results retiled into the import's unit
         // shadow, or an earlier flush's) still reach the import as the scope asks.
         const bool units = PublishShadowsOnly(address, bytes, scope, reason, waited || stored);
@@ -6424,8 +6430,8 @@ bool StorageTexture::flushPending(std::uint64_t address, std::size_t bytes, cons
             std::lock_guard lock(pending.mutex);
             for (const auto& texture : flush) std::erase(pending.flushing, texture.get());
             ++pending.flushingChanges;
-            pending.flushingCount.store(pending.flushing.size(), std::memory_order_release);
             BumpPendingSerial();
+            pending.flushingCount.store(pending.flushing.size(), std::memory_order_release);
         }
     } unregister{flush};
     if (const auto hook = flushSelectedHookForTest.load(std::memory_order_acquire)) hook();
@@ -6571,6 +6577,7 @@ bool StorageTexture::flushPending(std::uint64_t address, std::size_t bytes, cons
 }
 
 bool StorageTexture::WaitForFlushing(std::uint64_t address, std::size_t bytes, const StorageTexture* except) {
+    if (const auto hook = flushWaitHookForTest.load(std::memory_order_acquire)) hook();
     auto& pending = Pending();
     if (pending.flushingCount.load(std::memory_order_acquire) == 0 || GuestMemory::GpuMutex().HeldByThisThread()) return false;
     const auto* exempt = Refreshing::Get();
@@ -6594,6 +6601,10 @@ void StorageTexture::SetPublishHookForTest(void (*hook)()) {
 
 void StorageTexture::SetFlushSelectedHookForTest(void (*hook)()) {
     flushSelectedHookForTest.store(hook, std::memory_order_release);
+}
+
+void StorageTexture::SetFlushWaitHookForTest(void (*hook)()) {
+    flushWaitHookForTest.store(hook, std::memory_order_release);
 }
 
 namespace {

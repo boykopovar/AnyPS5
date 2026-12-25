@@ -308,51 +308,66 @@ void SelectPending(std::uint64_t address, std::size_t bytes) {
 std::atomic<std::uint64_t> readBesideStore{0};
 RangeReader besideReader = nullptr;
 std::thread besideStore;
+std::atomic<bool> readerAtWait{false};
+std::atomic<bool> readerMayWait{false};
+thread_local bool readsBesideStore = false;
 
 void ReadBesideStore() {
     const auto address = readBesideStore.exchange(0);
     if (address == 0) return;
-    std::atomic<bool> started{false};
-    besideStore = std::thread([address, &started] {
-        started.store(true);
+    besideStore = std::thread([address] {
+        readsBesideStore = true;
         besideReader(address, ReadBytes);
+        readerAtWait.store(true);
     });
-    while (!started.load()) std::this_thread::yield();
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    while (!readerAtWait.load()) std::this_thread::yield();
 }
 
-std::string CheckReadBesideStore(AgcDriver::VulkanDevice& device, CaseBlocks& blocks, const Shape& shape, const char* reader, RangeReader read) {
-    const std::string name = std::string(reader) + " of another block during a partial store: " + shape.name;
+void HoldReaderAtWait() {
+    if (!readsBesideStore) return;
+    readerAtWait.store(true);
+    while (!readerMayWait.load()) std::this_thread::yield();
+}
+
+std::string CheckReadBesideStore(AgcDriver::VulkanDevice& device, CaseBlocks& blocks, const Shape& shape, const char* reader, RangeReader read, bool storeFirst) {
+    const std::string name = std::string(reader) + " of another block during a partial store" + (storeFirst ? " that ends before the wait: " : ": ") + shape.name;
     std::memset(blocks.reused.Data(), 0, RegionBytes);
     const auto image = blocks.reused.Address() + shape.offset;
     StoreImage(device, image, shape);
     device.WaitIdle();
     besideReader = read;
+    readerAtWait.store(false);
+    readerMayWait.store(!storeFirst);
     readBesideStore.store(blocks.reused.Address() + BlockBytes);
     StorageTexture::SetFlushSelectedHookForTest(&ReadBesideStore);
+    StorageTexture::SetFlushWaitHookForTest(&HoldReaderAtWait);
     StorageTexture::FlushPendingForGpuAccess(image, ReadBytes, "test");
+    readerMayWait.store(true);
     StorageTexture::SetFlushSelectedHookForTest(nullptr);
-    if (!besideStore.joinable()) return name + ": the store selected no image";
-    besideStore.join();
+    if (besideStore.joinable()) besideStore.join();
+    StorageTexture::SetFlushWaitHookForTest(nullptr);
+    if (readBesideStore.exchange(0) != 0) return name + ": the store selected no image";
     device.WaitIdle();
     const auto* second = reinterpret_cast<const std::uint32_t*>(blocks.reused.Data() + BlockBytes);
     if (std::find(second, second + BlockBytes / sizeof(std::uint32_t), WrittenTexel) == second + BlockBytes / sizeof(std::uint32_t)) return name + ": the reader returned while its block was still pending";
     return {};
 }
 
+template <bool StoreFirst>
 std::string CheckSelectionBesideStore(AgcDriver::VulkanDevice& device, CaseBlocks& blocks, const Shape& shape) {
-    return CheckReadBesideStore(device, blocks, shape, "selection", &SelectPending);
+    return CheckReadBesideStore(device, blocks, shape, "selection", &SelectPending, StoreFirst);
 }
 
+template <bool StoreFirst>
 std::string CheckGuestReadBesideStore(AgcDriver::VulkanDevice& device, CaseBlocks& blocks, const Shape& shape) {
-    return CheckReadBesideStore(device, blocks, shape, "guest read", &AgcDriver::GuestMemory::FlushGpuWrites);
+    return CheckReadBesideStore(device, blocks, shape, "guest read", &AgcDriver::GuestMemory::FlushGpuWrites, StoreFirst);
 }
 
 std::size_t CheckRewrites(AgcDriver::VulkanDevice& device, std::vector<std::unique_ptr<CaseBlocks>>& cases) {
     WatchImports(device);
     std::size_t failed = 0;
     for (const auto& shape : {Linear, TiledOffBlock}) {
-        for (const auto check : {&CheckRewrite, &CheckSelectionBesideStore, &CheckGuestReadBesideStore}) {
+        for (const auto check : {&CheckRewrite, &CheckSelectionBesideStore<false>, &CheckSelectionBesideStore<true>, &CheckGuestReadBesideStore<false>, &CheckGuestReadBesideStore<true>}) {
             const auto failure = check(device, *cases.emplace_back(std::make_unique<CaseBlocks>()), shape);
             if (failure.empty()) continue;
             ++failed;

@@ -1221,11 +1221,12 @@ bool flushForAccess(std::uint64_t address, std::size_t bytes, const Recorder* dr
     // publish is all FlushPending would do (one registry scan, not two).
     bool stored = false;
     std::size_t images = 0, evicted = 0;
+    const auto pendingBefore = StorageTexture::PendingSerial();
     const bool deferred = StorageTexture::DeferToMirror(address, bytes);
     const bool kept = !deferred && !HookFlushCpuBlocks() && StorageTexture::AccessKeptByCpu(address, bytes, &images, &evicted);
     if (deferred || kept || (images == 0 && !HookFlushCpuBlocks())) {
         stored = StorageTexture::WaitForFlushing(address, bytes);
-        if (stored) StorageTexture::FlushPending(address, bytes, nullptr, "memory access", scope, &published, true);
+        if (stored || StorageTexture::PendingSerial() != pendingBefore) stored |= StorageTexture::FlushPending(address, bytes, nullptr, "memory access", scope, &published, waited || stored);
         else published = StorageTexture::PublishShadowsOnly(address, bytes, scope, "memory access", waited);
         if (kept && HookSyncProfiled()) CountRecordedStoreSkip(RecordedStoreKey(), evicted);
     } else {
