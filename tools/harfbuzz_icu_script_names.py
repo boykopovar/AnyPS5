@@ -18,7 +18,13 @@ def main():
     parser.add_argument("header", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    if same_input_output(args.header, args.output):
+    try:
+        same = same_input_output(args.header, args.output)
+    except OSError as error:
+        if error.filename is not None:
+            parser.error(str(error))
+        parser.error(f"{args.header}, {args.output}: {error}")
+    if same:
         parser.error("output must be separate from the ICU header")
     try:
         source = args.header.read_bytes().replace(b"\r\n", b"\n")
