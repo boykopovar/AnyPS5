@@ -111,7 +111,7 @@ VkPolygonMode decodePolygonMode(const Registers& cx, std::uint32_t raster, const
     const auto type = frontDrawn ? front : back;
     if (type == 2) return VK_POLYGON_MODE_FILL;
     if (state.rectList) throw std::runtime_error("AGC graphics: " + zeroMessage(0x205, raster, "a point or line polygon mode on a rect list"));
-    if ((raster & 0x3800u) != 0 && (type != 1 || RasterPrimitiveOf(state) != ShaderRecompiler::RasterPrimitive::Triangle)) {
+    if ((raster & 0x3800u) != 0 && RasterPrimitiveOf(state) != ShaderRecompiler::RasterPrimitive::Triangle) {
         throw std::runtime_error("AGC graphics: " + zeroMessage(0x205, raster, "depth bias with a point or line polygon mode"));
     }
     if (type == 1) {
@@ -2191,8 +2191,9 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         result.depthBias = false;
         result.depthBiasPerFace = false;
     }
-    if (result.polygonMode == VK_POLYGON_MODE_LINE && result.depthBiasPerFace) {
-        throw std::runtime_error("AGC graphics: " + zeroMessage(0x205, raster, "per-face depth bias in line polygon mode"));
+    if (result.polygonMode != VK_POLYGON_MODE_FILL && result.depthBiasPerFace) {
+        const auto* mode = result.polygonMode == VK_POLYGON_MODE_LINE ? "per-face depth bias in line polygon mode" : "per-face depth bias in point polygon mode";
+        throw std::runtime_error("AGC graphics: " + zeroMessage(0x205, raster, mode));
     }
     APS5_LOG_OUT_DEBUG("Viewport x=%f y=%f w=%f h=%f minDepth=%f maxDepth=%f", result.viewport.x, result.viewport.y, result.viewport.width, result.viewport.height, result.viewport.minDepth, result.viewport.maxDepth);
     result.scissor = {{0, 0}, result.renderExtent};

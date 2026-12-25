@@ -3803,6 +3803,67 @@ bool StoredAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::
     return true;
 }
 
+std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> DriverStoredRanges_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+    if (generation == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return std::nullopt;
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    if (!tracker.watched || !tracker.covers(address, bytes)) return std::nullopt;
+#ifdef _WIN32
+    if (GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(address, bytes)) return std::nullopt;
+#endif
+    const auto end = address + bytes;
+    if (tracker.refusedSince(address, end, generation)) return std::nullopt;
+    if (!tracker.unstampedStores.empty()) {
+        const auto first = address / WriteBlockBytes;
+        const auto last = (end - 1u) / WriteBlockBytes;
+        if (last - first >= WriteTracker::UnstampedSlots) {
+            if (std::ranges::any_of(tracker.unstampedStores, [&](auto stamp) { return stamp > generation; })) return std::nullopt;
+        } else {
+            for (auto block = first; block <= last; ++block) if (tracker.unstampedStores[block % WriteTracker::UnstampedSlots] > generation) return std::nullopt;
+        }
+    }
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    for (auto block = tracker.blockOf(address); block <= tracker.blockOf(end - 1u); ++block) {
+        if (tracker.stampOf(block) <= generation) continue;
+        const auto start = tracker.blockBegin(block);
+        const auto from = static_cast<std::uint32_t>(std::max(address, start) - start);
+        const auto to = static_cast<std::uint32_t>(std::min<std::uint64_t>(end, start + WriteBlockBytes) - start);
+        const auto newerPage = [&](const std::unordered_map<std::uint64_t, WriteTracker::CpuPages>& pages, std::uint64_t first, std::uint64_t stop) {
+            const auto found = pages.find(block);
+            if (found == pages.end()) return false;
+            for (auto page = first / WritePageBytes; page <= (stop - 1) / WritePageBytes; ++page) {
+                if (found->second.pages[page] > generation) return true;
+            }
+            return false;
+        };
+        if (tracker.cpuPages.find(block) == tracker.cpuPages.end() && tracker.cpuStampOf(block) > generation) return std::nullopt;
+        if (newerPage(tracker.cpuStoredPages, from, to)) return std::nullopt;
+        const auto found = tracker.driverPieces.find(block);
+        if (found == tracker.driverPieces.end()) {
+            if (newerPage(tracker.walkPages, 0, WriteBlockBytes)) return std::nullopt;
+            continue;
+        }
+        const auto& entry = found->second;
+        if (entry.dropped > generation || entry.possibleWhole > generation || entry.possibleDropped > generation) return std::nullopt;
+        for (const auto& piece : entry.possiblePieces) {
+            if (piece.generation > generation && piece.begin < to && from < piece.end) return std::nullopt;
+        }
+        if (entry.whole <= generation && tracker.walkedBesidePieces(block, entry, from, to, generation)) return std::nullopt;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> pieces;
+        if (entry.whole > generation) pieces.emplace_back(from, to);
+        for (const auto& piece : entry.pieces) {
+            if (piece.generation > generation && piece.begin < to && from < piece.end) pieces.emplace_back(std::max(piece.begin, from), std::min(piece.end, to));
+        }
+        std::ranges::sort(pieces);
+        for (const auto& [first, stop] : pieces) {
+            if (!ranges.empty() && start + first <= ranges.back().second) ranges.back().second = std::max(ranges.back().second, start + stop);
+            else ranges.emplace_back(start + first, start + stop);
+        }
+    }
+    return ranges;
+}
+
 bool OverwrittenAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
     if (generation == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
     auto& tracker = Tracker();
