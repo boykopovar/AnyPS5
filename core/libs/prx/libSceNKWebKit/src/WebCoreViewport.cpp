@@ -31,7 +31,7 @@
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
-#include "prx/libSceNKWebKit/src/WebCoreTypes.hpp"
+#include "prx/libSceNKWebKit/src/WebCoreViewport.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -401,6 +401,11 @@ void SetViewportFeature(TArguments& arguments, StringView key, StringView value,
     }
 }
 
+}
+
+void SetDocumentViewportFeature(ViewportArguments613& arguments, StringView key, StringView value) {
+    constexpr bool isViewportFitEnabled = true;
+    SetViewportFeature(arguments, key, value, isViewportFitEnabled, {nullptr});
 }
 
 }
