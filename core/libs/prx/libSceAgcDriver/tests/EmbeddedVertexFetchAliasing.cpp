@@ -90,6 +90,36 @@ int main() {
             std::fprintf(stderr, "wave%u s_store_dword of a descriptor word dropped the planned fetch\n", waveSize);
             ++failures;
         }
+        struct SelectCase {
+            std::vector<std::uint32_t> words;
+            bool kept;
+            const char* name;
+        };
+        for (const SelectCase& select : {
+                 SelectCase{{0x8f118c10u, 0x85030311u}, true, "s_cselect_b32 s3, s17, s3 of an attribute-derived format"},
+                 SelectCase{{0x8f118c10u, 0x85031103u}, true, "s_cselect_b32 s3, s3, s17 of an attribute-derived format"},
+                 SelectCase{{0x85031003u}, true, "s_cselect_b32 s3, s3, s16 of the attribute word"},
+                 SelectCase{{0xbe920303u, 0x8f118c10u, 0x85031211u}, true, "s_cselect_b32 s3, s17, s18 of a copied word 3"},
+                 SelectCase{{0x85000011u}, false, "s_cselect_b32 s0 of an attribute-derived format"},
+                 SelectCase{{0x85010111u}, false, "s_cselect_b32 s1 of an attribute-derived format"},
+                 SelectCase{{0x85020211u}, false, "s_cselect_b32 s2 of an attribute-derived format"},
+                 SelectCase{{0xb0111234u, 0x85030311u}, false, "s_cselect_b32 s3 of a constant"},
+                 SelectCase{{0x85030303u}, false, "s_cselect_b32 s3, s3, s3"},
+                 SelectCase{{0xf4000412u, 0xfa000010u, 0x8f118c12u, 0x85030311u}, false, "s_cselect_b32 s3 of another attribute load"},
+                 SelectCase{{0x85821002u}, false, "s_cselect_b64 s[2:3] of attribute-derived words"},
+             }) {
+            std::vector<std::uint32_t> code{
+                0xf4000404u, 0xfa00000cu,
+                0xf4080005u, 16u << 25u,
+            };
+            code.insert(code.end(), select.words.begin(), select.words.end());
+            code.insert(code.end(), {0x02140b08u, 0xe00c2000u, 0x80000b0au, 0xbf810000u});
+            const auto plan = EmbeddedVertexFetchAnalyzer{}.Analyze(RdnaInstructionDecoder{}.Decode(code), 0, 2, 0, 16, waveSize);
+            if (plan.loads.empty() == select.kept) {
+                std::fprintf(stderr, "wave%u %s %s the planned fetch\n", waveSize, select.name, select.kept ? "dropped" : "kept");
+                ++failures;
+            }
+        }
     }
     return failures == 0 ? 0 : 1;
 }

@@ -150,7 +150,12 @@ bool isAttributePropagationAlu(RdnaOpcode opcode) {
     }
 }
 
-bool overwritesScalarProvenance(const RdnaInstruction& inst) {
+bool isWord3VFormatSelect(const ScalarBank& sgprs, const RdnaInstruction& inst);
+
+bool overwritesScalarProvenance(const ScalarBank& sgprs, const RdnaInstruction& inst) {
+    if (inst.op == RdnaOpcode::SCselectB32) {
+        return !isWord3VFormatSelect(sgprs, inst);
+    }
     switch (inst.op) {
     case RdnaOpcode::SMovB32:
     case RdnaOpcode::SMovkI32:
@@ -482,6 +487,33 @@ bool holdsLoadedDescriptor(const ScalarBank& sgprs, std::uint32_t slot) {
     return true;
 }
 
+bool isWord3VFormatSelect(const ScalarBank& sgprs, const RdnaInstruction& inst) {
+    if (inst.op != RdnaOpcode::SCselectB32 || inst.destination.kind != RdnaOperandKind::ScalarRegister) return false;
+    const auto dst = inst.destination.reg;
+    if (dst < 3u || dst >= sgprs.size()) return false;
+    const auto base = dst - 3u;
+    if (!holdsLoadedDescriptor(sgprs, base) || sgprs[base].dword != 0u) return false;
+    const auto& loaded = sgprs[dst];
+    const std::array<const RdnaOperand*, 2> sources{&inst.source0, &inst.source1};
+    bool hasLoadedWord = false;
+    bool hasAttributeDerivation = false;
+    for (const auto* source : sources) {
+        if (!isScalarOperand(*source)) continue;
+        const auto slot = scalarSlot(*source);
+        if (slot >= sgprs.size()) continue;
+        const auto& value = sgprs[slot];
+        if (value.kind == SgprValueKind::Buffer && value.attributeId == loaded.attributeId &&
+            value.dword == 3u && value.loadPcs == loaded.loadPcs) {
+            hasLoadedWord = true;
+        } else if (value.kind == SgprValueKind::Attribute && value.attributeId == loaded.attributeId &&
+                   !value.loadPcs.empty() && value.loadPcs.size() <= loaded.loadPcs.size() &&
+                   std::equal(value.loadPcs.begin(), value.loadPcs.end(), loaded.loadPcs.begin())) {
+            hasAttributeDerivation = true;
+        }
+    }
+    return hasLoadedWord && hasAttributeDerivation;
+}
+
 bool carryObserved(const RdnaProgram& program, std::size_t addIndex, std::uint32_t waveSize) {
     const auto& add = program.instructions[addIndex];
     if (add.op == RdnaOpcode::VAddNcU32) return false;
@@ -722,7 +754,7 @@ EmbeddedFetchPlan EmbeddedVertexFetchAnalyzer::Analyze(const RdnaProgram& progra
             }
             break;
         }
-        if (overwritesScalarProvenance(inst)) {
+        if (overwritesScalarProvenance(sgprs, inst)) {
             clearScalarRange(sgprs, inst.destination, overwrittenScalarDwords(inst, waveSize));
             clearScalarRange(sgprs, inst.destination2, overwrittenScalarDwords(inst, waveSize));
         }
