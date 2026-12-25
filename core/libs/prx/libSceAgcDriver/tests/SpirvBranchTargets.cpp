@@ -544,6 +544,7 @@ void requireWaveLdsOrderOnWideHosts() {
     require(waveLdsBarriers(128u, 64u, {}) == subgroupControl, "wave LDS order: a two-wave Wave64 workgroup on a 64-lane host has no subgroup barrier");
     require(waveLdsBarriers(128u, 64u, {.memoryBarriers = true}) == subgroupMemory, "wave LDS order: a two-wave Wave64 workgroup on a 64-lane host that orders with memory barriers has no subgroup memory barrier");
     require(waveLdsBarriers(64u, 64u, {.waveSize = 32u}) == subgroupMemory, "wave LDS order: two Wave32 waves in one 64-lane host subgroup are not ordered by a memory barrier alone");
+    require(waveLdsBarriers(256u, 128u, {}) == subgroupMemory, "wave LDS order: two Wave64 waves in one 128-lane host subgroup are not ordered by a memory barrier alone");
     require(waveLdsBarriers(64u, 64u, {}) == workgroupControl, "wave LDS order: a one-wave Wave64 workgroup on a 64-lane host lost its workgroup barrier");
     require(waveLdsBarriers(64u, 32u, {.waveSize = 32u}) == subgroupControl, "wave LDS order: a two-wave Wave32 workgroup on a 32-lane host lost its subgroup barrier");
     require(waveLdsBarriers(128u, 32u, {.reportedSubgroup = 64u}) == none, "wave LDS order: a Wave64 program kept at one lane per invocation on a 32-lane host got a barrier that covers half its wave");
