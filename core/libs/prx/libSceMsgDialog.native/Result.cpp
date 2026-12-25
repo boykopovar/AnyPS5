@@ -17,6 +17,6 @@ extern "C" int APS5_VABI sceMsgDialogGetResult(MsgDialogResult* result) {
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(result, &value, sizeof(value));
     errno = savedErrno;
-    if (!copied) return errorArgNull;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return 0;
 }
