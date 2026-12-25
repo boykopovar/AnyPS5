@@ -239,6 +239,7 @@ struct ImageTableReuseCounts {
     std::uint64_t entryMemoHits = 0;
     std::uint64_t precompared = 0;
     std::uint64_t precompareUsed = 0;
+    std::uint64_t lookupsSkipped = 0;
 };
 ImageTableReuseCounts ImageTableReuses();
 enum class TableVramClass : std::uint8_t { CompressedKept, Decompressed, Uncompressed, Widened, StorageView, Other, Count };
@@ -614,6 +615,7 @@ private:
         std::int64_t dataAllocation = -1;
         std::uint32_t dataByte = 0;
         bool oversized = false;
+        bool atomic = false;
     };
     struct DataPatch {
         std::size_t allocation;

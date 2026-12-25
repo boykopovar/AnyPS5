@@ -3252,6 +3252,12 @@ void verifySnapshotAllocationMoves() {
             "snapshot allocation moves: after the page holding T# was remapped during the capture, the snapshot kept the T# read before the remap");
 }
 
+class GcnGuestShaderScope {
+public:
+    GcnGuestShaderScope() { ShaderRecompiler::SetGcnGuestShaders(true); }
+    ~GcnGuestShaderScope() { ShaderRecompiler::SetGcnGuestShaders(false); }
+};
+
 void verifyUnsetFormatImageMaterialization() {
     using namespace ShaderRecompiler;
     constexpr std::array<std::uint32_t, 8> measuredImage{0xffffffffu, 0xffffffffu, 0x00000019u, 0xc0017901u, 0x00000342u, 0xc8000000u, 0xc0064900u, 0x0000062fu};
@@ -3312,6 +3318,27 @@ void verifyUnsetFormatImageMaterialization() {
     expectInvalidType(2u, "a reserved TYPE 2 T# with an unset format was accepted as a null image");
     expectInvalidType(7u, "a reserved TYPE 7 T# with an unset format was accepted as a null image");
     expectInvalidType(15u, "an unimplemented TYPE 15 T# with an unset format was accepted as a null image");
+
+    GcnGuestShaderScope gcn;
+    sampled.dimension = RdnaImageDimension::Dim2D;
+    const auto gcnImage = [](std::uint32_t dataFormat, std::uint32_t numberFormat) {
+        return std::array<std::uint32_t, 8>{0x00001000u, (dataFormat << 20u) | (numberFormat << 26u), 0x0003c00fu, 0x90800facu, 0x0001e000u, 0u, 0u, 0u};
+    };
+    const auto bound = materialize(gcnImage(10u, 0u), sampled);
+    require(bound.images.size() == 1u && bound.images[0].dwords[0] == 0x00001000u && ((bound.images[0].dwords[1] >> 20u) & 0x1ffu) == 56u, "a GCN 8_8_8_8 UNORM T# did not materialize as format 56");
+    const auto unbound = materialize(gcnImage(0u, 0u), sampled);
+    require(unbound.images.size() == 1u && unbound.images[0].dwords == DescriptorValue{}.dwords, "a GCN T# with DATA_FORMAT INVALID did not materialize as a null image");
+    struct UnsupportedFormat { std::uint32_t data; std::uint32_t number; const char* message; };
+    constexpr std::array<UnsupportedFormat, 5> unsupportedFormats{{
+        {22u, 7u, "a GCN X24_8_32 FLOAT T# was accepted as a null image"},
+        {32u, 0u, "a GCN GB_GR UNORM T# was accepted as a null image"},
+        {33u, 0u, "a GCN BG_RG UNORM T# was accepted as a null image"},
+        {57u, 0u, "a GCN 4_4 UNORM T# was accepted as a null image"},
+        {10u, 10u, "a GCN 8_8_8_8 UBNORM T# was accepted as a null image"},
+    }};
+    for (const auto& format : unsupportedFormats) {
+        expectFailure([&] { static_cast<void>(materialize(gcnImage(format.data, format.number), sampled)); }, "runtime image descriptor is invalid", format.message);
+    }
 }
 
 template <class TAction>
@@ -8100,6 +8127,22 @@ void verifyImageTableRegistration() {
     const auto colorRegions = colorMemory.Regions();
     colorRequest.context.memory = colorRegions;
     expectFailure([&] { static_cast<void>(Recompile(colorRequest, *colorCapture)); }, "comparison sampling of a color texture through a sampler table is not implemented", "image table registration: a color compare through a sampler table was accepted");
+    for (const std::uint32_t format : {44u, 131u}) {
+        const auto converted = TableT(texture.bytes.data(), format, TableType2D);
+        std::copy(converted.begin(), converted.end(), guest.srt.begin() + 4);
+        for (const std::uint32_t instruction : {0xf09c0f08u, 0xf11c0108u}) {
+            auto convertedCode = colorCompareCode;
+            convertedCode[10] = instruction;
+            auto convertedRequest = TableRequest(convertedCode, userData);
+            convertedRequest.context.convertedSamples = true;
+            AgcDriver::ShaderMemory convertedMemory({});
+            const auto convertedCapture = convertedMemory.Capture(convertedRequest);
+            const auto convertedRegions = convertedMemory.Regions();
+            convertedRequest.context.memory = convertedRegions;
+            expectFailure([&] { static_cast<void>(Recompile(convertedRequest, *convertedCapture)); }, "sampling of a converted image through a sampler table is not implemented", "image table registration: a converted image was read through a sampler table");
+        }
+    }
+    std::copy(direct.begin(), direct.end(), guest.srt.begin() + 4);
     guest.heap[1] = guest.heap[0];
     auto samplerCode = colorCompareCode;
     samplerCode[9] = 0x20000020u;
@@ -15770,12 +15813,6 @@ void verifyFmaskImageMode() {
     image.fmaskCompatible = false;
     expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)); }, "FMASK requires a direct 32-bit image load", "an incompatible FMASK operation was accepted");
 }
-
-class GcnGuestShaderScope {
-public:
-    GcnGuestShaderScope() { ShaderRecompiler::SetGcnGuestShaders(true); }
-    ~GcnGuestShaderScope() { ShaderRecompiler::SetGcnGuestShaders(false); }
-};
 
 void verifySharedRuntimeImageModes() {
     using namespace ShaderRecompiler;
