@@ -247,6 +247,8 @@ void RunTests() {
 #ifdef _WIN32
     const bool arms = std::getenv("APS5_ARM_BLOCKS") != nullptr;
     Require(GuestArena::GuestArenaWriteNoticesArmed_nid_no_patch(reinterpret_cast<std::uintptr_t>(first.data), BlockBytes) == arms, arms ? "a sampled image's private block was not armed with private block arming on" : "a sampled image's private block was armed without private block arming");
+#else
+    std::cout << "a sampled image's private block " << (GuestArena::GuestArenaWriteNoticesArmed_nid_no_patch(reinterpret_cast<std::uintptr_t>(first.data), BlockBytes) ? "is" : "is not") << " armed for write notices\n";
 #endif
     first.Fill(0x2000u);
     Sample(0x20, slot, [](std::uint32_t lane) { return 0x2000u + lane; }, "a title CPU write to a sampled image between two dispatches");

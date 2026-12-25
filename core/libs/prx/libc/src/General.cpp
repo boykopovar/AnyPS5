@@ -1443,6 +1443,13 @@ static bool WatchedWritable(std::uintptr_t address, std::uintptr_t* end) {
         return (protection & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
     }
 #endif
+#ifdef __linux__
+    auto run = *end;
+    if (GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(address, *end, &run) == (PROT_READ | PROT_WRITE)) {
+        *end = run;
+        return true;
+    }
+#endif
     std::uintptr_t trapped = 0;
     GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(address, 1,
         [](void* context, std::uintptr_t, std::uintptr_t runEnd) { *static_cast<std::uintptr_t*>(context) = runEnd; }, &trapped);
@@ -1459,10 +1466,16 @@ static bool WritableRun(std::uintptr_t address, std::uintptr_t* end) {
     *end = std::min(*end, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
     return (memory.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0 || WatchedWritable(address, end);
 #elif defined(__linux__)
-    const auto mapping = HostMapping::FindProtection(address, "GuestWritable");
-    if (!mapping) return false;
-    *end = std::min(*end, static_cast<std::uintptr_t>(mapping->end));
-    return mapping->writable || WatchedWritable(address, end);
+    for (;;) {
+        const auto opens = GuestWriteWatch::GuestWriteWatchWriteOpens_nid_no_patch();
+        const auto mapping = HostMapping::FindProtection(address, "GuestWritable");
+        if (!mapping) return false;
+        auto run = std::min(*end, static_cast<std::uintptr_t>(mapping->end));
+        const bool writable = mapping->writable || WatchedWritable(address, &run);
+        if (!writable && opens != GuestWriteWatch::GuestWriteWatchWriteOpens_nid_no_patch()) continue;
+        *end = run;
+        return writable;
+    }
 #elif defined(__APPLE__)
     mach_vm_address_t region = address;
     mach_vm_size_t size = 0;

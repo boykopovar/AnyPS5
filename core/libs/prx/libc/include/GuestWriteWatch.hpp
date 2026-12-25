@@ -39,11 +39,34 @@ bool GuestWriteWatchResolveReadTrapsLater_nid_postfix(std::uintptr_t address, st
 void GuestWriteWatchReleaseReads_nid_postfix(std::uintptr_t address, std::size_t bytes);
 void GuestWriteWatchRearmReadTraps_nid_postfix();
 std::uint64_t GuestWriteWatchReadTrapGeneration_nid_postfix();
+void GuestWriteWatchSetWriteSink_nid_no_patch(void (*sink)(std::uintptr_t begin, std::uintptr_t end) noexcept);
+bool GuestWriteWatchArmWrites_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+bool GuestWriteWatchWritesArmed_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+std::uint64_t GuestWriteWatchWriteOpens_nid_no_patch();
+bool GuestWriteWatchRetryStore_nid_no_patch(std::uintptr_t address);
+void GuestWriteWatchHoldWritable_nid_no_patch(const void* pointer, std::size_t bytes);
+void GuestWriteWatchReleaseWritable_nid_no_patch(const void* pointer, std::size_t bytes);
 bool GuestWriteWatchAwaitsReadTrap_nid_postfix(std::uint64_t thread);
 bool GuestWriteWatchBeginUntrappedAccess_nid_postfix(const void* pointer, std::size_t bytes);
 void GuestWriteWatchEndUntrappedAccess_nid_postfix(const void* pointer, std::size_t bytes);
 
 }
+
+class WritableHold {
+public:
+    WritableHold(const void* pointer, std::size_t bytes) : pointer(pointer), bytes(bytes) {
+        GuestWriteWatchHoldWritable_nid_no_patch(pointer, bytes);
+    }
+    ~WritableHold() {
+        GuestWriteWatchReleaseWritable_nid_no_patch(pointer, bytes);
+    }
+    WritableHold(const WritableHold&) = delete;
+    WritableHold& operator=(const WritableHold&) = delete;
+
+private:
+    const void* pointer;
+    std::size_t bytes;
+};
 
 }
 

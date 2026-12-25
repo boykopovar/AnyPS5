@@ -98,7 +98,12 @@ struct PushRegion {
 };
 
 bool GuestPushPages::Arm(std::uint64_t address, std::size_t bytes) {
-    return GuestArena::GuestArenaArmWriteNotices_nid_no_patch(static_cast<std::uintptr_t>(address), bytes);
+    if (GuestArena::GuestArenaArmWriteNotices_nid_no_patch(static_cast<std::uintptr_t>(address), bytes)) return true;
+#ifdef _WIN32
+    return GuestMemory::CollectWrites(address, bytes) != 0u && GuestArena::GuestArenaArmWriteNotices_nid_no_patch(static_cast<std::uintptr_t>(address), bytes);
+#else
+    return false;
+#endif
 }
 
 bool GuestPushPages::Armed(std::uint64_t address, std::size_t bytes) {

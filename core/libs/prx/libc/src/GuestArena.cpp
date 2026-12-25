@@ -1305,6 +1305,7 @@ int PosixProtection(std::uint32_t windowsProtection) {
 }
 
 void* PlaceAt(void* pointer, std::size_t bytes, std::uint32_t protection) {
+    const GuestWriteWatch::WritableHold hold(pointer, bytes);
     return mmap(pointer, bytes, PosixProtection(protection), MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
 }
 }
@@ -1409,7 +1410,7 @@ void GuestArenaSetWriteSink_nid_no_patch(void (*sink)(std::uintptr_t begin, std:
 #ifdef _WIN32
     WindowsMappings::SetWriteSink(sink);
 #else
-    static_cast<void>(sink);
+    GuestWriteWatch::GuestWriteWatchSetWriteSink_nid_no_patch(sink);
 #endif
 }
 
@@ -1417,9 +1418,7 @@ bool GuestArenaArmWriteNotices_nid_no_patch(std::uintptr_t address, std::size_t 
 #ifdef _WIN32
     return WindowsMappings::Get().ArmNotices(address, bytes);
 #else
-    static_cast<void>(address);
-    static_cast<void>(bytes);
-    return false;
+    return GuestWriteWatch::GuestWriteWatchArmWrites_nid_no_patch(address, bytes);
 #endif
 }
 
@@ -1427,9 +1426,7 @@ bool GuestArenaWriteNoticesArmed_nid_no_patch(std::uintptr_t address, std::size_
 #ifdef _WIN32
     return WindowsMappings::Get().NoticesArmed(address, bytes);
 #else
-    static_cast<void>(address);
-    static_cast<void>(bytes);
-    return false;
+    return GuestWriteWatch::GuestWriteWatchWritesArmed_nid_no_patch(address, bytes);
 #endif
 }
 

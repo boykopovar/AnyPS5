@@ -1282,6 +1282,7 @@ void ArenaForget(void* addr, size_t len) {
 
 void Unmap(void* addr, size_t len) {
 #if defined(__linux__)
+    const GuestWriteWatch::WritableHold hold(addr, len);
     ForgetFlexibleFiles(reinterpret_cast<std::uintptr_t>(addr), reinterpret_cast<std::uintptr_t>(addr) + len);
 #endif
 #if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)

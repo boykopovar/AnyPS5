@@ -1195,6 +1195,9 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
         if (!emit(PageRun{cursor, next, readable, writable})) return true;
         cursor = next;
 #else
+#if defined(__linux__)
+        const auto writeOpens = GuestWriteWatch::GuestWriteWatchWriteOpens_nid_no_patch();
+#endif
         const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
         const auto access = pages.accessSerial.load(std::memory_order_acquire);
         const auto recordRun = [&](std::uintptr_t next, bool readable, bool writable) {
@@ -1216,9 +1219,13 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
                     continue;
                 }
                 const bool readable = (query.vma_flags & PROCMAP_QUERY_VMA_READABLE) != 0;
-                const bool writable = readable && (query.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) != 0;
+                bool writable = readable && (query.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) != 0;
                 auto next = std::min<std::uintptr_t>(end, query.vma_end);
 #if defined(__linux__)
+                if (readable && !writable) {
+                    writable = readTrapped(cursor, next);
+                    if (!writable && writeOpens != GuestWriteWatch::GuestWriteWatchWriteOpens_nid_no_patch()) continue;
+                }
                 if (readable || !readTrapped(cursor, next)) recordRun(next, readable, writable);
 #else
                 recordRun(next, readable, writable);
@@ -1284,6 +1291,10 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
         }
         auto next = std::min(end, run.last);
 #if defined(__linux__)
+        if (run.readable && !run.writable) {
+            run.writable = readTrapped(cursor, next);
+            if (!run.writable && writeOpens != GuestWriteWatch::GuestWriteWatchWriteOpens_nid_no_patch()) continue;
+        }
         if (run.readable || !readTrapped(cursor, next)) recordRun(next, run.readable, run.writable);
 #else
         recordRun(next, run.readable, run.writable);

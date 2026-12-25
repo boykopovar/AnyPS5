@@ -372,15 +372,8 @@ public:
     bool ArmNotices(std::uintptr_t address, std::size_t bytes) {
         if (bytes == 0 || bytes > UINTPTR_MAX - address) return false;
         std::lock_guard lock(mutex);
-        if (!visitNoticed(address, address + bytes, [&](std::uintptr_t block) { return noticeable(block); }, [&](SharedPage& page, std::uint8_t) { return noticeable(page); })) return false;
+        if (!visitNoticed(address, address + bytes, [&](std::uintptr_t block) { return noticeable(block); }, [&](SharedPage& page, std::uint8_t mask) { return tracked(page, mask); })) return false;
         return visitNoticed(address, address + bytes, [&](std::uintptr_t block) { return armNotice(block); }, [&](SharedPage& page, std::uint8_t mask) {
-            for (const auto alias : page.aliases) {
-                auto& view = views.at(alias);
-                const auto arming = static_cast<std::uint8_t>(mask & ~view.armed);
-                if (!writable(view.protection) || arming == 0) continue;
-                protectSubpages(alias, arming, view.protection == PAGE_EXECUTE_READWRITE ? PAGE_EXECUTE_READ : PAGE_READONLY, "arm shared memory write notices", view.viewBytes);
-                view.armed |= arming;
-            }
             page.noticed |= mask;
             return true;
         });
@@ -393,10 +386,7 @@ public:
             const auto found = armedPrivate.find(block);
             return found != armedPrivate.end() && found->second.noticed;
         }, [&](SharedPage& page, std::uint8_t mask) {
-            return (page.noticed & mask) == mask && noticeable(page) && std::ranges::all_of(page.aliases, [&](const auto alias) {
-                const auto& view = views.at(alias);
-                return !writable(view.protection) || (view.armed & mask) == mask;
-            });
+            return (page.noticed & mask) == mask && tracked(page, mask);
         });
     }
 
@@ -2301,6 +2291,13 @@ private:
         return std::ranges::all_of(page.aliases, [&](const auto alias) {
             const auto& view = views.at(alias);
             return !view.resident && !view.fileBacked && view.hostWrites == 0 && view.hostImports == 0;
+        });
+    }
+
+    bool tracked(const SharedPage& page, std::uint8_t mask) const {
+        return noticeable(page) && std::ranges::all_of(page.aliases, [&](const auto alias) {
+            const auto& view = views.at(alias);
+            return !writable(view.protection) || (view.armed & mask) == mask;
         });
     }
 

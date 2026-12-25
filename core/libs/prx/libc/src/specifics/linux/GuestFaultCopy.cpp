@@ -1,5 +1,6 @@
 #if defined(__linux__) && defined(__x86_64__)
 #include "prx/libc/include/specifics/linux/GuestFaultCopy.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -198,6 +199,7 @@ bool Resume(const siginfo_t* info, void* context) {
     auto& registers = static_cast<ucontext_t*>(context)->uc_mcontext.gregs;
     const auto instruction = registers[REG_RIP];
     if (instruction != reinterpret_cast<greg_t>(GuestFaultCopyAccess) && instruction != reinterpret_cast<greg_t>(GuestFaultCopyLoad) && instruction != reinterpret_cast<greg_t>(GuestFaultCopyStore) && instruction != reinterpret_cast<greg_t>(GuestFaultCopyWordLoad) && instruction != reinterpret_cast<greg_t>(GuestFaultCopyWordStore)) return false;
+    if (GuestWriteWatch::GuestWriteWatchRetryStore_nid_no_patch(reinterpret_cast<std::uintptr_t>(info->si_addr))) return true;
     registers[REG_RIP] = reinterpret_cast<greg_t>(GuestFaultCopyResume);
     return true;
 }

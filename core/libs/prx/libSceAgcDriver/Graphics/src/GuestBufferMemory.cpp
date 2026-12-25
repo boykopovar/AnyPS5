@@ -1005,16 +1005,21 @@ const char* createHostPointerImport(const Context& context, HostImport& entry, V
         failure = VK_NOT_READY;
         return hostStoresOpen;
     }
+#elif defined(__linux__)
+    if (entry.alias == nullptr) entry.writableHold = std::make_shared<const GuestWriteWatch::WritableHold>(reinterpret_cast<const void*>(entry.base), static_cast<std::size_t>(entry.bytes));
 #endif
     void* const host = entry.alias != nullptr ? entry.alias : reinterpret_cast<void*>(entry.base);
     VkMemoryHostPointerPropertiesEXT pointer{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     if (const auto result = context.Function<PFN_vkGetMemoryHostPointerPropertiesEXT>("vkGetMemoryHostPointerPropertiesEXT")(context.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host, &pointer); result != VK_SUCCESS) {
+        entry.writableHold.reset();
         failure = result;
         return "vkGetMemoryHostPointerPropertiesEXT";
     }
     const VkImportMemoryHostPointerInfoEXT import{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, nullptr, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host};
     bool allocated = false;
-    return bindImport(context, entry, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, &import, pointer.memoryTypeBits, allocated, failure, true);
+    const char* const step = bindImport(context, entry, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, &import, pointer.memoryTypeBits, allocated, failure, true);
+    if (step != nullptr || context.driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY) entry.writableHold.reset();
+    return step;
 }
 
 #ifndef _WIN32
@@ -6208,6 +6213,9 @@ std::shared_ptr<HostImport> UnregisteredHostImport(const Context& context, std::
         cursor = reinterpret_cast<std::uint64_t>(info.BaseAddress) + info.RegionSize;
     }
 #else
+#ifdef __linux__
+    const GuestWriteWatch::WritableHold hold(reinterpret_cast<const void*>(base), static_cast<std::size_t>(end - base));
+#endif
     if (!privateAnonymousReadWrite(base, end)) return nullptr;
 #endif
     std::map<std::uint64_t, HostImport> made;
