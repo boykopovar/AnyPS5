@@ -1,6 +1,12 @@
+import io
+import os
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_conventions
@@ -39,6 +45,29 @@ class HelperTests(unittest.TestCase):
     def test_utf8_accepts_valid_utf8_and_refuses_invalid_bytes(self):
         self.assertTrue(check_conventions.utf8("ñ".encode("utf-8")))
         self.assertFalse(check_conventions.utf8(b"\xff\xfe"))
+
+    def test_summary_cell_escapes_html_and_markdown(self):
+        for text, expected in (
+                ("debt/<library>.md", "debt/&lt;library&gt;.md"),
+                ("f(__func__)", r"f(\_\_func\_\_)"),
+                ("`vector<int>` &lt;", r"\`vector&lt;int&gt;\` &amp;lt;"),
+                (r"a|b \| *p ~~q~~ [x](y)", r"a\|b \\\| \*p \~\~q\~\~ \[x\](y)"),
+                ("https://example.com/a_b.git", r"https\://example.com/a\_b.git")):
+            with self.subTest(text=text):
+                self.assertEqual(check_conventions.summary_cell(text), expected)
+
+    def test_output_escapes_the_summary_and_keeps_the_log_text(self):
+        check = SimpleNamespace(findings=[("silent-stub", "core/a.cpp", 3, "vector<int>")])
+        log = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            summary = Path(directory) / "summary.md"
+            with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}), redirect_stdout(log):
+                self.assertEqual(check_conventions.output(check, "example/repo"), 1)
+            row = summary.read_text(encoding="utf-8").splitlines()[2]
+        self.assertIn("docs/dev/debt/&lt;library&gt;.md", row)
+        self.assertIn("vector&lt;int&gt;", row)
+        self.assertIn("docs/dev/debt/<library>.md", log.getvalue())
+        self.assertIn("vector<int>", log.getvalue())
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -38,10 +39,13 @@ static void Check(const String& string, bool engaged, std::uint32_t value) {
     Require(storage.before == 0x12345678 && storage.after == 0x87654321);
     const auto* bytes = reinterpret_cast<const unsigned char*>(&storage.result);
     Require(bytes[0] == static_cast<unsigned char>(engaged));
+    for (std::size_t index = 1; index < 4; ++index) Require(bytes[index] == 0xa5);
     if (engaged) {
         std::uint32_t actual;
         std::memcpy(&actual, bytes + 4, sizeof(actual));
         Require(actual == value);
+    } else {
+        for (std::size_t index = 4; index < sizeof(storage.result); ++index) Require(bytes[index] == 0xa5);
     }
 }
 
