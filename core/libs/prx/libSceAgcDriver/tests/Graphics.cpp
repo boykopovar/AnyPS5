@@ -4055,8 +4055,44 @@ void DepthBoundsBiasTests() {
     lineContext.limits.lineWidthRange[1] = 1.0f;
     lineContext.limits.lineWidthGranularity = 0.0f;
     expectFailure([&] { AgcDriver::Graphics::ValidateLineWidth(lineContext, 2.0f); }, "is outside the range");
+    AgcDriver::Graphics::Context primitiveContext{};
+    Require(AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 4.0f) == 1.0f, "a device without wideLines did not draw one-pixel lines");
+    primitiveContext.wideLines = true;
+    primitiveContext.limits.lineWidthRange[0] = 1.0f;
+    primitiveContext.limits.lineWidthRange[1] = 8.0f;
+    primitiveContext.limits.lineWidthGranularity = 0.5f;
+    Require(AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 4.0f) == 4.0f && AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 4.125f) == 4.0f, "a line width was not drawn at the nearest supported step");
+    Require(AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 0.0f) == 1.0f && AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 20.0f) == 8.0f, "a line width outside the device's range was not clamped");
+    primitiveContext.limits.lineWidthRange[1] = 7.3f;
+    for (const auto width : {7.0f, 7.3f, 20.0f}) {
+        const auto drawn = AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, width);
+        Require(drawn == 7.0f, "a line width was drawn past the last whole step of the device's range");
+        AgcDriver::Graphics::ValidateLineWidth(primitiveContext, drawn);
+    }
+    primitiveContext.limits.lineWidthRange[1] = 1.3f;
+    primitiveContext.limits.lineWidthGranularity = 0.1f;
+    AgcDriver::Graphics::ValidateLineWidth(primitiveContext, AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 4.0f));
+    primitiveContext.limits.lineWidthGranularity = 0.0f;
+    Require(AgcDriver::Graphics::LinePrimitiveWidth(primitiveContext, 4.0f) == 1.0f, "a device with one line width did not draw it");
     queue.context[0x282] = 0u;
     expectFailure([&] { polygonMode(0x128u); }, "a line polygon mode with a zero line width");
+    queue.context[0x282] = 0x20u;
+    queue.context[0x205] = 0u;
+    Require(AgcDriver::Graphics::DecodeState(queue).lineWidth == 1.0f, "PA_SU_LINE_CNTL changed the line width of filled triangles");
+    for (const auto primitive : {2u, 3u}) {
+        queue.userConfig[0x242] = primitive;
+        Require(AgcDriver::Graphics::DecodeState(queue).lineWidth == 4.0f, "a line list or strip was not drawn at the PA_SU_LINE_CNTL width");
+    }
+    AgcDriver::Graphics::State geometryLines{};
+    geometryLines.stages.path = AgcDriver::Graphics::ShaderPath::TessellationGeometry;
+    geometryLines.stages.tessellationGeometry.emplace().outputPrimitiveSize = 2u;
+    geometryLines.lineWidth = 4.0f;
+    for (const auto mode : {VK_POLYGON_MODE_FILL, VK_POLYGON_MODE_LINE, VK_POLYGON_MODE_POINT}) {
+        geometryLines.polygonMode = mode;
+        Require(AgcDriver::Graphics::DrawsLinePrimitives(geometryLines), "the polygon mode changed how lines of a tessellated geometry stage are drawn");
+    }
+    const auto capturePass = AgcDriver::Graphics::TessellationCapturePass(geometryLines);
+    Require(capturePass.rasterizerDiscard && !capturePass.stages.tessellationGeometry && capturePass.lineWidth == 1.0f && geometryLines.lineWidth == 4.0f, "the discarded pass before a tessellated geometry stage kept the line width");
     queue.context[0x282] = 8u;
     queue.userConfig[0x242] = 2;
     Require(polygonMode(0x8u) == VK_POLYGON_MODE_FILL, "a line list took the point polygon mode of its triangles");
@@ -6875,6 +6911,10 @@ void AlphaToCoverageTargetTests(AgcDriver::QueueState queue) {
     for (const auto format : {1u, 2u, 3u, 4u, 5u, 9u, 10u, 11u, 12u, 14u}) {
         select(format, 4, 0);
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage into an unsigned integer MRT0 target");
+    }
+    for (const auto format : {11u, 14u}) {
+        select(format, 5, 0);
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage into a signed integer MRT0 target");
     }
     for (const auto swap : {0u, 1u, 2u, 3u}) {
         select(4, 5, swap);
@@ -14553,6 +14593,12 @@ void uintTargetTests() {
 
 void sintTargetTests() {
     using ShaderRecompiler::ColorExportPacking;
+    for (const auto& [format, vkFormat, bytes] : {std::tuple{11u, VK_FORMAT_R32G32_SINT, 8u}, std::tuple{14u, VK_FORMAT_R32G32B32A32_SINT, 16u}}) {
+        auto wide = makeState();
+        wide.context[0x31c] = (wide.context.at(0x31c) & ~0x1f7cu) | (format << 2u) | (5u << 8u);
+        const auto decoded = AgcDriver::Graphics::DecodeState(wide).color;
+        Require(decoded.format == vkFormat && decoded.elementBytes == bytes && decoded.packing == ColorExportPacking::Sint, "a two or four channel 32-bit SINT target did not get the signed integer export packing");
+    }
     auto queue = makeState();
     queue.context[0x31c] = (queue.context.at(0x31c) & ~0x1f7cu) | (4u << 2u) | (5u << 8u);
     queue.context[0x1e0] = 1u << 30u;
