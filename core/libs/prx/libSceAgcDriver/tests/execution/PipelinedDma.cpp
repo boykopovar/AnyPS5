@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/Shutdown.hpp"
@@ -256,6 +257,31 @@ int main() {
             check(AgcDriver::DriverDetail::DriverTestAccess::CaptureChanged(address, captured), "a CPU write beside the queued bytes of a capture was not noticed");
             gate.release->store(true, std::memory_order_release);
             AgcDriverWaitIdle_nid_postfix();
+        }
+
+        {
+            static constexpr std::uint32_t clearedWord = 0u;
+            static constexpr std::uint32_t expandedWord = 0xfffc000fu;
+            alignas(256) static std::array<std::uint32_t, 8192> htile{};
+            htile.fill(clearedWord);
+            elsewhere.fill(0x55u);
+            const auto htileAddress = reinterpret_cast<std::uint64_t>(htile.data());
+            AgcDriver::Graphics::State draw{};
+            draw.depth = AgcDriver::Graphics::DepthTarget{0x300000000ull, 0, {64, 64}, VK_FORMAT_D32_SFLOAT, 1.0f, 0, htileAddress};
+            Gate gate;
+            DrawPipeline::Queue0().Enqueue([release = gate.release] {
+                while (!release->load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                htile.fill(expandedWord);
+            }, DrawWriteRanges(draw, {}, true));
+            words.clear();
+            Append(words, DmaData(false, htileAddress, 0, other, sizeof(elsewhere)));
+            Submit(words);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (DrawPipeline::Queue0().Outstanding() < 2 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            check(DrawPipeline::Queue0().Outstanding() >= 2, "the HTILE copy was not queued behind the depth draw");
+            gate.release->store(true, std::memory_order_release);
+            AgcDriverWaitIdle_nid_postfix();
+            check(std::ranges::all_of(elsewhere, [](std::uint32_t word) { return word == expandedWord; }), "a copy of the HTILE behind a queued depth draw landed the words from before the draw");
         }
 
         {
