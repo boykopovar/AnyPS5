@@ -761,7 +761,7 @@ void VideoOutDriver::triggerEvents(VideoOutConfig& cfg, int eventKind, void* tri
 }
 
 bool VideoOutDriver::SupportsHighFrameRate() {
-    return GetDisplayRefreshRate() >= 120;
+    return GetDisplayRefreshRate() >= VIDEO_OUT_HIGH_FRAME_RATE_DISPLAY_HZ;
 }
 
 int VideoOutDriver::GetDisplayRefreshRate() {
