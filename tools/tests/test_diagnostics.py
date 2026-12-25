@@ -360,6 +360,48 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(len(self.cli("findings", path, "--severity", "high")["findings"]), 1)
         self.assertTrue(self.cli("compare", FIXTURES / "stop-none.json", path)["comparisons"][0]["new"])
 
+    def test_sanitized_comparison_names_its_findings(self):
+        for name, subject in (("stop-crash.json", "stop/crash"),
+                              ("stop-missing-function.json", "missing/libSceNpTrophy!sceNpTrophyCreateContext")):
+            pair = [FIXTURES / "stop-none.json", FIXTURES / name]
+            for files, key in ((pair, "new"), (pair[::-1], "no_longer_observed")):
+                plain, clean = (self.cli("compare", *files, *flags)["comparisons"][0][key] for flags in ((), ("--sanitize",)))
+                self.assertIn(subject, plain)
+                self.assertEqual(clean, plain)
+
+    def test_sanitize_keeps_guest_names_and_masks_private_text(self):
+        for value in ("sceUserServiceInitialize", "sceNpAuthGetIdTokenV3", "_sceKernelAddUserEvent", "libSceUserService",
+                      "libSceUserService.guest.prx", "libSceHttp2.sprx", "libSceHttp2!sceHttp2SetCookieBox",
+                      "?!sceUserServiceGetEvent", "Called libSceHttp2 sceHttp2SetCookieBox, which is not implemented."):
+            self.assertEqual(engine.sanitize([value]), [value])
+        for value in ("user_name", "libby_user_token", "libsecret_token.prx", "Zsecret_token", "sce_user_token",
+                      "sceUserServiceInitialize password=private", "tools/user_alice.py"):
+            self.assertEqual(engine.sanitize(value), "[redacted]")
+        self.assertEqual(engine.sanitize("core/libs/prx/libSceNet/Export.cpp:12"), "core/libs/prx/libSceNet/Export.cpp:12")
+        for value, clean in (({"file": "audio/alice.wav"}, {"file": "audio[redacted]"}),
+                             ({"artifact": "sceUserAlice", "subject": "sceUserServiceInitialize"},
+                              {"artifact": "[redacted]", "subject": "sceUserServiceInitialize"}),
+                             ({"baseline": "sceUserAlice", "candidate": "trace.json"}, {"baseline": "[redacted]", "candidate": "trace.json"}),
+                             ({"comparability": "custom", "new": [1]}, {"comparability": "custom", "new": [1]}),
+                             ({"comparability": "custom", "new": ["audio/alice.wav"]}, {"comparability": "custom", "new": ["audio[redacted]"]}),
+                             ({"comparisons": [{"new": ["audio/alice.wav"]}]}, {"comparisons": [{"new": ["audio[redacted]"]}]})):
+            self.assertEqual(engine.sanitize({"additional": value}), {"additional": clean})
+        for row, clean in (({"new": ["audio/a"]}, {"new": ["audio/a"]}), ("audio/a", "audio[redacted]"),
+                           ({"new": ["audio/a", 1], "no_longer_observed": None}, {"new": ["audio[redacted]", 1], "no_longer_observed": None})):
+            self.assertEqual(engine.sanitize({"comparisons": [row]}), {"comparisons": [clean]})
+
+    def test_sanitize_splits_the_category_of_comparison_findings_only_once(self):
+        def compared(finding):
+            return engine.sanitize({"comparisons": [{"comparability": "unverified", "new": [finding],
+                                                     "no_longer_observed": []}]})["comparisons"][0]["new"][0]
+        for value in ("missing/?!sceUserServiceGetEvent", "loss/Dropped events"):
+            self.assertEqual(compared(value), value)
+        for value in ("missing//home/private/file", "stop/password=private", "audio//Users/private", "stop/C:\\Users\\private"):
+            self.assertRegex(compared(value), r"^(?:missing|stop|audio)/\[redacted\]$")
+        self.assertEqual(compared("stop/" * 5000 + "crash"), "stop/stop[redacted]")
+        self.assertEqual(compared("stop/" + "a" * 1000000), "stop/" + "a" * 1000000)
+        self.assertEqual(engine.sanitize("written by alice.b+c@example.com today"), "written by [redacted]")
+
     def test_summary_findings_keep_most_called_functions(self):
         data = json.loads((FIXTURES / "stop-missing-function.json").read_text(encoding="utf8"))
         data["missing"]["functions"] = [
