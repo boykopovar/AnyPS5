@@ -10,6 +10,7 @@
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include "SpirvBackend/SpirvOptimizer.hpp"
 #include <spirv/unified1/spirv.hpp>
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -509,6 +510,82 @@ void requireSpannedWorkgroupLimits() {
     require(barriers == 0u, "spanned workgroup limits: a two-wave workgroup on an 8-lane host that does not span its waves got a workgroup barrier for wave LDS ordering");
 }
 
+std::string spannedFlatLdsBranchFailure(bool stores) {
+    const std::uint32_t access = stores ? 0xdc700000u : 0xdcc80000u;
+    const std::array<std::uint32_t, 17> code{
+        0xf4200200u, 0xfa000000u, 0x34020082u, 0xbe9604ebu, 0x7e040301u, 0x7e060217u,
+        0xbf068008u, 0xbf850002u, access, 0x007d0002u,
+        0xdc300000u, 0x057d0002u, 0xbf8c0000u, 0xe0701000u, 0x80000501u, 0xbf810000u, 0xbf9f0000u
+    };
+    const std::array<std::uint32_t, 4> userData{0x10000000u, 0u, 256u, 0x31016facu};
+    const std::array<std::string_view, 3> extensions{"SPV_KHR_storage_buffer_storage_class", "SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
+    const std::array<std::uint32_t, 9> capabilities{spv::CapabilityShader, spv::CapabilityInt64, spv::CapabilityInt8, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformVote};
+    RecompileRequest request{};
+    request.shader = {ShaderStage::Compute, 0x20000u, code, 0, {}};
+    request.context.waveSize = 64;
+    request.context.userDataBaseRegister = 0;
+    request.context.userData = userData;
+    request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 64u, {false, false, false}, false, 1u};
+    request.target.vulkanVersion = 0x00403000u;
+    request.target.spirvVersion = 0x00010600u;
+    request.target.subgroupSize = 32;
+    request.target.spannedWaves = true;
+    request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
+    request.target.supportedCapabilities = capabilities;
+    request.target.supportedExtensions = extensions;
+    request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
+    request.target.maxWorkgroupInvocations = 1024;
+    request.target.maxWorkgroupSharedMemoryBytes = 49152;
+    request.layout = {0, 0, 0, 128};
+    request.useCache = false;
+    const auto result = Recompile(request);
+    if (!result.fullSubgroups) return "the program did not span its wave";
+    const auto words = result.spirv.Words();
+    std::unordered_map<std::uint32_t, std::size_t> definitions;
+    std::unordered_map<std::uint32_t, std::uint32_t> constants;
+    std::unordered_set<std::uint32_t> workgroupVariables;
+    std::vector<std::uint32_t> conditions;
+    bool workgroupBarrier = false;
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto length = words[cursor] >> spv::WordCountShift;
+        require(length != 0u && length <= words.size() - cursor, "truncated SPIR-V instruction");
+        const auto op = static_cast<spv::Op>(words[cursor] & spv::OpCodeMask);
+        bool hasResult = false;
+        bool hasType = false;
+        spv::HasResultAndType(op, &hasResult, &hasType);
+        if (hasResult && hasType) definitions.emplace(words[cursor + 2u], cursor);
+        if (op == spv::OpConstant && length == 4u) constants.emplace(words[cursor + 2u], words[cursor + 3u]);
+        if (op == spv::OpVariable && words[cursor + 3u] == spv::StorageClassWorkgroup) workgroupVariables.insert(words[cursor + 2u]);
+        if (op == spv::OpControlBarrier && constants.contains(words[cursor + 1u]) && constants.at(words[cursor + 1u]) == spv::ScopeWorkgroup) workgroupBarrier = true;
+        if (op == spv::OpBranchConditional) conditions.push_back(words[cursor + 1u]);
+        cursor += length;
+    }
+    if (!workgroupBarrier) return "the program has no workgroup barrier";
+    for (const auto condition : conditions) {
+        std::vector<std::uint32_t> pending{condition};
+        std::unordered_set<std::uint32_t> visited;
+        while (!pending.empty()) {
+            const auto id = pending.back();
+            pending.pop_back();
+            const auto found = definitions.find(id);
+            if (found == definitions.end() || !visited.insert(id).second) continue;
+            const auto op = words[found->second] & spv::OpCodeMask;
+            if (op == spv::OpGroupNonUniformBallot || workgroupVariables.contains(id)) return {};
+            const auto length = static_cast<std::size_t>(words[found->second] >> spv::WordCountShift);
+            const auto operands = op == spv::OpCompositeExtract || op == spv::OpLoad ? std::min<std::size_t>(length, 4u) : length;
+            for (std::size_t operand = 3u; operand < operands; ++operand) pending.push_back(words[found->second + operand]);
+        }
+    }
+    return "no branch condition comes from a wave ballot";
+}
+
+void requireFlatOnlyLdsUniformBranches() {
+    for (const bool stores : {true, false}) {
+        const auto failure = spannedFlatLdsBranchFailure(stores);
+        require(failure.empty(), std::string("a spanned Wave64 program that writes LDS only through ") + (stores ? "flat_store_dword" : "flat_atomic_add") + " in a scalar branch on a loaded value: " + failure);
+    }
+}
+
 void requireVertexClassesInModuleKey() {
     CompiledShaderArtifact artifact{};
     artifact.variantId = 0x7665727465780001ull;
@@ -627,6 +704,7 @@ int main() {
         requireNanPropagateAndRegionBudget();
         requireRegionSourceFromEarlierRegion();
         requireSpannedWorkgroupLimits();
+        requireFlatOnlyLdsUniformBranches();
         requireVertexClassesInModuleKey();
         requirePixelLdsBufferDeclaresVariablesFirst();
         constexpr std::array<std::uint32_t, 2> zeroOffsetBranch{0xbf840000u, 0xbf810000u};

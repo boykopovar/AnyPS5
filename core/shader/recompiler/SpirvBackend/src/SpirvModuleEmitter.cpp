@@ -2072,7 +2072,8 @@ void EmitProgram(SpirvEmitterState& state) {
             if (!state.spannedWave || hasBarrierOrWave) continue;
             for (const IrValue* inst : block->Instructions()) {
                 const auto op = inst->Opcode();
-                if (op == IrOpcode::Barrier || op == IrOpcode::ReadFirstLane || op == IrOpcode::ReadLane || op == IrOpcode::Ballot || op == IrOpcode::SwizzleU32 || SharedAccessOf(op) != SharedAccess::None) {
+                if (op == IrOpcode::Barrier || op == IrOpcode::ReadFirstLane || op == IrOpcode::ReadLane || op == IrOpcode::Ballot || op == IrOpcode::SwizzleU32 || SharedAccessOf(op) != SharedAccess::None ||
+                    (state.waveLdsScope == spv::ScopeWorkgroup && WaveLdsAccessOf(state, *inst) != SharedAccess::None)) {
                     hasBarrierOrWave = true;
                     break;
                 }
