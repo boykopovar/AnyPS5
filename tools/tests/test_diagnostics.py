@@ -169,6 +169,25 @@ class DiagnosticsTests(unittest.TestCase):
         plain.unlink()
         self.assertEqual(trace_item(exact)["performance"]["frames"], 3)
 
+    def test_single_trace_summary_compression_alias(self):
+        path = self.folder / "aps5-summary.jsonl"
+        plain = self.trace.with_suffix("")
+        plain.write_bytes(gzip.decompress(self.trace.read_bytes()))
+        self.trace.unlink()
+
+        def trace_item(*rows, code=0):
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf8")
+            return self.cli("analyze", plain, code=code)["artifacts"][0]
+
+        item = trace_item(SUMMARY)
+        self.assertEqual(item["metadata"]["summary"], SUMMARY)
+        self.assertEqual(item["performance"]["frames"], 3)
+        exact = dict(SUMMARY, trace=plain.name, commit="exact")
+        self.assertEqual(trace_item(exact, SUMMARY)["metadata"]["summary"], exact)
+        self.assertIsNone(trace_item(SUMMARY, SUMMARY, code=7)["metadata"]["summary"])
+        self.trace.write_bytes(gzip.compress(plain.read_bytes()))
+        self.assertIsNone(trace_item(SUMMARY)["metadata"]["summary"])
+
     def test_read_limit(self):
         import tracemalloc
         tracemalloc.start()

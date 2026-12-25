@@ -541,8 +541,10 @@ def analyze_capture(path, options):
                         try:
                             if companion.stat().st_size > 4194304:
                                 raise ValueError("oversized companion")
-                            matches = [r for r in digest.load_summary_lines(companion, max_bytes=4194304)
-                                       if r.get("trace") == file.name and "window" in r]
+                            records = [r for r in digest.load_summary_lines(companion, max_bytes=4194304) if "window" in r]
+                            matches = [r for r in records if r.get("trace") == file.name]
+                            if not matches and alternate and not file.with_name(alternate).exists():
+                                matches = [r for r in records if r.get("trace") == alternate]
                             if len(matches) == 1:
                                 performance.check_finite_json(matches[0])
                                 performance.validate(matches[0])
