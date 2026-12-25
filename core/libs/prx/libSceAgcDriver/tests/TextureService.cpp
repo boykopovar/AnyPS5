@@ -1431,6 +1431,21 @@ void keepRecentTests(const Device& device) {
     std::cout << "keep recent: 10 of 16 entries evicted over the budget at the first idle present without the switch and at the second with it, then missed once and exact again\n";
 }
 
+struct ArmedBlocks {
+    ArmedBlocks() {
+#ifdef _WIN32
+        GuestArena::GuestArenaSetArmGate_nid_no_patch(+[] { return true; });
+#endif
+    }
+    ~ArmedBlocks() {
+#ifdef _WIN32
+        GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
+#endif
+    }
+    ArmedBlocks(const ArmedBlocks&) = delete;
+    ArmedBlocks& operator=(const ArmedBlocks&) = delete;
+};
+
 struct GuestBlock {
     static constexpr std::uint32_t Surfaces = 8u;
     static constexpr std::uint32_t SurfaceSide = 128u;
@@ -1929,8 +1944,10 @@ void driverLateBindingTests(const Device& device) {
     if (primed.convertedEntries == 0u) {
         AgcDriver::Graphics::GuestBindlessMemory pages;
         Require(primed.oldPerUse == 1u, "a DCC entry was neither converted nor counted as per-use: old " + std::to_string(primed.oldEntries) + " (per-use " + std::to_string(primed.oldPerUse) + ", shared " + std::to_string(primed.oldShared) + ", other " + std::to_string(primed.oldOther) + "), arms " + std::to_string(primed.armed) + ", surface armed " + std::to_string(pages.Armed(block.Surface(0u), GuestBlock::SurfaceBytes)) + ", keys armed " + std::to_string(pages.Armed(keys, keyBytes)));
+        AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+        Require(service.Totals().refreshed > primed.refreshed, "a DCC entry whose pages are not trapped was not refreshed by the next serve");
         recorder.Sync();
-        std::cout << "driver late binding: skipped, the DCC entry's pages cannot be trapped here\n";
+        std::cout << "driver late binding: the DCC entry's pages are not trapped and every serve refreshes it\n";
         return;
     }
     Require(primed.convertedEntries == 1u && primed.oldPerUse == 0u, "a DCC entry was not classified as converted");
@@ -3079,10 +3096,7 @@ void lateBindingTests(const Device& device) {
     Require((afterBurst.noticesFiltered - beforeBurst.noticesFiltered) + (afterBurst.noticesBeside - beforeBurst.noticesBeside) >= perImage, "a burst of notices over one block re-proved or skipped the unchanged entries of the neighbouring surface: " + std::to_string(afterBurst.noticesFiltered - beforeBurst.noticesFiltered));
 
     const auto beforeStore = service.Totals();
-    {
-        const AgcDriver::PushChannel::StoreBack storing(fixture.resolver->Owner(40u));
-        AgcDriver::PushChannel::Notify(fixture.resolver->Surface(40u), fixture.resolver->Surface(40u) + TextureService::PageBytes, AgcDriver::PushNotice::Driver);
-    }
+    AgcDriver::PushChannel::NoteProducerWrite(fixture.resolver->Surface(40u), fixture.resolver->Surface(40u) + TextureService::PageBytes, fixture.resolver->Owner(40u), AgcDriver::PushNotice::Driver);
     service.Serve(served, recorder);
     const auto afterStore = service.Totals();
     Require(afterStore.reproved == beforeStore.reproved && afterStore.noticesFollowed - beforeStore.noticesFollowed == perImage, "a driver store-back of the image an entry views re-proved the entry");
@@ -3094,7 +3108,7 @@ void lateBindingTests(const Device& device) {
     service.Serve(served, recorder);
     Require(service.Totals().reproved - afterStore.reproved == perImage, "a driver store outside a store-back did not re-prove the entries over it");
     const auto beforeDevice = service.Totals();
-    AgcDriver::PushChannel::Notify(fixture.resolver->Surface(41u), fixture.resolver->Surface(41u) + TextureService::PageBytes, AgcDriver::PushNotice::Device);
+    AgcDriver::PushChannel::NoteProducerWrite(fixture.resolver->Surface(41u), fixture.resolver->Surface(41u) + TextureService::PageBytes, nullptr);
     service.Serve(served, recorder);
     Require(service.Totals().reproved - beforeDevice.reproved == perImage, "a device notice without a producer over unchanged memory did not re-prove the entries over it");
 
@@ -3160,6 +3174,10 @@ void lateBindingOldTests(const Device& device) {
     options.worker = false;
     options.lateBinding = true;
     Fixture untrapped(device);
+    constexpr std::uint32_t Converted = 5u;
+    constexpr std::uint32_t Followed = 40u;
+    untrapped.resolver->converted = {Converted};
+    untrapped.resolver->follows = {Followed};
     Recorder second(untrapped.context, device.Timeline());
     second.Activate();
     untrapped.memory->armable = false;
@@ -3174,7 +3192,19 @@ void lateBindingOldTests(const Device& device) {
     old.Serve(oldServed, second);
     const auto afterWrite = old.Totals();
     Require(afterWrite.oldChecked > oldTotals.oldChecked && afterWrite.servedStale > oldTotals.servedStale, "a title write to a surface that could not be armed was not found by the next serve");
-    std::cout << "late binding: entries whose surface could not be armed keep the old per-serve check\n";
+    const auto perImage = Fixture::Records / DistinctImages;
+    Require(afterWrite.oldPerUse == perImage && afterWrite.refreshed - oldTotals.refreshed == perImage, "converted entries whose surface could not be armed were not refreshed by every serve: " + std::to_string(afterWrite.refreshed - oldTotals.refreshed));
+    const auto write = [&](std::uint32_t image, std::uint32_t producer) {
+        AgcDriver::PushChannel::NoteProducerWrite(untrapped.resolver->Surface(image), untrapped.resolver->Surface(image) + TextureService::PageBytes, untrapped.resolver->Owner(producer));
+    };
+    write(Followed, Followed);
+    write(Followed + 1u, Followed);
+    old.Serve(oldServed, second);
+    const auto afterDevice = old.Totals();
+    Require(afterDevice.reproved - afterWrite.reproved == perImage && afterDevice.noticesFollowed - afterWrite.noticesFollowed == perImage, "a GPU write into another image over a surface that could not be armed did not re-prove its entries once: " + std::to_string(afterDevice.reproved - afterWrite.reproved));
+    old.Serve(oldServed, second);
+    Require(old.Totals().reproved == afterDevice.reproved, "a serve after a followed GPU write re-proved entries whose surface could not be armed");
+    std::cout << "late binding: entries whose surface could not be armed keep the per-serve check, re-run their conversion every serve and are re-proved by a GPU write into another image\n";
 }
 
 void lateBindingHandOverTests(const Device& device) {
@@ -3289,8 +3319,12 @@ int main(int argc, char** argv) {
         }
         if (mode == "--driver") {
             driverTests(*device);
-            neighbourNoticeTests(*device);
             driverLateBindingTests(*device);
+            {
+                const ArmedBlocks armed;
+                neighbourNoticeTests(*device);
+                driverLateBindingTests(*device);
+            }
             gpuConvertedSamplingTests(*device);
             orderedRefreshTests(*device);
             composedRefreshTests(*device);

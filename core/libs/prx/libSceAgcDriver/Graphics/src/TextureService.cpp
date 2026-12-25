@@ -99,10 +99,6 @@ std::string NormalizedReason(std::string_view reason) {
     return normalized;
 }
 
-bool RefreshedEachServe(const BindlessResolution& resolution) {
-    return resolution.perUse && !resolution.converted;
-}
-
 bool KeyMatchesUse(const DeviceImageKeys::Key& key, const BindlessUse& use) {
     const auto interfaceId = static_cast<std::uint64_t>(key[Abi::InterfaceWord]) | (static_cast<std::uint64_t>(key[Abi::InterfaceWord + 1u]) << 32u);
     if (interfaceId != use.interfaceId || key[Abi::SamplerClassWord] != use.samplerClass) return false;
@@ -607,8 +603,7 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
     decltype(owners) stagedOwners;
     if (resolution.owner != nullptr) stagedOwners.try_emplace(resolution.owner.get());
     decltype(perUseKeys) stagedPerUse;
-    if (RefreshedEachServe(resolution)) stagedPerUse.insert(key);
-    const auto binding = classify(resolution);
+    if (resolution.perUse) stagedPerUse.insert(key);
     auto value = resolution.value;
     value.slot = acquireImage(resolution.view, resolution.layout, recorder, lock);
     try {
@@ -636,11 +631,12 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
         }
     }
     const auto placed = entries.insert(std::move(entry)).position;
+    const auto binding = classify(resolution);
     placed->second = Entry{value, std::move(resolution), lastUsed, frame, binding, false};
     index(placed->first, placed->second);
     countBinding(placed->second, true);
     if (binding == Binding::Old) ++surfaceEpoch;
-    if (!stagedPerUse.empty() && perUseKeys.insert(stagedPerUse.extract(stagedPerUse.begin())).inserted) ++perUseEpoch;
+    if (!stagedPerUse.empty() && binding == Binding::Old && perUseKeys.insert(stagedPerUse.extract(stagedPerUse.begin())).inserted) ++perUseEpoch;
 }
 
 BindlessResolution TextureService::take(const DeviceImageKeys::Key& key) {
@@ -717,21 +713,21 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         kept.converted = fresh.converted;
         kept.dcc = fresh.dcc;
         kept.follows = fresh.follows;
-        const bool refreshed = RefreshedEachServe(kept);
         unindex(found->first, found->second);
         kept.inputAddress = fresh.inputAddress;
         kept.inputBytes = fresh.inputBytes;
         kept.inputGeneration = fresh.inputGeneration;
         index(found->first, found->second);
+        rebind(found->first, found->second);
+        const bool refreshed = kept.perUse && found->second.binding == Binding::Old;
         if (!refreshed && perUseKeys.erase(key) != 0u) ++perUseEpoch;
         else if (refreshed && perUseKeys.insert(key).second) ++perUseEpoch;
-        rebind(found->first, found->second);
         return;
     }
     decltype(owners) stagedOwners;
     if (fresh.owner != nullptr) stagedOwners.try_emplace(fresh.owner.get());
     decltype(perUseKeys) stagedPerUse;
-    if (RefreshedEachServe(fresh)) stagedPerUse.insert(key);
+    if (fresh.perUse) stagedPerUse.insert(key);
     if (found->second.resolution.owner != nullptr)
         Require(recorder.KeepWithOutstanding(found->second.resolution.owner), "could not retain an outstanding bindless image");
     if (found->second.resolution.samplerOwner != nullptr)
@@ -781,15 +777,15 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         }
     }
     if (refusal.empty()) permanentRefusals.erase(key);
+    const auto binding = classify(fresh);
     unindex(found->first, found->second);
     countBinding(found->second, false);
     auto old = std::move(found->second.resolution);
-    const auto binding = classify(fresh);
     found->second = Entry{value, std::move(fresh), lastUsed, found->second.createdFrame, binding, false};
     index(found->first, found->second);
     countBinding(found->second, true);
     ++surfaceEpoch;
-    if (!stagedPerUse.empty()) {
+    if (!stagedPerUse.empty() && binding == Binding::Old) {
         if (perUseKeys.insert(stagedPerUse.extract(stagedPerUse.begin())).inserted) ++perUseEpoch;
     } else if (perUseKeys.erase(key) != 0u) {
         ++perUseEpoch;
@@ -1560,7 +1556,7 @@ void TextureService::AfterPresentWait(Recorder& recorder, std::uint64_t waitedNa
 }
 
 TextureService::Binding TextureService::classify(const BindlessResolution& resolution) {
-    if (notices == nullptr || resolution.owner == nullptr || resolution.bytes == 0u || RefreshedEachServe(resolution)) return Binding::Old;
+    if (notices == nullptr || resolution.owner == nullptr || resolution.bytes == 0u || (resolution.perUse && !resolution.converted)) return Binding::Old;
     const auto binding = resolution.converted ? Binding::Converted : resolution.follows != nullptr ? Binding::Follows : Binding::Snapshot;
     const auto covered = [&](std::uint64_t address, std::uint64_t bytes) {
         return bytes == 0u || notices->Cover(*memory, address, address + bytes) == PushCoverage::Trapped;
@@ -1580,7 +1576,7 @@ void TextureService::armFor(std::uint64_t address, std::uint64_t bytes) {
 }
 
 void TextureService::index(const DeviceImageKeys::Key& key, const Entry& entry) {
-    if (entry.binding == Binding::Old || notices == nullptr) return;
+    if (notices == nullptr || entry.resolution.owner == nullptr) return;
     const auto add = [&](std::uint64_t begin, std::uint64_t bytes) {
         if (bytes == 0u) return;
         notices->Hold(begin, begin + bytes);
@@ -1591,7 +1587,7 @@ void TextureService::index(const DeviceImageKeys::Key& key, const Entry& entry) 
 }
 
 void TextureService::unindex(const DeviceImageKeys::Key& key, const Entry& entry) {
-    if (entry.binding == Binding::Old) return;
+    if (notices == nullptr || entry.resolution.owner == nullptr) return;
     const auto remove = [&](std::uint64_t begin, std::uint64_t bytes) {
         if (bytes == 0u) return;
         byBlock.Remove(begin, begin + bytes, &key);
@@ -1611,7 +1607,7 @@ void TextureService::countBinding(const Entry& entry, bool add) {
 #else
         const bool shared = false;
 #endif
-        auto* reason = RefreshedEachServe(resolution) ? &totals.oldPerUse : shared ? &totals.oldShared : &totals.oldOther;
+        auto* reason = resolution.perUse ? &totals.oldPerUse : shared ? &totals.oldShared : &totals.oldOther;
         *reason = add ? *reason + 1u : *reason - std::min<std::uint64_t>(*reason, 1u);
     }
     if (entry.binding == Binding::Follows) counter = &totals.followEntries;
@@ -1682,7 +1678,7 @@ void TextureService::drainNotices() {
         };
         byBlock.ForBlock(block, [&](const DeviceImageKeys::Key& key) {
             auto entry = entries.find(key);
-            if (entry == entries.end() || entry->second.dirty) return;
+            if (entry == entries.end() || entry->second.dirty || entry->second.binding == Binding::Old) return;
             const auto& resolution = entry->second.resolution;
             if (!written(resolution.address, resolution.bytes) && !written(resolution.inputAddress, resolution.inputBytes)) {
                 ++totals.noticesBeside;

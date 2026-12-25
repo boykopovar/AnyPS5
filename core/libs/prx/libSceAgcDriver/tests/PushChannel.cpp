@@ -147,11 +147,21 @@ void coverageTests() {
 
 void trackerNoticeTests() {
     PushSubscription subscription;
-    alignas(4096) static std::array<std::byte, 2u * Block> memory{};
-    const auto address = (reinterpret_cast<std::uintptr_t>(memory.data()) + Block - 1u) & ~(Block - 1u);
+    constexpr std::uint32_t guestReadWrite = 0x04u;
+    auto* const memory = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(Block, Block));
+    Require(memory != nullptr, "cannot allocate guest memory for the tracker notices");
+    GuestArena::GuestArenaCommit_nid_postfix(memory, Block, guestReadWrite, Block);
+    const auto address = reinterpret_cast<std::uintptr_t>(memory);
+#ifndef _WIN32
+    if (AgcDriver::GuestMemory::CollectWrites(address, Block) == 0u) {
+        std::cout << "tracker notices: guest memory is not write-watched here, not checked\n";
+        GuestArena::GuestArenaReset_nid_postfix(memory, Block);
+        return;
+    }
+#endif
     subscription.Hold(address, address + Block);
     const auto store = [&] {
-        AgcDriver::GuestMemory::StoreOwnBytes(address + Page, 16u, [&] { reinterpret_cast<std::byte*>(address)[Page] = std::byte{1}; });
+        AgcDriver::GuestMemory::StoreOwnBytes(address + Page, 16u, [&] { memory[Page] = std::byte{1}; });
     };
     store();
     Require(Count(subscription, PushNotice::Driver) != 0u && !subscription.TakeDirtyPages().empty(), "a driver store into a held block gave no notice");
@@ -166,6 +176,7 @@ void trackerNoticeTests() {
     Require(subscription.TakeDirtyPages().empty(), "a driver store inside a store-back scope also dirtied the block");
     store();
     Require(!subscription.TakeDirtyPages().empty(), "a driver store after a store-back scope did not dirty the block");
+    GuestArena::GuestArenaReset_nid_postfix(memory, Block);
 }
 
 void leaveRaceTests() {

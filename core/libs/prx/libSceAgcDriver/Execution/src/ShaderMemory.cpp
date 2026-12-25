@@ -1172,8 +1172,15 @@ public:
         const std::lock_guard lock(mutex);
         drain();
         const auto end = address + bytes;
+        const bool armed = subscription.Cover(pages, address, end) == PushCoverage::Trapped;
         static_cast<void>(subscription.HoldAndArm(pages, address, end));
         if (subscription.Cover(pages, address, end) != PushCoverage::Trapped) return 0;
+        if (!armed) {
+            const auto first = address & ~(PushSubscription::BlockBytes - 1u);
+            const auto last = (end + PushSubscription::BlockBytes - 1u) & ~(PushSubscription::BlockBytes - 1u);
+            static_cast<void>(GuestMemory::CollectWritesUncached(first, static_cast<std::size_t>(last - first)));
+            drain();
+        }
         return ++epoch;
     }
 

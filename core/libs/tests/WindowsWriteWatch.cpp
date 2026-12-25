@@ -30,6 +30,12 @@ LONG CALLBACK HandleWrite(EXCEPTION_POINTERS* exception) {
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
+void StoreInto(unsigned char* address, unsigned char value) {
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    *static_cast<volatile unsigned char*>(address) = value;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+}
+
 struct Region {
     HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, Bytes, nullptr);
     unsigned char* first = static_cast<unsigned char*>(Mappings::Get().Reserve(nullptr, Bytes));
@@ -48,7 +54,7 @@ struct Region {
         CloseHandle(section);
     }
     void Write(std::size_t page, unsigned char value) {
-        static_cast<volatile unsigned char*>(first)[page * Small] = value;
+        StoreInto(first + page * Small, value);
     }
     std::set<std::size_t> Collect(Collection mode, std::size_t begin = 0, std::size_t count = 16, bool clear = true, bool useAlias = false, std::size_t capacity = 32) {
         auto* base = useAlias ? alias : first;
@@ -1398,7 +1404,7 @@ void CheckPrivateWriteNotices() {
     Require(memory != nullptr, "write notice reservation failed");
     mappings.Commit(memory, 3 * Block, PAGE_READWRITE, Block, true);
     const auto address = reinterpret_cast<std::uintptr_t>(memory);
-    static_cast<volatile unsigned char*>(memory)[2 * Small] = 9;
+    StoreInto(memory + 2 * Small, 9);
     Require(!mappings.NoticesArmed(address, Small), "memory that was never armed reported armed notices");
     Require(mappings.ArmNotices(address + Small, Small) && mappings.ArmNotices(address, Block + Small), "a writable private range was not armed for write notices");
     Require(mappings.NoticesArmed(address, 2 * Block) && !mappings.NoticesArmed(address, 3 * Block), "armed notices do not cover exactly the armed blocks");
@@ -1412,8 +1418,8 @@ void CheckPrivateWriteNotices() {
         Require(mappings.ArmNotices(address, Block), "a block was not armed again after a store");
         storeNotices.clear();
         const auto before = faults.load();
-        static_cast<volatile unsigned char*>(memory)[5 * Small + 8] = static_cast<unsigned char>(round + 1);
-        static_cast<volatile unsigned char*>(memory)[6 * Small] = 1;
+        StoreInto(memory + 5 * Small + 8, static_cast<unsigned char>(round + 1));
+        StoreInto(memory + 6 * Small, 1);
         Require(faults.load() == before + 1 && memory[5 * Small + 8] == round + 1, "a store into an armed block did not fault exactly once and land");
         Require(storeNotices.size() == 1 && notices.Take(address + 5 * Small), "a store into an armed block did not give exactly one notice");
         Require(!mappings.NoticesArmed(address, Small) && mappings.NoticesArmed(address + Block, Small), "a store opened the wrong block");
@@ -1479,7 +1485,7 @@ void CheckSharedWriteNotices() {
     region.Write(0, 4);
     Require(storeNotices.empty(), "a store into a shared page without notices gave one");
     storeNotices.clear();
-    static_cast<volatile unsigned char*>(region.alias)[Small] = 3;
+    StoreInto(region.alias + Small, 3);
     Require(region.first[Small] == 3, "a store through an alias was lost");
     Require(std::any_of(storeNotices.begin(), storeNotices.end(), [&](const auto& range) { return range.first <= first + Small && first + Small < range.second; }) && notices.Take(alias + Small), "a store through an alias did not give a notice at every alias");
     Require(!mappings.NoticesArmed(first + Small, Small) && mappings.NoticesArmed(first + 2 * Small, Small), "a store opened the notices of the wrong shared page");
@@ -1521,7 +1527,7 @@ void CheckResidentWriteNotices() {
     const auto address = reinterpret_cast<std::uintptr_t>(resident);
     Require(mappings.ArmNotices(address + Bytes, Small) && RegionAt(resident + Bytes).Protect == PAGE_READONLY && RegionAt(resident).Protect == PAGE_READWRITE, "a resident block was not armed for write notices");
     storeNotices.clear();
-    static_cast<volatile unsigned char*>(resident)[Bytes + 3 * Small] = 4;
+    StoreInto(resident + Bytes + 3 * Small, 4);
     Require(resident[Bytes + 3 * Small] == 4 && notices.Take(address + Bytes + 3 * Small), "a store into an armed resident block was lost or gave no notice");
     std::array<void*, 64> written{};
     std::size_t count = written.size();

@@ -3,6 +3,10 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "SceTypes.hpp"
+#ifdef _WIN32
+#include "ProcessParametersFixture.hpp"
+#include <array>
+#endif
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -105,6 +109,8 @@ void NullOutputs() {
 
 #ifdef _WIN32
 void ArmedHeapReports() {
+    static std::array<std::byte, 0x40> process{};
+    Require(ProcessParametersFixture::Install(process.data(), process.size()), "the process parameters could not be installed");
     constexpr std::size_t Block = 0x10000;
     auto* const heap = static_cast<unsigned char*>(malloc_nid_postfix(4 * Block));
     Require(heap != nullptr, "heap allocation failed");

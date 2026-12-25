@@ -143,6 +143,13 @@ void Run(AgcDriver::VulkanDevice& device, bool heap) {
         Require(compiled.bindlessHeap, "bindless overlap regression shader did not use the bindless heap");
         return compiled;
     };
+    if (lazy) {
+        device.Dispatch(makeBindlessShader(overlapGuests[0]), 1u, 1u, 1u);
+        device.SubmitRecorded(false);
+        device.WaitIdle();
+        device.BindlessPresentWait();
+        device.BindlessPresentWait();
+    }
     const auto bindlessWarmup = makeBindlessShader(overlapGuests[0]);
     const auto bindlessControl = makeBindlessShader(overlapGuests[1]);
     const auto bindlessRaw = makeBindlessShader(overlapGuests[2]);
