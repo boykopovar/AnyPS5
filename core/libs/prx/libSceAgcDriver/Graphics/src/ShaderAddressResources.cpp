@@ -417,7 +417,7 @@ bool ShaderResources::prepareAddressBindings(std::span<const CompiledShader> sha
 }
 
 VkDescriptorBufferInfo ShaderResources::descriptor(Allocation& allocation) {
-    if (allocation.guest) return wholeDwordRange(guestMemory.Descriptor(allocation.address, allocation.size, allocation.adjustment), allocation.written);
+    if (allocation.guest) return wholeDwordRange(guestMemory.Descriptor(allocation.address, allocation.size, allocation.adjustment, allocation.atomic ? GuestBufferMemory::WidestAtomicBytes : GuestBufferMemory::DwordBytes), allocation.written);
     if (allocation.role == ShaderRecompiler::DescriptorRole::GuestBuffers) {
         if (allocation.oversized && context.nullDescriptors) return {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
         const auto placeholder = allocation.oversized ? context.oversizedBuffer : context.emptyBuffer;
