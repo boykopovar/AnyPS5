@@ -3619,7 +3619,7 @@ private:
 using OwnStoreRange = std::pair<std::uint64_t, std::uint64_t>;
 using OwnStoreRanges = std::span<const OwnStoreRange>;
 
-std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, const std::function<OwnStoreRanges(std::span<std::byte>)>& store, bool complete = true) {
+std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, const std::function<OwnStoreRanges(std::span<std::byte>)>& store, bool complete = true, bool compareImage = false) {
     if (bytes == 0) return 0;
     if (storeGuard != nullptr) storeGuard(address, bytes);
     const auto pinned = pinStoreRanges(address, bytes);
@@ -3650,7 +3650,7 @@ std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, co
     constexpr std::uint64_t page = 4096;
     const auto first = address & ~(page - 1);
     const auto stop = (address + bytes + page - 1) & ~(page - 1);
-    const bool compare = ownStoreCompare.load(std::memory_order_acquire);
+    const bool compare = compareImage || ownStoreCompare.load(std::memory_order_acquire);
     std::vector<std::byte> image;
     std::optional<WindowCopy> window;
     if (compare) {
@@ -5513,7 +5513,7 @@ static bool writeChanged(std::uint64_t address, std::span<const std::byte> curre
             image[index] = current[index] != original[index] && !(keepGuest && image[index] != original[index]) ? current[index] : image[index];
         }
         return OwnStoreRanges{noted};
-    });
+    }, true, cpuUnchangedSince != 0u);
     return !refused;
 }
 
