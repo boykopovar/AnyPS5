@@ -4598,6 +4598,72 @@ void verifyRegionMerge(bool strided = false, bool benchmark = false) {
 }
 
 
+void verifyGcnTableDescriptorBase() {
+    using namespace ShaderRecompiler;
+    SetGcnGuestShaders(true);
+    constexpr std::uint64_t RootBase = 0x100000u, ChildBase = 0x200000u, LeafBase = 0x300000u;
+    const auto gcnV = [](std::uint64_t base, std::uint32_t stride) {
+        auto words = TableV(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base)), stride, 2u);
+        words[1] |= 0x7000u;
+        return words;
+    };
+    const auto child = gcnV(LeafBase, 16u);
+    const auto root = gcnV(RootBase, 8u);
+    const std::array<std::uint64_t, 2> parents{ChildBase, ChildBase};
+    const std::array<std::uint32_t, 8> leaves{0x92u, (4u * 256u) << 12u, 0u, 0u, 0x92u, (4u * 256u) << 12u, 0u, 0u};
+    std::vector<std::unique_ptr<IrValue>> values;
+    IrResourcePlan plan;
+    plan.srtPlanComplete = true;
+    plan.resourceTrackingComplete = true;
+    plan.userDataCount = 0u;
+    plan.materializationSources = {2u};
+    plan.descriptorSources.resize(3u);
+    for (std::uint32_t word = 0; word < 4u; ++word) {
+        auto value = std::make_unique<IrValue>(IrOpcode::Void, IrType::U32, word);
+        value->SetImmediateU32(root[word]);
+        plan.descriptorSources[0].dwords[word] = value.get();
+        values.push_back(std::move(value));
+    }
+    plan.descriptorSources[0].dwordCount = 4u;
+    TableColumn parent;
+    parent.heapSource = 0u;
+    parent.stride = 8u;
+    parent.dwordCount = 4u;
+    parent.indirect = true;
+    parent.buffer = true;
+    plan.descriptorSources[1].tableColumn = parent;
+    TableColumn nested;
+    nested.heapSource = 1u;
+    nested.stride = 16u;
+    nested.dwordCount = 4u;
+    nested.sampler = true;
+    plan.descriptorSources[2].tableColumn = nested;
+    SamplerResource resource;
+    resource.source = 2u;
+    resource.table = 0u;
+    plan.info.samplers.push_back(resource);
+    struct Memory {
+        std::array<std::pair<std::uint64_t, std::span<const std::byte>>, 3> blocks;
+    };
+    Memory memory{{{{RootBase, std::as_bytes(std::span(parents))}, {ChildBase, std::as_bytes(std::span(child))}, {LeafBase, std::as_bytes(std::span(leaves))}}}};
+    SrtRuntime runtime{};
+    runtime.userContext = &memory;
+    runtime.readMemory = +[](void* context, std::uint64_t address, std::uint32_t* value) {
+        for (const auto& [base, bytes] : static_cast<Memory*>(context)->blocks) {
+            if (address < base || address - base > bytes.size() - sizeof(*value)) continue;
+            std::memcpy(value, bytes.data() + (address - base), sizeof(*value));
+            return true;
+        }
+        return false;
+    };
+    runtime.descriptorScope = +[](void*, std::size_t) -> std::uint64_t { return 0u; };
+    ResourceSnapshot snapshot;
+    ResourceMaterializer{}.Materialize(plan, runtime, snapshot);
+    require(snapshot.tables.tables.at(0).base == RootBase && snapshot.tables.tables.at(0).keys == 2u, "GCN table descriptor base: the table V# was not read at its 44-bit base");
+    require(snapshot.tables.nested.at(0).keys == 2u && snapshot.tables.nested.at(0).words.size() != 0u, "GCN table descriptor base: the V# a table record points to was not read at its 44-bit base");
+    std::cout << "GCN table descriptor base passed\n";
+}
+
 void verifyNestedSnapshotRetry(bool sampler) {
     using namespace ShaderRecompiler;
     constexpr std::uint32_t Parents = ImageTableAbi::MaxParentKeys / 2u + 1u;
@@ -6528,6 +6594,210 @@ void verifyImageTableBulkKeyScan() {
     const auto& snapshot = byRun->snapshot.tables.tables.at(0);
     const auto outside = Abi::PoisonCode(static_cast<std::uint32_t>(Abi::PoisonReason::OutsideDomain));
     require(snapshot.keys == 4u && snapshot.codes[0] == snapshot.codes[3] && snapshot.codes[0] != snapshot.codes[1] && snapshot.codes[2] == outside, "image table bulk key scan: the narrowed codes are wrong");
+}
+
+void verifyGuardedTableOffset() {
+    using namespace ShaderRecompiler;
+    {
+        IrProgram program;
+        MemoryInfo memory;
+        memory.kind = ResourceKind::ScalarAddress;
+        program.Resources().memoryInfo.push_back(memory);
+        auto& first = program.CreateValue(IrOpcode::LoadAddressU32, IrType::U32);
+        auto& second = program.CreateValue(IrOpcode::LoadAddressU32, IrType::U32);
+        first.SetFlags(MemoryFlags{0, 0});
+        second.SetFlags(MemoryFlags{0, 0});
+        require(EquivalentValue(program.Resources(), &first, &second), "the fixture's loads must match by operands");
+        require(!EquivalentValue(program.Resources(), &first, &second, RuntimeReadComparison::SameInstruction), "carried offsets must not treat a second memory read as the first");
+        require(EquivalentValue(program.Resources(), &first, &first, RuntimeReadComparison::SameInstruction), "a shared key read must remain valid");
+    }
+    static TableTexture textures[3];
+    alignas(4096) static TableGuest guest;
+    auto& heap = guest.heap;
+    std::fill(heap.begin(), heap.end(), std::array<std::uint32_t, 8>{});
+    heap[0] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    heap[1] = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+    heap[2] = TableT(textures[2].bytes.data(), TableFormat16UNorm, TableType2D);
+    guest.materials = {};
+    FillTableSrt(guest, heap.data(), 32u, 4u);
+    const auto userData = TableUserData(guest);
+    const auto program = [](std::initializer_list<std::uint32_t> body) {
+        std::vector<std::uint32_t> code{0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080300u, 0xfa000020u, 0xf4080700u, 0xfa000030u};
+        code.insert(code.end(), body);
+        return code;
+    };
+    const auto loop = [&](std::uint32_t entryCompare) {
+        return program({0xbe910380u, 0xf42c0502u, 0xfa000040u, entryCompare, 0x9310a011u, 0xbf840005u, 0xbf8cc07fu, 0xf09c0f08u, 0x00450000u, 0xe0700000u, 0x80070000u, 0xf42c0502u, 0x20000000u, 0x80118111u, 0xbf0a8211u, 0xbf85fff4u, 0xbf810000u});
+    };
+    const auto siblings = program({0x7e220500u, 0xbf06800cu, 0xbf850004u, 0x9310a011u, 0xf42c0502u, 0x20000000u, 0xbf820003u, 0x9310a011u, 0xf42c0502u, 0x20000000u, 0xbf8cc07fu, 0xf09c0f08u, 0x00450000u, 0xe0700000u, 0x80070000u, 0xbf810000u});
+    const auto sampledOffset = [](IrProgram& prepared) -> const IrValue* {
+        const IrValue* offset = nullptr;
+        for (const auto& block : prepared.Blocks()) {
+            for (const IrValue* inst : block->Instructions()) {
+                if (inst->HasImmediate() || inst->Opcode() != IrOpcode::GetImageResource || inst->ArgumentCount() == 0u) continue;
+                require(offset == nullptr, "guarded table offset: the program has more than one image handle");
+                offset = inst->Argument(0)->Resolve();
+            }
+        }
+        require(offset != nullptr, "guarded table offset: the program has no image handle");
+        return offset;
+    };
+    const auto scaled = [](const IrValue* value) {
+        return value != nullptr && !value->HasImmediate() && value->Opcode() == IrOpcode::IMul32;
+    };
+    const auto compiles = [](const RecompileRequest& request, const char* message) {
+        const auto compiled = CompileTable(request);
+        require(compiled.capture->snapshot.tables.tables.size() == 1u && TableBinding(*compiled.result, DescriptorRole::ImageTable) != nullptr && !compiled.result->spirv.empty(), message);
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+        static_cast<void>(ValidateAndOptimizeSpirv(compiled.result->spirv, request.target.vulkanVersion, request.target.spirvVersion));
+#endif
+    };
+    std::string failures;
+    const auto check = [&](bool condition, const std::string& message) {
+        if (!condition) failures += std::string(failures.empty() ? "" : "; ") + message;
+    };
+    const auto attempt = [&](const char* step, auto&& body) {
+        try {
+            body();
+        } catch (const std::exception& error) {
+            check(false, std::string("guarded table offset: ") + step + ": " + error.what());
+        }
+    };
+    const auto baseline = GetResourcePlan(TableRequest(TableWholeCode, userData));
+
+    const auto loopCode = loop(0xbf068180u);
+    const auto loopRequest = TableRequest(loopCode, userData);
+    const auto loopPlan = GetResourcePlan(loopRequest);
+    check(loopPlan->info.images.size() == 1u && loopPlan->descriptorSources.at(loopPlan->info.images[0].source).tableColumn.has_value(), "guarded table offset: the T# read on the previous loop iteration was not planned as a table");
+    check(loopPlan->info.buffers.size() == baseline->info.buffers.size(), "guarded table offset: the T# reads behind the guarded loop Phi were registered as buffer reads");
+    attempt("the loop program", [&] {
+        auto loopProgram = PrepareResourceProgram(loopRequest);
+        const IrValue* carried = sampledOffset(loopProgram);
+        check(!scaled(carried), "guarded table offset: the loop looks up the table at this iteration's offset, not at the offset its T# was read with");
+        check(carried->IsPhi() && carried->ArgumentCount() == 2u, "guarded table offset: the loop's table offset is not carried by a Phi beside the descriptor Phi");
+        const auto& order = loopProgram.BlockOrder();
+        const auto position = [&](const IrBlock* block) { return std::find(order.begin(), order.end(), block) - order.begin(); };
+        for (std::size_t index = 0; index < carried->ArgumentCount(); index++) {
+            const IrValue* arm = carried->Argument(index)->Resolve();
+            if (position(carried->PhiBlock(index)) < position(carried->Parent())) {
+                check(!arm->HasImmediate() && arm->Opcode() == IrOpcode::UndefU32, "guarded table offset: the loop entry arm, where no T# was read, is not undefined");
+                continue;
+            }
+            const auto stride = [](const IrValue* value) { return value->HasImmediate() && value->Type() == IrType::U32 && value->ImmediateU32() == 32u; };
+            const IrValue* counter = nullptr;
+            if (scaled(arm) && stride(arm->Argument(1)->Resolve())) counter = arm->Argument(0)->Resolve();
+            else if (scaled(arm) && stride(arm->Argument(0)->Resolve())) counter = arm->Argument(1)->Resolve();
+            const auto increments = [](const IrValue* phi) {
+                for (std::size_t operand = 0; operand < phi->ArgumentCount(); operand++) {
+                    const IrValue* next = phi->Argument(operand)->Resolve();
+                    if (!next->HasImmediate() && next->Opcode() == IrOpcode::CompositeExtractU32x2 && next->ArgumentCount() == 2u && next->Argument(1)->Resolve()->HasImmediate() && next->Argument(1)->Resolve()->ImmediateU32() == 0u) next = next->Argument(0)->Resolve();
+                    if (next->HasImmediate() || (next->Opcode() != IrOpcode::IAdd32 && next->Opcode() != IrOpcode::IAddCarry32) || next->ArgumentCount() != 2u) continue;
+                    const IrValue* left = next->Argument(0)->Resolve();
+                    const IrValue* right = next->Argument(1)->Resolve();
+                    const auto one = [](const IrValue* value) { return value->HasImmediate() && value->Type() == IrType::U32 && value->ImmediateU32() == 1u; };
+                    if ((left == phi && one(right)) || (right == phi && one(left))) return true;
+                }
+                return false;
+            };
+            const auto startsAtZero = [&](const IrValue* phi) {
+                if (phi->PhiBlockCount() != phi->ArgumentCount()) return false;
+                bool entered = false;
+                for (std::size_t operand = 0; operand < phi->ArgumentCount(); operand++) {
+                    if (position(phi->PhiBlock(operand)) >= position(phi->Parent())) continue;
+                    const IrValue* start = phi->Argument(operand)->Resolve();
+                    if (!start->HasImmediate() || start->Type() != IrType::U32 || start->ImmediateU32() != 0u) return false;
+                    entered = true;
+                }
+                return entered;
+            };
+            check(counter != nullptr && counter->IsPhi() && counter->Parent() == carried->Parent() && counter != carried && increments(counter) && startsAtZero(counter), "guarded table offset: the loop's back edge does not carry the offset the T# was read with on the previous iteration, 32 bytes times the counter at the loop header, which enters the loop as 0 and adds 1 per iteration");
+        }
+    });
+    attempt("the loop compile", [&] { compiles(loopRequest, "guarded table offset: the guarded loop table did not compile"); });
+
+    attempt("the runtime guard", [&] {
+        bool staleKept = false;
+        try {
+            const auto runtimePlan = GetResourcePlan(TableRequest(loop(0xbf06800cu), userData));
+            staleKept = runtimePlan->info.images.size() == 1u && !runtimePlan->descriptorSources.at(runtimePlan->info.images[0].source).tableColumn.has_value();
+        } catch (const std::runtime_error& error) {
+            staleKept = std::string_view(error.what()).find("GetImageResource dword 0 is not a valid runtime value") != std::string_view::npos;
+        }
+        check(staleKept, "guarded table offset: a stale T# behind a runtime loop guard was dropped for the table read on the back edge");
+    });
+
+    const auto siblingRequest = TableRequest(siblings, userData);
+    attempt("the sibling reads", [&] {
+        const auto siblingPlan = GetResourcePlan(siblingRequest);
+        check(siblingPlan->info.images.size() == 1u && siblingPlan->descriptorSources.at(siblingPlan->info.images[0].source).tableColumn.has_value(), "guarded table offset: T# reads in both branches were not planned as one table");
+        auto siblingProgram = PrepareResourceProgram(siblingRequest);
+        const IrValue* joined = sampledOffset(siblingProgram);
+        check(joined->IsPhi() && joined->ArgumentCount() == 2u && scaled(joined->Argument(0)->Resolve()) && scaled(joined->Argument(1)->Resolve()) && joined->Argument(0)->Resolve() != joined->Argument(1)->Resolve(), "guarded table offset: the join does not merge the offsets each branch read its T# with");
+        check(siblingPlan->info.buffers.size() == baseline->info.buffers.size(), "guarded table offset: the T# read in the branch whose read was not the Phi's representative was registered as a buffer read");
+        compiles(siblingRequest, "guarded table offset: the sibling-read table did not compile");
+    });
+
+    const auto reloadedSiblings = [&](std::uint32_t heapOffset) {
+        return program({0x7e220500u, 0xbf06800cu, 0xbf850007u, 0x9310a011u, 0xf4080100u, heapOffset, 0xbf8cc07fu, 0xf42c0502u, 0x20000000u, 0xbf820006u, 0x9310a011u, 0xf4080100u, heapOffset, 0xbf8cc07fu, 0xf42c0502u, 0x20000000u, 0xbf8cc07fu, 0xf09c0f08u, 0x00450000u, 0xe0700000u, 0x80070000u, 0xbf810000u});
+    };
+    attempt("the sibling heap reloads", [&] {
+        const auto reloadedPlan = GetResourcePlan(TableRequest(reloadedSiblings(0xfa000000u), userData));
+        check(reloadedPlan->info.images.size() == 1u && reloadedPlan->descriptorSources.at(reloadedPlan->info.images[0].source).tableColumn.has_value(), "guarded table offset: T# reads in two branches through the heap V# each branch loaded again from the same SRT slot were not planned as one table");
+    });
+    attempt("the sibling heap reads at a runtime offset", [&] {
+        bool refused = false;
+        try {
+            const auto reloadedPlan = GetResourcePlan(TableRequest(reloadedSiblings(0x22000000u), userData));
+            refused = reloadedPlan->info.images.size() == 1u && !reloadedPlan->descriptorSources.at(reloadedPlan->info.images[0].source).tableColumn.has_value();
+        } catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()).find("is not a valid runtime value") != std::string_view::npos;
+            check(refused, std::string("guarded table offset: the sibling heap reads at a runtime offset failed with an unexpected error: ") + error.what());
+        }
+        check(refused, "guarded table offset: T# reads in two branches through heap V#s each branch read at a runtime offset were planned as one table through the first heap read");
+    });
+
+    heap[1] = heap[0];
+    heap[1][5] = (heap[1][5] & ~0x1fffu) | 1u;
+    const auto pipelined = program({0xbe910380u, 0xf42c0502u, 0xfa000040u, 0xbf068180u, 0x9310a011u, 0xf4280502u, 0x20000000u, 0xbf840005u, 0xbf8cc07fu, 0xf09c0f08u, 0x00450000u, 0xe0700000u, 0x80070000u, 0xf4280602u, 0x20000010u, 0x80118111u, 0xbf0a8211u, 0xbf85fff2u, 0xbf810000u});
+    attempt("the pipelined record", [&] {
+        bool refused = false;
+        try {
+            const auto pipelinedPlan = GetResourcePlan(TableRequest(pipelined, userData));
+            refused = pipelinedPlan->info.images.size() == 1u && !pipelinedPlan->descriptorSources.at(pipelinedPlan->info.images[0].source).tableColumn.has_value();
+        } catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()).find("is not a valid runtime value") != std::string_view::npos;
+            check(refused, std::string("guarded table offset: the pipelined record failed with an unexpected error: ") + error.what());
+        }
+        check(refused, "guarded table offset: a T# whose dwords 0-3 are read this iteration and dwords 4-7 on the previous one was looked up as one table record at this iteration's offset");
+    });
+
+    const auto reloaded = program({0x34060084u, 0x7e240503u, 0xf4200406u, 0x24000004u, 0xbf8cc07fu, 0x8f108510u, 0xf4280502u, 0x20000000u, 0x7e040280u, 0xe0701004u, 0x80030203u, 0xf4200446u, 0x24000004u, 0xbf8cc07fu, 0x8f118511u, 0xf4280602u, 0x22000010u, 0xbf8cc07fu, 0xf09c0f08u, 0x00450000u, 0xe0700000u, 0x80070000u, 0xbf810000u});
+    attempt("the reloaded key", [&] {
+        bool refused = false;
+        try {
+            const auto reloadedPlan = GetResourcePlan(TableRequest(reloaded, userData));
+            refused = reloadedPlan->info.images.size() == 1u && !reloadedPlan->descriptorSources.at(reloadedPlan->info.images[0].source).tableColumn.has_value();
+        } catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()).find("is not a valid runtime value") != std::string_view::npos;
+            check(refused, std::string("guarded table offset: the reloaded key failed with an unexpected error: ") + error.what());
+        }
+        check(refused, "guarded table offset: a T# whose dwords 4-7 are read at a key loaded again after a store to it was looked up as one table record at the first key");
+    });
+
+    attempt("the reloaded heap", [&] {
+        auto reloadedHeap = loop(0xbf068180u);
+        const auto read = std::find(reloadedHeap.begin(), reloadedHeap.end(), 0x20000000u) - 1;
+        reloadedHeap.insert(read, {0xf4080100u, 0xfa000000u, 0xbf8cc07fu});
+        *std::find(reloadedHeap.begin(), reloadedHeap.end(), 0xbf85fff4u) = 0xbf85fff1u;
+        auto request = TableRequest(reloadedHeap, userData);
+        request.target.bindlessImages = true;
+        try {
+            check(!CompileTable(request).result->spirv.empty(), "guarded table offset: the bindless loop table with a heap V# read in the loop produced no SPIR-V");
+        } catch (const std::runtime_error& error) {
+            check(std::string_view(error.what()).find("is not a valid runtime value") != std::string_view::npos, std::string("guarded table offset: the bindless loop table with a heap V# read in the loop failed: ") + error.what());
+        }
+    });
+    require(failures.empty(), failures.c_str());
 }
 
 void verifyImageTableKeyScanScale() {
@@ -8629,6 +8899,24 @@ void verifyBindlessHeapLowering() {
     const auto disabled = CompileTable(disabledRequest);
     require(disabled.result && !disabled.result->bindlessHeap && disabled.result->bindlessTables.empty() && TableBinding(*disabled.result, DescriptorRole::ImageTable) != nullptr, "bindless heap fallback: disabled target used the bindless heap");
     require(!bindless.result->imageTableRanges.empty() && bindless.result->imageTableRanges == disabled.result->imageTableRanges, "bindless heap lowering: a module that binds no image table lost the table ranges the texture service reads");
+
+    guest.srt[4] = 4u;
+    guest.srt[7] = 3u << 30u;
+    const auto border = CompileTable(bindlessRequest);
+    require(border.result && !border.result->bindlessHeap && border.result->bindlessTables.empty() && TableBinding(*border.result, DescriptorRole::ImageTable) != nullptr, "bindless heap fallback: a captured direct sampler with a custom border color was lowered to the bindless heap");
+    auto borderRequest = bindlessRequest;
+    borderRequest.context.memory = border.regions;
+    for (const bool useCache : {false, true}) {
+        borderRequest.useCache = useCache;
+        require(!Recompile(borderRequest).bindlessHeap, "bindless heap fallback: a request read from memory kept its custom border sampler on the bindless heap");
+    }
+    RequestMemoryView borderMemory(borderRequest.context.memory);
+    const auto borderRuntime = borderMemory.MakeRuntime(borderRequest.context.userData, borderRequest.shader.codeAddress);
+    const auto invocation = PreparedShaderInvocation::TryCreate(borderRequest, PrepareShader(borderRequest));
+    require(invocation.has_value(), "bindless heap fallback: the prepared shader does not match its request");
+    require(!invocation->Materialize(*invocation->Capture(borderRuntime))->bindlessHeap, "bindless heap fallback: a prepared shader kept its custom border sampler on the bindless heap");
+    guest.srt[4] = guest.srt[7] = 0u;
+    require(CompileTable(bindlessRequest).result->bindlessHeap, "bindless heap fallback: the custom border fallback outlived its sampler");
 
     const auto storageCode = WithImageOperation(TableWholeCode, 0xf0200f08u, false);
     auto storageRequest = TableRequest(storageCode, userData);
@@ -11356,7 +11644,7 @@ void verifyPixelRequestSerialization() {
     for (std::size_t bytes = 0; bytes < 45u; ++bytes) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(requestPrefix(encoded, mappingOffset + bytes))); }, "truncated data", "a truncated pixel mapping, packing, dual-source, alpha-to-coverage, stencil reference export flag, primitive class, layer export, dither or front-face flag, quad pixel mask or quad sample mask was accepted");
     }
-    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUYAAAA=", "NVNQQUsAAAA=", "NVNQQVMAAAA="}) {
+    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUYAAAA=", "NVNQQUsAAAA=", "NVNQQVQAAAA="}) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(unsupported)); }, "serialization version", "an unsupported request version was accepted");
     }
     static constexpr std::string_view version18Request{
@@ -12842,8 +13130,9 @@ void verifyCoherentBufferAccesses() {
         std::vector<std::uint32_t> loadElements;
         std::vector<std::string> stores;
     };
-    const auto compile = [&](bool invalidate, bool glcLoad, bool glcStore) {
+    const auto compile = [&](bool invalidate, bool glcLoad, bool glcStore, bool atomic = false) {
         std::vector<std::uint32_t> code{0x34020082u};
+        if (atomic) code.insert(code.end(), {0xe0c85000u, 0x80010001u, 0xbf8c3f70u});
         if (invalidate) code.insert(code.end(), {0xe1c40000u, 0u});
         code.insert(code.end(), {0xe0301000u | (glcLoad ? 0x4000u : 0u), 0x80000201u, 0xbf8c3f70u, 0xe0701000u | (glcStore ? 0x4000u : 0u), 0x80010201u, 0xbf810000u});
         RecompileRequest request{};
@@ -12934,6 +13223,15 @@ void verifyCoherentBufferAccesses() {
     const auto invalidated = compile(true, false, true);
     require(!declared(invalidated, "buffers_coherent") && decorated(invalidated, "buffers", spv::DecorationCoherent), "coherent buffers: a program that invalidates the vector caches does not keep every buffer access coherent");
     require(only(invalidated.loads, "buffers") && only(invalidated.stores, "buffers"), "coherent buffers: a program that invalidates the vector caches does not use the coherent buffer array");
+
+    const auto atomic = compile(false, false, false, true);
+    require(!declared(atomic, "buffers_coherent") && !decorated(atomic, "buffers", spv::DecorationCoherent), "coherent buffers: an atomic without a cache invalidate makes the plain loads coherent");
+
+    const auto acquire = compile(true, false, false, true);
+    require(!declared(acquire, "buffers_coherent") && decorated(acquire, "buffers", spv::DecorationCoherent), "coherent buffers: a plain load after an atomic and a cache invalidate is not coherent");
+
+    const auto invalidateOnly = compile(true, false, false);
+    require(!declared(invalidateOnly, "buffers_coherent") && !decorated(invalidateOnly, "buffers", spv::DecorationCoherent), "coherent buffers: a cache invalidate without an atomic or a GLC access makes the plain loads coherent");
 }
 
 void verifyScalarCacheAndCoherence() {
@@ -13149,6 +13447,14 @@ void verifyScalarCacheAndCoherence() {
     const auto mBdaPlainDiscard = compile(bdaPlainDiscard, bdaUserData);
     require(mBdaPlainDiscard.bdaReadCoherent.size() >= 2u && dedupBools(mBdaPlainDiscard.bdaReadCoherent) == std::vector<bool>{false}, ("scalar cache coherence: s_dcache_discard without coherent ops BDA reads=[" + joinStrings(mBdaPlainDiscard.bdaReadDesc) + "]").c_str());
 
+    for (const bool invalidate : {false, true}) {
+        std::vector<std::uint32_t> bdaAtomic{0x7e200500u, 0x8f108210u};
+        if (invalidate) bdaAtomic.insert(bdaAtomic.end(), {0xf4a00000u, 0xfa000000u});
+        bdaAtomic.insert(bdaAtomic.end(), {0xf4000300u, 0x20000000u, 0xf4000340u, 0x20000000u, 0xbf8cc07fu, 0x800c0d0cu, 0x7e02020cu, 0xdcc88000u, 0x00020100u, 0xbf810000u});
+        const auto mBdaAtomic = compile(bdaAtomic, bdaUserData);
+        require(mBdaAtomic.bdaReadCoherent.size() >= 2u && dedupBools(mBdaAtomic.bdaReadCoherent) == std::vector<bool>{invalidate}, (std::string("scalar cache coherence: an atomic ") + (invalidate ? "with" : "without") + " s_dcache_discard BDA reads=[" + joinStrings(mBdaAtomic.bdaReadDesc) + "]").c_str());
+    }
+
     IrProgram ir;
     ir.Resources().stage = IrShaderStage::Compute;
     ir.Metadata().invalidatesCaches = true;
@@ -13202,6 +13508,7 @@ void verifyUnnormalizedSamplers() {
     constexpr std::uint32_t Type2D = 9;
     constexpr std::uint32_t Type3D = 10;
     constexpr std::uint32_t TypeCube = 11;
+    constexpr std::uint32_t Type1DArray = 12;
     constexpr std::uint32_t Type2DArray = 13;
     struct alignas(256) Texture { std::array<std::uint8_t, 4096> bytes{}; };
     static Texture texture;
@@ -13542,6 +13849,37 @@ void verifyUnnormalizedSamplers() {
         cursor += count;
     }
     require(proven(pixelOffsetNormalized, false) && implicitMasks.size() == 1u && (implicitMasks[0] & (spv::ImageOperandsConstOffsetMask | spv::ImageOperandsOffsetMask)) != 0u, "unnormalized texel offsets: a normalized pixel image_sample_o is not an implicit-LOD sample with its offset");
+
+    const auto offsetSamples = [](std::span<const std::uint32_t> words) {
+        std::size_t samples = 0;
+        std::size_t offsets = 0;
+        for (std::size_t cursor = 5; cursor < words.size();) {
+            const auto count = words[cursor] >> 16u;
+            require(count != 0 && count <= words.size() - cursor, "array texel offsets: truncated SPIR-V instruction");
+            const auto op = words[cursor] & 0xffffu;
+            if (op == spv::OpImageSampleImplicitLod || op == spv::OpImageSampleExplicitLod) {
+                ++samples;
+                if (count > 5u && (words[cursor + 5] & (spv::ImageOperandsConstOffsetMask | spv::ImageOperandsOffsetMask)) != 0u) ++offsets;
+            }
+            cursor += count;
+        }
+        return samples != 0u && samples == offsets;
+    };
+    std::uint64_t arrayAddress = 0x60000u;
+    for (const auto& [type, dimension, depth] : {std::tuple{Type1DArray, 0x20u, 5u}, std::tuple{Type2DArray, 0x28u, 5u}}) {
+        const auto arrayData = imageData(normalized, type, Format8888UNorm, depth);
+        pixel.context.userData = arrayData;
+        for (const std::uint32_t mimg : {0xf0c00f00u, 0xf0d40f00u, 0xf0c80f00u}) {
+            for (const std::uint32_t source : {0xffu, 0x103u}) {
+                std::vector<std::uint32_t> code{0x7e020200u | source};
+                if (source == 0xffu) code.push_back(0x00000201u);
+                code.insert(code.end(), {0x7e080280u, 0x7e0a0280u, 0x7e0c0280u, 0x7e0e0280u, 0x7e100280u, mimg | dimension, 0x00400801u, 0xf800180fu, 0x0b0a0908u, 0xbf810000u});
+                pixel.shader = {ShaderStage::Fragment, arrayAddress += 0x1000u, code, 0, {}};
+                require(offsetSamples(Recompile(pixel).spirv.Words()), "array texel offsets: a pixel image_sample_o, _b_o or _d_o of an array image lost its offset");
+            }
+        }
+        require(offsetSamples(recompile(offsetProgram(0xf0c80f00u | dimension, 0xffu, 0x00000201u), arrayData).spirv.Words()), "array texel offsets: a compute image_sample_d_o of an array image lost its offset");
+    }
 }
 
 void verifyNullVolumeUnnormalizedSampler() {
@@ -16366,7 +16704,7 @@ void verifyShortCubeMode() {
     require(modes[ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)].cube, "a loaded cube with five slices did not select a cube runtime mode");
     require(ResourceMaterializer::ShortCubeFaceLimit(descriptor) == 5u, "a cube with five slices reported a face limit other than 5");
     image.shortCubeCompatible = false;
-    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)); }, "fewer than six slices is implemented only for sampling", "a cube with five slices loaded at a mip was accepted");
+    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)); }, "fewer than six slices is not implemented for BY2 and BY4 accesses", "a cube with five slices read by a BY2 load was accepted");
     image.shortCubeCompatible = true;
     for (const auto range : {0u, 5u, 5u | (5u << 16u), 6u}) {
         descriptor.dwords[4] = range;
@@ -16378,7 +16716,7 @@ void verifyShortCubeMode() {
     const auto tableSampledModes = ResourceMaterializer::RuntimeImageModes(image);
     require(tableSampledModes[ResourceMaterializer::RuntimeImageMode(image, descriptor, tableSampledModes)].cube, "a sampled cube with five slices selected through an image table did not select a cube runtime mode");
     image.sampledOnly = false;
-    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, ResourceMaterializer::RuntimeImageModes(image))); }, "fewer than six slices is implemented only for sampling", "a loaded cube with five slices selected through an image table was accepted");
+    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, ResourceMaterializer::RuntimeImageModes(image))); }, "fewer than six slices is not implemented for BY2 and BY4 accesses", "a loaded cube with five slices selected through an image table was accepted");
     image.sampledOnly = true;
     image.table = NoTable;
     const auto directModes = ResourceMaterializer::RuntimeImageModes(image);
@@ -16386,7 +16724,11 @@ void verifyShortCubeMode() {
     image.resourceClass = ImageResourceClass::Storage;
     image.written = true;
     descriptor.dwords[4] = 3u | (1u << 16u);
-    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, ResourceMaterializer::RuntimeImageModes(image))); }, "fewer than six slices is implemented only for sampling", "a stored cube with three slices was accepted");
+    const auto storedModes = ResourceMaterializer::RuntimeImageModes(image);
+    require(storedModes[ResourceMaterializer::RuntimeImageMode(image, descriptor, storedModes)].cube, "a stored cube with three slices did not select a cube runtime mode");
+    require(ResourceMaterializer::ShortCubeFaceLimit(descriptor) == 3u, "a stored cube with three slices reported a face limit other than 3");
+    image.table = 0u;
+    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, ResourceMaterializer::RuntimeImageModes(image))); }, "fewer than six slices is not implemented for BY2 and BY4 accesses", "a stored cube with three slices selected through an image table was accepted");
 }
 
 void verifyShortCubeQueryMode() {
@@ -17251,6 +17593,10 @@ int main(int argc, char** argv) {
             std::cout << "Shared image table resolutions reuse allocations and preserve sampler invalidation\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--gcn-table-descriptor-base") {
+            verifyGcnTableDescriptorBase();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--table-decode-memo-guest-mode") {
             verifyTableDecodeMemoGuestMode();
             return 0;
@@ -17354,6 +17700,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--layout-pair") {
             verifyLayoutPair();
             std::cout << "Both push-constant layouts of a pixel shader compile from one program unchanged\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--guarded-table-offset") {
+            verifyGuardedTableOffset();
+            std::cout << "A table T# read behind a loop or branch guard is looked up at the offset it was read with\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--entry-lane-proof-budget") {
@@ -17520,6 +17871,7 @@ int main(int argc, char** argv) {
         verifyTargetFeatureKey();
         verifyImageTableKeys();
         verifyImageTables();
+        verifyGuardedTableOffset();
         verifyImageTableKeyWrittenAtRunTime();
         verifyImageTableKeyBounds();
         verifySpecializedModuleRelease();
