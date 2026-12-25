@@ -214,6 +214,7 @@ struct FlipRequest final : AgcDriver::IFlipRequest, std::enable_shared_from_this
     int flipMode = 0;
     int flipRate = 0;
     int64_t flipArg = 0;
+    std::uint64_t submitTsc = 0;
     uint32_t width = 0;
     uint32_t height = 0;
     VideoOutBuffer buffer;

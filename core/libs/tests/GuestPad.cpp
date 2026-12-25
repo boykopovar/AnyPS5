@@ -1678,8 +1678,22 @@ static void CheckInjectedState(const std::filesystem::path& path) {
     Require(turn.timestamp > start.timestamp);
     const auto end = touchCommand("7 0 5000 touch(0,0,127,1)", 0, 0, 127, true);
     Require(end.timestamp > turn.timestamp);
-    const auto lifted = touchCommand("8 0 300 touch(0,0,127,0)", 0, 0, 127, false);
+    const auto lifted = touchCommand("8 0 5000 touch(0,0,127,0)", 0, 0, 127, false);
     Require(lifted.timestamp > end.timestamp);
+    physical.buttons = 0x2000 | 0x100000;
+    physical.touch[0] = {true, 400, 500, 0};
+    PadPublishInput_nid_postfix(physical);
+    physical.buttons = 0x2000;
+    physical.touch[0] = {};
+    PadPublishInput_nid_postfix(physical);
+    const auto clicked = Pad::ReadState();
+    Require(clicked.buttons == (0x2000 | 0x100000) && clicked.touch_data_touch_num == 0);
+    physical.touchLeft = true;
+    PadPublishInput_nid_postfix(physical);
+    physical.touchLeft = false;
+    PadPublishInput_nid_postfix(physical);
+    const auto halfKey = Pad::ReadState();
+    Require(halfKey.buttons == 0x2000 && halfKey.touch_data_touch_num == 0);
     touchCommand("9 0 150 touch(960,471,0,1)", 960, 471, 0, true);
     std::this_thread::sleep_for(std::chrono::milliseconds(160));
     Require(Pad::ReadState().touch_data_touch_num == 0);
@@ -1990,6 +2004,42 @@ static void CheckSecondPortConnection(int user) {
     PadSetPortConnected_nid_postfix(1, false);
     Require(scePadClose_nid_postfix(second) == PAD_OK);
     if (!firstWasOpen) Require(scePadClose_nid_postfix(first) == PAD_OK);
+}
+
+static void CheckSecondPortReconnect(int user) {
+    constexpr int port = 1;
+    const int handle = scePadOpen_nid_postfix(user + port, PAD_PORT_TYPE_STANDARD, 0, nullptr);
+    Require(handle > 0);
+    PadInputState oldInput;
+    oldInput.buttons = static_cast<std::uint32_t>(Pad::PadButton::Cross);
+    oldInput.sticks[0] = 255;
+    oldInput.touch[0] = {true, 300, 240, 0};
+    PadSetPortConnected_nid_postfix(port, true);
+    PadPublishInputForPort_nid_postfix(port, oldInput);
+    PadSetPortConnected_nid_postfix(port, false);
+    PadPublishInputForPort_nid_postfix(port, PadInputState{});
+    PadSetPortConnected_nid_postfix(port, true);
+
+    PadData state{};
+    Require(scePadReadState(handle, &state) == PAD_OK);
+    Require(state.connected && state.buttons == 0 && state.left_stick_x == 128 && state.touch_data_touch_num == 0);
+    PadData samples[4]{};
+    Require(scePadRead_nid_postfix(handle, samples, 4) == 1);
+    Require(samples[0].connected && samples[0].buttons == 0 && samples[0].left_stick_x == 128 && samples[0].touch_data_touch_num == 0);
+
+    PadInputState replacement;
+    replacement.buttons = static_cast<std::uint32_t>(Pad::PadButton::Circle);
+    replacement.sticks[0] = 8;
+    PadPublishInputForPort_nid_postfix(port, oldInput);
+    PadSetPortConnected_nid_postfix(port, false);
+    PadPublishInputForPort_nid_postfix(port, PadInputState{});
+    PadSetPortConnected_nid_postfix(port, true);
+    PadPublishInputForPort_nid_postfix(port, replacement);
+    PadSetPortConnected_nid_postfix(port, true);
+    Require(scePadRead_nid_postfix(handle, samples, 4) == 1);
+    Require(samples[0].connected && samples[0].buttons == replacement.buttons && samples[0].left_stick_x == 8);
+    PadSetPortConnected_nid_postfix(port, false);
+    Require(scePadClose_nid_postfix(handle) == PAD_OK);
 }
 
 int main() {
@@ -2376,4 +2426,5 @@ int main() {
     Require(scePadSetAngularVelocityDeadbandState(handle2 + 1, false) == PAD_ERROR_INVALID_HANDLE);
     CheckPortZeroWithdrawn();
     CheckSecondPortConnection(user);
+    CheckSecondPortReconnect(user);
 }

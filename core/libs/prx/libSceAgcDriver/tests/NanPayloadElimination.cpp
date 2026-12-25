@@ -2,12 +2,14 @@
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/NanPayloadEliminator.hpp"
 #include "Recompiler.hpp"
+#include "RdnaDecoder/RdnaInstruction.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <initializer_list>
@@ -328,6 +330,30 @@ int main() {
         auto& below = b.emit(IrOpcode::FPOrdLessThan32, IrType::Bool, {&b.f32(sum), &b.f32(b.constant(0x3f000000u))});
         b.keep(b.select(b.emit(IrOpcode::LogicalOr, IrType::Bool, {&infinite, &below}), b.constant(1u), b.constant(0u)));
         return b.eliminate().removedSelects >= 1u && !sum.HasUses();
+    });
+
+    passed &= run("a NaN test in one iteration does not hide a payload carried from the iteration before", [] {
+        for (const bool carried : {true, false}) {
+            Builder b;
+            auto& entry = *b.block;
+            auto& loop = b.program.CreateBlock();
+            auto& exit = b.program.CreateBlock();
+            b.program.BlockOrder().push_back(&loop);
+            b.program.BlockOrder().push_back(&exit);
+            entry.AddBranch(&loop);
+            loop.AddBranch(&loop);
+            loop.AddBranch(&exit);
+            b.block = &loop;
+            auto& previous = b.emit(IrOpcode::Phi, IrType::U32, {});
+            auto& sum = b.nanRule(IrOpcode::FPAdd32, b.unknown(), b.unknown());
+            auto& next = b.emit(IrOpcode::IAdd32, IrType::U32, {&sum, &b.constant(1u)});
+            previous.AddPhiOperand(&entry, &b.constant(0u));
+            previous.AddPhiOperand(&loop, &next);
+            b.keep(b.select(b.isNan(sum), b.constant(0u), carried ? previous : next));
+            const auto stats = b.eliminate();
+            if (carried ? stats.removedSelects != 0u || !sum.HasUses() : stats.removedSelects == 0u || sum.HasUses()) return false;
+        }
+        return true;
     });
 
     passed &= run("a flush to a signed zero passes a NaN through unchanged", [] {
@@ -758,6 +784,84 @@ int main() {
             }
         }
         return true;
+    });
+
+    passed &= run("clamped FMA, MAD, transcendentals, and min/max drop upstream NaN payload selects", [] {
+        for (const auto opcode : {IrOpcode::FPFma32, IrOpcode::FPMad32}) {
+            Builder b;
+            auto& repaired = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& fused = b.bits(b.emit(opcode, IrType::F32, {&b.f32(repaired), &b.f32(b.unknown()), &b.f32(b.unknown())}));
+            b.keep(b.saturate(fused));
+            b.eliminate();
+            if (repaired.Argument(0)->Opcode() == IrOpcode::NanPropagateF32) return false;
+        }
+        for (const auto opcode : {IrOpcode::FPRecip32, IrOpcode::FPRecipIFlag32, IrOpcode::FPRecipSqrt32, IrOpcode::FPSin, IrOpcode::FPCos, IrOpcode::FPLog2}) {
+            Builder b;
+            auto& repaired = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& unary = b.bits(b.emit(opcode, IrType::F32, {&b.f32(repaired)}));
+            b.keep(b.saturate(unary));
+            b.eliminate();
+            if (repaired.Argument(0)->Opcode() == IrOpcode::NanPropagateF32) return false;
+        }
+        for (const auto opcode : {IrOpcode::FPMin32, IrOpcode::FPMax32}) {
+            Builder b;
+            auto& repaired = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& reduced = b.bits(b.emit(opcode, IrType::F32, {&b.f32(repaired), &b.f32(b.unknown())}));
+            b.keep(b.saturate(reduced));
+            b.eliminate();
+            if (repaired.Argument(0)->Opcode() == IrOpcode::NanPropagateF32) return false;
+        }
+        return true;
+    });
+
+    passed &= run("extracting a lane from a composite keeps payload tracking per lane", [] {
+        Builder b;
+        auto& repaired = b.conditionalNanRule(b.unknown(), b.unknown());
+        auto& packed = b.emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {&repaired, &b.unknown(), &b.unknown(), &b.unknown()});
+        auto& extracted = b.emit(IrOpcode::CompositeExtractU32x4, IrType::U32, {&packed, &b.constant(0u)});
+        b.keep(b.saturate(extracted));
+        b.eliminate();
+        return repaired.Argument(0)->Opcode() != IrOpcode::NanPropagateF32;
+    });
+
+    passed &= run("a sample address drops a repair only when every address word is f32", [] {
+        const auto sampled = [](std::uint32_t sampleFlags) {
+            Builder b;
+            MemoryInfo memory{};
+            memory.kind = ResourceKind::Image;
+            memory.imageSampleFlags = sampleFlags;
+            b.program.Resources().memoryInfo.push_back(memory);
+            auto& repaired = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& address = b.emit(IrOpcode::MakeImageAddress, IrType::ImageAddress, {&repaired, &b.unknown()});
+            auto& image = b.emit(IrOpcode::GetImageResource, IrType::ImageResource, {});
+            auto& sampler = b.emit(IrOpcode::GetSamplerResource, IrType::SamplerResource, {});
+            MemoryFlags flags{0u, 0u};
+            std::uint64_t bits = 0;
+            std::memcpy(&bits, &flags, sizeof(flags));
+            auto& sample = b.program.CreateValue(IrOpcode::ImageSampleRaw, IrType::U32x4, bits);
+            for (auto* argument : {&image, &sampler, &address}) sample.AddArgument(argument);
+            b.block->AppendInstruction(&sample);
+            b.keep(b.emit(IrOpcode::CompositeExtractU32x4, IrType::U32, {&sample, &b.constant(0u)}));
+            b.eliminate();
+            return repaired.Argument(0)->Opcode() != IrOpcode::NanPropagateF32;
+        };
+        return sampled(RdnaImageSampleFlagDerivative) && !sampled(RdnaImageSampleFlagDerivative | RdnaImageSampleFlagG16) && !sampled(RdnaImageSampleFlagA16);
+    });
+
+    passed &= run("a permlane carries a repaired NaN through its data operands and observes it in its lane selectors", [] {
+        const auto permuted = [](std::size_t operand) {
+            Builder b;
+            auto& repaired = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& active = b.program.CreateValue(IrOpcode::Void, IrType::U1);
+            active.SetImmediateBool(true);
+            std::array<IrValue*, 5> arguments{&b.unknown(), &b.unknown(), &b.unknown(), &active, &b.unknown()};
+            arguments[operand] = &repaired;
+            auto& lanes = b.emit(IrOpcode::Permlane16U32, IrType::U32, {arguments[0], arguments[1], arguments[2], arguments[3], arguments[4]});
+            b.keep(b.saturate(lanes));
+            b.eliminate();
+            return repaired.Argument(0)->Opcode() != IrOpcode::NanPropagateF32;
+        };
+        return permuted(0u) && permuted(4u) && !permuted(1u) && !permuted(2u);
     });
 
     return passed ? 0 : 1;

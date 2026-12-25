@@ -26,6 +26,7 @@
 #include <unistd.h>
 #endif
 #include "prx/libc/include/Shutdown.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "SceTypes.hpp"
 #include "LoadExec.hpp"
 #include "prx/libc/include/General.hpp"
@@ -36,8 +37,13 @@
 #include "prx/libSceSystemService/SystemService.hpp"
 #include "prx/libSceSystemService/HostUrlBackends.hpp"
 #include "prx/libSceSystemService/DateTimeLocale.hpp"
+#include "prx/libSceSystemService/NoticeScreenSkipStore.hpp"
 #include "prx/libSceUserService/UserService.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
+
+extern "C" {
+[[noreturn]] void abort_nid_postfix(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
+}
 
 namespace {
 
@@ -341,8 +347,21 @@ int GetGpuLoadEmulationModeOfApp(const char* caller, std::int32_t appId) {
 
 std::atomic<bool> SuspendConfirmationDialogEnabled{true};
 
+constexpr std::uint32_t FirstSdkWithoutSplashHideSuspendConfirmation = 0x02500000u;
+
 std::atomic<bool> AccessibilityZoomLocked{false};
-std::atomic<bool> NoticeScreenSkipFlag{false};
+
+std::filesystem::path NoticeScreenSkipRecordFile(const char* caller) {
+    if (!NoticeScreenSkipPersistFromEnvironment(caller)) return {};
+    const std::string titleId = RunningTitleId();
+    if (!NoticeScreenSkipRecordableTitleId(titleId)) throw std::runtime_error(std::string(caller) + ": title ID \"" + titleId + "\" cannot name a notice screen skip record");
+    return std::filesystem::absolute(std::filesystem::path("anyps5-notice-skip") / titleId);
+}
+
+NoticeScreenSkipStore& NoticeScreenSkip(const char* caller) {
+    static NoticeScreenSkipStore store(NoticeScreenSkipRecordFile(caller));
+    return store;
+}
 
 }
 
@@ -459,7 +478,7 @@ int APS5_VABI sceSystemServiceGetNoticeScreenSkipFlag(bool* value) {
  if (value == nullptr) {
   return SYSTEM_SERVICE_ERROR_PARAMETER;
  }
- const bool localValue = NoticeScreenSkipFlag.load(std::memory_order_relaxed);
+ const bool localValue = NoticeScreenSkip("sceSystemServiceGetNoticeScreenSkipFlag").Raised();
  const bool copied = GuestCopyOut_nid_no_patch(value, &localValue, sizeof(localValue));
  if (!copied) {
   return SYSTEM_SERVICE_ERROR_PARAMETER;
@@ -599,6 +618,7 @@ int APS5_VABI sceLncUtilIsPs2Emu(bool* emulated) {
 }
 
 int APS5_VABI sceSystemServiceHideSplashScreen(void) {
+ if (ApplicationCompiledSdkVersion() < FirstSdkWithoutSplashHideSuspendConfirmation) SuspendConfirmationDialogEnabled.store(true, std::memory_order_relaxed);
  return SYSTEM_SERVICE_OK;
 }
 
@@ -657,12 +677,12 @@ int APS5_VABI sceSystemServiceReceiveEvent(SystemServiceEvent* event) {
 }
 
 int APS5_VABI sceSystemServiceReportAbnormalTermination(const void* info) {
- (void)info;
- return SYSTEM_SERVICE_OK;
+ if (info != nullptr) return SYSTEM_SERVICE_ERROR_PARAMETER;
+ abort_nid_postfix(0, 0, 0, 0, 0, 0);
 }
 
 int APS5_VABI sceSystemServiceSetNoticeScreenSkipFlag(void) {
- NoticeScreenSkipFlag.store(true, std::memory_order_relaxed);
+ NoticeScreenSkip("sceSystemServiceSetNoticeScreenSkipFlag").Raise();
  return SYSTEM_SERVICE_OK;
 }
 
@@ -706,10 +726,11 @@ extern "C" void SystemServiceSetUrlHandlers_nid_no_patch(IUrlLauncher* launcher,
 }
 
 int APS5_VABI sceSystemServiceLaunchApp(const char* titleId, const char* const* arguments, const void* param) {
- (void)titleId;
  (void)arguments;
  (void)param;
- NotImplemented_nid_no_patch("sceSystemServiceLaunchApp: launching another application");
+ std::string localTitle;
+ if (!ReadTitleId(titleId, &localTitle)) NotImplemented_nid_no_patch("sceSystemServiceLaunchApp: malformed title ID");
+ return LNC_UTIL_ERROR_GAME_PROCESS;
 }
 
 int APS5_VABI sceSystemServiceDisableMusicPlayer(void) {

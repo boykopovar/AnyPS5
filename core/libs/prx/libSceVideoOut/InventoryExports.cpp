@@ -680,10 +680,9 @@ int APS5_VABI libSceVideoOutUnknown_Ek7XQBAkFYA_nid_no_patch() {
 }
 APS5_EXPORT("Ek7XQBAkFYA", libSceVideoOutUnknown_Ek7XQBAkFYA_nid_no_patch);
 
-int APS5_VABI libSceVideoOutUnknown_F3cj7Bea07w_nid_no_patch() {
+int APS5_VABI sceVideoOutDebugReadCrc2() {
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("F3cj7Bea07w", libSceVideoOutUnknown_F3cj7Bea07w_nid_no_patch);
 
 int APS5_VABI libSceVideoOutUnknown_IQMqDChUkMM_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
