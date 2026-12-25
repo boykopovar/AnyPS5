@@ -5299,8 +5299,6 @@ void RunMeshPixelFaultTests(AgcDriver::VulkanDevice& device) {
 void RunGraphicsTests(AgcDriver::VulkanDevice& device) {
     RunBindlessTableSamplerTests(device);
     RunPixelSampleTests(device);
-    RunPixelLaneTableTests(device);
-    RunPixelLaneTableImplicitTests(device);
     if (FragmentHeap(device.Target())) {
         try {
             RunPixelCustomBorderTests(device);
@@ -5440,6 +5438,11 @@ int main(int argc, char** argv) {
                 RunConversionModeTests(*device, group);
                 return 0;
             }
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--pixel-lanes") == 0) {
+            RunPixelLaneTableTests(*device);
+            RunPixelLaneTableImplicitTests(*device);
+            return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--nested-shared-scan") == 0) {
             RunNestedRecordTests(*device, NestedCase::SharedScan);
