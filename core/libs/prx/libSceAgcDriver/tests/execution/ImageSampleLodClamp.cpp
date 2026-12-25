@@ -605,10 +605,10 @@ struct Sample {
     std::uint32_t y;
 };
 
-Sample SampleOf(std::uint32_t tid, bool affine = false) {
+Sample SampleOf(std::uint32_t tid, std::uint32_t spacing = 0) {
     const auto quad = tid / 4u;
-    const auto x = affine ? (quad * 3u) % 8u + (tid & 1u) * 4u : (quad * 7u + 3u) % Size;
-    const auto y = affine ? (quad * 5u) % 8u + ((tid >> 1u) & 1u) * 4u : (quad * 5u + 1u) % Size;
+    const auto x = spacing != 0u ? (quad * 3u) % 8u + (tid & 1u) * spacing : (quad * 7u + 3u) % Size;
+    const auto y = spacing != 0u ? (quad * 5u) % 8u + ((tid >> 1u) & 1u) * spacing : (quad * 5u + 1u) % Size;
     return {tid % Levels, (tid / Levels) % Gradients, (tid / 3u) % Clamps, x, y};
 }
 
@@ -616,10 +616,10 @@ std::uint32_t Bits(float value) {
     return std::bit_cast<std::uint32_t>(value);
 }
 
-void FillInput(bool affine) {
+void FillInput(std::uint32_t spacing) {
     Buffer.fill(0xdeadbeefu);
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
-        const auto sample = SampleOf(tid, affine);
+        const auto sample = SampleOf(tid, spacing);
         auto* words = &Buffer[tid * Words];
         for (std::uint32_t gradient = 0; gradient < Gradients; ++gradient) {
             words[gradient] = Bits(gradient == sample.gradient ? std::exp2(static_cast<float>(sample.level) - 0.25f) / static_cast<float>(Size) : 0.0f);
@@ -680,17 +680,17 @@ std::uint32_t Wrap(std::uint32_t coordinate, std::int32_t offset, std::uint32_t 
     return static_cast<std::uint32_t>(((static_cast<std::int32_t>(coordinate) + offset) % extent + extent) % extent);
 }
 
-void Check(bool derivatives, bool affine, std::int32_t instructionBias = 0, std::int32_t samplerBias = 0) {
+void Check(bool derivatives, std::uint32_t spacing, std::int32_t instructionBias = 0, std::int32_t samplerBias = 0) {
     constexpr std::array<const char*, 4> names{"image_sample_d_cl", "image_sample_cl", "image_sample_d_cl_o (1, 2)", "image_sample_d_cl_o (-1, -2)"};
     constexpr std::array<std::array<std::int32_t, 2>, 4> offsets{{{0, 0}, {0, 0}, {1, 2}, {-1, -2}}};
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
-        const auto sample = SampleOf(tid, affine);
+        const auto sample = SampleOf(tid, spacing);
         const auto biasedLevel = [&](std::int32_t lod) {
             return static_cast<std::uint32_t>(std::clamp(lod + samplerBias, static_cast<std::int32_t>(sample.clamp), static_cast<std::int32_t>(Levels - 1u)));
         };
         const auto gradientLevel = biasedLevel(static_cast<std::int32_t>(sample.level));
         const auto baseLevel = static_cast<std::uint32_t>(std::clamp(static_cast<std::int32_t>(sample.clamp) + samplerBias, 0, static_cast<std::int32_t>(Levels - 1u)));
-        const auto implicitLevel = derivatives ? biasedLevel((affine ? 2 : 0) + instructionBias) : baseLevel;
+        const auto implicitLevel = derivatives ? biasedLevel((spacing != 0u ? 2 : 0) + instructionBias) : baseLevel;
         const std::array<std::uint32_t, 4> levels{gradientLevel, implicitLevel, gradientLevel, gradientLevel};
         for (std::uint32_t index = 0; index < levels.size(); ++index) {
             const std::uint32_t level = levels[index];
@@ -710,7 +710,9 @@ int Run(int argc, char** argv) {
     try {
         const std::string argument = argc == 2 ? argv[1] : "";
         const bool zeroBias = argument == "--implicit-zero-bias" || argument == "--implicit-affine-zero-bias";
-        const bool affine = argument == "--implicit-affine-quads" || argument == "--implicit-affine-zero-bias";
+        const bool uneven = argument == "--implicit-uneven-quads";
+        const bool affine = uneven || argument == "--implicit-affine-quads" || argument == "--implicit-affine-zero-bias";
+        const std::uint32_t spacing = uneven ? 3u : affine ? 4u : 0u;
         Require(argc == 1 || (argc == 2 && (affine || zeroBias)), "image sample LOD clamp: unexpected argument");
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
@@ -723,13 +725,14 @@ int Run(int argc, char** argv) {
         const TargetWithoutDerivatives without(target);
         for (const auto* tested : {&target, &without.target}) {
             const auto check = [&](std::span<const std::uint32_t> code, std::int32_t instructionBias = 0, std::int32_t samplerBias = 0) {
-                FillInput(affine);
+                FillInput(spacing);
                 Run(*device, *tested, code, samplerBias);
-                Check(HasComputeDerivatives(*tested), affine, instructionBias, samplerBias);
+                Check(HasComputeDerivatives(*tested), spacing, instructionBias, samplerBias);
             };
             check(zeroBias ? std::span<const std::uint32_t>(ZeroBiasCode) : std::span<const std::uint32_t>(Code));
             if (affine && !zeroBias) check(Code, 0, -1);
-            if (zeroBias && affine) {
+            if (uneven) check(ZeroBiasCode);
+            if (uneven || (zeroBias && affine)) {
                 check(PositiveBiasCode, 1);
                 check(NegativeBiasCode, -1);
             }

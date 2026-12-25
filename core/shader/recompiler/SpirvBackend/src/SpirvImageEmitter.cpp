@@ -53,6 +53,7 @@ struct SampleSetup {
     IrTextureNumericClass numericClass;
     bool dref;
     std::uint32_t coord;
+    std::uint32_t guestCoord;
 };
 
 std::uint32_t RuntimeImageSwizzle(SpirvEmitterState& state, std::uint32_t resource, std::uint32_t component) {
@@ -2637,7 +2638,7 @@ std::uint32_t PointSampleLevelU32(SpirvValueEmitContext& ctx, const ImageEmitAcc
     const bool levelZero = HasFlag(mem, RdnaImageSampleFlagLevelZero);
     const bool explicitLod = HasFlag(mem, RdnaImageSampleFlagLod);
     const bool derivative = HasFlag(mem, RdnaImageSampleFlagDerivative);
-    const bool implicit = !levelZero && !explicitLod && !derivative && !ImageSampleExplicitLod(mem.imageSampleFlags, state.program.Resources().stage);
+    const bool implicit = !levelZero && !explicitLod && !derivative && !SampleExplicitLod(state.program, mem);
     if (!levelZero && !explicitLod && !derivative && !implicit) return ConstantU32(state, 0u);
     state.module.EmitCapability(spv::CapabilityImageQuery);
     const auto levels = state.module.AllocateId();
@@ -2799,7 +2800,7 @@ std::uint32_t PointRoundSampleCoord(SpirvValueEmitContext& ctx, const ImageEmitA
     const auto boolean = TypeBool(state);
     const auto pointState = state.module.SpecializationConstant(u32, PipelineSpecialization::PointRoundCoordBase + access.mem.sampler, 0u);
     auto snap = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, pointState, ConstantU32(state, PipelineSpecialization::PointRoundCoordSnap)), ConstantU32(state, 0u));
-    const bool implicit = !HasFlag(access.mem, RdnaImageSampleFlagLevelZero) && !HasFlag(access.mem, RdnaImageSampleFlagLod) && !HasFlag(access.mem, RdnaImageSampleFlagDerivative) && !ImageSampleExplicitLod(access.mem.imageSampleFlags, state.program.Resources().stage);
+    const bool implicit = !HasFlag(access.mem, RdnaImageSampleFlagLevelZero) && !HasFlag(access.mem, RdnaImageSampleFlagLod) && !HasFlag(access.mem, RdnaImageSampleFlagDerivative) && !SampleExplicitLod(state.program, access.mem);
     const bool derivative = HasFlag(access.mem, RdnaImageSampleFlagDerivative);
     const bool requireFixed = derivative || (implicit && setup.layout.bias != NoImageComponent);
     if (requireFixed || implicit) {
@@ -2845,7 +2846,7 @@ SampleSetup MakeSampleSetup(SpirvValueEmitContext& ctx, const ImageEmitAccess& a
         if (dref || access.inst.Opcode() != IrOpcode::ImageSampleRaw || (access.mem.imageSampleFlags != RdnaImageSampleFlagLevelZero && access.mem.imageSampleFlags != RdnaImageSampleFlagLod)) ctx.Fail(access.inst, "reads a 1D array laid out as rows of a 2D image other than by image_sample_lz or image_sample_l");
         coord = LayerRowsCoord(ctx, access, coord);
     }
-    SampleSetup setup{dimensionInfo, layout, access.image.numericClass, dref, coord};
+    SampleSetup setup{dimensionInfo, layout, access.image.numericClass, dref, coord, coord};
     const auto& sampler = ctx.state.program.Info().samplers.at(access.mem.sampler);
     const bool pointRoundSampled = sampler.table == NoTable && (sampler.uses & (SamplerUseExplicitLod | SamplerUseImplicitLod | SamplerUseGradient | SamplerUseCompare)) != 0u;
     if (!GcnGuestShaders() && !access.image.cube && !access.image.layerRows && dimensionInfo.multisampled == 0u && access.inst.Opcode() != IrOpcode::ImageGatherRaw && pointRoundSampled) setup.coord = PointRoundSampleCoord(ctx, access, setup);
@@ -3275,13 +3276,13 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
     if (computeImplicitClamp) {
         const auto count = setup.dimensionInfo.spatialComponents;
         const auto type = count == 1u ? TypeF32(state) : TypeF32Vector(state, count);
-        auto coord = setup.coord;
+        auto coord = setup.guestCoord;
         if (setup.dimensionInfo.coordinateComponents != count) {
             coord = state.module.AllocateId();
             if (count == 1u) {
-                state.module.AddFunction(spv::OpCompositeExtract, type, coord, setup.coord, 0u);
+                state.module.AddFunction(spv::OpCompositeExtract, type, coord, setup.guestCoord, 0u);
             } else {
-                std::vector<std::uint32_t> words{spv::OpVectorShuffle, type, coord, setup.coord, setup.coord};
+                std::vector<std::uint32_t> words{spv::OpVectorShuffle, type, coord, setup.guestCoord, setup.guestCoord};
                 for (std::uint32_t index = 0; index < count; ++index) words.push_back(index);
                 state.module.AddFunction(words);
             }
