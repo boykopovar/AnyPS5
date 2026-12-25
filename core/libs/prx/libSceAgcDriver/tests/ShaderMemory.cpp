@@ -13130,8 +13130,9 @@ void verifyCoherentBufferAccesses() {
         std::vector<std::uint32_t> loadElements;
         std::vector<std::string> stores;
     };
-    const auto compile = [&](bool invalidate, bool glcLoad, bool glcStore) {
+    const auto compile = [&](bool invalidate, bool glcLoad, bool glcStore, bool atomic = false) {
         std::vector<std::uint32_t> code{0x34020082u};
+        if (atomic) code.insert(code.end(), {0xe0c85000u, 0x80010001u, 0xbf8c3f70u});
         if (invalidate) code.insert(code.end(), {0xe1c40000u, 0u});
         code.insert(code.end(), {0xe0301000u | (glcLoad ? 0x4000u : 0u), 0x80000201u, 0xbf8c3f70u, 0xe0701000u | (glcStore ? 0x4000u : 0u), 0x80010201u, 0xbf810000u});
         RecompileRequest request{};
@@ -13222,6 +13223,15 @@ void verifyCoherentBufferAccesses() {
     const auto invalidated = compile(true, false, true);
     require(!declared(invalidated, "buffers_coherent") && decorated(invalidated, "buffers", spv::DecorationCoherent), "coherent buffers: a program that invalidates the vector caches does not keep every buffer access coherent");
     require(only(invalidated.loads, "buffers") && only(invalidated.stores, "buffers"), "coherent buffers: a program that invalidates the vector caches does not use the coherent buffer array");
+
+    const auto atomic = compile(false, false, false, true);
+    require(!declared(atomic, "buffers_coherent") && !decorated(atomic, "buffers", spv::DecorationCoherent), "coherent buffers: an atomic without a cache invalidate makes the plain loads coherent");
+
+    const auto acquire = compile(true, false, false, true);
+    require(!declared(acquire, "buffers_coherent") && decorated(acquire, "buffers", spv::DecorationCoherent), "coherent buffers: a plain load after an atomic and a cache invalidate is not coherent");
+
+    const auto invalidateOnly = compile(true, false, false);
+    require(!declared(invalidateOnly, "buffers_coherent") && !decorated(invalidateOnly, "buffers", spv::DecorationCoherent), "coherent buffers: a cache invalidate without an atomic or a GLC access makes the plain loads coherent");
 }
 
 void verifyScalarCacheAndCoherence() {
@@ -13436,6 +13446,14 @@ void verifyScalarCacheAndCoherence() {
         0xbf8cc07fu, 0x800c0d0cu, 0x7e02020cu, 0xdc708000u, 0x00020100u, 0xbf810000u};
     const auto mBdaPlainDiscard = compile(bdaPlainDiscard, bdaUserData);
     require(mBdaPlainDiscard.bdaReadCoherent.size() >= 2u && dedupBools(mBdaPlainDiscard.bdaReadCoherent) == std::vector<bool>{false}, ("scalar cache coherence: s_dcache_discard without coherent ops BDA reads=[" + joinStrings(mBdaPlainDiscard.bdaReadDesc) + "]").c_str());
+
+    for (const bool invalidate : {false, true}) {
+        std::vector<std::uint32_t> bdaAtomic{0x7e200500u, 0x8f108210u};
+        if (invalidate) bdaAtomic.insert(bdaAtomic.end(), {0xf4a00000u, 0xfa000000u});
+        bdaAtomic.insert(bdaAtomic.end(), {0xf4000300u, 0x20000000u, 0xf4000340u, 0x20000000u, 0xbf8cc07fu, 0x800c0d0cu, 0x7e02020cu, 0xdcc88000u, 0x00020100u, 0xbf810000u});
+        const auto mBdaAtomic = compile(bdaAtomic, bdaUserData);
+        require(mBdaAtomic.bdaReadCoherent.size() >= 2u && dedupBools(mBdaAtomic.bdaReadCoherent) == std::vector<bool>{invalidate}, (std::string("scalar cache coherence: an atomic ") + (invalidate ? "with" : "without") + " s_dcache_discard BDA reads=[" + joinStrings(mBdaAtomic.bdaReadDesc) + "]").c_str());
+    }
 
     IrProgram ir;
     ir.Resources().stage = IrShaderStage::Compute;
