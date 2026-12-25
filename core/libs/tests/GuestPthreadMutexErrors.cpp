@@ -345,7 +345,7 @@ int main() {
     Require(scePthreadMutexattrDestroy(nullptr) == SCE_KERNEL_ERROR_EINVAL);
 
     Require(Faults("pthread_mutex_destroy_nid_postfix", [] { pthread_mutex_destroy_nid_postfix(nullptr); }));
-    Require(Throws([] { scePthreadMutexDestroy(nullptr); }));
+    Require(Faults("scePthreadMutexDestroy", [] { scePthreadMutexDestroy(nullptr); }));
     Require(Faults("pthread_mutex_unlock_nid_postfix", [] { pthread_mutex_unlock_nid_postfix(nullptr); }));
     Require(Throws([] { scePthreadMutexUnlock(nullptr); }));
     Require(Faults("pthread_mutex_lock_nid_postfix", [] { pthread_mutex_lock_nid_postfix(nullptr); }));

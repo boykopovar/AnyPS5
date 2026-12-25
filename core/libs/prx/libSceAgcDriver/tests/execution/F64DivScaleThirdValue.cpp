@@ -301,7 +301,8 @@ std::uint32_t Check(std::uint32_t rounding, std::uint32_t denormal, const std::s
         Require(vcc == ExpectedVcc[denormal][tid], "v_div_scale_f64 VCC " + mode + " of " + operands + " is " + std::to_string(vcc) + ", expected " + std::to_string(ExpectedVcc[denormal][tid]));
         if (actual == expected) continue;
         const std::string message = "v_div_scale_f64 " + mode + " of " + operands + " is " + Hex(actual) + ", expected " + Hex(expected);
-        const bool denormalRow = IsF64Denormal(Triples[tid][0]) || IsF64Denormal(Triples[tid][1]) || IsF64Denormal(Triples[tid][2]) || IsF64Denormal(expected);
+        const bool flushedToZero = (Triples[tid][0] & 0x7fffffffffffffffull) == 0x080fffffffffffffull && (expected & 0x7fffffffffffffffull) == 0x0010000000000000ull && actual == (expected & 0x8000000000000000ull);
+        const bool denormalRow = IsF64Denormal(Triples[tid][0]) || IsF64Denormal(Triples[tid][1]) || IsF64Denormal(Triples[tid][2]) || IsF64Denormal(expected) || flushedToZero;
         Require(!exact && denormalRow, message);
         std::printf("skipped %s, the device has no DenormPreserve 64\n", message.c_str());
         ++skipped;

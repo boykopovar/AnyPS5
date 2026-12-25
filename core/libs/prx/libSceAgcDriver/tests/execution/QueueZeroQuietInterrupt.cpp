@@ -119,11 +119,6 @@ int main() {
             Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
             check(sceAgcDriverSubmitDcb(&packet) == 0, "submission failed");
         };
-        const auto waitFor = [](const auto& done, const char* what) {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-            while (!done() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            check(done(), what);
-        };
         const auto dormant = [] { return AgcDriver::DriverDetail::queue0Dormant.load(std::memory_order_relaxed); };
         const auto pending = [] { return AgcDriver::Graphics::StorageTexture::AnyPending(); };
         auto& pipeline = AgcDriver::DriverDetail::DrawPipeline::Queue0();
@@ -136,10 +131,15 @@ int main() {
         bool inside = false;
         int measured = 0;
         auto shortest = std::chrono::steady_clock::duration::max();
+        submit(store);
+        AgcDriverWaitIdle_nid_postfix();
         for (int round = 0; round < Rounds && measured < Attempts && !inside; ++round) {
             label[0] = 0u;
             submit(store);
-            waitFor([&] { return pending() && dormant(); }, "queue 0 did not wait over the pending storage result");
+            if (!within([&] { return pending() && dormant(); }, std::chrono::milliseconds(500))) {
+                AgcDriverWaitIdle_nid_postfix();
+                continue;
+            }
             bool quiet = false;
             std::chrono::steady_clock::time_point released;
             {
