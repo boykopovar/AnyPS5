@@ -170,6 +170,7 @@ private:
     MemoryFlags addMemoryInfo(const MemoryInfo& memory, std::uint32_t pc);
     bool floatAtomicFlush(IrOpcode opcode) const;
     ExportFlags addExportInfo(const RdnaInstruction& inst);
+    AddressOperands readBufferAddr64(const RdnaInstruction& inst);
     AddressOperands readAddressOperands(const RdnaInstruction& inst, std::uint32_t firstSource);
     IrU32 getResourceDword(std::uint32_t index, std::uint32_t dword);
     IrValue* getBufferResource(const MemoryInfo& memory);
@@ -291,6 +292,7 @@ private:
     bool floatUnaryClampInfinity(const RdnaInstruction& inst, IrOpcode opcode);
     bool floatBinary(const RdnaInstruction& inst, IrOpcode opcode, bool reverse);
     bool floatTernary(const RdnaInstruction& inst, IrOpcode opcode, bool accumulator, bool mix);
+    IrValue* directedF32(IrValue& delta, IrValue& coordinate, IrValue& base, bool productZeroSign = false);
     bool ieeeMinMaxF32(const RdnaInstruction& inst, IrOpcode opcode);
     bool minMaxF16(const RdnaInstruction& inst, IrOpcode opcode);
     bool vDivScaleF32(const RdnaInstruction& inst);

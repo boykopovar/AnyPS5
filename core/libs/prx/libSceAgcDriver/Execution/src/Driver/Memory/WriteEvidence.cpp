@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
+#include <array>
 #include <cstdlib>
 #include <cstring>
 
@@ -241,7 +242,10 @@ ShaderMemory::PendingWrite Driver::queryPendingWrite(std::uint64_t address, std:
             pipeline.Drain(DrawPipeline::DrainReason::Capture, 0x100, "known_value_verify");
             return Policy::VerifyKnownValue;
         }
-        if (queued == DrawPipeline::QueuedWrite::Unknown) pipeline.Drain(DrawPipeline::DrainReason::Capture, 0x100, "unknown_write");
+        if (queued == DrawPipeline::QueuedWrite::Unknown) {
+            const std::array<DrawPipeline::Range, 1> range{{{address, address + bytes}}};
+            pipeline.DrainWrites(range, DrawPipeline::DrainReason::Capture, 0x100, "unknown_write");
+        }
     }
     std::uint64_t ValidateCounters::*reason = nullptr;
     PendingView pending;
