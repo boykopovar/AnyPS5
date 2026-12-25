@@ -248,6 +248,7 @@ RetranslateReport RetranslateComputeInputs(const Graphics::PipelineInputsContent
     RestoreRequests(translations, sourcePath, workers, cancelled);
 
     RetranslateReport report;
+    report.graphicsUncovered = source.graphics.size();
     std::map<ComputeKey, BuildJob> builds;
     std::vector<Recipe> recipes;
     for (const auto& input : source.compute) {

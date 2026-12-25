@@ -18,6 +18,7 @@ struct RetranslateReport {
     std::size_t verified = 0;
     std::size_t deferred = 0;
     std::size_t uncovered = 0;
+    std::size_t graphicsUncovered = 0;
     std::size_t portableCarried = 0;
     std::size_t portableLost = 0;
 };
