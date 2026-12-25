@@ -381,6 +381,11 @@ void PageLoader::Close() {
     loaderClient.reset();
     navigationClient = {};
     page.focusedFrame = nullptr;
+    ++process->shutdownPreventingScopes;
+    DispatchOnMainRunLoop([closing = process] {
+        --closing->shutdownPreventingScopes;
+        closing->MaybeShutDown();
+    });
     leaveProcess();
     if (page.configuration) page.configuration->relatedPage = nullptr;
 }
@@ -486,7 +491,7 @@ void PageLoader::launchProcess(const char* function) {
 
 void PageLoader::leaveProcess() {
     std::erase(process->pages, &page);
-    if (process->pages.empty()) process->running = false;
+    process->MaybeShutDown();
 }
 
 void PageLoader::disconnectFrame() {

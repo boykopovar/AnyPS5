@@ -66,6 +66,7 @@
 #include "prx/libSceNKWebKit/src/PageLoadState.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -83,6 +84,11 @@ struct WebProcess {
     bool running = false;
     std::int32_t identifier = 0;
     std::vector<Page*> pages;
+    std::size_t shutdownPreventingScopes = 0;
+
+    void MaybeShutDown() {
+        if (pages.empty() && shutdownPreventingScopes == 0) running = false;
+    }
 };
 
 struct DocumentLoad {

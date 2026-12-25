@@ -1188,20 +1188,33 @@ void TestCallsWhileAPageWaitsForAProcess() {
         second.Load("<title>x</title>");
         Require(first.stateHooks[ProcessesSwapped] == nullptr && !WKInspectorGetPage(inspector.Get()));
     }
-    for (const bool closes : {false, true}) {
-        EndedPages pages(closes ? "close the related page" : "terminate the related page");
+    {
+        EndedPages pages("terminate the related page");
         auto& [first, second, third] = pages;
-        first.stateHooks[ProcessesSwapped] = [closes](Scene& at) { closes ? WKPageClose(at.page) : WKPageTerminate(at.page); };
+        first.stateHooks[ProcessesSwapped] = [](Scene& at) { WKPageTerminate(at.page); };
         second.Load("<title>x</title>");
         second.Turn();
-        RequireEvents(first, closes ? "\n. swap" : "\n. swap\nterminated");
+        RequireEvents(first, "\n. swap\nterminated");
         RequireEvents(second, kLoadCall);
         second.Load("<title>x</title>", "https://example.test/2");
         WKPageTerminate(second.page);
         second.Turn();
         RequireEvents(second, "\n. wAct dAct");
         Require(PageText(second.page) == "active 'H/2' prov - comm - pend 'H/2' title '' prog 0.10 | no frame");
-        Require(RelatedPages(second.page) == (closes ? 0u : 1u));
+        Require(RelatedPages(second.page) == 1);
+    }
+    {
+        EndedPages pages("close the related page");
+        auto& [first, second, third] = pages;
+        first.stateHooks[ProcessesSwapped] = [](Scene& at) { WKPageClose(at.page); };
+        second.Load("<title>x</title>");
+        Require(RelatedPages(second.page) == 0);
+        second.Turn();
+        RequireEvents(first, "\n. swap");
+        RequireEvents(second, std::string(kLoadCall) + kLoad);
+        Require(WKPageGetProcessIdentifier(second.page) != 0);
+        WKPageTerminate(second.page);
+        RequireEvents(second, "\nterminated\n. wTitle wAct wSec wProg dProg dSec dAct dTitle");
     }
     for (const bool closes : {false, true}) {
         const char* name = closes ? "close the related page of a new view" : "terminate the related page of a new view";
@@ -1212,7 +1225,7 @@ void TestCallsWhileAPageWaitsForAProcess() {
         second.Load("<title>x</title>");
         second.Turn();
         RequireEvents(first, closes ? "" : "\n. swap");
-        RequireEvents(second, std::string(kLoadCall) + kLoad);
+        RequireEvents(second, std::string(closes ? kNextLoadCall : kLoadCall) + kLoad);
     }
     {
         EndedPages pages("load the page that waits");
@@ -1304,7 +1317,14 @@ void TestProcesses() {
         RunUntilIdle();
         WKPageLoadPlainTextString(WKViewGetPage(third.Get()), Text("x").Get());
         RunUntilIdle();
-        Require(WKPageGetProcessIdentifier(WKViewGetPage(third.Get())) == last + 1);
+        const auto next = WKPageGetProcessIdentifier(WKViewGetPage(third.Get()));
+        Require(next == last + 1);
+
+        const Owned fourth(WKViewCreate(configuration.Get()));
+        WKPageClose(WKViewGetPage(third.Get()));
+        WKPageLoadPlainTextString(WKViewGetPage(fourth.Get()), Text("x").Get());
+        RunUntilIdle();
+        Require(WKPageGetProcessIdentifier(WKViewGetPage(fourth.Get())) == (single ? next : next + 1));
     }
     {
         currentScene = "pages without a process";
