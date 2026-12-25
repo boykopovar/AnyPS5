@@ -1463,6 +1463,23 @@ void collidingKeyTests(const Context& context) {
     Require(kept == capacity && TextureCacheUsage().sampledEntries == capacity, "the first use of a descriptor whose cache key hash equals that of another descriptor first used in the frame left " + std::to_string(kept) + " of the " + std::to_string(capacity) + " textures the last frame used cached");
 }
 
+void allocationLimitTests(const Context& context) {
+    ClearCachedTextures(context.device);
+    OverrideCacheBudgetForTest(64ull << 20u);
+    Block block(context);
+    auto limited = context;
+    limited.limits.maxMemoryAllocationCount = 32;
+    const auto limit = std::max<std::size_t>(1, 32u / 4u);
+    std::vector<std::weak_ptr<Texture>> made;
+    made.reserve(Surfaces);
+    for (std::size_t surface = 0; surface < Surfaces; ++surface) made.push_back(Sampled(limited, block.Surface(surface)));
+    Require(TextureCacheUsage().sampledEntries <= limit, "the sampled texture cache kept " + std::to_string(TextureCacheUsage().sampledEntries) + " allocations with a limit of " + std::to_string(limit));
+    Require(made.front().expired(), "the sampled texture cache did not evict the oldest allocation at its allocation limit");
+    Require(!made.back().expired(), "the sampled texture cache evicted its newest allocation at its allocation limit");
+    ClearCachedTextures(context.device);
+    OverrideCacheBudgetForTest(0);
+}
+
 void allocationIdentityTests(const Context& context) {
     Block block(context);
     ClearCachedTextures(context.device);
@@ -2906,6 +2923,7 @@ int main(int argc, char** argv) {
             earlyMissTests(context);
             collidingKeyTests(context);
             allocationIdentityTests(context);
+            allocationLimitTests(context);
             spareAgeTests(context);
             digestEvictionTests(context);
             ClearCachedTextures(context.device);
