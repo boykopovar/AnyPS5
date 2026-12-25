@@ -152,7 +152,7 @@ private:
     IrF32 readF16LaneAsF32(const RdnaOperand& operand, bool highLane, bool packed = false, bool nanPayloadUnused = false);
     IrF32 readF16AsF32(const RdnaOperand& operand, bool nanPayloadUnused = false);
     IrU32 readF16SourceBits(const RdnaOperand& operand);
-    IrF32 readMixF32(const RdnaOperand& operand);
+    IrF32 readMixF32(const RdnaOperand& operand, bool nanPayloadUnused = false);
     IrF32 mixNanSourceF32(const RdnaOperand& operand, IrF32 value);
     IrU32 readU16LaneRaw(const RdnaOperand& operand, bool highLane);
     IrU32 readU16LaneAsU32(const RdnaOperand& operand, bool highLane, bool signExtend);
@@ -161,7 +161,7 @@ private:
     std::array<IrU32, 2> extractU64(IrU64 value);
     void writeU32Pair(const RdnaOperand& operand, const std::array<IrU32, 2>& value);
     IrU32 conditionBit(const RdnaOperand& operand);
-    IrU1 readMask(const RdnaOperand& operand);
+    IrU1 readMask(const RdnaOperand& operand, bool wide = false);
     IrU1 readMaskValid(const RdnaOperand& operand);
     static bool maskLanesExact(const RdnaOperand& operand);
     std::array<IrU32, 2> writeMask(const RdnaOperand& operand, IrU1 value, bool write64 = false);
@@ -170,6 +170,7 @@ private:
     MemoryFlags addMemoryInfo(const MemoryInfo& memory, std::uint32_t pc);
     bool floatAtomicFlush(IrOpcode opcode) const;
     ExportFlags addExportInfo(const RdnaInstruction& inst);
+    AddressOperands readBufferAddr64(const RdnaInstruction& inst);
     AddressOperands readAddressOperands(const RdnaInstruction& inst, std::uint32_t firstSource);
     IrU32 getResourceDword(std::uint32_t index, std::uint32_t dword);
     IrValue* getBufferResource(const MemoryInfo& memory);
@@ -184,7 +185,11 @@ private:
     IrU32 widenSubdword(IrValue* value, std::uint32_t bits, bool sign);
     IrValue* narrowSubdword(IrU32 value, std::uint32_t bits);
     bool sLoad(const RdnaInstruction& inst, bool raw);
+    bool sStore(const RdnaInstruction& inst, bool raw);
+    bool sAtomic(const RdnaInstruction& inst, bool raw, IrOpcode opcode);
+    bool sScratch(const RdnaInstruction& inst, bool store);
     bool sScratchLoad(const RdnaInstruction& inst);
+    bool sScratchStore(const RdnaInstruction& inst);
     bool bufferLoad(const RdnaInstruction& inst);
     void bufferLoadToLds(const RdnaInstruction& inst, const MemoryInfo& memory, IrOpcode opcode, IrValue* resource, const BufferAddress& address);
     bool bufferLoadFormatD16(const RdnaInstruction& inst);
@@ -194,6 +199,7 @@ private:
     bool bufferAtomic(const RdnaInstruction& inst, IrOpcode opcode);
     bool imageAtomic(const RdnaInstruction& inst, IrOpcode opcode);
     bool dsAtomic(const RdnaInstruction& inst, IrOpcode opcode, bool returnsValue);
+    bool dsSrc264(const RdnaInstruction& inst, IrOpcode opcode);
     bool dsWrxchg2(const RdnaInstruction& inst);
     bool flatLoad(const RdnaInstruction& inst);
     bool flatStore(const RdnaInstruction& inst);
@@ -279,6 +285,7 @@ private:
     bool float16Native(const RdnaInstruction& inst, IrOpcode opcode, const RdnaOperand& lhsOperand, const RdnaOperand& rhsOperand);
     IrU32 float16BinaryNan(const RdnaInstruction& inst, IrOpcode opcode, bool reverse, IrU32 result);
     bool float16NativeFma(const RdnaInstruction& inst, bool accumulator);
+    IrU32 fmaF16NanBits(const std::array<IrU32, 3>& sources, bool flushInputs);
     IrF32 fmaF16RoundedToOdd(IrF32 lhs, IrF32 rhs, IrF32 addend);
     IrF32 directedF16Result(IrOpcode opcode, const IrF32& lhs, const IrF32& rhs, const IrF32* addend);
     IrF32 floatUnaryValue(const RdnaInstruction& inst, IrOpcode opcode);
@@ -286,6 +293,7 @@ private:
     bool floatUnaryClampInfinity(const RdnaInstruction& inst, IrOpcode opcode);
     bool floatBinary(const RdnaInstruction& inst, IrOpcode opcode, bool reverse);
     bool floatTernary(const RdnaInstruction& inst, IrOpcode opcode, bool accumulator, bool mix);
+    IrValue* directedF32(IrValue& delta, IrValue& coordinate, IrValue& base, bool productZeroSign = false);
     bool ieeeMinMaxF32(const RdnaInstruction& inst, IrOpcode opcode);
     bool minMaxF16(const RdnaInstruction& inst, IrOpcode opcode);
     bool vDivScaleF32(const RdnaInstruction& inst);
@@ -340,7 +348,7 @@ private:
     IrU32 readPackedU16Source(const RdnaOperand& operand);
     bool packedInteger16Native(const RdnaInstruction& inst, IrOpcode opcode, std::uint32_t first, std::uint32_t second);
     bool sU64Mask(const RdnaInstruction& inst, IrOpcode logicalOpcode, IrOpcode bitOpcode, bool negateRhs, bool negateResult, bool unary);
-    IrU1 u64MaskBinary(const RdnaInstruction& inst, IrOpcode opcode, bool negateRhs, bool negateResult);
+    IrU1 maskBinary(const RdnaInstruction& inst, IrOpcode opcode, bool negateRhs, bool negateResult, bool wide);
     template <typename TWord>
     bool sU32Mask(const RdnaInstruction& inst, IrOpcode logicalOpcode, bool binary, bool negateRhs, bool negateResult, TWord&& word);
     bool simpleInteger(const RdnaInstruction& inst, IrOpcode opcode, IrType type, bool reverse, bool maskShiftCount, bool updateScc);

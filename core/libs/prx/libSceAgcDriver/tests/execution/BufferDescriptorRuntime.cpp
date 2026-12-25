@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "BdaAbi.hpp"
 #include "Recompiler.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Optimization/DescriptorBindingBuilder.hpp"
@@ -16,6 +17,15 @@
 #include <string>
 #include <tuple>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -203,6 +213,21 @@ void ScalarReads(AgcDriver::VulkanDevice& device) {
             Require(Output[lane] == expected, "buffer load through a type-" + std::to_string(type) + " V# returned " + Hex(Output[lane]) + " at lane " + std::to_string(lane) + ", expected " + Hex(expected));
         }
     }
+    {
+        request.shader.code = mixedCode;
+        request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(mixedCode.data());
+        auto input = BufferDescriptor(Input.data(), InputBytes);
+        input[3] = (2u << 30u) | (0x16u << 12u) | 0x02acu;
+        std::copy(input.begin(), input.end(), userData.begin());
+        bool rejected = false;
+        try {
+            static_cast<void>(ShaderRecompiler::Recompile(request));
+        } catch (const std::runtime_error& error) {
+            Require(std::string(error.what()).find("buffer descriptor uses an unsupported type") != std::string::npos, "a mixed scalar and vector read of a type-2 descriptor failed for another reason");
+            rejected = true;
+        }
+        Require(rejected, "a type-2 descriptor read by both a scalar and a vector load was accepted");
+    }
     for (const auto code : {std::span<const std::uint32_t>(Code), std::span<const std::uint32_t>(mixedCode)}) {
         request.shader.code = code;
         request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(code.data());
@@ -342,6 +367,65 @@ void DiscardedFormattedLoad(AgcDriver::VulkanDevice& device) {
             Require(Output[lane] == 0x12345678u, "a formatted load through a type-" + std::to_string(type) + " V# with a reserved selector returned " + Hex(Output[lane]) + " at lane " + std::to_string(lane) + ", expected the destination value 0x12345678");
         }
     }
+}
+
+class StderrCapture {
+public:
+    StderrCapture() {
+        std::fflush(stderr);
+        file = std::tmpfile();
+        Require(file != nullptr, "buffer descriptor runtime: cannot open a temporary file for stderr");
+#ifdef _WIN32
+        saved = _dup(_fileno(stderr));
+        _dup2(_fileno(file), _fileno(stderr));
+#else
+        saved = dup(fileno(stderr));
+        dup2(fileno(file), fileno(stderr));
+#endif
+    }
+
+    std::string Finish() {
+        std::fflush(stderr);
+#ifdef _WIN32
+        _dup2(saved, _fileno(stderr));
+        _close(saved);
+#else
+        dup2(saved, fileno(stderr));
+        close(saved);
+#endif
+        std::rewind(file);
+        std::string text;
+        char buffer[4096];
+        for (std::size_t read = 0; (read = std::fread(buffer, 1, sizeof(buffer), file)) != 0;) text.append(buffer, read);
+        std::fclose(file);
+        std::fwrite(text.data(), 1, text.size(), stderr);
+        return text;
+    }
+
+private:
+    std::FILE* file = nullptr;
+    int saved = -1;
+};
+
+void LdsRuntimeType2Faults(AgcDriver::VulkanDevice& device) {
+    constexpr std::array<std::uint32_t, 4> ldsLoad{0xe0310000u, 0x80000000u, 0xbf8c3f70u, 0xbf810000u};
+    std::array<std::uint32_t, 8> userData{};
+    auto request = Request(userData, device.ComputeTarget(Lanes), {});
+    request.context.compute->ldsSizeDwords = 64u;
+    request.target.runtimeBufferDescriptors = true;
+    request.useCache = false;
+    request.shader.code = ldsLoad;
+    request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(ldsLoad.data());
+    auto input = BufferDescriptor(Input.data(), InputBytes);
+    input[3] = (2u << 30u) | (0x16u << 12u) | 0x02acu;
+    std::copy(input.begin(), input.end(), userData.begin());
+    const auto result = ShaderRecompiler::Recompile(request);
+    StderrCapture log;
+    device.Dispatch(result, 1, 1, 1);
+    device.WaitIdle();
+    const auto text = log.Finish();
+    const auto reason = std::string("reason=") + std::to_string(static_cast<std::uint32_t>(ShaderRecompiler::BdaAbi::FaultReason::InvalidDescriptor));
+    Require(text.find("BDA access failed") != std::string::npos && text.find(reason) != std::string::npos, "an LDS-target load through a runtime type-2 V# did not fault as an invalid descriptor");
 }
 
 void RuntimeDiscardedLoads(AgcDriver::VulkanDevice& device) {
@@ -523,6 +607,7 @@ int main(int argc, char** argv) {
         Run(*device, true, true);
         ScalarReads(*device);
         DiscardedFormattedLoad(*device);
+        LdsRuntimeType2Faults(*device);
         RuntimeDiscardedLoads(*device);
         DisabledDescriptors(*device);
         std::puts("buffer descriptor runtime tests passed");

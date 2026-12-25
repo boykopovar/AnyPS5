@@ -239,6 +239,23 @@ void CheckB2AdditionalCtorsAndGetcat(bool hasLibrary) {
         const std::size_t freesBefore = g_freeCount;
         Require(Throws([&] { _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(&badFacet, &badPtr); }), "wide time_get _Getcat rejects non-C locale");
         Require(badFacet == nullptr && g_freeCount == freesBefore + 1, "wide time_get _Getcat frees allocation on error without writing output");
+        GuestLocale::Facet* unreadableSlot = nullptr;
+        Require(Throws([&] {
+            _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(
+                reinterpret_cast<GuestLocale::Facet**>(std::uintptr_t{0x10}), &classicPtr);
+        }), "wide time_get _Getcat rejects an unreadable facet slot");
+        Require(Throws([&] {
+            _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(
+                &unreadableSlot, reinterpret_cast<const GuestLocale::Implementation* const*>(std::uintptr_t{0x10}));
+        }), "wide time_get _Getcat rejects an unreadable locale pointer");
+        const GuestLocale::Implementation* unreadableLocale =
+            reinterpret_cast<const GuestLocale::Implementation*>(std::uintptr_t{0x10});
+        Require(Throws([&] {
+            _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(
+                &unreadableSlot, &unreadableLocale);
+        }), "wide time_get _Getcat rejects an unreadable locale implementation");
+        Require(unreadableSlot == nullptr && g_freeCount == freesBefore + 1,
+            "wide time_get _Getcat leaves the slot untouched on unreadable pointers");
     }
 
     {
@@ -1382,6 +1399,62 @@ TPointer Inaccessible() {
     return reinterpret_cast<TPointer>(std::uintptr_t{0x10});
 }
 
+class ReadOnlyTailPages {
+public:
+    ReadOnlyTailPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        memory = static_cast<std::byte*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(memory != nullptr, "two-page allocation succeeds");
+        std::memset(memory, 0, pageSize * 2);
+        DWORD previous = 0;
+        Require(VirtualProtect(memory + pageSize, pageSize, PAGE_READONLY, &previous) != 0, "read-only tail protection succeeds");
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        Require(size > 0, "host page size is available");
+        pageSize = static_cast<std::size_t>(size);
+        void* allocation = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(allocation != MAP_FAILED, "two-page allocation succeeds");
+        memory = static_cast<std::byte*>(allocation);
+        std::memset(memory, 0, pageSize * 2);
+        Require(mprotect(memory + pageSize, pageSize, PROT_READ) == 0, "read-only tail protection succeeds");
+#endif
+    }
+
+    ~ReadOnlyTailPages() {
+#ifdef _WIN32
+        VirtualFree(memory, 0, MEM_RELEASE);
+#else
+        munmap(memory, pageSize * 2);
+#endif
+    }
+
+    ReadOnlyTailPages(const ReadOnlyTailPages&) = delete;
+    ReadOnlyTailPages& operator=(const ReadOnlyTailPages&) = delete;
+
+    template<typename TElement>
+    TElement* Straddle() { return reinterpret_cast<TElement*>(memory + pageSize - sizeof(TElement) / 2); }
+
+private:
+    std::byte* memory = nullptr;
+    std::size_t pageSize = 0;
+};
+
+void CheckGetcatReadOnlySlot() {
+    constexpr auto getcat = _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix;
+    GuestLocale::Implementation classic{{nullptr, 1, 0}, nullptr, 0, 5, false, "C"};
+    GuestLocale::Implementation* classicPtr = &classic;
+    ReadOnlyTailPages pages;
+    auto* slot = pages.Straddle<GuestLocale::Facet*>();
+    const std::size_t freesBefore = g_freeCount;
+    errno = 73;
+    Require(Throws([&] { getcat(slot, &classicPtr); }) &&
+        *reinterpret_cast<std::uint32_t*>(slot) == 0 && g_freeCount == freesBefore + 1 && errno == 73,
+        "wide time_get _Getcat leaves an unwritable straddling facet slot untouched and restores errno");
+}
+
 void CheckGroup6GuestMemory() {
     constexpr auto getInt = _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetintERS3_S5_iiRiRKSt5ctypeIwE_nid_postfix;
     constexpr auto getTime = _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE11do_get_timeES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix;
@@ -2000,6 +2073,7 @@ int main(int argc, char** argv) {
     ApplicationHeapRegister_nid_no_patch(api.data());
     CheckGroup1ConstructionAndLifetime();
     CheckB2AdditionalCtorsAndGetcat(hasLibrary);
+    CheckGetcatReadOnlySlot();
     CheckGroup2GetInt();
     CheckGroup3Fields();
     CheckGroup4GetAndGetFmt();

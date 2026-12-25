@@ -1,7 +1,26 @@
 #include "Optimization/SsaBuilder/SsaDefTable.hpp"
+#include <algorithm>
 #include <stdexcept>
 
 namespace ShaderRecompiler::Detail {
+
+DefTable::DefTable(std::size_t blockCount) : _special(blockCount) {}
+
+IrValue* DefTable::GetSpecial(const IrBlock& block, SpecialSlot slot) const {
+    const auto id = static_cast<std::size_t>(block.Id());
+    if (id >= _special.size()) {
+        return nullptr;
+    }
+    return _special[id][static_cast<std::size_t>(slot)];
+}
+
+void DefTable::SetSpecial(const IrBlock& block, SpecialSlot slot, IrValue* value) {
+    const auto id = static_cast<std::size_t>(block.Id());
+    if (id >= _special.size()) {
+        _special.resize(id + 1u);
+    }
+    _special[id][static_cast<std::size_t>(slot)] = value;
+}
 
 IrValue* DefTable::Get(IrBlock& block, ScalarReg reg) const {
     const auto index = RegIndex(reg);
@@ -60,91 +79,100 @@ void DefTable::Set(IrBlock& block, VectorReg reg, IrValue* value) {
 }
 
 IrValue* DefTable::Get(IrBlock& block, GotoVariable variable) const {
-    const auto found = _gotoVariables.find(variable.index);
-    if (found == _gotoVariables.end()) {
+    const std::vector<IrValue*>* table = nullptr;
+    if (variable.index < FlatGotoLimit) {
+        if (variable.index < _gotoFlat.size()) {
+            table = &_gotoFlat[variable.index];
+        }
+    } else if (const auto found = _gotoOverflow.find(variable.index); found != _gotoOverflow.end()) {
+        table = &found->second;
+    }
+    if (table == nullptr) {
         return nullptr;
     }
-    const auto blockFound = found->second.find(&block);
-    if (blockFound == found->second.end()) {
-        return nullptr;
-    }
-    return blockFound->second;
+    const auto id = static_cast<std::size_t>(block.Id());
+    return id < table->size() ? (*table)[id] : nullptr;
 }
 
 void DefTable::Set(IrBlock& block, GotoVariable variable, IrValue* value) {
-    _gotoVariables[variable.index][&block] = value;
+    const auto id = static_cast<std::size_t>(block.Id());
+    std::vector<IrValue*>* table = nullptr;
+    if (variable.index < FlatGotoLimit) {
+        if (variable.index >= _gotoFlat.size()) {
+            _gotoFlat.resize(static_cast<std::size_t>(variable.index) + 1u);
+        }
+        table = &_gotoFlat[variable.index];
+    } else {
+        table = &_gotoOverflow[variable.index];
+    }
+    if (id >= table->size()) {
+        table->resize(std::max(_special.size(), id + 1u), nullptr);
+    }
+    (*table)[id] = value;
 }
 
 IrValue* DefTable::Get(IrBlock& block, SccTag) const {
-    const auto found = _scc.find(&block);
-    return found == _scc.end() ? nullptr : found->second;
+    return GetSpecial(block, SpecialSlot::Scc);
 }
 
 void DefTable::Set(IrBlock& block, SccTag, IrValue* value) {
-    _scc[&block] = value;
+    SetSpecial(block, SpecialSlot::Scc, value);
 }
 
 IrValue* DefTable::Get(IrBlock& block, ExecTag) const {
-    const auto found = _exec.find(&block);
-    return found == _exec.end() ? nullptr : found->second;
+    return GetSpecial(block, SpecialSlot::Exec);
 }
 
 void DefTable::Set(IrBlock& block, ExecTag, IrValue* value) {
-    _exec[&block] = value;
+    SetSpecial(block, SpecialSlot::Exec, value);
 }
 
 IrValue* DefTable::Get(IrBlock& block, ExecLoTag) const {
-    const auto found = _execLo.find(&block);
-    return found == _execLo.end() ? nullptr : found->second;
+    return GetSpecial(block, SpecialSlot::ExecLo);
 }
 
 void DefTable::Set(IrBlock& block, ExecLoTag, IrValue* value) {
-    _execLo[&block] = value;
+    SetSpecial(block, SpecialSlot::ExecLo, value);
 }
 
 IrValue* DefTable::Get(IrBlock& block, ExecHiTag) const {
-    const auto found = _execHi.find(&block);
-    return found == _execHi.end() ? nullptr : found->second;
+    return GetSpecial(block, SpecialSlot::ExecHi);
 }
 
 void DefTable::Set(IrBlock& block, ExecHiTag, IrValue* value) {
-    _execHi[&block] = value;
+    SetSpecial(block, SpecialSlot::ExecHi, value);
 }
 
 IrValue* DefTable::Get(IrBlock& block, VccTag) const {
-    const auto found = _vcc.find(&block);
-    return found == _vcc.end() ? nullptr : found->second;
+    return GetSpecial(block, SpecialSlot::Vcc);
 }
 
 void DefTable::Set(IrBlock& block, VccTag, IrValue* value) {
-    _vcc[&block] = value;
+    SetSpecial(block, SpecialSlot::Vcc, value);
 }
 
 IrValue* DefTable::Get(IrBlock& block, VccLoTag) const {
-    const auto found = _vccLo.find(&block);
-    return found == _vccLo.end() ? nullptr : found->second;
+    return GetSpecial(block, SpecialSlot::VccLo);
 }
 
 void DefTable::Set(IrBlock& block, VccLoTag, IrValue* value) {
-    _vccLo[&block] = value;
+    SetSpecial(block, SpecialSlot::VccLo, value);
 }
 
 IrValue* DefTable::Get(IrBlock& block, VccHiTag) const {
-    const auto found = _vccHi.find(&block);
-    return found == _vccHi.end() ? nullptr : found->second;
+    return GetSpecial(block, SpecialSlot::VccHi);
 }
 
 void DefTable::Set(IrBlock& block, VccHiTag, IrValue* value) {
-    _vccHi[&block] = value;
+    SetSpecial(block, SpecialSlot::VccHi, value);
 }
 
 IrValue* DefTable::Get(IrBlock& block, M0Tag) const {
-    const auto found = _m0.find(&block);
-    return found == _m0.end() ? nullptr : found->second;
+    return GetSpecial(block, SpecialSlot::M0);
 }
 
 void DefTable::Set(IrBlock& block, M0Tag, IrValue* value) {
-    _m0[&block] = value;
+    SetSpecial(block, SpecialSlot::M0, value);
 }
 
 }

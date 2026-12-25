@@ -155,13 +155,13 @@ bool _listedSize(const std::filesystem::path& path, std::uint64_t& bytes, std::f
     return false;
 }
 
-bool _fileSize(const std::filesystem::path& path, std::uint64_t& bytes) {
-    if (_listedSize(path, bytes)) return true;
+bool _fileSize(const std::filesystem::path& path, std::uint64_t& bytes, bool listed) {
+    if (listed && _listedSize(path, bytes)) return true;
     // Not in the listing (created since, or an unusual name): ask the file system directly.
     std::error_code error;
     if (!std::filesystem::is_regular_file(_hostPath(path), error)) return false;
     FileStat stat{};
-    File::FillFileStat(path, &stat);
+    if (!File::TryFillFileStat(path, &stat)) return false;
     bytes = static_cast<std::uint64_t>(stat.st_size);
     return true;
 }
@@ -219,10 +219,11 @@ bool _listedPathIn(const std::string& directory, const std::string& name, std::f
 void _clearHandleCacheOnAliasChange();
 
 bool _hasDotDotComponent(std::string_view path) {
+    constexpr std::string_view separators = "/\\";
     std::size_t pos = 0;
     while (pos < path.size()) {
-        while (pos < path.size() && path[pos] == '/') ++pos;
-        const std::size_t end = path.find('/', pos);
+        while (pos < path.size() && separators.find(path[pos]) != std::string_view::npos) ++pos;
+        const std::size_t end = path.find_first_of(separators, pos);
         const auto component = end == std::string_view::npos ? path.substr(pos) : path.substr(pos, end - pos);
         if (component == "..") return true;
         if (end == std::string_view::npos) break;
@@ -231,10 +232,12 @@ bool _hasDotDotComponent(std::string_view path) {
     return false;
 }
 
+bool _isAppPath(std::string_view guestPath) {
+    return guestPath.starts_with("/app0/") && !_hasDotDotComponent(guestPath);
+}
+
 bool _isReadOnlyAppContent(const char* guestPath, const std::filesystem::path& resolvedPath) {
-    if (!guestPath) return false;
-    const std::string_view guest(guestPath);
-    if (!guest.starts_with("/app0/") || _hasDotDotComponent(guest)) return false;
+    if (!guestPath || !_isAppPath(guestPath)) return false;
     std::filesystem::path rawApp0;
     if (ResolvePathError_nid_no_patch("/app0", rawApp0, false, true) != 0 || rawApp0.empty()) return false;
     std::error_code error;
@@ -269,14 +272,15 @@ bool _resolve(const char* guestPath, std::uint32_t* id, std::uint64_t* size) {
     std::uint64_t bytes = 0;
     bool archived = false;
     AppArchiveNode node{};
-    if (!_listedPath(guestPath, hostPath, bytes)) {
+    const bool listed = _isAppPath(guestPath);
+    if (!listed || !_listedPath(guestPath, hostPath, bytes)) {
         if (ResolvePathError_nid_no_patch(guestPath, hostPath, false, true) != 0) return false;
         if (AppArchiveOnly_nid_no_patch(hostPath)) {
             if (!AppArchiveLookup_nid_no_patch(hostPath, &node)) throw std::logic_error("APR: " + hostPath.string() + " left app0.zar while resolving it");
             if (node.Directory) return false;
             archived = true;
             bytes = node.Size;
-        } else if (!_fileSize(hostPath, bytes)) {
+        } else if (!_fileSize(hostPath, bytes, listed)) {
             return false;
         }
     }

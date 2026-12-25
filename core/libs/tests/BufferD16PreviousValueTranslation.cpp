@@ -80,6 +80,25 @@ void CheckSubdwordDiscard(std::uint32_t opcode, IrOpcode widenedOpcode) {
     Require(select->Argument(2)->Opcode() == widenedOpcode, "the discarded subdword load does not widen the loaded value");
 }
 
+void CheckLdsTranslation() {
+    const std::array<std::uint32_t, 2> code{0xe0310000u, 0x80000000u};
+    const RdnaInstruction instruction = DecodeRdnaMubuf(0u, code, 0u);
+    Require(instruction.lds, "buffer_load_dword lds did not decode as an LDS-target load");
+    IrProgram program;
+    auto& block = program.CreateBlock();
+    program.SetEntryBlock(block);
+    TranslationContext context(program, block, 256);
+    context.SetBufferLdsSize(256);
+    context.TranslateInstruction(instruction);
+    const IrValue* load = nullptr;
+    for (const auto* value : block.Instructions()) {
+        if (value->Opcode() == IrOpcode::LoadBufferU32) load = value;
+    }
+    Require(load != nullptr && load->ArgumentCount() == 6u, "an LDS-target load was not emitted with a previous-value operand");
+    const auto flags = load->Flags<MemoryFlags>();
+    Require(flags.index < program.Resources().memoryInfo.size() && program.Resources().memoryInfo[flags.index].lds, "an LDS-target load did not mark its memory info as LDS");
+}
+
 int main() {
     CheckTranslation(0x81u, 2u, 5u);
     CheckTranslation(0x82u, 3u, 5u);
@@ -87,5 +106,6 @@ int main() {
     CheckSubdwordDiscard(0x0au, IrOpcode::ConvertU32U16);
     CheckSubdwordDiscard(0x09u, IrOpcode::BitFieldSExtract);
     CheckSubdwordDiscard(0x0bu, IrOpcode::BitFieldSExtract);
+    CheckLdsTranslation();
     return 0;
 }

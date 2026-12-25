@@ -9,9 +9,10 @@ if(BUILD_TESTING)
     target_link_libraries(guest_fios2_tests PRIVATE libSceFios2 libkernel libc)
     configure_windows_unwind(guest_fios2_tests)
     add_test(NAME guest_fios2 COMMAND guest_fios2_tests)
-    set_tests_properties(guest_fios2 PROPERTIES TIMEOUT 20)
+    add_test(NAME guest_fios2_overlay_reads COMMAND guest_fios2_tests --overlay-reads)
+    set_tests_properties(guest_fios2 guest_fios2_overlay_reads PROPERTIES TIMEOUT 20)
     if(WIN32)
-        set_tests_properties(guest_fios2 PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_fios2 guest_fios2_overlay_reads PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFios2>")
     endif()
 
