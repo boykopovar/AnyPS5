@@ -124,7 +124,7 @@ bool nullImageDescriptor(const ImageResource& image, const DescriptorValue& desc
     if (nullImageDescriptor(descriptor) || unboundTableSlot(image, descriptor)) return true;
     const auto type = rawImageType(descriptor);
     if (image.table == NoTable && image.resourceClass == ImageResourceClass::Sampled && image.read && !image.written && !image.atomic && type >= ImageType::Color1D && type <= ImageType::Color2DMsaa && imageFormatUnset(descriptor)) return true;
-    return static_cast<std::uint32_t>(type) <= 1u && image.table == NoTable && (image.read || image.written) && !image.atomic;
+    return static_cast<std::uint32_t>(type) <= 1u && image.table == NoTable && (image.read || image.written) && (!image.atomic || !GcnGuestShaders());
 }
 
 bool gcnUnboundSampledImage(const ImageResource& image, const DescriptorValue& descriptor) {
@@ -2253,7 +2253,7 @@ bool disabledBufferAccesses(const IrResourcePlan& plan, std::uint32_t index, con
 }
 
 bool narrowAtomic64Image(const ImageResource& image, const DescriptorValue& descriptor) {
-    if (!image.atomic64 || image.table != NoTable || descriptor.dwordCount != 8u || nullImageDescriptor(descriptor)) return false;
+    if (!image.atomic64 || image.table != NoTable || descriptor.dwordCount != 8u || nullImageDescriptor(image, descriptor)) return false;
     const auto code = (descriptor.dwords[1] >> 20u) & 0x1ffu;
     if (code == 0u || code > static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float)) return false;
     const auto bytes = GetImageFormatInfo(static_cast<IrBufferFormat>(code)).byteSize;
@@ -3736,6 +3736,12 @@ std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageRe
 
 bool ResourceMaterializer::NullImageDescriptor(const ImageResource& image, const DescriptorValue& descriptor) {
     return nullImageDescriptor(image, descriptor);
+}
+
+bool ResourceMaterializer::IgnoresImageAtomics(const ImageResource& image, const DescriptorValue& descriptor) {
+    if (!image.atomic || image.table != NoTable || GcnGuestShaders() || static_cast<std::uint32_t>(rawImageType(descriptor)) > 1u) return false;
+    const auto& words = descriptor.dwords;
+    return (words[0] | words[1] | (words[2] & 0x7fffffffu) | words[3]) != 0u;
 }
 
 const char* ResourceMaterializer::UnnormalizedSampleMismatch(const ImageResource& image) {
