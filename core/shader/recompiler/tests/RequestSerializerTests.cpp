@@ -1337,8 +1337,94 @@ int VerifyVersion56Compatibility() {
     }
     request.target.float16WidenNans = false;
     request.target.float16NarrowNans = false;
+    for (const bool spanned : {false, true}) {
+        for (const bool meshAsCompute : {false, true}) {
+            for (const std::optional<bool> gcn : {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+                request.target.spannedWaves = spanned;
+                request.target.meshAsCompute = meshAsCompute;
+                request.gcnGuestShaders = gcn;
+                const auto encoded = serializer.Serialize(request);
+                Require(DecodeBase64(encoded)[4] == (meshAsCompute ? ShaderRecompiler::MeshAsComputeRequestVersion : gcn ? 69u : 68u));
+                const auto replay = serializer.Deserialize(encoded);
+                Require(replay.request.target.spannedWaves == spanned && replay.request.target.meshAsCompute == meshAsCompute && replay.request.gcnGuestShaders == gcn);
+                Require(serializer.Serialize(replay.request) == encoded);
+            }
+        }
+    }
 
     return 0;
+}
+
+void VerifyMeshAsComputeWithTargetForms() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    const bool writesLimits = PipelineSpecialization::RuntimeDescriptorFields(true);
+    const DescriptorTargetLimits limits{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u, 0x00f0e0d0c0b0a090ull};
+    for (const bool heap : {false, true}) {
+        for (const bool fragmentSubgroups : {false, true}) {
+            for (const auto gcn : {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+                for (const bool limited : {false, true}) {
+                    for (const bool shared : {false, true}) {
+                        for (const bool coupled : {false, true}) {
+                            RecompileRequest request{};
+                            request.target.bindlessImages = heap;
+                            request.target.bindlessFragmentSubgroups = fragmentSubgroups;
+                            request.gcnGuestShaders = gcn;
+                            request.target.sharedInt64Atomics = shared;
+                            request.target.coupledF16F64Denorms = coupled;
+                            if (limited) request.target.descriptorLimits = limits;
+                            const auto plain = serializer.Serialize(request);
+                            const bool heapOptions = heap || !fragmentSubgroups;
+                            const bool written = limited && writesLimits;
+                            Require(RequestSerializer::Version(plain) == (coupled ? CoupledDenormsRequestVersion : shared ? SharedInt64AtomicsRequestVersion : written ? DescriptorLimitsRequestVersion : heapOptions ? (gcn ? 82u : 74u) : (gcn ? 69u : 68u)));
+                            const auto plainReplay = serializer.Deserialize(plain);
+                            Require(!plainReplay.request.target.meshAsCompute && plainReplay.request.target.sharedInt64Atomics == shared && plainReplay.request.target.coupledF16F64Denorms == coupled);
+                            Require(plainReplay.request.target.bindlessImages == heap && plainReplay.request.target.bindlessFragmentSubgroups == fragmentSubgroups && plainReplay.request.gcnGuestShaders == gcn);
+                            Require(plainReplay.request.target.descriptorLimits.has_value() == written && (!written || plainReplay.request.target.descriptorLimits == request.target.descriptorLimits));
+                            Require(serializer.Serialize(plainReplay.request) == plain);
+                            request.target.meshAsCompute = true;
+                            const auto encoded = serializer.Serialize(request);
+                            Require(RequestSerializer::Version(encoded) == MeshAsComputeRequestVersion);
+                            const auto replay = serializer.Deserialize(encoded);
+                            Require(replay.request.target.meshAsCompute && replay.request.target.sharedInt64Atomics == shared && replay.request.target.coupledF16F64Denorms == coupled);
+                            Require(replay.request.target.bindlessImages == heap && replay.request.target.bindlessFragmentSubgroups == fragmentSubgroups && replay.request.gcnGuestShaders == gcn);
+                            Require(replay.request.target.descriptorLimits.has_value() == written && (!written || replay.request.target.descriptorLimits == request.target.descriptorLimits));
+                            Require(serializer.Serialize(replay.request) == encoded);
+                            auto bytes = DecodeBase64(encoded);
+                            const std::size_t limitBytes = written ? 24u * sizeof(std::uint32_t) + sizeof(std::uint64_t) : 0u;
+                            const std::size_t tail = 7u + limitBytes;
+                            Require(bytes[bytes.size() - 1u] == 1u);
+                            Require(bytes[bytes.size() - 2u] == (coupled ? 1u : 0u));
+                            Require(bytes[bytes.size() - 3u] == (shared ? 1u : 0u));
+                            Require(bytes[bytes.size() - 4u - limitBytes] == (written ? 1u : 0u));
+                            Require(bytes[bytes.size() - 5u - limitBytes] == (fragmentSubgroups ? 1u : 0u));
+                            Require(bytes[bytes.size() - 6u - limitBytes] == (heap ? 1u : 0u));
+                            Require(bytes[bytes.size() - 7u - limitBytes] == (gcn ? (*gcn ? 2u : 1u) : 0u));
+                            for (std::size_t missing = 1u; missing <= tail + 4u; ++missing) {
+                                auto truncated = bytes;
+                                truncated.resize(truncated.size() - missing);
+                                bool rejected = false;
+                                try {
+                                    static_cast<void>(serializer.Deserialize(EncodeBase64(truncated)));
+                                } catch (const std::runtime_error& error) {
+                                    rejected = std::string_view(error.what()) == "RequestSerializer: truncated data";
+                                }
+                                Require(rejected);
+                            }
+                            bytes.back() = 0u;
+                            bool clearRejected = false;
+                            try {
+                                static_cast<void>(serializer.Deserialize(EncodeBase64(bytes)));
+                            } catch (const std::runtime_error& error) {
+                                clearRejected = std::string_view(error.what()) == "RequestSerializer: a written mesh as compute flag is clear";
+                            }
+                            Require(clearRejected);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 void VerifySingleSampleVersion63() {
@@ -1777,6 +1863,7 @@ void VerifyDescriptorLimits() {
 }
 
 int main() {
+    VerifyMeshAsComputeWithTargetForms();
     VerifyCoupledF16F64Denorms();
     VerifyDescriptorLimits();
     VerifyBindlessGcnGuestShaders();
