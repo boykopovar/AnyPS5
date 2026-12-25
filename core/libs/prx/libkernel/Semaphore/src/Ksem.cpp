@@ -182,6 +182,7 @@ void ReleaseKsemWaiterOnThreadExit(void* raw) {
     std::shared_ptr<Ksem> ksem = std::move(*context->owner);
     if (!ksem) return;
     *context->cleaned = true;
+    TimedWait::ReleaseAbandonedWaits();
     std::lock_guard lock(ksem->lock);
     --ksem->waiters;
     if (ksem->count > 0 && ksem->waiters > 0) ksem->available.NotifyOne();
