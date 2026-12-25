@@ -2821,7 +2821,7 @@ static int EventsAroundReceive(int kq, void (*hook)(), TReceive receive) {
 static void ExpectEventAtOnce(int kq, int duringReceive, const char* step) {
     KernelEvent events[4]{};
     const int again = Poll(kq, events, 4);
-    if (duringReceive == 1 && Poll(kq, events, 4) == 0) return;
+    if (duringReceive == 1 && again == 0) return;
     ++missedEdges;
     std::fprintf(stderr, "kqueue edges: %d events at once and %d later for %s\n", duringReceive, again, step);
 }

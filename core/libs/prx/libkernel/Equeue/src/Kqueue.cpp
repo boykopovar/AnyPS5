@@ -625,13 +625,9 @@ int ModifyKnote(const KernelEqueueRef& queue, KernelEvent& change, bool setDefau
 
 #ifdef _WIN32
 void DropReplacedWatch(const KernelEqueueRef& queue, const KernelEvent& change) {
-    bool replaced = false;
-    queue->EditEvent(change.ident, change.filter, [&replaced](KernelEqueueEvent& event) {
-        replaced = event.filter.pollFunc == PollEdge && static_cast<EdgeWatch::Watch*>(event.filter.data)->Replaced();
+    queue->DeleteEvent(change.ident, change.filter, [](const KernelEqueueEvent& event) {
+        return event.filter.pollFunc == PollEdge && static_cast<const EdgeWatch::Watch*>(event.filter.data)->Replaced();
     });
-    if (replaced) {
-        queue->DeleteEvent(change.ident, change.filter);
-    }
 }
 #endif
 
