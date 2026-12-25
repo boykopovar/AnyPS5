@@ -1631,6 +1631,7 @@ void unfinishedGuestTouchTests(const Device& device, Recorder& recorder) {
     Require(recorder.UnfinishedGuestTouch() == Touch::Writes, "an open write does not outrank a read");
     recorder.Submit();
     device.WaitQueue();
+    WaitUntilSignaled([&] { return recorder.DescribePendingWrite(0x20000, 0x10); }, "the read and write batch did not signal after the queue went idle");
     Require(!recorder.Idle() && recorder.UnfinishedGuestTouch() == Touch::None, "a signaled batch's read or write still counts");
     recorder.Sync();
     const std::vector<std::pair<std::uint64_t, std::uint64_t>> list{{0x30000, 0x30010}};
