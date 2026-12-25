@@ -453,11 +453,88 @@ void TestPlainFailures() {
     Require(Conf(13, "commonName") == nullptr);
     Require(Conf(83, "@section") == nullptr);
     RequireNotImplemented([] { Conf(83, "@section", reinterpret_cast<void*>(1)); });
-    RequireNotImplemented([] { Conf(87, "CA:TRUE"); });
     Require(Conf(82, "0") == nullptr);
     Require(Conf(82, "0G") == nullptr);
     RequireNotImplemented([] { Conf(82, "hash"); });
     RequireNotImplemented([] { Conf(82, "critical,hash"); });
+    Require(allocations.empty());
+}
+
+void TestBasicConstraints() {
+    CheckValue(Conf(87, "CA:TRUE"), 87, 0, {0x30, 0x03, 0x01, 0x01, 0xff});
+    CheckValue(Conf(87, "critical, CA:yes, pathlen:0"), 87, 1, {0x30, 0x06, 0x01, 0x01, 0xff, 0x02, 0x01, 0x00});
+    CheckValue(Conf(87, "CA:FALSE"), 87, 0, {0x30, 0x00});
+    CheckValue(Conf(87, "pathlen:0x80"), 87, 0, {0x30, 0x04, 0x02, 0x02, 0x00, 0x80});
+    CheckValue(Conf(87, "CA:TRUE,CA:n"), 87, 0, {0x30, 0x00});
+    ERR_clear_error_nid_postfix();
+    RequireQueue(Conf(87, "CA:maybe"), {0x22fff068});
+    RequireQueue(Conf(87, "CA"), {0x22fff068});
+    RequireQueue(Conf(87, "ca:TRUE"), {0x22fff06a});
+    RequireQueue(Conf(87, "pathlen"), {0x22fff06d});
+    for (const char* value : {"pathlen:x", "pathlen:-", "pathlen:0x", "pathlen:---"})
+        RequireQueue(Conf(87, value), {0x22fff064});
+    RequireNotImplemented([] { Conf(87, "pathlen:--"); });
+    RequireNotImplemented([] { Conf(87, "pathlen:0x-"); });
+    RequireQueue(Conf(87, ""), {0x22fff06c, 0x22fff069});
+    Require(allocations.empty());
+}
+
+void TestAlternativeNames() {
+    CheckValue(Conf(85, "DNS:a.example"), 85, 0,
+        {0x30, 0x0b, 0x82, 0x09, 'a', '.', 'e', 'x', 'a', 'm', 'p', 'l', 'e'});
+    CheckValue(Conf(85, "DNS.1:*.ex.de, DNS.2:localhost"), 85, 0,
+        {0x30, 0x14, 0x82, 0x07, '*', '.', 'e', 'x', '.', 'd', 'e', 0x82, 0x09, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'});
+    CheckValue(Conf(86, "email:a@ex.de"), 86, 0, {0x30, 0x09, 0x81, 0x07, 'a', '@', 'e', 'x', '.', 'd', 'e'});
+    CheckValue(Conf(85, "URI:https://u@ex.de:1/p"), 85, 0,
+        {0x30, 0x15, 0x86, 0x13, 'h', 't', 't', 'p', 's', ':', '/', '/', 'u', '@', 'e', 'x', '.', 'd', 'e', ':', '1', '/', 'p'});
+    CheckValue(Conf(85, "IP:192.168.0.1"), 85, 0, {0x30, 0x06, 0x87, 0x04, 0xc0, 0xa8, 0x00, 0x01});
+    CheckValue(Conf(85, "IP:::1"), 85, 0,
+        {0x30, 0x12, 0x87, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1});
+    CheckValue(Conf(85, "IP:2001:db8::"), 85, 0,
+        {0x30, 0x12, 0x87, 0x10, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    CheckValue(Conf(85, "IP:::ffff:10.0.0.2"), 85, 0,
+        {0x30, 0x12, 0x87, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 2});
+    CheckValue(Conf(85, "critical,RID:1.2.3"), 85, 1, {0x30, 0x04, 0x88, 0x02, 0x2a, 0x03});
+    ERR_clear_error_nid_postfix();
+    RequireQueue(Conf(85, "DNS"), {0x22fff07c});
+    RequireQueue(Conf(85, "dns:ex.de"), {0x22fff075});
+    RequireQueue(Conf(85, "DNSX:ex.de"), {0x22fff075});
+    for (const char* value : {"DNS:.ex.de", "DNS:ex.de.", "DNS:a..de", "DNS:-a.de", "DNS:a-.de", "DNS:*.a b",
+             "DNS:a*b.de", "email:ex.de", "email:@ex.de", "email:.a@ex.de", "email:a@10.0.0.1", "email:a@",
+             "URI:ab", "URI:http://", "URI:http://a@b@c/"}) {
+        RequireQueue(Conf(85, value), {0x22fff077});
+    }
+    RequireQueue(Conf(85, "RID:bogus"), {0x0dfff083, 0x22fff077});
+    RequireQueue(Conf(85, "RID:1..2"), {0x0dfff0bb, 0x22fff077});
+    RequireQueue(Conf(85, "RID:1.2."), {0x0dfff0bb, 0x22fff077});
+    RequireQueue(Conf(85, "RID:1.2.003"), {0x0dfff0bb, 0x22fff077});
+    RequireQueue(Conf(85, "RID:1"), {0x0dfff08a, 0x22fff077});
+    for (const char* value : {"IP:1.2.3", "IP:256.0.0.1", "IP:1::2::3", "IP:1:2:3", "IP:12345::", "IP:g::1"}) {
+        RequireQueue(Conf(85, value), {0x22fff076});
+    }
+    RequireNotImplemented([] { Conf(85, "email:copy"); });
+    RequireNotImplemented([] { Conf(86, "issuer:copy"); });
+    RequireNotImplemented([] { Conf(85, "dirName:section"); });
+    RequireNotImplemented([] { Conf(85, "otherName:1.2.3;UTF8:x"); });
+    Require(allocations.empty());
+}
+
+void TestLocations() {
+    const std::vector<unsigned char> points{0x30, 0x11, 0x30, 0x0f, 0xa0, 0x0d, 0xa0, 0x0b,
+        0x86, 0x09, 'h', 't', 't', 'p', ':', '/', '/', 'c', 'a'};
+    CheckValue(Conf(103, "URI:http://ca"), 103, 0, points);
+    CheckValue(Conf(857, "URI:http://ca"), 857, 0, points);
+    const std::vector<unsigned char> access{0x30, 0x17, 0x30, 0x15, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07,
+        0x30, 0x01, 0x86, 0x09, 'h', 't', 't', 'p', ':', '/', '/', 'c', 'a'};
+    CheckValue(Conf(177, "OCSP;URI:http://ca"), 177, 0, access);
+    CheckValue(Conf(398, "1.3.6.1.5.5.7.48.1;URI:http://ca"), 398, 0, access);
+    ERR_clear_error_nid_postfix();
+    RequireQueue(Conf(177, "URI:http://ca"), {0x22fff08f});
+    RequireQueue(Conf(177, "bogus;URI:http://ca"), {0x0dfff083, 0x22fff077});
+    RequireQueue(Conf(177, "1..2;URI:http://ca"), {0x0dfff0bb, 0x22fff077});
+    RequireQueue(Conf(177, "OCSP;URI"), {0x22fff07c});
+    RequireQueue(Conf(103, "URI:ab"), {0x22fff077});
+    RequireNotImplemented([] { Conf(103, "section"); });
     Require(allocations.empty());
 }
 
@@ -640,6 +717,9 @@ int main() {
     TestPlain();
     TestPlainLineBreaks();
     TestPlainFailures();
+    TestBasicConstraints();
+    TestAlternativeNames();
+    TestLocations();
     TestMethodTable();
     TestAllocationFailures();
     TestAddedObjectNames();

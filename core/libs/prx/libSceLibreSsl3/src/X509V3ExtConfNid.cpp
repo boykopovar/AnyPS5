@@ -1,3 +1,311 @@
+/* Derived from LibreSSL 4.0.0 (https://github.com/libressl/openbsd/tree/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/x509):
+ * x509_alt.c,
+ * x509_bcons.c,
+ * x509_constraints.c,
+ * x509_crld.c,
+ * x509_info.c,
+ * x509_utl.c */
+/* $OpenBSD: x509_alt.c,v 1.17 2024/07/13 15:08:58 tb Exp $ */
+/* Written by Dr Stephen N Henson (steve@openssl.org) for the OpenSSL
+ * project.
+ */
+/* ====================================================================
+ * Copyright (c) 1999-2003 The OpenSSL Project.  All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ *
+ * 3. All advertising materials mentioning features or use of this
+ *    software must display the following acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit. (http://www.OpenSSL.org/)"
+ *
+ * 4. The names "OpenSSL Toolkit" and "OpenSSL Project" must not be used to
+ *    endorse or promote products derived from this software without
+ *    prior written permission. For written permission, please contact
+ *    licensing@OpenSSL.org.
+ *
+ * 5. Products derived from this software may not be called "OpenSSL"
+ *    nor may "OpenSSL" appear in their names without prior written
+ *    permission of the OpenSSL Project.
+ *
+ * 6. Redistributions of any form whatsoever must retain the following
+ *    acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit (http://www.OpenSSL.org/)"
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE OpenSSL PROJECT ``AS IS'' AND ANY
+ * EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE OpenSSL PROJECT OR
+ * ITS CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+ * STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+ * OF THE POSSIBILITY OF SUCH DAMAGE.
+ * ====================================================================
+ *
+ * This product includes cryptographic software written by Eric Young
+ * (eay@cryptsoft.com).  This product includes software written by Tim
+ * Hudson (tjh@cryptsoft.com).
+ *
+ */
+/* $OpenBSD: x509_bcons.c,v 1.6 2024/08/31 10:03:03 tb Exp $ */
+/* Written by Dr Stephen N Henson (steve@openssl.org) for the OpenSSL
+ * project 1999.
+ */
+/* ====================================================================
+ * Copyright (c) 1999 The OpenSSL Project.  All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ *
+ * 3. All advertising materials mentioning features or use of this
+ *    software must display the following acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit. (http://www.OpenSSL.org/)"
+ *
+ * 4. The names "OpenSSL Toolkit" and "OpenSSL Project" must not be used to
+ *    endorse or promote products derived from this software without
+ *    prior written permission. For written permission, please contact
+ *    licensing@OpenSSL.org.
+ *
+ * 5. Products derived from this software may not be called "OpenSSL"
+ *    nor may "OpenSSL" appear in their names without prior written
+ *    permission of the OpenSSL Project.
+ *
+ * 6. Redistributions of any form whatsoever must retain the following
+ *    acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit (http://www.OpenSSL.org/)"
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE OpenSSL PROJECT ``AS IS'' AND ANY
+ * EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE OpenSSL PROJECT OR
+ * ITS CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+ * STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+ * OF THE POSSIBILITY OF SUCH DAMAGE.
+ * ====================================================================
+ *
+ * This product includes cryptographic software written by Eric Young
+ * (eay@cryptsoft.com).  This product includes software written by Tim
+ * Hudson (tjh@cryptsoft.com).
+ *
+ */
+/* $OpenBSD: x509_constraints.c,v 1.32 2023/09/29 15:53:59 beck Exp $ */
+/*
+ * Copyright (c) 2020 Bob Beck <beck@openbsd.org>
+ *
+ * Permission to use, copy, modify, and distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
+/* $OpenBSD: x509_crld.c,v 1.7 2024/07/13 15:08:58 tb Exp $ */
+/* Written by Dr Stephen N Henson (steve@openssl.org) for the OpenSSL
+ * project 1999.
+ */
+/* ====================================================================
+ * Copyright (c) 1999-2008 The OpenSSL Project.  All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ *
+ * 3. All advertising materials mentioning features or use of this
+ *    software must display the following acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit. (http://www.OpenSSL.org/)"
+ *
+ * 4. The names "OpenSSL Toolkit" and "OpenSSL Project" must not be used to
+ *    endorse or promote products derived from this software without
+ *    prior written permission. For written permission, please contact
+ *    licensing@OpenSSL.org.
+ *
+ * 5. Products derived from this software may not be called "OpenSSL"
+ *    nor may "OpenSSL" appear in their names without prior written
+ *    permission of the OpenSSL Project.
+ *
+ * 6. Redistributions of any form whatsoever must retain the following
+ *    acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit (http://www.OpenSSL.org/)"
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE OpenSSL PROJECT ``AS IS'' AND ANY
+ * EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE OpenSSL PROJECT OR
+ * ITS CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+ * STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+ * OF THE POSSIBILITY OF SUCH DAMAGE.
+ * ====================================================================
+ *
+ * This product includes cryptographic software written by Eric Young
+ * (eay@cryptsoft.com).  This product includes software written by Tim
+ * Hudson (tjh@cryptsoft.com).
+ *
+ */
+/* $OpenBSD: x509_info.c,v 1.5 2024/07/13 15:08:58 tb Exp $ */
+/* Written by Dr Stephen N Henson (steve@openssl.org) for the OpenSSL
+ * project 1999.
+ */
+/* ====================================================================
+ * Copyright (c) 1999 The OpenSSL Project.  All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ *
+ * 3. All advertising materials mentioning features or use of this
+ *    software must display the following acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit. (http://www.OpenSSL.org/)"
+ *
+ * 4. The names "OpenSSL Toolkit" and "OpenSSL Project" must not be used to
+ *    endorse or promote products derived from this software without
+ *    prior written permission. For written permission, please contact
+ *    licensing@OpenSSL.org.
+ *
+ * 5. Products derived from this software may not be called "OpenSSL"
+ *    nor may "OpenSSL" appear in their names without prior written
+ *    permission of the OpenSSL Project.
+ *
+ * 6. Redistributions of any form whatsoever must retain the following
+ *    acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit (http://www.OpenSSL.org/)"
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE OpenSSL PROJECT ``AS IS'' AND ANY
+ * EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE OpenSSL PROJECT OR
+ * ITS CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+ * STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+ * OF THE POSSIBILITY OF SUCH DAMAGE.
+ * ====================================================================
+ *
+ * This product includes cryptographic software written by Eric Young
+ * (eay@cryptsoft.com).  This product includes software written by Tim
+ * Hudson (tjh@cryptsoft.com).
+ *
+ */
+/* $OpenBSD: x509_utl.c,v 1.22 2024/08/31 18:38:46 tb Exp $ */
+/* Written by Dr Stephen N Henson (steve@openssl.org) for the OpenSSL
+ * project.
+ */
+/* ====================================================================
+ * Copyright (c) 1999-2003 The OpenSSL Project.  All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ *
+ * 3. All advertising materials mentioning features or use of this
+ *    software must display the following acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit. (http://www.OpenSSL.org/)"
+ *
+ * 4. The names "OpenSSL Toolkit" and "OpenSSL Project" must not be used to
+ *    endorse or promote products derived from this software without
+ *    prior written permission. For written permission, please contact
+ *    licensing@OpenSSL.org.
+ *
+ * 5. Products derived from this software may not be called "OpenSSL"
+ *    nor may "OpenSSL" appear in their names without prior written
+ *    permission of the OpenSSL Project.
+ *
+ * 6. Redistributions of any form whatsoever must retain the following
+ *    acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit (http://www.OpenSSL.org/)"
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE OpenSSL PROJECT ``AS IS'' AND ANY
+ * EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE OpenSSL PROJECT OR
+ * ITS CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+ * STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+ * OF THE POSSIBILITY OF SUCH DAMAGE.
+ * ====================================================================
+ *
+ * This product includes cryptographic software written by Eric Young
+ * (eay@cryptsoft.com).  This product includes software written by Tim
+ * Hudson (tjh@cryptsoft.com).
+ *
+ */
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libSceLibreSsl/include/ObjectTable.hpp"
@@ -6,10 +314,12 @@
 #include "prx/libc/include/General.hpp"
 
 #include <array>
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -60,6 +370,22 @@ constexpr int OddNumberOfDigits = 112;
 constexpr int UnknownBitStringArgument = 111;
 constexpr int UnknownExtension = 129;
 constexpr int UnknownExtensionName = 130;
+constexpr int InvalidName = 106;
+constexpr int UnsupportedOption = 117;
+constexpr int BadIpAddress = 118;
+constexpr int BadObject = 119;
+constexpr int MissingConfValue = 124;
+constexpr int InvalidSyntax = 143;
+
+constexpr unsigned char ExplicitZeroTag = 0xa0;
+constexpr unsigned char Rfc822NameTag = 0x81;
+constexpr unsigned char DnsNameTag = 0x82;
+constexpr unsigned char UriTag = 0x86;
+constexpr unsigned char IpAddressTag = 0x87;
+constexpr unsigned char RegisteredIdTag = 0x88;
+
+constexpr std::size_t MaxLocalPart = 64;
+constexpr std::size_t MaxDomainPart = 255;
 
 constexpr std::int32_t OctetStringType = 4;
 
@@ -275,15 +601,22 @@ bool CopyBuiltInObjectEncoding(const LibreSslAsn1Object* object, std::vector<uns
     return true;
 }
 
-bool EncodeObject(std::string_view text, std::vector<unsigned char>& content) {
-    if (text.empty()) return false;
+bool EncodeNamedObject(std::string_view text, std::vector<unsigned char>& content) {
     if (LibreSsl3::CopyRegisteredObjectEncoding(text, false, content)) return true;
     if (const LibreSslAsn1Object* object = BuiltInObjectByName(text, false))
         return CopyBuiltInObjectEncoding(object, content);
     if (LibreSsl3::CopyRegisteredObjectEncoding(text, true, content)) return true;
     if (const LibreSslAsn1Object* object = BuiltInObjectByName(text, true))
         return CopyBuiltInObjectEncoding(object, content);
-    return EncodeNumericObject(text, content);
+    return false;
+}
+
+bool EncodeObject(std::string_view text, std::vector<unsigned char>& content) {
+    return !text.empty() && (EncodeNamedObject(text, content) || EncodeNumericObject(text, content));
+}
+
+bool EncodeStrictObject(std::string_view text, std::vector<unsigned char>& content) {
+    return !text.empty() && (EncodeNamedObject(text, content) || LibreSsl3::EncodeRegisteredObjectText(text, content));
 }
 
 bool IsValidUtf8(std::string_view text) {
@@ -549,6 +882,413 @@ bool EncodeExtendedKeyUsage(void* conf, std::string_view text, std::vector<unsig
     return true;
 }
 
+bool ParseIntegerLiteral(std::string_view text, bool& negative, std::vector<unsigned char>& magnitude) {
+    if (text.empty()) return false;
+    if (text.front() == '-') {
+        negative = true;
+        text.remove_prefix(1);
+    }
+    if (text.empty()) return false;
+    bool hexadecimal = false;
+    if (text.size() >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+        hexadecimal = true;
+        text.remove_prefix(2);
+    }
+    if (text.empty()) return false;
+    if (text.front() == '-') {
+        negative = true;
+        text.remove_prefix(1);
+        if (text.empty()) NotImplemented_nid_no_patch(__func__);
+    }
+    for (const char digit : text) {
+        if (hexadecimal ? HexDigit(digit) < 0 : (digit < '0' || digit > '9')) return false;
+    }
+    magnitude = hexadecimal ? HexBytes(text) : DecimalBytes(text);
+    if (magnitude.size() == 1 && magnitude[0] == 0) negative = false;
+    return true;
+}
+
+std::vector<unsigned char> IntegerContent(bool negative, const std::vector<unsigned char>& magnitude) {
+    if (magnitude.empty() || (magnitude.size() == 1 && magnitude[0] == 0)) return {0};
+    std::vector<unsigned char> content = magnitude;
+    if (!negative) {
+        if ((content[0] & 0x80) != 0) content.insert(content.begin(), 0);
+        return content;
+    }
+    unsigned int carry = 1;
+    for (std::size_t index = content.size(); index != 0; --index) {
+        const unsigned int sum =
+            static_cast<unsigned int>(static_cast<unsigned char>(~content[index - 1])) + carry;
+        content[index - 1] = static_cast<unsigned char>(sum & 0xff);
+        carry = sum >> 8;
+    }
+    if ((content[0] & 0x80) == 0) content.insert(content.begin(), 0xff);
+    while (content.size() > 1 && content[0] == 0xff && (content[1] & 0x80) != 0)
+        content.erase(content.begin());
+    return content;
+}
+
+bool IsAscii(char value) {
+    return static_cast<unsigned char>(value) < 0x80;
+}
+
+bool IsAlphaNumeric(char value) {
+    return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z');
+}
+
+bool IsValidDomain(std::string_view domain, bool wildcards) {
+    if (domain.size() > MaxDomainPart) return false;
+    char previous = 0;
+    char current = 0;
+    int component = 0;
+    for (std::size_t index = 0; index < domain.size(); ++index) {
+        previous = current;
+        current = domain[index];
+        if (!IsAlphaNumeric(current) && current != '-' && current != '.' && current != '_' && current != '*') return false;
+        if (!wildcards && current == '*') return false;
+        if (current == '-' && (component == 0 || index == domain.size() - 1)) return false;
+        if (current == '.' && ((component == 0 && index != 0) || index == domain.size() - 1)) return false;
+        if (current == '.') {
+            if (previous == '-') return false;
+            component = 0;
+            continue;
+        }
+        if (previous == '*') return false;
+        if (++component > 63) return false;
+    }
+    return true;
+}
+
+bool IsDottedQuad(std::string_view text) {
+    int parts = 0;
+    std::size_t index = 0;
+    for (;;) {
+        unsigned int value = 0;
+        const std::size_t start = index;
+        while (index < text.size() && text[index] >= '0' && text[index] <= '9') {
+            value = value * 10 + static_cast<unsigned int>(text[index++] - '0');
+            if (value > 255) return false;
+        }
+        if (index == start || (index - start > 1 && text[start] == '0')) return false;
+        ++parts;
+        if (index == text.size()) return parts == 4;
+        if (text[index++] != '.' || parts == 4) return false;
+    }
+}
+
+bool IsValidDnsName(std::string_view name) {
+    if (name.empty() || name.front() == '.') return false;
+    if (name.size() < 4 && name.front() == '*') return false;
+    return IsValidDomain(name, true);
+}
+
+bool IsValidHost(std::string_view host, bool permitAddress) {
+    if (host.empty() || host.front() == '.') return false;
+    if (!permitAddress && IsDottedQuad(host)) return false;
+    return IsValidDomain(host, false);
+}
+
+bool IsLocalPartCharacter(char value) {
+    constexpr std::string_view Punctuation = "!#$%&'*+-/=?^_`{|}~.";
+    return IsAlphaNumeric(value) || Punctuation.find(value) != std::string_view::npos;
+}
+
+bool IsValidMailbox(std::string_view mailbox) {
+    if (mailbox.empty() || mailbox.size() > MaxLocalPart + MaxDomainPart + 1) return false;
+    std::string working;
+    std::string domain;
+    bool hasLocal = false;
+    bool accept = false;
+    bool quoted = false;
+    for (std::size_t index = 0; index < mailbox.size(); ++index) {
+        const char current = mailbox[index];
+        const char next = index + 1 < mailbox.size() ? mailbox[index + 1] : 0;
+        if (!IsAscii(current) || current == '\r' || current == '\n') return false;
+        if (index == 0) {
+            if (current == '"') quoted = true;
+            if (current == '.') return false;
+        }
+        if (accept) {
+            if (working.size() >= MaxDomainPart) return false;
+            working.push_back(current);
+            accept = false;
+            continue;
+        }
+        if (hasLocal) {
+            if (working.size() >= MaxDomainPart) return false;
+            working.push_back(current);
+            if (index == mailbox.size() - 1) domain = working;
+            continue;
+        }
+        if (working.size() >= MaxLocalPart) break;
+        if (quoted) {
+            if (current == '\\') {
+                accept = true;
+                continue;
+            }
+            if (current == '"' && index != 0) {
+                if (next != '@') return false;
+                quoted = false;
+            }
+            if (current == '\t') return false;
+            working.push_back(current);
+            continue;
+        }
+        if (current == '@') {
+            if (working.empty()) return false;
+            hasLocal = true;
+            working.clear();
+            continue;
+        }
+        if (current == '\\') {
+            if (!IsLocalPartCharacter(next)) return false;
+            accept = true;
+        }
+        if (!IsLocalPartCharacter(current)) return false;
+        working.push_back(current);
+    }
+    return hasLocal && !domain.empty() && IsValidHost(domain, false);
+}
+
+bool IsValidUri(std::string_view uri) {
+    if (uri.size() < 3) return false;
+    std::size_t authority = std::string_view::npos;
+    for (std::size_t index = 0; index + 1 < uri.size(); ++index) {
+        if (!IsAscii(uri[index])) return false;
+        if (uri[index] == '/' && uri[index + 1] == '/') {
+            authority = index + 2;
+            break;
+        }
+    }
+    if (authority == std::string_view::npos) return true;
+    std::size_t host = std::string_view::npos;
+    std::size_t length = 0;
+    for (std::size_t index = authority; index < uri.size(); ++index) {
+        const char current = uri[index];
+        if (!IsAscii(current)) return false;
+        if (current == '@') {
+            length = 0;
+            if (host != std::string_view::npos) break;
+            host = index + 1;
+            continue;
+        }
+        if (current == ':' || current == '/' || current == '?' || current == '#') break;
+        ++length;
+    }
+    if (length == 0) return false;
+    if (host == std::string_view::npos) host = authority;
+    return IsValidHost(uri.substr(host, length), true);
+}
+
+bool ParseIpv4(const char* text, unsigned char* address) {
+    int octets[4]{};
+    if (std::sscanf(text, "%d.%d.%d.%d", &octets[0], &octets[1], &octets[2], &octets[3]) != 4) return false;
+    for (int index = 0; index < 4; ++index) {
+        if (octets[index] < 0 || octets[index] > 255) return false;
+        address[index] = static_cast<unsigned char>(octets[index]);
+    }
+    return true;
+}
+
+bool ParseIpv6(const std::string& text, std::array<unsigned char, 16>& address) {
+    std::array<unsigned char, 16> groups{};
+    std::size_t total = 0;
+    std::size_t zeroPosition = std::string::npos;
+    int zeroCount = 0;
+    std::size_t start = 0;
+    for (;;) {
+        const std::size_t colon = text.find(':', start);
+        const std::size_t end = colon == std::string::npos ? text.size() : colon;
+        const std::size_t length = end - start;
+        if (total == 16) return false;
+        if (length == 0) {
+            if (zeroPosition == std::string::npos) zeroPosition = total;
+            else if (zeroPosition != total) return false;
+            ++zeroCount;
+        } else if (length > 4) {
+            if (total > 12 || end != text.size() || !ParseIpv4(text.c_str() + start, groups.data() + total)) return false;
+            total += 4;
+        } else {
+            unsigned int value = 0;
+            for (std::size_t index = start; index < end; ++index) {
+                const int digit = HexDigit(text[index]);
+                if (digit < 0) return false;
+                value = (value << 4) | static_cast<unsigned int>(digit);
+            }
+            groups[total++] = static_cast<unsigned char>(value >> 8);
+            groups[total++] = static_cast<unsigned char>(value & 0xff);
+        }
+        if (colon == std::string::npos) break;
+        start = colon + 1;
+    }
+    address = groups;
+    if (zeroPosition == std::string::npos) return total == 16;
+    if (total == 16 || zeroCount > 3) return false;
+    if (zeroCount == 3 && total > 0) return false;
+    if (zeroCount == 2 && zeroPosition != 0 && zeroPosition != total) return false;
+    if (zeroCount == 1 && (zeroPosition == 0 || zeroPosition == total)) return false;
+    address.fill(0);
+    std::copy(groups.begin(), groups.begin() + static_cast<std::ptrdiff_t>(zeroPosition), address.begin());
+    std::copy(groups.begin() + static_cast<std::ptrdiff_t>(zeroPosition), groups.begin() + static_cast<std::ptrdiff_t>(total),
+        address.begin() + static_cast<std::ptrdiff_t>(zeroPosition + 16 - total));
+    return true;
+}
+
+bool NameMatches(std::string_view name, std::string_view expected) {
+    if (name.substr(0, expected.size()) != expected) return false;
+    return name.size() == expected.size() || name[expected.size()] == '.';
+}
+
+bool EncodeGeneralName(std::string_view name, const std::optional<std::string>& value,
+    std::vector<unsigned char>& der) {
+    if (!value) {
+        PutError(MissingConfValue);
+        return false;
+    }
+    unsigned char tag = 0;
+    if (NameMatches(name, "email")) tag = Rfc822NameTag;
+    else if (NameMatches(name, "URI")) tag = UriTag;
+    else if (NameMatches(name, "DNS")) tag = DnsNameTag;
+    else if (NameMatches(name, "RID")) tag = RegisteredIdTag;
+    else if (NameMatches(name, "IP")) tag = IpAddressTag;
+    else if (NameMatches(name, "dirName") || NameMatches(name, "otherName")) NotImplemented_nid_no_patch(__func__);
+    else {
+        PutError(UnsupportedOption);
+        return false;
+    }
+    std::vector<unsigned char> content;
+    if (tag == RegisteredIdTag) {
+        if (!EncodeStrictObject(*value, content)) {
+            PutError(BadObject);
+            return false;
+        }
+    } else if (tag == IpAddressTag) {
+        if (value->find(':') == std::string::npos) {
+            content.resize(4);
+            if (!ParseIpv4(value->c_str(), content.data())) {
+                PutError(BadIpAddress);
+                return false;
+            }
+        } else {
+            std::array<unsigned char, 16> address{};
+            if (!ParseIpv6(*value, address)) {
+                PutError(BadIpAddress);
+                return false;
+            }
+            content.assign(address.begin(), address.end());
+        }
+    } else {
+        const bool valid = tag == DnsNameTag ? IsValidDnsName(*value)
+            : tag == UriTag ? IsValidUri(*value) : IsValidMailbox(*value);
+        if (!valid) {
+            PutError(BadObject);
+            return false;
+        }
+        content.assign(value->begin(), value->end());
+    }
+    AppendTlv(der, tag, content);
+    return true;
+}
+
+bool EncodeAlternativeNames(void* conf, int nid, std::string_view text, std::vector<unsigned char>& der) {
+    std::vector<ListEntry> entries;
+    if (!ListValue(conf, text, entries)) return false;
+    std::vector<unsigned char> content;
+    for (const ListEntry& entry : entries) {
+        const bool copiesSubject = nid == 85 && NameMatches(entry.name, "email") && entry.value &&
+            (*entry.value == "copy" || *entry.value == "move");
+        const bool copiesIssuer = nid == 86 && NameMatches(entry.name, "issuer") && entry.value == "copy";
+        if (copiesSubject || copiesIssuer) NotImplemented_nid_no_patch(__func__);
+        if (!EncodeGeneralName(entry.name, entry.value, content)) return false;
+    }
+    AppendTlv(der, SequenceTag, content);
+    return true;
+}
+
+bool EncodeBasicConstraints(void* conf, std::string_view text, std::vector<unsigned char>& der) {
+    std::vector<ListEntry> entries;
+    if (!ListValue(conf, text, entries)) return false;
+    bool authority = false;
+    std::optional<std::vector<unsigned char>> pathLength;
+    for (const ListEntry& entry : entries) {
+        if (entry.name == "CA") {
+            const std::string value = entry.value.value_or("");
+            if (value == "TRUE" || value == "true" || value == "Y" || value == "y" || value == "YES" || value == "yes") {
+                authority = true;
+            } else if (value == "FALSE" || value == "false" || value == "N" || value == "n" || value == "NO" || value == "no") {
+                authority = false;
+            } else {
+                PutError(InvalidBooleanString);
+                return false;
+            }
+        } else if (entry.name == "pathlen") {
+            if (!entry.value) {
+                PutError(InvalidNullValue);
+                return false;
+            }
+            bool negative = false;
+            std::vector<unsigned char> magnitude;
+            if (!ParseIntegerLiteral(*entry.value, negative, magnitude)) {
+                PutError(BnDec2BnError);
+                return false;
+            }
+            pathLength = IntegerContent(negative, magnitude);
+        } else {
+            PutError(InvalidName);
+            return false;
+        }
+    }
+    std::vector<unsigned char> content;
+    if (authority) content = {BooleanTag, 0x01, 0xff};
+    if (pathLength) AppendTlv(content, IntegerTag, *pathLength);
+    AppendTlv(der, SequenceTag, content);
+    return true;
+}
+
+bool EncodeDistributionPoints(void* conf, std::string_view text, std::vector<unsigned char>& der) {
+    std::vector<ListEntry> entries;
+    if (!ListValue(conf, text, entries)) return false;
+    std::vector<unsigned char> content;
+    for (const ListEntry& entry : entries) {
+        if (!entry.value) NotImplemented_nid_no_patch(__func__);
+        std::vector<unsigned char> name;
+        if (!EncodeGeneralName(entry.name, entry.value, name)) return false;
+        std::vector<unsigned char> fullName;
+        AppendTlv(fullName, ExplicitZeroTag, name);
+        std::vector<unsigned char> point;
+        AppendTlv(point, ExplicitZeroTag, fullName);
+        AppendTlv(content, SequenceTag, point);
+    }
+    AppendTlv(der, SequenceTag, content);
+    return true;
+}
+
+bool EncodeAccessDescriptions(void* conf, std::string_view text, std::vector<unsigned char>& der) {
+    std::vector<ListEntry> entries;
+    if (!ListValue(conf, text, entries)) return false;
+    std::vector<unsigned char> content;
+    for (const ListEntry& entry : entries) {
+        const std::size_t separator = entry.name.find(';');
+        if (separator == std::string::npos) {
+            PutError(InvalidSyntax);
+            return false;
+        }
+        std::vector<unsigned char> location;
+        if (!EncodeGeneralName(std::string_view(entry.name).substr(separator + 1), entry.value, location)) return false;
+        std::vector<unsigned char> method;
+        if (!EncodeStrictObject(std::string_view(entry.name).substr(0, separator), method)) {
+            PutError(BadObject);
+            return false;
+        }
+        std::vector<unsigned char> description;
+        AppendTlv(description, ObjectTag, method);
+        description.insert(description.end(), location.begin(), location.end());
+        AppendTlv(content, SequenceTag, description);
+    }
+    AppendTlv(der, SequenceTag, content);
+    return true;
+}
+
 enum class Format {
     Ascii,
     Utf8,
@@ -724,52 +1464,6 @@ bool ParseAsn1(std::string_view text, LibreSsl3X509V3Context* ctx, Asn1Value& re
         if (comma == std::string_view::npos) return false;
         start = comma + 1;
     }
-}
-
-bool ParseIntegerLiteral(std::string_view text, bool& negative, std::vector<unsigned char>& magnitude) {
-    if (text.empty()) return false;
-    if (text.front() == '-') {
-        negative = true;
-        text.remove_prefix(1);
-    }
-    if (text.empty()) return false;
-    bool hexadecimal = false;
-    if (text.size() >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
-        hexadecimal = true;
-        text.remove_prefix(2);
-    }
-    if (text.empty()) return false;
-    if (text.front() == '-') {
-        negative = true;
-        text.remove_prefix(1);
-        if (text.empty()) NotImplemented_nid_no_patch(__func__);
-    }
-    for (const char digit : text) {
-        if (hexadecimal ? HexDigit(digit) < 0 : (digit < '0' || digit > '9')) return false;
-    }
-    magnitude = hexadecimal ? HexBytes(text) : DecimalBytes(text);
-    if (magnitude.size() == 1 && magnitude[0] == 0) negative = false;
-    return true;
-}
-
-std::vector<unsigned char> IntegerContent(bool negative, const std::vector<unsigned char>& magnitude) {
-    if (magnitude.empty() || (magnitude.size() == 1 && magnitude[0] == 0)) return {0};
-    std::vector<unsigned char> content = magnitude;
-    if (!negative) {
-        if ((content[0] & 0x80) != 0) content.insert(content.begin(), 0);
-        return content;
-    }
-    unsigned int carry = 1;
-    for (std::size_t index = content.size(); index != 0; --index) {
-        const unsigned int sum =
-            static_cast<unsigned int>(static_cast<unsigned char>(~content[index - 1])) + carry;
-        content[index - 1] = static_cast<unsigned char>(sum & 0xff);
-        carry = sum >> 8;
-    }
-    if ((content[0] & 0x80) == 0) content.insert(content.begin(), 0xff);
-    while (content.size() > 1 && content[0] == 0xff && (content[1] & 0x80) != 0)
-        content.erase(content.begin());
-    return content;
 }
 
 bool EncodeString(const Asn1Value& value, const std::string_view text, std::vector<unsigned char>& der) {
@@ -1024,6 +1718,21 @@ LibreSsl3X509Extension* PlainExtension(void* conf, int nid, bool critical, std::
     }
     case 83:
         if (!EncodeBitNames(conf, text, KeyUsageNames, std::size(KeyUsageNames), der)) return nullptr;
+        break;
+    case 85:
+    case 86:
+        if (!EncodeAlternativeNames(conf, nid, text, der)) return nullptr;
+        break;
+    case 87:
+        if (!EncodeBasicConstraints(conf, text, der)) return nullptr;
+        break;
+    case 103:
+    case 857:
+        if (!EncodeDistributionPoints(conf, text, der)) return nullptr;
+        break;
+    case 177:
+    case 398:
+        if (!EncodeAccessDescriptions(conf, text, der)) return nullptr;
         break;
     case 126:
         if (!EncodeExtendedKeyUsage(conf, text, der)) return nullptr;
