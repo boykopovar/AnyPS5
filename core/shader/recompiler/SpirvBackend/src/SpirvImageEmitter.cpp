@@ -2458,6 +2458,14 @@ std::uint32_t LockedNarrowImageAtomic(SpirvValueEmitContext& ctx, const ImageEmi
     });
 }
 
+std::uint32_t ImageAtomicsIgnored(SpirvEmitterState& state, std::uint32_t resource) {
+    const auto& layout = state.program.Metadata().bindings;
+    const auto flags = layout.sampledImageStateCount != 0u
+        ? EmitShiftRightConstant(state, EmitShaderDataDwordLoad(state, layout.SampledImageStateDword() + resource), RuntimeAbi::SampledImageComponentShift)
+        : state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageComponentBase + resource, 0u);
+    return EmitCompareU32Constant(state, spv::OpINotEqual, EmitAndConstant(state, flags, PipelineSpecialization::ImageAtomicsIgnored), 0u);
+}
+
 void EmitAtomicOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     auto& state = ctx.state;
     const auto opcode = access.inst.Opcode();
@@ -2468,16 +2476,29 @@ void EmitAtomicOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
         condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, Binary(state, spv::OpIEqual, TypeBool(state), layer, ConstantU32(state, 0u)));
     }
     condition = CubeFaceInRange(ctx, access, condition);
+    const bool wide = IsImageAtomic64Opcode(opcode);
+    const auto resultType = wide ? TypeU64(state) : TypeU32(state);
+    auto skipped = wide ? ConstantU64(state, 0u) : ConstantU32(state, 0u);
+    if (access.image.table == NoTable) {
+        const auto ignored = ImageAtomicsIgnored(state, access.mem.resource);
+        condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, Unary(state, spv::OpLogicalNot, TypeBool(state), ignored));
+        auto selector = ignored;
+        if (wide) {
+            selector = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 2u), selector, ignored, ignored);
+        }
+        skipped = Select(state, resultType, selector, ctx.Arg(access.inst, 2), skipped);
+    }
     if (NarrowImageAtomicBits(access.image) != 0u) {
-        ctx.Define(access.inst, EmitValueOrZeroIfCondition(state, condition, [&]() { return LockedNarrowImageAtomic(ctx, access); }));
+        ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, resultType, skipped, [&]() { return LockedNarrowImageAtomic(ctx, access); }));
         return;
     }
     if (IsImageAtomic64Opcode(opcode) && state.requirements.imageAtomicLocks) {
-        ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, TypeU64(state), ConstantU64(state, 0u), [&]() { return LockedImageAtomic64(ctx, access); }));
+        ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, resultType, skipped, [&]() { return LockedImageAtomic64(ctx, access); }));
         return;
     }
     if (IsImageAtomic64Opcode(opcode)) {
-        ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, TypeU64(state), ConstantU64(state, 0u), [&]() {
+        ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, resultType, skipped, [&]() {
             const auto scalar = TypeScalarU64(state);
             const auto pointer = state.module.AllocateId();
             state.module.AddFunction(spv::OpImageTexelPointer, TypePointer(state, spv::StorageClassImage, scalar), pointer, StorageImageDescriptorPointer(state, access.mem.resource), CoordU32(ctx, access), ConstantU32(state, 0));
@@ -2500,7 +2521,7 @@ void EmitAtomicOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
         return;
     }
     const auto value = ctx.Arg(access.inst, 2);
-    ctx.Define(access.inst, EmitValueOrZeroIfCondition(state, condition, [&]() {
+    ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, resultType, skipped, [&]() {
         const auto pointer = state.module.AllocateId();
         const auto pointerType = TypePointer(state, spv::StorageClassImage, TypeU32(state));
         state.module.AddFunction(spv::OpImageTexelPointer, pointerType, pointer, StorageImageDescriptorPointer(state, access.mem.resource), CoordU32(ctx, access), ImageSampleIndex(ctx, access));
@@ -3003,7 +3024,8 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         return value->HasImmediate() ? value : nullptr;
     };
     const bool hasOffset = setup.layout.offset != NoImageComponent;
-    const bool foldOffset = hasOffset && FoldsTexelOffsets(state.program.Info().samplers.at(mem.sampler)) && ResourceMaterializer::UnnormalizedSampleMismatch(image) == nullptr;
+    const bool takesUnnormalized = ResourceMaterializer::UnnormalizedSampleMismatch(image) == nullptr;
+    const bool foldOffset = hasOffset && takesUnnormalized && FoldsTexelOffsets(state.program.Info().samplers.at(mem.sampler));
     const auto foldedMask = operandMask;
     const auto foldedOperands = operands;
     const bool gatherExtended = std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(spv::CapabilityImageGatherExtended)) != state.supportedCapabilities.end();
@@ -3097,8 +3119,8 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
     };
     std::uint32_t sample = 0;
     const bool alreadyBaseLevel = !hasOffset && opcode == spv::OpImageSampleExplicitLod && operandMask == spv::ImageOperandsLodMask && !HasFlag(mem, RdnaImageSampleFlagLod) && setup.layout.clamp == NoImageComponent;
-    const bool scaledIfUnnormalized = !setup.dref && (operandMask & spv::ImageOperandsLodMask) != 0u && SamplesScaledIfUnnormalized(state.program.Info().samplers.at(mem.sampler));
-    const bool baseLevelIfUnnormalized = !setup.dref && !alreadyBaseLevel && SamplesBaseLevelIfUnnormalized(state.program.Info().samplers.at(mem.sampler));
+    const bool scaledIfUnnormalized = !setup.dref && takesUnnormalized && (operandMask & spv::ImageOperandsLodMask) != 0u && SamplesScaledIfUnnormalized(state.program.Info().samplers.at(mem.sampler));
+    const bool baseLevelIfUnnormalized = !setup.dref && !alreadyBaseLevel && takesUnnormalized && SamplesBaseLevelIfUnnormalized(state.program.Info().samplers.at(mem.sampler));
     if (scaledIfUnnormalized) {
         const auto selector = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::UnnormalizedScaledBase + mem.sampler, 0u);
         const auto mode = Binary(state, spv::OpBitwiseAnd, TypeU32(state), selector, ConstantU32(state, 3u));
