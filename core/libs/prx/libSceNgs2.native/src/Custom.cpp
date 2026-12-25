@@ -145,7 +145,10 @@ int Ngs2CheckCustomRack(std::uint32_t rackId, const Ngs2CustomRackOption& option
         if (option.state_size < SCE_NGS2_CUSTOM_SUBMIXER_MIN_STATE_SIZE) return SCE_NGS2_ERROR_INVALID_STATE_SIZE;
     }
     if (option.num_modules > SCE_NGS2_CUSTOM_MAX_MODULES || option.rack_option.max_ports > SCE_NGS2_CUSTOM_MAX_PORTS) APS5_INVALID_ARG_EX;
-    if (rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING && option.num_modules != 0) return CheckMasteringModules(option);
+    if (rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING) {
+        if (option.num_modules != 0) return CheckMasteringModules(option);
+        if (!PS4_LIBRARY && option.state_size < SCE_NGS2_CUSTOM_MASTERING_MIN_STATE_SIZE) return SCE_NGS2_ERROR_INVALID_STATE_SIZE;
+    }
     for (std::uint32_t m = 0; m < option.num_modules; m++) {
         const auto& info = option.module[m];
         if (info.module_id == SCE_NGS2_CUSTOM_MODULE_ID_USER_FX2) {
@@ -439,13 +442,13 @@ bool Ngs2MasteringOutputUnbound(const Ngs2Voice& voice, std::uint32_t numBuffers
 
 int Ngs2CheckMasteringParamId(const Ngs2Rack& rack, std::uint32_t id) {
     if (id == SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_GAIN) return PS4_LIBRARY ? SCE_NGS2_ERROR_PS4_INVALID_VOICE_CONTROL_ID : SCE_NGS2_ERROR_INVALID_VOICE_CONTROL_ID;
+    const auto control = id & 0xffffu;
+    if ((id >> 16) == SCE_NGS2_RACK_ID_CUSTOM_MASTERING && control >= 2 && control <= 6) return SCE_NGS2_ERROR_INVALID_VOICE_CONTROL_ID;
     if (rack.numModules == 0) return SCE_NGS2_OK;
     if ((id & 0xffff00e0u) == 0x40000000u) {
         const auto index = id & 0x1fu;
         return index < rack.customModuleIds.size() && rack.customModuleIds[index] == ((id >> 8) & 0xffu) ? SCE_NGS2_OK : SCE_NGS2_ERROR_INVALID_PARAM_ID;
     }
-    const auto control = id & 0xffffu;
-    if ((id >> 16) == SCE_NGS2_RACK_ID_CUSTOM_MASTERING && control >= 2 && control <= 6) return SCE_NGS2_ERROR_INVALID_VOICE_CONTROL_ID;
     if ((id >> 16) == SCE_NGS2_RACK_ID_MASTERING && (control == 2 || control == 3 || control == 4 || control == 6)) return SCE_NGS2_ERROR_INVALID_PARAM_ID;
     return SCE_NGS2_OK;
 }
