@@ -38,8 +38,6 @@
 
 namespace ShaderRecompiler {
 
-static_assert(ShaderInfo::MaxSamplers <= std::numeric_limits<std::uint64_t>::digits);
-
 namespace {
 
 using ImageTableAbi::PoisonReason;
@@ -126,7 +124,7 @@ bool nullImageDescriptor(const ImageResource& image, const DescriptorValue& desc
     if (nullImageDescriptor(descriptor) || unboundTableSlot(image, descriptor)) return true;
     const auto type = rawImageType(descriptor);
     if (image.table == NoTable && image.resourceClass == ImageResourceClass::Sampled && image.read && !image.written && !image.atomic && type >= ImageType::Color1D && type <= ImageType::Color2DMsaa && imageFormatUnset(descriptor)) return true;
-    return static_cast<std::uint32_t>(type) <= 1u && image.table == NoTable && (image.read || image.written) && !image.atomic;
+    return static_cast<std::uint32_t>(type) <= 1u && image.table == NoTable && (image.read || image.written) && (!image.atomic || !GcnGuestShaders());
 }
 
 bool gcnUnboundSampledImage(const ImageResource& image, const DescriptorValue& descriptor) {
@@ -2255,7 +2253,7 @@ bool disabledBufferAccesses(const IrResourcePlan& plan, std::uint32_t index, con
 }
 
 bool narrowAtomic64Image(const ImageResource& image, const DescriptorValue& descriptor) {
-    if (!image.atomic64 || image.table != NoTable || descriptor.dwordCount != 8u || nullImageDescriptor(descriptor)) return false;
+    if (!image.atomic64 || image.table != NoTable || descriptor.dwordCount != 8u || nullImageDescriptor(image, descriptor)) return false;
     const auto code = (descriptor.dwords[1] >> 20u) & 0x1ffu;
     if (code == 0u || code > static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float)) return false;
     const auto bytes = GetImageFormatInfo(static_cast<IrBufferFormat>(code)).byteSize;
@@ -2558,7 +2556,7 @@ bool VerifyTableResolutionReuse() {
 struct TableImageInput {
     std::uint32_t resource = 0;
     bool reducing = false;
-    std::uint64_t directSamplers = 0;
+    SamplerMask directSamplers;
     ImageResource image;
     std::vector<ImageResource> modes;
 
@@ -2588,10 +2586,10 @@ ImageResource resolutionView(ImageResource image) {
     return image;
 }
 
-std::uint64_t directSamplerMask(const ShaderInfo& info, std::uint32_t resource) {
-    std::uint64_t mask = 0;
+SamplerMask directSamplerMask(const ShaderInfo& info, std::uint32_t resource) {
+    SamplerMask mask;
     for (const auto& pair : info.sampledPairs) {
-        if (pair.image == resource && info.samplers.at(pair.sampler).table == NoTable) mask |= std::uint64_t{1} << pair.sampler;
+        if (pair.image == resource && info.samplers.at(pair.sampler).table == NoTable) mask.Set(pair.sampler);
     }
     return mask;
 }
@@ -2629,7 +2627,7 @@ std::uint64_t resolutionInputsHash(const ShaderInfo& info, const ElementFlags& r
         if (image.table == NoTable) continue;
         mix(resource);
         mix(reducing[resource] ? 1u : 0u);
-        mix(directSamplerMask(info, resource));
+        for (const auto word : directSamplerMask(info, resource).words) mix(word);
         mixImageFields(mix, image);
         const auto& modes = info.runtimeImageModes[resource];
         mix(modes.size());
@@ -2798,9 +2796,9 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
     };
     HashScratchIndex elementIndex{threadScratch<HashSlot, ElementIndexTag>()};
     HashScratchIndex samplerIndex{threadScratch<HashSlot, SamplerIndexTag>()};
-    std::vector<std::uint64_t> directSamplers(info.images.size(), 0u);
+    std::vector<SamplerMask> directSamplers(info.images.size());
     for (const auto& pair : info.sampledPairs) {
-        if (info.samplers.at(pair.sampler).table == NoTable) directSamplers.at(pair.image) |= std::uint64_t{1} << pair.sampler;
+        if (info.samplers.at(pair.sampler).table == NoTable) directSamplers.at(pair.image).Set(pair.sampler);
     }
     const auto reducingSampler = reducingSamplers(info, snapshot);
     std::uint64_t decodes = 0;
@@ -2883,7 +2881,7 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
                 } else {
                     if (!index.has_value()) {
                         index = static_cast<std::uint32_t>(out.elements.size());
-                        out.elements.push_back({element, mode.dimension, mode.depthCompare, kind, 0u, image.atomic, image.atomic64});
+                        out.elements.push_back({element, mode.dimension, mode.depthCompare, kind, SamplerMask{}, image.atomic, image.atomic64});
                         elementIndex.Insert(hash, *index);
                     }
                     out.elements[*index].samplers |= directSamplers[resource];
@@ -3738,6 +3736,12 @@ std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageRe
 
 bool ResourceMaterializer::NullImageDescriptor(const ImageResource& image, const DescriptorValue& descriptor) {
     return nullImageDescriptor(image, descriptor);
+}
+
+bool ResourceMaterializer::IgnoresImageAtomics(const ImageResource& image, const DescriptorValue& descriptor) {
+    if (!image.atomic || image.table != NoTable || GcnGuestShaders() || static_cast<std::uint32_t>(rawImageType(descriptor)) > 1u) return false;
+    const auto& words = descriptor.dwords;
+    return (words[0] | words[1] | (words[2] & 0x7fffffffu) | words[3]) != 0u;
 }
 
 const char* ResourceMaterializer::UnnormalizedSampleMismatch(const ImageResource& image) {
