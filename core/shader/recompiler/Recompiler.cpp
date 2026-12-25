@@ -19,6 +19,7 @@
 #include "FragmentOutputSpecialization.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include <spirv/unified1/spirv.hpp>
+#include "SpirvBackend/SpirvAnalysis.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "ShaderDiskCache.hpp"
 #include "HostMemory.hpp"
@@ -1003,6 +1004,32 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     program.Metadata().bindingLayoutComplete = false;
     const bool stencilReplay = request.shader.stage == ShaderStage::Fragment && std::ranges::any_of(program.Info().outputs, [](const StageOutput& output) { return output.kind == StageOutputKind::StencilRef; }) && std::ranges::find(request.target.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityStencilExportEXT)) == request.target.supportedCapabilities.end();
     auto bindings = bindingAllocator.Allocate(program, request.layout, registration, stencilReplay);
+    const bool usesBindlessHeap = BindlessLowering(request) && ResourceMaterializer::UsesBindlessImages(program.Info(), program.Resources().stage);
+    const auto fitsDescriptorLimits = [&] {
+        const bool compute = program.Resources().stage == IrShaderStage::Compute;
+        const auto buffers = DriverStorageBufferCount(program.Info().sharedMemoryBytes != 0u, compute && AnalyzeProgramRequirements(program).functionScratch, compute && program.Metadata().splitState, usesBindlessHeap);
+        const bool meshWindow = request.target.meshWindowBuffer && program.Resources().stage == IrShaderStage::Mesh && program.Metadata().vectorWindowSize != 0u;
+        return FitsDescriptorLimits(bindings.layout, *request.target.descriptorLimits, buffers + (meshWindow ? 1u : 0u), usesBindlessHeap);
+    };
+    const auto runtimeLayoutRefusal = [&]() -> const char* {
+        const auto& limits = *request.target.descriptorLimits;
+        if (!fitsDescriptorLimits()) return "the run-time layout exceeds a descriptor limit of the device";
+        if (!ProvidesInactiveImages(bindings.layout, limits)) return "the run-time layout has an image heap whose inactive elements the device can fill with neither a null descriptor nor a placeholder image";
+        return nullptr;
+    };
+    const auto specializeUnfitLayout = [&] {
+        if (const char* refusal = !registration && bindings.layout.runtimeImageCount != 0u && request.target.descriptorLimits.has_value() ? runtimeLayoutRefusal() : nullptr; refusal != nullptr) {
+            static std::mutex mutex;
+            static std::set<std::uint64_t> logged;
+            if (std::lock_guard lock(mutex); logged.insert(request.shader.codeAddress).second) std::fprintf(stderr, "[runtime-descriptor-fields] 0x%llx specializes its image and sampler heaps: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), refusal);
+            program.Metadata().bindingLayoutComplete = false;
+            bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, false);
+        }
+        if (usesBindlessHeap && request.target.descriptorLimits && !fitsDescriptorLimits()) {
+            throw std::runtime_error("the bindless heap layout exceeds a descriptor limit of the device");
+        }
+    };
+    specializeUnfitLayout();
 
     SpirvTargetOptions targetOptions {};
     targetOptions.vulkanVersion = request.target.vulkanVersion;
@@ -1113,6 +1140,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
         registration = false;
         program.Metadata().bindingLayoutComplete = false;
         bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay);
+        specializeUnfitLayout();
         targetOptions.registrationModules = false;
         result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
     }
@@ -1240,6 +1268,46 @@ struct SpecializedSpirv {
     SharedSpirv spirv;
 };
 
+struct InjectedSpecializedFault {
+    std::atomic<std::uint32_t> remaining{0};
+};
+
+InjectedSpecializedFault& injectedSpecializedFault() {
+    static InjectedSpecializedFault fault;
+    return fault;
+}
+
+[[maybe_unused]] void consumeSpecializedModuleFault(std::vector<std::uint32_t>& words) {
+    auto& injected = injectedSpecializedFault();
+    auto left = injected.remaining.load(std::memory_order_relaxed);
+    while (left != 0u && !injected.remaining.compare_exchange_weak(left, left - 1u, std::memory_order_relaxed)) {}
+    if (left == 0u) return;
+    std::set<std::uint32_t> descriptorIds;
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = SpirvInstructions::InstructionWordCount(words, cursor);
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationBinding) descriptorIds.insert(words[cursor + 1u]);
+        cursor += count;
+    }
+    if (descriptorIds.empty()) return;
+    std::uint32_t victim = 0;
+    for (std::size_t cursor = 5; cursor < words.size() && victim == 0u;) {
+        const auto count = SpirvInstructions::InstructionWordCount(words, cursor);
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if ((op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain || op == spv::OpPtrAccessChain || op == spv::OpInBoundsPtrAccessChain) && count >= 4u && descriptorIds.contains(words[cursor + 3u])) victim = words[cursor + 3u];
+        cursor += count;
+    }
+    if (victim == 0u) return;
+    std::vector<std::uint32_t> compact(words.begin(), words.begin() + 5);
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = SpirvInstructions::InstructionWordCount(words, cursor);
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if (!(op == spv::OpVariable && words[cursor + 2u] == victim)) compact.insert(compact.end(), words.begin() + cursor, words.begin() + cursor + count);
+        cursor += count;
+    }
+    words.swap(compact);
+}
+
 std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
     auto source = SpecializeVertexInputTypes(artifact, classes);
     std::map<std::uint32_t, std::uint32_t> supplied;
@@ -1308,7 +1376,7 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
     }
     materialized = SpecializeFragmentOutputs(SpecializeSpirv(materialized), constants, specializedIds);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
-    materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, true, retained.empty());
+    materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, true, retained.empty(), true);
 #endif
     std::map<std::uint32_t, std::uint32_t> descriptorVariables;
     std::set<std::uint32_t> usedDescriptors;
@@ -1341,6 +1409,7 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
     }
     materialized = NormalizeSpirvConstants(compact);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
+    consumeSpecializedModuleFault(materialized);
     materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, false);
 #endif
     return materialized;
@@ -3488,6 +3557,10 @@ void InjectNanSpeculationFailures(std::uint32_t count, bool includingExact) {
     auto& injected = injectedNanFailures();
     injected.includingExact.store(includingExact, std::memory_order_relaxed);
     injected.remaining.store(count, std::memory_order_relaxed);
+}
+
+void InjectSpecializedModuleFault() {
+    injectedSpecializedFault().remaining.store(1u, std::memory_order_relaxed);
 }
 
 void SetResultMemoBudget(std::uint64_t bytes) {

@@ -458,10 +458,13 @@ bool PipelineInputsEnabled() {
     return pipelineInputsConfigured() && PipelineJournalEnabled();
 }
 
+std::filesystem::path PipelineInputsFile(const std::filesystem::path& directory) {
+    return PipelineJournalFile(directory).replace_extension(".inputs");
+}
+
 std::filesystem::path PipelineInputsPath() {
-    auto path = PipelineJournalPath();
-    if (!path.empty()) path.replace_extension(".inputs");
-    return path;
+    const auto journal = PipelineJournalPath();
+    return journal.empty() ? journal : PipelineInputsFile(journal.parent_path());
 }
 
 bool RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
