@@ -1,10 +1,39 @@
 import argparse
+import errno
+import io
 import json
 import math
+import os
 from pathlib import Path
 import sys
 
 import diagnostic_engine as engine
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 class Parser(argparse.ArgumentParser):
@@ -137,7 +166,7 @@ def diagnostics_main(argv):
         if options.output and options.command not in ("capture", "timeline"):
             with options.output.open("x", encoding="utf8") as stream:
                 print(text, file=stream)
-        print(text)
+        write_stdout(text + "\n")
         return 7 if result["status"] == "incomplete" else 0
     except (Exception, KeyboardInterrupt) as error:
         code = 6 if isinstance(error, KeyboardInterrupt) else 4 if isinstance(error, ImportError) else 3
@@ -146,7 +175,7 @@ def diagnostics_main(argv):
         message = str(error) or type(error).__name__
         if "--sanitize" in argv:
             message = engine.sanitize(message)
-        print(json.dumps({"schema_version": 1, "status": "error", "errors": [{"code": code, "message": message}]}))
+        write_stdout(json.dumps({"schema_version": 1, "status": "error", "errors": [{"code": code, "message": message}]}) + "\n")
         return code
 
 
