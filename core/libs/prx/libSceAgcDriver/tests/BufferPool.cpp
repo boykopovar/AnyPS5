@@ -616,6 +616,69 @@ void BufferDevicePlacement() {
     Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "Buffer device placement tests leaked resources");
 }
 
+void HeadroomSpillKeepsReserve() {
+    const auto setSpill = [](bool enabled) {
+#ifdef _WIN32
+        _putenv_s("APS5_SPILL_ALL_HOST", enabled ? "1" : "");
+#else
+        if (enabled) setenv("APS5_SPILL_ALL_HOST", "1", 1);
+        else unsetenv("APS5_SPILL_ALL_HOST");
+#endif
+    };
+    constexpr auto usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    const auto budget = reportedBudget;
+    const auto used = reportedUsage;
+    const auto spill = [&](VkDeviceSize deviceUsage) {
+        mock = MockDevice{};
+        mock.typeBits = 0b111u;
+        auto context = budgetContext();
+        context.memory.memoryTypeCount = 3;
+        context.memory.memoryTypes[1].propertyFlags = HostVisible;
+        context.memory.memoryTypes[2] = {HostVisible | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0};
+        reportedBudget = 2048 * MiB;
+        reportedUsage = deviceUsage;
+        mock.traceAttempts = true;
+        mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+        setSpill(true);
+        try {
+            static_cast<void>(Buffer::WithinDeviceLocalHeadroom(context, 40 * MiB, usage, HostVisible));
+        } catch (const std::exception&) {
+        }
+        setSpill(false);
+        Expect(!mock.attemptedTypes.empty() && mock.attemptedTypes.front() == 1, "a host-visible buffer checked for headroom was not first tried in the host heap");
+        return std::find(mock.attemptedTypes.begin(), mock.attemptedTypes.end(), 2u) != mock.attemptedTypes.end();
+    };
+    Expect(!spill(1900 * MiB), "a host-visible buffer checked for headroom spilled into a device-local heap within the last eighth of that heap's budget");
+    Expect(spill(1000 * MiB), "a host-visible buffer checked for headroom did not try to spill into a device-local heap with room in its budget");
+    mock = MockDevice{};
+    {
+        mock.typeBits = 0b111u;
+        auto context = budgetContext();
+        context.memory.memoryHeapCount = 3;
+        context.memory.memoryHeaps[2] = {16384 * MiB, 0};
+        context.memory.memoryTypeCount = 3;
+        context.memory.memoryTypes[1].propertyFlags = HostVisible;
+        context.memory.memoryTypes[2] = {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 2};
+        reportedBudget = 2048 * MiB;
+        reportedUsage = 1000 * MiB;
+        reportedSecondBudget = 8000 * MiB;
+        reportedSecondUsage = 0;
+        mock.traceAttempts = true;
+        mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+        setSpill(true);
+        try {
+            static_cast<void>(Buffer::WithinDeviceLocalHeadroom(context, 40 * MiB, usage, HostVisible));
+        } catch (const std::exception&) {
+        }
+        setSpill(false);
+        reportedSecondBudget = 0;
+        Expect(!mock.attemptedTypes.empty() && mock.attemptedTypes.front() == 1, "a coherent host-visible buffer checked for headroom was not first tried in its coherent host type");
+        Expect(std::find(mock.attemptedTypes.begin(), mock.attemptedTypes.end(), 2u) == mock.attemptedTypes.end(), "a coherent host-visible buffer checked for headroom spilled into a memory type that is not host-coherent");
+    }
+    reportedBudget = budget;
+    reportedUsage = used;
+}
+
 void StagingHeadroom() {
     mock = MockDevice{};
     {
@@ -666,6 +729,42 @@ void StagingHeadroom() {
     }
     reportedSecondBudget = 0;
     reportedSecondUsage = 0;
+    mock = MockDevice{};
+    {
+        auto context = budgetContext();
+        context.memory.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        context.memory.memoryTypes[1] = {HostVisible | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0};
+        constexpr auto usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        reportedBudget = 2048 * MiB;
+        reportedUsage = 1900 * MiB;
+        const auto made = mock.allocations;
+        Expect(Buffer::WithinDeviceLocalHeadroom(context, 40 * MiB, usage, HostVisible) == nullptr && mock.allocations == made, "a host-visible buffer whose only memory type is in a device-local heap was made within the last eighth of that heap's budget");
+        reportedUsage = 1000 * MiB;
+        const auto room = Buffer::WithinDeviceLocalHeadroom(context, 40 * MiB, usage, HostVisible);
+        Expect(room != nullptr && mock.memoryTypes.at(MemoryOf(room->Handle())) == 1, "a host-visible buffer in a device-local heap with room in its budget was not made");
+    }
+    mock = MockDevice{};
+    {
+        auto context = budgetContext();
+        context.memory.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        context.memory.memoryTypes[1].propertyFlags = HostVisible;
+        constexpr auto usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        reportedBudget = 2048 * MiB;
+        reportedUsage = 1900 * MiB;
+        const auto host = Buffer::WithinDeviceLocalHeadroom(context, 40 * MiB, usage, HostVisible);
+        Expect(host != nullptr && mock.memoryTypes.at(MemoryOf(host->Handle())) == 1, "a host-visible buffer in a host heap was refused for the device-local heap's headroom");
+    }
+    mock = MockDevice{};
+    {
+        auto context = budgetContext();
+        context.memory.memoryTypes[0] = {HostVisible | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0};
+        context.memory.memoryTypes[1] = {HostVisible, 1};
+        constexpr auto usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        reportedBudget = 2048 * MiB;
+        reportedUsage = 1900 * MiB;
+        const auto host = Buffer::WithinDeviceLocalHeadroom(context, 40 * MiB, usage, HostVisible);
+        Expect(host != nullptr && mock.memoryTypes.at(MemoryOf(host->Handle())) == 1, "a host-visible buffer whose first memory type is in a device-local heap within the last eighth of its budget was not made in a host heap with room");
+    }
 }
 
 void BothHeapsOverBudget() {
@@ -2631,6 +2730,7 @@ int main(int argc, char** argv) {
         BufferDevicePlacement();
         IdleReclaimSkipsHostPlaced();
         StagingHeadroom();
+        HeadroomSpillKeepsReserve();
         BothHeapsOverBudget();
         AttachmentReclaim();
     } catch (const std::exception& error) {
