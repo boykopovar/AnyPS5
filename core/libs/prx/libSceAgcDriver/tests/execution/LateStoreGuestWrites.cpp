@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -21,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace AgcDriver {
@@ -297,14 +299,49 @@ std::string CheckArray(AgcDriver::VulkanDevice& device, CaseBlocks& blocks) {
     return {};
 }
 
+std::atomic<std::uint64_t> readBesideStore{0};
+std::thread besideStore;
+
+void ReadBesideStore() {
+    const auto address = readBesideStore.exchange(0);
+    if (address == 0) return;
+    std::atomic<bool> started{false};
+    besideStore = std::thread([address, &started] {
+        started.store(true);
+        StorageTexture::FlushPending(address, ReadBytes, nullptr, "test");
+    });
+    while (!started.load()) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+}
+
+std::string CheckReadBesideStore(AgcDriver::VulkanDevice& device, CaseBlocks& blocks, const Shape& shape) {
+    const std::string name = std::string("read of another block during a partial store: ") + shape.name;
+    std::memset(blocks.reused.Data(), 0, RegionBytes);
+    const auto image = blocks.reused.Address() + shape.offset;
+    StoreImage(device, image, shape);
+    device.WaitIdle();
+    readBesideStore.store(blocks.reused.Address() + BlockBytes);
+    StorageTexture::SetFlushSelectedHookForTest(&ReadBesideStore);
+    StorageTexture::FlushPendingForGpuAccess(image, ReadBytes, "test");
+    StorageTexture::SetFlushSelectedHookForTest(nullptr);
+    if (!besideStore.joinable()) return name + ": the store selected no image";
+    besideStore.join();
+    device.WaitIdle();
+    const auto* second = reinterpret_cast<const std::uint32_t*>(blocks.reused.Data() + BlockBytes);
+    if (std::find(second, second + BlockBytes / sizeof(std::uint32_t), WrittenTexel) == second + BlockBytes / sizeof(std::uint32_t)) return name + ": the reader returned while its block was still pending";
+    return {};
+}
+
 std::size_t CheckRewrites(AgcDriver::VulkanDevice& device, std::vector<std::unique_ptr<CaseBlocks>>& cases) {
     WatchImports(device);
     std::size_t failed = 0;
     for (const auto& shape : {Linear, TiledOffBlock}) {
-        const auto failure = CheckRewrite(device, *cases.emplace_back(std::make_unique<CaseBlocks>()), shape);
-        if (failure.empty()) continue;
-        ++failed;
-        std::cerr << failure << "\n";
+        for (const auto check : {&CheckRewrite, &CheckReadBesideStore}) {
+            const auto failure = check(device, *cases.emplace_back(std::make_unique<CaseBlocks>()), shape);
+            if (failure.empty()) continue;
+            ++failed;
+            std::cerr << failure << "\n";
+        }
     }
     if (const auto failure = CheckArray(device, *cases.emplace_back(std::make_unique<CaseBlocks>())); !failure.empty()) {
         ++failed;

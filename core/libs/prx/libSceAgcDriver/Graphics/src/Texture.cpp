@@ -6405,6 +6405,12 @@ bool StorageTexture::flushPending(std::uint64_t address, std::size_t bytes, cons
     if (flush.empty()) {
         if (drawnHold.owns_lock()) drawnHold.unlock();
         const bool stored = WaitForFlushing(address, bytes, except);
+        const auto stillPending = [&] {
+            std::lock_guard lock(pending.mutex);
+            const auto* exempt = Refreshing::Get();
+            return std::any_of(pending.textures.begin(), pending.textures.end(), [&](const StorageTexture* texture) { return texture != except && texture != exempt && (device == VK_NULL_HANDLE || texture->context.device == device) && texture->overlaps(address, bytes) && texture->pendingUnitInside(address, bytes); });
+        };
+        if (stored && stillPending()) return flushPending(address, bytes, except, reason, scope, published, true, device, gpuAccess);
         // Units shadowed over the range (another image's results retiled into the import's unit
         // shadow, or an earlier flush's) still reach the import as the scope asks.
         const bool units = PublishShadowsOnly(address, bytes, scope, reason, waited || stored);
