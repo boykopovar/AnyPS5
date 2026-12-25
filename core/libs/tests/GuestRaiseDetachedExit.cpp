@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <thread>
 #include <windows.h>
+#include <immintrin.h>
 
 static constexpr int SigUsr1 = 30;
 static constexpr int ExitRounds = 20;
@@ -16,6 +17,7 @@ static constexpr int FaultRounds = 300;
 static constexpr int FaultsPerThread = 400;
 static constexpr int RaisesPerThread = 8;
 static constexpr std::size_t PageBytes = 0x1000;
+static constexpr std::uint64_t LingerCycles = 100000000;
 
 extern "C" void APS5_Test_SetFinalThreadReleaseHook(Pthread thread, void (*hook)(Pthread));
 extern "C" void APS5_VABI RaiseTestFault(int count, const void* closed);
@@ -35,11 +37,26 @@ asm(".text\n"
 static std::atomic<DWORD> targetId{0};
 static std::atomic<DWORD> releaserId{0};
 static std::atomic<int> deliveries{0};
+static std::atomic<DWORD> lingerId{0};
+static std::atomic<bool> lingerInHostCall{false};
+static std::atomic<int> lingered{0};
 static HANDLE wake = nullptr;
 
 static void Require(bool value) { if (!value) std::abort(); }
 
 static void APS5_VABI Handler(int, void*) { deliveries.fetch_add(1); }
+
+static void NTAPI LingerInThreadDetach(void*, DWORD reason, void*) {
+    if (reason != DLL_THREAD_DETACH || lingerId.load() != GetCurrentThreadId()) return;
+    const std::uint64_t start = __rdtsc();
+    while (deliveries.load() == 0 && __rdtsc() - start < LingerCycles) {
+        if (lingerInHostCall.load()) Sleep(1);
+        else _mm_pause();
+    }
+    lingered.fetch_add(1);
+}
+
+[[gnu::section(".CRT$XLE"), gnu::used]] static PIMAGE_TLS_CALLBACK threadDetachCallback = LingerInThreadDetach;
 
 static LONG CALLBACK SkipLoad(EXCEPTION_POINTERS* info) {
     if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
@@ -106,6 +123,8 @@ static void ExitFromHostWait(HANDLE native) {
 
 static bool PendingRaiseKeepsTheThread() {
     int releasedEarly = 0;
+    int ranInGuestCode = 0;
+    int ranAfterHostCall = 0;
     for (int round = 0; round < ExitRounds; ++round) {
         Require(ResetEvent(wake) != 0);
         releaserId.store(0);
@@ -117,6 +136,9 @@ static bool PendingRaiseKeepsTheThread() {
         AwaitHostWaitCall(native);
         APS5_Test_SetFinalThreadReleaseHook(thread, NoteReleaser);
         Require(sceKernelRaiseException(thread, SigUsr1) == 0);
+        const bool hostCall = round % 2 != 0;
+        lingerInHostCall.store(hostCall);
+        lingerId.store(target);
         ExitFromHostWait(native);
         Require(SetEvent(wake) != 0);
         Require(WaitForSingleObject(native, 10000) == WAIT_OBJECT_0);
@@ -125,12 +147,15 @@ static bool PendingRaiseKeepsTheThread() {
             Require(std::chrono::steady_clock::now() < deadline);
             std::this_thread::yield();
         }
-        Require(deliveries.load() == 0);
+        lingerId.store(0);
+        Require(lingered.load() == round + 1);
+        if (deliveries.exchange(0) != 0) ++(hostCall ? ranAfterHostCall : ranInGuestCode);
         if (releaserId.load() == target) ++releasedEarly;
         Require(CloseHandle(native) != 0);
     }
     if (releasedEarly != 0) std::fprintf(stderr, "%d of %d threads were freed while a raise at them was pending\n", releasedEarly, ExitRounds);
-    return releasedEarly == 0;
+    if (ranInGuestCode + ranAfterHostCall != 0) std::fprintf(stderr, "the handler ran on %d of %d finished threads, %d in guest code and %d after a host call\n", ranInGuestCode + ranAfterHostCall, ExitRounds, ranInGuestCode, ranAfterHostCall);
+    return releasedEarly == 0 && ranInGuestCode + ranAfterHostCall == 0;
 }
 
 static void RaiseAtFaultingThreads(void* closed) {
