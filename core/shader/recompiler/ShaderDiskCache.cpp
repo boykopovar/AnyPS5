@@ -152,7 +152,7 @@ constexpr std::size_t fieldCount() {
 }
 
 static_assert(fieldCount<ShaderInfo>() == 24, "ShaderInfo changed: update the info encoder");
-static_assert(fieldCount<BufferResource>() == 16, "BufferResource changed: update the info encoder");
+static_assert(fieldCount<BufferResource>() == 17, "BufferResource changed: update the info encoder");
 static_assert(fieldCount<ImageResource>() == 57, "ImageResource changed: update the info encoder");
 static_assert(fieldCount<SamplerResource>() == 9, "SamplerResource changed: update the info encoder");
 static_assert(fieldCount<SampledResourcePair>() == 4, "SampledResourcePair changed: update the info encoder");
@@ -929,6 +929,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(buffer.dynamicAccess);
         out.Value(buffer.staticReadExtent);
         out.Value(buffer.baseFormattedReads);
+        out.Value(buffer.returnsData);
         out.List(buffer.baseReadZeroMasks, [](Writer& nested, const BufferReadZeroMask& proof) {
             nested.Value(proof.slot);
             nested.Value(proof.mask);
@@ -1044,7 +1045,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
 void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
     reader.Value(info.scratchDwords);
     reader.Value(info.sharedMemoryBytes);
-    reader.List(info.buffers, 41, [](Reader& in, BufferResource& buffer) {
+    reader.List(info.buffers, 42, [](Reader& in, BufferResource& buffer) {
         in.Value(buffer.source);
         in.Value(buffer.firstUsePc);
         in.Value(buffer.maxByteExtent);
@@ -1060,6 +1061,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(buffer.dynamicAccess);
         in.Value(buffer.staticReadExtent);
         in.Value(buffer.baseFormattedReads);
+        in.Value(buffer.returnsData);
         in.List(buffer.baseReadZeroMasks, 8, [](Reader& nested, BufferReadZeroMask& proof) {
             nested.Value(proof.slot);
             nested.Value(proof.mask);

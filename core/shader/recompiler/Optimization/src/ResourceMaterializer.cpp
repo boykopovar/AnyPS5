@@ -2238,16 +2238,17 @@ bool disabledBufferDescriptor(const BufferResource& buffer, const DescriptorValu
     const auto decoded = decodeBufferDescriptor(descriptor);
     const auto format = decoded.RawFormat();
     if (decoded.Type() == 0u) return format == 0u;
-    return (decoded.Type() == 2u || decoded.Type() == 3u) && format <= static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float) && !buffer.read;
+    return (decoded.Type() == 2u || decoded.Type() == 3u) && format <= static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float) && !buffer.returnsData;
 }
 
 bool disabledBufferAccesses(const IrResourcePlan& plan, std::uint32_t index, const DescriptorValue& descriptor) {
     const auto& buffer = plan.info.buffers[index];
-    if (GcnGuestShaders() || buffer.atomic || buffer.scalar || buffer.imageAlias != BufferResource::NoImageAlias || !disabledBufferDescriptor(buffer, descriptor)) return false;
+    const bool typeZero = decodeBufferDescriptor(descriptor).Type() == 0u;
+    if (GcnGuestShaders() || (buffer.atomic && typeZero) || buffer.scalar || buffer.imageAlias != BufferResource::NoImageAlias || !disabledBufferDescriptor(buffer, descriptor)) return false;
     bool accessed = false;
     for (const auto& memory : plan.memoryInfo) {
         if (memory.kind != ResourceKind::Buffer || memory.resource != index) continue;
-        if (memory.typed || memory.gpuDescriptor) return false;
+        if ((memory.typed && typeZero) || memory.gpuDescriptor) return false;
         accessed = true;
     }
     return accessed;
