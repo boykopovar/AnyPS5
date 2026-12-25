@@ -19,6 +19,7 @@
 #include "FragmentOutputSpecialization.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include <spirv/unified1/spirv.hpp>
+#include "SpirvBackend/SpirvAnalysis.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "ShaderDiskCache.hpp"
 #include "HostMemory.hpp"
@@ -61,6 +62,7 @@
 #include "Optimization/include/Optimization/SsaBuilder.hpp"
 #include "Optimization/include/Optimization/TessellationLowering.hpp"
 #include "SpirvBackend/include/SpirvBackend/SpirvEmitter.hpp"
+#include "SpirvBackend/include/SpirvBackend/SpirvAnalysis.hpp"
 #include "SpirvBackend/include/SpirvBackend/SpirvEmitterHelpers.hpp"
 #if ANYPS5_ENABLE_SPIRV_TOOLS
 #include "SpirvBackend/SpirvOptimizer.hpp"
@@ -186,7 +188,9 @@ void ValidateRequestInputs(const RecompileRequest& request) {
 std::uint32_t DeviceMemoryLdsBytes(const RecompileRequest& request, std::uint32_t reservedWorkgroupBytes = 0u) {
     if (!request.context.compute.has_value()) return 0u;
     const auto bytes = static_cast<std::uint64_t>(request.context.compute->ldsSizeDwords) * 4u;
-    return bytes + 4u + reservedWorkgroupBytes > request.target.maxWorkgroupSharedMemoryBytes ? static_cast<std::uint32_t>(bytes) : 0u;
+    const auto lockBytes = request.target.sharedInt64Atomics && request.target.spirvVersion >= 0x00010400u && request.context.compute->ldsSizeDwords >= 2u ? 0u : 4u;
+    const auto scratchBytes = request.context.compute->scratchDwords != 0u ? 4u : 0u;
+    return bytes + lockBytes + scratchBytes + reservedWorkgroupBytes > request.target.maxWorkgroupSharedMemoryBytes ? static_cast<std::uint32_t>(bytes) : 0u;
 }
 
 std::uint64_t WorkgroupInvocations(const IrProgram& program, const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives) {
@@ -215,6 +219,16 @@ std::uint32_t OrderedLdsScratchBytes(const RecompileRequest& request, const Shad
     const std::uint32_t hostSubgroup = workgroup.hostSubgroupSize;
     const std::uint32_t laneCount = waveSize == 64u && hostSubgroup == 32u ? 2u : 1u;
     return OrderedLdsScratchDwords(workgroup, waveSize, hostSubgroup, laneCount, computeDerivatives, false, true, IrShaderStage::Compute) * 4u;
+}
+
+std::uint32_t SpannedWaveWorkgroupBytes(const RecompileRequest& request, const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives, bool liveSpannedBallot, bool liveSpannedShuffle, bool splitAllowed) {
+    if (request.shader.stage != ShaderStage::Compute || request.context.waveSize != 64u || HostSubgroupSize(request) != 32u || !request.target.spannedWaves || computeDerivatives) return 0u;
+    const auto threads = static_cast<std::uint64_t>(std::max(workgroup.threadsNum[0], 1u)) * std::max(workgroup.threadsNum[1], 1u) * std::max(workgroup.threadsNum[2], 1u);
+    if (threads != 64u && !(splitAllowed && request.target.splitWaveGroups && request.context.splitState.empty() && request.context.compute.has_value() && !request.context.compute->PartialGroups() && request.context.compute->scratchDwords == 0u && threads > 64u && threads % 64u == 0u)) return 0u;
+    std::uint32_t bytes = 0u;
+    if (liveSpannedBallot && !request.target.spannedAnySubgroup) bytes += 16u;
+    if ((liveSpannedBallot && request.target.spannedAnySubgroup) || liveSpannedShuffle) bytes += 256u;
+    return bytes;
 }
 
 bool BindlessLowering(const RecompileRequest& request) {
@@ -460,16 +474,68 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     simplify();
     bool liveReadFirstLane = false;
     bool computeDerivatives = false;
+    bool liveSpannedBallot = false;
+    bool liveSpannedShuffle = false;
+    bool hasSplitBlocker = false;
     for (const IrBlock* block : program.BlockOrder()) {
         for (const IrValue* value : block->Instructions()) {
-            liveReadFirstLane = liveReadFirstLane || value->Opcode() == IrOpcode::ReadFirstLane;
-            computeDerivatives = computeDerivatives || value->Opcode() == IrOpcode::ImageQueryLod;
+            const auto opcode = value->Opcode();
+            liveReadFirstLane = liveReadFirstLane || opcode == IrOpcode::ReadFirstLane;
+            computeDerivatives = computeDerivatives || opcode == IrOpcode::ImageQueryLod;
+            hasSplitBlocker = hasSplitBlocker || SharedAccessOf(opcode) != SharedAccess::None || opcode == IrOpcode::Barrier || opcode == IrOpcode::Sendmsg || opcode == IrOpcode::DataAppend || opcode == IrOpcode::DataConsume || opcode == IrOpcode::DataOrderedCount || opcode == IrOpcode::DataOrderedSwap;
+            switch (opcode) {
+            case IrOpcode::Ballot:
+                liveSpannedBallot = true;
+                break;
+            case IrOpcode::DppUpdateU32: {
+                const auto flags = value->Flags<DppMoveFlags>();
+                if (!flags.fetchInactive && (flags.control & DppMoveFlags::Lanes8) == 0u) liveSpannedBallot = true;
+                break;
+            }
+            case IrOpcode::ReadLane:
+            case IrOpcode::HalfSwapU32:
+                liveSpannedShuffle = true;
+                break;
+            case IrOpcode::ReadFirstLane:
+            case IrOpcode::DataAppend:
+            case IrOpcode::DataConsume:
+            case IrOpcode::DataOrderedCount:
+            case IrOpcode::DataOrderedSwap:
+                liveSpannedBallot = true;
+                liveSpannedShuffle = true;
+                break;
+            case IrOpcode::DppMoveU32:
+                if (!value->Flags<DppMoveFlags>().fetchInactive) liveSpannedBallot = true;
+                if (request.target.spannedAnySubgroup || request.target.spannedShuffleThroughMemory) liveSpannedShuffle = true;
+                break;
+            case IrOpcode::Permlane16U32:
+                if (!value->Flags<PermlaneFlags>().fetchInactive) liveSpannedBallot = true;
+                if (request.target.spannedAnySubgroup || request.target.spannedShuffleThroughMemory) liveSpannedShuffle = true;
+                break;
+            case IrOpcode::PermuteU32:
+                if (request.target.spannedAnySubgroup || request.target.spannedShuffleThroughMemory) liveSpannedShuffle = true;
+                break;
+            case IrOpcode::BpermuteU32:
+            case IrOpcode::SwizzleU32:
+                liveSpannedBallot = true;
+                if (request.target.spannedAnySubgroup || request.target.spannedShuffleThroughMemory) liveSpannedShuffle = true;
+                break;
+            default:
+                break;
+            }
+        }
+    }
+    for (const auto& info : program.Metadata().blockInfo) {
+        if (info.terminator.kind == TerminatorKind::ConditionalBranch && IsWaveMaskBranch(info.terminator.condition)) {
+            liveSpannedBallot = true;
         }
     }
     const auto invocations = inputInfo.compute == nullptr ? 0u : WorkgroupInvocations(program, *inputInfo.compute, computeDerivatives);
     const auto exchangeBytes = (liveReadFirstLane ? NarrowReadFirstLaneExchangeBytes(request, invocations) : 0u) + NarrowWaveExchangeBytes(request, invocations, computeDerivatives) + (inputInfo.compute == nullptr ? 0u : OrderedLdsScratchBytes(request, *inputInfo.compute, computeDerivatives, hasOrderedExchange));
-    if (translateOptions.sharedMemoryBytes == 0u && exchangeBytes != 0u && DeviceMemoryLdsBytes(request, exchangeBytes) != 0u) {
-        translateOptions.sharedMemoryBytes = DeviceMemoryLdsBytes(request, exchangeBytes);
+    const auto spannedBytes = inputInfo.compute != nullptr ? SpannedWaveWorkgroupBytes(request, *inputInfo.compute, computeDerivatives, liveSpannedBallot, liveSpannedShuffle, !hasSplitBlocker) : 0u;
+    const auto reservedWorkgroupBytes = exchangeBytes + spannedBytes;
+    if (translateOptions.sharedMemoryBytes == 0u && reservedWorkgroupBytes != 0u && DeviceMemoryLdsBytes(request, reservedWorkgroupBytes) != 0u) {
+        translateOptions.sharedMemoryBytes = DeviceMemoryLdsBytes(request, reservedWorkgroupBytes);
         program = translator.Translate(decoded, cfg, translateOptions);
         if (emulatedBarycentrics) program.Metadata().barycentricEmulation = true;
         simplify();
@@ -1003,6 +1069,32 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     program.Metadata().bindingLayoutComplete = false;
     const bool stencilReplay = request.shader.stage == ShaderStage::Fragment && std::ranges::any_of(program.Info().outputs, [](const StageOutput& output) { return output.kind == StageOutputKind::StencilRef; }) && std::ranges::find(request.target.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityStencilExportEXT)) == request.target.supportedCapabilities.end();
     auto bindings = bindingAllocator.Allocate(program, request.layout, registration, stencilReplay);
+    const bool usesBindlessHeap = BindlessLowering(request) && ResourceMaterializer::UsesBindlessImages(program.Info(), program.Resources().stage);
+    const auto fitsDescriptorLimits = [&] {
+        const bool compute = program.Resources().stage == IrShaderStage::Compute;
+        const auto buffers = DriverStorageBufferCount(program.Info().sharedMemoryBytes != 0u, compute && AnalyzeProgramRequirements(program).functionScratch, compute && program.Metadata().splitState, usesBindlessHeap);
+        const bool meshWindow = request.target.meshWindowBuffer && program.Resources().stage == IrShaderStage::Mesh && program.Metadata().vectorWindowSize != 0u;
+        return FitsDescriptorLimits(bindings.layout, *request.target.descriptorLimits, buffers + (meshWindow ? 1u : 0u), usesBindlessHeap);
+    };
+    const auto runtimeLayoutRefusal = [&]() -> const char* {
+        const auto& limits = *request.target.descriptorLimits;
+        if (!fitsDescriptorLimits()) return "the run-time layout exceeds a descriptor limit of the device";
+        if (!ProvidesInactiveImages(bindings.layout, limits)) return "the run-time layout has an image heap whose inactive elements the device can fill with neither a null descriptor nor a placeholder image";
+        return nullptr;
+    };
+    const auto specializeUnfitLayout = [&] {
+        if (const char* refusal = !registration && bindings.layout.runtimeImageCount != 0u && request.target.descriptorLimits.has_value() ? runtimeLayoutRefusal() : nullptr; refusal != nullptr) {
+            static std::mutex mutex;
+            static std::set<std::uint64_t> logged;
+            if (std::lock_guard lock(mutex); logged.insert(request.shader.codeAddress).second) std::fprintf(stderr, "[runtime-descriptor-fields] 0x%llx specializes its image and sampler heaps: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), refusal);
+            program.Metadata().bindingLayoutComplete = false;
+            bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, false);
+        }
+        if (usesBindlessHeap && request.target.descriptorLimits && !fitsDescriptorLimits()) {
+            throw std::runtime_error("the bindless heap layout exceeds a descriptor limit of the device");
+        }
+    };
+    specializeUnfitLayout();
 
     SpirvTargetOptions targetOptions {};
     targetOptions.vulkanVersion = request.target.vulkanVersion;
@@ -1083,6 +1175,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.twoLaneSpanReadInline = request.target.twoLaneSpanReadInline;
     targetOptions.allowBdaLookupUnroll = request.target.allowBdaLookupUnroll;
     targetOptions.inlineNanRepairs = request.target.inlineNanRepairs;
+    targetOptions.sharedInt64Atomics = request.target.sharedInt64Atomics;
 
     constexpr SpirvEmitter spirvEmitter;
     CompiledShaderArtifact result;
@@ -1113,6 +1206,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
         registration = false;
         program.Metadata().bindingLayoutComplete = false;
         bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay);
+        specializeUnfitLayout();
         targetOptions.registrationModules = false;
         result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
     }
@@ -1240,6 +1334,46 @@ struct SpecializedSpirv {
     SharedSpirv spirv;
 };
 
+struct InjectedSpecializedFault {
+    std::atomic<std::uint32_t> remaining{0};
+};
+
+InjectedSpecializedFault& injectedSpecializedFault() {
+    static InjectedSpecializedFault fault;
+    return fault;
+}
+
+[[maybe_unused]] void consumeSpecializedModuleFault(std::vector<std::uint32_t>& words) {
+    auto& injected = injectedSpecializedFault();
+    auto left = injected.remaining.load(std::memory_order_relaxed);
+    while (left != 0u && !injected.remaining.compare_exchange_weak(left, left - 1u, std::memory_order_relaxed)) {}
+    if (left == 0u) return;
+    std::set<std::uint32_t> descriptorIds;
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = SpirvInstructions::InstructionWordCount(words, cursor);
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationBinding) descriptorIds.insert(words[cursor + 1u]);
+        cursor += count;
+    }
+    if (descriptorIds.empty()) return;
+    std::uint32_t victim = 0;
+    for (std::size_t cursor = 5; cursor < words.size() && victim == 0u;) {
+        const auto count = SpirvInstructions::InstructionWordCount(words, cursor);
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if ((op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain || op == spv::OpPtrAccessChain || op == spv::OpInBoundsPtrAccessChain) && count >= 4u && descriptorIds.contains(words[cursor + 3u])) victim = words[cursor + 3u];
+        cursor += count;
+    }
+    if (victim == 0u) return;
+    std::vector<std::uint32_t> compact(words.begin(), words.begin() + 5);
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = SpirvInstructions::InstructionWordCount(words, cursor);
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if (!(op == spv::OpVariable && words[cursor + 2u] == victim)) compact.insert(compact.end(), words.begin() + cursor, words.begin() + cursor + count);
+        cursor += count;
+    }
+    words.swap(compact);
+}
+
 std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
     auto source = SpecializeVertexInputTypes(artifact, classes);
     std::map<std::uint32_t, std::uint32_t> supplied;
@@ -1308,7 +1442,7 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
     }
     materialized = SpecializeFragmentOutputs(SpecializeSpirv(materialized), constants, specializedIds);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
-    materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, true, retained.empty());
+    materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, true, retained.empty(), true);
 #endif
     std::map<std::uint32_t, std::uint32_t> descriptorVariables;
     std::set<std::uint32_t> usedDescriptors;
@@ -1341,6 +1475,7 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
     }
     materialized = NormalizeSpirvConstants(compact);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
+    consumeSpecializedModuleFault(materialized);
     materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, false);
 #endif
     return materialized;
@@ -3488,6 +3623,10 @@ void InjectNanSpeculationFailures(std::uint32_t count, bool includingExact) {
     auto& injected = injectedNanFailures();
     injected.includingExact.store(includingExact, std::memory_order_relaxed);
     injected.remaining.store(count, std::memory_order_relaxed);
+}
+
+void InjectSpecializedModuleFault() {
+    injectedSpecializedFault().remaining.store(1u, std::memory_order_relaxed);
 }
 
 void SetResultMemoBudget(std::uint64_t bytes) {

@@ -146,11 +146,10 @@ void ServeBindlessTables(const Context& context, Recorder& recorder, std::span<c
 
 bool BindlessStatsRequested() {
     static const bool requested = [] {
-        const auto enabled = [](const char* name) {
-            const char* value = std::getenv(name);
+        const auto enabled = [](const char* value) {
             return value != nullptr && value[0] != '\0' && std::string_view(value) != "0";
         };
-        return enabled("APS5_BINDLESS_STATS") || enabled("APS5_PROFILE_DRAW");
+        return enabled(std::getenv("APS5_BINDLESS_STATS")) || enabled(std::getenv("APS5_PROFILE_DRAW"));
     }();
     return requested;
 }
@@ -1492,6 +1491,12 @@ std::shared_ptr<void> TextureService::Owner(const DeviceImageKeys::Key& key) con
     const auto found = entries.find(key);
     if (found == entries.end()) return nullptr;
     return found->second.resolution.owner;
+}
+
+VkImageView TextureService::ImageSlotView(std::uint32_t slot) const {
+    std::lock_guard lock(mutex);
+    const auto found = std::ranges::find_if(imageSlots, [&](const auto& image) { return image.second.slot == slot; });
+    return found == imageSlots.end() ? VK_NULL_HANDLE : found->first;
 }
 
 std::optional<std::string> TextureService::Rejection(std::uint32_t fault) const {
