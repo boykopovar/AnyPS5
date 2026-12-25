@@ -1708,6 +1708,7 @@ void driverTests(const Device& device) {
 void oneDimensionalArrayTests(const Device& device) {
     using ShaderRecompiler::ResourceMaterializer;
     auto context = device.GetContext();
+    context.limits.maxImageArrayLayers = std::min(context.limits.maxImageArrayLayers, GuestBlock::Surfaces);
     AgcDriver::Graphics::TextureDetiler detiler(context);
     context.detiler = &detiler;
     GuestBlock block;
@@ -1721,10 +1722,15 @@ void oneDimensionalArrayTests(const Device& device) {
     std::vector<std::uint32_t> words(8u, 0u);
     auto descriptor = GuestDescriptor(block.Surface(0), 64u);
     descriptor[2] = (64u - 1u) >> 2u;
-    descriptor[3] = (descriptor[3] & 0x0fffffffu) | (12u << 28u);
-    descriptor[4] = 1u;
+    descriptor[3] = (descriptor[3] & ~(0x1fu << 20u) & 0x0fffffffu) | (12u << 28u);
+    descriptor[4] = GuestBlock::Surfaces * 2u - 1u;
     std::copy(descriptor.begin(), descriptor.end(), words.begin());
-    Require(AgcDriver::Graphics::DecodeTextureResource(descriptor).dimension == AgcDriver::Graphics::TextureDimension::k1DArray, "the test T# does not decode as a 1D array");
+    const auto decoded = AgcDriver::Graphics::DecodeTextureResource(descriptor);
+    Require(decoded.dimension == AgcDriver::Graphics::TextureDimension::k1DArray, "the test T# does not decode as a 1D array");
+    const auto completeBytes = 2u * AgcDriver::Graphics::DescribeSurface(decoded).layerBytes;
+    Require(completeBytes != 0u && completeBytes <= GuestBlock::Bytes, "the fixture cannot hold two complete layers");
+    GuestAllocations::Mutation().Remove(block.memory);
+    GuestAllocations::Mutation().Add(block.memory, completeBytes, true, true, true);
     struct ClearTextures {
         VkDevice device;
         ~ClearTextures() { AgcDriver::Graphics::ClearCachedTextures(device); }
@@ -1736,7 +1742,8 @@ void oneDimensionalArrayTests(const Device& device) {
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
     TextureService::Options options;
     options.worker = false;
-    TextureService service(table, std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(context), std::make_shared<AgcDriver::Graphics::GuestBindlessMemory>(), options);
+    auto resolver = std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(context);
+    TextureService service(table, resolver, std::make_shared<AgcDriver::Graphics::GuestBindlessMemory>(), options);
     auto serving = context;
     serving.textureService = &service;
     const std::array<BindlessTableRegistration, 1> tables{BindlessTableRegistration{reinterpret_cast<std::uint64_t>(words.data()), 1u, 32u, {BindlessUse{Interface, 0u, {}}}}};
@@ -1747,6 +1754,9 @@ void oneDimensionalArrayTests(const Device& device) {
     Require(value.has_value(), "the 1D-array record was not primed");
     Require(value->fault == 0u, "a 1D read of a 1D-array T# was refused: " + service.Rejection(value->fault).value_or(""));
     Require(value->slot != 0u && service.Owner(key) != nullptr, "a 1D read of a 1D-array T# did not get a texture slot");
+    const auto texture = std::static_pointer_cast<AgcDriver::Graphics::Texture>(service.Owner(key));
+    const auto installed = service.ImageSlotView(value->slot);
+    Require(texture != nullptr && installed == texture->FirstLayerView() && installed != texture->View(), "the texture service did not install the first-layer view of the oversized 1D-array descriptor in its slot");
     recorder.Submit();
     recorder.Sync();
     std::cout << "1D array: a 1D read of a 1D-array T# is served from its first layer\n";
