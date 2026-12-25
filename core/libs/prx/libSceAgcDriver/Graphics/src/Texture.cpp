@@ -8302,6 +8302,30 @@ std::size_t StorageTexture::NoteKeysFill(std::uint64_t address, std::size_t byte
     return covered;
 }
 
+std::vector<StorageTexture::DccKeyWriterHit> StorageTexture::DccKeyWriterHits(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes) {
+    std::vector<DccKeyWriterHit> hits;
+    if (writes.empty()) return hits;
+    auto& live = Live();
+    std::lock_guard lock(live.mutex);
+    for (const auto* texture : live.textures) {
+        if (texture->released || texture->descriptor.baseAddress == 0 || texture->descriptor.dccAddress == 0 || texture->guestBytes == 0) continue;
+        const auto keyCount = DccKeyCount(texture->descriptor, texture->guestBytes);
+        if (keyCount == 0) continue;
+        const auto keyBegin = texture->descriptor.dccAddress;
+        const auto keyBytes = static_cast<std::uint64_t>(keyCount);
+        if (keyBytes > std::numeric_limits<std::uint64_t>::max() - keyBegin) continue;
+        const auto keyEnd = keyBegin + keyBytes;
+        for (const auto& [writeBegin, writeEnd] : writes) {
+            if (writeBegin == 0 || writeEnd <= writeBegin) continue;
+            const auto hitBegin = std::max(keyBegin, writeBegin);
+            const auto hitEnd = std::min(keyEnd, writeEnd);
+            if (hitBegin >= hitEnd) continue;
+            hits.push_back({texture->descriptor.baseAddress, texture->guestBytes, keyBegin, keyBytes, texture->uploadedKeys, writeBegin, writeEnd, hitBegin, hitEnd});
+        }
+    }
+    return hits;
+}
+
 std::size_t StorageTexture::ClearByKeysFill(std::uint64_t address, std::size_t bytes, std::uint8_t key) {
     static const bool enabled = [] { const char* text = std::getenv("APS5_KEYS_FILL_CLEAR"); return text != nullptr && std::strcmp(text, "1") == 0; }();
     if (!enabled) return 0;
