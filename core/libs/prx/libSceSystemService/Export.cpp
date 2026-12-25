@@ -59,9 +59,7 @@ std::atomic<bool> LncUtilInitialized{false};
 bool LncUtilReady() { return LncUtilInitialized.load(std::memory_order_relaxed); }
 
 int OpenWebBrowserUrl(const char* uri) {
-    const OpenUrlMode mode = OpenUrlModeFromEnvironment("sceSystemServiceLaunchWebBrowser");
-    if (mode == OpenUrlMode::Never) return SCE_KERNEL_ERROR_EOPNOTSUPP;
-    const OpenUrlGateOutcome outcome = g_urlGate.Run(mode, uri, *g_urlLauncher.load(), *g_urlConfirmation.load());
+    const OpenUrlGateOutcome outcome = SystemServiceOpenHostUrl_nid_no_patch(uri, "sceSystemServiceLaunchWebBrowser");
     return outcome == OpenUrlGateOutcome::Launched ? SYSTEM_SERVICE_OK : SCE_KERNEL_ERROR_EOPNOTSUPP;
 }
 
@@ -717,6 +715,12 @@ int APS5_VABI sceSystemServiceLaunchWebBrowser(const char* uri) {
     const char* const text = copied.c_str();
     if (std::strncmp(text, "http:", 5) != 0 && std::strncmp(text, "https:", 6) != 0 && std::strncmp(text, "psno:", 5) != 0) return static_cast<int>(0x80a10008);
     return OpenWebBrowserUrl(text);
+}
+
+extern "C" OpenUrlGateOutcome SystemServiceOpenHostUrl_nid_no_patch(const char* url, const char* caller) {
+    const OpenUrlMode mode = OpenUrlModeFromEnvironment(caller);
+    if (mode == OpenUrlMode::Never) return OpenUrlGateOutcome::Disabled;
+    return g_urlGate.Run(mode, url, *g_urlLauncher.load(), *g_urlConfirmation.load());
 }
 
 extern "C" void SystemServiceSetUrlHandlers_nid_no_patch(IUrlLauncher* launcher, IUrlConfirmation* confirmation, IUrlClock* clock) {
