@@ -2460,7 +2460,7 @@ std::uint32_t LockedNarrowImageAtomic(SpirvValueEmitContext& ctx, const ImageEmi
 
 std::uint32_t ImageAtomicsIgnored(SpirvEmitterState& state, std::uint32_t resource) {
     const auto& layout = state.program.Metadata().bindings;
-    const auto flags = layout.sampledImageStateCount != 0u
+    const auto flags = resource < layout.sampledImageStateCount
         ? EmitShiftRightConstant(state, EmitShaderDataDwordLoad(state, layout.SampledImageStateDword() + resource), RuntimeAbi::SampledImageComponentShift)
         : state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageComponentBase + resource, 0u);
     return EmitCompareU32Constant(state, spv::OpINotEqual, EmitAndConstant(state, flags, PipelineSpecialization::ImageAtomicsIgnored), 0u);
