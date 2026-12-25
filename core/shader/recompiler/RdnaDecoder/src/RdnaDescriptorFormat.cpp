@@ -260,7 +260,10 @@ std::uint32_t GcnImageFormat(std::uint32_t dataFormat, std::uint32_t numberForma
 }
 
 std::array<std::uint32_t, 8> GcnImageWords(std::span<const std::uint32_t, 8> gcn) {
-    const auto format = GcnImageFormat((gcn[1] >> 20u) & 0x3fu, (gcn[1] >> 26u) & 0xfu);
+    constexpr std::uint32_t UnsupportedGcnFormats = 0x180u;
+    const auto dataFormat = (gcn[1] >> 20u) & 0x3fu;
+    const auto converted = GcnImageFormat(dataFormat, (gcn[1] >> 26u) & 0xfu);
+    const auto format = converted == 0u && dataFormat != 0u ? UnsupportedGcnFormats | dataFormat : converted;
     const auto width = gcn[2] & 0x3fffu;
     const auto height = (gcn[2] >> 14u) & 0x3fffu;
     const auto type = gcn[3] >> 28u;
