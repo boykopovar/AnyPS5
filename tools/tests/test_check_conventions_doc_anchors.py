@@ -29,6 +29,10 @@ class HeadingAnchorTests(unittest.TestCase):
     def test_closing_hashes_are_dropped_from_crlf_lines(self):
         self.assertEqual(feature("heading_anchors")("## Foo ##\r\n\r\n## Bar\r\n"), {"foo", "bar"})
 
+    def test_tabs_and_non_breaking_spaces_in_headings_become_hyphens(self):
+        text = "## Foo\tBar\n\n## Foo\u00a0Bar\n\n## [Foo\tBar](X.md)\n"
+        self.assertEqual(feature("heading_anchors")(text), {"foo-bar", "foo-bar-1", "foo-bar-2"})
+
     def test_link_text_is_used_not_the_destination(self):
         self.assertEqual(feature("heading_anchors")("## See [the usage guide](USAGE.md)\n"), {"see-the-usage-guide"})
 
