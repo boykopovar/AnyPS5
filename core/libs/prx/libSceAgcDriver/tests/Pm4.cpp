@@ -1,7 +1,9 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libSceAgc/Acb/include/Memory.hpp"
 #include "prx/libSceAgc/Cb/include/Registers.hpp"
 #include "prx/libSceAgc/DcbDraw/include/DrawIndexed.hpp"
 #include "prx/libSceAgc/DcbDraw/include/DrawNonIndexed.hpp"
+#include "prx/libSceAgc/DcbFlow/include/Memory.hpp"
 #include "prx/libSceAgc/Patch/include/Rewind.hpp"
 #include "prx/libSceAgcDriver/include/AgcDriver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
@@ -946,7 +948,47 @@ void testMemory() {
     execute(copied, makePacket(0x83, {0, 3, low(data.data()), high(data.data())}));
     check(data[0] == 0 && data[1] == 31 && data[2] == 32, "a copied queue state lost its constant RAM");
     expectFailure([&] { execute(state, makePacket(0x81, {0xbffc, 1, 2})); }, "overflow");
-    expectFailure([&] { execute(state, makePacket(0x40, {0x10105, 0, 0, low(data.data()), high(data.data())})); }, "64-bit immediate");
+}
+
+void testImmediateHighDword() {
+    AgcDriver::QueueState state;
+    constexpr std::uint64_t immediate = 0x89abcdef01234567ull;
+    alignas(8) std::array<std::uint32_t, 4> data{};
+    const auto run = [&](const auto& build) {
+        std::array<std::uint32_t, 8> words{};
+        CommandBuffer buffer{};
+        buffer.bottom = buffer.cursor_up = words.data();
+        buffer.top = buffer.cursor_down = words.data() + words.size();
+        data = {1, 2, 3, 4};
+        build(&buffer);
+        const std::vector<std::uint32_t> packet(words.data(), buffer.cursor_up);
+        const auto message = validationMessage(packet, 0);
+        if (!message.empty()) throw std::runtime_error("a built packet with an immediate above 32 bits was refused: " + message);
+        const auto resolved = AgcDriver::Pm4::ResolveStore(packet, state, 64);
+        check(resolved.has_value() && data == std::array<std::uint32_t, 4>{1, 2, 3, 4}, "an immediate store did not resolve before it ran");
+        execute(state, packet);
+        check(std::memcmp(resolved->Bytes().data(), data.data(), resolved->Bytes().size()) == 0, "an immediate store resolved to other bytes than it writes");
+        return AgcDriver::Pm4::DecodeStores(packet);
+    };
+    for (const bool compute : {false, true}) {
+        for (const std::uint8_t twoDwords : {0, 1}) {
+            if (!compute && twoDwords == 0) continue;
+            const auto stores = run([&](CommandBuffer* buffer) {
+                const auto target = reinterpret_cast<std::uint64_t>(data.data());
+                if (compute) sceAgcAcbCopyData(buffer, 2, 0, target, 5, 0, immediate, twoDwords, 1);
+                else sceAgcDcbCopyData(buffer, 4, 0, target, 10, 0, immediate, twoDwords, 1);
+            });
+            const std::uint32_t second = twoDwords != 0 ? 0x89abcdefu : 2u;
+            check(data == std::array<std::uint32_t, 4>{0x01234567u, second, 3, 4}, "COPY_DATA wrote other bytes than its immediate");
+            check(stores.size() == 1 && stores[0].bytes == (twoDwords != 0 ? 8u : 4u) && stores[0].data.size() == stores[0].bytes && std::memcmp(stores[0].data.data(), data.data(), stores[0].data.size()) == 0, "COPY_DATA decoded other bytes than its immediate");
+        }
+        run([&](CommandBuffer* buffer) {
+            const auto target = reinterpret_cast<std::uint64_t>(data.data());
+            if (compute) sceAgcAcbDmaData(buffer, 0, 0, target, 2, 0, immediate, 12, 0, 1);
+            else sceAgcDcbDmaData(buffer, 0, 0, 0, target, 2, 0, immediate, 12, 0, 1, 1);
+        });
+        check(data == std::array<std::uint32_t, 4>{0x01234567u, 0x01234567u, 0x01234567u, 4}, "DMA_DATA did not repeat the low dword of its immediate");
+    }
 }
 
 void testDmaGdsAddressControls() {
@@ -4129,6 +4171,7 @@ int main(int argc, char** argv) {
         testEmptyRegisterRange();
         testIndexAttributesIndirect();
         testMemory();
+        testImmediateHighDword();
         testTraceRegisterWrites();
         testTagMarkers();
         testRegisterWriteDataDoesNotDrain();
