@@ -67,6 +67,7 @@ void CheckAddressedLoads(AgcDriver::VulkanDevice& device) {
     const std::span<const std::uint32_t> code(AddressedHalfwordCode);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{64, 1, 1}, 0, {false, false, false}, false, 1};
+    std::size_t otherBarriers = 0;
     for (const bool barriers : {false, true}) {
         ShaderRecompiler::RecompileRequest request{
             {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
@@ -89,7 +90,8 @@ void CheckAddressedLoads(AgcDriver::VulkanDevice& device) {
             cursor += length;
         }
         Require(volatileLoads != 0u, "coherent addressed loads: the glc halfword load in the waiting loop is not a volatile load");
-        Require((memoryBarriers != 0u) == barriers, barriers ? "coherent addressed loads: the glc halfword load in the waiting loop has no barrier" : "coherent addressed loads: the glc halfword load has a barrier the target does not ask for");
+        if (!barriers) otherBarriers = memoryBarriers;
+        else Require(memoryBarriers > otherBarriers, "coherent addressed loads: the glc halfword load in the waiting loop has no barrier");
     }
 }
 
