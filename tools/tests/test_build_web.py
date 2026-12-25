@@ -29,11 +29,49 @@ def library_zip(entries):
 
 
 class LibraryPublicationTests(unittest.TestCase):
+    def test_trailing_dot_tag_is_rejected_before_download(self):
+        release = {
+            "tag_name": "v1.",
+            "html_url": "https://example.invalid/v1.",
+            "assets": [
+                {"name": f"prx-{platform}-v1..zip", "size": 10,
+                 "digest": "sha256:" + "0" * 64,
+                 "browser_download_url": f"https://example.invalid/{platform}.zip"}
+                for platform in ("windows", "linux")
+            ],
+        }
+        with patch.object(build_web, "request", side_effect=AssertionError("download occurred before tag validation")):
+            with self.assertRaisesRegex(ValueError, "Invalid release tag"):
+                build_web.publish_libraries(self.output, release)
+        self.assertEqual(self.manifest.read_bytes(), self.previous)
+        self.assertEqual(list(self.libraries.iterdir()), [self.existing])
+
     def test_load_release_rejects_duplicate_metadata_fields(self):
         for data, key in ((b'{"tag_name":"v1","tag_name":"v2"}', "tag_name"),
                           (b'{"assets":[{"size":1,"size":2}]}', "size")):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"duplicate JSON field.*{key}"):
                 build_web.load_release(io.BytesIO(data))
+
+    def test_reserved_console_and_space_padded_device_names_are_rejected(self):
+        valid = library_zip([("libs/libc.prx", b"valid")])
+        for name in ("libs/CONIN$", "libs/conout$.prx", "libs/CoNiN$/libc.prx",
+                     "libs/con .prx", "libs/NUL  .bin", "libs/COM1 .log",
+                     "libs/lpt1 .x/libc.prx", "libs/CONIN$ .x", "libs/LPT\u00b2 .txt"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "archive layout"):
+                self.publish(library_zip([("libs/libc.prx", b"valid"), (name, b"runtime")]), valid)
+            self.assertEqual(self.manifest.read_bytes(), self.previous)
+            self.assertEqual(list(self.libraries.iterdir()), [self.existing])
+
+    def test_overlong_path_component_is_rejected_before_publication(self):
+        valid = library_zip([("libs/libc.prx", b"valid")])
+        for name in ("libs/" + "a" * 252 + ".prx", "libs/" + "\u00e9" * 126 + ".prx"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "archive layout"):
+                self.publish(library_zip([("libs/libc.prx", b"valid"), (name, b"runtime")]), valid)
+            self.assertEqual(self.manifest.read_bytes(), self.previous)
+            self.assertEqual(list(self.libraries.iterdir()), [self.existing])
+        boundary = library_zip([("libs/libc.prx", b"valid"), ("libs/" + "a" * 251 + ".prx", b"ok")])
+        self.publish(boundary, boundary)
+        self.assertEqual(json.loads(self.manifest.read_text(encoding="utf-8"))["tag"], "v1")
 
     def test_browser_unsafe_paths_do_not_publish_library_archives(self):
         valid = library_zip([("libs/libc.prx", b"valid")])
