@@ -20616,6 +20616,49 @@ void cubeExtraSliceTests(const Device& device, Recorder& recorder) {
     }
 }
 
+void splitRepackTests(const Device& device, Recorder& recorder) {
+    auto context = device.GetContext();
+    auto limited = context;
+    const auto alignment = static_cast<std::uint32_t>(std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4));
+    limited.limits.maxStorageBufferRange = alignment + 264u;
+    TextureDetiler whole(context);
+    TextureDetiler split(limited);
+    constexpr std::uint32_t words = 1026u;
+    constexpr std::uint32_t outputBytes = words * 8u + 16u;
+    auto source = std::make_shared<Buffer>(context, words * 4u + 16u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    for (std::uint32_t word = 0; word < words + 4u; ++word) {
+        const auto value = word * 0x9e3779b1u;
+        std::memcpy(source->Bytes().data() + word * 4u, &value, sizeof(value));
+    }
+    struct Variant { TextureRepack repack; std::uint32_t offset; std::uint32_t bytes; std::uint32_t expansion; };
+    constexpr std::array<Variant, 5> variants{{
+        {TextureRepack::DepthStencilToFloat, 8u, words * 4u, 2u},
+        {TextureRepack::Float10_11_11, 4u, words * 4u, 1u},
+        {TextureRepack::Depth32Stride, 8u, words * 4u, 1u},
+        {TextureRepack::Rotate1_5_5_5, 0u, words * 4u, 1u},
+        {TextureRepack::Rotate1_5_5_5, 6u, words * 4u - 2u, 1u},
+    }};
+    for (const auto& variant : variants) {
+        std::array<std::shared_ptr<Buffer>, 2> outputs;
+        for (auto& output : outputs) {
+            output = std::make_shared<Buffer>(context, outputBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            std::memset(output->Bytes().data(), 0x5a, outputBytes);
+        }
+        auto commands = recorder.Commands();
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        whole.DispatchRepack(commands, source->Handle(), variant.offset, outputs[0]->Handle(), variant.offset * variant.expansion, variant.bytes, variant.repack);
+        split.DispatchRepack(commands, source->Handle(), variant.offset, outputs[1]->Handle(), variant.offset * variant.expansion, variant.bytes, variant.repack);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+        recorder.Submit();
+        recorder.Sync();
+        const auto name = "repack " + std::to_string(static_cast<std::uint32_t>(variant.repack)) + " at offset " + std::to_string(variant.offset);
+        for (std::uint32_t byte = 0; byte < outputBytes; ++byte) {
+            Require(outputs[0]->Bytes()[byte] == outputs[1]->Bytes()[byte], name + " split at the storage buffer range differs at byte " + std::to_string(byte));
+        }
+        Require(outputs[0]->Bytes()[variant.offset * variant.expansion + 64u] != std::byte{0x5a} || outputs[0]->Bytes()[variant.offset * variant.expansion + 65u] != std::byte{0x5a}, name + " wrote nothing");
+    }
+}
+
 void rotatedRepackTests(const Device& device, Recorder& recorder) {
     auto context = device.GetContext();
     TextureDetiler detiler(context);
@@ -23940,6 +23983,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--rotated-repack-only") {
+            splitRepackTests(device, recorder);
             rotatedRepackTests(device, recorder);
             return 0;
         }
@@ -24594,6 +24638,7 @@ int main(int argc, char** argv) {
         sampledStorageBaseLevelUsageTests(device, recorder);
         singleCubeTests(device, recorder);
         cubeExtraSliceTests(device, recorder);
+        splitRepackTests(device, recorder);
         rotatedRepackTests(device, recorder);
         atomicViewTests(device, recorder);
         metadataPassTests(device, recorder);
