@@ -4,6 +4,7 @@
 #include "RdnaDecoder/DiagnosticSink.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "CacheKey.hpp"
+#include "PipelineSpecialization.hpp"
 #include "ShaderCachePack.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "SpirvBackend/src/SpirvInstructionOperands.hpp"
@@ -36,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <deque>
 #include <fstream>
 #include <limits>
@@ -807,7 +809,7 @@ void encodeInvocation(Writer& writer, const ShaderInvocation& invocation) {
         out.Value(table.base);
         out.Value(table.records);
         out.Value(table.stride);
-        out.List(table.uses, [](Writer& use, const BindlessImageAbi::TableUse& entry) {
+        out.List(table.uses.Values(), [](Writer& use, const BindlessImageAbi::TableUse& entry) {
             use.Value(entry.interfaceId);
             use.Value(entry.samplerClass);
             for (const auto word : entry.sampler) use.Value(word);
@@ -860,15 +862,18 @@ void decodeInvocation(Reader& reader, ShaderInvocation& invocation) {
     });
     reader.Value(invocation.imageTableShader);
     reader.Value(invocation.imageTableFaults);
-    reader.List(invocation.bindlessTables, 24, [](Reader& in, BindlessImageAbi::TableRegistration& table) {
+    std::set<BindlessImageAbi::TableUses> useLists;
+    reader.List(invocation.bindlessTables, 24, [&](Reader& in, BindlessImageAbi::TableRegistration& table) {
         in.Value(table.base);
         in.Value(table.records);
         in.Value(table.stride);
-        in.List(table.uses, 28, [](Reader& use, BindlessImageAbi::TableUse& entry) {
+        std::vector<BindlessImageAbi::TableUse> uses;
+        in.List(uses, 28, [](Reader& use, BindlessImageAbi::TableUse& entry) {
             use.Value(entry.interfaceId);
             use.Value(entry.samplerClass);
             for (auto& word : entry.sampler) use.Value(word);
         });
+        table.uses = *useLists.emplace(std::move(uses)).first;
         in.Value(table.dwords);
     });
 }
@@ -1792,19 +1797,26 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_VERIFY_TABLE_RESOLUTION_REUSE",
 };
 
-const std::vector<std::byte>& switchKey() {
-    static const std::vector<std::byte> key = [] {
-        std::vector<std::byte> bytes;
-        Writer writer(bytes);
-        for (const auto name : Generated::RecompilerSwitches) {
-            if (std::find(std::begin(NeutralSwitches), std::end(NeutralSwitches), name) != std::end(NeutralSwitches)) continue;
-            const char* value = std::getenv(std::string(name).c_str());
-            if (value == nullptr) continue;
-            writer.Text(std::string(name));
-            writer.Text(value);
+std::vector<std::byte> switchKeyFor(const std::function<const char*(const char*)>& environment) {
+    std::vector<std::byte> bytes;
+    Writer writer(bytes);
+    for (const auto name : Generated::RecompilerSwitches) {
+        if (std::find(std::begin(NeutralSwitches), std::end(NeutralSwitches), name) != std::end(NeutralSwitches)) continue;
+        const std::string text(name);
+        const char* value = environment(text.c_str());
+        if (value == nullptr) continue;
+        if (name == PipelineSpecialization::RuntimeDescriptorFieldsSwitch) {
+            if (!PipelineSpecialization::SwitchValueOn(value)) continue;
+            value = "1";
         }
-        return bytes;
-    }();
+        writer.Text(text);
+        writer.Text(value);
+    }
+    return bytes;
+}
+
+const std::vector<std::byte>& switchKey() {
+    static const auto key = switchKeyFor([](const char* name) -> const char* { return std::getenv(name); });
     return key;
 }
 
@@ -2488,6 +2500,16 @@ DiskStore& store() {
 
 std::uint64_t SourceVersion() {
     return SourceVersionFor(NanSpeculation(), ExactF32Arithmetic());
+}
+
+std::vector<std::byte> SwitchKey(const std::function<const char*(const char*)>& environment) {
+    return switchKeyFor(environment);
+}
+
+std::string PipelineJournalName() {
+    if (!PipelineSpecialization::RuntimeDescriptorFields(true)) return "pipelines.journal";
+    static const auto runtimeFields = HashBytes(switchKeyFor([](const char* name) -> const char* { return std::string_view(name) == PipelineSpecialization::RuntimeDescriptorFieldsSwitch ? "1" : nullptr; }));
+    return "pipelines-" + hex(runtimeFields) + ".journal";
 }
 
 std::uint64_t SourceVersionFor(const NanSpeculationConfig& speculation, bool exactF32) {
