@@ -281,6 +281,12 @@ void convertedDccClearTests() {
         reject([&] { read(format, 0x80); }, "DCC clear code 1110 of converted texture format " + std::to_string(format));
         Require(read(format, 0x00) == DccKeys::Clear0000 && read(format, 0xc0) == DccKeys::Clear1111, "converted texture format " + std::to_string(format) + " must keep its 0000 and 1111 DCC clear codes");
     }
+    for (const std::uint32_t format : {31u, 35u, 38u, 42u, 45u, 49u}) {
+        reject([&] { read(format, 0x40); }, "DCC clear code 0001 of converted texture format " + std::to_string(format));
+        reject([&] { read(format, 0x80); }, "DCC clear code 1110 of converted texture format " + std::to_string(format));
+        reject([&] { read(format, 0xc0); }, "DCC clear code 1111 of converted texture format " + std::to_string(format));
+        Require(read(format, 0x00) == DccKeys::Clear0000, "converted texture format " + std::to_string(format) + " must keep its 0000 DCC clear code");
+    }
     Require(read(20, 0x40) == DccKeys::Clear0001 && read(20, 0x80) == DccKeys::Clear1110, "format 20 must keep its 0001 and 1110 DCC clear codes");
 }
 
@@ -1114,6 +1120,8 @@ void RunTextureFormatTests() {
 
     Require(ResolveTextureFormat(141) == VK_FORMAT_D24_UNORM_S8_UINT, "format 141 must resolve to D24_UNORM_S8_UINT");
     Require(BytesPerElement(141) == 4u, "format 141 must be four bytes wide");
+    Require(SampledTextureFormat(Context{}, 141) == VK_FORMAT_R32G32_SFLOAT, "format 141 must sample as its depth and stencil in two float channels");
+    Require(TextureComponentChannel(141, VK_COMPONENT_SWIZZLE_R) == VK_COMPONENT_SWIZZLE_R && TextureComponentChannel(141, VK_COMPONENT_SWIZZLE_G) == VK_COMPONENT_SWIZZLE_G && TextureComponentChannel(141, VK_COMPONENT_SWIZZLE_B) == VK_COMPONENT_SWIZZLE_R && TextureComponentChannel(141, VK_COMPONENT_SWIZZLE_A) == VK_COMPONENT_SWIZZLE_G, "format 141 must repeat its two channels in z and w");
     Require(FindGuestTextureFormat(VK_FORMAT_D24_UNORM_S8_UINT, 4) == 141u, "format 141 must look up from D24_UNORM_S8_UINT");
     Require(ShaderRecompiler::SampledTextureNumericClass(ShaderRecompiler::IrBufferFormat::Format8_24UNorm) == ShaderRecompiler::IrTextureNumericClass::Float, "format 141 must sample as float");
 

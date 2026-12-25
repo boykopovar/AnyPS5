@@ -97,7 +97,7 @@ const SystemInteger* FindSystemInteger(const int* name) {
 }
 
 bool IsLeafMib(const int* name) {
-    return FindSystemInteger(name) != nullptr || (name[0] == 6 && (name[1] == 2 || name[1] == 3 || name[1] == 5 || name[1] == 7)) || (name[0] == 1 && (name[1] == 21 || name[1] == 37 || name[1] == 50)) || (name[0] == 2 && name[1] == 2);
+    return FindSystemInteger(name) != nullptr || (name[0] == 6 && (name[1] == 2 || name[1] == 3 || name[1] == 5 || name[1] == 7 || name[1] == 12)) || (name[0] == 1 && (name[1] == 21 || name[1] == 37 || name[1] == 50)) || (name[0] == 2 && name[1] == 2);
 }
 
 KernelTimeval BootTime() {
@@ -468,10 +468,8 @@ int APS5_VABI sysctl_nid_postfix(const int* name, std::uint32_t nameLength, void
             *__error_nid_postfix() = 1;
             return -1;
         }
-        const std::int64_t pages = sysconf_nid_postfix(121);
-        if (pages <= 0) return -1;
-        const std::uint64_t physmem = static_cast<std::uint64_t>(pages) * PS5_PAGE_SIZE;
-        return CopyOut(&physmem, sizeof(physmem), oldValue, oldLength);
+        *__error_nid_postfix() = 2;
+        return -1;
     }
     if (nameLength == 2 && name[0] == 2 && name[1] == 2) {
         if (newValue != nullptr) {
@@ -629,6 +627,13 @@ int APS5_VABI sysctl_nid_postfix(const int* name, std::uint32_t nameLength, void
         return -1;
     }
     if (name[0] < 0 || (name[0] >= 10 && name[0] < 256)) {
+        *__error_nid_postfix() = 2;
+        return -1;
+    }
+    const bool measuredAbsent = (nameLength == 2 && name[1] == 9999 && (name[0] == 0 || name[0] == 1 || name[0] == 6)) ||
+        (nameLength == 4 && name[0] == 1 && name[1] == 14 && name[2] == 9999) ||
+        (nameLength == 24 && name[0] == 1 && name[1] == 9999);
+    if (newValue == nullptr && measuredAbsent) {
         *__error_nid_postfix() = 2;
         return -1;
     }
