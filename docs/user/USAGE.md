@@ -125,7 +125,7 @@ The executable and the module libraries carry an ad-hoc code signature that is m
 
 Add `--to-intel` for Intel hosts, or `--to-rosetta` for Rosetta. A title that runs under Rosetta on Apple silicon is relinked with `--macos --to-rosetta`.
 
-- `--to-intel` rewrites AMD-specific instructions found in the executable and bundled modules. It cannot translate AMD-specific instructions that a title generates at runtime, so such titles need an AMD host. Without it, the first such instruction on a CPU that lacks it ends the run, and the crash report names the instruction on Linux and Windows. Every relink, with or without a conversion option, replaces the memory forms of the cache flushes CLFLUSH, CLFLUSHOPT and CLWB with NOPs of the same length: on the host a guest cache flush does nothing the runtime needs, and CLFLUSHOPT and CLWB are absent on many x86 CPUs.
+- `--to-intel` rewrites AMD-specific instructions found in the executable and bundled modules. It cannot translate AMD-specific instructions that a title generates at runtime, so such titles need an AMD host. Without it, the first such instruction on a CPU that lacks it ends the run, and the crash report names the instruction on Linux and Windows. Every relink, with or without a conversion option, replaces the memory forms of the cache flushes CLFLUSH, CLFLUSHOPT and CLWB with NOPs of the same length wherever it scans code; read-only data keeps its flush-shaped bytes. On the host a guest cache flush does nothing the runtime needs, and CLFLUSHOPT and CLWB are absent on many x86 CPUs.
 - The output format defaults to Linux ELF whatever the filename is. `.exe` alone does not select Windows.
 
 ### Security warning
