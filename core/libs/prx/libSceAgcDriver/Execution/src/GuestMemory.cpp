@@ -1827,13 +1827,14 @@ struct WriteTracker {
         std::uint32_t begin = 0;
         std::uint32_t end = 0;
     };
+    static constexpr std::size_t DriverPieceSlots = 4;
     struct DriverPieces {
         std::uint64_t whole = 0;
         std::uint64_t dropped = 0;
-        std::array<DriverPiece, 4> pieces{};
+        std::array<DriverPiece, DriverPieceSlots> pieces{};
         std::uint64_t possibleWhole = 0;
         std::uint64_t possibleDropped = 0;
-        std::array<DriverPiece, 4> possiblePieces{};
+        std::array<DriverPiece, DriverPieceSlots> possiblePieces{};
 
         bool covers(std::uint32_t begin, std::uint32_t end, std::uint64_t generation) const {
             if (generation == 0 || begin >= end || dropped > generation) return false;
@@ -2094,7 +2095,7 @@ struct WriteTracker {
     bool walkedBesidePieces(std::uint64_t block, const DriverPieces& entry, std::uint64_t from, std::uint64_t to, std::uint64_t generation) const {
         const auto found = walkPages.find(block);
         if (found == walkPages.end()) return false;
-        const auto touches = [&](const std::array<DriverPiece, 4>& pieces, std::uint64_t pageBegin) {
+        const auto touches = [&](const std::array<DriverPiece, DriverPieceSlots>& pieces, std::uint64_t pageBegin) {
             return std::any_of(pieces.begin(), pieces.end(), [&](const DriverPiece& piece) {
                 return piece.generation > generation && piece.begin < pageBegin + WritePageBytes && pageBegin < piece.end;
             });
@@ -5346,9 +5347,25 @@ static void writeChanged(std::uint64_t address, std::span<const std::byte> curre
     auto* destination = reinterpret_cast<std::byte*>(address);
     const auto size = current.size();
     // Stamped like a GPU write: a collect memoized for this packet would not see the page fault.
-    std::vector<OwnStoreRange> exactStored;
+    std::vector<OwnStoreRange> noted;
     storeOwn(address, size, true, [&](std::span<std::byte> image) {
         CheckRange(destination, size, 1, true);
+        const auto& tracker = Tracker();
+        std::uint64_t blockEnd = 0;
+        std::size_t blockRuns = 0;
+        const auto noteStored = [&](std::uint64_t begin, std::uint64_t end) {
+            if (stored != nullptr) appendStored(*stored, begin, end);
+            if (!noted.empty() && (noted.back().second == begin || (begin < blockEnd && blockRuns > WriteTracker::DriverPieceSlots))) {
+                noted.back().second = end;
+                return;
+            }
+            if (begin >= blockEnd) {
+                blockEnd = tracker.blockBegin(tracker.blockOf(begin)) + WriteBlockBytes;
+                blockRuns = 0;
+            }
+            ++blockRuns;
+            noted.emplace_back(begin, end);
+        };
         std::size_t at = 0;
 #if defined(__x86_64__) || defined(_M_X64)
         bool masked = false;
@@ -5373,7 +5390,7 @@ static void writeChanged(std::uint64_t address, std::span<const std::byte> curre
             for (auto bits = changed; bits != 0;) {
                 const auto first = static_cast<std::uint32_t>(std::countr_zero(bits));
                 const auto length = static_cast<std::uint32_t>(std::countr_one(bits >> first));
-                appendStored(exactStored, address + at + first, address + at + first + length);
+                noteStored(address + at + first, address + at + first + length);
                 bits &= ~(((1u << length) - 1u) << first);
             }
         }
@@ -5382,14 +5399,13 @@ static void writeChanged(std::uint64_t address, std::span<const std::byte> curre
         for (; at < size; ++at) {
             if (current[at] == original[at] || (keepGuest && destination[at] != original[at])) continue;
             destination[at] = current[at];
-            appendStored(exactStored, address + at, address + at + 1);
+            noteStored(address + at, address + at + 1);
         }
         for (std::size_t index = 0; index < image.size(); ++index) {
             image[index] = current[index] != original[index] && !(keepGuest && image[index] != original[index]) ? current[index] : image[index];
         }
-        return OwnStoreRanges{exactStored};
+        return OwnStoreRanges{noted};
     });
-    if (stored != nullptr) for (const auto& range : exactStored) appendStored(*stored, range.first, range.second);
 }
 
 void WriteChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, std::uint32_t byteStoreLimit) {
