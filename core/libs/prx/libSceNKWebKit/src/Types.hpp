@@ -530,6 +530,7 @@ public:
     Retained<Data> mainResourceData;
     Retained<Data> webArchive;
     bool hasWebPage = false;
+    InstanceCounter<Frame> counter;
 };
 
 class Navigation final : public ObjectOf<ObjectType::Navigation> {

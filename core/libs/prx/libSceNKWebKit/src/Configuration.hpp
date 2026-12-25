@@ -116,6 +116,7 @@ public:
     Retained<Object> backForwardList;
     View* view = nullptr;
     std::shared_ptr<PageLoader> loader;
+    InstanceCounter<Page> counter;
 };
 class WebsiteDataStore : public ObjectOf<ObjectType::WebsiteDataStore> {
 public:

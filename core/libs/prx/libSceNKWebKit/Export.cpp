@@ -8414,10 +8414,6 @@ int APS5_VABI WKBundleSetWebNotificationPermission() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKContextGetGlobalStatistics() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI WKContextGetNotificationManager() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -8659,10 +8655,6 @@ int APS5_VABI WKPageLoadWebArchiveDataWithUserData() {
 }
 
 int APS5_VABI WKPageLoadedSubresourceDomains() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKPageLookUpFrameFromHandle() {
     NotImplemented_nid_no_patch(__func__);
 }
 

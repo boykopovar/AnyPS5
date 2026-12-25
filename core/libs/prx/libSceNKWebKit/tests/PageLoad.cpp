@@ -88,6 +88,10 @@ class Owned {
 public:
     explicit Owned(const void* object) : object(object) {}
     Owned(Owned&& other) noexcept : object(std::exchange(other.object, nullptr)) {}
+    Owned& operator=(Owned&& other) noexcept {
+        std::swap(object, other.object);
+        return *this;
+    }
     ~Owned() { if (object) WKRelease(object); }
     const void* Get() const { return object; }
 
@@ -1639,6 +1643,48 @@ void TestContentQueries() {
     }
 }
 
+std::string LivePages() {
+    WKContextStatistics statistics{9, 9, 9};
+    WKContextGetGlobalStatistics(&statistics);
+    return std::to_string(statistics.wkViewCount) + " " + std::to_string(statistics.wkPageCount) + " " + std::to_string(statistics.wkFrameCount);
+}
+
+void TestFrameHandles() {
+    Require(LivePages() == "0 0 0");
+    Owned kept(nullptr);
+    {
+        const Scene first("frame handles");
+        const Scene second("frame handles of another page");
+        Require(LivePages() == "0 2 0");
+        first.Load("<p>one");
+        RunUntilIdle();
+        const auto* frame = WKPageGetMainFrame(first.page);
+        Require(LivePages() == "0 2 1" && !WKPageGetMainFrame(second.page));
+        const Owned handle(WKFrameCreateFrameHandle(frame));
+        Require(WKPageLookUpFrameFromHandle(first.page, handle.Get()) == frame && !WKPageLookUpFrameFromHandle(second.page, handle.Get()));
+        second.Load("<p>two");
+        RunUntilIdle();
+        const Owned secondHandle(WKFrameCreateFrameHandle(WKPageGetMainFrame(second.page)));
+        Require(LivePages() == "0 2 2" && !WKPageLookUpFrameFromHandle(second.page, handle.Get()));
+        Require(WKPageLookUpFrameFromHandle(second.page, secondHandle.Get()) == WKPageGetMainFrame(second.page));
+
+        WKPageTerminate(first.page);
+        Require(LivePages() == "0 2 1" && !WKPageLookUpFrameFromHandle(first.page, handle.Get()));
+        first.Load("<p>three");
+        RunUntilIdle();
+        Require(LivePages() == "0 2 2" && !WKPageLookUpFrameFromHandle(first.page, handle.Get()));
+
+        kept = Owned(WKRetain(WKPageGetMainFrame(second.page)));
+        WKPageClose(second.page);
+        Require(LivePages() == "0 2 2" && !WKPageLookUpFrameFromHandle(second.page, secondHandle.Get()));
+        Require(Faults([] { WKContextGetGlobalStatistics(nullptr); }));
+    }
+    RunUntilIdle();
+    Require(LivePages() == "0 0 1");
+    kept = Owned(nullptr);
+    Require(LivePages() == "0 0 0");
+}
+
 void TestReleaseWithOpenQuestions() {
     struct Question {
         const void* page;
@@ -2938,6 +2984,7 @@ int main() {
     TestRelatedPages();
     TestContentQueries();
     TestReleaseWithOpenQuestions();
+    TestFrameHandles();
     TestTerminate();
     TestCallsWhileAPageWaitsForAProcess();
     TestListenerReplacedWhileItAnswers();
