@@ -6,7 +6,7 @@
 
 ## change with `ANYPS5_PSN_DIALOGS=show`, a successful open
 
-- [sceWebBrowserDialogOpen, sceWebBrowserDialogOpenForPredeterminedContent](../../../core/libs/prx/libSceWebBrowserDialog/Export.cpp) (libSceWebBrowserDialog) - with `ANYPS5_PSN_DIALOGS=show`, a successful open shows AnyPS5's generic notice that the system feature is not available, unless the page was handed to the host's browser, the player declined that or another browser request was still active; no PlayStation Network link is claimed, since no source ties this dialog to it, and the console's own display is not measured.
+- [sceWebBrowserDialogOpen, sceWebBrowserDialogOpenForPredeterminedContent](../../../core/libs/prx/libSceWebBrowserDialog/Export.cpp) (libSceWebBrowserDialog) - with `ANYPS5_PSN_DIALOGS=show`, a successful open shows AnyPS5's generic notice that the system feature is not available, unless the page was handed to the host's browser, the player declined that or it was refused because an earlier browser request was still active; no PlayStation Network link is claimed, since no source ties this dialog to it, and the console's own display is not measured.
 
 ## add Host-safety fallback
 
