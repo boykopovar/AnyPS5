@@ -1167,6 +1167,20 @@ bool allocationRemains(const Range& range, const RangePatch& patch) {
 
 }
 
+bool GuestAllocationsKeepsRights_nid_no_patch(void*, const void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, bool gpuWritable) {
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    require(address != 0 && bytes != 0 && bytes <= std::numeric_limits<std::uint64_t>::max() - address, "invalid guest allocation range");
+    const auto end = address + bytes;
+    auto cursor = address;
+    for (auto it = firstRangeTouching(address); it != registry().ranges.end() && cursor < end; ++it) {
+        const auto& range = *it->second;
+        if (range.address > cursor || range.readable != readable || range.writable != writable || range.gpu != gpu) return false;
+        if ((gpuWritable && !range.gpuWritable) || range.HostWritable() != (writable || gpuWritable)) return false;
+        cursor = range.address + range.bytes;
+    }
+    return cursor >= end;
+}
+
 void GuestAllocationsProtectGpu_nid_no_patch(void* mutation, const void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, bool gpuWritable, const std::function<void()>& apply) {
     GuestAllocationsRequireUnpinned_nid_postfix(mutation, pointer, bytes);
     recordChange(mutation, pointer, bytes);

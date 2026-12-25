@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_kept_protection_tests ${LIBS_INCLUDE_DIR}/tests/GuestKeptProtection.cpp)
+    target_include_directories(guest_kept_protection_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_kept_protection_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_kept_protection_tests)
+    add_test(NAME guest_kept_protection COMMAND guest_kept_protection_tests)
+    set_tests_properties(guest_kept_protection PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_kept_protection PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+endif()
