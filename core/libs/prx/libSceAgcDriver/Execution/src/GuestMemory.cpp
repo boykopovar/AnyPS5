@@ -4198,6 +4198,11 @@ std::string WaitedBehindReport(const HolderMatrixValues& waited) {
 
 namespace {
 std::atomic<std::uint64_t> gpuHoldSerial{0};
+std::atomic<void (*)()> gpuMutexBlockHookForTest{nullptr};
+}
+
+void SetGpuMutexBlockHookForTest(void (*hook)()) {
+    gpuMutexBlockHookForTest.store(hook, std::memory_order_release);
 }
 
 namespace {
@@ -4223,6 +4228,7 @@ void GpuMutexType::block() {
     if (refusingWaits != 0) RefuseWait(WaitRefusal::GpuMutex);
     NoteWaitPoint();
     waiters.fetch_add(1, std::memory_order_relaxed);
+    if (const auto hook = gpuMutexBlockHookForTest.load(std::memory_order_acquire)) hook();
     LockSpinning(mutex, HandoffSpinWindow());
     waiters.fetch_sub(1, std::memory_order_relaxed);
 }

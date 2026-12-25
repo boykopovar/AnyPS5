@@ -930,9 +930,9 @@ private:
     Journal() {
         const char* off = std::getenv("APS5_NO_PIPELINE_JOURNAL");
         if ((off != nullptr && std::strcmp(off, "0") != 0) || !ShaderRecompiler::ShaderDiskCache::Enabled()) return;
-        const auto directory = PipelineJournalDirectory();
-        path = directory / "pipelines.journal";
-        lockPath = directory / "pipelines.journal.lock";
+        path = PipelineJournalFile(PipelineJournalDirectory());
+        lockPath = path;
+        lockPath += ".lock";
         maxBytes = configured("APS5_PIPELINE_JOURNAL_MAX_MIB", 1024u, std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
         Libc::StartHostThread([this] { run(); }).detach();
     }
@@ -1945,6 +1945,10 @@ std::unique_ptr<PipelineJournalUse> PipelineJournalUse::TryAcquire(const std::fi
 }
 
 PipelineJournalUse::~PipelineJournalUse() = default;
+
+std::filesystem::path PipelineJournalFile(const std::filesystem::path& directory) {
+    return directory / ShaderRecompiler::ShaderDiskCache::PipelineJournalName();
+}
 
 std::filesystem::path PipelineJournalDirectory() {
     const auto directory = ShaderRecompiler::ShaderDiskCache::EntryDirectory();
