@@ -139,6 +139,19 @@ class BundleTests(unittest.TestCase):
         names = bug_report.make_bundle(self.report, out, log=kwargs.pop("log", self.log), input_config=kwargs.pop("input_config", self.ini), **self.identity)
         return out, names
 
+    def test_settings_file_is_included_and_redacted(self):
+        settings = self.root / "anyps5-settings.ini"
+        settings.write_text("# /home/ana/games\nANYPS5_FULLSCREEN=1\n", encoding="utf-8")
+        out = self.root / "bundle.zip"
+        names = bug_report.make_bundle(self.report, out, settings_file=settings, **self.identity)
+        self.assertIn("anyps5-settings.ini", names)
+        with zipfile.ZipFile(out) as bundle:
+            self.assertEqual(bundle.read("anyps5-settings.ini"), b"# ~/games\nANYPS5_FULLSCREEN=1\n")
+
+    def test_missing_settings_file_is_left_out(self):
+        names = bug_report.make_bundle(self.report, self.root / "bundle.zip", settings_file=self.root / "absent.ini", **self.identity)
+        self.assertNotIn("anyps5-settings.ini", names)
+
     def test_ambiguous_or_nonfinite_report_does_not_create_bundle(self):
         cases = (
             ('{"run":{},"run":{"frames":5}}', "duplicate JSON"),
@@ -334,6 +347,14 @@ class MainTests(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = bug_report.main(argv)
         return code, out.getvalue(), err.getvalue()
+
+    def test_preview_lists_the_settings_file(self):
+        settings = self.root / "display.ini"
+        settings.write_text("ANYPS5_FULLSCREEN=1\n", encoding="utf-8")
+        code, out, err = self.run_main(["--report", str(self.report), "--log", "", "--input-config", "",
+                                        "--settings-file", str(settings), "--preview"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("anyps5-settings.ini (20 bytes)", out.splitlines())
 
     def test_preview_matches_archive_members_and_uncompressed_sizes(self):
         self.report.write_text(json.dumps({"game": {"titleId": "PPSA00001", "name": "Mon titre"},
