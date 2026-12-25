@@ -38,6 +38,7 @@
 #include <cstddef>
 #include <cstring>
 #include <deque>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -47,6 +48,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
@@ -993,6 +995,25 @@ int connect_within(NativeSocket native, const sockaddr* address, NativeLength le
 #endif
 
 #ifdef _WIN32
+int wait_for_connect(NativeSocket native, int microseconds) {
+    constexpr std::int64_t slice = 10000;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(microseconds);
+    for (;;) {
+        fd_set writable;
+        fd_set failed;
+        FD_ZERO(&writable);
+        FD_ZERO(&failed);
+        FD_SET(native, &writable);
+        FD_SET(native, &failed);
+        std::int64_t wait = slice;
+        if (microseconds > 0) wait = std::clamp<std::int64_t>(std::chrono::ceil<std::chrono::microseconds>(deadline - std::chrono::steady_clock::now()).count(), 0, slice);
+        const timeval limit{0, static_cast<long>(wait)};
+        const int ready = ::select(0, nullptr, &writable, &failed, &limit);
+        if (ready != 0 || wait == 0) return ready;
+        KernelReapRaisedDeliveries_nid_no_patch();
+    }
+}
+
 short closed_stream_events(const Sock& socket, short native, short requested) {
     if (socket.type != NET_SOCK_STREAM || (native & (POLLHUP | POLLERR)) != POLLHUP) return native;
     native = static_cast<short>(native | (requested & POLLRDNORM));
@@ -2273,14 +2294,7 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
     WSASetLastError(connectError);
     if (connectError == WSAEWOULDBLOCK) {
         if (socket.native->nonblock) return fail(NET_EINPROGRESS);
-        fd_set writable;
-        fd_set failed;
-        FD_ZERO(&writable);
-        FD_ZERO(&failed);
-        FD_SET(socket.native->value, &writable);
-        FD_SET(socket.native->value, &failed);
-        timeval limit{connectTimeout / 1000000, connectTimeout % 1000000};
-        const int ready = ::select(0, nullptr, &writable, &failed, connectTimeout > 0 ? &limit : nullptr);
+        const int ready = wait_for_connect(socket.native->value, connectTimeout);
         if (ready < 0) return fail(native_error());
         if (ready == 0) {
             socket.native->connectExpired = true;
@@ -4078,6 +4092,53 @@ int APS5_VABI sceNetResolverDestroy(int rid) {
     return 0;
 }
 
+struct HostLookup {
+    int result = 0;
+    std::vector<std::array<std::uint8_t, 16>> addresses;
+};
+
+HostLookup resolve_host(const std::string& hostname, int family) {
+    HostLookup found;
+    if (const auto lookup = g_resolverLookupForTests.load()) {
+        if (!lookup(hostname.c_str(), family, found.addresses) || found.addresses.empty()) found.result = EAI_NONAME;
+        return found;
+    }
+    addrinfo hints{};
+    hints.ai_family = family;
+    addrinfo* results = nullptr;
+    found.result = ::getaddrinfo(hostname.c_str(), nullptr, &hints, &results);
+    if (found.result != 0) return found;
+    const std::unique_ptr<addrinfo, decltype(&::freeaddrinfo)> owner(results, &::freeaddrinfo);
+    for (const addrinfo* entry = results; entry != nullptr; entry = entry->ai_next) {
+        if (entry->ai_family != family) continue;
+#ifdef __APPLE__
+        if (family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&reinterpret_cast<const sockaddr_in6*>(entry->ai_addr)->sin6_addr)) continue;
+#endif
+        std::array<std::uint8_t, 16> address{};
+        if (family == AF_INET6) std::memcpy(address.data(), &reinterpret_cast<const sockaddr_in6*>(entry->ai_addr)->sin6_addr, 16);
+        else std::memcpy(address.data(), &reinterpret_cast<const sockaddr_in*>(entry->ai_addr)->sin_addr, 4);
+        if (std::find(found.addresses.begin(), found.addresses.end(), address) == found.addresses.end()) found.addresses.push_back(address);
+    }
+    return found;
+}
+
+HostLookup resolve_host_delivering(std::string hostname, int family) {
+#ifdef _WIN32
+    constexpr auto slice = std::chrono::milliseconds(10);
+    const auto task = std::make_shared<std::packaged_task<HostLookup()>>([hostname = std::move(hostname), family] { return resolve_host(hostname, family); });
+    auto found = task->get_future();
+    try {
+        std::thread([task] { (*task)(); }).detach();
+    } catch (const std::system_error&) {
+        (*task)();
+    }
+    while (found.wait_for(slice) == std::future_status::timeout) KernelReapRaisedDeliveries_nid_no_patch();
+    return found.get();
+#else
+    return resolve_host(hostname, family);
+#endif
+}
+
 int lookup_host(int rid, const char* hostname, const char* func, int family, std::vector<std::array<std::uint8_t, 16>>& addresses) {
     if (!initialize_sockets()) return fail(5);
     std::uint64_t generation = 0;
@@ -4085,16 +4146,8 @@ int lookup_host(int rid, const char* hostname, const char* func, int family, std
     std::string guestHostname;
     if (const int error = CopyGuestString_nid_no_patch(hostname, NI_MAXHOST, guestHostname))
         return end_lookup(rid, generation, fail(error));
-    if (const auto lookup = g_resolverLookupForTests.load()) {
-        if (!lookup(guestHostname.c_str(), family, addresses) || addresses.empty()) {
-            set_errno(NET_ENOENT);
-            log_soft(func, "host DNS lookup failed");
-            return end_lookup(rid, generation, NET_ERROR_RESOLVER_ENODNS);
-        }
-        return end_lookup(rid, generation, 0);
-    }
     DnsOverride::Address overridden{};
-    if (DnsOverride::LookupOverride(guestHostname.c_str(), overridden)) {
+    if (g_resolverLookupForTests.load() == nullptr && DnsOverride::LookupOverride(guestHostname.c_str(), overridden)) {
         if (family == AF_INET) {
             std::array<std::uint8_t, 16> address{};
             std::memcpy(address.data(), overridden.data(), overridden.size());
@@ -4106,26 +4159,13 @@ int lookup_host(int rid, const char* hostname, const char* func, int family, std
         }
         return end_lookup(rid, generation, 0);
     }
-    addrinfo hints{};
-    hints.ai_family = family;
-    addrinfo* results = nullptr;
-    const int result = ::getaddrinfo(guestHostname.c_str(), nullptr, &hints, &results);
-    if (result != 0) {
-        set_errno(result == EAI_AGAIN ? NET_ETIMEDOUT : NET_ENOENT);
+    HostLookup found = resolve_host_delivering(std::move(guestHostname), family);
+    if (found.result != 0) {
+        set_errno(found.result == EAI_AGAIN ? NET_ETIMEDOUT : NET_ENOENT);
         log_soft(func, "host DNS lookup failed");
         return end_lookup(rid, generation, NET_ERROR_RESOLVER_ENODNS);
     }
-    for (const addrinfo* entry = results; entry != nullptr; entry = entry->ai_next) {
-        if (entry->ai_family != family) continue;
-#ifdef __APPLE__
-        if (family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&reinterpret_cast<const sockaddr_in6*>(entry->ai_addr)->sin6_addr)) continue;
-#endif
-        std::array<std::uint8_t, 16> address{};
-        if (family == AF_INET6) std::memcpy(address.data(), &reinterpret_cast<const sockaddr_in6*>(entry->ai_addr)->sin6_addr, 16);
-        else std::memcpy(address.data(), &reinterpret_cast<const sockaddr_in*>(entry->ai_addr)->sin_addr, 4);
-        if (std::find(addresses.begin(), addresses.end(), address) == addresses.end()) addresses.push_back(address);
-    }
-    ::freeaddrinfo(results);
+    addresses = std::move(found.addresses);
     if (addresses.empty()) {
         set_errno(NET_ENOENT);
         return end_lookup(rid, generation, NET_ERROR_RESOLVER_ENODNS);
