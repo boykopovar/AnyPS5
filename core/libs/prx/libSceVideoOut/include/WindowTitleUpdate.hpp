@@ -47,13 +47,14 @@ public:
         if (frameNum == 1) fpsStart = now;
         lastFlip = now;
         fpsFrames++;
-        if (!ShouldPush(frameNum, closeFpsWindow(now))) return false;
-        fpsUpdated = true;
+        fpsUpdated = ShouldPush(frameNum, closeFpsWindow(now));
+        if (!fpsUpdated) return false;
         lastPush = now;
         return true;
     }
 
     bool Refresh(Clock::time_point now) {
+        fpsUpdated = false;
         if (now - lastFlip < RefreshInterval || now - lastPush < RefreshInterval) return false;
         fpsUpdated = closeFpsWindow(now);
         lastPush = now;
