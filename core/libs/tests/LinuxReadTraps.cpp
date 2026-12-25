@@ -191,6 +191,55 @@ void CheckReplacedHandler() {
     Require(handledWithSignalOpen != 0, "the read traps block the signal while the earlier SA_NODEFER fault handler runs");
 }
 
+std::atomic<bool> raiseHandled{false};
+std::uint8_t* closedPage = nullptr;
+volatile std::sig_atomic_t raisedOnAlternateStack = 0;
+
+void ResolveAfterRaise(std::uintptr_t begin, std::uintptr_t end) {
+    resolving.store(true, std::memory_order_release);
+    while (!raiseHandled.load(std::memory_order_acquire)) std::this_thread::yield();
+    Resolve(begin, end);
+}
+
+void RecordRaise(int, siginfo_t*, void* context) {
+    const auto first = reinterpret_cast<std::uintptr_t>(alternateStack);
+    const auto onAlternate = [&](std::uintptr_t stack) { return stack >= first && stack < first + AlternateStackBytes; };
+    raisedOnAlternateStack = onAlternate(reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0))) || onAlternate(static_cast<std::uintptr_t>(static_cast<const ucontext_t*>(context)->uc_mcontext.gregs[REG_RSP]));
+    *static_cast<volatile std::uint8_t*>(closedPage) = 1;
+    raiseHandled.store(true, std::memory_order_release);
+}
+
+void CheckRaised() {
+    const stack_t alternate{alternateStack, 0, AlternateStackBytes};
+    Require(sigaltstack(&alternate, nullptr) == 0, "cannot set the alternate signal stack");
+    struct sigaction action{};
+    action.sa_sigaction = RecordFault;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+    sigemptyset(&action.sa_mask);
+    Require(sigaction(SIGSEGV, &action, nullptr) == 0, "cannot install the earlier fault handler");
+    action.sa_sigaction = RecordRaise;
+    action.sa_flags = SA_SIGINFO;
+    Require(sigaction(SIGUSR1, &action, nullptr) == 0, "cannot install the raise handler");
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&ResolveAfterRaise), "cannot set the read trap resolver");
+    Region region(1);
+    void* closed = mmap(nullptr, region.page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(closed != MAP_FAILED, "cannot map the closed page");
+    closedPage = static_cast<std::uint8_t*>(closed);
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), region.page), "a read-write page was not trapped");
+    const auto reader = pthread_self();
+    std::thread raiser([&] {
+        while (!resolving.load(std::memory_order_acquire)) std::this_thread::yield();
+        pthread_kill(reader, SIGUSR1);
+    });
+    const auto seen = *static_cast<volatile std::uint8_t*>(region.base);
+    raiser.join();
+    munmap(closed, region.page);
+    Require(seen == Stored, "a read of a trapped page did not wait for the resolver");
+    Require(raisedOnAlternateStack == 0, "a signal raised while a thread waits for a trapped page ran on the alternate signal stack");
+    stack_t after{};
+    Require(sigaltstack(nullptr, &after) == 0 && after.ss_sp == alternateStack && after.ss_flags == 0 && after.ss_size == AlternateStackBytes, "the wait for a trapped page left the thread without its alternate signal stack");
+}
+
 void CheckTrapped() {
     Region region(4);
     std::size_t trapped = 0;
@@ -309,7 +358,7 @@ void CheckThreads() {
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected trap, release, protect, host, unknown, unregister, threads, holder, replaced, trapped, generation, untrapped or remap");
+        Require(argc == 2, "expected trap, release, protect, host, unknown, unregister, threads, holder, replaced, raised, trapped, generation, untrapped or remap");
         if (!GuestWriteWatchAvailable_nid_postfix()) {
             std::puts("the userfaultfd write watch is not available");
             return Skipped;
@@ -321,6 +370,10 @@ int main(int argc, char** argv) {
         }
         if (mode == "replaced") {
             CheckReplacedHandler();
+            return 0;
+        }
+        if (mode == "raised") {
+            CheckRaised();
             return 0;
         }
         Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&Resolve), "cannot set the read trap resolver");

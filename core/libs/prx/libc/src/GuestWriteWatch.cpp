@@ -730,7 +730,7 @@ public:
         restore(released);
     }
 
-    bool HandleFault(std::uintptr_t address) {
+    bool HandleFault(std::uintptr_t address, const ucontext_t* interrupted = nullptr) {
         if (!_trapping.load(std::memory_order_acquire)) return false;
         const KeepErrno keep;
         const auto page = pageStart(address);
@@ -746,6 +746,28 @@ public:
                 return ::mprotect(reinterpret_cast<void*>(page), PageBytes, PROT_READ | PROT_WRITE) == 0;
             }
         }
+        if (interrupted == nullptr) {
+            awaitResolver(page, self);
+            return true;
+        }
+        Await await{this, page, self, &interrupted->uc_sigmask};
+        const auto stack = static_cast<std::uintptr_t>(interrupted->uc_mcontext.gregs[REG_RSP]);
+        stack_t alternate{};
+        ::sigaltstack(nullptr, &alternate);
+        const auto alternateBegin = reinterpret_cast<std::uintptr_t>(alternate.ss_sp);
+        if ((alternate.ss_flags & SS_ONSTACK) == 0 || (stack > alternateBegin && stack <= alternateBegin + alternate.ss_size)) {
+            awaitOpenToSignals(&await);
+        } else {
+            callOnStack((stack - RedZoneBytes) & ~std::uintptr_t{15}, [](void* argument) {
+                const stack_t none{nullptr, SS_DISABLE, 0};
+                ::sigaltstack(&none, nullptr);
+                awaitOpenToSignals(argument);
+            }, &await);
+        }
+        return true;
+    }
+
+    void awaitResolver(std::uintptr_t page, pid_t self) {
         Slot* slot = nullptr;
         while (slot == nullptr) {
             for (auto& candidate : _slots) {
@@ -764,7 +786,6 @@ public:
         while (sem_wait(&slot->done) != 0) {}
         slot->thread.store(0, std::memory_order_release);
         slot->state.store(Free, std::memory_order_release);
-        return true;
     }
 
     bool Awaits(pid_t thread) const {
@@ -833,6 +854,30 @@ private:
     static constexpr std::size_t ResolveSlots = 32;
     static constexpr unsigned UntrappedRetries = 16;
     static constexpr unsigned PageRetries = 1024;
+    static constexpr std::uintptr_t RedZoneBytes = 128;
+    static constexpr int KernelSignals = 64;
+
+    struct Await {
+        ReadTraps* traps;
+        std::uintptr_t page;
+        pid_t thread;
+        const sigset_t* mask;
+    };
+
+    static void awaitOpenToSignals(void* argument) {
+        const auto& await = *static_cast<const Await*>(argument);
+        sigset_t handling;
+        ::pthread_sigmask(SIG_SETMASK, await.mask, &handling);
+        await.traps->awaitResolver(await.page, await.thread);
+        ::pthread_sigmask(SIG_SETMASK, &handling, nullptr);
+    }
+
+    [[gnu::noinline]] static void callOnStack(std::uintptr_t stack, void (*run)(void*), void* argument) {
+        __asm__ __volatile__("movq %%rsp, %%rbx\n\tmovq %[stack], %%rsp\n\tcallq *%[run]\n\tmovq %%rbx, %%rsp"
+            : [stack] "+r"(stack), [run] "+r"(run), "+D"(argument)
+            :
+            : "rax", "rbx", "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "cc", "memory");
+    }
 
     enum SlotState : unsigned { Free, Claimed, Queued, Running, Done };
 
@@ -977,15 +1022,22 @@ private:
         if (sigaction(signal, nullptr, &previous) != 0) return false;
         struct sigaction action{};
         action.sa_sigaction = &ReadTraps::fault;
-        action.sa_flags = SA_SIGINFO | SA_RESTART | (previous.sa_flags & (SA_ONSTACK | SA_NODEFER));
-        action.sa_mask = previous.sa_mask;
+        action.sa_flags = SA_SIGINFO | SA_RESTART | (previous.sa_flags & SA_ONSTACK);
+        sigfillset(&action.sa_mask);
+        for (const int fault : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT}) sigdelset(&action.sa_mask, fault);
         return sigaction(signal, &action, nullptr) == 0;
     }
 
     static void fault(int signal, siginfo_t* info, void* context) {
         auto& traps = Get();
-        if (info->si_code > 0 && traps.HandleFault(reinterpret_cast<std::uintptr_t>(info->si_addr))) return;
+        const auto& interrupted = *static_cast<const ucontext_t*>(context);
+        if (info->si_code > 0 && traps.HandleFault(reinterpret_cast<std::uintptr_t>(info->si_addr), &interrupted)) return;
         const auto& previous = signal == SIGBUS ? traps._previousBus : traps._previousSegv;
+        sigset_t mask;
+        sigemptyset(&mask);
+        for (int number = 1; number <= KernelSignals; ++number)
+            if (sigismember(&interrupted.uc_sigmask, number) == 1 || sigismember(&previous.sa_mask, number) == 1 || (number == signal && (previous.sa_flags & SA_NODEFER) == 0)) sigaddset(&mask, number);
+        ::pthread_sigmask(SIG_SETMASK, &mask, nullptr);
         if ((previous.sa_flags & SA_SIGINFO) != 0 && previous.sa_sigaction != nullptr) {
             previous.sa_sigaction(signal, info, context);
             return;
