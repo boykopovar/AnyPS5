@@ -54,7 +54,6 @@
  */
 
 #include "prx/libc/include/general/VabiMacros.hpp"
-#include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/JsonExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
@@ -251,8 +250,24 @@ RefPtr<Array> APS5_VABI ObjectAsArray(Value* self) {
     return RefPtr<Array>(nullptr);
 }
 
-void APS5_VABI ObjectWriteJSON(const Value*, StringBuilder&) {
-    NotImplemented_nid_no_patch(__func__);
+void APS5_VABI ObjectWriteJSON(const Value* self, StringBuilder& output) {
+    const auto& object = static_cast<const ObjectBase&>(Checked(self));
+    if (object.order.size > object.order.capacity || (object.order.size && !object.order.buffer))
+        throw std::invalid_argument("invalid WTF JSON object storage");
+
+    NKWebKit::WtfAbi::AppendCharacter(output, '{');
+    for (unsigned i = 0U; i < object.order.size; ++i) {
+        const StringValuePair* entry = Find(object.map, object.order.buffer[i]);
+        if (!entry) throw std::invalid_argument("WTF JSON object key order names a missing key");
+        const Value* value = entry->value.Get();
+        if (!value || !value->vptr || !value->vptr->writeJSON)
+            throw std::invalid_argument("invalid WTF JSON object value");
+        if (i) NKWebKit::WtfAbi::AppendCharacter(output, ',');
+        NKWebKit::JsonAbi::AppendDoubleQuotedString_nid_no_patch(output, entry->key.impl);
+        NKWebKit::WtfAbi::AppendCharacter(output, ':');
+        value->vptr->writeJSON(value, output);
+    }
+    NKWebKit::WtfAbi::AppendCharacter(output, '}');
 }
 
 std::size_t APS5_VABI ObjectVtableMemoryCost(const Value* self) {

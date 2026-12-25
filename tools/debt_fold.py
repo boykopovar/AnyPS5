@@ -314,6 +314,12 @@ def main(argv=None):
     parser.add_argument("--root", type=Path, default=ROOT)
     args = parser.parse_args(argv)
     try:
+        root_is_directory = args.root.is_dir()
+    except OSError as error:
+        parser.error(f"{args.root}: {error.strerror or error}")
+    if not root_is_directory:
+        parser.error(f"{args.root}: root must be an existing directory")
+    try:
         target = debt_file(args.show) if args.show is not None else None
         texts, fragments = fold(args.root, write=not (args.check or args.show is not None))
     except FoldError as error:
