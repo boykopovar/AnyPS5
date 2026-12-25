@@ -938,7 +938,8 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteU32(0x41505335u);
     const bool heapOptions = request.target.bindlessImages || !request.target.bindlessFragmentSubgroups;
     const bool gcnOption = request.gcnGuestShaders.has_value();
-    writer.WriteU32(descriptorLimits ? DescriptorLimitsRequestVersion : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
+    const bool flushOption = request.target.float32FlushExcludesFloat16Modes;
+    writer.WriteU32(flushOption ? Float32FlushOptionRequestVersion : descriptorLimits ? DescriptorLimitsRequestVersion : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -1006,16 +1007,18 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.float16HostNans);
     writer.WriteBool(request.target.meshInlineFunctions);
     writer.WriteBool(request.target.splitWaveGroups);
-    if (descriptorLimits || gcnOption) writer.WriteU8(!gcnOption ? 0u : *request.gcnGuestShaders ? 2u : 1u);
-    if (descriptorLimits || heapOptions) {
+    if (flushOption || descriptorLimits || gcnOption) writer.WriteU8(!gcnOption ? 0u : *request.gcnGuestShaders ? 2u : 1u);
+    if (flushOption || descriptorLimits || heapOptions) {
         writer.WriteBool(request.target.bindlessImages);
         writer.WriteBool(request.target.bindlessFragmentSubgroups);
     }
+    if (flushOption) writer.WriteBool(descriptorLimits);
     if (descriptorLimits) {
         auto limits = *request.target.descriptorLimits;
         for (const auto* field : descriptorLimitFields(limits)) writer.WriteU32(*field);
         writer.WriteU64(limits.missingPlaceholderHeaps);
     }
+    if (flushOption) writer.WriteBool(true);
     if (request.graphics.has_value() && request.graphics->emulateBarycentrics) writer.WriteBool(true);
     return base64Encode(buffer);
 }
@@ -1034,7 +1037,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || (version > 69u && version != 74u && version != 82u && version != DescriptorLimitsRequestVersion) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || (version > 69u && version != 74u && version != 82u && version != DescriptorLimitsRequestVersion && version != Float32FlushOptionRequestVersion) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);
@@ -1129,21 +1132,22 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.target.meshInlineFunctions = reader.ReadBool();
     }
     if (version >= 68u) result.request.target.splitWaveGroups = reader.ReadBool();
-    if (version == 69u || version == 82u || version == DescriptorLimitsRequestVersion) {
+    if (version == 69u || version == 82u || version >= DescriptorLimitsRequestVersion) {
         const auto gcnGuestShaders = reader.ReadU8();
         if (gcnGuestShaders > 2u) throw std::runtime_error("RequestSerializer: invalid gcnGuestShaders value");
         if (gcnGuestShaders != 0u) result.request.gcnGuestShaders = gcnGuestShaders == 2u;
     }
-    if (version == 74u || version == 82u || version == DescriptorLimitsRequestVersion) {
+    if (version == 74u || version == 82u || version >= DescriptorLimitsRequestVersion) {
         result.request.target.bindlessImages = reader.ReadBool();
         result.request.target.bindlessFragmentSubgroups = reader.ReadBool();
     }
-    if (version == DescriptorLimitsRequestVersion) {
+    if (version == DescriptorLimitsRequestVersion || (version == Float32FlushOptionRequestVersion && reader.ReadBool())) {
         DescriptorTargetLimits limits;
         for (auto* field : descriptorLimitFields(limits)) *field = reader.ReadU32();
         limits.missingPlaceholderHeaps = reader.ReadU64();
         result.request.target.descriptorLimits = limits;
     }
+    if (version == Float32FlushOptionRequestVersion) result.request.target.float32FlushExcludesFloat16Modes = reader.ReadBool();
     if (version >= 63u && reader.Remaining() != 0u) {
         if (!reader.ReadBool()) throw std::runtime_error("RequestSerializer: a written emulated barycentrics flag is clear");
         if (!result.request.graphics.has_value()) throw std::runtime_error("RequestSerializer: emulated barycentrics without a graphics context");
