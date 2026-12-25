@@ -96,6 +96,7 @@ struct ColorTarget {
     std::uint32_t gcnFmaskBytes = 0;
     std::uint32_t partialWriteMask = 0;
     std::uint32_t mergeBlend = 0;
+    bool mergeClampsSource = false;
     bool staged = false;
     std::uint16_t stagedMask = 0;
     VkFormat stagedFormat = VK_FORMAT_UNDEFINED;

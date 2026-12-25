@@ -2968,6 +2968,8 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
             mix(merge.blend.alphaOperation);
             mix(merge.blend.writeMask);
             for (const auto word : merge.blend.constants) mix(word);
+            mix(merge.blend.alphaChannel);
+            mix(merge.blend.clampSource);
         }
     }
     if (request.context.vertex) {
