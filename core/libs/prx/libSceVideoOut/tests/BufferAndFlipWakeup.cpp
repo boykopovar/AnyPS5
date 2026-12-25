@@ -104,10 +104,25 @@ void CheckVblankTimesIgnoreALateThread() {
     Require(cfg.vblankStatus.processTime == one.processTime + distance, "a vblank time went back");
 }
 
+void CheckFlipTakesTheTimeOfItsVblank() {
+    VideoOutConfig cfg;
+    const auto vblank = KernelGuestClockNanos_nid_no_patch();
+    CountVblank_nid_no_patch(cfg, vblank);
+    TakeVblankForFlip_nid_no_patch(cfg, vblank - 1000, vblank + 5000000);
+    Require(cfg.lastFlipVblank == 1, "the flip did not take the vblank it was released at");
+    Require(cfg.flipClockNanos == vblank, "a flip that was ready before its vblank does not carry the time of the vblank");
+    CountVblank_nid_no_patch(cfg, vblank + VblankNanos);
+    TakeVblankForFlip_nid_no_patch(cfg, vblank + VblankNanos + 2000000, vblank + VblankNanos + 3000000);
+    Require(cfg.flipClockNanos == vblank + VblankNanos + 3000000, "a flip that was ready after the vblank carries a time before it was ready");
+    TakeVblankForFlip_nid_no_patch(cfg, vblank + VblankNanos - 1000, vblank + VblankNanos + 4000000);
+    Require(cfg.flipClockNanos == vblank + VblankNanos + 4000000, "two flips carry the same time, or a flip time went back");
+}
+
 }
 
 int main() {
     CheckVblankTimesIgnoreALateThread();
+    CheckFlipTakesTheTimeOfItsVblank();
     CheckFlipQueueWakeup(ReleaseAction::Destroy);
     CheckFlipQueueWakeup(ReleaseAction::Cancel);
     CheckFlipQueueWakeup(ReleaseAction::Fail);

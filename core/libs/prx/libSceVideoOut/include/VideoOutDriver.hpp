@@ -165,6 +165,7 @@ struct VideoOutConfig {
     int flipRate = 0;
     uint64_t lastFlipVblank = 0;
     std::uint64_t vblankClockNanos = 0;
+    std::uint64_t flipClockNanos = 0;
     std::chrono::steady_clock::time_point lastTimingFlip{};
     uint64_t outputMode = VIDEO_OUT_OUTPUT_MODE_DEFAULT;
     float gamma = 1.0f;
@@ -199,6 +200,7 @@ struct VideoOutConfig {
 };
 
 void CountVblank_nid_no_patch(VideoOutConfig& cfg, std::uint64_t dueNanos);
+void TakeVblankForFlip_nid_no_patch(VideoOutConfig& cfg, std::uint64_t readyNanos, std::uint64_t nowNanos);
 
 struct FlipQueue;
 
@@ -218,6 +220,7 @@ struct FlipRequest final : AgcDriver::IFlipRequest, std::enable_shared_from_this
     int flipRate = 0;
     int64_t flipArg = 0;
     std::uint64_t submitTsc = 0;
+    std::uint64_t readyClockNanos = 0;
     uint32_t width = 0;
     uint32_t height = 0;
     VideoOutBuffer buffer;

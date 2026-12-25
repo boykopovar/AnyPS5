@@ -442,6 +442,7 @@ void FlipRequest::GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>& frameT
         readiness.Mark("locks_validate");
         queuedAt = AgcDriver::FrameTiming::Clock::now();
         queue->requests.push_back(shared_from_this());
+        readyClockNanos = KernelGuestClockNanos_nid_no_patch();
         ready = true;
     }
     queue->changed.NotifyAll();
@@ -825,6 +826,12 @@ void CountVblank_nid_no_patch(VideoOutConfig& cfg, std::uint64_t dueNanos) {
     cfg.vblankStatus.reserved = instant.tsc;
 }
 
+void TakeVblankForFlip_nid_no_patch(VideoOutConfig& cfg, std::uint64_t readyNanos, std::uint64_t nowNanos) {
+    cfg.lastFlipVblank = cfg.vblankStatus.count;
+    const auto shownNanos = readyNanos <= cfg.vblankClockNanos ? cfg.vblankClockNanos : nowNanos;
+    cfg.flipClockNanos = shownNanos > cfg.flipClockNanos ? shownNanos : std::max(cfg.flipClockNanos, nowNanos);
+}
+
 void VideoOutDriver::vblankEnd(std::uint64_t tick, std::uint64_t lateNanos) {
     const auto dueNanos = KernelGuestClockNanos_nid_no_patch() - lateNanos;
     std::lock_guard lock(mutex);
@@ -868,7 +875,7 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
             req.ReleaseLocked();
             return;
         }
-        req.cfg->lastFlipVblank = req.cfg->vblankStatus.count;
+        TakeVblankForFlip_nid_no_patch(*req.cfg, req.readyClockNanos, KernelGuestClockNanos_nid_no_patch());
     }
     require(req.width != 0 && req.height != 0 && req.width <= static_cast<uint32_t>(std::numeric_limits<int>::max()) && req.height <= static_cast<uint32_t>(std::numeric_limits<int>::max()), "invalid window dimensions");
     if (req.cfg->busType == VIDEO_OUT_BUS_TYPE_OVERLAY) {
@@ -952,9 +959,11 @@ void VideoOutDriver::finishFlipLocked(FlipRequest& req) {
     require(req.cfg->flipStatus.count != std::numeric_limits<uint64_t>::max(), "flip counter overflow");
     triggerEvents(*req.cfg, VIDEO_OUT_EVENT_FLIP, reinterpret_cast<void*>(req.flipArg));
     ++req.cfg->flipStatus.count;
-    req.cfg->flipStatus.processTime = sceKernelGetProcessTime();
-    req.cfg->flipStatus.processTimeCounter = sceKernelGetProcessTimeCounter();
-    req.cfg->flipStatus.tsc = sceKernelReadTsc();
+    KernelGuestInstant instant;
+    KernelGuestInstantAt_nid_no_patch(req.cfg->flipClockNanos, &instant);
+    req.cfg->flipStatus.processTime = instant.processTime;
+    req.cfg->flipStatus.processTimeCounter = instant.processTimeCounter;
+    req.cfg->flipStatus.tsc = instant.tsc;
     req.cfg->flipStatus.flipArg = req.flipArg;
     req.cfg->flipStatus.submitTsc = req.submitTsc;
     const auto previous = req.cfg->flipStatus.currentBuffer;
@@ -986,6 +995,7 @@ void VideoOutDriver::completeSlaveFlip(FlipRequest& req, bool shown) {
         return;
     }
     require(req.ready && req.generation == req.cfg->generation, "stale or incomplete slave flip request");
+    req.cfg->flipClockNanos = std::max(req.cfg->flipClockNanos, KernelGuestClockNanos_nid_no_patch());
     finishFlipLocked(req);
 }
 
