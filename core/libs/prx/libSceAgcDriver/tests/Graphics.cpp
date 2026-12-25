@@ -17883,6 +17883,94 @@ PFN_vkVoidFunction VKAPI_CALL retentionProc(VkDevice device, const char* name) {
     return depthOrderProc(device, name);
 }
 
+struct PassBarrierEvent {
+    VkPipelineStageFlags srcStage;
+    VkPipelineStageFlags dstStage;
+    VkAccessFlags srcAccess;
+    VkAccessFlags dstAccess;
+};
+
+std::vector<PassBarrierEvent> passBarrierEvents;
+
+VKAPI_ATTR void VKAPI_CALL passBarrierRecord(VkCommandBuffer, VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage, VkDependencyFlags, std::uint32_t count, const VkMemoryBarrier* barriers, std::uint32_t, const VkBufferMemoryBarrier*, std::uint32_t, const VkImageMemoryBarrier*) {
+    PassBarrierEvent event{srcStage, dstStage, 0, 0};
+    for (std::uint32_t index = 0; index < count; ++index) {
+        event.srcAccess |= barriers[index].srcAccessMask;
+        event.dstAccess |= barriers[index].dstAccessMask;
+    }
+    passBarrierEvents.push_back(event);
+}
+
+VKAPI_ATTR void VKAPI_CALL passBarrierEndPass(VkCommandBuffer) {}
+
+PFN_vkVoidFunction VKAPI_CALL passBarrierProc(VkDevice device, const char* name) {
+    if (std::string_view(name) == "vkCmdPipelineBarrier") return reinterpret_cast<PFN_vkVoidFunction>(passBarrierRecord);
+    if (std::string_view(name) == "vkCmdEndRenderPass") return reinterpret_cast<PFN_vkVoidFunction>(passBarrierEndPass);
+    return mockProc(device, name);
+}
+
+void deferredPastPassBarrierTests() {
+    using namespace AgcDriver::Graphics;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.deviceProc = passBarrierProc;
+    const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(context);
+    constexpr std::uint64_t Base = 0x7d0000000000ull;
+    const std::pair<std::uint64_t, std::uint64_t> read{Base, Base + 256};
+    const std::pair<std::uint64_t, std::uint64_t> filled{Base + 4096, Base + 4352};
+    const PassAccess reading{std::span(&read, 1), {}, {}, {}, false, false};
+    constexpr VkAccessFlags dispatchedAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    constexpr VkPipelineStageFlags dispatchedStages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    constexpr VkAccessFlags filledAccess = dispatchedAccess | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_HOST_READ_BIT;
+    const auto draw = [&](std::uint64_t key) {
+        const auto start = recorder.StartDrawPass(key, false, false, reading);
+        recorder.LeaveRenderPassOpen(key, Recorder::NoTiming, false, reading);
+        return start.continued;
+    };
+    unsigned fills = 0;
+    const auto fill = [&](Recorder& after) {
+        ++fills;
+        VkAccessFlags covered = 0;
+        VkPipelineStageFlags coveredStages = 0;
+        static_cast<void>(after.Commands(PassBreak::Fill, &covered, &coveredStages));
+        Require(passBarrierEvents.size() == 1 && (passBarrierEvents[0].srcStage & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) != 0 && (passBarrierEvents[0].srcAccess & VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) != 0 && (passBarrierEvents[0].dstAccess & VK_ACCESS_TRANSFER_WRITE_BIT) != 0, "work deferred past a pass ran before the barrier that ends the pass");
+        Require(coveredStages == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT && (covered & VK_ACCESS_TRANSFER_WRITE_BIT) != 0, "work deferred past a pass did not see the coverage of the pass it ran behind");
+        Require(!after.HasUncoveredGraphicsWrites(), "work deferred past a pass left the pass's writes uncovered");
+        after.MarkCovered(filledAccess);
+    };
+    const auto requireFillCovered = [&](VkAccessFlags covered, VkPipelineStageFlags coveredStages) {
+        Require(covered == filledAccess && coveredStages == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT && !recorder.HasUncoveredGraphicsWrites(), "a dispatch behind deferred work was not given that work's coverage, so its narrow barrier could miss it");
+    };
+    VkAccessFlags covered = 0;
+    VkPipelineStageFlags coveredStages = 0;
+    static_cast<void>(recorder.Commands());
+    recorder.MarkCovered(dispatchedAccess, dispatchedStages, true);
+    Require(!draw(1), "the first draw continued a pass");
+    Require(recorder.HasUncoveredGraphicsWrites(), "an open pass did not note its writes");
+    Require(recorder.DeferPastPass(filled, fill), "a write the pass does not touch was not deferred past it");
+    Require(draw(1) && fills == 0, "a draw that does not touch the deferred write ended the pass");
+    passBarrierEvents.clear();
+    static_cast<void>(recorder.Commands(PassBreak::Dispatch, &covered, &coveredStages));
+    Require(fills == 1, "the command that ended the pass did not run the deferred write first");
+    requireFillCovered(covered, coveredStages);
+
+    Require(!draw(1), "a draw after a command continued a pass");
+    passBarrierEvents.clear();
+    Require(!draw(2), "a draw with other attachments continued the pass");
+    Require(passBarrierEvents.size() == (Recorder::MergeBarriers() ? 0u : 1u), "two passes without a hazard were not merged as expected, so the next check would prove nothing");
+    Require(recorder.DeferPastPass(filled, fill), "a write was not deferred past the second pass");
+    passBarrierEvents.clear();
+    Require(!draw(3), "a draw with other attachments continued the pass");
+    Require(fills == 2, "the pass that followed did not run the deferred write first");
+
+    Require(recorder.DeferPastPass(filled, fill), "a write was not deferred past the third pass");
+    passBarrierEvents.clear();
+    recorder.Submit();
+    Require(fills == 3, "a submit did not run the deferred write");
+    recorder.Sync();
+}
+
 void recordedDrawRetentionTests() {
     using namespace AgcDriver::Graphics;
     mock = MockVulkan{};
@@ -18694,6 +18782,11 @@ int main(int argc, char** argv) {
             std::fputs("the allocation counter is not built into this binary\n", stderr);
             return 77;
 #endif
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--deferred-past-pass-barriers") {
+            deferredPastPassBarrierTests();
+            std::cout << "work deferred past a render pass runs behind the pass's barrier and covers the next dispatch\n";
+            return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--recorded-draw-retention") {
             recordedDrawRetentionTests();
