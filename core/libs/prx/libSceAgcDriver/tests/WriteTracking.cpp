@@ -648,6 +648,30 @@ void CheckGpuWriteNotListed() {
     Require(written.empty(), "a block only a GPU write stamped was listed as written by the CPU");
 }
 
+#if defined(__linux__)
+void CheckFailedWalkStoresAreUnproven() {
+    constexpr std::size_t bytes = 4 * Block;
+    void* memory = AllocateWatched(bytes);
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    auto* guest = static_cast<volatile std::uint8_t*>(memory);
+    std::memset(memory, 0x11, bytes);
+    using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    Ranges written, unproven;
+    const auto since = CollectWrittenBlocks(base, bytes, std::numeric_limits<std::uint64_t>::max(), written, false, &unproven);
+    Require(since != 0 && written.empty() && unproven.empty(), "the blocks before the failed walk were not collected");
+    Require(mmap(static_cast<std::uint8_t*>(memory) + 3 * Block, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED, "cannot replace a watched page");
+    guest[0x4123] = 0x6d;
+    CollectWrittenBlocks(base, bytes, since, written, false, &unproven);
+    Require(written.size() == 1 && written[0].first <= base + 0x4000 && written[0].second >= base + 0x5000 && written[0].second <= base + Block, "a store beside a failed walk was not listed as written, or blocks the walk never reached were");
+    Require(unproven == Ranges{{base + Block, base + bytes}}, "the blocks a failed walk never reached were not listed as unproven");
+    guest[2 * Block + 0x4123] = 0x6d;
+    CollectWrittenBlocks(base, bytes, since, written, false, &unproven);
+    Require(std::ranges::any_of(written, [&](const auto& range) { return range.first <= base + 2 * Block + 0x4000 && range.second >= base + 2 * Block + 0x5000; }), "a store in a block an earlier walk never reached was not listed as written");
+    CollectWrittenBlocks(base, bytes, since, written);
+    Require(!written.empty() && written.back().second == base + bytes, "a caller that does not ask for unproven blocks did not get them as written");
+}
+#endif
+
 void CheckOwnStoreImages() {
     void* memory = AllocateWatched(Block);
     const auto base = reinterpret_cast<std::uint64_t>(memory);
@@ -3645,6 +3669,7 @@ int main(int argc, char** argv) {
         CheckImportWindowOverAlias();
         CheckWriteAfterFreshReport();
         CheckLinkDuringCollect();
+        CheckFailedWalkStoresAreUnproven();
 #endif
         CheckStoreAcrossImports();
         CheckImportWindowFootprint();
