@@ -148,12 +148,39 @@ class LibcComparisonTests(unittest.TestCase):
 
 class KnownTests(unittest.TestCase):
     def test_classify_separates_new_known_and_now_matching_findings(self):
-        known = {"a": ("diff", "#1"), "b": ("crash", "#2"), "c": ("diff", "#3"), "e": ("crash", "#4"), "s": ("skip", "env")}
-        findings = {"a": ("diff", "x"), "b": ("diff", "y"), "d": ("hang", "z"), "e": ("hang", "w")}
+        known = {"a": ("diff", "#1", "ret=0x1"), "b": ("crash", "#2", ""), "c": ("diff", "#3", "ret=0x3"), "e": ("crash", "#4", ""), "s": ("skip", "env", "")}
+        findings = {"a": ("diff", "f() ret console=0x0 anyps5=0x1"), "b": ("diff", "y"), "d": ("hang", "z"), "e": ("hang", "w")}
         new, expected, stale = library_oracle.classify(known, findings, {"a", "b", "c", "d", "e"})
         self.assertEqual([case for case, *_ in new], ["b", "d"])
         self.assertEqual([case for case, *_ in expected], ["a", "e"])
         self.assertEqual(stale, [("c", "diff", "#3")])
+
+    def test_a_known_difference_covers_only_its_own_values(self):
+        size = "scePthreadAttrGetstacksize(ref:kx_attr_init.0,out:8)"
+        cases = (("a1=0000100000000000", " a1 console=0000010000000000 anyps5=0000100000000000", True),
+                 ("a1=0000100000000000", " a1 console=0000010000000000 anyps5=0000200000000000", False),
+                 ("a1=0000100000000000", " ret console=0x0 anyps5=0x16 a1 console=0000010000000000 anyps5=0000100000000000", False),
+                 ("a1=0000100000000000", " ret console=0x0 anyps5=0x16", False),
+                 ("retn=ptr+8 a1=00", " retn console=null anyps5=ptr+8 a1 console=01 anyps5=00", True),
+                 ("retn=ptr+8 a1=00", " retn console=null anyps5=ptrrr8 a1 console=01 anyps5=00", False),
+                 ("ret=*", " ret console=0x693020 anyps5=0x7f00", True),
+                 ("ret=*", " ret console=0x693020 anyps5=0x7f00 a0 console=01 anyps5=00", False),
+                 ("ret=*", " a0 console=01 anyps5=00", False),
+                 ("", " ret console=0x0 anyps5=0x16", False))
+        for values, difference, accepted in cases:
+            with self.subTest(values=values, difference=difference):
+                new, expected, _ = library_oracle.classify({"a": ("diff", "why", values)}, {"a": ("diff", size + difference)}, {"a"})
+                self.assertEqual((len(new), len(expected)), (0, 1) if accepted else (1, 0))
+
+    def test_write_known_records_the_values_and_keeps_a_wildcard_that_still_fits(self):
+        findings = {"a": ("diff", "f(i:1) ret console=0x0 anyps5=0x1 a1 console=01 anyps5=00"), "b": ("diff", "g() ret console=0x5 anyps5=0x6"),
+                    "c": ("diff", "h() a0 console=01 anyps5=02")}
+        known = {"b": ("diff", "void", "ret=*"), "c": ("diff", "void", "ret=*")}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "known.tsv"
+            library_oracle.write_known(path, known, findings, set(findings))
+            self.assertEqual(path.read_text(encoding="utf-8"), "a\tdiff\t\tret=0x1 a1=00\nb\tdiff\tvoid\tret=*\nc\tdiff\tvoid\ta0=02\n")
+            self.assertEqual(library_oracle.classify(library_oracle.load_known(path), findings, set(findings))[0], [])
 
     def test_write_known_keeps_reasons_and_skips(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -166,10 +193,10 @@ class KnownTests(unittest.TestCase):
     def test_a_byte_order_mark_is_not_part_of_the_first_case(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "known.tsv"
-            path.write_text("a\tdiff\t#1\nb\tcrash\t#2\n", encoding="utf-8-sig")
+            path.write_text("a\tdiff\t#1\tret=0x1\nb\tcrash\t#2\n", encoding="utf-8-sig")
             known = library_oracle.load_known(path)
-            self.assertEqual(known, {"a": ("diff", "#1"), "b": ("crash", "#2")})
-            new, expected, stale = library_oracle.classify(known, {"a": ("diff", "x")}, {"a"})
+            self.assertEqual(known, {"a": ("diff", "#1", "ret=0x1"), "b": ("crash", "#2", "")})
+            new, expected, stale = library_oracle.classify(known, {"a": ("diff", "f() ret console=0x0 anyps5=0x1")}, {"a"})
             self.assertEqual((new, [case for case, *_ in expected]), ([], ["a"]))
 
     def test_an_unknown_kind_is_refused(self):
@@ -195,23 +222,24 @@ class KnownTests(unittest.TestCase):
             self.assertEqual(fetch.call_args.args[0], "libc")
             self.assertEqual(replay.call_args.args[3], {"skipped-case"})
             self.assertEqual(library_oracle.load_known(path), {
-                "kernel-case": ("crash", "unrun reason"),
-                "libc-change": ("throw", "keep reason"),
-                "libc-new": ("diff", ""),
-                "skipped-case": ("skip", "environment"),
+                "kernel-case": ("crash", "unrun reason", ""),
+                "libc-change": ("throw", "keep reason", ""),
+                "libc-new": ("diff", "", ""),
+                "skipped-case": ("skip", "environment", ""),
             })
 
     def test_write_known_without_replayed_cases_preserves_existing_findings(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "known.tsv"
-            known = {"unrun": ("crash", "reason"), "skip": ("skip", "environment")}
+            known = {"unrun": ("diff", "reason", "ret=0x1"), "skip": ("skip", "environment", "")}
             library_oracle.write_known(path, known, {}, set())
             self.assertEqual(library_oracle.load_known(path), known)
 
     def test_the_committed_known_file_parses(self):
         known = library_oracle.load_known(library_oracle.HERE / "known.tsv")
         self.assertTrue(known)
-        self.assertTrue(all(reason for _, reason in known.values()))
+        self.assertTrue(all(reason for _, reason, _ in known.values()))
+        self.assertEqual([case for case, (kind, _, values) in known.items() if (kind == "diff") != bool(values)], [])
 
 
 class FetchTests(unittest.TestCase):

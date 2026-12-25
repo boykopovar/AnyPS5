@@ -507,7 +507,7 @@ std::uint32_t directWordIndex(SpirvEmitterState& state, const MemoryResourceAcce
     return EmitAddU32(state, relative, base);
 }
 
-std::uint32_t readBuffer(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t address, std::uint32_t bits, std::uint32_t enable = 0u, std::uint32_t boundedEnable = 0u) {
+std::uint32_t readBuffer(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t address, std::uint32_t bits, std::uint32_t enable = 0u, std::uint32_t boundedEnable = 0u, std::uint32_t usedBits = 0u) {
     if (context.Memory(instruction).gpuDescriptor) return EmitBdaRead(context, instruction, address, bits);
     auto& state = context.state;
     const auto access = directAccess(context, instruction, false, !context.Memory(instruction).coherent);
@@ -549,7 +549,13 @@ std::uint32_t readBuffer(SpirvValueEmitContext& context, const IrValue& instruct
     const auto misalignment = baseMisalignment(context, instruction);
     const auto unaligned = nonzero(state, misalignment);
     const auto next = EmitAddU32(state, index, ConstantU32(state, 1u));
-    const auto last = Select(state, TypeU32(state), unaligned, next, index);
+    const auto spansWords = [&] {
+        const auto bytes = usedBits != 0u ? Binary(state, spv::OpShiftRightLogical, TypeU32(state), usedBits, ConstantU32(state, 3u)) : ConstantU32(state, bits / 8u);
+        const auto end = EmitAddU32(state, EmitAddU32(state, misalignment, EmitAndConstant(state, address, 3u)), bytes);
+        return both(state, unaligned, Binary(state, spv::OpUGreaterThan, TypeBool(state), end, ConstantU32(state, 4u)));
+    };
+    const auto spans = bits == 32u && usedBits == 0u ? unaligned : spansWords();
+    const auto last = Select(state, TypeU32(state), spans, next, index);
     const auto bounds = exact ? 0u : EmitMemoryElementInBounds(state, access, last);
     const auto inBounds = exact ? 0u : (enable != 0u ? both(state, enable, bounds) : bounds);
     const auto shift = Binary(state, spv::OpShiftLeftLogical, TypeU32(state), misalignment, ConstantU32(state, 3u));
@@ -560,26 +566,26 @@ std::uint32_t readBuffer(SpirvValueEmitContext& context, const IrValue& instruct
     if (exact) {
         auto guard = enable;
         if (access.kind != ResourceKind::ScalarBuffer) {
-            const auto nextFits = Binary(state, spv::OpLogicalOr, TypeBool(state), Unary(state, spv::OpLogicalNot, TypeBool(state), unaligned), EmitMemoryElementInBounds(state, access, next));
+            const auto nextFits = Binary(state, spv::OpLogicalOr, TypeBool(state), Unary(state, spv::OpLogicalNot, TypeBool(state), spans), EmitMemoryElementInBounds(state, access, next));
             guard = guard != 0u ? both(state, guard, nextFits) : nextFits;
         }
         const auto lowIndex = guard != 0u ? GuardedElementIndex(state, access, guard, index) : index;
-        const auto highIndex = Select(state, TypeU32(state), guard != 0u ? both(state, guard, unaligned) : unaligned, next, lowIndex);
+        const auto highIndex = Select(state, TypeU32(state), guard != 0u ? both(state, guard, spans) : spans, next, lowIndex);
         const auto low = Binary(state, spv::OpShiftRightLogical, TypeU32(state), load(lowIndex), shift);
-        const auto high = EmitValueOrZero(state, unaligned, Binary(state, spv::OpShiftLeftLogical, TypeU32(state), load(highIndex), highShift));
+        const auto high = EmitValueOrZero(state, spans, Binary(state, spv::OpShiftLeftLogical, TypeU32(state), load(highIndex), highShift));
         return combine(low, high);
     }
     if (!LoadsSelectable(state, access)) {
         return EmitValueOrZeroIfCondition(state, inBounds, [&] {
             const auto low = Binary(state, spv::OpShiftRightLogical, TypeU32(state), load(index), shift);
-            const auto high = EmitValueOrZeroIfCondition(state, unaligned, [&] { return Binary(state, spv::OpShiftLeftLogical, TypeU32(state), load(next), highShift); });
+            const auto high = EmitValueOrZeroIfCondition(state, spans, [&] { return Binary(state, spv::OpShiftLeftLogical, TypeU32(state), load(next), highShift); });
             return combine(low, high);
         });
     }
     const auto lowIndex = GuardedElementIndex(state, access, inBounds, index);
-    const auto highIndex = Select(state, TypeU32(state), both(state, inBounds, unaligned), next, lowIndex);
+    const auto highIndex = Select(state, TypeU32(state), both(state, inBounds, spans), next, lowIndex);
     const auto low = Binary(state, spv::OpShiftRightLogical, TypeU32(state), load(lowIndex), shift);
-    const auto high = EmitValueOrZero(state, unaligned, Binary(state, spv::OpShiftLeftLogical, TypeU32(state), load(highIndex), highShift));
+    const auto high = EmitValueOrZero(state, spans, Binary(state, spv::OpShiftLeftLogical, TypeU32(state), load(highIndex), highShift));
     const auto value = combine(low, high);
     return (access.memoryAccess & spv::MemoryAccessVolatileMask) != 0u || (state.requirements.readOnlyStorage && access.memoryAccess == 0u) ? value : EmitValueOrZero(state, inBounds, value);
 }
@@ -1127,7 +1133,7 @@ std::uint32_t genericFormattedLoad(SpirvValueEmitContext& context, const IrValue
             ? EmitValueIfElse(state, dword, u32, [&] { return readBuffer(context, instruction, guest, 32u); }, [&] {
                 return EmitBdaReadBytes(context, instruction, guest, Binary(state, spv::OpShiftRightLogical, u32, width, constant(3u)));
             })
-            : Binary(state, spv::OpShiftRightLogical, u32, readBuffer(context, instruction, guest, 32u), Select(state, u32, dword, constant(0u), Binary(state, spv::OpShiftLeftLogical, u32, EmitAndConstant(state, guest, 3u), constant(3u))));
+            : Binary(state, spv::OpShiftRightLogical, u32, readBuffer(context, instruction, guest, 32u, 0u, 0u, width), Select(state, u32, dword, constant(0u), Binary(state, spv::OpShiftLeftLogical, u32, EmitAndConstant(state, guest, 3u), constant(3u))));
         const auto bitOffset = Select(state, u32, packed, EmitBitFieldUExtract(state, bitOffsets, Binary(state, spv::OpIMul, u32, component, constant(8u)), constant(8u)), constant(0u));
         const auto unsignedField = EmitBitFieldUExtract(state, raw, bitOffset, componentBits);
         const auto signedField = state.module.AllocateId();
