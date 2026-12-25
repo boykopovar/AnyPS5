@@ -168,7 +168,7 @@ std::uint32_t TranslationContext::f32DenormalFlushFor(const RdnaInstruction& ins
         break;
     case RdnaOpcode::VMadMixloF16:
     case RdnaOpcode::VMadMixhiF16:
-        if (floatMode.has_value() && (floatMode->floatMode & 3u) == 0u) {
+        if (floatMode.has_value()) {
             const std::uint32_t denormals = (floatMode->floatMode >> 4u) & 3u;
             if (denormals == 2u) return 1u;
             if (denormals == 1u) {

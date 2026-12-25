@@ -163,6 +163,10 @@ GuestJSString* APS5_VABI JSStringRetain_nid_postfix(GuestJSString* string) {
 
 void APS5_VABI JSStringRelease_nid_postfix(GuestJSString* string) {
     if (!string) throw std::invalid_argument("JSStringRelease: null string");
+    const int savedErrno = errno;
+    const bool writable = GuestBufferReadable(string, sizeof(GuestJSString)) && GuestWritable_nid_no_patch(string, sizeof(GuestJSString));
+    errno = savedErrno;
+    if (!writable) GuestFault_nid_no_patch(__func__);
     if (string->references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete string;
 }
 
