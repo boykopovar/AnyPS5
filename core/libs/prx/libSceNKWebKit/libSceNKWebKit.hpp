@@ -27,6 +27,8 @@
 #include "prx/libSceNKWebKit/include/FormDataExports.hpp"
 #include "prx/libSceNKWebKit/include/HistoryItemExports.hpp"
 #include "prx/libSceNKWebKit/include/HistoryItemURLExports.hpp"
+#include "prx/libSceNKWebKit/include/InspectorAgentExports.hpp"
+#include "prx/libSceNKWebKit/include/InspectorFrontendDispatcherExports.hpp"
 #include "prx/libSceNKWebKit/include/InspectorProtocolExports.hpp"
 #include "prx/libSceNKWebKit/include/InspectorTargetExports.hpp"
 #include "prx/libSceNKWebKit/include/RemoteInspectorExports.hpp"
