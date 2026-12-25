@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <shared_mutex>
 
 namespace AgcDriver::DriverDetail {
 
@@ -120,6 +121,7 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
     std::shared_ptr<VulkanDevice> presenting;
     timing.Mark("validate");
     try {
+        std::shared_lock use(deviceReplacement);
         if (const auto bindless = device.Load(); bindless != nullptr && bindless->Window() == window.context && bindless->TextureServiceRunning()) {
             bindless->BindlessPresentWait();
             timing.Mark("bindless_wait");
@@ -146,6 +148,7 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
             presentable = presenting->Presentable();
             if (buffer != nullptr) require(buffer->width == window.width && buffer->height == window.height, "display buffer extent differs from output");
         }
+        use.unlock();
 
         if (presentable && !syncFlip) {
             if (inFlight != 0) {
