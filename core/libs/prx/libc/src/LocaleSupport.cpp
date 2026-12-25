@@ -1781,8 +1781,8 @@ std::uintptr_t _ZTVSt7collateIwE_nid_postfix[9] {
 std::uintptr_t _ZTVSt8numpunctIwE_nid_postfix[11] {
     0,
     0,
-    reinterpret_cast<std::uintptr_t>(&DestroyCollate),
-    reinterpret_cast<std::uintptr_t>(&DeleteCollate),
+    reinterpret_cast<std::uintptr_t>(&WideNumpunctDestroy_nid_no_patch),
+    reinterpret_cast<std::uintptr_t>(&WideNumpunctDelete_nid_no_patch),
     reinterpret_cast<std::uintptr_t>(&RetainFacet),
     reinterpret_cast<std::uintptr_t>(&ReleaseFacet),
     reinterpret_cast<std::uintptr_t>(&WideNumpunctDecimalPoint),
@@ -4851,6 +4851,18 @@ void APS5_VABI NumpunctDelete_nid_no_patch(GuestLocale::NumpunctFacet* self) {
     _ZdlPv_nid_postfix(self);
 }
 APS5_EXPORT("Lf6h5krl2fA", NumpunctDelete_nid_no_patch);
+
+void APS5_VABI WideNumpunctDestroy_nid_no_patch(GuestLocale::WideNumpunctFacet* self) {
+    if (self == nullptr) GuestFault_nid_no_patch(__func__);
+    _ZdaPv_nid_postfix(const_cast<char*>(self->grouping));
+    _ZdaPv_nid_postfix(const_cast<std::uint16_t*>(self->falsename));
+    _ZdaPv_nid_postfix(const_cast<std::uint16_t*>(self->truename));
+}
+
+void APS5_VABI WideNumpunctDelete_nid_no_patch(GuestLocale::WideNumpunctFacet* self) {
+    WideNumpunctDestroy_nid_no_patch(self);
+    _ZdlPv_nid_postfix(self);
+}
 
 void APS5_VABI _ZNSt8numpunctIcE5_InitERKSt8_Locinfob_nid_postfix(GuestLocale::NumpunctFacet* self, const GuestLocale::LocinfoStorage* locinfo, bool isDefault) {
     if (self == nullptr) GuestFault_nid_no_patch(__func__);

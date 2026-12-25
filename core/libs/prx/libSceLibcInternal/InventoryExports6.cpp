@@ -110,11 +110,6 @@ int APS5_VABI malloc_report_memory_blocks_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI _ZNSt8numpunctIwE5_InitERKSt8_Locinfob_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE9_EndwriteEv_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
