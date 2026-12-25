@@ -6,7 +6,7 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened]
-  workflow_dispatch:
+  workflow_call:
     inputs:
       pr:
         description: Pull request numbers to build together, separated by spaces or commas (up to 40)
@@ -137,7 +137,7 @@ jobs:
                   'core/libs/nid/include/nid/NidCompute.hpp', 'core/libs/nid/include/nid/Sha1.hpp',
                   'core/libs/prx/libScePad/tests/InputCommandFile.cpp', 'core/libs/prx/libScePad/include/InputCommandFile.hpp',
                   'core/shader/recompiler/', '.github/pull_request_template.md', '.github/workflows/pr-overlap.yml',
-                  'tools/', 'cmake/', 'CMakeLists.txt'
+                  '.github/workflows/build-manual.yml', 'tools/', 'cmake/', 'CMakeLists.txt'
                 ),
                 registerContext: edits('register-context') ||
                   touches('core/libs/tests/register_context/', 'core/libs/tests/RegisterContext.cpp', libc),
@@ -339,7 +339,7 @@ jobs:
           done
       - if: runner.os == 'Windows'
         id: toolchain
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: C:\winlibs
           key: ${{ env.WINLIBS_ZIP }}
@@ -348,6 +348,12 @@ jobs:
           curl -sSfL -o "$RUNNER_TEMP/winlibs.zip" "https://github.com/brechtsanders/winlibs_mingw/releases/download/$WINLIBS_RELEASE/$WINLIBS_ZIP"
           echo "$WINLIBS_SHA256  $RUNNER_TEMP/winlibs.zip" | sha256sum -c -
           7z x "$RUNNER_TEMP/winlibs.zip" -oC:/winlibs > /dev/null
+      - if: runner.os == 'Windows' && steps.toolchain.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'pull_request')
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: C:\winlibs
+          key: ${{ steps.toolchain.outputs.cache-primary-key }}
       - if: runner.os == 'Windows'
         run: echo 'C:\winlibs\mingw64\bin' >> "$GITHUB_PATH"
       - if: ${{ matrix.architectures == 'x86_64' }}
@@ -880,7 +886,7 @@ jobs:
           git submodule update --init --recursive --depth 1 --jobs 8
       - if: steps.submodule-cache.outputs.cache-hit != 'true'
         run: tar --force-local -cf "$RUNNER_TEMP/submodule-gitdirs.tar" .git/modules
-      - if: steps.submodule-cache.outputs.cache-hit != 'true'
+      - if: steps.submodule-cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'pull_request')
         uses: actions/cache/save@v6
         continue-on-error: true
         with:
@@ -907,7 +913,7 @@ jobs:
           fi
           echo "lavapipe json: $json"
       - id: toolchain
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: C:\winlibs
           key: ${{ env.WINLIBS_ZIP }}
@@ -916,6 +922,12 @@ jobs:
           curl -sSfL -o "$RUNNER_TEMP/winlibs.zip" "https://github.com/brechtsanders/winlibs_mingw/releases/download/$WINLIBS_RELEASE/$WINLIBS_ZIP"
           echo "$WINLIBS_SHA256  $RUNNER_TEMP/winlibs.zip" | sha256sum -c -
           7z x "$RUNNER_TEMP/winlibs.zip" -oC:/winlibs > /dev/null
+      - if: steps.toolchain.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'pull_request')
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: C:\winlibs
+          key: ${{ steps.toolchain.outputs.cache-primary-key }}
       - run: echo 'C:\winlibs\mingw64\bin' >> "$GITHUB_PATH"
       - name: Build the Vulkan loader
         if: github.event_name != 'pull_request'
@@ -939,9 +951,8 @@ jobs:
           echo "loader: $dll"
       - uses: hendrikmuhs/ccache-action@v1.2.28
         with:
-          key: ${{ github.event_name == 'workflow_dispatch' && 'dispatch-windows' || 'windows' }}
-          restore-keys: ${{ github.event_name == 'workflow_dispatch' && 'windows' || '' }}
-          save: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+          key: windows
+          save: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
           evict-old-files: job
       - id: ffmpeg-cache
         uses: actions/cache/restore@v6
@@ -961,13 +972,13 @@ jobs:
       - if: steps.seed-cache.outputs.cache-hit != 'true'
         shell: cmd
         run: python tools/configure_seed.py build/CMakeCache.txt configure-seed.cmake
-      - if: steps.seed-cache.outputs.cache-hit != 'true'
+      - if: steps.seed-cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'pull_request')
         uses: actions/cache/save@v6
         continue-on-error: true
         with:
           path: configure-seed.cmake
           key: ${{ steps.seed-cache.outputs.cache-primary-key }}
-      - if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+      - if: steps.ffmpeg-cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'pull_request')
         uses: actions/cache/save@v6
         continue-on-error: true
         with:

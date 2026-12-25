@@ -207,7 +207,7 @@ class RelinkerEligibilityTests(unittest.TestCase):
                      "core/libs/prx/libScePad/tests/InputCommandFile.cpp", "core/libs/prx/libScePad/include/InputCommandFile.hpp",
                      "core/shader/recompiler/IntermediateRepresentation/src/IrValue.cpp",
                      "core/shader/recompiler/ShaderCacheVersion.cmake", ".github/pull_request_template.md",
-                     ".github/workflows/pr-overlap.yml"):
+                     ".github/workflows/pr-overlap.yml", ".github/workflows/build-manual.yml"):
             with self.subTest(path=path):
                 self.assertIs(self.run_gate([{"sha": "a"}], None, files=(path,))["outputs"]["relinker"], True)
 

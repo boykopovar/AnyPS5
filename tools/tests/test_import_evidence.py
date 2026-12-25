@@ -66,6 +66,8 @@ class ImportEvidenceTests(unittest.TestCase):
                     self.checks.append(check | {"id": len(self.checks) + 1, "app": {"slug": "github-actions"}})
             elif path == "actions/workflows/build.yml":
                 return {"id": 7}
+            elif path == "actions/workflows/build-manual.yml":
+                return {"id": 11}
             elif path == f"actions/runs/14/attempts/{self.run['run_attempt']}/jobs?per_page=100":
                 return {"jobs": self.jobs, "total_count": len(self.jobs)}
             elif path == "pulls/4":
@@ -93,7 +95,7 @@ class ImportEvidenceTests(unittest.TestCase):
                 self.fail(path)
 
         with patch.dict(os.environ, GITHUB_REPOSITORY="example/project"), patch.object(evidence, "api", api), \
-                contextlib.redirect_stdout(io.StringIO()):
+                contextlib.redirect_stdout(io.StringIO()) as self.output:
             self.writes = writes
             evidence.report_imports(self.run, publish)
         self.assertTrue(all(write["status"] == "completed" for write in writes))
@@ -237,9 +239,10 @@ class ImportEvidenceTests(unittest.TestCase):
         self.assert_verdict("failure", "Failed on Linux")
 
     def dispatch(self):
-        self.run.update(event="workflow_dispatch", head_sha=BASE, head_branch="main", head_repository=self.repo)
+        self.run.update(event="workflow_dispatch", head_sha=BASE, head_branch="main", head_repository=self.repo,
+                        name="Manual build", path=".github/workflows/build-manual.yml", workflow_id=11)
         for job in self.jobs:
-            job["head_sha"] = BASE
+            job.update(head_sha=BASE, name="build / " + job["name"])
         self.gate.append(f"PR #8 at {OTHER} merged into main at {BASE}")
         for i in (2, 3):
             self.logs[i][2:4] = ["PR_NUMBER: 4 8", f"PR_HEAD: {HEAD} {OTHER}"]
@@ -253,6 +256,18 @@ class ImportEvidenceTests(unittest.TestCase):
         self.assertIn("checkout mismatch", self.render()[0]["summary"])
         self.gate.append(self.gate[0])
         self.assertEqual(self.render(), [])
+
+    def test_a_manual_run_counts_only_from_the_manual_workflow(self):
+        self.dispatch()
+        for update in (dict(name="Build"), dict(path=".github/workflows/build.yml"), dict(workflow_id=7),
+                       dict(event="pull_request")):
+            with patch.dict(self.run, update):
+                self.assertEqual(self.render(), [])
+        with patch.dict(self.jobs[3], name="linux"):
+            self.assertEqual(self.render(), [])
+            self.assertEqual(self.output.getvalue(), "No check: the job name 'linux' does not start with 'build / '.\n")
+        self.assertEqual(len(self.render()), 1)
+        self.assertNotIn("No check", self.output.getvalue())
 
     def test_batch_wiring_on_a_non_target(self):
         self.dispatch()
