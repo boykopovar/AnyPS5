@@ -2285,9 +2285,14 @@ public:
 
     void SyncStencilFromMemory(const GuestTextureResource& resource) {
         const auto bytes = static_cast<std::size_t>(StencilMirrorBytes());
+        const bool watched = GuestMemory::Watched(resource.baseAddress, bytes);
+        if (!watched) {
+            Syncing guard{syncing};
+            GuestMemory::FlushGpuWrites(resource.baseAddress, bytes);
+        }
         GuestMemory::CollectWrites(resource.baseAddress, bytes);
         const auto generation = GuestMemory::TrackerGeneration();
-        const bool changed = GuestMemory::Watched(resource.baseAddress, bytes) ?
+        const bool changed = watched ?
             stencilGeneration != 0u && GuestMemory::WrittenSince(resource.baseAddress, bytes, stencilGeneration) :
             stencilBaseline.size() == bytes && !GuestMemory::EqualsCommittedUnsynced(resource.baseAddress, stencilBaseline);
         const auto previousGeneration = stencilGeneration;

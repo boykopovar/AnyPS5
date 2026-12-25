@@ -25,6 +25,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -75,6 +76,20 @@ VkStencilOpState Stencil(VkCompareOp compare, VkStencilOp pass, std::uint32_t re
     return {VK_STENCIL_OP_KEEP, pass, VK_STENCIL_OP_KEEP, compare, 0xffu, 0xffu, reference};
 }
 
+bool SampleStencil(AgcDriver::VulkanDevice& device, std::uint64_t stencilBase) {
+    AgcDriver::Graphics::GuestTextureResource resource{};
+    resource.baseAddress = stencilBase;
+    resource.width = PlaneWidth;
+    resource.height = PlaneHeight;
+    resource.format = 5u;
+    resource.dimension = AgcDriver::Graphics::TextureDimension::k2D;
+    resource.tileMode = AgcDriver::Graphics::TextureTileMode::kZ64KBX;
+    resource.mipCount = resource.allocatedMipCount = 1u;
+    resource.dstSelX = 4u; resource.dstSelY = 5u; resource.dstSelZ = 6u; resource.dstSelW = 7u;
+    const std::array<std::uint32_t, 8> words{};
+    return AgcDriver::Graphics::DepthSurfaceTexture(device.graphicsContext(), words, resource, {}) != nullptr;
+}
+
 void CheckConsumedStencilClear(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle, bool sampled) {
     auto* blocks = static_cast<std::byte*>(AllocateBlocks(DepthBytes + StencilBytes + Block));
     auto* depth = reinterpret_cast<float*>(blocks);
@@ -97,17 +112,7 @@ void CheckConsumedStencilClear(AgcDriver::VulkanDevice& device, const DepthFastC
     AgcDriver::GuestMemory::BumpCollectEpoch();
     AgcDriver::Graphics::NoteDepthMetadataFill(surface.htile, htileBytes, 0u);
     if (sampled) {
-        AgcDriver::Graphics::GuestTextureResource resource{};
-        resource.baseAddress = stencilBase;
-        resource.width = PlaneWidth;
-        resource.height = PlaneHeight;
-        resource.format = 5u;
-        resource.dimension = AgcDriver::Graphics::TextureDimension::k2D;
-        resource.tileMode = AgcDriver::Graphics::TextureTileMode::kZ64KBX;
-        resource.mipCount = resource.allocatedMipCount = 1u;
-        resource.dstSelX = 4u; resource.dstSelY = 5u; resource.dstSelZ = 6u; resource.dstSelW = 7u;
-        const std::array<std::uint32_t, 8> words{};
-        Require(AgcDriver::Graphics::DepthSurfaceTexture(device.graphicsContext(), words, resource, {}) != nullptr, "the stencil clear could not be sampled");
+        Require(SampleStencil(device, stencilBase), "the stencil clear could not be sampled");
     } else {
         Require(!AgcDriver::Graphics::FlushDepthPlanes(surface.depth, DepthBytes).empty(), "the depth-only flush did not consume the pending clear");
     }
@@ -118,6 +123,46 @@ void CheckConsumedStencilClear(AgcDriver::VulkanDevice& device, const DepthFastC
     device.WaitIdle();
     Require(Holding(stencil, 0u) == StencilBytes, "the consumed stencil clear did not reach guest memory");
     Require(AgcDriver::Graphics::FlushDepthPlanes(stencilBase, StencilBytes).empty(), "the consumed stencil clear was stored twice");
+}
+
+std::uint8_t* PendingStencil = nullptr;
+constexpr std::uint8_t PendingStencilValue = 0x5au;
+
+void LandPendingStencil(std::uint64_t address, std::size_t bytes) {
+    const auto plane = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(PendingStencil));
+    if (PendingStencil == nullptr || address >= plane + StencilBytes || plane >= address + bytes) return;
+    Fill(std::exchange(PendingStencil, nullptr), PendingStencilValue);
+}
+
+void CheckPendingWriteBeforeSampling(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle) {
+    auto* blocks = static_cast<std::byte*>(AllocateBlocks(DepthBytes + StencilBytes));
+    auto* depth = reinterpret_cast<float*>(blocks);
+    auto* stencil = reinterpret_cast<std::uint8_t*>(blocks + DepthBytes);
+    std::fill(depth, depth + PlaneTexels, 1.0f);
+    Fill(stencil, 0u);
+    const auto depthBase = reinterpret_cast<std::uintptr_t>(depth);
+    const auto stencilBase = reinterpret_cast<std::uintptr_t>(stencil);
+    AgcDriver::GuestMemory::Unwatch(depthBase, DepthBytes + StencilBytes);
+    const Surface surface{depthBase, stencilBase, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, swizzle};
+    Require(Draw(device, shaders, surface, {.depthTest = false, .stencilTest = true, .stencil = Stencil(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, 0x18u)}, PlaneExtent, Colors) == PlaneTexels, "the draw writing stencil before a pending write did not cover the plane");
+    Require(!AgcDriver::Graphics::FlushDepthPlanes(stencilBase, StencilBytes).empty(), "the stencil drawn before a pending write was not stored");
+    device.WaitIdle();
+    Require(!AgcDriver::GuestMemory::Watched(stencilBase, StencilBytes), "the stencil plane of the pending write must be outside the write watch");
+    const auto previousHook = AgcDriver::GuestMemory::CurrentFlushHook();
+    PendingStencil = stencil;
+    AgcDriver::GuestMemory::SetFlushHook(&LandPendingStencil);
+    bool sampled = false;
+    try {
+        sampled = SampleStencil(device, stencilBase);
+    } catch (...) {
+        AgcDriver::GuestMemory::SetFlushHook(previousHook);
+        throw;
+    }
+    AgcDriver::GuestMemory::SetFlushHook(previousHook);
+    Require(sampled, "the stencil under a pending write could not be sampled");
+    Require(std::exchange(PendingStencil, nullptr) == nullptr, "sampling an unwatched stencil plane did not wait for the GPU write pending over it");
+    device.WaitIdle();
+    Require(Draw(device, shaders, surface, {.depthTest = false, .stencilTest = true, .stencil = Stencil(VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_KEEP, PendingStencilValue)}, PlaneExtent, Colors) == PlaneTexels, "the sampled stencil plane does not hold the GPU write that was pending over it");
 }
 
 void CheckGuestWriteBeforeRepeatedClears(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle) {
@@ -271,6 +316,7 @@ int main() {
 
         CheckConsumedStencilClear(*device, shaders, swizzle, true);
         CheckConsumedStencilClear(*device, shaders, swizzle, false);
+        CheckPendingWriteBeforeSampling(*device, shaders, swizzle);
         CheckGuestWriteBeforeRepeatedClears(*device, shaders, swizzle);
 
         std::size_t readOnlyFailures = 0;
