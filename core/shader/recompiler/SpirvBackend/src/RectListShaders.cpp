@@ -51,7 +51,7 @@ void require(bool condition, const char* message) {
 
 class RectListEmitter {
 public:
-    RectListEmitter(const std::vector<Parameter>& parameters, const Emulation& emulation, spv::ExecutionModel model, std::uint32_t version, std::uint32_t faultBinding, std::uint32_t clipDistances, std::uint32_t cullDistances, std::optional<LayerLocations> layer) : builder(version), faultBinding(faultBinding), version(version), clipDistances(clipDistances), cullDistances(cullDistances), layer(layer), parameters(parameters), emulation(emulation) {
+    RectListEmitter(const std::vector<Parameter>& parameters, const Emulation& emulation, spv::ExecutionModel model, std::uint32_t version, std::uint32_t faultBinding, std::uint32_t clipDistances, const VertexCullDistances& cullDistances, std::optional<LayerLocations> layer) : builder(version), faultBinding(faultBinding), version(version), clipDistances(clipDistances), cullDistances(cullDistances), layer(layer), parameters(parameters), emulation(emulation) {
         builder.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
 
         voidType = type(spv::OpTypeVoid);
@@ -484,7 +484,7 @@ private:
     std::uint32_t faultBinding;
     std::uint32_t version;
     std::uint32_t clipDistances;
-    std::uint32_t cullDistances;
+    VertexCullDistances cullDistances;
     std::optional<LayerLocations> layer;
     std::uint32_t fault = 0;
     const std::vector<Parameter>& parameters;
@@ -563,22 +563,21 @@ RectListShaders BuildRectListShaders(const RecompileResult& vertex, const Recomp
     }
     const auto emulatedSlots = static_cast<std::uint32_t>(emulation.barycentrics.size() + emulation.perVertex.size() * 3u);
     const auto clipDistances = VertexClipDistanceCount(vertex.spirv.Words());
-    const auto cullDistances = VertexCullDistanceCount(vertex.spirv.Words());
-    require(cullDistances == 0u || std::find(target.supportedCapabilities.begin(), target.supportedCapabilities.end(), spv::CapabilityCullDistance) != target.supportedCapabilities.end(), "the vertex cull distances need shaderCullDistance");
+    const auto cullDistances = FindVertexCullDistances(vertex.spirv.Words());
     const auto vertexLayer = FindVertexLayerOutput(vertex.spirv.Words());
     const auto reservedSlots = emulatedSlots + (vertexLayer ? 1u : 0u);
     const auto& limits = *target.tessellation;
     const std::uint32_t perVertexComponents = std::min({limits.maxControlPerVertexInputComponents, limits.maxControlPerVertexOutputComponents, limits.maxEvaluationInputComponents, limits.maxEvaluationOutputComponents});
     const std::uint32_t layerComponents = vertexLayer ? 1u : 0u;
     const std::uint32_t fixedLocations = 1u + reservedSlots;
-    const std::uint32_t fixedComponents = (1u + emulatedSlots) * 4u + clipDistances + cullDistances + layerComponents;
+    const std::uint32_t fixedComponents = (1u + emulatedSlots) * 4u + clipDistances + cullDistances.count + layerComponents;
     const bool fixedFits = perVertexComponents / 4u >= fixedLocations && perVertexComponents >= fixedComponents;
     require(reservedSlots == 0u || fixedFits, "emulated barycentrics and the vertex layer exceed the tessellation interface limits");
     if (const std::size_t capacity = fixedFits ? std::min(perVertexComponents / 4u - fixedLocations, (perVertexComponents - fixedComponents) / 4u) : 0u; parameters.size() > capacity) {
         parameters.resize(capacity);
     }
-    const auto components = static_cast<std::uint32_t>((parameters.size() + emulatedSlots + 1) * 4 + clipDistances + cullDistances + layerComponents);
-    require(limits.maxPatchSize >= 4 && components <= limits.maxControlPerVertexInputComponents && components <= limits.maxControlPerVertexOutputComponents && components <= limits.maxEvaluationInputComponents && components <= limits.maxEvaluationOutputComponents && limits.maxControlPerPatchOutputComponents >= 6 && components * 4 + 6 <= limits.maxControlTotalOutputComponents, "tessellation interface exceeds device limits");
+    const auto components = static_cast<std::uint32_t>((parameters.size() + emulatedSlots + 1) * 4 + clipDistances + cullDistances.count + layerComponents);
+    require(limits.maxPatchSize >= 4 && 4u * cullDistances.LocationEnd() <= limits.maxControlPerVertexInputComponents && components <= limits.maxControlPerVertexInputComponents && components <= limits.maxControlPerVertexOutputComponents && components <= limits.maxEvaluationInputComponents && components <= limits.maxEvaluationOutputComponents && limits.maxControlPerPatchOutputComponents >= 6 && components * 4 + 6 <= limits.maxControlTotalOutputComponents, "tessellation interface exceeds device limits");
     require(clipDistances == 0u || std::find(target.supportedCapabilities.begin(), target.supportedCapabilities.end(), spv::CapabilityClipDistance) != target.supportedCapabilities.end(), "the vertex clip distances need shaderClipDistance");
     require(!vertexLayer || std::find(target.supportedCapabilities.begin(), target.supportedCapabilities.end(), spv::CapabilityShaderViewportIndexLayerEXT) != target.supportedCapabilities.end(), "forwarding the vertex gl_Layer needs VK_EXT_shader_viewport_index_layer");
     std::optional<LayerLocations> layer;
