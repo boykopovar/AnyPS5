@@ -1309,7 +1309,7 @@ int SequencedRoom(Socket& socket, std::uint64_t length, int flags) {
         unsigned long queued = 0;
         if (ioctlsocket(peer->value, FIONREAD, &queued)) return NativeError();
         if (queued < capacity) return 0;
-        if (nonblocking || (timeout != 0 && std::chrono::steady_clock::now() >= deadline)) return RefuseSend(socket);
+        if (nonblocking || (timeout != 0 && std::chrono::steady_clock::now() >= deadline)) return 35;
         Sleep(1);
     }
 }
@@ -1995,6 +1995,8 @@ bool GuestSockets::MeasureTraffic(int descriptor, bool write, Traffic& traffic) 
     }
     if (write) {
         traffic.refusedSends = socket->refusedSends.load();
+        const auto peer = SequencedPair(*socket) ? socket->peer.lock() : nullptr;
+        if (peer) traffic.arrived = peer->arrivals.Taken();
         return true;
     }
     traffic.settled = socket->arrivals.Measure([&] {
