@@ -79,6 +79,67 @@ constexpr MemoryOpcodeInfo smemOpcodes[] = {
     {0x0au, RdnaOpcode::SBufferLoadDwordx4, 4, 32, false, false, false},
     {0x0bu, RdnaOpcode::SBufferLoadDwordx8, 8, 32, false, false, false},
     {0x0cu, RdnaOpcode::SBufferLoadDwordx16, 16, 32, false, false, false},
+    {0x82u, RdnaOpcode::SAtomicAdd, 1, 32, false, false, false},
+    {0xa2u, RdnaOpcode::SAtomicAddX2, 2, 32, false, false, false},
+    {0x88u, RdnaOpcode::SAtomicAnd, 1, 32, false, false, false},
+    {0xa8u, RdnaOpcode::SAtomicAndX2, 2, 32, false, false, false},
+    {0x81u, RdnaOpcode::SAtomicCmpswap, 1, 32, false, false, false},
+    {0xa1u, RdnaOpcode::SAtomicCmpswapX2, 2, 32, false, false, false},
+    {0x8cu, RdnaOpcode::SAtomicDec, 1, 32, false, false, false},
+    {0xacu, RdnaOpcode::SAtomicDecX2, 2, 32, false, false, false},
+    {0x8bu, RdnaOpcode::SAtomicInc, 1, 32, false, false, false},
+    {0xabu, RdnaOpcode::SAtomicIncX2, 2, 32, false, false, false},
+    {0x89u, RdnaOpcode::SAtomicOr, 1, 32, false, false, false},
+    {0xa9u, RdnaOpcode::SAtomicOrX2, 2, 32, false, false, false},
+    {0x86u, RdnaOpcode::SAtomicSmax, 1, 32, false, false, false},
+    {0xa6u, RdnaOpcode::SAtomicSmaxX2, 2, 32, false, false, false},
+    {0x84u, RdnaOpcode::SAtomicSmin, 1, 32, false, false, false},
+    {0xa4u, RdnaOpcode::SAtomicSminX2, 2, 32, false, false, false},
+    {0x83u, RdnaOpcode::SAtomicSub, 1, 32, false, false, false},
+    {0xa3u, RdnaOpcode::SAtomicSubX2, 2, 32, false, false, false},
+    {0x80u, RdnaOpcode::SAtomicSwap, 1, 32, false, false, false},
+    {0xa0u, RdnaOpcode::SAtomicSwapX2, 2, 32, false, false, false},
+    {0x87u, RdnaOpcode::SAtomicUmax, 1, 32, false, false, false},
+    {0xa7u, RdnaOpcode::SAtomicUmaxX2, 2, 32, false, false, false},
+    {0x85u, RdnaOpcode::SAtomicUmin, 1, 32, false, false, false},
+    {0xa5u, RdnaOpcode::SAtomicUminX2, 2, 32, false, false, false},
+    {0x8au, RdnaOpcode::SAtomicXor, 1, 32, false, false, false},
+    {0xaau, RdnaOpcode::SAtomicXorX2, 2, 32, false, false, false},
+    {0x42u, RdnaOpcode::SBufferAtomicAdd, 1, 32, false, false, false},
+    {0x62u, RdnaOpcode::SBufferAtomicAddX2, 2, 32, false, false, false},
+    {0x48u, RdnaOpcode::SBufferAtomicAnd, 1, 32, false, false, false},
+    {0x68u, RdnaOpcode::SBufferAtomicAndX2, 2, 32, false, false, false},
+    {0x41u, RdnaOpcode::SBufferAtomicCmpswap, 1, 32, false, false, false},
+    {0x61u, RdnaOpcode::SBufferAtomicCmpswapX2, 2, 32, false, false, false},
+    {0x4cu, RdnaOpcode::SBufferAtomicDec, 1, 32, false, false, false},
+    {0x6cu, RdnaOpcode::SBufferAtomicDecX2, 2, 32, false, false, false},
+    {0x4bu, RdnaOpcode::SBufferAtomicInc, 1, 32, false, false, false},
+    {0x6bu, RdnaOpcode::SBufferAtomicIncX2, 2, 32, false, false, false},
+    {0x49u, RdnaOpcode::SBufferAtomicOr, 1, 32, false, false, false},
+    {0x69u, RdnaOpcode::SBufferAtomicOrX2, 2, 32, false, false, false},
+    {0x46u, RdnaOpcode::SBufferAtomicSmax, 1, 32, false, false, false},
+    {0x66u, RdnaOpcode::SBufferAtomicSmaxX2, 2, 32, false, false, false},
+    {0x44u, RdnaOpcode::SBufferAtomicSmin, 1, 32, false, false, false},
+    {0x64u, RdnaOpcode::SBufferAtomicSminX2, 2, 32, false, false, false},
+    {0x43u, RdnaOpcode::SBufferAtomicSub, 1, 32, false, false, false},
+    {0x63u, RdnaOpcode::SBufferAtomicSubX2, 2, 32, false, false, false},
+    {0x40u, RdnaOpcode::SBufferAtomicSwap, 1, 32, false, false, false},
+    {0x60u, RdnaOpcode::SBufferAtomicSwapX2, 2, 32, false, false, false},
+    {0x47u, RdnaOpcode::SBufferAtomicUmax, 1, 32, false, false, false},
+    {0x67u, RdnaOpcode::SBufferAtomicUmaxX2, 2, 32, false, false, false},
+    {0x45u, RdnaOpcode::SBufferAtomicUmin, 1, 32, false, false, false},
+    {0x65u, RdnaOpcode::SBufferAtomicUminX2, 2, 32, false, false, false},
+    {0x4au, RdnaOpcode::SBufferAtomicXor, 1, 32, false, false, false},
+    {0x6au, RdnaOpcode::SBufferAtomicXorX2, 2, 32, false, false, false},
+    {0x18u, RdnaOpcode::SBufferStoreDword, 1, 32, false, false, false},
+    {0x19u, RdnaOpcode::SBufferStoreDwordx2, 2, 32, false, false, false},
+    {0x1au, RdnaOpcode::SBufferStoreDwordx4, 4, 32, false, false, false},
+    {0x15u, RdnaOpcode::SScratchStoreDword, 1, 32, false, false, false},
+    {0x16u, RdnaOpcode::SScratchStoreDwordx2, 2, 32, false, false, false},
+    {0x17u, RdnaOpcode::SScratchStoreDwordx4, 4, 32, false, false, false},
+    {0x10u, RdnaOpcode::SStoreDword, 1, 32, false, false, false},
+    {0x11u, RdnaOpcode::SStoreDwordx2, 2, 32, false, false, false},
+    {0x12u, RdnaOpcode::SStoreDwordx4, 4, 32, false, false, false},
 };
 
 constexpr MemoryOpcodeInfo mubufOpcodes[] = {
@@ -376,16 +437,31 @@ constexpr MemoryOpcodeInfo dsOpcodes[] = {
     {0xdfu, RdnaOpcode::DsWriteB128, 4, 32, false, false, false},
     {0xfeu, RdnaOpcode::DsReadB96, 3, 32, false, false, false},
     {0xffu, RdnaOpcode::DsReadB128, 4, 32, false, false, false},
+    {0xc0u, RdnaOpcode::DsAddSrc2U64, 2, 32, false, false, false},
+    {0xc9u, RdnaOpcode::DsAndSrc2B64, 2, 32, false, false, false},
+    {0xc4u, RdnaOpcode::DsDecSrc2U64, 2, 32, false, false, false},
+    {0xc3u, RdnaOpcode::DsIncSrc2U64, 2, 32, false, false, false},
+    {0xd3u, RdnaOpcode::DsMaxSrc2F64, 2, 32, false, false, false},
+    {0xc6u, RdnaOpcode::DsMaxSrc2I64, 2, 32, false, false, false},
+    {0xc8u, RdnaOpcode::DsMaxSrc2U64, 2, 32, false, false, false},
+    {0xd2u, RdnaOpcode::DsMinSrc2F64, 2, 32, false, false, false},
+    {0xc5u, RdnaOpcode::DsMinSrc2I64, 2, 32, false, false, false},
+    {0xc7u, RdnaOpcode::DsMinSrc2U64, 2, 32, false, false, false},
+    {0xcau, RdnaOpcode::DsOrSrc2B64, 2, 32, false, false, false},
+    {0xc2u, RdnaOpcode::DsRsubSrc2U64, 2, 32, false, false, false},
+    {0xc1u, RdnaOpcode::DsSubSrc2U64, 2, 32, false, false, false},
+    {0xcdu, RdnaOpcode::DsWriteSrc2B64, 2, 32, false, false, false},
+    {0xcbu, RdnaOpcode::DsXorSrc2B64, 2, 32, false, false, false},
 };
 
 template <std::size_t Size>
-const MemoryOpcodeInfo& lookupOpcode(const MemoryOpcodeInfo (&table)[Size], std::uint32_t encoding, const char* notSupportedReason) {
+const MemoryOpcodeInfo& lookupOpcode(const MemoryOpcodeInfo (&table)[Size], std::uint32_t encoding, const char* encodingName, const char* notSupportedReason) {
     for (const auto& entry : table) {
         if (entry.encoding == encoding) {
             return entry;
         }
     }
-    throw std::runtime_error(notSupportedReason);
+    throw UnsupportedInstructionError(notSupportedReason, encodingName, encoding, __FILE__, __LINE__);
 }
 
 std::uint32_t signExtend(std::uint32_t value, std::uint32_t bits) {
@@ -607,6 +683,21 @@ bool isDsSrc2Opcode(RdnaOpcode opcode) {
         case RdnaOpcode::DsMinSrc2F32:
         case RdnaOpcode::DsMaxSrc2F32:
         case RdnaOpcode::DsAddSrc2F32:
+        case RdnaOpcode::DsAddSrc2U64:
+        case RdnaOpcode::DsAndSrc2B64:
+        case RdnaOpcode::DsDecSrc2U64:
+        case RdnaOpcode::DsIncSrc2U64:
+        case RdnaOpcode::DsMaxSrc2F64:
+        case RdnaOpcode::DsMaxSrc2I64:
+        case RdnaOpcode::DsMaxSrc2U64:
+        case RdnaOpcode::DsMinSrc2F64:
+        case RdnaOpcode::DsMinSrc2I64:
+        case RdnaOpcode::DsMinSrc2U64:
+        case RdnaOpcode::DsOrSrc2B64:
+        case RdnaOpcode::DsRsubSrc2U64:
+        case RdnaOpcode::DsSubSrc2U64:
+        case RdnaOpcode::DsWriteSrc2B64:
+        case RdnaOpcode::DsXorSrc2B64:
             return true;
         default: return false;
     }
@@ -786,7 +877,7 @@ RdnaInstruction DecodeRdnaSmem(std::uint32_t programCounter, std::span<const std
         instruction.destination = scalarDestination(sdst);
         return instruction;
     }
-    const auto& info = lookupOpcode(smemOpcodes, opcode, "SMEM opcode is not supported");
+    const auto& info = lookupOpcode(smemOpcodes, opcode, "SMEM", "SMEM opcode is not supported");
 
     RdnaInstruction instruction{};
     instruction.programCounter = programCounter;
@@ -834,7 +925,7 @@ RdnaInstruction DecodeRdnaMubuf(std::uint32_t programCounter, std::span<const st
         if (lds) throw std::runtime_error("unsupported MUBUF lds modifier on cache control");
         return cacheControlInstruction(RdnaInstructionFamily::MUBUF, cacheOp, opcode, programCounter, code, wordIndex);
     }
-    const auto& info = lookupOpcode(mubufOpcodes, opcode, "MUBUF opcode is not supported");
+    const auto& info = lookupOpcode(mubufOpcodes, opcode, "MUBUF", "MUBUF opcode is not supported");
     if (lds && (!supportsMubufLds(info.opcode) || (word0 & (1u << 17u)) != 0u || (word1 & ((1u << 23u) | (1u << 21u))) != 0u)) {
         throw std::runtime_error("unsupported MUBUF lds modifier: requires an untyped byte, short or dword load or format_x, no TFE or reserved bits");
     }
@@ -876,7 +967,7 @@ RdnaInstruction DecodeRdnaMtbuf(std::uint32_t programCounter, std::span<const st
     const auto vaddr = word1 & 0xFFu;
     const auto srsrc = (word1 >> 16u) & 0x1Fu;
     const auto soffsetCode = (word1 >> 24u) & 0xFFu;
-    const auto& info = lookupOpcode(mtbufOpcodes, opcode, "MTBUF opcode is not supported");
+    const auto& info = lookupOpcode(mtbufOpcodes, opcode, "MTBUF", "MTBUF opcode is not supported");
 
     RdnaInstruction instruction{};
     instruction.programCounter = programCounter;
@@ -920,7 +1011,7 @@ RdnaInstruction DecodeRdnaFlat(std::uint32_t programCounter, std::span<const std
     const auto saddr = (word1 >> 16u) & 0x7Fu;
     const auto data = (word1 >> 8u) & 0xFFu;
     const auto addr = word1 & 0xFFu;
-    const auto& info = lookupOpcode(flatOpcodes, opcode, "FLAT opcode is not supported");
+    const auto& info = lookupOpcode(flatOpcodes, opcode, "FLAT", "FLAT opcode is not supported");
     const bool atomic = isFlatAtomicOpcode(info.opcode);
     if (lds != 0u || (atomic && seg == 1u) || seg == 3u) {
         throw std::runtime_error("unsupported FLAT modifiers or segment");
@@ -1005,7 +1096,7 @@ RdnaInstruction DecodeRdnaDs(std::uint32_t programCounter, std::span<const std::
     const auto data1 = (word1 >> 16u) & 0xFFu;
     const auto data0 = (word1 >> 8u) & 0xFFu;
     const auto addr = word1 & 0xFFu;
-    const auto& info = lookupOpcode(dsOpcodes, opcode, "DS opcode is not supported");
+    const auto& info = lookupOpcode(dsOpcodes, opcode, "DS", "DS opcode is not supported");
     const auto combinedOffset = offset0 | (offset1 << 8u);
     if (gds && (info.opcode == RdnaOpcode::DsSwizzleB32 || info.opcode == RdnaOpcode::DsBpermuteB32 || info.opcode == RdnaOpcode::DsPermuteB32 || info.opcode == RdnaOpcode::DsWriteAddtidB32 || info.opcode == RdnaOpcode::DsReadAddtidB32)) {
         throw std::runtime_error("DS lane operation is available only for LDS");
@@ -1046,11 +1137,9 @@ RdnaInstruction DecodeRdnaDs(std::uint32_t programCounter, std::span<const std::
         instruction.memoryOffset = offset0 * 512u;
         instruction.secondaryOffset = offset1 * 512u;
     } else if (isDsSrc2Opcode(instruction.op)) {
-        if ((offset1 & 0x80u) != 0u) {
-            throw std::runtime_error("DS src2 operation with the offset taken from the address is not supported");
-        }
         instruction.memoryOffset = 0u;
-        instruction.secondaryOffset = signExtend(combinedOffset & 0x7fffu, 15u) * 4u;
+        instruction.offsetFromAddress = (offset1 & 0x80u) != 0u;
+        instruction.secondaryOffset = instruction.offsetFromAddress ? 0u : signExtend(combinedOffset & 0x7fffu, 15u) * 4u;
     }
 
     instruction.destination = d16Half(vectorRegister(vdst), instruction.op);

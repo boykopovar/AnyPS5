@@ -2,12 +2,20 @@
 #define CORE_SHADER_RECOMPILIER_RDNADECODER_INCLUDE_RDNADECODER_RDNADESCRIPTORFORMAT_HPP
 
 #include "IntermediateRepresentation/IrMetadata.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
 #include <span>
 
 namespace ShaderRecompiler {
+
+inline constexpr std::uint32_t SamplerBorderClampMask = (4u << 0u) | (4u << 3u) | (4u << 6u);
+inline constexpr std::uint32_t SamplerBorderColorTypeMask = 3u << 30u;
+
+constexpr bool SamplerUsesBorderColorTable(std::uint32_t word0, std::uint32_t word3) {
+    return (word3 & SamplerBorderColorTypeMask) == SamplerBorderColorTypeMask && (word0 & SamplerBorderClampMask) != 0u;
+}
 
 enum class ImageType : std::uint32_t {
     Color1D = 8,
@@ -43,10 +51,14 @@ inline constexpr IrBufferFormat FmaskExpansion = IrBufferFormat::Fmask8_S2_F1;
 [[nodiscard]] std::optional<FmaskLayout> FmaskLayoutOf(IrBufferFormat format);
 [[nodiscard]] IrTextureNumericClass SampledTextureNumericClass(IrBufferFormat format);
 [[nodiscard]] bool IsConvertedUnormTextureFormat(IrBufferFormat format);
+[[nodiscard]] bool IsConvertedSignedTextureFormat(IrBufferFormat format);
 [[nodiscard]] IrBufferFormat RemapTextureFormat(IrBufferFormat format);
 [[nodiscard]] IrBufferFormat RemapStorageTextureFormat(IrBufferFormat format);
 [[nodiscard]] std::uint32_t DepthBitsTextureWidth(std::uint32_t word1, std::uint32_t word3);
 [[nodiscard]] bool IsDepthBitsTexture(std::uint32_t word1, std::uint32_t word3);
+
+[[nodiscard]] constexpr std::uint32_t SamplerMinLod(std::uint32_t word1) { return word1 & 0xfffu; }
+[[nodiscard]] constexpr std::uint32_t SamplerMaxLod(std::uint32_t word1) { return std::max((word1 >> 12u) & 0xfffu, SamplerMinLod(word1)); }
 
 [[nodiscard]] const std::array<std::uint8_t, 128>& GcnBufferFormats();
 [[nodiscard]] std::uint32_t GcnBufferWord3(std::uint32_t word1, std::uint32_t word3);

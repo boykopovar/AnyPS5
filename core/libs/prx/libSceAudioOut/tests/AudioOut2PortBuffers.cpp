@@ -1,4 +1,5 @@
 #include "prx/libSceAudioOut/include/AudioOut2.hpp"
+#include "prx/libSceAudioOut/include/InventoryExports.hpp"
 #include "prx/libSceAudioOut/src/AudioOut2PadMix.hpp"
 #include "SceTypes.hpp"
 
@@ -19,6 +20,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -341,26 +343,37 @@ void TestRenderingSizedByLevelStaysWithinQueueDepth() {
     RequirePlayed(played, order);
 }
 
-void TestBufferReusedAcrossPortsKeepsEachPortsGrain(bool advanced) {
+void TestBufferReusedAcrossPortsKeepsEachPortsGrain(bool advanced, bool reverse) {
     const auto voice = Grain(0.01f);
-    const std::vector<float> silence(voice.size(), 0.0f);
+    const auto effect = Grain(0.02f);
     auto shared = voice;
-    const auto played = Play([&](AudioOut2ContextHandle context, AudioOut2PortHandle port) {
+    auto played = Play([&](AudioOut2ContextHandle context, AudioOut2PortHandle port) {
         AudioOut2PortParam portParams{};
         portParams.port_type = portTypeMain;
         portParams.data_format = formatStereoFloat;
         portParams.sampling_freq = frequency;
         AudioOut2PortHandle other = 0;
         Require(sceAudioOut2PortCreate(context, &portParams, &other) == 0);
+        if (reverse) std::swap(port, other);
         SetData(port, shared.data());
-        shared = silence;
+        std::fill(shared.begin(), shared.end(), 0.0f);
+        SetData(other, shared.data());
+        if (advanced) Require(sceAudioOut2ContextAdvance(context) == 0);
+        Require(sceAudioOut2ContextPush(context, 1) == 0);
+        SetData(port, shared.data());
+        std::copy(effect.begin(), effect.end(), shared.begin());
         SetData(other, shared.data());
         if (advanced) Require(sceAudioOut2ContextAdvance(context) == 0);
         Require(sceAudioOut2ContextPush(context, 1) == 0);
         SetData(port, nullptr);
         SetData(other, nullptr);
     }, advanced);
-    RequirePlayed(played, {&voice});
+    Require(played.size() >= voice.size() + effect.size() && played.size() % channels == 0);
+    const auto gap = played.begin() + voice.size();
+    const auto second = played.end() - effect.size();
+    Require(std::all_of(gap, second, [](float sample) { return sample == 0.0f; }));
+    played.erase(gap, second);
+    RequirePlayed(played, {&voice, &effect});
 }
 
 void TestNonFiniteContributionsDoNotPoisonStereoMix() {
@@ -477,11 +490,42 @@ void TestContextRejectsAnOversizedGrain() {
     Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &context) == invalidArgument && context == 0);
 }
 
+void TestInventoryExportValidationGates() {
+    constexpr int errorInvalidParam = static_cast<int>(0x80268001);
+    constexpr int errorNotInitialized = static_cast<int>(0x80268006);
+    constexpr int errorInvalidPointer = static_cast<int>(0x8026800c);
+    constexpr int errorInvalidUser = static_cast<int>(0x80268010);
+
+    float debugState = -1.0f;
+    Require(sceAudioOut2GetSystemDebugState(nullptr) == errorNotInitialized);
+    Require(sceAudioOut2GetSystemDebugState(&debugState) == errorNotInitialized);
+
+    Require(sceAudioOut2SetHrtfIdForCronos(1, 0) == errorInvalidParam);
+    Require(sceAudioOut2SetHrtfIdForCronos(1, 6) == errorInvalidParam);
+    Require(sceAudioOut2SetHrtfIdForCronos(-1, 0) == errorInvalidParam);
+    Require(sceAudioOut2SetHrtfIdForCronos(0xfe, -1) == errorInvalidUser);
+    Require(sceAudioOut2SetHrtfIdForCronos(0xff, 0x80) == errorInvalidUser);
+    Require(sceAudioOut2SetHrtfIdForCronos(-1, 1) == errorInvalidUser);
+
+    Require(sceAudioOut2AssignHRTF(1, 0) == errorInvalidParam);
+    Require(sceAudioOut2AssignHRTF(1, 6) == errorInvalidParam);
+    Require(sceAudioOut2AssignHRTF(0xfe, 99) == errorInvalidParam);
+    Require(sceAudioOut2AssignHRTF(0xfe, -1) == errorInvalidUser);
+    Require(sceAudioOut2AssignHRTF(0xff, 0x80) == errorInvalidUser);
+    Require(sceAudioOut2AssignHRTF(-1, 5) == errorInvalidUser);
+
+    std::uint8_t tvInfo[64]{};
+    Require(sceAudioOut2SetTvCorrectionInfo(0, nullptr) == errorInvalidPointer);
+    Require(sceAudioOut2SetTvCorrectionInfo(2, nullptr) == errorInvalidPointer);
+    Require(sceAudioOut2SetTvCorrectionInfo(2, tvInfo) == errorInvalidParam);
+}
+
 }
 
 int main() {
     UnsetEnvironment(AUDIO_PAD_SPEAKER_FALLBACK_ENV);
     SetEnvironment("SDL_AUDIODRIVER", "disk");
+    TestInventoryExportValidationGates();
     TestAdvanceRetainsRewrittenBuffer();
     TestAdvanceRetainsVolume();
     TestAdvanceKeepsTheGrainSetBeforeTheBufferIsCleared();
@@ -495,8 +539,10 @@ int main() {
     TestRewrittenBufferRepeats();
     TestAdvancedRegivenBufferPlaysSilenceWithoutANewSet();
     TestRenderingSizedByLevelStaysWithinQueueDepth();
-    TestBufferReusedAcrossPortsKeepsEachPortsGrain(false);
-    TestBufferReusedAcrossPortsKeepsEachPortsGrain(true);
+    for (bool reverse : {false, true}) {
+        TestBufferReusedAcrossPortsKeepsEachPortsGrain(false, reverse);
+        TestBufferReusedAcrossPortsKeepsEachPortsGrain(true, reverse);
+    }
     TestNonFiniteContributionsDoNotPoisonStereoMix();
     TestSetAttributesRejectsUnreadablePointers();
     TestPortRejectsPcmCrossingUnreadablePage();

@@ -1,18 +1,27 @@
 #include "prx/libSceImeBackend/include/Api.hpp"
 #include <array>
-#include <cerrno>
 #include <cstddef>
 #include <cstdlib>
+#include <stdexcept>
+#include <string_view>
 
 namespace {
 
 void Require(bool value) { if (!value) std::abort(); }
 
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
 void CheckParamInit() {
     sceImeBackendParamInit(nullptr);
-    errno = 71;
-    sceImeBackendParamInit(reinterpret_cast<void*>(0x10));
-    Require(errno == 71);
+    Require(Faults([] { sceImeBackendParamInit(reinterpret_cast<void*>(0x10)); }));
     for (const unsigned char fill : {static_cast<unsigned char>(0xaa), static_cast<unsigned char>(0x00), static_cast<unsigned char>(0xff)}) {
         std::array<unsigned char, 0x40> buffer{};
         buffer.fill(fill);

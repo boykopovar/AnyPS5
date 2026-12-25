@@ -22,6 +22,7 @@
 #include <exception>
 #include <iostream>
 #include <mutex>
+#include <ranges>
 #include <string>
 #include <span>
 #include <stdexcept>
@@ -197,6 +198,71 @@ Outcome ResidentMappingsImportAfterCollection() {
     CloseHandle(section);
 #endif
     return Outcome::Passed;
+}
+
+void SmallColorTargetsStayWatched(AgcDriver::VulkanDevice& device) {
+#ifdef _WIN32
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto probe = Graphics::ProbeImportWriteProtection(context);
+    Require(probe.failure == nullptr, "small color import write-watch probe failed");
+    const bool supported = probe.writtenAfterSettle == 0 && probe.writtenAfterSubmit == 0 && probe.writtenAfterSecondSubmit == 0 && probe.writtenAfterFill == 0 && probe.writtenByCpu != 0;
+    struct Cleanup {
+        VkDevice device;
+        std::uint8_t* data = nullptr;
+        bool registered = false;
+        ~Cleanup() {
+            Graphics::ClearHostImports(device);
+            if (registered) GuestAllocations::Mutation().Remove(data);
+            if (data != nullptr) {
+                GuestArena::GuestArenaReset_nid_postfix(data, GuestAlignment);
+                GuestArena::GuestArenaRelease_nid_postfix(data, GuestAlignment);
+            }
+        }
+    } cleanup{device.Device()};
+    cleanup.data = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(GuestAlignment, GuestAlignment));
+    Require(cleanup.data != nullptr, "cannot allocate the small color target");
+    GuestArena::GuestArenaCommit_nid_postfix(cleanup.data, GuestAlignment, PAGE_READWRITE, GuestAlignment);
+    std::memset(cleanup.data, 0x37, GuestAlignment);
+    GuestAllocations::Mutation().Add(cleanup.data, GuestAlignment, true, true, true);
+    cleanup.registered = true;
+    const auto address = reinterpret_cast<std::uintptr_t>(cleanup.data);
+    MEMORY_BASIC_INFORMATION info{};
+    Require(VirtualQuery(cleanup.data, &info, sizeof(info)) == sizeof(info) && info.Type == MEM_PRIVATE, "small color target did not use private resident memory");
+    Require(AgcDriver::GuestMemory::Watched(address, GuestAlignment), "small color target is not watched before import");
+    for (unsigned int pass = 0; pass < 2; ++pass) {
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            const auto* imported = Graphics::HostImportFor(context, address, ProbeBytes, Graphics::ImportRequester::ColorTarget);
+            if (!supported) {
+                Require(imported == nullptr, "small private color target imported without watch-preserving support");
+                Require(AgcDriver::GuestMemory::Watched(address, GuestAlignment), "refusing the small color import lost its watch");
+                std::puts("small color import safely refused: private import write watching unsupported");
+                return;
+            }
+            Require(imported != nullptr, "watch-preserving small color import was refused");
+            Require(!imported->unwatched && Graphics::HostImportCovers(context, address, ProbeBytes), "small color import did not preserve its watched coverage");
+            const auto serial = Graphics::HostImportSerial(context, address, ProbeBytes, false);
+            Require(serial != 0 && Graphics::HostImportFor(context, address, ProbeBytes, Graphics::ImportRequester::ColorTarget) == imported && Graphics::HostImportSerial(context, address, ProbeBytes, false) == serial, "small color import was not reused");
+        }
+        Require(Fill(device, address), "cannot fill the watched small color target");
+        constexpr std::array<std::uint32_t, 4> pattern{0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+        for (std::size_t offset = 0; offset < ProbeBytes; offset += sizeof(std::uint32_t)) {
+            std::uint32_t actual = 0;
+            std::memcpy(&actual, cleanup.data + offset, sizeof(actual));
+            Require(actual == pattern[(offset / sizeof(actual)) % pattern.size()], "small color import lost a GPU fill");
+        }
+        Require(cleanup.data[ProbeBytes] == 0x37 && cleanup.data[GuestAlignment - 1] == 0x37, "small color import changed neighboring bytes");
+        Require(AgcDriver::GuestMemory::Watched(address, GuestAlignment), "small color import lost its watch after GPU use");
+        const auto generation = AgcDriver::GuestMemory::CollectWritesUncached(address, GuestAlignment);
+        cleanup.data[ProbeBytes + 1] ^= 1;
+        Require(AgcDriver::GuestMemory::CollectWritesUncached(address, GuestAlignment) != generation, "small color import hid a subsequent CPU store");
+        Graphics::ClearHostImports(device.Device());
+        Require(!Graphics::HostImportCovers(context, address, ProbeBytes), "cleared small color import retained coverage");
+    }
+    std::puts("small color import retained write watching through GPU and CPU writes");
+#else
+    static_cast<void>(device);
+#endif
 }
 
 Outcome MixedBlocksImportInSmallerRuns() {
@@ -436,6 +502,64 @@ void PartialResidentAliasDispatch(AgcDriver::VulkanDevice& device, bool left) {
 #endif
 }
 
+Outcome MixedMemoryIsImportedInPieces(bool left) {
+#ifdef _WIN32
+    auto device = OpenVulkanTestDevice();
+    if (!device) return Outcome::NoDevice;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+    if (context.hostImportAlignment == 0) return Outcome::NoImport;
+    const bool splits = std::getenv("APS5_NO_MIXED_IMPORT_SPLIT") == nullptr;
+    constexpr std::size_t page = GuestAlignment;
+    constexpr std::size_t bytes = 4 * page;
+    constexpr std::size_t registered = 3 * page;
+    auto* data = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, 0x200000));
+    Require(data != nullptr, "mixed memory: cannot reserve the block");
+    struct Cleanup {
+        std::uint8_t* data;
+        VkDevice device;
+        HANDLE section = nullptr;
+        void* range = nullptr;
+        ~Cleanup() {
+            Graphics::ClearHostImports(device);
+            if (range != nullptr) GuestAllocations::Mutation().Remove(range);
+            GuestArena::GuestArenaReset_nid_postfix(data, bytes);
+            GuestArena::GuestArenaRelease_nid_postfix(data, bytes);
+            if (section != nullptr) {
+                GuestArena::GuestArenaForgetSection_nid_postfix(section);
+                CloseHandle(section);
+            }
+        }
+    } cleanup{data, device->Device()};
+    cleanup.section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, bytes, nullptr);
+    Require(cleanup.section != nullptr, "mixed memory: cannot reserve the section");
+    const auto shared = left ? 3 * page : 0;
+    const auto resident = left ? 0 : page;
+    GuestArena::GuestArenaMap_nid_postfix(data + shared, page, cleanup.section, shared, PAGE_READWRITE);
+    GuestArena::GuestArenaMapDirect_nid_postfix(data + resident, 3 * page, cleanup.section, resident, PAGE_READWRITE);
+    std::memset(data, 0x37, bytes);
+    auto* const range = data + (left ? page : 0);
+    GuestAllocations::Mutation().Add(range, registered, true, true, true);
+    cleanup.range = range;
+    const auto first = reinterpret_cast<std::uintptr_t>(range);
+    Graphics::ClearHostImports(device->Device());
+    for (unsigned build = 0; build < 3; ++build) {
+        Graphics::GuestBufferMemory space(context);
+        space.AcquireRegistered();
+        space.Upload(true);
+        const auto ranges = space.AddressRanges();
+        for (std::size_t index = 0; index < registered / page; ++index) {
+            const auto begin = first + index * page;
+            Require(std::ranges::any_of(ranges, [&](const auto& range) { return range.begin <= begin && begin + page <= range.end; }), "mixed memory: page " + std::to_string(index) + " is missing from the address space");
+            Require(Graphics::HostImportCovers(context, begin, page) == splits, "mixed memory: page " + std::to_string(index) + (splits ? " is not imported" : " is imported though splitting is off"));
+        }
+        Require(!splits || space.SpaceOnly(), "mixed memory: the address space still copies the block");
+        space.WriteBack();
+    }
+    Require(!Graphics::HostImportCovers(context, first, registered), "mixed memory: one import spans private and mapped pages");
+#endif
+    return Outcome::Passed;
+}
+
 }
 
 Outcome SegmentsCoverAdjacentImports() {
@@ -488,6 +612,16 @@ Outcome SegmentsCoverAdjacentImports() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--small-color-watch") {
+            auto device = OpenVulkanTestDevice();
+            if (!device) return VulkanTestSkipped;
+            if (AgcDriver::VulkanDeviceTestAccess::ContextOf(*device).hostImportAlignment == 0) {
+                std::puts("skipped, the device does not import guest memory");
+                return VulkanTestSkipped;
+            }
+            SmallColorTargetsStayWatched(*device);
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--alias-failure") {
             auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
@@ -497,6 +631,13 @@ int main(int argc, char** argv) {
             }
             AliasFailurePropagates(*device);
             std::puts("single-range alias failure propagation tests passed");
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--mixed-memory") {
+            for (const bool left : {false, true}) {
+                if (MixedMemoryIsImportedInPieces(left) != Outcome::Passed) return VulkanTestSkipped;
+            }
+            std::puts("mixed memory import tests passed");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--partial-resident-alias") {
@@ -522,6 +663,7 @@ int main(int argc, char** argv) {
         Require(ResidentMappingsImportAfterCollection() == Outcome::Passed, "resident import test failed");
         Require(MixedBlocksImportInSmallerRuns() == Outcome::Passed, "mixed import test failed");
         Require(SmallMappingsImportOnFirstUse() == Outcome::Passed, "mapped import test lost its Vulkan device or host import support");
+        for (const bool left : {false, true}) Require(MixedMemoryIsImportedInPieces(left) == Outcome::Passed, "mixed memory test lost its Vulkan device or host import support");
         Require(SegmentsCoverAdjacentImports() == Outcome::Passed, "import segments test lost its Vulkan device or host import support");
         std::puts("host import windows tests passed");
         return 0;

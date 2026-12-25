@@ -363,6 +363,164 @@ static void RequireFilterSets(std::uint32_t channels) {
     Require(subOrUp[0] == 1 && subOrUp[1] == 2 && subOrUp[3] == 2 && subOrUp[4] == 1 && subOrUp[5] == 2);
 }
 
+static int ReferencePaethPredictor(int left, int up, int upLeft) {
+    const int estimate = left + up - upLeft;
+    const int leftDistance = std::abs(estimate - left);
+    const int upDistance = std::abs(estimate - up);
+    const int upLeftDistance = std::abs(estimate - upLeft);
+    if (leftDistance <= upDistance && leftDistance <= upLeftDistance) return left;
+    return upDistance <= upLeftDistance ? up : upLeft;
+}
+
+static std::vector<std::uint8_t> ReferenceFilterRows(std::span<const std::uint8_t> pixels, std::uint32_t width,
+                                                     std::uint32_t height, std::uint32_t channels, std::uint8_t bitDepth,
+                                                     std::uint8_t filters) {
+    const std::size_t pixelSize = static_cast<std::size_t>(channels) * (bitDepth / 8);
+    const std::size_t rowSize = static_cast<std::size_t>(width) * pixelSize;
+    std::vector<std::uint8_t> expected((rowSize + 1) * height);
+    std::vector<std::uint8_t> candidate(rowSize);
+    for (std::uint32_t y = 0; y < height; ++y) {
+        const std::uint8_t* row = pixels.data() + rowSize * y;
+        const std::uint8_t* previousRow = y == 0 ? nullptr : row - rowSize;
+        std::uint8_t* outRow = expected.data() + (rowSize + 1) * y;
+        std::uint64_t bestCost = UINT64_MAX;
+        for (std::uint8_t filterType = 0; filterType < 5; ++filterType) {
+            if ((filters & (1u << filterType)) == 0) continue;
+            std::uint64_t cost = 0;
+            for (std::size_t i = 0; i < rowSize; ++i) {
+                const int left = i >= pixelSize ? row[i - pixelSize] : 0;
+                const int up = previousRow ? previousRow[i] : 0;
+                const int upLeft = previousRow && i >= pixelSize ? previousRow[i - pixelSize] : 0;
+                int prediction = 0;
+                switch (filterType) {
+                case 1:
+                    prediction = left;
+                    break;
+                case 2:
+                    prediction = up;
+                    break;
+                case 3:
+                    prediction = (left + up) >> 1;
+                    break;
+                case 4:
+                    prediction = ReferencePaethPredictor(left, up, upLeft);
+                    break;
+                default:
+                    break;
+                }
+                candidate[i] = static_cast<std::uint8_t>(row[i] - prediction);
+                cost += candidate[i] < 0x80 ? candidate[i] : 0x100u - candidate[i];
+            }
+            if (cost < bestCost) {
+                bestCost = cost;
+                outRow[0] = filterType;
+                std::copy(candidate.begin(), candidate.end(), outRow + 1);
+            }
+        }
+    }
+    return expected;
+}
+
+static void RequireAllChunkCrcsValid(const std::vector<std::uint8_t>& png) {
+    Require(png.size() >= 8);
+    std::size_t offset = 8;
+    while (offset + 12 <= png.size()) {
+        const std::size_t length = static_cast<std::size_t>(png[offset]) << 24 | static_cast<std::size_t>(png[offset + 1]) << 16
+            | static_cast<std::size_t>(png[offset + 2]) << 8 | png[offset + 3];
+        Require(length <= png.size() - offset - 12);
+        const std::uint32_t expectedCrc = static_cast<std::uint32_t>(png[offset + 8 + length]) << 24
+            | static_cast<std::uint32_t>(png[offset + 9 + length]) << 16
+            | static_cast<std::uint32_t>(png[offset + 10 + length]) << 8 | png[offset + 11 + length];
+        Require(Decoder::Png::CheckChunkCrc(std::span<const std::uint8_t>(png.data() + offset + 4, 4 + length), expectedCrc));
+        offset += 12 + length;
+    }
+    Require(offset == png.size());
+}
+
+static std::vector<std::uint8_t> MakeFilterTestPixels(std::uint32_t width, std::uint32_t height, std::uint32_t channels,
+                                                      std::uint8_t bitDepth) {
+    const std::size_t pixelSize = static_cast<std::size_t>(channels) * (bitDepth / 8);
+    const std::size_t rowSize = static_cast<std::size_t>(width) * pixelSize;
+    std::vector<std::uint8_t> pixels(rowSize * height);
+    std::uint32_t state = 0x12345678u ^ (channels << 8) ^ bitDepth ^ height;
+    for (std::uint32_t y = 0; y < height; ++y) {
+        std::uint8_t* row = pixels.data() + rowSize * y;
+        if (y == 0 && height > 1) {
+            for (std::size_t i = 0; i < rowSize; ++i) row[i] = static_cast<std::uint8_t>((i / pixelSize) * 7 + (i % pixelSize));
+        } else if (y == 1) {
+            std::fill_n(row, rowSize, static_cast<std::uint8_t>(0x5Au));
+        } else if (y == 2) {
+            for (std::size_t i = 0; i < rowSize; ++i) {
+                state = state * 1664525u + 1013904223u;
+                row[i] = static_cast<std::uint8_t>(state >> 24);
+            }
+        } else if (y == 3) {
+            std::copy_n(pixels.data() + 2 * rowSize, rowSize, row);
+        } else {
+            for (std::size_t i = 0; i < rowSize; ++i) {
+                row[i] = static_cast<std::uint8_t>((i * 5 + y * 29) & 0xFFu);
+            }
+        }
+    }
+    return pixels;
+}
+
+static void RequireFilterParity() {
+    const std::uint8_t filterMasks[] = {
+        Decoder::Png::FILTER_NONE,
+        Decoder::Png::FILTER_SUB,
+        Decoder::Png::FILTER_UP,
+        Decoder::Png::FILTER_AVERAGE,
+        Decoder::Png::FILTER_PAETH,
+        static_cast<std::uint8_t>(Decoder::Png::FILTER_NONE | Decoder::Png::FILTER_UP),
+        static_cast<std::uint8_t>(Decoder::Png::FILTER_SUB | Decoder::Png::FILTER_PAETH),
+        static_cast<std::uint8_t>(Decoder::Png::FILTER_UP | Decoder::Png::FILTER_AVERAGE),
+        static_cast<std::uint8_t>(Decoder::Png::FILTER_AVERAGE | Decoder::Png::FILTER_PAETH),
+        Decoder::Png::FILTER_ALL,
+    };
+    const struct {
+        std::uint32_t width;
+        std::uint32_t height;
+    } shapes[] = {{1, 1}, {1, 3}, {2, 1}, {2, 3}, {193, 1}, {193, 5}};
+
+    for (const std::uint8_t bitDepth : {std::uint8_t{8}, std::uint8_t{16}}) {
+        for (const std::uint32_t channels : {1u, 2u, 3u, 4u}) {
+            for (const auto& shape : shapes) {
+                const auto pixels = MakeFilterTestPixels(shape.width, shape.height, channels, bitDepth);
+                for (const std::uint8_t mask : filterMasks) {
+                    const bool whiteBg = (mask == Decoder::Png::FILTER_ALL && shape.height == 5);
+                    const auto png = Decoder::Png::Encode(pixels, shape.width, shape.height, channels, {0, mask, bitDepth, whiteBg});
+                    RequireAllChunkCrcsValid(png);
+                    const auto actualRows = StoredRows(ImageData(png));
+                    const auto expectedRows = ReferenceFilterRows(pixels, shape.width, shape.height, channels, bitDepth, mask);
+                    Require(actualRows == expectedRows);
+                    if (bitDepth == 16) {
+                        const auto rgba16 = Decoder::Png::DecodeRgba16(png);
+                        Require(rgba16.size() == static_cast<std::size_t>(shape.width) * shape.height * 4);
+                    } else {
+                        const auto decoded = Decoder::Png::Decode(png);
+                        Require(decoded.has_value() && decoded->width == shape.width && decoded->height == shape.height);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void RequireLargeChunkCrc() {
+    std::uint32_t state = 0xCAFEBABEu;
+    for (const std::size_t size : {0u, 1u, 7u, 63u, 64u, 1024u, 65537u}) {
+        std::vector<std::uint8_t> buffer(size);
+        for (std::uint8_t& byte : buffer) {
+            state = state * 1664525u + 1013904223u;
+            byte = static_cast<std::uint8_t>(state >> 24);
+        }
+        const std::uint32_t expected = Crc32(buffer);
+        Require(Decoder::Png::CheckChunkCrc(buffer, expected));
+        Require(!Decoder::Png::CheckChunkCrc(buffer, expected ^ 1u));
+    }
+}
+
 int main() {
     for (const std::uint32_t channels : {1, 2, 3, 4}) RequireCompressionLevels(channels);
     RequireRoundTrip(1, Decoder::Png::ColorType::Grayscale);
@@ -370,6 +528,8 @@ int main() {
     RequireRoundTrip(3, Decoder::Png::ColorType::Rgb);
     RequireRoundTrip(4, Decoder::Png::ColorType::Rgba);
     for (const std::uint32_t channels : {1, 2, 3, 4}) RequireFilterSets(channels);
+    RequireFilterParity();
+    RequireLargeChunkCrc();
 
     const auto paletteHeader = Decoder::Png::ParseHeader(PALETTE_TRNS);
     Require(paletteHeader.has_value());

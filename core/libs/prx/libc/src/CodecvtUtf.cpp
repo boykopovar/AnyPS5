@@ -1,11 +1,20 @@
 /* Derived from Microsoft STL stl/inc/xlocale (219514876ea86491de191ceaa88632616bbc0f19) */
 /* Copyright (c) Microsoft Corporation.
  * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
+/* Also adapted from https://github.com/llvm/llvm-project/blob/3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff/libcxx/src/locale.cpp */
+//===----------------------------------------------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
 #include "prx/libc/include/CodecvtUtf.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestWindow.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -134,6 +143,238 @@ constexpr std::int64_t PublicBase = 2;
 const LibcException::TypeRecord LibcxxCodecvtBaseType {
     TypeInfoVptr(_ZTVN10__cxxabiv117__class_type_infoE_nid_postfix), "NSt3__112codecvt_baseE", nullptr,
 };
+
+const LibcException::MultipleTypeRecord<2> LibcxxUtf32CodecvtType {
+    TypeInfoVptr(_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix),
+    "NSt3__17codecvtIDic11__mbstate_tEE", 0, 2,
+    {{&_ZTINSt3__16locale5facetE_nid_postfix, PublicBase}, {&LibcxxCodecvtBaseType, PublicBase}},
+};
+
+template<typename TElement>
+std::size_t CheckedLibcxxCount(const TElement* first, const TElement* last) {
+    const auto start = reinterpret_cast<std::uintptr_t>(first);
+    const auto end = reinterpret_cast<std::uintptr_t>(last);
+    if ((start == 0) != (end == 0) || end < start || (end - start) % sizeof(TElement) != 0)
+        throw std::invalid_argument("libc++ codecvt<char32_t,char>: invalid range");
+    return (end - start) / sizeof(TElement);
+}
+
+enum class LibcxxUtf8DecodeStatus {
+    Ok,
+    Partial,
+    Error,
+};
+
+LibcxxUtf8DecodeStatus DecodeLibcxxUtf8Scalar(
+    GuestSourceWindow<char>& source, std::size_t inCount, std::size_t inIndex,
+    char32_t& scalar, std::size_t& consumed
+) {
+    const auto byteAt = [&](std::size_t offset) -> std::uint8_t {
+        return static_cast<std::uint8_t>(source[inIndex + offset]);
+    };
+    const std::size_t available = inCount - inIndex;
+    const std::uint8_t c1 = byteAt(0);
+    if (c1 < 0x80u) {
+        scalar = static_cast<char32_t>(c1);
+        consumed = 1;
+        return LibcxxUtf8DecodeStatus::Ok;
+    }
+    if (c1 < 0xC2u) return LibcxxUtf8DecodeStatus::Error;
+    if (c1 < 0xE0u) {
+        if (available < 2) return LibcxxUtf8DecodeStatus::Partial;
+        const std::uint8_t c2 = byteAt(1);
+        if ((c2 & 0xC0u) != 0x80u) return LibcxxUtf8DecodeStatus::Error;
+        scalar = static_cast<char32_t>(((c1 & 0x1Fu) << 6) | (c2 & 0x3Fu));
+        consumed = 2;
+        return LibcxxUtf8DecodeStatus::Ok;
+    }
+    if (c1 < 0xF0u) {
+        if (available < 2) return LibcxxUtf8DecodeStatus::Partial;
+        const std::uint8_t c2 = byteAt(1);
+        switch (c1) {
+        case 0xE0u:
+            if ((c2 & 0xE0u) != 0xA0u) return LibcxxUtf8DecodeStatus::Error;
+            break;
+        case 0xEDu:
+            if ((c2 & 0xE0u) != 0x80u) return LibcxxUtf8DecodeStatus::Error;
+            break;
+        default:
+            if ((c2 & 0xC0u) != 0x80u) return LibcxxUtf8DecodeStatus::Error;
+            break;
+        }
+        if (available < 3) return LibcxxUtf8DecodeStatus::Partial;
+        const std::uint8_t c3 = byteAt(2);
+        if ((c3 & 0xC0u) != 0x80u) return LibcxxUtf8DecodeStatus::Error;
+        scalar = static_cast<char32_t>(((c1 & 0x0Fu) << 12) | ((c2 & 0x3Fu) << 6) | (c3 & 0x3Fu));
+        consumed = 3;
+        return LibcxxUtf8DecodeStatus::Ok;
+    }
+    if (c1 < 0xF5u) {
+        if (available < 2) return LibcxxUtf8DecodeStatus::Partial;
+        const std::uint8_t c2 = byteAt(1);
+        switch (c1) {
+        case 0xF0u:
+            if (!(0x90u <= c2 && c2 <= 0xBFu)) return LibcxxUtf8DecodeStatus::Error;
+            break;
+        case 0xF4u:
+            if ((c2 & 0xF0u) != 0x80u) return LibcxxUtf8DecodeStatus::Error;
+            break;
+        default:
+            if ((c2 & 0xC0u) != 0x80u) return LibcxxUtf8DecodeStatus::Error;
+            break;
+        }
+        if (available < 3) return LibcxxUtf8DecodeStatus::Partial;
+        const std::uint8_t c3 = byteAt(2);
+        if ((c3 & 0xC0u) != 0x80u) return LibcxxUtf8DecodeStatus::Error;
+        if (available < 4) return LibcxxUtf8DecodeStatus::Partial;
+        const std::uint8_t c4 = byteAt(3);
+        if ((c4 & 0xC0u) != 0x80u) return LibcxxUtf8DecodeStatus::Error;
+        const std::uint32_t t =
+            (static_cast<std::uint32_t>(c1 & 0x07u) << 18) |
+            (static_cast<std::uint32_t>(c2 & 0x3Fu) << 12) |
+            (static_cast<std::uint32_t>(c3 & 0x3Fu) << 6) |
+            static_cast<std::uint32_t>(c4 & 0x3Fu);
+        if (t > 0x10FFFFu) return LibcxxUtf8DecodeStatus::Error;
+        scalar = static_cast<char32_t>(t);
+        consumed = 4;
+        return LibcxxUtf8DecodeStatus::Ok;
+    }
+    return LibcxxUtf8DecodeStatus::Error;
+}
+
+int APS5_VABI LibcxxUtf32DoOut_nid_no_patch(
+    const void*, void*, const char32_t* frm, const char32_t* frmEnd, const char32_t** frmNxt,
+    char* to, char* toEnd, char** toNxt
+) {
+    const std::size_t inCount = CheckedLibcxxCount(frm, frmEnd);
+    const std::size_t outCount = CheckedLibcxxCount(to, toEnd);
+    if (inCount == 0) {
+        WriteNext(frmNxt, frm);
+        WriteNext(toNxt, to);
+        return Ok;
+    }
+    GuestSourceWindow<char32_t> source(frm, inCount, "libc++ codecvt<char32_t,char>: unreadable source range");
+    GuestDestinationWindow<char> destination(to, "libc++ codecvt<char32_t,char>: unwritable destination range");
+    std::size_t inIndex = 0;
+    std::size_t outIndex = 0;
+    int result = Ok;
+    for (; inIndex < inCount; ++inIndex) {
+        const std::uint32_t wc = static_cast<std::uint32_t>(source[inIndex]);
+        if ((wc & 0xFFFFF800u) == 0x00D800u || wc > 0x10FFFFu) {
+            result = Error;
+            break;
+        }
+        std::array<std::uint8_t, 4> encoded{};
+        std::size_t length = 0;
+        if (wc < 0x000080u) {
+            encoded[0] = static_cast<std::uint8_t>(wc);
+            length = 1;
+        } else if (wc < 0x000800u) {
+            encoded[0] = static_cast<std::uint8_t>(0xC0u | (wc >> 6));
+            encoded[1] = static_cast<std::uint8_t>(0x80u | (wc & 0x3Fu));
+            length = 2;
+        } else if (wc < 0x010000u) {
+            encoded[0] = static_cast<std::uint8_t>(0xE0u | (wc >> 12));
+            encoded[1] = static_cast<std::uint8_t>(0x80u | ((wc & 0x0FC0u) >> 6));
+            encoded[2] = static_cast<std::uint8_t>(0x80u | (wc & 0x003Fu));
+            length = 3;
+        } else {
+            encoded[0] = static_cast<std::uint8_t>(0xF0u | (wc >> 18));
+            encoded[1] = static_cast<std::uint8_t>(0x80u | ((wc & 0x03F000u) >> 12));
+            encoded[2] = static_cast<std::uint8_t>(0x80u | ((wc & 0x000FC0u) >> 6));
+            encoded[3] = static_cast<std::uint8_t>(0x80u | (wc & 0x00003Fu));
+            length = 4;
+        }
+        if (outCount - outIndex < length) {
+            result = Partial;
+            break;
+        }
+        for (std::size_t byteIndex = 0; byteIndex < length; ++byteIndex)
+            destination.Put(static_cast<char>(encoded[byteIndex]));
+        outIndex += length;
+    }
+    destination.Flush();
+    WriteNext(frmNxt, frm + inIndex);
+    WriteNext(toNxt, outIndex == 0 ? to : to + outIndex);
+    return result;
+}
+
+int APS5_VABI LibcxxUtf32DoIn_nid_no_patch(
+    const void*, void*, const char* frm, const char* frmEnd, const char** frmNxt,
+    char32_t* to, char32_t* toEnd, char32_t** toNxt
+) {
+    const std::size_t inCount = CheckedLibcxxCount(frm, frmEnd);
+    const std::size_t outCount = CheckedLibcxxCount(to, toEnd);
+    if (inCount == 0 || outCount == 0) {
+        WriteNext(frmNxt, frm);
+        WriteNext(toNxt, to);
+        return inCount == 0 ? Ok : Partial;
+    }
+    GuestSourceWindow<char> source(frm, inCount, "libc++ codecvt<char32_t,char>: unreadable source range");
+    GuestDestinationWindow<char32_t> destination(to, "libc++ codecvt<char32_t,char>: unwritable destination range");
+    std::size_t inIndex = 0;
+    std::size_t outIndex = 0;
+    int result = Ok;
+    while (inIndex < inCount && outIndex < outCount) {
+        char32_t scalar = 0;
+        std::size_t consumed = 0;
+        const LibcxxUtf8DecodeStatus status = DecodeLibcxxUtf8Scalar(source, inCount, inIndex, scalar, consumed);
+        if (status == LibcxxUtf8DecodeStatus::Error) {
+            result = Error;
+            break;
+        }
+        if (status == LibcxxUtf8DecodeStatus::Partial) {
+            result = Partial;
+            break;
+        }
+        destination.Put(scalar);
+        inIndex += consumed;
+        ++outIndex;
+    }
+    if (result == Ok && inIndex < inCount) result = Partial;
+    destination.Flush();
+    WriteNext(frmNxt, frm + inIndex);
+    WriteNext(toNxt, to + outIndex);
+    return result;
+}
+
+int APS5_VABI LibcxxUtf32DoUnshift_nid_no_patch(const void*, void*, char* to, char*, char** toNxt) {
+    WriteNext(toNxt, to);
+    return NoConv;
+}
+
+int APS5_VABI LibcxxUtf32DoEncoding_nid_no_patch(const void*) {
+    return 0;
+}
+
+bool APS5_VABI LibcxxUtf32DoAlwaysNoconv_nid_no_patch(const void*) {
+    return false;
+}
+
+int APS5_VABI LibcxxUtf32DoLength_nid_no_patch(const void*, void*, const char* frm, const char* frmEnd, std::size_t mx) {
+    const std::size_t inCount = CheckedLibcxxCount(frm, frmEnd);
+    if (inCount == 0 || mx == 0) return 0;
+    GuestSourceWindow<char> source(frm, inCount, "libc++ codecvt<char32_t,char>: unreadable source range");
+    std::size_t inIndex = 0;
+    for (std::size_t count = 0; inIndex < inCount && count < mx; ++count) {
+        const auto firstByte = static_cast<std::uint8_t>(source[inIndex]);
+        const std::size_t remaining = inCount - inIndex;
+        if ((firstByte >= 0xF0u && remaining < 4) || (firstByte >= 0xE0u && remaining < 3)) break;
+        char32_t scalar = 0;
+        std::size_t consumed = 0;
+        if (DecodeLibcxxUtf8Scalar(source, inCount, inIndex, scalar, consumed) != LibcxxUtf8DecodeStatus::Ok) break;
+        inIndex += consumed;
+    }
+    return static_cast<int>(inIndex);
+}
+
+int APS5_VABI LibcxxUtf32DoMaxLength_nid_no_patch(const void*) {
+    return 4;
+}
+
+void APS5_VABI LibcxxUtf32Delete_nid_no_patch(GuestLocale::LibcxxFacet*) {
+    throw std::invalid_argument("libc++ codecvt<char32_t,char>: cannot delete the static facet");
+}
 
 }
 
@@ -603,9 +844,30 @@ void APS5_VABI _ZNSt3__17codecvtIcc11__mbstate_tED2Ev_nid_postfix(GuestLocale::L
     _ZNSt3__16locale5facetD2Ev_nid_postfix(self);
 }
 
-const LibcException::MultipleTypeRecord<2> _ZTINSt3__17codecvtIcc11__mbstate_tEE_nid_postfix {
+extern const LibcException::MultipleTypeRecord<2> _ZTINSt3__17codecvtIcc11__mbstate_tEE_nid_postfix {
     TypeInfoVptr(_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix), "NSt3__17codecvtIcc11__mbstate_tEE", 0, 2,
     {{&_ZTINSt3__16locale5facetE_nid_postfix, PublicBase}, {&LibcxxCodecvtBaseType, PublicBase}},
 };
+
+}
+
+namespace GuestLocale {
+
+LibcxxFacet* LibcxxClassicUtf32Codecvt_nid_no_patch() {
+    static const LibcxxUtf32CodecvtVtable vtable {
+        0, &LibcxxUtf32CodecvtType,
+        {_ZNSt3__16locale5facetD2Ev_nid_postfix, LibcxxUtf32Delete_nid_no_patch,
+         _ZNSt3__16locale5facet16__on_zero_sharedEv_nid_postfix},
+        LibcxxUtf32DoOut_nid_no_patch,
+        LibcxxUtf32DoIn_nid_no_patch,
+        LibcxxUtf32DoUnshift_nid_no_patch,
+        LibcxxUtf32DoEncoding_nid_no_patch,
+        LibcxxUtf32DoAlwaysNoconv_nid_no_patch,
+        LibcxxUtf32DoLength_nid_no_patch,
+        LibcxxUtf32DoMaxLength_nid_no_patch,
+    };
+    static LibcxxFacet facet {&vtable.facet, 1};
+    return &facet;
+}
 
 }

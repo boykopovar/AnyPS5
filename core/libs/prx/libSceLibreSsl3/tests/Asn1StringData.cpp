@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 
@@ -36,13 +37,15 @@ void Require(bool condition, std::source_location location = std::source_locatio
 }
 
 template<typename TAction>
-void RequireInvalidArgument(TAction action, std::source_location location = std::source_location::current()) {
+void RequireFault(TAction action, std::source_location location = std::source_location::current()) {
+    errno = 71;
+    bool faulted = false;
     try {
         action();
-    } catch (const std::invalid_argument&) {
-        return;
+    } catch (const std::runtime_error& error) {
+        faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
     }
-    Require(false, location);
+    Require(faulted && errno == 71, location);
 }
 
 void TestStringValue() {
@@ -69,8 +72,8 @@ void TestStringValue() {
 
 void TestGuestPointers() {
     auto* bad = reinterpret_cast<const Asn1String*>(std::uintptr_t{0x10});
-    RequireInvalidArgument([&] { ASN1_STRING_data_nid_disambig1_nid_postfix(nullptr); });
-    RequireInvalidArgument([&] { ASN1_STRING_data_nid_disambig1_nid_postfix(bad); });
+    RequireFault([&] { ASN1_STRING_data_nid_disambig1_nid_postfix(nullptr); });
+    RequireFault([&] { ASN1_STRING_data_nid_disambig1_nid_postfix(bad); });
 }
 
 }

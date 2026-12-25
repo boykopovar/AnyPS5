@@ -23,21 +23,17 @@ async function load(release, options = {}) {
       return { ok: true, body: new ReadableStream({ start(controller) { controller.enqueue(contents); if (!options.keepOpen) controller.close(); }, cancel() { cancelled = true; } }) };
     } });
   const module = new vm.SourceTextModule(readFileSync(new URL("../worker.mjs", import.meta.url), "utf8"), {
-    context,
-    async importModuleDynamically() {
-      if (!options.native) throw new Error("fixture-stop");
-      const native = new vm.SyntheticModule(["default"], function() {
-        this.setExport("default", () => options.native);
-      }, { context });
-      await native.link(() => {});
-      await native.evaluate();
-      return native;
-    }
+    context
   });
   await module.link(async name => {
     const exports = name === "./batch.mjs" ? { batchMemoryEstimate() {}, batchOutputDirectory() {}, MEMORY_LIMIT: 0, PATCH_LIMIT }
       : name === "./i18n.mjs" ? { translate }
-      : { Archive: options.Archive ?? class {}, CONVERSION_LIMIT: 0, createPackageWriter() {}, packageArchive: options.packageArchive ?? (() => {}) };
+      : { Archive: options.Archive ?? class {}, CONVERSION_LIMIT: 0, createPackageWriter() {},
+          async loadRelinker() {
+            if (!options.native) throw new Error("fixture-stop");
+            return options.native;
+          },
+          packageArchive: options.packageArchive ?? (() => {}) };
     return new vm.SyntheticModule(Object.keys(exports), function() { for (const [key, value] of Object.entries(exports)) this.setExport(key, value); }, { context });
   });
   await module.evaluate();

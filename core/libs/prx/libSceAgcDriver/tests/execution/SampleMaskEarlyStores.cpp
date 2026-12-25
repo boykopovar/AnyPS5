@@ -3,14 +3,18 @@
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RenderOverride.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -241,14 +245,37 @@ void Check(const std::function<bool(std::uint32_t, std::uint32_t)>& drawn, const
     }
 }
 
+void LoadRenderOverride(AgcDriver::VulkanDevice& device, const char* settings) {
+    static std::uint32_t loads = 0;
+    const auto root = std::filesystem::temp_directory_path() / ("anyps5-sample-mask-override-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(root / "hotreload");
+    const auto file = root / "hotreload" / "render_state.txt";
+    {
+        std::ofstream out(file, std::ios::trunc);
+        Require(static_cast<bool>(out), "cannot write the render override file " + file.string());
+        out << settings;
+    }
+    std::filesystem::last_write_time(file, std::filesystem::file_time_type::clock::now() + std::chrono::seconds(++loads));
+    const auto previous = std::filesystem::current_path();
+    std::filesystem::current_path(root);
+    const bool loaded = AgcDriver::Graphics::PollRenderOverride();
+    std::filesystem::current_path(previous);
+    std::filesystem::remove_all(root);
+    Require(loaded, std::string("the render override was not loaded: ") + settings);
+    const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    device.DropGraphicsPipelines();
+}
+
 }
 
 int main() {
     try {
 #ifdef _WIN32
         _putenv_s("APS5_PROFILE_DRAW", "1");
+        _putenv_s("APS5_HOT_RELOAD", "1");
 #else
         setenv("APS5_PROFILE_DRAW", "1", 1);
+        setenv("APS5_HOT_RELOAD", "1", 1);
 #endif
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
@@ -378,6 +405,22 @@ int main() {
                 Require(plain.continued == 0u, shape + ", an unmasked draw recorded right after the storing draw joined its pass");
                 prepare();
             }
+            Pass forced = storing;
+            forced.vertices = Middle;
+            forced.depthWrite = false;
+            forced.stencil = always;
+            LoadRenderOverride(*device, "force_depth_write=1\n");
+            Draw(*device, forced);
+            Check(outside, outside, mask + ", the storing early-Z program whose depth write the render override forces");
+            LoadRenderOverride(*device, "force_depth_write=0\n");
+            Pass forcedProbe;
+            forcedProbe.vertices = Between;
+            forcedProbe.depthTest = true;
+            forcedProbe.depthCompare = VK_COMPARE_OP_LESS;
+            forcedProbe.stencil = always;
+            Draw(*device, forcedProbe);
+            Check(insideOrWritten, nowhere, mask + ", depth after the draw whose depth write the render override forces is the draw's where the mask kept the pixel and the test passed, and the old depth elsewhere");
+            prepare();
             storing.vertices = Middle;
             storing.depthWrite = false;
             storing.depthCompare = VK_COMPARE_OP_GREATER_OR_EQUAL;

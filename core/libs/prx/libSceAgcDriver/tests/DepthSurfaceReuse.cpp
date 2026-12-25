@@ -18,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <new>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -80,13 +81,19 @@ std::uint32_t pipelinesBound = 0;
 std::uint32_t descriptorSetsBound = 0;
 std::uint32_t pushConstantsRecorded = 0;
 bool failNextComputePipeline = false;
+bool failNextCommandBegin = false;
 bool failDepthConvertValidation = false;
+bool failNextImageCreation = false;
 std::array<std::uint8_t, 1u << 20u> mappedMemory{};
 std::vector<std::pair<VkImage, VkImageAspectFlags>> imageReads;
 std::vector<std::pair<VkImage, VkImageAspectFlags>> imageWrites;
 std::vector<VkImage> destroyedImages;
 
 VKAPI_ATTR VkResult VKAPI_CALL createImage(VkDevice, const VkImageCreateInfo* info, const VkAllocationCallbacks*, VkImage* image) {
+    if (failNextImageCreation) {
+        failNextImageCreation = false;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     lastImageFormat = info->format;
     lastImageUsage = info->usage;
     *image = newHandle<VkImage>();
@@ -128,6 +135,7 @@ VKAPI_ATTR VkResult VKAPI_CALL createFence(VkDevice, const VkFenceCreateInfo*, c
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL beginCommandBuffer(VkCommandBuffer, const VkCommandBufferBeginInfo*) {
+    if (std::exchange(failNextCommandBegin, false)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     return VK_SUCCESS;
 }
 
@@ -422,6 +430,26 @@ std::array<std::uint32_t, 8> tsharp(const View& view) {
 std::shared_ptr<Texture> lookup(const Context& context, const View& view) {
     const auto words = tsharp(view);
     return DepthSurfaceTexture(context, words, DecodeTextureResource(words), VkComponentMapping{});
+}
+
+void TestFailedPlaneCopyConstruction(Context context) {
+    constexpr std::uint64_t depth = 0x7a000000;
+    constexpr std::uint64_t other = 0x7a800000;
+    TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    DepthSurfaceView(context, {depth, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0});
+    DepthSurfaceView(context, {other, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0});
+    failNextImageCreation = true;
+    bool failed = false;
+    try {
+        static_cast<void>(lookup(context, {depth, FormatR32Float, 256, 256, TileDepth64KB, Type2DArray, 1}));
+    } catch (const std::runtime_error& error) {
+        failed = std::string_view(error.what()).find("vkCreateImage depth plane copy") != std::string_view::npos;
+    }
+    Require(failed, "the injected depth plane allocation failure was not reported");
+    Require(context.detiler != nullptr, "the depth plane allocation test lost its detiler");
+    Require(lookup(context, {other, FormatR32Float, 256, 256, TileDepth64KB, Type2DArray, 1}) != nullptr, "a depth plane copy was not rebuilt safely after its allocation failed");
+    ClearDepthSurfaces(context.device);
 }
 
 void TestStencilUnormView(const Context& context) {
@@ -1140,6 +1168,111 @@ struct GuestBlock {
     std::uint8_t* data = nullptr;
 };
 
+std::size_t stencilBaselineFlushes = 0;
+
+void FlushStencilBaseline(std::uint64_t address, std::size_t bytes) {
+    ++stencilBaselineFlushes;
+    static_cast<void>(FlushDepthPlanes(address, bytes, DepthPlaneScope::Whole));
+}
+
+void TestUnwatchedStencilRefresh(const Context& context, bool failRefresh) {
+    ClearDepthSurfaces(context.device);
+    static int storageTag = 0;
+    auto owned = context;
+    owned.physical = reinterpret_cast<VkPhysicalDevice>(&storageTag);
+    owned.formatProperties = formatPropertiesWithStorage;
+    TextureDetiler detiler(owned);
+    owned.detiler = &detiler;
+    constexpr VkExtent2D extent{256, 256};
+    const auto depthBytes = static_cast<std::size_t>(DepthSliceBytes(extent, 4u));
+    const auto stencilBytes = static_cast<std::size_t>(DepthSliceBytes(extent, 1u));
+    GuestBlock block(depthBytes + stencilBytes);
+    std::memset(block.data, 0, depthBytes);
+    std::memset(block.data + depthBytes, 0x11, stencilBytes);
+    AgcDriver::GuestMemory::Unwatch(block.Address(), block.bytes);
+    Require(!AgcDriver::GuestMemory::Watched(block.Address() + depthBytes, stencilBytes), "the stencil refresh fixture must be outside the write watch");
+    DepthTarget target{block.Address(), block.Address() + depthBytes, extent, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
+    target.depthSwizzle = XorSwizzleMode(TextureTileMode::kZ64KBX);
+    const auto view = DepthSurfaceView(owned, target);
+    std::memset(block.data + depthBytes, 0, stencilBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto previousHook = AgcDriver::GuestMemory::CurrentFlushHook();
+    stencilBaselineFlushes = 0;
+    imageReads.clear();
+    AgcDriver::GuestMemory::SetFlushHook(failRefresh ? nullptr : FlushStencilBaseline);
+    try {
+        Require(DepthSurfaceViewWithStencilWriteIntent(owned, target, false, false, false) == view, "a stencil overwrite changed the attachment view");
+    } catch (...) {
+        AgcDriver::GuestMemory::SetFlushHook(previousHook);
+        throw;
+    }
+    AgcDriver::GuestMemory::SetFlushHook(previousHook);
+    if (!failRefresh) {
+        Require(stencilBaselineFlushes != 0u, "stencil baseline capture did not exercise the flush hook");
+        Require(std::ranges::none_of(imageReads, [](const auto& read) { return (read.second & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u; }), "capturing a replacement stencil baseline published the stale attachment");
+        Require(std::all_of(block.data + depthBytes, block.data + block.bytes, [](std::uint8_t value) { return value == 0u; }), "stencil baseline capture overwrote guest zeros");
+        ClearDepthSurfaces(owned.device);
+        return;
+    }
+    std::memset(block.data + depthBytes, 0x33, stencilBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    failNextCommandBegin = true;
+    bool failed = false;
+    try {
+        static_cast<void>(DepthSurfaceViewWithStencilWriteIntent(owned, target, false, false, false));
+    } catch (const std::exception& error) {
+        failed = std::string_view(error.what()).find("vkBeginCommandBuffer") != std::string_view::npos;
+        if (!failed) throw;
+    }
+    Require(failed && !failNextCommandBegin, "the stencil refresh did not exercise a command-buffer allocation failure");
+    imageWrites.clear();
+    Require(DepthSurfaceViewWithStencilWriteIntent(owned, target, false, false, false) == view, "retrying a stencil refresh changed the attachment view");
+    Require(std::ranges::any_of(imageWrites, [](const auto& write) { return write.second == VK_IMAGE_ASPECT_COLOR_BIT; }), "retrying a failed stencil refresh reused an image without uploading the guest bytes");
+    ClearDepthSurfaces(owned.device);
+}
+
+void TestUnwatchedDepthReplacement(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    static int storageTag = 0;
+    auto owned = context;
+    owned.physical = reinterpret_cast<VkPhysicalDevice>(&storageTag);
+    owned.formatProperties = formatPropertiesWithStorage;
+    TextureDetiler detiler(owned);
+    owned.detiler = &detiler;
+    constexpr VkExtent2D extent{256, 256};
+    const auto depthBytes = static_cast<std::size_t>(DepthSliceBytes(extent, 4u));
+    GuestBlock block(2u * depthBytes);
+    std::memset(block.data, 0, block.bytes);
+    AgcDriver::GuestMemory::Unwatch(block.Address(), block.bytes);
+    Require(!AgcDriver::GuestMemory::Watched(block.Address(), depthBytes), "the depth replacement fixture must be outside the write watch");
+    std::vector<std::uint32_t> htile(HtileMetadataBytes(extent) / sizeof(std::uint32_t), 0xffffffffu);
+    DepthTarget first{block.Address(), 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    first.depthSwizzle = XorSwizzleMode(TextureTileMode::kZ64KBX);
+    first.htileAddress = reinterpret_cast<std::uintptr_t>(htile.data());
+    auto second = first;
+    second.address += depthBytes;
+    static_cast<void>(DepthSurfaceView(owned, second));
+    const auto created = createdImages.size();
+    const auto firstView = DepthSurfaceView(owned, first);
+    Require(createdImages.size() > created, "the depth replacement fixture did not create an attachment");
+    const auto firstImage = createdImages[created];
+    RetireDepthSurfaces(owned.device, first.address, depthBytes);
+    RetireDepthSurfaces(owned.device, second.address, depthBytes);
+    RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(first.htileAddress), htile.size() * sizeof(std::uint32_t));
+    std::fill(htile.begin(), htile.end(), 0u);
+    AgcDriver::GuestMemory::MarkWritten(first.htileAddress, htile.size() * sizeof(std::uint32_t));
+    static_cast<void>(DepthSurfaceView(owned, second));
+    const std::vector<float> written(depthBytes / sizeof(float), 0.25f);
+    AgcDriver::GuestMemory::StoreOwnBytes(first.address, std::as_bytes(std::span(written)));
+    imageCopies.clear();
+    imageWrites.clear();
+    clearedImages.clear();
+    Require(DepthSurfaceView(owned, first) == firstView, "a complete unwatched depth overwrite changed the attachment view");
+    Require(std::ranges::find(clearedImages, firstImage) == clearedImages.end(), "a saved replacement clear overwrote the guest depth store");
+    Require(std::ranges::find(imageWrites, std::pair{firstImage, VkImageAspectFlags{VK_IMAGE_ASPECT_DEPTH_BIT}}) != imageWrites.end(), "a complete unwatched depth overwrite was not uploaded into the attachment");
+    ClearDepthSurfaces(owned.device);
+}
+
 void TestStencilWriteBeyondPlane(const Context& context) {
     if (!AgcDriver::GuestMemory::WriteWatched()) return;
     ClearDepthSurfaces(context.device);
@@ -1562,7 +1695,7 @@ void TestCoveringStorageOverRetiredSurfaces(const Context& context) {
     }
 }
 
-void RunDepthSurfaceReuseTests() {
+void RunDepthSurfaceReuseTests(std::string_view mode) {
     std::vector<int> order(1024);
     for (std::size_t i = 0; i < order.size(); ++i) order[i] = static_cast<int>(order.size() - i) / 2;
     std::stable_sort(order.begin(), order.end());
@@ -1587,7 +1720,20 @@ void RunDepthSurfaceReuseTests() {
     context.limits.maxComputeWorkGroupSize[0] = 128;
     context.limits.maxComputeWorkGroupSize[1] = 128;
     context.limits.maxComputeWorkGroupSize[2] = 64;
+    if (mode == "stencil-baseline" || mode == "stencil-retry") {
+        TestUnwatchedStencilRefresh(context, mode == "stencil-retry");
+        return;
+    }
+    if (mode == "depth-replacement") {
+        TestUnwatchedDepthReplacement(context);
+        return;
+    }
+    Require(mode.empty(), "unknown depth surface test mode");
+    TestFailedPlaneCopyConstruction(context);
     TestD16StencilFallback(context);
+    TestUnwatchedStencilRefresh(context, false);
+    TestUnwatchedStencilRefresh(context, true);
+    TestUnwatchedDepthReplacement(context);
     TestD16DepthConvertEdgeCases(context);
     TestCoveringStorageOverRetiredSurfaces(context);
     TestCopiedHtileProvesNoClear(context);
@@ -1704,6 +1850,34 @@ void RunDepthSurfaceReuseTests() {
     TestDisplacedSurfaceRelease(context);
 
     ClearDepthSurfaces(context.device);
+}
+
+bool CountsTestAllocations() {
+#if defined(__GLIBC__) || defined(APS5_AGC_ALLOCATION_COUNT)
+    return true;
+#else
+    return false;
+#endif
+}
+
+void BeginTestAllocationCount() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    BeginAllocationCount_nid_no_patch();
+#elif defined(__GLIBC__)
+    countedAllocations = 0;
+    countingAllocations = true;
+#endif
+}
+
+std::size_t EndTestAllocationCount() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    return EndAllocationCount_nid_no_patch();
+#elif defined(__GLIBC__)
+    countingAllocations = false;
+    return countedAllocations;
+#else
+    return 0;
+#endif
 }
 
 #ifdef __GLIBC__

@@ -10,18 +10,21 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestArenaDriverMemory.hpp"
 #include "ShaderDiskCache.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -167,6 +170,7 @@ Driver& Driver::Get() {
 
 Driver::~Driver() {
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
     GuestAllocations::GuestAllocationsSetGpuMapObserver_nid_postfix(nullptr);
     stop();
 }
@@ -240,11 +244,13 @@ void Driver::stop() {
     if (stopped) return;
     stopQueueCensus();
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
     if (!GuestMemory::StopHostWrites(1000)) std::fprintf(stderr, "[driver] a host write was still inside the driver's hook 1 s into the shutdown; stopping without waiting for it\n");
     LibcRequestShutdown_nid_postfix();
     {
         std::lock_guard lock(mutex);
         stopping = true;
+        MarkPreparationClosed();
         eopFlips.clear();
         for (auto& [queue, worker] : workers) {
             worker.pending.clear();
@@ -301,6 +307,7 @@ Driver::Driver() {
         throw;
     }
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&GuestMemory::PrepareHostWrite);
+    GuestArena::GuestArenaSetArmGate_nid_no_patch([] { return Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::ArmBlocks); });
     GuestAllocations::GuestAllocationsSetGpuMapObserver_nid_postfix([](const GuestAllocations::Mapped& ranges, std::uint64_t generation) {
         const auto import = [&] {
             try {
@@ -502,6 +509,45 @@ bool Driver::SettledHeld() {
 bool Driver::Settled() {
     std::lock_guard lock(mutex);
     return failure != nullptr || stopping || completed >= accepted || parkedOnTitle();
+}
+
+AgcDriver::UnsettledState Driver::Unsettled() {
+    AgcDriver::UnsettledState state;
+    {
+        std::lock_guard lock(mutex);
+        state.uncommittedQueue0 = queue0Uncommitted.size();
+        state.runningWorkers = runningWorkers.load(std::memory_order_acquire);
+        state.orderHolders = orderHolders.load(std::memory_order_acquire);
+        state.drawPipelineBusy = DrawPipeline::Queue0().Busy();
+        state.drawFinisherBusy = DrawFinisher::Busy();
+        state.queuedLabelsPending = Graphics::Recorder::QueuedLabelsPending();
+        state.completionsPending = completionsPending();
+        for (const auto& [queue, worker] : workers) {
+            if (awaitedSlots[queue == 0 ? 0 : queue - 0x20 + 1].address.load(std::memory_order_acquire) != 0) continue;
+            if (!worker.executing && worker.pending.empty()) continue;
+            if (state.runningCount == state.running.size()) break;
+            auto& running = state.running[state.runningCount++];
+            running.queue = queue;
+            running.pending = worker.pending.size();
+            const auto packet = worker.executing ? worker.executingPacket.load(std::memory_order_acquire) : 0;
+            if (packet == 0) continue;
+            running.executing = true;
+            running.dword = (packet >> 8u) - 1u;
+            running.opcode = static_cast<std::uint32_t>(packet & 0xffu);
+            const auto name = Pm4::KnownName((3u << 30u) | (running.opcode << 8u));
+            const auto length = std::min(name.size(), running.packet.size() - 1);
+            std::copy_n(name.data(), length, running.packet.data());
+        }
+    }
+    if (const auto localDevice = device.Load()) {
+        const auto now = std::chrono::steady_clock::now();
+        for (const auto& build : localDevice->ComputeBuildsInFlight()) {
+            if (state.buildCount == state.builds.size()) break;
+            const auto elapsed = build.started == std::chrono::steady_clock::time_point{} ? 0 : std::chrono::duration_cast<std::chrono::milliseconds>(now - build.started).count();
+            state.builds[state.buildCount++] = {build.program, build.words, static_cast<std::uint64_t>(std::max<std::int64_t>(elapsed, 0)), build.ahead};
+        }
+    }
+    return state;
 }
 
 void Driver::ReleaseSettled() {

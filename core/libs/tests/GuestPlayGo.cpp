@@ -2,6 +2,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/AppArchiveFixture.hpp"
 #include "tests/CommandLineArgument.hpp"
 #include <cerrno>
 #include <cstdint>
@@ -274,6 +275,15 @@ static int CheckNoPlayGoFile(const std::filesystem::path& root) {
     errno = 71;
     Require(scePlayGoGetInstallSpeed(handle, &speed) == 0 && speed == 2);
     Require(errno == 71);
+    for (const std::int32_t invalidSpeed : {-1, 3}) {
+        Require(scePlayGoSetInstallSpeed(handle + 1, invalidSpeed) == badHandle);
+        Require(scePlayGoSetInstallSpeed(handle, invalidSpeed) == badSpeed);
+        Require(scePlayGoGetInstallSpeed(handle, &speed) == 0 && speed == 2);
+    }
+    for (const std::int32_t validSpeed : {0, 1, 2}) {
+        Require(scePlayGoSetInstallSpeed(handle, validSpeed) == 0);
+        Require(scePlayGoGetInstallSpeed(handle, &speed) == 0 && speed == validSpeed);
+    }
     Require(scePlayGoSetInstallSpeed2(1, 1) == invalidArgument);
     Require(scePlayGoSetInstallSpeed2(-1, 3) == invalidArgument);
     Require(scePlayGoSetInstallSpeed2(0, 3) == badSpeed);
@@ -336,6 +346,15 @@ static int CheckNoPlayGoFile(const std::filesystem::path& root) {
     errno = 71;
     Require(scePlayGoPrefetch(handle, reinterpret_cast<const std::uint16_t*>(0x10), 1, 0) == badPointer);
     Require(errno == 71);
+    for (const std::int8_t validLocus : {std::int8_t{0}, std::int8_t{2}, std::int8_t{3}}) Require(scePlayGoPrefetch(handle, &chunk, 1, validLocus) == 0);
+    const std::uint16_t unknownChunk = 1000;
+    for (const std::int8_t invalidLocus : {std::int8_t{-1}, std::int8_t{1}, std::int8_t{4}}) {
+        Require(scePlayGoPrefetch(handle + 1, &chunk, 1, invalidLocus) == badHandle);
+        Require(scePlayGoPrefetch(handle, nullptr, 1, invalidLocus) == badPointer);
+        Require(scePlayGoPrefetch(handle, &chunk, 0, invalidLocus) == badSize);
+        Require(scePlayGoPrefetch(handle, &unknownChunk, 1, invalidLocus) == badChunkId);
+        Require(scePlayGoPrefetch(handle, &chunk, 1, invalidLocus) == badLocus);
+    }
     Require(scePlayGoGetEta(handle, &chunk, 0, &eta) == badSize);
     errno = 71;
     Require(scePlayGoGetEta(handle, &chunk, 1, &eta) == 0 && eta == 0);
@@ -554,7 +573,8 @@ static int CheckChunkdefsRejected(const std::filesystem::path& root) {
     return 0;
 }
 
-static void RunLayout(const std::filesystem::path& self, const char* mode, std::initializer_list<std::pair<const char*, std::string>> files) {
+static void RunLayout(const std::filesystem::path& self, const char* mode,
+    std::initializer_list<std::pair<const char*, std::string>> files, std::string_view archivedChunkdefs = {}) {
     auto root = std::filesystem::temp_directory_path() / ("guest_playgo_" + std::to_string(std::random_device{}()));
     root += u8"_\u00e9\u6e2c";
     std::filesystem::remove_all(root);
@@ -562,6 +582,10 @@ static void RunLayout(const std::filesystem::path& self, const char* mode, std::
     for (const auto& [name, content] : files) {
         const auto directory = std::string_view(name) == "playgo-chunkdefs.xml" ? root / "app0" : root / "app0" / "sce_sys";
         std::ofstream(directory / name, std::ios::binary).write(content.data(), static_cast<std::streamsize>(content.size()));
+    }
+    if (!archivedChunkdefs.empty()) {
+        AppArchiveFixture::WriteArchive(root / "app0.zar",
+            {{"playgo-chunkdefs.xml", {archivedChunkdefs.begin(), archivedChunkdefs.end()}}});
     }
 #ifdef _WIN32
     const std::wstring arguments = L"\"" + self.native() + L"\" " + std::filesystem::path(mode).native() + L" \"" + root.native() + L"\"";
@@ -618,13 +642,16 @@ int main(int argc, char** argv) {
     RunLayout(ArgumentPath(argv, 0), "--scenario-only-explicit", {{"playgo-scenario.json", "{}"}});
     RunLayout(ArgumentPath(argv, 0), "--package-chunk-table", {{"playgo-chunk.dat", ChunkTableFile("plgo")}});
     RunLayout(ArgumentPath(argv, 0), "--scenario-with-chunk-table", {{"playgo-chunk.dat", ChunkTableFile()}, {"playgo-scenario.json", "{}"}});
-    RunLayout(ArgumentPath(argv, 0), "--chunkdefs", {{"playgo-chunkdefs.xml", R"xml(
+    const std::string chunkdefs = R"xml(
 <chunkdefs default_chunk = '2'>
     <!-- <chunk id="65535"/> -->
     <chunk label="second" id = '7'/>
     <chunk
         id="11"/>
-</chunkdefs>)xml"}});
+</chunkdefs>)xml";
+    RunLayout(ArgumentPath(argv, 0), "--chunkdefs", {{"playgo-chunkdefs.xml", chunkdefs}});
+    RunLayout(ArgumentPath(argv, 0), "--chunkdefs", {}, chunkdefs);
+    RunLayout(ArgumentPath(argv, 0), "--chunkdefs", {{"playgo-chunkdefs.xml", chunkdefs}}, "<chunkdefs><chunk id='1'/></chunkdefs>");
     std::int64_t eta = -1;
     std::int32_t speed = -1;
     PlayGoInitParams fixtureInit{};

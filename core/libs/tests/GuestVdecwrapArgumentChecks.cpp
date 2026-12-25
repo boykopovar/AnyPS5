@@ -7,11 +7,24 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <stdexcept>
+#include <string_view>
 
 static void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "%s\n", message);
     std::abort();
+}
+
+template <typename Callable>
+static bool Faults(const char* function, Callable&& callable) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        const std::string_view message(error.what());
+        return message.starts_with(function) && message.find("faults on") != std::string_view::npos;
+    }
+    return false;
 }
 
 static void Put32(unsigned char* block, std::size_t offset, std::uint32_t value) {
@@ -130,6 +143,30 @@ static void CheckDecoderMemoryInfoQuery() {
     Require(value == 0xccccccccccccccccull, "The trailing reserved output field is preserved");
 }
 
+static void CheckUnreadableFields() {
+    unsigned char decoder[0x40]{};
+    std::array<unsigned char, 0x40> config{};
+    std::array<unsigned char, 0x38> info{};
+    unsigned char input[0x48]{};
+    unsigned char inputOutput[0x10]{};
+    Put64(config.data(), 0, 0x28);
+    Put32(config.data(), 8, 1);
+    Put64(info.data(), 0, 0x38);
+    Put64(input, 0, 0x48);
+    auto* const unmapped = reinterpret_cast<void*>(0x10);
+    Require(Faults("sceVdecwrapCreateDecoder", [&] { sceVdecwrapCreateDecoder(unmapped, info.data(), decoder); }), "CreateDecoder must fault on an unreadable config");
+    Require(Faults("sceVdecwrapCreateDecoder", [&] { sceVdecwrapCreateDecoder(config.data(), unmapped, decoder); }), "CreateDecoder must fault on an unreadable resource");
+    Require(Faults("sceVdecwrapQueryDecoderMemoryInfo", [&] { sceVdecwrapQueryDecoderMemoryInfo(unmapped, info.data()); }), "QueryDecoderMemoryInfo must fault on an unreadable config");
+    Require(Faults("sceVdecwrapQueryDecoderMemoryInfo", [&] { sceVdecwrapQueryDecoderMemoryInfo(config.data(), unmapped); }), "QueryDecoderMemoryInfo must fault on an unreadable info");
+    Require(Faults("sceVdecwrapQueryFrameBufferInfo", [&] { sceVdecwrapQueryFrameBufferInfo(unmapped, info.data()); }), "QueryFrameBufferInfo must fault on an unreadable config");
+    Require(Faults("sceVdecwrapQueryFrameBufferInfo", [&] { sceVdecwrapQueryFrameBufferInfo(config.data(), unmapped); }), "QueryFrameBufferInfo must fault on an unreadable info");
+    Require(Faults("sceVdecwrapGetDecodeOutput", [&] { sceVdecwrapGetDecodeOutput(decoder, reinterpret_cast<void*>(0x10)); }), "GetDecodeOutput must fault on an unreadable output");
+    Require(Faults("sceVdecwrapMapDirectMemory", [&] { sceVdecwrapMapDirectMemory(decoder, unmapped); }), "MapDirectMemory must fault on an unreadable memory block");
+    Require(Faults("sceVdecwrapResetDecoder", [&] { sceVdecwrapResetDecoder(decoder, unmapped); }), "ResetDecoder must fault on an unreadable parameter block");
+    Require(Faults("sceVdecwrapSetDecodeInput", [&] { sceVdecwrapSetDecodeInput(decoder, unmapped, inputOutput); }), "SetDecodeInput must fault on an unreadable input block");
+    Require(Faults("sceVdecwrapSetDecodeInput", [&] { sceVdecwrapSetDecodeInput(decoder, input, reinterpret_cast<void*>(0x10)); }), "SetDecodeInput must fault on an unreadable output block");
+}
+
 int main() {
     unsigned char decoder[0x40]{};
     unsigned char block[0x60]{};
@@ -222,4 +259,5 @@ int main() {
         Require(sceVdecwrapSetDecodeInput(decoder, input, inputOutput) == InputMode, "SetDecodeInput: a mode of 3 or more must be rejected");
     }
     Require(errno == 7, "The field checks must not change errno");
+    CheckUnreadableFields();
 }

@@ -154,7 +154,7 @@ void APS5_VABI _ZNSt3__16locale5facet16__on_zero_sharedEv_nid_postfix(GuestLocal
     vtable.deleteObject(self);
 }
 
-const LibcException::TypeRecord _ZTINSt3__16locale5facetE_nid_postfix {
+extern const LibcException::TypeRecord _ZTINSt3__16locale5facetE_nid_postfix {
     TypeInfoVptr(_ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix), "NSt3__16locale5facetE", &SharedCountType,
 };
 

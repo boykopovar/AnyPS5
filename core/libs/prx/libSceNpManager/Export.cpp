@@ -1364,10 +1364,14 @@ int APS5_VABI sceNpSetContentRestriction(const NpContentRestriction* restriction
         const void* ageRestrictions;
     };
     if (!restriction) return SCE_NP_ERROR_INVALID_ARGUMENT;
-    const auto* fields = reinterpret_cast<const Fields*>(restriction);
-    if (fields->size != sizeof(Fields)) return SCE_NP_ERROR_INVALID_SIZE;
-    if (fields->defaultAgeRestriction < 0 || fields->ageRestrictionCount < 0 || fields->ageRestrictionCount > 0x100) return SCE_NP_ERROR_INVALID_ARGUMENT;
-    if (fields->ageRestrictionCount > 0 && !fields->ageRestrictions) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    std::uint64_t size = 0;
+    if (!CopyGuestIn(&size, restriction, sizeof(size))) GuestFault_nid_no_patch(__func__);
+    if (size != sizeof(Fields)) return SCE_NP_ERROR_INVALID_SIZE;
+    Fields fields{};
+    if (!CopyGuestIn(&fields, restriction, sizeof(fields))) GuestFault_nid_no_patch(__func__);
+    if (fields.size != sizeof(Fields)) return SCE_NP_ERROR_INVALID_SIZE;
+    if (fields.defaultAgeRestriction < 0 || fields.ageRestrictionCount < 0 || fields.ageRestrictionCount > 0x100) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    if (fields.ageRestrictionCount > 0 && !fields.ageRestrictions) return SCE_NP_ERROR_INVALID_ARGUMENT;
     return 0;
 }
 

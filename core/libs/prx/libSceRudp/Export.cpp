@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstddef>
@@ -46,6 +47,7 @@ constexpr int RUDP_ERROR_NO_EVENT_HANDLER = static_cast<int>(0x80770022u);
 constexpr uint8_t RUDP_MUXMODE_P2P = 1;
 constexpr uint8_t RUDP_MUXMODE_SERVER = 2;
 constexpr uint16_t RUDP_AUTO_VPORT_BASE = 0x2710;
+constexpr int RUDP_EVENT_SOCKET_RELEASED = 2;
 constexpr std::size_t RUDP_AUTO_VPORT_COUNT = 0x10000 - RUDP_AUTO_VPORT_BASE;
 constexpr int RUDP_MAX_BACKLOG = 0x80;
 constexpr std::uint32_t RUDP_GETSOCKNAME_LENGTH = 0x10;
@@ -54,6 +56,10 @@ constexpr int RUDP_POLL_OP_ADD = 1;
 constexpr int RUDP_POLL_OP_MODIFY = 2;
 constexpr int RUDP_POLL_OP_REMOVE = 3;
 constexpr uint64_t RUDP_POLL_WAIT_MAX_USEC = static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / 2000);
+constexpr uint64_t RUDP_PROCESS_EVENTS_SLACK_USEC = 125;
+constexpr uint64_t RUDP_PROCESS_EVENTS_SLEEP_USEC = 1000000;
+constexpr uint64_t RUDP_PROCESS_EVENTS_MAX_DEADLINE_USEC =
+    static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) + RUDP_PROCESS_EVENTS_SLACK_USEC;
 
 constexpr int RUDP_POOL_MIN_SIZE = 0xC58;
 constexpr std::uintptr_t RUDP_POOL_ALIGNMENT = 8;
@@ -241,8 +247,9 @@ struct RudpContext {
     std::array<uint32_t, 21> options = DefaultContextOptions();
 };
 FlatSortedMap<int, RudpContext> g_ctx;
-GuestRudpEventHandler g_handler = nullptr;
+GuestRudpSocketEventHandler g_handler = nullptr;
 void* g_handler_arg = nullptr;
+std::uint64_t g_handler_registration = 0;
 struct RudpSocket {
     uint8_t muxMode = 0;
     int contexts = 0;
@@ -251,6 +258,7 @@ struct RudpSocket {
 };
 FlatSortedMap<int, RudpSocket> g_sockets;
 std::vector<std::pair<int, uint16_t>> g_held_bindings;
+std::vector<int> g_released_sockets;
 TimedWait::Condition g_accept_changed;
 int g_accept_waiters = 0;
 bool g_ending = false;
@@ -324,6 +332,7 @@ void release_binding(int socketId, uint16_t vport) {
     socket->second.vports.erase(vport);
     if (--socket->second.contexts == 0) {
         g_sockets.erase(socket);
+        if (std::find(g_released_sockets.begin(), g_released_sockets.end(), socketId) == g_released_sockets.end()) g_released_sockets.push_back(socketId);
     }
 }
 
@@ -405,8 +414,10 @@ int APS5_VABI sceRudpEnd(void) {
     g_polls.clear();
     g_handler = nullptr;
     g_handler_arg = nullptr;
+    ++g_handler_registration;
     g_sockets.clear();
     g_held_bindings.clear();
+    g_released_sockets.clear();
     g_polls_leaving.merge(leaving);
     g_polls_changed.NotifyAll();
     g_accept_changed.NotifyAll();
@@ -452,7 +463,7 @@ int APS5_VABI sceRudpEnableInternalIOThread2(uint32_t stack_size, uint32_t prior
     return enable_internal_io_thread();
 }
 
-int APS5_VABI sceRudpSetEventHandler(GuestRudpEventHandler handler, void* arg) {
+int APS5_VABI sceRudpSetEventHandler(GuestRudpSocketEventHandler handler, void* arg) {
     std::lock_guard<std::mutex> lk(g_mutex);
     if (!g_inited) {
         return RUDP_ERROR_NOT_INITIALIZED;
@@ -462,6 +473,7 @@ int APS5_VABI sceRudpSetEventHandler(GuestRudpEventHandler handler, void* arg) {
     }
     g_handler = handler;
     g_handler_arg = arg;
+    ++g_handler_registration;
     return 0;
 }
 
@@ -719,18 +731,50 @@ int APS5_VABI sceRudpNetFlush(void) {
 }
 
 int APS5_VABI sceRudpProcessEvents(std::uint64_t timeout) {
-    std::lock_guard<std::mutex> lk(g_mutex);
+    std::unique_lock<std::mutex> lk(g_mutex);
     if (!g_inited) {
         return RUDP_ERROR_NOT_INITIALIZED;
     }
     if (g_internal_io_thread_enabled) {
         return RUDP_ERROR_INTERNAL_IO_THREAD_ENABLED;
     }
+    const auto start = std::chrono::steady_clock::now();
     for (const auto& [socketId, vport] : g_held_bindings) {
         release_binding(socketId, vport);
     }
     g_held_bindings.clear();
-    return 0;
+    std::vector<int> released;
+    for (const int socketId : g_released_sockets) {
+        if (!g_sockets.contains(socketId)) released.push_back(socketId);
+    }
+    g_released_sockets.clear();
+    const auto handler = g_handler;
+    void* const arg = g_handler_arg;
+    const std::uint64_t registration = g_handler_registration;
+    for (const int socketId : released) {
+        if (handler == nullptr || g_handler_registration != registration) break;
+        lk.unlock();
+        handler(RUDP_EVENT_SOCKET_RELEASED, socketId, nullptr, 0, nullptr, 0, arg);
+        lk.lock();
+    }
+    if (timeout == 0) {
+        return 0;
+    }
+    for (;;) {
+        const auto elapsed = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+        const std::uint64_t counted = timeout <= RUDP_PROCESS_EVENTS_MAX_DEADLINE_USEC
+            ? elapsed
+            : static_cast<std::uint32_t>(elapsed);
+        if (counted + RUDP_PROCESS_EVENTS_SLACK_USEC >= timeout) {
+            return 0;
+        }
+        const std::uint64_t remaining = timeout - counted - RUDP_PROCESS_EVENTS_SLACK_USEC;
+        const std::uint64_t sleepUsec = std::min(remaining, RUDP_PROCESS_EVENTS_SLEEP_USEC);
+        lk.unlock();
+        TimedWait::SleepNanos(sleepUsec * 1000u);
+        lk.lock();
+    }
 }
 
 int APS5_VABI sceRudpNetReceived(int socketId, const void* data, std::size_t dataSize, const void* sourceAddress, std::uint32_t sourceAddressSize) {

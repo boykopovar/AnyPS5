@@ -7,10 +7,6 @@
 
 extern "C" {
 
-int APS5_VABI SSL_CTX_set0_chain_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 std::int64_t APS5_VABI tls_read_nid_postfix(TlsContext* context, void* buffer, std::size_t length) {
     return TlsTransportRead_nid_no_patch(context, buffer, length);
 }
@@ -66,10 +62,6 @@ void APS5_VABI EC_POINT_clear_free_nid_postfix(EcPoint* point) {
 
 
 int APS5_VABI SSL_provide_quic_data_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI X509_add1_ext_i2d_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 

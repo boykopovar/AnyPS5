@@ -13,6 +13,32 @@ namespace {
 
 constexpr int InvalidPacket = static_cast<int>(0x8a6c000cu);
 
+using WaitWords = std::array<std::uint32_t, 16>;
+
+void ReadWords(WaitWords& packet, const std::uint32_t* cmd, std::size_t first, std::size_t count, const char* function) {
+    Agc::Command::Require(GuestCopyIn_nid_no_patch(packet.data() + first, cmd + first, count * sizeof(packet[0])), function, "packet is not readable");
+}
+
+bool ReadWait(const std::uint32_t* cmd, WaitWords& packet, const char* function) {
+    Agc::Command::CheckAddress(reinterpret_cast<std::uintptr_t>(cmd), 4, function);
+    ReadWords(packet, cmd, 0, 1, function);
+    if ((packet[0] & 0xffffff00u) != Agc::Command::Header(0x79u, 4)) return false;
+    ReadWords(packet, cmd, 1, 3, function);
+    const auto tag = packet[2] & 0xffff0000u;
+    if (packet[1] != 0x342u || (tag != 0xc8010000u && tag != 0xc8020000u)) return false;
+    ReadWords(packet, cmd, 4, 1, function);
+    const auto opcode = (packet[4] >> 8u) & 0xffu;
+    if (opcode != 0x3cu && opcode != 0x93u) return false;
+    const std::size_t words = tag == 0xc8010000u ? 14u : 16u;
+    ReadWords(packet, cmd, 5, words - 5u, function);
+    Agc::Command::ValidateWait(packet.data(), function);
+    return true;
+}
+
+void WriteWaitWords(std::uint32_t* cmd, const WaitWords& packet, std::size_t first, std::size_t count, const char* function) {
+    Agc::Command::Require(GuestCopyOut_nid_no_patch(cmd + first, packet.data() + first, count * sizeof(packet[0])), function, "packet is not writable");
+}
+
 bool IsWriteData(const std::uint32_t* cmd, const char* function) {
     Agc::Command::CheckAddress(reinterpret_cast<std::uintptr_t>(cmd), 4, function);
     return ((cmd[0] >> 8u) & 0xffu) == 0x37u;
@@ -52,12 +78,9 @@ int SetWriteDataCachePolicy(std::uint32_t* cmd, std::uint8_t cachePolicy, const 
 extern "C" {
 
 int APS5_VABI sceAgcWaitRegMemPatchAddress(std::uint32_t* cmd, const volatile void* address) {
-    Agc::Command::CheckAddress(reinterpret_cast<std::uintptr_t>(cmd), 4, __func__);
-    std::array<std::uint32_t, 16> packet{};
-    Agc::Command::Require(GuestCopyIn_nid_no_patch(packet.data(), cmd, 4 * sizeof(packet[0])), __func__, "packet is not readable");
-    const std::size_t words = (packet[2] & 0xffff0000u) == 0xc8010000u ? 14u : 16u;
-    Agc::Command::Require(GuestCopyIn_nid_no_patch(packet.data() + 4, cmd + 4, (words - 4u) * sizeof(packet[0])), __func__, "packet is not readable");
-    auto* wait = Agc::Command::ValidateWait(packet.data(), __func__);
+    WaitWords packet{};
+    if (!ReadWait(cmd, packet, __func__)) return InvalidPacket;
+    auto* wait = packet.data() + 4;
     const auto guestAddress = reinterpret_cast<std::uintptr_t>(address);
     const auto is32Bit = ((wait[0] >> 8u) & 0xffu) == 0x3cu;
     const auto lowMask = is32Bit ? 3u : 7u;
@@ -67,26 +90,33 @@ int APS5_VABI sceAgcWaitRegMemPatchAddress(std::uint32_t* cmd, const volatile vo
     packet[3] = static_cast<std::uint32_t>(guestAddress);
     wait[2] = (static_cast<std::uint32_t>(guestAddress) & ~lowMask) | (wait[2] & lowMask);
     wait[3] = (static_cast<std::uint32_t>(guestAddress >> 32u) & 0x3ffffu) | (wait[3] & 0xfffc0000u);
-    Agc::Command::Require(GuestCopyOut_nid_no_patch(cmd + 2, packet.data() + 2, 6 * sizeof(packet[0])), __func__, "packet is not writable");
+    WriteWaitWords(cmd, packet, 2, 6, __func__);
     return 0;
 }
 
 int APS5_VABI sceAgcWaitRegMemPatchReference(std::uint32_t* cmd, std::uint32_t reference) {
-    auto* wait = Agc::Command::ValidateWait(cmd, __func__);
-    wait[4] = static_cast<std::uint32_t>(reference);
+    WaitWords packet{};
+    if (!ReadWait(cmd, packet, __func__)) return InvalidPacket;
+    packet[8] = reference;
+    WriteWaitWords(cmd, packet, 8, 1, __func__);
     return 0;
 }
 
 int APS5_VABI sceAgcWaitRegMemPatchMask(std::uint32_t* cmd, std::uint32_t mask) {
-    auto* wait = Agc::Command::ValidateWait(cmd, __func__);
-    wait[((wait[0] >> 8u) & 0xffu) == 0x3cu ? 5 : 6] = static_cast<std::uint32_t>(mask);
+    WaitWords packet{};
+    if (!ReadWait(cmd, packet, __func__)) return InvalidPacket;
+    const std::size_t index = ((packet[4] >> 8u) & 0xffu) == 0x3cu ? 9u : 10u;
+    packet[index] = mask;
+    WriteWaitWords(cmd, packet, index, 1, __func__);
     return 0;
 }
 
 int APS5_VABI sceAgcWaitRegMemPatchCompareFunction(std::uint32_t* cmd, std::uint8_t compareFunction) {
-    auto* wait = Agc::Command::ValidateWait(cmd, __func__);
+    WaitWords packet{};
+    if (!ReadWait(cmd, packet, __func__)) return InvalidPacket;
     Agc::Command::Require(compareFunction <= 6, __func__, "invalid wait comparison");
-    wait[1] = (wait[1] & ~7u) | compareFunction;
+    packet[5] = (packet[5] & ~7u) | compareFunction;
+    WriteWaitWords(cmd, packet, 5, 1, __func__);
     return 0;
 }
 

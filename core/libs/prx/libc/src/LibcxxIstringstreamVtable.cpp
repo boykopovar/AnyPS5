@@ -199,7 +199,7 @@ void APS5_VABI IstringstreamVirtualDelete(void* ios) {
 
 extern "C" {
 
-constinit const GuestLocale::IstringstreamVtable _ZTVNSt3__119basic_istringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE_nid_postfix {
+extern constinit const GuestLocale::IstringstreamVtable _ZTVNSt3__119basic_istringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE_nid_postfix {
     VirtualIosOffset,
     {
         0,

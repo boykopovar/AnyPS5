@@ -483,7 +483,7 @@ def ctest_failed_indices(command):
     return set(indices)
 
 
-def ctest_rerun_arguments(arguments):
+def ctest_arguments(arguments):
     selectors = argparse.ArgumentParser(prog="select_tests.py ctest", add_help=False, allow_abbrev=False)
     selectors.add_argument("--rerun-failed", action="store_true")
     value_options = (
@@ -514,7 +514,8 @@ def ctest_rerun_arguments(arguments):
     config_args = [arg for config in settings.build_config for arg in ("-C", config)]
     index_only_selection = ["-U", "1", "-R", ".*", "-E", ".*"] if preset_args else []
     registry_args = [*preset_args, *config_args, *index_only_selection]
-    return [*remaining, *registry_args], registry_args
+    execution_args = [*remaining, *registry_args] if settings.rerun_failed else arguments
+    return execution_args, registry_args, settings.rerun_failed
 
 
 def test_references(root, symbol, graph):
@@ -522,7 +523,9 @@ def test_references(root, symbol, graph):
         raise ValueError("expected one C++ identifier")
     result = subprocess.run(["git", "grep", "--no-color", "--no-textconv", "--full-name", "--no-column",
                              "--no-heading", "--no-break", "--no-recurse-submodules", "-n", "-z", "-I",
-                             "-F", "-w", "-e", symbol, "--", ":(glob)core/**/tests/**/*.cpp"],
+                             "-F", "-w", "-e", symbol, "--",
+                             ":(glob)core/**/tests/**/*.cpp", ":(glob)core/**/tests/**/*.hpp",
+                             ":(glob)core/**/tests/**/*.h", ":(glob)core/**/tests/**/*.c"],
                             cwd=root, capture_output=True)
     if result.returncode not in (0, 1) or result.stderr:
         raise ValueError(result.stderr.decode("utf-8", "replace").strip() or f"git grep failed ({result.returncode})")
@@ -547,7 +550,7 @@ def test_references(root, symbol, graph):
     return {"symbol": symbol, "references": [
         {"path": path, "lines": lines[path], "executables": matches[path] if graph is not None else None}
         for path in sorted(lines)],
-        "limits": "Text matches in tracked core/**/tests/**/*.cpp include comments and strings. "
+        "limits": "Text matches in tracked core/**/tests/**/*.{c,cpp,h,hpp} include comments and strings. "
                   "Saved executable inputs do not establish execution or behavioral coverage."}
 
 
@@ -619,11 +622,7 @@ def main(argv=None):
             parser.error(f"ctest not found: {command[0]}")
         if selection is None:
             return subprocess.run([*command, "--no-tests=error", *args.arguments]).returncode
-        arguments = args.arguments
-        rerun_failed = "--rerun-failed" in arguments
-        registry_args = []
-        if rerun_failed:
-            arguments, registry_args = ctest_rerun_arguments(arguments)
+        arguments, registry_args, rerun_failed = ctest_arguments(args.arguments)
         indices = CTEST_INDEX_PREFIX + ",".join(selection)
         with ctest_index_file(indices) as index_file:
             if selection:
