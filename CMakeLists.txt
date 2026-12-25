@@ -728,9 +728,16 @@ if(BUILD_TESTING)
         add_test(NAME conventions_doc_anchors COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_doc_anchors.py --shard 0/4)
         set_tests_properties(conventions_doc_anchors PROPERTIES TIMEOUT 20)
-        add_test(NAME conventions_unknown_nids COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_unknown_nids.py)
-        set_tests_properties(conventions_unknown_nids PROPERTIES TIMEOUT 20)
+        foreach(shard RANGE 0 3)
+            if(shard EQUAL 0)
+                set(conventions_unknown_nids_test_name conventions_unknown_nids)
+            else()
+                set(conventions_unknown_nids_test_name conventions_unknown_nids_shard_${shard})
+            endif()
+            add_test(NAME ${conventions_unknown_nids_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_unknown_nids.py --shard ${shard}/4)
+            set_tests_properties(${conventions_unknown_nids_test_name} PROPERTIES TIMEOUT 20)
+        endforeach()
         add_test(NAME conventions_duplicate_nids COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_duplicate_nids.py)
         set_tests_properties(conventions_duplicate_nids PROPERTIES TIMEOUT 20)
