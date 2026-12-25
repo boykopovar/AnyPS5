@@ -113,19 +113,27 @@ struct NamedRange {
  std::string name;
 };
 
-std::mutex g_rangeNameLock;
-std::map<uintptr_t, NamedRange> g_rangeNames;
+struct RangeNameState {
+ std::mutex lock;
+ std::map<uintptr_t, NamedRange> names;
+};
+
+RangeNameState& RangeNames() {
+ static auto* state = new RangeNameState;
+ return *state;
+}
 
 void EraseRangeNames(uintptr_t start, uintptr_t end) {
- auto it = g_rangeNames.lower_bound(start);
- if (it != g_rangeNames.begin() && std::prev(it)->second.end > start) --it;
- while (it != g_rangeNames.end() && it->first < end) {
-  if (it->second.end > end) g_rangeNames.emplace(end, NamedRange{it->second.end, it->second.name});
+ auto& names = RangeNames().names;
+ auto it = names.lower_bound(start);
+ if (it != names.begin() && std::prev(it)->second.end > start) --it;
+ while (it != names.end() && it->first < end) {
+  if (it->second.end > end) names.emplace(end, NamedRange{it->second.end, it->second.name});
   if (it->first < start) {
    it->second.end = start;
    ++it;
   } else {
-   it = g_rangeNames.erase(it);
+   it = names.erase(it);
   }
  }
 }
@@ -160,9 +168,9 @@ int NameVirtualRange(const void* addr, uint64_t len, std::string name) {
  const auto start = reinterpret_cast<uintptr_t>(addr);
  if (!addr || len == 0 || len > UINTPTR_MAX - start) return SCE_KERNEL_ERROR_EINVAL;
  GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
- std::lock_guard lock(g_rangeNameLock);
+ std::lock_guard lock(RangeNames().lock);
  EraseRangeNames(start, start + len);
- g_rangeNames.emplace(start, NamedRange{start + len, std::move(name)});
+ RangeNames().names.emplace(start, NamedRange{start + len, std::move(name)});
  return 0;
 }
 
@@ -186,9 +194,9 @@ static int WriteMapSlot(void** addr, void* mapped) {
 }
 
 void ApplyRangeName(uintptr_t address, VirtualQueryInfo* info) {
- std::lock_guard lock(g_rangeNameLock);
- auto next = g_rangeNames.upper_bound(address);
- if (next != g_rangeNames.begin()) {
+ std::lock_guard lock(RangeNames().lock);
+ auto next = RangeNames().names.upper_bound(address);
+ if (next != RangeNames().names.begin()) {
   const auto containing = std::prev(next);
   if (address < containing->second.end) {
    info->start = std::max<uintptr_t>(info->start, containing->first);
@@ -198,7 +206,7 @@ void ApplyRangeName(uintptr_t address, VirtualQueryInfo* info) {
   }
   info->start = std::max<uintptr_t>(info->start, containing->second.end);
  }
- if (next != g_rangeNames.end()) info->end = std::min<uintptr_t>(info->end, next->first);
+ if (next != RangeNames().names.end()) info->end = std::min<uintptr_t>(info->end, next->first);
 }
 
 void ReleaseClaimedDirectMemory(int64_t start, size_t len) {
@@ -321,7 +329,7 @@ void ReleaseFlexibleMappingRange(std::uintptr_t address, size_t len) {
 }
 
 void DropRangeNames(std::uintptr_t address, size_t len) {
- std::lock_guard lock(g_rangeNameLock);
+ std::lock_guard lock(RangeNames().lock);
  EraseRangeNames(address, address + len);
 }
 
@@ -440,10 +448,10 @@ int APS5_VABI sceKernelMapDirectMemory(void** addr, size_t len, int prot, int fl
 int APS5_VABI sceKernelMapDirectMemory2(void** addr, size_t len, int type, int prot, int flags, int64_t direct_memory_start, size_t alignment) {
  if (UndefinedProtection(prot)) return SCE_KERNEL_ERROR_EINVAL;
  if (static_cast<unsigned>(flags) >= 0x1000000u || (alignment & ((alignment - 1) | 0x3fff)) != 0 || std::bit_width(std::max<size_t>(alignment, 0x4000)) - 1 > 30) return SCE_KERNEL_ERROR_EINVAL;
- (void)type;
+ if (type < KeepMemoryType) return SCE_KERNEL_ERROR_EINVAL;
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr, hint)) return error;
- const int result = DoMapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment);
+ const int result = DoMapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment, type);
  if (result != 0) return result;
  _releaseFlexible(reinterpret_cast<uintptr_t>(hint), len);
  return WriteMapSlot(addr, hint);
@@ -512,7 +520,7 @@ int APS5_VABI sceKernelMunmap(uint64_t vaddr, size_t len) {
  if (result == 0) {
   _releaseFlexible(static_cast<uintptr_t>(vaddr), len);
   ForgetLockedRange(static_cast<uintptr_t>(vaddr), end);
-  std::lock_guard lock(g_rangeNameLock);
+  std::lock_guard lock(RangeNames().lock);
   EraseRangeNames(static_cast<uintptr_t>(vaddr), end);
  }
  return result;
@@ -559,6 +567,12 @@ int APS5_VABI sceKernelReserveVirtualRange(void** addr, size_t len, int flags, s
  return WriteMapSlot(addr, hint);
 }
 
+static bool OnThreadStack(std::uintptr_t address) {
+ std::uintptr_t start = 0;
+ std::uintptr_t end = 0;
+ return GuestThreadStack(address, &start, &end);
+}
+
 static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info) {
  memset(info, 0, sizeof(VirtualQueryInfo));
  const auto address = reinterpret_cast<uintptr_t>(addr);
@@ -590,13 +604,14 @@ static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info
   info->is_direct = direct ? 1u : 0u;
   const bool pooled = GuestPoolCommit(std::max<uintptr_t>(address, info->start));
   info->is_pooled = pooled ? 1u : 0u;
-  info->is_flexible = !direct && !pooled && best->releasable ? 1u : 0u;
+  info->is_flexible = direct || pooled ? 0u : 1u;
   if (direct) {
    info->start = std::max(info->start, directStart);
    info->end = std::min(info->end, directEnd);
    info->memory_type = memoryType;
   }
-  info->is_committed = direct || pooled ? 1u : 0u;
+  info->is_committed = 1;
+  info->is_stack = !direct && OnThreadStack(std::max<uintptr_t>(address, info->start)) ? 1u : 0u;
   ApplyRangeName(std::max<uintptr_t>(address, info->start), info);
   if (direct) info->offset = physicalOffset + info->start - directStart;
   return 0;
@@ -655,6 +670,8 @@ static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info
  #endif
  info->protection = 1 | (writable ? 2 : 0) | (executable ? 4 : 0);
  info->is_flexible = 1;
+ info->is_committed = 1;
+ info->is_stack = OnThreadStack(address) ? 1u : 0u;
  ApplyRangeName(std::max<uintptr_t>(address, info->start), info);
  return 0;
 }
@@ -774,13 +791,13 @@ int APS5_VABI sceKernelClearVirtualRangeName(const void* addr, uint64_t len) {
  if (!RangeNameBoundsValid(start, len)) return SCE_KERNEL_ERROR_EINVAL;
  if (len == 0) return 0;
  GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
- std::lock_guard lock(g_rangeNameLock);
+ std::lock_guard lock(RangeNames().lock);
  EraseRangeNames(start, start + len);
  return 0;
 }
 
 int APS5_VABI sceKernelGetPageTableStats(int* cpu_total, int* cpu_available, int* gpu_total, int* gpu_available) {
- if (!cpu_total || !cpu_available || !gpu_total || !gpu_available) return SCE_KERNEL_ERROR_EFAULT;
+ if (!cpu_total || !cpu_available || !gpu_total || !gpu_available) GuestFault_nid_no_patch(__func__);
  constexpr std::uint64_t PageTableGranularity = 2ULL * 1024 * 1024;
  constexpr std::uint64_t PageTablePoolEntries = 8192;
  std::uint64_t cpuUsed = 0;
@@ -793,7 +810,7 @@ int APS5_VABI sceKernelGetPageTableStats(int* cpu_total, int* cpu_available, int
      !GuestCopyOut_nid_no_patch(gpu_total, &total, sizeof(total)) ||
      !GuestCopyOut_nid_no_patch(cpu_available, &cpuAvail, sizeof(cpuAvail)) ||
      !GuestCopyOut_nid_no_patch(gpu_available, &gpuAvail, sizeof(gpuAvail)))
-  return SCE_KERNEL_ERROR_EFAULT;
+  GuestFault_nid_no_patch(__func__);
  return 0;
 }
 

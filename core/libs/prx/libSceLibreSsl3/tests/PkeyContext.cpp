@@ -1686,6 +1686,12 @@ LibreSsl3EvpPkey* NewEcPkey(EcKey* ecKey) {
     return key;
 }
 
+void EcPropertyQueries() {
+    auto* key = NewEcPkey(EC_KEY_new_by_curve_name_nid_postfix(708));
+    Require(EVP_PKEY_bits_nid_postfix(key) == 161);
+    ReleaseKey(key);
+}
+
 void EcdhDerivation() {
     constexpr int P256 = 415;
     constexpr int P384 = 715;
@@ -2942,6 +2948,7 @@ int main() {
     DigestSignInitWithoutDigest();
     DigestFinalWithoutDigestMethod();
     EcdhDerivation();
+    EcPropertyQueries();
     EcKeyComparison();
     GuestOutputLengths();
     DigestVerifyRsa();

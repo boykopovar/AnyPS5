@@ -5,6 +5,7 @@
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
 #include "SpirvBackend/SpirvFlowEmitter.hpp"
 #include "SpirvBackend/SpirvBda.hpp"
+#include "SpirvBackend/SpirvMemory/SpirvBufferAccess.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvFormatConvert.hpp"
 #include <cmath>
 #include <spirv/unified1/GLSL.std.450.h>
@@ -2054,9 +2055,7 @@ void EmitProgram(SpirvEmitterState& state) {
         const auto* workgroup = ShaderWorkgroupInput(state);
         if (workgroup == nullptr) FailEmit("ordered shared atomic needs a compute workgroup");
         orderedScratchDwords = OrderedLdsScratchDwords(*workgroup, program.WaveSize(), state.hostSubgroupSize, state.laneCount, state.requirements.computeDerivatives, state.spannedWave, true, program.Resources().stage);
-        const auto array = state.module.Type(spv::OpTypeArray, TypeU32(state), ConstantU32(state, orderedScratchDwords));
-        state.condxchgScratchVariable = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassWorkgroup, array), spv::StorageClassWorkgroup);
-        state.module.AddName(state.condxchgScratchVariable, "condxchg_order");
+        state.condxchgScratchVariable = DefineWorkgroupU32Array(state, "condxchg_order", orderedScratchDwords);
     }
     DefineGetBdaPointer(state);
     DefineBindlessFunctions(state);
@@ -2159,8 +2158,7 @@ void EmitProgram(SpirvEmitterState& state) {
             state.module.AddFunction(spv::OpLoopMerge, merge, cont, spv::LoopControlMaskNone);
             state.module.AddFunction(spv::OpBranchConditional, more, body, merge);
             EmitLabel(state, body);
-            const auto pointer = state.module.AllocateId();
-            state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, state.condxchgScratchVariable, index);
+            const auto pointer = EmitWorkgroupU32ElementPointer(state, state.condxchgScratchVariable, index);
             state.module.AddFunction(spv::OpStore, pointer, ConstantU32(state, 0u));
             state.module.AddFunction(spv::OpBranch, cont);
             EmitLabel(state, cont);

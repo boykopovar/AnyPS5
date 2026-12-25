@@ -867,13 +867,25 @@ bool RunMultisampleColorRefusal(AgcDriver::VulkanDevice& device, const GuestBloc
         ~Cleanup() { device.WaitIdle(); AgcDriver::Graphics::ClearMultisampleTargets(device.Device()); }
     } cleanup{device};
     const auto result = CompileTableOverPlane(device, block);
-    const auto target = MultisampleColorOver(block);
+    auto target = MultisampleColorOver(block);
     const auto draw = [&] {
         Require(AgcDriver::Graphics::MultisampleTargetView(context, target) != VK_NULL_HANDLE, "image table reuse: the multisample target over an entry has no view");
         device.SubmitRecorded(true);
         device.WaitIdle();
     };
     ExpectLive(device, block, result, "before a multisample target took it");
+    draw();
+    const auto fill = std::bit_cast<std::uint32_t>(FilledDepth);
+    Require(AgcDriver::Graphics::MultisampledColorFillAbsorbs(address, MultisamplePlaneBytes, fill), "image table reuse: the multisample target over an entry did not take a fill of its memory");
+    AgcDriver::Graphics::NoteColorMetadataFill(address, MultisamplePlaneBytes, fill);
+    draw();
+    ExpectLive(device, block, result, "after a multisample target over it was cleared on the host");
+    Require(block.Texels(RetakenEntry)[0] == FilledDepth, "image table reuse: reading the entry did not publish the multisample target over it");
+    AgcDriver::Graphics::ClearMultisampleTargets(context.device);
+    for (std::uint32_t texture = 0; texture < MultisamplePlaneBytes / TextureBytes; ++texture) Fill(block, texture, 0.625f);
+    device.BindlessPresentWait();
+    ExpectLive(device, block, result, "after the published multisample target went away");
+    target.tileMode = AgcDriver::Graphics::ColorTileMode::Z64KBX;
     draw();
     ExpectRetried(device, block, result, "after a multisample target took the memory of a kept entry", "after the guest wrote a texture over the multisample target", [&] {
         for (std::uint32_t texture = 0; texture < MultisamplePlaneBytes / TextureBytes; ++texture) Fill(block, texture, 0.375f);
@@ -1064,7 +1076,10 @@ bool RunRetiringTableLookup(AgcDriver::VulkanDevice& device, const GuestBlock& b
             while (!GuestAllocations::GuestAllocationsRetiring_nid_no_patch() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
             retiring = GuestAllocations::GuestAllocationsRetiring_nid_no_patch();
             const auto start = AgcDriver::Graphics::ImageTableReuses();
-            if (retiring) sampled = Dispatch(device, result, 9);
+            if (retiring) {
+                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                sampled = Dispatch(device, result, 9);
+            }
             during = Since(start);
         } catch (...) {
             failure = std::current_exception();

@@ -325,7 +325,7 @@ class CtestSkipPolicyTests(unittest.TestCase):
 
     def test_library_oracle_without_its_measurements_is_expected_in_both_jobs(self):
         offline = "skipped, the libc measurements are not cached and could not be downloaded: <urlopen error timed out>"
-        cases = (("library_oracle_libc", offline, 0), ("library_oracle", offline, 1), ("other", offline, 1),
+        cases = (("library_oracle_libc", offline, 0), ("library_oracle_kernelx", offline.replace("libc", "kernelx"), 0), ("library_oracle", offline, 1), ("other", offline, 1),
                  ("library_oracle_libc", "skipped, another reason", 1), ("library_oracle_libc", offline + "\nskipped, another reason", 1))
         for job in ("linux", "windows"):
             for name, reason, code in cases:
