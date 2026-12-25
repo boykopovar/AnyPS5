@@ -23,7 +23,8 @@ static_assert(sizeof(Header) == 32);
 constexpr std::streamoff MaxJournalBytes = 1024ll * 1024 * 1024;
 
 void StageJournal(std::istream& input, const Header& header, std::streamoff size, const std::filesystem::path& directory) {
-    const auto staging = directory / "pipelines.journal.tmp";
+    const auto name = ShaderRecompiler::ShaderDiskCache::PipelineJournalName();
+    const auto staging = directory / (name + ".tmp");
     try {
         std::ofstream output(staging, std::ios::binary);
         if (!output.write(reinterpret_cast<const char*>(&header), sizeof(header))) throw std::runtime_error("could not write staged journal");
@@ -37,7 +38,7 @@ void StageJournal(std::istream& input, const Header& header, std::streamoff size
         if (input.peek() != std::char_traits<char>::eof() || !input.eof() || input.bad()) throw std::runtime_error("journal size changed or read failed");
         output.close();
         if (!output) throw std::runtime_error("could not write staged journal");
-        std::filesystem::rename(staging, directory / "pipelines.journal");
+        std::filesystem::rename(staging, directory / name);
     } catch (...) {
         std::error_code error;
         std::filesystem::remove(staging, error);
@@ -71,6 +72,7 @@ const char* ReplayStatusName(AgcDriver::Graphics::ComputePipelineReplayStatus st
     case AgcDriver::Graphics::ComputePipelineReplayStatus::Present: return "present";
     case AgcDriver::Graphics::ComputePipelineReplayStatus::MemoryRefused: return "memory_refused";
     case AgcDriver::Graphics::ComputePipelineReplayStatus::Cancelled: return "cancelled";
+    case AgcDriver::Graphics::ComputePipelineReplayStatus::Skipped: return "skipped";
     }
     return "unknown";
 }

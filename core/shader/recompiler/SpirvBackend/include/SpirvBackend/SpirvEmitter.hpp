@@ -64,8 +64,11 @@ struct SpirvTargetOptions {
     bool narrowReadFirstLaneExchange = true;
     bool narrowWaveExchange = true;
     bool bindlessImages = false;
+    bool bindlessFragmentSubgroups = true;
     bool twoLaneSpanReadInline = false;
     bool allowBdaLookupUnroll = false;
+    bool inlineNanRepairs = false;
+    bool sharedInt64Atomics = false;
 };
 
 struct SpirvEmitInfo {
