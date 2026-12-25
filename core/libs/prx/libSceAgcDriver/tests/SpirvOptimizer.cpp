@@ -1209,6 +1209,29 @@ void testValidatedInputSkipsOnlyThePreCheck() {
             }
             check(rejected, "the validated-input flag let invalid SPIR-V through optimization");
         }
+        const std::string brokenSource =
+            "OpCapability Shader\nOpMemoryModel Logical GLSL450\nOpEntryPoint GLCompute %main \"main\"\n"
+            "OpExecutionMode %main LocalSize 1 1 1\nOpDecorate %v DescriptorSet 0\nOpDecorate %v Binding 0\n"
+            "OpMemberDecorate %s 0 Offset 0\nOpDecorate %s Block\n%void = OpTypeVoid\n%fn = OpTypeFunction %void\n"
+            "%u = OpTypeInt 32 0\n%z = OpConstant %u 0\n%s = OpTypeStruct %u\n%ps = OpTypePointer StorageBuffer %s\n"
+            "%pu = OpTypePointer StorageBuffer %u\n%main = OpFunction %void None %fn\n%l = OpLabel\n"
+            "%p = OpAccessChain %pu %v %z\nOpStore %p %z\nOpReturn\nOpFunctionEnd\n";
+        const auto broken = assemble(brokenSource);
+        check(!validator.Validate(broken), "the broken-module fixture validates");
+        bool rejectedFinal = false;
+        try {
+            static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(broken, Vulkan11, Spirv13, false, false));
+        } catch (const std::exception&) {
+            rejectedFinal = true;
+        }
+        check(rejectedFinal, "the final-step call accepted a broken module");
+        bool passedThroughUnvalidated = false;
+        try {
+            const auto trustedOut = ShaderRecompiler::ValidateAndOptimizeSpirv(broken, Vulkan11, Spirv13, false, false, false, true);
+            passedThroughUnvalidated = trustedOut == broken && !validator.Validate(trustedOut);
+        } catch (const std::exception&) {
+        }
+        check(passedThroughUnvalidated, "the validated-input none-optimization path did not pass the broken module through unvalidated");
     } catch (const std::exception& error) {
         check(false, std::string("validated-input flag: ") + error.what());
     }
