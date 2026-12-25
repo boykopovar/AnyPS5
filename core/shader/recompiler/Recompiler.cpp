@@ -1839,7 +1839,7 @@ std::string SpecializationConstantName(std::uint32_t id) {
         {MipCountBase, "mip-count", false}, {StoreQuantizeBase, "store-quantize", false}, {DescriptorIndexBase, "descriptor-index", false}, {CompareBase, "compare", false},
         {UnnormalizedBaseLevelBase, "unnormalized-base-level", false}, {MinLodBase, "min-lod", false}, {GatherLodBase, "gather-lod", false}, {GatherImageMinLodBase, "gather-image-min-lod", false},
         {FmaskFormatBase, "fmask-format", false}, {VolumeGatherBase, "volume-gather", false}, {GatherImageShapeBase, "gather-image-shape", false}, {StorageReadBase, "storage-read", false}, {GatherBorderBase, "gather-border", false},
-        {FoldOffsetBase, "fold-offset", false}, {MirrorUnnormalizedBase, "mirror-unnormalized", false}, {SamplerLodBiasBase, "sampler-lod-bias", false}, {GatherLodBiasBase, "gather-lod-bias", false},
+        {FoldOffsetBase, "fold-offset", false}, {MirrorUnnormalizedBase, "mirror-unnormalized", false}, {SamplerLodBiasBase, "sampler-lod-bias", false}, {GatherLodBiasBase, "gather-lod-bias", false}, {PackedGatherClampBase, "packed-gather-clamp", false},
         {ImageComponentBase, "image-component", false}, {NormalizedImageBase, "normalized-image", false}, {D16TowardZeroBase, "d16-toward-zero", false}};
     static_assert(std::ranges::is_sorted(ranges, {}, &Range::first));
     static constexpr const char* bufferWords[] = {"word1", "word3", "tail", "misalignment"};
@@ -3553,7 +3553,7 @@ std::shared_ptr<const RecompileResult> RegistrationResult(const RecompileRequest
     if (handle.artifact == nullptr || !MatchesPreparedShader(request, handle)) throw std::runtime_error("ShaderRecompiler: prepared artifact does not match the static ABI");
     if (!request.target.registrationModules || !handle.artifact->artifact.registrationModule) return nullptr;
     const auto& info = handle.artifact->info.info;
-    if (std::ranges::any_of(info.buffers, [](const BufferResource& buffer) { return buffer.descriptorFormatted; }) || std::ranges::any_of(info.samplers, [](const SamplerResource& sampler) { return FoldsTexelOffsets(sampler) || (sampler.uses & SamplerUseGatherLod) != 0u; })) return nullptr;
+    if (std::ranges::any_of(info.buffers, [](const BufferResource& buffer) { return buffer.descriptorFormatted; }) || std::ranges::any_of(info.samplers, [](const SamplerResource& sampler) { return FoldsTexelOffsets(sampler) || (sampler.uses & (SamplerUseGatherLod | SamplerUsePackedGather)) != 0u; })) return nullptr;
     validateCompressedSIntExportsUnlocked(*handle.source, request);
     ResourceSnapshot snapshot;
     snapshot.buffers.assign(info.buffers.size(), {{}, 4u});

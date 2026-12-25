@@ -75,6 +75,8 @@ inline constexpr std::uint32_t StorageReadBase = 58560u;
 inline constexpr std::uint32_t HalfBorderUnnormalizedBase = 59968u;
 inline constexpr std::uint32_t UnnormalizedScaledBase = 60096u;
 inline constexpr std::uint32_t GatherBorderBase = 59328u;
+inline constexpr std::uint32_t PackedGatherClampBase = 60224u;
+inline constexpr std::uint32_t PackedGatherClampToEdge = 0x92u;
 
 inline constexpr std::uint32_t DescriptorIndex(std::uint32_t binding, std::uint32_t element) {
     return DescriptorIndexBase + binding * DescriptorIndexStride + element;
