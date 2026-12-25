@@ -244,7 +244,8 @@ class DebtSplitTests(unittest.TestCase):
         return (self.root / path).read_text(encoding="utf-8")
 
     def tool(self, command):
-        return subprocess.run([sys.executable, str(TOOL), command], cwd=self.root, capture_output=True, text=True, timeout=20)
+        return subprocess.run([sys.executable, str(TOOL), command], cwd=self.root, capture_output=True, text=True,
+                              encoding="utf-8", timeout=20)
 
     def split(self):
         directory, streams = os.getcwd(), (sys.stdout, sys.stderr)
@@ -260,6 +261,25 @@ class DebtSplitTests(unittest.TestCase):
     def commit(self, message):
         self.git("add", "-A")
         self.git("commit", "-qm", message)
+
+    def test_non_utf8_inputs_name_the_file(self):
+        (self.root / INDEX).write_bytes(b"\xff\xfe")
+        result = self.tool("split")
+        self.assertEqual(result.returncode, 2)
+        expected = str((self.root / INDEX).resolve()).replace("\\", "/").casefold()
+        self.assertIn(expected, result.stderr.replace("\\", "/").casefold())
+        self.assertIn("utf-8", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.write(INDEX, ORIGINAL)
+        debt = self.root / debt_split.debt_file("libSceA")
+        debt.parent.mkdir(parents=True, exist_ok=True)
+        debt.write_bytes(b"\xff\xfe")
+        result = self.tool("split")
+        self.assertEqual(result.returncode, 2)
+        expected = str(debt.resolve()).replace("\\", "/").casefold()
+        self.assertIn(expected, result.stderr.replace("\\", "/").casefold())
+        self.assertIn("utf-8", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_split_preserves_external_urls_and_rewrites_local_links(self):
         links = ["HTTPS://example.test/guide#intro", "//example.test/guide#intro",

@@ -285,6 +285,8 @@ static void MapUnmappedPages(void* addr, size_t len) {
 }
 #endif
 
+void UnmapRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t len);
+
 namespace {
 
 constexpr int GuestMapFixedFlag = 0x10;
@@ -702,30 +704,34 @@ void SplitPhysicalSpan(std::uint64_t at) {
     span->second.end = at;
 }
 
+std::map<std::uintptr_t, DirectMapping>::iterator RemoveMapping(std::map<std::uintptr_t, DirectMapping>::iterator mapping);
+
 std::map<std::uintptr_t, DirectMapping>::iterator InsertMapping(std::uintptr_t base, DirectMapping mapping) {
     const auto [inserted, added] = g_directMappings.emplace(base, std::move(mapping));
     if (!added) throw std::runtime_error("direct mapping inserted over a live one");
     const auto first = inserted->second.phys;
     const auto last = first + (inserted->second.end - base);
-    SplitPhysicalSpan(first);
-    SplitPhysicalSpan(last);
-    auto span = g_physicalSpans.lower_bound(first);
-    for (auto cursor = first; cursor < last; ++span) {
-        if (span == g_physicalSpans.end() || span->first > cursor) span = g_physicalSpans.emplace_hint(span, cursor, PhysicalSpan{span == g_physicalSpans.end() ? last : std::min(last, span->first), {}});
-        auto& bases = span->second.bases;
-        bases.insert(std::upper_bound(bases.begin(), bases.end(), base), base);
-        cursor = span->second.end;
+    try {
+        SplitPhysicalSpan(first);
+        SplitPhysicalSpan(last);
+        auto span = g_physicalSpans.lower_bound(first);
+        for (auto cursor = first; cursor < last; ++span) {
+            if (span == g_physicalSpans.end() || span->first > cursor) span = g_physicalSpans.emplace_hint(span, cursor, PhysicalSpan{span == g_physicalSpans.end() ? last : std::min(last, span->first), {}});
+            auto& bases = span->second.bases;
+            bases.insert(std::upper_bound(bases.begin(), bases.end(), base), base);
+            cursor = span->second.end;
+        }
+    } catch (...) {
+        RemoveMapping(inserted);
+        throw;
     }
     return inserted;
 }
 
-std::map<std::uintptr_t, DirectMapping>::iterator RemoveMapping(std::map<std::uintptr_t, DirectMapping>::iterator mapping) {
-    const auto base = mapping->first;
-    const auto first = mapping->second.phys;
-    const auto last = first + (mapping->second.end - base);
+void ForgetSpans(std::uintptr_t base, std::uint64_t first, std::uint64_t last) {
     for (auto span = g_physicalSpans.lower_bound(first); span != g_physicalSpans.end() && span->first < last;) {
         auto& bases = span->second.bases;
-        bases.erase(std::lower_bound(bases.begin(), bases.end(), base));
+        std::erase(bases, base);
         span = bases.empty() ? g_physicalSpans.erase(span) : std::next(span);
     }
     for (auto span = g_physicalSpans.lower_bound(first); span != g_physicalSpans.end() && span->first <= last;) {
@@ -739,6 +745,10 @@ std::map<std::uintptr_t, DirectMapping>::iterator RemoveMapping(std::map<std::ui
         }
         ++span;
     }
+}
+
+std::map<std::uintptr_t, DirectMapping>::iterator RemoveMapping(std::map<std::uintptr_t, DirectMapping>::iterator mapping) {
+    ForgetSpans(mapping->first, mapping->second.phys, mapping->second.phys + (mapping->second.end - mapping->first));
     return g_directMappings.erase(mapping);
 }
 
@@ -754,13 +764,17 @@ std::vector<std::uintptr_t> MappingsSharingPhys(std::uint64_t first, std::uint64
 void EraseMappings(std::uintptr_t start, std::uintptr_t end) {
     auto it = g_directMappings.lower_bound(start);
     if (it != g_directMappings.begin() && std::prev(it)->second.end > start) --it;
-    while (it != g_directMappings.end() && it->first < end) {
-        const auto base = it->first;
-        const auto mapping = it->second;
-        it = RemoveMapping(it);
-        if (base < start) InsertMapping(base, DirectMapping{start, mapping.phys, mapping.nativeProtection, mapping.backing});
-        if (mapping.end > end) it = InsertMapping(end, DirectMapping{mapping.end, mapping.phys + end - base, mapping.nativeProtection, mapping.backing});
+    if (it == g_directMappings.end() || it->first >= end) return;
+    const auto headPhys = it->second.phys + (start - it->first);
+    if (it->first < start) SplitPhysicalSpan(headPhys);
+    const auto& [lastBase, last] = *std::prev(g_directMappings.lower_bound(end));
+    if (last.end > end) InsertMapping(end, DirectMapping{last.end, last.phys + end - lastBase, last.nativeProtection, last.backing});
+    if (it->first < start) {
+        ForgetSpans(it->first, headPhys, it->second.phys + (it->second.end - it->first));
+        it->second.end = start;
+        ++it;
     }
+    while (it != g_directMappings.end() && it->first < end) it = RemoveMapping(it);
 }
 
 void SplitPhysicalBlock(std::uint64_t at) {
@@ -1101,13 +1115,23 @@ void RegisterSharedBacking() {
 }
 #endif
 
-void AddMapping(std::uintptr_t address, std::size_t len, std::uint64_t phys, int nativeProt, bool records = true) {
+void RequireMappable([[maybe_unused]] std::uintptr_t address, std::size_t len, std::uint64_t phys) {
     ValidatePhysicalRange(phys, len);
     RequireNotReleasing(phys, len);
-    if (records) EraseMappings(address, address + len);
 #ifdef __EMSCRIPTEN__
-    if (records && !MappingsSharingPhys(phys, phys + len).empty()) throw std::system_error(ENOTSUP, std::generic_category(), "WebAssembly memory cannot map one direct memory range at two addresses");
+    for (const auto base : MappingsSharingPhys(phys, phys + len)) {
+        const auto& mapping = g_directMappings.at(base);
+        const auto first = std::max(phys, mapping.phys);
+        const auto last = std::min(phys + len, mapping.phys + (mapping.end - base));
+        const auto view = base + (first - mapping.phys);
+        if (first < last && (view < address || view + (last - first) > address + len)) throw std::system_error(ENOTSUP, std::generic_category(), "WebAssembly memory cannot map one direct memory range at two addresses");
+    }
 #endif
+}
+
+void AddMapping(std::uintptr_t address, std::size_t len, std::uint64_t phys, int nativeProt, bool records = true) {
+    RequireMappable(address, len, phys);
+    if (records) EraseMappings(address, address + len);
     const auto last = phys + len;
     auto it = g_physBlocks.upper_bound(phys);
     --it;
@@ -1205,7 +1229,8 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
     Trace("remap fixed %p+0x%zx prot=0x%x phys=0x%llx", addr, len, prot, static_cast<long long>(physStart));
     const auto nativeProtection = LinuxProtFromSce(prot);
     const bool gpu = RegistersGpu(prot, zero);
-    mutation.Protect(addr, len, (prot & 3) != 0, (prot & 2) != 0, gpu, gpu && (prot & GuestProtGpuWrite) != 0, [&] {
+    bool replaced = false;
+    const auto replace = [&] {
         const auto address = reinterpret_cast<std::uintptr_t>(addr);
 #if defined(__linux__)
         ForgetFlexibleFiles(address, address + len);
@@ -1230,9 +1255,13 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
                 AddMapping(address, len, phys, nativeProtection, false);
                 return;
             }
+            RequireMappable(address, len, phys);
+            EraseMappings(address, address + len);
+            replaced = true;
             AddMapping(address, len, phys, nativeProtection);
         } else {
             EraseMappings(address, address + len);
+            replaced = true;
 #ifdef _WIN32
             if (zero) GuestArena::GuestArenaMapZero_nid_postfix(addr, len);
             else {
@@ -1256,8 +1285,15 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
 #endif
 #endif
         }
-    });
+    };
+    try {
+        mutation.Protect(addr, len, (prot & 3) != 0, (prot & 2) != 0, gpu, gpu && (prot & GuestProtGpuWrite) != 0, replace);
+    } catch (...) {
+        if (replaced) UnmapRegistered(mutation, addr, len);
+        throw;
+    }
     if (gpu) mutation.NoteGpuMapping(addr, len);
+    DropRangeNames(reinterpret_cast<std::uintptr_t>(addr), len);
     return true;
 }
 
@@ -1615,6 +1651,7 @@ void UnmapRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t le
     EraseReservations(addr, len);
     RecordProtection(addr, len, -1);
     SetSharedMapping(addr, len, false);
+    DropRangeNames(reinterpret_cast<std::uintptr_t>(addr), len);
 }
 
 void ClearFixedTarget(GuestAllocations::Mutation& mutation, void* addr, size_t len, int flags) {
@@ -1831,6 +1868,7 @@ int DoMapAnon(void** addr, size_t len, int prot, int flags, size_t alignment, bo
             }
             g_protections.swap(replacement);
             EraseSharedMappingsLocked(start, start + len);
+            DropRangeNames(start, len);
             result = 0;
             return true;
         });

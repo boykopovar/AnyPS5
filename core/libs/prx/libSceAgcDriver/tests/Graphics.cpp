@@ -1340,7 +1340,12 @@ void ShaderStageTests() {
         fast.context[0x2ab] = 4;
         fast.shader[0x8a] = 0x022c0245;
         fast.shader[0x8b] = 0x9002a;
-        const auto state = AgcDriver::Graphics::DecodeState(fast);
+        std::vector<AgcDriver::Graphics::RegisterRead> fastLog;
+        const auto state = [&] {
+            const AgcDriver::Graphics::RegisterReadLogScope logScope(&fastLog);
+            return AgcDriver::Graphics::DecodeState(fast);
+        }();
+        for (const auto read : fastLog) Require(AgcDriver::Graphics::DrawKeyCovers(read), "DrawKeyRegisters lacks a fast-launch register the decoder reads: " + std::to_string(read.offset));
         Require(state.stages.path == AgcDriver::Graphics::ShaderPath::Geometry && state.stages.vertexWaveSize == 32 && state.stages.mesh, "a fast-launch draw did not decode as wave32 geometry");
         const auto& mesh = *state.stages.mesh;
         Require(mesh.inputPrimitive == 1 && mesh.primitivesPerGroup == 1 && mesh.verticesPerGroup == 1 && mesh.maxVertices == 32 && mesh.maxPrimitives == 64 && mesh.threadsPerGroup == 64 && mesh.ldsSizeDwords == 128 && mesh.verticesPerPrimitive == 32, "a fast-launch subgroup did not decode as one point amplified by PRIM_AMP_FACTOR");
@@ -2784,16 +2789,19 @@ void Color565TargetTests() {
 void SingleChannelSwapBlendTests() {
     auto queue = makeState();
     for (const auto swap : {1u, 2u}) {
+        const std::array<float, 4> constants{float(swap + 1) / 8.0f, 0.25f, 0.375f, 0.5f};
         queue.context[0x31c] = (queue.context[0x31c] & ~((0x1fu << 2u) | (7u << 8u) | (3u << 11u))) | (1u << 2u) | (swap << 11u);
         queue.context[0x8e] = 0xfu;
         for (std::uint32_t i = 0; i < 4; ++i) queue.context[0x105 + i] = std::bit_cast<std::uint32_t>(float(i + 1) / 8.0f);
         queue.context[0x1e0] = (1u << 30u) | 13u;
-        Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == std::array<float, 4>{0.125f, 0.25f, 0.375f, 0.5f}, "a one-channel target with component swap did not keep the constant-colour blend registers");
+        Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == constants, "a one-channel target with component swap did not take its constant-colour blend constant from the exported channel");
         queue.context[0x1e0] = (1u << 30u) | (14u << 8u);
-        Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == std::array<float, 4>{0.125f, 0.25f, 0.375f, 0.5f}, "a one-channel target with component swap did not keep the destination constant-colour blend registers");
-        queue.context[0x1e0] = 0x6001000du;
+        Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == constants, "a one-channel target with component swap did not take its destination constant-colour blend constant from the exported channel");
         queue.context[0x105] = 0x7fc00000u;
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "non-finite register at DWORD 261");
+        Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == constants, "a one-channel target with component swap read the unused red blend constant");
+        queue.context[0x1e0] = 0x6001000du;
+        queue.context[0x105 + swap] = 0x7fc00000u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "non-finite register at DWORD " + std::to_string(0x105u + swap));
         for (std::uint32_t i = 0; i < 4; ++i) queue.context[0x105 + i] = 0x7fc00000u;
         queue.context[0x1e0] = 0x40000504u;
         Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == std::array<float, 4>{}, "non-constant blending on a swapped one-channel target read unused CB_BLEND registers");
@@ -4012,7 +4020,15 @@ void DepthBoundsBiasTests() {
     expectFailure([&] { polygonMode(0x48u); }, "different front and back polygon modes");
     expectFailure([&] { polygonMode(0x18u); }, "a reserved POLY_MODE");
     expectFailure([&] { polygonMode(0x68u); }, "a reserved polygon type");
-    expectFailure([&] { polygonMode(0x808u); }, "depth bias with a point or line polygon mode");
+    wireframe.context[0x280] = 0x80008u;
+    wireframe.context[0x281] = 0xffff0000u;
+    for (const auto mode : {0x01001808u, 0x01003808u}) {
+        wireframe.context[0x205] = mode;
+        state = AgcDriver::Graphics::DecodeState(wireframe);
+        Require(state.polygonMode == VK_POLYGON_MODE_POINT && state.depthBias && !state.depthBiasPerFace && state.depthBiasSlope == 2.0f && state.depthBiasConstant == 4.0f, "a point polygon mode lost the shared depth bias");
+    }
+    wireframe.context[0x2e3] = bits(8.0f);
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(wireframe); }, "per-face depth bias in point polygon mode");
     queue.context[0x280] = 0x100010u;
     expectFailure([&] { polygonMode(0x8u); }, "a point polygon mode with a point size other than one pixel");
     queue.context[0x280] = 0x80008u;
@@ -6859,6 +6875,10 @@ void AlphaToCoverageTargetTests(AgcDriver::QueueState queue) {
     for (const auto format : {1u, 2u, 3u, 4u, 5u, 9u, 10u, 11u, 12u, 14u}) {
         select(format, 4, 0);
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage into an unsigned integer MRT0 target");
+    }
+    for (const auto format : {11u, 14u}) {
+        select(format, 5, 0);
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage into a signed integer MRT0 target");
     }
     for (const auto swap : {0u, 1u, 2u, 3u}) {
         select(4, 5, swap);
@@ -14537,6 +14557,12 @@ void uintTargetTests() {
 
 void sintTargetTests() {
     using ShaderRecompiler::ColorExportPacking;
+    for (const auto& [format, vkFormat, bytes] : {std::tuple{11u, VK_FORMAT_R32G32_SINT, 8u}, std::tuple{14u, VK_FORMAT_R32G32B32A32_SINT, 16u}}) {
+        auto wide = makeState();
+        wide.context[0x31c] = (wide.context.at(0x31c) & ~0x1f7cu) | (format << 2u) | (5u << 8u);
+        const auto decoded = AgcDriver::Graphics::DecodeState(wide).color;
+        Require(decoded.format == vkFormat && decoded.elementBytes == bytes && decoded.packing == ColorExportPacking::Sint, "a two or four channel 32-bit SINT target did not get the signed integer export packing");
+    }
     auto queue = makeState();
     queue.context[0x31c] = (queue.context.at(0x31c) & ~0x1f7cu) | (4u << 2u) | (5u << 8u);
     queue.context[0x1e0] = 1u << 30u;
