@@ -5283,11 +5283,12 @@ std::uint64_t StorageTexture::writeBackWindows(std::span<const ImportSegment> se
     std::unique_ptr<CommandBatch> batch;
     VkCommandBuffer commands = VK_NULL_HANDLE;
     VkAccessFlags covered = 0;
+    VkPipelineStageFlags coveredStages = 0;
     auto timing = Recorder::NoTiming;
     if (recorder != nullptr) {
         recorder->FlushKeyStoresOverlapping(flushBegin, static_cast<std::size_t>(flushEnd - flushBegin));
         recorder->FlushStoresOverlapping(flushBegin, static_cast<std::size_t>(flushEnd - flushBegin));
-        commands = recorder->Commands(PassBreak::WriteBack, &covered);
+        commands = recorder->Commands(PassBreak::WriteBack, &covered, &coveredStages);
         timing = recorder->BeginGpuTiming(Recorder::CommandClass::StorageWriteBack);
         if (linear) recorder->Keep(linear, linear->Size());
         if (tiledScratch) recorder->Keep(tiledScratch, tiledScratch->Size());
@@ -5320,7 +5321,8 @@ std::uint64_t StorageTexture::writeBackWindows(std::span<const ImportSegment> se
         // The seeded units' import bytes (every earlier writer of them, host stores included)
         // precede the seed copies; the previous command's trailing barrier may have covered that.
         constexpr VkAccessFlags transferAccess = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-        if (recorder != nullptr && (covered & transferAccess) == transferAccess && Recorder::MergeBarriers()) {
+        const bool transferStageCovered = (coveredStages & (VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)) != 0;
+        if (recorder != nullptr && transferStageCovered && (covered & transferAccess) == transferAccess && Recorder::MergeBarriers()) {
             Recorder::CountMerged(Recorder::CommandClass::StorageWriteBack);
         } else {
             RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, transferAccess);
@@ -5347,7 +5349,7 @@ std::uint64_t StorageTexture::writeBackWindows(std::span<const ImportSegment> se
         toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         toRead.newLayout = VK_IMAGE_LAYOUT_GENERAL;
         const BarrierMask ready{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, importReady.srcAccessMask | toRead.srcAccessMask, importReady.dstAccessMask | toRead.dstAccessMask, toRead.oldLayout != toRead.newLayout, toRead.srcQueueFamilyIndex != toRead.dstQueueFamilyIndex};
-        const bool ordered = recorder != nullptr && seeds.empty() && padding.copies.empty() && holeCopies.empty() && Recorder::ElideCovered(Recorder::CommandClass::StorageWriteBack, ready, covered);
+        const bool ordered = recorder != nullptr && seeds.empty() && padding.copies.empty() && holeCopies.empty() && Recorder::ElideCovered(Recorder::CommandClass::StorageWriteBack, ready, covered, coveredStages);
         if (!ordered) context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &importReady, 0, nullptr, 1, &toRead);
         for (std::size_t i = 0; i < windows.size(); ++i) {
             const auto& window = windows[i];
@@ -5772,7 +5774,7 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count,
     if (countForFlip) {
         const auto flip = flipSerial.load(std::memory_order_relaxed);
         if (writes == 1u || flip != writtenFlip) {
-            writtenOccasionally = writes == 1u || flip - writtenFlip > OccasionalWriteFlips;
+            writtenOccasionally = writes == 1u || (guestBytes <= OccasionalStoreBytes && flip - writtenFlip > OccasionalWriteFlips);
             repeatedWriteThisFlip.store(false, std::memory_order_relaxed);
             writtenFlip = flip;
         } else {
@@ -7186,7 +7188,7 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
         if (trap) pending.labelSettled = settled;
 #endif
         for (auto* texture : pending.textures) {
-            if (texture->descriptor.tileMode == TextureTileMode::kLinear || texture->guestBytes <= SmallStoreBytes || texture->guestBytes > OccasionalStoreBytes) continue;
+            if (texture->descriptor.tileMode == TextureTileMode::kLinear || texture->guestBytes <= SmallStoreBytes || texture->guestBytes > FirstStoreBytes) continue;
             if (device != VK_NULL_HANDLE && texture->context.device != device) continue;
             const bool completionCandidate = completionLabel && texture->repeatedWriteThisFlip.load(std::memory_order_relaxed) && texture->hasTiledReadbackEdges();
             if (!texture->writtenOccasionally.load(std::memory_order_relaxed) && !completionCandidate) continue;
@@ -7196,13 +7198,27 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
 #endif
             const bool writtenOccasionally = texture->writtenOccasionally.exchange(false, std::memory_order_relaxed);
             if (!writtenOccasionally && !completionCandidate) continue;
-            if (writtenOccasionally) occasionalLabelStores.fetch_add(1, std::memory_order_relaxed);
             tiled.push_back({texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes), !writtenOccasionally});
         }
     }
     for (const auto& [address, bytes] : ranges) static_cast<void>(FlushPending(address, bytes, nullptr, reason));
+    const auto rearmRefused = [device](std::uint64_t address, std::size_t bytes) {
+        auto& pending = Pending();
+        std::lock_guard lock(pending.mutex);
+        bool rearmed = false;
+        for (auto* texture : pending.textures) {
+            if (texture->descriptor.baseAddress != address || texture->guestBytes != bytes || texture->descriptor.tileMode == TextureTileMode::kLinear) continue;
+            if ((device != VK_NULL_HANDLE && texture->context.device != device) || !texture->pendingUnitInside(address, bytes)) continue;
+            texture->writtenOccasionally.store(true, std::memory_order_relaxed);
+            rearmed = true;
+        }
+        return rearmed;
+    };
     for (const auto& [address, bytes, completionOnly] : tiled) {
-        if (FlushPending(address, bytes, nullptr, reason, PublishScope::Whole, nullptr, false, device) && completionOnly) {
+        const bool stored = FlushPending(address, bytes, nullptr, reason, PublishScope::Whole, nullptr, false, device);
+        if (!completionOnly) {
+            if (stored || !rearmRefused(address, bytes)) occasionalLabelStores.fetch_add(1, std::memory_order_relaxed);
+        } else if (stored) {
             completionLabelStores.fetch_add(1, std::memory_order_relaxed);
             CaptureTrace::Log("completion-label-storage flip=%llu image=%llx bytes=%zu", static_cast<unsigned long long>(FlipSerial()), static_cast<unsigned long long>(address), bytes);
         }
