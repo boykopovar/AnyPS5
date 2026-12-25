@@ -111,7 +111,7 @@ VkPolygonMode decodePolygonMode(const Registers& cx, std::uint32_t raster, const
     const auto type = frontDrawn ? front : back;
     if (type == 2) return VK_POLYGON_MODE_FILL;
     if (state.rectList) throw std::runtime_error("AGC graphics: " + zeroMessage(0x205, raster, "a point or line polygon mode on a rect list"));
-    if ((raster & 0x3800u) != 0 && (type != 1 || RasterPrimitiveOf(state) != ShaderRecompiler::RasterPrimitive::Triangle)) {
+    if ((raster & 0x3800u) != 0 && RasterPrimitiveOf(state) != ShaderRecompiler::RasterPrimitive::Triangle) {
         throw std::runtime_error("AGC graphics: " + zeroMessage(0x205, raster, "depth bias with a point or line polygon mode"));
     }
     if (type == 1) {
@@ -1272,6 +1272,7 @@ DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t numb
             if (swap != 0) return fail();
             if (number == floating) return {VK_FORMAT_R32G32_SFLOAT, 8};
             if (number == uint) return {VK_FORMAT_R32G32_UINT, 8};
+            if (number == sint) return {VK_FORMAT_R32G32_SINT, 8};
             return fail();
         case 12:
             if (number == floating) return {VK_FORMAT_R16G16B16A16_SFLOAT, 8, rgbaMapping};
@@ -1283,6 +1284,7 @@ DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t numb
             if (swap != 0) return fail();
             if (number == floating) return {VK_FORMAT_R32G32B32A32_SFLOAT, 16};
             if (number == uint) return {VK_FORMAT_R32G32B32A32_UINT, 16};
+            if (number == sint) return {VK_FORMAT_R32G32B32A32_SINT, 16};
             return fail();
         case 16:
             if ((swap != 0 && swap != 2) || number != unorm) return fail();
@@ -2191,8 +2193,9 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         result.depthBias = false;
         result.depthBiasPerFace = false;
     }
-    if (result.polygonMode == VK_POLYGON_MODE_LINE && result.depthBiasPerFace) {
-        throw std::runtime_error("AGC graphics: " + zeroMessage(0x205, raster, "per-face depth bias in line polygon mode"));
+    if (result.polygonMode != VK_POLYGON_MODE_FILL && result.depthBiasPerFace) {
+        const auto* mode = result.polygonMode == VK_POLYGON_MODE_LINE ? "per-face depth bias in line polygon mode" : "per-face depth bias in point polygon mode";
+        throw std::runtime_error("AGC graphics: " + zeroMessage(0x205, raster, mode));
     }
     APS5_LOG_OUT_DEBUG("Viewport x=%f y=%f w=%f h=%f minDepth=%f maxDepth=%f", result.viewport.x, result.viewport.y, result.viewport.width, result.viewport.height, result.viewport.minDepth, result.viewport.maxDepth);
     result.scissor = {{0, 0}, result.renderExtent};
@@ -2428,7 +2431,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         Require(format == 3u || format == 4u || format == 5u || format == 6u || format == 9u, "alpha-to-coverage needs an MRT0 export format with a floating-point alpha");
         Require(!result.ditheredAlphaToCoverage || format == 4u || format == 9u, "dithered alpha-to-coverage needs an FP16_ABGR or 32_ABGR export");
         Require(mrt0 == result.colors.end() || !UintPacked(mrt0->packing), "alpha-to-coverage into an unsigned integer MRT0 target is unsupported");
-        Require(mrt0 == result.colors.end() || mrt0->format != VK_FORMAT_R32_SINT, "alpha-to-coverage into a signed integer MRT0 target is unsupported");
+        Require(mrt0 == result.colors.end() || mrt0->packing != ShaderRecompiler::ColorExportPacking::Sint, "alpha-to-coverage into a signed integer MRT0 target is unsupported");
         Require(mrt0 == result.colors.end() || !WordPacked(mrt0->packing) || (mrt0->partialWriteMask == 0 && !mrt0->staged), "alpha-to-coverage with blending into or a partial write of a packed MRT0 target is not implemented");
     }
     APS5_LOG_OUT_DEBUG("DecodeState done colorTarget=%u render=%ux%u topology=%u", result.hasColorTarget ? 1u : 0u, result.renderExtent.width, result.renderExtent.height, static_cast<unsigned>(result.topology));
@@ -3341,9 +3344,10 @@ std::atomic<std::uint32_t>& RegisterReadLogsOpen() {
 }
 
 bool SplitsAlternateAlpha(const State& state) {
-    for (std::size_t index = 0; index < state.colors.size() && index < state.blends.size(); ++index) {
-        const auto& blend = state.blends[index];
-        if (state.colors[index].componentMapping != 0xecu || !blend.blendEnable) continue;
+    for (const auto& color : state.colors) {
+        if (color.componentMapping != 0xecu || color.exportIndex >= state.blends.size()) continue;
+        const auto& blend = state.blends[color.exportIndex];
+        if (!blend.blendEnable) continue;
         if (blend.srcColorBlendFactor != blend.srcAlphaBlendFactor || blend.dstColorBlendFactor != blend.dstAlphaBlendFactor || blend.colorBlendOp != blend.alphaBlendOp) return true;
     }
     return false;
