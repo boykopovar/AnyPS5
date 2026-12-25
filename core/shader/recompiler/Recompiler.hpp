@@ -416,6 +416,7 @@ struct SpirvTarget {
     bool tessellationEvaluationSubgroups = true;
     bool pixelWave32Subgroups = false;
     bool float16DenormPreserve = false;
+    bool coupledF16F64Denorms = false;
     bool spannedWaves = false;
     bool spannedAnySubgroup = false;
     bool windowSelects = false;
@@ -453,6 +454,7 @@ struct SpirvTarget {
     bool allowBdaLookupUnroll = false;
     bool meshAsCompute = false;
     bool inlineNanRepairs = false;
+    bool sharedInt64Atomics = false;
 };
 
 struct BindingLayout {
@@ -1226,6 +1228,7 @@ struct NanSpeculationStageStats {
 void NoteNanSpeculationProgram(std::uint32_t stage, bool speculated, bool declined);
 void NoteNanSpeculationFallback(std::uint32_t stage);
 void InjectNanSpeculationFailures(std::uint32_t count, bool includingExact);
+void InjectSpecializedModuleFault();
 
 class NanSpeculationRetryScope {
 public:

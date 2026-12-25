@@ -939,7 +939,11 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     const bool meshAsCompute = request.target.meshAsCompute;
     const bool heapOptions = request.target.bindlessImages || !request.target.bindlessFragmentSubgroups;
     const bool gcnOption = request.gcnGuestShaders.has_value();
-    writer.WriteU32(meshAsCompute ? MeshAsComputeRequestVersion : descriptorLimits ? DescriptorLimitsRequestVersion : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
+    const bool sharedInt64Atomics = request.target.sharedInt64Atomics;
+    const bool coupledDenorms = request.target.coupledF16F64Denorms;
+    const bool numberedForm = sharedInt64Atomics || coupledDenorms || meshAsCompute;
+    const auto version = meshAsCompute ? MeshAsComputeRequestVersion : coupledDenorms ? CoupledDenormsRequestVersion : sharedInt64Atomics ? SharedInt64AtomicsRequestVersion : descriptorLimits ? DescriptorLimitsRequestVersion : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u);
+    writer.WriteU32(version);
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -1007,18 +1011,23 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.float16HostNans);
     writer.WriteBool(request.target.meshInlineFunctions);
     writer.WriteBool(request.target.splitWaveGroups);
-    if (meshAsCompute || descriptorLimits || gcnOption) writer.WriteU8(!gcnOption ? 0u : *request.gcnGuestShaders ? 2u : 1u);
-    if (meshAsCompute || descriptorLimits || heapOptions) {
+    if (numberedForm || descriptorLimits || gcnOption) writer.WriteU8(!gcnOption ? 0u : *request.gcnGuestShaders ? 2u : 1u);
+    if (numberedForm || descriptorLimits || heapOptions) {
         writer.WriteBool(request.target.bindlessImages);
         writer.WriteBool(request.target.bindlessFragmentSubgroups);
     }
-    if (meshAsCompute) writer.WriteBool(descriptorLimits);
+    if (numberedForm) writer.WriteBool(descriptorLimits);
     if (descriptorLimits) {
         auto limits = *request.target.descriptorLimits;
         for (const auto* field : descriptorLimitFields(limits)) writer.WriteU32(*field);
         writer.WriteU64(limits.missingPlaceholderHeaps);
     }
-    if (meshAsCompute) writer.WriteBool(true);
+    if (numberedForm) writer.WriteBool(sharedInt64Atomics);
+    if (version == CoupledDenormsRequestVersion) writer.WriteBool(true);
+    if (version == MeshAsComputeRequestVersion) {
+        writer.WriteBool(coupledDenorms);
+        writer.WriteBool(true);
+    }
     if (request.graphics.has_value() && request.graphics->emulateBarycentrics) writer.WriteBool(true);
     return base64Encode(buffer);
 }
@@ -1037,7 +1046,8 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || (version > 69u && version != 74u && version != 82u && version != DescriptorLimitsRequestVersion && version != MeshAsComputeRequestVersion) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
+    const bool numberedForm = version == SharedInt64AtomicsRequestVersion || version == CoupledDenormsRequestVersion || version == MeshAsComputeRequestVersion;
+    if (version < 1u || (version > 69u && version != 74u && version != 82u && version != DescriptorLimitsRequestVersion && !numberedForm) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);
@@ -1132,22 +1142,28 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.target.meshInlineFunctions = reader.ReadBool();
     }
     if (version >= 68u) result.request.target.splitWaveGroups = reader.ReadBool();
-    if (version == 69u || version == 82u || version == DescriptorLimitsRequestVersion || version == MeshAsComputeRequestVersion) {
+    if (version == 69u || version == 82u || version == DescriptorLimitsRequestVersion || numberedForm) {
         const auto gcnGuestShaders = reader.ReadU8();
         if (gcnGuestShaders > 2u) throw std::runtime_error("RequestSerializer: invalid gcnGuestShaders value");
         if (gcnGuestShaders != 0u) result.request.gcnGuestShaders = gcnGuestShaders == 2u;
     }
-    if (version == 74u || version == 82u || version == DescriptorLimitsRequestVersion || version == MeshAsComputeRequestVersion) {
+    if (version == 74u || version == 82u || version == DescriptorLimitsRequestVersion || numberedForm) {
         result.request.target.bindlessImages = reader.ReadBool();
         result.request.target.bindlessFragmentSubgroups = reader.ReadBool();
     }
-    if (version == DescriptorLimitsRequestVersion || (version == MeshAsComputeRequestVersion && reader.ReadBool())) {
+    if (version == DescriptorLimitsRequestVersion || (numberedForm && reader.ReadBool())) {
         DescriptorTargetLimits limits;
         for (auto* field : descriptorLimitFields(limits)) *field = reader.ReadU32();
         limits.missingPlaceholderHeaps = reader.ReadU64();
         result.request.target.descriptorLimits = limits;
     }
+    if (numberedForm) result.request.target.sharedInt64Atomics = reader.ReadBool();
+    if (version == CoupledDenormsRequestVersion) {
+        if (!reader.ReadBool()) throw std::runtime_error("RequestSerializer: a written coupled denormals flag is clear");
+        result.request.target.coupledF16F64Denorms = true;
+    }
     if (version == MeshAsComputeRequestVersion) {
+        result.request.target.coupledF16F64Denorms = reader.ReadBool();
         if (!reader.ReadBool()) throw std::runtime_error("RequestSerializer: a written mesh as compute flag is clear");
         result.request.target.meshAsCompute = true;
     }
