@@ -1071,6 +1071,7 @@ void verifyKeySensitivity() {
     changes("the check of spanned waves kept past an OpUnreachable", [](SampleRequest& sample) { sample.request.target.spannedUnreachableVerify = true; });
     changes("inlined span reads in two-lane modules", [](SampleRequest& sample) { sample.request.target.twoLaneSpanReadInline = true; });
     changes("unrolled address lookup exits", [](SampleRequest& sample) { sample.request.target.allowBdaLookupUnroll = true; });
+    changes("NaN repairs kept inline", [](SampleRequest& sample) { sample.request.target.inlineNanRepairs = true; });
     changes("per-request GCN decoding enabled", [](SampleRequest& sample) { sample.request.gcnGuestShaders = true; });
     changes("the workgroup size limit", [](SampleRequest& sample) { sample.request.target.maxWorkgroupSize[2] = 128; });
     changes("the invocation limit", [](SampleRequest& sample) { sample.request.target.maxWorkgroupInvocations = 512; });
@@ -2041,6 +2042,147 @@ std::vector<std::uint32_t> VertexFetchWords(std::uint32_t stride, std::uint32_t 
         std::copy(shift.begin(), shift.end(), words.begin() + 4);
     }
     return words;
+}
+
+struct ModuleFacts {
+    std::set<std::uint32_t> specIds;
+    std::uint32_t atomics = 0;
+    std::uint32_t dataStores = 0;
+    std::uint32_t dataSelects = 0;
+};
+
+constexpr std::uint32_t AtomicData = 0x11110000u;
+
+ModuleFacts FactsOf(std::span<const std::uint32_t> spirv) {
+    ModuleFacts facts;
+    std::set<std::uint32_t> data;
+    for (std::size_t cursor = 5; cursor < spirv.size();) {
+        const auto count = spirv[cursor] >> 16u;
+        require(count != 0u && count <= spirv.size() - cursor, "invalid instruction in an image atomic module");
+        const auto op = spirv[cursor] & 0xffffu;
+        if (op == spv::OpDecorate && count >= 4u && spirv[cursor + 2u] == spv::DecorationSpecId) facts.specIds.insert(spirv[cursor + 3u]);
+        if (op == spv::OpAtomicIAdd) ++facts.atomics;
+        if (op == spv::OpConstant && spirv[cursor + 3u] == AtomicData) data.insert(spirv[cursor + 2u]);
+        if (op == spv::OpPhi && data.contains(spirv[cursor + 3u])) data.insert(spirv[cursor + 2u]);
+        if (op == spv::OpSelect && data.contains(spirv[cursor + 4u])) ++facts.dataSelects;
+        if (op == spv::OpStore && data.contains(spirv[cursor + 2u])) ++facts.dataStores;
+        cursor += count;
+    }
+    return facts;
+}
+
+constexpr std::uint32_t AtomicImageFormat = 20u;
+
+std::array<std::uint32_t, 8> AtomicImageWords(std::uint32_t type) {
+    return {0x00200000u, (AtomicImageFormat << 20u) | (3u << 30u), 3u << 14u, 0xfacu | (type << 28u), 0u, 0u, 0u, 0u};
+}
+
+void verifyIgnoredAtomicPlan() {
+    constexpr auto constant = PipelineSpecialization::ImageComponentBase + 1u;
+    ShaderInfo info{};
+    info.images.resize(2);
+    info.images[0].resourceClass = ImageResourceClass::Sampled;
+    info.images[0].read = true;
+    info.images[1].resourceClass = ImageResourceClass::Storage;
+    info.images[1].read = info.images[1].written = info.images[1].atomic = true;
+    for (const auto& image : info.images) info.runtimeImageModes.push_back(ResourceMaterializer::SharedRuntimeImageModes(image));
+    ResourceSnapshot snapshot{};
+    snapshot.images.resize(2);
+    const auto plan = [&](IrShaderStage stage, std::uint32_t states, const std::array<std::uint32_t, 8>& atomic) {
+        for (auto& image : snapshot.images) image.dwordCount = 8u;
+        std::ranges::copy(atomic, snapshot.images[1].dwords.begin());
+        IrBindingLayout layout{};
+        layout.sampledImageStateCount = states;
+        const std::array<std::uint8_t, 8> exports{};
+        return DescriptorBindingBuilder{}.Prepare(layout, info, stage, snapshot, stage == IrShaderStage::Pixel ? std::span<const std::uint8_t>(exports) : std::span<const std::uint8_t>());
+    };
+    const auto written = [&](const DescriptorBindingPlan& result) -> std::optional<std::uint32_t> {
+        const auto found = std::ranges::find(result.specialization, constant, &PipelineSpecializationConstant::id);
+        return found == result.specialization.end() ? std::nullopt : std::optional(found->value);
+    };
+    const auto partial = plan(IrShaderStage::Pixel, 1u, AtomicImageWords(0u));
+    require(partial.sampledImageState.size() == 1u && written(partial) == PipelineSpecialization::ImageAtomicsIgnored, "a plan with run-time state for the first image only did not write the ignored atomic of the second to its specialization constant");
+    require(written(plan(IrShaderStage::Pixel, 1u, {})) == 0u, "an all-zero T# was planned as one whose atomics leave vdata unchanged");
+    const auto full = plan(IrShaderStage::Compute, 2u, AtomicImageWords(1u));
+    require(full.sampledImageState.size() == 2u && (full.sampledImageState[1] >> RuntimeAbi::SampledImageComponentShift) == PipelineSpecialization::ImageAtomicsIgnored && !written(full), "a plan with run-time state for every image did not write the ignored atomic to that state");
+}
+
+void verifyPixelImageAtomicState() {
+    verifyIgnoredAtomicPlan();
+    const bool runtime = PipelineSpecialization::RuntimeGraphicsFields(false);
+    constexpr auto constant = PipelineSpecialization::ImageComponentBase + 1u;
+    GraphicsFieldsRequest pixel(ShaderStage::Fragment, {0x7e0402f0u, 0x7e0602f0u, 0xf09c0f08u, 0x00610802u, 0x7e080280u, 0x7e0a0280u, 0x7e1802ffu, AtomicData, 0xf0442108u, 0x00040c04u, 0xbf8c3f70u, 0x0610110cu, 0xf800180fu, 0x0b0a0908u, 0xbf810000u});
+    pixel.userData.assign(24u, 0u);
+    const auto words = [](const std::array<std::uint32_t, 8>& atomic) {
+        auto result = PixelSampleWords(0xfacu, true);
+        result.resize(24u, 0u);
+        std::ranges::copy(atomic, result.begin() + 16);
+        return result;
+    };
+    const auto bound = pixel.Compile(words(AtomicImageWords(9u)));
+    const auto zero = pixel.Compile(words({}));
+    const auto ignored = pixel.Compile(words(AtomicImageWords(0u)));
+    const auto prepared = FactsOf(GetPreparedArtifact(*PrepareShader(pixel.request)).spirv.Words());
+    require(prepared.atomics == 1u, "the pixel image atomic program holds " + std::to_string(prepared.atomics) + " atomics, expected one");
+    require(prepared.specIds.contains(constant), "a pixel stage does not read the ignored flag of an atomic image without run-time state from the image's specialization constant");
+    require(prepared.specIds.contains(PipelineSpecialization::ImageComponentBase) == !runtime, "the sampled image of the pixel image atomic program does not follow APS5_RUNTIME_GRAPHICS_FIELDS");
+    require(FactsOf(bound.spirv.Words()).atomics == 1u && FactsOf(zero.spirv.Words()).atomics == 1u, "a pixel atomic through a TYPE 9 or an all-zero T# was removed");
+    require(FactsOf(ignored.spirv.Words()).atomics == 0u, "a pixel atomic through a TYPE 0 T# with other words set still runs");
+}
+
+void verifyComputeImageAtomicState() {
+    const bool runtime = PipelineSpecialization::RuntimeDescriptorFields(true);
+    for (const bool sampled : {false, true}) {
+        const std::string name = sampled ? "a compute program that also samples an image" : "a compute program with only an atomic image";
+        const auto constant = PipelineSpecialization::ImageComponentBase + (sampled ? 1u : 0u);
+        ComputeRequest request(false);
+        request.code = {0x7e020280u, 0x7e040280u, 0x7e0602ffu, AtomicData};
+        if (sampled) request.code.insert(request.code.end(), {0xf09c0f08u, 0x00a40801u});
+        request.code.insert(request.code.end(), {0xf0442108u, 0x00020301u, 0xbf8c3f70u, 0xe0700000u, 0x80000300u});
+        if (sampled) request.code.insert(request.code.end(), {0xe0700004u, 0x80000800u});
+        request.code.push_back(0xbf810000u);
+        request.request.shader.code = request.code;
+        std::vector<std::uint32_t> userData(24, 0u);
+        const auto compile = [&](const std::array<std::uint32_t, 8>& atomic) {
+            const std::array<std::uint32_t, 4> output{0x10000000u, 0u, 0x40u, 0x31016facu};
+            std::ranges::copy(output, userData.begin());
+            std::ranges::copy(atomic, userData.begin() + 8);
+            if (sampled) {
+                const auto texture = TextureWords(0xfacu);
+                std::ranges::copy(texture, userData.begin() + 16);
+            }
+            request.request.context.userData = userData;
+            return Recompile(request.request);
+        };
+        const auto bound = compile(AtomicImageWords(9u));
+        const auto zero = compile({});
+        const auto ignored = compile(AtomicImageWords(0u));
+        const auto prepared = FactsOf(GetPreparedArtifact(*PrepareShader(request.request)).spirv.Words());
+        require((ignored.runtimeImageCount != 0u) == runtime, name + " does not follow APS5_RUNTIME_DESCRIPTOR_FIELDS");
+        const auto boundFacts = FactsOf(bound.spirv.Words());
+        const auto zeroFacts = FactsOf(zero.spirv.Words());
+        const auto ignoredFacts = FactsOf(ignored.spirv.Words());
+        require(prepared.atomics != 0u && boundFacts.atomics != 0u && zeroFacts.atomics != 0u, name + " lost its atomic through a TYPE 9 or an all-zero T#");
+        require(boundFacts.dataStores == 0u && zeroFacts.dataStores == 0u, name + " stores vdata unchanged after an atomic through a TYPE 9 or an all-zero T#");
+        if (!sampled) {
+            require(prepared.specIds.contains(constant), name + " does not read the ignored flag from the image's specialization constant");
+            require(ignoredFacts.atomics == 0u && ignoredFacts.dataStores != 0u, name + " runs an atomic through a TYPE 0 T# with other words set, or does not return vdata from it");
+            continue;
+        }
+        require(!prepared.specIds.contains(constant), name + " reads the ignored flag from a specialization constant although its state covers every image");
+        constexpr auto flag = PipelineSpecialization::ImageAtomicsIgnored << RuntimeAbi::SampledImageComponentShift;
+        const auto flagged = [&](const RecompileResult& result) {
+            std::vector<std::uint32_t> data(result.pushConstants.size() / sizeof(std::uint32_t));
+            if (!data.empty()) std::memcpy(data.data(), result.pushConstants.data(), data.size() * sizeof(std::uint32_t));
+            for (const auto& binding : result.bindings) {
+                if (binding.role == DescriptorRole::ShaderData) data.insert(data.end(), binding.guestDescriptor.begin(), binding.guestDescriptor.end());
+            }
+            return std::ranges::count(data, flag | 0xfacu);
+        };
+        require(flagged(ignored) == 1 && flagged(bound) == 0 && flagged(zero) == 0, name + " does not carry the ignored flag in its image state for the TYPE 0 T# alone");
+        require(ignoredFacts.atomics != 0u && ignoredFacts.dataSelects != 0u, name + " does not select vdata by its image state");
+        require(!runtime || ignored.Identity() == bound.Identity(), name + " got another identity from a TYPE 0 T# although its state carries the ignored flag");
+    }
 }
 
 void verifyWrittenFormattedBufferSwitches() {
@@ -3834,6 +3976,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--runtime-graphics-fields") {
             verifyWrittenFormattedBufferSwitches();
             verifyRuntimeGraphicsFields();
+            verifyPixelImageAtomicState();
             verifyNarrowSignedSpecialization();
             return 0;
         }
@@ -3860,6 +4003,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--runtime-descriptor-fields") {
             require(PipelineSpecialization::RuntimeDescriptorFields(true), "the runtime descriptor fields test requires APS5_RUNTIME_DESCRIPTOR_FIELDS");
             verifyRuntimeDescriptorFields();
+            verifyComputeImageAtomicState();
             std::cout << "runtime descriptor fields tests passed\n";
             return 0;
         }
@@ -3937,6 +4081,7 @@ int main(int argc, char** argv) {
         verifyInvocationIsolation();
         verifyBufferAlignmentSpecialization();
         verifyRuntimeDescriptorFields();
+        verifyComputeImageAtomicState();
         verifyBindingPlanSelection();
         verifyStaticReadBound();
         verifyVertexTypeSpecialization();

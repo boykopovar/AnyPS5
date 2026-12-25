@@ -537,6 +537,18 @@ public:
     };
     static FillCoverage ClassifyFill(std::uint64_t address, std::size_t bytes);
     static std::size_t NoteKeysFill(std::uint64_t address, std::size_t bytes, std::uint8_t key);
+    struct DccKeyWriterHit {
+        std::uint64_t surfaceAddress;
+        std::uint64_t surfaceBytes;
+        std::uint64_t keysAddress;
+        std::uint64_t keysBytes;
+        DccKeys uploadedKeys;
+        std::uint64_t writeBegin;
+        std::uint64_t writeEnd;
+        std::uint64_t hitBegin;
+        std::uint64_t hitEnd;
+    };
+    static std::vector<DccKeyWriterHit> DccKeyWriterHits(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes);
     static std::size_t ClearByKeysFill(std::uint64_t address, std::size_t bytes, std::uint8_t key);
     // Results pending in images lying wholly inside the range are dead (a fill overwrites every
     // byte of them): they are dropped instead of stored. Returns how many images were.
