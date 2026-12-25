@@ -261,6 +261,18 @@ void InjectedPressAfterUnreadRelease(PadInput& padInput, const DisplayWindow& wi
     ModalDialogSetPresenter_nid_postfix(false);
 }
 
+void HandleQueuedEvents(PadInput& padInput, DisplayWindow& window) {
+    SDL_Event event{};
+    while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_CONTROLLERAXISMOTION, SDL_CONTROLLERBUTTONUP) == 1) padInput.HandleEvent(event, window);
+    padInput.Update(window);
+}
+
+std::vector<PadData> ReadQueued() {
+    std::array<PadData, 64> samples{};
+    const int count = Pad::Read(samples.data(), static_cast<int>(samples.size()), 0);
+    return std::vector<PadData>(samples.begin(), samples.begin() + count);
+}
+
 void PressesReportedTogether(PadInput& padInput, DisplayWindow& window, int device) {
     constexpr std::uint32_t Cross = 0x4000;
     constexpr std::uint32_t Circle = 0x2000;
@@ -276,16 +288,12 @@ void PressesReportedTogether(PadInput& padInput, DisplayWindow& window, int devi
         Require(SDL_JoystickSetVirtualAxis(joystick, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, value) == 0);
         SDL_GameControllerUpdate();
     };
-    const auto pump = [&] {
-        SDL_Event event{};
-        while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_CONTROLLERAXISMOTION, SDL_CONTROLLERBUTTONUP) == 1) padInput.HandleEvent(event, window);
-        padInput.Update(window);
+    const auto stick = [&](Sint16 value) {
+        Require(SDL_JoystickSetVirtualAxis(joystick, SDL_CONTROLLER_AXIS_LEFTX, value) == 0);
+        SDL_GameControllerUpdate();
     };
-    const auto read = [] {
-        std::array<PadData, 64> samples{};
-        const int count = Pad::Read(samples.data(), static_cast<int>(samples.size()), 0);
-        return std::vector<PadData>(samples.begin(), samples.begin() + count);
-    };
+    const auto pump = [&] { HandleQueuedEvents(padInput, window); };
+    const auto read = [] { return ReadQueued(); };
     const auto requireButtons = [&](const std::vector<std::uint32_t>& expected, std::source_location where = std::source_location::current()) {
         pump();
         std::vector<std::uint32_t> buttons;
@@ -346,6 +354,40 @@ void PressesReportedTogether(PadInput& padInput, DisplayWindow& window, int devi
     trigger(SDL_JOYSTICK_AXIS_MIN);
     pump();
     read();
+
+    stick(SDL_JOYSTICK_AXIS_MAX);
+    stick(0);
+    pump();
+    read();
+    button(SDL_CONTROLLER_BUTTON_A, true);
+    button(SDL_CONTROLLER_BUTTON_A, false);
+    stick(SDL_JOYSTICK_AXIS_MAX);
+    pump();
+    const auto ordered = read();
+    Require(ordered.size() == 3);
+    Require(ordered[0].buttons == Cross && ordered[0].left_stick_x == 128);
+    Require(ordered[1].buttons == 0 && ordered[1].left_stick_x == 128);
+    Require(ordered[2].buttons == 0 && ordered[2].left_stick_x == 255);
+    stick(0);
+    pump();
+    read();
+    stick(SDL_JOYSTICK_AXIS_MAX);
+    stick(0);
+    pump();
+    const auto flicked = read();
+    Require(flicked.size() == 2);
+    Require(flicked[0].left_stick_x == 255 && flicked[1].left_stick_x == 128);
+
+    SDL_Event remapped{};
+    remapped.type = SDL_CONTROLLERDEVICEREMAPPED;
+    remapped.cdevice.which = SDL_JoystickInstanceID(joystick);
+    button(SDL_CONTROLLER_BUTTON_A, true);
+    button(SDL_CONTROLLER_BUTTON_A, false);
+    button(SDL_CONTROLLER_BUTTON_B, true);
+    padInput.HandleEvent(remapped, window);
+    requireButtons({Cross, 0, Circle});
+    button(SDL_CONTROLLER_BUTTON_B, false);
+    requireButtons({0});
 
     button(SDL_CONTROLLER_BUTTON_A, true);
     button(SDL_CONTROLLER_BUTTON_A, false);
@@ -641,6 +683,53 @@ void ControllerAxisRemapping(PadInput& padInput, DisplayWindow& window, int devi
     apply("");
 }
 
+void OutputsWithTwoBindings(PadInput& padInput, DisplayWindow& window) {
+    constexpr std::uint32_t Cross = 0x4000;
+    constexpr std::uint32_t L2 = 0x0100;
+    constexpr std::array<int, 2> firstInputs{0, 2};
+    constexpr std::array<int, 2> secondInputs{1, 3};
+    SDL_VirtualJoystickDesc desc{};
+    desc.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
+    desc.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
+    desc.naxes = 6;
+    desc.nbuttons = 16;
+    desc.vendor_id = 0x1209;
+    desc.product_id = 0x0001;
+    desc.name = "Virtual Controller With Shared Outputs";
+    const int device = SDL_JoystickAttachVirtualEx(&desc);
+    Require(device >= 0);
+    std::array<char, 33> guid{};
+    SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(device), guid.data(), static_cast<int>(guid.size()));
+    Require(SDL_GameControllerAddMapping((std::string(guid.data()) + "," + desc.name + ",a:b0,a:b1,lefttrigger:b2,lefttrigger:b3,").c_str()) >= 0);
+
+    SDL_Event event{};
+    event.type = SDL_CONTROLLERDEVICEADDED;
+    event.cdevice.which = device;
+    padInput.HandleEvent(event, window);
+    Require(padInput.SlotOccupied(0));
+    SDL_Joystick* joystick = SDL_JoystickFromInstanceID(SDL_JoystickGetDeviceInstanceID(device));
+    Require(joystick != nullptr);
+    const auto press = [&](const std::array<int, 2>& inputs, bool down) {
+        for (const int input : inputs) Require(SDL_JoystickSetVirtualButton(joystick, input, down ? 1 : 0) == 0);
+        SDL_GameControllerUpdate();
+        HandleQueuedEvents(padInput, window);
+    };
+    press(firstInputs, true);
+    press(secondInputs, true);
+    Require(Pad::ReadState(0).buttons == (Cross | L2) && Pad::ReadState(0).analog_buttons_l2 == 255);
+    ReadQueued();
+    press(firstInputs, false);
+    for (const auto& sample : ReadQueued()) Require(sample.buttons == (Cross | L2) && sample.analog_buttons_l2 == 255);
+    press(secondInputs, false);
+    Require(Pad::ReadState(0).buttons == 0 && Pad::ReadState(0).analog_buttons_l2 == 0);
+
+    event.type = SDL_CONTROLLERDEVICEREMOVED;
+    event.cdevice.which = SDL_JoystickGetDeviceInstanceID(device);
+    padInput.HandleEvent(event, window);
+    Require(!padInput.SlotOccupied(0));
+    Require(SDL_JoystickDetachVirtual(device) == 0);
+}
+
 void CreatePressesMissingTouchpadButton(PadInput& padInput, DisplayWindow& window, Uint16 product, SDL_GameControllerType type, const char* bindings) {
     constexpr std::uint32_t TouchPad = 0x100000;
     SDL_VirtualJoystickDesc desc{};
@@ -876,6 +965,7 @@ int main() {
     InjectedAnswer(padInput, window, commandPath);
     InjectedPressAfterUnreadRelease(padInput, window, commandPath, 3, false);
     InjectedPressAfterUnreadRelease(padInput, window, commandPath, 4, true);
+    OutputsWithTwoBindings(padInput, window);
     CreatePressesMissingTouchpadButton(padInput, window, 0x0ce6, SDL_CONTROLLER_TYPE_PS5, nullptr);
     CreatePressesMissingTouchpadButton(padInput, window, 0x09cc, SDL_CONTROLLER_TYPE_PS4, "a:b0,back:b4,touchpad:b5,");
 

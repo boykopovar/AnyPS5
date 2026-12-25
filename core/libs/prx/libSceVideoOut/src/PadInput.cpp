@@ -6,6 +6,7 @@
 #include <cstring>
 #include <string_view>
 #include <filesystem>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -170,6 +171,7 @@ void PadInput::openController(int deviceIndex) {
     slots[slot].controller = gc;
     slots[slot].instanceId = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(gc));
     slots[slot].state = {};
+    readBindings(slot);
     readHost(slot);
     slots[slot].outputSequence = 0;
     slots[slot].outputState = {};
@@ -493,6 +495,24 @@ void PadInput::readHost(int slot) {
     for (std::size_t index = 0; index < host.hostAxes.size(); ++index) host.hostAxes[index] = SDL_GameControllerGetAxis(host.controller, static_cast<SDL_GameControllerAxis>(index));
 }
 
+static bool HasSeveralBindings(std::string_view mapping, const char* output) {
+    if (output == nullptr) return false;
+    const auto key = std::string(output) + ":";
+    int bindings = 0;
+    for (auto at = mapping.find(key); at != std::string_view::npos; at = mapping.find(key, at + 1)) {
+        if (at != 0 && std::string_view(",+-").find(mapping[at - 1]) != std::string_view::npos) ++bindings;
+    }
+    return bindings > 1;
+}
+
+void PadInput::readBindings(int slot) {
+    auto& host = slots[slot];
+    const std::unique_ptr<char, decltype(&SDL_free)> text(SDL_GameControllerMapping(host.controller), SDL_free);
+    const std::string_view mapping = text != nullptr ? text.get() : "";
+    for (std::size_t index = 0; index < host.sharedButtons.size(); ++index) host.sharedButtons[index] = HasSeveralBindings(mapping, SDL_GameControllerGetStringForButton(static_cast<SDL_GameControllerButton>(index)));
+    for (std::size_t index = 0; index < host.sharedAxes.size(); ++index) host.sharedAxes[index] = HasSeveralBindings(mapping, SDL_GameControllerGetStringForAxis(static_cast<SDL_GameControllerAxis>(index)));
+}
+
 PadInputState PadInput::sampleController(int slot) {
     PadInputState result;
     if (slot < 0 || slot >= PAD_MAX_CONTROLLERS) return result;
@@ -516,9 +536,8 @@ PadInputState PadInput::sampleController(int slot) {
     std::uint8_t analogL2 = 0;
     std::uint8_t analogR2 = 0;
     for (std::size_t index = 0; index < DefaultControllerAxes.size(); ++index) {
-        const auto axis = static_cast<SDL_GameControllerAxis>(index);
         const auto target = appliedMapping->ControllerAxis(slot, index).value_or(DefaultControllerAxes[index]);
-        const int value = target.stick ? SDL_GameControllerGetAxis(controller, axis) : slots[slot].hostAxes[index];
+        const int value = slots[slot].hostAxes[index];
         if (target.stick) {
             auto& current = stickAxes[static_cast<std::size_t>(*target.stick)];
             const int directed = target.inverted ? std::min(-value, 32767) : value;
@@ -606,11 +625,13 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
         for (int slot = 0; slot < PAD_MAX_CONTROLLERS; ++slot) {
             if (slots[slot].controller != nullptr && slots[slot].instanceId == which) {
                 if (event.type == SDL_CONTROLLERDEVICEREMAPPED) {
-                    readHost(slot);
+                    readBindings(slot);
                 } else if (event.type == SDL_CONTROLLERAXISMOTION) {
-                    if (event.caxis.axis < SDL_CONTROLLER_AXIS_MAX) slots[slot].hostAxes[event.caxis.axis] = event.caxis.value;
+                    const auto axis = static_cast<SDL_GameControllerAxis>(event.caxis.axis);
+                    if (axis < SDL_CONTROLLER_AXIS_MAX) slots[slot].hostAxes[axis] = slots[slot].sharedAxes[axis] ? SDL_GameControllerGetAxis(slots[slot].controller, axis) : event.caxis.value;
                 } else if (event.cbutton.button < SDL_CONTROLLER_BUTTON_MAX) {
-                    slots[slot].hostButtons[event.cbutton.button] = event.type == SDL_CONTROLLERBUTTONDOWN;
+                    const auto button = static_cast<SDL_GameControllerButton>(event.cbutton.button);
+                    slots[slot].hostButtons[button] = slots[slot].sharedButtons[button] ? SDL_GameControllerGetButton(slots[slot].controller, button) != 0 : event.type == SDL_CONTROLLERBUTTONDOWN;
                 }
                 slots[slot].state = sampleController(slot);
                 const bool trigger = event.type == SDL_CONTROLLERAXISMOTION &&
