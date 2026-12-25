@@ -88,6 +88,7 @@ bool StorageSegmentsServe(const Context& context, const StorageTexture& image);
 VkFormat HostStorageFormat(const Context& context, VkFormat format);
 bool StorageClearAvailable(const Context& context, std::uint32_t guestFormat, DccKeys keys);
 std::uint64_t SampledTextureMemory();
+std::array<std::uint64_t, VK_MAX_MEMORY_HEAPS> SampledTextureMemory(VkDevice device);
 
 struct SparseLevelBinds {
     std::vector<VkSparseImageMemoryBind> levels;
@@ -108,11 +109,14 @@ struct OwnedImage {
     OwnedImage& operator=(const OwnedImage&) = delete;
     ~OwnedImage();
     void Allocate(const Context& device, const VkImageCreateInfo& imageInfo, const char* operation, bool newImage = false, bool budgeted = false);
+    void CountSampled();
+    std::optional<std::uint32_t> MemoryHeap() const;
     Context context;
     VkImage image;
     VkDeviceMemory memory;
     VkDeviceSize memoryBytes = 0;
     std::uint32_t memoryType = 0;
+    bool countedSampled = false;
     ImageAllocation allocation;
 };
 
@@ -167,6 +171,7 @@ public:
     // The layout the image is kept in while sampled.
     VkImageLayout Layout() const { return layout; }
     VkDeviceSize AllocationBytes() const { return allocationBytes; }
+    std::optional<std::uint32_t> AllocationHeap() const { return owned ? owned->MemoryHeap() : std::nullopt; }
     VkFormat ViewFormat() const { return viewFormat; }
     const VkComponentMapping& ViewComponents() const { return viewComponents; }
     // Whether this texture is a view of a storage image (no snapshot of its own).
@@ -225,7 +230,6 @@ private:
     mutable VkImageView arrayView = VK_NULL_HANDLE;
     VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkDeviceSize allocationBytes = 0;
-    VkDeviceSize countedBytes = 0;
     VkFormat viewFormat = VK_FORMAT_UNDEFINED;
     VkComponentMapping viewComponents{};
     std::shared_ptr<ResidentColor> source;
@@ -346,6 +350,8 @@ public:
     static void SetFlushSelectedHookForTest(void (*hook)());
     static void SetFlushingHookForTest(void (*hook)());
     static void SetPendingHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
+    static void SetFlushingRangeHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
+    static void SetFlushingCheckHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
     static constexpr std::uint64_t SmallStoreBytes = 64 * 1024;
     static constexpr std::uint64_t OccasionalStoreBytes = 1024 * 1024;
     static constexpr std::uint64_t FirstStoreBytes = 64 * 1024 * 1024;
@@ -537,6 +543,18 @@ public:
     };
     static FillCoverage ClassifyFill(std::uint64_t address, std::size_t bytes);
     static std::size_t NoteKeysFill(std::uint64_t address, std::size_t bytes, std::uint8_t key);
+    struct DccKeyWriterHit {
+        std::uint64_t surfaceAddress;
+        std::uint64_t surfaceBytes;
+        std::uint64_t keysAddress;
+        std::uint64_t keysBytes;
+        DccKeys uploadedKeys;
+        std::uint64_t writeBegin;
+        std::uint64_t writeEnd;
+        std::uint64_t hitBegin;
+        std::uint64_t hitEnd;
+    };
+    static std::vector<DccKeyWriterHit> DccKeyWriterHits(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes);
     static std::size_t ClearByKeysFill(std::uint64_t address, std::size_t bytes, std::uint8_t key);
     // Results pending in images lying wholly inside the range are dead (a fill overwrites every
     // byte of them): they are dropped instead of stored. Returns how many images were.
@@ -579,8 +597,10 @@ public:
     // The cached, live image whose surface is exactly [address, address + bytes), if any (the newest
     // of several: see ClassifyFill).
     static std::shared_ptr<StorageTexture> FindLive(std::uint64_t address, std::uint64_t bytes);
+    static std::pair<VkDeviceSize, VkDeviceSize> CachedMemoryOnHeap(VkDevice device, std::uint32_t heap);
     static std::vector<std::pair<std::shared_ptr<StorageTexture>, std::vector<bool>>> DepthPlaneWriters(const StorageTexture& mirror, const std::vector<bool>& units);
     static std::uint64_t LiveBudgetBytes();
+    static std::uint64_t LiveBudgetBytes(VkDevice device, std::uint32_t heap);
     static std::pair<std::size_t, std::uint64_t> LiveUncached(VkDevice device);
     // Whether the two surfaces differ in nothing but their address (and DCC metadata).
     bool SameSurfaceShape(const StorageTexture& other) const;
@@ -657,6 +677,7 @@ public:
         return bytes;
     }
     VkDeviceSize AllocationBytes() const { return memoryBytes; }
+    std::optional<std::uint32_t> MemoryHeap() const;
     VkDeviceSize AllocationFootprint() const { return imageAllocation.Footprint(); }
     bool StandaloneAllocation() const { return imageAllocation && !imageAllocation.Slab(); }
     bool AnyLayerPending() const;
@@ -854,6 +875,8 @@ private:
     std::optional<std::vector<bool>> withoutUnmapped(const std::vector<bool>& layers);
     // Registers or unregisters the image as its pending layers say (after a write-back).
     void reconcilePending();
+    void listPending();
+    void returnSlot();
     // Pending images whose surface shares one of the 64 KiB write-stamp blocks firstBlock..lastBlock
     // (the span a write-back stamps) without overlapping this one: the tracked layer of theirs
     // holding the shared block, when its memory is unchanged since its generation (see writeBack),
@@ -1048,6 +1071,7 @@ private:
     std::uint32_t allowedViewFormatCount = 0;
     // Results are on the GPU only (guarded by the pending-write registry lock).
     bool dirty = false;
+    bool holdsSlot = false;
     bool drawnListed = false;
     mutable std::atomic<bool> readTrapped{false};
     mutable std::uint64_t readTrapGeneration = 0;

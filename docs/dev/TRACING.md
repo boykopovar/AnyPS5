@@ -61,6 +61,17 @@ The match is a case-sensitive substring of the stage name and limits the display
 `ms_per_frame` and `calls_per_frame` is every logged flip in the selected time window. `us_per_call` divides that
 stage's total by its call count. With `--json`, `max_ms` is the largest recorded call duration for the stage.
 
+Use `--outliers N` to also list the N longest recorded `flip_interval_ms` values in the selected window:
+
+```sh
+python3 tools/frame_timing_report.py frame-timing.log --outliers 5 --top 3
+```
+
+Each result gives the frame, output, log line, and time since the first logged flip. The end of the interval
+determines whether it falls inside the window. Records without a logged interval are skipped. The per-frame
+stages are ranked by recorded total duration and respect `--match` and `--top`. These inclusive timings can
+overlap. The interval measures host flip completions. With `--json`, requesting outliers adds an `outliers` array.
+
 ## GPU and memory
 
 | Switch | Output |
@@ -71,7 +82,7 @@ stage's total by its call count. With `--json`, `max_ms` is the largest recorded
 | `APS5_TRACE_CAPSYNC` | Waits for GPU writes needed by CPU accesses, including submission and range details. On Windows the trace summary line counts the same waits in `gpu_write_waits` without this switch. |
 | `APS5_TRACE_CONTEXT_STATE` | PM4 context-state operations and registers written while context state is pushed. |
 | `APS5_TRACE_COPY_HLE` | Pending host-side copies, their ranges, GPU batches and known writers. |
-| `APS5_TRACE_DCC_KEYS` | Display and storage-image DCC key reads, writes, fills and clears. |
+| `APS5_TRACE_DCC_KEYS` | Display and storage-image DCC key reads, writes, fills and clears, plus declared writable buffer ranges (excluding read-only ranges, BDA reach, and BDA whole-heap spans) intersecting live storage-image DCC key ranges, logged as `[dcc-keys] possible writer` with compute program address or draw stage variant IDs, surface, key extent, buffer bounds, overlap, packet opcode and queue. |
 | `APS5_TRACE_DISPATCH_CACHE` | Compute dispatch cache hits, misses and changed user-data words. |
 | `APS5_TRACE_DISPATCH_IO` | Compute dispatch queue, submission serial, shader and resources; value `2` also prints small user-data buffers. |
 | `APS5_TRACE_DRAW_CACHE` | Draw-cache lookups, hits, misses, and key differences, reported every ten seconds. |
