@@ -23,6 +23,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ShaderRecompiler {
@@ -41,7 +42,7 @@ public:
     using std::runtime_error::runtime_error;
 };
 
-enum class BindlessRefusalKind : std::uint32_t { Storage, Multisample, ColorCompare, Unmapped, NoMode, Sampler, Interface, Other, Count };
+enum class BindlessRefusalKind : std::uint32_t { Storage, Multisample, ColorCompare, Unmapped, NoMode, Sampler, Interface, BorderTable, Other, Count };
 
 BindlessRefusalKind ClassifyBindlessRefusal(std::string_view reason);
 
@@ -200,6 +201,7 @@ private:
         BindlessTableRegistration registration;
         TableState state = TableState::Queued;
         std::uint64_t readTicket = 0u;
+        std::uint64_t readMapping = 0u;
         std::vector<std::uint32_t> words;
         std::vector<std::uint64_t> pageGenerations;
         std::uint64_t oldest = 0;
@@ -252,19 +254,21 @@ private:
     BindlessPrepared prepare(const DeviceImageKeys::Key& key);
     void completeTable(Tracked& table, Recorder& recorder, Lock& lock);
     void commitTable(Tracked& table, Recorder& recorder, Lock& lock, std::size_t limit);
-    std::size_t commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock);
-    void install(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder);
-    void place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, std::uint64_t lastUsed);
+    std::size_t commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock, bool missed = false);
+    void install(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock);
+    void place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock, std::uint64_t lastUsed);
     BindlessResolution take(const DeviceImageKeys::Key& key);
     void replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early = nullptr);
     BindlessResolution settle(const BindlessPrepared& prepared);
     std::uint32_t refuse(const DeviceImageKeys::Key& key, const std::string& reason, bool permanent);
-    std::uint32_t acquireImage(VkImageView view, VkImageLayout layout, Recorder& recorder);
-    std::uint32_t acquireSampler(VkSampler sampler, Recorder& recorder);
+    std::uint32_t acquireImage(VkImageView view, VkImageLayout layout, Recorder& recorder, Lock& lock);
+    std::uint32_t acquireSampler(VkSampler sampler, Recorder& recorder, Lock& lock);
+    void reclaimSlots(DescriptorHeap::Array array, Recorder& recorder, Lock& lock);
+    std::uint64_t idleSerial(const Recorder& recorder) const;
     void releaseResolution(const BindlessResolution& resolution, Recorder& recorder);
     static void discard(const BindlessResolution& resolution, Recorder& recorder);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
-    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent);
+    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> slots = std::nullopt);
     std::uint64_t currentBudget();
     void redecode(Tracked& table, Recorder& recorder, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
@@ -293,6 +297,7 @@ private:
     std::vector<DeviceImageMiss> unpreparedMisses;
     std::list<std::vector<BindlessPrepared>> missBatches;
     std::unordered_map<DeviceImageKeys::Key, Entry, KeyHash> entries;
+    std::unordered_set<DeviceImageKeys::Key, KeyHash> missedKeys;
     std::map<VkImageView, SlotRef> imageSlots;
     std::map<VkSampler, SlotRef> samplerSlots;
     std::map<const void*, OwnerRef> owners;
