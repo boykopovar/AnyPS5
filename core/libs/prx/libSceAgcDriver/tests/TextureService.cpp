@@ -1903,29 +1903,29 @@ void sharedBudgetTests(const Device& device) {
     recorder.Activate();
     std::uint64_t live = 8u * TextureService::PageBytes;
     TextureService::Options options;
-    options.lazy = true;
     options.worker = false;
     options.budgetSource = [&live] { return live; };
     options.idleSubmits = 2u;
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
-    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 8u))};
-    const auto draw = [&](std::uint32_t mask) {
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 2u))};
+    const std::array<std::uint64_t, 1> recent{service.Register(fixture.Registration(2u, 6u))};
+    const auto draw = [&](std::span<const std::uint64_t> served, std::uint32_t mask) {
         fixture.mask = mask;
         service.Serve(served, recorder);
         fixture.Dispatch(recorder, 0xb10u);
         Present(service, recorder);
     };
-    draw(1u);
+    draw(older, 1u);
     for (unsigned i = 0; i < 3u; ++i) Advance(recorder);
-    draw(7u);
+    draw(recent, 7u);
     const auto before = service.Totals();
     Require(before.entries == 8u && before.pinnedBytes == 7u * TextureService::PageBytes, "the two keys did not share an image");
     live = 6u * TextureService::PageBytes;
     service.Revalidate(recorder);
     const auto trimmed = service.Totals();
     Require(trimmed.pinnedBytes == live, "budget pressure did not drop the separate idle image");
-    draw(0u);
+    draw(recent, 0u);
     const auto sampled = service.Totals();
     const auto errors = fixture.Check("shared image after budget pressure", [](std::uint32_t) { return true; });
     std::cout << "shared budget: " << trimmed.evicted << " keys evicted, " << trimmed.pinnedBytes / TextureService::PageBytes << " images pinned, " << sampled.misses - trimmed.misses << " repeat misses, " << errors << " wrong pixels\n";
