@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
@@ -53,6 +54,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -2555,6 +2557,9 @@ void storageReclaimTests(Context context) {
 
 struct RecoveryProbe {
     PFN_vkGetDeviceProcAddr deviceProc = nullptr;
+    std::unordered_set<VkDeviceMemory> live;
+    std::size_t peak = 0;
+    bool unmatched = false;
     std::uint64_t released = 0;
     unsigned requests = 0;
     unsigned failures = 0;
@@ -2577,12 +2582,111 @@ VKAPI_ATTR VkResult VKAPI_CALL AllocateForTest(VkDevice device, const VkMemoryAl
         ++recovery.failures;
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
-    return reinterpret_cast<PFN_vkAllocateMemory>(recovery.deviceProc(device, "vkAllocateMemory"))(device, info, allocator, memory);
+    const auto result = reinterpret_cast<PFN_vkAllocateMemory>(recovery.deviceProc(device, "vkAllocateMemory"))(device, info, allocator, memory);
+    if (result == VK_SUCCESS) {
+        if (!recovery.live.insert(*memory).second) recovery.unmatched = true;
+        recovery.peak = std::max(recovery.peak, recovery.live.size());
+    }
+    return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL FreeForTest(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* allocator) {
+    reinterpret_cast<PFN_vkFreeMemory>(recovery.deviceProc(device, "vkFreeMemory"))(device, memory, allocator);
+    if (memory != VK_NULL_HANDLE && recovery.live.erase(memory) == 0) recovery.unmatched = true;
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL RecoveryProc(VkDevice device, const char* name) {
     if (std::strcmp(name, "vkAllocateMemory") == 0) return reinterpret_cast<PFN_vkVoidFunction>(AllocateForTest);
+    if (std::strcmp(name, "vkFreeMemory") == 0) return reinterpret_cast<PFN_vkVoidFunction>(FreeForTest);
     return recovery.deviceProc(device, name);
+}
+
+void CheckAllocationLimit(Context context) {
+    recovery = RecoveryProbe{};
+    recovery.deviceProc = context.deviceProc;
+    context.deviceProc = RecoveryProc;
+    context.limits.maxMemoryAllocationCount = 1;
+    VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    info.allocationSize = 4096;
+    info.memoryTypeIndex = context.MemoryType(~0u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    recovery.pressure = true;
+    const auto failed = MemoryAccounting::Allocate(context, info, "failed allocation", &memory);
+    recovery.pressure = false;
+    Require(failed == VK_ERROR_OUT_OF_DEVICE_MEMORY && recovery.failures == 1, "the failed allocation did not reach the allocator");
+    Check(MemoryAccounting::Allocate(context, info, "deferred allocation", &memory), "allocate deferred memory");
+    auto deferred = context;
+    deferred.deviceProc = DeferDestructionToIdle(context.device, context.deviceProc);
+    MemoryAccounting::Free(deferred, memory);
+    const auto limited = [&] { return MemoryAccounting::Allocate(context.Function<PFN_vkAllocateMemory>("vkAllocateMemory"), context.device, 1, info, &memory); };
+    const auto result = limited();
+    if (result == VK_SUCCESS) MemoryAccounting::Free(context, memory);
+    Check(MemoryAccounting::Allocate(context, info, "past the limit", &memory), "allocate outside the pool at the limit");
+    MemoryAccounting::Free(context, memory);
+    DestroyDeferredObjects(context.device);
+    Require(result == VK_ERROR_TOO_MANY_OBJECTS, "a queued free returned a Vulkan allocation slot before destruction");
+    Check(limited(), "reuse a slot after deferred destruction");
+    MemoryAccounting::Free(context, memory);
+    Require(!recovery.unmatched && recovery.live.empty(), "deferred destruction left unmatched Vulkan allocations or frees");
+}
+
+void RunAllocationLimit(Context context) {
+    constexpr std::uint32_t limit = 8;
+    recovery = RecoveryProbe{};
+    recovery.deviceProc = context.deviceProc;
+    context.deviceProc = RecoveryProc;
+    context.limits.maxMemoryAllocationCount = limit;
+    context.cacheReclaim = ReleaseTextureCaches;
+    context.bufferPool.reset();
+    Block block(context);
+    std::memset(reinterpret_cast<void*>(block.Surface(1)), 0x37, SurfaceBytes);
+    const auto held = Sampled(context, block.Surface(0));
+    Require(held->AllocationBytes() != 0, "the held snapshot owns no memory");
+    const auto before = recovery.live;
+    ClearCachedTextures(context.device);
+    Require(held->Released() && recovery.live == before, "eviction freed a snapshot still held outside the cache");
+    const auto pinned = Sampled(context, block.Surface(1));
+    const std::weak_ptr<Texture> oldest = Sampled(context, block.Surface(2));
+    for (std::size_t i = 3; i < Surfaces; ++i)
+        Sampled(context, block.Surface(i));
+    Require(recovery.peak <= limit, "vkAllocateMemory reached " + std::to_string(recovery.peak) + " live allocations under a limit of " + std::to_string(limit));
+    Require(oldest.expired(), "allocation pressure did not reclaim the idle snapshot");
+    const auto texels = FetchTexels(context, *pinned, Side);
+    Require(std::all_of(texels.begin(), texels.end(), [](auto value) { return value == 0x37373737u; }), "allocation pressure changed the pinned snapshot");
+    Require(recovery.peak <= limit, "reading the pinned snapshot exceeded the allocation limit");
+    std::printf("sampled allocation limit %u, peak %zu live Vulkan allocations\n", limit, recovery.peak);
+}
+
+void RunPinnedAllocationLimit(Context context) {
+    constexpr std::uint32_t limit = 8;
+    static_assert(Surfaces > limit);
+    recovery = RecoveryProbe{};
+    recovery.deviceProc = context.deviceProc;
+    context.deviceProc = RecoveryProc;
+    context.limits.maxMemoryAllocationCount = limit;
+    context.cacheReclaim = ReleaseTextureCaches;
+    context.bufferPool.reset();
+    Block block(context);
+    std::vector<std::shared_ptr<Texture>> pinned;
+    for (std::size_t i = 0; i < Surfaces; ++i) {
+        std::memset(reinterpret_cast<void*>(block.Surface(i)), static_cast<int>(i + 1), SurfaceBytes);
+        pinned.push_back(Sampled(context, block.Surface(i)));
+    }
+    Require(recovery.live.size() > limit, "the pinned snapshots did not pass the allocation limit");
+    for (std::size_t i = 0; i < Surfaces; ++i) {
+        const auto expected = static_cast<std::uint32_t>(i + 1) * 0x01010101u;
+        const auto texels = FetchTexels(context, *pinned[i], Side);
+        Require(std::all_of(texels.begin(), texels.end(), [&](auto value) { return value == expected; }), "a snapshot pinned past the allocation limit has wrong texels");
+    }
+    const auto past = recovery.peak;
+    pinned.clear();
+    ClearCachedTextures(context.device);
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    Sampled(context, block.Surface(0));
+    recovery.peak = recovery.live.size();
+    for (std::size_t i = 1; i < Surfaces; ++i) Sampled(context, block.Surface(i));
+    Require(recovery.peak <= limit, "the allocation limit was not applied again after the pinned snapshots were released: " + std::to_string(recovery.peak));
+    std::printf("pinned allocation limit %u, peak %zu live Vulkan allocations while pinned, %zu after\n", limit, past, recovery.peak);
 }
 
 void recoveryTests(Context context, const std::string& mode) {
@@ -3266,7 +3370,7 @@ int main(int argc, char** argv) {
         const bool resources = mode == "resource-admission" || mode == "resource-oversized" || mode == "resource-clear" || mode == "resource-evicted-epoch";
         const bool disableStorageImageMultisample = mode == "without-storage-image-multisample";
         const bool recover = mode == "recover-sampled" || mode == "recover-storage" || mode == "recover-srgb" || mode == "recover-repack";
-        const bool largeSurfaces = recover || mode == "surface-import";
+        const bool largeSurfaces = recover || mode == "surface-import" || mode == "allocation-limit";
         const char* auditInterval = mode == "collect-refusals" ? "0" : "250";
 #ifdef _WIN32
         if (!dynamicBudget) _putenv_s("APS5_TEXTURE_CACHE_MIB", largeSurfaces ? "16" : "1");
@@ -3321,6 +3425,15 @@ int main(int argc, char** argv) {
         }
         TextureDetiler detiler(context);
         context.detiler = &detiler;
+        if (mode == "allocation-limit") {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            RunAllocationLimit(context);
+            Require(!recovery.unmatched && recovery.live.empty(), "sampled texture pressure left unmatched Vulkan allocations or frees");
+            RunPinnedAllocationLimit(context);
+            Require(!recovery.unmatched && recovery.live.empty(), "pinned snapshots left unmatched Vulkan allocations or frees");
+            CheckAllocationLimit(context);
+            return 0;
+        }
         if (mode == "budget-heap") {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             TestSampledBudgetHeap(context);

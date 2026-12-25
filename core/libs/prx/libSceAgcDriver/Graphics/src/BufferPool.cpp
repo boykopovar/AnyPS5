@@ -64,6 +64,7 @@ constexpr VkBufferUsageFlags deviceUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | 
 }
 
 BufferPool::BufferPool(const Context& context) : maxSlots(std::max<std::size_t>(1, std::min<std::size_t>(MaxSlots(), context.limits.maxMemoryAllocationCount / 8u))), cacheReclaim(context.cacheReclaim), device(context.device), unmap(context.Resolved(&DeviceFunctions::unmapMemory, "vkUnmapMemory")), destroyBuffer(context.Resolved(&DeviceFunctions::destroyBuffer, "vkDestroyBuffer")), freeMemory(context.Resolved(&DeviceFunctions::freeMemory, "vkFreeMemory")), allocateMemory(context.Resolved(&DeviceFunctions::allocateMemory, "vkAllocateMemory")), mapMemory(context.Resolved(&DeviceFunctions::mapMemory, "vkMapMemory")), physical(context.physical), memoryProperties(context.memory), memoryProperties2(context.memoryProperties2) {
+    allocationLimit = context.limits.maxMemoryAllocationCount;
     smallTier.budget = smallBudget;
     largeTier.budget = budget;
     deviceTier.budget = deviceBudget(context);
@@ -92,7 +93,11 @@ VkDeviceMemory BufferPool::AllocateMemory(const VkMemoryAllocateInfo& allocation
 VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& allocation, const char* operation, std::optional<std::uint32_t> hostType, std::uint32_t* allocatedType, bool newImage, const std::function<bool(std::uint32_t)>& reuse, std::uint32_t spillTypes) {
     if (allocatedType != nullptr) *allocatedType = allocation.memoryTypeIndex;
     VkDeviceMemory memory = VK_NULL_HANDLE;
-    auto result = allocateMemory(device, &allocation, nullptr, &memory);
+    auto limit = std::chrono::steady_clock::now().time_since_epoch().count() < allocationLimitPausedUntil.load(std::memory_order_relaxed) ? 0u : allocationLimit;
+    const auto allocate = [&](const VkMemoryAllocateInfo& info) {
+        return MemoryAccounting::Allocate(allocateMemory, device, limit, info, &memory);
+    };
+    auto result = allocate(allocation);
     const auto initialResult = result;
     unsigned attempts = 1;
     VkDeviceSize reclaimed = 0;
@@ -114,7 +119,7 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
         if (reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
         if (reclaimed != 0 || kept) {
             memory = VK_NULL_HANDLE;
-            result = allocateMemory(device, &allocation, nullptr, &memory);
+            result = allocate(allocation);
             ++attempts;
         }
     }
@@ -130,30 +135,31 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
         if (reuse && reuse(allocation.memoryTypeIndex)) return true;
         if (trimmed != 0) {
             memory = VK_NULL_HANDLE;
-            result = allocateMemory(device, &allocation, nullptr, &memory);
+            result = allocate(allocation);
             ++attempts;
         }
         return false;
     };
     const auto reclaimCache = [&] {
-        if (cacheReclaim != nullptr) released = cacheReclaim(ReclaimTarget(allocation.allocationSize), newImage);
+        const bool needSlot = result == VK_ERROR_TOO_MANY_OBJECTS;
+        if (cacheReclaim != nullptr) released = cacheReclaim(needSlot ? 1 : ReclaimTarget(allocation.allocationSize), newImage || needSlot);
         if (reuse && reuse(allocation.memoryTypeIndex)) return true;
         if (released != 0) {
             const auto heap = failedHeap(result);
             reclaimed += trim(heap);
             otherHeapsKept = otherHeapsKept || heap.has_value();
             memory = VK_NULL_HANDLE;
-            result = allocateMemory(device, &allocation, nullptr, &memory);
+            result = allocate(allocation);
             ++attempts;
         }
-        if (exhausted(result) && releaseHeldImageRanges()) {
+        if (exhausted(result) && result != VK_ERROR_TOO_MANY_OBJECTS && releaseHeldImageRanges()) {
             heldReleased = true;
             if (reuse && reuse(allocation.memoryTypeIndex)) return true;
             const auto heap = failedHeap(result);
             reclaimed += trim(heap);
             otherHeapsKept = otherHeapsKept || heap.has_value();
             memory = VK_NULL_HANDLE;
-            result = allocateMemory(device, &allocation, nullptr, &memory);
+            result = allocate(allocation);
             ++attempts;
         }
         return false;
@@ -161,20 +167,30 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
     if (widen()) return VK_NULL_HANDLE;
     if (exhausted(result) && !deferredRecovery && reclaimCache()) return VK_NULL_HANDLE;
     if (widen()) return VK_NULL_HANDLE;
+    if (result == VK_ERROR_TOO_MANY_OBJECTS && limit != 0) {
+        allocationLimitPausedUntil.store((std::chrono::steady_clock::now() + recoveryPause()).time_since_epoch().count(), std::memory_order_relaxed);
+        limit = 0;
+        memory = VK_NULL_HANDLE;
+        result = allocate(allocation);
+        ++attempts;
+        static std::atomic<std::uint64_t> passes{0};
+        const auto count = passes.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[bufferpool] %s: a release did not bring the live device allocations under the limit of %u; asked the driver for one past it: result %d, %llu such requests\n", operation, allocationLimit, static_cast<int>(result), static_cast<unsigned long long>(count));
+    }
     if (!paused && tracked && result == VK_ERROR_OUT_OF_DEVICE_MEMORY && reclaimed == 0 && released == 0 && !heldReleased) recoveryPausedUntil[allocation.memoryTypeIndex].store((std::chrono::steady_clock::now() + recoveryPause()).time_since_epoch().count(), std::memory_order_relaxed);
     for (bool recoverAfterHostRefusal = deferredRecovery; result == VK_ERROR_OUT_OF_DEVICE_MEMORY && fallback; recoverAfterHostRefusal = false) {
         if (reuse && reuse(*hostType)) return VK_NULL_HANDLE;
         auto host = allocation;
         host.memoryTypeIndex = *hostType;
         memory = VK_NULL_HANDLE;
-        result = allocateMemory(device, &host, nullptr, &memory);
+        result = allocate(host);
         ++attempts;
         if (exhausted(result) && otherHeapsKept) {
             const auto trimmed = trimKept();
             if (reuse && reuse(*hostType)) return VK_NULL_HANDLE;
             if (trimmed != 0) {
                 memory = VK_NULL_HANDLE;
-                result = allocateMemory(device, &host, nullptr, &memory);
+                result = allocate(host);
                 ++attempts;
             }
         }
@@ -209,7 +225,7 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
             auto spill = allocation;
             spill.memoryTypeIndex = type;
             memory = VK_NULL_HANDLE;
-            result = allocateMemory(device, &spill, nullptr, &memory);
+            result = allocate(spill);
             ++attempts;
             if (exhausted(result)) {
                 const auto freed = trim(memoryProperties.memoryTypes[type].heapIndex);

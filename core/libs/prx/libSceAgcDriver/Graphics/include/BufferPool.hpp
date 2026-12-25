@@ -205,6 +205,7 @@ private:
     // The retained-slot bound of each tier (APS5_BUFFER_POOL_SLOTS, default `defaultSlots`), read once.
     static std::size_t MaxSlots();
     std::size_t maxSlots;
+    std::uint32_t allocationLimit;
     VkDeviceSize (*cacheReclaim)(VkDeviceSize bytes, bool newImage);
     VkDevice device;
     PFN_vkUnmapMemory unmap;
@@ -245,6 +246,7 @@ private:
     std::unordered_map<VkDeviceMemory, std::unique_ptr<ImageBlock>> imageBlocks;
     std::array<ImageBlock*, VK_MAX_MEMORY_TYPES> imageAvailable{};
     std::array<std::atomic<std::chrono::steady_clock::rep>, VK_MAX_MEMORY_TYPES> recoveryPausedUntil{};
+    std::atomic<std::chrono::steady_clock::rep> allocationLimitPausedUntil{0};
     std::atomic<VkDeviceSize> retainedImageSlabBytes{0};
     std::deque<QuarantinedRange> imageQuarantine;
     VkDeviceSize quarantinedImageBytes = 0;

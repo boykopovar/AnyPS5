@@ -9,11 +9,13 @@
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <new>
 
 namespace AgcDriver::Graphics {
 namespace {
 
 struct DeviceAllocations {
+    std::uint32_t live = 0;
     std::map<VkDeviceMemory, MemoryAccounting::Allocation> allocations;
     std::chrono::steady_clock::time_point reported{};
 };
@@ -25,10 +27,16 @@ struct Accounting {
 };
 
 Accounting& accounting() {
-    static Accounting value;
+    static auto& value = *new Accounting();
     return value;
 }
 
+void ReleaseAllocation(VkDevice device) {
+    auto& state = accounting();
+    std::lock_guard lock(state.mutex);
+    const auto found = state.devices.find(device);
+    if (found != state.devices.end() && found->second.live != 0) --found->second.live;
+}
 }
 
 bool MemoryAccounting::Enabled() {
@@ -50,14 +58,34 @@ void MemoryAccounting::Record(VkDevice device, VkDeviceMemory memory, const VkMe
     }
 }
 
+VkResult MemoryAccounting::Allocate(PFN_vkAllocateMemory allocateMemory, VkDevice device, std::uint32_t limit, const VkMemoryAllocateInfo& allocation, VkDeviceMemory* memory) {
+    try {
+        auto& state = accounting();
+        std::lock_guard lock(state.mutex);
+        auto& live = state.devices[device].live;
+        if (limit != 0 && live >= limit) {
+            *memory = VK_NULL_HANDLE;
+            return VK_ERROR_TOO_MANY_OBJECTS;
+        }
+        ++live;
+    } catch (const std::bad_alloc&) {
+        *memory = VK_NULL_HANDLE;
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    const auto result = allocateMemory(device, &allocation, nullptr, memory);
+    if (result != VK_SUCCESS) ReleaseAllocation(device);
+    return result;
+}
+
 VkResult MemoryAccounting::Allocate(const Context& context, const VkMemoryAllocateInfo& allocation, const char* category, VkDeviceMemory* memory) {
-    const auto result = context.Resolved(&DeviceFunctions::allocateMemory, "vkAllocateMemory")(context.device, &allocation, nullptr, memory);
+    const auto result = Allocate(context.Resolved(&DeviceFunctions::allocateMemory, "vkAllocateMemory"), context.device, 0, allocation, memory);
     if (result == VK_SUCCESS) Record(context.device, *memory, allocation, context.memory, category);
     return result;
 }
 
 void MemoryAccounting::Free(PFN_vkFreeMemory freeMemory, VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* allocator) {
-    if (Enabled() && memory != VK_NULL_HANDLE && !IsDeferredMemoryFree(freeMemory)) {
+    const bool released = memory != VK_NULL_HANDLE && !IsDeferredMemoryFree(freeMemory);
+    if (released && Enabled()) {
         auto& state = accounting();
         try {
             std::lock_guard lock(state.mutex);
@@ -68,7 +96,10 @@ void MemoryAccounting::Free(PFN_vkFreeMemory freeMemory, VkDevice device, VkDevi
         }
     }
     freeMemory(device, memory, allocator);
-    if (memory != VK_NULL_HANDLE && !IsDeferredMemoryFree(freeMemory)) OverBudgetReclaimScope::Invalidate();
+    if (released) {
+        ReleaseAllocation(device);
+        OverBudgetReclaimScope::Invalidate();
+    }
 }
 
 void MemoryAccounting::Free(const Context& context, VkDeviceMemory memory) {
@@ -108,7 +139,6 @@ void MemoryAccounting::Retain(VkDevice device, VkDeviceMemory memory, VkDeviceSi
 }
 
 void MemoryAccounting::ForgetDevice(VkDevice device) noexcept {
-    if (!Enabled()) return;
     auto& state = accounting();
     try {
         std::lock_guard lock(state.mutex);

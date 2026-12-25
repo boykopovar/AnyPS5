@@ -24,6 +24,7 @@ public:
     };
 
     static bool Enabled();
+    static VkResult Allocate(PFN_vkAllocateMemory allocateMemory, VkDevice device, std::uint32_t limit, const VkMemoryAllocateInfo& allocation, VkDeviceMemory* memory);
     static void Record(VkDevice device, VkDeviceMemory memory, const VkMemoryAllocateInfo& allocation, const VkPhysicalDeviceMemoryProperties& properties, const char* category) noexcept;
     static VkResult Allocate(const Context& context, const VkMemoryAllocateInfo& allocation, const char* category, VkDeviceMemory* memory);
     static void Free(PFN_vkFreeMemory freeMemory, VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* allocator = nullptr);
