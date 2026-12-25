@@ -605,7 +605,7 @@ void CheckRequirements(AgcDriver::VulkanDevice& device) {
     Require(capability, "GDS qword atomics omitted Int64Atomics");
     Require(std::ranges::all_of(seen, [](bool value) { return value; }), "GDS qword atomics omitted a native opcode or CAS loop");
     const auto locked = Compile(device, code, 32, Threads, false, false);
-    const std::span<const std::uint32_t> lockedWords(locked.spirv.Words());
+    const auto lockedWords = locked.spirv.Words();
     for (std::size_t index = 5; index < lockedWords.size();) {
         const auto count = lockedWords[index] >> 16u;
         Require(count != 0 && count <= lockedWords.size() - index, "invalid SPIR-V instruction size");
