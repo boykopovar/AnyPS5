@@ -141,13 +141,20 @@ static int APS5_VABI CallVdprintf(int descriptor, const char* format, ...) {
 }
 
 int main() {
-    *__error_nid_postfix() = 0;
-    Require(strndup_nid_postfix(nullptr, 32) == nullptr);
-    Require(*__error_nid_postfix() == 22);
-
-    *__error_nid_postfix() = 0;
-    Require(strdup_nid_postfix(nullptr) == nullptr);
-    Require(*__error_nid_postfix() == 22);
+    const auto faultsOnNullSource = [](auto call, const char* function) {
+        *__error_nid_postfix() = 71;
+        const auto allocationsBefore = allocations;
+        bool faulted = false;
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            faulted = std::strstr(error.what(), function) != nullptr && std::strstr(error.what(), "faults on") != nullptr;
+        }
+        return faulted && *__error_nid_postfix() == 71 && allocations == allocationsBefore;
+    };
+    Require(faultsOnNullSource([] { strndup_nid_postfix(nullptr, 32); }, "strndup_nid_postfix"));
+    Require(faultsOnNullSource([] { strndup_nid_postfix(nullptr, 1); }, "strndup_nid_postfix"));
+    Require(faultsOnNullSource([] { strdup_nid_postfix(nullptr); }, "strdup_nid_postfix"));
 
     *__error_nid_postfix() = 0;
     Require(vasprintf_nid_postfix(nullptr, "format", nullptr) == -1);
