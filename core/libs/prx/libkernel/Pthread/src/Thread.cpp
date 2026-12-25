@@ -1174,13 +1174,23 @@ void ThreadCancel::CleanupRestore(void* mark) {
 void ThreadCancel::BeginWait(TimedWait::Condition* condition) {
     auto& state = CurrentGuestState();
     if (!state.current) return;
+#ifndef _WIN32
+    TimedWait::DeliveryDeferral deferral;
+#endif
     std::lock_guard lock(state.current->cancelLock);
     state.current->cancelWait = condition;
     state.current->cancelWaitExiting = condition && state.exiting;
 }
 
 void ThreadCancel::EndWait() {
+#ifndef _WIN32
+    if (CurrentGuestState().current) {
+        BeginWait(nullptr);
+        TimedWait::DeliverDeferred();
+    }
+#else
     BeginWait(nullptr);
+#endif
 }
 
 extern "C" void* APS5_VABI Aps5CallGuestEntry_nid_no_patch(PthreadEntry entry, void* arg);
@@ -1880,8 +1890,17 @@ void APS5_VABI scePthreadExit(void* retval) {
         throw std::runtime_error("scePthreadExit: current thread is not registered");
     auto* self = CurrentGuestState().current;
     CurrentGuestState().exiting = true;
+#ifndef _WIN32
+    {
+        TimedWait::DeliveryDeferral deferral;
+        TimedWait::RunThreadExitCleanup();
+        ThreadCancel::EndWait();
+        TimedWait::ReleaseAbandonedWaits();
+    }
+    TimedWait::DeliverDeferred();
+#else
     TimedWait::RunThreadExitCleanup();
-#ifdef _WIN32
+    ThreadCancel::EndWait();
     TimedWait::ReleaseAbandonedWaits();
 #endif
     while (CurrentGuestState().cleanupHandlers) __pthread_cleanup_pop_imp_nid_postfix(1);
@@ -1981,18 +2000,30 @@ int APS5_VABI scePthreadCancel(Pthread thread) {
     if (!reference.Retain(thread)) return SCE_KERNEL_ERROR_ESRCH;
     registered.unlock();
     thread->cancelPending.store(true);
+#ifdef _WIN32
     for (;;) {
         {
             std::lock_guard lock(thread->cancelLock);
-            if (!thread->cancelWait || thread->cancelWaitExiting) return SCE_OK;
+            if (thread->_finished.load(std::memory_order_acquire) || !thread->cancelWait || thread->cancelWaitExiting) return SCE_OK;
             thread->cancelWait->NotifyAll();
-#ifdef _WIN32
             if (thread->parked.load(std::memory_order_seq_cst) != 0) return SCE_OK;
-#endif
         }
         scePthreadYield();
-
     }
+#else
+    for (;;) {
+        bool done = false;
+        {
+            TimedWait::DeliveryDeferral deferral;
+            std::lock_guard lock(thread->cancelLock);
+            if (thread->_finished.load(std::memory_order_acquire) || !thread->cancelWait || thread->cancelWaitExiting) done = true;
+            else thread->cancelWait->NotifyAll();
+        }
+        TimedWait::DeliverDeferred();
+        if (done) return SCE_OK;
+        scePthreadYield();
+    }
+#endif
 }
 
 void APS5_VABI __pthread_cleanup_push_imp_nid_postfix(void (APS5_VABI* routine)(void*), void* argument, void* info) {
