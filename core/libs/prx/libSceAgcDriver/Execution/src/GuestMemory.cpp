@@ -11,6 +11,7 @@
 #include "prx/libc/include/PageZeroAlias.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
@@ -1826,13 +1827,14 @@ struct WriteTracker {
         std::uint32_t begin = 0;
         std::uint32_t end = 0;
     };
+    static constexpr std::size_t DriverPieceSlots = 4;
     struct DriverPieces {
         std::uint64_t whole = 0;
         std::uint64_t dropped = 0;
-        std::array<DriverPiece, 4> pieces{};
+        std::array<DriverPiece, DriverPieceSlots> pieces{};
         std::uint64_t possibleWhole = 0;
         std::uint64_t possibleDropped = 0;
-        std::array<DriverPiece, 4> possiblePieces{};
+        std::array<DriverPiece, DriverPieceSlots> possiblePieces{};
 
         bool covers(std::uint32_t begin, std::uint32_t end, std::uint64_t generation) const {
             if (generation == 0 || begin >= end || dropped > generation) return false;
@@ -2093,7 +2095,7 @@ struct WriteTracker {
     bool walkedBesidePieces(std::uint64_t block, const DriverPieces& entry, std::uint64_t from, std::uint64_t to, std::uint64_t generation) const {
         const auto found = walkPages.find(block);
         if (found == walkPages.end()) return false;
-        const auto touches = [&](const std::array<DriverPiece, 4>& pieces, std::uint64_t pageBegin) {
+        const auto touches = [&](const std::array<DriverPiece, DriverPieceSlots>& pieces, std::uint64_t pageBegin) {
             return std::any_of(pieces.begin(), pieces.end(), [&](const DriverPiece& piece) {
                 return piece.generation > generation && piece.begin < pageBegin + WritePageBytes && pageBegin < piece.end;
             });
@@ -2420,6 +2422,9 @@ bool walkWrites(WriteTracker& tracker, std::uint64_t first, std::uint64_t stop, 
     observationPoint(1);
     StampRuns runs{tracker, kind, 0, window, {}};
 #ifdef _WIN32
+    static std::atomic<int> armResident{-1};
+    const int armWanted = Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::ArmResident) ? 1 : 0;
+    if (armResident.load(std::memory_order_relaxed) != armWanted && armResident.exchange(armWanted, std::memory_order_relaxed) != armWanted) GuestArena::GuestArenaSetArmResident_nid_no_patch(armWanted != 0);
     const bool complete = collectWindowsWrites(runs, first, stop, armedOnly);
 #else
     const auto dirtyRuns = collectDirtyRuns.load(std::memory_order_relaxed);
@@ -5347,46 +5352,60 @@ static bool writeChanged(std::uint64_t address, std::span<const std::byte> curre
     auto* destination = reinterpret_cast<std::byte*>(address);
     const auto size = current.size();
     // Stamped like a GPU write: a collect memoized for this packet would not see the page fault.
-    std::vector<OwnStoreRange> exactStored;
+    std::vector<OwnStoreRange> noted;
     bool refused = false;
     storeOwn(address, size, true, [&](std::span<std::byte> image) {
         CheckRange(destination, size, 1, true);
-        if (cpuUnchangedSince != 0u) {
-            const auto& tracker = Tracker();
-            if (tracker.watched && tracker.covers(address, size) && !tracker.cpuUnchanged(address, size, cpuUnchangedSince) && std::memcmp(destination, original.data(), size) != 0) {
+        const auto& tracker = Tracker();
+        std::uint64_t blockEnd = 0;
+        std::size_t blockRuns = 0;
+        const auto noteStored = [&](std::uint64_t begin, std::uint64_t end) {
+            if (stored != nullptr) appendStored(*stored, begin, end);
+            if (!noted.empty() && (noted.back().second == begin || (begin < blockEnd && blockRuns > WriteTracker::DriverPieceSlots))) {
+                noted.back().second = end;
+                return;
+            }
+            if (begin >= blockEnd) {
+                blockEnd = tracker.blockBegin(tracker.blockOf(begin)) + WriteBlockBytes;
+                blockRuns = 0;
+            }
+            ++blockRuns;
+            noted.emplace_back(begin, end);
+        };
+        if (cpuUnchangedSince != 0u && tracker.watched && tracker.covers(address, size)) {
+            if (!tracker.cpuUnchanged(address, size, cpuUnchangedSince) && std::memcmp(destination, original.data(), size) != 0) {
                 refused = true;
                 return OwnStoreRanges{};
             }
-            if (tracker.watched && tracker.covers(address, size)) {
-                if (const auto hook = conditionalStoreHook.load(std::memory_order_acquire)) hook(address, size, false);
-                const auto exchange = [&](std::size_t index) {
-                    if (current[index] == original[index]) return;
-                    auto expected = std::to_integer<std::uint8_t>(original[index]);
-                    if (std::atomic_ref<std::uint8_t>(*reinterpret_cast<std::uint8_t*>(destination + index)).compare_exchange_strong(expected, std::to_integer<std::uint8_t>(current[index]))) appendStored(exactStored, address + index, address + index + 1);
-                    else refused = true;
-                };
-                std::size_t next = 0;
-                for (; next < size && ((address + next) & 7u) != 0u; ++next) exchange(next);
-                for (; next + 8 <= size; next += 8) {
-                    std::uint64_t wanted, held;
-                    std::memcpy(&wanted, current.data() + next, 8);
-                    std::memcpy(&held, original.data() + next, 8);
-                    if (wanted == held) continue;
-                    if (!std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(destination + next)).compare_exchange_strong(held, wanted)) {
-                        for (std::size_t index = next; index < next + 8; ++index) exchange(index);
-                        continue;
-                    }
-                    for (std::size_t index = next; index < next + 8; ++index) {
-                        if (current[index] != original[index]) appendStored(exactStored, address + index, address + index + 1);
-                    }
+            if (const auto hook = conditionalStoreHook.load(std::memory_order_acquire)) hook(address, size, false);
+            const auto noteExchanged = [&](std::size_t index) {
+                noteStored(address + index, address + index + 1);
+                if (index < image.size()) image[index] = current[index];
+            };
+            const auto exchange = [&](std::size_t index) {
+                if (current[index] == original[index]) return;
+                auto expected = std::to_integer<std::uint8_t>(original[index]);
+                if (std::atomic_ref<std::uint8_t>(*reinterpret_cast<std::uint8_t*>(destination + index)).compare_exchange_strong(expected, std::to_integer<std::uint8_t>(current[index]))) noteExchanged(index);
+                else refused = true;
+            };
+            std::size_t next = 0;
+            for (; next < size && ((address + next) & 7u) != 0u; ++next) exchange(next);
+            for (; next + 8 <= size; next += 8) {
+                std::uint64_t wanted, held;
+                std::memcpy(&wanted, current.data() + next, 8);
+                std::memcpy(&held, original.data() + next, 8);
+                if (wanted == held) continue;
+                if (!std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(destination + next)).compare_exchange_strong(held, wanted)) {
+                    for (std::size_t index = next; index < next + 8; ++index) exchange(index);
+                    continue;
                 }
-                for (; next < size; ++next) exchange(next);
-                if (const auto hook = conditionalStoreHook.load(std::memory_order_acquire)) hook(address, size, true);
-                for (const auto& [begin, end] : exactStored) {
-                    for (auto index = static_cast<std::size_t>(begin - address); index < static_cast<std::size_t>(end - address) && index < image.size(); ++index) image[index] = current[index];
+                for (std::size_t index = next; index < next + 8; ++index) {
+                    if (current[index] != original[index]) noteExchanged(index);
                 }
-                return OwnStoreRanges{exactStored};
             }
+            for (; next < size; ++next) exchange(next);
+            if (const auto hook = conditionalStoreHook.load(std::memory_order_acquire)) hook(address, size, true);
+            return OwnStoreRanges{noted};
         }
         std::size_t at = 0;
 #if defined(__x86_64__) || defined(_M_X64)
@@ -5412,7 +5431,7 @@ static bool writeChanged(std::uint64_t address, std::span<const std::byte> curre
             for (auto bits = changed; bits != 0;) {
                 const auto first = static_cast<std::uint32_t>(std::countr_zero(bits));
                 const auto length = static_cast<std::uint32_t>(std::countr_one(bits >> first));
-                appendStored(exactStored, address + at + first, address + at + first + length);
+                noteStored(address + at + first, address + at + first + length);
                 bits &= ~(((1u << length) - 1u) << first);
             }
         }
@@ -5421,14 +5440,13 @@ static bool writeChanged(std::uint64_t address, std::span<const std::byte> curre
         for (; at < size; ++at) {
             if (current[at] == original[at] || (keepGuest && destination[at] != original[at])) continue;
             destination[at] = current[at];
-            appendStored(exactStored, address + at, address + at + 1);
+            noteStored(address + at, address + at + 1);
         }
         for (std::size_t index = 0; index < image.size(); ++index) {
             image[index] = current[index] != original[index] && !(keepGuest && image[index] != original[index]) ? current[index] : image[index];
         }
-        return OwnStoreRanges{exactStored};
+        return OwnStoreRanges{noted};
     });
-    if (stored != nullptr) for (const auto& range : exactStored) appendStored(*stored, range.first, range.second);
     return !refused;
 }
 
