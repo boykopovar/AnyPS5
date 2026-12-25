@@ -52,6 +52,8 @@ struct TargetFormat {
     VkFormat format;
     std::uint32_t elementBytes;
     bool normalized;
+    std::uint32_t channels = 2;
+    std::uint8_t mapping = 0xecu;
 };
 
 constexpr std::array<TargetFormat, 2> Targets{{
@@ -73,7 +75,7 @@ constexpr std::array<std::array<std::uint8_t, 2>, 4> Destinations{{
     {64, 128}, {255, 0}, {32, 224}, {128, 64}
 }};
 
-alignas(256) std::array<std::array<std::uint32_t, 64>, 16> Programs{};
+alignas(256) std::array<std::array<std::uint32_t, 64>, 64> Programs{};
 std::size_t programCount = 0;
 
 std::span<const std::uint32_t> Program(const Color& exported, std::uint32_t exportIndex) {
@@ -112,6 +114,11 @@ float HalfValue(std::uint16_t half) {
 
 float Channel(const TargetFormat& target, const std::uint8_t* texel, std::uint32_t channel) {
     if (target.normalized) return static_cast<float>(texel[channel]) / 255.0f;
+    if (target.elementBytes / target.channels == 4u) {
+        float value = 0;
+        std::memcpy(&value, texel + channel * 4u, sizeof(value));
+        return value;
+    }
     std::uint16_t half = 0;
     std::memcpy(&half, texel + channel * 2u, sizeof(half));
     return HalfValue(half);
@@ -120,6 +127,11 @@ float Channel(const TargetFormat& target, const std::uint8_t* texel, std::uint32
 void Store(const TargetFormat& target, std::uint8_t* texel, std::uint32_t channel, std::uint8_t value) {
     if (target.normalized) {
         texel[channel] = value;
+        return;
+    }
+    if (target.elementBytes / target.channels == 4u) {
+        const float wide = static_cast<float>(value) / 255.0f;
+        std::memcpy(texel + channel * 4u, &wide, sizeof(wide));
         return;
     }
     const auto half = HalfBits(static_cast<float>(value) / 255.0f);
@@ -194,7 +206,7 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, const TargetFo
     cx[0x3b8] = TiledAttrib3;
     cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
     const auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
-    Require(color.format == target.format && color.componentMapping == 0xecu && color.elementBytes == target.elementBytes && color.bytes == block.bytes, std::string("the ") + target.name + " SWAP_ALT target did not decode as a 256x128 two-channel surface holding the x and w exports");
+    Require(color.format == target.format && color.componentMapping == target.mapping && color.elementBytes == target.elementBytes && color.bytes == block.bytes, std::string("the ") + target.name + " target did not decode as a 256x128 surface with its component order");
     return color;
 }
 
@@ -271,15 +283,14 @@ std::vector<std::uint8_t> Fill(Block& block, const ColorTargetLayout& layout, co
         for (std::uint32_t x = 0; x < Width; ++x) {
             const auto& color = Destinations[(x + y) % Destinations.size()];
             const auto index = layout.Offset(x, y);
-            Store(target, bytes.data() + index, 0, color[0]);
-            Store(target, bytes.data() + index, 1, color[1]);
+            for (std::uint32_t channel = 0; channel < target.channels; ++channel) Store(target, bytes.data() + index, channel, color[channel % color.size()]);
         }
     }
     std::memcpy(block.data, bytes.data(), block.bytes);
     return bytes;
 }
 
-void Check(AgcDriver::VulkanDevice& device, const Block& block, const ColorTargetLayout& layout, const TargetFormat& target, const std::vector<std::uint8_t>& before, const std::function<std::array<float, 2>(float first, float second)>& blended, const std::string& what) {
+void Check(AgcDriver::VulkanDevice& device, const Block& block, const ColorTargetLayout& layout, const TargetFormat& target, const std::vector<std::uint8_t>& before, const std::function<Color(float first, float second)>& blended, const std::string& what) {
     AgcDriver::Graphics::StorageTexture::FlushPending(block.Address(), block.bytes, nullptr, "test read-back");
     device.WaitIdle();
     std::vector<std::uint8_t> stored(block.bytes);
@@ -288,11 +299,11 @@ void Check(AgcDriver::VulkanDevice& device, const Block& block, const ColorTarge
         for (std::uint32_t x = 0; x < Width; ++x) {
             const auto index = layout.Offset(x, y);
             const auto expected = blended(Channel(target, before.data() + index, 0), Channel(target, before.data() + index, 1));
-            for (std::uint32_t channel = 0; channel < 2; ++channel) {
+            for (std::uint32_t channel = 0; channel < target.channels; ++channel) {
                 const bool inside = x < ScissorWidth;
                 const auto want = target.normalized ? std::clamp(expected[channel], 0.0f, 1.0f) : expected[channel];
                 const auto held = Channel(target, stored.data() + index, channel);
-                const auto channelBytes = target.elementBytes / 2u;
+                const auto channelBytes = target.elementBytes / target.channels;
                 const bool match = inside ? std::fabs(held - want) <= (target.normalized ? 1.0f / 255.0f : 1.0f / 512.0f) : std::memcmp(stored.data() + index + channel * channelBytes, before.data() + index + channel * channelBytes, channelBytes) == 0;
                 if (match) continue;
                 char detail[192];
@@ -307,8 +318,43 @@ struct BlendCase {
     const char* name;
     VkPipelineColorBlendAttachmentState blend;
     bool split;
-    std::function<std::array<float, 2>(float first, float second)> blended;
+    std::function<Color(float first, float second)> blended;
 };
+
+void ComponentOrderTests(AgcDriver::VulkanDevice& device, const Color& exported) {
+    struct Layout { const char* name; std::uint32_t format; std::uint32_t number; VkFormat vkFormat; std::uint32_t elementBytes; std::uint32_t channels; };
+    constexpr std::array<Layout, 4> layouts{{
+        {"8_8 UNORM", 3, 0, VK_FORMAT_R8G8_UNORM, 2, 2},
+        {"16_16 FLOAT", 5, 7, VK_FORMAT_R16G16_SFLOAT, 4, 2},
+        {"32_32 FLOAT", 11, 7, VK_FORMAT_R32G32_SFLOAT, 8, 2},
+        {"32_32_32_32 FLOAT", 14, 7, VK_FORMAT_R32G32B32A32_SFLOAT, 16, 4},
+    }};
+    constexpr std::array<std::array<std::uint32_t, 4>, 4> two{{{0, 1}, {0, 3}, {1, 0}, {3, 0}}};
+    constexpr std::array<std::array<std::uint32_t, 4>, 4> four{{{0, 1, 2, 3}, {2, 1, 0, 3}, {3, 2, 1, 0}, {3, 0, 1, 2}}};
+    constexpr std::array<std::uint8_t, 4> twoMappings{0xe4u, 0xecu, 0xe1u, 0xe3u};
+    constexpr std::array<std::uint8_t, 4> fourMappings{0xe4u, 0xc6u, 0x1bu, 0x93u};
+    const float w = exported[3];
+    for (const auto& layoutCase : layouts) {
+        for (std::uint32_t swap = 0; swap < 4; ++swap) {
+            const bool pair = layoutCase.channels == 2;
+            const auto& order = pair ? two[swap] : four[swap];
+            const std::string name = std::string(layoutCase.name) + " COMP_SWAP " + std::to_string(swap);
+            const TargetFormat target{name.c_str(), (layoutCase.format << 2u) | (layoutCase.number << 8u) | (swap << 11u) | 0x8000u, layoutCase.vkFormat, layoutCase.elementBytes, layoutCase.format == 3, layoutCase.channels, pair ? twoMappings[swap] : fourMappings[swap]};
+            const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, target.elementBytes);
+            Block block(layout.Bytes());
+            const auto color = DecodeTarget(block, target);
+            auto copy = Blend(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD);
+            copy.blendEnable = VK_FALSE;
+            auto before = Fill(block, layout, target);
+            Draw(device, color, copy, Program(exported, 0u));
+            Check(device, block, layout, target, before, [&](float, float) { return Color{exported[order[0]], exported[order[1]], exported[order[2]], exported[order[3]]}; }, "an unblended export");
+            if (!pair) continue;
+            before = Fill(block, layout, target);
+            Draw(device, color, Blend(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD), Program(exported, 0u));
+            Check(device, block, layout, target, before, [&](float first, float second) { return Color{exported[order[0]] + first * (1.0f - w), exported[order[1]] + second * (1.0f - w)}; }, "one equation blended by source alpha");
+        }
+    }
+}
 
 }
 
@@ -321,13 +367,13 @@ int main() {
         const float w = exported[3];
         const std::array<BlendCase, 4> cases{{
             {"SRC_ALPHA + ONE_MINUS_SRC_ALPHA, alpha ONE + ZERO", Blend(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD), true,
-                [&](float r, float) { return std::array<float, 2>{x * w + r * (1.0f - w), w}; }},
+                [&](float r, float) { return Color{x * w + r * (1.0f - w), w}; }},
             {"ONE + ONE, alpha ZERO + ONE_MINUS_SRC_ALPHA", Blend(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD), true,
-                [&](float r, float g) { return std::array<float, 2>{x + r, g * (1.0f - w)}; }},
+                [&](float r, float g) { return Color{x + r, g * (1.0f - w)}; }},
             {"ONE + ZERO, alpha ONE reverse-subtract ONE", Blend(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_REVERSE_SUBTRACT), true,
-                [&](float, float g) { return std::array<float, 2>{x, g - w}; }},
+                [&](float, float g) { return Color{x, g - w}; }},
             {"ONE + ONE_MINUS_SRC_ALPHA for color and alpha", Blend(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD), false,
-                [&](float r, float g) { return std::array<float, 2>{x + r * (1.0f - w), w + g * (1.0f - w)}; }},
+                [&](float r, float g) { return Color{x + r * (1.0f - w), w + g * (1.0f - w)}; }},
         }};
         for (const auto& target : Targets) {
             const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, target.elementBytes);
@@ -357,7 +403,8 @@ int main() {
             probe.blends = {{}, cases.front().blend, cases.back().blend};
             Require(!AgcDriver::Graphics::SplitsAlternateAlpha(probe), std::string(target.name) + ": the separate alpha blend of a plain target split the draw");
         }
-        std::puts("8_8 and 16_16 SWAP_ALT blend tests passed");
+        ComponentOrderTests(*device, exported);
+        std::puts("8_8 and 16_16 SWAP_ALT blend and component order tests passed");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
