@@ -60,6 +60,7 @@ extern "C" int APS5_VABI fpurge_nid_postfix(FileStream* stream) {
     }
     stream->ClearPushback();
 #ifdef _WIN32
+    stream->DropPushbackBuffer();
     auto* state = reinterpret_cast<UcrtStreamState*>(native);
     state->pointer = state->base;
     state->count = 0;
