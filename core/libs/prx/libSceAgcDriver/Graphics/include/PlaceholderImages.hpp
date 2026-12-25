@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_PLACEHOLDERIMAGES_HPP
 
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "RuntimeAbi.hpp"
 #include <array>
 #include <cstdint>
@@ -21,6 +22,8 @@ struct PlaceholderImageShape {
     VkImageType type;
     VkImageViewType viewType;
     VkSampleCountFlagBits samples;
+    std::uint32_t layers = 1u;
+    VkImageCreateFlags flags = 0u;
 };
 
 constexpr PlaceholderImageShape PlaceholderImageShapeOf(std::uint32_t heap) {
@@ -34,6 +37,11 @@ constexpr PlaceholderImageShape PlaceholderImageShapeOf(std::uint32_t heap) {
     constexpr std::array<VkSampleCountFlagBits, PlaceholderDimensionsPerClass> samples{VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT,
                                                                                        VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_4_BIT,
                                                                                        VK_SAMPLE_COUNT_1_BIT};
+    if (heap == ShaderRecompiler::RuntimeAbi::CubeImageBinding) {
+        return {formats[0], static_cast<VkFormatFeatureFlags>(VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT),
+                static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_TYPE_2D,
+                VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, VK_SAMPLE_COUNT_1_BIT, CubeFaces, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT};
+    }
     const auto index = heap - ShaderRecompiler::RuntimeAbi::FirstImageBinding;
     const auto kind = index / PlaceholderDimensionsPerClass;
     const auto format = formats[kind];
@@ -52,8 +60,9 @@ constexpr PlaceholderImageShape PlaceholderImageShapeOf(std::uint32_t heap) {
             samples[dimension]};
 }
 
-constexpr std::optional<PlaceholderImageShape> PlaceholderImageShapeForDevice(std::uint32_t heap, bool storageImageMultisample, bool imageInt64Atomics) {
+constexpr std::optional<PlaceholderImageShape> PlaceholderImageShapeForDevice(std::uint32_t heap, bool storageImageMultisample, bool imageInt64Atomics, bool imageCubeArray) {
     auto shape = PlaceholderImageShapeOf(heap);
+    if (!imageCubeArray && heap == ShaderRecompiler::RuntimeAbi::CubeImageBinding) return std::nullopt;
     if (!storageImageMultisample && (shape.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 && shape.samples != VK_SAMPLE_COUNT_1_BIT) return std::nullopt;
     if (!imageInt64Atomics && shape.format == VK_FORMAT_R64_UINT) {
         shape.format = VK_FORMAT_R32G32_UINT;
@@ -63,11 +72,11 @@ constexpr std::optional<PlaceholderImageShape> PlaceholderImageShapeForDevice(st
 }
 
 template<typename TSupported>
-std::uint64_t MissingPlaceholderHeaps(bool nullDescriptors, bool storageImageMultisample, bool imageInt64Atomics, TSupported&& supported) {
+std::uint64_t MissingPlaceholderHeaps(bool nullDescriptors, bool storageImageMultisample, bool imageInt64Atomics, bool imageCubeArray, TSupported&& supported) {
     std::uint64_t missing = 0;
     if (nullDescriptors) return missing;
     for (std::uint32_t index = 0; index < ShaderRecompiler::RuntimeAbi::ImageBindingCount; ++index) {
-        const auto shape = PlaceholderImageShapeForDevice(ShaderRecompiler::RuntimeAbi::FirstImageBinding + index, storageImageMultisample, imageInt64Atomics);
+        const auto shape = PlaceholderImageShapeForDevice(ShaderRecompiler::RuntimeAbi::FirstImageBinding + index, storageImageMultisample, imageInt64Atomics, imageCubeArray);
         if (!shape || !supported(*shape)) missing |= std::uint64_t{1} << index;
     }
     return missing;

@@ -4,6 +4,7 @@
 #include "RdnaDecoder/DiagnosticSink.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "CacheKey.hpp"
+#include "PipelineSpecialization.hpp"
 #include "ShaderCachePack.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "SpirvBackend/src/SpirvInstructionOperands.hpp"
@@ -106,7 +107,7 @@ static_assert(sizeof(FragmentParameter) == 16, "FragmentParameter changed: updat
 static_assert(sizeof(CompiledShaderInfo) == 352, "CompiledShaderInfo changed: update the info encoder");
 static_assert(sizeof(ShaderInfo) == 232, "ShaderInfo changed: update the info encoder");
 static_assert(sizeof(BufferResource) == 64, "BufferResource changed: update the info encoder");
-static_assert(sizeof(ImageResource) == 248, "ImageResource changed: update the info encoder");
+static_assert(sizeof(ImageResource) == 252, "ImageResource changed: update the info encoder");
 static_assert(sizeof(SamplerResource) == 24, "SamplerResource changed: update the info encoder");
 static_assert(sizeof(SampledResourcePair) == 16, "SampledResourcePair changed: update the info encoder");
 static_assert(sizeof(StageInput) == 56, "StageInput changed: update the info encoder");
@@ -152,7 +153,7 @@ constexpr std::size_t fieldCount() {
 
 static_assert(fieldCount<ShaderInfo>() == 24, "ShaderInfo changed: update the info encoder");
 static_assert(fieldCount<BufferResource>() == 16, "BufferResource changed: update the info encoder");
-static_assert(fieldCount<ImageResource>() == 57, "ImageResource changed: update the info encoder");
+static_assert(fieldCount<ImageResource>() == 58, "ImageResource changed: update the info encoder");
 static_assert(fieldCount<SamplerResource>() == 9, "SamplerResource changed: update the info encoder");
 static_assert(fieldCount<SampledResourcePair>() == 4, "SampledResourcePair changed: update the info encoder");
 static_assert(fieldCount<StageInput>() == 5, "StageInput changed: update the info encoder");
@@ -963,6 +964,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(image.constantSwizzleCompatible);
         out.Value(image.cubeFaceCompatible);
         out.Value(image.shortCubeCompatible);
+        out.Value(image.cubeViewCompatible);
         out.Value(image.flatVolumeCompatible);
         out.Value(image.singleMipPlaneBiasCompatible);
         out.Value(image.volumeArraySampleCompatible);
@@ -1094,6 +1096,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(image.constantSwizzleCompatible);
         in.Value(image.cubeFaceCompatible);
         in.Value(image.shortCubeCompatible);
+        in.Value(image.cubeViewCompatible);
         in.Value(image.flatVolumeCompatible);
         in.Value(image.singleMipPlaneBiasCompatible);
         in.Value(image.volumeArraySampleCompatible);
@@ -1796,19 +1799,26 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_VERIFY_TABLE_RESOLUTION_REUSE",
 };
 
-const std::vector<std::byte>& switchKey() {
-    static const std::vector<std::byte> key = [] {
-        std::vector<std::byte> bytes;
-        Writer writer(bytes);
-        for (const auto name : Generated::RecompilerSwitches) {
-            if (std::find(std::begin(NeutralSwitches), std::end(NeutralSwitches), name) != std::end(NeutralSwitches)) continue;
-            const char* value = std::getenv(std::string(name).c_str());
-            if (value == nullptr) continue;
-            writer.Text(std::string(name));
-            writer.Text(value);
+std::vector<std::byte> switchKeyFor(const std::function<const char*(const char*)>& environment) {
+    std::vector<std::byte> bytes;
+    Writer writer(bytes);
+    for (const auto name : Generated::RecompilerSwitches) {
+        if (std::find(std::begin(NeutralSwitches), std::end(NeutralSwitches), name) != std::end(NeutralSwitches)) continue;
+        const std::string text(name);
+        const char* value = environment(text.c_str());
+        if (value == nullptr) continue;
+        if (name == PipelineSpecialization::RuntimeDescriptorFieldsSwitch) {
+            if (!PipelineSpecialization::SwitchValueOn(value)) continue;
+            value = "1";
         }
-        return bytes;
-    }();
+        writer.Text(text);
+        writer.Text(value);
+    }
+    return bytes;
+}
+
+const std::vector<std::byte>& switchKey() {
+    static const auto key = switchKeyFor([](const char* name) -> const char* { return std::getenv(name); });
     return key;
 }
 
@@ -2492,6 +2502,16 @@ DiskStore& store() {
 
 std::uint64_t SourceVersion() {
     return SourceVersionFor(NanSpeculation(), ExactF32Arithmetic());
+}
+
+std::vector<std::byte> SwitchKey(const std::function<const char*(const char*)>& environment) {
+    return switchKeyFor(environment);
+}
+
+std::string PipelineJournalName() {
+    if (!PipelineSpecialization::RuntimeDescriptorFields(true)) return "pipelines.journal";
+    static const auto runtimeFields = HashBytes(switchKeyFor([](const char* name) -> const char* { return std::string_view(name) == PipelineSpecialization::RuntimeDescriptorFieldsSwitch ? "1" : nullptr; }));
+    return "pipelines-" + hex(runtimeFields) + ".journal";
 }
 
 std::uint64_t SourceVersionFor(const NanSpeculationConfig& speculation, bool exactF32) {

@@ -243,7 +243,16 @@ void CheckHeaps() {
     Require(BindingAllocator{}.FindBinding(allocate(image, 40u).layout, DescriptorBindingForImage(image)).resources.size() == 40u, "a sampled heap does not hold 40 images of one class");
     Require(BindingAllocator{}.FindBinding(allocate(image, RuntimeAbi::SampledHeapCapacity).layout, DescriptorBindingForImage(image)).resources.size() == RuntimeAbi::SampledHeapCapacity, "a sampled heap does not hold a full class of images");
     Require(BindingAllocator{}.FindBinding(allocate(image, 65u).layout, DescriptorBindingForImage(image)).resources.size() == 65u, "a sampled heap does not hold 65 images of one class");
-    Reject([&] { allocate(image, 1u, RuntimeAbi::SamplerHeapCapacity + 1u); }, "metadata capacity");
+    Reject([&] { allocate(image, 1u, RuntimeAbi::SamplerHeapCapacity + 1u); }, "sampler pairs");
+    {
+        IrProgram program;
+        program.Metadata().shaderInfoComplete = true;
+        program.Resources().info.images.assign(1u, image);
+        program.Resources().info.samplers.resize(ShaderInfo::MaxSamplers);
+        for (std::uint32_t sampler = 0u; sampler + RuntimeAbi::SamplerHeapCapacity / 2u < ShaderInfo::MaxSamplers; ++sampler) program.Resources().info.samplers[sampler].table = 0u;
+        const auto tableSamplers = BindingAllocator{}.Allocate(program, {0u, 0u, 0u, 128u});
+        Require(BindingAllocator{}.FindBinding(tableSamplers.layout, DescriptorBindingKind::Samplers).resources.size() == RuntimeAbi::SamplerHeapCapacity && tableSamplers.layout.ShaderDataDwords() == single.layout.ShaderDataDwords(), "a shader with 32 direct samplers among 128 did not fill the sampler heap with the same runtime layout");
+    }
     image.resourceClass = ImageResourceClass::Storage;
     image.mipMode = ImageMipMode::DynamicStorage;
     image.mipCount = RuntimeAbi::StorageMipSlots;
@@ -277,12 +286,24 @@ void CheckHeaps() {
             image.atomic = group >= 6u;
             image.atomic64 = group == 7u;
             image.dimension = dimension;
+            if (image.depthCompare && (dimension == RdnaImageDimension::Dim2DMsaa || dimension == RdnaImageDimension::Dim2DMsaaArray)) {
+                Reject([&] { static_cast<void>(DescriptorBindingForImage(image)); }, "depth-compare image cannot be multisampled");
+                continue;
+            }
             const auto binding = DescriptorBindingForImage(image);
             Require(classes.insert(static_cast<std::uint32_t>(binding)).second, "typed image classes overlap");
             Require(RuntimeAbi::HeapCapacity(binding) == (group < 4u ? RuntimeAbi::SampledHeapCapacity : RuntimeAbi::StorageHeapCapacity), "typed image class has an invalid capacity");
         }
     }
-    Require(classes.size() == RuntimeAbi::ImageBindingCount && *classes.begin() == 1u && *classes.rbegin() == RuntimeAbi::ImageBindingCount, "typed image class mapping is incomplete");
+    image = {};
+    image.resourceClass = ImageResourceClass::Sampled;
+    image.numericClass = IrTextureNumericClass::Float;
+    image.dimension = RdnaImageDimension::Dim2DArray;
+    image.cube = true;
+    const auto cubeBinding = DescriptorBindingForImage(image);
+    Require(static_cast<std::uint32_t>(cubeBinding) == RuntimeAbi::CubeImageBinding && classes.insert(RuntimeAbi::CubeImageBinding).second, "the cube view class shares a binding with another image class");
+    Require(RuntimeAbi::HeapCapacity(cubeBinding) == RuntimeAbi::SampledHeapCapacity, "the cube view class has an invalid capacity");
+    Require(classes.size() == RuntimeAbi::ImageBindingCount - 1u && *classes.begin() == 1u && *classes.rbegin() == RuntimeAbi::ImageBindingCount, "typed image class mapping is incomplete");
     Reject([] { RuntimeAbi::HeapCapacity(RuntimeAbi::Binding::ShaderData); }, "not a typed heap");
 }
 

@@ -51,7 +51,7 @@ std::uint32_t DescriptorElementPointer(SpirvEmitterState& state, std::uint32_t r
     }
     const auto pointer = state.module.AllocateId();
     const bool heap = kind == DescriptorBindingKind::Samplers || ImageBindingResourceClass(kind) != ImageResourceClass::None;
-    const auto index = heap && !state.registrationModules ? state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::DescriptorIndex(static_cast<std::uint32_t>(kind), arrayIndex), arrayIndex) : ConstantU32(state, arrayIndex);
+    const auto index = heap && !state.runtimeImageHeaps ? state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::DescriptorIndex(static_cast<std::uint32_t>(kind), arrayIndex), arrayIndex) : ConstantU32(state, arrayIndex);
     state.module.AddFunction(spv::OpAccessChain, resultPtrType, pointer, variableId, index);
     return pointer;
 }
@@ -156,7 +156,9 @@ std::uint32_t ImageType(SpirvEmitterState& state, const ImageResource& image) {
         }
     }
     const auto scalar = image.atomic64 && !lockedAtomic64 ? TypeScalarU64(state) : ImageScalarType(state, image.numericClass);
-    return state.module.Type(spv::OpTypeImage, scalar, info.spirvDimension, image.depthCompare ? 1u : 0u, info.arrayed, info.multisampled, sampled, format);
+    const bool cubeView = SamplesCubeView(image);
+    if (cubeView) state.module.EmitCapability(spv::CapabilitySampledCubeArray);
+    return state.module.Type(spv::OpTypeImage, scalar, cubeView ? static_cast<std::uint32_t>(spv::DimCube) : info.spirvDimension, image.depthCompare ? 1u : 0u, info.arrayed, info.multisampled, sampled, format);
 }
 
 std::uint32_t ImageViewSizeType(SpirvEmitterState& state, RdnaImageDimension dimension) {

@@ -992,6 +992,10 @@ DescriptorBindingKind DescriptorBindingForImage(const ImageResource& image) {
         if (image.atomic) {
             fail("DescriptorBindingForImage sampled image cannot be atomic");
         }
+        if (SamplesCubeView(image)) return static_cast<DescriptorBindingKind>(RuntimeAbi::CubeImageBinding);
+        if (image.depthCompare && (image.dimension == RdnaImageDimension::Dim2DMsaa || image.dimension == RdnaImageDimension::Dim2DMsaaArray)) {
+            fail("DescriptorBindingForImage depth-compare image cannot be multisampled");
+        }
         switch (image.numericClass) {
             case IrTextureNumericClass::Float:
                 base = image.depthCompare ? FirstComparisonImageBinding : sampledFloatBinding;
