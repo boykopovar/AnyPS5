@@ -343,7 +343,21 @@ if(BUILD_TESTING)
     add_test_executable(request_serializer_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/tests/RequestSerializerTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/ControlFlow/src/RequestSerializer.cpp)
+    set(spirvTargetHeader "${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/Recompiler.hpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${spirvTargetHeader}")
+    file(STRINGS "${spirvTargetHeader}" spirvTargetLines REGEX "^(struct [A-Za-z0-9]+ |    bool [A-Za-z0-9]+( = (true|false))?;)")
+    set(spirvTargetBools "")
+    set(inSpirvTarget OFF)
+    foreach(line IN LISTS spirvTargetLines)
+        if(line MATCHES "^struct ([A-Za-z0-9]+)")
+            string(COMPARE EQUAL "${CMAKE_MATCH_1}" "SpirvTarget" inSpirvTarget)
+        elseif(inSpirvTarget AND line MATCHES "^    bool ([A-Za-z0-9]+)")
+            string(APPEND spirvTargetBools "{\"${CMAKE_MATCH_1}\", &ShaderRecompiler::SpirvTarget::${CMAKE_MATCH_1}},\n")
+        endif()
+    endforeach()
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/request_serializer/SpirvTargetBools.inc" CONTENT "${spirvTargetBools}" @ONLY)
     target_include_directories(request_serializer_tests PRIVATE
+        ${CMAKE_CURRENT_BINARY_DIR}/request_serializer
         ${CMAKE_CURRENT_SOURCE_DIR}/core/libs
         ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler
         ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/ControlFlow/include)

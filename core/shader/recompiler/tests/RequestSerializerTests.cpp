@@ -1933,10 +1933,45 @@ void VerifyRequestLayouts() {
     }
 }
 
+struct SpirvTargetBool {
+    std::string_view name;
+    bool ShaderRecompiler::SpirvTarget::*member;
+};
+
+constexpr std::array SpirvTargetBools{std::to_array<SpirvTargetBool>({
+#include "SpirvTargetBools.inc"
+})};
+
+void VerifyGraphicsFieldsTarget() {
+    using namespace ShaderRecompiler;
+    if (PipelineSpecialization::RuntimeGraphicsFields(false)) return;
+    const RequestSerializer serializer;
+    std::size_t listed = 0u;
+    for (const auto& [name, member] : SpirvTargetBools) {
+        RecompileRequest request{};
+        request.graphics.emplace();
+        const bool value = !(request.target.*member);
+        request.target.*member = value;
+        const bool written = serializer.Deserialize(serializer.Serialize(request)).request.target.*member == value;
+        const bool flag = std::ranges::find(GraphicsFieldsTargetFlags, member, &RequestTargetFlag::member) != GraphicsFieldsTargetFlags.end();
+        if (flag) ++listed;
+        if (!written && !flag) continue;
+        request.graphics->specializedImageSelectors = true;
+        bool kept = false;
+        try {
+            kept = written && serializer.Deserialize(serializer.Serialize(request)).request.target.*member == value;
+        } catch (const std::runtime_error&) {
+        }
+        if (!kept) throw std::runtime_error("SpirvTarget::" + std::string(name) + " is not kept both with and without run-time graphics fields; GraphicsFieldsTargetFlags lists the flags version 93 adds");
+    }
+    Require(listed == GraphicsFieldsTargetFlags.size());
+}
+
 int main(int argc, char** argv) {
     VerifyGraphicsFields();
     VerifyRequestLayouts();
     if (argc == 2 && std::string_view(argv[1]) == "--layouts") return 0;
+    VerifyGraphicsFieldsTarget();
     VerifyCoupledF16F64Denorms();
     VerifyDescriptorLimits();
     VerifyBindlessGcnGuestShaders();
