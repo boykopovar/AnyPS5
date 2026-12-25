@@ -58,6 +58,7 @@
 #endif
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
+#include "prx/libc/include/GuestFileName.hpp"
 #include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -329,7 +330,7 @@ std::string JoinNames(const std::vector<std::string>& names) {
 
 std::filesystem::path Child(std::filesystem::path parent, const std::string& name) {
     parent /= "";
-    parent += name;
+    parent += GuestFileName::ToHost(name);
     return parent;
 }
 
@@ -364,7 +365,7 @@ std::filesystem::path ResolveHostPath(std::filesystem::path root, const std::vec
         }
         const bool last = module != ModuleLookup::None && std::next(part) == relative.end();
         const auto relinked = RelinkedModuleName(candidate);
-        NameMatch names[] = {{*part}, {relinked.filename().string()}};
+        NameMatch names[] = {{GuestFileName::ToHost(*part)}, {relinked.filename().string()}};
         error = MatchNames(root, std::span(names, last ? 2 : 1));
         if (names[0].ambiguous) throw GuestPathAmbiguityError("Ambiguous case-insensitive guest path: " + candidate.string());
         const bool matched = !error && names[0].path;
@@ -621,7 +622,7 @@ struct GuestSpelling {
 };
 static std::optional<GuestSpelling> GuestPathOfHost(WorkingDirectory& state, const std::filesystem::path& host, const AliasState& aliases) {
     std::optional<std::string> rootGuest;
-    if (const auto relative = HostRelative(host, state.root)) { const auto spelling = relative->generic_string(); if (spelling.find('\\') == std::string::npos) rootGuest = spelling; }
+    if (const auto relative = HostRelative(host, state.root)) { const auto spelling = GuestFileName::FromHost(relative->generic_string()); if (spelling.find('\\') == std::string::npos) rootGuest = spelling; }
     const auto shadowed = [&aliases](const std::string& guest) {
         const auto path = TrimSlashes(guest.c_str());
         for (const auto& prefix : aliases.blocked) if (HasPrefix(path, prefix)) return true;
@@ -639,7 +640,7 @@ static std::optional<GuestSpelling> GuestPathOfHost(WorkingDirectory& state, con
         const auto relative = HostRelative(host, aliasRoot);
         if (!relative) continue;
         if (guest && aliasRoot.native().size() <= longest) continue;
-        const auto candidate = relative->empty() ? prefix : prefix + "/" + relative->generic_string();
+        const auto candidate = relative->empty() ? prefix : prefix + "/" + GuestFileName::FromHost(relative->generic_string());
         const auto forward = selected(candidate);
         if (!forward || *forward != prefix || candidate.find('\\') != std::string::npos) continue;
         longest = aliasRoot.native().size();
@@ -680,7 +681,7 @@ std::optional<std::vector<std::string>> PhysicalParent(WorkingDirectory& state, 
     const auto relative = HostRelative(physical, state.root);
     if (!relative) return std::nullopt;
     std::vector<std::string> parent;
-    for (const auto& part : *relative) if (!part.empty()) parent.push_back(part.generic_string());
+    for (const auto& part : *relative) if (!part.empty()) parent.push_back(GuestFileName::FromHost(part.generic_string()));
     if (!parent.empty()) parent.pop_back();
     return parent;
 }
@@ -750,7 +751,7 @@ std::filesystem::path Resolve(WorkingDirectory& state, const char* path, const A
     if (std::filesystem::path input(text); input.has_root_name()) return PathOrRelinkedModule(input, module);
 #endif
     if (text.empty() || text.front() != '/') {
-        const auto current = g_resolutionBase ? std::string(g_resolutionBase) : state.current.lexically_relative(state.root).generic_string();
+        const auto current = g_resolutionBase ? std::string(g_resolutionBase) : GuestFileName::FromHost(state.current.lexically_relative(state.root).generic_string());
         text = (current == "." ? std::string() : current) + "/" + text;
     }
     std::vector<std::string> names;
@@ -1313,7 +1314,7 @@ extern "C" std::filesystem::path ResolveDiskPath_nid_no_patch(const char* path) 
 }
 
 static bool GuestRelativePath(const char* path, std::string& text) {
-    text.assign(path);
+    text = GuestFileName::ToHost(path);
     for (auto& character : text) if (character == '\\') character = '/';
     const std::filesystem::path native(text);
     if (native.has_root_name() || native.has_root_directory()) return false;
@@ -1770,7 +1771,7 @@ extern "C" char* APS5_VABI getcwd_nid_postfix(char* buffer, std::size_t size) {
             errno = error ? DirectoryFailure(error) : 2; return nullptr;
         }
         const auto relative = state.current.lexically_relative(state.root);
-        const auto path = relative == "." ? std::string("/") : "/" + relative.generic_string();
+        const auto path = relative == "." ? std::string("/") : "/" + GuestFileName::FromHost(relative.generic_string());
         const auto required = path.size() + 1;
         if (buffer) {
             if (size < required) { errno = 34; return nullptr; }
