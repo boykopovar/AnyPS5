@@ -9371,6 +9371,21 @@ void StorageTexture::releaseReadTraps(bool sharingPages) {
 #endif
 }
 
+bool StorageTexture::sharesPagesWithReadTrap() const {
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    if (!labelTrapsSet.load(std::memory_order_relaxed)) return false;
+    const auto page = TrapPage();
+    const auto first = descriptor.baseAddress & ~(page - 1);
+    const auto bytes = static_cast<std::size_t>(((descriptor.baseAddress + guestBytes + page - 1) & ~(page - 1)) - first);
+    const auto trapped = [&](const StorageTexture* texture) { return texture != this && texture->readTrapped.load(std::memory_order_acquire) && texture->overlaps(first, bytes); };
+    auto& pending = Pending();
+    std::lock_guard lock(pending.mutex);
+    return std::any_of(pending.textures.begin(), pending.textures.end(), trapped) || std::any_of(pending.flushing.begin(), pending.flushing.end(), trapped);
+#else
+    return false;
+#endif
+}
+
 void StorageTexture::storeTrappedOverlaps(const char* reason) {
 #if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     if (!labelTrapsSet.load(std::memory_order_relaxed)) return;
@@ -9568,11 +9583,12 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     std::vector<bool> readEarly(trackedLayers, false);
     for (std::uint32_t layer = 0; layer < trackedLayers && segments.empty(); ++layer) readEarly[layer] = layers[layer] && !layerOriginal[layer];
     const auto earlyRuns = unitRuns(readEarly);
-    if (!earlyRuns.empty()) {
+    const bool decideFirst = !earlyRuns.empty() && sharesPagesWithReadTrap();
+    if (!earlyRuns.empty() && !decideFirst) {
         releaseReadTraps(true);
         original.resize(static_cast<std::size_t>(guestBytes));
+        for (const auto& [begin, end] : earlyRuns) GuestMemory::ReadCommitted(descriptor.baseAddress + begin, std::span(original).subspan(static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin)));
     }
-    for (const auto& [begin, end] : earlyRuns) GuestMemory::ReadCommitted(descriptor.baseAddress + begin, std::span(original).subspan(static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin)));
     if (const auto hook = storeSnapshotHookForTest.load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     // The keep-blocks decision must see every CPU write to the stored span up to now, so it
     // bypasses the per-packet collect memo (a Refresh collect earlier in the same packet would
@@ -9938,6 +9954,10 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
         return;
     }
     releaseReadTraps(true);
+    if (decideFirst) {
+        storeLayers(layers);
+        return;
+    }
     // A surface whose memory is no longer registered (freed, or re-registered under another
     // allocation: no readable registered range contains it) has nothing to receive its results;
     // the round trip through the CPU below would store stale texels over whatever the memory
