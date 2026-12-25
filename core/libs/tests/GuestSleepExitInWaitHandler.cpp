@@ -1,0 +1,107 @@
+#include "SceTypes.hpp"
+#include "prx/libkernel/Pthread/include/Pthread.hpp"
+#include "prx/libkernel/Pthread/include/ThreadLifecycle.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <array>
+#endif
+
+extern "C" void KernelWakeSleepers_nid_no_patch();
+
+static constexpr int SigUsr1 = 30;
+static constexpr auto Limit = std::chrono::seconds(5);
+static constexpr KernelUseconds WakeableMicros = 1000;
+static constexpr int Rounds = 20;
+static constexpr int LaterSleeps = 5;
+#ifdef _WIN32
+static constexpr std::size_t ReusedHandles = 64;
+#endif
+
+static std::atomic<bool> started{false};
+static std::atomic<bool> slept{false};
+
+static void Check(bool value, const char* what) {
+    if (value) return;
+    std::fprintf(stderr, "failed: %s\n", what);
+    std::fflush(stderr);
+    std::_Exit(1);
+}
+
+static void Await(const std::atomic<bool>& flag, const char* what) {
+    const auto deadline = std::chrono::steady_clock::now() + Limit;
+    while (!flag.load()) {
+        Check(std::chrono::steady_clock::now() < deadline, what);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+static void APS5_VABI ExitingHandler(int, void*) { scePthreadExit(nullptr); }
+
+static void* APS5_VABI Sleeper(void*) {
+    started.store(true);
+    for (;;) Check(sceKernelUsleep_nid_postfix(WakeableMicros) == 0, "sleep");
+}
+
+static void* APS5_VABI LaterSleeper(void*) {
+    for (int sleep = 0; sleep < LaterSleeps; ++sleep) Check(sceKernelUsleep_nid_postfix(WakeableMicros) == 0, "later sleep");
+    slept.store(true);
+    return nullptr;
+}
+
+static void ExitInSleep() {
+    Pthread thread = nullptr;
+    started.store(false);
+    Check(scePthreadCreate(&thread, nullptr, Sleeper, nullptr, "sleeper") == 0, "create");
+    Await(started, "the sleeper did not start");
+    Check(sceKernelRaiseException(thread, SigUsr1) == 0, "raise");
+    Await(thread->_finished, "the sleeper did not exit from the handler");
+    Check(scePthreadJoin(thread, nullptr) == 0, "join");
+}
+
+static void WakeSleepers() {
+    std::atomic<bool> woken{false};
+    std::thread waker([&] {
+        KernelWakeSleepers_nid_no_patch();
+        woken.store(true);
+    });
+    Await(woken, "waking the sleepers did not return after a sleeper had exited");
+    waker.join();
+}
+
+static void SleepAgain() {
+    Pthread thread = nullptr;
+    slept.store(false);
+    Check(scePthreadCreate(&thread, nullptr, LaterSleeper, nullptr, "later") == 0, "create a later sleeper");
+    Await(slept, "a later sleep did not return after a sleeper had exited");
+    Check(scePthreadJoin(thread, nullptr) == 0, "join the later sleeper");
+}
+
+int main() {
+    Check(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(&ExitingHandler)) == 0, "install the handler");
+    for (int round = 0; round < Rounds; ++round) {
+        ExitInSleep();
+#ifdef _WIN32
+        std::array<HANDLE, ReusedHandles> events{};
+        for (auto& event : events) Check((event = CreateEventW(nullptr, TRUE, FALSE, nullptr)) != nullptr, "create an event");
+#endif
+        WakeSleepers();
+#ifdef _WIN32
+        for (const auto event : events) {
+            Check(WaitForSingleObject(event, 0) == WAIT_TIMEOUT, "waking the sleepers set an event that reuses a handle of the exited thread");
+            CloseHandle(event);
+        }
+#endif
+        SleepAgain();
+    }
+    return 0;
+}
