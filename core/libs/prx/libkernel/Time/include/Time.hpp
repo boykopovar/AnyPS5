@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBKERNEL_TIME_INCLUDE_TIME_HPP
 #define CORE_LIBS_PRX_LIBKERNEL_TIME_INCLUDE_TIME_HPP
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include "SceTypes.hpp"
@@ -25,16 +26,33 @@ extern "C" {
 #ifdef _WIN32
     int APS5_VABI ClockTimeWin32ErrorToGuestErrno_nid_no_patch(std::uint32_t error);
     bool HostThreadCpuNanos_nid_no_patch(void* thread, std::uint64_t* nanos);
+#elif defined(__APPLE__)
+    bool HostMachThreadCpuNanos_nid_no_patch(unsigned int thread, std::uint64_t* nanos);
 #endif
     int APS5_VABI gettimeofday_nid_postfix(KernelTimeval* tv, KernelTimezone* tz);
     void SetGuestTimezone_nid_no_patch(std::int32_t minutesWest, std::int32_t daylightTime);
     void ResetGuestTimezone_nid_no_patch();
+    bool StoredGuestTimezone_nid_no_patch(std::int32_t* minutesEast, std::int32_t* daylightMinutes);
 #ifdef APS5_MQUEUE_TESTING
     void SetRealtimeClockHookForTesting(RealtimeClockHookForTesting hook);
 #endif
+#ifdef APS5_SLEEP_HOLD_TESTING
+    std::uint64_t HeldGuestSleepsForTesting();
+    std::uint64_t HoldingGuestSleepsForTesting();
+    std::uint64_t ChainHoldingGuestSleepsForTesting();
+#endif
 
+    bool KernelGuestClockPauseEnabled_nid_no_patch();
     void KernelPauseGuestClock_nid_no_patch();
     void KernelResumeGuestClock_nid_no_patch();
+    std::uint64_t KernelGuestClockNanos_nid_no_patch();
+    std::uint64_t KernelGuestClockPausedNanos_nid_no_patch();
+    std::uint64_t KernelGuestClockPauseGeneration_nid_no_patch();
+    void KernelWaitGuestClockResume_nid_no_patch(std::uint64_t generation, std::uint64_t deadline, bool cancellable);
+    void KernelSetGuestSleepObserverForTests_nid_no_patch(void (*observer)(bool wokeAfterPause));
+    void KernelNotifyGuestSleepObserver_nid_no_patch(bool wokeAfterPause);
+    std::uint64_t KernelBeginHostStall_nid_no_patch();
+    void KernelEndHostStall_nid_no_patch(std::uint64_t stall);
 
     // Debug aid: APS5_TRACE_WAITS=1 aggregates blocking waits (event flags, semaphores, condition
     // variables, event queues) per guest call site and prints the sites that wait longest every 3 s,
@@ -46,6 +64,36 @@ extern "C" {
 inline bool KernelTraceWaitEnabled() {
     static const bool enabled = std::getenv("APS5_TRACE_WAITS") != nullptr;
     return enabled;
+}
+
+template <class TSleep>
+void SleepGuestNanos(std::uint64_t nanos, bool cancellable, TSleep sleep) {
+    if (nanos == 0 || !KernelGuestClockPauseEnabled_nid_no_patch()) {
+        sleep(nanos);
+        return;
+    }
+    KernelNotifyGuestSleepObserver_nid_no_patch(false);
+    auto pausedBefore = KernelGuestClockPausedNanos_nid_no_patch();
+    const auto start = KernelGuestClockNanos_nid_no_patch();
+    const auto target = start + std::min(nanos, UINT64_MAX - start);
+    auto remaining = nanos;
+    bool held = false;
+    for (;;) {
+        sleep(remaining);
+        if (KernelGuestClockPausedNanos_nid_no_patch() != pausedBefore) {
+            held = true;
+            KernelNotifyGuestSleepObserver_nid_no_patch(true);
+            const auto generation = KernelGuestClockPauseGeneration_nid_no_patch();
+            if (KernelGuestClockNanos_nid_no_patch() >= target) return;
+            KernelWaitGuestClockResume_nid_no_patch(generation, target, cancellable);
+            pausedBefore = KernelGuestClockPausedNanos_nid_no_patch();
+        } else if (!held) {
+            return;
+        }
+        const auto now = KernelGuestClockNanos_nid_no_patch();
+        if (now >= target) return;
+        remaining = target - now;
+    }
 }
 
 #endif

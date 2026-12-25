@@ -19,6 +19,12 @@
 #include <utility>
 #include <vector>
 
+namespace AgcDriver {
+
+class FrameTiming;
+
+}
+
 namespace AgcDriver::DriverDetail {
 
 class DrawPipeline {
@@ -48,6 +54,7 @@ public:
     static std::size_t Depth();
     static std::size_t ResumeDepth();
     static std::size_t QueuedItems();
+    static bool DueCheckQueuedBehindCommit();
     class ActiveFlag {
     public:
         operator bool() const;
@@ -94,6 +101,8 @@ public:
     static void CountPipelinedMetadataPass();
     static std::uint64_t PipelinedMetadataPasses();
     static std::uint64_t CommitClockReads();
+    static FrameTiming* BackgroundTiming();
+    static FrameTiming* ThreadTiming();
 private:
     struct Item {
         Commit commit;
@@ -188,6 +197,10 @@ public:
     static void NoteDrain(DrainSite site, bool drained);
     static std::string DrainText();
     static void NoteDrainedOpcode(std::uint32_t opcode, bool besideCommits);
+    static void GuardStores();
+    static void UnguardStores();
+    static std::uint64_t UnorderedStores();
+    static void HoldJobsUntilDrainForTest(bool hold);
     static DrawFinisher& Get();
     static bool Enabled();
     static bool OnFinisherThread();
@@ -202,6 +215,8 @@ private:
     DrawFinisher() = default;
     void run();
     inline static std::atomic<std::size_t> outstanding{0};
+    inline static std::atomic<bool> holdJobsUntilDrain{false};
+    inline static std::atomic<bool> drainRequested{false};
     std::mutex mutex;
     std::condition_variable wake;
     std::condition_variable idle;

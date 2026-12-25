@@ -15,11 +15,13 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -27,6 +29,9 @@
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 static void RequireAt(bool value, int line) {
@@ -151,6 +156,7 @@ void TestRejectedArguments() {
     Require(sceAmprAprCommandBufferConstructor(nullptr, &gatherState, &scatterState) == invalidArgument);
     Require(sceAmprAprCommandBufferConstructor(&recorder.buffer, nullptr, &scatterState) == invalidArgument);
     Require(sceAmprAprCommandBufferConstructor(&recorder.buffer, &gatherState, nullptr) == invalidArgument);
+    Require(sceAmprAmmCommandBufferConstructor(nullptr) == invalidArgument);
     Require(sceAmprCommandBufferConstructor(reinterpret_cast<Apr::CommandBufferObject*>(0x10)) == invalidPointer);
     Require(sceAmprAprCommandBufferConstructor(&recorder.buffer, reinterpret_cast<std::uint64_t*>(0x10), &scatterState) == invalidPointer);
     Require(sceAmprAprCommandBufferConstructor(&recorder.buffer, &gatherState, reinterpret_cast<std::uint64_t*>(0x10)) == invalidPointer);
@@ -250,19 +256,19 @@ void TestReadFileRejections() {
     buffer = {Apr::BufferType::Generic, 0xffff, 0xffffffff, 0xffffffff, 0, nullptr};
     Require(sceAmprAprCommandBufferReadFile(&buffer, nullptr, nullptr, 0, nullptr, 1, 0) == permissionDenied);
     Require(sceAmprAprCommandBufferReadFile(nullptr, nullptr, nullptr, 0, nullptr, 1, 0) == invalidArgument);
-    const auto requireThrow = [](Apr::CommandBufferObject* object) {
-        bool threw = false;
+    const auto requireFault = [](Apr::CommandBufferObject* object) {
+        bool faulted = false;
         try {
             sceAmprAprCommandBufferReadFile(object, nullptr, nullptr, 0, nullptr, 1, 0);
-        } catch (const std::exception&) {
-            threw = true;
+        } catch (const std::exception& error) {
+            faulted = std::string(error.what()).find("faults on") != std::string::npos;
         }
-        Require(threw);
+        Require(faulted);
     };
-    requireThrow(reinterpret_cast<Apr::CommandBufferObject*>(1));
+    requireFault(reinterpret_cast<Apr::CommandBufferObject*>(1));
     buffer = {Apr::BufferType::Generic, 0, 0, 0, 20, reinterpret_cast<std::uint8_t*>(1)};
     const auto inaccessible = buffer;
-    requireThrow(&buffer);
+    requireFault(&buffer);
     Require(std::memcmp(&buffer, &inaccessible, sizeof(buffer)) == 0);
 }
 
@@ -567,6 +573,162 @@ void TestNops() {
     Require(unbound.offset == 0 && unbound.numCommands == 0);
 }
 
+static std::uintptr_t g_objectAddress = 0;
+static std::size_t g_objectHostWrites = 0;
+
+static void CountObjectHostWrites(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_objectAddress && bytes == sizeof(Apr::CommandBufferObject)) ++g_objectHostWrites;
+}
+
+void TestNopObjectFaults() {
+    const auto faults = [](const auto& call) {
+        try {
+            call();
+        } catch (const std::exception& error) {
+            return std::string(error.what()).find("faults on") != std::string::npos;
+        }
+        return false;
+    };
+    const std::array<std::uint32_t, 2> words{1u, 2u};
+    const std::array<std::uint8_t, 8> payload{};
+    const auto requireFaults = [&](Apr::CommandBufferObject* object) {
+        Require(faults([&] { sceAmprCommandBufferNop(object, 2); }));
+        Require(faults([&] { sceAmprCommandBufferNopWithData(object, 2, words.data()); }));
+        Require(faults([&] { sceAmprCommandBufferConstructNop(object, 3, payload.data(), static_cast<std::uint32_t>(payload.size()), nullptr); }));
+    };
+    requireFaults(nullptr);
+    requireFaults(reinterpret_cast<Apr::CommandBufferObject*>(0x10));
+
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize;
+    auto* const pages = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+#else
+    const std::size_t pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* const mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* const pages = static_cast<std::uint8_t*>(mapped);
+#endif
+    Recorder recorder;
+    recorder.memory.fill(0xA5);
+    const auto memory = recorder.memory;
+    auto* const readOnly = reinterpret_cast<Apr::CommandBufferObject*>(pages);
+    auto* const noAccess = reinterpret_cast<Apr::CommandBufferObject*>(pages + pageSize);
+    std::memcpy(readOnly, &recorder.buffer, sizeof(recorder.buffer));
+    std::memcpy(noAccess, &recorder.buffer, sizeof(recorder.buffer));
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(pages, pageSize, PAGE_READONLY, &previous) != 0);
+    Require(VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+    Require(mprotect(pages, pageSize, PROT_READ) == 0);
+    Require(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    requireFaults(readOnly);
+    requireFaults(noAccess);
+    Require(std::memcmp(readOnly, &recorder.buffer, sizeof(recorder.buffer)) == 0);
+    Require(recorder.memory == memory);
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(mapped, pageSize * 2);
+#endif
+
+    g_objectAddress = reinterpret_cast<std::uintptr_t>(&recorder.buffer);
+    g_objectHostWrites = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&CountObjectHostWrites);
+    Require(sceAmprCommandBufferNop(&recorder.buffer, 2) == 0 && recorder.Offset() == 8u && recorder.Commands() == 1u);
+    Require(sceAmprCommandBufferNopWithData(&recorder.buffer, 2, words.data()) == 0 && recorder.Offset() == 20u && recorder.Commands() == 2u);
+    Require(sceAmprCommandBufferConstructNop(&recorder.buffer, 3, payload.data(), static_cast<std::uint32_t>(payload.size()), nullptr) == 0 && recorder.Commands() == 3u);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(g_objectHostWrites == 0);
+}
+
+void TestCommandBufferConstructorGuestPointers() {
+    const auto faults = [](const auto& call) {
+        try {
+            call();
+        } catch (const std::exception& error) {
+            return std::string(error.what()).find("faults on") != std::string::npos;
+        }
+        return false;
+    };
+    std::uint64_t gatherState = 0x1111;
+    std::uint64_t scatterState = 0x2222;
+    Apr::CommandBufferObject valid{};
+    valid.type = Apr::BufferType::Generic;
+    valid.recording = Apr::HostEncoded;
+    Require(sceAmprAprCommandBufferConstructor(&valid, &gatherState, &scatterState) == 0);
+    Require(valid.type == Apr::BufferType::Apr && (valid.recording & Apr::HostEncoded) == 0);
+    Require(gatherState == 0 && scatterState == 0);
+    valid.recording = Apr::HostEncoded;
+    Require(sceAmprAmmCommandBufferConstructor(&valid) == 0);
+    Require(valid.type == Apr::BufferType::Apr && (valid.recording & Apr::HostEncoded) == 0);
+
+    Require(faults([&] { sceAmprAprCommandBufferConstructor(reinterpret_cast<Apr::CommandBufferObject*>(0x10), &gatherState, &scatterState); }));
+    Require(faults([&] { sceAmprAmmCommandBufferConstructor(reinterpret_cast<Apr::CommandBufferObject*>(0x10)); }));
+
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize;
+    auto* const pages = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize * 4, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+#else
+    const std::size_t pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* const mapped = mmap(nullptr, pageSize * 4, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* const pages = static_cast<std::uint8_t*>(mapped);
+#endif
+    Apr::CommandBufferObject seed{};
+    seed.type = Apr::BufferType::Generic;
+    seed.recording = Apr::HostEncoded;
+    auto* const readOnly = reinterpret_cast<Apr::CommandBufferObject*>(pages);
+    auto* const noAccess = reinterpret_cast<Apr::CommandBufferObject*>(pages + pageSize);
+    auto* const spanning = reinterpret_cast<Apr::CommandBufferObject*>(pages + pageSize * 3 - 16);
+    auto* const straddling = spanning;
+    std::memcpy(readOnly, &seed, sizeof(seed));
+    std::memcpy(noAccess, &seed, sizeof(seed));
+    std::memcpy(spanning, &seed, sizeof(seed));
+    gatherState = 0x5555;
+    scatterState = 0x6666;
+    Require(sceAmprAprCommandBufferConstructor(spanning, &gatherState, &scatterState) == 0);
+    Require(spanning->type == Apr::BufferType::Apr && (spanning->recording & Apr::HostEncoded) == 0);
+    Require(gatherState == 0 && scatterState == 0);
+    spanning->recording = static_cast<std::uint16_t>(spanning->recording | Apr::HostEncoded);
+    Require(sceAmprAmmCommandBufferConstructor(spanning) == 0);
+    Require((spanning->recording & Apr::HostEncoded) == 0);
+    std::memcpy(spanning, &seed, sizeof(seed));
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(pages, pageSize, PAGE_READONLY, &previous) != 0);
+    Require(VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0);
+    Require(VirtualProtect(pages + pageSize * 3, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+    Require(mprotect(pages, pageSize, PROT_READ) == 0);
+    Require(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0);
+    Require(mprotect(pages + pageSize * 3, pageSize, PROT_NONE) == 0);
+#endif
+    gatherState = 0x3333;
+    scatterState = 0x4444;
+    Require(faults([&] { sceAmprAprCommandBufferConstructor(readOnly, &gatherState, &scatterState); }));
+    Require(faults([&] { sceAmprAmmCommandBufferConstructor(readOnly); }));
+    Require(faults([&] { sceAmprAprCommandBufferConstructor(noAccess, &gatherState, &scatterState); }));
+    Require(faults([&] { sceAmprAmmCommandBufferConstructor(noAccess); }));
+    Require(faults([&] { sceAmprAprCommandBufferConstructor(straddling, &gatherState, &scatterState); }));
+    Require(faults([&] { sceAmprAmmCommandBufferConstructor(straddling); }));
+    Require(std::memcmp(readOnly, &seed, sizeof(seed)) == 0);
+    Require(std::memcmp(straddling, &seed, 16) == 0);
+    Require(gatherState == 0x3333 && scatterState == 0x4444);
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(mapped, pageSize * 4);
+#endif
+}
+
 void TestNopPadding() {
     Require(sceAmprMeasureCommandSizeNop(1) == 4 && sceAmprMeasureCommandSizeNop(16) == 64);
     Require(sceAmprMeasureCommandSizeNopWithData(1) == 4 && sceAmprMeasureCommandSizeNopWithData(16) == 64);
@@ -775,7 +937,7 @@ void TestConstructed() {
     Recorder empty;
     Require(sceAmprCommandBufferConstructNop(&empty.buffer, 0, large.data(), 61, nullptr) == invalidArgument);
     Require(sceAmprCommandBufferConstructNop(&empty.buffer, 0, large.data(), 57, &word) == invalidArgument);
-    Require(sceAmprCommandBufferConstructNop(nullptr, 0, large.data(), 4, nullptr) == invalidArgument);
+    Require(sceAmprCommandBufferConstructNop(&empty.buffer, 0, large.data(), 60, &word) == invalidArgument);
     Require(sceAmprCommandBufferConstructMarker(&empty.buffer, 5, "stream", nullptr) == invalidArgument);
     Require(sceAmprCommandBufferConstructMarker(&empty.buffer, 6, "stream", nullptr) == invalidArgument);
     Require(sceAmprCommandBufferConstructMarker(&empty.buffer, 1, nullptr, nullptr) == invalidArgument);
@@ -1092,15 +1254,29 @@ void TestMalformedCommandSizes() {
     const Apr::CommandHeader overflowing{Apr::Opcode::PopMarker, std::numeric_limits<std::uint32_t>::max()};
     std::memcpy(memory.data(), &first, sizeof(first));
     std::memcpy(memory.data() + sizeof(first), &overflowing, sizeof(overflowing));
-    Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, sizeof(memory), 2, sizeof(memory), memory.data()};
-    bool rejected = false;
-    try {
-        sceKernelAprSubmitCommandBuffer(&buffer, 0);
+    const auto rejection = [](std::uint8_t* base, std::uint32_t bytes, std::uint32_t commands) {
+        Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, commands, bytes, base};
+        try {
+            sceKernelAprSubmitCommandBuffer(&buffer, 0);
+        } catch (const std::runtime_error& error) {
+            return std::string(error.what());
+        }
+        return std::string();
+    };
+    const auto at = [](const void* base, const char* format) {
+        char text[192];
+        std::snprintf(text, sizeof(text), format, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(base)));
+        return std::string(text);
+    };
+    Require(rejection(memory.data(), sizeof(memory), 2) == at(memory.data(), "APR: malformed command at offset 0x8 of the 0x10-byte command buffer at 0x%llx: 0x0000000b 0xffffffff"));
 
-    } catch (const std::runtime_error& error) {
-        rejected = std::string(error.what()).starts_with("APR: malformed command");
-    }
-    Require(rejected);
+    std::array<std::uint32_t, 2> partial{Apr::NopHeader(0), Apr::NopHeader(0)};
+    auto* const partialBase = reinterpret_cast<std::uint8_t*>(partial.data());
+    Require(rejection(partialBase, 7u, 2) == at(partialBase, "APR: truncated command buffer at offset 0x4 of the 0x7-byte command buffer at 0x%llx: 0x0f 0x00 0x52"));
+
+    std::array<std::uint32_t, 6> unknown{Apr::NopHeader(0), 0x2fu, 0x14u, 0x11223344u, 0x55667788u, 0x99aabbccu};
+    auto* const unknownBase = reinterpret_cast<std::uint8_t*>(unknown.data());
+    Require(rejection(unknownBase, sizeof(unknown), 2) == at(unknownBase, "APR: unknown opcode 47 at offset 0x4 of the 0x18-byte command buffer at 0x%llx: 0x0000002f 0x00000014 0x11223344 0x55667788"));
 }
 
 void TestResolveSymbolicLink() {
@@ -1238,7 +1414,7 @@ void TestAmmRangesAboveHintedMaps() {
     std::uintptr_t arenaBase = 0;
     std::size_t arenaBytes = 0;
     GuestArena::GuestArenaRange_nid_postfix(&arenaBase, &arenaBytes);
-    Require(start >= arenaBase && multimapEnd <= arenaBase + arenaBytes && heap + 4 * step <= start);
+    Require(start >= arenaBase + arenaBytes && heap + 4 * step <= start);
 
     for (std::uint64_t hint = heap + step; hint < heap + 4 * step; hint += step) {
         void* mapped = reinterpret_cast<void*>(hint);
@@ -2285,13 +2461,104 @@ static void TestGuestPointerAndErrnoPreservation() {
     Require(sceAmprCommandBufferDestructor(&buffer) == 0);
 }
 
-int main() {
+template <typename TCall>
+bool ThrowsRuntimeError(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+void SubmitAmmBehindFlag(Recorder& recorder, std::uint64_t& flag, std::uint64_t value, std::uint64_t& done) {
+    std::uint32_t id = 0;
+    Require(sceAmprAmmSubmitCommandBuffer3(recorder.memory.data(), recorder.Offset(), 0, &id) == 0 && id != 0);
+    Require(std::atomic_ref<std::uint64_t>(done).load(std::memory_order_acquire) != value);
+    std::atomic_ref<std::uint64_t>(flag).store(value, std::memory_order_release);
+    struct Completion {
+        std::atomic<bool> finished{false};
+        int result = -1;
+        std::exception_ptr error;
+    };
+    const auto completion = std::make_shared<Completion>();
+    std::thread([id, completion] {
+        try {
+            completion->result = sceAmprAmmWaitCommandBufferCompletion(id);
+        } catch (...) {
+            completion->error = std::current_exception();
+        }
+        completion->finished.store(true, std::memory_order_release);
+    }).detach();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!completion->finished.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(completion->finished.load(std::memory_order_acquire));
+    if (completion->error) std::rethrow_exception(completion->error);
+    Require(completion->result == 0);
+    Require(std::atomic_ref<std::uint64_t>(done).load(std::memory_order_acquire) == value);
+}
+
+void TestAmmOnQueueWorker() {
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+    std::uint64_t multimapStart = 0;
+    std::uint64_t multimapEnd = 0;
+    Require(sceAmprAmmGetVirtualAddressRanges(&start, &end, &multimapStart, &multimapEnd) == 0);
+    constexpr std::uint64_t block = 0x10000;
+    const std::uint64_t address = end - 16 * block;
+    const auto directMemory = static_cast<std::int64_t>(sceKernelGetDirectMemorySize());
+    std::int64_t direct = -1;
+    Require(sceAmprAmmGiveDirectMemory(0, directMemory, block, block, 0, &direct) == 0 && direct >= 0);
+
+    alignas(8) std::uint64_t flag = 0;
+    alignas(8) std::uint64_t done = 0;
+    Recorder maps;
+    Require(sceAmprAmmCommandBufferConstructor(&maps.buffer) == 0);
+    Require(sceAmprCommandBufferWaitOnAddress(&maps.buffer, &flag, 1, 0, 0) == 0);
+    Require(sceAmprAmmCommandBufferMapDirect(&maps.buffer, address, direct, block, 0, cpuReadWrite) == 0);
+    Require(sceAmprCommandBufferWriteAddressOnCompletion(&maps.buffer, &done, 1) == 0);
+    SubmitAmmBehindFlag(maps, flag, 1, done);
+    At(address) = 0x7777;
+    At(address + block - 8) = 0x8888;
+    Require(At(address) == 0x7777 && At(address + block - 8) == 0x8888);
+
+    std::int64_t physical = -1;
+    Require(sceKernelAllocateDirectMemory(0, directMemory, page, page, 0, &physical) == 0);
+    Require(ThrowsRuntimeError([&] {
+        void* target = reinterpret_cast<void*>(address);
+        sceKernelMapDirectMemory(&target, page, 3, 0x90, physical, 0);
+    }));
+    Require(ThrowsRuntimeError([&] {
+        void* target = reinterpret_cast<void*>(address);
+        sceKernelMapFlexibleMemory(&target, page, 3, 0x90);
+    }));
+    Require(At(address) == 0x7777);
+
+#ifdef _WIN32
+    std::array<std::uint64_t, 1> words{};
+    Require(!GuestArena::GuestArenaArmOwned_nid_no_patch(address, block, words.data(), 1, 1));
+#endif
+
+    Recorder unmaps;
+    Require(sceAmprAmmCommandBufferConstructor(&unmaps.buffer) == 0);
+    Require(sceAmprCommandBufferWaitOnAddress(&unmaps.buffer, &flag, 2, 0, 0) == 0);
+    Require(sceAmprAmmCommandBufferUnmap(&unmaps.buffer, address, block) == 0);
+    Require(sceAmprCommandBufferWriteAddressOnCompletion(&unmaps.buffer, &done, 2) == 0);
+    SubmitAmmBehindFlag(unmaps, flag, 2, done);
+    VirtualQueryInfo info{};
+    Require(sceKernelVirtualQuery(reinterpret_cast<const void*>(address), 0, &info, sizeof(info)) == 0);
+    Require((info.protection & 3) == 0);
+    Require(sceKernelReleaseDirectMemory(physical, page) == 0);
+}
+
+int main() try {
     TestRecording("frame");
     TestRecording("");
     TestRecording("1234567");
     TestRecording("12345678");
     TestRecording(std::string(300, 'a'));
     TestRejectedArguments();
+    TestCommandBufferConstructorGuestPointers();
     TestReadFileRecording();
     TestReadFileRejections();
     TestReadFileDescriptorOverlap();
@@ -2309,6 +2576,7 @@ int main() {
     TestRejectedWaitsAndCounters();
     TestNops();
     TestNopPadding();
+    TestNopObjectFaults();
     TestVersionedCommands();
     TestVersionedCounters();
     TestClearBuffer();
@@ -2322,20 +2590,40 @@ int main() {
     TestMalformedCommandSizes();
     TestResolveSymbolicLink();
     TestGatherScatter();
-    TestAmmRangesAboveHintedMaps();
+    std::uintptr_t windowBase = 0;
+    std::size_t reservedBytes = 0;
+    int reserveError = 0;
+    GuestArena::GuestArenaMapperWindow_nid_no_patch(&windowBase, &reservedBytes, &reserveError);
     TestAmmUsageStats();
-    TestAmmRemapKeepsPoolReferences();
-    TestAmmMapFailureKeepsPoolOwnership();
-    TestAmmMapsScatteredPoolPages();
-    TestAmm();
-    TestAmmRemapAndProtect();
-    TestAmmPrt();
-    TestAmmPrtAllocationFailureKeepsZeros();
-    TestKernelWriteCommands();
-    TestAmmSubmitAfterGrowth();
+    if (windowBase != 0) {
+        TestAmmRangesAboveHintedMaps();
+        TestAmmRemapKeepsPoolReferences();
+        TestAmmMapFailureKeepsPoolOwnership();
+        TestAmmMapsScatteredPoolPages();
+        TestAmm();
+        TestAmmOnQueueWorker();
+        TestAmmRemapAndProtect();
+        TestAmmPrt();
+        TestAmmPrtAllocationFailureKeepsZeros();
+        TestKernelWriteCommands();
+        TestAmmSubmitAfterGrowth();
+    } else {
+        std::fprintf(stderr, "skipped AMM window checks: host reservation failed (OS error %d)\n", reserveError);
+        std::uint64_t ignored = 0;
+        bool refused = false;
+        try {
+            sceAmprAmmGetVirtualAddressRanges(&ignored, &ignored, &ignored, &ignored);
+        } catch (const std::runtime_error&) {
+            refused = true;
+        }
+        Require(refused);
+    }
     TestExpandedBufferLifecycle();
     TestReadFileGrowsBehindHostCommands();
     TestConstructNopPayloadIntoBuffer();
     TestGuestPointerAndErrnoPreservation();
     return 0;
+} catch (const std::exception& error) {
+    std::fprintf(stderr, "GuestAmpr: %s\n", error.what());
+    return 1;
 }

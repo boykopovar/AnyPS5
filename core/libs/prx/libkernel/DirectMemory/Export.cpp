@@ -11,6 +11,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/AppMetadata/include/ParamJsonParser.hpp"
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
@@ -38,6 +39,7 @@
 #include <system_error>
 #include <iterator>
 #include <map>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -47,6 +49,14 @@
 extern "C" std::uint64_t GuestImageSegmentBytes_nid_no_patch();
 
 namespace {
+
+void TraceTruncatedQuery(const char* function, std::atomic<std::uint64_t>& truncations, std::uint64_t requested, std::size_t full) {
+    static const bool trace = std::getenv("APS5_TRACE_MEMORY") != nullptr;
+    if (!trace || requested >= full) return;
+    const auto truncation = ++truncations;
+    if (!std::has_single_bit(truncation)) return;
+    std::fprintf(stderr, "[memory] %s: info_size 0x%llx is below the 0x%zx-byte result; copied the first 0x%llx bytes (truncation %llu)\n", function, static_cast<unsigned long long>(requested), full, static_cast<unsigned long long>(requested), static_cast<unsigned long long>(truncation));
+}
 
 size_t _configuredFlexibleSize() {
     static const size_t size = [] {
@@ -110,12 +120,21 @@ void EraseRangeNames(uintptr_t start, uintptr_t end) {
  auto it = g_rangeNames.lower_bound(start);
  if (it != g_rangeNames.begin() && std::prev(it)->second.end > start) --it;
  while (it != g_rangeNames.end() && it->first < end) {
-  const auto rangeStart = it->first;
-  const auto range = it->second;
-  it = g_rangeNames.erase(it);
-  if (rangeStart < start) g_rangeNames.emplace(rangeStart, NamedRange{start, range.name});
-  if (range.end > end) it = g_rangeNames.emplace(end, NamedRange{range.end, range.name}).first;
+  if (it->second.end > end) g_rangeNames.emplace(end, NamedRange{it->second.end, it->second.name});
+  if (it->first < start) {
+   it->second.end = start;
+   ++it;
+  } else {
+   it = g_rangeNames.erase(it);
+  }
  }
+}
+
+constexpr uintptr_t RangeNameLowest = 0x4000;
+constexpr uint64_t RangeNameEnd = 1ULL << 47;
+
+bool RangeNameBoundsValid(uintptr_t start, uint64_t len) {
+ return start >= RangeNameLowest && start < RangeNameEnd && len <= RangeNameEnd - start;
 }
 
 int CopyRangeName(const char* name, std::size_t maximum, std::string& copy) {
@@ -140,6 +159,7 @@ bool CopyMappedName(const char* name, std::string& copy) {
 int NameVirtualRange(const void* addr, uint64_t len, std::string name) {
  const auto start = reinterpret_cast<uintptr_t>(addr);
  if (!addr || len == 0 || len > UINTPTR_MAX - start) return SCE_KERNEL_ERROR_EINVAL;
+ GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
  std::lock_guard lock(g_rangeNameLock);
  EraseRangeNames(start, start + len);
  g_rangeNames.emplace(start, NamedRange{start + len, std::move(name)});
@@ -224,6 +244,7 @@ int _mapFlexible(void** addr, size_t len, int prot, int flags) {
     size_t replaced = 0;
     constexpr int MapFixed = 0x10;
     constexpr int MapNoOverwrite = 0x80;
+    if (addr != nullptr && len != 0 && (len & (PS5_PAGE_SIZE - 1)) == 0) RequireFixedTarget(*addr, len, flags, PS5_PAGE_SIZE, prot);
     if (addr != nullptr && *addr != nullptr && (flags & (MapFixed | MapNoOverwrite)) == MapFixed) {
         const auto start = reinterpret_cast<uintptr_t>(*addr);
         if (len <= std::numeric_limits<uintptr_t>::max() - start) {
@@ -299,6 +320,11 @@ void ReleaseFlexibleMappingRange(std::uintptr_t address, size_t len) {
     _releaseFlexible(address, len);
 }
 
+void DropRangeNames(std::uintptr_t address, size_t len) {
+ std::lock_guard lock(g_rangeNameLock);
+ EraseRangeNames(address, address + len);
+}
+
 size_t DirectMemorySize() {
     static const size_t size = [] {
         if (std::getenv("APS5_DIRECT_MEMORY_FROM_FLEXIBLE") == nullptr) return DIRECT_MEMORY_SIZE;
@@ -309,14 +335,20 @@ size_t DirectMemorySize() {
     return size;
 }
 
+int64_t DirectMemorySearchEnd(int64_t searchStart, int64_t searchEnd) {
+    if (searchEnd == 0 && searchStart > 0 && searchStart < static_cast<int64_t>(DirectMemorySize())) return static_cast<int64_t>(DirectMemorySize());
+    return searchEnd;
+}
+
+bool DirectMemoryAllocationValid(int64_t searchStart, int64_t searchEnd, size_t len, size_t alignment, const int64_t* out) {
+    return searchStart >= 0 && DirectMemorySearchEnd(searchStart, searchEnd) > searchStart && len != 0 && (len & (PS5_PAGE_SIZE - 1)) == 0 && out != nullptr && (alignment & (PS5_PAGE_SIZE - 1)) == 0;
+}
+
 extern "C" {
 
 int APS5_VABI sceKernelAllocateDirectMemory(int64_t search_start, int64_t search_end, size_t len, size_t alignment, int memory_type, int64_t* phys_addr_out) {
- if (search_end == 0 && search_start > 0 && search_start < static_cast<int64_t>(DirectMemorySize())) search_end = static_cast<int64_t>(DirectMemorySize());
- if (search_start < 0 || search_end <= search_start || len == 0
-  || (len & (PS5_PAGE_SIZE - 1)) || !phys_addr_out
-  || (alignment != 0 && (alignment & (PS5_PAGE_SIZE - 1))))
-  return SCE_KERNEL_ERROR_EINVAL;
+ if (!DirectMemoryAllocationValid(search_start, search_end, len, alignment, phys_addr_out)) return SCE_KERNEL_ERROR_EINVAL;
+ search_end = DirectMemorySearchEnd(search_start, search_end);
  int64_t physical = 0;
  const int result = DirectMemoryAlloc(search_start, std::min<int64_t>(search_end, static_cast<int64_t>(DirectMemorySize())), len, alignment, memory_type, &physical);
  if (result != 0) return result;
@@ -370,18 +402,19 @@ int APS5_VABI sceKernelDirectMemoryQuery(int64_t offset, int flags, void* info, 
  if (mode != 0 && mode != FindNextFlag) throw std::runtime_error("sceKernelDirectMemoryQuery: on a block, flag bits 29 and 31 write records of another layout, which is not measured");
  if (info_size == 0) return 0;
  if (!GuestCopyOut_nid_no_patch(info, &q, std::min(info_size, sizeof(q)))) return SCE_KERNEL_ERROR_EFAULT;
+ static std::atomic<std::uint64_t> truncations{0};
+ TraceTruncatedQuery(__func__, truncations, info_size, sizeof(q));
  return 0;
 }
 
 int APS5_VABI sceKernelGetDirectMemoryType(int64_t offset, int* memory_type, int64_t* start, int64_t* end) {
- if (!memory_type || !start || !end) return SCE_KERNEL_ERROR_EINVAL;
  int64_t blockStart = 0;
  int64_t blockEnd = 0;
  int blockType = 0;
  if (!DirectMemoryFind(offset, false, &blockStart, &blockEnd, &blockType)) return SCE_KERNEL_ERROR_ENOENT;
- if (!GuestCopyOut_nid_no_patch(memory_type, &blockType, sizeof(blockType))) return SCE_KERNEL_ERROR_EFAULT;
- if (!GuestCopyOut_nid_no_patch(start, &blockStart, sizeof(blockStart))) return SCE_KERNEL_ERROR_EFAULT;
- if (!GuestCopyOut_nid_no_patch(end, &blockEnd, sizeof(blockEnd))) return SCE_KERNEL_ERROR_EFAULT;
+ if (!GuestCopyOut_nid_no_patch(memory_type, &blockType, sizeof(blockType)) ||
+  !GuestCopyOut_nid_no_patch(start, &blockStart, sizeof(blockStart)) ||
+  !GuestCopyOut_nid_no_patch(end, &blockEnd, sizeof(blockEnd))) GuestFault_nid_no_patch(__func__);
  return 0;
 }
 
@@ -427,9 +460,16 @@ int APS5_VABI sceKernelMapFlexibleMemory(void** addr_in_out, size_t len, int pro
 
 int APS5_VABI sceKernelMapNamedDirectMemory(void** addr, size_t len, int prot, int flags, int64_t direct_memory_start, size_t alignment, const char* name) {
  if (UndefinedProtection(prot)) return SCE_KERNEL_ERROR_EINVAL;
- const int result = DoMapDirect(addr, len, prot, flags, direct_memory_start, alignment);
- if (result == 0) _releaseFlexible(reinterpret_cast<uintptr_t>(*addr), len);
- if (result == 0) NameMappedRange(*addr, len, name);
+ void* hint = nullptr;
+ if (const int error = ReadMapSlot(addr, hint)) return error;
+ const int result = DoMapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment);
+ if (result != 0) return result;
+ _releaseFlexible(reinterpret_cast<uintptr_t>(hint), len);
+ if (const int error = WriteMapSlot(addr, hint)) return error;
+ if (!name) return SCE_KERNEL_ERROR_EFAULT;
+ constexpr std::size_t NameLimit = 32;
+ if (std::string copy; CopyRangeName(name, NameLimit, copy) == 63) return SCE_KERNEL_ERROR_ENAMETOOLONG;
+ NameMappedRange(hint, len, name);
  return result;
 }
 
@@ -450,8 +490,13 @@ int32_t APS5_VABI sceKernelMapNamedFlexibleMemoryInternal(void** addr_in_out, si
 
 int APS5_VABI sceKernelMprotect(const void* addr, size_t len, int prot) {
  constexpr int DefinedProtection = 0x3F7;
+ constexpr uintptr_t lastPage = UINTPTR_MAX - (PS5_PAGE_SIZE - 1);
  if (len == 0) return 0;
- return DoMprotect(addr, len, prot & DefinedProtection, false);
+ const auto first = reinterpret_cast<uintptr_t>(addr);
+ if (first > lastPage || len > lastPage - first) return SCE_KERNEL_ERROR_EINVAL;
+ const auto start = std::max<uintptr_t>(first, PS5_PAGE_SIZE);
+ if (start >= first + len) return 0;
+ return DoMprotect(reinterpret_cast<const void*>(start), first + len - start, prot & DefinedProtection, false);
 }
 
 int APS5_VABI sceKernelMunmap(uint64_t vaddr, size_t len) {
@@ -487,16 +532,19 @@ int APS5_VABI sceKernelReleaseFlexibleMemory(void* addr, size_t len) {
  const auto start = reinterpret_cast<uintptr_t>(addr);
  if (start == 0 || (start & (PS5_PAGE_SIZE - 1)) != 0 || (len & (PS5_PAGE_SIZE - 1)) != 0 || len > std::numeric_limits<uintptr_t>::max() - start)
   return SCE_KERNEL_ERROR_EINVAL;
- if (len != 0) _releaseFlexible(start, len);
+ if (len == 0) return 0;
+ GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
+ _releaseFlexible(start, len);
  return 0;
 }
 
 int APS5_VABI sceKernelReleaseDirectMemory(int64_t start, size_t len) {
- if (start < 0 || len == 0) return SCE_KERNEL_ERROR_EINVAL;
+ if (start < 0) return SCE_KERNEL_ERROR_EINVAL;
  if ((static_cast<std::uint64_t>(start) & (PS5_PAGE_SIZE - 1)) != 0 || (len & (PS5_PAGE_SIZE - 1)) != 0 ||
      len > DIRECT_MEMORY_SIZE || static_cast<std::uint64_t>(start) > DIRECT_MEMORY_SIZE - len)
      return SCE_KERNEL_ERROR_EINVAL;
- if (!DirectMemoryClaimRelease(start, len, false)) return 0;
+ if (len == 0) return 0;
+ if (!AmmClaimRelease_nid_no_patch(start, len, false)) return 0;
  ReleaseClaimedDirectMemory(start, len);
  return 0;
 }
@@ -504,8 +552,9 @@ int APS5_VABI sceKernelReleaseDirectMemory(int64_t start, size_t len) {
 int APS5_VABI sceKernelReserveVirtualRange(void** addr, size_t len, int flags, size_t alignment) {
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr, hint)) return error;
- const int result = DoReserveVirtual(addr ? &hint : nullptr, len, flags, alignment);
- if (result != 0) return result;
+ bool refinedReservation = false;
+ const int result = DoReserveVirtual(addr ? &hint : nullptr, len, flags, alignment, &refinedReservation);
+ if (result != 0 || refinedReservation) return result;
  _releaseFlexible(reinterpret_cast<uintptr_t>(hint), len);
  return WriteMapSlot(addr, hint);
 }
@@ -539,13 +588,15 @@ static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info
   int memoryType = 0;
   const bool direct = QueryDirectMapping(std::max<uintptr_t>(address, info->start), &directStart, &directEnd, &physicalOffset, &memoryType);
   info->is_direct = direct ? 1u : 0u;
-  info->is_flexible = !direct && best->releasable ? 1u : 0u;
+  const bool pooled = GuestPoolCommit(std::max<uintptr_t>(address, info->start));
+  info->is_pooled = pooled ? 1u : 0u;
+  info->is_flexible = !direct && !pooled && best->releasable ? 1u : 0u;
   if (direct) {
    info->start = std::max(info->start, directStart);
    info->end = std::min(info->end, directEnd);
    info->memory_type = memoryType;
   }
-  info->is_committed = direct ? 1u : 0u;
+  info->is_committed = direct || pooled ? 1u : 0u;
   ApplyRangeName(std::max<uintptr_t>(address, info->start), info);
   if (direct) info->offset = physicalOffset + info->start - directStart;
   return 0;
@@ -620,6 +671,8 @@ int APS5_VABI sceKernelVirtualQuery(const void* addr, int flags, VirtualQueryInf
  if (result != 0) return result;
  const auto bytes = std::min<std::uint64_t>(info_size, sizeof(found));
  if (bytes != 0 && !GuestCopyOut_nid_no_patch(info, &found, bytes)) return SCE_KERNEL_ERROR_EFAULT;
+ static std::atomic<std::uint64_t> truncations{0};
+ TraceTruncatedQuery(__func__, truncations, info_size, sizeof(found));
  return 0;
 }
 
@@ -630,7 +683,8 @@ int APS5_VABI sceKernelVirtualQuery(const void* addr, int flags, VirtualQueryInf
 int APS5_VABI sceKernelCheckedReleaseDirectMemory(int64_t start, size_t len) {
  if (start < 0 || (static_cast<uint64_t>(start) & (PS5_PAGE_SIZE - 1)) != 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
  if (len == 0) return 0;
- if (!DirectMemoryClaimRelease(start, len, true)) return SCE_KERNEL_ERROR_ENOENT;
+ if (static_cast<uint64_t>(start) >= DIRECT_MEMORY_SIZE || len > DIRECT_MEMORY_SIZE - static_cast<uint64_t>(start)) return SCE_KERNEL_ERROR_ENOENT;
+ if (!AmmClaimRelease_nid_no_patch(start, len, true)) return SCE_KERNEL_ERROR_ENOENT;
  ReleaseClaimedDirectMemory(start, len);
  return 0;
 }
@@ -665,8 +719,8 @@ int APS5_VABI sceKernelIsStack(void* addr, void** start, void** end) {
  }
  const auto startAddress = reinterpret_cast<void*>(stackStart);
  const auto endAddress = reinterpret_cast<void*>(stackEnd);
- if (start != nullptr && !GuestCopyOut_nid_no_patch(start, &startAddress, sizeof(startAddress))) return SCE_KERNEL_ERROR_EFAULT;
- if (end != nullptr && !GuestCopyOut_nid_no_patch(end, &endAddress, sizeof(endAddress))) return SCE_KERNEL_ERROR_EFAULT;
+ if (start != nullptr && !GuestCopyOut_nid_no_patch(start, &startAddress, sizeof(startAddress))) GuestFault_nid_no_patch(__func__);
+ if (end != nullptr && !GuestCopyOut_nid_no_patch(end, &endAddress, sizeof(endAddress))) GuestFault_nid_no_patch(__func__);
  return 0;
 }
 
@@ -710,13 +764,16 @@ int APS5_VABI sceKernelSetVirtualRangeName(const void* addr, uint64_t len, const
  if (!name) return SCE_KERNEL_ERROR_EFAULT;
  std::string copy;
  if (const int error = CopyRangeName(name, 32, copy)) return error == 63 ? SCE_KERNEL_ERROR_ENAMETOOLONG : SCE_KERNEL_ERROR_EFAULT;
- if (addr && len == 0) return 0;
+ if (!RangeNameBoundsValid(reinterpret_cast<uintptr_t>(addr), len)) return SCE_KERNEL_ERROR_EINVAL;
+ if (len == 0) return 0;
  return NameVirtualRange(addr, len, std::move(copy));
 }
 
 int APS5_VABI sceKernelClearVirtualRangeName(const void* addr, uint64_t len) {
  const auto start = reinterpret_cast<uintptr_t>(addr);
- if (!addr || len == 0 || len > UINTPTR_MAX - start) return SCE_KERNEL_ERROR_EINVAL;
+ if (!RangeNameBoundsValid(start, len)) return SCE_KERNEL_ERROR_EINVAL;
+ if (len == 0) return 0;
+ GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
  std::lock_guard lock(g_rangeNameLock);
  EraseRangeNames(start, start + len);
  return 0;
@@ -849,12 +906,15 @@ int32_t APS5_VABI sceKernelMapNamedSystemFlexibleMemory(void** addr_in_out, size
     std::string copy;
     const int error = name == nullptr ? 0 : CopyRangeName(name, MaximumNameLength, copy);
     if (name != nullptr && error != 0 && error != 63) throw std::runtime_error("sceKernelMapNamedSystemFlexibleMemory: unreadable name");
-    const int result = DoMapAnon(addr_in_out, len, prot, flags);
+    void* hint = nullptr;
+    if (const int slotError = ReadMapSlot(addr_in_out, hint)) return slotError;
+    const int result = DoMapAnon(addr_in_out ? &hint : nullptr, len, prot, flags);
     if (result != 0) return result;
-    _releaseFlexible(reinterpret_cast<uintptr_t>(*addr_in_out), len);
+    _releaseFlexible(reinterpret_cast<uintptr_t>(hint), len);
+    if (const int slotError = WriteMapSlot(addr_in_out, hint)) return slotError;
     if (name == nullptr) return SCE_KERNEL_ERROR_EFAULT;
     if (error == 63) return SCE_KERNEL_ERROR_ENAMETOOLONG;
-    NameVirtualRange(*addr_in_out, len, std::move(copy));
+    NameVirtualRange(hint, len, std::move(copy));
     return 0;
 }
 
@@ -1078,11 +1138,16 @@ bool APS5_VABI DirectMemoryAliased_nid_postfix(std::uintptr_t address, std::size
     return DirectMemoryAliased(address, bytes);
 }
 
+bool APS5_VABI DirectMemoryUse_nid_no_patch(const std::uintptr_t* bounds, std::size_t count, std::uint64_t* direct, std::uint64_t* mapped) {
+    return DirectMemoryUse(bounds, count, direct, mapped);
+}
+
 int APS5_VABI sceKernelMlock_nid_postfix(void* address, std::uint64_t length) {
     std::uintptr_t start = 0;
     std::uintptr_t end = 0;
     if (!PageRange(address, length, start, end)) return SCE_KERNEL_ERROR_EINVAL;
     if (start == end) return 0;
+    GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(reinterpret_cast<void*>(start), end - start);
     return LockHostPages(start, end);
 }
 
@@ -1091,6 +1156,7 @@ int APS5_VABI sceKernelMunlock_nid_postfix(void* address, std::uint64_t length) 
     std::uintptr_t end = 0;
     if (!PageRange(address, length, start, end)) return SCE_KERNEL_ERROR_EINVAL;
     if (start == end) return 0;
+    GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(reinterpret_cast<void*>(start), end - start);
     return UnlockHostPages(start, end);
 }
 

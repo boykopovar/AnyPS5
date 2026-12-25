@@ -7,14 +7,12 @@
 #include <map>
 #include <set>
 #include <memory>
+#include <optional>
 #include <stdexcept>
+#include <domain/AddressTypes.hpp>
 #include <domain/GuestRuntime.hpp>
 
 namespace Domain {
-
-using FileByteOffset = std::uint64_t;
-using VirtualAddress = std::uint64_t;
-using ByteCount = std::uint64_t;
 
 struct CodeRange {
     ByteCount Begin;
@@ -103,6 +101,11 @@ struct RelinkerException : std::runtime_error {
         : std::runtime_error(message), FailureOffset(failureOffset), HasFailureOffset(true) {}
 };
 
+struct ExecutablePreinitArray {
+    VirtualAddress Address;
+    ByteCount Size;
+};
+
 struct SysVDynamicSection {
     std::vector<std::uint8_t> DynamicSegmentData;
     std::vector<std::uint8_t> DynSymData;
@@ -113,7 +116,9 @@ struct SysVDynamicSection {
     std::map<VirtualAddress, std::string> ImportModules;
     std::set<VirtualAddress> FunctionImports;
     std::set<VirtualAddress> NamedImports;
+    std::set<std::uint64_t> GuestTlsImportSymbols;
     std::set<std::string> UnmatchedImportModules;
+    std::optional<ExecutablePreinitArray> PreinitArray;
     std::vector<std::string> NeededLibraries;
     std::set<std::string> ModulesOnExecutable;
 };
@@ -128,6 +133,8 @@ struct CallRegistryEntry {
     std::vector<FileByteOffset> CallSites;
     bool CallSitesResolved;
     bool Weak = false;
+    std::string LinuxLookup{};
+    std::string GuestLibcFallback{};
 };
 
 }

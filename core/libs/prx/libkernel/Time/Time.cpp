@@ -3,6 +3,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include "prx/libkernel/Time/include/TimeScaleConfig.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libkernel/Pthread/include/Cancel.hpp"
@@ -22,9 +23,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <functional>
 #include <limits>
+#include <map>
 #include <mutex>
+#include <new>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -50,6 +55,8 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <pthread.h>
+#include <sys/sysctl.h>
+#include <system_error>
 #endif
 #endif
 
@@ -104,9 +111,9 @@ static std::uint64_t RawMonotonicNanos() {
 // title running far below its frame rate sees plausible frame times. Sleeps still take real time.
 static double TimeScale() {
     static const double scale = [] {
-        const char* value = std::getenv("APS5_TIME_SCALE");
-        const double parsed = value ? std::strtod(value, nullptr) : 1.0;
-        return parsed > 0.0 ? parsed : 1.0;
+        const auto parsed = KernelTime::ParseTimeScale(std::getenv("APS5_TIME_SCALE"));
+        if (!parsed.warning.empty()) std::fprintf(stderr, "%s\n", parsed.warning.c_str());
+        return parsed.scale;
     }();
     return scale;
 }
@@ -125,6 +132,10 @@ struct GuestClockPause {
     std::atomic<bool> paused{false};
     std::atomic<std::uint64_t> pausedAt{0};
     std::atomic<std::uint64_t> pausedNanos{0};
+    std::atomic<std::uint64_t> pausedAtTicks{0};
+    std::atomic<std::uint64_t> pausedTicks{0};
+    std::atomic<std::uint64_t> generation{0};
+    TimedWait::Condition resumed;
 };
 
 GuestClockPause& ClockPause() {
@@ -132,14 +143,78 @@ GuestClockPause& ClockPause() {
     return pause;
 }
 
+struct HostStall {
+    std::mutex mutex;
+    TimedWait::Condition ended;
+    std::uint64_t next = 1;
+    std::map<std::uint64_t, std::uint64_t> open;
+    std::uint64_t lastChainEnd = 0;
+    std::uint64_t held = 0;
+    std::uint64_t holding = 0;
+    std::uint64_t chaining = 0;
+};
+
+struct HoldingSleep {
+    std::uint64_t& count;
+    explicit HoldingSleep(std::uint64_t& value) : count(value) { ++count; }
+    ~HoldingSleep() { --count; }
+};
+
+HostStall& Stall() {
+    static HostStall stall;
+    return stall;
+}
+
+constexpr std::uint64_t HELD_SLEEP_NANOS = 500000000ULL;
+constexpr std::uint64_t STALL_CHAIN_MIN_NANOS = 20000000ULL;
+constexpr std::uint64_t STALL_CHAIN_GAP_NANOS = 250000000ULL;
+constexpr std::uint64_t STALL_CHAIN_HOLD_NANOS = 4000000000ULL;
+
+bool HoldSleepsForHostStalls() {
+    static const bool enabled = std::getenv("APS5_SLEEP_HOLD") != nullptr;
+    return enabled;
+}
+
+}
+
+static bool PauseEnabled() {
+    static const bool enabled = [] {
+        const auto* value = std::getenv("APS5_PAUSE_CLOCK_FOR_PIPELINES");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
 }
 
 static std::uint64_t PausedRawMonotonicNanos() {
+    if (!PauseEnabled()) return RawMonotonicNanos();
     auto& pause = ClockPause();
     for (;;) {
         const auto sequence = pause.sequence.load();
-        if ((sequence & 1u) != 0) continue;
+        if ((sequence & 1u) != 0) {
+            _mm_pause();
+            continue;
+        }
         const auto now = pause.paused.load() ? pause.pausedAt.load() : RawMonotonicNanos() - pause.pausedNanos.load();
+        if (pause.sequence.load() == sequence) return now;
+    }
+}
+
+static std::uint64_t OrderedTsc() {
+    _mm_lfence();
+    const auto ticks = GuestCpu::ReadTsc();
+    _mm_lfence();
+    return ticks;
+}
+
+static std::uint64_t PausedTsc() {
+    auto& pause = ClockPause();
+    for (;;) {
+        const auto sequence = pause.sequence.load();
+        if ((sequence & 1u) != 0) {
+            _mm_pause();
+            continue;
+        }
+        const auto now = pause.paused.load() ? pause.pausedAtTicks.load() : OrderedTsc() - pause.pausedTicks.load();
         if (pause.sequence.load() == sequence) return now;
     }
 }
@@ -148,27 +223,112 @@ static std::uint64_t GetMonotonicNanos() {
     if (TimeScale() == 1.0) return PausedRawMonotonicNanos();
     const auto origin = ClockOrigin();
     const auto raw = PausedRawMonotonicNanos();
+    if (raw < origin) return origin - static_cast<std::uint64_t>(static_cast<double>(origin - raw) * TimeScale());
     return origin + static_cast<std::uint64_t>(static_cast<double>(raw - origin) * TimeScale());
 }
 
+extern "C" bool KernelGuestClockPauseEnabled_nid_no_patch() {
+    return PauseEnabled();
+}
+
 extern "C" void KernelPauseGuestClock_nid_no_patch() {
+    if (!PauseEnabled()) return;
     auto& pause = ClockPause();
     std::lock_guard lock(pause.mutex);
     if (pause.depth++ != 0) return;
+    pause.generation.fetch_add(1);
     pause.sequence.fetch_add(1);
     pause.pausedAt.store(RawMonotonicNanos() - pause.pausedNanos.load());
+    pause.pausedAtTicks.store(OrderedTsc() - pause.pausedTicks.load());
     pause.paused.store(true);
     pause.sequence.fetch_add(1);
 }
 
+extern "C" std::uint64_t KernelBeginHostStall_nid_no_patch() {
+    if (!HoldSleepsForHostStalls()) return 0;
+    try {
+        auto& stall = Stall();
+        std::lock_guard lock(stall.mutex);
+        const auto id = stall.next;
+        stall.open.emplace(id, TimedWait::NowNanos());
+        ++stall.next;
+        return id;
+    } catch (const std::exception&) {
+        return 0;
+    }
+}
+
+extern "C" void KernelEndHostStall_nid_no_patch(std::uint64_t id) {
+    auto& stall = Stall();
+    std::lock_guard lock(stall.mutex);
+    const auto found = stall.open.find(id);
+    if (found == stall.open.end()) return;
+    const auto now = TimedWait::NowNanos();
+    if (now - found->second >= STALL_CHAIN_MIN_NANOS) stall.lastChainEnd = now;
+    stall.open.erase(found);
+    stall.ended.NotifyAll();
+}
+
 extern "C" void KernelResumeGuestClock_nid_no_patch() {
+    if (!PauseEnabled()) return;
     auto& pause = ClockPause();
     std::lock_guard lock(pause.mutex);
     if (pause.depth == 0 || --pause.depth != 0) return;
     pause.sequence.fetch_add(1);
     pause.pausedNanos.store(RawMonotonicNanos() - pause.pausedAt.load());
+    pause.pausedTicks.store(OrderedTsc() - pause.pausedAtTicks.load());
     pause.paused.store(false);
     pause.sequence.fetch_add(1);
+    pause.resumed.NotifyAll();
+}
+
+extern "C" std::uint64_t KernelGuestClockNanos_nid_no_patch() {
+    return PausedRawMonotonicNanos();
+}
+
+extern "C" std::uint64_t KernelGuestClockPausedNanos_nid_no_patch() {
+    auto& pause = ClockPause();
+    for (;;) {
+        const auto sequence = pause.sequence.load();
+        if ((sequence & 1u) != 0) {
+            _mm_pause();
+            continue;
+        }
+        const auto total = pause.paused.load() ? RawMonotonicNanos() - pause.pausedAt.load() : pause.pausedNanos.load();
+        if (pause.sequence.load() == sequence) return total;
+    }
+}
+
+extern "C" std::uint64_t KernelGuestClockPauseGeneration_nid_no_patch() {
+    return ClockPause().generation.load();
+}
+
+static std::atomic<void (*)(bool)> guestSleepObserver{nullptr};
+
+extern "C" void KernelSetGuestSleepObserverForTests_nid_no_patch(void (*observer)(bool wokeAfterPause)) {
+    guestSleepObserver.store(observer);
+}
+
+extern "C" void KernelNotifyGuestSleepObserver_nid_no_patch(bool wokeAfterPause) {
+    if (const auto observer = guestSleepObserver.load()) observer(wokeAfterPause);
+}
+
+extern "C" void KernelWaitGuestClockResume_nid_no_patch(std::uint64_t generation, std::uint64_t deadline, bool cancellable) {
+    if (cancellable) ThreadCancel::Check();
+    auto& pause = ClockPause();
+    if (!pause.paused.load() || pause.generation.load() != generation) return;
+    {
+        std::unique_lock lock(pause.mutex);
+        while (pause.depth != 0 && pause.generation.load() == generation && pause.pausedAt.load() < deadline) {
+            if (!cancellable) {
+                pause.resumed.Wait(lock);
+                continue;
+            }
+            if (ThreadCancel::Requested()) break;
+            ThreadCancel::Wait(pause.resumed, lock, std::nullopt);
+        }
+    }
+    if (cancellable) ThreadCancel::Check();
 }
 
 static std::uint64_t GetStartNanos() {
@@ -177,16 +337,23 @@ static std::uint64_t GetStartNanos() {
 }
 
 static const std::uint64_t g_processStart = GetStartNanos();
-#ifdef _WIN32
 static std::uint64_t APS5_VABI LibcMonotonicNanos() {
     return GetMonotonicNanos();
 }
+static void APS5_VABI LibcRelativeSleep(std::uint64_t nanos) {
+    SleepGuestNanos(nanos, false, [](std::uint64_t remaining) { TimedWait::SleepUntil(TimedWait::NowNanos() + remaining); });
+}
+static bool LibcUsesKernelMonotonicClock() {
+#ifdef _WIN32
+    return true;
+#else
+    return PauseEnabled();
 #endif
+}
 static const bool g_clockSourceInstalled = [] {
     LibcSetProcessTimeSource_nid_no_patch(&sceKernelGetProcessTime);
-#ifdef _WIN32
-    LibcSetMonotonicTimeSource_nid_no_patch(&LibcMonotonicNanos);
-#endif
+    if (LibcUsesKernelMonotonicClock()) LibcSetMonotonicTimeSource_nid_no_patch(&LibcMonotonicNanos);
+    if (PauseEnabled()) LibcSetRelativeSleep_nid_no_patch(&LibcRelativeSleep);
     return true;
 }();
 
@@ -403,14 +570,51 @@ void KernelTraceWait_nid_postfix(const char* kind, const void* caller, std::uint
     for (auto& [name, s] : sites) s = Site{};
 }
 
-static void CancellableSleep(std::uint64_t nanos) {
+static std::uint64_t SleepDeadline(std::uint64_t start, std::uint64_t nanos) {
+    return start + std::min(nanos, std::numeric_limits<std::uint64_t>::max() - start);
+}
+
+static bool StallChainContinues(const HostStall& stall, std::uint64_t now) {
+    return !stall.open.empty() || (stall.lastChainEnd != 0 && now - stall.lastChainEnd < STALL_CHAIN_GAP_NANOS);
+}
+
+static void HoldForHostStall(std::uint64_t nanos, std::uint64_t deadline, bool cancellable) {
+    if (nanos < HELD_SLEEP_NANOS || !HoldSleepsForHostStalls()) return;
+    auto& stall = Stall();
+    std::unique_lock lock(stall.mutex);
+    bool waited = false;
+    while (!stall.open.empty() && stall.open.begin()->second <= deadline) {
+        waited = true;
+        const HoldingSleep holding(stall.holding);
+        if (!cancellable) {
+            stall.ended.Wait(lock);
+            continue;
+        }
+        if (ThreadCancel::Requested()) return;
+        ThreadCancel::Wait(stall.ended, lock, std::nullopt);
+    }
+    const auto limit = SleepDeadline(deadline, STALL_CHAIN_HOLD_NANOS);
+    for (auto now = TimedWait::NowNanos(); now < limit && StallChainContinues(stall, now); now = TimedWait::NowNanos()) {
+        waited = true;
+        const HoldingSleep chaining(stall.chaining);
+        const auto until = stall.open.empty() ? std::min(limit, stall.lastChainEnd + STALL_CHAIN_GAP_NANOS) : limit;
+        if (!cancellable) {
+            stall.ended.WaitUntil(lock, until);
+            continue;
+        }
+        if (ThreadCancel::Requested()) return;
+        ThreadCancel::Wait(stall.ended, lock, until);
+    }
+    if (waited) ++stall.held;
+}
+
+static void CancellableRealSleep(std::uint64_t nanos) {
     ThreadCancel::Check();
     const int savedErrno = errno;
     if (nanos <= SleepWake::MAX_WAKEABLE_NANOS) {
         SleepWake::Sleep(nanos);
     } else {
-        const auto now = TimedWait::NowNanos();
-        const auto deadline = now + std::min(nanos, std::numeric_limits<std::uint64_t>::max() - now);
+        const auto deadline = SleepDeadline(TimedWait::NowNanos(), nanos);
         std::mutex mutex;
         TimedWait::Condition condition;
         std::unique_lock lock(mutex);
@@ -422,9 +626,21 @@ static void CancellableSleep(std::uint64_t nanos) {
     ThreadCancel::Check();
 }
 
+static void CancellableSleep(std::uint64_t nanos) {
+    const auto deadline = SleepDeadline(TimedWait::NowNanos(), nanos);
+    SleepGuestNanos(nanos, true, CancellableRealSleep);
+    const int savedErrno = errno;
+    HoldForHostStall(nanos, deadline, true);
+    errno = savedErrno;
+    ThreadCancel::Check();
+}
+
 static void SleepUntilComplete(std::uint64_t nanos) {
     ThreadCancel::Check();
-    SleepWake::Sleep(nanos);
+    const auto deadline = SleepDeadline(TimedWait::NowNanos(), nanos);
+    SleepGuestNanos(nanos, true, [](std::uint64_t remaining) { SleepWake::Sleep(remaining); });
+    ParkCurrentGuestThread_nid_no_patch();
+    HoldForHostStall(nanos, deadline, false);
     ThreadCancel::Check();
 }
 
@@ -532,14 +748,84 @@ static bool ProcessCpuTimeNanos(bool countKernel, std::uint64_t* nanos) {
 
 #else
 #ifdef __APPLE__
-static std::uint64_t CurrentThreadCpuNanos() {
+enum class HostThreadClockUnit : int { Unknown, Nanoseconds, TimebaseTicks };
+
+static constexpr std::uint64_t HOST_THREAD_CLOCK_UNIT_MIN_NANOS = 10000000ULL;
+static std::atomic<HostThreadClockUnit> hostThreadClockUnit{HostThreadClockUnit::Unknown};
+
+static bool MachThreadInfoNanos(mach_port_t thread, std::uint64_t* nanos) {
     thread_basic_info_data_t info{};
     mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
-    if (thread_info(pthread_mach_thread_np(pthread_self()), THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &count) != KERN_SUCCESS)
-        throw std::runtime_error("clock_gettime: thread_info failed");
+    if (thread_info(thread, THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &count) != KERN_SUCCESS) return false;
     const auto microseconds = (static_cast<std::uint64_t>(info.user_time.seconds) + static_cast<std::uint64_t>(info.system_time.seconds)) * 1000000ULL +
         static_cast<std::uint64_t>(info.user_time.microseconds) + static_cast<std::uint64_t>(info.system_time.microseconds);
-    return microseconds * 1000ULL;
+    *nanos = microseconds * 1000ULL;
+    return true;
+}
+
+static std::uint64_t HostTimebaseFrequency() {
+    static const std::uint64_t frequency = [] {
+        std::int64_t value = 0;
+        std::size_t size = sizeof(value);
+        if (sysctlbyname("hw.tbfrequency", &value, &size, nullptr, 0) != 0)
+            throw std::system_error(errno, std::generic_category(), "clock_gettime: reading hw.tbfrequency");
+        if (value <= 0 || value > 1000000000LL) throw std::runtime_error("clock_gettime: hw.tbfrequency out of range");
+        return static_cast<std::uint64_t>(value);
+    }();
+    return frequency;
+}
+
+static std::uint64_t TimebaseTicksToNanos(std::uint64_t ticks) {
+    const std::uint64_t frequency = HostTimebaseFrequency();
+    return ticks / frequency * 1000000000ULL + ticks % frequency * 1000000000ULL / frequency;
+}
+
+static std::uint64_t HostThreadClockValue() {
+    struct timespec time{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time) != 0)
+        throw std::system_error(errno, std::generic_category(), "clock_gettime: reading the host thread CPU clock");
+    return static_cast<std::uint64_t>(time.tv_sec) * 1000000000ULL + static_cast<std::uint64_t>(time.tv_nsec);
+}
+
+static bool WithinOnePercent(std::uint64_t value, std::uint64_t reference) {
+    const std::uint64_t difference = value > reference ? value - reference : reference - value;
+    return difference <= reference / 100;
+}
+
+static std::uint64_t HostThreadClockNanos(HostThreadClockUnit unit, std::uint64_t value) {
+    return unit == HostThreadClockUnit::TimebaseTicks ? TimebaseTicksToNanos(value) : value;
+}
+
+bool HostMachThreadCpuNanos_nid_no_patch(unsigned int thread, std::uint64_t* nanos) {
+    if (thread != pthread_mach_thread_np(pthread_self())) return MachThreadInfoNanos(thread, nanos);
+    HostThreadClockUnit unit = hostThreadClockUnit.load(std::memory_order_acquire);
+    if (unit != HostThreadClockUnit::Unknown) {
+        *nanos = HostThreadClockNanos(unit, HostThreadClockValue());
+        return true;
+    }
+    std::uint64_t reference = 0;
+    if (!MachThreadInfoNanos(thread, &reference)) return false;
+    const std::uint64_t value = HostThreadClockValue();
+    if (reference < HOST_THREAD_CLOCK_UNIT_MIN_NANOS) {
+        *nanos = reference;
+        return true;
+    }
+    if (WithinOnePercent(value, reference))
+        unit = HostThreadClockUnit::Nanoseconds;
+    else if (WithinOnePercent(TimebaseTicksToNanos(value), reference))
+        unit = HostThreadClockUnit::TimebaseTicks;
+    else
+        throw std::runtime_error("clock_gettime: the host thread CPU clock counts neither nanoseconds nor timebase ticks");
+    hostThreadClockUnit.store(unit, std::memory_order_release);
+    *nanos = HostThreadClockNanos(unit, value);
+    return true;
+}
+
+static std::uint64_t CurrentThreadCpuNanos() {
+    std::uint64_t nanos = 0;
+    if (!HostMachThreadCpuNanos_nid_no_patch(pthread_mach_thread_np(pthread_self()), &nanos))
+        throw std::runtime_error("clock_gettime: thread_info failed");
+    return nanos;
 }
 #endif
 
@@ -558,6 +844,26 @@ static bool ProcessCpuTimeNanos(bool countSystem, std::uint64_t* nanos) {
 #endif
 
 static constexpr int SLOW_CLOCK_ID = 20;
+
+#ifdef APS5_SLEEP_HOLD_TESTING
+std::uint64_t HeldGuestSleepsForTesting() {
+    auto& stall = Stall();
+    std::lock_guard lock(stall.mutex);
+    return stall.held;
+}
+
+std::uint64_t HoldingGuestSleepsForTesting() {
+    auto& stall = Stall();
+    std::lock_guard lock(stall.mutex);
+    return stall.holding;
+}
+
+std::uint64_t ChainHoldingGuestSleepsForTesting() {
+    auto& stall = Stall();
+    std::lock_guard lock(stall.mutex);
+    return stall.chaining;
+}
+#endif
 
 #ifdef APS5_MQUEUE_TESTING
 static std::atomic<RealtimeClockHookForTesting> g_realtimeClockHookForTesting{nullptr};
@@ -581,13 +887,11 @@ static int ReadClock(int clockId, KernelTimespec* tp) {
     if (clockId == SLOW_CLOCK_ID) {
         KernelTimespec monotonic{};
         if (ReadClock(4, &monotonic) != 0) return -1;
-        constexpr std::int64_t rateDivisor = 64;
         constexpr std::int64_t ticksPerSecond = 32768;
-        constexpr std::int64_t monotonicTicksPerSecond = ticksPerSecond / rateDivisor;
-        const auto ticks = (monotonic.tv_sec % rateDivisor) * monotonicTicksPerSecond
-            + monotonic.tv_nsec * monotonicTicksPerSecond / 1000000000;
-        tp->tv_sec = monotonic.tv_sec / rateDivisor;
-        tp->tv_nsec = (ticks * 1000000 / ticksPerSecond) * 1000;
+        const auto ticks = monotonic.tv_sec * ticksPerSecond
+            + monotonic.tv_nsec * ticksPerSecond / 1000000000;
+        tp->tv_sec = ticks / ticksPerSecond;
+        tp->tv_nsec = (ticks % ticksPerSecond) * 1000000 / ticksPerSecond * 1000;
         return 0;
     }
     if (IsCpuClock(clockId)) {
@@ -728,11 +1032,10 @@ int APS5_VABI clock_gettime_nid_postfix(int clockId, KernelTimespec* tp) {
     } else if (ReadClock(clockId, &value) != 0) {
         return -1;
     }
-    if (tp == nullptr) {
+    if (tp == nullptr || !GuestCopyOut_nid_no_patch(tp, &value, sizeof(value))) {
         *__error_nid_postfix() = GUEST_EFAULT;
         return -1;
     }
-    *tp = value;
     return 0;
 }
 
@@ -769,6 +1072,7 @@ int APS5_VABI gettimeofday_nid_postfix(KernelTimeval* output, KernelTimezone* zo
 int APS5_VABI clock_getres_nid_postfix(int clockId, KernelTimespec* res) {
     if (res == nullptr) return 0;
     if (IsCpuClock(clockId)) clockId = GUEST_CLOCK_THREAD_CPUTIME_ID;
+    KernelTimespec value{};
     switch (clockId) {
         case 0:
         case 4:
@@ -779,23 +1083,28 @@ int APS5_VABI clock_getres_nid_postfix(int clockId, KernelTimespec* res) {
         case 10:
         case 11:
         case 12:
-            *res = {0, 81};
-            return 0;
+            value = {0, 81};
+            break;
         case 1:
         case 2:
-            *res = {0, 1000000};
-            return 0;
+            value = {0, 1000000};
+            break;
         case 13:
-            *res = {1, 0};
-            return 0;
+            value = {1, 0};
+            break;
         case GUEST_CLOCK_THREAD_CPUTIME_ID:
         case 21:
-            *res = {0, 1000};
-            return 0;
+            value = {0, 1000};
+            break;
         default:
             *__error_nid_postfix() = GUEST_EINVAL;
             return -1;
     }
+    if (!GuestCopyOut_nid_no_patch(res, &value, sizeof(value))) {
+        *__error_nid_postfix() = GUEST_EFAULT;
+        return -1;
+    }
+    return 0;
 }
 
 int APS5_VABI clock_settime_nid_postfix(int clockId, const KernelTimespec* tp) {
@@ -901,15 +1210,15 @@ int APS5_VABI sceKernelConvertUtcToLocaltime(int64_t utc_time, int64_t* local_ti
     const HostZone zone = HostZoneAt(utc_time);
     if (local_time != nullptr) {
         const int64_t converted = utc_time + zone.standardEast + zone.daylight;
-        if (!GuestCopyOut_nid_no_patch(local_time, &converted, sizeof(converted))) return SceKernelErrorEfault;
+        if (!GuestCopyOut_nid_no_patch(local_time, &converted, sizeof(converted))) GuestFault_nid_no_patch(__func__);
     }
     if (st != nullptr) {
         const KernelTimesec state = ZoneState(utc_time, zone);
-        if (!GuestCopyOut_nid_no_patch(st, &state, sizeof(state))) return SceKernelErrorEfault;
+        if (!GuestCopyOut_nid_no_patch(st, &state, sizeof(state))) GuestFault_nid_no_patch(__func__);
     }
     if (dst_sec != nullptr) {
         const int32_t daylight = static_cast<int32_t>(zone.daylight);
-        if (!GuestCopyOut_nid_no_patch(dst_sec, &daylight, sizeof(daylight))) return SceKernelErrorEfault;
+        if (!GuestCopyOut_nid_no_patch(dst_sec, &daylight, sizeof(daylight))) GuestFault_nid_no_patch(__func__);
     }
     return 0;
 }
@@ -940,6 +1249,14 @@ void ResetGuestTimezone_nid_no_patch() {
     guestTimezone = KernelTimezone{};
 }
 
+bool StoredGuestTimezone_nid_no_patch(std::int32_t* minutesEast, std::int32_t* daylightMinutes) {
+    std::lock_guard lock(guestTimezoneMutex);
+    if (!guestTimezoneStored) return false;
+    if (minutesEast != nullptr) *minutesEast = guestTimezone.tz_minuteswest;
+    if (daylightMinutes != nullptr) *daylightMinutes = guestTimezone.tz_dsttime;
+    return true;
+}
+
 int APS5_VABI sceKernelGettimezone(KernelTimezone* tz) {
     if (tz == nullptr) return 0;
     KernelTimezone zone{};
@@ -957,7 +1274,8 @@ int APS5_VABI sceKernelGettimezone(KernelTimezone* tz) {
 }
 
 uint64_t APS5_VABI sceKernelReadTsc(void) {
-    return GuestCpu::ReadTsc();
+    if (!PauseEnabled()) return GuestCpu::ReadTsc();
+    return PausedTsc();
 }
 
 std::uint64_t APS5_VABI HostTscFrequency_nid_no_patch() {

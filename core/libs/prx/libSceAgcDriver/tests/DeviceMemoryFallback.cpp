@@ -1,8 +1,11 @@
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <string>
+#include <thread>
 
 using namespace AgcDriver::Graphics;
 
@@ -18,6 +21,7 @@ void Expect(bool condition, const std::string& what) {
 
 constexpr std::uint32_t HostType = 0;
 constexpr std::uint32_t DeviceType = 1;
+constexpr std::uint32_t SecondHostType = 2;
 constexpr std::uint32_t SecondDeviceType = 2;
 constexpr std::uint64_t MiB = 1ull << 20u;
 
@@ -27,8 +31,11 @@ std::uint64_t reportedHostBudget = 0;
 std::uint64_t reportedHostUsage = 0;
 std::uint64_t reportedSecondBudget = 0;
 std::uint64_t reportedSecondUsage = 0;
+std::uint64_t memoryProperties2Calls = 0;
+bool invalidateDuringMemoryProperties2 = false;
 
 VKAPI_ATTR void VKAPI_CALL mockMemoryProperties2(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2* properties) {
+    ++memoryProperties2Calls;
     auto* reported = static_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(properties->pNext);
     reported->heapBudget[0] = reportedBudget;
     reported->heapUsage[0] = reportedUsage;
@@ -36,7 +43,13 @@ VKAPI_ATTR void VKAPI_CALL mockMemoryProperties2(VkPhysicalDevice, VkPhysicalDev
     reported->heapUsage[1] = reportedHostUsage;
     reported->heapBudget[2] = reportedSecondBudget;
     reported->heapUsage[2] = reportedSecondUsage;
+    if (invalidateDuringMemoryProperties2) {
+        invalidateDuringMemoryProperties2 = false;
+        OverBudgetReclaimScope::Invalidate();
+    }
 }
+
+VKAPI_ATTR void VKAPI_CALL mockFreeMemory(VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {}
 
 Context mockContext(bool budgetExtension) {
     Context context{};
@@ -58,15 +71,62 @@ void Choose(const char* what, bool budgetExtension, std::uint64_t budget, std::u
     Expect(type == expected, std::string(what) + ": chose memory type " + std::to_string(type) + ", expected " + std::to_string(expected));
 }
 
+void HostHeapTests() {
+    const std::uint32_t both = (1u << HostType) | (1u << DeviceType);
+    reportedHostBudget = 8000 * MiB;
+    reportedHostUsage = 2000 * MiB;
+    Choose("host heap has room", true, 4096 * MiB, 4096 * MiB, both, HostType);
+    reportedHostUsage = 8000 * MiB - 64 * MiB;
+    Choose("allocation fills the host heap exactly", true, 4096 * MiB, 4096 * MiB, both, HostType);
+    reportedHostUsage = 8000 * MiB - 32 * MiB;
+    Choose("host heap nearly full keeps the device-local type", true, 4096 * MiB, 4096 * MiB, both, DeviceType);
+    reportedHostUsage = 9000 * MiB;
+    Choose("host heap over its budget keeps the device-local type", true, 4096 * MiB, 4096 * MiB, both, DeviceType);
+    reportedHostBudget = 0;
+    reportedHostUsage = 0;
+    Choose("unreported host budget is not assumed free", true, 4096 * MiB, 4096 * MiB, both, DeviceType);
+}
+
+void SecondHostHeapTests() {
+    auto context = mockContext(true);
+    context.memory.memoryHeapCount = 3;
+    context.memory.memoryHeaps[2] = {16384 * MiB, 0};
+    context.memory.memoryTypeCount = 3;
+    context.memory.memoryTypes[SecondHostType] = {0, 2};
+    reportedBudget = 4096 * MiB;
+    reportedUsage = 4096 * MiB;
+    reportedHostBudget = 8000 * MiB;
+    reportedHostUsage = 8000 * MiB - 32 * MiB;
+    reportedSecondBudget = 8000 * MiB;
+    reportedSecondUsage = 2000 * MiB;
+    const auto all = (1u << HostType) | (1u << DeviceType) | (1u << SecondHostType);
+    const auto type = context.DeviceMemoryType(all, 64 * MiB, "test");
+    Expect(type == SecondHostType, "a full first host heap stopped the search for a host heap with room: chose memory type " + std::to_string(type));
+    const auto masked = context.DeviceMemoryType((1u << HostType) | (1u << DeviceType), 64 * MiB, "test");
+    Expect(masked == DeviceType, "with the only allowed host heap full, memory type " + std::to_string(masked) + " was chosen instead of the device-local type");
+    reportedSecondUsage = 9000 * MiB;
+    const auto bothFull = context.DeviceMemoryType(all, 64 * MiB, "test");
+    Expect(bothFull == DeviceType, "with every host heap full, a host type was chosen: memory type " + std::to_string(bothFull));
+    reportedSecondBudget = 0;
+    reportedSecondUsage = 0;
+    reportedHostUsage = 2000 * MiB;
+}
+
 VkDeviceSize reclaimAsked = 0;
 VkDeviceSize reclaimReturns = 0;
 VkDeviceSize reclaimUsageAfter = 0;
 bool reclaimNewImage = false;
+std::uint64_t reclaimCalls = 0;
+std::chrono::steady_clock::time_point reclaimReturned;
+bool reclaimMarkSkipped = false;
 
 VkDeviceSize mockReclaim(VkDeviceSize bytes, bool newImage) {
+    ++reclaimCalls;
     reclaimAsked = bytes;
     reclaimNewImage = newImage;
     reportedUsage = reclaimUsageAfter;
+    reclaimReturned = std::chrono::steady_clock::now();
+    if (reclaimMarkSkipped) OverBudgetReclaimScope::MarkSkipped();
     return reclaimReturns;
 }
 
@@ -91,6 +151,34 @@ void ReclaimTests() {
     choose("a partial release that the budget then shows", 3000 * MiB, 2990 * MiB, 32 * MiB, 2900 * MiB, DeviceType, 64 * MiB);
     choose("a partial release the budget does not show", 3000 * MiB, 2990 * MiB, 32 * MiB, 2990 * MiB, HostType, 64 * MiB);
     choose("caches release nothing", 3000 * MiB, 2990 * MiB, 0, 2990 * MiB, HostType, 64 * MiB);
+}
+
+void FruitlessReclaimPauseTests() {
+    const std::uint32_t both = (1u << HostType) | (1u << DeviceType);
+    const auto choose = [&](Context& context, const char* what, VkDeviceSize returns, std::uint32_t expected, int calls) {
+        reportedBudget = 3000 * MiB;
+        reportedUsage = 2990 * MiB;
+        reclaimReturns = returns;
+        reclaimUsageAfter = 2990 * MiB;
+        reclaimCalls = 0;
+        const auto type = context.DeviceMemoryType(both, 64 * MiB, "test");
+        Expect(type == expected, std::string(what) + ": chose memory type " + std::to_string(type) + ", expected " + std::to_string(expected));
+        Expect(reclaimCalls == static_cast<std::uint64_t>(calls), std::string(what) + ": asked the caches " + std::to_string(reclaimCalls) + " times, expected " + std::to_string(calls));
+    };
+    Context paused = mockContext(true);
+    paused.cacheReclaim = mockReclaim;
+    choose(paused, "a fruitless reclaim", 0, HostType, 1);
+    Expect(paused.reclaimPausedUntil->load() >= (reclaimReturned + Context::FruitlessReclaimPause).time_since_epoch().count(), "the cooldown started before the reclaim returned");
+    paused.reclaimPausedUntil->store(std::chrono::steady_clock::duration::max().count());
+    choose(paused, "an allocation during the cooldown", 0, HostType, 0);
+    Context other = mockContext(true);
+    other.cacheReclaim = mockReclaim;
+    choose(other, "another context after a fruitless reclaim elsewhere", 0, HostType, 1);
+    paused.reclaimPausedUntil->store(std::chrono::steady_clock::duration::min().count());
+    choose(paused, "an allocation after the pause", 64 * MiB, DeviceType, 1);
+    choose(paused, "an allocation after a reclaim that freed enough", 64 * MiB, DeviceType, 1);
+    choose(paused, "an allocation after a partial release", 32 * MiB, HostType, 1);
+    choose(paused, "an allocation after a partial release, again", 0, HostType, 1);
 }
 
 void RefusedFallbackTests() {
@@ -189,11 +277,158 @@ void SecondHeapHeadroomTests() {
     reportedSecondUsage = 0;
 }
 
+void OverBudgetReclaimScopeTests() {
+    const std::uint32_t both = (1u << HostType) | (1u << DeviceType);
+    Context context = mockContext(true);
+    context.memory.memoryHeapCount = 3;
+    context.memory.memoryHeaps[2] = {4096 * MiB, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+    context.memory.memoryTypeCount = 3;
+    context.memory.memoryTypes[SecondDeviceType] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 2};
+    context.cacheReclaim = mockReclaim;
+    reclaimReturns = 0;
+    reclaimMarkSkipped = false;
+
+    const auto resetCounters = [&] {
+        memoryProperties2Calls = 0;
+        reclaimCalls = 0;
+        context.reclaimPausedUntil->store(std::chrono::steady_clock::duration::min().count(), std::memory_order_relaxed);
+    };
+
+    {
+        const OverBudgetReclaimScope scope;
+        reportedBudget = 3000 * MiB;
+        reportedUsage = 3100 * MiB;
+        reclaimUsageAfter = 3100 * MiB;
+        resetCounters();
+        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "over-budget allocation inside scope should fall back to host");
+        Expect(memoryProperties2Calls == 1 && reclaimCalls == 1, "first over-budget allocation inside scope should query and reclaim once");
+        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "subsequent over-budget allocation inside scope should fall back to host");
+        Expect(memoryProperties2Calls == 1 && reclaimCalls == 1, "exhausted scope should skip repeated heap queries and cache reclaims");
+
+        const std::uint32_t secondOnly = (1u << HostType) | (1u << SecondDeviceType);
+        reportedSecondBudget = 4096 * MiB;
+        reportedSecondUsage = 1000 * MiB;
+        Expect(context.DeviceMemoryType(secondOnly, 64 * MiB, "test") == SecondDeviceType, "heap 0 exhaustion must not affect heap 2");
+        Expect(memoryProperties2Calls == 2 && reclaimCalls == 1, "distinct heap should still query its own budget");
+
+        context.reclaimPausedUntil->store(std::chrono::steady_clock::duration::min().count(), std::memory_order_relaxed);
+        OverBudgetReclaimScope::Invalidate();
+        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "invalidated scope should still fall back when still over budget");
+        Expect(memoryProperties2Calls == 3 && reclaimCalls == 2, "same-thread Invalidate must re-query and retry reclaim");
+
+        context.reclaimPausedUntil->store(std::chrono::steady_clock::duration::min().count(), std::memory_order_relaxed);
+        std::thread([] { OverBudgetReclaimScope::Invalidate(); }).join();
+        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "cross-thread invalidated scope should still fall back when still over budget");
+        Expect(memoryProperties2Calls == 4 && reclaimCalls == 3, "cross-thread Invalidate must re-query and retry reclaim");
+
+        reportedUsage = 2000 * MiB;
+        MemoryAccounting::Free(&mockFreeMemory, reinterpret_cast<VkDevice>(static_cast<std::uintptr_t>(1)), reinterpret_cast<VkDeviceMemory>(static_cast<std::uintptr_t>(1)));
+        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == DeviceType, "device memory release must invalidate exhausted scope even during reclaim pause");
+        Expect(memoryProperties2Calls == 5 && reclaimCalls == 3, "device memory release must re-query heap and use newly available device memory");
+    }
+
+    {
+        const OverBudgetReclaimScope scope;
+        reportedBudget = 3000 * MiB;
+        reportedUsage = 3100 * MiB;
+        reclaimUsageAfter = 3100 * MiB;
+        resetCounters();
+        invalidateDuringMemoryProperties2 = true;
+        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "invalidation during heap query should still fall back when reclaim releases nothing");
+        reportedUsage = 2000 * MiB;
+        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == DeviceType, "invalidation between generation read and reclaim must not latch stale exhaustion");
+        Expect(memoryProperties2Calls == 2 && reclaimCalls == 1, "unlatched call after concurrent invalidation should re-query heap");
+    }
+
+    {
+        const OverBudgetReclaimScope scope;
+        reportedBudget = 3000 * MiB;
+        reportedUsage = 3100 * MiB;
+        reclaimUsageAfter = 3100 * MiB;
+        resetCounters();
+        context.reclaimPausedUntil->store(std::chrono::steady_clock::duration::max().count(), std::memory_order_relaxed);
+        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "paused over-budget allocation inside scope should fall back");
+        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "second paused over-budget allocation inside scope should hit exhausted latch");
+        Expect(memoryProperties2Calls == 1 && reclaimCalls == 0, "paused reclaim inside scope should latch exhausted and skip repeated heap queries");
+    }
+
+    {
+        const OverBudgetReclaimScope scope;
+        reportedBudget = 3000 * MiB;
+        reportedUsage = 2990 * MiB;
+        reclaimUsageAfter = 2990 * MiB;
+        resetCounters();
+        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "64 MiB exceeding 10 MiB headroom should fall back");
+        Expect(memoryProperties2Calls == 1 && reclaimCalls == 1, "first shortfall inside scope should query and reclaim once");
+        Expect(context.DeviceMemoryType(both, 32 * MiB, "test") == HostType, "32 MiB exceeding recorded 10 MiB headroom should fast-path to host");
+        Expect(memoryProperties2Calls == 1 && reclaimCalls == 1, "32 MiB shortfall should skip repeated queries and reclaims");
+        Expect(context.DeviceMemoryType(both, 4 * MiB, "test") == DeviceType, "4 MiB fitting in remaining 10 MiB headroom must not be spilled by exhausted latch");
+        Expect(memoryProperties2Calls == 2 && reclaimCalls == 1, "4 MiB within headroom should query the heap without reclaiming");
+    }
+
+    {
+        const OverBudgetReclaimScope scope;
+        reportedBudget = 3000 * MiB;
+        reportedUsage = 3100 * MiB;
+        reclaimUsageAfter = 3100 * MiB;
+        reclaimMarkSkipped = true;
+        resetCounters();
+        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "skipped reclaim should still fall back");
+        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "skipped reclaim must not latch exhausted");
+        Expect(memoryProperties2Calls == 2 && reclaimCalls == 2, "skipped reclaim should allow subsequent queries and reclaims");
+        reclaimMarkSkipped = false;
+    }
+
+    {
+        const OverBudgetReclaimScope outer;
+        reportedBudget = 3000 * MiB;
+        reportedUsage = 3100 * MiB;
+        reclaimUsageAfter = 3100 * MiB;
+        resetCounters();
+        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "outer scope first allocation");
+        context.reclaimPausedUntil->store(std::chrono::steady_clock::duration::min().count(), std::memory_order_relaxed);
+        {
+            const OverBudgetReclaimScope inner;
+            Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "inner scope should start fresh");
+            Expect(memoryProperties2Calls == 2 && reclaimCalls == 2, "inner scope should query and reclaim independently");
+        }
+        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "outer scope should restore its exhausted state on inner exit");
+        Expect(memoryProperties2Calls == 2 && reclaimCalls == 2, "restored outer scope should keep exhausted latch");
+    }
+
+    {
+        const OverBudgetReclaimScope scope;
+        reportedBudget = 3000 * MiB;
+        reportedUsage = 3100 * MiB;
+        reclaimUsageAfter = 3100 * MiB;
+        reportedHostBudget = 8000 * MiB;
+        reportedHostUsage = 8000 * MiB - 96 * MiB;
+        resetCounters();
+        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "first over-budget allocation should use host heap with room");
+        Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == DeviceType, "exhausted scope must keep device-local once cached host heap room is spent");
+        Expect(memoryProperties2Calls == 1 && reclaimCalls == 1, "host-room exhaustion inside scope should not re-query or reclaim");
+        reportedHostUsage = 2000 * MiB;
+    }
+
+    resetCounters();
+    reportedBudget = 3000 * MiB;
+    reportedUsage = 3100 * MiB;
+    reclaimUsageAfter = 3100 * MiB;
+    Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "unscoped first over-budget call");
+    context.reclaimPausedUntil->store(std::chrono::steady_clock::duration::min().count(), std::memory_order_relaxed);
+    Expect(context.DeviceMemoryType(both, 64 * MiB, "test") == HostType, "unscoped second over-budget call");
+    Expect(memoryProperties2Calls == 2 && reclaimCalls == 2, "calls outside OverBudgetReclaimScope must always query and reclaim");
+    reportedSecondBudget = 0;
+    reportedSecondUsage = 0;
+}
+
 }
 
 int main() {
     try {
         const std::uint32_t both = (1u << HostType) | (1u << DeviceType);
+        reportedHostBudget = 8000 * MiB;
+        reportedHostUsage = 2000 * MiB;
         Choose("no VK_EXT_memory_budget", false, 0, 0, both, DeviceType);
         Choose("budget not reported", true, 0, 4000 * MiB, both, DeviceType);
         Choose("room in the device-local budget", true, 3000 * MiB, 2000 * MiB, both, DeviceType);
@@ -201,11 +436,15 @@ int main() {
         Choose("allocation exceeds the budget", true, 3000 * MiB, 2937 * MiB, both, HostType);
         Choose("usage already over the budget", true, 2952 * MiB, 3633 * MiB, both, HostType);
         Choose("no host type allowed", true, 3000 * MiB, 3000 * MiB, 1u << DeviceType, DeviceType);
+        HostHeapTests();
+        SecondHostHeapTests();
         BufferPlacementTests();
         RefusedFallbackTests();
         ReclaimTests();
+        FruitlessReclaimPauseTests();
         HeadroomTests();
         SecondHeapHeadroomTests();
+        OverBudgetReclaimScopeTests();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;

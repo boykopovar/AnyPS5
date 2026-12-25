@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -165,7 +166,20 @@ void CreatedObjects() {
     for (int nid : collidingIds)
         RunCase(nid);
     Require(ERR_get_error_nid_postfix() == 0);
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    const int moduleCreated = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.55555.200", "customModuleSig", nullptr);
+    Require(moduleCreated >= 1056);
+    ++customObjects;
+    RunCase(moduleCreated);
     OBJ_cleanup_nid_postfix();
+    RunCase(moduleCreated);
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    RunCase(moduleCreated);
+    for (int nid : collidingIds)
+        RunCase(nid);
+    for (const auto& row : Expected)
+        RunCase(row[0]);
+    Require(ERR_get_error_nid_postfix() == 0);
 }
 
 class ReadOnlyPage {
@@ -221,14 +235,14 @@ void TestGuestOutputs() {
     bool threwFirst = false;
     errno = 73;
     try { OBJ_find_sigid_algs_nid_postfix(668, roOut.IntPtr(), &key.value); }
-    catch (const std::runtime_error&) { threwFirst = true; }
+    catch (const std::runtime_error& error) { threwFirst = std::string_view(error.what()).find("faults on") != std::string_view::npos; }
     Require(threwFirst && errno == 73 && key.value == -17019);
     CheckGuard(key);
 
     bool threwSecond = false;
     errno = 73;
     try { OBJ_find_sigid_algs_nid_postfix(668, &digest.value, roOut.IntPtr()); }
-    catch (const std::runtime_error&) { threwSecond = true; }
+    catch (const std::runtime_error& error) { threwSecond = std::string_view(error.what()).find("faults on") != std::string_view::npos; }
     Require(threwSecond && errno == 73 && digest.value == -17019);
     CheckGuard(digest);
 }

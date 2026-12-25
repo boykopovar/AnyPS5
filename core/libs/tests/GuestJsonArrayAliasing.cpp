@@ -221,7 +221,9 @@ int main() {
         MakeArray(trace, *source);
         const auto requests = Count(trace); const auto live = Live(trace);
         _ZN3sce4Json5ArrayC1ERKS1_(self, source);
-        Require(*reinterpret_cast<std::uint64_t*>(self) == 0, "Copying an array over partially overlapping storage must store the default header");
+        std::uint64_t header = 1;
+        std::memcpy(&header, self, sizeof(header));
+        Require(header == 0, "Copying an array over partially overlapping storage must store the default header");
         Require(Count(trace) == requests && Live(trace) == live, "A partially-overlapping copy construction must not allocate or release anything");
     }
 

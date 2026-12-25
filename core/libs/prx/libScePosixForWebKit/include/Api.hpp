@@ -46,6 +46,8 @@ int APS5_VABI closedir_nid_disambig1_nid_postfix(void* handle);
 GuestDirectoryEntry* APS5_VABI readdir_nid_disambig1_nid_postfix(void* handle);
 int APS5_VABI readdir_r_nid_disambig1_nid_postfix(void* handle, GuestDirectoryEntry* entry, GuestDirectoryEntry** result);
 int APS5_VABI fnmatch_nid_postfix(const char* pattern, const char* string, int flags);
+int APS5_VABI glob_nid_postfix(const char* pattern, int flags, int (APS5_VABI *errfunc)(const char*, int), void* pglob);
+void APS5_VABI globfree_nid_postfix(void* pglob);
 std::uint32_t APS5_VABI ualarm_nid_postfix(std::uint32_t usecs, std::uint32_t reload);
 int APS5_VABI ftw_nid_postfix(const char* path, int (APS5_VABI *fn)(const char*, const void*, int), int nfds);
 int APS5_VABI lockf_nid_postfix(int descriptor, int function, std::int64_t size);
@@ -87,7 +89,7 @@ int APS5_VABI scePosixForWebKit_gethostbyname_r(const char* name, GuestResolver:
 GuestResolver::ServiceEntry* APS5_VABI getservbyname_nid_postfix(const char* name, const char* protocol);
 void APS5_VABI freeaddrinfo_nid_postfix(GuestResolver::AddressInfo* first);
 int APS5_VABI getaddrinfo_nid_postfix(const char* node, const char* service, const GuestResolver::AddressInfo* hints, GuestResolver::AddressInfo** output);
-int APS5_VABI getnameinfo_nid_postfix(const void* address, std::uint32_t length, char* host, std::uint32_t hostLength, char* service, std::uint32_t serviceLength, int flags);
+int APS5_VABI getnameinfo_nid_postfix(const void* address, std::uint32_t length, char* host, std::size_t hostLength, char* service, std::size_t serviceLength, int flags);
 const char* APS5_VABI gai_strerror_nid_postfix(int error);
 const char* APS5_VABI hstrerror_nid_postfix(int error);
 

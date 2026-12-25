@@ -31,7 +31,7 @@ constexpr std::size_t NoFailure = std::numeric_limits<std::size_t>::max();
 std::size_t allocationsUntilFailure = NoFailure;
 std::size_t pkcsSizedAllocations = 0;
 std::size_t throwOnPkcsSizedAllocation = NoFailure;
-bool throwOnNextReallocation = false;
+bool throwOnRecipientStackGrowth = false;
 
 bool AllocationFails() {
     if (allocationsUntilFailure == NoFailure) return false;
@@ -86,11 +86,12 @@ void* APS5_VABI Callocate_nid_no_patch(std::size_t count, std::size_t size) {
 }
 
 void* APS5_VABI Reallocate_nid_no_patch(void* pointer, std::size_t size) {
-    if (!pointer) return Allocate_nid_no_patch(size);
-    if (throwOnNextReallocation) {
-        throwOnNextReallocation = false;
-        throw std::runtime_error("injected stack reallocation failure");
+    // Growing from four to eight entries allocates a new array before freeing the old one.
+    if (throwOnRecipientStackGrowth && !pointer && size == 8 * sizeof(char*)) {
+        throwOnRecipientStackGrowth = false;
+        throw std::runtime_error("injected recipient stack growth failure");
     }
+    if (!pointer) return Allocate_nid_no_patch(size);
     if (AllocationFails()) return nullptr;
     if (allocations.erase(pointer) == 0) std::abort();
     void* result = std::realloc(pointer, size ? size : 1);
@@ -215,6 +216,18 @@ void ReleasePages(unsigned char* base, std::size_t pages) {
 #else
     munmap(base, PageSize() * pages);
 #endif
+}
+
+template <typename T>
+void StoreSlot(void* slot, T value) {
+    std::memcpy(slot, &value, sizeof(value));
+}
+
+template <typename T>
+T LoadSlot(const void* slot) {
+    T value{};
+    std::memcpy(&value, slot, sizeof(value));
+    return value;
 }
 
 constexpr unsigned char SignedMessage[] = {
@@ -899,6 +912,8 @@ void TestSignedAndEnveloped() {
     RequireInteger(signer->issuerAndSerial->serial, SignerSerial, 1);
     RequireOctets(signer->encDigest, SignerDigest, 4);
     RequireEncContent(data->encData);
+    const_cast<LibreSsl3Pkcs7SignerInfo*>(signer)->pkey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(signer->pkey != nullptr);
     PKCS7_free_nid_postfix(pkcs7);
     Require(allocations.empty());
 }
@@ -1351,12 +1366,12 @@ void TestGuestPointerProbes() {
     unsigned char* const splitOutputPages = ReservePages(2);
     unsigned char* const splitOutputSecond = splitOutputPages + PageSize();
     LibreSsl3Pkcs7** const splitOutputSlot = reinterpret_cast<LibreSsl3Pkcs7**>(splitOutputSecond - 4);
-    *splitOutputSlot = nullptr;
+    StoreSlot<LibreSsl3Pkcs7*>(splitOutputSlot, nullptr);
     const unsigned char* splitOutputCursor = der.data();
     allocationWatchPage = splitOutputSecond;
     RequireThrowsInvalid([&] { d2i_PKCS7_nid_postfix(splitOutputSlot, &splitOutputCursor, static_cast<std::int64_t>(der.size())); });
     Require(splitOutputCursor == der.data());
-    Require(*splitOutputSlot == nullptr);
+    Require(LoadSlot<LibreSsl3Pkcs7*>(splitOutputSlot) == nullptr);
     Require(allocations.empty());
     ProtectReadWrite(splitOutputSecond);
     ReleasePages(splitOutputPages, 2);
@@ -1364,13 +1379,13 @@ void TestGuestPointerProbes() {
     unsigned char* const splitCursorPages = ReservePages(2);
     unsigned char* const splitCursorSecond = splitCursorPages + PageSize();
     const unsigned char** const splitCursorSlot = reinterpret_cast<const unsigned char**>(splitCursorSecond - 4);
-    *splitCursorSlot = der.data();
+    StoreSlot<const unsigned char*>(splitCursorSlot, der.data());
     unsigned char* const splitCursorOutputPage = ReservePage();
     LibreSsl3Pkcs7** const splitCursorOutputSlot = reinterpret_cast<LibreSsl3Pkcs7**>(splitCursorOutputPage);
     *splitCursorOutputSlot = nullptr;
     allocationWatchPage = splitCursorSecond;
     RequireThrowsInvalid([&] { d2i_PKCS7_nid_postfix(splitCursorOutputSlot, splitCursorSlot, static_cast<std::int64_t>(der.size())); });
-    Require(*splitCursorSlot == der.data());
+    Require(LoadSlot<const unsigned char*>(splitCursorSlot) == der.data());
     Require(*splitCursorOutputSlot == nullptr);
     Require(allocations.empty());
     ProtectReadWrite(splitCursorSecond);
@@ -1382,7 +1397,7 @@ void TestGuestPointerProbes() {
     unsigned char* const unverifiedOutputPages = ReservePages(2);
     unsigned char* const unverifiedOutputSecond = unverifiedOutputPages + PageSize();
     LibreSsl3Pkcs7** const unverifiedOutputSlot = reinterpret_cast<LibreSsl3Pkcs7**>(unverifiedOutputSecond - 4);
-    *unverifiedOutputSlot = retained;
+    StoreSlot<LibreSsl3Pkcs7*>(unverifiedOutputSlot, retained);
     const unsigned char* unverifiedOutputCursor = malformed.data();
     allocationWatchNonePage = unverifiedOutputSecond;
     RequireThrowsRuntime([&] {
@@ -1390,7 +1405,7 @@ void TestGuestPointerProbes() {
     });
     Require(unverifiedOutputCursor == malformed.data());
     ProtectReadWrite(unverifiedOutputSecond);
-    Require(*unverifiedOutputSlot == retained);
+    Require(LoadSlot<LibreSsl3Pkcs7*>(unverifiedOutputSlot) == retained);
     PKCS7_free_nid_postfix(retained);
     Require(allocations.empty());
     ReleasePages(unverifiedOutputPages, 2);
@@ -1398,7 +1413,7 @@ void TestGuestPointerProbes() {
     unsigned char* const unverifiedCursorPages = ReservePages(2);
     unsigned char* const unverifiedCursorSecond = unverifiedCursorPages + PageSize();
     const unsigned char** const unverifiedCursorSlot = reinterpret_cast<const unsigned char**>(unverifiedCursorSecond - 4);
-    *unverifiedCursorSlot = der.data();
+    StoreSlot<const unsigned char*>(unverifiedCursorSlot, der.data());
     unsigned char* const unverifiedCursorOutputPage = ReservePage();
     LibreSsl3Pkcs7** const unverifiedCursorOutputSlot = reinterpret_cast<LibreSsl3Pkcs7**>(unverifiedCursorOutputPage);
     *unverifiedCursorOutputSlot = nullptr;
@@ -1407,7 +1422,7 @@ void TestGuestPointerProbes() {
         d2i_PKCS7_nid_postfix(unverifiedCursorOutputSlot, unverifiedCursorSlot, static_cast<std::int64_t>(der.size()));
     });
     ProtectReadWrite(unverifiedCursorSecond);
-    Require(*unverifiedCursorSlot == der.data());
+    Require(LoadSlot<const unsigned char*>(unverifiedCursorSlot) == der.data());
     Require(*unverifiedCursorOutputSlot == nullptr);
     Require(allocations.empty());
     ReleasePages(unverifiedCursorPages, 2);
@@ -2090,9 +2105,9 @@ void TestExceptionOwnership() {
         Wrap(0x31, Concat({validRecipient, validRecipient, validRecipient, validRecipient})),
         envFields[2].encoded,
     })));
-    throwOnNextReallocation = true;
+    throwOnRecipientStackGrowth = true;
     RequireThrowsRuntime([&] { Decode(fourRecipients); });
-    Require(!throwOnNextReallocation);
+    Require(!throwOnRecipientStackGrowth);
     Require(allocations.empty());
 }
 

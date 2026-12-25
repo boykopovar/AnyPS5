@@ -1,0 +1,5 @@
+# libSceAgc
+
+## change [sceAgcAcbAtomicMem, sceAgcDcbAtomicMem]
+
+- [sceAgcAcbAtomicMem, sceAgcDcbAtomicMem](../../../core/libs/prx/libSceAgc/Command/src/Memory.cpp) (libSceAgc) - argument order from the agcbuild console measurements, which pass the first five arguments in registers: the compute form takes the operation, command, address, cache policy and source data; the draw form takes an engine first (ENGINE_SEL, control bits 30-31), then the operation, command, cache policy and address. Fields are masked into the packet, not validated. The arguments past the fifth come from the stack: a PS5 (firmware 11.60, payload process; a title process may differ) wrote the source data of the draw form and the compare data of both forms unchanged, low half first, and the loop interval shifted right by 6 and masked to 10 bits (0xffff gives 0x3ff), in two runs of 70 calls with no fault. Not measured: loop intervals above 0xffff and the unit of the interval. The PM4 executor has no ATOMIC_MEM handler.

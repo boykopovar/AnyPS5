@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <stdexcept>
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include <cstring>
@@ -16,6 +17,17 @@ static void Require(bool value, const char* message) {
         std::fprintf(stderr, "%s\n", message);
         std::abort();
     }
+}
+
+template <typename Call>
+static bool Faults(Call call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 static int GentimeCall(const int* time, char code, char* buffer, const char** text) {
@@ -204,6 +216,7 @@ static void TestTtotm() {
     auto* const own = static_cast<std::int32_t*>(_Ttotm_nid_postfix(nullptr, 951827696LL, 0));
     Require(own != nullptr && own[3] == 29 && own[4] == 1 && own[5] == 100, "_Ttotm with no structure did not fill its own");
     Require(_Ttotm_nid_postfix(nullptr, 0, 0) == own && own[5] == 70, "_Ttotm with no structure did not reuse its own");
+    Require(Faults([] { _Ttotm_nid_postfix(reinterpret_cast<void*>(std::uintptr_t{0x10}), 0, 0); }, "_Ttotm_nid_postfix"), "_Ttotm accepted an unwritable time structure");
 }
 
 static void TestXpGetw() {

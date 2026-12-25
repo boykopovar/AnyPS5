@@ -40,11 +40,11 @@ bool ReadTime(const Asn1String* value, std::int64_t& seconds, const char* caller
     }
     Asn1String local{};
     if (!CopyGuestInPreservingErrno(&local, value, sizeof(local)))
-        NotImplemented_nid_no_patch(caller);
+        GuestFault_nid_no_patch(caller);
     if (!local.data || (local.length != 13 && local.length != 15)) return false;
     unsigned char data[15]{};
     if (!CopyGuestInPreservingErrno(data, local.data, static_cast<std::size_t>(local.length)))
-        NotImplemented_nid_no_patch(caller);
+        GuestFault_nid_no_patch(caller);
     if (data[local.length - 1] != 'Z') return false;
     for (int i = 0; i < local.length - 1; ++i)
         if (data[i] < '0' || data[i] > '9') return false;
@@ -82,16 +82,16 @@ extern "C" int APS5_VABI ASN1_TIME_diff_nid_postfix(int* days, int* seconds,
     if (!secondsWrite.Open() || !daysWrite.Open() ||
         !GuestWritablePreservingErrno(seconds, sizeof(outSeconds)) ||
         !GuestWritablePreservingErrno(days, sizeof(outDays))) {
-        NotImplemented_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(__func__);
     }
     int previousSeconds = 0;
     const bool hadSeconds = CopyGuestInPreservingErrno(&previousSeconds, seconds, sizeof(previousSeconds));
     if (!CopyGuestOutPreservingErrno(seconds, &outSeconds, sizeof(outSeconds)))
-        NotImplemented_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(__func__);
     if (!CopyGuestOutPreservingErrno(days, &outDays, sizeof(outDays))) {
         if (hadSeconds)
             CopyGuestOutPreservingErrno(seconds, &previousSeconds, sizeof(previousSeconds));
-        NotImplemented_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(__func__);
     }
     return 1;
 }

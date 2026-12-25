@@ -72,6 +72,43 @@ private:
     std::uint8_t* block = nullptr;
 };
 
+class SplitBlock {
+public:
+    SplitBlock() {
+        constexpr std::size_t reserved = 4 * BlockBytes;
+#ifdef _WIN32
+        allocation = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, reserved, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+        allocation = static_cast<std::uint8_t*>(std::aligned_alloc(BlockBytes, reserved));
+#endif
+        Require(allocation != nullptr, "unimported label order: cannot allocate the split guest block");
+        block = allocation + BlockBytes;
+        std::memset(block, 0, 2 * BlockBytes);
+        GuestAllocations::Mutation().Add(block, 2 * BlockBytes, true, true, true);
+        for (std::size_t half = 0; half < 2; ++half) GuestAllocations::Mutation().Protect(block + half * BlockBytes, BlockBytes, true, true, true, [] {});
+    }
+
+    ~SplitBlock() {
+        GuestAllocations::Mutation().Remove(block);
+#ifdef _WIN32
+        VirtualFree(allocation, 0, MEM_RELEASE);
+#else
+        std::free(allocation);
+#endif
+    }
+
+    SplitBlock(const SplitBlock&) = delete;
+    SplitBlock& operator=(const SplitBlock&) = delete;
+
+    volatile std::uint32_t* Words() { return reinterpret_cast<volatile std::uint32_t*>(block); }
+
+    std::uint64_t Address() const { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block)); }
+
+private:
+    std::uint8_t* allocation = nullptr;
+    std::uint8_t* block = nullptr;
+};
+
 class SubmitGate {
 public:
     explicit SubmitGate(AgcDriver::VulkanDevice& device) : device(device) {
@@ -361,6 +398,24 @@ int main() {
             Require(other.first == 7 && !other.second, "the first label of another new mapping imported its memory (reason " + std::to_string(other.first) + ")");
             device->WaitIdle();
             Require(settled.Words()[32] == value && fresh.Words()[32] == value, "a label of the settled-mapping case did not land");
+        }
+        {
+            SplitBlock pool;
+            const std::uint32_t value = 0x5711u;
+            const auto bytes = std::as_bytes(std::span(&value, 1));
+            const auto label = [&](std::uint64_t offset, std::uint64_t stamp) {
+                Require(device->FillBuffer(labels.Address() + 4096, 4096, pattern), "cannot record work before a label of a split mapping");
+                const int reason = device->WriteLabelOnGpu(pool.Address() + offset, bytes, stamp, 0);
+                if (reason == 7) AgcDriver::GuestMemory::Write(pool.Address() + offset, bytes, 4);
+                return reason;
+            };
+            Require(label(128, 95) == 7, "the first label of a protected range took the GPU path");
+            Require(label(BlockBytes + 128, 96) == 7, "the first label of the other protected range took the GPU path");
+            for (int flip = 0; flip < 3; ++flip) AgcDriver::Graphics::StorageTexture::NoteFlip();
+            const auto reason = label(256, 97);
+            Require(reason == 0, "a label of a protected range labelled three flips earlier synced after a label of another range of its allocation (reason " + std::to_string(reason) + ")");
+            device->WaitIdle();
+            Require(pool.Words()[32] == value && pool.Words()[64] == value && pool.Words()[BlockBytes / 4 + 32] == value, "a label of the split-mapping case did not land");
         }
         std::puts("unimported label order tests passed");
         return 0;

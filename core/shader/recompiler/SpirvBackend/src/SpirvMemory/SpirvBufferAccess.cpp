@@ -180,6 +180,10 @@ std::uint32_t EmitAtomicLockPointer(SpirvEmitterState& state, std::uint32_t inde
     return pointer;
 }
 
+std::uint32_t EmitGdsAtomicLockPointer(SpirvEmitterState& state) {
+    return EmitAtomicLockPointer(state, ConstantU32(state, 0u));
+}
+
 std::uint32_t EmitQwordAtomicLockPointer(SpirvEmitterState& state, std::uint32_t guest) {
     const auto u32 = TypeU32(state);
     const auto u64 = TypeScalarU64(state);
@@ -279,7 +283,7 @@ bool LoadsSelectable(const SpirvEmitterState& state, const MemoryResourceAccess&
 
 std::uint32_t GuardedElementIndex(SpirvEmitterState& state, const MemoryResourceAccess& access, std::uint32_t condition, std::uint32_t index) {
     if (access.kind == ResourceKind::Lds) FailEmit("LDS loads keep their branch and have no guarded element");
-    const auto fallback = access.kind == ResourceKind::Scratch ? 0u : 0xfffffffeu;
+    const auto fallback = access.kind == ResourceKind::Scratch ? 0u : 0xffffffffu;
     return Select(state, TypeU32(state), condition, index, ConstantU32(state, fallback));
 }
 

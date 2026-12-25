@@ -128,6 +128,7 @@ static void CheckFlushToZero() {
     const std::uint32_t saved = ReadMxcsr();
     WriteMxcsr(0x9fc0);
     Check("1e-310", 0, ERANGE, "FTZ flushes an inexact decimal subnormal");
+    CheckBoth("-1e-310", 0x8000000000000000ull, ERANGE, "FTZ preserves the sign of a flushed decimal subnormal");
     Check("4.9406564584124654e-324", 0, ERANGE, "FTZ flushes the smallest decimal subnormal");
     Check("2.4703282292062328e-324", 0, ERANGE, "FTZ flushes a decimal half below the smallest subnormal");
     Check("0x1p-1074", 1, 7, "FTZ keeps a hexadecimal subnormal");

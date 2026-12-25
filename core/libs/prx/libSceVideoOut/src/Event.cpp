@@ -60,15 +60,9 @@ static int registerVideoOutEvent(int handle, KernelEqueue eq, int16_t eventKind,
         ) & 0xfffu;
         const uint64_t payload = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(data));
         const uint64_t newData = tsc | (counter << 12u) | ((payload & 0x0000ffffffffffffULL) << 16u);
-        KernelEvent triggered = e->event;
-        triggered.fflags = triggered.fflags < 0xfu ? triggered.fflags + 1u : triggered.fflags;
-        triggered.data = static_cast<intptr_t>(newData);
-        if (e->triggered) {
-            e->pendingEvents.push_back(triggered);
-        } else {
-            e->event = triggered;
-            e->triggered = true;
-        }
+        e->event.fflags = e->event.fflags < 0xfu ? e->event.fflags + 1u : e->event.fflags;
+        e->event.data = static_cast<intptr_t>(newData);
+        e->triggered = true;
     };
     event.filter.resetFunc = [](KernelEqueueEvent* e) {
         e->triggered = false;
@@ -229,13 +223,9 @@ int APS5_VABI sceVideoOutGetEventData(const KernelEvent* ev, int64_t* data) {
 }
 
 int APS5_VABI sceVideoOutGetEventCount(const KernelEvent* ev) {
-    if (ev == nullptr) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
-    }
+    if (ev == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     KernelEvent event{};
-    if (!GuestPtr<const KernelEvent>(ev).CopyIn(event)) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
-    }
+    if (!GuestPtr<const KernelEvent>(ev).CopyIn(event)) GuestFault_nid_no_patch(__func__);
     return static_cast<int>((static_cast<uint64_t>(event.data) >> 12u) & 0xfu);
 }
 

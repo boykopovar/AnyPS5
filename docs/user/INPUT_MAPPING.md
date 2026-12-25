@@ -1,8 +1,8 @@
 # Controller, keyboard and mouse input
 
-AnyPS5 accepts SDL-mapped game controllers as well as its built-in keyboard and mouse bindings. Up to 4 controllers are supported simultaneously. By default, controllers fill Players 1 through 4 in discovery order (matching `libSceUserService` users). Only the controller in the Player 1 slot is combined with keyboard and mouse input. See [stable player assignment](#stable-player-assignment) to reserve slots by serial. Xbox-style controllers and PlayStation controllers recognized by SDL use the standard PS button layout; sticks and analog triggers are passed through, and controllers can be connected or disconnected dynamically while the game is running. AnyPS5 uses its built-in input bindings when no configuration file is present. To change input bindings, create `anyps5-input.ini` beside the generated game executable. Set `ANYPS5_INPUT_CONFIG` to use a file at another path. Both the game directory and that path may contain any characters, such as `ü` or `日本`. With `ANYPS5_PAD_PORT0_STATE=controller`, keyboard and mouse input reaches the game only while a controller is bound to Player 1; see [Controller connection and user 0](USAGE.md#controller-connection-and-user-0).
+AnyPS5 accepts SDL-mapped game controllers as well as its built-in keyboard and mouse bindings. Up to 4 controllers are supported simultaneously. By default, controllers fill Players 1 through 4 in discovery order (matching `libSceUserService` users). Only the controller in the Player 1 slot is combined with keyboard and mouse input. See [stable player assignment](#stable-player-assignment) to reserve slots by serial. Xbox-style controllers and PlayStation controllers recognized by SDL use the standard PS button layout; sticks and analog triggers are passed through, and controllers can be connected or disconnected dynamically while the app is running. AnyPS5 uses its built-in input bindings when no configuration file is present. To change input bindings, create `anyps5-input.ini` beside the generated app executable. Set `ANYPS5_INPUT_CONFIG` to use a file at another path. Both the app directory and that path may contain any characters, such as `ü` or `日本`. With `ANYPS5_PAD_PORT0_STATE=controller`, keyboard and mouse input reaches the app only while a controller is bound to Player 1; see [Controller connection and user 0](USAGE.md#controller-connection-and-user-0).
 
-For an Xbox-layout controller, A/B/X/Y map to Cross/Circle/Square/Triangle, LB/RB map to L1/R1, and LT/RT map to analog L2/R2. Start maps to Options. D-pad and stick-click buttons are supported. On a PlayStation controller, touchpad clicks and the positions of up to two fingers on the touchpad are forwarded. On other controllers, View (Back) presses the touchpad at its center.
+For an Xbox-layout controller, A/B/X/Y map to Cross/Circle/Square/Triangle, LB/RB map to L1/R1, and LT/RT map to analog L2/R2. Start maps to Options. D-pad and stick-click buttons are supported. On a PlayStation controller, touchpad clicks and the positions of up to two fingers on the touchpad are forwarded. On other controllers, View (Back) presses the touchpad at its center; Create or Share does the same on a PlayStation controller whose touchpad button SDL does not report, such as one that Linux drives without access to its `/dev/hidraw` device.
 
 Keyboard, mouse, wheel and hotkey bindings use the form `Action = Type:Value`. Action names are case-insensitive. A `#` or `;` starts a comment. The first line for an action replaces its built-in bindings; later lines for the same action add alternate inputs. Duplicate entries for the same action are ignored. Actions omitted from the file keep their built-in bindings. UTF-8 files with or without a byte-order mark are supported.
 
@@ -17,22 +17,24 @@ While a title has a mouse open (`sceMouseOpen`) and the window is focused, AnyPS
 
 The window hotkeys (`ToggleFullscreen`, `TogglePerformanceOverlay`, `Screenshot`, `ShowPadStatus`, `VolumeDown`, `VolumeUp` and `ToggleMute`) accept keyboard keys and `PAD:` chords. The buttons in a chord still reach the title when the hotkey fires. A key bound to a hotkey and to another action triggers both, as for every other action; the built-in keys of the actions above share none.
 
+On Linux, the touchpad, light bar and trigger effects of a PlayStation controller need read and write access to its `/dev/hidraw` device. The udev rules that Steam installs give it.
+
 Game-controller bindings are enabled automatically. Keyboard and mouse overrides apply independently of [controller button remapping](#controller-button-remapping).
 
 Supported actions are `Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Right`, `Down`, `Left`, `LeftStickLeft`, `LeftStickRight`, `LeftStickUp`, `LeftStickDown`, `RightStickLeft`, `RightStickRight`, `RightStickUp`, `RightStickDown`, `TouchLeft`, `TouchRight`, `StickModifier`, `Shake`, `ToggleMouse`, `ToggleFullscreen` (F11), `ToggleBorderless` (F2, switches the display window between normal and borderless windowed, as described in [USAGE](USAGE.md)), `TogglePerformanceOverlay` (F10, the [performance overlay](USAGE.md#performance-overlay)), `Screenshot` (F12, saves the next displayed frame as described in [screenshots](USAGE.md#screenshots)), and `ShowPadStatus` (F9, shows the [controller status panel](USAGE.md#controller-status-panel) for a few seconds). `ToggleFullscreen`, `TogglePerformanceOverlay`, `Screenshot` and `ShowPadStatus` also accept `PAD:` chords. `ToggleBorderless` accepts keyboard keys only.
 
 ### SDL controller detection and layout
 
-If SDL sees a joystick but the game shows `NO CONTROLLER`, or the D-pad or buttons report the wrong inputs, supply an SDL2 mapping for the controller's GUID and operating system. USB and Bluetooth can use different mappings. Download `gamecontrollerdb.txt` from [SDL GameControllerDB](https://github.com/mdqinc/SDL_GameControllerDB), or save the mapping line from SDL2's `controllermap` tool in a plain text file, including its `platform:` field.
+If SDL sees a joystick but the app shows `NO CONTROLLER`, or the D-pad or buttons report the wrong inputs, supply an SDL2 mapping for the controller's GUID and operating system. USB and Bluetooth can use different mappings. Download `gamecontrollerdb.txt` from [SDL GameControllerDB](https://github.com/mdqinc/SDL_GameControllerDB), or save the mapping line from SDL2's `controllermap` tool in a plain text file, including its `platform:` field.
 
-With `gamecontrollerdb.txt` beside the converted game, start the game from that directory. On Windows, the setting applies to programs launched from the same PowerShell session until it closes.
+With `gamecontrollerdb.txt` beside the converted app, start the app from that directory. On Windows, the setting applies to programs launched from the same PowerShell session until it closes.
 
 ```powershell
 $env:SDL_GAMECONTROLLERCONFIG_FILE = (Resolve-Path -LiteralPath '.\gamecontrollerdb.txt').Path
 .\app.exe
 ```
 
-On Linux, set the variable for the game process.
+On Linux, set the variable for the app process.
 
 ```sh
 SDL_GAMECONTROLLERCONFIG_FILE="$PWD/gamecontrollerdb.txt" ./app.elf
@@ -50,11 +52,28 @@ SDLButton:b = Cross
 SDLButton:back = None
 ```
 
-Each SDL button can appear once per file. An omitted button keeps its default or its shared-file assignment. These overrides apply to all controller slots. SDL button names are case-insensitive and include `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` through `paddle4`, and `touchpad`, depending on the device. The destination accepts the same button names as `PAD:` chords or `None`. Mapping a button to `L2` or `R2` produces a full trigger press. Sticks and physical analog triggers keep their usual behavior. `PAD:` hotkeys follow the resulting PlayStation button assignments.
+Each SDL button can appear once per file. An omitted button keeps its default or its shared-file assignment. These overrides apply to all controller slots. SDL button names are case-insensitive and include `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` through `paddle4`, and `touchpad`, depending on the device. The destination accepts the same button names as `PAD:` chords or `None`. Mapping a button to `L2` or `R2` produces a full trigger press. `PAD:` hotkeys follow the resulting PlayStation button assignments.
+
+### Controller stick and trigger remapping
+
+Use `SDLAxis:axis = Destination` to assign an SDL controller axis. For example, this inverts the vertical axis of the right stick, then swaps L2 and R2.
+
+```ini
+SDLAxis:righty = -RightStickY
+SDLAxis:lefttrigger = R2
+SDLAxis:righttrigger = L2
+```
+
+| SDL axis | Destination |
+| --- | --- |
+| `leftx`, `lefty`, `rightx`, `righty` | `LeftStickX`, `LeftStickY`, `RightStickX`, `RightStickY`, or `None`. A leading `-` inverts the stick axis. |
+| `lefttrigger`, `righttrigger` | The same button names as `SDLButton:`, or `None`. `L2` and `R2` keep the analog value. Other buttons are pressed from half travel. |
+
+To swap the sticks, assign all four stick axes. When several SDL axes share a destination, the one with the largest deflection wins. `LeftStickDeadzone` and `RightStickDeadzone` apply to the resulting PlayStation sticks. Each SDL axis can appear once per file. An omitted axis keeps its default or its shared-file assignment. These overrides apply to all controller slots, and names are case-insensitive.
 
 ### Reloading the mapping
 
-`ReloadInputMapping` (F1 by default) reads `anyps5-input.ini` and the title's profile again while the game keeps running, so you can try a change without restarting the title. The new file is read completely before anything changes: if it has an error, the previous mapping stays active and the log names the file, the line and the reason. A successful reload replaces the whole mapping at once.
+`ReloadInputMapping` (F1 by default) reads `anyps5-input.ini` and the title's profile again while the app keeps running, so you can try a change without restarting the title. The new file is read completely before anything changes: if it has an error, the previous mapping stays active and the log names the file, the line and the reason. A successful reload replaces the whole mapping at once.
 
 Set `ANYPS5_INPUT_WATCH=1` to reload automatically when the file or the title's profile changes. AnyPS5 checks the modification time and size about once a second on a background thread, and reloads only after a change has stayed the same for one check, so a file still being saved is not read half-written. The option is off by default.
 
@@ -64,7 +83,7 @@ Three more actions control the host's output volume: `VolumeDown` (F5), `VolumeU
 
 ### Default bindings
 
-Each action keeps its built-in bindings unless the shared file or the current title's [per-game profile](#per-game-profiles) overrides it.
+Each action keeps its built-in bindings unless the shared file or the current title's [per-app profile](#per-app-profiles) overrides it.
 
 | Action | Keyboard and mouse |
 |--------|--------------------|
@@ -95,14 +114,14 @@ Each action keeps its built-in bindings unless the shared file or the current ti
 | `ToggleMute` | F8 |
 | `ReloadInputMapping` | F1 |
 
-For example, this changes Cross to F or Space, moves the left stick to IJKL, uses the mouse buttons for Square and R2, makes the middle mouse button the only `ToggleMouse` input (the line replaces F7), and keeps all other built-in bindings:
+For example, this changes Cross to V or Space, moves the left stick to U (up), J (left), K (down) and L (right), uses the mouse buttons for Square and R2, makes the middle mouse button the only `ToggleMouse` input (the line replaces F7), and keeps all other built-in bindings:
 
 ```ini
-Cross = KEY:F
+Cross = KEY:V
 Cross = KEY:Space
 LeftStickLeft = KEY:J
 LeftStickRight = KEY:L
-LeftStickUp = KEY:I
+LeftStickUp = KEY:U
 LeftStickDown = KEY:K
 Square = MOUSE:Left
 R2 = MOUSE:Right
@@ -114,17 +133,19 @@ The same file also accepts these settings, each at most once, in the form `Setti
 | Setting | Value | Default |
 |---------|-------|---------|
 | `LeftStickDeadzone`, `RightStickDeadzone` | Whole percentage from 0 to 90 of the controller stick's travel that reads as centered. Outside it the travel is rescaled, so the stick still reaches its full range. Keyboard and mouse stick bindings are not affected. | `0` |
+| `LeftStickSaturation`, `RightStickSaturation` | Percentage from 50 to 100 of the controller stick's range beyond its deadzone needed for full deflection. For example, 80 lets a stick reach full deflection after 80% of that range. Applies after controller axis remapping. | `100` |
 | `MouseSensitivity` | Number greater than 0 and at most 10. At 1, moving the mouse 3000 counts per second tilts the stick fully, about 5 cm per second at 1600 DPI; a larger number needs less movement. | `1` |
 | `MouseStickTarget` | `Left` or `Right`. Selects which analog stick is controlled by mouse movement when `ToggleMouse` is enabled. | `Right` |
 | `MouseVerticalScale` | Number from 0.1 to 10 that multiplies vertical mouse speed, for games that pitch slower or faster than they turn. | `1` |
 | `MouseCurve` | Number from 0.2 to 5, the response exponent. Above 1 gives finer control at low speed; below 1 reaches large tilts sooner. | `1` |
-| `MouseDeadzoneOffset` | Number from 0 to 0.9, the smallest tilt any movement produces as a fraction of full tilt. Set it just above the game's own deadzone: raise it if slow movement doesn't move the camera, lower it if small movements jump. | `0.2` |
+| `MouseDeadzoneOffset` | Number from 0 to 0.9, the smallest tilt any movement produces as a fraction of full tilt. Set it just above the app's own deadzone: raise it if slow movement doesn't move the camera, lower it if small movements jump. | `0.2` |
 | `MouseMaxSpeed` | Number from 0.1 to 10, the highest tracked speed as a multiple of the full-tilt speed. Above 1, a fast flick keeps the stick at full tilt a little longer after the mouse stops. | `1` |
 | `MouseSmoothingMs` | Smoothing time constant in milliseconds, from 0 to 500. When the measured report rate is available, a positive setting is raised to three report intervals if that is longer, with a 30 ms cap on this automatic minimum. Set 0 to disable smoothing. | `10` |
 | `MouseDecayMs` | Number from 1 to 1000, the milliseconds without movement after which the stick is centered. | `30` |
 | `StickModifierScale` | Number from 0.05 to 1, the tilt of keyboard stick bindings while a `StickModifier` binding is held. | `0.5` |
 | `KeyboardRampMs` | Number from 0 to 2000, the milliseconds a keyboard stick binding takes to move the stick from the center to full tilt. 0 tilts at once. | `0` |
 | `TriggerRampMs` | Number from 0 to 2000, the milliseconds a key or mouse button bound to `L2` or `R2` takes to press the trigger from 0 to full. 0 presses it fully at once. | `0` |
+| `TurboRateHz` | Whole number from 1 to 30, the pulses per second of a `TURBO` binding. See [Turbo buttons](#turbo-buttons). | `10` |
 | `ToggleActions` | Comma-separated pad buttons (`Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Right`, `Down`, `Left`), each toggled by the keys and mouse buttons bound to it. Stick directions and emulator actions are refused. See [Toggled buttons](#toggled-buttons). | none |
 
 ```ini
@@ -145,9 +166,9 @@ Set `APS5_PAD_INPUT_FILE` as described in [Controller input for test runs](USAGE
 python3 tools/pad_timeline.py menu.json /tmp/anyps5-pad --repeat 3 --gap-ms 500
 ```
 
-Events start relative to when the application first observes the new command. Use button names from `pad_input.py`. Different buttons in one event are pressed together. An empty list or `["release"]` injects no buttons. Each name can appear only once, and `release` must appear alone. An event may also hold `left_stick` and `right_stick` positions as `[x, y]` from 0 to 255 (128 is centred). If an event specifies one stick, the other stays centred for that event. An event that specifies neither keeps both physical stick positions. For example, `{"at_ms":0,"hold_ms":400,"buttons":[],"left_stick":[255,128]}` pushes the left stick right and centres the right stick. Events must be ordered and non-overlapping, hold for 1–5000 ms, and finish within one hour. Repetition adds the specified gap after the last event; at most 4096 events are accepted after repetition, and the command file they produce must not exceed the 64 KiB the runtime reads. The helper validates the entire sequence before atomically replacing the command file.
+Events start relative to when the application first observes the new command. Use button names from `pad_input.py`. Different buttons in one event are pressed together. An empty list or `["release"]` injects no buttons. Each name can appear only once, and `release` must appear alone. An event may also hold `left_stick` and `right_stick` positions as `[x, y]` from 0 to 255 (128 is centred). If an event specifies one stick, the other stays centred for that event. An event that specifies neither keeps both physical stick positions. For example, `{"at_ms":0,"hold_ms":400,"buttons":[],"left_stick":[255,128]}` pushes the left stick right and centres the right stick. Events must be ordered and non-overlapping, hold for 1–5000 ms, and finish within one hour. Each repetition advances by the last event's end time plus `--gap-ms` (200 ms by default). For example, if the first event starts at 100 ms and the last ends at 900 ms, a 200 ms gap places the next first event at 1200 ms. The expanded sequence must still end within one hour, contain at most 4096 events and fit in the 64 KiB the runtime reads. The helper validates the entire sequence before atomically replacing the command file.
 
-The runtime evaluates scheduled events at each controller read, including their automatic releases. A new pulse or timeline replaces the remaining sequence. Physical controller buttons still add to injected buttons. Existing commands at the application's first controller read are ignored. This schedules wall-time input: events can be missed while the application is not reading its controller, and it does not reproduce frame timing or game state. Use gaps and holds long enough for the title's input loop.
+The runtime evaluates scheduled events at each controller read, including their automatic releases. A new pulse or timeline replaces the remaining sequence. Physical controller buttons still add to injected buttons. Existing commands at the application's first controller read are ignored. This schedules wall-time input and does not reproduce frame timing or game state. `scePadRead` returns every press and release of the command file that happened since the application's previous `scePadRead` call as its own sample, oldest first, as the controller's sample buffer does, including changes of a pulse or timeline that a newer command replaced; when there are more changes than the call asks for, the oldest are dropped. If physical controller changes are also waiting, the read returns physical and injected changes together in time order, each sample holding the physical and injected input in effect at its time; changes that do not fit in the call stay buffered for the next `scePadRead`, which drops the oldest of them in the same way. When a system dialog or IME starts capturing input, injected changes still waiting from before the capture are returned as captured samples with no buttons, as the physical samples waiting then are discarded. `scePadReadState` and a title that reads one sample per call see only the state at the moment of the read, so events between their reads can be missed: use gaps and holds long enough for the title's input loop.
 
 ### Automated title runs
 
@@ -206,30 +227,41 @@ ToggleActions = R2, L1
 R2 = KEY:Z
 ```
 
-Here Z presses R2 on the first press and off on the second, and Q (bound to L1 by default) does the same for L1. A listed action with no binding is ignored. A per-game profile that sets `ToggleActions` replaces the list from the shared file, and an empty value or an unknown action is an error.
+Here Z presses R2 on the first press and off on the second, and Q (bound to L1 by default) does the same for L1. A listed action with no binding is ignored. A per-app profile that sets `ToggleActions` replaces the list from the shared file, and an empty value or an unknown action is an error.
+
+## Turbo buttons
+
+A source written as `TURBO KEY:V` or `TURBO MOUSE:Right` pulses the pad button while the key or mouse button is held: on for the first half of each period, off for the second half. Each press starts the pulse again from its on half. The rate is set by `TurboRateHz`, a whole number from 1 to 30 pulses per second, 10 by default.
+
+```ini
+TurboRateHz = 8
+Cross = TURBO KEY:V
+```
+
+`TURBO` works only with pad buttons such as `Cross` or `R2`. Other actions, the mouse wheel and `PAD:` sources are invalid lines. A turbo binding does not latch: it pulses only while its key is held, and it does not change the state of a button listed in `ToggleActions`. Losing focus stops every pulse.
 
 ## Shake
 
 While the `Shake` input is held (X by default), the controller reports its acceleration and angular velocity swinging back and forth every 50 ms, for titles that ask the player to shake the controller. A controller's own motion sensors are used otherwise.
 
-## Per-game profiles
+## Per-app profiles
 
-A file named `anyps5-input.<TITLEID>.ini` beside `anyps5-input.ini` (or beside the file `ANYPS5_INPUT_CONFIG` names) is read after it when the running title has that ID, for example `anyps5-input.PPSA00001.ini`. With `ANYPS5_INPUT_CONFIG` unset, you can use the profile beside the game executable without creating `anyps5-input.ini`. The profile has the same format and overrides only the actions, settings and SDL controller buttons it lists. Other titles don't read it. A title ID may contain letters, digits, `_` and `-`, and is at most 32 characters (`MaxTitleIdLength`). A longer ID, or one with other characters, selects no per-game file, and no message is logged for it. An invalid line in a profile reports the profile's file and line number.
+A file named `anyps5-input.<TITLEID>.ini` beside `anyps5-input.ini` (or beside the file `ANYPS5_INPUT_CONFIG` names) is read after it when the running title has that ID, for example `anyps5-input.PPSA00001.ini`. With `ANYPS5_INPUT_CONFIG` unset, you can use the profile beside the app executable without creating `anyps5-input.ini`. The profile has the same format and overrides only the actions, settings and SDL controller buttons it lists. Other titles don't read it. A title ID may contain letters, digits, `_` and `-`, and is at most 32 characters (`MaxTitleIdLength`). A longer ID, or one with other characters, selects no per-app file, and no message is logged for it. An invalid line in a profile reports the profile's file and line number.
 
-For example, a profile that gives one title a lower mouse sensitivity and Cross on F:
+For example, a profile that gives one title a lower mouse sensitivity and Cross on V:
 
 ```ini
 MouseSensitivity = 0.6
-Cross = KEY:F
+Cross = KEY:V
 ```
 
 ## Mouse as an analog stick
 
 `ToggleMouse` (the middle mouse button or F7 by default; a mouse without a middle button can use F7) captures the mouse and drives the analog stick selected by `MouseStickTarget` (`Right` by default) from how fast the mouse moves. Capture uses raw relative input, so the pointer speed and acceleration set in the operating system don't apply. Press it again to release the mouse. Capture also ends, and every held key is let go, when the window loses focus.
 
-An on-screen notice shows the mouse-as-stick state and an available `ToggleMouse` binding for four seconds after a toggle. If losing focus released the mouse, the notice returns when the game window regains focus. Press the displayed binding to capture the mouse again.
+An on-screen notice shows the mouse-as-stick state and an available `ToggleMouse` binding for four seconds after a toggle. If losing focus released the mouse, the notice returns when the app window regains focus. Press the displayed binding to capture the mouse again.
 
-The stick tilts in the direction the mouse moves, and further the faster it moves. Speed is measured in counts per second over the time between updates, so the same hand speed gives the same tilt at any frame rate. Any movement tilts the stick at least `MouseDeadzoneOffset`, so slow movement isn't lost inside the game's own deadzone. When the mouse stops, the stick eases back and is centered `MouseDecayMs` after the last movement.
+The stick tilts in the direction the mouse moves, and further the faster it moves. Speed is measured in counts per second over the time between updates, so the same hand speed gives the same tilt at any frame rate. Any movement tilts the stick at least `MouseDeadzoneOffset`, so slow movement isn't lost inside the app's own deadzone. When the mouse stops, the stick eases back and is centered `MouseDecayMs` after the last movement.
 
 To control the left analog stick with mouse movement:
 
@@ -237,7 +269,7 @@ To control the left analog stick with mouse movement:
 MouseStickTarget = Left
 ```
 
-For example, for a game with a small deadzone that needs fast turns:
+For example, for an app with a small deadzone that needs fast turns:
 
 ```ini
 MouseSensitivity = 1.6
@@ -247,17 +279,17 @@ MouseCurve = 1.3
 
 Earlier versions sampled the mouse every 33 ms and tilted the stick at least halfway for any movement. `MouseDeadzoneOffset = 0.5`, `MouseSmoothingMs = 0` and `MouseDecayMs = 33` come close to that behavior.
 
-An invalid line stops the game when video output starts, with an error that names the file and line number. If the file named by `ANYPS5_INPUT_CONFIG` does not exist, or the configuration file cannot be read, the game stops with an error.
+An invalid line stops the app when video output starts, with an error that names the file and line number. If the file named by `ANYPS5_INPUT_CONFIG` does not exist, or the configuration file cannot be read, the app stops with an error.
 
 ## Web configurator
 
-The [input mapper](https://boykopovar.github.io/AnyPS5/input-mapper/) edits keyboard, mouse, wheel and controller chord bindings in the browser. It supports alternate bindings, physical-key capture, search, INI import, preview, copy and download. Search by action or group name, by key name such as `F7`, or by full input such as `MOUSE:Left`. Input searches include the configured bindings and the built-in bindings for actions without overrides. Invalid imports preserve the current configuration. Invalid bindings block export; duplicate and shared inputs, including retained built-in bindings, produce warnings. Removing every binding for an action omits that action from the exported INI and shows its built-in inputs in the editor. At runtime, an omitted action in a per-game profile inherits the shared file's bindings if present. Otherwise it uses the built-in inputs. The hosted mapper follows `main`, so settings added since a release require a newer build.
+The [input mapper](https://boykopovar.github.io/AnyPS5/input-mapper/) edits keyboard, mouse, wheel and controller chord bindings in the browser. It supports alternate bindings, physical-key capture, search, INI import, preview, copy and download. Search by action or group name, by key name such as `F7`, or by full input such as `MOUSE:Left`. Input searches include the configured bindings and the built-in bindings for actions without overrides. Invalid imports preserve the current configuration. Invalid bindings block export; duplicate and shared inputs, including retained built-in bindings, produce warnings. Removing every binding for an action omits that action from the exported INI and shows its built-in inputs in the editor. At runtime, an omitted action in a per-app profile inherits the shared file's bindings if present. Otherwise it uses the built-in inputs. The hosted mapper follows `main`, so settings added since a release require a newer build.
 
 For an emulator action such as `ToggleFullscreen`, add a binding, choose `PAD` as the input type and select one or more controller buttons in the binding value. Open an imported `PAD:` binding the same way to edit its buttons.
 
-On the Configuration page, enter the game's exact title ID to download a [per-game profile](#per-game-profiles), such as `anyps5-input.PPSA00001.ini`. Leave the field blank to download the shared `anyps5-input.ini`. Importing `anyps5-input.<TITLEID>.ini` fills the field from the filename. Importing `anyps5-input.ini` clears it.
+On the Configuration page, enter the app's exact title ID to download a [per-app profile](#per-app-profiles), such as `anyps5-input.PPSA00001.ini`. Leave the field blank to download the shared `anyps5-input.ini`. Importing `anyps5-input.<TITLEID>.ini` fills the field from the filename. Importing `anyps5-input.ini` clears it.
 
-On the Configuration page, open **Controller buttons** to assign an SDL button to a PlayStation button. Choose `None` to disable it or **No override** to omit its `SDLButton:` line and keep the inherited mapping. These assignments apply to all connected controllers.
+On the Configuration page, open **Controller buttons** to assign an SDL button to a PlayStation button. Choose `None` to disable it or **No override** to omit its `SDLButton:` line and keep the inherited mapping. Open **Controller sticks and triggers** to do the same for `SDLAxis:` lines. These assignments apply to all connected controllers.
 
 Use Native settings to edit values such as `MouseSensitivity` or `ToggleActions`. Leave a setting blank to inherit its value. The configurator validates settings and controller assignments and includes them in the preview, clipboard and downloaded file. Invalid or duplicate entries are reported with their line number.
 

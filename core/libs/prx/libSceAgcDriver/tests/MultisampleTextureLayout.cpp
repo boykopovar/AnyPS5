@@ -174,6 +174,37 @@ void checkHoistedTile(const ReferenceCase& reference) {
     Require(source == savedSource && destination == savedDestination, "a refused hoisted multisampled retile changed a buffer");
 }
 
+void checkHoistedDetile(const ReferenceCase& reference) {
+    const std::array<std::array<std::uint32_t, 4>, 4> shapes{{
+        {129u, 67u, 3u, 0xcf00u},
+        {1u, 1u, 1u, 0u},
+        {reference.blockWidth * 2u, reference.blockHeight * 2u, 2u, 0x8100u},
+        {reference.blockWidth + 1u, reference.blockHeight - 1u, 1u, 0x4000u},
+    }};
+    for (const auto& shape : shapes) {
+        MultisampleTextureLayout layout(reference.tileMode, reference.elementBytes, reference.fragments, shape[0], shape[1], shape[2], shape[3]);
+        std::vector<std::byte> source(layout.Bytes() + 32u);
+        for (std::size_t n = 0; n < source.size(); ++n) source[n] = static_cast<std::byte>((n * 29u + n / 127u + 7u) & 255u);
+        const auto tiled = std::span<const std::byte>(source).subspan(16u, layout.Bytes());
+        const auto savedSource = source;
+        std::vector<std::byte> plain(layout.LinearBytes() + 32u), hoisted(layout.LinearBytes() + 32u);
+        for (std::size_t n = 0; n < plain.size(); ++n) plain[n] = hoisted[n] = static_cast<std::byte>((n * 5u + n / 253u + 1u) & 255u);
+        const auto background = plain;
+        layout.Detile(tiled, std::span(plain).subspan(16u, layout.LinearBytes()));
+        layout.DetileHoisted(tiled, std::span(hoisted).subspan(16u, layout.LinearBytes()));
+        Require(source == savedSource, "the hoisted multisampled detile changed its source");
+        Require(plain != background, "the plain multisampled detile wrote nothing, so the comparison proves nothing");
+        Require(hoisted == plain, "the hoisted multisampled detile differs from the plain detile in element or guard bytes");
+    }
+    MultisampleTextureLayout layout(reference.tileMode, reference.elementBytes, reference.fragments, 5u, 3u, 2u);
+    std::vector<std::byte> source(layout.Bytes(), std::byte{0xa5}), destination(layout.Bytes(), std::byte{0x5a});
+    const auto savedSource = source, savedDestination = destination;
+    requireRefusal([&] { layout.DetileHoisted(std::span(source).first(layout.Bytes() - 1u), destination); });
+    requireRefusal([&] { layout.DetileHoisted(source, std::span(destination).first(layout.LinearBytes() - 1u)); });
+    requireRefusal([&] { layout.DetileHoisted(source, source); });
+    Require(source == savedSource && destination == savedDestination, "a refused hoisted multisampled detile changed a buffer");
+}
+
 void checkPagedSnapshot() {
     constexpr std::size_t pageBytes = 4096u;
     constexpr std::size_t repeated = std::numeric_limits<std::size_t>::max();
@@ -249,6 +280,7 @@ int main() {
             checkTransfer(reference);
             checkInverse(reference);
             checkHoistedTile(reference);
+            checkHoistedDetile(reference);
         }
         checkPagedSnapshot();
         checkRefusals();

@@ -24,11 +24,14 @@ inline constexpr int WheelPressDurationMs = 80;
 inline constexpr double DefaultMouseSensitivity = 1.0;
 inline constexpr double MaxMouseSensitivity = 10.0;
 inline constexpr int MaxStickDeadzonePercent = 90;
+inline constexpr int MaxTurboRateHz = 30;
 inline constexpr std::size_t MaxTitleIdLength = 32;
 
 struct InputSettings {
     int leftStickDeadzonePercent = 0;
     int rightStickDeadzonePercent = 0;
+    double leftStickSaturationPercent = 100.0;
+    double rightStickSaturationPercent = 100.0;
     double mouseSensitivity = DefaultMouseSensitivity;
     double mouseVerticalScale = 1.0;
     double mouseCurve = 1.0;
@@ -39,13 +42,24 @@ struct InputSettings {
     double stickModifierScale = 0.5;
     double keyboardRampMs = 0.0;
     double triggerRampMs = 0.0;
+    int turboRateHz = 10;
     bool mouseControlsRightStick = true;
+};
+
+enum class StickAxis : std::uint8_t { LeftX, LeftY, RightX, RightY };
+
+struct ControllerAxisTarget {
+    std::optional<StickAxis> stick;
+    bool inverted = false;
+    PadButton button = PadButton::None;
+    bool operator==(const ControllerAxisTarget& other) const = default;
 };
 
 struct InputConfiguration {
     std::vector<InputBinding> bindings;
     InputSettings settings;
     std::array<std::optional<PadButton>, SDL_CONTROLLER_BUTTON_MAX> controllerButtons{};
+    std::array<std::optional<ControllerAxisTarget>, SDL_CONTROLLER_AXIS_MAX> controllerAxes{};
     std::uint32_t toggleButtons = 0;
 };
 
@@ -139,7 +153,7 @@ private:
     std::uint64_t generation = 0;
 };
 
-std::array<std::uint8_t, 2> StickWithDeadzone(std::int16_t x, std::int16_t y, int deadzonePercent);
+std::array<std::uint8_t, 2> StickWithDeadzone(std::int16_t x, std::int16_t y, int deadzonePercent, double saturationPercent = 100.0);
 
 }
 

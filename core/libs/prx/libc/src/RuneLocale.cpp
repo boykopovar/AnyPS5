@@ -122,6 +122,133 @@ int __mb_sb_limit_nid_postfix = 256;
 
 }
 
+namespace LibcException {
+struct TypeInfoVtable;
+}
+
+extern "C" {
+extern LibcException::TypeInfoVtable _ZTVN10__cxxabiv117__class_type_infoE_nid_postfix;
+extern LibcException::TypeInfoVtable _ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix;
+extern const LibcException::TypeRecord _ZTINSt3__16locale5facetE_nid_postfix;
+}
+
+namespace {
+
+using GuestLocale::LibcxxFacet;
+
+struct LibcxxCtypeFacet {
+    LibcxxFacet base;
+    const std::uint64_t* table;
+    bool ownsTable;
+};
+
+struct LibcxxCtypeVtable {
+    std::ptrdiff_t offsetToTop;
+    const LibcException::MultipleTypeRecord<2>* type;
+    GuestLocale::LibcxxFacetVtable base;
+    char (APS5_VABI *toUpper)(const LibcxxFacet*, char);
+    const char* (APS5_VABI *toUpperRange)(const LibcxxFacet*, char*, const char*);
+    char (APS5_VABI *toLower)(const LibcxxFacet*, char);
+    const char* (APS5_VABI *toLowerRange)(const LibcxxFacet*, char*, const char*);
+    char (APS5_VABI *widen)(const LibcxxFacet*, char);
+    const char* (APS5_VABI *widenRange)(const LibcxxFacet*, const char*, const char*, char*);
+    char (APS5_VABI *narrow)(const LibcxxFacet*, char, char);
+    const char* (APS5_VABI *narrowRange)(const LibcxxFacet*, const char*, const char*, char, char*);
+};
+
+static_assert(sizeof(LibcxxCtypeFacet) == 0x20 && offsetof(LibcxxCtypeFacet, table) == 0x10);
+static_assert(offsetof(LibcxxCtypeFacet, ownsTable) == 0x18);
+static_assert(sizeof(LibcxxCtypeVtable) == 0x68 && offsetof(LibcxxCtypeVtable, base) == 0x10);
+
+constexpr std::int64_t PublicBase = 2;
+
+const LibcException::TypeRecord LibcxxCtypeBaseType{
+    reinterpret_cast<const void* const*>(&_ZTVN10__cxxabiv117__class_type_infoE_nid_postfix) + 2,
+    "NSt3__110ctype_baseE", nullptr,
+};
+const LibcException::MultipleTypeRecord<2> LibcxxCtypeType{
+    reinterpret_cast<const void* const*>(&_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix) + 2,
+    "NSt3__15ctypeIcEE", 0, 2, {{&_ZTINSt3__16locale5facetE_nid_postfix, PublicBase}, {&LibcxxCtypeBaseType, PublicBase}},
+};
+
+template <typename Transform>
+const char* TransformLibcxxCtypeRange(const char* first, const char* last, char* destination, Transform transform) {
+    if (first == last) return last;
+    const auto start = reinterpret_cast<std::uintptr_t>(first);
+    const auto end = reinterpret_cast<std::uintptr_t>(last);
+    const auto output = reinterpret_cast<std::uintptr_t>(destination);
+    if (end < start || end - start > std::numeric_limits<std::uintptr_t>::max() - output) APS5_INVALID_ARG_EX;
+    for (; first != last; ++first, ++destination) {
+        char character;
+        if (!GuestCopyIn_nid_no_patch(&character, first, sizeof(character))) APS5_INVALID_ARG_EX;
+        character = transform(character);
+        if (!GuestCopyOut_nid_no_patch(destination, &character, sizeof(character))) APS5_INVALID_ARG_EX;
+    }
+    return last;
+}
+
+char APS5_VABI LibcxxCtypeUpper_nid_no_patch(const LibcxxFacet*, char character) {
+    return static_cast<char>(_DefaultRuneLocale_nid_postfix.upper[static_cast<unsigned char>(character)]);
+}
+
+const char* APS5_VABI LibcxxCtypeUpperRange_nid_no_patch(const LibcxxFacet* self, char* first, const char* last) {
+    return TransformLibcxxCtypeRange(first, last, first, [self](char character) {
+        return LibcxxCtypeUpper_nid_no_patch(self, character);
+    });
+}
+
+char APS5_VABI LibcxxCtypeLower_nid_no_patch(const LibcxxFacet*, char character) {
+    return static_cast<char>(_DefaultRuneLocale_nid_postfix.lower[static_cast<unsigned char>(character)]);
+}
+
+const char* APS5_VABI LibcxxCtypeLowerRange_nid_no_patch(const LibcxxFacet* self, char* first, const char* last) {
+    return TransformLibcxxCtypeRange(first, last, first, [self](char character) {
+        return LibcxxCtypeLower_nid_no_patch(self, character);
+    });
+}
+
+char APS5_VABI LibcxxCtypeWiden_nid_no_patch(const LibcxxFacet*, char character) {
+    return character;
+}
+
+const char* APS5_VABI LibcxxCtypeWidenRange_nid_no_patch(const LibcxxFacet* self, const char* first, const char* last, char* destination) {
+    return TransformLibcxxCtypeRange(first, last, destination, [self](char character) {
+        return LibcxxCtypeWiden_nid_no_patch(self, character);
+    });
+}
+
+char APS5_VABI LibcxxCtypeNarrow_nid_no_patch(const LibcxxFacet*, char character, char fallback) {
+    return static_cast<unsigned char>(character) < 0x80 ? character : fallback;
+}
+
+const char* APS5_VABI LibcxxCtypeNarrowRange_nid_no_patch(const LibcxxFacet* self, const char* first, const char* last, char fallback, char* destination) {
+    return TransformLibcxxCtypeRange(first, last, destination, [self, fallback](char character) {
+        return LibcxxCtypeNarrow_nid_no_patch(self, character, fallback);
+    });
+}
+
+void APS5_VABI DeleteLibcxxClassicCtype_nid_no_patch(LibcxxFacet*) {
+    throw std::invalid_argument("libc++ classic ctype: cannot delete the static facet");
+}
+
+const LibcxxCtypeVtable ClassicCtypeVtable{
+    0, &LibcxxCtypeType,
+    {_ZNSt3__16locale5facetD2Ev_nid_postfix, DeleteLibcxxClassicCtype_nid_no_patch, _ZNSt3__16locale5facet16__on_zero_sharedEv_nid_postfix},
+    LibcxxCtypeUpper_nid_no_patch, LibcxxCtypeUpperRange_nid_no_patch, LibcxxCtypeLower_nid_no_patch, LibcxxCtypeLowerRange_nid_no_patch,
+    LibcxxCtypeWiden_nid_no_patch, LibcxxCtypeWidenRange_nid_no_patch, LibcxxCtypeNarrow_nid_no_patch, LibcxxCtypeNarrowRange_nid_no_patch,
+};
+
+}
+
+namespace GuestLocale {
+
+LibcxxFacet* LibcxxClassicCtype_nid_no_patch() {
+    static LibcxxCtypeFacet facet{{&ClassicCtypeVtable.base, 1}, _DefaultRuneLocale_nid_postfix.types, false};
+    return &facet.base;
+}
+
+}
+
 namespace GuestRune {
 
 constexpr std::uint32_t Weof = 0xffffffff;

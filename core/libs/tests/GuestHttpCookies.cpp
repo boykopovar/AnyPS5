@@ -333,7 +333,27 @@ void CheckExportImport() {
     Require(sceHttpCookieImport(perDomain, sameBlob.data(), sameBlob.size()) == OutOfSize, "an import above the per-domain limit");
     Require(Stats(perDomain).cookieCount == 0, "a rejected domain import leaves the store alone");
 
-    for (const int id : {source, target, empty, limited, same, perDomain}) Require(sceHttpTerm_nid_postfix(id) == 0, "term export/import context");
+    const int full = Init();
+    const int fullTarget = Init();
+    for (const int id : {full, fullTarget}) {
+        Require(sceHttpSetCookieMaxNum(id, 1) == 0, "a one-cookie limit");
+        Require(sceHttpSetCookieTotalMaxSize(id, 26) == 0, "a one-cookie total size limit");
+    }
+    Add(full, "http://export.example.com/", "a=1; Domain=.export.example.com; Path=/");
+    Require(Stats(full).cookieCount == 1 && Stats(full).usedBytes == 26, "a store filled to its limits");
+    std::size_t fullSize = 0;
+    Require(sceHttpCookieExport(full, nullptr, 0, &fullSize) == 0, "the full export size");
+    std::vector<std::uint8_t> fullBlob(fullSize);
+    std::size_t fullWritten = 0;
+    Require(sceHttpCookieExport(full, fullBlob.data(), fullBlob.size(), &fullWritten) == 0, "the full export");
+    Require(sceHttpCookieImport(fullTarget, fullBlob.data(), fullBlob.size()) == 0, "an import of a store filled to its limits");
+    Require(Get(fullTarget, "http://export.example.com/") == "a=1", "a cookie imported from a full store");
+
+    const int none = Init();
+    Require(sceHttpSetCookieMaxNum(none, 0) == 0 && sceHttpSetCookieTotalMaxSize(none, 0) == 0, "zero store limits");
+    Require(sceHttpCookieImport(none, emptyBlob.data(), emptyBlob.size()) == 0, "an empty import under zero limits");
+
+    for (const int id : {source, target, empty, limited, same, perDomain, full, fullTarget, none}) Require(sceHttpTerm_nid_postfix(id) == 0, "term export/import context");
 }
 
 }

@@ -340,7 +340,7 @@ void CheckDevice() {
     std::uint32_t count = 9;
     Require(sceCameraGetMmapConnectedCount(&count) == 0 && count == 0, "no camera may be mapped");
     Require(sceCameraGetMmapConnectedCount(nullptr) == ErrorParam, "a null count must be rejected");
-    Require(sceCameraGetCalibDataFromDevice() == ErrorNotConnected, "device calibration must report NOT_CONNECTED");
+    Require(sceCameraGetCalibDataFromDevice(1, out.data()) == ErrorNotConnected, "device calibration must report NOT_CONNECTED");
     CameraGetCalibrationDataParameter param{sizeof(CameraGetCalibrationDataParameter), 0, 1};
     Require(sceCameraGetCalibrationData(&param, out.data()) == ErrorNotConnected, "calibration data must report NOT_CONNECTED");
     Require(sceCameraGetCalibrationData(&param, nullptr) == ErrorParam && sceCameraGetCalibrationData(nullptr, out.data()) == ErrorParam, "missing calibration arguments must be rejected");

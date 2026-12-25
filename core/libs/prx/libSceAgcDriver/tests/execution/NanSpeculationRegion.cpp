@@ -164,7 +164,7 @@ std::size_t Run(AgcDriver::VulkanDevice& device, bool ieee) {
     Outputs.fill(0xdeadbeefu);
     if (!wasSuppressed) ShaderRecompiler::RestoreNanSpeculation(address);
     const auto result = ShaderRecompiler::Recompile(request);
-    Require(SelectionMerges(result.spirv.Words()) >= 2u && result.spirv.Words().size() > exact.spirv.Words().size(), "nan speculation region: the recompiled shader has no speculated region");
+    Require(SelectionMerges(result.spirv.Words()) > SelectionMerges(exact.spirv.Words()) && result.spirv.Words().size() > exact.spirv.Words().size(), "nan speculation region: the recompiled shader has no speculated region");
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
     std::size_t failures = 0;

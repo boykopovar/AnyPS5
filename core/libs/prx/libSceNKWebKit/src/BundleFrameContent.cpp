@@ -1,5 +1,12 @@
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+
+#include <cerrno>
+#include <cstddef>
+#include <stdexcept>
+#include <string>
 
 extern "C" {
 
@@ -42,18 +49,25 @@ bool APS5_VABI WKBundleFrameGetDocumentBackgroundColor(const void* frameRef, dou
     if (!red || !green || !blue || !alpha) {
         throw std::invalid_argument(std::string(__func__) + ": null pointer argument");
     }
+    double values[4];
     if (frame->hasDocumentBackgroundColor) {
-        *red = frame->documentBackgroundColor[0];
-        *green = frame->documentBackgroundColor[1];
-        *blue = frame->documentBackgroundColor[2];
-        *alpha = frame->documentBackgroundColor[3];
-        return true;
+        for (std::size_t index = 0; index < 4; ++index) values[index] = frame->documentBackgroundColor[index];
+    } else {
+        for (std::size_t index = 0; index < 4; ++index) values[index] = 1.0;
     }
-    *red = 1.0;
-    *green = 1.0;
-    *blue = 1.0;
-    *alpha = 1.0;
-    return false;
+    double* const outputs[4] = {red, green, blue, alpha};
+    for (double* const output : outputs) {
+        if (!GuestWritable_nid_no_patch(output, sizeof(double)))
+            throw std::invalid_argument(std::string(__func__) + ": unwritable pointer argument");
+    }
+    for (std::size_t index = 0; index < 4; ++index) {
+        const int savedErrno = errno;
+        const GuestArena::HostWrite write(outputs[index], sizeof(double));
+        const bool written = write.Open() && GuestCopyOut_nid_no_patch(outputs[index], &values[index], sizeof(double));
+        errno = savedErrno;
+        if (!written) throw std::invalid_argument(std::string(__func__) + ": unwritable pointer argument");
+    }
+    return frame->hasDocumentBackgroundColor;
 }
 
 }

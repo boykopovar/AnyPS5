@@ -264,7 +264,9 @@ int APS5_VABI sceVideoOutGetMonitorInfo() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceVideoOutGetOutputStatusEx() {
+int APS5_VABI sceVideoOutGetOutputStatusEx(int handle, void* status) {
+    if (status == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (!OpenPort(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -356,9 +358,13 @@ static bool ValidContentRecord(const std::uint8_t* record) {
 
 int APS5_VABI sceVideoOutSetContentType(std::uint32_t type, void* record) {
     if (!record) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
-    auto* bytes = static_cast<std::uint8_t*>(record);
+    std::uint8_t bytes[0x40];
+    if (!GuestBytes(record).CopyIn(bytes, sizeof(bytes))) GuestFault_nid_no_patch(__func__);
     if (type > 4 || !ValidContentRecord(bytes)) return VIDEO_OUT_ERROR_INVALID_VALUE;
-    bytes[2] = static_cast<std::uint8_t>(type);
+    auto* field = static_cast<std::uint8_t*>(record) + 2;
+    if (!GuestWritable_nid_no_patch(field, 1)) GuestFault_nid_no_patch(__func__);
+    const std::uint8_t value = static_cast<std::uint8_t>(type);
+    if (!GuestBytes(field).CopyOut(&value, 1)) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -674,10 +680,9 @@ int APS5_VABI libSceVideoOutUnknown_Ek7XQBAkFYA_nid_no_patch() {
 }
 APS5_EXPORT("Ek7XQBAkFYA", libSceVideoOutUnknown_Ek7XQBAkFYA_nid_no_patch);
 
-int APS5_VABI libSceVideoOutUnknown_F3cj7Bea07w_nid_no_patch() {
+int APS5_VABI sceVideoOutDebugReadCrc2() {
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("F3cj7Bea07w", libSceVideoOutUnknown_F3cj7Bea07w_nid_no_patch);
 
 int APS5_VABI libSceVideoOutUnknown_IQMqDChUkMM_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -992,9 +997,13 @@ int APS5_VABI sceVideoOutPostProcessorRemoveCallback() {
 
 int APS5_VABI sceVideoOutSetContentDynamicRange(std::uint32_t range, void* record) {
     if (!record) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
-    auto* bytes = static_cast<std::uint8_t*>(record);
+    std::uint8_t bytes[0x40];
+    if (!GuestBytes(record).CopyIn(bytes, sizeof(bytes))) GuestFault_nid_no_patch(__func__);
     if (range > 1 || !ValidContentRecord(bytes)) return VIDEO_OUT_ERROR_INVALID_VALUE;
-    bytes[4] = static_cast<std::uint8_t>(range);
+    auto* field = static_cast<std::uint8_t*>(record) + 4;
+    if (!GuestWritable_nid_no_patch(field, 1)) GuestFault_nid_no_patch(__func__);
+    const std::uint8_t value = static_cast<std::uint8_t>(range);
+    if (!GuestBytes(field).CopyOut(&value, 1)) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -1064,7 +1073,9 @@ int APS5_VABI libSceVideoOutUnknown_rJmjlPlreu4_nid_no_patch() {
 }
 APS5_EXPORT("rJmjlPlreu4", libSceVideoOutUnknown_rJmjlPlreu4_nid_no_patch);
 
-int APS5_VABI sceVideoOutGetFlipStatusNative() {
+int APS5_VABI sceVideoOutGetFlipStatusNative(int handle, void* status) {
+    if (status == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (!OpenPort(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     NotImplemented_nid_no_patch(__func__);
 }
 

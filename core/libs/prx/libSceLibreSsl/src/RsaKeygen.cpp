@@ -15,6 +15,39 @@
 namespace {
 
 using Keygen = int (APS5_VABI*)(LibreSslRsa* rsa, int bits, Bignum* exponent, void* callback);
+using OldProgress = void (APS5_VABI*)(int stage, int count, void* argument);
+using NewProgress = int (APS5_VABI*)(int stage, int count, void* callback);
+
+struct GuestProgress {
+    std::uint32_t version;
+    void* argument;
+    void* callback;
+};
+static_assert(sizeof(GuestProgress) == 24);
+
+struct Progress {
+    void* callback;
+    const char* function;
+
+    bool Call(int stage, int count) const {
+        if (!callback) return true;
+        GuestProgress copy {};
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(&copy, callback, sizeof(copy));
+        errno = savedErrno;
+        if (!copied) GuestFault_nid_no_patch(function);
+        switch (copy.version) {
+        case 1:
+            if (copy.callback) reinterpret_cast<OldProgress>(copy.callback)(stage, count, copy.argument);
+            return true;
+        case 2:
+            if (!copy.callback) GuestFault_nid_no_patch(function);
+            return reinterpret_cast<NewProgress>(copy.callback)(stage, count, callback) != 0;
+        default:
+            return false;
+        }
+    }
+};
 
 constexpr int BignumLibrary = 3;
 constexpr int RsaLibrary = 4;
@@ -134,17 +167,45 @@ void ProbablePrime(Mpi& number, int bits, const char* function) {
     }
 }
 
-bool GeneratePrime(Mpi& number, int bits, const char* function) {
+bool Composite(Mpi& witness, const Mpi& candidate, const Mpi& less, std::size_t shift, const char* function) {
+    if (mbedtls_mpi_cmp_int(&witness.value, 1) == 0 || mbedtls_mpi_cmp_mpi(&witness.value, &less.value) == 0) return false;
+    while (--shift) {
+        Check(mbedtls_mpi_mul_mpi(&witness.value, &witness.value, &witness.value), function);
+        Check(mbedtls_mpi_mod_mpi(&witness.value, &witness.value, &candidate.value), function);
+        if (mbedtls_mpi_cmp_int(&witness.value, 1) == 0) return true;
+        if (mbedtls_mpi_cmp_mpi(&witness.value, &less.value) == 0) return false;
+    }
+    return true;
+}
+
+int MillerRabin(const Mpi& candidate, int checks, const Progress& progress, const char* function) {
+    Mpi less, odd, montgomery;
+    Check(mbedtls_mpi_sub_int(&less.value, &candidate.value, 1), function);
+    const std::size_t shift = mbedtls_mpi_lsb(&less.value);
+    Check(mbedtls_mpi_copy(&odd.value, &less.value), function);
+    Check(mbedtls_mpi_shift_r(&odd.value, shift), function);
+    for (int round = 0; round < checks; ++round) {
+        Mpi witness;
+        Check(mbedtls_mpi_random(&witness.value, 1, &candidate.value, Entropy, nullptr), function);
+        Check(mbedtls_mpi_exp_mod(&witness.value, &witness.value, &odd.value, &candidate.value, &montgomery.value), function);
+        if (Composite(witness, candidate, less, shift, function)) return 0;
+        if (!progress.Call(1, round)) return -1;
+    }
+    return 1;
+}
+
+bool GeneratePrime(Mpi& number, int bits, const Progress& progress, const char* function) {
     if (bits < 2) {
         LibreSslPutError_nid_no_patch(BignumLibrary, AnyFunction, BitsTooSmall, __FILE__, __LINE__);
         return false;
     }
     const int checks = PrimeChecks(bits);
-    for (;;) {
+    for (int candidates = 0;;) {
         ProbablePrime(number, bits, function);
-        const int status = mbedtls_mpi_is_prime_ext(&number.value, checks, Entropy, nullptr);
-        if (!status) return true;
-        if (status != MBEDTLS_ERR_MPI_NOT_ACCEPTABLE) Check(status, function);
+        if (!progress.Call(0, candidates++)) return false;
+        const int prime = MillerRabin(number, checks, progress, function);
+        if (prime < 0) return false;
+        if (prime) return true;
     }
 }
 
@@ -175,7 +236,7 @@ void LoadExponent(const Bignum* exponent, Mpi& number, const char* function) {
         NotImplemented_nid_no_patch((std::string(function) + ": an even public exponent, for which LibreSSL never returns").c_str());
 }
 
-int BuiltinKeygen(LibreSslRsa& rsa, int bits, const Bignum* exponentValue, const char* function) {
+int BuiltinKeygen(LibreSslRsa& rsa, int bits, const Bignum* exponentValue, const Progress& progress, const char* function) {
     Mpi exponent;
     LoadExponent(exponentValue, exponent, function);
     const int bitsP = static_cast<int>((static_cast<std::int64_t>(bits) + 1) / 2);
@@ -190,20 +251,26 @@ int BuiltinKeygen(LibreSslRsa& rsa, int bits, const Bignum* exponentValue, const
     }
     if (!Store(rsa.e, exponent, function)) return fail();
     Mpi p, q;
-    do {
-        if (!GeneratePrime(p, bitsP, function) || !Store(rsa.p, p, function)) return fail();
-    } while (!CoprimeToExponent(p, exponent, function));
+    int rejected = 0;
+    for (;;) {
+        if (!GeneratePrime(p, bitsP, progress, function) || !Store(rsa.p, p, function)) return fail();
+        if (CoprimeToExponent(p, exponent, function)) break;
+        if (!progress.Call(2, rejected++)) return fail();
+    }
+    if (!progress.Call(3, 0)) return fail();
     for (;;) {
         unsigned int degenerate = 0;
         do {
-            if (!GeneratePrime(q, bitsQ, function) || !Store(rsa.q, q, function)) return fail();
+            if (!GeneratePrime(q, bitsQ, progress, function) || !Store(rsa.q, q, function)) return fail();
         } while (mbedtls_mpi_cmp_mpi(&p.value, &q.value) == 0 && ++degenerate < 3);
         if (degenerate == 3) {
             LibreSslPutError_nid_no_patch(RsaLibrary, AnyFunction, KeySizeTooSmall, __FILE__, __LINE__);
             return 0;
         }
         if (CoprimeToExponent(q, exponent, function)) break;
+        if (!progress.Call(2, rejected++)) return fail();
     }
+    if (!progress.Call(3, 1)) return fail();
     if (mbedtls_mpi_cmp_mpi(&p.value, &q.value) < 0) {
         std::swap(rsa.p, rsa.q);
         mbedtls_mpi_swap(&p.value, &q.value);
@@ -259,14 +326,13 @@ int APS5_VABI RSA_generate_key_ex_nid_postfix(LibreSslRsa* rsa, int bits, Bignum
     errno = savedErrno;
     if (!copied) throw std::invalid_argument(std::string(__func__) + ": unreadable RSA method");
     if (keygen) return reinterpret_cast<Keygen>(keygen)(rsa, bits, exponent, callback);
-    if (callback) NotImplemented_nid_no_patch("RSA_generate_key_ex: a BN_GENCB progress callback");
     copied = GuestCopyOut_nid_no_patch(&rsa->n, &record.n, KeyFieldsSize);
     errno = savedErrno;
     if (!copied) throw std::invalid_argument(std::string(__func__) + ": unwritable RSA");
     const LibreSslRsa original = record;
     int result = 0;
     try {
-        result = BuiltinKeygen(record, bits, exponent, __func__);
+        result = BuiltinKeygen(record, bits, exponent, Progress {callback, __func__}, __func__);
     } catch (...) {
         StoreKeyFields(rsa, record, original, savedErrno, __func__);
         throw;

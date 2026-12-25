@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
+#include <stdexcept>
 
 namespace {
 
@@ -84,4 +85,46 @@ int main() {
     Require((versionSeven[6] >> 4) == 7 && (versionSeven[8] & 0xc0) == 0x80);
     Require((otherVersionSeven[6] >> 4) == 7 && (otherVersionSeven[8] & 0xc0) == 0x80);
     Require(std::memcmp(&versionSeven[6], &otherVersionSeven[6], 10) != 0);
+
+    GuestUuid created{};
+    std::uint32_t createStatus = 99;
+    *__error_nid_postfix() = 17;
+    uuid_create_nid_postfix(&created, &createStatus);
+    Require(createStatus == 0);
+    Require(*__error_nid_postfix() == 17);
+    Require((created.time_hi_and_version >> 12) == 1);
+    Require((created.clock_seq_hi_and_reserved & 0xc0) == 0x80);
+    Require((created.node[0] & 0x01) == 0);
+    Require(std::memcmp(created.node, first[0].node, sizeof(first[0].node)) == 0);
+
+    GuestUuid createdNoStatus{};
+    uuid_create_nid_postfix(&createdNoStatus, nullptr);
+    Require((createdNoStatus.time_hi_and_version >> 12) == 1);
+    Require((createdNoStatus.clock_seq_hi_and_reserved & 0xc0) == 0x80);
+    Require(std::memcmp(createdNoStatus.node, first[0].node, sizeof(first[0].node)) == 0);
+    const bool createdLater = Timestamp(createdNoStatus) > Timestamp(created) && Sequence(createdNoStatus) == Sequence(created);
+    const bool createdBumped = Timestamp(createdNoStatus) <= Timestamp(created) && Sequence(createdNoStatus) == ((Sequence(created) + 1) & 0x3fff);
+    Require(createdLater || createdBumped);
+
+    createStatus = 88;
+    *__error_nid_postfix() = 0;
+    uuid_create_nid_postfix(nullptr, &createStatus);
+    Require(createStatus == 0);
+    Require(Error() == 14);
+
+    createStatus = 77;
+    *__error_nid_postfix() = 0;
+    uuid_create_nid_postfix(reinterpret_cast<GuestUuid*>(0x10), &createStatus);
+    Require(createStatus == 0);
+    Require(Error() == 14);
+
+    *__error_nid_postfix() = 29;
+    bool statusFaulted = false;
+    try {
+        uuid_create_nid_postfix(&created, reinterpret_cast<std::uint32_t*>(0x10));
+    } catch (const std::runtime_error&) {
+        statusFaulted = true;
+    }
+    Require(statusFaulted);
+    Require(Error() == 29);
 }

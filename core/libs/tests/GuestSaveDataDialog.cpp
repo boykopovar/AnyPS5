@@ -6,8 +6,11 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
+#include <thread>
+#include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -64,6 +67,36 @@ struct SaveDataDialogParamOlderSdk {
     void* user_data;
 };
 static_assert(sizeof(SaveDataDialogParamOlderSdk) == 120);
+
+struct RoundGate {
+    std::atomic<int> arrived{0};
+    std::atomic<int> released{0};
+    std::atomic<int> finished{0};
+
+    void WaitRelease(int round) {
+        arrived.fetch_add(1);
+        while (released.load() < round + 1) {
+            std::this_thread::yield();
+        }
+    }
+
+    void Finish() {
+        finished.fetch_add(1);
+    }
+
+    void Release(int round) {
+        while (arrived.load() < 2 * (round + 1)) {
+            std::this_thread::yield();
+        }
+        released.store(round + 1);
+    }
+
+    void WaitFinished(int round) {
+        while (finished.load() < 2 * (round + 1)) {
+            std::this_thread::yield();
+        }
+    }
+};
 
 int main() {
     SaveDataDialogParam param{};
@@ -410,4 +443,178 @@ int main() {
     Require(sceSaveDataDialogProgressBarInc(0, 10) == SAVE_DATA_DIALOG_ERROR_NOT_RUNNING, "progress inc after terminate");
     Require(sceSaveDataDialogProgressBarSetValue(0, 50) == SAVE_DATA_DIALOG_ERROR_NOT_RUNNING, "progress set value after terminate");
     Require(sceSaveDataDialogIsReadyToDisplay() == 1, "isReadyToDisplay after terminate");
+
+    SaveDataDirName concurrentNames[2]{{}, {"SDU1"}};
+    SaveDataDialogItems concurrentItems{};
+    concurrentItems.dir_names = concurrentNames;
+    concurrentItems.dir_names_num = 2;
+    int concurrentContext = 42;
+    SaveDataDialogParam concurrentParam{};
+    concurrentParam.size = sizeof(concurrentParam);
+    concurrentParam.mode = SAVE_DATA_DIALOG_MODE_PROGRESS_BAR;
+    concurrentParam.items = &concurrentItems;
+    concurrentParam.user_data = &concurrentContext;
+
+    {
+        constexpr int kRounds = 100000;
+        RoundGate gate;
+        std::vector<int> firstCodes(kRounds);
+        std::vector<int> secondCodes(kRounds);
+        std::thread first([&] {
+            for (int round = 0; round < kRounds; ++round) {
+                gate.WaitRelease(round);
+                firstCodes[round] = sceSaveDataDialogInitialize();
+                gate.Finish();
+            }
+        });
+        std::thread second([&] {
+            for (int round = 0; round < kRounds; ++round) {
+                gate.WaitRelease(round);
+                secondCodes[round] = sceSaveDataDialogInitialize();
+                gate.Finish();
+            }
+        });
+        for (int round = 0; round < kRounds; ++round) {
+            Require(sceSaveDataDialogGetStatus() == SAVE_DATA_DIALOG_STATUS_NONE,
+                    "concurrent initialize must start from the terminated state");
+            gate.Release(round);
+            gate.WaitFinished(round);
+            const int firstCode = firstCodes[round];
+            const int secondCode = secondCodes[round];
+            Require((firstCode == 0 && secondCode == SAVE_DATA_DIALOG_ERROR_ALREADY_INITIALIZED) ||
+                    (firstCode == SAVE_DATA_DIALOG_ERROR_ALREADY_INITIALIZED && secondCode == 0),
+                    "exactly one concurrent initialize may succeed");
+            Require(sceSaveDataDialogTerminate() == 0, "terminate after concurrent initialize");
+            Require(sceSaveDataDialogGetStatus() == SAVE_DATA_DIALOG_STATUS_NONE,
+                    "concurrent initialize must not survive terminate");
+        }
+        first.join();
+        second.join();
+    }
+
+    {
+        constexpr int kRounds = 20000;
+        RoundGate gate;
+        std::vector<int> firstCodes(kRounds);
+        std::vector<int> secondCodes(kRounds);
+        std::thread first([&] {
+            for (int round = 0; round < kRounds; ++round) {
+                gate.WaitRelease(round);
+                firstCodes[round] = sceSaveDataDialogOpen(&concurrentParam);
+                gate.Finish();
+            }
+        });
+        std::thread second([&] {
+            for (int round = 0; round < kRounds; ++round) {
+                gate.WaitRelease(round);
+                secondCodes[round] = sceSaveDataDialogOpen(&concurrentParam);
+                gate.Finish();
+            }
+        });
+        for (int round = 0; round < kRounds; ++round) {
+            Require(sceSaveDataDialogGetStatus() == SAVE_DATA_DIALOG_STATUS_NONE,
+                    "concurrent open must start from the terminated state");
+            Require(sceSaveDataDialogInitialize() == 0, "initialize before concurrent open");
+            gate.Release(round);
+            gate.WaitFinished(round);
+            const int firstCode = firstCodes[round];
+            const int secondCode = secondCodes[round];
+            Require((firstCode == 0 && secondCode == SAVE_DATA_DIALOG_ERROR_INVALID_STATE) ||
+                    (firstCode == SAVE_DATA_DIALOG_ERROR_INVALID_STATE && secondCode == 0),
+                    "opening another dialog must not interrupt an active save");
+            Require(sceSaveDataDialogClose(nullptr) == 0, "close after concurrent open");
+            Require(sceSaveDataDialogTerminate() == 0, "terminate after concurrent open");
+        }
+        first.join();
+        second.join();
+    }
+
+    {
+        constexpr int kRounds = 100000;
+        RoundGate gate;
+        std::vector<int> firstCodes(kRounds);
+        std::vector<int> secondCodes(kRounds);
+        std::thread first([&] {
+            for (int round = 0; round < kRounds; ++round) {
+                gate.WaitRelease(round);
+                firstCodes[round] = sceSaveDataDialogTerminate();
+                gate.Finish();
+            }
+        });
+        std::thread second([&] {
+            for (int round = 0; round < kRounds; ++round) {
+                gate.WaitRelease(round);
+                secondCodes[round] = sceSaveDataDialogTerminate();
+                gate.Finish();
+            }
+        });
+        for (int round = 0; round < kRounds; ++round) {
+            Require(sceSaveDataDialogGetStatus() == SAVE_DATA_DIALOG_STATUS_NONE,
+                    "concurrent terminate must start from the terminated state");
+            Require(sceSaveDataDialogInitialize() == 0, "initialize before concurrent terminate");
+            gate.Release(round);
+            gate.WaitFinished(round);
+            const int firstCode = firstCodes[round];
+            const int secondCode = secondCodes[round];
+            Require((firstCode == 0 && secondCode == SAVE_DATA_DIALOG_ERROR_NOT_INITIALIZED) ||
+                    (firstCode == SAVE_DATA_DIALOG_ERROR_NOT_INITIALIZED && secondCode == 0),
+                    "exactly one concurrent terminate may succeed");
+            Require(sceSaveDataDialogGetStatus() == SAVE_DATA_DIALOG_STATUS_NONE,
+                    "concurrent terminate must leave the module terminated");
+        }
+        first.join();
+        second.join();
+    }
+
+    {
+        constexpr int kRounds = 20000;
+        RoundGate gate;
+        std::vector<int> resultCodes(kRounds);
+        std::vector<int> terminateCodes(kRounds);
+        std::vector<SaveDataDialogResult> results(kRounds);
+        std::vector<SaveDataDirName> directories(kRounds);
+        for (int round = 0; round < kRounds; ++round) {
+            results[round].dir_name = &directories[round];
+            std::memset(directories[round].data, 'X', sizeof(directories[round].data));
+        }
+        std::thread reader([&] {
+            for (int round = 0; round < kRounds; ++round) {
+                gate.WaitRelease(round);
+                resultCodes[round] = sceSaveDataDialogGetResult(&results[round]);
+                gate.Finish();
+            }
+        });
+        std::thread teardown([&] {
+            for (int round = 0; round < kRounds; ++round) {
+                gate.WaitRelease(round);
+                terminateCodes[round] = sceSaveDataDialogTerminate();
+                gate.Finish();
+            }
+        });
+        for (int round = 0; round < kRounds; ++round) {
+            Require(sceSaveDataDialogGetStatus() == SAVE_DATA_DIALOG_STATUS_NONE,
+                    "result teardown race must start from the terminated state");
+            Require(sceSaveDataDialogInitialize() == 0, "initialize before result teardown race");
+            Require(sceSaveDataDialogOpen(&concurrentParam) == 0, "open before result teardown race");
+            Require(sceSaveDataDialogClose(nullptr) == 0, "close before result teardown race");
+            Require(sceSaveDataDialogGetStatus() == SAVE_DATA_DIALOG_STATUS_FINISHED,
+                    "result teardown race must start from the finished state");
+            gate.Release(round);
+            gate.WaitFinished(round);
+            Require(terminateCodes[round] == 0, "terminate must succeed from the finished state");
+            Require(sceSaveDataDialogGetStatus() == SAVE_DATA_DIALOG_STATUS_NONE,
+                    "terminate must leave the module terminated after a result read");
+            if (resultCodes[round] == 0) {
+                Require(results[round].mode == concurrentParam.mode &&
+                        results[round].user_data == &concurrentContext &&
+                        std::strcmp(directories[round].data, "SDU1") == 0,
+                        "a successful result read must report the finished dialog, not the terminated one");
+            } else {
+                Require(resultCodes[round] == SAVE_DATA_DIALOG_ERROR_NOT_FINISHED,
+                        "result read racing terminate must fail only as not finished");
+            }
+        }
+        reader.join();
+        teardown.join();
+    }
 }

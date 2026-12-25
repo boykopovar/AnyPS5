@@ -6,6 +6,8 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
+#include <type_traits>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -74,8 +76,8 @@ void Rejects(TCall call) {
     bool rejected = false;
     try {
         call();
-    } catch (const TException&) {
-        rejected = errno == 71;
+    } catch (const TException& error) {
+        rejected = errno == 71 && (!std::is_same_v<TException, std::runtime_error> || std::string_view(error.what()).find("faults on") != std::string_view::npos);
     }
     Require(rejected);
 }
