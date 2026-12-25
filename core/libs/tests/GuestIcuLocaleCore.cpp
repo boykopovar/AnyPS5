@@ -301,7 +301,7 @@ int main() {
         {"und.utf8", "und"}, {"und_US", "_US"}, {"und@kw=foo", "@kw=foo"}, {"@calendar=gregorian", "@calendar=gregorian"},
         {"en_", "en__"}, {"en_US_", "en_US_"}, {"fr_FR_foo_", "fr_FR_FOO_"}, {"en_US_FOO__BAR", "en_US_FOO__BAR"},
         {"_", "__"}, {"en_Latn_", "en_Latn__"}, {"en_US__POSIX", "en_US_POSIX"}, {"en_.utf8", "en__"},
-        {"en_US_@currency=EUR", "en_US_@currency=EUR"},
+        {"en_US_@", "en_US_"}, {"en_US_@foo", "en_US_FOO"},
         {"en_GB@EURO", "en_GB_EURO"}, {"no-no-ny.utf8@B", "no_NO_NY_B"}, {"en@", "en__"},
         {"en_Latn@FOO", "en_Latn_FOO"}, {"en_Latn_US@FOO", "en_Latn_US_FOO"},
         {"art@lojban", "jbo"}, {"zh@yue", "zh__YUE"}, {"en@a;b", "en__A;B"},

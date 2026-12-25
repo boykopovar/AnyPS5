@@ -507,7 +507,7 @@ Parts Parse(const char* locale) {
         ++index;
         parts.name += parts.country;
     }
-    if (index < tokens.size() && !tokens[index].empty()) ++parts.fields;
+    if (index < tokens.size() && (!tokens[index].empty() || index + 1 == tokens.size())) ++parts.fields;
     if (index < tokens.size()) {
         if (!tokens[index].empty() || index + 1 == tokens.size()) parts.name += '_';
         for (std::size_t item = index; item < tokens.size(); ++item) {
