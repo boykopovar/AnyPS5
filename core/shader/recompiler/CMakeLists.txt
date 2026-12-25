@@ -540,6 +540,26 @@ function(add_shader_recompiler target runtimeTarget)
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
     endif()
+    if(BUILD_TESTING AND ANYPS5_ENABLE_SPIRV_TOOLS AND NOT ANYPS5_USE_SYSTEM_DEPS AND NOT TARGET spirv_specialization_timing_tests)
+        add_test_executable(spirv_specialization_timing_tests
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/SpirvSpecializationTiming.cpp")
+        target_link_libraries(spirv_specialization_timing_tests PRIVATE ${target} ${runtimeTarget} SPIRV-Tools-static)
+        target_include_directories(spirv_specialization_timing_tests PRIVATE
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Translation/include"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/IntermediateRepresentation/include"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/RdnaDecoder/include")
+        set_target_properties(spirv_specialization_timing_tests PROPERTIES CXX_EXTENSIONS OFF)
+        configure_windows_unwind(spirv_specialization_timing_tests)
+        add_test(NAME spirv_specialization_timing COMMAND spirv_specialization_timing_tests)
+        set_tests_properties(spirv_specialization_timing PROPERTIES TIMEOUT 30
+            ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1")
+        if(MINGW)
+            target_link_libraries(spirv_specialization_timing_tests PRIVATE libc)
+            set_tests_properties(spirv_specialization_timing PROPERTIES ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endif()
     if(BUILD_TESTING AND ANYPS5_ENABLE_SPIRV_TOOLS AND NOT ANYPS5_USE_SYSTEM_DEPS AND NOT TARGET spirv_validator_exit_tests)
         add_test_executable(spirv_validator_exit_tests "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/SpirvValidatorExit.cpp")
         target_link_libraries(spirv_validator_exit_tests PRIVATE SPIRV-Tools-static)
