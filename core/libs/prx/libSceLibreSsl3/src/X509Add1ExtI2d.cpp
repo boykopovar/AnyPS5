@@ -1,6 +1,7 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl3/include/Objects.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
+#include "prx/libSceLibreSsl/include/OcspResponse.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -53,6 +54,7 @@ constexpr bool IsOperation(std::uint64_t operation) {
     return false;
 }
 
+constexpr unsigned char BooleanTag = 1;
 constexpr unsigned char IntegerTag = 2;
 constexpr unsigned char BitStringTag = 3;
 constexpr unsigned char OctetStringTag = 4;
@@ -60,6 +62,7 @@ constexpr unsigned char ObjectTag = 6;
 constexpr unsigned char EnumeratedTag = 10;
 constexpr unsigned char Ia5StringTag = 22;
 constexpr unsigned char GeneralizedTimeTag = 24;
+constexpr unsigned char SequenceTag = 0x30;
 constexpr std::int32_t OctetStringType = 4;
 
 enum class Encoder {
@@ -72,6 +75,9 @@ enum class Encoder {
     GeneralizedTime,
     Object,
     OcspNonce,
+    BasicConstraints,
+    ExtendedKeyUsage,
+    PrivateKeyUsagePeriod,
 };
 
 struct Method {
@@ -90,15 +96,15 @@ constexpr Method Methods[] = {
     {78, Encoder::Ia5String},
     {82, Encoder::OctetString},
     {83, Encoder::BitString},
-    {84, Encoder::Unsupported},
+    {84, Encoder::PrivateKeyUsagePeriod},
     {85, Encoder::Unsupported},
     {86, Encoder::Unsupported},
-    {87, Encoder::Unsupported},
+    {87, Encoder::BasicConstraints},
     {88, Encoder::Integer},
     {89, Encoder::Unsupported},
     {90, Encoder::Unsupported},
     {103, Encoder::Unsupported},
-    {126, Encoder::Unsupported},
+    {126, Encoder::ExtendedKeyUsage},
     {140, Encoder::Integer},
     {141, Encoder::Enumerated},
     {142, Encoder::GeneralizedTime},
@@ -268,6 +274,46 @@ std::vector<unsigned char> ObjectContent(const LibreSslAsn1Object* object) {
     return std::vector<unsigned char>(data, data + length);
 }
 
+std::vector<unsigned char> BasicConstraintsValue(const LibreSslBasicConstraints* constraints) {
+    if (!constraints) throw std::invalid_argument("X509_add1_ext_i2d: null basic constraints value");
+    std::vector<unsigned char> content;
+    if (constraints->ca != -1 && constraints->ca != 0) {
+        const auto boolean = Element(BooleanTag, {static_cast<unsigned char>(constraints->ca)});
+        content.insert(content.end(), boolean.begin(), boolean.end());
+    }
+    if (constraints->pathLength) {
+        const auto pathLength = Element(IntegerTag, IntegerContent(constraints->pathLength));
+        content.insert(content.end(), pathLength.begin(), pathLength.end());
+    }
+    return Element(SequenceTag, content);
+}
+
+std::vector<unsigned char> ExtendedKeyUsageValue(const LibreSslStack* usages) {
+    if (!usages || usages->num < 0 || (usages->num > 0 && !usages->data))
+        throw std::invalid_argument("X509_add1_ext_i2d: invalid extended key usage value");
+    std::vector<unsigned char> content;
+    for (int index = 0; index < usages->num; ++index) {
+        const auto* object = reinterpret_cast<const LibreSslAsn1Object*>(usages->data[index]);
+        const auto encoded = Element(ObjectTag, ObjectContent(object));
+        content.insert(content.end(), encoded.begin(), encoded.end());
+    }
+    return Element(SequenceTag, content);
+}
+
+std::vector<unsigned char> PrivateKeyUsagePeriodValue(const LibreSslPrivateKeyUsagePeriod* period) {
+    if (!period) throw std::invalid_argument("X509_add1_ext_i2d: null private key usage period value");
+    std::vector<unsigned char> content;
+    if (period->notBefore) {
+        const auto notBefore = Element(0x80, StringContent(period->notBefore));
+        content.insert(content.end(), notBefore.begin(), notBefore.end());
+    }
+    if (period->notAfter) {
+        const auto notAfter = Element(0x81, StringContent(period->notAfter));
+        content.insert(content.end(), notAfter.begin(), notAfter.end());
+    }
+    return Element(SequenceTag, content);
+}
+
 std::vector<unsigned char> EncodeValue(Encoder encoder, void* value) {
     switch (encoder) {
     case Encoder::BitString:
@@ -286,6 +332,12 @@ std::vector<unsigned char> EncodeValue(Encoder encoder, void* value) {
         return Element(ObjectTag, ObjectContent(static_cast<const LibreSslAsn1Object*>(value)));
     case Encoder::OcspNonce:
         return StringContent(static_cast<const Asn1String*>(value));
+    case Encoder::BasicConstraints:
+        return BasicConstraintsValue(static_cast<const LibreSslBasicConstraints*>(value));
+    case Encoder::ExtendedKeyUsage:
+        return ExtendedKeyUsageValue(static_cast<const LibreSslStack*>(value));
+    case Encoder::PrivateKeyUsagePeriod:
+        return PrivateKeyUsagePeriodValue(static_cast<const LibreSslPrivateKeyUsagePeriod*>(value));
     case Encoder::Unsupported:
         break;
     }

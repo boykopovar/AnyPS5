@@ -48,6 +48,23 @@ class Tests(unittest.TestCase):
                 self.assertIn(str(path), result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
 
+    def test_non_utf8_inputs_name_the_file(self):
+        db = self.root / "compile_commands.json"
+        db.write_bytes(b"\xff\xfe")
+        result = self.run_tool(db)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(str(db), result.stderr)
+        self.assertIn("utf-8", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        db.write_text("[]", encoding="utf-8")
+        log = self.root / ".ninja_log"
+        log.write_bytes(b"\xff\xfe")
+        result = self.run_tool(db, "--ninja-log", log)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(str(log), result.stderr)
+        self.assertIn("utf-8", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
     def test_groups_raw_variants_without_commands_or_writes(self):
         path=self.root/"编译.json"
         items=[{"directory":"dir","file":"b.cpp","arguments":["missing-tool","-D名字=1","b.cpp"]},

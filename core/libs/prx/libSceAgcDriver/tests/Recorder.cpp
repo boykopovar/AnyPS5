@@ -1631,6 +1631,7 @@ void unfinishedGuestTouchTests(const Device& device, Recorder& recorder) {
     Require(recorder.UnfinishedGuestTouch() == Touch::Writes, "an open write does not outrank a read");
     recorder.Submit();
     device.WaitQueue();
+    WaitUntilSignaled([&] { return recorder.DescribePendingWrite(0x20000, 0x10); }, "the read and write batch did not signal after the queue went idle");
     Require(!recorder.Idle() && recorder.UnfinishedGuestTouch() == Touch::None, "a signaled batch's read or write still counts");
     recorder.Sync();
     const std::vector<std::pair<std::uint64_t, std::uint64_t>> list{{0x30000, 0x30010}};
@@ -1900,6 +1901,73 @@ void readListTests(const Device& device, Recorder& recorder) {
     recorder.NotePendingReadList(nullptr, Kind::AddressBased);
     Require(!recorder.Recording(), "an empty list opened a batch");
     static_cast<void>(device);
+}
+
+void newestNoteTests(const Device& device, Recorder& recorder) {
+    using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    struct Reactivate {
+        Recorder& recorder;
+        ~Reactivate() { recorder.Activate(); }
+    } reactivate{recorder};
+    std::uint64_t seed = 0x9e3779b97f4a7c15ull;
+    const auto next = [&](std::uint64_t bound) {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return (seed >> 33u) % bound;
+    };
+    std::size_t clear = 0;
+    std::size_t stored = 0;
+    std::size_t reachedOnly = 0;
+    const auto compare = [&](const Recorder& target) {
+        const auto check = [&](std::uint64_t address, std::size_t bytes) {
+            std::uint64_t newest = 0;
+            std::uint64_t store = 0;
+            for (const auto& write : target.PendingWritesOver(address, bytes)) {
+                newest = std::max(newest, write.note);
+                if (write.value != Recorder::ReachValue) store = std::max(store, write.note);
+            }
+            Require(target.NewestWriteNote(address, bytes) == newest, "the newest write note differs from the pending writes over the range");
+            Require(target.NewestStoreNote(address, bytes) == store, "the newest store note differs from the pending stores over the range");
+            clear += newest == 0 ? 1 : 0;
+            stored += store != 0 ? 1 : 0;
+            reachedOnly += newest != 0 && store == 0 ? 1 : 0;
+        };
+        Ranges writes;
+        target.PendingWriteRanges(writes);
+        for (const auto& [begin, end] : writes) {
+            check(begin - 1, 1);
+            check(begin - 1, 2);
+            check(begin, static_cast<std::size_t>(end - begin));
+            check(end - 1, 1);
+            check(end, 1);
+        }
+        for (int query = 0; query < 500; ++query) check(0x3ff000 + next(0x42000), next(0x400));
+    };
+    const auto note = [&](Recorder& target) {
+        const auto address = 0x400000 + next(0x400) * 0x100;
+        const auto bytes = 1 + next(0x180);
+        switch (next(4)) {
+            case 0: target.NotePendingWrite(address, bytes); break;
+            case 1: target.NotePendingFill(address, bytes, 0x5a); break;
+            case 2: target.NotePendingWrites(Ranges{{address, address + bytes}, {address + 0x800, address + 0x810}}); break;
+            default: target.NotePendingReach(Ranges{{address, address + bytes}, {address + 0x1000, address + 0x1040}}); break;
+        }
+    };
+    Recorder other(device.GetContext());
+    other.Activate();
+    for (int batch = 0; batch < 3; ++batch) {
+        for (int write = 0; write < 24; ++write) note(other);
+        compare(other);
+        other.Submit();
+        compare(other);
+    }
+    recorder.Activate();
+    for (int write = 0; write < 24; ++write) {
+        note(other);
+        compare(other);
+    }
+    Require(clear != 0 && stored != 0 && reachedOnly != 0, "the queries miss a kind of answer: the comparison proves too little");
+    other.Sync();
+    Require(other.NewestWriteNote(0x3ff000, 0x50000) == 0 && other.NewestStoreNote(0x3ff000, 0x50000) == 0, "a write note outlived its batch");
 }
 
 struct TestRange {
@@ -17748,6 +17816,53 @@ void graphicsStateTests(const Device& device) {
         recorder.Submit();
         recorder.Sync();
     }
+    {
+        Recorder recorder(context);
+        const auto secondary = reinterpret_cast<VkCommandBuffer>(static_cast<std::uintptr_t>(0x5b000));
+        drawn(recorder, first);
+        expectStateLog(full, "the draw before executing a secondary command buffer");
+        recorder.GraphicsState().ExecuteCommands(context, 1, &secondary);
+        expectStateLog({stateLine("execute", 1u)}, "executing a secondary command buffer");
+        drawn(recorder, first);
+        expectStateLog(full, "the same draw after executing a secondary command buffer");
+        recorder.Submit();
+        recorder.Sync();
+    }
+    std::weak_ptr<void> released;
+    {
+        Recorder recorder(context);
+        const auto secondary = reinterpret_cast<VkCommandBuffer>(static_cast<std::uintptr_t>(0x5b000));
+        drawn(recorder, first);
+        expectStateLog(full, "the draw before a secondary command buffer that cannot be retained");
+        auto release = std::make_shared<int>(0);
+        released = release;
+        Recorder::FailNextSecondaryRetentionsForTest(1);
+        bool refused = false;
+        try {
+            recorder.ExecuteSecondary(secondary, std::move(release));
+        } catch (const std::bad_alloc&) {
+            refused = true;
+        }
+        Recorder::FailNextSecondaryRetentionsForTest(0);
+        Require(refused, "the injected retention failure did not surface");
+        Require(released.expired(), "a secondary command buffer that could not be retained was not released");
+        expectStateLog({}, "a secondary command buffer that could not be retained was executed");
+        release = std::make_shared<int>(0);
+        released = release;
+        stateExecuteRelease = release;
+        stateExecuteReleaseHeld = false;
+        recorder.ExecuteSecondary(secondary, std::move(release));
+        stateExecuteRelease.reset();
+        expectStateLog({stateLine("execute", 1u)}, "executing a retained secondary command buffer");
+        Require(stateExecuteReleaseHeld, "a secondary command buffer was executed without being held");
+        Require(!released.expired(), "the batch did not retain the secondary command buffer it executed");
+        drawn(recorder, first);
+        expectStateLog(full, "the same draw after executing a retained secondary command buffer");
+        recorder.Submit();
+        Require(!released.expired(), "a secondary command buffer was released before its batch completed");
+        recorder.Sync();
+    }
+    Require(released.expired(), "a finished recorder kept the secondary command buffer it executed");
     statePipelines.clear();
     stateLog.clear();
     std::cout << "graphics state through the recorder passed (" << (suppressing ? "suppressing" : "unsuppressed") << ")\n";
@@ -23486,6 +23601,11 @@ int main(int argc, char** argv) {
             std::cout << "Read list tests passed\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--newest-note-only") {
+            newestNoteTests(device, recorder);
+            std::cout << "Newest note tests passed\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--reach-writer-only") {
             reachWriterTests(device, recorder);
             std::cout << "Reach writer tests passed\n";
@@ -23864,6 +23984,7 @@ int main(int argc, char** argv) {
         readTrackingTests(device, recorder);
         unfinishedGuestTouchTests(device, recorder);
         readListTests(device, recorder);
+        newestNoteTests(device, recorder);
         overlappedRangeTests(recorder);
         spaceWriteSyncTests(device, recorder);
         changedCopyTests(device, recorder);
