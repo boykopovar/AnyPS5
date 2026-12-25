@@ -9697,7 +9697,9 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std:
             std::lock_guard lock(Pending().mutex);
             if (completionKept.empty()) completionKept.assign(blocksResolved.size(), 0);
             for (const auto& [from, to] : keep) {
-                for (auto at = from / block * block; at < to; at += block) completionKept[blockOf(at)] = now;
+                for (auto at = from / block * block; at < to; at += block) {
+                    if (from <= std::max(at, firstStored) && std::min(at + block, lastStored) <= to) completionKept[blockOf(at)] = now;
+                }
             }
         }
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
