@@ -244,7 +244,7 @@ std::uint32_t ZSwizzle() {
 }
 
 DepthFastClearHarness::Surface ZPlane(std::uint8_t* plane, std::uint32_t pipeBankXor = 0) {
-    return {Address(plane), 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, ZSwizzle(), pipeBankXor};
+    return {Address(plane), 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, ZSwizzle(), 0, pipeBankXor};
 }
 
 std::uint64_t EquationOffset(const AgcDriver::Graphics::TextureSwizzleEquation& equation, std::uint32_t x, std::uint32_t y) {
