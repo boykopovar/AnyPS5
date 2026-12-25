@@ -298,6 +298,26 @@ ProcessPool& PoolOf(const Page& page) {
 
 }  // namespace
 
+std::uint64_t WebProcess::Ask(Answer answer) {
+    openQuestions.emplace(++lastQuestion, std::move(answer));
+    return lastQuestion;
+}
+
+void WebProcess::AnswerQuestion(std::uint64_t question) {
+    if (!running) return;
+    if (const auto asked = openQuestions.extract(question)) asked.mapped()(true);
+}
+
+void WebProcess::End() {
+    if (!std::exchange(running, false)) return;
+    if (identifier != 0) answerOpenQuestions();
+}
+
+void WebProcess::answerOpenQuestions() {
+    const auto questions = std::exchange(openQuestions, {});
+    for (const auto& [question, answer] : questions) answer(false);
+}
+
 PageLoader::PageLoader(Page& page, std::shared_ptr<WebProcess> process)
     : page(page), pageLoadState(page), process(std::move(process)), isAttachedToProcess(this->process->running), link(std::make_shared<Link>(Link{&page})) {
     this->process->pages.push_back(&page);
@@ -314,6 +334,7 @@ PageLoader::~PageLoader() {
     activeListener = nullptr;
     if (!page.isClosed) Close();
     std::erase(static_cast<PageGroup&>(*page.configuration->pageGroup).pages, &page);
+    process = std::make_shared<WebProcess>();
 }
 
 PageLoader& PageLoader::Of(const void* pageRef, const char* function) {
@@ -382,7 +403,8 @@ void PageLoader::Close() {
     navigationClient = {};
     page.focusedFrame = nullptr;
     ++process->shutdownPreventingScopes;
-    DispatchOnMainRunLoop([closing = process] {
+    DispatchOnMainRunLoop([closing = process, link = link] {
+        if (link->page) link->page->loader->isWebPageClosed = true;
         --closing->shutdownPreventingScopes;
         closing->MaybeShutDown();
     });
@@ -391,11 +413,13 @@ void PageLoader::Close() {
 }
 
 void PageLoader::Terminate() {
-    if (!process->running) return;
-    process->running = false;
-
+    const auto ended = process;
+    if (!ended->running) return;
+    const auto protectedPage = Retained<Page>::Share(&page);
     std::vector<Retained<Page>> pages;
-    for (auto* attached : process->pages) pages.push_back(Retained<Page>::Share(attached));
+    for (auto* attached : ended->pages) pages.push_back(Retained<Page>::Share(attached));
+
+    ended->End();
     for (const auto& attached : pages) attached->loader->disconnectFrame();
     resetPagesAndDispatchTermination(pages, [&pages] {
         for (const auto& attached : pages) attached->loader->dispatchProcessDidTerminate();
@@ -404,6 +428,17 @@ void PageLoader::Terminate() {
 
 void PageLoader::RequireNoWebPage(const char* function) const {
     if (hasRunningProcess()) NotImplemented_nid_no_patch(function);
+}
+
+void PageLoader::AskWebPage(WebProcess::Answer answer) {
+    if (!process->running) return DispatchOnMainRunLoop([answer = std::move(answer)] { answer(false); });
+    const auto question = process->Ask(std::move(answer));
+    if (isWebPageClosed) return;
+    DispatchOnMainRunLoop([asked = process, question] { DispatchOnMainRunLoop([asked, question] { asked->AnswerQuestion(question); }); });
+}
+
+void PageLoader::RequireNoReadableWebPage(const char* function) const {
+    if (process->running && !process->pages.empty() && !isWebPageClosed) NotImplemented_nid_no_patch(function);
 }
 
 void PageLoader::RequireNoDocument(const char* function) const {
@@ -474,24 +509,27 @@ void PageLoader::launchProcess(const char* function) {
         launched->launched = true;
         launched->running = true;
         pool.webProcesses.push_back(launched);
-        DispatchOnMainRunLoop([launched] {
-            if (launched->running) launched->identifier = NextProcessIdentifier();
+        DispatchOnMainRunLoop([launching = std::weak_ptr(launched)] {
+            const auto process = launching.lock();
+            if (process && process->running) process->identifier = NextProcessIdentifier();
         });
     }
     if (process != launched) leaveProcess();
-    process = std::move(launched);
+    auto previous = std::exchange(process, std::move(launched));
     if (page.isClosed) return;
     const bool hasJoined = std::ranges::find(process->pages, &page) != process->pages.end();
     if (!hasJoined) process->pages.push_back(&page);
     isAttachedToProcess = true;
     if (!hasJoined) InitializeWebPage();
     page.inspector->page = &page;
+    previous = nullptr;
     pageLoadState.DidSwapWebProcesses();
 }
 
 void PageLoader::leaveProcess() {
-    std::erase(process->pages, &page);
-    process->MaybeShutDown();
+    const auto left = process;
+    std::erase(left->pages, &page);
+    left->MaybeShutDown();
 }
 
 void PageLoader::disconnectFrame() {

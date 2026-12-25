@@ -218,7 +218,17 @@ void APS5_VABI TakeContents(const void* contents, const void* error, void* conte
 std::string ContentsOf(const void* page) {
     std::string contents;
     WKPageGetContentsAsString(page, &contents, &TakeContents);
+    Require(contents.empty());
+    RunUntilIdle();
     return contents;
+}
+
+void APS5_VABI TakeAnswer(const void* answer, const void* error, void* context) {
+    Require(!error);
+    auto& answers = *static_cast<std::string*>(context);
+    if (!answer) answers += " null";
+    else if (WKGetTypeID(answer) == WKDataGetTypeID()) answers += " data " + std::to_string(WKDataGetSize(answer));
+    else answers += " " + Quoted(Owned(WKRetain(answer)));
 }
 
 std::string ErrorText(const void* error) {
@@ -990,7 +1000,10 @@ void TestRelatedPages() {
         return WKPageConfigurationGetRelatedPage(configuration.Get());
     };
     Require(relatedPage() == first.page);
-    Require(ContentsOf(Scene("not related").page) == "''");
+    {
+        Scene scene("not related");
+        Require(ContentsOf(scene.page) == "''");
+    }
     Require(Stopped([&] { ContentsOf(second.page); }) == "WKPageGetContentsAsString not implemented");
     Require(Stopped([&] { WKFrameGetMainResourceData(WKPageGetMainFrame(second.page)); }) == "WKFrameGetMainResourceData not implemented");
     Require(Stopped([&] { WKFrameGetWebArchive(WKPageGetMainFrame(second.page)); }) == "WKFrameGetWebArchive not implemented");
@@ -1006,6 +1019,148 @@ void TestRelatedPages() {
     WKPageClose(third.page);
     third.Turn();
     Require(!WKPageGetMainFrame(third.page));
+}
+
+void TestContentQueries() {
+    const auto ask = [](const Scene& scene, std::string& answers) {
+        WKPageGetSelectionAsWebArchiveData(scene.page, &answers, &TakeAnswer);
+        WKPageGetBytecodeProfile(scene.page, &answers, &TakeAnswer);
+        WKPageGetSamplingProfilerOutput(scene.page, &answers, &TakeAnswer);
+        WKPageGetContentsAsMHTMLData(scene.page, &answers, &TakeAnswer);
+        Require(answers.empty());
+    };
+    const auto answersOf = [&](Scene& scene) {
+        std::string answers;
+        ask(scene, answers);
+        scene.Turn();
+        return answers;
+    };
+    const auto stops = [](const Scene& scene) {
+        return Stopped([&] { WKPageGetContentsAsString(scene.page, nullptr, &TakeAnswer); }) == "WKPageGetContentsAsString not implemented"
+            && Stopped([&] { WKPageRenderTreeExternalRepresentation(scene.page, nullptr, &TakeAnswer); }) == "WKPageRenderTreeExternalRepresentation not implemented";
+    };
+    {
+        Scene scene("content queries of a page whose process ends");
+        Require(answersOf(scene) == " null '' ''");
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        Require(answersOf(scene) == " data 0 '' ''" && stops(scene));
+        std::string answers;
+        ask(scene, answers);
+        scene.hooks[Terminated] = [&answers](Scene&) { Require(answers == " null '' ''"); };
+        WKPageTerminate(scene.page);
+        Require(scene.hooks.at(Terminated) == nullptr);
+        scene.Turn();
+        Require(answers == " null '' ''" && answersOf(scene) == " null '' ''" && ContentsOf(scene.page) == "''");
+    }
+    {
+        Scene scene("a load and a close in the answer of a terminated process");
+        const auto terminateWith = [&scene](WKResultErrorFunction callback) {
+            std::string atEnd;
+            scene.Load("<title>x</title>");
+            scene.Turn();
+            scene.hooks[Terminated] = [&atEnd](Scene& at) { atEnd = PageText(at.page); };
+            WKPageGetSelectionAsWebArchiveData(scene.page, &scene, callback);
+            WKPageTerminate(scene.page);
+            scene.hooks.clear();
+            scene.TakeEvents();
+            scene.Turn();
+            Require(scene.TakeEvents().empty());
+            return atEnd + "\n" + PageText(scene.page);
+        };
+        Require(terminateWith([](const void*, const void*, void* context) APS5_VABI { static_cast<Scene*>(context)->Load("<title>y</title>", "https://example.test/2"); })
+            == "active 'H/2' prov - comm 'H/a' pend 'H/2' title 'x' prog 0.10 | no frame\nactive - prov - comm - pend - title '' prog 0.00 | no frame");
+        Require(terminateWith([](const void*, const void*, void* context) APS5_VABI { WKPageClose(static_cast<Scene*>(context)->page); })
+            == "\nactive 'H/a' prov - comm 'H/a' pend - title 'x' prog 1.00 | no frame");
+    }
+    {
+        Scene scene("content queries of a starting process that ends");
+        scene.Load("<title>x</title>");
+        std::string answers;
+        ask(scene, answers);
+        WKPageTerminate(scene.page);
+        scene.Turn();
+        Require(answers.empty());
+        scene.Load("<title>y</title>");
+        Require(answers == " null '' ''");
+        scene.Turn();
+        Require(answers == " null '' ''" && PageText(scene.page).find("title 'y'") != std::string::npos);
+    }
+    {
+        Scene scene("content queries of a closed page");
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        std::string answers;
+        WKPageGetSelectionAsWebArchiveData(scene.page, &answers, &TakeAnswer);
+        WKPageClose(scene.page);
+        ask(scene, answers);
+        Require(ContentsOf(scene.page) == "''");
+        Require(answers == " null null '' ''" && answersOf(scene) == " null '' ''" && ContentsOf(scene.page) == "''");
+    }
+    {
+        Scene scene("content queries of a closed page whose process another page keeps");
+        Scene other("content queries of a closed page whose process another page keeps", false, scene.page);
+        WKPageClose(scene.page);
+        Require(stops(scene) && answersOf(scene) == " data 0 '' ''");
+        std::string answers;
+        ask(scene, answers);
+        WKPageGetContentsAsString(scene.page, &answers, &TakeAnswer);
+        WKPageRenderTreeExternalRepresentation(scene.page, &answers, &TakeAnswer);
+        scene.Turn();
+        Require(answers.empty() && answersOf(other) == " data 0 '' ''");
+        WKPageTerminate(other.page);
+        Require(answers == " null '' '' '' ''" && ContentsOf(scene.page) == "''");
+    }
+    {
+        Scene scene("a process that ends while a page of it closes");
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        Scene other("a process that ends while a page of it closes", false, scene.page);
+        other.Turn();
+        WKPageClose(scene.page);
+        other.TakeEvents();
+        WKPageTerminate(other.page);
+        Require(other.TakeEvents().starts_with("\nterminated"));
+    }
+}
+
+void TestReleaseWithOpenQuestions() {
+    struct Question {
+        const void* page;
+        std::string answers;
+    };
+    for (const std::uint32_t sdkVersion : {0x08000000, 0x09000000}) {
+        const ProgramOf program(sdkVersion);
+        {
+            Scene scene("release with an open question");
+            scene.Load("<title>x</title>");
+            scene.Turn();
+            std::string answers;
+            WKPageGetSamplingProfilerOutput(scene.page, &answers, &TakeAnswer);
+            WKRelease(std::exchange(scene.view, nullptr));
+            Require(answers.empty());
+            scene.Turn();
+            Require(answers == " ''");
+        }
+        {
+            Scene scene("release of a closed page whose process ended while it started");
+            scene.Load("<title>x</title>");
+            Question question{scene.page, {}};
+            WKPageGetSamplingProfilerOutput(scene.page, &question, [](const void* answer, const void* error, void* context) APS5_VABI {
+                auto& [page, answers] = *static_cast<Question*>(context);
+                TakeAnswer(answer, error, &answers);
+                WKRelease(WKRetain(page));
+                WKPageTerminate(page);
+                WKPageClose(page);
+            });
+            WKPageTerminate(scene.page);
+            WKPageClose(scene.page);
+            scene.Turn();
+            Require(question.answers.empty());
+            WKRelease(std::exchange(scene.view, nullptr));
+            Require(question.answers == " ''");
+        }
+    }
 }
 
 void TestTerminate() {
@@ -1597,7 +1752,6 @@ void TestCallsThatStop() {
         Require(Stopped([&] { WKPageHasVerticalScrollbar(scene.page); }) == "WKPageHasVerticalScrollbar not implemented");
         Require(Stopped([&] { WKPageIsPinnedToTopSide(scene.page); }) == "WKPageIsPinnedToTopSide not implemented");
         Require(Stopped([&] { WKPageGetContentsAsString(scene.page, nullptr, nullptr); }) == "WKPageGetContentsAsString not implemented");
-        Require(Stopped([&] { WKPageGetSelectionAsWebArchiveData(scene.page, nullptr, nullptr); }) == "WKPageGetSelectionAsWebArchiveData not implemented");
         Require(Stopped([&] { WKFrameGetWebArchive(WKPageGetMainFrame(scene.page)); }) == "WKFrameGetWebArchive not implemented");
         Require(Stopped([&] { WKPageSetCustomTextEncodingName(scene.page, Text("utf-8").Get()); }) == "WKPageSetCustomTextEncodingName not implemented");
         Require(WKPageGetPageCount(scene.page) == 0);
@@ -1737,6 +1891,8 @@ int main() {
     TestClientVersions();
     TestClose();
     TestRelatedPages();
+    TestContentQueries();
+    TestReleaseWithOpenQuestions();
     TestTerminate();
     TestCallsWhileAPageWaitsForAProcess();
     TestListenerReplacedWhileItAnswers();

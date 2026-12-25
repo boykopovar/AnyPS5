@@ -69,6 +69,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -80,15 +81,31 @@ namespace NKWebKit {
 class Page;
 
 struct WebProcess {
+    using Answer = std::function<void(bool isFromWebPage)>;
+
+    WebProcess() = default;
+    WebProcess(const WebProcess&) = delete;
+    WebProcess& operator=(const WebProcess&) = delete;
+    ~WebProcess() { answerOpenQuestions(); }
+
     bool launched = false;
     bool running = false;
     std::int32_t identifier = 0;
     std::vector<Page*> pages;
     std::size_t shutdownPreventingScopes = 0;
 
+    std::uint64_t Ask(Answer answer);
+    void AnswerQuestion(std::uint64_t question);
+    void End();
     void MaybeShutDown() {
-        if (pages.empty() && shutdownPreventingScopes == 0) running = false;
+        if (pages.empty() && shutdownPreventingScopes == 0) End();
     }
+
+private:
+    void answerOpenQuestions();
+
+    std::map<std::uint64_t, Answer> openQuestions;
+    std::uint64_t lastQuestion = 0;
 };
 
 struct DocumentLoad {
@@ -118,6 +135,8 @@ public:
     void Close();
     void Terminate();
     void RequireNoWebPage(const char* function) const;
+    void AskWebPage(WebProcess::Answer answer);
+    void RequireNoReadableWebPage(const char* function) const;
     void RequireNoDocument(const char* function) const;
     void RequireNoRenderTree(const char* function) const;
     void RequireNoPages(const char* function) const;
@@ -176,6 +195,7 @@ private:
     std::optional<WKPageLoaderClientV6> loaderClient;
     std::shared_ptr<WebProcess> process;
     bool isAttachedToProcess = false;
+    bool isWebPageClosed = false;
     bool lostDocument = false;
     bool lostPagedDocument = false;
     std::shared_ptr<Link> link;

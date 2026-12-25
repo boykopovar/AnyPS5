@@ -2,6 +2,7 @@
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
@@ -28,105 +29,68 @@ void RequireInvalidArgument(Function function) {
 }
 
 struct CallbackState {
-    const void* result = nullptr;
-    const void* error = nullptr;
-    void* context = nullptr;
+    std::uint32_t type = 0;
+    std::uint64_t size = 0;
     int callCount = 0;
 };
 
 void APS5_VABI OnResult(const void* result, const void* error, void* context) {
+    Require(error == nullptr);
     auto* state = static_cast<CallbackState*>(context);
-    state->result = result;
-    state->error = error;
-    state->context = context;
+    state->type = result ? WKGetTypeID(result) : 0;
+    if (state->type == WKStringGetTypeID()) state->size = WKStringGetLength(result);
     state->callCount++;
+}
+
+void APS5_VABI StopLoop(void*) {
+    WKRunLoopStopMain();
+}
+
+void RunLoopOnce() {
+    WKRunLoopCallOnMainThread(StopLoop, nullptr);
+    WKRunLoopRunMain();
 }
 
 }
 
 int main() {
+    WKRunLoopInitializeMain();
     auto page = NKWebKit::Make<NKWebKit::Page>();
     const void* pageRef = page.Get();
     auto frame = NKWebKit::Make<NKWebKit::Frame>();
 
-    {
-        CallbackState state{};
-        WKPageGetContentsAsString(pageRef, &state, OnResult);
-        Require(state.callCount == 1);
-        Require(state.result != nullptr);
-        Require(state.error == nullptr);
-        Require(state.context == &state);
-        Require(WKGetTypeID(state.result) == WKStringGetTypeID());
-    }
+    constexpr decltype(&WKPageGetContentsAsString) stringQueries[] = {WKPageGetContentsAsString, WKPageRenderTreeExternalRepresentation, WKPageGetBytecodeProfile, WKPageGetSamplingProfilerOutput};
 
-    {
-        CallbackState state{};
-        WKPageRenderTreeExternalRepresentation(pageRef, &state, OnResult);
-        Require(state.callCount == 1);
-        Require(state.result != nullptr);
-        Require(state.error == nullptr);
-        Require(state.context == &state);
-        Require(WKGetTypeID(state.result) == WKStringGetTypeID());
-    }
+    for (const bool isClosed : {false, true}) {
+        page->isClosed = isClosed;
+        for (const auto query : stringQueries) {
+            CallbackState state{};
+            query(pageRef, &state, OnResult);
+            Require(state.callCount == 0);
+            RunLoopOnce();
+            Require(state.callCount == 1);
+            Require(state.type == WKStringGetTypeID());
+            Require(state.size == 0);
+            query(pageRef, nullptr, nullptr);
+        }
 
-    {
-        CallbackState state{};
-        WKPageGetBytecodeProfile(pageRef, &state, OnResult);
-        Require(state.callCount == 1);
-        Require(state.result != nullptr);
-        Require(state.error == nullptr);
-        Require(state.context == &state);
-        Require(WKGetTypeID(state.result) == WKStringGetTypeID());
-    }
+        {
+            CallbackState state{};
+            WKPageGetSelectionAsWebArchiveData(pageRef, &state, OnResult);
+            Require(state.callCount == 0);
+            RunLoopOnce();
+            Require(state.callCount == 1);
+            Require(state.type == 0);
+            WKPageGetSelectionAsWebArchiveData(pageRef, nullptr, nullptr);
+        }
 
-    {
-        CallbackState state{};
-        WKPageGetSamplingProfilerOutput(pageRef, &state, OnResult);
-        Require(state.callCount == 1);
-        Require(state.result != nullptr);
-        Require(state.error == nullptr);
-        Require(state.context == &state);
-        Require(WKGetTypeID(state.result) == WKStringGetTypeID());
-    }
-
-    {
-        CallbackState state{};
-        WKPageGetContentsAsMHTMLData(pageRef, &state, OnResult);
-        Require(state.callCount == 1);
-        Require(state.result != nullptr);
-        Require(state.error == nullptr);
-        Require(state.context == &state);
-        Require(WKGetTypeID(state.result) == WKDataGetTypeID());
-    }
-
-    {
-        CallbackState state{};
-        WKPageGetSelectionAsWebArchiveData(pageRef, &state, OnResult);
-        Require(state.callCount == 1);
-        Require(state.result != nullptr);
-        Require(state.error == nullptr);
-        Require(state.context == &state);
-        Require(WKGetTypeID(state.result) == WKDataGetTypeID());
-    }
-
-    WKPageGetContentsAsString(pageRef, nullptr, nullptr);
-    WKPageRenderTreeExternalRepresentation(pageRef, nullptr, nullptr);
-    WKPageGetBytecodeProfile(pageRef, nullptr, nullptr);
-    WKPageGetSamplingProfilerOutput(pageRef, nullptr, nullptr);
-    WKPageGetContentsAsMHTMLData(pageRef, nullptr, nullptr);
-    WKPageGetSelectionAsWebArchiveData(pageRef, nullptr, nullptr);
-
-    page->isClosed = true;
-
-    {
-        CallbackState state{};
-        WKPageGetContentsAsString(pageRef, &state, OnResult);
-        WKPageRenderTreeExternalRepresentation(pageRef, &state, OnResult);
-        WKPageGetBytecodeProfile(pageRef, &state, OnResult);
-        WKPageGetSamplingProfilerOutput(pageRef, &state, OnResult);
-        WKPageGetContentsAsMHTMLData(pageRef, &state, OnResult);
-        WKPageGetSelectionAsWebArchiveData(pageRef, &state, OnResult);
-        Require(state.callCount == 0);
+        {
+            CallbackState state{};
+            WKPageGetContentsAsMHTMLData(pageRef, &state, OnResult);
+            WKPageGetContentsAsMHTMLData(pageRef, nullptr, nullptr);
+            RunLoopOnce();
+            Require(state.callCount == 0);
+        }
     }
 
     page->isClosed = false;
