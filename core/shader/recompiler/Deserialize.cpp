@@ -172,7 +172,9 @@ int main(int argc, char** argv) {
         const auto sharedVectors = GuestSharedVectorRegisters(request.context);
         translateOptions.sharedVectorBase = sharedVectors.base;
         translateOptions.sharedVectorCount = sharedVectors.count;
-        translateOptions.sharedMemoryBytes = request.context.compute.has_value() && static_cast<std::uint64_t>(request.context.compute->ldsSizeDwords) * 4u + 4u > request.target.maxWorkgroupSharedMemoryBytes ? request.context.compute->ldsSizeDwords * 4u : 0u;
+        const auto lockBytes = request.context.compute.has_value() && request.target.sharedInt64Atomics && request.target.spirvVersion >= 0x00010400u && request.context.compute->ldsSizeDwords >= 2u ? 0u : 4u;
+        const auto scratchBytes = request.context.compute.has_value() && request.context.compute->scratchDwords != 0u ? 4u : 0u;
+        translateOptions.sharedMemoryBytes = request.context.compute.has_value() && static_cast<std::uint64_t>(request.context.compute->ldsSizeDwords) * 4u + lockBytes + scratchBytes > request.target.maxWorkgroupSharedMemoryBytes ? request.context.compute->ldsSizeDwords * 4u : 0u;
         translateOptions.inputInfo = inputInfo;
         if (!request.context.liftedOffsets.empty() && stageKind != ShaderStageKind::Compute) throw LiftedOffsetError("only a compute program lifts load offsets");
         translateOptions.liftedOffsets = request.context.liftedOffsets;

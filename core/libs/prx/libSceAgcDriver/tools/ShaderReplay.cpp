@@ -118,10 +118,13 @@ bool g_shaderFma = false;
 bool g_f16HostNans = false;
 bool g_spannedShuffleThroughMemory = false;
 bool g_twoLaneSpanReadInline = false;
+bool g_inlineNanRepairs = false;
 bool g_shaderInt16 = false;
 bool g_code = false;
 bool g_float16WidenNans = false;
 bool g_float16NarrowNans = false;
+bool g_unpreservedF16F64Denorms = false;
+bool g_coupledF16F64Denorms = false;
 
 bool OutputSpirv(const std::filesystem::path& path, std::span<const std::uint32_t> spirv) {
     if (g_spirv) {
@@ -167,6 +170,7 @@ bool Replay(const std::filesystem::path& path) {
     if (g_f16HostNans) request.request.target.float16HostNans = true;
     if (g_spannedShuffleThroughMemory) request.request.target.spannedShuffleThroughMemory = true;
     if (g_twoLaneSpanReadInline) request.request.target.twoLaneSpanReadInline = true;
+    if (g_inlineNanRepairs) request.request.target.inlineNanRepairs = true;
     if (g_shaderFma) {
         request.supportedCapabilities.push_back(spv::CapabilityFMAKHR);
         request.supportedExtensions.push_back("SPV_KHR_fma");
@@ -179,6 +183,11 @@ bool Replay(const std::filesystem::path& path) {
     }
     if (g_float16WidenNans) request.request.target.float16WidenNans = true;
     if (g_float16NarrowNans) request.request.target.float16NarrowNans = true;
+    if (g_unpreservedF16F64Denorms || g_coupledF16F64Denorms) {
+        request.request.target.float16DenormPreserve = g_coupledF16F64Denorms;
+        request.request.target.float64DenormPreserve = g_coupledF16F64Denorms;
+        request.request.target.coupledF16F64Denorms = g_coupledF16F64Denorms;
+    }
     std::printf("%s: %zu code words, %zu user data, %zu memory regions, wave%u\n", Display(path).c_str(), request.request.shader.code.size(), request.request.context.userData.size(), request.request.context.memory.size(), request.request.context.waveSize);
     if (request.request.context.compute.has_value()) {
         const auto& compute = *request.request.context.compute;
@@ -353,7 +362,7 @@ int main(int argc, char** argv) {
         arguments.push_back(std::move(argument));
     }
     if (arguments.size() < 2) {
-        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--spanned-shuffle-memory] [--two-lane-span-read-inline] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare\n");
+        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--spanned-shuffle-memory] [--two-lane-span-read-inline] [--inline-nan-repairs] [--unpreserved-f16-f64-denorms | --coupled-f16-f64-denorms] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare\n");
         return 2;
     }
     int failures = 0;
@@ -423,6 +432,14 @@ int main(int argc, char** argv) {
             g_float16NarrowNans = true;
             continue;
         }
+        if (arguments[i] == "--unpreserved-f16-f64-denorms") {
+            g_unpreservedF16F64Denorms = true;
+            continue;
+        }
+        if (arguments[i] == "--coupled-f16-f64-denorms") {
+            g_coupledF16F64Denorms = true;
+            continue;
+        }
         if (arguments[i] == "--f16-host-nans") {
             g_f16HostNans = true;
             continue;
@@ -433,6 +450,10 @@ int main(int argc, char** argv) {
         }
         if (arguments[i] == "--two-lane-span-read-inline") {
             g_twoLaneSpanReadInline = true;
+            continue;
+        }
+        if (arguments[i] == "--inline-nan-repairs") {
+            g_inlineNanRepairs = true;
             continue;
         }
         if (arguments[i] == "--mem") {
