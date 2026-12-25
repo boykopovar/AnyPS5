@@ -1006,6 +1006,17 @@ VkBlendFactor alphaFactorWithOpaqueDestination(VkBlendFactor factor) {
     }
 }
 
+VkBlendFactor alphaFactorOnRedChannel(VkBlendFactor factor) {
+    switch (factor) {
+        case VK_BLEND_FACTOR_DST_ALPHA: return VK_BLEND_FACTOR_DST_COLOR;
+        case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+        case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE: return VK_BLEND_FACTOR_ONE;
+        case VK_BLEND_FACTOR_CONSTANT_COLOR: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+        case VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+        default: return factor;
+    }
+}
+
 bool secondSource(VkBlendFactor factor) {
     return factor == VK_BLEND_FACTOR_SRC1_COLOR || factor == VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR || factor == VK_BLEND_FACTOR_SRC1_ALPHA || factor == VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
 }
@@ -2291,16 +2302,16 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 state.srcAlphaBlendFactor = blendFactor(alpha & 0x1fu);
                 state.dstAlphaBlendFactor = blendFactor((alpha >> 8u) & 0x1fu);
                 state.alphaBlendOp = blendOp((alpha >> 5u) & 7u);
-                if ((mapping & 3u) == 3u) {
-                    state.srcColorBlendFactor = state.srcAlphaBlendFactor;
-                    state.dstColorBlendFactor = state.dstAlphaBlendFactor;
-                    state.colorBlendOp = state.alphaBlendOp;
-                }
                 if (opaqueDestination) {
                     state.srcColorBlendFactor = colorFactorWithOpaqueDestination(state.srcColorBlendFactor);
                     state.dstColorBlendFactor = colorFactorWithOpaqueDestination(state.dstColorBlendFactor);
                     state.srcAlphaBlendFactor = alphaFactorWithOpaqueDestination(state.srcAlphaBlendFactor);
                     state.dstAlphaBlendFactor = alphaFactorWithOpaqueDestination(state.dstAlphaBlendFactor);
+                }
+                if ((mapping & 3u) == 3u) {
+                    state.srcColorBlendFactor = alphaFactorOnRedChannel(state.srcAlphaBlendFactor);
+                    state.dstColorBlendFactor = alphaFactorOnRedChannel(state.dstAlphaBlendFactor);
+                    state.colorBlendOp = state.alphaBlendOp;
                 }
                 const auto constantAlpha = [](VkBlendFactor factor) { return factor == VK_BLEND_FACTOR_CONSTANT_ALPHA || factor == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA; };
                 const auto anyConstant = [&](VkBlendFactor factor) { return constantAlpha(factor) || factor == VK_BLEND_FACTOR_CONSTANT_COLOR || factor == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR; };
@@ -2313,8 +2324,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             if (!reversed && mapping != 0xecu && state.colorBlendOp != VK_BLEND_OP_MIN && state.colorBlendOp != VK_BLEND_OP_MAX && (constantColor(state.srcColorBlendFactor) || constantColor(state.dstColorBlendFactor))) {
                 for (std::uint32_t i = 0; i < 3; ++i) {
                     if ((state.colorWriteMask & (1u << i)) == 0) continue;
-                    const std::uint32_t sourceChannel = (mapping == 0xe4u || mapping == 0xc6u) ? ((mapping >> (2u * i)) & 3u) : i;
-                    recordBlendConstant(i, readFloat(cx, 0x105 + sourceChannel));
+                    recordBlendConstant(i, readFloat(cx, 0x105 + ((mapping >> (2u * i)) & 3u)));
                 }
             }
             if (mapping == 0xecu) {
@@ -2537,6 +2547,7 @@ std::vector<ShaderRecompiler::TargetMerge> ExportTargetMerges(const State& state
     for (const auto& color : state.colors) {
         if (color.partialWriteMask == 0) continue;
         Require(color.exportIndex < 8u && color.samples <= 8u, "a merged color target needs an MRT slot below 8 and at most 8 samples");
+        Require(color.gcnBaseSwizzle == 0u, "merging shader output into a PS4 color target with a pipe or bank swizzle in its base address is not implemented");
         Require(std::ranges::none_of(state.colors, [&](const ColorTarget& other) { return &other != &color && other.partialWriteMask != 0 && other.address < color.address + color.bytes && color.address < other.address + other.bytes; }), "two merged color targets of one draw share memory");
         auto& merge = merges.emplace_back();
         Require(color.samples == 1u || state.perSampleShading, "a merged multisampled color target needs per-sample shading");
@@ -2742,15 +2753,22 @@ ColorTarget DecodeGcnColorBuffer(const Registers& cx, std::uint32_t slot) {
     Require(!thick || (info & 0x6000u) == 0u, "a fast-cleared or compressed PS4 thick color target (CMASK or FMASK) is not implemented");
     const bool macroTiled = IsGcnMacroTiled(ColorTextureTileMode(color.tileMode));
     Require(slice == 0 || !macroTiled || color.samples == 1u, "GCN multisampled color views of a later slice of a 2D-tiled array are not implemented");
-    if (macroTiled) color.pipeBankXor = GcnLayerBankXor(GcnTiling(ColorTextureTileMode(color.tileMode), color.elementBytes), slice);
+    auto base = static_cast<std::uint64_t>(read(cx, 0x318 + stride)) << 8u;
+    if (macroTiled) {
+        const auto geometry = GcnTiling(ColorTextureTileMode(color.tileMode), color.elementBytes);
+        color.gcnBaseSwizzle = GcnBaseSwizzle(geometry, base);
+        Require(color.gcnBaseSwizzle == 0u || color.samples == 1u, "a multisampled PS4 color target with a pipe or bank swizzle in its base address is not implemented");
+        base -= color.gcnBaseSwizzle;
+        color.pipeBankXor = GcnLayerBankXor(geometry, slice, color.gcnBaseSwizzle);
+    }
     color.mipCount = 1;
     const ColorTargetLayout layout(color.extent.width, color.extent.height, color.tileMode, color.elementBytes, color.pipeBankXor);
     Require(layout.Bytes() == static_cast<std::size_t>(pitch) * color.extent.height * color.elementBytes, "PS4 color target pitch or slice is not padded the way its tile mode pads them");
-    color.surfaceAddress = (static_cast<std::uint64_t>(read(cx, 0x318 + stride)) << 8u) + (linearGeneral ? view & 0xffu : static_cast<std::uint64_t>(slice) * layout.Bytes() * fragments);
+    color.surfaceAddress = base + (linearGeneral ? view & 0xffu : static_cast<std::uint64_t>(slice) * layout.Bytes() * fragments);
     color.address = color.surfaceAddress;
     color.bytes = layout.Bytes();
     if (layered && !thick) {
-        color.arrayAddress = static_cast<std::uint64_t>(read(cx, 0x318 + stride)) << 8u;
+        color.arrayAddress = base;
         color.arraySlice = slice;
         color.arrayLastSlice = lastSlice;
         color.layers = lastSlice + 1u - slice;
@@ -2807,7 +2825,7 @@ GuestTextureResource ArraySurfaceForTarget(const ColorTarget& color) {
     surface.height = color.surfaceExtent.height;
     surface.depthOrLastArray = color.arrayLastSlice;
     surface.dimension = TextureDimension::k2DArray;
-    if (ColorTileModeIsGcn(color.tileMode)) surface.pipeBankXor = 0;
+    if (ColorTileModeIsGcn(color.tileMode)) surface.pipeBankXor = color.gcnBaseSwizzle;
     return surface;
 }
 

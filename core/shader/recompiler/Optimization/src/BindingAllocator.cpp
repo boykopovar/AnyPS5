@@ -140,6 +140,7 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
         const std::uint32_t count = dynamic ? RuntimeAbi::StorageMipSlots : 1u;
         std::array<bool, ImageBindingCount> placed{};
         for (const auto& mode : ResourceMaterializer::RuntimeImageModes(info.images[i])) {
+            if (ResourceMaterializer::DescriptorOnlyQuery(mode)) continue;
             const auto group = ImageBindingIndex(DescriptorBindingForImage(mode));
             if (placed.at(group)) continue;
             placed[group] = true;
