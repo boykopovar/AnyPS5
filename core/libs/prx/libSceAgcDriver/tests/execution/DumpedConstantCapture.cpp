@@ -235,8 +235,10 @@ int CpuWriteAfterTheDumpIsRead() {
 int main() {
 #ifdef _WIN32
     _putenv_s("APS5_PIPELINED_DRAWS", "0");
+    _putenv_s("APS5_LABEL_FLUSH_US", "60000000");
 #else
     setenv("APS5_PIPELINED_DRAWS", "0", 1);
+    setenv("APS5_LABEL_FLUSH_US", "60000000", 1);
 #endif
     try {
         {

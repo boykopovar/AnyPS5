@@ -5,6 +5,7 @@
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
 #include "SpirvBackend/SpirvFlowEmitter.hpp"
 #include "SpirvBackend/SpirvBda.hpp"
+#include "SpirvBackend/SpirvMemory/SpirvBufferAccess.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvFormatConvert.hpp"
 #include <cmath>
 #include <spirv/unified1/GLSL.std.450.h>
@@ -162,6 +163,16 @@ std::uint32_t EmitSampleOffset(SpirvEmitterState& state) {
     return offset;
 }
 
+std::uint32_t KeepRasterizedBarycentric(SpirvEmitterState& state, std::uint32_t value) {
+    const auto fragCoordW = state.module.AllocateId();
+    state.module.AddFunction(spv::OpBitcast, TypeF32(state), fragCoordW, EmitBuiltinU32(state, StageInputKind::FragCoord, 3u));
+    const auto rasterized = state.module.AllocateId();
+    state.module.AddFunction(spv::OpFOrdGreaterThan, TypeBool(state), rasterized, fragCoordW, ConstantF32Value(state, 0.0f));
+    const auto kept = state.module.AllocateId();
+    state.module.AddFunction(spv::OpSelect, TypeF32(state), kept, rasterized, value, ConstantF32Value(state, 0.0f));
+    return kept;
+}
+
 std::uint32_t EmitOffsetBarycentricU32(SpirvEmitterState& state, StageInputKind kind, std::uint32_t component) {
     const bool smoothOffset = kind == StageInputKind::BaryCoordSmoothCenter || kind == StageInputKind::BaryCoordSmoothSample;
     const auto variable = smoothOffset && state.barycentricReciprocalWVariable != 0u
@@ -178,8 +189,9 @@ std::uint32_t EmitOffsetBarycentricU32(SpirvEmitterState& state, StageInputKind 
     const auto offset = center ? InterpolationOffset(state, 0u) : EmitSampleOffset(state);
     const auto weights = state.module.AllocateId();
     state.module.AddFunction(spv::OpExtInst, TypeF32Vector(state, 3u), weights, GlslStd450(state), GLSLstd450InterpolateAtOffset, variable, offset);
-    const auto weight = state.module.AllocateId();
+    auto weight = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeExtract, TypeF32(state), weight, weights, component + 1u);
+    if (state.program.Metadata().barycentricBuiltinsReadFragCoord) weight = KeepRasterizedBarycentric(state, weight);
     if (smoothOffset && state.barycentricReciprocalWVariable != 0u) {
         std::array<std::uint32_t, 3> components{};
         for (std::uint32_t index = 0; index < components.size(); ++index) {
@@ -213,7 +225,7 @@ std::uint32_t EmitBuiltinU32(SpirvEmitterState& state, StageInputKind kind, std:
     if (kind == StageInputKind::LayerExported) {
         return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::LayerExported, 0u);
     }
-    if ((state.laneCount == 2 || state.spannedWave) && (kind == StageInputKind::LocalInvocationId || kind == StageInputKind::GlobalInvocationId)) {
+    if ((state.laneCount == 2 || state.spannedWave || state.wholeWaveWorkgroup) && (kind == StageInputKind::LocalInvocationId || kind == StageInputKind::GlobalInvocationId)) {
         const auto* workgroup = ShaderWorkgroupInputFor(state);
         if (workgroup == nullptr) {
             throw std::runtime_error("workgroup input info is missing for a local/global invocation builtin");
@@ -315,17 +327,9 @@ std::uint32_t EmitBuiltinU32(SpirvEmitterState& state, StageInputKind kind, std:
         const auto bits = state.module.AllocateId();
         state.module.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassInput, TypeF32(state)), pointer, variable, ConstantU32(state, component + 1u));
         state.module.AddFunction(spv::OpLoad, TypeF32(state), value, pointer);
-        if (kind == StageInputKind::BaryCoordSmooth && state.program.Metadata().barycentricBuiltinsUnnormalized) {
-            const auto fragCoordW = state.module.AllocateId();
-            state.module.AddFunction(spv::OpBitcast, TypeF32(state), fragCoordW, EmitBuiltinU32(state, StageInputKind::FragCoord, 3u));
-            const auto rasterized = state.module.AllocateId();
-            state.module.AddFunction(spv::OpFOrdGreaterThan, TypeBool(state), rasterized, fragCoordW, ConstantF32Value(state, 0.0f));
-            const auto kept = state.module.AllocateId();
-            state.module.AddFunction(spv::OpSelect, TypeF32(state), kept, rasterized, value, ConstantF32Value(state, 0.0f));
-            state.module.AddFunction(spv::OpBitcast, TypeU32(state), bits, kept);
-            return bits;
-        }
-        state.module.AddFunction(spv::OpBitcast, TypeU32(state), bits, value);
+        const bool unnormalized = kind == StageInputKind::BaryCoordSmooth && state.program.Metadata().barycentricBuiltinsUnnormalized;
+        const auto kept = unnormalized || state.program.Metadata().barycentricBuiltinsReadFragCoord ? KeepRasterizedBarycentric(state, value) : value;
+        state.module.AddFunction(spv::OpBitcast, TypeU32(state), bits, kept);
         return bits;
     }
     return EmitInputComponentU32(state, kind, component);
@@ -2051,9 +2055,7 @@ void EmitProgram(SpirvEmitterState& state) {
         const auto* workgroup = ShaderWorkgroupInput(state);
         if (workgroup == nullptr) FailEmit("ordered shared atomic needs a compute workgroup");
         orderedScratchDwords = OrderedLdsScratchDwords(*workgroup, program.WaveSize(), state.hostSubgroupSize, state.laneCount, state.requirements.computeDerivatives, state.spannedWave, true, program.Resources().stage);
-        const auto array = state.module.Type(spv::OpTypeArray, TypeU32(state), ConstantU32(state, orderedScratchDwords));
-        state.condxchgScratchVariable = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassWorkgroup, array), spv::StorageClassWorkgroup);
-        state.module.AddName(state.condxchgScratchVariable, "condxchg_order");
+        state.condxchgScratchVariable = DefineWorkgroupU32Array(state, "condxchg_order", orderedScratchDwords);
     }
     DefineGetBdaPointer(state);
     DefineBindlessFunctions(state);
@@ -2156,8 +2158,7 @@ void EmitProgram(SpirvEmitterState& state) {
             state.module.AddFunction(spv::OpLoopMerge, merge, cont, spv::LoopControlMaskNone);
             state.module.AddFunction(spv::OpBranchConditional, more, body, merge);
             EmitLabel(state, body);
-            const auto pointer = state.module.AllocateId();
-            state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, state.condxchgScratchVariable, index);
+            const auto pointer = EmitWorkgroupU32ElementPointer(state, state.condxchgScratchVariable, index);
             state.module.AddFunction(spv::OpStore, pointer, ConstantU32(state, 0u));
             state.module.AddFunction(spv::OpBranch, cont);
             EmitLabel(state, cont);
