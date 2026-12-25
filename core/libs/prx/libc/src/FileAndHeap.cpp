@@ -1022,7 +1022,7 @@ void DetachFileStreamAliasesForNative_nid_no_patch(FileStream* source, std::FILE
 void ReleaseFileStreamAliasPushbackBuffers_nid_no_patch(FileStream* source, std::FILE* native) {
     std::lock_guard<std::recursive_mutex> lock(FileStreamRegistryMutex_nid_no_patch());
     for (FileStream* cur = FileStreamRegistryHead_nid_no_patch(); cur != nullptr; cur = cur->_nextStream_nid_no_patch) {
-        if (cur == source || !cur->pushbackBuffer || cur->RawHandle_nid_no_patch() != native) continue;
+        if (cur == source || cur->RawHandle_nid_no_patch() != native) continue;
         ::_lock_file(native);
         cur->ReleasePushbackBuffer(native);
         ::_unlock_file(native);
@@ -1455,6 +1455,7 @@ int APS5_VABI fseeko_nid_postfix(FileStream* stream, std::int64_t offset, int or
     const SeekLock lock(stream);
     if (!ResolveSeekTarget(stream, offset, origin)) return -1;
 #ifdef _WIN32
+    if (!WritingStream(native)) stream->DropPushbackBuffer();
     const int result = _fseeki64(native, offset, origin);
 #else
     static_assert(sizeof(off_t) == 8);

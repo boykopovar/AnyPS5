@@ -1032,6 +1032,7 @@ int File::DuplicateFrom(int fd, int start) {
     const int duplicate = ::fcntl(fd, F_DUPFD, start);
     if (duplicate < 0) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
     DuplicateKsemDescriptor(fd, duplicate);
+    DuplicateMessageQueueDescriptor(fd, duplicate);
     File::DuplicateDirectoryDescriptor(fd, duplicate);
     if (File::IsRandomDevice(fd)) File::RememberRandomDevice(duplicate, fd);
     if (File::IsNullDevice(fd)) File::RememberNullDevice(duplicate);
@@ -1333,6 +1334,7 @@ int APS5_VABI dup_nid_postfix(int d) {
 #endif
     if (duplicate < 0) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
     DuplicateKsemDescriptor(d, duplicate);
+    DuplicateMessageQueueDescriptor(d, duplicate);
     File::DuplicateDirectoryDescriptor(d, duplicate);
     if (File::IsRandomDevice(d)) File::RememberRandomDevice(duplicate, d);
     if (File::IsNullDevice(d)) File::RememberNullDevice(duplicate);
@@ -1394,6 +1396,7 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     File::ShareDescriptor(from, to);
     DuplicateJitSharedMemory(from, to);
     DuplicateKsemDescriptor(from, to);
+    DuplicateMessageQueueDescriptor(from, to);
     return to;
 #else
     if (from == to) {
@@ -1414,6 +1417,7 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     File::ShareDescriptor(from, to);
     DuplicateJitSharedMemory(from, to);
     DuplicateKsemDescriptor(from, to);
+    DuplicateMessageQueueDescriptor(from, to);
     return result;
 #endif
 }

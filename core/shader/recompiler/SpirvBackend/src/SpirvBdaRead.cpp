@@ -45,6 +45,12 @@ bool BdaCoherent(const SpirvEmitterState& state, const IrValue& inst) {
            (state.requirements.coherentAddresses || state.requirements.coherentBuffers);
 }
 
+bool BdaCoherentAccesses(const SpirvEmitterState& state) {
+    const auto& memory = state.program.Resources().memoryInfo;
+    if (std::any_of(memory.begin(), memory.end(), [](const MemoryInfo& info) { return info.coherent; })) return true;
+    return state.program.Metadata().invalidatesCaches && (state.requirements.coherentAddresses || state.requirements.coherentBuffers);
+}
+
 std::uint32_t BdaAccessMask(bool coherent) {
     return spv::MemoryAccessAlignedMask | (coherent ? spv::MemoryAccessVolatileMask : 0u);
 }
@@ -299,8 +305,7 @@ void DefineBdaDwordReadFunctions(SpirvEmitterState& state) {
     const auto u64 = TypeScalarU64(state);
     const auto pair = TypeU32Vector(state, 2);
     const auto type = state.module.Type(spv::OpTypeFunction, pair, u64, u32);
-    const auto& memory = state.program.Resources().memoryInfo;
-    const bool coherentAccesses = std::any_of(memory.begin(), memory.end(), [](const MemoryInfo& info) { return info.coherent; });
+    const bool coherentAccesses = BdaCoherentAccesses(state);
     const bool stops = state.bdaStopsInvocations;
     const bool masksWrites = state.bdaFaultMasksWrites;
     const bool reportsFault = stops || masksWrites;
@@ -362,8 +367,7 @@ void DefineBdaDwordReadFunctions(SpirvEmitterState& state) {
 
 void DefineBdaSpanReadFunctions(SpirvEmitterState& state) {
     if (state.bdaProbeFunction == 0) return;
-    const auto& memory = state.program.Resources().memoryInfo;
-    const bool coherentAccesses = std::any_of(memory.begin(), memory.end(), [](const MemoryInfo& info) { return info.coherent; });
+    const bool coherentAccesses = BdaCoherentAccesses(state);
     const bool stops = state.bdaStopsInvocations;
     const bool masksWrites = state.bdaFaultMasksWrites;
     const bool reportsFault = stops || masksWrites;
@@ -715,8 +719,7 @@ void DefineBdaByteWriteFunctions(SpirvEmitterState& state) {
     const auto byteType = state.module.Type(spv::OpTypeInt, 8u, 0u);
     const auto bytePointer = TypePointer(state, spv::StorageClassPhysicalStorageBuffer, byteType);
     const auto type = state.module.Type(spv::OpTypeFunction, voidType, u64, u32, u32, u32);
-    const auto& memory = state.program.Resources().memoryInfo;
-    const bool coherentAccesses = std::any_of(memory.begin(), memory.end(), [](const MemoryInfo& info) { return info.coherent; });
+    const bool coherentAccesses = BdaCoherentAccesses(state);
     for (const bool coherent : {false, true}) {
         if (coherent && !coherentAccesses) continue;
         const auto function = state.module.AllocateId();

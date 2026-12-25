@@ -473,9 +473,7 @@ std::uint64_t APS5_VABI sceKernelGetProcessTime() {
 }
 
 std::uint64_t APS5_VABI sceKernelGetProcessTimeCounter() {
-    const std::uint64_t nanos = GetMonotonicNanos() - GetStartNanos();
-    const std::uint64_t frequency = sceKernelGetTscFrequency();
-    return nanos / 1000000000ULL * frequency + nanos % 1000000000ULL * frequency / 1000000000ULL;
+    return TicksFromNanos(GetMonotonicNanos() - GetStartNanos(), sceKernelGetTscFrequency());
 }
 
 std::uint64_t APS5_VABI sceKernelGetProcessTimeCounterFrequency() {

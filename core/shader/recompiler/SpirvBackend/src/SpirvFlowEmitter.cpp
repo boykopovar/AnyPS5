@@ -1425,7 +1425,7 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
     std::unordered_map<const IrValue*, std::vector<const IrValue*>> regions;
     std::unordered_set<const IrValue*> grouped;
     const auto* info = BlockInfoFor(state.program, block);
-    if (state.laneCount == 1u && !state.continueTarget && info != nullptr && !info->terminator.loopHeader) {
+    if (state.laneCount == 1u && !state.inlineNanRepairs && !state.continueTarget && info != nullptr && !info->terminator.loopHeader) {
         std::vector<const IrValue*> region;
         const auto finish = [&] {
             if (region.size() > 1u) {
@@ -1685,7 +1685,7 @@ std::uint32_t EmitNanPropagateF32(SpirvValueEmitContext& ctx, const IrValue& ins
     bool anySource = false;
     for (std::uint32_t index = 0; index < count; ++index) anySource = anySource || mayBeNan(index);
     const auto bits = Unary(state, spv::OpBitcast, u32, result);
-    const auto resultNan = isNan(bits);
+    const auto resultNan = state.inlineNanRepairs ? EmitFPIsNan32(state, result) : isNan(bits);
     const auto defaultNan = ConstantU32(state, 0xffc00000u);
     if (!anySource) return Unary(state, spv::OpBitcast, TypeF32(state), Select(state, u32, resultNan, defaultNan, bits));
     const auto classifySource = [&](std::uint32_t index) -> F32NanSource& {
@@ -1706,6 +1706,7 @@ std::uint32_t EmitNanPropagateF32(SpirvValueEmitContext& ctx, const IrValue& ins
     for (auto index = count; index-- > 0u;) {
         if (!mayBeNan(index) || repeatsEarlier(index)) continue;
         auto& source = classifySource(index);
+        if (state.inlineNanRepairs && source.nan == 0u && !inst.Argument(3u + index)->Resolve()->HasImmediate()) source.nan = EmitFPIsNan32(state, sources[index]);
         auto selected = EmitF32NanPredicate(state, source);
         if (guardedAddend && index == 2u) selected = Binary(state, spv::OpLogicalAnd, boolean, selected, Unary(state, spv::OpLogicalNot, boolean, invalid));
         propagated = selected == source.nan && propagated == defaultNan ? EmitF32NanDefaultPayload(state, source)

@@ -4,6 +4,8 @@ import {keyNames} from './keys.js';
 export const settings = [
     {name: 'LeftStickDeadzone', kind: 'percent', minimum: 0, maximum: 90, builtin: '0'},
     {name: 'RightStickDeadzone', kind: 'percent', minimum: 0, maximum: 90, builtin: '0'},
+    {name: 'LeftStickSaturation', minimum: 50, maximum: 100, builtin: '100'},
+    {name: 'RightStickSaturation', minimum: 50, maximum: 100, builtin: '100'},
     {name: 'MouseSensitivity', minimum: 0, minimumExclusive: true, maximum: 10, builtin: '1'},
     {name: 'MouseVerticalScale', minimum: 0.1, maximum: 10, builtin: '1'},
     {name: 'MouseCurve', minimum: 0.2, maximum: 5, builtin: '1'},

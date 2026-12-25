@@ -111,7 +111,7 @@ VkPolygonMode decodePolygonMode(const Registers& cx, std::uint32_t raster, const
     const auto type = frontDrawn ? front : back;
     if (type == 2) return VK_POLYGON_MODE_FILL;
     if (state.rectList) throw std::runtime_error("AGC graphics: " + zeroMessage(0x205, raster, "a point or line polygon mode on a rect list"));
-    if ((raster & 0x3800u) != 0 && (type != 1 || RasterPrimitiveOf(state) != ShaderRecompiler::RasterPrimitive::Triangle)) {
+    if ((raster & 0x3800u) != 0 && RasterPrimitiveOf(state) != ShaderRecompiler::RasterPrimitive::Triangle) {
         throw std::runtime_error("AGC graphics: " + zeroMessage(0x205, raster, "depth bias with a point or line polygon mode"));
     }
     if (type == 1) {
@@ -1002,6 +1002,17 @@ VkBlendFactor alphaFactorWithOpaqueDestination(VkBlendFactor factor) {
     switch (factor) {
         case VK_BLEND_FACTOR_DST_ALPHA: case VK_BLEND_FACTOR_DST_COLOR: return VK_BLEND_FACTOR_ONE;
         case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA: case VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR: return VK_BLEND_FACTOR_ZERO;
+        default: return factor;
+    }
+}
+
+VkBlendFactor alphaFactorOnRedChannel(VkBlendFactor factor) {
+    switch (factor) {
+        case VK_BLEND_FACTOR_DST_ALPHA: return VK_BLEND_FACTOR_DST_COLOR;
+        case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+        case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE: return VK_BLEND_FACTOR_ONE;
+        case VK_BLEND_FACTOR_CONSTANT_COLOR: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+        case VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
         default: return factor;
     }
 }
@@ -2180,8 +2191,9 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         result.depthBias = false;
         result.depthBiasPerFace = false;
     }
-    if (result.polygonMode == VK_POLYGON_MODE_LINE && result.depthBiasPerFace) {
-        throw std::runtime_error("AGC graphics: " + zeroMessage(0x205, raster, "per-face depth bias in line polygon mode"));
+    if (result.polygonMode != VK_POLYGON_MODE_FILL && result.depthBiasPerFace) {
+        const auto* mode = result.polygonMode == VK_POLYGON_MODE_LINE ? "per-face depth bias in line polygon mode" : "per-face depth bias in point polygon mode";
+        throw std::runtime_error("AGC graphics: " + zeroMessage(0x205, raster, mode));
     }
     APS5_LOG_OUT_DEBUG("Viewport x=%f y=%f w=%f h=%f minDepth=%f maxDepth=%f", result.viewport.x, result.viewport.y, result.viewport.width, result.viewport.height, result.viewport.minDepth, result.viewport.maxDepth);
     result.scissor = {{0, 0}, result.renderExtent};
@@ -2291,16 +2303,16 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 state.srcAlphaBlendFactor = blendFactor(alpha & 0x1fu);
                 state.dstAlphaBlendFactor = blendFactor((alpha >> 8u) & 0x1fu);
                 state.alphaBlendOp = blendOp((alpha >> 5u) & 7u);
-                if ((mapping & 3u) == 3u) {
-                    state.srcColorBlendFactor = state.srcAlphaBlendFactor;
-                    state.dstColorBlendFactor = state.dstAlphaBlendFactor;
-                    state.colorBlendOp = state.alphaBlendOp;
-                }
                 if (opaqueDestination) {
                     state.srcColorBlendFactor = colorFactorWithOpaqueDestination(state.srcColorBlendFactor);
                     state.dstColorBlendFactor = colorFactorWithOpaqueDestination(state.dstColorBlendFactor);
                     state.srcAlphaBlendFactor = alphaFactorWithOpaqueDestination(state.srcAlphaBlendFactor);
                     state.dstAlphaBlendFactor = alphaFactorWithOpaqueDestination(state.dstAlphaBlendFactor);
+                }
+                if ((mapping & 3u) == 3u) {
+                    state.srcColorBlendFactor = alphaFactorOnRedChannel(state.srcAlphaBlendFactor);
+                    state.dstColorBlendFactor = alphaFactorOnRedChannel(state.dstAlphaBlendFactor);
+                    state.colorBlendOp = state.alphaBlendOp;
                 }
                 const auto constantAlpha = [](VkBlendFactor factor) { return factor == VK_BLEND_FACTOR_CONSTANT_ALPHA || factor == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA; };
                 const auto anyConstant = [&](VkBlendFactor factor) { return constantAlpha(factor) || factor == VK_BLEND_FACTOR_CONSTANT_COLOR || factor == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR; };
@@ -2313,8 +2325,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             if (!reversed && mapping != 0xecu && state.colorBlendOp != VK_BLEND_OP_MIN && state.colorBlendOp != VK_BLEND_OP_MAX && (constantColor(state.srcColorBlendFactor) || constantColor(state.dstColorBlendFactor))) {
                 for (std::uint32_t i = 0; i < 3; ++i) {
                     if ((state.colorWriteMask & (1u << i)) == 0) continue;
-                    const std::uint32_t sourceChannel = (mapping == 0xe4u || mapping == 0xc6u) ? ((mapping >> (2u * i)) & 3u) : i;
-                    recordBlendConstant(i, readFloat(cx, 0x105 + sourceChannel));
+                    recordBlendConstant(i, readFloat(cx, 0x105 + ((mapping >> (2u * i)) & 3u)));
                 }
             }
             if (mapping == 0xecu) {

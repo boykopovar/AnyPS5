@@ -286,6 +286,7 @@ int APS5_VABI kmq_open_nid_postfix(const char* path, int flags, unsigned int mod
     }
     const int descriptor = ReserveDescriptor();
     if (descriptor < 0) return Fail(errno == ENFILE ? GuestEnfile : GuestEmfile);
+    RecordMessageQueueDescriptor_nid_no_patch(descriptor);
     if (!exists) g_queues.emplace(found, std::string(name), queue);
     auto open = std::make_shared<Open>();
     open->queue = std::move(queue);
