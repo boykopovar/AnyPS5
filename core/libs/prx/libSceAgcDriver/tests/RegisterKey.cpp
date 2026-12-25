@@ -175,6 +175,9 @@ void testDecodeComparison() {
     differs([](Graphics::State& state) { state.depth->clearDepth = 1.0f; }, "two decodes that differ in the depth clear value compared equal");
     differs([](Graphics::State& state) { state.stencilBack.reference = 1; }, "two decodes that differ in the stencil reference compared equal");
     differs([](Graphics::State& state) { state.colors.front().mip = 1; }, "two decodes that differ in the color target's mip level compared equal");
+    differs([](Graphics::State& state) { state.colors.front().cmaskSlice = 1; }, "two decodes that differ in the color target's CMASK slice compared equal");
+    differs([](Graphics::State& state) { state.colors.front().cmaskSliceBytes = 256; }, "two decodes that differ in the size of the color target's CMASK slice compared equal");
+    differs([](Graphics::State& state) { state.depthBiasUnits = Graphics::DepthBiasUnits::Float; }, "two decodes that differ in the units of the depth bias compared equal");
     differs([](Graphics::State& state) { state.pointSize = 4.0f; }, "two decodes that differ in the point size compared equal");
     differs([](Graphics::State& state) { state.renderLayers = 2; }, "two decodes that differ in the layer count compared equal");
 }
