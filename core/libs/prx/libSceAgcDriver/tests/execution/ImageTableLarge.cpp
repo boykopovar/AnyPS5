@@ -185,7 +185,8 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const
     };
     auto result = ShaderRecompiler::Recompile(request);
     const auto binding = std::find_if(result.bindings.begin(), result.bindings.end(), [](const ShaderRecompiler::DescriptorBinding& candidate) { return candidate.role == ShaderRecompiler::DescriptorRole::ImageTable; });
-    Require(binding != result.bindings.end() && binding->guestDescriptor.size() == static_cast<std::size_t>(Records) * 8u, "image table large: the shader does not bind the whole table");
+    if (result.bindlessHeap) Require(binding == result.bindings.end(), "image table large: the heap-lowered shader also binds an image table");
+    else Require(binding != result.bindings.end() && binding->guestDescriptor.size() == static_cast<std::size_t>(Records) * 8u, "image table large: the shader does not bind the whole table");
     return result;
 }
 
@@ -215,10 +216,16 @@ struct Step {
 Step Sample(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t record, const float* expected, const std::string& what) {
     const auto before = AgcDriver::Graphics::ImageTableReuses();
     double milliseconds = 0.0;
+    const char* lazy = std::getenv("APS5_BINDLESS_LAZY");
+    if (result.bindlessHeap && lazy != nullptr && std::string_view(lazy) == "1") {
+        device.BindlessPresentWait();
+        static_cast<void>(Dispatch(device, result, record, milliseconds));
+    }
     const auto red = Dispatch(device, result, record, milliseconds);
     const auto after = AgcDriver::Graphics::ImageTableReuses();
     Require(red == Row(expected), "image table large: " + what + " sampled the wrong texels");
     std::printf("image table large: %s: %.1f ms, %llu compared ahead, %llu used\n", what.c_str(), milliseconds, static_cast<unsigned long long>(after.precompared - before.precompared), static_cast<unsigned long long>(after.precompareUsed - before.precompareUsed));
+    if (result.bindlessHeap) Require(after.reused == before.reused && after.resolved == before.resolved, "image table large: " + what + " went through per-draw reuse on the heap");
     return {after.precompared - before.precompared, after.precompareUsed - before.precompareUsed};
 }
 
@@ -239,16 +246,17 @@ void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose) {
     const auto output = Buffer(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
     std::copy(output.begin(), output.end(), Srt.begin() + 8);
     const auto result = Compile(device, block);
+    const bool perDraw = !result.bindlessHeap;
 
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto first = Sample(device, result, 5, block.Texels(5), "the first dispatch over the table");
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto second = Sample(device, result, 9, block.Texels(9), "the same table in the next epoch");
     if (!parallel) Require(first.used == 0u && second.used == 0u, "image table large: a parallel compare was used with the switch off");
-    if (parallel && loose) Require(second.compared != 0u && second.used != 0u, "image table large: the next epoch's build over unwatched memory did not compare its entries ahead and use the results");
+    if (perDraw && parallel && loose) Require(second.compared != 0u && second.used != 0u, "image table large: the next epoch's build over unwatched memory did not compare its entries ahead and use the results");
 
     const auto again = Sample(device, result, 11, block.Texels(11), "the same table in the same epoch");
-    if (parallel && loose) Require(again.compared != 0u && again.used != 0u, "image table large: the same-epoch build over unwatched memory did not compare its entries ahead and use the results");
+    if (perDraw && parallel && loose) Require(again.compared != 0u && again.used != 0u, "image table large: the same-epoch build over unwatched memory did not compare its entries ahead and use the results");
 
     if (loose) {
         Fill(block, 21, 0.625f);
@@ -260,7 +268,7 @@ void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose) {
     Fill(block, 33, 0.75f);
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto written = Sample(device, result, 33, block.Texels(33), "an entry the CPU wrote since the last build");
-    if (parallel && loose) Require(written.used != 0u, "image table large: the build after a CPU write did not use its compares");
+    if (perDraw && parallel && loose) Require(written.used != 0u, "image table large: the build after a CPU write did not use its compares");
     Sample(device, result, 35, block.Texels(35), "the table again after the write");
 
     const std::uint32_t moved = Records;

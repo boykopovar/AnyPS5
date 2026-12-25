@@ -3186,7 +3186,7 @@ void RunPointerMaskTests(AgcDriver::VulkanDevice& device, PointerMask shape, boo
         });
         Table = kept;
         Require(HeapFaultReported(wrapped.lazyFirstLog + wrapped.log) && untouched(wrapped), name + ": a record pointer whose descriptor address wraps past the top of the address space published output or reported no fault:\n" + wrapped.log);
-        Require(wrapped.log.find("reason=" + std::to_string(static_cast<std::uint32_t>(ShaderRecompiler::BdaAbi::FaultReason::Overflow))) != std::string::npos, name + ": the heap did not report the wrapped descriptor address as an overflow:\n" + wrapped.log);
+        Require(wrapped.log.find("reason=" + std::to_string(static_cast<std::uint32_t>(ShaderRecompiler::BdaAbi::FaultReason::InvalidDescriptor))) != std::string::npos, name + ": the heap did not report the wrapped descriptor address as an invalid descriptor:\n" + wrapped.log);
         const auto unmapped = run([&] {
             for (std::uint32_t record = 0; record < 3u; ++record) {
                 Table[record * 4u + pointerWord] = 0u;
@@ -4745,7 +4745,8 @@ void RunRuntimeAddressTests(AgcDriver::VulkanDevice& device) {
     const auto wrapping = ~std::uint64_t{0} - 31u;
     static_cast<void>(RunRuntimePointer(device, 1, wrapping));
     const auto wrapped = RunRuntimePointer(device, 1, wrapping);
-    Require(wrapped.log.find("BDA access failed") != std::string::npos && wrapped.log.find("reason=" + std::to_string(static_cast<std::uint32_t>(ShaderRecompiler::BdaAbi::FaultReason::InvalidDescriptor))) != std::string::npos && wrapped.log.find("reason=" + std::to_string(static_cast<std::uint32_t>(ShaderRecompiler::BdaAbi::FaultReason::Unmapped))) == std::string::npos, "runtime image address: a pointer whose record offset wraps past 64 bits was read instead of rejected as an invalid descriptor:\n" + wrapped.log);
+    const auto wrappedLog = wrapped.lazyFirstLog + wrapped.log;
+    Require(wrappedLog.find("BDA access failed") != std::string::npos && wrappedLog.find("reason=" + std::to_string(static_cast<std::uint32_t>(ShaderRecompiler::BdaAbi::FaultReason::InvalidDescriptor))) != std::string::npos && wrappedLog.find("reason=" + std::to_string(static_cast<std::uint32_t>(ShaderRecompiler::BdaAbi::FaultReason::Unmapped))) == std::string::npos, "runtime image address: a pointer whose record offset wraps past 64 bits was read instead of rejected as an invalid descriptor:\n" + wrappedLog);
     Require(Zeros(wrapped), "runtime image address: a pointer whose record offset wraps past 64 bits did not sample zeros");
     expectBindlessTables = true;
     std::puts("runtime image address: T#s behind a runtime pointer are served through the miss ring");
