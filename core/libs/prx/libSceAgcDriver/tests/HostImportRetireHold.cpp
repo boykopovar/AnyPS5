@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #endif
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -497,6 +498,7 @@ void OlderLeaseDropsAnImportBeingUnmapped() {
     ClearHostImports(context.device);
     Heap leased;
     ActiveRecorder active;
+    std::atomic<bool> unmapped{false};
     std::thread unmap;
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -506,9 +508,15 @@ void OlderLeaseDropsAnImportBeingUnmapped() {
         auto mapped = std::make_unique<Heap>();
         const auto address = mapped->Address();
         ImportAtMap(context, *mapped);
-        Expect(HostImportCovers(context, address, RangeBytes), "the range mapped after the lease was not imported at map");
-        unmap = std::thread([heap = std::move(mapped)]() mutable { heap.reset(); });
-        while (!GuestAllocations::GuestAllocationsRetiring_nid_no_patch()) std::this_thread::yield();
+        const bool imported = HostImportCovers(context, address, RangeBytes);
+        Expect(imported, "the range mapped after the lease was not imported at map");
+        if (!imported) return;
+        unmap = std::thread([&unmapped, heap = std::move(mapped)]() mutable {
+            heap.reset();
+            unmapped = true;
+        });
+        while (!GuestAllocations::GuestAllocationsRetiring_nid_no_patch() && !unmapped) std::this_thread::yield();
+        Expect(!unmapped, "the unmap of an imported range did not wait for its import");
         older.Upload(true);
         Expect(!HostImportCovers(context, address, RangeBytes), "a build with an older lease kept the import of a range that is being unmapped");
         older.WriteBack();
