@@ -1210,6 +1210,9 @@ public:
 
     bool unchangedAllMapped(std::span<const GuestMemory::UnchangedQuery> planes) const {
         for (const auto& plane : planes) {
+            if (collectMappedWrites(plane) == 0u) return false;
+        }
+        for (const auto& plane : planes) {
             if (!unchangedMapped(plane, plane.generation)) return false;
         }
         return true;
@@ -1289,7 +1292,9 @@ public:
             const bool gpuFill = clearPattern.has_value() && clearFillNote != 0u && (queuedFill || newestHtileNote == 0u);
             for (std::size_t index = 0u; index < sampling.initial.size(); ++index) {
                 const auto& plane = sampling.initial[index];
-                if (index != 1u) Require(unchangedMapped(plane, clearedPlane(index) ? clearPlaneGeneration[index] : plane.generation), "guest writes over native multisample depth are not implemented");
+                if (index == 1u) continue;
+                static_cast<void>(collectMappedWrites(plane));
+                Require(unchangedMapped(plane, clearedPlane(index) ? clearPlaneGeneration[index] : plane.generation), "guest writes over native multisample depth are not implemented");
             }
             Require(GuestMemory::UnchangedSinceCollected(metadata.address, metadata.bytes, clearGeneration), "CPU writes raced native multisample depth clear");
             Require(gpuFill || clearStored || GuestMemory::StoredAllSince_nid_no_patch(metadata.address, metadata.bytes, clearGeneration), "native multisample depth clear has no complete tracked HTILE store");
@@ -1312,7 +1317,8 @@ public:
             }
             bool clearUnchanged = true;
             for (std::size_t index = 0u; index < current.size(); ++index) {
-                clearUnchanged = clearUnchanged && (index == 1u ? GuestMemory::UnchangedSince(current[index].address, current[index].bytes, current[index].generation) : unchangedMapped(current[index], current[index].generation));
+                const auto generation = index != 1u && clearedPlane(index) ? clearPlaneGeneration[index] : current[index].generation;
+                clearUnchanged = clearUnchanged && (index == 1u ? GuestMemory::UnchangedSince(current[index].address, current[index].bytes, generation) : unchangedMapped(current[index], generation));
             }
             Require(clearUnchanged, "guest writes raced native multisample depth clear");
             Require(GuestMemory::UnchangedSinceCollected(metadata.address, metadata.bytes, clearGeneration), "CPU writes raced native multisample depth clear");
@@ -6642,6 +6648,7 @@ bool noteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::siz
     if (pending == nullptr) forgetCopiesInside(htileAddress, bytes);
     const auto copiesBefore = pending != nullptr ? newestCopyDestination() : 0u;
     const auto spanId = pending != nullptr && bytes != 0u ? notePendingFillSpan(htileAddress, bytes) : 0u;
+    if (pending != nullptr) pending->spanId = spanId;
     std::vector<std::pair<Context, GuestMemory::UnchangedQuery>> clearedPlanes;
     {
         std::lock_guard lock(surfacesMutex());
@@ -6696,6 +6703,7 @@ bool noteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::siz
         if (pending != nullptr) {
             const auto previous = cleared.find(htileAddress);
             *pending = {htileAddress, ++htileFillSerial, previous != cleared.end() ? std::optional(previous->second) : std::nullopt, state.serial, state.pending};
+            pending->spanId = spanId;
             state = {pending->serial, true};
         } else {
             state = {++htileFillSerial, false};

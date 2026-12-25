@@ -3698,8 +3698,9 @@ void CheckClearOverReleasedDepthPlane(Context context, std::uint32_t fragments) 
     for (const bool middle : {false, true}) {
         TargetMemory memory(depthBytes, true), stencil(stencilBytes, true), metadata(65536u, true);
         std::memset(stencil.Data(), 0x5a, stencilBytes);
-        std::memset(metadata.Data(), 0, metadataBytes);
-        DepthTarget target{memory.Address(), stencil.Address(), extent, VK_FORMAT_D32_SFLOAT_S8_UINT, 0.0f, 0x5au, metadata.Address(), false, fragments};
+        const std::uint32_t htileWord = 0xfffffff0u;
+        for (std::size_t offset = 0u; offset < metadataBytes; offset += 4u) std::memcpy(metadata.Data() + offset, &htileWord, 4u);
+        DepthTarget target{memory.Address(), stencil.Address(), extent, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0x5au, metadata.Address(), false, fragments};
         target.depthSwizzle = 24u;
         target.pipeBankXor = fragments == 2u ? 0u : 0x8c00u;
         target.iterate256 = fragments != 8u;
@@ -3746,10 +3747,16 @@ void CheckClearOverReleasedDepthPlane(Context context, std::uint32_t fragments) 
         Require(!AgcDriver::GuestMemory::Watched(memory.Address() + unmapOffset, unmapBytes) && !AgcDriver::GuestMemory::Accessible(memory.Data() + unmapOffset, unmapBytes), "released depth plane fixture is still watched or accessible");
         Require(DepthSurfaceAt(target.address), "releasing part of the depth plane retired the whole native depth owner");
         NoteDepthSurfaceWrite(context, target);
-        NoteDepthMetadataFill(target.htileAddress, metadataBytes, 0u);
-        AgcDriver::GuestMemory::StoreOwnBytes(target.htileAddress, metadataBytes, [&] { std::memset(metadata.Data(), 0, metadataBytes); });
-        Require(CachedSampledTexture(context, words) != nullptr, "native depth with a released depth plane and a clear was not sampled");
-        std::printf("Native depth samples=%u: a %s released depth plane stays current through host result capture and a whole HTILE clear\n", fragments, middle ? "partly" : "fully");
+        NoteDepthMetadataFill(target.htileAddress, metadataBytes, htileWord);
+        AgcDriver::GuestMemory::StoreOwnBytes(target.htileAddress, metadataBytes, [&] { for (std::size_t offset = 0u; offset < metadataBytes; offset += 4u) std::memcpy(metadata.Data() + offset, &htileWord, 4u); });
+        const auto clearedTexture = CachedSampledTexture(context, words);
+        Require(clearedTexture != nullptr, "native depth with a released depth plane and a clear was not sampled");
+        for (const auto& texel : FetchTexels(context, *clearedTexture, extent, fragments)) Require(texel[0] == std::bit_cast<std::uint32_t>(1.0f), "native depth with a released depth plane did not take the new HTILE clear value");
+        if (middle) {
+            *reinterpret_cast<volatile std::byte*>(memory.Data() + depthBytes - 1u) = std::byte{0x3f};
+            TargetRefuses([&] { CachedSampledTexture(context, words); }, "writes over native multisample depth are not implemented");
+        }
+        std::printf("Native depth samples=%u: a %s released depth plane keeps its host capture, clear value and remaining-page write refusal\n", fragments, middle ? "partly" : "fully");
     }
 }
 #endif
@@ -7850,10 +7857,13 @@ int main(int argc, char** argv) {
             std::puts("skipped, the released depth plane fixture needs an unwatched host range, and host imports are compared here, not write-watched");
             return VulkanTestSkipped;
 #else
+            TextureDetiler detiler(context);
+            auto publishing = context;
+            publishing.detiler = &detiler;
             std::uint32_t checked = 0u;
             for (const auto samples : {2u, 4u, 8u}) {
-                if (!DepthSupported(context, VK_FORMAT_D32_SFLOAT_S8_UINT, samples)) continue;
-                CheckClearOverReleasedDepthPlane(context, samples);
+                if (!DepthSupported(publishing, VK_FORMAT_D32_SFLOAT_S8_UINT, samples)) continue;
+                CheckClearOverReleasedDepthPlane(publishing, samples);
                 ++checked;
             }
             Require(checked != 0u, "no sampled multisampled D32S8 depth for the released depth plane clear check");
