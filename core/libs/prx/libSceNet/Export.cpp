@@ -5194,7 +5194,7 @@ int APS5_VABI sceNetInetPtonWithScopeId(std::int32_t family, const char* text, v
     std::array<unsigned char, 16> parsed{};
     const int converted = sceNetInetPton(family, unscoped.c_str(), parsed.data());
     if (converted != 1) return converted;
-    if (address == nullptr) throw std::invalid_argument("sceNetInetPtonWithScopeId: null address");
+    if (address == nullptr) GuestFault_nid_no_patch(__func__);
     if (!GuestCopyOut_nid_no_patch(address, parsed.data(), parsed.size()) ||
         (scopeId != nullptr && !GuestCopyOut_nid_no_patch(scopeId, &zone, sizeof(zone)))) return fail(NET_EFAULT);
     return 1;
@@ -5378,7 +5378,7 @@ int APS5_VABI sceNetConfigGetDefaultRoute(std::uint32_t* gateway) {
     if (!g_net_inited) return fail(NET_ENOTINIT);
     std::uint32_t found = 0;
     if (!NetCtlHostIpv4Gateway_nid_no_patch(&found)) return NET_CONFIG_ERROR_NO_ROUTE;
-    if (gateway == nullptr) throw std::invalid_argument("sceNetConfigGetDefaultRoute: null gateway");
+    if (gateway == nullptr) GuestFault_nid_no_patch(__func__);
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(gateway, &found, sizeof(found));
     errno = savedErrno;
