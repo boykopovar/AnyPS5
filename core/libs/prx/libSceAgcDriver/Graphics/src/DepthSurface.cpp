@@ -2362,6 +2362,7 @@ public:
 
     const Context context;
     const DepthTarget target;
+    DepthTarget htileTarget = target;
     const VkFormat hostFormat;
     const std::uint32_t layer;
     VkImage image = VK_NULL_HANDLE;
@@ -5592,6 +5593,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     const bool inherits = owner != depthOwners().end() && owner->second.surface->active->load(std::memory_order_acquire) && !owner->second.surface->retired;
     surface->clearDepth = target.clearDepth;
     surface->clearStencil = target.clearStencil;
+    if (target.samples == 1u && target.htileAddress != 0u) surface->htileTarget = target;
     const auto stencilOwner = stencilOwners().find({context.device, target.stencilAddress});
     const bool stencilRebound = stencilOwner == stencilOwners().end() || stencilOwner->second.surface != surface;
     const auto clearAspects = htileCleared | (cleared ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u);
@@ -7189,10 +7191,10 @@ void NoteDepthMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32
             surface->sampling.Refuse("native multisample depth metadata fill transition is not implemented");
             if (!HtileFillCovers(target, address, bytes)) surface->htilePartlyFilled = true;
         }
-        if (HtileFillCovers(target, address, bytes)) {
-            const VkImageAspectFlags written = VK_IMAGE_ASPECT_DEPTH_BIT | (target.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
+        if (const auto& htile = surface->htileTarget; HtileFillCovers(htile, address, bytes)) {
+            const VkImageAspectFlags written = VK_IMAGE_ASPECT_DEPTH_BIT | (htile.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
             surface->ForgetClear(written);
-            surface->NoteHtileClear(HtileFillClears(pattern, target.htileStencil));
+            surface->NoteHtileClear(HtileFillClears(pattern, htile.htileStencil));
             continue;
         }
         if (target.samples != 1) continue;
