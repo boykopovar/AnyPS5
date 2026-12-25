@@ -265,7 +265,7 @@ int APS5_VABI scePthreadMutexInit(PthreadMutex* mutex, const PthreadMutexattr* a
 
 int APS5_VABI scePthreadMutexDestroy(PthreadMutex* mutex) {
     if (!mutex)
-        throw std::invalid_argument("Mutex pointer is null");
+        GuestFault_nid_no_patch(__func__);
     PthreadMutex probe = nullptr;
     if (!GuestCopyIn_nid_no_patch(&probe, mutex, sizeof(probe)))
         return SCE_KERNEL_ERROR_EFAULT;

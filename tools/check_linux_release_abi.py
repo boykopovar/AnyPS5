@@ -63,21 +63,24 @@ def read_version_info(path):
 def check_archive(path, scratch):
     count = 0
     issues = []
-    with tarfile.open(path, "r|gz") as archive:
-        for member in archive:
-            parts = PurePosixPath(member.name).parts
-            if len(parts) != 2 or parts[0] != "libs" or not RUNTIME.search(parts[1]):
-                continue
-            if not member.isfile():
-                raise ValueError(f"{path}:{member.name}: expected a regular runtime file")
-            with archive.extractfile(member) as source, scratch.open("wb") as output:
-                shutil.copyfileobj(source, output)
-            try:
-                findings = list(incompatible_versions(read_version_info(scratch)))
-            except ValueError as error:
-                raise ValueError(f"{path}:{member.name}: {error}") from error
-            issues.extend(f"{path}:{member.name}: {finding}" for finding in findings)
-            count += 1
+    try:
+        with tarfile.open(path, "r|gz") as archive:
+            for member in archive:
+                parts = PurePosixPath(member.name).parts
+                if len(parts) != 2 or parts[0] != "libs" or not RUNTIME.search(parts[1]):
+                    continue
+                if not member.isfile():
+                    raise ValueError(f"{path}:{member.name}: expected a regular runtime file")
+                with archive.extractfile(member) as source, scratch.open("wb") as output:
+                    shutil.copyfileobj(source, output)
+                try:
+                    findings = list(incompatible_versions(read_version_info(scratch)))
+                except ValueError as error:
+                    raise ValueError(f"{path}:{member.name}: {error}") from error
+                issues.extend(f"{path}:{member.name}: {finding}" for finding in findings)
+                count += 1
+    except tarfile.TarError as error:
+        raise ValueError(f"{path}: {error}") from error
     if not count:
         raise ValueError(f"{path}: no runtime libraries under libs/")
     return count, issues
