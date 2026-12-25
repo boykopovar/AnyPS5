@@ -628,8 +628,19 @@ void DepthOnlyRebindKeepsStencil(AgcDriver::VulkanDevice& device, const Shaders&
     const VkStencilOpState writeFive{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS, 0xffu, 0xffu, 5u};
     const VkStencilOpState equalFive{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL, 0xffu, 0u, 5u};
     std::string failures;
-    for (const bool sameBatch : {true, false}) {
-        const std::string name = sameBatch ? "two depth-only binds in one batch: " : "a depth-only bind after a write that kept the HTILE words: ";
+    struct Case {
+        std::string name;
+        int binds;
+        bool finish;
+        bool rewrite;
+    };
+    const std::array cases{
+        Case{"two depth-only binds in one batch: ", 2, true, false},
+        Case{"a depth-only bind after a write that kept the HTILE words: ", 1, true, true},
+        Case{"one depth-only bind in a batch: ", 1, true, false},
+        Case{"a stencil bind before the batch of the depth-only bind finished: ", 1, false, false},
+    };
+    for (const auto& [name, binds, finish, rewrite] : cases) {
         auto& htile = NewBlock(true);
         Require(AgcDriver::GuestMemory::Watched(htile.Address(), HtileFillBytes), name + "the HTILE is not write-watched");
         const Surface surface{NewBlock().Address(), NewBlock().Address(), htile.Address(), true, VK_FORMAT_D32_SFLOAT_S8_UINT};
@@ -640,12 +651,14 @@ void DepthOnlyRebindKeepsStencil(AgcDriver::VulkanDevice& device, const Shaders&
             Require(device.FillBuffer(htile.Address(), HtileFillBytes, pattern), name + "the depth-only clear fill (SMem 3) over the HTILE was not recorded on the GPU");
             const DepthTarget target{surface.depth, 0, {64, 32}, VK_FORMAT_D32_SFLOAT, 1.0f, 0, htile.Address(), false};
             const auto waits = Recorder::ThreadHookWaits();
-            for (int bind = 0; bind < (sameBatch ? 2 : 1); ++bind) Require(DepthSurfaceViewWithStencilWriteIntent(device.graphicsContext(), target, false, false, false) != VK_NULL_HANDLE, name + "could not bind the depth surface");
+            for (int bind = 0; bind < binds; ++bind) Require(DepthSurfaceViewWithStencilWriteIntent(device.graphicsContext(), target, false, false, false) != VK_NULL_HANDLE, name + "could not bind the depth surface");
             Require(Recorder::ThreadHookWaits() == waits, name + "a depth-only bind waited for the GPU to run the fill recorded over its HTILE");
         }
-        device.WaitIdle();
-        Require(AllWords(WordsAt(htile, 0), 0xfffc000fu), name + "the depth-only bind did not store the HTILE back as expanded (0xfffc000f)");
-        if (!sameBatch) {
+        if (finish) {
+            device.WaitIdle();
+            Require(AllWords(WordsAt(htile, 0), 0xfffc000fu), name + "the depth-only bind did not store the HTILE back as expanded (0xfffc000f)");
+        }
+        if (rewrite) {
             AgcDriver::GuestMemory::MarkWritten(htile.Address(), HtileFillBytes);
             const Surface depthOnly{surface.depth, 0, surface.htile, false, VK_FORMAT_D32_SFLOAT};
             Require(Draw(device, shaders, depthOnly, {.depthCompare = VK_COMPARE_OP_ALWAYS}) == Covered, name + "the depth-only draw did not cover the target");
