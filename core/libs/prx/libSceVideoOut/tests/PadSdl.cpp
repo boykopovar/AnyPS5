@@ -302,6 +302,13 @@ void PressesReportedTogether(PadInput& padInput, DisplayWindow& window, int devi
     requireButtons({Cross, Cross | Circle, Circle, 0});
 
     button(SDL_CONTROLLER_BUTTON_A, true);
+    button(SDL_CONTROLLER_BUTTON_A, false);
+    button(SDL_CONTROLLER_BUTTON_B, true);
+    requireButtons({Cross, 0, Circle});
+    button(SDL_CONTROLLER_BUTTON_B, false);
+    requireButtons({0});
+
+    button(SDL_CONTROLLER_BUTTON_A, true);
     requireButtons({Cross});
     button(SDL_CONTROLLER_BUTTON_A, false);
     button(SDL_CONTROLLER_BUTTON_A, true);
@@ -316,6 +323,17 @@ void PressesReportedTogether(PadInput& padInput, DisplayWindow& window, int devi
     Require(pulled.size() == 2);
     Require(pulled[0].buttons == R2 && pulled[0].analog_buttons_r2 == 255);
     Require(pulled[1].buttons == 0 && pulled[1].analog_buttons_r2 == 0);
+
+    trigger(SDL_JOYSTICK_AXIS_MAX);
+    trigger(0);
+    pump();
+    const auto eased = read();
+    Require(eased.size() == 2);
+    Require(eased[0].analog_buttons_r2 == 255);
+    Require(eased[1].analog_buttons_r2 != 0 && eased[1].analog_buttons_r2 != 255);
+    trigger(SDL_JOYSTICK_AXIS_MIN);
+    pump();
+    read();
 
     button(SDL_CONTROLLER_BUTTON_A, true);
     button(SDL_CONTROLLER_BUTTON_A, false);

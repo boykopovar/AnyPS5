@@ -17,7 +17,6 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
-#include <optional>
 #include <string>
 #include <thread>
 #include "prx/libSceVideoOut/include/Telemetry.hpp"
@@ -42,8 +41,8 @@ private:
         SDL_GameController* controller = nullptr;
         SDL_JoystickID instanceId = -1;
         PadInputState state{};
-        std::array<std::optional<bool>, SDL_CONTROLLER_BUTTON_MAX> reportedButtons{};
-        std::array<std::optional<Sint16>, SDL_CONTROLLER_AXIS_MAX> reportedAxes{};
+        std::array<bool, SDL_CONTROLLER_BUTTON_MAX> hostButtons{};
+        std::array<Sint16, SDL_CONTROLLER_AXIS_MAX> hostAxes{};
         std::uint32_t outputSequence = 0;
         PadOutputState outputState{};
         bool outputPending = false;
@@ -75,7 +74,7 @@ private:
     void openController(int deviceIndex);
     void closeController(int slot);
     PadInputState sampleController(int slot);
-    void forgetReports(int slot);
+    void readHost(int slot);
     PadInputState handOff(int slot, PadInputState state);
     void applyOutput();
     void enableSensors(int slot);
