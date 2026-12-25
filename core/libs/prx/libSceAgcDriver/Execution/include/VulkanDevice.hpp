@@ -77,6 +77,7 @@ struct SpirvShape {
 enum class ComputeBuildOrigin { AtUse, Ahead, JournalReplay };
 
 SpirvShape DescribeSpirvShape(std::span<const std::uint32_t> words);
+[[nodiscard]] std::string SpirvTargetRefusal(std::span<const std::uint32_t> spirv, const ShaderRecompiler::SpirvTarget& target);
 std::string ComputePipelineBuildDetails(std::uint64_t program, ComputeBuildOrigin origin, const SpirvShape& shape);
 
 class VulkanUnavailable final : public std::runtime_error {
@@ -372,6 +373,7 @@ public:
     bool PresentDisplayBuffer(const DisplayBuffer& buffer, const DisplayBuffer* plane = nullptr);
     double FinishPresent();
     void QueuePresent();
+    bool TakePresentTrace(std::uint32_t& width, std::uint32_t& height, std::uint64_t& serial);
     bool PresentsOnOwnQueue() const;
     // At the flip packet (under the mutex): the recorder's submissions so far and, under
     // APS5_PROFILE_DRAW, how many in flight have not signaled (the frame record's batches_at_flip).
