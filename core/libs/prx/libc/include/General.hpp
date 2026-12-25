@@ -161,7 +161,7 @@ struct PthreadSyncForwards_nid_no_patch {
     int (APS5_VABI* condTimedwait)(void**, void**, unsigned int);
     void (APS5_VABI* cleanupPush)(void (APS5_VABI*)(void*), void*, void*);
     void (APS5_VABI* cleanupPop)(int);
-    void (*reapRaised)();
+    bool (*reapRaised)();
 };
 extern "C" void RegisterPthreadSyncForwards_nid_no_patch(const PthreadSyncForwards_nid_no_patch* forwards);
 extern "C" void ReapRaisedDeliveries_nid_no_patch();
