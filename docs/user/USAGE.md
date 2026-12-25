@@ -600,6 +600,8 @@ A list holds decimal chunk IDs from 0 to 65535 and is added to chunk 0. Other va
 
 ### Screenshots
 
+On Windows, set `ANYPS5_SCREENSHOT_CLIPBOARD=1` to replace the clipboard contents with the saved PNG after each screenshot. Paste it into an application that accepts PNG clipboard images. If Windows cannot open or write to the clipboard, the saved PNG is still available on disk.
+
 Press F12 in the app window to save the next displayed frame as a PNG at the resolution of the app's display buffer, without the window's scaling, letterbox or [performance overlay](#performance-overlay). A BT.2100 PQ display buffer is tone-mapped to SDR by default. Set `ANYPS5_SCREENSHOT_HDR=1` to save a 16-bit BT.2100 PQ PNG when a frame is shown through [HDR output](#hdr-output). An HDR-aware image viewer is needed to display the PNG in HDR. Files are named `<title ID>-<YYYYMMDD-HHMMSS>.png` and written to an `anyps5-screenshots/` directory beside the output executable, which is created when needed; set `ANYPS5_SCREENSHOTS` to use another directory. The saved path is printed to stderr. Presses while the previous screenshot is still being written are merged into one. The key is the `Screenshot` action of the [input mapping](INPUT_MAPPING.md). A screenshot that cannot be written stops the app with the error.
 
 ### Host volume and mute
@@ -967,7 +969,7 @@ A SONAME that more than one module has or that is another module's file name, an
 
 Each registry has a companion with the same prefix and the suffix `.needed.json`, listing its host library dependencies, including declared `DT_NEEDED` entries with no imports. Dependencies supplied by converted bundled modules, including their aliases, are omitted. The executable's companion includes host dependencies of its bundled modules. The audit reads these companions automatically; keep them beside the registries. Older registries without companions still work, but cannot report dependencies that have no imports; regenerate them with `--registry` to include those dependencies.
 
-The report also lists needed libraries that have no file in `--libs` and match no module in `--modules`, including dependencies with zero imports. These do not increase the import or reference counts. Windows can skip a missing dependency when no import needs it; Linux still needs the file. The audit also lists imports exported only by a library other than the one they name; those resolve on Linux and can fail on Windows.
+The report also lists needed libraries that have no file in `--libs` and match no module in `--modules`, including dependencies with zero imports. These do not increase the import or reference counts. Windows can skip a missing dependency when no import needs it; Linux still needs the file. A module file read without its registry does not say which library its imports come from, so a library such a module needs counts one import when any of the module's imports is absent. The audit also lists imports exported only by a library other than the one they name; those resolve on Linux and can fail on Windows.
 
 For a Windows import that names a host library, the startup code can fall back to `libc.prx` only if the executable lists that exact name after suffix normalization or the relinker adds it for a kernel library or `libSceLibcInternal.prx`. A host DLL's own dependency on libc does not enable this fallback. When the companions list the named host, the audit excludes an unsearched libc export and lists it in `unsearched_providers` if the import is absent.
 
