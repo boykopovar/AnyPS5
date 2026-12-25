@@ -167,7 +167,6 @@ struct WaitStateLock {
         mutex.unlock();
 #ifndef _WIN32
         deferral.reset();
-        TimedWait::DeliverDeferred();
 #endif
     }
 };
@@ -189,6 +188,11 @@ void ReleaseKsemWaiterOnThreadExit(void* raw) {
 }
 
 int Wait(std::intptr_t id, bool once, const KernelTimespec* abstime) {
+#ifndef _WIN32
+    struct DeliverAfterReturn {
+        ~DeliverAfterReturn() { TimedWait::DeliverDeferred(); }
+    } deliverAfterReturn;
+#endif
     auto ksem = Find(id);
     if (!ksem) return Fail(GuestEinval);
     WaitStateLock stateLock{ksem->lock};
