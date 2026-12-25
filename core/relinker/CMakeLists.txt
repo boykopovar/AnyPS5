@@ -70,6 +70,8 @@ add_library(relinker_core STATIC
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/PermuteLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/WidenBroadcastLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/F16cLowering.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/VariableShiftLowering.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/GatherLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/ElfReader.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/Self/SelfParser.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/Self/SelfElfBuilder.cpp
@@ -190,6 +192,16 @@ if(BUILD_TESTING)
     target_link_libraries(widen_broadcast_lowering_tests PRIVATE relinker_core)
     add_test(NAME widen_broadcast_lowering COMMAND widen_broadcast_lowering_tests)
     set_tests_properties(widen_broadcast_lowering PROPERTIES TIMEOUT 120)
+
+    add_test_executable(variable_shift_lowering_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/VariableShiftLoweringTests.cpp)
+    target_link_libraries(variable_shift_lowering_tests PRIVATE relinker_core)
+    add_test(NAME variable_shift_lowering COMMAND variable_shift_lowering_tests)
+    set_tests_properties(variable_shift_lowering PROPERTIES TIMEOUT 60)
+
+    add_test_executable(gather_lowering_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/GatherLoweringTests.cpp)
+    target_link_libraries(gather_lowering_tests PRIVATE relinker_core)
+    add_test(NAME gather_lowering COMMAND gather_lowering_tests)
+    set_tests_properties(gather_lowering PROPERTIES TIMEOUT 60)
 
     add_test_executable(f16c_lowering_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/F16cLoweringTests.cpp)
     target_link_libraries(f16c_lowering_tests PRIVATE relinker_core)
@@ -410,6 +422,8 @@ if(WIN32)
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/PermuteLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/WidenBroadcastLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/F16cLowering.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/VariableShiftLowering.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/GatherLowering.cpp
     )
     target_include_directories(amd64_only_windows_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/include ${CMAKE_CURRENT_SOURCE_DIR}/domain/include ${CMAKE_CURRENT_SOURCE_DIR}/io/include ${CMAKE_CURRENT_SOURCE_DIR}/codegen/include ${CMAKE_CURRENT_SOURCE_DIR}/../libs/prx/libc/src/specifics/windows)
     if(BUILD_TESTING)
@@ -770,6 +784,8 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/PermuteLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/WidenBroadcastLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/F16cLowering.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/VariableShiftLowering.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/GatherLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/linux/LinuxElfPatcher.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/general/SegmentFilter.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/general/EntryStubBuilder.cpp
