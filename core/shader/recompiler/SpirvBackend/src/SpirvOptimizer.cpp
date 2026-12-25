@@ -271,6 +271,7 @@ std::vector<std::uint32_t> ValidateAndOptimizeSpirvInline(std::span<const std::u
         throw std::runtime_error("SPIR-V optimization failed:\n" + diagnostics);
     }
     optimized = CollapseBlockBallots(optimized);
+    if (optimized.size() == spirv.size() && std::equal(optimized.begin(), optimized.end(), spirv.begin())) return optimized;
     diagnostics.clear();
     if (!tools.Validate(optimized.data(), optimized.size(), validatorOptions)) {
         throw std::runtime_error("SPIR-V validation after optimization failed:\n" + diagnostics);
