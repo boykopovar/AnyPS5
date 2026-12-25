@@ -129,8 +129,8 @@ alignas(256) constexpr auto LoadPck = [] {
     code[9] = 0xf0081108u;
     return code;
 }();
-alignas(256) constexpr auto Gather4 = SamplerCode(0xf1000108u);
 alignas(256) constexpr auto GetLod = SamplerCode(0xf1800308u);
+alignas(256) constexpr auto GatherHorizontal = SamplerCode(0xf1840108u);
 alignas(256) constexpr auto AtomicAdd = [] {
     auto code = StoreCode(0x1u, 0u);
     code[6] = 0xf0440108u;
@@ -1322,15 +1322,130 @@ void CheckAlphaFloatLoadD16(AgcDriver::VulkanDevice& device, std::uint8_t* texel
     }
 }
 
+alignas(256) std::array<std::uint32_t, 18> PlaneCode{};
+constexpr std::uint32_t PlaneWidth = 64;
+constexpr std::uint32_t PlaneHeight = 4;
+constexpr float PlaneStepU = 3.0f / PlaneWidth;
+constexpr float PlaneStepV = 1.0f / PlaneHeight;
+constexpr std::int32_t PlaneOffsetX = -5;
+constexpr std::int32_t PlaneOffsetY = 2;
+constexpr std::uint32_t OpSampleLz = 0xf09c0f08u;
+constexpr std::uint32_t OpGatherLz = 0xf11c0008u;
+constexpr std::uint32_t OpGatherLzO = 0xf15c0008u;
+constexpr std::uint32_t OpGather = 0xf1000008u;
+
+struct PlaneFormat {
+    std::uint32_t format;
+    std::uint32_t swizzle;
+    std::array<std::uint32_t, 4> bits;
+    std::array<std::uint32_t, 4> shifts;
+    std::uint32_t components;
+};
+
+constexpr std::array<PlaneFormat, 5> PlaneFormats{{
+    {AlphaFloatFormat, SwizzleXYZW, {10u, 10u, 10u, 2u}, {0u, 10u, 20u, 30u}, 4u},
+    {AlphaFloatFormat, SwizzleWZYX, {10u, 10u, 10u, 2u}, {0u, 10u, 20u, 30u}, 4u},
+    {UnormFormat, SwizzleXYZ1, {11u, 11u, 10u, 0u}, {0u, 11u, 22u, 0u}, 3u},
+    {37u, SwizzleZYX1, {10u, 11u, 11u, 0u}, {0u, 10u, 21u, 0u}, 3u},
+    {44u, SwizzleXYZW, {2u, 10u, 10u, 10u}, {0u, 2u, 12u, 22u}, 4u},
+}};
+
+struct PlaneCoordinates {
+    float startU;
+    float startV;
+};
+
+double PlaneChannel(const PlaneFormat& layout, std::uint32_t texel, std::uint32_t component) {
+    const auto selector = (layout.swizzle >> (component * 3u)) & 7u;
+    if (selector < 2u) return selector;
+    const auto source = selector - 4u;
+    const auto maximum = (1u << layout.bits[source]) - 1u;
+    const auto field = (texel >> layout.shifts[source]) & maximum;
+    return layout.format == AlphaFloatFormat && source < 3u ? AlphaFloatChannel(field) : static_cast<double>(field) / maximum;
+}
+
+void CheckPlaneAccess(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const PlaneFormat& layout, std::uint32_t operation, const std::array<std::uint32_t, 4>& sampler, const PlaneCoordinates& coordinates, const std::string& what) {
+    const bool gather = operation != OpSampleLz;
+    const bool offset = operation == OpGatherLzO;
+    const bool wrap = (sampler[0] & 7u) == 0u;
+    const bool linear = sampler[2] != 0u;
+    std::array<std::uint32_t, PlaneWidth * PlaneHeight> plane{};
+    for (std::uint32_t index = 0; index < plane.size(); ++index) plane[index] = (index + 1u) * 0x9e3779b1u ^ (index << 7u);
+    std::memcpy(texels, plane.data(), sizeof(plane));
+    auto texture = TextureDescriptor(texels, layout.format, layout.swizzle, PlaneWidth);
+    texture[2] |= (PlaneHeight - 1u) << 14u;
+    const auto texelAt = [&](std::int64_t x, std::int64_t y) {
+        const auto addressX = wrap ? ((x % PlaneWidth) + PlaneWidth) % PlaneWidth : std::clamp<std::int64_t>(x, 0, PlaneWidth - 1);
+        const auto addressY = std::clamp<std::int64_t>(y, 0, PlaneHeight - 1);
+        return plane[static_cast<std::size_t>(addressY * PlaneWidth + addressX)];
+    };
+    const auto bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
+    const auto packedOffset = (static_cast<std::uint32_t>(PlaneOffsetX) & 63u) | ((static_cast<std::uint32_t>(PlaneOffsetY) & 63u) << 8u);
+    for (std::uint32_t channel = 0; channel < (gather ? 4u : 1u); ++channel) {
+        const auto instruction = gather ? operation | (1u << (channel + 8u)) : operation;
+        PlaneCode = {
+            0x34060084u, 0x7e2602ffu, packedOffset, 0x7e280d00u, 0x102a28ffu, bits(PlaneStepV), 0x062a2affu, bits(coordinates.startV),
+            0x102828ffu, bits(PlaneStepU), 0x062828ffu, bits(coordinates.startU), instruction, offset ? 0x00610a13u : 0x00610a14u, 0xbf8c3f70u, 0xe0781000u,
+            0x80000a03u, 0xbf810000u,
+        };
+        Run(device, PlaneCode, texture, sampler, 1);
+        for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+            const auto x = static_cast<double>(static_cast<float>(tid) * PlaneStepU + coordinates.startU) * PlaneWidth;
+            const auto y = static_cast<double>(static_cast<float>(tid) * PlaneStepV + coordinates.startV) * PlaneHeight;
+            const auto snapped = [](double value) { return std::floor((value - 0.5) * 256.0 + 0.5) / 256.0; };
+            std::array<double, 4> expected{};
+            if (gather) {
+                const auto left = static_cast<std::int64_t>(std::floor(snapped(x))) + (offset ? PlaneOffsetX : 0);
+                const auto top = static_cast<std::int64_t>(std::floor(snapped(y))) + (offset ? PlaneOffsetY : 0);
+                expected = {PlaneChannel(layout, texelAt(left, top + 1), channel), PlaneChannel(layout, texelAt(left + 1, top + 1), channel), PlaneChannel(layout, texelAt(left + 1, top), channel), PlaneChannel(layout, texelAt(left, top), channel)};
+            } else {
+                for (std::uint32_t component = 0; component < 4u; ++component) {
+                    if (!linear) {
+                        expected[component] = PlaneChannel(layout, texelAt(static_cast<std::int64_t>(std::floor(x)), static_cast<std::int64_t>(std::floor(y))), component);
+                        continue;
+                    }
+                    const auto left = static_cast<std::int64_t>(std::floor(x - 0.5));
+                    const auto top = static_cast<std::int64_t>(std::floor(y - 0.5));
+                    const auto weightX = std::nearbyint((x - 0.5 - static_cast<double>(left)) * 256.0) / 256.0;
+                    const auto weightY = std::nearbyint((y - 0.5 - static_cast<double>(top)) * 256.0) / 256.0;
+                    const auto row = [&](std::int64_t line) { return PlaneChannel(layout, texelAt(left, line), component) * (1.0 - weightX) + PlaneChannel(layout, texelAt(left + 1, line), component) * weightX; };
+                    expected[component] = row(top) * (1.0 - weightY) + row(top + 1) * weightY;
+                }
+            }
+            for (std::uint32_t component = 0; component < 4u; ++component) {
+                const auto actual = static_cast<double>(std::bit_cast<float>(Output[tid * 4u + component]));
+                Require(std::fabs(actual - expected[component]) <= 1.0e-6 * std::max(1.0, std::fabs(expected[component])), what + " of format " + std::to_string(layout.format) + ": channel " + std::to_string(channel) + " thread " + std::to_string(tid) + " component " + std::to_string(component) + " is " + std::to_string(actual) + ", expected " + std::to_string(expected[component]));
+            }
+        }
+    }
+}
+
+void CheckPlanes(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
+    constexpr PlaneCoordinates inside{0.3f / PlaneWidth, 0.7f / PlaneHeight};
+    constexpr PlaneCoordinates outside{-7.7f / PlaneWidth, -1.2f / PlaneHeight};
+    constexpr PlaneCoordinates distant{(32769.0f + 127.0f / 256.0f) / PlaneWidth, 0.7f / PlaneHeight};
+    constexpr PlaneCoordinates belowCentre{2.499f / PlaneWidth, 1.499f / PlaneHeight};
+    for (const auto& layout : PlaneFormats) {
+        CheckPlaneAccess(device, texels, layout, OpGatherLz, PointSampler, inside, "image_gather4_lz");
+        CheckPlaneAccess(device, texels, layout, OpGatherLz, WrapBilinearSampler, outside, "wrapped image_gather4_lz");
+        CheckPlaneAccess(device, texels, layout, OpGatherLz, BilinearSampler, belowCentre, "image_gather4_lz just below a texel centre");
+        CheckPlaneAccess(device, texels, layout, OpGatherLz, WrapBilinearSampler, distant, "image_gather4_lz past 32768 texels");
+        CheckPlaneAccess(device, texels, layout, OpGatherLzO, BilinearSampler, inside, "image_gather4_lz_o");
+        CheckPlaneAccess(device, texels, layout, OpGather, BilinearSampler, inside, "image_gather4 of one level");
+        CheckPlaneAccess(device, texels, layout, OpSampleLz, PointSampler, inside, "point image_sample_lz");
+        CheckPlaneAccess(device, texels, layout, OpSampleLz, BilinearSampler, inside, "bilinear image_sample_lz");
+        CheckPlaneAccess(device, texels, layout, OpSampleLz, WrapBilinearSampler, outside, "wrapped bilinear image_sample_lz");
+        RequireRefused(device, GatherHorizontal, texels, layout.swizzle, PointSampler, "horizontally gathering", "image_gather4h", layout.format);
+    }
+}
+
 void CheckAlphaFloat(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
     CheckAlphaFloatLoadD16(device, texels);
     CheckAlphaFloatLoad(device, texels, SwizzleXYZW, "image_load of R10_G10_B10_A2_FLOAT X Y Z W");
     CheckAlphaFloatLoad(device, texels, SwizzleWZYX, "image_load of R10_G10_B10_A2_FLOAT W Z Y X");
     CheckAlphaFloatLoad(device, texels, SwizzleX01W, "image_load of R10_G10_B10_A2_FLOAT X 0 1 W");
     RequireRefused(device, StoreXyz, texels, SwizzleXYZW, BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u)), "writes or packs a 10_10_10_2 float image", "image_store", AlphaFloatFormat);
-    RequireRefused(device, SampleLz, texels, SwizzleXYZW, PointSampler, "samples or gathers a converted float image, or queries its LOD", "image_sample_lz", AlphaFloatFormat);
-    RequireRefused(device, Gather4, texels, SwizzleXYZW, PointSampler, "samples or gathers a converted float image, or queries its LOD", "image_gather4", AlphaFloatFormat);
-    RequireRefused(device, GetLod, texels, SwizzleXYZW, PointSampler, "samples or gathers a converted float image, or queries its LOD", "image_get_lod", AlphaFloatFormat);
+    RequireRefused(device, GetLod, texels, SwizzleXYZW, PointSampler, "querying LOD of a converted image", "image_get_lod", AlphaFloatFormat);
     RequireRefused(device, LoadPck, texels, SwizzleXYZW, {}, "writes or packs a 10_10_10_2 float image", "image_load_pck", AlphaFloatFormat);
     RequireRefused(device, AtomicAdd, texels + StoreOffset, SwizzleXYZW, BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u)), "atomic image descriptor uses an unsupported format 131", "image_atomic_add", AlphaFloatFormat);
 }
@@ -1379,6 +1494,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--alpha-float") {
             CheckAlphaFloat(*device, texels);
             std::cout << "R10_G10_B10_A2_FLOAT image tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--planes") {
+            CheckPlanes(*device, texels);
+            std::puts("converted image sample and gather tests passed");
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--depth24") {
