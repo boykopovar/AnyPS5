@@ -923,7 +923,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 71u, 72u, 73u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 84u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u, 71u, 72u, 73u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 84u, 88u, 90u, 103u, 105u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1676,7 +1676,7 @@ void VerifyCoherentLoopLoadBarriersOption() {
                     const std::size_t tail = barycentrics ? 1u : 0u;
                     const std::size_t options = 6u + (written ? limitBytes : 0u);
                     const std::size_t withoutOptions = sharedInt64 ? options - 1u : written ? 3u + limitBytes : (gcn.has_value() ? 1u : 0u) + (heapOptions ? 2u : 0u);
-                    Require(bytes[4] == 70u && bytes.size() == without.size() + options - withoutOptions);
+                    Require(bytes[4] == ShaderRecompiler::LoopLoadBarriersRequestVersion && bytes.size() == without.size() + options - withoutOptions);
                     Require(bytes[bytes.size() - 1u - tail] == 1u && bytes[bytes.size() - 2u - tail] == (sharedInt64 ? 1u : 0u) && bytes[bytes.size() - options - tail] == (!gcn.has_value() ? 0u : *gcn ? 2u : 1u));
                     const auto replay = serializer.Deserialize(encoded);
                     Require(replay.request.target.coherentLoopLoadBarriers && replay.request.gcnGuestShaders == gcn && replay.request.target.bindlessImages == heapOptions && replay.request.target.sharedInt64Atomics == sharedInt64);
