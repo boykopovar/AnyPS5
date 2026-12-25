@@ -1455,6 +1455,25 @@ void CheckPrivateWriteNotices() {
     VirtualFree(memory, 0, MEM_RELEASE);
 }
 
+void CheckArmingForgetsWrittenZeroPages() {
+    NoticeScope notices(true);
+    auto& mappings = Mappings::Get();
+    auto* memory = static_cast<unsigned char*>(mappings.Reserve(nullptr, Bytes));
+    Require(memory != nullptr, "known zero arming reservation failed");
+    mappings.Commit(memory, Bytes, PAGE_READWRITE, Bytes, true);
+    const auto address = reinterpret_cast<std::uintptr_t>(memory);
+    static_cast<volatile unsigned char*>(memory)[3 * Small] = 1;
+    Require(mappings.ArmNotices(address, Bytes), "a fresh private block was not armed for write notices");
+    Require(KnownZeroPages(memory, Bytes) == PagesBelow(Bytes / Small, {3}), "a page written before its block was armed stayed known zero");
+    static_cast<volatile unsigned char*>(memory)[5 * Small] = 1;
+    Require(KnownZeroPages(memory, Bytes) == PagesBelow(Bytes / Small, {3, 5}), "a page written after its block was armed stayed known zero");
+    std::array<void*, 32> written{};
+    std::size_t count = written.size();
+    Require(mappings.Collect(address, Bytes, written.data(), &count, true) && count == 2, "arming a block over known zero pages lost a written page");
+    mappings.Reset(memory, Bytes);
+    VirtualFree(memory, 0, MEM_RELEASE);
+}
+
 void CheckPrivateWriteNoticesNeedTheGate() {
     NoticeScope notices(false);
     auto& mappings = Mappings::Get();
@@ -1873,6 +1892,7 @@ int main(int argc, char** argv) {
         CheckKnownZeroFirstReads();
         CheckArmedPrivateBlocks();
         CheckPrivateWriteNotices();
+        CheckArmingForgetsWrittenZeroPages();
         CheckPrivateWriteNoticesNeedTheGate();
         CheckSharedWriteNotices();
         CheckResidentWriteNotices();
