@@ -309,7 +309,7 @@ void TranslationContext::scalarSelectMask64(const RdnaInstruction& inst) {
     const RdnaOperand& trueSource = sourceAt(inst, 0u);
     const RdnaOperand& falseSource = sourceAt(inst, 1u);
     IrValue& valid = ir.LogicalAnd(readMaskValid(trueSource).Value(), readMaskValid(falseSource).Value());
-    IrValue& bit = ir.Emit(IrOpcode::SelectU1, IrType::U1, {&ir.GetScc(), &readMask(trueSource).Value(), &readMask(falseSource).Value()});
+    IrValue& bit = ir.Emit(IrOpcode::SelectU1, IrType::U1, {&ir.GetScc(), &readMask(trueSource, true).Value(), &readMask(falseSource, true).Value()});
     scalarSelect64(inst, falseSource);
     const auto dst = static_cast<ScalarReg>(inst.destination.reg);
     ir.SetThreadBitScalarReg(dst, bit);
@@ -334,7 +334,7 @@ void TranslationContext::sMovB64(const RdnaInstruction& inst) {
         writeU32Pair(inst.destination, value);
         return;
     }
-    const IrU1 lane = readMask(source);
+    const IrU1 lane = readMask(source, true);
     const IrU1 valid = readMaskValid(source);
     writeU32Pair(inst.destination, value);
     writeMaskLanes(inst.destination, lane, valid);

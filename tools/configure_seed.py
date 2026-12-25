@@ -137,7 +137,11 @@ def main(argv=None):
         write_stdout(render(selected(results, args.include, args.exclude)))
         return 0
     cache, seed = Path(args.cache), Path(args.seed)
-    if os.path.realpath(cache) == os.path.realpath(seed) or (cache.exists() and seed.exists() and cache.samefile(seed)):
+    try:
+        same_seed = os.path.realpath(cache) == os.path.realpath(seed) or (cache.exists() and seed.exists() and cache.samefile(seed))
+    except OSError as error:
+        parser.error(str(error))
+    if same_seed:
         parser.error("seed output would overwrite the input cache")
     try:
         results = checks(cache)

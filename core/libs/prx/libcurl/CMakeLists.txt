@@ -69,7 +69,7 @@ if(CMAKE_TOOLCHAIN_FILE)
 endif()
 if(APPLE)
     string(REPLACE ";" "|" curlBackendArchitectures "${CMAKE_OSX_ARCHITECTURES}")
-    list(APPEND curlBackendOptions -DCMAKE_OSX_ARCHITECTURES:STRING=${curlBackendArchitectures})
+    list(APPEND curlBackendOptions -DCMAKE_OSX_ARCHITECTURES:STRING=${curlBackendArchitectures} -DHAVE_POLL_FINE:BOOL=ON)
 endif()
 
 ExternalProject_Add(anyps5_curl_build
@@ -140,7 +140,7 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libcurl>")
     endif()
 
-    set(curlTestTopics Utility Url SlistMime Options Handles Transfers MimeCallback Allocators Sockets Format)
+    set(curlTestTopics Utility Url SlistMime Options Handles Transfers MimeCallback Allocators Sockets Format FormatStreams)
     foreach(test_topic IN LISTS curlTestTopics)
         set(test_name guest_curl_${test_topic}_tests)
         string(TOLOWER "${test_topic}" test_slug)

@@ -425,7 +425,7 @@ char* APS5_VABI SSL_CIPHER_get_version_nid_disambig1_nid_postfix(const void* cip
 int APS5_VABI SSL_CIPHER_get_bits_nid_disambig1_nid_postfix(const LibreSsl3Cipher* cipher, std::int32_t* algorithmBits);
 const char* APS5_VABI SSL_CIPHER_get_name_nid_disambig1_nid_postfix(const LibreSsl3Cipher* cipher);
 int APS5_VABI SSL_CTX_add1_chain_cert_nid_postfix(LibreSsl3SslCtx* context, LibreSsl3X509* certificate);
-int APS5_VABI SSL_CTX_set0_chain_nid_postfix();
+int APS5_VABI SSL_CTX_set0_chain_nid_postfix(LibreSslCtx* context, LibreSslStack* chain);
 std::int64_t APS5_VABI SSL_CTX_set_timeout_nid_postfix(LibreSsl3SslCtx* context, std::int64_t timeout);
 int APS5_VABI SSL_CTX_set_quic_method_nid_postfix(LibreSsl3SslCtx* context, const void* quicMethod);
 int APS5_VABI SSL_CTX_get_verify_mode_nid_disambig1_nid_postfix(const LibreSsl3SslCtx* context);
@@ -463,6 +463,7 @@ void APS5_VABI sk_free_nid_postfix(LibreSslStack* stack);
 void APS5_VABI sk_pop_free_nid_disambig1_nid_postfix(LibreSslStack* stack, StackElementFree release);
 LibreSslStack* APS5_VABI sk_new_nid_postfix(StackCompare compare);
 void* APS5_VABI sk_pop_nid_disambig1_nid_postfix(LibreSslStack* stack);
+int APS5_VABI sk_num_nid_disambig1_nid_postfix(const LibreSslStack* stack);
 int APS5_VABI sk_push_nid_postfix(LibreSslStack* stack, void* element);
 void* APS5_VABI sk_value_nid_disambig1_nid_postfix(const LibreSslStack* stack, int index);
 std::int64_t APS5_VABI tls_read_nid_postfix(TlsContext* context, void* buffer, std::size_t length);
@@ -574,6 +575,7 @@ const char* APS5_VABI ERR_reason_error_string_nid_postfix(std::uint64_t error);
 int APS5_VABI X509_add1_ext_i2d_nid_postfix(LibreSsl3ExtensionsX509* certificate, int nid, void* value, int crit,
     std::uint64_t flags);
 int APS5_VABI EC_GROUP_cmp_nid_postfix(const EcGroup* a, const EcGroup* b, void* ctx);
+int APS5_VABI EC_GROUP_order_bits_nid_postfix(const EcGroup* group);
 int APS5_VABI EVP_PKEY_sign_init_nid_postfix(LibreSsl3PkeyContext* context);
 EcPoint* APS5_VABI EC_POINT_dup_nid_postfix(const EcPoint* source, const EcGroup* group);
 int APS5_VABI RSA_set0_key_nid_postfix(LibreSsl3Rsa* rsa, LibreSsl3Bignum* n, LibreSsl3Bignum* e, LibreSsl3Bignum* d);
