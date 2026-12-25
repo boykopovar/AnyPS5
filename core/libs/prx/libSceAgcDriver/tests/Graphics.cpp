@@ -31,6 +31,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
@@ -18052,6 +18053,151 @@ void deferredPastPassBarrierTests() {
     recorder.Sync();
 }
 
+enum class PassSubmitStep { Work, End, Submit };
+
+struct PassSubmitEvent {
+    PassSubmitStep step;
+    VkCommandBuffer commands;
+    VkFence fence;
+    std::thread::id thread;
+};
+
+struct PassSubmitLog {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<PassSubmitEvent> events;
+    bool hold = false;
+};
+
+PassSubmitLog passSubmitLog;
+
+void notePassSubmit(PassSubmitStep step, VkCommandBuffer commands, VkFence fence = VK_NULL_HANDLE) {
+    {
+        const std::lock_guard lock(passSubmitLog.mutex);
+        passSubmitLog.events.push_back({step, commands, fence, std::this_thread::get_id()});
+    }
+    passSubmitLog.changed.notify_all();
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL passSubmitEnd(VkCommandBuffer commands) {
+    notePassSubmit(PassSubmitStep::End, commands);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL passSubmitQueue(VkQueue, std::uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
+    if (count != 1 || submits->commandBufferCount != 1) return VK_ERROR_UNKNOWN;
+    notePassSubmit(PassSubmitStep::Submit, submits->pCommandBuffers[0], fence);
+    std::unique_lock lock(passSubmitLog.mutex);
+    return passSubmitLog.changed.wait_for(lock, std::chrono::seconds(10), [] { return !passSubmitLog.hold; }) ? VK_SUCCESS : VK_ERROR_UNKNOWN;
+}
+
+PFN_vkVoidFunction VKAPI_CALL passSubmitProc(VkDevice device, const char* name) {
+    if (std::string_view(name) == "vkEndCommandBuffer") return reinterpret_cast<PFN_vkVoidFunction>(passSubmitEnd);
+    if (std::string_view(name) == "vkQueueSubmit") return reinterpret_cast<PFN_vkVoidFunction>(passSubmitQueue);
+    return passBarrierProc(device, name);
+}
+
+void deferredPastPassSubmitTests() {
+    using namespace AgcDriver::Graphics;
+    mock = MockVulkan{};
+    mock.deferFences = true;
+    auto context = mockContext();
+    context.deviceProc = passSubmitProc;
+    context.queue = makeHandle<VkQueue>();
+    const bool async = QueueSubmitter::Enabled();
+    const auto recording = std::this_thread::get_id();
+    struct SubmitterRelease {
+        VkDevice device;
+        ~SubmitterRelease() {
+            {
+                const std::lock_guard lock(passSubmitLog.mutex);
+                passSubmitLog.hold = false;
+            }
+            passSubmitLog.changed.notify_all();
+            QueueSubmitter::RetireDevice(device);
+        }
+    };
+    const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(context);
+    const SubmitterRelease release{context.device};
+    constexpr std::uint64_t Base = 0x7d0000000000ull;
+    constexpr std::size_t Bytes = 256;
+    const std::pair<std::uint64_t, std::uint64_t> read{Base, Base + Bytes};
+    const PassAccess reading{std::span(&read, 1), {}, {}, {}, false, false};
+    struct DeferredBatch {
+        std::uint64_t address = 0;
+        std::uint64_t serial = 0;
+        std::uint64_t ranIn = 0;
+        unsigned runs = 0;
+        VkCommandBuffer commands = VK_NULL_HANDLE;
+        std::weak_ptr<int> kept;
+    };
+    std::array<DeferredBatch, 2> batches;
+    passSubmitLog.hold = async;
+    for (std::size_t index = 0; index < batches.size(); ++index) {
+        auto& batch = batches[index];
+        batch.address = Base + 4096 * (index + 1);
+        Require(!recorder.StartDrawPass(1, false, false, reading).continued, "the first draw of a batch continued a pass");
+        recorder.LeaveRenderPassOpen(1, Recorder::NoTiming, false, reading);
+        batch.serial = recorder.OpenSerial();
+        Require(recorder.DeferPastPass({batch.address, batch.address + Bytes}, [&batch](Recorder& after) {
+            ++batch.runs;
+            batch.commands = after.Commands(PassBreak::Fill);
+            batch.ranIn = after.OpenSerial();
+            const auto object = std::make_shared<int>(0);
+            batch.kept = object;
+            after.Keep(object);
+            notePassSubmit(PassSubmitStep::Work, batch.commands);
+        }), "a write the pass does not touch was not deferred past it");
+        recorder.NotePendingWrite(batch.address, Bytes);
+        Require(batch.runs == 0 && recorder.PendingWriterSerial(batch.address, Bytes) == batch.serial, "a deferred write was not noted on the batch whose pass it waits for");
+        recorder.Submit();
+        Require(batch.runs == 1 && batch.ranIn == batch.serial, "deferred work did not run once in the batch whose pass it waited for");
+        Require(recorder.OpenSerial() == batch.serial + 1 && recorder.PendingWriterSerial(batch.address, Bytes) == batch.serial, "a deferred write left its batch when the batch was submitted");
+    }
+    Require(batches[0].commands != batches[1].commands, "two batches in flight shared a command buffer");
+    if (async) {
+        {
+            std::unique_lock lock(passSubmitLog.mutex);
+            const auto submits = [] { return std::count_if(passSubmitLog.events.begin(), passSubmitLog.events.end(), [](const auto& event) { return event.step == PassSubmitStep::Submit; }); };
+            Require(passSubmitLog.changed.wait_for(lock, std::chrono::seconds(5), [&] { return submits() != 0; }), "the queue submitter did not take the first batch");
+            Require(submits() == 1, "the second batch was submitted before the first submit returned");
+        }
+        recorder.Reap();
+        for (const auto& batch : batches) Require(recorder.PendingWriteOverlaps(batch.address, Bytes) && !batch.kept.expired(), "a deferred write was settled before its batch was submitted");
+        {
+            const std::lock_guard lock(passSubmitLog.mutex);
+            passSubmitLog.hold = false;
+        }
+        passSubmitLog.changed.notify_all();
+        QueueSubmitter::Existing(context.queue)->Drain();
+    }
+    std::array<VkFence, 2> fences{};
+    {
+        const std::lock_guard lock(passSubmitLog.mutex);
+        Require(passSubmitLog.events.size() == 3 * batches.size(), "a batch was not recorded, ended and submitted once");
+        for (std::size_t index = 0; index < batches.size(); ++index) {
+            std::vector<PassSubmitEvent> own;
+            std::copy_if(passSubmitLog.events.begin(), passSubmitLog.events.end(), std::back_inserter(own), [&](const auto& event) { return event.commands == batches[index].commands; });
+            Require(own.size() == 3 && own[0].step == PassSubmitStep::Work && own[1].step == PassSubmitStep::End && own[2].step == PassSubmitStep::Submit, "deferred work was not recorded before its batch was ended and submitted");
+            Require(own[0].thread == recording && own[1].thread == recording, "a batch with deferred work was not recorded on the recording thread");
+            Require((own[2].thread != recording) == async, "a batch with deferred work was submitted on the wrong thread");
+            fences[index] = own[2].fence;
+        }
+    }
+    Require(fences[0] != VK_NULL_HANDLE && fences[1] != VK_NULL_HANDLE && fences[0] != fences[1], "the batches do not have a fence each");
+    recorder.Reap();
+    for (const auto& batch : batches) Require(recorder.PendingWriteOverlaps(batch.address, Bytes) && !batch.kept.expired(), "a deferred write was settled before its batch completed");
+    mock.signaled.at(fences[0]) = true;
+    recorder.Reap();
+    recorder.ReleaseFinishedKeeps();
+    Require(!recorder.PendingWriteOverlaps(batches[0].address, Bytes) && batches[0].kept.expired(), "a completed batch kept its deferred write pending");
+    Require(recorder.PendingWriterSerial(batches[1].address, Bytes) == batches[1].serial && !batches[1].kept.expired(), "a batch's completion settled the deferred write of the next batch");
+    recorder.Sync();
+    recorder.ReleaseFinishedKeeps();
+    Require(!recorder.PendingWriteOverlaps(batches[1].address, Bytes) && batches[1].kept.expired() && batches[0].runs == 1 && batches[1].runs == 1, "a deferred write outlived its batch or ran again");
+}
+
 void recordedDrawRetentionTests() {
     using namespace AgcDriver::Graphics;
     mock = MockVulkan{};
@@ -18863,6 +19009,11 @@ int main(int argc, char** argv) {
             std::fputs("the allocation counter is not built into this binary\n", stderr);
             return 77;
 #endif
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--deferred-past-pass-submit") {
+            deferredPastPassSubmitTests();
+            std::cout << "work deferred past a render pass is recorded in its own batch before the batch is submitted\n";
+            return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--deferred-past-pass-barriers") {
             deferredPastPassBarrierTests();
