@@ -451,15 +451,29 @@ class SilentStubSectionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("All conventions checks passed", result.stdout)
 
-    def test_debt_outside_silent_stubs_does_not_exempt_export(self):
-        for section in ("Build", "Unknown function info", "Functional"):
-            with self.subTest(section=section):
-                self.require_rejected(f"# libSceExample technical debt\n\n### {section}\n\n{self.entry}")
+    def require_rejected_outside_silent_stubs(self, section):
+        self.require_rejected(f"# libSceExample technical debt\n\n### {section}\n\n{self.entry}")
 
-    def test_entries_after_silent_stubs_do_not_exempt_export(self):
-        for heading in ("# Other debt", "## Other debt", "### Functional"):
-            with self.subTest(heading=heading):
-                self.require_rejected(f"# libSceExample technical debt\n\n### Silent stubs\n\n{heading}\n\n{self.entry}")
+    def test_debt_in_build_does_not_exempt_export(self):
+        self.require_rejected_outside_silent_stubs("Build")
+
+    def test_debt_in_unknown_function_info_does_not_exempt_export(self):
+        self.require_rejected_outside_silent_stubs("Unknown function info")
+
+    def test_debt_in_functional_does_not_exempt_export(self):
+        self.require_rejected_outside_silent_stubs("Functional")
+
+    def require_rejected_after_silent_stubs(self, heading):
+        self.require_rejected(f"# libSceExample technical debt\n\n### Silent stubs\n\n{heading}\n\n{self.entry}")
+
+    def test_entry_under_a_later_top_heading_does_not_exempt_export(self):
+        self.require_rejected_after_silent_stubs("# Other debt")
+
+    def test_entry_under_a_later_second_level_heading_does_not_exempt_export(self):
+        self.require_rejected_after_silent_stubs("## Other debt")
+
+    def test_entry_under_a_later_section_does_not_exempt_export(self):
+        self.require_rejected_after_silent_stubs("### Functional")
 
     def test_file_entry_in_silent_stubs_exempts_export(self):
         self.require_accepted(f"# libSceExample technical debt\n\n### Silent stubs\n\n{self.entry}")
@@ -506,11 +520,14 @@ class SilentStubSectionTests(unittest.TestCase):
         self.assertIn("docs/dev/debt/libSceExample.md:5: error: [debt-file]", result.stdout)
         self.assertIn("docs/dev/debt/shader.md", result.stdout)
 
+    continued_entry = "- sceExample is unverified against the console\n  ([reference](../../../core/libs/prx/libSceExample/Reference.hpp)).\n"
+
     def test_entry_linking_core_on_a_continuation_line_goes_in_the_library_file(self):
-        entry = "- sceExample is unverified against the console\n  ([reference](../../../core/libs/prx/libSceExample/Reference.hpp)).\n"
-        result = self.check_stub(f"# libSceExample technical debt\n\n### Functional\n\n{entry}")
+        result = self.check_stub(f"# libSceExample technical debt\n\n### Functional\n\n{self.continued_entry}")
         self.assertNotIn("[debt-file]", result.stdout + result.stderr)
-        result = self.check_stub(f"# Project technical debt\n\n### Functional\n\n{entry.replace('../../../', '../../')}", "docs/dev/TechnicalDebt.md")
+
+    def test_entry_linking_core_on_a_continuation_line_is_rejected_in_the_index(self):
+        result = self.check_stub(f"# Project technical debt\n\n### Functional\n\n{self.continued_entry.replace('../../../', '../../')}", "docs/dev/TechnicalDebt.md")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("docs/dev/TechnicalDebt.md:5: error: [debt-file]", result.stdout)
         self.assertIn("docs/dev/debt/libSceExample.md", result.stdout)
@@ -685,6 +702,8 @@ class TestFixtureExportTests(unittest.TestCase):
         result = self.check({f"core/libs/prx/libSceAjm/include/Port{index}.hpp": f"{directive}\nint Port{index}();\n"
                              for index, directive in enumerate(allowed)})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_pragma_other_than_once_is_rejected_whatever_its_spacing(self):
         rejected = ("#pragma pack(1)", "#pragma  pack(1)", "#pragma oncely", "#pragma  once_more")
         result = self.check({f"core/libs/prx/libSceAjm/include/Port{index}.hpp": f"{directive}\nint Port{index}();\n"
                              for index, directive in enumerate(rejected)})
@@ -728,17 +747,22 @@ class TestFixtureExportTests(unittest.TestCase):
         self.assertIn("core/libs/prx/libSceLibcInternal/Export.cpp:1: error: [duplicate-export]", result.stdout)
         self.assertIn("setjmp_nid_postfix is also in libc", result.stdout)
 
-    def test_export_shadowing_a_spaced_or_split_assembly_export_is_a_duplicate(self):
-        for macro, call in (("APS5_ASM_FUNCTION", ' ("setjmp_nid_postfix")'),
-                            ("APS5_ASM_FUNCTION", '(\n        "setjmp_nid_postfix")'),
-                            ("APS5_SIGNAL_ASM_FUNCTION", ' (\n        "setjmp_nid_postfix")')):
-            with self.subTest(macro=macro, call=call):
-                result = self.check("core/libs/prx/libSceLibcInternal/Export.cpp",
-                                    "int APS5_VABI setjmp_nid_postfix(void) {\n    NotImplemented_nid_no_patch(__func__);\n    return 0;\n}\n",
-                                    base={"core/libs/prx/libc/src/JumpBuffer.cpp": 'asm(".text\\n"\n    ' + macro + call + '\n    "    ret\\n");\n'})
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn("core/libs/prx/libSceLibcInternal/Export.cpp:1: error: [duplicate-export]", result.stdout)
-                self.assertIn("setjmp_nid_postfix is also in libc", result.stdout)
+    def require_shadowed_assembly_export(self, macro, call):
+        result = self.check("core/libs/prx/libSceLibcInternal/Export.cpp",
+                            "int APS5_VABI setjmp_nid_postfix(void) {\n    NotImplemented_nid_no_patch(__func__);\n    return 0;\n}\n",
+                            base={"core/libs/prx/libc/src/JumpBuffer.cpp": 'asm(".text\\n"\n    ' + macro + call + '\n    "    ret\\n");\n'})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("core/libs/prx/libSceLibcInternal/Export.cpp:1: error: [duplicate-export]", result.stdout)
+        self.assertIn("setjmp_nid_postfix is also in libc", result.stdout)
+
+    def test_export_shadowing_a_spaced_assembly_export_is_a_duplicate(self):
+        self.require_shadowed_assembly_export("APS5_ASM_FUNCTION", ' ("setjmp_nid_postfix")')
+
+    def test_export_shadowing_a_split_assembly_export_is_a_duplicate(self):
+        self.require_shadowed_assembly_export("APS5_ASM_FUNCTION", '(\n        "setjmp_nid_postfix")')
+
+    def test_export_shadowing_a_spaced_and_split_signal_assembly_export_is_a_duplicate(self):
+        self.require_shadowed_assembly_export("APS5_SIGNAL_ASM_FUNCTION", ' (\n        "setjmp_nid_postfix")')
 
     def test_assembly_export_in_another_library_is_a_duplicate(self):
         result = self.check("core/libs/prx/libSceAudioOut/src/Clock.cpp",
@@ -812,13 +836,16 @@ class TestFixtureExportTests(unittest.TestCase):
         self.assertIn("core/libs/tests/Fixture.S:3: error: [comment]", result.stdout)
         self.assertNotIn("core/libs/tests/Fixture.S:2:", result.stdout)
 
+    licence_notice = ("/*-\n * Copyright (c) 1990 The Regents of the University of California.\n"
+                      " * Redistribution and use in source and binary forms, with or without\n"
+                      " * modification, are permitted provided that the conditions are met.\n */\n")
+
     def test_licence_notice_in_assembly_is_not_reported(self):
-        notice = ("/*-\n * Copyright (c) 1990 The Regents of the University of California.\n"
-                  " * Redistribution and use in source and binary forms, with or without\n"
-                  " * modification, are permitted provided that the conditions are met.\n */\n")
-        result = self.check("core/libs/tests/Fixture.S", notice + ".text\n    ret\n")
+        result = self.check("core/libs/tests/Fixture.S", self.licence_notice + ".text\n    ret\n")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        result = self.check("core/libs/tests/Fixture.S", notice + ".text\n    // save the frame\n    ret\n")
+
+    def test_comment_after_a_licence_notice_in_assembly_is_reported(self):
+        result = self.check("core/libs/tests/Fixture.S", self.licence_notice + ".text\n    // save the frame\n    ret\n")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("core/libs/tests/Fixture.S:7: error: [comment]", result.stdout)
 
