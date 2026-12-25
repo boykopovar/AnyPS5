@@ -99,8 +99,9 @@ inline bool RuntimeBufferFormat(bool compute, bool descriptorFormatted, bool typ
     static const bool enabled = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_FORMAT") == nullptr;
     static const bool typedFormat = std::getenv("APS5_RUNTIME_TYPED_BUFFER_FORMAT") != nullptr;
     static const bool formattedFormat = std::getenv("APS5_RUNTIME_FORMATTED_BUFFER_FORMAT") != nullptr;
+    static const bool writtenFormattedFormat = std::getenv("APS5_RUNTIME_WRITTEN_FORMATTED_BUFFER_FORMAT") != nullptr;
     if (!compute || !enabled) return false;
-    if (descriptorFormatted) return formattedFormat && readOnly;
+    if (descriptorFormatted) return formattedFormat && (readOnly || writtenFormattedFormat);
     return !typed || typedFormat;
 }
 
