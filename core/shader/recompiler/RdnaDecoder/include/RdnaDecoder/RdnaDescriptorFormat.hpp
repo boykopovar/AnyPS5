@@ -66,6 +66,7 @@ inline constexpr IrBufferFormat FmaskExpansion = IrBufferFormat::Fmask8_S2_F1;
 inline constexpr std::uint32_t GcnBufferWord1Mask = 0xffff0fffu;
 [[nodiscard]] std::uint32_t GcnImageFormat(std::uint32_t dataFormat, std::uint32_t numberFormat);
 [[nodiscard]] std::array<std::uint32_t, 8> GcnImageWords(std::span<const std::uint32_t, 8> words);
+[[nodiscard]] constexpr std::uint32_t GcnImageArrayDepth(std::uint32_t word6) { return ((word6 >> 8u) & 0x1fffu) + 1u; }
 [[nodiscard]] constexpr std::uint32_t GcnImageTilingIndex(std::uint32_t word7) { return word7 & 0x1fu; }
 [[nodiscard]] constexpr bool GcnImagePow2Pad(std::uint32_t word7) { return ((word7 >> 5u) & 1u) != 0u; }
 [[nodiscard]] constexpr std::uint32_t GcnImagePitch(std::uint32_t word7) { return ((word7 >> 6u) & 0x3fffu) + 1u; }

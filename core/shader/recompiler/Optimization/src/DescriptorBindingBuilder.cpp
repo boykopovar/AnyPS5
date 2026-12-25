@@ -453,6 +453,11 @@ bool StorageReadFormat(std::span<const std::uint64_t> formats, const DescriptorV
     return code / 64u < formats.size() && ((formats[code / 64u] >> (code % 64u)) & 1u) != 0u;
 }
 
+bool StorageReadAtomicFormat(const DescriptorValue& descriptor) {
+    const auto code = (descriptor.dwords[1] >> 20u) & 0x1ffu;
+    return code == static_cast<std::uint32_t>(IrBufferFormat::Format32UInt) || code == static_cast<std::uint32_t>(IrBufferFormat::Format32SInt) || code == static_cast<std::uint32_t>(IrBufferFormat::Format32Float);
+}
+
 const char* BufferFieldsRejection(const BufferResource& buffer, const BufferFields& fields) {
     const auto format = (fields.word3 >> 12u) & 0x7fu;
     if (buffer.descriptorFormatted && format > static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float)) return "buffer specialization has an unsupported format";
@@ -694,7 +699,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
         if (storage != NoTable) {
             const auto& descriptor = snapshot.images.at(index);
             const auto& written = info.runtimeImageModes.at(storage).at(imageModes[storage]);
-            const bool enabled = ResourceMaterializer::StorageReadCandidate(written, modes.at(imageModes[index])) && descriptor == snapshot.images.at(storage) && (written.atomic64 ? (descriptor.dwords[3] & 0xfffu) == ShaderImageIdentitySwizzle : StorageReadFormat(storageReadFormats, descriptor));
+            const bool enabled = ResourceMaterializer::StorageReadCandidate(written, modes.at(imageModes[index])) && descriptor == snapshot.images.at(storage) && (written.atomic64 ? (descriptor.dwords[3] & 0xfffu) == ShaderImageIdentitySwizzle : written.atomic ? StorageReadAtomicFormat(descriptor) : StorageReadFormat(storageReadFormats, descriptor));
             plan.specialization.push_back({PipelineSpecialization::StorageReadBase + index, enabled ? imageModes[storage] + 1u : 0u});
         }
         const auto& image = info.images[index];
