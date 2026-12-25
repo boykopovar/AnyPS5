@@ -790,12 +790,18 @@ int32_t APS5_VABI scePngDecCreate(const PngDecCreateParam* param, void* memoryAd
     localContext.attribute = localParam.attribute;
     localContext.maxImageWidth = (localParam.max_image_width + 7u) & ~7u;
     localContext.memorySize = requiredMemory(localParam) - 144u;
+    const auto rollbackContext = [context, hadPrevContext, &prevContext] {
+        const Context& restore = hadPrevContext ? prevContext : Context{};
+        if (!CopyOutPreservingErrno(context, &restore, sizeof(restore)) || !hadPrevContext) {
+            forgetStream(context);
+        }
+    };
     if (!CopyOutPreservingErrno(context, &localContext, sizeof(localContext))) {
+        rollbackContext();
         return SCE_PNG_DEC_ERROR_INVALID_ADDR;
     }
     if (!CopyOutPreservingErrno(handle, &context, sizeof(context))) {
-        const Context& restore = hadPrevContext ? prevContext : Context{};
-        CopyOutPreservingErrno(context, &restore, sizeof(restore));
+        rollbackContext();
         return SCE_PNG_DEC_ERROR_INVALID_ADDR;
     }
     forgetStream(context);
