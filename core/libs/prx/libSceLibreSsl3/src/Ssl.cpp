@@ -103,6 +103,12 @@ void WriteField(TObject* object, TField TObject::* field, const std::type_identi
     WriteGuest(&(object->*field), value, function);
 }
 
+bool ParentContext(const LibreSsl3SslCtx* context, const char* function) {
+    const void* method = ReadField(context, &LibreSsl3SslCtx::method, function);
+    return method == TLS_client_method_nid_postfix() || method == SSLv23_server_method_nid_postfix() ||
+           method == DTLSv1_client_method_nid_postfix() || method == DTLSv1_server_method_nid_postfix();
+}
+
 bool ValidGuestAlpnList(const std::uint8_t* list, std::uint32_t length, const char* function) {
     std::array<std::uint8_t, 4096> chunk;
     std::uint32_t next = 0;
@@ -149,6 +155,27 @@ LibreSslSslInternal* ParentInternal(LibreSsl3Ssl* ssl, const char* function) {
 }
 
 int SetContextVersionBound(LibreSsl3SslCtx* context, std::uint16_t version, bool minimum, const char* function) {
+    if (context && ParentContext(context, function)) {
+        auto* const parent = reinterpret_cast<LibreSslCtx*>(context);
+        const auto* parentMethod = static_cast<const LibreSslMethod*>(ReadField(parent, &LibreSslCtx::method, function));
+        const LibreSslMethodInternal* methodInternal = ReadField(parentMethod, &LibreSslMethod::internal, function);
+        const std::uint16_t methodLow = ReadField(methodInternal, &LibreSslMethodInternal::minVersion, function);
+        const bool dtls = TlsVersion(methodLow) != 0;
+        const auto tlsEquivalent = [dtls](std::uint16_t value) { return dtls ? TlsVersion(value) : value; };
+        const LibreSsl3SslMethod range{dtls, 0, 0, tlsEquivalent(methodLow),
+                                       tlsEquivalent(ReadField(methodInternal, &LibreSslMethodInternal::maxVersion, function))};
+        LibreSslCtxInternal* const internal = ReadField(parent, &LibreSslCtx::internal, function);
+        std::uint16_t low = tlsEquivalent(ReadField(internal, &LibreSslCtxInternal::minVersion, function));
+        std::uint16_t high = tlsEquivalent(ReadField(internal, &LibreSslCtxInternal::maxVersion, function));
+        std::uint16_t protoVersion = 0;
+        const int result = minimum ? SetVersionBound(range, version, true, high, low, protoVersion)
+                                   : SetVersionBound(range, version, false, low, high, protoVersion);
+        if (!result) return 0;
+        const std::uint16_t bound = minimum ? low : high;
+        WriteField(internal, minimum ? &LibreSslCtxInternal::minVersion : &LibreSslCtxInternal::maxVersion,
+                   dtls ? DtlsVersion(bound) : bound, function);
+        return 1;
+    }
     const auto* method =
         context ? static_cast<const LibreSsl3SslMethod*>(ReadField(context, &LibreSsl3SslCtx::method, function)) : nullptr;
     if (!method)
@@ -258,6 +285,8 @@ int APS5_VABI SSL_set_quic_transport_params_nid_postfix(LibreSsl3Ssl* ssl, const
         throw std::invalid_argument("SSL_set_quic_transport_params requires an SSL");
     if (!params && paramsLength > 0)
         throw std::invalid_argument("SSL_set_quic_transport_params requires parameters for a non-zero length");
+    if (ParentLayout(ssl, __func__))
+        NotImplemented_nid_no_patch("SSL_set_quic_transport_params on a libSceLibreSsl connection");
     FreeZero(ssl->quicTransportParams, ssl->quicTransportParamsLength);
     ssl->quicTransportParams = nullptr;
     ssl->quicTransportParamsLength = 0;
@@ -277,10 +306,6 @@ int APS5_VABI SSL_SESSION_up_ref_nid_postfix(LibreSsl3SslSession* session) {
     return RetainGuest(session, __func__);
 }
 
-void APS5_VABI SSL_SESSION_free_nid_disambig1_nid_postfix(LibreSsl3SslSession* session) {
-    if (session) NotImplemented_nid_no_patch("SSL_SESSION_free of a libSceLibreSsl3 session");
-}
-
 int APS5_VABI SSL_set_session_nid_disambig1_nid_postfix(LibreSslSsl* ssl, LibreSsl3SslSession* session) {
     if (session) NotImplemented_nid_no_patch("SSL_set_session with a libSceLibreSsl3 session");
     if (!ssl) APS5_INVALID_ARG_EX;
@@ -294,8 +319,10 @@ LibreSsl3SslSession* APS5_VABI SSL_get1_session_nid_disambig1_nid_postfix(LibreS
         if (ParentSession(ssl, __func__) == nullptr) return nullptr;
         NotImplemented_nid_no_patch("SSL_get1_session of a libSceLibreSsl session");
     }
-    if (ReadField(ssl, &LibreSsl3Ssl::session, __func__) == nullptr) return nullptr;
-    NotImplemented_nid_no_patch("SSL_get1_session of a libSceLibreSsl3 session");
+    auto* const session = static_cast<LibreSsl3SslSession*>(ReadField(ssl, &LibreSsl3Ssl::session, __func__));
+    if (!session) return nullptr;
+    SSL_SESSION_up_ref_nid_postfix(session);
+    return session;
 }
 
 LibreSsl3X509* APS5_VABI SSL_get_peer_certificate_nid_disambig1_nid_postfix(const LibreSsl3Ssl* ssl) {
@@ -305,8 +332,12 @@ LibreSsl3X509* APS5_VABI SSL_get_peer_certificate_nid_disambig1_nid_postfix(cons
         if (session == nullptr || ReadField(session, &LibreSslSession::peer, __func__) == nullptr) return nullptr;
         NotImplemented_nid_no_patch("SSL_get_peer_certificate of a libSceLibreSsl session");
     }
-    if (ReadField(ssl, &LibreSsl3Ssl::session, __func__) == nullptr) return nullptr;
-    NotImplemented_nid_no_patch("SSL_get_peer_certificate of a libSceLibreSsl3 session");
+    const auto* const session = static_cast<const LibreSsl3SslSession*>(ReadField(ssl, &LibreSsl3Ssl::session, __func__));
+    if (!session) return nullptr;
+    auto* const certificate = static_cast<LibreSsl3X509*>(ReadField(session, &LibreSsl3SslSession::peerCert, __func__));
+    if (!certificate) return nullptr;
+    X509_up_ref_nid_postfix(certificate);
+    return certificate;
 }
 
 const char* APS5_VABI SSL_get_version_nid_postfix(const LibreSsl3Ssl* ssl) {
@@ -389,7 +420,9 @@ std::size_t APS5_VABI SSL_get_client_random_nid_postfix(const LibreSsl3Ssl* ssl,
         throw std::invalid_argument("SSL_get_client_random requires an SSL");
     const auto length = std::min(randomSize, maxOut);
     if (length == 0) return 0;
-    const auto* state = ReadField(ssl, &LibreSsl3Ssl::s3, __func__);
+    const auto* state = ParentLayout(ssl, __func__)
+        ? static_cast<const LibreSsl3Ssl3State*>(ReadField(reinterpret_cast<const LibreSslSsl*>(ssl), &LibreSslSsl::s3, __func__))
+        : ReadField(ssl, &LibreSsl3Ssl::s3, __func__);
     if (!state)
         throw std::invalid_argument("SSL_get_client_random requires SSL3 state");
     std::array<unsigned char, randomSize> random;
@@ -401,6 +434,7 @@ std::size_t APS5_VABI SSL_get_client_random_nid_postfix(const LibreSsl3Ssl* ssl,
 void APS5_VABI SSL_CTX_set_keylog_callback_nid_postfix(LibreSsl3SslCtx* context, LibreSsl3KeylogCallback callback) {
     if (!context)
         throw std::invalid_argument("SSL_CTX_set_keylog_callback requires a context");
+    if (ParentContext(context, __func__)) return;
     WriteField(context, &LibreSsl3SslCtx::keylogCallback, reinterpret_cast<void*>(callback), __func__);
 }
 

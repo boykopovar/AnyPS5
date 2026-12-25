@@ -4,6 +4,19 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+
+template <typename Callable>
+static bool Faults(const char* function, Callable&& callable) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t length = std::strlen(function);
+        return std::strncmp(message, function, length) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
 
 int main() {
     std::array<std::uint8_t, 48> bytes;
@@ -31,5 +44,11 @@ int main() {
     libSceAvSettingUnknown_A143jTEYkNw_nid_no_patch(nullptr);
     libSceAvSettingUnknown_mp2s52Yr4pc_nid_no_patch(nullptr);
     libSceAvSettingUnknown_cK_plus_dKi9GYYA_nid_no_patch(nullptr);
+    auto* unreadable = reinterpret_cast<std::int32_t*>(0x10);
+    if (!Faults("sceAvControlSetVideoOutSource", [&] { sceAvControlSetVideoOutSource(unreadable, 1); })) std::abort();
+    if (!Faults("sceAvSettingSetVideoOutSource", [&] { sceAvSettingSetVideoOutSource(unreadable, 1); })) std::abort();
+    if (!Faults("libSceAvSettingUnknown_A143jTEYkNw_nid_no_patch", [&] { libSceAvSettingUnknown_A143jTEYkNw_nid_no_patch(unreadable); })) std::abort();
+    if (!Faults("libSceAvSettingUnknown_mp2s52Yr4pc_nid_no_patch", [&] { libSceAvSettingUnknown_mp2s52Yr4pc_nid_no_patch(unreadable); })) std::abort();
+    if (!Faults("libSceAvSettingUnknown_cK_plus_dKi9GYYA_nid_no_patch", [&] { libSceAvSettingUnknown_cK_plus_dKi9GYYA_nid_no_patch(unreadable); })) std::abort();
     return 0;
 }

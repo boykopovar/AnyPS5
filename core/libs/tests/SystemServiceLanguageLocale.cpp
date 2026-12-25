@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <map>
 #include <string>
 #include <string_view>
@@ -333,6 +334,22 @@ void RequirePosixLanguageFallback() {
     }
 }
 
+void RequireWindowsLanguagePreferences() {
+    using namespace SystemServiceLocale;
+    constexpr wchar_t preferred[] = L"lt-LT\0fr-CA\0en-US\0";
+    const auto locales = WindowsLocaleNames({preferred, std::size(preferred)}, L"de-DE");
+    Require(locales == std::vector<std::string>{"lt-LT", "fr-CA", "en-US", "de-DE"}, "Windows language preference order");
+
+    std::vector<std::string> notices;
+    Require(Resolve(locales, notices) == FrenchCanada && notices.empty(), "Windows preferred language before regional formats");
+    Require(Resolve(WindowsLocaleNames({}, L"de-DE"), notices) == German && notices.empty(), "Windows regional fallback without language preferences");
+
+    constexpr wchar_t unsupported[] = L"lt-LT\0lv-LV\0";
+    Require(Resolve(WindowsLocaleNames({unsupported, std::size(unsupported)}, L"es-MX"), notices) == SpanishLatinAmerica &&
+        notices.empty(), "Windows fallback when languages have no console match");
+    Require(WindowsLocaleNames({preferred, std::size(preferred)}, {}).size() == 3, "Windows preferences without a regional locale");
+}
+
 }
 
 int main() {
@@ -349,4 +366,5 @@ int main() {
     RequirePosixSource();
     RequireHostResolution();
     RequirePosixLanguageFallback();
+    RequireWindowsLanguagePreferences();
 }

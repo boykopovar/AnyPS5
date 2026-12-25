@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <memory>
 #include <stdexcept>
@@ -13,6 +14,18 @@
 static constexpr int SCE_OK = 0;
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+template <typename Callable>
+bool Faults(const char* function, Callable&& callable) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t length = std::strlen(function);
+        return std::strncmp(message, function, length) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
 
 template <typename TResult>
 static bool RejectsNull(TResult (APS5_VABI *accessor)(const KernelEvent*)) {
@@ -512,7 +525,7 @@ static void VerifyInvalidQueueAttributes() {
     const KernelUseconds timeout = 0;
     Require(sceKernelWaitEqueue(eq, &event, 0, &count, &timeout) == SCE_KERNEL_ERROR_EINVAL);
     Require(sceKernelWaitEqueue(eq, &event, -1, &count, &timeout) == SCE_KERNEL_ERROR_EINVAL);
-    Require(sceKernelWaitEqueue(eq, &event, 1, nullptr, &timeout) == SCE_KERNEL_ERROR_EINVAL);
+    Require(Faults("sceKernelWaitEqueue", [&] { sceKernelWaitEqueue(eq, &event, 1, nullptr, &timeout); }));
     Require(sceKernelWaitEqueue(eq, nullptr, 1, &count, &timeout) == SCE_KERNEL_ERROR_EFAULT);
     Require(sceKernelDeleteEqueue(eq) == SCE_OK);
 }
@@ -530,7 +543,9 @@ static void VerifyFailedWaitClearsCount() {
     count = -1;
     Require(sceKernelWaitEqueue(eq, nullptr, 2, &count, &poll) == SCE_KERNEL_ERROR_EFAULT && count == 0);
     count = -1;
+    events[0].ident = UINTPTR_MAX;
     Require(sceKernelWaitEqueue(eq, events, 2, &count, &poll) == SCE_KERNEL_ERROR_ETIMEDOUT && count == 0);
+    Require(events[0].ident == UINTPTR_MAX);
     count = -1;
     Require(sceKernelWaitEqueue(eq, events, 2, &count, reinterpret_cast<const KernelUseconds*>(1)) == SCE_KERNEL_ERROR_EFAULT && count == 0);
     Require(sceKernelWaitEqueue(eq, events, 2, reinterpret_cast<int*>(1), &poll) == SCE_KERNEL_ERROR_EFAULT);
@@ -705,9 +720,26 @@ static void VerifyEqueueDeleteEvent() {
     Require(sceKernelDeleteEqueue(fresh) == SCE_OK);
 }
 
+static void VerifyFaultedWaitKeepsEvents() {
+    KernelEqueue eq = 0;
+    KernelEvent events[2]{};
+    int count = -1;
+    const KernelUseconds poll = 0;
+    Require(sceKernelCreateEqueue(&eq, "faulted wait") == SCE_OK);
+    Require(sceKernelAddUserEventEdge(eq, 9) == SCE_OK);
+    Require(sceKernelTriggerUserEvent(eq, 9, nullptr) == SCE_OK);
+    Require(sceKernelWaitEqueue(eq, events, 2, reinterpret_cast<int*>(1), &poll) == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelWaitEqueue(eq, events, 2, &count, &poll) == SCE_OK && count == 1 && sceKernelGetEventId(&events[0]) == 9);
+    Require(sceKernelTriggerUserEvent(eq, 9, nullptr) == SCE_OK);
+    Require(sceKernelWaitEqueue(eq, reinterpret_cast<KernelEvent*>(1), 2, &count, &poll) == SCE_KERNEL_ERROR_EFAULT && count == 0);
+    Require(sceKernelWaitEqueue(eq, events, 2, &count, &poll) == SCE_OK && count == 1 && sceKernelGetEventId(&events[0]) == 9);
+    Require(sceKernelDeleteEqueue(eq) == SCE_OK);
+}
+
 int main() {
     VerifyInvalidQueueAttributes();
     VerifyFailedWaitClearsCount();
+    VerifyFaultedWaitKeepsEvents();
     VerifyStaleHandleRefusedAfterDescriptorReuse();
     VerifyEqueueDeleteEvent();
     VerifyPeriodicTimer();

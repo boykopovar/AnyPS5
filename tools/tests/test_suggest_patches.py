@@ -166,6 +166,32 @@ class PatchAdvisorTests(unittest.TestCase):
         run.return_value.stderr = ""
         self.assertEqual(self.advise(), 1)
 
+    def test_input_errors_name_the_paths(self):
+        self.param.write_text("{not json", encoding="utf-8")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.advise(), 2)
+        self.assertIn(str(self.param), stderr.getvalue())
+        self.param.write_text(json.dumps({"titleId": "TEST00001", "contentVersion": "01.000.000"}), encoding="utf-8")
+        (self.catalog / "index.json").write_text("{not json", encoding="utf-8")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.advise(), 2)
+        self.assertIn(str(self.catalog / "index.json"), stderr.getvalue())
+        self.write_index()
+        self.input = self.root / "missing.bin"
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.advise(), 2)
+        self.assertIn(str(self.input), stderr.getvalue())
+        self.input.write_bytes(b"main executable")
+        not_directory = self.root / "not-a-directory"
+        not_directory.write_bytes(b"x")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.advise("--sce-module-path", str(not_directory)), 2)
+        self.assertIn(str(not_directory), stderr.getvalue())
+
     @patch.object(suggest_patches.subprocess, "run")
     def test_excessively_nested_json_is_a_usage_error(self, run):
         depth = sys.getrecursionlimit() + 64
@@ -903,6 +929,95 @@ class ValidateEntryTests(unittest.TestCase):
                 entry = self.setup(directory, text)
                 with self.assertRaisesRegex(ValueError, message):
                     suggest_patches.validate_entry(Path(directory), entry)
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="patch advisor closed pipe-")
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name).resolve()
+        self.catalog = self.root / "catalog"
+        self.catalog.mkdir()
+        self.input = self.root / "eboot.bin"
+        self.input.write_bytes(b"main executable")
+        self.module = self.root / "Media" / "Modules" / "module.prx"
+        self.module.parent.mkdir(parents=True)
+        self.module.write_bytes(b"module version one")
+        self.param = self.root / "param.json"
+        self.param.write_text(json.dumps({"titleId": "TEST00001", "contentVersion": "01.000.000"}))
+        self.relinker = self.root / "relinker"
+        self.relinker.write_bytes(b"fixture")
+        (self.catalog / "patch.toml").write_text('format = 1\n[[patch]]\ntarget = "Media/Modules/module.prx"\nva = 0x1000\nexpected = "00"\nvalue = "01"\n')
+        entry = {"titleId": "TEST00001", "contentVersion": "01.000.000", "patch": "patch.toml",
+                 "targets": {"Media/Modules/module.prx": hashlib.sha256(self.module.read_bytes()).hexdigest()}}
+        (self.catalog / "index.json").write_text(json.dumps({"format": 1, "entries": [entry]}))
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        for options in ([], ["--json"]):
+            with self.subTest(options=options):
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                stream = os.fdopen(write_fd, "w", encoding="utf-8")
+                errors = io.StringIO()
+                try:
+                    with patch.object(suggest_patches.subprocess, "run") as run:
+                        run.return_value.returncode = 0
+                        run.return_value.stdout = VERIFIED
+                        run.return_value.stderr = ""
+                        with patch.object(sys, "stdout", stream), patch.object(sys, "stderr", errors):
+                            code = suggest_patches.main(["--catalog", str(self.catalog), "--param-json", str(self.param),
+                                                         "--input", str(self.input), "--relinker", str(self.relinker),
+                                                         "--module-dir", "Media/Modules", *options])
+                    self.assertEqual(code, 0)
+                    self.assertEqual(errors.getvalue(), "")
+                finally:
+                    stream.close()
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = suggest_patches.sys.stdout
+        try:
+            suggest_patches.sys.stdout = None
+            suggest_patches.write_stdout("output")
+        finally:
+            suggest_patches.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = suggest_patches.sys.stdout
+        try:
+            broken = BrokenPipe()
+            suggest_patches.sys.stdout = broken
+            with patch.object(suggest_patches.os, "open", side_effect=OSError(24, "too many open files")):
+                suggest_patches.write_stdout("output")
+            self.assertIsNot(suggest_patches.sys.stdout, broken)
+            suggest_patches.sys.stdout.flush()
+        finally:
+            suggest_patches.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = suggest_patches.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            suggest_patches.sys.stdout = broken
+            with patch.object(suggest_patches.os, "open", return_value=devnull), \
+                    patch.object(suggest_patches.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                suggest_patches.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(suggest_patches.sys.stdout, broken)
+            suggest_patches.sys.stdout.flush()
+        finally:
+            suggest_patches.sys.stdout = original
 
 
 if __name__ == "__main__":

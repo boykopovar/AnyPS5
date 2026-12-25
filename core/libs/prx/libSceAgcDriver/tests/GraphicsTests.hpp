@@ -35,6 +35,7 @@ struct TextureDetilerTestAccess {
 void RunTextureFormatTests();
 void RunSampledFormatMessageTests();
 void RunTextureTilingTests();
+void RunTextureTilingMessageTests();
 void RunGuestTextureResourceTests();
 void RunGuestTextureResourceMessageTests();
 void RunDepthSurfaceReuseTests(std::string_view mode = {});
@@ -44,5 +45,8 @@ void RunSamplerBorderColorMessageTests();
 #endif
 void RunLastRecordIndicesTests();
 void RunTextureDetilerTests(const AgcDriver::Graphics::Context& context, const TextureDetilerTestAccess& access);
+bool CountsTestAllocations();
+void BeginTestAllocationCount();
+std::size_t EndTestAllocationCount();
 
 #endif

@@ -12,6 +12,7 @@
 #include <mutex>
 #include <new>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -53,14 +54,19 @@ struct GuestFileMode {
     bool append = false;
 };
 
-static std::optional<GuestFileMode> ParseFileMode(const char* mode) {
+static int CopyGuestMode_nid_no_patch(const char* mode, std::string& destination) {
+    return CopyGuestString_nid_no_patch(mode, 64, destination);
+}
+
+static std::optional<GuestFileMode> ParseFileMode(std::string_view mode) {
+    if (mode.empty()) return std::nullopt;
     const char access = mode[0];
     if (access != 'r' && access != 'w' && access != 'a') return std::nullopt;
     bool update = false;
     bool exclusive = false;
-    for (const char* flag = mode + 1; *flag != '\0' && std::strchr("b+xev", *flag) != nullptr; ++flag) {
-        if (*flag == '+') update = true;
-        if (*flag == 'x') exclusive = true;
+    for (std::size_t index = 1; index < mode.size() && std::strchr("b+xev", mode[index]) != nullptr; ++index) {
+        if (mode[index] == '+') update = true;
+        if (mode[index] == 'x') exclusive = true;
     }
     if (exclusive && access == 'r' && !update) return std::nullopt;
     GuestFileMode result{std::string(1, access), access != 'r' || update, exclusive, access == 'a'};
@@ -442,7 +448,9 @@ extern "C" {
 
 FileStream* APS5_VABI fdopen_nid_postfix(int descriptor, const char* mode) {
     if (!mode) { errno = 22; return nullptr; }
-    const auto parsed = ParseFileMode(mode);
+    std::string modeText;
+    if (const int error = CopyGuestMode_nid_no_patch(mode, modeText)) { errno = error; return nullptr; }
+    const auto parsed = ParseFileMode(modeText);
     if (!parsed) { errno = 22; return nullptr; }
     if (descriptor < 0) return nullptr;
     AppArchiveRefuseDescriptor_nid_no_patch(descriptor, "fdopen");
@@ -611,8 +619,19 @@ FileStream* APS5_VABI freopen_nid_postfix(const char* filename, const char* mode
     try {
         std::lock_guard<std::recursive_mutex> gateLock(*lease.Gate());
         if (!filename) { errno = stream->IsOpen() ? 45 : 9; return nullptr; }
-        const auto parsed = ParseFileMode(mode);
+        std::string modeText;
+        if (const int error = CopyGuestMode_nid_no_patch(mode, modeText)) { errno = error; return nullptr; }
+        const auto parsed = ParseFileMode(modeText);
         if (!parsed) { errno = 22; return nullptr; }
+        std::string guestName;
+        if (const int error = CopyGuestPath_nid_no_patch(filename, guestName)) {
+            if (stream->IsHostStandard()) stream->Detach();
+            else if (stream->IsOpen()) static_cast<void>(stream->CloseNativeUnderGate_nid_no_patch());
+            RetireFileStream_nid_no_patch(stream);
+            errno = error;
+            return nullptr;
+        }
+        filename = guestName.c_str();
         if (IsRandomDevicePath(filename)) {
             if (parsed->writes) throw std::runtime_error(std::string(__func__) + ": writing to " + filename + " is not implemented");
             const auto reservation = ReserveFileStreamReopen_nid_no_patch(stream);
@@ -737,7 +756,9 @@ static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path
 FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) {
     if (!mode) throw std::runtime_error(std::string(__func__) + ": " + FOPEN_MSG_NULL_ARG);
     [[maybe_unused]] const int callerErrno = errno;
-    const auto parsed = ParseFileMode(mode);
+    std::string modeText;
+    if (const int error = CopyGuestMode_nid_no_patch(mode, modeText)) { errno = error; return nullptr; }
+    const auto parsed = ParseFileMode(modeText);
     if (!parsed) {
         errno = EINVAL;
         return nullptr;
@@ -1001,7 +1022,7 @@ void DetachFileStreamAliasesForNative_nid_no_patch(FileStream* source, std::FILE
 void ReleaseFileStreamAliasPushbackBuffers_nid_no_patch(FileStream* source, std::FILE* native) {
     std::lock_guard<std::recursive_mutex> lock(FileStreamRegistryMutex_nid_no_patch());
     for (FileStream* cur = FileStreamRegistryHead_nid_no_patch(); cur != nullptr; cur = cur->_nextStream_nid_no_patch) {
-        if (cur == source || !cur->pushbackBuffer || cur->RawHandle_nid_no_patch() != native) continue;
+        if (cur == source || cur->RawHandle_nid_no_patch() != native) continue;
         ::_lock_file(native);
         cur->ReleasePushbackBuffer(native);
         ::_unlock_file(native);
@@ -1369,6 +1390,8 @@ static bool WritingStream(std::FILE* native) {
     return (state.load() & UcrtWriting) != 0;
 #elif defined(__GLIBC__)
     return ::__fwriting(native) != 0;
+#elif defined(__APPLE__)
+    return (native->_flags & __SWR) != 0;
 #else
     return true;
 #endif
@@ -1432,6 +1455,7 @@ int APS5_VABI fseeko_nid_postfix(FileStream* stream, std::int64_t offset, int or
     const SeekLock lock(stream);
     if (!ResolveSeekTarget(stream, offset, origin)) return -1;
 #ifdef _WIN32
+    if (!WritingStream(native)) stream->DropPushbackBuffer();
     const int result = _fseeki64(native, offset, origin);
 #else
     static_assert(sizeof(off_t) == 8);
@@ -1532,16 +1556,72 @@ void APS5_VABI rewind_nid_postfix(FileStream* stream) {
     stream->ClearError();
 }
 
+static std::size_t FputsHostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long queried = sysconf(_SC_PAGESIZE);
+    return queried > 0 ? static_cast<std::size_t>(queried) : 4096;
+#endif
+}
+
+static void CopyFputsGuestChunk(void* destination, const char* source, std::size_t bytes) {
+    if (!GuestCopyIn_nid_no_patch(destination, source, bytes)) GuestFault_nid_no_patch("fputs_nid_postfix");
+}
+
+static std::size_t NextFputsGuestChunk(const char* str, std::size_t offset, char* chunk, std::size_t capacity, std::size_t page) {
+    const auto start = reinterpret_cast<std::uintptr_t>(str);
+    if (start > std::numeric_limits<std::uintptr_t>::max() - offset) GuestFault_nid_no_patch("fputs_nid_postfix");
+    const auto current = start + offset;
+    const auto remaining = page - current % page;
+    const auto count = remaining < capacity ? remaining : capacity;
+    CopyFputsGuestChunk(chunk, reinterpret_cast<const char*>(current), count);
+    return count;
+}
+
+static std::string CopyFputsGuestText(const char* str, char first) {
+    std::string text;
+    if (first == '\0') return text;
+    text.push_back(first);
+    const std::size_t page = FputsHostPageSize();
+    char chunk[256];
+    for (std::size_t offset = 1;;) {
+        const auto count = NextFputsGuestChunk(str, offset, chunk, sizeof(chunk), page);
+        if (const auto* end = static_cast<const char*>(std::memchr(chunk, 0, count))) {
+            text.append(chunk, static_cast<std::size_t>(end - chunk));
+            return text;
+        }
+        text.append(chunk, count);
+        offset += count;
+    }
+}
+
 int APS5_VABI fputs_nid_postfix(const char* str, FileStream* stream) {
     if (!str) GuestFault_nid_no_patch(__func__);
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) return -1;
     auto* native = GetStreamHandle(stream);
     stream->Orientation(-1);
-    if (*str != '\0' && !stream->SwitchToWriting()) return -1;
+    char first = 0;
+    CopyFputsGuestChunk(&first, str, 1);
+    if (first != '\0' && !stream->SwitchToWriting()) return -1;
+    std::string text;
+    try {
+        text = CopyFputsGuestText(str, first);
+    } catch (const std::bad_alloc&) {
+        stream->SyncStatus();
+        errno = 12;
+        return EOF;
+    } catch (const std::length_error&) {
+        stream->SyncStatus();
+        errno = 12;
+        return EOF;
+    }
     const int previousError = errno;
     errno = 0;
-    const int result = std::fputs(str, native);
+    const int result = std::fputs(text.c_str(), native);
     const int nativeError = errno;
     if (result == EOF) stream->DropFailedUnbufferedWrite();
     stream->SyncStatus();

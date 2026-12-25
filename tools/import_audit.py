@@ -857,7 +857,7 @@ def module_files(directory):
     for file in directory_files(directory, "*"):
         with file.open("rb") as handle:
             magic = handle.read(4)
-        if magic == b"\x7fELF" or (magic.startswith(b"MZ") and file.name.endswith(".guest.prx")):
+        if magic == b"\x7fELF" or ((magic.startswith(b"MZ") or magic == b"\xcf\xfa\xed\xfe") and file.name.endswith(".guest.prx")):
             yield file
         elif (file.suffix.lower() in (".prx", ".sprx", ".suprx", ".debug_prx", ".elf")
               or magic.startswith(b"MZ")
@@ -876,7 +876,7 @@ def backup_copy(copy, original, identities):
     return bool(declared) and declared == other_declared
 
 
-def read_modules(directories):
+def read_modules(directories, *, unverified_macho=None, macho_guest_exports=None):
     windows_exports = {}
     imports = {}
     exports = defaultdict(set)
@@ -900,6 +900,14 @@ def read_modules(directories):
                 imports[file.name] = ([], [])
                 names = pe_exports(file, data)
                 identities[file.name] = (None, ())
+            elif data.startswith(b"\xcf\xfa\xed\xfe"):
+                imports[file.name] = ([], [])
+                names = macho_exports(file, data)
+                identities[file.name] = (None, ())
+                if unverified_macho is not None:
+                    unverified_macho.add(file.name)
+                if macho_guest_exports is not None:
+                    macho_guest_exports[file.name] = names
             else:
                 symbols, needed = elf_imports(file, data)
                 imports[file.name] = (sorted(symbols.items()), list(needed))
@@ -1439,25 +1447,26 @@ def classify(nid, library, providers, stubs, guest_providers, partial=frozenset(
     return "implemented"
 
 
-def paired_guest_pes(modules, module_files, windows_exports):
-    """Match original module filenames to the relinker's unique Windows output filenames."""
+def paired_guest_images(modules, module_files, converted_exports):
+    """Match original module filenames to unique converted output filenames."""
     fold = getattr(modules, "fold", False)
     filenames = defaultdict(list)
     for name in module_files:
         filenames[name.lower() if fold else name].append(name)
     pairs = {}
     for key, originals in filenames.items():
-        if len(originals) != 1 or key.endswith(".guest.prx") or originals[0] in windows_exports:
+        if len(originals) != 1 or key.endswith(".guest.prx") or originals[0] in converted_exports:
             continue
         converted = filenames.get(module_registry_name(key), ())
-        if len(converted) == 1 and converted[0] in windows_exports:
+        if len(converted) == 1 and converted[0] in converted_exports:
             pairs[originals[0]] = converted[0]
     return pairs
 
 
-def audit(imports, exports, stubs, libraries, modules, module_imports=None, module_exports=None, *, needed_libraries=(), windows_libraries=(), windows_exports=None, partial=frozenset()):
+def audit(imports, exports, stubs, libraries, modules, module_imports=None, module_exports=None, *, needed_libraries=(), windows_libraries=(), windows_exports=None, macho_guest_exports=None, partial=frozenset()):
     windows_exports = windows_exports or {}
-    corresponding_pe = paired_guest_pes(modules, module_imports or (), windows_exports) if windows_libraries and windows_exports else {}
+    corresponding_pe = paired_guest_images(modules, module_imports or (), windows_exports) if windows_libraries and windows_exports else {}
+    corresponding_macho = paired_guest_images(modules, module_imports or (), macho_guest_exports or {})
     windows_names = {}
     for library in windows_libraries:
         windows_names.setdefault(library.casefold(), set()).add(library)
@@ -1556,9 +1565,10 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
         if "linux_lookup" in record:
             return hosts, []
         guests = (module_exports or {}).get(symbol, [])
-        if corresponding_pe:
+        if corresponding_pe or corresponding_macho:
             exporting_guests = set(guests)
-            guests = [provider for provider in guests if provider not in corresponding_pe or corresponding_pe[provider] in exporting_guests]
+            pairs = corresponding_pe | corresponding_macho
+            guests = [provider for provider in guests if provider not in pairs or pairs[provider] in exporting_guests]
         if library:
             guest = record.get("guest_libc_fallback")
             if guest and searched and not in_modules(record):
@@ -1626,8 +1636,11 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
         pe_guest = bool(windows_libraries) and bool(guest_providers) and all(
             provider in windows_exports or provider in corresponding_pe for provider in guest_providers
         )
-        record["symbol_mismatch"] = (bool(library) and bool(providers) and resolved_nid != nid
-                                     and ("_linux_hosts" in record or not in_modules(record) or host_fallback or pe_guest))
+        macho_guest = bool(guest_providers) and all(
+            provider in (macho_guest_exports or {}) or provider in corresponding_macho for provider in guest_providers
+        )
+        record["symbol_mismatch"] = ((bool(library) or ("module" in record and macho_guest)) and bool(providers) and resolved_nid != nid
+                                     and ("_linux_hosts" in record or not in_modules(record) or host_fallback or pe_guest or macho_guest))
         named_host = system_library(library)
         selected = [named_host] if named_host in windows_libraries and named_host in providers else providers
         if host_fallback and ("libc.prx", resolved_nid) in stubs:
@@ -1649,12 +1662,13 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
         library = record["library"]
         if library and not available(library):
             missing[library] += 1
+    unresolved = {record["module"] for record in ordered if record["class"] == "absent" and "module" in record}
     for module, (_, needed) in (module_imports or {}).items():
         for library in needed:
             if module.endswith(".guest.prx") and library == "ld-linux-x86-64.so.2":
                 continue
             if not available(library):
-                missing[library] += 1
+                missing[library] += module in unresolved
     return ordered, dict(sorted(missing.items()))
 
 
@@ -1801,6 +1815,9 @@ def render(summary, records, missing, stops, missing_hosts=(), located=None):
     lines = [f"{summary['references']} references, {summary['unique_imports']} unique imports"]
     for kind in CLASSES:
         lines.append(f"  {kind:<12}{summary['unique_by_class'][kind]:>6} imports  {summary['references_by_class'][kind]:>6} references")
+    if summary.get("unverified_macho_modules"):
+        lines.extend(["", "Native Mach-O guest module imports and dependencies were not checked:"])
+        lines.extend(f"  {name}" for name in summary["unverified_macho_modules"])
     for title, kind in (("Absent: no built library the loader searches exports these", "absent"), ("Stub: exported but throws when called", "stub"),
                         ("Partial: exported, throws only for inputs whose behaviour is unknown", "partial")):
         selected = [record for record in records if record["class"] == kind]
@@ -1815,7 +1832,8 @@ def render(summary, records, missing, stops, missing_hosts=(), located=None):
                 lines.append(f"    {label(record)}")
     mismatched = [record for record in records if record["symbol_mismatch"]]
     if mismatched:
-        lines.extend(["", f"Qualified import names exported only as their NID ({len(mismatched)}): the loader cannot resolve these names"])
+        qualifier = "Qualified import" if all(record["library"] for record in mismatched) else "Import"
+        lines.extend(["", f"{qualifier} names exported only as their NID ({len(mismatched)}): the loader cannot resolve these names"])
         lines.extend(f"  {label(record)} -> {nid_names.compute_nid(record['nid'])}" for record in mismatched)
     unsearched = sum(1 for record in records if record["unsearched_providers"])
     if unsearched:
@@ -1878,12 +1896,18 @@ def main(argv=None, *, linux_output=None):
         dependencies = {path: read_needed_registry(path) for path in dependency_registries}
         needed = sorted({library for names in dependencies.values() for library in names})
         exports, libraries = built_libraries(args.libs)
-        module_imports, module_exports, windows_exports, identities = read_modules(args.modules)
+        unverified_macho = set()
+        macho_guest_exports = {}
+        module_imports, module_exports, windows_exports, identities = read_modules(args.modules, unverified_macho=unverified_macho, macho_guest_exports=macho_guest_exports)
         for module in modules_with_registries(args.registries, module_imports):
             module_imports[module] = ([], module_imports[module][1])
         modules = set(module_imports)
         modules |= {name.removesuffix(".guest.prx") for name in modules if name.endswith(".guest.prx")}
         host_dependencies, windows, elf = built_host_dependencies(args.libs, available=libraries | modules)
+        if unverified_macho and (windows or elf):
+            raise AuditError("Mach-O guest modules cannot be audited with PE or ELF libraries: " + ", ".join(sorted(unverified_macho)))
+        if windows_exports and (unverified_macho or libraries - windows - elf.keys()):
+            raise AuditError("PE guest modules cannot be audited with Mach-O guest modules or libraries: " + ", ".join(sorted(windows_exports)))
         modules = ModuleNames(modules, fold=bool(windows), identities=identities)
         if elf.keys() == libraries and not windows_exports:
             registries = list(linux_registry_imports(registries, dependencies, elf, exports, modules, module_imports, linux_output))
@@ -1891,11 +1915,13 @@ def main(argv=None, *, linux_output=None):
         stubs, partial = source_stub_classes(args.source)
         records, missing = audit(imports, exports, stubs, libraries, modules, module_imports, module_exports,
                                  needed_libraries=needed, windows_libraries=windows, windows_exports=windows_exports,
+                                 macho_guest_exports=macho_guest_exports,
                                  partial=partial)
         missing_hosts = audit_host_dependencies(host_dependencies, libraries, modules, windows)
         if args.names:
             attach_names(records, load_names(args.names))
         summary = summarize(records, sum(record["references"] for record in records), missing, missing_hosts)
+        summary["unverified_macho_modules"] = sorted(unverified_macho)
         stops = [{"registry": str(path), "stop": current_stop(entries, records)} for path, entries in registries]
         for record in records:
             record.pop("_linux_hosts", None)

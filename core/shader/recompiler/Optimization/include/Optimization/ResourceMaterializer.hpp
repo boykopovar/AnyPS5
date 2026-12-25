@@ -21,7 +21,7 @@ struct ImageTableElement {
     RdnaImageDimension dimension = RdnaImageDimension::Unknown;
     bool depthCompare = false;
     DescriptorBindingKind kind = DescriptorBindingKind::Buffers;
-    std::uint64_t samplers = 0;
+    SamplerMask samplers{};
     bool atomic = false;
     bool atomic64 = false;
 
@@ -102,14 +102,16 @@ public:
     static void MarkNarrowImageAtomics(IrProgram& program, bool enabled);
     static std::vector<ImageResource> RuntimeImageModes(const ImageResource& image);
     static ImageModeList SharedRuntimeImageModes(const ImageResource& image);
-    static RuntimeImageModeMatch TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes);
+    static RuntimeImageModeMatch TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool asBound = false);
     static std::uint32_t RuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes);
+    static bool DescriptorOnlyQuery(const ImageResource& image);
     static std::uint32_t ShortCubeFaceLimit(const DescriptorValue& descriptor);
     static void PrepareImageModes(ShaderInfo& info);
     static std::uint32_t StorageReadImage(const ShaderInfo& info, std::uint32_t sampled);
     static bool StorageReadCandidate(const ImageResource& storage, const ImageResource& sampled);
     static const char* UnnormalizedSampleMismatch(const ImageResource& image);
     static std::shared_ptr<const ResolvedImageTables> ResolveImageTablesShared(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey);
+    static std::shared_ptr<const ResolvedImageTables> UnboundImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot);
     static std::uint32_t ImageTableCount(const ShaderInfo& info);
     static bool NullImageDescriptor(const ImageResource& image, const DescriptorValue& descriptor);
     static ResolvedImageTables ResolveImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey = 0);

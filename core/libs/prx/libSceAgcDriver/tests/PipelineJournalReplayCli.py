@@ -8,6 +8,9 @@ import sys
 import tempfile
 
 
+STAGING_FILE_LIMIT = 64 * 1024 * 1024
+
+
 def run(command, cwd, env=None, before_exec=None):
     result = subprocess.run(
         command, cwd=cwd, env=env, preexec_fn=before_exec, capture_output=True,
@@ -33,7 +36,7 @@ def limit_staged_file():
     import signal
 
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-    resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (STAGING_FILE_LIMIT, STAGING_FILE_LIMIT))
 
 
 def check_existing_root(tool, work):
@@ -72,7 +75,9 @@ def check_cache_lifecycle(tool, fixture, work):
     require(not root.exists(), "fingerprint failure left the private cache behind")
 
     if sys.platform == "linux":
-        source_path.write_bytes(header + bytes(8192))
+        with source_path.open("wb") as source_file:
+            source_file.write(header)
+            source_file.truncate(STAGING_FILE_LIMIT + 1)
         reject(run(command, work, env=env, before_exec=limit_staged_file), 1, "could not write staged journal")
         require(not root.exists(), "staging failure left the private cache behind")
 

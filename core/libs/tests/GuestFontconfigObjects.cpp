@@ -67,7 +67,6 @@ static void Languages() {
 }
 
 static void Patterns() {
-    FcPatternDestroy_nid_postfix(nullptr);
     CHECK(FcPatternDuplicate_nid_postfix(nullptr) == nullptr);
     auto* pattern = FcPatternCreate();
     auto* empty = FcPatternCreate();
@@ -351,11 +350,27 @@ static bool Faults(Fn&& fn) {
     return false;
 }
 
+template <typename Fn>
+static bool FaultsNamed(const char* function, Fn&& fn) {
+    constexpr const char* suffix = " called with an input the console module faults on";
+    try {
+        fn();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t functionLength = std::strlen(function);
+        return std::strncmp(message, function, functionLength) == 0
+            && std::strncmp(message + functionLength, suffix, std::strlen(suffix)) == 0;
+    }
+    return false;
+}
+
 static void NullArgumentFaults() {
     auto* pattern = FcPatternCreate();
     auto* charset = FcCharSetCreate();
     auto* langset = FcLangSetCreate();
     CHECK(pattern && charset && langset);
+    CHECK(FaultsNamed("FcPatternReference", [&] { FcPatternReference(nullptr); }));
+    CHECK(FaultsNamed("FcPatternDestroy_nid_postfix", [&] { FcPatternDestroy_nid_postfix(nullptr); }));
     CHECK(FcCharSetAddChar(charset, 'A') && FcLangSetAdd(langset, Text("en")));
     const FcMatrix matrix{1, 0, 0, 1};
     CHECK(Faults([&] { FcPatternAddInteger_nid_postfix(nullptr, "weight", 80); }));

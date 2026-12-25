@@ -161,7 +161,7 @@ void ExpectedValuesAndEdgeCases() {
     CheckExpected("de_DE@collation=PHONEBOOK;currency=EUR", "collation", "en_US", u"PHONEBOOK");
     CheckExpected("de_DE@collation=PHONEBOOK;currency=EUR", "currency", "en_US", u"EUR");
     CheckExpected("de_DE@collation=PHONEBOOK;currency=EUR", "CURRENCY", nullptr, u"EUR");
-    CheckExpected("de-DE-u-co-phonebk", "co", "en_US", u"phonebk");
+    CheckExpected("de-DE-u-co-phonebk", "collation", "en_US", u"phonebook");
     CheckExpected("de_DE@collation=phonebook", "collation", "en_US", u"phonebook");
     CheckExpected("en_US", "calendar", "en_US", u"");
 
