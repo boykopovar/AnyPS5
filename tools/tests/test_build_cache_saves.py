@@ -4,9 +4,9 @@ from pathlib import Path
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 WORKFLOWS = REPOSITORY / ".github/workflows"
-STEP = re.compile(r"^      - ", re.M)
+STEP = re.compile(r"^      -\s+", re.M)
 USES = re.compile(r"""uses["']?\s*:\s*["']?([^\s"'@,}]+)""")
-CONDITION = re.compile(r"""(?:\A|^        )["']?if["']?[ \t]*:[ \t]*(.*)\n(?=        \S|\Z)""", re.M)
+CONDITION = re.compile(r"""(?:\A|^        )["']?if["']?[ \t]*:[ \t]*(.*?)\n(?=        [\w"'#]|\Z)""", re.M | re.S)
 EVENT = "(github.event_name == 'push' || github.event_name == 'pull_request')"
 GRAPH = "${{ !cancelled() && github.event_name == 'push' && hashFiles('test-graph.json') != '' }}"
 SAVES = [
