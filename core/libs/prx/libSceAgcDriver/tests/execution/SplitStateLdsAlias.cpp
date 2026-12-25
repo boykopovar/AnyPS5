@@ -137,9 +137,10 @@ void Run(AgcDriver::VulkanDevice& device) {
     const auto slots = ShaderRecompiler::SplitStateAbi::TotalSlots(programs.stateVectors);
     const auto stateDwords = ShaderRecompiler::SplitStateAbi::HeaderDwords + slots * Invocations;
     const auto limit = target.maxWorkgroupSharedMemoryBytes;
+    const auto ldsBytes = limit + 4096u;
     const auto fill = LdsFill(stateDwords);
-    const auto lds = CompileLds(fill, limit, target);
-    Require(lds.workgroupMemoryDwords == limit / 4u + 2u, "split state lds alias: LDS at the device limit gave " + std::to_string(lds.workgroupMemoryDwords) + " device memory dwords per workgroup");
+    const auto lds = CompileLds(fill, ldsBytes, target);
+    Require(lds.workgroupMemoryDwords == ldsBytes / 4u + 2u, "split state lds alias: LDS above the device limit gave " + std::to_string(lds.workgroupMemoryDwords) + " device memory dwords per workgroup");
     Require(stateDwords + LdsThreads <= limit / 4u, "split state lds alias: the split state does not fit in one workgroup's LDS");
     Require(lds.workgroupMemoryDwords * 4ull <= StateGranuleBytes, "split state lds alias: one workgroup's LDS is larger than the split state buffer");
 
