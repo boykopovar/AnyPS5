@@ -1812,6 +1812,19 @@ std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemor
     return compiled;
 }
 
+void ForEachSplitTableCallPart(std::size_t count, const std::function<void(std::size_t)>& work) {
+    static const bool parallel = [] {
+        const char* value = std::getenv("APS5_PARALLEL_SPLIT_PART_BUILDS");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    if (parallel) {
+        const HostStall::Scope stall;
+        RunParallel(count, work);
+        return;
+    }
+    for (std::size_t index = 0; index < count; ++index) work(index);
+}
+
 namespace {
 
 struct PendingPreparation {
