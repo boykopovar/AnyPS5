@@ -9322,7 +9322,7 @@ std::shared_ptr<StorageTexture> StorageTexture::pendingAlias(std::uint32_t* laye
         // for bit, as the guest bytes would.
         const auto oneSlice = [](const GuestTextureResource& resource) { return resource.dimension == TextureDimension::k2D || (resource.dimension == TextureDimension::k2DArray && resource.depthOrLastArray == 0); };
         const auto layered = [](const GuestTextureResource& resource) { return resource.dimension == TextureDimension::k2DArray || resource.dimension == TextureDimension::kCube; };
-        const bool layerViews = layered(mine) && layered(theirs);
+        const bool layerViews = layered(mine) && layered(theirs) && mine.pipeBankXor == theirs.pipeBankXor;
         const bool sameDimension = mine.dimension == theirs.dimension || (oneSlice(mine) && oneSlice(theirs)) || layerViews;
         const bool sameShape = mine.width == theirs.width && mine.height == theirs.height && mine.depthOrLastArray == theirs.depthOrLastArray && (layerViews || mine.baseArray == theirs.baseArray) && mine.mipCount == theirs.mipCount && mine.tileMode == theirs.tileMode && SameSurfaceLayout(mine, theirs) && sameDimension && BytesPerElement(mine.format) == BytesPerElement(theirs.format) && geometry.imageLayers == candidate->geometry.imageLayers && geometry.imageDepth == candidate->geometry.imageDepth && trackedLayers == candidate->trackedLayers;
         if (candidate->guestBytes == guestBytes) {
