@@ -523,6 +523,7 @@ public:
     Retained<URL> provisionalURL;
     Retained<URL> unreachableURL;
     Object* page = nullptr;
+    Retained<CertificateInfo> certificateInfo;
     Retained<Data> mainResourceData;
     Retained<Data> webArchive;
     bool isStopped = false;

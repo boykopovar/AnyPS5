@@ -136,7 +136,7 @@ void RunUntilIdle() {
 constexpr const char* kStateNames[] = {"wLoad", "dLoad", "wTitle", "dTitle", "wAct", "dAct", "wSec", "dSec", "wProg", "dProg", "wBack", "dBack", "wFwd", "dFwd",
     "wNet", "dNet", "wCert", "dCert", "wResp", "dResp", "swap"};
 
-enum StateEvent { LoadingChanged = 1, TitleChanged = 3, SecurityChanged = 7, ProgressChanged = 9, ProcessesSwapped = 20 };
+enum StateEvent { LoadingChanged = 1, TitleChanged = 3, SecurityChanged = 7, ProgressChanged = 9, CertificateChanged = 17, ProcessesSwapped = 20 };
 
 enum Event { Start, Commit, Parsed, Finish, Fail, FrameStart, FrameCommit, FrameFinish, FrameFail, Policy, Terminated };
 constexpr const char* kEventNames[] = {"start", "commit", "parsed", "finish", "fail", "frame start", "frame commit", "frame finish", "frame fail", "policy", "terminated"};
@@ -303,7 +303,7 @@ void Scene::ListenToFrames() {
 
 constexpr const char* kLoadCall = "\n. swap wLoad wAct wProg dProg dAct dLoad";
 constexpr const char* kNextLoadCall = "\n. wLoad wAct wProg dProg dAct dLoad";
-constexpr const char* kLoad = "\n. wSec dSec\nstart\n. wNet dNet\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish\n. wTitle dTitle";
+constexpr const char* kLoad = "\n. wSec dSec\nstart\n. wNet dNet wCert dCert\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish\n. wTitle dTitle";
 
 void TestFirstPage() {
     Scene scene("first page", true);
@@ -323,7 +323,7 @@ returned active 'H/a' prov - comm - pend 'H/a' title '' prog 0.10 | no frame)");
     RequireEvents(scene, R"(
 . wSec dSec
 start active 'H/a' prov 'H/a' comm - pend - title '' prog 0.10 | frame provisional url - prov 'H/a' title '' type ''
-. wNet dNet
+. wNet dNet wCert dCert
 commit active 'H/a' prov - comm 'H/a' pend - title '' prog 0.10 | frame committed url 'H/a' prov - title '' type 'text/html'
 . wNet dNet
 parsed active 'H/a' prov - comm 'H/a' pend - title '' prog 0.10 | frame committed url 'H/a' prov - title '' type 'text/html'
@@ -334,13 +334,13 @@ settled active 'H/a' prov - comm 'H/a' pend - title 'One two' prog 1.00 | frame 
 
     const auto* frame = WKPageGetMainFrame(scene.page);
     Require(WKPageGetFocusedFrame(scene.page) == frame && WKFrameGetPage(frame) == scene.page && WKFrameIsMainFrame(frame));
-    Require(WKFrameIsDisplayingMarkupDocument(frame) && !WKFrameGetCertificateInfo(frame));
+    Require(WKFrameIsDisplayingMarkupDocument(frame));
     Require(WKViewGetPageScaleFactor(scene.view) == 1.0);
     Require(WKPageGetProcessIdentifier(scene.page) != 0 && WKPageGetPageCount(scene.page) == 0);
 }
 
 void TestPlainPages() {
-    constexpr const char* blank = "\nstart\ncommit\nparsed\n. wProg dProg wLoad dLoad\nfinish";
+    constexpr const char* blank = "\nstart\n. wCert dCert\ncommit\nparsed\n. wProg dProg wLoad dLoad\nfinish";
     {
         Scene scene("no address");
         scene.Load("<title>x</title>", nullptr);
@@ -361,7 +361,7 @@ void TestPlainPages() {
         Scene scene("empty html");
         scene.Load("");
         scene.Turn();
-        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet wNet dNet\ncommit\nparsed\n. wProg dProg wLoad dLoad\nfinish");
+        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet wNet dNet wCert dCert\ncommit\nparsed\n. wProg dProg wLoad dLoad\nfinish");
     }
     for (const auto* address : {"foo", "file:///app0/a"}) {
         Scene scene(address);
@@ -373,14 +373,14 @@ void TestPlainPages() {
         Scene scene("http address");
         scene.Load("<p>x", "http://example.test/a");
         scene.Turn();
-        RequireEvents(scene, std::string(kLoadCall) + "\nstart\n. wNet dNet\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
+        RequireEvents(scene, std::string(kLoadCall) + "\nstart\n. wNet dNet wCert dCert\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
     }
     {
         Scene scene("address without slash");
         scene.Load("<p>x", "https://example.test");
         scene.Turn();
         RequireEvents(scene, std::string(kLoadCall) + "\n. wLoad wAct wProg dProg dAct dLoad wProg dProg wLoad wAct wSec dSec dAct dLoad"
-            "\nstart\n. wNet dNet\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
+            "\nstart\n. wNet dNet wCert dCert\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
         Require(Quoted(Owned(WKPageCopyActiveURL(scene.page)), nullptr) == "'H/'");
     }
 }
@@ -393,7 +393,7 @@ void TestSeveralLoads() {
         RequireEvents(scene, std::string(kLoadCall) + " wAct dAct");
         scene.Turn();
         RequireEvents(scene, "\n. wLoad wAct wProg dProg dAct dLoad wProg dProg wLoad wAct wSec dSec dAct dLoad"
-            "\nstart\n. wNet dNet\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish\n. wTitle dTitle");
+            "\nstart\n. wNet dNet wCert dCert\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish\n. wTitle dTitle");
         Require(PageText(scene.page) == "active 'H/2' prov - comm 'H/2' pend - title '2' prog 1.00 | frame finished url 'H/2' prov - title '2' type 'text/html'");
     }
     {
@@ -406,7 +406,7 @@ void TestSeveralLoads() {
         RequireEvents(scene, R"(
 . wLoad wAct wProg dProg dAct dLoad
 start active 'H/2' prov 'H/2' comm 'H/1' pend - title '1' prog 0.10 | frame provisional url 'H/1' prov 'H/2' title '1' type 'text/html'
-. wNet dNet wTitle dTitle
+. wNet dNet wTitle wCert dCert dTitle
 commit active 'H/2' prov - comm 'H/2' pend - title '' prog 0.10 | frame committed url 'H/2' prov - title '' type 'text/html'
 . wNet dNet
 parsed active 'H/2' prov - comm 'H/2' pend - title '' prog 0.10 | frame committed url 'H/2' prov - title '' type 'text/html'
@@ -429,8 +429,8 @@ finish active 'H/2' prov - comm 'H/2' pend - title '' prog 1.00 | frame finished
         scene.hooks[Start] = [](Scene& at) { at.Load("<p>2", "https://example.test/2"); };
         scene.Load("<p>1", "https://example.test/1");
         scene.Turn();
-        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wAct dAct wNet dNet\ncommit\n. wNet dNet\nparsed\nfinish"
-            "\nstart\n. wNet dNet\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
+        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wAct dAct wNet dNet wCert dCert\ncommit\n. wNet dNet\nparsed\nfinish"
+            "\nstart\n. wNet dNet wCert dCert\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
     }
     {
         Scene scene("stop at start");
@@ -438,6 +438,53 @@ finish active 'H/2' prov - comm 'H/2' pend - title '' prog 1.00 | frame finished
         scene.Load("<title>x</title>");
         scene.Turn();
         RequireEvents(scene, std::string(kLoadCall) + kLoad);
+    }
+}
+
+void TestCertificateInfo() {
+    {
+        Scene scene("certificate information");
+        const void* information = nullptr;
+        scene.hooks[Start] = [](Scene& at) { Require(!WKFrameGetCertificateInfo(WKPageGetMainFrame(at.page))); };
+        scene.stateHooks[CertificateChanged] = [&information](Scene& at) { information = WKFrameGetCertificateInfo(WKPageGetMainFrame(at.page)); };
+        scene.Load("<title>1</title>", "https://example.test/1");
+        scene.Turn();
+        const Owned frame(WKRetain(WKPageGetMainFrame(scene.page)));
+        Require(information && WKFrameGetCertificateInfo(frame.Get()) == information);
+        Require(WKGetTypeID(information) == WKCertificateInfoGetTypeID() && WKCertificateInfoGetCertificateChainSize(information) == 0);
+
+        const Owned first(WKRetain(information));
+        WKPageLoadPlainTextString(scene.page, Text("2").Get());
+        scene.Turn();
+        information = WKFrameGetCertificateInfo(frame.Get());
+        Require(information && information != first.Get());
+
+        scene.TakeEvents();
+        WKPageTerminate(scene.page);
+        RequireEvents(scene, "\nterminated\n. wAct wProg dProg dAct");
+        Require(WKFrameGetCertificateInfo(frame.Get()) == information);
+        WKPageClose(scene.page);
+        Require(WKFrameGetCertificateInfo(frame.Get()) == information);
+    }
+    {
+        Scene scene("terminate when the certificate changes", true);
+        scene.stateHooks[CertificateChanged] = [](Scene& at) {
+            at.TakeEvents();
+            WKPageTerminate(at.page);
+        };
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        RequireEvents(scene, R"(
+terminated active 'H/a' prov - comm 'H/a' pend - title '' prog 0.10 | no frame
+commit active 'H/a' prov - comm 'H/a' pend - title '' prog 0.10 | no frame
+. wLoad wAct wSec wProg wNet dNet dProg dSec dAct dLoad)");
+    }
+    {
+        Scene scene("close when the certificate changes");
+        scene.stateHooks[CertificateChanged] = [](Scene& at) { WKPageClose(at.page); };
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet wCert dCert");
     }
 }
 
@@ -573,13 +620,13 @@ void TestData() {
         Scene scene("empty data");
         LoadBytes(scene, {}, "text/html", encoding);
         scene.Turn();
-        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet wNet dNet\ncommit\nparsed\n. wProg dProg wLoad dLoad\nfinish");
+        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet wNet dNet wCert dCert\ncommit\nparsed\n. wProg dProg wLoad dLoad\nfinish");
     }
     for (const auto bytes : {"\xef\xbb\xbf"sv, "\xff\xfe"sv}) {
         Scene scene("only a byte order mark");
         LoadBytes(scene, bytes, "text/html", nullptr);
         scene.Turn();
-        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
+        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet wCert dCert\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
     }
     {
         Scene scene("a surrogate and a byte at the end");
@@ -599,7 +646,7 @@ void TestData() {
         Scene scene("plain text in any encoding");
         LoadBytes(scene, bytes, "text/plain", encoding);
         scene.Turn();
-        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
+        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet wCert dCert\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
     }
     Scene scene("data that stops");
     Require(Stopped([&] { LoadBytes(scene, "<title>\xe9</title>", "text/html", nullptr); }) == "WKPageLoadData: data without an encoding that is not plain ASCII not implemented");
@@ -773,7 +820,7 @@ void TestPolicy() {
         });
         scene.Turn();
         RequireEvents(scene, std::string(kLoadCall) + "\npolicy\n. wAct dAct wAct wSec dSec dAct\nstart" + failed
-            + "\npolicy\n. wProg dProg wLoad wAct wSec dSec dAct dLoad\nstart\n. wNet dNet\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish\n. wTitle dTitle");
+            + "\npolicy\n. wProg dProg wLoad wAct wSec dSec dAct dLoad\nstart\n. wNet dNet wCert dCert\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish\n. wTitle dTitle");
     }
     {
         Scene scene("policy answers that stop");
@@ -791,7 +838,7 @@ void TestLoaderClient() {
     scene.ListenToFrames();
     scene.Load("<title>x</title>");
     scene.Turn();
-    RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nframe start\n. wNet dNet\nframe commit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nframe finish\n. wTitle dTitle");
+    RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nframe start\n. wNet dNet wCert dCert\nframe commit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nframe finish\n. wTitle dTitle");
 
     scene.ListenToNavigation(true);
     scene.hooks[Policy] = [](Scene& at) { WKFramePolicyListenerUse(at.listener); WKPageStopLoading(at.page); };
@@ -804,7 +851,7 @@ void TestLoaderClient() {
     scene.ListenToNavigation();
     scene.Load("<title>x</title>", "https://example.test/3");
     scene.Turn();
-    RequireEvents(scene, std::string(kNextLoadCall) + "\n. wNet dNet wTitle dTitle wNet dNet\nparsed\n. wProg dProg wLoad dLoad wTitle dTitle");
+    RequireEvents(scene, std::string(kNextLoadCall) + "\n. wNet dNet wTitle wCert dCert dTitle wNet dNet\nparsed\n. wProg dProg wLoad dLoad wTitle dTitle");
     WKPageTerminate(scene.page);
     RequireEvents(scene, "\n. wTitle wAct wSec wProg dProg dSec dAct dTitle");
 }
@@ -1340,7 +1387,7 @@ void TestProcesses() {
     }
 }
 
-constexpr const char* kLoadAfterPage = "\nstart\n. wNet dNet wTitle dTitle\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish\n. wTitle dTitle";
+constexpr const char* kLoadAfterPage = "\nstart\n. wNet dNet wTitle wCert dCert dTitle\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish\n. wTitle dTitle";
 
 void TestStateCallbacks() {
     const auto change = [](Scene& scene, bool terminates) {
@@ -1679,6 +1726,7 @@ int main() {
     TestFirstPage();
     TestPlainPages();
     TestSeveralLoads();
+    TestCertificateInfo();
     TestTitles();
     TestDocumentsThatStop();
     TestData();

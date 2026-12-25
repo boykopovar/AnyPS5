@@ -1,6 +1,6 @@
-// Derived from neonmodder123/PS5-WebKit-11.x/Source/WebKit/UIProcess/PageLoadState.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from WebKit/WebKit/Source/WebKit/UIProcess/PageLoadState.cpp@b71d8cc46d0dada06db3311cf4c56933fd561138
 /*
- * Copyright (C) 2013-2023 Apple Inc. All rights reserved.
+ * Copyright (C) 2013-2015 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -75,6 +75,7 @@ void PageLoadState::CommitChanges() {
     const bool hasOnlySecureContentChanged = hasOnlySecureContent(committed) != hasOnlySecureContent(uncommitted);
     const bool estimatedProgressChanged = estimatedProgress(committed) != estimatedProgress(uncommitted);
     const bool networkRequestsInProgressChanged = committed.networkRequestsInProgress != uncommitted.networkRequestsInProgress;
+    const bool certificateInfoChanged = committed.certificateInfo.Get() != uncommitted.certificateInfo.Get();
 
     if (titleChanged) callClient(&WKPageStateClientV0::willChangeTitle);
     if (isLoadingChanged) callClient(&WKPageStateClientV0::willChangeIsLoading);
@@ -82,10 +83,12 @@ void PageLoadState::CommitChanges() {
     if (hasOnlySecureContentChanged) callClient(&WKPageStateClientV0::willChangeHasOnlySecureContent);
     if (estimatedProgressChanged) callClient(&WKPageStateClientV0::willChangeEstimatedProgress);
     if (networkRequestsInProgressChanged) callClient(&WKPageStateClientV0::willChangeNetworkRequestsInProgress);
+    if (certificateInfoChanged) callClient(&WKPageStateClientV0::willChangeCertificateInfo);
 
     committed = uncommitted;
     publish();
 
+    if (certificateInfoChanged) callClient(&WKPageStateClientV0::didChangeCertificateInfo);
     if (networkRequestsInProgressChanged) callClient(&WKPageStateClientV0::didChangeNetworkRequestsInProgress);
     if (estimatedProgressChanged) callClient(&WKPageStateClientV0::didChangeEstimatedProgress);
     if (hasOnlySecureContentChanged) callClient(&WKPageStateClientV0::didChangeHasOnlySecureContent);
@@ -112,7 +115,8 @@ bool PageLoadState::isLoading(const Data& data) {
 }
 
 void PageLoadState::Reset() {
-    uncommittedChanges() = {};
+    auto& data = uncommittedChanges();
+    data = {.certificateInfo = std::move(data.certificateInfo)};
 }
 
 void PageLoadState::SetPendingAPIRequest(PendingAPIRequest request) {
@@ -135,9 +139,10 @@ void PageLoadState::DidFailProvisionalLoad() {
     data.provisionalURL.reset();
 }
 
-void PageLoadState::DidCommitLoad() {
+void PageLoadState::DidCommitLoad(Retained<CertificateInfo> certificateInfo) {
     auto& data = uncommittedChanges();
     data.state = State::Committed;
+    data.certificateInfo = std::move(certificateInfo);
     data.url = std::exchange(data.provisionalURL, std::nullopt);
     data.title.reset();
 }

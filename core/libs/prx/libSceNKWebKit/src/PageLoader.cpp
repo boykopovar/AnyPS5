@@ -1,5 +1,5 @@
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/WebKit/UIProcess/WebPageProxy.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
-// Derived from neonmodder123/PS5-WebKit-11.x/Source/WebKit/UIProcess/WebFrameProxy.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from WebKit/WebKit/Source/WebKit/UIProcess/WebFrameProxy.cpp@b71d8cc46d0dada06db3311cf4c56933fd561138
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/WebKit/UIProcess/WebProcessPool.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/WebKit/Shared/WebErrors.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/WebCore/loader/FrameLoader.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
@@ -645,9 +645,11 @@ void PageLoader::didFailProvisionalLoad(const Load& load) {
 
 void PageLoader::didCommitLoad(const Load& load) {
     const PageLoadState::Transaction transaction(pageLoadState);
-    pageLoadState.DidCommitLoad();
+    const auto certificateInfo = ProgramWebKitVersion() == WebKitVersion::V616 ? nullptr : Make<CertificateInfo>();
+    pageLoadState.DidCommitLoad(certificateInfo);
     const auto frame = page.mainFrame;
     frame->loadState = kFrameCommitted;
+    frame->certificateInfo = certificateInfo;
     frame->url = std::exchange(frame->provisionalURL, nullptr);
     frame->title = nullptr;
     frame->mimeType = String::FromUtf8(load->mimeType.c_str());

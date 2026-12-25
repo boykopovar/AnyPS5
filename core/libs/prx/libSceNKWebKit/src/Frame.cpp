@@ -101,6 +101,5 @@ void APS5_VABI WKFrameStopLoading(const void* frame) {
 }
 
 const void* APS5_VABI WKFrameGetCertificateInfo(const void* frameRef) {
-    NKWebKit::Cast<NKWebKit::Frame>(frameRef, __func__);
-    return nullptr;
+    return NKWebKit::Cast<NKWebKit::Frame>(frameRef, __func__)->certificateInfo.Get();
 }
