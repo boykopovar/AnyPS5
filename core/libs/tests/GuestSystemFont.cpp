@@ -594,6 +594,13 @@ int main() {
         std::filesystem::is_regular_file("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc")) {
         Require(SetAdvanceOf(library, 0x1808B4D4u, 0x65e5) > 0.0f);
     }
+#elif defined(__APPLE__)
+    Require(::unsetenv("ANYPS5_SYSTEM_FONTS") == 0);
+    Require(SetAdvanceOf(library, European, 'A') > 0.0f);
+    Require(SetAdvanceOf(library, 0x18170044u, 'A') > 0.0f);
+    Require(SetAdvanceOf(library, 0x18370044u, 'A') > 0.0f);
+    Require(SetAdvanceOf(library, 0x1808B4D4u, 0x65e5) > 0.0f);
+    for (const std::uint32_t character : {0x1EA0u, 0x0E01u, 0x3042u, 0x8BF4u, 0xAC00u, 0x0627u}) Require(SetAdvanceOf(library, 0x1807BCD4u, character) > 0.0f);
 #endif
 
     Require(sceFontDestroyLibrary(&library) == SCE_FONT_OK);

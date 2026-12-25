@@ -4,9 +4,16 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 namespace {
 
@@ -117,6 +124,41 @@ void TestNullRange() {
     Require(threw);
 }
 
+void TestGuestPointers() {
+    bool threw = false;
+    try {
+        _ZNK3WTF14MediaTimeRange12toJSONStringEv(reinterpret_cast<const MediaTimeRange*>(std::uintptr_t{0x10}));
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
+#ifdef _WIN32
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr);
+#else
+    void* mapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* page = static_cast<unsigned char*>(mapped);
+#endif
+    const MediaTimeRange range{Rational(1, 2, Valid), Rational(-7, 2, Valid | HasBeenRounded)};
+    std::memcpy(page, &range, sizeof(range));
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(page, 4096, PROT_READ) == 0);
+#endif
+    const String result = _ZNK3WTF14MediaTimeRange12toJSONStringEv(reinterpret_cast<const MediaTimeRange*>(page));
+    Require(result.impl != nullptr);
+    Require(std::string(static_cast<const char*>(result.impl->data), result.impl->length) ==
+            "{\"start\":" + Half + ",\"end\":{\"value\":-3.5,\"numerator\":-7,\"denominator\":2,\"flags\":3}}");
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(page, 4096) == 0);
+#endif
+}
+
 }
 
 int main() {
@@ -125,5 +167,6 @@ int main() {
     TestDoubleTimes();
     TestWholeRange();
     TestNullRange();
+    TestGuestPointers();
     return 0;
 }

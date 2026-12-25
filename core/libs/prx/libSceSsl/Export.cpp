@@ -439,6 +439,7 @@ struct Session {
     Block peekBuffer;
     std::size_t peekOffset = 0;
     std::size_t peekSize = 0;
+    std::size_t queuedWrite = 0;
     bool handshaken = false;
     bool verifying = false;
     bool verified = false;
@@ -1264,13 +1265,18 @@ int APS5_VABI sceSslWrite(int sslConnectionId, void* buf, size_t len, int flags)
     const auto total = std::min<std::size_t>(len, INT_MAX);
     std::size_t written = 0;
     while (written < total) {
-        const int result = mbedtls_ssl_write(&session->ssl, bytes + written, total - written);
+        const auto offered = total - written;
+        const auto length = session->queuedWrite ? std::min(session->queuedWrite, offered) : offered;
+        const int result = mbedtls_ssl_write(&session->ssl, bytes + written, length);
         if (result < 0) {
+            if (result == MBEDTLS_ERR_SSL_WANT_WRITE && !session->queuedWrite)
+                session->queuedWrite = std::min(offered, static_cast<std::size_t>(mbedtls_ssl_get_max_out_record_payload(&session->ssl)));
             const int code = session->Code(result, Operation::Write);
             if (code == 0) session->Fail(__func__, result);
             if (written) break;
             return code;
         }
+        session->queuedWrite = 0;
         written += static_cast<std::size_t>(result);
         if (session->singleTransfer) break;
     }

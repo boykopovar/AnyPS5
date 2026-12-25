@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -328,6 +329,21 @@ void Run(std::string_view mode) {
     Require(check(), "unchanged guest memory did not match after the write log overflowed");
     after = GuestMemory::DigestMemoCounted();
     if (memo) Require(after.hostWritesAnywhere - before.hostWritesAnywhere == 1 && after.hits == before.hits, "a write log overflow did not end the match");
+#ifndef _WIN32
+    pendingBegin = fixture.Address();
+    pendingEnd = pendingBegin + Bytes;
+    const auto checkUnlisted = [&] { return GuestMemory::EqualsCommittedDigestsOnce(address, length, state, false, &PendingOver); };
+    Require(checkUnlisted(), "unchanged guest memory did not match while a GPU write was pending through aliases that cannot be listed");
+    before = GuestMemory::DigestMemoCounted();
+    Require(checkUnlisted(), "unchanged guest memory did not match on a second check while a GPU write was pending through aliases that cannot be listed");
+    after = GuestMemory::DigestMemoCounted();
+    Require(after.hits == before.hits && !state.HasMatch(), "a check whose aliases could not be listed was answered from the memo or kept its match");
+    if (memo) Require(after.unlisted - before.unlisted == 1, "a check whose aliases could not be listed was not counted as unlisted");
+    *byte ^= std::byte{0x01};
+    Require(!checkUnlisted(), "a store after checks whose aliases could not be listed was hidden");
+    *byte ^= std::byte{0x01};
+    pendingBegin = pendingEnd = 0;
+#endif
     std::printf("%s", GuestMemory::DigestMemoReport().c_str());
 }
 
@@ -471,6 +487,15 @@ void RunAliases(std::string_view mode) {
     Require(check(), "the first view did not match after a host write needing more than four ranges");
     after = GuestMemory::DigestMemoCounted();
     if (memo) Require(after.hostWritesAnywhere - before.hostWritesAnywhere == 1 && after.hits == before.hits, "a host write over five views of one backing was not recorded as a write anywhere");
+    pendingBegin = reinterpret_cast<std::uintptr_t>(memory + 4 * Bytes + offset);
+    pendingEnd = pendingBegin + length;
+    Require(checkPending(), "the first view did not match while a GPU write was pending through one of five views");
+    before = GuestMemory::DigestMemoCounted();
+    Require(checkPending(), "the first view did not match on a second check while a GPU write was pending through one of five views");
+    after = GuestMemory::DigestMemoCounted();
+    pendingBegin = pendingEnd = 0;
+    Require(after.hits == before.hits && !state.HasMatch(), "a check whose five views could not be listed was answered from the memo or kept its match");
+    if (memo) Require(after.unlisted - before.unlisted == 1, "a check whose five views could not be listed was not counted as unlisted");
 
     {
         GuestAllocations::Mutation mutation;
@@ -479,8 +504,104 @@ void RunAliases(std::string_view mode) {
     }
     GuestArena::GuestArenaReset_nid_postfix(memory, 5 * Bytes);
     GuestArena::GuestArenaRelease_nid_postfix(memory, 5 * Bytes);
+    GuestArena::GuestArenaForgetSection_nid_postfix(section);
     CloseHandle(section);
     std::printf("%s", GuestMemory::DigestMemoReport().c_str());
+}
+void RunAliasReuse(std::string_view mode, bool reuse) {
+    const bool memo = mode != "off";
+    const bool verifyAliases = std::getenv("APS5_VERIFY_DIGEST_ALIAS_MEMO") != nullptr;
+    const std::string arm = reuse ? "alias reuse: " : "alias reuse off: ";
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, Bytes, nullptr);
+    Require(section != nullptr, arm + "cannot create the alias backing");
+    auto* const memory = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(3 * Bytes, 65536));
+    Require(memory != nullptr, arm + "cannot reserve the alias views");
+    GuestArena::GuestArenaMap_nid_postfix(memory, Bytes, section, 0, PAGE_READWRITE);
+    GuestArena::GuestArenaMap_nid_postfix(memory + Bytes, Bytes, section, 0, PAGE_READWRITE);
+    { GuestAllocations::Mutation mutation; mutation.Add(memory, 2 * Bytes, true, true, false); }
+    auto* const view = memory;
+    auto* const late = memory + 2 * Bytes;
+    {
+        const GuestArena::HostWrite fill(view, Bytes);
+        for (std::size_t index = 0; index < Bytes; ++index) view[index] = static_cast<std::byte>(index * 5 >> 1);
+    }
+    constexpr std::size_t offset = 0x40;
+    constexpr std::size_t length = 2 * GuestMemory::DigestPageBytes;
+    const auto address = reinterpret_cast<std::uintptr_t>(view + offset);
+    GuestMemory::DigestMemo state;
+    state.Reset(address, std::span(view + offset, length));
+    GuestMemory::BumpCollectEpoch();
+    const auto check = [&] { return GuestMemory::EqualsCommittedDigestsOnce(address, length, state, false, &PendingOver, reuse); };
+    const auto start = GuestMemory::DigestMemoCounted();
+
+    Require(check(), arm + "the first view did not match its digests");
+    auto before = GuestMemory::DigestMemoCounted();
+    Require(check(), arm + "the first view did not match again");
+    auto after = GuestMemory::DigestMemoCounted();
+    if (memo) Require(after.hits - before.hits == 1, arm + "a repeat with nothing changed was not answered from the memo");
+    if (memo && reuse) Require(after.aliasesReused - before.aliasesReused == 1 && after.aliasesListed == before.aliasesListed, arm + "a memo hit with no guest view mapped since listed the aliases again");
+    if (memo && !reuse) Require(after.aliasesReused == before.aliasesReused && after.aliasesListed - before.aliasesListed == 1, arm + "a memo hit reused its kept alias list with reuse off");
+
+    pendingBegin = reinterpret_cast<std::uintptr_t>(memory + Bytes + offset);
+    pendingEnd = pendingBegin + length;
+    before = GuestMemory::DigestMemoCounted();
+    const bool keptPending = check();
+    after = GuestMemory::DigestMemoCounted();
+    pendingBegin = pendingEnd = 0;
+    Require(keptPending, arm + "the first view did not match while a GPU write was pending through a guest view on the kept alias list");
+    if (memo) Require(after.hits == before.hits && after.pending - before.pending == 1, arm + "a GPU write pending through a guest view on the kept alias list was answered from the memo");
+    if (memo && reuse) Require(after.aliasesReused - before.aliasesReused == 1 && after.aliasesListed == before.aliasesListed, arm + "a GPU write pending through a kept alias was not checked against the kept alias list");
+    if (memo && !reuse) Require(after.aliasesReused == before.aliasesReused && after.aliasesListed - before.aliasesListed == 1, arm + "a pending GPU write check reused its kept alias list with reuse off");
+    Require(check(), arm + "the first view did not match after the GPU write pending through the kept alias retired");
+
+    auto* const keptDevice = static_cast<std::byte*>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, Bytes));
+    Require(keptDevice != nullptr, arm + "cannot map a host view of the alias backing");
+    pendingBegin = reinterpret_cast<std::uintptr_t>(memory + Bytes + offset);
+    pendingEnd = pendingBegin + length;
+    keptDevice[offset + 21] ^= std::byte{0x08};
+    const bool keptStale = check();
+    keptDevice[offset + 21] ^= std::byte{0x08};
+    pendingBegin = pendingEnd = 0;
+    UnmapViewOfFile(keptDevice);
+    Require(!keptStale, arm + "a GPU write through a guest view on the kept alias list was answered from the memo");
+    Require(check(), arm + "the first view did not match after the GPU write through the kept alias was undone");
+
+    GuestArena::GuestArenaMap_nid_postfix(late, Bytes, section, 0, PAGE_READWRITE);
+    auto* const device = static_cast<std::byte*>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, Bytes));
+    Require(device != nullptr, arm + "cannot map a host view of the alias backing");
+    pendingBegin = reinterpret_cast<std::uintptr_t>(late + offset);
+    pendingEnd = pendingBegin + length;
+    device[offset + GuestMemory::DigestPageBytes + 21] ^= std::byte{0x04};
+    before = GuestMemory::DigestMemoCounted();
+    const bool stale = check();
+    after = GuestMemory::DigestMemoCounted();
+    device[offset + GuestMemory::DigestPageBytes + 21] ^= std::byte{0x04};
+    pendingBegin = pendingEnd = 0;
+    UnmapViewOfFile(device);
+    Require(!stale, arm + "a GPU write pending through a guest view mapped after the memo was answered from the memo");
+    if (memo) Require(after.mismatches == before.mismatches && after.pending - before.pending == 1, arm + "a GPU write pending through a guest view mapped after the memo was not counted as a pending GPU write miss");
+    if (memo && reuse) Require(after.aliasesReused == before.aliasesReused, arm + "a guest view mapped after the memo kept the earlier alias list");
+    Require(check(), arm + "the first view did not match after the GPU write through the late view was undone");
+    before = GuestMemory::DigestMemoCounted();
+    Require(check(), arm + "the first view did not match with the late view mapped");
+    after = GuestMemory::DigestMemoCounted();
+    if (memo && reuse) Require(after.hits - before.hits == 1 && after.aliasesReused - before.aliasesReused == 1, arm + "a hit after the late view was listed did not reuse the new list");
+
+    GuestArena::GuestArenaReset_nid_postfix(late, Bytes);
+    before = GuestMemory::DigestMemoCounted();
+    Require(check(), arm + "the first view did not match after the late view was unmapped");
+    after = GuestMemory::DigestMemoCounted();
+    if (memo) Require(after.hits - before.hits == 1, arm + "unmapping a guest view of the backing refused the memo");
+    if (memo && reuse) Require(after.aliasesReused == before.aliasesReused && after.aliasesListed - before.aliasesListed == 1, arm + "unmapping a guest view did not make the next hit list the aliases again");
+
+    const auto end = GuestMemory::DigestMemoCounted();
+    if (memo && reuse && verifyAliases) Require(end.aliasesVerified > start.aliasesVerified, arm + "APS5_VERIFY_DIGEST_ALIAS_MEMO did not list a reused alias list again");
+    Require(end.aliasesWrong == start.aliasesWrong, arm + "a reused alias list differed from a fresh listing");
+    { GuestAllocations::Mutation mutation; mutation.Remove(memory); }
+    GuestArena::GuestArenaReset_nid_postfix(memory, 2 * Bytes);
+    GuestArena::GuestArenaRelease_nid_postfix(memory, 3 * Bytes);
+    GuestArena::GuestArenaForgetSection_nid_postfix(section);
+    CloseHandle(section);
 }
 #endif
 
@@ -492,6 +613,8 @@ int main(int argc, char** argv) {
         Run(mode);
 #ifdef _WIN32
         RunAliases(mode);
+        RunAliasReuse(mode, true);
+        RunAliasReuse(mode, false);
 #elif defined(__linux__)
         RunUnwatchedAlias(mode);
 #endif

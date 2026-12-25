@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <atomic>
 #include <source_location>
 #include <thread>
@@ -425,10 +426,58 @@ void SignalCreation() {
     Require(ktimer_create_nid_postfix(ClockUptime, nullptr, &id) == -1 && Error() == Einval && id == -1);
 }
 
+void CreationRollbackBounds() {
+    const int liveId = Create();
+    const GuestItimerspec armed{{0, 0}, {30, 0}};
+    Require(ktimer_settime_nid_postfix(liveId, 0, &armed, nullptr) == 0);
+
+    constexpr std::uint64_t page = 0x4000;
+    void* memory = nullptr;
+    Require(sceKernelMapFlexibleMemory(&memory, page * 2, 3, 0) == 0 && memory != nullptr);
+    auto* const boundary = static_cast<unsigned char*>(memory) + page;
+    Require(sceKernelMprotect(boundary, page, 0) == 0);
+
+    auto* const exact = reinterpret_cast<int*>(boundary - sizeof(int));
+    auto* const partial = reinterpret_cast<int*>(boundary - 2);
+    auto* const guarded = reinterpret_cast<int*>(boundary);
+    auto* const unmapped = reinterpret_cast<int*>(std::uintptr_t{0x10});
+    GuestItimerspec probe{};
+
+    for (int round = 0; round < 4; ++round) {
+        for (int* const bad : {guarded, partial, unmapped}) {
+            *__error_nid_postfix() = 0;
+            Require(ktimer_create_nid_postfix(ClockMonotonic, &None, bad) == -1 && Error() == Efault);
+            Require(ktimer_gettime_nid_postfix(liveId + 1, &probe) == -1 && Error() == Einval);
+            Require(Nanoseconds(Get(liveId).it_value) > 0);
+        }
+        std::memset(boundary - sizeof(int) - 1, 0xa5, sizeof(int) + 1);
+        Require(ktimer_create_nid_postfix(ClockMonotonic, &None, exact) == 0);
+        Require(*(boundary - sizeof(int) - 1) == 0xa5);
+        int reclaimed = -1;
+        std::memcpy(&reclaimed, exact, sizeof(reclaimed));
+        Require(reclaimed == liveId + 1);
+        Require(ktimer_delete_nid_postfix(reclaimed) == 0);
+    }
+
+    std::vector<int> ids{liveId};
+    for (int expected = liveId + 1; expected < 32; ++expected) {
+        ids.push_back(Create());
+        Require(ids.back() == expected);
+    }
+    int overflowId = -1;
+    Require(ktimer_create_nid_postfix(ClockMonotonic, &None, &overflowId) == -1 && Error() == Eagain && overflowId == -1);
+    Require(Nanoseconds(Get(liveId).it_value) > 0);
+    for (const int id : ids) Require(ktimer_delete_nid_postfix(id) == 0);
+
+    Require(sceKernelMprotect(boundary, page, 3) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(memory), page * 2) == 0);
+}
+
 }
 
 int main() {
     Creation();
+    CreationRollbackBounds();
     InvalidIds();
     SettimeNegative();
     Values();

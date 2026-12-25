@@ -161,6 +161,7 @@ void CheckControls(const AgcDriver::VulkanDevice& device, const GuestBlock& gues
             auto target = device.Target();
             target.subgroupSize = subgroupSize;
             target.twoLaneSpanReadInline = requested;
+            target.spannedWaves = false;
             const std::string name = std::string("a 512-thread wave64 module for ") + std::to_string(subgroupSize) + "-lane subgroups " + (requested ? "with" : "without") + " the span read inlining requested";
             const auto functions = Controls(Compile(target, guest, AlignedCode).spirv.Words());
             Require(functions.reads != 0u && functions.loads != 0u, name + " defines " + std::to_string(functions.reads) + " read_bda_span and " + std::to_string(functions.loads) + " load_bda_span functions, so this test does not cover the span read");
@@ -202,10 +203,12 @@ void CheckResults(const GuestBlock& guest, bool mixed) {
     Require(wrong == 0u, std::string(mixed ? "rows at aligned and unaligned addresses" : "rows at aligned addresses") + ": " + std::to_string(wrong) + " of " + std::to_string(Threads) + " lanes are wrong, " + std::to_string(wrongUpper) + " of them in lanes 32 to 63, of which " + std::to_string(fromLowerHalf) + " hold the sum of lane L-32 plus one; first " + first);
 }
 
-void Run(AgcDriver::VulkanDevice& device, const GuestBlock& guest, bool mixed) {
+void Run(AgcDriver::VulkanDevice& device, const GuestBlock& guest, bool mixed, bool spannedWaves) {
     const std::span<const std::uint32_t> code = mixed ? std::span<const std::uint32_t>(MixedCode) : std::span<const std::uint32_t>(AlignedCode);
     Fill(guest);
-    const auto result = Compile(device.Target(), guest, code);
+    auto target = device.Target();
+    target.spannedWaves = target.spannedWaves && spannedWaves;
+    const auto result = Compile(target, guest, code);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
     CheckResults(guest, mixed);
@@ -220,7 +223,9 @@ int main() {
         const GuestBlock guest;
         Fill(guest);
         CheckControls(*device, guest);
-        for (const bool mixed : {false, true}) Run(*device, guest, mixed);
+        for (const bool spannedWaves : {false, true}) {
+            for (const bool mixed : {false, true}) Run(*device, guest, mixed, spannedWaves);
+        }
         std::puts("wave64 span read lane tests passed");
         return 0;
     } catch (const std::exception& error) {

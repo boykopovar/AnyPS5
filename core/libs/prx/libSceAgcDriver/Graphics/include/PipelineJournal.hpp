@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <utility>
 #include <vector>
 
@@ -59,6 +60,7 @@ struct PipelineJournalCounters {
     std::uint64_t replayedCompute = 0;
     std::uint64_t replayPresent = 0;
     std::uint64_t replaySkipped = 0;
+    std::uint64_t replayMemoryRefused = 0;
     std::uint64_t replayRejected = 0;
     std::uint64_t replayFailed = 0;
     double replayMs = 0;
@@ -122,8 +124,11 @@ public:
     [[nodiscard]] virtual bool Done() const = 0;
 };
 
+enum class ComputePipelineReplayStatus { Built, Present, MemoryRefused, Cancelled, Skipped };
+
 struct PipelineJournalHooks {
-    std::function<bool(const ShaderRecompiler::RecompileResult& shader, bool pushConstants)> compute;
+    std::function<ComputePipelineReplayStatus(const ShaderRecompiler::RecompileResult& shader, bool pushConstants, std::stop_token stop)> compute;
+    bool computeOnly = false;
 };
 
 [[nodiscard]] std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties);
