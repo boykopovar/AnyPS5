@@ -160,6 +160,7 @@ private:
 };
 
 [[nodiscard]] std::filesystem::path PipelineJournalDirectory();
+[[nodiscard]] std::filesystem::path PipelineJournalFile(const std::filesystem::path& directory);
 [[nodiscard]] std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties);
 [[nodiscard]] std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context& context, std::uint64_t deviceFingerprint, PipelineJournalHooks hooks);
 

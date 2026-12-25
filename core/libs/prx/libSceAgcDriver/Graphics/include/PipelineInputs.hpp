@@ -343,6 +343,7 @@ bool UpgradePipelineInputs(const std::filesystem::path& path);
 
 [[nodiscard]] bool PipelineInputsEnabled();
 [[nodiscard]] std::filesystem::path PipelineInputsPath();
+[[nodiscard]] std::filesystem::path PipelineInputsFile(const std::filesystem::path& directory);
 [[nodiscard]] const PipelineInputSwitches& CurrentPipelineInputSwitches();
 bool RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
                                 const ShaderRecompiler::RecompileResult& result, const ShaderRecompiler::ResourceCapture* capture);
