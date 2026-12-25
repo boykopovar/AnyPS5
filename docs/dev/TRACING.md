@@ -61,6 +61,17 @@ The match is a case-sensitive substring of the stage name and limits the display
 `ms_per_frame` and `calls_per_frame` is every logged flip in the selected time window. `us_per_call` divides that
 stage's total by its call count. With `--json`, `max_ms` is the largest recorded call duration for the stage.
 
+Use `--outliers N` to also list the N longest recorded `flip_interval_ms` values in the selected window:
+
+```sh
+python3 tools/frame_timing_report.py frame-timing.log --outliers 5 --top 3
+```
+
+Each result gives the frame, output, log line, and time since the first logged flip. The end of the interval
+determines whether it falls inside the window. Records without a logged interval are skipped. The per-frame
+stages are ranked by recorded total duration and respect `--match` and `--top`. These inclusive timings can
+overlap. The interval measures host flip completions. With `--json`, requesting outliers adds an `outliers` array.
+
 ## GPU and memory
 
 | Switch | Output |
