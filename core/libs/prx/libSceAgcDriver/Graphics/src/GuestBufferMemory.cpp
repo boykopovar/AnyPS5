@@ -1883,16 +1883,17 @@ struct ImportWatching {
     bool dmaBuf = false;
 };
 
-ImportWatching importWatching(const Context& context, HostImports& state, bool alias, bool writable, std::uint64_t bytes) {
+ImportWatching importWatching(const Context& context, HostImports& state, bool alias, bool writable, std::uint64_t bytes, bool needsWatch = false) {
     decideImportWatch(context, state);
 #ifdef _WIN32
-    const bool settled = !alias && settlesPrivateImports(context, state) && writable && bytes >= PrivateSettleFloorBytes();
+    const bool settled = !alias && settlesPrivateImports(context, state) && writable && (needsWatch || bytes >= PrivateSettleFloorBytes());
     const bool watched = alias || !state.unwatchImports || settled;
     return {settled, watched, watched};
 #else
     static_cast<void>(alias);
     static_cast<void>(writable);
     static_cast<void>(bytes);
+    static_cast<void>(needsWatch);
     return {false, !state.unwatchImports, !state.unwatchDmaBufImports};
 #endif
 }
@@ -1956,10 +1957,10 @@ bool importStaysWatched(const Context& context, HostImports& state, const Import
     if (!GuestMemory::Watched(run.base, static_cast<std::size_t>(run.bytes))) return false;
 #ifdef _WIN32
     MEMORY_BASIC_INFORMATION first{};
-    if (!importWatching(context, state, false, true, run.bytes).hostPointer && (VirtualQuery(reinterpret_cast<const void*>(run.base), &first, sizeof(first)) == 0 || first.Type != MEM_MAPPED)) return false;
+    if (!importWatching(context, state, false, true, run.bytes, true).hostPointer && (VirtualQuery(reinterpret_cast<const void*>(run.base), &first, sizeof(first)) == 0 || first.Type != MEM_MAPPED)) return false;
     const auto pages = importPages(run.base, run.bytes, true);
     if (!pages.committed || (!pages.writable && !pages.shared)) return false;
-    return importWatching(context, state, !pages.writable, pages.writable, run.bytes).hostPointer;
+    return importWatching(context, state, !pages.writable, pages.writable, run.bytes, true).hostPointer;
 #else
     const auto watching = importWatching(context, state, false, true, run.bytes);
     return sharedBacked(context, run.base, run.bytes) ? watching.dmaBuf && (watching.hostPointer || state.dmaBufSelected) : watching.hostPointer;
@@ -3087,7 +3088,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     VkResult result = VK_SUCCESS;
     const char* step = nullptr;
 #ifdef _WIN32
-    const auto watching = importWatching(context, state, entry.alias != nullptr, writable, bytes);
+    const auto watching = importWatching(context, state, entry.alias != nullptr, writable, bytes, requester == ImportRequester::ColorTarget);
     const bool settled = watching.settled;
 #else
     const auto watching = importWatching(context, state, false, true, bytes);
@@ -9560,10 +9561,11 @@ void recordPassShadowCopyBack(const Context& context, PassShadow& shadow, Record
     shadow.owedToken.reset();
     if (owed.empty()) return;
     VkAccessFlags covered = 0;
-    const auto commands = recorder.Commands(PassBreak::WriteBack, &covered);
+    VkPipelineStageFlags coveredStages = 0;
+    const auto commands = recorder.Commands(PassBreak::WriteBack, &covered, &coveredStages);
     const auto timing = recorder.BeginGpuTiming(StagingCopyBackKey);
     constexpr BarrierMask leading{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT};
-    if (!Recorder::ElideCovered(Recorder::CommandClass::StagingOut, leading, covered)) {
+    if (!Recorder::ElideCovered(Recorder::CommandClass::StagingOut, leading, covered, coveredStages)) {
         RecordMemoryBarrier(context, commands, leading.srcStage, leading.dstStage, leading.srcAccess, leading.dstAccess);
         Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
     }
@@ -9835,12 +9837,13 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
     }
     if (!capture && joinPassShadows(*recorder, copies)) return;
     VkAccessFlags covered = 0;
+    VkPipelineStageFlags coveredStages = 0;
     bool inRun = false;
     std::vector<Recorder::RunAccess> runAccesses;
     const bool canShareStaging = passStaging && !addressable && RuntimeSwitches::Set(RuntimeSwitch::PassStaging);
     const auto runKey = !canShareStaging && Recorder::DispatchOverlapEnabled() && recorder->RunOpen() ? Recorder::PeekUnorderedDispatch() : 0u;
     if (runKey != 0) RunAccesses(runAccesses);
-    const auto commands = runKey != 0 ? recorder->RunCommands(runKey, this, runAccesses, inRun, &covered, PassBreak::Upload) : recorder->Commands(PassBreak::Upload, &covered);
+    const auto commands = runKey != 0 ? recorder->RunCommands(runKey, this, runAccesses, inRun, &covered, PassBreak::Upload, &coveredStages) : recorder->Commands(PassBreak::Upload, &covered, &coveredStages);
     const auto timing = recorder->BeginGpuTiming(StagingCopyInKey);
     if (Recorder::BarrierValidate()) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
@@ -9848,7 +9851,7 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
         recorder->NoteAccess(Recorder::CommandClass::StagingIn, Recorder::Access{reads, {}, {}, VK_PIPELINE_STAGE_TRANSFER_BIT});
     }
     constexpr auto& leading = StagedBufferCopyBarrier;
-    if (!inRun && (canShareStaging || !Recorder::ElideCovered(Recorder::CommandClass::StagingIn, leading, covered))) {
+    if (!inRun && (canShareStaging || !Recorder::ElideCovered(Recorder::CommandClass::StagingIn, leading, covered, coveredStages))) {
         RecordMemoryBarrier(context, commands, leading.srcStage, leading.dstStage, leading.srcAccess, leading.dstAccess);
         Recorder::CountBarriers(Recorder::CommandClass::StagingIn);
     }
@@ -10101,11 +10104,11 @@ void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
             if (from >= to) continue;
             if (!recording) {
                 VkAccessFlags covered = 0;
-                commands = recorder.Commands(PassBreak::WriteBack, &covered);
+                VkPipelineStageFlags coveredStages = 0;
+                commands = recorder.Commands(PassBreak::WriteBack, &covered, &coveredStages);
                 timing = recorder.BeginGpuTiming(StagingCopyBackKey);
-                // The shader's stores into the buffer (whichever stage made them) precede the copy.
                 constexpr BarrierMask leading{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT};
-                if (!Recorder::ElideCovered(Recorder::CommandClass::StagingOut, leading, covered)) {
+                if (!Recorder::ElideCovered(Recorder::CommandClass::StagingOut, leading, covered, coveredStages)) {
                     RecordMemoryBarrier(context, commands, leading.srcStage, leading.dstStage, leading.srcAccess, leading.dstAccess);
                     Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
                 }
@@ -10801,7 +10804,8 @@ void GuestBufferMemory::recordHeapReferences() {
     auto* recorder = Recorder::Active();
     Require(recorder != nullptr && !Recorder::InCompletion(), "heap mirror reference copies need an active recorder");
     VkAccessFlags covered = 0;
-    const auto commands = recorder->Commands(PassBreak::WriteBack, &covered);
+    VkPipelineStageFlags coveredStages = 0;
+    const auto commands = recorder->Commands(PassBreak::WriteBack, &covered, &coveredStages);
     const auto timing = recorder->BeginGpuTiming(StagingCopyBackKey);
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
@@ -10823,7 +10827,7 @@ void GuestBufferMemory::recordHeapReferences() {
     pendingReferenceCopies.clear();
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
     Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
-    recorder->MarkCovered(covered);
+    recorder->MarkCovered(covered, coveredStages);
     recorder->EndGpuTiming(timing, copiedBytes);
     if (addressStores) AddressStoreTallies().copiedReferenceBytes.fetch_add(copiedBytes, std::memory_order_relaxed);
 }
