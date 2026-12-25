@@ -16,6 +16,7 @@
 #include "SDL_mouse.h"
 #include "SDL_scancode.h"
 
+#include "Pad.hpp"
 #include "PadInputTypes.hpp"
 
 namespace Pad {
@@ -55,12 +56,29 @@ struct ControllerAxisTarget {
     bool operator==(const ControllerAxisTarget& other) const = default;
 };
 
+struct ControllerSlotMapping {
+    std::array<std::optional<PadButton>, SDL_CONTROLLER_BUTTON_MAX> buttons{};
+    std::array<std::optional<ControllerAxisTarget>, SDL_CONTROLLER_AXIS_MAX> axes{};
+    bool operator==(const ControllerSlotMapping& other) const = default;
+};
+
 struct InputConfiguration {
     std::vector<InputBinding> bindings;
     InputSettings settings;
     std::array<std::optional<PadButton>, SDL_CONTROLLER_BUTTON_MAX> controllerButtons{};
     std::array<std::optional<ControllerAxisTarget>, SDL_CONTROLLER_AXIS_MAX> controllerAxes{};
     std::uint32_t toggleButtons = 0;
+    std::array<ControllerSlotMapping, PAD_MAX_CONTROLLERS> controllerSlots{};
+
+    std::optional<PadButton> ControllerButton(std::size_t slot, std::size_t index) const {
+        const auto specific = controllerSlots[slot].buttons[index];
+        return specific ? specific : controllerButtons[index];
+    }
+
+    std::optional<ControllerAxisTarget> ControllerAxis(std::size_t slot, std::size_t index) const {
+        const auto specific = controllerSlots[slot].axes[index];
+        return specific ? specific : controllerAxes[index];
+    }
 };
 
 inline constexpr std::array InputMapping{
