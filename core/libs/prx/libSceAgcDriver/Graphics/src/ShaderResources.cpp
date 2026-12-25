@@ -5357,7 +5357,8 @@ void ShaderResources::subscribeIndex(std::span<const CompiledShader> shaders) {
             const auto index = table.elementTextures[element];
             if (index >= indexElements.size() || (element + 1) * 8u > table.images->guestDescriptor.size()) continue;
             auto& entry = indexElements[index];
-            const auto words = std::span<const std::uint32_t>(table.images->guestDescriptor).subspan(element * 8u, 8u);
+            const auto source = table.representatives.empty() || table.representatives[element] == NoRepresentative ? element : static_cast<std::size_t>(table.representatives[element]);
+            const auto words = std::span<const std::uint32_t>(table.images->guestDescriptor).subspan(source * 8u, 8u);
             std::copy(words.begin(), words.end(), entry.words.begin());
             entry.count = 8;
             entry.shape = element < table.images->imageShapes.size() ? std::optional(table.images->imageShapes[element]) : std::nullopt;
