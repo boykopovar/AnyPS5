@@ -444,7 +444,12 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/tests/test_shader_cache_native_paths.py
             ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/ShaderCacheVersion.cmake ${CMAKE_COMMAND})
         set_tests_properties(shader_cache_native_paths PROPERTIES TIMEOUT 20)
-        foreach(shard RANGE 0 6)
+        set(shader_cache_sources_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_shader_cache_runtime_sources.py")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${shader_cache_sources_test_source}")
+        file(STRINGS "${shader_cache_sources_test_source}" shader_cache_sources_cases REGEX "^    def test_")
+        list(LENGTH shader_cache_sources_cases shader_cache_sources_shards)
+        math(EXPR shader_cache_sources_last_shard "${shader_cache_sources_shards} - 1")
+        foreach(shard RANGE 0 ${shader_cache_sources_last_shard})
             if(shard EQUAL 0)
                 set(shader_cache_sources_test_name shader_cache_runtime_sources)
             else()
@@ -452,7 +457,7 @@ if(BUILD_TESTING)
             endif()
             add_test(NAME ${shader_cache_sources_test_name} COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_shader_cache_runtime_sources.py
-                ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler ${CMAKE_COMMAND} --shard ${shard}/7)
+                ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler ${CMAKE_COMMAND} --shard ${shard}/${shader_cache_sources_shards})
             set_tests_properties(${shader_cache_sources_test_name} PROPERTIES TIMEOUT 180)
         endforeach()
         add_test(NAME tools_nid_name_audit COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/tests/test_audit_nid_names.py)
@@ -514,8 +519,16 @@ if(BUILD_TESTING)
         set_tests_properties(pr_ready PROPERTIES TIMEOUT 30)
         add_test(NAME pr_unchanged COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_unchanged.py)
-        add_test(NAME progress_history COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_history.py ProgressHistoryTests)
+        foreach(shard RANGE 0 5)
+            if(shard EQUAL 0)
+                set(progress_history_test_name progress_history)
+            else()
+                set(progress_history_test_name progress_history_shard_${shard})
+            endif()
+            add_test(NAME ${progress_history_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_history.py --shard ${shard}/6)
+            set_tests_properties(${progress_history_test_name} PROPERTIES TIMEOUT 30)
+        endforeach()
         add_test(NAME progress_history_csv COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_history.py HistoryCsvTests)
         set_tests_properties(progress_history_csv PROPERTIES TIMEOUT 20)
@@ -524,7 +537,8 @@ if(BUILD_TESTING)
         set_tests_properties(progress_history_output PROPERTIES TIMEOUT 20)
         add_test(NAME progress_history_helpers COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_history.py
-            LocationAndSeriesTests UtcDayTests SpreadTests LabelledTests ShaderCountsTests ClosedPipeTests)
+            LocationAndSeriesTests UtcDayTests SpreadTests LabelledTests ShaderCountsTests ClosedPipeTests
+            ProgressHistoryShardTests)
         set_tests_properties(progress_history_helpers PROPERTIES TIMEOUT 20)
         add_test(NAME progress_report COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress.py)

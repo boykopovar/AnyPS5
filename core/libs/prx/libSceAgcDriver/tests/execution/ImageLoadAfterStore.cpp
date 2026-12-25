@@ -23,6 +23,7 @@ constexpr std::uint32_t Results = 16;
 constexpr std::uint32_t Width = 32;
 constexpr std::uint32_t Height = 8;
 constexpr std::uint32_t Format32UInt = 20;
+constexpr std::uint32_t Format32SInt = 21;
 constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t Format16x2Float = 29;
 constexpr std::uint32_t Format32x4UInt = 75;
@@ -42,7 +43,7 @@ constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Prefill = 0xababababu;
 constexpr std::uint32_t Zero = 0u;
 alignas(256) std::array<std::uint32_t, Threads * (Inputs + Results)> Buffer{};
-constexpr std::size_t CaseCount = 13;
+constexpr std::size_t CaseCount = 16;
 constexpr std::size_t CaseTexels = 32768;
 alignas(4096) std::array<std::array<std::uint32_t, CaseTexels>, CaseCount> Texels{};
 
@@ -61,13 +62,14 @@ struct Case {
     Data data;
     std::uint32_t prefill;
     std::uint32_t swizzle = IdentitySwizzle;
+    bool atomicAdd = false;
 };
 
-std::vector<std::uint32_t> Program(std::uint32_t channels) {
+std::vector<std::uint32_t> Program(std::uint32_t channels, bool atomicAdd) {
     const std::uint32_t dmask = channels == 1u ? 0x100u : 0xf00u;
     std::vector<std::uint32_t> code(Prologue.begin(), Prologue.end());
     code.insert(code.end(), {0xf0000088u | dmask, 0x00020008u | ((10u + channels * 2u) << 8u)});
-    code.insert(code.end(), {0xf0200088u | dmask, 0x00020408u, 0xbbfd0000u});
+    code.insert(code.end(), {atomicAdd ? 0xf0440108u : 0xf0200088u | dmask, 0x00020408u, 0xbbfd0000u});
     code.insert(code.end(), {0xf0000088u | dmask, 0x00020a08u, 0x7e120281u});
     code.insert(code.end(), {0xf0000088u | dmask, 0x00020008u | ((10u + channels) << 8u), 0xbf8c3f70u});
     for (std::uint32_t j = 0; j < channels * 3u; ++j) {
@@ -121,7 +123,7 @@ void Run(AgcDriver::VulkanDevice& device, const Case& test, std::array<std::uint
     const auto texture = TextureDescriptor(texels.data(), test.format, test.swizzle);
     std::copy(buffer.begin(), buffer.end(), userData.begin());
     std::copy(texture.begin(), texture.end(), userData.begin() + 4);
-    const auto code = Program(test.channels);
+    const auto code = Program(test.channels, test.atomicAdd);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(std::span(code))}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -137,7 +139,7 @@ void Run(AgcDriver::VulkanDevice& device, const Case& test, std::array<std::uint
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         for (std::uint32_t channel = 0; channel < test.channels; ++channel) {
             const auto* result = &Buffer[Threads * Inputs + tid * Results + channel];
-            const auto stored = Selected(test, channel, Stored(test.data, tid, channel));
+            const auto stored = Selected(test, channel, Stored(test.data, tid, channel) + (test.atomicAdd ? test.prefill : 0u));
             const auto before = Selected(test, channel, test.prefill);
             char message[200];
             std::snprintf(message, sizeof(message), "%s: thread %u channel %u loaded 0x%08x after storing 0x%08x", test.name, tid, channel, result[0], stored);
@@ -169,6 +171,9 @@ int main() {
             {"2_10_10_10_UINT", Format2_10_10_10UInt, 4u, Data::Small, Zero},
             {"32_UINT X,0,0,1", Format32UInt, 4u, Data::Marker, Prefill, OneChannelSwizzle},
             {"32_FLOAT X,0,0,1", Format32Float, 4u, Data::Half, Zero, OneChannelSwizzle},
+            {"32_UINT atomic add", Format32UInt, 4u, Data::Marker, Prefill, OneChannelSwizzle, true},
+            {"32_SINT atomic add", Format32SInt, 4u, Data::Marker, Prefill, OneChannelSwizzle, true},
+            {"32_FLOAT atomic add", Format32Float, 4u, Data::Half, Zero, OneChannelSwizzle, true},
             {"16_16_FLOAT X,Y,0,1", Format16x2Float, 4u, Data::Half, Zero, TwoChannelSwizzle},
             {"8_8_8_8_UINT Z,Y,X,W", Format8x4UInt, 4u, Data::Small, Zero, ReversedColorSwizzle},
             {"16_16_16_16_FLOAT X,Y,Z,1", Format16x4Float, 4u, Data::Half, Zero, ThreeChannelSwizzle},
@@ -179,7 +184,7 @@ int main() {
         std::size_t ran = 0;
         for (std::size_t index = 0; index < cases.size(); ++index) {
             const auto& test = cases[index];
-            if (!StorageReadable(target, test.format)) {
+            if (!test.atomicAdd && !StorageReadable(target, test.format)) {
                 std::printf("skipped %s, the device does not read it through a storage image without a format\n", test.name);
                 continue;
             }
