@@ -451,6 +451,7 @@ struct SpirvTarget {
     std::optional<DescriptorTargetLimits> descriptorLimits;
     bool runtimeBufferDescriptors = false;
     bool allowBdaLookupUnroll = false;
+    bool inlineNanRepairs = false;
 };
 
 struct BindingLayout {

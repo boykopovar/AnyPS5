@@ -426,6 +426,7 @@ private:
         if (PipelineSpecialization::RuntimeDescriptorFields(true)) append(key, value.descriptorLimits);
         if (value.runtimeBufferDescriptors) append(key, 0x72746276ull);
         append(key, value.allowBdaLookupUnroll);
+        append(key, value.inlineNanRepairs);
     }
 };
 
