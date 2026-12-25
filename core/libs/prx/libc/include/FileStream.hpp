@@ -856,6 +856,11 @@ public:
         if (lowSurrogate != 0) ++pushedBack;
     }
 
+    void DiscardPushback() {
+        ClearPushback();
+        pushedBack = 0;
+    }
+
     void NoteWideRead() {
         if (pushedBack != 0) --pushedBack;
     }
