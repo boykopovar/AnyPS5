@@ -355,18 +355,17 @@ static int CreateSystem(const Ngs2SystemOption& option, const Ngs2ContextBufferI
     system->allocator = allocator;
     const auto value = reinterpret_cast<Ngs2Handle>(system);
     Systems().reserve(Systems().size() + 1);
-    {
-        std::lock_guard lock(SystemLockMutex());
-        SystemLocks()[value] = {};
-    }
+    std::map<Ngs2Handle, SystemLockState> pendingLock;
+    pendingLock.emplace(value, SystemLockState{});
+    auto lockNode = pendingLock.extract(value);
     if (!GuestWritable_nid_no_patch(handle, sizeof(*handle)) || !WriteGuest(handle, value)) {
-        std::lock_guard lock(SystemLockMutex());
-        SystemLocks().erase(value);
         return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
     }
     system->uid = nextUid++;
     Systems().push_back(system);
     cleanup.system = nullptr;
+    std::lock_guard lock(SystemLockMutex());
+    SystemLocks().insert(std::move(lockNode));
     return SCE_NGS2_OK;
 }
 

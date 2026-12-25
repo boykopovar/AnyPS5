@@ -255,8 +255,15 @@ static int CreateRack(Ngs2Handle systemHandle, std::uint32_t rackId, const RackO
     system = Ngs2FindSystem(systemHandle);
     if (system == nullptr || system->uid != systemUid) return SCE_NGS2_ERROR_INVALID_SYSTEM_HANDLE;
     const auto value = reinterpret_cast<Ngs2Handle>(rack);
-    system->racks.reserve(system->racks.size() + 1);
-    if (!GuestWritable_nid_no_patch(handle, sizeof(*handle)) || !WriteGuest(handle, value)) {
+    bool written = false;
+    try {
+        system->racks.reserve(system->racks.size() + 1);
+        written = GuestWritable_nid_no_patch(handle, sizeof(*handle)) && WriteGuest(handle, value);
+    } catch (...) {
+        Ngs2CleanupUserFx(*rack);
+        throw;
+    }
+    if (!written) {
         Ngs2CleanupUserFx(*rack);
         return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
     }
