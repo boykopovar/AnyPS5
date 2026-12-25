@@ -1,5 +1,6 @@
 import argparse
 import bisect
+import html
 import io
 import itertools
 import json
@@ -1628,6 +1629,10 @@ def function_body(lines, start):
     return None if span is None else span[0]
 
 
+def summary_cell(text):
+    return re.sub(r"([\\`*_\[\]|~:])", r"\\\1", html.escape(text, quote=False))
+
+
 def output(check, repo):
     errors = 0
     rows = []
@@ -1643,8 +1648,7 @@ def output(check, repo):
         else:
             print(f"{path or '(pull request)'}{f':{line}' if line else ''}: {level}: [{rule}] {text}")
         where = f"`{path}:{line}`" if line else f"`{path}`" if path else ""
-        cell = text.replace("|", "\\|")
-        rows.append(f"| {level} | [{rule}](https://github.com/{repo}/blob/main/{doc}) | {where} | {cell} |")
+        rows.append(f"| {level} | [{rule}](https://github.com/{repo}/blob/main/{doc}) | {where} | {summary_cell(text)} |")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as out:
