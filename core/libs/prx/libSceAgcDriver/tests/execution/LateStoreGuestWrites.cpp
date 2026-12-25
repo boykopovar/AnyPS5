@@ -41,10 +41,25 @@ constexpr std::size_t ReadBytes = 64;
 constexpr std::uint8_t ReusedByte = 0x5a;
 constexpr std::uint8_t GuestByte = 0xa5;
 constexpr std::uint32_t RawBuffer = 0x31016facu;
+constexpr std::uint32_t Type2D = 9;
+constexpr std::uint32_t Type2DArray = 13;
+constexpr std::uint32_t WrittenTexel = 0x11111111u;
+constexpr std::uint32_t RewrittenTexel = 0x22222222u;
 alignas(256) constexpr std::array<std::uint32_t, 15> WriteCode{
-    0x7e000280u, 0x7e020280u, 0x7e0402ffu, 0x11111111u, 0xf0200108u, 0x00010200u,
+    0x7e000280u, 0x7e020280u, 0x7e0402ffu, WrittenTexel, 0xf0200108u, 0x00010200u,
     0x7e0202ffu, 0x00000064u, 0xf0200108u, 0x00010200u,
     0x7e0002ffu, 0x000000c8u, 0xf0200108u, 0x00010200u, 0xbf810000u,
+};
+alignas(256) constexpr auto RewriteCode = [] {
+    auto code = WriteCode;
+    code[3] = RewrittenTexel;
+    return code;
+}();
+alignas(256) constexpr std::array<std::uint32_t, 8> WriteSliceCode{
+    0x7e000280u, 0x7e020280u, 0x7e040280u, 0x7e0602ffu, RewrittenTexel, 0xf0200128u, 0x00010300u, 0xbf810000u,
+};
+alignas(256) constexpr std::array<std::uint32_t, 8> LoadSecondSliceCode{
+    0x7e000280u, 0x7e020280u, 0x7e040281u, 0xf0000128u, 0x00010300u, 0xe0702000u, 0x80000300u, 0xbf810000u,
 };
 alignas(256) constexpr std::array<std::uint32_t, 6> CopyCode{
     0x7e000280u, 0xe0302000u, 0x80000100u, 0xe0702000u, 0x80010100u, 0xbf810000u,
@@ -95,7 +110,7 @@ struct CaseBlocks {
     GuestBlock output{BlockBytes};
 };
 
-void Dispatch(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::span<const std::uint32_t> data) {
+auto Compile(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::span<const std::uint32_t> data) {
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{64u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
     ShaderRecompiler::RecompileRequest request{
@@ -105,27 +120,38 @@ void Dispatch(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> co
         {0, 0, 0, 128}
     };
     request.useCache = false;
-    const auto shader = ShaderRecompiler::Recompile(request);
-    device.Dispatch(shader, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    return ShaderRecompiler::Recompile(request);
 }
 
-void StoreImage(AgcDriver::VulkanDevice& device, std::uint64_t address, const Shape& shape) {
+void Dispatch(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::span<const std::uint32_t> data) {
+    device.Dispatch(Compile(device, code, data), 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+}
+
+std::vector<std::uint32_t> ImageData(std::uint64_t address, std::uint32_t tileMode, std::uint32_t type, std::uint32_t lastSlice) {
     constexpr std::uint32_t width = 256;
     constexpr std::uint32_t height = 128;
     std::vector<std::uint32_t> data(12, 0u);
     data[4] = static_cast<std::uint32_t>(address >> 8u);
     data[5] = static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (20u << 20u) | (((width - 1u) & 3u) << 30u);
     data[6] = ((width - 1u) >> 2u) | ((height - 1u) << 14u);
-    data[7] = 0xfacu | (shape.tileMode << 20u) | (9u << 28u);
-    Dispatch(device, WriteCode, data);
+    data[7] = 0xfacu | (tileMode << 20u) | (type << 28u);
+    data[8] = lastSlice;
+    return data;
 }
 
-void CopyBuffer(AgcDriver::VulkanDevice& device, std::uint64_t from, std::uint64_t to) {
-    const std::array<std::uint32_t, 8> data{
+void StoreImage(AgcDriver::VulkanDevice& device, std::uint64_t address, const Shape& shape, std::span<const std::uint32_t> code = WriteCode) {
+    Dispatch(device, code, ImageData(address, shape.tileMode, Type2D, 0u));
+}
+
+std::array<std::uint32_t, 8> CopyRange(std::uint64_t from, std::uint64_t to) {
+    return {
         static_cast<std::uint32_t>(from), static_cast<std::uint32_t>(from >> 32u) & 0xffffu, static_cast<std::uint32_t>(ReadBytes), RawBuffer,
         static_cast<std::uint32_t>(to), static_cast<std::uint32_t>(to >> 32u) & 0xffffu, static_cast<std::uint32_t>(ReadBytes), RawBuffer,
     };
-    Dispatch(device, CopyCode, data);
+}
+
+void CopyBuffer(AgcDriver::VulkanDevice& device, std::uint64_t from, std::uint64_t to) {
+    Dispatch(device, CopyCode, CopyRange(from, to));
 }
 
 std::string Check(AgcDriver::VulkanDevice& device, CaseBlocks& blocks, const Shape& shape, bool reuse, GuestRange guest) {
@@ -191,6 +217,10 @@ std::string CheckRefresh(AgcDriver::VulkanDevice& device, CaseBlocks& blocks, co
     device.WaitIdle();
     watchedImage.store(0);
     if ((unchangedRefreshes.load() == 0) != guestWrites) return name + (guestWrites ? ": the image kept its old contents" : ": the image was uploaded again");
+    StorageTexture::FlushPending(image, SurfaceBytes, nullptr, "test");
+    device.WaitIdle();
+    const auto* written = blocks.reused.Data() + BlockBytes;
+    if (guestWrites && !std::all_of(written, written + ReadBytes, [](std::uint8_t byte) { return byte == GuestByte; })) return name + ": the guest writes are gone after the image was written and stored again";
     return {};
 }
 
@@ -209,10 +239,82 @@ std::size_t CheckRefreshes(AgcDriver::VulkanDevice& device, std::vector<std::uni
     return failed;
 }
 
-std::size_t CheckLateStores(AgcDriver::VulkanDevice& device, std::vector<std::unique_ptr<CaseBlocks>>& cases) {
+std::string CheckRewrite(AgcDriver::VulkanDevice& device, CaseBlocks& blocks, const Shape& shape) {
+    const std::string name = std::string("read after a rewrite of a partly stored image: ") + shape.name;
+    std::memset(blocks.reused.Data(), 0, RegionBytes);
+    std::memset(blocks.output.Data(), 0, BlockBytes);
+    const auto image = blocks.reused.Address() + shape.offset;
+    const auto copy = Compile(device, CopyCode, CopyRange(image, blocks.output.Address()));
+    const auto read = [&] { device.Dispatch(copy, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(CopyCode.data())); };
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        StoreImage(device, image, shape);
+        for (int again = 0; again < 3; ++again) read();
+        if (StorageTexture::FindPending(image, SurfaceBytes) == nullptr) return name + ": the reads left no part of the image pending";
+        StoreImage(device, image, shape, RewriteCode);
+        read();
+    }
+    device.WaitIdle();
+    AgcDriver::GuestMemory::FlushGpuWrites(blocks.output.Address(), ReadBytes);
+    std::uint32_t texel = 0;
+    std::memcpy(&texel, blocks.output.Data(), sizeof(texel));
+    if (texel != RewrittenTexel) return name + ": the reader got " + std::to_string(texel) + " instead of " + std::to_string(RewrittenTexel);
+    return {};
+}
+
+void WatchImports(AgcDriver::VulkanDevice& device) {
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     AgcDriver::Graphics::PrepareImportWatch(context);
     AgcDriver::Graphics::SetImportWatch(context, AgcDriver::Graphics::ImportWatch::Watch);
+}
+
+std::string CheckArray(AgcDriver::VulkanDevice& device, CaseBlocks& blocks) {
+    const std::string name = "array read after a partial store of its second slice: ";
+    std::memset(blocks.reused.Data(), 0, RegionBytes);
+    std::memset(blocks.output.Data(), 0, BlockBytes);
+    const auto array = blocks.reused.Address();
+    const auto slice = array + SurfaceBytes;
+    const auto output = blocks.output.Address();
+    auto data = ImageData(array, Linear.tileMode, Type2DArray, 1u);
+    const std::array<std::uint32_t, 4> buffer{static_cast<std::uint32_t>(output), static_cast<std::uint32_t>(output >> 32u) & 0xffffu, static_cast<std::uint32_t>(ReadBytes), RawBuffer};
+    std::copy(buffer.begin(), buffer.end(), data.begin());
+    Dispatch(device, WriteSliceCode, data);
+    device.WaitIdle();
+    StorageTexture::FlushPending(array, RegionBytes, nullptr, "test");
+    device.WaitIdle();
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        StoreImage(device, slice, Linear);
+        StorageTexture::FlushPendingForGpuAccess(slice + BlockBytes, ReadBytes, "test");
+        if (StorageTexture::FindPending(slice, SurfaceBytes) == nullptr) return name + "the store left no part of the slice pending";
+        Dispatch(device, LoadSecondSliceCode, data);
+    }
+    device.WaitIdle();
+    AgcDriver::GuestMemory::FlushGpuWrites(output, ReadBytes);
+    std::uint32_t texel = 0;
+    std::memcpy(&texel, blocks.output.Data(), sizeof(texel));
+    if (texel != WrittenTexel) return name + "the array read " + std::to_string(texel) + " instead of " + std::to_string(WrittenTexel);
+    return {};
+}
+
+std::size_t CheckRewrites(AgcDriver::VulkanDevice& device, std::vector<std::unique_ptr<CaseBlocks>>& cases) {
+    WatchImports(device);
+    std::size_t failed = 0;
+    for (const auto& shape : {Linear, TiledOffBlock}) {
+        const auto failure = CheckRewrite(device, *cases.emplace_back(std::make_unique<CaseBlocks>()), shape);
+        if (failure.empty()) continue;
+        ++failed;
+        std::cerr << failure << "\n";
+    }
+    if (const auto failure = CheckArray(device, *cases.emplace_back(std::make_unique<CaseBlocks>())); !failure.empty()) {
+        ++failed;
+        std::cerr << failure << "\n";
+    }
+    return failed;
+}
+
+std::size_t CheckLateStores(AgcDriver::VulkanDevice& device, std::vector<std::unique_ptr<CaseBlocks>>& cases) {
+    WatchImports(device);
     std::size_t failed = 0;
     const auto check = [&](const Shape& shape, bool reuse, GuestRange guest) {
         const auto failure = Check(device, *cases.emplace_back(std::make_unique<CaseBlocks>()), shape, reuse, guest);
@@ -239,7 +341,8 @@ int main(int argc, char** argv) {
             return VulkanTestSkipped;
         }
         std::vector<std::unique_ptr<CaseBlocks>> cases;
-        const auto failed = argc == 2 && std::string_view(argv[1]) == "--refresh" ? CheckRefreshes(*device, cases) : CheckLateStores(*device, cases);
+        const std::string_view mode = argc == 2 ? argv[1] : "";
+        const auto failed = mode == "--refresh" ? CheckRefreshes(*device, cases) : mode == "--rewrite" ? CheckRewrites(*device, cases) : CheckLateStores(*device, cases);
         StorageTexture::FlushAllPending("test");
         device->WaitIdle();
         if (failed != 0) return 1;
