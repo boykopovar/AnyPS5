@@ -662,6 +662,11 @@ bool Parse(const std::string& content, ConfData& data, long* line) {
     return true;
 }
 
+struct OidCallbacks {
+    int (APS5_VABI* create)(const char*, const char*, const char*);
+    void (APS5_VABI* cleanup)(void);
+};
+
 struct ConfModule {
     std::string name;
     int (*init)(void*, const void*);
@@ -673,6 +678,7 @@ struct ConfImodule {
     std::string name;
     std::string value;
     unsigned long flags;
+    OidCallbacks oidCallbacks;
 };
 
 std::mutex moduleMutex;
@@ -699,7 +705,7 @@ const ConfModule* FindModule(const char* name) {
     return nullptr;
 }
 
-bool DoCreate(const std::string& value, const std::string& name) {
+bool DoCreate(const std::string& value, const std::string& name, decltype(OidCallbacks::create) createOid) {
     const auto comma = value.rfind(',');
     std::string oid;
     const char* longName = nullptr;
@@ -719,7 +725,7 @@ bool DoCreate(const std::string& value, const std::string& name) {
         longNameStorage = value.substr(begin, last - begin);
         longName = longNameStorage.c_str();
     }
-    return OBJ_create_nid_postfix(oid.c_str(), name.c_str(), longName) != 0;
+    return createOid(oid.c_str(), name.c_str(), longName) != 0;
 }
 
 int OidModuleInit(void* md, const void* cnf) {
@@ -732,7 +738,7 @@ int OidModuleInit(void* md, const void* cnf) {
     const int count = sk_CONF_VALUE_num_nid_no_patch(section);
     for (int index = 0; index < count; ++index) {
         const auto* value = static_cast<const ConfValue*>(sk_CONF_VALUE_value_nid_no_patch(section, index));
-        if (!DoCreate(value->value, value->name)) {
+        if (!DoCreate(value->value, value->name, imodule->oidCallbacks.create)) {
             LibreSslPutError_nid_no_patch(Asn1Library, UnnamedFunction, Asn1AddingObject);
             return 0;
         }
@@ -741,8 +747,8 @@ int OidModuleInit(void* md, const void* cnf) {
 }
 
 void OidModuleFinish(void* md) {
-    static_cast<void>(md);
-    OBJ_cleanup_nid_postfix();
+    const auto* imodule = static_cast<const ConfImodule*>(md);
+    imodule->oidCallbacks.cleanup();
 }
 
 std::string SkipDot(const std::string& name) {
@@ -805,12 +811,14 @@ void EngineModuleFinish(void* md) {
     static_cast<void>(md);
 }
 
-int ModuleInit(const ConfModule& module, const char* name, const char* value, const void* cnf) {
+int ModuleInit(const ConfModule& module, const char* name, const char* value, const void* cnf,
+               const OidCallbacks& oidCallbacks) {
     auto imodule = std::make_unique<ConfImodule>();
     imodule->module = &module;
     imodule->name = name ? name : "";
     imodule->value = value ? value : "";
     imodule->flags = 0;
+    if (module.init == OidModuleInit) imodule->oidCallbacks = oidCallbacks;
     if (module.init) {
         const int result = module.init(imodule.get(), cnf);
         if (result <= 0) {
@@ -822,7 +830,8 @@ int ModuleInit(const ConfModule& module, const char* name, const char* value, co
     return 1;
 }
 
-int ModuleRun(const void* cnf, const char* name, const char* value, std::uint64_t flags) {
+int ModuleRun(const void* cnf, const char* name, const char* value, std::uint64_t flags,
+              const OidCallbacks& oidCallbacks) {
     const ConfModule* module = FindModule(name);
     if (!module && (flags & NoDso) == 0) {
         LibreSslPutError_nid_no_patch(DsoLibrary, UnnamedFunction, DsoErrorLoadingDso);
@@ -832,9 +841,29 @@ int ModuleRun(const void* cnf, const char* name, const char* value, std::uint64_
         if ((flags & Silent) == 0) ConfError(ConfUnknownModule);
         return -1;
     }
-    const int result = ModuleInit(*module, name, value, cnf);
+    const int result = ModuleInit(*module, name, value, cnf, oidCallbacks);
     if (result <= 0 && (flags & Silent) == 0) ConfError(ConfModuleInitializationError);
     return result;
+}
+
+int ConfModulesLoad(const void* cnf, const char* appname, std::uint64_t flags, const OidCallbacks& oidCallbacks) {
+    if (!cnf) return 1;
+    const char* found = NCONF_get_string_nid_no_patch(cnf, nullptr, appname);
+    if (!appname || (!found && (flags & DefaultSection) != 0)) found = NCONF_get_string_nid_no_patch(cnf, nullptr, "openssl_conf");
+    if (!found) {
+        ERR_clear_error_nid_postfix();
+        return 1;
+    }
+    const std::string sectionName(found);
+    void* values = NCONF_get_section_nid_no_patch(const_cast<void*>(cnf), sectionName.c_str());
+    if (!values) return 0;
+    const int count = sk_CONF_VALUE_num_nid_no_patch(values);
+    for (int index = 0; index < count; ++index) {
+        const auto* value = static_cast<const ConfValue*>(sk_CONF_VALUE_value_nid_no_patch(values, index));
+        const int result = ModuleRun(cnf, value->name.c_str(), value->value.c_str(), flags, oidCallbacks);
+        if (result <= 0 && (flags & IgnoreErrors) == 0) return result;
+    }
+    return 1;
 }
 
 } // namespace
@@ -896,7 +925,11 @@ void* APS5_VABI sk_CONF_VALUE_value_nid_no_patch(const void* section, int index)
     return const_cast<ConfValue*>(&(*values)[static_cast<std::size_t>(index)]);
 }
 
-int APS5_VABI CONF_modules_load_file_nid_postfix(const char* filename, const char* appname, std::uint64_t flags) {
+int APS5_VABI LibreSslConfModulesLoadFile_nid_no_patch(
+    const char* filename, const char* appname, std::uint64_t flags,
+    int (APS5_VABI* createOid)(const char* oid, const char* shortName, const char* longName),
+    void (APS5_VABI* cleanupOid)(void)) {
+    const OidCallbacks oidCallbacks{createOid, cleanupOid};
     void* conf = malloc_nid_postfix(ConfSize);
     if (!conf) {
         LibreSslPutError_nid_no_patch(ConfLibrary, UnnamedFunction, MallocFailure, __FILE__, __LINE__);
@@ -928,7 +961,7 @@ int APS5_VABI CONF_modules_load_file_nid_postfix(const char* filename, const cha
                         result = 1;
                     }
                 } else {
-                    result = CONF_modules_load_nid_no_patch(nconf, appname, flags);
+                    result = ConfModulesLoad(nconf, appname, flags, oidCallbacks);
                 }
                 NCONF_free_nid_no_patch(nconf);
             }
@@ -941,24 +974,13 @@ int APS5_VABI CONF_modules_load_file_nid_postfix(const char* filename, const cha
     return result;
 }
 
+int APS5_VABI CONF_modules_load_file_nid_postfix(const char* filename, const char* appname, std::uint64_t flags) {
+    return LibreSslConfModulesLoadFile_nid_no_patch(
+        filename, appname, flags, OBJ_create_nid_postfix, OBJ_cleanup_nid_postfix);
+}
+
 int APS5_VABI CONF_modules_load_nid_no_patch(const void* cnf, const char* appname, std::uint64_t flags) {
-    if (!cnf) return 1;
-    const char* found = NCONF_get_string_nid_no_patch(cnf, nullptr, appname);
-    if (!appname || (!found && (flags & DefaultSection) != 0)) found = NCONF_get_string_nid_no_patch(cnf, nullptr, "openssl_conf");
-    if (!found) {
-        ERR_clear_error_nid_postfix();
-        return 1;
-    }
-    const std::string sectionName(found);
-    void* values = NCONF_get_section_nid_no_patch(const_cast<void*>(cnf), sectionName.c_str());
-    if (!values) return 0;
-    const int count = sk_CONF_VALUE_num_nid_no_patch(values);
-    for (int index = 0; index < count; ++index) {
-        const auto* value = static_cast<const ConfValue*>(sk_CONF_VALUE_value_nid_no_patch(values, index));
-        const int result = ModuleRun(cnf, value->name.c_str(), value->value.c_str(), flags);
-        if (result <= 0 && (flags & IgnoreErrors) == 0) return result;
-    }
-    return 1;
+    return ConfModulesLoad(cnf, appname, flags, {OBJ_create_nid_postfix, OBJ_cleanup_nid_postfix});
 }
 
 int APS5_VABI CONF_module_add_nid_no_patch(const char* name, int (*init)(void*, const void*), void (*finish)(void*)) {

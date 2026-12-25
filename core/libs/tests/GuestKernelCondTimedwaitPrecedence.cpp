@@ -4,6 +4,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <stdexcept>
 #include <thread>
 
 namespace {
@@ -17,6 +19,16 @@ void Require(bool condition) {
     if (!condition) {
         std::abort();
     }
+}
+
+template <typename Call>
+bool Faults(Call call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
+    }
+    return false;
 }
 
 void TestTimedwaitPrecedence() {
@@ -66,7 +78,7 @@ void TestTimedwaitPrecedence() {
 }
 
 void TestCondDestroyAndMutexBusy() {
-    Require(pthread_cond_destroy_nid_postfix(nullptr) == PosixEinval);
+    Require(Faults([&] { pthread_cond_destroy_nid_postfix(nullptr); }));
 
     PthreadCond cond = nullptr;
     Require(pthread_cond_destroy_nid_postfix(&cond) == 0);
@@ -104,7 +116,7 @@ void* APS5_VABI WaiterWorker(void* arg) {
 }
 
 void TestBroadcastSemantics() {
-    Require(pthread_cond_broadcast_nid_postfix(nullptr) == PosixEinval);
+    Require(Faults([&] { pthread_cond_broadcast_nid_postfix(nullptr); }));
 
     PthreadCond destroyed = nullptr;
     Require(pthread_cond_init_nid_postfix(&destroyed, nullptr) == 0);

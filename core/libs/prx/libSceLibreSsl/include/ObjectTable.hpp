@@ -1,6 +1,8 @@
 #ifndef CORE_LIBS_PRX_LIBSCELIBRESSL_INCLUDE_OBJECTTABLE_HPP
 #define CORE_LIBS_PRX_LIBSCELIBRESSL_INCLUDE_OBJECTTABLE_HPP
 
+#include <string>
+
 #include "prx/libSceLibreSsl/include/Api.hpp"
 
 inline constexpr int LibreSslObjectCount = 956;
@@ -8,8 +10,8 @@ inline constexpr int LibreSslObjectOrderCount = 890;
 inline constexpr int LibreSslObjectShortNameOrderCount = 949;
 
 struct LibreSslObjectNaming {
-    int (*nid)(const LibreSslAsn1Object* object);
-    const char* (*shortName)(int nid);
+    bool (*needsData)(const LibreSslAsn1Object* object);
+    bool (*shortName)(const LibreSslAsn1Object* object, std::string& output);
     int (*text)(char* buffer, int length, const LibreSslAsn1Object* object);
 };
 

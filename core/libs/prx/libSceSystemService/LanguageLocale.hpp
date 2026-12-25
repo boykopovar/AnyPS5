@@ -339,17 +339,44 @@ inline std::vector<std::string> PosixHostLocales(const Environment& environment)
     return locales;
 }
 
+inline std::string WindowsLocaleName(std::wstring_view name) {
+    std::string locale;
+    for (const wchar_t letter : name) {
+        if (letter <= 0 || letter > 127) return {};
+        locale += static_cast<char>(letter);
+    }
+    return locale;
+}
+
+inline std::vector<std::string> WindowsLocaleNames(std::wstring_view preferred, std::wstring_view regional) {
+    std::vector<std::string> locales;
+    while (!preferred.empty() && preferred.front() != L'\0') {
+        const auto end = preferred.find(L'\0');
+        if (end == std::wstring_view::npos) break;
+        if (auto name = WindowsLocaleName(preferred.substr(0, end)); !name.empty()) locales.push_back(std::move(name));
+        preferred.remove_prefix(end + 1);
+    }
+    if (auto name = WindowsLocaleName(regional); !name.empty()) locales.push_back(std::move(name));
+    return locales;
+}
+
 #if defined(_WIN32)
+inline std::wstring WindowsUserPreferredLanguages() {
+    ULONG count = 0;
+    ULONG length = 0;
+    if (!GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, nullptr, &length) || length < 2) return {};
+    std::wstring names(length, L'\0');
+    if (!GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, names.data(), &length) || length > names.size()) return {};
+    names.resize(length);
+    return names;
+}
+
 inline std::vector<std::string> WindowsHostLocales() {
+    const auto preferred = WindowsUserPreferredLanguages();
     wchar_t name[LOCALE_NAME_MAX_LENGTH];
     const int length = GetUserDefaultLocaleName(name, LOCALE_NAME_MAX_LENGTH);
-    if (length <= 1) return {};
-    std::string locale;
-    for (int i = 0; i < length - 1; ++i) {
-        if (name[i] <= 0 || name[i] > 127) return {};
-        locale += static_cast<char>(name[i]);
-    }
-    return {locale};
+    const auto regional = length > 1 ? std::wstring_view(name, static_cast<std::size_t>(length - 1)) : std::wstring_view{};
+    return WindowsLocaleNames(preferred, regional);
 }
 #endif
 

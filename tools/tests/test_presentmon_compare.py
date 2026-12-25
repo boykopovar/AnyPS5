@@ -79,6 +79,11 @@ class PresentMonCompareTests(unittest.TestCase):
     def compare(self, data):
         return presentmon_compare.compare_presentmon_series(*self.write_series(data))
 
+    def test_csv_decimal_accepts_a_sixty_four_character_value(self):
+        value = "0." + "0" * 61 + "5"
+        self.assertEqual(len(value), 64)
+        self.assertEqual(presentmon_compare.csv_decimal(value, "t"), presentmon_compare.Decimal(value))
+
     def test_pinned_capture_rejects_changes_during_a_read(self):
         path = self.root / "capture.csv"
         path.write_bytes(b"snapshot")

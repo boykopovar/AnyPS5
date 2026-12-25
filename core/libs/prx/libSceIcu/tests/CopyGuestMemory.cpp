@@ -12,6 +12,7 @@
 #include <limits>
 #include <set>
 #include <source_location>
+#include <string_view>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -216,7 +217,106 @@ void InaccessibleRanges(Mapping& mapping) {
     Require(destination[0] == u'X' && destination[1] == u'Y' && destination[2] == 0xa55a);
 }
 
+template<typename TCall>
+bool Faults(TCall call) {
+    try { call(); }
+    catch (const std::exception& error) { return std::string_view(error.what()).find("faults on") != std::string_view::npos; }
+    return false;
+}
+
+void UnreadableStrings(Mapping& mapping) {
+    mapping.Fill();
+    auto* tail = mapping.At(Page - 2 * sizeof(char16_t));
+    tail[0] = u'x';
+    tail[1] = u'y';
+    Require(sceKernelMprotect(mapping.At(Page), Page, 0) == 0);
+    std::array<char16_t, 8> output{};
+    output.fill(0xa55a);
+    Require(u_strncpy_nid_postfix(output.data(), tail, 2) == output.data());
+    Require(output[0] == u'x' && output[1] == u'y' && output[2] == 0xa55a);
+    output = {u'P', 0, 0xa55a, 0xa55a, 0xa55a, 0xa55a, 0xa55a, 0xa55a};
+    Require(u_strncat_nid_postfix(output.data(), tail, 2) == output.data());
+    Require(output[0] == u'P' && output[1] == u'x' && output[2] == u'y' && output[3] == 0 && output[4] == 0xa55a);
+    Require(Faults([&] { u_strcpy_nid_postfix(output.data(), tail); }));
+    Require(Faults([&] { u_strncpy_nid_postfix(output.data(), tail, 3); }));
+    const std::array<char16_t, 8> prefix{u'P', 0, 0xa55a, 0xa55a, 0xa55a, 0xa55a, 0xa55a, 0xa55a};
+    const std::array<char16_t, 8> appended{u'P', u'x', u'y', 0xa55a, 0xa55a, 0xa55a, 0xa55a, 0xa55a};
+    output = prefix;
+    Require(Faults([&] { u_strcat_nid_postfix(output.data(), tail); }));
+    Require(output == appended);
+    output = prefix;
+    Require(Faults([&] { u_strncat_nid_postfix(output.data(), tail, 3); }));
+    Require(output == appended);
+    Require(Faults([&] { u_strcat_nid_postfix(tail, u"z"); }));
+    Require(Faults([&] { u_strncat_nid_postfix(tail, u"z", 1); }));
+    Require(Faults([&] { u_strcpy_nid_postfix(nullptr, u"z"); }));
+    Require(Faults([&] { u_strcpy_nid_postfix(output.data(), nullptr); }));
+    Require(Faults([&] { u_strcat_nid_postfix(nullptr, u"z"); }));
+    Require(Faults([&] { u_strncpy_nid_postfix(output.data(), nullptr, 1); }));
+    Require(Faults([&] { u_memcpy_nid_postfix(output.data(), mapping.At(Page), 1); }));
+    Require(Faults([&] { u_memcpy_nid_postfix(nullptr, u"z", 1); }));
+    Require(sceKernelMprotect(mapping.At(Page), Page, 3) == 0);
+}
+
+void FaultOrder(Mapping& mapping) {
+    constexpr std::size_t Writable = 4;
+    for (const std::size_t Readable : {std::size_t{2}, std::size_t{4}, std::size_t{8}})
+    for (int mode = 0; mode < 4; ++mode) {
+        mapping.Fill();
+        const bool append = mode >= 2;
+        char16_t* destination = mapping.At(Page - (Writable + (append ? 1 : 0)) * sizeof(char16_t));
+        if (append) { destination[0] = u'P'; destination[1] = 0; }
+        char16_t* source = mapping.At(Page * 2 - Readable * sizeof(char16_t));
+        for (std::size_t index = 0; index < Readable; ++index) source[index] = static_cast<char16_t>(u'a' + index);
+        Require(sceKernelMprotect(mapping.At(Page), Page, 1) == 0);
+        Require(sceKernelMprotect(mapping.At(Page * 2), Page, 0) == 0);
+        switch (mode) {
+        case 0: Require(Faults([&] { u_strcpy_nid_postfix(destination, source); })); break;
+        case 1: Require(Faults([&] { u_strncpy_nid_postfix(destination, source, 100); })); break;
+        case 2: Require(Faults([&] { u_strcat_nid_postfix(destination, source); })); break;
+        case 3: Require(Faults([&] { u_strncat_nid_postfix(destination, source, 100); })); break;
+        }
+        Require(sceKernelMprotect(mapping.At(Page), Page * 2, 3) == 0);
+        char16_t* output = destination + (append ? 1 : 0);
+        if (append) Require(destination[0] == u'P');
+        const std::size_t copied = (std::min)(Writable, Readable);
+        for (std::size_t index = 0; index < copied; ++index) Require(output[index] == source[index]);
+        Require(output[copied] == 0xa55a);
+    }
+}
+
 } // namespace
+
+void LongStrings(Mapping& mapping) {
+    for (const std::size_t length : {std::size_t{0x7ff}, std::size_t{0x800}, std::size_t{0x801}, std::size_t{0x1801}}) {
+        for (int mode = 0; mode < 5; ++mode) {
+            mapping.Fill();
+            char16_t* source = mapping.data;
+            for (std::size_t index = 0; index < length; ++index) source[index] = static_cast<char16_t>(u'A' + index % 26);
+            source[length] = 0;
+            char16_t* destination = mapping.At(Page);
+            const bool append = mode >= 2;
+            if (append) { destination[0] = u'P'; destination[1] = 0; }
+            const auto count = static_cast<std::int32_t>(length);
+            std::size_t copied = length;
+            switch (mode) {
+            case 0: Require(u_strcpy_nid_postfix(destination, source) == destination); break;
+            case 1: Require(u_strncpy_nid_postfix(destination, source, count + 5) == destination); break;
+            case 2: Require(u_strcat_nid_postfix(destination, source) == destination); break;
+            case 3: Require(u_strncat_nid_postfix(destination, source, count) == destination); break;
+            case 4:
+                copied = length - 1;
+                Require(u_strncat_nid_postfix(destination, source, count - 1) == destination);
+                break;
+            }
+            char16_t* output = destination + (append ? 1 : 0);
+            if (append) Require(destination[0] == u'P');
+            for (std::size_t index = 0; index < copied; ++index) Require(output[index] == source[index]);
+            Require(output[copied] == 0);
+            Require(output[copied + 1] == 0xa55a);
+        }
+    }
+}
 
 int main() {
     Mapping mapping;
@@ -225,5 +325,8 @@ int main() {
     PreciseRanges(mapping, watch);
     ReadOnly(mapping, watch);
     InaccessibleRanges(mapping);
+    UnreadableStrings(mapping);
+    LongStrings(mapping);
+    FaultOrder(mapping);
     std::printf("guest-mapped copy and readonly no-op checks passed; write-watch %s\n", watch.enabled ? "verified" : "unavailable on this host");
 }

@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import subprocess
@@ -5,9 +6,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT = 'check_configure_seed.py'
 TOOLS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TOOLS))
+import configure_seed
 
 
 class Tests(unittest.TestCase):
@@ -79,6 +83,16 @@ class Tests(unittest.TestCase):
                 self.assertIn("stale seed", result.stdout)
                 self.assertEqual(seed.read_bytes(), modified)
 
+    def test_nonregular_cache_error_names_the_input(self):
+        cache = self.root / "cache-dir"
+        cache.mkdir()
+        seed = self.root / "seed"
+        result = self.run_tool(cache, seed)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn(str(cache), result.stderr)
+        self.assertIn("regular file", result.stderr)
+
     def test_missing_cache_is_usage_error(self):
         result = self.run_tool(self.root / "nocache", self.root / "seed")
         self.assertEqual(result.returncode, 2)
@@ -93,6 +107,92 @@ class Tests(unittest.TestCase):
         self.assertIn("/dev/null", result.stderr)
         self.assertIn("regular file", result.stderr)
         self.assertEqual(result.stdout, "")
+
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        cache, seed = self.root / "cache", self.root / "seed"
+        cache.write_text("//Have include stdint.h\nHAVE_STDINT_H:INTERNAL=1\n", encoding="utf-8")
+        expected = b'set("HAVE_STDINT_H" "1" CACHE INTERNAL "Have include stdint.h")\n'
+        for content, code in ((expected, 0), (expected.replace(b'"1"', b'"0"'), 1)):
+            with self.subTest(code=code):
+                seed.write_bytes(content)
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run([sys.executable, str(TOOLS / SCRIPT), str(cache), str(seed)],
+                                            stdout=write_fd, stderr=subprocess.PIPE)
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(result.stderr, b"")
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            cache = folder / "CMakeCache.txt"
+            cache.write_text("//Test FIRST\nFIRST:INTERNAL=1\n//Test SECOND\nSECOND:INTERNAL=2\n", encoding="utf-8")
+            seed = folder / "seed.cmake"
+            for options in (["--stdout"], [str(seed)]):
+                with self.subTest(options=options):
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    try:
+                        result = subprocess.run([sys.executable, str(TOOLS / "configure_seed.py"), str(cache), *options],
+                                                stdout=write_fd, stderr=subprocess.PIPE, timeout=30)
+                    finally:
+                        os.close(write_fd)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+                    if options != ["--stdout"]:
+                        self.assertTrue(seed.is_file())
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = configure_seed.sys.stdout
+        try:
+            configure_seed.sys.stdout = None
+            configure_seed.write_stdout("output")
+        finally:
+            configure_seed.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = configure_seed.sys.stdout
+        try:
+            broken = BrokenPipe()
+            configure_seed.sys.stdout = broken
+            with patch.object(configure_seed.os, "open", side_effect=OSError(24, "too many open files")):
+                configure_seed.write_stdout("output")
+            self.assertIsNot(configure_seed.sys.stdout, broken)
+            configure_seed.sys.stdout.flush()
+        finally:
+            configure_seed.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = configure_seed.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            configure_seed.sys.stdout = broken
+            with patch.object(configure_seed.os, "open", return_value=devnull), \
+                    patch.object(configure_seed.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                configure_seed.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(configure_seed.sys.stdout, broken)
+            configure_seed.sys.stdout.flush()
+        finally:
+            configure_seed.sys.stdout = original
 
 
 if __name__ == "__main__":

@@ -236,6 +236,16 @@ bool AppArchiveHasDirectory_nid_no_patch(const std::filesystem::path& hostPath) 
     return AppArchiveLookup_nid_no_patch(hostPath, &node) && node.Directory;
 }
 
+bool AppArchiveHasFilePrefix_nid_no_patch(const std::filesystem::path& directory) {
+    if (!Opened().reader) return false;
+    for (auto prefix = directory; prefix.has_relative_path(); prefix = prefix.parent_path()) {
+        AppArchiveNode node{};
+        if (!AppArchiveLookup_nid_no_patch(prefix, &node)) continue;
+        return !node.Directory && AppArchiveOnly_nid_no_patch(prefix);
+    }
+    return false;
+}
+
 void AppArchiveAttach_nid_no_patch(int descriptor, const AppArchiveNode& node) {
     if (node.Directory) throw std::invalid_argument("AppArchiveAttach: descriptor " + std::to_string(descriptor) + " cannot hold an app0.zar directory");
     auto file = std::make_shared<OpenFile>();

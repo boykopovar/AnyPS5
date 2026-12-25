@@ -351,6 +351,14 @@ class OutcomeTests(BundleFixture, unittest.TestCase):
                           "ordinary": "failed", "mixed": "unknown", "unrecognized": "unknown",
                           "partial exception": "unknown", "extra text": "unknown"})
 
+    def test_ctest_posix_signal_terminations_are_errors(self):
+        emitted = ("Bus error", "Subprocess killed", "Subprocess terminated", "SIGHUP", "SIGPIPE", "Signal 34")
+        unknown = ("SIGUNKNOWN", "Signal 0", "Signal 34 extra")
+        cases = [failure(message, message=message) for message in (*emitted, *unknown)]
+        parsed = subject.parse_bundle_junit(junit(cases))
+        self.assertEqual({name: case["state"] for name, case in parsed["cases"].items()},
+                         {**dict.fromkeys(emitted, "error"), **dict.fromkeys(unknown, "unknown")})
+
     def test_duplicate_and_missing_case_names_are_invalid(self):
         for raw in (junit([{"name": "same"}, {"name": "same"}]),
                     b'<testsuite><testcase status="run"/></testsuite>',
@@ -670,6 +678,20 @@ class FingerprintTests(BundleFixture, unittest.TestCase):
 
 
 class CliTests(BundleFixture, unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        baseline, candidate = self.paired_bundles()
+        command = [sys.executable, str(TOOL), "--baseline", str(baseline), "--candidate", str(candidate)]
+        for options in ([], ["--json"]):
+            with self.subTest(options=options):
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run([*command, *options], stdout=write_fd, stderr=subprocess.PIPE)
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b"")
+
     def test_failure_priority(self):
         existing = [failure(f"existing-{i:02}") for i in range(50)]
         baseline = self.bundle(existing + [{"name": "a-missing"}, {"name": "z-failure"}, {"name": "y-timeout"}])
@@ -706,6 +728,22 @@ class CliTests(BundleFixture, unittest.TestCase):
         code, out, err = self.cli(baseline, candidate)
         self.assertEqual(code, 2)
         self.assertTrue(err)
+
+    def test_comparison_errors_name_the_failing_bundle(self):
+        for side in ("baseline", "candidate"):
+            for kind in ("json", "schema"):
+                with self.subTest(side=side, kind=kind):
+                    baseline, candidate = self.paired_bundles()
+                    broken = baseline if side == "baseline" else candidate
+                    if kind == "json":
+                        (broken / "manifest.json").write_text("{not json", encoding="utf-8")
+                    else:
+                        self.change(broken, lambda value: value.update(phase="prepared"))
+                    code, out, err = self.cli(baseline, candidate)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(out, "")
+                    self.assertIn(str(broken), err)
+                    self.assertNotIn("Traceback", err)
 
     def test_expected_heads_are_an_optional_pair(self):
         baseline, candidate = self.paired_bundles()
@@ -806,6 +844,54 @@ class CTestIntegrationTests(BundleFixture, unittest.TestCase):
         self.assertEqual(report["cases"]["missing"]["baseline"]["state"], "notrun")
         self.assertFalse(report["summary"]["execution_coverage_complete"])
         self.assertEqual((baseline.read_bytes(), candidate.read_bytes()), original)
+
+
+class WriteStdoutTests(unittest.TestCase):
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = subject.sys.stdout
+        try:
+            subject.sys.stdout = None
+            subject.write_stdout("output")
+        finally:
+            subject.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = subject.sys.stdout
+        try:
+            broken = BrokenPipe()
+            subject.sys.stdout = broken
+            with mock.patch.object(subject.os, "open", side_effect=OSError(24, "too many open files")):
+                subject.write_stdout("output")
+            self.assertIsNot(subject.sys.stdout, broken)
+            subject.sys.stdout.flush()
+        finally:
+            subject.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = subject.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            subject.sys.stdout = broken
+            with mock.patch.object(subject.os, "open", return_value=devnull), \
+                    mock.patch.object(subject.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                subject.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(subject.sys.stdout, broken)
+            subject.sys.stdout.flush()
+        finally:
+            subject.sys.stdout = original
 
 
 if __name__ == "__main__":

@@ -342,7 +342,12 @@ int APS5_VABI sceFiosIOFilterAdd(std::int32_t index, SceFiosIOFilterCallback cal
 }
 
 int APS5_VABI sceFiosIOFilterPsarcDearchiver(void* descriptor, std::int32_t mode, void* data) {
-    const auto* psarc = static_cast<const PsarcDescriptor*>(descriptor);
+    PsarcDescriptor copied{};
+    const PsarcDescriptor* psarc = nullptr;
+    if (descriptor != nullptr) {
+        if (!Fios::CopyIn(&copied, descriptor, sizeof(copied))) return SCE_FIOS_ERROR_BAD_PTR;
+        psarc = &copied;
+    }
     if (mode == 0) return StartPsarcDearchiver(psarc);
     {
         const std::lock_guard lock(g_psarcMutex);

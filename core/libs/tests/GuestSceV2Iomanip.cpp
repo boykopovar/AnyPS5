@@ -93,11 +93,17 @@ int main() {
         const auto manipulator = _ZNSt8__sce_v24setwEx_nid_postfix(width);
         manipulator.function(&stream, manipulator.argument);
         if (stream.width != width || stream.precision != 13 || stream.flags != 9) return EXIT_FAILURE;
-        try {
-            manipulator.function(nullptr, manipulator.argument);
-            return EXIT_FAILURE;
-        } catch (const std::invalid_argument&) {
-        }
+        const auto faults = [&manipulator](GuestLocale::SceV2IosBase* target) {
+            try {
+                manipulator.function(target, manipulator.argument);
+            } catch (const std::runtime_error& error) {
+                const char* message = error.what();
+                return std::strncmp(message, "SetSceV2Width_nid_no_patch", 26) == 0 && std::strstr(message, "faults on") != nullptr;
+            }
+            return false;
+        };
+        if (!faults(nullptr)) return EXIT_FAILURE;
+        if (!faults(reinterpret_cast<GuestLocale::SceV2IosBase*>(std::uintptr_t{0x10}))) return EXIT_FAILURE;
     }
     return EXIT_SUCCESS;
 }

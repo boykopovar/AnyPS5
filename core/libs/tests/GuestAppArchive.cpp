@@ -39,6 +39,24 @@ bool GuardRefuses(const char* guestPath) {
     return false;
 }
 
+bool RealPathGives(const char* path, const char* expected, int error) {
+    char resolved[1024] = {};
+    errno = 0;
+    try {
+        const char* result = realpath_nid_postfix(path, resolved);
+        const int failure = errno;
+        if (result == nullptr) {
+            std::cerr << "realpath(" << path << ") failed with errno " << failure << " at " << resolved << '\n';
+            return failure == error && std::strcmp(resolved, expected) == 0;
+        }
+        std::cerr << "realpath(" << path << ") returned " << resolved << '\n';
+        return error == 0 && result == resolved && std::strcmp(resolved, expected) == 0;
+    } catch (const std::exception& thrown) {
+        std::cerr << "realpath(" << path << ") threw " << thrown.what() << '\n';
+        return false;
+    }
+}
+
 constexpr std::size_t BigSize = 200 * 1024 + 123;
 
 std::map<std::string, std::vector<char>> Contents() {
@@ -120,6 +138,31 @@ void Present(const std::filesystem::path& root) {
     }
     errno = 0;
     Require(access_nid_postfix("/app0/Data/Missing.bin", 0) == -1 && errno == 2, "access found a path missing everywhere");
+    Require(access_nid_postfix("/app0/Data/", 5) == 0, "access refused a trailing slash on an archived directory");
+    for (const auto* path : {"/app0/Data/Big.bin/", "/app0/data/BIG.BIN/child", "/app0/Data/Big.bin/a/b",
+                             "/app0/Data/Big.bin/.", "/app0/Data/Big.bin/../Sub"}) {
+        for (const int mode : {0, 1, 2, 4}) {
+            errno = 0;
+            const int result = access_nid_postfix(path, mode);
+            const int error = errno;
+            if (result != -1 || error != 20) std::cerr << "access(" << path << ", " << mode << ") returned " << result << ", errno " << error << '\n';
+            Require(result == -1 && error == 20, "access did not report ENOTDIR for an archived file used as a directory");
+        }
+    }
+    Require(RealPathGives("/app0/Data/Big.bin", "/app0/Data/Big.bin", 0), "realpath did not resolve an archived file");
+    Require(RealPathGives("/app0/Data/Sub/", "/app0/Data/Sub", 0), "realpath did not resolve an archived directory");
+    Require(RealPathGives("/app0/./Data//Unused/../Sub/Deep.txt", "/app0/Data/Sub/Deep.txt", 0), "realpath did not normalise a path through archived directories");
+    Require(RealPathGives("/app0/eboot.bin", "/app0/eboot.bin", 0), "realpath did not resolve a file on disk beside the archive");
+    Require(RealPathGives("/app0/Data/Missing.bin", "/app0/Data/Missing.bin", 2), "realpath did not report ENOENT for a path missing everywhere");
+    for (const auto* path : {"/app0/Data/Big.bin/", "/app0/Data/Big.bin/child", "/app0/Data/Big.bin/../Sub"})
+        Require(RealPathGives(path, "/app0/Data/Big.bin", 20), "realpath did not report ENOTDIR for an archived file used as a directory");
+    std::filesystem::create_directory(root / "app0" / "Readme.TXT");
+    { std::ofstream child(root / "app0" / "Readme.TXT" / "child"); child << "loose"; }
+    Require(access_nid_postfix("/app0/Readme.TXT/child", 0) == 0, "access ignored a loose directory shadowing an archived file");
+    errno = 0;
+    Require(access_nid_postfix("/app0/Readme.TXT/missing", 0) == -1 && errno == 2, "access treated a shadowed archive entry as a file prefix");
+    Require(access_nid_postfix("/app0/Readme.TXT/../Data/Sub/.", 0) == 0, "access refused dot components through a loose and an archived directory");
+    Require(RealPathGives("/app0/Readme.TXT/child", "/app0/Readme.TXT/child", 0), "realpath ignored a loose directory shadowing an archived file");
 
     bool rejected = false;
     std::vector<char> buffer(BigSize + 64, 0);

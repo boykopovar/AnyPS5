@@ -320,7 +320,7 @@ public:
     struct Tables;
 
 private:
-    void RefreshGame(bool force = false);
+    void RefreshGame(bool force = false, bool wait = true);
     BuildInfo Provenance() const;
     Observations Observe() const;
     void NoteLost(int section);
@@ -335,7 +335,7 @@ private:
     std::atomic<int> state{0};
     bool quitRequested = false;
     bool quitWithoutWindowClose = false;
-    bool started_ = false;
+    std::atomic<bool> started_{false};
     struct GameState;
     std::shared_ptr<GameState> game;
     mutable std::mutex machineMutex;

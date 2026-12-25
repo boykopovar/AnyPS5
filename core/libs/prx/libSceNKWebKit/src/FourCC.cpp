@@ -48,7 +48,9 @@
 
 #include "prx/libSceNKWebKit/include/FourCCExports.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -69,13 +71,19 @@ void RequireCopied(bool copied, int savedErrno, const char* what) {
 extern "C" OptionalFourCC* APS5_VABI _ZN7WebCore6FourCC10fromStringERKN3WTF6StringE(OptionalFourCC* result, const String* string) {
     if (!result || !string) throw std::invalid_argument("null FourCC result or String reference");
     const int savedErrno = errno;
+    const GuestArena::HostWrite guard(result, sizeof(*result));
+    const bool writable = guard.Open() && GuestWritable_nid_no_patch(result, sizeof(*result));
+    errno = savedErrno;
+    if (!writable) throw std::invalid_argument("FourCC::fromString: unwritable FourCC result");
     const StringImpl* guestImpl = nullptr;
     RequireCopied(GuestCopyIn_nid_no_patch(&guestImpl, &string->impl, sizeof(guestImpl)), savedErrno, "string");
     StringImpl impl{};
     if (guestImpl) RequireCopied(GuestCopyIn_nid_no_patch(&impl, guestImpl, sizeof(impl)), savedErrno, "string implementation");
     if (guestImpl && impl.length && !impl.data) throw std::invalid_argument("null WTF::StringImpl characters");
     if (!guestImpl || impl.length != 4) {
-        result->engaged = false;
+        const bool engaged = false;
+        if (!GuestCopyOut_nid_no_patch(result, &engaged, sizeof(engaged)))
+            throw std::invalid_argument("FourCC::fromString: unwritable FourCC result");
         return result;
     }
     const bool is8Bit = impl.hashAndFlags & 4;
@@ -88,7 +96,9 @@ extern "C" OptionalFourCC* APS5_VABI _ZN7WebCore6FourCC10fromStringERKN3WTF6Stri
         const auto byte = ch && (ch < 0x20 || ch > 0x7f) ? '?' : ch;
         value = (value << 8) | byte;
     }
-    result->engaged = true;
-    result->value = value;
+    const bool engaged = true;
+    if (!GuestCopyOut_nid_no_patch(result, &engaged, sizeof(engaged)) ||
+        !GuestCopyOut_nid_no_patch(reinterpret_cast<unsigned char*>(result) + offsetof(OptionalFourCC, value), &value, sizeof(value)))
+        throw std::invalid_argument("FourCC::fromString: unwritable FourCC result");
     return result;
 }

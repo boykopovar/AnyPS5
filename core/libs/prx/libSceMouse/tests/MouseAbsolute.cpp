@@ -302,6 +302,49 @@ int main() {
     Motion(5, 0);
     Require(readAbsolute(MOUSE_HANDLE, records, 1) == 1 && records[0].x == 5, "motion read one at a time at the edge did not end where the queued motion did");
 
+    const auto fillAbsoluteQueue = [&](bool readEach) {
+        Motion(-5, 2);
+        if (readEach) Require(readAbsolute(MOUSE_HANDLE, records, 1) == 1, "the first motion report was not read");
+        for (int i = 0; i < MOUSE_MAX_DATA_NUM + 7; ++i) {
+            Motion(1, 1);
+            if (readEach) Require(readAbsolute(MOUSE_HANDLE, records, 1) == 1, "a motion report was not read");
+        }
+    };
+    for (int mode = 0; mode <= 1; ++mode) {
+        reopen("reopening for the incremental queue check failed");
+        Require(setMode(MOUSE_HANDLE, mode) == MOUSE_OK && sceMouseResetAbsolutePosition(MOUSE_HANDLE, 0, 100) == MOUSE_OK,
+                "preparing the incremental queue check failed");
+        fillAbsoluteQueue(true);
+        const auto incremental = records[0];
+        reopen("reopening for the queued motion check failed");
+        Require(setMode(MOUSE_HANDLE, mode) == MOUSE_OK && sceMouseResetAbsolutePosition(MOUSE_HANDLE, 0, 100) == MOUSE_OK,
+                "preparing the queued motion check failed");
+        fillAbsoluteQueue(false);
+        Require(readAbsolute(MOUSE_HANDLE, records, MOUSE_MAX_DATA_NUM) == MOUSE_MAX_DATA_NUM,
+                "the absolute report queue did not keep its capacity");
+        Require(records[MOUSE_MAX_DATA_NUM - 1].x == incremental.x && records[MOUSE_MAX_DATA_NUM - 1].y == incremental.y,
+                "motion from evicted reports did not move the absolute pointer");
+    }
+
+    reopen("reopening for the reset after overflow check failed");
+    fillAbsoluteQueue(false);
+    Require(sceMouseResetAbsolutePosition(MOUSE_HANDLE, 50, 50) == MOUSE_OK, "the reset after overflow failed");
+    Require(readAbsolute(MOUSE_HANDLE, records, 1) == 1 &&
+                records[0].x == 50 + MOUSE_MAX_DATA_NUM && records[0].y == 50 + MOUSE_MAX_DATA_NUM,
+            "evicted motion changed the reset position");
+
+    reopen("reopening for the disconnect after overflow check failed");
+    Require(sceMouseResetAbsolutePosition(MOUSE_HANDLE, 100, 100) == MOUSE_OK, "the reset before overflow failed");
+    fillAbsoluteQueue(false);
+    MouseInputEvent overflowConnection{};
+    overflowConnection.connectionChange = true;
+    overflowConnection.connected = false;
+    MousePublishInput_nid_no_patch(overflowConnection);
+    overflowConnection.connected = true;
+    MousePublishInput_nid_no_patch(overflowConnection);
+    Require(readAbsolute(MOUSE_HANDLE, records, 1) == 1 && records[0].x == 100 && records[0].y == 100,
+            "a reconnect applied evicted motion before a successful read");
+
     Require(sceMouseResetAbsolutePosition(MOUSE_HANDLE, 100, 100) == MOUSE_OK, "the reset before the size check failed");
     Motion(10, 0);
     Require(setSize(MOUSE_HANDLE, 3) == MOUSE_OK && readAbsolute(MOUSE_HANDLE, records, 1) == 1 && records[0].x == 210 && records[0].y == 200, "a queued sample was not applied at the size in force when it was read");

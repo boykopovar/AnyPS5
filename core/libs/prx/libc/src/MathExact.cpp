@@ -398,6 +398,27 @@ short UnscaleBinary(short* exponent, TFloat* value) {
     return Finite;
 }
 
+template<typename TFloat>
+short ScaleGuestBinary(TFloat* guest, std::int64_t exponent, const char* unreadable, const char* unwritable) {
+    TFloat value;
+    if (!GuestCopyIn_nid_no_patch(&value, guest, sizeof(value))) throw std::invalid_argument(unreadable);
+    const bool stored = std::isfinite(value) && value != 0;
+    const short code = ScaleBinary(&value, exponent);
+    if (stored && !GuestCopyOut_nid_no_patch(guest, &value, sizeof(value))) throw std::invalid_argument(unwritable);
+    return code;
+}
+
+template<typename TFloat>
+short UnscaleGuestBinary(short* guestExponent, TFloat* guest, const char* unreadable, const char* unwritableExponent, const char* unwritableValue) {
+    TFloat value;
+    if (!GuestCopyIn_nid_no_patch(&value, guest, sizeof(value))) throw std::invalid_argument(unreadable);
+    short exponent = 0;
+    const short code = UnscaleBinary(&exponent, &value);
+    if (!GuestCopyOut_nid_no_patch(guestExponent, &exponent, sizeof(exponent))) throw std::invalid_argument(unwritableExponent);
+    if (code == Finite && !GuestCopyOut_nid_no_patch(guest, &value, sizeof(value))) throw std::invalid_argument(unwritableValue);
+    return code;
+}
+
 template<typename TBits, int FractionBits>
 short NormalizeFraction(void* value) {
     constexpr TBits FractionMask = (TBits{1} << FractionBits) - 1;
@@ -1381,8 +1402,17 @@ long double APS5_VABI powl_nid_postfix(long double base, long double exp) { retu
 
 long double PowerScaled_nid_no_patch(long double base, long double exp, short* scale) { return PowerExtended(base, exp, scale); }
 
-short APS5_VABI _Dscale_nid_postfix(double* value, std::int64_t exponent) { return ScaleBinary(value, exponent); }
-short APS5_VABI _FDscale_nid_postfix(float* value, std::int64_t exponent) { return ScaleBinary(value, exponent); }
+short ScaleDouble_nid_no_patch(double* value, std::int64_t exponent) { return ScaleBinary(value, exponent); }
+short ScaleFloat_nid_no_patch(float* value, std::int64_t exponent) { return ScaleBinary(value, exponent); }
+short UnscaleDouble_nid_no_patch(short* exponent, double* value) { return UnscaleBinary(exponent, value); }
+short UnscaleFloat_nid_no_patch(short* exponent, float* value) { return UnscaleBinary(exponent, value); }
+
+short APS5_VABI _Dscale_nid_postfix(double* value, std::int64_t exponent) {
+    return ScaleGuestBinary(value, exponent, "_Dscale: unreadable value", "_Dscale: unwritable value");
+}
+short APS5_VABI _FDscale_nid_postfix(float* value, std::int64_t exponent) {
+    return ScaleGuestBinary(value, exponent, "_FDscale: unreadable value", "_FDscale: unwritable value");
+}
 
 short APS5_VABI _LDscale_nid_postfix(long double* value, std::int64_t exponent) {
     long double host = LoadGuestExtended(value, "_LDscale: unreadable value");
@@ -1391,8 +1421,12 @@ short APS5_VABI _LDscale_nid_postfix(long double* value, std::int64_t exponent) 
     return step.code;
 }
 
-short APS5_VABI _Dunscale_nid_postfix(short* exponent, double* value) { return UnscaleBinary(exponent, value); }
-short APS5_VABI _FDunscale_nid_postfix(short* exponent, float* value) { return UnscaleBinary(exponent, value); }
+short APS5_VABI _Dunscale_nid_postfix(short* exponent, double* value) {
+    return UnscaleGuestBinary(exponent, value, "_Dunscale: unreadable value", "_Dunscale: unwritable exponent", "_Dunscale: unwritable value");
+}
+short APS5_VABI _FDunscale_nid_postfix(short* exponent, float* value) {
+    return UnscaleGuestBinary(exponent, value, "_FDunscale: unreadable value", "_FDunscale: unwritable exponent", "_FDunscale: unwritable value");
+}
 
 short APS5_VABI _LDunscale_nid_postfix(short* exponent, long double* value) {
     long double host = LoadGuestExtended(value, "_LDunscale: unreadable value");
