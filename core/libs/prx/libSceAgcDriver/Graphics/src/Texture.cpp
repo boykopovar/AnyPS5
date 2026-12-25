@@ -5662,9 +5662,13 @@ void StorageTexture::noteGpuWrite(std::uint32_t first, std::uint32_t count) {
         pendingSnapshotHeld.assign(trackedLayers, false);
     }
     const auto last = std::min<std::uint32_t>(first + count, trackedLayers);
-    bool starts = false;
-    for (auto layer = first; layer < last; ++layer) starts = starts || !layerPending[layer];
-    bool snapshot = starts && guestBytes <= GenerationBaselineBytes && GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) && !MultisampleColorTargetOverlaps(descriptor.baseAddress, guestBytes);
+    const bool starts = first < last && !layerPending.AllIn(first, last - first);
+    if (!starts) {
+        const auto stamp = GuestMemory::WriteWatched() ? GuestMemory::TrackerGeneration() : 0u;
+        if (first < last) std::fill(gpuWrittenAt.begin() + first, gpuWrittenAt.begin() + last, stamp);
+        return;
+    }
+    bool snapshot = guestBytes <= GenerationBaselineBytes && GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) && !MultisampleColorTargetOverlaps(descriptor.baseAddress, guestBytes);
     for (std::uint32_t unit = 0; snapshot && unit < trackedLayers; ++unit) snapshot = unitSettled(unit);
     if (snapshot && pendingSnapshot.size() != guestBytes) pendingSnapshot.assign(static_cast<std::size_t>(guestBytes), std::byte{0});
     const auto stamp = GuestMemory::WriteWatched() ? GuestMemory::TrackerGeneration() : 0u;
@@ -5790,7 +5794,7 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count,
     CaptureTrace::Log("image-write image=%llx first=%u count=%u generation=%llu", static_cast<unsigned long long>(descriptor.baseAddress), first, count, static_cast<unsigned long long>(generation));
     ++writes;
     const auto recorded = NextRecordOrder();
-    for (std::uint32_t layer = first; layer < first + count && layer < layerRecorded.size(); ++layer) layerRecorded[layer] = recorded;
+    if (first < layerRecorded.size()) std::fill_n(layerRecorded.begin() + first, std::min<std::size_t>(count, layerRecorded.size() - first), recorded);
     static const bool eager = std::getenv("APS5_EAGER_WRITEBACK") != nullptr || std::getenv("APS5_NO_TEXTURE_CACHE") != nullptr;
     if (countForFlip) {
         const auto flip = flipSerial.load(std::memory_order_relaxed);
