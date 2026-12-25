@@ -5,6 +5,7 @@
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
 #include "SpirvBackend/SpirvFlowEmitter.hpp"
 #include "SpirvBackend/SpirvBda.hpp"
+#include "SpirvBackend/SpirvMemory/SpirvBufferAccess.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvFormatConvert.hpp"
 #include <cmath>
 #include <spirv/unified1/GLSL.std.450.h>
@@ -2025,6 +2026,15 @@ void EmitF16DenormPreserve(SpirvEmitterState& state) {
     state.module.EmitCapability(spv::CapabilityDenormPreserve);
     state.module.AddExecutionMode(state.mainFunc, spv::ExecutionModeDenormPreserve, 16u);
     state.f16DenormPreserveEmitted = true;
+    if (state.coupledF16F64Denorms) EmitF64DenormPreserve(state);
+}
+
+void EmitF64DenormPreserve(SpirvEmitterState& state) {
+    if (state.f64DenormPreserveEmitted) return;
+    state.module.EmitCapability(spv::CapabilityDenormPreserve);
+    state.module.AddExecutionMode(state.mainFunc, spv::ExecutionModeDenormPreserve, 64u);
+    state.f64DenormPreserveEmitted = true;
+    if (state.coupledF16F64Denorms) EmitF16DenormPreserve(state);
 }
 
 static std::uint32_t UnpackF16BitsToF32(SpirvEmitterState& state, std::uint32_t bits, bool nanBits) {
@@ -2095,9 +2105,7 @@ void EmitProgram(SpirvEmitterState& state) {
         const auto* workgroup = ShaderWorkgroupInput(state);
         if (workgroup == nullptr) FailEmit("ordered shared atomic needs a compute workgroup");
         orderedScratchDwords = OrderedLdsScratchDwords(*workgroup, program.WaveSize(), state.hostSubgroupSize, state.laneCount, state.requirements.computeDerivatives, state.spannedWave, true, program.Resources().stage);
-        const auto array = state.module.Type(spv::OpTypeArray, TypeU32(state), ConstantU32(state, orderedScratchDwords));
-        state.condxchgScratchVariable = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassWorkgroup, array), spv::StorageClassWorkgroup);
-        state.module.AddName(state.condxchgScratchVariable, "condxchg_order");
+        state.condxchgScratchVariable = DefineWorkgroupU32Array(state, "condxchg_order", orderedScratchDwords);
     }
     DefineGetBdaPointer(state);
     DefineBindlessFunctions(state);
@@ -2200,8 +2208,7 @@ void EmitProgram(SpirvEmitterState& state) {
             state.module.AddFunction(spv::OpLoopMerge, merge, cont, spv::LoopControlMaskNone);
             state.module.AddFunction(spv::OpBranchConditional, more, body, merge);
             EmitLabel(state, body);
-            const auto pointer = state.module.AllocateId();
-            state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, state.condxchgScratchVariable, index);
+            const auto pointer = EmitWorkgroupU32ElementPointer(state, state.condxchgScratchVariable, index);
             state.module.AddFunction(spv::OpStore, pointer, ConstantU32(state, 0u));
             state.module.AddFunction(spv::OpBranch, cont);
             EmitLabel(state, cont);
