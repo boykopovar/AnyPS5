@@ -701,6 +701,27 @@ test('stick and trigger overrides can be imported, edited and inherited', async 
     assert.equal(app.get('preview').value, '');
 });
 
+test('controller slot scopes display independent remaps and preserve them when editing', async t => {
+    const app = await setup(t, 'controller-slot-remaps');
+    await app.importFile('game.ini', 'SDLButton:a = Cross\nSDLButton:P2:a = Circle\nSDLAxis:P2:righty = -RightStickY\n');
+    const scope = app.get('controller-remap-scope');
+    const control = (rows, name) => app.get(rows).children.find(item => item.querySelector('span').textContent === name).querySelector('select');
+    assert.equal(control('controller-remaps', 'SDLButton:a').value, 'Cross');
+    scope.value = 'P2';
+    scope.dispatchEvent(new Event('change'));
+    assert.equal(control('controller-remaps', 'SDLButton:P2:a').value, 'Circle');
+    const axis = control('axis-remaps', 'SDLAxis:P2:righty');
+    assert.equal(axis.value, '-RightStickY');
+    axis.value = 'None';
+    axis.dispatchEvent(new Event('change'));
+    assert.equal(app.get('preview').value, 'SDLButton:a = Cross\nSDLButton:P2:a = Circle\nSDLAxis:P2:righty = None\n');
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
+    scope.value = 'P4';
+    scope.dispatchEvent(new Event('change'));
+    assert.equal(control('controller-remaps', 'SDLButton:P4:a').value, '');
+    assert.equal(control('axis-remaps', 'SDLAxis:P4:righty').value, '');
+});
+
 test('restoring an imported controller override clears the discard prompt', async t => {
     const app = await setup(t, 'restored-controller-remap');
     await app.importFile('anyps5-input.ini', 'SDLButton:a = Circle\nSDLButton:b = Cross\n');

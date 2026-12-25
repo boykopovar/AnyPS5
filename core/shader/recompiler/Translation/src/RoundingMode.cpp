@@ -158,12 +158,12 @@ RoundingUse RoundingUseOf(RdnaOpcode opcode) {
     case RdnaOpcode::VMadakF32:
     case RdnaOpcode::VDivScaleF32:
     case RdnaOpcode::VMadF32:
+    case RdnaOpcode::VMadLegacyF32:
+    case RdnaOpcode::VMacLegacyF32:
         return {round32 | denorm32, RoundingUseKind::Directed32};
     case RdnaOpcode::VInterpP1F32:
     case RdnaOpcode::VInterpP2F32:
         return {round32, RoundingUseKind::Directed32};
-    case RdnaOpcode::VMadLegacyF32:
-    case RdnaOpcode::VMacLegacyF32:
     case RdnaOpcode::VDot2F32F16:
     case RdnaOpcode::VDot2cF32F16:
         return {round32, RoundingUseKind::Unmodelled};
