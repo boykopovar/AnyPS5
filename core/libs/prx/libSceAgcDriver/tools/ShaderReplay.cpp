@@ -6,6 +6,7 @@
 #include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "Optimization/RequestMemoryView.hpp"
+#include "PipelineSpecialization.hpp"
 #include "Recompiler.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 
@@ -18,6 +19,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -26,6 +28,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -57,6 +60,44 @@ std::string FirstLine(const std::string& text) {
     auto shown = request == std::string::npos ? text : text.substr(0, request);
     if (shown.size() > 2000) shown.resize(2000);
     return shown;
+}
+
+const char* SwitchState(bool on) {
+    return on ? "on" : "off";
+}
+
+bool FollowCapturedRuntimeDescriptorFields(std::span<const std::filesystem::path> paths) {
+    using namespace ShaderRecompiler::PipelineSpecialization;
+    std::vector<std::filesystem::path> on;
+    std::vector<std::filesystem::path> off;
+    for (const auto& path : paths) {
+        try {
+            const auto request = ShaderRecompiler::RequestSerializer{}.Deserialize(ReadText(path));
+            (request.request.target.descriptorLimits ? on : off).push_back(path);
+        } catch (const std::exception&) {
+        }
+    }
+    const char* environment = std::getenv(RuntimeDescriptorFieldsSwitch);
+    if (!on.empty() && !off.empty()) {
+        std::printf("%s: %zu request%s captured with %s on and %zu with it off\n", environment == nullptr ? "error" : "warning", on.size(), on.size() == 1u ? " was" : "s were", RuntimeDescriptorFieldsSwitch, off.size());
+        for (const auto& path : on) std::printf("  on: %s\n", Display(path).c_str());
+        for (const auto& path : off) std::printf("  off: %s\n", Display(path).c_str());
+        if (environment == nullptr) {
+            std::printf("one replay reads %s once, so it cannot replay both; replay each group separately, or set %s to replay them all under one setting\n", RuntimeDescriptorFieldsSwitch, RuntimeDescriptorFieldsSwitch);
+            return false;
+        }
+        std::printf("replaying them all with it %s, as the environment sets it\n", SwitchState(SwitchOn(RuntimeDescriptorFieldsSwitch)));
+        return true;
+    }
+    if (on.empty() || environment != nullptr) return true;
+#ifdef _WIN32
+    const bool set = _putenv_s(RuntimeDescriptorFieldsSwitch, "1") == 0;
+#else
+    const bool set = setenv(RuntimeDescriptorFieldsSwitch, "1", 1) == 0;
+#endif
+    if (!set) throw std::runtime_error(std::string("cannot set ") + RuntimeDescriptorFieldsSwitch + " to follow the requests");
+    std::printf("the requests include a capture with %s on; replaying them with it on\n", RuntimeDescriptorFieldsSwitch);
+    return true;
 }
 
 bool g_disassemble = false;
@@ -113,6 +154,9 @@ bool OutputSpirv(const std::filesystem::path& path, std::span<const std::uint32_
 bool Replay(const std::filesystem::path& path) {
     auto request = ShaderRecompiler::RequestSerializer{}.Deserialize(ReadText(path));
     const std::optional<ShaderRecompiler::ScopedGcnGuestShadersOverride> gcnOverride = request.request.gcnGuestShaders ? std::optional<ShaderRecompiler::ScopedGcnGuestShadersOverride>(std::in_place, *request.request.gcnGuestShaders) : std::nullopt;
+    if (const bool captured = request.request.target.descriptorLimits.has_value(), replayed = ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true); captured != replayed) {
+        std::printf("%s: warning: captured with %s %s, replayed with it %s\n", Display(path).c_str(), ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFieldsSwitch, SwitchState(captured), SwitchState(replayed));
+    }
     if (g_maintenance8) request.request.target.nonConstantImageOffsets = true;
     if (g_bindless) request.request.target.bindlessImages = true;
     if (g_robust2) request.request.target.robustBufferAccess2 = true;
@@ -313,6 +357,11 @@ int main(int argc, char** argv) {
         return 2;
     }
     int failures = 0;
+    std::vector<std::filesystem::path> requests;
+    for (std::size_t i = 1; i < arguments.size(); ++i) {
+        if (!arguments[i].starts_with("--")) requests.push_back(paths[i]);
+    }
+    if (!FollowCapturedRuntimeDescriptorFields(requests)) return 2;
     for (std::size_t i = 1; i < arguments.size(); ++i) {
         if (arguments[i] == "--gcn") {
             ShaderRecompiler::SetGcnGuestShaders(true);
