@@ -1,5 +1,6 @@
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include <atomic>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -156,6 +157,40 @@ void CheckHolder() {
     Require(resolved.load() == 1, "the trap was not resolved exactly once");
 }
 
+constexpr std::size_t AlternateStackBytes = 64 * 1024;
+alignas(16) unsigned char alternateStack[AlternateStackBytes];
+volatile std::sig_atomic_t handledOnAlternateStack = 0;
+volatile std::sig_atomic_t handledWithSignalOpen = 0;
+
+void RecordFault(int signal, siginfo_t* info, void*) {
+    const auto stack = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
+    const auto first = reinterpret_cast<std::uintptr_t>(alternateStack);
+    handledOnAlternateStack = stack >= first && stack < first + AlternateStackBytes;
+    sigset_t blocked;
+    pthread_sigmask(SIG_SETMASK, nullptr, &blocked);
+    handledWithSignalOpen = sigismember(&blocked, signal) == 0;
+    const auto page = static_cast<std::uintptr_t>(::getpagesize());
+    if (mprotect(reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(info->si_addr) & ~(page - 1)), page, PROT_READ | PROT_WRITE) != 0) _exit(2);
+}
+
+void CheckReplacedHandler() {
+    const stack_t alternate{alternateStack, 0, AlternateStackBytes};
+    Require(sigaltstack(&alternate, nullptr) == 0, "cannot set the alternate signal stack");
+    struct sigaction action{};
+    action.sa_sigaction = RecordFault;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+    sigemptyset(&action.sa_mask);
+    Require(sigaction(SIGSEGV, &action, nullptr) == 0, "cannot install the earlier fault handler");
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&Resolve), "cannot set the read trap resolver");
+    const auto page = static_cast<std::size_t>(::getpagesize());
+    void* closed = mmap(nullptr, page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(closed != MAP_FAILED, "cannot map the closed page");
+    Require(*static_cast<volatile std::uint8_t*>(closed) == 0, "the earlier handler did not open the page");
+    munmap(closed, page);
+    Require(handledOnAlternateStack != 0, "the read traps took the alternate signal stack from the earlier fault handler");
+    Require(handledWithSignalOpen != 0, "the read traps block the signal while the earlier SA_NODEFER fault handler runs");
+}
+
 void CheckTrapped() {
     Region region(4);
     std::size_t trapped = 0;
@@ -274,7 +309,7 @@ void CheckThreads() {
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected trap, release, protect, host, unknown, unregister, threads, holder, trapped, generation, untrapped or remap");
+        Require(argc == 2, "expected trap, release, protect, host, unknown, unregister, threads, holder, replaced, trapped, generation, untrapped or remap");
         if (!GuestWriteWatchAvailable_nid_postfix()) {
             std::puts("the userfaultfd write watch is not available");
             return Skipped;
@@ -282,6 +317,10 @@ int main(int argc, char** argv) {
         const std::string mode = argv[1];
         if (mode == "holder") {
             CheckHolder();
+            return 0;
+        }
+        if (mode == "replaced") {
+            CheckReplacedHandler();
             return 0;
         }
         Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&Resolve), "cannot set the read trap resolver");

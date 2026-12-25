@@ -60,6 +60,13 @@ void Load() {
     _exit(80);
 }
 
+void StartReadTraps() {
+    using SetResolver = bool (*)(void (*)(std::uintptr_t, std::uintptr_t));
+    const auto setResolver = reinterpret_cast<SetResolver>(dlsym(dlopen(library, RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL), "GuestWriteWatchSetReadTrapResolver_nid_postfix"));
+    Check(setResolver != nullptr, "cannot find the read trap resolver\n");
+    if (!setResolver(+[](std::uintptr_t, std::uintptr_t) {})) Text("read traps unavailable\n");
+}
+
 [[gnu::noinline]] void WriteNearNull() {
     auto* volatile target = reinterpret_cast<volatile int*>(std::uintptr_t{0x18});
     *target = 1;
@@ -288,7 +295,8 @@ void Scenario(const std::string& name) {
     }
     if (name == "divide") DivideByZero();
     if (name == "sent") kill(getpid(), SIGSEGV);
-    if (name == "overflow") {
+    if (name == "overflow-read-traps") StartReadTraps();
+    if (name == "overflow" || name == "overflow-read-traps") {
         rlimit limit{256 * 1024, 256 * 1024};
         Check(setrlimit(RLIMIT_STACK, &limit) == 0, "cannot bound fixture stack\n");
         volatile int result = ExhaustStack(0);
@@ -482,6 +490,7 @@ int main(int argc, char** argv) {
         Expect(Has(run("bus", SIGBUS), "[libc] fatal SIGBUS"), "bus report missing");
         Expect(Has(run("sent", SIGSEGV), "[libc] fatal SIGSEGV (code 0)"), "sent signal report missing");
         Expect(Has(run("overflow", SIGSEGV), "[libc] fatal SIGSEGV"), "alternate-stack overflow report missing");
+        Expect(Has(run("overflow-read-traps", SIGSEGV), "[libc] fatal SIGSEGV"), "alternate-stack overflow report missing after the read traps started");
         Expect(Has(run("mappings", SIGILL), "mappings truncated after 4096 entries"), "mapping truncation missing");
         const auto lateExecutable = run("mappings-late-executable", SIGILL);
         Expect(Has(lateExecutable, "mappings truncated after 4096 entries"), "late executable mapping did not exceed capacity");

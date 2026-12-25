@@ -958,10 +958,6 @@ private:
         if (sem_init(&_wake, 0, 0) != 0) return;
         for (auto& slot : _slots)
             if (sem_init(&slot.done, 0, 0) != 0) return;
-        struct sigaction action{};
-        action.sa_sigaction = &ReadTraps::fault;
-        action.sa_flags = SA_SIGINFO | SA_RESTART;
-        sigemptyset(&action.sa_mask);
         pthread_t thread{};
         pthread_attr_t attributes;
         pthread_attr_init(&attributes);
@@ -973,8 +969,17 @@ private:
         pthread_attr_destroy(&attributes);
         if (!created) return;
         while (_resolverThread.load(std::memory_order_acquire) == 0) sched_yield();
-        if (sigaction(SIGSEGV, &action, &_previousSegv) != 0 || sigaction(SIGBUS, &action, &_previousBus) != 0) return;
+        if (!replaceHandler(SIGSEGV, _previousSegv) || !replaceHandler(SIGBUS, _previousBus)) return;
         _running.store(true, std::memory_order_release);
+    }
+
+    static bool replaceHandler(int signal, struct sigaction& previous) {
+        if (sigaction(signal, nullptr, &previous) != 0) return false;
+        struct sigaction action{};
+        action.sa_sigaction = &ReadTraps::fault;
+        action.sa_flags = SA_SIGINFO | SA_RESTART | (previous.sa_flags & (SA_ONSTACK | SA_NODEFER));
+        action.sa_mask = previous.sa_mask;
+        return sigaction(signal, &action, nullptr) == 0;
     }
 
     static void fault(int signal, siginfo_t* info, void* context) {
