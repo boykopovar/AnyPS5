@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -25,6 +26,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -244,12 +246,44 @@ void CheckReusedStencilPlane(AgcDriver::VulkanDevice& device, const DepthFastCle
     Require(Holding(stencil, 0x18u) == StencilBytes, "the stencil drawn after the guest wrote records did not reach guest memory over them");
 }
 
+std::uint8_t* guestWrittenStencil = nullptr;
+
+void GuestWritesStencilDuringStore(std::uint64_t address, std::size_t) {
+    if (guestWrittenStencil == nullptr || address != reinterpret_cast<std::uintptr_t>(guestWrittenStencil)) return;
+    std::fill(guestWrittenStencil, guestWrittenStencil + StencilBytes, std::uint8_t{0x05});
+    guestWrittenStencil = nullptr;
 }
 
-int main() {
+int CheckGuestWriteDuringStore(AgcDriver::VulkanDevice& device) {
+    auto* blocks = static_cast<std::byte*>(AllocateBlocks(DepthBytes + StencilBytes));
+    auto* stencil = reinterpret_cast<std::uint8_t*>(blocks + DepthBytes);
+    std::fill(reinterpret_cast<float*>(blocks), reinterpret_cast<float*>(blocks + DepthBytes), 1.0f);
+    Fill(stencil, 0u);
+    const auto stencilBase = reinterpret_cast<std::uintptr_t>(stencil);
+    if (!AgcDriver::GuestMemory::Watched(stencilBase, StencilBytes)) return VulkanTestSkipped;
+    const auto shaders = Compile(device);
+    const Surface surface{reinterpret_cast<std::uintptr_t>(blocks), stencilBase, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX)};
+    const auto draw = [&](const DrawOptions& options) { return Draw(device, shaders, surface, options, PlaneExtent, Colors); };
+    Require(draw({.depthTest = false, .stencilTest = true, .stencil = Stencil(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, 0x18u)}) == PlaneTexels, "the draw writing stencil before a guest write during its store did not cover the plane");
+    guestWrittenStencil = stencil;
+    AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(GuestWritesStencilDuringStore);
+    Require(!AgcDriver::Graphics::FlushDepthPlanes(stencilBase, StencilBytes).empty(), "a read of the drawn stencil plane stored nothing");
+    AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+    Require(guestWrittenStencil == nullptr, "the stencil store made no round trip through the CPU");
+    device.WaitIdle();
+    Require(Holding(stencil, 0x05u) == StencilBytes, "a stencil store replaced the guest's write made during it");
+    Require(draw({.depthTest = false, .stencilTest = true, .stencil = Stencil(VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_KEEP, 0x05u)}) == PlaneTexels, "a draw after a stencil store does not see what the guest wrote during it");
+    std::puts("stencil plane guest write during store test passed");
+    return 0;
+}
+
+}
+
+int main(int argc, char** argv) {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (argc == 2 && std::string_view(argv[1]) == "--guest-write-during-store") return CheckGuestWriteDuringStore(*device);
         Require(AgcDriver::Graphics::DepthSliceBytes(PlaneExtent, 4u) == DepthBytes && AgcDriver::Graphics::DepthSliceBytes(PlaneExtent, 1u) == StencilBytes, "the 256x256 planes are not four and one 64 KiB tiles");
         auto* blocks = static_cast<std::byte*>(AllocateBlocks(DepthBytes + StencilBytes));
         auto* depthPlane = reinterpret_cast<float*>(blocks);
