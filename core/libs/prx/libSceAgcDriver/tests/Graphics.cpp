@@ -2517,6 +2517,51 @@ void ReversedComponentOrderTests() {
             queue.context[0x1e0] = 0;
         }
     }
+    for (const auto& [format, number, vkFormat] : {std::tuple{3u, 0u, VK_FORMAT_R8G8_UNORM}, std::tuple{5u, 7u, VK_FORMAT_R16G16_SFLOAT}, std::tuple{11u, 7u, VK_FORMAT_R32G32_SFLOAT}, std::tuple{14u, 7u, VK_FORMAT_R32G32B32A32_SFLOAT}, std::tuple{11u, 5u, VK_FORMAT_R32G32_SINT}, std::tuple{14u, 5u, VK_FORMAT_R32G32B32A32_SINT}}) {
+        auto queue = makeState();
+        const auto info = (queue.context[0x31c] & ~((0x1fu << 2u) | (7u << 8u) | (3u << 11u))) | (format << 2u) | (number << 8u) | 0x8000u;
+        const auto mappings = format == 14u ? std::array{0xe4u, 0xc6u, 0x1bu, 0x93u} : std::array{0xe4u, 0xecu, 0xe1u, 0xe3u};
+        for (std::uint32_t swap = 0; swap < 4; ++swap) {
+            queue.context[0x31c] = info | (swap << 11u);
+            const auto state = AgcDriver::Graphics::DecodeState(queue);
+            Require(state.colors.size() == 1 && state.colors[0].format == vkFormat && state.colors[0].componentMapping == mappings[swap], "a color target did not take the component order of its COMP_SWAP");
+        }
+    }
+    {
+        auto queue = makeState();
+        const auto info = (queue.context[0x31c] & ~((0x1fu << 2u) | (7u << 8u) | (3u << 11u))) | (3u << 2u) | 0x8000u;
+        const std::array constants{0.25f, 0.5f, 0.75f, 1.0f};
+        for (std::uint32_t i = 0; i < 4; ++i) queue.context[0x105 + i] = std::bit_cast<std::uint32_t>(constants[i]);
+        queue.context[0x31c] = info | (2u << 11u);
+        queue.context[0x1e0] = (1u << 30u) | 13u;
+        const auto swapped = AgcDriver::Graphics::DecodeState(queue);
+        Require(swapped.blends[0].blendEnable && swapped.blendConstants[0] == constants[1] && swapped.blendConstants[1] == constants[0], "an 8_8 SWAP_STD_REV target did not exchange its constant color factors");
+        queue.context[0x31c] = info | (3u << 11u);
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "constant color factor");
+        queue.context[0x1e0] = 0x60000001u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "separate alpha blend");
+        queue.context[0x1e0] = (1u << 30u) | 6u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "destination alpha");
+        const auto attrib = queue.context[0x31d];
+        queue.context[0x31d] = attrib | 0x20000u;
+        for (const auto factors : {8u, 9u, 1u | (8u << 8u)}) {
+            queue.context[0x1e0] = (1u << 30u) | factors;
+            expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "forced destination alpha");
+        }
+        for (const auto control : {6u, (2u << 5u) | 8u}) {
+            queue.context[0x1e0] = (1u << 30u) | control;
+            Require(AgcDriver::Graphics::DecodeState(queue).blends[0].blendEnable, "a blend that does not read the forced destination alpha from the first channel of an 8_8 SWAP_ALT_REV target was rejected");
+        }
+        queue.context[0x31d] = attrib;
+        queue.context[0x1e0] = 0x40010001u;
+        Require(AgcDriver::Graphics::DecodeState(queue).blends[0].blendEnable, "one blend equation into an 8_8 SWAP_ALT_REV target was rejected");
+        for (const auto swap : {2u, 3u}) {
+            queue.context[0x31c] = (info & ~0x8000u) | (swap << 11u);
+            expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "reversed or alternate component order");
+        }
+        queue.context[0x31c] = (info & ~(0x1fu << 2u)) | (14u << 2u) | (7u << 8u) | (2u << 11u);
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "not implemented for 32-bit float targets");
+    }
     for (const auto& [swap, mapping] : {std::pair{2u, 0x1bu}, std::pair{3u, 0x93u}}) {
         auto queue = makeState();
         queue.context[0x31c] = (queue.context[0x31c] & ~(3u << 11u)) | (swap << 11u);
