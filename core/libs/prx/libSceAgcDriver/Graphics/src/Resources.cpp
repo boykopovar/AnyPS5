@@ -157,6 +157,7 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
                 memory = slot.memory;
                 offset = slot.offset;
                 slab = true;
+                memoryType = slot.memoryType;
                 allocationBytes = capacity;
                 Check(context.Resolved(&DeviceFunctions::bindBufferMemory, "vkBindBufferMemory")(context.device, buffer, memory, offset), "vkBindBufferMemory slab");
                 initializeAddress(usage);
@@ -167,7 +168,10 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
                 ready = true;
                 return;
             }
-            memory = cache->AllocateMemory(allocation, "vkAllocateMemory buffer", std::nullopt, nullptr, false, requirements.memoryTypeBits);
+            std::uint32_t allocatedType = allocation.memoryTypeIndex;
+            memory = cache->AllocateMemory(allocation, "vkAllocateMemory buffer", std::nullopt, &allocatedType, false, requirements.memoryTypeBits);
+            allocation.memoryTypeIndex = allocatedType;
+            memoryType = allocatedType;
         }
         PerformanceTrace::Allocated(AllocationPool::BufferPool, allocationBytes);
         Check(context.Resolved(&DeviceFunctions::bindBufferMemory, "vkBindBufferMemory")(context.device, buffer, memory, 0), "vkBindBufferMemory");
