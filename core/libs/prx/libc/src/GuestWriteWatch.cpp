@@ -758,7 +758,7 @@ public:
         if ((alternate.ss_flags & SS_ONSTACK) == 0 || (stack > alternateBegin && stack <= alternateBegin + alternate.ss_size)) {
             awaitOpenToSignals(&await);
         } else {
-            callOnStack((stack - RedZoneBytes) & ~std::uintptr_t{15}, [](void* argument) {
+            callOnStack(keepRegistersBelow(stack - RedZoneBytes, *interrupted), [](void* argument) {
                 const stack_t none{nullptr, SS_DISABLE, 0};
                 ::sigaltstack(&none, nullptr);
                 awaitOpenToSignals(argument);
@@ -863,6 +863,19 @@ private:
         pid_t thread;
         const sigset_t* mask;
     };
+
+    struct InterruptedRegisters {
+        gregset_t general;
+        _libc_fpstate vectors;
+    };
+
+    static std::uintptr_t keepRegistersBelow(std::uintptr_t stack, const ucontext_t& interrupted) {
+        const auto kept = (stack - sizeof(InterruptedRegisters)) & ~std::uintptr_t{15};
+        auto* registers = reinterpret_cast<InterruptedRegisters*>(kept);
+        std::memcpy(&registers->general, &interrupted.uc_mcontext.gregs, sizeof(registers->general));
+        if (interrupted.uc_mcontext.fpregs != nullptr) std::memcpy(&registers->vectors, interrupted.uc_mcontext.fpregs, sizeof(registers->vectors));
+        return kept;
+    }
 
     static void awaitOpenToSignals(void* argument) {
         const auto& await = *static_cast<const Await*>(argument);

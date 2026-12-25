@@ -194,6 +194,25 @@ void CheckReplacedHandler() {
 std::atomic<bool> raiseHandled{false};
 std::uint8_t* closedPage = nullptr;
 volatile std::sig_atomic_t raisedOnAlternateStack = 0;
+constexpr std::uint64_t GeneralKey = 0x5ca1ab1e0ddba115u;
+constexpr std::uint64_t VectorKey = 0x7e57ab1efacade55u;
+std::uintptr_t readerStack = 0;
+volatile std::sig_atomic_t generalOnStack = 0;
+volatile std::sig_atomic_t vectorOnStack = 0;
+
+std::uint8_t ReadHoldingMarkers(const std::uint8_t* address) {
+    std::uint32_t seen = 0;
+    __asm__ __volatile__(
+        "movq %%rsp, %[stack]\n\t"
+        "movq %[vector], %%r8\n\tnotq %%r8\n\tmovq %%r8, %%xmm7\n\t"
+        "movq %[general], %%r8\n\tnotq %%r8\n\t"
+        "movzbl (%[address]), %[seen]\n\t"
+        "xorl %%r8d, %%r8d\n\tpxor %%xmm7, %%xmm7"
+        : [seen] "=&r"(seen), [stack] "=m"(readerStack)
+        : [address] "r"(address), [general] "r"(GeneralKey), [vector] "r"(VectorKey)
+        : "r8", "xmm7", "cc", "memory");
+    return static_cast<std::uint8_t>(seen);
+}
 
 void ResolveAfterRaise(std::uintptr_t begin, std::uintptr_t end) {
     resolving.store(true, std::memory_order_release);
@@ -205,6 +224,13 @@ void RecordRaise(int, siginfo_t*, void* context) {
     const auto first = reinterpret_cast<std::uintptr_t>(alternateStack);
     const auto onAlternate = [&](std::uintptr_t stack) { return stack >= first && stack < first + AlternateStackBytes; };
     raisedOnAlternateStack = onAlternate(reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0))) || onAlternate(static_cast<std::uintptr_t>(static_cast<const ucontext_t*>(context)->uc_mcontext.gregs[REG_RSP]));
+    if (raisedOnAlternateStack == 0) {
+        for (auto at = static_cast<std::uintptr_t>(static_cast<const ucontext_t*>(context)->uc_mcontext.gregs[REG_RSP]) & ~std::uintptr_t{7}; at < readerStack; at += sizeof(std::uint64_t)) {
+            const auto word = *reinterpret_cast<const volatile std::uint64_t*>(at);
+            if (word == ~GeneralKey) generalOnStack = 1;
+            if (word == ~VectorKey) vectorOnStack = 1;
+        }
+    }
     *static_cast<volatile std::uint8_t*>(closedPage) = 1;
     raiseHandled.store(true, std::memory_order_release);
 }
@@ -231,11 +257,13 @@ void CheckRaised() {
         while (!resolving.load(std::memory_order_acquire)) std::this_thread::yield();
         pthread_kill(reader, SIGUSR1);
     });
-    const auto seen = *static_cast<volatile std::uint8_t*>(region.base);
+    const auto seen = ReadHoldingMarkers(region.base);
     raiser.join();
     munmap(closed, region.page);
     Require(seen == Stored, "a read of a trapped page did not wait for the resolver");
     Require(raisedOnAlternateStack == 0, "a signal raised while a thread waits for a trapped page ran on the alternate signal stack");
+    Require(generalOnStack != 0, "a signal raised while a thread waits for a trapped page does not find the thread's general registers on its stack");
+    Require(vectorOnStack != 0, "a signal raised while a thread waits for a trapped page does not find the thread's vector registers on its stack");
     stack_t after{};
     Require(sigaltstack(nullptr, &after) == 0 && after.ss_sp == alternateStack && after.ss_flags == 0 && after.ss_size == AlternateStackBytes, "the wait for a trapped page left the thread without its alternate signal stack");
 }
