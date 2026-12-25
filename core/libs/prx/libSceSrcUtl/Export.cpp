@@ -119,6 +119,22 @@ bool CopyOutPreserveErrno(void* dst, const void* src, std::size_t bytes) {
     return ok;
 }
 
+bool ProbeGuestReadable(const void* address, std::size_t bytes) {
+    try {
+        return GuestReadable_nid_no_patch(address, bytes);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ProbeGuestWritable(void* address, std::size_t bytes) {
+    try {
+        return GuestWritable_nid_no_patch(address, bytes);
+    } catch (...) {
+        return false;
+    }
+}
+
 bool HandleIsInitialized(const void* handle) {
     if (handle == nullptr) return false;
     std::uint64_t magic = 0;
@@ -272,7 +288,7 @@ int APS5_VABI sceSrcUtilityFlush(void* handle, std::int32_t maxOutputSamples, vo
 
     const std::size_t frameBytes = static_cast<std::size_t>(channels) * sizeof(float);
     const std::size_t outBytes = static_cast<std::size_t>(maxOutputSamples) * frameBytes;
-    if (outBytes > 0 && !GuestWritable_nid_no_patch(outputBuffer, outBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    if (outBytes > 0 && !ProbeGuestWritable(outputBuffer, outBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
     std::vector<std::uint8_t> outLocal;
     try {
         outLocal.resize(outBytes);
@@ -397,7 +413,7 @@ int APS5_VABI sceSrcUtilityResample(void* handle, std::int32_t inputSamples, con
     const std::size_t frameBytes = static_cast<std::size_t>(channels) * sizeof(float);
     const std::size_t inBytes = static_cast<std::size_t>(inputSamples) * frameBytes;
     const std::size_t outBytes = static_cast<std::size_t>(maxOutputSamples) * frameBytes;
-    if (inBytes > 0 && !GuestReadable_nid_no_patch(inputBuffer, inBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    if (inBytes > 0 && !ProbeGuestReadable(inputBuffer, inBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
     std::vector<std::uint8_t> inLocal;
     try {
         inLocal.resize(inBytes);
@@ -405,7 +421,7 @@ int APS5_VABI sceSrcUtilityResample(void* handle, std::int32_t inputSamples, con
         return SRC_UTILITY_ERROR_INVALID_POINTER;
     }
     if (inBytes > 0 && !CopyInPreserveErrno(inLocal.data(), inputBuffer, inBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    if (outBytes > 0 && !GuestWritable_nid_no_patch(outputBuffer, outBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    if (outBytes > 0 && !ProbeGuestWritable(outputBuffer, outBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
     std::vector<std::uint8_t> outLocal;
     try {
         outLocal.resize(outBytes);

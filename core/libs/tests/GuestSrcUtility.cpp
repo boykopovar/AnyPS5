@@ -23,6 +23,7 @@
 #endif
 
 #if defined(__linux__)
+#include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -378,6 +379,48 @@ void CheckAllocationFailure() {
     Require(WIFEXITED(status), "the allocation failure must stay inside the export");
     Require(WEXITSTATUS(status) == 0, "the exports must return the invalid pointer error");
 }
+
+void CheckProbeFailure() {
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    Require(child >= 0, "fork must succeed");
+    if (child == 0) {
+        struct rlimit limit {};
+        if (getrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(20);
+        constexpr rlim_t Ceiling = 64;
+        if (limit.rlim_cur > Ceiling) {
+            limit.rlim_cur = Ceiling;
+            if (setrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(21);
+        }
+        for (;;) {
+            const int fd = open("/dev/null", O_RDONLY);
+            if (fd < 0) break;
+        }
+        if (errno != EMFILE) _exit(22);
+        float input = 0.5f;
+        bool threw = false;
+        try {
+            GuestReadable_nid_no_patch(&input, sizeof(input));
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        if (!threw) _exit(24);
+        std::vector<std::uint8_t> handle(HANDLE_SIZE, 0);
+        const std::uint32_t channels = 1;
+        std::memcpy(handle.data() + 0x00, &channels, sizeof(channels));
+        std::memcpy(handle.data() + 0x9470, &MAGIC, sizeof(MAGIC));
+        float output = 0.0f;
+        std::uint32_t produced = 0;
+        if (sceSrcUtilityFlush(handle.data(), 1, &output, &produced) != INVALID_POINTER) _exit(30);
+        if (sceSrcUtilityResample(handle.data(), 1, &input, 0, nullptr, &produced) != INVALID_POINTER) _exit(31);
+        if (sceSrcUtilityResample(handle.data(), 0, nullptr, 1, &output, &produced) != INVALID_POINTER) _exit(32);
+        _exit(0);
+    }
+    int status = 0;
+    Require(waitpid(child, &status, 0) == child, "the child must finish");
+    Require(WIFEXITED(status), "a probe failure must stay inside the export");
+    Require(WEXITSTATUS(status) == 0, "the exports must return the invalid pointer error when a probe throws");
+}
 #endif
 
 }
@@ -443,5 +486,6 @@ int main() {
     CheckOversizedCounts();
 #if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_LEAK__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
     CheckAllocationFailure();
+    CheckProbeFailure();
 #endif
 }
