@@ -32,6 +32,7 @@
 
 namespace {
 
+using AgcDriver::PipelineWarm::Hex;
 using AgcDriver::PipelineWarm::MiB;
 using AgcDriver::PipelineWarm::Options;
 
@@ -273,12 +274,6 @@ private:
     std::thread thread;
 };
 
-std::string Hex(std::uint64_t value) {
-    char text[17];
-    std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(value));
-    return text;
-}
-
 std::string Quote(const std::string& text) {
     constexpr char hex[] = "0123456789abcdef";
     std::string result = "\"";
@@ -302,19 +297,13 @@ int Run(const Options& options) {
         return Failed;
     }
     const auto directory = AgcDriver::Graphics::PipelineJournalDirectory();
-    std::filesystem::path sourcePath;
-    if (options.inputs) {
-        sourcePath = std::filesystem::absolute(*options.inputs);
-    } else if (options.retranslateFrom) {
-        if (*options.retranslateFrom == key) throw std::runtime_error("--retranslate needs an older cache key");
-        sourcePath = std::filesystem::absolute(options.cacheRoot / Hex(*options.retranslateFrom) /
-                                                "pipelines.inputs");
-    }
+    if (options.retranslateFrom && *options.retranslateFrom == key) throw std::runtime_error("--retranslate needs an older cache key");
+    const auto sourceFile = AgcDriver::PipelineWarm::WarmFile(options, directory);
+    auto sourcePath = options.inputs || options.retranslateFrom ? sourceFile : std::filesystem::path{};
     std::error_code error;
-    const auto sourceFile = sourcePath.empty() ? directory / "pipelines.journal" : sourcePath;
     if (!std::filesystem::is_regular_file(sourceFile, error)) {
-        if (sourcePath.empty()) std::fprintf(stderr, "pipeline warm: %s has no pipeline journal; nothing to warm\n", directory.string().c_str());
-        else std::fprintf(stderr, "pipeline warm: %s has no pipeline input store; nothing to warm\n", sourcePath.string().c_str());
+        if (sourcePath.empty()) std::fprintf(stderr, "pipeline warm: no pipeline journal at %s; nothing to warm (APS5_RUNTIME_DESCRIPTOR_FIELDS is part of the name)\n", sourceFile.string().c_str());
+        else std::fprintf(stderr, "pipeline warm: no pipeline input store at %s; nothing to warm (APS5_RUNTIME_DESCRIPTOR_FIELDS is part of the name; --inputs takes any store)\n", sourcePath.string().c_str());
         return NothingToWarm;
     }
     if (!sourcePath.empty()) sourcePath = std::filesystem::canonical(sourcePath);
@@ -346,7 +335,7 @@ int Run(const Options& options) {
             std::fprintf(stderr, "pipeline warm: another process uses the source pipeline input store\n");
             return InUse;
         }
-        if (std::filesystem::equivalent(sourcePath, directory / "pipelines.inputs", error)) throw std::runtime_error("the source pipeline input store is the target's own store");
+        if (std::filesystem::equivalent(sourcePath, AgcDriver::Graphics::PipelineInputsFile(directory), error)) throw std::runtime_error("the source pipeline input store is the target's own store");
         captured = AgcDriver::Graphics::ReadPipelineInputs(sourcePath, {}, {}, AgcDriver::Graphics::PipelineInputReadMode::Metadata);
         if (!captured->headerValid) throw std::runtime_error("the source pipeline input store is unreadable or incomplete");
     }
@@ -446,7 +435,7 @@ int main(int argc, char** argv) {
         const auto options = AgcDriver::PipelineWarm::Parse(arguments);
         if (options.help) {
             std::cout << "agc_pipeline_warm --cache-root DIRECTORY [--key HEX] [--workers N] [--dry-run] [--probe] [--stop-free-mib M] [--kill-free-mib M] [--reserve-mib M] [--memory-cap-mib M] [--cpu-percent P] [--no-job]\n"
-                         "Creates the compute pipelines recorded in DIRECTORY/<key>/pipelines.journal on a compile-only device and merges them into the pipeline cache the title loads.\n"
+                         "Creates the compute pipelines recorded in DIRECTORY/<key>/pipelines.journal, or pipelines-<hash>.journal with APS5_RUNTIME_DESCRIPTOR_FIELDS=1, on a compile-only device and merges them into the pipeline cache the title loads.\n"
                          "Use --retranslate OLDKEY or --inputs FILE to translate recorded compute and graphics requests into the current key; --batch N (default 256) translates, builds and carries N recipes at a time.\n"
                          "Run it with the title's environment switches and never while the title runs. --dry-run lists the records; --probe also asks the driver whether each would compile.\n"
                          "--cpu-percent caps the CPU rate of the job object the tool runs in on Windows; --no-job runs it without one, and other hosts refuse --cpu-percent.\n"
