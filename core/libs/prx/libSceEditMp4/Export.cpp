@@ -59,8 +59,9 @@ void APS5_VABI sceEditMp4InitializeParam(void* param) {
     std::memcpy(initial.data() + 0x10, &at10, sizeof(at10));
     std::memcpy(initial.data() + 0x18, &at18, sizeof(at18));
     const int savedErrno = errno;
-    GuestCopyOut_nid_no_patch(param, initial.data(), initial.size());
+    const bool copied = GuestCopyOut_nid_no_patch(param, initial.data(), initial.size());
     errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
 }
 
 std::uint64_t APS5_VABI sceEditMp4QueryMemSize() {
