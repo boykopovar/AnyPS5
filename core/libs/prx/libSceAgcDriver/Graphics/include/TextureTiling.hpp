@@ -87,6 +87,7 @@ struct SurfaceGeometry {
     bool HasLayer(std::uint32_t level, std::uint32_t layer) const { return imageDepth <= 1 || layer < std::max(imageDepth >> level, 1u); }
 };
 SurfaceGeometry DescribeSurface(const GuestTextureResource& descriptor);
+bool LevelsLieAsInChain(const GuestTextureResource& view, const GuestTextureResource& chain);
 std::uint64_t DescribeSurfaceGuestBytes(const GuestTextureResource& descriptor);
 std::uint64_t SurfaceGuestBytes(const GuestTextureResource& descriptor);
 struct MinLodResidency {

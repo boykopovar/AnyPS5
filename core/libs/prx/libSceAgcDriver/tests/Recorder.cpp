@@ -5410,7 +5410,7 @@ void surfaceKeyPitchAndGcnTests(const Device& device, Recorder& recorder) {
         return;
     }
     constexpr std::uint32_t side = 64;
-    constexpr std::size_t bytes = 0x20000;
+    constexpr std::size_t bytes = 0x100000;
     void* block = AllocateWatched(bytes, 65536);
     Require(block != nullptr, "cannot allocate the SurfaceKey test block");
     std::memset(block, 0x33, bytes);
@@ -5484,6 +5484,24 @@ void surfaceKeyPitchAndGcnTests(const Device& device, Recorder& recorder) {
         return image;
     };
     Require(StorageViewMiss(makeTableImage(gcnA), makeTableImage(gcnB)) == TableVramMiss::Pitch && StorageViewMiss(makeTableImage(gcnA), makeTableImage(gcnC)) == TableVramMiss::Pitch && StorageViewMiss(makeTableImage(gcnA), makeTableImage(gcnD)) == TableVramMiss::Pitch, "StorageViewMiss accepted mismatched 2-mip GCN pitch or layout flags");
+    auto tiledChainDesc = makeDesc(3u, 0u, 0u, false, false);
+    tiledChainDesc.baseAddress = address + 0x20000u;
+    tiledChainDesc.width = 256u;
+    tiledChainDesc.height = 256u;
+    tiledChainDesc.tileMode = TextureTileMode::kR64KBX;
+    auto tiledShortDesc = tiledChainDesc;
+    tiledShortDesc.mipCount = 2u;
+    const auto tiledChain = CachedStorageSurface(context, tiledChainDesc);
+    Require(tiledChain->GuestBytes() <= bytes - 0x20000u && DescribeSurface(tiledChainDesc).mips[0].tiledOffset != DescribeSurface(tiledShortDesc).mips[0].tiledOffset, "the tiled chain fixture does not move level 0 when a level is added");
+    Require(!Texture::CanCopyFrom(*tiledChain, tiledShortDesc), "a tiled texture of two levels was viewed through a three-level chain whose level 0 lies elsewhere");
+    Require(StorageViewMiss(makeTableImage(tiledChainDesc), makeTableImage(tiledShortDesc)) == TableVramMiss::Levels, "StorageViewMiss accepted a tiled texture of two levels in a three-level chain");
+    const auto linearChainDesc = makeDesc(2u, 0u, 0u, false, false);
+    const auto linearChain = CachedStorageSurface(context, linearChainDesc);
+    Require(DescribeSurface(linearChainDesc).mips[0].tiledOffset != 0u && !Texture::CanCopyFrom(*linearChain, defaultPitch) && StorageViewMiss(makeTableImage(linearChainDesc), makeTableImage(defaultPitch)) == TableVramMiss::Levels, "a linear texture of one level was viewed through a two-level chain whose level 0 lies elsewhere");
+    const auto gcnChainDesc = makeDesc(2u, 0u, 64u, false, false);
+    const auto gcnShortDesc = makeDesc(1u, 0u, 64u, false, false);
+    const auto gcnChain = CachedStorageSurface(context, gcnChainDesc);
+    Require(Texture::CanCopyFrom(*gcnChain, gcnShortDesc) && StorageViewMiss(makeTableImage(gcnChainDesc), makeTableImage(gcnShortDesc)) == TableVramMiss::Fits, "a PS4 texture of one level lost the view of a two-level chain that keeps level 0 in place");
     ColorTarget singleTarget{};
     singleTarget.address = address;
     singleTarget.extent = {side, side};

@@ -859,6 +859,16 @@ SurfaceGeometry DescribeSurface(const GuestTextureResource& descriptor) {
     return geometry;
 }
 
+bool LevelsLieAsInChain(const GuestTextureResource& view, const GuestTextureResource& chain) {
+    if (view.mipCount == chain.mipCount) return true;
+    if (view.mipCount > chain.mipCount) return false;
+    const auto own = DescribeSurface(view);
+    const auto whole = DescribeSurface(chain);
+    if (own.levelMajor != whole.levelMajor || own.mips.size() > whole.mips.size()) return false;
+    if (!own.levelMajor && std::max(own.layers, whole.layers) > 1u && own.layerBytes != whole.layerBytes) return false;
+    return std::equal(own.mips.begin(), own.mips.end(), whole.mips.begin(), [](const TileMipLayout& mine, const TileMipLayout& theirs) { return mine.tiledOffset == theirs.tiledOffset && mine.tiledSize == theirs.tiledSize && mine.tail == theirs.tail && mine.tailX == theirs.tailX && mine.tailY == theirs.tailY; });
+}
+
 std::uint64_t DescribeSurfaceGuestBytes(const GuestTextureResource& descriptor) {
     const bool multisampled = descriptor.samples != 1u && descriptor.tileMode != TextureTileMode::kLinear;
     if (descriptor.gcnPitch != 0 || multisampled || descriptor.dimension == TextureDimension::k3D || (descriptor.dimension == TextureDimension::k2DMsaa && descriptor.tileMode != TextureTileMode::kLinear)) return DescribeSurface(descriptor).guestBytes;
