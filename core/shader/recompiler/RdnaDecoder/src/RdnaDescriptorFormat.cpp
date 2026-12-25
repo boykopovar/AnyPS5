@@ -179,6 +179,10 @@ bool IsConvertedUnormTextureFormat(IrBufferFormat format) {
     return format == IrBufferFormat::Format11_11_10UNorm || format == IrBufferFormat::Format10_11_11UNorm || format == IrBufferFormat::Format2_10_10_10UNorm;
 }
 
+bool IsConvertedSampleTextureFormat(IrBufferFormat format) {
+    return IsConvertedUnormTextureFormat(format) || format == IrBufferFormat::Format6E4Float;
+}
+
 bool IsConvertedSignedTextureFormat(IrBufferFormat format) {
     return format == IrBufferFormat::Format11_11_10SNorm || format == IrBufferFormat::Format11_11_10SInt || format == IrBufferFormat::Format10_11_11SNorm || format == IrBufferFormat::Format10_11_11SInt || format == IrBufferFormat::Format2_10_10_10SNorm || format == IrBufferFormat::Format2_10_10_10SInt;
 }

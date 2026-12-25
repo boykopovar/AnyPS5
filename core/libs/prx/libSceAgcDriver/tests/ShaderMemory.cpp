@@ -8127,6 +8127,22 @@ void verifyImageTableRegistration() {
     const auto colorRegions = colorMemory.Regions();
     colorRequest.context.memory = colorRegions;
     expectFailure([&] { static_cast<void>(Recompile(colorRequest, *colorCapture)); }, "comparison sampling of a color texture through a sampler table is not implemented", "image table registration: a color compare through a sampler table was accepted");
+    for (const std::uint32_t format : {44u, 131u}) {
+        const auto converted = TableT(texture.bytes.data(), format, TableType2D);
+        std::copy(converted.begin(), converted.end(), guest.srt.begin() + 4);
+        for (const std::uint32_t instruction : {0xf09c0f08u, 0xf11c0108u}) {
+            auto convertedCode = colorCompareCode;
+            convertedCode[10] = instruction;
+            auto convertedRequest = TableRequest(convertedCode, userData);
+            convertedRequest.context.convertedSamples = true;
+            AgcDriver::ShaderMemory convertedMemory({});
+            const auto convertedCapture = convertedMemory.Capture(convertedRequest);
+            const auto convertedRegions = convertedMemory.Regions();
+            convertedRequest.context.memory = convertedRegions;
+            expectFailure([&] { static_cast<void>(Recompile(convertedRequest, *convertedCapture)); }, "sampling of a converted image through a sampler table is not implemented", "image table registration: a converted image was read through a sampler table");
+        }
+    }
+    std::copy(direct.begin(), direct.end(), guest.srt.begin() + 4);
     guest.heap[1] = guest.heap[0];
     auto samplerCode = colorCompareCode;
     samplerCode[9] = 0x20000020u;
