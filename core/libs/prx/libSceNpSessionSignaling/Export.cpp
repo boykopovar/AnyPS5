@@ -6,6 +6,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include <array>
+#include <limits>
 #include <mutex>
 
 // Peer-to-peer signaling needs the network: contexts exist, but sessions never activate.
@@ -22,6 +23,7 @@ struct SessionSignalingContext {
     std::uint32_t id;
     std::int32_t userId;
     bool active;
+    bool exhausted;
     std::uint32_t customProperty;
     void* internalCallback;
     void* internalCallbackUserData;
@@ -70,14 +72,18 @@ static bool CopyOutGuest(T* dst, const T& src) {
     return GuestCopyOut_nid_no_patch(dst, &src, sizeof(src));
 }
 
-static void ReleaseSlot(SessionSignalingContext& context, std::uint32_t slot) {
-    const auto nextId = context.id + static_cast<std::uint32_t>(g_contexts.size());
-    context.id = nextId < 100001 ? nextId : 1000 + slot;
+static void ReleaseSlot(SessionSignalingContext& context) {
+    const auto step = static_cast<std::uint32_t>(g_contexts.size());
+    if (context.id > std::numeric_limits<std::uint32_t>::max() - step) {
+        context.exhausted = true;
+        return;
+    }
+    context.id += step;
 }
 
 static int OpenManualUdpContext(const void* param) {
     std::uint32_t slot = 0;
-    while (slot < g_contexts.size() && g_contexts[slot].active) ++slot;
+    while (slot < g_contexts.size() && (g_contexts[slot].active || g_contexts[slot].exhausted)) ++slot;
     if (slot == g_contexts.size()) return SCE_NP_SESSION_SIGNALING_ERROR_CONTEXT_LIMIT;
     std::array<std::byte, 0x28> localParam{};
     const bool copied = GuestCopyIn_nid_no_patch(localParam.data(), param, localParam.size());
@@ -89,7 +95,7 @@ static int OpenManualUdpContext(const void* param) {
     int status = sceNpManagerIntGetNpId(userId, &npId);
     if (status >= 0) status = sceNpManagerIntGetAccountId(userId, &accountId);
     if (status < 0) {
-        ReleaseSlot(g_contexts[slot], slot);
+        ReleaseSlot(g_contexts[slot]);
         return status;
     }
     NotImplemented_nid_no_patch("sceNpSessionSignalingManualUdp registration with the signaling core");
@@ -112,7 +118,7 @@ static int CreateContext(const SessionSignalingContextParam<TConnectionCallback>
         if (context.active && context.userId == localParam.userId) return SCE_NP_SESSION_SIGNALING_ERROR_CONTEXT_LIMIT;
     }
     for (auto& context : g_contexts) {
-        if (!context.active) {
+        if (!context.active && !context.exhausted) {
             const bool written = GuestCopyOut_nid_no_patch(contextId, &context.id, sizeof(context.id));
             if (!written) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
             context.userId = localParam.userId;
@@ -136,7 +142,13 @@ static int InitializePort(const SessionSignalingInitParam* param, std::uint32_t 
     const bool copied = GuestCopyIn_nid_no_patch(&localParam, param, sizeof(localParam));
     if (!copied || !localParam.poolSize) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
     for (std::uint32_t index = 0; index < g_contexts.size(); ++index) {
-        g_contexts[index] = {1000 + index, 0, false, 0, nullptr, nullptr};
+        auto& context = g_contexts[index];
+        if (!context.id) context.id = 1000 + index;
+        context.userId = 0;
+        context.active = false;
+        context.customProperty = 0;
+        context.internalCallback = nullptr;
+        context.internalCallbackUserData = nullptr;
     }
     (void)port;
     g_poolSize = localParam.poolSize;
@@ -189,7 +201,7 @@ int APS5_VABI sceNpSessionSignalingDestroyContext(std::uint32_t contextId) {
     context->internalCallback = nullptr;
     context->internalCallbackUserData = nullptr;
     context->active = false;
-    ReleaseSlot(*context, contextId % static_cast<std::uint32_t>(g_contexts.size()));
+    ReleaseSlot(*context);
     return 0;
 }
 
@@ -222,7 +234,11 @@ int APS5_VABI sceNpSessionSignalingTerminate(void) {
     if (!g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
     g_initialized = false;
     g_poolSize = 0;
-    for (auto& context : g_contexts) context.active = false;
+    for (auto& context : g_contexts) {
+        if (!context.active) continue;
+        context.active = false;
+        ReleaseSlot(context);
+    }
     return 0;
 }
 

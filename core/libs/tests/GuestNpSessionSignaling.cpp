@@ -138,6 +138,13 @@ int main() {
     Require(contextId == firstId, "context limit modified output");
     Require(sceNpSessionSignalingDestroyContext(firstId) == 0, "destroy first context");
     Require(sceNpSessionSignalingDestroyContext(firstId) == ContextNotFound, "destroy stale context");
+    constexpr int recycleCycles = 9950;
+    std::uint32_t recycledId = 0;
+    for (int cycle = 0; cycle < recycleCycles; ++cycle) {
+        Require(sceNpSessionSignalingCreateContext2(reinterpret_cast<const SessionSignalingContextParam2*>(contextParam), &recycledId) == 0, "create context before the release counter bound");
+        Require(recycledId != firstId, "the release counter wrapped back and reissued the first context id");
+        Require(sceNpSessionSignalingDestroyContext(recycledId) == 0, "destroy context before the release counter bound");
+    }
     Require(sceNpSessionSignalingCreateContext2(reinterpret_cast<const SessionSignalingContextParam2*>(contextParam), &contextId) == 0, "reuse context slot");
     Require(contextId != firstId, "reused context kept stale id");
     std::uint32_t previousProperty = 0;
@@ -368,6 +375,16 @@ int main() {
     Require(sceNpSessionSignalingTerminate() == NotInitialized, "repeated terminate");
     Require(sceNpSessionSignalingInitialize(reinterpret_cast<const SessionSignalingInitParam*>(initializeParam)) == 0, "reinitialize");
     Require(sceNpSessionSignalingRequestPrepare(contextId, &requestId) == ContextNotFound, "reinitialize retained a context");
+    const std::int32_t reinitializedUser = 13;
+    std::memcpy(contextParam, &reinitializedUser, sizeof(reinitializedUser));
+    std::uint32_t reinitializedContext = 0;
+    Require(sceNpSessionSignalingCreateContext2(reinterpret_cast<const SessionSignalingContextParam2*>(contextParam), &reinitializedContext) == 0, "create context after reinitialize");
+    Require(reinitializedContext != contextId, "reinitialize reissued the context id that was active before terminate");
+    Require(reinitializedContext != firstId && reinitializedContext != reusedContext, "reinitialize reissued an earlier session context id");
+    for (const auto previousId : otherContexts) {
+        Require(reinitializedContext != previousId, "reinitialize reissued an earlier session context id");
+    }
+    Require(sceNpSessionSignalingDestroyContext(reinitializedContext) == 0, "destroy context after reinitialize");
     Require(sceNpSessionSignalingTerminate() == 0, "final terminate");
     Require(sceNpSessionSignalingCreateContext(reinterpret_cast<const SessionSignalingContextParam1*>(1), &contextId) == NotInitialized, "create context post-terminate");
     Require(sceNpSessionSignalingInitializeWithPort(nullptr, 0x217b, 0) == InvalidArgument, "null initialize with port parameter");
