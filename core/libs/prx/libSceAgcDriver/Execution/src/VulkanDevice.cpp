@@ -1018,6 +1018,10 @@ struct VulkanDevice::State {
     bool queuePending = false;
     bool queueGuestFrame = false;
     bool presentingGuestFrame = false;
+    std::uint32_t traceWidth = 0;
+    std::uint32_t traceHeight = 0;
+    std::uint64_t traceSerial = 0;
+    bool tracePending = false;
     std::uint32_t queueIndex = 0;
     int nextDumpIndex = 0;
     bool nextDumpScreenshot = false;
@@ -5294,6 +5298,8 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
         state->presentCursor = (state->presentCursor + 1) % state->presentSlots.size();
         state->queuePending = true;
         state->queueGuestFrame = state->presentingGuestFrame;
+        state->traceWidth = width;
+        state->traceHeight = height;
         state->queueIndex = index;
         ++presentCounters.presents;
         if (upscaled) upscaledPresents.fetch_add(1, std::memory_order_relaxed);
@@ -5405,10 +5411,23 @@ void VulkanDevice::QueuePresent() {
     const auto presented = state->DeviceFunction<PFN_vkQueuePresentKHR>("vkQueuePresentKHR")(state->presentQueue != VK_NULL_HANDLE ? state->presentQueue : state->queue, &present);
     if (presented == VK_ERROR_OUT_OF_DATE_KHR) state->extent = {0, 0};
     else if (presented != VK_SUBOPTIMAL_KHR) check(presented, "vkQueuePresentKHR");
-    if (state->queueGuestFrame && (presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR)) LibcRunReportFramePresented_nid_no_patch();
+    if (state->queueGuestFrame && (presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR)) {
+        LibcRunReportFramePresented_nid_no_patch();
+        state->tracePending = true;
+        state->traceSerial = Graphics::Recorder::Presents();
+    }
     state->queueGuestFrame = false;
     timing.Mark("queue_present");
     APS5_LOG_OUT_DEBUG("vkQueuePresentKHR queued imageIndex=%u", index);
+}
+
+bool VulkanDevice::TakePresentTrace(std::uint32_t& width, std::uint32_t& height, std::uint64_t& serial) {
+    if (!state->tracePending) return false;
+    state->tracePending = false;
+    width = state->traceWidth;
+    height = state->traceHeight;
+    serial = state->traceSerial;
+    return true;
 }
 
 bool VulkanDevice::PresentsOnOwnQueue() const {
