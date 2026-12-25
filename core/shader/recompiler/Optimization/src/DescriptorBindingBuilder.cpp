@@ -729,7 +729,8 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
         if (info.images[index].table == NoTable) {
             const auto& mode = info.runtimeImageModes.at(index).at(imageModes[index]);
             const auto flags = SampledImageFlags(info, snapshot, index, mode);
-            const auto overrides = flags & ~PipelineSpecialization::ImageNormalizedValues;
+            auto overrides = flags & ~PipelineSpecialization::ImageNormalizedValues;
+            if (ResourceMaterializer::IgnoresImageAtomics(info.images[index], snapshot.images.at(index))) overrides |= PipelineSpecialization::ImageAtomicsIgnored;
             if (plan.sampledImageState.empty()) {
                 plan.specialization.push_back({PipelineSpecialization::ImageComponentBase + index, overrides});
             } else {
