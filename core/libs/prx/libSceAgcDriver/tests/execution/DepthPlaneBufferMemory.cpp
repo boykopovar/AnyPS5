@@ -164,6 +164,13 @@ int main() {
             for (std::size_t texel = 0; texel < layerBlock.size(); ++texel) layerBlock[texel] = block[texel ^ (sliceXor / sizeof(float))] == 0.5f ? 0.75f : 0.0f;
             AgcDriver::GuestMemory::BumpCollectEpoch();
             Require(Draw(*device, shaders, arrayLayer, {}) == Covered, "a draw at depth 0.5 failed LESS against the 0.75 written where the swizzle puts " + name);
+            const Surface plain{arrayLayer.depth, 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, depth.swizzle};
+            Require(Draw(*device, shaders, arrayLayer, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}) == Covered, "the second draw into " + name + " did not cover the target");
+            Require(Draw(*device, shaders, plain, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}) == Covered, "the draw into a plain target at the address of " + name + " did not cover the target");
+            Draw(*device, layerReader, depth, {.depthTest = false});
+            std::size_t lost = 0;
+            for (std::size_t texel = 0; texel < layerBlock.size(); ++texel) lost += block[texel] == 0.5f && layerBlock[texel] != 0.5f ? 1u : 0u;
+            Require(lost == 0u, std::to_string(lost) + " texels drawn into a plain target are not where its swizzle puts them after a draw into " + name + " at the same address");
         }
 
         if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(address, Block)) {
