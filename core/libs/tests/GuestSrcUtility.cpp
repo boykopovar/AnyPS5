@@ -22,6 +22,16 @@
 #include <sys/mman.h>
 #endif
 
+#if defined(__linux__)
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_LEAK__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+extern "C" bool GuestReadable_nid_no_patch(const void*, std::size_t);
+#endif
+
 namespace {
 
 constexpr int INVALID_HANDLE = static_cast<int>(0x815D0000);
@@ -288,6 +298,22 @@ void CheckResampleAndFlush() {
     Require(sceSrcUtilityTerminateEx(&sharedContext) == 0 && sharedContext == initialized, "terminate ex ends the shared context");
 }
 
+void CheckOversizedCounts() {
+    std::vector<std::uint8_t> handle(HANDLE_SIZE, 0);
+    const std::uint32_t channels = 8;
+    std::memcpy(handle.data() + 0x00, &channels, sizeof(channels));
+    std::memcpy(handle.data() + 0x9470, &MAGIC, sizeof(MAGIC));
+    std::array<float, 8> buffer{};
+    std::uint32_t produced = 0;
+    Require(sceSrcUtilityResample(handle.data(), 0x7FFFFFFF, buffer.data(), 0, nullptr, &produced) == INVALID_POINTER,
+            "resample refuses an oversized input span");
+    Require(sceSrcUtilityResample(handle.data(), 0, nullptr, 0x7FFFFFFF, buffer.data(), &produced) == INVALID_POINTER,
+            "resample refuses an oversized output span");
+    Require(sceSrcUtilityFlush(handle.data(), 0x7FFFFFFF, buffer.data(), &produced) == INVALID_POINTER,
+            "flush refuses an oversized output span");
+    Require(produced == 0 && buffer[0] == 0.0f && handle[0x30] == 0, "oversized counts write nothing");
+}
+
 template <typename TFunction>
 bool Throws(TFunction function, const char* message) {
     try {
@@ -306,6 +332,53 @@ void CheckTerminateEx() {
     Require(Throws([] { sceSrcUtilityTerminateEx(reinterpret_cast<const std::uint32_t*>(1)); }, "called with an input the console module faults on"),
             "terminate ex faults on an unreadable context");
 }
+
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_LEAK__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+unsigned long VmSizeBytes() {
+    std::FILE* file = std::fopen("/proc/self/status", "r");
+    if (file == nullptr) return 0;
+    char line[256];
+    unsigned long kb = 0;
+    while (std::fgets(line, sizeof(line), file) != nullptr) {
+        if (std::strncmp(line, "VmSize:", 7) == 0) {
+            kb = std::strtoul(line + 7, nullptr, 10);
+            break;
+        }
+    }
+    std::fclose(file);
+    return kb * 1024UL;
+}
+
+void CheckAllocationFailure() {
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    Require(child >= 0, "fork must succeed");
+    if (child == 0) {
+        constexpr std::size_t Span = static_cast<std::size_t>(1) << 30;
+        void* region = mmap(nullptr, Span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (region == MAP_FAILED) _exit(10);
+        if (!GuestReadable_nid_no_patch(region, Span)) _exit(14);
+        std::vector<std::uint8_t> handle(HANDLE_SIZE, 0);
+        const std::uint32_t channels = 1;
+        std::memcpy(handle.data() + 0x00, &channels, sizeof(channels));
+        std::memcpy(handle.data() + 0x9470, &MAGIC, sizeof(MAGIC));
+        struct rlimit limit {};
+        limit.rlim_cur = static_cast<rlim_t>(VmSizeBytes() + (32UL << 20));
+        limit.rlim_max = limit.rlim_cur;
+        if (setrlimit(RLIMIT_AS, &limit) != 0) _exit(11);
+        const std::int32_t samples = static_cast<std::int32_t>(Span / (sizeof(float) * channels));
+        std::uint32_t produced = 0;
+        if (sceSrcUtilityResample(handle.data(), samples, region, 0, nullptr, &produced) != INVALID_POINTER) _exit(12);
+        if (sceSrcUtilityResample(handle.data(), 0, nullptr, samples, region, &produced) != INVALID_POINTER) _exit(13);
+        if (sceSrcUtilityFlush(handle.data(), samples, region, &produced) != INVALID_POINTER) _exit(15);
+        _exit(0);
+    }
+    int status = 0;
+    Require(waitpid(child, &status, 0) == child, "the child must finish");
+    Require(WIFEXITED(status), "the allocation failure must stay inside the export");
+    Require(WEXITSTATUS(status) == 0, "the exports must return the invalid pointer error");
+}
+#endif
 
 }
 
@@ -367,4 +440,8 @@ int main() {
     CheckEarlyAnswers();
     CheckResampleAndFlush();
     CheckTerminateEx();
+    CheckOversizedCounts();
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_LEAK__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+    CheckAllocationFailure();
+#endif
 }

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <iterator>
 #include <memory>
+#include <new>
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libSceAjm.native/include/Api.hpp"
@@ -271,7 +272,13 @@ int APS5_VABI sceSrcUtilityFlush(void* handle, std::int32_t maxOutputSamples, vo
 
     const std::size_t frameBytes = static_cast<std::size_t>(channels) * sizeof(float);
     const std::size_t outBytes = static_cast<std::size_t>(maxOutputSamples) * frameBytes;
-    std::vector<std::uint8_t> outLocal(outBytes);
+    if (outBytes > 0 && !GuestWritable_nid_no_patch(outputBuffer, outBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    std::vector<std::uint8_t> outLocal;
+    try {
+        outLocal.resize(outBytes);
+    } catch (const std::bad_alloc&) {
+        return SRC_UTILITY_ERROR_INVALID_POINTER;
+    }
     AjmBuffer outAjm{outLocal.data(), outLocal.size()};
 
     alignas(16) std::array<std::uint8_t, 512> batchBuffer{};
@@ -390,9 +397,21 @@ int APS5_VABI sceSrcUtilityResample(void* handle, std::int32_t inputSamples, con
     const std::size_t frameBytes = static_cast<std::size_t>(channels) * sizeof(float);
     const std::size_t inBytes = static_cast<std::size_t>(inputSamples) * frameBytes;
     const std::size_t outBytes = static_cast<std::size_t>(maxOutputSamples) * frameBytes;
-    std::vector<std::uint8_t> inLocal(inBytes);
+    if (inBytes > 0 && !GuestReadable_nid_no_patch(inputBuffer, inBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    std::vector<std::uint8_t> inLocal;
+    try {
+        inLocal.resize(inBytes);
+    } catch (const std::bad_alloc&) {
+        return SRC_UTILITY_ERROR_INVALID_POINTER;
+    }
     if (inBytes > 0 && !CopyInPreserveErrno(inLocal.data(), inputBuffer, inBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    std::vector<std::uint8_t> outLocal(outBytes);
+    if (outBytes > 0 && !GuestWritable_nid_no_patch(outputBuffer, outBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    std::vector<std::uint8_t> outLocal;
+    try {
+        outLocal.resize(outBytes);
+    } catch (const std::bad_alloc&) {
+        return SRC_UTILITY_ERROR_INVALID_POINTER;
+    }
 
     alignas(16) std::array<std::uint8_t, 512> batchBuffer{};
     AjmBatchInfo batch{};
