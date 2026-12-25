@@ -321,7 +321,7 @@ public:
     std::vector<VkRect2D> UnitRects(const std::vector<bool>& units) const;
     bool BlockUnits() const { return blockUnits; }
     std::uint32_t TrackedUnits() const { return trackedLayers; }
-    const std::vector<std::uint64_t>& UnitGenerations() const { return layerGeneration; }
+    const std::vector<bool>& StoredUnits() const { return layerStored; }
     void MarkSliceDirty(std::uint32_t slice, std::uint32_t count = 1);
     bool MarkDrawn(std::uint32_t slice, std::uint32_t count, VkRect2D scissor);
     void Flush(const char* reason = "cache eviction");
@@ -1005,6 +1005,7 @@ private:
     std::vector<bool> pendingSnapshotHeld;
     std::vector<std::uint64_t> completionKept;
     PendingUnitFlags layerPending;
+    std::vector<bool> layerStored;
     std::vector<bool> layerBehind;
     bool blockUnits = false;
     // Write-back hysteresis (block units, see writeBack): partial stores in the current window of

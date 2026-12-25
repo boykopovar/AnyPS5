@@ -2286,6 +2286,7 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
         pendingMiss.assign(trackedLayers, BaselineMiss::None);
         layerRecorded.assign(trackedLayers, 0);
         layerPending.assign(trackedLayers, false);
+        layerStored.assign(trackedLayers, false);
         layerOriginal.assign(trackedLayers, true);
         layerUnmapped.assign(trackedLayers, false);
         savedTicket.assign(trackedLayers, 0);
@@ -5781,7 +5782,10 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count,
     CaptureTrace::Log("image-write image=%llx first=%u count=%u generation=%llu", static_cast<unsigned long long>(descriptor.baseAddress), first, count, static_cast<unsigned long long>(generation));
     ++writes;
     const auto recorded = NextRecordOrder();
-    for (std::uint32_t layer = first; layer < first + count && layer < layerRecorded.size(); ++layer) layerRecorded[layer] = recorded;
+    for (std::uint32_t layer = first; layer < first + count && layer < layerRecorded.size(); ++layer) {
+        layerRecorded[layer] = recorded;
+        layerStored[layer] = false;
+    }
     static const bool eager = std::getenv("APS5_EAGER_WRITEBACK") != nullptr || std::getenv("APS5_NO_TEXTURE_CACHE") != nullptr;
     if (countForFlip) {
         const auto flip = flipSerial.load(std::memory_order_relaxed);
@@ -9752,6 +9756,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
                     }
                 }
                 layerGeneration[layer] = generation;
+                layerStored[layer] = true;
                 forgetUnwatchHash(layer, 1);
                 if (memoizedCollect && baselineHeld()) {
                     baselineDue[layer] = true;
