@@ -159,7 +159,7 @@ int main(int argc, char** argv) {
                 std::puts("skipped, host imports are unavailable: resident ranges not tested");
                 return VulkanTestSkipped;
             }
-            discrete = probe->graphicsContext().discreteGpu;
+            discrete = probe->graphicsContext().memoryPolicy.residentOnlyStaging;
         }
         if (AgcDriver::Graphics::RuntimeSwitches::Set(AgcDriver::Graphics::RuntimeSwitch::NoResidentRanges)) {
             std::puts("skipped, resident ranges are disabled: resident ranges not tested");

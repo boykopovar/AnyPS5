@@ -455,13 +455,13 @@ constexpr MemoryOpcodeInfo dsOpcodes[] = {
 };
 
 template <std::size_t Size>
-const MemoryOpcodeInfo& lookupOpcode(const MemoryOpcodeInfo (&table)[Size], std::uint32_t encoding, const char* notSupportedReason) {
+const MemoryOpcodeInfo& lookupOpcode(const MemoryOpcodeInfo (&table)[Size], std::uint32_t encoding, const char* encodingName, const char* notSupportedReason) {
     for (const auto& entry : table) {
         if (entry.encoding == encoding) {
             return entry;
         }
     }
-    throw std::runtime_error(notSupportedReason);
+    throw UnsupportedInstructionError(notSupportedReason, encodingName, encoding, __FILE__, __LINE__);
 }
 
 std::uint32_t signExtend(std::uint32_t value, std::uint32_t bits) {
@@ -877,7 +877,7 @@ RdnaInstruction DecodeRdnaSmem(std::uint32_t programCounter, std::span<const std
         instruction.destination = scalarDestination(sdst);
         return instruction;
     }
-    const auto& info = lookupOpcode(smemOpcodes, opcode, "SMEM opcode is not supported");
+    const auto& info = lookupOpcode(smemOpcodes, opcode, "SMEM", "SMEM opcode is not supported");
 
     RdnaInstruction instruction{};
     instruction.programCounter = programCounter;
@@ -925,7 +925,7 @@ RdnaInstruction DecodeRdnaMubuf(std::uint32_t programCounter, std::span<const st
         if (lds) throw std::runtime_error("unsupported MUBUF lds modifier on cache control");
         return cacheControlInstruction(RdnaInstructionFamily::MUBUF, cacheOp, opcode, programCounter, code, wordIndex);
     }
-    const auto& info = lookupOpcode(mubufOpcodes, opcode, "MUBUF opcode is not supported");
+    const auto& info = lookupOpcode(mubufOpcodes, opcode, "MUBUF", "MUBUF opcode is not supported");
     if (lds && (!supportsMubufLds(info.opcode) || (word0 & (1u << 17u)) != 0u || (word1 & ((1u << 23u) | (1u << 21u))) != 0u)) {
         throw std::runtime_error("unsupported MUBUF lds modifier: requires an untyped byte, short or dword load or format_x, no TFE or reserved bits");
     }
@@ -967,7 +967,7 @@ RdnaInstruction DecodeRdnaMtbuf(std::uint32_t programCounter, std::span<const st
     const auto vaddr = word1 & 0xFFu;
     const auto srsrc = (word1 >> 16u) & 0x1Fu;
     const auto soffsetCode = (word1 >> 24u) & 0xFFu;
-    const auto& info = lookupOpcode(mtbufOpcodes, opcode, "MTBUF opcode is not supported");
+    const auto& info = lookupOpcode(mtbufOpcodes, opcode, "MTBUF", "MTBUF opcode is not supported");
 
     RdnaInstruction instruction{};
     instruction.programCounter = programCounter;
@@ -1011,7 +1011,7 @@ RdnaInstruction DecodeRdnaFlat(std::uint32_t programCounter, std::span<const std
     const auto saddr = (word1 >> 16u) & 0x7Fu;
     const auto data = (word1 >> 8u) & 0xFFu;
     const auto addr = word1 & 0xFFu;
-    const auto& info = lookupOpcode(flatOpcodes, opcode, "FLAT opcode is not supported");
+    const auto& info = lookupOpcode(flatOpcodes, opcode, "FLAT", "FLAT opcode is not supported");
     const bool atomic = isFlatAtomicOpcode(info.opcode);
     if (lds != 0u || (atomic && seg == 1u) || seg == 3u) {
         throw std::runtime_error("unsupported FLAT modifiers or segment");
@@ -1096,7 +1096,7 @@ RdnaInstruction DecodeRdnaDs(std::uint32_t programCounter, std::span<const std::
     const auto data1 = (word1 >> 16u) & 0xFFu;
     const auto data0 = (word1 >> 8u) & 0xFFu;
     const auto addr = word1 & 0xFFu;
-    const auto& info = lookupOpcode(dsOpcodes, opcode, "DS opcode is not supported");
+    const auto& info = lookupOpcode(dsOpcodes, opcode, "DS", "DS opcode is not supported");
     const auto combinedOffset = offset0 | (offset1 << 8u);
     if (gds && (info.opcode == RdnaOpcode::DsSwizzleB32 || info.opcode == RdnaOpcode::DsBpermuteB32 || info.opcode == RdnaOpcode::DsPermuteB32 || info.opcode == RdnaOpcode::DsWriteAddtidB32 || info.opcode == RdnaOpcode::DsReadAddtidB32)) {
         throw std::runtime_error("DS lane operation is available only for LDS");

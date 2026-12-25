@@ -2,6 +2,7 @@ add_test_executable(agc_shader_memory_tests EXCLUDE_FROM_ALL
         tests/ShaderMemory.cpp
         Execution/src/ShaderMemory.cpp
         Execution/src/GuestMemory.cpp
+        Graphics/src/RuntimeSwitches.cpp
         Execution/src/PerformanceTraceThread.cpp
         Graphics/src/GuestTextureResource.cpp
         Graphics/src/TextureTiling.cpp
@@ -93,6 +94,11 @@ if(BUILD_TESTING)
     set_tests_properties(agc_shader_nested_parent_scan_budget PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(agc_shader_nested_parent_scan_budget PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_test(NAME agc_shader_nested_key_shares COMMAND agc_shader_memory_tests --nested-key-shares)
+    set_tests_properties(agc_shader_nested_key_shares PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(agc_shader_nested_key_shares PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test(NAME agc_shader_table_keep COMMAND agc_shader_memory_tests --table-keep)
     set_tests_properties(agc_shader_table_keep PROPERTIES TIMEOUT 30)

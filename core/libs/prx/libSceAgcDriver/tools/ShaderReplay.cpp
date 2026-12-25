@@ -21,6 +21,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <span>
 #include <stdexcept>
@@ -111,6 +112,7 @@ bool OutputSpirv(const std::filesystem::path& path, std::span<const std::uint32_
 
 bool Replay(const std::filesystem::path& path) {
     auto request = ShaderRecompiler::RequestSerializer{}.Deserialize(ReadText(path));
+    const std::optional<ShaderRecompiler::ScopedGcnGuestShadersOverride> gcnOverride = request.request.gcnGuestShaders ? std::optional<ShaderRecompiler::ScopedGcnGuestShadersOverride>(std::in_place, *request.request.gcnGuestShaders) : std::nullopt;
     if (g_maintenance8) request.request.target.nonConstantImageOffsets = true;
     if (g_bindless) request.request.target.bindlessImages = true;
     if (g_robust2) request.request.target.robustBufferAccess2 = true;

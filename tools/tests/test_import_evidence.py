@@ -209,6 +209,35 @@ class ImportEvidenceTests(unittest.TestCase):
             self.assertIn("--allow-escape-sequences", command.call_args_list[0].args[0])
             self.assertNotIn("--allow-escape-sequences", command.call_args.args[0])
 
+    def test_preview_rejects_a_value_that_is_not_a_run_id(self):
+        for value in ("", "0", "-1", "1x", "\u0661", "https://github.com/example/project/actions/runs/14"):
+            with patch.object(evidence, "api") as api, self.assertRaisesRegex(SystemExit, "Pass a Build run ID"):
+                evidence.preview(value)
+            api.assert_not_called()
+
+    def test_preview_repository(self):
+        for environment, repository in (({}, "boykopovar/AnyPS5"),
+                                        ({"GITHUB_REPOSITORY": "example/project"}, "example/project")):
+            completed = subprocess.CompletedProcess([], 0, stdout=b'{"id": 14}')
+            with patch.dict(os.environ), patch.object(subprocess, "run", return_value=completed) as command, \
+                    patch.object(evidence, "report_imports") as report:
+                os.environ.pop("GITHUB_REPOSITORY", None)
+                os.environ.update(environment)
+                evidence.preview("14")
+            self.assertEqual(command.call_args.args[0], ["gh", "api", f"repos/{repository}/actions/runs/14"])
+            report.assert_called_once_with({"id": 14}, False)
+
+    def test_preview_reports_errors_without_a_traceback(self):
+        for error, message in ((subprocess.CalledProcessError(1, "gh", stderr=b"gh: Not Found (HTTP 404)\n"),
+                                "gh: Not Found (HTTP 404)"),
+                               (subprocess.TimeoutExpired("gh", 60), "Command 'gh' timed out after 60 seconds"),
+                               (FileNotFoundError("gh is missing"), "gh is missing"),
+                               (RuntimeError("Could not process PRs: 8"), "Could not process PRs: 8")):
+            with patch.dict(os.environ), patch.object(evidence, "api", side_effect=error), \
+                    self.assertRaises(SystemExit) as stopped:
+                evidence.preview("14")
+            self.assertEqual(stopped.exception.code, message)
+
     def test_ctest_boundaries(self):
         failed = END.replace("Passed", "***Failed")
         for lines, result in (([START, END], "passed"), ([END, START], "incomplete result"),

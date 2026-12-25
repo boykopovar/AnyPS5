@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_skips
@@ -45,6 +46,7 @@ LIMITATIONS = [
     "skipped, host imports are compared, not watched: carried shadows not tested",
     "skipped, the surface's host import is compared, not write-watched",
     "skipped, the guest units' host import is compared, not write-watched: shadow overlays cover write-watched imports only",
+    "skipped, the device does not keep the write watch on host imports: 4 of 4 pages count as written after a GPU read",
     "skipped, the device has no settle or sparse queue; nothing to check",
 ]
 
@@ -171,7 +173,8 @@ class CheckSkipsTests(unittest.TestCase):
     def test_windows_symlink_creation_privilege_skip_is_narrow(self):
         reason = "SKIP: Windows symbolic-link privileges unavailable"
         names = ("guest_kernel_sys_paths_symlinkat", "guest_kernel_sys_paths_symlinkat_patched", "guest_kernel_sys_paths_readlink_limits",
-                 "guest_kernel_sys_paths_readlink_limits_patched", "guest_kernel_sys_paths_readlinkat_limits", "guest_kernel_sys_paths_readlinkat_limits_patched")
+                 "guest_kernel_sys_paths_readlink_limits_patched", "guest_kernel_sys_paths_readlinkat_limits", "guest_kernel_sys_paths_readlinkat_limits_patched",
+                 "guest_kernel_sys_paths_dirfd_symlink_clamps", "guest_kernel_sys_paths_dirfd_symlink_clamps_patched")
         with tempfile.TemporaryDirectory() as directory:
             junit = Path(directory) / "junit.xml"
             for name in names:
@@ -319,6 +322,22 @@ class CtestSkipPolicyTests(unittest.TestCase):
                     result = subprocess.run([sys.executable, "-I", str(TOOL), str(junit), "--job", job],
                                             capture_output=True, encoding="utf-8")
                     self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+
+    def test_library_oracle_without_its_measurements_is_expected_in_both_jobs(self):
+        offline = "skipped, the libc measurements are not cached and could not be downloaded: <urlopen error timed out>"
+        cases = (("library_oracle_libc", offline, 0), ("library_oracle", offline, 1), ("other", offline, 1),
+                 ("library_oracle_libc", "skipped, another reason", 1), ("library_oracle_libc", offline + "\nskipped, another reason", 1))
+        for job in ("linux", "windows"):
+            for name, reason, code in cases:
+                with self.subTest(job=job, name=name, reason=reason), tempfile.TemporaryDirectory() as directory:
+                    junit = Path(directory) / "ctest.xml"
+                    suite = ET.Element("testsuite")
+                    case = ET.SubElement(suite, "testcase", name=name, status="notrun")
+                    ET.SubElement(case, "skipped", message="SKIP_RETURN_CODE=77")
+                    ET.SubElement(case, "system-out").text = reason + "\n"
+                    ET.ElementTree(suite).write(junit)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(check_skips.main([str(junit), "--job", job]), code)
 
     def test_stated_reason_is_quoted_unchanged(self):
         reports = (
@@ -860,7 +879,8 @@ class DeviceLimitationsTests(unittest.TestCase):
 class SymlinkPrivilegeLimitationTests(unittest.TestCase):
     REASON = "SKIP: Windows symbolic-link privileges unavailable"
     NAMES = ("guest_kernel_sys_paths_symlinkat", "guest_kernel_sys_paths_symlinkat_patched", "guest_kernel_sys_paths_readlink_limits",
-             "guest_kernel_sys_paths_readlink_limits_patched", "guest_kernel_sys_paths_readlinkat_limits", "guest_kernel_sys_paths_readlinkat_limits_patched")
+             "guest_kernel_sys_paths_readlink_limits_patched", "guest_kernel_sys_paths_readlinkat_limits", "guest_kernel_sys_paths_readlinkat_limits_patched",
+             "guest_kernel_sys_paths_dirfd_symlink_clamps", "guest_kernel_sys_paths_dirfd_symlink_clamps_patched")
 
     def test_exact_reason_for_the_symlink_tests_is_a_limitation(self):
         for name in self.NAMES:

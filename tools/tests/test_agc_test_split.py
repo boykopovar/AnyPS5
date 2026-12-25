@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import agc_test_split
@@ -597,6 +598,84 @@ class TestShardTests(unittest.TestCase):
         self.assertEqual(len(sharded), len(set(sharded)))
         self.assertTrue(all(len(list(iter_test_cases(agc_test_split_test_shard(shard)))) > 0
                             for shard in range(AGC_TEST_SPLIT_TEST_SHARDS)))
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "core.safecrlf", "false")
+        self.write(LISTS, original())
+        self.write(agc_test_split.EXECUTION + "/Image.cpp", "")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "build: register tests")
+
+    def git(self, *args):
+        return subprocess.run(["git", "-c", "user.name=Split Test", "-c", "user.email=test@example.com",
+                               "-c", "commit.gpgsign=false", *args], cwd=self.root, capture_output=True,
+                              text=True, check=True, env={**os.environ, "GIT_EDITOR": "true"})
+
+    def write(self, path, text):
+        (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / path).write_text(text, encoding="utf-8")
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            result = subprocess.run([sys.executable, str(TOOL), "split"], cwd=self.root,
+                                    stdout=write_fd, stderr=subprocess.PIPE, timeout=60)
+        finally:
+            os.close(write_fd)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original_stdout = agc_test_split.sys.stdout
+        try:
+            agc_test_split.sys.stdout = None
+            agc_test_split.write_stdout("output")
+        finally:
+            agc_test_split.sys.stdout = original_stdout
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original_stdout = agc_test_split.sys.stdout
+        try:
+            broken = BrokenPipe()
+            agc_test_split.sys.stdout = broken
+            with patch.object(agc_test_split.os, "open", side_effect=OSError(24, "too many open files")):
+                agc_test_split.write_stdout("output")
+            self.assertIsNot(agc_test_split.sys.stdout, broken)
+            agc_test_split.sys.stdout.flush()
+        finally:
+            agc_test_split.sys.stdout = original_stdout
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original_stdout = agc_test_split.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            agc_test_split.sys.stdout = broken
+            with patch.object(agc_test_split.os, "open", return_value=devnull), \
+                    patch.object(agc_test_split.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                agc_test_split.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(agc_test_split.sys.stdout, broken)
+            agc_test_split.sys.stdout.flush()
+        finally:
+            agc_test_split.sys.stdout = original_stdout
 
 
 if __name__ == "__main__":

@@ -69,7 +69,7 @@ if(CMAKE_TOOLCHAIN_FILE)
 endif()
 if(APPLE)
     string(REPLACE ";" "|" curlBackendArchitectures "${CMAKE_OSX_ARCHITECTURES}")
-    list(APPEND curlBackendOptions -DCMAKE_OSX_ARCHITECTURES:STRING=${curlBackendArchitectures})
+    list(APPEND curlBackendOptions -DCMAKE_OSX_ARCHITECTURES:STRING=${curlBackendArchitectures} -DHAVE_POLL_FINE:BOOL=ON)
 endif()
 
 ExternalProject_Add(anyps5_curl_build

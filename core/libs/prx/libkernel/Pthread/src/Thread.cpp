@@ -1635,7 +1635,8 @@ static void* StartNativeThread(void* opaque) {
 extern "C" {
 
 int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, PthreadEntry entry, void* arg, const char* name) {
-    if (!thread || !entry) throw std::runtime_error("scePthreadCreate: null arg");
+    if (!thread) GuestFault_nid_no_patch(__func__);
+    if (!entry) throw std::runtime_error("scePthreadCreate: null arg");
     Pthread previous = nullptr;
     if (!GuestCopyIn_nid_no_patch(&previous, thread, sizeof(previous)) || !GuestCopyOut_nid_no_patch(thread, &previous, sizeof(previous)))
         return SCE_KERNEL_ERROR_EFAULT;
@@ -1879,6 +1880,7 @@ void APS5_VABI scePthreadExit(void* retval) {
         throw std::runtime_error("scePthreadExit: current thread is not registered");
     auto* self = CurrentGuestState().current;
     CurrentGuestState().exiting = true;
+    TimedWait::RunThreadExitCleanup();
 #ifdef _WIN32
     TimedWait::ReleaseAbandonedWaits();
 #endif

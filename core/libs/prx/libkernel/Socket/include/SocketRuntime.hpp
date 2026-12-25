@@ -1,11 +1,18 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <vector>
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
 
 struct FileStat;
 namespace GuestSockets {
+struct WakerState : std::enable_shared_from_this<WakerState> {
+    std::mutex mutex;
+    std::uintptr_t descriptor = ~std::uintptr_t{0};
+    bool active = true;
+};
 struct Iovec {
     void* base;
     std::size_t length;
@@ -33,8 +40,8 @@ struct Interest {
     int descriptor;
     bool write;
 };
-std::uintptr_t CurrentWaker();
-void Wake(std::uintptr_t waker);
+WakerState* CurrentWaker();
+bool Wake(const std::weak_ptr<WakerState>& waker);
 bool WaitAny(const std::vector<Interest>& interests, std::uint64_t deadlineNanos);
 bool PipeReadState(int descriptor, std::int64_t* data, bool* eof);
 bool PipeWriteState(int descriptor, std::int64_t* data, bool* eof, bool* writable);
@@ -46,3 +53,4 @@ extern "C" bool GuestSocketIsOpen_nid_no_patch(int descriptor);
 extern "C" bool GuestSocketReadGuest_nid_no_patch(void* destination, const void* source, std::size_t bytes);
 extern "C" void GuestSocketConnectStartForTests_nid_no_patch(void (*hook)(int descriptor));
 extern "C" void GuestSocketClosingForTests_nid_no_patch(void (*hook)(int descriptor));
+extern "C" void GuestSocketWaitEnteredForTests_nid_no_patch(void (*hook)());
