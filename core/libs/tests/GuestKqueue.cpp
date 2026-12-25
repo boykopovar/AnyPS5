@@ -2765,6 +2765,31 @@ static void WriterEdges() {
 #endif
 
 #ifndef __APPLE__
+static void RefusedPipeWriterEdges() {
+    const int kq = kqueue_nid_postfix();
+    int pipe[2];
+    Require(pipe_nid_postfix(pipe) == 0 && fcntl_nid_postfix(pipe[1], SetStatusFlags, NonBlocking) == 0);
+    Require(Apply(kq, Change(static_cast<std::uintptr_t>(pipe[1]), EvfiltWrite, EvAdd | EvClear)) == 0);
+    ExpectEvents(kq, 1, "registering a pipe writer");
+    std::string chunk(3000, 'x');
+    const auto size = static_cast<std::int64_t>(chunk.size());
+    std::int64_t queued = 0;
+    for (std::int64_t written = 0; (written = write_nid_postfix(pipe[1], chunk.data(), size)) > 0;) queued += written;
+    for (int retry = 0; retry < 3; ++retry) {
+        Require(*__error_nid_postfix() == GuestEagain);
+        ExpectEvents(kq, 0, "a refused pipe write with nobody reading");
+        Require(write_nid_postfix(pipe[1], chunk.data(), size) == -1);
+    }
+    while (queued > 0) {
+        const auto got = read_nid_postfix(pipe[0], chunk.data(), chunk.size());
+        Require(got > 0);
+        queued -= got;
+    }
+    ExpectEvents(kq, 1, "the reads that followed a refused pipe write");
+    ExpectEvents(kq, 0, "no further read of the pipe");
+    Require(close_nid_postfix(pipe[0]) == 0 && close_nid_postfix(pipe[1]) == 0 && close_nid_postfix(kq) == 0);
+}
+
 static void DirectionEdges() {
     const int kq = kqueue_nid_postfix();
     int pair[2];
@@ -2955,6 +2980,7 @@ int main(int argc, char** argv) {
         PipeEdges();
 #ifndef __APPLE__
         WriterEdges();
+        RefusedPipeWriterEdges();
         DirectionEdges();
 #endif
 #ifdef _WIN32

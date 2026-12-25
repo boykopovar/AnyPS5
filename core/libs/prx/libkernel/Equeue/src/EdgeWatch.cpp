@@ -98,7 +98,6 @@ std::optional<bool> Watch::TakeEdge() {
 
 struct PipeTraffic {
     ArrivalCount arrivals;
-    std::atomic<std::uint64_t> refusedWrites{0};
 };
 
 namespace {
@@ -164,14 +163,14 @@ void RunRaceHook() {
     }
 }
 
-PipeTransfer::PipeTransfer(int descriptor, bool write) : m_descriptor(descriptor), m_write(write), m_traffic(WatchedTraffic(descriptor)) {
-    if (m_traffic && !write) {
+PipeRead::PipeRead(int descriptor) : m_descriptor(descriptor), m_traffic(WatchedTraffic(descriptor)) {
+    if (m_traffic) {
         m_transfer.emplace(m_traffic->arrivals);
     }
 }
 
-void PipeTransfer::Moved(std::size_t requested, std::int64_t moved) {
-    if (m_write ? moved == static_cast<std::int64_t>(requested) : moved <= 0) {
+void PipeRead::Took(std::int64_t bytes) {
+    if (bytes <= 0) {
         return;
     }
     if (!m_traffic) {
@@ -180,15 +179,11 @@ void PipeTransfer::Moved(std::size_t requested, std::int64_t moved) {
     if (!m_traffic) {
         return;
     }
-    if (m_write) {
-        m_traffic->refusedWrites.fetch_add(1);
-        return;
-    }
     RunRaceHook();
     if (!m_transfer) {
         m_transfer.emplace(m_traffic->arrivals);
     }
-    m_transfer->Took(static_cast<std::uint64_t>(moved));
+    m_transfer->Took(static_cast<std::uint64_t>(bytes));
 }
 
 std::shared_ptr<Watch> Watch::Open(std::intptr_t, std::intptr_t guestDescriptor, bool write) {
@@ -229,7 +224,6 @@ GuestSockets::Traffic Watch::Measure() const {
     }
     if (m_writeInterest) {
         traffic.arrived = m_pipe->arrivals.Taken();
-        traffic.refusedSends = m_pipe->refusedWrites.load();
         return traffic;
     }
     traffic.settled = m_pipe->arrivals.Measure([this] {

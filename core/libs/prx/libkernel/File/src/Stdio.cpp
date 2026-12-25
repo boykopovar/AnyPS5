@@ -506,12 +506,13 @@ static std::int64_t NativeTransferBuffer(int descriptor, void* buf, std::size_t 
         errno = EBADF;
         return -1;
     }
-    EdgeWatch::PipeTransfer transfer(descriptor, write);
-    const int result = File::TransferDescriptor(handle, [&] {
-        return write ? ::_write(descriptor, buf, static_cast<unsigned int>(nbytes)) : ::_read(descriptor, buf, static_cast<unsigned int>(nbytes));
-    });
-    transfer.Moved(nbytes, result);
-    if (!write) return result;
+    if (!write) {
+        EdgeWatch::PipeRead read(descriptor);
+        const int result = File::TransferDescriptor(handle, [&] { return ::_read(descriptor, buf, static_cast<unsigned int>(nbytes)); });
+        read.Took(result);
+        return result;
+    }
+    const int result = File::TransferDescriptor(handle, [&] { return ::_write(descriptor, buf, static_cast<unsigned int>(nbytes)); });
     if (result < 0 && (_doserrno == ERROR_NO_DATA || _doserrno == ERROR_BROKEN_PIPE) && ::GetFileType(reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor))) == FILE_TYPE_PIPE) {
         errno = EPIPE;
         File::NoteBrokenPipeWrite();

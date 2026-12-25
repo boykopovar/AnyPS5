@@ -1,7 +1,6 @@
 #ifndef CORE_LIBS_PRX_LIBKERNEL_EQUEUE_EDGEWATCH_HPP
 #define CORE_LIBS_PRX_LIBKERNEL_EQUEUE_EDGEWATCH_HPP
 
-#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -17,17 +16,16 @@ namespace EdgeWatch {
 struct PipeTraffic;
 void RunRaceHook();
 
-class PipeTransfer {
+class PipeRead {
 public:
-    PipeTransfer(int descriptor, bool write);
-    PipeTransfer(const PipeTransfer&) = delete;
-    PipeTransfer& operator=(const PipeTransfer&) = delete;
+    explicit PipeRead(int descriptor);
+    PipeRead(const PipeRead&) = delete;
+    PipeRead& operator=(const PipeRead&) = delete;
 
-    void Moved(std::size_t requested, std::int64_t moved);
+    void Took(std::int64_t bytes);
 
 private:
     int m_descriptor;
-    bool m_write;
     std::shared_ptr<PipeTraffic> m_traffic;
     std::optional<ArrivalCount::Transfer> m_transfer;
 };
