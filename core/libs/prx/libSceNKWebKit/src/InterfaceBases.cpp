@@ -52,6 +52,8 @@ const Vtable<13> BlobRegistryTable = {0, nullptr, {
 
 const Vtable<3> DatabaseProviderTable = {0, nullptr, {Slot(&EmptyDestructor), Slot(&FastDeletingDestructor), PureVirtual()}};
 
+const Vtable<3> FunctionDispatcherTable = {0, nullptr, {Slot(&EmptyDestructor), Slot(&FastDeletingDestructor), PureVirtual()}};
+
 const Vtable<10> HeapAnalyzerTable = {0, nullptr, {
     Slot(&EmptyDestructor), Slot(&GlobalDeletingDestructor),
     PureVirtual(), PureVirtual(), PureVirtual(), PureVirtual(), PureVirtual(), PureVirtual(), PureVirtual(), PureVirtual()}};
@@ -69,10 +71,14 @@ void CopyInstall(InterfaceBase* self, const InterfaceBase* other, const void* co
     Install(self, vtable, function);
 }
 
+void ConstructRefCounted(RefCountedInterfaceBase* self, const void* const* vtable, const char* function) {
+    auto& object = Checked(self, function);
+    object.vptr = vtable;
+    object.refCount = 1;
+}
+
 void ConstructDatabaseProvider(RefCountedInterfaceBase* self) {
-    auto& provider = Checked(self, "WebCore::DatabaseProvider::DatabaseProvider");
-    provider.vptr = DatabaseProviderTable.slots;
-    provider.refCount = 1;
+    ConstructRefCounted(self, DatabaseProviderTable.slots, "WebCore::DatabaseProvider::DatabaseProvider");
 }
 
 }  // namespace
@@ -85,6 +91,10 @@ const void* const* BlobRegistryVtable() {
 
 const void* const* DatabaseProviderVtable() {
     return DatabaseProviderTable.slots;
+}
+
+const void* const* FunctionDispatcherVtable() {
+    return FunctionDispatcherTable.slots;
 }
 
 const void* const* HeapAnalyzerVtable() {
@@ -124,6 +134,14 @@ void APS5_VABI _ZN7WebCore16DatabaseProviderC2Ev(RefCountedInterfaceBase* self) 
 }
 
 void APS5_VABI _ZN7WebCore16DatabaseProviderD0Ev(RefCountedInterfaceBase* self) {
+    FastDeletingDestructor(reinterpret_cast<InterfaceBase*>(self));
+}
+
+void APS5_VABI _ZN3WTF18FunctionDispatcherC2Ev(RefCountedInterfaceBase* self) {
+    ConstructRefCounted(self, FunctionDispatcherTable.slots, __func__);
+}
+
+void APS5_VABI _ZN3WTF18FunctionDispatcherD0Ev(RefCountedInterfaceBase* self) {
     FastDeletingDestructor(reinterpret_cast<InterfaceBase*>(self));
 }
 

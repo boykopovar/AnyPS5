@@ -1,0 +1,46 @@
+# libSceNKWebKit
+
+## add Unknown function info
+
+- [WTF run loops](../../../core/libs/prx/libSceNKWebKit/src/WtfRunLoop.cpp) (libSceNKWebKit) - not compared with a console module. `RunLoop` (144 bytes) and its timers follow RunLoopGeneric.cpp of [613.1.17](https://www.playstation.com/en-us/oss/ps5/webkit/): the timers stand in a sorted vector, `dispatchAfter` returns nothing, `isActive` turns false when a one-shot timer fires, and a repeating timer gets its next time before its callback. In 11.x `RunLoop` has 136 bytes with a tree of timers, and `dispatchAfter` returns the timer through a hidden result pointer. As in both, `stop` does nothing when no loop runs, so a later `run` waits for the next stop, and a nested `run` sleeps although older functions still wait, until something else wakes it. Faults: a null object or empty function, the main run loop before the main thread is initialised, and the first `RunLoop::current` on a garbage-collection thread. Closes when: compared with a console module.
+- [WTF FunctionDispatcher](../../../core/libs/prx/libSceNKWebKit/src/InterfaceBases.cpp) (libSceNKWebKit) - not compared with a console module. The class is reference counted and has 16 bytes, as in [FunctionDispatcher.h](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WTF/wtf/FunctionDispatcher.h) of 613.1.17: the constructor writes the vtable pointer and a count of 1 at offset 8. In 11.x the class has 8 bytes and no count, so a subclass built with those headers that keeps something else at offset 8 gets it overwritten before its own members are built. Faults: a null object. Closes when: compared with a console module.
+
+## remove `_ZN3WTF7RunLoop7currentEv`
+
+## remove `_ZN3WTF7RunLoop4mainEv`
+
+## remove `_ZN3WTF7RunLoop8dispatchEONS_8FunctionIFvvEEE`
+
+## remove `_ZN3WTF7RunLoop13dispatchAfterENS_7SecondsEONS_8FunctionIFvvEEE`
+
+## remove `_ZN3WTF7RunLoop38suspendFunctionDispatchForCurrentCycleEv`
+
+## remove `_ZN3WTF7RunLoop3runEv`
+
+## remove `_ZN3WTF7RunLoop5cycleEj`
+
+## remove `_ZN3WTF7RunLoop4stopEv`
+
+## remove `_ZN3WTF7RunLoop17setWakeUpCallbackEONS_8FunctionIFvvEEE`
+
+## remove `_ZN3WTF7RunLoop9TimerBaseC2ERS0_`
+
+## remove `_ZN3WTF7RunLoop9TimerBaseD1Ev`
+
+## remove `_ZN3WTF7RunLoop9TimerBaseD2Ev`
+
+## remove `_ZN3WTF7RunLoop9TimerBase5startENS_7SecondsEb`
+
+## remove `_ZN3WTF7RunLoop9TimerBase4stopEv`
+
+## remove `_ZNK3WTF7RunLoop9TimerBase8isActiveEv`
+
+## remove `_ZNK3WTF7RunLoop9TimerBase16secondsUntilFireEv`
+
+## remove `_ZN3WTF18FunctionDispatcherC2Ev`
+
+## remove `_ZN3WTF18FunctionDispatcherD0Ev`
+
+## change [WTF main thread and run loop identification]
+
+- [WTF main thread and run loop identification](../../../core/libs/prx/libSceNKWebKit/src/WtfMainThread.cpp) (libSceNKWebKit) - not compared with a console module. `initializeMainThread`, `isMainThread`, `isMainRunLoop` and `isMainThreadOrGCThread` follow the pinned [MainThread.cpp](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WTF/wtf/MainThread.cpp) without `USE(WEB_THREAD)`: the first thread that initialises is the main one for good. 613.1.17 instead asks `pthread_main_np` for the first thread of the process when the platform has it. Creating a WebKit API object initialises too, as in the 2020 source, so a program that creates its first object on another thread than the one that runs the loop makes that thread the main one. Faults: `initializeMainThread` on a garbage-collection thread, which leaves nothing initialised. Closes when: compared with a console module.

@@ -2,6 +2,7 @@
 #include "prx/libSceNKWebKit/include/InterfaceBaseExports.hpp"
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfSystemExports.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/Api.hpp"
 
@@ -78,6 +79,14 @@ static Destructor SlotAt(const void* const* vtable, std::size_t index) {
     return reinterpret_cast<Destructor>(const_cast<void*>(vtable[index]));
 }
 
+static void RequireFreesFastMemory(Destructor destructor) {
+    constexpr int objects = 1000000;
+    constexpr std::size_t allowedGrowth = 16 << 20;
+    const std::size_t before = _ZN3WTF15memoryFootprintEv();
+    for (int index = 0; index < objects; ++index) destructor(_ZN3WTF10fastMallocEm(sizeof(RefCountedInterfaceBase)));
+    Require(_ZN3WTF15memoryFootprintEv() < before + allowedGrowth);
+}
+
 static void TestBlobRegistry() {
     InterfaceBase registry{nullptr};
     _ZN7WebCore12BlobRegistryC2Ev(&registry);
@@ -120,6 +129,7 @@ static void TestDatabaseProvider() {
     heap = static_cast<RefCountedInterfaceBase*>(_ZN3WTF10fastMallocEm(sizeof(RefCountedInterfaceBase)));
     _ZN7WebCore16DatabaseProviderC1Ev(heap);
     SlotAt(heap->vptr, 1)(heap);
+    RequireFreesFastMemory(SlotAt(provider.vptr, 1));
 }
 
 static void TestHeapAnalyzer() {
@@ -143,6 +153,23 @@ static void TestHeapAnalyzer() {
     _ZN3JSC12HeapAnalyzerC2Ev(heap);
     _ZN3JSC12HeapAnalyzerD0Ev(heap);
     Require(guestAllocations.empty());
+}
+
+static void TestFunctionDispatcher() {
+    RefCountedInterfaceBase dispatcher{nullptr, 7};
+    _ZN3WTF18FunctionDispatcherC2Ev(&dispatcher);
+    Require(dispatcher.refCount == 1);
+    const auto* vtable = dispatcher.vptr;
+    Require(vtable == NKWebKit::InterfaceAbi::FunctionDispatcherVtable());
+    RequireHeader(vtable);
+    Require(IsPureVirtual(vtable[2]));
+
+    auto* heap = static_cast<RefCountedInterfaceBase*>(_ZN3WTF10fastMallocEm(sizeof(RefCountedInterfaceBase)));
+    _ZN3WTF18FunctionDispatcherC2Ev(heap);
+    SlotAt(vtable, 0)(heap);
+    SlotAt(vtable, 1)(heap);
+    RequireFreesFastMemory(SlotAt(vtable, 1));
+    RequireFreesFastMemory([](void* object) APS5_VABI { _ZN3WTF18FunctionDispatcherD0Ev(static_cast<RefCountedInterfaceBase*>(object)); });
 }
 
 static void TestMediaRecorderProvider() {
@@ -196,6 +223,7 @@ static void TestRefusals() {
     Require(ThrowsInvalidArgument([] { _ZN7WebCore12BlobRegistryD0Ev(nullptr); }));
     Require(ThrowsInvalidArgument([] { _ZN7WebCore16DatabaseProviderC1Ev(nullptr); }));
     Require(ThrowsInvalidArgument([] { _ZN7WebCore16DatabaseProviderD0Ev(nullptr); }));
+    Require(ThrowsInvalidArgument([] { _ZN3WTF18FunctionDispatcherC2Ev(nullptr); }));
     Require(ThrowsInvalidArgument([] { _ZN3JSC12HeapAnalyzerC2Ev(nullptr); }));
     Require(ThrowsInvalidArgument([] { _ZN3JSC12HeapAnalyzerD1Ev(nullptr); }));
     Require(ThrowsInvalidArgument([&] { _ZN7WebCore21MediaRecorderProviderC1ERKS0_(nullptr, &object); }));
@@ -212,6 +240,7 @@ int main() {
     TestBlobRegistry();
     TestDatabaseProvider();
     TestHeapAnalyzer();
+    TestFunctionDispatcher();
     TestMediaRecorderProvider();
     TestSceneIntegrationClient();
     TestRefusals();
