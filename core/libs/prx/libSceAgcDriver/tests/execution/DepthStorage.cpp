@@ -1,6 +1,6 @@
-#include "prx/libSceAgcDriver/Execution/include/PushChannel.hpp"
 #include "../PortabilitySubset.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PushChannel.hpp"
 #include "prx/libSceAgcDriver/Execution/include/BdaFeatures.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
@@ -225,7 +225,7 @@ void Run(Context context, std::uint8_t* block) {
         return std::any_of(writes.begin(), writes.end(), [&](const AgcDriver::PushProducerWrite& write) { return write.producer != except && write.begin <= address && address < write.end; });
     };
     Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "depth surface was not created");
-    Require(surfaceNotified(nullptr), "binding a depth surface for a draw pushed no notice over its depth plane");
+    Require(surfaceNotified(nullptr), "binding a depth surface for a draw gave no notice over its depth plane");
     Require(DepthSurfaceStorage(context, {}, PlaneResource(address, Format32Float, Side / 2), 0) == nullptr, "a storage view of another extent over the depth memory was taken for the depth surface");
     Require(DepthSurfaceTexture(context, {}, PlaneResource(address, Format32Float, Side / 2), {}) == nullptr, "a sampled view of another extent over the depth memory was taken for the depth surface");
     Require(DepthSurfaceStorage(context, {}, PlaneResource(address, Format8Uint), 0) == nullptr, "an 8-bit storage view of the depth plane was taken for the depth surface");
@@ -244,9 +244,10 @@ void Run(Context context, std::uint8_t* block) {
     const std::array<std::uint32_t, 4> pattern{std::bit_cast<std::uint32_t>(0.75f), std::bit_cast<std::uint32_t>(0.75f), std::bit_cast<std::uint32_t>(0.75f), std::bit_cast<std::uint32_t>(0.75f)};
     const char* refusal = nullptr;
     Require(depth->FillClear(pattern, StorageTexture::WholeImage, refusal), refusal != nullptr ? refusal : "the storage image could not be filled");
-    static_cast<void>(depthNotices.TakeProducerWrites());
+    const auto filled = depthNotices.TakeProducerWrites();
+    Require(std::any_of(filled.begin(), filled.end(), [&](const AgcDriver::PushProducerWrite& write) { return write.producer == depth.get() && write.begin <= address && address < write.end; }), "filling a storage image gave no notice naming the image");
     Require(DepthSurfaceStoreBack(context, *depth), "the depth plane's storage image was not stored back");
-    Require(surfaceNotified(depth.get()), "storing a storage image back into a depth surface pushed no notice naming the surface");
+    Require(surfaceNotified(depth.get()), "storing a storage image back into a depth surface gave no notice naming the surface");
     submit(recorder);
     Require(DepthSurfaceStorage(context, {}, PlaneResource(address, Format32Float), 0) == depth, "the depth plane's storage image was not reused");
     submit(recorder);

@@ -474,6 +474,7 @@ public:
     }
 
     void PushContent() const {
+        if (!PushChannel::Live()) return;
         PushChannel::NoteProducerWrite(target.address, target.address + guardedColorBytes(target), this);
     }
 
@@ -1368,6 +1369,10 @@ std::shared_mutex& guardedMutex() {
     return mutex;
 }
 
+void noteRetired(const GuardedRange& range) {
+    PushChannel::NoteProducerWrite(range.address, range.address + range.bytes, range.active.get());
+}
+
 std::vector<GuardedRange>& guarded() {
     static std::vector<GuardedRange> ranges;
     return ranges;
@@ -1499,11 +1504,15 @@ RetiredGpuOwners retireGuarded(std::uintptr_t address, std::size_t bytes, bool r
             }
             if (replaced && overlaps) {
                 range.active->store(false, std::memory_order_release);
+                noteRetired(range);
                 if (!range.metadataValid) retired.emplace_back(range.address, range.address + range.bytes);
                 return true;
             }
             if (range.address < address || range.address - address > bytes || range.bytes > bytes - (range.address - address)) return false;
-            if (!range.metadataValid) range.active->store(false, std::memory_order_release);
+            if (!range.metadataValid) {
+                range.active->store(false, std::memory_order_release);
+                noteRetired(range);
+            }
             return true;
         });
         const auto stale = std::erase_if(guarded(), [&](const auto& range) {
@@ -2008,7 +2017,6 @@ void NoteMultisampledSingleClear(const GuestTextureResource& resource, const std
         list.push_back({resource.baseAddress, resource.pipeBankXor, resource.width, resource.height, resource.samples, color});
         anySingleClears().store(true, std::memory_order_release);
     }
-    PushChannel::Notify(resource.baseAddress, resource.baseAddress + 1u, PushNotice::Device);
     UpdateResidentImageUnmapObserver_nid_no_patch();
 }
 
@@ -2021,6 +2029,7 @@ bool TakeMultisampledSingleClear(std::span<const std::uint32_t> code, std::span<
     const auto resource = DecodeTextureResource(words);
     if (resource.samples < 2) return false;
     NoteMultisampledSingleClear(resource, clear->color);
+    if (PushChannel::Live()) PushChannel::NoteProducerWrite(resource.baseAddress, resource.baseAddress + SurfaceGuestBytes(resource), nullptr);
     return true;
 }
 
@@ -2829,7 +2838,7 @@ void ClaimMultisampleTargetMemory(std::uint64_t address, std::uint64_t bytes) {
         if (memoryBacked(range) && std::find(retired.begin(), retired.end(), range.active) == retired.end()) retired.push_back(range.active);
     }
     for (const auto& range : guarded()) {
-        if (std::find(retired.begin(), retired.end(), range.active) != retired.end()) PushChannel::Notify(range.address, range.address + range.bytes, PushNotice::Device);
+        if (std::find(retired.begin(), retired.end(), range.active) != retired.end()) noteRetired(range);
     }
     for (const auto& active : retired) active->store(false, std::memory_order_release);
     if (std::erase_if(guarded(), [&](const auto& range) { return std::find(retired.begin(), retired.end(), range.active) != retired.end(); }) != 0u) guardedGeneration().fetch_add(1, std::memory_order_release);
@@ -3020,7 +3029,7 @@ void checkMultisampleColorRead(std::uint64_t address, std::size_t bytes, const c
         retired.push_back(range.active);
     }
     for (const auto& range : guarded()) {
-        if (std::find(retired.begin(), retired.end(), range.active) != retired.end()) PushChannel::Notify(range.address, range.address + range.bytes, PushNotice::Device);
+        if (std::find(retired.begin(), retired.end(), range.active) != retired.end()) noteRetired(range);
     }
     for (const auto& active : retired) active->store(false, std::memory_order_release);
     if (std::erase_if(guarded(), [&](const auto& range) { return std::find(retired.begin(), retired.end(), range.active) != retired.end(); }) != 0) guardedGeneration().fetch_add(1, std::memory_order_release);
@@ -3037,7 +3046,7 @@ void RequireNoMultisampleColorTarget(std::uint64_t address, std::size_t bytes, c
 void RetireMultisampleColorTarget(const std::shared_ptr<std::atomic<bool>>& active) {
     std::unique_lock lock(guardedMutex());
     for (const auto& range : guarded()) {
-        if (range.active == active) PushChannel::Notify(range.address, range.address + range.bytes, PushNotice::Device);
+        if (range.active == active) noteRetired(range);
     }
     active->store(false, std::memory_order_release);
     if (std::erase_if(guarded(), [&](const auto& range) { return range.active == active; }) != 0u) guardedGeneration().fetch_add(1, std::memory_order_release);
@@ -3056,7 +3065,7 @@ void RetireMultisampleColorTargetsOnFmaskWrite(std::uint64_t address, std::size_
     }
     if (retired.empty()) return;
     for (const auto& range : guarded()) {
-        if (std::find(retired.begin(), retired.end(), range.active) != retired.end()) PushChannel::Notify(range.address, range.address + range.bytes, PushNotice::Device);
+        if (std::find(retired.begin(), retired.end(), range.active) != retired.end()) noteRetired(range);
     }
     for (const auto& active : retired) active->store(false, std::memory_order_release);
     std::erase_if(guarded(), [&](const auto& range) {

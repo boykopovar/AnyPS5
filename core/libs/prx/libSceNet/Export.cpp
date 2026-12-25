@@ -2316,7 +2316,6 @@ static int64_t ReceiveStream(int s, void* buf, size_t len, int flags) {
     }
     if (const int wait = wait_for_local_address(s, socket, len == 0, flags)) return wait == RECEIVE_NOTHING ? 0 : fail(wait);
     const GuestArena::HostWrite destination(len == 0 ? nullptr : buf, len);
-    const GuestArena::KernelWrite kernelDestination(len == 0 ? nullptr : buf, len);
     if (!destination.Open()) return fail(NET_EFAULT);
     if (len == 0 && datagram_queue_empty(socket)) return 0;
     const int native_flags = native_message_flags(flags);
@@ -2366,10 +2365,8 @@ static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, 
     const auto addressBytes = returnAddress ?
         std::min<std::uint32_t>(capacity, socket.family == NET_AF_INET ? 16u : 28u) : 0u;
     const GuestArena::HostWrite addressOutput(addressBytes == 0 ? nullptr : from, addressBytes);
-    const GuestArena::KernelWrite kernelAddressOutput(addressBytes == 0 ? nullptr : from, addressBytes);
     if (!addressOutput.Open()) return fail(NET_EFAULT);
     const GuestArena::HostWrite destination(len == 0 ? nullptr : buf, len);
-    const GuestArena::KernelWrite kernelDestination(len == 0 ? nullptr : buf, len);
     if (!destination.Open()) return fail(NET_EFAULT);
     if (len == 0 && datagram_queue_empty(socket)) {
         constexpr std::uint32_t empty = 0;

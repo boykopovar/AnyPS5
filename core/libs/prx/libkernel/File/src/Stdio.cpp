@@ -392,7 +392,6 @@ static int NativeWriteErrno(DWORD error) {
 }
 
 static std::int64_t NativePositionedTransfer(int descriptor, void* buf, std::size_t nbytes, std::int64_t offset, bool write) {
-    const GuestArena::KernelWrite destination(write ? nullptr : buf, write ? 0u : nbytes);
     if (write) {
         if (File::HasFixedSizeWrites(descriptor)) {
             if (!File::LimitSharedMemoryWrite_nid_no_patch(descriptor, nbytes, offset)) return -1;
@@ -506,8 +505,6 @@ static std::int64_t NativeTransferBuffer(int descriptor, void* buf, std::size_t 
         errno = EBADF;
         return -1;
     }
-    std::optional<GuestArena::KernelWrite> destination;
-    if (!write) destination.emplace(buf, nbytes);
     const int result = File::TransferDescriptor(handle, [&] {
         return write ? ::_write(descriptor, buf, static_cast<unsigned int>(nbytes)) : ::_read(descriptor, buf, static_cast<unsigned int>(nbytes));
     });

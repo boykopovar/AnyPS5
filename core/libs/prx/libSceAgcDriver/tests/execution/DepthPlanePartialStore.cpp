@@ -669,13 +669,8 @@ int main(int argc, char** argv) {
         Require(!uploadImage || uploads > 0, "no depth plane load went through the upload image with it forced");
         std::printf("depth plane partial store tests passed (%s, %llu shader passes, %llu direct depth copies, %llu upload image loads)\n", forcedOff ? "buffer path" : passesOff ? "image copies" : "default path", static_cast<unsigned long long>(passes), static_cast<unsigned long long>(direct), static_cast<unsigned long long>(uploads));
         if (argc == 1 && std::getenv("APS5_BINDLESS_IMAGES") == nullptr) {
-            bool installed = true;
-            bool everArmed = true;
-            std::size_t registered = 1;
-            std::size_t quiet = 1;
-            GuestWriteWatch::GuestWriteWatchWriteTrapState_nid_no_patch(&installed, &everArmed, &registered, &quiet);
-            Require(!AgcDriver::PushChannel::EverSubscribed() && !installed && !everArmed && registered == 0u, "depth plane stores with the heap off subscribed to the push channel or armed a write trap");
-            std::puts("depth plane stores with the heap off: nothing subscribed to the push channel, no write trap installed or armed");
+            Require(!AgcDriver::PushChannel::Live(), "depth plane stores with the heap off subscribed to the push channel");
+            std::puts("depth plane stores with the heap off: nothing subscribed to the push channel");
         }
         return 0;
     } catch (const std::exception& error) {

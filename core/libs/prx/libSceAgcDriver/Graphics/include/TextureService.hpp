@@ -93,9 +93,56 @@ public:
     }
 };
 
+template <typename Item>
+class PushBlockIndex {
+public:
+    void Add(std::uint64_t begin, std::uint64_t end, const Item* item) {
+        if (end <= begin) return;
+        for (auto block = begin / PushSubscription::BlockBytes; block <= (end - 1u) / PushSubscription::BlockBytes; ++block) blocks[block].push_back(item);
+    }
+
+    void Remove(std::uint64_t begin, std::uint64_t end, const Item* item) {
+        if (end <= begin) return;
+        for (auto block = begin / PushSubscription::BlockBytes; block <= (end - 1u) / PushSubscription::BlockBytes; ++block) {
+            const auto found = blocks.find(block);
+            if (found == blocks.end()) continue;
+            std::erase(found->second, item);
+            if (found->second.empty()) blocks.erase(found);
+        }
+    }
+
+    template <typename Visit>
+    void ForBlock(std::uint64_t block, Visit&& visit) const {
+        const auto found = blocks.find(block);
+        if (found == blocks.end()) return;
+        for (const auto* item : found->second) visit(*item);
+    }
+
+    template <typename Visit>
+    void ForRange(std::uint64_t begin, std::uint64_t end, Visit&& visit) const {
+        if (end <= begin) return;
+        const auto first = begin / PushSubscription::BlockBytes;
+        const auto last = (end - 1u) / PushSubscription::BlockBytes;
+        if (last - first >= blocks.size()) {
+            for (const auto& [block, items] : blocks) {
+                if (block < first || block > last) continue;
+                for (const auto* item : items) visit(*item);
+            }
+            return;
+        }
+        for (auto block = first; block <= last; ++block) ForBlock(block, visit);
+    }
+
+private:
+    std::unordered_map<std::uint64_t, std::vector<const Item*>> blocks;
+};
+
 class BindlessMemory : public PushPages {
 public:
     virtual bool Read(std::uint64_t address, std::span<std::uint32_t> words) = 0;
+    virtual std::uint64_t Collect(std::uint64_t address, std::size_t bytes) = 0;
+    virtual bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) = 0;
+    virtual bool Watched(std::uint64_t address, std::size_t bytes) = 0;
     virtual std::uint64_t MappingSerial() = 0;
     virtual bool Mapped(std::uint64_t address, std::size_t bytes) = 0;
 };
@@ -387,10 +434,11 @@ private:
     bool takingMisses = false;
     std::unique_ptr<PushSubscription> notices;
     PushBlockIndex<DeviceImageKeys::Key> byBlock;
+    std::multimap<std::uint64_t, std::uint64_t> sweptRanges;
+    std::uint64_t lastSweepBumps = ~std::uint64_t{0};
     std::vector<DeviceImageKeys::Key> dirtyKeys;
     std::uint64_t lateLineAt = 0;
     Counts lateReported;
-    std::array<std::uint64_t, 5> trapReported{};
     std::uint64_t lateMissesReported = 0;
     std::thread worker;
 };

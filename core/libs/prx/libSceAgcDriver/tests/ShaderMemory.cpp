@@ -8870,7 +8870,10 @@ void verifyBindlessTablePushReuse() {
     using namespace ShaderRecompiler;
     static TableTexture textures[2];
     alignas(4096) static TableGuest guest;
-    auto& heap = guest.heap;
+#ifdef _WIN32
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(+[] { return true; });
+#endif
+    const std::span heap(reinterpret_cast<std::array<std::uint32_t, 8>*>(AllocateWatchedTable(65536u)), 2048u);
     std::fill(heap.begin(), heap.end(), std::array<std::uint32_t, 8>{});
     heap[0] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
     heap[1] = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
@@ -8889,6 +8892,9 @@ void verifyBindlessTablePushReuse() {
     const auto heapAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(heap.data()));
     AgcDriver::GuestPushPages pages;
     const bool trapped = pages.Armed(heapAddress, 4u * sizeof(heap[0]));
+#ifdef _WIN32
+    require(trapped, "bindless table push reuse: a heap table in the guest arena was not trapped with private block arming on");
+#endif
     const auto quiet = capture();
     if (!trapped) {
         require(quiet == 0u, "bindless table push reuse: a heap table whose pages are not trapped was reused through the push channel");
@@ -8899,6 +8905,9 @@ void verifyBindlessTablePushReuse() {
     const auto written = capture();
     require(written < quiet, "bindless table push reuse: a capture after a title write to the heap table was reused through the push channel");
     require(capture() == quiet, "bindless table push reuse: the heap table re-read after a title write was not reused through the push channel again");
+#ifdef _WIN32
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
+#endif
 }
 
 void verifyBindlessHeapLowering() {

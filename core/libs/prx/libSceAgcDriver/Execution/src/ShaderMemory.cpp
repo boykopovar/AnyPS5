@@ -1172,7 +1172,7 @@ public:
         const std::lock_guard lock(mutex);
         drain();
         const auto end = address + bytes;
-        static_cast<void>(subscription.HoldAndArm(pages, address, end, false));
+        static_cast<void>(subscription.HoldAndArm(pages, address, end));
         if (subscription.Cover(pages, address, end) != PushCoverage::Trapped) return 0;
         return ++epoch;
     }

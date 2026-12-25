@@ -162,7 +162,6 @@ static bool NativeTransfersInParts(HANDLE handle, std::size_t n, const char* fun
     return false;
 }
 static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
-    const GuestArena::KernelWrite destination(buf, n);
     if (File::IsDirectoryDescriptor(fd)) {
         errno = EISDIR;
         return -1;

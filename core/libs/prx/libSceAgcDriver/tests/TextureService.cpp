@@ -15,7 +15,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
-#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PushChannel.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
@@ -546,13 +545,12 @@ public:
         std::lock_guard lock(mutex);
         return mappedLocked(address, bytes);
     }
-    std::size_t Arm(std::uint64_t address, std::size_t bytes) override {
+    bool Arm(std::uint64_t address, std::size_t bytes) override {
         std::lock_guard lock(mutex);
-        if (!armable || !mappedLocked(address, bytes)) return 0u;
-        std::size_t pages = 0;
-        for (auto page = address / TextureService::PageBytes; page <= (address + bytes - 1u) / TextureService::PageBytes; ++page, ++pages) armed.insert(page);
+        if (!armable || !mappedLocked(address, bytes)) return false;
+        for (auto page = address / TextureService::PageBytes; page <= (address + bytes - 1u) / TextureService::PageBytes; ++page) armed.insert(page);
         ++arms;
-        return pages;
+        return true;
     }
     bool Armed(std::uint64_t address, std::size_t bytes) override {
         std::lock_guard lock(mutex);
@@ -567,7 +565,7 @@ public:
             std::lock_guard lock(mutex);
             for (auto page = address / TextureService::PageBytes; page <= (address + words.size() * 4u - 1u) / TextureService::PageBytes; ++page) fired = armed.erase(page) != 0u || fired;
         }
-        if (fired) AgcDriver::PushChannel::Notify(address & ~(TextureService::PageBytes - 1u), (address + words.size() * 4u + TextureService::PageBytes - 1u) & ~(TextureService::PageBytes - 1u), AgcDriver::PushNotice::Title);
+        if (fired) AgcDriver::PushChannel::Notify(address & ~(TextureService::PageBytes - 1u), (address + words.size() * 4u + TextureService::PageBytes - 1u) & ~(TextureService::PageBytes - 1u), AgcDriver::PushNotice::Store);
         std::memcpy(reinterpret_cast<void*>(address), words.data(), words.size() * 4u);
         return fired;
     }
@@ -1463,7 +1461,6 @@ struct GuestBlock {
         GuestAllocations::Mutation().Remove(memory);
 #ifdef _WIN32
         if (arena) {
-            GuestWriteWatch::GuestWriteWatchDisarmWrites_nid_postfix(reinterpret_cast<std::uintptr_t>(memory), Bytes);
             GuestArena::GuestArenaReset_nid_postfix(memory, Bytes);
             GuestArena::GuestArenaRelease_nid_postfix(memory, Bytes);
         } else {
@@ -2441,14 +2438,9 @@ int flagTests(bool on) {
     Require(device->TextureServiceRunning() == on && device->BindlessImagesEnabled() == on, on ? "APS5_BINDLESS_IMAGES=1 did not start the texture service" : "the texture service runs without APS5_BINDLESS_IMAGES=1");
     device->BindlessPresentWait();
     if (!on) {
-        bool installed = true;
-        bool everArmed = true;
-        std::size_t registered = 1;
-        std::size_t quiet = 1;
-        GuestWriteWatch::GuestWriteWatchWriteTrapState_nid_no_patch(&installed, &everArmed, &registered, &quiet);
-        Require(!AgcDriver::PushChannel::EverSubscribed() && !installed && !everArmed && registered == 0u, "with the heap off, something subscribed to the push channel or armed a write trap");
+        Require(!AgcDriver::PushChannel::Live(), "with the heap off, something subscribed to the push channel");
     }
-    std::cout << "bindless flag " << (on ? "on" : "off") << ": texture service " << (on ? "running" : "absent") << (on ? "" : ", nothing subscribed to the push channel, no write trap installed or armed") << '\n';
+    std::cout << "bindless flag " << (on ? "on" : "off") << ": texture service " << (on ? "running" : "absent") << (on ? "" : ", nothing subscribed to the push channel") << '\n';
     return 0;
 }
 
@@ -3019,7 +3011,7 @@ void lateBindingTests(const Device& device) {
     const auto writeCommits = fixture.resolver->commits.load();
     service.Serve(served, recorder);
     const auto afterWrite = service.Totals();
-    Require(afterWrite.notices[static_cast<std::size_t>(AgcDriver::PushNotice::Title)] - beforeWrite.notices[static_cast<std::size_t>(AgcDriver::PushNotice::Title)] == 1u, "the title write's notice was not drained once");
+    Require(afterWrite.notices[static_cast<std::size_t>(AgcDriver::PushNotice::Store)] - beforeWrite.notices[static_cast<std::size_t>(AgcDriver::PushNotice::Store)] == 1u, "the title write's notice was not drained once");
     Require(afterWrite.reproved - beforeWrite.reproved == perImage && afterWrite.noticesDirtied - beforeWrite.noticesDirtied == perImage, "the title write did not re-prove exactly the entries over its surface: " + std::to_string(afterWrite.reproved - beforeWrite.reproved));
     Require(fixture.resolver->commits.load() - writeCommits == 2u * perImage, "the title write re-resolved entries beyond its surface and the per-use ones");
     Require(fixture.memory->Armed(fixture.resolver->Surface(image), TextureService::PageBytes), "a re-proved entry did not arm its surface again");
@@ -3068,7 +3060,7 @@ void lateBindingTests(const Device& device) {
     Require(afterFollow.reproved - beforeFollow.reproved == 2u * perImage, "a GPU write into another image, or over a snapshot entry, did not re-prove the entries over it: " + std::to_string(afterFollow.reproved - beforeFollow.reproved));
 
     const auto beforeStray = service.Totals();
-    AgcDriver::PushChannel::Notify(fixture.resolver->Surface(DistinctImages) + 4u * AgcDriver::PushSubscription::BlockBytes, fixture.resolver->Surface(DistinctImages) + 5u * AgcDriver::PushSubscription::BlockBytes, AgcDriver::PushNotice::Title);
+    AgcDriver::PushChannel::Notify(fixture.resolver->Surface(DistinctImages) + 4u * AgcDriver::PushSubscription::BlockBytes, fixture.resolver->Surface(DistinctImages) + 5u * AgcDriver::PushSubscription::BlockBytes, AgcDriver::PushNotice::Store);
     service.Serve(served, recorder);
     const auto afterStray = service.Totals();
     Require(afterStray.reproved == beforeStray.reproved && afterStray.noticesDirtied == beforeStray.noticesDirtied, "a notice for memory no entry holds re-proved an entry");

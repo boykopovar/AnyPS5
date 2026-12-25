@@ -1541,7 +1541,7 @@ public:
     }
 
     void NoteHtileClear(VkImageAspectFlags aspects) {
-        PushContent();
+        if (aspects != 0u) PushContent();
         ForgetClear(aspects);
         pendingClear |= aspects;
         if ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) NoteDepthWork();
@@ -1604,9 +1604,10 @@ public:
     }
 
     void PushContent() const {
-        const auto samples = std::max<std::uint64_t>(1u, target.samples);
-        PushChannel::NoteProducerWrite(target.address, target.address + DepthPlaneBytes(target, 4u) * samples, this);
-        if (target.stencilAddress != 0u) PushChannel::NoteProducerWrite(target.stencilAddress, target.stencilAddress + DepthPlaneBytes(target, 1u) * samples, this);
+        if (!PushChannel::Live()) return;
+        const bool d16 = target.format == VK_FORMAT_D16_UNORM || target.format == VK_FORMAT_D16_UNORM_S8_UINT;
+        PushChannel::NoteProducerWrite(target.address, target.address + DepthPlaneBytes(target, d16 ? 2u : 4u), this);
+        if (target.stencilAddress != 0u) PushChannel::NoteProducerWrite(target.stencilAddress, target.stencilAddress + DepthPlaneBytes(target, 1u), this);
     }
 
     void MarkWritten() {
@@ -5240,10 +5241,9 @@ void RequireNoResidentDepthRead_nid_no_patch(std::uint64_t address, std::size_t 
     for (const auto& range : depthGuards()) {
         if (!overlaps(range) || !range.active->load(std::memory_order_acquire)) continue;
         const bool replaced = cause == DepthReadCause::Attachment || cause == DepthReadCause::Write || (cause == DepthReadCause::Reuse && std::ranges::find(tookGuest, range.active) != tookGuest.end());
-        if (replaced || !range.hostEverWritten->load(std::memory_order_acquire)) {
-            range.active->store(false, std::memory_order_release);
-            PushChannel::NoteProducerWrite(range.address, range.address + range.bytes, nullptr);
-        }
+        if (!replaced && range.hostEverWritten->load(std::memory_order_acquire)) continue;
+        range.active->store(false, std::memory_order_release);
+        PushChannel::NoteProducerWrite(range.address, range.address + range.bytes, range.active.get());
     }
     const auto removed = std::erase_if(depthGuards(), [](const auto& range) { return !range.active->load(std::memory_order_acquire); });
     publishDepthGuards(removed != 0);
@@ -5335,7 +5335,7 @@ static std::size_t retireDepthOver(std::uintptr_t address, std::size_t bytes, bo
         if (retired) {
             range.active->store(false, std::memory_order_release);
             range.hostWritten->store(false, std::memory_order_release);
-            PushChannel::NoteProducerWrite(range.address, range.address + range.bytes, nullptr);
+            PushChannel::NoteProducerWrite(range.address, range.address + range.bytes, range.active.get());
         }
     }
     const auto removed = std::erase_if(depthGuards(), [](const auto& range) { return !range.active->load(std::memory_order_acquire); });
@@ -6647,7 +6647,10 @@ bool noteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::siz
     bool completionCandidate = false;
     for (const auto& surface : surfaces()) {
         if (!surface->active->load(std::memory_order_acquire)) continue;
-        if (surface->target.htileAddress != 0u && htileAddress < surface->target.htileAddress + HtileMetadataBytes(surface->target.extent) && surface->target.htileAddress < htileAddress + bytes) surface->expanded = false;
+        if (surface->target.htileAddress != 0u && htileAddress < surface->target.htileAddress + HtileMetadataBytes(surface->target.extent) && surface->target.htileAddress < htileAddress + bytes) {
+            surface->expanded = false;
+            surface->PushContent();
+        }
         if (surface->samplingActive && surface->target.htileAddress == htileAddress) {
             const auto& metadata = surface->sampling.initial[1];
             if (surface->target.stencilAddress != 0u) surface->sampling.Refuse("native multisample depth HTILE mask clear of a stencil surface is not implemented");

@@ -3,7 +3,6 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libc/include/GuestArena.hpp"
-#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "BindlessImageAbi.hpp"
 #include "Recompiler.hpp"
@@ -66,7 +65,7 @@ double Milliseconds(std::uint64_t nanoseconds) {
     return static_cast<double>(nanoseconds) / 1.0e6;
 }
 
-constexpr std::array<const char*, static_cast<std::size_t>(PushNotice::Count)> NoticeKindNames{"title", "host", "cpu", "driver", "device", "release", "mapping", "shared"};
+constexpr std::array<const char*, static_cast<std::size_t>(PushNotice::Count)> NoticeKindNames{"store", "cpu", "driver", "device", "release", "mapping"};
 
 constexpr std::array<const char*, static_cast<std::size_t>(BindlessRefusalKind::Count)> RefusalKindNames{"storage", "msaa", "compare", "unmapped", "no-mode", "sampler", "interface", "border-table", "other"};
 
@@ -1581,11 +1580,10 @@ TextureService::Binding TextureService::classify(const BindlessResolution& resol
     const auto binding = resolution.converted ? Binding::Converted : resolution.follows != nullptr ? Binding::Follows : Binding::Snapshot;
     const auto covered = [&](std::uint64_t address, std::uint64_t bytes) {
         if (bytes == 0u) return true;
-        switch (notices->Cover(*memory, address, address + bytes)) {
-            case PushCoverage::Trapped: return true;
-            case PushCoverage::Swept: swept = true; return true;
-            default: return false;
-        }
+        if (notices->Cover(*memory, address, address + bytes) == PushCoverage::Trapped) return true;
+        if (!memory->Watched(address, static_cast<std::size_t>(bytes))) return false;
+        swept = true;
+        return true;
     };
     if (!covered(resolution.address, resolution.bytes) || !covered(resolution.inputAddress, resolution.inputBytes)) {
         swept = false;
@@ -1597,10 +1595,12 @@ TextureService::Binding TextureService::classify(const BindlessResolution& resol
 void TextureService::armFor(std::uint64_t address, std::uint64_t bytes) {
     if (notices == nullptr || bytes == 0u) return;
     const auto started = std::chrono::steady_clock::now();
-    const auto pages = notices->HoldAndArm(*memory, address, address + bytes, options.sweepWatched);
+    bool armed = false;
+    if (options.sweepWatched && memory->Watched(address, static_cast<std::size_t>(bytes))) notices->Hold(address, address + bytes);
+    else armed = notices->HoldAndArm(*memory, address, address + bytes);
     const auto elapsed = Elapsed(started);
     std::lock_guard lock(mutex);
-    if (pages != 0u) ++totals.armed;
+    if (armed) ++totals.armed;
     totals.armNanoseconds += elapsed;
 }
 
@@ -1610,7 +1610,7 @@ void TextureService::index(const DeviceImageKeys::Key& key, const Entry& entry) 
         if (bytes == 0u) return;
         notices->Hold(begin, begin + bytes);
         byBlock.Add(begin, begin + bytes, &key);
-        if (entry.swept) notices->AddSwept(begin, begin + bytes);
+        if (entry.swept) sweptRanges.emplace(begin, begin + bytes);
     };
     add(entry.resolution.address, entry.resolution.bytes);
     add(entry.resolution.inputAddress, entry.resolution.inputBytes);
@@ -1621,7 +1621,10 @@ void TextureService::unindex(const DeviceImageKeys::Key& key, const Entry& entry
     const auto remove = [&](std::uint64_t begin, std::uint64_t bytes) {
         if (bytes == 0u) return;
         byBlock.Remove(begin, begin + bytes, &key);
-        if (entry.swept && notices != nullptr) notices->RemoveSwept(begin, begin + bytes);
+        if (!entry.swept) return;
+        const auto [first, last] = sweptRanges.equal_range(begin);
+        const auto found = std::find_if(first, last, [&](const auto& range) { return range.second == begin + bytes; });
+        if (found != last) sweptRanges.erase(found);
     };
     remove(entry.resolution.address, entry.resolution.bytes);
     remove(entry.resolution.inputAddress, entry.resolution.inputBytes);
@@ -1761,12 +1764,18 @@ void TextureService::reproveDirty(Recorder& recorder, Lock& lock) {
 }
 
 void TextureService::sweep(Lock& lock) {
-    if (notices == nullptr) return;
-    const auto ranges = notices->SweepDue();
-    if (!ranges.has_value()) return;
+    if (sweptRanges.empty()) return;
+    const auto bumps = GuestMemory::CollectEpochBumps();
+    if (bumps == lastSweepBumps) return;
+    lastSweepBumps = bumps;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    for (const auto& range : sweptRanges) {
+        if (!ranges.empty() && range.first <= ranges.back().second) ranges.back().second = std::max(ranges.back().second, range.second);
+        else ranges.push_back(range);
+    }
     lock.unlock();
     const auto started = std::chrono::steady_clock::now();
-    for (const auto& [begin, end] : *ranges) memory->Collect(begin, static_cast<std::size_t>(end - begin));
+    for (const auto& [begin, end] : ranges) memory->Collect(begin, static_cast<std::size_t>(end - begin));
     const auto elapsed = Elapsed(started);
     lock.lock();
     ++totals.sweeps;
@@ -1775,8 +1784,6 @@ void TextureService::sweep(Lock& lock) {
 
 std::optional<std::string> TextureService::TakeLateBindingLine(std::uint64_t nowNanoseconds) {
     if (!options.lateBinding) return std::nullopt;
-    std::array<std::uint64_t, 5> trap{};
-    GuestWriteWatch::GuestWriteWatchWriteTrapCounts_nid_postfix(&trap[0], &trap[1], &trap[2], &trap[3], &trap[4]);
     const auto ring = table.Totals();
     std::lock_guard lock(mutex);
     if (nowNanoseconds < lateLineAt || nowNanoseconds - lateLineAt < options.lateLinePeriodNanoseconds) return std::nullopt;
@@ -1795,10 +1802,9 @@ std::optional<std::string> TextureService::TakeLateBindingLine(std::uint64_t now
     }
     const auto serves = now.serves - was.serves;
     char text[2048];
-    std::snprintf(text, sizeof(text), "[late-binding] %.1f s: entries follow %llu, converted %llu, snapshot %llu (%llu swept), old path %llu (%llu per-use, %llu in shared views, %llu other); notices %s; dirtied %llu, device writes followed %llu, dirty blocks drained %llu (%llu entries in them unchanged, %llu beside the written pages); re-proved %llu (%.1f ms); old-path checks %llu; arms %llu (%.1f ms), traps fired %llu (%.2f ms in the handler on the writing thread), host-opened pages %llu, armed pages %llu; sweeps %llu (%.1f ms); serve %.1f ms over %llu calls (%.3f ms each, max %.2f ms); presents without a wait %llu, misses repaired a present late %llu",
-        seconds, static_cast<unsigned long long>(now.followEntries), static_cast<unsigned long long>(now.convertedEntries), static_cast<unsigned long long>(now.snapshotEntries), static_cast<unsigned long long>(now.sweptEntries), static_cast<unsigned long long>(now.oldEntries), static_cast<unsigned long long>(now.oldPerUse), static_cast<unsigned long long>(now.oldShared), static_cast<unsigned long long>(now.oldOther), notices.c_str(), delta(now.noticesDirtied, was.noticesDirtied), delta(now.noticesFollowed, was.noticesFollowed), delta(now.dirtyBlocks, was.dirtyBlocks), delta(now.noticesFiltered, was.noticesFiltered), delta(now.noticesBeside, was.noticesBeside), delta(now.reproved, was.reproved), Milliseconds(now.reproveNanoseconds - was.reproveNanoseconds), delta(now.oldChecked, was.oldChecked), delta(now.armed, was.armed), Milliseconds(now.armNanoseconds - was.armNanoseconds), delta(trap[0], trapReported[0]), Milliseconds(trap[1] - std::min(trap[1], trapReported[1])), delta(trap[3], trapReported[3]), static_cast<unsigned long long>(trap[2]), delta(now.sweeps, was.sweeps), Milliseconds(now.sweepNanoseconds - was.sweepNanoseconds), Milliseconds(now.serveNanoseconds - was.serveNanoseconds), static_cast<unsigned long long>(serves), serves == 0u ? 0.0 : Milliseconds(now.serveNanoseconds - was.serveNanoseconds) / static_cast<double>(serves), Milliseconds(now.maxServeNanoseconds), delta(now.unwaitedPresents, was.unwaitedPresents), delta(ring.lateMisses, lateMissesReported));
+    std::snprintf(text, sizeof(text), "[late-binding] %.1f s: entries follow %llu, converted %llu, snapshot %llu (%llu swept), old path %llu (%llu per-use, %llu in shared views, %llu other); notices %s; dirtied %llu, device writes followed %llu, dirty blocks drained %llu (%llu entries in them unchanged, %llu beside the written pages); re-proved %llu (%.1f ms); old-path checks %llu; arms %llu (%.1f ms); sweeps %llu (%.1f ms); serve %.1f ms over %llu calls (%.3f ms each, max %.2f ms); presents without a wait %llu, misses repaired a present late %llu",
+        seconds, static_cast<unsigned long long>(now.followEntries), static_cast<unsigned long long>(now.convertedEntries), static_cast<unsigned long long>(now.snapshotEntries), static_cast<unsigned long long>(now.sweptEntries), static_cast<unsigned long long>(now.oldEntries), static_cast<unsigned long long>(now.oldPerUse), static_cast<unsigned long long>(now.oldShared), static_cast<unsigned long long>(now.oldOther), notices.c_str(), delta(now.noticesDirtied, was.noticesDirtied), delta(now.noticesFollowed, was.noticesFollowed), delta(now.dirtyBlocks, was.dirtyBlocks), delta(now.noticesFiltered, was.noticesFiltered), delta(now.noticesBeside, was.noticesBeside), delta(now.reproved, was.reproved), Milliseconds(now.reproveNanoseconds - was.reproveNanoseconds), delta(now.oldChecked, was.oldChecked), delta(now.armed, was.armed), Milliseconds(now.armNanoseconds - was.armNanoseconds), delta(now.sweeps, was.sweeps), Milliseconds(now.sweepNanoseconds - was.sweepNanoseconds), Milliseconds(now.serveNanoseconds - was.serveNanoseconds), static_cast<unsigned long long>(serves), serves == 0u ? 0.0 : Milliseconds(now.serveNanoseconds - was.serveNanoseconds) / static_cast<double>(serves), Milliseconds(now.maxServeNanoseconds), delta(now.unwaitedPresents, was.unwaitedPresents), delta(ring.lateMisses, lateMissesReported));
     lateReported = now;
-    trapReported = trap;
     lateMissesReported = ring.lateMisses;
     totals.maxServeNanoseconds = 0;
     ++totals.lateLines;

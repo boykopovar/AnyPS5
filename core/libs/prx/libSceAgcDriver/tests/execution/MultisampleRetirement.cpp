@@ -340,7 +340,7 @@ public:
                 Require(MultisampleTargetView(context, target) != VK_NULL_HANDLE, "an idle MSAA target has no view");
             }
             const auto writes = notices.TakeProducerWrites();
-            Require(std::any_of(writes.begin(), writes.end(), [&](const AgcDriver::PushProducerWrite& write) { return write.begin <= target.address && target.address < write.end && write.producer != nullptr; }), "drawing into an MSAA target pushed no notice over its color memory");
+            Require(std::any_of(writes.begin(), writes.end(), [&](const AgcDriver::PushProducerWrite& write) { return write.begin <= target.address && target.address < write.end && write.producer != nullptr; }), "drawing into an MSAA target gave no notice over its color memory");
             Sync();
             block.Unmap();
             if (cycle != 31) block.Map();

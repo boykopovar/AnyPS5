@@ -1,12 +1,10 @@
 #ifndef CORE_LIBS_PRX_LIBC_INCLUDE_GUESTARENA_HPP
 #define CORE_LIBS_PRX_LIBC_INCLUDE_GUESTARENA_HPP
 
-#include "prx/libc/include/GuestWriteWatch.hpp"
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 
 #ifdef _WIN32
 struct _EXCEPTION_POINTERS;
@@ -56,7 +54,6 @@ extern "C" {
 
 bool GuestArenaAvailable_nid_postfix();
 bool GuestArenaContains_nid_postfix(const void* pointer, std::size_t bytes);
-bool GuestArenaHostRegionOverlaps_nid_postfix(std::uintptr_t address, std::size_t bytes);
 void* GuestArenaAllocate_nid_postfix(std::size_t bytes, std::size_t alignment);
 void* GuestArenaAllocateAtOrAbove_nid_postfix(std::uintptr_t hint, std::size_t bytes, std::size_t alignment);
 void* GuestArenaAllocateFromHint_nid_postfix(std::uintptr_t hint, std::size_t bytes, std::size_t alignment);
@@ -92,9 +89,11 @@ bool GuestArenaRecoverWrite_nid_no_patch(_EXCEPTION_POINTERS* exception);
 void GuestArenaPinWritable_nid_postfix(const void* pointer, std::size_t bytes);
 void GuestArenaUnpinWritable_nid_postfix(const void* pointer, std::size_t bytes);
 bool GuestArenaProtection_nid_postfix(std::uintptr_t address, std::uint32_t* protection);
+void GuestArenaOpenWriteNotices_nid_no_patch(std::uintptr_t first, std::uintptr_t end);
 bool GuestArenaCollectWrites_nid_postfix(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear);
 bool GuestArenaCollectArmedWrites_nid_postfix(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear);
 bool GuestArenaCollectFreshWrites_nid_postfix(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear);
+bool GuestArenaHostRegionOverlaps_nid_postfix(std::uintptr_t address, std::size_t bytes);
 std::size_t GuestArenaHostRegions_nid_no_patch(std::uintptr_t* regions, std::size_t capacity);
 bool GuestArenaHostRegionIndexActive_nid_no_patch();
 std::uint64_t GuestArenaCommitGeneration_nid_postfix();
@@ -125,8 +124,6 @@ bool GuestArenaHostStoresOverlap_nid_no_patch(const void* pointer, std::size_t b
 std::uint64_t GuestArenaReplacements_nid_no_patch();
 bool GuestArenaReplacedSince_nid_no_patch(std::uint64_t replacements);
 bool GuestArenaForgetReusableSection_nid_no_patch(void* section);
-bool GuestArenaSharedWritesArmed_nid_no_patch(std::uintptr_t address, std::size_t bytes);
-void GuestArenaSetSharedWriteNotice_nid_no_patch(void (*notice)(std::uintptr_t begin, std::uintptr_t end));
 #else
 void GuestArenaSetSharedBacking_nid_postfix(SharedBackingResolver resolver);
 void GuestArenaSetSharedBackingWriter_nid_no_patch(SharedBackingWriter writer);
@@ -147,6 +144,9 @@ void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes);
 void GuestArenaSetHostWriteHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));
 void GuestArenaSetHostReadHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));
 void GuestArenaSetArmGate_nid_no_patch(bool (*gate)());
+void GuestArenaSetWriteSink_nid_no_patch(void (*sink)(std::uintptr_t begin, std::uintptr_t end) noexcept);
+bool GuestArenaArmWriteNotices_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+bool GuestArenaWriteNoticesArmed_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 void GuestArenaPrepareHostRead_nid_no_patch(const void* pointer, std::size_t bytes);
 std::uint64_t GuestArenaBeginWrite_nid_no_patch(std::uintptr_t address, std::size_t bytes, bool hostWrite, bool* ranged) noexcept;
 void GuestArenaEndWrite_nid_no_patch(std::uint64_t token) noexcept;
@@ -209,22 +209,6 @@ public:
     ~MapperAccess() { GuestArenaEndMapperAccess_nid_no_patch(); }
     MapperAccess(const MapperAccess&) = delete;
     MapperAccess& operator=(const MapperAccess&) = delete;
-};
-
-class KernelWrite {
-public:
-    KernelWrite(void* pointer, std::size_t bytes) : quiet(bytes != 0 ? GuestWriteWatch::GuestWriteWatchBeginQuietWrite_nid_no_patch(pointer, bytes) : -1) {
-        if (quiet == 0) full.emplace(pointer, bytes);
-    }
-    ~KernelWrite() {
-        if (quiet > 0) GuestWriteWatch::GuestWriteWatchEndQuietWrite_nid_no_patch(quiet);
-    }
-    KernelWrite(const KernelWrite&) = delete;
-    KernelWrite& operator=(const KernelWrite&) = delete;
-
-private:
-    int quiet;
-    std::optional<HostWrite> full;
 };
 
 #ifdef _WIN32

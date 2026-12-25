@@ -99,11 +99,11 @@ bool GuestBindlessMemory::Read(std::uint64_t address, std::span<std::uint32_t> w
 }
 
 std::uint64_t GuestBindlessMemory::Collect(std::uint64_t address, std::size_t bytes) {
-    return pages.Collect(address, bytes);
+    return GuestMemory::CollectWrites(address, bytes);
 }
 
 bool GuestBindlessMemory::Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
-    return pages.Unchanged(address, bytes, generation);
+    return generation != 0 && GuestMemory::UnchangedSince(address, bytes, generation);
 }
 
 std::uint64_t GuestBindlessMemory::MappingSerial() {
@@ -114,7 +114,7 @@ bool GuestBindlessMemory::Mapped(std::uint64_t address, std::size_t bytes) {
     return GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes) || !GuestMemory::CommittedRanges(address, bytes).empty();
 }
 
-std::size_t GuestBindlessMemory::Arm(std::uint64_t address, std::size_t bytes) {
+bool GuestBindlessMemory::Arm(std::uint64_t address, std::size_t bytes) {
     return pages.Arm(address, bytes);
 }
 
@@ -123,7 +123,7 @@ bool GuestBindlessMemory::Armed(std::uint64_t address, std::size_t bytes) {
 }
 
 bool GuestBindlessMemory::Watched(std::uint64_t address, std::size_t bytes) {
-    return pages.Watched(address, bytes);
+    return GuestMemory::Watched(address, bytes);
 }
 
 DriverBindlessResolver::DriverBindlessResolver(const Context& context, InterfaceLookup lookup) : context(context), lookup(lookup != nullptr ? std::move(lookup) : InterfaceLookup(&ShaderRecompiler::ResourceMaterializer::FindBindlessInterface)) {

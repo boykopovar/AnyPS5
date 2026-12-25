@@ -1331,7 +1331,6 @@ size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, File
     const auto bytes = size * count;
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(buffer)) throw std::overflow_error("fread: buffer address overflow");
     const GuestArena::HostWrite destination(buffer, bytes);
-    const GuestArena::KernelWrite kernelDestination(buffer, bytes);
     if (!destination.Open()) throw std::runtime_error("fread: buffer is not writable");
     if (stream->IsRandomDevice()) {
         HostEntropy_nid_no_patch(buffer, bytes);

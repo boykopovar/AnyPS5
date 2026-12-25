@@ -610,10 +610,6 @@ bool GuestArenaContains_nid_postfix(const void* pointer, std::size_t bytes) {
     return Arena::Get().Contains(pointer, bytes);
 }
 
-bool GuestArenaHostRegionOverlaps_nid_postfix(std::uintptr_t address, std::size_t bytes) {
-    return Arena::Get().OverlapsHostRegion(address, bytes);
-}
-
 void* GuestArenaAllocate_nid_postfix(std::size_t bytes, std::size_t alignment) {
     return Arena::Get().Allocate(bytes, alignment);
 }
@@ -997,7 +993,6 @@ bool GuestArenaRecoverRead_nid_no_patch(EXCEPTION_POINTERS* exception) {
 }
 
 void GuestArenaSetProtection_nid_postfix(std::uintptr_t address, std::size_t bytes, std::uint32_t protection) {
-    GuestWriteWatch::GuestWriteWatchOpenWriteTraps_nid_postfix(address, bytes);
     WindowsMappings::Get().SetProtection(address, bytes, protection);
     const auto& arena = Arena::Get();
     const auto arenaEnd = arena.Base() + arena.Size();
@@ -1015,14 +1010,6 @@ void GuestArenaSetProtection_nid_postfix(std::uintptr_t address, std::size_t byt
         cursor = stop;
     }
     noteAccess(reinterpret_cast<const void*>(address), bytes);
-}
-
-bool GuestArenaSharedWritesArmed_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
-    return WindowsMappings::Get().NoticeArmed(address, bytes);
-}
-
-void GuestArenaSetSharedWriteNotice_nid_no_patch(void (*notice)(std::uintptr_t begin, std::uintptr_t end)) {
-    WindowsMappings::Get().SetWriteNotice(notice);
 }
 
 bool GuestArenaHandleWrite_nid_postfix(std::uintptr_t address) {
@@ -1044,10 +1031,11 @@ void GuestArenaUnpinWritable_nid_postfix(const void* pointer, std::size_t bytes)
 }
 
 bool GuestArenaProtection_nid_postfix(std::uintptr_t address, std::uint32_t* protection) {
-    if (WindowsMappings::Get().Protection(address, protection)) return true;
-    if (!GuestWriteWatch::GuestWriteWatchWritesArmed_nid_postfix(address, 1)) return false;
-    *protection = (*protection & ~0xffu) | PAGE_READWRITE;
-    return true;
+    return WindowsMappings::Get().Protection(address, protection);
+}
+
+void GuestArenaOpenWriteNotices_nid_no_patch(std::uintptr_t first, std::uintptr_t end) {
+    WindowsMappings::Get().OpenNotices(first, end);
 }
 
 bool GuestArenaCollectWrites_nid_postfix(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear) {
@@ -1060,6 +1048,10 @@ bool GuestArenaCollectArmedWrites_nid_postfix(std::uintptr_t address, std::size_
 
 bool GuestArenaCollectFreshWrites_nid_postfix(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear) {
     return WindowsMappings::Get().Collect(address, bytes, pages, count, clear, WindowsMappings::Collection::Fresh);
+}
+
+bool GuestArenaHostRegionOverlaps_nid_postfix(std::uintptr_t address, std::size_t bytes) {
+    return Arena::Get().OverlapsHostRegion(address, bytes);
 }
 
 std::size_t GuestArenaHostRegions_nid_no_patch(std::uintptr_t* regions, std::size_t capacity) {
@@ -1410,6 +1402,34 @@ void GuestArenaSetArmGate_nid_no_patch(bool (*gate)()) {
     WindowsMappings::SetArmGate(gate);
 #else
     static_cast<void>(gate);
+#endif
+}
+
+void GuestArenaSetWriteSink_nid_no_patch(void (*sink)(std::uintptr_t begin, std::uintptr_t end) noexcept) {
+#ifdef _WIN32
+    WindowsMappings::SetWriteSink(sink);
+#else
+    static_cast<void>(sink);
+#endif
+}
+
+bool GuestArenaArmWriteNotices_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+#ifdef _WIN32
+    return WindowsMappings::Get().ArmNotices(address, bytes);
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    return false;
+#endif
+}
+
+bool GuestArenaWriteNoticesArmed_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+#ifdef _WIN32
+    return WindowsMappings::Get().NoticesArmed(address, bytes);
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    return false;
 #endif
 }
 

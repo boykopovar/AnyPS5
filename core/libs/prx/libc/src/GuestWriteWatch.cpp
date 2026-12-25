@@ -3,7 +3,6 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
@@ -15,7 +14,6 @@
 #include <vector>
 
 #if defined(__linux__)
-#include "prx/libc/include/GuestArena.hpp"
 #include <atomic>
 #include <cerrno>
 #include <csignal>
@@ -633,20 +631,8 @@ private:
     std::atomic_flag _held = ATOMIC_FLAG_INIT;
 };
 
-bool LinuxWriteTrapFault(std::uintptr_t address);
-void LinuxWriteTrapsDrop(std::uintptr_t first, std::uintptr_t last);
-
 class ReadTraps {
 public:
-    template <typename Protect>
-    bool ProtectUntrapped(std::uintptr_t first, std::uintptr_t last, Protect&& protect) {
-        learn(first, last);
-        const std::lock_guard lock(_lock);
-        if (!protectionIs(first, last, PROT_READ | PROT_WRITE)) return false;
-        if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.first < last && first < trap.last; })) return false;
-        return protect();
-    }
-
     static ReadTraps& Get() {
         static auto* traps = new ReadTraps;
         return *traps;
@@ -659,7 +645,6 @@ public:
         eraseProtections(begin, end);
         cut(_unlearned, begin, end);
         _unlearned.emplace(begin, end);
-        LinuxWriteTrapsDrop(pageStart(begin), pageEnd(end));
     }
 
     void Forget(std::uintptr_t begin, std::uintptr_t end) {
@@ -678,7 +663,6 @@ public:
         if (!dropped.empty()) _dropped.fetch_add(1, std::memory_order_release);
         eraseProtections(begin, end);
         cut(_unlearned, begin, end);
-        LinuxWriteTrapsDrop(pageStart(begin), pageEnd(end));
     }
 
     bool SetResolver(void (*resolver)(std::uintptr_t, std::uintptr_t)) {
@@ -728,7 +712,6 @@ public:
         if (::mprotect(reinterpret_cast<void*>(first), last - first, PROT_NONE) != 0) return false;
         _traps.push_back(std::move(trap));
         _trapping.store(true, std::memory_order_release);
-        LinuxWriteTrapsDrop(first, last);
         return true;
     }
 
@@ -794,7 +777,6 @@ public:
             if (unlearnedOverlaps(begin, end)) ++_protects;
             if (::mprotect(reinterpret_cast<void*>(begin), end - begin, protection) != 0) return errno;
             reprotect(pageStart(begin), pageEnd(end), protection);
-            LinuxWriteTrapsDrop(pageStart(begin), pageEnd(end));
             return 0;
         });
     }
@@ -997,7 +979,6 @@ private:
 
     static void fault(int signal, siginfo_t* info, void* context) {
         auto& traps = Get();
-        if (info->si_code > 0 && LinuxWriteTrapFault(reinterpret_cast<std::uintptr_t>(info->si_addr))) return;
         if (info->si_code > 0 && traps.HandleFault(reinterpret_cast<std::uintptr_t>(info->si_addr))) return;
         const auto& previous = signal == SIGBUS ? traps._previousBus : traps._previousSegv;
         if ((previous.sa_flags & SA_SIGINFO) != 0 && previous.sa_sigaction != nullptr) {
@@ -1205,452 +1186,6 @@ private:
 };
 
 const bool g_trapsOpened = (ReadTraps::Get(), true);
-class WriteTraps {
-public:
-    static WriteTraps& Get() {
-        static WriteTraps traps;
-        return traps;
-    }
-
-    bool Available() {
-        std::call_once(_started, [this] { start(); });
-        return _running.load(std::memory_order_acquire);
-    }
-
-    void SetSink(void (*sink)(std::uintptr_t, std::uintptr_t, unsigned)) {
-        _sink.store(sink, std::memory_order_release);
-    }
-
-    int BeginQuiet(std::uintptr_t begin, std::uintptr_t end) {
-        if (end <= begin || _everArmed.load(std::memory_order_seq_cst)) return 0;
-        const auto first = pageStart(begin);
-        for (std::size_t slot = 0; slot < QuietSlots; ++slot) {
-            std::uintptr_t expected = 0;
-            if (!_quietSlots[slot].begin.compare_exchange_strong(expected, first, std::memory_order_seq_cst)) continue;
-            _quietSlots[slot].end.store(pageEnd(end), std::memory_order_seq_cst);
-            if (!_everArmed.load(std::memory_order_seq_cst)) return static_cast<int>(slot) + 1;
-            EndQuiet(static_cast<int>(slot) + 1);
-            return 0;
-        }
-        return 0;
-    }
-
-    void EndQuiet(int slot) {
-        if (slot <= 0 || static_cast<std::size_t>(slot) > QuietSlots) return;
-        _quietSlots[slot - 1].end.store(0, std::memory_order_seq_cst);
-        _quietSlots[slot - 1].begin.store(0, std::memory_order_seq_cst);
-    }
-
-    bool quietOverlaps(std::uintptr_t first, std::uintptr_t last) const {
-        for (const auto& slot : _quietSlots) {
-            const auto begin = slot.begin.load(std::memory_order_seq_cst);
-            if (begin == 0) continue;
-            const auto end = slot.end.load(std::memory_order_seq_cst);
-            if (end == 0 || (begin < last && first < end)) return true;
-        }
-        return false;
-    }
-
-    std::size_t quietHolds() const {
-        std::size_t held = 0;
-        for (const auto& slot : _quietSlots) held += slot.begin.load(std::memory_order_acquire) != 0 ? 1u : 0u;
-        return held;
-    }
-
-    bool Active() const {
-        return _everArmed.load(std::memory_order_acquire);
-    }
-
-    std::size_t Arm(std::uintptr_t begin, std::uintptr_t end) {
-        if (end <= begin) return 0;
-        _everArmed.store(true, std::memory_order_seq_cst);
-        if (!Available()) return 0;
-        const auto first = pageStart(begin);
-        const auto last = pageEnd(end);
-        if (quietOverlaps(first, last)) return 0;
-        if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), last - first) || GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(first, last - first)) return 0;
-        std::size_t armed = 0;
-        static_cast<void>(ReadTraps::Get().ProtectUntrapped(first, last, [&] {
-            const std::lock_guard lock(_lock);
-            reconcile();
-            for (const auto& [hostBegin, hostEnd] : _hostWrites)
-                if (hostBegin < last && first < hostEnd) return false;
-            if (armedLocked(first, last)) {
-                armed = (last - first) / PageBytes;
-                return true;
-            }
-            for (const auto& [gapBegin, gapEnd] : unarmedGaps(first, last)) {
-                if (::mprotect(reinterpret_cast<void*>(gapBegin), gapEnd - gapBegin, PROT_READ) != 0) continue;
-                _armed.emplace(gapBegin, Run{gapEnd, false});
-                const auto pages = (gapEnd - gapBegin) / PageBytes;
-                _pages.fetch_add(pages, std::memory_order_acq_rel);
-                _changes.fetch_add(1, std::memory_order_acq_rel);
-                _rearms.fetch_add(1, std::memory_order_relaxed);
-                armed += pages;
-            }
-            if (armedLocked(first, last)) armed = (last - first) / PageBytes;
-            return true;
-        }));
-        return armed;
-    }
-
-    std::uintptr_t Extent(std::uintptr_t address, std::uintptr_t limit, bool* armed) {
-        const std::lock_guard lock(_lock);
-        reconcile();
-        auto run = _armed.upper_bound(address);
-        if (run != _armed.begin() && std::prev(run)->second.end > address) --run;
-        while (run != _armed.end() && run->second.open) ++run;
-        *armed = run != _armed.end() && run->first <= address;
-        if (!*armed) return run == _armed.end() ? limit : std::min(limit, run->first);
-        auto stop = run->second.end;
-        for (++run; run != _armed.end() && run->first == stop && !run->second.open; ++run) stop = run->second.end;
-        return std::min(limit, stop);
-    }
-
-    std::uint64_t Changes() const {
-        return _changes.load(std::memory_order_acquire);
-    }
-
-    bool Armed(std::uintptr_t begin, std::uintptr_t end) {
-        const std::lock_guard lock(_lock);
-        reconcile();
-        return armedLocked(pageStart(begin), pageEnd(end));
-    }
-
-    void Drop(std::uintptr_t first, std::uintptr_t last) {
-        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> dropped;
-        {
-            const std::lock_guard lock(_lock);
-            reconcile();
-            auto run = _armed.upper_bound(first);
-            if (run != _armed.begin()) --run;
-            while (run != _armed.end() && run->first < last) {
-                const auto runBegin = run->first;
-                const auto [runEnd, wasOpen] = run->second;
-                if (runEnd <= first) {
-                    ++run;
-                    continue;
-                }
-                run = _armed.erase(run);
-                const auto from = std::max(first, runBegin);
-                const auto to = std::min(last, runEnd);
-                if (runBegin < from) _armed.emplace(runBegin, Run{from, wasOpen});
-                if (to < runEnd) run = _armed.emplace(to, Run{runEnd, wasOpen}).first;
-                if (wasOpen) continue;
-                _pages.fetch_sub((to - from) / PageBytes, std::memory_order_relaxed);
-                _changes.fetch_add(1, std::memory_order_acq_rel);
-                dropped.emplace_back(from, to);
-            }
-        }
-        const auto sink = _sink.load(std::memory_order_acquire);
-        for (const auto& [runBegin, runEnd] : dropped) {
-            _hostOpened.fetch_add((runEnd - runBegin) / PageBytes, std::memory_order_relaxed);
-            if (sink != nullptr) sink(runBegin, runEnd, GuestWriteTrapHost);
-        }
-    }
-
-    void Disarm(std::uintptr_t begin, std::uintptr_t end) {
-        if (end <= begin) return;
-        const std::lock_guard lock(_lock);
-        reconcile();
-        static_cast<void>(open(pageStart(begin), pageEnd(end)));
-    }
-
-    void OpenForHost(std::uintptr_t begin, std::uintptr_t end, unsigned reason) {
-        if (end <= begin || _pages.load(std::memory_order_acquire) == 0) return;
-        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> opened;
-        {
-            const std::lock_guard lock(_lock);
-            reconcile();
-            opened = open(pageStart(begin), pageEnd(end));
-        }
-        const auto sink = _sink.load(std::memory_order_acquire);
-        for (const auto& [runBegin, runEnd] : opened) {
-            _hostOpened.fetch_add((runEnd - runBegin) / PageBytes, std::memory_order_relaxed);
-            if (sink != nullptr) sink(runBegin, runEnd, reason);
-        }
-    }
-
-    void BeginHostWrite(std::uintptr_t begin, std::uintptr_t end) {
-        if (end <= begin || !_everArmed.load(std::memory_order_acquire)) return;
-        {
-            const std::lock_guard lock(_lock);
-            _hostWrites.emplace_back(pageStart(begin), pageEnd(end));
-        }
-        OpenForHost(begin, end, GuestWriteTrapHost);
-    }
-
-    void EndHostWrite(std::uintptr_t begin, std::uintptr_t end) {
-        if (end <= begin || !_everArmed.load(std::memory_order_acquire)) return;
-        const std::lock_guard lock(_lock);
-        const auto found = std::find(_hostWrites.begin(), _hostWrites.end(), std::pair{pageStart(begin), pageEnd(end)});
-        if (found != _hostWrites.end()) _hostWrites.erase(found);
-    }
-
-    void State(bool* installed, bool* everArmed, std::size_t* registered, std::size_t* quiet) {
-        if (installed != nullptr) *installed = _running.load(std::memory_order_acquire);
-        if (everArmed != nullptr) *everArmed = _everArmed.load(std::memory_order_acquire);
-        if (quiet != nullptr) *quiet = quietHolds();
-        if (registered != nullptr) {
-            const std::lock_guard lock(_lock);
-            *registered = _hostWrites.size();
-        }
-    }
-
-    void Counts(std::uint64_t* fired, std::uint64_t* nanoseconds, std::uint64_t* pages, std::uint64_t* hostOpened, std::uint64_t* rearms) const {
-        if (fired != nullptr) *fired = _fired.load(std::memory_order_relaxed);
-        if (nanoseconds != nullptr) *nanoseconds = _nanoseconds.load(std::memory_order_relaxed);
-        if (pages != nullptr) *pages = _pages.load(std::memory_order_relaxed);
-        if (hostOpened != nullptr) *hostOpened = _hostOpened.load(std::memory_order_relaxed);
-        if (rearms != nullptr) *rearms = _rearms.load(std::memory_order_relaxed);
-    }
-
-    bool HandleFault(std::uintptr_t address) {
-        if (!_everArmed.load(std::memory_order_acquire)) return false;
-        const KeepErrno keep;
-        const auto page = pageStart(address);
-        const auto started = std::chrono::steady_clock::now();
-        std::uintptr_t first = 0;
-        std::uintptr_t last = 0;
-        {
-            const std::lock_guard lock(_lock);
-            if (faultOpened(page) || recentlyOpened(page)) return true;
-            auto run = _armed.upper_bound(page);
-            if (run == _armed.begin()) return false;
-            --run;
-            if (run->second.end <= page) return false;
-            if (run->second.open) return true;
-            std::atomic<std::uintptr_t>* slot = nullptr;
-            for (auto& candidate : _faulted) {
-                std::uintptr_t expected = 0;
-                if (candidate.compare_exchange_strong(expected, page, std::memory_order_acq_rel)) {
-                    slot = &candidate;
-                    break;
-                }
-            }
-            if (slot != nullptr) {
-                if (::mprotect(reinterpret_cast<void*>(page), PageBytes, PROT_READ | PROT_WRITE) != 0) {
-                    slot->store(0, std::memory_order_release);
-                    return false;
-                }
-                first = page;
-                last = page + PageBytes;
-                _pages.fetch_sub(1, std::memory_order_relaxed);
-            } else {
-                if (::mprotect(reinterpret_cast<void*>(run->first), run->second.end - run->first, PROT_READ | PROT_WRITE) != 0) return false;
-                run->second.open = true;
-                first = run->first;
-                last = run->second.end;
-                _pages.fetch_sub((last - first) / PageBytes, std::memory_order_relaxed);
-            }
-            _changes.fetch_add(1, std::memory_order_acq_rel);
-        }
-        noteRecent(first, last);
-        if (const auto sink = _sink.load(std::memory_order_acquire); sink != nullptr) sink(first, last, GuestWriteTrapTitle);
-        _fired.fetch_add(1, std::memory_order_relaxed);
-        _nanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
-        return true;
-    }
-
-private:
-    struct KeepErrno {
-        int saved = errno;
-        ~KeepErrno() { errno = saved; }
-    };
-
-    struct Run {
-        std::uintptr_t end;
-        bool open;
-    };
-
-    static std::uintptr_t pageStart(std::uintptr_t address) {
-        return address & ~(PageBytes - 1);
-    }
-
-    static std::uintptr_t pageEnd(std::uintptr_t address) {
-        return (address + PageBytes - 1) & ~(PageBytes - 1);
-    }
-
-    bool armedLocked(std::uintptr_t first, std::uintptr_t last) const {
-        auto cursor = first;
-        auto run = _armed.upper_bound(cursor);
-        if (run == _armed.begin()) return false;
-        --run;
-        while (cursor < last) {
-            if (run == _armed.end() || run->first > cursor || run->second.end <= cursor || run->second.open) return false;
-            cursor = run->second.end;
-            ++run;
-        }
-        return true;
-    }
-
-    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> unarmedGaps(std::uintptr_t first, std::uintptr_t last) {
-        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> gaps;
-        auto cursor = first;
-        auto run = _armed.upper_bound(cursor);
-        if (run != _armed.begin()) --run;
-        while (cursor < last) {
-            while (run != _armed.end() && run->second.end <= cursor) ++run;
-            if (run == _armed.end() || run->first >= last) {
-                gaps.emplace_back(cursor, last);
-                break;
-            }
-            if (run->first > cursor) {
-                gaps.emplace_back(cursor, run->first);
-                cursor = run->first;
-            }
-            const auto runEnd = std::min(last, run->second.end);
-            if (run->second.open) {
-                const auto runBegin = run->first;
-                const auto fullEnd = run->second.end;
-                run = _armed.erase(run);
-                if (runBegin < cursor) _armed.emplace(runBegin, Run{cursor, true});
-                if (runEnd < fullEnd) run = _armed.emplace(runEnd, Run{fullEnd, true}).first;
-                gaps.emplace_back(cursor, runEnd);
-            }
-            cursor = runEnd;
-        }
-        return gaps;
-    }
-
-    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> open(std::uintptr_t first, std::uintptr_t last) {
-        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> opened;
-        auto run = _armed.upper_bound(first);
-        if (run != _armed.begin()) --run;
-        while (run != _armed.end() && run->first < last) {
-            const auto runBegin = run->first;
-            const auto [runEnd, wasOpen] = run->second;
-            if (runEnd <= first) {
-                ++run;
-                continue;
-            }
-            run = _armed.erase(run);
-            if (wasOpen) continue;
-            _pages.fetch_sub((runEnd - runBegin) / PageBytes, std::memory_order_relaxed);
-            const auto from = std::max(first, runBegin);
-            const auto to = std::min(last, runEnd);
-            if (runBegin < from) {
-                _armed.emplace(runBegin, Run{from, false});
-                _pages.fetch_add((from - runBegin) / PageBytes, std::memory_order_relaxed);
-            }
-            if (to < runEnd) {
-                run = _armed.emplace(to, Run{runEnd, false}).first;
-                _pages.fetch_add((runEnd - to) / PageBytes, std::memory_order_relaxed);
-            }
-            if (::mprotect(reinterpret_cast<void*>(from), to - from, PROT_READ | PROT_WRITE) != 0) {
-                _armed.emplace(from, Run{to, false});
-                _pages.fetch_add((to - from) / PageBytes, std::memory_order_relaxed);
-                continue;
-            }
-            _changes.fetch_add(1, std::memory_order_acq_rel);
-            noteRecent(from, to);
-            opened.emplace_back(from, to);
-        }
-        return opened;
-    }
-
-    bool faultOpened(std::uintptr_t page) const {
-        for (const auto& slot : _faulted)
-            if (slot.load(std::memory_order_acquire) == page) return true;
-        return false;
-    }
-
-    void noteRecent(std::uintptr_t begin, std::uintptr_t end) {
-        auto& slot = _recent[_recentNext.fetch_add(1, std::memory_order_relaxed) % RecentRanges];
-        slot.end.store(0, std::memory_order_release);
-        slot.begin.store(begin, std::memory_order_release);
-        slot.end.store(end, std::memory_order_release);
-    }
-
-    bool recentlyOpened(std::uintptr_t page) const {
-        for (const auto& slot : _recent) {
-            const auto begin = slot.begin.load(std::memory_order_acquire);
-            const auto end = slot.end.load(std::memory_order_acquire);
-            if (begin <= page && page < end) return true;
-        }
-        return false;
-    }
-
-    void reconcile() {
-        for (auto& slot : _faulted) {
-            const auto page = slot.exchange(0, std::memory_order_acq_rel);
-            if (page == 0) continue;
-            auto run = _armed.upper_bound(page);
-            if (run == _armed.begin()) continue;
-            --run;
-            const auto runBegin = run->first;
-            const auto [runEnd, wasOpen] = run->second;
-            if (runEnd <= page || wasOpen) continue;
-            _armed.erase(run);
-            if (runBegin < page) _armed.emplace(runBegin, Run{page, false});
-            if (page + PageBytes < runEnd) _armed.emplace(page + PageBytes, Run{runEnd, false});
-        }
-    }
-
-    void start() {
-        struct sigaction action{};
-        action.sa_sigaction = &WriteTraps::fault;
-        action.sa_flags = SA_SIGINFO | SA_RESTART;
-        sigemptyset(&action.sa_mask);
-        if (sigaction(SIGSEGV, &action, &_previousSegv) != 0 || sigaction(SIGBUS, &action, &_previousBus) != 0) return;
-        _running.store(true, std::memory_order_release);
-    }
-
-    static void fault(int signal, siginfo_t* info, void* context) {
-        auto& traps = Get();
-        if (info->si_code > 0 && traps.HandleFault(reinterpret_cast<std::uintptr_t>(info->si_addr))) return;
-        const auto& previous = signal == SIGBUS ? traps._previousBus : traps._previousSegv;
-        if ((previous.sa_flags & SA_SIGINFO) != 0 && previous.sa_sigaction != nullptr) {
-            previous.sa_sigaction(signal, info, context);
-            return;
-        }
-        if (previous.sa_handler != SIG_DFL && previous.sa_handler != SIG_IGN && previous.sa_handler != nullptr) {
-            previous.sa_handler(signal);
-            return;
-        }
-        ::signal(signal, SIG_DFL);
-        if (info->si_code <= 0) ::raise(signal);
-    }
-
-    TrapLock _lock;
-    std::map<std::uintptr_t, Run> _armed;
-    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _hostWrites;
-    std::atomic<void (*)(std::uintptr_t, std::uintptr_t, unsigned)> _sink{nullptr};
-    std::atomic<std::uint64_t> _pages{0};
-    std::atomic<std::uint64_t> _changes{0};
-    std::atomic<std::uint64_t> _fired{0};
-    std::atomic<std::uint64_t> _nanoseconds{0};
-    std::atomic<std::uint64_t> _hostOpened{0};
-    std::atomic<std::uint64_t> _rearms{0};
-    std::atomic<bool> _everArmed{false};
-    struct RecentRange {
-        std::atomic<std::uintptr_t> begin{0};
-        std::atomic<std::uintptr_t> end{0};
-    };
-    static constexpr std::size_t RecentRanges = 1024;
-    RecentRange _recent[RecentRanges];
-    std::atomic<std::size_t> _recentNext{0};
-    std::atomic<std::uintptr_t> _faulted[1024]{};
-    struct QuietSlot {
-        std::atomic<std::uintptr_t> begin{0};
-        std::atomic<std::uintptr_t> end{0};
-    };
-    static constexpr std::size_t QuietSlots = 256;
-    QuietSlot _quietSlots[QuietSlots];
-    std::atomic<bool> _running{false};
-    std::once_flag _started;
-    struct sigaction _previousBus {};
-    struct sigaction _previousSegv {};
-};
-
-bool LinuxWriteTrapFault(std::uintptr_t address) {
-    return WriteTraps::Get().HandleFault(address);
-}
-
-void LinuxWriteTrapsDrop(std::uintptr_t first, std::uintptr_t last) {
-    WriteTraps::Get().Drop(first, last);
-}
-
 #elif defined(__APPLE__)
 class Watch {
 public:
@@ -2479,9 +2014,6 @@ const bool g_opened = (Watch::Get(), true);
 #elif defined(APS5_WINDOWS_READ_TRAPS)
 constexpr std::uintptr_t PageBytes = 4096;
 
-void OpenWriteTraps(std::uintptr_t begin, std::uintptr_t end);
-void DropWriteTraps(std::uintptr_t begin, std::uintptr_t end);
-
 class TrapLock {
 public:
     void lock() {
@@ -2558,18 +2090,18 @@ public:
             if (held()) return true;
         }
         if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), last - first) || GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(first, last - first) || GuestArena::WindowsMappings::Get().ProtectsItself(first, last - first)) return false;
-        OpenWriteTraps(first, last);
         Trap trap{begin, end, first, last, 0, 0, std::vector<std::uint8_t>((last - first) / PageBytes, 0)};
         const std::lock_guard lock(_lock);
         if (held()) return true;
         for (const auto& [hostBegin, hostEnd] : _hostWrites)
             if (hostBegin < last && first < hostEnd) return false;
         if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& other) { return other.first < last && first < other.last; })) return false;
+        GuestArena::WindowsMappings::Get().OpenNotices(first, last);
         if (!readWrite(first, last)) return false;
-        const bool taken = protect(first, last, PAGE_NOACCESS);
-        if (!taken) protect(first, last, PAGE_READWRITE);
-        DropWriteTraps(first, last);
-        if (!taken) return false;
+        if (!protect(first, last, PAGE_NOACCESS)) {
+            protect(first, last, PAGE_READWRITE);
+            return false;
+        }
         _traps.push_back(std::move(trap));
         _trapping.store(true, std::memory_order_release);
         return true;
@@ -2993,388 +2525,6 @@ private:
     HANDLE _wake = nullptr;
     std::array<Slot, ResolveSlots> _slots;
 };
-
-class WriteTraps {
-public:
-    static WriteTraps& Get() {
-        static auto* traps = new WriteTraps;
-        return *traps;
-    }
-
-    bool Available() {
-        std::call_once(_started, [this] { _running.store(AddVectoredExceptionHandler(1, &WriteTraps::fault) != nullptr, std::memory_order_release); });
-        return _running.load(std::memory_order_acquire);
-    }
-
-    void SetSink(void (*sink)(std::uintptr_t, std::uintptr_t, unsigned)) {
-        _sink.store(sink, std::memory_order_release);
-    }
-
-    std::size_t Arm(std::uintptr_t begin, std::uintptr_t end) {
-        if (end <= begin) return 0;
-        _everArmed.store(true, std::memory_order_seq_cst);
-        if (!Available()) return 0;
-        const auto first = pageStart(begin);
-        const auto last = pageEnd(end);
-        if (quietOverlaps(first, last)) return 0;
-        if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), last - first) || GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(first, last - first)) return 0;
-        if (GuestArena::WindowsMappings::Get().ProtectsItself(first, last - first))
-            return GuestArena::WindowsMappings::Get().ArmNotice(first, last - first) ? (last - first) / PageBytes : 0;
-        std::size_t armed = 0;
-        _everArmed.store(true, std::memory_order_release);
-        const std::lock_guard lock(_lock);
-        for (const auto& [hostBegin, hostEnd] : _hostWrites)
-            if (hostBegin < last && first < hostEnd) return 0;
-        if (armedLocked(first, last)) {
-            _alreadyArmed.fetch_add(1, std::memory_order_relaxed);
-            return (last - first) / PageBytes;
-        }
-        const auto gaps = unarmedGaps(first, last, armed);
-        const auto hold = GuestArena::WindowsMappings::Get().HoldArming();
-        for (const auto& [gapBegin, gapEnd] : gaps) {
-            for (auto cursor = gapBegin; cursor < gapEnd;) {
-                MEMORY_BASIC_INFORMATION memory{};
-                if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory)) break;
-                const auto stop = std::min<std::uintptr_t>(gapEnd, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
-                DWORD previous = 0;
-                if (memory.State == MEM_COMMIT && memory.Protect == PAGE_READWRITE) {
-                    const auto pages = (stop - cursor) / PageBytes;
-                    _pages.fetch_add(pages, std::memory_order_acq_rel);
-                    if (VirtualProtect(reinterpret_cast<void*>(cursor), stop - cursor, PAGE_READONLY, &previous) && previous != PAGE_READWRITE) {
-                        DWORD restored = 0;
-                        VirtualProtect(reinterpret_cast<void*>(cursor), stop - cursor, previous, &restored);
-                        _pages.fetch_sub(pages, std::memory_order_acq_rel);
-                    } else if (previous == PAGE_READWRITE) {
-                        _armed.emplace(cursor, Run{stop, false});
-                        _changes.fetch_add(1, std::memory_order_acq_rel);
-                        armed += pages;
-                        _rearms.fetch_add(1, std::memory_order_relaxed);
-                    } else {
-                        _pages.fetch_sub(pages, std::memory_order_acq_rel);
-                    }
-                }
-                cursor = stop;
-            }
-        }
-        return armed;
-    }
-
-    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> unarmedGaps(std::uintptr_t first, std::uintptr_t last, std::size_t& kept) {
-        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> gaps;
-        auto cursor = first;
-        auto run = _armed.upper_bound(first);
-        if (run != _armed.begin()) --run;
-        while (run != _armed.end() && run->first < last) {
-            const auto runBegin = run->first;
-            const auto [runEnd, wasOpen] = run->second;
-            if (runEnd <= first) {
-                ++run;
-                continue;
-            }
-            if (wasOpen) {
-                run = _armed.erase(run);
-                if (runBegin < first) _armed.emplace(runBegin, Run{first, true});
-                if (last < runEnd) run = _armed.emplace(last, Run{runEnd, true}).first;
-                continue;
-            }
-            if (cursor < runBegin) gaps.emplace_back(cursor, runBegin);
-            const auto keptEnd = std::min(last, runEnd);
-            if (std::max(cursor, runBegin) < keptEnd) kept += (keptEnd - std::max(cursor, runBegin)) / PageBytes;
-            cursor = std::max(cursor, runEnd);
-            ++run;
-        }
-        if (cursor < last) gaps.emplace_back(cursor, last);
-        return gaps;
-    }
-
-    std::uintptr_t Extent(std::uintptr_t address, std::uintptr_t limit, bool* armed) {
-        const std::lock_guard lock(_lock);
-        auto run = _armed.upper_bound(address);
-        if (run != _armed.begin() && std::prev(run)->second.end > address) --run;
-        while (run != _armed.end() && run->second.open) ++run;
-        *armed = run != _armed.end() && run->first <= address;
-        if (!*armed) return run == _armed.end() ? limit : std::min(limit, run->first);
-        auto stop = run->second.end;
-        for (++run; run != _armed.end() && run->first == stop && !run->second.open; ++run) stop = run->second.end;
-        return std::min(limit, stop);
-    }
-
-    std::uint64_t Changes() const {
-        return _changes.load(std::memory_order_acquire);
-    }
-
-    bool Armed(std::uintptr_t begin, std::uintptr_t end) {
-        const std::lock_guard lock(_lock);
-        return armedLocked(pageStart(begin), pageEnd(end));
-    }
-
-    bool armedLocked(std::uintptr_t first, std::uintptr_t last) const {
-        auto cursor = first;
-        auto run = _armed.upper_bound(cursor);
-        if (run == _armed.begin()) return false;
-        --run;
-        while (cursor < last) {
-            if (run == _armed.end() || run->first > cursor || run->second.end <= cursor || run->second.open) return false;
-            cursor = run->second.end;
-            ++run;
-        }
-        return true;
-    }
-
-    void Drop(std::uintptr_t first, std::uintptr_t last) {
-        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> dropped;
-        {
-            const std::lock_guard lock(_lock);
-            auto run = _armed.upper_bound(first);
-            if (run != _armed.begin()) --run;
-            while (run != _armed.end() && run->first < last) {
-                const auto runBegin = run->first;
-                const auto [runEnd, wasOpen] = run->second;
-                if (runEnd <= first) {
-                    ++run;
-                    continue;
-                }
-                run = _armed.erase(run);
-                const auto from = std::max(first, runBegin);
-                const auto to = std::min(last, runEnd);
-                if (runBegin < from) _armed.emplace(runBegin, Run{from, wasOpen});
-                if (to < runEnd) run = _armed.emplace(to, Run{runEnd, wasOpen}).first;
-                if (wasOpen) continue;
-                _pages.fetch_sub((to - from) / PageBytes, std::memory_order_relaxed);
-                _changes.fetch_add(1, std::memory_order_acq_rel);
-                dropped.emplace_back(from, to);
-            }
-        }
-        const auto sink = _sink.load(std::memory_order_acquire);
-        for (const auto& [runBegin, runEnd] : dropped) {
-            _hostOpened.fetch_add((runEnd - runBegin) / PageBytes, std::memory_order_relaxed);
-            if (sink != nullptr) sink(runBegin, runEnd, GuestWriteTrapHost);
-        }
-    }
-
-    void Disarm(std::uintptr_t begin, std::uintptr_t end) {
-        if (end <= begin) return;
-        const std::lock_guard lock(_lock);
-        static_cast<void>(open(pageStart(begin), pageEnd(end)));
-    }
-
-    void OpenForHost(std::uintptr_t begin, std::uintptr_t end, unsigned reason) {
-        if (end <= begin || _pages.load(std::memory_order_acquire) == 0) return;
-        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> opened;
-        {
-            const std::lock_guard lock(_lock);
-            opened = open(pageStart(begin), pageEnd(end));
-        }
-        const auto sink = _sink.load(std::memory_order_acquire);
-        for (const auto& [runBegin, runEnd] : opened) {
-            _hostOpened.fetch_add((runEnd - runBegin) / PageBytes, std::memory_order_relaxed);
-            if (sink != nullptr) sink(runBegin, runEnd, reason);
-        }
-    }
-
-    int BeginQuiet(std::uintptr_t begin, std::uintptr_t end) {
-        if (end <= begin || _everArmed.load(std::memory_order_seq_cst)) return 0;
-        const auto first = pageStart(begin);
-        for (std::size_t slot = 0; slot < QuietSlots; ++slot) {
-            std::uintptr_t expected = 0;
-            if (!_quietSlots[slot].begin.compare_exchange_strong(expected, first, std::memory_order_seq_cst)) continue;
-            _quietSlots[slot].end.store(pageEnd(end), std::memory_order_seq_cst);
-            if (!_everArmed.load(std::memory_order_seq_cst)) return static_cast<int>(slot) + 1;
-            EndQuiet(static_cast<int>(slot) + 1);
-            return 0;
-        }
-        return 0;
-    }
-
-    void EndQuiet(int slot) {
-        if (slot <= 0 || static_cast<std::size_t>(slot) > QuietSlots) return;
-        _quietSlots[slot - 1].end.store(0, std::memory_order_seq_cst);
-        _quietSlots[slot - 1].begin.store(0, std::memory_order_seq_cst);
-    }
-
-    bool quietOverlaps(std::uintptr_t first, std::uintptr_t last) const {
-        for (const auto& slot : _quietSlots) {
-            const auto begin = slot.begin.load(std::memory_order_seq_cst);
-            if (begin == 0) continue;
-            const auto end = slot.end.load(std::memory_order_seq_cst);
-            if (end == 0 || (begin < last && first < end)) return true;
-        }
-        return false;
-    }
-
-    std::size_t quietHolds() const {
-        std::size_t held = 0;
-        for (const auto& slot : _quietSlots) held += slot.begin.load(std::memory_order_acquire) != 0 ? 1u : 0u;
-        return held;
-    }
-
-    bool Active() const {
-        return _everArmed.load(std::memory_order_acquire);
-    }
-
-    void BeginHostWrite(std::uintptr_t begin, std::uintptr_t end) {
-        if (end <= begin || !_everArmed.load(std::memory_order_acquire)) return;
-        {
-            const std::lock_guard lock(_lock);
-            _hostWrites.emplace_back(pageStart(begin), pageEnd(end));
-        }
-        OpenForHost(begin, end, GuestWriteTrapHost);
-    }
-
-    void EndHostWrite(std::uintptr_t begin, std::uintptr_t end) {
-        if (end <= begin || !_everArmed.load(std::memory_order_acquire)) return;
-        const std::lock_guard lock(_lock);
-        const auto found = std::find(_hostWrites.begin(), _hostWrites.end(), std::pair{pageStart(begin), pageEnd(end)});
-        if (found != _hostWrites.end()) _hostWrites.erase(found);
-    }
-
-    void State(bool* installed, bool* everArmed, std::size_t* registered, std::size_t* quiet) {
-        if (installed != nullptr) *installed = _running.load(std::memory_order_acquire);
-        if (everArmed != nullptr) *everArmed = _everArmed.load(std::memory_order_acquire);
-        if (quiet != nullptr) *quiet = quietHolds();
-        if (registered != nullptr) {
-            const std::lock_guard lock(_lock);
-            *registered = _hostWrites.size();
-        }
-    }
-
-    void Counts(std::uint64_t* fired, std::uint64_t* nanoseconds, std::uint64_t* pages, std::uint64_t* hostOpened, std::uint64_t* rearms) const {
-        if (fired != nullptr) *fired = _fired.load(std::memory_order_relaxed);
-        if (nanoseconds != nullptr) *nanoseconds = _nanoseconds.load(std::memory_order_relaxed);
-        if (pages != nullptr) *pages = _pages.load(std::memory_order_relaxed);
-        if (hostOpened != nullptr) *hostOpened = _hostOpened.load(std::memory_order_relaxed);
-        if (rearms != nullptr) *rearms = _rearms.load(std::memory_order_relaxed);
-    }
-
-private:
-    static constexpr unsigned WritableRetries = 16;
-
-    struct Run {
-        std::uintptr_t end;
-        bool open;
-    };
-
-    static std::uintptr_t pageStart(std::uintptr_t address) {
-        return address & ~(PageBytes - 1);
-    }
-
-    static std::uintptr_t pageEnd(std::uintptr_t address) {
-        return (address + PageBytes - 1) & ~(PageBytes - 1);
-    }
-
-    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> open(std::uintptr_t first, std::uintptr_t last) {
-        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> opened;
-        auto run = _armed.upper_bound(first);
-        if (run != _armed.begin()) --run;
-        while (run != _armed.end() && run->first < last) {
-            const auto runBegin = run->first;
-            const auto [runEnd, wasOpen] = run->second;
-            if (runEnd <= first) {
-                ++run;
-                continue;
-            }
-            run = _armed.erase(run);
-            if (wasOpen) continue;
-            _pages.fetch_sub((runEnd - runBegin) / PageBytes, std::memory_order_relaxed);
-            const auto from = std::max(first, runBegin);
-            const auto to = std::min(last, runEnd);
-            if (runBegin < from) {
-                _armed.emplace(runBegin, Run{from, false});
-                _pages.fetch_add((from - runBegin) / PageBytes, std::memory_order_relaxed);
-            }
-            if (to < runEnd) {
-                run = _armed.emplace(to, Run{runEnd, false}).first;
-                _pages.fetch_add((runEnd - to) / PageBytes, std::memory_order_relaxed);
-            }
-            DWORD previous = 0;
-            if (!VirtualProtect(reinterpret_cast<void*>(from), to - from, PAGE_READWRITE, &previous)) {
-                _armed.emplace(from, Run{to, false});
-                _pages.fetch_add((to - from) / PageBytes, std::memory_order_relaxed);
-                continue;
-            }
-            _changes.fetch_add(1, std::memory_order_acq_rel);
-            opened.emplace_back(from, to);
-        }
-        return opened;
-    }
-
-    bool handle(std::uintptr_t address) {
-        if (!_everArmed.load(std::memory_order_acquire)) return false;
-        const auto page = pageStart(address);
-        if (_pages.load(std::memory_order_acquire) == 0 && writable(page)) return true;
-        const auto started = std::chrono::steady_clock::now();
-        std::uintptr_t first = 0;
-        std::uintptr_t last = 0;
-        {
-            const std::lock_guard lock(_lock);
-            auto run = _armed.upper_bound(page);
-            if (run == _armed.begin()) return writable(page);
-            --run;
-            if (run->second.end <= page || run->second.open) return writable(page);
-            const auto opened = open(page, page + PageBytes);
-            if (opened.empty()) return false;
-            first = opened.front().first;
-            last = opened.front().second;
-        }
-        if (const auto sink = _sink.load(std::memory_order_acquire); sink != nullptr) sink(first, last, GuestWriteTrapTitle);
-        _fired.fetch_add(1, std::memory_order_relaxed);
-        _nanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
-        return true;
-    }
-
-    bool writable(std::uintptr_t page) {
-        thread_local std::uintptr_t retryPage = 0;
-        thread_local std::uint64_t retryChanges = 0;
-        thread_local unsigned retries = 0;
-        const auto changes = _changes.load(std::memory_order_acquire);
-        if (retryPage != page || retryChanges != changes) {
-            retryPage = page;
-            retryChanges = changes;
-            retries = 0;
-        }
-        if (++retries > WritableRetries) return false;
-        MEMORY_BASIC_INFORMATION memory{};
-        return VirtualQuery(reinterpret_cast<const void*>(page), &memory, sizeof(memory)) == sizeof(memory) && memory.State == MEM_COMMIT && (memory.Protect == PAGE_READWRITE || memory.Protect == PAGE_EXECUTE_READWRITE);
-    }
-
-    static LONG CALLBACK fault(EXCEPTION_POINTERS* info) {
-        const auto* record = info->ExceptionRecord;
-        if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2 || record->ExceptionInformation[0] != 1) return EXCEPTION_CONTINUE_SEARCH;
-        const DWORD saved = GetLastError();
-        const bool handled = Get().handle(static_cast<std::uintptr_t>(record->ExceptionInformation[1]));
-        SetLastError(saved);
-        return handled ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
-    }
-
-    TrapLock _lock;
-    std::map<std::uintptr_t, Run> _armed;
-    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _hostWrites;
-    std::atomic<void (*)(std::uintptr_t, std::uintptr_t, unsigned)> _sink{nullptr};
-    std::atomic<std::uint64_t> _pages{0};
-    std::atomic<std::uint64_t> _changes{0};
-    std::atomic<std::uint64_t> _fired{0};
-    std::atomic<std::uint64_t> _nanoseconds{0};
-    std::atomic<std::uint64_t> _hostOpened{0};
-    std::atomic<std::uint64_t> _rearms{0};
-    std::atomic<std::uint64_t> _alreadyArmed{0};
-    std::atomic<bool> _everArmed{false};
-    struct QuietSlot {
-        std::atomic<std::uintptr_t> begin{0};
-        std::atomic<std::uintptr_t> end{0};
-    };
-    static constexpr std::size_t QuietSlots = 256;
-    QuietSlot _quietSlots[QuietSlots];
-    std::once_flag _started;
-    std::atomic<bool> _running{false};
-};
-
-void OpenWriteTraps(std::uintptr_t begin, std::uintptr_t end) {
-    WriteTraps::Get().OpenForHost(begin, end, GuestWriteTrapHost);
-}
-
-void DropWriteTraps(std::uintptr_t begin, std::uintptr_t end) {
-    WriteTraps::Get().Drop(begin, end);
-}
 #endif
 
 }
@@ -3528,9 +2678,6 @@ void GuestWriteWatchBeginHostWrite_nid_postfix(const void* pointer, std::size_t 
 #elif defined(APS5_LINUX_READ_TRAPS) || defined(APS5_WINDOWS_READ_TRAPS)
     const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
     ReadTraps::Get().BeginHostWrite(begin, begin + bytes);
-#if defined(APS5_WINDOWS_READ_TRAPS) || defined(APS5_LINUX_READ_TRAPS)
-    WriteTraps::Get().BeginHostWrite(begin, begin + bytes);
-#endif
 #else
     static_cast<void>(pointer);
     static_cast<void>(bytes);
@@ -3555,9 +2702,6 @@ void GuestWriteWatchEndHostWrite_nid_postfix(const void* pointer, std::size_t by
 #elif defined(APS5_LINUX_READ_TRAPS) || defined(APS5_WINDOWS_READ_TRAPS)
     const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
     ReadTraps::Get().EndHostWrite(begin, begin + bytes);
-#if defined(APS5_WINDOWS_READ_TRAPS) || defined(APS5_LINUX_READ_TRAPS)
-    WriteTraps::Get().EndHostWrite(begin, begin + bytes);
-#endif
 #else
     static_cast<void>(pointer);
     static_cast<void>(bytes);
@@ -3777,126 +2921,6 @@ bool GuestWriteWatchAwaitsReadTrap_nid_postfix(std::uint64_t thread) {
 #else
     static_cast<void>(thread);
     return false;
-#endif
-}
-
-
-bool GuestWriteWatchWriteTrapsAvailable_nid_postfix() {
-#if defined(APS5_WINDOWS_READ_TRAPS) || defined(APS5_LINUX_READ_TRAPS)
-    return WriteTraps::Get().Available();
-#else
-    return false;
-#endif
-}
-
-std::size_t GuestWriteWatchArmWrites_nid_postfix(std::uintptr_t address, std::size_t bytes) {
-#if defined(APS5_WINDOWS_READ_TRAPS) || defined(APS5_LINUX_READ_TRAPS)
-    return bytes != 0 && address + bytes > address ? WriteTraps::Get().Arm(address, address + bytes) : 0u;
-#else
-    static_cast<void>(address);
-    static_cast<void>(bytes);
-    return 0u;
-#endif
-}
-
-bool GuestWriteWatchWritesArmed_nid_postfix(std::uintptr_t address, std::size_t bytes) {
-#if defined(APS5_WINDOWS_READ_TRAPS) || defined(APS5_LINUX_READ_TRAPS)
-    return bytes != 0 && address + bytes > address && WriteTraps::Get().Active() && WriteTraps::Get().Armed(address, address + bytes);
-#else
-    static_cast<void>(address);
-    static_cast<void>(bytes);
-    return false;
-#endif
-}
-
-std::uint64_t GuestWriteWatchWriteTrapChanges_nid_no_patch() {
-#if defined(APS5_WINDOWS_READ_TRAPS) || defined(APS5_LINUX_READ_TRAPS)
-    return WriteTraps::Get().Changes();
-#else
-    return 0;
-#endif
-}
-
-std::uintptr_t GuestWriteWatchWriteTrapExtent_nid_no_patch(std::uintptr_t address, std::uintptr_t limit, bool* armed) {
-    *armed = false;
-#if defined(APS5_WINDOWS_READ_TRAPS) || defined(APS5_LINUX_READ_TRAPS)
-    return address < limit && WriteTraps::Get().Active() ? WriteTraps::Get().Extent(address, limit, armed) : limit;
-#else
-    static_cast<void>(address);
-    return limit;
-#endif
-}
-
-void GuestWriteWatchDisarmWrites_nid_postfix(std::uintptr_t address, std::size_t bytes) {
-#if defined(APS5_WINDOWS_READ_TRAPS) || defined(APS5_LINUX_READ_TRAPS)
-    if (bytes != 0 && address + bytes > address) WriteTraps::Get().Disarm(address, address + bytes);
-#else
-    static_cast<void>(address);
-    static_cast<void>(bytes);
-#endif
-}
-
-void GuestWriteWatchOpenWriteTraps_nid_postfix(std::uintptr_t address, std::size_t bytes) {
-#if defined(APS5_WINDOWS_READ_TRAPS) || defined(APS5_LINUX_READ_TRAPS)
-    if (bytes != 0 && address + bytes > address) WriteTraps::Get().OpenForHost(address, address + bytes, GuestWriteTrapHost);
-#else
-    static_cast<void>(address);
-    static_cast<void>(bytes);
-#endif
-}
-
-void GuestWriteWatchSetWriteTrapSink_nid_postfix(void (*sink)(std::uintptr_t begin, std::uintptr_t end, unsigned reason)) {
-#if defined(APS5_WINDOWS_READ_TRAPS) || defined(APS5_LINUX_READ_TRAPS)
-    WriteTraps::Get().SetSink(sink);
-#else
-    static_cast<void>(sink);
-#endif
-}
-
-bool GuestWriteWatchWriteTrapsActive_nid_no_patch() {
-#if defined(APS5_WINDOWS_READ_TRAPS) || defined(APS5_LINUX_READ_TRAPS)
-    return WriteTraps::Get().Active();
-#else
-    return false;
-#endif
-}
-
-int GuestWriteWatchBeginQuietWrite_nid_no_patch(const void* pointer, std::size_t bytes) {
-#if defined(APS5_WINDOWS_READ_TRAPS) || defined(APS5_LINUX_READ_TRAPS)
-    const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
-    return WriteTraps::Get().BeginQuiet(begin, begin + bytes);
-#else
-    static_cast<void>(pointer);
-    static_cast<void>(bytes);
-    return -1;
-#endif
-}
-
-void GuestWriteWatchEndQuietWrite_nid_no_patch(int slot) {
-#if defined(APS5_WINDOWS_READ_TRAPS) || defined(APS5_LINUX_READ_TRAPS)
-    WriteTraps::Get().EndQuiet(slot);
-#else
-    static_cast<void>(slot);
-#endif
-}
-
-void GuestWriteWatchWriteTrapState_nid_no_patch(bool* installed, bool* everArmed, std::size_t* registered, std::size_t* quiet) {
-#if defined(APS5_WINDOWS_READ_TRAPS) || defined(APS5_LINUX_READ_TRAPS)
-    WriteTraps::Get().State(installed, everArmed, registered, quiet);
-#else
-    if (installed != nullptr) *installed = false;
-    if (everArmed != nullptr) *everArmed = false;
-    if (registered != nullptr) *registered = 0;
-    if (quiet != nullptr) *quiet = 0;
-#endif
-}
-
-void GuestWriteWatchWriteTrapCounts_nid_postfix(std::uint64_t* fired, std::uint64_t* nanoseconds, std::uint64_t* armedPages, std::uint64_t* hostOpened, std::uint64_t* rearms) {
-#if defined(APS5_WINDOWS_READ_TRAPS) || defined(APS5_LINUX_READ_TRAPS)
-    WriteTraps::Get().Counts(fired, nanoseconds, armedPages, hostOpened, rearms);
-#else
-    for (auto* value : {fired, nanoseconds, armedPages, hostOpened, rearms})
-        if (value != nullptr) *value = 0;
 #endif
 }
 

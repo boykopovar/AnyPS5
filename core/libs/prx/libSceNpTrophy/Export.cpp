@@ -249,7 +249,6 @@ int CopyIcon(const Context& context, const std::optional<TrpEntry>& entry, void*
     std::ifstream file(context.package, std::ios::binary);
     file.seekg(static_cast<std::streamoff>(entry->offset));
     const GuestArena::HostWrite destination(buffer, entry->size);
-    const GuestArena::KernelWrite kernelDestination(buffer, entry->size);
     if (!destination.Open()) throw std::runtime_error("sceNpTrophy: the icon buffer is not writable");
     if (!file.read(static_cast<char*>(buffer), static_cast<std::streamsize>(entry->size))) return NP_TROPHY_ERROR_INVALID_TRP_FILE_FORMAT;
     const bool copied = GuestCopyOut_nid_no_patch(size, &iconSize, sizeof(iconSize));
