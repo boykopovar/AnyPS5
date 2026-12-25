@@ -418,7 +418,7 @@ int APS5_VABI sceVideoOutSubmitFlip(int handle, int index, int flipMode, int64_t
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
     }
     // Every mode is presented at the next vsync; HSYNC/WINDOW variants only change tearing behaviour.
-    if (flipMode < VIDEO_OUT_FLIP_MODE_VSYNC || flipMode > 6) {
+    if (!ValidVideoOutFlipMode(flipMode)) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_VALUE");
     }
     if (index < VIDEO_OUT_BUFFER_INDEX_BLACK || index >= VIDEO_OUT_BUFFER_NUM_MAX) {
@@ -429,6 +429,7 @@ int APS5_VABI sceVideoOutSubmitFlip(int handle, int index, int flipMode, int64_t
     if (cfg->closing) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
     }
+    if (!cfg->FlipModeMatchesLink(flipMode)) return VIDEO_OUT_ERROR_INVALID_FLIP_MODE;
     const bool special = (index == VIDEO_OUT_BUFFER_INDEX_BLANK || index == VIDEO_OUT_BUFFER_INDEX_BLACK);
     if (!special && !cfg->buffers[index].Occupied()) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_INDEX");

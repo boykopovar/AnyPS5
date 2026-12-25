@@ -45,6 +45,7 @@ struct ConversionInput {
     std::vector<GuestModuleInput> Modules;
     std::vector<std::filesystem::path> RuntimeDirectories;
     std::optional<std::vector<std::uint8_t>> Icon;
+    std::vector<std::string> UnavailableModules;
 };
 
 struct ConversionOutput {

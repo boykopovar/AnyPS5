@@ -97,7 +97,7 @@ struct DrawInputCopy {
     std::size_t from = 0;
     std::size_t guestBytes = 0;
     std::uint64_t generation = 0;
-    std::uint64_t registryGeneration = 0;
+    std::uint64_t forgetSerial = 0;
     Recorder::OwnedDrawInputProof owned;
 };
 DrawInputCopy CopyDrawInput(const Context& context, Recorder* recorder, std::uint64_t address, std::size_t bytes, std::size_t alignment, Recorder::SnapshotUse use, std::size_t from = 0, bool hostOnly = false, std::size_t growLimit = 0, std::size_t bindingBytes = 0);
@@ -119,6 +119,7 @@ struct InPlaceIndices {
 };
 InPlaceIndices InPlaceIndexRange(Recorder& recorder, std::uint64_t address, std::size_t bytes, std::uint32_t indexSize, bool skipRestart);
 
+void CheckBufferAliases(const ShaderResources& resources, std::span<const CompiledShader> shaders, const ColorTarget& target, std::uint64_t indexAddress, std::uint64_t indexBytes);
 std::array<std::uint32_t, 4> MeshIndexBufferDescriptor(const Pm4::DrawParameters& draw);
 
 struct MeshArguments {
@@ -159,6 +160,11 @@ MeshArguments ResolveMeshArguments(const Pm4::DrawArguments& record, const MeshA
 // resource cache and kept by the batch).
 enum class DrawRecipeMiss : std::uint8_t { None, NotRecordable, TargetGone, TemplateGone, ObjectsGone, Proof, Buffers, RecorderLost, Count };
 const char* DrawRecipeMissName(DrawRecipeMiss miss);
+
+enum class DrawRecipeSkip : std::uint8_t { Built, NoOutput, StencilReplay, QuadList, ProxiedTarget, Disabled, Uncacheable, Waited, Indirect, NotReusable, ReorderedSamples, DepthAnchor, MaskedDepth, Multisampled, Count };
+constexpr std::size_t DrawRecipeSkipCount = static_cast<std::size_t>(DrawRecipeSkip::Count);
+const char* DrawRecipeSkipName(DrawRecipeSkip skip);
+std::array<std::uint64_t, DrawRecipeSkipCount> DrawRecipeSkips();
 struct DrawRecipeOutcome {
     bool recorded = false;
     DrawRecipeMiss miss = DrawRecipeMiss::None;

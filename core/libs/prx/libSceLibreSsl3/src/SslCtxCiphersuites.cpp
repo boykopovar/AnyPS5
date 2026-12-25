@@ -65,7 +65,7 @@ bool ReadGuestText(const char* text, std::string& copied, const char* caller) {
 bool ParentContext(const LibreSsl3SslCtx* context, const char* caller) {
     const void* method = nullptr;
     const int savedErrno = errno;
-    const bool read = GuestCopyIn_nid_no_patch(&method, &context->method, sizeof(method));
+    const bool read = GuestCopyIn_nid_no_patch(&method, reinterpret_cast<const unsigned char*>(context) + offsetof(LibreSsl3SslCtx, method), sizeof(method));
     errno = savedErrno;
     if (!read) GuestFault_nid_no_patch(caller);
     return method == TLS_client_method_nid_postfix() || method == SSLv23_server_method_nid_postfix() ||
