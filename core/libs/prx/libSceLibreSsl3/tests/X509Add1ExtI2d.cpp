@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl/include/OcspResponse.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 
 #include <array>
@@ -99,6 +100,9 @@ constexpr int OcspArchiveCutoffNid = 370;
 constexpr int HoldInstructionCodeNid = 430;
 constexpr int InhibitAnyPolicyNid = 748;
 constexpr int SubjectAltNameNid = 85;
+constexpr int PrivateKeyUsagePeriodNid = 84;
+constexpr int BasicConstraintsNid = 87;
+constexpr int ExtendedKeyUsageNid = 126;
 constexpr int UndefinedNid = 0;
 constexpr int UnregisteredExtensionNid = 30000;
 
@@ -273,6 +277,95 @@ void CheckObject() {
 
     Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, HoldInstructionCodeNid, &object, 1, DefaultFlag) == 1);
     Require(ValueBytes(ExtensionAt(certificate, 0)) == Expected({0x06, 0x03, 0x55, 0x1D, 0x13}));
+}
+
+void CheckBasicConstraints() {
+    Certificate certificate;
+    LibreSslBasicConstraints absent{-1, nullptr};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, BasicConstraintsNid, &absent, 1, DefaultFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 0)) == Expected({0x30, 0x00}));
+
+    LibreSslBasicConstraints ca{1, nullptr};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, BasicConstraintsNid, &ca, 0, AppendFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 1)) == Expected({0x30, 0x03, 0x01, 0x01, 0x01}));
+
+    const unsigned char pathBytes[] = {0x03};
+    Asn1String path = StringValue(2, pathBytes, 1);
+    LibreSslBasicConstraints both{0, &path};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, BasicConstraintsNid, &both, 0, AppendFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 2)) == Expected({0x30, 0x03, 0x02, 0x01, 0x03}));
+
+    const unsigned char zeroBytes[] = {0x00};
+    Asn1String zero = StringValue(2, zeroBytes, 1);
+    LibreSslBasicConstraints pathOnly{-1, &zero};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, BasicConstraintsNid, &pathOnly, 0, AppendFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 3)) == Expected({0x30, 0x03, 0x02, 0x01, 0x00}));
+
+    LibreSslBasicConstraints decodedTrue{0xff, nullptr};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, BasicConstraintsNid, &decodedTrue, 0, AppendFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 4)) == Expected({0x30, 0x03, 0x01, 0x01, 0xff}));
+    LibreSslBasicConstraints notCa{0, nullptr};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, BasicConstraintsNid, &notCa, 0, AppendFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 5)) == Expected({0x30, 0x00}));
+
+    ClearErrors();
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, BasicConstraintsNid, nullptr, 0, AppendFlag) == 0);
+    Require(ERR_get_error_nid_postfix() == ErrorCode(144));
+    Require(ERR_get_error_nid_postfix() == 0);
+}
+
+void CheckPrivateKeyUsagePeriod() {
+    Certificate certificate;
+    const char before[] = "20260101000000Z";
+    const char after[] = "20270101000000Z";
+    Asn1String notBefore = StringValue(24, reinterpret_cast<const unsigned char*>(before), sizeof(before) - 1);
+    Asn1String notAfter = StringValue(24, reinterpret_cast<const unsigned char*>(after), sizeof(after) - 1);
+    LibreSslPrivateKeyUsagePeriod period{&notBefore, &notAfter};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, PrivateKeyUsagePeriodNid, &period, 0, DefaultFlag) == 1);
+    std::vector<unsigned char> expected{0x30, 0x22, 0x80, 0x0f};
+    expected.insert(expected.end(), before, before + sizeof(before) - 1);
+    expected.push_back(0x81);
+    expected.push_back(0x0f);
+    expected.insert(expected.end(), after, after + sizeof(after) - 1);
+    Require(ValueBytes(ExtensionAt(certificate, 0)) == expected);
+
+    LibreSslPrivateKeyUsagePeriod empty{nullptr, nullptr};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, PrivateKeyUsagePeriodNid, &empty, 0, AppendFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 1)) == Expected({0x30, 0x00}));
+
+    LibreSslPrivateKeyUsagePeriod afterOnly{nullptr, &notAfter};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, PrivateKeyUsagePeriodNid, &afterOnly, 0, AppendFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 2)) == Expected({0x30, 0x11, 0x81, 0x0f, '2', '0', '2', '7', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z'}));
+
+    ClearErrors();
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, PrivateKeyUsagePeriodNid, nullptr, 0, AppendFlag) == 0);
+    Require(ERR_get_error_nid_postfix() == ErrorCode(144));
+    Require(ERR_get_error_nid_postfix() == 0);
+}
+
+void CheckExtendedKeyUsage() {
+    Certificate certificate;
+    const unsigned char serverAuth[] = {0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01};
+    const unsigned char clientAuth[] = {0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02};
+    LibreSslAsn1Object server{nullptr, nullptr, 0, sizeof(serverAuth), const_cast<unsigned char*>(serverAuth), 0};
+    LibreSslAsn1Object client{nullptr, nullptr, 0, sizeof(clientAuth), const_cast<unsigned char*>(clientAuth), 0};
+    void* elements[] = {&server, &client};
+    LibreSslStack usages{2, reinterpret_cast<char**>(elements), 0, 2, nullptr};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, ExtendedKeyUsageNid, &usages, 0, DefaultFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 0)) == Expected({0x30, 0x14, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02}));
+
+    LibreSslStack empty{0, nullptr, 0, 0, nullptr};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, ExtendedKeyUsageNid, &empty, 0, AppendFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 1)) == Expected({0x30, 0x00}));
+
+    LibreSslStack invalid{1, nullptr, 30, 1, nullptr};
+    RequireInvalidArgument([&] {
+        X509_add1_ext_i2d_nid_postfix(&certificate.x509, ExtendedKeyUsageNid, &invalid, 0, AppendFlag);
+    });
+    ClearErrors();
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, ExtendedKeyUsageNid, nullptr, 0, AppendFlag) == 0);
+    Require(ERR_get_error_nid_postfix() == ErrorCode(144));
+    Require(ERR_get_error_nid_postfix() == 0);
 }
 
 void CheckNonce() {
@@ -489,6 +582,9 @@ int main() {
     CheckStrings();
     CheckIntegers();
     CheckObject();
+    CheckPrivateKeyUsagePeriod();
+    CheckBasicConstraints();
+    CheckExtendedKeyUsage();
     CheckNonce();
     CheckFlags();
     CheckAppendSkipsObjectLookup();

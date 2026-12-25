@@ -502,6 +502,21 @@ class BenchmarkCompareTests(unittest.TestCase):
         with patch.object(benchmark_compare, "MAX_MANIFEST_BYTES", 1024), self.assertRaises(ValueError):
             benchmark_compare.compare_benchmark_runs(path)
 
+    def test_invalid_manifest_encoding_or_json_names_the_manifest(self):
+        for raw, expected in ((b"{not json", "Expecting property name"), (b"\xff\xfe not json", "utf-8")):
+            with self.subTest(raw=raw):
+                path = self.root / "series.json"
+                path.write_bytes(raw)
+                with self.assertRaises(ValueError) as caught:
+                    benchmark_compare.load_benchmark_series(path)
+                self.assertIn(str(path), str(caught.exception))
+                self.assertIn(expected, str(caught.exception))
+                result = self.cli("compare", path)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(str(path), result.stderr)
+                self.assertIn(expected, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
     def test_duplicate_manifest_json_fields_fail(self):
         path = self.write_series(self.abba()[:2])
         path.write_text(path.read_text()[:-1] + ', "runs": []}', encoding="utf-8")

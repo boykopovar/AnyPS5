@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
@@ -15,6 +16,7 @@
 #include "Optimization/ResourceMaterializer.hpp"
 #include "BindlessImageAbi.hpp"
 #include "BindlessLookup_spv.h"
+#include "SoftwareLookupDevice.hpp"
 #include <SDL_loadso.h>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -92,7 +94,11 @@ struct Push {
 
 class Device {
 public:
-    Device() {
+    explicit Device(PFN_vkGetInstanceProcAddr software = nullptr) : instanceProc(software) {
+        if (software != nullptr) {
+            open();
+            return;
+        }
 #ifdef _WIN32
         library = SDL_LoadObject("vulkan-1.dll");
 #elif defined(__APPLE__)
@@ -101,8 +107,19 @@ public:
         library = SDL_LoadObject("libvulkan.so.1");
 #endif
         if (library == nullptr) throw AgcDriver::VulkanUnavailable("cannot load Vulkan");
+        instanceProc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_LoadFunction(library, "vkGetInstanceProcAddr"));
+        open();
+    }
+
+    ~Device() { release(); }
+    Device(const Device&) = delete;
+    Device& operator=(const Device&) = delete;
+    const Context& GetContext() const { return context; }
+    bool Timeline() const { return timeline; }
+
+private:
+    void open() {
         try {
-            instanceProc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_LoadFunction(library, "vkGetInstanceProcAddr"));
             Require(instanceProc != nullptr, "missing Vulkan instance resolver");
             VkApplicationInfo application{VK_STRUCTURE_TYPE_APPLICATION_INFO};
             application.apiVersion = VK_API_VERSION_1_2;
@@ -253,13 +270,6 @@ public:
         }
     }
 
-    ~Device() { release(); }
-    Device(const Device&) = delete;
-    Device& operator=(const Device&) = delete;
-    const Context& GetContext() const { return context; }
-    bool Timeline() const { return timeline; }
-
-private:
     template<typename TFunction>
     TFunction function(const char* name) const {
         const auto result = reinterpret_cast<TFunction>(instanceProc(instance, name));
@@ -1199,15 +1209,11 @@ void fullTests(const Device& device) {
     for (std::uint32_t record = 0; record < 60u; ++record) Require(service.Find(fixture.Key(record)).has_value(), "an evicted table was not completed again when served");
     Advance(recorder);
     const std::array<std::uint64_t, 1> oversized{service.Register(fixture.Registration(200u, 70u))};
-    bool refused = false;
-    try {
-        service.Serve(oversized, recorder);
-    } catch (const std::runtime_error& error) {
-        refused = std::string(error.what()).find("bindless key table is full") != std::string::npos;
-    }
-    Require(refused, "a table larger than the key table was not refused when every entry is in use");
+    service.Serve(oversized, recorder);
+    const auto afterOversized = service.Totals();
+    Require(afterOversized.onDemandTables == 1u && afterOversized.entries <= 64u, "a table larger than the key table was not served on demand");
     recorder.Sync();
-    std::cout << "full key table: " << afterSecond.evicted << " idle entries evicted for the served table, the evicted table completed again on its next use, an oversized table refused\n";
+    std::cout << "full key table: " << afterSecond.evicted << " idle entries evicted for the served table, the evicted table completed again on its next use, an oversized table served on demand\n";
 }
 
 void crowdedTests(const Device& device) {
@@ -1230,17 +1236,11 @@ void crowdedTests(const Device& device) {
     }
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
     const std::array<std::uint64_t, 1> crowded{service.Register(fixture.Registration(0u, Table::ProbeSteps + 1u))};
-    std::string message;
-    try {
-        service.Serve(crowded, recorder);
-    } catch (const std::runtime_error& error) {
-        message = error.what();
-    }
-    Require(message.find("has no bucket for a key (" + std::to_string(Table::ProbeSteps) + " entries in 64 buckets, under the load limit)") != std::string::npos, "a key refused for its full probe window was not reported as such: " + message);
-    Require(message.find(": the " + std::to_string(Table::ProbeSteps) + " buckets from its home bucket hold keys that cannot move out of their own probe windows") != std::string::npos, "a key refused for its full probe window did not name the window and its length: " + message);
-    Require(message.find("is full") == std::string::npos, "a key table under its load limit was reported full: " + message);
+    service.Serve(crowded, recorder);
+    const auto counts = service.Totals();
+    Require(counts.onDemandTables == 1u && counts.entries <= Table::ProbeSteps, "a served key whose probe window is full did not turn its table to on-demand lookup");
     recorder.Sync();
-    std::cout << "crowded key table: a key whose probe window is full in a table at a quarter load reported as having no bucket, not as a full table\n";
+    std::cout << "crowded key table: a served key whose probe window is full in a table at a quarter load left to on-demand lookup\n";
 }
 
 void servingTests(const Device& device) {
@@ -1620,6 +1620,246 @@ void serveSubmitTests(const Device& device) {
     Require(evictedIdle == counts.evicted, "eviction inside the serve took entries other than the idle table's");
     recorder.Sync();
     std::cout << "submit inside a serve: " << counts.evicted << " idle entries evicted, both tables of the serve kept\n";
+}
+
+void sampleRecords(Fixture& fixture, std::uint32_t first, std::uint32_t count) {
+    auto* order = reinterpret_cast<std::uint32_t*>(fixture.indices->Bytes().data());
+    for (std::uint32_t index = 0; index < Fixture::Records; ++index) order[index] = first + index % count;
+}
+
+std::uint32_t missingRecords(const Fixture& fixture, const TextureService& service, std::uint32_t first, std::uint32_t count) {
+    std::uint32_t missing = 0;
+    for (auto record = first; record < first + count; ++record) missing += service.Find(fixture.Key(record)).has_value() ? 0u : 1u;
+    return missing;
+}
+
+std::uint32_t wrongTexels(const Fixture& fixture, const std::set<std::uint32_t>& present, std::uint32_t first, std::uint32_t count) {
+    const auto* words = reinterpret_cast<const std::uint32_t*>(fixture.results->Bytes().data());
+    std::uint32_t wrong = 0;
+    for (std::uint32_t id = 0; id < Fixture::Records; ++id) {
+        const auto record = first + ((id * 7u) & fixture.mask) % count;
+        const auto& item = fixture.records[record];
+        const auto want = present.contains(record) ? Images::Texel(item.image, record & 63u, (record >> 6u) & 63u) + (item.mode & 0xffu) : 0u;
+        wrong += words[id] == want ? 0u : 1u;
+    }
+    return wrong;
+}
+
+void oversizedTableTests(const Device& device, bool submitInside) {
+    Fixture fixture(device, 64u, 64u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    constexpr std::uint32_t Oversized = 40u;
+    constexpr std::uint32_t Limit = 32u;
+    constexpr std::uint32_t Sampled = 12u;
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, Oversized))};
+    const auto submitOnCommit = [&] {
+        if (!submitInside) return;
+        fixture.resolver->onCommit = [&] {
+            static_cast<void>(recorder.Commands());
+            recorder.Submit();
+        };
+    };
+    const auto serveAndSample = [&](std::uint32_t first, std::uint32_t count) {
+        submitOnCommit();
+        service.Serve(served, recorder);
+        fixture.resolver->onCommit = nullptr;
+        Require(service.Totals().entries <= Limit, "a served table took the key table over its load limit");
+        std::set<std::uint32_t> present;
+        for (std::uint32_t record = 0; record < Oversized; ++record) {
+            if (service.Find(fixture.Key(record)).has_value()) present.insert(record);
+        }
+        sampleRecords(fixture, first, count);
+        fixture.Dispatch(recorder, 0x900u);
+        recorder.Sync();
+        Require(wrongTexels(fixture, present, first, count) == 0u, "a draw on a table larger than the key table read a texture that is not its record's");
+    };
+    serveAndSample(0u, Oversized);
+    const auto first = service.Totals();
+    Require(first.onDemandTables == 1u && first.entries != 0u, "a table larger than the key table was not served on demand");
+    Require(first.created <= Limit + 1u, "one serve of an oversized table created and evicted the same table's entries in turn");
+    for (std::uint32_t start = 0; start + Sampled <= Oversized; start += Sampled) {
+        for (std::uint32_t pass = 0; pass < 3u; ++pass) serveAndSample(start, Sampled);
+        Require(missingRecords(fixture, service, start, Sampled) == 0u, "the sampled records of an oversized table were not installed after they were missed");
+        const auto created = service.Totals().created;
+        serveAndSample(start, Sampled);
+        Require(service.Totals().created == created, "an oversized table kept creating entries for records that were already installed");
+    }
+    for (std::uint32_t pass = 0; pass < 8u; ++pass) {
+        const auto before = service.Totals();
+        serveAndSample(0u, Oversized);
+        const auto after = service.Totals();
+        Require(after.created - before.created <= Oversized && after.onDemandTables == 1u, "sampling more records than fit did not stay bounded per serve");
+    }
+    std::cout << "oversized table" << (submitInside ? " with a submit inside the serve" : "") << ": " << Oversized << " records in a key table for " << Limit << ", served on demand, sampled records installed and kept\n";
+}
+
+void oversizedDrawTests(const Device& device, bool submitInside) {
+    constexpr std::array<std::uint32_t, 3> Firsts{0u, 100u, 200u};
+    constexpr std::array<std::uint32_t, 3> Sizes{12u, 8u, 28u};
+    std::array<std::uint32_t, 3> sequence{0u, 1u, 2u};
+    do {
+        Fixture fixture(device, 64u, 64u);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        std::vector<std::uint64_t> served;
+        for (const auto index : sequence) served.push_back(service.Register(fixture.Registration(Firsts[index], Sizes[index])));
+        for (std::uint32_t pass = 0; pass < 3u; ++pass) {
+            if (submitInside) {
+                fixture.resolver->onCommit = [&] {
+                    static_cast<void>(recorder.Commands());
+                    recorder.Submit();
+                };
+            }
+            service.Serve(served, recorder);
+            fixture.resolver->onCommit = nullptr;
+            const auto counts = service.Totals();
+            Require(counts.entries <= 32u && counts.onDemandTables == 1u, "the tables of one draw that do not fit together did not leave only the largest to on-demand lookup");
+            for (std::size_t index = 0; index < 2u; ++index) Require(missingRecords(fixture, service, Firsts[index], Sizes[index]) == 0u, "a table that fits lost keys to a larger table of the same draw");
+            sampleRecords(fixture, Firsts[2] + pass, 6u);
+            fixture.Dispatch(recorder, 0x910u);
+            recorder.Sync();
+        }
+        service.Serve(served, recorder);
+        Require(missingRecords(fixture, service, Firsts[2] + 2u, 6u) == 0u, "the sampled records of the largest table were not installed after they were missed");
+        recorder.Sync();
+    } while (std::next_permutation(sequence.begin(), sequence.end()));
+    std::cout << "oversized draw" << (submitInside ? " with a submit inside the serve" : "") << ": three tables in every order, the two smaller ones kept whole, the largest served on demand\n";
+}
+
+void sampledKeysTests(const Device& device) {
+    Fixture fixture(device, 64u, 64u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    constexpr std::uint32_t First = 32u;
+    constexpr std::uint32_t Sampled = 8u;
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto large = service.Register(fixture.Registration(0u, 40u));
+    const auto earlier = service.Register(fixture.Registration(100u, 14u));
+    const auto later = service.Register(fixture.Registration(200u, 14u));
+    const std::array<std::uint64_t, 1> alone{large};
+    service.Serve(alone, recorder);
+    Require(missingRecords(fixture, service, First, Sampled) == Sampled, "the records to sample were already installed");
+    for (std::uint32_t pass = 0; pass < 3u; ++pass) {
+        service.Serve(alone, recorder);
+        sampleRecords(fixture, First, Sampled);
+        fixture.Dispatch(recorder, 0x930u);
+        recorder.Sync();
+    }
+    service.Serve(alone, recorder);
+    Require(missingRecords(fixture, service, First, Sampled) == 0u, "the sampled records of the large table were not installed");
+    const auto batch = recorder.OpenSerial();
+    const std::array<std::uint64_t, 2> first{large, earlier};
+    const std::array<std::uint64_t, 2> second{later, large};
+    service.Serve(first, recorder);
+    service.Serve(second, recorder);
+    Require(recorder.OpenSerial() == batch && missingRecords(fixture, service, 200u, 14u) == 0u, "the later table was not served whole in the same batch");
+    Require(missingRecords(fixture, service, 100u, 14u) != 0u, "the later table did not need room");
+    Require(missingRecords(fixture, service, First, Sampled) == 0u, "keys a shader had missed were evicted while keys no served table reads were left");
+    recorder.Sync();
+    std::cout << "table served on demand: its missed keys kept while other tables of the batch took the room of keys no draw missed\n";
+}
+
+void rewrittenInBatchTests(const Device& device) {
+    Fixture fixture(device, 64u, 64u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    constexpr std::uint32_t Rewritten = 20u;
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, Rewritten))};
+    const auto batch = recorder.OpenSerial();
+    for (std::uint32_t pass = 0; pass < 6u; ++pass) {
+        for (std::uint32_t record = 0; record < Rewritten; ++record) {
+            fixture.records[record].salt = 500000u + pass * Rewritten + record;
+            fixture.write(record, true);
+        }
+        service.Serve(served, recorder);
+        Require(missingRecords(fixture, service, 0u, Rewritten) == 0u, "a table rewritten within one batch was not served whole");
+    }
+    const auto counts = service.Totals();
+    Require(recorder.OpenSerial() == batch, "the rewritten table's serves did not share one batch");
+    Require(counts.onDemandTables == 0u && counts.evicted != 0u, "a table that fits was not primed whole after the keys of its former records were retired");
+    recorder.Sync();
+    std::cout << "table rewritten within one batch: " << counts.evicted << " keys of former records retired, the table kept whole\n";
+}
+
+void oversizedWorkerTests(const Device& device) {
+    Fixture fixture(device, 64u, 64u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
+    const std::array<std::uint64_t, 1> large{service.Register(fixture.Registration(0u, 40u))};
+    Require(service.WaitPrimed(large[0], 5000u), "the worker kept priming a table that does not fit the key table");
+    const std::array<std::uint64_t, 1> small{service.Register(fixture.Registration(100u, 10u))};
+    Require(service.WaitPrimed(small[0], 5000u), "a table that does not fit kept the worker from the next table");
+    const auto primed = service.Totals();
+    Require(primed.entries <= 32u && primed.onDemandTables == 0u && primed.queued == 0u, "the worker left keys queued for a full key table");
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    service.Serve(small, recorder);
+    Require(missingRecords(fixture, service, 100u, 10u) == 0u, "a table the worker could not prime was not completed when it was served");
+    service.Serve(large, recorder);
+    Require(service.Totals().onDemandTables == 1u, "a table larger than the key table was not served on demand after the worker gave up priming it");
+    recorder.Sync();
+    gpu.unlock();
+    service.StopAndJoinWorker();
+    gpu.lock();
+    std::cout << "worker with a full key table: priming given up without a retry loop, the small table completed when served\n";
+}
+
+void fullPresentTests(const Device& device) {
+    Fixture fixture(device, 64u, 64u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 32u))};
+    service.Serve(served, recorder);
+    sampleRecords(fixture, 1000u, 50u);
+    fixture.Dispatch(recorder, 0x920u);
+    recorder.Sync();
+    service.Serve(served, recorder);
+    service.AfterPresentWait(recorder, 0u);
+    service.AfterPresentWait(recorder, 0u);
+    Require(service.Totals().queued == 50u, "misses that do not fit were dropped at presentation");
+    service.Serve(served, recorder);
+    Require(missingRecords(fixture, service, 0u, 32u) == 0u, "presentation with a full key table took keys from the served table");
+    recorder.Sync();
+    std::cout << "presentation with a full key table: 50 misses kept waiting, the served table kept whole\n";
+}
+
+void fullKeyTableTests(const Device& device) {
+    fullTests(device);
+    crowdedTests(device);
+    servingTests(device);
+    rewrittenServedTablesTests(device);
+    pendingMissTests(device);
+    fittingMissTests(device);
+    mixedMissBatchTests(device);
+    serveSubmitTests(device);
+    for (const bool submitInside : {false, true}) {
+        oversizedTableTests(device, submitInside);
+        oversizedDrawTests(device, submitInside);
+    }
+    sampledKeysTests(device);
+    rewrittenInBatchTests(device);
+    oversizedWorkerTests(device);
+    fullPresentTests(device);
 }
 
 void perUseTests(const Device& device) {
@@ -2211,6 +2451,97 @@ void driverTests(const Device& device) {
         Require(texture != nullptr && texture->HasSrgbView(), "the test image has no sRGB view");
         Require(linear.view != srgb.view && srgb.view == texture->SrgbView(false, false),
             "the force-degamma sampler did not resolve to the texture's sRGB view");
+    }
+    {
+        constexpr std::uint32_t Format32UInt = 20u;
+        constexpr std::uint32_t Format32Float = 22u;
+        constexpr std::uint32_t Format11_11_10UInt = 34u;
+        constexpr std::uint32_t Format32_32_32_32UInt = 75u;
+        constexpr std::uint32_t Format32_32_32_32Float = 77u;
+        constexpr std::uint32_t WideSide = 64u;
+        const auto floatDescriptor = GuestDescriptor(block.Surface(0u), GuestBlock::SurfaceSide, Format32Float);
+        const auto uintDescriptor = GuestDescriptor(block.Surface(1u), GuestBlock::SurfaceSide, Format32UInt);
+        const auto float4Descriptor = GuestDescriptor(block.Surface(2u), WideSide, Format32_32_32_32Float);
+        const auto uint4Descriptor = GuestDescriptor(block.Surface(3u), WideSide, Format32_32_32_32UInt);
+        const auto packedDescriptor = GuestDescriptor(block.Surface(4u), GuestBlock::SurfaceSide, Format11_11_10UInt);
+        auto constantAlphaDescriptor = float4Descriptor;
+        constantAlphaDescriptor[3] = (constantAlphaDescriptor[3] & ~(7u << 9u)) | (1u << 9u);
+        std::vector<std::uint32_t> borderRecords;
+        for (const auto& descriptor : {floatDescriptor, uintDescriptor, float4Descriptor, uint4Descriptor, packedDescriptor, constantAlphaDescriptor}) borderRecords.insert(borderRecords.end(), descriptor.begin(), descriptor.end());
+        const std::array<std::uint32_t, 4> plainSampler{0x92u, 0u, 1u << 24u, 0u};
+        const std::array<std::uint32_t, 4> blackSampler{0x1b6u, 0u, 1u << 24u, 0u};
+        const std::array<std::uint32_t, 4> whiteSampler{0x1b6u, 0u, 1u << 24u, 2u << 30u};
+        const std::array<std::uint32_t, 4> halfBorderSampler{0x1b4u, 0u, 1u << 24u, 0u};
+        const std::array<std::uint32_t, 4> opaqueBlackHalfBorderSampler{0x1b4u, 0u, 1u << 24u, 1u << 30u};
+        const std::array<std::uint32_t, 4> colorTableHalfBorderSampler{0x1b4u, 0u, 1u << 24u, 3u << 30u};
+        AgcDriver::Graphics::SamplerCache samplerCache;
+        auto cached = context;
+        cached.samplerCache = &samplerCache;
+        BindlessTable borderTable(cached, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, 1024u), std::min(capacities.storageImages, 64u)});
+        TextureService::Options options;
+        options.worker = false;
+        TextureService borderService(borderTable, std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(cached), std::make_shared<AgcDriver::Graphics::GuestBindlessMemory>(), options);
+        auto serving = cached;
+        serving.textureService = &borderService;
+        const std::array<BindlessTableRegistration, 1> borderTables{BindlessTableRegistration{
+            reinterpret_cast<std::uint64_t>(borderRecords.data()),
+            6u,
+            32u,
+            {
+                BindlessUse{Interface, Abi::TableSamplerClass, plainSampler},
+                BindlessUse{Interface, Abi::TableSamplerClass, blackSampler},
+                BindlessUse{Interface, Abi::TableSamplerClass, whiteSampler},
+                BindlessUse{Interface, Abi::TableSamplerClass, halfBorderSampler},
+                BindlessUse{Interface, Abi::TableSamplerClass, opaqueBlackHalfBorderSampler},
+                BindlessUse{Interface, Abi::TableSamplerClass, colorTableHalfBorderSampler},
+            },
+        }};
+        AgcDriver::Graphics::PrimeBindlessTables(serving, borderTables);
+        AgcDriver::Graphics::ServeBindlessTables(serving, recorder, borderTables);
+        const auto find = [&](const std::array<std::uint32_t, 8>& descriptor, const std::array<std::uint32_t, 4>& sampler) {
+            return borderService.Find(Abi::MakeKey(std::span<const std::uint32_t, 8>(descriptor), Interface, Abi::TableSamplerClass, sampler));
+        };
+        const auto samplerSlot = [&](const std::array<std::uint32_t, 8>& descriptor, const std::array<std::uint32_t, 4>& sampler, const std::string& what) {
+            const auto value = find(descriptor, sampler);
+            Require(value.has_value(), what + " was not primed");
+            Require(value->fault == 0u && value->slot != 0u && value->samplerSlot != 0u, what + " did not resolve into image and sampler slots: " + borderService.Rejection(value->fault).value_or("no rejection"));
+            return value->samplerSlot;
+        };
+        const auto rejection = [&](const std::array<std::uint32_t, 8>& descriptor, const std::array<std::uint32_t, 4>& sampler, const std::string& what) {
+            const auto value = find(descriptor, sampler);
+            Require(value.has_value() && value->fault != 0u, what + " was not refused");
+            return borderService.Rejection(value->fault).value_or("");
+        };
+        const auto plainSlot = samplerSlot(floatDescriptor, plainSampler, "a clamp-to-edge table S# with a 32_FLOAT T#");
+        Require(samplerSlot(uintDescriptor, plainSampler, "a clamp-to-edge table S# with a 32_UINT T#") == plainSlot, "a table S# without a border took separate sampler slots for float and integer T#s");
+        const auto floatBlack = samplerSlot(floatDescriptor, blackSampler, "a transparent-black table S# with a 32_FLOAT T#");
+        const auto uintBlack = samplerSlot(uintDescriptor, blackSampler, "a transparent-black table S# with a 32_UINT T#");
+        Require(floatBlack != uintBlack && floatBlack != plainSlot && uintBlack != plainSlot, "a transparent-black table S# did not take one sampler slot for float and another for integer T#s");
+        Require(samplerSlot(float4Descriptor, blackSampler, "a transparent-black table S# with a 32_32_32_32_FLOAT T#") == floatBlack && samplerSlot(uint4Descriptor, blackSampler, "a transparent-black table S# with a 32_32_32_32_UINT T#") == uintBlack, "a transparent-black table S# took another sampler slot for a T# of the same numeric class");
+        Require(samplerSlot(packedDescriptor, blackSampler, "a transparent-black table S# with an 11_11_10_UINT T#") == uintBlack, "a transparent-black table S# with an 11_11_10_UINT T# did not take the integer border sampler of its R32_UINT view");
+        const auto floatWhite = samplerSlot(float4Descriptor, whiteSampler, "an opaque-white table S# with a 32_32_32_32_FLOAT T#");
+        const auto uintWhite = samplerSlot(uint4Descriptor, whiteSampler, "an opaque-white table S# with a 32_32_32_32_UINT T#");
+        Require(floatWhite != uintWhite && floatWhite != floatBlack && floatWhite != uintBlack && uintWhite != floatBlack && uintWhite != uintBlack, "an opaque-white table S# did not take one sampler slot for float and another for integer T#s");
+        constexpr std::string_view whiteReason = "a sampler table entry with an opaque white border needs texture-format-aware border conversion, which is not implemented";
+        for (const auto& [descriptor, name] : {std::pair{floatDescriptor, "32_FLOAT"}, std::pair{uintDescriptor, "32_UINT"}, std::pair{packedDescriptor, "11_11_10_UINT"}, std::pair{constantAlphaDescriptor, "32_32_32_32_FLOAT with a constant DST_SEL_W"}}) {
+            const auto what = std::string("an opaque-white table S# with a ") + name + " T#";
+            Require(rejection(descriptor, whiteSampler, what).find(whiteReason) != std::string::npos, what + " was not refused with its reason");
+        }
+        const auto halfBorder = rejection(floatDescriptor, halfBorderSampler, "a half-border table S#");
+        char keyed[96];
+        std::snprintf(keyed, sizeof(keyed), ", sampler class 0x%08x, S# %08x %08x %08x %08x): rejected by the driver", Abi::TableSamplerClass, halfBorderSampler[0], halfBorderSampler[1], halfBorderSampler[2], halfBorderSampler[3]);
+        Require(halfBorder.find("a sampler table entry using half-border or mirrored-border addressing needs guest border coordinate handling, which is not implemented") != std::string::npos, "a half-border table S# was not refused with its reason: " + halfBorder);
+        Require(halfBorder.find(keyed) != std::string::npos, "a refused table S#'s detail does not name its sampler class and S# words (" + std::string(keyed) + "): " + halfBorder);
+        const auto opaqueBlack = rejection(floatDescriptor, opaqueBlackHalfBorderSampler, "an opaque-black half-border table S#");
+        Require(opaqueBlack.find("a sampler table entry with an opaque black border needs dynamic texture BC-swizzle pairing, which is not implemented") != std::string::npos, "an opaque-black half-border table S# was not refused with its first reason: " + opaqueBlack);
+        const auto colorTable = rejection(floatDescriptor, colorTableHalfBorderSampler, "a border-color-table half-border table S#");
+        Require(colorTable.find("a sampler that reads border color table entry 0 through the bindless heap is not implemented") != std::string::npos, "a border-color-table half-border table S# was not refused with its first reason: " + colorTable);
+        const auto borderTotals = borderService.Totals();
+        const auto samplerRefusals = borderTotals.refusals[static_cast<std::size_t>(AgcDriver::Graphics::BindlessRefusalKind::Sampler)];
+        const auto tableRefusals = borderTotals.refusals[static_cast<std::size_t>(AgcDriver::Graphics::BindlessRefusalKind::BorderTable)];
+        Require(samplerRefusals == 16u && tableRefusals == 6u, "table S# border refusals were not counted as 16 sampler and 6 border-table refusals: " + std::to_string(samplerRefusals) + " and " + std::to_string(tableRefusals));
+        recorder.Sync();
+        std::cout << "driver table S# borders: clamp-to-edge shares 1 sampler slot across numeric classes, transparent black and opaque white take a float and an integer slot each, " << samplerRefusals << " sampler and " << tableRefusals << " border-table refusals\n";
     }
     recorder.Sync();
     recorder.FlushDeferredReleases();
@@ -2815,6 +3146,11 @@ int main(int argc, char** argv) {
         const std::string_view mode = argc >= 2 ? argv[1] : "";
         if (mode == "--flag-off") return flagTests(false);
         if (mode == "--flag-on") return flagTests(true);
+        if (mode == "--full-key-table") {
+            fullKeyTableTests(Device(SoftwareLookup::InstanceProc));
+            Require(SoftwareLookup::StaleSlots() == 0u, "a dispatch read a live record whose slot was empty or held a destroyed view");
+            return 0;
+        }
         std::unique_ptr<Device> device;
         try {
             device = std::make_unique<Device>();
@@ -2849,15 +3185,8 @@ int main(int argc, char** argv) {
         serviceTests(*device);
         lazyTests(*device);
         stormTests(*device);
-        fullTests(*device);
-        crowdedTests(*device);
-        servingTests(*device);
-        rewrittenServedTablesTests(*device);
-        pendingMissTests(*device);
-        fittingMissTests(*device);
-        mixedMissBatchTests(*device);
+        fullKeyTableTests(*device);
         retryTests(*device);
-        serveSubmitTests(*device);
         perUseTests(*device);
         descriptorReuseTests(*device);
         slotPressureTests(*device);

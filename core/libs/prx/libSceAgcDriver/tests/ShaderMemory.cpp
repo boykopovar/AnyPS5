@@ -7487,6 +7487,112 @@ void verifyImageTableKeyBounds() {
         require(snapshot.keys == 41u && snapshot.records == 41u && !snapshot.outside && snapshot.codes.size() == 41u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: the sentinel-preserving unsigned max did not enumerate 41 keys");
         require(TableCovered(compiled.regions, heap[40].data(), sizeof(heap[40])), "image table key bounds: the unsigned max key's record was not captured");
     }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 64u);
+        const auto code = wholeWith({0x7e007500u, 0x360000bfu});
+        const auto request = TableRequest(code, userData);
+        const auto plan = GetResourcePlan(request);
+        const auto column = columnOf(*plan);
+        require(column.maxKey == 63u && Abi::KeyRecords(column.maxKey, column.stride) == 64u, "image table key bounds: FindILsb32 masked by 63 must keep key 63 reachable");
+        const auto compiled = CompileTable(request);
+        const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
+        require(snapshot.keys == 64u && snapshot.records == 64u && !snapshot.outside && snapshot.codes.size() == 64u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: FindILsb32 masked by 63 did not capture key 63");
+        require(TableCovered(compiled.regions, heap[63].data(), sizeof(heap[63])), "image table key bounds: key 63 record was not captured");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 128u);
+        const auto code = wholeWith({0x7e007500u, 0x260000c0u});
+        const auto request = TableRequest(code, userData);
+        const auto plan = GetResourcePlan(request);
+        const auto column = columnOf(*plan);
+        require(column.maxKey == 64u && Abi::KeyRecords(column.maxKey, column.stride) == 65u, "image table key bounds: UMin32 of FindILsb32 and 64 must keep key 64 reachable");
+        const auto compiled = CompileTable(request);
+        const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
+        require(snapshot.keys == 65u && snapshot.records == 65u && !snapshot.outside && snapshot.codes.size() == 65u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: UMin32 of FindILsb32 and 64 did not capture key 64");
+        require(TableCovered(compiled.regions, heap[64].data(), sizeof(heap[64])), "image table key bounds: UMin32 key 64 record was not captured");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 128u);
+        const auto andPlan = GetResourcePlan(TableRequest(wholeWith({0x7e007500u, 0x7e027501u, 0x36000101u}), userData));
+        const auto andColumn = columnOf(*andPlan);
+        require(andColumn.maxKey == 31u && Abi::KeyRecords(andColumn.maxKey, andColumn.stride) == 32u, "image table key bounds: BitwiseAnd32 of two FindILsb32 scans must stay bounded to 31");
+        const auto minPlan = GetResourcePlan(TableRequest(wholeWith({0x7e007500u, 0x7e027501u, 0x26000101u}), userData));
+        const auto minColumn = columnOf(*minPlan);
+        require(minColumn.maxKey == 31u && Abi::KeyRecords(minColumn.maxKey, minColumn.stride) == 32u, "image table key bounds: UMin32 of two FindILsb32 scans must stay bounded to 31");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 64u);
+        const auto code = wholeWith({0x7e007500u, 0x7e027501u, 0x36000101u, 0x360000bfu});
+        const auto request = TableRequest(code, userData);
+        const auto plan = GetResourcePlan(request);
+        const auto column = columnOf(*plan);
+        require(column.maxKey == 63u && Abi::KeyRecords(column.maxKey, column.stride) == 64u, "image table key bounds: masking two ANDed FindILsb32 scans by 63 must keep key 63 reachable");
+        const auto compiled = CompileTable(request);
+        const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
+        require(snapshot.keys == 64u && snapshot.records == 64u && !snapshot.outside && snapshot.codes.size() == 64u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: masking two ANDed FindILsb32 scans by 63 did not capture key 63");
+        require(TableCovered(compiled.regions, heap[63].data(), sizeof(heap[63])), "image table key bounds: masked ANDed FindILsb32 key 63 record was not captured");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 64u);
+        const auto code = wholeWith({0x7e007500u, 0x280000a8u, 0x360000bfu});
+        const auto request = TableRequest(code, userData);
+        const auto plan = GetResourcePlan(request);
+        const auto column = columnOf(*plan);
+        require(column.maxKey == 63u && Abi::KeyRecords(column.maxKey, column.stride) == 64u, "image table key bounds: masking UMax32(FindILsb32, 40) by 63 must keep key 63 reachable");
+        const auto compiled = CompileTable(request);
+        const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
+        require(snapshot.keys == 64u && snapshot.records == 64u && !snapshot.outside && snapshot.codes.size() == 64u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: masking UMax32(FindILsb32, 40) by 63 did not capture key 63");
+        require(TableCovered(compiled.regions, heap[63].data(), sizeof(heap[63])), "image table key bounds: masked UMax32(FindILsb32, 40) key 63 record was not captured");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 128u);
+        const auto bareOrPlan = GetResourcePlan(TableRequest(wholeWith({0x7e007500u, 0x380000a1u}), userData));
+        const auto bareOrColumn = columnOf(*bareOrPlan);
+        require(bareOrColumn.maxKey == 64u && Abi::KeyRecords(bareOrColumn.maxKey, bareOrColumn.stride) == 65u, "image table key bounds: bare FindILsb32 OR 33 must stay bounded to 64");
+        const auto clampedOrCode = wholeWith({0x7e007500u, 0x380000a1u, 0x260000ffu, 95u});
+        const auto clampedOrRequest = TableRequest(clampedOrCode, userData);
+        const auto clampedOrPlan = GetResourcePlan(clampedOrRequest);
+        const auto clampedOrColumn = columnOf(*clampedOrPlan);
+        require(clampedOrColumn.maxKey == 95u && Abi::KeyRecords(clampedOrColumn.maxKey, clampedOrColumn.stride) == 96u, "image table key bounds: clamping FindILsb32 OR 33 by 95 must keep key 95 reachable");
+        const auto compiledOr = CompileTable(clampedOrRequest);
+        const auto& orSnapshot = compiledOr.capture->snapshot.tables.tables.at(0);
+        require(orSnapshot.keys == 96u && orSnapshot.records == 96u && !orSnapshot.outside && orSnapshot.codes.size() == 96u && std::none_of(orSnapshot.codes.begin(), orSnapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: clamping FindILsb32 OR 33 by 95 did not capture key 95");
+        require(TableCovered(compiledOr.regions, heap[95].data(), sizeof(heap[95])), "image table key bounds: clamped FindILsb32 OR 33 key 95 record was not captured");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 128u);
+        const auto code = wholeWith({0x7d8a0080u, 0x7e007500u, 0x360000c0u, 0x7e027501u, 0x380202a1u, 0x02000300u, 0x260000ffu, 95u});
+        const auto request = TableRequest(code, userData);
+        const auto plan = GetResourcePlan(request);
+        const auto column = columnOf(*plan);
+        require(column.maxKey == 95u && Abi::KeyRecords(column.maxKey, column.stride) == 96u, "image table key bounds: clamping SelectU32(FindILsb32 & 64, FindILsb32 | 33) by 95 must keep key 95 reachable");
+        const auto compiled = CompileTable(request);
+        const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
+        require(snapshot.keys == 96u && snapshot.records == 96u && !snapshot.outside && snapshot.codes.size() == 96u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: clamping SelectU32(FindILsb32 & 64, FindILsb32 | 33) by 95 did not capture key 95");
+        require(TableCovered(compiled.regions, heap[95].data(), sizeof(heap[95])), "image table key bounds: clamped SelectU32 key 95 record was not captured");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 128u);
+        const auto checkCaptured = [&](const std::vector<std::uint32_t>& code, std::uint32_t maxKey, const char* boundMessage, const char* captureMessage, const char* coveredMessage) {
+            const auto request = TableRequest(code, userData);
+            const auto plan = GetResourcePlan(request);
+            const auto column = columnOf(*plan);
+            const auto count = maxKey + 1u;
+            require(column.maxKey == maxKey && Abi::KeyRecords(column.maxKey, column.stride) == count, boundMessage);
+            const auto compiled = CompileTable(request);
+            const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
+            require(snapshot.keys == count && snapshot.records == count && !snapshot.outside && snapshot.codes.size() == count && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t entry) { return (entry & Abi::PoisonFlag) != 0u; }), captureMessage);
+            for (std::uint32_t key = 0; key < count; ++key) {
+                require(snapshot.words.at(snapshot.codes[key]).dwords == heap[key], (std::string(captureMessage) + " (wrong record binding)").c_str());
+            }
+            require(TableCovered(compiled.regions, heap[maxKey].data(), sizeof(heap[maxKey])), coveredMessage);
+        };
+        checkCaptured(wholeWith({0x7e007500u, 0x34000081u}), 62u, "image table key bounds: bare FindILsb32 shifted left by 1 must stay bounded to 62", "image table key bounds: bare FindILsb32 shifted left by 1 did not capture 63 keys", "image table key bounds: bare FindILsb32 shifted left by 1 key 62 record was not captured");
+        checkCaptured(wholeWith({0x7e007500u, 0x34000081u, 0x260000ffu, 95u}), 95u, "image table key bounds: clamping FindILsb32 << 1 by 95 must keep key 95 reachable", "image table key bounds: clamping FindILsb32 << 1 by 95 did not capture key 95", "image table key bounds: clamped FindILsb32 << 1 key 95 record was not captured");
+        checkCaptured(wholeWith({0x7e007500u, 0x34000081u, 0x4a000081u, 0x260000ffu, 95u}), 95u, "image table key bounds: clamping (FindILsb32 << 1) + 1 by 95 must keep key 95 reachable", "image table key bounds: clamping (FindILsb32 << 1) + 1 by 95 did not capture key 95", "image table key bounds: clamped (FindILsb32 << 1) + 1 key 95 record was not captured");
+        checkCaptured(wholeWith({0x7e007500u, 0x7e027501u, 0x4a000101u, 0x260000ffu, 95u}), 95u, "image table key bounds: clamping FindILsb32 + FindILsb32 by 95 must keep key 95 reachable", "image table key bounds: clamping FindILsb32 + FindILsb32 by 95 did not capture key 95", "image table key bounds: clamped FindILsb32 + FindILsb32 key 95 record was not captured");
+        checkCaptured(wholeWith({0x7e007500u, 0x4a000081u, 0x260000c0u}), 32u, "image table key bounds: clamping FindILsb32 + 1 by 64 must stay bounded to 32", "image table key bounds: clamping FindILsb32 + 1 by 64 did not capture 33 keys", "image table key bounds: clamped FindILsb32 + 1 key 32 record was not captured");
+    }
 }
 
 void verifyImageTableRegistrationResult() {
@@ -12308,6 +12414,46 @@ std::vector<std::pair<std::uint32_t, bool>> slotInputs(std::initializer_list<std
     return located;
 }
 
+void verifyBarycentricBuiltinsReadFragCoord() {
+    using namespace ShaderRecompiler;
+    static constexpr std::array<std::uint32_t, 3> code{0xf800180fu, 0x01000100u, 0xbf810000u};
+    for (const auto input : {PixelInput::PerspectiveCenter, PixelInput::LinearCenter}) {
+        const bool linear = input == PixelInput::LinearCenter;
+        for (const bool fragCoord : {false, true}) {
+            auto request = slotRequest({0u}, code, false);
+            request.context.pixel->inputAddr = PixelInputBit(input);
+            request.context.pixel->hasPerspectiveCenterVgpr = !linear;
+            request.context.pixel->noPerspective = linear;
+            request.target.barycentricBuiltinsReadFragCoord = fragCoord;
+            const auto result = Recompile(request);
+            require(!result.barycentricEmulation.active, "barycentric built-ins beside gl_FragCoord: the probe program needed generated stages");
+            const auto& words = result.spirv.Words();
+            std::set<std::uint32_t> builtins;
+            std::set<std::uint32_t> rasterChecks;
+            std::uint32_t keptComponents = 0;
+            for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
+                const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
+                if (op == spv::OpDecorate && words[at + 2] == spv::DecorationBuiltIn) builtins.insert(words[at + 3]);
+                if (op == spv::OpFOrdGreaterThan) rasterChecks.insert(words[at + 2]);
+                if (op == spv::OpSelect && rasterChecks.contains(words[at + 3])) ++keptComponents;
+            }
+            const auto barycentric = linear ? spv::BuiltInBaryCoordNoPerspKHR : spv::BuiltInBaryCoordKHR;
+            require(builtins.contains(barycentric), "barycentric built-ins beside gl_FragCoord: I/J were not read from the barycentric built-in");
+            require(builtins.contains(spv::BuiltInFragCoord) == fragCoord, "barycentric built-ins beside gl_FragCoord: an I/J read did not follow the target's gl_FragCoord flag");
+            require(keptComponents == (fragCoord ? 2u : 0u), "barycentric built-ins beside gl_FragCoord: each I/J component was not kept by a gl_FragCoord.w test");
+        }
+    }
+    auto plain = slotRequest({0u}, code, false);
+    auto guarded = plain;
+    guarded.target.barycentricBuiltinsReadFragCoord = true;
+    std::vector<std::uint64_t> plainKey;
+    std::vector<std::uint64_t> guardedKey;
+    RecompileCacheKey::Build(plain, plainKey);
+    RecompileCacheKey::Build(guarded, guardedKey);
+    require(plainKey != guardedKey, "barycentric built-ins beside gl_FragCoord: the cache key ignores the gl_FragCoord read");
+    std::cout << "barycentric built-ins beside gl_FragCoord passed\n";
+}
+
 void verifyPixelParameterSlots() {
     static constexpr std::array<std::uint32_t, 7> shared{0xc8100000u, 0xc8110001u, 0xc8140500u, 0xc8150501u, 0xf800180fu, 0x05040504u, 0xbf810000u};
     auto inputs = slotInputs({0x3u, 0x3u}, shared);
@@ -13611,6 +13757,7 @@ void verifyUnusedUnnormalizedSampler() {
     msaaArrayImage.numericClass = IrTextureNumericClass::Float;
     msaaArrayImage.dimension = RdnaImageDimension::Dim2DMsaaArray;
     msaaArrayImage.read = true;
+    msaaArrayImage.dimensionQueryOnly = true;
     auto msaaArraySnapshot = snapshot;
     msaaArraySnapshot.images[0].dwords[3] = 0xf0020facu;
     msaaArraySnapshot.images[0].dwords[5] = 0x00000020u;
@@ -13621,11 +13768,36 @@ void verifyUnusedUnnormalizedSampler() {
     for (auto flag : {&ImageResource::written, &ImageResource::atomic, &ImageResource::depthCompare}) {
         auto excluded = msaaArrayImage;
         excluded.*flag = true;
-        require(!ResourceMaterializer::DescriptorOnlyMsaaArray(excluded), "MSAA array write, atomic or depth comparison used the dimension-only path");
+        require(!ResourceMaterializer::DescriptorOnlyQuery(excluded), "MSAA array write, atomic or depth comparison used the dimension-only path");
     }
     auto tableArray = msaaArrayImage;
     tableArray.table = 0u;
-    require(!ResourceMaterializer::DescriptorOnlyMsaaArray(tableArray), "an image table used the direct MSAA array query path");
+    require(!ResourceMaterializer::DescriptorOnlyQuery(tableArray), "an image table used the direct MSAA array query path");
+    auto volumeQuery = msaaArrayImage;
+    volumeQuery.dimension = RdnaImageDimension::Dim3D;
+    volumeQuery.dimensionQueryOnly = true;
+    volumeQuery.flatVolumeLineCompatible = false;
+    auto lineArray = snapshot.images[0];
+    lineArray.dwords[3] = 0xc0000facu;
+    lineArray.dwords[4] = 4u;
+    const auto answersFromDescriptor = [](const ImageResource& query, const DescriptorValue& descriptor) {
+        const auto modes = ResourceMaterializer::RuntimeImageModes(query);
+        const auto match = ResourceMaterializer::TryRuntimeImageMode(query, descriptor, modes);
+        return match.mode.has_value() && ResourceMaterializer::DescriptorOnlyQuery(modes[*match.mode]);
+    };
+    require(answersFromDescriptor(volumeQuery, lineArray), "a DIM 3D size query of a 1D-array T# was not answered from its descriptor");
+    auto invertedLine = lineArray;
+    invertedLine.dwords[4] = (5u << 16u) | 4u;
+    require(!answersFromDescriptor(volumeQuery, invertedLine), "a size query accepted a base slice past the last slice");
+    auto undefinedFormat = lineArray;
+    undefinedFormat.dwords[1] = (undefinedFormat.dwords[1] & ~0x1ff00000u) | (109u << 20u);
+    require(!answersFromDescriptor(volumeQuery, undefinedFormat), "a size query accepted an undefined image format");
+    auto volumeRead = volumeQuery;
+    volumeRead.dimensionQueryOnly = false;
+    require(!answersFromDescriptor(volumeRead, lineArray), "an image that is also read was answered from its descriptor");
+    auto volumeTable = volumeQuery;
+    volumeTable.table = 0u;
+    require(!answersFromDescriptor(volumeTable, lineArray), "an image table size query was answered from its descriptor");
     ShaderInfo queryInfo;
     queryInfo.images = {msaaArrayImage};
     queryInfo.runtimeImageModes = {ResourceMaterializer::RuntimeImageModes(msaaArrayImage)};
@@ -13637,6 +13809,22 @@ void verifyUnusedUnnormalizedSampler() {
         const auto plan = DescriptorBindingBuilder{}.Prepare(queryLayout, queryInfo, IrShaderStage::Pixel, registered, std::array<std::uint8_t, 8>{}, true);
         require(plan.imageMetadata.size() == 1u && (plan.imageMetadata[0].metadata.flags & 1u) == (type <= 1u), "incorrect registration null flag for an MSAA array query");
     }
+    const auto queryWords = [&](std::uint32_t type, std::uint32_t extent) {
+        ShaderInfo sizeInfo;
+        sizeInfo.images = {volumeQuery};
+        sizeInfo.runtimeImageModes = {ResourceMaterializer::RuntimeImageModes(volumeQuery)};
+        auto sized = snapshot;
+        sized.images[0].dwords[2] = extent;
+        sized.images[0].dwords[3] = (type << 28u) | 0xfacu;
+        const auto plan = DescriptorBindingBuilder{}.Prepare(queryLayout, sizeInfo, IrShaderStage::Compute, sized, {}, false);
+        std::vector<std::uint32_t> words;
+        for (const auto& entry : plan.specialization) {
+            if (entry.id >= PipelineSpecialization::DescriptorQueryBase && entry.id < PipelineSpecialization::DescriptorQueryBase + 4u) words.push_back(entry.value);
+        }
+        return words;
+    };
+    require(queryWords(10u, 0x0000c000u) == std::vector<std::uint32_t>(4u, 0u) && queryWords(10u, 0x0001c001u) == std::vector<std::uint32_t>(4u, 0u), "a size query answered by a view specialized its pipeline on the image size");
+    require(queryWords(8u, 0x0000c000u) != queryWords(8u, 0x0000c001u), "a size query answered from its descriptor did not specialize on the image size");
     const auto bindMsaaArray = [&](bool dimensionQueryOnly) {
         auto image = msaaArrayImage;
         image.dimensionQueryOnly = dimensionQueryOnly;
@@ -16251,7 +16439,7 @@ void verifyShortCubeMode() {
     require(modes[ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)].cube, "a loaded cube with five slices did not select a cube runtime mode");
     require(ResourceMaterializer::ShortCubeFaceLimit(descriptor) == 5u, "a cube with five slices reported a face limit other than 5");
     image.shortCubeCompatible = false;
-    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)); }, "fewer than six slices is implemented only for sampling", "a cube with five slices loaded at a mip was accepted");
+    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)); }, "fewer than six slices is not implemented for BY2 and BY4 accesses", "a cube with five slices read by a BY2 load was accepted");
     image.shortCubeCompatible = true;
     for (const auto range : {0u, 5u, 5u | (5u << 16u), 6u}) {
         descriptor.dwords[4] = range;
@@ -16263,7 +16451,7 @@ void verifyShortCubeMode() {
     const auto tableSampledModes = ResourceMaterializer::RuntimeImageModes(image);
     require(tableSampledModes[ResourceMaterializer::RuntimeImageMode(image, descriptor, tableSampledModes)].cube, "a sampled cube with five slices selected through an image table did not select a cube runtime mode");
     image.sampledOnly = false;
-    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, ResourceMaterializer::RuntimeImageModes(image))); }, "fewer than six slices is implemented only for sampling", "a loaded cube with five slices selected through an image table was accepted");
+    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, ResourceMaterializer::RuntimeImageModes(image))); }, "fewer than six slices is not implemented for BY2 and BY4 accesses", "a loaded cube with five slices selected through an image table was accepted");
     image.sampledOnly = true;
     image.table = NoTable;
     const auto directModes = ResourceMaterializer::RuntimeImageModes(image);
@@ -16271,7 +16459,11 @@ void verifyShortCubeMode() {
     image.resourceClass = ImageResourceClass::Storage;
     image.written = true;
     descriptor.dwords[4] = 3u | (1u << 16u);
-    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, ResourceMaterializer::RuntimeImageModes(image))); }, "fewer than six slices is implemented only for sampling", "a stored cube with three slices was accepted");
+    const auto storedModes = ResourceMaterializer::RuntimeImageModes(image);
+    require(storedModes[ResourceMaterializer::RuntimeImageMode(image, descriptor, storedModes)].cube, "a stored cube with three slices did not select a cube runtime mode");
+    require(ResourceMaterializer::ShortCubeFaceLimit(descriptor) == 3u, "a stored cube with three slices reported a face limit other than 3");
+    image.table = 0u;
+    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, ResourceMaterializer::RuntimeImageModes(image))); }, "fewer than six slices is not implemented for BY2 and BY4 accesses", "a stored cube with three slices selected through an image table was accepted");
 }
 
 void verifyShortCubeQueryMode() {
@@ -17449,6 +17641,7 @@ int main(int argc, char** argv) {
         verifyLegacyPixelRequests();
         verifyPixelExportReplay();
         verifyPixelParameterSlots();
+        verifyBarycentricBuiltinsReadFragCoord();
         verifyHostInterpolationFirst();
         verifyF16PixelParameterSlots();
         verifyComputedTexelOffsets();
