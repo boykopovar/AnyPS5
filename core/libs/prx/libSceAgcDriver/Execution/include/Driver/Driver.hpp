@@ -61,13 +61,6 @@ struct DrawTail;
 struct SplitTableCallParts;
 
 std::uint64_t DispatchRelocationsMade();
-struct MapImportCounts {
-    std::uint64_t queued = 0;
-    std::uint64_t imported = 0;
-    std::uint64_t underLock = 0;
-    std::uint64_t skipped = 0;
-};
-
 struct PrecheckMemoCounts {
     std::uint64_t hits = 0;
     std::uint64_t records = 0;
@@ -78,7 +71,6 @@ public:
     static Driver& Get();
     static std::uint64_t GpuMapImportThreads();
     static void DrainMapImports();
-    static MapImportCounts MapImportCounters();
     ~Driver();
     void Shutdown();
     void WaitIdle();
