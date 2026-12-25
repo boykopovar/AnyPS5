@@ -990,13 +990,14 @@ function storedConfiguration(titleId = 'PPSA01234') {
     return JSON.stringify({
         version: 1, titleId, entries: [{action: 'Cross', type: 'KEY', value: 'V'}],
         settings: [{name: 'MouseSensitivity', value: '2'}],
-        controllerRemaps: [{button: 'a', destination: 'Circle'}], mappingDirty: true, titleDirty: true
+        controllerRemaps: [{button: 'a', destination: 'Circle'}],
+        axisRemaps: [{axis: 'lefty', destination: '-LeftStickY'}], mappingDirty: true, titleDirty: true
     });
 }
 
 test('reloading restores the draft without changing its bindings, settings, remaps or title ID', async t => {
     const storage = draftStorage();
-    await t.test('edit all four parts', async sub => {
+    await t.test('edit all five parts', async sub => {
         const app = await setup(sub, 'draft-edit', storage);
         await app.importFile('anyps5-input.PPSA00001.ini', 'Cross = KEY:J\n');
         assert.equal(storage.getItem(draftKey), null);
@@ -1004,6 +1005,7 @@ test('reloading restores the draft without changing its bindings, settings, rema
         changeValue(binding, 'V');
         changeValue(mouseSensitivity(app), '2', 'input');
         changeValue(app.get('controller-remaps').querySelectorAll('select')[0], 'Circle');
+        changeValue(app.get('axis-remaps').querySelectorAll('select')[1], '-LeftStickY');
         changeValue(app.get('profile-title-id'), 'PPSA01234', 'input');
         assert.deepEqual(JSON.parse(storage.getItem(draftKey)), JSON.parse(storedConfiguration()));
     });
@@ -1018,7 +1020,7 @@ test('reloading restores the draft without changing its bindings, settings, rema
         assert.equal(app.get('draft-dialog').open, false);
         assert.equal(app.get('profile-title-id').value, 'PPSA01234');
         assert.equal(app.get('preview-name').textContent, 'anyps5-input.PPSA01234.ini');
-        assert.equal(app.get('preview').value, 'Cross = KEY:V\nMouseSensitivity = 2\nSDLButton:a = Circle\n');
+        assert.equal(app.get('preview').value, 'Cross = KEY:V\nMouseSensitivity = 2\nSDLButton:a = Circle\nSDLAxis:lefty = -LeftStickY\n');
         assert.equal(document.activeElement, app.get('content'));
         assert.equal(app.get('status').textContent, 'Unsaved draft restored.');
         assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
@@ -1032,9 +1034,9 @@ test('reloading restores the draft without changing its bindings, settings, rema
     });
 });
 
-test('restoring a title-only draft retains a TURBO binding', async t => {
+test('restoring a title-only draft retains a TURBO binding and an axis remap', async t => {
     const storage = draftStorage();
-    const ini = 'Cross = TURBO KEY:J\nCircle = KEY:K\n';
+    const ini = 'Cross = TURBO KEY:J\nCircle = KEY:K\nSDLAxis:righty = -RightStickY\n';
     await t.test('import and change only the title ID', async sub => {
         const app = await setup(sub, 'draft-turbo-edit', storage);
         await app.importFile('anyps5-input.PPSA00001.ini', ini);
@@ -1051,6 +1053,15 @@ test('restoring a title-only draft retains a TURBO binding', async t => {
         app.get('download').click();
         assert.equal(storage.getItem(draftKey), null);
     });
+});
+
+test('a draft stored without axis remaps is still offered and restored', async t => {
+    const data = JSON.parse(storedConfiguration());
+    delete data.axisRemaps;
+    const app = await setup(t, 'draft-without-axis-remaps', draftStorage(JSON.stringify(data)));
+    assert.equal(app.get('draft-dialog').open, true);
+    app.get('restore-draft').click();
+    assert.equal(app.get('preview').value, 'Cross = KEY:V\nMouseSensitivity = 2\nSDLButton:a = Circle\n');
 });
 
 test('discarding the startup draft removes it and keeps a clean editor', async t => {
@@ -1122,6 +1133,7 @@ for (const [name, raw] of [
     ['non-JSON', '{'],
     ['unknown version', storedConfiguration().replace('"version":1', '"version":99')],
     ['unknown controller binding', storedConfiguration().replace('"destination":"Circle"', '"destination":"Invalid"')],
+    ['trigger destination on a stick axis', storedConfiguration().replace('"destination":"-LeftStickY"', '"destination":"R2"')],
     ['duplicate setting', storedConfiguration().replace('[{"name":"MouseSensitivity","value":"2"}]', '[{"name":"MouseSensitivity","value":"2"},{"name":"MouseSensitivity","value":"3"}]')],
     ['oversized', 'x'.repeat(4 * 1024 * 1024 + 1)]
 ]) {

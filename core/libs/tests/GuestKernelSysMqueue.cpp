@@ -467,6 +467,12 @@ void BadPointers() {
     Require(kmq_timedsend_nid_postfix(queue, nullptr, 0, 1, nullptr) == 0);
     Require(Receive(queue).empty());
     for (const void* pointer : bad) {
+        const auto badPath = static_cast<const char*>(pointer);
+        Require(kmq_open_nid_postfix(badPath, ORdwr | OCreat, 0600, nullptr) == -1 && Error() == Efault);
+        Require(kmq_open_nid_postfix(badPath, ORdwr, 0600, nullptr) == -1 && Error() == Efault);
+        Require(kmq_unlink_nid_postfix(badPath) == -1 && Error() == Efault);
+    }
+    for (const void* pointer : bad) {
         const auto badAttr = static_cast<const GuestMqAttr*>(pointer);
         auto badOut = const_cast<GuestMqAttr*>(badAttr);
         const auto createBad = Name("badcreate");
