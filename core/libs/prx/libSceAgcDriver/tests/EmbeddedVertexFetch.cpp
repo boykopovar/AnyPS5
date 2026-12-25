@@ -198,6 +198,7 @@ int IndexProvenanceAdmission() {
         lateOffset.insert(lateOffset.end() - 1, 0xbe900382u);
         accepted("entry offset overwritten after last fetch", lateOffset, 8u, {24u});
         prefixRejected("F64 conversion overwrites vertex index high word", {0x7e082100u});
+        prefixRejected("F64 conversion overwrites instance index high word", {0x7e0e2100u});
         snapshotRejected("F64 conversion overwrites snapshot high word", {0x7e042100u});
         prefixRejected("F64 add overwrites vertex index high word", {0xd5640004u, 0x00020500u});
         snapshotRejected("F64 add overwrites snapshot high word", {0xd5640002u, 0x00020500u});
@@ -227,7 +228,19 @@ int IndexProvenanceAdmission() {
         rejected("post-fetch branch returns to offset adds", backedge);
         auto secondFetch = baseline;
         secondFetch.insert(secondFetch.end() - 1, {0x7e060280u, 0xe0002000u, 0x80050b03u});
-        rejected("second fetch uses an overwritten snapshot", secondFetch);
+        accepted("overwritten snapshot keeps only the first fetch", secondFetch, 8u, {24u});
+        auto narrowMove = baseline;
+        narrowMove.insert(narrowMove.begin() + 4, 0x7e0e0280u);
+        accepted("single-register move before snapshot", narrowMove, 8u, {28u});
+        auto branchAroundSelect = baseline;
+        branchAroundSelect.insert(branchAroundSelect.begin() + 4, 0xbf840001u);
+        rejected("forward branch around snapshot", branchAroundSelect);
+        auto branchAroundNop = baseline;
+        branchAroundNop.insert(branchAroundNop.begin() + 5, {0xbf840001u, 0xbf800000u});
+        accepted("forward branch around unrelated code", branchAroundNop, 8u, {32u});
+        auto branchAroundDescriptor = baseline;
+        branchAroundDescriptor.insert(branchAroundDescriptor.begin() + 2, 0xbf840002u);
+        rejected("forward branch around descriptor load", branchAroundDescriptor);
         prefixRejected("relative scalar destination before offset adds", {0xbea83000u});
         snapshotRejected("relative vector destination before fetch", {0x7e288500u});
         auto repeatedVertex = baseline;
