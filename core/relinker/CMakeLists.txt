@@ -1222,6 +1222,8 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_elf_header.py $<TARGET_FILE:relinker>)
         add_test(NAME windows_process_parameters COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_windows_process_parameters.py $<TARGET_FILE:relinker>)
+        add_test(NAME process_parameter_record COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_process_parameter_record.py $<TARGET_FILE:relinker>)
         add_test(NAME weak_imports COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_weak_imports.py $<TARGET_FILE:relinker>)
         add_test(NAME windows_guest_weak_imports COMMAND ${Python3_EXECUTABLE}
@@ -1501,6 +1503,9 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
     add_test(NAME macos_sce_relro COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_macos_sce_relro.py $<TARGET_FILE:relinker>)
     set_tests_properties(macos_sce_relro PROPERTIES TIMEOUT 30 LABELS relinker)
+    add_test(NAME macos_exec_segment_fixups COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_macos_exec_segment_fixups.py $<TARGET_FILE:relinker>)
+    set_tests_properties(macos_exec_segment_fixups PROPERTIES TIMEOUT 60 LABELS relinker)
     add_test(NAME macos_guest_weak_imports COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_macos_guest_weak_imports.py $<TARGET_FILE:relinker>)
     set_property(TEST macos_guest_weak_imports APPEND PROPERTY LABELS relinker)
@@ -1512,7 +1517,7 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
     set_tests_properties(macos_code_signature PROPERTIES TIMEOUT 60 LABELS relinker)
     if(APPLE)
         set_tests_properties(macos_trace_imports macos_guest_weak_exports macos_executable_exports macos_guest_weak_imports
-            macos_sce_relro macos_code_signature PROPERTIES RUN_SERIAL TRUE)
+            macos_sce_relro macos_exec_segment_fixups macos_code_signature PROPERTIES RUN_SERIAL TRUE)
     endif()
 endif()
 

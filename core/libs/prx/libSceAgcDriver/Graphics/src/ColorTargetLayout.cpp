@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstring>
@@ -174,13 +175,14 @@ ColorTargetLayout::ColorTargetLayout(std::uint32_t width, std::uint32_t height, 
         case ColorTileMode::GcnThinPrt:
         case ColorTileMode::GcnThin2DPrt: {
             const auto geometry = GcnTiling(ColorTextureTileMode(mode), bytesPerElement);
-            require((pipeBankXor & ~(geometry.bankMask << geometry.bankShift)) == 0, "AGC graphics: a PS4 color bank XOR applies only to the bank bits of a 2D-tiled mode");
+            require(pipeBankXor == 0 || (geometry.bankMask != 0u && (pipeBankXor & ~GcnSwizzleMask(geometry)) == 0), "AGC graphics: a PS4 color swizzle applies only to the pipe and bank bits of a 2D-tiled mode");
             blockWidth = geometry.blockWidth;
             blockHeight = geometry.blockHeight;
             pitch = (width + blockWidth - 1u) / blockWidth * blockWidth;
             paddedHeight = (height + blockHeight - 1u) / blockHeight * blockHeight;
             gcn = true;
             gcnEquation = geometry.equation;
+            if (geometry.bankMask != 0u) baseAlignment = static_cast<std::size_t>(geometry.bankMask + 1u) << geometry.bankShift;
             break;
         }
         case ColorTileMode::GcnThick1D: {
@@ -196,6 +198,7 @@ ColorTargetLayout::ColorTargetLayout(std::uint32_t width, std::uint32_t height, 
         default: throw std::runtime_error("AGC graphics: unsupported color tile mode");
     }
     blockBytes = gcn ? static_cast<std::size_t>(blockWidth) * blockHeight * bytesPerElement : ColorTileModeBlockBytes(mode);
+    if (baseAlignment == 0u) baseAlignment = gcn ? std::min<std::size_t>(blockBytes, 256u) : blockBytes;
     const auto size = static_cast<std::uint64_t>(pitch) * paddedHeight * bytesPerElement;
     require(size <= std::numeric_limits<std::size_t>::max(), "AGC graphics: color surface size overflow");
     bytes = static_cast<std::size_t>(size);
@@ -219,7 +222,7 @@ std::size_t ColorTargetLayout::offset(std::uint32_t x, std::uint32_t y) const {
             inBlock ^= (parity(coordinates) << bit);
         }
     }
-    return block * Alignment() + (inBlock ^ pipeBankXor);
+    return block * blockBytes + (inBlock ^ pipeBankXor);
 }
 
 std::size_t ColorTargetLayout::Offset(std::uint32_t x, std::uint32_t y) const {

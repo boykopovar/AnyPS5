@@ -83,5 +83,5 @@ test('serialize and parseIni reject the wrong container types', () => {
     assert.throws(() => serialize([], [], 'nope'), {name: 'TypeError', message: 'Controller remaps must be a list.'});
     assert.throws(() => serialize([], [{name: 'MouseSensitivity', value: '0'}]), /MouseSensitivity must be a number greater than 0/u);
     assert.throws(() => parseIni(5), {name: 'TypeError', message: 'INI content must be text.'});
-    assert.deepEqual(parseIni(''), {entries: [], settings: [], controllerRemaps: [], errors: [], warnings: []});
+    assert.deepEqual(parseIni(''), {entries: [], settings: [], controllerRemaps: [], axisRemaps: [], errors: [], warnings: []});
 });
