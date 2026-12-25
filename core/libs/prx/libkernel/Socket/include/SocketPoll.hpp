@@ -72,7 +72,7 @@ extern "C" void KernelSetSocketIoctlControl_nid_no_patch(KernelSocketPoll::Ioctl
 extern "C" bool KernelControlSocketIoctl_nid_no_patch(int descriptor, std::uint32_t request, void* argument, int* error);
 extern "C" void KernelSetSocketNativeLookup_nid_no_patch(KernelSocketPoll::NativeLookup lookup);
 extern "C" bool KernelFindSocketNative_nid_no_patch(int descriptor, std::shared_ptr<void>* owner, std::uintptr_t* native);
-extern "C" void KernelReapRaisedDeliveries_nid_no_patch();
+extern "C" bool KernelReapRaisedDeliveries_nid_no_patch();
 extern "C" bool KernelLookupSocketNative_nid_no_patch(int descriptor, std::shared_ptr<void>* owner, std::uintptr_t* native);
 extern "C" bool KernelSocketUrgentPending_nid_no_patch(std::uintptr_t native);
 #ifdef __linux__

@@ -171,6 +171,21 @@ class HistoryCsvTests(unittest.TestCase):
 
 
 class HistoryReportOutputTests(unittest.TestCase):
+    def test_file_output_is_rejected_before_history_collection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "reports"
+            output.write_bytes(b"preserve original")
+            stderr = io.StringIO()
+            with patch.object(progress_history, "collect", side_effect=AssertionError("history was collected")) as collect, \
+                    contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+                progress_history.main([str(output), "--cache", str(root / "counts.json")])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(str(output), stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+            self.assertFalse(collect.called)
+            self.assertEqual(output.read_bytes(), b"preserve original")
+
     def test_report_output_errors_are_usage_errors_and_allow_retry(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

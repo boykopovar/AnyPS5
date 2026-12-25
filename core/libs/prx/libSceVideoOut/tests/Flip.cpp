@@ -249,6 +249,18 @@ void testReopenMemoryWait(bool overlaps) {
     LibcRunShutdown_nid_postfix();
 }
 
+void checkFlipTimes(int handle, std::uint64_t beforeSubmit, std::uint64_t afterSubmit) {
+    std::uint64_t submitted = 0;
+    std::uint64_t flipped = 0;
+    alignas(VideoOutFlipStatus) std::array<std::uint8_t, sizeof(VideoOutFlipStatus)> raw{};
+    check(sceVideoOutGetFlipStatus(handle, reinterpret_cast<VideoOutFlipStatus*>(raw.data())) == 0, "reading the flip status failed");
+    const auto afterFlip = sceKernelReadTsc();
+    std::memcpy(&flipped, raw.data() + 16, sizeof(flipped));
+    std::memcpy(&submitted, raw.data() + 32, sizeof(submitted));
+    check(beforeSubmit <= submitted && submitted <= afterSubmit, "the flip status does not hold the time counter of the submission");
+    check(submitted < flipped && flipped <= afterFlip, "the flip status does not hold the time counter of the flip");
+}
+
 void checkPs4FlipStatus(int handle) {
     alignas(VideoOutFlipStatus) std::array<std::uint8_t, sizeof(VideoOutFlipStatus)> raw{};
     raw.fill(0xaa);
@@ -343,11 +355,18 @@ void testPs4Buffers() {
     checkPs4VblankStatus(handle);
     {
         const auto cfg = VideoOutDriver::Get().GetConfig(handle);
+        const auto beforeSubmit = sceKernelReadTsc();
         check(sceVideoOutSubmitFlip(handle, 1, 1, 7) == 0, "the PS4 flip was not accepted");
+        const auto afterSubmit = sceKernelReadTsc();
         std::unique_lock lock(cfg->mutex);
         check(cfg->vblankCond.wait_for(lock, std::chrono::seconds(15), [&] { return (cfg->failure && cfg->flipStatus.flipPendingNum == 0) || cfg->flipStatus.count == 1; }), "the PS4 flip did not complete");
         if (cfg->failure) std::rethrow_exception(cfg->failure);
         check(cfg->flipStatus.flipArg == 7 && cfg->flipStatus.currentBuffer == 1, "the PS4 flip status is wrong");
+        lock.unlock();
+        checkFlipTimes(handle, beforeSubmit, afterSubmit);
+        check(sceVideoOutWaitVblank(handle) == 0, "waiting for the PS4 vblank failed");
+        VideoOutVblankStatusPs4 vblank;
+        check(sceVideoOutGetVblankStatus(handle, reinterpret_cast<VideoOutVblankStatus*>(&vblank)) == 0 && vblank.count > 0 && vblank.tsc > 0 && vblank.tsc <= sceKernelReadTsc(), "the PS4 vblank status does not hold the time counter of the vblank");
     }
     const auto cfg = VideoOutDriver::Get().GetConfig(handle);
     auto changed = attribute;
@@ -905,7 +924,7 @@ void testControls() {
     check(sceVideoOutUnregisterBuffers(handle, 0) == 0, "buffer unregistration failed");
     check(owner->GetTriggeredEvents(&event, 1) == 0, "VRR status event triggered without a VRR change");
     KernelEvent vrrStatus{};
-    vrrStatus.ident = VIDEO_OUT_EVENT_VRR_STATUS;
+    vrrStatus.ident = VideoOutEventIdent(VIDEO_OUT_EVENT_VRR_STATUS, handle);
     vrrStatus.filter = EVFILT_VIDEO_OUT;
     check(sceVideoOutGetEventId(&vrrStatus) == VIDEO_OUT_EVENT_VRR_STATUS, "VRR status event id rejected");
     check(sceVideoOutVrrPegToFixedRate(handle, 0, 0) == 0, "VRR peg on an open handle failed");
@@ -956,13 +975,16 @@ void testPresentation() {
             target = cfg->flipStatus.count + 1;
             previousVblank = cfg->lastFlipVblank;
         }
+        const auto beforeSubmit = sceKernelReadTsc();
         sceVideoOutSubmitFlip(handle, index, 1, -123456789);
+        const auto afterSubmit = sceKernelReadTsc();
         std::unique_lock lock(cfg->mutex);
         check(cfg->vblankCond.wait_for(lock, std::chrono::seconds(15), [&] { return (cfg->failure && cfg->flipStatus.flipPendingNum == 0) || cfg->flipStatus.count == target; }), "presentation did not complete");
         if (cfg->failure) std::rethrow_exception(cfg->failure);
         check(cfg->flipStatus.flipArg == -123456789 && cfg->flipStatus.currentBuffer == index && cfg->flipStatus.flipPendingNum == 0, "presentation status is wrong");
         check(cfg->lastFlipVblank >= previousVblank + 3, "flip rate did not wait for its interval");
         lock.unlock();
+        checkFlipTimes(handle, beforeSubmit, afterSubmit);
         attribute.width = 65;
         attribute.height = 33;
         sceVideoOutSubmitChangeBufferAttribute2(handle, 0, &attribute, nullptr);
