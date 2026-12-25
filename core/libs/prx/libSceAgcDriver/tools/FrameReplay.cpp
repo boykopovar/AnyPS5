@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -168,6 +169,27 @@ std::uint64_t headerNumber(const std::string& header, std::string_view key) {
     return std::strtoull(header.c_str() + at + quoted.size(), nullptr, 10);
 }
 
+void requireMemoryInRanges(const FrameCaptureReader& reader) {
+    std::map<std::uint64_t, std::uint64_t> mapped;
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind != FrameMemoryKind::Range) continue;
+        auto& end = mapped[chunk.address];
+        end = std::max(end, chunk.address + chunk.bytes);
+    }
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind != FrameMemoryKind::Snapshot && chunk.kind != FrameMemoryKind::Delta) continue;
+        const auto end = chunk.address + chunk.bytes;
+        auto cursor = chunk.address;
+        auto range = mapped.upper_bound(cursor);
+        if (range != mapped.begin()) --range;
+        for (; range != mapped.end() && range->first <= cursor && cursor < end; ++range) cursor = std::max(cursor, range->second);
+        if (cursor >= end) continue;
+        char where[96];
+        std::snprintf(where, sizeof(where), " at 0x%llx (%llu bytes) reaches 0x%llx", static_cast<unsigned long long>(chunk.address), static_cast<unsigned long long>(chunk.bytes), static_cast<unsigned long long>(cursor));
+        throw std::runtime_error(std::string("frame replay: the memory ") + (chunk.kind == FrameMemoryKind::Delta ? "delta of group " + std::to_string(chunk.group) : std::string("snapshot")) + where + ", which no range of the capture maps");
+    }
+}
+
 bool recordedGpuWrites(const std::string& header) {
     if (header.empty()) throw std::runtime_error("frame replay: missing capture header; GPU write policy is unknown");
     std::optional<bool> recorded;
@@ -317,8 +339,12 @@ struct Skipped {
         bytes += chunk.bytes;
     }
 
+    bool Overlaps(std::uint64_t address, std::uint64_t bytes) const {
+        return std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return address < range.second && range.first < address + bytes; });
+    }
+
     bool Overlaps(const FrameMemoryChunk& chunk) const {
-        return std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return chunk.address < range.second && range.first < chunk.address + chunk.bytes; });
+        return Overlaps(chunk.address, chunk.bytes);
     }
 };
 
@@ -423,12 +449,14 @@ void requireWatch(const FrameMemoryChunk& chunk) {
 
 Skipped restoreMemory(const FrameCaptureReader& reader) {
     if (reader.Version() < 2) throw std::runtime_error("frame replay: calls format 1 does not record whether GPU writes had landed before each memory delta was read; record the capture again");
+    if (reader.Version() != AgcDriver::FrameCaptureWriter::CallsVersion) throw std::runtime_error("frame replay: calls format " + std::to_string(reader.Version()) + " does not leave the values queue workers stored out of its memory deltas, which would release waits before the replayed GPU work stores them; record the capture again");
     std::uintptr_t base = 0;
     std::size_t size = 0;
     GuestArena::GuestArenaRange_nid_postfix(&base, &size);
     if (!reader.Header().empty() && headerNumber(reader.Header(), "arena_base") != base) throw std::runtime_error("frame replay: the guest arena is at a different address than in the capture");
     const bool gpuWritesRecorded = recordedGpuWrites(reader.Header());
     validateRangeOverlaps(reader);
+    requireMemoryInRanges(reader);
     progress();
     Skipped skipped;
     const auto host = mapHostRanges(reader, skipped);
@@ -1093,11 +1121,18 @@ struct Replay {
     bool atCapturedPark(const FrameCall& call) {
         std::array<AgcDriver::AwaitedWait, 64> awaited{};
         const auto count = AgcDriverAwaitedWaits_nid_postfix(awaited.data(), awaited.size());
-        std::vector<std::uint64_t> parked;
-        for (std::size_t slot = 0; slot < count; ++slot) parked.push_back(awaited[slot].address);
+        constexpr std::size_t fields = 4;
+        if (call.values.size() != 2 + fields * call.values[1]) throw std::runtime_error("frame replay: memory delta at call " + std::to_string(call.ordinal) + " lists " + std::to_string(call.values[1]) + " parked waits in " + std::to_string(call.values.size()) + " values");
+        std::vector<std::array<std::uint64_t, 4>> parked;
+        for (std::size_t slot = 0; slot < count; ++slot) {
+            const auto& wait = awaited[slot];
+            parked.push_back(wait.bytes != 0 ? std::array<std::uint64_t, 4>{wait.address, wait.reference, wait.mask, wait.function | (std::uint64_t{wait.bytes} << 32u)} : std::array<std::uint64_t, 4>{wait.address, 0, 0, 0});
+        }
         std::ranges::sort(parked);
+        std::vector<std::uint64_t> flat;
+        for (const auto& wait : parked) flat.insert(flat.end(), wait.begin(), wait.end());
         const auto [accepted, completed] = progress();
-        return accepted - completed == call.accepted - call.completed && std::ranges::equal(parked, std::span(call.values).subspan(2));
+        return accepted - completed == call.accepted - call.completed && std::ranges::equal(flat, std::span(call.values).subspan(2));
     }
 
     void restoreAtCapturedPark(const FrameCall& call) {
@@ -1161,15 +1196,28 @@ struct Replay {
         return value;
     }
 
-    static std::vector<AgcDriver::AwaitedWait> heldWaits() {
+    std::vector<AgcDriver::AwaitedWait> heldWaits() const {
         std::array<AgcDriver::AwaitedWait, 64> awaited{};
         const auto count = AgcDriverAwaitedWaits_nid_postfix(awaited.data(), awaited.size());
         std::vector<AgcDriver::AwaitedWait> held;
         for (std::size_t slot = 0; slot < count; ++slot) {
-            if (!rewindWait(awaited[slot]) && awaited[slot].bytes != 0) held.push_back(awaited[slot]);
+            const auto& wait = awaited[slot];
+            if (!rewindWait(wait) && wait.bytes != 0 && !skipped.Overlaps(wait.address, wait.bytes)) held.push_back(wait);
         }
         if (held.size() < 2) held.clear();
         return held;
+    }
+
+    template<class Operand>
+    static void storeRecorded(const StagedWord& word, std::size_t at) {
+        std::array<std::byte, sizeof(Operand)> maskBytes{};
+        for (std::size_t byte = 0; byte < maskBytes.size(); ++byte) maskBytes[byte] = ((word.recorded >> (at + byte)) & 1u) != 0 ? std::byte{0xff} : std::byte{0};
+        const auto mask = std::bit_cast<Operand>(maskBytes);
+        Operand recorded = 0;
+        std::memcpy(&recorded, word.value.data() + at, sizeof(recorded));
+        std::atomic_ref<Operand> target(*reinterpret_cast<Operand*>(static_cast<std::uintptr_t>(word.address + at)));
+        auto current = target.load(std::memory_order_relaxed);
+        while (!target.compare_exchange_weak(current, (current & ~mask) | (recorded & mask), std::memory_order_seq_cst, std::memory_order_relaxed)) {}
     }
 
     void releaseStaged(const std::vector<StagedWord>& words) {
@@ -1183,13 +1231,11 @@ struct Replay {
             const SettledHold hold{true};
             if (!settled) return;
             AgcDriverPrepareCommandWrite_nid_no_patch(word.address, word.value.size());
-            auto value = word.value;
-            const auto current = sampled(word.address, value.size());
-            for (std::size_t at = 0; at < value.size(); ++at) {
-                if (((word.recorded >> at) & 1u) == 0) value[at] = current[at];
+            const auto width = labelWidth(word.address, word.value.size());
+            for (std::size_t at = 0; at < word.value.size(); at += width) {
+                if (width == sizeof(std::uint64_t)) storeRecorded<std::uint64_t>(word, at);
+                else storeRecorded<std::uint32_t>(word, at);
             }
-            AgcDriver::GuestMemory::StoreLabelWords(word.address, value, labelWidth(word.address, value.size()));
-            std::atomic_thread_fence(std::memory_order_seq_cst);
         }
     }
 
@@ -1252,6 +1298,7 @@ struct Replay {
             if (!rewindWait(awaited[slot])) awaitWords(awaited[slot], AwaitedWord::Publish::Control);
         }
         std::ranges::sort(words, {}, &AwaitedWord::address);
+        std::vector<std::size_t> order;
         std::vector<StagedWord> controls;
         std::vector<StagedWord> releases;
         std::vector<std::size_t> candidates;
@@ -1266,6 +1313,10 @@ struct Replay {
             const auto firstWord = std::ranges::upper_bound(words, chunk->address, {}, [](const auto& word) { return word.address + word.width; });
             const auto pastWords = std::find_if(firstWord, words.end(), [&](const auto& word) { return word.address >= chunk->address + size; });
             const std::span local(firstWord, pastWords);
+            for (std::size_t index = 0; index < held.size(); ++index) {
+                const auto& wait = held[index];
+                if (wait.address < chunk->address + size && chunk->address < wait.address + wait.bytes && std::ranges::find(order, index) == order.end()) order.push_back(index);
+            }
             const auto copyDelta = [&](std::size_t begin, std::size_t end) {
                 for (auto& word : local) {
                     const auto low = std::max(word.address, chunk->address + begin);
@@ -1318,6 +1369,9 @@ struct Replay {
             else if (word.publish == AwaitedWord::Publish::Control) controls.push_back(std::move(published));
             else if (!again || (value & AgcDriver::Pm4::RewindValid) == 0 || polledAt(word.address)) releases.push_back(std::move(published));
         }
+        std::ranges::stable_sort(staged, {}, [&](const StagedWord& word) {
+            return std::ranges::find_if(order, [&](std::size_t index) { return held[index].address < word.address + word.value.size() && word.address < held[index].address + held[index].bytes; }) - order.begin();
+        });
         for (const auto* published : {&controls, &releases}) {
             for (const auto& word : *published) AgcDriver::GuestMemory::StoreLabelWords(word.address, word.value, word.value.size());
         }
@@ -2035,7 +2089,7 @@ int run(const Options& options) {
         if (pass > 0) {
             const auto resetStart = Clock::now();
             reset = resetMemory(reader, replay.skipped, resetSince, options.resetFault, options.verifyReset);
-            if (reader.Version() == AgcDriver::FrameCaptureWriter::CallsVersionResumed) AgcDriverResetReplayQueueState_nid_no_patch();
+            AgcDriverResetReplayQueueState_nid_no_patch();
             resetSeconds = std::chrono::duration<double>(Clock::now() - resetStart).count() - reset.verifySeconds;
             replay.pass = pass;
             replay.recording = false;
@@ -2054,7 +2108,7 @@ int run(const Options& options) {
                 replay.outputs.emplace(handle, std::move(output));
             }
             for (auto call = calls.begin(); call != frameStart; ++call) {
-                if (call->kind == FrameCallKind::ReserveEopFlip || (reader.Version() == AgcDriver::FrameCaptureWriter::CallsVersionResumed && call->kind == FrameCallKind::Submit)) replay.execute(*call);
+                if (call->kind == FrameCallKind::ReserveEopFlip || call->kind == FrameCallKind::Submit) replay.execute(*call);
             }
         }
         Pass measured{replay.frames.Times().size(), 0, 0.0, replay.paceTimeouts.load(), replay.syntheticReleases.load(), reset.rewritten, reset.rewrittenOwned, reset.compared, reset.flushed, reset.rangeBytes, resetSeconds, reset.verifySeconds, reset.workers, reset.retired};

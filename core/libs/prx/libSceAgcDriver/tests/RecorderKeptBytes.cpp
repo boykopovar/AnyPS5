@@ -172,6 +172,24 @@ void OpenBatchUnderBudget() {
     Expect(recorder.InFlightKeptBytes() == 0, "a synced recorder still counts " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes in flight");
 }
 
+void KeepCountsBytesOfARetainedOwner() {
+    mock = MockDevice{};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(mockContext());
+    auto object = std::make_shared<int>(1);
+    recorder.Keep(object);
+    recorder.Keep(object, 100);
+    recorder.Keep(object, 20);
+    Expect(object.use_count() == 2, "a batch kept one owner " + std::to_string(object.use_count() - 1) + " times");
+    auto other = std::shared_ptr<int>(object.get(), [](int*) {});
+    recorder.Keep(other, 3);
+    Expect(other.use_count() == 2, "Keep dropped a second owner at the same address");
+    recorder.Keep(nullptr, 1000);
+    recorder.Submit();
+    Expect(recorder.InFlightKeptBytes() == 123, "the batch counts " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes, not the bytes of every Keep");
+    recorder.Sync();
+}
+
 void InFlightWithinTwiceTheBudget() {
     mock = MockDevice{};
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -456,6 +474,7 @@ int main() {
             Expect(weak.expired() && other.use_count() == 1, "retention outlived batch completion");
         }
         OpenBatchUnderBudget();
+        KeepCountsBytesOfARetainedOwner();
         InFlightWithinTwiceTheBudget();
         SyncedWithinTwiceTheBudget();
         CountFollowsEveryPath();
