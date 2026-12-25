@@ -834,63 +834,75 @@ int RunKeyWriteAfterMemo(AgcDriver::VulkanDevice& device, std::uint8_t* block, K
     return 0;
 }
 
-constexpr std::size_t LateWriteOffset = 0x8000;
-constexpr std::size_t LateWriteBytes = 4096;
-constexpr std::uint8_t LateWriteValue = 0x5a;
-std::uint32_t lateWrites = 0;
+struct GuestWrite {
+    std::size_t offset = 0;
+    std::size_t bytes = 0;
+    std::uint8_t value = 0;
+};
 
-void WriteDuringStore(std::uint64_t address, std::size_t) {
-    ++lateWrites;
-    std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(address + LateWriteOffset)), LateWriteValue, LateWriteBytes);
+GuestWrite writeBeforeSnapshot;
+GuestWrite writeDuringRoundTrip;
+std::uint32_t roundTrips = 0;
+
+void ApplyGuestWrite(std::uint64_t address, const GuestWrite& write) {
+    std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(address + write.offset)), write.value, write.bytes);
 }
 
 int RunGuestWriteDuringStore(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
     constexpr std::uint8_t OldValue = 0x55;
+    constexpr std::uint8_t InverseOldValue = 0xaa;
+    struct Case {
+        const char* name;
+        bool cleared;
+        GuestWrite before;
+        GuestWrite during;
+        bool blockLeft;
+    };
+    constexpr std::array<Case, 3> cases{{
+        {"a cleared surface, a page written during the round trip", true, {}, {0x8000, 4096, 0x5a}, false},
+        {"a cleared surface, part of a page written before the snapshot and the inverse of its old bytes after it", true, {0xa000, 64, 0x5a}, {0xa800, 64, InverseOldValue}, false},
+        {"a stored surface, a page written during the round trip", false, {}, {0x8000, 4096, 0x5a}, true},
+    }};
     auto* texels = block;
     auto* keys = block + KeysOffset;
     const auto surface = AddressOf(texels);
-    std::memset(texels, OldValue, SurfaceBytes);
-    std::memset(keys, 0x00, KeyBytes);
-    AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto texture = TextureDescriptor(texels, keys);
     std::vector<std::uint32_t> writeData(16, 0u);
     std::copy(texture.begin(), texture.end(), writeData.begin() + 4);
-    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-    Dispatch(device, WriteCode, writeData);
-    Require(StorageTexture::FindPending(surface, SurfaceBytes) != nullptr, "guest write during the store of a cleared surface: the kernel's write left no pending storage image");
-    Require(Count(texels, SurfaceBytes, OldValue) == SurfaceBytes, "guest write during the store of a cleared surface: the texels were stored before the flush");
-    lateWrites = 0;
-    StorageTexture::SetStoreRoundTripHookForTest(&WriteDuringStore);
-    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test guest write during the store of a cleared surface");
-    StorageTexture::SetStoreRoundTripHookForTest(nullptr);
-    device.WaitIdle();
-    Require(lateWrites == 1, "guest write during the store of a cleared surface: the store made no GPU round trip of its own");
-    RequireKeys(keys, 0xff, "guest write during the store of a cleared surface: the keys after the store");
     const AgcDriver::Graphics::ColorTargetLayout layout(Side, Side, AgcDriver::Graphics::ColorTileMode::RenderTarget, 4);
-    std::size_t wrong = 0;
-    for (std::uint32_t y = 0; y < Side; ++y) {
-        for (std::uint32_t x = 0; x < Side; ++x) {
-            const auto offset = layout.Offset(x, y);
-            if (offset >= LateWriteOffset && offset < LateWriteOffset + LateWriteBytes) continue;
-            std::uint32_t texel = 0;
-            std::memcpy(&texel, texels + offset, 4);
-            if (texel != (y == 0 && x < Threads ? 0xffffffffu : 0u)) ++wrong;
-        }
+    std::string failed;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    for (const auto& test : cases) {
+        const std::string what = std::string("guest writes during a store, ") + test.name;
+        std::memset(texels, OldValue, SurfaceBytes);
+        if (test.cleared) std::memset(keys, 0x00, KeyBytes);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        Dispatch(device, WriteCode, writeData);
+        Require(StorageTexture::FindPending(surface, SurfaceBytes) != nullptr && Count(texels, SurfaceBytes, OldValue) == SurfaceBytes, what + ": the kernel's write is not pending");
+        roundTrips = 0;
+        writeBeforeSnapshot = test.before;
+        writeDuringRoundTrip = test.during;
+        StorageTexture::SetStorePreparedHookForTest([](std::uint64_t address, std::size_t) { ApplyGuestWrite(address, writeBeforeSnapshot); });
+        StorageTexture::SetStoreRoundTripHookForTest([](std::uint64_t address, std::size_t) {
+            ++roundTrips;
+            ApplyGuestWrite(address, writeDuringRoundTrip);
+        });
+        StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test guest writes during a store");
+        StorageTexture::SetStorePreparedHookForTest(nullptr);
+        StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        device.WaitIdle();
+        Require(roundTrips == 1, what + ": the store made no GPU round trip of its own");
+        RequireKeys(keys, 0xff, what + ": the keys after the store");
+        std::vector<std::uint8_t> expected(SurfaceBytes, test.blockLeft ? OldValue : 0x00);
+        for (std::uint32_t x = 0; x < Threads && !test.blockLeft; ++x) std::memset(expected.data() + layout.Offset(x, 0), 0xff, 4);
+        std::memset(expected.data() + test.during.offset, test.during.value, test.during.bytes);
+        std::size_t lost = 0;
+        std::size_t wrong = 0;
+        for (std::size_t at = 0; at < SurfaceBytes; ++at) (at >= test.during.offset && at < test.during.offset + test.during.bytes ? lost : wrong) += texels[at] != expected[at] ? 1u : 0u;
+        std::printf("%s: %zu of %zu bytes written after the snapshot are lost, %zu other bytes are wrong\n", what.c_str(), lost, test.during.bytes, wrong);
+        if (lost + wrong != 0) failed += "; " + what;
     }
-    const auto kept = Count(texels + LateWriteOffset, LateWriteBytes, LateWriteValue);
-    std::printf("guest write during the store of a cleared surface: %zu texels beside it do not hold the image, %zu of %zu written bytes are kept\n", wrong, kept, LateWriteBytes);
-    Require(wrong == 0, "guest write during the store of a cleared surface: texels that memory never held were left out of the store under uncompressed keys");
-    Require(kept == LateWriteBytes, "guest write during the store of a cleared surface: the store overwrote the guest's bytes");
-    std::memset(texels, OldValue, SurfaceBytes);
-    AgcDriver::GuestMemory::BumpCollectEpoch();
-    Dispatch(device, WriteCode, writeData);
-    lateWrites = 0;
-    StorageTexture::SetStoreRoundTripHookForTest(&WriteDuringStore);
-    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test guest write during the next store of the surface");
-    StorageTexture::SetStoreRoundTripHookForTest(nullptr);
-    device.WaitIdle();
-    Require(lateWrites == 1, "guest write during the next store of the surface: the store made no GPU round trip of its own");
-    Require(Count(texels, SurfaceBytes, OldValue) == SurfaceBytes - LateWriteBytes && Count(texels + LateWriteOffset, LateWriteBytes, LateWriteValue) == LateWriteBytes, "guest write during the next store of the surface: the block was not left to the guest although memory held its texels");
+    Require(failed.empty(), "guest memory holds neither the image nor the guest's later bytes" + failed);
     return 0;
 }
 

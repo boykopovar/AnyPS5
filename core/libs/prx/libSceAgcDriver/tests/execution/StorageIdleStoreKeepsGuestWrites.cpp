@@ -73,6 +73,11 @@ void GuestWritesDuringRoundTrip(std::uint64_t, std::size_t) {
     if (begin < end) std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(begin)), GuestPattern, static_cast<std::size_t>(end - begin));
 }
 
+void GuestWritesInverse(std::uint64_t, std::size_t) {
+    const auto begin = hookBegin.load(std::memory_order_relaxed);
+    std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(begin)), GuestPattern ^ 0xff, static_cast<std::size_t>(hookEnd.load(std::memory_order_relaxed) - begin));
+}
+
 void NoteLateReadBlocked() {
     if (lateReader) lateReadBlocked.store(true, std::memory_order_release);
 }
@@ -237,6 +242,25 @@ void RequireRefreshUploads(GuestSurface& surface, const char* when, const char* 
 
 std::size_t CountNot(std::span<const std::byte> bytes, std::uint8_t value) {
     return static_cast<std::size_t>(std::count_if(bytes.begin(), bytes.end(), [value](std::byte byte) { return byte != std::byte{value}; }));
+}
+
+void WriteTwiceAroundSnapshot(GuestSurface& surface, std::span<const std::byte> produced) {
+    Produce(surface);
+    const auto page = static_cast<std::size_t>(hookBegin.load(std::memory_order_relaxed) - surface.Address());
+    const auto unit = page & ~(UnitBytes - 1u);
+    StorageTexture::SetStorePreparedHookForTest(&GuestWritesDuringRoundTrip);
+    StorageTexture::SetStoreRoundTripHookForTest(&GuestWritesInverse);
+    IdleStore();
+    StorageTexture::SetStorePreparedHookForTest(nullptr);
+    StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+    std::vector<std::byte> stored(SurfaceBytes);
+    AgcDriver::GuestMemory::Read(surface.Address(), stored);
+    const auto lost = CountNot(std::span<const std::byte>(stored).subspan(page, 0x1000), GuestPattern ^ 0xff);
+    std::size_t missing = 0;
+    for (auto at = unit; at < unit + UnitBytes; ++at) missing += (at < page || at >= page + 0x1000) && stored[at] != produced[at] ? 1u : 0u;
+    std::printf("idle store guest writes: %zu of 4096 bytes the guest wrote again, inverted, during the round trip were overwritten, %zu image bytes beside them are missing\n", lost, missing);
+    Require(lost == 0, "idle store guest writes: the idle store overwrote bytes the guest wrote twice, before and after the snapshot");
+    Require(missing == 0, "idle store guest writes: a page written before the snapshot kept the rest of its block out of the store");
 }
 
 GuestTextureResource StorageSurface(std::uint64_t address, std::uint32_t height) {
@@ -666,6 +690,8 @@ int main(int argc, char** argv) {
         std::printf("idle store guest writes: %zu of %zu bytes the guest wrote after the store was prepared were overwritten\n", decidedLost, decided.size());
         Require(decidedLost == 0, "idle store guest writes: the idle store overwrote bytes the guest wrote after it was prepared");
         RequireRefreshUploads(surface, "after the store was prepared", "idle store guest writes: the image counted a guest write made after the store was prepared as already in it");
+
+        WriteTwiceAroundSnapshot(surface, produced);
 
         Produce(surface);
         hookCalls.store(0, std::memory_order_relaxed);
