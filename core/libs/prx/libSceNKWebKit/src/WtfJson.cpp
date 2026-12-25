@@ -156,6 +156,15 @@ void APS5_VABI ArrayWriteJSON(const Value* self, StringBuilder& output) {
     NKWebKit::WtfAbi::AppendCharacter(StringBuilderScope(output).builder, ']');
 }
 
+struct OwnedStringBuilder {
+    OwnedStringBuilder() = default;
+    OwnedStringBuilder(const OwnedStringBuilder&) = delete;
+    OwnedStringBuilder& operator=(const OwnedStringBuilder&) = delete;
+    ~OwnedStringBuilder() { NKWebKit::WtfAbi::Clear(builder); }
+
+    StringBuilder builder{};
+};
+
 RefPtr<Object> APS5_VABI ValueAsObject(Value* self) {
     Checked(self);
     return RefPtr<Object>(nullptr);
@@ -472,4 +481,21 @@ std::size_t APS5_VABI _ZNK3WTF8JSONImpl9ArrayBase10memoryCostEv(const ArrayBase*
         if (elem) cost += elem->vptr->memoryCost(elem);
     }
     return cost;
+}
+
+String APS5_VABI _ZNK3WTF8JSONImpl5Value12toJSONStringEv(const Value* self) {
+    const auto& value = Checked(self);
+    if (!value.vptr || !value.vptr->writeJSON) throw std::invalid_argument("invalid WTF JSON value");
+    OwnedStringBuilder result;
+    NKWebKit::WtfAbi::ReserveCapacity(result.builder, 512);
+    value.vptr->writeJSON(&value, result.builder);
+    return NKWebKit::WtfAbi::ToString(result.builder);
+}
+
+void APS5_VABI _ZNK3WTF8JSONImpl5Value9writeJSONERNS_13StringBuilderE(const Value* self, StringBuilder* output) {
+    ValueWriteJSON(self, Checked(output));
+}
+
+void APS5_VABI _ZNK3WTF8JSONImpl9ArrayBase9writeJSONERNS_13StringBuilderE(const ArrayBase* self, StringBuilder* output) {
+    ArrayWriteJSON(self, Checked(output));
 }
