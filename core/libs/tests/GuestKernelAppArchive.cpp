@@ -620,7 +620,7 @@ void Refusals() {
     Check(NotImplemented([fd] { (void)sceKernelFchmod(fd, 0444); }));
     Check(NotImplemented([fd] { (void)sceKernelFutimes(fd, nullptr); }));
     FileStat status{};
-    Check(sceKernelFstat(fd, &status) == 0 && status.st_size == 3);
+    Check(sceKernelFstat(fd, &status) == 0 && status.st_size == 3 && status.st_blksize == 0x10000);
     Check(sceKernelClose(fd) == 0);
 }
 
