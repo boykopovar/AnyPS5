@@ -180,6 +180,15 @@ void Release(Arena& arena, std::map<std::uintptr_t, Chunk>::iterator chunk) {
     }
 }
 
+void ShrinkInPlace(Arena& arena, std::map<std::uintptr_t, Chunk>::iterator chunk, std::size_t needed) {
+    const auto finish = chunk->first + needed;
+    const auto end = chunk->second.end;
+    if (finish >= end) return;
+    const auto tail = arena.chunks.emplace_hint(std::next(chunk), finish, Chunk{end, true});
+    chunk->second.end = finish;
+    Release(arena, tail);
+}
+
 bool InsideAllocation(const Arena& arena, std::uintptr_t start, std::size_t size) {
     auto found = arena.chunks.upper_bound(start);
     if (found == arena.chunks.begin()) return false;
@@ -324,7 +333,10 @@ void* APS5_VABI sceLibcMspaceRealloc_nid_no_patch(void* handle, void* pointer, s
     if (needed < size) { Error(12); return nullptr; }
     const auto start = chunk->first;
     const auto capacity = chunk->second.end - start;
-    if (needed <= capacity) return pointer;
+    if (needed <= capacity) {
+        ShrinkInPlace(*arena, chunk, needed);
+        return pointer;
+    }
     if (ExpandInPlace(*arena, chunk, needed)) return pointer;
     void* result = Allocate(arena, size, Granule);
     if (result) {
@@ -395,6 +407,7 @@ void* APS5_VABI sceLibcMspaceReallocalign_nid_no_patch(void* handle, void* point
     const auto start = chunk->first;
     const auto capacity = chunk->second.end - start;
     if ((start & (effective - 1)) == 0 && (needed <= capacity || ExpandInPlace(*arena, chunk, needed))) {
+        ShrinkInPlace(*arena, chunk, needed);
         return pointer;
     }
     void* result = Allocate(arena, size, effective);
