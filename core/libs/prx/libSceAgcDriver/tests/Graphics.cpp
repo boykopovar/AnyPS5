@@ -1340,7 +1340,12 @@ void ShaderStageTests() {
         fast.context[0x2ab] = 4;
         fast.shader[0x8a] = 0x022c0245;
         fast.shader[0x8b] = 0x9002a;
-        const auto state = AgcDriver::Graphics::DecodeState(fast);
+        std::vector<AgcDriver::Graphics::RegisterRead> fastLog;
+        const auto state = [&] {
+            const AgcDriver::Graphics::RegisterReadLogScope logScope(&fastLog);
+            return AgcDriver::Graphics::DecodeState(fast);
+        }();
+        for (const auto read : fastLog) Require(AgcDriver::Graphics::DrawKeyCovers(read), "DrawKeyRegisters lacks a fast-launch register the decoder reads: " + std::to_string(read.offset));
         Require(state.stages.path == AgcDriver::Graphics::ShaderPath::Geometry && state.stages.vertexWaveSize == 32 && state.stages.mesh, "a fast-launch draw did not decode as wave32 geometry");
         const auto& mesh = *state.stages.mesh;
         Require(mesh.inputPrimitive == 1 && mesh.primitivesPerGroup == 1 && mesh.verticesPerGroup == 1 && mesh.maxVertices == 32 && mesh.maxPrimitives == 64 && mesh.threadsPerGroup == 64 && mesh.ldsSizeDwords == 128 && mesh.verticesPerPrimitive == 32, "a fast-launch subgroup did not decode as one point amplified by PRIM_AMP_FACTOR");
@@ -2784,16 +2789,19 @@ void Color565TargetTests() {
 void SingleChannelSwapBlendTests() {
     auto queue = makeState();
     for (const auto swap : {1u, 2u}) {
+        const std::array<float, 4> constants{float(swap + 1) / 8.0f, 0.25f, 0.375f, 0.5f};
         queue.context[0x31c] = (queue.context[0x31c] & ~((0x1fu << 2u) | (7u << 8u) | (3u << 11u))) | (1u << 2u) | (swap << 11u);
         queue.context[0x8e] = 0xfu;
         for (std::uint32_t i = 0; i < 4; ++i) queue.context[0x105 + i] = std::bit_cast<std::uint32_t>(float(i + 1) / 8.0f);
         queue.context[0x1e0] = (1u << 30u) | 13u;
-        Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == std::array<float, 4>{0.125f, 0.25f, 0.375f, 0.5f}, "a one-channel target with component swap did not keep the constant-colour blend registers");
+        Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == constants, "a one-channel target with component swap did not take its constant-colour blend constant from the exported channel");
         queue.context[0x1e0] = (1u << 30u) | (14u << 8u);
-        Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == std::array<float, 4>{0.125f, 0.25f, 0.375f, 0.5f}, "a one-channel target with component swap did not keep the destination constant-colour blend registers");
-        queue.context[0x1e0] = 0x6001000du;
+        Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == constants, "a one-channel target with component swap did not take its destination constant-colour blend constant from the exported channel");
         queue.context[0x105] = 0x7fc00000u;
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "non-finite register at DWORD 261");
+        Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == constants, "a one-channel target with component swap read the unused red blend constant");
+        queue.context[0x1e0] = 0x6001000du;
+        queue.context[0x105 + swap] = 0x7fc00000u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "non-finite register at DWORD " + std::to_string(0x105u + swap));
         for (std::uint32_t i = 0; i < 4; ++i) queue.context[0x105 + i] = 0x7fc00000u;
         queue.context[0x1e0] = 0x40000504u;
         Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == std::array<float, 4>{}, "non-constant blending on a swapped one-channel target read unused CB_BLEND registers");
@@ -4012,7 +4020,15 @@ void DepthBoundsBiasTests() {
     expectFailure([&] { polygonMode(0x48u); }, "different front and back polygon modes");
     expectFailure([&] { polygonMode(0x18u); }, "a reserved POLY_MODE");
     expectFailure([&] { polygonMode(0x68u); }, "a reserved polygon type");
-    expectFailure([&] { polygonMode(0x808u); }, "depth bias with a point or line polygon mode");
+    wireframe.context[0x280] = 0x80008u;
+    wireframe.context[0x281] = 0xffff0000u;
+    for (const auto mode : {0x01001808u, 0x01003808u}) {
+        wireframe.context[0x205] = mode;
+        state = AgcDriver::Graphics::DecodeState(wireframe);
+        Require(state.polygonMode == VK_POLYGON_MODE_POINT && state.depthBias && !state.depthBiasPerFace && state.depthBiasSlope == 2.0f && state.depthBiasConstant == 4.0f, "a point polygon mode lost the shared depth bias");
+    }
+    wireframe.context[0x2e3] = bits(8.0f);
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(wireframe); }, "per-face depth bias in point polygon mode");
     queue.context[0x280] = 0x100010u;
     expectFailure([&] { polygonMode(0x8u); }, "a point polygon mode with a point size other than one pixel");
     queue.context[0x280] = 0x80008u;
@@ -6859,6 +6875,10 @@ void AlphaToCoverageTargetTests(AgcDriver::QueueState queue) {
     for (const auto format : {1u, 2u, 3u, 4u, 5u, 9u, 10u, 11u, 12u, 14u}) {
         select(format, 4, 0);
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage into an unsigned integer MRT0 target");
+    }
+    for (const auto format : {11u, 14u}) {
+        select(format, 5, 0);
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage into a signed integer MRT0 target");
     }
     for (const auto swap : {0u, 1u, 2u, 3u}) {
         select(4, 5, swap);
@@ -12291,6 +12311,16 @@ void barycentricEmulationTests() {
     };
     Require(!memberBuiltIn(patches.control, spv::BuiltInClipDistance) && !memberBuiltIn(patches.evaluation, spv::BuiltInClipDistance), "a generated tessellation stage declares clip distances the vertex shader does not write");
     Require(variableBuiltIn(clippedPatches.control, spv::BuiltInClipDistance) && memberBuiltIn(clippedPatches.control, spv::BuiltInClipDistance), "the generated control stage does not read the vertex clip distances as a separate built-in variable and pass them on in its per-vertex block");
+    expectFailure([&] { static_cast<void>(BuildBarycentricGeometryShader(clipped, fragment, target, limits)); }, "need shaderClipDistance");
+    const std::array<std::uint32_t, 3> geometryClipCapabilities{spv::CapabilityShader, spv::CapabilityGeometry, spv::CapabilityClipDistance};
+    auto geometryClipTarget = target;
+    geometryClipTarget.supportedCapabilities = geometryClipCapabilities;
+    const auto clippedGeometry = BuildBarycentricGeometryShader(clipped, fragment, geometryClipTarget, limits);
+    Require(VariableBuiltIns(geometry, spv::BuiltInClipDistance) == 0u && !DeclaresCapability(geometry, spv::CapabilityClipDistance), "the generated geometry stage declares clip distances the vertex shader does not write");
+    Require(VariableBuiltIns(clippedGeometry, spv::BuiltInClipDistance) == 2u && DeclaresCapability(clippedGeometry, spv::CapabilityClipDistance), "the generated geometry stage does not take and forward the vertex clip distances");
+    const std::array<CompiledShader, 3> clippedGeometryShaders{{{ShaderStage::Vertex, &clipped, 0}, {ShaderStage::Geometry, &clippedGeometry, 0}, {ShaderStage::Fragment, &fragment, 0}}};
+    ValidateShaders(clippedGeometryShaders, state, subgroup, false, false, false, true, false, false, true);
+    expectFailure([&] { ValidateShaders(clippedGeometryShaders, state, subgroup, false, false, false, true); }, "needs shaderClipDistance");
     Require(memberBuiltIn(clippedPatches.evaluation, spv::BuiltInClipDistance) && !variableBuiltIn(clippedPatches.evaluation, spv::BuiltInClipDistance), "the generated evaluation stage does not keep the clip distances in its per-vertex blocks");
     const std::array<CompiledShader, 4> clippedShaders{{{ShaderStage::Vertex, &clipped, 0}, {ShaderStage::TessellationControl, &clippedPatches.control, 0}, {ShaderStage::TessellationEvaluation, &clippedPatches.evaluation, 0}, {ShaderStage::Fragment, &fragment, 0}}};
     ValidateShaders(clippedShaders, state, subgroup, false, false, false, false, false, false, true);
@@ -14152,6 +14182,49 @@ void LastVertexPatchTests() {
     Require(!LastVertexPatches(base, missing, false, true, false, false), "a draw without a compiled pixel shader took the tessellation patches");
 }
 
+void LastVertexPerVertexInputTests() {
+    using namespace AgcDriver::Graphics;
+    auto base = DecodeState(makeState());
+    base.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+    base.stages = {};
+    base.stages.path = ShaderPath::Vertex;
+    base.rectList = false;
+    base.primitiveRestart = false;
+    base.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    ShaderRecompiler::RecompileResult vertex{};
+    ShaderRecompiler::RecompileResult fragment{};
+    fragment.fragmentParameters = {{0, 0, true, false, false}, {1, 1, true, false, true}};
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+    Require(LastVertexPerVertexInputs(base, shaders, true), "a pass-through input read only at P0 kept its flat input with the last provoking vertex");
+    Require(!LastVertexPerVertexInputs(base, shaders, false), "a device without provokingVertexLast did not leave the draw to the tessellation patches");
+    auto state = base;
+    state.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
+    Require(!LastVertexPerVertexInputs(state, shaders, true), "a pass-through input read only at P0 lost its flat input with the first provoking vertex");
+    for (const auto topology : {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN}) {
+        state = base;
+        state.topology = topology;
+        Require(LastVertexPerVertexInputs(state, shaders, true), "a triangle strip or fan did not read its pass-through input per vertex");
+    }
+    for (const auto topology : {VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST}) {
+        state = base;
+        state.topology = topology;
+        Require(!LastVertexPerVertexInputs(state, shaders, true), "a topology without generated barycentric stages read its pass-through input per vertex");
+    }
+    state = base;
+    state.rectList = true;
+    Require(!LastVertexPerVertexInputs(state, shaders, true), "a rect list read its pass-through input per vertex");
+    for (const auto path : {ShaderPath::Tessellation, ShaderPath::Geometry}) {
+        state = base;
+        state.stages.path = path;
+        Require(!LastVertexPerVertexInputs(state, shaders, true), "a draw outside the vertex path read its pass-through input per vertex");
+    }
+    fragment.fragmentParameters = {{0, 0, true, false, false}, {1, 1, false, true, true}};
+    Require(!LastVertexPerVertexInputs(base, shaders, true), "a flat input beside a per-vertex pass-through input was recompiled");
+    Require(!LastVertexPerVertexInputs(base, std::span(shaders).first(1), true), "a draw without a pixel shader was recompiled");
+    const std::array<CompiledShader, 2> missing{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, nullptr, 0}}};
+    Require(!LastVertexPerVertexInputs(base, missing, true), "a draw without a compiled pixel shader was recompiled");
+}
+
 void UnobservedProvokingVertexTests() {
     using namespace AgcDriver::Graphics;
     auto last = DecodeState(makeState());
@@ -14484,6 +14557,12 @@ void uintTargetTests() {
 
 void sintTargetTests() {
     using ShaderRecompiler::ColorExportPacking;
+    for (const auto& [format, vkFormat, bytes] : {std::tuple{11u, VK_FORMAT_R32G32_SINT, 8u}, std::tuple{14u, VK_FORMAT_R32G32B32A32_SINT, 16u}}) {
+        auto wide = makeState();
+        wide.context[0x31c] = (wide.context.at(0x31c) & ~0x1f7cu) | (format << 2u) | (5u << 8u);
+        const auto decoded = AgcDriver::Graphics::DecodeState(wide).color;
+        Require(decoded.format == vkFormat && decoded.elementBytes == bytes && decoded.packing == ColorExportPacking::Sint, "a two or four channel 32-bit SINT target did not get the signed integer export packing");
+    }
     auto queue = makeState();
     queue.context[0x31c] = (queue.context.at(0x31c) & ~0x1f7cu) | (4u << 2u) | (5u << 8u);
     queue.context[0x1e0] = 1u << 30u;
@@ -19081,6 +19160,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--unobserved-provoking-vertex") {
             UnobservedProvokingVertexTests();
             LastVertexPatchTests();
+            LastVertexPerVertexInputTests();
             ProvokingVertexTests();
             std::cout << "Unobserved provoking vertex checks passed\n";
             return 0;
