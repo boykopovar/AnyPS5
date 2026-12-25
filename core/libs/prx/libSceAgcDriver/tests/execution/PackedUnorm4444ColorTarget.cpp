@@ -357,16 +357,20 @@ void ResolveCase(AgcDriver::VulkanDevice& device, std::uint32_t sampleShift, boo
     AgcDriver::Graphics::ClearMultisampleTargets(device.Device());
 }
 
-void ResolveTests(AgcDriver::VulkanDevice& device, bool truncate) {
-    ResolveCase(device, 1u, truncate, {{7u, 0u, 4u, 15u}, {8u, 15u, 4u, 14u}}, "a CB resolve of a two-sample 4_4_4_4 unorm target");
-    ResolveCase(device, 2u, truncate, {{1u, 0u, 15u, 3u}, {2u, 0u, 15u, 5u}, {2u, 1u, 15u, 7u}, {2u, 1u, 14u, 9u}}, "a CB resolve of a four-sample 4_4_4_4 unorm target");
+void ResolveCaseIfSupported(AgcDriver::VulkanDevice& device, std::uint32_t sampleShift, bool truncate, const std::vector<std::array<std::uint32_t, 4>>& codes, const std::string& what) {
     try {
-        ResolveCase(device, 3u, truncate, {{0u, 15u, 1u, 12u}, {1u, 15u, 0u, 12u}, {2u, 15u, 0u, 12u}, {3u, 15u, 0u, 12u}, {4u, 15u, 0u, 12u}, {5u, 15u, 0u, 12u}, {6u, 15u, 0u, 12u}, {7u, 15u, 0u, 13u}},
-            "a CB resolve of an eight-sample 4_4_4_4 unorm target");
+        ResolveCase(device, sampleShift, truncate, codes, what);
     } catch (const std::runtime_error& error) {
         if (std::string_view(error.what()) != "AGC graphics: the device cannot render color with the target's sample count") throw;
-        std::puts("eight-sample 4_4_4_4 unorm resolve skipped, the device lacks eight-sample color attachments");
+        std::printf("%s skipped, the device lacks color attachments with that sample count\n", what.c_str());
     }
+}
+
+void ResolveTests(AgcDriver::VulkanDevice& device, bool truncate) {
+    ResolveCaseIfSupported(device, 1u, truncate, {{7u, 0u, 4u, 15u}, {8u, 15u, 4u, 14u}}, "a CB resolve of a two-sample 4_4_4_4 unorm target");
+    ResolveCaseIfSupported(device, 2u, truncate, {{1u, 0u, 15u, 3u}, {2u, 0u, 15u, 5u}, {2u, 1u, 15u, 7u}, {2u, 1u, 14u, 9u}}, "a CB resolve of a four-sample 4_4_4_4 unorm target");
+    ResolveCaseIfSupported(device, 3u, truncate, {{0u, 15u, 1u, 12u}, {1u, 15u, 0u, 12u}, {2u, 15u, 0u, 12u}, {3u, 15u, 0u, 12u}, {4u, 15u, 0u, 12u}, {5u, 15u, 0u, 12u}, {6u, 15u, 0u, 12u}, {7u, 15u, 0u, 13u}},
+        "a CB resolve of an eight-sample 4_4_4_4 unorm target");
 }
 
 }
