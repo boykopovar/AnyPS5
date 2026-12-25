@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## change [Sample masks]
+
+- [Sample masks](../../../core/libs/prx/libSceAgcDriver/Graphics/src/State.cpp) (libSceAgcDriver) - not measured on gfx1013: the XnYm pixel layout of `PA_SC_AA_MASK_*` is read from the field names; that the mask acts before the depth and stencil tests and occlusion counting, not on the centroid, is inferred from radv. A mask differing between the pixels is applied in the pixel shader; under early tests (a program writing memory under depth, stencil or depth-bounds tests) it is refused when the mask removes some but not all samples of a pixel or while occlusion queries count samples. If it writes depth or stencil, a copy and a pass restore the masked pixels (subnormal and NaN depth are lost on an RTX 2080 Ti), refused on a multisampled or layered depth target, with custom sample locations, or in a host depth format other than 16-bit or 32-bit float. An equal mask that removes some samples of a pixel is refused with centroid inputs, and any mask with conservative rasterization.

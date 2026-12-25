@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -158,7 +159,7 @@ void Driver::countCopy(int path, std::size_t bytes, std::chrono::steady_clock::t
 
     const auto known = ShaderMemory::KnownValues();
     const auto load = [](const std::atomic<std::uint64_t>& counter) { return static_cast<unsigned long long>(counter.load(std::memory_order_relaxed)); };
-    std::fprintf(stderr, "[copy] %llu copy kernels matched: cpu %llu (%.1f MiB; source settled by signal %llu), gpu %llu (%.0f MiB; %llu waited %.0f ms), aliased %llu (%.0f MiB; %llu destination images created; transfers instead: no source image %llu, shape %llu, refused %llu); refused cpu: size %llu, image %llu, shadow %llu, source pending %llu, source unsettled %llu, destination pending %llu, destination unsettled %llu, label %llu, reader %llu; kernel run instead: count record pending %llu, shape %llu, not imported %llu, overlapping %llu, inaccessible %llu, over gpu max %llu; waited for the source %llu / %.0f ms; verify: %llu verified, source changed %llu, destination changed %llu, reader missed %llu; known values: %llu entries, %llu reads served, %llu verified, %llu mismatches; took %.0f ms (%.0f ms waiting for the mutex)\n", static_cast<unsigned long long>(matched), static_cast<unsigned long long>(counts[CopyCpu]), cpuBytes / 1048576.0, static_cast<unsigned long long>(settledBySignal), static_cast<unsigned long long>(counts[CopyGpu]), gpuBytes / 1048576.0, static_cast<unsigned long long>(syncs), syncedMs, static_cast<unsigned long long>(counts[CopyAliased]), aliasedBytes / 1048576.0, static_cast<unsigned long long>(aliasing.created), static_cast<unsigned long long>(aliasing.noSource), static_cast<unsigned long long>(aliasing.shape), static_cast<unsigned long long>(aliasing.refused), static_cast<unsigned long long>(refused[Outcome::Size]), static_cast<unsigned long long>(refused[Outcome::Image]), static_cast<unsigned long long>(refused[Outcome::Shadow]), static_cast<unsigned long long>(refused[Outcome::SourcePending]), static_cast<unsigned long long>(refused[Outcome::SourceUnsettled]), static_cast<unsigned long long>(refused[Outcome::DestinationPending]), static_cast<unsigned long long>(refused[Outcome::DestinationUnsettled]), static_cast<unsigned long long>(refused[Outcome::Label]), static_cast<unsigned long long>(refused[Outcome::Reader]), static_cast<unsigned long long>(counts[CopyRecordPending]), static_cast<unsigned long long>(counts[CopyShape]), static_cast<unsigned long long>(counts[CopyNotImported]), static_cast<unsigned long long>(counts[CopyOverlapping]), static_cast<unsigned long long>(counts[CopyInaccessible]), static_cast<unsigned long long>(counts[CopyOverGpuMax]), static_cast<unsigned long long>(sourceWaits), sourceWaitMs, static_cast<unsigned long long>(verify.verified), static_cast<unsigned long long>(verify.sourceChanged), static_cast<unsigned long long>(verify.destinationChanged), static_cast<unsigned long long>(verify.readerMissed), load(knownValueEntries), load(knownValueReads), static_cast<unsigned long long>(known.verified) + load(knownValueVerified), static_cast<unsigned long long>(known.mismatches) + load(knownValueMismatches), totalMs, lockWaitMs);
+    AgcDriver::ProfilePrint_nid_no_patch("[copy] %llu copy kernels matched: cpu %llu (%.1f MiB; source settled by signal %llu), gpu %llu (%.0f MiB; %llu waited %.0f ms), aliased %llu (%.0f MiB; %llu destination images created; transfers instead: no source image %llu, shape %llu, refused %llu); refused cpu: size %llu, image %llu, shadow %llu, source pending %llu, source unsettled %llu, destination pending %llu, destination unsettled %llu, label %llu, reader %llu; kernel run instead: count record pending %llu, shape %llu, not imported %llu, overlapping %llu, inaccessible %llu, over gpu max %llu; waited for the source %llu / %.0f ms; verify: %llu verified, source changed %llu, destination changed %llu, reader missed %llu; known values: %llu entries, %llu reads served, %llu verified, %llu mismatches; took %.0f ms (%.0f ms waiting for the mutex)\n", static_cast<unsigned long long>(matched), static_cast<unsigned long long>(counts[CopyCpu]), cpuBytes / 1048576.0, static_cast<unsigned long long>(settledBySignal), static_cast<unsigned long long>(counts[CopyGpu]), gpuBytes / 1048576.0, static_cast<unsigned long long>(syncs), syncedMs, static_cast<unsigned long long>(counts[CopyAliased]), aliasedBytes / 1048576.0, static_cast<unsigned long long>(aliasing.created), static_cast<unsigned long long>(aliasing.noSource), static_cast<unsigned long long>(aliasing.shape), static_cast<unsigned long long>(aliasing.refused), static_cast<unsigned long long>(refused[Outcome::Size]), static_cast<unsigned long long>(refused[Outcome::Image]), static_cast<unsigned long long>(refused[Outcome::Shadow]), static_cast<unsigned long long>(refused[Outcome::SourcePending]), static_cast<unsigned long long>(refused[Outcome::SourceUnsettled]), static_cast<unsigned long long>(refused[Outcome::DestinationPending]), static_cast<unsigned long long>(refused[Outcome::DestinationUnsettled]), static_cast<unsigned long long>(refused[Outcome::Label]), static_cast<unsigned long long>(refused[Outcome::Reader]), static_cast<unsigned long long>(counts[CopyRecordPending]), static_cast<unsigned long long>(counts[CopyShape]), static_cast<unsigned long long>(counts[CopyNotImported]), static_cast<unsigned long long>(counts[CopyOverlapping]), static_cast<unsigned long long>(counts[CopyInaccessible]), static_cast<unsigned long long>(counts[CopyOverGpuMax]), static_cast<unsigned long long>(sourceWaits), sourceWaitMs, static_cast<unsigned long long>(verify.verified), static_cast<unsigned long long>(verify.sourceChanged), static_cast<unsigned long long>(verify.destinationChanged), static_cast<unsigned long long>(verify.readerMissed), load(knownValueEntries), load(knownValueReads), static_cast<unsigned long long>(known.verified) + load(knownValueVerified), static_cast<unsigned long long>(known.mismatches) + load(knownValueMismatches), totalMs, lockWaitMs);
 }
 
 void Driver::noteCopyWriter(std::uint64_t program, std::uint64_t begin, std::uint64_t end, std::uint32_t queue, std::span<const std::byte> value, std::uint64_t generation) {
@@ -210,7 +211,8 @@ bool Driver::copyBuffer(QueueState& queue, std::uint32_t queueId, std::span<cons
             groups[axis] = ThreadDimensionGroups(groups[axis], threads);
         }
     }
-    if (groups[1] != 1 || groups[2] != 1 || (wide && (packet[4] & 0x20u) != 0 && packet[1] % 64u != 0)) {
+    const bool partial = (packet[4] & 0x20u) != 0 && packet[1] % 64u != 0;
+    if (groups[1] != 1 || groups[2] != 1 || (partial && !hashed && !indexed)) {
         countCopy(CopyShape, 0, started, started);
         return false;
     }
@@ -273,7 +275,7 @@ bool Driver::copyBuffer(QueueState& queue, std::uint32_t queueId, std::span<cons
         std::memcpy(&sourceOffset, reinterpret_cast<const void*>(record + 4), 4);
         std::memcpy(&destinationOffset, reinterpret_cast<const void*>(record + 8), 4);
         const auto range = IndexedCopyRange(userData, groups[0], count, sourceOffset, destinationOffset);
-        if (!range || (record < range->destination + range->bytes && range->destination < record + 12)) {
+        if (!range || (partial && count > packet[1]) || (record < range->destination + range->bytes && range->destination < record + 12)) {
             countCopy(CopyShape, range ? range->bytes : 0, started, locked);
             return false;
         }
@@ -294,7 +296,7 @@ bool Driver::copyBuffer(QueueState& queue, std::uint32_t queueId, std::span<cons
         std::memcpy(&period, reinterpret_cast<const void*>(record + 4), 4);
         bytes = static_cast<std::size_t>(count) * 4u;
 
-        if (count == 0 || period < count || groups[0] != (count + 63u) / 64u || count > userData[2] || count > userData[6] || bytes > (16u << 20u) || source % 4 != 0 || destination % 4 != 0 || (record < destination + bytes && destination < record + 8)) {
+        if (count == 0 || period < count || (partial && count > packet[1]) || groups[0] != (count + 63u) / 64u || count > userData[2] || count > userData[6] || bytes > (16u << 20u) || source % 4 != 0 || destination % 4 != 0 || (record < destination + bytes && destination < record + 8)) {
             countCopy(CopyShape, bytes, started, locked);
             return false;
         }

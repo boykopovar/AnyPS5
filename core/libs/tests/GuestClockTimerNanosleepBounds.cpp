@@ -41,15 +41,15 @@ void TestSystemClockAudit() {
     KernelTimespec validTs{123, 456};
     *__error_nid_postfix() = 0;
     Require(clock_settime_nid_postfix(ClockRealtime, nullptr) == -1);
-    Require(GetError() == GuestEfault);
+    Require(GetError() == GuestEinval);
 
     *__error_nid_postfix() = 0;
     Require(clock_settime_nid_postfix(ClockMonotonic, nullptr) == -1);
-    Require(GetError() == GuestEfault);
+    Require(GetError() == GuestEinval);
 
     *__error_nid_postfix() = 0;
     Require(clock_settime_nid_postfix(-1, nullptr) == -1);
-    Require(GetError() == GuestEfault);
+    Require(GetError() == GuestEinval);
 
     *__error_nid_postfix() = 0;
     Require(clock_settime_nid_postfix(ClockRealtime, &validTs) == -1);
@@ -57,11 +57,11 @@ void TestSystemClockAudit() {
 
     *__error_nid_postfix() = 0;
     Require(clock_settime_nid_postfix(ClockMonotonic, &validTs) == -1);
-    Require(GetError() == GuestEperm);
+    Require(GetError() == GuestEinval);
 
     *__error_nid_postfix() = 0;
     Require(clock_settime_nid_postfix(999, &validTs) == -1);
-    Require(GetError() == GuestEperm);
+    Require(GetError() == GuestEinval);
 
     KernelTimespec readTs{-1, -1};
     Require(clock_gettime_nid_postfix(ClockRealtime, &readTs) == 0);

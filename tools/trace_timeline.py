@@ -1,10 +1,14 @@
 import argparse
+import errno
 import heapq
 import html
+import io
 import math
+import os
+import re
 import sys
 import zlib
-from itertools import chain
+from itertools import chain, islice
 from pathlib import Path
 
 import trace_digest
@@ -20,29 +24,56 @@ displayed window. Gaps may contain unrecorded work."""
 
 LABEL_WIDTH = 120
 ROW_HEIGHT = 18
+INVALID_XML_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
 
 
 def window_slices(trace, start_us, end_us, threads=None):
-    rows = []
+    return list(iter_window_slices(trace, start_us, end_us, threads))
+
+
+def iter_window_slices(trace, start_us, end_us, threads=None):
     for tid, slices in trace.slices.items():
         name = trace.name(tid)
         if threads and name not in threads:
             continue
+        if slices and slices[-1][0] >= end_us:
+            lower, upper = 0, len(slices)
+            while lower < upper:
+                middle = (lower + upper) // 2
+                if slices[middle][0] < end_us:
+                    lower = middle + 1
+                else:
+                    upper = middle
+            slices = islice(slices, lower)
         for ts, dur, slice_name, depth, _ in slices:
+            finish = ts + dur
+            if finish <= start_us:
+                continue
             begin = max(ts, start_us)
-            end = min(ts + dur, end_us)
+            end = min(finish, end_us)
             if end > begin:
-                rows.append({"thread": name, "tid": tid, "ts": begin, "dur": end - begin,
-                             "name": slice_name, "depth": depth})
-    return rows
+                yield {"thread": name, "tid": tid, "ts": begin, "dur": end - begin,
+                       "name": slice_name, "depth": depth}
 
 
 def layout(slices, start_us, end_us, width_px, max_slices=5000, presents=()):
     span = end_us - start_us
     markers = [(LABEL_WIDTH + (ts - start_us) / (span or 1) * width_px, ts, number)
                for ts, number in presents if start_us <= ts <= end_us]
-    kept = heapq.nlargest(max_slices, slices, key=lambda slice_: slice_["dur"]) if span > 0 else []
-    rows = {(slice_["thread"], slice_["tid"]) for slice_ in slices}
+    rows = set()
+    visible = 0
+
+    def count_slices():
+        nonlocal visible
+        for slice_ in slices:
+            rows.add((slice_["thread"], slice_["tid"]))
+            visible += 1
+            yield slice_
+
+    counted = count_slices()
+    kept = heapq.nlargest(max_slices, counted, key=lambda slice_: slice_["dur"]) if span > 0 else []
+    for _ in counted:
+        pass
     depths = {thread: set() for thread in rows}
     for slice_ in kept:
         depths[(slice_["thread"], slice_["tid"])].add(slice_["depth"])
@@ -62,8 +93,12 @@ def layout(slices, start_us, end_us, width_px, max_slices=5000, presents=()):
         bars.append({"thread": slice_["thread"], "tid": slice_["tid"], "name": slice_["name"],
                      "ms": slice_["dur"] / 1000.0, "x": x, "w": w,
                      "y": row_y[(slice_["thread"], slice_["tid"], slice_["depth"])]})
-    return {"threads": threads, "bars": bars, "presents": markers, "left_out": len(slices) - len(kept),
+    return {"threads": threads, "bars": bars, "presents": markers, "left_out": visible - len(kept),
             "width": width_px + LABEL_WIDTH, "height": max(next_y, ROW_HEIGHT)}
+
+
+def escape_text(value):
+    return html.escape(INVALID_XML_TEXT.sub("\ufffd", value))
 
 
 def svg(laid):
@@ -72,22 +107,22 @@ def svg(laid):
         parts.append('<text x="2" y="13" font-size="11">Presents</text>')
     for x, ts, number in laid["presents"]:
         name = "Present" if number is None else f"Present {number}"
-        title = html.escape(f"{name} at {ts / 1000.0:.3f} ms")
+        title = escape_text(f"{name} at {ts / 1000.0:.3f} ms")
         parts.append(f'<line x1="{x:.2f}" x2="{x:.2f}" y1="2" y2="{ROW_HEIGHT - 2}" stroke="#a34425" stroke-width="2"><title>{title}</title></line>')
     for name, y in laid["threads"]:
-        parts.append(f'<text x="2" y="{y + 13}" font-size="11">{html.escape(name)}</text>')
+        parts.append(f'<text x="2" y="{y + 13}" font-size="11">{escape_text(name)}</text>')
     for bar in laid["bars"]:
-        title = html.escape(f'{bar["name"]} ({bar["ms"]:.3f} ms), tid {bar["tid"]}')
+        title = escape_text(f'{bar["name"]} ({bar["ms"]:.3f} ms), tid {bar["tid"]}')
         parts.append(f'<rect x="{bar["x"]:.2f}" y="{bar["y"] + 2}" width="{bar["w"]:.2f}" height="{ROW_HEIGHT - 4}" fill="#4a7fc1"><title>{title}</title></rect>')
     parts.append("</svg>")
     return "".join(parts)
 
 
 def page(svg_text, title, notes):
-    note_items = "".join(f"<li>{html.escape(note)}</li>" for note in notes)
-    return ("<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>" + html.escape(title) + "</title>"
+    note_items = "".join(f"<li>{escape_text(note)}</li>" for note in notes)
+    return ("<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>" + escape_text(title) + "</title>"
             "<style>body{font-family:sans-serif;margin:16px}svg{display:block;background:#f6f6f6}</style></head><body>"
-            "<h1>" + html.escape(title) + "</h1><ul>" + note_items + "</ul>" + svg_text + "</body></html>\n")
+            "<h1>" + escape_text(title) + "</h1><ul>" + note_items + "</ul>" + svg_text + "</body></html>\n")
 
 
 def nonnegative_number(value):
@@ -117,6 +152,32 @@ def pixel_width(value):
     return number
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(arguments=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -130,20 +191,22 @@ def main(arguments=None):
     parser.add_argument("--max-slices", type=positive_integer, default=5000, help="bars to draw, longest first (default 5000)")
     parser.add_argument("--width", type=pixel_width, default=1000, help="width of the time axis in pixels (default 1000)")
     options = parser.parse_args(arguments)
-    trace = trace_digest.load_trace(options.trace)
-    end_of_trace = max(chain(
-        (ts + dur for slices in trace.slices.values() for ts, dur, _, _, _ in slices),
-        (ts for ts, _ in trace.presents),
-        (ts for counters in trace.folded.values() for ts, _ in counters),
-        (ts for _, ts, _ in trace.losses),
-    ), default=0.0)
+    trace = trace_digest.load_trace(options.trace, include_batches=False)
+    start_us = options.from_ms * 1000.0
+    if options.to_ms is None:
+        end_us = max(chain(
+            (ts + dur for slices in trace.slices.values() for ts, dur, _, _, _ in slices),
+            trace.frame_boundaries(),
+            (ts for counters in trace.folded.values() for ts, _ in counters),
+            (ts for _, ts, _ in trace.losses),
+        ), default=0.0)
+    else:
+        end_us = options.to_ms * 1000.0
     if options.thread:
         trace.select_threads(options.thread)
-    start_us = options.from_ms * 1000.0
-    end_us = end_of_trace if options.to_ms is None else options.to_ms * 1000.0
     if end_us < start_us:
         raise ValueError("window end must be at or after its start")
-    slices = window_slices(trace, start_us, end_us, options.thread)
+    slices = iter_window_slices(trace, start_us, end_us, options.thread)
     laid = layout(slices, start_us, end_us, options.width, options.max_slices, trace.presents)
     notes = [f"window {start_us / 1000.0:.3f} to {end_us / 1000.0:.3f} ms, {len(laid['threads'])} threads, {len(laid['bars'])} bars"]
     if trace.losses:
@@ -160,7 +223,7 @@ def main(arguments=None):
     if output.absolute() == options.trace.absolute() or (output.exists() and output.samefile(options.trace)):
         raise ValueError("output must not overwrite the input trace")
     output.write_text(page(svg(laid), options.trace.name, notes), encoding="utf-8", errors="backslashreplace")
-    print(f"wrote {output}")
+    write_stdout(f"wrote {output}\n")
     return 0
 
 

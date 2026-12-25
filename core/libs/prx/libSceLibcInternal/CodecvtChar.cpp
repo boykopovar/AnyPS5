@@ -1,8 +1,10 @@
 #include "prx/libSceLibcInternal/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <stdexcept>
 #include <string>
 
@@ -19,13 +21,27 @@ const GuestLocale::CodecvtVtable* VtableOf(const GuestLocale::Facet* self) {
     throw std::invalid_argument(std::string(function) + ": unwritable next pointer");
 }
 
+bool WritableNext(void* next, std::size_t bytes) {
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(next, bytes);
+        writable = guard.Open() && GuestWritable_nid_no_patch(next, bytes);
+    }
+    errno = savedErrno;
+    return writable;
+}
+
 template<typename T>
 void StoreNext(const char* function, T** next, T* value) {
-    if (!GuestCopyOut_nid_no_patch(next, &value, sizeof(value))) Unwritable(function);
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(next, &value, sizeof(value));
+    errno = savedErrno;
+    if (!copied) Unwritable(function);
 }
 
 int Noconv(const char* function, const char** next1, const char* first1, char** next2, char* first2) {
-    if (!GuestWritable_nid_no_patch(next1, sizeof(*next1)) || !GuestWritable_nid_no_patch(next2, sizeof(*next2))) Unwritable(function);
+    if (!WritableNext(next1, sizeof(*next1)) || !WritableNext(next2, sizeof(*next2))) Unwritable(function);
     StoreNext(function, next1, first1);
     StoreNext(function, next2, first2);
     return kCodecvtNoconv;

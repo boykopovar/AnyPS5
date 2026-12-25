@@ -324,6 +324,46 @@ static void TestExtraChainCerts() {
     f.Throws([&] { SSL_CTX_ctrl_nid_postfix(f.Context(), 82, 0, nullptr); });
 }
 
+static void TestCertificateAuto() {
+    Fixture f;
+    LibreSslCert certificate {};
+    auto* bytes = reinterpret_cast<unsigned char*>(&certificate);
+    for (std::size_t i = 0; i < sizeof certificate; ++i) bytes[i] = static_cast<unsigned char>(i * 5 + 1);
+    f.SetInternal<void*>(ContextCertificate, &certificate);
+    LibreSslCert expected = certificate;
+    f.Ctrl(94, 1, nullptr, 1);
+    expected.ecdhTemporaryAuto = 1;
+    Require(std::memcmp(&certificate, &expected, sizeof expected) == 0);
+    f.Ctrl(118, 0x100000002, nullptr, 1);
+    expected.dhTemporaryAuto = 2;
+    Require(std::memcmp(&certificate, &expected, sizeof expected) == 0);
+    f.Ctrl(94, 0, nullptr, 1);
+    expected.ecdhTemporaryAuto = 0;
+    Require(std::memcmp(&certificate, &expected, sizeof expected) == 0);
+    for (int cmd : {3, 4}) {
+        try {
+            SSL_CTX_ctrl_nid_postfix(f.Context(), cmd, 0, nullptr);
+            Require(false);
+        } catch (const std::exception& error) {
+            Require(std::strstr(error.what(), "not implemented") != nullptr);
+        }
+        Require(std::memcmp(&certificate, &expected, sizeof expected) == 0);
+    }
+    for (void* unusable : {static_cast<void*>(nullptr), Pointer(0x10)}) {
+        f.SetInternal<void*>(ContextCertificate, unusable);
+        for (int cmd : {94, 118}) {
+            try {
+                SSL_CTX_ctrl_nid_postfix(f.Context(), cmd, 1, nullptr);
+                Require(false);
+            } catch (const std::exception& error) {
+                Require(std::strstr(error.what(), "faults on") != nullptr);
+            }
+        }
+        f.VerifyBytes();
+    }
+    Require(std::memcmp(&certificate, &expected, sizeof expected) == 0);
+}
+
 static void TestTemporaryKeys() {
     Fixture f;
     f.Ctrl(1, 0, nullptr, 0);
@@ -352,6 +392,43 @@ static void TestCallbackCtrl() {
     f.CallbackCtrl(0, Pointer(0x1111), 0);
     f.CallbackCtrl(16, Pointer(0x1111), 0);
     f.CallbackCtrl(999, Pointer(0x1111), 0);
+}
+
+static void TestTemporaryKeyCallbacks() {
+    Fixture f;
+    LibreSslCert certificate {};
+    auto* bytes = reinterpret_cast<unsigned char*>(&certificate);
+    for (std::size_t i = 0; i < sizeof certificate; ++i) bytes[i] = static_cast<unsigned char>(i * 3 + 7);
+    f.SetInternal<void*>(ContextCertificate, &certificate);
+    LibreSslCert expected = certificate;
+    f.CallbackCtrl(6, Pointer(0x1212), 1);
+    expected.dhTemporaryCallback = Pointer(0x1212);
+    Require(std::memcmp(&certificate, &expected, sizeof expected) == 0);
+    f.CallbackCtrl(7, Pointer(0x3434), 1);
+    expected.ecdhTemporaryCallback = Pointer(0x3434);
+    Require(std::memcmp(&certificate, &expected, sizeof expected) == 0);
+    f.CallbackCtrl(6, nullptr, 1);
+    expected.dhTemporaryCallback = nullptr;
+    Require(std::memcmp(&certificate, &expected, sizeof expected) == 0);
+    for (int cmd : {6, 7}) f.Ctrl(cmd, 0, Pointer(0x5656), 0, ShouldNotHaveBeenCalled);
+    f.CallbackCtrl(5, Pointer(0x5656), 0, ShouldNotHaveBeenCalled);
+    Require(std::memcmp(&certificate, &expected, sizeof expected) == 0);
+    for (void* unusable : {static_cast<void*>(nullptr), Pointer(0x10)}) {
+        f.SetInternal<void*>(ContextCertificate, unusable);
+        for (int cmd : {6, 7}) {
+            try {
+                SSL_CTX_callback_ctrl_nid_postfix(f.Context(), cmd, Pointer(0x5656));
+                Require(false);
+            } catch (const std::exception& error) {
+                Require(std::strstr(error.what(), "faults on") != nullptr);
+            }
+        }
+        f.Verify(0, std::source_location::current());
+        f.ExpectInternal<void*>(MsgCallback, Pointer(0x7878));
+        f.CallbackCtrl(15, Pointer(0x7878), 1);
+        f.CallbackCtrl(5, Pointer(0x5656), 0, ShouldNotHaveBeenCalled);
+    }
+    Require(std::memcmp(&certificate, &expected, sizeof expected) == 0);
 }
 
 static void TestSetMsgCallback() {
@@ -589,8 +666,10 @@ int main() {
     TestTicketKeys();
     TestExtraChainCerts();
     TestTemporaryKeys();
+    TestCertificateAuto();
     TestOtherCtrlCommands();
     TestCallbackCtrl();
+    TestTemporaryKeyCallbacks();
     TestSetMsgCallback();
     TestSetVerify();
     TestSetSessionIdContext();

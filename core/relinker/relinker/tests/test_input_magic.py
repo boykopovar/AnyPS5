@@ -21,8 +21,8 @@ def main():
                                     capture_output=True, text=True, timeout=20)
             assert result.returncode == 2 and error in result.stderr and not output.exists(), (name, result)
 
-        convert("eboot.self", b"\x4f\x15\x3d\x1d" + bytes(0x1000), "The input is a SELF container, not an ELF")
-        convert("eboot.self.kernel", b"\x54\x14\xf5\xee" + bytes(0x1000), "The input is a SELF container, not an ELF")
+        convert("eboot.self", b"\x4f\x15\x3d\x1d" + bytes(0x1000), "SELF container has no inner ELF header")
+        convert("eboot.self.kernel", b"\x54\x14\xf5\xee" + bytes(0x1000), "SELF container has no inner ELF header")
         convert("eboot-fih.pkg", b"\x7fFIH" + bytes(0x1000), "The input is a PS5 package (FIH), not an ELF; use an extracted, decrypted ELF executable")
         convert("eboot-cnt.pkg", b"\x7fCNT" + bytes(0x1000), "The input is a package container (CNT), not an ELF; use an extracted, decrypted ELF executable")
         convert("eboot.invalid", b"\x7fBAD" + bytes(0x1000), "Invalid ELF magic number: 7f 42 41 44")

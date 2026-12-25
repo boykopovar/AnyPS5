@@ -2,6 +2,8 @@
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -12,6 +14,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <unordered_map>
+#include <vector>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -113,6 +116,16 @@ void FreeNull() {
     const std::size_t freesBefore = freeCalls;
     sk_free_nid_postfix(nullptr);
     Require(freeCalls == freesBefore);
+    for (std::uintptr_t address : {std::uintptr_t{1}, std::uintptr_t{0x10}}) {
+        errno = E2BIG;
+        bool threw = false;
+        try {
+            sk_free_nid_postfix(reinterpret_cast<LibreSslStack*>(address));
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        Require(threw && errno == E2BIG && freeCalls == freesBefore);
+    }
 }
 
 void AllocationFailures() {
@@ -244,6 +257,119 @@ void GuestPointerValidation() {
     Require(allocations.empty());
 }
 
+struct HostWriteRecord {
+    std::uintptr_t address = 0;
+    std::size_t bytes = 0;
+};
+
+std::vector<HostWriteRecord> g_hostWriteRecords;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    g_hostWriteRecords.push_back({address, bytes});
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        g_hostWriteRecords.clear();
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+bool HasHostWriteRecord(const void* address, std::size_t bytes) {
+    const auto target = reinterpret_cast<std::uintptr_t>(address);
+    for (const auto& record : g_hostWriteRecords) {
+        if (record.address == target && record.bytes == bytes) return true;
+    }
+    return false;
+}
+
+void HostWriteGuards() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096u;
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr);
+#else
+    const long pageResult = sysconf(_SC_PAGESIZE);
+    Require(pageResult > 0);
+    const std::size_t pageSize = static_cast<std::size_t>(pageResult);
+    auto* page = static_cast<unsigned char*>(mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(page != MAP_FAILED);
+#endif
+
+    auto* stack = reinterpret_cast<LibreSslStack*>(page);
+    auto** elements = reinterpret_cast<char**>(page + 128);
+    std::memset(page, 0, 256);
+    stack->data = elements;
+    stack->numAlloc = 4;
+    stack->num = 0;
+    stack->sorted = 1;
+
+    {
+        const ScopedHostWriteHook hook;
+        errno = EBUSY;
+        Require(sk_push_nid_postfix(stack, Item(0)) == 1);
+        Require(errno == EBUSY);
+        Require(elements[0] == static_cast<char*>(Item(0)));
+        Require(stack->num == 1 && stack->sorted == 0);
+        Require(HasHostWriteRecord(&elements[0], sizeof(char*)));
+    }
+
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        const auto baseAddress = reinterpret_cast<std::uintptr_t>(page);
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(page, pageSize);
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(baseAddress, pageSize)) {
+            Require(sk_push_nid_postfix(stack, Item(1)) == 2);
+            Require(elements[1] == static_cast<char*>(Item(1)));
+            Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(page, pageSize));
+        }
+    }
+
+#ifdef _WIN32
+    auto* roPage = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(roPage != nullptr);
+    std::memset(roPage, 0, 128);
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(roPage, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    auto* roPage = static_cast<unsigned char*>(mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(roPage != MAP_FAILED);
+    std::memset(roPage, 0, 128);
+    Require(mprotect(roPage, pageSize, PROT_READ) == 0);
+#endif
+
+    stack->data = reinterpret_cast<char**>(roPage);
+    stack->num = 0;
+    stack->numAlloc = 4;
+    {
+        const ScopedHostWriteHook hook;
+        errno = EBUSY;
+        bool threw = false;
+        try {
+            sk_push_nid_postfix(stack, Item(2));
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        Require(threw);
+        Require(errno == EBUSY);
+        Require(stack->num == 0);
+        Require(HasHostWriteRecord(roPage, sizeof(char*)));
+    }
+
+#ifdef _WIN32
+    Require(VirtualFree(roPage, 0, MEM_RELEASE) != 0);
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(roPage, pageSize) == 0);
+    Require(munmap(page, pageSize) == 0);
+#endif
+}
+
 }
 
 int main() {
@@ -257,5 +383,6 @@ int main() {
     FreeNull();
     AllocationFailures();
     GuestPointerValidation();
+    HostWriteGuards();
     std::puts("libSceLibreSsl3 stack tests passed");
 }

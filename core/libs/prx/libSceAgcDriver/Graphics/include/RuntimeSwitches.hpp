@@ -13,6 +13,7 @@ namespace AgcDriver::Graphics {
 enum class RuntimeSwitch : std::size_t {
     NoBarrierBatch,
     NoGuardSpans,
+    ArmResident,
     NoOwnedDrawInputs,
     NoPassAttachmentMemo,
     NoImportSegmentMemo,
@@ -27,12 +28,34 @@ enum class RuntimeSwitch : std::size_t {
     NoAliasViews,
     NoTargetMemo,
     NoTargetMemoOverlapCache,
+    ArmBlocks,
     NoStagePoolReuse,
     IndexInPlaceBehindWriter,
     WideLibraryKeys,
+    NoDispatchRelocation,
+    NoMovedRecipes,
+    NoFinisherPrepare,
     NoWideTableCopyHle,
+    NoSampledLookupMemo,
     NoDccMipFastClear,
+    NoTableEntryMemo,
+    NoCaptureKnownLabels,
     PassStaging,
+    NoPendingWriteBlocks,
+    VerifyPendingWriteBlocks,
+    NoSnapshotDigest,
+    AsyncSubmit,
+    NoDigestAliasMemo,
+    NoResidentRanges,
+    NoHashedRecordIndices,
+    WindowSelects,
+    BindlessKeepRecent,
+    SplitWaveGroups,
+    NoShadowOverlayCache,
+    KeepInputMirrors,
+    NoHtileHiZAfterState,
+    NoParallelTableCompare,
+    NoTableCompareSkip,
     Count,
 };
 
@@ -42,17 +65,26 @@ const char* Name(RuntimeSwitch id);
 bool Set(RuntimeSwitch id);
 void Assign(RuntimeSwitch id, bool set);
 std::optional<RuntimeSwitch> Find(std::string_view name);
+void AssignFromProfile(RuntimeSwitch id);
+bool SetByProfile(RuntimeSwitch id);
 
 }
 
 class AbSchedule {
 public:
+    struct Arm {
+        std::string name;
+        std::vector<RuntimeSwitch> switches;
+    };
+
     struct Config {
         double phaseSeconds = 0;
         double settleSeconds = 2;
         std::uint64_t startPresent = 0;
         std::optional<double> startSeconds;
         std::vector<RuntimeSwitch> switches;
+        std::vector<Arm> arms;
+        bool rotate = false;
     };
 
     enum class Event { None, Begin, Settled };
@@ -60,16 +92,18 @@ public:
     struct Step {
         Event event = Event::None;
         std::uint64_t phase = 0;
-        bool b = false;
+        std::size_t arm = 0;
     };
 
-    static Config Parse(std::string_view ab, std::string_view start, std::string_view settle);
+    static Config Parse(std::string_view ab, std::string_view start, std::string_view settle, bool rotate = false);
 
     explicit AbSchedule(Config config);
 
     Step AtPresent(std::uint64_t present, double seconds);
 
     const Config& Settings() const { return config; }
+
+    std::size_t ArmOfPhase(std::uint64_t index) const;
 
 private:
     Config config;

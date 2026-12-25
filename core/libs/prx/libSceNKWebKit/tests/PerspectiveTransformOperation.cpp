@@ -359,6 +359,22 @@ static void TestLifecycle() {
     Require(ThrowsInvalidArgument([] { _ZN7WebCore29PerspectiveTransformOperationD0Ev(nullptr); }));
     Require(ThrowsInvalidArgument([&] { _ZNK7WebCore29PerspectiveTransformOperation5cloneEv(nullptr, &stack); }));
     Require(ThrowsInvalidArgument([&] { _ZNK7WebCore29PerspectiveTransformOperation5cloneEv(&none, nullptr); }));
+
+    auto* const unmapped = reinterpret_cast<WebCore::PerspectiveTransformOperation*>(std::uintptr_t{0x10});
+    auto* const unmappedLength = reinterpret_cast<const WebCore::LegacyLength*>(std::uintptr_t{0x10});
+    auto* const unmappedOperationResult = reinterpret_cast<WebCore::LegacyTransformOperation**>(std::uintptr_t{0x10});
+    auto* const unmappedCreationResult = reinterpret_cast<WebCore::PerspectiveTransformOperation**>(std::uintptr_t{0x10});
+    WebCore::PerspectiveTransformOperation* unusedCreation = nullptr;
+    Require(ThrowsInvalidArgument([&] { IsIdentity(*unmapped); }));
+    Require(ThrowsInvalidArgument([&] { Equal(*unmapped, stack); }));
+    Require(ThrowsInvalidArgument([&] { _ZN7WebCore29PerspectiveTransformOperation6createERKNS_6LengthE(unmappedCreationResult, &fixed); }));
+    Require(ThrowsInvalidArgument([&] { _ZN7WebCore29PerspectiveTransformOperation6createERKNS_6LengthE(&unusedCreation, unmappedLength); }));
+    Require(ThrowsInvalidArgument([&] { _ZN7WebCore29PerspectiveTransformOperationC1ERKNS_6LengthE(&stack, unmappedLength); }));
+    Require(ThrowsInvalidArgument([&] { _ZNK7WebCore29PerspectiveTransformOperation5cloneEv(&none, unmapped); }));
+    Require(ThrowsInvalidArgument([&] { _ZNK7WebCore29PerspectiveTransformOperation5cloneEv(unmappedOperationResult, &stack); }));
+    Require(ThrowsInvalidArgument([&] {
+        _ZNK7WebCore29PerspectiveTransformOperation11perspectiveEv(reinterpret_cast<WebCore::LegacyLength*>(std::uintptr_t{0x10}), &stack);
+    }));
 }
 
 int main() {

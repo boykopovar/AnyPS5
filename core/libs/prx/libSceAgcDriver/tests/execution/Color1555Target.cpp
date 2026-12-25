@@ -138,21 +138,26 @@ struct Block {
     std::uint8_t* data = nullptr;
 };
 
-AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t attrib3) {
+AgcDriver::Registers ColorRegisters(const Block& block, std::uint32_t attrib3, std::uint32_t componentSwap) {
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
     cx[0x31b] = 0;
-    cx[0x31c] = Color1555Info;
+    cx[0x31c] = Color1555Info | (componentSwap << 11u);
     cx[0x31d] = 0;
     cx[0x3b0] = ((Width - 1u) << 14u) | (Height - 1u);
     cx[0x3b8] = attrib3;
     cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
-    auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
+    return cx;
+}
+
+AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t attrib3, std::uint32_t componentSwap) {
+    auto color = AgcDriver::Graphics::DecodeColorBuffer(ColorRegisters(block, attrib3, componentSwap), 0);
     Require(color.format == VK_FORMAT_A1R5G5B5_UNORM_PACK16 && color.elementBytes == 2 && color.bytes == block.bytes, "the 1_5_5_5 unorm target did not decode as an A1R5G5B5 surface");
     return color;
 }
 
-void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode) {
+void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode,
+          const VkPipelineColorBlendAttachmentState& blend = {.colorWriteMask = 0xf}, const std::array<float, 4>& blendConstants = {}) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -182,11 +187,9 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     state.scissor = {{0, 0}, {ScissorWidth, Height}};
     state.cullMode = VK_CULL_MODE_NONE;
     state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    VkPipelineColorBlendAttachmentState blend{};
-    blend.colorWriteMask = 0xf;
     state.blends = {blend};
     state.blend = blend;
-    state.blendConstants = {};
+    state.blendConstants = blendConstants;
 
     const auto codeAddress = reinterpret_cast<std::uintptr_t>(pixelCode.data());
     const AgcDriver::Registers context{{0x1b6, 0x8000}, {0x1b3, 0}, {0x1b4, 0}, {0x203, 0}, {0x1c5, exportFormat}};
@@ -250,7 +253,7 @@ void ExpectSurface(AgcDriver::VulkanDevice& device, const Block& block, const Co
 void TargetTests(AgcDriver::VulkanDevice& device, Block& block, std::uint32_t attrib3, ColorTileMode mode, const char* kind) {
     const ColorTargetLayout layout(Width, Height, mode, 2);
     Require(layout.Bytes() == block.bytes, "the test surface size disagrees with its layout");
-    const auto color = DecodeTarget(block, attrib3);
+    const auto color = DecodeTarget(block, attrib3, 0);
     auto before = Fill(block);
     struct Case {
         Color color;
@@ -278,6 +281,44 @@ void TargetTests(AgcDriver::VulkanDevice& device, Block& block, std::uint32_t at
         before = ReadBack(device, block);
         programCount = 0;
     }
+    const auto alternate = DecodeTarget(block, attrib3, 1);
+    Draw(device, alternate, Float32Export, Program({3.0f / 31.0f, 10.0f / 31.0f, 21.0f / 31.0f, 1.0f}));
+    ExpectSurface(device, block, layout, before, 0x8d55u, std::string("an alternate 1_5_5_5 export into a ") + kind + " target");
+    const auto blended = [&] {
+        constexpr std::uint32_t BlendEnable = 1u << 30u;
+        constexpr std::uint32_t SeparateAlpha = 1u << 29u;
+        constexpr std::uint32_t SourceAlphaOne = 1u << 16u;
+        constexpr std::uint32_t ConstantColor = 13u;
+        constexpr std::uint32_t Extent = (Height << 16u) | Width;
+        AgcDriver::QueueState queue;
+        queue.userConfig[0x242] = 4;
+        queue.context = {
+            {0x2d5, 0x2000}, {0x1b6, 0}, {0x207, 0}, {0x200, 0}, {0x203, 0x800},
+            {0x2dc, 0xaa00}, {0x2f8, 0}, {0x292, 2}, {0x293, 0},
+            {0x80, 0}, {0x8d, 0}, {0x83, 0xffff}, {0x8c, 0xa},
+            {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
+            {0x206, 0x43f}, {0x204, 0x80000}, {0x205, 0x240},
+            {0x8e, 0x9}, {0x8f, 0xf}, {0x202, 0xcc0010},
+            {0x1c4, 0}, {0x1c5, Float32Export}, {0x1c3, 4}, {0x1e0, BlendEnable | SeparateAlpha | SourceAlphaOne | ConstantColor},
+            {0x105, std::bit_cast<std::uint32_t>(8.0f / 31.0f)}, {0x107, std::bit_cast<std::uint32_t>(24.0f / 31.0f)},
+            {0xc, 0}, {0xd, Extent},
+            {0x81, 0x80000000}, {0x82, Extent},
+            {0x90, 0x80000000}, {0x91, Extent},
+            {0x94, 0x80000000}, {0x95, Extent},
+            {0x10f, std::bit_cast<std::uint32_t>(Width / 2.0f)}, {0x110, std::bit_cast<std::uint32_t>(Width / 2.0f)},
+            {0x111, std::bit_cast<std::uint32_t>(-Height / 2.0f)}, {0x112, std::bit_cast<std::uint32_t>(Height / 2.0f)},
+            {0x113, std::bit_cast<std::uint32_t>(1.0f)}, {0x114, 0},
+            {0xb4, 0}, {0xb5, std::bit_cast<std::uint32_t>(1.0f)}
+        };
+        for (const auto& [offset, value] : ColorRegisters(block, attrib3, 1)) queue.context[offset] = value;
+        queue.shader[0x008] = 0x100;
+        queue.shader[0x009] = 0;
+        return AgcDriver::Graphics::DecodeState(queue);
+    }();
+    Require(blended.blend.blendEnable, "the alternate 1_5_5_5 test did not enable blending");
+    Draw(device, blended.color, Float32Export, Program({1.0f, 1.0f, 0.0f, 0.0f}), blended.blend, blended.blendConstants);
+    ExpectSurface(device, block, layout, before, 0x2155u, std::string("an alternate 1_5_5_5 blend that writes red and alpha and preserves green and blue in a ") + kind + " target");
+    programCount = 0;
 }
 
 }

@@ -19,6 +19,18 @@ class FeatureTests(unittest.TestCase):
         return subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / script), *map(str, args)],
                               capture_output=True, encoding="utf-8", timeout=15)
 
+    def test_pulse_preview_rejects_a_directory_as_the_command_path(self):
+        result = self.cli("preview_pad_input.py", self.root, "cross")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("controller command must be a regular file", result.stderr)
+
+    @unittest.skipUnless(os.name == "posix", "requires the POSIX null device")
+    def test_pulse_preview_rejects_a_device_as_the_command_path(self):
+        result = self.cli("preview_pad_input.py", Path(os.devnull), "cross")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("controller command must be a regular file", result.stderr)
+
     def test_preview_matches_the_existing_command_reader_without_writes(self):
         from pad_input import previous_sequence
         path = self.root / "command"
@@ -54,6 +66,24 @@ class FeatureTests(unittest.TestCase):
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(list(self.root.iterdir()), [non_directory])
                 self.assertEqual(non_directory.read_bytes(), b"keep")
+
+    def test_preview_rejects_dangling_command_link_with_missing_target_parent(self):
+        link = self.root / "command"
+        target = self.root / "missing" / "command"
+        import contextlib
+        import io
+        from unittest.mock import patch
+        import preview_pad_input
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(Path, "is_symlink", lambda p: p == link), \
+                patch.object(Path, "resolve", return_value=target), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), \
+                self.assertRaises(SystemExit) as error:
+            preview_pad_input.main([str(link), "cross"])
+        self.assertEqual((error.exception.code, stdout.getvalue()), (2, ""))
+        self.assertIn(f"directory does not exist: {target.parent}", stderr.getvalue())
+        self.assertFalse(target.parent.exists())
 
     def test_preview_accepts_the_full_touch_height_that_pad_input_queues(self):
         from pad_input import previous_sequence

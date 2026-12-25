@@ -42,11 +42,11 @@ T Pi() {
 }
 
 short Unscale(short* exponent, float* value) {
-    return _FDunscale_nid_postfix(exponent, value);
+    return UnscaleFloat_nid_no_patch(exponent, value);
 }
 
 short Unscale(short* exponent, double* value) {
-    return _Dunscale_nid_postfix(exponent, value);
+    return UnscaleDouble_nid_no_patch(exponent, value);
 }
 
 short Unscale(short* exponent, long double* value) {
@@ -54,11 +54,11 @@ short Unscale(short* exponent, long double* value) {
 }
 
 short Scale(float* value, std::int64_t exponent) {
-    return _FDscale_nid_postfix(value, exponent);
+    return ScaleFloat_nid_no_patch(value, exponent);
 }
 
 short Scale(double* value, std::int64_t exponent) {
-    return _Dscale_nid_postfix(value, exponent);
+    return ScaleDouble_nid_no_patch(value, exponent);
 }
 
 short Scale(long double* value, std::int64_t exponent) {

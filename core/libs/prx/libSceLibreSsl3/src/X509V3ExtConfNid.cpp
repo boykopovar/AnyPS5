@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -26,6 +27,7 @@ constexpr int AnyFunction = 0xfff;
 constexpr int MallocFailure = 65;
 constexpr int IllegalCharacters = 124;
 constexpr int InvalidUtf8String = 134;
+constexpr int DepthExceeded = 174;
 constexpr int IllegalBitStringFormat = 175;
 constexpr int IllegalBoolean = 176;
 constexpr int IllegalFormat = 177;
@@ -72,6 +74,8 @@ constexpr unsigned char Utf8StringTag = 0x0c;
 constexpr unsigned char Ia5StringTag = 0x16;
 constexpr unsigned char SequenceTag = 0x30;
 constexpr unsigned char SetTag = 0x31;
+
+constexpr std::size_t MaxWraps = 20;
 
 void PutError(int reason) {
     LibreSslPutError_nid_no_patch(X509V3Library, AnyFunction, reason);
@@ -244,37 +248,41 @@ bool EncodeNumericObject(std::string_view text, std::vector<unsigned char>& cont
     return !content.empty();
 }
 
-const LibreSslAsn1Object* ObjectByName(std::string_view text) {
-    if (text.empty()) return nullptr;
+const LibreSslAsn1Object* BuiltInObjectByName(std::string_view text, bool longName) {
     for (int nid = 0; nid < LibreSslObjectCount; ++nid) {
         const LibreSslAsn1Object& object = LibreSslObjects_nid_no_patch[nid];
         if (object.nid == 0) continue;
-        if (object.shortName && text == object.shortName) return &object;
-        if (object.longName && text == object.longName) return &object;
+        const char* candidate = longName ? object.longName : object.shortName;
+        if (candidate && text == candidate) return &object;
     }
     for (int nid = LibreSslObjectCount; nid < LibreSsl3::ObjectCount; ++nid) {
-        const LibreSslAsn1Object* object = LibreSsl3::ObjectByNid(nid);
-        if (!object) continue;
-        if (object->shortName && text == object->shortName) return object;
-        if (object->longName && text == object->longName) return object;
+        const LibreSslAsn1Object& object = LibreSsl3::ObjectAt(nid);
+        if (object.nid == 0) continue;
+        const char* candidate = longName ? object.longName : object.shortName;
+        if (candidate && text == candidate) return &object;
     }
-    const std::string name(text);
-    const int nid = OBJ_sn2nid_nid_postfix(name.c_str());
-    if (nid == 0) return nullptr;
-    return LibreSsl3::ObjectByNid(nid);
+    return nullptr;
+}
+
+bool CopyBuiltInObjectEncoding(const LibreSslAsn1Object* object, std::vector<unsigned char>& content) {
+    if (object->length < 0) return false;
+    if (object->length > 0 && !object->data) return false;
+    if (object->length == 0) {
+        content.clear();
+        return true;
+    }
+    content.assign(object->data, object->data + object->length);
+    return true;
 }
 
 bool EncodeObject(std::string_view text, std::vector<unsigned char>& content) {
-    if (const LibreSslAsn1Object* object = ObjectByName(text)) {
-        if (object->length < 0) return false;
-        if (object->length > 0 && !object->data) return false;
-        if (object->length == 0) {
-            content.clear();
-            return true;
-        }
-        content.assign(object->data, object->data + object->length);
-        return true;
-    }
+    if (text.empty()) return false;
+    if (LibreSsl3::CopyRegisteredObjectEncoding(text, false, content)) return true;
+    if (const LibreSslAsn1Object* object = BuiltInObjectByName(text, false))
+        return CopyBuiltInObjectEncoding(object, content);
+    if (LibreSsl3::CopyRegisteredObjectEncoding(text, true, content)) return true;
+    if (const LibreSslAsn1Object* object = BuiltInObjectByName(text, true))
+        return CopyBuiltInObjectEncoding(object, content);
     return EncodeNumericObject(text, content);
 }
 
@@ -562,10 +570,16 @@ enum class SimpleType {
     Set,
 };
 
+struct Wrap {
+    unsigned char tag;
+    bool pad;
+};
+
 struct Asn1Value {
     SimpleType type = SimpleType::Null;
     Format format = Format::Ascii;
     std::string text;
+    std::vector<Wrap> wraps;
 };
 
 bool LookupSimpleType(std::string_view name, SimpleType& type) {
@@ -591,6 +605,25 @@ bool LookupSimpleType(std::string_view name, SimpleType& type) {
         return false;
     }
     return true;
+}
+
+std::optional<Wrap> LookupWrap(std::string_view name) {
+    if (name == "SEQWRAP") return Wrap{SequenceTag, false};
+    if (name == "SETWRAP") return Wrap{SetTag, false};
+    if (name == "BITWRAP") return Wrap{BitStringTag, true};
+    if (name == "OCTWRAP") return Wrap{OctetStringTag, false};
+    return std::nullopt;
+}
+
+void ApplyWraps(const std::vector<Wrap>& wraps, std::vector<unsigned char>& der) {
+    for (auto wrap = wraps.rbegin(); wrap != wraps.rend(); ++wrap) {
+        std::vector<unsigned char> content;
+        content.reserve(der.size() + 1);
+        if (wrap->pad) content.push_back(0);
+        content.insert(content.end(), der.begin(), der.end());
+        der.clear();
+        AppendTlv(der, wrap->tag, content);
+    }
 }
 
 bool IsUnsupportedTag(std::string_view name) {
@@ -654,10 +687,15 @@ bool ParseAsn1(std::string_view text, LibreSsl3X509V3Context* ctx, Asn1Value& re
                 PutAsn1Error(UnknownFormat);
                 return false;
             }
-        } else if (name == "IMP" || name == "IMPLICIT" || name == "EXP" || name == "EXPLICIT" ||
-                   name == "SEQWRAP" || name == "SETWRAP" || name == "BITWRAP" || name == "OCTWRAP") {
+        } else if (name == "IMP" || name == "IMPLICIT" || name == "EXP" || name == "EXPLICIT") {
             if (colon == std::string_view::npos) return false;
             NotImplemented_nid_no_patch(__func__);
+        } else if (const std::optional<Wrap> wrap = LookupWrap(name)) {
+            if (result.wraps.size() == MaxWraps) {
+                PutAsn1Error(DepthExceeded);
+                return false;
+            }
+            result.wraps.push_back(*wrap);
         } else if (IsUnsupportedTag(name)) {
             if (missingValue) {
                 PutAsn1Error(MissingValue);
@@ -903,14 +941,27 @@ const LibreSslAsn1Object* NidObject(int nid) {
 }
 
 LibreSsl3X509Extension* BuildExtension(int nid, bool critical, const std::vector<unsigned char>& der) {
-    const LibreSslAsn1Object* object = NidObject(nid);
-    if (!object) return nullptr;
+    if (nid <= 0) return nullptr;
     if (der.size() > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) return nullptr;
+    const LibreSslAsn1Object* object = nullptr;
+    Asn1Object_nid_no_patch* ownedObject = nullptr;
+    if (nid >= LibreSsl3::ObjectCount) {
+        ownedObject = LibreSsl3::DuplicateRegisteredObject(nid);
+        if (!ownedObject) return nullptr;
+        object = reinterpret_cast<const LibreSslAsn1Object*>(ownedObject);
+    } else {
+        object = NidObject(nid);
+        if (!object) return nullptr;
+    }
     auto* value = static_cast<Asn1String*>(malloc_nid_postfix(sizeof(Asn1String)));
-    if (!value) return nullptr;
+    if (!value) {
+        ASN1_OBJECT_free_nid_postfix(ownedObject);
+        return nullptr;
+    }
     auto* data = static_cast<unsigned char*>(calloc_nid_postfix(der.size() + 1, 1));
     if (!data) {
         free_nid_postfix(value);
+        ASN1_OBJECT_free_nid_postfix(ownedObject);
         return nullptr;
     }
     if (!der.empty()) std::memcpy(data, der.data(), der.size());
@@ -919,6 +970,7 @@ LibreSsl3X509Extension* BuildExtension(int nid, bool critical, const std::vector
         static_cast<LibreSsl3X509Extension*>(calloc_nid_postfix(1, sizeof(LibreSsl3X509Extension)));
     if (!extension) {
         ASN1_OCTET_STRING_free_nid_postfix(value);
+        ASN1_OBJECT_free_nid_postfix(ownedObject);
         return nullptr;
     }
     extension->object = object;
@@ -953,6 +1005,23 @@ LibreSsl3X509Extension* PlainExtension(void* conf, int nid, bool critical, std::
     case 71:
         if (!EncodeBitNames(conf, text, NsCertTypeNames, std::size(NsCertTypeNames), der)) return nullptr;
         break;
+    case 72:
+    case 73:
+    case 74:
+    case 75:
+    case 76:
+    case 77:
+    case 78:
+        AppendTlv(der, Ia5StringTag,
+            std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(text.data()), text.size()));
+        break;
+    case 82: {
+        if (text == "hash") NotImplemented_nid_no_patch(__func__);
+        std::vector<unsigned char> bytes;
+        if (!ParseHex(text, bytes)) return nullptr;
+        AppendTlv(der, OctetStringTag, bytes);
+        break;
+    }
     case 83:
         if (!EncodeBitNames(conf, text, KeyUsageNames, std::size(KeyUsageNames), der)) return nullptr;
         break;
@@ -966,6 +1035,16 @@ LibreSsl3X509Extension* PlainExtension(void* conf, int nid, bool critical, std::
     case 1019:
         der = {NullTag, 0x00};
         break;
+    case 748: {
+        bool negative = false;
+        std::vector<unsigned char> magnitude;
+        if (!ParseIntegerLiteral(text, negative, magnitude)) {
+            PutError(BnDec2BnError);
+            return nullptr;
+        }
+        AppendTlv(der, IntegerTag, IntegerContent(negative, magnitude));
+        break;
+    }
     default:
         NotImplemented_nid_no_patch(__func__);
     }
@@ -977,7 +1056,13 @@ LibreSsl3X509Extension* PlainExtension(void* conf, int nid, bool critical, std::
 extern "C" LibreSsl3X509Extension* APS5_VABI X509V3_EXT_conf_nid_nid_postfix(void* conf,
     LibreSsl3X509V3Context* ctx, int ext_nid, const char* value) {
     if (!value) return nullptr;
-    std::string_view text(value);
+    std::string copied;
+    const int savedErrno = errno;
+    int error = CopyGuestString_nid_no_patch(value, 65536, copied);
+    if (error == 63) error = CopyGuestString_nid_no_patch(value, 1u << 20, copied);
+    errno = savedErrno;
+    if (error != 0) return nullptr;
+    std::string_view text(copied);
     const bool critical = ConsumeCritical(text);
     const int generic = ConsumeGeneric(text);
     if (generic == 1) {
@@ -999,6 +1084,7 @@ extern "C" LibreSsl3X509Extension* APS5_VABI X509V3_EXT_conf_nid_nid_postfix(voi
             PutError(ExtensionValueError);
             return nullptr;
         }
+        ApplyWraps(parsed.wraps, der);
         if (!NidObject(ext_nid)) {
             PutError(ExtensionNameError);
             return nullptr;

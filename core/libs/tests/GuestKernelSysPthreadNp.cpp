@@ -13,6 +13,7 @@
 #include <iterator>
 #include <initializer_list>
 #include <limits>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -108,6 +109,16 @@ void Case(const char* name, TCall call) {
     ++failures;
 }
 
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
 bool HasKind(const PthreadMutexattr* attr, int kind) {
     int type = -1;
     return pthread_mutexattr_gettype_nid_postfix(attr, &type) == 0 && type == kind;
@@ -199,9 +210,10 @@ void TestStack() {
         std::size_t size = 0;
         pthread_getstack_np_nid_postfix(&address, &size);
         if (!address || size < 16384) return false;
-        if (pthread_getstack_np_nid_postfix(nullptr, &size) != GUEST_EFAULT) return false;
+        size = 0;
+        if (!Faults([&] { pthread_getstack_np_nid_postfix(nullptr, &size); }) || size != 0) return false;
         address = nullptr;
-        if (pthread_getstack_np_nid_postfix(&address, nullptr) != GUEST_EFAULT || !address) return false;
+        if (!Faults([&] { pthread_getstack_np_nid_postfix(&address, nullptr); }) || !address) return false;
         PthreadAttr attr = nullptr;
         if (pthread_attr_init_nid_postfix(&attr) != 0) return false;
         constexpr std::size_t ChildStackSize = 256 * 1024;

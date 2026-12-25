@@ -1,9 +1,12 @@
 #pragma once
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <span>
 
@@ -32,7 +35,14 @@ inline FrameDumpIoFailure WriteBmpStream_nid_no_patch(std::FILE* file, std::uint
     if (const auto failure = write(&magic, 2, "header")) return failure;
     if (const auto failure = write(&fileBytes, 4, "header")) return failure;
     if (const auto failure = write(header + 1, 48, "header")) return failure;
-    return write(pixels.data(), pixels.size(), "pixels");
+    std::array<std::byte, 4096> chunk;
+    for (std::size_t offset = 0; offset < pixels.size(); offset += chunk.size()) {
+        const auto size = std::min(chunk.size(), pixels.size() - offset);
+        std::memcpy(chunk.data(), pixels.data() + offset, size);
+        for (std::size_t alpha = 3; alpha < size; alpha += 4) chunk[alpha] = std::byte{0xff};
+        if (const auto failure = write(chunk.data(), size, "pixels")) return failure;
+    }
+    return {};
 }
 
 inline FrameDumpIoFailure WriteBmpAndClose_nid_no_patch(std::FILE* file, std::uint32_t width, std::uint32_t height, std::span<const std::byte> pixels) noexcept {

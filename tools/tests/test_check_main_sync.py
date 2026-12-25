@@ -122,6 +122,26 @@ class CheckMainSyncFixture(unittest.TestCase):
 
 
 
+class ClosedPipeTests(CheckMainSyncFixture):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        self.branch("feature")
+        self.repo.write("new.txt", "x\n")
+        self.repo.commit("feature edit")
+        for options in ([], ["--json"]):
+            with self.subTest(options=options):
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run(
+                        [sys.executable, str(TOOL), "--repo", str(self.repo.path), "--base", "main", "--head", "feature", *options],
+                        stdout=write_fd, stderr=subprocess.PIPE,
+                        env={**os.environ, **IDENTITY, "PYTHONIOENCODING": "utf-8"})
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b"")
+
+
 class CheckMainSyncTests(CheckMainSyncFixture):
     def test_branch_level_with_main_is_clean_and_not_behind(self):
         self.branch("feature")
@@ -230,6 +250,20 @@ class CheckMainSyncHistoryTests(CheckMainSyncFixture):
 
 
 class CheckMainSyncPathTests(CheckMainSyncFixture):
+    def test_worktree_root_keeps_trailing_space_reported_by_git(self):
+        root = str(self.repo.path) + " "
+        original_git = check_main_sync.git
+
+        def git(repo, *args, **kwargs):
+            if args == ("rev-parse", "--show-toplevel"):
+                return types.SimpleNamespace(stdout=root + "\n")
+            self.assertEqual(repo, root)
+            return original_git(self.repo.path, *args, **kwargs)
+
+        with unittest.mock.patch.object(check_main_sync, "git", side_effect=git):
+            result = check_main_sync.report(self.repo.path, "main", "HEAD")
+        self.assertEqual((result["ahead"], result["behind"]), (0, 0))
+
     def test_a_subdirectory_reports_the_same_conflicts_and_pull_requests(self):
         (self.repo.path / "docs").mkdir()
         self.repo.write("docs/notes.txt", "x\n")
@@ -304,6 +338,49 @@ class CheckMainSyncPathTests(CheckMainSyncFixture):
         found = tool.merged_pull_requests(self.repo.path, "literal-base", "HEAD", ["item[1].txt"])
         self.assertEqual(set(found), {70001})
 
+    def test_merged_pull_history_survives_a_shared_path_list_longer_than_one_command_line(self):
+        paths = [f"many/file{index:03}.txt" for index in range(700)]
+        (self.repo.path / "many").mkdir()
+        for name in paths:
+            self.repo.write(name, "initial")
+        self.repo.commit("many baseline")
+        self.repo.git("tag", "many-base")
+        for name in paths:
+            self.repo.write(name, "changed")
+        self.repo.commit("change all files (#70003)")
+        self.repo.write(paths[-1], "changed again")
+        self.repo.commit("change the last file (#70004)")
+        run = subprocess.run
+
+        def limited_run(command, *args, **kwargs):
+            if len(command) > 300:
+                raise OSError(206, "The filename or extension is too long")
+            return run(command, *args, **kwargs)
+
+        with unittest.mock.patch.object(check_main_sync.subprocess, "run", limited_run):
+            found = check_main_sync.merged_pull_requests(self.repo.path, "many-base", "HEAD", paths)
+        self.assertEqual(list(found), [70004, 70003])
+
+    def test_merged_pull_history_splits_long_shared_paths_by_command_line_length(self):
+        self.repo.write("short.txt", "initial")
+        self.repo.commit("long baseline")
+        self.repo.git("tag", "long-base")
+        self.repo.write("short.txt", "changed")
+        self.repo.commit("change the short file (#70005)")
+        run = subprocess.run
+
+        def limited_run(command, *args, **kwargs):
+            if len(subprocess.list2cmdline(command).encode("utf-16-le")) // 2 + 1 > 32767:
+                raise OSError(206, "The filename or extension is too long")
+            return run(command, *args, **kwargs)
+
+        for filler in ("x" * 300, "😀" * 150):
+            with self.subTest(filler=filler[:1]):
+                paths = [f"missing/{index:03}/" + filler for index in range(190)] + ["short.txt"]
+                with unittest.mock.patch.object(check_main_sync.subprocess, "run", limited_run):
+                    found = check_main_sync.merged_pull_requests(self.repo.path, "long-base", "HEAD", paths)
+                self.assertEqual(list(found), [70005])
+
 
 
 
@@ -325,6 +402,7 @@ class CheckMainSyncGitTests(CheckMainSyncFixture):
         result = run_tool(self.repo.path, "--head", "island")
         self.assertEqual(result.returncode, 2)
         self.assertIn("no common ancestor", result.stderr)
+        self.assertIn(str(self.repo.path.resolve()).replace("\\", "/"), result.stderr.replace("\\", "/"))
         result = run_tool(self.repo.path, "--head", "missing")
         expected = subprocess.run(
             ["git", "-C", str(self.repo.path), "merge-base", "main", "missing"],
@@ -333,6 +411,7 @@ class CheckMainSyncGitTests(CheckMainSyncFixture):
         ).stderr.strip()
         self.assertEqual(result.returncode, 2)
         self.assertIn(f"git merge-base failed: {expected}", result.stderr)
+        self.assertIn(str(self.repo.path.resolve()).replace("\\", "/"), result.stderr.replace("\\", "/"))
         self.assertNotIn("no common ancestor", result.stderr)
 
 
@@ -348,10 +427,22 @@ class CheckMainSyncGitTests(CheckMainSyncFixture):
 
 
     def test_missing_base_is_an_error_not_a_pass(self):
-        result = subprocess.run([sys.executable, str(TOOL), "--repo", self.directory.name, "--base", "upstream/main"], capture_output=True, text=True)
+        result = subprocess.run([sys.executable, str(TOOL), "--repo", self.directory.name, "--base", "upstream/main"],
+                                capture_output=True, text=True, encoding="utf-8",
+                                env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         self.assertEqual(result.returncode, 2)
         self.assertIn("no base ref found", result.stderr)
+        self.assertIn(self.directory.name, result.stderr)
 
+
+    def test_git_errors_name_the_repo(self):
+        result = subprocess.run([sys.executable, str(TOOL), "--repo", str(self.repo.path), "--base", "upstream/main", "--fetch"],
+                                capture_output=True, text=True, encoding="utf-8", timeout=15,
+                                env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(str(self.repo.path).replace("\\", "/"), result.stderr.replace("\\", "/"))
+        self.assertIn("git fetch", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_explicit_base_is_fetched_before_it_is_resolved(self):
         with tempfile.TemporaryDirectory() as other:
@@ -369,6 +460,14 @@ class CheckMainSyncGitTests(CheckMainSyncFixture):
             result = subprocess.run([sys.executable, str(TOOL), "--repo", self.directory.name, "--fetch"], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("merge: clean", result.stdout)
+
+    def test_fetch_refuses_a_local_base_without_fetching(self):
+        result = run_tool(self.repo.path, "--fetch")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("error: --fetch needs a remote-tracking base such as upstream/main", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse((self.repo.path / ".git" / "FETCH_HEAD").exists())
 
     def test_fetch_refreshes_base_excluded_from_remote_fetch_mapping(self):
         with tempfile.TemporaryDirectory() as other:
@@ -426,6 +525,26 @@ class CheckMainSyncGitTests(CheckMainSyncFixture):
 
 
 class CheckMainSyncJsonTests(CheckMainSyncFixture):
+    @unittest.skipIf(os.name == "nt", "Windows filenames cannot contain carriage returns")
+    def test_json_preserves_carriage_returns_in_conflicting_paths(self):
+        import json
+        name = "shared\rpath.txt"
+        self.repo.write(name, "original\n")
+        self.repo.commit("add path with carriage return")
+        self.branch("feature")
+        self.repo.write(name, "feature\n")
+        self.repo.commit("feature edit")
+        self.repo.git("checkout", "-q", "main")
+        self.repo.write(name, "main\n")
+        self.repo.commit("main edit (#70004)")
+
+        result = run_tool(self.repo.path, "--head", "feature", "--json")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["conflicts"], [name])
+        self.assertEqual(data["shared"], [name])
+        self.assertEqual(set(data["pulls"]), {"70004"})
+
     def test_json_reports_real_git_state_and_preserves_exit_status(self):
         import json
         self.branch("feature")
@@ -514,6 +633,139 @@ class ResolveBaseTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, ", ".join(map(re.escape, check_main_sync.BASES))):
                 check_main_sync.resolve_base(Path("."), None)
 
+    def test_upstream_main_beats_origin_head_when_upstream_head_unset(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "repo"
+            repo.mkdir()
+            Repo(repo)
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/upstream/main", "HEAD"], check=True)
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/fork-default", "HEAD"], check=True)
+            subprocess.run(["git", "-C", str(repo), "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/fork-default"], check=True)
+            self.assertEqual(check_main_sync.resolve_base(repo, None), "refs/remotes/upstream/main")
+
+    def test_remote_head_symref_is_preferred_when_upstream_main_absent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "repo"
+            repo.mkdir()
+            Repo(repo)
+            subprocess.run(["git", "-C", str(repo), "branch", "-m", "trunk"], check=True)
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/trunk", "HEAD"], check=True)
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
+            subprocess.run(["git", "-C", str(repo), "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"], check=True)
+            self.assertEqual(check_main_sync.resolve_base(repo, None), "refs/remotes/origin/trunk")
+
+    def test_fetch_without_base_uses_remote_head(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            remote = root / "upstream"
+            remote.mkdir()
+            upstream_repo = Repo(remote)
+            subprocess.run(["git", "-C", str(remote), "branch", "-m", "trunk"], check=True)
+            clone = root / "clone"
+            subprocess.run(["git", "clone", "-q", str(remote), str(clone)], check=True, capture_output=True)
+            (remote / "new.txt").write_text("update\n", encoding="utf-8")
+            upstream_repo.commit("upstream update")
+            subprocess.run(["git", "-C", str(clone), "remote", "rename", "origin", "upstream"], check=True)
+            result = subprocess.run(
+                [sys.executable, str(TOOL), "--repo", str(clone), "--fetch", "--strict"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("0 ahead and 1 behind refs/remotes/upstream/trunk", result.stdout)
+
+    def test_fetch_without_base_prefers_advertised_head_after_default_branch_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            remote = root / "upstream"
+            remote.mkdir()
+            upstream_repo = Repo(remote)
+            subprocess.run(["git", "-C", str(remote), "branch", "-m", "trunk"], check=True)
+            clone = root / "clone"
+            subprocess.run(["git", "clone", "-q", str(remote), str(clone)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(clone), "remote", "rename", "origin", "upstream"], check=True)
+            subprocess.run(["git", "-C", str(remote), "checkout", "-q", "-b", "main"], check=True)
+            (remote / "new.txt").write_text("new default\n", encoding="utf-8")
+            upstream_repo.commit("upstream main update")
+            subprocess.run(["git", "-C", str(remote), "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
+            result = subprocess.run(
+                [sys.executable, str(TOOL), "--repo", str(clone), "--fetch", "--strict"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("0 ahead and 1 behind refs/remotes/upstream/main", result.stdout)
+
+    def test_fetch_without_base_compares_against_fetched_fallback_candidate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            remote = root / "upstream"
+            remote.mkdir()
+            upstream_repo = Repo(remote)
+            subprocess.run(["git", "-C", str(remote), "branch", "-m", "main"], check=True)
+            clone = root / "clone"
+            subprocess.run(["git", "clone", "-q", str(remote), str(clone)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(clone), "remote", "rename", "origin", "upstream"], check=True)
+            subprocess.run(["git", "-C", str(clone), "update-ref", "refs/remotes/upstream/deleted", "HEAD"], check=True)
+            subprocess.run(["git", "-C", str(clone), "symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/upstream/deleted"], check=True)
+            (remote / "upstream.txt").write_text("upstream advance\n", encoding="utf-8")
+            upstream_repo.commit("upstream advance")
+            subprocess.run(["git", "-C", str(remote), "checkout", "--detach", "-q", "HEAD"], check=True)
+            result = subprocess.run(
+                [sys.executable, str(TOOL), "--repo", str(clone), "--fetch", "--strict"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("0 ahead and 1 behind refs/remotes/upstream/main", result.stdout)
+
+    def test_fetch_does_not_fall_back_from_failing_upstream_to_origin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            origin_remote = root / "origin"
+            origin_remote.mkdir()
+            origin_repo = Repo(origin_remote)
+            subprocess.run(["git", "-C", str(origin_remote), "branch", "-m", "main"], check=True)
+            clone = root / "clone"
+            subprocess.run(["git", "clone", "-q", str(origin_remote), str(clone)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(clone), "remote", "add", "upstream", str(root / "missing-upstream")], check=True)
+            (origin_remote / "origin.txt").write_text("origin advance\n", encoding="utf-8")
+            origin_repo.commit("origin advance")
+            result = subprocess.run(
+                [sys.executable, str(TOOL), "--repo", str(clone), "--fetch", "--strict"],
+                capture_output=True, text=True, encoding="utf-8",
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            )
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("git fetch --quiet failed", result.stderr)
+            self.assertIn(str(clone), result.stderr)
+
+    def test_fetch_with_upstream_does_not_query_origin(self):
+        ls_remote_remotes = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            upstream_remote = root / "upstream"
+            upstream_remote.mkdir()
+            upstream_repo = Repo(upstream_remote)
+            subprocess.run(["git", "-C", str(upstream_remote), "branch", "-m", "main"], check=True)
+            clone = root / "clone"
+            subprocess.run(["git", "clone", "-q", str(upstream_remote), str(clone)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(clone), "remote", "rename", "origin", "upstream"], check=True)
+            subprocess.run(["git", "-C", str(clone), "remote", "add", "origin", str(root / "unreachable-origin")], check=True)
+            (upstream_remote / "up.txt").write_text("upstream advance\n", encoding="utf-8")
+            upstream_repo.commit("upstream advance")
+
+            real_git = check_main_sync.git
+
+            def tracking_git(repo, *args, check=True):
+                if args and args[0] == "ls-remote":
+                    ls_remote_remotes.append(args[-2])
+                return real_git(repo, *args, check=check)
+
+            with unittest.mock.patch.object(check_main_sync, "git", side_effect=tracking_git):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    code = check_main_sync.main(["--repo", str(clone), "--fetch", "--strict"])
+            self.assertEqual(code, 1)
+            self.assertEqual(ls_remote_remotes, ["upstream"])
+
 
 class GitVersionTests(unittest.TestCase):
     @staticmethod
@@ -530,6 +782,54 @@ class GitVersionTests(unittest.TestCase):
         for text in ("", "not git\n", "git version unknown"):
             with self.subTest(text=text), self.version(text):
                 self.assertIsNone(check_main_sync.git_version(Path(".")))
+
+
+class WriteStdoutTests(unittest.TestCase):
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = check_main_sync.sys.stdout
+        try:
+            check_main_sync.sys.stdout = None
+            check_main_sync.write_stdout("output")
+        finally:
+            check_main_sync.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = check_main_sync.sys.stdout
+        try:
+            broken = BrokenPipe()
+            check_main_sync.sys.stdout = broken
+            with unittest.mock.patch.object(check_main_sync.os, "open", side_effect=OSError(24, "too many open files")):
+                check_main_sync.write_stdout("output")
+            self.assertIsNot(check_main_sync.sys.stdout, broken)
+            check_main_sync.sys.stdout.flush()
+        finally:
+            check_main_sync.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = check_main_sync.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            check_main_sync.sys.stdout = broken
+            with unittest.mock.patch.object(check_main_sync.os, "open", return_value=devnull), \
+                    unittest.mock.patch.object(check_main_sync.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                check_main_sync.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(check_main_sync.sys.stdout, broken)
+            check_main_sync.sys.stdout.flush()
+        finally:
+            check_main_sync.sys.stdout = original
 
 
 if __name__ == "__main__":

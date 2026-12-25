@@ -85,12 +85,14 @@
  */
 
 #include "prx/libSceJsc/include/WtfSha1Exports.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceJsc/src/WtfStringAbi.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -110,28 +112,14 @@ std::atomic<const PersistenceAllocator*> registeredPersistenceAllocator{nullptr}
 constexpr std::size_t BlockSize = 64;
 constexpr std::size_t LengthOffset = 56;
 
-std::uint32_t F(int t, std::uint32_t b, std::uint32_t c, std::uint32_t d) {
-    if (t < 20) return (b & c) | ((~b) & d);
-    if (t < 40) return b ^ c ^ d;
-    if (t < 60) return (b & c) | (b & d) | (c & d);
-    return b ^ c ^ d;
-}
-
-std::uint32_t K(int t) {
-    if (t < 20) return 0x5a827999;
-    if (t < 40) return 0x6ed9eba1;
-    if (t < 60) return 0x8f1bbcdc;
-    return 0xca62c1d6;
-}
-
 std::uint32_t RotateLeft(int n, std::uint32_t x) {
     return (x << n) | (x >> (32 - n));
 }
 
-void ProcessBlock(SHA1& sha1) {
-    std::uint32_t w[80] = {0};
+void ProcessBlockData(SHA1& sha1, const std::uint8_t* block) {
+    std::uint32_t w[80];
     for (int t = 0; t < 16; ++t) {
-        const std::uint8_t* bytes = sha1.buffer + t * 4;
+        const std::uint8_t* bytes = block + t * 4;
         w[t] = (std::uint32_t{bytes[0]} << 24) | (std::uint32_t{bytes[1]} << 16) | (std::uint32_t{bytes[2]} << 8) | bytes[3];
     }
     for (int t = 16; t < 80; ++t)
@@ -143,8 +131,32 @@ void ProcessBlock(SHA1& sha1) {
     std::uint32_t d = sha1.hash[3];
     std::uint32_t e = sha1.hash[4];
 
-    for (int t = 0; t < 80; ++t) {
-        std::uint32_t temp = RotateLeft(5, a) + F(t, b, c, d) + e + w[t] + K(t);
+    for (int t = 0; t < 20; ++t) {
+        const std::uint32_t temp = RotateLeft(5, a) + ((b & c) | ((~b) & d)) + e + w[t] + 0x5a827999u;
+        e = d;
+        d = c;
+        c = RotateLeft(30, b);
+        b = a;
+        a = temp;
+    }
+    for (int t = 20; t < 40; ++t) {
+        const std::uint32_t temp = RotateLeft(5, a) + (b ^ c ^ d) + e + w[t] + 0x6ed9eba1u;
+        e = d;
+        d = c;
+        c = RotateLeft(30, b);
+        b = a;
+        a = temp;
+    }
+    for (int t = 40; t < 60; ++t) {
+        const std::uint32_t temp = RotateLeft(5, a) + ((b & c) | (b & d) | (c & d)) + e + w[t] + 0x8f1bbcdcu;
+        e = d;
+        d = c;
+        c = RotateLeft(30, b);
+        b = a;
+        a = temp;
+    }
+    for (int t = 60; t < 80; ++t) {
+        const std::uint32_t temp = RotateLeft(5, a) + (b ^ c ^ d) + e + w[t] + 0xca62c1d6u;
         e = d;
         d = c;
         c = RotateLeft(30, b);
@@ -157,7 +169,10 @@ void ProcessBlock(SHA1& sha1) {
     sha1.hash[2] += c;
     sha1.hash[3] += d;
     sha1.hash[4] += e;
+}
 
+void ProcessBlock(SHA1& sha1) {
+    ProcessBlockData(sha1, sha1.buffer);
     sha1.cursor = 0;
 }
 
@@ -182,10 +197,27 @@ void Finalize(SHA1& sha1) {
 }
 
 void AddBytes(SHA1& sha1, const std::uint8_t* input, std::size_t length) {
-    while (length--) {
-        sha1.buffer[sha1.cursor++] = *input++;
-        ++sha1.totalBytes;
-        if (sha1.cursor == BlockSize) ProcessBlock(sha1);
+    if (length == 0) return;
+    sha1.totalBytes += length;
+    if (sha1.cursor > 0) {
+        const std::size_t fill = std::min(length, BlockSize - sha1.cursor);
+        std::memcpy(sha1.buffer + sha1.cursor, input, fill);
+        sha1.cursor += fill;
+        input += fill;
+        length -= fill;
+        if (sha1.cursor == BlockSize) {
+            ProcessBlockData(sha1, sha1.buffer);
+            sha1.cursor = 0;
+        }
+    }
+    while (length >= BlockSize) {
+        ProcessBlockData(sha1, input);
+        input += BlockSize;
+        length -= BlockSize;
+    }
+    if (length > 0) {
+        std::memcpy(sha1.buffer, input, length);
+        sha1.cursor = length;
     }
 }
 
@@ -280,6 +312,30 @@ void APS5_VABI _ZN3WTF4SHA111computeHashERSt5arrayIhLm20EE(SHA1* self, Jsc::WtfA
     Reset(*self);
 }
 
+Jsc::WtfAbi::OwnedCString APS5_VABI _ZN3WTF4SHA19hexDigestERKSt5arrayIhLm20EE(const Jsc::WtfAbi::SHA1Digest* digest) {
+    if (!digest) throw std::invalid_argument("WTF::SHA1::hexDigest requires a digest");
+    Jsc::WtfAbi::SHA1Digest value{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(value.data(), digest, sizeof(value));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument("WTF::SHA1::hexDigest: unreadable digest");
+    const auto* allocator = registeredPersistenceAllocator.load(std::memory_order_acquire);
+    if (!allocator || !allocator->allocate)
+        throw std::runtime_error("WTF::SHA1::hexDigest: CString allocation requires libSceNKWebKit fastMalloc");
+    constexpr std::size_t HexLength = value.size() * 2;
+    void* memory = allocator->allocate(sizeof(Jsc::WtfAbi::CStringBuffer) + HexLength + 1);
+    if (!memory) throw std::bad_alloc();
+    auto* buffer = new (memory) Jsc::WtfAbi::CStringBuffer{1u, HexLength};
+    auto* output = reinterpret_cast<char*>(buffer + 1);
+    static constexpr char Digits[] = "0123456789ABCDEF";
+    for (std::size_t i = 0; i < value.size(); ++i) {
+        output[2 * i] = Digits[value[i] >> 4];
+        output[2 * i + 1] = Digits[value[i] & 15];
+    }
+    output[HexLength] = '\0';
+    return Jsc::WtfAbi::OwnedCString(buffer);
+}
+
 Jsc::WtfAbi::OptionalSHA1Digest APS5_VABI _ZN3WTF11Persistence5CoderISt5arrayIhLm20EEE6decodeERNS0_7DecoderE(Jsc::WtfAbi::PersistenceDecoder* decoder) {
     if (!decoder) throw std::invalid_argument("WTF::Persistence::Coder<SHA1::Digest>::decode requires a decoder");
     if (decoder->sha1.cursor >= BlockSize) throw std::invalid_argument("WTF::Persistence::Coder<SHA1::Digest>::decode: buffer cursor out of range");
@@ -355,7 +411,8 @@ Jsc::WtfAbi::OptionalString* APS5_VABI _ZN3WTF11Persistence5CoderINS_6StringEE6d
     if (length > MaxDecodedLength) throw std::length_error(name + ": length above INT32_MAX");
     using Jsc::WtfAbi::StringImpl;
     constexpr auto charactersOffset = offsetof(StringImpl, hashAndFlags) + sizeof(StringImpl::hashAndFlags);
-    void* storage = FastMalloc(charactersOffset + byteLength, name);
+    const std::size_t allocationSize = std::max<std::size_t>(sizeof(StringImpl), charactersOffset + byteLength);
+    void* storage = FastMalloc(allocationSize, name);
     auto* characters = static_cast<std::uint8_t*>(storage) + charactersOffset;
     auto* string = new (storage) StringImpl{2u, length, characters, is8Bit ? Jsc::WtfAbi::StringImplFlag8Bit : 0u};
     DecodeData(*decoder, characters, byteLength);

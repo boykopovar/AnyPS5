@@ -1,0 +1,5 @@
+# libcairo
+
+## change because Cairo has no error object to return for them
+
+- [Surface.cpp](../../../core/libs/prx/libcairo/Surface.cpp) and [Context.cpp](../../../core/libs/prx/libcairo/Context.cpp) - Cairo dereferences these null pointers, and console behaviour is unmeasured. A null surface makes `cairo_surface_status` return `CAIRO_STATUS_NULL_POINTER`, and a null context makes `cairo_path_extents`, `cairo_fill_extents`, `cairo_stroke_extents` and `cairo_clip_extents` store zeros and `cairo_in_stroke` return 0, as Cairo answers for an object in error. A null surface in `cairo_surface_create_similar`, and in `cairo_surface_create_for_rectangle` with non-negative width and height, calls `GuestFault_nid_no_patch`: Cairo 1.18.0 reads the surface before any error object exists, so the console faults; a negative width or height reaches Cairo, which returns an error surface instead. Null dashes with a positive count in `cairo_set_dash` throw `NotImplemented_nid_no_patch`. Every other null handle, key or callback reaches Cairo unchanged.

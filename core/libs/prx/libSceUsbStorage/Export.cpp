@@ -22,6 +22,7 @@
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestFileName.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
 #include "prx/libSceUsbStorage/UsbStorage.hpp"
@@ -47,6 +48,7 @@ namespace {
 constexpr std::uint64_t GetdentsBufferSize = 0x8000;
 constexpr std::size_t DirentHeaderSize = 8;
 constexpr std::size_t NameLimit = 255;
+constexpr std::size_t DirectoryLimit = 0x10000;
 constexpr std::uint8_t DirectoryType = 4;
 constexpr std::uint8_t RegularType = 8;
 constexpr auto RescanInterval = std::chrono::seconds(1);
@@ -237,19 +239,23 @@ void* APS5_VABI Monitor(void*) {
 }
 
 std::filesystem::path HostName(std::string_view name) {
-    return std::filesystem::path(std::u8string(name.begin(), name.end()));
+    const auto host = GuestFileName::ToHost(std::string(name));
+    return std::filesystem::path(std::u8string(host.begin(), host.end()));
 }
 
 std::vector<std::string> DirectoryNames(const char* directory, const char* function) {
     std::vector<std::string> names;
     if (directory == nullptr) return names;
-    std::string_view text(directory);
+    std::string copied;
+    if (CopyGuestString_nid_no_patch(directory, DirectoryLimit, copied) != 0) {
+        throw std::runtime_error(std::string(function) + ": an unreadable directory is not implemented");
+    }
+    std::string_view text(copied);
     if (text.find('\\') != std::string_view::npos) throw std::runtime_error(std::string(function) + ": a directory with a backslash is not implemented");
     while (!text.empty()) {
         const auto separator = text.find('/');
         const auto name = text.substr(0, separator);
         if (name == "." || name == "..") throw std::runtime_error(std::string(function) + ": a directory with . or .. components is not implemented");
-        if (HostName(name).has_root_path()) throw std::runtime_error(std::string(function) + ": a directory with a root name is not implemented");
         if (!name.empty()) names.emplace_back(name);
         if (separator == std::string_view::npos) break;
         text.remove_prefix(separator + 1);
@@ -575,6 +581,10 @@ std::int32_t APS5_VABI sceUsbStorageRequestUnmap(std::uint32_t device, const cha
     if (directory == nullptr) {
         return UsbStorage::InvalidArgument;
     }
+    std::string copied;
+    if (CopyGuestString_nid_no_patch(directory, DirectoryLimit, copied) != 0) {
+        throw std::runtime_error(std::string(__func__) + ": an unreadable directory is not implemented");
+    }
     auto& service = State();
     Map removedMap;
     bool removed = false;
@@ -582,7 +592,7 @@ std::int32_t APS5_VABI sceUsbStorageRequestUnmap(std::uint32_t device, const cha
     {
         std::lock_guard lock(service.mutex);
         if (auto* found = Find(service, device)) {
-            const auto map = std::find_if(found->maps.begin(), found->maps.end(), [&](const auto& entry) { return entry.path == directory; });
+            const auto map = std::find_if(found->maps.begin(), found->maps.end(), [&](const auto& entry) { return entry.path == copied; });
             if (map != found->maps.end()) {
                 volumeFlags = Flags(found->volume);
                 removedMap = *map;
@@ -613,11 +623,12 @@ std::int32_t APS5_VABI sceUsbStorageGetdentsOpen(std::uint32_t device, std::int3
     DirectoryScan scan;
     std::error_code error;
     for (std::filesystem::directory_iterator entry(found->volume.root, error), end; !error && entry != end; entry.increment(error)) {
-        const auto name = entry->path().filename().u8string();
-        if (name.empty() || name.front() == u8'.') continue;
+        const auto host = entry->path().filename().u8string();
+        auto name = GuestFileName::FromHost(std::string(host.begin(), host.end()));
+        if (name.empty() || name.front() == '.') continue;
         if (name.size() > NameLimit) throw std::runtime_error("sceUsbStorageGetdentsOpen: a name longer than 255 bytes is not implemented");
         std::error_code typeError;
-        scan.entries.push_back({std::string(name.begin(), name.end()), entry->is_directory(typeError)});
+        scan.entries.push_back({std::move(name), entry->is_directory(typeError)});
     }
     if (error) throw std::runtime_error("sceUsbStorageGetdentsOpen: listing the device failed: " + error.message());
     if (service.nextDescriptor == std::numeric_limits<std::int32_t>::max()) throw std::runtime_error("sceUsbStorageGetdentsOpen: the descriptor numbers are exhausted");

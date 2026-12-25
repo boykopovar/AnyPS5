@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import contextlib
 import io
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_skips
@@ -43,6 +45,8 @@ LIMITATIONS = [
     "skipped, host import of the test block refused: carried shadows not tested",
     "skipped, host imports are compared, not watched: carried shadows not tested",
     "skipped, the surface's host import is compared, not write-watched",
+    "skipped, the guest units' host import is compared, not write-watched: shadow overlays cover write-watched imports only",
+    "skipped, the device does not keep the write watch on host imports: 4 of 4 pages count as written after a GPU read",
     "skipped, the device has no settle or sparse queue; nothing to check",
 ]
 
@@ -169,7 +173,8 @@ class CheckSkipsTests(unittest.TestCase):
     def test_windows_symlink_creation_privilege_skip_is_narrow(self):
         reason = "SKIP: Windows symbolic-link privileges unavailable"
         names = ("guest_kernel_sys_paths_symlinkat", "guest_kernel_sys_paths_symlinkat_patched", "guest_kernel_sys_paths_readlink_limits",
-                 "guest_kernel_sys_paths_readlink_limits_patched", "guest_kernel_sys_paths_readlinkat_limits", "guest_kernel_sys_paths_readlinkat_limits_patched")
+                 "guest_kernel_sys_paths_readlink_limits_patched", "guest_kernel_sys_paths_readlinkat_limits", "guest_kernel_sys_paths_readlinkat_limits_patched",
+                 "guest_kernel_sys_paths_dirfd_symlink_clamps", "guest_kernel_sys_paths_dirfd_symlink_clamps_patched")
         with tempfile.TemporaryDirectory() as directory:
             junit = Path(directory) / "junit.xml"
             for name in names:
@@ -203,6 +208,26 @@ class CheckSkipsTests(unittest.TestCase):
                                      f'<system-out>{output}</system-out></testcase></testsuite>', encoding="utf-8")
                     result = subprocess.run([sys.executable, "-I", str(TOOL), str(junit), "--job", job], capture_output=True, text=True)
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+    def test_closed_output_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            junit = Path(directory) / "junit.xml"
+            cases = "".join(f'<testcase name="guest_case_{index}"><skipped message="SKIP_RETURN_CODE=77"/><system-out>skipped, flaky {"x" * 200}</system-out></testcase>' for index in range(2000))
+            junit.write_text(f"<testsuite>{cases}</testsuite>", encoding="utf-8")
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                process = subprocess.Popen([sys.executable, "-I", str(TOOL), str(junit), "--json"],
+                                           stdout=write_fd, stderr=subprocess.PIPE)
+            finally:
+                os.close(write_fd)
+            try:
+                _, stderr = process.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
+            self.assertEqual(stderr.decode("utf-8", errors="replace"), "")
+            self.assertEqual(process.returncode, 1)
 
 
 class CtestSkipPolicyTests(unittest.TestCase):
@@ -280,20 +305,39 @@ class CtestSkipPolicyTests(unittest.TestCase):
     def test_worker_affinity_without_a_reserved_core_is_expected_on_linux(self):
         banner = "[src/HostCpu.cpp:220 operator()] host CPU AMD Ryzen 9 7950X3D 16-Core Processor: has SSE, SSE2, AVX2; lacks none"
         cases = (
-            ("agc_worker_affinity", f"{banner}\nthis host reserves no committer core", 0),
-            ("agc_worker_affinity_explicit", f"{banner}\n[time] scheduler tick raised to 0.5 ms\nthis host reserves no committer core", 0),
-            ("agc_worker_affinity", "this host reserves no committer core\nanother line", 1),
-            ("agc_worker_affinity", banner, 1),
-            ("guest_probe", f"{banner}\nthis host reserves no committer core", 1),
+            ("agc_worker_affinity", f"{banner}\nthis host reserves no committer core", "linux", 0),
+            ("agc_worker_affinity_explicit", f"{banner}\n[time] scheduler tick raised to 0.5 ms\nthis host reserves no committer core", "linux", 0),
+            ("agc_worker_affinity", "this host reserves no committer core\nanother line", "linux", 1),
+            ("agc_worker_affinity", "this host reserves no committer core extra", "linux", 1),
+            ("agc_worker_affinity", "", "linux", 1),
+            ("agc_worker_affinity", banner, "linux", 1),
+            ("guest_probe", f"{banner}\nthis host reserves no committer core", "linux", 1),
+            ("agc_worker_affinity", f"{banner}\nthis host reserves no committer core", "windows", 0),
         )
         with tempfile.TemporaryDirectory() as directory:
             junit = Path(directory) / "junit.xml"
-            for name, output, code in cases:
-                with self.subTest(name=name, output=output):
+            for name, output, job, code in cases:
+                with self.subTest(name=name, output=output, job=job):
                     junit.write_text(f'<testsuite><testcase name="{name}"><skipped message="SKIP_RETURN_CODE=77"/><system-out>{output}</system-out></testcase></testsuite>', encoding="utf-8")
-                    result = subprocess.run([sys.executable, "-I", str(TOOL), str(junit), "--job", "linux"],
+                    result = subprocess.run([sys.executable, "-I", str(TOOL), str(junit), "--job", job],
                                             capture_output=True, encoding="utf-8")
                     self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+
+    def test_library_oracle_without_its_measurements_is_expected_in_both_jobs(self):
+        offline = "skipped, the libc measurements are not cached and could not be downloaded: <urlopen error timed out>"
+        cases = (("library_oracle_libc", offline, 0), ("library_oracle_kernelx", offline.replace("libc", "kernelx"), 0), ("library_oracle", offline, 1), ("other", offline, 1),
+                 ("library_oracle_libc", "skipped, another reason", 1), ("library_oracle_libc", offline + "\nskipped, another reason", 1))
+        for job in ("linux", "windows"):
+            for name, reason, code in cases:
+                with self.subTest(job=job, name=name, reason=reason), tempfile.TemporaryDirectory() as directory:
+                    junit = Path(directory) / "ctest.xml"
+                    suite = ET.Element("testsuite")
+                    case = ET.SubElement(suite, "testcase", name=name, status="notrun")
+                    ET.SubElement(case, "skipped", message="SKIP_RETURN_CODE=77")
+                    ET.SubElement(case, "system-out").text = reason + "\n"
+                    ET.ElementTree(suite).write(junit)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(check_skips.main([str(junit), "--job", job]), code)
 
     def test_stated_reason_is_quoted_unchanged(self):
         reports = (
@@ -558,6 +602,14 @@ class DeviceSkipPolicyTests(unittest.TestCase):
 
 
 class SkipCliOutputTests(unittest.TestCase):
+    def test_cli_names_the_malformed_junit_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "malformed-junit.xml"
+            path.write_text("<testsuite>", encoding="utf-8")
+            result = subprocess.run([sys.executable, check_skips.__file__, str(path)], capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(path.name.encode(), result.stderr)
+
     def test_only_unexpected_skip_is_reported(self):
         xml = (
             '<testsuites><testsuite>'
@@ -827,7 +879,8 @@ class DeviceLimitationsTests(unittest.TestCase):
 class SymlinkPrivilegeLimitationTests(unittest.TestCase):
     REASON = "SKIP: Windows symbolic-link privileges unavailable"
     NAMES = ("guest_kernel_sys_paths_symlinkat", "guest_kernel_sys_paths_symlinkat_patched", "guest_kernel_sys_paths_readlink_limits",
-             "guest_kernel_sys_paths_readlink_limits_patched", "guest_kernel_sys_paths_readlinkat_limits", "guest_kernel_sys_paths_readlinkat_limits_patched")
+             "guest_kernel_sys_paths_readlink_limits_patched", "guest_kernel_sys_paths_readlinkat_limits", "guest_kernel_sys_paths_readlinkat_limits_patched",
+             "guest_kernel_sys_paths_dirfd_symlink_clamps", "guest_kernel_sys_paths_dirfd_symlink_clamps_patched")
 
     def test_exact_reason_for_the_symlink_tests_is_a_limitation(self):
         for name in self.NAMES:

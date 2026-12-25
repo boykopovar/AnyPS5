@@ -1,12 +1,14 @@
 #ifndef CORE_LIBS_PRX_LIBSCENPUNIVERSALDATASYSTEM_NPUNIVERSALDATASYSTEM_HPP
 #define CORE_LIBS_PRX_LIBSCENPUNIVERSALDATASYSTEM_NPUNIVERSALDATASYSTEM_HPP
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <utility>
 
 #include "SceTypes.hpp"
@@ -16,6 +18,7 @@ static constexpr int SCE_NP_UNIVERSAL_DATA_SYSTEM_OK = 0;
 static constexpr int SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT = -2141900542;
 static constexpr int SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_PARAM_SIZE = -2141900526;
 static constexpr int SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_ALREADY_INITIALIZED = -2141900520;
+static constexpr int SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED = -2141900521;
 static constexpr int SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_EVENT = -2141900522;
 static constexpr int SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_EVENT_NAME = -2141900531;
 static constexpr int SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_KEY = -2141900524;
@@ -27,6 +30,8 @@ static constexpr int NP_UNIVERSAL_DATA_SYSTEM_CONTEXT_DEFAULT = 1;
 static constexpr int NP_UNIVERSAL_DATA_SYSTEM_HANDLE_DEFAULT  = 1;
 
 namespace Uds {
+
+bool SystemInitialized();
 
 template <typename TValue>
 class Owned {
@@ -75,6 +80,27 @@ struct ContextOwner {
 
 std::optional<ContextOwner> FindContext(int context);
 
+class EventPropertyMutex {
+public:
+    void lock();
+    void unlock();
+    bool try_lock();
+    std::thread::id Owner() const;
+
+private:
+    std::recursive_mutex mutex;
+};
+
+EventPropertyMutex& PublicEventPropertyMutex();
+
+enum class EventPropertyCheckpoint { TraversalBegin, TraversalEnd, MutationBegin };
+using EventPropertyCheckpointHook = void (*)(EventPropertyCheckpoint checkpoint, std::thread::id lockOwner);
+
+std::atomic<EventPropertyCheckpointHook>& EventPropertyCheckpointSlot();
+void NotifyEventPropertyCheckpoint(EventPropertyCheckpoint checkpoint);
+
 }
+
+extern "C" void UdsSetEventPropertyCheckpointHook_nid_no_patch(Uds::EventPropertyCheckpointHook hook);
 
 #endif

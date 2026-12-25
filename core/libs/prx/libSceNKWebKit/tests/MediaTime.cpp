@@ -1,14 +1,32 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/general/AsmMacros.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <initializer_list>
 #include <limits>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 
 extern "C" {
@@ -810,6 +828,264 @@ void TestTimeRanges() {
     Require(_ZNK7WebCore10TimeRanges3endEj(tr.get(), 0).returnValue() == 4.0);
 }
 
+void RequireMediaTimeString(const WTF::MediaTime& time, const char* expected) {
+    const NKWebKit::WtfAbi::String value = _ZNK3WTF9MediaTime8toStringEv(&time);
+    Require(value.impl != nullptr);
+    Require((value.impl->hashAndFlags & 4) != 0);
+    const std::size_t length = std::strlen(expected);
+    Require(value.impl->length == length);
+    Require(std::memcmp(value.impl->data, expected, length) == 0);
+}
+
+WTF::MediaTime DoubleMediaTime(double value) {
+    WTF::MediaTime time(0, WTF::MediaTime::DefaultTimeScale, WTF::MediaTime::Valid | WTF::MediaTime::DoubleValue);
+    time.m_timeValueAsDouble = value;
+    return time;
+}
+
+void TestMediaTimeToString() {
+    RequireMediaTimeString(WTF::MediaTime(1, 2, WTF::MediaTime::Valid), "{1/2 = 0.5}");
+    RequireMediaTimeString(WTF::MediaTime(-1, 3, WTF::MediaTime::Valid), "{-1/3 = -0.3333333333333333}");
+    RequireMediaTimeString(WTF::MediaTime(123456789, 1000, WTF::MediaTime::Valid), "{123456789/1000 = 123456.789}");
+    RequireMediaTimeString(WTF::MediaTime(5, 4294967295u, WTF::MediaTime::Valid), "{5/4294967295 = 1.1641532185403987e-9}");
+    RequireMediaTimeString(WTF::MediaTime(0, 1, WTF::MediaTime::Valid), "{0/1 = 0}");
+    RequireMediaTimeString(WTF::MediaTime(), "{0/0 = NaN, invalid}");
+    RequireMediaTimeString(_ZN3WTF9MediaTime11invalidTimeEv(), "{-1/1 = NaN, invalid}");
+    RequireMediaTimeString(_ZN3WTF9MediaTime20positiveInfiniteTimeEv(), "{0/1 = Infinity}");
+    RequireMediaTimeString(_ZN3WTF9MediaTime20negativeInfiniteTimeEv(), "{-1/1 = -Infinity}");
+    RequireMediaTimeString(_ZN3WTF9MediaTime14indefiniteTimeEv(), "{0/1 = NaN}");
+    RequireMediaTimeString(DoubleMediaTime(1.5), "{1.5}");
+    RequireMediaTimeString(DoubleMediaTime(-0.0), "{0}");
+    RequireMediaTimeString(DoubleMediaTime(1e20), "{100000000000000000000}");
+    RequireMediaTimeString(DoubleMediaTime(1e21), "{1e+21}");
+    RequireMediaTimeString(DoubleMediaTime(-2.5e22), "{-2.5e+22}");
+    RequireMediaTimeString(DoubleMediaTime(0.000001), "{0.000001}");
+    RequireMediaTimeString(DoubleMediaTime(1.5e-7), "{1.5e-7}");
+    RequireMediaTimeString(DoubleMediaTime(5e-324), "{5e-324}");
+}
+
+std::uintptr_t g_hostWriteAddr = 0;
+std::size_t g_hostWriteBytes = 0;
+std::size_t g_hostWriteHits = 0;
+
+void HostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_hostWriteAddr && bytes == g_hostWriteBytes) ++g_hostWriteHits;
+    errno = EIO;
+}
+
+class MappedPage {
+public:
+    MappedPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        bytes = info.dwPageSize;
+        data = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(data != nullptr);
+#else
+        const long pageSize = sysconf(_SC_PAGESIZE);
+        Require(pageSize > 0);
+        bytes = static_cast<std::size_t>(pageSize);
+        data = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(data != MAP_FAILED);
+#endif
+    }
+    ~MappedPage() {
+#ifdef _WIN32
+        VirtualFree(data, 0, MEM_RELEASE);
+#else
+        munmap(data, bytes);
+#endif
+    }
+    void ProtectReadOnly() {
+#ifdef _WIN32
+        DWORD previous{};
+        Require(VirtualProtect(data, bytes, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(data, bytes, PROT_READ) == 0);
+#endif
+    }
+    void ProtectReadWrite() {
+#ifdef _WIN32
+        DWORD previous{};
+        Require(VirtualProtect(data, bytes, PAGE_READWRITE, &previous) != 0);
+#else
+        Require(mprotect(data, bytes, PROT_READ | PROT_WRITE) == 0);
+#endif
+    }
+    void* Data() const { return data; }
+    std::size_t Size() const { return bytes; }
+
+private:
+    void* data = nullptr;
+    std::size_t bytes = 0;
+};
+
+void TestPlatformTimeRangesHostWriteGuards() {
+    const WTF::MediaTime zero = _ZN3WTF9MediaTime16createWithDoubleEd(0.0);
+    const WTF::MediaTime five = _ZN3WTF9MediaTime16createWithDoubleEd(5.0);
+    const WTF::MediaTime ten = _ZN3WTF9MediaTime16createWithDoubleEd(10.0);
+    const WTF::MediaTime fifteen = _ZN3WTF9MediaTime16createWithDoubleEd(15.0);
+
+    {
+        MappedPage destPage;
+        MappedPage bufPage;
+        auto* dest = static_cast<WebCore::PlatformTimeRanges*>(destPage.Data());
+        auto* buf = static_cast<WebCore::PlatformTimeRanges::Range*>(bufPage.Data());
+        dest->m_ranges.m_buffer = buf;
+        dest->m_ranges.m_capacity = 4;
+        dest->m_ranges.m_size = 0;
+        destPage.ProtectReadOnly();
+
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(dest);
+        g_hostWriteBytes = sizeof(WebCore::PlatformTimeRanges::VectorRange);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        errno = EINVAL;
+        bool rejected = false;
+        try {
+            _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(dest, zero, five);
+        } catch (const std::exception&) {
+            rejected = true;
+        }
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(rejected && errno == EINVAL && g_hostWriteHits == 1);
+    }
+
+    {
+        MappedPage destPage;
+        MappedPage bufPage;
+        auto* dest = static_cast<WebCore::PlatformTimeRanges*>(destPage.Data());
+        auto* buf = static_cast<WebCore::PlatformTimeRanges::Range*>(bufPage.Data());
+        dest->m_ranges.m_buffer = buf;
+        dest->m_ranges.m_capacity = 4;
+        dest->m_ranges.m_size = 0;
+        bufPage.ProtectReadOnly();
+
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(buf);
+        g_hostWriteBytes = sizeof(WebCore::PlatformTimeRanges::Range);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        errno = EINVAL;
+        bool rejected = false;
+        try {
+            _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(dest, zero, five);
+        } catch (const std::exception&) {
+            rejected = true;
+        }
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(rejected && errno == EINVAL && g_hostWriteHits == 1);
+    }
+
+    {
+        MappedPage destPage;
+        MappedPage bufPage;
+        auto* dest = static_cast<WebCore::PlatformTimeRanges*>(destPage.Data());
+        auto* buf = static_cast<WebCore::PlatformTimeRanges::Range*>(bufPage.Data());
+        dest->m_ranges.m_buffer = buf;
+        dest->m_ranges.m_capacity = 4;
+        dest->m_ranges.m_size = 0;
+
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(buf);
+        g_hostWriteBytes = sizeof(WebCore::PlatformTimeRanges::Range);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        errno = EINVAL;
+        _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(dest, zero, five);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(errno == EINVAL && g_hostWriteHits == 2);
+        Require(_ZNK7WebCore18PlatformTimeRanges6lengthEv(dest) == 1);
+        const WTF::MediaTime end0 = _ZNK7WebCore18PlatformTimeRanges3endEj(dest, 0);
+        Require(_ZNK3WTF9MediaTime8toDoubleEv(&end0) == 5.0);
+
+#ifndef _WIN32
+        if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(destPage.Data(), destPage.Size());
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(bufPage.Data(), bufPage.Size());
+            if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(destPage.Data()), destPage.Size()) &&
+                GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(bufPage.Data()), bufPage.Size())) {
+                const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(destPage.Data()), destPage.Size(), ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(destPage.Data()), destPage.Size(), ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(bufPage.Data()), bufPage.Size(), ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(bufPage.Data()), bufPage.Size(), ignore, nullptr);
+                errno = EINVAL;
+                _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(dest, ten, fifteen);
+                Require(errno == EINVAL);
+                Require(_ZNK7WebCore18PlatformTimeRanges6lengthEv(dest) == 2);
+                const WTF::MediaTime end1 = _ZNK7WebCore18PlatformTimeRanges3endEj(dest, 1);
+                Require(_ZNK3WTF9MediaTime8toDoubleEv(&end1) == 15.0);
+            }
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(bufPage.Data(), bufPage.Size());
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(destPage.Data(), destPage.Size());
+        }
+#endif
+    }
+
+    {
+        MappedPage selfPage;
+        MappedPage sourcePage;
+        auto* self = static_cast<WebCore::PlatformTimeRanges*>(selfPage.Data());
+        auto* source = static_cast<WebCore::PlatformTimeRanges::VectorRange*>(sourcePage.Data());
+        source->m_buffer = nullptr;
+        source->m_capacity = 0;
+        source->m_size = 0;
+        sourcePage.ProtectReadOnly();
+
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(source);
+        g_hostWriteBytes = sizeof(WebCore::PlatformTimeRanges::VectorRange);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        errno = EINVAL;
+        bool rejected = false;
+        try {
+            _ZN7WebCore18PlatformTimeRangesC1EON3WTF6VectorINS0_5RangeELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(self, source);
+        } catch (const std::exception&) {
+            rejected = true;
+        }
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(rejected && errno == EINVAL && g_hostWriteHits == 1);
+
+        sourcePage.ProtectReadWrite();
+        source->m_buffer = nullptr;
+        source->m_capacity = 3;
+        source->m_size = 0;
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(source);
+        g_hostWriteBytes = sizeof(WebCore::PlatformTimeRanges::VectorRange);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        errno = EINVAL;
+        _ZN7WebCore18PlatformTimeRangesC1EON3WTF6VectorINS0_5RangeELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(self, source);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(errno == EINVAL && g_hostWriteHits == 2);
+        Require(self->m_ranges.m_capacity == 3 && source->m_capacity == 0);
+
+#ifndef _WIN32
+        if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+            source->m_buffer = nullptr;
+            source->m_capacity = 5;
+            source->m_size = 0;
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(selfPage.Data(), selfPage.Size());
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(sourcePage.Data(), sourcePage.Size());
+            if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(selfPage.Data()), selfPage.Size()) &&
+                GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(sourcePage.Data()), sourcePage.Size())) {
+                const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(selfPage.Data()), selfPage.Size(), ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(selfPage.Data()), selfPage.Size(), ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(sourcePage.Data()), sourcePage.Size(), ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(sourcePage.Data()), sourcePage.Size(), ignore, nullptr);
+                errno = EINVAL;
+                _ZN7WebCore18PlatformTimeRangesC1EON3WTF6VectorINS0_5RangeELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(self, source);
+                Require(errno == EINVAL);
+                Require(self->m_ranges.m_capacity == 5 && source->m_capacity == 0);
+            }
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(sourcePage.Data(), sourcePage.Size());
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(selfPage.Data(), selfPage.Size());
+        }
+#endif
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -854,6 +1130,8 @@ int main(int argc, char** argv) {
     TestRangesAddedOutOfOrder();
     TestPlatformTimeRanges();
     TestTimeRanges();
+    TestMediaTimeToString();
+    TestPlatformTimeRangesHostWriteGuards();
     std::printf("MediaTime and TimeRanges tests passed successfully!\n");
     return 0;
 }

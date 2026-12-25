@@ -4,7 +4,7 @@
 #include <CairoBackend.h>
 
 #include <cstddef>
-#include <limits>
+#include <cstdint>
 #include <vector>
 
 static_assert(sizeof(CairoGlyph) == 24);
@@ -18,7 +18,7 @@ cairo_t* Backend(CairoContext* context) {
 }
 
 template<typename Draw>
-void WithGlyphs(CairoContext* context, const CairoGlyph* glyphs, int numGlyphs, const char* function, Draw draw) {
+void WithGlyphs(CairoContext* context, const CairoGlyph* glyphs, int numGlyphs, Draw draw) {
     if constexpr (sizeof(unsigned long) == sizeof(std::uint64_t)) {
         static_assert(sizeof(cairo_glyph_t) == sizeof(CairoGlyph));
         static_assert(offsetof(cairo_glyph_t, x) == offsetof(CairoGlyph, x));
@@ -32,7 +32,6 @@ void WithGlyphs(CairoContext* context, const CairoGlyph* glyphs, int numGlyphs, 
         }
         std::vector<cairo_glyph_t> host(static_cast<std::size_t>(numGlyphs));
         for (std::size_t i = 0; i < host.size(); ++i) {
-            if (glyphs[i].index > std::numeric_limits<unsigned long>::max()) NotImplemented_nid_no_patch(function);
             host[i] = {static_cast<unsigned long>(glyphs[i].index), glyphs[i].x, glyphs[i].y};
         }
         draw(host.data(), numGlyphs);
@@ -44,13 +43,13 @@ void WithGlyphs(CairoContext* context, const CairoGlyph* glyphs, int numGlyphs, 
 extern "C" {
 
 void APS5_VABI cairo_show_glyphs(CairoContext* context, const CairoGlyph* glyphs, int numGlyphs) {
-    WithGlyphs(context, glyphs, numGlyphs, __func__, [context](const cairo_glyph_t* host, int count) {
+    WithGlyphs(context, glyphs, numGlyphs, [context](const cairo_glyph_t* host, int count) {
         aps5_cairo_show_glyphs(Backend(context), host, count);
     });
 }
 
 void APS5_VABI cairo_glyph_path(CairoContext* context, const CairoGlyph* glyphs, int numGlyphs) {
-    WithGlyphs(context, glyphs, numGlyphs, __func__, [context](const cairo_glyph_t* host, int count) {
+    WithGlyphs(context, glyphs, numGlyphs, [context](const cairo_glyph_t* host, int count) {
         aps5_cairo_glyph_path(Backend(context), host, count);
     });
 }

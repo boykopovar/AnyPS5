@@ -1,4 +1,5 @@
 import argparse
+import functools
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import stat
 import subprocess
 import sys
 
+from check_test_registration import INCLUDED_SOURCE, cpp_source
 from performance_compare import unique_json_object
 
 BUILD_WIDE_PREFIXES = ("3rdparty/", "cmake/", ".gitmodules")
@@ -57,6 +59,10 @@ def read_reply(build_dir):
     document = object_document(read_cmake_reply(index), index, "CMake File API index")
     reply = object_document(document.get("reply", {}), index, "CMake File API reply")
     codemodel = reply.get("codemodel-v2")
+    if codemodel is None:
+        objects = object_entries(document.get("objects", []), index, "CMake File API objects")
+        codemodel = next((entry for entry in objects if entry.get("kind") == "codemodel"
+                          and object_document(entry.get("version"), index, "CMake codemodel version").get("major") == 2), None)
     if codemodel is None:
         raise ValueError(f"{index}: missing codemodel-v2 reply")
     codemodel = object_document(codemodel, index, "CMake codemodel reference")
@@ -179,14 +185,43 @@ def source_relative_path(source_root, source):
         return None
 
 
-def target_reached_sources(target, targets, source_root):
+@functools.cache
+def included_sources(source_root, relative, include_dirs):
+    source = source_root / relative
+    try:
+        text = source.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ()
+    if '.cpp"' not in text.replace("\\\n", "").replace("\\\r\n", ""):
+        return ()
+    found = []
+    for name in INCLUDED_SOURCE.findall(cpp_source(text, keep_strings=True)):
+        for directory in (source.parent, *(source_root / include for include in include_dirs)):
+            included = (directory / name).resolve()
+            if included.is_file():
+                included = source_relative_path(source_root, included)
+                if included is not None:
+                    found.append(included)
+                break
+    return tuple(found)
+
+
+def compile_group_includes(target):
+    return [tuple(entry["path"] for entry in group.get("includes") or []
+                  if isinstance(entry, dict) and isinstance(entry.get("path"), str) and entry["path"])
+            if isinstance(group, dict) else () for group in target.get("compileGroups") or []]
+
+
+def target_reached_sources(target, targets, source_root, include_product_libraries=False):
     reached = set()
+    pending = []
     visited = set()
     queue = [target]
     if "id" in target:
         visited.add(target["id"])
     while queue:
         current = queue.pop()
+        groups = compile_group_includes(current)
         for item in current.get("sources") or []:
             if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not item["path"]:
                 raise ValueError("invalid target source: expected an object with a nonempty path")
@@ -194,6 +229,8 @@ def target_reached_sources(target, targets, source_root):
                 relative = source_relative_path(source_root, source_root / item["path"])
                 if relative is not None:
                     reached.add(relative)
+                    index = item.get("compileGroupIndex")
+                    pending.append((relative, groups[index] if isinstance(index, int) and 0 <= index < len(groups) else ()))
         dependencies = current.get("dependencies", [])
         if not isinstance(dependencies, list) or any(not isinstance(dep, dict) for dep in dependencies):
             raise ValueError("invalid dependency list: expected a list of objects")
@@ -205,16 +242,24 @@ def target_reached_sources(target, targets, source_root):
             kind = dependency.get("type")
             if kind not in {"OBJECT_LIBRARY", "STATIC_LIBRARY", "INTERFACE_LIBRARY", "SHARED_LIBRARY", "MODULE_LIBRARY"}:
                 continue
-            if kind in {"SHARED_LIBRARY", "MODULE_LIBRARY"} and is_product_library(dependency, source_root):
+            if (not include_product_libraries and kind in {"SHARED_LIBRARY", "MODULE_LIBRARY"}
+                    and is_product_library(dependency, source_root)):
                 continue
             if dep_id not in visited:
                 visited.add(dep_id)
                 queue.append(dependency)
+    while pending:
+        relative, include_dirs = pending.pop()
+        for included in included_sources(source_root, relative, include_dirs):
+            if included not in reached:
+                reached.add(included)
+                pending.append((included, include_dirs))
     return reached
 
 
 def host_only_test_targets(source_root, targets, changed_paths=None):
     qualifying_targets = []
+    product_by_link_command = {}
     for target in targets.values():
         if target.get("type") != "EXECUTABLE":
             continue
@@ -226,7 +271,12 @@ def host_only_test_targets(source_root, targets, changed_paths=None):
         sources = [source_root / source["path"] for source in target.get("sources", []) if not source.get("isGenerated")]
         if not any(is_core_libs_test_source(source, source_root / "core" / "libs") for source in sources):
             continue
-        if links_guest_libc(target) or links_product_library(target, targets, source_root):
+        if links_guest_libc(target):
+            continue
+        command = link_command(target)
+        if command not in product_by_link_command:
+            product_by_link_command[command] = links_product_library(target, targets, source_root)
+        if product_by_link_command[command]:
             continue
         qualifying_targets.append(target)
     selected = sorted({target["name"] for target in qualifying_targets}, key=str.casefold)

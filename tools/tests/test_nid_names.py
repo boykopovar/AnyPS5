@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import http.server
 import importlib.util
 import io
@@ -356,8 +357,37 @@ class DatabaseCacheTests(unittest.TestCase):
             state["extra"] = 0
             state["payload"] = b"AAAAAAAAAAA sceComplete\n"
             self.assertEqual(nid_names.load_db(cache), {"AAAAAAAAAAA": "sceComplete"})
+    def test_closed_output_keeps_the_exit_status_without_a_traceback(self):
+        class ClosedOutput(io.StringIO):
+            def write(self, text):
+                raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with contextlib.redirect_stdout(ClosedOutput()), contextlib.redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(nid_names.main(["--name", "--db", directory]), 0)
+            self.assertEqual(error.getvalue(), "")
 
 class NidArgumentTests(unittest.TestCase):
+    def test_invalid_utf8_in_symbol_file_names_the_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "invalid-symbols.txt"
+            path.write_bytes(b"\xff")
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as exit:
+                nid_names.main(["--name", "example", "--from-file", str(path)])
+            self.assertEqual(exit.exception.code, 2)
+            self.assertIn(path.name, errors.getvalue())
+
+    def test_invalid_utf8_in_where_symbol_file_names_the_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "invalid-symbols.txt"
+            path.write_bytes(b"abc\xff\n")
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as exit:
+                nid_names.main(["--where", "--from-file", str(path)])
+            self.assertEqual(exit.exception.code, 2)
+            self.assertIn(path.name, errors.getvalue())
+
     options = ["-h", "--help", "--db", "--nid", "--json"]
 
     def test_name_and_nid_modes_conflict_even_with_empty_filters(self):
@@ -588,6 +618,49 @@ class SourceCollectionTests(unittest.TestCase):
         return subprocess.run([sys.executable, str(tool), *map(str, arguments)],
                               env={**os.environ, "PYTHONIOENCODING": "cp1252"},
                               capture_output=True, timeout=10)
+
+    def test_invalid_utf8_stdin_names_stdin(self):
+        errors = io.StringIO()
+        stdin = io.TextIOWrapper(io.BytesIO(b"\xff\xfe not utf8"))
+        with patch("sys.stdin", stdin), contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+            nid_names.main(["--from-file", "-", "--json"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("stdin:", errors.getvalue())
+        self.assertIn("utf-8", errors.getvalue())
+        self.assertNotIn("Traceback", errors.getvalue())
+        tools = self.root / "tools"
+        tools.mkdir(exist_ok=True)
+        tool = tools / "nid_names.py"
+        tool.write_bytes(Path(nid_names.__file__).read_bytes())
+        result = subprocess.run([sys.executable, str(tool), "--from-file", "-", "--json"],
+                                input=b"\xff\xfe not utf8", capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"stdin:", result.stderr)
+        self.assertIn(b"utf-8", result.stderr)
+        self.assertNotIn(b"Traceback", result.stderr)
+
+    def test_invalid_utf8_source_names_the_file_in_unknown_scan(self):
+        (self.module / "Bad.cpp").write_bytes(b"\xff\xfe int Bad;\n")
+        with self.assertRaises(ValueError) as raised:
+            nid_names.collect_unknowns()
+        self.assertIn(str(self.module / "Bad.cpp"), str(raised.exception))
+        self.assertIn("can't decode", str(raised.exception))
+
+    def test_invalid_utf8_source_names_the_file_in_name_collection(self):
+        (self.module / "Bad.cpp").write_bytes(b"\xff\xfe int Bad;\n")
+        with self.assertRaises(ValueError) as raised:
+            nid_names.collect_real_names()
+        self.assertIn(str(self.module / "Bad.cpp"), str(raised.exception))
+        self.assertIn("can't decode", str(raised.exception))
+
+    def test_invalid_utf8_source_names_the_file_in_where(self):
+        (self.module / "Bad.cpp").write_bytes(b"\xff\xfe int Bad;\n")
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+            nid_names.main(["--where", "--nid", "6OkOa1SOKuY"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("Bad.cpp", errors.getvalue())
+        self.assertNotIn("Traceback", errors.getvalue())
 
     def test_report_preserves_unicode_paths_with_legacy_stdout(self):
         self.write_source('APS5_EXPORT("P+ssLMT0p9s", exampleUnknown00);\n', "\u8cc7\u6599.cpp")
