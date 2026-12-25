@@ -160,6 +160,7 @@ public:
         std::uint64_t provable = 0;
         std::uint64_t servedChecked = 0;
         std::uint64_t servedStale = 0;
+        std::array<std::uint64_t, static_cast<std::size_t>(BindlessStaleReason::Count)> servedStaleReasons{};
         std::uint64_t refreshed = 0;
         std::uint64_t dccRefreshed = 0;
         std::uint64_t retired = 0;

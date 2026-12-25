@@ -1210,7 +1210,9 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
         }
         if (resolution.owner == nullptr || resolution.bytes == 0u) continue;
         ++totals.servedChecked;
-        if (!entry.producerPending && !staleReason(resolution)) continue;
+        const auto reason = entry.producerPending ? std::optional{BindlessStaleReason::NotCurrent} : staleReason(resolution);
+        if (!reason) continue;
+        ++totals.servedStaleReasons[static_cast<std::size_t>(*reason)];
         stale.emplace_back(key, entry.producerPending);
     }
     for (const auto& [key, pending] : stale) {
@@ -1860,13 +1862,17 @@ std::string TextureService::TakeFrameLine(std::uint64_t oldPathNanoseconds) {
         static_cast<unsigned long long>(frame), delta(now.misses, reported.misses), static_cast<unsigned long long>(dropped), delta(now.created, reported.created), delta(now.refused, reported.refused), delta(now.primed, reported.primed), delta(now.primedRecords, reported.primedRecords), delta(now.primedKeys, reported.primedKeys), Milliseconds(now.primerNanoseconds - reported.primerNanoseconds), delta(now.pagesChanged, reported.pagesChanged), delta(now.recordsChanged, reported.recordsChanged), delta(now.servedChecked, reported.servedChecked), delta(now.servedStale, reported.servedStale), static_cast<unsigned long long>(now.queued), delta(now.revalidated, reported.revalidated), delta(now.stale, reported.stale), delta(now.refreshed, reported.refreshed), delta(now.dccRefreshed, reported.dccRefreshed), delta(now.retired, reported.retired), delta(now.unmapped, reported.unmapped), delta(now.evicted, reported.evicted), delta(now.fullEvictions, reported.fullEvictions), Milliseconds(now.serveNanoseconds - reported.serveNanoseconds), delta(now.serves, reported.serves), Milliseconds(now.presentWaitNanoseconds - reported.presentWaitNanoseconds), static_cast<unsigned long long>(now.entries), static_cast<unsigned long long>(now.imageSlots), static_cast<unsigned long long>(now.samplerSlots), static_cast<double>(now.pinnedBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(now.budgetBytes >> 20u), Milliseconds(oldPath), refusals.c_str(), delta(now.keptRefusals, reported.keptRefusals), static_cast<unsigned long long>(now.tables), static_cast<double>(now.tableHostBytes) / static_cast<double>(1u << 20u), static_cast<double>(now.entryHostBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(now.rejections), static_cast<double>(now.rejectionHostBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(records), static_cast<unsigned long long>(clears), Milliseconds(now.revalidateNanoseconds - reported.revalidateNanoseconds), Milliseconds(now.revalidateCollectNanoseconds - reported.revalidateCollectNanoseconds), Milliseconds(now.revalidateCheckNanoseconds - reported.revalidateCheckNanoseconds), Milliseconds(now.replacePrepareNanoseconds - reported.replacePrepareNanoseconds), Milliseconds(now.replaceCommitNanoseconds - reported.replaceCommitNanoseconds), Milliseconds(now.publishNanoseconds - reported.publishNanoseconds), Milliseconds(now.earlyNanoseconds - reported.earlyNanoseconds), delta(now.earlyPrepared, reported.earlyPrepared), delta(now.earlyUsed, reported.earlyUsed), delta(now.earlyDropped, reported.earlyDropped), delta(now.keptRecent, reported.keptRecent), RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent) ? "set" : "unset", static_cast<unsigned long long>(options.keepPresents));
     const auto previous = std::exchange(reported, now);
     std::string line = text;
-    line += "; stale by reason:";
-    for (std::size_t reason = 0; reason < StaleReasonNames.size(); ++reason) {
-        line += reason == 0u ? " " : ", ";
-        line += StaleReasonNames[reason];
-        line += ' ';
-        line += std::to_string(now.staleReasons[reason] - previous.staleReasons[reason]);
-    }
+    const auto addReasons = [&](const char* name, const auto& current, const auto& last) {
+        line += name;
+        for (std::size_t reason = 0; reason < StaleReasonNames.size(); ++reason) {
+            line += reason == 0u ? " " : ", ";
+            line += StaleReasonNames[reason];
+            line += ' ';
+            line += std::to_string(current[reason] - last[reason]);
+        }
+    };
+    addReasons("; stale by reason:", now.staleReasons, previous.staleReasons);
+    addReasons("; served stale by reason:", now.servedStaleReasons, previous.servedStaleReasons);
     line += "; provable coverage " + std::to_string(now.provable - previous.provable) + " of " + std::to_string(now.revalidated - previous.revalidated) + " revalidated";
     return line;
 }

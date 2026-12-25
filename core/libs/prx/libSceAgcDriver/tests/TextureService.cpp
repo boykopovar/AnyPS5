@@ -2185,7 +2185,19 @@ void committedTests(const Device& device) {
     memory.SetCommitInFlight(false);
     expect(present(), Reason::Untracked, Entries - 1u, 0u, "entries prepared while a commit was in flight, which have no proof");
     expect(present(), Reason::Changed, 0u, Entries - 1u, "the proofs taken once no commit is in flight");
+    memory.Touch(resolver.Surface(2u), 64u);
+    const auto beforeServe = service.Totals();
+    Advance(recorder);
+    service.Serve(served, recorder);
+    const auto afterServe = service.Totals();
+    for (std::size_t index = 0; index < beforeServe.servedStaleReasons.size(); ++index) {
+        const auto expected = index == static_cast<std::size_t>(Reason::Untracked) || index == static_cast<std::size_t>(Reason::CommittedChanged) ? 1u : 0u;
+        const auto counted = afterServe.servedStaleReasons[index] - beforeServe.servedStaleReasons[index];
+        Require(counted == expected, "a serve counted stale reason " + std::to_string(index) + " " + std::to_string(counted) + " times, expected " + std::to_string(expected));
+    }
+    Require(afterServe.servedStale - beforeServe.servedStale == 2u && afterServe.staleReasons == beforeServe.staleReasons, "the stale entries of a serve were not kept apart from those of a present");
     const auto line = service.TakeFrameLine(0u);
+    Require(line.find("; served stale by reason: changed ") != std::string::npos, "the frame line does not split the stale served entries by reason: " + line);
     Require(line.find("; stale by reason: changed ") != std::string::npos && line.find("; provable coverage ") != std::string::npos, "the frame line does not split the stale entries by reason: " + line);
     std::cout << "committed-range proof: unchanged subsets kept, writes, holes, remaps, Current, pending GPU writes and commits during or in flight across the proof refreshed\n";
 }
