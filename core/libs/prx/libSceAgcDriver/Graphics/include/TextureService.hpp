@@ -193,6 +193,7 @@ public:
     std::optional<DeviceImageValue> Find(const DeviceImageKeys::Key& key) const;
     std::shared_ptr<void> Owner(const DeviceImageKeys::Key& key) const;
     bool AppendStorageImages(std::vector<std::pair<VkImage, bool>>& out) const;
+    VkImageView ImageSlotView(std::uint32_t slot) const;
     std::optional<std::string> Rejection(std::uint32_t fault) const;
     Counts Totals() const;
     std::string TakeFrameLine(std::uint64_t oldPathNanoseconds);

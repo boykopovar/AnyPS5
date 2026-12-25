@@ -1504,6 +1504,12 @@ bool TextureService::AppendStorageImages(std::vector<std::pair<VkImage, bool>>& 
     return externalImages == 0u;
 }
 
+VkImageView TextureService::ImageSlotView(std::uint32_t slot) const {
+    std::lock_guard lock(mutex);
+    const auto found = std::ranges::find_if(imageSlots, [&](const auto& image) { return image.second.slot == slot; });
+    return found == imageSlots.end() ? VK_NULL_HANDLE : found->first;
+}
+
 std::optional<std::string> TextureService::Rejection(std::uint32_t fault) const {
     std::lock_guard lock(mutex);
     if (fault == 0u || fault > rejections.size()) return std::nullopt;

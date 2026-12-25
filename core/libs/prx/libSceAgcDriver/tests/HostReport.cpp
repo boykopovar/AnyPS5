@@ -50,6 +50,7 @@ AgcDriver::HostFacts SampleFacts() {
         {"VK_EXT_memory_budget", "extension", false, true},
         {"VK_KHR_maintenance5", "extension", false, false},
     };
+    gpu.memory = AgcDriver::HostMemoryFacts{256, 4096, true};
     facts.gpu = gpu;
     facts.shaderCache = AgcDriver::HostShaderCacheFacts{true, true, 512};
     facts.environment = {{"ANYPS5_OVERLAY", "1"}, {"APS5_PROFILE_GPU", "1"}};
@@ -93,7 +94,11 @@ constexpr const char* Golden =
     "size_mib: 512\n"
     "[environment]\n"
     "ANYPS5_OVERLAY: 1\n"
-    "APS5_PROFILE_GPU: 1\n";
+    "APS5_PROFILE_GPU: 1\n"
+    "[memory]\n"
+    "host_visible_device_local_mib: 256\n"
+    "host_import_alignment: 4096\n"
+    "placed_maps: supported\n";
 
 void GoldenOutput() {
     Check(AgcDriver::FormatHostReport(SampleFacts()) == Golden, "the report differs from the golden text");
@@ -123,6 +128,21 @@ void MissingFactsAreNamed() {
     Check(failed.find("state: disabled\n") != std::string::npos, "a disabled shader cache is not reported");
     facts.shaderCache = AgcDriver::HostShaderCacheFacts{true, false, 0};
     Check(AgcDriver::FormatHostReport(facts).find("state: absent\n") != std::string::npos, "an absent shader cache directory is not reported");
+}
+
+void MemoryFactsAreNamed() {
+    auto facts = SampleFacts();
+    facts.gpu->memory = AgcDriver::HostMemoryFacts{};
+    facts.unavailable = {"cpu: cpuid"};
+    const auto text = AgcDriver::FormatHostReport(facts);
+    Check(text.find("[memory]\nhost_visible_device_local_mib: 0\n") != std::string::npos, "a GPU without a host visible device local heap does not report zero");
+    Check(text.find("[memory]") > text.find("[environment]") && text.find("[memory]") > text.find("[unavailable]"), "the memory section is not last, where readers of the earlier layout stop without rejecting the report");
+    Check(text.find("host_import_alignment: unsupported\n") != std::string::npos, "a GPU without host pointer import is not reported as unsupported");
+    Check(text.find("placed_maps: unsupported\n") != std::string::npos, "a GPU without placed maps is not reported as unsupported");
+    facts.gpu->memory.hostVisibleDeviceLocalMiB = 24576;
+    Check(AgcDriver::FormatHostReport(facts).find("host_visible_device_local_mib: 24576\n") != std::string::npos, "a resizable BAR window is not reported in full");
+    AgcDriver::HostFacts empty;
+    Check(AgcDriver::FormatHostReport(empty).find("[memory]") == std::string::npos, "a report without a GPU lists memory facts");
 }
 
 std::string DecodedDriverVersion(AgcDriver::HostDriverVersionScheme scheme, std::uint32_t version) {
@@ -402,6 +422,7 @@ int main() {
     GoldenOutput();
     OrderIsStable();
     MissingFactsAreNamed();
+    MemoryFactsAreNamed();
     DriverVersionsAreDecoded();
     PathsAndAddressesAreRedacted();
     NamedValuesAreRedacted();
