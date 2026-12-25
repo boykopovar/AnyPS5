@@ -165,7 +165,8 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const ShaderRe
     Require(within.workgroupMemoryDwords == 0u, "lds beyond the device limit " + run + ": LDS below the device limit left workgroup memory");
     fits(within, "LDS below the device limit");
     const auto atLimit = Compile(waveSize, limit, target);
-    const auto expectedAtLimit = target.sharedInt64Atomics ? 0u : limit / 4u + 2u;
+    const bool narrowSubgroupReserve = target.subgroupSize > 1u && target.subgroupSize < 32u && Threads > target.subgroupSize && Threads <= waveSize;
+    const auto expectedAtLimit = target.sharedInt64Atomics && !narrowSubgroupReserve ? 0u : limit / 4u + 2u;
     Require(atLimit.workgroupMemoryDwords == expectedAtLimit, "lds beyond the device limit " + run + ": LDS at the device limit gave " + std::to_string(atLimit.workgroupMemoryDwords) + " device memory dwords per workgroup");
     fits(atLimit, "LDS at the device limit");
     const auto bytes = limit + AboveLimitBytes;

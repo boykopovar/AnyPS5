@@ -2188,7 +2188,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &explicitLayoutFeatures};
         state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
     }
-    const bool sharedInt64Atomics = spirv14 && rawSharedInt64Atomics && explicitLayoutFeatures.workgroupMemoryExplicitLayout == VK_TRUE;
+    const bool sharedInt64Atomics = spirv14 && rawSharedInt64Atomics && explicitLayoutFeatures.workgroupMemoryExplicitLayout == VK_TRUE && driverId != VK_DRIVER_ID_AMD_PROPRIETARY;
     atomicInt64Features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES_KHR};
     if (bufferInt64Atomics) atomicInt64Features.shaderBufferInt64Atomics = VK_TRUE;
     if (sharedInt64Atomics) atomicInt64Features.shaderSharedInt64Atomics = VK_TRUE;
