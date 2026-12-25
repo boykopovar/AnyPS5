@@ -1958,6 +1958,15 @@ std::uint32_t StorageReadTexel(SpirvEmitterState& state, std::uint32_t image, co
     return texel;
 }
 
+std::uint32_t CubeFaceInRange(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t condition) {
+    if (access.image.dimension != RdnaImageDimension::Dim2DArray || access.mem.imageDimension != RdnaImageDimension::Dim2DArray || access.image.table != NoTable) return condition;
+    auto& state = ctx.state;
+    const auto limit = CubeFaceLimit(state, access.mem.resource);
+    const auto layer = AddressU32(ctx, access, 2u);
+    const auto inside = Binary(state, spv::OpLogicalOr, TypeBool(state), Binary(state, spv::OpIEqual, TypeBool(state), limit, ConstantU32(state, 0u)), Binary(state, spv::OpULessThan, TypeBool(state), layer, limit));
+    return Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, inside);
+}
+
 void EmitReadOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     if (access.mem.imageByElements != 0u) {
         EmitByReadOp(ctx, access);
@@ -1981,12 +1990,7 @@ void EmitReadOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     if (VolumeSliceAddress(access)) {
         condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, VolumeSliceInRange(ctx, access, LoadSampledImageDescriptor(state, access.mem.resource), LodU32(ctx, access)));
     }
-    if (access.image.dimension == RdnaImageDimension::Dim2DArray && access.mem.imageDimension == RdnaImageDimension::Dim2DArray) {
-        const auto limit = CubeFaceLimit(state, access.mem.resource);
-        const auto layer = AddressU32(ctx, access, 2u);
-        const auto inside = Binary(state, spv::OpLogicalOr, TypeBool(state), Binary(state, spv::OpIEqual, TypeBool(state), limit, ConstantU32(state, 0u)), Binary(state, spv::OpULessThan, TypeBool(state), layer, limit));
-        condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, inside);
-    }
+    condition = CubeFaceInRange(ctx, access, condition);
     ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, TypeU32Vector(state, 4), ConstantU32CompositeZero(state, 4), [&]() {
         const auto descriptor = LoadSampledImageDescriptor(state, access.mem.resource);
         const auto color = state.module.AllocateId();
@@ -2271,6 +2275,7 @@ void EmitWriteOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
         state.module.AddFunction(spv::OpLoad, ImageType(state, access.image), image, StorageImageDescriptorPointer(state, access.mem.resource));
         condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, VolumeSliceInRange(ctx, access, image, std::nullopt));
     }
+    condition = CubeFaceInRange(ctx, access, condition);
     EmitIfCondition(state, condition, [&]() {
         const auto mipLod = access.image.mipMode == ImageMipMode::DynamicStorage ? LodU32(ctx, access) : 0u;
         const auto coord = CoordU32(ctx, access);
@@ -2462,6 +2467,7 @@ void EmitAtomicOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
         const auto layer = AddressU32(ctx, access, AddressDimension(access).coordinateComponents - 1u);
         condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, Binary(state, spv::OpIEqual, TypeBool(state), layer, ConstantU32(state, 0u)));
     }
+    condition = CubeFaceInRange(ctx, access, condition);
     if (NarrowImageAtomicBits(access.image) != 0u) {
         ctx.Define(access.inst, EmitValueOrZeroIfCondition(state, condition, [&]() { return LockedNarrowImageAtomic(ctx, access); }));
         return;
