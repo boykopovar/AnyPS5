@@ -597,9 +597,9 @@ class Samplers {
 public:
     explicit Samplers(const Context& context) : context(context) {}
 
-    std::shared_ptr<VkSampler> Create() const {
+    std::shared_ptr<VkSampler> Create(std::size_t identity) const {
         VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-        info.maxLod = 1.0f;
+        info.maxLod = 1.0f + static_cast<float>(identity);
         VkSampler sampler = VK_NULL_HANDLE;
         Check(context.Function<PFN_vkCreateSampler>("vkCreateSampler")(context.device, &info, nullptr, &sampler), "vkCreateSampler");
         return {new VkSampler(sampler), [context = context](VkSampler* owned) {
@@ -648,8 +648,8 @@ public:
                 failSampler.reset();
                 throw std::logic_error("injected sampler half failure");
             }
-            auto& sampler = samplers[half];
-            if (sampler == nullptr) sampler = samplerFactory.Create();
+            auto& sampler = samplers[sharedSampler ? std::pair<std::uint32_t, std::uint32_t>{} : half];
+            if (sampler == nullptr) sampler = samplerFactory.Create(samplers.size());
             BindlessResolution resolution;
             resolution.sampler = *sampler;
             resolution.samplerOwner = sampler;
@@ -702,6 +702,7 @@ public:
     std::function<void()> onCommit;
     std::function<void(const DeviceImageKeys::Key&)> onPrepare;
     std::optional<std::pair<std::uint32_t, std::uint32_t>> failSampler;
+    bool sharedSampler = false;
     std::atomic<std::uint64_t> prepares{0};
     std::atomic<std::uint64_t> commits{0};
     std::atomic<std::uint64_t> refreshes{0};
@@ -1209,7 +1210,7 @@ struct PairReader {
             const auto image = service.Find(fixture.ImageHalf(record));
             if (expected[record] == 0u || (image->samplerSlot & Abi::SamplerVariant::NoSampler) != 0u) continue;
             const std::pair half{image->samplerSlot, samplers[record]};
-            Require(slots.emplace(service.Find(Fixture::SamplerHalf(half.first, half.second))->samplerSlot, half).first->second == half, "two sampler halves share a sampler slot");
+            Require(slots.emplace(service.Find(Fixture::SamplerHalf(half.first, half.second))->samplerSlot, half).first->second == half || fixture.resolver->sharedSampler, "two sampler halves share a sampler slot");
         }
         fixture.Dispatch(recorder, pc, 4u);
         recorder.Submit();
@@ -1227,6 +1228,30 @@ struct PairReader {
     std::vector<std::uint32_t> samplers;
     std::set<std::uint32_t> missing;
 };
+
+void sharedSamplerTests(const Device& device) {
+    constexpr std::uint32_t Count = 8u;
+    constexpr std::uint32_t TableSamplers = 4u;
+    Fixture fixture(device);
+    fixture.resolver->sharedSampler = true;
+    fixture.resolver->variants = {{1u, Abi::SamplerVariant::Compare}};
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    PairReader reader(fixture, service, recorder, Count);
+    for (std::uint32_t record = 0; record < Count; ++record) reader.Choose(record, record % TableSamplers);
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, Count, 0u, TableSamplers))};
+    service.Serve(served, recorder);
+    const auto totals = service.Totals();
+    Require(totals.entries == Count + 2u * TableSamplers && totals.samplerSlots == 1u, "sampler halves of one VkSampler took " + std::to_string(totals.samplerSlots) + " sampler slots in " + std::to_string(totals.entries) + " entries, expected one slot");
+    reader.Read("halves of one VkSampler", 0x1007u);
+    Require(fixture.table->Totals().misses == 0u, "a sampler half of a shared VkSampler missed");
+    recorder.FlushDeferredReleases();
+    std::cout << "sampler halves: " << 2u * TableSamplers << " halves of one VkSampler share its slot\n";
+}
 
 void samplerHalfTests(const Device& device) {
     namespace Variant = Abi::SamplerVariant;
@@ -3161,6 +3186,7 @@ int main(int argc, char** argv) {
         fullTests(*device);
         samplerTableEntryTests(*device);
         samplerHalfTests(*device);
+        sharedSamplerTests(*device);
         samplerWorkerTests(*device);
         samplerLazyTests(*device);
         samplerMissTests(*device);
