@@ -133,10 +133,16 @@ void TestDecoderSdwaSelectors() {
         const auto instruction = ShaderRecompiler::DecodeRdnaInstruction(0u, words, 0u);
         Require(instruction.destination.omod == 1u, "v_frexp_mant_f16 omod on byte destination must be accepted");
     }
-    ExpectDecodeThrows({ExpSdwa, 4u | (0u << 8u) | (1u << 13u) | (4u << 16u)},
-        "SDWA clamp on v_frexp_exp_i16_f16 byte destination must throw std::invalid_argument");
-    ExpectDecodeThrows({ExpSdwa, 4u | (0u << 8u) | (1u << 14u) | (4u << 16u)},
-        "SDWA omod on v_frexp_exp_i16_f16 byte destination must throw std::invalid_argument");
+    {
+        const std::array<std::uint32_t, 2> words{ExpSdwa, 4u | (0u << 8u) | (1u << 13u) | (4u << 16u)};
+        const auto instruction = ShaderRecompiler::DecodeRdnaInstruction(0u, words, 0u);
+        Require(!instruction.destination.clamp && instruction.destination.omod == 0u, "SDWA clamp on v_frexp_exp_i16_f16 byte destination must be dropped");
+    }
+    {
+        const std::array<std::uint32_t, 2> words{ExpSdwa, 4u | (0u << 8u) | (1u << 14u) | (4u << 16u)};
+        const auto instruction = ShaderRecompiler::DecodeRdnaInstruction(0u, words, 0u);
+        Require(!instruction.destination.clamp && instruction.destination.omod == 0u, "SDWA omod on v_frexp_exp_i16_f16 byte destination must be dropped");
+    }
 }
 
 std::uint16_t ComputeExpectedMant(std::uint16_t bits) {
