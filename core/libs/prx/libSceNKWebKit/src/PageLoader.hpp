@@ -136,7 +136,7 @@ public:
     void Terminate();
     void RequireNoWebPage(const char* function) const;
     void AskWebPage(WebProcess::Answer answer);
-    void RequireNoReadableWebPage(const char* function) const;
+    void AskWebPageForText(std::function<void()> answerEmpty, const char* function);
     void RequireNoDocument(const char* function) const;
     void RequireNoRenderTree(const char* function) const;
     void RequireNoPages(const char* function) const;

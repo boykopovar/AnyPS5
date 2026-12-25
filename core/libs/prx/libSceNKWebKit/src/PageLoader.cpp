@@ -309,7 +309,7 @@ void WebProcess::AnswerQuestion(std::uint64_t question) {
 }
 
 void WebProcess::End() {
-    if (!std::exchange(running, false)) return;
+    running = false;
     if (identifier != 0) answerOpenQuestions();
 }
 
@@ -437,8 +437,12 @@ void PageLoader::AskWebPage(WebProcess::Answer answer) {
     DispatchOnMainRunLoop([asked = process, question] { DispatchOnMainRunLoop([asked, question] { asked->AnswerQuestion(question); }); });
 }
 
-void PageLoader::RequireNoReadableWebPage(const char* function) const {
+void PageLoader::AskWebPageForText(std::function<void()> answerEmpty, const char* function) {
     if (process->running && !process->pages.empty() && !isWebPageClosed) NotImplemented_nid_no_patch(function);
+    AskWebPage([answerEmpty = std::move(answerEmpty), function](bool isFromWebPage) {
+        if (isFromWebPage) NotImplemented_nid_no_patch(function);
+        answerEmpty();
+    });
 }
 
 void PageLoader::RequireNoDocument(const char* function) const {

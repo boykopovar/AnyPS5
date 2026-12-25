@@ -25,12 +25,9 @@ void AskForProfile(const NKWebKit::Page& page, void* context, WKResultErrorFunct
 }
 
 void AskForText(const NKWebKit::Page& page, void* context, WKResultErrorFunction callback, const char* function) {
-    if (page.loader) page.loader->RequireNoReadableWebPage(function);
     if (!callback) return;
-    Ask(page, [context, callback, function](bool isFromWebPage) {
-        if (isFromWebPage) NotImplemented_nid_no_patch(function);
-        AnswerEmptyString(context, callback);
-    });
+    if (!page.loader) return AskForProfile(page, context, callback);
+    page.loader->AskWebPageForText([context, callback] { AnswerEmptyString(context, callback); }, function);
 }
 
 }  // namespace

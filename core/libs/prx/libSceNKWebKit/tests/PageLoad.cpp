@@ -1078,6 +1078,7 @@ void TestContentQueries() {
         scene.Load("<title>x</title>");
         scene.Turn();
         Require(answersOf(scene) == " data 0 '' ''" && stops(scene));
+        WKPageGetContentsAsString(scene.page, nullptr, nullptr);
         std::string answers;
         ask(scene, answers);
         scene.hooks[Terminated] = [&answers](Scene&) { Require(answers == " null '' ''"); };
@@ -1784,7 +1785,7 @@ void TestCallsThatStop() {
         Require(Stopped([&] { WKPageGetRenderTreeSize(scene.page); }) == "WKPageGetRenderTreeSize not implemented");
         Require(Stopped([&] { WKPageHasVerticalScrollbar(scene.page); }) == "WKPageHasVerticalScrollbar not implemented");
         Require(Stopped([&] { WKPageIsPinnedToTopSide(scene.page); }) == "WKPageIsPinnedToTopSide not implemented");
-        Require(Stopped([&] { WKPageGetContentsAsString(scene.page, nullptr, nullptr); }) == "WKPageGetContentsAsString not implemented");
+        Require(Stopped([&] { WKPageGetContentsAsString(scene.page, nullptr, &TakeAnswer); }) == "WKPageGetContentsAsString not implemented");
         Require(Stopped([&] { WKFrameGetWebArchive(WKPageGetMainFrame(scene.page)); }) == "WKFrameGetWebArchive not implemented");
         Require(Stopped([&] { WKPageSetCustomTextEncodingName(scene.page, Text("utf-8").Get()); }) == "WKPageSetCustomTextEncodingName not implemented");
         Require(WKPageGetPageCount(scene.page) == 0);
