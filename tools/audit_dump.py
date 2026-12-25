@@ -1,4 +1,6 @@
 import argparse
+import errno
+import io
 import os
 import shutil
 import subprocess
@@ -175,6 +177,8 @@ def convert(relinker, source, output, extra, windows, flags=()):
     if windows:
         command.append("--windows")
     command += [flag for flag in RELINKER_FLAGS if flag in flags]
+    if not extra and not any((source / name).exists() for name in STANDARD_DIRECTORIES):
+        command.append("--skip-sce-module")
     for relative in extra:
         command += ["--module-dir", relative]
     command += [str(source / "eboot.elf"), str(output)]
@@ -213,6 +217,32 @@ def report_overlaps_dump(report, dump):
         if exists and path.is_file() and report.samefile(path):
             return True
     return False
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def main(argv=None):
@@ -330,7 +360,7 @@ def main(argv=None):
             except OSError as error:
                 print(f"FAIL: cannot repeat the conversion without {payload.name}: {error}", file=sys.stderr)
                 return 2
-            print(f"skipped {payload.name}: {reason}")
+            write_stdout(f"skipped {payload.name}: {reason}\n")
             module_directories, extra = remaining(module_directories, extra, source)
         registries = sorted(str(path) for path in output.rglob("*.registry.json"))
         audit = registries + [option for library in args.libs for option in ("--libs", library)]
