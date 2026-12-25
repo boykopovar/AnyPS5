@@ -566,13 +566,13 @@ int main(int argc, char** argv) {
         StorageTexture::SetStoreSnapshotHookForTest(&GuestWritesDuringRoundTrip);
         IdleStore();
         StorageTexture::SetStoreSnapshotHookForTest(nullptr);
-        Require(hookCalls.load(std::memory_order_relaxed) != 0, "idle store guest writes: the idle store did not reach its keep decision");
+        Require(hookCalls.load(std::memory_order_relaxed) != 0, "idle store guest writes: the idle store did not reach its snapshot");
         std::vector<std::byte> snapshotted(0x1000);
         AgcDriver::GuestMemory::Read(unitBegin, snapshotted);
         const auto snapshotLost = CountNot(snapshotted, GuestPattern);
-        std::printf("idle store guest writes: %zu of %zu bytes the guest wrote between the store's snapshot and its keep decision were overwritten\n", snapshotLost, snapshotted.size());
-        Require(snapshotLost == 0, "idle store guest writes: the idle store overwrote bytes the guest wrote between its snapshot and its keep decision");
-        RequireRefreshUploads(surface, "between the store's snapshot and its keep decision", "idle store guest writes: the image counted a guest write made between its snapshot and its keep decision as already in it");
+        std::printf("idle store guest writes: %zu of %zu bytes the guest wrote after the store's snapshot were overwritten\n", snapshotLost, snapshotted.size());
+        Require(snapshotLost == 0, "idle store guest writes: the idle store overwrote bytes the guest wrote after its snapshot");
+        RequireRefreshUploads(surface, "after the store's snapshot", "idle store guest writes: the image counted a guest write made after its snapshot as already in it");
 
         Produce(surface);
         hookCalls.store(0, std::memory_order_relaxed);
