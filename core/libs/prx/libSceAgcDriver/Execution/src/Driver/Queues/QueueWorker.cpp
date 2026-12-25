@@ -76,6 +76,7 @@ void Driver::deferCompletion(const Submission& submission) {
         if (queue0Executing != 0) received = std::min(received, queue0Executing);
         queue0Uncommitted.push_back(received);
         queue0Deferred.insert(submission.serial);
+        queue0ExecutingSerial = 0;
     }
     completionDeferred() = true;
     static const bool traceGpu = std::getenv("APS5_TRACE_GPU") != nullptr;

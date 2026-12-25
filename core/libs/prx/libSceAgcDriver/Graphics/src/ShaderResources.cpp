@@ -5369,7 +5369,7 @@ void ShaderResources::subscribeIndex(std::span<const CompiledShader> shaders) {
             const auto elementWords = binding.count != 0 ? binding.guestDescriptor.size() / binding.count : 0;
             for (std::uint32_t element = 0; element < binding.count; ++element) {
                 const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * elementWords, elementWords);
-                if (IsNullTextureResource(words)) continue;
+                if (IsNullSampledTextureResource(words)) continue;
                 if (textureIndex < indexElements.size() && words.size() <= 8) {
                     auto& entry = indexElements[textureIndex];
                     std::copy(words.begin(), words.end(), entry.words.begin());
@@ -9498,7 +9498,77 @@ void ShaderResources::RequireStorageDccKeysWritable() const {
     }
 }
 
-void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* drawBindings, const CompiledShader* compute) {
+namespace {
+
+const char* writerStageName(ShaderRecompiler::ShaderStage stage) {
+    using ShaderRecompiler::ShaderStage;
+    switch (stage) {
+        case ShaderStage::Compute: return "compute";
+        case ShaderStage::Vertex: return "vertex";
+        case ShaderStage::TessellationControl: return "tess-control";
+        case ShaderStage::TessellationEvaluation: return "tess-evaluation";
+        case ShaderStage::Geometry: return "geometry";
+        case ShaderStage::Fragment: return "fragment";
+        case ShaderStage::Local: return "local";
+        case ShaderStage::Mesh: return "mesh";
+    }
+    return "unknown";
+}
+
+std::string describeDccKeyWriter(const CompiledShader* compute, std::span<const CompiledShader> drawShaders) {
+    char text[64];
+    if (!drawShaders.empty()) {
+        std::string out = "draw";
+        for (std::size_t index = 0; index < drawShaders.size(); ++index) {
+            const auto& shader = drawShaders[index];
+            out += index == 0 ? ' ' : ',';
+            out += writerStageName(shader.stage);
+            if (shader.program != nullptr && shader.program->variantId != 0) {
+                std::snprintf(text, sizeof(text), "=0x%llx", static_cast<unsigned long long>(shader.program->variantId));
+                out += text;
+            } else {
+                out += "=unknown";
+            }
+        }
+        return out;
+    }
+    if (const auto program = Recorder::CurrentWriterProgram(); program != 0) {
+        std::snprintf(text, sizeof(text), "compute 0x%llx", static_cast<unsigned long long>(program));
+        return text;
+    }
+    if (compute != nullptr && compute->program != nullptr && compute->program->variantId != 0) {
+        std::snprintf(text, sizeof(text), "compute variant=0x%llx", static_cast<unsigned long long>(compute->program->variantId));
+        return text;
+    }
+    return "unknown";
+}
+
+void traceDccKeyWriters(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, const CompiledShader* compute, std::span<const CompiledShader> drawShaders) {
+    const auto hits = StorageTexture::DccKeyWriterHits(writes);
+    if (hits.empty()) return;
+    const auto source = describeDccKeyWriter(compute, drawShaders);
+    const auto packet = GuestMemory::CurrentPacket();
+    for (const auto& hit : hits) {
+        std::fprintf(stderr,
+            "[dcc-keys] possible writer %s surface 0x%llx+0x%llx (%s) keys 0x%llx+0x%llx buffer [0x%llx,0x%llx) hit [0x%llx,0x%llx) (packet 0x%x queue 0x%x)\n",
+            source.c_str(),
+            static_cast<unsigned long long>(hit.surfaceAddress),
+            static_cast<unsigned long long>(hit.surfaceBytes),
+            DccKeysName(hit.uploadedKeys),
+            static_cast<unsigned long long>(hit.keysAddress),
+            static_cast<unsigned long long>(hit.keysBytes),
+            static_cast<unsigned long long>(hit.writeBegin),
+            static_cast<unsigned long long>(hit.writeEnd),
+            static_cast<unsigned long long>(hit.hitBegin),
+            static_cast<unsigned long long>(hit.hitEnd),
+            packet.opcode,
+            packet.queue);
+    }
+}
+
+}
+
+void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* drawBindings, const CompiledShader* compute, std::span<const CompiledShader> drawShaders) {
     if (bda != nullptr && recorder.Device() == context.device) {
         bda->KeepBytes(recorder);
         bda->NoteUse(recorder.OpenSerial());
@@ -9550,6 +9620,8 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     // Only the written elements' ranges (AddWritable): a read-only element is neither noted here
     // nor marked as a direct write, so CPU reads of its memory never wait for this work.
     recorder.NotePendingWrites(guestMemory.Writes());
+    static const bool traceDccKeys = std::getenv("APS5_TRACE_DCC_KEYS") != nullptr;
+    if (traceDccKeys) traceDccKeyWriters(guestMemory.DeclaredWrites(), compute, drawShaders);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
     if (usesBda && !bdaReadOnly) {
         guestMemory.AddressStores(reachable);

@@ -333,6 +333,7 @@ public:
         std::uint32_t queue = 0;
         bool indirect = false;
     };
+    static std::uint64_t CurrentWriterProgram();
     class WriterProgramScope {
     public:
         WriterProgramScope(std::uint64_t program, bool indirect);
