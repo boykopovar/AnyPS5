@@ -2041,17 +2041,30 @@ Recorder::OwnLabel Recorder::UnlandedOwnLabel(std::uint64_t address, std::size_t
 
 Recorder::OwnLabel Recorder::unlandedOwnLabel(std::uint64_t address, std::size_t bytes, std::uint32_t queue) const {
     OwnLabel own;
-    if ((labels.empty() && queuedLabels.empty()) || (bytes != 4 && bytes != 8) || address % 4 != 0) return own;
+    if ((labels.empty() && queuedLabels.empty() && wideLabels.empty()) || (bytes != 4 && bytes != 8) || address % 4 != 0) return own;
     for (std::size_t offset = 0; offset < bytes; offset += 4) {
         const auto dword = address + offset;
-        const LabelEntry* entry = nullptr;
-        if (const auto found = labels.find(dword); found != labels.end()) entry = &found->second;
-        if (const auto queued = queuedLabels.find(dword); queued != queuedLabels.end() && (entry == nullptr || queued->second.stamp > entry->stamp)) entry = &queued->second;
-        if (entry == nullptr || entry->queue != queue || entry->overwritten) continue;
+        std::optional<LabelEntry> entry;
+        if (const auto found = labels.find(dword); found != labels.end()) entry = found->second;
+        else entry = wideLabelDword(dword);
+        if (const auto queued = queuedLabels.find(dword); queued != queuedLabels.end() && (!entry.has_value() || queued->second.stamp > entry->stamp)) entry = queued->second;
+        if (!entry.has_value() || entry->queue != queue || entry->overwritten) continue;
         own.value |= static_cast<std::uint64_t>(entry->value) << (offset * 8u);
         own.mask |= 0xffffffffull << (offset * 8u);
     }
     return own;
+}
+
+std::optional<Recorder::LabelEntry> Recorder::wideLabelDword(std::uint64_t dword) const {
+    const std::pair<const std::uint64_t, WideLabel>* newest = nullptr;
+    for (auto it = wideLabels.lower_bound(dword >= wideLabelBytes ? dword - wideLabelBytes + 1 : 0); it != wideLabels.end() && it->first <= dword; ++it) {
+        if (it->second.end >= dword + 4 && (newest == nullptr || newest->second.sequence < it->second.sequence)) newest = &*it;
+    }
+    if (newest == nullptr) return std::nullopt;
+    const auto& wide = newest->second;
+    std::uint32_t value = 0;
+    std::memcpy(&value, wide.bytes.data() + (dword - newest->first), 4);
+    return LabelEntry{value, wide.queue, wide.stamp, wide.batch, 0, wide.overwritten};
 }
 
 std::optional<std::uint64_t> Recorder::LookupLabelValue(std::uint64_t address, std::size_t bytes, std::uint64_t afterStamp) {
@@ -5430,6 +5443,10 @@ std::optional<Recorder::PendingWriteInfo> Recorder::DescribePendingWrite(std::ui
     return std::nullopt;
 }
 
+std::uint64_t Recorder::CurrentWriterProgram() {
+    return currentWriter.program;
+}
+
 Recorder::WriterProgramScope::WriterProgramScope(std::uint64_t program, bool indirect) : previousProgram(currentWriter.program), previousIndirect(currentWriter.indirect) {
     currentWriter.program = program;
     currentWriter.indirect = indirect;
@@ -5486,7 +5503,7 @@ void Recorder::NoteLabel(std::uint64_t address, std::span<const std::byte> bytes
         std::lock_guard tableLock(labelTableMutex);
         labels.erase(labels.lower_bound(address), labels.lower_bound(address + bytes.size()));
         recordedLabels.store(labels.size(), std::memory_order_relaxed);
-        open->wideLabels.push_back(wideLabels.emplace(address, WideLabel{address + bytes.size(), {bytes.begin(), bytes.end()}, ++wideLabelSequence, false, open.get()}));
+        open->wideLabels.push_back(wideLabels.emplace(address, WideLabel{address + bytes.size(), {bytes.begin(), bytes.end()}, ++wideLabelSequence, false, open.get(), queue, stamp}));
         wideLabelBytes = std::max<std::uint64_t>(wideLabelBytes, bytes.size());
         recordedWideLabels.store(wideLabels.size(), std::memory_order_relaxed);
     }

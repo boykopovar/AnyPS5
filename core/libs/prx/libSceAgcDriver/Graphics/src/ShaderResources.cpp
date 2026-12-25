@@ -599,6 +599,7 @@ struct TextureCounters {
     std::atomic<std::uint64_t> digestCompares{0};
     std::atomic<std::uint64_t> precompared{0};
     std::atomic<std::uint64_t> precompareUsed{0};
+    std::atomic<std::uint64_t> lookupsSkipped{0};
     std::atomic<std::int64_t> lastReport{0};
 };
 
@@ -638,6 +639,18 @@ PrecomparedLookups& Precompared() {
 bool GuestWritesQueuedIn(std::uint64_t address, std::size_t bytes) {
     const auto* recorder = Recorder::Active();
     return recorder != nullptr && recorder->GuestWritesPendingIn(address, bytes);
+}
+
+std::optional<bool> PeekPrecompared(std::uint64_t serial) {
+    auto& precompared = Precompared();
+    if (precompared.equal.empty()) return std::nullopt;
+    if (StorageTexture::PendingSerial() != precompared.pendingSerial) {
+        precompared.equal.clear();
+        return std::nullopt;
+    }
+    const auto found = precompared.equal.find(serial);
+    if (found == precompared.equal.end()) return std::nullopt;
+    return found->second;
 }
 
 std::optional<bool> TakePrecompared(std::uint64_t serial) {
@@ -2119,12 +2132,28 @@ static void claimStoredMultisampleMemory(const Context& context, const GuestText
     for (const auto& [begin, end] : WrittenStorageBytes(ArrayLayerWindow(resource, context.limits.maxImageArrayLayers), mip).bytes) ClaimMultisampleTargetStore(begin, end - begin);
 }
 
+static GuestTextureResource storageViewWindow(const Context& context, const GuestTextureResource& requested) {
+    static const bool wholeArray = std::getenv("APS5_NO_STORAGE_VIEW_WINDOW") != nullptr;
+    return ArrayLayerWindow(wholeArray ? requested : ViewedArrayWindow(requested, false), context.limits.maxImageArrayLayers);
+}
+
+static void retireStoredDepth(const Context& context, const GuestTextureResource& viewed, std::uint64_t viewedBytes, std::uint32_t mip) {
+    if (!DepthSurfaceOverlaps(context.device, viewed.baseAddress, viewedBytes)) return;
+    const auto storage = WrittenStorageBytes(viewed, mip);
+    RetireCoveredDepthSurfaces(context.device, storage.bytes, storage.extents);
+}
+
+static void retireRepeatedStoredDepth(const Context& context, const StorageTexture& image, const GuestTextureResource& requested, std::uint32_t mip) {
+    if (mip == 0 && !image.Cached()) return;
+    const auto viewed = storageViewWindow(context, requested);
+    retireStoredDepth(context, viewed, SurfaceGuestBytes(viewed), mip);
+}
+
 // `guestBytes` is the surface size when the caller described the surface already (0: described here).
 std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, std::uint32_t mip, std::uint64_t guestBytes, bool written, std::optional<std::pair<std::uint32_t, std::uint32_t>> layers) {
-    static const bool wholeArray = std::getenv("APS5_NO_STORAGE_VIEW_WINDOW") != nullptr;
     const auto whole = ArrayLayerWindow(requested, context.limits.maxImageArrayLayers);
     const auto wholeBytes = whole.baseAddress == requested.baseAddress && guestBytes != 0 ? guestBytes : SurfaceGuestBytes(whole);
-    const auto viewed = wholeArray || layers ? whole : ArrayLayerWindow(ViewedArrayWindow(requested, false), context.limits.maxImageArrayLayers);
+    const auto viewed = layers ? whole : storageViewWindow(context, requested);
     if (viewed.baseAddress != requested.baseAddress) guestBytes = 0;
     Require(viewed.dimension != TextureDimension::k2DMsaa, "storage image access to a multisampled texture is not implemented");
     const auto viewedBytes = viewed.baseAddress == whole.baseAddress ? wholeBytes : SurfaceGuestBytes(viewed);
@@ -2140,10 +2169,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
     }
     static const bool disabled = std::getenv("APS5_NO_TEXTURE_CACHE") != nullptr;
     if ((DepthPlanesStale() || written) && (written || !layers || disabled)) static_cast<void>(FlushDepthPlanes(viewed.baseAddress, static_cast<std::size_t>(viewedBytes), written ? DepthPlaneScope::Whole : DepthPlaneScope::Overlapped, PublishScope::None));
-    if (written && DepthSurfaceOverlaps(context.device, viewed.baseAddress, viewedBytes)) {
-        const auto storage = WrittenStorageBytes(viewed, mip);
-        RetireCoveredDepthSurfaces(context.device, storage.bytes, storage.extents);
-    }
+    if (written) retireStoredDepth(context, viewed, viewedBytes, mip);
     if (disabled) return StorageTexture::Create(context, *context.detiler, viewed, mip);
     static_cast<void>(words);
     auto* recorder = Recorder::Active();
@@ -3164,6 +3190,7 @@ struct ReusedTableElement {
     bool substitute = false;
     std::uint32_t representative = NoRepresentative;
     bool partner = false;
+    bool compared = false;
 };
 
 struct ReusedTable {
@@ -3172,6 +3199,7 @@ struct ReusedTable {
     std::uint64_t pendingSerial = 0;
     std::uint64_t collectEpoch = 0;
     std::uint64_t collectSince = 0;
+    std::uint64_t releasedSerial = 0;
     bool shareable = true;
     std::vector<std::uint32_t> words;
     std::vector<ShaderRecompiler::DescriptorImageShape> shapes;
@@ -3348,6 +3376,33 @@ void logTableLookups(const ReusedTable& table, const std::vector<std::shared_ptr
         logLookup({cached[kept].get(), element.resource, element.guestBytes, DccKeys::Uncompressed, table.queries[kept].generation, nullptr});
         ++kept;
     }
+}
+
+void SkipComparedLookups(const ReusedTable& table, std::vector<std::shared_ptr<Texture>>& proved) {
+    std::uint64_t skipped = 0;
+    {
+        auto& cache = Textures();
+        std::lock_guard lock(cache.mutex);
+        for (std::size_t element = 0; element < table.elements.size() && element < proved.size(); ++element) {
+            const auto& entry = table.elements[element];
+            if (!entry.compared) continue;
+            auto texture = entry.texture.lock();
+            const auto it = texture == nullptr ? cache.entries.end() : findTexture(cache, entry.key);
+            const bool intact = it != cache.entries.end() && it->texture == texture && it->source == nullptr && !it->slabs.has_value() && !it->committed.has_value() && it->generation == 0 && it->keys == DccKeys::Uncompressed && it->surfaceBytes == entry.guestBytes && it->serial != 0;
+            const auto known = intact ? PeekPrecompared(it->serial) : std::nullopt;
+            const auto address = entry.resource.baseAddress;
+            const auto bytes = static_cast<std::size_t>(entry.guestBytes);
+            if (!known.has_value() || !*known || Recorder::SnapshotWriteOverlaps(address, bytes) || GuestWritesQueuedIn(address, bytes)) continue;
+            GuestMemory::FlushGpuWrites(address, bytes);
+            touchTexture(cache, it);
+            logLookup({texture.get(), entry.resource, entry.guestBytes, DccKeys::Uncompressed, 0, nullptr});
+            proved[element] = std::move(texture);
+            ++skipped;
+        }
+    }
+    if (skipped == 0) return;
+    if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->BoundKeptBytes();
+    TextureCounts().lookupsSkipped.fetch_add(skipped, std::memory_order_relaxed);
 }
 
 void RememberTable(std::unique_ptr<ReusedTable> table) {
@@ -3950,7 +4005,7 @@ void ShaderResources::buildComplete() {
                             const auto index = binding.imageAllocations[element];
                             if (binding.layout.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER) images.push_back({samplers[index]->Handle(), VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
                             else if (binding.layout.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) images.push_back({VK_NULL_HANDLE, storageAtomic64[index] ? storageTextures[index]->Atomic64View(storageMips[index], storageFirstLayer[index], storageLayered[index]) : storageAtomic[index] ? storageTextures[index]->AtomicView(storageMips[index], storageFirstLayer[index], storageLayered[index]) : storageTextures[index]->StorageView(storageMips[index], storageFirstLayer[index], ShaderRecompiler::RuntimeAbi::UintStorageImageBinding(binding.layout.binding) || storageUint[index], storageLayered[index]), VK_IMAGE_LAYOUT_GENERAL});
-                            else images.push_back({VK_NULL_HANDLE, textureFirstLayer[index] ? textures[index]->FirstLayerView() : arrayViewTextures.contains(index) ? textures[index]->ArrayView() : textures[index]->View(), textures[index]->Layout()});
+                            else images.push_back({VK_NULL_HANDLE, textureSrgb[index] ? textures[index]->SrgbView(textureFirstLayer[index], false) : textureFirstLayer[index] ? textures[index]->FirstLayerView() : arrayViewTextures.contains(index) ? textures[index]->ArrayView() : textures[index]->View(), textures[index]->Layout()});
                         }
                         if (recorded) runs.emplace_back(write.dstArrayElement, write.descriptorCount);
                         writes.push_back(write);
@@ -5341,7 +5396,7 @@ void ShaderResources::subscribeIndex(std::span<const CompiledShader> shaders) {
             const auto elementWords = binding.count != 0 ? binding.guestDescriptor.size() / binding.count : 0;
             for (std::uint32_t element = 0; element < binding.count; ++element) {
                 const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * elementWords, elementWords);
-                if (IsNullTextureResource(words)) continue;
+                if (IsNullSampledTextureResource(words)) continue;
                 if (textureIndex < indexElements.size() && words.size() <= 8) {
                     auto& entry = indexElements[textureIndex];
                     std::copy(words.begin(), words.end(), entry.words.begin());
@@ -5360,7 +5415,8 @@ void ShaderResources::subscribeIndex(std::span<const CompiledShader> shaders) {
             const auto index = table.elementTextures[element];
             if (index >= indexElements.size() || (element + 1) * 8u > table.images->guestDescriptor.size()) continue;
             auto& entry = indexElements[index];
-            const auto words = std::span<const std::uint32_t>(table.images->guestDescriptor).subspan(element * 8u, 8u);
+            const auto source = table.representatives.empty() || table.representatives[element] == NoRepresentative ? element : static_cast<std::size_t>(table.representatives[element]);
+            const auto words = std::span<const std::uint32_t>(table.images->guestDescriptor).subspan(source * 8u, 8u);
             std::copy(words.begin(), words.end(), entry.words.begin());
             entry.count = 8;
             entry.shape = element < table.images->imageShapes.size() ? std::optional(table.images->imageShapes[element]) : std::nullopt;
@@ -5452,7 +5508,7 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
         const auto first = std::lower_bound(indexImagePositions.begin(), indexImagePositions.end(), i, [](const ImagePosition& entry, std::size_t texture) { return entry.texture < texture; });
         for (auto entry = first; entry != indexImagePositions.end() && entry->texture == i; ++entry) {
             const auto& current = textures[i];
-            const auto view = entry->table ? (textureFirstLayer[i] ? current->FirstLayerView() : current->View()) : textureSrgb[i] ? current->SrgbView(textureFirstLayer[i], textureBaseLevel[i]) : textureBaseLevel[i] ? current->BaseLevelView() : textureFirstLayer[i] ? current->FirstLayerView() : current->View();
+            const auto view = textureSrgb[i] ? current->SrgbView(textureFirstLayer[i], textureBaseLevel[i]) : entry->table ? (textureFirstLayer[i] ? current->FirstLayerView() : current->View()) : textureBaseLevel[i] ? current->BaseLevelView() : textureFirstLayer[i] ? current->FirstLayerView() : current->View();
             descriptorImages[entry->position] = {VK_NULL_HANDLE, view, current->Layout()};
         }
         rebound = true;
@@ -5720,8 +5776,10 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
                             continue;
                         }
                         std::shared_ptr<StorageTexture> expected;
-                        if (SameAsPreviousStorageElement(binding, element) && StorageDedupeEnabled()) expected = storageTextures[storageIndex - 1];
-                        else {
+                        if (SameAsPreviousStorageElement(binding, element) && StorageDedupeEnabled()) {
+                            expected = storageTextures[storageIndex - 1];
+                            if (storageWritten[storageIndex]) retireRepeatedStoredDepth(context, *expected, DecodeTextureResource(words), storageMips[storageIndex]);
+                        } else {
                             const auto decoded = DecodeTextureResource(words);
                             const auto claim = storageWritten[storageIndex] ? OverwriteClaimFor(shaders, binding, element, decoded, storageMips[storageIndex], storageIndex < storageFirstLayer.size() && storageFirstLayer[storageIndex]) : std::nullopt;
                             const StorageTexture::OverwriteScope overwrite(claim ? &*claim : nullptr);
@@ -6975,6 +7033,7 @@ std::size_t ShaderResources::addGuestBuffer(const ShaderRecompiler::DescriptorBi
         if (!written) counters.readOnly.fetch_add(1, std::memory_order_relaxed);
     }
     allocations.push_back({address, size, true, nullptr, ShaderRecompiler::DescriptorRole::ShaderData, written});
+    allocations.back().atomic = atomic;
     return allocations.size() - 1;
 }
 
@@ -7572,8 +7631,10 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
         const bool stored = written;
         if (stored) claimStoredMultisampleMemory(context, resource, guestBytes, mip);
         // The same surface as the previous element: its image was just looked up and refreshed.
-        if (sameAsPrevious && StorageDedupeEnabled()) storageTextures.push_back(storageTextures.back());
-        else {
+        if (sameAsPrevious && StorageDedupeEnabled()) {
+            storageTextures.push_back(storageTextures.back());
+            if (written) retireRepeatedStoredDepth(context, *storageTextures.back(), resource, mip);
+        } else {
             const auto claim = deferredCompute.program != nullptr && written ? OverwriteClaimFor(std::span<const CompiledShader>(&deferredCompute, 1), binding, element, resource, mip, firstLayer) : std::nullopt;
             const StorageTexture::OverwriteScope overwrite(claim ? &*claim : nullptr);
             storageTextures.push_back(cachedStorageTexture(context, words, resource, mip, guestBytes, written));
@@ -8064,10 +8125,15 @@ void ShaderResources::resolveImageTables() {
         const auto needsSource = [&](std::uint32_t element) {
             return element < representativeNeeded.size() && representativeNeeded[element];
         };
+        const auto forcesSrgb = [&](std::uint32_t element, const GuestTextureResource& resource) {
+            return ForcesDegammaOn(resource.format, binding.imageSamplers.at(element), stageSamplers);
+        };
         const auto place = [&](std::uint32_t element, std::shared_ptr<Texture> texture, const GuestTextureResource& resource, std::uint64_t guestBytes, bool firstLayer) {
             if (needsSource(element)) representativeSources.emplace(element, resource);
             textures.push_back(std::move(texture));
             textureFirstLayer.push_back(firstLayer);
+            textureBaseLevel.push_back(false);
+            textureSrgb.push_back(forcesSrgb(element, resource));
             describedRanges.push_back({"texture", resource.baseAddress, guestBytes, resource.width, resource.height, resource.format, static_cast<int>(resource.tileMode), resource.dccAddress, true});
             table.elementTextures[element] = textures.size() - 1u;
             item->imageAllocations[static_cast<std::size_t>(table.elementBase) + element] = textures.size() - 1u;
@@ -8076,7 +8142,9 @@ void ShaderResources::resolveImageTables() {
             try {
                 RequireFilterMinmax(context, texture->ViewFormat(), binding.imageSamplers.at(element), stageSamplers);
                 RequireBorderSwizzle(resource.bcSwizzle, binding.imageSamplers.at(element), stageSamplers);
-                static_cast<void>(CheckOpaqueBlackPairing(context, {{texture->ViewComponents(), IsSrgbViewFormat(texture->ViewFormat())}, {resource.dstSelX, resource.dstSelY, resource.dstSelZ, resource.dstSelW}}, binding.imageSamplers.at(element), stageSamplers));
+                const bool forcedSrgb = forcesSrgb(element, resource);
+                if (forcedSrgb && !texture->HasSrgbView()) Require(false, "a texture of guest format " + std::to_string(resource.format) + ", which is not sRGB and has no sRGB view, is sampled through a sampler that forces sRGB decoding, which is not implemented");
+                static_cast<void>(CheckOpaqueBlackPairing(context, {{texture->ViewComponents(), forcedSrgb || IsSrgbViewFormat(texture->ViewFormat())}, {resource.dstSelX, resource.dstSelY, resource.dstSelZ, resource.dstSelW}}, binding.imageSamplers.at(element), stageSamplers));
                 RequireDisablesDegammaOn(resource.format, binding.imageSamplers.at(element), stageSamplers);
                 const auto numeric = ShaderRecompiler::DepthBitsTextureWidth(words[1], words[3]) != 0u ? ShaderRecompiler::IrTextureNumericClass::Float : ShaderRecompiler::SampledTextureNumericClass(static_cast<ShaderRecompiler::IrBufferFormat>(resource.format));
                 const bool integerImage = HasStencil(texture->ViewFormat()) ? numeric == ShaderRecompiler::IrTextureNumericClass::Uint || numeric == ShaderRecompiler::IrTextureNumericClass::Sint : IntegerFormat(texture->ViewFormat());
@@ -8115,8 +8183,12 @@ void ShaderResources::resolveImageTables() {
                 counters.variantRejected.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
-            table.elementTextures[element] = index;
-            item->imageAllocations[static_cast<std::size_t>(table.elementBase) + element] = index;
+            if (forcesSrgb(element, source->second) != textureSrgb[index]) {
+                place(element, textures[index], source->second, SurfaceGuestBytes(source->second), textureFirstLayer[index]);
+            } else {
+                table.elementTextures[element] = index;
+                item->imageAllocations[static_cast<std::size_t>(table.elementBase) + element] = index;
+            }
             counters.variantSubstituted.fetch_add(1, std::memory_order_relaxed);
         };
         struct DecodedEntry {
@@ -8219,7 +8291,7 @@ void ShaderResources::resolveImageTables() {
             }
             static_cast<void>(FlushTableKeys(keyRanges));
         };
-        const auto precompareElements = [&](const auto& wanted) {
+        const auto precompareElements = [&](const auto& wanted, const ReusedTable* previous = nullptr) {
             if (RuntimeSwitches::Set(RuntimeSwitch::NoParallelTableCompare) || binding.count < ParallelTableMinimumEntries) return;
             std::vector<PrecompareCandidate> candidates;
             candidates.reserve(binding.count);
@@ -8227,6 +8299,11 @@ void ShaderResources::resolveImageTables() {
                 if (!wanted(element)) continue;
                 if (static_cast<std::uint64_t>(table.elementBase) + element >= context.imageTableCapacity) continue;
                 if (element < binding.imageWritten.size() && binding.imageWritten[element]) continue;
+                if (previous != nullptr && element < previous->elements.size() && previous->elements[element].compared) {
+                    const auto& entry = previous->elements[element];
+                    candidates.push_back({entry.key, entry.resource.baseAddress, entry.guestBytes});
+                    continue;
+                }
                 const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
                 try {
                     const auto decoded = decodeEntry(element, words);
@@ -8277,11 +8354,18 @@ void ShaderResources::resolveImageTables() {
             markRepresentatives();
             const bool replay = TableReplay() && reused->replayable && reused->imageSamplers == binding.imageSamplers && reused->samplers == samplerKey;
             if (!replay) reused->bound.assign(binding.count, {});
-            flushTableKeys([&](std::uint32_t element) { return reused->elements[element].live; });
+            flushTableKeys([&](std::uint32_t element) { return reused->elements[element].live && !reused->elements[element].compared; });
             precompareElements([&](std::uint32_t element) {
                 const auto& entry = reused->elements[element];
                 return entry.live && !entry.rejected && !entry.substitute && !entry.partner;
-            });
+            }, reused.get());
+            const auto releasedSerial = DepthSurfacesReleased();
+            const bool serialsHeld = reused->state.claims == MultisampleClaimSerial() && reused->releasedSerial == releasedSerial;
+            std::vector<std::shared_ptr<Texture>> proved;
+            if (serialsHeld && !RuntimeSwitches::Set(RuntimeSwitch::NoTableCompareSkip) && !RuntimeSwitches::Set(RuntimeSwitch::NoParallelTableCompare) && binding.count >= ParallelTableMinimumEntries && std::any_of(reused->elements.begin(), reused->elements.end(), [](const ReusedTableElement& entry) { return entry.compared; })) {
+                proved.assign(binding.count, nullptr);
+                SkipComparedLookups(*reused, proved);
+            }
             auto next = cached.begin();
             for (std::uint32_t position = 0; position < binding.count; ++position) {
                 const auto element = reused->order.empty() ? position : reused->order[position];
@@ -8296,8 +8380,8 @@ void ShaderResources::resolveImageTables() {
                     continue;
                 } else if (entry.partner) {
                     const auto index = table.elementTextures[entry.representative];
-                    if (index != std::numeric_limits<std::size_t>::max() && textures[index] != nullptr && textures[index]->HasArrayView()) {
-                        const auto partnerWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(entry.representative) * 8u, 8u);
+                    const auto partnerWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(entry.representative) * 8u, 8u);
+                    if (index != std::numeric_limits<std::size_t>::max() && textures[index] != nullptr && textures[index]->HasArrayView() && !forcesSrgb(element, DecodeTextureResource(partnerWords))) {
                         const auto partnerResource = DecodeTextureResource(partnerWords);
                         reused->bound[element] = bind(element, words, textures[index], partnerResource, DescribeSurface(partnerResource).guestBytes, false);
                         if (reused->bound[element].empty()) {
@@ -8309,7 +8393,21 @@ void ShaderResources::resolveImageTables() {
                     }
                     unresolvedLiveTableEntry |= !reused->bound[element].empty();
                 } else if (entry.live) {
-                    auto message = resolveLive(element, words);
+                    std::string message;
+                    if (element < proved.size() && proved[element] != nullptr) {
+                        std::array<std::uint32_t, 8> narrowed{};
+                        message = bind(element, firstLayerWords(words, binding.imageShapes.at(element), narrowed, true), std::move(proved[element]), entry.resource, entry.guestBytes, entry.firstLayer);
+                    } else {
+                        message = resolveLive(element, words);
+                        if (entry.compared) {
+                            auto& remembered = reused->elements[element];
+                            const auto index = table.elementTextures[element];
+                            const auto& log = lookupLog();
+                            const auto* looked = log.empty() ? nullptr : &log.back();
+                            if (!message.empty() || index == std::numeric_limits<std::size_t>::max() || looked == nullptr || looked->clamped || looked->object != textures[index].get() || looked->source != nullptr || looked->generation != 0 || looked->keys != DccKeys::Uncompressed || looked->depth || !looked->committed.empty() || looked->resource.baseAddress != remembered.resource.baseAddress || looked->bytes != remembered.guestBytes) remembered.compared = false;
+                            else remembered.texture = textures[index];
+                        }
+                    }
                     unresolvedLiveTableEntry |= !message.empty();
                     if (!replay) reused->bound[element] = std::move(message);
                 } else {
@@ -8328,6 +8426,7 @@ void ShaderResources::resolveImageTables() {
                 if (!entry.substitute || static_cast<std::uint64_t>(table.elementBase) + element >= context.imageTableCapacity) continue;
                 bindSubstitute(element, entry.representative);
             }
+            if (!serialsHeld && DepthSurfacesReleased() == releasedSerial) reused->releasedSerial = releasedSerial;
             if (!replay) {
                 reused->imageSamplers = binding.imageSamplers;
                 reused->samplers = samplerKey;
@@ -8340,6 +8439,8 @@ void ShaderResources::resolveImageTables() {
         }
         ReusedTable fresh;
         fresh.bound.assign(binding.count, {});
+        fresh.releasedSerial = DepthSurfacesReleased();
+        const bool compareSkip = !RuntimeSwitches::Set(RuntimeSwitch::NoTableCompareSkip) && !RuntimeSwitches::Set(RuntimeSwitch::NoParallelTableCompare) && binding.count >= ParallelTableMinimumEntries;
         bool reusable = TableReuseEnabled() && buildEpoch != 0;
         std::vector<std::uint32_t> partners;
         const bool mixedExtents = resolveTableLayout(context.device, binding, table.elementBase, context.imageTableCapacity, table.representatives, partners);
@@ -8400,8 +8501,8 @@ void ShaderResources::resolveImageTables() {
             if (!partners.empty() && partners[element] != NoRepresentative) {
                 const auto partner = partners[element];
                 const auto index = table.elementTextures[partner];
-                if (index != std::numeric_limits<std::size_t>::max() && textures[index] != nullptr && textures[index]->HasArrayView()) {
-                    const auto partnerWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(partner) * 8u, 8u);
+                const auto partnerWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(partner) * 8u, 8u);
+                if (index != std::numeric_limits<std::size_t>::max() && textures[index] != nullptr && textures[index]->HasArrayView() && !forcesSrgb(element, DecodeTextureResource(partnerWords))) {
                     const auto partnerResource = DecodeTextureResource(partnerWords);
                     if (reusable) {
                         ReusedTableElement shared;
@@ -8497,6 +8598,11 @@ void ShaderResources::resolveImageTables() {
                     fresh.queries.push_back({sampled.resource.baseAddress, static_cast<std::size_t>(sampled.guestBytes), looked->generation});
                     fresh.ranges.emplace_back(sampled.resource.baseAddress, sampled.resource.baseAddress + sampled.guestBytes);
                     fresh.shareable &= looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes;
+                } else if (compareSkip && looked != nullptr && !looked->clamped && looked->object == texture.get() && looked->source == nullptr && looked->generation == 0 && looked->keys == DccKeys::Uncompressed && !looked->depth && looked->committed.empty() && sampled.resource.dccAddress == 0 && sampled.guestBytes != 0 && looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes) {
+                    ReusedTableElement compared{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}, true};
+                    compared.compared = true;
+                    record(element) = std::move(compared);
+                    liveEntry = true;
                 } else {
                     record(element) = ReusedTableElement{{}, {}, {}, 0, firstLayer, false, {}, true};
                     liveEntry = true;
@@ -8509,7 +8615,7 @@ void ShaderResources::resolveImageTables() {
             bindSubstitute(element, representatives[element]);
         }
         counters.tablesResolved.fetch_add(1, std::memory_order_relaxed);
-        const bool anyKept = std::any_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) { return !element.live && !element.partner; });
+        const bool anyKept = std::any_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) { return (!element.live || element.compared) && !element.partner; });
         if (reusable && anyKept && CurrentTableState() == state) {
             const auto serial = StorageTexture::PendingSerial();
             if (!StorageTexture::AnyPendingOverlaps(fresh.ranges) && StorageTexture::PendingSerial() == serial) {
@@ -8524,7 +8630,11 @@ void ShaderResources::resolveImageTables() {
                 if (fresh.shareable && std::none_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) {
                     return element.resource.fmaskCmaskAddress != 0;
                 })) {
-                    fresh.mappingRanges = MergedTableRanges(fresh.ranges);
+                    auto mapped = fresh.ranges;
+                    for (const auto& element : fresh.elements) {
+                        if (element.compared) mapped.emplace_back(element.resource.baseAddress, element.resource.baseAddress + element.guestBytes);
+                    }
+                    fresh.mappingRanges = MergedTableRanges(std::move(mapped));
                 }
                 fresh.words = binding.guestDescriptor;
                 fresh.shapes = binding.imageShapes;
@@ -8672,7 +8782,7 @@ std::string TableVramLine(std::uint32_t entries, const char* outcome, std::uint6
 
 ImageTableReuseCounts ImageTableReuses() {
     const auto& counters = TextureCounts();
-    return {counters.tablesReused.load(std::memory_order_relaxed) + counters.tablesReplayed.load(std::memory_order_relaxed), counters.tablesResolved.load(std::memory_order_relaxed), counters.tablesReplayed.load(std::memory_order_relaxed), counters.tableWritesKept.load(std::memory_order_relaxed), counters.tableWritesMade.load(std::memory_order_relaxed), counters.variantSurfaces.load(std::memory_order_relaxed), counters.variantSubstituted.load(std::memory_order_relaxed), counters.variantRejected.load(std::memory_order_relaxed), counters.arrayViewsShared.load(std::memory_order_relaxed), counters.tableEntryMemoHits.load(std::memory_order_relaxed), counters.precompared.load(std::memory_order_relaxed), counters.precompareUsed.load(std::memory_order_relaxed)};
+    return {counters.tablesReused.load(std::memory_order_relaxed) + counters.tablesReplayed.load(std::memory_order_relaxed), counters.tablesResolved.load(std::memory_order_relaxed), counters.tablesReplayed.load(std::memory_order_relaxed), counters.tableWritesKept.load(std::memory_order_relaxed), counters.tableWritesMade.load(std::memory_order_relaxed), counters.variantSurfaces.load(std::memory_order_relaxed), counters.variantSubstituted.load(std::memory_order_relaxed), counters.variantRejected.load(std::memory_order_relaxed), counters.arrayViewsShared.load(std::memory_order_relaxed), counters.tableEntryMemoHits.load(std::memory_order_relaxed), counters.precompared.load(std::memory_order_relaxed), counters.precompareUsed.load(std::memory_order_relaxed), counters.lookupsSkipped.load(std::memory_order_relaxed)};
 }
 
 void ShaderResources::finishImageTables() {
@@ -9470,7 +9580,77 @@ void ShaderResources::RequireStorageDccKeysWritable() const {
     }
 }
 
-void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* drawBindings, const CompiledShader* compute) {
+namespace {
+
+const char* writerStageName(ShaderRecompiler::ShaderStage stage) {
+    using ShaderRecompiler::ShaderStage;
+    switch (stage) {
+        case ShaderStage::Compute: return "compute";
+        case ShaderStage::Vertex: return "vertex";
+        case ShaderStage::TessellationControl: return "tess-control";
+        case ShaderStage::TessellationEvaluation: return "tess-evaluation";
+        case ShaderStage::Geometry: return "geometry";
+        case ShaderStage::Fragment: return "fragment";
+        case ShaderStage::Local: return "local";
+        case ShaderStage::Mesh: return "mesh";
+    }
+    return "unknown";
+}
+
+std::string describeDccKeyWriter(const CompiledShader* compute, std::span<const CompiledShader> drawShaders) {
+    char text[64];
+    if (!drawShaders.empty()) {
+        std::string out = "draw";
+        for (std::size_t index = 0; index < drawShaders.size(); ++index) {
+            const auto& shader = drawShaders[index];
+            out += index == 0 ? ' ' : ',';
+            out += writerStageName(shader.stage);
+            if (shader.program != nullptr && shader.program->variantId != 0) {
+                std::snprintf(text, sizeof(text), "=0x%llx", static_cast<unsigned long long>(shader.program->variantId));
+                out += text;
+            } else {
+                out += "=unknown";
+            }
+        }
+        return out;
+    }
+    if (const auto program = Recorder::CurrentWriterProgram(); program != 0) {
+        std::snprintf(text, sizeof(text), "compute 0x%llx", static_cast<unsigned long long>(program));
+        return text;
+    }
+    if (compute != nullptr && compute->program != nullptr && compute->program->variantId != 0) {
+        std::snprintf(text, sizeof(text), "compute variant=0x%llx", static_cast<unsigned long long>(compute->program->variantId));
+        return text;
+    }
+    return "unknown";
+}
+
+void traceDccKeyWriters(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, const CompiledShader* compute, std::span<const CompiledShader> drawShaders) {
+    const auto hits = StorageTexture::DccKeyWriterHits(writes);
+    if (hits.empty()) return;
+    const auto source = describeDccKeyWriter(compute, drawShaders);
+    const auto packet = GuestMemory::CurrentPacket();
+    for (const auto& hit : hits) {
+        std::fprintf(stderr,
+            "[dcc-keys] possible writer %s surface 0x%llx+0x%llx (%s) keys 0x%llx+0x%llx buffer [0x%llx,0x%llx) hit [0x%llx,0x%llx) (packet 0x%x queue 0x%x)\n",
+            source.c_str(),
+            static_cast<unsigned long long>(hit.surfaceAddress),
+            static_cast<unsigned long long>(hit.surfaceBytes),
+            DccKeysName(hit.uploadedKeys),
+            static_cast<unsigned long long>(hit.keysAddress),
+            static_cast<unsigned long long>(hit.keysBytes),
+            static_cast<unsigned long long>(hit.writeBegin),
+            static_cast<unsigned long long>(hit.writeEnd),
+            static_cast<unsigned long long>(hit.hitBegin),
+            static_cast<unsigned long long>(hit.hitEnd),
+            packet.opcode,
+            packet.queue);
+    }
+}
+
+}
+
+void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* drawBindings, const CompiledShader* compute, std::span<const CompiledShader> drawShaders) {
     if (bda != nullptr && recorder.Device() == context.device) {
         bda->KeepBytes(recorder);
         bda->NoteUse(recorder.OpenSerial());
@@ -9522,6 +9702,8 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     // Only the written elements' ranges (AddWritable): a read-only element is neither noted here
     // nor marked as a direct write, so CPU reads of its memory never wait for this work.
     recorder.NotePendingWrites(guestMemory.Writes());
+    static const bool traceDccKeys = std::getenv("APS5_TRACE_DCC_KEYS") != nullptr;
+    if (traceDccKeys) traceDccKeyWriters(guestMemory.DeclaredWrites(), compute, drawShaders);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
     if (usesBda && !bdaReadOnly) {
         guestMemory.AddressStores(reachable);
