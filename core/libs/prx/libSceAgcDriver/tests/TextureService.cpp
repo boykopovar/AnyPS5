@@ -1322,6 +1322,7 @@ void samplerLazyTests(const Device& device) {
     fixture.records[1] = {1u, 0x31u, 950u, true};
     fixture.write(1u, true);
     reader.Choose(1u, 6u);
+    service.Serve(served, recorder);
     const auto created = service.Totals().created;
     reader.Read("lazy unregistered samplers", 0x1203u);
     service.Serve(served, recorder);
