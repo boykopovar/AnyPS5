@@ -79,7 +79,7 @@ void Place(AudioOut2PortHandle port, const Placement& placement) {
     SetAttribute(port, attributeVolume, placement.volume);
 }
 
-std::vector<Gains> Play(const std::vector<std::vector<Placement>>& grains) {
+std::vector<Gains> Play(const std::vector<std::vector<Placement>>& grains, bool advance = true) {
     const auto path = std::filesystem::temp_directory_path() / ("anyps5_audio_out2_object_ports-" + std::to_string(std::random_device{}()) + ".raw");
     std::filesystem::remove(path);
     SetEnvironment("SDL_DISKAUDIOFILE", path.string());
@@ -107,13 +107,14 @@ std::vector<Gains> Play(const std::vector<std::vector<Placement>>& grains) {
             SetAttribute(ports[index], attributeData, data);
             Place(ports[index], placements[index]);
         }
-        Require(sceAudioOut2ContextAdvance(context) == 0, "advance");
+        if (advance) Require(sceAudioOut2ContextAdvance(context) == 0, "advance");
+        else Require(sceAudioOut2ContextPush(context, 1) == 0, "push a grain without an advance");
     }
     const void* silence = nullptr;
-    for (std::uint32_t push = 0; push < grains.size() + drainGrains; ++push) {
+    for (std::size_t push = advance ? 0 : grains.size(); push < grains.size() + drainGrains; ++push) {
         if (push >= grains.size()) {
             for (const auto port : ports) SetAttribute(port, attributeData, silence);
-            Require(sceAudioOut2ContextAdvance(context) == 0, "advance silence");
+            if (advance) Require(sceAudioOut2ContextAdvance(context) == 0, "advance silence");
         }
         Require(sceAudioOut2ContextPush(context, 1) == 0, "push");
     }
@@ -224,9 +225,12 @@ void TestAmbisonics(std::uint32_t kind, unsigned order) {
 }
 
 void TestPlacementBelongsToItsGrain() {
-    const auto played = Play({{{.position = AudioOut2Position{-1, 0, 0}}}, {{.position = AudioOut2Position{1, 0, 0}}}});
-    RequireGains("first grain", played[0], {1, 0});
-    RequireGains("second grain", played[1], {0, 1});
+    for (const bool advance : {true, false}) {
+        const std::string mode = advance ? "" : " pushed without an advance";
+        const auto played = Play({{{.position = AudioOut2Position{-1, 0, 0}}}, {{.position = AudioOut2Position{1, 0, 0}}}}, advance);
+        RequireGains("first grain" + mode, played[0], {1, 0});
+        RequireGains("second grain" + mode, played[1], {0, 1});
+    }
 }
 
 }
