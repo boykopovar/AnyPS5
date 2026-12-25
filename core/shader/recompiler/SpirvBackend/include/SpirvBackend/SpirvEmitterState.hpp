@@ -330,6 +330,8 @@ struct SpirvEmitterState {
     std::uint32_t shaderDataStorageVariable = 0;
     std::uint32_t flattenedSrtVariable = 0;
     std::uint32_t ldsVariable = 0;
+    std::uint32_t ldsU64Variable = 0;
+    std::uint32_t nextWorkgroupOffset = 0;
     std::uint32_t ldsBufferVariable = 0;
     std::uint32_t ldsBufferU64Variable = 0;
     std::uint32_t ldsBufferBase = 0;
