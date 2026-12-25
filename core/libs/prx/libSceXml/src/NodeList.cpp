@@ -17,33 +17,26 @@ namespace {
 constexpr std::size_t BlockSize = 72;
 
 struct LiveBlockEntry {
-    NodeListState* state = nullptr;
+    std::shared_ptr<NodeListState> state;
     const XmlHandle* owner = nullptr;
 };
 
 std::mutex g_liveBlocksMutex;
 std::unordered_map<void*, LiveBlockEntry> g_liveBlocks;
 
-bool TryRegisterLiveBlock(void* block, NodeListState* state, const XmlHandle* owner) {
+bool TryRegisterLiveBlock(void* block, std::shared_ptr<NodeListState> state, const XmlHandle* owner) {
     if (block == nullptr || state == nullptr) return false;
     std::lock_guard<std::mutex> lock(g_liveBlocksMutex);
-    return g_liveBlocks.emplace(block, LiveBlockEntry{state, owner}).second;
+    return g_liveBlocks.emplace(block, LiveBlockEntry{std::move(state), owner}).second;
 }
 
-void UnregisterLiveBlock(void* block, NodeListState* expectedState) noexcept {
+void UnregisterLiveBlock(void* block, const NodeListState* expectedState) noexcept {
     if (block == nullptr) return;
     std::lock_guard<std::mutex> lock(g_liveBlocksMutex);
     const auto it = g_liveBlocks.find(block);
-    if (it != g_liveBlocks.end() && it->second.state == expectedState) {
+    if (it != g_liveBlocks.end() && it->second.state.get() == expectedState) {
         g_liveBlocks.erase(it);
     }
-}
-
-NodeListState* LookupLiveState(void* block) {
-    if (block == nullptr) return nullptr;
-    std::lock_guard<std::mutex> lock(g_liveBlocksMutex);
-    const auto it = g_liveBlocks.find(block);
-    return it != g_liveBlocks.end() ? it->second.state : nullptr;
 }
 
 bool IsOwnedLiveBlock(void* block, const XmlHandle* owner) {
@@ -53,29 +46,28 @@ bool IsOwnedLiveBlock(void* block, const XmlHandle* owner) {
     return it != g_liveBlocks.end() && it->second.owner == owner;
 }
 
-NodeListState* ClaimLiveBlock(void* block, NodeListState* expectedState) noexcept {
+std::shared_ptr<NodeListState> ClaimLiveBlock(void* block, const NodeListState* expectedState) noexcept {
     if (block == nullptr || expectedState == nullptr) return nullptr;
     std::lock_guard<std::mutex> lock(g_liveBlocksMutex);
     const auto it = g_liveBlocks.find(block);
-    if (it == g_liveBlocks.end() || it->second.state != expectedState) return nullptr;
-    NodeListState* claimed = it->second.state;
+    if (it == g_liveBlocks.end() || it->second.state.get() != expectedState) return nullptr;
+    std::shared_ptr<NodeListState> claimed = it->second.state;
     g_liveBlocks.erase(it);
     return claimed;
 }
 
-NodeListState* ClaimOwnedBlock(void* block, const XmlHandle* owner, NodeListState* expectedState) noexcept {
+std::shared_ptr<NodeListState> ClaimOwnedBlock(void* block, const XmlHandle* owner, const NodeListState* expectedState) noexcept {
     if (block == nullptr || owner == nullptr || expectedState == nullptr) return nullptr;
     std::lock_guard<std::mutex> lock(g_liveBlocksMutex);
     const auto it = g_liveBlocks.find(block);
-    if (it == g_liveBlocks.end() || it->second.owner != owner || it->second.state != expectedState) return nullptr;
-    NodeListState* claimed = it->second.state;
+    if (it == g_liveBlocks.end() || it->second.owner != owner || it->second.state.get() != expectedState) return nullptr;
+    std::shared_ptr<NodeListState> claimed = it->second.state;
     g_liveBlocks.erase(it);
     return claimed;
 }
 
-void FreeClaimedBlock(void* block, NodeListState* state) {
+void FreeClaimedBlock(void* block, std::shared_ptr<NodeListState> state) {
     if (state == nullptr) return;
-    std::unique_ptr<NodeListState> ownedState(state);
     state->allocator->vtable->deallocate(state->allocator, block, state->userData);
 }
 
@@ -116,13 +108,39 @@ void WriteGuestHandle(XmlHandle* guest, const XmlHandle& value, const char* func
     }
 }
 
-NodeListState* StateOf(const XmlHandle& self, const char* function) {
+bool HandleCleared(const XmlHandle* guest, const char* function) {
+    XmlHandle current{};
+    if (!CopyInGuest(current, guest)) {
+        throw std::logic_error(std::string(function) + ": reading an unreadable object");
+    }
+    return current.impl == nullptr;
+}
+
+bool SameGuestHandle(const XmlHandle* guest, const XmlHandle& expected) {
+    XmlHandle current{};
+    return CopyInGuest(current, guest) && current.impl == expected.impl;
+}
+
+std::shared_ptr<NodeListState> StateOf(const XmlHandle* guest, const XmlHandle& self, const char* function) {
     NodeListState* state = nullptr;
-    if (!CopyInGuest(state, reinterpret_cast<NodeListState* const*>(self.impl))) {
+    std::shared_ptr<NodeListState> registeredState;
+    bool blockRead = false;
+    {
+        std::lock_guard<std::mutex> lock(g_liveBlocksMutex);
+        const auto it = g_liveBlocks.find(self.impl);
+        if (it != g_liveBlocks.end()) {
+            registeredState = it->second.state;
+            blockRead = CopyInGuest(state, reinterpret_cast<NodeListState* const*>(self.impl));
+        }
+    }
+    if (HandleCleared(guest, function)) return nullptr;
+    if (registeredState == nullptr) {
+        throw std::logic_error(std::string(function) + ": invalid node list state");
+    }
+    if (!blockRead) {
         throw std::logic_error(std::string(function) + ": reading an unreadable node list block");
     }
-    NodeListState* registeredState = LookupLiveState(self.impl);
-    if (registeredState == nullptr || registeredState != state) {
+    if (registeredState.get() != state) {
         throw std::logic_error(std::string(function) + ": invalid node list state");
     }
     return registeredState;
@@ -132,11 +150,11 @@ void RequireHandle(const XmlHandle* self, const char* function) {
     if (self == nullptr) throw std::invalid_argument(std::string(function) + ": null object");
 }
 
-NodeListState* RequireLiveState(const XmlHandle* self, const char* function) {
+std::shared_ptr<NodeListState> RequireLiveState(const XmlHandle* self, const char* function) {
     RequireHandle(self, function);
     const XmlHandle localSelf = ReadGuestHandle(self, function);
     if (localSelf.impl == nullptr) return nullptr;
-    return StateOf(localSelf, function);
+    return StateOf(self, localSelf, function);
 }
 
 XmlNodeId NullNode() {
@@ -196,7 +214,7 @@ void Attach(XmlHandle* self, XmlMemAllocator* allocator, void* userData, const s
     if (!IsGuestWritable(self, sizeof(XmlHandle))) {
         throw std::logic_error(std::string(function) + ": writing to an unwritable object");
     }
-    auto state = std::make_unique<NodeListState>();
+    auto state = std::make_shared<NodeListState>();
     state->allocator = allocator;
     state->userData = userData;
     if (initialItems != nullptr) state->items = *initialItems;
@@ -204,7 +222,7 @@ void Attach(XmlHandle* self, XmlMemAllocator* allocator, void* userData, const s
     if (block == nullptr) throw std::logic_error("sce::Xml::Dom::NodeList: an allocation failure while initializing a node list was not measured");
     NodeListState* rawState = state.get();
     BlockGuard blockGuard(allocator, userData, block);
-    if (!TryRegisterLiveBlock(block, rawState, self)) {
+    if (!TryRegisterLiveBlock(block, state, self)) {
         throw std::logic_error(std::string(function) + ": allocator returned an already-live node list block");
     }
     LiveBlockGuard liveGuard(block, rawState);
@@ -214,16 +232,16 @@ void Attach(XmlHandle* self, XmlMemAllocator* allocator, void* userData, const s
     WriteGuestHandle(self, XmlHandle{block}, function);
     liveGuard.release();
     blockGuard.release();
-    state.release();
 }
 
 bool DestroyNodeList(XmlHandle* self, const char* function) {
     RequireHandle(self, function);
     const XmlHandle localSelf = ReadGuestHandle(self, function);
     if (localSelf.impl == nullptr) return false;
-    NodeListState* state = StateOf(localSelf, function);
+    const std::shared_ptr<NodeListState> state = StateOf(self, localSelf, function);
+    if (state == nullptr) return false;
     WriteGuestHandle(self, XmlHandle{nullptr}, function);
-    FreeClaimedBlock(localSelf.impl, ClaimLiveBlock(localSelf.impl, state));
+    FreeClaimedBlock(localSelf.impl, ClaimLiveBlock(localSelf.impl, state.get()));
     return true;
 }
 
@@ -261,25 +279,31 @@ void NodeListCopy(XmlHandle* self, const XmlHandle* other) {
     RequireHandle(other, fn);
     const XmlHandle localOther = ReadGuestHandle(other, fn);
     if (self == other) {
-        if (localOther.impl != nullptr) StateOf(localOther, fn);
+        if (localOther.impl != nullptr) StateOf(other, localOther, fn);
         if (!IsGuestWritable(self, sizeof(XmlHandle))) {
             throw std::logic_error(std::string(fn) + ": writing to an unwritable object");
         }
         return;
     }
     const XmlHandle localSelf = ReadGuestHandle(self, fn);
-    NodeListState* oldState = IsOwnedLiveBlock(localSelf.impl, self) ? StateOf(localSelf, fn) : nullptr;
+    const std::shared_ptr<NodeListState> oldState = IsOwnedLiveBlock(localSelf.impl, self) ? StateOf(self, localSelf, fn) : nullptr;
     if (localOther.impl == nullptr) {
         WriteGuestHandle(self, XmlHandle{nullptr}, fn);
         if (oldState != nullptr) {
-            FreeClaimedBlock(localSelf.impl, ClaimOwnedBlock(localSelf.impl, self, oldState));
+            FreeClaimedBlock(localSelf.impl, ClaimOwnedBlock(localSelf.impl, self, oldState.get()));
         }
         return;
     }
-    const NodeListState* source = StateOf(localOther, fn);
+    const std::shared_ptr<NodeListState> source = StateOf(other, localOther, fn);
+    if (source == nullptr) {
+        if (oldState == nullptr && SameGuestHandle(self, localSelf) && !IsOwnedLiveBlock(localSelf.impl, self)) {
+            WriteGuestHandle(self, XmlHandle{nullptr}, fn);
+        }
+        return;
+    }
     Attach(self, source->allocator, source->userData, &source->items, fn);
     if (oldState != nullptr && localSelf.impl != localOther.impl) {
-        FreeClaimedBlock(localSelf.impl, ClaimOwnedBlock(localSelf.impl, self, oldState));
+        FreeClaimedBlock(localSelf.impl, ClaimOwnedBlock(localSelf.impl, self, oldState.get()));
     }
 }
 
@@ -290,28 +314,28 @@ bool NodeListIsAvailable(const XmlHandle* self) {
 }
 
 int NodeListClear(XmlHandle* self) {
-    NodeListState* state = RequireLiveState(self, "sce::Xml::Dom::NodeList::clear");
+    const std::shared_ptr<NodeListState> state = RequireLiveState(self, "sce::Xml::Dom::NodeList::clear");
     if (state == nullptr) return ListNotInitialized;
     state->items.clear();
     return 0;
 }
 
 int NodeListInsertFirst(XmlHandle* self, XmlNodeId item) {
-    NodeListState* state = RequireLiveState(self, "sce::Xml::Dom::NodeList::insertFirst");
+    const std::shared_ptr<NodeListState> state = RequireLiveState(self, "sce::Xml::Dom::NodeList::insertFirst");
     if (state == nullptr) return ListNotInitialized;
     state->items.insert(state->items.begin(), item);
     return 0;
 }
 
 int NodeListInsertLast(XmlHandle* self, XmlNodeId item) {
-    NodeListState* state = RequireLiveState(self, "sce::Xml::Dom::NodeList::insertLast");
+    const std::shared_ptr<NodeListState> state = RequireLiveState(self, "sce::Xml::Dom::NodeList::insertLast");
     if (state == nullptr) return ListNotInitialized;
     state->items.push_back(item);
     return 0;
 }
 
 int NodeListRemoveItem(XmlHandle* self, XmlNodeId item) {
-    NodeListState* state = RequireLiveState(self, "sce::Xml::Dom::NodeList::removeItem");
+    const std::shared_ptr<NodeListState> state = RequireLiveState(self, "sce::Xml::Dom::NodeList::removeItem");
     if (state == nullptr) return ListNotInitialized;
     std::vector<XmlNodeId>& items = state->items;
     for (std::size_t index = 0; index < items.size(); ++index) {
@@ -323,13 +347,13 @@ int NodeListRemoveItem(XmlHandle* self, XmlNodeId item) {
 }
 
 std::uint32_t NodeListLength(const XmlHandle* self) {
-    const NodeListState* state = RequireLiveState(self, "sce::Xml::Dom::NodeList::getLength");
+    const std::shared_ptr<NodeListState> state = RequireLiveState(self, "sce::Xml::Dom::NodeList::getLength");
     if (state == nullptr) return 0;
     return static_cast<std::uint32_t>(state->items.size());
 }
 
 XmlNodeId NodeListItem(const XmlHandle* self, std::uint32_t index) {
-    const NodeListState* state = RequireLiveState(self, "sce::Xml::Dom::NodeList::item");
+    const std::shared_ptr<NodeListState> state = RequireLiveState(self, "sce::Xml::Dom::NodeList::item");
     if (state == nullptr) return NullNode();
     const std::vector<XmlNodeId>& items = state->items;
     if (index >= items.size()) return NullNode();
@@ -337,7 +361,7 @@ XmlNodeId NodeListItem(const XmlHandle* self, std::uint32_t index) {
 }
 
 int NodeListReplace(XmlHandle* self, const std::vector<XmlNodeId>& items) {
-    NodeListState* state = RequireLiveState(self, "sce::Xml::Dom::NodeList: filling a list");
+    const std::shared_ptr<NodeListState> state = RequireLiveState(self, "sce::Xml::Dom::NodeList: filling a list");
     if (state == nullptr) return ListNotInitialized;
     state->items = items;
     return 0;
