@@ -138,6 +138,9 @@ public:
         std::uint64_t unmapped = 0;
         std::uint64_t evicted = 0;
         std::uint64_t fullEvictions = 0;
+        std::uint64_t servingEvictions = 0;
+        std::uint64_t onDemandTables = 0;
+        std::uint64_t postponedKeys = 0;
         std::uint64_t serves = 0;
         std::uint64_t serveNanoseconds = 0;
         std::uint64_t presentWaits = 0;
@@ -190,6 +193,7 @@ public:
     void Revalidate(Recorder& recorder);
     std::optional<DeviceImageValue> Find(const DeviceImageKeys::Key& key) const;
     std::shared_ptr<void> Owner(const DeviceImageKeys::Key& key) const;
+    VkImageView ImageSlotView(std::uint32_t slot) const;
     std::optional<std::string> Rejection(std::uint32_t fault) const;
     Counts Totals() const;
     std::string TakeFrameLine(std::uint64_t oldPathNanoseconds);
@@ -217,6 +221,7 @@ private:
         std::uint64_t registeredAt = 0;
         std::uint64_t primerNanoseconds = 0;
         bool unmapped = false;
+        bool onDemand = false;
         std::vector<DeviceImageKeys::Key> perUse;
         std::uint64_t perUseEpoch = ~std::uint64_t{0};
     };
@@ -226,6 +231,7 @@ private:
         std::uint64_t span;
         std::uint64_t firstPage;
         BindlessTableRegistration registration;
+        bool onDemand = false;
     };
     struct Entry {
         DeviceImageValue value;
@@ -252,9 +258,10 @@ private:
     bool failRead(const TableReadJob& job);
     std::vector<DeviceImageKeys::Key> recordKeys(const Tracked& table, std::uint32_t record) const;
     BindlessPrepared prepare(const DeviceImageKeys::Key& key);
-    void completeTable(Tracked& table, Recorder& recorder, Lock& lock);
+    void prepareServedTable(Tracked& table, Lock& lock);
     void commitTable(Tracked& table, Recorder& recorder, Lock& lock, std::size_t limit);
-    std::size_t commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock, bool missed = false);
+    void commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock, bool missed = false, const Tracked* primed = nullptr);
+    bool serveLargestOnDemand(const char* reason);
     void install(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock);
     void place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock, std::uint64_t lastUsed);
     BindlessResolution take(const DeviceImageKeys::Key& key);
@@ -265,21 +272,24 @@ private:
     std::uint32_t acquireSampler(VkSampler sampler, Recorder& recorder, Lock& lock);
     void reclaimSlots(DescriptorHeap::Array array, Recorder& recorder, Lock& lock);
     std::uint64_t idleSerial(const Recorder& recorder) const;
-    void releaseResolution(const BindlessResolution& resolution, Recorder& recorder);
+    bool freshImageSlot(VkImageView view) const;
+    bool freshSamplerSlot(VkSampler sampler) const;
+    void releaseResolution(const BindlessResolution& resolution, Recorder& recorder, bool imageFresh = false, bool samplerFresh = false);
     static void discard(const BindlessResolution& resolution, Recorder& recorder);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
     bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> slots = std::nullopt);
+    bool evictUnserved(Recorder& recorder, std::size_t wanted);
     std::uint64_t currentBudget();
-    void redecode(Tracked& table, Recorder& recorder, Lock& lock);
+    void redecode(Tracked& table, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
     void revalidateServed(Tracked& table, Recorder& recorder, Lock& lock);
     void resolveMisses(Recorder& recorder, Lock& lock);
     void commitMisses(Recorder& recorder, Lock& lock, bool background);
-    std::vector<DeviceImageMiss> unresolved(std::span<const DeviceImageMiss> misses) const;
     void stageMisses(Lock& lock);
     void refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock);
     void checkMapping(Recorder& recorder);
     void checkRefusalMapping(Recorder& recorder);
+    void commitEviction(std::set<DeviceImageKeys::Key>& staged, Recorder& recorder);
     void retireNow(Recorder& recorder);
     std::size_t queueDepth() const;
     void hostBytes(Counts& counts) const;
@@ -296,12 +306,14 @@ private:
     std::deque<std::uint64_t> queue;
     std::vector<DeviceImageMiss> unpreparedMisses;
     std::list<std::vector<BindlessPrepared>> missBatches;
+    std::set<DeviceImageKeys::Key> missPendingKeys;
     std::unordered_map<DeviceImageKeys::Key, Entry, KeyHash> entries;
     std::unordered_set<DeviceImageKeys::Key, KeyHash> missedKeys;
     std::map<VkImageView, SlotRef> imageSlots;
     std::map<VkSampler, SlotRef> samplerSlots;
     std::map<const void*, OwnerRef> owners;
     std::set<DeviceImageKeys::Key> retiring;
+    std::vector<std::uint64_t> serving;
     std::set<DeviceImageKeys::Key> perUseKeys;
     std::set<DeviceImageKeys::Key> permanentRefusals;
     std::set<std::string> reportedReasons;
@@ -310,6 +322,8 @@ private:
     std::uint32_t cappedRejection = 0;
     std::uint64_t nextId = 1;
     std::uint64_t evictionEpoch = 0;
+    std::uint64_t victimEpoch = 0;
+    std::optional<std::array<std::uint64_t, 4>> noVictim;
     std::uint64_t perUseEpoch = 0;
     std::uint64_t mappingSerial = 0;
     std::uint64_t refusalMappingSerial = 0;
