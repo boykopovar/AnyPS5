@@ -333,6 +333,7 @@ public:
         std::uint32_t queue = 0;
         bool indirect = false;
     };
+    static std::uint64_t CurrentWriterProgram();
     class WriterProgramScope {
     public:
         WriterProgramScope(std::uint64_t program, bool indirect);
@@ -350,6 +351,7 @@ public:
     // overlapping in-flight batch's fence has signaled (its in-place GPU stores are final in host
     // memory; its completion stores are the caller's business, see VulkanDevice::CopyBuffer).
     bool PendingWriteSettled(std::uint64_t address, std::size_t bytes) const;
+    bool FinishedWriteOverlaps(std::uint64_t address, std::size_t bytes) const;
     std::uint64_t LastWriteNote(std::uint64_t address, std::size_t bytes) const;
     std::uint64_t WriteNoteCount() const { return writeNoteCount; }
     std::vector<std::uint64_t> StampedNotesSince(std::uint64_t note) const;
@@ -750,6 +752,7 @@ public:
     // sync observed the GPU's work; one that found the fence signaled already read the GPU's bytes
     // both times and observed nothing (Driver.cpp's dword evidence reads it before and after).
     static std::uint64_t ThreadHookWaits();
+    static std::uint64_t HookWaits();
     // Cumulative counts for the [labels] line (APS5_PROFILE_DRAW): stores recorded (RecordStore),
     // the runs they formed (one barrier pair each), stores joined to a pending contiguous one,
     // stores that replaced pending bytes, WAW barriers inside runs, joins refused because the
@@ -875,6 +878,8 @@ private:
         std::uint64_t sequence;
         bool overwritten = false;
         const Batch* batch = nullptr;
+        std::uint32_t queue = 0;
+        std::uint64_t stamp = 0;
     };
     struct SampleSegment {
         std::shared_ptr<void> pool;
@@ -1205,6 +1210,7 @@ private:
     std::optional<LabelHit> lookupLabel(std::uint64_t address, std::size_t bytes, std::uint64_t afterStamp, LabelRefusal* refusal) const;
     bool storedBytesLocked(std::uint64_t address, std::span<std::byte> bytes) const;
     OwnLabel unlandedOwnLabel(std::uint64_t address, std::size_t bytes, std::uint32_t queue) const;
+    std::optional<LabelEntry> wideLabelDword(std::uint64_t dword) const;
     // Whether the in-flight batch with that serial has not signaled its fence (false when it is
     // not in flight any more): what makes a wait for it a real GPU wait (ThreadHookWaits).
     bool unsignaled(std::uint64_t serial) const;
