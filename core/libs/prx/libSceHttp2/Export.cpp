@@ -7,6 +7,7 @@
 #include "Cookies.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/HostThread.hpp"
 #include "GuestAccess.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceHttp/include/Http.hpp"
@@ -447,12 +448,11 @@ int APS5_VABI sceHttp2ReadDataAsync(int req_id, void* data, size_t size, void* k
         return ERROR_INVALID_VALUE;
     auto registration = PrepareAsync(req_id, 1);
     const auto operation = registration.front();
-    std::thread worker;
     {
         std::lock_guard lock(state->mutex);
         if (state->deleted || state->retired) return ERROR_INVALID_ID;
         ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::WorkerStarting);
-        worker = std::thread([request, state, operation, async, data, size, req_id] {
+        Libc::StartDetachedHostThread([request, state, operation, async, data, size, req_id] {
             ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::WorkerEntered);
             std::vector<std::uint8_t> staged;
             int result = 0;
@@ -467,7 +467,6 @@ int APS5_VABI sceHttp2ReadDataAsync(int req_id, void* data, size_t size, void* k
         });
         state->active.splice(state->active.end(), registration);
     }
-    worker.detach();
     return 0;
 }
 
@@ -510,12 +509,11 @@ int APS5_VABI sceHttp2SendRequestAsync(int req_id, const void* post_data, size_t
         CompleteAsync(state, operation, req_id, async ? &*async : nullptr, result, std::move(failure));
         return 0;
     }
-    std::thread worker;
     {
         std::lock_guard lock(state->mutex);
         if (state->deleted || state->retired) return ERROR_INVALID_ID;
         ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::WorkerStarting);
-        worker = std::thread([request, state, operation, async, body = std::move(body), req_id]() mutable {
+        Libc::StartDetachedHostThread([request, state, operation, async, body = std::move(body), req_id]() mutable {
             int result = 0;
             std::exception_ptr failure;
             try {
@@ -527,7 +525,6 @@ int APS5_VABI sceHttp2SendRequestAsync(int req_id, const void* post_data, size_t
         });
         state->active.splice(state->active.end(), registration);
     }
-    worker.detach();
     return 0;
 }
 

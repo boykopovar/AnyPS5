@@ -52,6 +52,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
+#include "prx/libc/include/HostThread.hpp"
 #include "prx/libkernel/Socket/include/SocketError.hpp"
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
@@ -4458,7 +4459,7 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
     auto resolveRes = std::make_shared<ResolveResult>();
     int sockType = state->socketType;
     std::string portStr = std::to_string(port);
-    std::thread([resolveRes, hostStr, portStr, sockType, state]() {
+    Libc::StartDetachedHostThread([resolveRes, hostStr, portStr, sockType, state]() {
         struct addrinfo hints{};
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = (sockType == NET_SOCK_DGRAM || sockType == NET_SOCK_DGRAM_P2P) ? SOCK_DGRAM : SOCK_STREAM;
@@ -4478,7 +4479,7 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
         }
         if (freeNow && list != nullptr) freeaddrinfo(list);
         state->cv.notify_all();
-    }).detach();
+    });
     {
         std::unique_lock lk(state->mutex);
         state->cv.wait(lk, [&]() {

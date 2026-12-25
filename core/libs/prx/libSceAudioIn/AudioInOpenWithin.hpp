@@ -1,11 +1,11 @@
 #pragma once
 
+#include "prx/libc/include/HostThread.hpp"
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
-#include <thread>
 #include <utility>
 
 namespace audioin::detail {
@@ -26,7 +26,7 @@ OpenWithinResult openWithin(std::chrono::milliseconds limit, TOpen open, TClose 
         std::uint32_t device = 0;
     };
     auto state = std::make_shared<State>();
-    std::thread([state, open = std::move(open), close = std::move(close), settled = std::move(settled)]() mutable {
+    Libc::StartDetachedHostThread([state, open = std::move(open), close = std::move(close), settled = std::move(settled)]() mutable {
         const std::uint32_t device = open();
         std::lock_guard lock(state->mutex);
         if (state->abandoned) {
@@ -37,7 +37,7 @@ OpenWithinResult openWithin(std::chrono::milliseconds limit, TOpen open, TClose 
         state->device = device;
         state->finished = true;
         state->done.notify_all();
-    }).detach();
+    });
     std::unique_lock lock(state->mutex);
     if (!state->done.wait_for(lock, limit, [&state] { return state->finished; })) {
         state->abandoned = true;
