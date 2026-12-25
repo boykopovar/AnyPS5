@@ -688,6 +688,7 @@ void MappingsOutsideTheUsual(PadInput& padInput, DisplayWindow& window) {
     constexpr std::uint8_t Centre = 128;
     constexpr int PressInput = 0;
     constexpr int StickInput = 1;
+    constexpr int TriggerInput = 2;
     SDL_VirtualJoystickDesc desc{};
     desc.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
     desc.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
@@ -700,7 +701,7 @@ void MappingsOutsideTheUsual(PadInput& padInput, DisplayWindow& window) {
     Require(device >= 0);
     std::array<char, 33> guid{};
     SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(device), guid.data(), static_cast<int>(guid.size()));
-    Require(SDL_GameControllerAddMapping((std::string(guid.data()) + "," + desc.name + ",a:b0,leftx:a0,rightx:a0,lefty:b1,").c_str()) >= 0);
+    Require(SDL_GameControllerAddMapping((std::string(guid.data()) + "," + desc.name + ",a:b0,leftx:a0,rightx:a0,lefty:b1,lefttrigger:b2,").c_str()) >= 0);
     SDL_Event event{};
     event.type = SDL_CONTROLLERDEVICEADDED;
     event.cdevice.which = device;
@@ -737,6 +738,12 @@ void MappingsOutsideTheUsual(PadInput& padInput, DisplayWindow& window) {
     const auto released = ReadQueued();
     Require(!released.empty());
     for (const auto& sample : released) Require(sample.left_stick_y == Centre);
+
+    button(TriggerInput, true);
+    button(TriggerInput, false);
+    HandleQueuedEvents(padInput, window);
+    const auto pulled = ReadQueued();
+    Require(pulled.size() == 2 && pulled[0].analog_buttons_l2 == 255 && pulled[1].analog_buttons_l2 == 0);
 
     event.type = SDL_CONTROLLERDEVICEREMOVED;
     event.cdevice.which = SDL_JoystickGetDeviceInstanceID(device);
