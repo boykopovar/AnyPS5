@@ -492,7 +492,9 @@ std::uint64_t PageBacking(std::uint64_t base, std::uint64_t bytes) {
     return mix;
 }
 
-bool normalizeImageView(void*, std::uint32_t maxArrayLayers, std::array<std::uint32_t, 8>& descriptor, ShaderRecompiler::SrtImageViewIdentity& identity) {
+}
+
+bool ShaderMemory::NormalizeImageView(void*, std::uint32_t maxArrayLayers, std::array<std::uint32_t, 8>& descriptor, ShaderRecompiler::SrtImageViewIdentity& identity) {
     identity.generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     if (((descriptor[3] >> 28u) & 0xfu) != 12u) return false;
     const auto resource = Graphics::DecodeTextureResource(descriptor);
@@ -536,6 +538,8 @@ bool normalizeImageView(void*, std::uint32_t maxArrayLayers, std::array<std::uin
     descriptor[4] = (descriptor[4] & ~0x1fffu) | static_cast<std::uint32_t>(lastArray);
     return true;
 }
+
+namespace {
 
 bool WordwisePages() {
     static const bool wordwise = std::getenv("APS5_NO_WORDWISE_CAPTURE") == nullptr;
@@ -1463,7 +1467,7 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(c
     runtime.pushWatch = &pushWatch;
     runtime.pushUnchanged = &pushUnchanged;
     runtime.descriptorScope = &descriptorScope;
-    runtime.normalizeImageView = &normalizeImageView;
+    runtime.normalizeImageView = &NormalizeImageView;
     runtime.imageViewGeneration = &imageViewGeneration;
     runtime.snapshotCurrent = &snapshotCurrent;
     std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture;
