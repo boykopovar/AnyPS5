@@ -621,13 +621,8 @@ static void CheckScopeIdText() {
     Require(Failed(sceNetInetPtonWithScopeId(28, "fe80::1", reinterpret_cast<void*>(0x10), &scope), 14));
     Require(Failed(sceNetInetPtonWithScopeId(28, "fe80::1", address.data(), reinterpret_cast<std::uint32_t*>(0x10)), 14));
     Require(sceNetInetNtopWithScopeId(28, plain.data(), reinterpret_cast<char*>(0x10), text.size(), 0) == nullptr && *sceNetErrnoLoc() == 14);
-    bool threw = false;
-    try {
-        sceNetInetPtonWithScopeId(28, "fe80::1", nullptr, &scope);
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    Require(threw);
+    errno = 71;
+    Require(Faults([&] { sceNetInetPtonWithScopeId(28, "fe80::1", nullptr, &scope); }) && errno == 71);
     *sceNetErrnoLoc() = 123;
     Require(sceNetInetNtopWithScopeId(28, nullptr, text.data(), text.size(), 0) == nullptr && *sceNetErrnoLoc() == 28);
     *sceNetErrnoLoc() = 123;
@@ -655,13 +650,8 @@ static void CheckDefaultRoute() {
     std::array<char, 16> text{};
     Require(sceNetInetNtop(2, &gateway, text.data(), text.size()) == text.data());
     Require(std::strcmp(text.data(), route) == 0);
-    bool threw = false;
-    try {
-        sceNetConfigGetDefaultRoute(nullptr);
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    Require(threw);
+    errno = 71;
+    Require(Faults([] { sceNetConfigGetDefaultRoute(nullptr); }) && errno == 71);
     errno = 71;
     Require(Failed(sceNetConfigGetDefaultRoute(reinterpret_cast<std::uint32_t*>(0x10)), 14));
     Require(errno == 14);
@@ -2017,6 +2007,10 @@ static void CheckRecvmsgStreamNameSkip() {
     Require(sceNetGetsockname(datagramReceiver, datagramAddress.data(), &datagramSize) == 0);
     Require(sceNetSetsockopt(datagramReceiver, 0xffff, 0x1200, &nonblocking, sizeof(nonblocking)) == 0);
     Require(sceNetSendto(datagramSender, payload, sizeof(payload), 0, datagramAddress.data(), datagramAddress.size()) == sizeof(payload));
+    char peeked[sizeof(payload)]{};
+    const auto datagramDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (sceNetRecv(datagramReceiver, peeked, sizeof(peeked), 2) != static_cast<std::int64_t>(sizeof(payload)) && std::chrono::steady_clock::now() < datagramDeadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     NetMsghdr datagramMessage{name, 16, vectors, 1, nullptr, 0, -1};
     Require(Failed(sceNetRecvmsg(datagramReceiver, &datagramMessage, 0), 14));
     Require(datagramMessage.name_length == 16 && datagramMessage.flags == -1);

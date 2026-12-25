@@ -76,6 +76,13 @@ class BlockerTests(unittest.TestCase):
         checks = PASSING + [("intake", "completed", "failure"), ("labels", "in_progress", None), ("eligibility", "queued", None)]
         self.assertEqual(pr_ready.blockers(make(checks=checks)), [])
 
+    def test_only_a_failed_import_check_blocks(self):
+        for conclusion, reasons in (("action_required", []), ("neutral", []), ("success", []),
+                                    ("failure", ["failing: Import resolution evidence"])):
+            with self.subTest(conclusion=conclusion):
+                checks = PASSING + [("Import resolution evidence", "completed", conclusion)]
+                self.assertEqual(pr_ready.blockers(make(checks=checks)), reasons)
+
     def test_the_conflict_label_job_does_not_block(self):
         for state, conclusion in (("in_progress", None), ("completed", "cancelled"), ("completed", "failure")):
             with self.subTest(conclusion=conclusion):
@@ -217,10 +224,11 @@ class PullTests(unittest.TestCase):
         data["headRefOid"] = "a" * 40
         commit = data["commits"]["nodes"][0]["commit"]
         commit["oid"] = "b" * 40
-        with self.assertRaisesRegex(ValueError, "head commit changed"):
-            pr_ready.pull(data)
+        self.assertEqual(pr_ready.pull(data)["checks"], [])
+        self.assertEqual(pr_ready.blockers(pr_ready.pull(data)), [pr_ready.HEAD_CHANGED])
         commit["oid"] = data["headRefOid"]
         self.assertTrue(pr_ready.pull(data)["checks"])
+        self.assertEqual(pr_ready.blockers(pr_ready.pull(data)), [])
 
     def test_pull_request_number_must_be_a_positive_integer(self):
         for number in (True, 0, -1):
@@ -344,6 +352,22 @@ class MainTests(unittest.TestCase):
         calls = []
         self.run_main([], [node(number=7, labels=["review queue"]), node(number=8, draft=True)], calls)
         self.assertEqual(calls, [])
+
+    def test_a_head_mismatch_is_reported_and_the_others_are_still_queued(self):
+        stale = node(number=7, labels=["review queue"])
+        stale["headRefOid"] = "new"
+        stale["commits"]["nodes"][0]["commit"]["oid"] = "old"
+        calls = []
+        with patch("pr_ready.fetch", return_value=[pr_ready.pull(stale), make(number=8)]):
+            code, out, _ = self.run_main([], [], calls)
+        self.assertEqual(code, 0)
+        self.assertIn(f"not queued #7: {pr_ready.HEAD_CHANGED}", out.splitlines())
+        self.assertEqual([(call[2], call[5]) for call in calls], [("7", "--remove-label"), ("8", "--add-label")])
+        for argv in (["--explain", "7"], ["--author", "alice"]):
+            with self.subTest(argv=argv):
+                code, out, _ = self.run_main(argv, [stale], [])
+                self.assertEqual(code, 0)
+                self.assertIn(pr_ready.HEAD_CHANGED, out)
 
     def test_only_the_first_pull_requests_are_queued(self):
         calls = []
@@ -547,16 +571,17 @@ class MainTests(unittest.TestCase):
         self.assertIn("after=next", gh.call_args_list[1].args)
         self.assertEqual(gh.call_args_list[1], gh.call_args_list[2])
 
-    def test_persistent_open_page_head_mismatch_fails_closed(self):
-        stale = node()
+    def test_a_persistent_head_mismatch_blocks_only_its_own_pull_request(self):
+        stale = node(number=7)
         stale["headRefOid"] = "new"
         stale["commits"]["nodes"][0]["commit"]["oid"] = "old"
-        page = {"data": {"repository": {"pullRequests": {"nodes": [stale],
+        page = {"data": {"repository": {"pullRequests": {"nodes": [node(number=6), stale, node(number=8)],
                                                         "pageInfo": {"hasNextPage": False}}}}}
         with patch("pr_ready.pr_labels.gh", return_value=json.dumps(page)) as gh:
-            with self.assertRaisesRegex(ValueError, "#7: head commit changed"):
-                pr_ready.fetch("o/r")
+            prs = pr_ready.fetch("o/r")
         self.assertEqual(gh.call_count, 3)
+        self.assertEqual([pr["number"] for pr in prs], [6, 7, 8])
+        self.assertEqual([pr["number"] for pr in pr_ready.ranked(prs)], [6, 8])
 
     def test_repeated_pull_number_in_open_pages_is_rejected(self):
         replies = [
