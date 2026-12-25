@@ -124,6 +124,7 @@ std::string_view PipelineLibraryPathName(PipelineLibraryPath path) {
         "tessellation-without-cache",
         "depth-bias-per-face",
         "rect-list",
+        "line-primitives",
         "barycentric-patches",
         "alternate-alpha",
         "function-lds-buffer",
@@ -359,7 +360,7 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
         const auto relinkBytes = shaderBytes.preRasterization + shaderBytes.fragment;
         std::function<void()> relink = [slot, createPipelines, cache, cacheSynchronization, libraryLayout, libraries, sampleCounts, attachmentSamples, relinkBytes, compileMemory = context.compileMemory, &store, devicePointer = &device, deviceAlive = device.alive] {
             if (slot->released.load() || !deviceAlive->load(std::memory_order_acquire)) return;
-            const CompileMemory::Background admission(PipelineCompileMemory(compileMemory), relinkBytes);
+            const CompileMemory::Background admission(PipelineCompileMemory(compileMemory), relinkBytes, slot->stop.get_token());
             if (!admission.Admitted() || slot->released.load()) return;
             auto linkedSamples = sampleCounts ? attachmentSamples(*sampleCounts) : VkAttachmentSampleCountInfoNV{};
             VkPipelineLibraryCreateInfoKHR linked{VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR};
@@ -397,6 +398,7 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
 
 void OptimizedPipeline::Release() noexcept {
     released.store(true);
+    stop.request_stop();
     if (const auto pipeline = handle.exchange(VK_NULL_HANDLE)) destroy(device, pipeline, nullptr);
 }
 
