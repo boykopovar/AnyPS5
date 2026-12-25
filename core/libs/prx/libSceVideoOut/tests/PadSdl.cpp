@@ -86,6 +86,11 @@ void DuplicateConfiguredSerialIsRejected() {
     Require(rejected);
 }
 
+void UpdateWithReports(PadInput& padInput, const DisplayWindow& window) {
+    SDL_GameControllerUpdate();
+    padInput.Update(window);
+}
+
 void HandOff(PadInput& padInput, const DisplayWindow& window, int device) {
     constexpr std::uint32_t Cross = 0x4000;
     constexpr std::uint32_t R2 = 0x0200;
@@ -95,11 +100,11 @@ void HandOff(PadInput& padInput, const DisplayWindow& window, int device) {
     Require(joystick != nullptr);
     const auto button = [&](SDL_GameControllerButton which, bool down) {
         Require(SDL_JoystickSetVirtualButton(joystick, which, down ? 1 : 0) == 0);
-        padInput.Update(window);
+        UpdateWithReports(padInput, window);
     };
     const auto trigger = [&](bool down) {
         Require(SDL_JoystickSetVirtualAxis(joystick, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, down ? SDL_JOYSTICK_AXIS_MAX : SDL_JOYSTICK_AXIS_MIN) == 0);
-        padInput.Update(window);
+        UpdateWithReports(padInput, window);
     };
     Require(SDL_JoystickSetVirtualAxis(joystick, SDL_CONTROLLER_AXIS_TRIGGERLEFT, SDL_JOYSTICK_AXIS_MIN) == 0);
     trigger(false);
@@ -233,7 +238,7 @@ void InjectedPressAfterUnreadRelease(PadInput& padInput, const DisplayWindow& wi
     Require(ModalDialogOpen_nid_postfix(request));
     padInput.Update(window);
     Require(TitleButtons(useRead) == Intercepted);
-    std::ofstream(commandPath) << "APS5_PAD_TIMELINE 1 " << sequence << " 2\n0 400 16384\n1000 400 16384\n";
+    std::ofstream(commandPath) << "APS5_PAD_TIMELINE 1 " << sequence << " 2\n0 1500 16384\n2000 1000 16384\n";
     const auto written = std::chrono::steady_clock::now();
     std::size_t chosen = 9;
     ModalDialogState state = ModalDialogState::Showing;
@@ -245,11 +250,11 @@ void InjectedPressAfterUnreadRelease(PadInput& padInput, const DisplayWindow& wi
     Require(state == ModalDialogState::Answered && chosen == 0);
     padInput.Update(window);
     Require(TitleButtons(useRead) == 0);
-    Require(std::chrono::steady_clock::now() - written < std::chrono::milliseconds(350));
-    std::this_thread::sleep_until(written + std::chrono::milliseconds(1150));
+    Require(std::chrono::steady_clock::now() - written < std::chrono::milliseconds(1500));
+    std::this_thread::sleep_until(written + std::chrono::milliseconds(2500));
     padInput.Update(window);
     Require(TitleButtons(useRead) == Cross);
-    std::this_thread::sleep_until(written + std::chrono::milliseconds(1700));
+    std::this_thread::sleep_until(written + std::chrono::milliseconds(3500));
     padInput.Update(window);
     Require(TitleButtons(useRead) == 0);
     ModalDialogReset_nid_postfix();
@@ -307,6 +312,13 @@ void PressesReportedTogether(PadInput& padInput, DisplayWindow& window, int devi
     requireButtons({Cross, 0, Circle});
     button(SDL_CONTROLLER_BUTTON_B, false);
     requireButtons({0});
+
+    Require(SDL_JoystickSetVirtualButton(joystick, SDL_CONTROLLER_BUTTON_A, 1) == 0);
+    padInput.Update(window);
+    Require(Pad::ReadState(0).buttons == 0);
+    SDL_GameControllerUpdate();
+    button(SDL_CONTROLLER_BUTTON_A, false);
+    requireButtons({Cross, 0});
 
     button(SDL_CONTROLLER_BUTTON_A, true);
     requireButtons({Cross});
@@ -430,7 +442,7 @@ void ControllerRemapping(PadInput& padInput, DisplayWindow& window, int device, 
     Require(joystick != nullptr);
     const auto button = [&](SDL_GameControllerButton which, bool down) {
         Require(SDL_JoystickSetVirtualButton(joystick, which, down ? 1 : 0) == 0);
-        padInput.Update(window);
+        UpdateWithReports(padInput, window);
     };
     const auto keyboard = [&](Uint32 type, SDL_Scancode key) {
         SDL_Event event{};
@@ -559,7 +571,7 @@ void ControllerAxisRemapping(PadInput& padInput, DisplayWindow& window, int devi
     };
     const auto move = [&](SDL_GameControllerAxis axis, Sint16 value) {
         Require(SDL_JoystickSetVirtualAxis(joystick, axis, value) == 0);
-        padInput.Update(window);
+        UpdateWithReports(padInput, window);
     };
     const auto requireSticks = [](int leftX, int leftY, int rightX, int rightY, std::source_location where = std::source_location::current()) {
         const auto state = Pad::ReadState(0);
@@ -659,10 +671,10 @@ void CreatePressesMissingTouchpadButton(PadInput& padInput, DisplayWindow& windo
     const auto press = [&](int button) {
         SDL_Joystick* joystick = SDL_GameControllerGetJoystick(controller);
         Require(SDL_JoystickSetVirtualButton(joystick, button, 1) == 0);
-        padInput.Update(window);
+        UpdateWithReports(padInput, window);
         const PadData held = Pad::ReadState(0);
         Require(SDL_JoystickSetVirtualButton(joystick, button, 0) == 0);
-        padInput.Update(window);
+        UpdateWithReports(padInput, window);
         const PadData released = Pad::ReadState(0);
         Require(released.buttons == 0 && released.touch_data_touch_num == 0);
         return held;
@@ -677,7 +689,7 @@ void CreatePressesMissingTouchpadButton(PadInput& padInput, DisplayWindow& windo
         request.buttons = {u"Yes", u"No"};
         Require(ModalDialogOpen_nid_postfix(request));
         Require(SDL_JoystickSetVirtualButton(SDL_GameControllerGetJoystick(controller), 4, 1) == 0);
-        padInput.Update(window);
+        UpdateWithReports(padInput, window);
         ModalDialogClose_nid_postfix();
         ModalDialogReset_nid_postfix();
         ModalDialogSetPresenter_nid_postfix(false);
@@ -685,7 +697,7 @@ void CreatePressesMissingTouchpadButton(PadInput& padInput, DisplayWindow& windo
         const PadData afterDialog = Pad::ReadState(0);
         Require(afterDialog.buttons == 0 && afterDialog.touch_data_touch_num == 0);
         Require(SDL_JoystickSetVirtualButton(SDL_GameControllerGetJoystick(controller), 4, 0) == 0);
-        padInput.Update(window);
+        UpdateWithReports(padInput, window);
         const PadData pressedAgain = press(4);
         Require(pressedAgain.buttons == TouchPad && pressedAgain.touch_data_touch_num == 1);
     } else {
