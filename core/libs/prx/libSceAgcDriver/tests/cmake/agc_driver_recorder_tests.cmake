@@ -422,9 +422,10 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test(NAME agc_carried_shadow COMMAND agc_driver_recorder_tests --carried-shadow-only)
-    set_tests_properties(agc_carried_shadow PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    add_test(NAME agc_carried_shadow_deferred COMMAND agc_driver_recorder_tests --carried-shadow-deferred-only)
+    set_tests_properties(agc_carried_shadow agc_carried_shadow_deferred PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
     if(WIN32)
-        set_tests_properties(agc_carried_shadow PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_carried_shadow agc_carried_shadow_deferred PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test(NAME agc_resident_pending_writer COMMAND agc_driver_recorder_tests --resident-pending-writer-only)
