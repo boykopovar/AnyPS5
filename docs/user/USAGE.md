@@ -84,7 +84,7 @@ relinker [options] <input> <output>
 
 ### Module directories without a standard name
 
-An explicit `--module-dir` also works when the module parent has no `sce_module`, `sce_modules` or `prx` directory. For a homebrew bundle with shared libraries beside its executable, use `--module-dir .`. No empty standard directory is needed. Without an explicit module directory, the standard-directory requirement remains.
+An explicit `--module-dir` also works when the module parent has no `sce_module`, `sce_modules` or `prx` directory. For a homebrew bundle with shared libraries beside its executable, use `--module-dir .`. No empty standard directory is needed. A file in a module directory that is an ELF or fSELF but not a module, such as the original `eboot.bin` beside an unwrapped `eboot.elf`, is skipped with a message unless its name ends in a module suffix (`.prx`, `.sprx`, `.suprx` or `.debug_prx`). Without an explicit module directory, the standard-directory requirement remains.
 
 Use `--dry-run-json` in place of `--dry-run` for scripts. A successful conversion plan writes one UTF-8 JSON object to stdout. Progress and warnings go to stderr. Conversion failures keep the dry-run exit code and leave stdout empty. Paths in the plan must be valid UTF-8. A stdout write error exits nonzero and may leave a partial JSON document.
 
@@ -967,7 +967,7 @@ A SONAME that more than one module has or that is another module's file name, an
 
 Each registry has a companion with the same prefix and the suffix `.needed.json`, listing its host library dependencies, including declared `DT_NEEDED` entries with no imports. Dependencies supplied by converted bundled modules, including their aliases, are omitted. The executable's companion includes host dependencies of its bundled modules. The audit reads these companions automatically; keep them beside the registries. Older registries without companions still work, but cannot report dependencies that have no imports; regenerate them with `--registry` to include those dependencies.
 
-The report also lists needed libraries that have no file in `--libs` and match no module in `--modules`, including dependencies with zero imports. These do not increase the import or reference counts. Windows can skip a missing dependency when no import needs it; Linux still needs the file. The audit also lists imports exported only by a library other than the one they name; those resolve on Linux and can fail on Windows.
+The report also lists needed libraries that have no file in `--libs` and match no module in `--modules`, including dependencies with zero imports. These do not increase the import or reference counts. Windows can skip a missing dependency when no import needs it; Linux still needs the file. A module file read without its registry does not say which library its imports come from, so a library such a module needs counts one import when any of the module's imports is absent. The audit also lists imports exported only by a library other than the one they name; those resolve on Linux and can fail on Windows.
 
 For a Windows import that names a host library, the startup code can fall back to `libc.prx` only if the executable lists that exact name after suffix normalization or the relinker adds it for a kernel library or `libSceLibcInternal.prx`. A host DLL's own dependency on libc does not enable this fallback. When the companions list the named host, the audit excludes an unsearched libc export and lists it in `unsearched_providers` if the import is absent.
 
