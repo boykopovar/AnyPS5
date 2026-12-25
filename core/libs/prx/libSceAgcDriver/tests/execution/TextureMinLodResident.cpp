@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
@@ -316,6 +317,30 @@ void CheckViewedSliceStore(const AgcDriver::VulkanDevice& device, const Context&
     ClearCachedTextures(context.device);
 }
 
+void CheckBaseLevelGuard(const Context& context, GuestBlock& block) {
+    const auto words = BaseLevelDescriptor(block.Address(), BaseLevel);
+    const auto geometry = DescribeSurface(DecodeTextureResource(words));
+    ClearCachedTextures(context.device);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto texture = CachedSampledTexture(context, words);
+    Require(texture != nullptr && CachedSampledTexture(context, words) == texture, "base level guard: an unchanged texture was not reused");
+    ColorTarget target{};
+    target.extent = {64, 64};
+    target.samples = 1;
+    target.coverageSamples = 4;
+    target.fmaskAddress = block.Address() + geometry.mips[0].tiledOffset + BlockAlignment;
+    GuardOneFragmentFmask(context, target);
+    bool refused = false;
+    try {
+        static_cast<void>(CachedSampledTexture(context, words));
+    } catch (const std::runtime_error& error) {
+        refused = std::string(error.what()).find("FMASK") != std::string::npos;
+        if (!refused) throw;
+    }
+    Require(refused, "base level guard: a remembered lookup accepted a surface whose level 0 a multisampled target holds only on the host");
+    ClearCachedTextures(context.device);
+}
+
 }
 
 int main() {
@@ -343,6 +368,7 @@ int main() {
         CheckFastReuse(*device, context, block, BaseLevelDescriptor(block.Address(), BaseLevel), "texture viewed from level 2");
         CheckFastReuse(*device, context, block, Descriptor(block.Address(), MinLodLevel), "texture with a minimum LOD");
         CheckViewedSliceStore(*device, context);
+        CheckBaseLevelGuard(context, block);
         std::puts("min LOD residency tests passed");
         return 0;
     } catch (const std::exception& error) {

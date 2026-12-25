@@ -1712,6 +1712,7 @@ struct SampledLookupProof {
     std::weak_ptr<Texture> texture;
     TextureKey cacheKey;
     LookupRecord record;
+    std::uint64_t surfaceBytes = 0;
     std::uint64_t pendingSerial = 0;
     std::uint64_t imports = 0;
     std::uint64_t allocations = 0;
@@ -1744,7 +1745,7 @@ std::shared_ptr<Texture> provedSampledLookup(const Context& context, SampledLook
         proof.pendingSerial = serial;
     }
     if (GuestMemory::CollectWrites(address, bytes) == 0 || !GuestMemory::UnchangedSince(address, bytes, proof.record.generation)) return nullptr;
-    RequireNoMultisampleTarget(address, bytes, "a texture read");
+    RequireNoMultisampleTarget(address, static_cast<std::size_t>(proof.surfaceBytes), "a texture read");
     if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->BoundKeptBytes();
     return texture;
 }
@@ -1819,7 +1820,7 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
     const auto& record = lookupLog().back();
     if (!MemoizableSampledLookup(record, *texture) || StorageTexture::PendingSerial() != pendingSerial || HostImportSetGeneration() != imports || GuestAllocations::GuestAllocationsGeneration_nid_postfix() != allocations || GuestMemory::UnwatchSerial() != unwatched || DepthSurfaceOverlaps(context.device, record.resource.baseAddress, record.bytes)) return texture;
     if (memo.proofs.size() >= SampledLookupMemoEntries) memo.proofs.clear();
-    memo.proofs.insert_or_assign(key, SampledLookupProof{texture, MakeTextureKey(context.device, words, components, depthCompare), record, pendingSerial, imports, allocations, unwatched});
+    memo.proofs.insert_or_assign(key, SampledLookupProof{texture, MakeTextureKey(context.device, words, components, depthCompare), record, SurfaceGuestBytes(record.resource), pendingSerial, imports, allocations, unwatched});
     return texture;
 }
 
@@ -8486,10 +8487,12 @@ void ShaderResources::resolveImageTables() {
                 const auto& log = lookupLog();
                 const auto* looked = log.empty() ? nullptr : &log.back();
                 if (looked != nullptr && !looked->clamped && looked->object == texture.get() && looked->source == nullptr && looked->generation != 0 && looked->keys == DccKeys::Uncompressed && sampled.resource.dccAddress == 0) {
-                    record(element) = ReusedTableElement{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), texture, sampled.resource, looked->bytes, firstLayer, false, {}};
-                    fresh.queries.push_back({sampled.resource.baseAddress, static_cast<std::size_t>(looked->bytes), looked->generation});
-                    fresh.ranges.emplace_back(sampled.resource.baseAddress, sampled.resource.baseAddress + looked->bytes);
-                    fresh.shareable &= looked->resource.baseAddress == sampled.resource.baseAddress;
+                    const bool ownAddress = looked->resource.baseAddress == sampled.resource.baseAddress;
+                    const auto checkedBytes = ownAddress ? looked->bytes : sampled.guestBytes;
+                    record(element) = ReusedTableElement{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), texture, sampled.resource, checkedBytes, firstLayer, false, {}};
+                    fresh.queries.push_back({sampled.resource.baseAddress, static_cast<std::size_t>(checkedBytes), looked->generation});
+                    fresh.ranges.emplace_back(sampled.resource.baseAddress, sampled.resource.baseAddress + checkedBytes);
+                    fresh.shareable &= ownAddress;
                 } else {
                     record(element) = ReusedTableElement{{}, {}, {}, 0, firstLayer, false, {}, true};
                     liveEntry = true;

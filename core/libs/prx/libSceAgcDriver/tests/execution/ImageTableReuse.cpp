@@ -54,6 +54,8 @@ constexpr std::uint32_t EntryLimit = 4;
 constexpr std::uint32_t Lanes = 64;
 constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t Type2D = 9;
+constexpr std::uint32_t Type2DArray = 13;
+constexpr std::uint32_t SecondSliceOfTwo = 1u | (1u << 16u);
 constexpr std::size_t TexturesOffset = 65536;
 constexpr std::size_t BlockBytes = TexturesOffset + 2 * 65536;
 constexpr std::size_t UnimportableBytes = BlockBytes - 256;
@@ -979,6 +981,20 @@ bool RunSharedTable(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     Fill(block, Mipped, 0.625f);
     Require(DispatchOnQueue(device, mipped, mippedRecord, FullTableCode) == secondLevel(), "image table reuse: a new queue sampled a base level from before a CPU write");
     Expect(before, 0, 1, "a tracked CPU write to a base level before a different queue samples the table");
+
+    constexpr std::uint32_t slicedRecord = 29;
+    constexpr std::uint32_t secondSlice = Mipped + 1u;
+    SetRecord(block, slicedRecord, Mipped);
+    auto* sliced = block.Table() + slicedRecord * (Stride / 4u) + 4u;
+    sliced[3] = (sliced[3] & 0x0fffffffu) | (Type2DArray << 28u);
+    sliced[4] = SecondSliceOfTwo;
+    const auto array = Compile(device, block, Srt.data(), Keys.data(), Records, FullTableCode);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(Dispatch(device, array, slicedRecord, Keys.data(), FullTableCode) == Row(block.Texels(secondSlice)), "image table reuse: a view of an array's second slice sampled the wrong texels");
+    Store(device, block, secondSlice);
+    std::vector<float> stored(Width);
+    for (std::uint32_t x = 0; x < Width; ++x) stored[x] = -4.0f - static_cast<float>(x);
+    Require(Dispatch(device, array, slicedRecord, Keys.data(), FullTableCode) == Row(stored.data()), "image table reuse: a view of an array's second slice kept the texels from before an image store into it");
     return true;
 }
 
