@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -41,6 +42,17 @@ constexpr int UserServiceAlreadyInitialized = static_cast<int>(0x80960003);
 constexpr std::int32_t InitialUser = 0x10000000;
 
 void Require(bool value) { if (!value) std::abort(); }
+
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
 
 void TestWithoutCache() {
     Require(sceHttpCacheTerm(1) == NotFound);
@@ -843,6 +855,13 @@ int main() {
         badUrlRequest.url = reinterpret_cast<const char*>(static_cast<std::uintptr_t>(0x10));
         errno = 71;
         Require(sceHttpCacheRetrieve(request, &badUrlRequest, &response, &next, &result) == InvalidValue && errno == 71);
+        Request nullUrlRequest{};
+        nullUrlRequest.method = 0;
+        result = 7;
+        errno = 71;
+        Require(Faults([&] { sceHttpCacheRetrieve(request, &nullUrlRequest, &response, &next, &result); }, "sceHttpCacheRetrieve"));
+        Require(errno == 71 && result == 7);
+        result = 0;
         Request goodRequest{};
         goodRequest.method = 0;
         goodRequest.url = "https://example.com/item";
