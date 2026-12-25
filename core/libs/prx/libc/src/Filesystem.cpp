@@ -48,6 +48,14 @@ extern "C" int GuestAccess_nid_no_patch(const char* path, int mode) {
     std::string copy;
     if (const int error = CopyGuestPath_nid_no_patch(path, copy)) { errno = error; return -1; }
     if (copy.empty()) { errno = 2; return -1; }
+    const bool randomDevice = copy == "/dev/random" || copy == "/dev/urandom";
+    if (randomDevice || copy == "/dev/null") {
+        constexpr int ExecuteAccess = 1;
+        constexpr int WriteAccess = 2;
+        if ((mode & ExecuteAccess) != 0) { errno = 13; return -1; }
+        if (randomDevice && (mode & WriteAccess) != 0) throw std::runtime_error("access: writing to " + copy + " is not implemented");
+        return 0;
+    }
     try {
         const auto resolved = ResolveArchivedPath_nid_no_patch(copy.c_str());
         if (AppArchiveOnly_nid_no_patch(resolved)) {

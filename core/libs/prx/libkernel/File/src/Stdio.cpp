@@ -1754,6 +1754,7 @@ int APS5_VABI lstat_nid_postfix(const char* path, FileStat* sb) {
     std::string copy;
     if (const int error = PathError(path, copy)) return PosixFailure(error);
     path = copy.c_str();
+    if (File::IsDevicePath(copy)) return stat_nid_postfix(path, sb);
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native, true, true)) return PosixFailure(error);
     FileStat result{};
@@ -1777,6 +1778,7 @@ int APS5_VABI sceKernelCheckReachability(const char* path) {
     if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return SceKernelError(error);
     if (copy.empty()) return SCE_KERNEL_ERROR_ENOENT;
     if (copy.size() > 255) return SCE_KERNEL_ERROR_ENAMETOOLONG;
+    if (File::IsDevicePath(copy)) return 0;
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(copy.c_str(), native, true, true)) return SceKernelError(error);
     if (AppArchiveOnly_nid_no_patch(native)) return 0;

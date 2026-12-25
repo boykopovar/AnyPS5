@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/File/include/NativeStat.hpp"
 
 #include <chrono>
@@ -16,7 +17,9 @@ extern FileStream* __stdoutp_nid_postfix;
 
 namespace {
 
+constexpr int GuestEacces = 13;
 constexpr int GuestEexist = 17;
+constexpr int GuestEfault = 14;
 constexpr char NullDevice[] = "/dev/null";
 
 void Require(bool value, int line) {
@@ -59,6 +62,24 @@ void Open() {
     Check(fopen_nid_postfix(NullDevice, "wx") == nullptr && *__error_nid_postfix() == GuestEexist);
 }
 
+void PathStatus() {
+    for (const char* path : {NullDevice, "/dev/random", "/dev/urandom"}) {
+        const int descriptor = sceKernelOpen(path, 0, 0);
+        FileStat opened{};
+        Check(descriptor >= 0 && sceKernelFstat(descriptor, &opened) == 0 && sceKernelClose(descriptor) == 0);
+        for (const auto status : {sceKernelStat, stat_nid_postfix, lstat_nid_postfix}) {
+            FileStat named{};
+            Check(status(path, &named) == 0 && named.st_mode == opened.st_mode && named.st_ino == opened.st_ino && named.st_size == 0);
+        }
+        Check(sceKernelStat(path, nullptr) == static_cast<int>(0x80020000u | GuestEfault));
+        Check(sceKernelCheckReachability(path) == 0);
+        Check(access_nid_postfix(path, 0) == 0 && access_nid_postfix(path, 4) == 0);
+        *__error_nid_postfix() = 0;
+        Check(access_nid_postfix(path, 1) == -1 && *__error_nid_postfix() == GuestEacces);
+    }
+    Check(access_nid_postfix(NullDevice, 6) == 0);
+}
+
 void Reopen() {
     for (const char* mode : {"r", "w", "a"}) {
         FileStream* const stream = fopen_nid_postfix("log.txt", "w");
@@ -85,6 +106,7 @@ int main() {
     std::filesystem::create_directories(root);
     std::filesystem::current_path(root);
     Open();
+    PathStatus();
     Reopen();
     Check(!std::filesystem::exists("dev"));
     std::filesystem::current_path(root.parent_path());
