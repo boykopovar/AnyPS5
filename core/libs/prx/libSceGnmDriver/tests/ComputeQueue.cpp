@@ -479,6 +479,32 @@ int Submit(const std::vector<std::uint32_t>& words) {
     return sceGnmSubmitCommandBuffers(1, &buffer, &bytes, nullptr, nullptr);
 }
 
+void TestGraphicsEvent() {
+    GuestBlock block;
+    auto& memory = block.Data();
+    KernelEqueue eq = 0;
+    Require(sceKernelCreateEqueue(&eq, "GnmDriver graphics event") == 0, "event queue creation failed");
+    int tag = 0;
+    Require(sceGnmAddEqEvent(eq, 0x40, &tag) == 0, "the graphics end-of-pipe event was not registered");
+    auto owner = EqueuePin_nid_postfix(eq);
+    std::array<KernelEvent, 2> events{};
+    const auto endOfPipe = [&](std::uint32_t interrupt, std::uint32_t value) {
+        Require(Submit({Type3(0x47, 5), 0x528u, Low(&memory.released), 0x20000000u | (interrupt << 24u) | High(&memory.released), value, 0u}) == 0, "Submit EVENT_WRITE_EOP failed");
+        AgcDriverWaitIdle_nid_postfix();
+        Require(memory.released == value, "EVENT_WRITE_EOP did not store its value");
+    };
+    endOfPipe(0, 51);
+    Require(owner->GetTriggeredEvents(events.data(), 2) == 0, "an EVENT_WRITE_EOP without an interrupt raised the graphics end-of-pipe event");
+    for (const std::uint32_t value : {52u, 53u}) {
+        endOfPipe(2, value);
+        Require(owner->GetTriggeredEvents(events.data(), 2) == 1 && events[0].ident == 0x40 && events[0].filter == -14 && events[0].udata == &tag && events[0].data == 0x40,
+            "an interrupting EVENT_WRITE_EOP did not raise the graphics end-of-pipe event with its id as data");
+    }
+    Require(sceGnmDeleteEqEvent(eq, 0x40) == 0, "the graphics end-of-pipe event was not deleted");
+    owner.reset();
+    Require(sceKernelDeleteEqueue(eq) == 0, "the event queue was not deleted");
+}
+
 void TestOrderedGdsWithGraphics() {
     GuestBlock block;
     auto& memory = block.Data();
@@ -650,6 +676,7 @@ int main(int argc, char** argv) {
         TestComputeEvents();
         TestComputeEventsOfEveryPipe();
         TestComputeEventAddedAgain();
+        TestGraphicsEvent();
         std::puts("GnmDriver compute queue tests passed");
         return 0;
     } catch (const std::exception& error) {

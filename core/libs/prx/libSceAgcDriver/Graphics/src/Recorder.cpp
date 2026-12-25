@@ -6474,8 +6474,9 @@ bool Recorder::Reap() {
 
 std::exception_ptr Recorder::ReapForSubmission() {
     Reap();
-    if (!GuestMemory::GpuMutex().HeldByThisThread() || Active() != this || !storageReclaimRequested) return nullptr;
+    if (!GuestMemory::GpuMutex().HeldByThisThread() || Active() != this) return nullptr;
     try {
+        if (!storageReclaimRequested && !StorageCacheOverCap(context)) return nullptr;
         storageReclaimRequested = ReclaimCompletedStorageImage(context, *this);
     } catch (...) {
         return std::current_exception();
