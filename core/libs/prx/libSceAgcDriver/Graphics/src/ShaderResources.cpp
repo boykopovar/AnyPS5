@@ -9496,10 +9496,14 @@ void ShaderResources::synchronizeGuestBuffers(std::span<const MovedBuffer> moved
             const auto address = override != moved.end() ? override->address : item.address;
             const auto bytes = override != moved.end() ? override->size : item.size;
             if (written) {
-                RequireNoResidentDepthRead_nid_no_patch(address, bytes, htileClear);
+                RequireNoResidentDepthRead_nid_no_patch(address, bytes, htileClear, true, DepthReadCause::Write);
                 RequireNoMultisampleColorTarget(address, bytes, "a shader buffer write");
             }
-            else SynchronizeMultisampleTargetRead_nid_no_patch(address, bytes);
+            else {
+                RequireNoResidentDepthRead_nid_no_patch(address, bytes, htileClear, true, DepthReadCause::Access);
+                PublishMultisampleColorUnderGpuRead_nid_no_patch(address, bytes);
+                RequireNoMultisampleColorTarget(address, bytes, "a shader buffer read");
+            }
         }
     }
 }
