@@ -57,17 +57,7 @@ void APS5_VABI _ZNSt8messagesIwE5_InitERKSt8_Locinfo_nid_postfix(void* self, con
     (void)locinfo;
 }
 
-int APS5_VABI _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceLibcPafMspaceMallocUsableSize_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -180,11 +170,6 @@ void APS5_VABI _malloc_thread_cleanup_nid_postfix(void) {
 
 void APS5_VABI _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEED1Ev_nid_postfix(void* self) {
     (void)self;
-}
-
-int APS5_VABI _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 void APS5_VABI _ZNSt8messagesIwED0Ev_nid_postfix(void* self) {

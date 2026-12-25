@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -134,6 +135,44 @@ void PutWideElement(GuestLocale::OutputIterator& out, std::uint16_t element) {
     }
 }
 
+void CreateWideMoneyFacet(GuestLocale::Facet** facet, const GuestLocale::FacetVtable* vtable, const char* function) {
+    if (facet != nullptr) {
+        GuestLocale::Facet* existing = nullptr;
+        if (!CopyIn(facet, existing)) throw std::invalid_argument(std::string(function) + ": unreadable facet pointer");
+        if (existing == nullptr) {
+            const GuestWriteScope facetWrite(facet, sizeof(*facet));
+            if (!facetWrite.ok) throw std::invalid_argument(std::string(function) + ": unwritable facet pointer");
+            struct FacetGuard {
+                void* ptr;
+                ~FacetGuard() noexcept {
+                    if (ptr != nullptr) {
+                        try {
+                            _ZdlPv_nid_postfix(ptr);
+                        } catch (...) {
+                        }
+                    }
+                }
+            } guard{_Znwm_nid_postfix(sizeof(GuestLocale::Facet))};
+            const GuestLocale::Facet value{vtable, 0, 0};
+            if (!CopyOut(guard.ptr, value)) throw std::invalid_argument(std::string(function) + ": unwritable facet object");
+            auto* object = static_cast<GuestLocale::Facet*>(guard.ptr);
+            if (!CopyOut(facet, object)) throw std::invalid_argument(std::string(function) + ": unwritable facet pointer");
+            guard.ptr = nullptr;
+        }
+    }
+}
+
+void ConstructWideMoneyFacet(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, const GuestLocale::FacetVtable* vtable, std::size_t refs, const char* function) {
+    if (self == nullptr) throw std::invalid_argument(std::string(function) + ": null object");
+    if (info == nullptr) throw std::invalid_argument(std::string(function) + ": null _Locinfo");
+    InitMoneyFacet(self, vtable, refs);
+}
+
+void ConstructDefaultWideMoneyPut(GuestLocale::Facet* self, std::size_t refs, const char* function) {
+    if (self == nullptr) throw std::invalid_argument(std::string(function) + ": null object");
+    InitMoneyFacet(self, &g_wideMoneyPutVtable.facet, refs);
+}
+
 }
 
 extern "C" {
@@ -177,30 +216,7 @@ void APS5_VABI _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2E
 }
 
 std::size_t APS5_VABI _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const*) {
-    if (facet != nullptr) {
-        GuestLocale::Facet* existing = nullptr;
-        if (!CopyIn(facet, existing)) throw std::invalid_argument("money_get<wchar_t>::_Getcat: unreadable facet pointer");
-        if (existing == nullptr) {
-            const GuestWriteScope facetWrite(facet, sizeof(*facet));
-            if (!facetWrite.ok) throw std::invalid_argument("money_get<wchar_t>::_Getcat: unwritable facet pointer");
-            struct FacetGuard {
-                void* ptr;
-                ~FacetGuard() noexcept {
-                    if (ptr != nullptr) {
-                        try {
-                            _ZdlPv_nid_postfix(ptr);
-                        } catch (...) {
-                        }
-                    }
-                }
-            } guard{_Znwm_nid_postfix(sizeof(GuestLocale::Facet))};
-            const GuestLocale::Facet value{&g_wideMoneyGetVtable.facet, 0, 0};
-            if (!CopyOut(guard.ptr, value)) throw std::invalid_argument("money_get<wchar_t>::_Getcat: unwritable facet object");
-            auto* object = static_cast<GuestLocale::Facet*>(guard.ptr);
-            if (!CopyOut(facet, object)) throw std::invalid_argument("money_get<wchar_t>::_Getcat: unwritable facet pointer");
-            guard.ptr = nullptr;
-        }
-    }
+    CreateWideMoneyFacet(facet, &g_wideMoneyGetVtable.facet, "money_get<wchar_t>::_Getcat");
     return MonetaryCategory;
 }
 
@@ -222,6 +238,40 @@ GuestLocale::OutputIterator APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIw
         for (std::size_t index = 0; index < size && !out.failed; ++index) PutWideElement(out, elements[index]);
         offset += size;
     }
+    return out;
+}
+
+void APS5_VABI _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs) {
+    ConstructWideMoneyFacet(self, info, &g_wideMoneyGetVtable.facet, refs, __func__);
+}
+
+void APS5_VABI _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs) {
+    ConstructWideMoneyFacet(self, info, &g_wideMoneyGetVtable.facet, refs, __func__);
+}
+
+void APS5_VABI _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs) {
+    _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_postfix(self, refs);
+}
+
+void APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs) {
+    ConstructWideMoneyFacet(self, info, &g_wideMoneyPutVtable.facet, refs, __func__);
+}
+
+void APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs) {
+    ConstructDefaultWideMoneyPut(self, refs, __func__);
+}
+
+void APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs) {
+    ConstructDefaultWideMoneyPut(self, refs, __func__);
+}
+
+std::size_t APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const*) {
+    CreateWideMoneyFacet(facet, &g_wideMoneyPutVtable.facet, "money_put<wchar_t>::_Getcat");
+    return MonetaryCategory;
+}
+
+GuestLocale::OutputIterator APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE4_RepES3_wm_nid_postfix(GuestLocale::OutputIterator out, std::uint16_t element, std::size_t count) {
+    for (std::size_t index = 0; index < count && !out.failed; ++index) PutWideElement(out, element);
     return out;
 }
 
