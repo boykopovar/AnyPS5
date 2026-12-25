@@ -918,6 +918,7 @@ struct VulkanDevice::State {
     bool narrowSubgroupClock = false;
     bool float64DenormPreserve = false;
     bool float16DenormPreserve = false;
+    bool coupledF16F64Denorms = false;
     bool float32FlushToZeroCandidate = false;
     bool float32FlushToZero = false;
     bool float32FlushComputeOnly = false;
@@ -966,6 +967,10 @@ struct VulkanDevice::State {
     bool pipelineLinkTimeOptimization = true;
     bool dynamicColorWriteMask = false;
     bool dynamicDepthBiasEnable = false;
+    bool depthBiasControl = false;
+    bool depthBiasForceUnorm = false;
+    bool depthBiasFloat = false;
+    bool depthBiasExact = false;
     bool imageViewMinLod = false;
     bool shaderResourceMinLod = false;
     bool shaderImageMinLod = false;
@@ -2583,6 +2588,21 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     }
     dynamicState2Features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
     dynamicState2Features.extendedDynamicState2 = VK_TRUE;
+    VkPhysicalDeviceDepthBiasControlFeaturesEXT depthBiasControlFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT};
+    if (hasExtension(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME) && std::getenv("APS5_NO_DEPTH_BIAS_CONTROL") == nullptr) {
+        VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &depthBiasControlFeatures};
+        state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
+        state->depthBiasControl = depthBiasControlFeatures.depthBiasControl == VK_TRUE;
+        state->depthBiasExact = state->depthBiasControl && depthBiasControlFeatures.depthBiasExact == VK_TRUE;
+        state->depthBiasForceUnorm = state->depthBiasExact && depthBiasControlFeatures.leastRepresentableValueForceUnormRepresentation == VK_TRUE && std::getenv("APS5_NO_DEPTH_BIAS_FORCE_UNORM") == nullptr;
+        state->depthBiasFloat = state->depthBiasControl && depthBiasControlFeatures.floatRepresentation == VK_TRUE;
+        if (state->depthBiasControl) deviceExtensions.push_back(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME);
+    }
+    depthBiasControlFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT};
+    depthBiasControlFeatures.depthBiasControl = VK_TRUE;
+    depthBiasControlFeatures.leastRepresentableValueForceUnormRepresentation = state->depthBiasForceUnorm ? VK_TRUE : VK_FALSE;
+    depthBiasControlFeatures.floatRepresentation = state->depthBiasFloat ? VK_TRUE : VK_FALSE;
+    depthBiasControlFeatures.depthBiasExact = state->depthBiasExact ? VK_TRUE : VK_FALSE;
     renderingFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR, nullptr, VK_TRUE};
     libraryFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT, &dynamicStateFeatures, VK_TRUE};
     dynamicStateFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT, &renderingFeatures, VK_TRUE};
@@ -2623,8 +2643,14 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     if (enabled.shaderInt16) state->capabilities.push_back(spv::CapabilityInt16);
     enabled.shaderFloat64 = available.shaderFloat64 && floatControls.shaderSignedZeroInfNanPreserveFloat64;
     if (enabled.shaderFloat64) state->capabilities.push_back(spv::CapabilityFloat64);
+    state->coupledF16F64Denorms = enabled.shaderFloat64 && floatControls.denormBehaviorIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_32_BIT_ONLY &&
+        floatControls.shaderDenormPreserveFloat16 == VK_TRUE && floatControls.shaderDenormPreserveFloat64 == VK_TRUE;
+    if (state->coupledF16F64Denorms) {
+        state->float16DenormPreserve = true;
+        std::fprintf(stderr, "[float-controls] f16 and f64 denormals share one mode on this device: DenormPreserve 16 and 64 are declared together\n");
+    }
     state->float64DenormPreserve = enabled.shaderFloat64 && floatControls.shaderDenormPreserveFloat64 == VK_TRUE &&
-        floatControls.denormBehaviorIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL;
+        (floatControls.denormBehaviorIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL || state->coupledF16F64Denorms);
     if (state->float64DenormPreserve && std::find(state->capabilities.begin(), state->capabilities.end(), static_cast<std::uint32_t>(spv::CapabilityDenormPreserve)) == state->capabilities.end()) state->capabilities.push_back(spv::CapabilityDenormPreserve);
     enabled.vertexPipelineStoresAndAtomics = VK_TRUE;
     enabled.fragmentStoresAndAtomics = VK_TRUE;
@@ -2838,6 +2864,10 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     if (state->dynamicDepthBiasEnable) {
         dynamicState2Features.pNext = const_cast<void*>(deviceInfo.pNext);
         deviceInfo.pNext = &dynamicState2Features;
+    }
+    if (state->depthBiasControl) {
+        depthBiasControlFeatures.pNext = const_cast<void*>(deviceInfo.pNext);
+        deviceInfo.pNext = &depthBiasControlFeatures;
     }
     if (state->maintenance8) {
         maintenance8Features.pNext = const_cast<void*>(deviceInfo.pNext);
@@ -5993,6 +6023,7 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.narrowSubgroupClock = state->narrowSubgroupClock;
     target.float64DenormPreserve = state->float64DenormPreserve;
     target.float16DenormPreserve = state->float16DenormPreserve;
+    target.coupledF16F64Denorms = state->coupledF16F64Denorms;
     target.spannedWaves = state->spannedWaves;
     target.spannedAnySubgroup = state->spannedAnySubgroup;
     target.bindlessImages = state->bindlessImages;
@@ -6202,6 +6233,10 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.pipelineLinkTimeOptimization = state->pipelineLinkTimeOptimization;
     context.dynamicColorWriteMask = state->dynamicColorWriteMask;
     context.dynamicDepthBiasEnable = state->dynamicDepthBiasEnable;
+    context.depthBiasControl = state->depthBiasControl;
+    context.depthBiasForceUnorm = state->depthBiasForceUnorm;
+    context.depthBiasFloat = state->depthBiasFloat;
+    context.depthBiasExact = state->depthBiasExact;
     context.memoryPolicy = state->memoryPolicy;
     context.provokingVertexModePerPipeline = state->provokingVertexModePerPipeline;
     context.drawIndirectCount = state->drawIndirectCount;
