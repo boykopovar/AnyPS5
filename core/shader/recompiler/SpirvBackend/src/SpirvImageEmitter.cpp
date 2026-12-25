@@ -2653,7 +2653,7 @@ void EmitPackedHorizontalGatherOp(SpirvValueEmitContext& ctx, const ImageEmitAcc
             state.module.AddFunction(spv::OpExtInst, u32, length, GlslStd450(state), GLSLstd450UMax, queried, ConstantU32(state, 1u));
             return length;
         };
-        const auto clampModes = state.module.SpecializationConstant(u32, PipelineSpecialization::PackedGatherClampBase + mem.sampler, PipelineSpecialization::PackedGatherClampToEdge);
+        const auto clampModes = state.program.Info().samplers.at(mem.sampler).table != NoTable ? ConstantU32(state, PipelineSpecialization::PackedGatherClampToEdge) : state.module.SpecializationConstant(u32, PipelineSpecialization::PackedGatherClampBase + mem.sampler, PipelineSpecialization::PackedGatherClampToEdge);
         const auto clampMode = [&](std::uint32_t axis) { return EmitAndConstant(state, Binary(state, spv::OpShiftRightLogical, u32, clampModes, ConstantU32(state, axis * 3u)), 7u); };
         const auto is = [&](std::uint32_t value, std::uint32_t literal) { return Binary(state, spv::OpIEqual, boolean, value, ConstantU32(state, literal)); };
         const auto either = [&](std::uint32_t lhs, std::uint32_t rhs) { return Binary(state, spv::OpLogicalOr, boolean, lhs, rhs); };
