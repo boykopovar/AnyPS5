@@ -2790,6 +2790,26 @@ static void RefusedWriterEdges(int writer, TWrite write, TRead read) {
     Require(close_nid_postfix(kq) == 0);
 }
 
+#ifdef _WIN32
+static void TruncatedReadWriterEdge() {
+    const int kq = kqueue_nid_postfix();
+    int pair[2];
+    Require(socketpair_nid_postfix(Unix, SequencedPacket, 0, pair) == 0 && fcntl_nid_postfix(pair[1], SetStatusFlags, NonBlocking) == 0);
+    Require(Apply(kq, Change(static_cast<std::uintptr_t>(pair[1]), EvfiltWrite, EvAdd | EvClear)) == 0);
+    ExpectEvents(kq, 1, "registering a writer of records");
+    const std::string record(3000, 'x');
+    while (send_nid_postfix(pair[1], record.data(), record.size(), 0) > 0) {}
+    Require(*__error_nid_postfix() == GuestEagain);
+    ExpectEvents(kq, 0, "a refused record with nobody reading");
+    char byte = 0;
+    Require(recv_nid_postfix(pair[0], &byte, 1, 0) == 1);
+    ExpectEvents(kq, 1, "a record read into one byte");
+    ExpectEvents(kq, 0, "no further record read");
+    Require(send_nid_postfix(pair[1], record.data(), record.size(), 0) == static_cast<std::int64_t>(record.size()));
+    Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0 && close_nid_postfix(kq) == 0);
+}
+#endif
+
 static void RefusedWriterEdges() {
     int pipe[2];
     Require(pipe_nid_postfix(pipe) == 0);
@@ -2802,6 +2822,7 @@ static void RefusedWriterEdges() {
     RefusedWriterEdges(pair[1], [&](const char* data, std::size_t size) { return send_nid_postfix(pair[1], data, size, 0); },
         [&](char* data, std::size_t size) { return recv_nid_postfix(pair[0], data, size, 0); });
     Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0);
+    TruncatedReadWriterEdge();
 #endif
 }
 

@@ -1996,7 +1996,10 @@ bool GuestSockets::MeasureTraffic(int descriptor, bool write, Traffic& traffic) 
     if (write) {
         traffic.refusedSends = socket->refusedSends.load();
         const auto peer = SequencedPair(*socket) ? socket->peer.lock() : nullptr;
-        if (peer) traffic.arrived = peer->arrivals.Taken();
+        if (peer) {
+            traffic.arrived = peer->arrivals.Taken();
+            traffic.unsizedReceives = peer->unsizedReceives.load();
+        }
         return true;
     }
     traffic.settled = socket->arrivals.Measure([&] {
