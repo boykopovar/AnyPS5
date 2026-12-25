@@ -1,6 +1,8 @@
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libSceNKWebKit/src/FrameHandle.hpp"
+#include "prx/libSceNKWebKit/src/PageLoader.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/include/MimeExports.hpp"
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
@@ -96,8 +98,9 @@ const void* APS5_VABI WKFrameGetWebArchive(const void* frame) {
 }
 
 void APS5_VABI WKFrameStopLoading(const void* frame) {
-    auto* f = const_cast<NKWebKit::Frame*>(NKWebKit::Cast<NKWebKit::Frame>(frame, __func__));
-    f->isStopped = true;
+    const auto* f = NKWebKit::Cast<NKWebKit::Frame>(frame, __func__);
+    const auto* page = static_cast<const NKWebKit::Page*>(f->page);
+    if (page && page->loader && NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V616) page->loader->StopLoading();
 }
 
 const void* APS5_VABI WKFrameGetCertificateInfo(const void* frameRef) {

@@ -815,6 +815,39 @@ void TestPolicy() {
         Require(Quoted(Owned(WKPageCopyPendingAPIRequestURL(scene.page)), nullptr) == "'H/a'");
     }
     {
+        Scene scene("stop the frame before the answer");
+        open(scene, wait);
+        scene.Turn();
+        scene.TakeEvents();
+        WKFrameStopLoading(WKPageGetMainFrame(scene.page));
+        scene.Turn();
+        WKFramePolicyListenerUse(scene.listener);
+        scene.Turn();
+        RequireEvents(scene, "");
+    }
+    {
+        Scene scene("stop the frame after use");
+        const void* frame = nullptr;
+        open(scene, [&frame](Scene& at) {
+            frame = WKRetain(WKPageGetMainFrame(at.page));
+            WKFramePolicyListenerUse(at.listener);
+            WKFrameStopLoading(frame);
+        });
+        scene.Turn();
+        RequireEvents(scene, std::string(kLoadCall) + "\npolicy\n. wSec dSec\nstart" + failed);
+        const Owned old(frame);
+        WKPageTerminate(scene.page);
+        scene.TakeEvents();
+        open(scene, [&old](Scene& at) {
+            WKFramePolicyListenerUse(at.listener);
+            WKFrameStopLoading(old.Get());
+        });
+        scene.Turn();
+        Require(scene.TakeEvents().ends_with("\nfinish\n. wTitle dTitle"));
+        WKPageClose(scene.page);
+        WKFrameStopLoading(old.Get());
+    }
+    {
         Scene scene("stop after use");
         open(scene, [](Scene& at) { WKFramePolicyListenerUse(at.listener); WKPageStopLoading(at.page); });
         scene.Turn();

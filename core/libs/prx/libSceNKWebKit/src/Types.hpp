@@ -526,7 +526,6 @@ public:
     Retained<CertificateInfo> certificateInfo;
     Retained<Data> mainResourceData;
     Retained<Data> webArchive;
-    bool isStopped = false;
     bool hasWebPage = false;
 };
 
