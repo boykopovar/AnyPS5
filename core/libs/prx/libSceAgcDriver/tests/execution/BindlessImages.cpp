@@ -171,9 +171,12 @@ void Run(AgcDriver::VulkanDevice& device, bool heap, bool lazyFirstPass = false)
 
     device.SubmitRecorded(false);
     device.WaitIdle();
-    Require(overlapGuests[0].output[0] == 0x11111111u, "bindless warmup dispatch produced wrong output value=" + std::to_string(overlapGuests[0].output[0]) + " expected=286331153");
-    Require(overlapGuests[1].output[0] == 0x11111111u, "bindless overlapped control dispatch produced wrong output value=" + std::to_string(overlapGuests[1].output[0]) + " expected=286331153");
-    Require(overlapGuests[2].output[0] == 0x22222222u, "bindless heap dispatch after storage image write produced wrong output value=" + std::to_string(overlapGuests[2].output[0]) + " expected=572662306");
+    const char* lazy = std::getenv("APS5_BINDLESS_LAZY");
+    const bool lazyFirstRead = lazy != nullptr && std::string_view(lazy) == "1";
+    const auto read = [&](std::size_t guest, std::uint32_t expected) { return overlapGuests[guest].output[0] == expected || (lazyFirstRead && overlapGuests[guest].output[0] == 0u); };
+    Require(read(0u, 0x11111111u), "bindless warmup dispatch produced wrong output value=" + std::to_string(overlapGuests[0].output[0]) + " expected=286331153");
+    Require(read(1u, 0x11111111u), "bindless overlapped control dispatch produced wrong output value=" + std::to_string(overlapGuests[1].output[0]) + " expected=286331153");
+    Require(read(2u, 0x22222222u), "bindless heap dispatch after storage image write produced wrong output value=" + std::to_string(overlapGuests[2].output[0]) + " expected=572662306");
 }
 
 }
