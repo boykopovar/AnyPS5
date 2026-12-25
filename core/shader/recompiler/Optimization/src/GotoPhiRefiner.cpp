@@ -2,6 +2,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <map>
+#include <optional>
+#include <ranges>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -155,9 +160,7 @@ public:
         }
         if (!hasCandidateBranch) return false;
 
-        BuildReversePostOrder(*programOrder.front(), hasDense ? static_cast<std::size_t>(maxDenseId) + 1u : 0u);
-        BuildGraphArrays();
-        ComputeDominators();
+        BuildGraph(hasDense ? static_cast<std::size_t>(maxDenseId) + 1u : 0u);
         if (!CollectFacts(maxDenseId, hasDense)) return false;
         BuildFactSets();
         m_reachWords = (m_nodes.size() + 63u) >> 6u;
@@ -194,7 +197,245 @@ public:
         return replaced;
     }
 
+    std::uint32_t RestrictDescriptors() {
+        if (!HasDescriptorPhi()) return 0u;
+        BuildGraph(0u);
+        return RestrictDescriptorPhis();
+    }
+
 private:
+    void BuildGraph(std::size_t initialDenseCap) {
+        if (!m_nodes.empty()) return;
+        BuildReversePostOrder(*m_program.BlockOrder().front(), initialDenseCap);
+        BuildGraphArrays();
+        ComputeDominators();
+    }
+
+    bool HasDescriptorPhi() const {
+        for (const IrBlock* block : m_program.BlockOrder()) {
+            if (block == nullptr) continue;
+            for (const IrValue* inst : block->Instructions()) {
+                if (inst->HasImmediate() || !DescriptorHandle(*inst)) continue;
+                for (std::size_t operand = 0; operand < inst->ArgumentCount(); ++operand) {
+                    if (inst->Argument(operand) != nullptr && inst->Argument(operand)->Resolve()->IsPhi()) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    enum class Lattice : std::uint8_t { Unknown, False, True, Over };
+
+    static bool DescriptorHandle(const IrValue& inst) {
+        const auto opcode = inst.Opcode();
+        return opcode == IrOpcode::GetImageResource || opcode == IrOpcode::GetSamplerResource || opcode == IrOpcode::GetBufferResource;
+    }
+
+    std::uint32_t RestrictDescriptorPhis() {
+        std::uint32_t replaced = 0;
+        for (std::size_t position = 0; position < m_nodes.size(); ++position) {
+            for (IrValue* inst : m_nodes[position].block->Instructions()) {
+                if (inst->HasImmediate() || !DescriptorHandle(*inst)) continue;
+                for (std::size_t operand = 0; operand < inst->ArgumentCount(); ++operand) {
+                    if (inst->Argument(operand) == nullptr) continue;
+                    IrValue* value = inst->Argument(operand)->Resolve();
+                    if (IrValue* restricted = value->HasImmediate() ? nullptr : Restricted(*value, static_cast<std::uint32_t>(position))) {
+                        inst->ReplaceArgument(operand, restricted);
+                        ++replaced;
+                    }
+                }
+            }
+        }
+        return replaced;
+    }
+
+    IrValue* Restricted(IrValue& value, std::uint32_t use) {
+        const auto undefined = UndefinedOpcode(value.Type());
+        const auto junction = value.IsPhi() && value.Parent() != nullptr ? IndexOf(value.Parent()) : None;
+        if (!undefined || junction == None || junction == use || !SpendFeasibilityWork(value.ArgumentCount())) return nullptr;
+        std::vector<bool> dead(value.ArgumentCount(), false);
+        bool changed = false;
+        for (std::size_t index = 0; index < value.ArgumentCount(); ++index) {
+            const auto* feasible = Feasible(junction, value.PhiBlock(index));
+            if (m_feasibilityWork == 0) return nullptr;
+            dead[index] = feasible != nullptr && !(*feasible)[use];
+            const IrValue* arm = value.Argument(index)->Resolve();
+            changed = changed || (dead[index] && (arm->HasImmediate() || arm->Opcode() != *undefined));
+        }
+        if (!changed || std::ranges::all_of(dead, std::identity{})) return nullptr;
+        const auto key = std::make_pair(static_cast<const IrValue*>(&value), dead);
+        if (const auto known = m_restrictedPhis.find(key); known != m_restrictedPhis.end()) return known->second;
+        IrValue& restricted = m_program.CreateValue(IrOpcode::Phi, value.Type());
+        for (std::size_t index = 0; index < value.ArgumentCount(); ++index) restricted.AddPhiOperand(value.PhiBlock(index), dead[index] ? Undefined(*undefined, value.Type()) : value.Argument(index));
+        value.Parent()->InsertInstructionBefore(nullptr, &restricted);
+        m_restrictedPhis.emplace(key, &restricted);
+        return &restricted;
+    }
+
+    bool SpendFeasibilityWork(std::size_t steps) {
+        if (steps > m_feasibilityWork) {
+            m_feasibilityWork = 0;
+            return false;
+        }
+        m_feasibilityWork -= steps;
+        return true;
+    }
+
+    const std::vector<bool>* Feasible(std::uint32_t junction, const IrBlock* entered) {
+        const auto key = std::make_pair(junction, entered);
+        if (const auto found = m_feasible.find(key); found != m_feasible.end()) return found->second.empty() ? nullptr : &found->second;
+        if (m_feasibilityWork == 0) return nullptr;
+        if (m_info.empty()) {
+            const auto& programOrder = m_program.BlockOrder();
+            const auto& info = m_program.Metadata().blockInfo;
+            for (std::size_t index = 0; programOrder.size() == info.size() && index < info.size(); ++index) {
+                m_info.emplace(programOrder[index], &info[index]);
+                m_byId.emplace(info[index].id, programOrder[index]);
+                if (info[index].terminator.loopHeader) m_loopMerges.insert(info[index].terminator.mergeBlock);
+            }
+        }
+        const IrBlock* start = m_nodes[junction].block;
+        if (!SpendFeasibilityWork(start->Instructions().size())) return nullptr;
+        const auto constantArm = [&](const IrValue* inst) {
+            if (inst->HasImmediate() || !inst->IsPhi() || inst->Type() != IrType::Bool) return false;
+            if (!SpendFeasibilityWork(inst->ArgumentCount())) return false;
+            const IrValue* arm = PhiIncoming(*inst, entered, 0u);
+            return arm != nullptr && arm->Resolve()->HasImmediate();
+        };
+        if (std::ranges::none_of(start->Instructions(), constantArm)) {
+            if (m_feasibilityWork != 0) m_feasible.try_emplace(key);
+            return nullptr;
+        }
+        if (!SpendFeasibilityWork(m_nodes.size())) return nullptr;
+        std::vector<bool> executable(m_nodes.size(), false);
+        std::set<std::pair<const IrBlock*, const IrBlock*>> edges;
+        std::unordered_map<const IrValue*, Lattice> state;
+        const auto lookup = [&](const IrValue* value) {
+            value = value->Resolve();
+            if (value->HasImmediate()) return value->Type() == IrType::Bool ? (value->ImmediateBool() ? Lattice::True : Lattice::False) : Lattice::Over;
+            const auto defined = value->Parent() != nullptr ? IndexOf(value->Parent()) : None;
+            if (defined == None || (defined != junction && Dominates(defined, junction))) return Lattice::Over;
+            const auto found = state.find(value);
+            return found == state.end() ? Lattice::Unknown : found->second;
+        };
+        const auto meet = [](Lattice left, Lattice right) {
+            if (left == Lattice::Unknown) return right;
+            if (right == Lattice::Unknown || left == right) return left;
+            return Lattice::Over;
+        };
+        const auto evaluate = [&](const IrValue& inst) {
+            if (inst.Type() != IrType::Bool) return Lattice::Over;
+            if (inst.IsPhi()) {
+                if (inst.Parent() == start) {
+                    for (std::size_t index = 0; index < inst.ArgumentCount(); ++index) {
+                        const IrValue* arm = inst.Argument(index)->Resolve();
+                        if (inst.PhiBlock(index) == entered) return arm->HasImmediate() ? (arm->ImmediateBool() ? Lattice::True : Lattice::False) : Lattice::Over;
+                    }
+                    return Lattice::Over;
+                }
+                Lattice result = Lattice::Unknown;
+                for (std::size_t index = 0; index < inst.ArgumentCount(); ++index) {
+                    if (edges.contains({inst.PhiBlock(index), inst.Parent()})) result = meet(result, lookup(inst.Argument(index)));
+                }
+                return result;
+            }
+            const auto argument = [&](std::size_t index) { return lookup(inst.Argument(index)); };
+            const auto known = [](Lattice value) { return value == Lattice::True || value == Lattice::False; };
+            switch (inst.Opcode()) {
+                case IrOpcode::LogicalNot: {
+                    const auto value = argument(0);
+                    return known(value) ? (value == Lattice::True ? Lattice::False : Lattice::True) : value;
+                }
+                case IrOpcode::LogicalAnd:
+                case IrOpcode::LogicalOr: {
+                    const auto absorbing = inst.Opcode() == IrOpcode::LogicalAnd ? Lattice::False : Lattice::True;
+                    const auto left = argument(0);
+                    const auto right = argument(1);
+                    if (left == absorbing || right == absorbing) return absorbing;
+                    if (left == Lattice::Unknown || right == Lattice::Unknown) return Lattice::Unknown;
+                    return known(left) && known(right) ? left : Lattice::Over;
+                }
+                case IrOpcode::LogicalXor: {
+                    const auto left = argument(0);
+                    const auto right = argument(1);
+                    if (left == Lattice::Unknown || right == Lattice::Unknown) return Lattice::Unknown;
+                    return known(left) && known(right) ? (left == right ? Lattice::False : Lattice::True) : Lattice::Over;
+                }
+                case IrOpcode::SelectU1: {
+                    const auto condition = argument(0);
+                    if (condition == Lattice::True) return argument(1);
+                    if (condition == Lattice::False) return argument(2);
+                    return condition == Lattice::Unknown ? Lattice::Unknown : meet(argument(1), argument(2));
+                }
+                default: return Lattice::Over;
+            }
+        };
+        const auto follow = [&](const IrBlock* from, const IrBlock* to, bool& changed) {
+            if (to == start || !edges.insert({from, to}).second) return;
+            changed = true;
+            if (const auto found = IndexOf(to); found != None) executable[found] = true;
+        };
+        executable[junction] = true;
+        for (bool changed = true; changed;) {
+            if (!SpendFeasibilityWork(m_nodes.size())) return nullptr;
+            changed = false;
+            for (std::size_t position = 0; position < m_nodes.size(); ++position) {
+                if (!executable[position]) continue;
+                const IrBlock* block = m_nodes[position].block;
+                if (!SpendFeasibilityWork(block->Successors().size())) return nullptr;
+                for (const IrValue* inst : block->Instructions()) {
+                    if (!SpendFeasibilityWork(1)) return nullptr;
+                    if (inst->HasImmediate() || inst->Type() != IrType::Bool) continue;
+                    if (!SpendFeasibilityWork(inst->ArgumentCount())) return nullptr;
+                    auto& current = state.try_emplace(inst, Lattice::Unknown).first->second;
+                    const auto next = meet(current, evaluate(*inst));
+                    if (next != current) {
+                        current = next;
+                        changed = true;
+                    }
+                }
+                const auto info = m_info.find(block);
+                const bool conditional = info != m_info.end() && info->second->terminator.kind == TerminatorKind::ConditionalBranch && info->second->condition != nullptr;
+                if (!conditional) {
+                    for (const IrBlock* successor : block->Successors()) follow(block, successor, changed);
+                    continue;
+                }
+                const auto condition = lookup(info->second->condition);
+                for (const auto& [target, taken] : {std::pair{info->second->terminator.trueBlock, Lattice::True}, std::pair{info->second->terminator.falseBlock, Lattice::False}}) {
+                    const auto successor = m_byId.find(target);
+                    if (successor == m_byId.end()) {
+                        for (const IrBlock* any : block->Successors()) follow(block, any, changed);
+                    } else if (condition == Lattice::Over || condition == taken || m_loopMerges.contains(target)) {
+                        follow(block, successor->second, changed);
+                    }
+                }
+            }
+        }
+        return &m_feasible.emplace(key, std::move(executable)).first->second;
+    }
+
+    static std::optional<IrOpcode> UndefinedOpcode(IrType type) {
+        switch (type) {
+            case IrType::U8: return IrOpcode::UndefU8;
+            case IrType::U16: return IrOpcode::UndefU16;
+            case IrType::U32: return IrOpcode::UndefU32;
+            case IrType::U64: return IrOpcode::UndefU64;
+            default: return std::nullopt;
+        }
+    }
+
+    IrValue* Undefined(IrOpcode opcode, IrType type) {
+        if (const auto found = m_undefined.find(opcode); found != m_undefined.end()) return found->second;
+        IrBlock* entry = m_program.BlockOrder().front();
+        IrValue& undefined = m_program.CreateValue(opcode, type);
+        auto& instructions = entry->Instructions();
+        const auto position = std::ranges::find_if(instructions, [](const IrValue* instruction) { return !instruction->IsPhi(); });
+        if (position == instructions.end()) entry->AppendInstruction(&undefined);
+        else entry->InsertInstructionBefore(*position, &undefined);
+        m_undefined.emplace(opcode, &undefined);
+        return &undefined;
+    }
+
     std::uint32_t IndexOf(const IrBlock* block) const {
         if (block == nullptr) return None;
         const auto bid = block->Id();
@@ -414,6 +655,7 @@ private:
         std::vector<IrBlock*> byIdDense(hasInfoDense ? static_cast<std::size_t>(maxInfoDenseId) + 1u : 0u, nullptr);
         std::unordered_map<std::uint32_t, IrBlock*> byIdOverflow;
         for (std::size_t index = 0; index < programOrder.size(); ++index) {
+            if (info[index].terminator.loopHeader) m_loopMerges.insert(info[index].terminator.mergeBlock);
             const auto iid = info[index].id;
             if (iid < byIdDense.size()) {
                 if (byIdDense[iid] == nullptr) byIdDense[iid] = programOrder[index];
@@ -434,7 +676,7 @@ private:
             if (!condition->IsPhi() || condition->Type() != IrType::Bool) continue;
             for (const auto& [target, value] : {std::pair{terminator.trueBlock, true}, std::pair{terminator.falseBlock, false}}) {
                 IrBlock* block = findById(target);
-                if (block == nullptr || block->Predecessors().size() != 1u || block->Predecessors().front() != programOrder[index]) continue;
+                if (block == nullptr || m_loopMerges.contains(target) || block->Predecessors().size() != 1u || block->Predecessors().front() != programOrder[index]) continue;
                 const std::uint32_t edge = IndexOf(block);
                 if (edge == None) continue;
                 anyFact = true;
@@ -621,6 +863,13 @@ private:
     std::vector<std::uint32_t> m_reliedArena;
     std::unordered_map<RefinedKey, std::size_t, RefinedKeyHash> m_refined;
     std::unordered_map<RestrictedKey, std::size_t, RestrictedKeyHash> m_restricted;
+    std::map<std::pair<std::uint32_t, const IrBlock*>, std::vector<bool>> m_feasible;
+    std::size_t m_feasibilityWork = std::size_t{1} << 20u;
+    std::map<std::pair<const IrValue*, std::vector<bool>>, IrValue*> m_restrictedPhis;
+    std::unordered_map<const IrBlock*, const BlockInfo*> m_info;
+    std::unordered_map<std::uint32_t, IrBlock*> m_byId;
+    std::set<std::uint32_t> m_loopMerges;
+    std::map<IrOpcode, IrValue*> m_undefined;
 };
 
 }
@@ -628,12 +877,14 @@ private:
 GotoPhiRefinementStats GotoPhiRefiner::Refine(IrProgram& program) const {
     GotoPhiRefinementStats stats;
     Refinement refinement(program);
-    if (!refinement.Init()) return stats;
-    for (std::size_t round = 0; round < MaxRefinementRounds; ++round) {
-        const std::uint32_t replaced = refinement.RunRound(round > 0u);
-        if (replaced == 0u) break;
-        stats.replacedOperands += replaced;
+    if (refinement.Init()) {
+        for (std::size_t round = 0; round < MaxRefinementRounds; ++round) {
+            const std::uint32_t replaced = refinement.RunRound(round > 0u);
+            if (replaced == 0u) break;
+            stats.replacedOperands += replaced;
+        }
     }
+    stats.replacedOperands += refinement.RestrictDescriptors();
     return stats;
 }
 
