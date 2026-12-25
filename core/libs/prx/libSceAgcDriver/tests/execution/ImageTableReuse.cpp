@@ -874,6 +874,7 @@ bool RunMultisampleColorRefusal(AgcDriver::VulkanDevice& device, const GuestBloc
         device.WaitIdle();
     };
     ExpectLive(device, block, result, "before a multisample target took it");
+    AgcDriver::Graphics::PrepareMultisampleTargetForDraw_nid_no_patch(context, target);
     draw();
     const auto fill = std::bit_cast<std::uint32_t>(FilledDepth);
     Require(AgcDriver::Graphics::MultisampledColorFillAbsorbs(address, MultisamplePlaneBytes, fill), "image table reuse: the multisample target over an entry did not take a fill of its memory");
