@@ -688,7 +688,7 @@ static NKWebKit::WtfAbi::TextStream& DumpRegionToStream(NKWebKit::WtfAbi::TextSt
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 
     int indent = 0;
-    unsigned char* const indentPtr = reinterpret_cast<unsigned char*>(stream) + offsetof(NKWebKit::WtfAbi::TextStream, indent);
+    unsigned char* const indentPtr = reinterpret_cast<unsigned char*>(&NKWebKit::WtfAbi::Indent(*stream));
     if (!GuestCopyIn_nid_no_patch(&indent, indentPtr, sizeof(indent)))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 

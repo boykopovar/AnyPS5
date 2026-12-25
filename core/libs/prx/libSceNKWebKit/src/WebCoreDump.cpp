@@ -147,16 +147,16 @@ TextStream& Double(TextStream& stream, double value) {
 }
 
 bool HasFlag(const TextStream& stream, unsigned flag) {
-    return (stream.formattingFlags & flag) != 0;
+    return (NKWebKit::WtfAbi::FormattingFlags(stream) & flag) != 0;
 }
 
 TextStream& RespectingIntegers(TextStream& stream, double value) {
     struct Restore {
         TextStream& stream;
         unsigned flags;
-        ~Restore() { stream.formattingFlags = flags; }
-    } restore{stream, stream.formattingFlags};
-    stream.formattingFlags |= NumberRespectingIntegers;
+        ~Restore() { NKWebKit::WtfAbi::SetFormattingFlags(stream, flags); }
+    } restore{stream, NKWebKit::WtfAbi::FormattingFlags(stream)};
+    NKWebKit::WtfAbi::SetFormattingFlags(stream, restore.flags | NumberRespectingIntegers);
     return Double(stream, value);
 }
 
@@ -572,8 +572,8 @@ NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_15
 NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_20TransformationMatrixE(TextStream& stream, const WebCore::TransformationMatrix& value) {
     struct IndentScope {
         TextStream& stream;
-        explicit IndentScope(TextStream& s) : stream(s) { ++stream.indent; }
-        ~IndentScope() { --stream.indent; }
+        explicit IndentScope(TextStream& s) : stream(s) { ++NKWebKit::WtfAbi::Indent(stream); }
+        ~IndentScope() { --NKWebKit::WtfAbi::Indent(stream); }
     } scope{stream};
     Text(stream, "\n");
     for (int row = 0; row < 4; ++row) {
