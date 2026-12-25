@@ -266,6 +266,11 @@ void APS5_VABI WKPageLoadPlainTextStringWithUserData(const void* pageRef, const 
     LoadString(pageRef, plainTextStringRef, "text/plain", "about:blank", __func__);
 }
 
+void APS5_VABI WKPageSetPageDiagnosticLoggingClient(const void* pageRef, const WKPageClientBase* client) {
+    auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, __func__);
+    loader.SetDiagnosticLoggingClient(NKWebKit::ReadClient<WKPageDiagnosticLoggingClientV1, WKPageDiagnosticLoggingClientV0>(client, __func__));
+}
+
 void APS5_VABI WKPageSetPageLoaderClient(const void* pageRef, const WKPageClientBase* client) {
     auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, __func__);
     const auto loaderClient = NKWebKit::ReadClient<WKPageLoaderClientV6, WKPageLoaderClientV0, WKPageLoaderClientV1, WKPageLoaderClientV2, WKPageLoaderClientV3, WKPageLoaderClientV4, WKPageLoaderClientV5>(client, __func__);

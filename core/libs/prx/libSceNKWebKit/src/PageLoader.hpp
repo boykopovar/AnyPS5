@@ -66,6 +66,7 @@
 #include "prx/libSceNKWebKit/src/PageLoadState.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -74,6 +75,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace NKWebKit {
@@ -162,6 +164,7 @@ public:
     void SetStateClient(const WKPageStateClientV0& client) { pageLoadState.SetClient(client); }
     void SetNavigationClient(const WKPageNavigationClientV3& client) { navigationClient = client; }
     void SetLoaderClient(const WKPageLoaderClientV6& client) { loaderClient = client; }
+    void SetDiagnosticLoggingClient(const WKPageDiagnosticLoggingClientV1& client) { diagnosticLoggingClient = client; }
     void SetPolicyClient(const WKPagePolicyClientV2& client) { policyClient = client; }
 
 private:
@@ -209,6 +212,9 @@ private:
     void didReachLayoutMilestone();
     void didFinishLoad(const Load& load);
     void didPresent();
+    void logDiagnosticMessage(std::u16string_view message, std::u16string_view description);
+    void reportPageLoadResult(bool cancelled);
+    void requireNoWebPageDiagnostics() const;
     void didNavigateWithNavigationData(const Load& load);
     void didUpdateHistoryTitle(const Load& load);
     void didReceiveTitle(const std::u16string& title);
@@ -225,6 +231,8 @@ private:
     WKPageNavigationClientV3 navigationClient{};
     std::optional<WKPageLoaderClientV6> loaderClient;
     std::optional<WKPagePolicyClientV2> policyClient;
+    WKPageDiagnosticLoggingClientV1 diagnosticLoggingClient{};
+    std::optional<std::chrono::steady_clock::time_point> pageLoadStart;
     std::shared_ptr<WebProcess> process;
     bool isAttachedToProcess = false;
     bool isWebPageClosed = false;

@@ -207,6 +207,19 @@ struct WKPageLoaderClientV6 : WKPageLoaderClientV5 {
     WKPageUnusedCallback navigationGestureDidEnd;
 };
 
+using WKPageLogDiagnosticMessageCallback = void (APS5_VABI*)(const void* page, const void* message, const void* description, const void* clientInfo);
+
+struct WKPageDiagnosticLoggingClientV0 {
+    WKPageClientBase base;
+    WKPageLogDiagnosticMessageCallback logDiagnosticMessage;
+    WKPageUnusedCallback logDiagnosticMessageWithResult;
+    WKPageUnusedCallback logDiagnosticMessageWithValue;
+};
+
+struct WKPageDiagnosticLoggingClientV1 : WKPageDiagnosticLoggingClientV0 {
+    WKPageUnusedCallback logDiagnosticMessageWithEnhancedPrivacy;
+};
+
 struct WKPagePolicyClientV0 {
     WKPageClientBase base;
     WKPageNavigationPolicyCallbackV0 decidePolicyForNavigationAction_deprecatedForUseWithV0;
@@ -279,6 +292,7 @@ void APS5_VABI WKPageLoadHTMLString(const void* pageRef, const void* htmlStringR
 void APS5_VABI WKPageLoadHTMLStringWithUserData(const void* pageRef, const void* htmlStringRef, const void* baseURLRef, const void* userDataRef);
 void APS5_VABI WKPageLoadPlainTextString(const void* pageRef, const void* plainTextStringRef);
 void APS5_VABI WKPageLoadPlainTextStringWithUserData(const void* pageRef, const void* plainTextStringRef, const void* userDataRef);
+void APS5_VABI WKPageSetPageDiagnosticLoggingClient(const void* pageRef, const WKPageClientBase* client);
 void APS5_VABI WKPageSetPageLoaderClient(const void* pageRef, const WKPageClientBase* client);
 void APS5_VABI WKPageSetPageNavigationClient(const void* pageRef, const WKPageClientBase* client);
 void APS5_VABI WKPageSetPagePolicyClient(const void* pageRef, const WKPageClientBase* client);

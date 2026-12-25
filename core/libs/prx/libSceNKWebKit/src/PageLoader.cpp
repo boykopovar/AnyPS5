@@ -287,6 +287,7 @@
 #include "prx/libSceNKWebKit/src/DocumentReader.hpp"
 #include "prx/libSceNKWebKit/src/NavigationData.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/Preferences.hpp"
 #include "prx/libSceNKWebKit/src/RunLoop.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 #include "prx/libc/include/General.hpp"
@@ -584,6 +585,7 @@ void PageLoader::FocusMainFrame() {
 void PageLoader::Close() {
     if (page.isClosed) return;
     page.isClosed = true;
+    reportPageLoadResult(true);
     page.inspector->page = nullptr;
     if (page.backForwardList) static_cast<BackForwardList&>(*page.backForwardList).Detach();
     disconnectFrame();
@@ -592,6 +594,7 @@ void PageLoader::Close() {
     loaderClient.reset();
     navigationClient = {};
     policyClient.reset();
+    diagnosticLoggingClient = {};
     page.focusedFrame = nullptr;
     const std::size_t shutdownPreventingScope = ProgramWebKitVersion() == WebKitVersion::V610 ? 0 : 1;
     process->shutdownPreventingScopes += shutdownPreventingScope;
@@ -940,6 +943,8 @@ void PageLoader::didStartProvisionalLoad(const Load& load) {
     const PageLoadState::Transaction transaction(pageLoadState);
     pageLoadState.ClearPendingAPIRequest();
     NoteSite(*process, ParseURL(load->url));
+    reportPageLoadResult(true);
+    pageLoadStart = std::chrono::steady_clock::now();
     pageLoadState.DidStartProvisionalLoad(load->url, load->unreachableURL);
     const auto frame = page.mainFrame;
     SetUnreachableURL(*frame, UnreachableURLOf(*load));
@@ -953,6 +958,7 @@ void PageLoader::didStartProvisionalLoad(const Load& load) {
 
 void PageLoader::didFailProvisionalLoad(const Load& load) {
     const PageLoadState::Transaction transaction(pageLoadState);
+    reportPageLoadResult(true);
     pageLoadState.DidFailProvisionalLoad();
     const auto frame = page.mainFrame;
     frame->loadState = kFrameFinished;
@@ -1008,6 +1014,7 @@ void PageLoader::didFinishLoad(const Load& load) {
     const auto tellClient = [&] {
         if (loaderClient) callLoaderClient(&WKPageLoaderClientV0::didFinishLoadForFrame, frame);
         else callNavigationClient(&WKPageNavigationClientV0::didFinishNavigation, load);
+        reportPageLoadResult(false);
         isLoadingAlternateHTMLForFailedLoad = false;
     };
     const bool tellsClientInTransaction = ProgramWebKitVersion() == WebKitVersion::V610;
@@ -1019,6 +1026,32 @@ void PageLoader::didFinishLoad(const Load& load) {
         if (tellsClientInTransaction) tellClient();
     }
     if (!tellsClientInTransaction) tellClient();
+}
+
+void PageLoader::logDiagnosticMessage(std::u16string_view message, std::u16string_view description) {
+    const auto client = diagnosticLoggingClient;
+    if (!client.logDiagnosticMessage) return;
+    const auto messageRef = Make<String>(std::u16string(message));
+    const auto descriptionRef = Make<String>(std::u16string(description));
+    client.logDiagnosticMessage(&page, messageRef.Get(), descriptionRef.Get(), client.base.clientInfo);
+}
+
+void PageLoader::reportPageLoadResult(bool cancelled) {
+    if (!pageLoadStart) return;
+    const auto pageLoadTime = std::chrono::steady_clock::now() - *std::exchange(pageLoadStart, std::nullopt);
+    const auto* description = pageLoadTime < std::chrono::seconds(2) ? cancelled ? u"canceledLessThan2Seconds" : u"succeededLessThan2Seconds"
+        : pageLoadTime < std::chrono::seconds(5) ? cancelled ? u"canceledLessThan5Seconds" : u"succeededLessThan5Seconds"
+        : pageLoadTime < std::chrono::seconds(20) ? cancelled ? u"canceledLessThan20Seconds" : u"succeededLessThan20Seconds"
+        : cancelled ? u"canceledMoreThan20Seconds" : u"succeededMoreThan20Seconds";
+    logDiagnosticMessage(u"telemetryPageLoad", description);
+    logDiagnosticMessage(u"telemetryPageLoad", u"occurred");
+}
+
+void PageLoader::requireNoWebPageDiagnostics() const {
+    const auto& client = diagnosticLoggingClient;
+    const bool listens = client.logDiagnosticMessage || client.logDiagnosticMessageWithResult || client.logDiagnosticMessageWithEnhancedPrivacy;
+    if (listens && static_cast<const Preferences&>(*page.preferences).GetBool(u"DiagnosticLoggingEnabled"))
+        NotImplemented_nid_no_patch("WKPageDiagnosticLoggingClient: messages of the web process");
 }
 
 void PageLoader::didNavigateWithNavigationData(const Load& load) {
@@ -1048,6 +1081,7 @@ void PageLoader::didReceiveTitle(const std::u16string& title) {
 }
 
 void PageLoader::webPageLoadData(const Load& load) {
+    requireNoWebPageDiagnostics();
     if (documentLoad && load->url.find('#') != std::string::npos && WithoutFragment(load->url) == WithoutFragment(documentLoad->url))
         NotImplemented_nid_no_patch("NKWebKit page load: a fragment of the address the page shows");
     load->reloadsCurrentItem = currentItem && (load->url == currentItem->url || load->url == currentItem->originalURL);

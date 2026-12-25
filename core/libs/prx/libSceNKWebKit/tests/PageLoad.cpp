@@ -7,6 +7,7 @@
 #include "tests/ProcessParametersFixture.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -17,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1645,6 +1647,86 @@ void TestContentQueries() {
     }
 }
 
+void APS5_VABI LogMessage(const void* page, const void* message, const void* description, const void* clientInfo) {
+    auto& scene = SceneOf(clientInfo);
+    Require(page == scene.page);
+    scene.Add("log " + Quoted(Owned(WKRetain(message))) + " " + Quoted(Owned(WKRetain(description))));
+}
+
+void ListenToDiagnostics(Scene& scene, int version) {
+    const WKPageDiagnosticLoggingClientV1 client{{{version, &scene}, &LogMessage, &Unused, &Unused}, &Unused};
+    WKPageSetPageDiagnosticLoggingClient(scene.page, &client.base);
+}
+
+void TestDiagnosticLogging() {
+    const std::string finished = "\nlog 'telemetryPageLoad' 'succeededLessThan2Seconds'\nlog 'telemetryPageLoad' 'occurred'";
+    const std::string cancelled = "\nlog 'telemetryPageLoad' 'canceledLessThan2Seconds'\nlog 'telemetryPageLoad' 'occurred'";
+    Scene scene("diagnostic logging");
+    ListenToDiagnostics(scene, 1);
+    scene.Load("<title>One</title>");
+    scene.Turn();
+    RequireEvents(scene, kLoadCall + std::string(kLoad).insert(std::string_view(kLoad).find("\n. wTitle"), finished));
+
+    const auto logsOf = [](const std::string& events) {
+        std::string logs;
+        for (auto start = events.find("\nlog"); start != std::string::npos; start = events.find("\nlog", start + 1))
+            logs += events.substr(start, events.find('\n', start + 1) - start);
+        return logs;
+    };
+    ListenToDiagnostics(scene, 0);
+    scene.hooks[Commit] = [](Scene& target) { target.Load("<p>two"); };
+    scene.Load("<p>one");
+    scene.Turn();
+    Require(logsOf(scene.TakeEvents()) == finished + finished);
+    scene.hooks[Start] = [](Scene& target) { WKPageStopLoading(target.page); };
+    scene.Load("<p>one");
+    scene.Turn();
+    Require(logsOf(scene.TakeEvents()) == finished);
+    ListenToAlternateNavigation(scene);
+    LoadAlternate(scene, "<p>one", nullptr, "https://gone.test/x");
+    LoadAlternate(scene, "<p>two", nullptr, "https://gone.test/x");
+    scene.Turn();
+    const auto alternateEvents = scene.TakeEvents();
+    Require(alternateEvents.find(cancelled) < alternateEvents.find("\nfail"));
+    Require(logsOf(alternateEvents) == cancelled + finished);
+    scene.ListenToNavigation();
+
+    ListenToDiagnostics(scene, 2);
+    scene.Load("<p>one");
+    scene.Turn();
+    Require(logsOf(scene.TakeEvents()).empty());
+    ListenToDiagnostics(scene, 1);
+    WKPageSetPageDiagnosticLoggingClient(scene.page, nullptr);
+    scene.Load("<p>one");
+    scene.Turn();
+    Require(logsOf(scene.TakeEvents()).empty());
+
+    ListenToDiagnostics(scene, 1);
+    scene.hooks[Commit] = [](Scene& target) { WKPageTerminate(target.page); };
+    scene.Load("<p>one");
+    scene.Turn();
+    Require(logsOf(scene.TakeEvents()).empty());
+    scene.Load("<p>two");
+    scene.Turn();
+    Require(logsOf(scene.TakeEvents()) == cancelled + finished);
+
+    scene.hooks[Start] = [](Scene&) { std::this_thread::sleep_for(std::chrono::milliseconds(2100)); };
+    scene.Load("<p>one");
+    scene.Turn();
+    Require(logsOf(scene.TakeEvents()) == "\nlog 'telemetryPageLoad' 'succeededLessThan5Seconds'\nlog 'telemetryPageLoad' 'occurred'");
+
+    scene.hooks[Commit] = [](Scene& target) { WKPageClose(target.page); };
+    scene.Load("<p>one");
+    scene.Turn();
+    Require(logsOf(scene.TakeEvents()) == cancelled);
+
+    Scene web("diagnostic logging of the web process");
+    ListenToDiagnostics(web, 1);
+    WKPreferencesSetDiagnosticLoggingEnabled(WKPageGroupGetPreferences(WKPageGetPageGroup(web.page)), true);
+    web.Load("<p>one");
+    Require(Stopped([&] { web.Turn(); }) == "WKPageDiagnosticLoggingClient: messages of the web process not implemented");
+}
+
 struct Presentation {
     Scene& scene;
     std::string name;
@@ -3047,6 +3129,7 @@ int main() {
     TestRelatedPages();
     TestContentQueries();
     TestReleaseWithOpenQuestions();
+    TestDiagnosticLogging();
     TestPresentation();
     TestFrameHandles();
     TestTerminate();
