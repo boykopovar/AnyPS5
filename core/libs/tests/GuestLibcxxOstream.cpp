@@ -360,6 +360,15 @@ void TestWrite() {
     Write(&stream, "x", 0);
     Require(buffer.xsputnCalls == 1);
 
+    Buffer wideBuffer;
+    InitBuffer(wideBuffer);
+    wideBuffer.accepted = 1;
+    WideStream wide;
+    InitStream(wide, &wideBuffer);
+    const char16_t text[] = u"hi";
+    Require(_ZNSt3__113basic_ostreamIwNS_11char_traitsIwEEE5writeEPKwl_nid_postfix(&wide, text, 2) == &wide);
+    Require(wideBuffer.xsputnCalls == 1 && std::memcmp(wideBuffer.sent, text, 1) == 0 && wide.ios.base.state == BadBit);
+
     buffer.accepted = 2;
     Write(&stream, "world", 5);
     Require(buffer.xsputnCalls == 2 && buffer.sentCount == 7 && stream.ios.base.state == BadBit);

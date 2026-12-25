@@ -635,6 +635,22 @@ auto UnsignedInOctOrHex(TValue value) {
     };
 }
 
+void* WriteCharacters(void* self, const void* data, std::int64_t count) {
+    auto* const ios = IosOf(self);
+    try {
+        if (Prefix(ios) && count != 0) {
+            auto* const buffer = BufferOf(ios);
+            if (Virtual(buffer, &StreambufVtable::xsputn)(buffer, static_cast<const char*>(data), count) != count) SetState(ios, BadBit);
+        }
+        Suffix(ios);
+    } catch (const InaccessibleObject&) {
+        throw;
+    } catch (...) {
+        SetBadBitAndConsiderRethrow(ios);
+    }
+    return self;
+}
+
 }
 
 extern "C" GuestLocale::LibcxxFacet* LibcxxNumPutFacet_nid_no_patch() {
@@ -688,19 +704,11 @@ void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE3putEc_nid_postfi
 }
 
 void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE5writeEPKcl_nid_postfix(void* self, const char* data, std::int64_t count) {
-    auto* const ios = IosOf(self);
-    try {
-        if (Prefix(ios) && count != 0) {
-            auto* const buffer = BufferOf(ios);
-            if (Virtual(buffer, &StreambufVtable::xsputn)(buffer, data, count) != count) SetState(ios, BadBit);
-        }
-        Suffix(ios);
-    } catch (const InaccessibleObject&) {
-        throw;
-    } catch (...) {
-        SetBadBitAndConsiderRethrow(ios);
-    }
-    return self;
+    return WriteCharacters(self, data, count);
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIwNS_11char_traitsIwEEE5writeEPKwl_nid_postfix(void* self, const char16_t* data, std::int64_t count) {
+    return WriteCharacters(self, data, count);
 }
 
 void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE5flushEv_nid_postfix(void* self) {
@@ -715,6 +723,10 @@ void APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED2Ev_nid_postfix(v
 
 void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEb_nid_postfix(void* self, bool value) {
     return Insert(self, &NumPutVtable::putBool, Unchanged(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEPKv_nid_postfix(void* self, const void* value) {
+    return Insert(self, &NumPutVtable::putPointer, Unchanged(value));
 }
 
 void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEs_nid_postfix(void* self, short value) {
