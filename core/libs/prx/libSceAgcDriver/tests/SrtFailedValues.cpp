@@ -40,7 +40,7 @@ bool ReadWord(void* context, std::uint64_t address, std::uint32_t* value) {
     return true;
 }
 
-bool Accessible(void* context, std::uint64_t, std::size_t) {
+bool Accessible(void* context, std::uint64_t, std::uint64_t) {
     auto& guest = *static_cast<Guest*>(context);
     ++guest.probes;
     return guest.mapped;
