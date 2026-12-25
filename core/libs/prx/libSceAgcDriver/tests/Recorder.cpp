@@ -666,17 +666,6 @@ public:
                 address.pNext = &robustness;
             }
             if (pushDescriptors) extensionsEnabled.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
-            VkPhysicalDeviceTimelineSemaphoreFeaturesKHR timelineFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR};
-            if (enableTimeline && hasExtension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) {
-                VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &timelineFeatures};
-                function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(context.physical, &features);
-                if (timelineFeatures.timelineSemaphore == VK_TRUE) {
-                    timelineFeatures.pNext = address.pNext;
-                    address.pNext = &timelineFeatures;
-                    extensionsEnabled.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
-                    timelineEnabled = true;
-                }
-            }
             VkDeviceCreateInfo device{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &address};
             const std::array<VkDeviceQueueCreateInfo, 2> queueInfos{queue, settle};
             device.queueCreateInfoCount = settleFamily != noSettleFamily && settleFamily != family ? 2 : 1;
@@ -722,7 +711,6 @@ public:
     bool PushDescriptors() const { return pushDescriptors; }
     void UsePushDescriptors() { context.pushDescriptors = pushDescriptors; }
     const Context& GetContext() const { return context; }
-    bool TimelineEnabled() const { return timelineEnabled; }
     bool Graphics() const { return graphics; }
     bool TimelineSemaphores() const { return timelineSemaphores; }
     bool Timestamps() const {
@@ -789,7 +777,6 @@ private:
     bool nullDescriptors = false;
     bool memoryBudget = false;
     bool pushDescriptors = false;
-    bool timelineEnabled = false;
     bool timelineSemaphores = false;
 };
 
@@ -881,7 +868,7 @@ bool asyncTimelineReturnTests() {
         return false;
     }
     Device& device = *created;
-    if (!device.TimelineEnabled()) {
+    if (!device.TimelineSemaphores()) {
         std::puts("async timeline return test skipped: timeline semaphores are unavailable");
         return false;
     }
