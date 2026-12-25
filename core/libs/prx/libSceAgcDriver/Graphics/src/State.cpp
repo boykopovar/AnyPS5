@@ -2271,6 +2271,10 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 requiredBlendConstants[channel] = value;
                 requiredBlendMask |= 1u << channel;
             };
+            const auto recordBlendRegister = [&](std::uint32_t channel, std::uint32_t component) {
+                if (color.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10) color.mergeBlendConstants[channel] = read(cx, 0x105 + component);
+                else recordBlendConstant(channel, readFloat(cx, 0x105 + component));
+            };
             if (reversed) {
                 const auto translated = translateReversedBlendWith(blend, mapping, color.format, opaqueDestination, [&](std::uint32_t component) { return readFloat(cx, 0x105 + component); });
                 state.srcColorBlendFactor = translated.blend.srcColorBlendFactor;
@@ -2307,14 +2311,14 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 const auto factorsCount = [](VkBlendOp op) { return op != VK_BLEND_OP_MIN && op != VK_BLEND_OP_MAX; };
                 const bool colorReadsAlpha = (state.colorWriteMask & 7u) != 0 && factorsCount(state.colorBlendOp) && (constantAlpha(state.srcColorBlendFactor) || constantAlpha(state.dstColorBlendFactor));
                 const bool alphaReadsAlpha = (state.colorWriteMask & 8u) != 0 && factorsCount(state.alphaBlendOp) && (anyConstant(state.srcAlphaBlendFactor) || anyConstant(state.dstAlphaBlendFactor));
-                if (colorReadsAlpha || alphaReadsAlpha) recordBlendConstant(3u, readFloat(cx, 0x105 + 3u));
+                if (colorReadsAlpha || alphaReadsAlpha) recordBlendRegister(3u, 3u);
             }
             const auto constantColor = [](VkBlendFactor factor) { return factor == VK_BLEND_FACTOR_CONSTANT_COLOR || factor == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR; };
             if (!reversed && mapping != 0xecu && state.colorBlendOp != VK_BLEND_OP_MIN && state.colorBlendOp != VK_BLEND_OP_MAX && (constantColor(state.srcColorBlendFactor) || constantColor(state.dstColorBlendFactor))) {
                 for (std::uint32_t i = 0; i < 3; ++i) {
                     if ((state.colorWriteMask & (1u << i)) == 0) continue;
                     const std::uint32_t sourceChannel = (mapping == 0xe4u || mapping == 0xc6u) ? ((mapping >> (2u * i)) & 3u) : i;
-                    recordBlendConstant(i, readFloat(cx, 0x105 + sourceChannel));
+                    recordBlendRegister(i, sourceChannel);
                 }
             }
             if (mapping == 0xecu) {
@@ -2450,6 +2454,10 @@ std::uint32_t PackedWriteMask(ShaderRecompiler::ColorExportPacking packing, std:
     return mask;
 }
 
+static bool PackedConstantFactor(std::uint32_t factor) {
+    return factor == 13u || factor == 14u || factor == 19u || factor == 20u;
+}
+
 std::uint32_t PackedBlendControl(std::uint32_t blendControl) {
     return PackedBlendControl(ShaderRecompiler::ColorExportPacking::Float11_11_10, blendControl);
 }
@@ -2467,8 +2475,8 @@ std::uint32_t PackedBlendControl(ShaderRecompiler::ColorExportPacking packing, s
     if (combine > 4u) Require(false, "blending into " + target() + " with an unknown combine function is not implemented" + detail());
     const auto factor = [&](std::uint32_t value) {
         if (value >= 15u && value <= 18u) Require(false, "dual-source blending into " + target() + " is not implemented" + detail());
-        if (value == 13u || value == 14u || value == 19u || value == 20u) Require(false, "blending into " + target() + " with a constant color factor is not implemented" + detail());
-        if (value > 10u) Require(false, "blending into " + target() + " with an unknown blend factor is not implemented" + detail());
+        if (PackedConstantFactor(value) && packing != ShaderRecompiler::ColorExportPacking::Float11_11_10) Require(false, "blending into " + target() + " with a constant color factor is not implemented" + detail());
+        if (value > 10u && !PackedConstantFactor(value)) Require(false, "blending into " + target() + " with an unknown blend factor is not implemented" + detail());
     };
     factor(source);
     factor(destination);
@@ -2546,6 +2554,7 @@ std::vector<ShaderRecompiler::TargetMerge> ExportTargetMerges(const State& state
         merge.samples = static_cast<std::uint8_t>(color.samples);
         merge.packing = color.packing;
         merge.blendControl = color.mergeBlend;
+        if (PackedConstantFactor(color.mergeBlend & 0x1fu) || PackedConstantFactor((color.mergeBlend >> 8u) & 0x1fu)) merge.blendConstants = color.mergeBlendConstants;
         merge.layered = color.arrayLastSlice != 0u;
         merge.firstSlice = merge.layered ? color.arraySlice : 0u;
         merge.lastSlice = merge.layered ? color.arraySlice + color.layers - 1u : 0u;

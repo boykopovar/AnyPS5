@@ -1576,6 +1576,43 @@ void VerifyBindlessGcnGuestShaders() {
     }
 }
 
+void VerifyTargetMergeBlendConstants() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    for (const bool options : {false, true}) {
+        ShaderRecompiler::RecompileRequest request{};
+        request.context.pixel = ShaderRecompiler::ShaderPixelStageInfo{};
+        ShaderRecompiler::TargetMerge first{};
+        first.mask = 0x0fu;
+        ShaderRecompiler::TargetMerge second{};
+        second.target = 1u;
+        second.mask = 0xf0u;
+        request.context.pixel->targetMerges = {first, second};
+        Require(DecodeBase64(serializer.Serialize(request))[4] == 68u);
+        request.context.pixel->targetMerges[0].blendConstants = {0x3f800000u, 0x40000000u, 0x40400000u, 0x40800000u};
+        request.context.pixel->targetMerges[1].blendConstants = {5u, 6u, 7u, 8u};
+        if (options) {
+            request.gcnGuestShaders = true;
+            request.target.bindlessImages = true;
+        }
+        const auto encoded = serializer.Serialize(request);
+        const auto bytes = DecodeBase64(encoded);
+        Require(bytes[4] == 91u);
+        const auto replay = serializer.Deserialize(encoded);
+        Require(replay.request.context.pixel.has_value() && replay.request.context.pixel->targetMerges == request.context.pixel->targetMerges);
+        Require(replay.request.gcnGuestShaders == request.gcnGuestShaders && replay.request.target.bindlessImages == options);
+        Require(serializer.Serialize(replay.request) == encoded);
+        auto truncated = bytes;
+        truncated.pop_back();
+        bool rejected = false;
+        try {
+            static_cast<void>(serializer.Deserialize(EncodeBase64(truncated)));
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        Require(rejected);
+    }
+}
+
 int main() {
     VerifyBindlessGcnGuestShaders();
     VerifyBindlessTargetFlags();
@@ -1585,5 +1622,6 @@ int main() {
     VerifyReplayOptions();
     VerifySingleSampleVersion63();
     VerifyTargetOptions();
+    VerifyTargetMergeBlendConstants();
     return VerifyVersion56Compatibility();
 }

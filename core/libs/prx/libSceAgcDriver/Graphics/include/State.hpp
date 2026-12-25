@@ -96,6 +96,7 @@ struct ColorTarget {
     std::uint32_t gcnFmaskBytes = 0;
     std::uint32_t partialWriteMask = 0;
     std::uint32_t mergeBlend = 0;
+    std::array<std::uint32_t, 4> mergeBlendConstants{};
     bool staged = false;
     std::uint16_t stagedMask = 0;
     VkFormat stagedFormat = VK_FORMAT_UNDEFINED;
@@ -113,7 +114,7 @@ struct ColorTarget {
             exportIndex == other.exportIndex && uintExport == other.uintExport && volume == other.volume && pipeBankXor == other.pipeBankXor && gcnBaseSwizzle == other.gcnBaseSwizzle &&
             samples == other.samples && coverageSamples == other.coverageSamples && dccControl == other.dccControl &&
             fmaskAddress == other.fmaskAddress && fmaskPipeBankXor == other.fmaskPipeBankXor && gcnFmaskBytes == other.gcnFmaskBytes &&
-            partialWriteMask == other.partialWriteMask && mergeBlend == other.mergeBlend && staged == other.staged && stagedMask == other.stagedMask && stagedFormat == other.stagedFormat;
+            partialWriteMask == other.partialWriteMask && mergeBlend == other.mergeBlend && mergeBlendConstants == other.mergeBlendConstants && staged == other.staged && stagedMask == other.stagedMask && stagedFormat == other.stagedFormat;
     }
 
     std::uint64_t MemoryAddress() const {
