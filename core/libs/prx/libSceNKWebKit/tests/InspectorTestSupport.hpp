@@ -228,6 +228,17 @@ void RequireThrows(TFunction function, std::source_location location = std::sour
 }
 
 template<typename TFunction>
+void RequireStop(TFunction function, std::string_view name, std::source_location location = std::source_location::current()) {
+    std::string reason;
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        reason = error.what();
+    }
+    RequireText(reason, std::string(name) + " not implemented", location);
+}
+
+template<typename TFunction>
 void RequireGuestFault(TFunction function, std::source_location location = std::source_location::current()) {
     std::string reason;
     try {

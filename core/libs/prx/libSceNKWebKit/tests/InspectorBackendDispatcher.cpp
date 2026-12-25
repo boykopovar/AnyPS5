@@ -353,6 +353,21 @@ void TestCallbacks() {
     _ZN9Inspector17BackendDispatcher12CallbackBaseD1Ev(&disabled);
     Require(session.backend->refCount == 1);
 
+    CallbackBase loading = makeCallback(43);
+    _ZN9Inspector31NetworkBackendDispatcherHandler20LoadResourceCallback11sendSuccessERKN3WTF6StringES5_i(&loading, Make("a\"b"), Make("text/plain"), 404);
+    RequireText(session.TakeMessage(), "{\"result\":{\"content\":\"a\\\"b\",\"mimeType\":\"text/plain\",\"status\":404},\"id\":43}");
+    Require(loading.alreadySent);
+    _ZN9Inspector31NetworkBackendDispatcherHandler20LoadResourceCallback11sendSuccessERKN3WTF6StringES5_i(&loading, Make("x"), Make("y"), 1);
+    _ZN9Inspector17BackendDispatcher12CallbackBase11sendFailureERKN3WTF6StringE(&loading, Make("late"));
+    RequireText(session.TakeMessage(), "<none>");
+    _ZN9Inspector31NetworkBackendDispatcherHandler20LoadResourceCallbackD1Ev(&loading);
+
+    CallbackBase querying = makeCallback(44);
+    _ZN9Inspector32DatabaseBackendDispatcherHandler18ExecuteSQLCallbackD2Ev(&querying);
+    querying = makeCallback(45);
+    _ZN9Inspector32DatabaseBackendDispatcherHandler18ExecuteSQLCallbackD1Ev(&querying);
+    Require(session.backend->refCount == 1);
+
     Report(session, ProtocolErrorCode::InvalidRequest, Make("earlier"));
     CallbackBase late = makeCallback(46);
     _ZN9Inspector17BackendDispatcher12CallbackBase11sendFailureERKN3WTF6StringE(&late, Make("late"));
