@@ -10468,10 +10468,17 @@ void GuestBufferMemory::RunAccesses(std::vector<std::array<std::uint64_t, 3>>& o
 }
 
 void GuestBufferMemory::MarkStagedWrites() const {
+    std::uint64_t recordOrder = 0;
     for (const auto& [begin, end] : writes) {
         const auto* found = owner(begin, end);
         if (found == nullptr || !found->gpuCopy || found->direct != nullptr) continue;
-        const auto generation = GuestMemory::MarkWritten(begin, static_cast<std::size_t>(end - begin));
+        // The copy-back is recorded when the run closes, so MarkDirectWrites skips the region; the
+        // completion's stamp needs this order to keep the image results recorded after the dispatch.
+        if (recordOrder == 0) recordOrder = NextRecordOrder();
+        directWritesOrder = recordOrder;
+        std::uint64_t order = 0;
+        const auto generation = GuestMemory::MarkPossiblyWritten(begin, static_cast<std::size_t>(end - begin), order);
+        directWritesGeneration = std::max(directWritesGeneration, order);
         if (found->resident) residentStagedWrite(found->begin, found->end, found->buffer, generation);
     }
 }
