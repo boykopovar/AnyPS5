@@ -451,6 +451,7 @@ struct Parts {
     std::string variant;
     std::string encoding;
     std::string keywords;
+    std::string name;
     int fields = 0;
     bool posixVariant = false;
 };
@@ -484,21 +485,36 @@ Parts Parse(const char* locale) {
         parts.language += "-" + ChangeCase(tokens[1], false);
         index = 2;
     }
-    if (parts.language == "und" || parts.language == "root") parts.language.clear();
+    const bool undetermined = parts.language == "und" && (tokens.size() > 1 || encoding == std::string_view::npos);
+    if (undetermined || ChangeCase(input, false) == "root") parts.language.clear();
     if (parts.language.size() == 3) parts.language = ShortCode(Languages, parts.language);
-    if (index < tokens.size()) ++parts.fields;
+    parts.name = parts.language;
+    if (index < tokens.size()) {
+        ++parts.fields;
+        parts.name += '_';
+    }
     if (index < tokens.size() && IsScript(tokens[index])) {
         parts.script = ChangeCase(tokens[index], false);
         parts.script.front() = Upper(parts.script.front());
         ++index;
         ++parts.fields;
+        parts.name += parts.script;
+        if (index < tokens.size()) parts.name += '_';
     }
     const bool region = index < tokens.size() && IsRegion(tokens[index]);
     if (region) {
         parts.country = Region(tokens[index]);
         ++index;
+        parts.name += parts.country;
     }
-    if (index < tokens.size() && !tokens[index].empty()) ++parts.fields;
+    if (index < tokens.size() && (!tokens[index].empty() || index + 1 == tokens.size())) ++parts.fields;
+    if (index < tokens.size()) {
+        if (!tokens[index].empty() || index + 1 == tokens.size()) parts.name += '_';
+        for (std::size_t item = index; item < tokens.size(); ++item) {
+            if (item != index) parts.name += '_';
+            parts.name += ChangeCase(tokens[item], true);
+        }
+    }
     if (!region && index < tokens.size() && tokens[index].empty()) {
         ++index;
         if (index < tokens.size()) parts.variant += "_";
@@ -512,14 +528,7 @@ Parts Parse(const char* locale) {
 }
 
 std::string BaseName(const Parts& parts) {
-    std::string result = parts.language;
-    if (!parts.script.empty()) result += "_" + parts.script;
-    if (!parts.country.empty()) result += "_" + parts.country;
-    if (!parts.variant.empty()) {
-        if (parts.country.empty()) result += "_";
-        result += parts.variant.front() == '_' ? parts.variant : "_" + parts.variant;
-    }
-    return result + parts.encoding;
+    return parts.name + parts.encoding;
 }
 
 std::int32_t Write(std::string_view value, char* destination, std::int32_t capacity,
@@ -686,15 +695,15 @@ Parts DefaultParts(const std::string& id) {
     return parts;
 }
 
-std::string CanonicalName(Parts parts, std::int32_t& failure) {
+std::string CanonicalName(Parts parts, const Parts& own, std::int32_t& failure) {
     failure = 0;
     parts.encoding.clear();
     std::string canonical = BaseName(parts);
     if (parts.posixVariant) {
-        if (parts.fields < 2 || (parts.fields < 3 && !parts.script.empty()))
-            canonical.append(parts.fields < 2 ? static_cast<std::size_t>(2 - parts.fields) : 1, '_');
+        if (own.fields < 2 || (own.fields < 3 && !own.script.empty()))
+            canonical.append(own.fields < 2 ? static_cast<std::size_t>(2 - own.fields) : 1, '_');
         const std::string_view variant = std::string_view(parts.keywords).substr(0, parts.keywords.find_first_of(".@"));
-        if (!variant.empty() && !parts.variant.empty()) canonical += '_';
+        if (!variant.empty() && !own.variant.empty()) canonical += '_';
         for (const char part : variant) canonical += part == '-' || part == ',' ? '_' : Upper(part);
     }
     const auto mapped = std::find_if(CanonicalIds.begin(), CanonicalIds.end(),
@@ -713,9 +722,9 @@ std::string CanonicalName(Parts parts, std::int32_t& failure) {
     return canonical;
 }
 
-std::int32_t Canonicalize(const Parts& parts, char* result, std::int32_t capacity, std::int32_t* status) {
+std::int32_t Canonicalize(const Parts& parts, const Parts& own, char* result, std::int32_t capacity, std::int32_t* status) {
     std::int32_t failure = 0;
-    const std::string canonical = CanonicalName(parts, failure);
+    const std::string canonical = CanonicalName(parts, own, failure);
     if (failure > 0) {
         *status = failure;
         return WriteUnterminated(canonical, result, capacity);
@@ -733,7 +742,8 @@ std::string Icu::CanonicalLocaleName(const char* locale) {
     std::int32_t status = 0;
     const std::string id = FromLanguageTag(locale, &status);
     if (status > 0) return id;
-    std::string canonical = CanonicalName(Parse(id.c_str()), status);
+    const Parts parts = Parse(id.c_str());
+    std::string canonical = CanonicalName(parts, parts, status);
     return status > 0 ? id : canonical;
 }
 
@@ -741,7 +751,7 @@ std::string Icu::ResolveDefaultLocaleId(const char* locale, std::int32_t* status
     const std::string id = FromLanguageTag(locale, status);
     if (*status > 0 || !Icu::DefaultLocaleId(id.c_str())) return id;
     std::int32_t failure = 0;
-    std::string canonical = CanonicalName(DefaultParts(id), failure);
+    std::string canonical = CanonicalName(DefaultParts(id), Parse(id.c_str()), failure);
     if (failure > 0) *status = failure;
     return canonical;
 }
@@ -851,8 +861,8 @@ std::int32_t APS5_VABI uloc_canonicalize(const char* locale, char* result,
     if (!status || *status > 0) return 0;
     const std::string id = locale ? FromLanguageTag(locale, status) : std::string(Icu::DefaultLocaleName());
     if (*status > 0) return WriteUnconverted(id, result, capacity);
-    if (Icu::DefaultLocaleId(id.c_str())) return Canonicalize(DefaultParts(id), result, capacity, status);
-    return Canonicalize(Parse(id.c_str()), result, capacity, status);
+    const Parts own = Parse(id.c_str());
+    return Canonicalize(Icu::DefaultLocaleId(id.c_str()) ? DefaultParts(id) : own, own, result, capacity, status);
 }
 
 std::int32_t APS5_VABI uloc_getParent(const char* guestLocale, char* result,
