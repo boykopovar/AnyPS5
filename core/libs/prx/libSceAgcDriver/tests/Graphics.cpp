@@ -378,7 +378,15 @@ void vertexPointListTests() {
         queue.context[0x192] = sprite;
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "point sprite texture coordinates (SPI_PS_INPUT_CNTL PT_SPRITE_TEX) are not implemented");
         queue.context[0x1b5] = 0x4869u;
-        Require(AgcDriver::Graphics::DecodeState(queue).vertexPoints, "PT_SPRITE_TEX was refused with point sprites off");
+        std::vector<AgcDriver::Graphics::RegisterRead> pointLog;
+        {
+            const AgcDriver::Graphics::RegisterReadLogScope logScope(&pointLog);
+            Require(AgcDriver::Graphics::DecodeState(queue).vertexPoints, "PT_SPRITE_TEX was refused with point sprites off");
+        }
+        for (const auto offset : {0x280u, 0x281u, 0x1b5u}) {
+            Require(std::ranges::any_of(pointLog, [&](const auto& read) { return read.bank == AgcDriver::Graphics::RegisterBank::Context && read.offset == offset; }), "the point list decode did not read context register " + std::to_string(offset));
+        }
+        for (const auto read : pointLog) Require(AgcDriver::Graphics::DrawKeyCovers(read), "DrawKeyRegisters lacks a point list register the decoder reads: " + std::to_string(read.offset));
     }
 }
 
