@@ -3,7 +3,9 @@ from types import SimpleNamespace
 import contextlib
 import io
 import json
+import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -623,6 +625,68 @@ if command == 'inspect':
         units, removed_groups = frame_capture_minimize.Minimizer.reducible_chunks(description, {1})
         self.assertEqual(units, [1, 3])
         self.assertEqual(removed_groups, {2})
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            arguments, _, _, _ = FrameCaptureMinimizeTests().empty_cli(Path(directory))
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                result = subprocess.run([sys.executable, str(Path(frame_capture_minimize.__file__)), *arguments],
+                                        stdout=write_fd, stderr=subprocess.PIPE, timeout=60)
+            finally:
+                os.close(write_fd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn(b"Traceback", result.stderr)
+            self.assertNotIn(b"Exception ignored", result.stderr)
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = frame_capture_minimize.sys.stdout
+        try:
+            frame_capture_minimize.sys.stdout = None
+            frame_capture_minimize.write_stdout("output")
+        finally:
+            frame_capture_minimize.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = frame_capture_minimize.sys.stdout
+        try:
+            broken = BrokenPipe()
+            frame_capture_minimize.sys.stdout = broken
+            with patch.object(frame_capture_minimize.os, "open", side_effect=OSError(24, "too many open files")):
+                frame_capture_minimize.write_stdout("output")
+            self.assertIsNot(frame_capture_minimize.sys.stdout, broken)
+            frame_capture_minimize.sys.stdout.flush()
+        finally:
+            frame_capture_minimize.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = frame_capture_minimize.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            frame_capture_minimize.sys.stdout = broken
+            with patch.object(frame_capture_minimize.os, "open", return_value=devnull), \
+                    patch.object(frame_capture_minimize.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                frame_capture_minimize.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(frame_capture_minimize.sys.stdout, broken)
+            frame_capture_minimize.sys.stdout.flush()
+        finally:
+            frame_capture_minimize.sys.stdout = original
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--shard":

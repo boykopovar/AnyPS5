@@ -19,6 +19,17 @@ void Require(bool value) {
     if (!value) std::abort();
 }
 
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 std::array<unsigned char, 0x40> Block() {
     std::array<unsigned char, 0x40> block{};
     block.fill(0x5A);
@@ -208,11 +219,26 @@ void QueryMemoryRejectsAndOrder() {
     const auto* badRecord = reinterpret_cast<const SdecRecord*>(std::uintptr_t{0x10});
     auto* badMemory = reinterpret_cast<SdecMemory*>(std::uintptr_t{0x10});
     auto* badDpb = reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10});
-    Require(sceSdecQueryMemorySwHevc(badConfig, &validRecord, 1, &memory, &dpbFrames, &tooBig) == 3);
-    Require(sceSdecQueryMemorySwHevc(&validConfig, badRecord, 1, &memory, &dpbFrames, &tooBig) == 3);
-    Require(sceSdecQueryMemorySwHevc(&validConfig, &validRecord, 1, badMemory, &dpbFrames, &tooBig) == 3);
-    Require(sceSdecQueryMemorySwHevc(&validConfig, &validRecord, 1, &memory, badDpb, &tooBig) == 3);
-    Require(errno == 71);
+    auto* badTooBig = reinterpret_cast<std::uint8_t*>(std::uintptr_t{0x10});
+    dpbFrames = 0xDEADBEEFu;
+    tooBig = 0x5Au;
+    errno = 71;
+    Require(Faults([&] { sceSdecQueryMemorySwHevc(badConfig, &validRecord, 1, &memory, &dpbFrames, &tooBig); }, "sceSdecQueryMemorySwHevc"));
+    Require(errno == 71 && dpbFrames == 0xDEADBEEFu && tooBig == 0x5Au);
+    errno = 71;
+    Require(Faults([&] { sceSdecQueryMemorySwHevc(&validConfig, badRecord, 1, &memory, &dpbFrames, &tooBig); }, "sceSdecQueryMemorySwHevc"));
+    Require(errno == 71 && dpbFrames == 0xDEADBEEFu && tooBig == 0x5Au);
+    errno = 71;
+    Require(Faults([&] { sceSdecQueryMemorySwHevc(&validConfig, &validRecord, 1, badMemory, &dpbFrames, &tooBig); }, "sceSdecQueryMemorySwHevc"));
+    Require(errno == 71 && dpbFrames == 16 && tooBig == 0x5Au);
+    errno = 71;
+    dpbFrames = 0xDEADBEEFu;
+    Require(Faults([&] { sceSdecQueryMemorySwHevc(&validConfig, &validRecord, 1, &memory, badDpb, &tooBig); }, "sceSdecQueryMemorySwHevc"));
+    Require(errno == 71 && tooBig == 0x5Au);
+    dpbFrames = 0xDEADBEEFu;
+    errno = 71;
+    Require(sceSdecQueryMemorySwHevc(&validConfig, &validRecord, 1, &memory, &dpbFrames, badTooBig) == 0);
+    Require(errno == 71 && dpbFrames == 16);
 
     const std::array<std::array<std::uint8_t, 2>, 3> badDepths{{{8, 10}, {8, 0}, {0, 8}}};
     for (const auto& pair : badDepths) {
@@ -260,6 +286,10 @@ void QueryMemoryRejectsAndOrder() {
     Require(dpbFrames == 6);
     Require(tooBig == 1);
     Require(sceSdecQueryMemorySwHevc(&tooLarge, &validRecord, 1, &memory, &dpbFrames, nullptr) == 3);
+    errno = 71;
+    dpbFrames = 0;
+    Require(Faults([&] { sceSdecQueryMemorySwHevc(&tooLarge, &validRecord, 1, &memory, &dpbFrames, badTooBig); }, "sceSdecQueryMemorySwHevc"));
+    Require(errno == 71 && dpbFrames == 6);
 
     const auto wideRefused = MakeConfig(1, 180, -1, 1025, 1, 0, 0, 8, 8);
     tooBig = 0;
