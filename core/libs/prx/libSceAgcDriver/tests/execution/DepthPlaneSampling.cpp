@@ -585,18 +585,22 @@ void DepthBitsSelectCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std
     constexpr std::uint32_t borderColors = 3;
     constexpr std::uint32_t opaqueWhite = 2;
     constexpr std::uint32_t stored = 0x12345678u;
+    constexpr std::uint32_t negative = 0x80000001u;
     auto* guest = block.At(GuestDepthBitsOffset);
+    auto* negativeGuest = block.At(GuestDepthBitsOffset + SliceBytes);
     auto* drawn = block.At(DepthBitsOffset);
     FillSlice(guest, SliceBytes, stored, 4u);
+    FillSlice(negativeGuest, SliceBytes, negative, 4u);
     DrawDepth(device, reinterpret_cast<std::uintptr_t>(drawn), {256, 128}, VK_FORMAT_D16_UNORM, DrawnD16Depth);
     struct Source {
         std::uint8_t* texels;
         Shape shape;
         std::uint32_t value;
     };
-    const std::array<Source, 3> sources{{
+    const std::array<Source, 4> sources{{
         {guest, {Format32Uint, 128, 128, Type2D, 0, Swizzle64KbZX}, stored},
         {guest, {Format32Sint, 128, 128, Type2D, 0, Swizzle64KbZX}, stored},
+        {negativeGuest, {Format32Sint, 128, 128, Type2D, 0, Swizzle64KbZX}, negative},
         {drawn, {Format16Uint, 256, 128, Type2D, 0, Swizzle64KbZX}, DrawnD16Bits},
     }};
     constexpr std::array<std::array<std::uint32_t, 4>, 3> selects{{{selectX, selectX, selectX, selectX}, {1u, 1u, selectX, 0u}, {0u, selectX, 0u, 1u}}};
