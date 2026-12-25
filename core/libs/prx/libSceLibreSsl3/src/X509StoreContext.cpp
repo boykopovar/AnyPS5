@@ -194,7 +194,7 @@ void APS5_VABI FreePolicy(void* policy) {
 LibreSslStack* CopyPolicies(const LibreSslStack* policies) {
     auto* const copy = sk_new_nid_postfix(nullptr);
     if (!copy) return nullptr;
-    for (int index = 0; index < sk_num_nid_postfix(policies); ++index) {
+    for (int index = 0; index < sk_num_nid_disambig1_nid_postfix(policies); ++index) {
         auto* const policy = static_cast<Asn1Object_nid_no_patch*>(sk_value_nid_disambig1_nid_postfix(policies, index));
         Asn1Object_nid_no_patch* duplicate = policy;
         if (policy && (policy->flags & ObjectDynamic)) duplicate = DuplicateObject_nid_no_patch(policy);
@@ -222,7 +222,7 @@ void FreeVerifyParam(LibreSslX509VerifyParam* param) {
 LibreSslStack* CopyHosts(const LibreSslStack* hosts) {
     auto* const copy = sk_new_nid_postfix(nullptr);
     if (!copy) return nullptr;
-    for (int index = 0; index < sk_num_nid_postfix(hosts); ++index) {
+    for (int index = 0; index < sk_num_nid_disambig1_nid_postfix(hosts); ++index) {
         char* const host = strdup_nid_postfix(static_cast<const char*>(sk_value_nid_disambig1_nid_postfix(hosts, index)));
         if (!host || sk_push_nid_postfix(copy, host) <= 0) {
             sk_pop_free_nid_disambig1_nid_postfix(copy, free_nid_postfix);
