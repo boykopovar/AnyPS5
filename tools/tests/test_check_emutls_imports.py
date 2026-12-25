@@ -1,8 +1,13 @@
+import io
 import os
+import shutil
+import struct
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_emutls_imports
@@ -118,6 +123,94 @@ class PeModulesTests(unittest.TestCase):
                 os.chdir(previous)
             self.assertTrue(Path(resolved).is_absolute())
             self.assertEqual(resolved, str(tool.resolve()))
+
+
+def minimal_pe():
+    dos = bytearray(0x80)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 0x80)
+    pe = bytearray(b"PE\0\0")
+    pe += struct.pack("<HHIIIHH", 0x8664, 0, 0, 0, 0, 0xF0, 0x22)
+    opt = bytearray(0xF0)
+    struct.pack_into("<H", opt, 0, 0x20B)
+    struct.pack_into("<I", opt, 16, 0x1000)
+    struct.pack_into("<Q", opt, 24, 0x140000000)
+    struct.pack_into("<I", opt, 32, 0x1000)
+    struct.pack_into("<I", opt, 36, 0x200)
+    struct.pack_into("<I", opt, 56, 0x1000)
+    struct.pack_into("<I", opt, 60, 0x200)
+    struct.pack_into("<H", opt, 68, 3)
+    struct.pack_into("<I", opt, 108, 16)
+    return bytes(dos) + bytes(pe) + bytes(opt)
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        objdump = shutil.which("objdump") or os.environ.get("OBJDUMP")
+        if objdump is None:
+            self.skipTest("objdump is required for the closed-pipe CLI test")
+        with tempfile.TemporaryDirectory() as directory:
+            libs = Path(directory) / "libs"
+            libs.mkdir()
+            (libs / "module.prx").write_bytes(minimal_pe())
+            for options in ([], ["--print-allowed"]):
+                with self.subTest(options=options):
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    try:
+                        result = subprocess.run([sys.executable, str(Path(check_emutls_imports.__file__)),
+                                                 str(libs), "--objdump", objdump, *options],
+                                                stdout=write_fd, stderr=subprocess.PIPE, timeout=30)
+                    finally:
+                        os.close(write_fd)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = check_emutls_imports.sys.stdout
+        try:
+            check_emutls_imports.sys.stdout = None
+            check_emutls_imports.write_stdout("output")
+        finally:
+            check_emutls_imports.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = check_emutls_imports.sys.stdout
+        try:
+            broken = BrokenPipe()
+            check_emutls_imports.sys.stdout = broken
+            with patch.object(check_emutls_imports.os, "open", side_effect=OSError(24, "too many open files")):
+                check_emutls_imports.write_stdout("output")
+            self.assertIsNot(check_emutls_imports.sys.stdout, broken)
+            check_emutls_imports.sys.stdout.flush()
+        finally:
+            check_emutls_imports.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = check_emutls_imports.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            check_emutls_imports.sys.stdout = broken
+            with patch.object(check_emutls_imports.os, "open", return_value=devnull), \
+                    patch.object(check_emutls_imports.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                check_emutls_imports.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(check_emutls_imports.sys.stdout, broken)
+            check_emutls_imports.sys.stdout.flush()
+        finally:
+            check_emutls_imports.sys.stdout = original
 
 
 if __name__ == "__main__":
