@@ -1,5 +1,4 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
-#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
@@ -23,7 +22,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <exception>
 #include <iostream>
 #include <mutex>
@@ -167,7 +165,6 @@ Outcome Run() {
     std::unique_lock hold(AgcDriver::GuestMemory::GpuMutex(), std::defer_lock);
     Store(texels);
     if (!HoldPending(hold, texels)) return Outcome::Missed;
-    const auto before = AgcDriver::DriverDetail::Driver::MapImportCounters();
     std::atomic<bool> returned{false};
     std::thread mapping([&] {
         {
@@ -183,13 +180,6 @@ Outcome Run() {
     hold.unlock();
     mapping.join();
     Require(done, "GPU mapping under a held GPU lock: the mapping call was still waiting for the lock after " + std::to_string(waited) + " ms instead of leaving the import to first use");
-#ifdef _WIN32
-    if (std::getenv("APS5_NO_MAP_IMPORT_THREAD") == nullptr) {
-        AgcDriver::DriverDetail::Driver::DrainMapImports();
-        const auto after = AgcDriver::DriverDetail::Driver::MapImportCounters();
-        Require(after.queued == before.queued + 1 && after.underLock == before.underLock + 1 && after.imported == before.imported + 1, "GPU mapping under a held GPU lock: the map import thread did not import the mapping under the GPU lock once it was free");
-    }
-#endif
     std::cout << "A GPU mapping over pending storage results returned in " << waited << " ms while another thread held the GPU lock\n";
     return Outcome::Returned;
 }

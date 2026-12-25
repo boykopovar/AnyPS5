@@ -3808,9 +3808,9 @@ VulkanDevice::PipelineAhead VulkanDevice::ComputePipelineAhead(const ShaderRecom
     return PipelineAhead::Start;
 }
 
-bool VulkanDevice::ImportGuestMemory(const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice, bool queued) {
+bool VulkanDevice::ImportGuestMemory(const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice) {
     if (adoptDevice) GuestMemory::AssertGpuLockHeld("VulkanDevice::ImportGuestMemory");
-    return Graphics::ImportMappedRanges(graphicsContext(), ranges, generation, adoptDevice, queued);
+    return Graphics::ImportMappedRanges(graphicsContext(), ranges, generation, adoptDevice);
 }
 
 std::uint64_t VulkanDevice::PrepareJoinedImport(std::uint64_t key, std::uint64_t begin, std::uint64_t end, bool straddling) {

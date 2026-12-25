@@ -168,7 +168,7 @@ public:
     void PrepareForReplacement();
     void DropGraphicsPipelines();
     void startJournalReplay();
-    bool ImportGuestMemory(const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice, bool queued = false);
+    bool ImportGuestMemory(const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice);
     std::uint64_t PrepareJoinedImport(std::uint64_t key, std::uint64_t begin, std::uint64_t end, bool straddling);
     bool PublishJoinedImport(std::uint64_t base);
     // Sends recorded work to the GPU without waiting for it. With `reapFirst` it first retires batches

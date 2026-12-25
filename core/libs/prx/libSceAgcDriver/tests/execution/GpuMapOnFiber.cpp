@@ -102,7 +102,6 @@ FiberMapping MapOnFiberWithContext(std::size_t contextBytes) {
     Require(sceFiberRun_nid_postfix(fiber, 0, nullptr) == 0, "GPU mapping on a fiber: the fiber did not run");
     const auto threads = Driver::GpuMapImportThreads() - before;
     Require(sceFiberFinalize(fiber) == 0, "GPU mapping on a fiber: the fiber was not finalized");
-    Driver::DrainMapImports();
     GuestAllocations::Mutation().Remove(Mapping);
     return {threads, FiberStackUsed(contextBytes)};
 }
@@ -132,12 +131,10 @@ int main() {
         Require(onContext.used <= FiberStackLimit, "GPU mapping on a fiber running on its context used " + std::to_string(onContext.used) + " bytes of it, more than " + std::to_string(FiberStackLimit) + ": the import of the mapped memory ran on it");
 #ifdef _WIN32
         Require(onHostStack.threads == 0, "GPU mapping on a fiber with a host stack started " + std::to_string(onHostStack.threads) + " host threads for its import instead of importing on the fiber's host stack");
-        const std::uint64_t contextThreads = std::getenv("APS5_NO_MAP_IMPORT_THREAD") != nullptr ? 1 : 0;
 #else
         Require(onHostStack.threads == 1, "GPU mapping on a fiber with a host stack started " + std::to_string(onHostStack.threads) + " host threads for its import instead of one");
-        const std::uint64_t contextThreads = 1;
 #endif
-        Require(onContext.threads == contextThreads, "GPU mapping on a fiber running on its context started " + std::to_string(onContext.threads) + " host threads for its import instead of " + std::to_string(contextThreads));
+        Require(onContext.threads == 1, "GPU mapping on a fiber running on its context started " + std::to_string(onContext.threads) + " host threads for its import instead of one");
         Require(onThread == 0, "GPU mapping on an ordinary thread started " + std::to_string(onThread) + " host threads for its import instead of importing on its own stack");
         std::cout << "A GPU mapping made on a fiber used " << onHostStack.used << " bytes of its context with a host stack and " << onContext.used << " running on the context\n";
         return 0;

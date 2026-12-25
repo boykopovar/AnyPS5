@@ -199,7 +199,7 @@ struct HostImportSettleCounts {
 HostImportSettleCounts HostImportSettles();
 // Tests: how many imports settleImport has used on the settle queue.
 std::uint64_t HostImportsSettled();
-bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice, bool queued = false);
+bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice);
 struct PreparedJoinCounts {
     std::uint64_t requested = 0;
     std::uint64_t prepared = 0;

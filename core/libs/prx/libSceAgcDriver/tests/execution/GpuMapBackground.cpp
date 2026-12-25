@@ -21,6 +21,7 @@
 #include <exception>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <mutex>
 #include <string>
@@ -49,49 +50,15 @@ using AgcDriver::Graphics::Require;
 
 constexpr std::size_t BlockBytes = 65536;
 constexpr std::size_t MappingBytes = 4 * BlockBytes;
-constexpr auto HookLimit = std::chrono::seconds(3);
+constexpr auto WaitLimit = std::chrono::seconds(3);
 
 alignas(256) constexpr std::array<std::uint32_t, 1> EndProgram{0xbf810000u};
-
-std::atomic<bool> hookArmed{false};
-std::atomic<bool> hookEntered{false};
-std::atomic<bool> hookRelease{false};
-std::atomic<bool> hookTimedOut{false};
-std::atomic<DWORD> hookThread{0};
-
-void HoldImport() {
-    if (!hookArmed.exchange(false)) return;
-    hookThread = GetCurrentThreadId();
-    hookEntered = true;
-    const auto deadline = std::chrono::steady_clock::now() + HookLimit;
-    while (!hookRelease) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            hookTimedOut = true;
-            return;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-}
-
-void ArmHook() {
-    hookEntered = false;
-    hookRelease = false;
-    hookTimedOut = false;
-    hookThread = 0;
-    hookArmed = true;
-}
-
-bool WaitForHook() {
-    const auto deadline = std::chrono::steady_clock::now() + HookLimit;
-    while (!hookEntered && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    return hookEntered;
-}
 
 class Memory {
 public:
     explicit Memory(std::size_t bytes) {
         allocation = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2 * bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-        Require(allocation != nullptr, "GPU mapping on the map import thread: cannot allocate guest memory");
+        Require(allocation != nullptr, "GPU mapping: cannot allocate guest memory");
         const auto address = reinterpret_cast<std::uintptr_t>(allocation);
         base = allocation + ((address + bytes - 1) / bytes * bytes - address);
         std::memset(base, 0, bytes);
@@ -104,11 +71,6 @@ public:
 private:
     std::uint8_t* allocation = nullptr;
     std::uint8_t* base = nullptr;
-};
-
-struct Slot {
-    std::uint8_t* base;
-    std::uint8_t* At(std::size_t offset) const { return base + offset; }
 };
 
 std::uint64_t AddressOf(const void* pointer) {
@@ -168,245 +130,15 @@ bool Fill(AgcDriver::VulkanDevice& device, const void* pointer, std::size_t byte
     return filled;
 }
 
-void Queued(AgcDriver::VulkanDevice& device) {
-    Memory memory(MappingBytes);
+void Mapped(AgcDriver::VulkanDevice& device, const Memory& memory) {
     const auto handle = device.Device();
     const auto mapBefore = Made(ImportRequester::Map).made;
-    const auto countsBefore = Driver::MapImportCounters();
-    ArmHook();
     Map(memory.At(0), MappingBytes);
-    const bool entered = WaitForHook();
-    const bool madeBeforeRelease = Made(ImportRequester::Map).made != mapBefore || Imported(handle, memory.At(0), MappingBytes);
-    hookRelease = true;
-    Driver::DrainMapImports();
-    Require(entered, "GPU mapping on the map import thread: the import never started");
-    Require(!hookTimedOut, "GPU mapping on the map import thread: the mapping call waited for the import instead of returning before it");
-    Require(!madeBeforeRelease, "GPU mapping on the map import thread: the import was made before the mapping call returned");
-    Require(hookThread != GetCurrentThreadId(), "GPU mapping on the map import thread: the import ran on the mapping thread");
-    const auto counts = Driver::MapImportCounters();
-    Require(counts.queued == countsBefore.queued + 1 && counts.imported == countsBefore.imported + 1, "GPU mapping on the map import thread: the worker did not count one queued and one imported mapping");
-    Require(Made(ImportRequester::Map).made == mapBefore + 1, "GPU mapping on the map import thread: the worker made no map import");
-    Require(Imported(handle, memory.At(0), MappingBytes), "GPU mapping on the map import thread: the mapping is not imported after the drain");
+    Require(Made(ImportRequester::Map).made == mapBefore + 1 && Imported(handle, memory.At(0), MappingBytes), "GPU mapping: the mapping was not imported when the mapping call returned");
     const auto access = Made(ImportRequester::Access).made;
     const auto join = Made(ImportRequester::Join).made;
-    Require(Fill(device, memory.At(0), BlockBytes), "GPU mapping on the map import thread: the first use failed");
-    Require(Made(ImportRequester::Access).made == access && Made(ImportRequester::Join).made == join, "GPU mapping on the map import thread: the first use made an import of its own instead of using the one made at the mapping");
-    Unmap(memory.At(0));
-}
-
-void Retire(AgcDriver::VulkanDevice& device) {
-    const auto handle = device.Device();
-    Memory pool(16 * MappingBytes);
-    const auto slot = [&](std::size_t index) { return pool.At(2 * index * MappingBytes); };
-    {
-        const Slot memory{slot(0)};
-        ArmHook();
-        Map(memory.At(0), MappingBytes);
-        Require(WaitForHook(), "unmap during the background import: the import never started");
-        std::atomic<bool> unmapped{false};
-        std::thread unmapping([&] {
-            Unmap(memory.At(0));
-            unmapped = true;
-        });
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        const bool early = unmapped;
-        hookRelease = true;
-        unmapping.join();
-        Driver::DrainMapImports();
-        Require(!hookTimedOut, "unmap during the background import: the import was held past its limit");
-        Require(!early, "unmap during the background import: the unmap finished while the import still held the range");
-        Require(!Imported(handle, memory.At(0), MappingBytes), "unmap during the background import: the import outlived the unmap");
-    }
-    {
-        const Slot memory{slot(1)};
-        Map(memory.At(0), MappingBytes);
-        Driver::DrainMapImports();
-        Require(Imported(handle, memory.At(0), MappingBytes), "protect after the background import: the mapping was not imported");
-        GuestAllocations::Mutation().Protect(memory.At(0), MappingBytes, true, false, true, [] {});
-        Require(!Imported(handle, memory.At(0), MappingBytes), "protect after the background import: the import outlived the protect");
-        Unmap(memory.At(0));
-    }
-    {
-        const Slot memory{slot(2)};
-        Map(memory.At(0), MappingBytes);
-        Driver::DrainMapImports();
-        Require(Imported(handle, memory.At(0), MappingBytes), "unmap after the background import: the mapping was not imported");
-        Unmap(memory.At(0));
-        Require(!Imported(handle, memory.At(0), MappingBytes), "unmap after the background import: the import outlived the unmap");
-    }
-    {
-        const Slot held{slot(3)};
-        const Slot gone{slot(4)};
-        const auto heldStripes = AgcDriver::Graphics::MapImportGate::StripesOf(AddressOf(held.At(0)), AddressOf(held.At(MappingBytes)));
-        Require((heldStripes & AgcDriver::Graphics::MapImportGate::StripesOf(AddressOf(gone.At(0)), AddressOf(gone.At(MappingBytes)))).none(), "queued mapping unmapped before its import: the two mappings share an import stripe");
-        const auto importedBefore = Driver::MapImportCounters().imported;
-        const auto mapBefore = Made(ImportRequester::Map).made;
-        const auto skippedBefore = Driver::MapImportCounters().skipped;
-        ArmHook();
-        Map(held.At(0), MappingBytes);
-        Require(WaitForHook(), "queued mapping unmapped before its import: the first import never started");
-        Map(gone.At(0), MappingBytes);
-        Unmap(gone.At(0));
-        hookRelease = true;
-        Driver::DrainMapImports();
-        Require(!hookTimedOut, "queued mapping unmapped before its import: the first import was held past its limit");
-        Require(!Imported(handle, gone.At(0), MappingBytes), "queued mapping unmapped before its import: the unmapped range was imported");
-        Require(Made(ImportRequester::Map).made == mapBefore + 1, "queued mapping unmapped before its import: the worker made " + std::to_string(Made(ImportRequester::Map).made - mapBefore) + " map imports instead of one");
-        const auto counts = Driver::MapImportCounters();
-        Require(counts.skipped == skippedBefore + 1 && counts.imported == importedBefore + 1, "queued mapping unmapped before its import: the worker did not import the held entry and skip the unmapped one");
-        Unmap(held.At(0));
-    }
-}
-
-void Joined(AgcDriver::VulkanDevice& device) {
-    const auto handle = device.Device();
-    Memory memory(2 * MappingBytes);
-    auto* first = memory.At(0);
-    auto* second = memory.At(MappingBytes);
-    Map(first, MappingBytes);
-    Driver::DrainMapImports();
-    Require(Imported(handle, first, MappingBytes), "adjacent GPU mappings: the first mapping was not imported");
-    Dispatch();
-    const auto lockedBefore = Driver::MapImportCounters().underLock;
-    std::atomic<bool> held{false};
-    std::atomic<bool> release{false};
-    std::thread holder([&] {
-        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
-        held = true;
-        while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    });
-    while (!held) std::this_thread::yield();
-    const auto start = std::chrono::steady_clock::now();
-    Map(second, MappingBytes);
-    const auto waited = std::chrono::steady_clock::now() - start;
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    const bool importedUnderHolder = Imported(handle, first, 2 * MappingBytes);
-    release = true;
-    holder.join();
-    Driver::DrainMapImports();
-    Require(waited < std::chrono::seconds(2), "adjacent GPU mappings: the second mapping waited for the GPU lock");
-    Require(!importedUnderHolder, "adjacent GPU mappings: the joined import was made while another thread held the GPU lock");
-    Require(Imported(handle, first, 2 * MappingBytes), "adjacent GPU mappings: the two mappings are not covered by one import after the drain");
-    Require(Driver::MapImportCounters().underLock == lockedBefore + 1, "adjacent GPU mappings: the joined import was not made under the GPU lock on the map import thread");
-    const auto access = Made(ImportRequester::Access).made;
-    const auto join = Made(ImportRequester::Join).made;
-    Require(Fill(device, memory.At(MappingBytes - BlockBytes), 2 * BlockBytes), "adjacent GPU mappings: the use across the seam failed");
-    Require(Made(ImportRequester::Join).made == join && Made(ImportRequester::Access).made == access, "adjacent GPU mappings: the use across the seam made an import instead of using the joined one");
-    Unmap(second);
-    Unmap(first);
-}
-
-void Superseded(AgcDriver::VulkanDevice& device) {
-    const auto handle = device.Device();
-    Memory pool(8 * MappingBytes);
-    auto* held = pool.At(0);
-    auto* waiting = pool.At(4 * MappingBytes);
-    Memory used(MappingBytes);
-    const auto mapBefore = Made(ImportRequester::Map).made;
-    const auto countsBefore = Driver::MapImportCounters();
-    ArmHook();
-    Map(held, MappingBytes);
-    Require(WaitForHook(), "mapping passed by a refresh: the first import never started");
-    Map(waiting, MappingBytes);
-    Register(used.At(0), MappingBytes);
-    const bool filled = Fill(device, used.At(0), BlockBytes);
-    hookRelease = true;
-    Driver::DrainMapImports();
-    Require(!hookTimedOut, "mapping passed by a refresh: the first import was held past its limit");
-    Require(filled, "mapping passed by a refresh: the use that refreshes the imports failed");
-    Require(Imported(handle, held, MappingBytes), "mapping passed by a refresh: the mapping whose import a refresh passed was not imported");
-    Require(Imported(handle, waiting, MappingBytes), "mapping passed by a refresh: the queued mapping a refresh passed was not imported");
-    Require(Made(ImportRequester::Map).made == mapBefore + 2, "mapping passed by a refresh: the worker made " + std::to_string(Made(ImportRequester::Map).made - mapBefore) + " map imports instead of two");
-    const auto counts = Driver::MapImportCounters();
-    Require(counts.imported == countsBefore.imported + 2 && counts.skipped == countsBefore.skipped, "mapping passed by a refresh: the worker did not import both entries");
-    Unmap(used.At(0));
-    Unmap(waiting);
-    Unmap(held);
-}
-
-void Budget(AgcDriver::VulkanDevice& device) {
-    const auto handle = device.Device();
-    Memory memory(MappingBytes);
-    const auto before = Made(ImportRequester::Map);
-    const auto queuedBefore = Driver::MapImportCounters().queued;
-    AgcDriver::Graphics::SetHostImportBudget(BlockBytes);
-    Map(memory.At(0), MappingBytes);
-    Driver::DrainMapImports();
-    const auto after = Made(ImportRequester::Map);
-    const bool imported = Imported(handle, memory.At(0), MappingBytes);
-    AgcDriver::Graphics::SetHostImportBudget(0);
-    Require(Driver::MapImportCounters().queued == queuedBefore + 1, "GPU mapping over the import budget: the mapping was not queued to the map import thread");
-    Require(after.made == before.made && !imported, "GPU mapping over the import budget: the map import thread made the import");
-    Require(after.refused == before.refused + 1, "GPU mapping over the import budget: the map import was not refused");
-    const auto access = Made(ImportRequester::Access).made;
-    Require(Fill(device, memory.At(0), BlockBytes), "GPU mapping over the import budget: the first use failed");
-    Require(Made(ImportRequester::Access).made == access + 1, "GPU mapping over the import budget: the first use did not import the range");
-    Unmap(memory.At(0));
-}
-
-void Shutdown() {
-    Memory memory(4 * MappingBytes);
-    auto* held = memory.At(0);
-    auto* queued = memory.At(2 * MappingBytes);
-    const auto before = Driver::MapImportCounters();
-    ArmHook();
-    Map(held, MappingBytes);
-    Require(WaitForHook(), "shutdown with queued map imports: the first import never started");
-    Map(queued, MappingBytes);
-    std::atomic<bool> stopped{false};
-    std::thread stopping([&] {
-        try {
-            AgcDriverShutdown_nid_postfix();
-        } catch (...) {
-        }
-        stopped = true;
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    const bool early = stopped;
-    hookRelease = true;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (!stopped && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    const bool done = stopped;
-    stopping.join();
-    Require(done, "shutdown with queued map imports: the shutdown did not finish after the held import was released");
-    Require(!hookTimedOut, "shutdown with queued map imports: the held import was held past its limit");
-    Require(!early, "shutdown with queued map imports: the shutdown finished while the map import thread was still importing");
-    const auto stoppedCounts = Driver::MapImportCounters();
-    Require(stoppedCounts.queued == before.queued + 2 && stoppedCounts.skipped >= before.skipped + 1, "shutdown with queued map imports: the queued entry was not dropped at the shutdown");
-    auto* late = memory.At(MappingBytes);
-    const auto start = std::chrono::steady_clock::now();
-    Map(late, MappingBytes);
-    Driver::DrainMapImports();
-    Require(std::chrono::steady_clock::now() - start < std::chrono::seconds(2), "shutdown with queued map imports: a mapping after the shutdown waited");
-    Require(Driver::MapImportCounters().queued == stoppedCounts.queued, "shutdown with queued map imports: a mapping after the shutdown was queued");
-    Unmap(late);
-    Unmap(queued);
-    Unmap(held);
-}
-
-
-void Released(std::shared_ptr<AgcDriver::VulkanDevice>& device) {
-    Memory memory(MappingBytes);
-    const std::weak_ptr<AgcDriver::VulkanDevice> released = device;
-    device.reset();
-    ArmHook();
-    Map(memory.At(0), MappingBytes);
-    Require(WaitForHook(), "window release during a map import: the import never started");
-    std::atomic<bool> done{false};
-    bool alive = true;
-    std::thread releasing([&] {
-        AgcDriverReleaseWindow_nid_postfix(nullptr);
-        alive = !released.expired();
-        done = true;
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    const bool early = done;
-    hookRelease = true;
-    releasing.join();
-    Driver::DrainMapImports();
-    Require(!hookTimedOut, "window release during a map import: the import was held past its limit");
-    Require(!early, "window release during a map import: the release returned while the map import thread still held the device");
-    Require(!alive, "window release during a map import: the device outlived the release");
+    Require(Fill(device, memory.At(0), BlockBytes), "GPU mapping: the first use failed");
+    Require(Made(ImportRequester::Access).made == access && Made(ImportRequester::Join).made == join, "GPU mapping: the first use made an import of its own instead of using the one made at the mapping");
     Unmap(memory.At(0));
 }
 
@@ -420,7 +152,6 @@ public:
         AgcDriver::Graphics::SetHostImportWindow(BlockBytes);
         Map(First(), MappingBytes);
         Map(Second(), MappingBytes);
-        Driver::DrainMapImports();
         Require(Imported(handle, First(), MappingBytes) && Imported(handle, Second(), MappingBytes), std::string(name) + ": the two mappings were not imported at their mapping");
         Require(!Imported(handle, First(), 2 * MappingBytes), std::string(name) + ": the two mappings were joined at their mapping");
     }
@@ -434,6 +165,7 @@ public:
     std::uint8_t* First() const { return memory.At(0); }
     std::uint8_t* Second() const { return memory.At(MappingBytes); }
     std::uint8_t* Across() const { return memory.At(MappingBytes - BlockBytes); }
+    AgcDriver::Graphics::MapImportGate::Stripes Stripes() const { return AgcDriver::Graphics::MapImportGate::StripesOf(AddressOf(First()), AddressOf(First()) + 2 * MappingBytes); }
     bool Joined() const { return Imported(handle, First(), 2 * MappingBytes); }
     void SecondGone() { secondGone = true; }
 
@@ -451,12 +183,16 @@ bool FillHeld(AgcDriver::VulkanDevice& device, const void* pointer, std::size_t 
 
 template<typename Condition>
 bool WaitFor(Condition condition) {
-    const auto deadline = std::chrono::steady_clock::now() + HookLimit;
+    const auto deadline = std::chrono::steady_clock::now() + WaitLimit;
     while (!condition()) {
         if (std::chrono::steady_clock::now() >= deadline) return false;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     return true;
+}
+
+bool PreparationHeld() {
+    return WaitFor([] { return AgcDriver::Graphics::MapImportGate::WaitingImportsForTest() == 1; });
 }
 
 void Prepared(AgcDriver::VulkanDevice& device) {
@@ -524,7 +260,6 @@ void PreparedDropped(AgcDriver::VulkanDevice& device, bool protect) {
 
 void PreparedBudget(AgcDriver::VulkanDevice& device) {
     Seam seam(device, "join over the import budget");
-    Memory other(MappingBytes);
     Dispatch();
     AgcDriver::Graphics::Context probe{};
     probe.device = device.Device();
@@ -556,17 +291,16 @@ void PreparedBudget(AgcDriver::VulkanDevice& device) {
         return;
     }
     AgcDriver::Graphics::SetHostImportBudget(Large);
-    ArmHook();
-    Map(other.At(0), MappingBytes);
-    Require(WaitForHook(), "join over the import budget: the held map import never started");
+    std::optional<AgcDriver::Graphics::MapImportGate::ImportHold> hold(std::in_place, seam.Stripes());
     bool queuedUse = true;
     {
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
         queuedUse = FillHeld(device, seam.Across(), 2 * BlockBytes);
     }
     const auto queued = PreparedJoinCounters();
+    const bool held = PreparationHeld();
     AgcDriver::Graphics::SetHostImportBudget(pinned() + MappingBytes + MappingBytes / 2);
-    hookRelease = true;
+    hold.reset();
     Driver::DrainMapImports();
     const auto declined = PreparedJoinCounters();
     const auto triedDeclined = tried();
@@ -574,8 +308,7 @@ void PreparedBudget(AgcDriver::VulkanDevice& device) {
     const auto after = PreparedJoinCounters();
     const bool joined = seam.Joined();
     AgcDriver::Graphics::SetHostImportBudget(0);
-    Unmap(other.At(0));
-    Require(!hookTimedOut, "join over the import budget: the held map import was held past its limit");
+    Require(held, "join over the import budget: the preparation did not wait for the held import gate");
     Require(!queuedUse && queued.requested == full.requested + 1, "join over the import budget: a first use with budget room did not hand the join to the map import thread");
     Require(declined.declined == queued.declined + 1 && declined.prepared == queued.prepared, "join over the import budget: the map import thread prepared a join the budget lost room for");
     Require(after.requested == declined.requested, "join over the import budget: the use after the decline handed the join to the map import thread again");
@@ -613,6 +346,65 @@ void PreparedReserved(AgcDriver::VulkanDevice& device) {
     Require(room >= 2 * MappingBytes, "import beside a prepared join: an import made while the join waited for the GPU lock used the budget the prepared join holds");
 }
 
+void Shutdown(AgcDriver::VulkanDevice& device) {
+    Seam seam(device, "shutdown during a prepared join");
+    Dispatch();
+    std::optional<AgcDriver::Graphics::MapImportGate::ImportHold> hold(std::in_place, seam.Stripes());
+    bool firstUse = true;
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        firstUse = FillHeld(device, seam.Across(), 2 * BlockBytes);
+    }
+    const bool held = PreparationHeld();
+    std::atomic<bool> stopped{false};
+    std::thread stopping([&] {
+        try {
+            AgcDriverShutdown_nid_postfix();
+        } catch (...) {
+        }
+        stopped = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const bool early = stopped;
+    hold.reset();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!stopped && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool done = stopped;
+    stopping.join();
+    Require(!firstUse && held, "shutdown during a prepared join: the join was not being prepared on the map import thread");
+    Require(!early, "shutdown during a prepared join: the shutdown finished while the map import thread was still preparing");
+    Require(done, "shutdown during a prepared join: the shutdown did not finish after the preparation was released");
+    Driver::DrainMapImports();
+}
+
+void Released(std::shared_ptr<AgcDriver::VulkanDevice>& device) {
+    Seam seam(*device, "window release during a prepared join");
+    Dispatch();
+    std::optional<AgcDriver::Graphics::MapImportGate::ImportHold> hold(std::in_place, seam.Stripes());
+    bool firstUse = true;
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        firstUse = FillHeld(*device, seam.Across(), 2 * BlockBytes);
+    }
+    const bool held = PreparationHeld();
+    const std::weak_ptr<AgcDriver::VulkanDevice> released = device;
+    device.reset();
+    std::atomic<bool> done{false};
+    bool alive = true;
+    std::thread releasing([&] {
+        AgcDriverReleaseWindow_nid_postfix(nullptr);
+        alive = !released.expired();
+        done = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const bool early = done;
+    hold.reset();
+    releasing.join();
+    Require(!firstUse && held, "window release during a prepared join: the join was not being prepared on the map import thread");
+    Require(!early, "window release during a prepared join: the release returned while the map import thread still held the device");
+    Require(!alive, "window release during a prepared join: the device outlived the release");
+}
+
 void JoinedInPlace(AgcDriver::VulkanDevice& device, const std::string& name) {
     Seam seam(device, name.c_str());
     const auto before = PreparedJoinCounters();
@@ -624,14 +416,8 @@ void JoinedInPlace(AgcDriver::VulkanDevice& device, const std::string& name) {
 }
 
 void Synchronous(AgcDriver::VulkanDevice& device) {
-    const auto handle = device.Device();
     Memory memory(MappingBytes);
-    const auto mapBefore = Made(ImportRequester::Map).made;
-    const auto queuedBefore = Driver::MapImportCounters().queued;
-    Map(memory.At(0), MappingBytes);
-    Require(Made(ImportRequester::Map).made == mapBefore + 1 && Imported(handle, memory.At(0), MappingBytes), "GPU mapping with APS5_NO_MAP_IMPORT_THREAD: the mapping was not imported when the mapping call returned");
-    Require(Driver::MapImportCounters().queued == queuedBefore, "GPU mapping with APS5_NO_MAP_IMPORT_THREAD: the mapping was queued to the map import thread");
-    Unmap(memory.At(0));
+    Mapped(device, memory);
     JoinedInPlace(device, "join with APS5_NO_MAP_IMPORT_THREAD");
 }
 
@@ -654,7 +440,6 @@ int main(int argc, char** argv) {
         }
         struct ShutdownGuard {
             ~ShutdownGuard() {
-                AgcDriver::Graphics::MapImportGate::SetUnlockedHookForTest(nullptr);
                 try {
                     AgcDriverShutdown_nid_postfix();
                 } catch (...) {
@@ -662,20 +447,15 @@ int main(int argc, char** argv) {
             }
         } shutdown;
         auto device = DriverTestAccess::Device();
-        Require(device != nullptr, "GPU mapping on the map import thread: the driver has no device");
+        Require(device != nullptr, "GPU mapping: the driver has no device");
         Memory adopt(MappingBytes);
         Register(adopt.At(0), MappingBytes);
         if (!Fill(*device, adopt.At(0), BlockBytes)) {
             std::puts("skipped, the device does not import guest memory");
             return VulkanTestSkipped;
         }
-        AgcDriver::Graphics::MapImportGate::SetUnlockedHookForTest(&HoldImport);
-        const std::string_view mode = argc > 1 ? argv[1] : "--queued";
-        if (mode == "--queued") Queued(*device);
-        else if (mode == "--retire") Retire(*device);
-        else if (mode == "--joined") Joined(*device);
-        else if (mode == "--superseded") Superseded(*device);
-        else if (mode == "--budget") Budget(*device);
+        const std::string_view mode = argc > 1 ? argv[1] : "--mapped";
+        if (mode == "--mapped") Mapped(*device, Memory(MappingBytes));
         else if (mode == "--synchronous") Synchronous(*device);
         else if (mode == "--switched") Switched(*device);
         else if (mode == "--prepared") Prepared(*device);
@@ -683,7 +463,7 @@ int main(int argc, char** argv) {
         else if (mode == "--prepared_protect") PreparedDropped(*device, true);
         else if (mode == "--prepared_budget") PreparedBudget(*device);
         else if (mode == "--prepared_reserved") PreparedReserved(*device);
-        else if (mode == "--shutdown") Shutdown();
+        else if (mode == "--shutdown") Shutdown(*device);
         else if (mode == "--released") Released(device);
         else throw std::invalid_argument("unknown mode " + std::string(mode));
         Unmap(adopt.At(0));
