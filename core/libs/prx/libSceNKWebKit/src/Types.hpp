@@ -1,5 +1,6 @@
 #pragma once
 
+#include "prx/libSceNKWebKit/include/ContextClientExports.hpp"
 #include "prx/libSceNKWebKit/src/Object.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -442,6 +443,7 @@ public:
     Retained<Object> lastMessageName;
     Retained<Object> lastMessageBody;
     bool clientConfigured = false;
+    WKConnectionClientV0 client{};
 };
 
 class MessageListener final : public ObjectOf<ObjectType::MessageListener> {

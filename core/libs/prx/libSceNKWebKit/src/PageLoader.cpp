@@ -280,10 +280,12 @@
 
 #include "prx/libSceNKWebKit/include/PublicSuffixExports.hpp"
 #include "prx/libSceNKWebKit/include/UrlParserExports.hpp"
+#include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/BackForwardList.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/DocumentReader.hpp"
+#include "prx/libSceNKWebKit/src/NavigationData.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/RunLoop.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
@@ -400,6 +402,24 @@ void SetUnreachableURL(Frame& frame, Retained<URL> unreachableURL) {
 
 ProcessPool& PoolOf(const Page& page) {
     return static_cast<ProcessPool&>(page.loader->Context());
+}
+
+void DidFinishLaunching(ProcessPool& pool, WebProcess& process) {
+    if (!process.running) return;
+    process.identifier = NextProcessIdentifier();
+    if (!std::exchange(pool.visitedLinksPopulated, true)) {
+        const auto client = pool.historyClient;
+        if (client.populateVisitedLinks) client.populateVisitedLinks(&pool, client.base.clientInfo);
+    }
+    const auto client = pool.connectionClient;
+    if (client.didCreateConnection) client.didCreateConnection(&pool, process.connection.Get(), client.base.clientInfo);
+}
+
+void AskForInitializationUserData(const ProcessPool& pool) {
+    const auto client = pool.injectedBundleClient;
+    if (!client.getInjectedBundleInitializationUserData) return;
+    const auto* userData = client.getInjectedBundleInitializationUserData(&pool, client.base.clientInfo);
+    if (userData) WKRelease(userData);
 }
 
 }  // namespace
@@ -567,6 +587,10 @@ void PageLoader::Terminate() {
     const auto ended = process;
     if (!ended->running) return;
     const auto protectedPage = Retained<Page>::Share(&page);
+    ended->running = false;
+    if (const auto connection = ended->connection; connection && connection->client.didClose)
+        connection->client.didClose(connection.Get(), connection->client.base.clientInfo);
+
     std::vector<Retained<Page>> pages;
     for (auto* attached : ended->pages) pages.push_back(Retained<Page>::Share(attached));
 
@@ -701,11 +725,12 @@ void PageLoader::launchProcess(const char* function) {
         launched->launched = true;
         launched->running = true;
         launched->context = Retained<Object>::Share(&pool);
-        pool.webProcesses.push_back(launched);
-        DispatchOnMainRunLoop([launching = std::weak_ptr(launched)] {
-            const auto process = launching.lock();
-            if (process && process->running) process->identifier = NextProcessIdentifier();
+        launched->connection = Make<Connection>();
+        DispatchOnMainRunLoop([launching = std::weak_ptr(launched), sharedPool = Retained<ProcessPool>::Share(&pool)] {
+            if (const auto process = launching.lock()) DidFinishLaunching(*sharedPool, *process);
         });
+        AskForInitializationUserData(pool);
+        pool.webProcesses.push_back(launched);
     }
     if (process != launched) leaveProcess();
     auto previous = std::exchange(process, std::move(launched));
@@ -974,6 +999,25 @@ void PageLoader::didFinishLoad(const Load& load) {
     if (!tellsClientInTransaction) tellClient();
 }
 
+void PageLoader::didNavigateWithNavigationData(const Load& load) {
+    auto& pool = PoolOf(page);
+    const auto client = pool.historyClient;
+    if (!client.didNavigateWithNavigationData) return;
+    const auto data = Make<NavigationData>(nullptr, load->url, load->url);
+    const auto frame = page.mainFrame;
+    client.didNavigateWithNavigationData(&pool, &page, data.Get(), frame.Get(), client.base.clientInfo);
+}
+
+void PageLoader::didUpdateHistoryTitle(const Load& load) {
+    auto& pool = PoolOf(page);
+    const auto client = pool.historyClient;
+    if (!client.didUpdateHistoryTitle) return;
+    const auto title = Make<String>(*load->title);
+    const auto url = load->IsAlternate() ? UnreachableURLOf(*load) : nullptr;
+    const auto frame = page.mainFrame;
+    client.didUpdateHistoryTitle(&pool, &page, title.Get(), url.Get(), frame.Get(), client.base.clientInfo);
+}
+
 void PageLoader::didReceiveTitle(const std::u16string& title) {
     const PageLoadState::Transaction transaction(pageLoadState);
     pageLoadState.SetTitle(title);
@@ -1030,6 +1074,7 @@ void PageLoader::webPageLoadSubstituteData(const Load& load) {
     if (load->IsAlternate() && !load->reloadsCurrentItem) {
         currentItem = Make<BackForwardListItem>(load->unreachableURL, nullptr, load->unreachableURL);
         post([item = currentItem](PageLoader& loader) { static_cast<BackForwardList&>(*loader.page.backForwardList).AddItem(item); });
+        post([load](PageLoader& loader) { loader.didNavigateWithNavigationData(load); });
     }
     if (load->usesNetwork && load->isEmpty) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     post([load](PageLoader& loader) { loader.didCommitLoad(load); });
@@ -1046,6 +1091,7 @@ void PageLoader::webPageLoadSubstituteData(const Load& load) {
 void PageLoader::webPageUpdateTitle(const Load& load) {
     if (documentLoad != load) return;
     if (currentItem) post([item = currentItem, load](PageLoader&) { item->title = Make<String>(*load->title); });
+    post([load](PageLoader& loader) { loader.didUpdateHistoryTitle(load); });
     post([load](PageLoader& loader) { loader.didReceiveTitle(load->title->substr(0, kMaximumTitleLength)); });
 }
 

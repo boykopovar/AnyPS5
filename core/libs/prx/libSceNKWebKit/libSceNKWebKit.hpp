@@ -158,3 +158,4 @@
 #include "prx/libSceNKWebKit/include/SQLiteFileSystemDatabaseExports.hpp"
 #include "prx/libSceNKWebKit/include/DisplayListDrawGlyphsExports.hpp"
 #include "prx/libSceNKWebKit/include/PageLoadExports.hpp"
+#include "prx/libSceNKWebKit/include/ContextClientExports.hpp"

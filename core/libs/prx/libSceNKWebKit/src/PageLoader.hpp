@@ -98,6 +98,7 @@ struct WebProcess {
     bool hasCommittedLoad = false;
     bool hasCommittedLoadBesidesAbout = false;
     std::optional<std::string> site;
+    Retained<Connection> connection;
 
     std::uint64_t Ask(Answer answer);
     void AnswerQuestion(std::uint64_t question);
@@ -206,6 +207,8 @@ private:
     void didFinishDocumentLoad(const Load& load);
     void didReachLayoutMilestone();
     void didFinishLoad(const Load& load);
+    void didNavigateWithNavigationData(const Load& load);
+    void didUpdateHistoryTitle(const Load& load);
     void didReceiveTitle(const std::u16string& title);
 
     void webPageLoadData(const Load& load);

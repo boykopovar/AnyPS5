@@ -54,18 +54,15 @@
 #include "prx/libSceNKWebKit/include/PageLoadExports.hpp"
 
 #include "prx/libSceNKWebKit/src/BackForwardList.hpp"
+#include "prx/libSceNKWebKit/src/ClientReader.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/PageLoader.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libc/include/General.hpp"
-#include "prx/libc/include/GuestArena.hpp"
 
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <iterator>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -81,30 +78,6 @@ View::~View() {
 }  // namespace NKWebKit
 
 namespace {
-
-struct ErrnoGuard {
-    int savedErrno = errno;
-    ~ErrnoGuard() noexcept { errno = savedErrno; }
-};
-
-void CopyInClient(void* destination, const void* source, std::size_t size, const char* function) {
-    const ErrnoGuard guard;
-    if (size - 1 > std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(source)) GuestFault_nid_no_patch(function);
-    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, size);
-    if (!GuestReadable_nid_no_patch(source, size) || !GuestCopyIn_nid_no_patch(destination, source, size)) GuestFault_nid_no_patch(function);
-}
-
-template <typename TLatest, typename... TOlder>
-TLatest ReadClient(const WKPageClientBase* source, const char* function, std::size_t latestSize = sizeof(TLatest)) {
-    const std::size_t sizes[] = {sizeof(TOlder)..., latestSize};
-    TLatest client{};
-    if (!source) return client;
-    WKPageClientBase base{};
-    CopyInClient(&base, source, sizeof(base), function);
-    if (base.version < 0) GuestFault_nid_no_patch(function);
-    if (static_cast<std::size_t>(base.version) < std::size(sizes)) CopyInClient(&client, source, sizes[base.version], function);
-    return client;
-}
 
 bool HasRemovedCallback(const WKPageLoaderClientV6& client) {
     return client.didFinishDocumentLoadForFrame || client.didSameDocumentNavigationForFrame || client.didReceiveTitleForFrame
@@ -291,7 +264,7 @@ void APS5_VABI WKPageLoadPlainTextStringWithUserData(const void* pageRef, const 
 
 void APS5_VABI WKPageSetPageLoaderClient(const void* pageRef, const WKPageClientBase* client) {
     auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, __func__);
-    const auto loaderClient = ReadClient<WKPageLoaderClientV6, WKPageLoaderClientV0, WKPageLoaderClientV1, WKPageLoaderClientV2, WKPageLoaderClientV3, WKPageLoaderClientV4, WKPageLoaderClientV5>(client, __func__);
+    const auto loaderClient = NKWebKit::ReadClient<WKPageLoaderClientV6, WKPageLoaderClientV0, WKPageLoaderClientV1, WKPageLoaderClientV2, WKPageLoaderClientV3, WKPageLoaderClientV4, WKPageLoaderClientV5>(client, __func__);
     if (HasRemovedCallback(loaderClient)) GuestFault_nid_no_patch(__func__);
     loader.SetLoaderClient(loaderClient);
 }
@@ -300,17 +273,17 @@ void APS5_VABI WKPageSetPageNavigationClient(const void* pageRef, const WKPageCl
     auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, __func__);
     constexpr std::size_t latestSizeOfWebKit610 = sizeof(WKPageNavigationClientV2) + sizeof(WKPageUnusedCallback);
     const auto latestSize = NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610 ? latestSizeOfWebKit610 : sizeof(WKPageNavigationClientV3);
-    loader.SetNavigationClient(ReadClient<WKPageNavigationClientV3, WKPageNavigationClientV0, WKPageNavigationClientV1, WKPageNavigationClientV2>(client, __func__, latestSize));
+    loader.SetNavigationClient(NKWebKit::ReadClient<WKPageNavigationClientV3, WKPageNavigationClientV0, WKPageNavigationClientV1, WKPageNavigationClientV2>(client, __func__, latestSize));
 }
 
 void APS5_VABI WKPageSetPagePolicyClient(const void* pageRef, const WKPageClientBase* client) {
     auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, __func__);
-    loader.SetPolicyClient(ReadClient<WKPagePolicyClientV2, WKPagePolicyClientV0, WKPagePolicyClientV1>(client, __func__));
+    loader.SetPolicyClient(NKWebKit::ReadClient<WKPagePolicyClientV2, WKPagePolicyClientV0, WKPagePolicyClientV1>(client, __func__));
 }
 
 void APS5_VABI WKPageSetPageStateClient(const void* pageRef, const WKPageClientBase* client) {
     auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, __func__);
-    loader.SetStateClient(ReadClient<WKPageStateClientV0>(client, __func__));
+    loader.SetStateClient(NKWebKit::ReadClient<WKPageStateClientV0>(client, __func__));
 }
 
 void APS5_VABI WKPageStopLoading(const void* pageRef) {

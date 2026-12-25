@@ -1,5 +1,6 @@
 #pragma once
 
+#include "prx/libSceNKWebKit/include/ContextClientExports.hpp"
 #include "prx/libSceNKWebKit/src/Object.hpp"
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
@@ -241,6 +242,10 @@ mutable Retained<IconDatabase> iconDatabase;
     Retained<Object> defaultPageGroup;
     std::shared_ptr<WebProcess> unlaunchedProcess;
     std::vector<std::weak_ptr<WebProcess>> webProcesses;
+    WKContextConnectionClientV0 connectionClient{};
+    WKContextHistoryClientV0 historyClient{};
+    WKContextInjectedBundleClientV2 injectedBundleClient{};
+    bool visitedLinksPopulated = false;
 };
 
 class WebsiteDataStoreConfiguration final : public ObjectOf<ObjectType::WebsiteDataStoreConfiguration> {
