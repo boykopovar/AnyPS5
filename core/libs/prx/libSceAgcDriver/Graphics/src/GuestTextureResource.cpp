@@ -424,6 +424,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
         result.gcnLinearGeneral = ShaderRecompiler::GcnImageTilingIndex(gcnTiling) == 31u;
         if (dimension == TextureDimension::k1DArray || dimension == TextureDimension::k2DArray) result.gcnAllocatedSlices = std::max(gcnArrayDepth, depth + 1u);
         if (dimension == TextureDimension::kCube) result.gcnAllocatedSlices = std::max(gcnArrayDepth * 6u, depth + 1u);
+        if (result.gcnAllocatedSlices == 1u) result.gcnAllocatedSlices = 0u;
         requireDescribed(result.gcnPitch >= width, "PS4 texture descriptor has a pitch below its width");
     }
     result.linearPitch = linearPitch;
