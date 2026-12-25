@@ -244,6 +244,7 @@ private:
     TextureRepack copyRepack = TextureRepack::Float10_11_11;
     std::uint32_t copyWidth = 0, copyHeight = 0, copyLevels = 0, copyLayers = 0, copyElementBytes = 0;
     std::uint32_t copyTexelsPerElement = 4;
+    std::uint32_t copyDepth = 1;
 };
 
 VkFormat AttachmentProxyFormat(const Context& context, VkFormat format);
@@ -314,6 +315,7 @@ public:
     void WriteBack();
     // Deferred write-back (APS5_EAGER_WRITEBACK=1 stores at once instead).
     void MarkDirty();
+    void RequireDccKeysWritableForFirstWrite() const;
     void MarkWholeWritten();
     void MarkUnitsWritten(const std::vector<bool>& units);
     std::vector<VkRect2D> UnitRects(const std::vector<bool>& units) const;
@@ -322,6 +324,7 @@ public:
     void MarkSliceDirty(std::uint32_t slice, std::uint32_t count = 1);
     bool MarkDrawn(std::uint32_t slice, std::uint32_t count, VkRect2D scissor);
     void Flush(const char* reason = "cache eviction");
+    void Evict(const char* reason);
     void Detach();
     bool Dirty() const;
     bool CanReclaimCompleted(const Recorder& recorder) const;
@@ -345,9 +348,10 @@ public:
     static void SetPendingHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
     static constexpr std::uint64_t SmallStoreBytes = 64 * 1024;
     static constexpr std::uint64_t OccasionalStoreBytes = 1024 * 1024;
+    static constexpr std::uint64_t FirstStoreBytes = 64 * 1024 * 1024;
     static constexpr std::uint64_t OccasionalWriteFlips = 8;
     static std::size_t StoreSmallPending(const char* reason);
-    static void StoreReadbackBeforeLabel(const char* reason, VkDevice device = VK_NULL_HANDLE);
+    static void StoreReadbackBeforeLabel(const char* reason, VkDevice device = VK_NULL_HANDLE, bool completionLabel = false);
     static std::size_t StoreDrawnLinear(const char* reason);
     static void NoteFlip();
     static std::uint64_t FlipSerial();
@@ -574,6 +578,7 @@ public:
     // The cached, live image whose surface is exactly [address, address + bytes), if any (the newest
     // of several: see ClassifyFill).
     static std::shared_ptr<StorageTexture> FindLive(std::uint64_t address, std::uint64_t bytes);
+    static std::vector<std::pair<std::shared_ptr<StorageTexture>, std::vector<bool>>> DepthPlaneWriters(const StorageTexture& mirror, const std::vector<bool>& units);
     static std::uint64_t LiveBudgetBytes();
     static std::pair<std::size_t, std::uint64_t> LiveUncached(VkDevice device);
     // Whether the two surfaces differ in nothing but their address (and DCC metadata).
@@ -641,6 +646,7 @@ public:
     static std::uint64_t RewatchedConfirms();
     static std::uint64_t GuestSnapshots();
     static std::uint64_t OccasionalLabelStores();
+    static std::uint64_t CompletionLabelStores();
     std::uint64_t GuestBytes() const;
     std::uint64_t BudgetBytes() const;
     std::size_t OriginalSnapshotBytes() const { return original.capacity(); }
@@ -842,7 +848,8 @@ private:
     bool otherPendingInside(std::uint64_t address, std::size_t bytes) const;
     // Marks `count` tracked layers from `first` pending and registers the image (MarkDirty's
     // registration; APS5_EAGER_WRITEBACK=1 stores at once instead).
-    void markLayersPending(std::uint32_t first, std::uint32_t count);
+    void markLayersPending(std::uint32_t first, std::uint32_t count, bool countForFlip = true);
+    bool hasTiledReadbackEdges() const;
     std::optional<std::vector<bool>> withoutUnmapped(const std::vector<bool>& layers);
     // Registers or unregisters the image as its pending layers say (after a write-back).
     void reconcilePending();
@@ -872,7 +879,7 @@ private:
     // With `layerShift`, an array image tracked per layer also accepts a pending image that is
     // whole array layers of it (the same format, extent, mips, tile mode and samples, its base
     // this base plus *layerShift layers): its unit j is this image's unit *layerShift + j.
-    std::shared_ptr<StorageTexture> pendingAlias(std::uint32_t* layerShift = nullptr) const;
+    std::shared_ptr<StorageTexture> pendingAlias(std::uint32_t* layerShift = nullptr, bool shorter = false) const;
     // Per unit of this image, whether anything stamped the alias's unit there since the alias's
     // generation of it (GuestMemory::BlockWritten, also for units the alias does not cover);
     // false when the alias's memory is not tracked.
@@ -896,6 +903,7 @@ private:
     // Whether the results the last hook skip left pending over its access (AccessKeptByCpu) are
     // still the pending ones and a write-back for the range would store them.
     bool skippedResultsInside(std::uint64_t address, std::size_t bytes) const;
+    bool unitInside(const StorageTexture& source, std::uint32_t unit) const;
     std::uint64_t borrowUnits(StorageTexture& source, const std::vector<bool>& units, std::uint32_t shift);
     void forgetBorrowed(std::uint32_t first, std::uint32_t count);
     bool clearByKeysFill(DccKeys keys, std::uint8_t key);
@@ -981,6 +989,9 @@ private:
     std::uint32_t trackedLayers = 1;
     std::uint64_t trackedLayerBytes = 0;
     std::vector<std::uint64_t> layerGeneration;
+    std::vector<std::uint64_t> layerStoredStamp;
+    std::vector<std::uint64_t> layerResultsSince;
+    void stampStored(std::uint64_t from, std::uint64_t to);
     std::vector<std::uint64_t> layerPendingSince;
     std::vector<std::uint64_t> layerRecorded;
     std::vector<std::uint64_t> gpuWrittenAt;
@@ -1047,6 +1058,7 @@ private:
     std::vector<std::uint64_t> flushNotes;
     std::uint64_t writtenFlip = 0;
     std::atomic<bool> writtenOccasionally{false};
+    std::atomic<bool> repeatedWriteThisFlip{false};
     std::uint64_t version = 0;
     std::uint64_t writes = 0;
     std::uint64_t zeroForgetMarks = 0;
@@ -1069,6 +1081,7 @@ private:
     // no fill may put results into this one (guarded by the live-image registry lock).
     bool released = false;
     std::atomic<bool> cached{false};
+    std::atomic<bool> evicted{false};
     // The present a consumer last proved the image current at (NoteProved).
     mutable std::atomic<std::uint64_t> provedPresent{0};
     mutable std::atomic<bool> usedUnlisted{false};

@@ -11,12 +11,17 @@
 namespace AgcDriver::GcnPackets {
 
 inline constexpr std::uint32_t OpNop = 0x10;
+inline constexpr std::uint32_t OpDrawIndirectMulti = 0x2c;
+inline constexpr std::uint32_t OpDrawIndexIndirectMulti = 0x38;
 inline constexpr std::uint32_t OpSurfaceSync = 0x43;
 inline constexpr std::uint32_t OpEventWriteEop = 0x47;
 inline constexpr std::uint32_t OpEventWriteEos = 0x48;
 inline constexpr std::uint32_t OpReleaseMem = 0x49;
 inline constexpr std::uint32_t OpDmaData = 0x50;
 inline constexpr std::uint32_t OpAcquireMem = 0x58;
+inline constexpr std::uint32_t OpDrawIndirectCountMulti = 0x9c;
+inline constexpr std::uint32_t OpDrawIndexIndirectCountMulti = 0x9d;
+inline constexpr std::uint32_t PredicateBit = 1;
 inline constexpr std::uint32_t DmaRegisterDestination = 1u << 27;
 inline constexpr std::uint32_t DmaNoDestinationIncrement = 1u << 29;
 inline constexpr std::uint32_t CpDmaReadTagsBytes = 0xc08bu * 4;
@@ -34,12 +39,28 @@ inline void Append(std::vector<std::uint32_t>& out, std::initializer_list<std::u
     out.insert(out.end(), words);
 }
 
+constexpr bool IndirectMultiDraw(std::uint32_t opcode) {
+    return opcode == OpDrawIndirectMulti || opcode == OpDrawIndexIndirectMulti || opcode == OpDrawIndirectCountMulti || opcode == OpDrawIndexIndirectCountMulti;
+}
+
 constexpr bool Lowers(std::uint32_t opcode) {
-    return opcode == OpEventWriteEop || opcode == OpEventWriteEos || opcode == OpReleaseMem || opcode == OpSurfaceSync || opcode == OpDmaData;
+    return IndirectMultiDraw(opcode) || opcode == OpEventWriteEop || opcode == OpEventWriteEos || opcode == OpReleaseMem || opcode == OpSurfaceSync || opcode == OpDmaData;
 }
 
 inline bool Lower(std::vector<std::uint32_t>& out, std::span<const std::uint32_t> packet) {
-    switch ((packet[0] >> 8) & 0xffu) {
+    const auto opcode = (packet[0] >> 8) & 0xffu;
+    switch (opcode) {
+        case OpDrawIndirectMulti:
+        case OpDrawIndexIndirectMulti:
+            if (packet.size() != 7) return false;
+            Append(out, {Header(opcode, 9) | (packet[0] & PredicateBit), packet[1], packet[2], packet[3], 0, packet[4], 0, 0, packet[5], packet[6]});
+            return true;
+        case OpDrawIndirectCountMulti:
+        case OpDrawIndexIndirectCountMulti:
+            if (packet.size() != 10) throw std::runtime_error("invalid indirect count multi-draw size");
+            out.push_back(Header(opcode == OpDrawIndirectCountMulti ? OpDrawIndirectMulti : OpDrawIndexIndirectMulti, 9) | (packet[0] & PredicateBit));
+            out.insert(out.end(), packet.begin() + 1, packet.end());
+            return true;
         case OpEventWriteEop:
             if (packet.size() != 6) throw std::runtime_error("invalid EVENT_WRITE_EOP size");
             Append(out, {Header(OpReleaseMem, 7), packet[1] & EventControlMask, packet[3] & 0xe3000000u, packet[2], packet[3] & 0xffffu, packet[4], packet[5], 0});

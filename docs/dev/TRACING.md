@@ -229,14 +229,14 @@ Keep `--out` outside extracted packages and inputs, including configured `--cont
 
 If a title reads its packaged assets through `/hostapp`, set `"hostapp_from_app0": true` in its `--titles` entry. The runner links `hostapp` to the staged `app0` directory. Both paths see the same file overrides and writes. The extracted package stays unchanged. By default the runner leaves `hostapp` absent. On Windows, creating the directory symlink requires Developer Mode or permission to create symbolic links.
 
-A title's `files` in `tools/titles.json` adds files to its prepared folders before each run. Each key is a path under `app0/`, `data/` or `download0/`, and each value is either `{"text": ...}`, written as given, or `{"content": <path>}`, copied from the directory passed with `--content`. Content is data that cannot be committed, such as a game's own data files. A title whose content is missing still runs, and `summary.md` lists it under `Ran without content`. vkQuake (PPSA99010) reads `quake/pak0.pak`, which is `id1/pak0.pak` from id Software's shareware `quake106.zip` (MD5 `5906e5998fc3d896ddaf5e6a62e03abb`). Its entry also turns off ray-traced shadows: their first compute pipelines take longer to build than the title waits for the GPU (#6118). Afterglow (PPSA47770) runs with `APS5_ASYNC_PIPELINE_WORDS=1000000`: the pipeline of a 95,468-byte pixel shader, about 2.5 million SPIR-V words, takes longer to build on the draw than the title waits for the submission to retire, and the title then exits with `submission retirement failed` on every start. SudokuZen (PPSA50001) and Surround Sound Studio (PPSA99051) run with `APS5_ASYNC_PIPELINE_WORDS=100000` for the same reason: on the cold run the pipeline of their 21,652-byte pixel shader, about 337,000 SPIR-V words, is built on the draw, and both exit with `submission retirement failed` before their first present. VLC (PPSA85300) reads `vlc/testsrc2-720p.mp4`, made with `ffmpeg -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 20 -c:v libx264 -profile:v high -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart testsrc2-720p.mp4`, skips its first-run setup through `prefs.txt`, and plays the clip from its library with one Cross press. Ruffle Flash (PPSA68091) reads `ruffle/testsrc2.swf`, made with `ffmpeg -f lavfi -i testsrc2=size=640x360:rate=24 -t 20 -c:v flv1 -q:v 5 -an testsrc2.swf` (Sorenson H.263 frames; ffmpeg's JPEG-frame SWF stays on its first frame in Ruffle), and plays it from its library with one Cross press; its built-in demo is an empty 18-byte SWF.
+A title's `files` in `tools/titles.json` adds files to its prepared folders before each run. Each key is a path under `app0/`, `data/`, `download0/` or `_sd/`, and each value is either `{"text": ...}`, written as given, or `{"content": <path>}`, copied from the directory passed with `--content`. Content is data that cannot be committed, such as an app's own data files or a save. `_sd/` is the save-data directory beside the executable, which the work directory clearing removes before every run, so a save staged there lets a run start from a fixed point in the title instead of from its first-run menus; copy every file of the save directory, `.param` and `.blocks` included. A title whose content is missing still runs, and `summary.md` lists it under `Ran without content`. vkQuake (PPSA99010) reads `quake/pak0.pak`, which is `id1/pak0.pak` from id Software's shareware `quake106.zip` (MD5 `5906e5998fc3d896ddaf5e6a62e03abb`). Its entry also turns off ray-traced shadows: their first compute pipelines take longer to build than the title waits for the GPU (#6118). Afterglow (PPSA47770) runs with `APS5_ASYNC_PIPELINE_WORDS=1000000`: the pipeline of a 95,468-byte pixel shader, about 2.5 million SPIR-V words, takes longer to build on the draw than the title waits for the submission to retire, and the title then exits with `submission retirement failed` on every start. SudokuZen (PPSA50001) and Surround Sound Studio (PPSA99051) run with `APS5_ASYNC_PIPELINE_WORDS=100000` for the same reason: on the cold run the pipeline of their 21,652-byte pixel shader, about 337,000 SPIR-V words, is built on the draw, and both exit with `submission retirement failed` before their first present. VLC (PPSA85300) reads `vlc/testsrc2-720p.mp4`, made with `ffmpeg -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 20 -c:v libx264 -profile:v high -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart testsrc2-720p.mp4`, skips its first-run setup through `prefs.txt`, and plays the clip from its library with one Cross press. Ruffle Flash (PPSA68091) reads `ruffle/testsrc2.swf`, made with `ffmpeg -f lavfi -i testsrc2=size=640x360:rate=24 -t 20 -c:v flv1 -q:v 5 -an testsrc2.swf` (Sorenson H.263 frames; ffmpeg's JPEG-frame SWF stays on its first frame in Ruffle), and plays it from its library with one Cross press; its built-in demo is an empty 18-byte SWF.
 
 `SDL_AUDIODRIVER` is inherited and defaults to `dummy` (silent); set it to `wasapi` or another SDL driver to exercise a title's audio path.
 
 ## CSV exports
 
 - `tools/performance_csv.py <baseline> <candidate>` exports a performance comparison as CSV. Empty metric cells mean the value was not reported. `--require-matching-context` rejects differences in recorded configuration and machine or title metadata. Verify scene and input separately. `--spreadsheet-safe` modifies formula-like text cells for spreadsheet import.
-- `tools/trace_intervals_csv.py <summary>` exports the trace interval summaries as CSV. `--require-complete` requires at least one interval, a consistent capture identity, no dropped events, and contiguous interval times and present numbers.
+- `tools/trace_intervals_csv.py <summary>` exports the trace interval summaries as CSV, with the MiB moved per present in total (`transfer_mib_per_present`) and by reason (`<reason>_mib_per_present`, empty for a line without `transfer_bytes`, as on Linux and macOS). `--require-complete` requires at least one interval, a consistent capture identity, no dropped events, and contiguous interval times and present numbers.
   Without this option, a file with no interval rows produces only the CSV header. Use `--require-complete` in scripts
   that need a usable capture. It requires an explicit `trace_dropped: false` in each interval.
   CSV rows follow the interval records in file order. `identity_changed` compares each row with the preceding
@@ -269,7 +269,7 @@ both change fields are empty. Keep missing cells distinct from numeric zero when
 ### First run
 
 Use Python 3.10 or newer from the repository root. Substitute `python3` or `py -3` for `python`
-if needed. The [sample reports](../run-report-fixtures) work without a build, a game or network access.
+if needed. The [sample reports](../run-report-fixtures) work without a build, an app or network access.
 
 ```sh
 python tools/diagnostics.py summary docs/run-report-fixtures/stop-missing-function.json --json
@@ -278,7 +278,7 @@ python tools/diagnostics.py summary docs/run-report-fixtures/stop-missing-functi
 Look at `artifacts[0].outcome`. The sample aborted at `first-draw` with zero presented frames.
 The high-severity finding records the stop. The medium-severity finding counts one call to
 `libSceNpTrophy!sceNpTrophyCreateContext`. The top-level `status` is `complete` because the
-analysis succeeded. The game's exit is a separate field.
+analysis succeeded. The app's exit is a separate field.
 
 ### Desktop walkthrough
 
@@ -303,6 +303,45 @@ details. The Evidence and Raw JSON views show up to 250000 characters. Sanitizat
 path, token, identity and environment patterns. Free text and unknown fields may still contain
 personal data. Keep original logs and captures private.
 
+### Built-in investigation guide
+
+Run `python tools/diagnostics.py guide --compact` for an index of questions. Choose one topic
+to get its checks, or pass an existing input to select topics from recorded evidence.
+The guide works offline and never launches a game or executes the suggested steps.
+
+```sh
+python tools/diagnostics.py guide crash --json
+python tools/diagnostics.py guide missing-function --input docs/run-report-fixtures/stop-missing-function.json
+python tools/diagnostics.py guide --input docs/run-report-fixtures/killed-recovered.json --compact
+python tools/diagnostics.py guide --input docs/run-report-fixtures/stop-none.json --against docs/run-report-fixtures/stop-crash.json
+python tools/diagnostics.py guide performance --budget-ms 16.667 --compact
+```
+
+Read `suggested_topics` as investigation leads. A crash workflow can also cover an abort.
+For example, the missing-function report has a recorded stop and a missing call. Use
+`inspect_finding` for the highest-ranked finding or choose a step from
+`workflows["missing-function"].steps` to inspect recorded calls. Steps are argument arrays.
+Replace the whole `INPUT` or `AFTER` argument with a trusted local path and pass the array
+after `python tools/diagnostics.py` without a shell. Reuse results for identical steps.
+The guide does not include report messages in command arguments.
+
+With `--input`, the guide parses the artifact. Check `status` and `errors` first. Exit 7 carries
+partial evidence, as in the recovered example. `--top` limits finding references and errors
+to five each by default. Check `findings_omitted` and `errors_omitted` before treating a list
+as exhaustive. `--against` checks both inputs using the comparison rules below.
+`unavailable` lists absent sections and optional budget support. The guide only adds a frame
+budget to suggested commands when the installed digest supports it. Use `guide --full` for all
+workflows. The topic index and static workflows need no input files.
+
+### Check capture settings and inspect evidence
+
+In the desktop window, open a report, choose a topic or keep **auto**, then select **Guide**.
+Read the proposed checks and missing evidence. Choose a section and select **View evidence**.
+The original report remains available. To check the recording fields without launching anything,
+select **Check setup** or run `python tools/diagnostics.py readiness --exe PATH --output NEW_DIRECTORY`.
+This checks the capture window, directory and permissions, and reports free space.
+Only an actual recording can confirm runtime support.
+
 ### Choose an investigation
 
 For automation, run `python tools/diagnostics.py capabilities --compact` once per checkout.
@@ -311,7 +350,7 @@ Each row gives arguments to append to `python tools/diagnostics.py`.
 
 | Question | Arguments | Evidence to check |
 |---|---|---|
-| Why did startup stop or the game crash? | `findings INPUT --severity high` | Stop reason and source, then the last log and stack |
+| Why did startup stop or the app crash? | `findings INPUT --severity high` | Stop reason and source, then the last log and stack |
 | Which functions were reached? | `analyze INPUT --section libraries` | Run report call counts or runtime graph providers |
 | Which frames were slow? | `analyze INPUT --section frames --top 5` | Frame intervals, spikes and optional budget data |
 | Which threads were active or waiting? | `analyze INPUT --section cpu` or `analyze INPUT --section waits` | Recorded scopes, folded time and longest waits |
@@ -386,6 +425,35 @@ Use the same scene and machine for both captures. Check the recorded configurati
 before interpreting deltas. For a speed claim, include the [required evidence](../../CONTRIBUTING.md)
 from `tools/trace_digest.py` on main and the change.
 
+### Compare report collections
+
+Use a dedicated directory of AnyPS5 run reports. Start with one fixture in PowerShell.
+
+```powershell
+$sample = 'docs/run-report-fixtures/stop-missing-function.json'
+$archive = Join-Path $env:TEMP ("diagnostics-" + [guid]::NewGuid() + ".json")
+$result = python tools/diagnostics.py aggregate $sample --full --output $archive | ConvertFrom-Json
+$result.groups | Format-Table
+python tools/diagnostics.py evidence $archive --group $result.groups[0].group
+python tools/diagnostics.py evidence $archive --finding $result.groups[0].sample
+```
+
+Replace the sample with a folder to scan JSON and gzipped JSON reports recursively.
+Use `--group-by function`, `library` or `finding` (includes stops) and `--rank-by titles`, `runs` or `calls`.
+Inspect errors, duplicate counts and missing title IDs. Identical copies count once.
+Conflicting reports for one run ID are excluded. A frequent call alone does not establish a cause.
+
+Save the full archive outside the input folder. It includes evidence and can contain private stop messages.
+Review it before sharing. Evidence reads the saved snapshot without reopening the reports.
+A finding ID can match several reports with the same filename. Check the run key and content hash.
+Use `--top` to increase the default ten matches. Source locations and debt links reflect the checkout
+where the archive was created. Check that revision before relying on a line number.
+
+Run `python tools/diagnostics.py history before.json middle.json after.json` with distinct runs of one title
+in time order. The transitions record first observations, persistent findings and findings seen again.
+A change in stage or content version, missing coverage or a partial report makes disappearances uncertain.
+Check the scene, build and settings before concluding a regression or fix.
+
 ### Input and output limits
 
 The artifact ID uses the basename within one directory. Finding IDs also include the category
@@ -431,8 +499,8 @@ cache, capture settings and duration. A missing finding is only an observation a
 ### Recording
 
 ```sh
-python tools/diagnostics.py capture --exe path/to/game.exe --profile performance --delay 5 --duration 30 --timeout 120 --output captures/run1 --json
-python tools/diagnostics.py capture --exe path/to/game.exe --profile frames --delay 600 --duration 120 --output captures/run2 --json
+python tools/diagnostics.py capture --exe path/to/app.exe --profile performance --delay 5 --duration 30 --timeout 120 --output captures/run1 --json
+python tools/diagnostics.py capture --exe path/to/app.exe --profile frames --delay 600 --duration 120 --output captures/run2 --json
 ```
 
 Use a trusted relinked executable with native trace support. The performance profile selects
@@ -442,7 +510,7 @@ Supply `--cwd` to override the executable directory and repeat `--arg=VALUE` for
 The GUI accepts a JSON string array. A new directory holds configuration, stdout, stderr and
 native artifacts. Redirected output differs from clean console benchmarking. Allow space for logs.
 The runtime closes the recording window on presents. Successful collection leaves a running
-game open. Stop, Ctrl+C, timeout or creating the specified `--cancel-file` terminates the direct
+app open. Stop, Ctrl+C, timeout or creating the specified `--cancel-file` terminates the direct
 child while recording. Launch the executable directly. Detached descendants are outside this control.
 
 ### Local tool discovery

@@ -1,6 +1,6 @@
-# Game testing
+# App testing
 
-Running a game is a big effort for the community: a legally dumped title, a suitable machine, hours of setup, often a PR build, and time spent watching it run. Many runs end early with a crash or a stall. Every run is still useful, so this page asks for as much information as possible from each one. A failed run with a complete log helps as much as a successful one.
+Running an app is a big effort for the community: a legally dumped title, a suitable machine, hours of setup, often a PR build, and time spent watching it run. Many runs end early with a crash or a stall. Every run is still useful, so this page asks for as much information as possible from each one. A failed run with a complete log helps as much as a successful one.
 
 For user options see [USAGE](../user/USAGE.md); for internals see [ARCHITECTURE](ARCHITECTURE.md).
 
@@ -19,14 +19,14 @@ onto a different target. Exit status 1 lists differences to review. Status 2 mea
   with `--fetch` to update and check that remote's main branch.
   Add `--strict` to reject a branch that is behind the base even when the test merge is clean.
   A conflict or a strict-mode rejection exits with status 1. Use `--json` to inspect the counts in scripts.
-- Convert the title from plain ELF files (`tools/unwrap_self.py` unwraps a dump's `eboot.bin` and `.prx`):
-  - Linux: `relinker --registry src/eboot.elf app.elf`
-  - Windows: `relinker --windows --registry src/eboot.elf app.exe`. Without `--windows` the output is an ELF file whatever its name, and Windows refuses to start it (exit code 216, "not compatible with the version of Windows").
-  - macOS: `relinker --macos --registry --to-rosetta src/eboot.elf app` on Apple silicon with Rosetta. Use `--to-intel` on Intel Macs. `tools/title_run.py` selects these flags for local smoke runs when the build contains the macOS runtime libraries.
-  - `tools/unwrap_self.py --verbose <input> <output>` also prints the container size, the offset of the inner ELF and the numbers of program headers and SELF records, then one line per program header with its type, virtual address, file size and new file offset, adding the old offset when the segment moved. A refused container, or an error reading the input or writing the output, exits with status 2.
+- Pass `eboot.bin` directly to the relinker. The executable and each bundled `.prx` can be either ELF or fSELF.
+  - Linux: `relinker --registry src/eboot.bin app.elf`
+  - Windows: `relinker --windows --registry src/eboot.bin app.exe`. Without `--windows` the output is an ELF file whatever its name, and Windows refuses to start it (exit code 216, "not compatible with the version of Windows").
+  - macOS: `relinker --macos --registry --to-rosetta src/eboot.bin app` on Apple silicon with Rosetta. Use `--to-intel` on Intel Macs. `tools/title_run.py` selects these flags for local smoke runs when the build contains the macOS runtime libraries.
+  - To inspect segment offsets or extract a standalone ELF from fSELF, optionally run `python3 tools/unwrap_self.py eboot.bin eboot.elf --verbose`.
 - A dump whose `app0` holds `ampr_assets.index` and `ampr_assets-*.pak` was repacked for [ampr_emu](https://github.com/drakmor/ampr_emu): the packed files were removed from `app0`, and only ampr_emu reads the packs. Restore them first with ampr_emu's `tools/ampr_pack.py unpack --index app0/ampr_assets.index --output <dir>` and copy the files missing from `app0`. Without them a Unity title stops at start-up on the missing `Media/Resources/unity default resources`.
 - Convert every module the title loads from its own folders (`sce_module/`, `Media/Modules/`, `Media/Plugins/`). Unity titles need `--module-dir Media/Modules --module-dir Media/Plugins`. The relinker writes each converted module as `<name>.guest.prx` into `app0/` beside the output, in the module's own folder, and lists it in the `Arrange the files like this` tree it prints. Keep the original `.prx` next to it.
-- `libs/` holds only AnyPS5's own libraries, from `build/core/libs/libs` (not `unpatched/`). A game module placed there fails to load (error 193 on Windows). A self-built `libs/` on Windows also needs `libgcc_s_seh-1.dll`, `libstdc++-6.dll` and `libwinpthread-1.dll` from the toolchain's `mingw64/bin`, or every library fails with error 126 ([USAGE](../user/USAGE.md#runtime-layout)).
+- `libs/` holds only AnyPS5's own libraries, from `build/core/libs/libs` (not `unpatched/`). An app module placed there fails to load (error 193 on Windows). A self-built `libs/` on Windows also needs `libgcc_s_seh-1.dll`, `libstdc++-6.dll` and `libwinpthread-1.dll` from the toolchain's `mingw64/bin`, or every library fails with error 126 ([USAGE](../user/USAGE.md#runtime-layout)).
 - Run `tools/import_audit.py` on the registries. Exit code 1 means an import or a needed library is missing; the report also lists `stub` imports, which throw when called, and `--strict-stubs` makes them fail the audit too.
   `tools/audit_dump.py <app0> --relinker <relinker> --libs build/core/libs/libs` (`--windows` on Windows, `--to-intel` on an Intel host) does the
   unwrapping, the conversion with `--registry` and the audit in one step, from every module folder above and `.prx`
@@ -89,7 +89,7 @@ cmd /c '.\app.exe > run.log 2>&1'
 
 A compositor or window capture can lag behind the title's rendered frames. An unchanged capture alone does not establish a hang, and an advancing present counter does not establish that the captured scene is current. Record the capture method and request/file times; compare visible animation or a scene transition before treating an image as evidence of progress or a stall.
 
-For a native frame, use the [screenshot key](../user/USAGE.md#screenshots) or set `APS5_SCREENSHOT_TRIGGER` before launch and create a regular file at that path to request the next presented frame. The process consumes the file; recreate it for another request and use a separate path per process. `ANYPS5_SCREENSHOTS` selects the PNG directory. The trigger works with `APS5_NO_PAD_INPUT=1`, so a capture need not change the input or focus the window. A native PNG records the game's display buffer, not physical monitor scan-out.
+For a native frame, use the [screenshot key](../user/USAGE.md#screenshots) or set `APS5_SCREENSHOT_TRIGGER` before launch and create a regular file at that path to request the next presented frame. The process consumes the file; recreate it for another request and use a separate path per process. `ANYPS5_SCREENSHOTS` selects the PNG directory. The trigger works with `APS5_NO_PAD_INPUT=1`, so a capture need not change the input or focus the window. A native PNG records the app's display buffer, not physical monitor scan-out.
 
 Keep screenshot requests outside a timed comparison window: readback and PNG encoding add work. If a window capture and a native frame disagree, retain both with their times and report the uncertainty rather than using either alone to diagnose a freeze.
 
@@ -157,7 +157,7 @@ Make the copy after all processes of the source run have exited. Keep the source
 Include, in this order:
 
 1. The build: the `main` commit, each PR applied on top with its head, and any local change. A result from an integration branch should stay distinguishable after one of its PRs merges.
-2. Title ID and content version, not only the game name.
+2. Title ID and content version, not only the app name.
 3. Host: CPU, OS (and kernel on Linux), the GPU as the `Selected GPU name=` line names it, the driver version, AC or battery, and the display refresh rate. Start with `ANYPS5_HOST_REPORT=1` and paste the [host report](../user/USAGE.md#host-report) for the CPU, OS, GPU, driver and Vulkan items; AC or battery and the refresh rate are not in it.
 4. The exact command and every `APS5_*` / `ANYPS5_*` variable, the in-game settings if they differ from the defaults, and whether the caches were empty or warm.
 5. How far the title got (menu, a save, a scene) and what stopped it: the exit code and the last 200 log lines, plus the kernel line (Linux) or crash report (Windows) for a crash.

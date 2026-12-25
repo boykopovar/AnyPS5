@@ -156,7 +156,7 @@ int main(int argc, char** argv) {
     InternalSegmentInfo segment{};
     Require(sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix(&segment) == 0);
     Require(segment.address == program.segments[0].address && segment.size == program.segments[0].size);
-    Require(ThrowsInvalidArgument([] { sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix(nullptr); }));
+    Require(Faults("sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix", [] { sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix(nullptr); }));
     errno = 71;
     Require(ThrowsInvalidArgument([] { sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix(reinterpret_cast<InternalSegmentInfo*>(0x10)); }));
     Require(errno == 71);
@@ -215,7 +215,8 @@ int main(int argc, char** argv) {
         Require(sceKernelGetModuleInfoFromAddr(reinterpret_cast<std::uintptr_t>(add), flags, &invalid) == SCE_KERNEL_ERROR_EINVAL);
         Require(std::all_of(reinterpret_cast<const unsigned char*>(&invalid), reinterpret_cast<const unsigned char*>(&invalid + 1), [](unsigned char value) { return value == 0; }));
     }
-    Require(ThrowsInvalidArgument([&] { sceKernelGetModuleInfoFromAddr(reinterpret_cast<std::uintptr_t>(add), 0, nullptr); }));
+    for (const int flags : {-1, 0, 3, 4, 8})
+        Require(Faults("sceKernelGetModuleInfoFromAddr", [&] { sceKernelGetModuleInfoFromAddr(reinterpret_cast<std::uintptr_t>(add), flags, nullptr); }));
     std::vector<KernelModule> everyModule(64);
     std::vector<KernelModule> titleOnlyModules(64);
     std::size_t everyCount = 0;

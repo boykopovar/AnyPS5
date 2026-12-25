@@ -773,6 +773,25 @@ void manifest() {
     rejectsText(entryWith("description", "12"), 3, "description must be a string: `12`");
 }
 
+void rejectedValues() {
+    rejectsText("format = 2\n", 1, "unsupported format: `2`");
+    rejectsText("format = \"1\"\n", 1, "format must be an integer: `1`");
+    rejectsText(header("main_target = 5\n"), 2, "main_target must be a nonempty string: `5`");
+    rejectsText(header("linux_base = -1\n"), 2, "linux_base must be a non-negative integer: `-1`");
+    const auto untyped = [](const std::string& expected, const std::string& value) {
+        return header("[[patch]]\ntarget = \"a\"\nva = 1\nexpected = " + expected + "\nvalue = " + value + "\n");
+    };
+    rejectsText(untyped("0x10", "\"01\""), 5, "expected must be a hex byte string without a type: `0x10`");
+    rejectsText(untyped("\"00\"", "17"), 6, "value must be a hex byte string without a type: `17`");
+    rejectsText(untyped("\"00\"", "\"0102\""), 6, "expected and value must have the same width: `0102`");
+    rejects([] { ParsePatchFile(typedEntry("u8", "256", "0")); }, "expected does not fit u8: `256`");
+    rejects([] { ParsePatchFile(typedEntry("i8", "0", "-129")); }, "value does not fit i8: `-129`");
+    rejects([] { ParsePatchFile(typedEntry("u32", "0", "7", "min = 8\n")); }, "value is below min: `7`");
+    rejects([] { ParsePatchFile(typedEntry("u32", "0", "0x9", "max = 8\n")); }, "value is above max: `0x9`");
+    rejects([] { ParsePatchFile(typedEntry("u32", "0", "8", "align = -4\n")); }, "align must be positive: `-4`");
+    rejects([] { ParsePatchFile(typedEntry("u32", "0", "12", "align = 8\n")); }, "value is not a multiple of align: `12`");
+}
+
 void reservedNames() {
     for (const char* reserved : {"format", "relinker_version", "relinker_commit", "config", "config_sha256", "main_target", "linux_base", "settings", "settings_sha256"})
         rejects([&] { ParsePatchFile(namedEntry(reserved)); }, "line 3: name is reserved");
@@ -873,6 +892,7 @@ int main() {
         rangeFailureInVerify();
         verifyWindowsOutput();
         manifest();
+        rejectedValues();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

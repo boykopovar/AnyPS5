@@ -70,6 +70,7 @@ std::uint32_t RuntimeMipCount(SpirvEmitterState& state, std::uint32_t resource) 
 }
 
 std::uint32_t CubeFaceLimit(SpirvEmitterState& state, std::uint32_t resource) {
+    if (state.program.Info().images.at(resource).table != NoTable) return ConstantU32(state, 0u);
     if (!state.registrationModules) return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::CubeFaceLimitBase + resource, 0u);
     const auto descriptorDword = offsetof(RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t);
     const auto typeWord = RuntimeImageDword(state, resource, descriptorDword + 3u);

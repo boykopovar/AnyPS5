@@ -29,6 +29,7 @@ constexpr std::uint32_t SAVE_DATA_MOUNT_MODE_CREATE2 = 32;
 constexpr std::uint32_t SAVE_DATA_UMOUNT_MODE_BACKUP = 0x10000;
 constexpr std::uint32_t SAVE_DATA_UMOUNT_MODE_BACKUP_FORCE = 0x1;
 constexpr std::uint32_t SAVE_DATA_UMOUNT_MODE_INVALIDATE = 0x2;
+constexpr std::uint32_t SAVE_DATA_PREPARE_MODE_MASK = 0x3;
 
 constexpr std::uint64_t SAVE_DATA_BLOCKS_MIN2 = 96;
 constexpr std::uint64_t SAVE_DATA_BLOCKS_MAX = 16384;
@@ -56,6 +57,7 @@ struct MountSlot {
     std::string real_path;
     std::int32_t resource = 0;
     std::string transaction_dir;
+    bool committed = false;
 
     std::string data_path() const {
         return transaction_dir.empty() ? real_path : transaction_dir + "/save";

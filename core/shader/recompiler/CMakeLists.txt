@@ -4,7 +4,7 @@ function(add_shader_recompiler target runtimeTarget)
         message(FATAL_ERROR "Shader recompiler requires an existing runtime target: ${runtimeTarget}")
     endif()
 
-    if(ANYPS5_ENABLE_SPIRV_TOOLS AND NOT TARGET SPIRV-Tools-opt)
+    if(NOT TARGET SPIRV-Tools-static)
         set(SPIRV-Headers_SOURCE_DIR "${ANYPS5_SPIRV_HEADERS_SOURCE_DIR}")
         set(SPIRV_SKIP_EXECUTABLES ON)
         set(SPIRV_SKIP_TESTS ON)
@@ -238,9 +238,7 @@ function(add_shader_recompiler target runtimeTarget)
     set(shaderCacheSubmoduleStamps)
     if(NOT ANYPS5_USE_SYSTEM_DEPS)
         set(shaderCacheSubmodules "${ANYPS5_SPIRV_HEADERS_SOURCE_DIR}" "${ANYPS5_GLSLANG_SOURCE_DIR}")
-        if(ANYPS5_ENABLE_SPIRV_TOOLS)
-            list(APPEND shaderCacheSubmodules "${PROJECT_SOURCE_DIR}/3rdparty/SPIRV-Tools")
-        endif()
+        list(APPEND shaderCacheSubmodules "${PROJECT_SOURCE_DIR}/3rdparty/SPIRV-Tools")
         foreach(submodule IN LISTS shaderCacheSubmodules)
             list(APPEND shaderCacheSubmoduleStamps "${submodule}/CMakeLists.txt")
             if(NOT GIT_FOUND)
@@ -279,11 +277,10 @@ function(add_shader_recompiler target runtimeTarget)
     set(shaderCacheReviewedNames
             BdaAbi::AssignWrittenBlocks
             BdaAbi::DecodeWrittenBlock
-            BdaAbi::EncodeWrittenBlock
             BdaAbi::OtherFaults
             BdaAbi::RangesOrdered
-            BdaAbi::WrittenBlockWords
-            BdaAbi::WrittenGranules
+            BdaAbi::WrittenBufferBytes
+            BdaAbi::WrittenPageCount
             BuildBarycentricGeometryShader
             BuildBarycentricTessellationShaders
             BuildPreparedShaderKey
@@ -320,6 +317,7 @@ function(add_shader_recompiler target runtimeTarget)
             PipelineSpecialization::WorkgroupOffsetWords
             PixelInput
             PointFilteredSamplerWord
+            SamplerUsesBorderColorTable
             PixelInputBit
             RayTracingStrict
             RayTracingMiss
@@ -350,12 +348,14 @@ function(add_shader_recompiler target runtimeTarget)
             RuntimeAbi::RequireVersion
             GcnGuestShaders
             SetGcnGuestShaders
+            ExchangeThreadGcnGuestShadersOverride
             GcnImageTilingIndex
             GcnImagePitch
             GcnImagePow2Pad
             RuntimeAbi::HeapCapacity
             RuntimeAbi::UintStorageImageBinding
             SampledTextureNumericClass
+            IsConvertedSignedTextureFormat
             SetDebugProbeActive
             SrtEvaluatingBranch
             ShaderCacheDirectory
@@ -367,7 +367,11 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::EncodeResult
             ShaderDiskCache::EntryDirectory
             ShaderDiskCache::MappedBytes
+            ShaderDiskCache::PipelineCacheFileName
+            ShaderDiskCache::SeedMarker
             ShaderDiskCache::SourceVersion
+            PipelineSpecialization::RuntimeDescriptorFields
+            ShaderDiskCache::ValidateCachedSpirv
             SrgbDecodeBit
             SrgbUnormFormat
             FindUserDataTail
@@ -384,6 +388,8 @@ function(add_shader_recompiler target runtimeTarget)
             SplitTableCall
             BuildSplitTableCallPrograms
             ContinueTableCall
+            MergeTableCalls
+            TableCallSitesMergeable
             BuildTableCallContinuation
             PrepareTableCallContinuation
             BuildTableCallContinuationCallee
@@ -438,10 +444,11 @@ function(add_shader_recompiler target runtimeTarget)
             ${runtimeTarget}
             glslang
             SPIRV
+            SPIRV-Tools-static
     )
 
     if(ANYPS5_ENABLE_SPIRV_TOOLS)
-        target_link_libraries(${target} PRIVATE SPIRV-Tools-opt SPIRV-Tools-static)
+        target_link_libraries(${target} PRIVATE SPIRV-Tools-opt)
     endif()
     target_compile_definitions(${target} PUBLIC ANYPS5_ENABLE_SPIRV_TOOLS=$<BOOL:${ANYPS5_ENABLE_SPIRV_TOOLS}>)
     if(BUILD_TESTING AND NOT TARGET spanned_uniformity_tests)

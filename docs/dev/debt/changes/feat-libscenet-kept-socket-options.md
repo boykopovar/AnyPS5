@@ -1,5 +1,0 @@
-# libSceNet
-
-## change [sceNetSetsockopt socket-level options]
-
-- [sceNetSetsockopt socket-level options](../../../core/libs/prx/libSceNet/Export.cpp) (libSceNet) - a `SOL_SOCKET` option it does not handle returns `EOPNOTSUPP`. Titles checked set two of them, named as in [shadPS4's `net_types.h`](https://github.com/shadps4-emu/shadPS4/blob/main/src/core/libraries/net/net_types.h): `SO_POLICY` (`0x1201`) once each in PPSA01494, PPSA21564, PPSA30839 and PPSA31162; `SO_USECRYPTO` (`0x20000`) twice in PPSA02225; what they do on the console is unknown. `0x1`, `0x40`, `0x400`, `0x800`, `0x2000`, `SO_SNDLOWAT` and `SO_RCVLOWAT`, and `0x4000` and `0x8000` on set, run libkernel's option code with the gaps its entries list, and are only stored: `SO_TIMESTAMP` and `SO_BINTIME` add no control message to `sceNetRecvmsg`. A PS5 (firmware 13.59, payload process, [#18108](https://github.com/boykopovar/AnyPS5/pull/18108)) accepts them through libSceNet; the values it reads back there are measured only through libkernel.

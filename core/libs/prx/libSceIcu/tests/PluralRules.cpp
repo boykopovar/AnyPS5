@@ -256,9 +256,31 @@ void Run() {
 
 } // namespace UplrulesKeywordsAndSelect
 
+namespace PluralRulesHeap {
+
+void* APS5_VABI Allocate(const void*, std::size_t size) {
+    return std::malloc(size);
+}
+
+void* APS5_VABI Reallocate(const void*, void* memory, std::size_t size) {
+    return std::realloc(memory, size);
+}
+
+void APS5_VABI Release(const void*, void* memory) {
+    std::free(memory);
+}
+
+} // namespace PluralRulesHeap
+
 void CheckIcuPluralRules() {
+    std::int32_t status = 0;
+    u_cleanup_nid_postfix();
+    u_setMemoryFunctions_nid_postfix(nullptr, PluralRulesHeap::Allocate, PluralRulesHeap::Reallocate,
+                                     PluralRulesHeap::Release, &status);
+    IcuRecoveredTest::Require(status == 0, "install a guest allocator for keyword enumerations");
     UplrulesClose::Run();
     UplrulesKeywordsAndSelect::Run();
     UplrulesOpenForType::Run();
     PluralRulesGuestPointers::Run();
+    u_cleanup_nid_postfix();
 }
