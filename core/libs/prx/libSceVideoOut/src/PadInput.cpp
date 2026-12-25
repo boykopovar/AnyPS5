@@ -526,7 +526,7 @@ static std::vector<HostBinding> HostBindings(std::string_view mapping) {
 
 static bool EventsTellState(const std::vector<HostBinding>& bindings, const char* output, bool stick) {
     if (output == nullptr) return true;
-    const auto drives = [&](const HostBinding& binding) { return binding.output == output; };
+    const auto drives = [name = std::string_view(output)](const HostBinding& binding) { return binding.output.size() == name.size() && SDL_strncasecmp(binding.output.data(), name.data(), name.size()) == 0; };
     const auto own = std::ranges::find_if(bindings, drives);
     if (own == bindings.end()) return true;
     if (std::ranges::count_if(bindings, drives) > 1 || (stick && !own->input.starts_with('a'))) return false;

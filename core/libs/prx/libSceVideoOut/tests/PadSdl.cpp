@@ -701,7 +701,7 @@ void MappingsOutsideTheUsual(PadInput& padInput, DisplayWindow& window) {
     Require(device >= 0);
     std::array<char, 33> guid{};
     SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(device), guid.data(), static_cast<int>(guid.size()));
-    Require(SDL_GameControllerAddMapping((std::string(guid.data()) + "," + desc.name + ",a:b0,leftx:a0,rightx:a0,lefty:b1,lefttrigger:b2,").c_str()) >= 0);
+    Require(SDL_GameControllerAddMapping((std::string(guid.data()) + "," + desc.name + ",a:b0,leftx:a0,rightx:a0,LeftY:b1,lefttrigger:b2,").c_str()) >= 0);
     SDL_Event event{};
     event.type = SDL_CONTROLLERDEVICEADDED;
     event.cdevice.which = device;
