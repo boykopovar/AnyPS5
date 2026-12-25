@@ -1,7 +1,9 @@
 #include "BdaAbi.hpp"
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/ResourceProgram.hpp"
+#include "Optimization/SrtWalker.hpp"
 #include "Optimization/SrtWalker/SrtDescriptorEvaluation.hpp"
+#include "Optimization/SrtWalker/SrtEvaluator.hpp"
 #include "Optimization/SrtWalker/SrtTape.hpp"
 #include "Recompiler.hpp"
 
@@ -95,6 +97,12 @@ void TapeKnowsEveryOperation() {
         {"UGreaterThanEqual32", IrOpcode::UGreaterThanEqual32, {5u, 5u}, 1u},
         {"UGreaterThanEqual32", IrOpcode::UGreaterThanEqual32, {4u, 5u}, 0u},
         {"UGreaterThanEqual32", IrOpcode::UGreaterThanEqual32, {0x80000000u, 1u}, 1u},
+        {"SMax32", IrOpcode::SMax32, {4u, 8u}, 8u},
+        {"SMax32", IrOpcode::SMax32, {0xffffffffu, 1u}, 1u},
+        {"SMax32", IrOpcode::SMax32, {0x80000000u, 0xffffffffu}, 0xffffffffu},
+        {"UMax32", IrOpcode::UMax32, {4u, 8u}, 8u},
+        {"UMax32", IrOpcode::UMax32, {0xffffffffu, 1u}, 0xffffffffu},
+        {"UMax32", IrOpcode::UMax32, {0x7fffffffu, 0x80000000u}, 0x80000000u},
         {"BitCount32", IrOpcode::BitCount32, {0xf00000ffu}, 12u},
         {"BitCount32", IrOpcode::BitCount32, {0u}, 0u},
         {"FindILsb32", IrOpcode::FindILsb32, {0x80000100u}, 8u},
@@ -110,6 +118,9 @@ void TapeKnowsEveryOperation() {
     for (const auto& operation : operations) {
         IrResourcePlan plan;
         FillPlan(plan, operation);
+        auto* result = plan.descriptorSources[0].dwords[0];
+        Require(SrtWalker().ValidateRuntimeValue(plan, result), std::string(operation.name) + ": the runtime validator refused the operation");
+        Require(Detail::Evaluator::MayEvaluate(plan, result), std::string(operation.name) + ": MayEvaluate refused the operation");
         const auto* tape = Detail::SrtTape::For(plan);
         Require(tape != nullptr, std::string(operation.name) + ": the plan has no tape");
         const SrtRuntime runtime{};
