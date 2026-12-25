@@ -95,7 +95,7 @@ overlap. The interval measures host flip completions. With `--json`, requesting 
 | `APS5_TRACE_IMAGE_TABLE` | Image-table resource materialization and descriptor selection. |
 | `APS5_TRACE_INDIRECT_DRAWS` | Indirect draw packets that pass the draw precheck. |
 | `APS5_TRACE_LABEL` | A matching `RELEASE_MEM` when recorded, and nearby `RELEASE_MEM`, `WRITE_DATA`, `COPY_DATA`, `DMA_DATA` and `WAIT_REG_MEM` packets when executed. Set the value to the guest address in hexadecimal. |
-| `APS5_TRACE_MEMTYPE` | Every 10 s on Windows, `[memtype]`: per PS5 direct-memory type, the allocated bytes and how many of them the CPU wrote, the GPU wrote, both wrote, and the CPU wrote after the GPU had written the same page, since start (physical bytes, so an alias counts once), and the written bytes outside direct memory. |
+| `APS5_TRACE_MEMTYPE` | Every 10 s on Windows, `[memtype]`: per PS5 direct-memory type, the allocated bytes and how many of them the CPU wrote, the GPU wrote, both wrote, the CPU wrote after the GPU had written the same page, the CPU may have written without proof (`cpu unproven`), and only the GPU wrote (`gpu only`), since start (physical bytes, so an alias counts once), and the written bytes outside direct memory. |
 | `APS5_TRACE_LATE_LABELS` | GPU label writes observed after their waiting submission was handled. |
 | `APS5_TRACE_QUERY` | Every sixteenth guest-memory page query, including cost and caller address. |
 | `APS5_TRACE_RESOURCE_KEY_MISSES` | Resource-content key changes that cause draw or dispatch resource-cache misses. |

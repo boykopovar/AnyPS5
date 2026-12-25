@@ -152,7 +152,7 @@ bool SweepSubscription(const WriteSubscription& subscription);
 bool SubscriptionBumpsSince(const WriteSubscription& subscription, std::uint64_t generation, std::vector<std::uint64_t>& blocks, std::vector<std::uint64_t>& lookupBlocks);
 void TrimSubscriptionBumps(WriteSubscription& subscription, std::uint64_t generation);
 std::uint64_t WriteBlockOf(std::uint64_t address);
-enum class WriterSource : std::uint8_t { Cpu, Gpu };
+enum class WriterSource : std::uint8_t { Cpu, Gpu, Unproven };
 void SetWriterHook(void (*hook)(WriterSource source, std::uint64_t address, std::size_t bytes));
 void NoteGpuWrite(std::uint64_t address, std::size_t bytes);
 void NoteGpuPending(std::uint64_t address, std::size_t bytes);

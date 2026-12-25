@@ -266,14 +266,32 @@ int Ledger() {
     const auto& d = TotalOf(summary, 9);
     Require(d.allocated == 0 && d.cpu == MiB && d.gpu == 0, "type 9 without an allocation: allocated " + std::to_string(d.allocated) + " " + Bytes(d));
     Require(summary.outsideCpu == 2 * MiB && summary.outsideGpu == MiB + 2 * LedgerPage, "outside cpu " + std::to_string(summary.outsideCpu) + " gpu " + std::to_string(summary.outsideGpu) + ": not 2 MiB and 1 MiB + 8 KiB");
-    const std::string expected = "[memtype] type 0: allocated 8.0 MiB, cpu wrote 3.0 (37.7 %), gpu wrote 2.0 (25.0 %), both 1.0 (12.5 %), cpu after gpu 0.0 (0.0 %); type 3: allocated 4.0 MiB, cpu wrote 0.0 (0.1 %), gpu wrote 1.0 (25.4 %), both 0.0 (0.1 %), cpu after gpu 0.0 (0.0 %); type 5: allocated 2.0 MiB, cpu wrote 0.0 (0.0 %), gpu wrote 0.0 (0.0 %), both 0.0 (0.0 %), cpu after gpu 0.0 (0.0 %); type 9: allocated 0.0 MiB, cpu wrote 1.0 (0.0 %), gpu wrote 0.0 (0.0 %), both 0.0 (0.0 %), cpu after gpu 0.0 (0.0 %); outside direct memory: cpu 2.0 MiB, gpu 1.0 MiB";
+    const std::string expected = "[memtype] type 0: allocated 8.0 MiB, cpu wrote 3.0 (37.7 %), gpu wrote 2.0 (25.0 %), both 1.0 (12.5 %), cpu after gpu 0.0 (0.0 %), cpu unproven 0.0 (0.0 %), gpu only 1.0 (12.5 %); type 3: allocated 4.0 MiB, cpu wrote 0.0 (0.1 %), gpu wrote 1.0 (25.4 %), both 0.0 (0.1 %), cpu after gpu 0.0 (0.0 %), cpu unproven 0.0 (0.0 %), gpu only 1.0 (25.3 %); type 5: allocated 2.0 MiB, cpu wrote 0.0 (0.0 %), gpu wrote 0.0 (0.0 %), both 0.0 (0.0 %), cpu after gpu 0.0 (0.0 %), cpu unproven 0.0 (0.0 %), gpu only 0.0 (0.0 %); type 9: allocated 0.0 MiB, cpu wrote 1.0 (0.0 %), gpu wrote 0.0 (0.0 %), both 0.0 (0.0 %), cpu after gpu 0.0 (0.0 %), cpu unproven 0.0 (0.0 %), gpu only 0.0 (0.0 %); outside direct memory: cpu 2.0 MiB, gpu 1.0 MiB, cpu unproven 0.0 MiB";
     const auto text = MemoryTypes::Format(summary);
     Require(text == expected, "formatted as\n" + text + "\ninstead of\n" + expected);
     const auto blank = MemoryTypes::Format(MemoryTypes::Summary{});
-    Require(blank == "[memtype] outside direct memory: cpu 0.0 MiB, gpu 0.0 MiB", "an empty summary formatted as " + blank);
+    Require(blank == "[memtype] outside direct memory: cpu 0.0 MiB, gpu 0.0 MiB, cpu unproven 0.0 MiB", "an empty summary formatted as " + blank);
     MemoryTypes::Forget();
     const auto empty = MemoryTypes::Summarize(&FakeLookup, &FakeAllocated);
     Require(empty.outsideCpu == 0 && empty.outsideGpu == 0 && TotalOf(empty, 0).cpu == 0 && TotalOf(empty, 0).gpu == 0, "Forget kept noted pages");
+    MemoryTypes::Note(GuestMemory::WriterSource::Unproven, V1, 2 * MiB);
+    MemoryTypes::Note(GuestMemory::WriterSource::Cpu, V2 + MiB, MiB);
+    MemoryTypes::Note(GuestMemory::WriterSource::Gpu, V1 + MiB, 2 * MiB);
+    MemoryTypes::Note(GuestMemory::WriterSource::Unproven, V3, LedgerPage);
+    MemoryTypes::Note(GuestMemory::WriterSource::Gpu, V3, 3 * LedgerPage);
+    MemoryTypes::Note(GuestMemory::WriterSource::Unproven, Outside, MiB);
+    MemoryTypes::Note(GuestMemory::WriterSource::Unproven, OutsideCpu, 2 * LedgerPage);
+    MemoryTypes::Note(GuestMemory::WriterSource::Cpu, OutsideCpu, LedgerPage);
+    const auto doubted = MemoryTypes::Summarize(&FakeLookup, &FakeAllocated);
+    const auto& e = TotalOf(doubted, 0);
+    Require(e.cpu == MiB && e.gpu == 2 * MiB && e.unproven == MiB && e.gpuOnly == MiB && e.cpuAfterGpu == 0, "type 0 " + Bytes(e) + " unproven " + std::to_string(e.unproven) + " gpu only " + std::to_string(e.gpuOnly) + ": a page one alias proves written is still unproven, or an unproven page counts as gpu only");
+    const auto& f = TotalOf(doubted, 3);
+    Require(f.cpu == 0 && f.unproven == LedgerPage && f.gpuOnly == 2 * LedgerPage && f.cpuAfterGpu == 0, "type 3 " + Bytes(f) + " unproven " + std::to_string(f.unproven) + " gpu only " + std::to_string(f.gpuOnly));
+    Require(doubted.outsideCpu == LedgerPage && doubted.outsideUnproven == MiB + LedgerPage, "outside cpu " + std::to_string(doubted.outsideCpu) + " unproven " + std::to_string(doubted.outsideUnproven));
+    const auto columns = MemoryTypes::Format(doubted);
+    const std::string expectedColumns = "[memtype] type 0: allocated 8.0 MiB, cpu wrote 1.0 (12.5 %), gpu wrote 2.0 (25.0 %), both 1.0 (12.5 %), cpu after gpu 0.0 (0.0 %), cpu unproven 1.0 (12.5 %), gpu only 1.0 (12.5 %); type 3: allocated 4.0 MiB, cpu wrote 0.0 (0.0 %), gpu wrote 0.0 (0.3 %), both 0.0 (0.0 %), cpu after gpu 0.0 (0.0 %), cpu unproven 0.0 (0.1 %), gpu only 0.0 (0.2 %); type 5: allocated 2.0 MiB, cpu wrote 0.0 (0.0 %), gpu wrote 0.0 (0.0 %), both 0.0 (0.0 %), cpu after gpu 0.0 (0.0 %), cpu unproven 0.0 (0.0 %), gpu only 0.0 (0.0 %); outside direct memory: cpu 0.0 MiB, gpu 0.0 MiB, cpu unproven 1.0 MiB";
+    Require(columns == expectedColumns, "formatted as\n" + columns + "\ninstead of\n" + expectedColumns);
+    MemoryTypes::Forget();
     AgcDriver::Tests::SetAllocationFailureCountdown(0);
     try {
         MemoryTypes::Note(GuestMemory::WriterSource::Cpu, V1, LedgerPage);
@@ -299,6 +317,7 @@ struct Seen {
     std::uint64_t cpu = 0;
     std::uint64_t gpu = 0;
     std::uint64_t cpuAfterGpu = 0;
+    std::uint64_t unproven = 0;
 };
 
 Seen SeenOver(std::uintptr_t address, std::size_t bytes) {
@@ -311,13 +330,13 @@ Seen SeenOver(std::uintptr_t address, std::size_t bytes) {
     };
     const auto summary = MemoryTypes::Summarize(lookup, [] { return std::vector<std::pair<int, std::uint64_t>>{}; });
     for (const auto& total : summary.types) {
-        if (total.type == TypeB) return {total.cpu, total.gpu, total.cpuAfterGpu};
+        if (total.type == TypeB) return {total.cpu, total.gpu, total.cpuAfterGpu, total.unproven};
     }
     return {};
 }
 
 std::string Describe(const Seen& seen) {
-    return "cpu " + std::to_string(seen.cpu) + " gpu " + std::to_string(seen.gpu);
+    return "cpu " + std::to_string(seen.cpu) + " gpu " + std::to_string(seen.gpu) + " unproven " + std::to_string(seen.unproven);
 }
 
 void Collect(std::uintptr_t address, std::size_t bytes) {
@@ -329,11 +348,199 @@ std::span<const std::byte> BytesOf(const std::vector<unsigned char>& bytes) {
     return std::span<const std::byte>(reinterpret_cast<const std::byte*>(bytes.data()), bytes.size());
 }
 
+constexpr std::size_t Block = 0x10000;
+
+Seen DirectSeen() {
+    for (const auto& total : MemoryTypes::Summarize().types) {
+        if (total.type == TypeB) return {total.cpu, total.gpu, total.cpuAfterGpu, total.unproven};
+    }
+    return {};
+}
+
+void LeavesAnUntouchedFirstCollectUncounted(std::uintptr_t collected) {
+    Allocation a(Block, TypeB);
+    Mapping mapping(a.Physical(), Block);
+    MemoryTypes::Forget();
+    GuestMemory::BumpCollectEpoch();
+    const auto before = GuestMemory::CollectWrites(collected, Page);
+    Collect(mapping.Address(), Block);
+    Require(!GuestMemory::UnchangedSince(mapping.Address(), Block, before), "a first collect no longer reports its range changed");
+    const auto seen = SeenOver(mapping.Address(), Block);
+    Require(seen.cpu == 0 && seen.gpu == 0 && seen.unproven == 0, "a first collect of pages nobody stored to: " + Describe(seen));
+}
+
+void LeavesAReadBeforeTheFirstCollectUnproven() {
+    Allocation a(Block, TypeB);
+    Mapping mapping(a.Physical(), Block);
+    MemoryTypes::Forget();
+    volatile const unsigned char* data = mapping.Data();
+    Require(data[LedgerPage] == 0, "a new mapping is not blank");
+    Collect(mapping.Address(), Block);
+    const auto seen = SeenOver(mapping.Address(), Block);
+    Require(seen.cpu == 0 && seen.unproven == LedgerPage, "a first collect of a page that was only read: " + Describe(seen));
+}
+
+void CountsAStoreBeforeTheFirstCollect() {
+    Allocation a(Block, TypeB);
+    Mapping mapping(a.Physical(), Block);
+    MemoryTypes::Forget();
+    mapping.Data()[Page + LedgerPage + 1] = 1;
+    Collect(mapping.Address(), Block);
+    const auto seen = SeenOver(mapping.Address(), Block);
+    const auto page = SeenOver(mapping.Address() + Page + LedgerPage, LedgerPage);
+    Require(seen.cpu == LedgerPage && page.cpu == LedgerPage, "one store before the first collect: " + Describe(seen));
+}
+
+void LeavesAMarkOverNeverCollectedPagesToTheGpu() {
+    Allocation a(Block * 3, TypeB);
+    Mapping mapping(a.Physical(), Block * 3);
+    const auto block = (mapping.Address() + Block - 1) & ~(Block - 1);
+    MemoryTypes::Forget();
+    GuestMemory::MarkWritten(block + Page, Page);
+    const auto untouched = SeenOver(block, Block);
+    Require(untouched.cpu == 0 && untouched.gpu == Page, "a mark over never-collected pages: " + Describe(untouched));
+    auto* const next = mapping.Data() + (block + Block - mapping.Address());
+    MemoryTypes::Forget();
+    next[0] = 1;
+    GuestMemory::MarkWritten(block + Block + Page, Page);
+    const auto stored = SeenOver(block + Block, Block);
+    const auto page = SeenOver(block + Block, LedgerPage);
+    Require(stored.gpu == Page && stored.cpu == LedgerPage && page.cpu == LedgerPage, "a mark beside a stored page: " + Describe(stored));
+}
+
+void LeavesADriverStoreOverNeverCollectedPagesToTheGpu() {
+    Allocation a(Block, TypeB);
+    Mapping mapping(a.Physical(), Block);
+    MemoryTypes::Forget();
+    const unsigned char value = 7;
+    GuestMemory::StoreOwnBytes(mapping.Address() + Page, std::span<const std::byte>(reinterpret_cast<const std::byte*>(&value), 1));
+    Collect(mapping.Address(), Block);
+    const auto seen = SeenOver(mapping.Address(), Block);
+    Require(seen.cpu == 0 && seen.gpu == LedgerPage, "a driver store into never-collected pages: " + Describe(seen));
+}
+
+void CountsAStoreAfterTheFirstCollect() {
+    Allocation a(Block, TypeB);
+    Mapping mapping(a.Physical(), Block);
+    MemoryTypes::Forget();
+    Collect(mapping.Address(), Block);
+    GuestMemory::MarkWritten(mapping.Address(), LedgerPage);
+    mapping.Data()[1] = 1;
+    Collect(mapping.Address(), Block);
+    const auto seen = SeenOver(mapping.Address(), Block);
+    Require(seen.cpu == LedgerPage && seen.cpuAfterGpu == LedgerPage, "a store after a first collect and a GPU write: " + Describe(seen) + " cpu after gpu " + std::to_string(seen.cpuAfterGpu));
+}
+
+void CountsAStoreAnArmedCollectTookBeforeTheFirstCollect() {
+    Allocation a(Block, TypeB);
+    Mapping mapping(a.Physical(), Block);
+    MemoryTypes::Forget();
+    mapping.Data()[LedgerPage] = 1;
+    Require(GuestMemory::ImportWatched(mapping.Address(), Block, [] { return true; }), "cannot import a never-collected mapping");
+    const auto taken = SeenOver(mapping.Address(), Block);
+    Require(taken.cpu == LedgerPage && taken.unproven == 0, "a store an import's armed collect took: " + Describe(taken));
+    Collect(mapping.Address(), Block);
+    const auto after = SeenOver(mapping.Address(), Block);
+    Require(after.cpu == LedgerPage, "the first collect after an import: " + Describe(after));
+}
+
+void CountsAliasedPagesOnlyOnAStore() {
+    Require(sceKernelEnableDmemAliasing() == 0, "cannot enable direct memory aliasing");
+    Allocation a(Page * 2, TypeB);
+    Mapping first(a.Physical(), Page * 2);
+    Mapping second(a.Physical(), Page * 2);
+    MemoryTypes::Forget();
+    Collect(first.Address(), Page * 2);
+    Collect(second.Address(), Page * 2);
+    const auto quiet = DirectSeen();
+    Require(quiet.cpu == 0 && quiet.unproven == Page * 2, "a first collect of aliased pages: " + Describe(quiet));
+    Mapping third(a.Physical(), Page * 2);
+    Collect(first.Address(), Page * 2);
+    Collect(second.Address(), Page * 2);
+    Collect(third.Address(), Page * 2);
+    const auto added = DirectSeen();
+    Require(added.cpu == 0, "a further alias: " + Describe(added));
+    second.Data()[LedgerPage] = 1;
+    Collect(first.Address(), Page * 2);
+    const auto stored = DirectSeen();
+    Require(stored.cpu == LedgerPage && stored.unproven == Page * 2 - LedgerPage, "a store into an aliased page: " + Describe(stored));
+}
+
+void CountsAStoreMadeDuringAnImport() {
+    Allocation a(Block, TypeB);
+    Mapping mapping(a.Physical(), Block);
+    MemoryTypes::Forget();
+    Require(GuestMemory::ImportWatched(mapping.Address(), Block, [&] {
+        mapping.Data()[LedgerPage] = 1;
+        return true;
+    }), "cannot import a never-collected mapping");
+    Collect(mapping.Address(), Block);
+    const auto seen = SeenOver(mapping.Address(), Block);
+    const auto page = SeenOver(mapping.Address() + LedgerPage, LedgerPage);
+    Require(seen.cpu == LedgerPage && page.cpu == LedgerPage && seen.unproven == 0, "a store during an import: " + Describe(seen));
+}
+
+void LeavesAStoreDuringAnUnwatchingImportUnproven() {
+    Allocation a(Block, TypeB);
+    Mapping mapping(a.Physical(), Block);
+    MemoryTypes::Forget();
+    Require(GuestMemory::ImportWatched(mapping.Address(), Block, [&] {
+        mapping.Data()[LedgerPage] = 1;
+        return true;
+    }, false), "cannot import a never-collected mapping without watching it");
+    const auto seen = SeenOver(mapping.Address(), Block);
+    const auto page = SeenOver(mapping.Address() + LedgerPage, LedgerPage);
+    Require(seen.cpu == 0 && seen.unproven == LedgerPage && page.unproven == LedgerPage, "a store during an unwatching import: " + Describe(seen));
+}
+
+void LeavesADriverStoreThroughOneAliasToTheGpu() {
+    Require(sceKernelEnableDmemAliasing() == 0, "cannot enable direct memory aliasing");
+    Allocation a(Page, TypeB);
+    Mapping first(a.Physical(), Page);
+    Mapping second(a.Physical(), Page);
+    Collect(first.Address(), Page);
+    Collect(second.Address(), Page);
+    MemoryTypes::Forget();
+    const unsigned char value = 7;
+    GuestMemory::StoreOwnBytes(first.Address(), std::span<const std::byte>(reinterpret_cast<const std::byte*>(&value), 1));
+    Collect(second.Address(), Page);
+    const auto seen = DirectSeen();
+    Require(seen.cpu == 0 && seen.gpu == LedgerPage, "a driver store through one alias: " + Describe(seen));
+}
+
+void LeavesADemotedMappingUncounted() {
+    Require(sceKernelEnableDmemAliasing() == 0, "cannot enable direct memory aliasing");
+    Allocation a(Page * 2, TypeB);
+    Mapping first(a.Physical(), Page * 2);
+    MemoryTypes::Forget();
+    Collect(first.Address(), Page * 2);
+    Mapping second(a.Physical(), Page * 2);
+    Collect(first.Address(), Page * 2);
+    const auto seen = DirectSeen();
+    Require(seen.cpu == 0 && seen.unproven == Page * 2, "a collect after a demotion: " + Describe(seen));
+}
+
+void CountsFirstCollectsByTheirStores(std::uintptr_t collected) {
+    LeavesAnUntouchedFirstCollectUncounted(collected);
+    LeavesAReadBeforeTheFirstCollectUnproven();
+    CountsAStoreBeforeTheFirstCollect();
+    LeavesAMarkOverNeverCollectedPagesToTheGpu();
+    LeavesADriverStoreOverNeverCollectedPagesToTheGpu();
+    CountsAStoreAfterTheFirstCollect();
+    CountsAStoreAnArmedCollectTookBeforeTheFirstCollect();
+    CountsAStoreMadeDuringAnImport();
+    LeavesAStoreDuringAnUnwatchingImportUnproven();
+    CountsAliasedPagesOnlyOnAStore();
+    LeavesADemotedMappingUncounted();
+    LeavesADriverStoreThroughOneAliasToTheGpu();
+}
+
 int Hooks() {
     if (!GuestMemory::WriteWatched()) {
         std::puts("skipped, the guest arena is not write-watched");
         return Skipped;
     }
+    GuestMemory::SetCollectPrefetch(false);
     Allocation b(Page * 6, TypeB);
     Mapping mapping(b.Physical(), Page * 6);
     const auto base = mapping.Address();
@@ -406,6 +613,7 @@ int Hooks() {
     AgcDriver::Tests::SetAllocationFailureCountdown(-1);
     Require(refused == 0 && mapping.Data()[Page] == 1 && mapping.Data()[Page + LedgerPage * 2] == 2, "a ledger allocation failure interrupted a held write-back");
     Require(MemoryTypes::Summarize().incomplete, "a write the ledger could not record did not mark the report incomplete");
+    CountsFirstCollectsByTheirStores(base);
     GuestMemory::SetWriterHook(nullptr);
     MemoryTypes::Forget();
     std::puts("memory type hook tests passed");

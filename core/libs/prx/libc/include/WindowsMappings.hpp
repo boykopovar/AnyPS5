@@ -3,6 +3,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include "GuestArena.hpp"
+#include "HostThreadSlot.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -13,6 +15,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <map>
 #include <memory>
@@ -390,6 +393,11 @@ public:
         }
         const auto written = subpagesOf(base, address, address + 1);
         invalidate(*view.page, written);
+        if (OwnStores::Get() == 0) {
+            for (std::size_t sub = 0; sub < subpages; ++sub) {
+                if ((written & (1u << sub)) != 0) view.page->stored[sub] = view.page->generation[sub];
+            }
+        }
         protectSubpages(base, written, view.protection, "resume shared memory write", view.viewBytes);
         view.armed &= static_cast<std::uint8_t>(~written);
         return true;
@@ -757,8 +765,17 @@ public:
         if (reportEnd > reportStart) zero(context, reportStart, reportEnd);
     }
 
+    static void BeginOwnStore() noexcept { OwnStores::Set(OwnStores::Get() + 1); }
+
+    static void EndOwnStore() noexcept { OwnStores::Set(OwnStores::Get() - 1); }
+
+    void SetCollectEvidenceHook(CollectEvidenceHook hook) {
+        evidenceHook.store(hook, std::memory_order_release);
+    }
+
     bool Collect(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear, Collection collection = Collection::All, bool skipRefused = false) {
         std::lock_guard lock(mutex);
+        hearing = evidenceHook.load(std::memory_order_acquire);
         const auto end = address + bytes;
         if (clear) disown(address, end);
         const auto admission = admit(address, end, clear, collection, skipRefused);
@@ -811,6 +828,9 @@ public:
         return true;
     }
 private:
+    struct OwnStoreSlot {};
+    using OwnStores = HostThreadSlot<std::uintptr_t, OwnStoreSlot>;
+
     enum class Admission { Refused, Empty, Walk };
 
     bool collectBesideHostStores(std::uintptr_t address, std::uintptr_t end, void** pages, std::size_t* count, bool clear, Collection collection, bool skipRefused, Admission admission) {
@@ -844,6 +864,7 @@ private:
             if (delivered == capacity) break;
             const auto window = std::min(last, (from & ~std::uintptr_t{4095}) + (capacity - delivered) * 4096);
             if (!walk(from, window)) return false;
+            if (hearing != nullptr) hearUnlisted(from, window, pages + delivered, found);
             for (auto page = from & ~std::uintptr_t{4095}; page < window; page += 4096) pages[delivered++] = reinterpret_cast<void*>(std::max(page, address));
             cursor = window;
             if (delivered == capacity) break;
@@ -974,6 +995,7 @@ private:
                             break;
                         }
                         pages[(*count)++] = reinterpret_cast<void*>(from);
+                        if (hearing != nullptr) hear(from, view.page->stored[sub] > view.seen[sub] ? CollectEvidence::Stored : CollectEvidence::Unknown);
                     }
                     settled |= static_cast<std::uint8_t>(1u << sub);
                     settledEnd = to;
@@ -1724,6 +1746,7 @@ private:
         std::uint64_t aliasStamp = 0;
         std::uint32_t pins = 0;
         bool comparedWhenShared = false;
+        std::array<std::uint64_t, subpages> stored{};
     };
     struct Section {
         HANDLE handle;
@@ -1803,6 +1826,9 @@ private:
     void collectResident(std::uintptr_t start, Run& run, std::uintptr_t from, std::uintptr_t stop, void** pages, std::size_t* count, bool clear, Collection collection) {
         if (clear) run.reset = true;
         const auto first = from & ~std::uintptr_t{4095};
+        const auto peeked = hearing != nullptr ? peekWrites(first, stop) : std::vector<std::uintptr_t>{};
+        std::vector<std::uintptr_t> blanks;
+        std::copy_if(peeked.begin(), peeked.end(), std::back_inserter(blanks), [&](std::uintptr_t page) { return stillZero(page); });
         if (run.fresh == 0 && collection == Collection::All && armPrivateBlocks()) {
             auto cursor = first;
             while (cursor < stop) {
@@ -1822,6 +1848,7 @@ private:
                 *count += reported;
                 cursor = until;
             }
+            for (const auto page : blanks) hear(page, CollectEvidence::Unknown);
             return;
         }
         if (run.fresh == 0) {
@@ -1835,10 +1862,13 @@ private:
             }
             *count += reported;
             if (armed) rememberClean(from, stop);
+            for (const auto page : blanks) hear(page, CollectEvidence::Unknown);
             return;
         }
         std::vector<std::uintptr_t> written;
-        if (collection != Collection::Fresh) {
+        if (collection == Collection::Fresh) {
+            written = peeked;
+        } else {
             std::vector<void*> found((stop - first + 4095) / 4096);
             ULONG_PTR reported = found.size();
             DWORD granularity = 0;
@@ -1860,6 +1890,11 @@ private:
             if (next != written.end() && *next == at) wrote = true;
             const bool report = collection == Collection::Fresh ? fresh : collection == Collection::Armed ? !fresh && wrote : fresh || wrote;
             if (report) pages[(*count)++] = reinterpret_cast<void*>(std::max(at, from));
+            if (hearing != nullptr) {
+                const bool blank = std::binary_search(blanks.begin(), blanks.end(), at);
+                if (report && (fresh || blank)) hear(at, blank ? CollectEvidence::Unknown : wrote ? CollectEvidence::Stored : CollectEvidence::Untouched);
+                else if (fresh && clear && wrote && !blank) hear(at, CollectEvidence::Stored);
+            }
             const bool settle = clear && fresh && collection != Collection::Armed;
             if (settle) {
                 run.collected[bit >> 6] |= 1ull << (bit & 63);
@@ -1871,6 +1906,38 @@ private:
             }
         }
         if (collection == Collection::Fresh) flushReset(stop);
+    }
+
+    void hear(std::uintptr_t page, CollectEvidence evidence) {
+        page &= ~std::uintptr_t{4095};
+        hearing(page, page + 4096, evidence);
+    }
+
+    void hearUnlisted(std::uintptr_t from, std::uintptr_t to, void* const* pages, std::size_t count) {
+        std::vector<std::uintptr_t> listed;
+        for (std::size_t index = 0; index < count; ++index) listed.push_back(reinterpret_cast<std::uintptr_t>(pages[index]) & ~std::uintptr_t{4095});
+        std::sort(listed.begin(), listed.end());
+        for (auto page = from & ~std::uintptr_t{4095}; page < to; page += 4096) {
+            if (!std::binary_search(listed.begin(), listed.end(), page)) hear(page, CollectEvidence::Unknown);
+        }
+    }
+
+    std::vector<std::uintptr_t> peekWrites(std::uintptr_t first, std::uintptr_t stop) {
+        std::vector<void*> found((stop - first + 4095) / 4096);
+        ULONG_PTR reported = found.size();
+        DWORD granularity = 0;
+        if (GetWriteWatch(0, reinterpret_cast<void*>(first), stop - first, found.data(), &reported, &granularity) != 0) fail("peek resident guest writes");
+        std::vector<std::uintptr_t> written;
+        for (ULONG_PTR index = 0; index < reported; ++index) written.push_back(reinterpret_cast<std::uintptr_t>(found[index]));
+        for (auto it = ownedPending.lower_bound(first & ~(ownedBlockBytes - 1)); it != ownedPending.end() && it->first < stop; ++it) {
+            for (unsigned bit = 0; bit < ownedBlockBytes / 4096; ++bit) {
+                const auto page = it->first + bit * 4096;
+                if ((it->second & (std::uint16_t{1} << bit)) != 0 && page >= first && page < stop) written.push_back(page);
+            }
+        }
+        std::sort(written.begin(), written.end());
+        written.erase(std::unique(written.begin(), written.end()), written.end());
+        return written;
     }
 
     Window open(HANDLE section, std::uint64_t offset, std::size_t bytes) {
@@ -2417,6 +2484,8 @@ private:
     std::size_t granularity = 0x10000;
     bool watchResident = false;
     std::atomic<std::uint64_t> aliasSerial{1};
+    std::atomic<CollectEvidenceHook> evidenceHook{nullptr};
+    CollectEvidenceHook hearing = nullptr;
 #ifdef APS5_COUNT_MAPPING_QUERIES
     static inline std::atomic<std::uint64_t> queries{0};
 #endif

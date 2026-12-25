@@ -25,6 +25,7 @@ struct BlockMasks {
     std::uint64_t cpu = 0;
     std::uint64_t gpu = 0;
     std::uint64_t cpuAfterGpu = 0;
+    std::uint64_t unproven = 0;
 };
 
 struct Ledger {
@@ -77,6 +78,7 @@ struct Run {
     bool cpu;
     bool gpu;
     bool cpuAfterGpu;
+    bool unproven;
 };
 
 std::vector<Run> snapshotRuns(bool& partial) {
@@ -94,10 +96,11 @@ std::vector<Run> snapshotRuns(bool& partial) {
             const bool cpu = ((masks.cpu >> page) & 1u) != 0;
             const bool gpu = ((masks.gpu >> page) & 1u) != 0;
             const bool after = ((masks.cpuAfterGpu >> page) & 1u) != 0;
-            if (!cpu && !gpu) continue;
+            const bool unproven = !cpu && ((masks.unproven >> page) & 1u) != 0;
+            if (!cpu && !gpu && !unproven) continue;
             const auto begin = block * BlockBytes + page * PageBytes;
-            if (!runs.empty() && runs.back().end == begin && runs.back().cpu == cpu && runs.back().gpu == gpu && runs.back().cpuAfterGpu == after) runs.back().end = begin + PageBytes;
-            else runs.push_back({begin, begin + PageBytes, cpu, gpu, after});
+            if (!runs.empty() && runs.back().end == begin && runs.back().cpu == cpu && runs.back().gpu == gpu && runs.back().cpuAfterGpu == after && runs.back().unproven == unproven) runs.back().end = begin + PageBytes;
+            else runs.push_back({begin, begin + PageBytes, cpu, gpu, after, unproven});
         }
     }
     return runs;
@@ -164,8 +167,10 @@ void Note(GuestMemory::WriterSource source, std::uint64_t address, std::size_t b
             if (source == GuestMemory::WriterSource::Cpu) {
                 masks.cpu |= mask;
                 masks.cpuAfterGpu |= mask & masks.gpu;
-            } else {
+            } else if (source == GuestMemory::WriterSource::Gpu) {
                 masks.gpu |= mask;
+            } else {
+                masks.unproven |= mask;
             }
             page += span;
         }
@@ -184,7 +189,7 @@ void Forget() {
 }
 
 Summary Summarize(const Lookup& lookup, const Allocated& allocated) {
-    std::map<int, std::array<Spans, 3>> physical;
+    std::map<int, std::array<Spans, 4>> physical;
     Summary summary;
     for (const auto& run : snapshotRuns(summary.incomplete)) {
         std::uint64_t typed = 0;
@@ -195,10 +200,12 @@ Summary Summarize(const Lookup& lookup, const Allocated& allocated) {
             if (run.cpu) spans[0].emplace_back(piece.physical, piece.physical + bytes);
             if (run.gpu) spans[1].emplace_back(piece.physical, piece.physical + bytes);
             if (run.cpuAfterGpu) spans[2].emplace_back(piece.physical, piece.physical + bytes);
+            if (run.unproven) spans[3].emplace_back(piece.physical, piece.physical + bytes);
         }
         const auto outside = run.end - run.begin - std::min(typed, run.end - run.begin);
         if (run.cpu) summary.outsideCpu += outside;
         if (run.gpu) summary.outsideGpu += outside;
+        if (run.unproven) summary.outsideUnproven += outside;
     }
     std::map<int, TypeTotal> totals;
     for (const auto& [type, bytes] : allocated()) {
@@ -214,6 +221,11 @@ Summary Summarize(const Lookup& lookup, const Allocated& allocated) {
         total.gpu = length(gpu);
         total.both = overlap(cpu, gpu);
         total.cpuAfterGpu = length(merged(std::move(spans[2])));
+        const auto unproven = merged(std::move(spans[3]));
+        total.unproven = length(unproven) - overlap(unproven, cpu);
+        auto written = cpu;
+        written.insert(written.end(), unproven.begin(), unproven.end());
+        total.gpuOnly = total.gpu - overlap(gpu, merged(std::move(written)));
     }
     for (const auto& [type, total] : totals) summary.types.push_back(total);
     return summary;
@@ -225,14 +237,14 @@ Summary Summarize() {
 
 std::string Format(const Summary& summary) {
     std::string text = "[memtype]";
-    char part[256];
+    char part[384];
     const char* separator = " ";
     for (const auto& total : summary.types) {
-        std::snprintf(part, sizeof(part), "%stype %d: allocated %.1f MiB, cpu wrote %.1f (%.1f %%), gpu wrote %.1f (%.1f %%), both %.1f (%.1f %%), cpu after gpu %.1f (%.1f %%)", separator, total.type, mib(total.allocated), mib(total.cpu), percent(total.cpu, total.allocated), mib(total.gpu), percent(total.gpu, total.allocated), mib(total.both), percent(total.both, total.allocated), mib(total.cpuAfterGpu), percent(total.cpuAfterGpu, total.allocated));
+        std::snprintf(part, sizeof(part), "%stype %d: allocated %.1f MiB, cpu wrote %.1f (%.1f %%), gpu wrote %.1f (%.1f %%), both %.1f (%.1f %%), cpu after gpu %.1f (%.1f %%), cpu unproven %.1f (%.1f %%), gpu only %.1f (%.1f %%)", separator, total.type, mib(total.allocated), mib(total.cpu), percent(total.cpu, total.allocated), mib(total.gpu), percent(total.gpu, total.allocated), mib(total.both), percent(total.both, total.allocated), mib(total.cpuAfterGpu), percent(total.cpuAfterGpu, total.allocated), mib(total.unproven), percent(total.unproven, total.allocated), mib(total.gpuOnly), percent(total.gpuOnly, total.allocated));
         text += part;
         separator = "; ";
     }
-    std::snprintf(part, sizeof(part), "%soutside direct memory: cpu %.1f MiB, gpu %.1f MiB", separator, mib(summary.outsideCpu), mib(summary.outsideGpu));
+    std::snprintf(part, sizeof(part), "%soutside direct memory: cpu %.1f MiB, gpu %.1f MiB, cpu unproven %.1f MiB", separator, mib(summary.outsideCpu), mib(summary.outsideGpu), mib(summary.outsideUnproven));
     text += part;
     if (summary.incomplete) text += "; incomplete: out of memory while recording writes";
     return text;

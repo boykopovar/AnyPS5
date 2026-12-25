@@ -294,8 +294,19 @@ void noteWriter(WriterSource source, std::uint64_t address, std::size_t bytes) {
 
 }
 
+#ifdef _WIN32
+namespace {
+
+void hearCollectEvidence(std::uintptr_t begin, std::uintptr_t end, GuestArena::CollectEvidence evidence) noexcept;
+
+}
+#endif
+
 void SetWriterHook(void (*hook)(WriterSource source, std::uint64_t address, std::size_t bytes)) {
     writerHook.store(hook, std::memory_order_release);
+#ifdef _WIN32
+    GuestArena::GuestArenaSetCollectEvidenceHook_nid_no_patch(hook != nullptr ? &hearCollectEvidence : nullptr);
+#endif
 }
 
 void NoteGpuWrite(std::uint64_t address, std::size_t bytes) {
@@ -1588,6 +1599,12 @@ struct WindowCopy {
         const auto at = (page - first) / WritePageBytes;
         return (at >= unknown.size() || unknown[at] == 0) && HashPage(reinterpret_cast<const std::byte*>(page)) == hashes[at];
     }
+
+    bool Changed(std::uintptr_t page) const {
+        if (page < first || (page - first) / WritePageBytes >= hashes.size()) return false;
+        const auto at = (page - first) / WritePageBytes;
+        return (at >= unknown.size() || unknown[at] == 0) && HashPage(reinterpret_cast<const std::byte*>(page)) != hashes[at];
+    }
 };
 
 #ifdef _WIN32
@@ -2335,19 +2352,97 @@ void observationPoint(int point) {
     if (const auto hook = observationHook.load(std::memory_order_acquire)) hook(point);
 }
 
+struct PageEvidence {
+    std::uintptr_t page;
+    GuestArena::CollectEvidence evidence;
+    bool listed = false;
+};
+
 struct StampRuns {
     WriteTracker& tracker;
     StampKind kind;
     std::size_t stamped = 0;
     const WindowCopy* window = nullptr;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> windowRuns;
+    std::vector<PageEvidence> evidence;
+    bool unproven = false;
 };
+
+std::vector<PageEvidence>::iterator evidenceFrom(StampRuns& runs, std::uintptr_t page) {
+    return std::lower_bound(runs.evidence.begin(), runs.evidence.end(), page, [](const PageEvidence& heard, std::uintptr_t at) { return heard.page < at; });
+}
+
+PageEvidence* evidenceOf(StampRuns& runs, std::uintptr_t page) {
+    page &= ~(std::uintptr_t{WritePageBytes} - 1);
+    const auto found = evidenceFrom(runs, page);
+    return found != runs.evidence.end() && found->page == page ? &*found : nullptr;
+}
+
+#ifdef _WIN32
+thread_local StampRuns* hearingRuns = nullptr;
+
+class EvidenceScope {
+public:
+    explicit EvidenceScope(StampRuns& runs) { hearingRuns = writerHook.load(std::memory_order_acquire) != nullptr ? &runs : nullptr; }
+    ~EvidenceScope() { hearingRuns = nullptr; }
+    EvidenceScope(const EvidenceScope&) = delete;
+    EvidenceScope& operator=(const EvidenceScope&) = delete;
+};
+
+void hearCollectEvidence(std::uintptr_t begin, std::uintptr_t end, GuestArena::CollectEvidence evidence) noexcept {
+    using GuestArena::CollectEvidence;
+    auto* runs = hearingRuns;
+    if (runs == nullptr) return;
+    try {
+        for (auto page = begin; page < end; page += WritePageBytes) {
+            const auto found = runs->evidence.empty() || runs->evidence.back().page < page ? runs->evidence.end() : evidenceFrom(*runs, page);
+            if (found == runs->evidence.end() || found->page != page) runs->evidence.insert(found, {page, evidence});
+            else if (evidence == CollectEvidence::Stored || (evidence == CollectEvidence::Unknown && found->evidence == CollectEvidence::Untouched)) found->evidence = evidence;
+        }
+    } catch (const std::bad_alloc&) {
+        runs->unproven = true;
+    }
+}
+
+void noteListedPages(StampRuns& runs, std::uintptr_t begin, std::uintptr_t end) {
+    if (runs.evidence.empty()) return;
+    for (auto page = begin; page < end; page += WritePageBytes) {
+        if (auto* heard = evidenceOf(runs, page)) heard->listed = true;
+    }
+}
+
+void noteTakenStores(const StampRuns& runs) {
+    if (runs.kind == StampKind::Driver) return;
+    std::vector<std::uint64_t> taken;
+    for (const auto& heard : runs.evidence) {
+        if (!heard.listed && heard.evidence == GuestArena::CollectEvidence::Stored) taken.push_back(heard.page);
+    }
+    if (taken.empty()) return;
+    const bool imported = runs.kind == StampKind::ImportWindow || runs.window != nullptr;
+    const auto trapped = runs.window != nullptr ? TrappedPages(taken) : std::vector<std::uint8_t>(taken.size(), 1);
+    for (std::size_t index = 0; index < taken.size(); ++index) {
+        const bool changed = imported && trapped[index] == 0 && runs.window->Changed(static_cast<std::uintptr_t>(taken[index]));
+        noteWriter(!imported || changed ? WriterSource::Cpu : WriterSource::Unproven, taken[index], WritePageBytes);
+    }
+}
+#endif
+
+void noteCpuWriter(StampRuns& runs, std::uintptr_t begin, std::uintptr_t end) {
+    if (runs.evidence.empty() && !runs.unproven) return noteWriter(WriterSource::Cpu, begin, end - begin);
+    for (auto page = begin; page < end; page += WritePageBytes) {
+        const auto bytes = std::min<std::uintptr_t>(WritePageBytes, end - page);
+        const auto* heard = evidenceOf(runs, page);
+        if (heard == nullptr) noteWriter(runs.unproven ? WriterSource::Unproven : WriterSource::Cpu, page, bytes);
+        else if (heard->evidence == GuestArena::CollectEvidence::Stored) noteWriter(WriterSource::Cpu, page, bytes);
+        else if (heard->evidence == GuestArena::CollectEvidence::Unknown) noteWriter(WriterSource::Unproven, page, bytes);
+    }
+}
 
 void noteWrittenRun(StampRuns& runs, std::uintptr_t begin, std::uintptr_t end, std::uint64_t generation, bool changed = true) {
     if (runs.kind == StampKind::Driver) runs.tracker.noteWalkStore(begin, end, generation);
     else if (changed && runs.kind != StampKind::ImportWindow) {
         runs.tracker.noteCpuStore(begin, end, generation);
-        noteWriter(WriterSource::Cpu, begin, end - begin);
+        noteCpuWriter(runs, begin, end);
     }
     else runs.tracker.noteCpuTouch(begin, end, generation);
 }
@@ -2357,6 +2452,9 @@ void stampWrittenRun(void* context, std::uintptr_t begin, std::uintptr_t end) {
     auto& tracker = runs.tracker;
     if (end <= begin) return;
     ++runs.stamped;
+#ifdef _WIN32
+    noteListedPages(runs, begin, end);
+#endif
     if (runs.window != nullptr) runs.windowRuns.emplace_back(begin, end);
     else {
         const auto generation = tracker.generation.load(std::memory_order_relaxed);
@@ -2403,7 +2501,10 @@ bool collectWindowsWrites(StampRuns& runs, std::uint64_t first, std::uint64_t st
         auto cursor = first;
         while (cursor < stop) {
             std::size_t count = tracker.pages.size();
-            const bool collected = collect(cursor, static_cast<std::size_t>(stop - cursor), tracker.pages.data(), &count, clear);
+            const bool collected = [&] {
+                const EvidenceScope heard(runs);
+                return collect(cursor, static_cast<std::size_t>(stop - cursor), tracker.pages.data(), &count, clear);
+            }();
             for (std::size_t i = 0; i < count; ++i) {
                 const auto page = reinterpret_cast<std::uintptr_t>(tracker.pages[i]);
                 stampWrittenRun(&runs, page, page + WritePageBytes);
@@ -2414,9 +2515,13 @@ bool collectWindowsWrites(StampRuns& runs, std::uint64_t first, std::uint64_t st
         }
         return true;
     };
-    if (!walk(singlePass || fresh)) return false;
-    if (runs.stamped != 0) collectDirty.fetch_add(1, std::memory_order_relaxed);
-    return fresh || singlePass || runs.stamped == 0 || walk(true);
+    bool complete = walk(singlePass || fresh);
+    if (complete) {
+        if (runs.stamped != 0) collectDirty.fetch_add(1, std::memory_order_relaxed);
+        complete = fresh || singlePass || runs.stamped == 0 || walk(true);
+    }
+    noteTakenStores(runs);
+    return complete;
 }
 
 void noteRefusedWalk(WriteTracker& tracker, std::uint64_t first, std::uint64_t stop, bool everyWrite) {
@@ -2431,7 +2536,15 @@ void noteRefusedWalk(WriteTracker& tracker, std::uint64_t first, std::uint64_t s
         }
     };
     StampRuns runs{tracker, StampKind::Cpu};
-    if (everyWrite) pagesOf(&GuestArena::GuestArenaCollectWritesSkippingRefused_nid_no_patch, [&](std::uintptr_t page) { stampWrittenRun(&runs, page, page + WritePageBytes); });
+    if (everyWrite) {
+        pagesOf([&](std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count) {
+            const EvidenceScope heard(runs);
+            GuestArena::GuestArenaCollectWritesSkippingRefused_nid_no_patch(address, bytes, pages, count);
+        }, [&](std::uintptr_t page) { stampWrittenRun(&runs, page, page + WritePageBytes); });
+        noteTakenStores(runs);
+        runs.evidence.clear();
+    }
+    runs.unproven = true;
     pagesOf(&GuestArena::GuestArenaTakeUnreportedPages_nid_no_patch, [&](std::uintptr_t page) { stampWrittenRun(&runs, page, page + WritePageBytes); });
     const auto generation = tracker.generation.load(std::memory_order_relaxed);
     pagesOf(&GuestArena::GuestArenaComparedPages_nid_no_patch, [&](std::uintptr_t page) { tracker.refused[tracker.blockOf(page)] = generation; });
@@ -4011,7 +4124,14 @@ bool walkHints(WriteTracker& tracker, std::uint64_t first, std::uint64_t stop) {
     StampRuns runs{tracker, StampKind::Cpu};
     while (cursor < stop) {
         std::size_t count = tracker.pages.size();
-        if (!GuestArena::GuestArenaCollectWrites_nid_postfix(static_cast<std::uintptr_t>(cursor), static_cast<std::size_t>(stop - cursor), tracker.pages.data(), &count, true)) return false;
+        const bool collected = [&] {
+            const EvidenceScope heard(runs);
+            return GuestArena::GuestArenaCollectWrites_nid_postfix(static_cast<std::uintptr_t>(cursor), static_cast<std::size_t>(stop - cursor), tracker.pages.data(), &count, true);
+        }();
+        if (!collected) {
+            noteTakenStores(runs);
+            return false;
+        }
         if (count != 0 && !marked) ++tracker.generation;
         marked = marked || count != 0;
         for (std::size_t i = 0; i < count; ++i) {
@@ -4022,6 +4142,7 @@ bool walkHints(WriteTracker& tracker, std::uint64_t first, std::uint64_t stop) {
         if (count < tracker.pages.size()) break;
         cursor = reinterpret_cast<std::uintptr_t>(tracker.pages[count - 1]) + WritePageBytes;
     }
+    noteTakenStores(runs);
     if (marked) collectDirty.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
