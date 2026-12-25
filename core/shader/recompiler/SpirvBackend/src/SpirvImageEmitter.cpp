@@ -519,6 +519,21 @@ std::uint32_t ResultVector(SpirvValueEmitContext& ctx, const ImageEmitAccess& ac
     return result;
 }
 
+std::uint32_t CanonicalSampleNans(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t bits, IrTextureNumericClass numericClass, bool dref) {
+    auto& state = ctx.state;
+    if (numericClass != IrTextureNumericClass::Float || dref || access.mem.dataBits != 32u || access.image.depthBits || access.image.depthUnorm16) return bits;
+    std::uint32_t component[4] = {};
+    for (std::uint32_t index = 0; index < 4u; index++) {
+        const auto scalar = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), scalar, bits, index);
+        const auto nan = Unary(state, spv::OpIsNan, TypeBool(state), Unary(state, spv::OpBitcast, TypeF32(state), scalar));
+        component[index] = Select(state, TypeU32(state), nan, ConstantU32(state, 0xffc00000u), scalar);
+    }
+    const auto result = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result, component[0], component[1], component[2], component[3]);
+    return result;
+}
+
 constexpr std::array<std::uint32_t, 256> SrgbToLinear{
     0x00000000u, 0x399f0000u, 0x3a1f0000u, 0x3a6f0000u, 0x3a9f0000u, 0x3ac70000u, 0x3aef0000u, 0x3b0b0000u,
     0x3b1f0000u, 0x3b330000u, 0x3b470000u, 0x3b5b0000u, 0x3b710000u, 0x3b840000u, 0x3b900000u, 0x3b9d0000u,
@@ -2458,6 +2473,14 @@ std::uint32_t LockedNarrowImageAtomic(SpirvValueEmitContext& ctx, const ImageEmi
     });
 }
 
+std::uint32_t ImageAtomicsIgnored(SpirvEmitterState& state, std::uint32_t resource) {
+    const auto& layout = state.program.Metadata().bindings;
+    const auto flags = layout.sampledImageStateCount != 0u
+        ? EmitShiftRightConstant(state, EmitShaderDataDwordLoad(state, layout.SampledImageStateDword() + resource), RuntimeAbi::SampledImageComponentShift)
+        : state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageComponentBase + resource, 0u);
+    return EmitCompareU32Constant(state, spv::OpINotEqual, EmitAndConstant(state, flags, PipelineSpecialization::ImageAtomicsIgnored), 0u);
+}
+
 void EmitAtomicOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     auto& state = ctx.state;
     const auto opcode = access.inst.Opcode();
@@ -2468,16 +2491,29 @@ void EmitAtomicOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
         condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, Binary(state, spv::OpIEqual, TypeBool(state), layer, ConstantU32(state, 0u)));
     }
     condition = CubeFaceInRange(ctx, access, condition);
+    const bool wide = IsImageAtomic64Opcode(opcode);
+    const auto resultType = wide ? TypeU64(state) : TypeU32(state);
+    auto skipped = wide ? ConstantU64(state, 0u) : ConstantU32(state, 0u);
+    if (access.image.table == NoTable) {
+        const auto ignored = ImageAtomicsIgnored(state, access.mem.resource);
+        condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, Unary(state, spv::OpLogicalNot, TypeBool(state), ignored));
+        auto selector = ignored;
+        if (wide) {
+            selector = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 2u), selector, ignored, ignored);
+        }
+        skipped = Select(state, resultType, selector, ctx.Arg(access.inst, 2), skipped);
+    }
     if (NarrowImageAtomicBits(access.image) != 0u) {
-        ctx.Define(access.inst, EmitValueOrZeroIfCondition(state, condition, [&]() { return LockedNarrowImageAtomic(ctx, access); }));
+        ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, resultType, skipped, [&]() { return LockedNarrowImageAtomic(ctx, access); }));
         return;
     }
     if (IsImageAtomic64Opcode(opcode) && state.requirements.imageAtomicLocks) {
-        ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, TypeU64(state), ConstantU64(state, 0u), [&]() { return LockedImageAtomic64(ctx, access); }));
+        ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, resultType, skipped, [&]() { return LockedImageAtomic64(ctx, access); }));
         return;
     }
     if (IsImageAtomic64Opcode(opcode)) {
-        ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, TypeU64(state), ConstantU64(state, 0u), [&]() {
+        ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, resultType, skipped, [&]() {
             const auto scalar = TypeScalarU64(state);
             const auto pointer = state.module.AllocateId();
             state.module.AddFunction(spv::OpImageTexelPointer, TypePointer(state, spv::StorageClassImage, scalar), pointer, StorageImageDescriptorPointer(state, access.mem.resource), CoordU32(ctx, access), ConstantU32(state, 0));
@@ -2500,7 +2536,7 @@ void EmitAtomicOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
         return;
     }
     const auto value = ctx.Arg(access.inst, 2);
-    ctx.Define(access.inst, EmitValueOrZeroIfCondition(state, condition, [&]() {
+    ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, resultType, skipped, [&]() {
         const auto pointer = state.module.AllocateId();
         const auto pointerType = TypePointer(state, spv::StorageClassImage, TypeU32(state));
         state.module.AddFunction(spv::OpImageTexelPointer, pointerType, pointer, StorageImageDescriptorPointer(state, access.mem.resource), CoordU32(ctx, access), ImageSampleIndex(ctx, access));
@@ -2914,7 +2950,7 @@ void EmitEmulatedSample(SpirvValueEmitContext& ctx, const ImageEmitAccess& acces
         return mix(top, bottom, weightV);
     });
     if (converted) {
-        ctx.Define(access.inst, ResultVector(ctx, access, filtered, IrTextureNumericClass::Float, false, false));
+        ctx.Define(access.inst, CanonicalSampleNans(ctx, access, ResultVector(ctx, access, filtered, IrTextureNumericClass::Float, false, false), IrTextureNumericClass::Float, false));
         return;
     }
     const auto result = filtered;
@@ -3213,7 +3249,7 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         state.module.AddFunction(spv::OpPhi, resultType, sample, foldSample, foldEnd, operandSample, operandEnd);
     }
     const auto result = setup.dref ? sample : UnpackImageTexel(ctx, access, sample);
-    ctx.Define(access.inst, ResultVector(ctx, access, result, setup.numericClass, setup.dref, false));
+    ctx.Define(access.inst, CanonicalSampleNans(ctx, access, ResultVector(ctx, access, result, setup.numericClass, setup.dref, false), setup.numericClass, setup.dref));
 }
 
 void EmitConstantSwizzleSample(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {

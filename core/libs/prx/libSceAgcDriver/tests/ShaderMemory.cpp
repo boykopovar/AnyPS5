@@ -7297,6 +7297,7 @@ struct SamplerLimitGuest {
 constexpr std::uint32_t SamplerLimitTableSamplerByte = 2048u;
 constexpr std::uint32_t SamplerLimitDirectSamplerWord = 8u;
 constexpr std::uint32_t SamplerLimitDirectImageWord = 160u;
+constexpr std::uint32_t SamplerLimitMaxSamplers = 128u;
 
 std::vector<std::uint32_t> SamplerLimitCode(std::uint32_t tableSamplers, bool directImages, const std::vector<std::pair<std::uint32_t, std::uint32_t>>& pairs) {
     std::vector<std::uint32_t> code{0xf4080100u, 0xfa000000u, 0xf4080700u, 0xfa000010u, 0x7e200500u, 0x8f108c10u, 0x7e100280u};
@@ -7326,7 +7327,7 @@ void verifySamplerLimits() {
         const auto words = TableT(textures[image % 4u].bytes.data(), TableFormat8888UNorm, TableType2D, image + 1u);
         std::copy(words.begin(), words.end(), guest.record.begin() + image * 8u);
     }
-    for (std::uint32_t sampler = 0; sampler < 64u; sampler++) {
+    for (std::uint32_t sampler = 0; sampler < SamplerLimitMaxSamplers; sampler++) {
         const std::array<std::uint32_t, 4> words{0x92u, (sampler + 1u) << 12u, 0u, 0u};
         std::copy(words.begin(), words.end(), guest.record.begin() + SamplerLimitTableSamplerByte / 4u + sampler * 4u);
     }
@@ -7425,6 +7426,45 @@ void verifySamplerLimits() {
     }
     std::cout << "sampler limits: 18 direct samplers beside an image table bound as 36 sampler elements; each table image pairs with its samplers' elements up to 35\n";
 
+    constexpr std::uint32_t Direct4 = 4u;
+    const auto manyPairs = [&](std::uint32_t tableSamplers) {
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> pairs;
+        for (std::uint32_t sampler = 0; sampler < tableSamplers; sampler++) pairs.emplace_back(sampler % Images, sampler);
+        for (std::uint32_t sampler = 0; sampler < Direct4; sampler++) pairs.emplace_back(sampler, tableSamplers + sampler);
+        return pairs;
+    };
+    for (const std::uint32_t manyTable : {61u, SamplerLimitMaxSamplers - Direct4}) {
+        const auto manyCode = SamplerLimitCode(manyTable, false, manyPairs(manyTable));
+        const auto manyRequest = TableRequest(manyCode, userData);
+        const auto many = GetResourcePlan(manyRequest);
+        const auto& manySamplers = many->info.samplers;
+        const auto manyTableCount = static_cast<std::uint32_t>(std::count_if(manySamplers.begin(), manySamplers.end(), [](const SamplerResource& sampler) { return sampler.table != NoTable; }));
+        const auto total = manyTable + Direct4;
+        require(manySamplers.size() == total && manyTableCount == manyTable && many->info.images.size() == Images, ("sampler limits: " + std::to_string(manyTable) + " table and 4 direct samplers planned " + std::to_string(manySamplers.size()) + " samplers (" + std::to_string(manyTableCount) + " through the table)").c_str());
+        for (std::uint32_t sampler = manyTable; sampler < total; sampler++) require(manySamplers[sampler].table == NoTable, "sampler limits: a direct sampler was not planned after the table samplers");
+        std::vector<std::byte> planBytes;
+        require(ShaderDiskCache::EncodePlan(*many, planBytes), "sampler limits: the plan did not encode");
+        IrResourcePlan cachedPlan;
+        require(ShaderDiskCache::DecodePlan(planBytes, cachedPlan) && cachedPlan.info.samplers == manySamplers && cachedPlan.info.sampledPairs == many->info.sampledPairs, "sampler limits: the cached plan lost samplers past index 63");
+        const auto manyCompiled = CompileTable(manyRequest);
+        const auto* manyGuestSamplers = TableBinding(*manyCompiled.result, DescriptorRole::GuestSamplers);
+        require(manyGuestSamplers != nullptr && manyGuestSamplers->guestDescriptor.size() == Direct4 * 2u * 4u, "sampler limits: the four direct samplers are not bound as eight sampler elements");
+        const auto* manyImages = TableBinding(*manyCompiled.result, DescriptorRole::ImageTable);
+        require(manyImages != nullptr && manyImages->count == Images && manyImages->imageSamplers.size() == Images, "sampler limits: the image table does not bind the 51 images beside the many samplers");
+        for (std::uint32_t element = 0; element < Images; element++) {
+            const auto image = SamplerLimitImageOf(manyImages->guestDescriptor.data() + element * 8u);
+            const auto expected = image < Direct4 ? std::uint64_t{3} << (image * 2u) : 0u;
+            require(image < Images && manyImages->imageSamplers[element] == expected, ("sampler limits: with direct samplers " + std::to_string(manyTable) + " to " + std::to_string(total - 1u) + ", image " + std::to_string(image) + " is paired with sampler elements " + std::to_string(manyImages->imageSamplers[element]) + ", expected " + std::to_string(expected)).c_str());
+        }
+        std::cout << "sampler limits: " << manyTable << " table samplers and 4 direct samplers (resources " << manyTable << " to " << total - 1u << ") planned, cached and bound; each image table element pairs with its direct sampler's elements\n";
+    }
+    const auto pastCode = SamplerLimitCode(SamplerLimitMaxSamplers - Direct4 + 1u, false, manyPairs(SamplerLimitMaxSamplers - Direct4 + 1u));
+    expectFailure([&] { static_cast<void>(GetResourcePlan(TableRequest(pastCode, userData))); }, "sampler resource limit exceeded", "sampler limits: 129 samplers were planned");
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> pastDirectPairs;
+    for (std::uint32_t sampler = 0; sampler <= RuntimeAbi::SamplerHeapCapacity / 2u; sampler++) pastDirectPairs.emplace_back(0u, sampler);
+    const auto pastDirectCode = SamplerLimitCode(0u, true, pastDirectPairs);
+    expectFailure([&] { static_cast<void>(CompileTable(TableRequest(pastDirectCode, userData))); }, "shader sampler pairs exceed runtime heap capacity", "sampler limits: 33 direct samplers were bound");
+    std::cout << "sampler limits: 129 samplers refused; 33 direct samplers refused\n";
 }
 
 struct ImageLimitGuest {
@@ -12876,6 +12916,7 @@ void verifyInt64AtomicCapabilities() {
         0u, 0u, 0u, 0u};
     const std::vector<std::uint32_t> bufferAtomic{0xe1705000u, 0x80012803u, 0xbf810000u};
     const std::vector<std::uint32_t> imageAtomic{0xf03c0308u, 0x00020a08u, 0xbf810000u};
+    const std::vector<std::uint32_t> imageAtomicCmpSwap{0xf0402f08u, 0x00020a08u, 0xbf810000u};
     const std::vector<std::uint32_t> imageAtomicInc{0xf06c2308u, 0x00020a08u, 0xbf810000u};
     const std::vector<std::uint32_t> imageAtomicDec{0xf0702308u, 0x00020a08u, 0xbf810000u};
     const std::vector<std::uint32_t> bufferOr{0xe1685000u, 0x80010003u, 0xbf810000u};
@@ -12983,6 +13024,8 @@ void verifyInt64AtomicCapabilities() {
     const auto native = compile(imageAtomic, spv::CapabilityInt64ImageEXT);
     require(declares(native.spirv, spv::CapabilityInt64ImageEXT), "64-bit atomics: an image_atomic_swap on a 32_32 image does not declare Int64ImageEXT");
     require(!asksForLockTable(native), "64-bit atomics: an image_atomic_swap on a 32_32 image compiled with shaderImageInt64Atomics asks for the atomic lock table");
+    static_cast<void>(compile(imageAtomicCmpSwap, spv::CapabilityShader));
+    static_cast<void>(compile(imageAtomicCmpSwap, spv::CapabilityInt64ImageEXT));
     const std::array<std::pair<const std::vector<std::uint32_t>*, const char*>, 2> updates{{{&imageAtomicInc, "image_atomic_inc"}, {&imageAtomicDec, "image_atomic_dec"}}};
     for (const auto& [code, name] : updates) {
         const auto words = compile(*code, spv::CapabilityInt64ImageEXT).spirv;
@@ -13130,8 +13173,9 @@ void verifyCoherentBufferAccesses() {
         std::vector<std::uint32_t> loadElements;
         std::vector<std::string> stores;
     };
-    const auto compile = [&](bool invalidate, bool glcLoad, bool glcStore) {
+    const auto compile = [&](bool invalidate, bool glcLoad, bool glcStore, bool atomic = false) {
         std::vector<std::uint32_t> code{0x34020082u};
+        if (atomic) code.insert(code.end(), {0xe0c85000u, 0x80010001u, 0xbf8c3f70u});
         if (invalidate) code.insert(code.end(), {0xe1c40000u, 0u});
         code.insert(code.end(), {0xe0301000u | (glcLoad ? 0x4000u : 0u), 0x80000201u, 0xbf8c3f70u, 0xe0701000u | (glcStore ? 0x4000u : 0u), 0x80010201u, 0xbf810000u});
         RecompileRequest request{};
@@ -13222,6 +13266,15 @@ void verifyCoherentBufferAccesses() {
     const auto invalidated = compile(true, false, true);
     require(!declared(invalidated, "buffers_coherent") && decorated(invalidated, "buffers", spv::DecorationCoherent), "coherent buffers: a program that invalidates the vector caches does not keep every buffer access coherent");
     require(only(invalidated.loads, "buffers") && only(invalidated.stores, "buffers"), "coherent buffers: a program that invalidates the vector caches does not use the coherent buffer array");
+
+    const auto atomic = compile(false, false, false, true);
+    require(!declared(atomic, "buffers_coherent") && !decorated(atomic, "buffers", spv::DecorationCoherent), "coherent buffers: an atomic without a cache invalidate makes the plain loads coherent");
+
+    const auto acquire = compile(true, false, false, true);
+    require(!declared(acquire, "buffers_coherent") && decorated(acquire, "buffers", spv::DecorationCoherent), "coherent buffers: a plain load after an atomic and a cache invalidate is not coherent");
+
+    const auto invalidateOnly = compile(true, false, false);
+    require(!declared(invalidateOnly, "buffers_coherent") && !decorated(invalidateOnly, "buffers", spv::DecorationCoherent), "coherent buffers: a cache invalidate without an atomic or a GLC access makes the plain loads coherent");
 }
 
 void verifyScalarCacheAndCoherence() {
@@ -13436,6 +13489,14 @@ void verifyScalarCacheAndCoherence() {
         0xbf8cc07fu, 0x800c0d0cu, 0x7e02020cu, 0xdc708000u, 0x00020100u, 0xbf810000u};
     const auto mBdaPlainDiscard = compile(bdaPlainDiscard, bdaUserData);
     require(mBdaPlainDiscard.bdaReadCoherent.size() >= 2u && dedupBools(mBdaPlainDiscard.bdaReadCoherent) == std::vector<bool>{false}, ("scalar cache coherence: s_dcache_discard without coherent ops BDA reads=[" + joinStrings(mBdaPlainDiscard.bdaReadDesc) + "]").c_str());
+
+    for (const bool invalidate : {false, true}) {
+        std::vector<std::uint32_t> bdaAtomic{0x7e200500u, 0x8f108210u};
+        if (invalidate) bdaAtomic.insert(bdaAtomic.end(), {0xf4a00000u, 0xfa000000u});
+        bdaAtomic.insert(bdaAtomic.end(), {0xf4000300u, 0x20000000u, 0xf4000340u, 0x20000000u, 0xbf8cc07fu, 0x800c0d0cu, 0x7e02020cu, 0xdcc88000u, 0x00020100u, 0xbf810000u});
+        const auto mBdaAtomic = compile(bdaAtomic, bdaUserData);
+        require(mBdaAtomic.bdaReadCoherent.size() >= 2u && dedupBools(mBdaAtomic.bdaReadCoherent) == std::vector<bool>{invalidate}, (std::string("scalar cache coherence: an atomic ") + (invalidate ? "with" : "without") + " s_dcache_discard BDA reads=[" + joinStrings(mBdaAtomic.bdaReadDesc) + "]").c_str());
+    }
 
     IrProgram ir;
     ir.Resources().stage = IrShaderStage::Compute;
