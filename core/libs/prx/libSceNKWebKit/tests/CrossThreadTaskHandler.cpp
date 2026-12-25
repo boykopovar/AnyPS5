@@ -174,8 +174,9 @@ struct Handler {
 
     void OnCompletion(const std::string& name, std::function<void()> body = {}) {
         VoidFunction callback = Make(name, std::move(body));
-        Require(get()->completionCallback == nullptr);
-        get()->completionCallback = callback.callableWrapper;
+        VoidCallableWrapper* const wrapper = callback.callableWrapper;
+        _ZN3WTF22CrossThreadTaskHandler21setCompletionCallbackEONS_8FunctionIFvvEEE(get(), &callback);
+        Require(callback.callableWrapper == nullptr && get()->completionCallback == wrapper);
     }
 
     void Sync() {
@@ -352,6 +353,36 @@ static void TestTheCompletionCallback() {
         Settle();
         Require(TakeLog().empty());
     }
+    {
+        Handler handler;
+        handler.OnCompletion("first");
+        handler.OnCompletion("second");
+        Require(Same(TakeLog(), {"delete:first:main"}));
+        VoidFunction none{nullptr};
+        _ZN3WTF22CrossThreadTaskHandler21setCompletionCallbackEONS_8FunctionIFvvEEE(handler.get(), &none);
+        Require(handler.get()->completionCallback == nullptr);
+        Require(Same(TakeLog(), {"delete:second:main"}));
+        Require(ThrowsInvalidArgument([&] { _ZN3WTF22CrossThreadTaskHandler21setCompletionCallbackEONS_8FunctionIFvvEEE(handler.get(), nullptr); }));
+    }
+    {
+        Handler handler;
+        std::atomic<bool> started{false};
+        std::atomic<bool> release{false};
+        handler.OnCompletion("running", [&] {
+            started = true;
+            Wait(release);
+        });
+        killHandler(handler.get());
+        Wait(started);
+        handler.OnCompletion("next");
+        handler.OnCompletion("last");
+        Require(Same(TakeLog(), {"call:running:other", "delete:next:main"}));
+        release = true;
+        while (liveCallables.load() != 1) std::this_thread::yield();
+        Settle();
+        Require(Same(TakeLog(), {"delete:running:other"}));
+    }
+    Require(Same(TakeLog(), {"delete:last:main"}));
     Require(TakeLog().empty() && liveCallables.load() == 0);
 }
 

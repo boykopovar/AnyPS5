@@ -405,7 +405,7 @@ void Destroy(CrossThreadTaskHandler* self, const char* function) {
         tasks.swap(state->tasks);
         replies.swap(state->replies);
         state->owner = nullptr;
-        if (state->completionRunning) state->completionToDelete = std::exchange(completionCallable, QueuedCallable{});
+        if (state->completionRunning && !state->completionToDelete.wrapper) state->completionToDelete = std::exchange(completionCallable, QueuedCallable{});
     }
     state->condition.notify_all();
     Delete(completionCallable);
@@ -488,6 +488,21 @@ void PostTaskReplyImpl(CrossThreadTaskHandler* self, VoidFunction* task, const c
     }
 }
 
+void SetCompletionCallback(CrossThreadTaskHandler* self, VoidFunction* callback, const char* function) {
+    StateRef state = AcquireLiveState(self, function);
+    if (!callback) throw std::invalid_argument("null WTF::Function reference for WTF::CrossThreadTaskHandler");
+    const QueuedCallable previous = ValidateCallableWrapper(self->completionCallback, false, function);
+    {
+        std::lock_guard lock(state.ptr->mutex);
+        self->completionCallback = std::exchange(callback->callableWrapper, nullptr);
+        if (previous.wrapper && state.ptr->completionRunning && !state.ptr->completionToDelete.wrapper) {
+            state.ptr->completionToDelete = previous;
+            return;
+        }
+    }
+    Delete(previous);
+}
+
 void KillImpl(CrossThreadTaskHandler* self, const char* function) {
     StateRef state = AcquireLiveState(self, function);
     {
@@ -532,6 +547,10 @@ void APS5_VABI _ZN3WTF22CrossThreadTaskHandler13postTaskReplyEONS_15CrossThreadT
 
 void APS5_VABI _ZN3WTF22CrossThreadTaskHandler4killEv(CrossThreadTaskHandler* self) {
     KillImpl(self, __func__);
+}
+
+void APS5_VABI _ZN3WTF22CrossThreadTaskHandler21setCompletionCallbackEONS_8FunctionIFvvEEE(CrossThreadTaskHandler* self, VoidFunction* callback) {
+    SetCompletionCallback(self, callback, __func__);
 }
 
 }
