@@ -10887,6 +10887,56 @@ void comparedTableReclaimTests() {
 }
 #endif
 
+struct MixedTable {
+    static constexpr std::size_t Tracked = 256;
+    static constexpr std::size_t Untracked = 320;
+
+    MixedTable() : tracked(Tracked * ComparedTable::TexelBytes), untracked(Untracked * ComparedTable::TexelBytes) { untracked.LeaveWatch(); }
+
+    std::vector<std::uint64_t> Addresses() const {
+        auto addresses = tableAddresses(tracked, Tracked);
+        const auto rest = tableAddresses(untracked, Untracked);
+        addresses.insert(addresses.end(), rest.begin(), rest.end());
+        return addresses;
+    }
+
+    TableMemory tracked;
+    TableMemory untracked;
+};
+
+void comparedTableMemoTests() {
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    if (!AgcDriver::GuestMemory::WriteWatched()) return;
+    MixedTable memory;
+    {
+        ComparedTable table(memory.Addresses());
+        const auto hits = [] { return AgcDriver::Graphics::ImageTableReuses().trackedProofMemoHits; };
+        const auto built = table.UseInNextEpoch();
+        const auto proved = table.UseInNextEpoch();
+        Require(built.resolved == 1u && proved.reused == 1u && proved.skipped == MixedTable::Untracked, "a table with tracked and compared textures was not reused with its compares");
+        auto before = hits();
+        const auto memoized = table.Use();
+        Require(memoized.reused == 1u && hits() == before + 1u, "one compared texture turned the tracked proof memo of its table off");
+        Require(memoized.skipped == MixedTable::Untracked && memoized.textures == built.textures, "a memoized table did not compare its untracked textures");
+
+        const auto changed = MixedTable::Tracked + 200u;
+        storeTexel(memory.untracked.Address(200u * ComparedTable::TexelBytes), 0x3f800000u);
+        before = hits();
+        const auto stored = table.Use();
+        Require(hits() == before + 1u && stored.reused == 1u && stored.skipped + 1u == MixedTable::Untracked, "the memo did not leave exactly the stored compared texture to a full lookup");
+        Require(stored.textures[changed] != built.textures[changed], "the tracked proof memo hid a store into a compared texture");
+        Require(table.Use().textures == stored.textures, "the renewed compared texture was not kept");
+
+        const std::uint32_t value = 0x40000000u;
+        AgcDriver::GuestMemory::Write(memory.tracked.Address(7u * ComparedTable::TexelBytes), std::as_bytes(std::span(&value, 1)));
+        before = hits();
+        const auto rebuilt = table.Use();
+        Require(hits() == before && rebuilt.resolved == 1u && rebuilt.textures[7] != built.textures[7], "the tracked proof memo hid a write to a tracked texture beside compared ones");
+    }
+    Require(mock.live == 0, "the memoized table leaked Vulkan objects");
+    std::puts("compared table memo tests passed");
+}
+
 struct ModuleShape {
     bool fragment = false;
     std::optional<std::uint32_t> fragmentMode;
@@ -18936,6 +18986,10 @@ int main(int argc, char** argv) {
             return 0;
         }
 #endif
+        if (argc == 2 && std::string_view(argv[1]) == "--compared-table-memo") {
+            comparedTableMemoTests();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--table-vram-summary") {
             tableVramSummaryTests();
             return 0;
