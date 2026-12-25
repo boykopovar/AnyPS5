@@ -10887,6 +10887,89 @@ void comparedTableReclaimTests() {
 }
 #endif
 
+class PartialTexture {
+public:
+    static constexpr std::size_t Half = 65536;
+
+    PartialTexture() {
+#ifdef _WIN32
+        base = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(2u * Half, Half));
+        if (base != nullptr) GuestArena::GuestArenaCommit_nid_postfix(base, Half, PAGE_READWRITE, Half);
+#else
+        void* mapped = mmap(nullptr, 3u * Half, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapped != MAP_FAILED) {
+            const auto begin = reinterpret_cast<std::uintptr_t>(mapped);
+            const auto aligned = (begin + Half - 1u) / Half * Half;
+            if (aligned != begin) munmap(mapped, aligned - begin);
+            munmap(reinterpret_cast<void*>(aligned + 2u * Half), begin + Half - aligned);
+            base = reinterpret_cast<std::byte*>(aligned);
+            Require(mprotect(base, Half, PROT_READ | PROT_WRITE) == 0, "cannot commit half of a texture");
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(base, Half);
+        }
+#endif
+        Require(base != nullptr, "cannot allocate a partly committed texture");
+        GuestAllocations::Mutation().Add(base, Half, true, true, false);
+    }
+
+    ~PartialTexture() {
+        GuestAllocations::Mutation().Remove(base);
+#ifdef _WIN32
+        GuestArena::GuestArenaReset_nid_postfix(base, 2u * Half);
+        GuestArena::GuestArenaRelease_nid_postfix(base, 2u * Half);
+#else
+        munmap(base, 2u * Half);
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(base, Half);
+#endif
+    }
+
+    PartialTexture(const PartialTexture&) = delete;
+    PartialTexture& operator=(const PartialTexture&) = delete;
+
+    std::uint64_t Address() const { return reinterpret_cast<std::uint64_t>(base); }
+
+private:
+    std::byte* base = nullptr;
+};
+
+void comparedTableCommittedTests() {
+    constexpr std::size_t Count = 320;
+    constexpr std::uint32_t Height = 512;
+#ifdef _WIN32
+    constexpr bool KeepsCommitted = true;
+#else
+    constexpr bool KeepsCommitted = false;
+#endif
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    if (!AgcDriver::GuestMemory::WriteWatched()) return;
+    TableMemory untracked(Count * 2u * PartialTexture::Half);
+    untracked.LeaveWatch();
+    PartialTexture partial;
+    {
+        auto addresses = tableAddresses(untracked, Count, 2u * PartialTexture::Half);
+        addresses.push_back(partial.Address());
+        ComparedTable table(std::move(addresses), Height);
+        const auto built = table.UseInNextEpoch();
+        const auto reused = table.Use();
+        Require(built.resolved == 1u && reused.reused == 1u && reused.textures == built.textures, "a table with committed and compared textures was not reused");
+        Require(reused.skipped == Count, "a partly committed texture was counted among the compared ones");
+        const auto next = table.UseInNextEpoch();
+        Require((KeepsCommitted ? next.reused : next.resolved) == 1u && next.textures == built.textures, "a committed snapshot did not decide whether its table is shared across epochs");
+
+        const auto settled = table.Use();
+        storeTexel(untracked.Address(9u * 2u * PartialTexture::Half), 0x3f800000u);
+        const auto compared = table.Use();
+        Require(settled.reused == 1u && compared.reused == 1u && compared.skipped + 1u == Count, "a store into a compared texture did not leave exactly it to a full lookup");
+        Require(compared.textures[9] != built.textures[9] && compared.textures.back() == built.textures.back(), "a store into a compared texture did not replace exactly it");
+
+        storeTexel(partial.Address(), 0x40000000u);
+        const auto committed = table.UseInNextEpoch();
+        Require(committed.resolved == 1u && committed.textures.back() != built.textures.back(), "a store into the committed half of a texture stayed hidden");
+        Require(committed.textures[9] == compared.textures[9] && committed.textures[10] == built.textures[10], "a store into a committed texture replaced a compared one");
+    }
+    Require(mock.live == 0, "the committed table leaked Vulkan objects");
+    std::puts("compared table committed tests passed");
+}
+
 struct ModuleShape {
     bool fragment = false;
     std::optional<std::uint32_t> fragmentMode;
@@ -18936,6 +19019,10 @@ int main(int argc, char** argv) {
             return 0;
         }
 #endif
+        if (argc == 2 && std::string_view(argv[1]) == "--compared-table-committed") {
+            comparedTableCommittedTests();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--table-vram-summary") {
             tableVramSummaryTests();
             return 0;
