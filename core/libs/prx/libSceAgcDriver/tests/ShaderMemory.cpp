@@ -8907,6 +8907,24 @@ void verifyBindlessHeapLowering() {
     require(disabled.result && !disabled.result->bindlessHeap && disabled.result->bindlessTables.empty() && TableBinding(*disabled.result, DescriptorRole::ImageTable) != nullptr, "bindless heap fallback: disabled target used the bindless heap");
     require(!bindless.result->imageTableRanges.empty() && bindless.result->imageTableRanges == disabled.result->imageTableRanges, "bindless heap lowering: a module that binds no image table lost the table ranges the texture service reads");
 
+    guest.srt[4] = 4u;
+    guest.srt[7] = 3u << 30u;
+    const auto border = CompileTable(bindlessRequest);
+    require(border.result && !border.result->bindlessHeap && border.result->bindlessTables.empty() && TableBinding(*border.result, DescriptorRole::ImageTable) != nullptr, "bindless heap fallback: a captured direct sampler with a custom border color was lowered to the bindless heap");
+    auto borderRequest = bindlessRequest;
+    borderRequest.context.memory = border.regions;
+    for (const bool useCache : {false, true}) {
+        borderRequest.useCache = useCache;
+        require(!Recompile(borderRequest).bindlessHeap, "bindless heap fallback: a request read from memory kept its custom border sampler on the bindless heap");
+    }
+    RequestMemoryView borderMemory(borderRequest.context.memory);
+    const auto borderRuntime = borderMemory.MakeRuntime(borderRequest.context.userData, borderRequest.shader.codeAddress);
+    const auto invocation = PreparedShaderInvocation::TryCreate(borderRequest, PrepareShader(borderRequest));
+    require(invocation.has_value(), "bindless heap fallback: the prepared shader does not match its request");
+    require(!invocation->Materialize(*invocation->Capture(borderRuntime))->bindlessHeap, "bindless heap fallback: a prepared shader kept its custom border sampler on the bindless heap");
+    guest.srt[4] = guest.srt[7] = 0u;
+    require(CompileTable(bindlessRequest).result->bindlessHeap, "bindless heap fallback: the custom border fallback outlived its sampler");
+
     const auto storageCode = WithImageOperation(TableWholeCode, 0xf0200f08u, false);
     auto storageRequest = TableRequest(storageCode, userData);
     storageRequest.target.bindlessImages = true;
@@ -11633,7 +11651,7 @@ void verifyPixelRequestSerialization() {
     for (std::size_t bytes = 0; bytes < 45u; ++bytes) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(requestPrefix(encoded, mappingOffset + bytes))); }, "truncated data", "a truncated pixel mapping, packing, dual-source, alpha-to-coverage, stencil reference export flag, primitive class, layer export, dither or front-face flag, quad pixel mask or quad sample mask was accepted");
     }
-    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUYAAAA=", "NVNQQUsAAAA=", "NVNQQVMAAAA="}) {
+    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUYAAAA=", "NVNQQUsAAAA=", "NVNQQVQAAAA="}) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(unsupported)); }, "serialization version", "an unsupported request version was accepted");
     }
     static constexpr std::string_view version18Request{
