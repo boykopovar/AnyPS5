@@ -3,6 +3,7 @@
 #include "PipelineSpecialization.hpp"
 #include "StencilReplay.hpp"
 #include "SpirvBackend/SpirvEmitterHelpers.hpp"
+#include "SpirvBackend/SpirvMemory/SpirvBufferAccess.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvTypes.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvConstants.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvDescriptors.hpp"
@@ -70,8 +71,32 @@ std::array<std::uint32_t, 3> WorkgroupLocalSize(const ShaderWorkgroupInputInfo& 
     return size;
 }
 
+std::array<std::uint32_t, 3> WholeWaveLocalSize(const std::array<std::uint32_t, 3>& size, std::uint32_t waveSize) {
+    return {(size[0] * size[1] * size[2] + waveSize - 1u) / waveSize * waveSize, 1u, 1u};
+}
+
 std::array<std::uint32_t, 3> WorkgroupLocalSize(const SpirvEmitterState& state, const ShaderWorkgroupInputInfo& workgroup) {
-    return WorkgroupLocalSize(workgroup, state.requirements.computeDerivatives, state.spannedWave, state.laneCount, state.splitWaves);
+    const auto size = WorkgroupLocalSize(workgroup, state.requirements.computeDerivatives, state.spannedWave, state.laneCount, state.splitWaves);
+    return state.wholeWaveWorkgroup ? WholeWaveLocalSize(size, state.program.WaveSize()) : size;
+}
+
+bool OrderedLdsLanesActive(std::uint32_t waveSize, std::uint32_t hostSubgroupSize, std::uint32_t laneCount) {
+    const std::uint32_t hostSubgroup = hostSubgroupSize == 0u ? waveSize : hostSubgroupSize;
+    const std::uint32_t hostPerWave = std::max(1u, waveSize / laneCount);
+    return laneCount == 1u && hostSubgroup >= hostPerWave && hostSubgroup % hostPerWave == 0u;
+}
+
+bool OrderedLdsLanesActive(const SpirvEmitterState& state) {
+    return OrderedLdsLanesActive(state.program.WaveSize(), state.hostSubgroupSize, state.laneCount);
+}
+
+std::uint32_t OrderedLdsScratchDwords(const ShaderWorkgroupInputInfo& workgroup, std::uint32_t waveSize, std::uint32_t hostSubgroupSize, std::uint32_t laneCount, bool computeDerivatives, bool spannedWave, bool hasOrderedExchange, IrShaderStage stage) {
+    if (!hasOrderedExchange || stage != IrShaderStage::Compute || !OrderedLdsLanesActive(waveSize, hostSubgroupSize, laneCount)) return 0u;
+    const auto localSize = WorkgroupLocalSize(workgroup, computeDerivatives, spannedWave, laneCount);
+    const std::uint32_t hostInvocations = std::max(1u, localSize[0]) * std::max(1u, localSize[1]) * std::max(1u, localSize[2]);
+    const std::uint32_t hostPerWave = std::max(1u, waveSize / laneCount);
+    const std::uint32_t maxWaves = std::max(1u, (hostInvocations + hostPerWave - 1u) / hostPerWave);
+    return maxWaves * CondxchgScratchStride;
 }
 
 std::uint32_t MeshWindowInvocations(const SpirvEmitterState& state) {
@@ -223,7 +248,10 @@ void DefineInputs(SpirvEmitterState& state) {
             }
         }
     }
-    if (state.laneCount == 2u || state.spannedWave || state.narrowReadFirstLaneExchange || state.narrowWave) {
+    if (state.requirements.orderedLdsLanes && OrderedLdsLanesActive(state)) {
+        addBuiltin(StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex");
+    }
+    if (state.laneCount == 2u || state.spannedWave || state.wholeWaveWorkgroup || state.narrowReadFirstLaneExchange || state.narrowWave) {
         addBuiltin(StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex");
         if (state.splitWaves > 1u) {
             std::erase_if(state.inputs, [](const SpirvInputBinding& input) {
@@ -570,7 +598,7 @@ void DefineDescriptors(SpirvEmitterState& state) {
         const auto ArrayType = [&](std::uint32_t type) {
             const bool heap = binding.kind == DescriptorBindingKind::Samplers || ImageBindingResourceClass(binding.kind) != ImageResourceClass::None;
             const auto count = static_cast<std::uint32_t>(binding.resources.size());
-            const auto length = heap && !state.registrationModules ? state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::HeapCountBase + static_cast<std::uint32_t>(binding.kind), count) : ConstantU32(state, count);
+            const auto length = heap && !state.runtimeImageHeaps ? state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::HeapCountBase + static_cast<std::uint32_t>(binding.kind), count) : ConstantU32(state, count);
             return state.module.Type(spv::OpTypeArray, type, length);
         };
         switch (binding.kind) {
@@ -578,7 +606,7 @@ void DefineDescriptors(SpirvEmitterState& state) {
             state.storageBufferVariable = Define(ArrayType(StorageBufferBlockType(state)), "buffers");
             if (state.requirements.coherentBufferAlias) state.storageBufferCoherentVariable = Define(ArrayType(StorageBufferBlockType(state)), "buffers_coherent");
             if (state.requirements.bufferU64View) state.storageBufferU64Variable = Define(ArrayType(StorageBufferU64BlockType(state)), "buffers_u64");
-            if (state.storageBufferU64Variable != 0u || state.storageBufferCoherentVariable != 0u) {
+            if (state.program.Info().bdaWrites || state.storageBufferU64Variable != 0u || state.storageBufferCoherentVariable != 0u) {
                 for (const auto variable : {state.storageBufferVariable, state.storageBufferCoherentVariable, state.storageBufferU64Variable}) {
                     if (variable != 0u) state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationAliased);
                 }
@@ -745,8 +773,12 @@ void DefineScratchPool(SpirvEmitterState& state) {
     state.module.AddAnnotation(spv::OpDecorate, state.scratchPoolVariable, spv::DecorationDescriptorSet, ScratchPoolDescriptorSet);
     state.module.AddAnnotation(spv::OpDecorate, state.scratchPoolVariable, spv::DecorationBinding, 0u);
     state.module.AddAnnotation(spv::OpDecorate, state.scratchPoolVariable, spv::DecorationCoherent);
-    state.scratchPoolSlotVariable = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassWorkgroup, TypeU32(state)), spv::StorageClassWorkgroup);
-    state.module.AddName(state.scratchPoolSlotVariable, "scratch_pool_slot");
+    if (state.requirements.ldsSharedInt64Atomics) {
+        state.scratchPoolSlotVariable = DefineWorkgroupU32Array(state, "scratch_pool_slot", 1u);
+    } else {
+        state.scratchPoolSlotVariable = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassWorkgroup, TypeU32(state)), spv::StorageClassWorkgroup);
+        state.module.AddName(state.scratchPoolSlotVariable, "scratch_pool_slot");
+    }
     if (state.spirvVersion >= 0x00010400u) {
         state.interfaceVariables.push_back(state.scratchPoolVariable);
         state.interfaceVariables.push_back(state.scratchPoolSlotVariable);
