@@ -1739,15 +1739,15 @@ bool IndirectRecordsReadOnCpu(std::uint64_t variant) {
     return found != reads.onCpu.end() && found->second;
 }
 
-bool IndirectRecordsPending(const Context& context, std::uint64_t address, std::size_t bytes) {
-    if (bytes == 0) return false;
-    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> ranges{{{address, address + bytes}}};
-    if (Recorder::SnapshotWriteOverlaps(address, bytes) || StorageTexture::AnyPendingOverlaps(ranges) || AnyShadowedOverlaps(ranges)) return true;
+bool IndirectRecordsPending(const Context& context, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    const auto anyRange = [ranges](const auto& matches) { return std::ranges::any_of(ranges, [&](const auto& range) { return matches(range.first, static_cast<std::size_t>(range.second - range.first)); }); };
+    if (anyRange(Recorder::SnapshotWriteOverlaps) || StorageTexture::AnyPendingOverlaps(ranges) || AnyShadowedOverlaps(ranges)) return true;
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
     std::lock_guard lock(GuestMemory::GpuMutex());
     if (LeaseWritesPending()) return true;
-    if (context.recorder != nullptr && (!context.recorder->PendingWriteSettled(address, bytes) || context.recorder->PendingLabelIn(address, bytes) || context.recorder->QueuedStoreOverlaps(address, bytes))) return true;
-    const auto overlaps = [&](const auto& writer) { return writer->CopiedWritesOverlap(address, bytes); };
+    const auto recorded = [&](std::uint64_t address, std::size_t bytes) { return !context.recorder->PendingWriteSettled(address, bytes) || context.recorder->PendingLabelIn(address, bytes) || context.recorder->QueuedStoreOverlaps(address, bytes); };
+    if (context.recorder != nullptr && anyRange(recorded)) return true;
+    const auto overlaps = [&](const auto& writer) { return anyRange([&](std::uint64_t address, std::size_t bytes) { return writer->CopiedWritesOverlap(address, bytes); }); };
     if (context.copiedWriters != nullptr && std::any_of(context.copiedWriters->begin(), context.copiedWriters->end(), overlaps)) return true;
     const auto drawWriters = DrawCopiedWriters();
     return std::any_of(drawWriters->begin(), drawWriters->end(), overlaps);
@@ -3434,7 +3434,8 @@ bool recordIndirectArguments(const Context& context, VkCommandBuffer commands, R
     const bool rewritten = args->vertexRule == Rule::Constant || args->instanceRule == Rule::Constant;
     const auto bytes = static_cast<std::size_t>(args->RangeBytes());
     const auto* source = reinterpret_cast<const std::byte*>(args->arguments);
-    if (!args->countIndirect && bytes != 0 && !Recorder::SnapshotWriteOverlaps(args->arguments, bytes) && (recorder == nullptr || recorder->PendingLeaseSerial(args->arguments, bytes) == 0) && GuestMemory::Accessible(source, bytes, false)) {
+    const auto writtenByRecordedWork = [&] { return std::ranges::any_of(GuestViewsOf(args->arguments, bytes), [](const auto& view) { return Recorder::SnapshotWriteOverlaps(view.first, static_cast<std::size_t>(view.second - view.first)); }); };
+    if (!args->countIndirect && bytes != 0 && !writtenByRecordedWork() && (recorder == nullptr || recorder->PendingLeaseSerial(args->arguments, bytes) == 0) && GuestMemory::Accessible(source, bytes, false)) {
         snapshot = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
         const auto out = snapshot->Bytes();
         std::memcpy(out.data(), source, bytes);
@@ -5445,20 +5446,25 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     } else if (args != nullptr) {
         static const bool gpuIndirectDraws = std::getenv("APS5_NO_GPU_INDIRECT_DRAW") == nullptr;
         const auto decide = [&](std::uint64_t address, std::size_t bytes, const HostImport*& import) {
-            if (StorageTexture::FlushPending(address, bytes, nullptr, "indirect draw arguments")) {
+            const auto views = GuestViewsOf(address, bytes);
+            const auto anyView = [&](const auto& matches) { return std::ranges::any_of(views, [&](const auto& view) { return matches(view.first, static_cast<std::size_t>(view.second - view.first)); }); };
+            bool stored = false;
+            for (const auto& [begin, end] : views) stored |= StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "indirect draw arguments");
+            if (stored) {
                 if (recorder != nullptr) {
                     Recorder::CountSync(2);
                     recorder->Sync();
                 }
                 return IndirectDrawPath::PendingImage;
             }
-            if (recorder != nullptr && recorder->PendingLabelIn(address, bytes)) return IndirectDrawPath::PendingLabelOrCopy;
-            const auto overlaps = [&](const auto& writer) { return writer->CopiedWritesOverlap(address, bytes); };
+            if (recorder != nullptr && anyView([&](std::uint64_t at, std::size_t length) { return recorder->PendingLabelIn(at, length); })) return IndirectDrawPath::PendingLabelOrCopy;
+            const auto overlaps = [&](const auto& writer) { return anyView([&](std::uint64_t at, std::size_t length) { return writer->CopiedWritesOverlap(at, length); }); };
             if (context.copiedWriters != nullptr && std::any_of(context.copiedWriters->begin(), context.copiedWriters->end(), overlaps)) return IndirectDrawPath::PendingLabelOrCopy;
             if (std::any_of(DrawCopiedWriters()->begin(), DrawCopiedWriters()->end(), overlaps)) return IndirectDrawPath::PendingLabelOrCopy;
             if ((import = HostImportFor(context, address, bytes)) == nullptr) return IndirectDrawPath::NotImported;
             static const bool settledReads = std::getenv("APS5_NO_SETTLED_INDIRECT_READ") == nullptr;
-            if (settledReads && recorder != nullptr && !LeaseWritesPending() && !Recorder::SnapshotWriteOverlaps(address, bytes) && !recorder->QueuedStoreOverlaps(address, bytes) && recorder->PendingWriteSettled(address, bytes)) return IndirectDrawPath::Settled;
+            const auto written = [&](std::uint64_t at, std::size_t length) { return Recorder::SnapshotWriteOverlaps(at, length) || recorder->QueuedStoreOverlaps(at, length) || !recorder->PendingWriteSettled(at, length); };
+            if (settledReads && recorder != nullptr && !LeaseWritesPending() && !anyView(written)) return IndirectDrawPath::Settled;
             return IndirectDrawPath::Gpu;
         };
         const auto rangeBytes = args->RangeBytes();
@@ -5485,6 +5491,8 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             // resolve did for every indirect dispatch before its GPU path.
             const auto readStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             FinishLeaseWrites();
+            FlushGpuWritesAtEveryView(args->arguments, static_cast<std::size_t>(rangeBytes));
+            if (args->countIndirect) FlushGpuWritesAtEveryView(args->countAddress, sizeof(std::uint32_t));
             const auto count = std::min(args->countIndirect ? Pm4::ReadDrawCount(*args) : args->count, args->count);
             records.reserve(count);
             for (std::uint32_t record = 0; record < count; ++record) records.push_back(Pm4::ReadDrawArguments(*args, record));
