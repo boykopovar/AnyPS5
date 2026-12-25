@@ -84,6 +84,10 @@ std::size_t Size(AsyncStackTrace& trace) {
     return Stack(trace)->frames.size;
 }
 
+bool StackKeepsParentTrace() {
+    return NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616;
+}
+
 bool IsLocked(const AsyncStackTrace& trace) {
     return trace.state == AsyncStackTraceState::Pending
         || trace.state == AsyncStackTraceState::Active
@@ -106,7 +110,7 @@ AsyncStackTrace* Create(ScriptCallStack* callStack, bool singleShot, AsyncStackT
 void RequireRemovable(const AsyncStackTrace& trace) {
     AsyncStackTrace* parent = trace.parent;
     if (!parent) return;
-    if (!trace.callStack) throw std::invalid_argument("null Inspector::ScriptCallStack");
+    if (StackKeepsParentTrace() && !trace.callStack) throw std::invalid_argument("null Inspector::ScriptCallStack");
     if (!parent->childCount) throw std::logic_error("Inspector::AsyncStackTrace: parent has no children");
 }
 
@@ -118,7 +122,7 @@ void Remove(AsyncStackTrace& trace) {
     --parent->childCount;
     trace.parent = nullptr;
     NKWebKit::InspectorAbi::Release(parent);
-    NKWebKit::InspectorAbi::Release(std::exchange(callStack->parentStackTrace, nullptr));
+    if (StackKeepsParentTrace()) NKWebKit::InspectorAbi::Release(std::exchange(callStack->parentStackTrace, nullptr));
 }
 
 void Destroy(AsyncStackTrace& trace) {

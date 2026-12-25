@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/include/FieldGettersExports.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -15,6 +16,7 @@ static void Check(bool value, int line) {
 #define Require(value) Check((value), __LINE__)
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000);
     alignas(16) unsigned char object[0x1000] = {};
 
     Require(_ZN7WebCore17JSDOMGlobalObject24builtinInternalFunctionsEv(object) == object + 2368);

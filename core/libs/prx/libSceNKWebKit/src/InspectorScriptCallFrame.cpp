@@ -70,10 +70,12 @@
 #include <cstdint>
 #include <new>
 #include <stdexcept>
+#include <type_traits>
 
 namespace {
 
 using NKWebKit::InspectorAbi::ScriptCallFrame;
+using NKWebKit::InspectorAbi::WithScriptCallFrameLayout;
 using NKWebKit::WtfAbi::String;
 
 ScriptCallFrame& Checked(ScriptCallFrame* frame) {
@@ -87,40 +89,50 @@ const ScriptCallFrame& Checked(const ScriptCallFrame* frame) {
 }
 
 void Destroy(ScriptCallFrame& frame) {
-    frame.preRedirectURL.~String();
-    frame.scriptName.~String();
-    frame.functionName.~String();
+    WithScriptCallFrameLayout([&frame]<typename Frame>(std::type_identity<Frame>) { reinterpret_cast<Frame&>(frame).~Frame(); });
 }
-
-constexpr std::size_t frameFieldBytes = offsetof(ScriptCallFrame, column) + sizeof(unsigned);
 
 bool CopyConstruct(ScriptCallFrame* self, const ScriptCallFrame* other) {
     if (!self || !other) throw std::invalid_argument("null Inspector::ScriptCallFrame");
-    alignas(ScriptCallFrame) unsigned char source[sizeof(ScriptCallFrame)];
-    if (!GuestCopyIn_nid_no_patch(source, other, frameFieldBytes)) return false;
-    alignas(ScriptCallFrame) unsigned char copy[sizeof(ScriptCallFrame)];
-    auto* frame = ::new (static_cast<void*>(copy)) ScriptCallFrame(*reinterpret_cast<const ScriptCallFrame*>(source));
-    if (GuestCopyOut_nid_no_patch(self, copy, frameFieldBytes)) return true;
-    Destroy(*frame);
-    return false;
+    return WithScriptCallFrameLayout([self, other]<typename Frame>(std::type_identity<Frame>) {
+        constexpr std::size_t frameFieldBytes = offsetof(Frame, column) + sizeof(unsigned);
+        alignas(Frame) unsigned char source[sizeof(Frame)];
+        if (!GuestCopyIn_nid_no_patch(source, other, frameFieldBytes)) return false;
+        alignas(Frame) unsigned char copy[sizeof(Frame)];
+        auto* frame = ::new (static_cast<void*>(copy)) Frame(*reinterpret_cast<const Frame*>(source));
+        if (GuestCopyOut_nid_no_patch(self, copy, frameFieldBytes)) return true;
+        frame->~Frame();
+        return false;
+    });
+}
+
+bool Equal(const String& a, const String& b) {
+    return _ZN3WTF5equalEPKNS_10StringImplES2_(a.impl, b.impl);
 }
 
 }
 
 namespace NKWebKit::InspectorAbi {
 
-bool IsNative(const ScriptCallFrame& frame) {
+bool IsNative(const String& scriptName) {
     static constexpr unsigned char nativeCode[] = "[native code]";
-    return _ZN3WTF5equalEPKNS_10StringImplEPKhj(frame.scriptName.impl, nativeCode, 13);
+    return _ZN3WTF5equalEPKNS_10StringImplEPKhj(scriptName.impl, nativeCode, 13);
 }
 
-bool FramesEqual(const ScriptCallFrame& a, const ScriptCallFrame& b) {
-    return _ZN3WTF5equalEPKNS_10StringImplES2_(a.functionName.impl, b.functionName.impl)
-        && _ZN3WTF5equalEPKNS_10StringImplES2_(a.scriptName.impl, b.scriptName.impl)
-        && _ZN3WTF5equalEPKNS_10StringImplES2_(a.preRedirectURL.impl, b.preRedirectURL.impl)
+template<typename Frame>
+bool FramesEqual(const Frame& a, const Frame& b) {
+    if constexpr (std::is_same_v<Frame, ScriptCallFrame>) {
+        if (!Equal(a.preRedirectURL, b.preRedirectURL)) return false;
+    }
+    return Equal(a.functionName, b.functionName)
+        && Equal(a.scriptName, b.scriptName)
         && a.lineNumber == b.lineNumber
         && a.column == b.column;
 }
+
+template bool FramesEqual(const ScriptCallFrame610& a, const ScriptCallFrame610& b);
+template bool FramesEqual(const ScriptCallFrame613& a, const ScriptCallFrame613& b);
+template bool FramesEqual(const ScriptCallFrame& a, const ScriptCallFrame& b);
 
 }
 
@@ -146,12 +158,13 @@ void APS5_VABI _ZN9Inspector15ScriptCallFrameD2Ev(ScriptCallFrame* self) {
 
 ScriptCallFrame& APS5_VABI _ZN9Inspector15ScriptCallFrameaSERKS0_(ScriptCallFrame* self, const ScriptCallFrame* other) {
     auto& frame = Checked(self);
-    frame = Checked(other);
+    const auto& source = Checked(other);
+    WithScriptCallFrameLayout([&]<typename Frame>(std::type_identity<Frame>) { reinterpret_cast<Frame&>(frame) = reinterpret_cast<const Frame&>(source); });
     return frame;
 }
 
 bool APS5_VABI _ZNK9Inspector15ScriptCallFrame8isNativeEv(const ScriptCallFrame* self) {
-    return NKWebKit::InspectorAbi::IsNative(Checked(self));
+    return NKWebKit::InspectorAbi::IsNative(Checked(self).scriptName);
 }
 
 }

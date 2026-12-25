@@ -1,11 +1,14 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <source_location>
 #include <stdexcept>
 #include <type_traits>
@@ -14,7 +17,10 @@
 using NKWebKit::InspectorAbi::AsyncStackTrace;
 using NKWebKit::InspectorAbi::AsyncStackTraceState;
 using NKWebKit::InspectorAbi::ScriptCallFrame;
+using NKWebKit::InspectorAbi::ScriptCallFrame610;
+using NKWebKit::InspectorAbi::ScriptCallFrame613;
 using NKWebKit::InspectorAbi::ScriptCallStack;
+using NKWebKit::InspectorAbi::ScriptCallStackOf;
 using NKWebKit::InspectorAbi::ScriptCallStackRef;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
@@ -910,9 +916,151 @@ void TestNulls() {
     RequireThrows([&] { _ZNK9Inspector15ScriptCallStack7isEqualEPS0_(nullptr, nullptr); });
 }
 
+template<typename Layout>
+struct Guarded {
+    static constexpr unsigned char Guard = 0xCD;
+    alignas(Layout) unsigned char bytes[64];
+    Guarded() { std::memset(bytes, Guard, sizeof(bytes)); }
+    Layout* Get() { return reinterpret_cast<Layout*>(bytes); }
+    bool IsUntouchedFrom(std::size_t offset) const { return std::all_of(bytes + offset, bytes + sizeof(bytes), [](unsigned char byte) { return byte == Guard; }); }
+};
+
+template<typename Frame>
+ScriptCallFrame* Exported(Frame* frame) {
+    return reinterpret_cast<ScriptCallFrame*>(frame);
+}
+
+template<typename Frame>
+ScriptCallStack* Exported(ScriptCallStackOf<Frame>* stack) {
+    return reinterpret_cast<ScriptCallStack*>(stack);
+}
+
+template<typename Frame>
+Frame MakeEarlierFrame(TextImpl& functionName, TextImpl& scriptName, unsigned number) {
+    return {MakeString(functionName), MakeString(scriptName), number, number + 1, number + 2};
+}
+
+template<typename Frame>
+void TestEarlierFrame() {
+    TextImpl functionName(Text8("function"));
+    TextImpl scriptName(Text8("script.js"));
+    TextImpl otherName(Text8("other.js"));
+    Frame source = MakeEarlierFrame<Frame>(functionName, scriptName, 7);
+    Require(_ZNK9Inspector15ScriptCallFrame8sourceIDEv(&source) == 7);
+    Require(_ZNK9Inspector15ScriptCallFrame10lineNumberEv(&source) == 8);
+    Require(_ZNK9Inspector15ScriptCallFrame12columnNumberEv(&source) == 9);
+    Require(!_ZNK9Inspector15ScriptCallFrame8isNativeEv(Exported(&source)));
+
+    for (const auto copyConstruct : {&_ZN9Inspector15ScriptCallFrameC1ERKS0_, &_ZN9Inspector15ScriptCallFrameC2ERKS0_}) {
+        Guarded<Frame> copy;
+        copyConstruct(Exported(copy.Get()), Exported(&source));
+        Require(copy.Get()->functionName.impl == &functionName.value && copy.Get()->scriptName.impl == &scriptName.value);
+        Require(copy.Get()->sourceID == 7 && copy.Get()->lineNumber == 8 && copy.Get()->column == 9);
+        Require(copy.IsUntouchedFrom(offsetof(Frame, column) + sizeof(unsigned)));
+        Require(functionName.value.refCount == 6 && scriptName.value.refCount == 6);
+        _ZN9Inspector15ScriptCallFrameD1Ev(Exported(copy.Get()));
+        Require(functionName.value.refCount == 4 && scriptName.value.refCount == 4);
+    }
+
+    Guarded<Frame> target;
+    ::new (target.bytes) Frame(MakeEarlierFrame<Frame>(functionName, otherName, 20));
+    Require(&_ZN9Inspector15ScriptCallFrameaSERKS0_(Exported(target.Get()), Exported(&source)) == Exported(target.Get()));
+    Require(target.Get()->scriptName.impl == &scriptName.value && otherName.value.refCount == 2);
+    Require(target.Get()->sourceID == 7 && target.Get()->lineNumber == 8 && target.Get()->column == 9);
+    Require(target.IsUntouchedFrom(sizeof(Frame)));
+    _ZN9Inspector15ScriptCallFrameD2Ev(Exported(target.Get()));
+    Require(functionName.value.refCount == 4 && scriptName.value.refCount == 4);
+}
+
+template<typename Frame>
+void FillEarlierStack(ScriptCallStackOf<Frame>& stack, TextImpl& functionName, TextImpl& firstScript, TextImpl& otherScript) {
+    auto* buffer = static_cast<Frame*>(_ZN3WTF10fastMallocEm(sizeof(Frame) * 200));
+    for (unsigned i = 0; i < 200; ++i) ::new (buffer + i) Frame(MakeEarlierFrame<Frame>(functionName, i ? otherScript : firstScript, i));
+    stack.frames = {buffer, 200, 200};
+}
+
+template<typename Frame>
+void TestEarlierStack() {
+    TextImpl functionName(Text8("function"));
+    TextImpl nativeName(Text8("[native code]"));
+    TextImpl scriptName(Text8("script.js"));
+    {
+        auto created = _ZN9Inspector15ScriptCallStack6createEv();
+        const auto& stack = *reinterpret_cast<const ScriptCallStackOf<Frame>*>(created.ptr);
+        Require(stack.refCount == 1 && !stack.frames.buffer && !stack.frames.capacity && !stack.frames.size);
+        FillEarlierStack(*reinterpret_cast<ScriptCallStackOf<Frame>*>(created.ptr), functionName, nativeName, scriptName);
+        Require(functionName.value.refCount == 402);
+    }
+    Require(functionName.value.refCount == 2 && nativeName.value.refCount == 2 && scriptName.value.refCount == 2);
+
+    Guarded<ScriptCallStackOf<Frame>> first;
+    Guarded<ScriptCallStackOf<Frame>> second;
+    _ZN9Inspector15ScriptCallStackC1Ev(Exported(first.Get()));
+    _ZN9Inspector15ScriptCallStackC2Ev(Exported(second.Get()));
+    Require(first.Get()->refCount == 1 && !first.Get()->frames.buffer && !first.Get()->frames.size);
+    Require(first.IsUntouchedFrom(24) && second.IsUntouchedFrom(24));
+    FillEarlierStack(*first.Get(), functionName, nativeName, scriptName);
+    FillEarlierStack(*second.Get(), functionName, nativeName, scriptName);
+    Frame* const frames = first.Get()->frames.buffer;
+    Require(_ZNK9Inspector15ScriptCallStack4sizeEv(first.Get()) == 200);
+    Require(&_ZNK9Inspector15ScriptCallStack2atEm(Exported(first.Get()), 199) == Exported(frames + 199));
+    Require(_ZNK9Inspector15ScriptCallStack23firstNonNativeCallFrameEv(Exported(first.Get())) == Exported(frames + 1));
+
+    const auto areEqual = [&] { return _ZNK9Inspector15ScriptCallStack7isEqualEPS0_(Exported(first.Get()), Exported(second.Get())); };
+    Require(areEqual());
+    frames[199].sourceID = 1;
+    Require(areEqual());
+    ++frames[199].column;
+    Require(!areEqual());
+    --frames[199].column;
+    ++frames[199].lineNumber;
+    Require(!areEqual());
+    --frames[199].lineNumber;
+    std::swap(frames[199].scriptName, frames[0].scriptName);
+    Require(!areEqual());
+    std::swap(frames[199].scriptName, frames[0].scriptName);
+    std::swap(frames[199].scriptName, frames[199].functionName);
+    Require(!areEqual());
+
+    _ZN9Inspector15ScriptCallStackD1Ev(Exported(first.Get()));
+    _ZN9Inspector15ScriptCallStackD2Ev(Exported(second.Get()));
+    Require(functionName.value.refCount == 2 && nativeName.value.refCount == 2 && scriptName.value.refCount == 2);
+    Require(first.IsUntouchedFrom(24) && second.IsUntouchedFrom(24));
+}
+
+template<typename Frame>
+void TestEarlierTrace() {
+    Guarded<ScriptCallStackOf<Frame>> stack;
+    _ZN9Inspector15ScriptCallStackC1Ev(Exported(stack.Get()));
+    for (ScriptCallStack* const childStack : {Exported(stack.Get()), static_cast<ScriptCallStack*>(nullptr)}) {
+        AsyncStackTrace parent{2, Exported(stack.Get()), nullptr, 1, AsyncStackTraceState::Pending, false, true};
+        AsyncStackTrace child{1, childStack, &parent, 0, AsyncStackTraceState::Pending, false, true};
+        _ZN9Inspector15AsyncStackTrace6removeEv(&child);
+        Require(!child.parent && child.callStack == childStack);
+        Require(parent.refCount == 1 && !parent.childCount);
+        Require(stack.Get()->refCount == 1 && stack.IsUntouchedFrom(24));
+    }
+}
+
+template<typename Frame>
+void TestEarlierLayout() {
+    TestEarlierFrame<Frame>();
+    TestEarlierStack<Frame>();
+    TestEarlierTrace<Frame>();
+}
+
 }
 
 int main() {
+    for (const std::uint32_t version : {0x03200000U, 0x05000000U}) {
+        ProgramSdkVersion::Set(version);
+        TestEarlierLayout<ScriptCallFrame610>();
+    }
+    for (const std::uint32_t version : {0U, 0x06000000U, 0x08000000U}) {
+        ProgramSdkVersion::Set(version);
+        TestEarlierLayout<ScriptCallFrame613>();
+    }
+    ProgramSdkVersion::Set(0x09000000);
     TestFrameCopies();
     TestFrameAssignment();
     TestFrameDestruction();
