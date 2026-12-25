@@ -71,6 +71,8 @@ alignas(256) std::array<float, Threads * 4> CubeInput{};
 alignas(256) std::array<float, Threads * 4> Output{};
 std::uint32_t Swizzle = 0xfacu;
 std::uint32_t Levels = 1u;
+std::uint32_t MinLod = 0u;
+std::optional<bool> ShaderMinLod;
 alignas(256) std::array<std::uint32_t, Threads * 3> Extra{};
 alignas(4096) std::array<std::uint8_t, 65536> Texels{};
 
@@ -149,6 +151,7 @@ struct Sampler {
     std::uint32_t clampY = MatchingField;
     std::uint32_t minFilter = MatchingField;
     bool unnormalized = false;
+    std::uint32_t mipFilter = 0;
 };
 
 std::optional<Sampler> SecondSampler;
@@ -157,7 +160,7 @@ std::array<std::uint32_t, 8> TextureDescriptor(std::uint32_t format, bool cube =
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Texels.data()));
     return {
         static_cast<std::uint32_t>(address >> 8u),
-        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((Side - 1u) & 3u) << 30u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (MinLod << 8u) | (format << 20u) | (((Side - 1u) & 3u) << 30u),
         ((Side - 1u) >> 2u) | ((Side - 1u) << 14u),
         Swizzle | ((Levels - 1u) << 16u) | ((cube ? TypeCube : layered ? Type2DArray : Type2D) << 28u),
         cube ? 5u : layered ? 3u : 0u, (Levels - 1u) << 4u, 0u, 0u,
@@ -168,7 +171,7 @@ std::array<std::uint32_t, 4> SamplerDescriptor(const Sampler& sampler) {
     return {
         sampler.clamp | ((sampler.clampY == MatchingField ? sampler.clamp : sampler.clampY) << 3u) | (ClampEdge << 6u) | (sampler.unnormalized ? (1u << 15u) : 0u) | (sampler.function << 12u) | (sampler.reduction << 29u) | (sampler.disableCubeWrap ? (1u << 28u) : 0u) | (sampler.truncCoord ? (1u << 27u) : 0u),
         0u,
-        sampler.lodBias | (sampler.filter << 20u) | ((sampler.minFilter == MatchingField ? sampler.filter : sampler.minFilter) << 22u),
+        sampler.lodBias | (sampler.filter << 20u) | ((sampler.minFilter == MatchingField ? sampler.filter : sampler.minFilter) << 22u) | (sampler.mipFilter << 26u),
         sampler.border << 30u,
     };
 }
@@ -253,6 +256,7 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, std::
         {0, 0, 0, 128}
     };
     request.useCache = useCache;
+    if (ShaderMinLod.has_value()) request.target.shaderImageMinLod = *ShaderMinLod;
     request.target.nonConstantImageOffsets = request.target.nonConstantImageOffsets && nativeSampleOffsets;
     return ShaderRecompiler::Recompile(request);
 }
@@ -396,6 +400,20 @@ void RunForms(AgcDriver::VulkanDevice& device) {
         RunQuad(device, sampler, GradientCode, {0u, 1u, 0u, 1u}, "gradients" + suffix);
         RunQuad(device, sampler, ExplicitLodCode, {0u, 1u, 0u, 1u}, "explicit LOD" + suffix);
         RunQuad(device, sampler, BiasCode, {0u, 1u, 0u, 1u}, "LOD bias" + suffix);
+    }
+    MinLod = 256u;
+    RunQuad(device, sampler, ExplicitLodCode, {0u, 1u, 0u, 1u}, "explicit LOD under a T# minimum LOD");
+    for (const bool shaderClamp : {false, true}) {
+        ShaderMinLod = shaderClamp;
+        static_cast<void>(Compile(device, Format1616UNorm, sampler, ExplicitLodCode));
+        static_cast<void>(Compile(device, Format1616UNorm, sampler, SecondChannelGatherCode));
+    }
+    ShaderMinLod.reset();
+    MinLod = 0u;
+    for (std::uint32_t reduction = 1u; reduction < 3u; ++reduction) {
+        Sampler reduced{ClampEdge, FilterBilinear, BorderBlack, reduction};
+        reduced.mipFilter = 2u;
+        RunQuad(device, reduced, ExplicitLodCode, {0u, 1u, 0u, 1u}, "reduction " + std::to_string(reduction) + " with a linear mip filter");
     }
     Levels = 1u;
     RunQuad(device, sampler, HalfCode, {0x00010000u, 0x00010000u, Untouched, Untouched}, "16-bit results");
