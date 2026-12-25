@@ -293,6 +293,16 @@ int main() {
         return stats.removedSelects == 1u && chainKept && clamped.Argument(0)->Opcode() != IrOpcode::NanPropagateF32;
     });
 
+    passed &= run("a condition shared by every step of a mask chain is evaluated once per step", [] {
+        Builder b;
+        auto& sum = b.nanRule(IrOpcode::FPAdd32, b.unknown(), b.unknown());
+        IrValue* mask = &b.emit(IrOpcode::IEqual32, IrType::Bool, {&b.unknown(), &b.constant(1u)});
+        for (int step = 0; step < 24; ++step) mask = &b.emit(IrOpcode::LogicalAnd, IrType::Bool, {mask, mask});
+        b.keep(b.saturate(b.select(*mask, sum, b.unknown())));
+        const auto stats = b.eliminate();
+        return stats.removedSelects >= 1u && !sum.HasUses() && stats.conditionSteps != 0u && stats.conditionSteps < 4096u;
+    });
+
     passed &= run("bit work on conditional repair remains observable through a clamp", [] {
         Builder b;
         auto& repaired = b.conditionalNanRule(b.unknown(), b.unknown());
