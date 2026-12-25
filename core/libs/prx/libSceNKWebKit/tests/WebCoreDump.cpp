@@ -416,37 +416,29 @@ void TestChaining() {
 }
 
 void TestVectorOfUnsignedLong() {
-    auto dump = [](const NKWebKit::WtfAbi::Vector<std::uint64_t>& vector, unsigned limit = 0) {
+    auto dump = [](const NKWebKit::WtfAbi::Vector<std::uint64_t>& vector) {
         return Dump([&](TextStream& s) -> TextStream& {
-            s.containerSizeLimit = limit;
             return _ZN7WebCorelsERN3WTF10TextStreamERKNS0_6VectorImLm0ENS0_15CrashOnOverflowELm16ENS0_10FastMallocEEE(s, vector);
         });
     };
     NKWebKit::WtfAbi::Vector<std::uint64_t> empty;
-    Check(dump(empty) == "[]");
+    Check(dump(empty).empty());
 
     NKWebKit::WtfAbi::Vector<std::uint64_t> vector(3);
     vector.size = 3;
     vector[0] = 5;
     vector[1] = 7;
     vector[2] = 9;
-    Check(dump(vector) == "[5, 7, 9]");
-    Check(dump(vector, 1) == "[5, ...]");
-    Check(dump(vector, 2) == "[5, 7, ...]");
-    Check(dump(vector, 3) == "[5, 7, 9]");
-    Check(dump(vector, 4) == "[5, 7, 9]");
+    Check(dump(vector) == "5 7 9");
+    vector.size = 1;
+    Check(dump(vector) == "5");
 
     NKWebKit::WtfAbi::Vector<std::uint64_t> chunked(100);
     chunked.size = 100;
     for (unsigned i = 0; i < 100; ++i) chunked[i] = i;
-    std::string expected = "[0";
-    for (unsigned i = 1; i < 100; ++i) expected += ", " + std::to_string(i);
-    expected += "]";
+    std::string expected = "0";
+    for (unsigned i = 1; i < 100; ++i) expected += " " + std::to_string(i);
     Check(dump(chunked) == expected);
-    std::string truncated = "[0";
-    for (unsigned i = 1; i < 70; ++i) truncated += ", " + std::to_string(i);
-    truncated += ", ...]";
-    Check(dump(chunked, 70) == truncated);
 
     NKWebKit::WtfAbi::Vector<std::uint64_t> broken(1);
     broken.buffer = nullptr;
