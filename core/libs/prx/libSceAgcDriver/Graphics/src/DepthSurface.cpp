@@ -7465,6 +7465,7 @@ void RunDepthExpandPass(const Context& context, const DepthExpandPass& pass) {
     }
     expandsRun.fetch_add(1, std::memory_order_relaxed);
     bool copied = false;
+    bool synced = false;
     for (const bool stencil : {false, true}) {
         const auto address = stencil ? pass.stencilDestination : pass.destination;
         if (address == 0) continue;
@@ -7487,10 +7488,9 @@ void RunDepthExpandPass(const Context& context, const DepthExpandPass& pass) {
                 const auto& target = surface->target;
                 if (sixteenBitDepth(target.format) != d16 || surface->hostFormat != target.format || target.samples != 1 || target.extent.width != source.extent.width || target.extent.height != source.extent.height) throw failure(address, "from a depth surface of another extent, format or sample count");
                 if (stencil && target.stencilAddress != source.stencilAddress) throw failure(address, "of a stencil plane its depth surface does not hold");
-                if (stencil) {
+                if (!std::exchange(synced, true)) {
+                    if (mirrorable(target)) surface->SyncFromMemory(mirrorResource(target));
                     if (surface->StencilMirrorable()) surface->SyncStencilFromMemory(stencilResource(target));
-                } else if (mirrorable(target)) {
-                    surface->SyncFromMemory(mirrorResource(target));
                 }
                 surface->ApplyFastClear();
                 const auto last = expandWrites().find(key);
