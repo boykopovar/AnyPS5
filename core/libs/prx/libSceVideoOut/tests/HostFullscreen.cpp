@@ -526,6 +526,14 @@ static int WaylandBorderlessTest() {
         window.ToggleBorderless();
         Require(!Fullscreen(window), "leaving borderless kept the window fullscreen");
         Require(ReachesSize(window, before), "leaving borderless did not restore the windowed size");
+        window.ToggleBorderless();
+        Require(ReachesSize(window, HostWindowSize{display.w, display.h}), "a second F2 did not size the window to its display");
+        SDL_SetWindowTitle(window.Handle(), "leave fullscreen");
+        Require(ReachesSize(window, before) && !Fullscreen(window), "the compositor did not end the fullscreen window");
+        window.ToggleBorderless();
+        Require(Fullscreen(window), "F2 did nothing after the compositor had ended the fullscreen window");
+        window.ToggleBorderless();
+        Require(!Fullscreen(window), "leaving borderless after the compositor had ended it once kept the window fullscreen");
     }
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
     return 0;

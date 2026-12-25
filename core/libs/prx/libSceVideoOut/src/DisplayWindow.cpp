@@ -186,7 +186,8 @@ void DisplayWindow::ToggleFullscreen() {
 
 void DisplayWindow::ToggleBorderless() {
     require(window != nullptr && fullscreen != nullptr, "window must exist before toggling borderless");
-    if (borderless) {
+    const bool endedByHost = hostPlacesWindows() && !hostWindow->IsFullscreen();
+    if (borderless && !endedByHost) {
         leaveBorderless();
     } else {
         if (hostWindow->IsFullscreen()) fullscreen->Toggle();

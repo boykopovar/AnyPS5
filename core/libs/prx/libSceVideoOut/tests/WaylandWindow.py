@@ -77,6 +77,9 @@ class Compositor:
             self.fullscreen_requests.append(covers)
             self.send(sender, 0, words(1280, 720, 4, 2) if covers else words(0, 0, 0))
             self.send(self.surfaces[sender], 0, words(1 + len(self.fullscreen_requests)))
+        elif request == ("xdg_toplevel", 2) and payload[4:].startswith(b"leave fullscreen\0"):
+            self.send(sender, 0, words(0, 0, 0))
+            self.send(self.surfaces[sender], 0, words(100))
         elif request == ("zxdg_decoration_manager_v1", 1):
             self.objects[args[0]] = "zxdg_toplevel_decoration_v1"
             self.decorations[args[1]] = args[0]
@@ -143,7 +146,7 @@ def main(executable, mode):
                 }[mode]
                 if compositor.initial_commits != expected:
                     raise RuntimeError(f"Expected initial commits {expected}, got {compositor.initial_commits}")
-                expected = [True, False] if mode == "borderless" else []
+                expected = [True, False, True, True, False] if mode == "borderless" else []
                 if compositor.fullscreen_requests != expected:
                     raise RuntimeError(f"Expected fullscreen requests {expected}, got {compositor.fullscreen_requests}")
             finally:
