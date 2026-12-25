@@ -64,13 +64,18 @@
 
 #include "prx/libSceNKWebKit/include/InspectorCallStackExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/include/JsonExports.hpp"
+#include "prx/libSceNKWebKit/src/WtfJsonAccess.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <new>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <type_traits>
+#include <utility>
 
 namespace {
 
@@ -161,6 +166,28 @@ ScriptCallFrame& APS5_VABI _ZN9Inspector15ScriptCallFrameaSERKS0_(ScriptCallFram
     const auto& source = Checked(other);
     WithScriptCallFrameLayout([&]<typename Frame>(std::type_identity<Frame>) { reinterpret_cast<Frame&>(frame) = reinterpret_cast<const Frame&>(source); });
     return frame;
+}
+
+NKWebKit::JsonAbi::Ref<NKWebKit::JsonAbi::Object> APS5_VABI _ZNK9Inspector15ScriptCallFrame20buildInspectorObjectEv(const ScriptCallFrame* self) {
+    const auto& checked = Checked(self);
+    auto object = _ZN3WTF8JSONImpl6Object6createEv();
+    const auto set = [&object](std::string_view name, NKWebKit::JsonAbi::Ref<NKWebKit::JsonAbi::Value>&& value) {
+        NKWebKit::JsonAbi::SetValue(*object, NKWebKit::JsonAbi::MakeString({name}), std::move(value));
+    };
+    WithScriptCallFrameLayout([&]<typename Frame>(std::type_identity<Frame>) {
+        const auto& frame = reinterpret_cast<const Frame&>(checked);
+        set("functionName", _ZN3WTF8JSONImpl5Value6createERKNS_6StringE(frame.functionName));
+        set("url", _ZN3WTF8JSONImpl5Value6createERKNS_6StringE(frame.scriptName));
+        set("scriptId", _ZN3WTF8JSONImpl5Value6createERKNS_6StringE(NKWebKit::JsonAbi::MakeString({std::string_view(std::to_string(frame.sourceID))})));
+        set("lineNumber", _ZN3WTF8JSONImpl5Value6createEi(static_cast<int>(frame.lineNumber)));
+        set("columnNumber", _ZN3WTF8JSONImpl5Value6createEi(static_cast<int>(frame.column)));
+    });
+    return object;
+}
+
+bool APS5_VABI _ZNK9Inspector15ScriptCallFrame7isEqualERKS0_(const ScriptCallFrame* self, const ScriptCallFrame& other) {
+    const auto& frame = Checked(self);
+    return WithScriptCallFrameLayout([&]<typename Frame>(std::type_identity<Frame>) { return NKWebKit::InspectorAbi::FramesEqual(reinterpret_cast<const Frame&>(frame), reinterpret_cast<const Frame&>(other)); });
 }
 
 bool APS5_VABI _ZNK9Inspector15ScriptCallFrame8isNativeEv(const ScriptCallFrame* self) {

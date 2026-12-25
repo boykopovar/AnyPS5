@@ -1,9 +1,18 @@
 #include "prx/libSceNKWebKit/include/FieldGettersExports.hpp"
 
 #include "prx/libSceNKWebKit/src/InspectorCallStackAbi.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <cstdint>
 #include <type_traits>
+
+namespace {
+
+bool IsBuiltAgainstWebKit616() {
+    return NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616;
+}
+
+}  // namespace
 
 extern "C" {
 
@@ -91,7 +100,9 @@ void* APS5_VABI _ZNK9Inspector15ScriptCallFrame9sourceURLEv(const void* self) {
 }
 
 void* APS5_VABI _ZNK9Inspector18InjectedScriptBase20injectedScriptObjectEv(const void* self) {
-    return const_cast<char*>(static_cast<const char*>(self)) + 0x10;
+    if (!IsBuiltAgainstWebKit616()) return const_cast<char*>(static_cast<const char*>(self)) + 0x10;
+    void* const* slot = *reinterpret_cast<void* const* const*>(static_cast<const char*>(self) + 0x18);
+    return slot ? *slot : nullptr;
 }
 
 void* APS5_VABI _ZNK9Inspector18InjectedScriptBase4nameEv(const void* self) {
@@ -366,7 +377,7 @@ std::uint64_t APS5_VABI _ZNK9Inspector15RemoteInspector6clientEv(const void* sel
 }
 
 std::uint64_t APS5_VABI _ZNK9Inspector18InjectedScriptBase12globalObjectEv(const void* self) {
-    return *reinterpret_cast<const std::uint64_t*>(static_cast<const char*>(self) + 0x18);
+    return *reinterpret_cast<const std::uint64_t*>(static_cast<const char*>(self) + (IsBuiltAgainstWebKit616() ? 0x10 : 0x18));
 }
 
 std::uint64_t APS5_VABI _ZNK9Inspector18InjectedScriptBase20inspectorEnvironmentEv(const void* self) {

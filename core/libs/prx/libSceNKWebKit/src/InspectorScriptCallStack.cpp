@@ -64,6 +64,8 @@
 
 #include "prx/libSceNKWebKit/include/InspectorCallStackExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/include/JsonExports.hpp"
+#include "prx/libSceNKWebKit/src/WtfJsonAccess.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <algorithm>
@@ -230,6 +232,15 @@ const ScriptCallFrame& APS5_VABI _ZNK9Inspector15ScriptCallStack2atEm(const Scri
     CheckFrames(stack);
     if (index >= stack.frames.size) throw std::out_of_range("Inspector::ScriptCallStack::at");
     return *FrameAt(stack, index);
+}
+
+NKWebKit::JsonAbi::Ref<NKWebKit::JsonAbi::Array> APS5_VABI _ZNK9Inspector15ScriptCallStack19buildInspectorArrayEv(const ScriptCallStack* self) {
+    const auto& stack = Checked(self);
+    CheckFrames(stack);
+    auto frames = _ZN3WTF8JSONImpl5Array6createEv();
+    for (unsigned i = 0; i < stack.frames.size; ++i)
+        NKWebKit::JsonAbi::PushValue(*frames, _ZNK9Inspector15ScriptCallFrame20buildInspectorObjectEv(FrameAt(stack, i)));
+    return frames;
 }
 
 const ScriptCallFrame* APS5_VABI _ZNK9Inspector15ScriptCallStack23firstNonNativeCallFrameEv(const ScriptCallStack* self) {

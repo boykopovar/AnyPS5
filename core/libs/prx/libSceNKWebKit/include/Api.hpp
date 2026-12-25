@@ -10,7 +10,6 @@ class DOMWrapperWorld;
 
 extern "C" {
 
-int APS5_VABI _ZN9Inspector17ScriptDebugServer23removeBreakpointActionsEm();
 int APS5_VABI _ZN7WebCore28InspectorFrontendClientLocal8Settings11getPropertyERKN3WTF6StringE();
 int APS5_VABI _ZN9Inspector21InjectedScriptManagerdaEPv();
 int APS5_VABI _ZN3JSC6JSLock12DropAllLocksC2ERNS_2VME();

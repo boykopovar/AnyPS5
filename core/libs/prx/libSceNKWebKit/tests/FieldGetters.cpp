@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -36,7 +37,6 @@ int main() {
     Require(_ZNK9Inspector14ConsoleMessage7messageEv(object) == object + 8);
     Require(_ZNK9Inspector14ConsoleMessage9argumentsEv(object) == object + 16);
     Require(_ZNK9Inspector15ScriptCallFrame9sourceURLEv(object) == object + 8);
-    Require(_ZNK9Inspector18InjectedScriptBase20injectedScriptObjectEv(object) == object + 16);
     Require(_ZNK9Inspector18InjectedScriptBase4nameEv(object) == object + 8);
     const std::uint64_t value1 = 0x1122334455667788ull;
     std::memcpy(object + 16, &value1, sizeof(value1));
@@ -242,9 +242,6 @@ int main() {
     const std::uint64_t value81 = 0x1122334455667788ull;
     std::memcpy(object + 72, &value81, sizeof(value81));
     Require(_ZNK9Inspector15RemoteInspector6clientEv(object) == value81);
-    const std::uint64_t value82 = 0x1122334455667788ull;
-    std::memcpy(object + 24, &value82, sizeof(value82));
-    Require(_ZNK9Inspector18InjectedScriptBase12globalObjectEv(object) == value82);
     const std::uint64_t value83 = 0x1122334455667788ull;
     std::memcpy(object + 32, &value83, sizeof(value83));
     Require(_ZNK9Inspector18InjectedScriptBase20inspectorEnvironmentEv(object) == value83);
@@ -353,6 +350,28 @@ int main() {
     const std::uint32_t word121 = 0x89abcdefu;
     std::memcpy(object + 8, &word121, sizeof(word121));
     Require(_ZNK9Inspector24RemoteControllableTarget16targetIdentifierEv(object) == word121);
+
+    const std::uint64_t globalObject = 0x99aabbccddeeff00ull;
+    unsigned char scriptObject[8] = {};
+    void* slot = scriptObject;
+    void** handle = &slot;
+    for (const std::uint32_t sdkVersion : {0x05000000u, 0x08000000u}) {
+        ProgramSdkVersion::Set(sdkVersion);
+        std::memcpy(object + 16, &handle, sizeof(handle));
+        std::memcpy(object + 24, &globalObject, sizeof(globalObject));
+        Require(_ZNK9Inspector18InjectedScriptBase20injectedScriptObjectEv(object) == object + 16);
+        Require(_ZNK9Inspector18InjectedScriptBase12globalObjectEv(object) == globalObject);
+    }
+    ProgramSdkVersion::Set(0x09000000);
+    std::memcpy(object + 16, &globalObject, sizeof(globalObject));
+    std::memcpy(object + 24, &handle, sizeof(handle));
+    Require(_ZNK9Inspector18InjectedScriptBase20injectedScriptObjectEv(object) == scriptObject);
+    Require(_ZNK9Inspector18InjectedScriptBase12globalObjectEv(object) == globalObject);
+    slot = nullptr;
+    Require(_ZNK9Inspector18InjectedScriptBase20injectedScriptObjectEv(object) == nullptr);
+    handle = nullptr;
+    std::memcpy(object + 24, &handle, sizeof(handle));
+    Require(_ZNK9Inspector18InjectedScriptBase20injectedScriptObjectEv(object) == nullptr);
 
     return 0;
 }
