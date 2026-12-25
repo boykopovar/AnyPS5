@@ -23,6 +23,28 @@ static_assert(static_cast<std::uint32_t>(DescriptorHeap::Array::Samplers) == Abi
 static_assert(static_cast<std::uint32_t>(DescriptorHeap::Array::SampledImages) == Abi::SampledImageBinding);
 static_assert(static_cast<std::uint32_t>(DescriptorHeap::Array::StorageImages) == Abi::StorageImageBinding);
 
+struct HeapLayout {
+    std::array<VkDescriptorSetLayoutBinding, std::tuple_size_v<DescriptorHeap::LayoutBindings>> bindings{};
+    std::array<VkDescriptorBindingFlags, std::tuple_size_v<DescriptorHeap::LayoutBindings>> flags{};
+    VkDescriptorSetLayoutBindingFlagsCreateInfo bindingFlags{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
+    VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &bindingFlags};
+
+    HeapLayout(const DescriptorHeap::Capacities& capacities, VkShaderStageFlags stages) {
+        const auto described = DescriptorHeap::Bindings(capacities, stages);
+        for (std::size_t index = 0; index < described.size(); ++index) {
+            bindings[index] = described[index].binding;
+            flags[index] = described[index].flags;
+        }
+        bindingFlags.bindingCount = static_cast<std::uint32_t>(flags.size());
+        bindingFlags.pBindingFlags = flags.data();
+        info.flags = DescriptorHeap::LayoutFlags;
+        info.bindingCount = static_cast<std::uint32_t>(bindings.size());
+        info.pBindings = bindings.data();
+    }
+    HeapLayout(const HeapLayout&) = delete;
+    HeapLayout& operator=(const HeapLayout&) = delete;
+};
+
 std::uint64_t Room(std::uint64_t limit, std::uint64_t reserve) {
     return limit > reserve ? limit - reserve : 0u;
 }
@@ -65,6 +87,13 @@ DescriptorHeap::LayoutBindings DescriptorHeap::Bindings(const Capacities& capaci
              {{Abi::SampledImageBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, capacities.sampledImages, stages, nullptr}, arrayFlags},
              {{Abi::StorageImageBinding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, capacities.storageImages, stages, nullptr}, arrayFlags},
              {{Abi::HeaderBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr}, 0}}};
+}
+
+bool DescriptorHeap::SupportsLayout(const Context& context, const Capacities& capacities, VkShaderStageFlags stages) {
+    const HeapLayout layout(capacities, stages);
+    VkDescriptorSetLayoutSupport support{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT};
+    context.Function<PFN_vkGetDescriptorSetLayoutSupport>("vkGetDescriptorSetLayoutSupport")(context.device, &layout.info, &support);
+    return support.supported == VK_TRUE;
 }
 
 DescriptorHeap::DescriptorHeap(const Context& context, Capacities capacities) : context(context) {
@@ -152,27 +181,14 @@ const DescriptorHeap::View& DescriptorHeap::view(VkShaderStageFlags stages) {
     for (const auto& item : views) {
         if (item.stages == stages) return item;
     }
-    Require(views.size() < maxViews, "the descriptor heap has a view for every one of " + std::to_string(maxViews) + " stage combinations");
+    if (views.size() >= maxViews) Require(false, "the descriptor heap has a view for every one of " + std::to_string(maxViews) + " stage combinations");
     views.reserve(maxViews);
     std::vector<VkDescriptorImageInfo> current;
     for (const auto& slots : arrays) current.resize(std::max(current.size(), slots.entries.size()));
     const auto updateDescriptors = context.Function<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets");
     View created{stages, VK_NULL_HANDLE, VK_NULL_HANDLE};
-    const auto described = Bindings({Capacity(Array::Samplers), Capacity(Array::SampledImages), Capacity(Array::StorageImages)}, stages);
-    std::array<VkDescriptorSetLayoutBinding, std::tuple_size_v<LayoutBindings>> bindings{};
-    std::array<VkDescriptorBindingFlags, std::tuple_size_v<LayoutBindings>> flags{};
-    for (std::size_t index = 0; index < described.size(); ++index) {
-        bindings[index] = described[index].binding;
-        flags[index] = described[index].flags;
-    }
-    VkDescriptorSetLayoutBindingFlagsCreateInfo bindingFlags{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
-    bindingFlags.bindingCount = static_cast<std::uint32_t>(flags.size());
-    bindingFlags.pBindingFlags = flags.data();
-    VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &bindingFlags};
-    layoutInfo.flags = LayoutFlags;
-    layoutInfo.bindingCount = static_cast<std::uint32_t>(bindings.size());
-    layoutInfo.pBindings = bindings.data();
-    Check(context.Function<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout")(context.device, &layoutInfo, nullptr, &created.layout), "vkCreateDescriptorSetLayout descriptor heap");
+    const HeapLayout layout({Capacity(Array::Samplers), Capacity(Array::SampledImages), Capacity(Array::StorageImages)}, stages);
+    Check(context.Function<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout")(context.device, &layout.info, nullptr, &created.layout), "vkCreateDescriptorSetLayout descriptor heap");
     VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     allocation.descriptorPool = pool;
     allocation.descriptorSetCount = 1;
@@ -265,9 +281,7 @@ void DescriptorHeap::Release(Array array, std::uint32_t slot, std::uint64_t reti
     std::lock_guard lock(mutex);
     auto& slots = arrays[static_cast<std::size_t>(array)];
     const auto index = Abi::SlotIndex(slot);
-    if (index == Abi::NullSlot || index >= slots.entries.size() || !slots.live[index] || slots.generations[index] != Abi::SlotGeneration(slot)) {
-        Require(false, std::string("released a ") + ArrayNames[static_cast<std::size_t>(array)] + " slot of the descriptor heap that is not live in that generation");
-    }
+    if (index == Abi::NullSlot || index >= slots.entries.size() || !slots.live[index] || slots.generations[index] != Abi::SlotGeneration(slot)) Require(false, std::string("released a ") + ArrayNames[static_cast<std::size_t>(array)] + " slot of the descriptor heap that is not live in that generation");
     Require(slots.retired.empty() || slots.retired.back().serial <= retireSerial, "descriptor heap slots retire in submission order");
     slots.retired.push_back({index, retireSerial});
     slots.live[index] = false;
@@ -277,9 +291,7 @@ void DescriptorHeap::Rollback(Array array, std::uint32_t slot) {
     std::lock_guard lock(mutex);
     auto& slots = arrays[static_cast<std::size_t>(array)];
     const auto index = Abi::SlotIndex(slot);
-    if (index == Abi::NullSlot || index >= slots.entries.size() || !slots.live[index] || slots.generations[index] != Abi::SlotGeneration(slot)) {
-        Require(false, std::string("rolled back a ") + ArrayNames[static_cast<std::size_t>(array)] + " slot of the descriptor heap that is not live in that generation");
-    }
+    if (index == Abi::NullSlot || index >= slots.entries.size() || !slots.live[index] || slots.generations[index] != Abi::SlotGeneration(slot)) Require(false, std::string("rolled back a ") + ArrayNames[static_cast<std::size_t>(array)] + " slot of the descriptor heap that is not live in that generation");
     slots.live[index] = false;
     recycle(array, index);
 }
@@ -322,16 +334,17 @@ std::uint32_t DescriptorHeap::LiveSlots(Array array) const {
     return static_cast<std::uint32_t>(std::count(slots.live.begin(), slots.live.end(), true));
 }
 
+bool DescriptorHeap::HasFreeSlot(Array array) const {
+    std::lock_guard lock(mutex);
+    const auto& slots = arrays[static_cast<std::size_t>(array)];
+    return slots.entries.size() < slots.capacity || !slots.free.empty();
+}
+
 std::uint32_t DescriptorHeap::PendingReleases() const {
     std::lock_guard lock(mutex);
     std::size_t pending = 0;
     for (const auto& slots : arrays) pending += slots.retired.size();
     return static_cast<std::uint32_t>(pending);
-}
-
-std::uint32_t DescriptorHeap::PendingReleases(Array array) const {
-    std::lock_guard lock(mutex);
-    return static_cast<std::uint32_t>(arrays[static_cast<std::size_t>(array)].retired.size());
 }
 
 void DescriptorHeap::Bind(VkCommandBuffer commands, VkPipelineBindPoint bindPoint, VkPipelineLayout pipelineLayout, VkShaderStageFlags stages) {
