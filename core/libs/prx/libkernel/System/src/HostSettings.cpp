@@ -59,19 +59,16 @@ std::vector<Setting> Parse(std::istream& input, const std::string& source) {
     return settings;
 }
 
-std::size_t Apply(const std::vector<Setting>& settings) {
-    std::size_t applied = 0;
-    for (const auto& [name, value] : settings) {
-        if (std::getenv(name.c_str()) != nullptr) continue;
+bool Apply(const Setting& setting) {
+    const auto& [name, value] = setting;
+    if (std::getenv(name.c_str()) != nullptr) return false;
 #ifdef _WIN32
-        const bool set = _putenv_s(name.c_str(), value.c_str()) == 0;
+    const bool set = _putenv_s(name.c_str(), value.c_str()) == 0;
 #else
-        const bool set = setenv(name.c_str(), value.c_str(), 0) == 0;
+    const bool set = setenv(name.c_str(), value.c_str(), 0) == 0;
 #endif
-        if (!set) throw std::runtime_error("cannot set " + name);
-        ++applied;
-    }
-    return applied;
+    if (!set) throw std::runtime_error("cannot set " + name);
+    return true;
 }
 
 void LoadBesideExecutable() {
@@ -89,9 +86,12 @@ void LoadBesideExecutable() {
     std::ifstream file;
     if (status.type() == std::filesystem::file_type::regular) file.open(path, std::ios::binary);
     if (!file.is_open()) throw std::runtime_error(std::string("cannot read ") + FileName);
-    const auto settings = Parse(file, FileName);
-    const std::size_t applied = Apply(settings);
-    std::fprintf(stderr, "[settings] %s: %zu applied, %zu already set\n", FileName, applied, settings.size() - applied);
+    std::string summary;
+    for (const auto& setting : Parse(file, FileName)) {
+        summary += summary.empty() ? "" : ", ";
+        summary += Apply(setting) ? setting.first + "=" + setting.second + " applied" : setting.first + " already set";
+    }
+    std::fprintf(stderr, "[settings] %s: %s\n", FileName, summary.empty() ? "no settings" : summary.c_str());
 }
 
 }

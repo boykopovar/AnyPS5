@@ -79,7 +79,8 @@ void ChecksParse() {
 void ChecksApply() {
     SetVariable("ANYPS5_ASPECT", "keep");
     SetVariable("ANYPS5_UPSCALE", "");
-    Check(HostSettings::Apply({{"ANYPS5_ASPECT", "stretch"}, {"ANYPS5_UPSCALE", "fsr"}}) == 1, "Apply did not count one new variable");
+    Check(!HostSettings::Apply({"ANYPS5_ASPECT", "stretch"}), "Apply reported a variable that was already set as applied");
+    Check(HostSettings::Apply({"ANYPS5_UPSCALE", "fsr"}), "Apply did not report a new variable");
     const char* aspect = std::getenv("ANYPS5_ASPECT");
     const char* upscale = std::getenv("ANYPS5_UPSCALE");
     Check(aspect != nullptr && std::string_view(aspect) == "keep", "Apply replaced a variable that was already set");

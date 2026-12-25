@@ -111,6 +111,11 @@ int Spawn(const std::filesystem::path& program, const std::string& argument, con
 }
 #endif
 
+std::string ReadText(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(file), {}};
+}
+
 class GameFolder {
     std::filesystem::path root;
     std::filesystem::path program;
@@ -125,6 +130,7 @@ public:
         std::filesystem::copy_file(own, program);
         PrependPath(own.parent_path());
         for (const char* name : Settings) SetVariable(name, nullptr);
+        SetVariable("ANYPS5_LOG_FILE", nullptr);
     }
 
     ~GameFolder() {
@@ -141,12 +147,18 @@ public:
         Require(static_cast<bool>(file.flush()), "cannot write the settings file");
     }
 
+    std::filesystem::path UseLogFile() const {
+        const auto log = root / "run.log";
+        const auto name = log.u8string();
+        SetVariable("ANYPS5_LOG_FILE", std::string(name.begin(), name.end()).c_str());
+        return log;
+    }
+
     ChildResult Run(const std::string& argument) const {
         const auto errorFile = root / "error.txt";
         ChildResult result;
         result.code = Spawn(program, argument, errorFile);
-        std::ifstream file(errorFile, std::ios::binary);
-        result.error.assign(std::istreambuf_iterator<char>(file), {});
+        result.error = ReadText(errorFile);
         return result;
     }
 };
@@ -179,25 +191,30 @@ int Parent(std::string_view name) {
     const GameFolder folder;
     if (name == "aspect") {
         folder.Write("ANYPS5_ASPECT=stretch\n");
-        Expect(folder.Run("stretch"), 0, "[settings] anyps5-settings.ini: 1 applied, 0 already set");
+        Expect(folder.Run("stretch"), 0, "[settings] anyps5-settings.ini: ANYPS5_ASPECT=stretch applied");
     } else if (name == "environment") {
         folder.Write("ANYPS5_ASPECT=stretch\n");
         SetVariable("ANYPS5_ASPECT", "keep");
-        Expect(folder.Run("keep"), 0, "[settings] anyps5-settings.ini: 0 applied, 1 already set");
+        Expect(folder.Run("keep"), 0, "[settings] anyps5-settings.ini: ANYPS5_ASPECT already set");
     } else if (name == "absent") {
         const auto result = folder.Run("keep");
         Expect(result, 0, "");
         Require(result.error.find("[settings]") == std::string::npos, "a missing file printed: " + result.error);
     } else if (name == "invalid") {
         folder.Write("ANYPS5_ASPECT=stretch\nnonsense\n");
-        Expect(folder.Run("stretch"), 1, "[settings] anyps5-settings.ini:2: ");
+        constexpr std::string_view Message = "[settings] anyps5-settings.ini:2: ";
+        Expect(folder.Run("stretch"), 1, Message);
+        const auto log = folder.UseLogFile();
+        Expect(folder.Run("stretch"), 1, Message);
+        const std::string logged = ReadText(log);
+        Require(logged.find(Message) != std::string::npos, "the log file misses the error: " + logged);
     } else if (name == "output") {
         folder.Write("APS5_OUTPUT_RESOLUTION=3840x2160\n");
         const auto large = folder.Run("2");
         if (large.code == Skipped) return Skipped;
-        Expect(large, 0, "1 applied");
+        Expect(large, 0, "APS5_OUTPUT_RESOLUTION=3840x2160 applied");
         folder.Write("APS5_OUTPUT_RESOLUTION=1920x1080\n");
-        Expect(folder.Run("1"), 0, "1 applied");
+        Expect(folder.Run("1"), 0, "APS5_OUTPUT_RESOLUTION=1920x1080 applied");
     } else {
         throw std::invalid_argument("unknown case " + std::string(name));
     }
