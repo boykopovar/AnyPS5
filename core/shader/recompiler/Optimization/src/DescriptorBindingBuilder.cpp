@@ -154,25 +154,6 @@ std::uint32_t SampledImageFlags(const ShaderInfo& info, const ResourceSnapshot& 
     return sampled ? components : 0u;
 }
 
-DescriptorKind PhysicalKindFor(DescriptorBindingKind kind) {
-    if (kind == DescriptorBindingKind::Samplers || kind == DescriptorBindingKind::SamplerTable) {
-        return DescriptorKind::Sampler;
-    }
-    if (kind == DescriptorBindingKind::ImageTable) {
-        return DescriptorKind::SampledImage;
-    }
-    if (kind == DescriptorBindingKind::ImageStorageTable) {
-        return DescriptorKind::StorageImage;
-    }
-    const ImageResourceClass imageClass = ImageBindingResourceClass(kind);
-    if (imageClass == ImageResourceClass::Sampled) {
-        return DescriptorKind::SampledImage;
-    }
-    if (imageClass == ImageResourceClass::Storage) {
-        return DescriptorKind::StorageImage;
-    }
-    return DescriptorKind::StorageBuffer;
-}
 
 DescriptorRole RoleFor(DescriptorBindingKind kind) {
     if (kind == DescriptorBindingKind::Buffers) {
@@ -501,6 +482,26 @@ std::uint32_t DirectImageMode(const ImageResource& image, const DescriptorValue&
 
 }
 
+DescriptorKind DescriptorKindForBinding(DescriptorBindingKind kind) {
+    if (kind == DescriptorBindingKind::Samplers || kind == DescriptorBindingKind::SamplerTable) {
+        return DescriptorKind::Sampler;
+    }
+    if (kind == DescriptorBindingKind::ImageTable) {
+        return DescriptorKind::SampledImage;
+    }
+    if (kind == DescriptorBindingKind::ImageStorageTable) {
+        return DescriptorKind::StorageImage;
+    }
+    const ImageResourceClass imageClass = ImageBindingResourceClass(kind);
+    if (imageClass == ImageResourceClass::Sampled) {
+        return DescriptorKind::SampledImage;
+    }
+    if (imageClass == ImageResourceClass::Storage) {
+        return DescriptorKind::StorageImage;
+    }
+    return DescriptorKind::StorageBuffer;
+}
+
 bool ReducesBetweenTexels(std::uint32_t word0, std::uint32_t filter) {
     const auto reduction = (word0 >> 29u) & 3u;
     return (reduction == 1u || reduction == 2u) && (((filter >> 20u) & 0xfu) != 0u || ((filter >> 26u) & 3u) == 2u);
@@ -559,6 +560,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
     if (stage == IrShaderStage::Pixel && exportMappings.size() != 8u) fail("fragment runtime export mappings are missing");
     if (info.images.size() > ShaderInfo::MaxImages) fail("runtime image count exceeds the static capacity (" + std::to_string(info.images.size()) + " of " + std::to_string(ShaderInfo::MaxImages) + ")");
     DescriptorBindingPlan plan;
+    const bool runtimeHeaps = registrationModules || (stage == IrShaderStage::Compute && layout.runtimeImageCount != 0u);
     if (layout.sampledImageStateCount != 0u && layout.sampledImageStateCount != info.images.size()) fail("sampled image state does not match the resource plan");
     plan.sampledImageState.resize(layout.sampledImageStateCount);
     std::vector<std::uint32_t> imageModes(info.images.size());
@@ -617,7 +619,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
     }
     std::vector<std::uint32_t> compareStates(info.images.size());
     for (std::uint32_t index = 0; index < info.images.size(); ++index) {
-        const bool convertedSample = !info.images[index].srgbDecodeCompatible && index < info.runtimeImageModes.size() && std::ranges::any_of(info.runtimeImageModes.at(index), [](const ImageResource& mode) { return IsConvertedUnormTextureFormat(mode.conversionFormat); });
+        const bool convertedSample = !info.images[index].srgbDecodeCompatible && index < info.runtimeImageModes.size() && std::ranges::any_of(info.runtimeImageModes.at(index), [](const ImageResource& mode) { return IsConvertedSampleTextureFormat(mode.conversionFormat); });
         if (info.images[index].volumeGather) {
             if (info.images[index].depthCompare || convertedSample) fail("a 3D gather of a compared or converted image is not implemented");
             compareStates[index] = ResourceMaterializer::VolumeGatherState(info, snapshot, index);
@@ -673,8 +675,8 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             plan.specialization.push_back({id + 3u, ResourceMaterializer::NullImageDescriptor(info.images[index], snapshot.images.at(index)) ? 0u : words[3] & 0xf00ff000u});
         }
         const auto first = PipelineSpecialization::ImageBase + index * PipelineSpecialization::ImageWords;
-        plan.specialization.push_back({first, imageModes[index]});
-        if (plan.sampledImageState.empty()) {
+        if (!runtimeHeaps) plan.specialization.push_back({first, imageModes[index]});
+        if (!runtimeHeaps && plan.sampledImageState.empty()) {
             for (std::uint32_t component = 0; component < 4u; ++component) plan.specialization.push_back({first + 1u + component, (snapshot.images.at(index).dwords[3] >> (component * 3u)) & 7u});
         }
         if (!info.images[index].depthBitsCompatible) {
@@ -770,21 +772,21 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             } else if (samplerHeap) {
                 active = (samplerModes.at(resource) & (1u << (element & 1u))) != 0u;
             }
-            if ((imageHeap || samplerHeap) && !registrationModules) plan.specialization.push_back({PipelineSpecialization::DescriptorIndex(static_cast<std::uint32_t>(logical.kind), element), active ? static_cast<std::uint32_t>(compact.resources.size()) : 0u});
-            if (active || ((imageHeap || samplerHeap) && registrationModules)) {
+            if ((imageHeap || samplerHeap) && !runtimeHeaps) plan.specialization.push_back({PipelineSpecialization::DescriptorIndex(static_cast<std::uint32_t>(logical.kind), element), active ? static_cast<std::uint32_t>(compact.resources.size()) : 0u});
+            if (active || ((imageHeap || samplerHeap) && runtimeHeaps)) {
                 compact.resources.push_back(resource);
                 originals.push_back(element);
                 inactive.push_back(!active);
             }
         }
-        if ((imageHeap || samplerHeap) && !registrationModules) plan.specialization.push_back({PipelineSpecialization::HeapCountBase + static_cast<std::uint32_t>(logical.kind), std::max(1u, static_cast<std::uint32_t>(compact.resources.size()))});
+        if ((imageHeap || samplerHeap) && !runtimeHeaps) plan.specialization.push_back({PipelineSpecialization::HeapCountBase + static_cast<std::uint32_t>(logical.kind), std::max(1u, static_cast<std::uint32_t>(compact.resources.size()))});
         if ((imageHeap || samplerHeap) && compact.resources.empty()) continue;
         PreparedDescriptorBinding entry{};
         auto& physical = entry.descriptor;
         physical.descriptorSet = fragmentDescriptorSet && stage == IrShaderStage::Pixel ? RuntimeAbi::FragmentDescriptorSet : RuntimeAbi::DescriptorSet;
         physical.binding = NativeBinding(stage, compact.kind);
         physical.count = compact.resources.empty() ? 1u : static_cast<std::uint32_t>(compact.resources.size());
-        physical.kind = PhysicalKindFor(compact.kind);
+        physical.kind = DescriptorKindForBinding(compact.kind);
         physical.role = RoleFor(compact.kind);
         if (physical.role == DescriptorRole::GuestBuffers) {
             for (const auto resource : compact.resources) {
@@ -824,12 +826,13 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
                 const auto resource = compact.resources[element];
                 bool compare = false;
                 for (const auto& pair : info.sampledPairs) if (pair.sampler == resource) compare |= info.images.at(pair.image).depthCompare && compareStates.at(pair.image) == 0u;
-                physical.samplerDepthCompare.push_back(compare);
-                physical.samplerUnnormalized.push_back(unnormalized.samplers.at(resource));
-                physical.samplerScaledUnnormalized.push_back(unnormalized.scaledSamplers.at(resource));
-                physical.samplerCoordinatesIgnored.push_back(unnormalized.samplersIgnoreCoordinates.at(resource));
+                const bool live = !inactive[element];
+                physical.samplerDepthCompare.push_back(live && compare);
+                physical.samplerUnnormalized.push_back(live && unnormalized.samplers.at(resource));
+                physical.samplerScaledUnnormalized.push_back(live && unnormalized.scaledSamplers.at(resource));
+                physical.samplerCoordinatesIgnored.push_back(live && unnormalized.samplersIgnoreCoordinates.at(resource));
                 const auto mode = 1u << (originals[element] & 1u);
-                physical.samplerIntegerBorder.push_back((samplerIntegerModes.at(resource) & mode) != 0u && (samplerFloatModes.at(resource) & mode) == 0u);
+                physical.samplerIntegerBorder.push_back(live && (samplerIntegerModes.at(resource) & mode) != 0u && (samplerFloatModes.at(resource) & mode) == 0u);
                 const auto& words = snapshot.samplers.at(resource).dwords;
                 const bool tablePointOnly = (directSamplerModes.at(resource) & 2u) == 0u;
                 if ((originals[element] & 1u) != 0u && !inactive[element] && !(tablePointOnly && ReducesBetweenTexels(words[0], words[2]))) entry.samplerFilterElements.push_back(element);
@@ -839,10 +842,10 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
         }
         plan.storageData |= physical.role == DescriptorRole::ShaderData;
         entry.resources = std::move(compact.resources);
-        if (registrationModules && (imageHeap || samplerHeap)) entry.inactive = std::move(inactive);
+        if (runtimeHeaps && (imageHeap || samplerHeap)) entry.inactive = std::move(inactive);
         plan.bindings.push_back(std::move(entry));
     }
-    for (std::uint32_t resource = 0; resource < info.images.size() && registrationModules && layout.runtimeImageCount != 0u; ++resource) {
+    for (std::uint32_t resource = 0; resource < info.images.size() && runtimeHeaps && layout.runtimeImageCount != 0u; ++resource) {
         if (info.images[resource].table != NoTable) continue;
         if (resource >= layout.runtimeImageCount) fail("runtime image metadata exceeds compact layout");
         const auto& descriptor = snapshot.images.at(resource);
@@ -941,6 +944,9 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
             break;
         case DescriptorRole::GuestSamplers:
             physical.guestDescriptor = GuestSamplersDescriptor(entry.resources, snapshot);
+            for (std::size_t element = 0; element < entry.inactive.size(); ++element) {
+                if (entry.inactive[element]) std::fill_n(physical.guestDescriptor.begin() + static_cast<std::ptrdiff_t>(element * 4u), 4u, 0u);
+            }
             for (const auto element : entry.samplerFilterElements) {
                 auto& filter = physical.guestDescriptor.at(element * 4u + 2u);
                 filter = PointFilteredSamplerWord(physical.guestDescriptor.at(element * 4u), filter);

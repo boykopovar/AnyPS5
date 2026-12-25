@@ -36,6 +36,7 @@ inline bool QueryBatchesNeedFence(VkDriverId driver) {
 
 class Buffer;
 class DeviceBuffer;
+class QueueSubmitter;
 
 class CommandState {
 public:
@@ -879,6 +880,8 @@ private:
         std::uint64_t sequence;
         bool overwritten = false;
         const Batch* batch = nullptr;
+        std::uint32_t queue = 0;
+        std::uint64_t stamp = 0;
     };
     struct SampleSegment {
         std::shared_ptr<void> pool;
@@ -891,6 +894,9 @@ private:
         std::uint64_t sampleBatch = 0;
         std::vector<SampleSegment> foldedSamples;
         VkCommandBuffer commands = VK_NULL_HANDLE;
+        QueueSubmitter* submitter = nullptr;
+        std::uint64_t submitPosition = 0;
+        VkResult submitResult = VK_SUCCESS;
         CommandState graphicsState;
         VkFence fence = VK_NULL_HANDLE;
         std::vector<std::shared_ptr<void>> kept;
@@ -1209,6 +1215,7 @@ private:
     std::optional<LabelHit> lookupLabel(std::uint64_t address, std::size_t bytes, std::uint64_t afterStamp, LabelRefusal* refusal) const;
     bool storedBytesLocked(std::uint64_t address, std::span<std::byte> bytes) const;
     OwnLabel unlandedOwnLabel(std::uint64_t address, std::size_t bytes, std::uint32_t queue) const;
+    std::optional<LabelEntry> wideLabelDword(std::uint64_t dword) const;
     // Whether the in-flight batch with that serial has not signaled its fence (false when it is
     // not in flight any more): what makes a wait for it a real GPU wait (ThreadHookWaits).
     bool unsignaled(std::uint64_t serial) const;

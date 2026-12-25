@@ -563,6 +563,7 @@ def analyze_capture(path, options):
                             digest.submits_per_present(summary)
                             digest.gpu_write_waits_per_present(summary)
                             digest.validate_cpu(summary)
+                            digest.validate_transfer_bytes(summary)
                             if not math.isfinite(summary["window"]["ms"] * 1000.0):
                                 raise ValueError("invalid window duration")
                         except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RecursionError):

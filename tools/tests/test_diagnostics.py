@@ -328,6 +328,22 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertIsNone(item["metadata"]["summary"])
             self.assertIn("Cannot use optional aps5-summary.jsonl", item["quality"]["warnings"])
 
+    def test_unusable_transfer_bytes_keep_the_trace(self):
+        path = self.folder / "aps5-summary.jsonl"
+        path.write_text(json.dumps(dict(SUMMARY, transfer_bytes={"buffer_upload": 4, "total": 4})), encoding="utf8")
+        item = self.cli("analyze", self.trace)["artifacts"][0]
+        self.assertEqual(item["metadata"]["summary"]["transfer_bytes"], {"buffer_upload": 4, "total": 4})
+        for transfers in (None, {"buffer_upload": 4}, {"buffer_upload": 4, "total": 5}, {"later_reason": 4, "total": 4}):
+            path.write_text(json.dumps(dict(SUMMARY, transfer_bytes=transfers)), encoding="utf8")
+            for source in (self.trace, self.folder):
+                with self.subTest(transfers=transfers, source=source.name):
+                    result = self.cli("analyze", source, code=7)
+                    self.assertEqual(result["errors"], [])
+                    item = next(item for item in result["artifacts"] if item["kind"] == "trace")
+                    self.assertIsNone(item["metadata"]["summary"])
+                    self.assertIn("Cannot use optional summary", item["quality"]["warnings"])
+                    self.assertIn("performance", item)
+
     def test_summary_and_compare(self):
         path = self.folder / "aps5-summary.jsonl"
         path.write_text(json.dumps(SUMMARY), encoding="utf8")
