@@ -27,11 +27,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
 #include <vector>
+#include <spirv/unified1/spirv.hpp>
 
 namespace {
 
@@ -369,12 +371,37 @@ void RunWritten(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     Expect(before, 1, 2, 0, "two dispatches of two variants, the narrow one written last");
 }
 
+std::pair<std::size_t, std::size_t> FetchesAndReplacedColumns(std::span<const std::uint32_t> module) {
+    constexpr std::size_t headerWords = 5;
+    struct Definition {
+        std::uint32_t opcode;
+        std::uint32_t firstOperand;
+    };
+    std::map<std::uint32_t, Definition> definitions;
+    std::size_t fetches = 0;
+    std::size_t replaced = 0;
+    for (std::size_t at = headerWords; at < module.size(); at += module[at] >> 16u) {
+        const auto opcode = module[at] & 0xffffu;
+        if (opcode == spv::OpSelect || opcode == spv::OpCompositeConstruct) definitions[module[at + 2u]] = {opcode, module[at + 3u]};
+        if (opcode != spv::OpImageFetch) continue;
+        ++fetches;
+        const auto coordinate = definitions.find(module[at + 4u]);
+        if (coordinate == definitions.end() || coordinate->second.opcode != spv::OpCompositeConstruct) continue;
+        const auto column = definitions.find(coordinate->second.firstOperand);
+        if (column != definitions.end() && column->second.opcode == spv::OpSelect) ++replaced;
+    }
+    return {fetches, replaced};
+}
+
 void RunFetch(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     Prepare(block);
     Fill(block.Texels(Sized), 6000.25f);
     SetRecord(block, 0, block.Texels(Sized), Wide);
     SetRecord(block, 1, block.Texels(Sized), Narrow);
     const auto result = Compile(device, block, FetchCode);
+    const auto module = result.spirv.Copy();
+    const auto [fetches, replaced] = FetchesAndReplacedColumns(module);
+    Require(fetches != 0 && replaced == 0, "image table variants: a fetch past a borrowing entry's own extent is issued at another column instead of being left out");
     AgcDriver::GuestMemory::BumpCollectEpoch();
     std::vector<std::uint32_t> texels(Lanes);
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) texels[lane] = std::bit_cast<std::uint32_t>(block.Texels(Sized)[lane]);

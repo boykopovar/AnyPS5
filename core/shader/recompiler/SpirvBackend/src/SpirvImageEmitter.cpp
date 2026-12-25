@@ -310,17 +310,20 @@ std::uint32_t OwnLevelExtent(SpirvEmitterState& state, std::uint32_t axis, std::
     return extent;
 }
 
-std::uint32_t OutsideOwnExtent(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t encoded) {
+std::uint32_t OwnExtentInRange(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t condition) {
     auto& state = ctx.state;
+    if (state.tableAccess.ownExtent == 0u) return condition;
     const auto boolean = TypeBool(state);
     const auto lod = access.mem.imageHasMip ? LodU32(ctx, access) : 0u;
-    const auto axes = std::min({encoded, RdnaImageDimensionInfoFor(access.image.dimension).spatialComponents, 2u});
-    std::uint32_t outside = 0u;
+    const auto axes = std::min({AddressDimension(access).coordinateComponents, RdnaImageDimensionInfoFor(access.image.dimension).spatialComponents, 2u});
+    auto inside = Unary(state, spv::OpLogicalNot, boolean, HasOwnExtent(state));
+    std::uint32_t within = 0u;
     for (std::uint32_t axis = 0; axis < axes; ++axis) {
-        const auto past = Binary(state, spv::OpUGreaterThanEqual, boolean, AddressU32(ctx, access, axis), OwnLevelExtent(state, axis, lod));
-        outside = outside == 0u ? past : Binary(state, spv::OpLogicalOr, boolean, outside, past);
+        const auto before = Binary(state, spv::OpULessThan, boolean, AddressU32(ctx, access, axis), OwnLevelExtent(state, axis, lod));
+        within = within == 0u ? before : Binary(state, spv::OpLogicalAnd, boolean, within, before);
     }
-    return Binary(state, spv::OpLogicalAnd, boolean, HasOwnExtent(state), outside);
+    inside = Binary(state, spv::OpLogicalOr, boolean, inside, within);
+    return Binary(state, spv::OpLogicalAnd, boolean, condition, inside);
 }
 
 std::uint32_t CoordU32(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
@@ -330,8 +333,7 @@ std::uint32_t CoordU32(SpirvValueEmitContext& ctx, const ImageEmitAccess& access
         ctx.Fail(access.inst, "has an image address with too few coordinate components");
     }
     const auto component = [&](std::uint32_t index) { return index < encoded ? AddressU32(ctx, access, index) : ConstantU32(ctx.state, 0); };
-    auto x = component(0);
-    if (ctx.state.tableAccess.ownExtent != 0u && encoded != 0u) x = Select(ctx.state, TypeU32(ctx.state), OutsideOwnExtent(ctx, access, encoded), ConstantU32(ctx.state, 0xffffffffu), x);
+    const auto x = component(0);
     if (components == 1u) {
         return x;
     }
@@ -2054,7 +2056,7 @@ void EmitReadOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     if (VolumeSliceAddress(access)) {
         condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, VolumeSliceInRange(ctx, access, LoadSampledImageDescriptor(state, access.mem.resource), LodU32(ctx, access)));
     }
-    condition = CubeFaceInRange(ctx, access, condition);
+    condition = OwnExtentInRange(ctx, access, CubeFaceInRange(ctx, access, condition));
     ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, TypeU32Vector(state, 4), ConstantU32CompositeZero(state, 4), [&]() {
         const auto descriptor = LoadSampledImageDescriptor(state, access.mem.resource);
         const auto color = state.module.AllocateId();
