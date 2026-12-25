@@ -1180,6 +1180,39 @@ static void TestPlayRestartsAFilteredVoice() {
     }
 }
 
+template <typename TBetween>
+static std::vector<float> UnfilteredOutput(bool replay, TBetween between) {
+    const auto pcm = NoisePcm(16 * Grain, 5);
+    const auto system = CreateSystem();
+    const auto master = Mastering(system, 1);
+    const auto sampler = Sampler(system, pcm, 1, 48000);
+    Patch(sampler, master);
+    Event(sampler, SCE_NGS2_VOICE_EVENT_PLAY);
+    if (replay) {
+        RenderGrains(system, 2);
+        between(system, sampler);
+        Event(sampler, SCE_NGS2_VOICE_EVENT_PLAY);
+        Require(Flags(sampler) == SCE_NGS2_VOICE_STATE_FLAG_INUSE);
+    }
+    const auto out = RenderGrains(system, 6);
+    Require(Flags(sampler) == (SCE_NGS2_VOICE_STATE_FLAG_INUSE | SCE_NGS2_VOICE_STATE_FLAG_PLAYING));
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+    return out;
+}
+
+static void TestPlayRestartsAnUnfilteredVoice() {
+    const auto fresh = UnfilteredOutput(false, [](uintptr_t, uintptr_t) {});
+    Require(SameBits(UnfilteredOutput(true, [](uintptr_t, uintptr_t) {}), fresh));
+    for (std::size_t paused : {1u, 3u}) {
+        Require(SameBits(UnfilteredOutput(true,
+                                          [paused](uintptr_t system, uintptr_t sampler) {
+                                              Event(sampler, SCE_NGS2_VOICE_EVENT_PAUSE);
+                                              RenderGrains(system, paused);
+                                          }),
+                         fresh));
+    }
+}
+
 static void TestRePlayingADeadCellsVoice() {
     const auto pcm = NoisePcm(16 * Grain, 9);
     const auto run = [&pcm](bool again) {
@@ -1235,6 +1268,7 @@ int main() {
     TestStreamingVoiceKeepsFilteringItsTail();
     TestEveryTypeFiltersEachChannelAlike();
     TestPlayRestartsAFilteredVoice();
+    TestPlayRestartsAnUnfilteredVoice();
     TestRePlayingADeadCellsVoice();
     TestPartialMasksBypassTheirChannels();
     TestFilterErrorOrder();

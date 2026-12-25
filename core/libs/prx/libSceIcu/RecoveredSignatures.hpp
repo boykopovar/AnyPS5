@@ -6,6 +6,7 @@
 
 struct UBreakIterator;
 struct UCalendar;
+struct UCharIterator;
 struct UCollator;
 struct UConstrainedFieldPosition;
 struct UDateFormat;
@@ -107,10 +108,15 @@ void APS5_VABI ucal_setMillis_nid_postfix(UCalendar* cal, UDate dateTime, std::i
 
 void APS5_VABI ucol_close_nid_postfix(UCollator* coll);
 std::int32_t APS5_VABI ucol_getAttribute_nid_postfix(const UCollator* coll, std::int32_t attr, std::int32_t* status);
+void APS5_VABI ucol_getContractionsAndExpansions_nid_postfix(const UCollator* coll, USet* contractions, USet* expansions, std::int8_t addPrefixes, std::int32_t* status);
+UEnumeration* APS5_VABI ucol_getKeywordValues_nid_postfix(const char* keyword, std::int32_t* status);
+UEnumeration* APS5_VABI ucol_getKeywordValuesForLocale_nid_postfix(const char* key, const char* locale, std::int8_t commonlyUsed, std::int32_t* status);
 std::int32_t APS5_VABI ucol_getReorderCodes_nid_postfix(const UCollator* coll, std::int32_t* dest, std::int32_t destCapacity, std::int32_t* status);
+const char16_t* APS5_VABI ucol_getRules_nid_postfix(const UCollator* coll, std::int32_t* length);
 USet* APS5_VABI ucol_getTailoredSet_nid_postfix(const UCollator* coll, std::int32_t* status);
 UCollator* APS5_VABI ucol_open_nid_postfix(const char* locale, std::int32_t* status);
 void APS5_VABI ucol_setAttribute_nid_postfix(UCollator* coll, UColAttribute attr, UColAttributeValue value, std::int32_t* status);
+std::int32_t APS5_VABI ucol_strcollIter_nid_postfix(const UCollator* coll, UCharIterator* sIter, UCharIterator* tIter, std::int32_t* status);
 
 void APS5_VABI udat_close_nid_postfix(UDateFormat*);
 std::int32_t APS5_VABI udat_countSymbols_nid_postfix(const UDateFormat* fmt, std::int32_t type);
@@ -193,7 +199,10 @@ std::int32_t APS5_VABI unum_formatDecimal_nid_postfix(const UNumberFormat* fmt, 
 std::int32_t APS5_VABI unum_formatDouble_nid_postfix(const UNumberFormat* format, double number, char16_t* result, std::int32_t resultLength, UFieldPosition* position, std::int32_t* status);
 std::int32_t APS5_VABI unum_formatDoubleForFields_nid_postfix(const UNumberFormat* format, double number, char16_t* result, std::int32_t resultLength, UFieldPositionIterator* fpositer, std::int32_t* status);
 std::int32_t APS5_VABI unum_getSymbol_nid_postfix(const UNumberFormat* format, std::int32_t symbol, char16_t* buffer, std::int32_t size, std::int32_t* status);
+std::int32_t APS5_VABI unum_getTextAttribute_nid_postfix(const UNumberFormat* fmt, std::int32_t tag, char16_t* result, std::int32_t resultLength, std::int32_t* status);
 UNumberFormat* APS5_VABI unum_open_nid_postfix(std::int32_t style, const char16_t* pattern, std::int32_t patternLength, const char* locale, UParseError* parseError, std::int32_t* status);
+void APS5_VABI unum_setAttribute_nid_postfix(UNumberFormat* fmt, std::int32_t attr, std::int32_t newValue);
+void APS5_VABI unum_setTextAttribute_nid_postfix(UNumberFormat* fmt, std::int32_t tag, const char16_t* newValue, std::int32_t newValueLength, std::int32_t* status);
 
 void APS5_VABI unumf_close_nid_postfix(UNumberFormatter* formatter);
 void APS5_VABI unumf_closeResult_nid_postfix(UFormattedNumber* result);
@@ -205,7 +214,10 @@ void APS5_VABI unumf_resultGetAllFieldPositions_nid_postfix(const UFormattedNumb
 std::int32_t APS5_VABI unumf_resultToString_nid_postfix(const UFormattedNumber* result, char16_t* buffer, std::int32_t bufferCapacity, std::int32_t* status);
 
 void APS5_VABI unumsys_close_nid_postfix(UNumberingSystem* unumsys);
+const char* APS5_VABI unumsys_getName_nid_postfix(const UNumberingSystem* unumsys);
+std::int8_t APS5_VABI unumsys_isAlgorithmic_nid_postfix(const UNumberingSystem* unumsys);
 UNumberingSystem* APS5_VABI unumsys_open_nid_postfix(const char* locale, std::int32_t* status);
+UEnumeration* APS5_VABI unumsys_openAvailableNames_nid_postfix(std::int32_t* status);
 UNumberingSystem* APS5_VABI unumsys_openByName_nid_postfix(const char* name, std::int32_t* status);
 
 void APS5_VABI uplrules_close_nid_postfix(UPluralRules* uplrules);

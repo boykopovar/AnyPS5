@@ -68,6 +68,36 @@ int NoCarryOffsets() {
         rejected("different index source", {0x4a0a0c10u});
         rejected("non-user scalar", {0x4a0a0a1fu});
         rejected("subtraction", {0x4c0a0a10u});
+        const auto prefixed = [&](std::initializer_list<std::uint32_t> prefix) {
+            std::vector<std::uint32_t> words(prefix);
+            words.insert(words.end(), code.begin(), code.end());
+            return analyze(RdnaInstructionDecoder{}.Decode(words));
+        };
+        const auto expect = [&](const char* label, std::initializer_list<std::uint32_t> prefix, std::size_t loads, std::int32_t vertex, std::int32_t instance, bool vertexConflict = false) {
+            const auto plan = prefixed(prefix);
+            if (plan.loads.size() == loads && plan.vertexOffsetSgpr == vertex && plan.instanceOffsetSgpr == instance && plan.vertexOffsetConflict == vertexConflict) return;
+            std::fprintf(stderr, "wave%u: %s: loads=%zu vertex=%d instance=%d conflict=%d, expected loads=%zu vertex=%d instance=%d conflict=%d\n", wave, label, plan.loads.size(), plan.vertexOffsetSgpr, plan.instanceOffsetSgpr, plan.vertexOffsetConflict, loads, vertex, instance, vertexConflict);
+            ++failures;
+        };
+        expect("offset registers an earlier s_load_dwordx8 reloaded", {0xf40c0401u, 0xfa000000u}, 0, -1, -1);
+        expect("an offset register an earlier s_mov_b32 overwrote", {0xbe900380u}, 0, -1, -1);
+        expect("offset registers an earlier s_mov_b64 overwrote", {0xbe900480u}, 0, -1, -1);
+        expect("an offset register an earlier s_cmov_b32 may have overwritten", {0xbe900580u}, 0, -1, -1);
+        expect("an earlier s_movrelsd_2_b32", {0xbea84900u}, 0, -1, -1);
+        expect("an offset register an earlier add's carry-out overwrote", {0xd70f1102u, 0x00020100u}, 0, -1, -1);
+        expect("an earlier carry-out to s15", {0xd70f0f02u, 0x00020100u}, wave == 64u ? 0u : 1u, wave == 64u ? -1 : 16, wave == 64u ? -1 : 17);
+        expect("an earlier v_readfirstlane_b32 s15", {0x7e1e0500u}, 1, 16, 17);
+        expect("a second vertex add of a register written in between", {0x4a0a0a10u, 0xbe920381u, 0x4a0a0a12u}, 0, -1, -1);
+        expect("a second vertex add of another untouched user register", {0x4a0a0a12u}, 1, -1, 17, true);
+        expect("an earlier write to another user register", {0xbe920380u}, 1, 16, 17);
+        for (const auto timer : {0xf4900400u, 0xf4940400u}) {
+            std::vector<std::uint32_t> words{timer, 0x00000000u, 0x4a0a0a11u};
+            words.insert(words.end(), code.begin() + 1, code.end());
+            const auto timed = analyze(RdnaInstructionDecoder{}.Decode(words));
+            if (timed.loads.empty() && timed.vertexOffsetSgpr == -1 && timed.instanceOffsetSgpr == -1) continue;
+            std::fprintf(stderr, "wave%u: s17 offset after an earlier %s s[16:17]: loads=%zu vertex=%d instance=%d\n", wave, timer == 0xf4900400u ? "s_memtime" : "s_memrealtime", timed.loads.size(), timed.vertexOffsetSgpr, timed.instanceOffsetSgpr);
+            ++failures;
+        }
         auto sharedCode = std::vector<std::uint32_t>(code.begin(), code.end());
         sharedCode.insert(sharedCode.end() - 1, 0x7e080210u);
         const auto shared = analyze(RdnaInstructionDecoder{}.Decode(sharedCode));
@@ -81,6 +111,16 @@ int NoCarryOffsets() {
             std::fprintf(stderr, "wave%u: a read before the offset add was not preserved\n", wave);
             ++failures;
         }
+        const auto observedAfter = [&](std::initializer_list<std::uint32_t> words, bool vertex, bool instance) {
+            auto laterCode = std::vector<std::uint32_t>(code.begin(), code.end());
+            laterCode.insert(laterCode.end() - 1, words);
+            const auto plan = analyze(RdnaInstructionDecoder{}.Decode(laterCode));
+            if (plan.vertexIndexObserved == vertex && plan.instanceIndexObserved == instance) return;
+            std::fprintf(stderr, "wave%u: a later write of s16 (0x%08x): vertex observed %d instance observed %d, expected %d %d\n", wave, *words.begin(), plan.vertexIndexObserved, plan.instanceIndexObserved, vertex, instance);
+            ++failures;
+        };
+        observedAfter({0x7e200500u}, true, false);
+        observedAfter({0xd70f1002u, 0x00020100u}, true, wave == 64u);
     }
     return failures;
 }

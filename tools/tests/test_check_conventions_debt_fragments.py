@@ -15,6 +15,8 @@ OTHER = "../../../core/libs/prx/libSceOther/Export.cpp"
 BASE = (f"# libSceExample technical debt\n\n### Silent stubs\n\n"
         f"- [sceExampleA]({LINK}) (libSceExample) - returns 0\n"
         f"- [sceExampleB]({LINK}) (libSceExample) - returns 0 without reading its argument\n")
+MOVED = (f"# libSceExample technical debt\n\n### Silent stubs\n\n"
+         f"- [sceExampleB]({LINK}) (libSceExample) - returns 0 without reading its argument\n")
 INDEX = "docs/dev/TechnicalDebt.md"
 TOOL = "../../tools/example.py"
 INDEX_BASE = ("# Project technical debt\n\n#### Fragments\n\n### Functional\n\n"
@@ -93,6 +95,10 @@ class DebtFragmentTests(unittest.TestCase):
         self.assertEqual(self.check(f"# TechnicalDebt\n\n## change does not handle every input\n\n"
                                     f"- [Example tool]({TOOL}) rejects empty input\n"), [])
 
+    def test_a_technical_debt_fragment_with_a_byte_order_mark_resolves_links_from_the_index(self):
+        self.assertEqual(self.check(f"﻿# TechnicalDebt\n\n## change does not handle every input\n\n"
+                                    f"- [Example tool]({TOOL}) rejects empty input\n"), [])
+
     def test_a_technical_debt_fragment_link_relative_to_the_library_files_is_reported(self):
         findings = self.check("# TechnicalDebt\n\n## change does not handle every input\n\n"
                               "- [Example tool](../../../tools/example.py) rejects empty input\n")
@@ -109,6 +115,92 @@ class DebtFragmentTests(unittest.TestCase):
                               f"and [missing](TechnicalDebt.md#missing)\n")
         self.assertEqual(findings, [("doc-anchor", FRAGMENT, 5, "TechnicalDebt.md#missing")])
 
+
+    def check_against_target(self, main_files, head_files, shared=None, settings=()):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.run(["git", "-c", f"safe.directory={root}", "-c", "user.name=Conventions Test",
+                                       "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", *args],
+                                      cwd=root, capture_output=True, check=True, encoding="utf-8").stdout
+
+            def commit(files, message):
+                for name, text in files.items():
+                    (root / name).parent.mkdir(parents=True, exist_ok=True)
+                    (root / name).write_bytes(text.encode("utf-8"))
+                git("add", "-A")
+                git("commit", "-qm", message)
+                return git("rev-parse", "HEAD").strip()
+
+            git("init", "-q")
+            git("config", "core.safecrlf", "false")
+            for key, value in settings:
+                git("config", key, value)
+            fork = commit({DEBT: BASE, INDEX: INDEX_BASE, "tools/example.py": "pass\n",
+                           "core/libs/prx/libSceExample/Export.cpp": "int x;\n", **(shared or {})}, "docs: add base")
+            target = commit(main_files, "docs(debt): change main") if main_files else fork
+            git("checkout", "-q", fork)
+            head = commit(head_files, "docs(debt): change the pull request")
+            previous = Path.cwd()
+            try:
+                os.chdir(root)
+                check = Check(target, head)
+                check.debt_fragments()
+            finally:
+                os.chdir(previous)
+        return check.findings
+
+    def test_a_fragment_whose_entry_main_moved_since_the_branch_point_is_an_error(self):
+        findings = self.check_against_target(
+            {DEBT: MOVED},
+            {FRAGMENT: f"# libSceExample\n\n## change [sceExampleA]\n\n- [sceExampleA]({LINK}) (libSceExample) - returns 1\n"})
+        self.assertEqual([(rule, path, line) for rule, path, line, _ in findings], [("debt-fragment", FRAGMENT, 3)])
+        self.assertIn("matches 0 entries of libSceExample", findings[0][3])
+
+    def test_a_debt_file_change_that_breaks_a_pending_fragment_is_an_error(self):
+        pending = f"# libSceExample\n\n## change [sceExampleA]\n\n- [sceExampleA]({LINK}) (libSceExample) - returns 1\n"
+        findings = self.check_against_target(None, {DEBT: MOVED}, shared={FRAGMENT: pending})
+        self.assertEqual([(rule, path, line) for rule, path, line, _ in findings], [("debt-fragment", FRAGMENT, 3)])
+
+    def test_a_fragment_that_already_fails_on_main_is_not_blamed_on_another_change(self):
+        findings = self.check_against_target(
+            None, {DEBT: BASE + f"- [sceExampleC]({LINK}) (libSceExample) - returns 2\n"},
+            shared={FRAGMENT: "# libSceExample\n\n## remove returns 0\n"})
+        self.assertEqual(findings, [])
+
+    def test_a_file_changed_on_both_sides_is_checked_as_the_merge_leaves_it(self):
+        def entry(name, value=0):
+            return f"- [sceExample{name}]({LINK}) (libSceExample) - returns {value}\n"
+
+        def fragment(library, *names):
+            return f"# {library}\n" + "".join(f"\n## change [sceExample{name}]\n\n{entry(name, 1)}" for name in names)
+
+        both = BASE.replace("without reading", "after reading")
+        libraries = {
+            "libSceAdded": (None, BASE, BASE + entry("Own")),
+            "libSceEntry": (BASE, BASE, BASE.replace("returns 0\n", "returns 2\n")),
+            "libSceHeading": (BASE, BASE, BASE.replace("### Silent stubs", "### Stubs")),
+            "libSceRemoved": (BASE, BASE, MOVED),
+            "libSceSamePlace": (BASE, both, both + entry("Own")),
+        }
+        changes = "docs/dev/debt/changes"
+        shared = {f"docs/dev/debt/{name}.md": before for name, (before, _, _) in libraries.items() if before}
+        main = {f"docs/dev/debt/{name}.md": target + entry("New") for name, (_, target, _) in libraries.items()}
+        main.update({f"{changes}/{name}.md": fragment(name, "A", "B", "New") for name in libraries})
+        head = {f"docs/dev/debt/{name}.md": branch for name, (_, _, branch) in libraries.items()}
+
+        shared[FRAGMENT] = fragment("libSceExample", "A", "B")
+        main.update({FRAGMENT: fragment("libSceExample", "B"), f"{changes}/moved.md": fragment("libSceExample", "A")})
+        head[FRAGMENT] = shared[FRAGMENT].removesuffix("1\n") + "2\n"
+
+        main[INDEX] = INDEX_BASE.replace("every input", "empty input") + "- [Second tool](../../tools/second.py) is not tested\n"
+        main[f"{changes}/conflict.md"] = "# TechnicalDebt\n\n## remove [Second tool]\n"
+        head[INDEX] = INDEX_BASE.replace("every input", "long input")
+
+        findings = self.check_against_target(main, head, shared, settings=[("merge.conflictStyle", "diff3")])
+        self.assertEqual([(rule, path, line) for rule, path, line, _ in findings],
+                         [("debt-fragment", f"{changes}/conflict.md", 3), ("debt-fragment", f"{changes}/libSceRemoved.md", 3)])
 
     def test_a_library_fragment_resolves_anchors_in_its_debt_file(self):
         findings = self.check(f"# libSceExample\n\n## add Silent stubs\n\n- [sceExampleC]({LINK}) (libSceExample) - returns 1, "
