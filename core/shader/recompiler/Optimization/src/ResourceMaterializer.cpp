@@ -100,6 +100,10 @@ bool rawFloat16Format(IrBufferFormat format) {
     return format == IrBufferFormat::Format16Float || format == IrBufferFormat::Format16_16Float || format == IrBufferFormat::Format16_16_16_16Float;
 }
 
+bool packedFloatFormat(IrBufferFormat format) {
+    return format == IrBufferFormat::Format11_11_10Float || format == IrBufferFormat::Format10_11_11Float;
+}
+
 bool nullImageDescriptor(const DescriptorValue& descriptor) {
     return descriptor.dwords[0] == 0u && (descriptor.dwords[1] & 0xffu) == 0u;
 }
@@ -227,6 +231,20 @@ bool validImageDescriptor(const DescriptorValue& descriptor, bool r128) {
     return true;
 }
 
+bool queryableImageDescriptor(const DescriptorValue& descriptor, bool r128) {
+    if (!validImageDescriptor(descriptor, r128)) return false;
+    const auto type = rawImageType(descriptor);
+    const bool layered = type == ImageType::Cube || type == ImageType::Color1DArray || type == ImageType::Color2DArray || type == ImageType::Color2DMsaaArray;
+    if (layered && (descriptor.dwords[4] & 0x1fffu) < ((descriptor.dwords[4] >> 16u) & 0x1fffu)) return false;
+    return ((descriptor.dwords[3] >> 12u) & 0xfu) <= ((descriptor.dwords[3] >> 16u) & 0xfu);
+}
+
+bool minLodHidesLevel(const DescriptorValue& descriptor) {
+    const auto type = rawImageType(descriptor);
+    const auto firstLevel = type == ImageType::Color2DMsaa || type == ImageType::Color2DMsaaArray ? 0u : (descriptor.dwords[3] >> 12u) & 0xfu;
+    return ((descriptor.dwords[1] >> 16u) & 0xfu) > firstLevel;
+}
+
 std::uint32_t storageMipCount(const ImageResource& base, const DescriptorValue& descriptor) {
     if (base.mipMode != ImageMipMode::DynamicStorage || nullImageDescriptor(base, descriptor)) {
         return 1u;
@@ -344,8 +362,8 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     }
     const bool storage = base.resourceClass == ImageResourceClass::Storage;
     const bool table = base.table != NoTable;
-    if (decoded.cube && (storage || !base.sampledOnly) && descriptorIsShortCube(descriptor) && (storage || table || !base.shortCubeCompatible)) {
-        return rejectImage(PoisonReason::Dimension, "a cube descriptor with fewer than six slices is implemented only for sampling, mip-0 loads and dimension queries; stores, atomics and loads at a mip level through it are not implemented");
+    if (decoded.cube && (storage || !base.sampledOnly) && descriptorIsShortCube(descriptor) && (table || (gcn && storage) || !base.shortCubeCompatible)) {
+        return rejectImage(PoisonReason::Dimension, "a cube descriptor with fewer than six slices is not implemented for BY2 and BY4 accesses, for loads, stores, atomics and dimension queries through an image table, or for GCN stores, atomics and loads at a mip level");
     }
     decoded.fmask = IsFmaskTextureFormat(format);
     if (decoded.fmask && !base.fmaskCompatible) return rejectImage(PoisonReason::Fmask, "FMASK requires a direct 32-bit image load");
@@ -376,9 +394,10 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
         const bool packedSixteen = format == IrBufferFormat::Format16UNorm || format == IrBufferFormat::Format16UInt || format == IrBufferFormat::Format16SInt || format == IrBufferFormat::Format8_8UNorm || format == IrBufferFormat::Format8_8UInt || format == IrBufferFormat::Format8_8SInt;
         const bool measured = base.packed ? packedEight || (base.byElements == 2u && packedSixteen)
                                           : base.byElements == 4u ? base.byComponents == 1u && eightBit : base.byElements == 2u && (base.byComponents == 1u ? eightBit || sixteenBit : base.byComponents == 2u && eightBitPair);
-        if (!measured || (storage && table) || ((!base.packed || storage) && descriptorImageSwizzle(descriptor) != ShaderImageIdentitySwizzle) || rawImageType(descriptor) != ImageType::Color2D) {
+        if (!measured || (storage && table) || (storage && descriptorImageSwizzle(descriptor) != ShaderImageIdentitySwizzle) || rawImageType(descriptor) != ImageType::Color2D) {
             return rejectImage(PoisonReason::InvalidFormat, base.packed ? "MIMG PCK2/PCK4 requires a 2D UNORM, UINT or SINT image whose elements fill one dword: R8, R16 or RG8 for PCK2, R8 for PCK4"
-                                                                     : "MIMG BY2/BY4 requires an identity-swizzled 2D image whose elements fill one dword: R8, R16 or RG8 for BY2, R8 for BY4");
+                                                                     : storage ? "MIMG BY2/BY4 stores require an identity-swizzled 2D image whose elements fill one dword: R8, R16 or RG8 for BY2, R8 for BY4"
+                                                                     : "MIMG BY2/BY4 loads require a 2D image whose elements fill one dword: R8, R16 or RG8 for BY2, R8 for BY4");
         }
         if (!base.packed) decoded.byTexelBytes = eightBit ? 1u : 2u;
     }
@@ -386,6 +405,14 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     const auto remappedFormat = storage ? RemapStorageTextureFormat(format) : RemapTextureFormat(format);
     const bool alphaFloat = format == IrBufferFormat::Format6E4Float;
     decoded.conversionFormat = remappedFormat != format && !nativeRepacked ? format : IrBufferFormat::Invalid;
+    if (IsConvertedSignedTextureFormat(format)) {
+        if (!base.srgbDecodeCompatible || base.depthCompare || table || base.packed || base.byElements != 0u) return rejectImage(PoisonReason::Conversion, "converted signed images require direct unpacked image loads or stores");
+        if (format != IrBufferFormat::Format2_10_10_10SNorm && format != IrBufferFormat::Format2_10_10_10SInt) {
+            for (std::uint32_t component = 0u; component < 4u; ++component) {
+                if (((descriptorImageSwizzle(descriptor) >> (component * 3u)) & 7u) == 7u) return rejectImage(PoisonReason::Conversion, "selects a channel the converted image format does not have");
+            }
+        }
+    }
     if (IsConvertedUnormTextureFormat(format) || alphaFloat || ((format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format11_11_10Float) && !nativeRepacked)) {
         const bool floating = alphaFloat || format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format11_11_10Float;
         if (alphaFloat && (base.written || base.packed)) return rejectImage(PoisonReason::Conversion, "writes or packs a 10_10_10_2 float image, which is not implemented");
@@ -2843,7 +2870,7 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
                     }
                     element[1] = (element[1] & ~(0x1ffu << 20u)) | (static_cast<std::uint32_t>(viewFormat) << 20u);
                 }
-                if (mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits || image.packed) element[3] = (element[3] & ~0xfffu) | ShaderImageIdentitySwizzle;
+                if (mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits || image.packed || image.byElements != 0u) element[3] = (element[3] & ~0xfffu) | ShaderImageIdentitySwizzle;
                 const auto kind = DescriptorBindingForImage(mode);
                 const auto hash = hashWords(element, (static_cast<std::uint64_t>(image.atomic64) << 25u) ^ (static_cast<std::uint64_t>(image.atomic) << 24u) ^ (static_cast<std::uint64_t>(mode.dimension) << 16u) ^ (static_cast<std::uint64_t>(mode.depthCompare) << 8u) ^ static_cast<std::uint64_t>(kind));
                 auto index = elementIndex.Find(hash, [&](std::uint32_t known) {
@@ -3434,6 +3461,7 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
         mode.mipCount = mode.mipMode == ImageMipMode::DynamicStorage ? RuntimeAbi::StorageMipSlots : 1u;
         mode.shaderSwizzle = ShaderImageIdentitySwizzle;
         if (conversion == IrBufferFormat::Format11_11_10UNorm || conversion == IrBufferFormat::Format10_11_11UNorm || conversion == IrBufferFormat::Format11_11_10Float || conversion == IrBufferFormat::Format10_11_11Float) mode.shaderSwizzle = 0x2acu;
+        if (IsConvertedSignedTextureFormat(conversion) && conversion != IrBufferFormat::Format2_10_10_10SNorm && conversion != IrBufferFormat::Format2_10_10_10SInt) mode.shaderSwizzle = 0x2acu;
         modes.push_back(mode);
         if (gcn) {
             if (depth || conversion == FmaskExpansion || packed != IrBufferFormat::Invalid || image.byElements != 0u) return;
@@ -3591,6 +3619,11 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
                 append(IrTextureNumericClass::Uint, IrBufferFormat::Format11_11_10Float, IrBufferFormat::Invalid, false, false);
                 append(IrTextureNumericClass::Uint, IrBufferFormat::Format10_11_11Float, IrBufferFormat::Invalid, false, false);
                 if (!image.written) append(IrTextureNumericClass::Uint, IrBufferFormat::Format6E4Float, IrBufferFormat::Invalid, false, false);
+                if (!table && image.byElements == 0u) {
+                    for (const auto format : {IrBufferFormat::Format11_11_10SNorm, IrBufferFormat::Format11_11_10SInt, IrBufferFormat::Format10_11_11SNorm, IrBufferFormat::Format10_11_11SInt, IrBufferFormat::Format2_10_10_10SNorm, IrBufferFormat::Format2_10_10_10SInt}) {
+                        append(IrTextureNumericClass::Uint, format, IrBufferFormat::Invalid, false, false);
+                    }
+                }
             }
             if (storage) {
                 for (const auto format : {IrBufferFormat::Format5_6_5UNorm, IrBufferFormat::Format5_5_5_1UNorm, IrBufferFormat::Format1_5_5_5UNorm, IrBufferFormat::Format4_4_4_4UNorm}) {
@@ -3677,6 +3710,14 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
         }
         modes = std::move(split);
     }
+    if (!gcn && image.dimension != RdnaImageDimension::Dim2DMsaaArray) {
+        auto query = image;
+        query.dimension = RdnaImageDimension::Dim2DMsaaArray;
+        query.numericClass = IrTextureNumericClass::Float;
+        query.mipCount = 1u;
+        query.shaderSwizzle = ShaderImageIdentitySwizzle;
+        if (ResourceMaterializer::DescriptorOnlyQuery(query)) modes.push_back(query);
+    }
     if (modes.empty() && !table) throw std::runtime_error("image instruction has no supported runtime modes");
     const auto unnormalized = [](const ImageResource& mode) { return ResourceMaterializer::UnnormalizedSampleMismatch(mode) == nullptr; };
     const auto takesOffsets = [&](const ImageResource& mode) { return mode.cube || (!image.cubeTexelOffsetsOnly && unnormalized(mode)); };
@@ -3728,6 +3769,13 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
         return result;
     }
     const auto inspected = inspectImageDescriptor(descriptor, image, image.srgbDecodeFormats, gcn, asBound);
+    const auto query = std::ranges::find_if(modes, ResourceMaterializer::DescriptorOnlyQuery);
+    const bool answerable = query != modes.end() && queryableImageDescriptor(descriptor, image.r128);
+    const auto answerFromDescriptor = [&] {
+        result.mode = static_cast<std::uint32_t>(query - modes.begin());
+        return result;
+    };
+    if (answerable && (inspected.reason.has_value() || rawImageType(descriptor) == ImageType::Color2DMsaaArray || minLodHidesLevel(descriptor))) return answerFromDescriptor();
     if (inspected.reason.has_value()) return reject(*inspected.reason, inspected.detail);
     const auto& decoded = inspected.decoded;
     const auto format = rawImageFormat(descriptor);
@@ -3765,6 +3813,7 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
             return result;
         }
     }
+    if (answerable) return answerFromDescriptor();
     if (image.dimension == RdnaImageDimension::Dim1D && decoded.dimension != RdnaImageDimension::Dim1D) return reject(PoisonReason::Dimension, "image address has too few coordinate components");
     if (image.cubeTexelOffsetsOnly) return reject(PoisonReason::UnsupportedOperation, "image sample or gather with a texel offset that is not a constant takes only cube images, whose texel offsets RDNA2 ignores, without VK_KHR_maintenance8 and shaderImageGatherExtended");
     if (image.foldTexelOffsetsOnly) return reject(PoisonReason::UnsupportedOperation, "image sample with a texel offset that is not a constant takes only images an unnormalized S# can sample or cube images without VK_KHR_maintenance8 and shaderImageGatherExtended");
@@ -3812,7 +3861,7 @@ bool ResourceMaterializer::StorageReadCandidate(const ImageResource& storage, co
     if (storage.conversionFormat == IrBufferFormat::Invalid) return storage.numericClass == sampled.numericClass && (sampled.numericClass == IrTextureNumericClass::Uint || sampled.numericClass == IrTextureNumericClass::Float);
     if (storage.numericClass != IrTextureNumericClass::Uint) return false;
     if (sampled.numericClass == IrTextureNumericClass::Sint) return rawSintFormat(storage.conversionFormat);
-    return sampled.numericClass == IrTextureNumericClass::Float && rawFloat16Format(storage.conversionFormat);
+    return sampled.numericClass == IrTextureNumericClass::Float && (rawFloat16Format(storage.conversionFormat) || packedFloatFormat(storage.conversionFormat));
 }
 
 std::uint32_t ResourceMaterializer::VolumeGatherState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index) {
@@ -3848,7 +3897,7 @@ std::uint32_t ResourceMaterializer::EmulatedCompareState(const ShaderInfo& info,
     return emulatedCompareState(info, snapshot, index);
 }
 
-bool ResourceMaterializer::DescriptorOnlyMsaaArray(const ImageResource& image) {
+bool ResourceMaterializer::DescriptorOnlyQuery(const ImageResource& image) {
     return !GcnGuestShaders() && image.dimension == RdnaImageDimension::Dim2DMsaaArray && image.dimensionQueryOnly && image.table == NoTable && image.resourceClass == ImageResourceClass::Sampled && !image.written && !image.atomic && !image.depthCompare;
 }
 

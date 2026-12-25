@@ -1,5 +1,6 @@
 import argparse
 import ast
+import errno
 import hashlib
 import io
 import json
@@ -204,7 +205,7 @@ def publish_libraries(output, release=None):
         finally:
             temporary.unlink(missing_ok=True)
     (output / "release.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(f"Published library assets from {tag}")
+    write_stdout(f"Published library assets from {tag}\n")
 
 
 def rename(source, target):
@@ -295,7 +296,33 @@ def publish_release(output):
     finally:
         if published or not previous.exists():
             shutil.rmtree(temporary)
-    print(f"Published web converter and libraries from {tag} ({metadata['revision']})")
+    write_stdout(f"Published web converter and libraries from {tag} ({metadata['revision']})\n")
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def main(argv=None):
@@ -311,7 +338,7 @@ def main(argv=None):
     try:
         if args.release:
             publish_release(output)
-            print(output)
+            write_stdout(f"{output}\n")
             return 0
         for name in ("relinker_wasm.mjs", "relinker_wasm.wasm"):
             if not (output / "native" / name).is_file():
@@ -319,7 +346,7 @@ def main(argv=None):
             if (output / "native" / name).stat().st_size == 0:
                 parser.error(f"Build relinker_wasm first: empty {name}")
         copy_sources(output)
-        print(output)
+        write_stdout(f"{output}\n")
         return 0
     except (OSError, ValueError) as error:
         parser.error(str(error))
