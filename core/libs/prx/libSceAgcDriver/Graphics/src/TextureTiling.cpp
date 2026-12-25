@@ -864,9 +864,13 @@ bool LevelsLieAsInChain(const GuestTextureResource& view, const GuestTextureReso
     if (view.mipCount > chain.mipCount) return false;
     const auto own = DescribeSurface(view);
     const auto whole = DescribeSurface(chain);
-    if (own.levelMajor != whole.levelMajor || own.mips.size() > whole.mips.size()) return false;
-    if (!own.levelMajor && std::max(own.layers, whole.layers) > 1u && own.layerBytes != whole.layerBytes) return false;
-    return std::equal(own.mips.begin(), own.mips.end(), whole.mips.begin(), [](const TileMipLayout& mine, const TileMipLayout& theirs) { return mine.tiledOffset == theirs.tiledOffset && mine.tiledSize == theirs.tiledSize && mine.tail == theirs.tail && mine.tailX == theirs.tailX && mine.tailY == theirs.tailY; });
+    if (own.mips.size() > whole.mips.size() || own.thick != whole.thick || own.blockDepth != whole.blockDepth) return false;
+    const auto lastLayer = own.layers - 1u;
+    return std::equal(own.mips.begin(), own.mips.end(), whole.mips.begin(), [&](const TileMipLayout& mine, const TileMipLayout& theirs) {
+        if (own.GuestOffset(0u, mine) != whole.GuestOffset(0u, theirs) || own.GuestOffset(lastLayer, mine) != whole.GuestOffset(lastLayer, theirs)) return false;
+        if (mine.blocksPerRow != theirs.blocksPerRow || mine.pitchBytes != theirs.pitchBytes || mine.gcnMicroTiled != theirs.gcnMicroTiled || mine.gcnSplitStride != theirs.gcnSplitStride) return false;
+        return mine.tail == theirs.tail && mine.tailX == theirs.tailX && mine.tailY == theirs.tailY;
+    });
 }
 
 std::uint64_t DescribeSurfaceGuestBytes(const GuestTextureResource& descriptor) {
