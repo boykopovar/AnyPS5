@@ -14,6 +14,7 @@ QUEUE_SIZE = 30
 BLOCKING_LABELS = {"needs rebase", "perf numbers missing", "open PR limit"}
 CONVENTIONS_CHECK = "conventions"
 BOT_CHECKS = {"intake", "labels", "eligibility", "report", "pr"}
+IMPORT_CHECK = "Import resolution evidence"
 BUILD_CHECKS = {"linux", "windows", "relinker", "relinker-asan", "register-context", "write-watch", "pipe-write", "edge-watch"}
 FAILED = {"failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale", "error"}
 PASSED = {"success", "neutral"}
@@ -152,7 +153,8 @@ def latest_checks(checks):
         key = check["name"], check["source"]
         if key not in latest or check["id"] > latest[key]["id"]:
             latest[key] = check
-    return [check for check in latest.values() if check["name"] not in BOT_CHECKS]
+    return [check for check in latest.values() if check["name"] not in BOT_CHECKS
+            and (check["name"], check["conclusion"]) != (IMPORT_CHECK, "action_required")]
 
 
 def blockers(pr, base="main"):

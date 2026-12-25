@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <string_view>
 
 namespace ShaderRecompiler {
 
@@ -97,12 +98,28 @@ inline bool RuntimeBufferStride(bool compute) {
     return compute && enabled;
 }
 
+inline bool SwitchValueOn(const char* value) {
+    return value != nullptr && std::string_view(value) != "" && std::string_view(value) != "0";
+}
+
+inline bool SwitchOn(const char* name) {
+    return SwitchValueOn(std::getenv(name));
+}
+
+inline constexpr const char* RuntimeDescriptorFieldsSwitch = "APS5_RUNTIME_DESCRIPTOR_FIELDS";
+
+inline bool RuntimeDescriptorFields(bool compute) {
+    static const bool enabled = SwitchOn(RuntimeDescriptorFieldsSwitch);
+    return compute && enabled;
+}
+
 inline bool RuntimeBufferFormat(bool compute, bool descriptorFormatted, bool typed, bool readOnly) {
     static const bool enabled = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_FORMAT") == nullptr;
     static const bool typedFormat = std::getenv("APS5_RUNTIME_TYPED_BUFFER_FORMAT") != nullptr;
     static const bool formattedFormat = std::getenv("APS5_RUNTIME_FORMATTED_BUFFER_FORMAT") != nullptr;
+    static const bool writtenFormattedFormat = std::getenv("APS5_RUNTIME_WRITTEN_FORMATTED_BUFFER_FORMAT") != nullptr;
     if (!compute || !enabled) return false;
-    if (descriptorFormatted) return formattedFormat && readOnly;
+    if (descriptorFormatted) return formattedFormat && (readOnly || writtenFormattedFormat);
     return !typed || typedFormat;
 }
 
