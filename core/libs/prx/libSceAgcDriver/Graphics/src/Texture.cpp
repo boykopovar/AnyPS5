@@ -1066,7 +1066,7 @@ bool Texture::CanBlockCopyFrom(const StorageTexture& source, const GuestTextureR
         if (from.dimension != TextureDimension::k2DArray || descriptor.tileMode == TextureTileMode::kLinear) return false;
         if (descriptor.baseAddress != from.baseAddress || descriptor.pipeBankXor != from.pipeBankXor || descriptor.tileMode != from.tileMode || descriptor.mipCount != 1u || from.mipCount != 1u || descriptor.width > from.width || descriptor.height > from.height) return false;
         const auto geometry = DescribeSurface(descriptor);
-        return geometry.imageDepth > 1u && source.ImageDepth() == 1u && source.ImageLayers() == geometry.imageDepth;
+        return !geometry.thick && geometry.imageDepth > 1u && source.ImageDepth() == 1u && source.ImageLayers() == geometry.imageDepth;
     }
     if (descriptor.gcnPitch != 0 && from.gcnPitch == descriptor.gcnPitch && (descriptor.width != from.width || descriptor.height != from.height)) {
         return !IsBlockCompressed(descriptor.format) && !IsBlockCompressed(from.format) && !IsSrgbTextureFormat(descriptor.format) && BytesPerElement(from.format) == BytesPerElement(descriptor.format)
@@ -8300,6 +8300,30 @@ std::size_t StorageTexture::NoteKeysFill(std::uint64_t address, std::size_t byte
         texture->uploadedKeys = DccKeys::Uncompressed;
     }
     return covered;
+}
+
+std::vector<StorageTexture::DccKeyWriterHit> StorageTexture::DccKeyWriterHits(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes) {
+    std::vector<DccKeyWriterHit> hits;
+    if (writes.empty()) return hits;
+    auto& live = Live();
+    std::lock_guard lock(live.mutex);
+    for (const auto* texture : live.textures) {
+        if (texture->released || texture->descriptor.baseAddress == 0 || texture->descriptor.dccAddress == 0 || texture->guestBytes == 0) continue;
+        const auto keyCount = DccKeyCount(texture->descriptor, texture->guestBytes);
+        if (keyCount == 0) continue;
+        const auto keyBegin = texture->descriptor.dccAddress;
+        const auto keyBytes = static_cast<std::uint64_t>(keyCount);
+        if (keyBytes > std::numeric_limits<std::uint64_t>::max() - keyBegin) continue;
+        const auto keyEnd = keyBegin + keyBytes;
+        for (const auto& [writeBegin, writeEnd] : writes) {
+            if (writeBegin == 0 || writeEnd <= writeBegin) continue;
+            const auto hitBegin = std::max(keyBegin, writeBegin);
+            const auto hitEnd = std::min(keyEnd, writeEnd);
+            if (hitBegin >= hitEnd) continue;
+            hits.push_back({texture->descriptor.baseAddress, texture->guestBytes, keyBegin, keyBytes, texture->uploadedKeys, writeBegin, writeEnd, hitBegin, hitEnd});
+        }
+    }
+    return hits;
 }
 
 std::size_t StorageTexture::ClearByKeysFill(std::uint64_t address, std::size_t bytes, std::uint8_t key) {
