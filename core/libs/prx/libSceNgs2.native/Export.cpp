@@ -152,7 +152,12 @@ int APS5_VABI sceNgs2SystemRunCommands(uintptr_t system_handle, const void* comm
     } catch (const std::runtime_error&) {
         return NGS2_ERROR_INVALID_OUT_ADDRESS;
     }
-    std::vector<Ngs2CommandRecord> records(count);
+    std::vector<Ngs2CommandRecord> records;
+    try {
+        records.resize(count);
+    } catch (const std::bad_alloc&) {
+        return NGS2_ERROR_INVALID_OUT_ADDRESS;
+    }
     if (!ReadGuestBytes(records.data(), commands, count * sizeof(Ngs2CommandRecord))) return NGS2_ERROR_INVALID_OUT_ADDRESS;
     for (std::size_t i = 0; i < count; ++i) {
         const auto& rec = records[i];
@@ -291,7 +296,12 @@ int APS5_VABI sceNgs2RackRunCommands(uintptr_t rack_handle, const void* commands
     } catch (const std::runtime_error&) {
         return NGS2_ERROR_INVALID_OUT_ADDRESS;
     }
-    std::vector<Ngs2CommandRecord> records(count);
+    std::vector<Ngs2CommandRecord> records;
+    try {
+        records.resize(count);
+    } catch (const std::bad_alloc&) {
+        return NGS2_ERROR_INVALID_OUT_ADDRESS;
+    }
     if (!ReadGuestBytes(records.data(), commands, count * sizeof(Ngs2CommandRecord))) return NGS2_ERROR_INVALID_OUT_ADDRESS;
     for (std::size_t i = 0; i < count; ++i) {
         const std::uint32_t cmd = records[i].id & 0x00FFFFFFu;
@@ -436,7 +446,12 @@ int APS5_VABI sceNgs2StreamRunCommands(uintptr_t stream_handle, const void* comm
     } catch (const std::runtime_error&) {
         return NGS2_ERROR_INVALID_STREAM_COMMANDS;
     }
-    std::vector<Ngs2CommandRecord> records(count);
+    std::vector<Ngs2CommandRecord> records;
+    try {
+        records.resize(count);
+    } catch (const std::bad_alloc&) {
+        return NGS2_ERROR_INVALID_STREAM_COMMANDS;
+    }
     if (!ReadGuestBytes(records.data(), commands, count * sizeof(Ngs2CommandRecord))) return NGS2_ERROR_INVALID_STREAM_COMMANDS;
     for (std::size_t i = 0; i < count; ++i) {
         const auto& rec = records[i];
