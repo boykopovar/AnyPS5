@@ -19,6 +19,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
@@ -5001,6 +5002,12 @@ bool mirrorable(const DepthTarget& target) {
     return (target.format == VK_FORMAT_D32_SFLOAT || target.format == VK_FORMAT_D32_SFLOAT_S8_UINT) && target.samples == 1 && target.depthSwizzle == XorSwizzleMode(TextureTileMode::kZ64KBX);
 }
 
+std::uint32_t planeSliceXor(const GuestTextureResource& resource, std::uint32_t slice) {
+    const auto* equation = FindTextureSwizzleEquation(XorSwizzleMode(resource.tileMode), BytesPerElement(resource.format));
+    Require(equation != nullptr, "a depth plane has no swizzle equation");
+    return SwizzleSliceXor(*equation, slice);
+}
+
 GuestTextureResource mirrorResource(const DepthTarget& target) {
     GuestTextureResource resource{};
     resource.baseAddress = target.address;
@@ -5015,6 +5022,7 @@ GuestTextureResource mirrorResource(const DepthTarget& target) {
     resource.dstSelY = 5;
     resource.dstSelZ = 6;
     resource.dstSelW = 7;
+    resource.pipeBankXor = planeSliceXor(resource, target.firstSlice);
     return resource;
 }
 
@@ -5026,6 +5034,7 @@ GuestTextureResource stencilResource(const DepthTarget& target) {
     auto resource = mirrorResource(target);
     resource.baseAddress = target.stencilAddress;
     resource.format = 5;
+    resource.pipeBankXor = planeSliceXor(resource, target.firstSlice);
     return resource;
 }
 

@@ -24,6 +24,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -37,6 +38,7 @@ using DepthFastClearHarness::Surface;
 using DepthFastClearHarness::Width;
 
 constexpr std::size_t Block = 65536;
+constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 3> SliceXors{{{1u, 0x800u}, {2u, 0x400u}, {5u, 0xa00u}}};
 alignas(256) std::array<std::uint32_t, HtileBytes / 4u> Htile{};
 alignas(256) std::array<std::uint32_t, HtileBytes / 4u> ViewedHtile{};
 alignas(256) constexpr std::array<std::uint32_t, 11> LoadCode{
@@ -139,6 +141,30 @@ int main() {
         Require(Draw(*device, shaders, depth, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}) == Covered, "the draw writing depth 0.5 did not cover the target");
         Draw(*device, reader, depth, {.depthTest = false});
         Require(Holding(plane, 0.5f) == static_cast<std::size_t>(Width) * Height, "a vertex fetch from the depth plane did not see the depth 0.5 a draw wrote into it");
+
+        for (const auto& [slice, sliceXor] : SliceXors) {
+            auto* layer = static_cast<float*>(AllocateWatched(Block));
+            const std::span<float> layerBlock(layer, Block / sizeof(float));
+            std::fill(layerBlock.begin(), layerBlock.end(), 0.25f);
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            const auto layerReader = Compile(*device, layer);
+            const Surface arrayLayer{reinterpret_cast<std::uintptr_t>(layer), 0, 0, false, VK_FORMAT_D32_SFLOAT, slice, 0, depth.swizzle};
+            const auto name = "slice " + std::to_string(slice) + " of a depth array";
+            const auto misplaced = [&](float drawn, float kept) {
+                std::size_t count = 0;
+                for (std::size_t texel = 0; texel < layerBlock.size(); ++texel) {
+                    const bool covered = block[texel ^ (sliceXor / sizeof(float))] == 0.5f;
+                    count += layerBlock[texel] != (covered ? drawn : kept) ? 1u : 0u;
+                }
+                return count;
+            };
+            Require(Draw(*device, shaders, arrayLayer, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}) == Covered, "the draw into " + name + " did not cover the target");
+            Draw(*device, layerReader, depth, {.depthTest = false});
+            Require(misplaced(0.5f, 0.25f) == 0u, std::to_string(misplaced(0.5f, 0.25f)) + " texels of the depth drawn into " + name + " are not where the swizzle puts that slice");
+            for (std::size_t texel = 0; texel < layerBlock.size(); ++texel) layerBlock[texel] = block[texel ^ (sliceXor / sizeof(float))] == 0.5f ? 0.75f : 0.0f;
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            Require(Draw(*device, shaders, arrayLayer, {}) == Covered, "a draw at depth 0.5 failed LESS against the 0.75 written where the swizzle puts " + name);
+        }
 
         if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(address, Block)) {
             std::puts("guest memory is not write-watched here: a buffer write into the depth plane is not exercised");

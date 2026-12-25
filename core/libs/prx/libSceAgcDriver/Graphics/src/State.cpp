@@ -2828,12 +2828,7 @@ ColorTarget DecodeGcnColorBuffer(const Registers& cx, std::uint32_t slot) {
 std::uint32_t ColorSliceXor(const ColorTarget& color, std::uint32_t slice) {
     const auto* equation = FindTextureSwizzleEquation(static_cast<std::uint32_t>(color.tileMode), color.elementBytes);
     Require(equation != nullptr, "a sliced color target has no swizzle equation");
-    const auto coordinates = slice << 24u;
-    std::uint32_t xorBits = 0;
-    for (std::uint32_t bit = 0; bit < equation->bits.size(); ++bit) {
-        xorBits ^= (std::popcount(equation->bits[bit] & coordinates) & 1u) << bit;
-    }
-    return xorBits;
+    return SwizzleSliceXor(*equation, slice);
 }
 
 GuestTextureResource ArraySurfaceForTarget(const ColorTarget& color) {
