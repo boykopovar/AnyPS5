@@ -14,7 +14,15 @@
 #include <string_view>
 #include <utility>
 #include <vector>
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <sys/mman.h>
 #endif
 
@@ -341,8 +349,16 @@ static void RunUnmappedArrayViewTests() {
         GuestAllocations::Mutation mutation;
         mutation.Add(registered, registeredBytes, true, false, true);
     }
+    constexpr std::size_t reservedBytes = std::size_t{1} << 37u;
+#ifdef _WIN32
+    void* const reserved = VirtualAlloc(nullptr, reservedBytes, MEM_RESERVE, PAGE_NOACCESS);
+    Require(reserved != nullptr, "the unmapped view test could not reserve its address range");
+#else
+    void* const reserved = mmap(nullptr, reservedBytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    Require(reserved != MAP_FAILED, "the unmapped view test could not reserve its address range");
+#endif
     GuestTextureResource view{};
-    view.baseAddress = 0x7e0000000000ull;
+    view.baseAddress = (reinterpret_cast<std::uintptr_t>(reserved) + 65535u) & ~std::uintptr_t{65535u};
     view.width = 2560;
     view.height = 1440;
     view.format = 20;
@@ -364,8 +380,13 @@ static void RunUnmappedArrayViewTests() {
     keyed.dccPipeAligned = true;
     const auto alignedKeys = DccKeyCount(keyed.tileMode, BytesPerElement(keyed.format), keyed.width, keyed.height, layerBytes);
     Require(UnmappedArrayViewSlice(keyed).dccAddress == keyed.dccAddress + 64u * alignedKeys, "a huge pipe-aligned DCC array view read as one slice did not keep the keys of that slice");
+    auto wide = keyed;
+    wide.format = 71;
+    wide.depthOrLastArray = 2600;
+    Require(UnmappedArrayViewSlice(wide).dccAddress == wide.dccAddress + 64u * 122880u, "a huge pipe-aligned 8-byte DCC array view read as one slice did not step by the console's key extent");
     auto mipped = keyed;
     mipped.mipCount = 2;
+    Require(SurfaceGuestBytes(mipped) <= reservedBytes - 65536u, "the unmapped view test reserved less than its largest view");
     const auto mippedSlice = UnmappedArrayViewSlice(mipped);
     Require(mippedSlice.baseAddress == mipped.baseAddress && mippedSlice.baseArray == 64u && mippedSlice.dccAddress == mipped.dccAddress, "a huge DCC array view with mip levels was rebased");
     auto small = view;
@@ -404,6 +425,11 @@ static void RunUnmappedArrayViewTests() {
     plain.baseArray = 0;
     plain.depthOrLastArray = 0;
     Require(UnmappedArrayViewSlice(plain).depthOrLastArray == 0u, "a 2D view was changed by the unmapped array view clamp");
+#ifdef _WIN32
+    VirtualFree(reserved, 0, MEM_RELEASE);
+#else
+    munmap(reserved, reservedBytes);
+#endif
     GuestAllocations::Mutation mutation;
     mutation.Remove(registered);
 }
@@ -1176,13 +1202,31 @@ void RunGuestTextureResourceTests() {
     auto gcnNullBase = gcnTexture;
     gcnNullBase[0] = 0u;
     ShaderRecompiler::SetGcnGuestShaders(true);
-    const auto gcnResult = DecodeTextureResource(ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(gcnTexture)));
+    const auto gcnWords = ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(gcnTexture));
+    const auto gcnResult = DecodeTextureResource(gcnWords);
+    const auto narrowGcn = DecodeTextureResource(R128TextureWords(gcnWords));
     const bool gcnNull = IsNullTextureResource(ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(gcnNullBase)));
     const auto gcnAllocation = TextureResourceAllocationAddress(ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(gcnTexture)));
     ShaderRecompiler::SetGcnGuestShaders(false);
+    Require(narrowGcn.tileMode == gcnResult.tileMode && narrowGcn.gcnPitch == gcnResult.gcnPitch, "R128 normalization changed GCN tiling or pitch");
     Require(gcnResult.baseAddress == 0x100000u, "a PS4 T# took MTYPE_L2 above its 38-bit base as address bits");
     Require(gcnNull, "a PS4 T# with a zero base and MTYPE_L2 set was not classified as null");
     Require(gcnAllocation && *gcnAllocation == gcnResult.baseAddress, "a PS4 T# with MTYPE_L2 set looked up its allocation at an address other than its 38-bit base");
+
+    const auto gcnBase = [](std::uint32_t tilingIndex, std::uint32_t base) {
+        const std::array<std::uint32_t, 8> words{base, 0x1cc00000u, 127u | (63u << 14u), 0x90000facu | (tilingIndex << 20u), 127u << 13u, 0u, 0u, 0u};
+        const auto converted = ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(words));
+        ShaderRecompiler::SetGcnGuestShaders(true);
+        const auto resource = DecodeTextureResource(converted);
+        const auto allocation = TextureResourceAllocationAddress(converted);
+        ShaderRecompiler::SetGcnGuestShaders(false);
+        Require(allocation == resource.baseAddress, "a PS4 T# looked up its allocation at an address other than its base without the swizzle");
+        return std::pair{resource.baseAddress, resource.pipeBankXor};
+    };
+    Require(gcnBase(14u, 0x000010a0u) == std::pair<std::uint64_t, std::uint32_t>{0x108000u, 4u << 11u}, "a 2D-tiled PS4 T# took the bank swizzle of its base as address bits");
+    Require(gcnBase(14u, 0x000010e2u) == std::pair<std::uint64_t, std::uint32_t>{0x108000u, (12u << 11u) | (2u << 8u)}, "a 2D-tiled PS4 T# took the pipe swizzle of its base as address bits");
+    Require(gcnBase(14u, 0x00001080u) == std::pair<std::uint64_t, std::uint32_t>{0x108000u, 0u}, "bit 15 of a 2D-tiled PS4 T# base is an address bit, not a bank bit");
+    Require(gcnBase(13u, 0x000010a0u) == std::pair<std::uint64_t, std::uint32_t>{0x10a000u, 0u}, "a 1D-tiled PS4 T# has no bank swizzle in its base");
 
     const std::array<std::pair<std::uint32_t, TextureTileMode>, 4> gcnOneDArrayModes{{{5u, TextureTileMode::kGcnThin1D}, {9u, TextureTileMode::kGcnDisplay1D}, {13u, TextureTileMode::kGcnThin1D}, {14u, TextureTileMode::kGcnThin2D}}};
     for (const auto& [tilingIndex, expectedMode] : gcnOneDArrayModes) {
@@ -1199,6 +1243,40 @@ void RunGuestTextureResourceTests() {
         Require(oneDGeometry.layers == 4u && oneDGeometry.layers == twoDGeometry.layers && oneDGeometry.layerBytes == twoDGeometry.layerBytes && oneDGeometry.guestBytes == twoDGeometry.guestBytes && oneDGeometry.mips.size() == twoDGeometry.mips.size() && oneDGeometry.mips[0].tiledSize == twoDGeometry.mips[0].tiledSize && oneDGeometry.mips[0].pitchBytes == twoDGeometry.mips[0].pitchBytes, "a PS4 1D array was not laid out like the height-1 2D array the PS4 tile mode table describes");
     }
 
+    const auto gcnLayered = [](std::uint32_t type, std::uint32_t depth, std::uint32_t lastArray, bool pow2Pad, std::uint32_t lastLevel) {
+        const std::array<std::uint32_t, 8> words{0x00001000u, 0x00a00000u, 63u | (63u << 14u), 0x00d00facu | (lastLevel << 16u) | (pow2Pad ? 1u << 25u : 0u) | (type << 28u), depth | (63u << 13u), lastArray << 13u, 0u, 0u};
+        ShaderRecompiler::SetGcnGuestShaders(true);
+        const auto resource = DecodeTextureResource(ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(words)));
+        ShaderRecompiler::SetGcnGuestShaders(false);
+        return resource;
+    };
+    struct GcnLayeredCase {
+        const char* name;
+        std::uint32_t type;
+        std::uint32_t depth;
+        std::uint32_t lastArray;
+        bool pow2Pad;
+        std::uint32_t allocatedSlices;
+    };
+    std::string gcnLayeredFailures;
+    for (const auto& item : {
+             GcnLayeredCase{"2D array viewing 4 of 8 slices", 13u, 7u, 3u, false, 8u},
+             GcnLayeredCase{"2D array viewing 1 of 8 slices", 13u, 7u, 0u, false, 8u},
+             GcnLayeredCase{"cube viewing 1 of 2 cubes", 11u, 1u, 5u, false, 12u},
+             GcnLayeredCase{"2D array with DEPTH below LAST_ARRAY", 13u, 1u, 3u, false, 4u},
+             GcnLayeredCase{"padded 2D array viewing 3 of 5 slices", 13u, 4u, 2u, true, 8u}}) {
+        const auto geometry = DescribeSurface(gcnLayered(item.type, item.depth, item.lastArray, item.pow2Pad, 1u));
+        const auto check = [&](const char* what, std::uint64_t actual, std::uint64_t expected) {
+            if (actual != expected) gcnLayeredFailures += std::string("; ") + item.name + ": " + what + " is " + std::to_string(actual) + ", expected " + std::to_string(expected);
+        };
+        check("level 1 offset", geometry.mips[1].tiledOffset, item.allocatedSlices * 16384ull);
+        check("guest size", geometry.guestBytes, item.allocatedSlices * (16384ull + 4096ull));
+        check("layer count", geometry.layers, item.lastArray + 1u);
+    }
+    const auto gcnSingleLevel = DescribeSurface(gcnLayered(13u, 7u, 3u, false, 0u));
+    if (gcnSingleLevel.guestBytes != 4u * 16384u) gcnLayeredFailures += "; single-level 2D array viewing 4 of 8 slices: guest size is " + std::to_string(gcnSingleLevel.guestBytes) + ", expected 65536";
+    if (!SameSurfaceLayout(gcnLayered(9u, 0u, 0u, false, 1u), gcnLayered(13u, 0u, 0u, false, 1u))) gcnLayeredFailures += "; a two-level 2D T# and the same surface as a one-slice 2D array have different layouts";
+    Require(gcnLayeredFailures.empty(), "PS4 layered T# layout" + gcnLayeredFailures);
     RunRememberedRejectionTests();
     RunUnmappedArrayViewTests();
 }
