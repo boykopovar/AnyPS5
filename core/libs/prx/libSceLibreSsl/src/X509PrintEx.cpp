@@ -366,10 +366,14 @@ private:
     LibreSsl::Bio bio_{};
 };
 
-bool WriteObject(LibreSsl::Bio* bio, const LibreSslAsn1Object* object) {
+bool WriteObject(LibreSsl::Bio* bio, const LibreSslAsn1Object* object,
+    int (APS5_VABI* writeObject)(LibreSsl::Bio*, const LibreSslAsn1Object*) = nullptr) {
     if (!bio) return false;
     StrictWriteBio proxy(bio);
-    return i2a_ASN1_OBJECT_nid_postfix(proxy.Get(), object) > 0 && !proxy.WriteFailed();
+    const int written = writeObject
+        ? writeObject(proxy.Get(), object)
+        : i2a_ASN1_OBJECT_nid_postfix(proxy.Get(), object);
+    return written > 0 && !proxy.WriteFailed();
 }
 
 bool WriteTime(LibreSsl::Bio* bio, const Asn1String* time) {
@@ -745,7 +749,8 @@ bool PrintPublicKey(LibreSsl::Bio* bio, const void* guestKey) {
     NotImplemented_nid_no_patch("X509_print_ex: unsupported public key algorithm");
 }
 
-bool PrintExtensions(LibreSsl::Bio* bio, const void* guestExtensions, std::uint64_t certFlags) {
+bool PrintExtensions(LibreSsl::Bio* bio, const void* guestExtensions, std::uint64_t certFlags,
+    int (APS5_VABI* writeObject)(LibreSsl::Bio*, const LibreSslAsn1Object*)) {
     if (!guestExtensions) return true;
     const LibreSslStack stack = CopyIn(static_cast<const LibreSslStack*>(guestExtensions), __func__);
     if (stack.num < 0 || stack.numAlloc < 0 || stack.num > stack.numAlloc)
@@ -775,7 +780,7 @@ bool PrintExtensions(LibreSsl::Bio* bio, const void* guestExtensions, std::uint6
         }
         X509Extension hostExt{objPtr, ext.critical, 0, valPtr};
         if (!WriteIndent(bio, 12)) return false;
-        if (!WriteObject(bio, objPtr)) return false;
+        if (!WriteObject(bio, objPtr, writeObject)) return false;
         if (!WriteBytes(bio, ext.critical > 0 ? ": critical\n" : ": \n")) return false;
         const int extResult = X509V3_EXT_print_nid_postfix(proxy.Get(), &hostExt, certFlags, 16);
         if (proxy.WriteFailed()) return false;
@@ -815,8 +820,9 @@ bool PrintNameSection(LibreSsl::Bio* bio, const void* guestName, std::string_vie
 
 extern "C" {
 
-int APS5_VABI X509_print_ex_nid_postfix(LibreSsl::Bio* bio, const LibreSslX509* certificate,
-    std::uint64_t nameFlags, std::uint64_t certFlags) {
+int APS5_VABI LibreSslX509PrintEx_nid_no_patch(LibreSsl::Bio* bio, const LibreSslX509* certificate,
+    std::uint64_t nameFlags, std::uint64_t certFlags,
+    int (APS5_VABI* writeObject)(LibreSsl::Bio*, const LibreSslAsn1Object*)) {
     if (!bio) return 0;
     if (!certificate) throw std::invalid_argument("X509_print_ex: null certificate");
     const LibreSslX509 cert = CopyIn(certificate, __func__);
@@ -857,13 +863,18 @@ int APS5_VABI X509_print_ex_nid_postfix(LibreSsl::Bio* bio, const LibreSslX509* 
         if (!PrintPublicKey(bio, info.key)) return 0;
     }
     if (!(certFlags & X509FlagNoExtensions)) {
-        if (!PrintExtensions(bio, info.extensions, certFlags)) return 0;
+        if (!PrintExtensions(bio, info.extensions, certFlags, writeObject)) return 0;
     }
     if (!(certFlags & X509FlagNoSigDump)) {
         if (!PrintSignature(bio, cert.signatureAlgorithm, cert.signature)) return 0;
     }
     static_cast<void>(X509FlagNoAux);
     return 1;
+}
+
+int APS5_VABI X509_print_ex_nid_postfix(LibreSsl::Bio* bio, const LibreSslX509* certificate,
+    std::uint64_t nameFlags, std::uint64_t certFlags) {
+    return LibreSslX509PrintEx_nid_no_patch(bio, certificate, nameFlags, certFlags, nullptr);
 }
 
 }

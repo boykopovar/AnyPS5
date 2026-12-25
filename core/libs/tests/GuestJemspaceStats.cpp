@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 
 
 namespace {
@@ -77,8 +79,35 @@ void CheckOverlap() {
 
 }
 
+void CheckUnwritableOutput() {
+    auto space = MakeSpace();
+    bool thrown = false;
+    try {
+        sceJemspaceGetStats(space.data(), reinterpret_cast<void*>(std::uintptr_t{0x10}));
+    } catch (const std::runtime_error& error) {
+        thrown = std::string(error.what()).starts_with("sceJemspaceGetStats");
+    }
+    Require(thrown, "An unwritable statistics output must fault instead of crashing the host");
+}
+
+void CheckUnreadableContext() {
+    std::array<std::byte, 42> output;
+    output.fill(std::byte{0x5a});
+    bool thrown = false;
+    try {
+        sceJemspaceGetStats(reinterpret_cast<const void*>(std::uintptr_t{0x10}), output.data() + 1);
+    } catch (const std::runtime_error& error) {
+        thrown = std::string(error.what()).starts_with("sceJemspaceGetStats");
+    }
+    Require(thrown, "An unreadable statistics context must fault instead of crashing the host");
+    Require(output.front() == std::byte{0x5a} && output[1] == std::byte{0x5a} && output.back() == std::byte{0x5a},
+            "An unreadable context must leave the statistics output unchanged");
+}
+
 int main() {
     CheckCopy();
+    CheckUnwritableOutput();
+    CheckUnreadableContext();
     CheckNulls();
     CheckOverlap();
 }

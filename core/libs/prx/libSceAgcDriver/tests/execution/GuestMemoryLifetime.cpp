@@ -29,6 +29,10 @@ void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+struct ImportRefused : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 std::uint64_t Address(const void* pointer) {
     return reinterpret_cast<std::uintptr_t>(pointer);
 }
@@ -60,7 +64,7 @@ void CheckPattern(const void* pointer, std::size_t bytes = FillBytes) {
 
 void Fill(AgcDriver::VulkanDevice& device, void* pointer, std::size_t bytes = FillBytes) {
     std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
-    Require(device.FillBuffer(Address(pointer), bytes, Pattern), "Vulkan device did not import the guest allocation");
+    if (!device.FillBuffer(Address(pointer), bytes, Pattern)) throw ImportRefused("Vulkan device did not import the guest allocation");
     Require(Imported(device, pointer, bytes), "GPU fill did not create a host import");
 }
 
@@ -256,6 +260,10 @@ int main(int argc, char** argv) {
         device.reset();
         std::puts("guest memory host import lifetime passed");
         return 0;
+    } catch (const ImportRefused& error) {
+        if (GuestMemoryLifetimeLacksDmaBuf()) return VulkanTestSkipped;
+        std::fprintf(stderr, "guest memory host import lifetime: %s\n", error.what());
+        return 1;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "guest memory host import lifetime: %s\n", error.what());
         return 1;

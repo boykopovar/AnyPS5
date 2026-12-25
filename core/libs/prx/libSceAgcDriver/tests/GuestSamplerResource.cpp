@@ -656,7 +656,7 @@ void RunGuestSamplerResourceTests() {
     result = DecodeSamplerResource(pack(nearest));
     Require(result.magFilter == VK_FILTER_NEAREST && result.minFilter == VK_FILTER_NEAREST, "filter 0 must decode to nearest");
     Require(result.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST, "mip filter 0 must decode to nearest mipmap mode");
-    Require(result.minLod == 0.0f && result.maxLod == 1.0f / 256.0f, "disabled mip filtering must hold the level at the base while its LOD range still reaches minification");
+    Require(result.minLod == 0.0f && result.maxLod == 0.25f, "disabled mip filtering must hold the level at the base while its LOD range still reaches minification");
     Fields nearestHeld = nearest;
     nearestHeld.maxLodRaw = 0;
     result = DecodeSamplerResource(pack(nearestHeld));
@@ -665,12 +665,12 @@ void RunGuestSamplerResourceTests() {
     nearestMinified.xyMinFilter = 1;
     nearestMinified.minLodRaw = 0x200;
     result = DecodeSamplerResource(pack(nearestMinified));
-    Require(result.magFilter == VK_FILTER_NEAREST && result.minFilter == VK_FILTER_LINEAR && result.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST && result.minLod == 1.0f / 256.0f && result.maxLod == 1.0f / 256.0f, "disabled mip filtering with a MIN_LOD above 0 must stay minified at the base level");
+    Require(result.magFilter == VK_FILTER_NEAREST && result.minFilter == VK_FILTER_LINEAR && result.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST && result.minLod == 0.25f && result.maxLod == 0.25f, "disabled mip filtering with a MIN_LOD above 0 must stay minified at the base level");
     Fields nearestInverted = nearest;
     nearestInverted.minLodRaw = 0x200;
     nearestInverted.maxLodRaw = 0x100;
     result = DecodeSamplerResource(pack(nearestInverted));
-    Require(result.minLod == 0.0f && result.maxLod == 0.0f, "disabled mip filtering with MIN_LOD past MAX_LOD must keep a zero LOD range");
+    Require(result.minLod == 0.25f && result.maxLod == 0.25f, "disabled mip filtering with MIN_LOD past MAX_LOD must stay minified at the base level");
 
     Fields addressModes = base;
     addressModes.clampX = 0;
@@ -689,13 +689,19 @@ void RunGuestSamplerResourceTests() {
     result = DecodeSamplerResource(pack(aniso));
     Require(result.anisotropyEnable, "anisotropic filter must enable anisotropy");
     Require(nearlyEqual(result.maxAnisotropy, 8.0f), "anisotropy ratio 3 must decode to 8x");
-    aniso.maxAnisoRatio = 5;
-    rejectFields(aniso, "unknown anisotropy ratio");
+    for (std::uint32_t ratio = 5; ratio < 8u; ++ratio) {
+        aniso.maxAnisoRatio = ratio;
+        result = DecodeSamplerResource(pack(aniso));
+        Require(result.anisotropyEnable && result.maxAnisotropy == 1.0f, "anisotropy ratios 5 to 7 must decode to 1x");
+    }
 
-    Fields badLod = base;
-    badLod.minLodRaw = 100;
-    badLod.maxLodRaw = 50;
-    rejectFields(badLod, "minimum LOD past its maximum LOD");
+    Fields invertedLod = base;
+    invertedLod.minLodRaw = 100;
+    invertedLod.maxLodRaw = 50;
+    result = DecodeSamplerResource(pack(invertedLod));
+    Require(result.minLod == 100.0f / 256.0f && result.maxLod == 100.0f / 256.0f, "MIN_LOD past MAX_LOD must hold the LOD at MIN_LOD");
+    invertedLod.maxLodRaw = 0;
+    Require(!HoldsLodAtZero(pack(invertedLod)), "MIN_LOD past a zero MAX_LOD must not hold the LOD at 0");
 
     const std::array<std::uint32_t, 4> capturedSampler{0u, 0x00fff000u, 0x09000000u, 0u};
     const auto captured = DecodeSamplerResource(capturedSampler);
@@ -765,12 +771,18 @@ void RunGuestSamplerResourceTests() {
     unnormalizedMinLod.minLodRaw = 0x100;
     unnormalizedMinLod.maxLodRaw = 0x400;
     requireUnnormalized(DecodeSamplerResource(pack(unnormalizedMinLod), true), "unnormalized S# with a minimum LOD");
+    unnormalizedMinLod.maxLodRaw = 0x80;
+    rejectUnnormalized(unnormalizedMinLod, "minimum LOD past its maximum LOD");
 
     Fields unequalFilters = unnormalizedBase;
     unequalFilters.xyMinFilter = 0;
     const auto unequal = DecodeSamplerResource(pack(unequalFilters), true);
     requireUnnormalized(unequal, "unnormalized S# with different min and mag filters");
     Require(unequal.magFilter == VK_FILTER_LINEAR && unequal.minFilter == VK_FILTER_LINEAR, "unnormalized coordinates must use mag filter for both filters");
+    unequalFilters.minLodRaw = 1;
+    const auto minified = DecodeSamplerResource(pack(unequalFilters), true);
+    requireUnnormalized(minified, "unnormalized S# with different min and mag filters and a minimum LOD");
+    Require(minified.magFilter == VK_FILTER_NEAREST && minified.minFilter == VK_FILTER_NEAREST, "unnormalized coordinates with a minimum LOD above 0 must use min filter for both filters");
     Fields unnormalizedAniso = unnormalizedBase;
     unnormalizedAniso.xyMagFilter = 2;
     unnormalizedAniso.xyMinFilter = 2;

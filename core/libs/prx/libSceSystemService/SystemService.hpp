@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCESYSTEMSERVICE_SYSTEMSERVICE_HPP
 #define CORE_LIBS_PRX_LIBSCESYSTEMSERVICE_SYSTEMSERVICE_HPP
 
+#include <cerrno>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -51,8 +52,10 @@ constexpr int SYSTEM_SERVICE_PARAM_TIME_FORMAT_24HOUR = 1;
 constexpr int SYSTEM_SERVICE_PARAM_ENTER_BUTTON_ASSIGN_CROSS = 1;
 
 inline int SystemServiceHostLanguage() {
+    const int savedErrno = errno;
     static const int language = SystemServiceLocale::ResolveHostLanguage(
         SystemServiceLocale::HostLocales, [](const std::string& line) { std::fprintf(stderr, "%s\n", line.c_str()); });
+    errno = savedErrno;
     return language;
 }
 

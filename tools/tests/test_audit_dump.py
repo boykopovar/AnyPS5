@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import locale
 import os
 import subprocess
@@ -10,6 +11,7 @@ from pathlib import Path, PureWindowsPath
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import audit_dump
 import unwrap_self
 
@@ -261,6 +263,30 @@ class AuditDumpTests(unittest.TestCase):
                 self.assertEqual(command[1:3 + len(expected)], ["--registry", "--windows", *expected])
                 self.assertEqual(command.count("--to-intel"), len(expected))
 
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        self.module("sce_module/libc.prx")
+        self.module("lapy.elf", PAYLOAD)
+        work = self.root / "work"
+        commands, relink = self.refusing(work, "lapy.elf")
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        stream = os.fdopen(write_fd, "w", encoding="utf-8")
+        errors = io.StringIO()
+        try:
+            with mock.patch.object(subprocess, "run", side_effect=relink), \
+                    mock.patch.object(audit_dump.import_audit, "main", return_value=0), \
+                    mock.patch.object(sys, "stdout", stream), mock.patch.object(sys, "stderr", errors):
+                code = audit_dump.main([str(self.dump), "--relinker", str(self.relinker), "--libs", "libs", "--work", str(work)])
+            stream.close()
+            self.assertEqual(code, 0)
+            self.assertEqual(errors.getvalue(), "")
+        finally:
+            if not stream.closed:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
     def run_main(self, *arguments):
         errors = io.StringIO()
         printed = io.StringIO()
@@ -323,6 +349,71 @@ class AuditDumpTests(unittest.TestCase):
         output = work / "output"
         self.assertEqual(argv[:2], [str(output / "app.libc.prx.guest.prx.registry.json"), str(output / "app.registry.json")])
         self.assertEqual(argv[2:], ["--libs", "libs-a", "--libs", "libs-b", "--modules", str(work / "source" / "sce_module"), "--json", "report.json"])
+
+    def test_linux_converted_dependencies(self):
+        from test_import_audit import build_sectionless_elf, exporting, write_registry
+
+        libs, source, report = self.root / "libs", self.root / "src", self.root / "audit.json"
+        libs.mkdir()
+        source.mkdir()
+        (libs / "host.prx").write_bytes(exporting("shared"))
+        self.module("sce_module/Game.prx", exporting("9E8ipSX3c9g"))
+        self.module("Media/Plugins/plugin.prx", build_sectionless_elf([], ["Game.prx"]))
+        self.module("child.prx", build_sectionless_elf([], ["host.prx"]))
+
+        def relink(relinker, source, executable, *args):
+            output = executable.parent
+            write_registry(output / "app.registry.json", [])
+            write_registry(output / "app.plugin.prx.guest.prx.registry.json", [("shared", "Game.prx")])
+            write_registry(output / "app.child.prx.guest.prx.registry.json", [])
+            plugins = output / "app0/Media/Plugins"
+            plugins.mkdir(parents=True)
+            (output / "app0/Game.prx.guest.prx").write_bytes(exporting("9E8ipSX3c9g"))
+            (plugins / "plugin.prx.guest.prx").write_bytes(build_sectionless_elf([], needed))
+            (output / "app0/child.prx.guest.prx").write_bytes(build_sectionless_elf([], ["host.prx"]))
+            return subprocess.CompletedProcess([], 0)
+
+        for needed in (["$ORIGIN/../../child.prx.guest.prx"], []):
+            with self.subTest(needed=needed), mock.patch.object(audit_dump, "convert", side_effect=relink), \
+                    mock.patch.object(audit_dump.import_audit, "PRX", source):
+                code, err = self.run_main(self.dump, "--relinker", self.relinker, "--libs", libs, "--json", report)
+                self.assertEqual((code, err), (int(not needed), ""))
+                data = json.loads(report.read_text())
+                record, = data["imports"]
+                self.assertEqual((record["references"], record["providers"], record["symbol_mismatch"]),
+                                 (1, ["host.prx" if needed else "Game.prx"], not needed))
+                self.assertEqual([s["nid"] for s in data["stops"] if s["nid"]], [] if needed else ["shared"])
+
+    def test_windows_pairs_converted_exports_with_their_source_modules(self):
+        self.module("sce_module/skipped.prx")
+        self.module("Media/Plugins/skipped.prx")
+        self.module("beside.prx")
+        self.module("Media/Plugins/first.prx")
+        self.module("Media/Plugins/second.prx")
+        work = self.root / "work"
+        output = work / "output"
+        app = output / "app0"
+
+        def relink(command, **options):
+            (output / "app.registry.json").write_text("[]")
+            for name in converted:
+                path = app / (name + ".guest.prx")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"MZ")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        for converted in (["beside.prx", "Media/Plugins/first.prx", "Media/Plugins/second.prx"], []):
+            with self.subTest(converted=converted), mock.patch.object(subprocess, "run", side_effect=relink), \
+                    mock.patch.object(audit_dump.import_audit, "main", return_value=1) as audit:
+                code, _ = self.run_main(self.dump, "--windows", "--relinker", self.relinker, "--libs", "libs", "--work", work)
+                self.assertEqual(code, 1)
+                argv = audit.call_args.args[0]
+                self.assertEqual(argv[:3], [str(output / "app.registry.json"), "--libs", "libs"])
+                directories = [Path(path) for path in argv[4::2]]
+                self.assertEqual(argv[3::2], ["--modules"] * (4 if converted else 0))
+                files = sorted(path.name for directory in directories for path in directory.iterdir() if path.is_file())
+                originals = [Path(name).name for name in converted]
+                self.assertEqual(files, sorted(originals + [name + ".guest.prx" for name in originals]))
 
     def refusing(self, work, name, diagnostic=REFUSAL):
         commands = []
@@ -1224,6 +1315,54 @@ class AuditDirectoriesTests(unittest.TestCase):
             with mock.patch.object(audit_dump.os, "link", side_effect=OSError("no links")):
                 audited = audit_dump.audit_directories([source], source)
             self.assertEqual((audited[0] / "a.prx").read_bytes(), b"a")
+
+
+class WriteStdoutTests(unittest.TestCase):
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = audit_dump.sys.stdout
+        try:
+            audit_dump.sys.stdout = None
+            audit_dump.write_stdout("output")
+        finally:
+            audit_dump.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = audit_dump.sys.stdout
+        try:
+            broken = BrokenPipe()
+            audit_dump.sys.stdout = broken
+            with mock.patch.object(audit_dump.os, "open", side_effect=OSError(24, "too many open files")):
+                audit_dump.write_stdout("output")
+            self.assertIsNot(audit_dump.sys.stdout, broken)
+            audit_dump.sys.stdout.flush()
+        finally:
+            audit_dump.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = audit_dump.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            audit_dump.sys.stdout = broken
+            with mock.patch.object(audit_dump.os, "open", return_value=devnull), \
+                    mock.patch.object(audit_dump.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                audit_dump.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(audit_dump.sys.stdout, broken)
+            audit_dump.sys.stdout.flush()
+        finally:
+            audit_dump.sys.stdout = original
 
 
 if __name__ == "__main__":

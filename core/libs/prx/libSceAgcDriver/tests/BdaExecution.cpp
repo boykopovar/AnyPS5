@@ -4,6 +4,7 @@
 #include "IntermediateRepresentation/IrMetadata/ShaderStage.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/shaders/StorePageGather_spv.h"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -116,57 +117,146 @@ private:
 
 }
 
-static void RunWrittenRangeDecodeTests() {
+void RunWrittenRangeDecodeTests() {
     namespace Abi = ShaderRecompiler::BdaAbi;
+    using Marks = std::vector<std::pair<std::uint64_t, std::size_t>>;
     std::vector<std::uint32_t> words(Abi::FaultBufferBytes / sizeof(std::uint32_t));
-    std::vector<std::pair<std::uint64_t, std::size_t>> marked;
-    const auto decode = [&] {
+    Marks marked;
+    const auto decode = [&](const Abi::Range& range) {
         marked.clear();
-        return Abi::ForEachWrittenRange(words.data(), [&](std::uint64_t address, std::size_t bytes) { marked.emplace_back(address, bytes); });
+        return Abi::ForEachWrittenRange(words.data(), words.size(), range, [&](std::uint64_t address, std::size_t bytes) { marked.emplace_back(address, bytes); });
     };
-    const auto claim = [&](std::uint32_t index, std::uint32_t slot, std::uint64_t address, std::uint32_t mask) {
-        words[Abi::WrittenListWord + index] = slot;
-        words[Abi::WrittenSlotsWord + 2 * slot] = Abi::WrittenChunkKey(address);
-        words[Abi::WrittenSlotsWord + 2 * slot + 1] = mask;
-        words[Abi::WrittenCountWord] = std::max(words[Abi::WrittenCountWord], index + 1);
+    const auto set = [&](const Abi::Range& range, std::uint64_t granule) {
+        const auto block = Abi::DecodeWrittenBlock(range);
+        const auto bit = block.bit + granule;
+        words[block.word + bit / 32u] |= 1u << (bit % 32u);
     };
     constexpr std::uint64_t page = std::uint64_t{1} << Abi::WrittenPageShift;
-    Require(decode() && marked.empty(), "an empty written-page record marked pages");
     constexpr std::uint64_t top = 0x7ffffffe0000ULL;
-    claim(0, 5, top, 0b1011u);
-    Require(decode() && marked == std::vector<std::pair<std::uint64_t, std::size_t>>{{top, 2 * page}, {top + 3 * page, page}}, "written pages near the top of the address space were not decoded as written");
+    Abi::Range fine{top, top + 64 * page, 0x1000, Abi::Read | Abi::Write, 0};
+    Require(Abi::AssignWrittenBlocks(&fine, 1) && fine.written == Abi::WrittenPoolWord && Abi::DecodeWrittenBlock(fine).bit == 0, "a small writable range was not given 4 KiB granules at the start of the pool");
+    Require(decode(fine) && marked.empty(), "an empty written-page block marked pages");
+    set(fine, 0);
+    set(fine, 1);
+    set(fine, 3);
+    set(fine, 63);
+    Require(decode(fine) && marked == Marks{{top, 2 * page}, {top + 3 * page, page}, {top + 63 * page, page}}, "written pages near the top of the address space were not decoded exactly");
     std::fill(words.begin(), words.end(), 0u);
-    constexpr std::uint64_t high = 0x200000001000ULL;
-    claim(0, Abi::WrittenPageSlots - 1, high, 1u << ((high >> Abi::WrittenPageShift) & (Abi::WrittenChunkPages - 1u)));
-    Require(decode() && marked == std::vector<std::pair<std::uint64_t, std::size_t>>{{high, page}}, "a written page above 16 TiB was decoded at another address");
+    Abi::Range ragged{top + 0x800, top + 4 * page + 0x10, 0x1000, Abi::Write, 0};
+    Require(Abi::AssignWrittenBlocks(&ragged, 1), "an unaligned writable range was not assigned");
+    words[Abi::DecodeWrittenBlock(ragged).word] = 0xffffffffu;
+    Require(decode(ragged) && marked == Marks{{top + 0x800, 4 * page + 0x10 - 0x800}}, "granules past an unaligned range were marked, or its ends were not clipped");
     std::fill(words.begin(), words.end(), 0u);
-    constexpr std::uint64_t chunk = 0x3e0000000ULL;
-    claim(0, 7, chunk, 0xffffffffu);
-    claim(1, 8, chunk + (std::uint64_t{1} << Abi::WrittenChunkShift), 1u);
-    claim(2, 9, chunk - (std::uint64_t{1} << Abi::WrittenChunkShift), 0x80000000u);
-    Require(decode() && marked == std::vector<std::pair<std::uint64_t, std::size_t>>{{chunk, 32 * page}, {chunk + 32 * page, page}, {chunk - page, page}}, "whole, first-page and last-page chunks were not decoded exactly");
-    words[Abi::WrittenListWord + 1] = Abi::WrittenPageSlots;
-    Require(!decode(), "a claim outside the slots was accepted");
+    Abi::Range readOnly{top, top + page, 0x1000, Abi::Read, 0};
+    Require(Abi::AssignWrittenBlocks(&readOnly, 1) && readOnly.written == 0 && decode(readOnly) && marked.empty(), "a read-only range was given a written-page block");
+    auto bad = fine;
+    bad.written = Abi::SrtGuardWord;
+    Require(!decode(bad), "a block over the SRT guard word was accepted");
+    bad.written = Abi::WrittenDirtyWord;
+    Require(!decode(bad), "a block over the dirty word was accepted");
+    bad.written = static_cast<std::uint32_t>(words.size() - 1);
+    Require(!decode(bad), "a block crossing the descriptor boundary was accepted");
+    Abi::Range overflow{0, ~std::uint64_t{0}, 0x1000, Abi::Write, 0};
+    Require(!Abi::AssignWrittenBlocks(&overflow, 1), "an unrepresentable written-page buffer size wrapped");
+
+    std::vector<Abi::Range> mixed;
+    for (std::uint64_t index = 0; index < 64; ++index) mixed.push_back({0x100000000ULL + index * 0x100000ULL, 0x100000000ULL + index * 0x100000ULL + 0x40000ULL, 0x1000, Abi::Read | Abi::Write, 0});
+    mixed.push_back({0x10000000000ULL, 0x20000000000ULL, 0x1000, Abi::Read | Abi::Write, 0});
+    mixed.push_back({0x30000000000ULL, 0x30000001000ULL, 0x1000, Abi::Read, 0});
+    Abi::WrittenAssignment used{};
+    Require(Abi::AssignWrittenBlocks(mixed.data(), mixed.size(), &used), "64 small ranges and one 1 TiB range did not fit the pool");
+    Require(used.writable == 65 && used.words == (1u << 23) + 128u && used.largestPages == (std::uint64_t{1} << 28) && mixed.back().written == 0, "the pool assignment counts are wrong");
+    std::uint64_t next = 0;
+    for (const auto& range : mixed) {
+        if (range.written == 0) continue;
+        const auto block = Abi::DecodeWrittenBlock(range);
+        Require(std::uint64_t{block.word - Abi::WrittenPoolWord} * 32u + block.bit == next, "written-page blocks overlap or leave gaps");
+        next += Abi::WrittenPageCount(range);
+    }
+    Require((next + 31u) / 32u == used.words, "the 1 TiB range did not keep 4 KiB pages");
+    auto again = mixed;
+    Require(Abi::AssignWrittenBlocks(again.data(), again.size()) && std::equal(again.begin(), again.end(), mixed.begin(), [](const Abi::Range& left, const Abi::Range& right) { return left.written == right.written; }), "the pool assignment depends on more than the ranges");
+
     std::fill(words.begin(), words.end(), 0u);
-    words[Abi::WrittenCountWord] = 1;
-    Require(!decode(), "a claim of an empty slot was accepted");
-    words[Abi::WrittenCountWord] = Abi::WrittenPageSlots + 1;
-    Require(!decode(), "more claims than slots were accepted");
+    std::array<Abi::Range, 3> packed{{
+        {0x100000000ULL, 0x100000000ULL + 30 * page, 0x1000, Abi::Write, 0},
+        {0x100100000ULL, 0x100100000ULL + 4 * page, 0x1000, Abi::Write, 0},
+        {0x100200000ULL, 0x100200000ULL + page, 0x1000, Abi::Write, 0},
+    }};
+    Require(Abi::AssignWrittenBlocks(packed.data(), packed.size(), &used) && used.words == 2, "three small ranges were not packed into two pool words");
+    const auto straddling = Abi::DecodeWrittenBlock(packed[1]);
+    Require(straddling.word == Abi::WrittenPoolWord && straddling.bit == 30 && Abi::DecodeWrittenBlock(packed[2]).bit == 2, "a range was not packed after the previous range's last granule");
+    set(packed[1], 1);
+    set(packed[1], 2);
+    Require(decode(packed[1]) && marked == Marks{{packed[1].begin + page, 2 * page}}, "granules across a pool word boundary were not decoded");
+    Require(decode(packed[0]) && marked.empty() && decode(packed[2]) && marked.empty(), "a neighbour's granules marked a range packed in the same pool word");
+    set(packed[0], 29);
+    set(packed[2], 0);
+    Require(decode(packed[0]) && marked == Marks{{packed[0].begin + 29 * page, page}} && decode(packed[2]) && marked == Marks{{packed[2].begin, page}}, "the granules next to a packed range were not its own");
+
+    std::vector<Abi::Range> many;
+    for (std::uint64_t index = 0; index <= Abi::WrittenPoolWords; ++index) many.push_back({0x100000000ULL + index * 0x10000ULL, 0x100000000ULL + index * 0x10000ULL + 0x8000ULL, 0x1000, Abi::Write, 0});
+    Require(Abi::AssignWrittenBlocks(many.data(), many.size(), &used) && used.writable == Abi::WrittenPoolWords + 1, "more writable ranges than pool words did not keep 4 KiB granules");
+    many.clear();
+    for (std::uint64_t index = 0; index < Abi::WrittenPoolBits; ++index) many.push_back({0x100000000ULL + index * 0x2000ULL, 0x100000000ULL + index * 0x2000ULL + 0x1000ULL, 0x1000, Abi::Write, 0});
+    Require(Abi::AssignWrittenBlocks(many.data(), many.size(), &used) && used.words == Abi::WrittenPoolWords, "one granule per writable range did not fill the pool exactly");
+    many.push_back({0x900000000ULL, 0x900001000ULL, 0x1000, Abi::Write, 0});
+    many.push_back({0x900002000ULL, 0x900003000ULL, 0x1000, Abi::Read, 0});
+    many.push_back({0x900004000ULL, 0x900005000ULL, 0x1000, Abi::Write, 0});
+    Require(Abi::AssignWrittenBlocks(many.data(), many.size(), &used), "more writable ranges than pool bits were refused");
+    Require(used.writable == Abi::WrittenPoolBits + 2 && used.words == Abi::WrittenPoolWords + 1, "the pool did not grow by one word");
+    Require(many[many.size() - 2].written == 0, "a read-only range received a written-page bit");
+    Require(!decode(many.back()), "a record with the old capacity accepted the last range");
+    words.assign(Abi::WrittenBufferBytes(used.words) / sizeof(std::uint32_t), 0u);
+    set(many.back(), 0);
+    for (const auto& range : many) {
+        Require(decode(range), "invalid extended written-page block");
+        if (&range == &many.back()) Require(marked == Marks{{range.begin, page}}, "the last page was not marked");
+        else Require(marked.empty(), "a page in another range was marked");
+    }
+
+    std::vector<Abi::Range> aliases;
+    constexpr auto period = Abi::WrittenPageMapBits * page;
+    for (std::uint64_t i = 0; i < 11600; ++i) {
+        const auto address = i == 0 ? top - period : top + (i - 1) * 32 * page;
+        aliases.push_back({address, address + 32 * page, 0x1000, Abi::Write, 0});
+    }
+    Require(Abi::AssignWrittenBlocks(aliases.data(), aliases.size(), &used) && used.words == aliases.size(), "a dense table lost page precision");
+    words.assign(Abi::WrittenBufferBytes(used.words) / sizeof(std::uint32_t), 0u);
+    set(aliases[0], 0);
+    set(aliases[1], 1);
+    const auto setPage = [&](std::uint64_t address) { words[Abi::WrittenPageMapWordOf(address >> Abi::WrittenPageShift)] |= Abi::WrittenPageMapMaskOf(address >> Abi::WrittenPageShift); };
+    setPage(aliases[0].begin);
+    setPage(aliases[1].begin + page);
+    Require(decode(aliases[0]) && marked == Marks{{aliases[0].begin, page}}, "the first range included a page-map alias");
+    Require(decode(aliases[1]) && marked == Marks{{aliases[1].begin + page, page}}, "the second range included a page-map alias");
+
+    constexpr std::uint64_t lastByte = ~std::uint64_t{0};
+    std::fill(words.begin(), words.end(), 0u);
+    Abi::Range last{lastByte - 7, lastByte, 0x1000, Abi::Write, Abi::WrittenPoolWord};
+    words[Abi::WrittenPoolWord] = 1u;
+    setPage(lastByte - 7);
+    Require(decode(last) && marked == Marks{{lastByte - 7, 7}}, "a store on the last addressable page was not marked as the range's last seven bytes");
+    std::fill(words.begin(), words.end(), 0u);
+    const auto lastByteGiB = lastByte - (std::uint64_t{1} << 30) + 1;
+    Abi::Range lastWide{lastByteGiB, lastByte, 0x1000, Abi::Write, Abi::WrittenPoolWord};
+    set(lastWide, Abi::WrittenPageCount(lastWide) - 1);
+    Require(decode(lastWide) && marked.size() == 1 && marked.back() == std::pair<std::uint64_t, std::size_t>{lastByte & ~(page - 1), page - 1}, "the last page was not clipped at the range end");
 }
 
 static void RunBdaDwordWriteTests(const Context& context) {
-    RunWrittenRangeDecodeTests();
     namespace Abi = ShaderRecompiler::BdaAbi;
     constexpr std::uint64_t guest = 0x7fff12340f80ULL;
     constexpr std::size_t firstBytes = 160;
     Buffer first(context, firstBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
     Buffer second(context, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
     Buffer readOnly(context, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
-    const std::array<Abi::Range, 3> ranges{{
+    std::array<Abi::Range, 3> ranges{{
         {guest, guest + firstBytes, first.DeviceAddress(), Abi::Read | Abi::Write, 0},
         {guest + firstBytes, guest + firstBytes + 16, second.DeviceAddress(), Abi::Read | Abi::Write, 0},
         {guest + firstBytes + 16, guest + firstBytes + 32, readOnly.DeviceAddress(), Abi::Read, 0},
     }};
+    Require(Abi::AssignWrittenBlocks(ranges.data(), ranges.size()), "the dword-write ranges did not fit the written-page pool");
     Buffer table(context, sizeof(Abi::Header) + sizeof(ranges), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     Buffer fault(context, Abi::FaultBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     Buffer output(context, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
@@ -182,10 +272,12 @@ static void RunBdaDwordWriteTests(const Context& context) {
     const auto notedBytes = [&](std::uint64_t first, std::uint64_t last) {
         std::uint64_t covered = 0, total = 0;
         const auto* faultWords = reinterpret_cast<const std::uint32_t*>(fault.Bytes().data());
-        Require(Abi::ForEachWrittenRange(faultWords, [&](std::uint64_t begin, std::size_t bytes) {
-            total += bytes;
-            for (const auto address : {first, last}) covered += address >= begin && address < begin + bytes ? 1u : 0u;
-        }), "a BDA dword write left an invalid written-page record");
+        for (const auto& range : ranges) {
+            Require(Abi::ForEachWrittenPage(faultWords, Abi::FaultBufferBytes / sizeof(std::uint32_t), range, [&](std::uint64_t begin, std::size_t bytes) {
+                total += bytes;
+                for (const auto address : {first, last}) covered += address >= begin && address < begin + bytes ? 1u : 0u;
+            }, [](std::uint64_t, std::size_t) {}), "a BDA dword write left an invalid written-page record");
+        }
         return std::pair{covered, total};
     };
     const auto write = [&](std::uint64_t address, std::uint32_t dwords, std::uint32_t storedBytes, Abi::FaultReason reason, std::uint32_t groups = 1) {
@@ -211,15 +303,22 @@ static void RunBdaDwordWriteTests(const Context& context) {
             Require(report.state == Abi::FaultState::Ready && report.reason == reason && report.instruction == 0x1234, "a BDA dword write did not publish its fault");
         }
         const auto [covered, total] = notedBytes(address, address + (storedBytes != 0 ? storedBytes - 1u : 0u));
+        std::uint32_t dirty = 0;
+        std::memcpy(&dirty, fault.Bytes().data() + Abi::WrittenDirtyWord * sizeof(std::uint32_t), sizeof(dirty));
         if (storedBytes == 0) {
-            Require(total == 0, "a BDA dword write that stored nothing noted pages");
+            Require(total == 0 && dirty == 0, "a BDA dword write that stored nothing noted pages");
         } else {
-            const auto pages = ((address + storedBytes - 1u) >> Abi::WrittenPageShift) - (address >> Abi::WrittenPageShift) + 1u;
-            Require(covered == 2 && total == pages << Abi::WrittenPageShift, "a BDA dword write did not note exactly its written pages");
-            const auto chunks = ((address + storedBytes - 1u) >> Abi::WrittenChunkShift) - (address >> Abi::WrittenChunkShift) + 1u;
-            std::uint32_t claims = 0;
-            std::memcpy(&claims, fault.Bytes().data() + Abi::WrittenCountWord * sizeof(std::uint32_t), sizeof(claims));
-            Require(claims == chunks, "a BDA dword write claimed a written-page slot more than once per chunk");
+            std::uint64_t expected = 0;
+            for (const auto& range : ranges) {
+                if (range.written == 0) continue;
+                const auto low = std::max(range.begin, address);
+                const auto high = std::min(range.end, address + storedBytes);
+                if (low >= high) continue;
+                const auto pageLow = std::max(range.begin, low & ~((std::uint64_t{1} << Abi::WrittenPageShift) - 1u));
+                const auto pageHigh = std::min(range.end, ((high - 1u) | ((std::uint64_t{1} << Abi::WrittenPageShift) - 1u)) + 1u);
+                expected += pageHigh - pageLow;
+            }
+            Require(covered == 2 && total == expected && dirty == 1, "a BDA dword write did not note exactly its written pages");
         }
     };
     write(guest + 16, 4, 16, static_cast<Abi::FaultReason>(0));
@@ -553,6 +652,78 @@ void RunBdaExecutionTests(const Context& context) {
     RunBdaAnchorTests(context);
 }
 
+static void RunBdaPackedStoreTests(const Context& context) {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    constexpr std::uint64_t page = std::uint64_t{1} << Abi::WrittenPageShift;
+    constexpr std::uint64_t firstBytes = std::uint64_t{8} << 20;
+    constexpr std::uint64_t secondBytes = std::uint64_t{4} << 20;
+    constexpr std::uint64_t firstGuest = 0x7f0000000000ULL;
+    constexpr std::uint64_t secondGuest = firstGuest + (Abi::WrittenPageMapBits << Abi::WrittenPageShift);
+    Buffer first(context, firstBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    Buffer second(context, secondBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    Buffer table(context, sizeof(Abi::Header) + 2 * sizeof(Abi::Range), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buffer fault(context, Abi::FaultBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buffer output(context, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    std::array<Abi::Range, 2> ranges{{
+        {firstGuest, firstGuest + firstBytes, first.DeviceAddress(), Abi::Read | Abi::Write, 0},
+        {secondGuest, secondGuest + secondBytes, second.DeviceAddress(), Abi::Read | Abi::Write, 0},
+    }};
+    Require(Abi::AssignWrittenBlocks(ranges.data(), ranges.size()), "the packed store ranges did not fit");
+    const Abi::Header header{Abi::Version, 2, sizeof(Abi::Range), 0};
+    std::memcpy(table.Bytes().data(), &header, sizeof(header));
+    std::memcpy(table.Bytes().data() + sizeof(header), ranges.data(), sizeof(ranges));
+    constexpr std::uint64_t wide = std::uint64_t{1} << 63;
+    const std::array<std::uint32_t, 4> values{0x11223344u, 0x55667788u, 0x99aabbccu, 0xddeeff00u};
+    const auto check = [&](const std::string& name, const std::vector<std::uint64_t>& addresses) {
+        std::memset(fault.Bytes().data(), 0, fault.Bytes().size());
+        std::set<std::uint64_t> stored;
+        for (const auto entry : addresses) {
+            const auto address = entry & ~wide;
+            const auto bytes = (entry & wide) != 0 ? 16u : 4u;
+            Pipeline pipeline(context, (entry & wide) != 0 ? MakeBdaDwordWriteTestShader(address, 4, values.data()) : MakeBdaStoreTestShader(address, 0xa1b2c3d4u, 32, false), {&table, &fault, &output});
+            pipeline.Run(1);
+            for (auto at = address; at < address + bytes; ++at) stored.insert(at >> Abi::WrittenPageShift);
+        }
+        Abi::Fault report{};
+        std::memcpy(&report, fault.Bytes().data(), sizeof(report));
+        Require(report.state == Abi::FaultState::Empty, "BDA packed store " + name + ": a mapped store published a fault");
+        std::vector<std::uint32_t> words(Abi::FaultBufferBytes / sizeof(std::uint32_t));
+        std::memcpy(words.data(), fault.Bytes().data(), words.size() * sizeof(std::uint32_t));
+        std::set<std::uint64_t> marked;
+        std::set<std::uint64_t> granted;
+        for (const auto& range : ranges) {
+            Require(Abi::ForEachWrittenPage(words.data(), words.size(), range, [&](std::uint64_t address, std::size_t bytes) {
+                for (auto at = address >> Abi::WrittenPageShift; at <= (address + bytes - 1u) >> Abi::WrittenPageShift; ++at) marked.insert(at);
+            }, [&](std::uint64_t address, std::size_t bytes) {
+                for (auto at = address >> Abi::WrittenPageShift; at <= (address + bytes - 1u) >> Abi::WrittenPageShift; ++at) granted.insert(at);
+            }), "BDA packed store " + name + ": invalid written-page record");
+        }
+        Require(granted == stored && marked == stored, "BDA packed store " + name + ": recorded pages differ from stored pages");
+        return std::vector<std::uint64_t>(marked.begin(), marked.end());
+    };
+    const auto pageOf = [](std::uint64_t address) { return address >> Abi::WrittenPageShift; };
+
+    const auto exact = check("scattered", {firstGuest, firstGuest + page + 8, firstGuest + 37 * page, firstGuest + 511 * page + 4,
+        firstGuest + 101 * page - 2, firstGuest + 1029 * page + 100, firstGuest + firstBytes - 4, wide | (firstGuest + 512 * page - 8)});
+    Require(exact == std::vector<std::uint64_t>{pageOf(firstGuest), pageOf(firstGuest) + 1, pageOf(firstGuest) + 37, pageOf(firstGuest) + 100, pageOf(firstGuest) + 101,
+        pageOf(firstGuest) + 511, pageOf(firstGuest) + 512, pageOf(firstGuest) + 1029, pageOf(firstGuest + firstBytes) - 1}, "BDA packed store scattered: the marked pages are not exactly the stored pages");
+
+    const auto alias = check("alias", {firstGuest + 3 * page, secondGuest + 5 * page});
+    Require(alias == std::vector<std::uint64_t>{pageOf(firstGuest) + 3, pageOf(secondGuest) + 5}, "BDA packed store alias: a store marked an alias in another range");
+
+    std::vector<std::uint64_t> addresses;
+    std::uint64_t state = 0x9e3779b97f4a7c15ULL;
+    for (int index = 0; index < 48; ++index) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        const bool inSecond = (state >> 63) != 0;
+        const auto span = inSecond ? secondBytes : firstBytes;
+        const auto offset = ((state >> 20) % (span / 4)) * 4;
+        addresses.push_back((inSecond ? secondGuest : firstGuest) + offset);
+        if (index % 8 == 0) addresses.push_back((inSecond ? firstGuest : secondGuest) + (offset % (inSecond ? firstBytes : secondBytes)));
+    }
+    check("random", addresses);
+}
+
 static void RunBdaStorePageTests(const Context& context) {
     namespace Abi = ShaderRecompiler::BdaAbi;
     constexpr std::uint32_t slots = 64;
@@ -561,10 +732,11 @@ static void RunBdaStorePageTests(const Context& context) {
     Buffer unbound(context, 2 * page, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
     Buffer masked(context, page, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
     Buffer pool(context, Abi::StorePagePoolBytes(slots), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
-    const std::array<Abi::Range, 2> ranges{{
+    std::array<Abi::Range, 2> ranges{{
         {guest, guest + 2 * page, unbound.DeviceAddress(), Abi::Read | Abi::Write | Abi::Spill, 0},
         {guest + 2 * page, guest + 3 * page, masked.DeviceAddress(), Abi::Read | Abi::Write | Abi::Masked, 0},
     }};
+    Require(Abi::AssignWrittenBlocks(ranges.data(), ranges.size()), "the store page test ranges did not get written-page blocks");
     Buffer table(context, sizeof(Abi::Header) + sizeof(ranges), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     Buffer fault(context, Abi::FaultBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     Buffer output(context, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
@@ -652,21 +824,170 @@ static void RunBdaStorePageTests(const Context& context) {
     Require(stored.state == Abi::FaultState::Empty && std::memcmp(masked.Bytes().data() + 0x18, values.data(), sizeof(values)) == 0, "a four-dword store into a copy-backed heap mirror did not reach its memory");
     const auto* wide = words(pool) + Abi::StoreMaskWord(slots, *slotOf(guest + 2 * page));
     Require(wide[0] == 0xff000000u && wide[1] == 0xffu && wide[2] == 0, "the store mask of a four-dword store across two mask words holds " + Hex(wide[0]) + " " + Hex(wide[1]));
+    const auto noWrites = [&] {
+        const auto* data = words(fault);
+        const auto zero = [](std::uint32_t word) { return word == 0; };
+        return data[Abi::WrittenDirtyWord] == 0 && std::all_of(data + Abi::WrittenPageMapWord, data + Abi::SrtGuardWord, zero)
+            && std::all_of(data + Abi::WrittenPoolWord, data + Abi::FaultBufferBytes / sizeof(std::uint32_t), zero);
+    };
     reset(true);
     const auto key = Abi::StorePageKey(guest, guest);
     for (std::uint32_t probe = 0; probe < Abi::StorePageProbes; ++probe) words(pool)[(Abi::StorePageHash(key, slots) + probe) & (slots - 1u)] = key + 1000u + probe;
     std::tie(stored, loaded) = run(MakeBdaStoreLoadTestShader(guest + 8, guest + 8, 0xa1b2c3d4u, 32));
     Require(stored.state == Abi::FaultState::Ready && stored.reason == Abi::FaultReason::StorePages && stored.address == guest + 8 && stored.bytes == 4, "a store finding no free store page did not fault");
     Require(words(fault)[Abi::StorePageOverflowWord] == 1, "a store finding no free store page did not mark the overflow");
+    Require(noWrites(), "a store refused for want of a store page was recorded as written");
     Require(untouched(unbound, std::byte{0x77}), "a refused store reached the unbound block's memory");
     reset(false);
     std::tie(stored, loaded) = run(MakeBdaStoreLoadTestShader(guest + 8, guest + 8, 0xa1b2c3d4u, 32));
     Require(stored.state == Abi::FaultState::Ready && stored.reason == Abi::FaultReason::StorePages, "a store into an unbound block without a store page table did not fault");
     Require(untouched(unbound, std::byte{0x77}), "a store without a store page table reached the unbound block's memory");
+    Require(noWrites(), "a store refused without a store page table was recorded as written");
+}
+
+static void RunStorePageGatherTests(const Context& context) {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    constexpr std::uint32_t slots = 64;
+    constexpr std::uint64_t page = Abi::StorePageBytes;
+    constexpr std::uint64_t guest = 0x7f4000000000ULL;
+    constexpr std::uint64_t alias = std::uint64_t{Abi::WrittenPageMapBits} << Abi::WrittenPageShift;
+    constexpr std::uint32_t shift = Abi::WrittenPageShift;
+    Buffer fault(context, Abi::FaultBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    Buffer pool(context, Abi::StorePagePoolBytes(slots), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    Buffer low(context, 4 * page, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    Buffer high(context, 4 * page, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    Buffer targets(context, 16 * sizeof(std::uint64_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    const auto written = Abi::WrittenPoolWord;
+    constexpr std::uint32_t offset = 31;
+    const std::array<std::uint64_t, 16> pieces{guest, guest + 4 * page, low.DeviceAddress(), guest, written, offset, 0, 0, guest + alias, guest + alias + 4 * page, high.DeviceAddress(), guest, written, offset, 0, 0};
+    std::memcpy(targets.Bytes().data(), pieces.data(), sizeof(pieces));
+    struct Parameters {
+        VkDeviceAddress fault;
+        VkDeviceAddress pages;
+        VkDeviceAddress targets;
+        std::uint64_t base;
+        std::uint32_t count;
+        std::uint32_t slots;
+        std::uint32_t writtenDirtyWord;
+        std::uint32_t writtenPageMapWord;
+        std::uint32_t writtenPageMapWords;
+        std::uint32_t overflowWord;
+        std::uint32_t reserved;
+        std::uint32_t padding;
+    } parameters{fault.DeviceAddress(), pool.DeviceAddress(), targets.DeviceAddress(), guest, 2, slots, Abi::WrittenDirtyWord, Abi::WrittenPageMapWord, Abi::WrittenPageMapWords, Abi::StorePageOverflowWord, 0, 0};
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkShaderModule module = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    const auto release = [&] {
+        if (pipeline) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, pipeline, nullptr);
+        if (module) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, module, nullptr);
+        if (layout) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, layout, nullptr);
+    };
+    const auto words = [](Buffer& buffer) { return reinterpret_cast<std::uint32_t*>(buffer.Bytes().data()); };
+    const auto claimed = [&] {
+        std::set<std::uint64_t> pages;
+        for (std::uint32_t slot = 0; slot < slots; ++slot) {
+            const auto key = words(pool)[slot];
+            if (key != 0) pages.insert(guest + std::uint64_t{key - 1u} * page);
+        }
+        return pages;
+    };
+    try {
+        const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Parameters)};
+        VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        layoutInfo.pushConstantRangeCount = 1;
+        layoutInfo.pPushConstantRanges = &push;
+        Check(context.Function<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(context.device, &layoutInfo, nullptr, &layout), "vkCreatePipelineLayout");
+        VkShaderModuleCreateInfo moduleInfo{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        moduleInfo.codeSize = sizeof(STORE_PAGE_GATHER_SPV);
+        moduleInfo.pCode = reinterpret_cast<const std::uint32_t*>(STORE_PAGE_GATHER_SPV);
+        Check(context.Function<PFN_vkCreateShaderModule>("vkCreateShaderModule")(context.device, &moduleInfo, nullptr, &module), "vkCreateShaderModule");
+        VkComputePipelineCreateInfo pipelineInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pipelineInfo.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
+        pipelineInfo.layout = layout;
+        Check(context.Function<PFN_vkCreateComputePipelines>("vkCreateComputePipelines")(context.device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline), "vkCreateComputePipelines");
+        const auto run = [&](bool aliasGranule) {
+            std::memset(fault.Bytes().data(), 0, fault.Bytes().size());
+            std::memset(pool.Bytes().data(), 0, pool.Bytes().size());
+            std::memset(low.Bytes().data(), 0x11, low.Bytes().size());
+            std::memset(high.Bytes().data(), 0x22, high.Bytes().size());
+            auto* faultWords = words(fault);
+            faultWords[Abi::WrittenDirtyWord] = 1;
+            const auto stored = (guest + 2 * page) >> Abi::WrittenPageShift;
+            faultWords[Abi::WrittenPageMapWordOf(stored)] |= Abi::WrittenPageMapMaskOf(stored);
+            faultWords[written + (offset + 2u) / 32u] |= 1u << ((offset + 2u) % 32u);
+            if (aliasGranule) {
+                const auto granule = offset + (alias >> shift) + 2;
+                faultWords[Abi::WrittenPoolWord + granule / 32u] |= 1u << (granule % 32u);
+            }
+            CommandBatch batch(context);
+            const auto commands = batch.Handle();
+            VkMemoryBarrier upload{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+            context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &upload, 0, nullptr, 0, nullptr);
+            context.BindComputePipeline(commands, pipeline);
+            context.Function<PFN_vkCmdPushConstants>("vkCmdPushConstants")(commands, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(parameters), &parameters);
+            context.Function<PFN_vkCmdDispatch>("vkCmdDispatch")(commands, 64, 1, 1);
+            VkMemoryBarrier download{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+            context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &download, 0, nullptr, 0, nullptr);
+            batch.SubmitAndWait();
+            return claimed();
+        };
+        const auto alone = run(false);
+        Require(alone == std::set<std::uint64_t>{guest + 2 * page}, "the store page gather took a page-map alias 512 MiB away whose granule was not written (" + std::to_string(alone.size()) + " pages gathered)");
+        const auto both = run(true);
+        Require(both == std::set<std::uint64_t>{guest + 2 * page, guest + alias + 2 * page}, "the store page gather skipped a page whose granule and page-map bits were both set (" + std::to_string(both.size()) + " pages gathered)");
+    } catch (...) {
+        release();
+        throw;
+    }
+    release();
+}
+
+static void RunBdaExtendedStoreTests(const Context& context) {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    constexpr std::uint64_t base = 0x100000000ULL;
+    constexpr std::uint64_t stride = 0x10000ULL;
+    const auto count = Abi::WrittenPoolBits + 2u;
+    constexpr std::uint32_t pagesPerRange = 9;
+    Buffer target(context, pagesPerRange * Abi::StorePageBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    std::vector<Abi::Range> ranges;
+    ranges.reserve(count);
+    for (std::uint64_t index = 0; index < count; ++index) ranges.push_back({base + index * stride, base + index * stride + pagesPerRange * Abi::StorePageBytes, target.DeviceAddress(), Abi::Read | Abi::Write, 0});
+    Abi::WrittenAssignment used{};
+    Require(Abi::AssignWrittenBlocks(ranges.data(), ranges.size(), &used) && used.words == (count * pagesPerRange + 31) / 32, "the extended table did not grow");
+    const auto stored = ranges.back();
+    Require(stored.written > 0xffffu && Abi::DecodeWrittenBlock(stored).bit == pagesPerRange, "the last store must exercise a wide word index and a nonzero offset");
+    Buffer table(context, sizeof(Abi::Header) + ranges.size() * sizeof(Abi::Range), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buffer fault(context, Abi::WrittenBufferBytes(used.words), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buffer output(context, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    const Abi::Header header{Abi::Version, static_cast<std::uint32_t>(ranges.size()), sizeof(Abi::Range), 0};
+    std::memcpy(table.Bytes().data(), &header, sizeof(header));
+    std::memcpy(table.Bytes().data() + sizeof(header), ranges.data(), ranges.size() * sizeof(Abi::Range));
+    std::memset(fault.Bytes().data(), 0, fault.Bytes().size());
+    std::memset(output.Bytes().data(), 0, output.Bytes().size());
+    std::memset(target.Bytes().data(), 0xcd, target.Bytes().size());
+    Pipeline pipeline(context, MakeBdaStoreTestShader(stored.begin + 1u, 0xa1b2c3d4u, 8, false), {&table, &fault, &output});
+    pipeline.Run(1);
+    Require(target.Bytes()[1] == std::byte{0xd4} && target.Bytes()[0] == std::byte{0xcd} && target.Bytes()[2] == std::byte{0xcd}, "BDA store past the initial pool: the byte was not stored through the last range");
+    Abi::Fault report{};
+    std::memcpy(&report, fault.Bytes().data(), sizeof(report));
+    Require(report.state == Abi::FaultState::Empty, "BDA store past the initial pool: a mapped store published a fault");
+    std::vector<std::uint32_t> words(Abi::WrittenBufferBytes(used.words) / sizeof(std::uint32_t));
+    std::memcpy(words.data(), fault.Bytes().data(), words.size() * sizeof(std::uint32_t));
+    std::set<std::uint64_t> recorded;
+    std::set<std::uint64_t> granted;
+    for (const auto& range : ranges) {
+        Require(Abi::ForEachWrittenPage(words.data(), words.size(), range, [&](std::uint64_t address, std::size_t bytes) {
+            for (auto page = address >> Abi::WrittenPageShift; page <= (address + bytes - 1u) >> Abi::WrittenPageShift; ++page) recorded.insert(page);
+        }, [&](std::uint64_t address, std::size_t) { granted.insert(address); }), "BDA store past the initial pool: invalid written-page record");
+    }
+    Require(granted == std::set<std::uint64_t>{stored.begin}, "BDA store past the initial pool: another range was granted the store");
+    Require(recorded == std::set<std::uint64_t>{stored.begin >> Abi::WrittenPageShift}, "BDA store past the initial pool: the page map did not identify only the stored page (" + std::to_string(recorded.size()) + " pages)");
 }
 
 void RunBdaStoreExecutionTests(const Context& context) {
     RunBdaStorePageTests(context);
+    RunStorePageGatherTests(context);
     namespace Abi = ShaderRecompiler::BdaAbi;
     Buffer first(context, 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
     Buffer second(context, 3, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
@@ -682,8 +1003,10 @@ void RunBdaStoreExecutionTests(const Context& context) {
         const std::string label = std::string(runtime ? "BDA runtime write " : "BDA store ") + name + (coherent ? " coherent: " : ": ");
         std::memset(first.Bytes().data(), 0xcd, first.Bytes().size());
         std::memset(second.Bytes().data(), 0xcd, second.Bytes().size());
+        auto annotated = ranges;
+        Require(Abi::AssignWrittenBlocks(annotated.data(), annotated.size()), label + "ranges did not fit the written-page pool");
         std::memcpy(table.Bytes().data(), &header, sizeof(header));
-        std::memcpy(table.Bytes().data() + sizeof(header), ranges.data(), sizeof(ranges));
+        std::memcpy(table.Bytes().data() + sizeof(header), annotated.data(), sizeof(annotated));
         std::memset(fault.Bytes().data(), 0, fault.Bytes().size());
         std::memset(output.Bytes().data(), 0, output.Bytes().size());
         Pipeline pipeline(context, runtime ? MakeBdaWriteTestShader(address, 0xa1b2c3d4u, bits, coherent) : MakeBdaStoreTestShader(address, 0xa1b2c3d4u, bits, coherent), {&table, &fault, &output});
@@ -699,23 +1022,18 @@ void RunBdaStoreExecutionTests(const Context& context) {
         } else {
             Require(report.state == Abi::FaultState::Ready && report.reason == reason && report.address == faultAddress && report.bytes == faultBytes && report.stage == static_cast<std::uint32_t>(ShaderRecompiler::IrShaderStage::Compute) && report.instruction == 0x1234 && Abi::OtherFaults(report) == 1, label + "incorrect first fault metadata");
         }
-        std::array<std::uint32_t, Abi::FaultBufferBytes / sizeof(std::uint32_t)> words{};
-        std::memcpy(words.data(), fault.Bytes().data(), sizeof(words));
-        Require(words[Abi::WrittenOverflowWord] == 0, label + "written-page table overflowed");
+        std::vector<std::uint32_t> words(Abi::FaultBufferBytes / sizeof(std::uint32_t));
+        std::memcpy(words.data(), fault.Bytes().data(), words.size() * sizeof(std::uint32_t));
         std::set<std::uint64_t> recordedPages;
-        Require(Abi::ForEachWrittenRange(words.data(), [&](std::uint64_t address, std::size_t bytes) {
-            for (std::size_t offset = 0; offset < bytes; offset += std::size_t{1} << Abi::WrittenPageShift) {
-                Require(recordedPages.insert((address + offset) >> Abi::WrittenPageShift).second, label + "written-page table contains duplicate pages");
-            }
-        }), label + "invalid written-page record");
-        std::set<std::uint64_t> expectedPages;
-        std::set<std::uint32_t> expectedChunks;
-        for (const auto writtenAddress : writtenAddresses) {
-            expectedPages.insert(writtenAddress >> Abi::WrittenPageShift);
-            expectedChunks.insert(Abi::WrittenChunkKey(writtenAddress));
+        for (const auto& range : annotated) {
+            Require(Abi::ForEachWrittenPage(words.data(), words.size(), range, [&](std::uint64_t address, std::size_t bytes) {
+                for (auto page = address >> Abi::WrittenPageShift; page <= (address + bytes - 1u) >> Abi::WrittenPageShift; ++page) recordedPages.insert(page);
+            }, [](std::uint64_t, std::size_t) {}), label + "invalid written-page record");
         }
+        std::set<std::uint64_t> expectedPages;
+        for (const auto writtenAddress : writtenAddresses) expectedPages.insert(writtenAddress >> Abi::WrittenPageShift);
         Require(recordedPages == expectedPages, label + "incorrect written-page set");
-        Require(words[Abi::WrittenCountWord] == expectedChunks.size(), label + "incorrect written-chunk claim count");
+        Require(words[Abi::WrittenDirtyWord] == (expectedPages.empty() ? 0u : 1u), label + "the dirty word does not match the written pages");
         std::uint32_t completed = 0;
         std::memcpy(&completed, output.Bytes().data(), sizeof(completed));
         Require(completed == 1, label + "store did not finish its per-byte accesses");
@@ -736,6 +1054,8 @@ void RunBdaStoreExecutionTests(const Context& context) {
         ranges = {{{guest + 3, guest + 5, first.DeviceAddress(), writable, 0}, {guest + 5, guest + 8, second.DeviceAddress(), writable, 0}}};
         run("split aligned dword", guest + 3, 32, coherent, {0xcd, 0xcd, 0xcd, 0xcd, 0xcd}, {}, Abi::FaultReason::Unmapped, guest + 3, 4);
     }
+    RunBdaPackedStoreTests(context);
+    RunBdaExtendedStoreTests(context);
 }
 
 void RunBdaFaultSlotExecutionTests(const Context& context) {

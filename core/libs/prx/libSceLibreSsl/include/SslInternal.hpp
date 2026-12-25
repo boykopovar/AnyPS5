@@ -121,6 +121,8 @@ inline constexpr std::size_t InternalReadState = 416;
 inline constexpr std::size_t InternalSize = 432;
 
 inline constexpr std::size_t Ssl3Size = 144;
+inline constexpr std::size_t Ssl3ServerRandom = 8;
+inline constexpr std::size_t Ssl3ClientRandom = 40;
 inline constexpr std::size_t Ssl3InternalPointer = 136;
 inline constexpr std::size_t Ssl3AlertDispatch = 120;
 inline constexpr std::size_t Ssl3InternalSize = 1040;
@@ -150,10 +152,15 @@ std::int64_t LibreSslSetTlsExtHostName_nid_no_patch(LibreSslSsl& connection, std
 int LibreSslStateFunction_nid_no_patch(int state);
 
 bool LibreSslNewExData_nid_no_patch(int classIndex, void* object, LibreSslExData* data);
+int LibreSslNewSslExIndex_nid_no_patch(std::int64_t argl, void* argp, LibreSslExNew newFunction, LibreSslExDup dupFunction, LibreSslExFree freeFunction);
+int LibreSslNewSslContextExIndex_nid_no_patch(std::int64_t argl, void* argp, LibreSslExNew newFunction, LibreSslExDup dupFunction, LibreSslExFree freeFunction);
 void LibreSslFreeExData_nid_no_patch(int classIndex, void* object, LibreSslExData* data);
 
 LibreSslX509VerifyParam* LibreSslNewVerifyParam_nid_no_patch();
 void LibreSslFreeVerifyParam_nid_no_patch(LibreSslX509VerifyParam* param, const char* function);
+int LibreSslX509StoreAddCertificateStrict_nid_no_patch(LibreSslX509Store* store, LibreSslX509* certificate);
+int LibreSslX509StoreAddCertificate_nid_no_patch(LibreSslX509Store* store, LibreSslX509* certificate);
+int LibreSslX509StoreAddCrl_nid_no_patch(LibreSslX509Store* store, LibreSslX509Crl* crl);
 
 LibreSsl::Bio* LibreSslNewSocketBio_nid_no_patch(int descriptor);
 void LibreSslFreeBioChain_nid_no_patch(LibreSsl::Bio* bio);

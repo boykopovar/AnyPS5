@@ -50,8 +50,8 @@ extern "C" int APS5_VABI fpurge_nid_postfix(FileStream* stream) {
     std::int64_t resume = -1;
     const std::int64_t logical = stream->TellSeekable();
     if (logical >= 0) {
-        if (stream->PushbackLive() && !stream->PushedBackBytes().empty()) {
-            kept = stream->PushedBackBytes();
+        if (const auto bytes = stream->PushedBackBytes(); !bytes.empty()) {
+            kept = bytes;
             resume = logical + static_cast<std::int64_t>(kept.size());
         } else {
             const std::int64_t descriptor = DescriptorPosition(native);
@@ -60,6 +60,7 @@ extern "C" int APS5_VABI fpurge_nid_postfix(FileStream* stream) {
     }
     stream->ClearPushback();
 #ifdef _WIN32
+    stream->DropPushbackBuffer();
     auto* state = reinterpret_cast<UcrtStreamState*>(native);
     state->pointer = state->base;
     state->count = 0;
@@ -80,8 +81,8 @@ extern "C" int APS5_VABI fpurge_nid_postfix(FileStream* stream) {
     const int restoreError = errno;
     kept.resize(restored);
     stream->GuestState().position = stream->GuestState().buffer;
-    stream->SyncUnlockedStatus();
-    for (const char byte : kept) stream->NotePushedBackByte(byte, stream->PushbackLive());
+    stream->RefreshUnlockedStatus();
+    for (const char byte : kept) stream->NotePushedBackByte(byte);
     if (!complete) errno = restoreError;
     return complete ? 0 : -1;
 }

@@ -6,6 +6,7 @@
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <thread>
 
@@ -23,6 +24,15 @@ void Require(bool condition) {
     if (!condition) {
         std::abort();
     }
+}
+
+template<typename TAction>
+bool Faults(const char* name, TAction action) {
+    try { action(); } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strncmp(message, name, std::strlen(name)) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 void TestBarrierInitBounds() {
@@ -190,21 +200,8 @@ void TestBarrierattrLifecycle() {
 void TestBarrierSetnameBounds() {
     PthreadBarrierPrivate* uninit = nullptr;
 
-    bool caught = false;
-    try {
-        pthread_barrier_setname_np_nid_postfix(nullptr, "test");
-    } catch (const std::invalid_argument&) {
-        caught = true;
-    }
-    Require(caught);
-
-    caught = false;
-    try {
-        pthread_barrier_setname_np_nid_postfix(&uninit, "test");
-    } catch (const std::invalid_argument&) {
-        caught = true;
-    }
-    Require(caught);
+    Require(Faults("pthread_barrier_setname_np_nid_postfix", [] { pthread_barrier_setname_np_nid_postfix(nullptr, "test"); }));
+    Require(Faults("pthread_barrier_setname_np_nid_postfix", [&] { pthread_barrier_setname_np_nid_postfix(&uninit, "test"); }));
 
     PthreadBarrierPrivate* barrier = nullptr;
     Require(pthread_barrier_init_nid_postfix(&barrier, nullptr, 2) == 0 && barrier != nullptr);
@@ -214,14 +211,7 @@ void TestBarrierSetnameBounds() {
     Require(pthread_barrier_setname_np_nid_postfix(&barrier, "second_name") == PosixEagain);
 
     Require(pthread_barrier_destroy_nid_postfix(&barrier) == 0 && barrier == nullptr);
-
-    caught = false;
-    try {
-        pthread_barrier_setname_np_nid_postfix(&barrier, "after_destroy");
-    } catch (const std::invalid_argument&) {
-        caught = true;
-    }
-    Require(caught);
+    Require(Faults("pthread_barrier_setname_np_nid_postfix", [&] { pthread_barrier_setname_np_nid_postfix(&barrier, "after_destroy"); }));
 }
 
 struct MultiWaitContext {

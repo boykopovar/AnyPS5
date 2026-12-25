@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -317,6 +318,29 @@ static void TestPadUnknownOarlr0ca9n8() {
     Require(libScePadUnknown_oARLr0ca9N8_nid_no_patch(specialHandle, &out) == PAD_ERROR_INVALID_HANDLE && out == 0xAA);
 }
 
+static void TestPadSetProcessPrivilegeBeforeInit() {
+    Require(scePadSetProcessPrivilege(0) == PAD_OK);
+    Require(scePadSetProcessPrivilege(1) == PAD_OK);
+    Require(scePadSetProcessPrivilege(-1) == PAD_OK);
+    Require(scePadSetProcessPrivilege(std::numeric_limits<int>::min()) == PAD_OK);
+    Require(scePadSetProcessPrivilege(std::numeric_limits<int>::max()) == PAD_OK);
+}
+
+static void TestPadSetProcessPrivilegeAfterInit() {
+    Require(scePadSetProcessPrivilege(0) == PAD_OK);
+    Require(scePadSetProcessPrivilege(1) == PAD_OK);
+    Require(scePadSetProcessPrivilege(-1) == PAD_OK);
+    Require(scePadSetProcessPrivilege(std::numeric_limits<int>::min()) == PAD_OK);
+    Require(scePadSetProcessPrivilege(std::numeric_limits<int>::max()) == PAD_OK);
+
+    const int handle = scePadOpen_nid_postfix(0x10000001, PAD_PORT_TYPE_STANDARD, 0, nullptr);
+    Require(handle > 0);
+    Require(scePadSetProcessPrivilege(2) == PAD_OK);
+    Require(scePadSetProcessPrivilege(0) == PAD_OK);
+    Require(scePadClose_nid_postfix(handle) == PAD_OK);
+    Require(scePadSetProcessPrivilege(-1) == PAD_OK);
+}
+
 int main() {
     TestFocusMuteState();
     TestCapturedSampleFilter();
@@ -327,6 +351,8 @@ int main() {
     TestDiscardQueuedAudioInChunks();
     TestDiscardQueuedAudioContinuesAfterPartialRead();
     TestDiscardQueuedAudioStopsOnNoProgress();
+    TestPadSetProcessPrivilegeBeforeInit();
     TestPadUnknownOarlr0ca9n8();
+    TestPadSetProcessPrivilegeAfterInit();
     return 0;
 }

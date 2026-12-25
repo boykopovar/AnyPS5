@@ -2,28 +2,23 @@
 #include "prx/libSceLibreSsl3/include/Objects.hpp"
 #include "prx/libSceLibreSsl/include/ObjectTable.hpp"
 
-#include <stdexcept>
+#include <string>
 
 namespace {
 
-int ModuleNid(const LibreSslAsn1Object* object) {
-    try {
-        return LibreSsl3::ObjectNid(object);
-    } catch (const std::overflow_error&) {
-        return 0;
-    }
+bool ModuleNeedsData(const LibreSslAsn1Object* object) {
+    return object && (object->nid == 0 || object->nid >= LibreSsl3::ObjectCount);
 }
 
-const char* ModuleShortName(int nid) {
-    const LibreSslAsn1Object* object = LibreSsl3::ObjectByNid(nid);
-    return object ? object->shortName : nullptr;
+bool ModuleShortName(const LibreSslAsn1Object* object, std::string& output) {
+    return LibreSsl3::CopyObjectShortName(object, output);
 }
 
 int ModuleText(char* buffer, int length, const LibreSslAsn1Object* object) {
     return OBJ_obj2txt_nid_postfix(buffer, length, reinterpret_cast<const Asn1Object_nid_no_patch*>(object), 0);
 }
 
-constexpr LibreSslObjectNaming ModuleNaming{&ModuleNid, &ModuleShortName, &ModuleText};
+constexpr LibreSslObjectNaming ModuleNaming{&ModuleNeedsData, &ModuleShortName, &ModuleText};
 
 } // namespace
 

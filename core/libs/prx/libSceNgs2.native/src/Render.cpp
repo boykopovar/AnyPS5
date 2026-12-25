@@ -160,17 +160,20 @@ static void RenderSampler(Ngs2Voice& voice, std::uint32_t grain, std::uint32_t s
     Ngs2ConsumeSampler(voice, grain, systemRate);
     if (voice.channels != channels) {
         voice.samples.assign(static_cast<std::size_t>(grain) * voice.channels, 0.0f);
+        for (auto& buffer : voice.customBuffers) buffer.assign(voice.samples.size(), 0.0f);
         voice.hasSamples = false;
         return;
     }
-    for (auto& filter : voice.filters) {
-        if (filter.pending) {
-            const auto parameter = filter.parameter;
-            Ngs2SetFilter(voice, parameter);
+    if (!voice.IsMultiBufferSampler()) {
+        for (auto& filter : voice.filters) {
+            if (filter.pending) {
+                const auto parameter = filter.parameter;
+                Ngs2SetFilter(voice, parameter);
+            }
+            if (!filter.enabled || (!voice.hasSamples && !Ngs2FilterHasHistory(filter))) continue;
+            Ngs2ApplyFilter(voice, filter, grain);
+            voice.hasSamples = true;
         }
-        if (!filter.enabled || (!voice.hasSamples && !Ngs2FilterHasHistory(filter))) continue;
-        Ngs2ApplyFilter(voice, filter, grain);
-        voice.hasSamples = true;
     }
     const bool buffered = voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_ATRAC9 && voice.atrac9.windowCursor * voice.channels < voice.atrac9.window.size();
     if ((voice.state == Ngs2PlayState::Playing || voice.state == Ngs2PlayState::Paused) && voice.samplerEnded && !buffered) {
@@ -891,6 +894,10 @@ static void RenderVoice(Ngs2Voice& voice, const Ngs2RenderGraph& graph, std::uin
     voice.hasSamples = false;
     if (active) {
         if (isSampler) {
+            if (voice.IsMultiBufferSampler() && (voice.outputTransition != Ngs2VoiceTransition::None || voice.state == Ngs2PlayState::Paused ||
+                (voice.stateFlags & SCE_NGS2_VOICE_STATE_FLAG_PAUSED) != 0)) {
+                throw std::runtime_error("NGS2: multi-buffer custom sampler transitions are not verified");
+            }
             if (frozenSampler) RunFiltersOverSilence(voice, grain);
             else if (voice.outputTransition != Ngs2VoiceTransition::Kill) RenderSampler(voice, grain, systemRate);
         } else {

@@ -320,7 +320,7 @@ public:
     struct Tables;
 
 private:
-    void RefreshGame(bool force = false);
+    void RefreshGame(bool force = false, bool wait = true);
     BuildInfo Provenance() const;
     Observations Observe() const;
     void NoteLost(int section);

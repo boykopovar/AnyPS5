@@ -2,15 +2,31 @@
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
+#include "tests/TemporaryFile.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+#include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <span>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -64,6 +80,13 @@ alignas(256) auto OrderedCode = std::to_array<std::uint32_t>({
     0xe0702000, 0x80000503,
     0xbf810000,
 });
+
+alignas(256) constexpr std::array<std::uint32_t, 22> FaultAppendCode{
+    0x34040084, 0x4a0404ff, 0x00010800, 0x34080081, 0x36080882, 0x4a040504, 0x34060083, 0x4a0606ff, 0x00008000,
+    0xdc388ff8, 0x04000002, 0xbf8c3f70, 0xbf8a0000,
+    0xbefc03ff, 0x0000ffff, 0xd8fa0010, 0x04000000,
+    0xdc708000, 0x00000503, 0xdc708004, 0x00000703, 0xbf810000,
+};
 
 struct OrderedRun {
     std::uint32_t m0;
@@ -128,6 +151,186 @@ void Run(AgcDriver::VulkanDevice& device, const Workgroup& workgroup, std::span<
     const auto result = ShaderRecompiler::Recompile(request);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
+}
+
+class GuestBlock {
+public:
+    GuestBlock() {
+#ifdef _WIN32
+        block = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, BlockBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+        block = static_cast<std::uint8_t*>(std::aligned_alloc(BlockBytes, BlockBytes));
+#endif
+        Require(block != nullptr, "gds append consume: cannot allocate the guest block");
+        GuestAllocations::Mutation().Add(block, BlockBytes, true, true, true);
+    }
+
+    ~GuestBlock() {
+        GuestAllocations::Mutation().Remove(block);
+#ifdef _WIN32
+        VirtualFree(block, 0, MEM_RELEASE);
+#else
+        std::free(block);
+#endif
+    }
+
+    GuestBlock(const GuestBlock&) = delete;
+    GuestBlock& operator=(const GuestBlock&) = delete;
+
+    std::uint64_t Address() const { return reinterpret_cast<std::uintptr_t>(block); }
+
+private:
+    static constexpr std::size_t BlockBytes = 65536;
+    std::uint8_t* block = nullptr;
+};
+
+class StderrCapture {
+public:
+    StderrCapture() {
+        std::fflush(stderr);
+        file = TemporaryFile::Open();
+        Require(file != nullptr, "gds append consume: cannot capture the fault report");
+#ifdef _WIN32
+        saved = _dup(_fileno(stderr));
+        _dup2(_fileno(file), _fileno(stderr));
+#else
+        saved = dup(fileno(stderr));
+        dup2(fileno(file), fileno(stderr));
+#endif
+    }
+
+    std::string Finish() {
+        std::fflush(stderr);
+#ifdef _WIN32
+        _dup2(saved, _fileno(stderr));
+        _close(saved);
+#else
+        dup2(saved, fileno(stderr));
+        close(saved);
+#endif
+        std::rewind(file);
+        std::string text;
+        std::array<char, 4096> buffer{};
+        for (std::size_t read = 0; (read = std::fread(buffer.data(), 1, buffer.size(), file)) != 0;) text.append(buffer.data(), read);
+        std::fclose(file);
+        std::fwrite(text.data(), 1, text.size(), stderr);
+        return text;
+    }
+
+private:
+    std::FILE* file = nullptr;
+    int saved = -1;
+};
+
+bool GdsImported(const AgcDriver::VulkanDevice& device) {
+    AgcDriver::Graphics::Context probe{};
+    probe.device = device.Device();
+    probe.hostImportAlignment = 1;
+    return AgcDriver::Graphics::HostImportCovers(probe, AgcDriver::Pm4::GdsAddress(), AgcDriver::Pm4::GdsBytes);
+}
+
+void FaultBallotTests(AgcDriver::VulkanDevice& device) {
+    auto target = device.Target();
+    target.subgroupSize = 32;
+    target.spannedWaves = false;
+    target.spannedAnySubgroup = false;
+    GuestBlock guest;
+    const std::span<const std::uint32_t> code(FaultAppendCode);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{64, 1, 1}, 0, {false, false, false}, false, 1};
+    const std::array<std::uint32_t, 2> userData{static_cast<std::uint32_t>(guest.Address()), static_cast<std::uint32_t>(guest.Address() >> 32u)};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+        {64, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        target,
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    const auto words = ShaderRecompiler::Recompile(request).spirv.Copy();
+    std::unordered_set<std::uint32_t> negated;
+    std::unordered_set<std::uint32_t> masked;
+    std::unordered_map<std::uint32_t, std::uint32_t> copies;
+    const auto resolve = [&](std::uint32_t id) {
+        while (copies.contains(id)) id = copies[id];
+        return id;
+    };
+    std::uint32_t ballots = 0;
+    std::uint32_t maskedBallots = 0;
+    std::uint32_t atomics = 0;
+    for (std::size_t at = 5; at < words.size();) {
+        const std::uint32_t header = words[at];
+        const std::uint32_t count = header >> 16u;
+        const std::uint32_t opcode = header & 0xffffu;
+        Require(count != 0u && at + count <= words.size(), "gds append consume: malformed SPIR-V in the fault ballot control");
+        const auto operand = [&](std::size_t index) { return words[at + 1u + index]; };
+        if (opcode == static_cast<std::uint32_t>(spv::OpCopyObject)) {
+            copies[operand(1)] = operand(2);
+        } else if (opcode == static_cast<std::uint32_t>(spv::OpLogicalNot)) {
+            negated.insert(operand(1));
+        } else if (opcode == static_cast<std::uint32_t>(spv::OpLogicalAnd)) {
+            if (negated.contains(resolve(operand(2))) || negated.contains(resolve(operand(3)))) masked.insert(operand(1));
+        } else if (opcode == static_cast<std::uint32_t>(spv::OpSubgroupBallotKHR)) {
+            ++ballots;
+            const auto predicate = resolve(operand(2));
+            maskedBallots += (masked.contains(predicate) || negated.contains(predicate)) ? 1u : 0u;
+        } else if (opcode == static_cast<std::uint32_t>(spv::OpGroupNonUniformBallot)) {
+            ++ballots;
+            const auto predicate = resolve(operand(3));
+            maskedBallots += (masked.contains(predicate) || negated.contains(predicate)) ? 1u : 0u;
+        } else if (opcode == static_cast<std::uint32_t>(spv::OpAtomicIAdd)) {
+            ++atomics;
+        }
+        at += count;
+    }
+    Require(ballots >= 2u, "gds append consume: the fault ballot control has " + std::to_string(ballots) + " ballots, expected the low and high words");
+    Require(maskedBallots >= 2u, "gds append consume: only " + std::to_string(maskedBallots) + " of " + std::to_string(ballots) + " ballots mask the faulted lanes out of the exec predicate, expected the append low and high ballots to be masked");
+    Require(atomics >= 1u, "gds append consume: the fault ballot control has no counter atomic");
+    if (device.Target().subgroupSize < 32u) {
+        std::printf("skipped, the fault append dispatch controls need subgroup size 32 or more, device reports %u\n", device.Target().subgroupSize);
+        return;
+    }
+    struct FaultRun {
+        const char* name;
+        std::uint32_t loadLiteral;
+        std::uint32_t healthyLanes;
+    };
+    for (const auto run : {FaultRun{"all lanes fault", 0x00010800u, 0u}, FaultRun{"lanes 32-63 fault", 65024u, 32u}, FaultRun{"lane 63 faults", 64528u, 63u}}) {
+        auto faultCode = FaultAppendCode;
+        faultCode[2] = run.loadLiteral;
+        const std::span<const std::uint32_t> faultSpan(faultCode);
+        const std::array<ShaderRecompiler::MemoryRegion, 1> faultMemory{{{reinterpret_cast<std::uintptr_t>(faultSpan.data()), std::as_bytes(faultSpan)}}};
+        ShaderRecompiler::RecompileRequest faultRequest{
+            {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(faultSpan.data()), faultSpan, 0, {}},
+            {64, 0, userData, compute, std::nullopt, std::nullopt, faultMemory},
+            device.Target(),
+            {0, 0, 0, 128}
+        };
+        faultRequest.useCache = false;
+        AgcDriver::QueueState queue;
+        SetCounters(queue);
+        Require(ReadCounters(queue) == Starts, "gds append consume: the GDS counters did not read back as set for the fault dispatch control");
+        const auto faultResult = ShaderRecompiler::Recompile(faultRequest);
+        std::string failure;
+        StderrCapture log;
+        try {
+            device.Dispatch(faultResult, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(faultSpan.data()));
+            device.WaitIdle();
+        } catch (const std::exception& error) {
+            failure = error.what();
+        }
+        const auto deferred = log.Finish();
+        if (failure.empty()) failure = deferred;
+        Require(failure.find("BDA access failed:") != std::string::npos && failure.find("reason=1") != std::string::npos, std::string("gds append consume: no unmapped fault report for the ") + run.name + " control: " + failure);
+        if (!GdsImported(device)) {
+            std::printf("fault append %s count not tested: the GDS is copied, not imported, and a dispatch that faults does not write its copies back\n", run.name);
+            continue;
+        }
+        auto expected = Starts;
+        expected[0] += run.healthyLanes;
+        const auto counters = ReadCounters(queue);
+        std::printf("fault append %s counter0=%u healthy=%u\n", run.name, counters[0], run.healthyLanes);
+        Require(counters == expected, std::string("gds append consume: ") + run.name + " counter 0 is " + std::to_string(counters[0]) + ", expected " + std::to_string(expected[0]) + " after counting only the healthy lanes");
+    }
 }
 
 void CheckWaves(const Workgroup& workgroup, std::uint32_t result, std::uint32_t start, bool append, bool masked) {
@@ -232,6 +435,7 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        FaultBallotTests(*device);
         if (device->Target().subgroupSize < 32) {
             std::printf("skipped, the device's subgroups are narrower than a wave32 (%u lanes)\n", device->Target().subgroupSize);
             return VulkanTestSkipped;

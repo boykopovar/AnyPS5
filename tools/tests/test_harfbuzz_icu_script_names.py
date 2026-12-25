@@ -55,6 +55,66 @@ class GeneratorTests(unittest.TestCase):
         checkout = header.replace(b"\n", b"\r\n")
         self.assertEqual(self.generate(checkout, checksum=hashlib.sha256(header).hexdigest()), expected)
 
+    def test_header_content_errors_name_the_header(self):
+        import contextlib
+        import io
+
+        source = self.root / "uscript.h"
+        output = self.root / "IcuScriptNames.hpp"
+        wrong = header_text(range(SCRIPT_COUNT - 1))
+        cases = (("checksum", header_text(range(SCRIPT_COUNT)), "0" * 64),
+                 ("count", wrong, hashlib.sha256(wrong).hexdigest()))
+        for label, content, checksum in cases:
+            with self.subTest(label=label):
+                source.write_bytes(content)
+                errors = io.StringIO()
+                argv = ["harfbuzz_icu_script_names.py", str(source), str(output)]
+                with mock.patch.object(generator, "ICU_68_2_SHA256", checksum), \
+                        mock.patch.object(sys, "argv", argv), contextlib.redirect_stderr(errors), \
+                        self.assertRaises(SystemExit) as refused:
+                    generator.main()
+                self.assertEqual(refused.exception.code, 2)
+                self.assertIn(str(source), errors.getvalue())
+                self.assertNotIn("Traceback", errors.getvalue())
+                self.assertFalse(output.exists())
+
+    def test_input_stat_error_is_reported_without_traceback(self):
+        import contextlib
+        import io
+
+        source = self.root / "uscript.h"
+        output = self.root / "IcuScriptNames.hpp"
+        argv = ["harfbuzz_icu_script_names.py", str(source), str(output)]
+        errors = io.StringIO()
+        failure = OSError(36, "File name too long", str(source))
+        with mock.patch.object(Path, "exists", side_effect=failure), \
+                mock.patch.object(sys, "argv", argv), contextlib.redirect_stderr(errors), \
+                self.assertRaises(SystemExit) as refused:
+            generator.main()
+        self.assertEqual(refused.exception.code, 2)
+        self.assertIn(source.name, errors.getvalue())
+        self.assertIn("File name too long", errors.getvalue())
+        self.assertNotIn("Traceback", errors.getvalue())
+
+    def test_path_error_without_filename_names_both_paths(self):
+        import contextlib
+        import io
+
+        source = self.root / "uscript.h"
+        output = self.root / "IcuScriptNames.hpp"
+        argv = ["harfbuzz_icu_script_names.py", str(source), str(output)]
+        errors = io.StringIO()
+        failure = OSError(2, "No such file or directory")
+        with mock.patch.object(Path, "exists", side_effect=failure), \
+                mock.patch.object(sys, "argv", argv), contextlib.redirect_stderr(errors), \
+                self.assertRaises(SystemExit) as refused:
+            generator.main()
+        self.assertEqual(refused.exception.code, 2)
+        self.assertIn(str(source), errors.getvalue())
+        self.assertIn(str(output), errors.getvalue())
+        self.assertIn("No such file or directory", errors.getvalue())
+        self.assertNotIn("Traceback", errors.getvalue())
+
     def test_input_header_is_not_overwritten_by_the_output(self):
         header = header_text(range(SCRIPT_COUNT))
         source = self.root / "uscript.h"

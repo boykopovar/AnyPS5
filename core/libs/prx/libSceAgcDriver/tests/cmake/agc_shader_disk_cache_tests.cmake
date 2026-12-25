@@ -1,6 +1,6 @@
 add_test_executable(agc_shader_disk_cache_tests EXCLUDE_FROM_ALL tests/ShaderDiskCache.cpp)
 target_include_directories(agc_shader_disk_cache_tests PRIVATE ${LIBS_INCLUDE_DIR})
-target_link_libraries(agc_shader_disk_cache_tests PRIVATE shader_recompiler_agc_driver libc)
+target_link_libraries(agc_shader_disk_cache_tests PRIVATE shader_recompiler_agc_driver libc SPIRV-Tools-static)
 set_target_properties(agc_shader_disk_cache_tests PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_shader_disk_cache_tests)
 
@@ -24,7 +24,7 @@ if(BUILD_TESTING)
     endif()
 
     if(Python3_Interpreter_FOUND)
-        set(housekeepingModes plain plain-long plain-no-prune plain-cap)
+        set(housekeepingModes plain plain-long plain-no-prune plain-cap plain-seed)
         if(WIN32)
             list(APPEND housekeepingModes extended extended-long device device-long)
         endif()

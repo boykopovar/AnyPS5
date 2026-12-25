@@ -104,16 +104,16 @@
 
 #include "prx/libSceNKWebKit/include/ScriptExecutableExports.hpp"
 #include "prx/libSceNKWebKit/src/ScriptExecutableAbi.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <cstring>
-#include <stdexcept>
 
 namespace {
 
 using namespace NKWebKit::JscAbi;
 
-const unsigned char* Checked(const void* pointer, const char* what) {
-    if (!pointer) throw std::invalid_argument(what);
+const unsigned char* Checked(const void* pointer, const char* function) {
+    if (!pointer) GuestFault_nid_no_patch(function);
     return static_cast<const unsigned char*>(pointer);
 }
 
@@ -133,8 +133,8 @@ bool IsFunctionExecutable(const unsigned char* executable) {
     return executable[kCellTypeOffset] == kFunctionExecutableType;
 }
 
-const unsigned char* UnlinkedExecutable(const unsigned char* executable) {
-    return Checked(ReadPointer(executable, kFunctionExecutableUnlinkedOffset), "null JSC::UnlinkedFunctionExecutable");
+const unsigned char* UnlinkedExecutable(const unsigned char* executable, const char* function) {
+    return Checked(ReadPointer(executable, kFunctionExecutableUnlinkedOffset), function);
 }
 
 std::uint32_t UnlinkedLineCount(const unsigned char* unlinked) {
@@ -146,19 +146,19 @@ std::uint32_t UnlinkedLineCount(const unsigned char* unlinked) {
 extern "C" {
 
 int APS5_VABI _ZNK3JSC16ScriptExecutable8lastLineEv(const void* self) {
-    const unsigned char* executable = Checked(self, "null JSC::ScriptExecutable");
+    const unsigned char* executable = Checked(self, __func__);
     if (!IsFunctionExecutable(executable))
         return static_cast<int>(ReadU32(executable, kGlobalExecutableLastLineOffset));
 
     const std::uint32_t firstLine = ReadU32(executable, kSourceFirstLineOffset) + 1;
     const unsigned char* rareData = ReadPointer(executable, kFunctionExecutableRareDataOffset);
     const std::uint32_t lineCount = rareData ? ReadU32(rareData, kRareDataLineCountOffset)
-                                             : UnlinkedLineCount(UnlinkedExecutable(executable));
+                                             : UnlinkedLineCount(UnlinkedExecutable(executable, __func__));
     return static_cast<int>(firstLine + lineCount);
 }
 
 unsigned APS5_VABI _ZNK3JSC16ScriptExecutable9endColumnEv(const void* self) {
-    const unsigned char* executable = Checked(self, "null JSC::ScriptExecutable");
+    const unsigned char* executable = Checked(self, __func__);
     if (!IsFunctionExecutable(executable))
         return ReadU32(executable, kGlobalExecutableEndColumnOffset);
 
@@ -166,7 +166,7 @@ unsigned APS5_VABI _ZNK3JSC16ScriptExecutable9endColumnEv(const void* self) {
     if (rareData)
         return ReadU32(rareData, kRareDataEndColumnOffset);
 
-    const unsigned char* unlinked = UnlinkedExecutable(executable);
+    const unsigned char* unlinked = UnlinkedExecutable(executable, __func__);
     const std::uint32_t startColumn = ReadU32(executable, kSourceStartColumnOffset) + 1;
     const std::uint32_t linkedColumn = UnlinkedLineCount(unlinked) ? 1 : startColumn;
     return (ReadU32(unlinked, kUnlinkedBodyEndColumnOffset) & kUnlinkedBitfieldMask) + linkedColumn;

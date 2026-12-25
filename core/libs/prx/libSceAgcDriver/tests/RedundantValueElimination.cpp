@@ -1,3 +1,4 @@
+#include "BdaAbi.hpp"
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/DeadCodeEliminator.hpp"
 #include "Optimization/RedundantValueEliminator.hpp"
@@ -225,7 +226,7 @@ std::vector<std::uint32_t> Recompiled(std::span<const std::uint32_t> code, bool 
     request.target.vulkanVersion = 0x00403000u;
     request.target.spirvVersion = 0x00010600u;
     request.target.subgroupSize = 32u;
-    request.target.bdaAbiVersion = 1;
+    request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
     request.target.float16DenormPreserve = nativeFloat16;
     request.target.float16HostNans = float16HostNans;
     if (nativeFloat16) request.target.supportedCapabilities = float16Capabilities;

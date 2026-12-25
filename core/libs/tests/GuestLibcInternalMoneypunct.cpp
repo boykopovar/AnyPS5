@@ -333,6 +333,14 @@ void CheckNarrowGetcat(bool international, std::size_t (APS5_VABI *getcat)(Guest
     RequireInvalidArgument([&] { getcat(&slot, nullptr); }, "narrow _Getcat rejects a null locale pointer when building a facet");
     Require(slot == nullptr && g_liveAllocations == 0, "narrow _Getcat leaves the slot unchanged and balanced on null locale");
 
+    RequireInvalidArgument([&] { getcat(reinterpret_cast<GuestLocale::Facet**>(std::uintptr_t{0x10}), nullptr); },
+        "narrow _Getcat rejects an unreadable facet slot");
+    RequireInvalidArgument([&] { getcat(&slot, reinterpret_cast<const GuestLocale::Implementation* const*>(std::uintptr_t{0x10})); },
+        "narrow _Getcat rejects an unreadable locale pointer");
+    const GuestLocale::Implementation* unreadableLocale = reinterpret_cast<const GuestLocale::Implementation*>(std::uintptr_t{0x10});
+    RequireInvalidArgument([&] { getcat(&slot, &unreadableLocale); }, "narrow _Getcat rejects an unreadable locale implementation");
+    Require(slot == nullptr && g_liveAllocations == 0, "narrow _Getcat leaves the slot unchanged and balanced on unreadable pointers");
+
     const GuestLocale::Implementation* none = nullptr;
     RequireInvalidArgument([&] { getcat(&slot, &none); }, "narrow _Getcat rejects a locale without an implementation via empty name");
     Require(slot == nullptr && g_liveAllocations == 0, "narrow _Getcat frees the facet on an empty locale name");
