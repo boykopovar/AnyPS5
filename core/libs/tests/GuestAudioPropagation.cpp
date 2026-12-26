@@ -1391,6 +1391,17 @@ void TestSignedPcmConversionVectorTails() {
             Require(actual[2] < -1.0f, "negative full-scale PCM remains below minus one");
         }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (AudioPropagation::Dsp::cpuSupportsAvx2()) {
+            std::array<float, 19> vector{};
+            vector.fill(outputGuard);
+            AudioPropagation::Dsp::convertS16ToF32Avx2(input.data() + 1, vector.data() + 1, count);
+            Require(vector.front() == outputGuard && vector.back() == outputGuard, "AVX2 PCM conversion output guards");
+            for (std::size_t index = 0; index < count; ++index) {
+                Require(vector[index + 1] == expected[index + 1], "AVX2 PCM conversion matches scalar");
+            }
+        }
+#endif
     }
 }
 
