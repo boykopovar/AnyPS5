@@ -43,7 +43,7 @@ private:
 
 }
 
-extern "C" int APS5_VABI SSL_CTX_add1_chain_cert_nid_postfix(LibreSsl3SslCtx* context, LibreSsl3X509* certificate) {
+extern "C" int APS5_VABI SSL_CTX_add1_chain_cert_nid_postfix(LibreSslCtx* context, LibreSsl3X509* certificate) {
     if (!context || !certificate) return 0;
 
     void* extraCerts = nullptr;
