@@ -724,6 +724,8 @@ private:
         // The descriptor decoded and its surface described; false leaves the element to stage B's
         // own decode (which reports the error).
         bool decoded = false;
+        bool layerRows = false;
+        bool flattened1DArray = false;
         std::array<std::uint32_t, 8> words{};
         GuestTextureResource resource{};
         std::uint64_t guestBytes = 0;
@@ -743,6 +745,7 @@ private:
         VkImageViewType multisampleViewType = VK_IMAGE_VIEW_TYPE_2D;
         bool firstSample = false;
         bool layerRows = false;
+        bool flattened1DArray = false;
         std::shared_ptr<Texture> texture;
     };
     PreviousSampled previousSampled;

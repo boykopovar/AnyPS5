@@ -5958,6 +5958,9 @@ void verifySharedImageTableResolutionInputs() {
     auto firstLayered = base;
     firstLayered.images[0].maxArrayLayers = 1u;
     require(resolve(firstLayered, snapshot, resolutions) == layered.front() && resolutions == 0u, "shared image table inputs: programs differing in one image field evicted each other");
+    auto limited = base;
+    limited.maxImageArrayLayers = 8u;
+    require(resolve(limited, snapshot, resolutions) != held && resolutions == 1u, "shared image table inputs: a changed maxImageArrayLayers shared the old resolution");
     auto reducing = snapshot;
     reducing.samplers[0].dwords[0] |= 1u << 29u;
     changed("reducing sampler", base, reducing);
@@ -6390,6 +6393,47 @@ void verifyColumnDecodeMemo() {
         const auto gcnResolved = ResourceMaterializer::ResolveImageTables(firstInfo, firstSnapshot, 0x636f6c756d6e0005ull);
         const auto afterGcn = ResourceMaterializer::TableReuse();
         require(afterGcn.columnHits - beforeGcn.columnHits == 0u && gcnResolved.map.size() != 0u, "column decode memo: GCN resolution hit RDNA cached column");
+    }
+
+    {
+        constexpr std::uint32_t TableType1DArray = 12u;
+        ImageResource flattenImage;
+        flattenImage.source = 0x70u;
+        flattenImage.firstUsePc = 0x200u;
+        flattenImage.resourceClass = ImageResourceClass::Sampled;
+        flattenImage.dimension = RdnaImageDimension::Dim1DArray;
+        flattenImage.numericClass = IrTextureNumericClass::Uint;
+        flattenImage.read = true;
+        flattenImage.tableOperation = TableOperation::Supported;
+        flattenImage.flattenAllowed = true;
+        // The flattened 2D mode is offered for a direct image; the table binding then selects it
+        // per descriptor through maxImageArrayLayers.
+        auto flattenModes = ResourceMaterializer::RuntimeImageModes(flattenImage);
+        flattenImage.table = 0u;
+        ShaderInfo flattenInfo;
+        flattenInfo.images.push_back(flattenImage);
+        flattenInfo.runtimeImageModes.push_back(std::move(flattenModes));
+        std::vector<DescriptorValue> flattenWords;
+        flattenWords.reserve(Count);
+        for (std::uint32_t index = 0; index < Count; ++index) {
+            auto words = TableT(reinterpret_cast<const void*>(std::uintptr_t{0x370000000ull + index * 256ull}), TableFormat32UInt, TableType1DArray);
+            words[2] = 0u;
+            words[4] = 8u;
+            flattenWords.push_back({words, 8u, 0xffu});
+        }
+        const auto flattenSnapshot = makeColumnSnapshot(1u, 0u, flattenWords);
+        const auto beforeFlatten = ResourceMaterializer::TableReuse();
+        const auto unlimited = ResourceMaterializer::ResolveImageTables(flattenInfo, flattenSnapshot, 0x636f6c756d6e0007ull);
+        const auto afterUnlimited = ResourceMaterializer::TableReuse();
+        auto limitedInfo = flattenInfo;
+        limitedInfo.maxImageArrayLayers = 8u;
+        const auto limited = ResourceMaterializer::ResolveImageTables(limitedInfo, flattenSnapshot, 0x636f6c756d6e0008ull);
+        const auto afterLimited = ResourceMaterializer::TableReuse();
+        const auto unlimitedFlags = recordFlags(unlimited, 0u, 0u);
+        const auto limitedFlags = recordFlags(limited, 0u, 0u);
+        require(unlimited.faults == 0u && limited.faults == 0u && unlimited.elements.size() == Count && limited.elements.size() == Count, "column decode memo: flattened 1D array table did not resolve");
+        require((unlimitedFlags & Abi::PoisonFlag) == 0u && (limitedFlags & Abi::PoisonFlag) == 0u && (unlimitedFlags >> Abi::ModeShift) != (limitedFlags >> Abi::ModeShift), "column decode memo: the array layer limit did not select the flattened image mode");
+        require(afterUnlimited.columnHits - beforeFlatten.columnHits == 0u && afterLimited.columnHits - afterUnlimited.columnHits == 0u && afterLimited.decodes - afterUnlimited.decodes == Count, "column decode memo: maxImageArrayLayers reused a column decoded under another limit");
     }
 
     auto malformedWords = baseWords;
@@ -13017,7 +13061,7 @@ void verifyComputedTexelOffsets() {
     };
     const auto computed = program(0x100u, 0u);
     const auto constant = program(0xffu, 0x3fu | (1u << 8u));
-    const auto recompile = [&](std::span<const std::uint32_t> code, bool offsets) -> SharedSpirv::Lease {
+    const auto withRequest = [&](std::span<const std::uint32_t> code, bool offsets, auto&& use) {
         RecompileRequest request{};
         request.shader = {ShaderStage::Compute, 0x30000u, code, 0, {}};
         request.target = BufferTarget();
@@ -13036,7 +13080,10 @@ void verifyComputedTexelOffsets() {
         static_cast<void>(memory.Capture(request));
         const auto memoryRegions = memory.Regions();
         request.context.memory = memoryRegions;
-        return Recompile(request).spirv.Words();
+        return use(request);
+    };
+    const auto recompile = [&](std::span<const std::uint32_t> code, bool offsets) -> SharedSpirv::Lease {
+        return withRequest(code, offsets, [](RecompileRequest& request) { return Recompile(request).spirv.Words(); });
     };
     const auto sampleOperands = [](std::span<const std::uint32_t> words) {
         std::uint32_t mask = 0;
@@ -13052,6 +13099,15 @@ void verifyComputedTexelOffsets() {
         return std::pair{mask, gatherExtended};
     };
     expectFailure([&] { static_cast<void>(recompile(computed, false)); }, "texel offset that is not a constant", "texel offsets: a computed offset compiled without maintenance8");
+    withRequest(computed, false, [](RecompileRequest& request) {
+        ShaderPreparationContext preparation;
+        const auto handle = PrepareShader(request, &preparation);
+        require(handle->artifact != nullptr && handle->artifact->info.info.images.size() == 1u && handle->artifact->info.info.samplers.size() == 1u,
+                "texel offsets: the prepared interface has no image and sampler");
+        require(handle->artifact->info.info.images[0].foldTexelOffsetsOnly && handle->artifact->info.info.samplers[0].foldTexelOffsetsOnly,
+                "texel offsets: the prepared interface dropped the static fold restriction");
+        return handle;
+    });
     const auto [computedMask, computedGather] = sampleOperands(recompile(computed, true));
     require((computedMask & spv::ImageOperandsOffsetMask) != 0u && (computedMask & spv::ImageOperandsConstOffsetMask) == 0u && computedGather, "texel offsets: a computed offset is not an Offset operand");
     for (const bool offsets : {false, true}) {
@@ -16368,14 +16424,14 @@ void verifyNullImageAsBoundGuestRoute() {
         const auto bound = ResourceMaterializer::RuntimeImageMode(image, volume, modes);
         require(modes[bound].dimension == RdnaImageDimension::Dim3D && bound != 0u, "null T# as bound: a PS5 2D-array image on a 3D T# did not select a volume mode other than mode 0");
         require(ResourceMaterializer::TryRuntimeImageMode(image, null, modes).mode == std::optional<std::uint32_t>(0u), "null T# as bound: a PS5 null 3D T# did not take mode 0 when not decoded as bound");
-        require(ResourceMaterializer::TryRuntimeImageMode(image, null, modes, true).mode == std::optional<std::uint32_t>(bound), "null T# as bound: a PS5 null 3D T# decoded as bound did not take the bound T#'s volume mode");
+        require(ResourceMaterializer::TryRuntimeImageMode(image, null, modes, 0u, true).mode == std::optional<std::uint32_t>(bound), "null T# as bound: a PS5 null 3D T# decoded as bound did not take the bound T#'s volume mode");
     }
     GcnGuestShaderScope gcn;
     const auto modes = ResourceMaterializer::RuntimeImageModes(image);
     const auto bound = ResourceMaterializer::TryRuntimeImageMode(image, volume, modes);
     require(!bound.mode.has_value() && bound.reason == ImageTableAbi::PoisonReason::Dimension, "null T# as bound: a GCN image with DA accepted a bound 3D T#");
     require(ResourceMaterializer::TryRuntimeImageMode(image, null, modes).mode == std::optional<std::uint32_t>(0u), "null T# as bound: a GCN null 3D T# did not take mode 0 when not decoded as bound");
-    const auto asBound = ResourceMaterializer::TryRuntimeImageMode(image, null, modes, true);
+    const auto asBound = ResourceMaterializer::TryRuntimeImageMode(image, null, modes, 0u, true);
     require(!asBound.mode.has_value() && asBound.reason == ImageTableAbi::PoisonReason::Dimension, "null T# as bound: a GCN null 3D T# decoded as bound skipped the GCN dimension check of a bound T#");
 }
 

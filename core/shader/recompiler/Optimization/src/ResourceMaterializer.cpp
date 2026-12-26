@@ -55,6 +55,10 @@ struct DecodedImage {
     IrTextureNumericClass numericClass = IrTextureNumericClass::Unsupported;
     RdnaImageDimension dimension = RdnaImageDimension::Unknown;
     std::uint32_t mipCount = 1;
+    std::uint32_t surfaceMipCount = 1;
+    std::uint32_t arrayLayers = 1;
+    bool linear = false;
+    bool hasDcc = false;
     IrBufferFormat conversionFormat = IrBufferFormat::Invalid;
     std::uint32_t shaderSwizzle = ShaderImageIdentitySwizzle;
     bool cube = false;
@@ -344,6 +348,18 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
         } else if (decoded.dimension == RdnaImageDimension::Dim1DArray) {
             decoded.dimension = RdnaImageDimension::Dim2DArray;
         }
+    }
+    const auto lastArray = descriptor.dwords[4] & 0x1fffu;
+    const auto firstArray = (descriptor.dwords[4] >> 16u) & 0x1fffu;
+    decoded.arrayLayers = lastArray >= firstArray ? lastArray - firstArray + 1u : 0u;
+    decoded.surfaceMipCount = ((descriptor.dwords[5] >> 4u) & 0xfu) + 1u;
+    if (GcnGuestShaders()) {
+        const auto tiling = GcnImageTilingIndex(descriptor.dwords[7]);
+        decoded.linear = tiling == 8u || tiling == 31u;
+    } else {
+        decoded.linear = ((descriptor.dwords[3] >> 20u) & 0x1fu) == 0u;
+        const auto metaAddress = ((static_cast<std::uint64_t>(descriptor.dwords[6]) >> 24u) & 0xffu) | (static_cast<std::uint64_t>(descriptor.dwords[7]) << 8u);
+        decoded.hasDcc = (descriptor.dwords[6] & (1u << 21u)) != 0u && metaAddress != 0u;
     }
     if (decoded.dimension == RdnaImageDimension::Dim1DArray && layerRowsCandidate(base) && viewsPastLayerLimit(descriptor, base.maxArrayLayers)) {
         decoded.dimension = RdnaImageDimension::Dim2D;
@@ -2312,7 +2328,7 @@ void materializeTables(const IrResourcePlan& plan, ResourceSnapshot& snapshot) {
             rows.maxArrayLayers = plan.maxImageArrayLayers;
             if (inspectImageDescriptor(descriptor, rows, image.srgbDecodeFormats, GcnGuestShaders()).decoded.layerRows) throw LayerRowSamplesRequired("samples a 1D array past maxImageArrayLayers through a shader prepared without layer-row modes");
         }
-        static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, plan.info.runtimeImageModes.at(i)));
+        static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, plan.info.runtimeImageModes.at(i), plan.info.maxImageArrayLayers));
     }
 }
 
@@ -2413,6 +2429,7 @@ std::uint64_t decodeInterface(const ImageResource& source, std::span<const Image
 struct SharedDecodeSlot {
     std::array<std::uint32_t, 8> words{};
     std::uint64_t interfaceId = 0;
+    std::uint32_t maxImageArrayLayers = 0;
     std::uint32_t value = 0;
 };
 
@@ -2433,8 +2450,8 @@ SharedDecodes& sharedDecodes() {
     return decodes;
 }
 
-std::size_t sharedDecodeSlot(const std::array<std::uint32_t, 8>& words, std::uint64_t interfaceId) {
-    std::uint64_t hash = interfaceId;
+std::size_t sharedDecodeSlot(const std::array<std::uint32_t, 8>& words, std::uint64_t interfaceId, std::uint32_t maxImageArrayLayers) {
+    std::uint64_t hash = interfaceId ^ (static_cast<std::uint64_t>(maxImageArrayLayers) * 0x9e3779b97f4a7c15ull);
     for (std::size_t index = 0; index < words.size(); index += 2u) {
         hash = (hash ^ (static_cast<std::uint64_t>(words[index + 1u]) << 32u | words[index])) * 0x9e3779b97f4a7c15ull;
         hash ^= hash >> 32u;
@@ -2450,16 +2467,17 @@ constexpr std::size_t ColumnDecodeBytes = std::size_t{64} << 20u;
 constexpr std::size_t ColumnDecodeEntryBytes = sizeof(DescriptorValue) + sizeof(std::atomic<std::uint32_t>);
 
 struct ColumnDecode {
-    ColumnDecode(const SharedValues<DescriptorValue>& words, std::uint64_t interfaceId) : words(words), interfaceId(interfaceId), values(words.size()) {
+    ColumnDecode(const SharedValues<DescriptorValue>& words, std::uint64_t interfaceId, std::uint32_t maxImageArrayLayers) : words(words), interfaceId(interfaceId), maxImageArrayLayers(maxImageArrayLayers), values(words.size()) {
         for (auto& value : values) value.store(Undecoded, std::memory_order_relaxed);
     }
 
     const SharedValues<DescriptorValue> words;
     const std::uint64_t interfaceId;
+    const std::uint32_t maxImageArrayLayers;
     std::vector<std::atomic<std::uint32_t>> values;
 };
 
-std::shared_ptr<ColumnDecode> columnDecode(const SharedValues<DescriptorValue>& words, std::uint64_t interfaceId) {
+std::shared_ptr<ColumnDecode> columnDecode(const SharedValues<DescriptorValue>& words, std::uint64_t interfaceId, std::uint32_t maxImageArrayLayers) {
     static std::mutex mutex;
     static std::vector<std::shared_ptr<ColumnDecode>> entries;
     if (interfaceId == 0u || words.size() > (ColumnDecodeBytes - sizeof(ColumnDecode)) / ColumnDecodeEntryBytes) return {};
@@ -2467,7 +2485,7 @@ std::shared_ptr<ColumnDecode> columnDecode(const SharedValues<DescriptorValue>& 
     std::lock_guard lock(mutex);
     std::shared_ptr<ColumnDecode> chosen;
     const auto installed = std::ranges::find_if(entries, [&](const auto& entry) {
-        return entry->interfaceId == interfaceId && entry->words.size() == words.size() && entry->words.Hash() == hash && entry->words == words;
+        return entry->interfaceId == interfaceId && entry->maxImageArrayLayers == maxImageArrayLayers && entry->words.size() == words.size() && entry->words.Hash() == hash && entry->words == words;
     });
     if (installed != entries.end()) {
         chosen = *installed;
@@ -2475,7 +2493,7 @@ std::shared_ptr<ColumnDecode> columnDecode(const SharedValues<DescriptorValue>& 
         entries.insert(entries.begin(), chosen);
     } else {
         try {
-            chosen = std::make_shared<ColumnDecode>(words, interfaceId);
+            chosen = std::make_shared<ColumnDecode>(words, interfaceId, maxImageArrayLayers);
             entries.insert(entries.begin(), chosen);
         } catch (const std::bad_alloc&) {
             return {};
@@ -2494,12 +2512,12 @@ std::shared_ptr<ColumnDecode> columnDecode(const SharedValues<DescriptorValue>& 
     return chosen;
 }
 
-RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn, bool asBound = false);
+RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, std::uint32_t maxImageArrayLayers, bool gcn, bool asBound = false);
 
-std::uint32_t decodeTableEntry(const ImageResource& image, std::span<const ImageResource> modes, const DescriptorValue& words, std::uint64_t interfaceId, bool gcn, std::uint64_t& decodes, std::uint64_t& decodesShared) {
+std::uint32_t decodeTableEntry(const ImageResource& image, std::span<const ImageResource> modes, const DescriptorValue& words, std::uint64_t interfaceId, std::uint32_t maxImageArrayLayers, bool gcn, std::uint64_t& decodes, std::uint64_t& decodesShared) {
     if (interfaceId != 0u && words.dwordCount == 8u) {
         auto& cache = sharedDecodes();
-        const auto index = sharedDecodeSlot(words.dwords, interfaceId);
+        const auto index = sharedDecodeSlot(words.dwords, interfaceId, maxImageArrayLayers);
         const auto stripe = index & (SharedDecodeLocks - 1u);
         const auto stripeIndex = index / SharedDecodeLocks;
         auto& page = cache.pages[stripe][stripeIndex / SharedDecodePageSize];
@@ -2509,14 +2527,14 @@ std::uint32_t decodeTableEntry(const ImageResource& image, std::span<const Image
             std::lock_guard lock(mutex);
             if (page) {
                 const auto& slot = (*page)[offset];
-                if (slot.interfaceId == interfaceId && slot.words == words.dwords) {
+                if (slot.interfaceId == interfaceId && slot.maxImageArrayLayers == maxImageArrayLayers && slot.words == words.dwords) {
                     ++decodesShared;
                     return slot.value;
                 }
             }
         }
         ++decodes;
-        const auto match = tryRuntimeImageMode(image, words, modes, gcn);
+        const auto match = tryRuntimeImageMode(image, words, modes, maxImageArrayLayers, gcn);
         const auto value = match.mode.has_value() ? *match.mode : DecodeFailed | static_cast<std::uint32_t>(match.reason);
         std::lock_guard lock(mutex);
         try {
@@ -2524,11 +2542,11 @@ std::uint32_t decodeTableEntry(const ImageResource& image, std::span<const Image
         } catch (const std::bad_alloc&) {
             return value;
         }
-        (*page)[offset] = {words.dwords, interfaceId, value};
+        (*page)[offset] = {words.dwords, interfaceId, maxImageArrayLayers, value};
         return value;
     }
     ++decodes;
-    const auto match = tryRuntimeImageMode(image, words, modes, gcn);
+    const auto match = tryRuntimeImageMode(image, words, modes, maxImageArrayLayers, gcn);
     return match.mode.has_value() ? *match.mode : DecodeFailed | static_cast<std::uint32_t>(match.reason);
 }
 
@@ -2575,6 +2593,7 @@ struct TableSamplerInput {
 struct ResolutionInputs {
     std::uint64_t hash = 0;
     bool gcn = false;
+    std::uint32_t maxImageArrayLayers = 0;
     std::vector<TableImageInput> images;
     std::vector<TableSamplerInput> samplers;
 
@@ -2624,6 +2643,7 @@ std::uint64_t resolutionInputsHash(const ShaderInfo& info, const ElementFlags& r
         hash *= 0x100000001b3ull;
     };
     mix(gcn ? 1u : 0u);
+    mix(info.maxImageArrayLayers);
     for (std::uint32_t resource = 0; resource < info.images.size(); resource++) {
         const auto& image = info.images[resource];
         if (image.table == NoTable) continue;
@@ -2644,7 +2664,7 @@ std::uint64_t resolutionInputsHash(const ShaderInfo& info, const ElementFlags& r
 }
 
 ResolutionInputs resolutionInputs(const ShaderInfo& info, const ElementFlags& reducing, std::uint64_t hash, bool gcn) {
-    ResolutionInputs inputs{hash, gcn, {}, {}};
+    ResolutionInputs inputs{hash, gcn, info.maxImageArrayLayers, {}, {}};
     for (std::uint32_t resource = 0; resource < info.images.size(); resource++) {
         if (info.images[resource].table == NoTable) continue;
         auto& input = inputs.images.emplace_back(TableImageInput{resource, reducing[resource], directSamplerMask(info, resource), resolutionView(info.images[resource]), {}});
@@ -2657,7 +2677,7 @@ ResolutionInputs resolutionInputs(const ShaderInfo& info, const ElementFlags& re
 }
 
 bool sameInputs(const ResolutionInputs& held, std::uint64_t hash, bool gcn, const ShaderInfo& info, const ElementFlags& reducing) {
-    if (held.hash != hash || held.gcn != gcn) return false;
+    if (held.hash != hash || held.gcn != gcn || held.maxImageArrayLayers != info.maxImageArrayLayers) return false;
     std::size_t next = 0;
     for (std::uint32_t resource = 0; resource < info.images.size(); resource++) {
         if (info.images[resource].table == NoTable) continue;
@@ -2827,7 +2847,7 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
         if (decoded != Undecoded) {
             ++columnHits;
         } else {
-            decoded = decodeTableEntry(image, modes, words, interfaceOf(resource), gcn, decodes, decodesShared);
+            decoded = decodeTableEntry(image, modes, words, interfaceOf(resource), info.maxImageArrayLayers, gcn, decodes, decodesShared);
             if (known != nullptr && words.dwordCount == 8u) known->store(decoded, std::memory_order_relaxed);
         }
         if ((decoded & DecodeFailed) != 0u) {
@@ -2975,7 +2995,7 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
         std::shared_ptr<ColumnDecode> columnDecodes;
         if (!sampler && !column.nested && memoKey != 0u && !GcnGuestShaders() && column.words.size() >= ColumnDecodeMinimum && out.map[header + Abi::TableFault] == 0u) {
             const auto view = std::find_if(column.resourceViews.begin(), column.resourceViews.end(), [resource](const auto& candidate) { return candidate.resource == resource; });
-            columnDecodes = columnDecode(view != column.resourceViews.end() ? view->words : column.words, interfaceOf(resource));
+            columnDecodes = columnDecode(view != column.resourceViews.end() ? view->words : column.words, interfaceOf(resource), info.maxImageArrayLayers);
         }
         std::map<std::uint64_t, std::uint32_t> pointers;
         if (column.nested) nestedRecords.Clear();
@@ -3201,7 +3221,7 @@ constexpr std::size_t bindlessFieldCount() {
     else return Count;
 }
 
-static_assert(bindlessFieldCount<ImageResource>() == 57, "ImageResource changed: update mixBindlessInterface");
+static_assert(bindlessFieldCount<ImageResource>() == 59, "ImageResource changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwrite>() == 4, "ImageOverwrite changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteAxis>() == 6, "ImageOverwriteAxis changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteRange>() == 5, "ImageOverwriteRange changed: update mixBindlessInterface");
@@ -3232,7 +3252,7 @@ std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& imag
     mix((image.srgbDecodeCompatible ? 1u : 0u) | (image.depthBits ? 2u : 0u) | (image.depthUnorm16 ? 4u : 0u) | (image.packed ? 8u : 0u) | (image.fmaskCompatible ? 16u : 0u) | (image.depthBitsCompatible ? 32u : 0u) | (image.constantSwizzle ? 64u : 0u) | (image.constantSwizzleCompatible ? 128u : 0u));
     mix((image.flatVolumeCompatible ? 1u : 0u) | (image.flatLineCompatible ? 2u : 0u) | (image.foldTexelOffsetsOnly ? 4u : 0u) | (image.table != NoTable ? 8u : 0u) | (image.cubeFaceCompatible ? 16u : 0u) | (image.singleMipPlaneBiasCompatible ? 32u : 0u) | (image.flatVolumeLineCompatible ? 64u : 0u) | (image.volumeArraySampleCompatible ? 128u : 0u));
     mix((image.adjustedSample ? 1u : 0u) | (image.dimensionQueryOnly ? 2u : 0u) | (image.sampledOnly ? 4u : 0u) | (image.convertedSamples ? 8u : 0u) | (image.remappedDepth1D ? 16u : 0u) | (image.gathered ? 32u : 0u) | (image.layerRowsCompatible ? 64u : 0u) | (image.layerRows ? 128u : 0u) | (image.cubeTexelOffsetsOnly ? 256u : 0u));
-    mix((image.optionalDescriptor ? 1u : 0u) | (image.volumeGather ? 2u : 0u) | (image.nestedTable ? 4u : 0u) | (image.targetMerge ? 8u : 0u) | (image.overwrite.proved ? 16u : 0u));
+    mix((image.optionalDescriptor ? 1u : 0u) | (image.volumeGather ? 2u : 0u) | (image.nestedTable ? 4u : 0u) | (image.targetMerge ? 8u : 0u) | (image.overwrite.proved ? 16u : 0u) | (image.flattened1DArray ? 32u : 0u) | (image.flattenAllowed ? 64u : 0u));
     mix(image.narrowAtomicCompatible ? 1u : 0u);
     mix(image.shortCubeCompatible ? 1u : 0u);
     mix(image.srgbDecodeFormats);
@@ -3464,6 +3484,12 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
         if (conversion == IrBufferFormat::Format11_11_10UNorm || conversion == IrBufferFormat::Format10_11_11UNorm || conversion == IrBufferFormat::Format11_11_10Float || conversion == IrBufferFormat::Format10_11_11Float) mode.shaderSwizzle = 0x2acu;
         if (IsConvertedSignedTextureFormat(conversion) && conversion != IrBufferFormat::Format2_10_10_10SNorm && conversion != IrBufferFormat::Format2_10_10_10SInt) mode.shaderSwizzle = 0x2acu;
         modes.push_back(mode);
+        if (!table && image.flattenAllowed && mode.dimension == RdnaImageDimension::Dim1DArray && NarrowImageAtomicBits(mode) == 0u) {
+            auto flattened = mode;
+            flattened.dimension = RdnaImageDimension::Dim2D;
+            flattened.flattened1DArray = true;
+            modes.push_back(flattened);
+        }
         if (gcn) {
             if (depth || conversion == FmaskExpansion || packed != IrBufferFormat::Invalid || image.byElements != 0u) return;
             const bool declaredArray = image.dimension == RdnaImageDimension::Dim2DArray;
@@ -3757,13 +3783,13 @@ const char* ResourceMaterializer::UnnormalizedSampleMismatch(const ImageResource
     return nullptr;
 }
 
-RuntimeImageModeMatch ResourceMaterializer::TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool asBound) {
-    return tryRuntimeImageMode(image, descriptor, modes, GcnGuestShaders(), asBound);
+RuntimeImageModeMatch ResourceMaterializer::TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, std::uint32_t maxImageArrayLayers, bool asBound) {
+    return tryRuntimeImageMode(image, descriptor, modes, maxImageArrayLayers, GcnGuestShaders(), asBound);
 }
 
 namespace {
 
-RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn, bool asBound) {
+RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, std::uint32_t maxImageArrayLayers, bool gcn, bool asBound) {
     RuntimeImageModeMatch result;
     const auto reject = [&](PoisonReason reason, std::string detail) {
         result.reason = reason;
@@ -3786,6 +3812,11 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
     if (answerable && (inspected.reason.has_value() || rawImageType(descriptor) == ImageType::Color2DMsaaArray || minLodHidesLevel(descriptor))) return answerFromDescriptor();
     if (inspected.reason.has_value()) return reject(*inspected.reason, inspected.detail);
     const auto& decoded = inspected.decoded;
+    const bool flattenRequired = image.flattenAllowed && decoded.dimension == RdnaImageDimension::Dim1DArray && maxImageArrayLayers != 0u && decoded.arrayLayers > maxImageArrayLayers;
+    const bool flattenSupported = flattenRequired && decoded.surfaceMipCount == 1u && decoded.linear && !decoded.hasDcc;
+    if (flattenRequired && !flattenSupported) return reject(PoisonReason::Dimension, "a 1D array past maxImageArrayLayers with mip levels, tiled storage or DCC metadata is not implemented");
+    const auto modeEligible = [&](const ImageResource& mode) { return mode.flattened1DArray ? flattenSupported : !flattenRequired; };
+    const auto dimensionMatches = [&](const ImageResource& mode) { return mode.flattened1DArray ? flattenSupported && mode.dimension == RdnaImageDimension::Dim2D : mode.dimension == decoded.dimension; };
     const auto format = rawImageFormat(descriptor);
     const bool emulated = image.depthCompare && format != IrBufferFormat::Format32Float && format != IrBufferFormat::Format16UNorm && !IsDepthBitsTexture(descriptor.dwords[1], descriptor.dwords[3]);
     if (!emulated && (image.emulatedCompare & EmulatedCompare::NativeOffsetUnsupported) != 0u) return reject(PoisonReason::UnsupportedOperation, "native comparison with a nonconstant texel offset requires VK_KHR_maintenance8 and shaderImageGatherExtended");
@@ -3803,7 +3834,7 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
     if (decoded.mipCount > (image.mipMode == ImageMipMode::DynamicStorage ? RuntimeAbi::StorageMipSlots : 1u)) return reject(PoisonReason::InvalidFormat, "runtime storage image mip capacity exceeded");
     if ((descriptorImageSwizzle(descriptor) & 06666u) == 0u && !decoded.fmask && !decoded.depthBits && decoded.conversionFormat == IrBufferFormat::Invalid && !decoded.srgbDecode) {
         for (std::uint32_t index = 0u; index < modes.size(); ++index) {
-            if (modes[index].constantSwizzle && modes[index].numericClass == decoded.numericClass && !image.cubeTexelOffsetsOnly) {
+            if (modeEligible(modes[index]) && !image.cubeTexelOffsetsOnly && modes[index].constantSwizzle && modes[index].numericClass == decoded.numericClass) {
                 result.mode = index;
                 return result;
             }
@@ -3814,9 +3845,10 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
     }
     for (std::uint32_t index = 0u; index < modes.size(); ++index) {
         const auto& mode = modes[index];
-        if (mode.constantSwizzle || (image.cubeTexelOffsetsOnly && !mode.cube)) continue;
+        if (!modeEligible(mode) || (image.cubeTexelOffsetsOnly && !mode.cube)) continue;
+        if (mode.constantSwizzle) continue;
         if (((mode.emulatedCompare & EmulatedCompare::Enabled) != 0u) != emulated) continue;
-        if (mode.numericClass == decoded.numericClass && mode.dimension == decoded.dimension && mode.conversionFormat == decoded.conversionFormat && mode.packedFormat == decoded.packedFormat && mode.cube == decoded.cube && mode.depthBits == decoded.depthBits && mode.depthUnorm16 == decoded.depthUnorm16 && mode.srgbDecode == decoded.srgbDecode && mode.layerRows == decoded.layerRows && mode.byTexelBytes == decoded.byTexelBytes) {
+        if (mode.numericClass == decoded.numericClass && dimensionMatches(mode) && mode.conversionFormat == decoded.conversionFormat && mode.packedFormat == decoded.packedFormat && mode.cube == decoded.cube && mode.depthBits == decoded.depthBits && mode.depthUnorm16 == decoded.depthUnorm16 && mode.srgbDecode == decoded.srgbDecode && mode.layerRows == decoded.layerRows && mode.byTexelBytes == decoded.byTexelBytes) {
             result.mode = index;
             return result;
         }
@@ -3838,15 +3870,15 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
         : decoded.srgbDecode ? PoisonReason::SrgbUnsupported
         : decoded.conversionFormat != IrBufferFormat::Invalid ? PoisonReason::Conversion
         : decoded.dimension == RdnaImageDimension::Dim2DMsaa || decoded.dimension == RdnaImageDimension::Dim2DMsaaArray ? PoisonReason::Multisampled
-        : std::none_of(modes.begin(), modes.end(), [&](const ImageResource& mode) { return mode.dimension == decoded.dimension && mode.cube == decoded.cube; }) ? PoisonReason::Dimension
+        : std::none_of(modes.begin(), modes.end(), [&](const ImageResource& mode) { return modeEligible(mode) && dimensionMatches(mode) && mode.cube == decoded.cube; }) ? PoisonReason::Dimension
         : PoisonReason::NumericClass;
     return reject(reason, message + words);
 }
 
 }
 
-std::uint32_t ResourceMaterializer::RuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes) {
-    const auto match = TryRuntimeImageMode(image, descriptor, modes);
+std::uint32_t ResourceMaterializer::RuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, std::uint32_t maxImageArrayLayers) {
+    const auto match = TryRuntimeImageMode(image, descriptor, modes, maxImageArrayLayers);
     if (!match.mode.has_value()) throw std::runtime_error(match.detail);
     return *match.mode;
 }
@@ -4053,6 +4085,13 @@ ImageModeList ResourceMaterializer::SharedRuntimeImageModes(const ImageResource&
 }
 
 void ResourceMaterializer::PrepareImageModes(ShaderInfo& info) {
+    std::vector<bool> sampled(info.images.size(), false);
+    for (const auto& pair : info.sampledPairs) if (pair.image < sampled.size()) sampled[pair.image] = true;
+    for (std::size_t index = 0; index < info.images.size(); ++index) {
+        auto& image = info.images[index];
+        image.flattened1DArray = false;
+        image.flattenAllowed = !sampled[index] && image.dimension == RdnaImageDimension::Dim1DArray;
+    }
     info.runtimeImageModes.clear();
     info.runtimeImageModes.reserve(info.images.size());
     for (const auto& image : info.images) info.runtimeImageModes.push_back(SharedRuntimeImageModes(image));

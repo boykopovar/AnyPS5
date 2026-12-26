@@ -335,7 +335,7 @@ struct UnnormalizedProof {
 
 UnnormalizedProof ProveUnnormalized(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::span<const std::uint32_t> imageModes) {
     UnnormalizedProof proof{std::vector<bool>(info.samplers.size()), std::vector<bool>(info.images.size()), std::vector<bool>(info.images.size()), std::vector<bool>(info.samplers.size()), std::vector<bool>(info.images.size()), std::vector<bool>(info.samplers.size()), std::vector<bool>(info.samplers.size()), std::vector<std::uint32_t>(info.samplers.size()), std::vector<std::uint32_t>(info.samplers.size())};
-    const auto modeOf = [&](std::uint32_t image) { return info.images.at(image).table == NoTable ? imageModes[image] : ResourceMaterializer::RuntimeImageMode(info.images.at(image), snapshot.images.at(image), info.runtimeImageModes.at(image)); };
+    const auto modeOf = [&](std::uint32_t image) { return info.images.at(image).table == NoTable ? imageModes[image] : ResourceMaterializer::RuntimeImageMode(info.images.at(image), snapshot.images.at(image), info.runtimeImageModes.at(image), info.maxImageArrayLayers); };
     for (std::uint32_t r = 0; r < info.samplers.size(); r++) {
         if (snapshot.samplers.at(r).dwordCount != 4u) fail("sampler descriptor must contain four dwords");
         const auto& sampler = info.samplers[r];
@@ -496,11 +496,11 @@ const char* BufferFieldsRejection(const BufferResource& buffer, const BufferFiel
     return nullptr;
 }
 
-std::uint32_t DirectImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool nullImageModes) {
-    if (!nullImageModes || !ResourceMaterializer::NullImageDescriptor(image, descriptor)) return ResourceMaterializer::RuntimeImageMode(image, descriptor, modes);
+std::uint32_t DirectImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, std::uint32_t maxImageArrayLayers, bool nullImageModes) {
+    if (!nullImageModes || !ResourceMaterializer::NullImageDescriptor(image, descriptor)) return ResourceMaterializer::RuntimeImageMode(image, descriptor, modes, maxImageArrayLayers);
     std::uint32_t mode = 0u;
     try {
-        mode = ResourceMaterializer::TryRuntimeImageMode(image, descriptor, modes, true).mode.value_or(0u);
+        mode = ResourceMaterializer::TryRuntimeImageMode(image, descriptor, modes, maxImageArrayLayers, true).mode.value_or(0u);
     } catch (const std::exception&) {
         return 0u;
     }
@@ -665,7 +665,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
     plan.sampledImageState.resize(layout.sampledImageStateCount);
     std::vector<std::uint32_t> imageModes(info.images.size());
     for (std::size_t index = 0; index < info.images.size(); ++index) {
-        if (info.images[index].table == NoTable) imageModes[index] = DirectImageMode(info.images[index], snapshot.images.at(index), info.runtimeImageModes.at(index), nullImageModes);
+        if (info.images[index].table == NoTable) imageModes[index] = DirectImageMode(info.images[index], snapshot.images.at(index), info.runtimeImageModes.at(index), info.maxImageArrayLayers, nullImageModes);
     }
     const auto unnormalized = ProveUnnormalized(info, snapshot, imageModes);
     std::vector<std::uint32_t> pointStates(info.samplers.size(), 0u);
@@ -938,6 +938,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
                 physical.imageUnnormalizedScaled.push_back(unnormalized.imagesScaled.at(resource));
                 physical.imageSamplers.push_back(0u);
                 physical.imageAtomic64.push_back(image.atomic64);
+                physical.imageFlattened1DArray.push_back(mode.flattened1DArray);
                 physical.imageOverwrites.push_back(image.overwrite);
                 physical.imageMips.push_back(element != 0 && compact.resources[element - 1] == resource ? physical.imageMips.back() + 1u : 0u);
             }
