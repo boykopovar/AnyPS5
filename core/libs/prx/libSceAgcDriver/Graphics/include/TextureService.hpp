@@ -70,10 +70,16 @@ struct BindlessResolution {
     std::uint64_t generation = 0;
     mutable std::uint64_t depthSurfaces = 0;
     std::uint64_t depthSurface = 0;
-    mutable std::uint64_t pendingStores = 0;
     bool perUse = false;
     bool dcc = false;
-    bool depthServed = false;
+    std::shared_ptr<void> state;
+};
+
+struct BindlessProducerQuery {
+    const BindlessResolution* resolution = nullptr;
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    bool pending = false;
 };
 
 class BindlessResolver {
@@ -82,6 +88,8 @@ public:
     virtual BindlessPrepared Prepare(const DeviceImageKeys::Key& key) = 0;
     virtual BindlessResolution Commit(const BindlessPrepared& prepared) = 0;
     virtual bool Current(const BindlessResolution& resolution) = 0;
+    virtual void ScanProducers(std::span<BindlessProducerQuery> queries) { static_cast<void>(queries); }
+    virtual std::optional<std::uint64_t> ProducerSerial() { return std::nullopt; }
     virtual bool RefreshGeneration(BindlessPrepared& prepared) {
         static_cast<void>(prepared);
         return false;
@@ -247,6 +255,8 @@ private:
         BindlessResolution resolution;
         std::uint64_t lastUsed = 0;
         std::uint64_t createdFrame = 0;
+        bool retryProducer = false;
+        bool producerPending = false;
     };
     struct HeldRefusal {
         BindlessPrepared prepared;
@@ -278,7 +288,9 @@ private:
     void install(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock);
     void place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock, std::uint64_t lastUsed);
     BindlessResolution take(const DeviceImageKeys::Key& key);
-    void replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early = nullptr);
+    void replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early = nullptr, bool producerPending = false);
+    void scanProducers(std::span<const DeviceImageKeys::Key> keys);
+    bool pendingNow(const DeviceImageKeys::Key& key, bool pending);
     BindlessResolution settle(const BindlessPrepared& prepared);
     std::uint32_t refuse(const DeviceImageKeys::Key& key, const std::string& reason, bool permanent);
     std::uint32_t acquireImage(VkImageView view, VkImageLayout layout, Recorder& recorder, Lock& lock);
@@ -331,6 +343,7 @@ private:
     std::set<DeviceImageKeys::Key> retiring;
     std::vector<std::uint64_t> serving;
     std::set<DeviceImageKeys::Key> perUseKeys;
+    std::set<DeviceImageKeys::Key> tableSamplerKeys;
     std::set<DeviceImageKeys::Key> permanentRefusals;
     std::map<DeviceImageKeys::Key, HeldRefusal> heldRefusals;
     std::set<std::string> reportedReasons;

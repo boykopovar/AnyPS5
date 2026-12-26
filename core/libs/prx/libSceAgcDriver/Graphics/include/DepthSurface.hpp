@@ -39,6 +39,15 @@ std::uint64_t KeepNewerDepthUnits(std::uint64_t address, std::size_t bytes, std:
 bool DepthSurfacePendingResultsOverlap(std::uint64_t address, std::size_t bytes);
 bool DepthPlanesStaleOver(std::uint64_t address, std::size_t bytes);
 std::uint64_t StalePlanesSerial();
+struct DepthResultsQuery {
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    const Texture* sampled = nullptr;
+    bool over = false;
+};
+void DepthSurfacesPendingResultsOverlap(std::span<DepthResultsQuery> queries);
+std::uint64_t DepthProducerSerial();
+void HostWrittenDepthGuardsOverlap(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<bool> over);
 struct DepthPlaneStoreStatistics {
     std::uint64_t stores = 0;
     std::uint64_t units = 0;
@@ -93,8 +102,6 @@ struct WrittenStorageExtent {
 void RetireCoveredDepthSurfaces(VkDevice device, std::span<const std::pair<std::uint64_t, std::uint64_t>> written, std::span<const WrittenStorageExtent> extents);
 bool DepthSurfaceAt(std::uint64_t address);
 std::uint64_t DepthSurfaceIncarnationAt(std::uint64_t address);
-bool DepthUnitsStaleOver(std::uint64_t address, std::size_t bytes);
-bool DepthSurfaceClearPendingAt(std::uint64_t address);
 void AppendNativeDepthReadState(std::uint64_t address, std::size_t bytes, std::vector<std::uint64_t>& state);
 bool Depth16SurfaceAt(std::uint64_t address);
 bool DepthSurfaceOverlaps(VkDevice device, std::uint64_t address, std::uint64_t bytes);
