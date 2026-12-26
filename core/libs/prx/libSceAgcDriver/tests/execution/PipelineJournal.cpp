@@ -28,7 +28,6 @@
 #include "ShaderDiskCache.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "VulkanTestDevice.hpp"
-#include "ControlFlow/RequestSerializer.hpp"
 #include "tests/TemporaryFile.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -180,7 +179,8 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block) {
 
 void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::span<const std::uint32_t> pixelCode,
           bool blended = false, bool recordInputs = false, std::uint32_t inputTag = 0, bool probeRecordingQueue = false,
-          bool retryStageInputs = false, bool expectDeferredInputs = false, bool probeChangedOutput = false, bool heap = false) {
+          bool retryStageInputs = false, bool expectDeferredInputs = false, bool probeChangedOutput = false, bool heap = false,
+          bool copiedStage = false) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -270,6 +270,10 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
         pixelResult = std::move(drawnPixel);
     }
     if (recordInputs) pixelResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(invocation.Request(), pixelMemory, pixelResult, capture.get());
+    if (copiedStage) {
+        auto copy = std::make_shared<const ShaderRecompiler::RecompileResult>(*pixelResult);
+        pixelResult = AgcDriver::Graphics::RecordCopiedGraphicsPipelineStage(*pixelResult, std::move(copy));
+    }
     if (expectDeferredInputs) {
         using namespace AgcDriver::Graphics;
         FlushPipelineInputs();
@@ -719,6 +723,7 @@ struct JournalRecordHeader {
 static_assert(sizeof(JournalRecordHeader) == 24);
 
 constexpr std::uint32_t JournalModuleRecord = 1u;
+constexpr std::uint32_t JournalGraphicsRecord = 2u;
 constexpr std::uint32_t JournalComputeRecord = 3u;
 constexpr std::uint32_t JournalHeaderBytes = 32u;
 
@@ -1264,7 +1269,7 @@ void ComputeInputIdentityTests() {
     device->WaitIdle();
     Inputs::FlushPipelineJournal();
     const auto journalPath = Inputs::PipelineJournalPath();
-    const auto journal = Inputs::ReadJournalComputeRecipes(journalPath);
+    const auto journal = Inputs::ReadJournalPipelineRecipes(journalPath);
     Require(journal && journal->keys.size() == 1, "the journal reader did not find the one recorded compute recipe");
     const auto [identity, pushConstants] = journal->keys.front();
     Require(identity == Inputs::DescribedPipelineIdentity(result), "the journal reader changed the compute pipeline identity");
@@ -1309,6 +1314,26 @@ void ComputeInputIdentityTests() {
     }
     const auto streamed = check();
     Require(streamed.readable && streamed.matched == 1, "unrelated decoded requests hid a matching compute input");
+    writeStore(true);
+    {
+        const std::array portableCode{0xbf810000u};
+        const std::vector<std::byte> portableMemory(64u * 1024u);
+        const std::array regions{ShaderRecompiler::MemoryRegion{0x70000, portableMemory}};
+        ShaderRecompiler::RecompileRequest portable{};
+        portable.shader = {ShaderRecompiler::ShaderStage::Compute, 0x3000, portableCode, 0, {}};
+        portable.context.waveSize = 64;
+        portable.context.compute.emplace();
+        portable.context.memory = regions;
+        Require(Inputs::AppendPortableComputeInput(inputsPath, Inputs::MakePortableComputeInput(portable, portable.shader, {}, false, false)),
+                "the portable record fixture could not be appended");
+    }
+    const auto withPortable = check();
+    Require(withPortable.readable && withPortable.matched == 1 && withPortable.portable == 1, "a portable record hid a matching compute input or was not reported");
+    Inputs::SetPipelineInputsReadLimitForTest(4096u);
+    const auto displacedPortable = check();
+    Inputs::SetPipelineInputsReadLimitForTest(std::size_t{512} << 20u);
+    Require(displacedPortable.readable && displacedPortable.matched == 1 && displacedPortable.portable == 1,
+            "a portable record above the read limit made the store unreadable or was not reported");
     writeStore(true, true);
     Require(check().matched == 1, "a repeated compute record hid its matching request");
     recipe.pushConstants = !pushConstants;
@@ -1852,10 +1877,12 @@ int main(int argc, char** argv) {
                         return request.id == changedStage.request && request.output == changedStage.output;
                     }), "the changed graphics record did not keep its exact stage output");
                 }
-                std::ifstream journal(PipelineJournalPath(), std::ios::binary);
-                std::array<std::uint32_t, 2> journalHeader{};
-                journal.read(reinterpret_cast<char*>(journalHeader.data()), sizeof(journalHeader));
-                Require(journal && graphics.recipeFormat == journalHeader[1], "the graphics recipe version differs from the journal codec");
+                {
+                    std::ifstream headerFile(PipelineJournalPath(), std::ios::binary);
+                    std::array<std::uint32_t, 2> journalHeader{};
+                    headerFile.read(reinterpret_cast<char*>(journalHeader.data()), sizeof(journalHeader));
+                    Require(headerFile && graphics.recipeFormat == journalHeader[1], "the graphics recipe version differs from the journal codec");
+                }
                 GraphicsPipelineRecipe recipe;
                 Require(graphics.stages.size() == 2 && DecodeGraphicsPipelineRecipe(graphics.recipe, recipe) && recipe.stages.size() == 2,
                         "the recorded graphics recipe did not decode with both stages");
@@ -1884,6 +1911,139 @@ int main(int argc, char** argv) {
                     Require(read.headerValid && read.requests.size() == contents.requests.size() && read.graphics.empty(),
                             "a graphics record whose stage disagrees with its recipe on being generated was accepted");
                 }
+                const auto journal = PipelineJournalPath();
+                const auto inputs = PipelineInputsPath();
+                const auto check = [&] { return AgcDriver::Tools::CheckPipelineInputs({inputs, journal}); };
+                const auto strict = check();
+                Require(strict.readable && strict.graphics == contents.graphics.size() && strict.graphicsMatched == contents.graphics.size() && strict.graphicsSubstituted == 0,
+                        "the recorded graphics pipeline was not verified");
+                {
+                    auto older = graphics;
+                    ++older.recipeFormat;
+                    std::ofstream out(inputs, std::ios::binary | std::ios::trunc);
+                    const auto write = [&](const std::vector<std::byte>& bytes) {
+                        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                    };
+                    write(EncodePipelineInputsHeader());
+                    for (const auto& request : contents.requests) write(EncodePipelineInputRequest(request));
+                    write(EncodePipelineInputGraphics(older));
+                    for (const auto& recorded : contents.graphics) write(EncodePipelineInputGraphics(recorded));
+                    out.close();
+                    Require(out.good(), "could not write the older recipe coverage fixture");
+                    const auto mixed = check();
+                    Require(mixed.readable && mixed.graphicsMatched == strict.graphicsMatched,
+                            "a graphics record with another recipe format made the store unusable for coverage");
+                }
+                {
+                    auto legacyRecipe = recipe;
+                    legacyRecipe.state.depth.emplace();
+                    legacyRecipe.state.depthBias = true;
+                    legacyRecipe.state.depthBiasClamp = 2.0f;
+                    auto barycentric = graphics;
+                    const std::array<ShaderStage, 2> generated{ShaderStage::TessellationControl, ShaderStage::TessellationEvaluation};
+                    for (std::size_t index = 0; index < generated.size(); ++index) {
+                        PipelineInputStage stage;
+                        stage.stage = generated[index];
+                        stage.output = {17u + index, 21u + index};
+                        stage.generator = PipelineInputGenerator::BarycentricTessellation;
+                        stage.parameters.resize(static_cast<std::size_t>(PipelineInputGeneratorParameter::Count));
+                        barycentric.stages.insert(barycentric.stages.begin() + 1 + index, stage);
+                        legacyRecipe.stages.insert(legacyRecipe.stages.begin() + 1 + index, {stage.stage, stage.output, 0, false});
+                    }
+                    const auto previous = directory / "legacy-pipelines.journal";
+                    std::vector<std::byte> file;
+                    {
+                        std::ifstream source(journal, std::ios::binary);
+                        const std::vector<char> bytes((std::istreambuf_iterator<char>(source)), std::istreambuf_iterator<char>());
+                        Require(bytes.size() >= JournalHeaderBytes, "could not read the journal for the coverage fixture");
+                        const auto* data = reinterpret_cast<const std::byte*>(bytes.data());
+                        file.assign(data, data + JournalHeaderBytes);
+                        for (std::size_t cursor = JournalHeaderBytes; bytes.size() - cursor >= sizeof(JournalRecordHeader);) {
+                            JournalRecordHeader record{};
+                            std::memcpy(&record, data + cursor, sizeof(record));
+                            const auto recordBytes = JournalRecordBytes(record.payloadBytes);
+                            Require(recordBytes <= bytes.size() - cursor, "the journal for the coverage fixture ends inside a record");
+                            if (record.kind == JournalModuleRecord) file.insert(file.end(), data + cursor, data + cursor + recordBytes);
+                            cursor += recordBytes;
+                        }
+                    }
+                    for (std::size_t index = 0; index < generated.size(); ++index) {
+                        std::vector<std::byte> module(32u);
+                        const std::array<std::uint64_t, 2> identity{17u + index, 21u + index};
+                        const std::array<std::uint32_t, 2> stageBytes{static_cast<std::uint32_t>(generated[index]), 8u};
+                        std::memcpy(module.data(), identity.data(), sizeof(identity));
+                        std::memcpy(module.data() + sizeof(identity), stageBytes.data(), sizeof(stageBytes));
+                        AppendJournalRecord(file, JournalModuleRecord, module);
+                    }
+                    const auto withoutGraphics = file;
+                    AppendJournalRecord(file, JournalGraphicsRecord, EncodeGraphicsPipelineRecipe(legacyRecipe));
+                    const auto writeJournal = [&](const std::vector<std::byte>& bytes) {
+                        std::ofstream out(previous, std::ios::binary | std::ios::trunc);
+                        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                        out.close();
+                        Require(out.good(), "could not write the legacy barycentric journal");
+                    };
+                    {
+                        auto missing = withoutGraphics;
+                        missing.resize(missing.size() - JournalRecordBytes(32u));
+                        AppendJournalRecord(missing, JournalGraphicsRecord, EncodeGraphicsPipelineRecipe(legacyRecipe));
+                        writeJournal(missing);
+                        Require(!ReadJournalPipelineRecipes(previous), "a graphics recipe without its stage modules was reported as journaled");
+                    }
+                    writeJournal(file);
+                    for (std::size_t index = 1; index <= generated.size(); ++index) legacyRecipe.stages[index].generated = true;
+                    legacyRecipe.state.depthBiasClamp = 1.0f;
+                    barycentric.recipe = EncodeGraphicsPipelineRecipe(legacyRecipe);
+                    for (auto& stage : legacyRecipe.stages) stage.identity = {};
+                    barycentric.id = GraphicsPipelineInputId(barycentric.stages, EncodeGraphicsPipelineRecipe(legacyRecipe));
+                    const auto capture = directory / "barycentric.inputs";
+                    std::ofstream store(capture, std::ios::binary);
+                    const auto write = [&](const std::vector<std::byte>& bytes) {
+                        store.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                    };
+                    write(EncodePipelineInputsHeader());
+                    for (const auto& request : contents.requests) write(EncodePipelineInputRequest(request));
+                    write(EncodePipelineInputGraphics(barycentric));
+                    store.close();
+                    Require(store.good(), "could not write the barycentric coverage fixture");
+                    const auto checked = AgcDriver::Tools::CheckPipelineInputs({capture, previous});
+                    Require(checked.readable && checked.graphics == 1 && checked.graphicsMatched == 1,
+                            "format-20 coverage missed equivalent depth clamps or a legacy barycentric pair");
+                }
+                auto substituted = graphics;
+                substituted.stages.front().substitution = PipelineInputSubstitution::StandIn;
+                for (auto& stage : recipe.stages) stage.identity = {};
+                substituted.id = GraphicsPipelineInputId(substituted.stages, EncodeGraphicsPipelineRecipe(recipe));
+                const auto writeStore = [&](std::size_t requests) {
+                    std::ofstream out(inputs, std::ios::binary | std::ios::trunc);
+                    const auto write = [&](const std::vector<std::byte>& bytes) {
+                        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                    };
+                    write(EncodePipelineInputsHeader());
+                    for (std::size_t index = 0; index < requests; ++index) write(EncodePipelineInputRequest(contents.requests[index]));
+                    write(EncodePipelineInputGraphics(substituted));
+                    out.close();
+                    Require(out.good(), "the graphics input fixture could not write the input store");
+                };
+                writeStore(contents.requests.size());
+                const auto standIn = check();
+                Require(standIn.readable && standIn.graphics == contents.graphics.size() && standIn.graphicsMatched == 0 && standIn.graphicsSubstituted == 1,
+                        "a substituted graphics input was mistaken for a matching capture");
+                writeStore(0);
+                const auto missing = check();
+                Require(missing.readable && missing.graphics == contents.graphics.size() && missing.graphicsMatched == 0 && missing.graphicsSubstituted == 0,
+                        "the checker accepted graphics stages with missing requests");
+                FlushPipelineInputs();
+                Require(std::filesystem::remove(inputs), "could not reset the input store before the copied-stage draw");
+                Draw(*device, DecodeTarget(target), Program(red), false, true, 0, false, false, false, false, false, true);
+                FlushPipelineInputs();
+                const auto copied = ReadPipelineInputs(inputs);
+                Require(copied.graphics.size() == 1 && std::ranges::any_of(copied.graphics.front().stages, [](const PipelineInputStage& stage) {
+                    return stage.stage == ShaderStage::Fragment && stage.substitution == PipelineInputSubstitution::Copied;
+                }), "a draw through a copied stage was not recorded as a copied stage");
+                const auto copiedCheck = check();
+                Require(copiedCheck.readable && copiedCheck.graphicsMatched == 0 && copiedCheck.graphicsSubstituted == 1,
+                        "a draw through a copied stage was not reported as substituted");
                 return 0;
             }
             if (computeInput) {

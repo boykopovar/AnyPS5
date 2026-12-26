@@ -738,7 +738,9 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
         budgeted.requests.front().id == legacyRequest.id && budgeted.portableCompute.size() == 7 &&
         budgeted.skipped.size() == 1 &&
         budgeted.skipped.contains("unreadable: pipeline input records exceed the 512 MiB a read holds in memory") &&
-        budgeted.skipped.at("unreadable: pipeline input records exceed the 512 MiB a read holds in memory") == 1,
+        budgeted.skipped.at("unreadable: pipeline input records exceed the 512 MiB a read holds in memory") == 1 &&
+        SkipsOnlyPortableInputs(budgeted, "unreadable: pipeline input records exceed the 512 MiB a read holds in memory") &&
+        !SkipsOnlyPortableInputs(budgeted, "unreadable: torn tail"),
         "portable records displaced a legacy request under the 512 MiB budget");
 
     const auto sizedCompute = [&](char tag, std::size_t bytes) {
@@ -1297,7 +1299,7 @@ int main() try {
         const auto streamedGraphics = ReadPipelineInputs(graphicsBound, {}, [&](const PipelineInputGraphics&) { ++visitedGraphics; });
         SetPipelineInputsReadLimitForTest(std::size_t{512} << 20u);
         const std::string reason = "unreadable: pipeline input records exceed the 1 MiB a read holds in memory";
-        Require(held.recordErrors && held.skipped.contains(reason) && !held.requests.empty() && held.requests.size() < 8u &&
+        Require(held.recordErrors && held.skipped.contains(reason) && !SkipsOnlyPortableInputs(held, reason) && !held.requests.empty() && held.requests.size() < 8u &&
                      held.requests.front().imageViews.size() == wide.imageViews.size(),
                      "the reader retained image views past its memory limit instead of reporting the limit");
         Require(visited == 8u && !streamedWide.recordErrors && streamedWide.requests.empty(),

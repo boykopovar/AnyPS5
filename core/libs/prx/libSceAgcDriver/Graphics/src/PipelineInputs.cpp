@@ -520,6 +520,7 @@ std::vector<std::byte> field(PipelineInputField tag, std::span<const std::byte> 
 
 constexpr std::uint64_t MaxDecodedRequestBytes = std::uint64_t{64} << 20u;
 constexpr std::size_t RecordBookkeepingBytes = 128u;
+constexpr std::string_view HoldLimitReason = "unreadable: pipeline input records exceed the ";
 std::atomic<std::size_t> readHoldLimit{std::size_t{512} << 20u};
 
 std::size_t heldRequestBytes(const PipelineInputRequest& request) {
@@ -1050,6 +1051,10 @@ std::size_t appendPortableBatch(const std::filesystem::path& path, std::span<con
 
 }
 
+bool SkipsOnlyPortableInputs(const PipelineInputsContents& contents, std::string_view reason) {
+    return !contents.recordErrors && reason.starts_with(HoldLimitReason);
+}
+
 std::uint64_t PipelineInputsMaxBytes() {
     return std::min(PipelineSwitch("APS5_PIPELINE_INPUTS_MAX_MIB", 1024u), std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
 }
@@ -1533,7 +1538,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     std::set<PipelineInputId> seenPortable;
     std::vector<std::pair<PipelineInputKind, std::size_t>> portableOrder;
     const auto holdLimit = readHoldLimit.load(std::memory_order_relaxed);
-    const auto holdLimitReason = "unreadable: pipeline input records exceed the " + std::to_string(holdLimit >> 20u) + " MiB a read holds in memory";
+    const auto holdLimitReason = std::string(HoldLimitReason) + std::to_string(holdLimit >> 20u) + " MiB a read holds in memory";
     std::size_t heldBytes = 0;
     std::size_t heldPortableBytes = 0;
     const auto skipped = [&](const std::string& reason) { ++contents.skipped[reason]; };
