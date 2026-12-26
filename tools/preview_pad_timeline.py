@@ -1,11 +1,9 @@
 import argparse
-import errno
 import json
-import os
 import sys
 from pathlib import Path
 
-from pad_input import BUTTONS, COMMAND_FILE_BYTES, MAX_SEQUENCE
+from pad_input import BUTTONS, COMMAND_FILE_BYTES, MAX_SEQUENCE, write_stdout
 from pad_timeline import compile_timeline, load_timeline
 
 
@@ -175,19 +173,7 @@ def main(argv=None):
             lines.append("Longest contiguous button holds: " +
                          (", ".join(f"{hold['button']} {hold['longest_hold_ms']} ms" for hold in holds) or "none") + ".")
         output = "\n".join(lines) + "\n"
-    try:
-        sys.stdout.write(output)
-        sys.stdout.flush()
-    except OSError as error:
-        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
-            raise
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        try:
-            os.dup2(devnull, sys.stdout.fileno())
-        except (AttributeError, OSError, ValueError):
-            pass
-        finally:
-            os.close(devnull)
+    write_stdout(output)
     return 0
 
 
