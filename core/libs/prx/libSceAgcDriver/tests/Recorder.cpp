@@ -24040,7 +24040,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--clear-hand-over-only") {
             clearHandOverTests(device, recorder, false);
             if (!clearHandOverTests(device, recorder, true)) {
-                std::cout << "skipped, the device imports no watched host memory for the clear-key hand-over\n";
+                std::cout << "skipped, the clear-key hand-over was not tested in watched memory\n";
                 return 77;
             }
             return 0;

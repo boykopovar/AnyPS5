@@ -1091,8 +1091,12 @@ std::map<std::filesystem::path, std::string> PipelineBlobs(const std::filesystem
 
 std::size_t DriverCacheBytes(const AgcDriver::VulkanDevice& device) {
     const auto context = device.graphicsContext();
+    Require(context.pipelineCache != VK_NULL_HANDLE, "the recording device has no pipeline cache");
+    const auto getData = context.Function<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData");
     std::size_t bytes = 0;
-    Require(context.pipelineCache != VK_NULL_HANDLE && context.Function<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData")(context.device, context.pipelineCache, &bytes, nullptr) == VK_SUCCESS, "the driver did not name the size of its pipeline cache");
+    Require(getData(context.device, context.pipelineCache, &bytes, nullptr) == VK_SUCCESS, "the driver did not name the size of its pipeline cache");
+    std::vector<std::byte> data(bytes);
+    Require(getData(context.device, context.pipelineCache, &bytes, data.data()) >= VK_SUCCESS, "the driver did not return its pipeline cache");
     return bytes;
 }
 
@@ -1116,11 +1120,11 @@ void CompileOnlyReplayTests() {
         Draw(*device, DecodeTarget(target), Program(red));
         device->WaitIdle();
         AgcDriver::Graphics::FlushPipelineJournal();
-        driverHasCache = DriverCacheBytes(*device) > sizeof(VkPipelineCacheHeaderVersionOne);
+        driverHasCache = DriverCacheBytes(*device) >= sizeof(VkPipelineCacheHeaderVersionOne);
     }
     const auto directory = journalPath.parent_path();
     for (const auto& [name, bytes] : PipelineBlobs(directory)) std::filesystem::remove(directory / name);
-    if (!driverHasCache) std::puts("the driver returns no pipeline cache data past its header: the compile-only device's file is not checked");
+    if (!driverHasCache) std::puts("the driver returns no pipeline cache with a whole header: the compile-only device's file is not checked");
     const auto journalBytes = ReadFileBytes(journalPath);
     const auto before = Snapshot();
     {
