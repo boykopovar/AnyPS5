@@ -979,9 +979,35 @@ const std::array<unsigned char, 750> Cert_v1 = {
     0x4f, 0x8a, 0xfc, 0x13, 0x22, 0x58,
 };
 
-struct Input {
+struct Certificate {
     const unsigned char* data;
     std::size_t size;
+    const char* name;
+    std::size_t shard;
+};
+
+template<std::size_t N>
+constexpr Certificate Entry(const std::array<unsigned char, N>& data, const char* name, std::size_t shard) {
+    return {data.data(), N, name, shard};
+}
+
+constexpr std::size_t ShardCount = 5;
+
+constexpr Certificate Certificates[] = {
+    Entry(Cert_dsa, "dsa", 2),
+    Entry(Cert_ec_p256_sha256, "ec_p256_sha256", 2),
+    Entry(Cert_ec_p384_sha384, "ec_p384_sha384", 4),
+    Entry(Cert_ec_p521_sha512, "ec_p521_sha512", 4),
+    Entry(Cert_ed25519, "ed25519", 4),
+    Entry(Cert_future, "future", 4),
+    Entry(Cert_longserial, "longserial", 3),
+    Entry(Cert_rich, "rich", 0),
+    Entry(Cert_rsa2048_sha256, "rsa2048_sha256", 3),
+    Entry(Cert_rsa3072_sha384, "rsa3072_sha384", 2),
+    Entry(Cert_rsa4096_sha512, "rsa4096_sha512", 1),
+    Entry(Cert_rsapss, "rsapss", 3),
+    Entry(Cert_utf8name, "utf8name", 1),
+    Entry(Cert_v1, "v1", 4),
 };
 
 struct ScanResult {
@@ -1026,48 +1052,61 @@ ScanResult Probe(const unsigned char* data, std::size_t size) {
 }
 
 
-template<std::size_t N>
-ScanResult Scan(const std::array<unsigned char, N>& cert, const char* name) {
+void Add(ScanResult& total, const ScanResult& one) {
+    total.decoded += one.decoded; total.mismatch += one.mismatch; total.threw += one.threw; total.leaked += one.leaked;
+}
+
+ScanResult Scan(const Certificate& cert) {
     ScanResult total{};
-    for (std::size_t length = 0; length < N; ++length) {
-        const ScanResult one = Probe(cert.data(), length);
-        total.decoded += one.decoded; total.mismatch += one.mismatch; total.threw += one.threw; total.leaked += one.leaked;
-    }
-    for (std::size_t index = 0; index < N; ++index) {
+    for (std::size_t length = 0; length < cert.size; ++length) Add(total, Probe(cert.data, length));
+    std::vector<unsigned char> copy(cert.data, cert.data + cert.size);
+    for (std::size_t index = 0; index < cert.size; ++index) {
         for (int bit = 0; bit < 8; ++bit) {
-            auto copy = cert;
-            copy[index] ^= static_cast<unsigned char>(1u << bit);
-            const ScanResult one = Probe(copy.data(), N);
-            total.decoded += one.decoded; total.mismatch += one.mismatch; total.threw += one.threw; total.leaked += one.leaked;
+            const auto mask = static_cast<unsigned char>(1u << bit);
+            copy[index] ^= mask;
+            Add(total, Probe(copy.data(), cert.size));
+            copy[index] ^= mask;
         }
     }
     if (total.mismatch || total.leaked || total.threw)
-        std::fprintf(stderr, "%s: decoded=%d mismatch=%d threw=%d leaked=%d\n", name, total.decoded, total.mismatch, total.threw, total.leaked);
+        std::fprintf(stderr, "%s: decoded=%d mismatch=%d threw=%d leaked=%d\n", cert.name, total.decoded, total.mismatch, total.threw, total.leaked);
     return total;
 }
 
+constexpr bool EveryShardHasCertificates() {
+    for (std::size_t shard = 0; shard < ShardCount; ++shard) {
+        bool found = false;
+        for (const auto& certificate : Certificates) found = found || certificate.shard == shard;
+        if (!found) return false;
+    }
+    for (const auto& certificate : Certificates)
+        if (certificate.shard >= ShardCount) return false;
+    return true;
 }
 
-int main() {
+static_assert(EveryShardHasCertificates());
+
+bool ParseShard(const char* text, std::size_t& shard) {
+    if (text[0] < '0' || text[0] > '9') return false;
+    char* end = nullptr;
+    const auto value = std::strtoul(text, &end, 10);
+    if (*end != '\0' || value >= ShardCount) return false;
+    shard = value;
+    return true;
+}
+
+}
+
+int main(int argc, char** argv) {
+    std::size_t shard = 0;
+    if (argc > 3 || argc == 2 || (argc == 3 && (std::strcmp(argv[1], "--shard") != 0 || !ParseShard(argv[2], shard)))) {
+        std::fprintf(stderr, "usage: %s [--shard <0-%zu>]\n", argv[0], ShardCount - 1);
+        return 2;
+    }
     RegisterHeap();
-    int mismatch = 0;
-    int threw = 0;
-    int leaked = 0;
-    int decoded = 0;
-    { const ScanResult r = Scan(Cert_dsa, "dsa"); decoded += r.decoded; mismatch += r.mismatch; threw += r.threw; leaked += r.leaked; }
-    { const ScanResult r = Scan(Cert_ec_p256_sha256, "ec_p256_sha256"); decoded += r.decoded; mismatch += r.mismatch; threw += r.threw; leaked += r.leaked; }
-    { const ScanResult r = Scan(Cert_ec_p384_sha384, "ec_p384_sha384"); decoded += r.decoded; mismatch += r.mismatch; threw += r.threw; leaked += r.leaked; }
-    { const ScanResult r = Scan(Cert_ec_p521_sha512, "ec_p521_sha512"); decoded += r.decoded; mismatch += r.mismatch; threw += r.threw; leaked += r.leaked; }
-    { const ScanResult r = Scan(Cert_ed25519, "ed25519"); decoded += r.decoded; mismatch += r.mismatch; threw += r.threw; leaked += r.leaked; }
-    { const ScanResult r = Scan(Cert_future, "future"); decoded += r.decoded; mismatch += r.mismatch; threw += r.threw; leaked += r.leaked; }
-    { const ScanResult r = Scan(Cert_longserial, "longserial"); decoded += r.decoded; mismatch += r.mismatch; threw += r.threw; leaked += r.leaked; }
-    { const ScanResult r = Scan(Cert_rich, "rich"); decoded += r.decoded; mismatch += r.mismatch; threw += r.threw; leaked += r.leaked; }
-    { const ScanResult r = Scan(Cert_rsa2048_sha256, "rsa2048_sha256"); decoded += r.decoded; mismatch += r.mismatch; threw += r.threw; leaked += r.leaked; }
-    { const ScanResult r = Scan(Cert_rsa3072_sha384, "rsa3072_sha384"); decoded += r.decoded; mismatch += r.mismatch; threw += r.threw; leaked += r.leaked; }
-    { const ScanResult r = Scan(Cert_rsa4096_sha512, "rsa4096_sha512"); decoded += r.decoded; mismatch += r.mismatch; threw += r.threw; leaked += r.leaked; }
-    { const ScanResult r = Scan(Cert_rsapss, "rsapss"); decoded += r.decoded; mismatch += r.mismatch; threw += r.threw; leaked += r.leaked; }
-    { const ScanResult r = Scan(Cert_utf8name, "utf8name"); decoded += r.decoded; mismatch += r.mismatch; threw += r.threw; leaked += r.leaked; }
-    { const ScanResult r = Scan(Cert_v1, "v1"); decoded += r.decoded; mismatch += r.mismatch; threw += r.threw; leaked += r.leaked; }
-    std::fprintf(stderr, "mutation scan: decoded=%d mismatch=%d threw=%d leaked=%d\n", decoded, mismatch, threw, leaked);
-    return leaked == 0 ? 0 : 1;
+    ScanResult total{};
+    for (const auto& certificate : Certificates)
+        if (argc == 1 || certificate.shard == shard) Add(total, Scan(certificate));
+    std::fprintf(stderr, "mutation scan: decoded=%d mismatch=%d threw=%d leaked=%d\n", total.decoded, total.mismatch, total.threw, total.leaked);
+    return total.leaked == 0 ? 0 : 1;
 }

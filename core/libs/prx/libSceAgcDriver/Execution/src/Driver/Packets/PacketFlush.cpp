@@ -45,7 +45,7 @@ void Driver::flushBetweenPackets(std::uint32_t queue, std::uint32_t header, bool
     }
     if (pending.has_value()) {
         if (!labelPacket && packetFlush) submit = true;
-        if (now - *pending >= labelIdleDeadline()) submit = pendingDue = true;
+        if (pendingLabelDue(now, labelIdleDeadline())) submit = pendingDue = true;
     }
     const auto work = Graphics::Recorder::RecordedWorkSinceSubmit();
     const bool capped = !submit && !record && batchCap() != 0 && work >= batchCap();
@@ -94,7 +94,7 @@ void Driver::flushBetweenPackets(std::uint32_t queue, std::uint32_t header, bool
     if (submit || capped || probe) {
         const auto currentPending = Graphics::Recorder::PendingLabelSince();
         const bool currentCap = batchCap() != 0 && Graphics::Recorder::RecordedWorkSinceSubmit() >= batchCap();
-        const bool currentDeadline = currentPending.has_value() && std::chrono::steady_clock::now() - *currentPending >= labelFlushDeadline();
+        const bool currentDeadline = currentPending.has_value() && pendingLabelDue(std::chrono::steady_clock::now(), labelFlushDeadline());
         const bool currentPacket = currentPending.has_value() && !labelPacket && packetFlush;
         const bool labelDeadline = currentDeadline || (currentPending.has_value() && deferredDue);
         const bool idle = probe && !currentCap && !currentPacket && !labelDeadline && Graphics::Recorder::RecordedWorkSinceSubmit() >= batchIdleCap() && !localDevice->SubmittedWorkRunning();
