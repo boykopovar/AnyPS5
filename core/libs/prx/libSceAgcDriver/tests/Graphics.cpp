@@ -10967,17 +10967,6 @@ void imageTableVariantExitTests(std::string_view only) {
         Require(table.Prove() == std::pair{true, false}, "the epoch exit was taken over a remapped variant key span");
         Require(table.Prove() == std::pair{true, exits}, "the variant table did not return to the epoch exit after its keys were remapped");
     }
-    if (runs("stale-plane")) {
-        VariantExitTable table(narrowOnly);
-        DepthTarget target{tail, 0, {128, 128}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
-        target.depthSwizzle = XorSwizzleMode(TextureTileMode::kZ64KBX);
-        Require(DepthSurfaceView(table.Device(), target, false) != VK_NULL_HANDLE && !DepthPlanesStaleOver(tail, VariantExitMemory::Granule), "the depth surface over the variant's keys started out stale");
-        table.Settle();
-        const auto stamp = variantExitStamp();
-        Require(DepthSurfaceView(table.Device(), target, true) != VK_NULL_HANDLE && DepthPlanesStaleOver(tail, 1u), "the depth draw left no stale plane over the variant's keys");
-        Require(variantExitStamp() == stamp, "the depth draw moved the proof stamp");
-        Require(!table.Prove().second, "the epoch exit was taken over variant keys under a stale depth plane");
-    }
     if (runs("keys")) {
         VariantExitTable table(narrowOnly);
         table.Settle();
@@ -11024,6 +11013,18 @@ void imageTableVariantExitTests(std::string_view only) {
         Require(table.Prove() == std::pair{false, false}, "the variant table kept the narrow texture after the wide image was written");
     }
     Require(mock.live == 0, "the written variant table leaked Vulkan objects");
+    if (runs("stale-plane")) {
+        VariantExitTable table(narrowOnly);
+        DepthTarget target{tail, 0, {128, 128}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+        target.depthSwizzle = XorSwizzleMode(TextureTileMode::kZ64KBX);
+        Require(DepthSurfaceView(table.Device(), target, false) != VK_NULL_HANDLE && !DepthPlanesStaleOver(tail, VariantExitMemory::Granule), "the depth surface over the variant's keys started out stale");
+        table.Settle();
+        const auto stamp = variantExitStamp();
+        Require(DepthSurfaceView(table.Device(), target, true) != VK_NULL_HANDLE && DepthPlanesStaleOver(tail, 1u), "the depth draw left no stale plane over the variant's keys");
+        Require(variantExitStamp() == stamp, "the depth draw moved the proof stamp");
+        Require(!table.Prove().second, "the epoch exit was taken over variant keys under a stale depth plane");
+    }
+    Require(mock.live == 0, "the variant table under a stale depth plane leaked Vulkan objects");
     std::printf("image table variant exit tests passed with the epoch exit %s\n", exits ? "on" : "off");
 }
 #endif
