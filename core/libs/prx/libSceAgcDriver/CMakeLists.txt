@@ -380,7 +380,7 @@ foreach(agcBarycentricProbeVariant IN ITEMS "Vertex;vert;0;0" "Smooth;frag;0;0" 
     )
     list(APPEND agcBarycentricProbeShaderHeaders ${agcBarycentricProbeShaderHeader})
 endforeach()
-foreach(agcFirstSampleClass IN ITEMS Float Uint Sint Packed)
+foreach(agcFirstSampleClass IN ITEMS Float Uint Sint Packed Nibble NibbleTruncated)
     string(TOUPPER "${agcFirstSampleClass}" agcFirstSampleSymbol)
     set(agcFirstSampleShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/FirstSample.frag)
     set(agcFirstSampleShaderSpv ${agcTextureDetileGeneratedDir}/FirstSample${agcFirstSampleClass}.spv)
