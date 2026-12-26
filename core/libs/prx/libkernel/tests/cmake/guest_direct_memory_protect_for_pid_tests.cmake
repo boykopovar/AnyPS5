@@ -1,0 +1,11 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_direct_memory_protect_for_pid_tests ${LIBS_INCLUDE_DIR}/tests/GuestDirectMemoryProtectForPid.cpp)
+    target_include_directories(guest_direct_memory_protect_for_pid_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_direct_memory_protect_for_pid_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_direct_memory_protect_for_pid_tests)
+    add_test(NAME guest_direct_memory_protect_for_pid COMMAND guest_direct_memory_protect_for_pid_tests)
+    if(WIN32)
+        set_tests_properties(guest_direct_memory_protect_for_pid PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+endif()
