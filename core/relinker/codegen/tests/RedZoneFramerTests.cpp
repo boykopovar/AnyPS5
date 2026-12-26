@@ -568,6 +568,17 @@ void refusesRelocatingPopsIntoRsp() {
     }
 }
 
+void refusesRelocatingAllocationsOfRunTimeSize() {
+    std::vector<std::uint8_t> body{0x55, 0x48, 0x89, 0xe5, 0x48, 0x89, 0xe0, 0x48, 0x2d, 0x00, 0x01, 0x00, 0x00, 0x48, 0x89, 0xc4};
+    append(body, StoreBelowRsp);
+    append(body, LoadBelowRsp);
+    const auto input = image({framelessLeaf({}, body, {0x48, 0x89, 0xec, 0x5d, 0xc3})});
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, true);
+    require(sites.empty() && report.Relocated == 0 && report.NotRelocated.at("rsp set from a register below a pushed register") == 1, "a leaf whose allocation covers its relocated saved rbp was relocated");
+}
+
 void refusesRelocatingSegmentOperands() {
     std::vector<std::uint8_t> body = StoreBelowRsp;
     append(body, {0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00});
@@ -1717,6 +1728,7 @@ int main() {
         leavesSegmentStackDisplacementsInPlace();
         skipsFragmentsThatPopWithoutPushing();
         refusesRelocatingPopsIntoRsp();
+        refusesRelocatingAllocationsOfRunTimeSize();
         refusesRelocatingSegmentOperands();
         refusesRelocatingSegmentJumps();
         refusesRelocatingRipRelativeBranches();
