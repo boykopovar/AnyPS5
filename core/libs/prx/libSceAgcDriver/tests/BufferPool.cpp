@@ -16,6 +16,7 @@
 #include <initializer_list>
 #include <map>
 #include <limits>
+#include <list>
 #include <memory>
 #include <new>
 #include <set>
@@ -1758,6 +1759,32 @@ void HostRefusalAfterPooledCacheRelease() {
     cachedHostBuffer.reset();
 }
 
+void AllocationLimitReleasesOldestIdle() {
+    constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    constexpr std::uint32_t limit = 32;
+    mock = MockDevice{};
+    reclaimMock = ReclaimMock{};
+    {
+        auto context = mockContext();
+        MemoryAccounting::ForgetDevice(context.device);
+        context.limits.maxMemoryAllocationCount = limit;
+        context.cacheReclaim = mockCacheReclaim;
+        std::list<DeviceBuffer> held;
+        for (std::uint32_t index = 0; index + 3u < limit; ++index) held.emplace_back(context, 2 * MiB, usage);
+        {
+            DeviceBuffer newest(context, 8 * MiB, usage);
+            DeviceBuffer middle(context, 12 * MiB, usage);
+            DeviceBuffer oldest(context, 16 * MiB, usage);
+        }
+        Expect(mock.allocations == limit && mock.frees == 0, "the pool did not reach the allocation limit with three idle buffers");
+        const auto before = mock.liveBytes;
+        DeviceBuffer made(context, 24 * MiB, usage);
+        Expect(mock.frees == 1 && mock.liveBytes == before - 16 * MiB + 24 * MiB, "an allocation at the limit did not release only the oldest idle buffer");
+        Expect(reclaimMock.requests == 0, "the texture caches were asked for a slot although the pool had idle buffers");
+    }
+    Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "releasing at the allocation limit leaked a resource");
+}
+
 void RecoveryPauseAfterRefusal() {
     mock = MockDevice{};
     reclaimMock = ReclaimMock{};
@@ -2915,6 +2942,7 @@ int main(int argc, char** argv) {
         IdleReclaimPreservesImages();
         PartialSlabDoesNotRetry();
         CacheReclaimRecovery();
+        AllocationLimitReleasesOldestIdle();
         RecoveryPauseAfterRefusal();
         HostRefusalDuringRecoveryPause();
         HostSideFailureDuringRecoveryPause();

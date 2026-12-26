@@ -2845,6 +2845,8 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
         ~Done() { flag = false; }
     } done{releasing};
     const auto releasedBefore = ImageMemoryReleasedBytes();
+    const bool slotWanted = AllocationSlotWanted();
+    const auto slotPresent = slotWanted ? Recorder::Presents() : 0u;
     std::uint64_t freed = 0;
     std::size_t sampledEntries = 0;
     std::size_t storageEntries = 0;
@@ -2875,6 +2877,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
                 for (auto it = cache.entries.end(); it != cache.entries.begin() && freed < bytes;) {
                     --it;
                     if (it->source != nullptr && it->source->Dirty()) continue;
+                    if (slotWanted && (it->accounted == 0 || (slotPresent != 0 && it->present + 1u >= slotPresent))) continue;
                     if (it->texture.use_count() != 1) {
                         sawPinned = true;
                         continue;
@@ -2891,7 +2894,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
             bool sawPinned = evictUnusedSampled();
             while (freed < bytes && sawPinned) {
                 std::vector<std::shared_ptr<ShaderResources>> dropped;
-                if (!SharedResourceCache().TryDropSampled(256u, dropped) || dropped.empty()) break;
+                if (!SharedResourceCache().TryDropSampled(256u, dropped, slotWanted) || dropped.empty()) break;
                 dropped.clear();
                 freed = ImageMemoryReleasedBytes() - releasedBefore;
                 if (freed >= bytes) break;
@@ -2999,7 +3002,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
         report = count <= 5 || (count & (count - 1)) == 0;
         if (report && count > 1) std::snprintf(emptySuffix, sizeof(emptySuffix), "; %llu consecutive empty releases", static_cast<unsigned long long>(count));
     }
-    if (report) {
+    if (report && !slotWanted) {
         char kept[192] = "";
         if (storageScanned) std::snprintf(kept, sizeof(kept), "; of the %zu cached storage images, %zu with pending results and %zu used in this or the previous present were kept", storageCached, storagePending, storageRecent);
         std::fprintf(stderr, "[gpu] texture caches released %llu MiB of the %llu MiB asked for: %zu sampled entries%s, %zu storage images%s%s%s\n", static_cast<unsigned long long>(freed >> 20u), static_cast<unsigned long long>(bytes >> 20u), sampledEntries, sampledSkipped ? " (cache busy, skipped)" : "", storageEntries, storageSkipped ? " (cache or device busy, skipped)" : "", kept, emptySuffix);
@@ -6835,6 +6838,7 @@ std::shared_ptr<ShaderResources> ResourceCache::Find(const Key& key) {
         return nullptr;
     }
     entries.splice(entries.begin(), entries, found->second);
+    found->second->present = Recorder::Presents();
     noteUse(key);
     return found->second->second;
 }
@@ -7024,7 +7028,7 @@ void ResourceCache::Insert(const Key& key, std::shared_ptr<ShaderResources> reso
         entries.erase(found->second);
         index.erase(found);
     }
-    entries.emplace_front(key, std::move(resources));
+    entries.push_front(Entry{key, std::move(resources), Recorder::Presents()});
     index.emplace(key, entries.begin());
     if (capacity == 0) {
         const char* value = std::getenv("APS5_RESOURCE_CACHE_ENTRIES");
@@ -7097,12 +7101,14 @@ bool ResourceCache::TryRemoveUnusedImage(const StorageTexture* image, std::vecto
     return true;
 }
 
-bool ResourceCache::TryDropSampled(std::size_t maxEntries, std::vector<std::shared_ptr<ShaderResources>>& evicted) {
+bool ResourceCache::TryDropSampled(std::size_t maxEntries, std::vector<std::shared_ptr<ShaderResources>>& evicted, bool keepRecent) {
     std::unique_lock lock(mutex, std::try_to_lock);
     if (!lock.owns_lock()) return false;
+    const auto present = keepRecent ? Recorder::Presents() : 0u;
     for (auto it = entries.end(); it != entries.begin() && evicted.size() < maxEntries;) {
         --it;
         if (it->second->SampledTextures().empty()) continue;
+        if (present != 0 && it->present + 1u >= present) continue;
         evicted.push_back(std::move(it->second));
         index.erase(it->first);
         it = entries.erase(it);
@@ -7141,6 +7147,7 @@ bool ResourceCache::Touch(const Key& key) {
     const auto found = index.find(key);
     if (found == index.end()) return false;
     entries.splice(entries.begin(), entries, found->second);
+    found->second->present = Recorder::Presents();
     noteUse(key);
     return true;
 }
