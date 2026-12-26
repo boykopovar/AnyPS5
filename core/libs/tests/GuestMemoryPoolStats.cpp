@@ -118,7 +118,13 @@ static void CheckKernelMemoryPoolStats() {
     Require(sceKernelMemoryPoolGetBlockStats(&stats, sizeof(stats)) == 0);
     Require(stats.allocated_flushed_blocks == 0 && stats.available_flushed_blocks == 2);
 
-    Require(munmap_nid_postfix(base, kFourMiB) == 0);
+    Require(sceKernelMemoryPoolCommit(bytes, kFourMiB, 0, kProtRw, 0) == 0);
+    Require(munmap_nid_postfix(bytes + kTwoMiB, kTwoMiB) == 0);
+    Require(sceKernelMemoryPoolGetBlockStats(&stats, sizeof(stats)) == 0);
+    Require(stats.allocated_flushed_blocks == 1 && stats.available_flushed_blocks == 1);
+    Require(munmap_nid_postfix(base, kTwoMiB) == 0);
+    Require(sceKernelMemoryPoolGetBlockStats(&stats, sizeof(stats)) == 0);
+    Require(stats.allocated_flushed_blocks == 0 && stats.available_flushed_blocks == 2);
     Require(sceKernelReleaseDirectMemory(phys, kFourMiB) == 0);
 }
 

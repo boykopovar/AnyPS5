@@ -245,7 +245,7 @@ void TranslationContext::vPackB32F16(const RdnaInstruction& inst) {
     const auto half = [&](std::uint32_t index) {
         const IrU32 bits = flushF16Input(readF16Bits(sourceAt(inst, index)));
         const IrU1 nan(ir.UGreaterThan(ir.BitwiseAnd(bits.Value(), ir.Constant(0x7fffu)), ir.Constant(0x7c00u)));
-        return IrU32(ir.Select(nan.Value(), quietNan16(bits).Value(), bits.Value()));
+        return clampF16Bits(inst.destination, IrU32(ir.Select(nan.Value(), quietNan16(bits).Value(), bits.Value())));
     };
     const IrU32 low = half(0u);
     const IrU32 high(ir.ShiftLeftLogical(half(1u).Value(), ir.Constant(16u)));

@@ -17,6 +17,12 @@ static void Check(bool value, int line) {
 }
 #define Require(value) Check((value), __LINE__)
 
+static int hostWriteHits = 0;
+
+static void CountHostWrite(std::uintptr_t, std::size_t) {
+    ++hostWriteHits;
+}
+
 int main() {
     constexpr std::size_t bytes = 65536;
     constexpr std::size_t page = 4096;
@@ -54,6 +60,16 @@ int main() {
     Require(std::memcmp(host + page - 8, source.data(), 8) == 0);
     Require(!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(0x10), source.data(), 8));
     Require(errno == 71);
+    unsigned char local[16] = {};
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(CountHostWrite);
+    hostWriteHits = 0;
+    errno = 72;
+    Require(GuestCopyOut_nid_no_patch(local, source.data(), sizeof(local)));
+    Require(std::memcmp(local, source.data(), sizeof(local)) == 0);
+    Require(hostWriteHits == 1);
+    Require(GuestCopyOut_nid_no_patch(arena + page, source.data(), sizeof(local)) && hostWriteHits == 2);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(errno == 72);
     std::puts("guest copy-out arena tests passed");
     return 0;
 }

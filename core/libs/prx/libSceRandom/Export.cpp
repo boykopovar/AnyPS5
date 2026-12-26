@@ -20,11 +20,9 @@ int APS5_VABI sceRandomGetRandomNumber(void* buf, size_t size) {
     std::uint8_t temp[SCE_RANDOM_MAX_SIZE];
     HostEntropy_nid_no_patch(temp, size);
     const auto preserved = errno;
-    if (!GuestCopyOut_nid_no_patch(buf, temp, size)) {
-        errno = preserved;
-        return SCE_RANDOM_ERROR_INVALID;
-    }
+    const bool copied = GuestCopyOut_nid_no_patch(buf, temp, size);
     errno = preserved;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 

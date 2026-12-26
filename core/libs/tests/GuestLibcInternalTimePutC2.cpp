@@ -47,12 +47,24 @@ void CheckRejectsNull() {
     Require(NotImplementedCalls_nid_no_patch() == before);
 }
 
+void CheckInitRejectsUnreadableFacet() {
+    bool threw = false;
+    try {
+        _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_InitERKSt8_Locinfo_nid_postfix(
+            reinterpret_cast<GuestLocale::Facet*>(0x10), nullptr);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
+}
+
 }
 
 int main() {
     CheckMatchesTheCompleteObjectConstructor();
     CheckKeepsTheReferenceCount();
     CheckRejectsNull();
+    CheckInitRejectsUnreadableFacet();
     std::printf("libc internal wide time_put base-object constructor checks passed\n");
     return 0;
 }

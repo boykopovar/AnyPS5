@@ -1,8 +1,10 @@
 #include <ConsoleProgress.hpp>
 #include <RuntimeLayout.hpp>
 #include <NativeModules.hpp>
+#include <relinker/parsing/Self/SelfReader.hpp>
 #include <relinker/pipeline/Conversion.hpp>
 #include <Cli.hpp>
+#include <domain/ImportModule.hpp>
 #include <domain/Types.hpp>
 #include <io/FileReader.hpp>
 #include <io/NativePath.hpp>
@@ -19,6 +21,7 @@
 #include <iostream>
 #include <iterator>
 #include <random>
+#include <span>
 #include <sstream>
 #include <streambuf>
 #include <string>
@@ -51,6 +54,25 @@ struct ConvertedExecutable {
     std::vector<Relinker::GamePatch::AppliedPatch> AppliedPatches;
     std::optional<std::uint64_t> LinuxBase;
 };
+
+void RecordGuestLibcFallbacks(std::vector<Domain::CallRegistryEntry>& entries, std::span<const ConvertedExecutable> executables) {
+    for (auto& entry : entries) {
+        if (Domain::NeededLibraryName(entry.Library) != "libSceLibcInternal.prx") continue;
+        const auto symbol = entry.Nid.substr(0, entry.Nid.find('#'));
+        const auto fallback = [&](const ConvertedExecutable& executable) -> std::string {
+            const auto& section = executable.Result.DynamicSection;
+            if (std::none_of(section.NeededLibraries.begin(), section.NeededLibraries.end(), [](const auto& name) {
+                return Domain::NeededLibraryName(name) == "libSceLibcInternal.prx";
+            })) return {};
+            for (const auto& guest : section.GuestModules)
+                if (Domain::GuestLibcFallback(guest, symbol)) return guest.Path.substr(guest.Path.rfind('/') + 1);
+            return {};
+        };
+        const auto guest = fallback(executables.front());
+        if (!guest.empty() && std::all_of(executables.begin() + 1, executables.end(), [&](const auto& other) { return fallback(other) == guest; }))
+            entry.GuestLibcFallback = guest;
+    }
+}
 
 struct RegistryContents {
     std::string Registry;
@@ -103,11 +125,18 @@ std::string DryRunJson(const Cli::Args& args, const std::vector<ConvertedExecuta
     return json.str();
 }
 
+std::vector<std::uint8_t> ReadGuestElf(const std::string& path) {
+    Io::FileReader reader;
+    auto prefix = reader.ReadPrefix(path, 0x40);
+    if (Relinker::SelfReader::IsSelf(prefix)) return Relinker::SelfReader::Unwrap(reader.Read(path));
+    Relinker::ElfReader(std::move(prefix)).ValidateMagic();
+    return reader.Read(path);
+}
+
 ConvertedExecutable Convert(const Cli::Args& args, const std::string& inputPath, const std::string& absPath, const bool mainExecutable, const std::string& targetName, const std::vector<Relinker::GamePatch::PatchEntry>& patches, Cli::ConsoleProgress& progress) {
     Io::FileReader fileReader;
     Relinker::ConversionInput input;
-    Relinker::ElfReader(fileReader.ReadPrefix(inputPath, 0x40)).ValidateMagic();
-    input.Executable = fileReader.Read(inputPath);
+    input.Executable = ReadGuestElf(inputPath);
     input.InputPath = Io::NormalizePath(Io::AbsolutePath(Io::NativePath(inputPath)));
     input.OutputPath = Io::NativePath(absPath);
     Cli::NativeModules modules;
@@ -115,6 +144,7 @@ ConvertedExecutable Convert(const Cli::Args& args, const std::string& inputPath,
         modules = Cli::ReadModules(Io::NormalizePath(Io::AbsolutePath(Io::NativePath(args.inputPath))), Io::NativePath(args.sceModulePath), args.excludedSceModules, args.moduleDirectories);
         input.ModuleRoot = modules.Root;
         input.Modules = std::move(modules.Modules);
+        input.UnavailableModules = std::move(modules.UnavailableModules);
         input.RuntimeDirectories = modules.RuntimeDirectories;
     }
     const auto iconPath = Io::NativePath(args.inputPath).parent_path() / "sce_sys" / "icon0.png";
@@ -138,6 +168,7 @@ ConvertedExecutable Convert(const Cli::Args& args, const std::string& inputPath,
     options.WindowsFixedBase = mainExecutable ? args.windowsFixedBase : std::nullopt;
     options.WindowsDiagnostics = args.windowsDiagnostics && mainExecutable;
     options.LinuxFixedBase = args.linuxFixedBase;
+    options.LinuxPageZeroAlias = args.linuxPageZeroAlias;
     options.MacosFixedBase = args.macosFixedBase;
     options.ExcludedModules = args.excludedSceModules;
     options.ExecutableModules = args.executableModules;
@@ -308,7 +339,7 @@ int RunVerifyPatches(const Cli::Args& args) {
             executables.push_back({relative.generic_string(), reader.Read(Io::Utf8Path(output))});
         }
     } else {
-        executables.push_back({Io::Utf8Path(inputPath.filename()), reader.Read(args.inputPath)});
+        executables.push_back({Io::Utf8Path(inputPath.filename()), ReadGuestElf(args.inputPath)});
         std::filesystem::path moduleRoot = args.executables.empty() ? std::filesystem::path() : Io::NormalizePath(Io::AbsolutePath(Io::NativePath(args.sceModulePath)));
         if (!args.skipSceModule) {
             auto native = Cli::ReadModules(Io::NormalizePath(Io::AbsolutePath(inputPath)), Io::NativePath(args.sceModulePath), args.excludedSceModules, args.moduleDirectories);
@@ -318,7 +349,7 @@ int RunVerifyPatches(const Cli::Args& args) {
         for (const auto& executable : args.executables) {
             const auto relative = ExecutableRelative(executable);
             const auto input = ResolveExtraExecutable(moduleRoot, moduleDirectories, relative, executable);
-            executables.push_back({relative.generic_string(), reader.Read(Io::Utf8Path(input))});
+            executables.push_back({relative.generic_string(), ReadGuestElf(Io::Utf8Path(input))});
         }
     }
     const auto results = VerifyPatches(file, executables, modules, args.verifyOutput);
@@ -419,6 +450,12 @@ int Run(const int argc, char* argv[]) {
             if (!shared) throw Domain::RelinkerException("Guest modules convert differently for " + executable + ", so it cannot share them with the input executable");
             executables.push_back(std::move(converted));
         }
+        if (args.writeRegistry && args.toWindows) {
+            for (auto& executable : executables)
+                RecordGuestLibcFallbacks(executable.Result.RegistryEntries, {&executable, 1});
+            for (auto& artifact : executables.front().GuestArtifacts)
+                RecordGuestLibcFallbacks(artifact.Imports, executables);
+        }
         const auto& guestArtifacts = executables.front().GuestArtifacts;
         if (!patches.empty()) {
             std::vector<std::string> targetNames{mainTarget};
@@ -443,7 +480,7 @@ int Run(const int argc, char* argv[]) {
         const auto desktopEntry = args.toWindows || args.toMacos ? std::nullopt : desktopEntryWriter.Prepare(metadataRoot, Io::NativePath(absPath));
         std::vector<std::filesystem::path> metadataInputs;
         if (args.toWindows || desktopEntry) metadataInputs.push_back(metadataRoot / "icon0.png");
-        if (desktopEntry) metadataInputs.push_back(metadataRoot / "param.json");
+        if (desktopEntry) metadataInputs.insert(metadataInputs.end(), {metadataRoot / "param.json", metadataRoot / "param.sfo"});
 
         const auto checkOutputInputs = [&](const std::filesystem::path& path, const char* kind) {
             if (!std::filesystem::exists(path)) return;

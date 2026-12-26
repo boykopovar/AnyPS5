@@ -50,6 +50,9 @@ using IrUseList = std::vector<IrUse, IrUseAllocator<IrUse>>;
 class IrUseArena {
 public:
     IrUseArena() = default;
+    explicit IrUseArena(std::size_t bytes) {
+        if (bytes != 0u) resource = std::make_unique<std::pmr::monotonic_buffer_resource>(bytes);
+    }
     IrUseArena(IrUseArena&& other) noexcept = default;
     IrUseArena& operator=(IrUseArena&& other) noexcept {
         resource.swap(other.resource);
@@ -184,7 +187,7 @@ public:
     [[nodiscard]] IrValue* Argument(std::size_t index) const;
     [[nodiscard]] IrBlock* PhiBlock(std::size_t index) const;
     [[nodiscard]] const IrUseList& OperandUses() const;
-    void MoveUsesToHeap();
+    void MoveUses(IrUseArena& arena);
     [[nodiscard]] std::uint64_t ImmediateU64() const;
     [[nodiscard]] std::uint16_t ImmediateF16Bits() const;
     [[nodiscard]] float ImmediateF32() const;

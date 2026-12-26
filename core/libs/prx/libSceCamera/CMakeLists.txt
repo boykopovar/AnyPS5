@@ -46,4 +46,15 @@ if(BUILD_TESTING)
         set_tests_properties(guest_camera_settings PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceCamera>")
     endif()
+
+    add_test_executable(guest_camera_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestCameraBounds.cpp)
+    target_include_directories(guest_camera_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_camera_bounds_tests PRIVATE libSceCamera libc)
+    configure_windows_unwind(guest_camera_bounds_tests)
+    add_test(NAME guest_camera_bounds COMMAND guest_camera_bounds_tests)
+    set_tests_properties(guest_camera_bounds PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_camera_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceCamera>")
+    endif()
 endif()

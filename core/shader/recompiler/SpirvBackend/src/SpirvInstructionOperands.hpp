@@ -43,6 +43,7 @@ public:
             for (std::uint32_t shift = 0u; shift < 32u; shift += 8u) {
                 const auto character = static_cast<char>((instruction[index] >> shift) & 0xffu);
                 if (character == '\0') {
+                    if (name == "GLSL.std.450") glslStd450 = instruction[1];
                     if (name == "GLSL.std.450" || name.starts_with("NonSemantic.")) sets.insert(instruction[1]);
                     return;
                 }
@@ -55,7 +56,12 @@ public:
         return sets.contains(id);
     }
 
+    [[nodiscard]] bool IsGlslStd450(std::uint32_t id) const {
+        return id != 0u && id == glslStd450;
+    }
+
 private:
+    std::uint32_t glslStd450 = 0u;
     std::unordered_set<std::uint32_t> sets;
 };
 

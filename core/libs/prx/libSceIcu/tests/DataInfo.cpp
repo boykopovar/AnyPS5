@@ -1,5 +1,6 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "unicode/udata.h"
+#include "udatamem.h"
 #include <array>
 #include <bit>
 #include <cerrno>
@@ -180,6 +181,50 @@ void CheckAbsentData(std::uint16_t requested) {
 
 using OpenedData = std::unique_ptr<UDataMemory, decltype(&udata_close_nid_postfix)>;
 
+void CheckAccessors(UDataMemory* data) {
+    auto* const memory = reinterpret_cast<Icu::DataMemory*>(data);
+    errno = 73;
+    const std::int32_t length = udata_getLength_nid_postfix(memory);
+    const void* const raw = udata_getRawMemory_nid_postfix(memory);
+    Require(errno == 73, "accessors preserve errno");
+    Require(length == udata_getLength(data), "length matches bundled ICU");
+    Require(raw == udata_getRawMemory(data), "raw memory matches bundled ICU");
+    Require(raw == data->pHeader, "raw memory starts at the header");
+    Require(udata_getMemory(data) != nullptr, "payload exists");
+    if (length >= 0) {
+        std::uint16_t headerSize = 0;
+        std::memcpy(&headerSize, raw, sizeof(headerSize));
+        Require(length == data->length - headerSize, "length excludes the data header");
+        Require(static_cast<const std::uint8_t*>(udata_getMemory(data)) ==
+            static_cast<const std::uint8_t*>(raw) + headerSize, "payload follows the header");
+    }
+}
+
+void CheckAbsentAccessors() {
+    Require(udata_getLength_nid_postfix(nullptr) == -1, "absent memory has no length");
+    Require(udata_getLength_nid_postfix(nullptr) == udata_getLength(nullptr), "absent length matches ICU");
+    Require(udata_getRawMemory_nid_postfix(nullptr) == nullptr, "absent memory has no raw pointer");
+    Require(udata_getRawMemory_nid_postfix(nullptr) == udata_getRawMemory(nullptr), "absent raw pointer matches ICU");
+
+    GuestDataMemory data{};
+    Require(udata_getLength_nid_postfix(reinterpret_cast<Icu::DataMemory*>(&data)) == -1,
+            "memory without a header has no length");
+    Require(udata_getRawMemory_nid_postfix(reinterpret_cast<Icu::DataMemory*>(&data)) == nullptr,
+            "memory without a header has no raw pointer");
+
+    HeaderStorage header = MakeGuestHeader(20, HostBigEndian);
+    data.header = &header;
+    data.length = 100;
+    Require(udata_getLength_nid_postfix(reinterpret_cast<Icu::DataMemory*>(&data)) == 76,
+            "length subtracts the header size");
+    Require(udata_getRawMemory_nid_postfix(reinterpret_cast<Icu::DataMemory*>(&data)) == &header,
+            "raw pointer is the header address");
+
+    data.length = -1;
+    Require(udata_getLength_nid_postfix(reinterpret_cast<Icu::DataMemory*>(&data)) == -1,
+            "unknown length stays unknown");
+}
+
 void CheckOpenedData(UDataMemory* data) {
     Require(data != nullptr, "native data handle");
     Icu::DataInfo info{};
@@ -187,6 +232,7 @@ void CheckOpenedData(UDataMemory* data) {
     udata_getInfo_nid_postfix(reinterpret_cast<Icu::DataMemory*>(data), &info);
     Require(info.size == sizeof(info) && std::memcmp(info.dataFormat, "Nrm2", 4) == 0, "normalization metadata");
     Require(udata_getMemory(data) != nullptr, "normalization payload");
+    CheckAccessors(data);
 }
 
 void CheckDataOpen() {
@@ -311,4 +357,5 @@ int main() {
 
     CheckDataOpen();
     CheckDataChoice();
+    CheckAbsentAccessors();
 }

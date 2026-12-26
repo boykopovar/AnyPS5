@@ -13,6 +13,9 @@ namespace AudioPropagation {
 inline constexpr std::int32_t ErrorInvalidArgument = static_cast<std::int32_t>(0x8A700001);
 inline constexpr std::int32_t ErrorInvalidHandle = static_cast<std::int32_t>(0x8A700002);
 inline constexpr std::int32_t ErrorNullPointer = static_cast<std::int32_t>(0x8A700003);
+inline constexpr std::int32_t ErrorInsufficientMemory = static_cast<std::int32_t>(0x8A700004);
+inline constexpr std::int32_t ErrorInvalidFormat = static_cast<std::int32_t>(0x8A700005);
+inline constexpr std::int32_t ErrorLimitReached = static_cast<std::int32_t>(0x8A700006);
 inline constexpr std::int32_t ErrorInvalidDescriptor = static_cast<std::int32_t>(0x8A700007);
 
 inline constexpr std::uint32_t MaterialId = 0x010107d1;
@@ -200,6 +203,73 @@ static_assert(offsetof(PathEntry, path) == 16);
 static_assert(offsetof(PathEntry, data) == 24);
 static_assert(offsetof(PathEntry, gain) == 32);
 
+inline constexpr AudioPropagationHandle DefaultMaterialHandle = 0x4000000200000000ull;
+
+inline constexpr std::size_t MaterialInfoWireSize = 0x4c;
+struct MaterialInfo {
+    AudioPropagationHandle system;
+    std::uint32_t id;
+    std::uint32_t reserved0;
+    std::uint64_t size;
+    std::array<std::uint8_t, 15> opaque;
+    std::uint8_t reserved1;
+    std::array<std::uint8_t, 28> parameters;
+    std::uint32_t reserved2;
+    std::uint32_t index;
+};
+static_assert(MaterialInfoWireSize == 0x4c);
+static_assert(offsetof(MaterialInfo, system) == 0x00);
+static_assert(offsetof(MaterialInfo, id) == 0x08);
+static_assert(offsetof(MaterialInfo, size) == 0x10);
+static_assert(offsetof(MaterialInfo, opaque) == 0x18);
+static_assert(offsetof(MaterialInfo, reserved1) == 0x27);
+static_assert(offsetof(MaterialInfo, parameters) == 0x28);
+static_assert(offsetof(MaterialInfo, reserved2) == 0x44);
+static_assert(offsetof(MaterialInfo, index) == 0x48);
+static_assert(offsetof(MaterialInfo, index) + sizeof(std::uint32_t) == MaterialInfoWireSize);
+
+struct PortalInfo {
+    AudioPropagationHandle system;
+    std::array<std::array<float, 4>, 4> rows;
+    std::array<AudioPropagationHandle, 2> rooms;
+};
+
+static_assert(sizeof(PortalInfo) == 0x58);
+static_assert(offsetof(PortalInfo, rows) == 0x08);
+static_assert(offsetof(PortalInfo, rooms) == 0x48);
+
+struct AudioPathPointInfo {
+    float position[4];
+    float gain;
+    std::uint32_t reserved;
+    AudioPropagationHandle material;
+};
+
+static_assert(sizeof(AudioPathPointInfo) == 0x20);
+static_assert(offsetof(AudioPathPointInfo, position) == 0x00);
+static_assert(offsetof(AudioPathPointInfo, gain) == 0x10);
+static_assert(offsetof(AudioPathPointInfo, reserved) == 0x14);
+static_assert(offsetof(AudioPathPointInfo, material) == 0x18);
+
+struct AudioPathInfo {
+    AudioPropagationHandle system;
+    std::uint32_t index;
+    std::uint32_t pointCount;
+    float gain;
+    float attenuation;
+    float parameter18;
+    std::uint32_t flags;
+};
+
+static_assert(sizeof(AudioPathInfo) == 0x20);
+static_assert(offsetof(AudioPathInfo, system) == 0x00);
+static_assert(offsetof(AudioPathInfo, index) == 0x08);
+static_assert(offsetof(AudioPathInfo, pointCount) == 0x0c);
+static_assert(offsetof(AudioPathInfo, gain) == 0x10);
+static_assert(offsetof(AudioPathInfo, attenuation) == 0x14);
+static_assert(offsetof(AudioPathInfo, parameter18) == 0x18);
+static_assert(offsetof(AudioPathInfo, flags) == 0x1c);
+
 struct RenderInfo {
     AudioPropagationStructDescriptor desc;
     AudioPropagationHandle source;
@@ -254,9 +324,13 @@ std::int32_t APS5_VABI sceAudioPropagationSourceSetAudioPaths(AudioPropagationHa
 std::int32_t APS5_VABI sceAudioPropagationSourceSetAudioPath(AudioPropagationHandle path, const AudioPropagation::AudioPath* data, float gain);
 std::int32_t APS5_VABI sceAudioPropagationSourceRender(AudioPropagationHandle system, AudioPropagation::RenderInfo* infos, std::uint32_t count);
 std::int32_t APS5_VABI sceAudioPropagationSourceQueryAudioPaths(AudioPropagationHandle source, std::uint64_t* paths, std::size_t size);
-int APS5_VABI sceAudioPropagationMaterialQueryInfo();
-int APS5_VABI sceAudioPropagationAudioPathQueryInfo();
-int APS5_VABI sceAudioPropagationPortalQueryInfo();
+std::int32_t APS5_VABI sceAudioPropagationMaterialQueryInfo(AudioPropagationHandle material, AudioPropagation::MaterialInfo* info);
+std::int32_t APS5_VABI sceAudioPropagationAudioPathQueryInfo(AudioPropagationHandle path, AudioPropagation::AudioPathInfo* info);
+std::int32_t APS5_VABI sceAudioPropagationPortalQueryInfo(AudioPropagationHandle portal, AudioPropagation::PortalInfo* info, std::size_t size);
+int APS5_VABI libSceAudioPropagationUnknown_fOTrQvqzABM_nid_no_patch(AudioPropagationHandle system, AudioPropagationHandle* handles, std::size_t size);
+int APS5_VABI libSceAudioPropagationUnknown_TrQMW7ARZXY_nid_no_patch(AudioPropagationHandle system, AudioPropagationHandle* handles, std::size_t size);
+int APS5_VABI libSceAudioPropagationUnknown_mdH4mANi9GI_nid_no_patch(AudioPropagationHandle system, AudioPropagationHandle* handles, std::uint32_t capacity);
+int APS5_VABI libSceAudioPropagationUnknown_o0gGIp1vd6A_nid_no_patch(AudioPropagationHandle system, AudioPropagationHandle* handles, std::uint32_t capacity);
 
 }
 

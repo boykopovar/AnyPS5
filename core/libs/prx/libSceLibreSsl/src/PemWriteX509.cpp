@@ -40,6 +40,16 @@ struct X509Algor {
     const Asn1Type* parameter;
 };
 
+struct CertificateHead {
+    const void* certificateInfo;
+    const void* signatureAlgorithm;
+    const void* signature;
+};
+
+static_assert(offsetof(LibreSslX509, certificateInfo) == offsetof(CertificateHead, certificateInfo));
+static_assert(offsetof(LibreSslX509, signatureAlgorithm) == offsetof(CertificateHead, signatureAlgorithm));
+static_assert(offsetof(LibreSslX509, signature) == offsetof(CertificateHead, signature));
+
 class PreservedErrno {
 public:
     PreservedErrno() : saved(errno) {}
@@ -53,8 +63,7 @@ template <typename T>
 T CopyIn(const T* source, const char* function) {
     PreservedErrno guard;
     T value{};
-    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value))) GuestFault_nid_no_patch(function);
     return value;
 }
 
@@ -64,8 +73,7 @@ std::vector<unsigned char> CopyBytes(const unsigned char* source, std::size_t co
     std::vector<unsigned char> bytes(count);
     for (std::size_t offset = 0; offset < count; offset += ChunkBytes) {
         const std::size_t chunk = count - offset < ChunkBytes ? count - offset : ChunkBytes;
-        if (!GuestCopyIn_nid_no_patch(bytes.data() + offset, source + offset, chunk))
-            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        if (!GuestCopyIn_nid_no_patch(bytes.data() + offset, source + offset, chunk)) GuestFault_nid_no_patch(function);
     }
     return bytes;
 }
@@ -160,20 +168,23 @@ std::size_t SequenceContentSize(const std::vector<unsigned char>& bytes, const c
     return length;
 }
 
-std::vector<unsigned char> CertificateDer(LibreSslX509* certificate) {
-    const auto* info = static_cast<const LibreSslX509CertInfo*>(certificate->certificateInfo);
-    if (!info || !info->enc.enc || info->enc.len <= 0 || info->enc.modified)
+std::vector<unsigned char> CertificateDer(const LibreSslX509* certificate) {
+    const CertificateHead head = CopyIn(reinterpret_cast<const CertificateHead*>(certificate), Function);
+    if (!head.certificateInfo)
         NotImplemented_nid_no_patch("PEM_write_bio_X509: a certificate without a cached TBSCertificate");
-    if (static_cast<std::uint64_t>(info->enc.len) > std::numeric_limits<std::size_t>::max())
+    const LibreSslX509CertInfo info = CopyIn(static_cast<const LibreSslX509CertInfo*>(head.certificateInfo), Function);
+    if (!info.enc.enc || info.enc.len <= 0 || info.enc.modified)
+        NotImplemented_nid_no_patch("PEM_write_bio_X509: a certificate without a cached TBSCertificate");
+    if (static_cast<std::uint64_t>(info.enc.len) > std::numeric_limits<std::size_t>::max())
         NotImplemented_nid_no_patch("PEM_write_bio_X509: a TBSCertificate longer than a host allocation");
     const std::vector<unsigned char> tbs =
-        CopyBytes(info->enc.enc, static_cast<std::size_t>(info->enc.len), Function);
+        CopyBytes(info.enc.enc, static_cast<std::size_t>(info.enc.len), Function);
     SequenceContentSize(tbs, Function);
 
     std::vector<unsigned char> content = tbs;
-    const std::vector<unsigned char> algorithm = AlgorithmIdentifier(certificate->signatureAlgorithm, Function);
+    const std::vector<unsigned char> algorithm = AlgorithmIdentifier(head.signatureAlgorithm, Function);
     content.insert(content.end(), algorithm.begin(), algorithm.end());
-    const std::vector<unsigned char> signature = SignatureElement(certificate->signature, Function);
+    const std::vector<unsigned char> signature = SignatureElement(head.signature, Function);
     content.insert(content.end(), signature.begin(), signature.end());
 
     std::vector<unsigned char> der;

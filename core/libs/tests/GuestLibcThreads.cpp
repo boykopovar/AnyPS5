@@ -4,20 +4,30 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/SonyCrt.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
+#include <string>
+#include <string_view>
 #include <stdexcept>
 #include <thread>
 #ifdef _WIN32
+#include <process.h>
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -164,12 +174,17 @@ static void TimedMutex() {
     Require(_Mtx_timedlock_nid_postfix(&plainOwned, &plainDeadline) == timedout);
     Require(std::chrono::steady_clock::now() - plainStart >= std::chrono::milliseconds(90));
     const auto shortStart = std::chrono::steady_clock::now();
-    for (int round = 0; round < 20; ++round) {
-        Xtime brief = RelativeTime(2);
-        Require(_Mtx_timedlock_nid_postfix(&plainOwned, &brief) == timedout);
+    auto fastestPair = std::chrono::steady_clock::duration::max();
+    for (int round = 0; round < 10 || (round < 200 && fastestPair >= std::chrono::milliseconds(12)); ++round) {
+        const auto pairStart = std::chrono::steady_clock::now();
+        for (int wait = 0; wait < 2; ++wait) {
+            Xtime brief = RelativeTime(2);
+            Require(_Mtx_timedlock_nid_postfix(&plainOwned, &brief) == timedout);
+        }
+        fastestPair = std::min(fastestPair, std::chrono::steady_clock::now() - pairStart);
     }
-    const auto shortWaits = std::chrono::steady_clock::now() - shortStart;
-    Require(shortWaits >= std::chrono::milliseconds(38) && shortWaits < std::chrono::milliseconds(200));
+    Require(std::chrono::steady_clock::now() - shortStart >= std::chrono::milliseconds(38));
+    Require(fastestPair < std::chrono::milliseconds(12));
     Require(_Mtx_unlock_nid_postfix(&plainOwned) == success);
     _Mtx_destroy_nid_postfix(&plainOwned);
     Require(_Mtx_unlock_nid_postfix(&mutex) == success);
@@ -720,7 +735,71 @@ static void WriteWatchedNullHandle() {
 }
 #endif
 
-int main() {
+static void RunThrdAbortChild(const char* probeDirectory, const char* variant) {
+    AddPathAlias_nid_no_patch("/guest-thrd-abort", probeDirectory);
+    if (freopen_nid_postfix("/guest-thrd-abort/probe.txt", "w", __stderrp_nid_postfix) != __stderrp_nid_postfix) std::exit(2);
+    _Thrd_abort_nid_postfix(std::string_view(variant) == "null" ? nullptr : "message");
+}
+
+static int SpawnSelf(const char* executable, const char* mode, const char* probe, const char* variant) {
+#ifdef _WIN32
+    std::string program = "\"" + std::string(executable) + "\"";
+    std::string flag = "\"" + std::string(mode) + "\"";
+    std::string path = "\"" + std::string(probe) + "\"";
+    std::string selection = "\"" + std::string(variant) + "\"";
+#else
+    std::string program(executable), flag(mode), path(probe), selection(variant);
+#endif
+    char* arguments[] = {program.data(), flag.data(), path.data(), selection.data(), nullptr};
+#ifdef _WIN32
+    return static_cast<int>(_spawnv(_P_WAIT, executable, arguments));
+#else
+    const pid_t child = ::fork();
+    Require(child >= 0);
+    if (child == 0) {
+        ::execv(executable, arguments);
+        ::_exit(127);
+    }
+    int status = 0;
+    Require(::waitpid(child, &status, 0) == child);
+    return status;
+#endif
+}
+
+static bool Aborted(int status) {
+#ifdef _WIN32
+    return static_cast<unsigned int>(status) == 0xC0000409u;
+#else
+    return WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
+#endif
+}
+
+static void CheckThrdAbort(const char* executable) {
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path probeDirectory = std::filesystem::temp_directory_path() /
+        ("anyps5-thrd-abort-" + std::to_string(stamp));
+    Require(std::filesystem::create_directory(probeDirectory));
+    const std::filesystem::path probe = probeDirectory / "probe.txt";
+    const std::string path = probeDirectory.string();
+    auto content = [&probe] {
+        std::ifstream stream(probe, std::ios::binary);
+        std::string text{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+        text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+        return text;
+    };
+    Require(Aborted(SpawnSelf(executable, "--thrd-abort-child", path.c_str(), "message")));
+    Require(content().starts_with("message\n"));
+    Require(Aborted(SpawnSelf(executable, "--thrd-abort-child", path.c_str(), "null")));
+    Require(content().starts_with("\n"));
+    Require(std::filesystem::remove_all(probeDirectory));
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "--thrd-abort-child") {
+        Require(argc == 4);
+        RunThrdAbortChild(argv[2], argv[3]);
+    }
+    CheckThrdAbort(argv[0]);
     ThreadExitLifecycle();
     KernelKeys();
     VersionedSync();

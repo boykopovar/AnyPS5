@@ -15,6 +15,8 @@ constexpr int ErrorNotInit = static_cast<int>(0x802E0002u);
 constexpr int ErrorNotOpen = static_cast<int>(0x802E0004u);
 constexpr int ErrorFormatUnknown = static_cast<int>(0x802E0007u);
 constexpr int ErrorNotConnected = static_cast<int>(0x802E0010u);
+constexpr int MbisAccessDenied = static_cast<int>(0x809B0080u);
+constexpr int MbisFatal = static_cast<int>(0x809B00FFu);
 constexpr std::int32_t SystemUser = 0xFF;
 
 void Require(bool condition, const char* message) {
@@ -273,6 +275,25 @@ void CheckClose() {
 
 }
 
+void CheckMbusAndInertAnswers() {
+    Require(sceCameraChangeAppModuleState(0) == MbisAccessDenied, "change module state 0 must answer MBIS_ACCESS_DENIED");
+    for (const std::int32_t id : {1, 2, 3, -1}) {
+        Require(sceCameraChangeAppModuleState(id) == MbisFatal, "change module state must answer MBIS_FATAL for a non-zero id");
+    }
+    unsigned char buffer[16];
+    for (unsigned char& byte : buffer) byte = 0xA5;
+    Require(sceCameraSetAppModuleFocus(0, buffer) == MbisAccessDenied, "app module focus 0 must answer MBIS_ACCESS_DENIED");
+    Require(sceCameraSetAppModuleFocus(1, buffer) == MbisAccessDenied, "app module focus 1 must answer MBIS_ACCESS_DENIED");
+    Require(sceCameraSetAppModuleFocus(1, nullptr) == MbisAccessDenied, "app module focus must not read its second argument");
+    bool untouched = true;
+    for (unsigned char byte : buffer) untouched = untouched && byte == 0xA5;
+    Require(untouched, "app module focus must write nothing");
+    Require(sceCameraWaitForEveReady() == 0, "waiting for Eve must answer 0");
+    Require(sceCameraSetUacModeInternal() == 0, "the UAC mode setter must answer 0");
+    Require(sceCameraSetProcessFocus(0, buffer) == 0, "process focus must answer 0");
+    Require(sceCameraSetProcessFocusByHandle(0) == 0, "process focus by handle must answer 0");
+}
+
 int main() {
     Require(sceCameraIsAttached(0) == 0, "camera 0 must be reported as not attached");
     Require(sceCameraIsAttached(1) == 0, "camera 1 must be reported as not attached");
@@ -317,6 +338,7 @@ int main() {
     CheckStart();
     CheckFrames();
     CheckClose();
+    CheckMbusAndInertAnswers();
     Require(sceCameraGetCalibData() == ErrorNotConnected, "calibration data must report NOT_CONNECTED after closing");
     return 0;
 }

@@ -29,7 +29,17 @@ void Driver::classifyDiffering(std::uint64_t program, std::uint64_t key, const D
     if (std::find(ring.begin(), ring.end(), valueSet(fresh)) != ring.end()) ++counters.differingMatchedPrior;
     ring.push_front(valueSet(old));
     while (ring.size() > 3) ring.pop_back();
-    if (priorValueSets.size() > dispatchCacheEntries()) priorValueSets.clear();
+    if (priorValueSets.size() > dispatchCacheEntries()) {
+        bool drop = false;
+        for (auto it = priorValueSets.begin(); it != priorValueSets.end();) {
+            drop = !drop;
+            if (!drop) {
+                ++it;
+                continue;
+            }
+            it = priorValueSets.erase(it);
+        }
+    }
     if (old.runs != fresh.runs || oldWords.size() != freshWords.size()) {
         ++counters.differingRunsChanged;
         ++counters.differingWalk;

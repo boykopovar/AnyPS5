@@ -361,16 +361,21 @@ void PrivateGate(AgcDriver::VulkanDevice& device) {
     Block flexible(2 * BlockBytes, 0);
     GuestArena::GuestArenaCommit_nid_postfix(flexible.data + BlockBytes, BlockBytes, PAGE_READONLY, BlockBytes);
     const auto decided = AgcDriver::Graphics::PrepareImportWatch(context);
-    const auto before = ColorTargetCounts();
+    const auto asked = ColorTargetCounts();
     AgcDriver::Graphics::SetImportWatch(context, ImportWatch::Unwatch);
-    const auto* compared = AgcDriver::Graphics::HostImportFor(context, direct.Address(), TargetBytes, ImportRequester::ColorTarget);
+    const auto* settled = AgcDriver::Graphics::HostImportFor(context, direct.Address(), TargetBytes, ImportRequester::ColorTarget);
+    const bool keepsWatch = settled == nullptr || (!settled->unwatched && direct.Watched());
+    const auto first = ColorTargetCounts();
+    if (settled != nullptr) AgcDriver::Graphics::ClearHostImports(context.device);
+    const auto before = settled != nullptr ? ColorTargetCounts() : asked;
     AgcDriver::Graphics::SetImportWatch(context, ImportWatch::Watch);
     const auto* readOnly = AgcDriver::Graphics::HostImportFor(context, flexible.Address(), TargetBytes, ImportRequester::ColorTarget);
     const auto refused = ColorTargetCounts();
     const auto* watched = AgcDriver::Graphics::HostImportFor(context, direct.Address(), TargetBytes, ImportRequester::ColorTarget);
     const auto made = ColorTargetCounts();
     AgcDriver::Graphics::SetImportWatch(context, decided);
-    Require(compared == nullptr, "private gate: a color target's import of direct memory under the settle floor was made where it would be compared");
+    Require(keepsWatch, "private gate: a color target's import of direct memory under the settle floor was made where it would be compared");
+    Require(settled == nullptr || (first.made == asked.made + 1 && first.refused == asked.refused && first.failed == asked.failed), "private gate: a settled color target import was counted wrongly");
     Require(readOnly == nullptr && refused.made == before.made && refused.refused == before.refused && refused.failed == before.failed, "private gate: a color target's import was made of private memory committed read-only while registered writable, or a refused color target import was counted");
     Require(watched != nullptr && made.made == before.made + 1 && made.failed == before.failed, "private gate: a color target's import of direct memory registered writable was not made where imports stay watched");
 }
@@ -438,11 +443,15 @@ void Compared(AgcDriver::VulkanDevice& device) {
     Seed(block, seed);
     Require(block.Watched(), "compared import: the color target is not write-watched");
     Draw(device, block);
-    const auto* recorder = AgcDriver::Graphics::Recorder::Active();
-    Require(recorder == nullptr || recorder->Idle(), "compared import: a linear target whose host import would be compared was drawn into a resident image");
-    Require(AgcDriver::Graphics::ExistingHostImportFor(context, block.Address(), TargetBytes) == nullptr, "compared import: the draw made a host import that leaves the target's memory compared");
-    Require(StorageTexture::FindPending(block.Address(), TargetBytes) == nullptr, "compared import: the drawn linear target has a pending resident image");
-    Require(block.Watched(), "compared import: the draw took the color target out of the write watch");
+    if (const auto* settled = AgcDriver::Graphics::ExistingHostImportFor(context, block.Address(), TargetBytes); settled != nullptr) {
+        Require(!settled->unwatched, "compared import: the draw made a host import that leaves the target's memory compared");
+        ExpectRecorded(context, block, "compared import, settled instead");
+    } else {
+        const auto* recorder = AgcDriver::Graphics::Recorder::Active();
+        Require(recorder == nullptr || recorder->Idle(), "compared import: a linear target whose host import would be compared was drawn into a resident image");
+        Require(StorageTexture::FindPending(block.Address(), TargetBytes) == nullptr, "compared import: the drawn linear target has a pending resident image");
+        Require(block.Watched(), "compared import: the draw took the color target out of the write watch");
+    }
     device.WaitIdle();
     Check(block, seed, "compared import, after the device wait");
     AgcDriver::Graphics::SetImportWatch(context, decided);

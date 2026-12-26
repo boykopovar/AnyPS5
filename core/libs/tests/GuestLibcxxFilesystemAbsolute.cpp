@@ -1,16 +1,20 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/LibcxxWeakCount.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <typeinfo>
 #include <vector>
 
 #ifdef _WIN32
@@ -18,12 +22,20 @@
 #else
 #include <sys/mman.h>
 #endif
+#ifdef __APPLE__
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+extern "C" {
+extern const void* const _ZTVSt9bad_alloc_nid_postfix[5];
+}
 
 namespace {
 
 constexpr auto Absolute = _ZNSt3__14__fs10filesystem10__absoluteERKNS1_4pathEPNS_10error_codeE_nid_postfix;
-constexpr char NotImplementedMessage[] =
-    "_ZNSt3__14__fs10filesystem10__absoluteERKNS1_4pathEPNS_10error_codeE_nid_postfix not implemented";
+constexpr char SystemErrorWhat[] = "in current_path: call to getcwd failed: No such file or directory";
+constexpr char FilesystemErrorWhat[] = "filesystem error: in current_path: call to getcwd failed: No such file or directory";
 constexpr char FaultMessage[] =
     "_ZNSt3__14__fs10filesystem10__absoluteERKNS1_4pathEPNS_10error_codeE_nid_postfix called with an input the console module faults on";
 
@@ -34,6 +46,53 @@ struct ErrorCode {
     std::uint32_t reserved;
     const void* category;
 };
+
+struct Control {
+    const void* vtable;
+    std::uint64_t sharedOwners;
+    std::int64_t weakOwners;
+    Descriptor path1;
+    Descriptor path2;
+    Descriptor what;
+};
+
+struct ThrownError {
+    const void* vtable;
+    const char* message;
+    ErrorCode code;
+    Descriptor* storage;
+    Control* control;
+};
+
+static_assert(sizeof(Control) == 96);
+static_assert(sizeof(ThrownError) == 48);
+
+std::size_t liveAllocations = 0;
+std::size_t failingAllocation = 0;
+
+void* APS5_VABI CountedAllocate(std::size_t bytes) {
+    if (failingAllocation != 0 && --failingAllocation == 0) return nullptr;
+    void* const pointer = std::malloc(bytes ? bytes : 1);
+    if (pointer != nullptr) ++liveAllocations;
+    return pointer;
+}
+
+void APS5_VABI CountedFree(void* pointer) {
+    if (pointer == nullptr) return;
+    --liveAllocations;
+    std::free(pointer);
+}
+
+void* APS5_VABI CountedCalloc(std::size_t count, std::size_t bytes) {
+    void* const pointer = std::calloc(count ? count : 1, bytes ? bytes : 1);
+    if (pointer != nullptr) ++liveAllocations;
+    return pointer;
+}
+
+void* APS5_VABI CountedReallocate(void*, std::size_t) { throw std::runtime_error("unexpected reallocation"); }
+void* APS5_VABI CountedAlign(std::size_t, std::size_t) { throw std::runtime_error("unexpected aligned allocation"); }
+void* APS5_VABI CountedRealign(void*, std::size_t, std::size_t) { throw std::runtime_error("unexpected aligned reallocation"); }
+int APS5_VABI CountedPosixAlign(void**, std::size_t, std::size_t) { throw std::runtime_error("unexpected posix_memalign"); }
 
 void Require(bool condition, const char* failure) {
     if (condition) return;
@@ -88,16 +147,169 @@ void RequireLong(const Descriptor& result, const std::string& expected, std::uin
     _ZdlPv_nid_postfix(data);
 }
 
-void RequireNotImplemented(const Descriptor& path, ErrorCode* error, const char* failure) {
-    Descriptor result{};
-    try {
-        Absolute(&result, &path, error);
-    } catch (const std::runtime_error& thrown) {
-        Require(std::strcmp(thrown.what(), NotImplementedMessage) == 0, failure);
-        return;
-    }
-    Require(false, failure);
+const LibcException::TypeRecord* TypeOf(const void* vtable) {
+    return static_cast<const LibcException::TypeRecord*>(static_cast<const void* const*>(vtable)[-1]);
 }
+
+const char* KindOf(const LibcException::TypeRecord* type) {
+    return static_cast<const LibcException::TypeRecord*>(type->vtable[-1])->name;
+}
+
+Control* CheckThrown(const ThrownError& error, std::size_t before) {
+    const auto* type = reinterpret_cast<const LibcException::TypeRecord*>(__cxa_current_exception_type_nid_postfix());
+    Require(type == TypeOf(error.vtable) && std::strcmp(type->name, "NSt3__14__fs10filesystem16filesystem_errorE") == 0 &&
+                std::strcmp(KindOf(type), "N10__cxxabiv120__si_class_type_infoE") == 0 &&
+                type->base == &_ZTINSt3__112system_errorE_nid_postfix,
+            "a failing getcwd did not throw libc++ filesystem_error");
+    const auto* slots = static_cast<const void* const*>(error.vtable);
+    Require(reinterpret_cast<const std::ptrdiff_t*>(slots)[-2] == 0, "filesystem_error vtable has an offset");
+    using What = const char* (APS5_VABI*)(const void*);
+    Require(std::strcmp(reinterpret_cast<What>(const_cast<void*>(slots[2]))(&error), FilesystemErrorWhat) == 0,
+            "filesystem_error::what did not prefix the system_error message");
+    Require(std::strcmp(error.message, SystemErrorWhat) == 0, "system_error message is not the libc++ current_path message");
+    Require(error.code.value == 2 && error.code.category == _ZNSt3__116generic_categoryEv_nid_postfix(),
+            "filesystem_error did not carry ENOENT in generic_category");
+    Control* const control = error.control;
+    Require(control != nullptr && error.storage == &control->path1, "filesystem_error storage is not the emplaced control block payload");
+    Require(control->sharedOwners == 0 && control->weakOwners == 0, "filesystem_error control block counts are not one owner");
+    const auto zero = [](const Descriptor& path) { return std::all_of(path.begin(), path.end(), [](unsigned char byte) { return byte == 0; }); };
+    Require(zero(control->path1) && zero(control->path2), "filesystem_error paths are not empty");
+    std::uint64_t flags = 0;
+    std::uint64_t size = 0;
+    const char* data = nullptr;
+    std::memcpy(&flags, control->what.data(), sizeof(flags));
+    std::memcpy(&size, control->what.data() + 8, sizeof(size));
+    std::memcpy(&data, control->what.data() + 16, sizeof(data));
+    Require(flags == 97 && size == sizeof(FilesystemErrorWhat) - 1 && std::strcmp(data, FilesystemErrorWhat) == 0,
+            "filesystem_error what string does not have the libc++ format_string capacity");
+    const auto* controlSlots = static_cast<const void* const*>(control->vtable);
+    const auto* controlType = TypeOf(control->vtable);
+    Require(reinterpret_cast<const std::ptrdiff_t*>(controlSlots)[-2] == 0 &&
+                std::strcmp(controlType->name,
+                            "NSt3__120__shared_ptr_emplaceINS_4__fs10filesystem16filesystem_error8_StorageENS_9allocatorIS4_EEEE") == 0 &&
+                std::strcmp(KindOf(controlType), "N10__cxxabiv120__si_class_type_infoE") == 0 &&
+                controlType->base == reinterpret_cast<const LibcException::TypeRecord*>(&_ZTINSt3__119__shared_weak_countE_nid_postfix),
+            "filesystem_error control block is not a libc++ __shared_ptr_emplace");
+#ifndef _WIN32
+    Require(controlSlots[3] == reinterpret_cast<const void*>(&_ZNKSt3__119__shared_weak_count13__get_deleterERKSt9type_info_nid_postfix),
+            "filesystem_error control block does not use the __shared_weak_count deleter lookup");
+#endif
+    Require(liveAllocations == before + 2, "filesystem_error did not allocate its control block and what string");
+    return control;
+}
+
+void ReleaseShared(Control* kept, std::size_t before) {
+    Require(liveAllocations == before + 2 && kept->sharedOwners == 0, "a shared filesystem_error storage was released early");
+    std::uint64_t size = 0;
+    const char* data = nullptr;
+    std::memcpy(&size, kept->what.data() + 8, sizeof(size));
+    std::memcpy(&data, kept->what.data() + 16, sizeof(data));
+    Require(size == sizeof(FilesystemErrorWhat) - 1 && std::strcmp(data, FilesystemErrorWhat) == 0,
+            "a shared filesystem_error storage was destroyed early");
+    const auto* slots = static_cast<const void* const*>(kept->vtable);
+    using Cleanup = void (APS5_VABI*)(void*);
+    Require(std::atomic_ref<std::uint64_t>(kept->sharedOwners).fetch_sub(1, std::memory_order_acq_rel) == 0,
+            "the last filesystem_error owner was not the copy");
+    reinterpret_cast<Cleanup>(const_cast<void*>(slots[2]))(kept);
+    Require(liveAllocations == before + 1, "__on_zero_shared did not release the what string");
+    _ZNSt3__119__shared_weak_count14__release_weakEv_nid_postfix(reinterpret_cast<LibcxxWeakCount*>(kept));
+    Require(liveAllocations == before, "__on_zero_shared_weak did not free the control block");
+}
+
+Descriptor Untouched() {
+    Descriptor result{};
+    result.fill(0xcc);
+    return result;
+}
+
+bool IsGuestBadAlloc(const std::type_info* type) {
+    return type == static_cast<const std::type_info*>(_ZTVSt9bad_alloc_nid_postfix[1]);
+}
+
+#ifdef __APPLE__
+std::size_t baseline = 0;
+bool sharing = false;
+const Descriptor* thrownResult = nullptr;
+
+void InspectTerminate() {
+    auto* const error = static_cast<ThrownError*>(__cxa_current_primary_exception_nid_postfix());
+    Require(error != nullptr, "a failing getcwd did not leave a guest exception");
+    Control* const kept = CheckThrown(*error, baseline);
+    if (sharing) std::atomic_ref<std::uint64_t>(kept->sharedOwners).fetch_add(1, std::memory_order_relaxed);
+    using Destroy = void (APS5_VABI*)(void*);
+    reinterpret_cast<Destroy>(const_cast<void*>(static_cast<const void* const*>(error->vtable)[0]))(error);
+    if (sharing) ReleaseShared(kept, baseline);
+    Require(liveAllocations == baseline, "filesystem_error left its control block or what string allocated");
+    Require(*thrownResult == Untouched(), "the result was written before the throw");
+    _exit(0);
+}
+
+void InspectBadAlloc() {
+    failingAllocation = 0;
+    Require(IsGuestBadAlloc(__cxa_current_exception_type_nid_postfix()), "a failed filesystem_error allocation did not throw the guest bad_alloc");
+    Require(liveAllocations == baseline, "a failed filesystem_error allocation leaked");
+    Require(*thrownResult == Untouched(), "a failed filesystem_error allocation wrote the result");
+    _exit(0);
+}
+
+void RunInChild(const Descriptor& path, void (*inspect)(), std::size_t failing, bool share, const char* failure) {
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    Require(child >= 0, "fork failed");
+    if (child == 0) {
+        _ZSt13set_terminatePFvvE_nid_postfix(inspect);
+        Descriptor result = Untouched();
+        baseline = liveAllocations;
+        sharing = share;
+        thrownResult = &result;
+        failingAllocation = failing;
+        Absolute(&result, &path, nullptr);
+        _exit(2);
+    }
+    int status = 0;
+    Require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0, failure);
+}
+
+void RequireFilesystemError(const Descriptor& path, bool share) {
+    RunInChild(path, InspectTerminate, 0, share, "a failing getcwd did not throw a well-formed libc++ filesystem_error");
+}
+
+void RequireAllocationFailure(const Descriptor& path, std::size_t failing) {
+    RunInChild(path, InspectBadAlloc, failing, false, "a failed filesystem_error allocation did not throw a clean guest bad_alloc");
+}
+#else
+void RequireFilesystemError(const Descriptor& path, bool share) {
+    Descriptor result = Untouched();
+    const auto before = liveAllocations;
+    Control* kept = nullptr;
+    try {
+        Absolute(&result, &path, nullptr);
+    } catch (const std::runtime_error& thrown) {
+        kept = CheckThrown(reinterpret_cast<const ThrownError&>(thrown), before);
+        if (share) std::atomic_ref<std::uint64_t>(kept->sharedOwners).fetch_add(1, std::memory_order_relaxed);
+    }
+    Require(kept != nullptr, "a failing getcwd must throw");
+    Require(result == Untouched(), "the result was written before the throw");
+    if (share) ReleaseShared(kept, before);
+    Require(liveAllocations == before, "filesystem_error left its control block or what string allocated");
+}
+
+void RequireAllocationFailure(const Descriptor& path, std::size_t failing) {
+    Descriptor result = Untouched();
+    const auto before = liveAllocations;
+    failingAllocation = failing;
+    bool failed = false;
+    try {
+        Absolute(&result, &path, nullptr);
+    } catch (const std::bad_alloc&) {
+        failed = IsGuestBadAlloc(__cxa_current_exception_type_nid_postfix());
+    }
+    failingAllocation = 0;
+    Require(failed, "a failed filesystem_error allocation did not throw the guest bad_alloc");
+    Require(liveAllocations == before, "a failed filesystem_error allocation leaked");
+    Require(result == Untouched(), "a failed filesystem_error allocation wrote the result");
+}
+#endif
 
 Descriptor CallWithError(const Descriptor& path, ErrorCode& error) {
     Descriptor result{};
@@ -155,7 +367,10 @@ void ChangeDirectory(const std::string& guest) {
 }
 
 int main() {
-    const std::array<void*, 10> heap{};
+    const std::array<void*, 10> heap{
+        reinterpret_cast<void*>(CountedAllocate), reinterpret_cast<void*>(CountedFree), reinterpret_cast<void*>(CountedCalloc),
+        reinterpret_cast<void*>(CountedReallocate), reinterpret_cast<void*>(CountedAlign), reinterpret_cast<void*>(CountedRealign),
+        reinterpret_cast<void*>(CountedPosixAlign)};
     ApplicationHeapRegister_nid_no_patch(heap.data());
     const auto host = std::filesystem::canonical(std::filesystem::current_path());
     std::string name;
@@ -223,7 +438,11 @@ int main() {
             "a failing getcwd did not report ENOENT in generic_category");
     RequireShort(CallWithError(Short("/y"), code), "/y", "absolute path must not need the current directory with an error_code");
     RequireCleared(code, "absolute path after a failing getcwd did not clear the error_code");
-    RequireNotImplemented(Short("x"), nullptr, "a failing getcwd must throw");
+    RequireFilesystemError(Short("x"), false);
+    RequireFilesystemError(Short(""), true);
+    RequireAllocationFailure(Short("x"), 1);
+    RequireAllocationFailure(Short("x"), 2);
+    RequireAllocationFailure(Short("x"), 3);
     RequireShort(Call(Short("/x")), "/x", "absolute path must not need the current directory");
 
     ChangeDirectory("/");

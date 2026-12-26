@@ -195,18 +195,22 @@ struct Block {
     std::uint8_t* data = nullptr;
 };
 
-AgcDriver::Graphics::ColorTarget DecodeTarget(std::uint64_t address, std::size_t bytes, std::uint32_t samples) {
+AgcDriver::Graphics::ColorTarget DecodeTargetInfo(std::uint64_t address, std::uint32_t samples, std::uint32_t info) {
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(address >> 8u);
     cx[0x31b] = 0;
-    cx[0x31c] = Float16x4Info;
+    cx[0x31c] = info;
     const auto log2 = static_cast<std::uint32_t>(std::countr_zero(samples));
     cx[0x31d] = (log2 << 12u) | (log2 << 15u);
     cx[0x321] = 0;
     cx[0x3b0] = ((Width - 1u) << 14u) | (Height - 1u);
     cx[0x3b8] = TiledAttrib3;
     cx[0x390] = static_cast<std::uint32_t>(address >> 40u);
-    const auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
+    return AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
+}
+
+AgcDriver::Graphics::ColorTarget DecodeTarget(std::uint64_t address, std::size_t bytes, std::uint32_t samples) {
+    const auto color = DecodeTargetInfo(address, samples, Float16x4Info);
     Require(color.format == VK_FORMAT_R16G16B16A16_SFLOAT && color.elementBytes == 8 && color.samples == samples && color.bytes * samples == bytes, "the 16_16_16_16 float target did not decode as a 256x128 RGBA16F surface");
     return color;
 }
@@ -275,6 +279,7 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     snapshot.prepared->entries.push_back({0, handle});
     fragment.shader.code = snapshot.code;
     fragment.context.pixel = AgcDriver::Graphics::DecodePixelStageInfo(context, AgcDriver::Graphics::ExportMappings(state));
+    fragment.context.pixel->targetExportPacking = AgcDriver::Graphics::ExportPackings(state);
     fragment.context.pixel->alphaToCoverage = state.alphaToCoverage;
     fragment.context.pixel->ditheredAlphaToCoverage = state.ditheredAlphaToCoverage;
     fragment.context.pixel->ditheredAlphaSamples = state.ditheredAlphaSamples;
@@ -381,6 +386,44 @@ void Check(AgcDriver::VulkanDevice& device, const Block& block, const ColorTarge
                 char detail[160];
                 std::snprintf(detail, sizeof(detail), ": channel %u of pixel (%u, %u) %s the scissor holds half 0x%04x, expected %.6g", channel, x, y, inside ? "inside" : "outside", stored[index + channel], inside ? expected[channel] : FromHalf(before[index + channel]));
                 throw std::runtime_error(what + detail);
+            }
+        }
+    }
+}
+
+void ExportAlphaCoverage(AgcDriver::VulkanDevice& device) {
+    struct Target {
+        const char* name;
+        std::uint32_t info;
+        std::uint8_t mapping;
+        std::uint32_t elementBytes;
+    };
+    constexpr std::array<Target, 8> targets{{
+        {"16_16_16_16 float ALT", 0x0f30u, 0xc6, 8}, {"16_16_16_16 float STD_REV", 0x1730u, 0x1b, 8}, {"16_16_16_16 float ALT_REV", 0x1f30u, 0x93, 8}, {"16_16 float ALT", 0x0f14u, 0xec, 4},
+        {"16 float ALT_REV", 0x1f08u, 0xe7, 2}, {"11_11_10 float STD", 0x071cu, 0xe4, 4}, {"11_11_10 float STD_REV", 0x171cu, 0xc6, 4}, {"4_4_4_4 unorm STD_REV", 0x104cu, 0x1b, 2},
+    }};
+    for (const auto& target : targets) {
+        const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, target.elementBytes);
+        Block block(layout.Bytes());
+        const auto color = DecodeTargetInfo(block.Address(), 1, target.info);
+        Require(color.componentMapping == target.mapping && color.elementBytes == target.elementBytes && color.bytes == block.bytes, std::string(target.name) + " did not decode with its component order");
+        for (const auto exportFormat : {Float32Export, Float16Export}) {
+            for (const bool covered : {true, false}) {
+                const Color source = covered ? Color{0.25f, 0.25f, 0.25f, 0.75f} : Color{0.75f, 0.75f, 0.75f, 0.25f};
+                const auto render = [&](bool alphaToCoverage) {
+                    std::memset(block.data, 0x35, block.bytes);
+                    Draw(device, color, alphaToCoverage, exportFormat, Program(source, exportFormat));
+                    programCount = 0;
+                    return ReadBack(device, block);
+                };
+                const auto opaque = render(false);
+                const auto tested = render(true);
+                const std::vector<std::uint16_t> background(opaque.size(), 0x3535u);
+                Require(opaque != background, std::string(target.name) + ": the draw without alpha-to-coverage wrote nothing");
+                if (tested == (covered ? opaque : background)) continue;
+                char detail[160];
+                std::snprintf(detail, sizeof(detail), ": alpha-to-coverage with export format %u, alpha %.2f and color %.2f did not %s the pixels", exportFormat, source[3], source[0], covered ? "write" : "discard");
+                throw std::runtime_error(target.name + std::string(detail));
             }
         }
     }
@@ -1970,6 +2013,7 @@ int main(int argc, char** argv) {
             Check(*device, block, layout, before, [&](const Color& destination) { return test.written ? source : destination; }, name);
             programCount = 0;
         }
+        ExportAlphaCoverage(*device);
         const auto harness = DepthFastClearHarness::Compile(*device);
         const Block coveredDepth(BlockBytes);
         const Block discardedDepth(BlockBytes);
