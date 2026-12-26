@@ -3,6 +3,8 @@
 #include "prx/libSceFreeType/include/Api.hpp"
 
 extern "C" {
+int APS5_VABI sceFreeTypeOlStubSetCharSizes_nid_no_patch(FreeType::GuestSizeRec* size, std::int64_t width, std::int64_t height, std::uint32_t horiResolution, std::uint32_t vertResolution);
+int APS5_VABI sceFreeTypeOlStubSetPixelSizes_nid_no_patch(FreeType::GuestSizeRec* size, std::uint32_t width, std::uint32_t height);
 int APS5_VABI FT_Attach_Stream_nid_postfix(FreeType::GuestFaceRec* face, const FreeType::GuestOpenArgs* parameters);
 int APS5_VABI sceFreeTypeOlClassicKernValidate_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** ckernTable);
 void APS5_VABI sceFreeTypeOlClassicKernFree_nid_no_patch(FreeType::GuestFaceRec* face, const std::uint8_t* table);
