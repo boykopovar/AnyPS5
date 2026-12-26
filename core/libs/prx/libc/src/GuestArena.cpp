@@ -1608,7 +1608,7 @@ bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
         }
     }
 #endif
-    GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, bytes);
+    if (!GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, bytes)) return false;
 #ifdef _WIN32
     try {
         if (WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes)) return true;

@@ -394,11 +394,24 @@ public:
         });
     }
 
-    void OpenNotices(std::uintptr_t first, std::uintptr_t end) {
+    template <typename Function>
+    auto OpenArmed(std::uintptr_t first, std::uintptr_t end, Function&& function) {
+        std::lock_guard lock(mutex);
+        openArmed(first, end);
+        return function();
+    }
+
+    template <typename Function>
+    auto OpenNotices(std::uintptr_t first, std::uintptr_t end, Function&& function) {
         std::lock_guard lock(mutex);
         for (auto block = first & ~(ownedBlockBytes - 1); !armedPrivate.empty() && block < end; block += ownedBlockBytes) {
             if (const auto found = armedPrivate.find(block); found != armedPrivate.end() && found->second.noticed) openArmedBlock(block, found->second);
         }
+        return function();
+    }
+
+    void OpenNotices(std::uintptr_t first, std::uintptr_t end) {
+        OpenNotices(first, end, [] {});
     }
 
     bool HandleWrite(std::uintptr_t address) {

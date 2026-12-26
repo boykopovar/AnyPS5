@@ -31,6 +31,7 @@ constexpr std::size_t NoticeLimit = 4096;
 std::array<std::pair<std::uintptr_t, std::uintptr_t>, NoticeLimit> noticed{};
 std::atomic<std::size_t> noticeCount{0};
 std::atomic<std::uint64_t> noticeTotal{0};
+std::atomic<std::uint64_t> noticeOpens{0};
 
 void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -38,6 +39,7 @@ void Require(bool condition, const char* message) {
 
 void Notice(std::uintptr_t begin, std::uintptr_t end) noexcept {
     noticeTotal.fetch_add(1);
+    noticeOpens.store(GuestWriteWatchWriteOpens_nid_no_patch());
     if (const auto at = noticeCount.fetch_add(1); at < NoticeLimit) noticed[at] = {begin, end};
 }
 
@@ -171,7 +173,7 @@ void CheckKernelWrites() {
     errno = 0;
     Require(read(ends[0], region.Pointer(), 4) == -1 && errno == EFAULT, "a kernel write reached an armed page");
     Require(Armed(region.base), "a refused kernel write opened the page");
-    GuestWriteWatchBeginHostWrite_nid_postfix(region.Pointer(), 4);
+    Require(GuestWriteWatchBeginHostWrite_nid_postfix(region.Pointer(), 4), "a host write over an armed page was refused");
     Require(Take(region.base) && Protection(region.base) == Open && Armed(region.base + Page), "a host write did not open exactly its page with a notice");
     Require(!Arm(region.base, Page), "a page was armed during a host write");
     Require(read(ends[0], region.Pointer(), 4) == 4 && std::memcmp(region.Pointer(), "abcd", 4) == 0, "a kernel write inside a host write failed");
@@ -236,6 +238,7 @@ void CheckProtection() {
     const auto opens = GuestWriteWatchWriteOpens_nid_no_patch();
     region.At(Page) = 1;
     Require(GuestWriteWatchWriteOpens_nid_no_patch() != opens, "opening pages kept the open serial");
+    Require(GuestWriteWatchWriteOpens_nid_no_patch() != noticeOpens.load(), "the open serial read while the pages were still closed was not changed by their opening");
 }
 
 void CheckRetry() {
@@ -253,15 +256,21 @@ void CheckRetry() {
 void CheckMapLimit() {
     constexpr std::size_t Filler = 200000;
     Region region(1);
-    Require(Arm(region.base + Page, 3 * Page), "three pages were not armed");
+    Region readOnly(1);
+    Require(Arm(region.base + Page, 3 * Page) && Arm(readOnly.base + Page, 3 * Page), "three pages were not armed");
     auto* filler = static_cast<std::uint8_t*>(mmap(nullptr, Filler * Page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
     Require(filler != MAP_FAILED, "cannot reserve the filler");
     std::size_t split = 1;
     while (split < Filler && mprotect(filler + split * Page, Page, PROT_READ) == 0) split += 2;
     const bool full = split < Filler;
     bool closed = false;
+    bool hostWrite = false;
+    bool protectedOver = false;
     int protection = 0;
     if (full) {
+        hostWrite = GuestWriteWatchBeginHostWrite_nid_postfix(region.Pointer(2 * Page), Page);
+        GuestWriteWatchEndHostWrite_nid_postfix(region.Pointer(2 * Page), Page);
+        protectedOver = GuestWriteWatchProtect_nid_postfix(readOnly.Pointer(2 * Page), Page, PROT_READ) == 0 && !Armed(readOnly.base + 2 * Page) && Armed(readOnly.base + Page) && Armed(readOnly.base + 3 * Page);
         const WritableHold hold(region.Pointer(2 * Page), Page);
         closed = Armed(region.base + 2 * Page);
     }
@@ -270,6 +279,8 @@ void CheckMapLimit() {
         std::puts("the mapping limit was not reached");
         std::exit(Skipped);
     }
+    Require(!hostWrite, "a host write was granted over a page that could not be opened");
+    Require(protectedOver, "a page the guest made read-only stayed armed because it could not be opened first");
     protection = Protection(region.base + 2 * Page);
     Require(closed && protection == PROT_READ, "a page that could not be opened was not kept as armed");
     noticeCount.store(0);
