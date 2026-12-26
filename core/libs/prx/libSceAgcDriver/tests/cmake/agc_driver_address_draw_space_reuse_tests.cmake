@@ -1,5 +1,5 @@
 if(BUILD_TESTING)
-    foreach(case shadow-publish shadow-cpu-overwrite)
+    foreach(case shadow-publish shadow-cpu-overwrite shadow-rebase)
         string(REPLACE "-" "_" testCase "${case}")
         add_test(NAME agc_driver_address_draw_space_reuse_${testCase} COMMAND agc_driver_address_draw_space_reuse_tests --case ${case})
         set_tests_properties(agc_driver_address_draw_space_reuse_${testCase} PROPERTIES ENVIRONMENT "APS5_WRITE_WATCH_IMPORTS=watch" SKIP_RETURN_CODE 77 TIMEOUT 30)

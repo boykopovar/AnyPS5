@@ -142,7 +142,7 @@ constexpr std::uint32_t Format8888Unorm = 56;
 constexpr std::uint32_t Format32x4Float = 77;
 constexpr std::uint32_t Type2D = 9;
 
-alignas(16) constexpr std::array<std::uint32_t, 4> OutsideWords{0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+alignas(16) std::array<std::uint32_t, 4> OutsideWords{0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
 
 constexpr std::array<std::array<float, 4>, 3> Triangle{{
     {-1.0f, -1.0f, 0.5f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f}
@@ -740,9 +740,13 @@ void Counters(Scene& scene) {
     const auto plain = scene.snapshots;
     scene.snapshots.push_back({AddressOf(OutsideWords.data()), std::as_bytes(std::span(OutsideWords))});
     counted(AddressDrawReuse::SnapshotOutside, 1, "a draw with a snapshot outside the address space");
-    counted(AddressDrawReuse::NotSpaceOnly, 2, "draws whose build copies that snapshot");
+    static const bool regionReuse = std::getenv("APS5_NO_SPACE_OVERLAY_REUSE") == nullptr && std::getenv("APS5_NO_SPACE_REGION_REUSE") == nullptr;
+    counted(regionReuse ? AddressDrawReuse::Reused : AddressDrawReuse::NotSpaceOnly, 2, "draws whose build copies that snapshot");
+    OutsideWords[1] ^= 1u;
+    counted(regionReuse ? AddressDrawReuse::SnapshotChanged : AddressDrawReuse::NotSpaceOnly, 1, "a draw after the copied snapshot changed");
+    counted(regionReuse ? AddressDrawReuse::Reused : AddressDrawReuse::NotSpaceOnly, 1, "the draw after its build copied the changed snapshot");
     scene.snapshots = plain;
-    counted(AddressDrawReuse::Built, 1, "the draw without it");
+    counted(regionReuse ? AddressDrawReuse::SnapshotOutside : AddressDrawReuse::Built, 1, "the draw without it");
     Pages straddle{2 * BlockBytes};
     straddle.Register(false, BlockBytes);
     settle();
@@ -1302,6 +1306,29 @@ void Disabled(Scene& scene) {
 
 bool shadowCasesUnwatched = false;
 
+void WriteShadow(Scene& scene, Pages& pages, std::uint8_t value) {
+    using namespace AgcDriver::Graphics;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(scene.device);
+    const auto address = pages.Address();
+    const auto* import = ExistingHostImportFor(context, address, BlockBytes);
+    Require(import != nullptr, "address draw space reuse: the constant's host import is missing");
+    static_cast<void>(AgcDriver::GuestMemory::CollectWritesUncached(address, BlockBytes));
+    auto destination = ShadowDestinationFor(context, *import, address, address + BlockBytes);
+    Require(destination.has_value() && destination->seedUnits.empty(), "address draw space reuse: cannot create a whole-unit shadow for the constant");
+    CommandBatch batch(context);
+    context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(batch.Handle(), destination->buffer, destination->offset, BlockBytes, std::bit_cast<std::uint32_t>(Level(value)));
+    const VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+    context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+    batch.SubmitAndWait();
+    const auto generation = AgcDriver::GuestMemory::MarkWritten(address, BlockBytes);
+    const std::array<ShadowedRange, 1> ranges{{{address, address + BlockBytes, destination->slab}}};
+    MarkShadowed(*import, ranges, generation);
+    Require(!LiveShadowedRanges(address, BlockBytes, PublishScope::Whole).empty(), "address draw space reuse: the new GPU constant is not in a live unpublished shadow");
+}
+
 void ShadowedConstants(Scene& scene, bool cpuOverwrite) {
     using namespace AgcDriver::Graphics;
     constexpr std::uint8_t Before = 40;
@@ -1314,27 +1341,7 @@ void ShadowedConstants(Scene& scene, bool cpuOverwrite) {
         shadowCasesUnwatched = true;
         return;
     }
-    {
-        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(scene.device);
-        const auto address = scene.constants.Address();
-        const auto* import = ExistingHostImportFor(context, address, BlockBytes);
-        Require(import != nullptr, "address draw space reuse: the constant's host import is missing");
-        static_cast<void>(AgcDriver::GuestMemory::CollectWritesUncached(address, BlockBytes));
-        auto destination = ShadowDestinationFor(context, *import, address, address + BlockBytes);
-        Require(destination.has_value() && destination->seedUnits.empty(), "address draw space reuse: cannot create a whole-unit shadow for the constant");
-        CommandBatch batch(context);
-        context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(batch.Handle(), destination->buffer, destination->offset, BlockBytes, std::bit_cast<std::uint32_t>(Level(Shadow)));
-        const VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
-        context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
-        batch.SubmitAndWait();
-        const auto generation = AgcDriver::GuestMemory::MarkWritten(address, BlockBytes);
-        const std::array<ShadowedRange, 1> ranges{{{address, address + BlockBytes, destination->slab}}};
-        MarkShadowed(*import, ranges, generation);
-        Require(!LiveShadowedRanges(address, BlockBytes, PublishScope::Whole).empty(), "address draw space reuse: the new GPU constant is not in a live unpublished shadow");
-    }
+    WriteShadow(scene, scene.constants, Shadow);
     if (cpuOverwrite) scene.Store(scene.constants, 0, Cpu);
     const Outcomes outcomes;
     const auto color = scene.DrawnColor();
@@ -1345,6 +1352,36 @@ void ShadowedConstants(Scene& scene, bool cpuOverwrite) {
 
 void ShadowPublish(Scene& scene) { ShadowedConstants(scene, false); }
 void ShadowCpuOverwrite(Scene& scene) { ShadowedConstants(scene, true); }
+
+void ShadowRebase(Scene& scene) {
+    using AgcDriver::Graphics::AddressDrawReuse;
+    constexpr std::size_t Slot = PointerSlots + 512;
+    scene.Store(scene.constants, 0, 70);
+    scene.Store(scene.spare, 0, 40);
+    scene.PointThrough(Slot, scene.spare.Address());
+    Require(scene.DrawnColor() == 40 && scene.DrawnColor() == 40, "address draw space reuse: the draws before the rebase onto a shadowed space did not read the guest constant");
+    if (!AgcDriver::GuestMemory::Watched(scene.spare.Address(), BlockBytes)) {
+        shadowCasesUnwatched = true;
+        return;
+    }
+    Pages mapped{BlockBytes};
+    mapped.Register(false);
+    scene.Point(scene.constants.Address());
+    Require(scene.DrawnColor() == 70, "address draw space reuse: the draw that builds the space after the mapping did not read the guest constant");
+    WriteShadow(scene, scene.spare, 210);
+    scene.PointThrough(Slot, scene.spare.Address());
+    const Outcomes outcomes;
+    const auto rebased = AgcDriver::Graphics::AddressDrawRebases();
+    auto color = scene.DrawnColor();
+    Require(color == 210, "address draw space reuse: a draw rebased onto a space with a unit shadow read " + std::to_string(color) + " instead of 210");
+    if (Rebasing()) Require(outcomes[AddressDrawReuse::Reused] == 1 && AgcDriver::Graphics::AddressDrawRebases() == rebased + 1, "address draw space reuse: the draw onto a space with a unit shadow counted " + outcomes.Text() + ", expected one reuse rebased onto that space");
+    scene.Store(scene.spare, 0, 90);
+    color = scene.DrawnColor();
+    Require(color == 90, "address draw space reuse: a draw that retakes a rebased space whose unit shadow a CPU write superseded read " + std::to_string(color) + " instead of 90");
+    if (Rebasing() && !Transitions()) Require(outcomes[AddressDrawReuse::Reused] == 2, "address draw space reuse: the draws around a unit shadow that appears and disappears counted " + outcomes.Text() + ", expected two reuses");
+    scene.Point(scene.constants.Address());
+    scene.Wait();
+}
 
 void LimitPinWait() {
     if (std::getenv("APS5_PIN_WAIT_MS") != nullptr) return;
@@ -1390,7 +1427,7 @@ struct NamedCase {
     Case run;
 };
 
-constexpr std::array<NamedCase, 22> DefaultCases{{
+constexpr std::array<NamedCase, 23> DefaultCases{{
     {"unchanged", UnchangedInputs},
     {"cpu-write", CpuWrite},
     {"idle-free", IdleFree},
@@ -1413,6 +1450,7 @@ constexpr std::array<NamedCase, 22> DefaultCases{{
     {"sampled-texture", SampledTexture},
     {"shadow-publish", ShadowPublish},
     {"shadow-cpu-overwrite", ShadowCpuOverwrite},
+    {"shadow-rebase", ShadowRebase},
 }};
 
 constexpr std::array<NamedCase, 2> HeldCases{{
@@ -1424,11 +1462,14 @@ constexpr std::array<NamedCase, 1> QueuedCases{{
     {"queued-read-depth-expand", QueuedReadDepthExpand},
 }};
 
-constexpr std::array<NamedCase, 4> TransitionCases{{
+constexpr std::array<NamedCase, 7> TransitionCases{{
     {"unchanged", UnchangedInputs},
     {"idle-free", IdleFree},
     {"mapped-read", MappedRead},
     {"moved-vertices", MovedVertices},
+    {"shadow-publish", ShadowPublish},
+    {"shadow-cpu-overwrite", ShadowCpuOverwrite},
+    {"shadow-rebase", ShadowRebase},
 }};
 
 }
@@ -1462,7 +1503,7 @@ int main(int argc, char** argv) {
                 bool ran = false;
                 for (const auto& entry : cases) {
                     if (!only.empty() && only != entry.name) continue;
-                    if (entry.run == ShadowPublish || entry.run == ShadowCpuOverwrite) {
+                    if (entry.run == ShadowPublish || entry.run == ShadowCpuOverwrite || entry.run == ShadowRebase) {
                         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
                         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(scene.device);
                         if (!AgcDriver::Graphics::UnitShadowEnabled() || !AgcDriver::Graphics::WatchedAfterSettle(context, scene.constants.Address(), BlockBytes)) {
@@ -1481,7 +1522,7 @@ int main(int argc, char** argv) {
                     scene.Wait();
                     return VulkanTestSkipped;
                 }
-                if (shadowCasesUnwatched) std::puts("address draw space reuse: shadow-publish and shadow-cpu-overwrite not run, the constant's host import is compared, not write-watched");
+                if (shadowCasesUnwatched) std::puts("address draw space reuse: shadow-publish, shadow-cpu-overwrite and shadow-rebase not run, the constant's host import is compared, not write-watched");
             }
             if (mode == "--verify") {
                 const auto verified = AgcDriver::Graphics::AddressDrawReuseVerifications() - verifiedBefore;

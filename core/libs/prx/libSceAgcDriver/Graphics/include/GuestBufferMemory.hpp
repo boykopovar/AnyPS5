@@ -578,6 +578,11 @@ public:
     // build's own lease, or by the cached address space it holds.
     bool HoldsLease() const { return !lease.empty() || space != nullptr; }
     bool SpaceOnly() const;
+    bool SpaceWithInPlaceRegions() const;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> OwnRegions() const;
+    static bool SpaceRegionReuse();
+    static bool SpaceOverlayReuse();
+    bool OverlaysOnRetake() const { return overlaysOnRetake(); }
     std::shared_ptr<const void> ReleaseSpace();
     bool RetakeSpace();
     bool RebaseSpace();
@@ -763,6 +768,8 @@ private:
     bool adjustedRegions = false;
     bool addressStores = false;
     bool shadowOverlayAllowed = false;
+    bool overlaysOnRetake() const { return SpaceOverlayReuse() && shadowOverlayAllowed && !addressStores && context.bufferDeviceAddress && UnitShadowEnabled(); }
+    void installOverlayTable();
     std::vector<ShadowBdaOverlay> shadowOverlays;
     std::size_t declaredWrites = 0;
     std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> storedPages;

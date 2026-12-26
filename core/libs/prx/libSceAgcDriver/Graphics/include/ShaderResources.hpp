@@ -430,7 +430,7 @@ public:
     bool SpaceReuse() const { return spaceReuse; }
     static bool SpaceReuseDisabled();
     bool BdaReadOnly() const { return usesBda && bdaReadOnly; }
-    bool RetakeSpace() { return guestMemory.RetakeSpace(); }
+    bool RetakeSpace();
     bool RebaseSpace();
     bool TakeSpaceRebased() { return std::exchange(spaceRebased, false); }
     static std::uint64_t DrawSetWrites();
@@ -840,6 +840,7 @@ private:
     std::vector<ImagePosition> indexImagePositions;
     bool rebound = false;
     bool spaceRebased = false;
+    bool tableOverlaid = false;
     // T1 (design_cpu_final M3): brings the overlapping surfaces' own objects up to date exactly as
     // the full walk's lookups would, in the walk's binding order, without the lookups: a storage
     // image's Refresh (which stores the foreign images over its surface first), a view's source's
