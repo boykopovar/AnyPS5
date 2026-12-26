@@ -58,6 +58,11 @@ struct BindlessPrepared {
     std::shared_ptr<void> state;
 };
 
+struct BindlessBacking {
+    const void* allocation = nullptr;
+    std::size_t bytes = 0;
+};
+
 struct BindlessResolution {
     DeviceImageValue value;
     std::shared_ptr<void> owner;
@@ -70,6 +75,7 @@ struct BindlessResolution {
     std::uint64_t generation = 0;
     bool perUse = false;
     bool dcc = false;
+    std::array<BindlessBacking, 2> backings{};
     std::shared_ptr<void> state;
 };
 
@@ -86,6 +92,11 @@ public:
     virtual BindlessPrepared Prepare(const DeviceImageKeys::Key& key) = 0;
     virtual BindlessResolution Commit(const BindlessPrepared& prepared) = 0;
     virtual bool Current(const BindlessResolution& resolution) = 0;
+    virtual std::shared_ptr<void> CachedBacking(const BindlessResolution& resolution, const void* allocation) {
+        static_cast<void>(resolution);
+        static_cast<void>(allocation);
+        return nullptr;
+    }
     virtual void ScanProducers(std::span<BindlessProducerQuery> queries) { static_cast<void>(queries); }
     virtual std::optional<std::uint64_t> ProducerSerial() { return std::nullopt; }
     virtual bool RefreshGeneration(BindlessPrepared& prepared) {
@@ -255,7 +266,7 @@ private:
         std::uint32_t slot = 0;
         std::uint32_t references = 0;
     };
-    struct OwnerRef {
+    struct BackingRef {
         std::uint64_t bytes = 0;
         std::uint32_t references = 0;
     };
@@ -289,10 +300,12 @@ private:
     bool freshImageSlot(VkImageView view) const;
     bool freshSamplerSlot(VkSampler sampler) const;
     void releaseResolution(const BindlessResolution& resolution, Recorder& recorder, bool imageFresh = false, bool samplerFresh = false);
-    static void discard(const BindlessResolution& resolution, Recorder& recorder);
+    void holdBackings(const BindlessResolution& resolution, Recorder& recorder);
+    void discard(const BindlessResolution& resolution, Recorder& recorder, bool outstanding);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
     bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> slots = std::nullopt);
     bool evictUnserved(Recorder& recorder, std::size_t wanted);
+    void deferReplacement(const DeviceImageKeys::Key& key, Recorder& recorder);
     std::uint64_t currentBudget();
     void redecode(Tracked& table, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
@@ -325,7 +338,7 @@ private:
     std::unordered_set<DeviceImageKeys::Key, KeyHash> missedKeys;
     std::map<VkImageView, SlotRef> imageSlots;
     std::map<VkSampler, SlotRef> samplerSlots;
-    std::map<const void*, OwnerRef> owners;
+    std::map<const void*, BackingRef> backings;
     std::set<DeviceImageKeys::Key> retiring;
     std::vector<std::uint64_t> serving;
     std::set<DeviceImageKeys::Key> perUseKeys;
