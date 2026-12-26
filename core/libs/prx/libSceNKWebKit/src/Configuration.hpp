@@ -53,9 +53,6 @@ public:
     bool isContentEditable = false;
     bool selectionIsRange = false;
     bool isPlayingAudio = false;
-    bool navigatedBack = false;
-    bool navigatedForward = false;
-    Retained<Object> currentBackForwardListItem;
     Retained<Frame> mainFrame;
     mutable Retained<Inspector> inspector;
     bool suppressScrollbarAnimations = false;

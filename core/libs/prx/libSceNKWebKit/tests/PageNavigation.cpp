@@ -30,18 +30,6 @@ void RequireInvalidArgument(Function function) {
     Require(threw);
 }
 
-template<class Function>
-void RequireNotImplemented(Function function) {
-    bool threw = false;
-    try {
-        function();
-    } catch (const std::invalid_argument&) {
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    Require(threw);
-}
-
 }
 
 int main() {
@@ -66,17 +54,11 @@ int main() {
     page->backForwardList = NKWebKit::Retained<NKWebKit::Object>::Share(list.Get());
     Require(!WKPageCanGoBack(pageRef));
     Require(WKPageCanGoForward(pageRef));
-    RequireNotImplemented([&] { WKPageGoForward(pageRef); });
     list->currentIndex = 1;
     Require(WKPageCanGoBack(pageRef));
     Require(!WKPageCanGoForward(pageRef));
-    RequireNotImplemented([&] { WKPageGoBack(pageRef); });
-    page->isClosed = true;
-    WKPageGoBack(pageRef);
-    page->isClosed = false;
     list->Detach();
     Require(!WKPageCanGoBack(pageRef));
-    Require(!page->navigatedBack && !page->navigatedForward);
     page->backForwardList = nullptr;
 
     page->isPinnedToLeftSide = false;
@@ -88,34 +70,6 @@ int main() {
     Require(!WKPageIsPinnedToTopSide(pageRef));
     Require(!WKPageIsPinnedToBottomSide(pageRef));
 
-    Require(!page->navigatedBack);
-    WKPageGoBack(pageRef);
-    Require(page->navigatedBack);
-
-    Require(!page->navigatedForward);
-    WKPageGoForward(pageRef);
-    Require(page->navigatedForward);
-
-    Require(page->currentBackForwardListItem.Get() == nullptr);
-    WKPageGoToBackForwardListItem(pageRef, itemRef);
-    Require(page->currentBackForwardListItem.Get() == item.Get());
-
-    page->isClosed = true;
-    page->navigatedBack = false;
-    page->navigatedForward = false;
-    page->currentBackForwardListItem = nullptr;
-
-    WKPageGoBack(pageRef);
-    Require(!page->navigatedBack);
-
-    WKPageGoForward(pageRef);
-    Require(!page->navigatedForward);
-
-    WKPageGoToBackForwardListItem(pageRef, itemRef);
-    Require(page->currentBackForwardListItem.Get() == nullptr);
-
-    page->isClosed = false;
-
     RequireInvalidArgument([] { WKPageCanGoBack(nullptr); });
     RequireInvalidArgument([] { WKPageCanGoForward(nullptr); });
     RequireInvalidArgument([] { WKPageIsPinnedToLeftSide(nullptr); });
@@ -125,15 +79,18 @@ int main() {
 
     RequireInvalidArgument([] { WKPageGoBack(nullptr); });
     RequireInvalidArgument([&] { WKPageGoBack(frame.Get()); });
+    RequireInvalidArgument([&] { WKPageGoBack(pageRef); });
 
     RequireInvalidArgument([] { WKPageGoForward(nullptr); });
     RequireInvalidArgument([&] { WKPageGoForward(frame.Get()); });
+    RequireInvalidArgument([&] { WKPageGoForward(pageRef); });
 
     RequireInvalidArgument([] { WKPageGoToBackForwardListItem(nullptr, nullptr); });
     RequireInvalidArgument([&] { WKPageGoToBackForwardListItem(pageRef, nullptr); });
     RequireInvalidArgument([&] { WKPageGoToBackForwardListItem(nullptr, itemRef); });
     RequireInvalidArgument([&] { WKPageGoToBackForwardListItem(frame.Get(), itemRef); });
     RequireInvalidArgument([&] { WKPageGoToBackForwardListItem(pageRef, frame.Get()); });
+    RequireInvalidArgument([&] { WKPageGoToBackForwardListItem(pageRef, itemRef); });
 
     WKRelease(itemRef);
     WKRelease(pageRef);

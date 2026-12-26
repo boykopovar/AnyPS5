@@ -69,6 +69,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -102,6 +103,10 @@ struct WebProcess {
     std::optional<std::string> site;
     Retained<Connection> connection;
 
+    std::size_t synchronousMessages = 0;
+    std::deque<std::function<void()>> waitingMessages;
+
+    void DidAnswerSynchronousMessage();
     std::uint64_t Ask(Answer answer);
     void AnswerQuestion(std::uint64_t question);
     void End();
@@ -126,6 +131,8 @@ struct DocumentLoad {
     bool isEmpty = false;
     bool usesNetwork = false;
     bool reloadsCurrentItem = false;
+    Retained<BackForwardListItem> targetItem;
+    bool isFirstPageOfProcess = false;
 
     bool IsAlternate() const { return unreachableURL && !unreachableURL->empty(); }
 };
@@ -143,9 +150,11 @@ public:
     void InitializeWebPage();
     void LoadData(const std::vector<std::uint8_t>& data, const std::string& mimeType, const std::optional<std::u16string>& encoding, std::string baseURL, const char* function);
     void LoadAlternateHTML(const std::vector<std::uint8_t>& data, const std::optional<std::u16string>& encoding, std::string baseURL, const std::optional<std::string>& unreachableURL, const char* function);
+    void GoToItem(const Retained<BackForwardListItem>& item, const char* function);
     void StopLoading();
     void CallAfterNextPresentationUpdate(WKPagePostPresentationUpdateFunction callback, void* context);
     bool ShouldKeepCurrentBackForwardListItem(const BackForwardListItem& item) const;
+    void LogBackNavigation(std::size_t delta);
     void DidChangeBackForwardList(const Retained<BackForwardListItem>& added, std::vector<Retained<Object>> removed);
     void FocusMainFrame();
     void Close();
@@ -169,6 +178,7 @@ public:
 
 private:
     using Load = std::shared_ptr<DocumentLoad>;
+    using Message = std::function<void(PageLoader&)>;
 
     struct Link {
         Page* page;
@@ -181,8 +191,10 @@ private:
     };
 
     bool hasRunningProcess() const;
-    void post(std::function<void(PageLoader&)> message);
-    void postByWayOfNetworkProcess(std::function<void(PageLoader&)> message);
+    std::function<void()> deliveryOf(Message message) const;
+    void post(Message message);
+    void postToWebPage(Message message);
+    void postToWebPageByWayOfNetworkProcess(Message message);
     void answerQuestion(std::uint64_t question, bool isFromWebPage);
     void endQuestions();
     void endQuestionsWithCommit();
@@ -221,7 +233,11 @@ private:
     void didReceiveTitle(const std::u16string& title);
 
     void webPageLoadData(const Load& load);
-    void webPageStopLoading();
+    void webPageGoToItem(const Load& load);
+    void webPageLoadItem(const Load& load);
+    void webPageMoveList(const Retained<BackForwardListItem>& item, Message next);
+    void webPageIgnorePolicyLoad(Message next);
+    void webPageStopLoading(Message next);
     void webPageCancelProvisionalLoad();
     void webPageReceivedPolicyDecision(const Load& load, bool use);
     void webPageLoadSubstituteData(const Load& load);

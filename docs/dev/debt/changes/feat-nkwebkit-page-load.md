@@ -38,7 +38,7 @@
 
 ## change [Page navigation queries]
 
-- [Page navigation queries](../../../core/libs/prx/libSceNKWebKit/src/PageNavigation.cpp) (libSceNKWebKit) - `WKPageGoBack`, `WKPageGoForward` and `WKPageGoToBackForwardListItem` throw when the list has an entry to go to. Only pages of `WKPageLoadAlternateHTMLString` with an unreachable address enter the list, as upstream 613.1.17 does; other loads that hand their data in stay out of it.
+- [Page navigation queries](../../../core/libs/prx/libSceNKWebKit/src/PageNavigation.cpp) (libSceNKWebKit) - no item is shown again: `WKPageGoBack`, `WKPageGoForward` and `WKPageGoToBackForwardListItem` move the list and ask the policy question, and an answer to go on throws, since that fetches the address of the item. They also throw for an item whose page the back-forward cache of WebKit may hold (it was current when a page of `WKPageLoadHTMLString` or `WKPageLoadData` was left), and for an `about:` item as the first page of a process, which WebKit loads whatever the answer. A page that closes inside `shouldKeepCurrentBackForwardListItemInList` ends the change of the list, where WebKit crashes in all three versions (610.2.2, 613.1.17 and 616.1.27). As there, only pages of `WKPageLoadAlternateHTMLString` with an unreachable address enter the list; other loads that hand their data in stay out of it.
 
 ## change [Page edge pinning queries]
 

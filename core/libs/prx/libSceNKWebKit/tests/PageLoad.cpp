@@ -477,10 +477,11 @@ bool APS5_VABI KeepItem(const void* page, const void* item, const void* clientIn
     return TKeep;
 }
 
-void ListenToList(Scene& scene, WKPageKeepBackForwardListItemCallback keep = nullptr) {
+void ListenToList(Scene& scene, WKPageKeepBackForwardListItemCallback keep = nullptr, bool hasStart = false) {
     ListenToAlternateNavigation(scene);
     WKPageLoaderClientV6 client{};
     client.base = {6, &scene};
+    if (hasStart) client.didStartProvisionalLoadForFrame = &FrameLoaded<FrameStart>;
     client.didCommitLoadForFrame = &FrameLoaded<FrameCommit>;
     client.didChangeBackForwardList = &ListChanged;
     client.shouldKeepCurrentBackForwardListItemInList = keep;
@@ -634,9 +635,9 @@ void TestBackForwardList() {
         RequireEvents(scene, "\n. wLoad wAct wProg dProg dAct dLoad\nstart\n. wNet dNet wBack dBack wTitle wCert dCert dTitle\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
         const auto* list = WKPageGetBackForwardList(scene.page);
         Require(ItemText(WKBackForwardListGetBackItem(list)) == "'H/x' '1' 'H/x'");
-        Require(Stopped([&] { WKPageGoBack(scene.page); }) == "WKPageGoBack not implemented");
-        Require(Stopped([&] { WKPageGoToBackForwardListItem(scene.page, WKBackForwardListGetBackItem(list)); }) == "WKPageGoToBackForwardListItem not implemented");
         WKPageGoForward(scene.page);
+        scene.Turn();
+        RequireEvents(scene, "");
 
         const auto* current = WKBackForwardListGetCurrentItem(list);
         LoadAlternate(scene, "<title>3</title>", "https://example.test/y", "https://example.test/z");
@@ -699,6 +700,12 @@ bool APS5_VABI CloseAndKeep(const void* page, const void*, const void*) {
     return true;
 }
 
+bool APS5_VABI LeaveProcessAndKeep(const void* page, const void*, const void*) {
+    WKPageTerminate(page);
+    WKPageLoadHTMLString(page, Text("<title>new</title>").Get(), Address("https://example.test/new").Get());
+    return true;
+}
+
 void TestListOwners() {
     const auto listOf = [](const Scene& scene) { return const_cast<NKWebKit::BackForwardList*>(static_cast<const NKWebKit::BackForwardList*>(WKPageGetBackForwardList(scene.page))); };
     {
@@ -710,7 +717,6 @@ void TestListOwners() {
         scene.Turn();
         scene.TakeEvents();
         listOf(scene)->currentIndex = 0;
-        Require(Stopped([&] { WKPageGoForward(scene.page); }) == "WKPageGoForward not implemented");
         LoadAlternate(scene, "", "https://example.test/3", "https://example.test/z");
         scene.Turn();
         Require(scene.TakeEvents().find("\nlist +'H/z' '' 'H/z' -'H/y' '' 'H/y' now 1/0 back 'H/z' '' 'H/z'") != std::string::npos);
@@ -1213,7 +1219,7 @@ struct PolicyScene : Scene {
     using Scene::Scene;
 
     void Asked(const char* name, const void* pageRef, const void* frame, std::uint32_t type, std::uint32_t modifiers, std::int32_t button, const void* originatingFrame, const void* originalRequest, const void* request, const void* asked) {
-        Require(pageRef == page && frame && frame == WKPageGetMainFrame(page) && type == 5 && modifiers == 0 && button == -2);
+        Require(pageRef == page && frame && frame == WKPageGetMainFrame(page) && type == navigationType && modifiers == 0 && button == -2);
         Require(WKGetTypeID(asked) == WKFramePolicyListenerGetTypeID() && request != originalRequest);
         if (listener) WKRelease(listener);
         listener = WKRetain(asked);
@@ -1228,7 +1234,9 @@ struct PolicyScene : Scene {
         else WKFramePolicyListenerUse(listener);
     }
 
-    void ListenToPolicy(int version, bool hasV0, bool hasV1, bool hasV2);
+    void ListenToPolicy(int version, bool hasV0, bool hasV1, bool hasV2, bool hasUnable = true);
+
+    std::uint32_t navigationType = 5;
 };
 
 PolicyScene& PolicySceneOf(const void* clientInfo) { return *const_cast<PolicyScene*>(static_cast<const PolicyScene*>(clientInfo)); }
@@ -1248,10 +1256,11 @@ void APS5_VABI DecideV2(const void* page, const void* frame, std::uint32_t type,
     PolicySceneOf(clientInfo).Asked("v2", page, frame, type, modifiers, button, originatingFrame, originalRequest, request, listener);
 }
 
-void PolicyScene::ListenToPolicy(int version, bool hasV0, bool hasV1, bool hasV2) {
+void PolicyScene::ListenToPolicy(int version, bool hasV0, bool hasV1, bool hasV2, bool hasUnable) {
     WKPagePolicyClientV2 client{};
     client.base = {version, this};
-    client.decidePolicyForNewWindowAction = client.decidePolicyForResponse_deprecatedForUseWithV0 = client.unableToImplementPolicy = client.decidePolicyForResponse = &Unused;
+    client.decidePolicyForNewWindowAction = client.decidePolicyForResponse_deprecatedForUseWithV0 = client.decidePolicyForResponse = &Unused;
+    if (hasUnable) client.unableToImplementPolicy = &Unused;
     if (hasV0) client.decidePolicyForNavigationAction_deprecatedForUseWithV0 = &DecideV0;
     if (hasV1) client.decidePolicyForNavigationAction_deprecatedForUseWithV1 = &DecideV1;
     if (hasV2) client.decidePolicyForNavigationAction = &DecideV2;
@@ -2476,6 +2485,284 @@ bool LoadSwapsProcess(const void* page, const char* address) {
     return false;
 }
 
+void Ignore(Scene& scene) { WKFramePolicyListenerIgnore(scene.listener); }
+void Wait(Scene&) {}
+
+struct ItemScene : PolicyScene {
+    explicit ItemScene(const char* name, std::initializer_list<const char*> addresses = {"https://example.test/x", "https://example.test/y"}, const void* relatedPage = nullptr)
+        : PolicyScene(name, false, relatedPage) {
+        ListenToList(*this, &KeepItem<true>);
+        for (const auto* address : addresses) {
+            LoadAlternate(*this, "", "https://example.test/", address);
+            Turn();
+        }
+        ListenToPolicy(2, false, false, true, false);
+        navigationType = 2;
+        TakeEvents();
+    }
+
+    const void* Item(int offset) const { return WKBackForwardListGetItemAtIndex(WKPageGetBackForwardList(page), offset); }
+
+    void Answer(Hook answer) { hooks[Policy] = std::move(answer); }
+};
+
+const std::string kGoneBack = "\nkeep 'H/y' '' 'H/y'\nlist +- now 0/1 forward 'H/x' '' 'H/x'\n. wBack wFwd dFwd dBack";
+const std::string kReturned = "\nkeep 'H/x' '' 'H/x'\nlist +- now 1/0 back 'H/y' '' 'H/y'\n. wBack wFwd dFwd dBack";
+const std::string kAskedForX = "\nv2 'H/x' original 'H/x' same frame";
+constexpr const char* kFetchStop = "NKWebKit page load: the address of a back-forward list item not implemented";
+const std::string kIgnored = "\n. wLoad wAct wProg dProg dAct dLoad";
+
+void TestGoingToItems() {
+    for (const auto version : {0x05000000u, 0x08000000u, 0x09000000u}) {
+        const ProgramOf program(version);
+        ItemScene scene("back and ignore");
+        scene.Answer(&Ignore);
+        WKPageGoBack(scene.page);
+        RequireEvents(scene, kNextLoadCall);
+        Require(PageText(scene.page).starts_with("active 'H/x' prov - comm 'H/' pend 'H/x'") && ListText(scene.page) == "1/0 back 'H/y' '' 'H/y'");
+        scene.Turn();
+        RequireEvents(scene, kGoneBack + kAskedForX + kIgnored + kReturned);
+        Require(PageText(scene.page).starts_with("active 'H/y' prov - comm 'H/' pend -"));
+    }
+    {
+        ItemScene scene("back and forward while the question is open");
+        scene.Answer(&Wait);
+        WKPageGoBack(scene.page);
+        scene.Turn();
+        RequireEvents(scene, kNextLoadCall + kGoneBack + kAskedForX);
+        scene.Answer(&Ignore);
+        WKPageGoForward(scene.page);
+        scene.Turn();
+        RequireEvents(scene, "\n. wAct dAct" + kReturned + "\nlist +- now 1/0 back 'H/y' '' 'H/y'\nv2 'H/y' original 'H/y' same frame\n. wLoad wProg dProg dLoad\nlist +- now 1/0 back 'H/y' '' 'H/y'");
+    }
+    {
+        ItemScene scene("back and stop at once");
+        scene.Answer(&Wait);
+        WKPageGoBack(scene.page);
+        WKPageStopLoading(scene.page);
+        scene.Turn();
+        RequireEvents(scene, kNextLoadCall + kGoneBack + kAskedForX + kReturned);
+        WKFramePolicyListenerUse(scene.listener);
+        scene.Turn();
+        RequireEvents(scene, "");
+        Require(PageText(scene.page).starts_with("active 'H/x' prov - comm 'H/' pend 'H/x'"));
+    }
+    {
+        ItemScene scene("another page while the question is open");
+        scene.Answer(&Wait);
+        WKPageGoBack(scene.page);
+        scene.Turn();
+        scene.TakeEvents();
+        scene.navigationType = 5;
+        scene.Answer(&Ignore);
+        scene.Load("<p>x");
+        scene.Turn();
+        RequireEvents(scene, "\n. wAct dAct\nv2 'H/a' original 'H/a' same frame" + kIgnored);
+        Require(ListText(scene.page) == "0/1 forward 'H/x' '' 'H/x'");
+    }
+    {
+        ItemScene scene("back out of the start of a page");
+        ListenToList(scene, &KeepItem<true>, true);
+        scene.ListenToNavigation();
+        scene.navigationType = 5;
+        scene.hooks[FrameStart] = [&scene](Scene& started) {
+            scene.navigationType = 2;
+            scene.Answer(&Ignore);
+            WKPageGoBack(started.page);
+        };
+        scene.Load("<title>new</title>");
+        scene.Turn();
+        const auto events = scene.TakeEvents();
+        const auto keep = events.find("\nkeep 'H/y' 'new' 'H/y'\nlist +- now 0/1 forward 'H/x' '' 'H/x'");
+        Require(keep != std::string::npos && events.find("dTitle") < keep);
+        Require(events.ends_with("\nlist +- now 1/0 back 'H/y' 'new' 'H/y'\n. wBack wFwd dFwd dBack"));
+    }
+    {
+        ItemScene scene("back and use");
+        WKPageGoBack(scene.page);
+        Require(Stopped([&] { scene.Turn(); }) == kFetchStop);
+
+        const SwappingContext context;
+        const auto view = context.Open();
+        const auto* page = WKViewGetPage(view.Get());
+        for (const char* address : {"https://other.test/x", "https://example.test/y"}) {
+            WKPageLoadAlternateHTMLString(page, Text("").Get(), Address("https://example.test/").Get(), Address(address).Get());
+            RunUntilIdle();
+        }
+        WKPageGoBack(page);
+        Require(Stopped(&RunUntilIdle) == kFetchStop);
+    }
+    {
+        ItemScene scene("alternate page for the item of the question");
+        scene.Answer([](Scene& at) { LoadAlternate(at, "<title>gone</title>", "https://example.test/2", "https://example.test/x"); });
+        WKPageGoBack(scene.page);
+        scene.Turn();
+        Require(ListText(scene.page) == "0/1 forward 'H/x' 'gone' 'H/x'");
+        Require(PageText(scene.page).starts_with("active 'H/x' prov - comm 'H/2' pend - title 'gone'"));
+        LoadAlternate(scene, "<title>again</title>", "https://example.test/3", "https://example.test/x");
+        scene.Turn();
+        Require(ListText(scene.page) == "0/1 forward 'H/x' 'again' 'H/x'");
+        scene.TakeEvents();
+        scene.Answer(&Ignore);
+        WKPageGoForward(scene.page);
+        scene.Turn();
+        Require(scene.TakeEvents().ends_with("\nkeep 'H/y' '' 'H/y'\nlist +- now 0/1 forward 'H/x' 'again' 'H/x'\n. wBack wFwd dFwd dBack"));
+        LoadAlternate(scene, "", "https://example.test/4", "https://example.test/z");
+        scene.Turn();
+        LoadAlternate(scene, "", "https://example.test/5", "https://example.test/z");
+        scene.Turn();
+        Require(ListText(scene.page) == "2/0 back 'H/z' '' 'H/z'");
+    }
+    {
+        ItemScene scene("another alternate page while the question is open");
+        scene.Answer(&Wait);
+        WKPageGoBack(scene.page);
+        scene.Turn();
+        LoadAlternate(scene, "", "https://example.test/2", "https://example.test/z");
+        scene.Turn();
+        Require(scene.TakeEvents().find("\nkeep 'H/x' '' 'H/x'\nlist +'H/z' '' 'H/z' -'H/y' '' 'H/y' now 1/0 back 'H/z' '' 'H/z'") != std::string::npos);
+    }
+    {
+        ItemScene scene("list that does not keep the item");
+        ListenToList(scene, &KeepItem<false>);
+        scene.Answer(&Ignore);
+        WKPageGoBack(scene.page);
+        scene.Turn();
+        RequireEvents(scene, kNextLoadCall + std::string("\nkeep 'H/y' '' 'H/y'\nlist +- -'H/y' '' 'H/y' now 0/0 'H/x' '' 'H/x'\n. wBack dBack") + kAskedForX + kIgnored);
+    }
+    {
+        ItemScene scene("list that drops the item before the one it moves to", {"https://example.test/x", "https://example.test/y", "https://example.test/z"});
+        scene.Answer(&Wait);
+        WKPageGoBack(scene.page);
+        scene.Turn();
+        ListenToList(scene, &KeepItem<false>);
+        scene.TakeEvents();
+        WKFramePolicyListenerIgnore(scene.listener);
+        scene.Turn();
+        Require(scene.TakeEvents().ends_with("\nkeep 'H/y' '' 'H/y'\nlist +- -'H/y' '' 'H/y' now 1/0 back 'H/z' '' 'H/z'\n. wFwd dFwd"));
+    }
+    {
+        ItemScene scene("to the current item");
+        scene.Answer(&Ignore);
+        WKPageGoToBackForwardListItem(scene.page, scene.Item(0));
+        scene.Turn();
+        RequireEvents(scene, "\n. wLoad wProg dProg dLoad\nlist +- now 1/0 back 'H/y' '' 'H/y'\nv2 'H/y' original 'H/y' same frame\nlist +- now 1/0 back 'H/y' '' 'H/y'");
+        Require(PageText(scene.page).starts_with("active 'H/y' prov - comm 'H/' pend 'H/y'"));
+    }
+    {
+        ItemScene scene("items of other pages");
+        const Owned removed(WKRetain(scene.Item(-1)));
+        WKBackForwardListClear(WKPageGetBackForwardList(scene.page));
+        scene.TakeEvents();
+        WKPageGoToBackForwardListItem(scene.page, removed.Get());
+        scene.Turn();
+        RequireEvents(scene, "\n. wLoad wAct wProg dProg dAct dLoad");
+        Require(PageText(scene.page).starts_with("active 'H/x' prov - comm 'H/' pend 'H/x'"));
+
+        const ItemScene stranger("item of a page of another process", {"https://example.test/x"});
+        WKPageGoToBackForwardListItem(scene.page, stranger.Item(0));
+        scene.Turn();
+        RequireEvents(scene, "");
+        const ItemScene relative("item of a page of the same process", {"https://example.test/x"}, scene.page);
+        scene.Answer(&Ignore);
+        WKPageGoToBackForwardListItem(scene.page, relative.Item(0));
+        scene.Turn();
+        RequireEvents(scene, kAskedForX + kIgnored + "\nlist +- now 0/0 'H/y' '' 'H/y'");
+    }
+    {
+        ItemScene scene("back after the process ended");
+        WKPageTerminate(scene.page);
+        scene.TakeEvents();
+        scene.navigationType = 5;
+        scene.Answer(&Ignore);
+        WKPageGoBack(scene.page);
+        RequireEvents(scene, "\n. swap" + kGoneBack.substr(0, kGoneBack.find("\n. ")) + "\n. wBack wFwd dFwd dBack wLoad wAct wProg dProg dAct dLoad");
+        scene.Turn();
+        RequireEvents(scene, "\nlist +- now 0/1 forward 'H/x' '' 'H/x'" + kAskedForX);
+        Require(PageText(scene.page).starts_with("active 'H/x' prov - comm - pend 'H/x'"));
+        scene.TakeEvents();
+        WKPageGoToBackForwardListItem(scene.page, scene.Item(1));
+        Require(Stopped([&] { scene.Turn(); }) == kFetchStop);
+    }
+    {
+        ItemScene scene("to the current item after the process ended");
+        scene.navigationType = 5;
+        WKPageTerminate(scene.page);
+        scene.TakeEvents();
+        scene.Answer(&Ignore);
+        WKPageGoToBackForwardListItem(scene.page, scene.Item(0));
+        RequireEvents(scene, "\n. swap wLoad wAct wProg dProg dAct dLoad");
+        scene.Turn();
+        RequireEvents(scene, "\nlist +- now 1/0 back 'H/y' '' 'H/y'\nv2 'H/y' original 'H/y' same frame");
+    }
+    {
+        ItemScene scene("process that ends while the list is moved");
+        ListenToList(scene, &LeaveProcessAndKeep);
+        scene.ListenToNavigation();
+        scene.navigationType = 5;
+        WKPageGoBack(scene.page);
+        scene.Turn();
+        const auto events = scene.TakeEvents();
+        Require(events.find(kAskedForX) == std::string::npos && events.find("\nv2 'H/new'") != std::string::npos);
+        Require(ListText(scene.page) == "0/1 forward 'H/x' '' 'H/x'" && PageText(scene.page).starts_with("active 'H/new' prov - comm 'H/new' pend - title 'new'"));
+    }
+    {
+        ItemScene scene("page closed while the list is moved");
+        ItemScene relative("page of the same process as a closed one", {"https://example.test/x"}, scene.page);
+        ListenToList(scene, &CloseAndKeep);
+        WKPageGoBack(scene.page);
+        relative.Answer(&Ignore);
+        WKPageGoToBackForwardListItem(relative.page, relative.Item(0));
+        scene.Turn();
+        Require(scene.TakeEvents().find("\nlist") == std::string::npos && ListText(scene.page) == "0/0 -");
+        Require(relative.TakeEvents().find(kAskedForX) != std::string::npos);
+        WKPageGoBack(scene.page);
+        WKPageGoToBackForwardListItem(scene.page, relative.Item(0));
+        WKPageGoToBackForwardListItem(scene.page, nullptr);
+        RequireEvents(scene, "");
+        const ItemScene empty("page without a list", {});
+        Require(Faults([&] { WKPageGoToBackForwardListItem(empty.page, relative.Item(0)); }));
+    }
+    {
+        ItemScene scene("item with a page without an item on it");
+        scene.navigationType = 5;
+        scene.ListenToNavigation();
+        scene.Load("<p>x");
+        scene.Turn();
+        ListenToAlternateNavigation(scene);
+        LoadAlternate(scene, "", "https://example.test/2", "https://example.test/z");
+        scene.Turn();
+        WKPageGoBack(scene.page);
+        Require(Stopped([&] { scene.Turn(); }) == "NKWebKit page load: an item whose page the back-forward cache may hold not implemented");
+    }
+    {
+        ItemScene scene("about item as the first page of a process", {"about:x", "https://example.test/y"});
+        WKPageTerminate(scene.page);
+        WKPageGoBack(scene.page);
+        Require(Stopped([&] { scene.Turn(); }) == "NKWebKit page load: an item with an about address as the first page of a process not implemented");
+    }
+    {
+        ItemScene scene("log of going back");
+        for (int index = 0; index < 11; ++index) {
+            LoadAlternate(scene, "", "https://example.test/", ("https://example.test/" + std::to_string(index)).c_str());
+            RunUntilIdle();
+        }
+        ListenToDiagnostics(scene, 1);
+        scene.TakeEvents();
+        for (const auto& [offset, delta] : {std::pair{-10, "10"}, {-11, "over10"}}) {
+            scene.Answer(&Ignore);
+            WKPageGoToBackForwardListItem(scene.page, scene.Item(offset));
+            scene.Turn();
+            const auto events = scene.TakeEvents();
+            const auto log = "\nlog 'backNavigationDelta' '" + std::string(delta) + "'\nkeep 'H/10'";
+            Require(events.find(log) != std::string::npos && events.find("\nlog") == events.rfind("\nlog"));
+        }
+        WKPreferencesSetDiagnosticLoggingEnabled(WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page)), true);
+        WKPageGoBack(scene.page);
+        Require(Stopped([&] { scene.Turn(); }) == "WKPageDiagnosticLoggingClient: messages of the web process not implemented");
+    }
+}
+
 void TestProcessSwapSites() {
     enum Swap : unsigned { Never = 0, In610 = 1, In613 = 2, In616 = 4, Since613 = In613 | In616, Always = In610 | Since613 };
     struct Case {
@@ -3221,6 +3508,7 @@ int main() {
     TestListenerReplacedWhileItAnswers();
     TestStateCallbacks();
     TestProcesses();
+    TestGoingToItems();
     TestProcessSwapPreference();
     TestProcessSwapSites();
     TestProcessSwapAfterTwoSites();

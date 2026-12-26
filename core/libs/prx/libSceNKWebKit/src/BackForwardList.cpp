@@ -47,6 +47,16 @@ std::size_t BackForwardList::ForwardCount() const {
     return attached && currentIndex && *currentIndex < entries.size() ? entries.size() - *currentIndex - 1 : 0;
 }
 
+Retained<BackForwardListItem> BackForwardList::ItemFromCurrent(int offset) const {
+    if (!attached || !currentIndex || *currentIndex >= entries.size()) return nullptr;
+    if (offset < 0 ? BackCount() < static_cast<std::size_t>(-offset) : ForwardCount() < static_cast<std::size_t>(offset)) return nullptr;
+    return entries[*currentIndex + static_cast<std::size_t>(offset)];
+}
+
+bool BackForwardList::Contains(const BackForwardListItem& item) const {
+    return std::ranges::find(entries, &item, &Retained<BackForwardListItem>::Get) != entries.end();
+}
+
 void BackForwardList::AddItem(Retained<BackForwardListItem> item) {
     if (!attached) return;
     const auto protectedThis = Retained<BackForwardList>::Share(this);
@@ -81,6 +91,32 @@ void BackForwardList::AddItem(Retained<BackForwardListItem> item) {
         }
     }
     if (page) page->loader->DidChangeBackForwardList(item, std::move(removed));
+}
+
+void BackForwardList::GoToItem(const Retained<BackForwardListItem>& item) {
+    if (!attached || !page || !currentIndex) return;
+    const auto protectedThis = Retained<BackForwardList>::Share(this);
+    const auto indexOfItem = [&]() -> std::optional<std::size_t> {
+        const auto found = std::ranges::find(entries, item.Get(), &Retained<BackForwardListItem>::Get);
+        if (found == entries.end()) return std::nullopt;
+        return static_cast<std::size_t>(found - entries.begin());
+    };
+    auto targetIndex = indexOfItem();
+    if (!targetIndex) return;
+    if (*targetIndex < *currentIndex) page->loader->LogBackNavigation(entries.size() - *targetIndex - 1);
+
+    std::vector<Retained<Object>> removed;
+    const auto current = entries[*currentIndex];
+    const bool shouldKeep = current.Get() == item.Get() || page->loader->ShouldKeepCurrentBackForwardListItem(*current);
+    if (!attached) return;
+    if (!shouldKeep && currentIndex && *currentIndex < entries.size()) {
+        const auto left = entries.begin() + static_cast<std::ptrdiff_t>(*currentIndex);
+        removed.push_back(std::move(*left));
+        entries.erase(left);
+        targetIndex = indexOfItem();
+    }
+    currentIndex = targetIndex;
+    page->loader->DidChangeBackForwardList(nullptr, std::move(removed));
 }
 
 void BackForwardList::Clear() {

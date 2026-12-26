@@ -1,7 +1,7 @@
 #include "prx/libSceNKWebKit/src/BackForwardList.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
-#include "prx/libc/include/General.hpp"
+#include "prx/libSceNKWebKit/src/PageLoader.hpp"
 
 namespace {
 
@@ -15,6 +15,12 @@ bool CanGoBack(const NKWebKit::Page* page) {
 
 bool CanGoForward(const NKWebKit::Page* page) {
     return ListOf(page) && ListOf(page)->ForwardCount() != 0;
+}
+
+void GoToItemFromCurrent(const void* pageRef, int offset, const char* function) {
+    auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, function);
+    const auto item = ListOf(static_cast<const NKWebKit::Page*>(pageRef))->ItemFromCurrent(offset);
+    if (item) loader.GoToItem(item, function);
 }
 
 }  // namespace
@@ -32,31 +38,18 @@ bool APS5_VABI WKPageCanGoForward(const void* page) {
 }
 
 void APS5_VABI WKPageGoBack(const void* page) {
-    auto* p = NKWebKit::Cast<NKWebKit::Page>(page, __func__);
-    if (p->isClosed) {
-        return;
-    }
-    if (CanGoBack(p)) NotImplemented_nid_no_patch(__func__);
-    p->navigatedBack = true;
+    GoToItemFromCurrent(page, -1, __func__);
 }
 
 void APS5_VABI WKPageGoForward(const void* page) {
-    auto* p = NKWebKit::Cast<NKWebKit::Page>(page, __func__);
-    if (p->isClosed) {
-        return;
-    }
-    if (CanGoForward(p)) NotImplemented_nid_no_patch(__func__);
-    p->navigatedForward = true;
+    GoToItemFromCurrent(page, 1, __func__);
 }
 
 void APS5_VABI WKPageGoToBackForwardListItem(const void* page, const void* itemRef) {
-    auto* p = NKWebKit::Cast<NKWebKit::Page>(page, __func__);
+    auto& loader = NKWebKit::PageLoader::OfMutable(page, __func__);
+    if (static_cast<const NKWebKit::Page*>(page)->isClosed) return;
     const auto* item = NKWebKit::Cast<NKWebKit::BackForwardListItem>(itemRef, __func__);
-    if (p->isClosed) {
-        return;
-    }
-    if (p->loader) NotImplemented_nid_no_patch(__func__);
-    p->currentBackForwardListItem = NKWebKit::Retained<NKWebKit::Object>::Share(const_cast<NKWebKit::BackForwardListItem*>(item));
+    loader.GoToItem(NKWebKit::Retained<NKWebKit::BackForwardListItem>::Share(const_cast<NKWebKit::BackForwardListItem*>(item)), __func__);
 }
 
 }
