@@ -771,6 +771,33 @@ void ReadOnlyTests(AgcDriver::VulkanDevice& device) {
     Require(heap.Load(StoreOffset) == 0x33333333u, "BDA store heap mirror: a refused store changed the read-only heap");
 }
 
+void DeclaredHeapThenStoreTests(AgcDriver::VulkanDevice& device) {
+    const AddressSpaceLimit limit(1);
+    GuestHeap heap(true);
+    constexpr std::uint64_t Source = 9 * Block + 0x100;
+    constexpr std::uint32_t SourceMarker = 0x61000000u;
+    for (std::uint32_t thread = 0; thread < Threads; ++thread) heap.Store(Source + thread * sizeof(std::uint32_t), SourceMarker | thread);
+    const auto requireCopied = [&](const std::string& when) {
+        for (std::uint32_t thread = 0; thread < Threads; ++thread) {
+            const auto value = heap.Load(thread * sizeof(std::uint32_t));
+            Require(value == (SourceMarker | thread), "BDA store heap mirror: " + when + " the heap's V# holds " + Hex(value) + " for thread " + std::to_string(thread) + ", expected " + Hex(SourceMarker | thread));
+        }
+    };
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    std::vector<std::uint32_t> userData(8, 0u);
+    const auto address = AddressData(heap.Address() + Source);
+    std::copy(address.begin(), address.end(), userData.begin());
+    const auto out = BufferDescriptor(heap.Address(), static_cast<std::uint32_t>(HeapBytes));
+    std::copy(out.begin(), out.end(), userData.begin() + 4);
+    RequireAccepted(Run(device, LoadCode, userData), "a dispatch reading through an address and writing a V# over the whole heap");
+    const auto held = AgcDriver::Graphics::HeapMirrorsWithin(heap.Address(), heap.Address() + HeapBytes);
+    Require(held.mirrors == 1 && held.resident == 0, "BDA store heap mirror: the heap under a whole-heap V# has " + std::to_string(held.mirrors) + " mirrors, " + std::to_string(held.resident) + " of them resident, expected 1 copy-backed mirror");
+    requireCopied("after the dispatch writing it");
+    RequireAccepted(Store(device, heap.Address() + StoreOffset), "a store through an address after a dispatch wrote a V# over the whole heap");
+    RequireStored(heap, StoreOffset, "a store through an address after a dispatch wrote a V# over the whole heap");
+    requireCopied("after the store through an address");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -843,6 +870,7 @@ int main(int argc, char** argv) {
             ChainedDispatchTests(*device);
         }
         ReadOnlyTests(*device);
+        DeclaredHeapThenStoreTests(*device);
         std::puts("BDA store heap mirror tests passed");
         return 0;
     } catch (const std::exception& error) {

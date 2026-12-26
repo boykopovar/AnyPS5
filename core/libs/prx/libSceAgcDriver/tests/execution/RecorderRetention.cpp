@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #ifdef APS5_AGC_ALLOCATION_COUNT
@@ -61,6 +62,11 @@ constexpr std::uint64_t InnerWrite = 0x7f0000020000ull;
 constexpr std::uint64_t HeldLabel = 0x7f0000050000ull;
 constexpr std::size_t HeldKeptBytes = 4096;
 
+VkResult WaitDeviceIdle(const Graphics::Context& context) {
+    const Graphics::QueueAccess access(context.queue);
+    return context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
+}
+
 struct Hold {
     explicit Hold(const Graphics::Context& context) : context(context) {
         try {
@@ -75,7 +81,7 @@ struct Hold {
     }
     ~Hold() {
         Release();
-        static_cast<void>(context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device));
+        static_cast<void>(WaitDeviceIdle(context));
         context.Function<PFN_vkDestroySemaphore>("vkDestroySemaphore")(context.device, semaphore, nullptr);
     }
     Hold(const Hold&) = delete;
@@ -200,7 +206,7 @@ Outcome HeldSubmit(const Graphics::Context& context, std::size_t failAfter) {
         outcome.keptOpen = recorder.Recording();
         outcome.lostWhileHeld = watch.expired();
         hold.Release();
-        if (context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device) != VK_SUCCESS) Fail("a held submit, failing allocation " + std::to_string(failAfter) + ": the device idle before the marker read failed");
+        if (WaitDeviceIdle(context) != VK_SUCCESS) Fail("a held submit, failing allocation " + std::to_string(failAfter) + ": the device idle before the marker read failed");
         outcome.executed = marker.Executed();
         Drain(recorder, "a held submit");
     }
@@ -312,7 +318,7 @@ Outcome GrowingSubmit(const Graphics::Context& context, std::size_t submits, std
         outcome.lostWhileHeld = watch.expired();
         earlierLost = static_cast<std::size_t>(std::count_if(earlier.begin(), earlier.end(), [](const auto& object) { return object.expired(); }));
         hold.Release();
-        if (context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device) != VK_SUCCESS) Fail("a submit growing the in-flight list, failing allocation " + std::to_string(failAfter) + ": the device idle before the marker read failed");
+        if (WaitDeviceIdle(context) != VK_SUCCESS) Fail("a submit growing the in-flight list, failing allocation " + std::to_string(failAfter) + ": the device idle before the marker read failed");
         outcome.executed = marker.Executed();
         Drain(recorder, "a submit growing the in-flight list");
     }
