@@ -421,6 +421,10 @@ void _emitPs2PhLoop(StubBodyBuilder& body, const std::uint32_t count, const std:
     code.Or32(kRegEax, kRegEcx);
     code.Mov32(kRegEcx, kRegEsi);
     code.AndImm32(kRegEcx, 0xFFFu);
+    code.Mov32(kRegR9, kRegEcx);
+    code.ShrImm32(kRegR9, 11);
+    code.AndImm32(kRegR9, 1u);
+    code.ShlImm32(kRegR9, 2);
     code.ShrImm32(kRegEsi, 12);
     code.AndImm32(kRegEsi, 1u);
     code.Jmp(doRound);
@@ -438,10 +442,15 @@ void _emitPs2PhLoop(StubBodyBuilder& body, const std::uint32_t count, const std:
     code.ShlCl32(kRegR9);
     code.Dec32(kRegR9);
     code.And32(kRegR9, kRegEsi);
+    code.Dec32(kRegEcx);
     code.ShrCl32(kRegEsi);
-    code.AndImm32(kRegEsi, 1u);
     code.Mov32(kRegEcx, kRegR9);
-    code.MovImm32(kRegR9, 1u);
+    code.Mov32(kRegR9, kRegEsi);
+    code.AndImm32(kRegR9, 1u);
+    code.ShlImm32(kRegR9, 2);
+    code.OrImm32(kRegR9, 1u);
+    code.ShrImm32(kRegEsi, 1);
+    code.AndImm32(kRegEsi, 1u);
     code.Jmp(doRound);
 
     code.Bind(isTiny);
@@ -536,7 +545,11 @@ void _emitPs2PhLoop(StubBodyBuilder& body, const std::uint32_t count, const std:
     code.Mov32(kRegEcx, kRegEax);
     code.AndImm32(kRegEcx, 0x7C00u);
     code.CmpImm32(kRegEcx, 0x0400u);
-    code.Jcc(kCcE, noInexact);
+    code.Jcc(kCcNe, underflowPossible);
+    code.Test32(kRegR8, kRegR8);
+    code.Jcc(kCcNe, noInexact);
+    code.TestImm32(kRegR9, 4u);
+    code.Jcc(kCcNe, noInexact);
     code.Bind(underflowPossible);
     code.TestImm32(kRegR9, 1u);
     code.Jcc(kCcE, noInexact);

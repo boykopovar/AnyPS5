@@ -252,11 +252,13 @@ std::uint8_t sdmSingleToHalfFlags(const std::uint32_t u, const unsigned rc, cons
         const unsigned shift = 126u - exp;
         const bool r = ((sig >> (shift - 1u)) & 1u) != 0;
         const bool s = (sig & ((1u << (shift - 1u)) - 1u)) != 0;
+        const bool belowRoundBit = ((sig >> (shift - 2u)) & 1u) != 0;
         if (r || s) {
             const std::uint32_t q = sig >> shift;
             flags |= 0x20u;
             const bool roundedToNormal = q + (roundUp(q, r, s) ? 1u : 0u) >= 0x400u;
-            if (!(r && s && roundedToNormal)) flags |= 0x10u;
+            const bool suppressUnderflow = roundedToNormal && (rc == 0 ? belowRoundBit : (r && s));
+            if (!suppressUnderflow) flags |= 0x10u;
         }
         return flags;
     }
@@ -621,7 +623,7 @@ void executionMxcsrStatus(const bool hostF16c) {
         std::uint8_t Immediate;
         std::uint8_t Flags;
     };
-    const std::array<PsCase, 48> psCases{{
+    const std::array<PsCase, 58> psCases{{
         {0x00000000u, rne, 0, 0x00},
         {0x80000000u, rne, 0, 0x00},
         {0x3F800000u, rne, 0, 0x00},
@@ -670,6 +672,16 @@ void executionMxcsrStatus(const bool hostF16c) {
         {0x387FE001u, rne | (2u << 13), 4, 0x20},
         {0x387FFFFFu, rne | (2u << 13), 4, 0x20},
         {0xB87FFFFFu, rne | (1u << 13), 4, 0x20},
+        {0x387FE001u, rne, 0, 0x30},
+        {0x387FEFFFu, rne, 0, 0x30},
+        {0xB87FE001u, rne, 0, 0x30},
+        {0xB87FEFFFu, rne, 0, 0x30},
+        {0x387FE001u, rne | (1u << 13), 4, 0x30},
+        {0x387FE001u, rne | (2u << 13), 4, 0x20},
+        {0xB87FE001u, rne | (1u << 13), 4, 0x20},
+        {0xB87FE001u, rne | (2u << 13), 4, 0x30},
+        {0x387FE001u, rne, 2, 0x20},
+        {0xB87FE001u, rne, 1, 0x20},
     }};
     for (const auto& item : psCases)
         checkPs2PhFlag(item.Input, item.Mxcsr, item.Immediate, item.Flags, hostF16c);
