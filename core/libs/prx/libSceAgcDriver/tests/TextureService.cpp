@@ -2460,6 +2460,97 @@ void ownerReleaseDropTests(const Device& device) {
     std::cout << "allocation failure, owner release: a failure in a later GPU hold dropped nothing while a dropped texture was still being destroyed, and " << released - dropped << " entries once the drop's textures were gone\n";
 }
 
+void releaseQueueBoundTests(const Device& device) {
+    const char* bound = std::getenv("APS5_RELEASE_QUEUE_MAX");
+    Require(bound != nullptr && std::string_view(bound) == "1", "the release queue bound case needs APS5_RELEASE_QUEUE_MAX=1");
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.idleSubmits = 1u;
+    options.deviceRoomSource = [] { return TextureService::DeviceRoom{8ull << 30u, 20ull << 30u}; };
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 28u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    recorder.Sync();
+    gpu.unlock();
+    gpu.lock();
+    const auto open = std::make_shared<std::atomic<bool>>(false);
+    const auto entered = std::make_shared<std::atomic<bool>>(false);
+    recorder.Keep(std::shared_ptr<void>(new int(0), [open, entered](int* value) {
+        entered->store(true);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!open->load() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        delete value;
+    }));
+    Advance(recorder);
+    recorder.Sync();
+    gpu.unlock();
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!entered->load() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    gpu.lock();
+    Require(entered->load(), "the release thread did not take the batch that blocks it");
+    const auto markers = std::make_shared<std::atomic<std::uint32_t>>(0u);
+    const auto marker = [markers] { return std::shared_ptr<void>(new int(0), [markers](int* value) {
+        delete value;
+        markers->fetch_add(1u);
+    }); };
+    recorder.Keep(marker());
+    Advance(recorder);
+    fixture.resolver->failImage = fixture.records[28].image;
+    fixture.resolver->failCommits = 1u;
+    const auto submissions = recorder.Submissions();
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.Registration(28u, 1u))};
+    service.Serve(newer, recorder);
+    const auto dropped = service.Totals().evicted;
+    Require(fixture.resolver->failCommits == 0u && dropped != 0u, "the fixture did not fail the allocation and drop idle entries");
+    Require(recorder.Submissions() == submissions, "the failed serve submitted the batch it dropped into");
+    Require(recorder.KeepWithOutstanding(marker()), "could not keep the marker after the drop");
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!recorder.Reap() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    gpu.unlock();
+    gpu.lock();
+    recorder.Sync();
+    gpu.unlock();
+    gpu.lock();
+    fixture.resolver->failImage = fixture.records[29].image;
+    fixture.resolver->failCommits = 1u;
+    const std::array<std::uint64_t, 1> later{service.Register(fixture.Registration(29u, 1u))};
+    service.Serve(later, recorder);
+    const auto waiting = service.Totals().evicted;
+    const auto early = markers->load();
+    open->store(true);
+    Require(fixture.resolver->failCommits == 0u, "the fixture did not fail the allocation while the batch in flight at the drop waited in the release queue");
+    Require(early == 0u, "the batch in flight at the drop was destroyed before the release thread took it");
+    Require(waiting == dropped, "a failed allocation dropped more entries after the unlocking thread destroyed the drop's open batch, while the batch that was in flight at the drop still waited in the release queue: " + std::to_string(waiting - dropped) + " more evicted");
+    gpu.unlock();
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (markers->load() < 2u && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    gpu.lock();
+    Require(markers->load() == 2u, "the release thread did not destroy the batch that was in flight at the drop within 10 s");
+    ReleaseHold(recorder, gpu);
+    fixture.resolver->failImage = fixture.records[30].image;
+    fixture.resolver->failCommits = 1u;
+    const std::array<std::uint64_t, 1> last{service.Register(fixture.Registration(30u, 1u))};
+    service.Serve(last, recorder);
+    Require(fixture.resolver->failCommits == 0u, "the fixture did not fail the allocation after the release queue drained");
+    const auto released = service.Totals().evicted;
+    Require(released > dropped, "a failed allocation dropped nothing after both batches that hold the drop's textures were destroyed");
+    service.Serve(newer, recorder);
+    service.Serve(later, recorder);
+    service.Serve(last, recorder);
+    for (std::uint32_t record = 28u; record < 31u; ++record) {
+        const auto found = service.Find(fixture.Key(record));
+        Require(found && found->fault == 0u, "a texture was missing after its failed allocation was tried again");
+    }
+    recorder.Sync();
+    std::cout << "allocation failure, release queue bound: a failure dropped nothing after the unlocking thread destroyed the drop's open batch while the batch in flight at the drop waited in the release queue, and " << released - dropped << " entries once the release thread had destroyed that one too\n";
+}
+
 void allocationCutoffTests(const Device& device) {
     Fixture fixture(device);
     Recorder recorder(fixture.context, device.Timeline());
@@ -3814,6 +3905,10 @@ int main(int argc, char** argv) {
         }
         if (mode == "--one-dimensional-array") {
             oneDimensionalArrayTests(*device);
+            return 0;
+        }
+        if (mode == "--release-queue-bound") {
+            releaseQueueBoundTests(*device);
             return 0;
         }
         serviceTests(*device);
