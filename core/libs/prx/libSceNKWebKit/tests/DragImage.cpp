@@ -8,6 +8,7 @@
 #include <cstring>
 #include <new>
 #include <stdexcept>
+#include <vector>
 
 using NKWebKit::WebCoreAbi::DragImage;
 using NKWebKit::WebCoreAbi::Image;
@@ -586,6 +587,19 @@ static StoredColor* NewStoredColor(std::uint32_t refCount, float red) {
     return new (_ZN3WTF10fastMallocEm(sizeof(StoredColor))) StoredColor{refCount, {red, 0.5f, 0.25f, 1.0f}, 0};
 }
 
+static int TimesAllocatedAgain(const void* address, std::size_t size) {
+    std::vector<void*> blocks(1u << 16);
+    int found = 0;
+    for (void*& block : blocks) {
+        block = _ZN3WTF10fastMallocEm(size);
+        found += block == address;
+    }
+    for (void* block : blocks) {
+        if (found < 2 || block != address) _ZN3WTF8fastFreeEPv(block);
+    }
+    return found;
+}
+
 static void ReleasesTheOutOfLineColorOfTheProgram(std::uint32_t sdkVersion, std::uint64_t mark, std::uint64_t invalid) {
     ProgramSdkVersion::Set(sdkVersion);
     StoredColor* first = NewStoredColor(4, 0.125f);
@@ -638,10 +652,28 @@ static void ReleasesTheOutOfLineColorOfTheProgram(std::uint32_t sdkVersion, std:
     Require(ThrowsNotImplemented([&] { _ZN7WebCore9DragImageD1Ev(&image); }));
     Require(ThrowsNotImplemented([&] { _ZN7WebCore9DragImageaSEOS0_(&image, &empty); }));
     Require(image.m_indicatorData.engaged && colorOf(image) == mark);
+
+    SurfaceFlag targetFlag;
+    SurfaceFlag sourceFlag;
     colorOf(image) = firstColor;
+    CairoSurface* const targetSurface = TrackedSurface(targetFlag);
+    image.m_dragImageRef.ptr = targetSurface;
+    hold(moved, mark | 8);
+    CairoSurface* const sourceSurface = TrackedSurface(sourceFlag);
+    moved.m_dragImageRef.ptr = sourceSurface;
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore9DragImageaSEOS0_(&image, &moved); }));
+    Require(image.m_dragImageRef.ptr == targetSurface && moved.m_dragImageRef.ptr == sourceSurface);
+    Require(targetFlag.destroyed == 0 && sourceFlag.destroyed == 0);
+    Require(colorOf(image) == firstColor && colorOf(moved) == (mark | 8));
+    Require(first->refCount == 1 && second->refCount == 1);
+    colorOf(moved) = invalid;
+    _ZN7WebCore9DragImageD1Ev(&moved);
+
     _ZN7WebCore9DragImageD1Ev(&image);
+    Require(TimesAllocatedAgain(first, sizeof(StoredColor)) == 1);
     hold(image, secondColor);
     _ZN7WebCore9DragImageD2Ev(&image);
+    Require(TimesAllocatedAgain(second, sizeof(StoredColor)) == 1);
     _ZN7WebCore9DragImageD1Ev(&empty);
 }
 

@@ -32,6 +32,12 @@ bool IndicatorDataDestructible(const TextIndicatorData& data) {
         && WebCore::IsReleasable(data.estimatedBackgroundColor);
 }
 
+void RequireComparable(const WebCore::Color& target, const WebCore::Color& source, const char* function) {
+    if (!WebCore::IsOutOfLine(target) || !WebCore::IsOutOfLine(source)) return;
+    static_cast<void>(WebCore::ReadStored(target, function));
+    static_cast<void>(WebCore::ReadStored(source, function));
+}
+
 bool PathDestructible(const Path& path) {
     return path.index != 2 || path.impl == nullptr;
 }
@@ -209,6 +215,9 @@ DragImage& APS5_VABI _ZN7WebCore9DragImageaSEOS0_(DragImage* self, DragImage* ot
     }
     if (target.m_visiblePath.engaged && !PathDestructible(target.m_visiblePath.value)) {
         NotImplemented_nid_no_patch(__func__);
+    }
+    if (target.m_indicatorData.engaged && source.m_indicatorData.engaged) {
+        RequireComparable(target.m_indicatorData.value.estimatedBackgroundColor, source.m_indicatorData.value.estimatedBackgroundColor, __func__);
     }
     return MoveAssignInto(target, source);
 }
