@@ -71,6 +71,8 @@ void testUnusedFields() {
     const auto cursor = buffer.cursor_up;
     expectFailure([&] { sceAgcCbBranch(&buffer, 1, 0, nullptr, 0, 0, 0, nullptr, 1, 0, nullptr, 0); });
     expectFailure([&] { sceAgcCbBranch(&buffer, 2, 0, nullptr, 0, 0, 0, targetAt(0x2000u), 1, 0, nullptr, 1); });
+    expectFailure([&] { sceAgcCbBranch(&buffer, 1, 0, nullptr, 0, 0, 0, nullptr, 0x100000u, 0, nullptr, 0); });
+    expectFailure([&] { sceAgcCbBranch(&buffer, 1, 0, nullptr, 0, 0, 0, nullptr, 0, 0, nullptr, 0x100000u); });
     check(buffer.cursor_up == cursor, "a rejected branch advanced the command buffer");
 }
 

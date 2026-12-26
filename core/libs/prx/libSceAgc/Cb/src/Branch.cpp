@@ -13,12 +13,12 @@ std::uint32_t* APS5_VABI sceAgcCbBranch(CommandBuffer* buf, std::uint8_t mode, s
     compareFunction &= 7u;
     cachePolicy1 &= 3u;
     cachePolicy2 &= 3u;
-    sizeInDwords1 &= 0xfffffu;
-    sizeInDwords2 &= 0xfffffu;
     const auto address = reinterpret_cast<std::uintptr_t>(compareAddress) & ~std::uintptr_t{7};
     const auto first = reinterpret_cast<std::uintptr_t>(buffer1) & ~std::uintptr_t{3};
     const auto second = reinterpret_cast<std::uintptr_t>(buffer2) & ~std::uintptr_t{3};
     Agc::Command::Require((first != 0 || sizeInDwords1 == 0) && (second != 0 || sizeInDwords2 == 0), __func__, "null branch target with a size");
+    sizeInDwords1 &= 0xfffffu;
+    sizeInDwords2 &= 0xfffffu;
     return Agc::Command::Emit(buf, 0x3fu, {mode | (static_cast<std::uint32_t>(compareFunction) << 8u), static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), static_cast<std::uint32_t>(mask), static_cast<std::uint32_t>(mask >> 32u), static_cast<std::uint32_t>(reference), static_cast<std::uint32_t>(reference >> 32u), static_cast<std::uint32_t>(first), static_cast<std::uint32_t>(first >> 32u), sizeInDwords1 | (static_cast<std::uint32_t>(cachePolicy1) << 28u), static_cast<std::uint32_t>(second), static_cast<std::uint32_t>(second >> 32u), sizeInDwords2 | (static_cast<std::uint32_t>(cachePolicy2) << 28u)}, __func__);
 }
 
