@@ -340,6 +340,37 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
 class DependencyProbeFailureTests(unittest.TestCase):
+    def test_shared_closed_dependency_is_checked_once_per_ordering_call(self):
+        pulls = {1: {"depends": {99}, "sha": "first"},
+                 2: {"depends": {99}, "sha": "second"}}
+        ancestry = []
+
+        def is_ancestor(root, ancestor, descendant):
+            ancestry.append((ancestor, descendant))
+            return ancestor == "merged"
+
+        with patch.object(progress_prs, "closed_dependency_status", return_value="merged") as status, \
+                patch.object(progress_prs, "is_ancestor", side_effect=is_ancestor):
+            first = progress_prs.dependency_order(pulls, Path("fixture"), "base", "fixture/repo")
+            self.assertEqual(first, ([1, 2], {}))
+            status.assert_called_once_with("fixture/repo", 99)
+            self.assertEqual(ancestry.count(("merged", "base")), 1)
+
+            second = progress_prs.dependency_order(pulls, Path("fixture"), "base", "fixture/repo")
+            self.assertEqual(second, ([1, 2], {}))
+            self.assertEqual(status.call_count, 2)
+            self.assertEqual(ancestry.count(("merged", "base")), 2)
+
+    def test_unresolved_shared_dependency_is_checked_once(self):
+        pulls = {1: {"depends": {99}, "sha": "first"},
+                 2: {"depends": {99}, "sha": "second"}}
+        with patch.object(progress_prs, "closed_dependency_status", return_value=None) as status, \
+                patch.object(progress_prs, "is_ancestor", return_value=False):
+            order, excluded = progress_prs.dependency_order(pulls, Path("fixture"), "base", "fixture/repo")
+        self.assertEqual(order, [])
+        self.assertEqual(excluded, {1: "unresolved_dependency", 2: "unresolved_dependency"})
+        status.assert_called_once_with("fixture/repo", 99)
+
     def test_dependency_order(self):
         requirements = {9: set(), 7: {8}, 8: {7}, 6: {7, 8}, 5: set(), 4: {3, 5}, 3: {5},
                         2: {1}, 1: {99}, 10: {10}, 11: {6, 10}}
