@@ -7271,11 +7271,15 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
         bool completionOnly;
     };
     std::vector<TiledReadback> tiled;
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     std::vector<std::shared_ptr<StorageTexture>> imported;
+#ifndef __APPLE__
     std::vector<std::pair<std::uint64_t, std::uint64_t>> refusedImports;
+#endif
     if (LabelTrapsEnabled()) {
+#ifndef __APPLE__
         refusedImports = HostImportsRefusedOverReadTraps();
+#endif
         {
             auto& pending = Pending();
             std::lock_guard lock(pending.mutex);
@@ -7284,7 +7288,11 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
                 if (auto alive = texture->weak_from_this().lock()) imported.push_back(std::move(alive));
             }
         }
+#ifdef __APPLE__
+        std::erase_if(imported, [](const std::shared_ptr<StorageTexture>& texture) { return !HostImportCovers(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)); });
+#else
         std::erase_if(imported, [](const std::shared_ptr<StorageTexture>& texture) { return !ReadTrappableHostImportCovers(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes), TrapPage()); });
+#endif
         std::sort(imported.begin(), imported.end(), [](const std::shared_ptr<StorageTexture>& left, const std::shared_ptr<StorageTexture>& right) { return std::less<const StorageTexture*>{}(left.get(), right.get()); });
 #ifdef _WIN32
         std::erase_if(imported, [](const std::shared_ptr<StorageTexture>& texture) { return !SettleOwnImports(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)); });
@@ -7294,10 +7302,11 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
         const auto found = std::lower_bound(imported.begin(), imported.end(), texture, [](const std::shared_ptr<StorageTexture>& stored, const StorageTexture* wanted) { return std::less<const StorageTexture*>{}(stored.get(), wanted); });
         return found != imported.end() && found->get() == texture;
     };
-    const auto blocksImport = [&](const StorageTexture* texture) { return std::any_of(refusedImports.begin(), refusedImports.end(), [&](const auto& run) { return texture->overlaps(run.first, static_cast<std::size_t>(run.second)); }); };
-#elif defined(__APPLE__)
-    const auto storesOverImport = [](const StorageTexture*) { return true; };
+#ifdef __APPLE__
     const auto blocksImport = [](const StorageTexture*) { return false; };
+#else
+    const auto blocksImport = [&](const StorageTexture* texture) { return std::any_of(refusedImports.begin(), refusedImports.end(), [&](const auto& run) { return texture->overlaps(run.first, static_cast<std::size_t>(run.second)); }); };
+#endif
 #endif
     {
         auto& pending = Pending();
