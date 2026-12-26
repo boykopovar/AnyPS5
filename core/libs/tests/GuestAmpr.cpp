@@ -1584,6 +1584,12 @@ void TestMeasuredScatterBuffer() {
     const auto offset = wide.Offset();
     Require(sceAmprAprCommandBufferReadFileGatherScatter(&wide.buffer, &wide.gatherState, &wide.scatterState, data.data(), 8, wideOffset) == 0);
     Require(wide.Offset() == offset + sceAmprMeasureCommandSizeReadFileGatherScatter(data.data(), 8, wideOffset));
+    Apr::CompactReadFileScatterCommand recorded{};
+    std::memcpy(&recorded, wide.memory.data() + offset, sizeof(recorded));
+    const auto address = reinterpret_cast<std::uintptr_t>(data.data());
+    Require(recorded.opcodeAndDestinationHigh == (static_cast<std::uint32_t>(Apr::Opcode::CompactReadFileGatherScatter) | static_cast<std::uint32_t>(address >> 32u) << 8u | Apr::CompactWideOffset));
+    Require(recorded.sizeMinusOne == 7 && recorded.destinationLow == static_cast<std::uint32_t>(address));
+    Require(recorded.offsetLow == 0 && recorded.offsetHigh == 1);
 }
 
 constexpr std::uint64_t page = 0x4000;
