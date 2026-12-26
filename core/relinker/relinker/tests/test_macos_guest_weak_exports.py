@@ -7,6 +7,7 @@ import sys
 import tempfile
 
 from test_guest_intel_trampolines import main_fixture
+from test_guest_module_directories import module_with_soname
 from test_guest_symbol_names import guest_module
 from test_macos_executable_exports import exports
 from test_macos_output import MachO
@@ -115,6 +116,21 @@ def main():
                 assert set(entries) == {'_Sample#guest', '_Data#guest'} | ({'_Tls#guest'} if tls else set()), entries
                 assert all(value[0] == flags for value in entries.values()), (binding, tls, entries)
                 assert bool(MachO(data).flags & 0x8000) == (binding == 2)
+        for names in (('libSceFace.prx',), ('libSceFace.prx', 'libSceHand.prx')):
+            case = work / f'identical-aliases-{len(names)}'
+            modules = case / 'sce_module'
+            modules.mkdir(parents=True)
+            for name in names:
+                (modules / name).write_bytes(module_with_soname(name, True))
+            source = case / 'input.elf'
+            source.write_bytes(main_fixture())
+            run = subprocess.run([str(relinker), '--macos', str(source), str(case / 'output')],
+                                 capture_output=True, text=True, timeout=10)
+            assert run.returncode == 0, (names, run.stdout, run.stderr)
+            for index, name in enumerate(names):
+                entries = exports((case / 'app0/sce_module' / (name + '.guest.prx')).read_bytes())
+                expected = {'_shared#guest'} | ({f'_shared#module{index}#guest'} if len(names) == 2 else set())
+                assert set(entries) == expected, (names, name, entries)
         if native:
             print('macOS guest weak exports: x86_64 function/data coalescing matches native weak and strong controls')
     print('macOS guest weak export tests passed')
