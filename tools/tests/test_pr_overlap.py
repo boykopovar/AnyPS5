@@ -1096,6 +1096,55 @@ class CommentStateTests(unittest.TestCase):
 
 
 class HelperPathTests(unittest.TestCase):
+    def test_git_diff_paths_with_spaces_and_tabs_match_name_only_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True).stdout
+
+            git("init", "-q")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            files = {
+                "words with spaces.cpp": "int shared_helper() { return 1; }\n",
+                "file\twith-tab.cpp": "int tab_helper() { return 1; }\n",
+                "deleted file.cpp": "int deleted_helper() { return 1; }\n",
+            }
+            for name, content in files.items():
+                (root / name).write_text(content, encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD").strip()
+            (root / "words with spaces.cpp").write_text("int shared_helper() { return 2; }\n", encoding="utf-8")
+            (root / "file\twith-tab.cpp").write_text("int tab_helper() { return 2; }\n", encoding="utf-8")
+            (root / "deleted file.cpp").unlink()
+            git("add", "-A")
+            git("commit", "-qm", "first change")
+            first = git("rev-parse", "HEAD").strip()
+            diff = git("diff", "--no-ext-diff", "--unified=0", base, first, "--")
+            expected = set(filter(None, git("diff", "--name-only", "-z", base, first, "--").split("\0")))
+            self.assertEqual({path for path, _ in pr_overlap.changed_hunks(diff, "+")}, expected - {"deleted file.cpp"})
+            self.assertEqual({path for path, _ in pr_overlap.changed_hunks(diff, "-")}, expected)
+            first_functions = pr_overlap.diff_file_functions(diff)
+            self.assertEqual(first_functions["words with spaces.cpp"], {"shared_helper"})
+            self.assertEqual(first_functions["file\twith-tab.cpp"], {"tab_helper"})
+
+            git("checkout", "-q", "--detach", base)
+            (root / "words with spaces.cpp").write_text("int shared_helper() { return 3; }\n", encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-qm", "second change")
+            second = git("rev-parse", "HEAD").strip()
+            second_diff = git("diff", "--no-ext-diff", "--unified=0", base, second, "--")
+            second_functions = pr_overlap.diff_file_functions(second_diff)
+            overlap = pr_overlap.overlaps({
+                1: {"author": "first", "depends": set(), "added": set(), "exports": set(), "fixes": set(),
+                    "tree": None, "files": {"words with spaces.cpp"}, "file_functions": first_functions},
+                2: {"author": "second", "depends": set(), "added": set(), "exports": set(), "fixes": set(),
+                    "tree": None, "files": {"words with spaces.cpp"}, "file_functions": second_functions},
+            }, 1, 2)
+            self.assertEqual(overlap["uncompared_functions"], {"shared_helper"})
+
     def test_code_span_uses_a_longer_delimiter_when_the_item_has_backticks(self):
         self.assertEqual(pr_overlap.code_span("plain"), "`plain`")
         self.assertEqual(pr_overlap.code_span("a`b"), "`` a`b ``")
