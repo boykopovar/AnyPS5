@@ -133,6 +133,7 @@ struct ImageTableColumnSnapshot {
     std::uint32_t fault = 0;
     bool outside = false;
     bool nested = false;
+    bool sharedMode = false;
     bool pointerKeyed = false;
     std::uint64_t recordStart = 0;
     std::uint32_t recordStride = 0;
