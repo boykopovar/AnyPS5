@@ -1,0 +1,7 @@
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test_executable(guest_direct_mapping_oom_tests ${LIBS_INCLUDE_DIR}/tests/GuestDirectMappingOom.cpp)
+    target_include_directories(guest_direct_mapping_oom_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_direct_mapping_oom_tests PRIVATE libkernel libc)
+    add_test(NAME guest_direct_mapping_oom COMMAND guest_direct_mapping_oom_tests)
+    set_tests_properties(guest_direct_mapping_oom PROPERTIES TIMEOUT 60)
+endif()

@@ -59,9 +59,7 @@ std::atomic<bool> LncUtilInitialized{false};
 bool LncUtilReady() { return LncUtilInitialized.load(std::memory_order_relaxed); }
 
 int OpenWebBrowserUrl(const char* uri) {
-    const OpenUrlMode mode = OpenUrlModeFromEnvironment("sceSystemServiceLaunchWebBrowser");
-    if (mode == OpenUrlMode::Never) return SCE_KERNEL_ERROR_EOPNOTSUPP;
-    const OpenUrlGateOutcome outcome = g_urlGate.Run(mode, uri, *g_urlLauncher.load(), *g_urlConfirmation.load());
+    const OpenUrlGateOutcome outcome = SystemServiceOpenHostUrl_nid_no_patch(uri, "sceSystemServiceLaunchWebBrowser");
     return outcome == OpenUrlGateOutcome::Launched ? SYSTEM_SERVICE_OK : SCE_KERNEL_ERROR_EOPNOTSUPP;
 }
 
@@ -247,7 +245,7 @@ void CopyRunningTitleId(const std::string& caller, bool running, char* destinati
     if (!copied) throw std::runtime_error(caller + ": unwritable title ID buffer");
 }
 
-bool ReadTitleId(const char* titleId, std::string* value) {
+bool ReadTitleId(const char* titleId, std::string* value, const char* faultingCaller = nullptr) {
     if (titleId == nullptr) return false;
     const int savedErrno = errno;
     std::string local;
@@ -256,6 +254,7 @@ bool ReadTitleId(const char* titleId, std::string* value) {
         char byte = 0;
         if (!GuestCopyIn_nid_no_patch(&byte, titleId + index, sizeof(byte))) {
             errno = savedErrno;
+            if (faultingCaller != nullptr) GuestFault_nid_no_patch(faultingCaller);
             return false;
         }
         if (byte == '\0') {
@@ -271,7 +270,7 @@ bool ReadTitleId(const char* titleId, std::string* value) {
 
 int RunningAppId(const std::string& caller, const char* titleId) {
     std::string localTitle;
-    if (!ReadTitleId(titleId, &localTitle)) return SYSTEM_SERVICE_INVALID_TITLE_APP_ID;
+    if (!ReadTitleId(titleId, &localTitle, caller.c_str())) return SYSTEM_SERVICE_INVALID_TITLE_APP_ID;
     if (RunningTitleId() != localTitle) NotImplemented_nid_no_patch((caller + ": title other than the running title").c_str());
     return SYSTEM_SERVICE_RUNNING_APP_ID;
 }
@@ -719,6 +718,12 @@ int APS5_VABI sceSystemServiceLaunchWebBrowser(const char* uri) {
     return OpenWebBrowserUrl(text);
 }
 
+extern "C" OpenUrlGateOutcome SystemServiceOpenHostUrl_nid_no_patch(const char* url, const char* caller) {
+    const OpenUrlMode mode = OpenUrlModeFromEnvironment(caller);
+    if (mode == OpenUrlMode::Never) return OpenUrlGateOutcome::Disabled;
+    return g_urlGate.Run(mode, url, *g_urlLauncher.load(), *g_urlConfirmation.load());
+}
+
 extern "C" void SystemServiceSetUrlHandlers_nid_no_patch(IUrlLauncher* launcher, IUrlConfirmation* confirmation, IUrlClock* clock) {
     g_urlLauncher = launcher != nullptr ? launcher : &g_defaultUrlLauncher;
     g_urlConfirmation = confirmation != nullptr ? confirmation : &g_defaultUrlConfirmation;
@@ -827,7 +832,7 @@ int APS5_VABI sceLncUtilGetAppId(const char* titleId) {
 
 int APS5_VABI sceLncUtilIsAppLaunched(const char* titleId, bool* launched) {
     std::string localTitle;
-    if (!ReadTitleId(titleId, &localTitle) || launched == nullptr) return LNC_UTIL_ERROR_INVALID_ARGUMENT;
+    if (!ReadTitleId(titleId, &localTitle, __func__) || launched == nullptr) return LNC_UTIL_ERROR_INVALID_ARGUMENT;
  if (!LncUtilReady()) return LNC_UTIL_ERROR_NOT_INITIALIZED;
  static_cast<void>(sceSystemServiceGetAppId(titleId));
  const bool localLaunched = true;
