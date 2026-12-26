@@ -99,6 +99,7 @@ public:
     virtual ~BindlessMemory() = default;
     virtual bool Read(std::uint64_t address, std::span<std::uint32_t> words) = 0;
     virtual std::uint64_t Collect(std::uint64_t address, std::size_t bytes) = 0;
+    virtual bool CollectForPresent(std::uint64_t address, std::size_t bytes) { return Collect(address, bytes) != 0u; }
     virtual bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) = 0;
     virtual std::uint64_t MappingSerial() = 0;
     virtual bool Mapped(std::uint64_t address, std::size_t bytes) = 0;
@@ -293,6 +294,7 @@ private:
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
     bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> slots = std::nullopt);
     bool evictUnserved(Recorder& recorder, std::size_t wanted);
+    void deferReplacement(const DeviceImageKeys::Key& key, Recorder& recorder);
     std::uint64_t currentBudget();
     void redecode(Tracked& table, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);

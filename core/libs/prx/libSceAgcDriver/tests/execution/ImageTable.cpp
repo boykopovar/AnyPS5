@@ -13,6 +13,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libkernel/include/Api.hpp"
 #include "tests/TemporaryFile.hpp"
 #include "prx/libSceAgcDriver/tests/MeshGeometryFixture.hpp"
 #include "Recompiler.hpp"
@@ -4678,6 +4680,74 @@ void RunPixelSampleTests(AgcDriver::VulkanDevice& device) {
     std::puts("image table pixel sampling: implicit LOD and per-pixel textures passed");
 }
 
+void RunLazyAliasWrite(AgcDriver::VulkanDevice& device) {
+    constexpr std::size_t Bytes = 65536;
+    struct Backing {
+        std::int64_t physical = -1;
+        ~Backing() {
+            if (physical >= 0) sceKernelReleaseDirectMemory(physical, Bytes);
+        }
+    } backing;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, Bytes, Bytes, 0, &backing.physical) == 0,
+        "lazy alias write: cannot allocate direct memory");
+    void* first = nullptr;
+    void* second = nullptr;
+    Require(sceKernelMapDirectMemory(&first, Bytes, 0x33, 0, backing.physical, Bytes) == 0,
+        "lazy alias write: cannot map the sampled view");
+    Require(sceKernelMapDirectMemory(&second, Bytes, 0x33, 0, backing.physical, Bytes) == 0 && second != first,
+        "lazy alias write: cannot map a second guest view of the same backing");
+    const auto write = [&](void* view, std::uint32_t mark) {
+        const GuestArena::HostWrite notify(view, Bytes);
+        return FillMipMarks(std::span(static_cast<std::uint8_t*>(view), Bytes), mark, "lazy alias write");
+    };
+    alignas(256) static std::array<std::uint32_t, 8> table{};
+    table = write(first, 0u);
+    PixelRegistration registeredTable(table.data(), sizeof(table));
+
+    const auto* service = device.BindlessService();
+    Require(service != nullptr, "lazy alias write: the device has no texture service");
+    const auto draw = [&] {
+        constexpr auto Scale = 1.0f / static_cast<float>(SampleSize);
+        const auto drawn = DrawPixelTable(device, PixelSampleTableCode, table, 0u, SamplePointSampler, Scale, Scale);
+        RequirePixelHeap(drawn, "lazy alias write", device);
+    };
+    const auto check = [&](std::uint32_t mark, const char* what) {
+        RequirePixels([&](std::uint32_t, std::uint32_t) {
+            return std::array<std::uint32_t, 4>{SampleLevelMark(0u), SampleTextureMark(mark), 7u, 255u};
+        }, what);
+    };
+
+    const auto cold = service->Totals();
+    draw();
+    Require(service->Totals().primedRecords == cold.primedRecords, "lazy alias write: the first draw decoded table records");
+    draw();
+    check(0u, "lazy alias write: warm draw N");
+    const auto warm = service->Totals();
+    Require(warm.serves > cold.serves && warm.missesResolved > cold.missesResolved && warm.created > cold.created,
+        "lazy alias write: draw N did not sample a key resolved from a GPU miss");
+
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto observed = AgcDriver::GuestMemory::ThreadCollectEpoch();
+    static_cast<void>(AgcDriver::GuestMemory::CollectWrites(reinterpret_cast<std::uint64_t>(first), Bytes));
+    static_cast<void>(write(second, 1u));
+    Require(std::memcmp(first, second, Bytes) == 0, "lazy alias write: the write did not reach the sampled guest view");
+    draw();
+    check(0u, "lazy alias write: draw N+1 before present");
+    const auto beforePresent = service->Totals();
+    Require(beforePresent.revalidated == warm.revalidated && beforePresent.created == warm.created &&
+            beforePresent.missesResolved == warm.missesResolved,
+        "lazy alias write: draw N+1 did not reuse the warm key within the frame");
+
+    Require(AgcDriver::GuestMemory::ThreadCollectEpoch() == observed, "lazy alias write: the collection of the sampled view made before the alias write left the presenting thread's collect epoch");
+    device.BindlessPresentWait();
+    Require(service->Totals().stale > beforePresent.stale, "lazy alias write: present did not revalidate the changed texture");
+    draw();
+    check(1u, "lazy alias write: first draw after present");
+    Require(service->Totals().missesResolved == warm.missesResolved,
+        "lazy alias write: the first draw after present resolved a new key");
+    std::puts("lazy alias write: draw N+1 sampled the old data, and the first draw after present sampled the alias write");
+}
+
 void RunPixelCustomBorderTests(AgcDriver::VulkanDevice& device) {
     struct alignas(256) BorderTable {
         std::array<float, 4> color;
@@ -5330,6 +5400,14 @@ int main(int argc, char** argv) {
         if (BindlessHeap() && device->DriverId() == VK_DRIVER_ID_MESA_LLVMPIPE) {
             std::puts("image table: skipped, unproven on CPU Vulkan (llvmpipe) with the bindless heap: it faults on a raw-address load that no invocation takes (issue #29543)");
             return VulkanTestSkipped;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--lazy-alias") == 0) {
+            if (!FragmentHeap(device->Target())) {
+                std::puts("image table: lazy alias coverage needs fragment ballot and quad support");
+                return VulkanTestSkipped;
+            }
+            RunLazyAliasWrite(*device);
+            return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--nested") == 0) {
             RunNestedRecordTests(*device, NestedCase::Basic);
