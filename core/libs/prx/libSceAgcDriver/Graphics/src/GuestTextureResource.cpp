@@ -236,6 +236,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     const bool gcn = ShaderRecompiler::GcnGuestShaders();
     std::array<std::uint32_t, 8> local{};
     std::copy(descriptor.begin(), descriptor.end(), local.begin());
+    const auto gcnArrayDepth = gcn ? ShaderRecompiler::GcnImageArrayDepth(local[6]) : 0u;
     const auto gcnTiling = gcn ? local[7] : 0u;
     if (gcn) local[6] = local[7] = 0u;
     ClearIgnoredTextureFields(local);
@@ -421,6 +422,9 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
         result.gcnPitch = ShaderRecompiler::GcnImagePitch(gcnTiling);
         result.gcnPow2Pad = ShaderRecompiler::GcnImagePow2Pad(gcnTiling);
         result.gcnLinearGeneral = ShaderRecompiler::GcnImageTilingIndex(gcnTiling) == 31u;
+        if (dimension == TextureDimension::k1DArray || dimension == TextureDimension::k2DArray) result.gcnAllocatedSlices = std::max(gcnArrayDepth, depth + 1u);
+        if (dimension == TextureDimension::kCube) result.gcnAllocatedSlices = std::max(gcnArrayDepth * 6u, depth + 1u);
+        if (result.gcnAllocatedSlices == 1u) result.gcnAllocatedSlices = 0u;
         requireDescribed(result.gcnPitch >= width, "PS4 texture descriptor has a pitch below its width");
     }
     result.linearPitch = linearPitch;

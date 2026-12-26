@@ -105,10 +105,6 @@ int APS5_VABI sceAgcDriverDeleteEqEvent(KernelEqueue eq, int id) {
 
 }
 
-extern "C" int AgcDriverAddQueueEqEvent_nid_postfix(KernelEqueue eq, std::uint32_t queue, std::uintptr_t ident, void* udata) {
-    return AddEvent(eq, queue, 1, ident, udata, false, __func__);
-}
-
 extern "C" int AgcDriverAddQueueRangeEqEvent_nid_postfix(KernelEqueue eq, std::uint32_t firstQueue, std::uint32_t queueCount, std::uintptr_t ident, void* udata) {
     if (queueCount == 0) throw std::runtime_error(std::string(__func__) + ": no queue");
     return AddEvent(eq, firstQueue, queueCount, ident, udata, true, __func__);
