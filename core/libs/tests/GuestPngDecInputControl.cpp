@@ -373,6 +373,30 @@ void CheckDecodeSource(const std::vector<std::uint8_t>& png, const std::vector<s
     Require(image == expectedImage);
 }
 
+void CheckRefillRetry(const std::vector<std::uint8_t>& png, const std::vector<std::uint8_t>& expectedImage) {
+    TestDecoder decoder(IMAGE_WIDTH);
+    Source source{&png, 0, 1};
+    PngDecInputControlParam param{};
+    param.input = &ReadChunk;
+    param.input_argument = &source;
+    param.operation = 0x10;
+    PngDecImageInfo info{};
+    Require(scePngDecDecodeWithInputControl(decoder.handle, &param, &info) == 0);
+
+    source.errorAt = static_cast<std::int32_t>(source.offset + 5);
+    std::vector<std::uint8_t> image(expectedImage.size(), 0xCC);
+    param.operation = 0x20;
+    param.image_mem_addr = image.data();
+    param.image_mem_size = static_cast<std::uint32_t>(image.size());
+    param.alpha_value = 0x77;
+    Require(scePngDecDecodeWithInputControl(decoder.handle, &param, &info) == -123);
+    Require(std::all_of(image.begin(), image.end(), [](auto byte) { return byte == 0xCC; }));
+
+    source.errorAt = -1;
+    Require(scePngDecDecodeWithInputControl(decoder.handle, &param, &info) == (IMAGE_WIDTH << 16 | IMAGE_HEIGHT));
+    Require(image == expectedImage);
+}
+
 void CheckIncompleteBoundary(const std::vector<std::uint8_t>& png, bool callbackError) {
     const std::vector<std::uint8_t> truncated(png.begin(), png.end() - 1);
     TestDecoder decoder(2);
@@ -734,6 +758,7 @@ int main() {
 
     CheckHeaderBeforePayload(png, expectedImage);
     CheckDecodeSource(png, expectedImage);
+    CheckRefillRetry(png, expectedImage);
     CheckGuestMemory(png, expectedImage);
     CheckShortIdat();
     CheckUnreadableChunk(png);

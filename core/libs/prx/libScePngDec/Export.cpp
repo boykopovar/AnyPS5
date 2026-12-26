@@ -898,10 +898,14 @@ int32_t APS5_VABI scePngDecDecodeWithInputControl(void* handle, const PngDecInpu
     const std::shared_ptr<InputStream> stream = findStream(context);
     if (!stream) throw std::runtime_error("scePngDecDecodeWithInputControl: decoding without a parsed header is not implemented");
     const StreamUse use(stream);
+    if ((*use).status < 0) return (*use).status;
     (*use).input = localParam.input;
     (*use).argument = localParam.input_argument;
     pullImage(*use);
-    if ((*use).status < 0) return (*use).status;
+    if ((*use).status < 0) {
+        if ((*use).chunkSize == 0) return std::exchange((*use).status, 0);
+        return (*use).status;
+    }
     if ((*use).data.empty()) return SCE_PNG_DEC_ERROR_INVALID_SIZE;
     PngDecDecodeParam decode{};
     decode.image_mem_addr = localParam.image_mem_addr;
