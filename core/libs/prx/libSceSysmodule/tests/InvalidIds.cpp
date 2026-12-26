@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
+#include <stdexcept>
 
 namespace {
 
@@ -51,9 +52,28 @@ void CheckWithArgInventory() {
     Require(res == 0);
 }
 
+void CheckMeasuredIsLoadedInternalIds() {
+    for (const std::uint32_t id : {0x80000081u, 0x800000ffu, 0x80000100u, 0x80000200u, 0x80001000u}) {
+        Require(sceSysmoduleIsLoadedInternal(id) == kInvalidValue);
+    }
+    for (const std::uint32_t id : {0x800000c2u, 0x800000c5u}) {
+        Require(sceSysmoduleIsLoadedInternal(id) == kUnloaded);
+    }
+    for (const std::uint32_t id : {0x80000300u, 0x800010c3u}) {
+        bool threw = false;
+        try {
+            sceSysmoduleIsLoadedInternal(id);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        Require(threw);
+    }
+}
+
 } // namespace
 
 int main() {
+    CheckMeasuredIsLoadedInternalIds();
     CheckInternalIdRejected(0x80ffff00);
     CheckInternalIdRejected(0x8000ffff);
     Require(sceSysmoduleIsLoadedInternal(0x00ffffff) == kInvalidValue);

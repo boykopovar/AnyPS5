@@ -1,0 +1,5 @@
+# libSceSysmodule
+
+## change [sceSysmoduleIsLoadedInternal, sceSysmoduleLoadModuleInternal, sceSysmoduleUnloadModuleInternal, sceSysmoduleLoadModuleInternalWithArg, sceSysmoduleUnloadModuleInternalWithArg]
+
+- [sceSysmoduleIsLoadedInternal, sceSysmoduleLoadModuleInternal, sceSysmoduleUnloadModuleInternal, sceSysmoduleLoadModuleInternalWithArg, sceSysmoduleUnloadModuleInternalWithArg](../../../core/libs/prx/libSceSysmodule/Export.cpp) (libSceSysmodule) - an internal id missing from the module table throws, except the ids measured in a payload process on a PS5. `sceSysmoduleIsLoadedInternal` returns `0x805A1000` for 0x8000ffff, 0x80ffff00, 0x00ffffff (firmware 11.60 and 12.70), 0x80000081, 0x800000ff, 0x80000100, 0x80000200 and 0x80001000 (firmware 11.60) and `0x805A1001` for 0x800000c4, 0x800000c2 and 0x800000c5 (the last two on firmware 11.60). `sceSysmoduleLoadModuleInternal` and `sceSysmoduleUnloadModuleInternal` return `0x805A1000` for 0x8000ffff and 0x80ffff00 (firmware 12.70) and throw for 0x800000c4. The `WithArg` variants throw for every missing id. Not measured: other missing ids, load and unload for the ids measured on 11.60 only, a title process.
