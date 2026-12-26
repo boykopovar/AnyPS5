@@ -44,6 +44,16 @@ alignas(256) constexpr std::array<std::uint32_t, 13 + 10 + 12> ScalarCode{
     0xbf8cc07fu, 0xe0701000u, 0x80020608u, 0xbf8c0000u,
     0xbefc0380u, 0xbf900009u, 0xbefe0480u, 0xf8000941u, 0x00000000u, 0xf80008cfu, 0x00000000u, 0xbf810000u};
 
+alignas(256) constexpr std::array<std::uint32_t, 13 + 6 + 9 + 6 + 8 + 12> LaneCode{
+    0xd7650001u, 0x000100c1u, 0xd7660001u, 0x000202c1u, 0x9382ff03u, 0x00040018u, 0xd7460002u, 0x04050c02u,
+    0xbefe04c1u, 0xf40c0204u, 0xfa000000u, 0x34100482u, 0x7e0c0280u,
+    0x8014a502u, 0x7d880214u, 0xbe95106au, 0xbf061415u, 0x85168180u, 0x4a0c0c16u,
+    0x8f178602u, 0x7d8202a7u, 0xbe98246au, 0x7e340502u, 0xbefe0418u, 0x801ba817u, 0xbf061b1au, 0x85168280u, 0x4a0c0c16u,
+    0xd760001cu, 0x00016702u, 0x801db317u, 0xbf061d1cu, 0x85168480u, 0x4a0c0c16u,
+    0xd778001cu, 0x02010102u, 0x363a04d0u, 0x3a3a3a90u, 0x7d8a3b1cu, 0xd501001eu, 0x01a91080u, 0x4a0c0d1eu,
+    0xbf8cc07fu, 0xe0701000u, 0x80020608u, 0xbf8c0000u,
+    0xbefc0380u, 0xbf900009u, 0xbefe0480u, 0xf8000941u, 0x00000000u, 0xf80008cfu, 0x00000000u, 0xbf810000u};
+
 alignas(256) constexpr std::array<std::uint32_t, 4> PixelCode{0x7e0e02f2u, 0xf800180fu, 0x07070707u, 0xbf810000u};
 
 struct Header {
@@ -52,6 +62,7 @@ struct Header {
 };
 
 Header ScalarHeader{};
+Header LaneHeader{};
 Header PixelHeader{};
 
 void Register(Header& header, const std::uint32_t* code, std::size_t size, std::uint8_t type) {
@@ -157,7 +168,7 @@ void Check(const std::string& name) {
     for (std::uint32_t thread = 0; thread < Threads; ++thread) {
         if (Mismatches[thread] == 0u) continue;
         ++wrong[thread / WaveSize];
-        if (first.empty()) first = "thread " + std::to_string(thread) + " read " + std::to_string(Mismatches[thread]) + " values wrong";
+        if (first.empty()) first = "thread " + std::to_string(thread) + " stored " + std::to_string(Mismatches[thread]);
     }
     if (first.empty()) return;
     std::string summary = first + "; wrong threads per wave:";
@@ -181,10 +192,6 @@ int main() {
                 std::puts("skipped, the device has no VK_EXT_mesh_shader");
                 return VulkanTestSkipped;
             }
-            if (device->DeviceName().starts_with("llvmpipe")) {
-                std::puts("skipped, the device has no mesh shader compiler that handles these programs (llvmpipe)");
-                return VulkanTestSkipped;
-            }
             const bool inlineExpected = device->DriverId() == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_NO_MESH_INLINE_FUNCTIONS") == nullptr;
             Require(device->Target().meshInlineFunctions == inlineExpected, std::string("the device target ") + (inlineExpected ? "does not ask" : "asks") + " for inlined mesh helper functions on Vulkan driver " + std::to_string(static_cast<int>(device->DriverId())) + "; NVIDIA's proprietary driver needs them unless APS5_NO_MESH_INLINE_FUNCTIONS is set, and other drivers keep the calls");
             if (device->Target().meshInlineFunctions) {
@@ -194,10 +201,15 @@ int main() {
             }
         }
         Register(ScalarHeader, ScalarCode.data(), sizeof(ScalarCode), 2);
+        Register(LaneHeader, LaneCode.data(), sizeof(LaneCode), 2);
         Register(PixelHeader, PixelCode.data(), sizeof(PixelCode), 1);
         for (std::uint32_t pass = 0; pass < 4; ++pass) {
             Draw(ScalarCode.data());
             Check("mesh scalar buffer load in each wave");
+        }
+        for (std::uint32_t pass = 0; pass < 2; ++pass) {
+            Draw(LaneCode.data());
+            Check("mesh lane count of a compare (1), first active lane (2), lane 51 (4) and v_permlanex16 (8) in each wave");
         }
         AgcDriverShutdown_nid_postfix();
         std::cout << "mesh wave tests passed\n";

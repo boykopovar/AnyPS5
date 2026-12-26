@@ -392,12 +392,14 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         return size[0] * size[1] * size[2];
     }() : 0u;
     const bool faults = program.Info().usesDma || program.Info().usesFaultBuffer;
+    const bool meshStage = program.Resources().stage == IrShaderStage::Mesh;
+    const bool workgroupStage = meshStage || program.Resources().stage == IrShaderStage::Compute;
     state.narrowReadFirstLaneExchange = target.narrowReadFirstLaneExchange && state.requirements.readFirstLane && !(faults && state.requirements.computeDerivatives) &&
-        program.Resources().stage == IrShaderStage::Compute && (program.WaveSize() == 32u || program.WaveSize() == 64u) &&
+        workgroupStage && (program.WaveSize() == 32u || program.WaveSize() == 64u) &&
         target.subgroupSize > 0u && target.subgroupSize < 32u && workgroupThreads > target.subgroupSize;
-    state.narrowWave = program.Resources().stage == IrShaderStage::Compute && workgroup != nullptr && !state.spannedWave && state.laneCount == 1u && !state.requirements.computeDerivatives && !HostSubgroupSingleLane(state) && state.hostSubgroupSize < program.WaveSize() && (!state.requirements.readFirstLane || state.narrowReadFirstLaneExchange);
+    state.narrowWave = workgroupStage && workgroup != nullptr && !state.spannedWave && state.laneCount == 1u && !state.requirements.computeDerivatives && !HostSubgroupSingleLane(state) && state.hostSubgroupSize < program.WaveSize() && (!state.requirements.readFirstLane || state.narrowReadFirstLaneExchange);
     if (state.narrowWave) state.requirements.subgroupLocalInvocationId = true;
-    state.narrowWaveExchange = state.narrowWave && target.narrowWaveExchange && !faults && workgroupThreads > state.hostSubgroupSize && workgroupThreads <= program.WaveSize();
+    state.narrowWaveExchange = state.narrowWave && target.narrowWaveExchange && (meshStage || (!faults && workgroupThreads <= program.WaveSize())) && workgroupThreads > state.hostSubgroupSize;
     state.bdaSpanReadInline = state.laneCount == 2u && target.twoLaneSpanReadInline;
     state.allowBdaLookupUnroll = target.allowBdaLookupUnroll;
     state.inlineNanRepairs = target.inlineNanRepairs;

@@ -3478,6 +3478,8 @@ void recordCaptureBarrier(const Context& context, VkCommandBuffer commands) {
 }
 
 std::shared_ptr<Buffer> meshArgumentBuffer(const Context& context, std::span<const std::uint32_t> restartTable) {
+    static constexpr std::array<std::uint32_t, 1> NoRestart{0u};
+    if (restartTable.empty() && context.speculatesPointerLoads) restartTable = NoRestart;
     const auto tableBytes = restartTable.empty() ? 0u : sizeof(std::uint32_t) * (restartTable.size() + 1u);
     auto arguments = std::make_shared<Buffer>(context, ShaderRecompiler::MeshArgumentBytes + tableBytes, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
     if (!restartTable.empty()) {
@@ -3488,6 +3490,10 @@ std::shared_ptr<Buffer> meshArgumentBuffer(const Context& context, std::span<con
         std::memcpy(bytes + sizeof(length), restartTable.data(), restartTable.size_bytes());
     }
     return arguments;
+}
+
+bool directDrawNeedsMeshArguments(const Context& context, const State& state, std::span<const std::uint32_t> restartTable) {
+    return !restartTable.empty() || (state.stages.mesh.has_value() && context.speculatesPointerLoads);
 }
 
 std::shared_ptr<Buffer> directMeshArguments(const Context& context, const Pm4::DrawParameters& draw, std::span<const std::uint32_t> restartTable) {
@@ -4102,7 +4108,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     VkBuffer argumentBuffer = VK_NULL_HANDLE;
     VkDeviceSize argumentOffset = 0;
     bool rewritten = false;
-    if (!meshIndirect && !inputs.restartTable.empty()) meshArguments = directMeshArguments(context, draw, inputs.restartTable);
+    if (!meshIndirect && directDrawNeedsMeshArguments(context, state, inputs.restartTable)) meshArguments = directMeshArguments(context, draw, inputs.restartTable);
     std::shared_ptr<void> savedDepth;
     static const bool timeEachDraw = std::getenv("APS5_PROFILE_GPU_DRAWS") != nullptr;
     auto eachDrawTiming = Recorder::NoTiming;
@@ -5915,7 +5921,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     } else if (state.stages.mesh && args != nullptr) {
         meshArguments = recordMeshArguments(context, commands, recorder, recorded, state, draw, indirect, countBarrier, inputs.restartTable);
         argumentBuffer = meshArguments->Handle();
-    } else if (!inputs.restartTable.empty()) {
+    } else if (directDrawNeedsMeshArguments(context, state, inputs.restartTable)) {
         meshArguments = directMeshArguments(context, draw, inputs.restartTable);
     } else if (gpuIndirect) {
         rewritten = recordIndirectArguments(context, commands, recorder, recorded, indirect, scratch, argumentSnapshot, argumentBuffer, argumentOffset, countBarrier);

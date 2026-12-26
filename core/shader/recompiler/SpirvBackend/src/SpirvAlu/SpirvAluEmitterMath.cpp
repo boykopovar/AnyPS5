@@ -219,7 +219,7 @@ std::uint32_t EmitDsMaskedLaneRead(SpirvEmitterState& state, std::uint32_t sourc
 }
 
 bool HostSubgroupNarrowerThanWave(const SpirvEmitterState& state) {
-    return state.program.Resources().stage != IrShaderStage::Compute && state.laneCount == 1u && state.hostSubgroupSize < state.program.WaveSize();
+    return state.program.Resources().stage != IrShaderStage::Compute && !state.narrowWaveExchange && state.laneCount == 1u && state.hostSubgroupSize < state.program.WaveSize();
 }
 
 [[noreturn]] void FailOutsideHostSubgroup(const SpirvValueEmitContext& ctx, const IrValue& inst, const std::string& access) {
@@ -2029,7 +2029,7 @@ std::uint32_t EmitReadFirstLane(SpirvValueEmitContext& ctx, const IrValue& inst)
 std::uint32_t EmitReadLane(SpirvValueEmitContext& ctx, const IrValue& inst) {
     auto& state = ctx.state;
     const IrValue* selector = inst.Argument(1)->Resolve();
-    if (selector != nullptr && selector->HasImmediate() && state.program.Resources().stage != IrShaderStage::Compute && state.laneCount == 1u) {
+    if (selector != nullptr && selector->HasImmediate() && state.program.Resources().stage != IrShaderStage::Compute && !state.narrowWaveExchange && state.laneCount == 1u) {
         const auto index = selector->ImmediateU32() & (state.program.WaveSize() - 1u);
         if (const auto reduced = EmitHalfWaveReduction(ctx, inst, index)) return *reduced;
         if (const auto reduced = EmitRowReduction(ctx, inst, index)) return *reduced;
