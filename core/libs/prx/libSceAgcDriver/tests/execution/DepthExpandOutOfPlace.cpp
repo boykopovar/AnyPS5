@@ -762,6 +762,19 @@ bool RunRepeatedExpand(TexelReader& reader) {
     return counted && expanded;
 }
 
+bool RunRewrittenReadBase(TexelReader& reader) {
+    const auto name = std::string("the game's expand after a CPU write to a read base already expanded from its depth surface");
+    const auto surfaces = NewSurfaces();
+    std::printf("%s: read base 0x%llx, write base 0x%llx\n", name.c_str(), static_cast<unsigned long long>(surfaces.depth), static_cast<unsigned long long>(surfaces.written));
+    Submit(DepthDraw(surfaces, false, false), name + ": depth draw at the read base");
+    Submit(DepthDraw(surfaces, true, true), name + ": DB expand of the drawn surface");
+    std::vector<std::uint32_t> depth(Texels);
+    for (std::uint32_t texel = 0; texel < Texels; ++texel) depth[texel] = std::bit_cast<std::uint32_t>(1.0f - Expected(texel % Width, texel / Width));
+    StoreTiled(surfaces.depth, depth);
+    Submit(DepthDraw(surfaces, true, true), name + ": DB expand after the CPU write");
+    return Expanded(reader, surfaces.written, depth, name);
+}
+
 bool RunStorageImageRead(TexelReader& reader) {
     const auto name = std::string("address-based buffer copies of an image a compute shader stored");
     const auto image = Address(NewBlock(PlaneBytes()));
@@ -849,6 +862,37 @@ void Patch(std::vector<std::uint32_t>& words, std::uint32_t offset, std::uint32_
     Require(false, "depth expand: the draw does not set the register to patch");
 }
 
+bool RunRewrittenStencil(bool cleared) {
+    constexpr std::uint8_t ClearStencil = 0x5a;
+    constexpr std::uint8_t CpuStencil = 0x33;
+    const auto name = std::string("the game's expand after a CPU write to the stencil read base") + (cleared ? " and an HTILE clear of depth and stencil" : "");
+    const auto surfaces = NewSurfaces();
+    const auto bytes = static_cast<std::size_t>(DepthSliceBytes({Width, Height}, 1u));
+    const auto written = Address(NewBlock(bytes));
+    std::printf("%s: stencil read base 0x%llx, stencil write base 0x%llx\n", name.c_str(), static_cast<unsigned long long>(surfaces.stencil), static_cast<unsigned long long>(written));
+    const auto draw = [&](bool expand) {
+        auto words = DepthDraw(surfaces, expand, expand);
+        Patch(words, 0x00a, ClearStencil);
+        Patch(words, 0x011, StencilInfo & ~(1u << 29u));
+        if (expand) {
+            Patch(words, 0x015, static_cast<std::uint32_t>(written >> 8u));
+            Patch(words, 0x01d, static_cast<std::uint32_t>(written >> 40u));
+        }
+        return words;
+    };
+    Submit(draw(false), name + ": depth draw at the read base");
+    Submit(draw(true), name + ": DB expand of the drawn surface");
+    Fill(surfaces.stencil, bytes, CpuStencil * 0x01010101u);
+    if (cleared) {
+        Submit({0xc0055000u, 0x40000000u, 0xfffc00f0u, 0u, static_cast<std::uint32_t>(surfaces.htile), static_cast<std::uint32_t>(surfaces.htile >> 32u), static_cast<std::uint32_t>(HtileMetadataBytes({Width, Height}))}, name + ": HTILE clear");
+    }
+    Submit(draw(true), name + ": DB expand after the CPU write");
+    const auto expected = static_cast<std::byte>(cleared ? ClearStencil : CpuStencil);
+    const auto stored = GuestBytes(written, bytes);
+    const auto matching = std::count(stored.begin(), stored.end(), expected);
+    std::printf("  stencil write base: %lld bytes hold 0x%02x, the surface has %u texels\n", static_cast<long long>(matching), std::to_integer<unsigned>(expected), Texels);
+    return matching >= static_cast<std::ptrdiff_t>(Texels);
+}
 bool RunDepthBindOfWriteBase(TexelReader& reader) {
     const auto name = std::string("a depth surface bound at the write base without HTILE after the game's expand");
     const auto surfaces = NewSurfaces();
@@ -927,6 +971,9 @@ int main(int argc, char** argv) {
             {"split-mirrored-buffer-read", [](TexelReader& reader) { return RunSplitRead(reader, SecondHalf::Mirrored, false); }, "depth expand: address-based buffer copies of a write base imported in part and heap-mirrored in part do not hold the read surface's depth"},
             {"split-copied-buffer-read", [](TexelReader& reader) { return RunSplitRead(reader, SecondHalf::Copied, false); }, "depth expand: address-based buffer copies of a write base imported in part and copied in part do not hold the read surface's depth"},
             {"repeated-expand", RunRepeatedExpand, "depth expand: a repeated DB expand wrote the plane when nothing changed, or did not write it after a change"},
+            {"rewritten-read-base", RunRewrittenReadBase, "depth expand: the write base does not hold what the CPU wrote to the read base after its depth surface was expanded"},
+            {"rewritten-stencil", [](TexelReader&) { return RunRewrittenStencil(false); }, "depth expand: the stencil write base does not hold what the CPU wrote to the stencil read base"},
+            {"cleared-rewritten-stencil", [](TexelReader&) { return RunRewrittenStencil(true); }, "depth expand: the stencil write base does not hold DB_STENCIL_CLEAR after an HTILE clear that followed a CPU write to the stencil read base"},
             {"address-based-storage-image-read", RunStorageImageRead, "depth expand: an address-based buffer copy of an image did not hold what a compute shader stored to it, or no copy went through the cached address space"},
             {"five-range-write-base", RunFiveRanges, "depth expand: the write base across five registered ranges does not hold the read surface's depth through a texture, a CPU read, an address-based copy or a pointer copy"},
             {"compute-queue-read", RunComputeQueueRead, "depth expand: a buffer copy of the write base on an asynchronous compute queue does not hold the read surface's depth"},
