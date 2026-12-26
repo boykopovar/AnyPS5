@@ -1052,6 +1052,7 @@ class DepthSurface;
 std::pair<std::uint64_t, std::uint64_t> staleStencilRange(const DepthSurface& surface);
 void noteStalePlane(std::uint64_t begin, std::uint64_t end);
 void retireStencil(DepthSurface& surface);
+bool stencilMirrorable(const DepthTarget& target);
 std::uint64_t nextPlaneSerial();
 
 float quantizeDepth(VkFormat format, VkFormat hostFormat, float depth) {
@@ -1524,6 +1525,7 @@ public:
     }
 
     void MarkStencilStale(bool written = false) {
+        if (written) stencilWrittenSinceClear = true;
         if (!StencilMirrorable()) return;
         const auto [begin, end] = staleStencilRange(*this);
         if (stencilBaseline.size() != static_cast<std::size_t>(end - begin) || (written && !GuestMemory::EqualsCommittedUnsynced(begin, stencilBaseline))) TakeStencilBaseline();
@@ -1546,7 +1548,10 @@ public:
             NoteDepthWork();
             writtenSinceClear = false;
         }
-        if ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u) MarkStencilStale();
+        if ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u) {
+            MarkStencilStale();
+            stencilWrittenSinceClear = false;
+        }
     }
 
     void NotePlaneFill(VkImageAspectFlagBits aspect, float depth, std::uint8_t stencil) {
@@ -2300,7 +2305,7 @@ public:
     }
 
     bool StencilMirrorable() const {
-        return target.samples == 1u && target.stencilAddress != 0u && target.depthSwizzle == XorSwizzleMode(TextureTileMode::kZ64KBX);
+        return stencilMirrorable(target);
     }
 
     void SyncStencilFromMemory(const GuestTextureResource& resource) {
@@ -2367,6 +2372,7 @@ public:
 
     VkImageAspectFlags unloadedPlanes = 0;
     bool writtenSinceClear = false;
+    bool stencilWrittenSinceClear = false;
     bool stencilStale = false;
     std::uint64_t stencilGeneration = 0;
     std::vector<std::byte> stencilBaseline;
@@ -3811,21 +3817,21 @@ GuestTextureResource stencilResource(const DepthTarget& target);
 std::uint32_t planeSliceXor(const GuestTextureResource& resource, std::uint32_t slice);
 void storePlane(DepthSurface& surface, VkImageAspectFlagBits aspect);
 
-bool samePlaneLayout(const DepthSurface& owner, const DepthSurface& surface, VkImageAspectFlagBits aspect) {
-    if (owner.target.firstSlice == surface.target.firstSlice) return true;
-    if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) return !surface.StencilMirrorable() || !owner.StencilMirrorable() || stencilResource(owner.target).pipeBankXor == stencilResource(surface.target).pipeBankXor;
-    return !mirrorable(surface.target) || !mirrorable(owner.target) || mirrorResource(owner.target).pipeBankXor == mirrorResource(surface.target).pipeBankXor;
+bool samePlaneLayout(const DepthTarget& owner, const DepthTarget& target, VkImageAspectFlagBits aspect) {
+    if (owner.firstSlice == target.firstSlice) return true;
+    if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) return !stencilMirrorable(target) || !stencilMirrorable(owner) || stencilResource(owner).pipeBankXor == stencilResource(target).pipeBankXor;
+    return !mirrorable(target) || !mirrorable(owner) || mirrorResource(owner).pipeBankXor == mirrorResource(target).pipeBankXor;
 }
 
 void takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address, VkImageAspectFlagBits aspect, bool created, VkImageAspectFlags clearAspects) {
     auto& entry = owners[{surface.context.device, address}];
     auto* owner = entry.surface;
     const bool sameImage = owner != nullptr && owner->active->load(std::memory_order_acquire) && owner != &surface && owner->target.format == surface.target.format && owner->target.samples == surface.target.samples && owner->target.extent.width == surface.target.extent.width && owner->target.extent.height == surface.target.extent.height;
-    const bool compatible = sameImage && samePlaneLayout(*owner, surface, aspect);
+    const bool compatible = sameImage && samePlaneLayout(owner->target, surface.target, aspect);
     if (sameImage && !compatible) {
         const bool filled = aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? surface.depthFill.has_value() : surface.stencilFill.has_value();
         const bool sharesHtile = surface.target.htileAddress != 0u && surface.target.htileAddress == owner->target.htileAddress;
-        const bool ownerStoresClear = sharesHtile && (aspect == VK_IMAGE_ASPECT_STENCIL_BIT || owner->writtenSinceClear);
+        const bool ownerStoresClear = sharesHtile && (aspect == VK_IMAGE_ASPECT_STENCIL_BIT ? owner->stencilWrittenSinceClear : owner->writtenSinceClear);
         if ((owner->pendingClear & aspect) == 0 && (surface.pendingClear & aspect) != 0 && (filled || ownerStoresClear)) {
             surface.ForgetClear(aspect);
             if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) retireStencil(surface);
@@ -3844,11 +3850,13 @@ void takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
                 surface.stencilFill = owner->stencilFill;
                 if (surface.target.samples == 1u && surface.target.htileAddress != owner->target.htileAddress && !surface.stencilFill.has_value()) surface.stencilFill = owner->clearStencil;
                 surface.stencilMark = std::max(surface.stencilMark, owner->stencilMark);
+                surface.stencilWrittenSinceClear = false;
             }
             if (!created || (aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? surface.depthFill.has_value() : surface.stencilFill.has_value())) surface.pendingClear |= aspect;
         } else {
             surface.CopyAspectFrom(*owner, aspect);
             if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) surface.writtenSinceClear = owner->writtenSinceClear;
+            else surface.stencilWrittenSinceClear = owner->stencilWrittenSinceClear;
         }
         if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT && surface.StencilMirrorable() && owner->StencilMirrorable()) {
             surface.stencilBaseline = owner->stencilBaseline;
@@ -5087,6 +5095,10 @@ void pruneUnmappedPlanes(const std::vector<UnmappedPlane>& marked) {
 
 bool mirrorable(const DepthTarget& target) {
     return (target.format == VK_FORMAT_D32_SFLOAT || target.format == VK_FORMAT_D32_SFLOAT_S8_UINT) && target.samples == 1 && target.depthSwizzle == XorSwizzleMode(TextureTileMode::kZ64KBX);
+}
+
+bool stencilMirrorable(const DepthTarget& target) {
+    return target.samples == 1u && target.stencilAddress != 0u && target.depthSwizzle == XorSwizzleMode(TextureTileMode::kZ64KBX);
 }
 
 std::uint32_t planeSliceXor(const GuestTextureResource& resource, std::uint32_t slice) {
@@ -7623,12 +7635,12 @@ void RunDepthExpandPass(const Context& context, const DepthExpandPass& pass) {
         {
             std::lock_guard lock(surfacesMutex());
             const auto owner = depthOwners().find({context.device, source.address});
-            bool ownerOfOtherExtent = false;
+            bool ownerOfOtherLayout = false;
             if (owner != depthOwners().end()) {
                 const auto& other = owner->second.surface->target;
-                if (sixteenBitDepth(other.format) == d16 && owner->second.surface->hostFormat == other.format && other.samples == 1 && (other.extent.width != source.extent.width || other.extent.height != source.extent.height)) ownerOfOtherExtent = true;
+                if (sixteenBitDepth(other.format) == d16 && owner->second.surface->hostFormat == other.format && other.samples == 1 && (other.extent.width != source.extent.width || other.extent.height != source.extent.height || !samePlaneLayout(other, source, stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT))) ownerOfOtherLayout = true;
             }
-            if (owner != depthOwners().end() && !ownerOfOtherExtent) {
+            if (owner != depthOwners().end() && !ownerOfOtherLayout) {
                 auto* surface = owner->second.surface;
                 const auto& target = surface->target;
                 if (sixteenBitDepth(target.format) != d16 || surface->hostFormat != target.format || target.samples != 1 || target.extent.width != source.extent.width || target.extent.height != source.extent.height) throw failure(address, "from a depth surface of another extent, format or sample count");

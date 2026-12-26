@@ -220,6 +220,32 @@ void DrawPatternedPlane(AgcDriver::VulkanDevice& device, const DepthFastClearHar
     Require(cleared == whole, std::to_string(cleared) + " samples" + what + " hold the HTILE clear of both after a draw into the slice that wrote no depth, expected " + std::to_string(whole));
 }
 
+void TestClearedStencil(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice) {
+    constexpr VkExtent2D extent{192, 96};
+    constexpr std::uint32_t whole = extent.width * extent.height;
+    alignas(256) static std::array<std::byte, whole * 4u> pixels{};
+    auto* depth = AllocateWatched(Block);
+    auto* stencil = static_cast<std::uint8_t*>(AllocateWatched(Block));
+    std::fill_n(stencil, Block, std::uint8_t{1});
+    Htile.fill(0xffffffffu);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto htile = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Htile.data()));
+    const Surface plain{reinterpret_cast<std::uintptr_t>(depth), reinterpret_cast<std::uintptr_t>(stencil), htile, true, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, any.swizzle};
+    auto layer = plain;
+    layer.slice = slice;
+    const auto draw = [&](const Surface& target, std::uint32_t value, bool writes, const char* what) {
+        DepthFastClearHarness::DrawOptions options{.depthTest = false, .stencilTest = true};
+        options.stencil = {VK_STENCIL_OP_KEEP, writes ? VK_STENCIL_OP_REPLACE : VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, writes ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_EQUAL, 0xffu, writes ? 0xffu : 0u, value};
+        const auto passed = Draw(device, shaders, target, options, extent, pixels);
+        Require(passed == whole, std::to_string(passed) + " of " + std::to_string(whole) + " samples " + what + " of a stencil plane that a plain target shares with slice " + std::to_string(slice));
+    };
+    draw(plain, 3u, true, "are written into the plain target");
+    draw(layer, 2u, true, "are written into the slice");
+    AgcDriver::Graphics::NoteDepthMetadataFill(htile, HtileBytes, 0u);
+    draw(layer, 0u, false, "hold the HTILE clear in the slice");
+    draw(plain, 0u, false, "hold the HTILE clear in the plain target, after a draw into the slice that only tested stencil,");
+}
+
 void AccessSharedPlane(AgcDriver::VulkanDevice& device, const Surface& any, std::uint32_t slice, bool stencil, bool array) {
     constexpr VkExtent2D extent{256, 256};
     constexpr std::size_t depthBytes = 4u * Block;
@@ -407,6 +433,7 @@ int main() {
                 DrawSharedPlane(*device, shaders, depth, slice, true, sharesHtile);
                 DrawPatternedPlane(*device, shaders, depth, slice, sliceXor, sharesHtile);
             }
+            TestClearedStencil(*device, shaders, depth, slice);
             for (const bool stencil : {false, true}) {
                 for (const bool array : {false, true}) AccessSharedPlane(*device, depth, slice, stencil, array);
             }

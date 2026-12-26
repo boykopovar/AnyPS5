@@ -660,6 +660,14 @@ void SecondSlice(TexelReader& reader) {
     const auto first = GuestBytes(written, depthSlice);
     Require(std::memcmp(first.data(), marker.data(), depthSlice) == 0, "depth expand review: second slice: the expand of slice 1 changed slice 0 of the write base");
     std::puts("  slice 0 of the write base still holds what the CPU wrote");
+    const Surfaces plain{surfaces.depth + depthSlice, surfaces.stencil + static_cast<std::size_t>(DepthSliceBytes({Width, Height}, 1u)), Address(NewBlock(Block))};
+    const auto copied = NewPlane();
+    draw.vertices = &SecondGradient;
+    Submit(Draw(surfaces, draw), "second slice: another depth draw into slice 1");
+    Submit(Draw(plain, Expand(copied)), "second slice: DB expand of a plain target at the address of slice 1");
+    const auto stored = StoredPlane(plain.depth);
+    Require(stored != RequireDepth(reader, plain.depth | SliceOneXor, SecondGradient, "second slice: slice 1 of the read base after the second draw"), "depth expand review: second slice: the swizzles of slice 1 and of a plain target store the same picture");
+    RequireExpanded(reader, copied, stored, "second slice: the write base of the plain target");
 }
 
 Surfaces NewLiveSurface(TexelReader& reader, bool stencil, std::uint32_t width, const std::string& what, bool readStencil = true, std::uint32_t zInfo = ZInfo) {
