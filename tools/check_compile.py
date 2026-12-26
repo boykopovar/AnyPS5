@@ -737,8 +737,9 @@ def compile_tasks(root, build, files, headers=False):
     return tasks
 
 
-def check(root, build, files, jobs=1, headers=False):
+def check(root, build, files, jobs=1, headers=False, require_commands=False):
     tasks = compile_tasks(root, build, files, headers)
+    missing = sum(task[3] is None for task in tasks)
     checked = failed = 0
     with (ThreadPoolExecutor(max_workers=jobs) if jobs > 1 else nullcontext()) as executor:
         results = executor.map(check_source, tasks) if executor is not None else map(check_source, tasks)
@@ -746,7 +747,7 @@ def check(root, build, files, jobs=1, headers=False):
             checked += count
             failed += failures
             sys.stderr.write(diagnostics)
-    return checked, failed
+    return checked + (missing if require_commands else 0), failed + (missing if require_commands else 0)
 
 
 def positive_integer(value):
@@ -770,6 +771,8 @@ def main(argv=None):
     parser.add_argument("--headers", action="store_true",
                         help="include headers using recorded Ninja dependencies from an existing build")
     parser.add_argument("--dry-run", action="store_true", help="print planned syntax commands as JSON without executing a compiler")
+    parser.add_argument("--require-compile-commands", action="store_true",
+                        help="fail when a requested source has no recorded compile command")
     args = parser.parse_args(argv)
     try:
         root = repository()
@@ -784,13 +787,20 @@ def main(argv=None):
                 return 0
         if args.dry_run:
             plan = []
-            for source, _, _, configurations in compile_tasks(root, args.build, files, args.headers):
+            tasks = compile_tasks(root, args.build, files, args.headers)
+            missing = [task for task in tasks if task[3] is None]
+            for source, _, _, configurations in tasks:
                 plan.append({"source": str(source), "commands": [
                     {"directory": entry["directory"], "arguments": syntax_arguments(entry["arguments"], Path(entry["directory"]), source)
                      if "arguments" in entry else syntax_only(entry, source)} for entry in configurations or ()]})
+            if args.require_compile_commands:
+                for _, name, build, _ in missing:
+                    print(f"{name}: no compile command in {build}", file=sys.stderr)
             print(json.dumps({"translation_units": plan}, indent=2))
+            if args.require_compile_commands and missing:
+                return 1
             return 0 if any(entry["commands"] for entry in plan) else 1
-        checked, failed = check(root, args.build, files, args.jobs, args.headers)
+        checked, failed = check(root, args.build, files, args.jobs, args.headers, args.require_compile_commands)
     except (json.JSONDecodeError, OSError, ValueError) as error:
         parser.error(str(error))
     if failed:
