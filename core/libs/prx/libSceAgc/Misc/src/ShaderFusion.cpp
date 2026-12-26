@@ -351,6 +351,64 @@ void StoreFusedShader(const char* fn, Shader* fused_result, void* scratch_mem, c
     std::memcpy(fused_result, &fused, sizeof(Shader));
 }
 
+struct HullInPlace {
+    std::vector<ShaderRegister> original;
+    std::vector<ShaderRegister> fused;
+};
+
+std::mutex HullTablesMutex;
+std::map<std::vector<std::uint8_t>, std::vector<ShaderRegister>> HullTables;
+std::map<const Shader*, HullInPlace> HullFusedInPlace;
+
+std::vector<ShaderRegister> HullBackInputs(const Shader* back, const Shader& backHeader) {
+    std::vector<ShaderRegister> current(backHeader.sh_registers, backHeader.sh_registers + backHeader.num_sh_registers);
+    std::lock_guard lock(HullTablesMutex);
+    const auto found = HullFusedInPlace.find(back);
+    if (found != HullFusedInPlace.end() && found->second.fused.size() == current.size() &&
+        std::memcmp(found->second.fused.data(), current.data(), current.size() * sizeof(ShaderRegister)) == 0) {
+        return found->second.original;
+    }
+    return current;
+}
+
+std::vector<std::uint8_t> HullKey(const Shader* front, const Shader* back, const Shader& frontHeader, const std::vector<ShaderRegister>& backInputs) {
+    std::vector<std::uint8_t> key;
+    const auto frontAddress = reinterpret_cast<std::uintptr_t>(front);
+    const auto backAddress = reinterpret_cast<std::uintptr_t>(back);
+    const auto frontCode = reinterpret_cast<std::uintptr_t>(frontHeader.code);
+    const std::uint32_t frontCount = frontHeader.num_sh_registers;
+    const auto backCount = static_cast<std::uint32_t>(backInputs.size());
+    AppendBytes(key, &frontAddress, sizeof(frontAddress));
+    AppendBytes(key, &backAddress, sizeof(backAddress));
+    AppendBytes(key, &frontCode, sizeof(frontCode));
+    AppendBytes(key, &frontCount, sizeof(frontCount));
+    AppendBytes(key, &backCount, sizeof(backCount));
+    AppendBytes(key, frontHeader.sh_registers, std::size_t{frontCount} * sizeof(ShaderRegister));
+    AppendBytes(key, backInputs.data(), backInputs.size() * sizeof(ShaderRegister));
+    return key;
+}
+
+int StoreHullWithoutScratch(Shader* fused_result, const Shader* front, const Shader* back, const Shader& frontHeader, Shader fusedHeader,
+                            const std::vector<ShaderRegister>& backInputs, std::vector<ShaderRegister> registers) {
+    constexpr auto fn = "sceAgcFuseShaderHalves_0200";
+    auto* target = const_cast<ShaderRegister*>(fusedHeader.sh_registers);
+    const std::size_t bytes = std::size_t{fusedHeader.num_sh_registers} * sizeof(ShaderRegister);
+    const GuestArena::HostWrite outputGuard(fused_result, sizeof(Shader));
+    if (!outputGuard.Open() || !GuestWritable_nid_no_patch(fused_result, sizeof(Shader))) throw std::invalid_argument(std::string(fn) + ": invalid argument");
+    std::lock_guard lock(HullTablesMutex);
+    auto& table = HullTables.try_emplace(HullKey(front, back, frontHeader, backInputs)).first->second;
+    if (table.empty()) table = std::move(registers);
+    const GuestArena::HostWrite guard(target, bytes);
+    if (guard.Open() && GuestWritable_nid_no_patch(target, bytes)) {
+        std::memcpy(target, table.data(), bytes);
+        HullFusedInPlace[back] = HullInPlace{backInputs, table};
+    } else {
+        fusedHeader.sh_registers = table.data();
+    }
+    std::memcpy(fused_result, &fusedHeader, sizeof(Shader));
+    return 0;
+}
+
 int FuseGeometryHalves(Shader* fused_result, const Shader* front, const Shader* back, void* scratch_mem) {
     constexpr auto fn = "sceAgcFuseShaderHalves_0200";
     if (scratch_mem == nullptr) Fail(fn, "geometry halves need fused shader memory");
@@ -383,11 +441,10 @@ int APS5_VABI sceAgcFuseShaderHalves_0200(Shader* fused_result, const Shader* fr
         return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
     }
     if (isGs) return FuseGeometryHalves(fused_result, &frontHeader, &backHeader, scratch_mem);
-    if (scratch_mem == nullptr) Fail("sceAgcFuseShaderHalves_0200", "hull halves need fused shader memory");
     Shader fusedHeader = backHeader;
     fusedHeader.type = static_cast<std::uint8_t>(ShaderBinaryType::Hs);
-    std::vector<ShaderRegister> registers(backHeader.sh_registers, backHeader.sh_registers + backHeader.num_sh_registers);
-    fusedHeader.sh_registers = static_cast<ShaderRegister*>(scratch_mem);
+    const std::vector<ShaderRegister> backInputs = HullBackInputs(back, backHeader);
+    std::vector<ShaderRegister> registers = backInputs;
     ShaderRegister* fused = registers.data();
     const std::uint32_t fusedCount = fusedHeader.num_sh_registers;
     const std::uint32_t frontCount = frontHeader.num_sh_registers;
@@ -414,6 +471,8 @@ int APS5_VABI sceAgcFuseShaderHalves_0200(Shader* fused_result, const Shader* fr
     loRegister.value = static_cast<std::uint32_t>(address >> 8u);
     hiRegister.value = (hiRegister.value & 0xffffff00u) | static_cast<std::uint32_t>((address >> 40u) & 0xffu);
     fusedHeader.user_data = nullptr;
+    if (scratch_mem == nullptr) return StoreHullWithoutScratch(fused_result, front, back, frontHeader, fusedHeader, backInputs, std::move(registers));
+    fusedHeader.sh_registers = static_cast<ShaderRegister*>(scratch_mem);
     StoreFusedShader("sceAgcFuseShaderHalves_0200", fused_result, scratch_mem, fusedHeader, registers.data(), registers.size());
     return 0;
 }

@@ -370,6 +370,29 @@ void* allocateSplitPages() {
 #endif
 }
 
+void* allocateReadOnlyCopy(const void* data, std::size_t bytes) {
+#ifdef _WIN32
+    void* page = VirtualAlloc(nullptr, GuardPageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (page == nullptr) return nullptr;
+    std::memcpy(page, data, bytes);
+    DWORD previous = 0;
+    if (!VirtualProtect(page, GuardPageSize, PAGE_READONLY, &previous)) {
+        VirtualFree(page, 0, MEM_RELEASE);
+        return nullptr;
+    }
+    return page;
+#else
+    void* page = mmap(nullptr, GuardPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) return nullptr;
+    std::memcpy(page, data, bytes);
+    if (mprotect(page, GuardPageSize, PROT_READ) != 0) {
+        munmap(page, GuardPageSize);
+        return nullptr;
+    }
+    return page;
+#endif
+}
+
 void freeSplitPages(void* pages) {
 #ifdef _WIN32
     VirtualFree(pages, 0, MEM_RELEASE);
@@ -609,9 +632,82 @@ void testHullHalves() {
     check(scratch[4].value == static_cast<std::uint32_t>(address >> 8u) && scratch[5].value == (0xab00u | static_cast<std::uint32_t>((address >> 40u) & 0xffu)), "hull local program address does not point at the front half");
     check(backSh[4].value == 0u, "hull fusion wrote the back half's registers");
     const auto backBefore = backSh;
+    const std::size_t backBytes = backSh.size() * sizeof(ShaderRegister);
     Shader refused{};
-    expectFailure([&] { sceAgcFuseShaderHalves_0200(&refused, &front, &back, nullptr); });
-    check(std::memcmp(backSh.data(), backBefore.data(), sizeof(backSh)) == 0, "hull fusion without scratch wrote the back half");
+    void* readOnlyOutput = allocateGuardPage(true);
+    check(readOnlyOutput != nullptr, "the guard page could not be allocated");
+    expectFailure([&] { sceAgcFuseShaderHalves_0200(static_cast<Shader*>(readOnlyOutput), &front, &back, nullptr); });
+    check(std::memcmp(backSh.data(), backBefore.data(), backBytes) == 0, "a hull fusion without scratch into a read-only shader wrote the back half");
+    freeGuardPage(readOnlyOutput);
+    Shader inPlace{};
+    check(sceAgcFuseShaderHalves_0200(&inPlace, &front, &back, nullptr) == 0, "hull fusion without scratch failed");
+    check(inPlace.type == fused.type && inPlace.code == back.code && inPlace.user_data == nullptr, "hull fusion without scratch has the wrong header");
+    check(inPlace.sh_registers == back.sh_registers, "hull fusion without scratch did not fuse into the back half's registers");
+    check(std::memcmp(backSh.data(), scratch.data(), backBytes) == 0, "hull fusion without scratch differs from the fusion into scratch");
+    const auto fusedBack = backSh;
+    Shader again{};
+    check(sceAgcFuseShaderHalves_0200(&again, &front, &back, nullptr) == 0, "repeated hull fusion without scratch failed");
+    check(again.sh_registers == back.sh_registers && std::memcmp(backSh.data(), fusedBack.data(), backBytes) == 0, "repeated hull fusion without scratch fused the back half again");
+    std::vector<ShaderRegister> scratchAfter(backSh.size());
+    Shader withScratch{};
+    check(sceAgcFuseShaderHalves_0200(&withScratch, &front, &back, scratchAfter.data()) == 0, "hull fusion into scratch after an in-place fusion failed");
+    check(std::memcmp(scratchAfter.data(), scratch.data(), backBytes) == 0, "hull fusion into scratch merged the back half's registers fused in place again");
+    std::array<std::uint32_t, 2> otherFrontCode{SEndpgm, SCodeEnd};
+    std::array<ShaderRegister, 4> otherFrontSh{{{0x100u, 0x33u}, {0x100u, 0x44u}, {0x10Au, 0u}, {0x10Bu, 0x80000000u}}};
+    Shader otherFront = front;
+    otherFront.code = otherFrontCode.data();
+    otherFront.sh_registers = otherFrontSh.data();
+    std::vector<ShaderRegister> otherScratch(backSh.size());
+    Shader otherReference{};
+    check(sceAgcFuseShaderHalves_0200(&otherReference, &otherFront, &back, otherScratch.data()) == 0, "hull fusion of another front into scratch failed");
+    const auto otherAddress = reinterpret_cast<std::uint64_t>(otherFront.code);
+    check(otherScratch[4].value == static_cast<std::uint32_t>(otherAddress >> 8u) && otherScratch[0].value == 0x33u, "hull fusion of another front did not start from the back half's own registers");
+    Shader otherInPlace{};
+    check(sceAgcFuseShaderHalves_0200(&otherInPlace, &otherFront, &back, nullptr) == 0, "hull fusion of another front without scratch failed");
+    check(otherInPlace.sh_registers == back.sh_registers && std::memcmp(backSh.data(), otherScratch.data(), backBytes) == 0, "hull fusion of another front without scratch kept the first front's registers");
+    std::vector<ShaderRegister> otherScratchAfter(backSh.size());
+    Shader otherWithScratch{};
+    check(sceAgcFuseShaderHalves_0200(&otherWithScratch, &otherFront, &back, otherScratchAfter.data()) == 0, "hull fusion of another front into scratch after an in-place fusion failed");
+    check(std::memcmp(otherScratchAfter.data(), otherScratch.data(), backBytes) == 0, "hull fusion into scratch merged the shared VGPR field of registers fused in place again");
+    backSh = backBefore;
+    std::array<ShaderRegister, 11> joined{{frontSh[0], frontSh[1], frontSh[2], frontSh[3], {0x120u, 0x55u}, backBefore[0], backBefore[1], backBefore[2], backBefore[3], backBefore[4], backBefore[5]}};
+    void* readOnlyJoined = allocateReadOnlyCopy(joined.data(), sizeof(joined));
+    check(readOnlyJoined != nullptr, "the read-only joined registers could not be allocated");
+    auto* joinedRegs = static_cast<ShaderRegister*>(readOnlyJoined);
+    Shader splitFront = front;
+    Shader splitBack = back;
+    const auto fuseSplit = [&](std::uint8_t frontCount, Shader& result, std::vector<ShaderRegister>& reference) {
+        splitFront.sh_registers = joinedRegs;
+        splitFront.num_sh_registers = frontCount;
+        splitBack.sh_registers = joinedRegs + frontCount;
+        splitBack.num_sh_registers = static_cast<std::uint8_t>(joined.size() - frontCount);
+        reference.assign(splitBack.num_sh_registers, ShaderRegister{});
+        Shader referenceHeader{};
+        check(sceAgcFuseShaderHalves_0200(&referenceHeader, &splitFront, &splitBack, reference.data()) == 0, "split hull fusion into scratch failed");
+        check(sceAgcFuseShaderHalves_0200(&result, &splitFront, &splitBack, nullptr) == 0, "split hull fusion without scratch failed");
+    };
+    Shader firstSplit{};
+    Shader secondSplit{};
+    std::vector<ShaderRegister> firstReference;
+    std::vector<ShaderRegister> secondReference;
+    fuseSplit(4, firstSplit, firstReference);
+    fuseSplit(5, secondSplit, secondReference);
+    check(firstSplit.num_sh_registers == 7 && secondSplit.num_sh_registers == 6 && firstSplit.sh_registers != secondSplit.sh_registers, "hull fusions with the same registers split differently shared a library table");
+    check(std::memcmp(firstSplit.sh_registers, firstReference.data(), firstReference.size() * sizeof(ShaderRegister)) == 0 &&
+          std::memcmp(secondSplit.sh_registers, secondReference.data(), secondReference.size() * sizeof(ShaderRegister)) == 0, "split hull fusion into a library table differs from the fusion into scratch");
+    freeGuardPage(readOnlyJoined);
+    void* readOnlyBack = allocateReadOnlyCopy(backBefore.data(), backBytes);
+    check(readOnlyBack != nullptr, "the read-only back registers could not be allocated");
+    Shader constBack = back;
+    constBack.sh_registers = static_cast<ShaderRegister*>(readOnlyBack);
+    Shader hostTable{};
+    check(sceAgcFuseShaderHalves_0200(&hostTable, &front, &constBack, nullptr) == 0, "hull fusion without scratch and read-only back registers failed");
+    check(hostTable.sh_registers != constBack.sh_registers && hostTable.sh_registers != nullptr, "hull fusion without scratch did not keep read-only back registers apart");
+    check(std::memcmp(hostTable.sh_registers, scratch.data(), backBytes) == 0, "hull fusion into a library table differs from the fusion into scratch");
+    check(std::memcmp(readOnlyBack, backBefore.data(), backBytes) == 0, "hull fusion changed read-only back registers");
+    Shader hostAgain{};
+    check(sceAgcFuseShaderHalves_0200(&hostAgain, &front, &constBack, nullptr) == 0 && hostAgain.sh_registers == hostTable.sh_registers, "repeated hull fusion into a library table moved its registers");
+    freeGuardPage(readOnlyBack);
     Shader noFrontSpecials = front;
     noFrontSpecials.specials = nullptr;
     expectFailure([&] { sceAgcFuseShaderHalves_0200(&refused, &noFrontSpecials, &back, scratch.data()); });
