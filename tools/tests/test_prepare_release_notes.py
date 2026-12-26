@@ -248,6 +248,48 @@ class PrepareDistinctPathTests(ReleaseNotesCase):
                         self.assertEqual([path.read_bytes() for path in paths], before)
 
 
+class PrepareParentReferenceTests(ReleaseNotesCase):
+    def test_missing_component_cancelled_by_parent_is_rejected_without_writes(self):
+        self.write_source(json.dumps({"body": "new release notes"}))
+        self.body.write_bytes(b"previous body")
+        self.full.write_bytes(b"previous full")
+        missing = self.root / "missing"
+        body = missing / ".." / self.body.name
+        for check in (False, True):
+            with self.subTest(check=check):
+                with self.assertRaisesRegex(ValueError, "parent reference crosses a missing or non-directory path"):
+                    prepare_release_notes.prepare_notes(self.source, body, self.full, check=check)
+                self.assertEqual(self.body.read_bytes(), b"previous body")
+                self.assertEqual(self.full.read_bytes(), b"previous full")
+                self.assertFalse(missing.exists())
+                self.assertEqual(list(self.root.glob(".release-notes-*")), [])
+
+    def test_existing_directory_cancelled_by_parent_remains_valid(self):
+        self.write_source(json.dumps({"body": "new release notes"}))
+        self.body.write_bytes(b"previous body")
+        self.full.write_bytes(b"previous full")
+        (self.root / "missing").mkdir()
+        body = self.root / "missing" / ".." / self.body.name
+        prepare_release_notes.prepare_notes(self.source, body, self.full)
+        self.assertEqual(self.body.read_bytes(), b"new release notes")
+        self.assertTrue(prepare_release_notes.prepare_notes(self.source, body, self.full, check=True))
+
+    def test_parent_reference_follows_symlink_before_cancelling_component(self):
+        self.write_source(json.dumps({"body": "new release notes"}))
+        target = self.root / "physical-parent"
+        (target / "existing-child").mkdir(parents=True)
+        link = self.root / "linked-parent"
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"cannot create directory symlink: {error}")
+        body = link / "existing-child" / ".." / "body.md"
+        full = self.root / "full.md"
+        prepare_release_notes.prepare_notes(self.source, body, full)
+        self.assertEqual((target / "body.md").read_bytes(), b"new release notes")
+        self.assertTrue(prepare_release_notes.prepare_notes(self.source, body, full, check=True))
+
+
 class PrepareDestinationTests(ReleaseNotesCase):
     @unittest.skipUnless(hasattr(os, "mkfifo"), "requires POSIX named pipes")
     def test_write_preserves_a_named_pipe_destination(self):
