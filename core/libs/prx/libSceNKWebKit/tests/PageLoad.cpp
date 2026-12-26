@@ -20,6 +20,17 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 void Check(bool value, int line) {
@@ -1838,6 +1849,48 @@ void TestCallsThatStop() {
     }
 }
 
+void TestNavigationClientBeforeAnUnreadablePage() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize;
+    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, 2 * pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    DWORD previous = 0;
+    Require(pages && VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &previous));
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    Require(size > 0);
+    const auto pageSize = static_cast<std::size_t>(size);
+    auto* pages = static_cast<unsigned char*>(mmap(nullptr, 2 * pageSize, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0));
+    Require(pages != MAP_FAILED && mprotect(pages + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    for (const std::uint32_t sdkVersion : {0x05000000U, 0x08000000U, 0x09000000U}) {
+        const ProgramOf program(sdkVersion);
+        for (const std::size_t callbacksAfterVersion2 : {1, 4}) {
+            Scene scene("a navigation client before an unreadable page");
+            WKPageNavigationClientV3 client{};
+            client.base = {3, &scene};
+            client.didStartProvisionalNavigation = &Navigated<Start>;
+            const auto size = sizeof(WKPageNavigationClientV2) + callbacksAfterVersion2 * sizeof(WKPageUnusedCallback);
+            auto* placed = pages + pageSize - size;
+            std::memcpy(placed, &client, size);
+            const auto set = [&] { WKPageSetPageNavigationClient(scene.page, reinterpret_cast<const WKPageClientBase*>(placed)); };
+            const bool complete = sdkVersion < 0x06000000 || callbacksAfterVersion2 == 4;
+            Require(Faults(set) != complete);
+            scene.Load("");
+            scene.Turn();
+            const auto events = scene.TakeEvents();
+            Require(events.find("start") != std::string::npos);
+            Require((events.find("commit") == std::string::npos) == complete);
+        }
+    }
+#ifdef _WIN32
+    Require(VirtualFree(pages, 0, MEM_RELEASE));
+#else
+    Require(munmap(pages, 2 * pageSize) == 0);
+#endif
+}
+
 void TestTypesThatAFrameCanShow() {
     for (const std::uint32_t sdkVersion : {0x05000000U, 0x08000000U, 0x09000000U}) {
         const ProgramOf program(sdkVersion);
@@ -2098,6 +2151,7 @@ int main() {
     TestPolicy();
     TestLoaderClient();
     TestClientVersions();
+    TestNavigationClientBeforeAnUnreadablePage();
     TestClose();
     TestRelatedPages();
     TestContentQueries();

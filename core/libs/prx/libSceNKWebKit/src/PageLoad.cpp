@@ -56,6 +56,7 @@
 #include "prx/libSceNKWebKit/src/BackForwardList.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/PageLoader.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
@@ -93,8 +94,8 @@ void CopyInClient(void* destination, const void* source, std::size_t size, const
 }
 
 template <typename TLatest, typename... TOlder>
-TLatest ReadClient(const WKPageClientBase* source, const char* function) {
-    constexpr std::size_t sizes[] = {sizeof(TOlder)..., sizeof(TLatest)};
+TLatest ReadClient(const WKPageClientBase* source, const char* function, std::size_t latestSize = sizeof(TLatest)) {
+    const std::size_t sizes[] = {sizeof(TOlder)..., latestSize};
     TLatest client{};
     if (!source) return client;
     WKPageClientBase base{};
@@ -269,7 +270,9 @@ void APS5_VABI WKPageSetPageLoaderClient(const void* pageRef, const WKPageClient
 
 void APS5_VABI WKPageSetPageNavigationClient(const void* pageRef, const WKPageClientBase* client) {
     auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, __func__);
-    loader.SetNavigationClient(ReadClient<WKPageNavigationClientV3, WKPageNavigationClientV0, WKPageNavigationClientV1, WKPageNavigationClientV2>(client, __func__));
+    constexpr std::size_t latestSizeOfWebKit610 = sizeof(WKPageNavigationClientV2) + sizeof(WKPageUnusedCallback);
+    const auto latestSize = NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610 ? latestSizeOfWebKit610 : sizeof(WKPageNavigationClientV3);
+    loader.SetNavigationClient(ReadClient<WKPageNavigationClientV3, WKPageNavigationClientV0, WKPageNavigationClientV1, WKPageNavigationClientV2>(client, __func__, latestSize));
 }
 
 void APS5_VABI WKPageSetPageStateClient(const void* pageRef, const WKPageClientBase* client) {
