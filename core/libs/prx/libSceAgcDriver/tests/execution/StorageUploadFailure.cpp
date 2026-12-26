@@ -118,7 +118,6 @@ void Refresh(StorageTexture& texture) {
 
 template <typename Prepare, typename Check>
 void Sweep(StorageTexture& texture, std::uint8_t* written, const std::string& what, Prepare&& prepare, Check&& check) {
-#ifdef APS5_AGC_ALLOCATION_COUNT
     std::size_t aborted = 0;
     for (std::size_t failAfter = 0;; ++failAfter) {
         Require(failAfter < 4096, what + ": the allocation sweep did not end");
@@ -139,13 +138,6 @@ void Sweep(StorageTexture& texture, std::uint8_t* written, const std::string& wh
     }
     if (aborted == 0) failures.push_back(what + ": no failed allocation left the refresh");
     std::printf("%s: %zu refreshes aborted\n", what.c_str(), aborted);
-#else
-    static_cast<void>(texture);
-    static_cast<void>(written);
-    static_cast<void>(prepare);
-    static_cast<void>(check);
-    std::printf("%s: not swept, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds\n", what.c_str());
-#endif
 }
 
 void RequireStored(AgcDriver::VulkanDevice& device, const std::uint8_t* unit, std::size_t bytes, const std::string& what) {
@@ -221,6 +213,10 @@ void LayerCopyCase(AgcDriver::VulkanDevice& device, Context context, std::uint8_
 }
 
 int main() {
+#ifndef APS5_AGC_ALLOCATION_COUNT
+    std::puts("skipped: the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds");
+    return VulkanTestSkipped;
+#else
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
@@ -244,4 +240,5 @@ int main() {
         std::cerr << error.what() << '\n';
         return 1;
     }
+#endif
 }
