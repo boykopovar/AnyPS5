@@ -667,6 +667,7 @@ public:
     static std::uint64_t GuestSnapshots();
     static std::uint64_t OccasionalLabelStores();
     static std::uint64_t CompletionLabelStores();
+    static std::uint64_t OccasionalLabelTraps();
     std::uint64_t GuestBytes() const;
     std::uint64_t BudgetBytes() const;
     std::size_t OriginalSnapshotBytes() const { return original.capacity(); }
@@ -734,7 +735,9 @@ private:
     void writeBackLayers(const std::vector<bool>& layers);
     void noteGpuWrite(std::uint32_t first, std::uint32_t count);
     void keepGuestNewer(const std::vector<bool>& layers, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer);
-    void releaseReadTraps(bool sharingPages);
+    // `keepPages`: the flag drops but this image's pages stay trapped (its store is only recorded;
+    // the next access resolves the trap, which waits for the store).
+    void releaseReadTraps(bool sharingPages, bool keepPages = false);
     void storeTrappedOverlaps(const char* reason);
     void storeLayers(const std::vector<bool>& layers);
     bool unchangedSinceBaseline(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
@@ -827,9 +830,11 @@ private:
     // both return the bytes moved. The upload reads each unit from its unit shadow while fresh,
     // else from the import (`discard`: the image has no layout yet, a whole-surface first upload).
     // The write-back retiles into the import's unit shadow where a slab takes the piece
-    // (`shadowed` receives those guest ranges, `imported` the pieces written to the import).
+    // (`shadowed` receives those guest ranges, `imported` the pieces written to the import);
+    // without `shadows` every piece goes to the import (a read-trapped image, whose pages become
+    // readable once it is stored).
     std::uint64_t uploadWindows(std::span<const ImportSegment> segments, std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, bool discard = false);
-    std::uint64_t writeBackWindows(std::span<const ImportSegment> segments, std::span<const std::pair<std::uint64_t, std::uint64_t>> keep, std::uint64_t firstStored, std::uint64_t lastStored, std::vector<ShadowedRange>& shadowed, std::vector<std::pair<std::uint64_t, std::uint64_t>>& imported, Buffer* save = nullptr);
+    std::uint64_t writeBackWindows(std::span<const ImportSegment> segments, std::span<const std::pair<std::uint64_t, std::uint64_t>> keep, std::uint64_t firstStored, std::uint64_t lastStored, std::vector<ShadowedRange>& shadowed, std::vector<std::pair<std::uint64_t, std::uint64_t>>& imported, Buffer* save = nullptr, bool shadows = true);
     struct DrawnRect {
         std::uint32_t left = 0;
         std::uint32_t top = 0;
