@@ -1,5 +1,6 @@
 #include "prx/libSceNKWebKit/src/Object.hpp"
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 extern "C" {
 std::uint32_t APS5_VABI WKAXObjectGetTypeID() {
@@ -35,11 +36,11 @@ std::uint32_t APS5_VABI WKBooleanGetTypeID() {
 }
 
 std::uint32_t APS5_VABI WKBundleBackForwardListGetTypeID() {
-    return static_cast<std::uint32_t>(NKWebKit::ObjectType::BundleBackForwardList);
+    return NKWebKit::TypeID(NKWebKit::ObjectType::BundleBackForwardList);
 }
 
 std::uint32_t APS5_VABI WKBundleBackForwardListItemGetTypeID() {
-    return static_cast<std::uint32_t>(NKWebKit::ObjectType::BundleBackForwardListItem);
+    return NKWebKit::TypeID(NKWebKit::ObjectType::BundleBackForwardListItem);
 }
 
 std::uint32_t APS5_VABI WKBundleDOMWindowExtensionGetTypeID() {
@@ -63,7 +64,7 @@ std::uint32_t APS5_VABI WKBundleInspectorGetTypeID() {
 }
 
 std::uint32_t APS5_VABI WKBundleNavigationActionGetTypeID() {
-    return 0;
+    return NKWebKit::TypeID(NKWebKit::ObjectType::BundleNavigationAction);
 }
 
 std::uint32_t APS5_VABI WKBundleNodeHandleGetTypeID() {
@@ -91,7 +92,8 @@ std::uint32_t APS5_VABI WKBundleScriptWorldGetTypeID() {
 }
 
 std::uint32_t APS5_VABI WKCertificateInfoGetTypeID() {
-    return 0;
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616) return 0;
+    return NKWebKit::TypeID(NKWebKit::ObjectType::CertificateInfo);
 }
 
 std::uint32_t APS5_VABI WKConnectionGetTypeID() {

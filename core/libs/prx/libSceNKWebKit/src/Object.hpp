@@ -60,10 +60,10 @@ enum class ObjectType : std::uint32_t {
     ContentWorld,
     ContextMenuListener,
     CustomHeaderFields,
-    DataTask,
+    InternalDebugFeature,
     DebuggableInfo,
     Download,
-    Feature,
+    ExperimentalFeature,
     FormSubmissionListener,
     Frame,
     FrameInfo,
@@ -123,7 +123,6 @@ enum class ObjectType : std::uint32_t {
     WebsitePolicies,
     WindowFeatures,
     MediaKeySystemPermissionCallback,
-    QueryPermissionResultCallback,
     Bundle,
     BundleBackForwardList,
     BundleBackForwardListItem,
@@ -132,6 +131,7 @@ enum class ObjectType : std::uint32_t {
     BundleFrame,
     BundleHitTestResult,
     BundleInspector,
+    BundleNavigationAction,
     BundleNodeHandle,
     BundlePage,
     BundlePageBanner,
@@ -229,9 +229,7 @@ T* CastOrNull(const void* ref, const char* function) {
     return ref ? Cast<T>(ref, function) : nullptr;
 }
 
-inline std::uint32_t TypeID(ObjectType type) {
-    return static_cast<std::uint32_t>(type);
-}
+std::uint32_t TypeID(ObjectType type);
 
 template<typename T>
 const void* ToRef(Retained<T> object) {
