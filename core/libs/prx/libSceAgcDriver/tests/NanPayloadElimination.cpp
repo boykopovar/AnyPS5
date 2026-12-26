@@ -811,6 +811,35 @@ int main() {
         return true;
     });
 
+    passed &= run("a color export of interpolated inputs behind an emptied entry block drops the NaN repairs with a normalized target", [] {
+        constexpr std::array<std::uint32_t, 9> code{
+            0xbefe097eu,
+            0xc8500000u, 0xc8510001u,
+            0xc8540100u, 0xc8550101u,
+            0x10002b14u,
+            0xf800180fu, 0x00000000u,
+            0xbf810000u,
+        };
+        const auto module = [&](ColorExportPacking packing) {
+            ShaderPixelStageInfo pixel{};
+            pixel.interpolatorCount = 1;
+            pixel.wave32 = true;
+            pixel.inputAddr = PixelInputBit(PixelInput::PerspectiveCenter);
+            pixel.hasPerspectiveCenterVgpr = true;
+            pixel.targetOutputMode[0] = 9u;
+            pixel.targetExportMapping.fill(0xe4u);
+            pixel.targetExportPacking[0] = packing;
+            return Recompiled(code, false, &pixel);
+        };
+        const auto kept = NanTests(module(ColorExportPacking::None));
+        const auto left = NanTests(module(ColorExportPacking::Normalized));
+        if (kept == 0u || left != 0u) {
+            std::fprintf(stderr, "  %zu NaN tests, %zu with a normalized target; expected some and none\n", kept, left);
+            return false;
+        }
+        return true;
+    });
+
     passed &= run("through Recompile, clamped scalar and packed f16 shaders drop the NaN tests unclamped ones keep", [] {
         for (const bool nativeF16 : {false, true}) {
             std::array<std::uint32_t, 6> scalarClamped{

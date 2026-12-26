@@ -1494,11 +1494,16 @@ IrValue& unrepaired(const IrValue& repair) {
     return *repair.Argument(repair.Opcode() == IrOpcode::NanPropagateF32 ? 0u : 2u)->Resolve();
 }
 
-IrValue& insertBefore(IrProgram& program, IrValue& next, IrOpcode opcode, IrType type, std::span<IrValue* const> arguments) {
+IrValue& insertInto(IrProgram& program, IrBlock& block, IrValue* next, IrOpcode opcode, IrType type, std::span<IrValue* const> arguments) {
     IrValue& created = program.CreateValue(opcode, type);
     for (IrValue* argument : arguments) created.AddArgument(argument);
-    next.Parent()->InsertInstructionBefore(&next, &created);
+    if (next != nullptr) block.InsertInstructionBefore(next, &created);
+    else block.AppendInstruction(&created);
     return created;
+}
+
+IrValue& insertBefore(IrProgram& program, IrValue& next, IrOpcode opcode, IrType type, std::span<IrValue* const> arguments) {
+    return insertInto(program, *next.Parent(), &next, opcode, type, arguments);
 }
 
 }
@@ -1517,9 +1522,10 @@ NanPayloadEliminationStats NanPayloadEliminator::GateColorExports(IrProgram& pro
     const auto repairs = removableRepairs(program, true, stats);
     if (repairs.empty()) return stats;
     IrBuilder builder(program);
-    IrValue& entry = *program.BlockOrder().front()->Instructions().front();
-    IrValue& kept = insertBefore(program, entry, IrOpcode::GetBuiltin, IrType::U32, std::array{&builder.Constant(static_cast<std::uint32_t>(StageInputKind::ColorNanKept)), &builder.Constant(0u)});
-    IrValue& condition = insertBefore(program, entry, IrOpcode::INotEqual32, IrType::U1, std::array{&kept, &builder.Constant(0u)});
+    IrBlock& entry = *program.BlockOrder().front();
+    IrValue* const first = entry.Instructions().empty() ? nullptr : entry.Instructions().front();
+    IrValue& kept = insertInto(program, entry, first, IrOpcode::GetBuiltin, IrType::U32, std::array{&builder.Constant(static_cast<std::uint32_t>(StageInputKind::ColorNanKept)), &builder.Constant(0u)});
+    IrValue& condition = insertInto(program, entry, first, IrOpcode::INotEqual32, IrType::U1, std::array{&kept, &builder.Constant(0u)});
     for (IrValue* repair : repairs) {
         ++stats.gatedSelects;
         if (repair->Opcode() != IrOpcode::NanPropagateF32) {
