@@ -190,7 +190,7 @@ void requireSameArtifact(const CompiledShaderArtifact& left, const CompiledShade
     require(left.vertexInputPatches == right.vertexInputPatches, prefix + "vertex type patches differ");
     require(left.registrationModule == right.registrationModule, prefix + "registration module flags differ");
     require(left.vertexOffsetSgpr == right.vertexOffsetSgpr && left.instanceOffsetSgpr == right.instanceOffsetSgpr, prefix + "offset SGPRs differ");
-    require(left.vertexOffsetShared == right.vertexOffsetShared && left.instanceOffsetShared == right.instanceOffsetShared && left.vertexOffsetConflict == right.vertexOffsetConflict && left.instanceOffsetConflict == right.instanceOffsetConflict, prefix + "offset flags differ");
+    require(left.vertexOffsetShared == right.vertexOffsetShared && left.instanceOffsetShared == right.instanceOffsetShared && left.observesVertexIndex == right.observesVertexIndex && left.vertexOffsetConflict == right.vertexOffsetConflict && left.instanceOffsetConflict == right.instanceOffsetConflict, prefix + "offset flags differ");
     require(left.parameterExports == right.parameterExports, prefix + "parameter exports differ");
     require(left.stencilReferences == right.stencilReferences, prefix + "stencil reference set differs");
     require(left.stencilReplaySafe == right.stencilReplaySafe, prefix + "stencil replay proof differs");
@@ -315,6 +315,7 @@ RecompileResult sampleResult() {
     result.instanceOffsetSgpr = -1;
     result.vertexOffsetShared = true;
     result.instanceOffsetShared = false;
+    result.observesVertexIndex = true;
     result.vertexOffsetConflict = false;
     result.instanceOffsetConflict = true;
     result.parameterExports = {0, 3, 7};

@@ -867,6 +867,7 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result, bool c
     writer.Value(result.instanceOffsetSgpr);
     writer.Value(result.vertexOffsetShared);
     writer.Value(result.instanceOffsetShared);
+    writer.Value(result.observesVertexIndex);
     writer.Value(result.vertexOffsetConflict);
     writer.Value(result.instanceOffsetConflict);
     writer.Value(result.hostSubgroupSize);
@@ -940,6 +941,7 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
     reader.Value(result.instanceOffsetSgpr);
     reader.Value(result.vertexOffsetShared);
     reader.Value(result.instanceOffsetShared);
+    reader.Value(result.observesVertexIndex);
     reader.Value(result.vertexOffsetConflict);
     reader.Value(result.instanceOffsetConflict);
     reader.Value(result.hostSubgroupSize);

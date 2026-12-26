@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## change [Indices far past every vertex fetch]
+
+- [Indices far past every vertex fetch](../../../core/libs/prx/libSceAgcDriver/Graphics/src/Draw.cpp) (libSceAgcDriver) - when the highest effective index is 64Ki past the largest per-vertex record count, indices past it copy as the zero record; vertex-index attributes read zero (OOB_SELECT 0/1), other selects keep indices. That rule changes the visible index unproven; shaders reading it notice. All-base rule: a direct indexed draw with base putting all indices at/past largest count and highest effective index 64Ki past it, strided per-vertex OOB_SELECT 0, zero-stride per-vertex OOB_SELECT 0/2/3, no shader memory writes and no compiled stage keeping a live VertexIndex builtin after recompilation, moves all indices and vertex offset to zero record; also restart-compacted and expanded draws (not indexed restart), unless index input imports behind a pending GPU writer. Zero/over-INT32_MAX counts, live OOB_SELECT 1 fetches, other selects, memory writes and observed indices keep old path.

@@ -1062,7 +1062,19 @@ void prepareInterface(const RecompileRequest& request, IrProgram& program) {
     }
 }
 
+bool ObservesVertexIndex(const IrProgram& program) {
+    for (const auto& block : program.Blocks()) {
+        for (const IrValue* value : block->Instructions()) {
+            if (value->Opcode() != IrOpcode::GetBuiltin || !value->HasUses()) continue;
+            const auto* kind = value->Argument(0)->Resolve();
+            if (kind != nullptr && kind->HasImmediate() && kind->ImmediateU32() == static_cast<std::uint32_t>(StageInputKind::VertexIndex)) return true;
+        }
+    }
+    return false;
+}
+
 CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program) {
+    const bool vertexIndexObserved = ObservesVertexIndex(program);
     const auto inputInfo = RequestInputInfo(request);
     constexpr BindingAllocator bindingAllocator;
     bool registration = request.target.registrationModules && request.shader.stage == ShaderStage::Fragment;
@@ -1246,6 +1258,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     result.instanceOffsetSgpr = program.Info().instanceOffsetSgpr;
     result.vertexOffsetShared = program.Info().vertexOffsetShared;
     result.instanceOffsetShared = program.Info().instanceOffsetShared;
+    result.observesVertexIndex = vertexIndexObserved;
     result.vertexOffsetConflict = program.Info().vertexOffsetConflict;
     result.instanceOffsetConflict = program.Info().instanceOffsetConflict;
     for (const auto& output : program.Info().outputs) {
@@ -2027,6 +2040,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         .runtimeImageCount = artifact.runtimeImageCount,
         .runtimeImageResources = artifact.runtimeImageResources,
         .registrationModule = artifact.registrationModule,
+        .observesVertexIndex = artifact.observesVertexIndex,
         .bdaAbiVersion = artifact.bdaAbiVersion,
         .windowLaneGuards = artifact.windowLaneGuards,
         .descriptorFaults = artifact.descriptorFaults,
