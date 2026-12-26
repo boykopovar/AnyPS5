@@ -525,6 +525,14 @@ static void CheckTableCallSplit() {
     refused(after({0x851f8080u}), {{0x1000u, first}}, "a callee writes scc");
     std::string rewritten;
     Require(split(after({0xbe9e0380u, 0xbe9f031eu}), {{0x1000u, first}, {0x2000u, writesS30}}, rewritten).has_value() && rewritten.empty());
+    const std::vector<std::uint32_t> barrier{0xbf8a0000u, 0xbe80200eu};
+    for (std::uint32_t repeat = 0; repeat < 2u; ++repeat) {
+        refused(after({0xbe9f031eu}), {{0x1000u, first}, {0x2000u, writesS30}}, "a callee writes s30");
+        refused(caller, {{0x4000u, barrier}}, "callee 0x00004000 holds an s_barrier");
+        refused(caller, {{0x5000u, barrier}}, "callee 0x00005000 holds an s_barrier");
+    }
+    std::string replaced;
+    Require(split(caller, {{0x4000u, first}}, replaced).has_value() && replaced.empty());
 }
 
 static std::uint32_t SplitOpcodes(const IrProgram& program, IrOpcode opcode) {
