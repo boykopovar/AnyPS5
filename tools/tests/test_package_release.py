@@ -3001,5 +3001,29 @@ class NativeAuxiliaryRuntimesTests(unittest.TestCase):
             self.runtimes("plan9")
 
 
+class NativeLicenseInventoryTests(unittest.TestCase):
+    def test_shared_notice_has_one_destination_and_all_triggering_libraries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            inventory = package_release.native_license_inventory(
+                {"libcurl.prx", "libSceHttp2.prx", "libSceSsl.prx"}, "linux", Path(directory))
+        destinations = [row["destination"] for row in inventory]
+        self.assertEqual(len(destinations), len(set(destinations)))
+        shared = {row["destination"]: row for row in inventory}
+        self.assertEqual(shared["libs/licenses/nghttp2.txt"]["triggering_libraries"],
+                         ["libSceHttp2.prx", "libcurl.prx"])
+        self.assertEqual(shared["libs/licenses/mbedtls.txt"]["triggering_libraries"],
+                         ["libSceSsl.prx", "libcurl.prx"])
+
+    def test_missing_ffmpeg_notice_manifest_is_visible_in_preview(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            inventory = package_release.native_license_inventory(
+                {"libSceAjm.native.prx"}, "linux", build)
+        ffmpeg = [row for row in inventory if row["destination"].startswith("libs/licenses/ffmpeg/")]
+        self.assertEqual(len(ffmpeg), 2)
+        self.assertTrue(all(row["missing"] for row in ffmpeg))
+        self.assertTrue(all(row["source"].endswith("release-ffmpeg-notices.txt") for row in ffmpeg))
+
+
 if __name__ == "__main__":
     unittest.main()
