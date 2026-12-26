@@ -455,11 +455,10 @@ int APS5_VABI sceKernelProtectDirectMemoryForPID(int64_t offset, size_t len, int
  if (len == 0) return 0;
  const auto first = static_cast<std::uint64_t>(offset);
  if (offset < 0 || ((first | len) & (PS5_PAGE_SIZE - 1)) != 0 || first >= DIRECT_MEMORY_SIZE || len > DIRECT_MEMORY_SIZE - first ||
-     !DirectMemoryAllocated(first, first + len)) {
+     !DirectMemoryAllocated(first, first + len) || !LimitDirectMemoryProtection(offset, len, prot)) {
   *__error_nid_postfix() = EINVAL;
   return SCE_KERNEL_ERROR_EINVAL;
  }
- LimitDirectMemoryProtection(offset, len, prot);
  return 0;
 }
 

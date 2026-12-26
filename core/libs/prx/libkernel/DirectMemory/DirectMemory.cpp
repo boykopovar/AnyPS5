@@ -1787,7 +1787,7 @@ static int MapHeldDirect(GuestAllocations::Mutation& mutation, void** addr, size
     return 0;
 }
 
-int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment, int memoryType) {
+int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment, int memoryType, bool limited) {
     ValidateOutput(addr);
     ValidateAlignment(alignment);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
@@ -1795,10 +1795,10 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
         return SCE_KERNEL_ERROR_EINVAL;
     }
     if ((prot & ~0x3F7) == 0 && (prot & GuestProtCpuExecute) != 0) return SCE_KERNEL_ERROR_EINVAL;
-    if (!DirectMemoryProtectionAllowed(physStart, len, prot)) return SCE_KERNEL_ERROR_EACCES;
     RequireFixedTarget(*addr, len, flags, alignment, prot);
     const DirectMapHold hold(static_cast<std::uint64_t>(physStart), static_cast<std::uint64_t>(physStart) + len);
     if (!hold) return SCE_KERNEL_ERROR_ENOMEM;
+    if (limited && !DirectMemoryProtectionAllowed(physStart, len, prot)) return SCE_KERNEL_ERROR_EACCES;
     auto spares = memoryType == KeepMemoryType ? DirectMemoryBlocks{} : DirectMemoryRetypeSpares();
     GuestAllocations::Mutation mutation;
     const int result = MapHeldDirect(mutation, addr, len, prot, flags, physStart, alignment);
@@ -2501,18 +2501,20 @@ void ForgetDirectMemory(int64_t start, size_t len) {
     ValidatePhysicalRange(first, len);
     SplitPhysicalBlock(first);
     SplitPhysicalBlock(first + len);
+    EraseProtectionLimits(first, first + len);
     g_physBlocks.erase(g_physBlocks.lower_bound(first), g_physBlocks.lower_bound(first + len));
     g_physPages.erase(g_physPages.lower_bound(first), g_physPages.lower_bound(first + len));
-    EraseProtectionLimits(first, first + len);
     ErasePhysMappings(first, first + len);
     Trace("release physical 0x%llx+0x%zx", static_cast<unsigned long long>(first), len);
 }
 
-void LimitDirectMemoryProtection(int64_t start, size_t len, int prot) {
+bool LimitDirectMemoryProtection(int64_t start, size_t len, int prot) {
     const auto first = static_cast<std::uint64_t>(start);
     std::lock_guard lock(g_directLock);
+    if (FirstUnallocatedPage(first, len)) return false;
     EraseProtectionLimits(first, first + len);
     g_protectionLimits.emplace(first, ProtectionLimit{first + len, prot});
+    return true;
 }
 
 bool DirectMemoryProtectionAllowed(int64_t start, size_t len, int prot) {

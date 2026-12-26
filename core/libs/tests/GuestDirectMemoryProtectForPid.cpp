@@ -65,9 +65,13 @@ int main() {
     Require(MapAt(phys, block, ProtReadWrite) == SCE_KERNEL_ERROR_EACCES);
     Require(MapAt(phys, half, ProtReadWrite) == SCE_KERNEL_ERROR_EACCES);
     Require(MapAt(phys + static_cast<int64_t>(half), half, ProtReadWrite) == 0);
+    void* unlimited = nullptr;
+    Require(DoMapDirect(&unlimited, block, ProtReadWrite, 0, phys, 0, KeepMemoryType, false) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(unlimited), block) == 0);
 
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(address), block) == 0);
     Require(sceKernelReleaseDirectMemory(phys, block) == 0);
+    Require(!LimitDirectMemoryProtection(phys, block, ProtRead));
     int64_t again = -1;
     Require(sceKernelAllocateDirectMemory(phys, phys + static_cast<int64_t>(block), block, block, 0, &again) == 0 && again == phys);
     Require(MapAt(phys, block, ProtReadWrite) == 0);
