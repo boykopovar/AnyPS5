@@ -75,6 +75,8 @@ namespace {
 
 Recorder* activeRecorder = nullptr;
 std::atomic<unsigned> writeOnlyHazardRecorders{0};
+std::atomic<std::uint64_t> dispatchArgumentChunkCount{0};
+std::atomic<std::uint64_t> dispatchArgumentSliceCount{0};
 
 bool DrawProfiled() {
     static const bool profiled = std::getenv("APS5_PROFILE_DRAW") != nullptr;
@@ -4625,6 +4627,31 @@ Recorder::UploadSlice Recorder::DrawUpload(std::size_t bytes) {
     }
     drawUploadUsed = offset + bytes;
     return {drawUpload, offset, drawUpload->Bytes().data() + offset};
+}
+
+Recorder::DispatchArgumentSlice Recorder::DispatchArguments(std::size_t bytes) {
+    Require(bytes != 0, "zero-sized dispatch argument slice");
+    ensureOpen();
+    const VkDeviceSize alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 16);
+    auto& ring = open->dispatchArguments;
+    auto& used = open->dispatchArgumentsUsed;
+    auto offset = (used + alignment - 1) & ~(alignment - 1);
+    if (ring == nullptr || offset + bytes > ring->Size()) {
+        constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        const VkMemoryPropertyFlags properties = CheckpointMarkersEnabled() ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        auto chunk = std::make_shared<Buffer>(context, std::max(DispatchArgumentChunk, bytes), usage, properties);
+        Keep(chunk, chunk->Size());
+        ring = std::move(chunk);
+        offset = 0;
+        dispatchArgumentChunkCount.fetch_add(1, std::memory_order_relaxed);
+    }
+    used = offset + bytes;
+    dispatchArgumentSliceCount.fetch_add(1, std::memory_order_relaxed);
+    return {ring, offset, ring->DeviceAddress() + offset};
+}
+
+Recorder::DispatchArgumentStatistics Recorder::DispatchArgumentCounts() {
+    return {dispatchArgumentChunkCount.load(std::memory_order_relaxed), dispatchArgumentSliceCount.load(std::memory_order_relaxed)};
 }
 
 void Recorder::retireUnwrittenSnapshots(const std::array<std::uint64_t, 3>& stamp) {
