@@ -91,7 +91,7 @@ def main():
                                  twins, executable("b.prx", symbol="shared"))
         assert result.returncode == 0, (result.stdout, result.stderr)
         imports = guest_imports(output.read_bytes())
-        assert imports == {"_shared#guest"}, imports
+        assert imports == {"_shared#module1#guest"}, imports
         directory = output.parent / "app0/sce_module"
         assert set(exports((directory / "b.prx.guest.prx").read_bytes())) == {"_shared#guest", "_shared#module1#guest"}
 

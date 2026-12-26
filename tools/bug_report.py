@@ -48,6 +48,9 @@ from performance_compare import unique_json_object
 IPV4_OCTET = r"(?!25[6-9]|2[6-9][0-9]|[3-9][0-9]{2})\d{1,3}"
 IPV4 = re.compile(rf"\b(?:{IPV4_OCTET}\.){{3}}{IPV4_OCTET}\b")
 
+CONTROLLER_SERIAL_NAME = re.compile(r"ANYPS5_PAD_PLAYER_[0-9]+_SERIAL")
+CONTROLLER_SERIAL_LINE = re.compile(r"(Pad: SDL controller [0-9]+ serial: )(?!<unavailable>\r?$)[^\r\n]+", re.MULTILINE)
+
 APPEND_MARKER = re.compile(rb"\[log\] ANYPS5_LOG_FILE: appending to this file, process [0-9]+\n")
 
 
@@ -64,6 +67,7 @@ def short_path(path):
 
 
 def redact(text, *, home, user, host):
+    text = CONTROLLER_SERIAL_LINE.sub(r"\1<serial>", text)
     windows_home = re.match(r"^(?:[a-zA-Z]:[\\/]|\\\\)", home or "") is not None
     if home and len(home) >= 3:
         if windows_home:
@@ -110,13 +114,20 @@ host.txt                  operating system, machine and Python version
 README.txt                this file
 
 Redacted: the home directory (as ~), the user and host names (as <user> and <host>),
-and IPv4 addresses (as <ip>). Nothing else is changed. Check the files before you
-attach the bundle to a public report.
+IPv4 addresses (as <ip>), and controller serials in the settings and the connection
+log (as <serial>). Nothing else is changed. Check the files before you attach the
+bundle to a public report.
 """
 
 
+def redact_setting(name, value, identity):
+    if value and CONTROLLER_SERIAL_NAME.fullmatch(name):
+        return "<serial>"
+    return redact(value, **identity)
+
+
 def settings_text(environ, identity):
-    lines = [f"{name}={redact(value, **identity)}" for name, value in sorted(environ.items()) if name.startswith(("ANYPS5_", "APS5_"))]
+    lines = [f"{name}={redact_setting(name, value, identity)}" for name, value in sorted(environ.items()) if name.startswith(("ANYPS5_", "APS5_"))]
     return "\n".join(lines) + ("\n" if lines else "No ANYPS5_ or APS5_ variables were set.\n")
 
 
