@@ -1,4 +1,6 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/Objects.hpp"
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #ifndef _WIN32
@@ -11,8 +13,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <source_location>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #ifdef _WIN32
@@ -110,12 +114,53 @@ std::vector<unsigned char> Hex(const char* text) {
     return bytes;
 }
 
-void* APS5_VABI HeapAllocate(std::size_t size) { return std::malloc(size == 0 ? 1 : size); }
-void APS5_VABI HeapRelease(void* pointer) { std::free(pointer); }
-void* APS5_VABI HeapCallocate(std::size_t count, std::size_t size) {
-    return std::calloc(count == 0 ? 1 : count, size == 0 ? 1 : size);
+std::mutex g_heapMutex;
+std::unordered_set<void*> g_liveAllocations;
+
+void RecordAllocation(void* pointer) {
+    if (!pointer) return;
+    const std::lock_guard lock(g_heapMutex);
+    Require(g_liveAllocations.insert(pointer).second);
 }
-void* APS5_VABI HeapReallocate(void* pointer, std::size_t size) { return std::realloc(pointer, size == 0 ? 1 : size); }
+
+void RecordRelease(void* pointer) {
+    if (!pointer) return;
+    const std::lock_guard lock(g_heapMutex);
+    Require(g_liveAllocations.erase(pointer) == 1);
+}
+
+std::size_t LiveAllocationCount() {
+    const std::lock_guard lock(g_heapMutex);
+    return g_liveAllocations.size();
+}
+
+void* APS5_VABI HeapAllocate(std::size_t size) {
+    void* pointer = std::malloc(size == 0 ? 1 : size);
+    RecordAllocation(pointer);
+    return pointer;
+}
+
+void APS5_VABI HeapRelease(void* pointer) {
+    RecordRelease(pointer);
+    std::free(pointer);
+}
+
+void* APS5_VABI HeapCallocate(std::size_t count, std::size_t size) {
+    void* pointer = std::calloc(count == 0 ? 1 : count, size == 0 ? 1 : size);
+    RecordAllocation(pointer);
+    return pointer;
+}
+
+void* APS5_VABI HeapReallocate(void* pointer, std::size_t size) {
+    if (pointer) RecordRelease(pointer);
+    void* updated = std::realloc(pointer, size == 0 ? 1 : size);
+    if (updated) {
+        RecordAllocation(updated);
+    } else if (pointer) {
+        RecordAllocation(pointer);
+    }
+    return updated;
+}
 void* APS5_VABI UnexpectedAlign(std::size_t, std::size_t) { std::abort(); }
 void* APS5_VABI UnexpectedRealign(void*, std::size_t, std::size_t) { std::abort(); }
 int APS5_VABI UnexpectedPosixAlign(void**, std::size_t, std::size_t) { std::abort(); }
@@ -364,6 +409,107 @@ int main() {
     LibreSsl3Certificate badKeyCert{};
     badKeyCert.certInfo = &badKeyInfo;
     Rejects([&] { X509_get0_pubkey_nid_postfix(&badKeyCert); });
+
+    const std::size_t baselineAllocations = LiveAllocationCount();
+
+    X509_free_nid_disambig1_nid_postfix(nullptr);
+    X509_INFO_free_nid_disambig1_nid_postfix(nullptr);
+    X509_STORE_free_nid_disambig1_nid_postfix(nullptr);
+    Require(LiveAllocationCount() == baselineAllocations);
+
+    {
+        const unsigned char* cursor = spki.data();
+        auto* nativeKey = d2i_PUBKEY_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(spki.size()));
+        Require(nativeKey != nullptr && nativeKey->type == 408 && nativeKey->references == 1);
+        auto* heapCert = X509_new_nid_postfix();
+        Require(heapCert != nullptr);
+        auto* compatCert = reinterpret_cast<LibreSslX509*>(heapCert);
+        auto* ssl3Cert = reinterpret_cast<LibreSsl3X509*>(heapCert);
+        Require(compatCert->references == 1);
+        Require(X509_set_pubkey_nid_postfix(ssl3Cert, nativeKey) == 1);
+        Require(nativeKey->references == 2);
+        Require(X509_up_ref_nid_postfix(ssl3Cert) == 1);
+        Require(compatCert->references == 2);
+        X509_free_nid_disambig1_nid_postfix(compatCert);
+        Require(compatCert->references == 1 && nativeKey->references == 2);
+        X509_free_nid_disambig1_nid_postfix(compatCert);
+        Require(nativeKey->references == 1);
+        EVP_PKEY_free_nid_disambig1_nid_postfix(nativeKey);
+        Require(LiveAllocationCount() == baselineAllocations);
+    }
+
+    {
+        auto* heapCert = X509_new_nid_postfix();
+        Require(heapCert != nullptr && heapCert->certInfo != nullptr);
+        auto* heapPubkey = heapCert->certInfo->key;
+        Require(heapPubkey != nullptr && heapPubkey->algor != nullptr && heapPubkey->publicKey != nullptr && heapPubkey->pkey == nullptr);
+        auto* heapAlgor = heapPubkey->algor;
+        auto* heapPoint = heapPubkey->publicKey;
+        const auto* undefinedObject = LibreSsl3::ObjectByNid(0);
+        Require(undefinedObject != nullptr && heapAlgor->algorithm == undefinedObject && heapAlgor->parameter == nullptr);
+        Require(heapPoint->length == 0 && heapPoint->type == 3 && heapPoint->data == nullptr && heapPoint->flags == 0);
+        auto* heapParam = static_cast<LibreSsl3Asn1Type*>(calloc_nid_postfix(1, sizeof(LibreSsl3Asn1Type)));
+        auto* heapPointBytes = static_cast<unsigned char*>(malloc_nid_postfix(point.size()));
+        Require(heapParam != nullptr && heapPointBytes != nullptr);
+        std::memcpy(heapPointBytes, point.data(), point.size());
+        heapParam->type = 6;
+        heapParam->value = &curveObject;
+        heapAlgor->algorithm = &ecObject;
+        heapAlgor->parameter = heapParam;
+        heapPoint->length = static_cast<int>(point.size());
+        heapPoint->data = heapPointBytes;
+        auto* cached = static_cast<LibreSsl3EvpPkey*>(X509_get0_pubkey_nid_postfix(heapCert));
+        Require(cached != nullptr && cached->type == 408 && cached->references == 1 && heapPubkey->pkey == cached);
+        X509_free_nid_disambig1_nid_postfix(reinterpret_cast<LibreSslX509*>(heapCert));
+        Require(LiveAllocationCount() == baselineAllocations);
+    }
+
+    {
+        const unsigned char* cursor = spki.data();
+        auto* nativeKey = d2i_PUBKEY_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(spki.size()));
+        Require(nativeKey != nullptr && nativeKey->references == 1);
+        auto* heapCert = X509_new_nid_postfix();
+        Require(heapCert != nullptr);
+        Require(X509_set_pubkey_nid_postfix(reinterpret_cast<LibreSsl3X509*>(heapCert), nativeKey) == 1);
+        Require(nativeKey->references == 2);
+        auto* x509Info = static_cast<LibreSslX509Info*>(calloc_nid_postfix(1, sizeof(LibreSslX509Info)));
+        auto* encrypted = static_cast<char*>(calloc_nid_postfix(1, 8));
+        Require(x509Info != nullptr && encrypted != nullptr);
+        x509Info->certificate = reinterpret_cast<LibreSslX509*>(heapCert);
+        x509Info->encryptedData = encrypted;
+        x509Info->references = 2;
+        X509_INFO_free_nid_disambig1_nid_postfix(x509Info);
+        Require(x509Info->references == 1 && nativeKey->references == 2);
+        X509_INFO_free_nid_disambig1_nid_postfix(x509Info);
+        Require(nativeKey->references == 1);
+        EVP_PKEY_free_nid_disambig1_nid_postfix(nativeKey);
+        Require(LiveAllocationCount() == baselineAllocations);
+    }
+
+    {
+        const unsigned char* cursor = spki.data();
+        auto* nativeKey = d2i_PUBKEY_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(spki.size()));
+        Require(nativeKey != nullptr && nativeKey->references == 1);
+        auto* heapCert = X509_new_nid_postfix();
+        Require(heapCert != nullptr);
+        auto* compatCert = reinterpret_cast<LibreSslX509*>(heapCert);
+        Require(X509_set_pubkey_nid_postfix(reinterpret_cast<LibreSsl3X509*>(heapCert), nativeKey) == 1);
+        Require(nativeKey->references == 2);
+        auto* store = X509_STORE_new_nid_postfix();
+        Require(store != nullptr && store->references == 1);
+        Require(X509_STORE_add_cert_nid_postfix(store, compatCert) == 1);
+        Require(compatCert->references == 2);
+        X509_free_nid_disambig1_nid_postfix(compatCert);
+        Require(compatCert->references == 1 && nativeKey->references == 2);
+        Require(X509_STORE_up_ref_nid_postfix(store) == 1);
+        Require(store->references == 2);
+        X509_STORE_free_nid_disambig1_nid_postfix(store);
+        Require(store->references == 1 && compatCert->references == 1 && nativeKey->references == 2);
+        X509_STORE_free_nid_disambig1_nid_postfix(store);
+        Require(nativeKey->references == 1);
+        EVP_PKEY_free_nid_disambig1_nid_postfix(nativeKey);
+        Require(LiveAllocationCount() == baselineAllocations);
+    }
 
     std::puts("libSceLibreSsl3 X509_get0_pubkey tests passed");
 }

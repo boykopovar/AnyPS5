@@ -361,11 +361,14 @@ LibreSsl3SslSession* APS5_VABI SSL_get1_session_nid_disambig1_nid_postfix(LibreS
 LibreSsl3X509* APS5_VABI SSL_get_peer_certificate_nid_disambig1_nid_postfix(const LibreSsl3Ssl* ssl);
 std::size_t APS5_VABI SSL_get_client_random_nid_postfix(const LibreSsl3Ssl* ssl, unsigned char* out, std::size_t maxOut);
 int APS5_VABI SSL_up_ref_nid_postfix(LibreSslSsl* ssl);
+void APS5_VABI X509_INFO_free_nid_disambig1_nid_postfix(LibreSslX509Info* info);
 int APS5_VABI X509_PUBKEY_get0_param_nid_postfix(void** publicKeyAlgorithm, const unsigned char** publicKey, int* publicKeyLength, void** algorithm, const void* pub);
 void APS5_VABI X509_STORE_CTX_free_nid_postfix(LibreSslX509StoreContext* context);
 int APS5_VABI X509_STORE_CTX_init_nid_postfix(LibreSslX509StoreContext* context, LibreSslX509Store* store, LibreSsl3X509* leaf, LibreSslStack* untrusted);
 LibreSslX509StoreContext* APS5_VABI X509_STORE_CTX_new_nid_postfix(void);
+void APS5_VABI X509_STORE_free_nid_disambig1_nid_postfix(LibreSslX509Store* store);
 int APS5_VABI X509_STORE_up_ref_nid_postfix(LibreSslX509Store* store);
+void APS5_VABI X509_free_nid_disambig1_nid_postfix(LibreSslX509* certificate);
 const LibreSsl3Stack* APS5_VABI X509_get0_extensions_nid_postfix(const LibreSsl3ExtensionsX509* certificate);
 const void* APS5_VABI X509_get0_notAfter_nid_postfix(const LibreSsl3ValidityX509* certificate);
 const void* APS5_VABI X509_get0_notBefore_nid_postfix(const LibreSsl3ValidityX509* certificate);

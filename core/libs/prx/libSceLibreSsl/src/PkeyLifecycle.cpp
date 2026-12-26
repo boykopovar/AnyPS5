@@ -1,6 +1,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -12,6 +13,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "PkeyEc.hpp"
 
 namespace {
 struct Pkey {
@@ -96,6 +98,27 @@ void FreeKey(Pkey& pkey) {
         NotImplemented_nid_no_patch("EVP_PKEY_free_it of a key with an unknown algorithm method");
     }
 }
+
+}
+
+namespace LibreSsl {
+
+bool PkeyAssignEcKey_nid_no_patch(void* value, EcKey* key) {
+    if (!value) throw std::invalid_argument(std::string(__func__) + ": null key");
+    auto& pkey = *static_cast<Pkey*>(value);
+    if (key && pkey.key == key && std::atomic_ref<std::int32_t>(key->references).load() == 1)
+        throw std::invalid_argument(std::string(__func__) + ": the key holds the only reference to this EC_KEY object");
+    if (pkey.key) FreeKey(pkey);
+    if (pkey.engine) NotImplemented_nid_no_patch("EVP_PKEY_assign_EC_KEY of a key with an ENGINE");
+    if (pkey.ameth && pkey.ameth != &RsaMethod)
+        NotImplemented_nid_no_patch("EVP_PKEY_assign_EC_KEY of a key with an unknown algorithm method");
+    pkey.ameth = nullptr;
+    pkey.type = PkeyEc;
+    pkey.saveType = PkeyEc;
+    pkey.key = key;
+    return key != nullptr;
+}
+
 }
 
 extern "C" {
@@ -183,6 +206,7 @@ int APS5_VABI EVP_PKEY_copy_parameters_nid_postfix(void* to, const void* from) {
         LibreSslPutError_nid_no_patch(LibraryEvp, FunctionUnknown, ReasonDifferentKeyTypes);
         return 0;
     }
+    if (IsLocalEcKey(source)) NotImplemented_nid_no_patch("EVP_PKEY_copy_parameters of an EC key");
     if (!source.ameth || source.ameth == &RsaMethod) return 0;
     const Asn1Method method = ReadAsn1Method(source.ameth, __func__);
     if (method.parameterMissing && method.parameterMissing(from)) {
