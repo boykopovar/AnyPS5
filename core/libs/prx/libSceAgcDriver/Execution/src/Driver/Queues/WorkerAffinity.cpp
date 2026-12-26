@@ -304,14 +304,30 @@ void Reserve(std::size_t slot, const char* role, std::optional<unsigned> logical
     }
     pipelineCpus = WorkerAffinityMask() != 0 ? std::vector<std::uint32_t>{} : CpuTopology::PipelineCacheSet(sets, held);
     static const bool workersOnCommitterCore = std::getenv("APS5_NO_WORKERS_ON_COMMITTER_CORE") == nullptr;
+    static const bool workersOnGraphicsSibling = std::getenv("APS5_NO_WORKERS_ON_GRAPHICS_QUEUE_SIBLING") == nullptr;
     const char* workerPlace = "other CPUs of the reserved cores' last-level cache";
-    if (pipelineCpus.empty() && WorkerAffinityMask() == 0 && workersOnCommitterCore && reservations[CommitterSlot].has_value()) {
-        workerPlace = "unreserved CPUs and the draw committer's core";
-        const auto& committer = reservations[CommitterSlot]->set;
-        pipelineCpus = reservation->others;
-        for (const auto& set : sets) {
-            if (set.group == committer.group && set.core == committer.core) pipelineCpus.push_back(set.id);
+    if (pipelineCpus.empty() && WorkerAffinityMask() == 0) {
+        bool shared = false;
+        std::vector<std::uint32_t> allowed;
+        if (workersOnCommitterCore && reservations[CommitterSlot].has_value()) {
+            workerPlace = "unreserved CPUs and the draw committer's core";
+            const auto& committer = reservations[CommitterSlot]->set;
+            allowed = reservation->others;
+            for (const auto& set : sets) {
+                if (set.group == committer.group && set.core == committer.core) allowed.push_back(set.id);
+            }
+            shared = true;
         }
+        if (workersOnGraphicsSibling && reservations[GraphicsQueueSlot].has_value()) {
+            workerPlace = shared ? "unreserved CPUs, the draw committer's core and the graphics queue worker's sibling" : "unreserved CPUs and the graphics queue worker's sibling";
+            if (!shared) allowed = reservation->others;
+            const auto& graphics = reservations[GraphicsQueueSlot]->set;
+            for (const auto& set : sets) {
+                if (set.group == graphics.group && set.core == graphics.core && set.id != graphics.id) allowed.push_back(set.id);
+            }
+            shared = true;
+        }
+        if (shared) pipelineCpus = std::move(allowed);
     }
     if (!pipelineCpus.empty()) {
         std::size_t kept = 0;

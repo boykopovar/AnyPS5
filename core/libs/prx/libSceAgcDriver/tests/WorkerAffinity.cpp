@@ -130,6 +130,7 @@ int main(int argc, char** argv) {
     ClearVariable("APS5_NO_FINISHER_CORE");
     ClearVariable("APS5_NO_GRAPHICS_QUEUE_CORE");
     ClearVariable("APS5_NO_WORKERS_ON_COMMITTER_CORE");
+    ClearVariable("APS5_NO_WORKERS_ON_GRAPHICS_QUEUE_SIBLING");
     ClearVariable("APS5_WORKER_AFFINITY_MASK");
     SetVariable("APS5_NO_WORKER_AFFINITY", "1");
     const bool graphicsFirst = argc > 1 && std::strcmp(argv[1], "--graphics-first") == 0;
@@ -268,6 +269,14 @@ int main(int argc, char** argv) {
             Require(!onCoreOf(graphicsFinal, *committerCore), "the graphics queue worker kept the committer's physical core");
             Require(!onCoreOf(graphicsFinal, *finisherCore), "the graphics queue worker kept the finisher's physical core");
             Require(!onCoreOf(afterGraphics, *graphicsCore), "another thread of the process kept a processor of the graphics queue worker's core");
+            const bool siblingOpen = std::getenv("APS5_NO_WORKERS_ON_GRAPHICS_QUEUE_SIBLING") == nullptr;
+            const bool pipelineCacheSibling = !CpuTopology::PipelineCacheSet(sets, {*committerCore, *finisherCore, *graphicsCore}, std::nullopt).empty();
+            for (const auto& set : sets) {
+                if (set.group != graphicsCore->group || set.core != graphicsCore->core || set.id == graphicsCore->id) continue;
+                if (pipelineCacheSibling) continue;
+                if (siblingOpen) Require(Contains(worker, static_cast<int>(set.id)), "a queue worker may not run on the graphics queue worker's sibling processor");
+                else Require(!Contains(worker, static_cast<int>(set.id)), "APS5_NO_WORKERS_ON_GRAPHICS_QUEUE_SIBLING left a queue worker on the graphics queue worker's sibling processor");
+            }
         }
 #else
     const auto second = CpuTopology::ChooseReservedCore(sets, {expected->chosen}, std::nullopt);
@@ -286,7 +295,16 @@ int main(int argc, char** argv) {
             Require(!Contains(afterGraphics, graphicsChosen), "the graphics queue worker reserved no core: another thread of the process kept its processor");
             Require(Contains(graphics, graphicsChosen), "the graphics queue worker was not allowed its reserved processor");
             Require(Contains(graphicsFinal, graphicsChosen) && !Contains(graphicsFinal, chosen) && !Contains(graphicsFinal, finisherChosen), "a later reservation left the graphics queue worker without its own reserved processor alone");
-            std::printf("graphics queue worker reserved %d, allowed %zu\n", graphicsChosen, graphicsFinal.size());
+            Require(!Contains(worker, graphicsChosen), "a queue worker may run on the processor the graphics queue worker reserved");
+            const bool siblingOpen = std::getenv("APS5_NO_WORKERS_ON_GRAPHICS_QUEUE_SIBLING") == nullptr;
+            const bool pipelineCacheSibling = !CpuTopology::PipelineCacheSet(sets, {expected->chosen, second->chosen, third->chosen}).empty();
+            for (const auto& set : sets) {
+                if (set.group != third->chosen.group || set.core != third->chosen.core || set.id == third->chosen.id) continue;
+                if (pipelineCacheSibling) continue;
+                if (siblingOpen) Require(Contains(worker, static_cast<int>(set.id)), "a queue worker may not run on the graphics queue worker's sibling processor");
+                else Require(!Contains(worker, static_cast<int>(set.id)), "APS5_NO_WORKERS_ON_GRAPHICS_QUEUE_SIBLING left a queue worker on the graphics queue worker's sibling processor");
+            }
+            std::printf("graphics queue worker reserved %d, allowed %zu; queue worker allowed %zu\n", graphicsChosen, graphicsFinal.size(), worker.size());
         }
 #endif
         Require(!Contains(afterFinisher, finisherChosen), "the finisher reserved no core: another thread of the process kept its processor");
