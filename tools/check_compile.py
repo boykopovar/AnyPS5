@@ -18,8 +18,10 @@ CPP =(".cpp", ".cc", ".cxx", ".c")
 HEADERS = (".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp", ".tpp")
 DROP = ("-c", "-MD", "-MMD", "--write-dependencies", "--write-user-dependencies",
         "-MP", "-fsyntax-only", "-fno-syntax-only", "-save-temps", "--save-temps",
-        "-save-temps=cwd", "-save-temps=obj", "--save-temps=cwd", "--save-temps=obj")
-DROP_WITH_VALUE = ("-o", "--output", "-MT", "-MF", "-MQ", "-MJ", "-serialize-diagnostics", "--serialize-diagnostics")
+        "-save-temps=cwd", "-save-temps=obj", "--save-temps=cwd", "--save-temps=obj",
+        "-fstack-usage", "-fcallgraph-info")
+DROP_WITH_VALUE = ("-o", "--output", "-MT", "-MF", "-MQ", "-MJ", "-aux-info",
+                   "-serialize-diagnostics", "--serialize-diagnostics")
 PREPROCESSING = ("-E", "--preprocess", "-M", "--dependencies", "-MM", "--user-dependencies",
                  "-MG", "--print-missing-file-dependencies", "-P", "--no-line-commands",
                  "-C", "-CC", "-dM", "-dD", "-dI")
@@ -544,7 +546,8 @@ def syntax_arguments(arguments, directory, source):
             raise ValueError(f"missing operand for {argument}")
         if not positional and (argument in (*DROP, *PREPROCESSING)
                                or is_joined_output_option(argument, clang=clang)
-                               or argument.startswith(("--output=", "-MT", "-MF", "-MQ", "-MJ"))):
+                               or argument.startswith(("--output=", "-aux-info=", "-fcallgraph-info=",
+                                                       "-MT", "-MF", "-MQ", "-MJ"))):
             index += 1
             continue
         if not positional and argument in ("-fdiagnostics-format=json-file", "-fdiagnostics-format=sarif-file"):
