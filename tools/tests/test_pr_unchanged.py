@@ -183,6 +183,46 @@ class MainTests(unittest.TestCase):
         self.assertEqual(api.calls, [])
         self.assertIn("would comment on #7", out)
 
+    def test_a_comment_stored_before_a_lost_response_is_not_posted_twice(self):
+        api = Api([node()])
+        posts = []
+        stored = False
+
+        def flaky(*args, **kwargs):
+            nonlocal stored
+            if args[:3] == ("api", "-X", "POST"):
+                posts.append(kwargs.get("attempts"))
+                stored = True
+                raise pr_unchanged.subprocess.CalledProcessError(1, "gh", stderr="connection reset")
+            if args[:2] == ("api", "--paginate") and "/comments" in args[2]:
+                return "1" if stored else "0"
+            return api(*args)
+
+        code, out, err = self.run_main(flaky)
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(posts, [1])
+        self.assertIn("commented on #7", out)
+
+        code, _, _ = self.run_main(flaky)
+        self.assertEqual(code, 0)
+        self.assertEqual(posts, [1])
+
+    def test_a_failed_comment_and_marker_lookup_report_both_errors(self):
+        api = Api([node()])
+
+        def failing(*args, **kwargs):
+            if args[:3] == ("api", "-X", "POST"):
+                raise pr_unchanged.subprocess.CalledProcessError(1, "gh", stderr="POST connection reset")
+            if args[:2] == ("api", "--paginate") and "/comments" in args[2]:
+                raise pr_unchanged.subprocess.CalledProcessError(1, "gh", stderr="GET unavailable")
+            return api(*args)
+
+        code, _, err = self.run_main(failing)
+        self.assertEqual(code, "1 pull requests not checked: #7")
+        self.assertIn("POST connection reset", err)
+        self.assertIn("GET unavailable", err)
+
     def test_a_failed_comment_is_retried_on_the_next_run(self):
         api = Api([node()])
         real = api.__call__

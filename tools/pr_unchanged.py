@@ -158,7 +158,9 @@ def post_comment(repo, number, body):
             if commented(repo, number):
                 return
         except (subprocess.CalledProcessError, ValueError, KeyError, TypeError) as check_error:
-            raise ValueError(f"comment POST failed and its marker could not be checked: {check_error}") from error
+            post_error = (error.stderr or str(error)).strip()
+            check_error_text = (check_error.stderr or str(check_error)).strip()
+            raise ValueError(f"comment POST failed ({post_error}); marker lookup failed ({check_error_text})") from error
         raise
 
 
