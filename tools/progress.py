@@ -1613,6 +1613,54 @@ def gfx1013_comparison_values(snapshot):
     )
 
 
+def gfx1013_form_entries(snapshot):
+    source = snapshot.get("shader_source")
+    profiles = source.get("profiles") if isinstance(source, dict) else None
+    profile = profiles.get("gfx1013") if isinstance(profiles, dict) else None
+    forms = profile.get("forms") if isinstance(profile, dict) else None
+    if not isinstance(forms, list):
+        return None
+    result = {}
+    for item in forms:
+        if not isinstance(item, dict) or not all(isinstance(item.get(key), str) for key in ("encoding", "form")):
+            return None
+        if type(item.get("total")) is not int or item["total"] < 0:
+            return None
+        key = item["encoding"], item["form"]
+        if key in result:
+            return None
+        states = {}
+        for state in ("missing", "untranslated"):
+            names = item.get(state)
+            if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
+                return None
+            states[state] = set(names)
+        result[key] = {"total": item["total"], **states}
+    return result
+
+
+def gfx1013_form_changes(base, head):
+    before, after = gfx1013_form_entries(base), gfx1013_form_entries(head)
+    if before is None or after is None:
+        return []
+    rows = []
+    for encoding, form in sorted(before.keys() - after.keys()):
+        rows.append(("Form removed", encoding, form, str(before[encoding, form]["total"])))
+    for encoding, form in sorted(after.keys() - before.keys()):
+        rows.append(("Form added", encoding, form, str(after[encoding, form]["total"])))
+    for key in sorted(before.keys() & after.keys()):
+        encoding, form = key
+        old, new = before[key], after[key]
+        if old["total"] != new["total"]:
+            rows.append(("Form total changed", encoding, form, f'{old["total"]} → {new["total"]}'))
+        for state, label in (("missing", "not decoded"), ("untranslated", "without translator")):
+            for name in sorted(new[state] - old[state]):
+                rows.append((f"Newly listed as {label}", encoding, form, name))
+            for name in sorted(old[state] - new[state]):
+                rows.append((f"No longer listed as {label}", encoding, form, name))
+    return sorted(rows, key=lambda row: tuple(part.casefold() for part in row[1:]) + (row[0].casefold(),))
+
+
 def report(base, head):
     lines = compare("System libraries", "Library", "functions", base["libraries"], head["libraries"])
     lines += library_report(base["libraries"], head["libraries"])
@@ -1622,6 +1670,12 @@ def report(base, head):
         measures = ("Instruction forms decoded", "Instruction forms with a translator case", "DPP forms decoded")
         lines += ["#### gfx1013 reference shader forms", "", "| Measure | Before | After |", "| - | - | - |"]
         lines += [f"| {measure} | {previous} | {current} |" for measure, previous, current in zip(measures, before, after)]
+        lines.append("")
+    form_changes = gfx1013_form_changes(base, head)
+    if form_changes:
+        lines += ["#### gfx1013 form inventory and status changes", "",
+                  "| Change | Encoding | Form | Entry |", "| - | - | - | - |"]
+        lines += [f"| {change} | {encoding} | {form} | `{entry}` |" for change, encoding, form, entry in form_changes]
         lines.append("")
     return "\n".join(lines)
 
