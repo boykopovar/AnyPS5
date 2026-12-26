@@ -1,5 +1,6 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -8,6 +9,13 @@
 #include <limits>
 #include <source_location>
 #include <stdexcept>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include <utility>
 #include <vector>
 
@@ -17,6 +25,73 @@ void Require(bool condition, std::source_location location = std::source_locatio
     if (condition) return;
     std::fprintf(stderr, "libwebrtc VideoFrame::Builder check failed at line %u\n", location.line());
     std::abort();
+}
+
+enum class Access { ReadWrite, ReadOnly, None };
+
+struct GuardedPages {
+    std::size_t pageSize = 0;
+    std::size_t size = 0;
+    unsigned char* base = nullptr;
+
+    explicit GuardedPages(std::size_t bytes = 1) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        size = (bytes + pageSize - 1) / pageSize * pageSize;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+#else
+        pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        size = (bytes + pageSize - 1) / pageSize * pageSize;
+        void* mapped = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        base = mapped == MAP_FAILED ? nullptr : static_cast<unsigned char*>(mapped);
+#endif
+        Require(base != nullptr);
+    }
+
+    ~GuardedPages() {
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, size);
+#endif
+    }
+
+    GuardedPages(const GuardedPages&) = delete;
+    GuardedPages& operator=(const GuardedPages&) = delete;
+
+    template<typename T> T* As(std::size_t offset = 0) const { return reinterpret_cast<T*>(base + offset); }
+
+    void Protect(Access access, std::size_t offset = 0) const {
+#ifdef _WIN32
+        DWORD previous = 0;
+        const DWORD mode = access == Access::ReadWrite ? PAGE_READWRITE : access == Access::ReadOnly ? PAGE_READONLY : PAGE_NOACCESS;
+        Require(VirtualProtect(base + offset, size - offset, mode, &previous) != 0);
+#else
+        const int mode = access == Access::ReadWrite ? PROT_READ | PROT_WRITE : access == Access::ReadOnly ? PROT_READ : PROT_NONE;
+        Require(mprotect(base + offset, size - offset, mode) == 0);
+#endif
+    }
+};
+
+template<typename TAction> bool ThrowsInvalidArgument(TAction action) {
+    try {
+        action();
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
+template<typename TAction> bool Faults(TAction action, const char* function) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 WebRtcVideoFrameBuilder Filled() {
@@ -335,14 +410,73 @@ void TestRenderTimeMs() {
 }
 
 void TestNullBuilderThrows() {
-    try {
-        _ZN6webrtc10VideoFrame7Builder6set_idEt_nid_postfix(nullptr, 1);
-    } catch (const std::invalid_argument&) {
-        return;
-    }
-    Require(false);
+    errno = 71;
+    Require(Faults([] { _ZN6webrtc10VideoFrame7Builder16set_timestamp_msEl_nid_postfix(nullptr, 1); }, "set_timestamp_ms"));
+    Require(Faults([] { _ZN6webrtc10VideoFrame7Builder17set_timestamp_rtpEj_nid_postfix(nullptr, 1); }, "set_timestamp_rtp"));
+    Require(Faults([] { _ZN6webrtc10VideoFrame7Builder15set_ntp_time_msEl_nid_postfix(nullptr, 1); }, "set_ntp_time_ms"));
+    Require(Faults([] { _ZN6webrtc10VideoFrame7Builder6set_idEt_nid_postfix(nullptr, 1); }, "set_id"));
+    Require(errno == 71);
 }
 
+}
+
+void TestInaccessibleGuestPointersThrow() {
+    g_refVtable[0] = reinterpret_cast<const void*>(RefAddRef);
+    g_refVtable[1] = reinterpret_cast<const void*>(RefRelease);
+    GuardedPages hidden(sizeof(WebRtcVideoFrame));
+    hidden.Protect(Access::None);
+    auto* hiddenBuilder = hidden.As<WebRtcVideoFrameBuilder>();
+    RefBuffer buffer {g_refVtable};
+    void* reference = &buffer;
+    void* result = nullptr;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7BuilderC1Ev_nid_postfix(hiddenBuilder); }));
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7BuilderD1Ev_nid_postfix(hiddenBuilder); }));
+    Require(Faults([&] { _ZN6webrtc10VideoFrame7Builder16set_timestamp_msEl_nid_postfix(hiddenBuilder, 1); }, "set_timestamp_ms"));
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7Builder22set_video_frame_bufferERKNS_13scoped_refptrINS_16VideoFrameBufferEEE_nid_postfix(hiddenBuilder, &reference); }));
+    Require(ThrowsInvalidArgument([&] { _ZNK6webrtc10VideoFrame18video_frame_bufferEv_nid_postfix(&result, hidden.As<WebRtcVideoFrame>()); }));
+    Require(ThrowsInvalidArgument([&] { _ZNK6webrtc10VideoFrame14render_time_msEv_nid_postfix(hidden.As<WebRtcVideoFrame>()); }));
+
+    GuardedPages readOnly(sizeof(WebRtcVideoFrameBuilder));
+    auto* constant = readOnly.As<WebRtcVideoFrameBuilder>();
+    _ZN6webrtc10VideoFrame7BuilderC1Ev_nid_postfix(constant);
+    readOnly.Protect(Access::ReadOnly);
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7BuilderC1Ev_nid_postfix(constant); }));
+    errno = 71;
+    Require(Faults([&] { _ZN6webrtc10VideoFrame7Builder16set_timestamp_msEl_nid_postfix(constant, 1); }, "set_timestamp_ms"));
+    Require(Faults([&] { _ZN6webrtc10VideoFrame7Builder17set_timestamp_rtpEj_nid_postfix(constant, 1); }, "set_timestamp_rtp"));
+    Require(Faults([&] { _ZN6webrtc10VideoFrame7Builder15set_ntp_time_msEl_nid_postfix(constant, 1); }, "set_ntp_time_ms"));
+    Require(Faults([&] { _ZN6webrtc10VideoFrame7Builder6set_idEt_nid_postfix(constant, 1); }, "set_id"));
+    Require(errno == 71);
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7Builder22set_video_frame_bufferERKNS_13scoped_refptrINS_16VideoFrameBufferEEE_nid_postfix(constant, &reference); }));
+    Require(constant->id == 0 && constant->timestampUs == 0 && constant->videoFrameBuffer == nullptr);
+
+    WebRtcVideoFrameBuilder builder = Filled();
+    _ZN6webrtc10VideoFrame7BuilderC1Ev_nid_postfix(&builder);
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7Builder22set_video_frame_bufferERKNS_13scoped_refptrINS_16VideoFrameBufferEEE_nid_postfix(&builder, hidden.As<void* const>()); }));
+    WebRtcVideoFrame frame;
+    std::memset(&frame, 0, sizeof(frame));
+    frame.videoFrameBuffer = &buffer;
+    GuardedPages readOnlyResult;
+    readOnlyResult.Protect(Access::ReadOnly);
+    Require(ThrowsInvalidArgument([&] { _ZNK6webrtc10VideoFrame18video_frame_bufferEv_nid_postfix(readOnlyResult.As<void*>(), &frame); }));
+    Require(buffer.addRefs == 0 && buffer.releases == 0 && builder.videoFrameBuffer == nullptr);
+}
+
+void TestBuildRejectsAnInaccessibleResultBeforeTakingReferences() {
+    g_refVtable[0] = reinterpret_cast<const void*>(RefAddRef);
+    g_refVtable[1] = reinterpret_cast<const void*>(RefRelease);
+    RefBuffer buffer{g_refVtable};
+    WebRtcRtpPacketInfosData packetInfos{5, nullptr, nullptr, nullptr};
+    WebRtcVideoFrameBuilder builder = BuilderWithEveryField(buffer, &packetInfos);
+    GuardedPages readOnly(sizeof(WebRtcVideoFrame));
+    readOnly.Protect(Access::ReadOnly);
+    GuardedPages hidden(sizeof(WebRtcVideoFrame));
+    hidden.Protect(Access::None);
+    errno = 71;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7Builder5buildEv_nid_postfix(readOnly.As<WebRtcVideoFrame>(), &builder); }));
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7Builder5buildEv_nid_postfix(hidden.As<WebRtcVideoFrame>(), &builder); }));
+    Require(errno == 71);
+    Require(buffer.addRefs == 0 && buffer.releases == 0 && packetInfos.refCount.load() == 5);
 }
 
 int main() {
@@ -363,5 +497,7 @@ int main() {
     TestNullDestructorThrows();
     TestRenderTimeMs();
     TestNullBuilderThrows();
+    TestInaccessibleGuestPointersThrow();
+    TestBuildRejectsAnInaccessibleResultBeforeTakingReferences();
     return 0;
 }

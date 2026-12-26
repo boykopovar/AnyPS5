@@ -440,12 +440,6 @@ bool isScalarLoad(RdnaOpcode op) {
     }
 }
 
-bool onlyWritesLinkRegister(const RdnaInstruction& instruction, std::uint32_t linkRegister) {
-    const bool overwrites = instruction.family == RdnaInstructionFamily::SOP2 || instruction.op == RdnaOpcode::SMovB32 || instruction.op == RdnaOpcode::SMovB64 ||
-        (instruction.family == RdnaInstructionFamily::SMEM && isScalarLoad(instruction.op));
-    return overwrites && !readsLinkRegister(instruction, linkRegister);
-}
-
 bool isFetchCallPrefixOpcode(const RdnaInstruction& instruction) {
     return IsScalarAluOpcode(instruction.op) || instruction.op == RdnaOpcode::SNop || instruction.op == RdnaOpcode::SWaitcnt ||
         instruction.op == RdnaOpcode::SWaitcntDepctr || instruction.op == RdnaOpcode::SWaitIdle || instruction.op == RdnaOpcode::SIcacheInv ||
@@ -2227,7 +2221,7 @@ std::string splitRegisterName(std::uint32_t reg) {
     }
 }
 
-std::optional<std::uint32_t> calleeRegisterReadAfterCall(const RdnaProgram& program, std::uint32_t callIndex, const SplitRegisters& written, std::uint32_t waveSize) {
+std::vector<SplitRegisters> splitLiveIn(const RdnaProgram& program, std::uint32_t waveSize, std::span<const std::uint32_t> sccReaders = {}) {
     const auto size = static_cast<std::uint32_t>(program.instructions.size());
     std::vector<SplitRegisters> reads(size), kills(size), live(size);
     std::vector<std::array<std::uint32_t, 2>> next(size, {size, size});
@@ -2235,6 +2229,7 @@ std::optional<std::uint32_t> calleeRegisterReadAfterCall(const RdnaProgram& prog
         const auto& instruction = program.instructions[index];
         reads[index] = splitReads(instruction, waveSize);
         kills[index] = splitKills(instruction, waveSize);
+        if (std::find(sccReaders.begin(), sccReaders.end(), index) != sccReaders.end()) reads[index][SplitScc] = true;
         if (instruction.op == RdnaOpcode::SEndpgm || instruction.op == RdnaOpcode::SCodeEnd) continue;
         if (IsDirectBranchOpcode(instruction.op)) {
             const auto target = instructionIndexOfProgramCounter(program, instruction.branchTarget);
@@ -2259,6 +2254,12 @@ std::optional<std::uint32_t> calleeRegisterReadAfterCall(const RdnaProgram& prog
             }
         }
     }
+    return live;
+}
+
+std::optional<std::uint32_t> calleeRegisterReadAfterCall(const RdnaProgram& program, std::uint32_t callIndex, const SplitRegisters& written, std::uint32_t waveSize) {
+    const auto size = static_cast<std::uint32_t>(program.instructions.size());
+    const auto live = splitLiveIn(program, waveSize);
     if (callIndex + 1u >= size) return std::nullopt;
     const auto clobbered = live[callIndex + 1u] & written;
     for (std::uint32_t reg = 0; reg < clobbered.size(); ++reg) {
@@ -2581,18 +2582,33 @@ void leaveBeforeCallees(std::vector<std::uint32_t>& code, std::uint32_t linkedWo
 
 }
 
-SplitTableCallPrograms BuildTableCallContinuation(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, const TableCallContinuation& continuation) {
+namespace {
+
+SplitTableCallProgram continuationProgram(std::vector<std::uint32_t> code, const TableCallContinuationFrame& frame, std::uint64_t selected, std::initializer_list<SplitStateAbi::Point> points, std::span<const std::uint32_t> assumed = {}) {
+    const std::vector<SplitStateAbi::Point> stored(points);
+    return {std::move(code), SplitStateAbi::Encode({stored, frame.continuation.registers, frame.slots, frame.call.targetRegister, selected, assumed})};
+}
+
+}
+
+TableCallContinuationFrame PrepareTableCallContinuation(const RdnaProgram& program, const TableCall& call, const TableCallContinuation& continuation) {
     using SplitStateAbi::Action;
     using SplitStateAbi::Area;
     const auto callIndex = instructionIndexOfProgramCounter(program, continuation.callProgramCounter);
     const auto headerIndex = instructionIndexOfProgramCounter(program, continuation.headerProgramCounter);
     const auto replayIndex = instructionIndexOfProgramCounter(program, continuation.replayProgramCounter);
     if (callIndex == InvalidControlFlowId || headerIndex == InvalidControlFlowId || replayIndex == InvalidControlFlowId || headerIndex < 2u || replayIndex < headerIndex || replayIndex > callIndex || callIndex + 1u >= program.instructions.size()) throw std::logic_error("table call continuation does not match its program");
+    TableCallContinuationFrame frame;
+    frame.programWords.assign(program.code.begin(), program.code.end());
+    frame.program = {frame.programWords, program.instructions};
+    frame.call = call;
+    frame.continuation = continuation;
     const auto end = instructionEndProgramCounter(program.instructions.back()) / 4u;
     const std::vector<std::uint32_t> words(program.code.begin(), program.code.begin() + end);
-    const auto returnProgramCounter = program.instructions[callIndex + 1u].programCounter;
+    frame.returnProgramCounter = program.instructions[callIndex + 1u].programCounter;
     auto relocated = words;
-    const auto startStub = static_cast<std::uint32_t>(relocated.size());
+    frame.startStub = static_cast<std::uint32_t>(relocated.size());
+    const auto startStub = frame.startStub;
     relocated.insert(relocated.end(), {CompareNotZeroWord | call.targetRegister, 0u, CompareNotZeroWord | (call.targetRegister + 1u), 0u, EndProgramWord});
     const auto startResume = static_cast<std::uint32_t>(relocated.size());
     relocated[startStub + 1u] = branchWord(BranchSccOneWord, startStub + 1u, startResume);
@@ -2604,52 +2620,159 @@ SplitTableCallPrograms BuildTableCallContinuation(const RdnaProgram& program, co
     const auto headerStub = static_cast<std::uint32_t>(relocated.size());
     const auto before = instructionWords(program, headerIndex - 1u);
     relocated.insert(relocated.end(), before.begin(), before.end());
-    const auto go = static_cast<std::uint32_t>(relocated.size());
+    frame.go = static_cast<std::uint32_t>(relocated.size());
+    const auto go = frame.go;
     relocated.insert(relocated.end(), {NopWord, EndProgramWord});
     const auto beforeProgramCounter = program.instructions[headerIndex - 1u].programCounter;
     replaceInstruction(relocated, program, beforeProgramCounter, branchWord(BranchWord, beforeProgramCounter / 4u, headerStub));
-    const auto slots = SplitStateAbi::SlotCount(continuation.registers);
-    const auto plan = [&](std::vector<std::uint32_t> code, std::uint64_t selected, std::initializer_list<SplitStateAbi::Point> points, std::span<const std::uint32_t> assumed = {}) {
-        const std::vector<SplitStateAbi::Point> stored(points);
-        return SplitTableCallProgram{std::move(code), SplitStateAbi::Encode({stored, continuation.registers, slots, call.targetRegister, selected, assumed})};
-    };
-    SplitTableCallPrograms programs;
-    programs.continuation = true;
-    programs.stateVectors = slots;
+    frame.slots = SplitStateAbi::SlotCount(continuation.registers);
     auto entry = words;
     replaceInstruction(entry, program, continuation.callProgramCounter, EndProgramWord);
-    programs.entry = plan(std::move(entry), 0u, {
+    frame.entry = continuationProgram(std::move(entry), frame, 0u, {
         {0u, false, Action::ClearTarget, Area::Exit},
         {continuation.replayProgramCounter, false, Action::SaveState, Area::Exit},
         {continuation.callProgramCounter, false, Action::StoreTarget, Area::Exit},
     });
     auto resume = relocated;
-    resume[go] = branchWord(BranchWord, go, returnProgramCounter / 4u);
+    resume[go] = branchWord(BranchWord, go, frame.returnProgramCounter / 4u);
     replaceInstruction(resume, program, continuation.callProgramCounter, EndProgramWord);
-    programs.resume = plan(std::move(resume), 0u, {
+    frame.resume = continuationProgram(std::move(resume), frame, 0u, {
         {startStub * 4u, false, Action::LoadTarget, Area::Exit},
         {go * 4u, false, Action::LoadState, Area::Exit},
         {go * 4u, false, Action::ClearTarget, Area::Exit},
         {continuation.replayProgramCounter, false, Action::SaveState, Area::Exit},
         {continuation.callProgramCounter, false, Action::StoreTarget, Area::Exit},
     });
-    auto served = relocated;
-    served[go] = branchWord(BranchWord, go, continuation.replayProgramCounter / 4u);
-    const auto servedProgram = RdnaInstructionDecoder{}.Decode(served);
-    const std::vector<TableCall> calls{call};
-    for (const auto& callee : callees) {
-        const std::vector<std::vector<TableCallee>> linkedCallees{{callee}};
-        auto linked = LinkCalls(servedProgram, {}, {}, calls, linkedCallees);
-        for (const auto fallback : linked.fallbacks) linked.code[fallback / 4u] = EndProgramWord;
-        replaceInstruction(linked.code, program, returnProgramCounter, EndProgramWord);
-        leaveBeforeCallees(linked.code, go + 2u, go + 1u);
-        programs.callees.push_back(plan(std::move(linked.code), callee.target, {
-            {startStub * 4u, false, Action::LoadTarget, Area::Exit},
-            {go * 4u, false, Action::LoadState, Area::Exit},
-            {returnProgramCounter, false, Action::SaveState, Area::Exit},
-        }, continuation.assumed));
-    }
+    frame.servedWords = std::move(relocated);
+    frame.servedWords[go] = branchWord(BranchWord, go, continuation.replayProgramCounter / 4u);
+    frame.served = RdnaInstructionDecoder{}.Decode(frame.servedWords);
+    return frame;
+}
+
+SplitTableCallProgram BuildTableCallContinuationCallee(const TableCallContinuationFrame& frame, const TableCallee& callee) {
+    using SplitStateAbi::Action;
+    using SplitStateAbi::Area;
+    const std::vector<TableCall> calls{frame.call};
+    const std::vector<std::vector<TableCallee>> linkedCallees{{callee}};
+    auto linked = LinkCalls(frame.served, {}, {}, calls, linkedCallees);
+    for (const auto fallback : linked.fallbacks) linked.code[fallback / 4u] = EndProgramWord;
+    replaceInstruction(linked.code, frame.program, frame.returnProgramCounter, EndProgramWord);
+    leaveBeforeCallees(linked.code, frame.go + 2u, frame.go + 1u);
+    return continuationProgram(std::move(linked.code), frame, callee.target, {
+        {frame.startStub * 4u, false, Action::LoadTarget, Area::Exit},
+        {frame.go * 4u, false, Action::LoadState, Area::Exit},
+        {frame.returnProgramCounter, false, Action::SaveState, Area::Exit},
+    }, frame.continuation.assumed);
+}
+
+SplitTableCallPrograms BuildTableCallContinuation(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, const TableCallContinuation& continuation) {
+    auto frame = PrepareTableCallContinuation(program, call, continuation);
+    SplitTableCallPrograms programs;
+    programs.continuation = true;
+    programs.stateVectors = frame.slots;
+    for (const auto& callee : callees) programs.callees.push_back(BuildTableCallContinuationCallee(frame, callee));
+    programs.entry = std::move(frame.entry);
+    programs.resume = std::move(frame.resume);
     return programs;
+}
+
+bool TableCallSitesMergeable(const RdnaProgram& program, std::span<const TableCall> calls, std::string& refusal) {
+    const auto refuse = [&](std::string reason) {
+        refusal = std::move(reason);
+        return false;
+    };
+    if (calls.size() < 2u) return refuse("fewer than two table calls");
+    if (program.instructions.empty() || program.instructions.back().op != RdnaOpcode::SEndpgm) return refuse("the program does not end with s_endpgm");
+    const auto sameTable = [&](const TableCall& call) {
+        const auto& first = calls.front();
+        return call.linkRegister == first.linkRegister && call.targetRegister == first.targetRegister && call.userDataRegister == first.userDataRegister && call.descriptorOffset == first.descriptorOffset && call.entryOffset == first.entryOffset &&
+            call.entryStride == first.entryStride && call.constantPointer == first.constantPointer && call.descriptorInUserData == first.descriptorInUserData && call.nestedDescriptorOffset == first.nestedDescriptorOffset;
+    };
+    for (const auto& call : calls) {
+        if (!sameTable(call)) return refuse("the table calls at program counters " + toHexString(calls.front().programCounter) + " and " + toHexString(call.programCounter) + " read different tables or registers");
+        const auto index = instructionIndexOfProgramCounter(program, call.programCounter);
+        if (index == InvalidControlFlowId || program.instructions[index].op != RdnaOpcode::SSwappcB64 || program.instructions[index].wordCount != 1u) return refuse("the table call at program counter " + toHexString(call.programCounter) + " does not name a one-dword s_swappc_b64");
+        if (program.code[call.programCounter / 4u] != program.code[calls.front().programCounter / 4u]) return refuse("the table calls swap different register pairs");
+        if (index + 1u >= program.instructions.size()) return refuse("a table call ends the program");
+    }
+    SplitRegisters scc;
+    scc[SplitScc] = true;
+    for (const auto& call : calls) {
+        if (calleeRegisterReadAfterCall(program, instructionIndexOfProgramCounter(program, call.programCounter), scc, 64u)) return refuse("SCC is read after the table call at program counter " + toHexString(call.programCounter) + " before it is written, and the merged return compares overwrite it");
+    }
+    return true;
+}
+
+std::optional<MergedTableCalls> MergeTableCalls(const RdnaProgram& program, std::span<const TableCall> calls, std::span<const TableCallee> callees, bool wholeProgram, std::string& refusal) {
+    const auto refuse = [&](std::string reason) -> std::optional<MergedTableCalls> {
+        refusal = std::move(reason);
+        return std::nullopt;
+    };
+    if (!TableCallSitesMergeable(program, calls, refusal)) return std::nullopt;
+    const bool calleeReadsScc = std::any_of(callees.begin(), callees.end(), [](const TableCallee& callee) {
+        RdnaProgram calleeProgram{callee.code, {}};
+        for (std::uint32_t word = 0; word < callee.code.size();) {
+            calleeProgram.instructions.push_back(DecodeRdnaInstruction(word * 4u, callee.code, word));
+            word += std::max(calleeProgram.instructions.back().wordCount, 1u);
+        }
+        return !calleeProgram.instructions.empty() && splitLiveIn(calleeProgram, 64u)[0][SplitScc];
+    });
+    if (calleeReadsScc) {
+        std::vector<std::uint32_t> callIndices;
+        for (const auto& call : calls) callIndices.push_back(instructionIndexOfProgramCounter(program, call.programCounter));
+        const auto live = splitLiveIn(program, 64u, callIndices);
+        for (std::size_t site = 0; site < calls.size(); ++site) {
+            if (callIndices[site] + 1u < live.size() && live[callIndices[site] + 1u][SplitScc]) return refuse("a callee reads SCC on entry and SCC reaches a table call unwritten from the return of the call at program counter " + toHexString(calls[site].programCounter) + ", but the merged return compares overwrite it");
+        }
+    }
+    const auto end = instructionEndProgramCounter(program.instructions.back()) / 4u;
+    std::vector<std::uint32_t> sites;
+    for (const auto& call : calls) sites.push_back(call.programCounter / 4u);
+    SplitRegisters used;
+    for (const auto& instruction : program.instructions) used |= splitReads(instruction, 64u) | splitWrites(instruction);
+    for (const auto& callee : callees) {
+        for (std::uint32_t word = 0; word < callee.code.size();) {
+            const auto instruction = DecodeRdnaInstruction(word * 4u, callee.code, word);
+            used |= splitReads(instruction, 64u) | splitWrites(instruction);
+            word += std::max(instruction.wordCount, 1u);
+        }
+    }
+    std::optional<std::uint32_t> selector;
+    for (std::uint32_t reg = 0; reg < SplitStateAbi::ScalarRegisters && !selector; ++reg) {
+        if (!used[reg]) selector = reg;
+    }
+    if (!selector) return refuse("the program and its callees use every SGPR, leaving none to select the call site");
+    if (calls.size() > 64u) return refuse("more than 64 table call sites");
+    std::string outOfRange;
+    const auto branch = [&](std::uint32_t base, std::uint32_t from, std::uint32_t to) {
+        const auto offset = static_cast<std::int64_t>(to) - static_cast<std::int64_t>(from) - 1;
+        if (offset >= std::numeric_limits<std::int16_t>::min() && offset <= std::numeric_limits<std::int16_t>::max()) return branchWord(base, from, to);
+        if (outOfRange.empty()) outOfRange = "the merged branch from dword " + std::to_string(from) + " to dword " + std::to_string(to) + " lands out of the 16-bit branch range";
+        return base;
+    };
+    std::vector<std::uint32_t> code(program.code.begin(), program.code.begin() + end);
+    const auto stubs = static_cast<std::uint32_t>(code.size());
+    const auto trampoline = stubs + 2u * static_cast<std::uint32_t>(sites.size());
+    for (std::uint32_t site = 0; site < sites.size(); ++site) {
+        code[sites[site]] = branch(BranchWord, sites[site], stubs + 2u * site);
+        code.push_back(0xbe800380u | (*selector << 16u) | (128u + site));
+        code.push_back(branch(BranchWord, stubs + 2u * site + 1u, trampoline));
+    }
+    code.push_back(program.code[sites.front()]);
+    for (std::uint32_t site = 0; site + 1u < sites.size(); ++site) {
+        code.push_back(0xbf068000u | *selector | ((128u + site) << 8u));
+        code.push_back(branch(BranchSccOneWord, static_cast<std::uint32_t>(code.size()), sites[site] + 1u));
+    }
+    code.push_back(branch(BranchWord, static_cast<std::uint32_t>(code.size()), sites.back() + 1u));
+    if (wholeProgram) {
+        if (program.instructions.size() < 3u) return refuse("the program is too short to hold its prefix outside the continuation");
+        code.push_back(branch(BranchWord, static_cast<std::uint32_t>(code.size()), program.instructions[2].programCounter / 4u));
+    }
+    code.push_back(EndProgramWord);
+    if (!outOfRange.empty()) return refuse(outOfRange);
+    MergedTableCalls merged{std::move(code), calls.front(), *selector};
+    merged.call.programCounter = trampoline * 4u;
+    return merged;
 }
 
 ControlFlowGraph GraphBuilder::Build(const RdnaProgram& program, const SwappcInfo* swappc) const {

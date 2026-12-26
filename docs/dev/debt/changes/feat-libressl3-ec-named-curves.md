@@ -1,0 +1,5 @@
+# libSceLibreSsl3
+
+## change [`d2i_PUBKEY`, `d2i_PrivateKey_bio`
+
+- [`d2i_PUBKEY`, `d2i_PrivateKey_bio`, `d2i_PKCS8_PRIV_KEY_INFO`, `d2i_PKCS8_PRIV_KEY_INFO_bio`, `i2d_PKCS8_PRIV_KEY_INFO`, `PKCS8_PRIV_KEY_INFO_free`, `EVP_PKCS82PKEY` and `EVP_PKEY2PKCS8`](../../../core/libs/prx/libSceLibreSsl3/src/KeyDer.cpp) - console ABI and error queues are unverified. Follows LibreSSL 4.0.0 `x_pubkey.c`, `p8_pkey.c`, `evp_pkey.c` and `a_pkey.c` for RSA and for EC keys on the named curves of `ec_curve.c`; other key types fail, and a curve libSceLibreSsl cannot build throws. EC parameters are always written as a named curve, the 4.0.0 default. `PKCS8_PRIV_KEY_INFO` uses the 32-byte LP64 layout, storing optional `[0]` attributes as raw `Asn1String*` bytes rather than `STACK_OF(X509_ATTRIBUTE)`. `*_bio` reads one definite-length TLV without over-reading; indefinite-length BER is rejected. RSA keys use `RSA_new` and `RsaAsn1Method`. `i2d_PUBKEY` faults on an EC key without a public key, as `EC_POINT_point2oct` does. Closes when: compared with the console.

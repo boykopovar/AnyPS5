@@ -83,7 +83,7 @@ inline std::optional<SdkSyscallRouteSlot> FindSdkSyscallRouteSlot(const std::vec
 }
 
 inline std::string SdkSyscallRouteFailure(const SdkSyscallRoute& route, const std::string& where = {}, const std::string& reason = "there is no room for an 8-byte import slot after a writable PT_LOAD segment within reach of the stub") {
-    return "Homebrew ps5-payload-dev syscall stub " + std::to_string(route.Number) + " cannot be routed: missing libkernel " + std::string(route.Export) + " import" + where + ", and " + reason;
+    return "Homebrew ps5-payload-dev syscall stub " + std::to_string(route.Number) + " cannot be routed: missing libkernel " + std::string(route.Export) + " import" + where + ", and " + reason + "; --trap-sdk-syscall-stubs replaces the stub's syscall with UD2";
 }
 
 }

@@ -1,6 +1,8 @@
 #include "Optimization/SrtWalker/SrtTape.hpp"
 #include "Optimization/SrtWalker/SrtDescriptorEvaluation.hpp"
 #include "Optimization/SrtWalker/SrtAddressArithmetic.hpp"
+#include "Optimization/SrtWalker/SrtEvaluator.hpp"
+#include "Optimization/SrtWalker/SrtFloatArithmetic.hpp"
 #include "Optimization/SrtWalker/SrtInstructionPredicates.hpp"
 #include "IntermediateRepresentation/IrBuilder.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
@@ -28,11 +30,12 @@ constexpr std::uint32_t MaxDepth = 512;
 
 }
 
+template<typename TNode>
 class SrtTapeCompiler {
 public:
     SrtTapeCompiler(const IrResourcePlan& plan, SrtTape& tape) : plan(plan), tape(tape) {
-        contexts.push_back({nullptr, false, true});
-        contexts.push_back({nullptr, true, false});
+        contexts.push_back({TNode{}, false, true});
+        contexts.push_back({TNode{}, true, false});
     }
 
     bool Build() {
@@ -42,17 +45,18 @@ public:
             if (index >= plan.descriptorSources.size()) return false;
             const auto& source = plan.descriptorSources[index];
             if (source.dwordCount > source.dwords.size()) return false;
-            for (std::uint32_t dword = 0; dword < source.dwordCount; ++dword) tape.sourceDwords[index][dword] = compile(source.dwords[dword], MainContext, 0);
+            for (std::uint32_t dword = 0; dword < source.dwordCount; ++dword) tape.sourceDwords[index][dword] = compile(TNode::SourceDword(plan, index, dword), MainContext, 0);
         }
         tape.flatRoots.resize(plan.srtReads.size());
         for (std::size_t slot = 0; slot < plan.srtReads.size(); ++slot) {
             const auto& read = plan.srtReads[slot];
             const bool clean = read.flatOffset < plan.cleanFlatSlots.size() && plan.cleanFlatSlots[read.flatOffset] != 0u;
-            tape.flatRoots[slot] = compile(read.value, clean ? CleanContext : MainContext, 0);
+            tape.flatRoots[slot] = compile(TNode::SrtRead(plan, static_cast<std::uint32_t>(slot)), clean ? CleanContext : MainContext, 0);
         }
         tape.conditionRoots.assign(plan.controlFlow.size(), SrtTape::NoNode);
         for (std::size_t block = 0; block < plan.controlFlow.size(); ++block) {
-            if (plan.controlFlow[block].condition != nullptr) tape.conditionRoots[block] = compile(plan.controlFlow[block].condition, CleanContext, 0);
+            TNode condition;
+            if (TNode::Condition(plan, static_cast<std::uint32_t>(block), condition)) tape.conditionRoots[block] = compile(condition, CleanContext, 0);
         }
         return !malformed;
     }
@@ -61,7 +65,7 @@ private:
     using Op = SrtTape::Op;
     using Node = SrtTape::Node;
     struct Context {
-        const IrValue* mask;
+        TNode mask;
         bool clean;
         bool cleanSlots;
     };
@@ -89,24 +93,24 @@ private:
         return emit(node);
     }
 
-    std::uint32_t compile(IrValue* raw, std::uint32_t context, std::uint32_t depth) {
-        if (raw == nullptr || depth > MaxDepth) return malformedFail();
-        IrValue* value = raw->Resolve();
-        if (value->HasImmediate()) {
-            switch (value->Type()) {
-                case IrType::Bool: return constant(value->ImmediateBool() ? 1u : 0u);
-                case IrType::U8: return constant(value->ImmediateU8());
-                case IrType::U16: return constant(value->ImmediateU16());
-                case IrType::U32: return constant(value->ImmediateU32());
-                case IrType::U64: return constant(value->ImmediateU64());
-                case IrType::F32: return constant(float32Bits(value->ImmediateF32()));
+    std::uint32_t compile(TNode value, std::uint32_t context, std::uint32_t depth) {
+        if (!value.Valid() || depth > MaxDepth) return malformedFail();
+        if (value.HasImmediate()) {
+            const auto bits = value.ImmediateBits();
+            switch (value.Type()) {
+                case IrType::Bool: return constant(bits != 0u ? 1u : 0u);
+                case IrType::U8: return constant(static_cast<std::uint8_t>(bits));
+                case IrType::U16: return constant(static_cast<std::uint16_t>(bits));
+                case IrType::U32: return constant(static_cast<std::uint32_t>(bits));
+                case IrType::U64: return constant(bits);
+                case IrType::F32: return constant(float32Bits(std::bit_cast<float>(static_cast<std::uint32_t>(bits))));
                 default: return fail();
             }
         }
-        if (value->Opcode() == IrOpcode::Void) return fail();
+        if (value.Opcode() == IrOpcode::Void) return fail();
         const auto mask = contexts[context].mask;
-        if (mask != nullptr && IsRuntimeSelect(value->Opcode()) && value->ArgumentCount() == 3 && ActiveMaskImplies(plan, mask, value->Argument(0))) return compile(value->Argument(1), context, depth + 1);
-        const auto key = std::make_pair(static_cast<const IrValue*>(value), context);
+        if (mask.Valid() && IsRuntimeSelect(value.Opcode()) && value.ArgumentCount() == 3 && ActiveMaskImplies(plan, mask, value.Argument(0))) return compile(value.Argument(1), context, depth + 1);
+        const auto key = std::make_pair(value.Identity(), context);
         if (const auto found = built.find(key); found != built.end()) return found->second == Building ? fail() : found->second;
         built.emplace(key, Building);
         const auto index = build(value, context, depth);
@@ -114,21 +118,21 @@ private:
         return index;
     }
 
-    std::uint32_t operation(Op op, IrValue* value, std::uint32_t context, std::uint32_t depth, std::uint8_t count) {
-        if (value->ArgumentCount() < count) return malformedFail();
+    std::uint32_t operation(Op op, const TNode& value, std::uint32_t context, std::uint32_t depth, std::uint8_t count) {
+        if (value.ArgumentCount() < count) return malformedFail();
         Node node;
         node.op = op;
         node.argumentCount = count;
-        for (std::uint8_t index = 0; index < count; ++index) node.arguments[index] = compile(value->Argument(index), context, depth + 1);
+        for (std::uint8_t index = 0; index < count; ++index) node.arguments[index] = compile(value.Argument(index), context, depth + 1);
         return emit(node);
     }
 
-    std::uint32_t build(IrValue* value, std::uint32_t context, std::uint32_t depth) {
+    std::uint32_t build(const TNode& value, std::uint32_t context, std::uint32_t depth) {
         const auto current = contexts[context];
-        switch (value->Opcode()) {
+        switch (value.Opcode()) {
             case IrOpcode::GetUserData: {
-                if (value->ArgumentCount() < 1 || value->Argument(0) == nullptr) return malformedFail();
-                const auto reg = RegIndex(static_cast<ScalarReg>(value->Argument(0)->Register().index));
+                if (value.ArgumentCount() < 1 || !value.Argument(0).Valid()) return malformedFail();
+                const auto reg = RegIndex(static_cast<ScalarReg>(value.Argument(0).RegisterIndex()));
                 if (reg < plan.userDataBase) return fail();
                 Node node;
                 node.op = Op::UserData;
@@ -141,92 +145,101 @@ private:
                 return emit(node);
             }
             case IrOpcode::Phi: {
-                IrValue* resolved = ResolveInvariantPhi(plan, value);
-                return resolved != nullptr ? compile(resolved, context, depth + 1) : fail();
+                TNode resolved;
+                return ResolveInvariantPhiNode(plan, value, resolved) ? compile(resolved, context, depth + 1) : fail();
             }
             case IrOpcode::ReadFirstLane: {
-                if (value->ArgumentCount() < 2) return malformedFail();
-                IrValue* laneMask = value->Argument(1);
-                contexts.push_back({laneMask != nullptr ? laneMask->Resolve() : nullptr, current.clean, current.cleanSlots});
-                return compile(value->Argument(0), static_cast<std::uint32_t>(contexts.size() - 1), depth + 1);
+                if (value.ArgumentCount() < 2) return malformedFail();
+                const TNode laneMask = value.Argument(1);
+                contexts.push_back({laneMask, current.clean, current.cleanSlots});
+                return compile(value.Argument(0), static_cast<std::uint32_t>(contexts.size() - 1), depth + 1);
             }
             case IrOpcode::BitCastU32F32:
             case IrOpcode::BitCastF32U32:
-                if (value->ArgumentCount() < 1) return malformedFail();
-                return compile(value->Argument(0), context, depth + 1);
+                if (value.ArgumentCount() < 1) return malformedFail();
+                return compile(value.Argument(0), context, depth + 1);
             case IrOpcode::CompositeExtractU64:
             case IrOpcode::CompositeExtractU32x2: {
-                if (value->ArgumentCount() < 2) return malformedFail();
-                IrValue* index = value->Argument(1)->Resolve();
-                if (!index->HasImmediate() || index->Type() != IrType::U32) return fail();
-                const auto component = index->ImmediateU32();
+                if (value.ArgumentCount() < 2) return malformedFail();
+                const TNode index = value.Argument(1);
+                if (!index.Valid() || !index.HasImmediate() || index.Type() != IrType::U32) return fail();
+                const auto component = static_cast<std::uint32_t>(index.ImmediateBits());
                 if (component >= 2u) return fail();
-                if (value->Opcode() == IrOpcode::CompositeExtractU64) {
+                if (value.Opcode() == IrOpcode::CompositeExtractU64) {
                     Node node;
                     node.op = Op::ExtractHalf;
                     node.component = static_cast<std::uint8_t>(component);
                     node.argumentCount = 1;
-                    node.arguments[0] = compile(value->Argument(0), context, depth + 1);
+                    node.arguments[0] = compile(value.Argument(0), context, depth + 1);
                     return emit(node);
                 }
-                IrValue* source = value->Argument(0)->Resolve();
-                if (source->Opcode() == IrOpcode::Void) return fail();
-                if (source->Opcode() == IrOpcode::CompositeConstructU32x2) {
-                    if (source->ArgumentCount() <= component) return malformedFail();
-                    return compile(source->Argument(component), context, depth + 1);
+                const TNode source = value.Argument(0);
+                if (!source.Valid() || source.Opcode() == IrOpcode::Void) return fail();
+                if (source.Opcode() == IrOpcode::CompositeConstructU32x2) {
+                    if (source.ArgumentCount() <= component) return malformedFail();
+                    return compile(source.Argument(component), context, depth + 1);
                 }
-                if (source->Opcode() == IrOpcode::IAddCarry32) {
-                    if (source->ArgumentCount() < 2) return malformedFail();
+                if (source.Opcode() == IrOpcode::IAddCarry32) {
+                    if (source.ArgumentCount() < 2) return malformedFail();
                     Node node;
                     node.op = Op::AddCarry;
                     node.component = static_cast<std::uint8_t>(component);
                     node.argumentCount = 2;
-                    node.arguments[0] = compile(source->Argument(0), context, depth + 1);
-                    node.arguments[1] = compile(source->Argument(1), context, depth + 1);
+                    node.arguments[0] = compile(source.Argument(0), context, depth + 1);
+                    node.arguments[1] = compile(source.Argument(1), context, depth + 1);
                     return emit(node);
                 }
                 return fail();
             }
+            case IrOpcode::CompositeExtractU32x4: {
+                if (value.ArgumentCount() < 2) return malformedFail();
+                const TNode index = value.Argument(1);
+                const TNode source = value.Argument(0);
+                if (!index.Valid() || !index.HasImmediate() || index.Type() != IrType::U32 || index.ImmediateBits() >= 4u) return fail();
+                if (!source.Valid() || source.Opcode() != IrOpcode::CompositeConstructU32x4 || source.ArgumentCount() != 4u) return fail();
+                return compile(source.Argument(static_cast<std::uint32_t>(index.ImmediateBits())), context, depth + 1);
+            }
             case IrOpcode::CompositeConstructU64: return operation(Op::ConstructU64, value, context, depth, 2);
             case IrOpcode::ReadConst: {
-                if (value->ArgumentCount() < 2) return malformedFail();
-                IrValue* slot = value->Argument(1)->Resolve();
-                if (!slot->HasImmediate() || slot->Type() != IrType::U32 || slot->ImmediateU32() >= plan.srtReads.size()) return fail();
-                const auto index = slot->ImmediateU32();
+                if (value.ArgumentCount() < 2) return malformedFail();
+                const TNode slot = value.Argument(1);
+                if (!slot.Valid() || !slot.HasImmediate() || slot.Type() != IrType::U32) return fail();
+                const auto index = static_cast<std::uint32_t>(slot.ImmediateBits());
+                if (index >= plan.srtReads.size()) return fail();
                 const bool clean = current.cleanSlots && index < plan.cleanFlatSlots.size() && plan.cleanFlatSlots[index] != 0u;
-                return compile(plan.srtReads[index].value, clean ? CleanContext : context, depth + 1);
+                return compile(TNode::SrtRead(plan, index), clean ? CleanContext : context, depth + 1);
             }
             case IrOpcode::LoadAddressU32:
             case IrOpcode::ReadConstBuffer: {
-                if (!IsRawRead(plan, *value)) return fail();
-                if (value->ArgumentCount() < 2) return malformedFail();
-                if (value->Flags<MemoryFlags>().index >= plan.memoryInfo.size()) return fail();
-                const auto& memory = plan.memoryInfo[value->Flags<MemoryFlags>().index];
-                IrValue* handle = value->Argument(0)->Resolve();
-                if (handle->Opcode() == IrOpcode::Void) return fail();
-                if (handle->ArgumentCount() < 2) return malformedFail();
+                const auto memoryIndex = value.template Flags<MemoryFlags>().index;
+                if (!IsRawRead(plan, value.Opcode(), memoryIndex)) return fail();
+                if (value.ArgumentCount() < 2) return malformedFail();
+                if (memoryIndex >= plan.memoryInfo.size()) return fail();
+                const auto& memory = plan.memoryInfo[memoryIndex];
+                const TNode handle = value.Argument(0);
+                if (!handle.Valid() || handle.Opcode() == IrOpcode::Void) return fail();
+                if (handle.ArgumentCount() < 2) return malformedFail();
                 Node node;
-                node.op = value->Opcode() == IrOpcode::ReadConstBuffer ? Op::ReadConstBuffer : Op::Read;
+                node.op = value.Opcode() == IrOpcode::ReadConstBuffer ? Op::ReadConstBuffer : Op::Read;
                 node.clean = current.clean;
-                node.loaded = LoadedFromMemory(*handle);
-                node.source = value;
-                if (IrValue* low = handle->Argument(0); low != nullptr) {
-                    low = low->Resolve();
-                    if (!low->HasImmediate() && low->Opcode() == IrOpcode::GetUserData && low->ArgumentCount() >= 1 && low->Argument(0) != nullptr) {
-                        const auto reg = RegIndex(static_cast<ScalarReg>(low->Argument(0)->Register().index));
+                node.loaded = LoadedFromMemoryNode(handle);
+                node.source = value.Identity();
+                if (const TNode low = handle.Argument(0); low.Valid()) {
+                    if (!low.HasImmediate() && low.Opcode() == IrOpcode::GetUserData && low.ArgumentCount() >= 1 && low.Argument(0).Valid()) {
+                        const auto reg = RegIndex(static_cast<ScalarReg>(low.Argument(0).RegisterIndex()));
                         if (reg >= plan.userDataBase && reg - plan.userDataBase < SrtUserDataUse::TrackedWords) node.baseWord = static_cast<std::int32_t>(reg - plan.userDataBase);
                     }
                 }
                 const auto immediate = static_cast<std::int64_t>(static_cast<std::int32_t>(memory.offset));
                 node.immediate = static_cast<std::uint64_t>(immediate);
-                node.arguments[0] = compile(handle->Argument(0), context, depth + 1);
-                node.arguments[1] = compile(handle->Argument(1), context, depth + 1);
-                node.arguments[2] = compile(value->Argument(1), context, depth + 1);
+                node.arguments[0] = compile(handle.Argument(0), context, depth + 1);
+                node.arguments[1] = compile(handle.Argument(1), context, depth + 1);
+                node.arguments[2] = compile(value.Argument(1), context, depth + 1);
                 node.argumentCount = 3;
                 if (node.op == Op::ReadConstBuffer) {
-                    if (handle->ArgumentCount() != 4u || immediate < 0) return fail();
-                    node.arguments[3] = compile(handle->Argument(2), context, depth + 1);
-                    node.arguments[4] = compile(handle->Argument(3), context, depth + 1);
+                    if (handle.ArgumentCount() != 4u || immediate < 0) return fail();
+                    node.arguments[3] = compile(handle.Argument(2), context, depth + 1);
+                    node.arguments[4] = compile(handle.Argument(3), context, depth + 1);
                     node.argumentCount = 5;
                 }
                 return emit(node);
@@ -241,6 +254,7 @@ private:
             case IrOpcode::UMin32: return operation(Op::UMin32, value, context, depth, 2);
             case IrOpcode::ConvertF32U32: return operation(Op::ConvertF32U32, value, context, depth, 1);
             case IrOpcode::ConvertU32F32: return operation(Op::ConvertU32F32, value, context, depth, 1);
+            case IrOpcode::ConvertS32F32: return operation(Op::ConvertS32F32, value, context, depth, 1);
             case IrOpcode::FPMul32: return operation(Op::FPMul32, value, context, depth, 2);
             case IrOpcode::FPTrunc32: return operation(Op::FPTrunc32, value, context, depth, 1);
             case IrOpcode::FPIsNan32: return operation(Op::FPIsNan32, value, context, depth, 1);
@@ -248,11 +262,15 @@ private:
             case IrOpcode::FPOrdGreaterThanEqual32: return operation(Op::FPOrdGreaterThanEqual32, value, context, depth, 2);
             case IrOpcode::FPUnordLessThanEqual32: return operation(Op::FPUnordLessThanEqual32, value, context, depth, 2);
             case IrOpcode::FPUnordGreaterThanEqual32: return operation(Op::FPUnordGreaterThanEqual32, value, context, depth, 2);
+            case IrOpcode::NanPropagateF32: return operation(Op::NanPropagateF32, value, context, depth, 6);
             case IrOpcode::BitwiseAnd32: return operation(Op::BitwiseAnd32, value, context, depth, 2);
             case IrOpcode::BitwiseAnd64: return operation(Op::BitwiseAnd64, value, context, depth, 2);
             case IrOpcode::BitwiseOr32: return operation(Op::BitwiseOr32, value, context, depth, 2);
             case IrOpcode::BitwiseXor32: return operation(Op::BitwiseXor32, value, context, depth, 2);
             case IrOpcode::BitwiseNot32: return operation(Op::BitwiseNot32, value, context, depth, 1);
+            case IrOpcode::BitCount32: return operation(Op::BitCount32, value, context, depth, 1);
+            case IrOpcode::FindILsb32: return operation(Op::FindILsb32, value, context, depth, 1);
+            case IrOpcode::FindUMsb32: return operation(Op::FindUMsb32, value, context, depth, 1);
             case IrOpcode::ShiftLeftLogical32: return operation(Op::ShiftLeftLogical32, value, context, depth, 2);
             case IrOpcode::ShiftLeftLogical64: return operation(Op::ShiftLeftLogical64, value, context, depth, 2);
             case IrOpcode::ShiftRightLogical32: return operation(Op::ShiftRightLogical32, value, context, depth, 2);
@@ -270,6 +288,7 @@ private:
             case IrOpcode::SLessThan32: return operation(Op::SLessThan32, value, context, depth, 2);
             case IrOpcode::ULessThan32: return operation(Op::ULessThan32, value, context, depth, 2);
             case IrOpcode::UGreaterThan32: return operation(Op::UGreaterThan32, value, context, depth, 2);
+            case IrOpcode::UGreaterThanEqual32: return operation(Op::UGreaterThanEqual32, value, context, depth, 2);
             case IrOpcode::LogicalAnd: return operation(Op::LogicalAnd, value, context, depth, 2);
             case IrOpcode::LogicalOr: return operation(Op::LogicalOr, value, context, depth, 2);
             case IrOpcode::LogicalXor: return operation(Op::LogicalXor, value, context, depth, 2);
@@ -281,7 +300,7 @@ private:
     const IrResourcePlan& plan;
     SrtTape& tape;
     std::vector<Context> contexts;
-    std::map<std::pair<const IrValue*, std::uint32_t>, std::uint32_t> built;
+    std::map<std::pair<const void*, std::uint32_t>, std::uint32_t> built;
     std::uint32_t failNode = SrtTape::NoNode;
     bool malformed = false;
 };
@@ -299,7 +318,12 @@ bool SrtTape::Verified() {
 std::shared_ptr<const SrtTape> SrtTape::Compile(const IrResourcePlan& plan) {
     if (!plan.srtPlanComplete) return nullptr;
     auto tape = std::make_shared<SrtTape>();
-    SrtTapeCompiler compiler(plan, *tape);
+    if (!plan.compact.values.empty()) {
+        SrtTapeCompiler<CompactNode> compiler(plan, *tape);
+        if (!compiler.Build()) return nullptr;
+        return tape;
+    }
+    SrtTapeCompiler<IrNode> compiler(plan, *tape);
     if (!compiler.Build()) return nullptr;
     return tape;
 }
@@ -386,7 +410,7 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
         result = lhs < rhs ? 1u : 0u;
         return true;
     }
-    std::array<std::uint64_t, 5> operand{};
+    std::array<std::uint64_t, 6> operand{};
     std::int32_t origin = -1;
     const bool addressCone = node.op == Op::Read || node.op == Op::ReadConstBuffer;
     for (std::uint8_t index = 0; index < node.argumentCount; ++index) {
@@ -473,6 +497,12 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
             result = static_cast<std::uint32_t>(value);
             return true;
         }
+        case Op::ConvertS32F32: {
+            const auto value = float32(a);
+            if (!std::isfinite(value) || value < -2147483648.0f || value > 2147483520.0f) return false;
+            result = static_cast<std::uint32_t>(static_cast<std::int32_t>(value));
+            return true;
+        }
         case Op::FPMul32: result = float32Bits(float32(a) * float32(b)); return true;
         case Op::FPTrunc32: result = float32Bits(std::trunc(float32(a))); return true;
         case Op::FPIsNan32: result = std::isnan(float32(a)) ? 1u : 0u; return true;
@@ -480,6 +510,7 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
         case Op::FPOrdGreaterThanEqual32: result = float32(a) >= float32(b) ? 1u : 0u; return true;
         case Op::FPUnordLessThanEqual32: result = !(float32(a) > float32(b)) ? 1u : 0u; return true;
         case Op::FPUnordGreaterThanEqual32: result = !(float32(a) < float32(b)) ? 1u : 0u; return true;
+        case Op::NanPropagateF32: result = PropagateNanF32(operand); return true;
         case Op::IAdd32: result = static_cast<std::uint32_t>(a + b); return true;
         case Op::IAdd64: result = a + b; return true;
         case Op::ISub32: result = static_cast<std::uint32_t>(a - b); return true;
@@ -493,6 +524,9 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
         case Op::BitwiseOr32: result = static_cast<std::uint32_t>(a | b); return true;
         case Op::BitwiseXor32: result = static_cast<std::uint32_t>(a ^ b); return true;
         case Op::BitwiseNot32: result = ~static_cast<std::uint32_t>(a); return true;
+        case Op::BitCount32: result = static_cast<std::uint32_t>(std::popcount(static_cast<std::uint32_t>(a))); return true;
+        case Op::FindILsb32: result = static_cast<std::uint32_t>(a) == 0u ? 0xffffffffu : static_cast<std::uint32_t>(std::countr_zero(static_cast<std::uint32_t>(a))); return true;
+        case Op::FindUMsb32: result = static_cast<std::uint32_t>(a) == 0u ? 0xffffffffu : static_cast<std::uint32_t>(31 - std::countl_zero(static_cast<std::uint32_t>(a))); return true;
         case Op::ShiftLeftLogical32: result = static_cast<std::uint32_t>(a) << (b & 31u); return true;
         case Op::ShiftLeftLogical64: result = a << (b & 63u); return true;
         case Op::ShiftRightLogical32: result = static_cast<std::uint32_t>(a) >> (b & 31u); return true;
@@ -537,6 +571,7 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
         case Op::IEqual32: result = static_cast<std::uint32_t>(a) == static_cast<std::uint32_t>(b) ? 1u : 0u; return true;
         case Op::INotEqual32: result = static_cast<std::uint32_t>(a) != static_cast<std::uint32_t>(b) ? 1u : 0u; return true;
         case Op::SLessThan32: result = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)) < std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b)) ? 1u : 0u; return true;
+        case Op::UGreaterThanEqual32: result = static_cast<std::uint32_t>(a) >= static_cast<std::uint32_t>(b) ? 1u : 0u; return true;
         case Op::ULessThan32:
         case Op::UGreaterThan32: return false;
         case Op::LogicalAnd:
@@ -643,7 +678,8 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
             bool cleanEvaluable = false;
             {
                 const SrtBranchScope branch;
-                cleanEvaluable = block.condition != nullptr && runtime.readSpecializationMemory != nullptr && conditionRoots[index] != NoNode && evaluate(frame, conditionRoots[index], condition);
+                const bool hasCondition = !plan.compact.values.empty() ? plan.compact.conditions[index] != CompactResourcePlan::NoValue : block.condition != nullptr;
+                cleanEvaluable = hasCondition && runtime.readSpecializationMemory != nullptr && conditionRoots[index] != NoNode && evaluate(frame, conditionRoots[index], condition);
             }
             if (frame.nullRoot) return refuse();
             if (cleanEvaluable) {
@@ -683,7 +719,7 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
         if (activeFlat[read.flatOffset] == 0u) continue;
         const bool pure = trace != nullptr && read.flatOffset < plan.pureFlatSlots.size() && plan.pureFlatSlots[read.flatOffset] != 0u;
         if (pure) {
-            trace->leaf = read.value->Resolve();
+            trace->leaf = !plan.compact.values.empty() ? CompactNode::SrtRead(plan, static_cast<std::uint32_t>(slot)).Identity() : IrNode::SrtRead(plan, static_cast<std::uint32_t>(slot)).Identity();
             trace->leafSlot = read.flatOffset;
         }
         std::uint64_t word = 0;

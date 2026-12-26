@@ -1,0 +1,5 @@
+# libSceVoiceQoS
+
+## change [sceVoiceQoSGetLocalEndpointAttribute]
+
+- [sceVoiceQoSGetLocalEndpointAttribute](../../../core/libs/prx/libSceVoiceQoS/Export.cpp): the 4.03 module (`libSceVoiceQoS.sprx`, SHA-256 `5427cd36c68bcab64e5ccecdca92f8e54a7a11d80191a21e9a02f29eca73858d`, export `eZu2RP0Ma3w#D#A` at VA 0x1530) accepts only local endpoint 0 and non-null output, then a selector table of 0/2/6 (four bytes), 1/3/5 (one byte) and 8 (two bytes); selectors 4 and 7 and any other id or size return the confirmed invalid-argument error, and valid reads reach the voice-port parameter getters keyed by the two port handles. Local selectors 0..3 read volume and mute from the two local ports. Selectors 5, 6 and 8 call sceVoiceGetPortAttr with 1001, 1002 and 1003; libSceVoice answers 1001 with an unmeasured zero and throws for 1002 and 1003. Other selectors return the invalid-argument error; the local ID must be zero and the value non-null. Without a created local endpoint it returns the invalid-argument error and does not read a title-owned libSceVoice port 0.

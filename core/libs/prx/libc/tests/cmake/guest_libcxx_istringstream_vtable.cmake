@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_libcxx_istringstream_vtable_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibcxxIstringstreamVtable.cpp)
+    target_include_directories(guest_libcxx_istringstream_vtable_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libcxx_istringstream_vtable_tests PRIVATE libc)
+    configure_windows_unwind(guest_libcxx_istringstream_vtable_tests)
+    add_test(NAME guest_libcxx_istringstream_vtable COMMAND guest_libcxx_istringstream_vtable_tests)
+    set_tests_properties(guest_libcxx_istringstream_vtable PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libcxx_istringstream_vtable PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()

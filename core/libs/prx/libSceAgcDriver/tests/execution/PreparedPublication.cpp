@@ -366,7 +366,10 @@ void Registration(AgcDriver::VulkanDevice& device) {
     Require(!old.expired(), "in-flight submission released its snapshot early");
     submission.reset();
     Require(!old.expired() && registry->at(0x10000).size() == 2, "registration discarded an earlier header for shared code");
-    Require(invocation.Materialize(*capture)->spirv.data() == result->spirv.data(), "prepared handle did not retain its artifact");
+    const auto repeated = invocation.Materialize(*capture);
+    const auto repeatedWords = repeated->spirv.Words();
+    const auto resultWords = result->spirv.Words();
+    Require(repeatedWords.data() == resultWords.data(), "prepared handle did not retain its artifact");
     auto changed = makeSnapshot();
     changed->headerAddress = replacement->headerAddress;
     changed->code.Mutable()[0] ^= 1;
@@ -428,6 +431,17 @@ void CommittedLinks() {
         transaction.Commit();
     }
     Require(front.prepared->fragments.size() == 1 && front.prepared->fragments.front().lock() == pixel, "a link resolved in a transaction that had changed the shader was checked against the published links");
+    ShaderSnapshot geometry{};
+    geometry.type = 2;
+    auto geometryState = std::make_shared<RegisteredShaderState>();
+    geometryState->context.emplace(0x2d5u, 0x2030u);
+    geometry.registeredState = geometryState;
+    for (const std::uint32_t primitive : {7u, 17u}) {
+        ResolvePreparedGraphics(geometry, pixel, primitive, {});
+        Require(!geometry.prepared->rectangleRequested && geometry.prepared->rectangles.empty(), "rect-list geometry stage requested synthetic vertex rectangle shaders");
+    }
+    ResolvePreparedGraphics(geometry, pixel, 17u, {}, true, true);
+    Require(geometry.prepared->rectangleRequested, "overridden vertex rect-list stage did not request rectangle shaders");
 }
 
 void PreparationPriority(bool beforeSubmit) {

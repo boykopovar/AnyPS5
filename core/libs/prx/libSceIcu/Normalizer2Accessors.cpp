@@ -1,13 +1,17 @@
 #include "prx/libSceIcu/Normalizer2Accessors.hpp"
+#include "prx/libSceIcu/Set.hpp"
 #include "prx/libc/include/General.hpp"
 #include "norm2allmodes.h"
 #include "normalizer2impl.h"
 #include "unicode/normalizer2.h"
 #include "unicode/stringpiece.h"
+#include "unicode/uniset.h"
+#include "uset_imp.h"
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -62,6 +66,27 @@ TResult WithStatus(std::int32_t* error, const char* caller, TCall call) {
     const TResult result = call(status.Native());
     status.Store();
     return result;
+}
+
+struct GuestAdd {
+    USet* set;
+    decltype(Icu::SetAdder::add) add;
+};
+
+void CollectStart(USet* starts, UChar32 c) {
+    reinterpret_cast<std::vector<std::int32_t>*>(starts)->push_back(c);
+}
+
+template <typename TCollect>
+void AddStarts(const Icu::SetAdder* adder, const char* caller, TCollect collect) {
+    std::vector<std::int32_t> starts;
+    const USetAdder collector{reinterpret_cast<USet*>(&starts), CollectStart, nullptr, nullptr, nullptr, nullptr};
+    collect(collector);
+    for (const auto start : starts) {
+        GuestAdd target{};
+        if (!GuestCopyIn_nid_no_patch(&target, adder, sizeof(target)) || !target.add) GuestFault_nid_no_patch(caller);
+        target.add(target.set, start);
+    }
 }
 
 template <std::size_t Capacity, typename TLookup>
@@ -191,12 +216,52 @@ std::int8_t APS5_VABI _ZNK6icu_6815Normalizer2Impl29norm16HasDecompBoundaryBefor
     return static_cast<std::int8_t>(Native(impl, __func__)->norm16HasDecompBoundaryBefore(norm16));
 }
 
+std::int8_t APS5_VABI _ZNK6icu_6815Normalizer2Impl22hasDecompBoundaryAfterEi_nid_postfix(const Icu::Normalizer2Impl* impl,
+                                                                                        std::int32_t character) {
+    return static_cast<std::int8_t>(Native(impl, __func__)->hasDecompBoundaryAfter(character));
+}
+
+std::int8_t APS5_VABI _ZNK6icu_6815Normalizer2Impl28norm16HasDecompBoundaryAfterEt_nid_postfix(const Icu::Normalizer2Impl* impl,
+                                                                                             std::uint16_t norm16) {
+    return static_cast<std::int8_t>(Native(impl, __func__)->norm16HasDecompBoundaryAfter(norm16));
+}
+
+void APS5_VABI _ZNK6icu_6815Normalizer2Impl17addPropertyStartsEPK9USetAdderR10UErrorCode_nid_postfix(const Icu::Normalizer2Impl* impl,
+                                                                                                   const Icu::SetAdder* adder,
+                                                                                                   std::int32_t*) {
+    const auto* native = Native(impl, __func__);
+    AddStarts(adder, __func__, [native](const USetAdder& collector) {
+        UErrorCode unused = U_ZERO_ERROR;
+        native->addPropertyStarts(&collector, unused);
+    });
+}
+
+void APS5_VABI _ZNK6icu_6815Normalizer2Impl26addCanonIterPropertyStartsEPK9USetAdderR10UErrorCode_nid_postfix(
+    const Icu::Normalizer2Impl* impl, const Icu::SetAdder* adder, std::int32_t* error) {
+    const auto* native = Native(impl, __func__);
+    const char* caller = __func__;
+    AddStarts(adder, caller, [native, error, caller](const USetAdder& collector) {
+        WithStatus<bool>(error, caller, [native, &collector](UErrorCode& status) {
+            native->addCanonIterPropertyStarts(&collector, status);
+            return true;
+        });
+    });
+}
+
 std::int8_t APS5_VABI _ZNK6icu_6815Normalizer2Impl19ensureCanonIterDataER10UErrorCode_nid_postfix(const Icu::Normalizer2Impl* impl,
                                                                                                  std::int32_t* error) {
     const auto* native = Native(impl, __func__);
     return WithStatus<std::int8_t>(error, __func__, [native](UErrorCode& status) {
         return static_cast<std::int8_t>(native->ensureCanonIterData(status));
     });
+}
+
+void APS5_VABI _ZNK6icu_6815Normalizer2Impl12addLcccCharsERNS_10UnicodeSetE_nid_postfix(const Icu::Normalizer2Impl* impl,
+                                                                                    USet* set) {
+    const auto* native = Native(impl, __func__);
+    if (!set) throw std::invalid_argument(std::string(__func__) + ": null set");
+    auto* target = const_cast<icu::UnicodeSet*>(icu::UnicodeSet::fromUSet(Icu::NativeSet(set)));
+    native->addLcccChars(*target);
 }
 
 }

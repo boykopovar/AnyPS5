@@ -433,6 +433,13 @@ static void FinishSwitchFiber(void* fakeStackSave) {
     __sanitizer_finish_switch_fiber(fakeStackSave, nullptr, nullptr);
 }
 
+static void UnpoisonStack(const Fiber* fiber) {
+    const auto bounds = FiberBounds(fiber);
+    const auto bottom = reinterpret_cast<std::uintptr_t>(bounds.limit);
+    const auto top = reinterpret_cast<std::uintptr_t>(bounds.base);
+    __asan_unpoison_memory_region(bounds.limit, top - bottom);
+}
+
 [[gnu::noinline]] static void ReleaseContextlessStack() {
     const auto top = reinterpret_cast<std::uintptr_t>(ThreadState().threadStack);
     volatile std::uint8_t marker = 0;
@@ -447,13 +454,23 @@ static void StartSwitchFiber(void**, const StackBounds&) {}
 
 static void FinishSwitchFiber(void*) {}
 
+static void UnpoisonStack(const Fiber*) {}
+
 static void ReleaseContextlessStack() {}
 
 #endif
 
+static bool CopyGuestIn(void* dst, const void* src, std::size_t size) {
+    const auto preserved = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(dst, src, size);
+    errno = preserved;
+    return ok;
+}
+
 static Fiber* AsFiber(FiberObject* object) {
     auto* fiber = reinterpret_cast<Fiber*>(object);
-    return fiber && fiber->magic == FIBER_MAGIC ? fiber : nullptr;
+    std::uint64_t magic = 0;
+    return fiber && CopyGuestIn(&magic, &fiber->magic, sizeof(magic)) && magic == FIBER_MAGIC ? fiber : nullptr;
 }
 
 extern "C" [[noreturn]] void Aps5FiberMain_nid_no_patch(Fiber* fiber) {
@@ -476,6 +493,7 @@ extern "C" [[noreturn]] [[gnu::no_sanitize_address]] void Aps5FiberEntry_nid_no_
 #endif
 
 static void PrepareInitialStack(Fiber* fiber) {
+    UnpoisonStack(fiber);
     const auto top = reinterpret_cast<std::uintptr_t>(StackTop(fiber)) & ~static_cast<std::uintptr_t>(15);
     auto* frame = reinterpret_cast<InitialFrame*>(top - 256);
     std::memset(frame, 0, sizeof(*frame));
@@ -527,6 +545,7 @@ static void AttachStack(Fiber* fiber, void* addr_context, uint64_t size_context)
 
 static void DetachStack(Fiber* fiber) {
     if (!fiber->context) return;
+    UnpoisonStack(fiber);
     UnpinStack(fiber->context, fiber->contextSize);
     ReleaseHostStack(fiber);
 }
@@ -566,13 +585,6 @@ static void Resume(Fiber* target, void** save, std::uint64_t argOnRun, void** as
     if (asanFakeStackSave) FinishSwitchFiber(*asanFakeStackSave);
 }
 
-static bool CopyGuestIn(void* dst, const void* src, std::size_t size) {
-    const auto preserved = errno;
-    const bool ok = GuestCopyIn_nid_no_patch(dst, src, size);
-    errno = preserved;
-    return ok;
-}
-
 static bool CopyFiberName(char (&out)[FIBER_MAX_NAME_LENGTH + 1], const char* name) {
     std::memset(out, 0, sizeof(out));
     for (std::size_t i = 0; i < FIBER_MAX_NAME_LENGTH; ++i) {
@@ -591,6 +603,7 @@ static int32_t InitializeFiber(FiberObject* object, const char* name, GuestFiber
     if ((flags & ~(FIBER_FLAG_NO_ULOBJMGR | FIBER_FLAG_CONTEXT_SIZE_CHECK | FIBER_FLAG_SET_FPU_REGISTERS)) != 0) throw std::runtime_error("_sceFiberInitializeWithInternalOptionImpl: unsupported flags " + std::to_string(flags));
     char localName[FIBER_MAX_NAME_LENGTH + 1];
     if (!CopyFiberName(localName, name)) return SCE_FIBER_ERROR_INVALID;
+    if (!GuestWritable_nid_no_patch(object, FIBER_OBJECT_SIZE)) return SCE_FIBER_ERROR_INVALID;
     auto* fiber = reinterpret_cast<Fiber*>(object);
     if (fiber->magic == FIBER_MAGIC) {
         const auto state = fiber->state.load(std::memory_order_acquire);
@@ -758,11 +771,9 @@ int32_t APS5_VABI sceFiberOptParamInitialize(FiberOptParam* opt_param) {
     std::uint8_t block[FIBER_OPT_PARAM_SIZE] = {};
     std::memcpy(block, &FIBER_OPT_PARAM_MAGIC, sizeof(FIBER_OPT_PARAM_MAGIC));
     const auto preserved = errno;
-    if (!GuestCopyOut_nid_no_patch(opt_param, block, sizeof(block))) {
-        errno = preserved;
-        return SCE_FIBER_ERROR_INVALID;
-    }
+    const bool stored = GuestCopyOut_nid_no_patch(opt_param, block, sizeof(block));
     errno = preserved;
+    if (!stored) GuestFault_nid_no_patch(__func__);
     return SCE_OK;
 }
 

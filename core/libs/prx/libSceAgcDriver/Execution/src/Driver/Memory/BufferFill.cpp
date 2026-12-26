@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DwordPatternFill.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include <algorithm>
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
@@ -39,6 +40,33 @@ bool matchesDwordPatternFillKernel(std::span<const std::uint32_t> code) {
     const auto compares = code.subspan(comparesAt, comparesSwapped.size());
     if (!std::equal(before.begin(), before.end(), code.begin()) || !std::equal(after.begin(), after.end(), code.begin() + comparesAt + comparesSwapped.size())) return false;
     return std::equal(compares.begin(), compares.end(), kernel.begin() + comparesAt) || std::equal(compares.begin(), compares.end(), comparesSwapped.begin());
+}
+
+std::optional<Graphics::MemoryValueFill> matchGcnMemoryValueKernel(std::span<const std::uint32_t> packet, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> kernel, std::uint64_t inputBytes) {
+    if (compute.numThreads != std::array<std::uint32_t, 3>{64u, 1u, 1u} || compute.threadIdComponentCount == 0u || packet[2] != 1u || packet[3] != 1u) return std::nullopt;
+    if (code.size() < kernel.size() || !std::equal(kernel.begin(), kernel.end(), code.begin())) return std::nullopt;
+    const auto stride = (userData[1] >> 16u) & 0x3fffu;
+    const bool swizzled = ((userData[1] >> 31u) & 1u) != 0;
+    const bool addTid = ((userData[3] >> 23u) & 1u) != 0;
+    const auto type = userData[3] >> 30u;
+    const auto dataFormat = (userData[3] >> 15u) & 0xfu;
+    const auto valueStride = (userData[5] >> 16u) & 0x3fffu;
+    const auto valueBytes = valueStride == 0 ? static_cast<std::uint64_t>(userData[6]) : static_cast<std::uint64_t>(userData[6]) * valueStride;
+    if (type != 0 || stride != 4 || swizzled || addTid || dataFormat != 4u || valueBytes < inputBytes) return std::nullopt;
+    const auto dwords = std::min<std::uint64_t>(static_cast<std::uint64_t>(packet[1]) * 64u, userData[2]);
+    const auto address = userData[0] | (static_cast<std::uint64_t>(userData[1] & 0xfffu) << 32u);
+    const auto valueAddress = userData[4] | (static_cast<std::uint64_t>(userData[5] & 0xfffu) << 32u);
+    if (dwords == 0 || valueAddress == 0 || (valueAddress & 3u) != 0) return std::nullopt;
+    return Graphics::MemoryValueFill{address, static_cast<std::size_t>(dwords * 4u), valueAddress};
+}
+
+std::optional<Graphics::MemoryValueFill> matchGcnMemoryValueFill(std::span<const std::uint32_t> packet, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, const ShaderRecompiler::ShaderComputeStageInfo& compute) {
+    static constexpr std::array<std::uint32_t, 13> kernel{0xbeeb03ffu, 0x00000009u, 0xc2020500u, 0x936ac008u, 0xd2ba0000u, 0x0401006au, 0xbf8c007fu, 0x7e020204u, 0xd1a80004u, 0x00020002u, 0xe0102000u, 0x80000100u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 14> countedKernel{0xbeeb03ffu, 0x0000000au, 0x936ac008u, 0xc2420500u, 0x4a00006au, 0xbf8c007fu, 0x7da80005u, 0xbf880005u, 0x7e020204u, 0xd1a80004u, 0x00020002u, 0xe0102000u, 0x80000100u, 0xbf810000u};
+    if (auto fill = matchGcnMemoryValueKernel(packet, code, userData, compute, kernel, 4u)) return fill;
+    auto fill = matchGcnMemoryValueKernel(packet, code, userData, compute, countedKernel, 8u);
+    if (fill) fill->countAddress = fill->valueAddress + 4u;
+    return fill;
 }
 
 }
@@ -138,7 +166,8 @@ std::optional<DwordPatternFill> MatchClampedGlobalFill(std::span<const std::uint
 std::optional<Graphics::MemoryValueFill> MatchMemoryValueBufferFill(std::span<const std::uint32_t> packet, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, const ShaderRecompiler::ShaderComputeStageInfo& compute) {
     static const bool enabled = std::getenv("APS5_NO_FILL_HLE") == nullptr;
     if (!enabled || userData.size() != 8 || packet.size() < 5 || (packet[4] & 0x20u) != 0 || !compute.groupIdEnable[0]) return std::nullopt;
-    const auto fill = Graphics::MatchMemoryValueFill(code, userData, compute.numThreads, {packet[1], packet[2], packet[3]});
+    auto fill = Graphics::MatchMemoryValueFill(code, userData, compute.numThreads, {packet[1], packet[2], packet[3]});
+    if (!fill) fill = matchGcnMemoryValueFill(packet, code, userData, compute);
     if (!fill) return std::nullopt;
     if (fill->address % 16u != 0 || fill->bytes % 16u != 0) return std::nullopt;
     return fill;
@@ -198,9 +227,9 @@ void Driver::fillClearCount(const Graphics::StorageTexture::FillCoverage& covera
     static constexpr std::array<const char*, 8> names{"none", "exact", "inside", "around", "straddle", "several", "keys", "layer"};
     static AgcDriver::Mutex countsMutex;
     static std::array<std::uint64_t, 8> counts{}, coverBytes{};
-    static std::map<std::uint32_t, std::uint64_t> coveredFormats;
-    static std::map<std::string, std::uint64_t> refusals;
-    static std::map<std::uint32_t, std::uint64_t> keyCodes;
+    static auto& coveredFormats = *new std::map<std::uint32_t, std::uint64_t>;
+    static auto& refusals = *new std::map<std::string, std::uint64_t>;
+    static auto& keyCodes = *new std::map<std::uint32_t, std::uint64_t>;
     static std::uint64_t clears = 0, clearedBytes = 0, layerClears = 0, withOthers = 0, othersInside = 0, discards = 0;
     static auto lastReport = std::chrono::steady_clock::now();
     std::lock_guard lock(countsMutex);
@@ -275,15 +304,23 @@ bool Driver::fillBuffer(QueueState& queue, std::uint32_t queueId, std::span<cons
         bytes = dwordFill->bytes;
         pattern = dwordFill->pattern;
     } else if (memoryFill) {
-        drainPendingInputWrites(queueId, {{memoryFill->valueAddress, 4}});
+        const std::size_t inputBytes = memoryFill->countAddress != 0 ? 8u : 4u;
+        drainPendingInputWrites(queueId, {{memoryFill->valueAddress, inputBytes}});
         GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Fill);
         inputLock.lock();
         recordLabelsForPacket(localDevice.get(), queueId);
-        if (!GuestMemory::Accessible(reinterpret_cast<const void*>(memoryFill->valueAddress), 4)) return false;
+        if (!GuestMemory::Accessible(reinterpret_cast<const void*>(memoryFill->valueAddress), inputBytes)) return false;
         GuestMemory::Read(memoryFill->valueAddress, std::as_writable_bytes(std::span(pattern).first(1)), 4);
         std::fill(pattern.begin() + 1, pattern.end(), pattern[0]);
         base = memoryFill->address;
         bytes = memoryFill->bytes;
+        if (memoryFill->countAddress != 0) {
+            std::uint32_t count = 0;
+            GuestMemory::Read(memoryFill->countAddress, std::as_writable_bytes(std::span(&count, 1)), 4);
+            bytes = std::min<std::size_t>(bytes, static_cast<std::size_t>(count) * 4u);
+            if (bytes == 0) return true;
+            if (bytes % 16u != 0) return false;
+        }
     } else if (MatchesPatternFillKernel(code, userData, compute) || MatchesGcnPatternFillKernel(code, userData, compute)) {
         const auto range = MatchesGcnPatternFillKernel(code, userData, compute) ? DecodeGcnPatternFillRange(userData, packet) : DecodePatternFillRange(userData, packet);
         if (!range) return false;
@@ -313,8 +350,10 @@ bool Driver::fillBuffer(QueueState& queue, std::uint32_t queueId, std::span<cons
             }
         }
         if (groups[1] != 1 || groups[2] != 1) return false;
-        const auto records = std::min<std::uint64_t>(static_cast<std::uint64_t>(groups[0]) * 64u, numRecords);
+        const auto launched = (packet[4] & 0x20u) != 0 ? std::uint64_t{packet[1]} : std::uint64_t{groups[0]} * 64u;
+        const auto records = std::min<std::uint64_t>(launched, numRecords);
         base = userData[0] | (static_cast<std::uint64_t>(userData[1] & 0xffffu) << 32u);
+        if (base % 16u != 0) return false;
         bytes = static_cast<std::size_t>(records * 16u);
         if (MatchesBufferPatternFillKernel(code)) {
             const auto source = userData[4] | (static_cast<std::uint64_t>(userData[5] & 0xffffu) << 32u);
@@ -428,8 +467,13 @@ void Driver::storeBufferFill(std::uint32_t queueId, std::uint64_t base, std::siz
         const auto chunk = std::min<std::size_t>(bytes, 1u << 20u);
         block.resize(chunk);
         for (std::size_t at = 0; at < chunk; at += 16) std::memcpy(block.data() + at, pattern.data(), 16);
-        for (std::size_t done = 0; done < bytes; done += chunk) GuestMemory::Write(base + done, std::span<const std::byte>(block).first(std::min(chunk, bytes - done)), 16);
+        for (std::size_t done = 0; done < bytes; done += chunk) {
+            const auto piece = std::min<std::size_t>(chunk, bytes - done);
+            GuestMemory::Write(base + done, std::span<const std::byte>(block).first(piece), 16, [&] { FrameRecorder::NoteGpuFill(base + done, piece, pattern); });
+        }
         phase(FillCpu);
+    } else {
+        FrameRecorder::NoteGpuFill(base, bytes, pattern);
     }
     if (noteMetadata && uniform) {
         Graphics::NoteDepthMetadataFill(base, bytes, pattern[0]);

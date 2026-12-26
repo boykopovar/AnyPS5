@@ -10,7 +10,7 @@
 
 namespace XmlDom {
 
-struct Generation {
+struct Generation : std::enable_shared_from_this<Generation> {
     Buffers buffers;
     std::vector<Buffers> lentBuffers;
     bool lent = false;
@@ -18,8 +18,12 @@ struct Generation {
     bool alive = true;
     bool writable = false;
     std::unique_ptr<WritableTree> tree;
+    XmlMemAllocator* allocator = nullptr;
+    void* userData = nullptr;
+    Generation* retiredNext = nullptr;
 };
 
+std::shared_ptr<Generation> NewGeneration();
 int DocumentInitialize(XmlHandle* document, const XmlHandle* initializer);
 void DocumentCreate(XmlHandle* document, XmlMemAllocator* allocator, void* userData, std::shared_ptr<Generation> generation);
 void DocumentCopy(XmlHandle* document, const XmlHandle* other);
@@ -49,10 +53,15 @@ enum class NodeQuery { Root, DocRoot, FirstChild, Sibling, Parent, LastChild, Fi
 enum class StringQuery { NodeName, Text, SkippedText, AttributeName, AttributeValue, Entity };
 enum class NumberQuery { NodeType, EntityType, HasChildNodes, HasAttributes };
 
-XmlNodeId* DocumentNode(XmlNodeId* result, const XmlHandle* document, NodeQuery query, XmlNodeId node);
-XmlString* DocumentString(XmlString* result, const XmlHandle* document, StringQuery query, XmlNodeId node);
-XmlString* DocumentAttribute(XmlString* result, const XmlHandle* document, XmlNodeId node, const XmlString* name);
+XmlNodeId* GenerationNode(XmlNodeId* result, Generation& generation, NodeQuery query, XmlNodeId node, const char* function);
+XmlNodeId* DocumentNode(XmlNodeId* result, const XmlHandle* document, NodeQuery query, XmlNodeId node, const char* function);
+XmlString* WriteResultString(XmlString* result, const char* text, std::size_t size, const char* function);
+XmlString* GenerationString(XmlString* result, Generation& generation, StringQuery query, XmlNodeId node, const char* function);
+XmlString* DocumentString(XmlString* result, const XmlHandle* document, StringQuery query, XmlNodeId node, const char* function);
+XmlString* DocumentAttribute(XmlString* result, const XmlHandle* document, XmlNodeId node, const XmlString* name, const char* function);
 std::uint32_t DocumentNumber(const XmlHandle* document, NumberQuery query, XmlNodeId node);
+int GenerationChildren(Generation& generation, XmlNodeId node, XmlHandle* list);
+int GenerationAttributes(Generation& generation, XmlNodeId node, XmlHandle* list);
 int DocumentChildNodes(const XmlHandle* document, XmlNodeId node, XmlHandle* list);
 int DocumentAttributes(const XmlHandle* document, XmlNodeId node, XmlHandle* list);
 XmlNodeId NodeListFindByName(const XmlHandle* list, const std::string& name);
@@ -63,5 +72,9 @@ std::uint32_t GenerationNodeType(const Generation& generation, XmlNodeId id);
 bool GenerationHasChildNodes(const Generation& generation, XmlNodeId id);
 bool GenerationHasAttributes(const Generation& generation, XmlNodeId id);
 const char* GenerationNodeName(const Generation& generation, XmlNodeId id);
+XmlNodeId GenerationAppendChild(Generation& generation, XmlNodeId parent, XmlNodeId child);
+XmlNodeId GenerationRemoveChild(Generation& generation, XmlNodeId parent, XmlNodeId child);
+XmlNodeId GenerationInsertBefore(Generation& generation, XmlNodeId parent, XmlNodeId newChild, XmlNodeId refChild);
+void GenerationOwnerDocument(Generation& generation, XmlHandle* result);
 
 }

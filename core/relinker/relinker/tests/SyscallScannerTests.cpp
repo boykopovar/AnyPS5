@@ -277,10 +277,12 @@ void RequireUnimportedPathconfStubFails(const std::string& binary) {
 void RequireRoutedStubsNeedAnImport(const std::string& binary) {
     for (const auto& [number, name] : {std::pair<std::uint32_t, std::string>{9, "link"}, {57, "symlink"}, {58, "readlink"}, {191, "pathconf"}}) {
         const auto output = RunScanner(binary, NumberedStub(number));
-        require(output.find("Routing SDK syscall stub " + std::to_string(number) + " at code offset 0x0") != std::string::npos,
-                "Relinker did not collect SDK syscall stub " + std::to_string(number) + " for routing:\n" + output);
+        require(output.find("Routing SDK syscall stub") == std::string::npos,
+                "Relinker reported a route for SDK syscall stub " + std::to_string(number) + ", which it cannot route:\n" + output);
         require(output.find("Homebrew ps5-payload-dev syscall stub " + std::to_string(number) + " cannot be routed: missing libkernel " + name + " import") != std::string::npos,
                 "Relinker did not report the missing " + name + " import:\n" + output);
+        require(output.find("--trap-sdk-syscall-stubs replaces the stub's syscall with UD2") != std::string::npos,
+                "Relinker did not name --trap-sdk-syscall-stubs for the unroutable stub " + std::to_string(number) + ":\n" + output);
         require(output.find("Forbidden syscall instruction") == std::string::npos,
                 "Relinker reported routed SDK syscall stub " + std::to_string(number) + " as an unknown syscall:\n" + output);
     }
@@ -334,7 +336,7 @@ void RequireUnknownSyscallsStillFail(const std::string& binary) {
 int main(const int argc, char** argv) {
     try {
         require(argc == 2, "usage: syscall_scanner_tests <relinker>");
-        const std::string binary = argv[1];
+        const std::string binary = RelinkerArgument(argv);
 
         RequireNumber(binary, NumberedStub(20), "syscall number 20", "64-bit constant stub");
         RequireNumber(binary, kUnsignedStub, "syscall number 57", "32-bit constant stub");

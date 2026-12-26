@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 
 using namespace FreeType;
@@ -39,7 +40,8 @@ static void Compare(GuestLibrary& library, FT_Library native, unsigned char mode
     GuestBitmap source{rows, mode == FT_PIXEL_MODE_LCD ? width * 3 : width, static_cast<std::int32_t>(pitch), pixels.data(),
                        static_cast<std::uint16_t>(mode == FT_PIXEL_MODE_MONO ? 2 : 256), mode, 0, nullptr};
     FT_Bitmap nativeSource{source.rows, source.width, source.pitch, source.buffer, source.num_grays, source.pixel_mode, 0, nullptr};
-    GuestBitmap guest{};
+    auto guestPtr = std::make_unique<GuestBitmap>();
+    auto& guest = *guestPtr;
     FT_Bitmap expected{};
     FT_Bitmap_Init(&expected);
     Require(FT_Bitmap_Copy_nid_postfix(&library, &source, &guest) == FT_Bitmap_Copy(native, &nativeSource, &expected));
@@ -58,11 +60,13 @@ int main() {
             Compare(library, native, mode, 3, 3, strength, 2 * strength);
         }
     }
-    GuestBitmap bitmap{};
+    auto bitmapPtr = std::make_unique<GuestBitmap>();
+    auto& bitmap = *bitmapPtr;
     Require(FT_Bitmap_Embolden_nid_postfix(nullptr, &bitmap, 64, 64) == FT_Err_Invalid_Library_Handle);
     Require(FT_Bitmap_Embolden_nid_postfix(&library, nullptr, 64, 64) == FT_Err_Invalid_Argument);
     unsigned char pixel = 0x80;
-    GuestBitmap bounded{1, 1, 1, &pixel, 256, FT_PIXEL_MODE_GRAY, 0, nullptr};
+    auto boundedPtr = std::make_unique<GuestBitmap>(GuestBitmap{1, 1, 1, &pixel, 256, FT_PIXEL_MODE_GRAY, 0, nullptr});
+    auto& bounded = *boundedPtr;
     Require(FT_Bitmap_Embolden_nid_postfix(&library, &bounded, std::numeric_limits<FT_Pos>::max(), 0) == FT_Err_Invalid_Argument);
     if constexpr (sizeof(FT_Pos) > sizeof(FT_Int)) {
         constexpr std::int64_t minimumRounded = static_cast<std::int64_t>(std::numeric_limits<FT_Int>::min()) * 64 - 32;

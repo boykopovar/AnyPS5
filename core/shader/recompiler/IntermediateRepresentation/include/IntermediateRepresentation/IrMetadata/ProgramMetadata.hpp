@@ -8,6 +8,7 @@
 #include "IntermediateRepresentation/IrMetadata/ResourceInfo.hpp"
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ShaderRecompiler {
@@ -35,9 +36,11 @@ struct IrProgramMetadata {
     std::uint32_t pixelPerspectiveInputs = 0;
     std::uint32_t pixelVertexOrderInputs = 0;
     std::uint32_t pixelFirstVertexInputs = 0;
+    bool directedF32Interpolation = false;
     bool pixelIteratesSamples = false;
     bool barycentricEmulation = false;
     bool barycentricBuiltinsUnnormalized = false;
+    bool barycentricBuiltinsReadFragCoord = false;
     bool invalidatesCaches = false;
     std::vector<IrValue*> dynamicReads;
     std::vector<NanSpeculationCheck> nanSpeculationChecks;
@@ -50,6 +53,7 @@ struct IrProgramMetadata {
     std::uint32_t nanSpeculationPrunedChecks = 0u;
     std::uint32_t nanSpeculationFastOps = 0u;
     std::uint32_t nanSpeculationRepairedOps = 0u;
+    std::unordered_map<const IrValue*, std::vector<IrValue*>> bindlessHandleWords;
     bool shaderInfoComplete = false;
     IrBindingLayout bindings;
     bool bindingLayoutComplete = false;
@@ -60,8 +64,10 @@ struct IrProgramMetadata {
     std::uint32_t vectorWindowIndexedReadSlot = 0;
     std::uint32_t vectorWindowIndexedWriteSlot = 0;
     bool splitState = false;
+    bool wholeWaveWorkgroup = false;
     std::uint32_t tessellationControlStride = 0;
     std::uint32_t tessellationPatchStride = 0;
+    std::uint32_t tessellationGeometryItemDwords = 0;
     std::uint32_t tessellationSharedStride = 0;
 };
 
