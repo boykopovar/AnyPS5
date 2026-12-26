@@ -206,11 +206,25 @@ def expected_deletions(deleted, positions, upstream_added, upstream_deleted, ups
     return expected
 
 
+def unique_merge_base(root, first, second, side):
+    result = subprocess.run(["git", "-C", str(root), "merge-base", "--all", first, second],
+                            capture_output=True, encoding="utf-8", errors="replace")
+    candidates = result.stdout.splitlines()
+    if result.returncode == 1 or (result.returncode == 0 and not candidates):
+        raise RuntimeError(f"{side}: histories have no common merge base between {first} and {second}")
+    if result.returncode:
+        raise RuntimeError(f"git merge-base --all failed: {result.stderr.strip() or result.returncode}")
+    if len(candidates) > 1:
+        raise RuntimeError(f"{side}: ambiguous merge base between {first} and {second}; candidates: "
+                           + ", ".join(candidates))
+    return candidates[0]
+
+
 def verify(root, old, new, onto):
     old, new, onto_commit = (git(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^0").strip()
                              for ref in (old, new, onto))
-    old_base = git(root, "merge-base", old, onto_commit).strip()
-    new_base = git(root, "merge-base", new, onto_commit).strip()
+    old_base = unique_merge_base(root, old, onto_commit, "old branch")
+    new_base = unique_merge_base(root, new, onto_commit, "new branch")
     problems = []
     old_people, new_people = people(root, old_base, old), people(root, new_base, new)
     if old_people != new_people:
