@@ -10,11 +10,13 @@
 #include "prx/libSceAgcDriver/Graphics/include/PlaceholderImages.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -900,6 +902,13 @@ void RunSingleKeys(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
 }
 
 void RunUniformSingleClear(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
+    using AgcDriver::Graphics::RuntimeSwitch;
+    namespace RuntimeSwitches = AgcDriver::Graphics::RuntimeSwitches;
+    struct Restore {
+        bool set;
+        ~Restore() { RuntimeSwitches::Assign(RuntimeSwitch::NoGpuSingleKeys, set); }
+    } restore{RuntimeSwitches::Set(RuntimeSwitch::NoGpuSingleKeys)};
+    RuntimeSwitches::Assign(RuntimeSwitch::NoGpuSingleKeys, true);
     auto* texels = block;
     auto* keys = block + KeysOffset;
     const auto surface = AddressOf(texels);
@@ -989,6 +998,389 @@ void RunUniformFillClear(AgcDriver::VulkanDevice& device, std::uint8_t* block, b
     char message[256];
     std::snprintf(message, sizeof(message), "%s: %zu of %u written-back texels are neither the kernel's write nor the filled texel", what.c_str(), wrong, Side * Side);
     Require(wrong == 0, message);
+}
+
+void RunGpuSingleKeys(AgcDriver::VulkanDevice& device, std::uint8_t* block, bool uniform, bool gpu) {
+    using AgcDriver::Graphics::RuntimeSwitch;
+    namespace RuntimeSwitches = AgcDriver::Graphics::RuntimeSwitches;
+    auto* texels = block;
+    auto* keys = block + KeysOffset;
+    const auto surface = AddressOf(texels);
+    std::vector<std::uint32_t> original(SurfaceBytes / 4, 0x55555555u);
+    for (std::size_t index = 0; index < original.size(); index += 64) original[index] = uniform ? 0x11223344u : 0x01000000u + static_cast<std::uint32_t>(index);
+    std::memcpy(texels, original.data(), SurfaceBytes);
+    std::memset(keys, 0x10, KeyBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto texture = TextureDescriptor(texels, keys);
+    std::vector<std::uint32_t> writeData(16, 0u);
+    std::copy(texture.begin(), texture.end(), writeData.begin() + 4);
+    struct Restore {
+        bool set;
+        ~Restore() { RuntimeSwitches::Assign(RuntimeSwitch::NoGpuSingleKeys, set); }
+    } restore{RuntimeSwitches::Set(RuntimeSwitch::NoGpuSingleKeys)};
+    RuntimeSwitches::Assign(RuntimeSwitch::NoGpuSingleKeys, !gpu);
+    std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+    const bool imported = AgcDriver::Graphics::HostImportFor(device.graphicsContext(), surface, SurfaceBytes) != nullptr && AgcDriver::GuestMemory::Watched(surface, SurfaceBytes);
+    const auto uploads = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+    Dispatch(device, WriteCode, writeData);
+    const auto image = StorageTexture::FindPending(surface, SurfaceBytes);
+    Require(image != nullptr && image->UploadedKeys() == DccKeys::Uncompressed, "comp-to-single keys expanded on the GPU: the first write did not store the keys uncompressed");
+    RequireKeys(keys, 0xff, "comp-to-single keys expanded on the GPU: the keys after the first write");
+    const auto& uploaded = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+    const auto added = [&](LookupOutcomes::Kind kind) { return uploaded[kind] - uploads[kind]; };
+    char outcome[256];
+    std::snprintf(outcome, sizeof(outcome), "comp-to-single keys (%s, switch %s, %s): the first write uploaded %llu direct, %llu cleared and %llu read on the CPU", uniform ? "uniform" : "per block", gpu ? "on" : "off", imported ? "imported and watched" : "not imported or not watched", static_cast<unsigned long long>(added(LookupOutcomes::UploadDirect)), static_cast<unsigned long long>(added(LookupOutcomes::UploadClear)), static_cast<unsigned long long>(added(LookupOutcomes::UploadCpu)));
+    if (gpu && imported && !uniform) Require(added(LookupOutcomes::UploadDirect) == 1 && added(LookupOutcomes::UploadClear) == 0 && added(LookupOutcomes::UploadCpu) == 0, outcome);
+    else if (uniform) Require(added(LookupOutcomes::UploadClear) == 1 && added(LookupOutcomes::UploadCpu) == 0, outcome);
+    else Require(added(LookupOutcomes::UploadCpu) == 1 && added(LookupOutcomes::UploadClear) == 0, outcome);
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test comp-to-single keys expanded on the GPU");
+    device.WaitIdle();
+    const AgcDriver::Graphics::ColorTargetLayout layout(Side, Side, AgcDriver::Graphics::ColorTileMode::RenderTarget, 4);
+    std::size_t wrong = 0;
+    for (std::uint32_t y = 0; y < Side; ++y) {
+        for (std::uint32_t x = 0; x < Side; ++x) {
+            const auto offset = layout.Offset(x, y);
+            std::uint32_t texel = 0;
+            std::memcpy(&texel, texels + offset, 4);
+            const auto expected = y == 0 && x < Threads ? 0xffffffffu : original[offset / 256 * 64];
+            if (texel != expected) ++wrong;
+        }
+    }
+    char message[320];
+    std::snprintf(message, sizeof(message), "comp-to-single keys (%s, switch %s): %zu of %u written-back texels are neither the kernel's write nor the first texel of their 256-byte block", uniform ? "uniform" : "per block", gpu ? "on" : "off", wrong, Side * Side);
+    Require(wrong == 0, message);
+}
+
+void RunGpuSingleKeysBehindWriter(AgcDriver::VulkanDevice& device, std::uint8_t* block, bool submitted) {
+    constexpr std::size_t CopyBytes = 256;
+    constexpr std::array<std::size_t, 2> WrittenBlocks{5, 200};
+    auto* texels = block;
+    auto* keys = block + KeysOffset;
+    auto* source = block + CopiedKeysOffset;
+    const auto surface = AddressOf(texels);
+    std::vector<std::uint32_t> original(SurfaceBytes / 4, 0x11223344u);
+    std::memcpy(texels, original.data(), SurfaceBytes);
+    std::memset(keys, 0x10, KeyBytes);
+    for (std::uint32_t index = 0; index < CopyBytes / 4; ++index) {
+        const auto value = 0xa0000000u + index;
+        std::memcpy(source + index * 4, &value, 4);
+    }
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto texture = TextureDescriptor(texels, keys);
+    std::vector<std::uint32_t> writeData(16, 0u);
+    std::copy(texture.begin(), texture.end(), writeData.begin() + 4);
+    std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+    Require(AgcDriver::Graphics::HostImportFor(device.graphicsContext(), surface, SurfaceBytes) != nullptr, "comp-to-single keys behind a GPU writer: the surface is not imported");
+    if (!AgcDriver::GuestMemory::Watched(surface, SurfaceBytes)) {
+        std::puts("host imports are compared, not watched: comp-to-single keys behind a GPU writer are not tested");
+        return;
+    }
+    device.WaitIdle();
+    for (const auto written : WrittenBlocks) {
+        std::vector<std::uint32_t> copyData(16, 0u);
+        const auto from = BufferDescriptor(source, CopyBytes);
+        const auto to = BufferDescriptor(texels + written * CopyBytes, CopyBytes);
+        std::copy(from.begin(), from.end(), copyData.begin());
+        std::copy(to.begin(), to.end(), copyData.begin() + 4);
+        Dispatch(device, CopyKeysCode, copyData, false);
+    }
+    auto* recorder = AgcDriver::Graphics::Recorder::Active();
+    Require(recorder != nullptr, "comp-to-single keys behind a GPU writer: no active recorder");
+    if (submitted) recorder->Submit();
+    const bool pendingBefore = recorder->PendingWriteOverlaps(surface, SurfaceBytes);
+    Require(pendingBefore || submitted, "comp-to-single keys behind a GPU writer: the writer is not pending before the upload");
+    const auto waits = AgcDriver::Graphics::Recorder::ThreadHookWaits();
+    const auto uploads = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+    Dispatch(device, WriteCode, writeData, false);
+    const auto waited = AgcDriver::Graphics::Recorder::ThreadHookWaits() - waits;
+    const auto& uploaded = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+    const auto added = [&](LookupOutcomes::Kind kind) { return uploaded[kind] - uploads[kind]; };
+    char outcome[320];
+    std::snprintf(outcome, sizeof(outcome), "comp-to-single keys behind a GPU writer (%s batch): %llu hook waits, %llu direct, %llu cleared and %llu CPU uploads", submitted ? "submitted" : "open", static_cast<unsigned long long>(waited), static_cast<unsigned long long>(added(LookupOutcomes::UploadDirect)), static_cast<unsigned long long>(added(LookupOutcomes::UploadClear)), static_cast<unsigned long long>(added(LookupOutcomes::UploadCpu)));
+    Require(waited == 0 && added(LookupOutcomes::UploadDirect) == 1 && added(LookupOutcomes::UploadClear) == 0 && added(LookupOutcomes::UploadCpu) == 0, outcome);
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test comp-to-single keys behind a GPU writer");
+    device.WaitIdle();
+    const AgcDriver::Graphics::ColorTargetLayout layout(Side, Side, AgcDriver::Graphics::ColorTileMode::RenderTarget, 4);
+    std::size_t wrong = 0;
+    for (std::uint32_t y = 0; y < Side; ++y) {
+        for (std::uint32_t x = 0; x < Side; ++x) {
+            const auto offset = layout.Offset(x, y);
+            std::uint32_t texel = 0;
+            std::memcpy(&texel, texels + offset, 4);
+            const auto written = std::find(WrittenBlocks.begin(), WrittenBlocks.end(), offset / CopyBytes) != WrittenBlocks.end();
+            const auto expected = y == 0 && x < Threads ? 0xffffffffu : written ? 0xa0000000u : 0x11223344u;
+            if (texel != expected) ++wrong;
+        }
+    }
+    char message[320];
+    std::snprintf(message, sizeof(message), "comp-to-single keys behind a GPU writer (%s batch): %zu of %u written-back texels are wrong", submitted ? "submitted" : "open", wrong, Side * Side);
+    Require(wrong == 0, message);
+}
+
+enum class SingleKeyPending {
+    Writer,
+    UnitShadow,
+};
+
+struct SingleKeyShape {
+    std::uint32_t format;
+    std::uint32_t elementBytes;
+    std::uint32_t levels;
+    SingleKeyPending pending;
+};
+
+constexpr std::size_t ShapeBlockBytes = 8 * 65536;
+constexpr std::size_t ShapeKeysOffset = 5 * 65536;
+constexpr std::size_t ShapeSourceOffset = 6 * 65536;
+
+std::vector<std::uint8_t> RunSingleKeyShape(AgcDriver::VulkanDevice& device, std::uint8_t* block, const SingleKeyShape& shape, bool gpu) {
+    using AgcDriver::Graphics::RuntimeSwitch;
+    namespace RuntimeSwitches = AgcDriver::Graphics::RuntimeSwitches;
+    constexpr std::size_t CopyBytes = 256;
+    constexpr std::size_t UnitBytes = 65536;
+    constexpr std::array<std::size_t, 2> WrittenBlocks{5, 200};
+    const bool shadowed = shape.pending == SingleKeyPending::UnitShadow;
+    char name[160];
+    std::snprintf(name, sizeof(name), "comp-to-single keys, %u-byte elements, %u mips, %s, switch %s", shape.elementBytes, shape.levels, shadowed ? "unit shadow pending" : "GPU writer pending", gpu ? "on" : "off");
+    const std::string what = name;
+    auto* texels = block;
+    auto* keys = block + ShapeKeysOffset;
+    auto* source = block + ShapeSourceOffset;
+    const auto surface = AddressOf(texels);
+    auto texture = TextureDescriptor(texels, keys, shape.format);
+    texture[3] |= (shape.levels - 1u) << 16u;
+    texture[5] |= (shape.levels - 1u) << 4u;
+    const auto geometry = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(texture));
+    const auto bytes = static_cast<std::size_t>(geometry.layerBytes);
+    Require(geometry.mips.size() == shape.levels && bytes >= UnitBytes && bytes <= ShapeKeysOffset, what + ": the surface does not fit the test block");
+    std::vector<std::uint8_t> truth(bytes);
+    for (std::size_t index = 0; index < bytes; ++index) truth[index] = static_cast<std::uint8_t>(index * 131u + (index >> 8u) * 29u + 7u);
+    std::memcpy(texels, truth.data(), bytes);
+    if (shadowed) std::memset(texels, 0x33, UnitBytes);
+    std::memset(keys, 0x10, bytes / 256);
+    for (std::size_t index = 0; index < CopyBytes; ++index) source[index] = static_cast<std::uint8_t>(0xc1u + index * 7u);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    std::vector<std::uint32_t> writeData(16, 0u);
+    std::copy(texture.begin(), texture.end(), writeData.begin() + 4);
+    struct Restore {
+        bool set;
+        ~Restore() { RuntimeSwitches::Assign(RuntimeSwitch::NoGpuSingleKeys, set); }
+    } restore{RuntimeSwitches::Set(RuntimeSwitch::NoGpuSingleKeys)};
+    RuntimeSwitches::Assign(RuntimeSwitch::NoGpuSingleKeys, !gpu);
+    std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto* import = AgcDriver::Graphics::HostImportFor(context, surface, bytes);
+    Require(import != nullptr, what + ": the surface is not imported");
+    if (!AgcDriver::GuestMemory::Watched(surface, bytes)) {
+        std::puts(("host imports are compared, not watched: " + what + " is not tested").c_str());
+        return {};
+    }
+    device.WaitIdle();
+    if (shadowed) {
+        using namespace AgcDriver::Graphics;
+        auto* recorder = Recorder::Active();
+        Require(recorder != nullptr, what + ": no active recorder");
+        AgcDriver::GuestMemory::CollectWritesUncached(surface, UnitBytes);
+        const auto destination = ShadowDestinationFor(context, *import, surface, surface + UnitBytes);
+        Require(destination.has_value(), what + ": no unit shadow for the surface");
+        const auto commands = recorder->Commands();
+        recorder->Keep(destination->slab);
+        context.Function<PFN_vkCmdUpdateBuffer>("vkCmdUpdateBuffer")(commands, destination->buffer, destination->offset, UnitBytes, truth.data());
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        recorder->MarkCovered(VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        const ShadowedRange range{surface, surface + UnitBytes, destination->slab};
+        MarkShadowed(*import, std::span(&range, 1), AgcDriver::GuestMemory::TrackerGeneration());
+        recorder->Sync();
+        Require(AnyShadowedOverlaps(surface, bytes) && !recorder->PendingWriteOverlaps(surface, bytes), what + ": the unit shadow is not the only pending result");
+    } else {
+        for (const auto written : WrittenBlocks) {
+            std::vector<std::uint32_t> copyData(16, 0u);
+            const auto from = BufferDescriptor(source, CopyBytes);
+            const auto to = BufferDescriptor(texels + written * CopyBytes, CopyBytes);
+            std::copy(from.begin(), from.end(), copyData.begin());
+            std::copy(to.begin(), to.end(), copyData.begin() + 4);
+            Dispatch(device, CopyKeysCode, copyData, false);
+            std::memcpy(truth.data() + written * CopyBytes, source, CopyBytes);
+        }
+        auto* recorder = AgcDriver::Graphics::Recorder::Active();
+        Require(recorder != nullptr && recorder->PendingWriteOverlaps(surface, bytes), what + ": the writer is not pending before the upload");
+    }
+    const auto waits = AgcDriver::Graphics::Recorder::ThreadHookWaits();
+    const auto uploads = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+    Dispatch(device, WriteCode, writeData, false);
+    const auto waited = AgcDriver::Graphics::Recorder::ThreadHookWaits() - waits;
+    const auto& uploaded = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+    const auto added = [&](LookupOutcomes::Kind kind) { return uploaded[kind] - uploads[kind]; };
+    char outcome[320];
+    std::snprintf(outcome, sizeof(outcome), "%s: %llu hook waits, %llu direct, %llu cleared and %llu CPU uploads", name, static_cast<unsigned long long>(waited), static_cast<unsigned long long>(added(LookupOutcomes::UploadDirect)), static_cast<unsigned long long>(added(LookupOutcomes::UploadClear)), static_cast<unsigned long long>(added(LookupOutcomes::UploadCpu)));
+    std::puts(outcome);
+    if (gpu) Require(waited == 0 && added(LookupOutcomes::UploadDirect) == 1 && added(LookupOutcomes::UploadClear) == 0 && added(LookupOutcomes::UploadCpu) == 0, outcome);
+    else Require(added(LookupOutcomes::UploadDirect) == 0 && added(LookupOutcomes::UploadClear) == 0 && added(LookupOutcomes::UploadCpu) == 1, outcome);
+    StorageTexture::FlushPending(surface, bytes, nullptr, "test comp-to-single keys element sizes");
+    device.WaitIdle();
+    const std::vector<std::uint8_t> result(texels, texels + bytes);
+    const AgcDriver::Graphics::ColorTargetLayout layout(Side, Side, AgcDriver::Graphics::ColorTileMode::RenderTarget, shape.elementBytes);
+    const auto mipOffset = static_cast<std::size_t>(geometry.mips[0].tiledOffset);
+    std::size_t wrong = 0;
+    for (std::uint32_t y = 0; y < Side; ++y) {
+        for (std::uint32_t x = 0; x < Side; ++x) {
+            if (y == 0 && x < Threads) continue;
+            const auto offset = mipOffset + layout.Offset(x, y);
+            if (std::memcmp(result.data() + offset, truth.data() + offset / 256 * 256, shape.elementBytes) != 0) ++wrong;
+        }
+    }
+    char message[320];
+    std::snprintf(message, sizeof(message), "%s: %zu texels of mip 0 are not the first element of their 256-byte block", name, wrong);
+    Require(wrong == 0, message);
+    if (shape.levels > 1) {
+        const auto mipEnd = mipOffset + static_cast<std::size_t>(geometry.mips[0].tiledSize);
+        std::size_t changed = 0;
+        for (std::size_t index = 0; index < bytes; ++index) changed += (index < mipOffset || index >= mipEnd) && result[index] != truth[index];
+        Require(changed != 0, what + ": no byte of the smaller mips was expanded");
+    }
+    return result;
+}
+
+void RunSingleKeysUnalignedPitch(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
+    constexpr std::uint32_t Width = 32;
+    constexpr std::uint32_t Pitch = 37;
+    constexpr std::size_t Bytes = std::size_t{Pitch} * Width * 4;
+    auto* texels = block;
+    auto* keys = block + KeysOffset;
+    const auto surface = AddressOf(texels);
+    for (std::uint32_t index = 0; index < Bytes / 4; ++index) std::memcpy(texels + index * 4, &index, 4);
+    std::memset(keys, 0x10, KeyBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto resource = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(texels, keys));
+    resource.tileMode = AgcDriver::Graphics::TextureTileMode::kLinear;
+    resource.width = Width;
+    resource.height = Width;
+    resource.linearPitch = Pitch;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    Require(AgcDriver::Graphics::HostImportFor(context, surface, Bytes) != nullptr, "comp-to-single keys over an unaligned row pitch: the surface is not imported");
+    if (!AgcDriver::GuestMemory::Watched(surface, Bytes)) {
+        std::puts("host imports are compared, not watched: comp-to-single keys over an unaligned row pitch are not tested");
+        return;
+    }
+    const auto uploads = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+    const auto image = AgcDriver::Graphics::CachedStorageSurface(context, resource);
+    Require(image != nullptr && image->GuestBytes() == Bytes, "comp-to-single keys over an unaligned row pitch: the surface has no storage image of the expected size");
+    const auto& uploaded = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+    Require(uploaded[LookupOutcomes::UploadDirect] == uploads[LookupOutcomes::UploadDirect] && uploaded[LookupOutcomes::UploadCpu] == uploads[LookupOutcomes::UploadCpu] + 1, "comp-to-single keys over an unaligned row pitch: the surface was not expanded on the CPU");
+    device.WaitIdle();
+}
+
+void RunSingleKeysOversizedMip(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
+    constexpr std::size_t CopyBytes = 256;
+    constexpr std::size_t WrittenBlock = 5;
+    constexpr std::uint32_t Range = 16384;
+    auto* texels = block;
+    auto* keys = block + KeysOffset;
+    auto* source = block + CopiedKeysOffset;
+    const auto surface = AddressOf(texels);
+    std::memset(texels, 0xff, SurfaceBytes);
+    std::memset(texels + WrittenBlock * CopyBytes, 0x33, CopyBytes);
+    std::memset(source, 0xff, CopyBytes);
+    std::memset(keys, 0x10, KeyBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto resource = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(texels, keys));
+    resource.tileMode = AgcDriver::Graphics::TextureTileMode::kGcnThin1D;
+    resource.gcnPitch = Side;
+    const auto geometry = AgcDriver::Graphics::DescribeSurface(resource);
+    Require(geometry.guestBytes == SurfaceBytes && geometry.mips.front().tiledSize > Range, "comp-to-single keys over an oversized GCN mip: unexpected surface layout");
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    Require(AgcDriver::Graphics::HostImportFor(context, surface, SurfaceBytes) != nullptr, "comp-to-single keys over an oversized GCN mip: the surface is not imported");
+    if (!AgcDriver::GuestMemory::Watched(surface, SurfaceBytes)) {
+        std::puts("host imports are compared, not watched: comp-to-single keys over an oversized GCN mip are not tested");
+        return;
+    }
+    context.limits.maxStorageBufferRange = Range;
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    device.WaitIdle();
+    std::vector<std::uint32_t> copyData(16, 0u);
+    const auto from = BufferDescriptor(source, CopyBytes);
+    const auto to = BufferDescriptor(texels + WrittenBlock * CopyBytes, CopyBytes);
+    std::copy(from.begin(), from.end(), copyData.begin());
+    std::copy(to.begin(), to.end(), copyData.begin() + 4);
+    Dispatch(device, CopyKeysCode, copyData, false);
+    auto* recorder = AgcDriver::Graphics::Recorder::Active();
+    Require(recorder != nullptr && recorder->PendingWriteOverlaps(surface, SurfaceBytes), "comp-to-single keys over an oversized GCN mip: the writer is not pending before the upload");
+    const auto uploads = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+    const auto image = StorageTexture::Create(context, detiler, resource, 0);
+    const auto& uploaded = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+    Require(uploaded[LookupOutcomes::UploadDirect] == uploads[LookupOutcomes::UploadDirect] && uploaded[LookupOutcomes::UploadCpu] == uploads[LookupOutcomes::UploadCpu] && uploaded[LookupOutcomes::UploadClear] == uploads[LookupOutcomes::UploadClear] + 1, "comp-to-single keys over an oversized GCN mip: the uniform surface was not fast-cleared");
+    device.WaitIdle();
+}
+
+void RunSingleKeysOversizedSplittableMip(AgcDriver::VulkanDevice& device, std::uint8_t* block, SingleKeyPending pending) {
+    constexpr std::size_t CopyBytes = 256;
+    constexpr std::size_t UnitBytes = 65536;
+    constexpr std::size_t Bytes = 2 * UnitBytes;
+    constexpr std::size_t WrittenBlock = 5;
+    constexpr std::uint32_t Range = 96 * 1024;
+    const bool shadowed = pending == SingleKeyPending::UnitShadow;
+    const std::string what = std::string("comp-to-single keys over an oversized splittable mip, ") + (shadowed ? "unit shadow pending" : "GPU writer pending");
+    auto* texels = block;
+    auto* keys = block + ShapeKeysOffset;
+    auto* source = block + ShapeSourceOffset;
+    const auto surface = AddressOf(texels);
+    std::memset(texels, 0xff, Bytes);
+    if (shadowed) std::memset(texels, 0x33, UnitBytes);
+    else std::memset(texels + WrittenBlock * CopyBytes, 0x33, CopyBytes);
+    std::memset(source, 0xff, CopyBytes);
+    std::memset(keys, 0x10, Bytes / 256);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto resource = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(texels, keys));
+    resource.height = 2 * Side;
+    const auto geometry = AgcDriver::Graphics::DescribeSurface(resource);
+    Require(geometry.guestBytes == Bytes && geometry.mips.front().tiledSize > Range, what + ": unexpected surface layout");
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto deviceContext = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto* import = AgcDriver::Graphics::HostImportFor(deviceContext, surface, Bytes);
+    Require(import != nullptr, what + ": the surface is not imported");
+    if (!AgcDriver::GuestMemory::Watched(surface, Bytes)) {
+        std::puts(("host imports are compared, not watched: " + what + " is not tested").c_str());
+        return;
+    }
+    auto context = deviceContext;
+    context.limits.maxStorageBufferRange = Range;
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    device.WaitIdle();
+    auto* recorder = AgcDriver::Graphics::Recorder::Active();
+    if (shadowed) {
+        using namespace AgcDriver::Graphics;
+        Require(recorder != nullptr, what + ": no active recorder");
+        AgcDriver::GuestMemory::CollectWritesUncached(surface, UnitBytes);
+        const auto destination = ShadowDestinationFor(deviceContext, *import, surface, surface + UnitBytes);
+        Require(destination.has_value(), what + ": no unit shadow for the surface");
+        const std::vector<std::uint8_t> published(UnitBytes, 0xff);
+        const auto commands = recorder->Commands();
+        recorder->Keep(destination->slab);
+        deviceContext.Function<PFN_vkCmdUpdateBuffer>("vkCmdUpdateBuffer")(commands, destination->buffer, destination->offset, UnitBytes, published.data());
+        RecordMemoryBarrier(deviceContext, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        recorder->MarkCovered(VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        const ShadowedRange range{surface, surface + UnitBytes, destination->slab};
+        MarkShadowed(*import, std::span(&range, 1), AgcDriver::GuestMemory::TrackerGeneration());
+        recorder->Sync();
+        Require(AnyShadowedOverlaps(surface, Bytes) && !recorder->PendingWriteOverlaps(surface, Bytes), what + ": the unit shadow is not the only pending result");
+    } else {
+        std::vector<std::uint32_t> copyData(16, 0u);
+        const auto from = BufferDescriptor(source, CopyBytes);
+        const auto to = BufferDescriptor(texels + WrittenBlock * CopyBytes, CopyBytes);
+        std::copy(from.begin(), from.end(), copyData.begin());
+        std::copy(to.begin(), to.end(), copyData.begin() + 4);
+        Dispatch(device, CopyKeysCode, copyData, false);
+        recorder = AgcDriver::Graphics::Recorder::Active();
+        Require(recorder != nullptr && recorder->PendingWriteOverlaps(surface, Bytes), what + ": the writer is not pending before the upload");
+    }
+    const auto uploads = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+    const auto image = StorageTexture::Create(context, detiler, resource, 0);
+    const auto& uploaded = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+    const auto added = [&](LookupOutcomes::Kind kind) { return uploaded[kind] - uploads[kind]; };
+    Require(added(LookupOutcomes::UploadCpu) == 0 && added(LookupOutcomes::UploadDirect) == (shadowed ? 0u : 1u) && added(LookupOutcomes::UploadClear) == (shadowed ? 1u : 0u), what + (shadowed ? ": the uniform surface was not fast-cleared" : ": the surface was not expanded on the GPU in bands"));
+    device.WaitIdle();
 }
 
 void RunSingleKeysSampled(AgcDriver::VulkanDevice& device, std::uint8_t* block, std::uint8_t* outputBlock, const char* memory) {
@@ -1862,6 +2254,78 @@ int main(int argc, char** argv) {
             pendingSingle.emplace(true);
 #endif
             RunSingleKeysOverPendingImage(*device, pendingSingle->Data(), sampledOutput->Data());
+            for (const bool gpu : {false, true}) {
+                for (const bool uniformSurface : {false, true}) {
+                    std::optional<GuestBlock> gpuSingle;
+#ifdef _WIN32
+                    gpuSingle.emplace(true, true);
+#else
+                    gpuSingle.emplace(true);
+#endif
+                    RunGpuSingleKeys(*device, gpuSingle->Data(), uniformSurface, gpu);
+                }
+            }
+            for (const bool submitted : {false, true}) {
+                std::optional<GuestBlock> behindWriter;
+#ifdef _WIN32
+                behindWriter.emplace(true, true);
+#else
+                behindWriter.emplace(true);
+#endif
+                RunGpuSingleKeysBehindWriter(*device, behindWriter->Data(), submitted);
+            }
+            std::optional<GuestBlock> unalignedPitch;
+#ifdef _WIN32
+            unalignedPitch.emplace(true, true);
+#else
+            unalignedPitch.emplace(true);
+#endif
+            RunSingleKeysUnalignedPitch(*device, unalignedPitch->Data());
+            std::optional<GuestBlock> oversizedMip;
+#ifdef _WIN32
+            oversizedMip.emplace(true, true);
+#else
+            oversizedMip.emplace(true);
+#endif
+            RunSingleKeysOversizedMip(*device, oversizedMip->Data());
+            for (const auto pending : {SingleKeyPending::Writer, SingleKeyPending::UnitShadow}) {
+                if (pending == SingleKeyPending::UnitShadow && !AgcDriver::Graphics::UnitShadowEnabled()) {
+                    std::puts("unit shadows are off: the comp-to-single oversized unit shadow case is skipped");
+                    continue;
+                }
+                std::optional<GuestBlock> oversizedSplittable;
+#ifdef _WIN32
+                oversizedSplittable.emplace(true, true, ShapeBlockBytes);
+#else
+                oversizedSplittable.emplace(true, false, ShapeBlockBytes);
+#endif
+                RunSingleKeysOversizedSplittableMip(*device, oversizedSplittable->Data(), pending);
+            }
+            constexpr std::array singleKeyShapes{
+                SingleKeyShape{1, 1, 1, SingleKeyPending::Writer},
+                SingleKeyShape{Format16Unorm, 2, 1, SingleKeyPending::Writer},
+                SingleKeyShape{71, 8, 1, SingleKeyPending::Writer},
+                SingleKeyShape{77, 16, 1, SingleKeyPending::Writer},
+                SingleKeyShape{Format8888Unorm, 4, 8, SingleKeyPending::Writer},
+                SingleKeyShape{Format8888Unorm, 4, 1, SingleKeyPending::UnitShadow},
+            };
+            for (const auto& shape : singleKeyShapes) {
+                if (shape.pending == SingleKeyPending::UnitShadow && !AgcDriver::Graphics::UnitShadowEnabled()) {
+                    std::puts("unit shadows are off: the comp-to-single unit shadow case is skipped");
+                    continue;
+                }
+                std::array<std::vector<std::uint8_t>, 2> results;
+                for (const bool gpu : {false, true}) {
+                    std::optional<GuestBlock> shaped;
+#ifdef _WIN32
+                    shaped.emplace(true, true, ShapeBlockBytes);
+#else
+                    shaped.emplace(true, false, ShapeBlockBytes);
+#endif
+                    results[gpu] = RunSingleKeyShape(*device, shaped->Data(), shape, gpu);
+                }
+                Require(results[0] == results[1], "comp-to-single keys: the GPU expansion of a " + std::to_string(shape.elementBytes) + "-byte surface differs from the CPU expansion");
+            }
 #ifndef _WIN32
             window.emplace(true);
             RunImportWindow(*device, window->Data());

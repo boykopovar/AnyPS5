@@ -23,6 +23,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/LabelDemand.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MapImportGate.hpp"
@@ -4184,6 +4185,22 @@ bool StorageTexture::compareUntracked(std::uint64_t address, std::size_t bytes, 
     return true;
 }
 
+bool StorageTexture::singleBlocksDetilable() const {
+    if (!SingleKeysReadable(descriptor)) return false;
+    const auto elementBytes = BytesPerElement(descriptor.format);
+    for (std::uint32_t layer = 0; layer < arrayLayers; ++layer) {
+        for (std::uint32_t level = 0; level < mips.size(); ++level) {
+            if (!geometry.HasLayer(level, layer)) continue;
+            const auto& mip = mips[level];
+            if (geometry.GuestOffset(layer, mip) % 256u != 0) return false;
+            if (!TextureDetiler::MovesWholeMip(context, descriptor.tileMode, elementBytes, mip, geometry.thick)) return false;
+            if (descriptor.tileMode == TextureTileMode::kLinear && mip.pitchBytes % 256u != 0) return false;
+            if (blockUnits && !mip.tail && ThinBlockLayout(MipTileMode(descriptor.tileMode, mip), elementBytes)[0] % 256u != 0) return false;
+        }
+    }
+    return true;
+}
+
 bool StorageKeyClearColor(VkFormat format, DccKeys keys, bool alphaOnMsb, VkClearColorValue& clear) {
     if (!ClearColorFor(format, keys, clear)) return false;
     if (alphaOnMsb && (keys == DccKeys::Clear0001 || keys == DccKeys::Clear1110)) {
@@ -4268,8 +4285,25 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
     };
     uploadedKeys = ProvedClearKeys(descriptor, guestBytes, keyProof);
     filledKeys = DccKeys::Uncompressed;
+    std::vector<ImportSegment> singleSegments;
+    const auto expandsOnGpu = [&] {
+        const auto bytes = static_cast<std::size_t>(guestBytes);
+        if (uploadedKeys != DccKeys::ClearSingle || RuntimeSwitches::Set(RuntimeSwitch::NoGpuSingleKeys) || !singleBlocksDetilable() || !GuestMemory::Watched(descriptor.baseAddress, bytes)) return false;
+        const auto* recorder = Recorder::Active();
+        if (recorder != nullptr && (recorder->PendingWriteOverlaps(descriptor.baseAddress, bytes) || AnyShadowedOverlaps(descriptor.baseAddress, bytes))) return true;
+        VkClearColorValue uniformValue{};
+        return !SingleKeyColorFor(descriptor, guestBytes, now, singleProof, storageFormat, uploadedKeys, uniformValue);
+    };
+    if (expandsOnGpu()) {
+        if (const auto* whole = HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) singleSegments.push_back({whole, descriptor.baseAddress, descriptor.baseAddress + guestBytes});
+        else if (descriptor.tileMode != TextureTileMode::kLinear) singleSegments = importSegments();
+    }
+    const bool windowed = blockUnits && !singleSegments.empty() && (singleSegments.size() > 1 || AnyShadowedOverlaps(descriptor.baseAddress, static_cast<std::size_t>(guestBytes)));
+    if (windowed && !std::all_of(mips.begin(), mips.end(), [&](const TileMipLayout& mip) { return TextureDetiler::FitsStorageRange(context, mip); })) singleSegments.clear();
+    const bool singleBlocks = !singleSegments.empty();
+    if (singleBlocks) layers = nullptr;
     VkClearColorValue clearValue{};
-    const bool fastClear = IsDccClear(uploadedKeys) || uploadedKeys == DccKeys::ClearSingle;
+    const bool fastClear = IsDccClear(uploadedKeys) || (uploadedKeys == DccKeys::ClearSingle && !singleBlocks);
     std::array<std::uint32_t, 4> filledPattern{};
     const auto filledUniformly = [&] {
         static const bool enabled = std::getenv("APS5_NO_FILL_UPLOAD_CLEAR") == nullptr;
@@ -4367,7 +4401,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
         if (profile) LookupOutcomes::Add(LookupOutcomes::UploadClear, start);
         return;
     }
-    std::vector<ImportSegment> segments;
+    std::vector<ImportSegment> segments = std::move(singleSegments);
     if (uploadedKeys == DccKeys::Uncompressed) {
         if (const auto* whole = HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) segments.push_back({whole, descriptor.baseAddress, descriptor.baseAddress + guestBytes});
         else if (descriptor.tileMode != TextureTileMode::kLinear) segments = importSegments();
@@ -4397,7 +4431,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
                 forgetBorrowed(0, trackedLayers);
                 runs.emplace_back(0, guestBytes);
             }
-            const auto uploadedBytes = uploadWindows(segments, runs, layers == nullptr && version == 0);
+            const auto uploadedBytes = uploadWindows(segments, runs, layers == nullptr && version == 0, singleBlocks);
             countStorageUpload(1, uploadedBytes);
             if (layers != nullptr) {
                 partialUploads.fetch_add(1, std::memory_order_relaxed);
@@ -4464,7 +4498,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
                 for (std::uint32_t level = 0; level < mips.size(); ++level) {
                     if (!geometry.HasLayer(level, layer)) continue;
                     const auto& mip = mips[level];
-                    detiler.DispatchImage(commands, descriptor.tileMode, elementBytes, sourceBuffer, sourceOffset + geometry.GuestOffset(layer, mip), elementLayerView(level, layer), mip, false, layer, {.pipeBankXor = descriptor.pipeBankXor});
+                    detiler.DispatchImage(commands, descriptor.tileMode, elementBytes, sourceBuffer, sourceOffset + geometry.GuestOffset(layer, mip), elementLayerView(level, layer), mip, false, layer, {.pipeBankXor = descriptor.pipeBankXor, .singleBlocks = singleBlocks});
                 }
             }
             recordDirectUploadDone(commands);
@@ -4483,7 +4517,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
             for (std::uint32_t level = 0; level < mips.size(); ++level) {
                 if (!geometry.HasLayer(level, layer)) continue;
                 const auto& mip = mips[level];
-                detiler.Dispatch(commands, descriptor.tileMode, elementBytes, sourceBuffer, sourceOffset + geometry.GuestOffset(layer, mip), linear->Handle(), geometry.LinearLayerOffset(layer) + mip.linearOffset, mip, false, layer, geometry.thick, {.pipeBankXor = descriptor.pipeBankXor});
+                detiler.Dispatch(commands, descriptor.tileMode, elementBytes, sourceBuffer, sourceOffset + geometry.GuestOffset(layer, mip), linear->Handle(), geometry.LinearLayerOffset(layer) + mip.linearOffset, mip, false, layer, geometry.thick, {.pipeBankXor = descriptor.pipeBankXor, .singleBlocks = singleBlocks});
             }
         }
         const auto linearRead = WholeBufferBarrier(linear->Handle(), VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
@@ -4888,7 +4922,7 @@ void StorageTexture::recordDirectUploadDone(VkCommandBuffer commands) {
     context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &written);
 }
 
-std::uint64_t StorageTexture::uploadWindows(std::span<const ImportSegment> segments, std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, bool discard) {
+std::uint64_t StorageTexture::uploadWindows(std::span<const ImportSegment> segments, std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, bool discard, bool singleBlocks) {
     const auto elementBytes = BytesPerElement(descriptor.format);
     // Each run's pieces by source (a unit shadow's slab while fresh, else the import), the tail
     // blocks moved whole by one window each; the windows are built per piece.
@@ -5076,6 +5110,7 @@ std::uint64_t StorageTexture::uploadWindows(std::span<const ImportSegment> segme
             const auto& source = sourceOf(window);
             auto detile = window.window;
             detile.pipeBankXor = descriptor.pipeBankXor;
+            detile.singleBlocks = singleBlocks;
             const auto view = elementLayerView(window.level, window.layer);
             if (source.shadow) {
                 detiler.DispatchImage(commands, descriptor.tileMode, elementBytes, source.buffer, source.offset + (window.tiledBegin - source.begin), view, mip, false, window.layer, detile);
@@ -5098,6 +5133,7 @@ std::uint64_t StorageTexture::uploadWindows(std::span<const ImportSegment> segme
         const auto& source = sourceOf(window);
         auto detile = window.window;
         detile.pipeBankXor = descriptor.pipeBankXor;
+        detile.singleBlocks = singleBlocks;
         if (source.shadow) {
             // The slab holds the piece from the window's first tiled byte: the window's tiled base
             // is its range begin (sliceWindows builds it so), read from the piece's slab offset.
