@@ -39,14 +39,19 @@ void TestFractionalDelayPrecisionCutoff() {
         std::array<float, FrameSamples + 2> actual{};
         expected.fill(guard);
         actual.fill(guard);
+        scratch->samples.fill(guard);
         producePathSamplesScalar(history, start, FrameSamples, delay, false, absorption, expected.data() + 1);
         producePathSamples(history, start, FrameSamples, delay, false, absorption, nullptr, *scratch, actual.data() + 1);
+        producePathSamples(history, start, FrameSamples, delay, false, absorption, nullptr, *scratch, scratch->samples.data());
 
         Require(expected.front() == guard && expected.back() == guard, "scalar fractional delay output guards");
         Require(actual.front() == guard && actual.back() == guard, "dispatch fractional delay output guards");
+        Require(scratch->samples[FrameSamples] == guard, "scratch-backed fractional delay output guard");
         for (std::size_t index = 0; index < FrameSamples; ++index) {
             Require(std::abs(actual[index + 1] - expected[index + 1]) <= 1e-6f,
                     "dispatch fractional delay matches scalar at precision cutoff");
+            Require(std::abs(scratch->samples[index] - expected[index + 1]) <= 1e-6f,
+                    "scratch-backed fractional delay matches scalar at precision cutoff");
         }
     }
 }
