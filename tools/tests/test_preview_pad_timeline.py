@@ -42,10 +42,29 @@ class TimelinePreviewTests(unittest.TestCase):
         self.assertEqual([list(map(int, line.split())) for line in compiled.splitlines()[1:]],
                          [[event["at_ms"], event["hold_ms"], event["buttons"]] for event in result["events"]])
 
+    def test_preview_lists_leading_and_inter_event_idle_intervals(self):
+        document = {"version": 1, "events": [
+            {"at_ms": 50, "hold_ms": 20, "buttons": ["cross"]},
+            {"at_ms": 100, "hold_ms": 15, "buttons": ["release"]},
+        ]}
+        result = preview_pad_timeline.preview(document)
+        self.assertEqual(result["idle_intervals"], [
+            {"start_ms": 0, "end_ms": 50}, {"start_ms": 70, "end_ms": 100},
+        ])
+        touching = {"version": 1, "events": [
+            {"at_ms": 0, "hold_ms": 10, "buttons": ["cross"]},
+            {"at_ms": 10, "hold_ms": 5, "buttons": ["release"]},
+        ]}
+        self.assertEqual(preview_pad_timeline.preview(touching)["idle_intervals"], [])
+
     def test_start_delay_offsets_preview_once_and_preserves_repeat_period(self):
         result = preview_pad_timeline.preview(DOCUMENT, repeat=2, gap_ms=20, start_delay_ms=500)
         self.assertEqual([event["at_ms"] for event in result["events"]], [510, 550, 590, 630])
         self.assertEqual(result["duration_ms"], 640)
+        self.assertEqual(result["idle_intervals"], [
+            {"start_ms": 0, "end_ms": 510}, {"start_ms": 535, "end_ms": 550},
+            {"start_ms": 560, "end_ms": 590}, {"start_ms": 615, "end_ms": 630},
+        ])
         with tempfile.TemporaryDirectory() as directory:
             timeline = Path(directory) / "timeline.json"
             timeline.write_text(json.dumps(DOCUMENT), encoding="utf-8")
@@ -73,6 +92,7 @@ class TimelinePreviewTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.splitlines(), [
                 "Preview only: 2 events, ending at 500 ms. No controller command file was written.",
+                "Idle intervals: [300, 400) ms.",
                 "at_ms hold_ms button_mask",
                 "0 300 0x0 left [255, 128] right [128, 128]",
                 f"400 100 0x{pad_timeline.BUTTONS['cross']:x}"])
