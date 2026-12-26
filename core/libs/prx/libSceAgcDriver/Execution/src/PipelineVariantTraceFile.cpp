@@ -25,7 +25,7 @@ std::FILE* PipelineVariantTrace::CreateBootFile(const std::filesystem::path& pat
     if (file == nullptr) _close(descriptor);
     return file;
 #else
-    const int descriptor = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    const int descriptor = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (descriptor < 0) return nullptr;
     std::FILE* file = ::fdopen(descriptor, "wb");
     if (file == nullptr) ::close(descriptor);

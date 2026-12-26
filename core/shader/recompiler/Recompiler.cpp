@@ -1659,7 +1659,7 @@ std::unordered_map<std::uint32_t, ImageModeSwitches> imageModeSwitches(std::span
     return switches;
 }
 
-std::shared_ptr<const SpecializationTrace> specializationTrace(const CompiledShaderArtifact& artifact, const ShaderInfo& info, std::span<const PipelineSpecializationConstant> constants) {
+std::shared_ptr<const SpecializationTrace> specializationTrace(const CompiledShaderArtifact& artifact, const ShaderInfo& info, std::span<const PipelineSpecializationConstant> constants) try {
     auto trace = std::make_shared<SpecializationTrace>();
     trace->constants.assign(constants.begin(), constants.end());
     trace->unfoldedWords = artifact.spirv.size();
@@ -1680,9 +1680,11 @@ std::shared_ptr<const SpecializationTrace> specializationTrace(const CompiledSha
         }
     }
     return trace;
+} catch (const std::bad_alloc&) {
+    return nullptr;
 }
 
-std::shared_ptr<const SpecializationTrace> tracedDescriptors(const SpecializationTrace& module, const ShaderInfo& info, const ResourceSnapshot& snapshot) {
+std::shared_ptr<const SpecializationTrace> tracedDescriptors(const SpecializationTrace& module, const ShaderInfo& info, const ResourceSnapshot& snapshot) try {
     auto trace = std::make_shared<SpecializationTrace>(module);
     trace->descriptors.clear();
     const auto keep = [&](bool image, std::uint32_t slot, bool null, const DescriptorValue& descriptor) {
@@ -1698,6 +1700,8 @@ std::shared_ptr<const SpecializationTrace> tracedDescriptors(const Specializatio
         if (info.images[image].table == NoTable) keep(true, image, ResourceMaterializer::NullImageDescriptor(info.images[image], snapshot.images[image]), snapshot.images[image]);
     }
     return trace;
+} catch (const std::bad_alloc&) {
+    return nullptr;
 }
 
 SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, const ShaderInfo& info) {
@@ -1929,11 +1933,13 @@ std::string SpecializationConstantName(std::uint32_t id) {
         {ExportPackingBase, "export-packing", false}, {DualSourceBlend, "dual-source-blend", true}, {PipelineSpecialization::RasterPrimitive, "raster-primitive", true}, {LayerExported, "layer-exported", true},
         {StencilReferenceOffset, "stencil-reference-offset", true}, {ReversedBlend, "reversed-blend", true}, {MeshLayerBase, "mesh-layer-base", true}, {MeshLayerCount, "mesh-layer-count", true},
         {StorePages, "store-pages", true}, {DepthRemapBase, "depth-remap", false}, {WorkgroupOffsetBase, "workgroup-offset", false}, {AtomicLockTableBase, "atomic-lock-table", false}, {HeapCountBase, "heap-count", false},
-        {MipCountBase, "mip-count", false}, {StoreQuantizeBase, "store-quantize", false}, {DescriptorIndexBase, "descriptor-index", false}, {CompareBase, "compare", false},
+        {MipCountBase, "mip-count", false}, {CubeFaceLimitBase, "cube-face-limit", false}, {DescriptorQueryBase, "descriptor-query", false}, {StoreQuantizeBase, "store-quantize", false}, {DescriptorIndexBase, "descriptor-index", false}, {CompareBase, "compare", false},
         {UnnormalizedBaseLevelBase, "unnormalized-base-level", false}, {MinLodBase, "min-lod", false}, {GatherLodBase, "gather-lod", false}, {GatherImageMinLodBase, "gather-image-min-lod", false},
-        {FmaskFormatBase, "fmask-format", false}, {VolumeGatherBase, "volume-gather", false}, {GatherImageShapeBase, "gather-image-shape", false}, {StorageReadBase, "storage-read", false}, {GatherBorderBase, "gather-border", false},
+        {FmaskFormatBase, "fmask-format", false}, {VolumeGatherBase, "volume-gather", false}, {GatherImageShapeBase, "gather-image-shape", false}, {StorageReadBase, "storage-read", false},
+        {PointRoundCoordBase, "point-round-coord", false}, {ScaleUnnormalizedBase, "scale-unnormalized", false}, {GatherBorderBase, "gather-border", false},
         {FoldOffsetBase, "fold-offset", false}, {MirrorUnnormalizedBase, "mirror-unnormalized", false}, {SamplerLodBiasBase, "sampler-lod-bias", false}, {GatherLodBiasBase, "gather-lod-bias", false},
-        {HalfBorderUnnormalizedBase, "half-border-unnormalized", false}, {PackedStoreSwizzleModeBase, "packed-store-swizzle-mode", false}, {ImageComponentBase, "image-component", false}, {NormalizedImageBase, "normalized-image", false}, {D16TowardZeroBase, "d16-toward-zero", false},
+        {HalfBorderUnnormalizedBase, "half-border-unnormalized", false}, {UnnormalizedScaledBase, "unnormalized-scaled", false}, {RectListCullNan, "rect-list-cull-nan", true},
+        {PackedStoreSwizzleModeBase, "packed-store-swizzle-mode", false}, {ImageComponentBase, "image-component", false}, {NormalizedImageBase, "normalized-image", false}, {D16TowardZeroBase, "d16-toward-zero", false},
         {CompareReferenceFormatBase, "compare-reference-format", false}};
     static_assert(std::ranges::is_sorted(ranges, {}, &Range::first), "SpecializationConstantName's ranges must stay in numeric order");
     static constexpr const char* bufferWords[] = {"word1", "word3", "tail", "misalignment"};
@@ -2767,12 +2773,21 @@ std::uint64_t descriptorBindingBytes(const DescriptorBinding& binding) {
     return vectorBytes(binding.guestDescriptor) + vectorBytes(binding.imageShapes) + vectorBytes(binding.imageSamplers) + vectorBytes(binding.bufferExtent) + vectorBytes(binding.bufferReadBound) + vectorBytes(binding.bufferReadExtent) + vectorBytes(binding.samplerDepthCompare) + vectorBytes(binding.imageWritten) + vectorBytes(binding.imageDepthCompare) + vectorBytes(binding.imageAtomic) + vectorBytes(binding.imageAtomic64) + vectorBytes(binding.imageUintStorage) + vectorBytes(binding.bufferAtomic) + vectorBytes(binding.bufferWritten) + vectorBytes(binding.samplerUnnormalized) + vectorBytes(binding.samplerScaledUnnormalized) + vectorBytes(binding.samplerIntegerBorder) + vectorBytes(binding.samplerCoordinatesIgnored) + vectorBytes(binding.samplerAnisotropyScaled) + vectorBytes(binding.imageUnnormalized) + vectorBytes(binding.imageUnnormalizedBaseLevel) + vectorBytes(binding.imageUnnormalizedScaled) + vectorBytes(binding.bufferRead) + vectorBytes(binding.imageOverwrites) + vectorBytes(binding.imageMips);
 }
 
+std::uint64_t traceBytes(const SpecializationTrace& trace) {
+    auto total = static_cast<std::uint64_t>(sizeof(SpecializationTrace)) + vectorBytes(trace.constants) + vectorBytes(trace.images) + vectorBytes(trace.descriptors);
+    for (const auto& image : trace.images) {
+        if (image.modeName.capacity() > std::string().capacity()) total += image.modeName.capacity() + 1u;
+    }
+    return total;
+}
+
 std::uint64_t resultBytes(const RecompileResult& result) {
     const auto bytes = [](const auto& values) { return vectorBytes(values); };
     auto total = static_cast<std::uint64_t>(sizeof(RecompileResult)) + bytes(result.vertexInputPatches) + bytes(result.runtimeImageResources) + bytes(result.vertexInputs) + bytes(result.parameterExports) + bytes(result.fragmentParameters) + bytes(result.stencilReferences) + bytes(result.shaderDataUserWords) + bytes(result.specialization) + bytes(result.bindings) + bytes(result.pushConstants) + bytes(result.vertexAttributes) + bytes(result.imageTablePoison) + bytes(result.imageTableRanges) + bytes(result.imageTableReadRanges) + bytes(result.imageTableRecords) + bytes(result.bindlessTables);
     for (const auto& ranges : result.imageTableReadRanges) total += bytes(ranges);
     for (const auto& table : result.bindlessTables) total += bytes(table.uses.Values());
     for (const auto& binding : result.bindings) total += descriptorBindingBytes(binding);
+    if (result.specializationTrace != nullptr) total += traceBytes(*result.specializationTrace);
     return total;
 }
 

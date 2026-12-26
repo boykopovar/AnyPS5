@@ -7,4 +7,8 @@ configure_windows_unwind(agc_pipeline_variant_trace_tests)
 if(BUILD_TESTING)
     agc_add_default_test(agc_pipeline_variant_trace_tests)
     set_tests_properties(agc_pipeline_variant_trace PROPERTIES TIMEOUT 30)
+    add_test(NAME agc_pipeline_variant_trace_constant_names COMMAND ${CMAKE_COMMAND}
+            -DRECOMPILER=${CMAKE_SOURCE_DIR}/core/shader/recompiler
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/SpecializationConstantNames.cmake)
+    set_tests_properties(agc_pipeline_variant_trace_constant_names PROPERTIES TIMEOUT 30)
 endif()

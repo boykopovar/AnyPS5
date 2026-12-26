@@ -337,6 +337,8 @@ private:
         }
         const auto found = bootModules.find(program);
         if (found == bootModules.end()) return lines;
+        auto& programLines = bootLines[program];
+        if (programLines >= LinesPerProgram || bootPrinted >= LinesPerRun) return lines;
         const BootModule* nearest = nullptr;
         auto fewest = std::numeric_limits<std::size_t>::max();
         for (const auto& candidate : found->second) {
@@ -347,8 +349,6 @@ private:
                 nearest = &candidate;
             }
         }
-        auto& programLines = bootLines[program];
-        if (programLines >= LinesPerProgram || bootPrinted >= LinesPerRun) return lines;
         ++programLines;
         ++bootPrinted;
         lines.push_back("program " + hexText(program) + " against the previous boot: " + std::to_string(module.words) + " SPIR-V words (" + std::to_string(module.unfoldedWords) + " unfolded), the nearest module of " + std::to_string(found->second.size()) + " in the previous boot " + std::to_string(nearest->words) + " (" + std::to_string(nearest->unfoldedWords) + " unfolded, " + (nearest->hash == module.hash ? "the same SPIR-V" : "other SPIR-V") + "); " + differences(nearest->constants, nearest->images, sorted, module.images, "the previous boot's module"));

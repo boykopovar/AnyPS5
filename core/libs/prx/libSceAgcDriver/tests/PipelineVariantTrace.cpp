@@ -9,6 +9,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -361,6 +362,9 @@ void CheckBootFile() {
     {
         Tracker first;
         RequireLine(first.OpenBootFile(path), name + " does not exist: nothing to compare this boot with; this boot's modules are recorded in it", "a missing boot file");
+#ifndef _WIN32
+        Require(std::filesystem::status(path).permissions() == (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write), "another user can open the boot file");
+#endif
         Require(first.NextBoot(sampled, {1u, 1500000u, sampledConstants(7u), 1900000u, images, seven}).empty(), "the first boot printed a line for a program");
         Require(first.NextBoot(same, {2u, 120000u, other, 130000u, {}, otherSpirv}).empty() && first.NextBoot(same, {2u, 120000u, other, 130000u, {}, otherSpirv}).empty(), "the first boot printed a line for a repeated module");
         Require(first.NextBoot(0x3000u, {3u, 50u, other, 60u, {}, otherSpirv}, 100u).empty(), "a module under the size printed a line");
@@ -806,6 +810,20 @@ void CheckRangeNames() {
     Require(line.find("mip-count") == std::string::npos, "a range value was traced as a mip count: " + line);
 }
 
+void CheckTraceBytes() {
+    ShaderRecompiler::RecompileResult result;
+    const auto untraced = ShaderRecompiler::MetadataBytes(result);
+    const std::string name(100u, 'm');
+    auto trace = std::make_shared<ShaderRecompiler::SpecializationTrace>();
+    trace->constants.resize(64u);
+    trace->images.push_back({0u, 1u, name, 1u, 1u, 1u});
+    trace->descriptors.resize(16u);
+    result.specializationTrace = trace;
+    const auto held = sizeof(*trace) + 64u * sizeof(trace->constants[0]) + sizeof(trace->images[0]) + name.size() + 16u * sizeof(trace->descriptors[0]);
+    const auto counted = ShaderRecompiler::MetadataBytes(result) - untraced;
+    Require(counted >= held, "a result's trace of at least " + std::to_string(held) + " bytes was counted as " + std::to_string(counted));
+}
+
 void CheckNamedValuesCap() {
     Tracker tracker;
     Constants first;
@@ -906,6 +924,7 @@ int main() {
         CheckBootMemory();
         CheckBootModuleCap();
         CheckRangeNames();
+        CheckTraceBytes();
         CheckNamedValuesCap();
         CheckLineCaps();
         CheckSmallModules();
