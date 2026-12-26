@@ -46,9 +46,25 @@ jobs:
               '[.[].data.repository.pullRequests.nodes[]
                 | {key: (.number | tostring), value: (.headRefOid + "-" + $config)}] | from_entries' \
               > "$RUNNER_TEMP/area-open.json"
-          jq -r --slurpfile old "$state" 'to_entries[] | select($old[0][.key] != .value) | .key' "$RUNNER_TEMP/area-open.json" | head -n 40 > "$RUNNER_TEMP/area-todo"
-          jq -c --slurpfile open "$RUNNER_TEMP/area-open.json" --rawfile todo "$RUNNER_TEMP/area-todo" \
-            'with_entries(select(.key | in($open[0]))) + ($open[0] | with_entries(select(.key | IN($todo | split("\n")[]))))' "$state" > "$RUNNER_TEMP/area-next.json"
+          jq -r --slurpfile old "$state" '
+            [to_entries[]
+              | . as $entry
+              | ($old[0][.key]) as $previous
+              | (if ($previous | type) == "object" then $previous.fingerprint else $previous end) as $fingerprint
+              | select($fingerprint != .value)
+              | {key: .key, processed: ($previous.processed // 0)}]
+            | sort_by([.processed, (.key | tonumber)])[:40][] | .key' "$RUNNER_TEMP/area-open.json" > "$RUNNER_TEMP/area-todo"
+          now=$(date +%s)
+          jq -c --slurpfile open "$RUNNER_TEMP/area-open.json" --slurpfile old "$state" --rawfile todo "$RUNNER_TEMP/area-todo" --arg now "$now" '
+            ($todo | split("\n") | map(select(length > 0))) as $numbers
+            | reduce ($open[0] | to_entries[]) as $item
+                ({}; .[$item.key] =
+                  if ($numbers | index($item.key)) != null then
+                    {fingerprint: $item.value, processed: ($now | tonumber)}
+                  else
+                    ($old[0][$item.key] // {fingerprint: "", processed: 0}) as $previous
+                    | if ($previous | type) == "object" then $previous else {fingerprint: $previous, processed: 0} end
+                  end)' > "$RUNNER_TEMP/area-next.json"
           {
             echo 'numbers<<EOF'
             cat "$RUNNER_TEMP/area-todo"
