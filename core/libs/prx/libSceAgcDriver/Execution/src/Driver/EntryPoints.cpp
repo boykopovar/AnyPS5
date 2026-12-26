@@ -358,6 +358,14 @@ void captureFailure(std::exception_ptr* failure, Work&& work) noexcept {
 
 }
 
+extern "C" void AgcDriverSetPacketObserver_nid_no_patch(AgcDriver::IPacketObserver* observer, std::exception_ptr* failure) {
+    captureFailure(failure, [&] { AgcDriver::DriverDetail::Driver::Get().SetPacketObserver(observer); });
+}
+
+extern "C" void AgcDriverFinishObservedWork_nid_no_patch(std::uint32_t queue, std::exception_ptr* failure) {
+    captureFailure(failure, [&] { AgcDriver::DriverDetail::Driver::Get().FinishObservedWork(queue); });
+}
+
 extern "C" void AgcDriverFlushGuestMemory_nid_no_patch(std::uint64_t address, std::size_t bytes, std::exception_ptr* failure) {
     captureFailure(failure, [&] {
         AgcDriver::GuestMemory::FlushGpuWrites(address, bytes);

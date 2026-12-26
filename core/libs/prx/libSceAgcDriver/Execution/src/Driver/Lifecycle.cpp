@@ -592,6 +592,21 @@ void Driver::ResetReplayQueueState() {
     resetGraphics = false;
 }
 
+void Driver::SetPacketObserver(IPacketObserver* observer) {
+    packetObserver.store(observer, std::memory_order_release);
+}
+
+void Driver::FinishObservedWork(std::uint32_t queue) {
+    require(onWorkerThread(), "observed work is finished on the worker of its queue");
+    require(DrawPipeline::Depth() == 0, "observed work finishes on its queue's worker only with APS5_PIPELINED_DRAWS=0");
+    {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
+        std::lock_guard gpuLock(GuestMemory::GpuMutex());
+        recordDeferredLabels(device.Load().get(), queue);
+    }
+    waitVulkanIdle();
+}
+
 std::pair<std::uint64_t, std::uint64_t> Driver::SerialProgress() {
     std::lock_guard lock(mutex);
     return {accepted, completed};

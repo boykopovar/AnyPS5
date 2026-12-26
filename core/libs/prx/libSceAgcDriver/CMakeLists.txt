@@ -1266,6 +1266,7 @@ configure_windows_unwind(agc_shader_replay)
 
 add_executable(agc_frame_replay EXCLUDE_FROM_ALL
         tools/FrameReplay.cpp
+        tools/PassRecorder.cpp
         Execution/src/FrameCapture.cpp
 )
 target_include_directories(agc_frame_replay PRIVATE ${LIBS_INCLUDE_DIR})
