@@ -69,7 +69,7 @@ void CheckHapticAppendAllocationFailure() {
     for (std::uint64_t index = 0; index < capacity; ++index) {
         queue.Queue(1, index, index + 1, static_cast<std::uint8_t>(index % 200 + 1), static_cast<std::uint8_t>(index % 180 + 10));
     }
-    queue.Queue(2, capacity * 2, capacity * 2 + 1, 220, 230);
+    queue.Queue(2, capacity * 4, capacity * 4 + 1, 220, 230);
 
     bool allocationFailed = false;
     std::uint64_t accepted = 0;
@@ -97,7 +97,7 @@ void CheckHapticAppendAllocationFailure() {
     queue.Queue(1, capacity + accepted, capacity + accepted + 1, 200, 201);
     Check(queue.Read(accepted) == std::array<std::uint8_t, 2>{0, 0});
     queue.Clear(1);
-    Check(queue.Read(capacity * 2) == std::array<std::uint8_t, 2>{220, 230});
+    Check(queue.Read(capacity * 4) == std::array<std::uint8_t, 2>{220, 230});
 }
 #endif
 
