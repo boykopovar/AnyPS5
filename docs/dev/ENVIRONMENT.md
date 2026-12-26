@@ -556,7 +556,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 | `APS5_NO_PRECOLLECT` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp` |  | disables the stage-A precollect pass |
 | `APS5_NO_PREPARED_FIND` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` |  | looks the resource-cache key up again instead of using the object stage A found |
 | `APS5_NO_PRESENT_EPOCH` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` |  | keeps the presenter at collect epoch 0 instead of adopting the newest epoch a worker started |
-| `APS5_NO_PRESENT_QUEUE` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` |  | presents on the main graphics queue under the GPU mutex instead of using the optional presentation queue; an opt-in workaround for FIFO device loss in #19798 that can block draw work while the present waits |
+| `APS5_NO_PRESENT_QUEUE` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` |  | presents on the main graphics queue under the GPU mutex instead of using the optional presentation queue; can block draw work while the present waits |
 | `APS5_NO_PRESYNC` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` |  | disables the stage-A pre-sync of pending writes |
 | `APS5_NO_PROC_TABLE` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` |  | resolves the device's Vulkan entry points per call instead of filling the function table once |
 | `APS5_NO_QUEUED_DRAW_READ_ORDER` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/Driver/Draw/DrawPipeline.cpp` |  | stops queued draws and DMA copies from holding back write-backs over the guest memory they read at commit |
@@ -1081,4 +1081,5 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 
 | Name | Kind | Source | Default | Description |
 |------|------|--------|---------|-------------|
+| `ANYPS5_CTEST_BASE_SHA` | string | `tools/select_tests.py` |  | Windows pull-request base commit from the eligibility job, as a lowercase 40-digit hexadecimal SHA. Enables selection by test name for verdict-only edits. Unset or invalid uses broad selection for those edits. |
 | `ANYPS5_NID_DB` | string | `tools/nid_names.py` | (unset: `aerolib.csv` in `anyps5-nid-db` under the system temp directory, downloaded when missing) | NID database CSV that `tools/nid_names.py` reads when `--db` is not given; see its `--db` help |
