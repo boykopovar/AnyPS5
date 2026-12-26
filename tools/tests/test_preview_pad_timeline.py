@@ -17,6 +17,31 @@ DOCUMENT = {"version": 1, "events": [{"at_ms": 10, "hold_ms": 25, "buttons": ["c
 
 
 class TimelinePreviewTests(unittest.TestCase):
+    def test_annotated_repeats_identify_iteration_and_source_row(self):
+        document = {"version": 1, "events": [
+            {"at_ms": 5, "hold_ms": 10, "buttons": ["cross"]},
+            {"at_ms": 20, "hold_ms": 5, "buttons": ["circle"]},
+        ]}
+        result = preview_pad_timeline.preview(document, repeat=3, gap_ms=7, annotate_events=True)
+        self.assertEqual((result["events"][4]["iteration"], result["events"][4]["source_index"]), (3, 0))
+        self.assertEqual(result["events"][4]["at_ms"], 69)
+        self.assertNotIn("iteration", preview_pad_timeline.preview(document, repeat=3)["events"][4])
+
+    def test_annotated_repeat_cli_preserves_compiled_timestamps(self):
+        document = {"version": 1, "events": [
+            {"at_ms": 5, "hold_ms": 10, "buttons": ["cross"]},
+            {"at_ms": 20, "hold_ms": 5, "buttons": ["circle"]},
+        ]}
+        with tempfile.TemporaryDirectory() as directory:
+            timeline = Path(directory) / "timeline.json"
+            timeline.write_text(json.dumps(document), encoding="utf-8")
+            result = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), "--repeat", "3",
+                                     "--gap-ms", "7", "--annotate-events", "--json"], capture_output=True,
+                                    text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            event = json.loads(result.stdout)["events"][4]
+            self.assertEqual((event["at_ms"], event["iteration"], event["source_index"]), (69, 3, 0))
+
     def test_longest_button_hold_merges_contiguous_rows_but_not_gaps(self):
         document = {"version": 1, "events": [
             {"at_ms": 0, "hold_ms": 40, "buttons": ["cross"]},
