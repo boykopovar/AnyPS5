@@ -34,7 +34,7 @@ _CHAR_BODY = re.compile(r"'(?:\\[\s\S]|[^'\\])*'")
 _CODE_TOKEN = re.compile(r"(?:[0-9]|\.[0-9])[A-Za-z0-9_.']*|[A-Za-z_][A-Za-z0-9_]*|\S")
 _PRE_TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.'")
 _RAW_PREFIXES = frozenset(("R", "u8R", "uR", "UR", "LR"))
-_INCLUDE_DIRECTIVE = re.compile(r"^[ \t]*(?:#|%:)[ \t]*(include(?:_next)?)\b([^\n]*)", re.M)
+_INCLUDE_DIRECTIVE = re.compile(r"^[ \t\f\v]*(?:#|%:)[ \t]*(include(?:_next)?)\b([^\n]*)", re.M)
 _INCLUDE_TARGET = re.compile(r'\s*(?:"([^"\n]+)"|<([^>\n]+)>)\s*')
 
 
