@@ -37,6 +37,7 @@ constexpr int NonBlocking = 4;
 constexpr int ReadWrite = 2;
 constexpr int Create = 0x200;
 constexpr int Synchronous = 0x80;
+constexpr int FromEnd = 2;
 constexpr int WouldBlock = 35;
 constexpr std::int64_t PipeCapacity = 65536;
 constexpr int FullyBuffered = 0;
@@ -241,11 +242,14 @@ void WritesPassAWaitingStream() {
         auto* const stream = fdopen_nid_postfix(pipe.reader, "r");
         Require(stream != nullptr);
         if (buffered) Require(setvbuf_nid_postfix(stream, nullptr, FullyBuffered, sent.size()) == 0);
-        std::string received(buffered ? 1 : sent.size(), '?');
-        Blocked read([&] { return static_cast<std::int64_t>(fread_nid_postfix(received.data(), 1, received.size(), stream)); });
+        std::string received(sent.size(), '?');
+        Blocked read([&] {
+            const auto taken = fread_nid_postfix(received.data(), 1, buffered ? 1 : received.size(), stream);
+            return static_cast<std::int64_t>(taken + fread_nid_postfix(received.data() + taken, 1, received.size() - taken, stream));
+        });
         const auto start = Clock::now();
         Require(write_nid_postfix(pipe.writer, sent.data(), sent.size()) == PipeCapacity);
-        Require(read.Result() == static_cast<std::int64_t>(received.size()) && received == sent.substr(0, received.size()));
+        Require(read.Result() == PipeCapacity && received == sent);
         Require(Clock::now() - start < Prompt);
         Require(fclose_nid_postfix(stream) == 0 && close_nid_postfix(pipe.writer) == 0);
     }
@@ -454,6 +458,53 @@ void ReplacementsRaceARead() {
     }
 }
 
+void ReplacementsRaceAWrite() {
+    const NewFile plain(0);
+    const NewFile synchronous(Synchronous);
+    std::int64_t size = 0;
+    Clock::duration replacing{0};
+    const auto end = Clock::now() + ReplaceRoundsTime;
+    for (int round = 0; round < ReplaceRounds && Clock::now() < end; ++round) {
+        const int replaced = dup_nid_postfix(plain.descriptor);
+        Require(replaced >= 0);
+        const auto synced = FileSynchronousWritesForTest_nid_no_patch();
+        const auto delay = replacing * (round % ReplaceDelays) * 2 / ReplaceDelays;
+        std::atomic<bool> start{false};
+        std::atomic<bool> entered{false};
+        std::thread writer([&] {
+            entered.store(true);
+            while (!start.load()) {}
+            for (const auto until = Clock::now() + delay; Clock::now() < until;) {}
+            Require(write_nid_postfix(replaced, "x", 1) == 1);
+        });
+        while (!entered.load()) std::this_thread::yield();
+        const auto began = Clock::now();
+        start.store(true);
+        Require(dup2_nid_postfix(synchronous.descriptor, replaced) == replaced);
+        replacing = Clock::now() - began;
+        writer.join();
+        const auto grown = lseek_nid_postfix(synchronous.descriptor, 0, FromEnd);
+        Require(FileSynchronousWritesForTest_nid_no_patch() == synced + static_cast<std::uint64_t>(grown - size));
+        size = grown;
+        Require(close_nid_postfix(replaced) == 0);
+    }
+}
+
+void AWaitingRecordStaysWhole() {
+    const Pipe pipe;
+    Fill(pipe.writer);
+    char taken[8]{};
+    Require(read_nid_postfix(pipe.reader, taken, sizeof(taken)) == sizeof(taken));
+    std::string header(4, 'a');
+    std::string body(12, 'a');
+    const KernelIovec record[2]{{header.data(), header.size()}, {body.data(), body.size()}};
+    Blocked write([&] { return writev_nid_postfix(pipe.writer, record, 2); });
+    Require(write_nid_postfix(pipe.writer, "bbbb", 4) == 4);
+    const std::size_t before = PipeCapacity - sizeof(taken);
+    Require(ReadAll(pipe.reader, before + 20).substr(before) == "bbbb" + header + body);
+    Require(write.Result() == 16);
+}
+
 void ANonblockingWriteTakesTheFreeSpace() {
     int ends[2];
     Require(pipe2_nid_postfix(ends, NonBlocking) == 0);
@@ -523,6 +574,8 @@ int main() {
 #ifdef _WIN32
     ReadsCountForClearedWatches();
     ReplacementsRaceARead();
+    ReplacementsRaceAWrite();
+    AWaitingRecordStaysWhole();
     ANonblockingWriteTakesTheFreeSpace();
 #endif
     ASignalIsHandledDuringTheWait();

@@ -755,6 +755,9 @@ void ShareDescriptor(int from, int to) {
     if (!source.owner) source.owner = std::make_shared<int>(0);
     auto copy = source;
     copy.closeOnExec = false;
+#ifdef _WIN32
+    if (::GetFileType(WindowsDescriptorHandle_nid_no_patch(to)) != FILE_TYPE_PIPE) copy.pipeSignal.reset();
+#endif
     g_entries[to] = std::move(copy);
 #if defined(_WIN32) || defined(__APPLE__)
     File::SharePositionedTransfer(from, to);
@@ -768,12 +771,8 @@ void ShareDescriptor(int from, int to) {
 
 void ForgetDescriptor(int fd) {
     File::ForgetArchivedFile(fd);
-    const auto signal = PipeSignalOf(fd);
-    {
-        std::lock_guard lock(g_mutex);
-        g_entries.erase(fd);
-    }
-    if (signal) signal->Notify();
+    std::lock_guard lock(g_mutex);
+    g_entries.erase(fd);
 }
 
 bool HasFixedSizeWrites(int fd) {

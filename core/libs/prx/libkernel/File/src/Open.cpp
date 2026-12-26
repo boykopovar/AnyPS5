@@ -201,6 +201,7 @@ void File::RaiseBrokenPipeAfterWrite(bool failed) {
 }
 static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
     auto positioned = File::LockPositionedTransfer(fd);
+    const File::WriteSync sync(fd);
     if (File::OpenPipe pipe(fd, positioned); pipe) return pipe.Write(buf, n);
     if (File::HasFixedSizeWrites(fd)) {
         const auto position = ::_lseeki64(fd, 0, SEEK_CUR);
@@ -323,6 +324,7 @@ static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
     return parts == -2 ? ::read(fd, buf, n) : parts;
 }
 static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
+    const File::WriteSync sync(fd);
     const auto result = File::WriteSharedMemory_nid_no_patch(fd, buf, n);
     if (result != -2) return result;
 #ifdef __APPLE__
@@ -570,20 +572,30 @@ void File::ForgetClosedDescriptor(int descriptor) {
 
 namespace {
 
+#ifdef _WIN32
+struct ClosingStream {
+    explicit ClosingStream(int descriptor) : positioned(File::LockPositionedTransfer(descriptor)), notice(descriptor) {}
+    File::PositionedTransferLock positioned;
+    File::ClosedPipeNotice notice;
+};
+#endif
+
 void* BeginClosingStreamDescriptor(int descriptor) {
     EqueueDescriptorClosed(descriptor);
 #ifdef _WIN32
-    auto positioned = std::make_unique<File::PositionedTransferLock>(File::LockPositionedTransfer(descriptor));
+    auto closing = std::make_unique<ClosingStream>(descriptor);
     File::ForgetClosedDescriptor(descriptor);
-    return positioned.release();
+    return closing.release();
 #else
     File::ForgetClosedDescriptor(descriptor);
     return nullptr;
 #endif
 }
 
-void EndClosingStreamDescriptor(void* closing) {
-    delete static_cast<File::PositionedTransferLock*>(closing);
+void EndClosingStreamDescriptor([[maybe_unused]] void* closing) {
+#ifdef _WIN32
+    delete static_cast<ClosingStream*>(closing);
+#endif
 }
 
 struct ClosedDescriptorRegistration {
@@ -659,6 +671,7 @@ int APS5_VABI sceKernelClose(int d) {
         EqueueDescriptorClosed(d);
 #ifdef _WIN32
         const auto positioned = File::LockPositionedTransfer(d);
+        const File::ClosedPipeNotice notice(d);
 #endif
         File::ForgetClosedDescriptor(d);
         if (NativeClose(d) != 0) {
@@ -706,7 +719,6 @@ static std::int64_t KernelWrite(int d, const void* buf, std::size_t nbytes) {
         const char empty = 0;
         return KernelWrite(d, &empty, 0);
     }
-    const File::WriteSync sync(d);
     GuestArena::GuestArenaPrepareHostRead_nid_no_patch(buf, nbytes);
     auto n = NativeWrite(d, buf, nbytes);
     if (n < 0) return SceIoErrorFromErrno(errno);

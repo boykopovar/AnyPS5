@@ -25,6 +25,19 @@ private:
 };
 
 #ifdef _WIN32
+constexpr std::size_t PipeAtomicBytes = 512;
+
+class ClosedPipeNotice {
+public:
+    explicit ClosedPipeNotice(int descriptor);
+    ~ClosedPipeNotice();
+    ClosedPipeNotice(const ClosedPipeNotice&) = delete;
+    ClosedPipeNotice& operator=(const ClosedPipeNotice&) = delete;
+
+private:
+    std::shared_ptr<PipeSignal> _signal;
+};
+
 class OpenPipe {
 public:
     OpenPipe(int descriptor, PositionedTransferLock& positioned);

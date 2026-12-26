@@ -43,7 +43,6 @@ namespace {
 
 constexpr std::uint64_t ShortestRecheckNanos = 1000000;
 constexpr std::uint64_t LongestRecheckNanos = 100000000;
-constexpr std::size_t PipeAtomicBytes = 512;
 constexpr std::size_t LargestTransfer = std::numeric_limits<int>::max();
 
 bool Blocks(HANDLE handle) {
@@ -55,6 +54,12 @@ bool PeekUnread(HANDLE handle, DWORD& unread) {
     return ::PeekNamedPipe(handle, nullptr, 0, nullptr, &unread, nullptr);
 }
 
+}
+
+ClosedPipeNotice::ClosedPipeNotice(int descriptor) : _signal(PipeSignalOf(descriptor)) {}
+
+ClosedPipeNotice::~ClosedPipeNotice() {
+    if (_signal) _signal->Notify();
 }
 
 OpenPipe::OpenPipe(int descriptor, PositionedTransferLock& positioned)
