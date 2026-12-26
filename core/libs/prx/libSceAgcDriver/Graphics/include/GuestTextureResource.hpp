@@ -113,6 +113,7 @@ struct GuestTextureResource {
     std::uint32_t samples = 1;
     std::uint32_t gcnPitch = 0;
     bool gcnPow2Pad = false;
+    std::uint32_t gcnAllocatedSlices = 0;
     bool gcnLinearGeneral = false;
     std::uint32_t linearPitch = 0;
     std::uint64_t fmaskCmaskAddress = 0;
@@ -172,7 +173,8 @@ bool DescriptorSingleLevel(std::span<const std::uint32_t> words);
 bool FirstLayerDescriptor(std::span<const std::uint32_t> words, std::array<std::uint32_t, 8>& narrowed);
 constexpr bool SameSurfaceLayout(const GuestTextureResource& a, const GuestTextureResource& b) {
     const bool comparePow2Pad = a.mipCount > 1u || b.mipCount > 1u;
-    return a.linearPitch == b.linearPitch && a.gcnPitch == b.gcnPitch && a.gcnLinearGeneral == b.gcnLinearGeneral && (!comparePow2Pad || a.gcnPow2Pad == b.gcnPow2Pad);
+    const bool compareAllocatedSlices = a.mipCount > 1u && b.mipCount > 1u;
+    return a.linearPitch == b.linearPitch && a.gcnPitch == b.gcnPitch && a.gcnLinearGeneral == b.gcnLinearGeneral && (!comparePow2Pad || a.gcnPow2Pad == b.gcnPow2Pad) && (!compareAllocatedSlices || a.gcnAllocatedSlices == b.gcnAllocatedSlices);
 }
 
 bool MatchesGuestDimension(ShaderRecompiler::DescriptorImageShape shape, TextureDimension dimension);

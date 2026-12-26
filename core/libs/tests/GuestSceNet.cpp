@@ -3682,6 +3682,63 @@ static void CheckSendtoPortZero() {
     for (const int descriptor : {sender, receiver}) Require(sceNetSocketClose(descriptor) == 0);
 }
 
+static void CheckKeptSocketOptions() {
+    const auto read = [](int socket, int option) {
+        int value = -1;
+        std::uint32_t size = sizeof(value);
+        Require(sceNetGetsockopt(socket, 0xffff, option, &value, &size) == 0 && size == sizeof(value));
+        return value;
+    };
+    const auto write = [](int socket, int option, int value) { return sceNetSetsockopt(socket, 0xffff, option, &value, sizeof(value)); };
+    const std::array<int, 5> flags{0x1, 0x40, 0x400, 0x800, 0x2000};
+    for (const int type : {1, 2}) {
+        const int socket = sceNetSocket("kept-options", 2, type, type == 1 ? 6 : 17);
+        Require(socket >= 0);
+        for (const int option : flags) {
+            Require(read(socket, option) == 0);
+            Require(write(socket, option, 7) == 0 && read(socket, option) == option);
+            for (const int other : flags) Require(other == option || read(socket, other) == 0);
+            const int seven = 7;
+            Require(Failed(sceNetSetsockopt(socket, 0xffff, option, &seven, sizeof(seven) - 1), 22));
+            Require(Failed(sceNetSetsockopt(socket, 0xffff, option, nullptr, sizeof(seven)), 14));
+            int value = 0x5a5a5a5a;
+            std::uint32_t size = 2;
+            Require(sceNetGetsockopt(socket, 0xffff, option, &value, &size) == 0 && size == 2 && value == (0x5a5a0000 | option));
+            Require(write(socket, option, 0) == 0 && read(socket, option) == 0);
+        }
+        for (const int option : {0x4000, 0x8000}) {
+            int value = 0;
+            std::uint32_t size = sizeof(value);
+            Require(write(socket, option, 1) == 0 && Failed(sceNetGetsockopt(socket, 0xffff, option, &value, &size), 42));
+        }
+        Require(read(socket, 0x1003) == 2048 && read(socket, 0x1004) == 1);
+        Require(Failed(write(socket, 0x1003, 0), 22) && Failed(write(socket, 0x1004, -1), 22));
+        Require(write(socket, 0x1003, 1000000) == 0 && read(socket, 0x1003) == read(socket, 0x1001));
+        Require(write(socket, 0x1004, 1000000) == 0 && read(socket, 0x1004) == read(socket, 0x1002));
+        Require(write(socket, 0x1001, 4096) == 0 && read(socket, 0x1001) == 4096 && read(socket, 0x1003) == 4096);
+        Require(write(socket, 0x1002, 8192) == 0 && read(socket, 0x1002) == 8192 && read(socket, 0x1004) == 8192);
+        Require(write(socket, 0x1001, 16384) == 0 && read(socket, 0x1003) == 4096);
+        Require(setsockopt_nid_postfix(socket, 0xffff, 0x800, &type, sizeof(type)) == 0 && read(socket, 0x800) == 0x800);
+        Require(sceNetSocketClose(socket) == 0);
+    }
+    const int listener = sceNetSocket("kept-listener", 2, 1, 6);
+    const int client = sceNetSocket("kept-client", 2, 1, 6);
+    Require(listener >= 0 && client >= 0);
+    for (const int option : {0x1, 0x400, 0x800}) Require(write(listener, option, 1) == 0);
+    Require(write(listener, 0x1001, 20000) == 0 && write(listener, 0x1002, 30000) == 0);
+    Require(write(listener, 0x1003, 1234) == 0 && write(listener, 0x1004, 56) == 0);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0 && sceNetListen(listener, 1) == 0);
+    Require(sceNetGetsockname(listener, address.data(), &size) == 0 && sceNetConnect(client, address.data(), size) == 0);
+    const int accepted = sceNetAccept(listener, nullptr, nullptr);
+    Require(accepted >= 0);
+    for (const int option : flags) Require(read(accepted, option) == (option == 0x1 || option == 0x400 || option == 0x800 ? option : 0));
+    Require(read(accepted, 0x1001) == 20000 && read(accepted, 0x1002) == 30000);
+    Require(read(accepted, 0x1003) == 1234 && read(accepted, 0x1004) == 56 && read(client, 0x1003) == 2048 && read(client, 0x1) == 0);
+    for (const int descriptor : {accepted, client, listener}) Require(sceNetSocketClose(descriptor) == 0);
+}
+
 static void CheckBufferSizes() {
     const int socket = sceNetSocket("buffer-sizes", 2, 2, 17);
     Require(socket >= 0);
@@ -4705,6 +4762,7 @@ int main(int argc, char** argv) {
     CheckUnboundDatagramLaterAddress();
     CheckUnboundDatagramTimeoutAfterAddress();
     CheckUnspecifiedIpv6();
+    CheckKeptSocketOptions();
     if (!ipv6Unavailable) CheckIpv6SocketsAreIpv6Only();
     for (const bool kernel : {false, true}) {
         CheckEpollUnconnectedStream(2, kernel);
