@@ -295,6 +295,7 @@ public:
         request->flipMode = static_cast<int>(info.mode);
         request->flipArg = info.argument;
         request->submitTsc = sceKernelReadTsc();
+        request->submitter = std::this_thread::get_id();
         std::vector<std::shared_ptr<FlipRequest>> held;
         std::lock_guard queueLock(queue->mutex);
         if (queue->failure) std::rethrow_exception(queue->failure);
@@ -396,6 +397,7 @@ bool FlipRequest::ReleaseLocked() noexcept {
     if (!reserved || terminal) return false;
     --cfg->flipStatus.flipPendingNum;
     --queue->reservations;
+    cfg->unreadLinearFlips.erase(vblank);
     if (index >= 0) {
         --cfg->bufferPending[index];
         cfg->bufferReuse[index].Complete(reuseTicket);
@@ -444,6 +446,7 @@ void FlipRequest::GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>& frameT
             require(cfg->lastFlipVblank <= std::numeric_limits<uint64_t>::max() - interval, "flip interval overflow");
             vblank = std::max(cfg->lastFlipVblank + interval, cfg->vblankStatus.count);
             cfg->lastFlipVblank = vblank;
+            if (index >= 0 && !unregistered && DescribeVideoOutBuffer(buffer, group).tilingMode == AgcDriver::DisplayTilingLinear) cfg->unreadLinearFlips.emplace(vblank, submitter);
         }
         readiness.Mark("locks_validate");
         queuedAt = AgcDriver::FrameTiming::Clock::now();
@@ -887,9 +890,14 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
         headlessContext.width.store(req.width);
         headlessContext.height.store(req.height);
         const auto extensions = HeadlessMode() ? headlessExtensions() : windowExtensions(window.Handle());
+        const auto bufferRead = [](void* context) {
+            auto& request = *static_cast<FlipRequest*>(context);
+            std::lock_guard lock(request.cfg->mutex);
+            if (request.cfg->unreadLinearFlips.erase(request.vblank) != 0) request.cfg->vblankCond.notify_all();
+        };
         const AgcDriver::PresentationWindow target = HeadlessMode()
-            ? AgcDriver::PresentationWindow{&headlessContext, extensions, &createHeadlessSurface, &headlessDrawableSize, req.width, req.height, req.timing}
-            : AgcDriver::PresentationWindow{window.Handle(), extensions, &createWindowSurface, &windowDrawableSize, req.width, req.height, req.timing};
+            ? AgcDriver::PresentationWindow{&headlessContext, extensions, &createHeadlessSurface, &headlessDrawableSize, req.width, req.height, req.timing, bufferRead}
+            : AgcDriver::PresentationWindow{window.Handle(), extensions, &createWindowSurface, &windowDrawableSize, req.width, req.height, req.timing, bufferRead};
         timing.Mark("window_prepare");
         const auto gpuReady = [](void* context) {
             auto& request = *static_cast<FlipRequest*>(context);
@@ -962,6 +970,7 @@ void VideoOutDriver::finishFlipLocked(FlipRequest& req) {
     req.cfg->width = req.width;
     req.cfg->height = req.height;
     --req.cfg->flipStatus.flipPendingNum;
+    req.cfg->unreadLinearFlips.erase(req.vblank);
     --req.queue->reservations;
     if (req.index >= 0) {
         --req.cfg->bufferPending[req.index];

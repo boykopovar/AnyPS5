@@ -194,6 +194,7 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
                 submitted = false;
             }
         }
+        if (window.bufferRead != nullptr) window.bufferRead(context);
         if (queueUnlocked) {
             presenting->QueuePresent();
             timing.Mark("queue_present");

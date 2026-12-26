@@ -1,12 +1,14 @@
 #ifndef CORE_LIBS_PRX_LIBSCEVIDEOOUT_INCLUDE_VIDEOOUTDRIVER_HPP
 #define CORE_LIBS_PRX_LIBSCEVIDEOOUT_INCLUDE_VIDEOOUTDRIVER_HPP
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <list>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -184,6 +186,7 @@ struct VideoOutConfig {
     VideoOutFlipStatus flipStatus{};
     VideoOutVblankStatus vblankStatus{};
     VideoOutVblankStatus preVblankStatus{};
+    std::map<std::uint64_t, std::thread::id> unreadLinearFlips;
 
     std::array<VideoOutBuffer, VIDEO_OUT_BUFFER_NUM_MAX> buffers{};
     alignas(std::atomic_ref<std::uint64_t>::required_alignment) std::array<std::uint64_t, VIDEO_OUT_BUFFER_NUM_MAX> bufferLabels{};
@@ -192,6 +195,10 @@ struct VideoOutConfig {
     std::array<BufferAttributeGroup, VIDEO_OUT_BUFFER_ATTRIBUTE_NUM_MAX> groups{};
 
     bool Closed() const { return !opened || closing; }
+
+    bool OwnLinearFlipDue(std::uint64_t vblank) const {
+        return std::ranges::any_of(unreadLinearFlips, [vblank](const auto& flip) { return flip.first <= vblank && flip.second == std::this_thread::get_id(); });
+    }
 
     bool FlipModeMatchesLink(int mode) const {
         return (flipMaster != nullptr) == (mode == VIDEO_OUT_FLIP_MODE_SLAVE) && (flipSlaves != 0) == (mode == VIDEO_OUT_FLIP_MODE_MASTER);
@@ -226,6 +233,7 @@ struct FlipRequest final : AgcDriver::IFlipRequest, std::enable_shared_from_this
     int flipRate = 0;
     int64_t flipArg = 0;
     std::uint64_t vblank = 0;
+    std::thread::id submitter;
     std::uint64_t submitTsc = 0;
     uint32_t width = 0;
     uint32_t height = 0;

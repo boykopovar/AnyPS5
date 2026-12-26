@@ -25,8 +25,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <future>
 #include <initializer_list>
+#include <iterator>
 #include <string>
 #include <limits>
 #include <mutex>
@@ -1321,6 +1323,117 @@ std::jthread holdPresenter(std::chrono::milliseconds time) {
     return holder;
 }
 
+std::array<std::uint32_t*, 2> registerLinearBuffers(int handle, std::array<std::vector<std::uint32_t>, 2>& allocations, std::uint32_t width, std::uint32_t height) {
+    constexpr std::size_t alignmentWords = 16384;
+    std::array<std::uint32_t*, 2> pictures{};
+    std::array<VideoOutBuffers, 2> buffers{};
+    for (std::size_t i = 0; i < buffers.size(); ++i) {
+        allocations[i].resize(static_cast<std::size_t>(width) * height + alignmentWords);
+        pictures[i] = reinterpret_cast<std::uint32_t*>((reinterpret_cast<std::uintptr_t>(allocations[i].data()) + 65535u) & ~std::uintptr_t{65535u});
+        buffers[i] = {pictures[i], nullptr, {nullptr, nullptr}};
+    }
+    VideoOutBufferAttribute2 attribute{};
+    sceVideoOutSetBufferAttribute2(&attribute, 0x8000000022000000ull, 1, width, height, 0, 0, 0);
+    check(sceVideoOutRegisterBuffers2(handle, 0, 0, buffers.data(), 2, &attribute, 0, nullptr) == 0, "the linear buffers were not registered");
+    return pictures;
+}
+
+void testLinearVblankPacing() {
+    constexpr std::uint32_t width = 1920;
+    constexpr std::uint32_t height = 1080;
+    constexpr std::size_t words = static_cast<std::size_t>(width) * height;
+    constexpr std::size_t bitmapHeaderBytes = 54;
+    constexpr std::uint32_t greyStep = 0x0a0a0a;
+    constexpr int frames = 24;
+    constexpr int heldFrame = 6;
+    const char* dumps = std::getenv("APS5_DUMP_FRAMES");
+    check(dumps != nullptr && std::string(dumps) == std::to_string(frames), "the linear pacing test runs with APS5_DUMP_FRAMES=24");
+    const int handle = sceVideoOutOpen(255, 0, 0, nullptr);
+    auto cfg = VideoOutDriver::Get().GetConfig(handle);
+    std::array<std::vector<std::uint32_t>, 2> allocations;
+    const auto pictures = registerLinearBuffers(handle, allocations, width, height);
+    std::jthread holder;
+    for (int frame = 0; frame < frames; ++frame) {
+        if (frame == heldFrame) holder = holdPresenter(std::chrono::milliseconds(120));
+        std::fill_n(pictures[frame % 2], words, 0xff000000u | (static_cast<std::uint32_t>(frame + 1) * greyStep));
+        check(sceVideoOutSubmitFlip(handle, frame % 2, 1, frame) == 0, "the flip was not accepted");
+        check(sceVideoOutWaitVblank(handle) == 0, "the vblank wait failed");
+    }
+    holder.join();
+    {
+        std::unique_lock lock(cfg->mutex);
+        check(cfg->vblankCond.wait_for(lock, std::chrono::seconds(15), [&] { return cfg->failure || cfg->flipStatus.count == frames; }), "the linear presentations did not complete");
+        if (cfg->failure) std::rethrow_exception(cfg->failure);
+    }
+    sceVideoOutUnregisterBuffers(handle, 0);
+    sceVideoOutClose(handle);
+    LibcRunShutdown_nid_postfix();
+    std::vector<int> pictureFrames;
+    for (;;) {
+        char name[32];
+        std::snprintf(name, sizeof(name), "frame_%03d.bmp", static_cast<int>(pictureFrames.size()));
+        std::ifstream file(name, std::ios::binary);
+        const std::vector<char> bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        if (bytes.size() <= bitmapHeaderBytes) break;
+        std::vector<std::uint32_t> pixels((bytes.size() - bitmapHeaderBytes) / sizeof(std::uint32_t));
+        std::memcpy(pixels.data(), bytes.data() + bitmapHeaderBytes, pixels.size() * sizeof(std::uint32_t));
+        const auto colour = pixels.front() & 0xffffffu;
+        const bool single = std::ranges::all_of(pixels, [colour](std::uint32_t pixel) { return (pixel & 0xffffffu) == colour; });
+        pictureFrames.push_back(single && colour % greyStep == 0 ? static_cast<int>(colour / greyStep) - 1 : -1);
+    }
+    const int shown = static_cast<int>(pictureFrames.size());
+    const int dropped = frames - shown;
+    check(shown > heldFrame && dropped >= 0, ("only " + std::to_string(shown) + " pictures were dumped").c_str());
+    std::string wrong;
+    for (int picture = 0, previous = -1; picture < shown; ++picture) {
+        const int frame = pictureFrames[picture];
+        if (frame < picture || frame > picture + dropped || frame <= previous) wrong += " " + std::to_string(picture);
+        previous = std::max(previous, frame);
+    }
+    check(wrong.empty(), ("pictures were read after the title drew over their buffers:" + wrong).c_str());
+}
+
+void testLinearWaitBesideFlips() {
+    const char* limit = std::getenv("ANYPS5_FPS_LIMIT");
+    check(limit != nullptr && std::string(limit) == "20", "the linear wait test runs with ANYPS5_FPS_LIMIT=20");
+    constexpr std::int32_t backlog = 4;
+    constexpr int waits = 10;
+    const int handle = sceVideoOutOpen(255, 0, 0, nullptr);
+    auto cfg = VideoOutDriver::Get().GetConfig(handle);
+    std::array<std::vector<std::uint32_t>, 2> allocations;
+    registerLinearBuffers(handle, allocations, 1280, 720);
+    std::atomic<int> refused = 0;
+    std::jthread flipping([&](std::stop_token stop) {
+        for (int frame = 0; !stop.stop_requested(); ++frame) {
+            if (sceVideoOutSubmitFlip(handle, frame % 2, 1, frame) != 0) ++refused;
+        }
+    });
+    {
+        std::unique_lock lock(cfg->mutex);
+        check(cfg->vblankCond.wait_for(lock, std::chrono::seconds(10), [&] { return cfg->failure || (cfg->flipStatus.count != 0 && cfg->flipStatus.flipPendingNum >= backlog); }), "the flips did not pile up");
+        if (cfg->failure) std::rethrow_exception(cfg->failure);
+    }
+    auto waiting = std::async(std::launch::async, [handle] {
+        int failed = 0;
+        for (int i = 0; i < waits; ++i) failed += sceVideoOutWaitVblank(handle) != 0;
+        return failed;
+    });
+    const bool returned = waiting.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    flipping.request_stop();
+    flipping.join();
+    const int failed = waiting.get();
+    {
+        std::unique_lock lock(cfg->mutex);
+        check(cfg->vblankCond.wait_for(lock, std::chrono::seconds(10), [&] { return cfg->failure || cfg->flipStatus.flipPendingNum == 0; }), "the piled up flips did not complete");
+        if (cfg->failure) std::rethrow_exception(cfg->failure);
+    }
+    sceVideoOutUnregisterBuffers(handle, 0);
+    sceVideoOutClose(handle);
+    LibcRunShutdown_nid_postfix();
+    check(refused == 0 && failed == 0, "a flip or a vblank wait was refused");
+    check(returned, "ten vblank waits did not return within two seconds while another thread flipped");
+}
+
 void testVblankPacedBacklog() {
     const int handle = sceVideoOutOpen(255, 0, 0, nullptr);
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
@@ -2030,6 +2143,8 @@ int runTests(int argc, char** argv) {
         else if (argc == 2 && std::string(argv[1]) == "backtoback") testBackToBack();
         else if (argc == 2 && std::string(argv[1]) == "fps_limit") testFrameLimit();
         else if (argc == 2 && std::string(argv[1]) == "backlog") testFlipBacklog();
+        else if (argc == 2 && std::string(argv[1]) == "linear_pacing") testLinearVblankPacing();
+        else if (argc == 2 && std::string(argv[1]) == "linear_wait") testLinearWaitBesideFlips();
         else if (argc == 2 && std::string(argv[1]) == "paced_backlog") testVblankPacedBacklog();
         else if (argc == 2 && std::string(argv[1]) == "queued_interval") testQueuedFlipInterval();
         else if (argc == 2 && std::string(argv[1]) == "dcc") testCompressedPresentation();
