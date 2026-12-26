@@ -573,9 +573,6 @@ APS5_EXPORT("dMbPuG5+zI4", ENGINE_finish_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("EVP_CIPHER_CTX_cleanup_nid_no_patch") "jmp *__imp_EVP_CIPHER_CTX_cleanup_nid_postfix(%rip)\n");
 APS5_EXPORT("daeq2j6k3Bc", EVP_CIPHER_CTX_cleanup_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("SSL_CTX_set_alpn_protos_nid_no_patch") "jmp *__imp_SSL_CTX_set_alpn_protos_nid_postfix(%rip)\n");
-APS5_EXPORT("docwoXAMK24", SSL_CTX_set_alpn_protos_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("OCSP_response_status_nid_no_patch") "jmp *__imp_OCSP_response_status_nid_postfix(%rip)\n");
 APS5_EXPORT("eGtZan3bzYA", OCSP_response_status_nid_no_patch);
 
