@@ -728,6 +728,8 @@ def compile_tasks(root, build, files, headers=False):
         if headers and file.suffix in HEADERS:
             requested_headers.append(source)
             continue
+        if name in direct:
+            continue
         direct.add(name)
         tasks.append((source, name, build, commands.get(name)))
     if requested_headers:
