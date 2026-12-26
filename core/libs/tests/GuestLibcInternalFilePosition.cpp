@@ -11,6 +11,10 @@
 #include <source_location>
 #include <stdexcept>
 #include <string_view>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 namespace {
 
@@ -113,6 +117,27 @@ void CheckSetPositionErrors() {
     Require(_Fspos_nid_postfix(&file, Unmapped(), 0, SEEK_SET) == -1 && errno == UntouchedErrno);
 }
 
+#ifdef _WIN32
+void CheckSetPositionOnPipe() {
+    constexpr int GuestEspipe = 29;
+    int ends[2];
+    Require(::_pipe(ends, 4096, _O_BINARY) == 0);
+    FileStream reader(::_fdopen(ends[0], "rb"));
+    Require(::_write(ends[1], "01", 2) == 2);
+    Require(::_close(ends[1]) == 0);
+    const std::int64_t two = 2;
+    errno = UntouchedErrno;
+    Require(_Fspos_nid_postfix(&reader, nullptr, 0, SEEK_CUR) == 0 && errno == UntouchedErrno);
+    Require(_Fspos_nid_postfix(&reader, &two, -2, SEEK_CUR) == 0 && errno == UntouchedErrno);
+    Require(_Fspos_nid_postfix(&reader, &two, 0, SEEK_CUR) == -1 && errno == GuestEspipe);
+    Require(fgetc_nid_postfix(&reader) == '0');
+    errno = UntouchedErrno;
+    Require(_Fspos_nid_postfix(&reader, nullptr, 0, SEEK_CUR) == -1 && errno == GuestEspipe);
+    Require(fgetc_nid_postfix(&reader) == '1');
+    reader.Close();
+}
+#endif
+
 void CheckUnderStreamLock() {
     FileStream file(TemporaryFile::Open());
     Require(fwrite_nid_postfix("0123456789", 1, 10, &file) == 10);
@@ -144,6 +169,9 @@ int main() {
     CheckGetPosition();
     CheckSetPosition();
     CheckSetPositionErrors();
+#ifdef _WIN32
+    CheckSetPositionOnPipe();
+#endif
     CheckUnderStreamLock();
     CheckPendingLowSurrogate();
     std::puts("libc internal file position checks passed");
