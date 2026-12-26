@@ -10,6 +10,10 @@
 #include <stdexcept>
 #include <vector>
 
+#if defined(__SANITIZE_ADDRESS__)
+#include <sanitizer/asan_interface.h>
+#endif
+
 using NKWebKit::WebCoreAbi::DragImage;
 using NKWebKit::WebCoreAbi::Image;
 using NKWebKit::WebCoreAbi::Path;
@@ -587,7 +591,11 @@ static StoredColor* NewStoredColor(std::uint32_t refCount, float red) {
     return new (_ZN3WTF10fastMallocEm(sizeof(StoredColor))) StoredColor{refCount, {red, 0.5f, 0.25f, 1.0f}, 0};
 }
 
-static int TimesAllocatedAgain(const void* address, std::size_t size) {
+static bool ReleasedOnce(const void* address, std::size_t size) {
+#if defined(__SANITIZE_ADDRESS__)
+    (void)size;
+    return __asan_address_is_poisoned(address) != 0;
+#else
     std::vector<void*> blocks(1u << 16);
     int found = 0;
     for (void*& block : blocks) {
@@ -597,7 +605,8 @@ static int TimesAllocatedAgain(const void* address, std::size_t size) {
     for (void* block : blocks) {
         if (found < 2 || block != address) _ZN3WTF8fastFreeEPv(block);
     }
-    return found;
+    return found == 1;
+#endif
 }
 
 static void ReleasesTheOutOfLineColorOfTheProgram(std::uint32_t sdkVersion, std::uint64_t mark, std::uint64_t invalid) {
@@ -670,10 +679,10 @@ static void ReleasesTheOutOfLineColorOfTheProgram(std::uint32_t sdkVersion, std:
     _ZN7WebCore9DragImageD1Ev(&moved);
 
     _ZN7WebCore9DragImageD1Ev(&image);
-    Require(TimesAllocatedAgain(first, sizeof(StoredColor)) == 1);
+    Require(ReleasedOnce(first, sizeof(StoredColor)));
     hold(image, secondColor);
     _ZN7WebCore9DragImageD2Ev(&image);
-    Require(TimesAllocatedAgain(second, sizeof(StoredColor)) == 1);
+    Require(ReleasedOnce(second, sizeof(StoredColor)));
     _ZN7WebCore9DragImageD1Ev(&empty);
 }
 
