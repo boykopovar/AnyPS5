@@ -91,6 +91,136 @@ void* Open(std::int32_t type, const char* locale = "en") {
     return iterator;
 }
 
+UText PrepareText(const char16_t* data, std::int64_t length) {
+    UText text{};
+    text.magic = 0x345ad82c;
+    text.sizeOfStruct = sizeof(text);
+    std::int32_t status = 0;
+    Expect(utext_openUChars_nid_postfix(&text, data, length, &status) == &text && status <= 0, "open UText");
+    return text;
+}
+
+int Clones;
+int Closes;
+
+UText* APS5_VABI TextClone(UText* destination, const UText* source, std::int8_t deep, std::int32_t* status) {
+    Expect(!deep, "shallow clone");
+    if (source->c) {
+        *status = 16;
+        return nullptr;
+    }
+    destination = utext_setup_nid_postfix(destination, 0, status);
+    if (*status > 0) return destination;
+    ++Clones;
+    const auto flags = destination->flags;
+    *destination = *source;
+    destination->flags = flags;
+    return destination;
+}
+
+void APS5_VABI TextClose(UText*) {
+    ++Closes;
+}
+
+std::int64_t APS5_VABI TextLength(UText* text) {
+    return text->chunkNativeLimit;
+}
+
+std::int64_t APS5_VABI TextByteIndex(const UText* text) {
+    return 3 * text->chunkOffset;
+}
+
+std::int32_t APS5_VABI TextChunkOffset(const UText*, std::int64_t index) {
+    return static_cast<std::int32_t>(index / 3);
+}
+
+std::int8_t APS5_VABI TextAccess(UText* text, std::int64_t index, std::int8_t forward) {
+    text->chunkOffset = TextChunkOffset(text, std::clamp(index, std::int64_t{0}, text->chunkNativeLimit));
+    return forward ? index >= 0 && index < text->chunkNativeLimit : index > 0 && index <= text->chunkNativeLimit;
+}
+
+void UTextInput() {
+    Context = "UText break input";
+    auto* iterator = Open(0);
+    std::int32_t status = 0;
+    auto first = PrepareText(u"a\U0001f600b\u0301", -1);
+    utext_setNativeIndex_nid_postfix(&first, 3);
+    ubrk_setUText(iterator, &first, &status);
+    Equal(status, 0, "set status");
+    Equal(static_cast<std::int32_t>(utext_getNativeIndex_nid_postfix(&first)), 3, "caller cursor");
+    utext_close(&first);
+    Equal(ubrk_current(iterator), 0, "set resets position");
+    Equal(ubrk_next(iterator), 1, "ASCII");
+    Equal(ubrk_next(iterator), 3, "supplementary character");
+
+    std::u16string moved = u"a\U0001f600b\u0301";
+    auto second = PrepareText(moved.data(), moved.size());
+    ubrk_refreshUText_nid_postfix(iterator, &second, &status);
+    Equal(status, 0, "refresh status");
+    Equal(ubrk_current(iterator), 3, "refresh retains position");
+    Equal(static_cast<std::int32_t>(utext_getNativeIndex_nid_postfix(&second)), 0, "refresh source cursor");
+    utext_close(&second);
+    Equal(ubrk_next(iterator), 5, "combining mark");
+    Equal(ubrk_previous(iterator), 3, "reverse traversal");
+
+    status = 15;
+    ubrk_setUText(iterator, nullptr, &status);
+    ubrk_refreshUText_nid_postfix(iterator, nullptr, &status);
+    Equal(status, 15, "preexisting failure");
+    Equal(ubrk_current(iterator), 3, "failure preserves position");
+    status = 0;
+    ubrk_refreshUText_nid_postfix(iterator, nullptr, &status);
+    Equal(status, 1, "null refresh input");
+    status = 0;
+    Expect(Faults([&] { ubrk_setUText(iterator, nullptr, &status); }), "null set input");
+    Expect(Faults([&] { ubrk_setUText(nullptr, nullptr, &status); }), "null set iterator");
+    Expect(Faults([&] { ubrk_setUText(iterator, nullptr, nullptr); }), "null set status");
+    Expect(Faults([&] { ubrk_refreshUText_nid_postfix(nullptr, nullptr, &status); }), "null refresh iterator");
+    Expect(Faults([&] { ubrk_refreshUText_nid_postfix(iterator, nullptr, nullptr); }), "null refresh status");
+
+    auto shorter = PrepareText(u"x", 1);
+    ubrk_refreshUText_nid_postfix(iterator, &shorter, &status);
+    Equal(status, 1, "refresh cannot restore position");
+    utext_close(&shorter);
+    status = 0;
+
+    auto custom = PrepareText(u"\u4e00\u4e01\u4e02", 3);
+    UTextFuncs functions = *custom.pFuncs;
+    functions.clone = TextClone;
+    functions.close = TextClose;
+    functions.access = TextAccess;
+    functions.nativeLength = TextLength;
+    functions.mapOffsetToNative = TextByteIndex;
+    functions.mapNativeIndexToUTF16 = TextChunkOffset;
+    custom.pFuncs = &functions;
+    custom.nativeIndexingLimit = 0;
+    custom.chunkNativeLimit = 9;
+    custom.chunkOffset = 2;
+    ubrk_setUText(iterator, &custom, &status);
+    Equal(status, 0, "custom status");
+    Equal(Clones, 1, "clone count");
+    Equal(custom.chunkOffset, 2, "custom source preserved");
+    Equal(ubrk_next(iterator), 3, "first byte boundary");
+    Equal(ubrk_following(iterator, 4), 6, "inside a multibyte character");
+    Equal(ubrk_last(iterator), 9, "byte length");
+    Equal(ubrk_previous(iterator), 6, "previous byte boundary");
+    custom.c = 1;
+    ubrk_refreshUText_nid_postfix(iterator, &custom, &status);
+    Equal(status, 16, "clone refusal");
+    Equal(Closes, 0, "preserve old provider on clone refusal");
+    status = 0;
+    custom.c = 0;
+    ubrk_refreshUText_nid_postfix(iterator, &custom, &status);
+    Equal(status, 0, "custom refresh");
+    Equal(Clones, 2, "refresh clone");
+    Equal(Closes, 1, "replace provider");
+    utext_close(&custom);
+    Equal(ubrk_current(iterator), 6, "custom position");
+    Equal(ubrk_previous(iterator), 3, "seek after caller close");
+    ubrk_close(iterator);
+    Equal(Closes, 3, "release caller and both clones");
+}
+
 void Unicode(std::int32_t type) {
     const char* files[] = {"GraphemeBreakTest.txt", "WordBreakTest.txt", "LineBreakTest.txt", "SentenceBreakTest.txt"};
     std::ifstream input(std::string(ANYPS5_ICU_BREAK_TEST_DATA) + "/" + files[type]);
@@ -307,6 +437,7 @@ void GuestDefault() {
 int main(int argc, char** argv) {
     if (argc == 2) Unicode(std::stoi(argv[1]));
     else {
+        UTextInput();
         SourceExamples();
         Api();
         GuestDefault();
