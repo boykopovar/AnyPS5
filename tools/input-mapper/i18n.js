@@ -1785,12 +1785,15 @@ export function translate(locale, key, values = {}) {
     return text.replace(/\{(\w+)\}/gu, (match, name) => String(values[name] ?? match));
 }
 
+const controllerSlotError = /^Controller slot must be P1, P2, P3 or P4\.$/u;
+
 const diagnostics = {
     'zh-Hans': [
+        [controllerSlotError, '手柄的玩家编号必须是 P1、P2、P3 或 P4。'],
         [/^Unknown SDL controller button '(.*)'\.$/u, '无法识别 SDL 手柄按键“$1”。'],
         [/^Unknown SDL controller axis '(.*)'\.$/u, '无法识别 SDL 手柄轴“$1”。'],
-        [/^(SDLAxis:\w+): expected a stick axis or None\.$/u, '$1 的值必须是摇杆轴名或 None。'],
-        [/^(SDL(?:Button|Axis):\w+): expected a PlayStation button or None\.$/u, '$1 的值必须是 PlayStation 按键名或 None。'],
+        [/^(SDLAxis:(?:P[1-4]:)?\w+): expected a stick axis or None\.$/u, '$1 的值必须是摇杆轴名或 None。'],
+        [/^(SDL(?:Button|Axis):(?:P[1-4]:)?\w+): expected a PlayStation button or None\.$/u, '$1 的值必须是 PlayStation 按键名或 None。'],
         [/^(\S+) is set more than once\.$/u, '$1 重复设置。'],
         [/^(\w+) must be a whole percentage from 0 to 90\.$/u, '$1 必须是 0 到 90 之间的整数百分比。'],
         [/^(\w+) must be a number greater than 0 and at most 10\.$/u, '$1 必须大于 0 且不超过 10。'],
@@ -1819,6 +1822,7 @@ const diagnostics = {
         [/^Binding: /u, '绑定：'],
     ],
     'ar-EG': [
+        [controllerSlotError, 'رقم اللاعب لوحدة التحكم لازم يكون P1 أو P2 أو P3 أو P4.'],
         ['Turbo can only be used on a pad button.', 'Turbo ينفع يتستخدم على زرار pad بس.'],
         ['Turbo cannot use the mouse wheel.', 'Turbo مينفعش يستخدم عجلة الماوس.'],
         [/(\w+) must be a whole number from ([\d.]+) to ([\d.]+)\./gu, '$1 لازم يكون رقم صحيح من $2 لـ $3.'],
@@ -1847,13 +1851,14 @@ const diagnostics = {
         ['This physical key cannot be captured in the current INI format. Select an SDL key from the list.', 'الزرار ده مينفعش يتسجل بالصيغة الحالية لملف INI. اختار زرار SDL من القائمة.'],
     ],
     'sv': [
+        [controllerSlotError, 'Handkontrollens spelarplats måste vara P1, P2, P3 eller P4.'],
         ['Turbo can only be used on a pad button.', 'Turbo kan bara användas på en pad-knapp.'],
         ['Turbo cannot use the mouse wheel.', 'Turbo kan inte använda mushjulet.'],
         [/(\w+) must be a whole number from ([\d.]+) to ([\d.]+)\./gu, '$1 måste vara ett heltal från $2 till $3.'],
         [/Unknown SDL controller button '(.*)'\./u, "Okänd SDL-handkontrollknapp '$1'."],
         [/Unknown SDL controller axis '(.*)'\./u, "Okänd SDL-handkontrollaxel '$1'."],
         ['expected a stick axis or None.', 'Förväntade en spakaxel eller None.'],
-        [/(SDLButton|SDLAxis):(\w+) is set more than once\./u, '$1:$2 anges mer än en gång.'],
+        [/(SDL(?:Button|Axis):(?:P[1-4]:)?\w+) is set more than once\./u, '$1 anges mer än en gång.'],
         ['expected a PlayStation button or None.', 'Förväntade en PlayStation-knapp eller None.'],
         ['Configuration must be a list of bindings.', 'Konfigurationen måste vara en lista med bindningar.'],
         ['Unknown or empty action.', 'Okänd eller tom åtgärd.'],
@@ -1871,6 +1876,7 @@ const diagnostics = {
         ['This physical key cannot be captured in the current INI format. Select an SDL key from the list.', 'Den här fysiska tangenten kan inte fångas i det aktuella INI-formatet. Välj en SDL-tangent i listan.'],
     ],
     'pt-BR': [
+        [controllerSlotError, 'O número do jogador atribuído ao controle deve ser P1, P2, P3 ou P4.'],
         ['Turbo can only be used on a pad button.', 'Turbo só pode ser usado em um botão do controle.'],
         ['Turbo cannot use the mouse wheel.', 'Turbo não pode usar a roda do mouse.'],
         [/(\w+) must be a whole number from ([\d.]+) to ([\d.]+)\./gu, '$1 deve ser um número inteiro de $2 a $3.'],
@@ -1904,6 +1910,7 @@ const diagnostics = {
         ['This physical key cannot be captured in the current INI format. Select an SDL key from the list.', 'Esta tecla física não pode ser capturada no formato INI atual. Escolha uma tecla SDL na lista.'],
     ],
     'es': [
+        [controllerSlotError, 'El número de jugador del mando debe ser P1, P2, P3 o P4.'],
         ['Turbo can only be used on a pad button.', 'Turbo solo puede usarse en un botón del mando.'],
         ['Turbo cannot use the mouse wheel.', 'Turbo no puede usar la rueda del ratón.'],
         [/(\w+) must be a whole number from ([\d.]+) to ([\d.]+)\./gu, '$1 debe ser un número entero de $2 a $3.'],
@@ -1940,6 +1947,7 @@ const diagnostics = {
         ['Binding: ', 'Entrada: '],
     ],
     'de': [
+        [controllerSlotError, 'Der Controller-Slot muss P1, P2, P3 oder P4 sein.'],
         [/Unknown SDL controller button '(.*)'\./u, "Unbekannte SDL-Controllertaste '$1'."],
         [/Unknown SDL controller axis '(.*)'\./u, "Unbekannte SDL-Controllerachse '$1'."],
         ['expected a stick axis or None.', 'Stick-Achse oder None erwartet.'],
@@ -1973,6 +1981,7 @@ const diagnostics = {
         ['Binding: ', 'Eingabe: '],
     ],
     'fr': [
+        [controllerSlotError, 'Le numéro de joueur associé à la manette doit être P1, P2, P3 ou P4.'],
         ['Turbo can only be used on a pad button.', 'Turbo ne peut être utilisé que sur un bouton de manette.'],
         ['Turbo cannot use the mouse wheel.', 'Turbo ne peut pas utiliser la molette de la souris.'],
         [/(\w+) must be a whole number from ([\d.]+) to ([\d.]+)\./gu, '$1 doit être un nombre entier de $2 à $3.'],
@@ -2010,6 +2019,7 @@ const diagnostics = {
         [/^(\S+): /u, '$1 : '],
     ],
     'tr': [
+        [controllerSlotError, 'Kumandanın oyuncu numarası P1, P2, P3 veya P4 olmalıdır.'],
         [/Unknown SDL controller button '(.*)'\./u, "Bilinmeyen SDL kumanda düğmesi: '$1'."],
         [/Unknown SDL controller axis '(.*)'\./u, "Bilinmeyen SDL kumanda ekseni: '$1'."],
         ['expected a stick axis or None.', 'değer bir çubuk ekseni ya da None olmalıdır.'],
@@ -2051,7 +2061,14 @@ function applyDiagnostic(message, [find, replace, all]) {
 }
 
 export function diagnostic(locale, message) {
-    const entries = Object.hasOwn(diagnostics, locale) ? diagnostics[locale] : [];
+    if (!Object.hasOwn(diagnostics, locale)) return message;
+    const entries = diagnostics[locale];
+    const scopedSource = /^Unknown SDL controller (button|axis) '([Pp][1-4]\s*:.*)'\.$/su.exec(message);
+    if (scopedSource) {
+        const [, kind, source] = scopedSource;
+        const template = `Unknown SDL controller ${kind} '{source}'.`;
+        return entries.reduce(applyDiagnostic, template).replace('{source}', () => source);
+    }
     return entries.reduce(applyDiagnostic, message);
 }
 

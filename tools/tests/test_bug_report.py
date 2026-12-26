@@ -90,6 +90,18 @@ class RedactTests(unittest.TestCase):
         out = bug_report.redact(text, home="/home/ana", user="ana", host="box.corp.example")
         self.assertEqual(out, "resolved <host>. and <host>, then <host> and boxer")
 
+    def test_logged_controller_serials_are_replaced(self):
+        prefix = "[PadInput.cpp:162 openController] Pad: SDL controller "
+        for serial in ("ABC123", "a4:53:85:01:02:03", "serial with spaces", "<unavailable>1"):
+            for end in ("\n", "\r\n", ""):
+                with self.subTest(serial=serial, end=end):
+                    out = bug_report.redact(f"{prefix}0 serial: {serial}{end}", home="/home/ana", user="ana", host="x1")
+                    self.assertEqual(out, f"{prefix}0 serial: <serial>{end}")
+
+    def test_a_controller_without_a_serial_stays_unavailable(self):
+        text = "Pad: SDL controller 1 serial: <unavailable>\r\nPad: SDL controller 2 serial: <unavailable>\nPad: connected game controller (slot 0): Pad\n"
+        self.assertEqual(bug_report.redact(text, home="/home/ana", user="ana", host="x1"), text)
+
     def test_text_without_matches_is_unchanged(self):
         text = "frames=120 averageFps=59.9 version 1.2.3"
         self.assertEqual(bug_report.redact(text, home="/home/ana", user="ana", host="box"), "frames=120 averageFps=59.9 version 1.2.3")
@@ -107,6 +119,16 @@ class SettingsTests(unittest.TestCase):
         text = bug_report.settings_text(environ, self.identity)
         self.assertIn("ANYPS5_INPUT_CONFIG=~/cfg/<host>.ini", text)
         self.assertIn("ANYPS5_DNS_OVERRIDE=store.example=<ip>", text)
+
+    def test_controller_serials_are_replaced_and_stay_listed(self):
+        environ = {f"ANYPS5_PAD_PLAYER_{player}_SERIAL": f"10a2b3c4d5e{player}" for player in range(1, 4)}
+        environ |= {"ANYPS5_PAD_PLAYER_4_SERIAL": "", "ANYPS5_PAD_LOG_CONTROLLER_SERIAL": "1"}
+        self.assertEqual(bug_report.settings_text(environ, self.identity),
+                         "ANYPS5_PAD_LOG_CONTROLLER_SERIAL=1\n"
+                         "ANYPS5_PAD_PLAYER_1_SERIAL=<serial>\n"
+                         "ANYPS5_PAD_PLAYER_2_SERIAL=<serial>\n"
+                         "ANYPS5_PAD_PLAYER_3_SERIAL=<serial>\n"
+                         "ANYPS5_PAD_PLAYER_4_SERIAL=\n")
 
     def test_no_variables_says_so(self):
         self.assertEqual(bug_report.settings_text({"PATH": "/x"}, self.identity), "No ANYPS5_ or APS5_ variables were set.\n")
@@ -424,6 +446,22 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         with zipfile.ZipFile(target) as bundle:
             self.assertEqual(bundle.read("anyps5-settings.txt"), b"ANYPS5_INPUT_CONFIG=~/<host>.ini\nAPS5_TEST=<user>@<ip>\n")
+
+    def test_bundle_holds_no_controller_serial(self):
+        target = self.root / "bundle.zip"
+        self.log.write_text("[PadInput.cpp:162 openController] Pad: SDL controller 0 serial: 10a2b3c4d5e6\n"
+                            "[PadInput.cpp:162 openController] Pad: SDL controller 1 serial: a4:53:85:01:02:03\n", encoding="utf-8")
+        environ = {"ANYPS5_PAD_PLAYER_1_SERIAL": "10a2b3c4d5e6", "ANYPS5_PAD_LOG_CONTROLLER_SERIAL": "1"}
+        with patch.dict(os.environ, environ):
+            code, _, err = self.run_main(["--report", str(self.report), "--log", str(self.log), "--input-config", "", "--out", str(target)])
+        self.assertEqual(code, 0, err)
+        with zipfile.ZipFile(target) as bundle:
+            contents = {name: bundle.read(name).decode("utf-8") for name in bundle.namelist()}
+        self.assertIn("ANYPS5_PAD_PLAYER_1_SERIAL=<serial>\n", contents["anyps5-settings.txt"])
+        self.assertEqual(contents["anyps5.log"].count("serial: <serial>\n"), 2)
+        for name, text in contents.items():
+            for serial in ("10a2b3c4d5e6", "a4:53:85:01:02:03"):
+                self.assertNotIn(serial, text, f"{serial} leaked into {name}")
 
     def test_colliding_redacted_keys_refuse_the_bundle(self):
         first, second = "192.0.2.1", "192.0.2.2"

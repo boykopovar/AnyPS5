@@ -766,6 +766,11 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             if (!runtimeAlignment) plan.specialization.push_back({first + 3u, misalignment});
         }
     }
+    for (std::uint32_t index = 0; index < info.images.size() && shaderImageMinLod; ++index) {
+        if (info.images[index].table != NoTable) continue;
+        const auto clamp = RelativeMinLod(snapshot.images.at(index).dwords)[0];
+        if (clamp != 0u) RequireShaderMinLod(info, snapshot, index, info.runtimeImageModes.at(index).at(imageModes[index]), clamp);
+    }
     for (std::uint32_t index = 0; index < info.images.size() && !registrationModules; ++index) {
         if (info.images[index].table != NoTable) continue;
         const auto& modes = info.runtimeImageModes.at(index);
@@ -798,7 +803,6 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
                 break;
             }
         }
-        if (shaderImageMinLod && clamp != 0u) RequireShaderMinLod(info, snapshot, index, modes.at(imageModes[index]), clamp);
         plan.specialization.push_back({PipelineSpecialization::MinLodBase + index,
                                        shaderImageMinLod || pointRounded ? std::bit_cast<std::uint32_t>(static_cast<float>(clamp) / 256.0f) : 0u});
         const auto storage = ResourceMaterializer::StorageReadImage(info, index);

@@ -11,6 +11,7 @@ namespace UsbStorage {
 inline constexpr std::int32_t InvalidArgument = static_cast<std::int32_t>(0x80f40002);
 inline constexpr std::int32_t DeviceNotFound = static_cast<std::int32_t>(0x80f40004);
 inline constexpr std::int32_t NotSupported = static_cast<std::int32_t>(0x80f40005);
+inline constexpr std::int32_t ClientNotValid = static_cast<std::int32_t>(0x80f40009);
 
 inline constexpr std::int32_t MountEvent = 1;
 inline constexpr std::int32_t UnmountEvent = 2;

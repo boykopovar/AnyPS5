@@ -67,8 +67,10 @@ inline void SpatializeObject(float x, float y, float z, float gain, float spread
     outGain = static_cast<float>(static_cast<double>(gain) * attenuation * rearFactor);
 }
 
-inline void MixFrame(const Source* sources, std::size_t count, std::uint32_t granularity, std::vector<std::int16_t>& out) {
-    std::vector<float> mix(static_cast<std::size_t>(granularity) * 2, 0.0f);
+inline void MixFrame(const Source* sources, std::size_t count, std::uint32_t granularity, std::vector<std::int16_t>& out, std::vector<float>* scratch = nullptr) {
+    std::vector<float> localScratch;
+    std::vector<float>& mix = scratch == nullptr ? localScratch : *scratch;
+    mix.assign(static_cast<std::size_t>(granularity) * 2, 0.0f);
     for (std::size_t source_index = 0; source_index < count; ++source_index) {
         const Source& src = sources[source_index];
         if (src.samples == nullptr || src.num_samples == 0 || std::isnan(src.gain)) continue;
