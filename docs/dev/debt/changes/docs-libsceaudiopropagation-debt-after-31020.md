@@ -1,0 +1,5 @@
+# libSceAudioPropagation
+
+## change [libSceAudioPropagation](../../../core/libs/prx/libSceAudioPropagation/Export.cpp): system options use a recovered 56-byte record
+
+- [libSceAudioPropagation](../../../core/libs/prx/libSceAudioPropagation/Export.cpp): system options use a recovered 56-byte record; the field at byte 24 must be 6, and it and the final eight bytes remain semantically unresolved. CPU memory requirements and option limits are recovered; frame capacity and source-count limits follow them. `sceAudioPropagationSystemQueryMemory` reports a GPU size when option flag `0x1` is set, as [#31020](https://github.com/boykopovar/AnyPS5/pull/31020) measured on firmware 13.40; flags above 31, and so `0x20`, are refused. `sceAudioPropagationSystemCreate` throws for flag `0x1` with GPU memory, where the payload process faulted in that measurement. `sceAudioPropagationSourceRender` accepts several mutable records, adds to the output mix and leaves it unchanged without path contributions, and clears the returned channel count except for formats 8 and 9 with flag `0x8`. Its error codes and their order follow the same measurement.
