@@ -1,6 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -175,8 +176,9 @@ std::uint32_t dmaDestination(std::span<const std::uint32_t> packet) {
     return selector == (DmaSelectGds | 12u) ? DmaSelectGds : selector;
 }
 
-// The bytes a COPY_DATA or DMA_DATA stores: an immediate is a repeating 32-bit pattern, a memory
-// source is read through the checked path (it waits for recorded GPU work that writes it).
+// The bytes a COPY_DATA or DMA_DATA stores: a DMA_DATA immediate is a repeating 32-bit pattern (a
+// COPY_DATA immediate is stored as its dwords by copyDataSource), a memory source is read through the
+// checked path (it waits for recorded GPU work that writes it).
 std::vector<std::byte> copySource(std::uint64_t source, std::size_t bytes, bool immediate) {
     std::vector<std::byte> data(bytes);
     if (immediate) {
@@ -201,7 +203,7 @@ std::vector<std::byte> dmaSourceBytes(std::span<const std::uint32_t> packet) {
 void copyMemory(std::uint64_t source, std::uint64_t destination, std::size_t bytes, bool immediate) {
     if (bytes == 0) return;
     GuestMemory::CheckRange(reinterpret_cast<void*>(destination), bytes, 1, true);
-    GuestMemory::Write(destination, copySource(source, bytes, immediate));
+    FrameRecorder::StoreGpuBytes(destination, copySource(source, bytes, immediate));
 }
 
 constexpr std::uint32_t CopyDataRegisterSource = 0;
@@ -240,8 +242,9 @@ std::vector<std::byte> copyDataSource(std::span<const std::uint32_t> packet, con
         return data;
     }
     if (source == CopyDataSelectGds) return copySource(GdsAddress() + packet[2], bytes, false);
-    if (source != CopyDataGpuClockSource) return copySource(address(packet[2], packet[3]), bytes, CopyDataImmediate(source));
-    const auto value = gpuClockCount();
+    const bool immediate = CopyDataImmediate(source);
+    if (!immediate && source != CopyDataGpuClockSource) return copySource(address(packet[2], packet[3]), bytes, false);
+    const auto value = immediate ? address(packet[2], packet[3]) : gpuClockCount();
     std::vector<std::byte> data(bytes);
     for (std::size_t i = 0; i < bytes; ++i) data[i] = static_cast<std::byte>(value >> (i * 8));
     return data;
@@ -370,7 +373,7 @@ void Validate(std::span<const std::uint32_t> packet, std::uint32_t queue) {
         ValidateRegisterWrite(packet, opcode, queue);
         return;
     }
-    if (opcode == 0x10 && (header & 0xffu) == 0 && (packet[1] & 0xffff0000u) != 0x68750000u) return;
+    if (opcode == 0x10 && (header & 0xffu & ~PredicatedHeaderFlag) == 0 && (packet[1] & 0xffff0000u) != 0x68750000u) return;
     ValidateGeneral(packet, queue, header, opcode);
 }
 
@@ -528,19 +531,19 @@ void ValidateGeneral(std::span<const std::uint32_t> packet, std::uint32_t queue,
                     require(eventIndex == 4, "invalid partial-flush event index");
                     if (eventType != 0x07) graphics();
                     break;
-                case 0x16: case 0x31: case 0x2a: case 0x2c: case 0x2e:
+                case 0x06: case 0x16: case 0x31: case 0x2a: case 0x2c: case 0x2e:
                     graphics();
                     size(2);
                     require(eventIndex == 0 || eventIndex == 7, "invalid cache-flush event index");
                     break;
-                case 0x19: case 0x1a: case 0x26:
+                case 0x19: case 0x1a: case 0x26: case 0x35:
                     size(2);
-                    require(eventIndex == 0, "invalid pipeline statistics or SQ event index");
+                    require(eventIndex == 0, "invalid pipeline statistics, SQ or thread trace marker event index");
                     break;
-                case 0x24:
+                case 0x0e: case 0x24:
                     graphics();
                     size(2);
-                    require(eventIndex == 0, "invalid VGT_FLUSH event index");
+                    require(eventIndex == 0, "invalid BREAK_BATCH or VGT_FLUSH event index");
                     break;
                 case 0x01: case 0x02: case 0x03: case 0x20:
                     graphics();
@@ -685,7 +688,6 @@ void ValidateGeneral(std::span<const std::uint32_t> packet, std::uint32_t queue,
             require(source != CopyDataRegisterSource || (packet[3] == 0 && registerBankBase(packet[2]) != 0 && registerBankBase(packet[2]) == registerBankBase(packet[2] + copyDataCount(packet) - 1)), "COPY_DATA from a register outside the shader, context and user config registers is not implemented");
             require(source != CopyDataSelectGds || (packet[3] == 0 && gdsRange(packet[2], CopyDataBytes(packet))), "COPY_DATA GDS source range exceeds the GDS");
             require(destination != CopyDataSelectGds || (packet[5] == 0 && gdsRange(packet[4], CopyDataBytes(packet))), "COPY_DATA GDS destination range exceeds the GDS");
-            require(source < 10 || source == CopyDataGpuClockSource || ((packet[1] & 0x10000u) == 0 && packet[3] == 0), "64-bit immediate COPY_DATA is not implemented");
             break;
         }
         case 0x50:
@@ -696,7 +698,6 @@ void ValidateGeneral(std::span<const std::uint32_t> packet, std::uint32_t queue,
             require(memorySelector(dmaSource(packet)) || dmaSource(packet) == DmaSourceData || dmaSource(packet) == DmaSelectGds, "DMA_DATA register source is not implemented");
             require(dmaSource(packet) != DmaSelectGds || (packet[3] == 0 && gdsRange(packet[2], DmaBytes(packet))), "DMA_DATA GDS source range exceeds the GDS");
             require(dmaDestination(packet) != DmaSelectGds || (packet[5] == 0 && gdsRange(packet[4], DmaBytes(packet))), "DMA_DATA GDS destination range exceeds the GDS");
-            require(dmaSource(packet) != DmaSourceData || packet[3] == 0, "DMA_DATA immediate exceeds 32 bits");
             break;
         default: throw std::runtime_error("known packet has no validator");
     }
@@ -800,6 +801,10 @@ bool PredicationPasses(const QueueState& queue) {
     return (value != 0) == predication.executeWhenSet;
 }
 
+bool SnapshotsPredicate(std::span<const std::uint32_t> packet) {
+    return packet.size() == 4 && ((packet[0] >> 8u) & 0xffu) == 0x20u && ((packet[1] >> 16u) & 7u) == 3;
+}
+
 std::uint32_t ReadCondition(std::span<const std::uint32_t> packet) {
     require(packet.size() == 5 && ((packet[0] >> 8u) & 0xffu) == 0x22u, "expected COND_EXEC packet");
     std::uint32_t value = 0;
@@ -810,7 +815,7 @@ std::uint32_t ReadCondition(std::span<const std::uint32_t> packet) {
 
 std::optional<LabelWrite> ExecuteReleaseMem(std::span<const std::uint32_t> packet) {
     auto label = DecodeLabelWrite(packet);
-    if (label) GuestMemory::Write(label->address, label->Bytes(), label->Bytes().size());
+    if (label) FrameRecorder::StoreGpuBytes(label->address, label->Bytes(), label->Bytes().size());
     return label;
 }
 
@@ -933,7 +938,7 @@ std::vector<PacketStore> DecodeStores(std::span<const std::uint32_t> packet) {
             const auto dstSelect = (packet[1] >> 8u) & 0xfu;
             if (dstSelect != 1 && dstSelect != 2 && dstSelect != 5) return {};
             const auto destination = address(packet[4], packet[5]);
-            if (CopyDataImmediate(CopyDataSource(packet))) return {pattern(destination, CopyDataBytes(packet), packet[2])};
+            if (CopyDataImmediate(CopyDataSource(packet))) return {known(destination, std::as_bytes(packet.subspan(2, copyDataCount(packet))))};
             return {runTime(destination, CopyDataBytes(packet))};
         }
         case 0x50: {
@@ -1296,7 +1301,7 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
         case 0x13: queue.indexBufferSize = packet[1]; return;
         case 0x20: {
             const auto operation = (packet[1] >> 16u) & 7u;
-            queue.predication = {operation == 0 ? 0 : address(packet[2], packet[3]), operation, (packet[1] & 0x100u) != 0, (packet[1] & 0x1000u) != 0};
+            queue.predication = {operation == 0 ? 0 : address(packet[2], packet[3]), operation, (packet[1] & 0x100u) != 0, (packet[1] & 0x1000u) != 0, std::nullopt};
             return;
         }
         case 0x3f: throw std::runtime_error(std::string(UnsupportedReason(packet[0])));
@@ -1339,8 +1344,10 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
                 prepare();
                 const bool set = (packet[3] & 0x100000u) != 0;
                 GuestMemory::StoreOwnBytes(semaphore, sizeof(*word), [&] {
-                    if (set) shared.store(1, std::memory_order_release);
-                    else shared.fetch_add(1, std::memory_order_acq_rel);
+                    std::uint64_t stored = 1;
+                    if (set) shared.store(stored, std::memory_order_release);
+                    else stored = shared.fetch_add(1, std::memory_order_acq_rel) + 1;
+                    FrameRecorder::NoteGpuStore(semaphore, std::as_bytes(std::span(&stored, 1)));
                 });
                 return;
             }
@@ -1356,6 +1363,9 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
                     bool taken = false;
                     GuestMemory::StoreOwnBytes(semaphore, sizeof(*word), [&] {
                         taken = shared.compare_exchange_strong(value, value - 1, std::memory_order_acq_rel);
+                        if (!taken) return;
+                        const auto stored = value - 1;
+                        FrameRecorder::NoteGpuStore(semaphore, std::as_bytes(std::span(&stored, 1)));
                     });
                     if (taken) {
                         GuestMemory::NoteGuestSignal();
@@ -1394,7 +1404,7 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             return;
         case 0x83: {
             const auto dump = DecodeConstantRamDump(packet);
-            GuestMemory::Write(dump.destination, std::as_bytes(queue.ConstantRam().subspan(dump.offset / 4, dump.words)), 4);
+            FrameRecorder::StoreGpuBytes(dump.destination, std::as_bytes(queue.ConstantRam().subspan(dump.offset / 4, dump.words)), 4);
             return;
         }
         case 0x45: {
@@ -1416,7 +1426,7 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
                 }
                 return;
             }
-            if (waitCompares(packet, false, value)) GuestMemory::Write(write.destination, std::as_bytes(std::span(&write.value, 1)), 4);
+            if (waitCompares(packet, false, value)) FrameRecorder::StoreGpuBytes(write.destination, std::as_bytes(std::span(&write.value, 1)), 4);
             return;
         }
         case 0x37: {
@@ -1427,8 +1437,8 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             }
             const auto destination = address(packet[2], packet[3]);
             if ((packet[1] & 0x10000u) != 0) {
-                for (const auto& value : packet.subspan(4)) GuestMemory::Write(destination, std::as_bytes(std::span(&value, 1)), 4);
-            } else GuestMemory::Write(destination, std::as_bytes(packet.subspan(4)), 4);
+                for (const auto& value : packet.subspan(4)) FrameRecorder::StoreGpuBytes(destination, std::as_bytes(std::span(&value, 1)), 4);
+            } else FrameRecorder::StoreGpuBytes(destination, std::as_bytes(packet.subspan(4)), 4);
             return;
         }
         case 0x40: {
@@ -1443,7 +1453,7 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             const auto destination = CopyDataDestination(packet) == CopyDataSelectGds ? GdsAddress() + packet[4] : address(packet[4], packet[5]);
             const auto data = copyDataSource(packet, queue, CopyDataBytes(packet));
             GuestMemory::CheckRange(reinterpret_cast<void*>(destination), data.size(), 1, true);
-            GuestMemory::Write(destination, data);
+            FrameRecorder::StoreGpuBytes(destination, data);
             return;
         }
         case 0x28: case 0x5d: case 0x8e: return;
@@ -1453,7 +1463,7 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             auto data = dmaSourceBytes(packet);
             const auto destination = dmaDestination(packet) == DmaSelectGds ? GdsAddress() + packet[4] : address(packet[4], packet[5]);
             GuestMemory::CheckRange(reinterpret_cast<void*>(destination), bytes, 1, true);
-            GuestMemory::Write(destination, data);
+            FrameRecorder::StoreGpuBytes(destination, data);
             return;
         }
         default: throw std::runtime_error("packet requires driver execution");

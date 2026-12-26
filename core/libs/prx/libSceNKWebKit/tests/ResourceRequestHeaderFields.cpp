@@ -238,11 +238,36 @@ static void TestLongReferrer() {
     Require(!request.platformRequestUpdated);
     Require(_ZNK7WebCore19ResourceRequestBase12httpReferrerEv(&request).impl == &limit);
 
+    const auto referrerAfterSetting = [&request](const std::string& text) {
+        StringImpl impl{4, static_cast<unsigned>(text.size()), text.data(), 4};
+        String value(&impl);
+        request.platformRequestUpdated = true;
+        _ZN7WebCore19ResourceRequestBase15setHTTPReferrerERKN3WTF6StringE(&request, &value);
+        const String stored = _ZNK7WebCore19ResourceRequestBase12httpReferrerEv(&request);
+        Require(stored.impl != &impl);
+        return std::string(static_cast<const char*>(stored.impl->data), stored.impl->length);
+    };
+    const std::string path(4096, 'a');
+    Require(referrerAfterSetting("https://user:pw@X.Test:443/" + path) == "https://x.test/");
+    Require(!request.platformRequestUpdated);
+    Require(referrerAfterSetting("http://x.test:8080/" + path) == "http://x.test:8080/");
+    Require(referrerAfterSetting("file:///" + path) == "file:///");
+    Require(referrerAfterSetting(std::string(4097, 'a')) == "null");
+    Require(referrerAfterSetting("data:text/plain," + path) == "null");
+
+    const std::string longHost = "https://" + std::string(4096, 'h') + "/";
+    StringImpl hostImpl{4, static_cast<unsigned>(longHost.size()), longHost.data(), 4};
+    String hostText(&hostImpl);
     request.platformRequestUpdated = true;
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase15setHTTPReferrerERKN3WTF6StringE(&request, &tooLongText); }));
+    _ZN7WebCore19ResourceRequestBase15setHTTPReferrerERKN3WTF6StringE(&request, &hostText);
     Require(request.platformRequestUpdated);
-    Require(_ZNK7WebCore19ResourceRequestBase12httpReferrerEv(&request).impl == &limit);
-    Require(tooLong.refCount == 4);
+    Require(Text(_ZNK7WebCore19ResourceRequestBase12httpReferrerEv(&request)) == "null");
+
+    request.resourceRequestUpdated = false;
+    _ZN7WebCore19ResourceRequestBase15setHTTPReferrerERKN3WTF6StringE(&request, &hostText);
+    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase15setHTTPReferrerERKN3WTF6StringE(&request, &tooLongText); }));
+    request.resourceRequestUpdated = true;
+    Require(tooLong.refCount == 4 && hostImpl.refCount == 4);
 
     String null;
     _ZN7WebCore19ResourceRequestBase15setHTTPReferrerERKN3WTF6StringE(&request, &null);
