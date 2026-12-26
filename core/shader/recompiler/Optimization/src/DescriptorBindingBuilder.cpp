@@ -736,7 +736,12 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
         if (const auto filter = volumeFilterState(info, snapshot, index)) plan.specialization.push_back({PipelineSpecialization::VolumeFilterBase + index, *filter});
         if ((info.samplers[index].uses & SamplerUsePackedGather) != 0u) {
             const auto& words = snapshot.samplers.at(index).dwords;
-            const bool border = (words[0] & 7u) == 6u || ((words[0] >> 3u) & 7u) == 6u || ((words[0] >> 6u) & 7u) >= 6u;
+            const bool border = std::ranges::any_of(info.sampledPairs, [&](const auto& pair) {
+                if (pair.sampler != index) return false;
+                const auto dimension = info.images.at(pair.image).dimension;
+                const bool rows = dimension != RdnaImageDimension::Dim1D && dimension != RdnaImageDimension::Dim1DArray;
+                return (words[0] & 7u) == 6u || (rows && ((words[0] >> 3u) & 7u) == 6u) || (dimension == RdnaImageDimension::Dim3D && ((words[0] >> 6u) & 7u) >= 6u);
+            });
             if (border && (words[3] >> 30u) == 3u) fail("a packed horizontal gather through a border color table is not implemented");
             plan.specialization.push_back({PipelineSpecialization::PackedGatherClampBase + index, words[0] & 0x1ffu});
         }

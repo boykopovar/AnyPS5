@@ -259,6 +259,22 @@ void RunClamps(AgcDriver::VulkanDevice& device, const Shape& shape) {
     RunGather4h(device, shape, 0x1u, Format8UNorm, 1u, {ClampBorder, ClampBorder, ClampBorder, 0u});
 }
 
+void RunBorderColorTables(AgcDriver::VulkanDevice& device, const Shape& shape) {
+    constexpr std::uint32_t borderTable = 3u;
+    const bool volume = shape.type == 10u;
+    PckGather4h[4] = 0xf1880f00u | (shape.dim << 3u);
+    for (const auto& [clamps, reads] : {std::pair{Clamps{2u, 2u, ClampBorder, borderTable}, volume}, std::pair{Clamps{2u, 2u, MirrorOnceBorder, borderTable}, volume}, std::pair{Clamps{2u, ClampBorder, 2u, borderTable}, true}, std::pair{Clamps{ClampBorder, 2u, 2u, borderTable}, true}, std::pair{Clamps{2u, 2u, 2u, borderTable}, false}}) {
+        std::string refusal;
+        try {
+            static_cast<void>(Compile(device, shape, PckGather4h, Format8888UNorm, clamps));
+        } catch (const std::exception& error) {
+            refusal = error.what();
+        }
+        const bool refused = refusal.find("border color table") != std::string::npos;
+        Require(refused == reads && (refused || refusal.empty()), std::string("packed horizontal gather: ") + shape.name + " clamps " + std::to_string(clamps.x) + "/" + std::to_string(clamps.y) + "/" + std::to_string(clamps.z) + " through a border color table " + (reads ? "compiled" : "was refused") + ": " + refusal);
+    }
+}
+
 void RunGather8h(AgcDriver::VulkanDevice& device, std::uint32_t dmask) {
     std::vector<std::uint32_t> program(PckGather4h.begin(), PckGather4h.begin() + 4);
     program.insert(program.end(), {0x7e1002ffu, 0xdeadbeefu, 0x7e1202ffu, 0xdeadbeefu, 0x7e1402ffu, 0xdeadbeefu, 0x7e1602ffu, 0xdeadbeefu});
@@ -295,6 +311,7 @@ int main() {
                 for (const std::uint32_t dmask : {0xfu, 0x1u, 0x5u, 0xau, 0x8u, 0x3u, 0x2u}) RunGather4h(*device, shape, dmask, format, bytes);
             }
             RunClamps(*device, shape);
+            RunBorderColorTables(*device, shape);
         }
         FillTexels(Shape2D, Format8888UNorm, 4u);
         FillInput(Shape2D);
