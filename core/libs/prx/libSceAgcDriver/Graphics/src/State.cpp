@@ -1196,6 +1196,36 @@ ShaderRecompiler::ColorExportPacking NarrowUintPacking(VkFormat format, ShaderRe
     return ShaderRecompiler::ColorExportPacking::Uint;
 }
 
+ShaderRecompiler::ColorExportPacking UnormTruncation(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_R8_UNORM:
+        case VK_FORMAT_R8G8_UNORM:
+        case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_B8G8R8A8_UNORM:
+            return ShaderRecompiler::ColorExportPacking::UnormTruncated8;
+        case VK_FORMAT_R16_UNORM:
+        case VK_FORMAT_R16G16_UNORM:
+        case VK_FORMAT_R16G16B16A16_UNORM:
+            return ShaderRecompiler::ColorExportPacking::UnormTruncated16;
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+            return ShaderRecompiler::ColorExportPacking::UnormTruncated10_10_10_2;
+        case VK_FORMAT_R5G6B5_UNORM_PACK16:
+            return ShaderRecompiler::ColorExportPacking::UnormTruncated5_6_5;
+        case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
+            return ShaderRecompiler::ColorExportPacking::UnormTruncated5_5_5_1;
+        default:
+            return ShaderRecompiler::ColorExportPacking::None;
+    }
+}
+
+void ApplyRoundMode(ColorTarget& color, std::uint32_t info) {
+    constexpr std::uint32_t RoundModeTruncate = 0x00040000u;
+    if ((info & RoundModeTruncate) == 0) return;
+    if (color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4) color.packing = ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4Truncated;
+    color.truncation = UnormTruncation(color.format);
+}
+
 bool WordPacked(ShaderRecompiler::ColorExportPacking packing) {
     return packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11 || packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || NibblePacked(packing);
 }
@@ -2443,7 +2473,9 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
 std::array<ShaderRecompiler::ColorExportPacking, 8> ExportPackings(const State& state) {
     std::array<ShaderRecompiler::ColorExportPacking, 8> packings{};
     for (const auto& color : state.colors) {
-        if (color.exportIndex < packings.size()) packings[color.exportIndex] = color.packing;
+        if (color.exportIndex >= packings.size()) continue;
+        const bool blended = color.exportIndex < state.blends.size() && state.blends[color.exportIndex].blendEnable != VK_FALSE;
+        packings[color.exportIndex] = blended || color.packing != ShaderRecompiler::ColorExportPacking::None ? color.packing : color.truncation;
     }
     return packings;
 }
@@ -2794,6 +2826,7 @@ ColorTarget DecodeGcnColorBuffer(const Registers& cx, std::uint32_t slot) {
     color.format = decoded.format;
     color.componentMapping = decoded.componentMapping;
     color.packing = decoded.packing;
+    ApplyRoundMode(color, info);
     if (thick) {
         color.volume = true;
         color.depth = lastSlice + 1u;
@@ -2965,7 +2998,7 @@ ColorTarget DecodeColorBuffer(const Registers& cx, std::uint32_t slot, bool allo
     color.packing = decoded.packing;
     if (WordPacked(color.packing) && (info & 0x10000000u) != 0) throw std::runtime_error("AGC graphics: DCC-compressed " + std::string(PackedColorTargetName(color.packing)) + " color targets are unsupported");
     Require(color.packing != ShaderRecompiler::ColorExportPacking::Unorm10_11_11 || (info & 0x00040000u) == 0, "truncating (ROUND_MODE) 10_11_11 unorm color targets are unsupported");
-    if (color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 && (info & 0x00040000u) != 0) color.packing = ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4Truncated;
+    ApplyRoundMode(color, info);
     for (std::uint32_t word = 0; word < 2; ++word) {
         const auto clear = find(cx, 0x323 + word + stride);
         color.clearWords[word] = clear == cx.end() ? 0u : clear->second;
