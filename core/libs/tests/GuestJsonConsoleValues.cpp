@@ -1,6 +1,8 @@
 #include "prx/libSceJson2/include/Api.hpp"
 #include "tests/TemporaryFile.hpp"
 #include <bit>
+#include <cfenv>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -55,6 +57,23 @@ static void ExpectParse(std::string_view input, int result, ValueType type, std:
     if (bits && parsedType == TypeReal) Expect(std::bit_cast<std::uint64_t>(*_ZNK3sce4Json5Value7getRealEv(&value)) == *bits, name + "another number");
     const auto serialized = Serialized(value);
     Expect(serialized == output, name + "serialized as " + serialized.substr(0, 60));
+    _ZN3sce4Json5ValueD1Ev(&value);
+}
+
+static void ExpectRounded(int mode, std::string_view input, std::uint64_t bits) {
+    const std::string name = "parse " + std::string(input) + " with rounding mode " + std::to_string(mode) + ": ";
+    Value value;
+    _ZN3sce4Json5ValueC1Ev(&value);
+    const std::string text(input);
+    const int saved = std::fegetround();
+    std::fesetround(mode);
+    const auto start = std::chrono::steady_clock::now();
+    const int parsed = _ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm(&value, text.c_str(), text.size());
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    std::fesetround(saved);
+    Expect(elapsed < std::chrono::seconds(2), name + "took too long");
+    Expect(parsed == 0 && _ZNK3sce4Json5Value7getTypeEv(&value) == TypeReal, name + "not a real");
+    if (_ZNK3sce4Json5Value7getTypeEv(&value) == TypeReal) Expect(std::bit_cast<std::uint64_t>(*_ZNK3sce4Json5Value7getRealEv(&value)) == bits, name + "another number");
     _ZN3sce4Json5ValueD1Ev(&value);
 }
 
@@ -169,6 +188,9 @@ int main() {
     ExpectParse("1e-4294967297", 0, TypeReal, "0", 0);
     ExpectParse("0e4294967297", 0, TypeReal, "0", 0);
     ExpectParse("1e000000000000000000002", 0, TypeReal, "100", 0x4059000000000000);
+    ExpectRounded(FE_TOWARDZERO, "1e4294967296", 0x7fefffffffffffff);
+    ExpectRounded(FE_DOWNWARD, "1e4294967295", 0x7fefffffffffffff);
+    ExpectRounded(FE_UPWARD, "1e-4294967296", 1);
     ExpectParse(Nested(512), 0, TypeArray, Nested(512));
     ExpectParse(Nested(513), parseError, TypeArray, std::string(512, '[') + "null" + std::string(512, ']'));
 

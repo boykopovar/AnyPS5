@@ -2809,8 +2809,10 @@ double ParseDecimal(std::string_view text) {
             exponent = exponent > (limit - next) / 10 ? limit : exponent * 10 + next;
         }
         while (exponent-- && magnitude != 0 && !std::isinf(magnitude)) {
+            const double previous = magnitude;
             if (divide) magnitude /= 10.0;
             else magnitude *= 10.0;
+            if (magnitude == previous) break;
         }
     }
     return magnitude * sign;
