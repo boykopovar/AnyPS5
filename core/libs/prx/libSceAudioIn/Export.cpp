@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -157,6 +158,7 @@ DeviceOpenResult openDevice(std::uint32_t freq, std::uint32_t samples, const For
         }
     }
     const auto muteState = HostAudioInMuteState_nid_no_patch();
+    if (std::getenv("ANYPS5_TEST_AUDIO_IN_OPEN_THROW")) throw std::bad_alloc();
     const auto opened = audioin::detail::openWithin(OPEN_LIMIT,
         [selectedName, desired, delay]() mutable {
             SDL_AudioSpec obtained{};
@@ -170,7 +172,12 @@ DeviceOpenResult openDevice(std::uint32_t freq, std::uint32_t samples, const For
         [] { g_openStalled.store(true, std::memory_order_release); },
         [] { g_openStalled.store(false, std::memory_order_release); });
     if (opened.device != 0) {
-        g_captureMuteGenerations.Observe(opened.device, muteState >> 1);
+        try {
+            g_captureMuteGenerations.Observe(opened.device, muteState >> 1);
+        } catch (...) {
+            SDL_CloseAudioDevice(opened.device);
+            throw;
+        }
         if (!named) return {opened.device, std::move(selectedName), muteState};
     }
     if (!named && opened.timedOut) return {0, {}, 0, std::move(selectedName)};
@@ -304,9 +311,13 @@ int openPort(std::uint32_t len, std::uint32_t freq, std::uint32_t param) {
     g_ports[slot].opening = true;
     lock.unlock();
     DeviceOpenResult opened;
-    {
+    try {
         std::lock_guard openLock(g_openMutex);
         opened = openDevice(freq, len, format, requestedName);
+    } catch (...) {
+        lock.lock();
+        g_ports[slot] = {};
+        throw;
     }
     lock.lock();
     if (explicitDevice && opened.device == 0) {
