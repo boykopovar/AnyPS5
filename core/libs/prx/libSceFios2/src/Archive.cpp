@@ -161,7 +161,6 @@ struct MountedArchive {
     std::uint32_t order = 0;
     std::uint64_t sequence = 0;
     int descriptor = -1;
-    std::mutex ioMutex;
     std::string mountPath;
     bool ignoreCase = false;
     std::uint32_t blockSize = 0;
@@ -183,7 +182,7 @@ struct MountedArchive {
         return ignoreCase ? LowerAscii(relPath) : std::string(relPath);
     }
 
-    bool ReadEntryBytes(std::size_t entryIndex, std::uint64_t offset, std::uint64_t length, std::vector<std::uint8_t>& out) {
+    bool ReadEntryBytes(std::size_t entryIndex, std::uint64_t offset, std::uint64_t length, DecodedBlock& lastBlock, std::vector<std::uint8_t>& out) {
         if (entryIndex >= entries.size()) return false;
         const PsarcEntry& entry = entries[entryIndex];
         if (offset >= entry.uncompressedSize || length == 0) {
@@ -197,44 +196,45 @@ struct MountedArchive {
         out.resize(static_cast<std::size_t>(toRead));
 
         const std::uint64_t firstBlock = offset / blockSize;
-        const std::uint64_t lastBlock = (offset + toRead - 1) / blockSize;
+        const std::uint64_t finalBlock = (offset + toRead - 1) / blockSize;
 
         const std::uint64_t startOffset = cumulativeBlockSizes[entry.blockListStart];
         const std::uint64_t firstOffset = cumulativeBlockSizes[entry.blockListStart + static_cast<std::size_t>(firstBlock)];
         std::uint64_t diskOffset = entry.dataOffset + (firstOffset - startOffset);
 
         std::vector<std::uint8_t> compressed;
-        std::vector<std::uint8_t> blockBuffer;
         std::uint64_t written = 0;
-        const std::lock_guard lock(ioMutex);
 
-        for (std::uint64_t b = firstBlock; b <= lastBlock; ++b) {
+        for (std::uint64_t b = firstBlock; b <= finalBlock; ++b) {
             const std::uint64_t blockStart = b * blockSize;
             const std::uint64_t expectedSize = std::min<std::uint64_t>(blockSize, entry.uncompressedSize - blockStart);
             const std::uint32_t rawStored = blockSizes[entry.blockListStart + static_cast<std::size_t>(b)];
             const std::uint64_t storedSize = rawStored == 0 ? blockSize : rawStored;
-
-            if (storedSize == expectedSize) {
-                blockBuffer.resize(static_cast<std::size_t>(expectedSize));
-                if (!ReadExactKernel(descriptor, blockBuffer.data(), blockBuffer.size(), static_cast<std::int64_t>(diskOffset))) return false;
-            } else {
-                compressed.resize(static_cast<std::size_t>(storedSize));
-                if (!ReadExactKernel(descriptor, compressed.data(), compressed.size(), static_cast<std::int64_t>(diskOffset))) return false;
-                blockBuffer.resize(static_cast<std::size_t>(expectedSize));
-                if (HasZlibHeader(compressed.data(), compressed.size())) {
-                    uLongf destLen = static_cast<uLongf>(expectedSize);
-                    const int zres = uncompress(blockBuffer.data(), &destLen, compressed.data(), static_cast<uLong>(compressed.size()));
-                    if (zres != Z_OK || destLen != expectedSize) return false;
-                } else {
-                    if (compressed.size() != expectedSize) return false;
-                    std::memcpy(blockBuffer.data(), compressed.data(), compressed.size());
-                }
-            }
-            diskOffset += storedSize;
-
             const std::uint64_t sliceStart = (b == firstBlock) ? (offset - blockStart) : 0;
             const std::uint64_t sliceCount = std::min<std::uint64_t>(expectedSize - sliceStart, toRead - written);
-            std::memcpy(out.data() + written, blockBuffer.data() + sliceStart, static_cast<std::size_t>(sliceCount));
+            std::uint8_t* const slice = out.data() + written;
+
+            if (storedSize == expectedSize) {
+                if (!ReadExactKernel(descriptor, slice, static_cast<std::size_t>(sliceCount), static_cast<std::int64_t>(diskOffset + sliceStart))) return false;
+            } else {
+                const bool whole = sliceCount == expectedSize;
+                const bool cached = lastBlock.index == b;
+                if (!cached) {
+                    compressed.resize(static_cast<std::size_t>(storedSize));
+                    if (!ReadExactKernel(descriptor, compressed.data(), compressed.size(), static_cast<std::int64_t>(diskOffset))) return false;
+                    if (!HasZlibHeader(compressed.data(), compressed.size())) return false;
+                    if (!whole) {
+                        lastBlock.index = DecodedBlock::none;
+                        lastBlock.bytes.resize(static_cast<std::size_t>(expectedSize));
+                    }
+                    uLongf decodedSize = static_cast<uLongf>(expectedSize);
+                    const int result = uncompress(whole ? slice : lastBlock.bytes.data(), &decodedSize, compressed.data(), static_cast<uLong>(compressed.size()));
+                    if (result != Z_OK || decodedSize != expectedSize) return false;
+                    if (!whole) lastBlock.index = b;
+                }
+                if (cached || !whole) std::memcpy(slice, lastBlock.bytes.data() + sliceStart, static_cast<std::size_t>(sliceCount));
+            }
+            diskOffset += storedSize;
             written += sliceCount;
         }
         return true;
@@ -397,7 +397,8 @@ std::int32_t ArchiveMount(const std::string& archivePath, const std::string& mou
     }
 
     std::vector<std::uint8_t> manifestBytes;
-    if (!archive->ReadEntryBytes(0, 0, archive->entries[0].uncompressedSize, manifestBytes)) {
+    DecodedBlock manifestBlock;
+    if (!archive->ReadEntryBytes(0, 0, archive->entries[0].uncompressedSize, manifestBlock, manifestBytes)) {
         return SCE_FIOS_ERROR_BAD_ARCHIVE;
     }
 
@@ -514,11 +515,11 @@ std::shared_ptr<ArchiveFile> ArchiveOpenFile(const std::string& path, bool* outI
     return nullptr;
 }
 
-std::int64_t ArchiveReadFile(const ArchiveFile& file, void* destination, std::uint64_t length, std::int64_t offset) {
+std::int64_t ArchiveReadFile(ArchiveFile& file, void* destination, std::uint64_t length, std::int64_t offset) {
     if (offset < 0) return SCE_FIOS_ERROR_BAD_OFFSET;
     if (!file.archive) return SCE_FIOS_ERROR_BAD_FH;
     std::vector<std::uint8_t> data;
-    if (!file.archive->ReadEntryBytes(file.entryIndex, static_cast<std::uint64_t>(offset), length, data)) {
+    if (!file.archive->ReadEntryBytes(file.entryIndex, static_cast<std::uint64_t>(offset), length, file.lastBlock, data)) {
         return SCE_FIOS_ERROR_DECOMPRESSION;
     }
     if (!data.empty() && !CopyOut(destination, data.data(), data.size())) {

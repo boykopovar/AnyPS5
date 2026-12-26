@@ -257,6 +257,44 @@ int main() {
     REQUIRE(sceFiosArchiveUnmountSync(nullptr, archive1) == SCE_FIOS_OK);
     REQUIRE(!sceFiosExistsSync(nullptr, "/pak/hello.txt"));
 
+    const auto blocksPath = tempRoot / "blocks.psarc";
+    auto blocksBytes = BuildPsarc({{"mesh.bin", bigPayload, true}}, 4096u, 1u);
+    WriteFile(blocksPath, blocksBytes);
+    const std::string blocks = blocksPath.generic_string();
+    std::vector<std::uint8_t> blocksBuffer(static_cast<std::size_t>(sceFiosArchiveGetMountBufferSizeSync(nullptr, blocks.c_str(), nullptr)));
+    SceFiosFH blocksArchive = 0;
+    REQUIRE(sceFiosArchiveMountSync(nullptr, &blocksArchive, blocks.c_str(), "/blocks", blocksBuffer.data(), blocksBuffer.size(), nullptr) == SCE_FIOS_OK);
+    REQUIRE(sceFiosFHOpenSync(nullptr, &fh, "/blocks/mesh.bin", nullptr) == SCE_FIOS_OK);
+    std::vector<std::uint8_t> pieces(bigPayload.size());
+    std::vector<SceFiosBuffer> vectors;
+    for (std::size_t offset = 0; offset < pieces.size(); offset += 300) vectors.push_back({pieces.data() + offset, std::min<std::size_t>(300, pieces.size() - offset)});
+    REQUIRE(sceFiosFHPreadvSync(nullptr, fh, vectors.data(), static_cast<int>(vectors.size()), 0) == static_cast<SceFiosSize>(pieces.size()));
+    REQUIRE(pieces == bigPayload);
+    REQUIRE(sceFiosFHPreadSync(nullptr, fh, slice.data(), static_cast<SceFiosSize>(slice.size()), 123) == static_cast<SceFiosSize>(slice.size()));
+    const std::size_t tableBytes = static_cast<std::size_t>(blocksBytes[12]) << 24 | static_cast<std::size_t>(blocksBytes[13]) << 16 | static_cast<std::size_t>(blocksBytes[14]) << 8 | blocksBytes[15];
+    const auto storedSize = [&](std::size_t blocksFromEnd) {
+        const std::size_t at = tableBytes - 2 * blocksFromEnd;
+        return static_cast<std::size_t>(blocksBytes[at]) << 8 | blocksBytes[at + 1];
+    };
+    const std::size_t secondBlock = tableBytes + storedSize(4) + storedSize(3);
+    const std::array<std::uint8_t, 2> zlibHeader{blocksBytes[secondBlock], blocksBytes[secondBlock + 1]};
+    std::fill(blocksBytes.begin() + static_cast<std::ptrdiff_t>(tableBytes), blocksBytes.end(), std::uint8_t{0});
+    std::copy(zlibHeader.begin(), zlibHeader.end(), blocksBytes.begin() + static_cast<std::ptrdiff_t>(secondBlock));
+    {
+        std::fstream stream(blocksPath, std::ios::binary | std::ios::in | std::ios::out);
+        REQUIRE(stream.is_open());
+        stream.write(reinterpret_cast<const char*>(blocksBytes.data()), static_cast<std::streamsize>(blocksBytes.size()));
+        REQUIRE(stream.good());
+    }
+    REQUIRE(sceFiosFHPreadSync(nullptr, fh, slice.data(), static_cast<SceFiosSize>(slice.size()), 2048) == static_cast<SceFiosSize>(slice.size()));
+    REQUIRE(std::memcmp(slice.data(), bigPayload.data() + 2048, slice.size()) == 0);
+    REQUIRE(sceFiosFHPreadSync(nullptr, fh, readBack.data(), 4096, 0) == 4096);
+    REQUIRE(std::memcmp(readBack.data(), bigPayload.data(), 4096) == 0);
+    REQUIRE(sceFiosFHPreadSync(nullptr, fh, slice.data(), static_cast<SceFiosSize>(slice.size()), 4096) == SCE_FIOS_ERROR_DECOMPRESSION);
+    REQUIRE(sceFiosFHPreadSync(nullptr, fh, slice.data(), static_cast<SceFiosSize>(slice.size()), 4096) == SCE_FIOS_ERROR_DECOMPRESSION);
+    REQUIRE(sceFiosFHCloseSync(nullptr, fh) == SCE_FIOS_OK);
+    REQUIRE(sceFiosArchiveUnmountSync(nullptr, blocksArchive) == SCE_FIOS_OK);
+
     const std::string psarcAbs = psarcAbsPath.generic_string();
     const SceFiosSize absSize = sceFiosArchiveGetMountBufferSizeSync(nullptr, psarcAbs.c_str(), nullptr);
     REQUIRE(absSize > 32);
