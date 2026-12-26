@@ -337,6 +337,10 @@ void TestOpenWithin() {
     Require(fast.device == 7 && !fast.timedOut);
     const auto failed = audioin::detail::openWithin(1000ms, [] { return std::uint32_t{0}; }, [](std::uint32_t) { std::abort(); });
     Require(failed.device == 0 && !failed.timedOut);
+    const auto threw = audioin::detail::openWithin(1000ms,
+        []() -> std::uint32_t { throw std::runtime_error("open failed"); },
+        [](std::uint32_t) { std::abort(); });
+    Require(threw.device == 0 && !threw.timedOut && threw.failed);
     auto release = std::make_shared<std::promise<void>>();
     auto closed = std::make_shared<std::promise<std::uint32_t>>();
     auto closedDevice = closed->get_future().share();
@@ -360,6 +364,26 @@ void TestOpenWithin() {
     release->set_value();
     Require(settledAfter.wait_for(5s) == std::future_status::ready && settledAfter.get());
     Require(closedDevice.wait_for(5s) == std::future_status::ready && closedDevice.get() == 9);
+    auto releaseThrow = std::make_shared<std::promise<void>>();
+    auto throwSettled = std::make_shared<std::promise<void>>();
+    auto throwSettledFuture = throwSettled->get_future();
+    auto throwSettlements = std::make_shared<std::atomic<int>>(0);
+    auto throwCloses = std::make_shared<std::atomic<int>>(0);
+    const auto stalledThrow = audioin::detail::openWithin(50ms,
+        [gate = releaseThrow->get_future().share()]() -> std::uint32_t {
+            gate.wait();
+            throw std::runtime_error("late open failed");
+        },
+        [throwCloses](std::uint32_t) { throwCloses->fetch_add(1); },
+        [] {},
+        [throwSettlements, throwSettled] {
+            throwSettlements->fetch_add(1);
+            throwSettled->set_value();
+        });
+    Require(stalledThrow.device == 0 && stalledThrow.timedOut && !stalledThrow.failed);
+    releaseThrow->set_value();
+    Require(throwSettledFuture.wait_for(5s) == std::future_status::ready);
+    Require(throwSettlements->load() == 1 && throwCloses->load() == 0);
     const auto quick = audioin::detail::openWithin(1000ms, [] { return std::uint32_t{5}; }, [](std::uint32_t) { std::abort(); },
         [] { std::abort(); }, [] { std::abort(); });
     Require(quick.device == 5 && !quick.timedOut);
