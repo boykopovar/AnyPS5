@@ -14,6 +14,7 @@ struct String;
 namespace Jsc {
 
 using WeakMapDestroyedCallback = void (APS5_VABI*)(void* map, void* privateData);
+using StringBuilderAppendCharacters = void (*)(WtfAbi::StringBuilder* builder, const unsigned char* characters, unsigned length);
 
 struct ApiBridge {
     const void* (*makeString)(const void* context, const GuestJSString* string);
@@ -25,7 +26,10 @@ struct ApiBridge {
     void (*constructUrl)(WtfAbi::URL* url, const WtfAbi::URL* base, const WtfAbi::String* relative, const void* encoding);
     void (*setUrlPassword)(WtfAbi::URL* url, WtfAbi::StringView password);
     void* (*createWeakObjectMap)(const void* context, void* privateData, WeakMapDestroyedCallback callback);
+    StringBuilderAppendCharacters appendStringBuilderCharacters;
 };
+
+StringBuilderAppendCharacters BridgedAppendStringBuilderCharacters(const char* function);
 
 }
 
