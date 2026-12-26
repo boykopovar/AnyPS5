@@ -44,27 +44,6 @@ static void RequireRejected(const char* text, const char* message) {
     Require(false, message);
 }
 
-template<typename TException, typename TAction>
-static bool Throws(TAction action) {
-    try {
-        action();
-    } catch (const TException&) {
-        return true;
-    } catch (...) {
-        return false;
-    }
-    return false;
-}
-
-template<std::uint32_t Frames>
-static std::array<float, Frames * AUDIO_OUT2_PAD_CHANNELS> Silence() {
-    return {};
-}
-
-static void Accumulate(AudioOut2Route route, const float* data, std::uint32_t channels, const float* volume, float* out, std::uint32_t frames) {
-    for (std::uint32_t frame = 0; frame < frames; frame++) AudioOut2AccumulatePadFrame(route, data + static_cast<std::size_t>(frame) * channels, channels, volume, out + static_cast<std::size_t>(frame) * AUDIO_OUT2_PAD_CHANNELS);
-}
-
 static void CheckLocaleIndependentFallbackParsing() {
     const char* currentLocale = std::setlocale(LC_NUMERIC, nullptr);
     const std::string originalLocale = currentLocale == nullptr ? "C" : currentLocale;
@@ -101,8 +80,28 @@ static void CheckLocaleIndependentFallbackParsing() {
     Require(std::setlocale(LC_NUMERIC, originalLocale.c_str()) != nullptr, "the original numeric locale was not restored");
 }
 
+template<typename TException, typename TAction>
+static bool Throws(TAction action) {
+    try {
+        action();
+    } catch (const TException&) {
+        return true;
+    } catch (...) {
+        return false;
+    }
+    return false;
+}
+
+template<std::uint32_t Frames>
+static std::array<float, Frames * AUDIO_OUT2_PAD_CHANNELS> Silence() {
+    return {};
+}
+
+static void Accumulate(AudioOut2Route route, const float* data, std::uint32_t channels, const float* volume, float* out, std::uint32_t frames) {
+    for (std::uint32_t frame = 0; frame < frames; frame++) AudioOut2AccumulatePadFrame(route, data + static_cast<std::size_t>(frame) * channels, channels, volume, out + static_cast<std::size_t>(frame) * AUDIO_OUT2_PAD_CHANNELS);
+}
+
 int main() {
-    CheckLocaleIndependentFallbackParsing();
     {
         const float pad[] = {1.0f, -1.0f, 0.25f, -0.5f, 1.0f, -1.0f, -0.25f, 0.5f};
         const auto rumble = AudioOut2RumbleFromPadFrames(pad, 2);
@@ -331,5 +330,6 @@ int main() {
             Require(Throws<std::invalid_argument>([&] { AudioOut2WritePadFrames(validPad, badPosition, writeOut, 1); }), "write pad frames rejects out-of-range channel position");
         }
     }
+    CheckLocaleIndependentFallbackParsing();
     return 0;
 }
