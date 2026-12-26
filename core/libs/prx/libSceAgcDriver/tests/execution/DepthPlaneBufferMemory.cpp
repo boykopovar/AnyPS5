@@ -224,7 +224,7 @@ void TestClearedStencil(AgcDriver::VulkanDevice& device, const DepthFastClearHar
     constexpr VkExtent2D extent{192, 96};
     constexpr std::uint32_t whole = extent.width * extent.height;
     alignas(256) static std::array<std::byte, whole * 4u> pixels{};
-    auto* depth = AllocateWatched(Block);
+    auto* depth = AllocateWatched(2u * Block);
     auto* stencil = static_cast<std::uint8_t*>(AllocateWatched(Block));
     std::fill_n(stencil, Block, std::uint8_t{1});
     Htile.fill(0xffffffffu);
@@ -311,6 +311,8 @@ void AccessSharedPlane(AgcDriver::VulkanDevice& device, const Surface& any, std:
     static_cast<void>(array ? run(StoreDepthLayerCode, base, slice) : run(stencil ? std::span<const std::uint32_t>(StoreStencilCode) : std::span<const std::uint32_t>(StoreDepthCode), base, 0u));
     Require(holds(view(base), 4u), "texels stored through " + name + " are not where its layout puts them");
     Require(holds(run(LoadCode, drawnAt, 0u), 2u), "texels stored through " + name + " replaced the last draw in its picture");
+    Require(holds(stored(0u), 4u), "texels stored through " + name + " are not in the memory");
+    if (!array) Require(holds(stored(sliceXor), 2u), "texels stored through " + name + " replaced the last draw in the memory");
 }
 
 void DrawBeforeRewatch(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, bool stencil) {
