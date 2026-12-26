@@ -18383,6 +18383,9 @@ void pipelineJournalTests(bool longPath = false, bool extended = false, bool pri
             Require(DecodeGraphicsPipelineRecipe(countedBytes, countedRecipe) && countedRecipe.state.countsSamples && EncodeGraphicsPipelineRecipe(countedRecipe) == countedBytes, "the recipe of a counted draw does not round trip");
             Require(DecodeGraphicsPipelineRecipe(uncountedBytes, uncountedRecipe) && !uncountedRecipe.state.countsSamples && EncodeGraphicsPipelineRecipe(uncountedRecipe) == uncountedBytes, "the recipe of an uncounted draw does not round trip");
             Require(!CanonicalPipelineState(uncountedRecipe.state).countsSamples && keyOf(uncountedRecipe.state, countingShaders) == keyOf(uncounted, countingShaders), "a replayed recipe keys another pipeline than its uncounted draw");
+            const auto idOf = [&](const State& drawn) { return GraphicsPipelineId(MakeGraphicsPipelineRecipe(drawn, input, layouts.View(), countingShaders, VK_IMAGE_LAYOUT_GENERAL)); };
+            Require(idOf(uncounted) == GraphicsPipelineId(uncountedRecipe) && idOf(uncounted) == idOf(uncountedRecipe.state), "a draw that leaves the counter off has another pipeline ID at its first use than at load or replay");
+            Require(idOf(state) == GraphicsPipelineId(countedRecipe) && idOf(state) == idOf(countedRecipe.state) && idOf(state) != idOf(uncounted), "a counted draw has another pipeline ID at load or replay, or shares the ID of an uncounted one");
             auto malformed = uncountedBytes;
             malformed.back() = std::byte{1};
             Require(!DecodeGraphicsPipelineRecipe(malformed, uncountedRecipe), "a recipe with a redundant counting byte decodes");
