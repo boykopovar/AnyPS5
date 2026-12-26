@@ -106,7 +106,7 @@ inline MemoryPolicy ChooseMemoryPolicy(const MemoryDevice& device, EnvironmentLo
     policy.stridedWritesSwept = discrete;
     policy.residentOnlyStaging = discrete;
     policy.stagingPoolInSystemMemory = integrated;
-    policy.importableGds = device.hostPointerImport && integrated;
+    policy.importableGds = device.hostPointerImport;
     return policy;
 }
 
