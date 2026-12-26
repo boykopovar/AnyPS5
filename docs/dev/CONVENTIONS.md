@@ -32,7 +32,8 @@ The write watch can leave guest pages read-only between collections: every watch
 
 A JSON finding gives the library, repository-relative source file, function, and parameter name. Its `line` points to
 the first access found for that parameter in the definition. `kinds` lists the distinct access forms found there, so
-several uses of one parameter can share a finding.
+several uses of one parameter can share a finding. With `--follow-helpers`, `kinds` can also hold `helper call`, `line`
+can point to that call, and `helpers` then lists the call chains as in `Push > Emit`.
 
 The checked copies cost more than a plain store. On Linux x86_64, `GuestCopyIn_nid_no_patch` and `GuestCopyOut_nid_no_patch` use a copy guarded by a fault handler (`GuestFaultCopy`) once its handlers are installed. With `APS5_GUEST_COPY_SYSCALL` set, when the handlers fail to install, and on other Linux hosts, they fall back to a `process_vm_readv` or `process_vm_writev` system call. On that system call path a write measured about 330 ns per output in [#20589](https://github.com/boykopovar/AnyPS5/pull/20589) (`modf` and `modff` on an i7-13700K, against 1.3-1.4 ns for a plain store); reads and the fault-guarded copy are not measured. On Windows both directions first try the guest arena's own copy (`GuestArenaCopyOwned_nid_no_patch`, `GuestArenaStoreOwned_nid_no_patch`); when that does not apply, a `GuestCopyIn_nid_no_patch` call goes through `CopyGuestBytes` to one `ReadProcessMemory` call, and a `GuestCopyOut_nid_no_patch` call walks the range with `VirtualQuery` before it writes (neither measured). Build an output in a host buffer and write it with one copy rather than one per element or per character. A frequently called export can still receive an invalid pointer, so keep a direct guest access only where its cost is measured and the library's debt file records the pointer assumption.
 ### Host-only test executables
