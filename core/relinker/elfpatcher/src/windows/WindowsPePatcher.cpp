@@ -92,7 +92,7 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
         nextRva = AlignRva(nextRva + sections.back().Data.size());
     }
     for (const auto& header : originalHeaders) {
-        if (header.Type != 0x6474e550) continue;
+        if (header.Type != 0x6474e550 || header.FileSize == 0) continue;
         std::vector<std::uint8_t> metadata(4);
         Io::WriteU32(metadata, 0, image.GetRva(header.MappedAddress, header.FileSize));
         sections.push_back({".ehmeta", nextRva, SectionRead | 0x40u, std::move(metadata)});

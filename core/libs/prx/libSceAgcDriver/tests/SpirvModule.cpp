@@ -297,6 +297,59 @@ void testSelectTreeOverSpecializedFormatFolds() {
     }
 }
 
+void testUnusedWideConstantsLeaveWithTheirType() {
+    for (const bool used : {false, true}) {
+        SpirvModule module;
+        module.EmitCapability(spv::CapabilityShader);
+        module.EmitCapability(spv::CapabilityInt64);
+        const auto typeVoid = module.Type(spv::OpTypeVoid);
+        const auto typeU32 = module.Type(spv::OpTypeInt, 32u, 0u);
+        const auto typeU64 = module.Type(spv::OpTypeInt, 64u, 0u);
+        module.Type(spv::OpTypeInt, 64u, 1u);
+        const auto wide = module.Constant(spv::OpConstant, typeU64, 0xffffffffu, 0x7fffffffu);
+        const auto typePrivatePtr = module.Type(spv::OpTypePointer, spv::StorageClassPrivate, typeU32);
+        const auto typeFunction = module.Type(spv::OpTypeFunction, typeVoid);
+        const auto input = module.DefineGlobalVariable(typePrivatePtr, spv::StorageClassPrivate);
+        const auto output = module.DefineGlobalVariable(typePrivatePtr, spv::StorageClassPrivate);
+        const auto mainId = module.AllocateId();
+        module.AddFunction(spv::OpFunction, typeVoid, mainId, spv::FunctionControlMaskNone, typeFunction);
+        module.AddFunction(spv::OpLabel, module.AllocateId());
+        auto value = module.AllocateId();
+        module.AddFunction(spv::OpLoad, typeU32, value, input);
+        if (used) {
+            const auto widened = module.AllocateId();
+            module.AddFunction(spv::OpUConvert, typeU64, widened, value);
+            const auto sum = module.AllocateId();
+            module.AddFunction(spv::OpIAdd, typeU64, sum, widened, wide);
+            value = module.AllocateId();
+            module.AddFunction(spv::OpUConvert, typeU32, value, sum);
+        }
+        module.AddFunction(spv::OpStore, output, value);
+        module.AddFunction(spv::OpReturn);
+        module.AddFunction(spv::OpFunctionEnd);
+        const auto specialized = ShaderRecompiler::SpecializeSpirv(module.Finalize());
+        std::set<std::uint32_t> types;
+        std::size_t wideTypes = 0;
+        std::size_t wideConstants = 0;
+        bool capability = false;
+        for (std::size_t cursor = 5; cursor < specialized.size(); cursor += specialized[cursor] >> 16u) {
+            if ((specialized[cursor] >> 16u) == 0u) break;
+            const auto op = specialized[cursor] & 0xffffu;
+            if (op == spv::OpCapability && specialized[cursor + 1u] == spv::CapabilityInt64) capability = true;
+            if (op == spv::OpTypeInt) {
+                types.insert(specialized[cursor + 1u]);
+                if (specialized[cursor + 2u] == 64u) ++wideTypes;
+            }
+            if (op != spv::OpConstant) continue;
+            check(types.contains(specialized[cursor + 1u]), "a constant was kept without its type");
+            if ((specialized[cursor] >> 16u) == 5u) ++wideConstants;
+        }
+        check(wideTypes == (used ? 1u : 0u), "the 64-bit integer types do not match their uses");
+        check(wideConstants == (used ? 1u : 0u), "the 64-bit constants do not match their uses");
+        check(capability == used, "the Int64 capability does not match the 64-bit uses");
+    }
+}
+
 void testEmittedWordsAreStable() {
     SpirvModule module;
     const auto typeU32 = module.Type(spv::OpTypeInt, 32u, 0u);
@@ -682,13 +735,17 @@ void testInternedSpirvSharesEqualWords() {
     const auto first = InternSpirv(words);
     const auto second = InternSpirv(words);
     const auto other = InternSpirv(changed);
-    check(std::ranges::equal(first.Words(), words) && std::ranges::equal(other.Words(), changed), "interned SPIR-V changed its words");
-    check(first.data() == second.data(), "two equal specialized modules kept separate copies of their words");
-    check(first.data() != other.data(), "different SPIR-V was interned into one copy");
+    const auto firstWords = first.Words();
+    const auto secondWords = second.Words();
+    const auto otherWords = other.Words();
+    check(std::ranges::equal(firstWords, words) && std::ranges::equal(otherWords, changed), "interned SPIR-V changed its words");
+    check(firstWords.data() == secondWords.data(), "two equal specialized modules kept separate copies of their words");
+    check(firstWords.data() != otherWords.data(), "different SPIR-V was interned into one copy");
     auto edited = second;
     edited[6] = spv::CapabilityFloat64;
     const auto again = InternSpirv(words);
-    check(edited[6] == spv::CapabilityFloat64 && first[6] == spv::CapabilityShader && again.data() == first.data(), "a write to one holder of interned SPIR-V changed the others");
+    const auto againWords = again.Words();
+    check(edited[6] == spv::CapabilityFloat64 && firstWords[6] == spv::CapabilityShader && againWords.data() == firstWords.data(), "a write to one holder of interned SPIR-V changed the others");
 }
 
 void testInternedSpirvReleasesUnusedWords() {
@@ -697,7 +754,9 @@ void testInternedSpirvReleasesUnusedWords() {
     {
         const auto first = InternSpirv(words);
         const auto second = InternSpirv(words);
-        check(first.data() == second.data(), "two equal specialized modules kept separate copies of their words");
+        const auto firstWords = first.Words();
+        const auto secondWords = second.Words();
+        check(firstWords.data() == secondWords.data(), "two equal specialized modules kept separate copies of their words");
         released = first.Weaken();
     }
     check(released.Expired(), "the SPIR-V interning table kept words no holder uses");
@@ -1721,6 +1780,7 @@ int main() {
     testIdsSurviveInterleavedAllocation();
     testModulesAreIndependent();
     testIdsStayUniqueBeyondCacheCapacity();
+    testUnusedWideConstantsLeaveWithTheirType();
     testEmittedWordsAreStable();
     testBlockBallotsOfOnePredicateShareOneBallot();
     testInternedSpirvSharesEqualWords();
