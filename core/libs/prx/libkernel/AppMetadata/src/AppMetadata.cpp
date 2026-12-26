@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -55,10 +56,19 @@ bool mountDirectory(const std::filesystem::path& path) {
     return !error && std::filesystem::is_directory(path, error);
 }
 
+std::string MissingMetadataDiagnostic(const std::filesystem::path& paramJson, const std::filesystem::path& paramSfo) {
+    const auto location = [](const char* guest, const std::filesystem::path& host) {
+        const auto path = host.u8string();
+        return std::string(guest) + " (\"" + std::string(path.begin(), path.end()) + "\")";
+    };
+    return "param.json or param.sfo not found. Restore the title's original metadata at " +
+           location(AppMetadataParamJsonGuestPath, paramJson) + " or " + location(AppMetadataParamSfoGuestPath, paramSfo);
+}
+
 ParsedParamJson parseParams(const std::filesystem::path& paramJson, const std::filesystem::path& paramSfo) {
     if (fileExists(paramJson)) return parseParamJson(paramJson);
     if (fileExists(paramSfo)) return parseParamSfo(paramSfo);
-    throw std::runtime_error("param.json or param.sfo not found");
+    throw std::runtime_error(MissingMetadataDiagnostic(paramJson, paramSfo));
 }
 
 void ensureTitleLoaded() {
@@ -107,8 +117,14 @@ const bool g_sandboxApp0Mounted = [] {
     try {
         const auto run = std::filesystem::current_path();
         const auto metadata = run / "app0" / "sce_sys";
-        if (!std::filesystem::exists(metadata / "param.json") && !std::filesystem::exists(metadata / "param.sfo")) return false;
-        const auto parsed = parseParams(metadata / "param.json", metadata / "param.sfo");
+        const auto paramJson = metadata / "param.json";
+        const auto paramSfo = metadata / "param.sfo";
+        if (!std::filesystem::exists(paramJson) && !std::filesystem::exists(paramSfo)) {
+            if (std::filesystem::is_directory(run / "app0"))
+                std::fprintf(stderr, "[app-metadata] %s\n", MissingMetadataDiagnostic(paramJson, paramSfo).c_str());
+            return false;
+        }
+        const auto parsed = parseParams(paramJson, paramSfo);
         if (parsed.titleId.empty()) return false;
         AddPathAlias_nid_no_patch((std::string("/mnt/sandbox/") + parsed.titleId + "_000/app0").c_str(), (run / "app0").string().c_str());
         return true;

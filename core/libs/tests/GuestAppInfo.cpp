@@ -71,7 +71,13 @@ int main(int argc, char** argv) {
         AppInfo info{};
         try { sceKernelGetAppInfo(getpid_nid_postfix(), &info); }
         catch (const std::runtime_error& error) {
-            return std::string_view(error.what()) == "param.json or param.sfo not found" ? 0 : 1;
+            const std::string_view message(error.what());
+            const auto metadata = std::filesystem::canonical(std::filesystem::current_path()) / "app0" / "sce_sys";
+            for (const auto* name : {"param.json", "param.sfo"}) {
+                const auto path = (metadata / name).u8string();
+                Require(message.find(std::string(path.begin(), path.end())) != std::string_view::npos);
+            }
+            return 0;
         }
         return 1;
     }
