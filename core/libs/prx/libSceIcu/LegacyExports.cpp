@@ -2195,10 +2195,6 @@ int APS5_VABI _ZN6icu_6813ICUServiceKeyC1ERKNS_13UnicodeStringE_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI utext_openCharacterIterator_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK6icu_6819FilteredNormalizer224normalizeSecondAndAppendERNS_13UnicodeStringERKS1_aR10UErrorCode_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }

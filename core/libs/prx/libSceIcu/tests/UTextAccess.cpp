@@ -114,6 +114,135 @@ void CheckSetup() {
     Require(utext_close(reused) == reused, "close did not release the reused text");
 }
 
+struct TestIterator {
+    const void* const* table;
+    std::int32_t length;
+    std::int32_t position;
+    std::int32_t start;
+    std::int32_t end;
+    const char16_t* data;
+    int* clones;
+    bool reject;
+    bool throwAfterClone = false;
+    bool failSeek = false;
+};
+
+void APS5_VABI Destroy(void* p) {
+    auto* self = static_cast<TestIterator*>(p);
+    --*self->clones;
+    delete self;
+}
+
+void* APS5_VABI Copy(const void* p) {
+    const auto* self = static_cast<const TestIterator*>(p);
+    if (self->reject) return nullptr;
+    auto* copy = new TestIterator(*self);
+    copy->failSeek = self->throwAfterClone;
+    ++*copy->clones;
+    return copy;
+}
+
+char16_t APS5_VABI Seek(void* p, std::int32_t pos) {
+    auto* self = static_cast<TestIterator*>(p);
+    if (self->failSeek) throw std::runtime_error("clone seek refused");
+    self->position = pos;
+    return pos < self->end ? self->data[pos] : 0xffff;
+}
+
+char16_t APS5_VABI Next(void* p) {
+    auto* self = static_cast<TestIterator*>(p);
+    return self->position < self->end ? self->data[self->position++] : 0xffff;
+}
+
+std::int32_t APS5_VABI NextPoint(void* p) {
+    auto* self = static_cast<TestIterator*>(p);
+    const auto lead = Next(p);
+    if (lead < 0xd800 || lead >= 0xdc00 || self->position == self->end) return lead;
+    const auto trail = self->data[self->position];
+    if (trail < 0xdc00 || trail >= 0xe000) return lead;
+    ++self->position;
+    return 0x10000 + (lead - 0xd800) * 1024 + trail - 0xdc00;
+}
+
+std::int32_t APS5_VABI SeekPoint(void* p, std::int32_t pos) {
+    auto* self = static_cast<TestIterator*>(p);
+    const auto unit = Seek(p, pos);
+    if (unit >= 0xdc00 && unit <= 0xdfff && pos > 0) {
+        const auto before = self->data[pos - 1];
+        if (before >= 0xd800 && before <= 0xdbff) --pos;
+    }
+    self->position = pos;
+    const auto cp = NextPoint(p);
+    self->position = pos;
+    return cp;
+}
+
+void IteratorText() {
+    const void* table[27]{};
+    table[1] = reinterpret_cast<const void*>(Destroy);
+    table[5] = reinterpret_cast<const void*>(Next);
+    table[6] = reinterpret_cast<const void*>(NextPoint);
+    table[8] = reinterpret_cast<const void*>(Copy);
+    table[15] = reinterpret_cast<const void*>(Seek);
+    table[16] = reinterpret_cast<const void*>(SeekPoint);
+    char16_t units[35]{};
+    for (int i = 0; i < 35; ++i) units[i] = static_cast<char16_t>(0x41 + i);
+    units[15] = 0xd83d;
+    units[16] = 0xde00;
+    int clones = 0;
+    TestIterator it{table, 35, 13, 1, 34, units, &clones, false};
+    alignas(16) std::uint8_t storage[StructSize];
+    alignas(16) std::uint8_t other[StructSize];
+    std::int32_t status = 0;
+    auto* target = Prepare(storage);
+    Require(utext_openCharacterIterator_nid_postfix(target, &it, &status) == nullptr && status == 16, "nonzero start");
+    it.start = 0;
+    Require(!utext_openCharacterIterator_nid_postfix(target, nullptr, &status) && status == 16, "incoming failure");
+    status = 0;
+    auto* text = utext_openCharacterIterator_nid_postfix(target, &it, &status);
+    Require(text == target && status == 0 && utext_nativeLength_nid_postfix(text) == 34, "open a range");
+    Require(utext_getNativeIndex_nid_postfix(text) == 0 && it.position == 13, "no read on open");
+    Require(utext_next32From_nid_postfix(text, 15) == 0x1f600, "forwards across the chunk boundary");
+    Require(utext_previous32_nid_postfix(text) == 0x1f600, "backwards across the boundary");
+    Require(utext_getNativeIndex_nid_postfix(text) == 15, "position after backwards step");
+    char16_t out[4]{0, 0, 0, 0xfc};
+    Require(utext_extract_nid_postfix(text, 16, 18, out, 1, &status) == 3 && status == 15, "short extraction");
+    Require(out[0] == 0 && utext_getNativeIndex_nid_postfix(text) == 15, "no split output");
+    status = 0;
+    Require(utext_extract_nid_postfix(text, 16, 18, out, 4, &status) == 3 && status == 0, "aligned extraction");
+    Require(out[0] == 0xd83d && out[1] == 0xde00 && out[2] == units[17] && !out[3], "extracted units");
+    Require(!utext_clone_nid_postfix(Prepare(other), text, 1, 0, &status) && status == 16, "deep clone refused");
+    status = 0;
+    it.reject = true;
+    Require(!utext_clone_nid_postfix(Prepare(other), text, 0, 0, &status) && status == 7, "refused iterator clone");
+    status = 0;
+    it.reject = false;
+    auto* bad = Prepare(other);
+    std::memset(other, 0, 4);
+    utext_clone_nid_postfix(bad, text, 0, 0, &status);
+    Require(status == 1 && !clones, "release the iterator if setup rejects the destination");
+    status = 0;
+    it.throwAfterClone = true;
+    bool threw = false;
+    try {
+        utext_clone_nid_postfix(Prepare(other), text, 0, 0, &status);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    Require(threw && !clones, "release the iterator after a failed seek");
+    it.throwAfterClone = false;
+    auto* copy = utext_clone_nid_postfix(Prepare(other), text, 0, 0, &status);
+    Require(copy && clones == 1 && status == 0, "clone owns its iterator");
+    Require(utext_getNativeIndex_nid_postfix(copy) == 18 && utext_next32From_nid_postfix(copy, 33) == units[33], "clone position");
+    Require(utext_next32_nid_postfix(copy) == -1 && utext_getNativeIndex_nid_postfix(text) == 18, "independent cursors");
+    utext_close(text);
+    Require(clones == 1 && utext_previous32_nid_postfix(copy) == units[33], "source close leaves clone valid");
+    Require(utext_clone_nid_postfix(copy, copy, 0, 0, &status) == copy && clones == 1, "replace an owned iterator");
+    Require(utext_next32_nid_postfix(copy) == units[0], "replacement reopens at the start");
+    utext_close(copy);
+    Require(clones == 0, "clone closed once");
+}
+
 }
 
 int main() {
@@ -244,5 +373,6 @@ int main() {
     RequireNothingExtracted(boundaryHandle, 33, 40, "a start past the 32-unit chunk boundary");
     Require(utext_nativeLength_nid_postfix(boundaryHandle) == 32, "the 32-unit string measured the wrong length");
     utext_close(boundaryHandle);
+    IteratorText();
     return 0;
 }

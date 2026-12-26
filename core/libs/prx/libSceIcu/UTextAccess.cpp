@@ -12,9 +12,11 @@
 #include "prx/libSceIcu/UTextAccess.hpp"
 #include "prx/libSceIcu/Configuration.hpp"
 #include "prx/libSceIcu/Status.hpp"
+#include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/TerminateBuffer.hpp"
 #include "unicode/utf16.h"
 #include <cstddef>
+#undef utext_close
 #include <cstdint>
 #include <cstring>
 
@@ -120,6 +122,151 @@ UText* ShallowClone(UText* destination, const UText* source, std::int32_t* statu
     destination->providerProperties &= ~ProviderOwnsText;
     return destination;
 }
+
+struct IteratorPrefix {
+    const void* const* table;
+    std::int32_t length;
+    std::int32_t position;
+    std::int32_t start;
+    std::int32_t end;
+};
+
+static_assert(sizeof(IteratorPrefix) == 24);
+
+IteratorPrefix ReadIterator(const void* iterator) {
+    IteratorPrefix prefix{};
+    if (!GuestCopyIn_nid_no_patch(&prefix, iterator, sizeof(prefix)) || !prefix.table) APS5_INVALID_ARG_EX;
+    return prefix;
+}
+
+template <class Function>
+Function IteratorMember(const IteratorPrefix& iterator, std::size_t slot) {
+    Function member = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&member, iterator.table + slot, sizeof(member)) || !member) APS5_INVALID_ARG_EX;
+    return member;
+}
+
+void ReleaseIterator(const void* iterator) {
+    using Destroy = void (APS5_VABI*)(void*);
+    if (iterator) IteratorMember<Destroy>(ReadIterator(iterator), 1)(const_cast<void*>(iterator));
+}
+
+void APS5_VABI IteratorClose(UText* text) {
+    const auto* owned = text->r;
+    text->r = nullptr;
+    ReleaseIterator(owned);
+}
+
+std::int64_t APS5_VABI IteratorLength(UText* text) {
+    return text->a;
+}
+
+constexpr std::int32_t IteratorChunk = 16;
+
+std::int8_t APS5_VABI IteratorAccess(UText* text, std::int64_t index, std::int8_t forward) {
+    using Seek = char16_t (APS5_VABI*)(void*, std::int32_t);
+    using Next = char16_t (APS5_VABI*)(void*);
+    std::int64_t clipped = static_cast<std::int32_t>(index);
+    const auto position = Pin(clipped, text->a);
+    const auto required = position > 0 && (!forward || position == text->a) ? position - 1 : position;
+    const auto start = required - required % IteratorChunk;
+    if (text->chunkNativeStart != start) {
+        auto* iterator = const_cast<void*>(text->context);
+        const auto prefix = ReadIterator(iterator);
+        const auto seek = IteratorMember<Seek>(prefix, 15);
+        const auto next = IteratorMember<Next>(prefix, 5);
+        auto* buffer = reinterpret_cast<char16_t*>(text->pExtra);
+        if (buffer == text->chunkContents) buffer += IteratorChunk;
+        seek(iterator, start);
+        const auto remaining = text->a - start;
+        for (std::int32_t i = 0; i < IteratorChunk; ++i) {
+            buffer[i] = next(iterator);
+            if (i > remaining) break;
+        }
+        text->chunkContents = buffer;
+        text->chunkLength = static_cast<std::int32_t>(remaining < IteratorChunk ? remaining : IteratorChunk);
+        text->chunkNativeStart = start;
+        text->chunkNativeLimit = text->chunkNativeStart + text->chunkLength;
+        text->nativeIndexingLimit = text->chunkLength;
+    }
+    text->chunkOffset = position - start;
+    return forward ? text->chunkOffset < text->chunkLength : text->chunkOffset > 0;
+}
+
+std::int32_t APS5_VABI IteratorExtract(UText* text, std::int64_t start, std::int64_t limit, char16_t* out,
+                                      std::int32_t capacity, std::int32_t* status) {
+    if (Failed(status)) return 0;
+    if (capacity < 0 || (!out && capacity) || start > limit) {
+        *status = Icu::IllegalArgument;
+        return 0;
+    }
+    using Seek = std::int32_t (APS5_VABI*)(void*, std::int32_t);
+    using Next = std::int32_t (APS5_VABI*)(void*);
+    auto* iterator = const_cast<void*>(text->context);
+    const auto prefix = ReadIterator(iterator);
+    const auto end = Pin(limit, text->a);
+    IteratorMember<Seek>(prefix, 16)(iterator, Pin(start, text->a));
+    std::int64_t pos = ReadIterator(iterator).position;
+    if (pos < 0 || pos > text->a) APS5_INVALID_ARG_EX;
+    const auto next = IteratorMember<Next>(prefix, 6);
+    auto copied = pos;
+    std::int32_t needed = 0;
+    while (pos < end) {
+        const auto cp = next(iterator);
+        if (static_cast<std::uint32_t>(cp) > 0x10ffffu) APS5_INVALID_ARG_EX;
+        const auto size = U16_LENGTH(cp);
+        if (size > text->a - pos) APS5_INVALID_ARG_EX;
+        pos += size;
+        if (size > capacity - needed) {
+            needed += size;
+            *status = Icu::BufferOverflow;
+            continue;
+        }
+        char16_t units[2];
+        std::int32_t count = 0;
+        U16_APPEND_UNSAFE(units, count, cp);
+        if (!GuestCopyOut_nid_no_patch(out + needed, units, count * sizeof(*out))) APS5_INVALID_ARG_EX;
+        needed += count;
+        copied = pos;
+    }
+    IteratorAccess(text, copied, true);
+    u_terminateUChars_nid_postfix(out, capacity, needed, status);
+    return needed;
+}
+
+UText* APS5_VABI IteratorClone(UText* destination, const UText* source, std::int8_t deep, std::int32_t* status) {
+    if (Failed(status)) return nullptr;
+    if (deep) {
+        *status = Icu::UnsupportedError;
+        return nullptr;
+    }
+    using Clone = void* (APS5_VABI*)(const void*);
+    auto* copy = IteratorMember<Clone>(ReadIterator(source->context), 8)(source->context);
+    if (!copy) {
+        *status = MemoryAllocationError;
+        return nullptr;
+    }
+    UText* result = nullptr;
+    try {
+        result = utext_openCharacterIterator_nid_postfix(destination, copy, status);
+        if (!Failed(status)) {
+            result->r = copy;
+            utext_setNativeIndex_nid_postfix(result, utext_getNativeIndex_nid_postfix(source));
+            return result;
+        }
+    } catch (...) {
+        if (result && result->r == copy) utext_close(result);
+        else ReleaseIterator(copy);
+        throw;
+    }
+    ReleaseIterator(copy);
+    return result;
+}
+
+const UTextFuncs IteratorFunctions{
+    sizeof(UTextFuncs), 0, 0, 0, IteratorClone, IteratorLength, IteratorAccess, IteratorExtract,
+    nullptr, nullptr, nullptr, nullptr, IteratorClose, nullptr, nullptr, nullptr
+};
 
 void APS5_VABI StringClose(UText* text) {
     if ((text->providerProperties & ProviderOwnsText) != 0) {
@@ -353,6 +500,40 @@ UText* APS5_VABI utext_openUChars_nid_postfix(UText* text, const char16_t* sourc
         text->chunkOffset = 0;
         text->nativeIndexingLimit = text->chunkLength;
     }
+    return text;
+}
+
+UText* APS5_VABI utext_openCharacterIterator_nid_postfix(UText* text, void* iterator, std::int32_t* status) {
+    if (!status) return nullptr;
+    std::int32_t incoming;
+    if (!GuestCopyIn_nid_no_patch(&incoming, status, sizeof(incoming))) APS5_INVALID_ARG_EX;
+    if (incoming > 0) return nullptr;
+    if (!GuestWritable_nid_no_patch(status, sizeof(*status))) APS5_INVALID_ARG_EX;
+    if (!iterator) {
+        *status = Icu::IllegalArgument;
+        return nullptr;
+    }
+    const auto prefix = ReadIterator(iterator);
+    if (prefix.start > 0) {
+        *status = Icu::UnsupportedError;
+        return nullptr;
+    }
+    if (prefix.start < 0 || prefix.end < 0 || prefix.end > prefix.length) {
+        *status = Icu::IllegalArgument;
+        return nullptr;
+    }
+    if (text && !GuestWritable_nid_no_patch(text, sizeof(*text))) APS5_INVALID_ARG_EX;
+    text = utext_setup_nid_postfix(text, 2 * IteratorChunk * sizeof(char16_t), status);
+    if (Failed(status)) return text;
+    text->pFuncs = &IteratorFunctions;
+    text->context = iterator;
+    text->a = prefix.end;
+    text->p = text->pExtra;
+    text->q = reinterpret_cast<char16_t*>(text->pExtra) + IteratorChunk;
+    text->b = text->c = -1;
+    text->chunkContents = reinterpret_cast<char16_t*>(text->pExtra);
+    text->chunkNativeStart = -1;
+    text->chunkOffset = text->nativeIndexingLimit = 1;
     return text;
 }
 
