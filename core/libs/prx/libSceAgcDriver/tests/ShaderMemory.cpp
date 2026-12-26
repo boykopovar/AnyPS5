@@ -9148,6 +9148,62 @@ void verifyBindlessTablePushReuse() {
 #endif
 }
 
+struct TableRace {
+    std::array<std::uint32_t, 8>* record = nullptr;
+    std::array<std::uint32_t, 8> words{};
+};
+
+TableRace tableRace;
+
+void WriteBetweenTablePages(std::uintptr_t, std::uintptr_t) {
+    if (tableRace.record != nullptr) *std::exchange(tableRace.record, nullptr) = tableRace.words;
+}
+
+void verifyBindlessTablePushRace() {
+    using namespace ShaderRecompiler;
+    constexpr std::uint32_t Entries = 256u;
+    static TableTexture textures[2];
+    alignas(4096) static TableGuest guest;
+#ifdef _WIN32
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(+[] { return true; });
+#endif
+    const std::span heap(reinterpret_cast<std::array<std::uint32_t, 8>*>(AllocateWatchedTable(65536u)), 2048u);
+    const auto first = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    const auto second = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+    std::fill(heap.begin(), heap.end(), first);
+    FillTableSrt(guest, heap.data(), 32u, Entries);
+    const auto userData = TableUserData(guest);
+    auto request = TableRequest(TableWholeCode, userData);
+    request.target.bindlessImages = true;
+    const auto capture = [&] {
+        AgcDriver::ShaderMemory memory({});
+        return memory.Capture(request);
+    };
+    const auto recordOf = [](const auto& result, std::uint32_t record) {
+        const auto& column = result->snapshot.tables.tables.at(0);
+        return column.words.at(column.codes.at(record)).dwords;
+    };
+    static_cast<void>(capture());
+    heap[2] = second;
+    if (!GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(&WriteBetweenTablePages) || !GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(reinterpret_cast<std::uintptr_t>(heap.data()) + 4096u, 4096u)) {
+#ifdef _WIN32
+        require(false, "bindless table push race: the second page of the table was not read-trapped");
+#endif
+        return;
+    }
+    tableRace = {&heap[1], second};
+    static_cast<void>(capture());
+    require(tableRace.record == nullptr && heap[1] == second, "bindless table push race: the title write between two pages of the table did not happen");
+    require(recordOf(capture(), 1u) == second, "bindless table push race: a record written between the comparison and the watch was reused with its old words");
+    const auto before = ResourceMaterializer::TableReuse().pushed;
+    static_cast<void>(capture());
+    AgcDriver::GuestPushPages pages;
+    if (pages.Armed(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(heap.data())), Entries * sizeof(heap[0]))) require(ResourceMaterializer::TableReuse().pushed != before, "bindless table push race: an unchanged table was not reused through the push channel after the race");
+#ifdef _WIN32
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
+#endif
+}
+
 void verifyHeapOffTableNotices() {
     using namespace ShaderRecompiler;
     static TableTexture textures[2];
@@ -18151,6 +18207,7 @@ int main(int argc, char** argv) {
             verifySplitWaterfallImageTable();
             verifyBindlessHeapLowering();
             verifyBindlessTablePushReuse();
+            verifyBindlessTablePushRace();
             verifyMeshRuntimeImageAddress();
             std::cout << "Image table keys, maps, records and registration passed\n";
             return 0;
@@ -18293,6 +18350,7 @@ int main(int argc, char** argv) {
         verifySplitWaterfallImageTable();
         verifyBindlessHeapLowering();
         verifyBindlessTablePushReuse();
+        verifyBindlessTablePushRace();
         verifyMeshRuntimeImageAddress();
         verifyDescriptorPhis();
         verifyUniformTableImage();

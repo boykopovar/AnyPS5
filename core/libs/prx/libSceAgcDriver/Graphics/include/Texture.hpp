@@ -156,7 +156,6 @@ public:
     Texture& operator=(const Texture&) = delete;
 
     VkImageView View() const;
-    VkImage Image() const { return image; }
     VkImageView FirstLayerView() const { return firstLayerView; }
     VkImageView BaseLevelView() const;
     bool HasSrgbView() const { return srgbInfo.has_value(); }

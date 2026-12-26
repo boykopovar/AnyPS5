@@ -2187,7 +2187,7 @@ void gpuConvertedSamplingTests(const Device& device) {
         const bool viewed = converted != nullptr && converted->ViewsStorageImage();
         const bool relaxed = viewed;
         if (!viewed) std::cout << "GPU-converted sampling: " << item.name << " over " << (watchedMemory ? "watched" : "unwatched") << (context.hostImportAlignment != 0u ? ", host-imported" : "") << " memory was built from the composed bytes without a store-back or a wait\n";
-        Require(converted != nullptr && (viewed || converted->Image() != VK_NULL_HANDLE), std::string(item.name) + ": the sampled lookup returned no texture");
+        Require(converted != nullptr && converted->View() != VK_NULL_HANDLE, std::string(item.name) + ": the sampled lookup returned no texture");
         if (viewed) std::cout << "GPU-converted sampling: " << item.name << " is served as a view of the pending storage image\n";
         Require(relaxed || storage->AnyLayerPending(), std::string(item.name) + ": the sampled lookup stored the pending results back to guest memory");
         Require(relaxed || std::memcmp(before.data(), reinterpret_cast<const void*>(address), before.size()) == 0, std::string(item.name) + ": the sampled lookup wrote guest memory");
@@ -3865,6 +3865,21 @@ void lateBindingEarlyWriteTests(const Device& device) {
     fixture.memory->writeBeforeArm = fixture.resolver->Surface(19u);
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto miss = [&](bool presentAfterSubmit) {
+        fixture.table->ForgetReportedMisses();
+        if (!presentAfterSubmit) service.NotePresent(recorder);
+        fixture.table->Publish(recorder);
+        fixture.Dispatch(recorder, 1u);
+        recorder.Submit();
+        if (presentAfterSubmit) service.NotePresent(recorder);
+        recorder.Sync();
+        Require(!fixture.table->TakeMisses().empty(), "a dispatch over an empty key table reported no miss");
+        return fixture.table->Totals().lateMisses;
+    };
+    static_cast<void>(recorder.Commands());
+    recorder.Submit();
+    Require(miss(false) == 0u, "a miss in a batch submitted after a present was counted as repaired a present late");
+    Require(miss(true) != 0u, "a miss in a batch submitted before a present was not counted as repaired a present late");
     const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration())};
     service.Serve(served, recorder);
     Require(fixture.memory->writeBeforeArm == 0u, "priming did not arm the surface that is written just before the arm");

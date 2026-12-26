@@ -1922,7 +1922,7 @@ std::optional<std::string> TextureService::TakeLateBindingLine(std::uint64_t now
 }
 
 void TextureService::NotePresent(Recorder& recorder) {
-    table.MarkPresented(recorder.OpenSerial());
+    table.MarkPresented(recorder.Submissions());
     std::lock_guard lock(mutex);
     ++totals.unwaitedPresents;
 }
