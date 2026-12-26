@@ -1,4 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/EpochProofCounters.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileSettings.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -20,6 +22,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubmissionSnapshots.hpp"
 #include "prx/libc/include/CpuTopology.hpp"
 #include "prx/libc/include/HostThread.hpp"
@@ -269,8 +272,21 @@ bool importUseTraced() {
     return traced;
 }
 
+struct SpaceOutline {
+    struct Direct {
+        std::uint64_t begin;
+        std::uint64_t end;
+        bool writable;
+    };
+    std::uint64_t generation = 0;
+    VkDevice device = VK_NULL_HANDLE;
+    std::uint64_t window = 0;
+    std::vector<Direct> direct;
+};
+
 struct AddressSpaceCache {
     AtomicSharedPtr<const GuestBufferMemory::AddressSpace> current;
+    AtomicSharedPtr<const SpaceOutline> outline;
     std::atomic<std::uint64_t> serials{0};
     // Set by the waiter's drop, cleared by the next publish: the rebuild's reason.
     std::atomic<bool> droppedByWaiter{false};
@@ -292,6 +308,9 @@ struct AddressSpaceCache {
     std::atomic<std::uint64_t> heapRetryImports{0};
     std::atomic<std::uint64_t> heapRetryOwed{0};
     std::atomic<std::uint64_t> heapRetryRetakes{0};
+    std::atomic<std::uint64_t> updated{0};
+    std::atomic<std::uint64_t> updateKeptRanges{0};
+    std::atomic<std::uint64_t> updateRanges{0};
 };
 
 AddressSpaceCache& Spaces() {
@@ -505,6 +524,8 @@ struct HostImports {
     std::map<std::uint64_t, GrowthRun> growth;
     std::uint64_t growthFloor = std::numeric_limits<std::uint64_t>::max();
     bool growthDue = false;
+    std::set<std::pair<std::uint64_t, std::uint64_t>> trappedBuilds;
+    std::optional<std::uint64_t> trappedBuildsChecked;
     std::uint64_t heapBuilds = 0;
     std::uint64_t heapTriedAt = 0;
     std::uint64_t heapOwedBase = 0;
@@ -1328,6 +1349,7 @@ bool createSparseDmaBufImport(const Context& context, HostImport& entry, int fil
     {
         std::unique_lock<std::mutex> queueLock;
         if (ownQueue) queueLock = std::unique_lock(*context.sparseQueueMutex);
+        const QueueAccess access(ownQueue ? VK_NULL_HANDLE : context.queue);
         bound = context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse")(ownQueue ? context.sparseQueue : context.queue, 1, &bind, fence);
         if (bound == VK_SUCCESS) waited = context.Function<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &fence, VK_TRUE, UINT64_MAX);
     }
@@ -1632,7 +1654,11 @@ void submitSettleBatch(const Context& context, HostImports& state) {
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &batch.commands;
-    if ((result = context.Function<PFN_vkQueueSubmit>("vkQueueSubmit")(context.queue, 1, &submit, batch.fence)) != VK_SUCCESS) return fail("vkQueueSubmit (settle batch)");
+    {
+        const QueueAccess access(context.queue);
+        result = context.Function<PFN_vkQueueSubmit>("vkQueueSubmit")(context.queue, 1, &submit, batch.fence);
+    }
+    if (result != VK_SUCCESS) return fail("vkQueueSubmit (settle batch)");
     batch.busy = true;
     state.settlesSubmitted += batch.bases.size();
 }
@@ -2183,6 +2209,10 @@ bool sameRange(const HostImport& entry, const GuestAllocations::Lease& lease) {
     });
 }
 
+bool stillRegistered(const HostImport& entry) {
+    return std::all_of(entry.ranges.begin(), entry.ranges.end(), [](const auto& range) { return GuestAllocations::GuestAllocationsPinReadable_nid_no_patch(range->address, range->bytes) == range; });
+}
+
 std::uint64_t effectiveUse(const HostImports& state, const HostImport& entry) {
     if (entry.spaceSerial == 0) return entry.lastUse;
     const auto found = state.spaceUses.find(entry.spaceSerial);
@@ -2594,6 +2624,14 @@ void resetGrowthFloor(HostImports& state) {
     for (const auto& [begin, run] : state.growth) {
         if (run.blocked == GrowthBlock::Budget) state.growthFloor = std::min(state.growthFloor, run.budget);
     }
+}
+
+void wakeTrappedBuilds(HostImports& state) {
+    if (state.trappedBuilds.empty() || state.growthDue) return;
+    const auto generation = GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix();
+    if (state.trappedBuildsChecked == generation) return;
+    state.trappedBuildsChecked = generation;
+    state.growthDue = std::any_of(state.trappedBuilds.begin(), state.trappedBuilds.end(), [](const auto& run) { return UntrappedImport(run.first, run.second).Held(); });
 }
 
 std::uint64_t replacedWithin(const HostImports& state, std::uint64_t base, std::uint64_t bytes) {
@@ -3024,6 +3062,10 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     const UntrappedImport untrapped(base, bytes);
     if (!untrapped.Held()) {
         rememberTrapRefusal(state, base, bytes, requester == ImportRequester::Map ? std::max(state.refreshedGeneration, state.mapGeneration) : state.refreshedGeneration);
+        if (requester == ImportRequester::Build) {
+            state.trappedBuilds.emplace(base, bytes);
+            state.trappedBuildsChecked.reset();
+        }
         return nullptr;
     }
     if (!label && live + bytes > budget) retireLeastRecent(context, state, lease, live + bytes - budget, base, base + bytes);
@@ -3361,6 +3403,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         state.growth.clear();
         state.growthFloor = std::numeric_limits<std::uint64_t>::max();
         state.growthDue = false;
+        state.trappedBuilds.clear();
         state.heapOwedBytes = 0;
         state.heapOwedFired = false;
         state.refreshedGeneration = 0;
@@ -3394,13 +3437,16 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
     std::erase_if(state.sparseRunJoins, [&](const auto& entry) { return affected(entry.first, 1) && !starts(entry.first); });
     std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
     std::vector<std::uint64_t> kept;
+    static const bool trace = std::getenv("APS5_TRACE_HOST_IMPORT") != nullptr;
     const auto check = [&](std::map<std::uint64_t, HostImport>::iterator it) {
-        if (sameRange(it->second, lease)) {
+        const bool leased = sameRange(it->second, lease);
+        if (leased || stillRegistered(it->second)) {
             if (it->second.unwatched) GuestMemory::Unwatch(it->first, it->second.bytes);
-            kept.push_back(it->first);
+            if (leased) kept.push_back(it->first);
+            else state.pendingImports.insert(it->first);
+            if (trace && !leased) std::fprintf(stderr, "[gpu] host import of 0x%llx+0x%llx kept: the range is missing only from an older lease\n", static_cast<unsigned long long>(it->first), static_cast<unsigned long long>(it->second.bytes));
             return std::next(it);
         }
-        static const bool trace = std::getenv("APS5_TRACE_HOST_IMPORT") != nullptr;
         if (trace && leasedRangeOwner(lease, it->first, it->first + it->second.bytes) != nullptr) std::fprintf(stderr, "[gpu] host import of 0x%llx+0x%llx retired: the range was mapped again\n", static_cast<unsigned long long>(it->first), static_cast<unsigned long long>(it->second.bytes));
         const auto next = std::next(it);
         noteRetiredUnwatched(unwatched, it->second, lease);
@@ -3457,6 +3503,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
 
 void promoteGrowth(const Context& context, HostImports& state, const GuestAllocations::Lease& lease) {
     state.growthDue = false;
+    state.trappedBuilds.clear();
     retiredPinnedReleased.store(false, std::memory_order_release);
     if (state.growth.empty()) return;
     const auto budget = effectiveBudget(context, state);
@@ -5284,7 +5331,7 @@ LeaseStats LeaseCounters() {
 AddressSpaceStats AddressSpaceCounters() {
     const auto& cache = Spaces();
     const auto load = [](const std::atomic<std::uint64_t>& counter) { return counter.load(std::memory_order_relaxed); };
-    return {addressSpaceCacheEnabled(), load(cache.hits), load(cache.rebuiltFirst), load(cache.rebuiltGeneration), load(cache.rebuiltEpoch), load(cache.rebuiltDevice), load(cache.rebuiltWaiterDrop), load(cache.unpublished), load(cache.dissolvedOverlap), load(cache.dissolvedImports), load(cache.waiterDrops), load(cache.patchedEpoch), load(cache.rebuiltGrowth), load(cache.heapRetries), load(cache.heapRetryImports), load(cache.heapRetryOwed), load(cache.heapRetryRetakes), load(cache.releasesWithoutRoom), load(cache.rebuiltGrowthRelease)};
+    return {addressSpaceCacheEnabled(), load(cache.hits), load(cache.rebuiltFirst), load(cache.rebuiltGeneration), load(cache.rebuiltEpoch), load(cache.rebuiltDevice), load(cache.rebuiltWaiterDrop), load(cache.unpublished), load(cache.dissolvedOverlap), load(cache.dissolvedImports), load(cache.waiterDrops), load(cache.patchedEpoch), load(cache.rebuiltGrowth), load(cache.heapRetries), load(cache.heapRetryImports), load(cache.heapRetryOwed), load(cache.heapRetryRetakes), load(cache.releasesWithoutRoom), load(cache.rebuiltGrowthRelease), load(cache.updated), load(cache.updateKeptRanges), load(cache.updateRanges)};
 }
 
 std::string AddressCopyOverflow(std::vector<AddressCopy> copies, std::uint64_t limit) {
@@ -5344,11 +5391,11 @@ HeapMirrorHold HeapMirrorsWithin(std::uint64_t begin, std::uint64_t end) {
     return hold;
 }
 
-std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own) {
+std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own, bool addressStores) {
     std::vector<std::uint64_t> key;
     key.reserve(writes.size() * 2u + 1u + own.size() * 4u);
     for (const auto& [begin, end] : writes) key.insert(key.end(), {begin, end});
-    key.push_back(std::numeric_limits<std::uint64_t>::max());
+    key.push_back(std::numeric_limits<std::uint64_t>::max() - (addressStores ? 1u : 0u));
     for (const auto& range : own) key.insert(key.end(), {range.begin, range.end, range.deviceAddress, (static_cast<std::uint64_t>(range.written) << 32u) | range.permissions});
     return key;
 }
@@ -5425,6 +5472,7 @@ void ClearHostImports(VkDevice device, bool retiringDevice) {
     state.growth.clear();
     state.growthFloor = std::numeric_limits<std::uint64_t>::max();
     state.growthDue = false;
+    state.trappedBuilds.clear();
     state.liveBytes = 0;
     state.labelBytes = 0;
     state.failed.clear();
@@ -5501,7 +5549,11 @@ void runImportProbe(const Context& context, std::uint64_t base, std::uint64_t by
             VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
             submit.commandBufferCount = 1;
             submit.pCommandBuffers = &buffer;
-            if ((probe.result = context.Function<PFN_vkQueueSubmit>("vkQueueSubmit")(context.queue, 1, &submit, fence)) != VK_SUCCESS) return "vkQueueSubmit";
+            {
+                const QueueAccess access(context.queue);
+                probe.result = context.Function<PFN_vkQueueSubmit>("vkQueueSubmit")(context.queue, 1, &submit, fence);
+            }
+            if (probe.result != VK_SUCCESS) return "vkQueueSubmit";
             submitted = true;
             if ((probe.result = context.Function<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &fence, VK_TRUE, 10'000'000'000ull)) != VK_SUCCESS) return "vkWaitForFences";
             submitted = false;
@@ -5523,7 +5575,10 @@ void runImportProbe(const Context& context, std::uint64_t base, std::uint64_t by
         return nullptr;
     };
     probe.failure = run();
-    if (submitted) context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue);
+    if (submitted) {
+        const QueueAccess access(context.queue);
+        context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue);
+    }
     if (fence != VK_NULL_HANDLE) context.Function<PFN_vkDestroyFence>("vkDestroyFence")(context.device, fence, nullptr);
     if (commands[0] != VK_NULL_HANDLE) context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 3, commands);
     if (destination != VK_NULL_HANDLE) context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, destination, nullptr);
@@ -6415,7 +6470,7 @@ void GuestBufferMemory::CountAddressBuild(double snapshotsUs) {
     const auto delta = [](std::uint64_t now, std::uint64_t before) { return static_cast<unsigned long long>(now - before); };
     const auto space = AddressSpaceCounters();
     const auto& spaceSeen = totals.spaceSeen;
-    AgcDriver::ProfilePrint_nid_no_patch("[address] %llu address-based builds (10 s), us per build: lease %.0f, imports pass %.0f, mirror prepare %.0f, compare %.0f (%.0f blocks, %.1f copied), snapshots %.0f; space hits %llu (patched after an import change %llu) / rebuilds: generation %llu, epoch %llu, growth %llu (after a release that made room for a refused run %llu, releases that left none %llu), device %llu, waiter drop %llu, first %llu; unpublished %llu, dissolved: overlap %llu, imports %llu%s; heap mirror retries %llu (imported %llu, owed %llu, %llu reuses sent to a build); [bda-table] hits %llu / misses %llu (space tables %llu), first entry: expired %llu, hash differs low %llu / heap %llu, same hash %llu, none held %llu\n", static_cast<unsigned long long>(totals.builds), per(totals.sums.leaseUs), per(totals.sums.importsUs), per(totals.sums.mirrorsUs), per(totals.sums.compareUs), per(static_cast<double>(totals.sums.blocksCompared)), per(static_cast<double>(totals.sums.blocksCopied)), per(totals.snapshotsUs), delta(space.hits, spaceSeen.hits), delta(space.patchedEpoch, spaceSeen.patchedEpoch), delta(space.rebuiltGeneration, spaceSeen.rebuiltGeneration), delta(space.rebuiltEpoch, spaceSeen.rebuiltEpoch), delta(space.rebuiltGrowth, spaceSeen.rebuiltGrowth), delta(space.rebuiltGrowthRelease, spaceSeen.rebuiltGrowthRelease), delta(space.releasesWithoutRoom, spaceSeen.releasesWithoutRoom), delta(space.rebuiltDevice, spaceSeen.rebuiltDevice), delta(space.rebuiltWaiterDrop, spaceSeen.rebuiltWaiterDrop), delta(space.rebuiltFirst, spaceSeen.rebuiltFirst), delta(space.unpublished, spaceSeen.unpublished), delta(space.dissolvedOverlap, spaceSeen.dissolvedOverlap), delta(space.dissolvedImports, spaceSeen.dissolvedImports), space.enabled ? "" : " (cache off)", delta(space.heapRetries, spaceSeen.heapRetries), delta(space.heapRetryImports, spaceSeen.heapRetryImports), delta(space.heapRetryOwed, spaceSeen.heapRetryOwed), delta(space.heapRetryRetakes, spaceSeen.heapRetryRetakes), delta(table.hits, seen.hits), delta(table.misses, seen.misses), delta(table.spaceTables, seen.spaceTables), delta(table.firstExpired, seen.firstExpired), delta(table.firstDiffersLow, seen.firstDiffersLow), delta(table.firstDiffersHeap, seen.firstDiffersHeap), delta(table.firstSameHash, seen.firstSameHash), delta(table.firstEmpty, seen.firstEmpty));
+    AgcDriver::ProfilePrint_nid_no_patch("[address] %llu address-based builds (10 s), us per build: lease %.0f, imports pass %.0f, mirror prepare %.0f, compare %.0f (%.0f blocks, %.1f copied), snapshots %.0f; space hits %llu (patched after an import change %llu) / rebuilds: generation %llu, epoch %llu, growth %llu (after a release that made room for a refused run %llu, releases that left none %llu), device %llu, waiter drop %llu, first %llu; updated from the change log %llu (%llu of %llu ranges kept); unpublished %llu, dissolved: overlap %llu, imports %llu%s; heap mirror retries %llu (imported %llu, owed %llu, %llu reuses sent to a build); [bda-table] hits %llu / misses %llu (space tables %llu), first entry: expired %llu, hash differs low %llu / heap %llu, same hash %llu, none held %llu\n", static_cast<unsigned long long>(totals.builds), per(totals.sums.leaseUs), per(totals.sums.importsUs), per(totals.sums.mirrorsUs), per(totals.sums.compareUs), per(static_cast<double>(totals.sums.blocksCompared)), per(static_cast<double>(totals.sums.blocksCopied)), per(totals.snapshotsUs), delta(space.hits, spaceSeen.hits), delta(space.patchedEpoch, spaceSeen.patchedEpoch), delta(space.rebuiltGeneration, spaceSeen.rebuiltGeneration), delta(space.rebuiltEpoch, spaceSeen.rebuiltEpoch), delta(space.rebuiltGrowth, spaceSeen.rebuiltGrowth), delta(space.rebuiltGrowthRelease, spaceSeen.rebuiltGrowthRelease), delta(space.releasesWithoutRoom, spaceSeen.releasesWithoutRoom), delta(space.rebuiltDevice, spaceSeen.rebuiltDevice), delta(space.rebuiltWaiterDrop, spaceSeen.rebuiltWaiterDrop), delta(space.rebuiltFirst, spaceSeen.rebuiltFirst), delta(space.updated, spaceSeen.updated), delta(space.updateKeptRanges, spaceSeen.updateKeptRanges), delta(space.updateRanges, spaceSeen.updateRanges), delta(space.unpublished, spaceSeen.unpublished), delta(space.dissolvedOverlap, spaceSeen.dissolvedOverlap), delta(space.dissolvedImports, spaceSeen.dissolvedImports), space.enabled ? "" : " (cache off)", delta(space.heapRetries, spaceSeen.heapRetries), delta(space.heapRetryImports, spaceSeen.heapRetryImports), delta(space.heapRetryOwed, spaceSeen.heapRetryOwed), delta(space.heapRetryRetakes, spaceSeen.heapRetryRetakes), delta(table.hits, seen.hits), delta(table.misses, seen.misses), delta(table.spaceTables, seen.spaceTables), delta(table.firstExpired, seen.firstExpired), delta(table.firstDiffersLow, seen.firstDiffersLow), delta(table.firstDiffersHeap, seen.firstDiffersHeap), delta(table.firstSameHash, seen.firstSameHash), delta(table.firstEmpty, seen.firstEmpty));
     static StorageTexture::MirrorPublishCounts publishSeen{};
     const auto publish = StorageTexture::MirrorPublishTotals();
     std::string fallbackReasons;
@@ -6473,6 +6528,51 @@ void GuestBufferMemory::RecordEvicted(std::uint64_t address) {
 
 namespace {
 
+void verifyKeptRange(const Context& context, const GuestAllocations::Range& range, const GuestAllocations::Lease& lease, std::uint64_t begin, std::uint64_t end, bool writable, const HostImport* entry) {
+    Require(range.address >= begin && range.address + range.bytes <= end, "an address space update kept a region that a range leaves");
+    Require(range.HostWritable() == writable, "an address space update kept a range whose protection changed");
+    auto& state = Imports();
+    std::lock_guard lock(state.mutex);
+    Require(importAllocation(context, state, range.address, lease, ImportRequester::Build, 0, false) == entry, "an address space update kept another import than building the space again");
+}
+
+struct KeptRegion {
+    std::uint64_t begin;
+    std::uint64_t end;
+    bool writable;
+    const HostImport* entry;
+};
+
+std::vector<KeptRegion> keptRegions(const Context& context, HostImports& state, const SpaceOutline& outline) {
+    std::vector<KeptRegion> kept;
+    const auto window = importWindow.load(std::memory_order_relaxed);
+    if (outline.device != context.device || window == 0 || window != outline.window) return kept;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+    std::uint64_t current = 0;
+    if (!GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(outline.generation, spans, current, &spans)) return kept;
+    std::sort(spans.begin(), spans.end());
+    std::size_t merged = 0;
+    for (const auto& span : spans) {
+        if (merged != 0 && span.first <= spans[merged - 1].second) spans[merged - 1].second = std::max(spans[merged - 1].second, span.second);
+        else spans[merged++] = span;
+    }
+    spans.resize(merged);
+    kept.reserve(outline.direct.size());
+    const auto stamp = ++state.useCounter;
+    for (const auto& region : outline.direct) {
+        const auto low = region.begin / window * window;
+        const auto top = (region.end - 1) / window * window;
+        const auto high = top <= std::numeric_limits<std::uint64_t>::max() - window ? top + window : std::numeric_limits<std::uint64_t>::max();
+        const auto found = std::upper_bound(spans.begin(), spans.end(), low, [](std::uint64_t value, const auto& span) { return value < span.second; });
+        if (found != spans.end() && found->first < high) continue;
+        const auto* entry = peekImport(state, region.begin, region.end);
+        if (entry == nullptr) continue;
+        entry->lastUse = stamp;
+        kept.push_back({region.begin, region.end, region.writable, entry});
+    }
+    return kept;
+}
+
 void stampSpaceUse(HostImports& state, const GuestBufferMemory::AddressSpace& space) {
     const auto stamp = ++state.useCounter;
     static const bool stampOnce = std::getenv("APS5_NO_SPACE_STAMP_ONCE") == nullptr;
@@ -6511,6 +6611,7 @@ bool GuestBufferMemory::AcquireRegisteredCached() {
         auto& state = Imports();
         std::lock_guard lock(state.mutex);
         if (current->device != context.device || current->generation != generation || current->importsEpoch != state.epoch) return false;
+        wakeTrappedBuilds(state);
         if (state.growthDue || (state.growthFloor != std::numeric_limits<std::uint64_t>::max() && retiredPinnedReleased.load(std::memory_order_acquire))) return false;
         if (state.heapOwedBytes != 0 && !state.heapOwedFired && pinnedTotal(state) + state.heapOwedBytes <= effectiveBudget(context, state)) return false;
         importFloor = state.useCounter + 1;
@@ -6601,6 +6702,7 @@ void GuestBufferMemory::AcquireRegistered() {
             const bool retry = heapMirrorRetry.load(std::memory_order_relaxed);
             if (retry) ++state.heapBuilds;
             if (state.heapOwedBytes != 0 && (!retry || state.heapBuilds - state.heapOwedAt >= HeapRetryBuilds || peekImport(state, state.heapOwedBase, state.heapOwedBase + state.heapOwedBytes) != nullptr)) state.heapOwedBytes = 0;
+            wakeTrappedBuilds(state);
             const auto keeps = [&](ImageMirror* mirror) { return heapMirrorWatched(*mirror) || !importsNow(context, state, current->lease, mirror->base); };
             if (current == nullptr) (spaces.droppedByWaiter.exchange(false, std::memory_order_relaxed) ? spaces.rebuiltWaiterDrop : spaces.rebuiltFirst).fetch_add(1, std::memory_order_relaxed);
             else if (current->device != context.device) spaces.rebuiltDevice.fetch_add(1, std::memory_order_relaxed);
@@ -6678,6 +6780,7 @@ void GuestBufferMemory::AcquireRegistered() {
         // Pending GPU results in these ranges are stored when Upload prepares each region.
         lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
         lap(timing.leaseUs, at);
+        std::vector<KeptRegion> kept;
         {
             auto& state = Imports();
             std::lock_guard lock(state.mutex);
@@ -6690,12 +6793,16 @@ void GuestBufferMemory::AcquireRegistered() {
             // completions can retire an import already taken; that moves the epoch, and Upload then
             // re-checks every pointer instead of trusting it.
             importsEpoch = state.epoch;
+            static const bool updatesSpaces = std::getenv("APS5_NO_SPACE_UPDATE") == nullptr;
+            if (updatesSpaces && importable && addressSpaceCacheEnabled()) {
+                if (const auto outline = spaces.outline.load(); outline != nullptr) kept = keptRegions(context, state, *outline);
+            }
         }
         lap(timing.importsUs, at);
         // One pass in the registry's (ascending) order, so the regions come out sorted for AddSnapshot.
         // The import lock is taken per range: a mirror's preparation may wait for recorded work, which
         // must not happen under it.
-        regions.reserve(lease.size());
+        regions.reserve(kept.empty() ? lease.size() : kept.size() + 64);
         static const std::uint64_t copyLimit = [] {
             const char* value = std::getenv("APS5_ADDRESS_COPY_MAX_MIB");
             return (value ? std::strtoull(value, nullptr, 10) : 64ull) << 20u;
@@ -6708,8 +6815,34 @@ void GuestBufferMemory::AcquireRegistered() {
         std::uint64_t coveredBegin = 0;
         std::uint64_t coveredEnd = 0;
         std::uint64_t copiedBytes = 0;
+        static const bool verifyUpdates = std::getenv("APS5_VERIFY_SPACE_UPDATE") != nullptr;
+        std::size_t nextKept = 0;
+        std::uint64_t keptRanges = 0;
+        std::uint64_t passedRanges = 0;
+        std::uint64_t keptEnd = 0;
         for (const auto& range : lease) {
             if (!range->HostReadable() || !range->gpu) continue;
+            ++passedRanges;
+            if (range->address < keptEnd) {
+                ++keptRanges;
+                if (verifyUpdates) verifyKeptRange(context, *range, lease, regions.back().begin, regions.back().end, regions.back().writable, regions.back().direct);
+                continue;
+            }
+            while (nextKept < kept.size() && kept[nextKept].begin < range->address) ++nextKept;
+            if (nextKept < kept.size() && kept[nextKept].begin == range->address && range->bytes <= kept[nextKept].end - range->address) {
+                const auto& held = kept[nextKept++];
+                ++keptRanges;
+                if (verifyUpdates) verifyKeptRange(context, *range, lease, held.begin, held.end, held.writable, held.entry);
+                auto& region = regions.emplace_back(Region{held.begin, held.end, held.writable, {}, nullptr});
+                region.hostBacked = true;
+                region.direct = held.entry;
+                imported.emplace_back(held.begin, held.end);
+                covering = held.entry;
+                coveredBegin = held.entry->base;
+                coveredEnd = held.entry->base + held.entry->bytes;
+                keptEnd = held.end;
+                continue;
+            }
             validate(range->address, range->bytes);
             Region region{range->address, range->address + range->bytes, range->HostWritable(), {}, nullptr};
             const HostImport* entry = nullptr;
@@ -6838,6 +6971,11 @@ void GuestBufferMemory::AcquireRegistered() {
             const char* reason = !mirrorsEnabled() ? "mirrors disabled by APS5_NO_LEASE_MIRROR" : copied.sparse ? "unreadable pages" : !range->releasable ? "image mirror refused" : nullptr;
             copies.push_back({copied.begin, copied.end, committed, reason, reason == nullptr, overBudget});
         }
+        if (!kept.empty()) {
+            spaces.updated.fetch_add(1, std::memory_order_relaxed);
+            spaces.updateKeptRanges.fetch_add(keptRanges, std::memory_order_relaxed);
+            spaces.updateRanges.fetch_add(passedRanges, std::memory_order_relaxed);
+        }
         releaseImportedMirrors(context, imported);
         for (const auto& region : regions) {
             if (region.mirror != nullptr && region.mirror->heap && !region.mirror->sparse) heaps.push_back(region.mirror.get());
@@ -6916,6 +7054,17 @@ void GuestBufferMemory::AcquireRegistered() {
                         if (region.direct != nullptr) reads->emplace_back(region.begin, region.end);
                     }
                     if (Recorder::ValidReadList(*reads)) built->directReads = std::move(reads);
+                }
+                {
+                    auto outline = std::make_shared<SpaceOutline>();
+                    outline->generation = built->generation;
+                    outline->device = built->device;
+                    outline->window = importWindow.load(std::memory_order_relaxed);
+                    outline->direct.reserve(built->base.size());
+                    for (const auto& region : built->base) {
+                        if (region.direct != nullptr) outline->direct.push_back({region.begin, region.end, region.writable});
+                    }
+                    spaces.outline.store(std::move(outline));
                 }
                 ensureRetention();
                 space = std::move(built);
@@ -7037,7 +7186,7 @@ const GuestBufferMemory::Region* GuestBufferMemory::owner(std::uint64_t address,
 namespace {
 
 bool bdaStagingEnabled() {
-    static const bool disabled = std::getenv("APS5_NO_BDA_STAGING") != nullptr;
+    static const bool disabled = ProfileOr("APS5_NO_BDA_STAGING", std::getenv("APS5_NO_BDA_STAGING")) != nullptr;
     return !disabled;
 }
 
@@ -7383,34 +7532,31 @@ std::size_t RetainedSpaceCount() {
 namespace {
 
 bool epochMirrors() {
-    return DrawPipelineEnabled();
+    return ShaderResources::EpochProofs();
 }
 
 void noteEpochMirrors(bool reused, const GuestBufferMemory::AddressSpace& space) {
-    static std::atomic<std::uint64_t> reuses{0}, refreshes{0}, compared{0}, differing{0};
+    (reused ? EpochProofCounts().mirrorReuses : EpochProofCounts().mirrorRefreshes).Add();
     static const bool verify = std::getenv("APS5_VERIFY_DRAW_PIPELINE") != nullptr;
-    if (reused && verify && reuses.load(std::memory_order_relaxed) % 64u == 0u) {
-        for (const auto index : space.writableMirrors) {
-            const auto& region = space.base[index];
-            const auto& mirror = *region.mirror;
-            if (!mirror.writable || mirror.heap || mirror.shadow.empty()) continue;
-            constexpr std::uint64_t block = 65536;
-            for (auto at = region.begin; at < region.end;) {
-                const auto next = std::min(region.end, (at / block + 1) * block);
-                const auto offset = static_cast<std::size_t>(at - mirror.base);
-                compared.fetch_add(1, std::memory_order_relaxed);
-                if (std::memcmp(mirror.shadow.data() + offset, reinterpret_cast<const void*>(at), static_cast<std::size_t>(next - at)) != 0) differing.fetch_add(1, std::memory_order_relaxed);
-                at = next;
-            }
+    thread_local std::uint64_t reuses = 0;
+    if (!reused || !verify || reuses++ % 64u != 0u) return;
+    static std::atomic<std::uint64_t> compared{0}, differing{0};
+    for (const auto index : space.writableMirrors) {
+        const auto& region = space.base[index];
+        const auto& mirror = *region.mirror;
+        if (!mirror.writable || mirror.heap || mirror.shadow.empty()) continue;
+        constexpr std::uint64_t block = 65536;
+        for (auto at = region.begin; at < region.end;) {
+            const auto next = std::min(region.end, (at / block + 1) * block);
+            const auto offset = static_cast<std::size_t>(at - mirror.base);
+            compared.fetch_add(1, std::memory_order_relaxed);
+            if (std::memcmp(mirror.shadow.data() + offset, reinterpret_cast<const void*>(at), static_cast<std::size_t>(next - at)) != 0) differing.fetch_add(1, std::memory_order_relaxed);
+            at = next;
         }
     }
-    const auto count = (reused ? reuses : refreshes).fetch_add(1, std::memory_order_relaxed) + 1u;
-    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
-    if (!verify && !profile) return;
-    const bool report = count % 65536u == 0u || (count & (count - 1u)) == 0u;
-    if (report) {
-        AgcDriver::ProfilePrint_nid_no_patch("[epoch-mirrors] address space uses: %llu reused the epoch's refresh, %llu refreshed; verify: %llu blocks compared, %llu differ\n",
-                     static_cast<unsigned long long>(reuses.load()), static_cast<unsigned long long>(refreshes.load()), static_cast<unsigned long long>(compared.load()), static_cast<unsigned long long>(differing.load()));
+    const auto checks = reuses / 64u + 1u;
+    if ((checks & (checks - 1u)) == 0u || checks % 1024u == 0u) {
+        AgcDriver::ProfilePrint_nid_no_patch("[epoch-mirrors] verify: %llu blocks compared, %llu differ\n", static_cast<unsigned long long>(compared.load()), static_cast<unsigned long long>(differing.load()));
     }
 }
 
@@ -7715,7 +7861,7 @@ bool writtenShadowEnabled() {
 }
 
 bool atomicStagingEnabled() {
-    static const bool disabled = std::getenv("APS5_NO_ATOMIC_STAGING") != nullptr;
+    static const bool disabled = ProfileOr("APS5_NO_ATOMIC_STAGING", std::getenv("APS5_NO_ATOMIC_STAGING")) != nullptr;
     return !disabled;
 }
 
@@ -8434,8 +8580,28 @@ void GuestBufferMemory::resolveOverlays() {
     regions.erase(regions.begin() + static_cast<std::ptrdiff_t>(kept), regions.end());
 }
 
+void GuestBufferMemory::alignRegionsForAtomics() {
+    if (std::none_of(regions.begin(), regions.end(), [](const Region& region) { return region.atomic; })) return;
+    const auto rangeLimit = context.limits.maxStorageBufferRange & ~std::uint64_t{DwordBytes - 1};
+    const auto fillsRangeLimit = [&](const Region& region) {
+        const auto bytes = region.end - region.begin;
+        return bytes <= rangeLimit && bytes + region.begin % WidestAtomicBytes > rangeLimit;
+    };
+    const bool anyFillsRangeLimit = std::any_of(regions.begin(), regions.end(), fillsRangeLimit);
+    for (auto& region : regions) {
+        const auto aligned = region.begin & ~std::uint64_t{WidestAtomicBytes - 1};
+        if (!region.writable || aligned == region.begin) continue;
+        const bool snapshotBelow = std::any_of(regions.begin(), regions.end(), [&](const Region& other) { return !other.writable && other.begin < region.begin && aligned < other.end; });
+        if (snapshotBelow) continue;
+        if (anyFillsRangeLimit && std::any_of(regions.begin(), regions.end(), [&](const Region& other) { return other.begin < region.end && region.begin < other.end && fillsRangeLimit(other); })) continue;
+        region.alignmentLead = static_cast<std::uint32_t>(region.begin - aligned);
+        region.begin = aligned;
+    }
+}
+
 void GuestBufferMemory::UploadPrepare(bool addressable) {
     Require(!prepared && !uploaded, "guest memory was already uploaded");
+    alignRegionsForAtomics();
     resolveOverlays();
     prepared = true;
     servedInsideBase.clear();
@@ -8490,7 +8656,9 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
             previous.sparseHeap = previous.sparseHeap || region.sparseHeap;
             // A range starting before the mirror (only possible after the swap) keeps its prefix; the
             // earlier merged region ends at or before it, so the merged list stays sorted.
+            const auto bound = std::min(previous.begin + previous.alignmentLead, region.begin + region.alignmentLead);
             previous.begin = std::min(previous.begin, region.begin);
+            previous.alignmentLead = static_cast<std::uint32_t>(bound - previous.begin);
             if (previous.hostBacked || region.hostBacked) {
                 // Live guest bytes back the merged range, so snapshots inside it add nothing.
                 previous.hostBacked = true;
@@ -9165,6 +9333,29 @@ std::shared_ptr<Buffer> changedCopySnapshot(const Context& context, std::size_t 
         owner.reset();
         changedCopySnapshotBytes.fetch_sub(bytes, std::memory_order_relaxed);
     });
+}
+
+std::shared_ptr<Buffer> hostCopySnapshot(const Context& context, std::size_t bytes, bool addressed) {
+    static std::atomic<std::uint64_t> made{0};
+    static std::atomic<int> reported{0};
+    try {
+        auto buffer = Buffer::WithinDeviceLocalHeadroom(context, bytes, gpuCopyUsage(context, addressed), copyBufferProperties(false));
+        if (buffer == nullptr) {
+            if (reported.fetch_add(1, std::memory_order_relaxed) < 4) std::fprintf(stderr, "[buffers] copy-back snapshot of %zu bytes refused in host memory too: its memory type is in a device-local heap within the last eighth of its budget and no host heap has room for it\n", bytes);
+            return nullptr;
+        }
+        if (const auto count = made.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(count)) std::fprintf(stderr, "[buffers] copy-back snapshot of %zu bytes made in host memory, the device-local heap had no room for it (%llu so far)\n", bytes, static_cast<unsigned long long>(count));
+        changedCopySnapshotBytes.fetch_add(bytes, std::memory_order_relaxed);
+        changedCopySnapshotsMade.fetch_add(1, std::memory_order_relaxed);
+        auto* snapshot = buffer.get();
+        return std::shared_ptr<Buffer>(snapshot, [owner = std::move(buffer), bytes](Buffer*) mutable {
+            owner.reset();
+            changedCopySnapshotBytes.fetch_sub(bytes, std::memory_order_relaxed);
+        });
+    } catch (const std::exception& error) {
+        if (reported.fetch_add(1, std::memory_order_relaxed) < 4) std::fprintf(stderr, "[buffers] copy-back snapshot of %zu bytes refused in host memory too: %s\n", bytes, error.what());
+        return nullptr;
+    }
 }
 
 GuestTopology listGuestViews(std::uint64_t begin, std::uint64_t end) {
@@ -9970,6 +10161,7 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
         }
         if (region->shadowCopy == nullptr) region->shadowCopy = region->releasedShadowCopy.lock();
         if (region->shadowCopy == nullptr) region->shadowCopy = changedCopySnapshot(context, bytes, addressed);
+        if (region->shadowCopy == nullptr) region->shadowCopy = hostCopySnapshot(context, bytes, addressed);
         if (region->shadowCopy == nullptr || (addressed && !region->shadowCopy->HasDeviceAddress())) {
             region->shadowCopy = nullptr;
             continue;
@@ -10152,7 +10344,7 @@ void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
     recorder.EndGpuTiming(timing, copiedBytes);
 }
 
-VkDescriptorBufferInfo GuestBufferMemory::Descriptor(std::uint64_t address, std::size_t bytes, std::uint32_t& adjustment) const {
+VkDescriptorBufferInfo GuestBufferMemory::Descriptor(std::uint64_t address, std::size_t bytes, std::uint32_t& adjustment, std::uint32_t elementBytes) const {
     Require(uploaded && !committed, "guest GPU memory is not available");
     Require(bytes != 0 && bytes <= std::numeric_limits<std::uint64_t>::max() - address, "invalid guest buffer view");
     const auto* found = owner(address, address + bytes);
@@ -10168,7 +10360,10 @@ VkDescriptorBufferInfo GuestBufferMemory::Descriptor(std::uint64_t address, std:
     const auto offset = address - base;
     Require(context.limits.minStorageBufferOffsetAlignment != 0, "no storage buffer offset alignment");
     Require(base % 4 == 0, "a guest buffer view in a GPU owner that does not start at a DWORD boundary is not implemented");
-    adjustment = static_cast<std::uint32_t>(offset % std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4));
+    const auto rangeLimit = context.limits.maxStorageBufferRange & ~std::uint64_t{DwordBytes - 1};
+    const auto deviceAdjustment = offset % std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, DwordBytes);
+    const auto elementAdjustment = offset % std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, elementBytes);
+    adjustment = static_cast<std::uint32_t>(bytes + elementAdjustment <= rangeLimit ? elementAdjustment : deviceAdjustment);
     auto range = ViewBytes(bytes, adjustment);
     const auto end = region.direct != nullptr ? region.direct->base + region.direct->bytes : servedEnd(region);
     const bool cut = (region.direct == nullptr || region.runCut) && end < region.end;
@@ -10176,7 +10371,7 @@ VkDescriptorBufferInfo GuestBufferMemory::Descriptor(std::uint64_t address, std:
         Require(address - adjustment < end, "guest buffer view starts past its copy");
         range = std::min<std::uint64_t>(range, end - (address - adjustment));
     }
-    if (bytes <= context.limits.maxStorageBufferRange) range = std::min<std::uint64_t>(range, context.limits.maxStorageBufferRange & ~std::uint64_t{3});
+    if (bytes <= context.limits.maxStorageBufferRange) range = std::min<std::uint64_t>(range, rangeLimit);
     if (address - adjustment + range > end) Require(false, describe("rounded up to its view range exceeds"));
     Require(range <= context.limits.maxStorageBufferRange, "guest buffer view exceeds descriptor range limit");
     const auto handle = region.direct != nullptr ? region.direct->buffer : region.mirror != nullptr ? mirrorHandle(*region.mirror) : region.buffer->Handle();
@@ -10195,7 +10390,7 @@ ShaderRecompiler::BdaAbi::Range GuestBufferMemory::addressRange(const Region& re
     const auto address = region.direct != nullptr ? region.direct->address + (region.begin - region.direct->base) : region.mirror != nullptr ? mirrorAddress(*region.mirror) + (region.begin - region.mirror->base) : region.buffer->DeviceAddress();
     Require(region.end - region.begin <= std::numeric_limits<std::uint64_t>::max() - address, "GPU address range overflow");
     const auto permissions = ShaderRecompiler::BdaAbi::Read | (addressWritable(region) ? ShaderRecompiler::BdaAbi::Write : 0u);
-    return {region.begin, region.direct != nullptr ? inPlaceEnd(region) : servedEnd(region), address, permissions, 0};
+    return {region.begin + region.alignmentLead, region.direct != nullptr ? inPlaceEnd(region) : servedEnd(region), address + region.alignmentLead, permissions, 0};
 }
 
 std::uint64_t GuestBufferMemory::servedEnd(const Region& region) {
@@ -10386,7 +10581,7 @@ std::optional<GuestBufferMemory::CachedTable> GuestBufferMemory::CachedAddressTa
     std::vector<ShaderRecompiler::BdaAbi::Range> own;
     own.reserve(regions.size());
     for (const auto& region : regions) own.push_back(addressRange(region));
-    auto key = AddressTableKey(writes, own);
+    auto key = AddressTableKey(writes, own, addressStores);
     for (auto at = writes.begin() + static_cast<std::ptrdiff_t>(addressStores ? declaredWrites : writes.size()); at != writes.end(); ++at) {
         const auto* region = owner(at->first, at->second);
         if (region != nullptr && region->mirror != nullptr && region->mirror->resident != nullptr) key.insert(key.end(), {at->first, region->mirror->resident->BoundBytes()});
