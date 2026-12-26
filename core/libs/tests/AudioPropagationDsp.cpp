@@ -50,9 +50,33 @@ void TestFeedbackStateAcrossSplitBlocks() {
     RequireSameFilter(split, uninterrupted);
 }
 
+void TestCascadeFeedforwardStateAcrossSplitBlocks() {
+    using namespace AudioPropagation::Dsp;
+    PathFilter uninterrupted{};
+    uninterrupted.stages[0] = {0.75f, 0.125f, -0.0625f, 0.25f, -0.125f};
+    uninterrupted.stages[1] = {0.5f, -0.25f, 0.125f, 0.125f, 0.0f};
+    uninterrupted.stages[2] = {0.875f, 0.0625f, 0.03125f, -0.25f, 0.0625f};
+
+    PathFilter split = uninterrupted;
+    std::array<float, 8> expected{1.0f, -0.5f, 0.25f, 0.0f, 0.75f, -1.0f, 0.125f, 0.5f};
+    std::array<float, 8> actual = expected;
+    applyPathFilter(uninterrupted, expected.data(), static_cast<std::uint32_t>(expected.size()));
+    applyPathFilter(split, actual.data(), 2);
+    applyPathFilter(split, actual.data() + 2, 1);
+    applyPathFilter(split, actual.data() + 3, 1);
+    applyPathFilter(split, actual.data() + 4, 4);
+
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        Require(std::isfinite(expected[index]), "cascade output stays finite");
+        Require(actual[index] == expected[index], "split cascade output matches uninterrupted output");
+    }
+    RequireSameFilter(split, uninterrupted);
+}
+
 }
 
 int main() {
     TestFeedbackStateAcrossSplitBlocks();
+    TestCascadeFeedforwardStateAcrossSplitBlocks();
     return 0;
 }
