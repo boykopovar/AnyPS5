@@ -76,12 +76,16 @@ constexpr std::uint32_t MarkerColorSet = 0x6875000fu;
 constexpr std::uint32_t HeaderCountMask = 0x3fffu;
 constexpr std::uint32_t PrepareFlip = 0x68750777u;
 constexpr std::uint32_t PrepareFlipLabel = 0x68750778u;
+constexpr std::uint32_t PrepareFlipInterrupt = 0x68750780u;
+constexpr std::uint32_t PrepareFlipLabelInterrupt = 0x68750781u;
 constexpr std::uint32_t WriteDataToMemory = 0x500u;
 constexpr std::uint32_t WaitMemoryEqual = 0x13u;
 constexpr std::uint32_t MaxCommandBufferBytes = 0x3ffffc;
 constexpr std::int16_t EvfiltGraphicsCore = -14;
 
 constexpr int GNM_ERROR_SUBMISSION_FAILED_INVALID_ARGUMENT = static_cast<int>(0x80d11000u);
+constexpr int GNM_ERROR_FLIP_REQUEST_FAILED = static_cast<int>(0x8029000au);
+constexpr int GNM_ERROR_FLIP_RESERVATION_INVALID = static_cast<int>(0x80d11080u);
 constexpr int ComputeQueueInvalidPipe = static_cast<int>(0x80d17000u);
 constexpr int GNM_ERROR_VALIDATION_NOT_ENABLED = static_cast<int>(0x80d13fffu);
 constexpr int GNM_ERROR_CAPTURE_RAZOR_NOT_LOADED = static_cast<int>(0x80d15001u);
@@ -447,9 +451,13 @@ void PatchFlip(std::uint32_t* reserve, std::uint32_t handle, std::uint32_t index
     const std::uint32_t labelLow = reserve[2];
     const std::uint32_t labelHigh = reserve[3];
     const std::uint32_t labelValue = reserve[4];
-    if (kind != PrepareFlip && kind != PrepareFlipLabel) NotImplemented_nid_no_patch("sceGnmSubmitAndFlipCommandBuffers with an interrupt flip reservation");
-    const auto bufferLabel = BufferLabel(handle, index);
-    auto* at = Emit(reserve, OpWriteData, {WriteDataToMemory, static_cast<std::uint32_t>(bufferLabel), static_cast<std::uint32_t>(bufferLabel >> 32), 1});
+    if (kind != PrepareFlip && kind != PrepareFlipLabel && kind != PrepareFlipInterrupt && kind != PrepareFlipLabelInterrupt)
+        NotImplemented_nid_no_patch("sceGnmSubmitAndFlipCommandBuffers with an unknown flip reservation kind");
+    auto* at = reserve;
+    if (static_cast<std::int32_t>(index) >= 0) {
+        const auto bufferLabel = BufferLabel(handle, index);
+        at = Emit(at, OpWriteData, {WriteDataToMemory, static_cast<std::uint32_t>(bufferLabel), static_cast<std::uint32_t>(bufferLabel >> 32), 1});
+    }
     const auto argument = static_cast<std::uint64_t>(flipArg);
     *at++ = AgcDriver::FlipPacketHeader;
     *at++ = handle;
@@ -457,7 +465,7 @@ void PatchFlip(std::uint32_t* reserve, std::uint32_t handle, std::uint32_t index
     *at++ = flipMode;
     *at++ = static_cast<std::uint32_t>(argument);
     *at++ = static_cast<std::uint32_t>(argument >> 32);
-    if (kind == PrepareFlipLabel) at = Emit(at, OpWriteData, {WriteDataToMemory, labelLow & ~3u, labelHigh, labelValue});
+    if (kind == PrepareFlipLabel || kind == PrepareFlipLabelInterrupt) at = Emit(at, OpWriteData, {WriteDataToMemory, labelLow & ~3u, labelHigh, labelValue});
     Nop(at, static_cast<std::uint32_t>(reserve + FlipReserveWords - at) - 1);
 }
 
@@ -712,8 +720,15 @@ int APS5_VABI sceGnmSubmitAndFlipCommandBuffers(std::uint32_t count, std::uint32
     if (count == 0) return GNM_ERROR_SUBMISSION_FAILED_INVALID_ARGUMENT;
     if (const int error = CheckSubmission(count, dcbs, dcbBytes, ccbs, ccbBytes)) return error;
     if (dcbBytes[count - 1] < FlipReserveWords * 4) throw std::runtime_error("GnmDriver: the last command buffer has no room for a flip reservation");
+    std::uint32_t* reserve = dcbs[count - 1] + dcbBytes[count - 1] / 4 - FlipReserveWords;
+    if (reserve[0] != PrepareFlipHeader) throw std::runtime_error("GnmDriver: the command buffer does not end with a flip reservation");
+    const std::uint32_t kind = reserve[1];
+    if (kind != PrepareFlip && kind != PrepareFlipLabel && kind != PrepareFlipInterrupt && kind != PrepareFlipLabelInterrupt)
+        return GNM_ERROR_FLIP_RESERVATION_INVALID;
+    if (!VideoOutBufferRegistered_nid_postfix(static_cast<int>(handle), static_cast<int>(index))) return GNM_ERROR_FLIP_REQUEST_FAILED;
+    if (kind == PrepareFlipInterrupt || kind == PrepareFlipLabelInterrupt) NotImplemented_nid_no_patch("sceGnmSubmitAndFlipCommandBuffers with an interrupt flip reservation kind");
     std::lock_guard lock(g_submitMutex);
-    PatchFlip(dcbs[count - 1] + dcbBytes[count - 1] / 4 - FlipReserveWords, handle, index, flipMode, flipArg);
+    PatchFlip(reserve, handle, index, flipMode, flipArg);
     SubmitLocked(count, dcbs, dcbBytes, ccbs, ccbBytes);
     return 0;
 }

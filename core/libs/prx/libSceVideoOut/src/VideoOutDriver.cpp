@@ -37,6 +37,7 @@
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
+#include "prx/libSceVideoOut/include/Buffer.hpp"
 #include "prx/libSceVideoOut/include/Output.hpp"
 #include "prx/libSceVideoOut/include/Telemetry.hpp"
 #if APS5_ENABLE_TIMING_LOG
@@ -476,9 +477,28 @@ void FlipRequest::Fail(std::exception_ptr error) noexcept {
     queue->changed.NotifyAll();
 }
 
+namespace {
+
+std::atomic<VideoOutDriver*> RunningDriver{nullptr};
+
+}
+
 VideoOutDriver& VideoOutDriver::Get() {
     static VideoOutDriver instance;
+    RunningDriver.store(&instance, std::memory_order_release);
     return instance;
+}
+
+bool VideoOutBufferRegistered_nid_postfix(int handle, int index) {
+    auto* driver = RunningDriver.load(std::memory_order_acquire);
+    if (!driver) return false;
+    const auto config = driver->FindConfig(handle);
+    if (!config) return false;
+    std::lock_guard lock(config->mutex);
+    if (config->Closed()) return false;
+    if (index == VIDEO_OUT_BUFFER_INDEX_BLACK || index == VIDEO_OUT_BUFFER_INDEX_BLANK) return true;
+    if (index < 0 || index >= VIDEO_OUT_BUFFER_NUM_MAX) return false;
+    return config->buffers[index].Occupied();
 }
 
 VideoOutDriver::VideoOutDriver() {
@@ -664,6 +684,12 @@ bool VideoOutDriver::close(int handle) {
     }
     notifyFlipRoom(*flipQueue);
     return true;
+}
+
+std::shared_ptr<VideoOutConfig> VideoOutDriver::FindConfig(int handle) {
+    std::lock_guard lock(mutex);
+    if (handle <= 0 || handle >= VIDEO_OUT_NUM_MAX) return nullptr;
+    return contexts[handle];
 }
 
 std::shared_ptr<VideoOutConfig> VideoOutDriver::GetConfig(int handle) {

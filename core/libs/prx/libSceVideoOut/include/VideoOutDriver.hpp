@@ -282,6 +282,7 @@ public:
     int Open(int busType);
     bool Close(int handle);
     std::shared_ptr<VideoOutConfig> GetConfig(int handle);
+    std::shared_ptr<VideoOutConfig> FindConfig(int handle);
     bool IsOpen(int handle);
     bool HasConfig(int handle);
     int GetBusType(int handle);
