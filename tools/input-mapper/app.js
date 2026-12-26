@@ -1,7 +1,7 @@
 import {actions, actionsForInput, asciiTrim, canonicalValue, chordButtons, defaults, groups, inputFilename, inputTitleId, mouseValues, typesForAction, wheelValues} from './mapping.js';
 import {exportableKeys} from './keys.js';
 import {captureKey} from './capture.js';
-import {axisDestinations, controllerDestinations, mouseStickTargets, parseIni, sdlControllerAxes, sdlControllerButtons, serialize, settings as settingDefinitions, validate, validateSettings} from './validation.js';
+import {axisDestinations, controllerDestinations, controllerSlots, mouseStickTargets, parseIni, sdlControllerAxes, sdlControllerButtons, serialize, settings as settingDefinitions, validate, validateSettings} from './validation.js';
 import {diagnostic, initialLocale, locales, translate} from './i18n.js';
 import {createDropdown} from './dropdown.js';
 
@@ -10,6 +10,9 @@ let entries = [];
 let settings = [];
 let controllerRemaps = [];
 let axisRemaps = [];
+const controllerScopes = ['', ...controllerSlots];
+const scopedSource = (scope, source) => scope ? `${scope}:${source}` : source;
+const controllerButtonSources = controllerScopes.flatMap(scope => sdlControllerButtons.map(button => scopedSource(scope, button)));
 const configurationText = () => serialize(entries, settings, controllerRemaps, axisRemaps);
 const settingValue = name => settings.find(setting => setting.name === name)?.value ?? '';
 const controllerRemapValue = button => controllerRemaps.find(remap => remap.button === button)?.destination ?? '';
@@ -17,8 +20,8 @@ const axisRemapValue = axis => axisRemaps.find(remap => remap.axis === axis)?.de
 const mappingSnapshot = () => JSON.stringify([
     actions.flatMap(action => entries.filter(entry => entry.action === action)),
     settingDefinitions.map(({name}) => settingValue(name)),
-    sdlControllerButtons.map(controllerRemapValue),
-    sdlControllerAxes.map(axisRemapValue)
+    controllerButtonSources.map(controllerRemapValue),
+    controllerScopes.flatMap(scope => sdlControllerAxes.map(axis => axisRemapValue(scopedSource(scope, axis))))
 ]);
 const snapshot = () => ({
     mapping: mappingSnapshot(),
@@ -159,8 +162,12 @@ function readDraft() {
         if (!Array.isArray(draft.settings) || !draft.settings.every(item => item && settingNames.has(item.name) &&
             typeof item.value === 'string') || new Set(draft.settings.map(({name}) => name)).size !== draft.settings.length) return;
         if (!Array.isArray(draft.controllerRemaps) || !draft.controllerRemaps.every(item => item &&
-            sdlControllerButtons.includes(item.button) && controllerDestinations.includes(item.destination)) ||
+            controllerButtonSources.includes(item.button) && controllerDestinations.includes(item.destination)) ||
             new Set(draft.controllerRemaps.map(({button}) => button)).size !== draft.controllerRemaps.length) return;
+        if (draft.axisRemaps === undefined) draft.axisRemaps = [];
+        if (!Array.isArray(draft.axisRemaps) || !draft.axisRemaps.every(item => item &&
+            sdlControllerAxes.includes(item.axis) && axisDestinations(item.axis).includes(item.destination)) ||
+            new Set(draft.axisRemaps.map(({axis}) => axis)).size !== draft.axisRemaps.length) return;
         return {draft, raw};
     } catch {}
 }
@@ -172,7 +179,7 @@ function storeDraft() {
     const titleDirty = titleId !== savedConfiguration.titleId;
     try {
         if (mappingDirty || titleDirty) {
-            const raw = JSON.stringify({version: 1, titleId, entries, settings, controllerRemaps, mappingDirty, titleDirty});
+            const raw = JSON.stringify({version: 1, titleId, entries, settings, controllerRemaps, axisRemaps, mappingDirty, titleDirty});
             if (raw !== storedDraft && raw.length <= maximumDraftLength) {
                 sessionStorage.setItem(recoveryKey, raw);
                 storedDraft = raw;
@@ -193,6 +200,7 @@ function resolveDraft(restore) {
         entries = draft.entries.map(({action, type, value, mode}) => ({action, type, value, ...(mode ? {mode} : {})}));
         settings = draft.settings.map(({name, value}) => ({name, value}));
         controllerRemaps = draft.controllerRemaps.map(({button, destination}) => ({button, destination}));
+        axisRemaps = draft.axisRemaps.map(({axis, destination}) => ({axis, destination}));
         byId('profile-title-id').value = draft.titleId;
         savedConfiguration = {
             mapping: draft.mappingDirty ? undefined : mappingSnapshot(),
@@ -383,14 +391,15 @@ function remapRow(name, destinations, current, assign) {
 }
 
 function renderControllerRemaps() {
-    byId('controller-remaps').replaceChildren(...sdlControllerButtons.map(button =>
+    const scope = byId('controller-remap-scope').value;
+    byId('controller-remaps').replaceChildren(...sdlControllerButtons.map(button => scopedSource(scope, button)).map(button =>
         remapRow(`SDLButton:${button}`, controllerDestinations, controllerRemapValue(button), destination => {
             const remap = controllerRemaps.find(item => item.button === button);
             if (!destination) controllerRemaps = controllerRemaps.filter(item => item.button !== button);
             else if (remap) remap.destination = destination;
             else controllerRemaps.push({button, destination});
         })));
-    byId('axis-remaps').replaceChildren(...sdlControllerAxes.map(axis =>
+    byId('axis-remaps').replaceChildren(...sdlControllerAxes.map(axis => scopedSource(scope, axis)).map(axis =>
         remapRow(`SDLAxis:${axis}`, axisDestinations(axis), axisRemapValue(axis), destination => {
             const remap = axisRemaps.find(item => item.axis === axis);
             if (!destination) axisRemaps = axisRemaps.filter(item => item.axis !== axis);
@@ -727,6 +736,7 @@ for (const link of document.querySelectorAll('[data-view]')) {
     });
 }
 byId('back-controls').addEventListener('click', () => showView('controls'));
+byId('controller-remap-scope').addEventListener('change', renderControllerRemaps);
 function restoreView() {
     const view = location.hash.slice(1);
     if (['controls', 'configuration', 'help'].includes(view)) showView(view, false, false);
