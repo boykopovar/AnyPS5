@@ -206,10 +206,10 @@ def phase_per_present(summary, name):
 
 
 def has_event_loss(summary):
-    threads = summary.get("trace_dropped_threads", {})
+    threads = summary.get("trace_dropped_threads", {}).values()
     unbound = summary.get("owned_draw_counts", {}).get("OwnedDraw.unbound", 0)
-    return summary["trace_dropped"] and ((not threads and not unbound) or
-                                         any(thread.get("events_lost", 0) for thread in threads.values()))
+    explained = unbound or any(thread.get("totals_full", False) for thread in threads)
+    return summary["trace_dropped"] and (not explained or any(thread.get("events_lost", 0) for thread in threads))
 
 
 def compare(baseline, candidate):

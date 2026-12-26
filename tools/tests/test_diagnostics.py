@@ -336,6 +336,7 @@ class DiagnosticsTests(unittest.TestCase):
                               (unbound, False),
                               (dict(unbound, interval_start_s=0, interval_end_s=1), False),
                               ({}, True),
+                              ({"trace_dropped_threads": {"worker": {}}}, True),
                               ({"trace_dropped_threads": {"gpu": {"totals_full": True, "events_lost": 3}}}, True)):
             with self.subTest(details=details):
                 path.write_text(json.dumps(dict(SUMMARY, trace_dropped=True, **details)), encoding="utf-8")
