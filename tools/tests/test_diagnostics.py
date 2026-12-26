@@ -1,3 +1,4 @@
+import errno
 import gzip
 import json
 import os
@@ -203,6 +204,27 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(scanned["performance"]["frames"], single["performance"]["frames"])
         if self.trace.exists():
             self.assertIsNone(scanned["metadata"]["summary"])
+
+    def test_trace_summary_overlong_alternate(self):
+        import diagnostics
+        plain = self.trace.with_suffix("")
+        plain.write_bytes(gzip.decompress(self.trace.read_bytes()))
+        self.trace.unlink()
+        (self.folder / "aps5-summary.jsonl").write_text(json.dumps(SUMMARY), encoding="utf8")
+        exists = Path.exists
+
+        def check(path):
+            if path == self.trace:
+                raise OSError(errno.ENAMETOOLONG, "File name too long", str(path))
+            return exists(path)
+
+        for source in (plain, self.folder):
+            with self.subTest(source=source), mock.patch.object(Path, "exists", check):
+                result = engine.analyze_capture(source, diagnostics.arguments(["analyze", str(source)]))
+                self.assertEqual(result["status"], "complete", result["errors"])
+                trace = next(item for item in result["artifacts"] if item["kind"] == "trace")
+                self.assertEqual(trace["metadata"]["summary"], SUMMARY)
+                self.assertEqual(trace["performance"]["frames"], 3)
 
     def test_case_insensitive_capture_extensions(self):
         capture_dir = self.folder / "upper"
