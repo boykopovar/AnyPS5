@@ -52,12 +52,12 @@ struct FloatRect {
 
     void inflateX(float dx) {
         m_location.m_x -= dx;
-        m_size.m_width += dx + dx;
+        m_size.m_width = m_size.m_width + dx + dx;
     }
 
     void inflateY(float dy) {
         m_location.m_y -= dy;
-        m_size.m_height += dy + dy;
+        m_size.m_height = m_size.m_height + dy + dy;
     }
 };
 
