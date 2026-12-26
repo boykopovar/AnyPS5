@@ -84,18 +84,17 @@ bool DrawFaultTokens() {
 void noteDrawFaultToken(const Context& context, Recorder& recorder, VkCommandBuffer commands, std::span<const CompiledShader> shaders, const Pm4::DrawParameters& draw, std::uint32_t stage, const Pm4::DrawParameters::IndirectDraw* args) {
     try {
         if (!DrawFaultTokens()) return;
-        const auto queue = GuestMemory::GpuLockThreadTag();
+        const auto queue = GuestMemory::CurrentPacket().queue;
         if (queue != 0) return;
         const auto faultToken = AgcDriver::FaultTokenRing::Instance().Claim();
         if (faultToken == 0) return;
         AgcDriver::FaultTokenEntry entry;
         entry.submitSerial = recorder.OpenSerial();
-        entry.programAddress = 0;
-        std::uint64_t variant = 0;
         for (const auto& shader : shaders) {
-            if (shader.program != nullptr && (variant == 0 || shader.stage == ShaderRecompiler::ShaderStage::Fragment)) variant = shader.program->variantId;
+            if (shader.program == nullptr || (entry.variantId != 0 && shader.stage != ShaderRecompiler::ShaderStage::Fragment)) continue;
+            entry.variantId = shader.program->variantId;
+            entry.programAddress = shader.codeAddress;
         }
-        entry.variantId = variant;
         entry.stage = stage;
         entry.queue = queue;
         entry.recorderId = recorder.Id();
