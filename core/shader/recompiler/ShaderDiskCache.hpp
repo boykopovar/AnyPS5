@@ -21,6 +21,7 @@ namespace ShaderRecompiler::ShaderDiskCache {
 
 inline constexpr std::uint32_t FormatVersion = 129;
 inline constexpr std::uint32_t EntryLayoutVersion = 2;
+inline constexpr std::size_t EntryHeaderBytes = 80;
 inline constexpr std::size_t MaxCachedSpirvWords = 16u * 1024u * 1024u;
 
 enum class LoadStatus {
