@@ -42,6 +42,19 @@ class TimelinePreviewTests(unittest.TestCase):
         self.assertEqual([list(map(int, line.split())) for line in compiled.splitlines()[1:]],
                          [[event["at_ms"], event["hold_ms"], event["buttons"]] for event in result["events"]])
 
+    def test_start_delay_offsets_preview_once_and_preserves_repeat_period(self):
+        result = preview_pad_timeline.preview(DOCUMENT, repeat=2, gap_ms=20, start_delay_ms=500)
+        self.assertEqual([event["at_ms"] for event in result["events"]], [510, 550, 590, 630])
+        self.assertEqual(result["duration_ms"], 640)
+        with tempfile.TemporaryDirectory() as directory:
+            timeline = Path(directory) / "timeline.json"
+            timeline.write_text(json.dumps(DOCUMENT), encoding="utf-8")
+            cli = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), "--repeat", "2",
+                                  "--gap-ms", "20", "--start-delay-ms", "500", "--json"],
+                                 capture_output=True, text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            self.assertEqual(json.loads(cli.stdout), result)
+
     def test_stick_positions_are_previewed(self):
         document = {"version": 1, "events": [{"at_ms": 0, "hold_ms": 300, "buttons": [], "left_stick": [255, 128]},
                                              {"at_ms": 400, "hold_ms": 100, "buttons": ["cross"]}]}

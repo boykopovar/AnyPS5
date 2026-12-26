@@ -29,6 +29,14 @@ class TimelineTests(unittest.TestCase):
         text = pad_timeline.compile_timeline(self.document, 42, 2, 300)
         self.assertEqual(text, "APS5_PAD_TIMELINE 1 42 4\n200 100 18432\n500 200 64\n1200 100 18432\n1500 200 64\n")
 
+    def test_start_delay_offsets_every_repetition_without_changing_the_period(self):
+        document = {"version": 1, "events": [
+            {"at_ms": 10, "hold_ms": 25, "buttons": ["cross"]},
+            {"at_ms": 50, "hold_ms": 10, "buttons": ["release"]},
+        ]}
+        self.assertEqual(pad_timeline.compile_timeline(document, 42, 2, 20, 500),
+                         "APS5_PAD_TIMELINE 1 42 4\n510 25 16384\n550 10 0\n590 25 16384\n630 10 0\n")
+
     def test_touchpad_half_names_keep_their_command_bits(self):
         self.document["events"][0]["buttons"] = ["cross", "touch-left", "touch-right"]
         self.assertIn("200 100 6307840", pad_timeline.compile_timeline(self.document, 1))
@@ -152,6 +160,9 @@ class TimelineTests(unittest.TestCase):
         for repeat, gap in [(0, 0), (4097, 0), (True, 0), (1, -1), (4096, 3600000)]:
             with self.assertRaises(ValueError):
                 pad_timeline.compile_timeline(self.document, 1, repeat, gap)
+        for delay in (-1, 3600001, True):
+            with self.assertRaises(ValueError):
+                pad_timeline.compile_timeline(self.document, 1, start_delay_ms=delay)
 
     def test_repeated_event_count_at_capacity(self):
         rows = pad_timeline.compile_timeline(self.document, 42, 2048, 0).splitlines()
@@ -190,6 +201,21 @@ class TimelineTests(unittest.TestCase):
             "APS5_PAD_TIMELINE 1 42 2\n0 5000 16384\n3595000 5000 16384\n")
         with self.assertRaisesRegex(ValueError, "largest legal repeat is 1"):
             pad_timeline.compile_timeline(document, 42, 2, 3590001)
+
+    def test_cli_rejects_start_delay_that_pushes_timeline_past_one_hour(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timeline, output = root / "sequence.json", root / "command"
+            timeline.write_text(json.dumps({"version": 1, "events": [
+                {"at_ms": 3599501, "hold_ms": 100, "buttons": ["cross"]},
+            ]}), encoding="utf-8")
+            original = b"777 0 100\n"
+            output.write_bytes(original)
+            result = self.run_cli(timeline, output, "--start-delay-ms", "500")
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("largest legal repeat is 0", result.stderr)
+            self.assertNotIn("Queued", result.stdout)
+            self.assertEqual(output.read_bytes(), original)
 
     def test_sequence_bounds(self):
         for sequence in [0, -1, True, 2**64]:
