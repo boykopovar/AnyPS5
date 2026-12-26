@@ -49,7 +49,7 @@ static_assert(sizeof(VkStencilOpState) == 28, "VkStencilOpState changed: update 
 static_assert(sizeof(VkVertexInputBindingDescription) == 12, "VkVertexInputBindingDescription changed: update the recipe codec");
 static_assert(sizeof(VkVertexInputAttributeDescription) == 16, "VkVertexInputAttributeDescription changed: update the recipe codec");
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
-static_assert(sizeof(State) == 1072, "State changed: update CanonicalPipelineState and the recipe codec");
+static_assert(sizeof(State) == 1080, "State changed: update CanonicalPipelineState and the recipe codec");
 static_assert(sizeof(ShaderStages) == 172, "ShaderStages changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfiguration changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update the recipe codec");
@@ -387,6 +387,7 @@ void encodeRecipe(Writer& writer, const GraphicsPipelineRecipe& recipe) {
     writer.Raws(std::span<const std::uint32_t>(recipe.fragmentLayoutKey));
     writer.Bool(recipe.splitSets);
     encodeState(writer, recipe.state);
+    if (!recipe.state.countsSamples) writer.Bool(false);
 }
 
 bool decodeRecipe(Reader& reader, GraphicsPipelineRecipe& recipe) {
@@ -417,6 +418,10 @@ bool decodeRecipe(Reader& reader, GraphicsPipelineRecipe& recipe) {
     reader.Raws(recipe.fragmentLayoutKey, 4096u);
     recipe.splitSets = reader.Bool();
     decodeState(reader, recipe.state);
+    if (reader.Ok() && !reader.Done()) {
+        if (reader.Bool()) return false;
+        recipe.state.countsSamples = false;
+    }
     return reader.Done();
 }
 
@@ -1705,6 +1710,7 @@ State CanonicalPipelineState(const State& state) {
     canonical.depthAnchorSamples = state.depthAnchorSamples;
     canonical.quadSampleMask = state.quadSampleMask;
     canonical.pixelEarlyZ = state.pixelEarlyZ;
+    canonical.countsSamples = state.countsSamples;
     canonical.depthRemap.mode = state.depthRemap.mode;
     canonical.vertexPoints = state.vertexPoints;
     canonical.pointSize = state.pointSize;
@@ -1734,6 +1740,7 @@ GraphicsPipelineRecipe MakeGraphicsPipelineRecipe(const State& state, const Vert
     recipe.fragmentLayoutKey.assign(resources.fragmentKey.begin(), resources.fragmentKey.end());
     recipe.splitSets = resources.split;
     recipe.state = CanonicalPipelineState(state);
+    recipe.state.countsSamples = state.countsSamples || !ShadersCountSamples(shaders);
     return recipe;
 }
 
