@@ -21,12 +21,13 @@ void LogComputePipelineBuildStart(const ShaderRecompiler::RecompileResult& shade
 // the batch completes, so a recorded draw keeps the object (Recorder::Keep) like its pipeline.
 class Framebuffer {
 public:
-    Framebuffer(const Context& context, VkRenderPass renderPass, std::span<const VkImageView> targets, VkExtent2D extent, std::uint32_t layers = 1);
+    Framebuffer(const Context& context, VkRenderPass renderPass, std::span<const VkImageView> targets, VkExtent2D extent, std::uint32_t layers = 1, std::uint64_t depthReleases = 0);
     ~Framebuffer();
     Framebuffer(const Framebuffer&) = delete;
     Framebuffer& operator=(const Framebuffer&) = delete;
     VkFramebuffer Handle() const { return framebuffer; }
     std::span<const VkImageView> Views() const { return views; }
+    std::uint64_t DepthReleases() const { return depthReleases; }
     // Forgets the handle without destroying it (the device it belongs to is already gone).
     void Abandon() noexcept;
 
@@ -34,6 +35,7 @@ private:
     Context context;
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
     std::vector<VkImageView> views;
+    std::uint64_t depthReleases;
 };
 
 // The shader modules, layout, render pass and VkPipeline of one draw configuration. Viewport,
@@ -93,7 +95,6 @@ private:
         std::vector<bool> owned;
         VkExtent2D extent;
         std::uint32_t layers = 1;
-        std::uint64_t depthReleases = 0;
         std::shared_ptr<Framebuffer> framebuffer;
     };
     void release() noexcept;
