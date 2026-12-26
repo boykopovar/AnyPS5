@@ -299,6 +299,7 @@ std::string TableVramLine(std::uint32_t entries, const char* outcome, std::uint6
 std::uint64_t SampledTexturesCleared();
 std::uint64_t SampledSnapshotsDigested();
 std::uint64_t SampledTexturesImported();
+std::uint64_t SampledSnapshotBytes();
 std::uint64_t SampledLookupKeyScans();
 std::uint64_t SampledLookupKeyProofs();
 
@@ -736,6 +737,7 @@ private:
         std::shared_ptr<StorageTexture> source;
         DccKeys entryKeys = DccKeys::Uncompressed;
         std::uint64_t entryGeneration = 0;
+        std::uint64_t entryBytes = 0;
     };
     std::vector<ImageRecord> imageRecords;
     struct PreviousSampled {

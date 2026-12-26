@@ -20835,7 +20835,41 @@ bool sampledImportPiecesTests(const Device& device, Recorder& recorder) {
         Require(read.has_value() && read->kind == Recorder::ReadKind::StorageUpload, "a sampled array copied from imports does not hold its guest range as read until the copy runs");
         recorder.Keep(resources);
     }
-    std::cout << "sampled import pieces: gapped fallback, consecutive scratch reuse, boundary texels, repeated writes and pending import reads passed\n";
+    recorder.Sync();
+    ClearCachedTextures(context.device);
+    {
+        constexpr std::uint32_t viewedValue = 200;
+        constexpr std::uint32_t otherValue = 40;
+        const std::array<std::uint32_t, 8> words{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>(address >> 40u) | (56u << 20u) | (((width - 1u) & 3u) << 30u), ((width - 1u) >> 2u) | ((height - 1u) << 14u), 0x90011facu, 0u, 1u << 4u, 0u, 0u};
+        const auto resource = DecodeTextureResource(words);
+        const auto viewed = BaseLevelGuestBytes(resource);
+        const auto surface = DescribeSurface(resource).guestBytes;
+        Require(viewed.has_value() && *viewed < unit && surface <= bytes, "the base level import fixture does not store level 1 before level 0");
+        const auto* imported = ExistingHostImportFor(context, address, unit);
+        Require(imported != nullptr, "the base level import fixture lost its first import");
+        const auto commands = recorder.Commands();
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, imported->buffer, HostImportOffset(*imported, address), *viewed, viewedValue * 0x01010101u);
+        context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, imported->buffer, HostImportOffset(*imported, address + *viewed), unit - *viewed, otherValue * 0x01010101u);
+        recorder.NotePendingWrite(address, unit);
+        static_cast<void>(AgcDriver::GuestMemory::MarkPossiblyWritten(address, unit));
+        const auto before = SampledTexturesImported();
+        const auto texture = CachedSampledTexture(context, words);
+        Require(texture != nullptr && SampledTexturesImported() == before + 1, "a texture viewed from level 1 behind an open import write was not uploaded on the GPU");
+        const auto read = recorder.DescribePendingRead(address, *viewed);
+        Require(read.has_value() && read->kind == Recorder::ReadKind::StorageUpload, "a texture viewed from level 1 does not hold that level as read until the copy runs");
+        Require(!recorder.DescribePendingRead(address + *viewed, surface - *viewed).has_value(), "a texture viewed from level 1 reads the guest bytes of level 0");
+        SampleProgram plain(context, recorder);
+        expectRed(plain.Red(texture->View(), texture->Layout(), 0), viewedValue / 255.0f, "a texture viewed from level 1 was not uploaded from that level");
+        auto wholeWords = words;
+        wholeWords[3] &= ~(0xfu << 12u);
+        const auto whole = CachedSampledTexture(context, wholeWords);
+        Require(whole != nullptr && whole != texture, "a view from level 0 shares the texture of the view from level 1");
+        expectRed(plain.Red(whole->View(), whole->Layout(), 0), otherValue / 255.0f, "a view from level 0 after one from level 1 does not hold the GPU's write of level 0");
+        const auto again = CachedSampledTexture(context, words);
+        expectRed(plain.Red(again->View(), again->Layout(), 0), viewedValue / 255.0f, "a view from level 1 after one from level 0 does not hold level 1");
+    }
+    std::cout << "sampled import pieces: gapped fallback, consecutive scratch reuse, boundary texels, repeated writes, pending import reads and base level reads passed\n";
     return true;
 }
 

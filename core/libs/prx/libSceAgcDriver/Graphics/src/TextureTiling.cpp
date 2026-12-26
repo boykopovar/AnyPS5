@@ -8,6 +8,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <span>
 #include <stdexcept>
@@ -872,6 +873,16 @@ std::uint64_t SurfaceGuestBytes(const GuestTextureResource& descriptor) {
     return RuntimeSwitches::Set(RuntimeSwitch::NoSizeOnlySurfaceBytes) ? DescribeSurface(descriptor).guestBytes : DescribeSurfaceGuestBytes(descriptor);
 }
 
+static std::optional<std::uint64_t> endOfLevelsFrom(std::span<const TileMipLayout> mips, std::uint32_t first, std::uint64_t guestBytes) {
+    std::uint64_t end = 0;
+    for (std::size_t level = first; level < mips.size(); ++level) end = std::max(end, mips[level].tiledOffset + mips[level].tiledSize);
+    for (std::uint32_t level = 0; level < first; ++level) {
+        if (mips[level].tail || mips[level].tiledOffset < end) return std::nullopt;
+    }
+    if (end == 0u || end >= guestBytes) return std::nullopt;
+    return end;
+}
+
 std::optional<MinLodResidency> MinLodResidentLevels(const GuestTextureResource& descriptor) {
     if (descriptor.baseLevel != 0u || descriptor.dccAddress != 0u || descriptor.samples != 1u || descriptor.gcnPitch != 0u) return std::nullopt;
     if (descriptor.dimension != TextureDimension::k2D && descriptor.dimension != TextureDimension::k2DArray) return std::nullopt;
@@ -879,13 +890,29 @@ std::optional<MinLodResidency> MinLodResidentLevels(const GuestTextureResource& 
     if (clamp == 0u) return std::nullopt;
     const auto geometry = DescribeSurface(descriptor);
     if (geometry.thick || geometry.levelMajor || geometry.layers != 1u || clamp >= geometry.mips.size()) return std::nullopt;
-    std::uint64_t resident = 0;
-    for (std::size_t level = clamp; level < geometry.mips.size(); ++level) resident = std::max(resident, geometry.mips[level].tiledOffset + geometry.mips[level].tiledSize);
-    for (std::uint32_t level = 0; level < clamp; ++level) {
-        if (geometry.mips[level].tail || geometry.mips[level].tiledOffset < resident) return std::nullopt;
-    }
-    if (resident == 0u || resident >= geometry.guestBytes) return std::nullopt;
-    return MinLodResidency{clamp, resident};
+    const auto resident = endOfLevelsFrom(geometry.mips, clamp, geometry.guestBytes);
+    if (!resident.has_value()) return std::nullopt;
+    return MinLodResidency{clamp, *resident};
+}
+
+bool BaseLevelTrimEnabled() {
+    static const bool enabled = std::getenv("APS5_NO_BASE_LEVEL_TRIM") == nullptr;
+    return enabled;
+}
+
+std::optional<std::uint64_t> BaseLevelGuestBytes(const GuestTextureResource& descriptor) {
+    if (descriptor.baseLevel == 0u || descriptor.baseLevel >= descriptor.mipCount || !BaseLevelTrimEnabled()) return std::nullopt;
+    if (descriptor.dccAddress != 0u || descriptor.samples != 1u || descriptor.gcnPitch != 0u) return std::nullopt;
+    if (descriptor.dimension != TextureDimension::k2D && (descriptor.dimension != TextureDimension::k2DArray || descriptor.depthOrLastArray != 0u)) return std::nullopt;
+    MipLayoutStorage storage;
+    const auto mips = ComputeMipLayoutInto(storage, descriptor.tileMode, descriptor.format, descriptor.width, descriptor.height, descriptor.mipCount, descriptor.linearPitch);
+    return endOfLevelsFrom(mips, descriptor.baseLevel, ComputeSurfaceSize(mips, 1u));
+}
+
+bool HoldsViewedLevels(const GuestTextureResource& descriptor, std::uint64_t surfaceBytes, std::uint64_t heldBytes) {
+    if (heldBytes == surfaceBytes || BaseLevelGuestBytes(descriptor) == heldBytes) return true;
+    const auto residency = MinLodResidentLevels(descriptor);
+    return residency.has_value() && residency->bytes == heldBytes;
 }
 
 bool LevelsFitAllocation(const GuestTextureResource& surface, std::uint32_t levels) {

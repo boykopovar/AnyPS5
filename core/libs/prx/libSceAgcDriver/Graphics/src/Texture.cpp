@@ -64,6 +64,7 @@
 #include <mutex>
 #include <map>
 #include <limits>
+#include <numeric>
 #include <exception>
 #include <functional>
 #include <optional>
@@ -681,7 +682,9 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
         for (const auto& mip : mips) AGC_LOG_DEFERRED(stdout, "  mip %ux%u tiled=0x%llx+0x%llx linear=0x%llx+0x%llx blocksPerRow=%u pitch=%u tail=%d", mip.width, mip.height, static_cast<unsigned long long>(mip.tiledOffset), static_cast<unsigned long long>(mip.tiledSize), static_cast<unsigned long long>(mip.linearOffset), static_cast<unsigned long long>(mip.linearSize), mip.blocksPerRow, mip.pitchBytes, mip.tail ? 1 : 0);
 #endif
 
-        const auto guestBytes = geometry.guestBytes;
+        const auto providedBytes = !sources.empty() ? std::accumulate(sources.begin(), sources.end(), std::uint64_t{0}, [](std::uint64_t sum, const HostImportCopy& copy) { return sum + copy.bytes; }) : staging != nullptr ? std::uint64_t{staging->Bytes().size()} : std::uint64_t{snapshot.size()};
+        const auto baseLevelBytes = clear != nullptr || depthCompare || srgbExpand || layerRows || packedSlabs.has_value() ? std::nullopt : BaseLevelGuestBytes(descriptor);
+        const auto guestBytes = baseLevelBytes.has_value() && providedBytes == *baseLevelBytes ? *baseLevelBytes : geometry.guestBytes;
         AgcDriver::LiveResourceRing::Instance().Note(descriptor.baseAddress, guestBytes, "texture");
         const auto slabBytes = geometry.layerBytes;
         const auto snapshotSize = !sources.empty() ? guestBytes : staging != nullptr ? staging->Bytes().size() : snapshot.size();
@@ -730,8 +733,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
         Require(!layerRows || (descriptor.baseArray < geometry.imageLayers && rowLayers <= context.limits.maxImageDimension2D / 2u), "a 1D array past maxImageArrayLayers whose viewed slices need more than maxImageDimension2D rows is not implemented");
         const bool ordinary2D = (descriptor.dimension == TextureDimension::k2D || descriptor.dimension == TextureDimension::k2DArray)
             && !srgbExpand && !residentSnapshot && clear == nullptr && !depthCompare && !IsRepackedTextureFormat(descriptor.format);
-        static const bool baseLevelTrim = std::getenv("APS5_NO_BASE_LEVEL_TRIM") == nullptr;
-        const auto firstLevel = ordinary2D && !baseLevelTrim ? 0u : descriptor.baseLevel;
+        const auto firstLevel = ordinary2D && !BaseLevelTrimEnabled() ? 0u : descriptor.baseLevel;
         const auto lastLevel = std::min(descriptor.lastLevel, descriptor.mipCount - 1u);
         Require(descriptor.baseLevel <= lastLevel, "a guest texture view whose base level is past its last level is not implemented");
         const auto levelCount = lastLevel - firstLevel + 1u;
