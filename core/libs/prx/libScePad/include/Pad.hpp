@@ -12,6 +12,9 @@ constexpr int PAD_ERROR_NOT_INITIALIZED = static_cast<int>(0x80920005u);
 constexpr int PAD_PORT_TYPE_STANDARD = 0;
 constexpr int PAD_PORT_TYPE_SPECIAL = 2;
 constexpr int PAD_PORT_TYPE_REMOTE = 16;
+constexpr int PAD_PORT_TYPE_VR_FIRST = 3;
+constexpr int PAD_VR_PORT_TYPE_COUNT = 2;
+constexpr std::uint32_t PAD_VR_PORT_ATTRIBUTE3 = 0x400;
 constexpr int PAD_USER_ID_SYSTEM = 0xff;
 constexpr int PAD_MAX_CONTROLLERS = 4;
 constexpr int PAD_HANDLE_BASE = 1;
@@ -19,6 +22,7 @@ constexpr int PAD_HANDLE = 1;
 constexpr int PAD_REMOTE_HANDLE = 0x10;
 constexpr int PAD_SPECIAL_HANDLE = 0x20;
 constexpr int PAD_SPECIAL_HANDLE_COUNT = 16;
+constexpr int PAD_VR_HANDLE = 0x40;
 
 constexpr int PAD_CONNECTION_TYPE_LOCAL = 0;
 constexpr int PAD_DEVICE_CLASS_STANDARD = 0;

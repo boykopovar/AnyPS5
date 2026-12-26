@@ -660,6 +660,7 @@ int APS5_VABI sceKernelGetAppInfo(int pid, void* info) {
     constexpr std::size_t StructureBytes = 0x58;
     constexpr std::size_t TitleIdOffset = 0x10;
     constexpr std::size_t TitleIdBytes = 10;
+    constexpr std::size_t Attribute3Offset = 0x4c;
     constexpr std::size_t MarkerOffset = 0x50;
     std::uint8_t record[StructureBytes]{};
     if (own) {
@@ -669,6 +670,8 @@ int APS5_VABI sceKernelGetAppInfo(int pid, void* info) {
         const std::uint32_t appId = 1;
         std::memcpy(record, &appId, sizeof(appId));
         std::memcpy(record + TitleIdOffset, field, TitleIdBytes);
+        const std::uint32_t attribute3 = GetAppAttribute3_nid_no_patch();
+        std::memcpy(record + Attribute3Offset, &attribute3, sizeof(attribute3));
     }
     const std::uint32_t marker = 0xffffffffu;
     std::memcpy(record + MarkerOffset, &marker, sizeof(marker));
