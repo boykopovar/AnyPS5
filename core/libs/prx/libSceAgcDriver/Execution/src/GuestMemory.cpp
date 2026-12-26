@@ -4959,7 +4959,7 @@ void ReadCommittedCheckedUnsynced(std::uint64_t address, std::span<std::byte> de
 #if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
     const auto copy = [](std::uint64_t source, std::span<std::byte> out) {
 #ifdef _WIN32
-        return readPages(out.data(), source, out.size());
+        return readPages(out.data(), source, out.size()) || GuestArena::GuestArenaReadSettled_nid_no_patch(source, out.data(), out.size());
 #elif defined(__APPLE__)
         mach_vm_size_t copied = 0;
         const auto result = mach_vm_read_overwrite(mach_task_self(), source, out.size(), reinterpret_cast<mach_vm_address_t>(out.data()), &copied);

@@ -138,6 +138,7 @@ void NeighboursKeepTheirBytes(std::uint64_t region) {
     std::vector<std::uint64_t> read(expected.size());
     std::uint64_t reads = 0;
     std::uint64_t wrong = 0;
+    std::uint64_t wrongChecked = 0;
     std::uint64_t passed = 0;
     for (int round = 0; round < ReadRounds; ++round) {
         Run([&](Commands& commands) { commands.Allocate(region, PoolPages); });
@@ -148,17 +149,20 @@ void NeighboursKeepTheirBytes(std::uint64_t region) {
         Beside([&] {
             for (auto block = region; block < last; block += BlockPages * Page) Run([&](Commands& commands) { commands.Release(block, BlockPages); });
         }, [&](const std::atomic<bool>& changing) {
-            while (changing) {
+            do {
                 GuestMemory::ReadCommitted(last, std::as_writable_bytes(std::span(read)));
                 if (read != expected) ++wrong;
+                GuestMemory::ReadCommittedCheckedUnsynced(last, std::as_writable_bytes(std::span(read)));
+                if (read != expected) ++wrongChecked;
                 if (GuestMemory::EqualsCommitted(last, std::as_bytes(std::span(other)))) ++passed;
                 ++reads;
-            }
+            } while (changing);
         });
         Run([&](Commands& commands) { commands.Release(last, BlockPages); });
     }
     std::printf("%llu reads beside %llu changes\n", static_cast<unsigned long long>(reads), static_cast<unsigned long long>(ReadRounds * (PoolPages / BlockPages - 1)));
-    Require(wrong == 0 && passed == 0, std::to_string(wrong) + " of " + std::to_string(reads) + " reads beside a change got other bytes, " + std::to_string(passed) + " compares passed other bytes as equal");
+    Require(reads >= ReadRounds, "only " + std::to_string(reads) + " reads in " + std::to_string(ReadRounds) + " rounds");
+    Require(wrong == 0 && wrongChecked == 0 && passed == 0, std::to_string(wrong) + " of " + std::to_string(reads) + " reads and " + std::to_string(wrongChecked) + " checked reads beside a change got other bytes, " + std::to_string(passed) + " compares passed other bytes as equal");
 }
 
 }
