@@ -150,6 +150,18 @@ def commented(repo, number):
     return sum(int(count) for count in out.split())
 
 
+def post_comment(repo, number, body):
+    try:
+        pr_labels.gh("api", "-X", "POST", f"repos/{repo}/issues/{number}/comments", "-f", f"body={body}", attempts=1)
+    except subprocess.CalledProcessError as error:
+        try:
+            if commented(repo, number):
+                return
+        except (subprocess.CalledProcessError, ValueError, KeyError, TypeError) as check_error:
+            raise ValueError(f"comment POST failed and its marker could not be checked: {check_error}") from error
+        raise
+
+
 def confirmed(repo, main, pr):
     if pr["base"] is None:
         return False
@@ -224,7 +236,7 @@ def main(argv=None):
                     write_stdout(f"would comment on #{pr['number']}\n")
                 else:
                     body = comment(pr["base"]) if args.base == "main" else comment(pr["base"], args.base)
-                    pr_labels.gh("api", "-X", "POST", f"repos/{repo}/issues/{pr['number']}/comments", "-f", f"body={body}")
+                    post_comment(repo, pr["number"], body)
                     write_stdout(f"commented on #{pr['number']}\n")
                     time.sleep(WRITE_PAUSE)
         except subprocess.CalledProcessError as error:
