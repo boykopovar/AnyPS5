@@ -10269,6 +10269,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     Require(!unsavedOutsideWatch, unsavedCause);
     auto left = newerPendingRanges(layers);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> guestWritten;
+    constexpr std::uint64_t page = GuestMemory::DigestPageBytes;
     const auto readGuest = [&](std::uint32_t layer, bool again) {
         const auto begin = layerBegin(layer);
         const auto held = std::span(original).subspan(static_cast<std::size_t>(begin - descriptor.baseAddress), static_cast<std::size_t>(layerBytes(layer)));
@@ -10277,7 +10278,14 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
         if (holdsKeyClear) return;
         GuestMemory::CollectWrittenBlocks(begin, held.size(), decidedAt, guestWritten);
         for (const auto& [from, to] : guestWritten) {
-            if (!again || std::memcmp(held.data() + (from - begin), before.data() + (from - begin), static_cast<std::size_t>(to - from)) != 0) left.emplace_back(from, to);
+            for (auto at = from; at < to;) {
+                const auto next = std::min(to, (at & ~(page - 1)) + page);
+                const auto offset = static_cast<std::size_t>(at - begin);
+                const bool edge = (at & ~(block - 1)) < begin || (at & ~(block - 1)) + block > begin + held.size();
+                const bool unchanged = again ? std::memcmp(held.data() + offset, before.data() + offset, static_cast<std::size_t>(next - at)) == 0 : cpuLeftUnchanged(layer, at, next, edge);
+                if (!unchanged) left.emplace_back(at, next);
+                at = next;
+            }
         }
     };
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
