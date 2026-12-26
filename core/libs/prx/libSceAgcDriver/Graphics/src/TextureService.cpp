@@ -544,7 +544,7 @@ void TextureService::holdBackings(const BindlessResolution& resolution, Recorder
         if (held.references++ == 0u) {
             held.bytes = backing.bytes;
             pinnedBytes += backing.bytes;
-            recorder.ReleaseKeptBytes(backing.allocation);
+            recorder.ForgetKeptBytes(backing.allocation);
         }
     }
 }
@@ -667,7 +667,7 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
         if (held.references++ == 0u) {
             held.bytes = backing.bytes;
             pinnedBytes += backing.bytes;
-            recorder.ReleaseKeptBytes(backing.allocation);
+            recorder.ForgetKeptBytes(backing.allocation);
         }
     }
     entry.mapped() = Entry{value, std::move(resolution), lastUsed, frame};

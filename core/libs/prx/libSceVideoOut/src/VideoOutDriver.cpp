@@ -1102,6 +1102,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
         if (pauseSettings.Enabled()) hostPause.emplace(pauseSettings);
         OnMainThread([&] {
             window.Ensure(VIDEO_OUT_DEFAULT_WIDTH, VIDEO_OUT_DEFAULT_HEIGHT);
+            if (!HeadlessMode() && LibcRunReportEnabled_nid_no_patch()) window.SetShaderStatusSource(AgcDriverShaderPreparationPending_nid_no_patch);
             updateDisplayRefreshRate();
         });
         hdrProbe.Poll(window.Handle());
