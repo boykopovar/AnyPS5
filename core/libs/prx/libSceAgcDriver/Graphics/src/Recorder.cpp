@@ -5825,6 +5825,7 @@ void Recorder::Submit() {
         progressWatcher = std::make_unique<ProgressWatcher>(context.device, timeline, context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR"),
                                                             context.Function<PFN_vkGetSemaphoreCounterValueKHR>("vkGetSemaphoreCounterValueKHR"), deviceLost);
     }
+    auto* const submitter = QueueSubmitter::Enabled() ? &QueueSubmitter::For(context.device, context.queue, function(queueSubmit, "vkQueueSubmit")) : nullptr;
     noteLoss(DestroyDeferredAtIdle(context));
     flushDeferredDispatch();
     if (!open->keyStores.empty()) recordKeyStores(false);
@@ -5921,11 +5922,10 @@ void Recorder::Submit() {
     faultBatchProgress.NoteAttempted(serial);
     auto submitEnd = std::chrono::steady_clock::time_point{};
     try {
-        if (QueueSubmitter::Enabled()) {
-            auto& submitter = QueueSubmitter::For(context.device, context.queue, function(queueSubmit, "vkQueueSubmit"));
+        if (submitter != nullptr) {
             batch->submitResult = VK_SUCCESS;
-            batch->submitPosition = submitter.Enqueue({batch->commands, batch->fence, hold, holdValue, timeline, serial, &batch->submitResult});
-            batch->submitter = &submitter;
+            batch->submitPosition = submitter->Enqueue({batch->commands, batch->fence, hold, holdValue, timeline, serial, &batch->submitResult});
+            batch->submitter = submitter;
             if (batchTrace != nullptr) submitEnd = std::chrono::steady_clock::now();
         } else {
             batch->submitter = nullptr;

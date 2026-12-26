@@ -3,10 +3,10 @@
 
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include <vulkan/vulkan.h>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <mutex>
 #include <thread>
 
@@ -53,7 +53,7 @@ private:
     mutable std::mutex mutex;
     std::condition_variable ready;
     std::condition_variable drained;
-    std::deque<Job> jobs;
+    std::array<Job, 64> jobs;
     bool busy = false;
     bool sleeping = false;
     bool stopping = false;

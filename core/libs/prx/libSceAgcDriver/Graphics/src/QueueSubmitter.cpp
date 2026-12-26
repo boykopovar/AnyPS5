@@ -26,7 +26,6 @@ Submitters& AllSubmitters() {
 
 std::atomic<std::size_t> liveSubmitters{0};
 std::atomic<std::uint64_t> anyFailure{0};
-constexpr std::size_t MaxQueuedJobs = 64;
 
 }
 
@@ -138,16 +137,15 @@ std::uint64_t QueueSubmitter::Enqueue(const Job& job) {
     std::uint64_t position = 0;
     {
         std::unique_lock lock(mutex);
-        drained.wait(lock, [&] { return jobs.size() < MaxQueuedJobs || stopping; });
+        drained.wait(lock, [&] { return enqueued - taken < jobs.size() || stopping; });
         if (stopping) throw std::runtime_error("AGC graphics: a batch was queued on the queue submitter of a retired device");
-        position = enqueued + 1;
+        position = ++enqueued;
         if (stoppedWith != VK_SUCCESS) {
-            enqueued = taken = position;
+            taken = position;
             fail(job, position, stoppedWith);
             return position;
         }
-        jobs.push_back(job);
-        enqueued = position;
+        jobs[(position - 1) % jobs.size()] = job;
         wake = sleeping;
     }
     if (wake) ready.notify_one();
@@ -160,7 +158,7 @@ void QueueSubmitter::WaitSubmitReturned(std::uint64_t position) const {
 
 void QueueSubmitter::Drain() {
     std::unique_lock lock(mutex);
-    drained.wait(lock, [&] { return jobs.empty() && !busy; });
+    drained.wait(lock, [&] { return taken == enqueued && !busy; });
 }
 
 std::uint64_t QueueSubmitter::Submitted() const {
@@ -174,14 +172,13 @@ void QueueSubmitter::run() {
         std::uint64_t position = 0;
         {
             std::unique_lock lock(mutex);
-            while (jobs.empty()) {
+            while (taken == enqueued) {
                 if (stopping) return;
                 sleeping = true;
                 ready.wait(lock);
                 sleeping = false;
             }
-            job = jobs.front();
-            jobs.pop_front();
+            job = jobs[taken % jobs.size()];
             position = ++taken;
             busy = true;
         }
@@ -222,7 +219,10 @@ void QueueSubmitter::run() {
             } else {
                 stoppedWith = result;
                 fail(job, position, result);
-                for (; !jobs.empty(); jobs.pop_front()) fail(jobs.front(), ++taken, result);
+                while (taken != enqueued) {
+                    const auto& next = jobs[taken % jobs.size()];
+                    fail(next, ++taken, result);
+                }
             }
         }
         drained.notify_all();

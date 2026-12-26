@@ -719,32 +719,30 @@ void QueuedSubmitAllocationFailures(Mode mode) {
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     constexpr int Batches = 40;
     std::array<unsigned, Batches> completed{};
-    std::array<unsigned, Batches> discarded{};
-    unsigned rejected = 0;
+    unsigned discarded = 0;
+    std::size_t failed = 0;
     {
         const QueuedSubmits queued;
         const auto recorder = Make(mode);
         for (int index = 0; index < Batches; ++index) {
             recorder->NotePendingWrite(Address(index), Length);
             recorder->OnComplete([&completed, index] { ++completed[index]; });
-            recorder->OnDiscard([&discarded, index] { ++discarded[index]; });
+            recorder->OnDiscard([&discarded] { ++discarded; });
             for (std::size_t failAfter = 0; recorder->Recording(); ++failAfter) {
                 FailAllocationsAfter_nid_no_patch(failAfter);
                 try {
                     recorder->Submit();
                 } catch (const std::bad_alloc&) {
+                    ++failed;
                 }
                 StopAllocationFailures_nid_no_patch();
             }
-            rejected += discarded[index];
         }
         recorder->Sync();
         Expect(mode, recorder->Idle(), what + ": a sync left batches in flight");
     }
-    Expect(mode, rejected != 0, what + ": no batch was rejected at the queue");
-    bool once = true;
-    for (int index = 0; index < Batches; ++index) once = once && completed[index] + discarded[index] == 1;
-    Expect(mode, once, what + ": a batch was not completed or discarded exactly once");
+    Expect(mode, failed != 0, what + ": no allocation of a submission failed");
+    Expect(mode, discarded == 0 && std::ranges::all_of(completed, [](unsigned count) { return count == 1; }), what + ": a batch was dropped or did not complete exactly once");
     ExpectNoLeaks(mode);
 #else
     static_cast<void>(mode);
