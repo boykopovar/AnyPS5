@@ -452,7 +452,9 @@ void FlipRequest::GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>& frameT
             require(cfg->lastFlipVblank <= std::numeric_limits<uint64_t>::max() - interval, "flip interval overflow");
             vblank = std::max(cfg->lastFlipVblank + interval, cfg->vblankStatus.count);
             cfg->lastFlipVblank = vblank;
-            if (index >= 0 && !unregistered && DescribeVideoOutBuffer(buffer, group).tilingMode == AgcDriver::DisplayTilingLinear) cfg->unreadLinearFlips.emplace(vblank, submitter);
+            const bool readsLinear = index >= 0 && !unregistered && DescribeVideoOutBuffer(buffer, group).tilingMode == AgcDriver::DisplayTilingLinear;
+            const bool hidesOverlay = index < 0 && cfg->busType == VIDEO_OUT_BUS_TYPE_OVERLAY;
+            if (readsLinear || hidesOverlay) cfg->unreadLinearFlips.emplace(vblank, submitter);
         }
         readiness.Mark("locks_validate");
         queuedAt = AgcDriver::FrameTiming::Clock::now();

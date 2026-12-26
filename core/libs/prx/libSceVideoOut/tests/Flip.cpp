@@ -1419,6 +1419,7 @@ void testLinearVblankPacing() {
 void testLinearOverlayWait() {
     constexpr int frames = 24;
     constexpr int heldFrame = 6;
+    constexpr int blankFrame = 12;
     const int mainHandle = sceVideoOutOpen(255, 0, 0, nullptr);
     const int overlayHandle = sceVideoOutOpen(255, 1, 0, nullptr);
     auto mainCfg = VideoOutDriver::Get().GetConfig(mainHandle);
@@ -1430,14 +1431,15 @@ void testLinearOverlayWait() {
     std::jthread holder;
     std::string early;
     for (int frame = 0; frame < frames; ++frame) {
-        if (frame == heldFrame) {
+        const int index = frame == blankFrame ? VIDEO_OUT_BUFFER_INDEX_BLANK : frame % 2;
+        if (frame == heldFrame || frame == blankFrame) {
             holder = holdPresenter(std::chrono::milliseconds(120));
             check(sceVideoOutSubmitFlip(mainHandle, VIDEO_OUT_BUFFER_INDEX_BLANK, 1, 0) == 0, "the main flip was not accepted");
         }
-        check(sceVideoOutSubmitFlip(overlayHandle, frame % 2, 1, frame) == 0, "the overlay flip was not accepted");
+        check(sceVideoOutSubmitFlip(overlayHandle, index, 1, frame) == 0, "the overlay flip was not accepted");
         check(sceVideoOutWaitVblank(overlayHandle) == 0, "the vblank wait failed");
         std::lock_guard lock(overlayCfg->mutex);
-        if (overlayCfg->flipStatus.currentBuffer != frame % 2) early += " " + std::to_string(frame);
+        if (overlayCfg->flipStatus.currentBuffer != index) early += " " + std::to_string(frame);
     }
     holder.join();
     sceVideoOutUnregisterBuffers(overlayHandle, 0);
@@ -1454,13 +1456,27 @@ void testLinearWaitAfterThreadEnd() {
     registerLinearBuffers(handle, allocations, 1280, 720);
     finishBlankFlip(handle, *cfg);
     auto holder = holdPresenter(std::chrono::seconds(10));
+    constexpr int attempts = 20;
     bool accepted = false;
-    std::thread([&] { accepted = sceVideoOutSubmitFlip(handle, 0, 1, 0) == 0; }).join();
-    auto waiting = std::async(std::launch::async, [handle] { return sceVideoOutWaitVblank(handle) == 0; });
-    const bool returned = waiting.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    std::thread::id ended;
+    std::thread([&] {
+        ended = std::this_thread::get_id();
+        accepted = sceVideoOutSubmitFlip(handle, 0, 1, 0) == 0;
+    }).join();
+    std::atomic<bool> sameId = false;
+    bool returned = true;
+    bool waited = true;
+    for (int attempt = 0; attempt < attempts && returned && !sameId; ++attempt) {
+        auto waiting = std::async(std::launch::async, [&] {
+            sameId = std::this_thread::get_id() == ended;
+            return sceVideoOutWaitVblank(handle) == 0;
+        });
+        returned = waiting.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        if (!returned) holder.request_stop();
+        waited = waiting.get() && waited;
+    }
     holder.request_stop();
     holder.join();
-    const bool waited = waiting.get();
     {
         std::unique_lock lock(cfg->mutex);
         check(cfg->vblankCond.wait_for(lock, std::chrono::seconds(15), [&] { return cfg->failure || cfg->flipStatus.flipPendingNum == 0; }), "the flip did not complete");
@@ -1471,6 +1487,9 @@ void testLinearWaitAfterThreadEnd() {
     LibcRunShutdown_nid_postfix();
     check(accepted && waited, "the flip or the vblank wait was refused");
     check(returned, "a vblank wait was held by the flip of a thread that had ended");
+#ifdef __linux__
+    check(sameId, "no later thread got the id of the thread that had ended");
+#endif
 }
 
 void testLinearWaitBesideFlips() {
