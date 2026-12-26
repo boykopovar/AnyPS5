@@ -10,8 +10,8 @@ SCRIPT = Path(__file__).resolve().parents[1] / "compile_slot.sh"
 BASH = shutil.which("bash")
 
 
-def run(path, slot_dir, command):
-    env = {"PATH": path, "ANYPS5_COMPILE_SLOT_DIR": str(slot_dir), "ANYPS5_COMPILE_SLOTS": "1"}
+def run(path, slot_dir, command, slots="1"):
+    env = {"PATH": path, "ANYPS5_COMPILE_SLOT_DIR": str(slot_dir), "ANYPS5_COMPILE_SLOTS": slots}
     try:
         return subprocess.run([BASH, str(SCRIPT), *command], env=env, capture_output=True, text=True, timeout=10)
     except subprocess.TimeoutExpired:
@@ -50,6 +50,21 @@ class CompileSlotTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             result = run(os.environ["PATH"], Path(tmp), [sys.executable, "-c", "print('compiled')"])
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "compiled"))
+
+    @unittest.skipUnless(shutil.which("flock"), "needs flock")
+    def test_invalid_slot_counts_exit_before_waiting(self):
+        for slots in ("0", "-1", "invalid"):
+            with self.subTest(slots=slots), tempfile.TemporaryDirectory() as tmp:
+                result = run(os.environ["PATH"], Path(tmp), ["true"], slots=slots)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("ANYPS5_COMPILE_SLOTS must be a positive decimal integer", result.stderr)
+
+    @unittest.skipUnless(shutil.which("flock"), "needs flock")
+    def test_empty_command_exits_instead_of_waiting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run(os.environ["PATH"], Path(tmp), [])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("a command is required", result.stderr)
 
 
 if __name__ == "__main__":
