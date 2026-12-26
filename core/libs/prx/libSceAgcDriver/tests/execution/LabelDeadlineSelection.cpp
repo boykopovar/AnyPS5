@@ -117,13 +117,13 @@ void RealWaitMemoryCountsWaiter(const GuestBlock& block) {
         }
     });
     const auto start = std::chrono::steady_clock::now();
-    while (AgcDriver::DriverDetail::ActiveLabelWaiterCount() == 0u && std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) std::this_thread::sleep_for(std::chrono::microseconds(100));
-    const bool parked = AgcDriver::DriverDetail::ActiveLabelWaiterCount() == 1u;
+    while (DriverTestAccess::LabelIdleDeadline() != DriverTestAccess::LabelFlushDeadline() && std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    const bool parked = DriverTestAccess::LabelIdleDeadline() == DriverTestAccess::LabelFlushDeadline();
     gate.store(1u, std::memory_order_release);
     waiter.join();
     if (failure) std::rethrow_exception(failure);
-    Require(parked, "label deadline selection: a real waitMemory wait did not raise the active waiter count");
-    Require(AgcDriver::DriverDetail::ActiveLabelWaiterCount() == 0u, "label deadline selection: a finished waitMemory wait left the active waiter count raised");
+    Require(parked, "label deadline selection: a real waitMemory wait did not select the waiter deadline");
+    Require(DriverTestAccess::LabelIdleDeadline() == microseconds(100000), "label deadline selection: a finished waitMemory wait did not return to the idle deadline");
 }
 
 int Run() {
