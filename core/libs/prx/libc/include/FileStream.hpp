@@ -835,6 +835,18 @@ public:
         state->pointer = state->base;
         state->count = 0;
     }
+
+    bool HasUnreadInput() const {
+        constexpr long UcrtWriting = 0x0002;
+        auto* state = reinterpret_cast<UcrtStreamState*>(GetHandle());
+        return (std::atomic_ref<long>(state->flags).load() & UcrtWriting) == 0 && state->count > 0;
+    }
+
+    void ClearEndOfFile() {
+        constexpr long UcrtEndOfFile = 0x0008;
+        std::atomic_ref<long>(reinterpret_cast<UcrtStreamState*>(GetHandle())->flags).fetch_and(~UcrtEndOfFile);
+        SyncStatus();
+    }
 #endif
 
     void KeepDirectoryReadError(bool failed) {

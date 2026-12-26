@@ -1443,16 +1443,32 @@ static bool ResolveSeekTarget(FileStream* stream, std::int64_t& offset, int& ori
     return true;
 }
 
+#ifdef _WIN32
+static int SeekPipe(FileStream* stream, std::FILE* native, std::int64_t offset, int origin) {
+    if (WritingStream(native)) {
+        _doserrno = 0;
+        if (fflush_nid_postfix(stream) != 0) {
+            if (_doserrno == ERROR_NO_DATA || _doserrno == ERROR_BROKEN_PIPE) errno = 32;
+            return -1;
+        }
+    }
+    if (origin != SEEK_CUR || offset != 0 || stream->HasUnreadInput()) { errno = 29; return -1; }
+    stream->ClearEndOfFile();
+    stream->SetLowSurrogate(0);
+    return 0;
+}
+#endif
+
 int APS5_VABI fseeko_nid_postfix(FileStream* stream, std::int64_t offset, int origin) {
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) { errno = 9; return -1; }
     if (origin != SEEK_SET && origin != SEEK_CUR && origin != SEEK_END) { errno = 22; return -1; }
     if (origin == SEEK_SET && offset == -1) return -1;
+    const SeekLock lock(stream);
 #ifdef _WIN32
     auto* native = GetNativeStream(stream);
-    if (IsPipeStream(native)) { errno = 29; return -1; }
+    if (IsPipeStream(native)) return SeekPipe(stream, native, offset, origin);
 #endif
-    const SeekLock lock(stream);
     if (!ResolveSeekTarget(stream, offset, origin)) return -1;
 #ifdef _WIN32
     if (!WritingStream(native)) stream->DropPushbackBuffer();
