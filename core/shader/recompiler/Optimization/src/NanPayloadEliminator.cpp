@@ -1,4 +1,5 @@
 #include "Optimization/NanPayloadEliminator.hpp"
+#include "IntermediateRepresentation/IrBuilder.hpp"
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -6,6 +7,7 @@
 #include <deque>
 #include <functional>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -70,6 +72,13 @@ struct NanCause {
     if (a == b) return a;
     if (isNanPayloadF16(a) && isNanPayloadF16(b)) return Difference::NanPayloadF16Both;
     return Difference::Arbitrary;
+}
+
+bool exportsNanPayload(const IrProgram& program, const IrValue& user, Difference difference) {
+    if (user.Opcode() != IrOpcode::SetAttribute) return false;
+    const auto& info = program.Metadata().exportInfo.at(user.Flags<ExportFlags>().index);
+    if (info.kind != ExportTargetKind::Mrt) return false;
+    return info.compr ? isNanPayloadF16(difference) : difference == Difference::NanPayloadF32;
 }
 
 bool isImmediate(const IrValue* value, std::uint32_t bits) {
@@ -600,7 +609,7 @@ public:
         return tieSets.back();
     }
 
-    [[nodiscard]] std::vector<IrValue*> Removable(const IrProgram& program, const std::vector<Candidate>& candidates, bool& exhausted) {
+    [[nodiscard]] std::vector<IrValue*> Removable(const IrProgram& program, const std::vector<Candidate>& candidates, bool blindColorExports, bool& exhausted) {
         std::size_t remaining = 0;
         for (const Candidate& candidate : candidates) {
             if (sourceFlags.at(candidate.value->Id()) == 0u) ++remaining;
@@ -670,7 +679,9 @@ public:
                     }
                     const bool laneOp = isLaneTransfer(*user, use.operand);
                     if (!laneOp && (user->Type() == IrType::Void || user->MayHaveSideEffects() || !pureOperation(user->Opcode()))) {
-                        if (stateOf(user->Argument(use.operand)) != Difference::Equal) observed.push_back(user->Argument(use.operand)->Resolve());
+                        const auto argSt = stateOf(user->Argument(use.operand));
+                        if (blindColorExports && exportsNanPayload(program, *user, argSt)) continue;
+                        if (argSt != Difference::Equal) observed.push_back(user->Argument(use.operand)->Resolve());
                         continue;
                     }
                     const Difference old = states.at(user->Id());
@@ -1209,6 +1220,7 @@ private:
             return {Difference::NanPayloadF32, {}};
         }
         if (worst == Difference::NanPayloadF32 && keepsNanPayloadDifferenceF32(opcode)) return {Difference::NanPayloadF32, single};
+        if (isNanPayloadF16(worst) && opcode == IrOpcode::CompositeConstructU32x4) return {worst, {}};
         return {Difference::Arbitrary, single};
     }
 
@@ -1434,11 +1446,7 @@ std::size_t valueBound(IrProgram& program) {
     return bound;
 }
 
-}
-
-NanPayloadEliminationStats NanPayloadEliminator::Eliminate(IrProgram& program) const {
-    NanPayloadEliminationStats stats;
-    std::vector<IrValue*> removable;
+std::vector<IrValue*> removableRepairs(IrProgram& program, bool blindColorExports, NanPayloadEliminationStats& stats) {
     try {
         PayloadAnalysis analysis(valueBound(program));
         std::vector<Candidate> candidates;
@@ -1472,16 +1480,57 @@ NanPayloadEliminationStats NanPayloadEliminator::Eliminate(IrProgram& program) c
             }
         }
         bool exhausted = false;
-        removable = analysis.Removable(program, candidates, exhausted);
+        auto removable = analysis.Removable(program, candidates, blindColorExports, exhausted);
         stats.conditionSteps = analysis.ConditionSteps();
         if (exhausted) ++stats.budgetExhausted;
+        return removable;
     } catch (const std::out_of_range&) {
         ++stats.budgetExhausted;
-        return stats;
+        return {};
     }
-    for (IrValue* select : removable) {
-        select->ReplaceAllUsesWith(select->Argument(select->Opcode() == IrOpcode::NanPropagateF32 ? 0u : 2u)->Resolve());
+}
+
+IrValue& unrepaired(const IrValue& repair) {
+    return *repair.Argument(repair.Opcode() == IrOpcode::NanPropagateF32 ? 0u : 2u)->Resolve();
+}
+
+IrValue& insertBefore(IrProgram& program, IrValue& next, IrOpcode opcode, IrType type, std::span<IrValue* const> arguments) {
+    IrValue& created = program.CreateValue(opcode, type);
+    for (IrValue* argument : arguments) created.AddArgument(argument);
+    next.Parent()->InsertInstructionBefore(&next, &created);
+    return created;
+}
+
+}
+
+NanPayloadEliminationStats NanPayloadEliminator::Eliminate(IrProgram& program) const {
+    NanPayloadEliminationStats stats;
+    for (IrValue* repair : removableRepairs(program, false, stats)) {
+        repair->ReplaceAllUsesWith(&unrepaired(*repair));
         ++stats.removedSelects;
+    }
+    return stats;
+}
+
+NanPayloadEliminationStats NanPayloadEliminator::GateColorExports(IrProgram& program) const {
+    NanPayloadEliminationStats stats;
+    const auto repairs = removableRepairs(program, true, stats);
+    if (repairs.empty()) return stats;
+    IrBuilder builder(program);
+    IrValue& entry = *program.BlockOrder().front()->Instructions().front();
+    IrValue& kept = insertBefore(program, entry, IrOpcode::GetBuiltin, IrType::U32, std::array{&builder.Constant(static_cast<std::uint32_t>(StageInputKind::ColorNanKept)), &builder.Constant(0u)});
+    IrValue& condition = insertBefore(program, entry, IrOpcode::INotEqual32, IrType::U1, std::array{&kept, &builder.Constant(0u)});
+    for (IrValue* repair : repairs) {
+        ++stats.gatedSelects;
+        if (repair->Opcode() != IrOpcode::NanPropagateF32) {
+            repair->ReplaceArgument(0, &insertBefore(program, *repair, IrOpcode::LogicalAnd, IrType::U1, std::array{repair->Argument(0), &condition}));
+            continue;
+        }
+        std::vector<IrValue*> arguments;
+        for (std::size_t index = 0; index < repair->ArgumentCount(); ++index) arguments.push_back(repair->Argument(index));
+        IrValue& repaired = insertBefore(program, *repair, repair->Opcode(), repair->Type(), arguments);
+        repaired.SetFlags(repair->Flags<std::uint64_t>());
+        repair->ReplaceAllUsesWith(&insertBefore(program, *repair, IrOpcode::SelectF32, IrType::F32, std::array{&condition, &repaired, &unrepaired(*repair)}));
     }
     return stats;
 }

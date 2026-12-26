@@ -75,6 +75,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <random>
 #include <initializer_list>
@@ -14642,6 +14643,77 @@ ShaderRecompiler::RecompileRequest packedExportRequest(const AgcDriver::QueueSta
     return request;
 }
 
+void normalizedExportTests() {
+    using ShaderRecompiler::ColorExportPacking;
+    using Change = std::function<void(AgcDriver::Graphics::State&, ShaderRecompiler::ShaderPixelStageInfo&)>;
+    const auto decode = [](const AgcDriver::QueueState& queue, const Change& change = {}) {
+        auto state = AgcDriver::Graphics::DecodeState(queue);
+        auto pixel = AgcDriver::Graphics::DecodePixelStageInfo(queue.context, AgcDriver::Graphics::ExportMappings(state));
+        pixel.targetExportPacking = AgcDriver::Graphics::ExportPackings(state);
+        if (change) change(state, pixel);
+        const auto before = pixel.targetExportPacking;
+        AgcDriver::Graphics::MarkNormalizedExports(state, pixel);
+        for (std::size_t target = 0; target < before.size(); ++target) {
+            Require(pixel.targetExportPacking[target] == before[target] || pixel.targetExportPacking[target] == ColorExportPacking::Normalized, "marking the normalized exports set another packing");
+            Require(pixel.targetExportPacking[target] == before[target] || pixel.targetOutputMode[target] != 0u, "a target without an export was marked as normalized");
+            Require(pixel.targetExportPacking[target] == before[target] || before[target] == ColorExportPacking::None, "a packed export lost its packing");
+        }
+        return pixel;
+    };
+    const auto keeps = [&](const AgcDriver::QueueState& queue, const Change& change = {}) { return ShaderRecompiler::KeepsColorNans(decode(queue, change)); };
+    struct Target {
+        const char* name;
+        std::uint32_t format;
+        std::uint32_t number;
+        std::uint32_t exportFormat;
+        bool normalized;
+    };
+    constexpr std::array<Target, 14> targets{{
+        {"8_8_8_8 UNORM", 10u, 0u, 9u, true},
+        {"8_8_8_8 UNORM, FP16_ABGR export", 10u, 0u, 4u, true},
+        {"8_8_8_8 UNORM, UNORM16_ABGR export", 10u, 0u, 5u, false},
+        {"8_8_8_8 SNORM", 10u, 1u, 4u, true},
+        {"8_8_8_8 SRGB", 10u, 6u, 4u, true},
+        {"8_8_8_8 UINT", 10u, 4u, 9u, false},
+        {"2_10_10_10 UNORM", 9u, 0u, 4u, true},
+        {"8 UNORM, 32_R export", 1u, 0u, 1u, true},
+        {"16_16_16_16 UNORM", 12u, 0u, 9u, true},
+        {"16_16_16_16 FLOAT", 12u, 7u, 4u, false},
+        {"32 FLOAT", 4u, 7u, 1u, false},
+        {"32 UINT", 4u, 4u, 9u, false},
+        {"11_11_10 FLOAT", 7u, 7u, 4u, false},
+        {"10_11_11 UNORM", 6u, 0u, 9u, false},
+    }};
+    const auto queueOf = [](const Target& target) {
+        auto queue = reversedBlendQueue(target.format, target.number, 0u, 0u);
+        queue.context[0x1c5] = target.exportFormat;
+        return queue;
+    };
+    for (const auto& target : targets) {
+        Require(keeps(queueOf(target)) != target.normalized, std::string(target.name) + (target.normalized ? " kept NaN bits nobody can read" : " lost its NaN bits"));
+    }
+    const auto unorm = queueOf(targets[0]);
+    Require(keeps(unorm, [](auto&, auto& pixel) { pixel.alphaToCoverage = true; }), "an export that alpha-to-coverage reads lost its NaN bits");
+    Require(keeps(unorm, [](auto&, auto& pixel) { pixel.dualSourceBlend = true; }), "a second blend source lost its NaN bits");
+    Require(keeps(unorm, [](auto&, auto& pixel) { pixel.reversedBlend = 1u; }), "an export the pixel shader blends lost its NaN bits");
+    Require(keeps(unorm, [](auto& state, auto&) { state.colors[0].partialWriteMask = 1u; }), "an export merged with the target's bits lost its NaN bits");
+    Require(keeps(unorm, [](auto& state, auto&) { state.colors[0].staged = true; }), "an export into a staged target lost its NaN bits");
+    const auto second = [](std::uint8_t mode, VkFormat format) {
+        return [mode, format](AgcDriver::Graphics::State& state, ShaderRecompiler::ShaderPixelStageInfo& pixel) {
+            pixel.targetOutputMode[1] = mode;
+            if (format == VK_FORMAT_UNDEFINED) return;
+            auto color = state.colors[0];
+            color.format = format;
+            color.exportIndex = 1u;
+            state.colors.push_back(color);
+        };
+    };
+    Require(!keeps(unorm, second(9u, VK_FORMAT_R8G8B8A8_UNORM)), "two normalized targets kept NaN bits nobody can read");
+    Require(!keeps(unorm, second(9u, VK_FORMAT_UNDEFINED)), "an export without a target kept NaN bits nobody can read");
+    Require(keeps(unorm, second(9u, VK_FORMAT_R32G32B32A32_SFLOAT)), "a float target next to a normalized one lost its NaN bits");
+    Require(keeps(unorm, [](auto& state, auto&) { state.colors.clear(); }), "exports of a draw without color targets were marked as normalized");
+}
+
 void uintTargetTests() {
     using ShaderRecompiler::ColorExportPacking;
     auto queue = makeState();
@@ -19419,6 +19491,7 @@ int main(int argc, char** argv) {
         unorm10_11_11TargetTests();
         float11_11_10TargetTests();
         unorm4_4_4_4TargetTests();
+        normalizedExportTests();
         uintTargetTests();
         sintTargetTests();
         DepthBoundsBiasTests();

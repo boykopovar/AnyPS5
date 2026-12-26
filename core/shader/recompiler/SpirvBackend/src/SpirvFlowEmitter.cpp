@@ -999,6 +999,15 @@ const IrValue* RegionNanSource(const IrValue* select) {
     return select->Flags<std::uint64_t>() == 0u ? RegionNanCondition(select->Argument(0)) : nullptr;
 }
 
+const IrValue* ColorNanGate(const IrValue* select) {
+    const auto* condition = select->Argument(0)->Resolve();
+    if (condition->Opcode() != IrOpcode::LogicalAnd) return nullptr;
+    const auto* gate = condition->Argument(1)->Resolve();
+    if (gate->Opcode() != IrOpcode::INotEqual32) return nullptr;
+    const auto* input = gate->Argument(0)->Resolve();
+    return input->Opcode() == IrOpcode::GetBuiltin && input->Argument(0)->Resolve()->ImmediateU32() == static_cast<std::uint32_t>(StageInputKind::ColorNanKept) ? gate : nullptr;
+}
+
 bool RegionArithmetic(const IrValue* inst) {
     if (inst->Flags<std::uint64_t>() != 0u) return false;
     switch (inst->Opcode()) {
@@ -1190,6 +1199,9 @@ bool EmitNanRegion(SpirvValueEmitContext& ctx, const std::vector<const IrValue*>
         }
     }
 
+    const auto* gate = std::ranges::all_of(bypassed, [](const IrValue* value) { return ColorNanGate(value) != nullptr; }) ? ColorNanGate(*bypassed.begin()) : nullptr;
+    const auto gated = [&](std::uint32_t special) { return gate == nullptr ? special : Binary(ctx.state, spv::OpLogicalAnd, TypeBool(ctx.state), special, ctx.Def(gate)); };
+
     std::size_t first = 0u;
     while (!bypassed.contains(region[first])) {
         EmitDirectInstruction(ctx, *region[first]);
@@ -1210,7 +1222,7 @@ bool EmitNanRegion(SpirvValueEmitContext& ctx, const std::vector<const IrValue*>
     if (entryGuard) {
         for (const auto* input : entryInputs) accumulate(input);
         const std::uint32_t limit = accepted >= -126 ? static_cast<std::uint32_t>(accepted + 127) << 23u : 1u << static_cast<unsigned>(accepted + 149);
-        const auto special = Binary(state, spv::OpUGreaterThan, TypeBool(state), magnitude, ConstantU32(state, limit));
+        const auto special = gated(Binary(state, spv::OpUGreaterThan, TypeBool(state), magnitude, ConstantU32(state, limit)));
         const auto fast = state.module.AllocateId();
         state.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlDontFlattenMask);
         state.module.AddFunction(spv::OpBranchConditional, special, exceptional, fast);
@@ -1224,7 +1236,7 @@ bool EmitNanRegion(SpirvValueEmitContext& ctx, const std::vector<const IrValue*>
     const auto fastLabel = state.currentLabel;
     if (entryGuard) state.module.AddFunction(spv::OpBranch, merge);
     else {
-        const auto special = Binary(state, spv::OpUGreaterThan, TypeBool(state), magnitude, ConstantU32(state, 0x7f800000u));
+        const auto special = gated(Binary(state, spv::OpUGreaterThan, TypeBool(state), magnitude, ConstantU32(state, 0x7f800000u)));
         state.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlDontFlattenMask);
         state.module.AddFunction(spv::OpBranchConditional, special, exceptional, merge);
     }

@@ -152,13 +152,14 @@ enum class ColorExportPacking : std::uint8_t {
     UnormTruncated16,
     UnormTruncated10_10_10_2,
     UnormTruncated5_6_5,
-    UnormTruncated5_5_5_1
+    UnormTruncated5_5_5_1,
+    Normalized
 };
 
-inline constexpr auto LastColorExportPacking = ColorExportPacking::UnormTruncated5_5_5_1;
+inline constexpr auto LastColorExportPacking = ColorExportPacking::Normalized;
 
 constexpr bool TruncatesUnorm(ColorExportPacking packing) {
-    return packing >= ColorExportPacking::UnormTruncated8 && packing <= LastColorExportPacking;
+    return packing >= ColorExportPacking::UnormTruncated8 && packing <= ColorExportPacking::UnormTruncated5_5_5_1;
 }
 
 enum class RasterPrimitive : std::uint8_t {
@@ -280,6 +281,8 @@ struct ShaderPixelStageInfo {
     std::vector<TargetMerge> targetMerges{};
     std::array<std::uint32_t, 4> sampleOrder{};
 };
+
+[[nodiscard]] bool KeepsColorNans(const ShaderPixelStageInfo& pixel);
 
 struct ShaderVertexBufferResource {
     std::array<std::uint32_t, 4> fields;

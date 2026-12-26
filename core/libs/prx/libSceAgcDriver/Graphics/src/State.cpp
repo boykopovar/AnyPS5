@@ -2480,6 +2480,27 @@ std::array<ShaderRecompiler::ColorExportPacking, 8> ExportPackings(const State& 
     return packings;
 }
 
+static bool NormalizedFormat(VkFormat format) {
+    return UnormTruncation(format) != ShaderRecompiler::ColorExportPacking::None || SignedNormalizedFormat(format) || format == VK_FORMAT_R8_SRGB || format == VK_FORMAT_R8G8B8A8_SRGB || format == VK_FORMAT_B8G8R8A8_SRGB;
+}
+
+void MarkNormalizedExports(const State& state, ShaderRecompiler::ShaderPixelStageInfo& pixel) {
+    auto packings = pixel.targetExportPacking;
+    std::array<bool, 8> bound{};
+    for (const auto& color : state.colors) {
+        if (color.exportIndex >= packings.size()) continue;
+        auto& packing = packings[color.exportIndex];
+        if (color.partialWriteMask != 0 || color.staged || !NormalizedFormat(color.format)) return;
+        if (packing == ShaderRecompiler::ColorExportPacking::None) packing = ShaderRecompiler::ColorExportPacking::Normalized;
+        bound[color.exportIndex] = true;
+    }
+    if (std::ranges::none_of(bound, std::identity{})) return;
+    for (std::size_t target = 0; target < packings.size(); ++target) {
+        if (!bound[target] && pixel.targetOutputMode[target] != 0u) packings[target] = ShaderRecompiler::ColorExportPacking::Normalized;
+    }
+    pixel.targetExportPacking = packings;
+}
+
 std::uint32_t PackedWriteMask(std::uint8_t componentMapping, std::uint32_t exportedMask) {
     return PackedWriteMask(ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4, componentMapping, exportedMask);
 }
