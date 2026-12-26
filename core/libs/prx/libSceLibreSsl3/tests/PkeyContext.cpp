@@ -2692,6 +2692,11 @@ void EcSignatures() {
         Require(EVP_DigestVerifyFinal_nid_disambig1_nid_postfix(md, signature.data(), length) == 1);
         EVP_MD_CTX_free_nid_postfix(md);
     }
+    auto* sha1 = EVP_MD_CTX_new_nid_postfix();
+    Require(EVP_DigestVerifyInit_nid_disambig1_nid_postfix(sha1, nullptr, AsDigestMethod(EVP_sha1_nid_postfix()), nullptr, key) == 1);
+    Require(sha1->update(sha1, MessageBytes(), MessageLength) == 1);
+    Require(EVP_DigestVerifyFinal_nid_disambig1_nid_postfix(sha1, signature.data(), length) == 1);
+    EVP_MD_CTX_free_nid_postfix(sha1);
     ExpectErrors({});
     ReleaseKey(key);
 }
