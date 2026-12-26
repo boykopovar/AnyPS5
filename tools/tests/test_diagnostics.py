@@ -329,6 +329,47 @@ class DiagnosticsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "aps5-summary.jsonl:2: invalid JSON"):
             engine.digest.load_summary_lines(path, max_bytes=100)
 
+    def test_incomplete_totals_are_not_event_loss(self):
+        path = self.folder / "aps5-summary.jsonl"
+        unbound = {"owned_draw_counts": {"OwnedDraw.unbound": 1}}
+        for details, lost in (({"trace_dropped_threads": {"worker": {"totals_full": True}}}, False),
+                              (unbound, False),
+                              (dict(unbound, interval_start_s=0, interval_end_s=1), False),
+                              ({}, True),
+                              ({"trace_dropped_threads": {"worker": {}}}, True),
+                              ({"trace_dropped_threads": {"gpu": {"totals_full": True, "events_lost": 3}}}, True)):
+            with self.subTest(details=details):
+                path.write_text(json.dumps(dict(SUMMARY, trace_dropped=True, **details)), encoding="utf-8")
+                report = self.cli("analyze", self.folder, code=7)
+                self.assertEqual(report["status"], "incomplete")
+                self.assertEqual([f["category"] for f in report["findings"]], ["loss"] if lost else [])
+                for item in report["artifacts"]:
+                    expected = "Summary reports incomplete trace data"
+                    if lost:
+                        expected = "Trace events dropped" if item["kind"] == "trace" else "Summary reports dropped events"
+                    self.assertIn(expected, item["quality"]["warnings"])
+
+    def test_loss_reason_survives_a_duration_mismatch(self):
+        end = {"name": "present window end", "ph": "i", "ts": 50000, "tid": 2}
+        self.trace.write_bytes(gzip.compress(json.dumps(EVENTS + [end]).encode()))
+        path = self.folder / "aps5-summary.jsonl"
+        for threads, lost in (({"worker": {"totals_full": True}}, False), ({"worker": {"events_lost": 3}}, True)):
+            with self.subTest(threads=threads):
+                path.write_text(json.dumps(dict(SUMMARY, trace_dropped=True, trace_dropped_threads=threads)), encoding="utf-8")
+                report = self.cli("analyze", self.trace, code=7)
+                self.assertEqual([f["category"] for f in report["findings"]], ["loss"] if lost else [])
+                self.assertEqual(report["artifacts"][0]["quality"]["warnings"][:2],
+                                 ["Summary duration disagrees with recorded window end",
+                                  "Trace events dropped" if lost else "Summary reports incomplete trace data"])
+
+    def test_malformed_interval_loss_details(self):
+        path = self.folder / "aps5-summary.jsonl"
+        row = dict(SUMMARY, interval_start_s=0, interval_end_s=1, trace_dropped=True)
+        for threads in ([], {"worker": 1}, {"worker": {"events_lost": -1}}):
+            with self.subTest(threads=threads):
+                path.write_text(json.dumps(dict(row, trace_dropped_threads=threads)), encoding="utf-8")
+                self.assertIn("trace_dropped_threads", self.cli("analyze", path, code=3)["errors"][0]["message"])
+
     def test_incomplete(self):
         marker = {"name": "trace buffer full", "ph": "i", "ts": 1500, "tid": 1, "args": {"events_lost": 8}}
         self.trace.write_bytes(gzip.compress(json.dumps(EVENTS + [marker]).encode()))
