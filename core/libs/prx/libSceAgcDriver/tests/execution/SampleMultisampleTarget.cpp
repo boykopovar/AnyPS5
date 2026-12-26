@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
 #include "prx/libSceAgcDriver/Execution/include/DisplayBuffer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Recipe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
@@ -3082,13 +3083,27 @@ void BufferPublication(std::unique_ptr<AgcDriver::VulkanDevice>& device) {
         }
     }
     Require(movedBindings == 1u, "the moved dispatch does not have one read-only buffer");
-    check([&] { dispatch(movedProgram); }, false, FillOnes);
+    std::shared_ptr<const AgcDriver::Recipe> movedRecipe;
+    check([&] { device->Dispatch(movedProgram, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(BufferLoadCode.data()), nullptr, &movedRecipe); }, false, FillOnes);
     const auto afterMoves = AgcDriver::VulkanDevice::DispatchMoveCounts();
     const auto afterCache = AgcDriver::VulkanDevice::DispatchCacheCounts();
     Require(afterMoves.moved == beforeMoves.moved + 1u, "the moved native buffer did not record template reuse (cache-misses=" + std::to_string(afterCache.misses - beforeCache.misses) + ", cache-invalidated=" + std::to_string(afterCache.invalidated - beforeCache.invalidated) + ", checked=" + std::to_string(afterMoves.checked - beforeMoves.checked) + ", exact=" + std::to_string(afterMoves.exact - beforeMoves.exact) + ", moved=" + std::to_string(afterMoves.moved - beforeMoves.moved) + ", refused=" + std::to_string(afterMoves.refused - beforeMoves.refused) + ", filtered=" + std::to_string(afterMoves.filtered - beforeMoves.filtered) + ", rebuilt=" + std::to_string(afterMoves.rebuilt - beforeMoves.rebuilt) + ", served=" + std::to_string(afterMoves.served - beforeMoves.served) + ", in-place=" + std::to_string(afterMoves.inPlace - beforeMoves.inPlace) + ")");
     Require(Refused(block.Address(), Threads * 4u, "the unused original dispatch buffer"), "the moved dispatch consumed or retired its unused original range");
     RequireNoMultisampleTarget(movedSource.Address(), static_cast<std::size_t>(MultisampledColorBytes(movedColor)), "after moved dispatch publication");
     std::puts("native moved dispatch: current source published and unused old guard retained");
+    Require(movedRecipe != nullptr && movedRecipe->movesBuffers, "the moved dispatch did not capture a moved recipe");
+    const auto movedHit = device->PrepareRecipe(movedRecipe, false);
+    Require(movedHit != nullptr, "the moved dispatch recipe did not prepare");
+    Draw(*device, TargetState(movedColor));
+    NoteColorMetadataFill(movedSource.Address(), static_cast<std::size_t>(MultisampledColorBytes(movedColor)), 0u);
+    CheckUniform(LoadSamples(*device, movedSource), std::array<float, 4>{}, "before moved recipe publication");
+    check([&] {
+        AgcDriver::VulkanDevice::IndirectOutcome outcome{};
+        const auto replay = device->DispatchRecipe(movedProgram, 1u, 1u, 1u, 0u, reinterpret_cast<std::uintptr_t>(BufferLoadCode.data()), movedHit, outcome);
+        Require(replay == AgcDriver::RecipeOutcome::Recorded, "the moved dispatch recipe did not replay");
+    }, false, 0u);
+    Require(Refused(block.Address(), Threads * 4u, "the unused original recipe buffer"), "the moved recipe retired its unused original range");
+    RequireNoMultisampleTarget(movedSource.Address(), static_cast<std::size_t>(MultisampledColorBytes(movedColor)), "after moved recipe publication");
 
 }
 
