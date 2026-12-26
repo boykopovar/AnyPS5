@@ -1,6 +1,7 @@
 #ifndef CORE_SHADER_RECOMPILIER_CONTROLFLOW_INCLUDE_CONTROLFLOW_REQUESTSERIALIZER_HPP
 #define CORE_SHADER_RECOMPILIER_CONTROLFLOW_INCLUDE_CONTROLFLOW_REQUESTSERIALIZER_HPP
 
+#include <array>
 #include <memory>
 #include <optional>
 #include <string>
@@ -41,12 +42,28 @@ namespace ShaderRecompiler {
         std::optional<MeshTargetLimits> mesh;
         std::optional<TessellationTargetLimits> tessellation;
         std::unique_ptr<DeserializedGraphicsCompileContext> graphicsStorage;
+        std::optional<std::uint32_t> runtimeGraphicsFields;
+        std::optional<bool> runtimeDescriptorFields;
         RecompileRequest request{};
     };
 
     inline constexpr std::uint32_t DescriptorLimitsRequestVersion = 83u;
     inline constexpr std::uint32_t SharedInt64AtomicsRequestVersion = 89u;
     inline constexpr std::uint32_t CoupledDenormsRequestVersion = 92u;
+
+    struct RequestTargetFlag {
+        std::uint32_t bit;
+        bool SpirvTarget::*member;
+    };
+
+    inline constexpr std::uint32_t GraphicsFieldsRequestVersion = 93u;
+    inline constexpr std::array GraphicsFieldsTargetFlags{
+        RequestTargetFlag{1u << 8u, &SpirvTarget::sharedInt64Atomics},
+        RequestTargetFlag{1u << 9u, &SpirvTarget::coupledF16F64Denorms},
+    };
+    inline constexpr std::uint32_t RuntimeGraphicsFieldsOff = 0u;
+    inline constexpr std::uint32_t RuntimeGraphicsFieldsAll = 1u;
+    inline constexpr std::uint32_t RuntimeGraphicsFieldsStride = 2u;
 
     class RequestSerializer {
     public:

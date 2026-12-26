@@ -343,12 +343,35 @@ if(BUILD_TESTING)
     add_test_executable(request_serializer_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/tests/RequestSerializerTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/ControlFlow/src/RequestSerializer.cpp)
+    set(spirvTargetHeader "${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/Recompiler.hpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${spirvTargetHeader}")
+    file(STRINGS "${spirvTargetHeader}" spirvTargetLines REGEX "^(struct [A-Za-z0-9]+ |    bool [A-Za-z0-9]+( = (true|false))?;)")
+    set(spirvTargetBools "")
+    set(inSpirvTarget OFF)
+    foreach(line IN LISTS spirvTargetLines)
+        if(line MATCHES "^struct ([A-Za-z0-9]+)")
+            string(COMPARE EQUAL "${CMAKE_MATCH_1}" "SpirvTarget" inSpirvTarget)
+        elseif(inSpirvTarget AND line MATCHES "^    bool ([A-Za-z0-9]+)")
+            string(APPEND spirvTargetBools "{\"${CMAKE_MATCH_1}\", &ShaderRecompiler::SpirvTarget::${CMAKE_MATCH_1}},\n")
+        endif()
+    endforeach()
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/request_serializer/SpirvTargetBools.inc" CONTENT "${spirvTargetBools}" @ONLY)
     target_include_directories(request_serializer_tests PRIVATE
+        ${CMAKE_CURRENT_BINARY_DIR}/request_serializer
         ${CMAKE_CURRENT_SOURCE_DIR}/core/libs
         ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler
         ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/ControlFlow/include)
     add_test(NAME request_serializer COMMAND request_serializer_tests)
+    set_property(TEST request_serializer APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_RUNTIME_GRAPHICS_FIELDS=unset:")
     set_tests_properties(request_serializer PROPERTIES TIMEOUT 20)
+    add_test(NAME request_serializer_runtime_descriptor COMMAND request_serializer_tests)
+    set_tests_properties(request_serializer_runtime_descriptor PROPERTIES TIMEOUT 20 ENVIRONMENT "APS5_RUNTIME_DESCRIPTOR_FIELDS=1" ENVIRONMENT_MODIFICATION "APS5_RUNTIME_GRAPHICS_FIELDS=unset:")
+    foreach(mode IN ITEMS 1 stride)
+        add_test(NAME request_serializer_runtime_graphics_${mode} COMMAND request_serializer_tests --layouts)
+        set_tests_properties(request_serializer_runtime_graphics_${mode} PROPERTIES TIMEOUT 20 ENVIRONMENT "APS5_RUNTIME_GRAPHICS_FIELDS=${mode}")
+    endforeach()
+    add_test(NAME request_serializer_runtime_descriptor_graphics COMMAND request_serializer_tests --layouts)
+    set_tests_properties(request_serializer_runtime_descriptor_graphics PROPERTIES TIMEOUT 20 ENVIRONMENT "APS5_RUNTIME_DESCRIPTOR_FIELDS=1;APS5_RUNTIME_GRAPHICS_FIELDS=1")
     find_package(Python3 QUIET COMPONENTS Interpreter)
     add_test_executable(shader_ir_use_rewrite_tests
         core/shader/recompiler/IntermediateRepresentation/tests/UseRewrite.cpp

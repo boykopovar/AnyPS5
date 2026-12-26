@@ -2821,6 +2821,10 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     enabled.shaderStorageImageArrayDynamicIndexing = available.shaderStorageImageArrayDynamicIndexing;
     if (enabled.shaderSampledImageArrayDynamicIndexing) state->capabilities.push_back(spv::CapabilitySampledImageArrayDynamicIndexing);
     if (enabled.shaderStorageImageArrayDynamicIndexing) state->capabilities.push_back(spv::CapabilityStorageImageArrayDynamicIndexing);
+    if (ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFields(false)) {
+        enabled.shaderStorageBufferArrayDynamicIndexing = available.shaderStorageBufferArrayDynamicIndexing;
+        if (enabled.shaderStorageBufferArrayDynamicIndexing) state->capabilities.push_back(spv::CapabilityStorageBufferArrayDynamicIndexing);
+    }
     VkPhysicalDeviceDescriptorIndexingFeaturesEXT descriptorIndexingFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT};
     if (hasExtension(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &descriptorIndexingFeatures};
@@ -5997,7 +6001,8 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.srgbDecodeFormats = state->srgbDecodeFormats & ~state->srgbCopyFormats;
     target.storageReadFormats = state->storageReadFormats;
     target.maxImageArrayLayers = limits.maxImageArrayLayers;
-    if (state->bindlessImages || ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true)) {
+    if (state->bindlessImages || ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true) ||
+        ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFields(false)) {
         Graphics::Context tables{};
         tables.physical = state->physical;
         tables.formatProperties = state->InstanceFunction<PFN_vkGetPhysicalDeviceFormatProperties>("vkGetPhysicalDeviceFormatProperties");
@@ -6075,10 +6080,63 @@ std::pair<VkBuffer, std::uint64_t> VulkanDevice::scratchPoolHeader(const ShaderR
     return {found->second->buffer->Handle(), found->second->headerBytes};
 }
 
+namespace {
+
+VulkanDevice::DescriptorLimitsForTest& descriptorLimitClamp() {
+    static VulkanDevice::DescriptorLimitsForTest clamp;
+    return clamp;
+}
+
+std::mutex& descriptorLimitClampMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::atomic<bool> descriptorLimitsClamped{false};
+
+void clampDescriptorLimits(Graphics::Context& context) {
+    if (!descriptorLimitsClamped.load(std::memory_order_acquire)) return;
+    VulkanDevice::DescriptorLimitsForTest clamp;
+    {
+        std::lock_guard lock(descriptorLimitClampMutex());
+        clamp = descriptorLimitClamp();
+    }
+    const auto apply = [](std::uint32_t value, auto&... limits) {
+        if (value == 0u) return;
+        ((limits = std::min<std::uint32_t>(limits, value)), ...);
+    };
+    auto& indexed = context.descriptorIndexingLimits;
+    apply(clamp.stageStorageBuffers, context.limits.maxPerStageDescriptorStorageBuffers);
+    apply(clamp.updateAfterBindStageStorageBuffers != 0u ? clamp.updateAfterBindStageStorageBuffers : clamp.stageStorageBuffers, indexed.maxPerStageDescriptorUpdateAfterBindStorageBuffers);
+    apply(clamp.stageResources, context.limits.maxPerStageResources);
+    apply(clamp.updateAfterBindStageResources != 0u ? clamp.updateAfterBindStageResources : clamp.stageResources, indexed.maxPerStageUpdateAfterBindResources);
+    apply(clamp.setStorageBuffers, context.limits.maxDescriptorSetStorageBuffers, indexed.maxDescriptorSetUpdateAfterBindStorageBuffers);
+    if (!clamp.storageBufferUpdateAfterBind) context.storageBufferUpdateAfterBind = false;
+}
+
+}
+
+void VulkanDevice::ClampDescriptorLimitsForTest(std::uint32_t stageStorageBuffers, std::uint32_t stageResources, std::uint32_t setStorageBuffers) {
+    ClampDescriptorLimitsForTest({stageStorageBuffers, stageResources, setStorageBuffers});
+}
+
+void VulkanDevice::ClampDescriptorLimitsForTest(const DescriptorLimitsForTest& limits) {
+    std::lock_guard lock(descriptorLimitClampMutex());
+    descriptorLimitClamp() = limits;
+    descriptorLimitsClamped.store(true, std::memory_order_release);
+}
+
 Graphics::Context VulkanDevice::graphicsContext() const {
     static const bool noCache = std::getenv("APS5_NO_CONTEXT_CACHE") != nullptr;
-    if (state->contextReady && !noCache) return state->context;
-    return buildContext();
+    if (state->contextReady && !noCache) {
+        if (!descriptorLimitsClamped.load(std::memory_order_acquire)) return state->context;
+        auto context = state->context;
+        clampDescriptorLimits(context);
+        return context;
+    }
+    auto context = buildContext();
+    clampDescriptorLimits(context);
+    return context;
 }
 
 void VulkanDevice::describeDescriptorIndexing(Graphics::Context& context) const {
@@ -6250,6 +6308,12 @@ VulkanDevice::IndirectDrawSupport VulkanDevice::DrawIndirectSupport() const {
 
 std::optional<std::string> VulkanDevice::KnownDrawRejection(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const {
     return Graphics::KnownValidationFailure(graphicsContext(), shaders, graphics);
+}
+
+bool VulkanDevice::DrawDescriptorsFit(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const {
+    static const bool noCache = std::getenv("APS5_NO_CONTEXT_CACHE") != nullptr;
+    if (state->contextReady && !noCache && !descriptorLimitsClamped.load(std::memory_order_acquire)) return Graphics::DrawDescriptorsFit(state->context, graphics, shaders);
+    return Graphics::DrawDescriptorsFit(graphicsContext(), graphics, shaders);
 }
 
 void VulkanDevice::ColorMetadataPass(const Graphics::ColorMetadataPass& pass) {

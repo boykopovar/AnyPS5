@@ -585,6 +585,7 @@ struct GraphicsCompileContext {
     GraphicsDrawParameters draw;
     std::optional<MeshBarycentricLayout> meshBarycentrics;
     bool emulateBarycentrics = false;
+    bool specializedImageSelectors = false;
 };
 
 struct RecompileRequest {
