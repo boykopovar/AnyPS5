@@ -306,7 +306,18 @@ int main(int argc, char** argv) {
     Require(std::all_of(freshLock + 8, freshLock + 16, [](auto b) { return b == 0; }), "Initialize clears both codec flags");
     Require(std::all_of(freshLock + 16, fresh + sizeof(fresh), [](auto b) { return b == 0xa5; }), "Initialize writes nothing past the flags");
     Require(sceAudiodecTerminate(fresh) == 0, "release the caller context");
-    Require(sceAudiodecInitialize(reinterpret_cast<void*>(0x10)) == static_cast<int>(0x80930005u), "Initialize unwritable context");
+    const auto initializeFaults = [](void* value) {
+        try {
+            sceAudiodecInitialize(value);
+        } catch (const std::runtime_error& error) {
+            const char* message = error.what();
+            constexpr const char* name = "sceAudiodecInitialize";
+            return std::strncmp(message, name, std::strlen(name)) == 0 && std::strstr(message, "faults on") != nullptr;
+        }
+        return false;
+    };
+    Require(initializeFaults(reinterpret_cast<void*>(0x10)), "Initialize unwritable context faults");
+    Require(initializeFaults(reinterpret_cast<void*>(UINTPTR_MAX - 0xFu)), "Initialize wrapping context faults");
 
     bool termNullCaught = false;
     try {

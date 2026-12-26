@@ -14,7 +14,7 @@ if(NOT curlMbedDefinitions)
     set(curlMbedDefinitions "")
 endif()
 get_target_property(curlNgBinaryDir nghttp2_static BINARY_DIR)
-set(curlProjectSetup "include([=[${CMAKE_CURRENT_SOURCE_DIR}/src/SocketBackend.cmake]=])\n")
+set(curlProjectSetup "include([=[${CMAKE_CURRENT_SOURCE_DIR}/src/SocketBackend.cmake]=])\ninclude([=[${CMAKE_CURRENT_SOURCE_DIR}/src/FileBackend.cmake]=])\n")
 if(DEFINED CMAKE_C_COMPILER_LAUNCHER)
     file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/CompilerLauncher.cmake
         CONTENT "set(CMAKE_C_COMPILER_LAUNCHER [=[@CMAKE_C_COMPILER_LAUNCHER@]=])\n" @ONLY)
@@ -69,7 +69,7 @@ if(CMAKE_TOOLCHAIN_FILE)
 endif()
 if(APPLE)
     string(REPLACE ";" "|" curlBackendArchitectures "${CMAKE_OSX_ARCHITECTURES}")
-    list(APPEND curlBackendOptions -DCMAKE_OSX_ARCHITECTURES:STRING=${curlBackendArchitectures})
+    list(APPEND curlBackendOptions -DCMAKE_OSX_ARCHITECTURES:STRING=${curlBackendArchitectures} -DHAVE_POLL_FINE:BOOL=ON)
 endif()
 
 ExternalProject_Add(anyps5_curl_build
@@ -102,6 +102,7 @@ endif()
 
 add_library(libcurl SHARED EXCLUDE_FROM_ALL
     Export.cpp
+    src/CurlFiles.cpp
     src/CurlFormat.cpp
     src/CurlSockets.cpp
     src/FormFree.cpp
@@ -140,7 +141,7 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libcurl>")
     endif()
 
-    set(curlTestTopics Utility Url SlistMime Options Handles Transfers MimeCallback Allocators Sockets Format)
+    set(curlTestTopics Utility Url SlistMime Options Handles Transfers MimeCallback Allocators Sockets Format FormatStreams)
     foreach(test_topic IN LISTS curlTestTopics)
         set(test_name guest_curl_${test_topic}_tests)
         string(TOLOWER "${test_topic}" test_slug)
@@ -149,6 +150,9 @@ if(BUILD_TESTING)
         target_link_libraries(${test_name} PRIVATE libcurl libkernel libc)
         if(test_topic MATCHES "^(Transfers|MimeCallback)$")
             target_link_libraries(${test_name} PRIVATE anyps5_curl_backend)
+        endif()
+        if(test_topic STREQUAL "Transfers" AND WIN32)
+            target_sources(${test_name} PRIVATE src/CurlFiles.cpp)
         endif()
         if(test_topic STREQUAL "Sockets" AND WIN32)
             target_link_libraries(${test_name} PRIVATE ws2_32)
@@ -161,4 +165,15 @@ if(BUILD_TESTING)
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libcurl>")
         endif()
     endforeach()
+
+    add_test_executable(guest_curl_Escape_tests tests/CurlEscape.cpp)
+    target_include_directories(guest_curl_Escape_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_curl_Escape_tests PRIVATE libcurl libkernel libc)
+    configure_windows_unwind(guest_curl_Escape_tests)
+    add_test(NAME guest_curl_escape COMMAND guest_curl_Escape_tests)
+    set_tests_properties(guest_curl_escape PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_curl_escape PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libcurl>")
+    endif()
 endif()

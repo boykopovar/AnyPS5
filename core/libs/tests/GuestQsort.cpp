@@ -458,13 +458,15 @@ bool CheckMergesort() {
     Element six[6] = {};
     correct &= faults(six, 6) && faults(nullptr, 2);
     correct &= allocations == allocated + 3 && releases == released + 3;
-    bool nullBaseThrew = false;
+    *__error_nid_postfix() = 71;
+    bool nullBaseFaulted = false;
     try {
         mergesort_nid_postfix(nullptr, 2, sizeof(Element), CompareKeys);
-    } catch (const std::invalid_argument&) {
-        nullBaseThrew = true;
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        nullBaseFaulted = std::strncmp(message, "mergesort_nid_postfix", 21) == 0 && std::strstr(message, "faults on") != nullptr && *__error_nid_postfix() == 71;
     }
-    correct &= nullBaseThrew;
+    correct &= nullBaseFaulted && allocations == allocated + 4 && releases == released + 4;
     if (!correct) std::fprintf(stderr, "mergesort failed\n");
     return correct;
 }

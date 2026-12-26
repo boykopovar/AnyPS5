@@ -58,13 +58,13 @@ int main() {
     sceLibcInternalHeapErrorReportForGame_nid_postfix(heap, &block, 1);
     std::memset(heap + 0x3F4, 0, sizeof(number));
     sceLibcInternalHeapErrorReportForGame_nid_postfix(heap, &block, 2);
-    bool threw = false;
+    bool faulted = false;
     try {
         sceLibcInternalHeapErrorReportForGame_nid_postfix(nullptr, &block, 1);
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        faulted = std::string(error.what()).find("faults on") != std::string::npos;
     }
-    Require(threw, "null heap accepted");
+    Require(faulted, "null heap did not fault");
     std::fflush(stdout);
     const bool closed = _Stdout_nid_postfix.Close() == 0;
     bool closedThrew = false;

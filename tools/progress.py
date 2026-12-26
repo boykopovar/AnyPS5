@@ -7,6 +7,7 @@ import heapq
 import json
 import os
 import re
+import stat
 import sys
 import xml.etree.ElementTree as ET
 import textwrap
@@ -1774,7 +1775,10 @@ def validate_snapshot(snapshot):
 
 def regenerate_isa_forms(xml):
     raw = xml.read_bytes()
-    text = raw.decode("utf-8")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{xml}: {error}") from error
     try:
         metadata = ET.fromstring(text)
     except ET.ParseError as error:
@@ -1871,7 +1875,13 @@ def main(argv=None):
             try:
                 if args.regenerate_isa_forms:
                     return regenerate_isa_forms(args.regenerate_isa_forms)
-                isa_profiles.write_gfx1013_forms(ISA_GFX1013, *(path.read_text(encoding="utf-8") for path in args.regenerate_gfx1013_forms))
+                texts = []
+                for path in args.regenerate_gfx1013_forms:
+                    try:
+                        texts.append(path.read_text(encoding="utf-8"))
+                    except UnicodeDecodeError as error:
+                        raise ValueError(f"{path}: {error}") from error
+                isa_profiles.write_gfx1013_forms(ISA_GFX1013, *texts)
                 return 0
             except (OSError, ValueError) as error:
                 parser.error(str(error))
@@ -1887,6 +1897,39 @@ def main(argv=None):
                 validate_open_pr_progress(open_pr_progress)
             except (OSError, ValueError, RecursionError) as error:
                 parser.error(f"{args.open_pr_estimate}: {error}")
+        if args.output:
+            try:
+                output_info = args.output.lstat()
+            except FileNotFoundError:
+                output_info = None
+            except OSError as error:
+                parser.error(f"{args.output}: {error.strerror or error}")
+            if output_info is None:
+                try:
+                    ancestor = args.output.parent
+                    while True:
+                        try:
+                            ancestor_info = ancestor.lstat()
+                            break
+                        except FileNotFoundError:
+                            if ancestor == ancestor.parent:
+                                ancestor_info = None
+                                break
+                            ancestor = ancestor.parent
+                    if ancestor_info is not None:
+                        ancestor_info = ancestor.stat()
+                except OSError as error:
+                    parser.error(f"{args.output}: {error.strerror or error}")
+                if ancestor_info is not None and not stat.S_ISDIR(ancestor_info.st_mode):
+                    parser.error(f"{args.output}: {ancestor} is not a directory")
+            else:
+                if stat.S_ISLNK(output_info.st_mode):
+                    try:
+                        output_info = args.output.stat()
+                    except OSError as error:
+                        parser.error(f"{args.output}: {error.strerror or error}")
+                if not stat.S_ISDIR(output_info.st_mode):
+                    parser.error(f"{args.output}: report output must be a directory")
         try:
             libraries, shaders = collect_libraries(), collect_shaders()
         except FileNotFoundError as error:
@@ -1898,9 +1941,10 @@ def main(argv=None):
         try:
             shader_source = collect_shader_source(args.root)
         except shader_scan.ScanError as error:
+            source_root = args.root or ROOT
             if args.require_shader_source:
-                parser.error(str(error))
-            print(f"warning: {error}; the shader source numbers are left out", file=sys.stderr)
+                parser.error(f"{source_root}: {error}")
+            print(f"warning: {source_root}: {error}; the shader source numbers are left out", file=sys.stderr)
             shader_source = None
         try:
             libraries = select_libraries(libraries, args.module or [])

@@ -20,6 +20,10 @@ class GuestFaultError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
+class GuestPathAmbiguityError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 extern "C" [[noreturn]] void GuestFault_nid_no_patch(const char* funcName);
 extern "C" [[noreturn]] void GuestFaultAt_nid_no_patch(const char* funcName, const char* file, int line);
 #define GuestFault_nid_no_patch(name) GuestFaultAt_nid_no_patch(name, __FILE__, __LINE__)
@@ -32,6 +36,7 @@ float SonyStrtofHost_nid_no_patch(const char* str, char** end);
 long double SonyStrtoldHost_nid_no_patch(const char* str, char** end);
 long long SonyStrtollHost_nid_no_patch(const char* str, char** end, int base);
 unsigned long long SonyStrtoullHost_nid_no_patch(const char* str, char** end, int base);
+extern "C" void SincosHost_nid_no_patch(double x, double* sine, double* cosine);
 extern "C" int KeepHostStandardError_nid_no_patch();
 extern "C" int KeepHostStandardOutput_nid_no_patch();
 extern "C" int WideToMultibyteChecked_nid_no_patch(std::size_t* result, char* destination, std::size_t capacity, const std::uint16_t* source, std::size_t limit);
@@ -53,11 +58,17 @@ extern "C" int CopyGuestString_nid_no_patch(const char* source, std::size_t maxi
 extern "C" int CopyGuestPath_nid_no_patch(const char* source, std::string& destination);
 
 extern "C" std::filesystem::path ResolvePath_nid_no_patch(const char* path);
+extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& directory, const char* path, std::filesystem::path& resolved);
+extern "C" const char* SetResolutionBase_nid_no_patch(const char* base) noexcept;
 extern "C" bool GuestReadable_nid_no_patch(const void* source, std::size_t bytes);
 extern "C" bool GuestWritable_nid_no_patch(void* destination, std::size_t bytes);
 extern "C" bool GuestExecutableAddress_nid_no_patch(std::uintptr_t address);
 extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source, std::size_t bytes);
 extern "C" long double PowerScaled_nid_no_patch(long double base, long double exp, short* scale);
+extern "C" short ScaleDouble_nid_no_patch(double* value, std::int64_t exponent);
+extern "C" short ScaleFloat_nid_no_patch(float* value, std::int64_t exponent);
+extern "C" short UnscaleDouble_nid_no_patch(short* exponent, double* value);
+extern "C" short UnscaleFloat_nid_no_patch(short* exponent, float* value);
 extern "C" bool GuestCopyOutRows_nid_no_patch(void* destination, std::size_t destinationPitch, const void* source, std::size_t sourcePitch, std::size_t rowBytes, std::size_t rows);
 extern "C" bool GuestCopyIn_nid_no_patch(void* destination, const void* source, std::size_t bytes);
 extern "C" void GuestFaultCopyReinstall_nid_no_patch();
@@ -66,6 +77,9 @@ extern "C" std::filesystem::path ResolvePathOrRelinkedModule_nid_no_patch(const 
 extern "C" std::filesystem::path ResolvePreferredModulePath_nid_no_patch(const char* path);
 extern "C" std::filesystem::path ResolveArchivedPath_nid_no_patch(const char* path, bool module = false);
 extern "C" std::filesystem::path ResolveDiskPath_nid_no_patch(const char* path);
+#ifndef _WIN32
+extern "C" bool InsideApp0_nid_no_patch(const std::filesystem::path& directory);
+#endif
 extern "C" std::filesystem::path RelinkedModulePath_nid_no_patch(const std::filesystem::path& path);
 extern "C" int SetWorkingDirectory_nid_no_patch(const char* resolved);
 extern "C" bool FinalPathComponentIsDot_nid_no_patch(const char* path);
@@ -144,8 +158,14 @@ struct PthreadSyncForwards_nid_no_patch {
     int (APS5_VABI* detach)(void*);
     int (APS5_VABI* join)(void*, void**);
     void (APS5_VABI* yield)();
+    int (APS5_VABI* mutexTimedlock)(void**, unsigned int);
+    int (APS5_VABI* condTimedwait)(void**, void**, unsigned int);
+    void (APS5_VABI* cleanupPush)(void (APS5_VABI*)(void*), void*, void*);
+    void (APS5_VABI* cleanupPop)(int);
+    bool (*reapRaised)();
 };
 extern "C" void RegisterPthreadSyncForwards_nid_no_patch(const PthreadSyncForwards_nid_no_patch* forwards);
+extern "C" void ReapRaisedDeliveries_nid_no_patch();
 
 #define APS5_INVALID_ARG_EX throw std::invalid_argument(std::string(__func__) + ": invalid argument")
 

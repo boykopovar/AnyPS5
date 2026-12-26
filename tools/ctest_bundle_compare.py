@@ -1,6 +1,8 @@
 import argparse
 import collections
+import errno
 import hashlib
+import io
 import json
 import math
 import os
@@ -247,10 +249,14 @@ def _case_state(status, details):
             messages = {detail["message"] for detail in details}
             if len(messages) == 1:
                 message = next(iter(messages))
-                windows_exception = re.fullmatch(r"Exit code 0xc[0-9a-f]{7}", message or "")
-                if windows_exception or message in {
-                        "Timeout", "SEGFAULT", "ILLEGAL", "INTERRUPT", "NUMERICAL",
-                        "Subprocess aborted", "BAD_COMMAND",
+                numbered_exception = re.fullmatch(r"Exit code 0xc[0-9a-f]{7}|Signal [1-9][0-9]*", message or "")
+                if numbered_exception or message in {
+                        "Timeout", "SEGFAULT", "ILLEGAL", "INTERRUPT", "NUMERICAL", "BAD_COMMAND",
+                        "Bus error", "Subprocess aborted", "Subprocess killed", "Subprocess terminated",
+                        "SIGHUP", "SIGQUIT", "SIGTRAP", "SIGIOT", "SIGUSR1", "SIGUSR2", "SIGPIPE", "SIGALRM",
+                        "SIGSTKFLT", "SIGCHLD", "SIGCLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU",
+                        "SIGURG", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGPOLL", "SIGIO",
+                        "SIGPWR", "SIGSYS", "SIGUNUSED",
                 }:
                     return "error", None
             if messages.difference({None, "", "Failed"}):
@@ -558,6 +564,32 @@ def render_ctest_bundle_comparison(report):
     return "\n".join(lines)
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -571,12 +603,18 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if (args.expect_baseline_head is None) != (args.expect_candidate_head is None):
         parser.error("expected source heads must be supplied together")
+    def load(path, expected_head):
+        try:
+            return load_ctest_bundle(path, expected_head)
+        except (OSError, ValueError, TypeError, RecursionError) as error:
+            raise ValueError(f"{path}: {error}") from error
+
     try:
-        baseline = load_ctest_bundle(args.baseline, args.expect_baseline_head)
-        candidate = load_ctest_bundle(args.candidate, args.expect_candidate_head)
+        baseline = load(args.baseline, args.expect_baseline_head)
+        candidate = load(args.candidate, args.expect_candidate_head)
         report = compare_ctest_bundles(baseline, candidate)
-        print(json.dumps(report, ensure_ascii=False, sort_keys=True, allow_nan=False) if args.json else
-              render_ctest_bundle_comparison(report))
+        write_stdout((json.dumps(report, ensure_ascii=False, sort_keys=True, allow_nan=False) if args.json else
+                      render_ctest_bundle_comparison(report)) + "\n")
     except (OSError, ValueError, TypeError, RecursionError) as error:
         print(f"CTest bundle comparison: {error}", file=sys.stderr)
         return 2

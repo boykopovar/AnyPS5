@@ -9,9 +9,10 @@ if(BUILD_TESTING)
     target_link_libraries(guest_fios2_tests PRIVATE libSceFios2 libkernel libc)
     configure_windows_unwind(guest_fios2_tests)
     add_test(NAME guest_fios2 COMMAND guest_fios2_tests)
-    set_tests_properties(guest_fios2 PROPERTIES TIMEOUT 20)
+    add_test(NAME guest_fios2_overlay_reads COMMAND guest_fios2_tests --overlay-reads)
+    set_tests_properties(guest_fios2 guest_fios2_overlay_reads PROPERTIES TIMEOUT 20)
     if(WIN32)
-        set_tests_properties(guest_fios2 PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_fios2 guest_fios2_overlay_reads PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFios2>")
     endif()
 
@@ -98,6 +99,17 @@ if(BUILD_TESTING)
     set_tests_properties(guest_fios2_iofilter_cache_bounds PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_fios2_iofilter_cache_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFios2>")
+    endif()
+
+    add_test_executable(guest_fios2_psarc_dearchiver_guest_pointers_tests ${LIBS_INCLUDE_DIR}/tests/GuestFios2PsarcDearchiverGuestPointers.cpp)
+    target_include_directories(guest_fios2_psarc_dearchiver_guest_pointers_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_fios2_psarc_dearchiver_guest_pointers_tests PRIVATE libSceFios2 libkernel libc)
+    configure_windows_unwind(guest_fios2_psarc_dearchiver_guest_pointers_tests)
+    add_test(NAME guest_fios2_psarc_dearchiver_guest_pointers COMMAND guest_fios2_psarc_dearchiver_guest_pointers_tests)
+    set_tests_properties(guest_fios2_psarc_dearchiver_guest_pointers PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_fios2_psarc_dearchiver_guest_pointers PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFios2>")
     endif()
 

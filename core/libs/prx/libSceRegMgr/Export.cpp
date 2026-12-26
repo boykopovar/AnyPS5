@@ -504,7 +504,7 @@ char* APS5_VABI sceRegMgrStrncpy(char* destination, const char* source, std::siz
     while (offset < size && !terminated) {
         if (offset > UINTPTR_MAX - srcAddress || offset > UINTPTR_MAX - dstAddress) {
             errno = savedErrno;
-            return reinterpret_cast<char*>(static_cast<std::uintptr_t>(1));
+            GuestFault_nid_no_patch(__func__);
         }
         const std::size_t count = std::min(size - offset, chunk.size());
         const auto currentSrc = srcAddress + offset;
@@ -523,7 +523,7 @@ char* APS5_VABI sceRegMgrStrncpy(char* destination, const char* source, std::siz
                 if (index > UINTPTR_MAX - currentSrc ||
                     !GuestCopyIn_nid_no_patch(&character, reinterpret_cast<const void*>(currentSrc + index), 1)) {
                     errno = savedErrno;
-                    return reinterpret_cast<char*>(static_cast<std::uintptr_t>(1));
+                    GuestFault_nid_no_patch(__func__);
                 }
                 chunk[index] = character;
                 ++readCount;
@@ -536,7 +536,7 @@ char* APS5_VABI sceRegMgrStrncpy(char* destination, const char* source, std::siz
         if (readCount - 1 > UINTPTR_MAX - (dstAddress + offset) ||
             !GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(dstAddress + offset), chunk.data(), readCount)) {
             errno = savedErrno;
-            return reinterpret_cast<char*>(static_cast<std::uintptr_t>(1));
+            GuestFault_nid_no_patch(__func__);
         }
         offset += readCount;
     }
@@ -545,12 +545,12 @@ char* APS5_VABI sceRegMgrStrncpy(char* destination, const char* source, std::siz
         while (offset < size) {
             if (offset > UINTPTR_MAX - dstAddress) {
                 errno = savedErrno;
-                return reinterpret_cast<char*>(static_cast<std::uintptr_t>(1));
+                GuestFault_nid_no_patch(__func__);
             }
             const std::size_t count = std::min(size - offset, chunk.size());
             if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(dstAddress + offset), chunk.data(), count)) {
                 errno = savedErrno;
-                return reinterpret_cast<char*>(static_cast<std::uintptr_t>(1));
+                GuestFault_nid_no_patch(__func__);
             }
             offset += count;
         }
@@ -569,12 +569,12 @@ void* APS5_VABI sceRegMgrMemset(void* destination, int value, std::size_t size) 
     for (std::size_t offset = 0; offset < size;) {
         if (offset > UINTPTR_MAX - base) {
             errno = savedErrno;
-            return reinterpret_cast<void*>(static_cast<std::uintptr_t>(1));
+            GuestFault_nid_no_patch(__func__);
         }
         const std::size_t count = std::min(size - offset, fill.size());
         if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(base + offset), fill.data(), count)) {
             errno = savedErrno;
-            return reinterpret_cast<void*>(static_cast<std::uintptr_t>(1));
+            GuestFault_nid_no_patch(__func__);
         }
         offset += count;
     }

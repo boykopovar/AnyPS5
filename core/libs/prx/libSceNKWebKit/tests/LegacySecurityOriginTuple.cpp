@@ -1,11 +1,19 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 using NKWebKit::WebCoreAbi::LegacyOptionalSecurityOriginTuple;
 using NKWebKit::WtfAbi::String;
@@ -173,18 +181,93 @@ static void TestWideStrings() {
     Require(!parsed.get()->engaged);
 }
 
+std::uintptr_t g_rangeStart = 0;
+std::size_t g_rangeBytes = 0;
+std::size_t g_rangeTotal = 0;
+
+void CountRangeHook(std::uintptr_t address, std::size_t bytes) {
+    if (address >= g_rangeStart && address < g_rangeStart + g_rangeBytes) g_rangeTotal += bytes;
+}
+
+static void TestChunkBoundary() {
+    std::string identifier(5000, 'p');
+    identifier += "_host_80";
+    Origin(identifier, std::u16string(5000, u'p'), u"host", 80);
+}
+
+static void TestIdentifierReadBudget() {
+    const std::string identifier(1000, 'a');
+    const String text = Text(identifier);
+    LegacyOptionalSecurityOriginTuple parsed{};
+    g_rangeStart = reinterpret_cast<std::uintptr_t>(text.impl->data);
+    g_rangeBytes = text.impl->length;
+    g_rangeTotal = 0;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&CountRangeHook);
+    Require(fromDatabaseIdentifier(&parsed, &text) == &parsed);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(!parsed.engaged);
+    Require(g_rangeTotal == 2 * identifier.size());
+}
+
 static void TestInvalidArguments() {
     const String text = Text("http_host_80");
     LegacyOptionalSecurityOriginTuple parsed{};
     Require(ThrowsInvalidArgument([&] { fromDatabaseIdentifier(nullptr, &text); }));
     Require(ThrowsInvalidArgument([&] { fromDatabaseIdentifier(&parsed, nullptr); }));
     Require(!parsed.engaged && text.impl->refCount == 2);
+    Require(ThrowsInvalidArgument([&] { fromDatabaseIdentifier(&parsed, reinterpret_cast<const String*>(std::uintptr_t{0x10})); }));
+    StringImpl* const badImpl = reinterpret_cast<StringImpl*>(std::uintptr_t{0x10});
+    alignas(String) unsigned char rawString[sizeof(String)]{};
+    std::memcpy(rawString, &badImpl, sizeof(badImpl));
+    Require(ThrowsInvalidArgument([&] { fromDatabaseIdentifier(&parsed, reinterpret_cast<const String*>(rawString)); }));
+    StringImpl badChars{4, 3, reinterpret_cast<const void*>(std::uintptr_t{0x10}), 4};
+    String badString{&badChars};
+    Require(ThrowsInvalidArgument([&] { fromDatabaseIdentifier(&parsed, &badString); }));
+    Require(badChars.refCount == 4);
+#ifdef _WIN32
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr);
+    std::memset(page, 0xA5, 4096);
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+#else
+    void* mapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* page = static_cast<unsigned char*>(mapped);
+    std::memset(page, 0xA5, 4096);
+    Require(mprotect(page, 4096, PROT_READ) == 0);
+#endif
+    Require(ThrowsInvalidArgument([&] { fromDatabaseIdentifier(reinterpret_cast<LegacyOptionalSecurityOriginTuple*>(page), &text); }));
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+    auto* split = static_cast<unsigned char*>(VirtualAlloc(nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(split != nullptr);
+    std::memset(split, 0xA5, 8192);
+    DWORD splitPrevious = 0;
+    Require(VirtualProtect(split + 4096, 4096, PAGE_READONLY, &splitPrevious) != 0);
+#else
+    Require(munmap(page, 4096) == 0);
+    void* splitMapped = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(splitMapped != MAP_FAILED);
+    auto* split = static_cast<unsigned char*>(splitMapped);
+    std::memset(split, 0xA5, 8192);
+    Require(mprotect(split + 4096, 4096, PROT_READ) == 0);
+#endif
+    Require(ThrowsInvalidArgument([&] { fromDatabaseIdentifier(reinterpret_cast<LegacyOptionalSecurityOriginTuple*>(split + 4095), &text); }));
+    Require(split[4095] == 0xA5);
+#ifdef _WIN32
+    Require(VirtualFree(split, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(split, 8192) == 0);
+#endif
 }
 
 int main() {
     TestTheSeparators();
     TestThePort();
     TestWideStrings();
+    TestChunkBoundary();
+    TestIdentifierReadBudget();
     TestInvalidArguments();
     std::puts("libSceNKWebKit legacy security origin tuple tests passed");
     return 0;

@@ -419,12 +419,309 @@ void RunAtomics(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::uint32_
 }
 
 
+
+
+void RunScalarAtomicGlc64(AgcDriver::VulkanDevice& device, std::uint32_t waveSize) {
+    GuestBlock guest(true);
+    std::memset(guest.Data(), 0, BlockBytes);
+
+    constexpr std::uint64_t Initial = 0x12345678ffffffffull;
+    std::memcpy(guest.Data(), &Initial, sizeof(Initial));
+
+    alignas(256) std::array<std::uint32_t, 128> returned{};
+    returned.fill(0xdeadbeefu);
+
+    const auto address = reinterpret_cast<std::uintptr_t>(guest.Data());
+
+    std::vector<std::uint32_t> userData(10, 0u);
+
+    const auto output = BufferDescriptor(
+        returned.data(),
+        static_cast<std::uint32_t>(returned.size() * 4u)
+    );
+
+    std::copy(output.begin(), output.end(), userData.begin());
+
+    userData[8] = static_cast<std::uint32_t>(address);
+    userData[9] = static_cast<std::uint32_t>(address >> 32u);
+
+    alignas(256) constexpr std::array<std::uint32_t, 16> code{
+        0xbe8a0381u,
+        0xbe8b0380u,
+        0xbe8c0380u,
+        0xf6890284u,
+        0x18000000u,
+        0xbf8cc07fu,
+        0x7e04020au,
+        0x7e06020bu,
+        0x34080083u,
+        0xe0701000u,
+        0x80000204u,
+        0xe0701004u,
+        0x80000304u,
+        0xbf8cc07fu,
+        0xbf810000u,
+    };
+
+    const std::span<const std::uint32_t> shader(code);
+
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{
+        {reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(shader)}
+    }};
+
+    const ShaderRecompiler::ShaderComputeStageInfo compute{
+        {waveSize, 1, 1}, 0u, {false, false, false}, false, 1
+    };
+
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), shader, 0, {}},
+        {waveSize, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+
+    request.useCache = false;
+
+    const auto result = ShaderRecompiler::Recompile(request);
+
+    device.Dispatch(result, 1, 1, 1, {},
+                    reinterpret_cast<std::uintptr_t>(code.data()));
+    device.WaitIdle();
+
+    std::uint64_t finalValue = 0;
+    std::memcpy(&finalValue, guest.Data(), sizeof(finalValue));
+
+    std::printf(
+        "GLC64_WAVE%u_MEMORY=0x%016llx\n",
+        waveSize,
+        static_cast<unsigned long long>(finalValue)
+    );
+
+    Require(
+        finalValue == Initial + 1u,
+        "64-bit GLC atomic must execute once per wave"
+    );
+
+    for (std::uint32_t lane = 0; lane < waveSize; ++lane) {
+        const std::uint64_t oldValue =
+            static_cast<std::uint64_t>(returned[lane * 2u]) |
+            (static_cast<std::uint64_t>(returned[lane * 2u + 1u]) << 32u);
+
+        Require(
+            oldValue == Initial,
+            "64-bit GLC old value mismatch at lane " + std::to_string(lane)
+        );
+    }
+
+    std::printf("GLC64_WAVE%u_READBACK=PASS\n", waveSize);
+}
+
+void RunScalarAtomicGlc(AgcDriver::VulkanDevice& device, std::uint32_t waveSize) {
+    GuestBlock guest(true);
+    std::memset(guest.Data(), 0, BlockBytes);
+
+    constexpr std::uint32_t Initial = 0x12345678u;
+    std::memcpy(guest.Data(), &Initial, sizeof(Initial));
+
+    alignas(256) std::array<std::uint32_t, 64> returned{};
+    returned.fill(0xdeadbeefu);
+
+    const auto address = reinterpret_cast<std::uintptr_t>(guest.Data());
+
+    std::vector<std::uint32_t> userData(10, 0u);
+
+    const auto output = BufferDescriptor(
+        returned.data(),
+        static_cast<std::uint32_t>(returned.size() * 4u)
+    );
+
+    std::copy(output.begin(), output.end(), userData.begin());
+
+    userData[8] = static_cast<std::uint32_t>(address);
+    userData[9] = static_cast<std::uint32_t>(address >> 32u);
+
+    alignas(256) constexpr std::array<std::uint32_t, 11> code{
+        0xbe8a0381u,
+        0xbe8c0380u,
+        0xf6090284u,
+        0x18000000u,
+        0xbf8cc07fu,
+        0x7e04020au, 0x34060082u,
+        0xe0701000u,
+        0x80000203u,
+        0xbf8cc07fu,
+        0xbf810000u,
+    };
+
+    const std::span<const std::uint32_t> shader(code);
+
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{
+        {reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(shader)}
+    }};
+
+    const ShaderRecompiler::ShaderComputeStageInfo compute{
+        {waveSize, 1, 1}, 0u, {false, false, false}, false, 1
+    };
+
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), shader, 0, {}},
+        {waveSize, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+
+    request.useCache = false;
+
+    const auto result = ShaderRecompiler::Recompile(request);
+
+    device.Dispatch(result, 1, 1, 1, {},
+                    reinterpret_cast<std::uintptr_t>(code.data()));
+    device.WaitIdle();
+
+    std::uint32_t finalValue = 0;
+    std::memcpy(&finalValue, guest.Data(), sizeof(finalValue));
+
+    std::printf(
+        "GLC_WAVE%u_MEMORY=0x%08x\n",
+        waveSize, finalValue
+    );
+
+    Require(
+        finalValue == Initial + 1u,
+        "GLC atomic must execute once per wave"
+    );
+
+    for (std::uint32_t lane = 0; lane < waveSize; ++lane) {
+        Require(
+            returned[lane] == Initial,
+            "GLC wave " + std::to_string(waveSize) + " lane " + std::to_string(lane) + " returned " + Hex(returned[lane]) + ", expected " + Hex(Initial)
+        );
+    }
+
+    std::printf(
+        "GLC_WAVE%u_READBACK=PASS\n",
+        waveSize
+    );
+}
+
+void RunScalarAtomicPartialExec(AgcDriver::VulkanDevice& device, std::uint32_t waveSize) {
+    GuestBlock guest(true);
+    std::memset(guest.Data(), 0, BlockBytes);
+
+    const auto address = reinterpret_cast<std::uintptr_t>(guest.Data());
+
+    std::vector<std::uint32_t> userData(10, 0u);
+    userData[8] = static_cast<std::uint32_t>(address);
+    userData[9] = static_cast<std::uint32_t>(address >> 32u);
+
+    alignas(256) constexpr std::array<std::uint32_t, 8> code{
+        0xbe8a0381u,
+        0xbe8c0380u,
+        0xbefe03ffu,
+        0x55555555u,
+        0xf6080284u,
+        0x18000000u,
+        0xbf8cc07fu,
+        0xbf810000u,
+    };
+
+    const std::span<const std::uint32_t> shader(code);
+
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{
+        {reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(shader)}
+    }};
+
+    const ShaderRecompiler::ShaderComputeStageInfo compute{
+        {waveSize, 1, 1}, 0u, {false, false, false}, false, 1
+    };
+
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), shader, 0, {}},
+        {waveSize, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+
+    request.useCache = false;
+
+    const auto result = ShaderRecompiler::Recompile(request);
+
+    device.Dispatch(result, 1, 1, 1, {},
+                    reinterpret_cast<std::uintptr_t>(code.data()));
+    device.WaitIdle();
+
+    std::uint32_t actual = 0;
+    std::memcpy(&actual, guest.Data(), sizeof(actual));
+
+    std::printf("PARTIAL_EXEC_WAVE%u=%u\n", waveSize, actual);
+    Require(actual == 1u, "scalar atomic must execute once per wave");
+}
+
+void RunScalarAtomicWave(AgcDriver::VulkanDevice& device, std::uint32_t waveSize) {
+    GuestBlock guest(true);
+    std::memset(guest.Data(), 0, BlockBytes);
+
+    const auto address = reinterpret_cast<std::uintptr_t>(guest.Data());
+
+    std::vector<std::uint32_t> userData(10, 0u);
+    userData[8] = static_cast<std::uint32_t>(address);
+    userData[9] = static_cast<std::uint32_t>(address >> 32u);
+
+    alignas(256) constexpr std::array<std::uint32_t, 6> code{
+        0xbe8a0381u,
+        0xbe8c0380u,
+        0xf6080284u,
+        0x18000000u,
+        0xbf8cc07fu,
+        0xbf810000u,
+    };
+
+    const std::span<const std::uint32_t> shader(code);
+
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{
+        {reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(shader)}
+    }};
+
+    const ShaderRecompiler::ShaderComputeStageInfo compute{
+        {waveSize, 1, 1}, 0u, {false, false, false}, false, 1
+    };
+
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), shader, 0, {}},
+        {waveSize, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+
+    request.useCache = false;
+
+    const auto result = ShaderRecompiler::Recompile(request);
+
+    device.Dispatch(result, 1, 1, 1, {},
+                    reinterpret_cast<std::uintptr_t>(code.data()));
+    device.WaitIdle();
+
+    std::uint32_t actual = 0;
+    std::memcpy(&actual, guest.Data(), sizeof(actual));
+
+    std::printf("SCALAR_ATOMIC_WAVE%u=%u\n", waveSize, actual);
+    Require(actual == 1u, "scalar atomic must execute once per wave");
+}
+
 }
 
 int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        RunScalarAtomicGlc64(*device, 32);
+        RunScalarAtomicGlc64(*device, 64);
+        RunScalarAtomicGlc(*device, 32);
+        RunScalarAtomicGlc(*device, 64);
+        RunScalarAtomicPartialExec(*device, 32);
+        RunScalarAtomicPartialExec(*device, 64);
+        RunScalarAtomicWave(*device, 32);
+        RunScalarAtomicWave(*device, 64);
         GuestBlock writable(true);
         RunAtomics(*device, writable, 32);
         std::puts("global atomics tests passed");

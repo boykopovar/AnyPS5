@@ -148,19 +148,23 @@ bool InstallOwned(unsigned slots) {
 
 bool Install(unsigned slots) {
     const auto self = static_cast<pid_t>(syscall(SYS_gettid));
-    for (pid_t expected = 0; !g_installer.compare_exchange_weak(expected, self, std::memory_order_acquire); expected = 0) {
-        if (expected == self) {
-            g_pending.fetch_or(slots, std::memory_order_release);
-            return true;
-        }
-    }
     bool installed = false;
-    do {
-        installed = InstallOwned(slots);
+    for (;;) {
+        for (pid_t expected = 0; !g_installer.compare_exchange_weak(expected, self, std::memory_order_acquire); expected = 0) {
+            if (expected == self) {
+                g_pending.fetch_or(slots, std::memory_order_release);
+                return true;
+            }
+        }
+        do {
+            installed = InstallOwned(slots);
+            slots = g_pending.exchange(0, std::memory_order_acquire);
+        } while (installed && slots != 0);
+        g_installer.store(0, std::memory_order_release);
+        if (!installed) return false;
         slots = g_pending.exchange(0, std::memory_order_acquire);
-    } while (installed && slots != 0);
-    g_installer.store(0, std::memory_order_release);
-    return installed;
+        if (slots == 0) return true;
+    }
 }
 
 bool Enabled() {

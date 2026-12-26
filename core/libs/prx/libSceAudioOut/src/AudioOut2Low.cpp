@@ -7,27 +7,43 @@
 #include "prx/libc/include/General.hpp"
 #include "AudioOut2Internal.hpp"
 
+static bool CopyGuestIn(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return copied;
+}
+
+static bool CopyGuestOut(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return copied;
+}
+
 static int AudioOut2QueryMemoryLo(const AudioOut2ContextParam* params, const std::uint32_t* exParams, std::size_t* memory_size) {
     constexpr int ErrorInvalidParam = static_cast<int>(0x80268001);
     constexpr int ErrorInvalidGrains = static_cast<int>(0x8026800d);
     if (!params) return ErrorInvalidParam;
-    if (params->max_object_ports > 0x80) return ErrorInvalidParam;
-    if (params->max_ports > 0x20) return ErrorInvalidParam;
-    if (params->guarantee_object_ports > params->max_object_ports) return ErrorInvalidParam;
-    if (params->num_grains < 0x100 || params->num_grains > 0x800 || (params->num_grains & 0xff) != 0) return ErrorInvalidGrains;
-    const std::uint32_t extra_ports = exParams ? exParams[0] : 0;
-    if (exParams && extra_ports > 0x15) return ErrorInvalidParam;
-    if (params->queue_depth > (exParams ? 0x40u : 0x10u)) return ErrorInvalidParam;
+    AudioOut2ContextParam localParams{};
+    if (!CopyGuestIn(&localParams, params, sizeof(localParams))) return ErrorInvalidParam;
+    if (localParams.max_object_ports > 0x80) return ErrorInvalidParam;
+    if (localParams.max_ports > 0x20) return ErrorInvalidParam;
+    if (localParams.guarantee_object_ports > localParams.max_object_ports) return ErrorInvalidParam;
+    if (localParams.num_grains < 0x100 || localParams.num_grains > 0x800 || (localParams.num_grains & 0xff) != 0) return ErrorInvalidGrains;
+    std::uint32_t extra_ports = 0;
+    if (exParams) {
+        if (!CopyGuestIn(&extra_ports, exParams, sizeof(extra_ports))) return ErrorInvalidParam;
+        if (extra_ports > 0x15) return ErrorInvalidParam;
+    }
+    if (localParams.queue_depth > (exParams ? 0x40u : 0x10u)) return ErrorInvalidParam;
     if (memory_size) {
         const auto slot_words = [](std::uint32_t n) { return 0xc + ((n + 0x1f) >> 5) * 4; };
-        const std::size_t required = static_cast<std::size_t>(params->max_ports + extra_ports + params->max_object_ports) * 0xb60
-            + static_cast<std::size_t>(slot_words(params->max_ports) + slot_words(params->max_object_ports))
+        const std::size_t required = static_cast<std::size_t>(localParams.max_ports + extra_ports + localParams.max_object_ports) * 0xb60
+            + static_cast<std::size_t>(slot_words(localParams.max_ports) + slot_words(localParams.max_object_ports))
             + (exParams ? static_cast<std::size_t>(slot_words(extra_ports)) : 0)
-            + ((static_cast<std::size_t>(params->max_object_ports) * 24 + 0x7f) & ~static_cast<std::size_t>(0x7f));
-        const int savedErrno = errno;
-        const bool copied = GuestCopyOut_nid_no_patch(memory_size, &required, sizeof(required));
-        errno = savedErrno;
-        if (!copied) return ErrorInvalidParam;
+            + ((static_cast<std::size_t>(localParams.max_object_ports) * 24 + 0x7f) & ~static_cast<std::size_t>(0x7f));
+        if (!CopyGuestOut(memory_size, &required, sizeof(required))) return ErrorInvalidParam;
     }
     return 0;
 }
@@ -35,11 +51,18 @@ static int AudioOut2QueryMemoryLo(const AudioOut2ContextParam* params, const std
 static int AudioOut2CreateContextLo(const AudioOut2ContextParam* params, const std::uint32_t* exParams, void* buffer, std::size_t buffer_size, AudioOut2ContextHandle* ctx) {
     constexpr int ErrorInvalidParam = static_cast<int>(0x80268001);
     if (!params || !buffer || !ctx) return ErrorInvalidParam;
-    *ctx = static_cast<AudioOut2ContextHandle>(-1);
+    const AudioOut2ContextHandle sentinel = static_cast<AudioOut2ContextHandle>(-1);
+    if (!CopyGuestOut(ctx, &sentinel, sizeof(sentinel))) return ErrorInvalidParam;
     std::size_t required = 0;
     const int result = AudioOut2QueryMemoryLo(params, exParams, &required);
     if (result < 0) return result;
-    if (exParams && exParams[1] > params->max_object_ports) return ErrorInvalidParam;
+    if (exParams) {
+        AudioOut2ContextParam localParams{};
+        std::uint32_t localEx[2]{};
+        if (!CopyGuestIn(&localParams, params, sizeof(localParams))) return ErrorInvalidParam;
+        if (!CopyGuestIn(localEx, exParams, sizeof(localEx))) return ErrorInvalidParam;
+        if (localEx[1] > localParams.max_object_ports) return ErrorInvalidParam;
+    }
     if (buffer_size < required) return ErrorInvalidParam;
     return sceAudioOut2ContextCreate(params, buffer, buffer_size, ctx);
 }

@@ -1,7 +1,11 @@
 import codecs
 import argparse
 from contextlib import suppress
+import ctypes
+import errno
+from functools import lru_cache
 import getpass
+import io
 from io import BytesIO, TextIOWrapper
 import json
 import os
@@ -11,6 +15,32 @@ import re
 import socket
 import sys
 import zipfile
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 from performance_compare import unique_json_object
 
@@ -25,13 +55,22 @@ class AmbiguousLogEncoding(ValueError):
     pass
 
 
+@lru_cache
+def short_path(path):
+    if sys.platform != "win32" or path[1:2] != ":":
+        return path
+    buffer = ctypes.create_unicode_buffer(32768)
+    return buffer.value if ctypes.windll.kernel32.GetShortPathNameW(path, buffer, len(buffer)) else path
+
+
 def redact(text, *, home, user, host):
     windows_home = re.match(r"^(?:[a-zA-Z]:[\\/]|\\\\)", home or "") is not None
     if home and len(home) >= 3:
         if windows_home:
-            parts = re.split(r"[\\/]", home.rstrip("\\/"))
-            pattern = r"[\\/]".join(re.escape(part) for part in parts)
-            text = re.sub(pattern + r"(?![\w-]|\.+[\w-])", "~", text, flags=re.IGNORECASE)
+            for path in dict.fromkeys((home, short_path(home))):
+                parts = re.split(r"[\\/]", path.rstrip("\\/"))
+                pattern = r"[\\/]".join(re.escape(part) for part in parts)
+                text = re.sub(pattern + r"(?![\w-]|\.+[\w-])", "~", text, flags=re.IGNORECASE)
         elif home.rstrip("/"):
             text = re.sub(re.escape(home.rstrip("/")) + r"(?![\w-]|\.+[\w-])", "~", text)
     if user and len(user) >= 2:
@@ -102,9 +141,12 @@ def host_text():
 
 
 def bundle_members(report, *, home, user, host, log=None, input_config=None, environ=None):
-    data = json.loads(Path(report).read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_object)
+    try:
+        data = json.loads(Path(report).read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_object)
+    except ValueError as error:
+        raise ValueError(f"{report}: {error}") from error
     if not isinstance(data, dict):
-        raise ValueError("run report must be a JSON object")
+        raise ValueError(f"{report}: run report must be a JSON object")
     identity = {"home": home, "user": user, "host": host}
     members = {"anyps5-report.json": json.dumps(redact_report(data, identity), indent=2, allow_nan=False) + "\n"}
     profile = input_profile_path(data, input_config) if input_config else None
@@ -183,7 +225,7 @@ def main(argv=None):
         if args.preview:
             sizes = sorted((name, len(content)) for name, content in bundle_members(args.report, **inputs))
             for name, size in sizes:
-                print(f"{name} ({size} bytes)")
+                write_stdout(f"{name} ({size} bytes)\n")
             return 0
         names = make_bundle(args.report, args.out, **inputs)
     except (OSError, ValueError, RecursionError) as error:
@@ -192,7 +234,7 @@ def main(argv=None):
             message = "could not prepare the preview. Check the run report and input files."
         print(f"bug_report: {message}", file=sys.stderr)
         return 1
-    print(f"wrote {args.out}: {', '.join(names)}")
+    write_stdout(f"wrote {args.out}: {', '.join(names)}\n")
     return 0
 
 

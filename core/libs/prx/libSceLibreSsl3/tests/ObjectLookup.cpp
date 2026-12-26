@@ -117,25 +117,170 @@ void TestObjectToNid() {
     Require(OBJ_obj2nid_nid_disambig1_nid_postfix(nullptr) == 0);
 }
 
+template<typename TAction> void RequireFault(TAction action, std::source_location location = std::source_location::current()) {
+    errno = 71;
+    try {
+        action();
+    } catch (const std::runtime_error&) {
+        Require(errno == 71, location);
+        return;
+    }
+    Require(false, location);
+}
+
 void TestAddedObjects() {
-    const int added = OBJ_create_nid_postfix("1.3.6.1.4.1.99999.7", "aps5-lookup", "AnyPS5 lookup");
-    Require(added > 0);
+    OBJ_cleanup_nid_postfix();
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    ERR_clear_error_nid_postfix();
+
+    const char* const builtIn956 = OBJ_nid2sn_nid_disambig1_nid_postfix(956);
+    Require(builtIn956 != nullptr);
+    const int parentAdded = OBJ_create_nid_postfix("1.3.6.1.4.1.99999.90", "aps5-parent-only", "AnyPS5 parent only");
+    Require(parentAdded == 956);
+    Require(OBJ_nid2sn_nid_disambig1_nid_postfix(956) == builtIn956);
+    Require(OBJ_sn2nid_nid_disambig1_nid_postfix("aps5-parent-only") == 0);
+    const std::array<unsigned char, 9> parentData{0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x5a};
+    const LibreSslAsn1Object parentProbe{nullptr, nullptr, 0, static_cast<std::int32_t>(parentData.size()), parentData.data(), 0};
+    Require(OBJ_obj2nid_nid_disambig1_nid_postfix(&parentProbe) == 0);
+    Require(std::strcmp(OBJ_nid2sn_nid_postfix(parentAdded), "aps5-parent-only") == 0);
+
+    int added = 0;
+    {
+        std::string oid = "1.3.6.1.4.1.99999.7";
+        std::string shortName = "aps5-lookup";
+        std::string longName = "AnyPS5 lookup";
+        added = OBJ_create_nid_disambig1_nid_postfix(oid.c_str(), shortName.c_str(), longName.c_str());
+        oid.assign(oid.size(), 'x');
+        shortName.assign(shortName.size(), 'y');
+        longName.assign(longName.size(), 'z');
+    }
+    Require(added == 1056);
+    const char* const addedShort = OBJ_nid2sn_nid_disambig1_nid_postfix(added);
+    Require(addedShort != nullptr && std::strcmp(addedShort, "aps5-lookup") == 0);
+    Require(OBJ_sn2nid_nid_disambig1_nid_postfix("aps5-lookup") == added);
+    Require(OBJ_sn2nid_nid_postfix("aps5-lookup") == 0);
+    Require(OBJ_nid2sn_nid_postfix(added) == nullptr);
+    ERR_clear_error_nid_postfix();
+
+    const std::array<unsigned char, 9> addedData{0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x07};
+    LibreSslAsn1Object addedProbe{nullptr, nullptr, 0, static_cast<std::int32_t>(addedData.size()), addedData.data(), 0};
+    Require(OBJ_obj2nid_nid_disambig1_nid_postfix(&addedProbe) == added);
+    const Asn1Object_nid_no_patch textProbe{nullptr, nullptr, 0, static_cast<int>(addedData.size()), addedData.data(), 0};
+    std::array<char, 64> textBuffer{};
+    Require(OBJ_obj2txt_nid_postfix(textBuffer.data(), static_cast<int>(textBuffer.size()), &textProbe, 0) == 13);
+    Require(std::strcmp(textBuffer.data(), "AnyPS5 lookup") == 0);
+
+    auto* const byShortText = OBJ_txt2obj_nid_postfix("aps5-lookup", 0);
+    Require(byShortText != nullptr && byShortText->nid == added && byShortText->flags == 0);
+    ASN1_OBJECT_free_nid_postfix(byShortText);
+    auto* const byLongText = OBJ_txt2obj_nid_postfix("AnyPS5 lookup", 0);
+    Require(byLongText != nullptr && byLongText->nid == added && byLongText->flags == 0);
+    ASN1_OBJECT_free_nid_postfix(byLongText);
+
+    const int dupData = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.7", "aps5-lookup-v2", "AnyPS5 lookup v2");
+    Require(dupData == added + 1);
+    Require(OBJ_obj2nid_nid_disambig1_nid_postfix(&addedProbe) == dupData);
+    Require(OBJ_nid2sn_nid_disambig1_nid_postfix(added) == addedShort && std::strcmp(addedShort, "aps5-lookup") == 0);
+    Require(OBJ_sn2nid_nid_disambig1_nid_postfix("aps5-lookup") == added);
+    Require(OBJ_obj2txt_nid_postfix(textBuffer.data(), static_cast<int>(textBuffer.size()), &textProbe, 0) == 16);
+    Require(std::strcmp(textBuffer.data(), "AnyPS5 lookup v2") == 0);
+
+    const int dupShort = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.8", "aps5-lookup", "AnyPS5 lookup 3");
+    Require(dupShort == dupData + 1);
+    Require(OBJ_sn2nid_nid_disambig1_nid_postfix("aps5-lookup") == dupShort);
+    Require(OBJ_nid2sn_nid_disambig1_nid_postfix(added) == addedShort);
+    Require(OBJ_obj2nid_nid_disambig1_nid_postfix(&addedProbe) == dupData);
+    auto* const longTextPreserved = OBJ_txt2obj_nid_postfix("AnyPS5 lookup", 0);
+    Require(longTextPreserved != nullptr && longTextPreserved->nid == added);
+
+    const int dupLong = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.9", nullptr, "AnyPS5 lookup");
+    Require(dupLong == dupShort + 1);
+    Require(OBJ_nid2sn_nid_disambig1_nid_postfix(dupLong) == nullptr);
+    Require(ERR_get_error_nid_postfix() == 0);
+    auto* const longTextReplaced = OBJ_txt2obj_nid_postfix("AnyPS5 lookup", 0);
+    Require(longTextReplaced != nullptr && longTextReplaced->nid == dupLong);
+
+    const int shadow = OBJ_create_nid_disambig1_nid_postfix("2.16.840.1.101.3.4.2.1", "CN", "ACME Identifier");
+    Require(shadow == dupLong + 1);
+    Require(OBJ_sn2nid_nid_disambig1_nid_postfix("CN") == shadow);
+    Require(std::strcmp(OBJ_nid2sn_nid_disambig1_nid_postfix(13), "CN") == 0);
+    auto* const shadowLong = OBJ_txt2obj_nid_postfix("ACME Identifier", 0);
+    Require(shadowLong != nullptr && shadowLong->nid == shadow);
+    const std::array<unsigned char, 9> sha256Data{0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01};
+    const LibreSslAsn1Object sha256Probe{nullptr, nullptr, 0, static_cast<std::int32_t>(sha256Data.size()), sha256Data.data(), 0};
+    Require(OBJ_obj2nid_nid_disambig1_nid_postfix(&sha256Probe) == shadow);
+
     std::string longOid = "1.2";
     for (int arc = 0; arc < 2047; ++arc) longOid += ".1";
-    const int longAdded = OBJ_create_nid_postfix(longOid.c_str(), nullptr, nullptr);
-    Require(longAdded > 0 && longAdded != added);
+    const int longAdded = OBJ_create_nid_disambig1_nid_postfix(longOid.c_str(), nullptr, nullptr);
+    Require(longAdded == shadow + 1);
     std::vector<unsigned char> longData(2048, 0x01);
     longData[0] = 0x2a;
-    LibreSslAsn1Object object {nullptr, nullptr, 0, static_cast<std::int32_t>(longData.size()), longData.data(), 0};
+    LibreSslAsn1Object object{nullptr, nullptr, 0, static_cast<std::int32_t>(longData.size()), longData.data(), 0};
     Require(OBJ_obj2nid_nid_disambig1_nid_postfix(&object) == longAdded);
     longData.back() = 0x02;
     Require(OBJ_obj2nid_nid_disambig1_nid_postfix(&object) == 0);
-    const LibreSslAsn1Object negative {nullptr, nullptr, 0, -1, nullptr, 0};
+    const LibreSslAsn1Object negative{nullptr, nullptr, 0, -1, nullptr, 0};
     Require(OBJ_obj2nid_nid_disambig1_nid_postfix(&negative) == 0);
-    Require(OBJ_sn2nid_nid_disambig1_nid_postfix("aps5-lookup") == added);
+    const LibreSslAsn1Object nullData{nullptr, nullptr, 0, 200, nullptr, 0};
+    RequireRejected([&] { OBJ_obj2nid_nid_disambig1_nid_postfix(&nullData); }, "OBJ_obj2nid: null encoded data");
+
+    constexpr std::array invalidOids{
+        std::pair{"", 0}, std::pair{"1", 138}, std::pair{"1.", 187}, std::pair{".1.2", 187},
+        std::pair{"1..2", 187}, std::pair{"3.1", 122}, std::pair{"1.2.x", 130},
+        std::pair{"1.2.3 ", 131}, std::pair{"1.40", 147}, std::pair{"1.2.18446744073709551616", 155},
+    };
+    for (const auto& [invalid, reason] : invalidOids) {
+        ERR_clear_error_nid_postfix();
+        Require(OBJ_create_nid_disambig1_nid_postfix(invalid, "aps5-bad", "AnyPS5 bad") == 0);
+        const auto expected = reason == 0 ? 0u : (0x0dfff000u | static_cast<unsigned>(reason));
+        Require(ERR_get_error_nid_postfix() == expected);
+        Require(ERR_get_error_nid_postfix() == 0);
+    }
+    Require(OBJ_sn2nid_nid_disambig1_nid_postfix("aps5-bad") == 0);
+
+    GuardedBuffer tail;
+    char* const unterminatedOid = tail.At<char>(5);
+    std::memcpy(unterminatedOid, "1.2.3", 5);
+    char* const unterminatedName = tail.At<char>(4);
+    std::memcpy(unterminatedName, "name", 4);
+    const char* const badPtr = reinterpret_cast<const char*>(static_cast<std::uintptr_t>(0x10));
+    RequireFault([&] { OBJ_create_nid_disambig1_nid_postfix(nullptr, "aps5-bad", nullptr); });
+    RequireFault([&] { OBJ_create_nid_disambig1_nid_postfix(badPtr, "aps5-bad", nullptr); });
+    RequireFault([&] { OBJ_create_nid_disambig1_nid_postfix(unterminatedOid, "aps5-bad", nullptr); });
+    RequireFault([&] { OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.10", badPtr, nullptr); });
+    RequireFault([&] { OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.10", unterminatedName, nullptr); });
+    RequireFault([&] { OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.10", nullptr, badPtr); });
+    RequireFault([&] { OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.10", nullptr, unterminatedName); });
+
+    const int beforeCleanup = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.11", nullptr, nullptr);
+    Require(beforeCleanup == longAdded + 1);
+
     OBJ_cleanup_nid_postfix();
+    Require(OBJ_nid2sn_nid_postfix(parentAdded) == nullptr);
+    Require(OBJ_sn2nid_nid_disambig1_nid_postfix("aps5-lookup") == dupShort);
+
+    const int parentAfter = OBJ_create_nid_postfix("1.3.6.1.4.1.99999.91", "aps5-parent-keep", nullptr);
+    Require(parentAfter == parentAdded + 1);
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    Require(OBJ_sn2nid_nid_postfix("aps5-parent-keep") == parentAfter);
+
     longData.back() = 0x01;
     Require(OBJ_obj2nid_nid_disambig1_nid_postfix(&object) == 0);
+    Require(OBJ_sn2nid_nid_disambig1_nid_postfix("aps5-lookup") == 0);
+    Require(OBJ_sn2nid_nid_disambig1_nid_postfix("CN") == 13);
+    auto* const builtInLong = OBJ_txt2obj_nid_postfix("ACME Identifier", 0);
+    Require(builtInLong != nullptr && builtInLong->nid == 1053);
+    Require(OBJ_obj2nid_nid_disambig1_nid_postfix(&sha256Probe) == 672);
+    ERR_clear_error_nid_postfix();
+    Require(OBJ_nid2sn_nid_disambig1_nid_postfix(added) == nullptr);
+    Require(ERR_get_error_nid_postfix() == ((8ULL << 24) | (0xfffULL << 12) | 101));
+
+    const int afterCleanup = OBJ_create_nid_disambig1_nid_postfix("1 3 6 1 4 1 99999 12", nullptr, nullptr);
+    Require(afterCleanup == beforeCleanup + 1);
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    OBJ_cleanup_nid_postfix();
+    ERR_clear_error_nid_postfix();
 }
 
 void TestTextToObject() {

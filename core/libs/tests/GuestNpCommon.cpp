@@ -14,6 +14,8 @@
 #include <vector>
 #include <initializer_list>
 #ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
 #include <windows.h>
 #else
 #include <sys/mman.h>
@@ -541,6 +543,70 @@ static void APS5_VABI recordRelease(void* pointer, void* context) {
     std::free(pointer);
 }
 
+static bool captureHeapShowStat(const NpHeap* heap, std::string& output) {
+    output.clear();
+    std::fflush(stdout);
+    int fds[2] = {-1, -1};
+#ifdef _WIN32
+    if (::_pipe(fds, 4096, _O_BINARY) != 0) return false;
+    const int stdoutFd = ::_fileno(stdout);
+    const int saved = ::_dup(stdoutFd);
+    if (saved < 0 || ::_dup2(fds[1], stdoutFd) != 0) {
+        if (saved >= 0) ::_close(saved);
+        ::_close(fds[0]);
+        ::_close(fds[1]);
+        return false;
+    }
+    ::_close(fds[1]);
+#else
+    if (::pipe(fds) != 0) return false;
+    const int stdoutFd = ::fileno(stdout);
+    const int saved = ::dup(stdoutFd);
+    if (saved < 0 || ::dup2(fds[1], stdoutFd) < 0) {
+        if (saved >= 0) ::close(saved);
+        ::close(fds[0]);
+        ::close(fds[1]);
+        return false;
+    }
+    ::close(fds[1]);
+#endif
+    sceNpHeapShowStat(heap);
+    std::fflush(stdout);
+#ifdef _WIN32
+    ::_dup2(saved, stdoutFd);
+    ::_close(saved);
+#else
+    ::dup2(saved, stdoutFd);
+    ::close(saved);
+#endif
+    char buffer[256];
+    for (;;) {
+#ifdef _WIN32
+        const int count = ::_read(fds[0], buffer, sizeof(buffer));
+#else
+        const ssize_t count = ::read(fds[0], buffer, sizeof(buffer));
+#endif
+        if (count <= 0) break;
+        output.append(buffer, static_cast<std::size_t>(count));
+    }
+#ifdef _WIN32
+    ::_close(fds[0]);
+#else
+    ::close(fds[0]);
+#endif
+    return true;
+}
+
+static std::string formatExpectedHeapStat(const NpHeapStat& stat) {
+    char expected[256];
+    std::snprintf(expected, sizeof(expected),
+        "[NpCommon] heap: system %llu bytes, peak in use %llu bytes, in use %llu bytes\n",
+        static_cast<unsigned long long>(stat.maxSystemSize),
+        static_cast<unsigned long long>(stat.maxInuseSize),
+        static_cast<unsigned long long>(stat.currentInuseSize));
+    return expected;
+}
+
 static int testAlloc() {
     NpHeap emptyHeap {};
     bool ok = expect(_sceNpHeapMalloc(&emptyHeap, 8) == nullptr, "an unset heap allocated memory");
@@ -551,6 +617,16 @@ static int testAlloc() {
     _sceNpHeapFree(&emptyHeap, &untracked);
     _sceNpHeapFree(&emptyHeap, nullptr);
 
+    std::string statOutput;
+    ok &= expect(captureHeapShowStat(nullptr, statOutput)
+        && statOutput == "[NpCommon] heap statistics unavailable\n", "a null heap showed statistics");
+    errno = 71;
+    ok &= expect(captureHeapShowStat(reinterpret_cast<const NpHeap*>(0x10), statOutput)
+        && statOutput == "[NpCommon] heap statistics unavailable\n", "an unmapped heap showed statistics");
+    ok &= expect(errno == 71, "sceNpHeapShowStat altered errno on unmapped heap");
+    ok &= expect(captureHeapShowStat(&emptyHeap, statOutput)
+        && statOutput == "[NpCommon] heap statistics unavailable\n", "an unset heap showed statistics");
+
     alignas(16) std::array<char, 65536> arena {};
     NpHeap heap {};
     ok &= expect(sceNpHeapInit(&heap, arena.data(), arena.size(), "test") == 0, "the test heap did not initialise");
@@ -560,6 +636,13 @@ static int testAlloc() {
         "the test heap allocated outside its arena");
     void* grown = _sceNpHeapRealloc(&heap, block, 256);
     ok &= expect(grown != nullptr, "the test heap did not reallocate");
+    NpHeapStat activeStat {};
+    ok &= expect(sceNpHeapGetStat(&heap, &activeStat) == 0 && activeStat.maxSystemSize > 0
+        && activeStat.maxInuseSize >= 256 && activeStat.currentInuseSize >= 256,
+        "the active heap did not report valid statistics");
+    ok &= expect(captureHeapShowStat(&heap, statOutput)
+        && statOutput == formatExpectedHeapStat(activeStat),
+        "sceNpHeapShowStat output did not match active heap statistics");
     char* copy = _sceNpHeapStrdup(&heap, "heap text");
     ok &= expect(copy != nullptr && std::strcmp(copy, "heap text") == 0, "the heap did not duplicate a string");
     char* truncated = _sceNpHeapStrndup(&heap, "abcdef", 3);
@@ -570,8 +653,18 @@ static int testAlloc() {
     _sceNpHeapFree(&heap, grown);
     _sceNpHeapFree(&heap, copy);
     _sceNpHeapFree(&heap, truncated);
+    NpHeapStat freedStat {};
+    ok &= expect(sceNpHeapGetStat(&heap, &freedStat) == 0
+        && freedStat.currentInuseSize < activeStat.currentInuseSize
+        && freedStat.maxInuseSize >= activeStat.maxInuseSize,
+        "the freed heap did not update in-use statistics");
+    ok &= expect(captureHeapShowStat(&heap, statOutput)
+        && statOutput == formatExpectedHeapStat(freedStat),
+        "sceNpHeapShowStat output did not match freed heap statistics");
     sceNpHeapDestroy(&heap);
     ok &= expect(heap.mspace == nullptr, "the destroyed heap kept an mspace");
+    ok &= expect(captureHeapShowStat(&heap, statOutput)
+        && statOutput == "[NpCommon] heap statistics unavailable\n", "a destroyed heap showed statistics");
 
     NpHeap badHeap {};
     ok &= expect(sceNpHeapInit(&badHeap, nullptr, 4096, "bad") == HEAP_CREATE, "a heap initialised without an arena");

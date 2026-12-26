@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <opus.h>
 #include <stdexcept>
 #include <string>
@@ -970,15 +971,41 @@ void TestGaplessDecode(std::uint32_t context) {
     Require(setResult[0] == 0);
     Require(before.result == 0 && before.internalResult == 0 && before.totalSamples == 2000 && before.skipSamples == 100 && before.skippedSamples == 0);
 
-    std::vector<std::int16_t> pcm(1152);
-    DecodeSideband decoded{};
+    constexpr std::size_t packetBytes = 96;
+    constexpr std::size_t firstSamples = 1152 - 100;
+    constexpr std::size_t lastSamples = 2000 - firstSamples;
+    constexpr std::int16_t untouched = -12345;
+    std::array<std::int16_t, firstSamples + 1> pcm;
+    pcm.fill(untouched);
+    const auto decode = [&](std::size_t offset, std::size_t capacity) {
+        DecodeSideband decoded{};
+        Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+        Require(sceAjmBatchJobDecodeSingle(&info, instance, MP3_MONO + offset, packetBytes,
+                                           pcm.data(), capacity * sizeof(pcm[0]), &decoded) == 0);
+        Submit(context, info);
+        return decoded;
+    };
+
+    const auto shortOutput = decode(0, firstSamples - 1);
+    Require(shortOutput.result == 0x10 && shortOutput.inputConsumed == 0 &&
+            shortOutput.outputWritten == 0 && shortOutput.totalDecodedSamples == 0);
+    Require(std::all_of(pcm.begin(), pcm.end(), [](std::int16_t sample) { return sample == untouched; }));
+
+    const auto first = decode(0, firstSamples);
+    Require(first.result == 0 && first.inputConsumed == packetBytes &&
+            first.outputWritten == firstSamples * sizeof(pcm[0]) &&
+            first.totalDecodedSamples == firstSamples && pcm[firstSamples] == untouched);
     GaplessSideband after{-1, -1, 0, 0, 0};
     Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
-    Require(sceAjmBatchJobDecodeSingle(&info, instance, MP3_MONO, sizeof(MP3_MONO), pcm.data(), pcm.size() * sizeof(std::int16_t), &decoded) == 0);
     Require(sceAjmBatchJobGetGaplessDecode(&info, instance, &after) == 0);
     Submit(context, info);
-    Require(decoded.result == 0 && decoded.inputConsumed == 96 && decoded.outputWritten == (1152 - 100) * 2);
     Require(after.result == 0 && after.skippedSamples == 100);
+
+    pcm.fill(untouched);
+    const auto last = decode(packetBytes, lastSamples);
+    Require(last.result == 0 && last.inputConsumed == packetBytes &&
+            last.outputWritten == lastSamples * sizeof(pcm[0]) &&
+            last.totalDecodedSamples == 2000 && pcm[lastSamples] == untouched);
     Require(sceAjmInstanceDestroy(context, instance) == 0);
 }
 
@@ -1266,11 +1293,11 @@ void TestBatchStartPriority(std::uint32_t context) {
     std::uint8_t statistics[24]{};
     Require(sceAjmBatchInitialize(storage.data(), storage.size(), &info) == 0);
     Require(sceAjmBatchJobGetStatistics(&info, 1.0f, statistics) == 0);
-    for (const int priority : {19, 20, 100, 101, -1, std::numeric_limits<int>::max()}) {
+    for (const int priority : {9, 10, 19, 20, 100, 101, -1, std::numeric_limits<int>::max()}) {
         AjmBatchError error{};
         std::uint32_t id = 0xdeadbeefu;
         const int result = sceAjmBatchStart(context, &info, priority, &error, &id);
-        if (priority == SCE_AJM_PRIORITY_MIN || priority == SCE_AJM_PRIORITY_MAX) {
+        if (priority >= SCE_AJM_PRIORITY_MIN && priority <= SCE_AJM_PRIORITY_MAX) {
             Require(result == 0 && id != 0xdeadbeefu);
             Require(sceAjmBatchWait(context, id, 0, &error) == 0);
         } else {
@@ -1394,6 +1421,14 @@ void TestInstanceContextOwnership(std::uint32_t context) {
         Require(sceAjmInstanceCreate(context, 24, flags, nullptr) == invalidParameter);
     }
     Require(untouched == 0xfeedu);
+    for (const std::uint32_t codec : {32u, 0xffffffffu}) {
+        Require(sceAjmInstanceCreate(context, codec, 0x180, &untouched) == invalidFlags);
+        Require(sceAjmInstanceCreate(0, codec, 0x180, &untouched) == invalidFlags);
+        Require(sceAjmInstanceCreate(0, codec, 0, &untouched) == invalidContext);
+        Require(sceAjmInstanceCreate(0xffffffffu, codec, 0, &untouched) == invalidContext);
+        Require(sceAjmInstanceCreate(context, codec, 0x180, nullptr) == invalidParameter);
+    }
+    Require(untouched == 0xfeedu);
     errno = 71;
     Require(sceAjmInstanceCreate(context, 24, 0, reinterpret_cast<uint32_t*>(0x10)) == invalidParameter);
     Require(errno == 71);
@@ -1480,6 +1515,48 @@ void RunControl(std::uint32_t context, std::uint32_t instance, std::uint64_t fla
     Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
     Require(sceAjmBatchJobControl(&info, instance, flags, input, inputSize, result, 2 * sizeof(std::int32_t)) == 0);
     Submit(context, info);
+}
+
+void TestMp3InitializeRestartsStream(std::uint32_t context) {
+    std::uint32_t instance = 0;
+    Require(sceAjmInstanceCreate(context, 0, 0, &instance) == 0);
+    std::vector<std::uint8_t> batch(4096);
+    const GaplessDecode gapless{2000, 100, 0};
+    AjmBatchInfo info{};
+    std::int32_t result[2] = {-1, -1};
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobSetGaplessDecode(&info, instance, &gapless, 1, result) == 0);
+    Submit(context, info);
+    Require(result[0] == 0);
+
+    const auto decodeStream = [&] {
+        std::vector<std::int16_t> pcm;
+        for (std::size_t offset = 0; offset < 2 * 96; offset += 96) {
+            std::vector<std::int16_t> frame(1152);
+            DecodeSideband decoded{};
+            RunDecode(context, instance, MP3_MONO + offset, 96, frame.data(), frame.size() * sizeof(frame[0]), decoded);
+            Require(decoded.result == 0 && decoded.inputConsumed == 96);
+            pcm.insert(pcm.end(), frame.begin(), frame.begin() + decoded.outputWritten / static_cast<std::int32_t>(sizeof(frame[0])));
+            Require(decoded.totalDecodedSamples == pcm.size());
+        }
+        return pcm;
+    };
+
+    const auto first = decodeStream();
+    Require(first.size() == 2000);
+
+    result[0] = -1;
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobInitialize(&info, instance, nullptr, 0, result) == 0);
+    Submit(context, info);
+    Require(result[0] == 0);
+    Require(decodeStream() == first);
+
+    result[0] = -1;
+    RunControl(context, instance, CONTROL_INITIALIZE, nullptr, 0, result);
+    Require(result[0] == 0);
+    Require(decodeStream() == first);
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
 }
 
 bool ControlThrows(std::uint32_t instance, std::uint64_t flags, const void* input, std::size_t inputSize, std::size_t outputSize) {
@@ -2019,6 +2096,67 @@ void TestOpusIntegerOutput(std::uint32_t context) {
     for (const auto instance : {s16, s32, floating}) Require(sceAjmInstanceDestroy(context, instance) == 0);
 }
 
+void TestOpusPacketDuration(std::uint32_t context) {
+    constexpr int frames = 960;
+    constexpr int channels = 2;
+    struct Part {
+        int application;
+        int bandwidth;
+        int bitrate;
+        int firstConfig;
+        int lastConfig;
+    };
+    constexpr Part parts[] = {
+        {OPUS_APPLICATION_VOIP, OPUS_BANDWIDTH_NARROWBAND, 16000, 0, 3},
+        {OPUS_APPLICATION_VOIP, OPUS_BANDWIDTH_WIDEBAND, 20000, 8, 11},
+        {OPUS_APPLICATION_VOIP, OPUS_BANDWIDTH_FULLBAND, 32000, 14, 15},
+        {OPUS_APPLICATION_RESTRICTED_LOWDELAY, OPUS_BANDWIDTH_FULLBAND, 96000, 28, 31},
+    };
+    const auto instance = CreateOpus(context, 2);
+    int error = OPUS_OK;
+    const std::unique_ptr<OpusDecoder, decltype(&opus_decoder_destroy)> decoder(opus_decoder_create(48000, channels, &error), opus_decoder_destroy);
+    Require(decoder && error == OPUS_OK);
+    int at = 0;
+    for (const auto& part : parts) {
+        const std::unique_ptr<OpusEncoder, decltype(&opus_encoder_destroy)> encoder(opus_encoder_create(48000, channels, part.application, &error), opus_encoder_destroy);
+        Require(encoder && error == OPUS_OK);
+        Require(opus_encoder_ctl(encoder.get(), OPUS_SET_BITRATE(part.bitrate)) == OPUS_OK);
+        Require(opus_encoder_ctl(encoder.get(), OPUS_SET_BANDWIDTH(part.bandwidth)) == OPUS_OK);
+        Require(opus_encoder_ctl(encoder.get(), OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE)) == OPUS_OK);
+        for (int block = 0; block < 4; ++block, at += frames) {
+            std::array<float, frames * channels> samples{};
+            for (int frame = 0; frame < frames; ++frame) {
+                samples[frame * channels] = 0.4f * std::sin((at + frame) * 0.031f);
+                samples[frame * channels + 1] = 0.25f * std::cos((at + frame) * 0.073f);
+            }
+            std::uint8_t packet[1277];
+            const int bytes = opus_encode_float(encoder.get(), samples.data(), frames, packet + 2, sizeof(packet) - 2);
+            Require(bytes > 0);
+            const int config = packet[2] >> 3;
+            if (config < part.firstConfig || config > part.lastConfig) throw std::runtime_error("AJM Opus packet duration: unexpected encoder configuration " + std::to_string(config));
+            packet[0] = static_cast<std::uint8_t>(bytes);
+            packet[1] = static_cast<std::uint8_t>(bytes >> 8);
+            std::array<float, frames * channels> expected{};
+            Require(opus_decode_float(decoder.get(), packet + 2, bytes, expected.data(), frames, 0) == frames);
+            std::array<float, frames * channels> pcm{};
+            DecodeSideband sideband{};
+            RunDecode(context, instance, packet, bytes + 2, pcm.data(), sizeof(pcm), sideband);
+            Require(sideband.result == 0 && sideband.inputConsumed == bytes + 2);
+            if (sideband.outputWritten != static_cast<std::int32_t>(sizeof(pcm)))
+                throw std::runtime_error("AJM Opus configuration " + std::to_string(config) + " block " + std::to_string(block) + ": expected " +
+                                         std::to_string(sizeof(pcm)) + " bytes, got " + std::to_string(sideband.outputWritten));
+            Require(sideband.totalDecodedSamples == static_cast<std::uint64_t>(at + frames));
+            Require(pcm == expected);
+        }
+    }
+    constexpr std::uint8_t overlong[] = {3, 0, 0x1f, 63, 0};
+    std::array<std::uint8_t, 4> room{};
+    DecodeSideband sideband{};
+    RunDecode(context, instance, overlong, sizeof(overlong), room.data(), room.size(), sideband);
+    if (sideband.result != 2 || sideband.inputConsumed != 0 || sideband.outputWritten != 0)
+        throw std::runtime_error("AJM Opus overlong packet: result " + std::to_string(sideband.result) + ", consumed " + std::to_string(sideband.inputConsumed));
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
 void TestInstanceHandleLifetime(std::uint32_t context) {
     const auto live = CreateOpus(context);
     const auto reference = CreateOpus(context);
@@ -2557,6 +2695,53 @@ void TestAt9GaplessSegments(std::uint32_t context) {
     Require(sceAjmInstanceDestroy(context, instance) == 0);
 }
 
+void TestAt9GaplessFitsTrimmedOutput(std::uint32_t context) {
+    constexpr std::uint64_t runMultipleFrames = 1ull << 12;
+    constexpr std::uint64_t sidebandStream = 1ull << 47;
+    constexpr std::int16_t untouched = -12345;
+    std::vector<std::uint8_t> stream(1024, 0);
+    std::memcpy(stream.data(), AT9_MONO_SILENT_SUPERFRAME, sizeof(AT9_MONO_SILENT_SUPERFRAME));
+    const auto start = [&](std::uint32_t total, std::uint16_t skip) {
+        std::uint32_t instance = 0;
+        Require(sceAjmInstanceCreate(context, 1, 0, &instance) == 0);
+        const At9Control control{{total, skip, 0}, {0xFE, 0x70, 0x1F, 0xF0}, 0};
+        std::int32_t result[2] = {-1, -1};
+        RunControl(context, instance, CONTROL_START, &control, sizeof(control), result);
+        Require(result[0] == 0);
+        return instance;
+    };
+    const auto run = [&](std::uint32_t instance, std::size_t offset, std::size_t capacity) {
+        std::vector<std::uint8_t> batch(4096);
+        std::vector<std::int16_t> pcm(capacity + 1, untouched);
+        At9Run decoded{{-1, -1, 0, 0, 0}, 0, 0};
+        AjmBatchInfo info{};
+        Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+        Require(sceAjmBatchJobRun(&info, instance, sidebandStream | runMultipleFrames, stream.data() + offset, stream.size() - offset, pcm.data(), capacity * sizeof(pcm[0]), &decoded, sizeof(decoded)) == 0);
+        Submit(context, info);
+        Require(pcm[capacity] == untouched);
+        return decoded;
+    };
+
+    std::uint32_t instance = start(300, 0);
+    const auto exact = run(instance, 0, 300);
+    if (exact.stream.outputWritten != 300 * 2) throw std::runtime_error("ATRAC9 gapless total of 300 samples wrote " + std::to_string(exact.stream.outputWritten) + " of 600 bytes, result " + std::to_string(exact.stream.result));
+    Require(exact.stream.result == 0x8 && exact.stream.inputConsumed == 1024 && exact.stream.totalDecodedSamples == 300 && exact.frames == 4);
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+
+    instance = start(300, 0);
+    const auto shortOutput = run(instance, 0, 299);
+    Require(shortOutput.stream.result == 0x10 && shortOutput.stream.outputWritten == 256 * 2 && shortOutput.stream.totalDecodedSamples == 256 && shortOutput.frames == 1);
+    const auto rest = run(instance, static_cast<std::size_t>(shortOutput.stream.inputConsumed), 44);
+    Require(rest.stream.result == 0x8 && rest.stream.outputWritten == 44 * 2 && rest.stream.totalDecodedSamples == 300 && rest.frames == 3);
+    Require(shortOutput.stream.inputConsumed + rest.stream.inputConsumed == 1024);
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+
+    constexpr std::uint16_t skip = 3 * 256 + 100;
+    instance = start(0, skip);
+    const auto skipped = run(instance, 0, 1024 - skip);
+    Require(skipped.stream.result == 0x18 && skipped.stream.inputConsumed == 1024 && skipped.stream.outputWritten == (1024 - skip) * 2 && skipped.stream.totalDecodedSamples == 1024 - skip && skipped.frames == 4);
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
 void TestAt9GaplessResetRestartsTotal(std::uint32_t context) {
     constexpr std::uint64_t runMultipleFrames = 1ull << 12;
     std::vector<std::uint8_t> stream(1024, 0);
@@ -3870,12 +4055,14 @@ int main(int argc, char** argv) {
     TestOpusInputBeyondStatedData(context, true);
     TestOpusPacketPastReadableInput(context);
     TestOpusIntegerOutput(context);
+    TestOpusPacketDuration(context);
     TestDecodeSingle(context);
     TestDecodeSplit(context);
     TestMp3DecodePacketsWithinOutput(context);
     TestMp3ChannelChangeAfterResamplerDrain(context);
     TestMp3PassthroughAfterChannelChange(context);
     TestGaplessDecode(context);
+    TestMp3InitializeRestartsStream(context);
     TestCodecInfo(context);
     TestGetInfo(context);
     TestGetStatistics(context);
@@ -3909,6 +4096,7 @@ int main(int argc, char** argv) {
     TestBuildersWithoutBuffers(context);
     TestResampleAt9(context);
     TestAt9GaplessSegments(context);
+    TestAt9GaplessFitsTrimmedOutput(context);
     TestAt9GaplessResetRestartsTotal(context);
     TestAt9RunDecodesWholeInput(context);
     TestStrError();

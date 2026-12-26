@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -39,12 +40,16 @@ using AgcDriver::Graphics::Require;
 using AgcDriver::Graphics::StorageTexture;
 constexpr std::uint32_t Side = 128;
 constexpr std::uint32_t Format32UInt = 20;
+constexpr std::uint32_t TileStandard4KB = 0x05;
 constexpr std::uint32_t TileR64KBX = 0x1b;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::size_t Block = 0x10000;
 constexpr std::size_t SurfaceBytes = Block;
+constexpr std::size_t LargeSurfaceBytes = 0x40000;
+constexpr std::size_t LargeSurfaceOffset = 0x2000;
 constexpr std::uint32_t Untouched = 0xdeadbeefu;
 constexpr std::uint32_t Stored = 0x12345678u;
+constexpr std::uint32_t StoredAgain = 0x87654321u;
 
 alignas(256) constexpr std::array<std::uint32_t, 7> StoreCode{
     0x7e040300, 0x7e060280, 0x7e0202ff, Stored, 0xf0200108, 0x00020102, 0xbf810000,
@@ -52,6 +57,10 @@ alignas(256) constexpr std::array<std::uint32_t, 7> StoreCode{
 
 alignas(256) constexpr std::array<std::uint32_t, 7> StoreRowsCode{
     0x7e040300, 0x7e060210, 0x7e0202ff, Stored, 0xf0200108, 0x00020102, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 7> StoreRowsAgainCode{
+    0x7e040300, 0x7e060210, 0x7e0202ff, StoredAgain, 0xf0200108, 0x00020102, 0xbf810000,
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 8> LoadRowCode{
@@ -64,7 +73,7 @@ constexpr std::uint32_t LinearHeight = 64;
 constexpr std::uint32_t TileLinear = 0;
 constexpr std::uint32_t TgidYEnable = 1u << 8u;
 
-enum class Mode { Enabled, Disabled, Unimported };
+enum class Mode { Enabled, Disabled, Unimported, LargePartialEdge };
 
 alignas(256) std::array<std::uint32_t, RowThreads> Output{};
 
@@ -108,44 +117,48 @@ void Dispatch(std::vector<std::uint32_t>& words, std::span<const std::uint32_t> 
     words.insert(words.end(), {0xc0031500u, groups, rows, 1, 0x41u});
 }
 
-void Store(std::vector<std::uint32_t>& words, const std::uint32_t* texels) {
+void Store(std::vector<std::uint32_t>& words, const std::uint32_t* texels, std::uint32_t width = Side, std::uint32_t height = Side, std::uint32_t tile = TileR64KBX, std::span<const std::uint32_t> code = StoreCode, std::uint32_t threads = 8, std::uint32_t rows = 1) {
     std::array<std::uint32_t, 16> userData{};
-    const auto texture = TextureDescriptor(texels);
+    const auto texture = TextureDescriptor(texels, width, height, tile);
     std::copy(texture.begin(), texture.end(), userData.begin() + 8);
-    Dispatch(words, StoreCode, 8, static_cast<std::uint32_t>(userData.size()) << 1u, userData, 1);
+    const auto resource = (static_cast<std::uint32_t>(userData.size()) << 1u) | (rows > 1 ? TgidYEnable : 0u);
+    Dispatch(words, code, threads, resource, userData, 1, rows);
 }
 
 class Surface {
 public:
-    Surface() {
+    explicit Surface(std::size_t bytes = SurfaceBytes, std::size_t offset = 0) : bytes(bytes), allocationBytes(bytes + offset + Block) {
 #ifdef _WIN32
-        region = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(SurfaceBytes, Block));
-        if (region != nullptr) GuestArena::GuestArenaCommit_nid_postfix(region, SurfaceBytes, PAGE_READWRITE, SurfaceBytes);
+        allocation = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(allocationBytes, Block));
+        if (allocation != nullptr) GuestArena::GuestArenaCommit_nid_postfix(allocation, allocationBytes, PAGE_READWRITE, allocationBytes);
+        region = allocation == nullptr ? nullptr : allocation + offset;
 #else
-        void* mapped = mmap(nullptr, SurfaceBytes + Block, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* mapped = mmap(nullptr, allocationBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mapped != MAP_FAILED) {
             const auto begin = reinterpret_cast<std::uintptr_t>(mapped);
             const auto aligned = (begin + Block - 1) & ~std::uintptr_t{Block - 1};
-            if (aligned != begin) munmap(mapped, aligned - begin);
-            if (aligned != begin + Block) munmap(reinterpret_cast<void*>(aligned + SurfaceBytes), begin + Block - aligned);
-            region = reinterpret_cast<std::uint8_t*>(aligned);
-            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(region, SurfaceBytes);
+            region = reinterpret_cast<std::uint8_t*>(aligned + offset);
+            const auto prefix = static_cast<std::size_t>(region - static_cast<std::uint8_t*>(mapped));
+            if (prefix != 0) munmap(mapped, prefix);
+            const auto suffix = allocationBytes - prefix - bytes;
+            if (suffix != 0) munmap(region + bytes, suffix);
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(region, bytes);
         }
 #endif
         Require(region != nullptr, "label ordered flush: cannot allocate the guest surface");
         texels = reinterpret_cast<std::uint32_t*>(region);
-        std::fill(texels, texels + SurfaceBytes / 4u, Untouched);
-        GuestAllocations::Mutation().Add(region, SurfaceBytes, true, true, true);
+        std::fill(texels, texels + bytes / 4u, Untouched);
+        GuestAllocations::Mutation().Add(region, bytes, true, true, true);
     }
 
     ~Surface() {
         GuestAllocations::Mutation().Remove(region);
 #ifdef _WIN32
-        GuestArena::GuestArenaReset_nid_postfix(region, SurfaceBytes);
-        GuestArena::GuestArenaRelease_nid_postfix(region, SurfaceBytes);
+        GuestArena::GuestArenaReset_nid_postfix(allocation, allocationBytes);
+        GuestArena::GuestArenaRelease_nid_postfix(allocation, allocationBytes);
 #else
-        munmap(region, SurfaceBytes);
-        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(region, SurfaceBytes);
+        munmap(region, bytes);
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(region, bytes);
 #endif
     }
 
@@ -153,15 +166,30 @@ public:
     Surface& operator=(const Surface&) = delete;
 
     std::uint32_t* Texels() const { return texels; }
+    std::size_t Bytes() const { return bytes; }
 
 private:
+    std::uint8_t* allocation = nullptr;
     std::uint8_t* region = nullptr;
     std::uint32_t* texels = nullptr;
+    std::size_t bytes;
+    std::size_t allocationBytes;
 };
 
-void LabelAfterStore(const Surface& surface, std::uint32_t* label) {
+struct LabelReadbacks {
+    std::uint64_t occasional;
+    std::uint64_t completion;
+
+    static LabelReadbacks Sample() { return {StorageTexture::OccasionalLabelStores(), StorageTexture::CompletionLabelStores()}; }
+};
+
+LabelReadbacks LabelAfterStore(const Surface& surface, std::uint32_t* label,
+    std::uint32_t width = Side, std::uint32_t height = Side, std::uint32_t tile = TileR64KBX,
+    std::span<const std::uint32_t> code = StoreCode, std::uint32_t expected = Stored,
+    std::uint32_t threads = 8, std::uint32_t rows = 1, std::size_t minimumStored = 8,
+    const std::function<void()>& beforeIdle = {}) {
     std::vector<std::uint32_t> words;
-    Store(words, surface.Texels());
+    Store(words, surface.Texels(), width, height, tile, code, threads, rows);
     const auto labelAddress = AddressOf(label);
     words.insert(words.end(), {0xc0064900u, 0x514u, (1u << 29u) | (2u << 24u), static_cast<std::uint32_t>(labelAddress), static_cast<std::uint32_t>(labelAddress >> 32u), 1u, 0, 0});
     Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
@@ -171,11 +199,16 @@ void LabelAfterStore(const Surface& surface, std::uint32_t* label) {
         Require(std::chrono::steady_clock::now() < deadline, "label ordered flush: the label never landed");
         std::this_thread::yield();
     }
-    std::vector<std::uint32_t> landed(SurfaceBytes / sizeof(std::uint32_t));
-    std::memcpy(landed.data(), surface.Texels(), SurfaceBytes);
-    const auto stored = std::count(landed.begin(), landed.end(), Stored);
-    Require(stored >= 8, "label ordered flush: the label was visible before the image store it follows");
+    const auto atLabel = LabelReadbacks::Sample();
+    if (minimumStored != 0) {
+        std::vector<std::uint32_t> landed(surface.Bytes() / sizeof(std::uint32_t));
+        std::memcpy(landed.data(), surface.Texels(), surface.Bytes());
+        const auto stored = std::count(landed.begin(), landed.end(), expected);
+        Require(static_cast<std::size_t>(stored) >= minimumStored, "label ordered flush: the label was visible before the image store it follows (" + std::to_string(stored) + " of " + std::to_string(minimumStored) + " expected texels)");
+    }
+    if (beforeIdle) beforeIdle();
     AgcDriverWaitIdle_nid_postfix();
+    return atLabel;
 }
 
 void SubmitWords(std::vector<std::uint32_t>& words) {
@@ -240,7 +273,63 @@ int main(int argc, char** argv) {
             ~Unregister() { GuestAllocations::Mutation().Remove(words); }
         } unregister;
         const std::string option = argc > 1 ? argv[1] : "";
-        const Mode mode = option == "--disabled" ? Mode::Disabled : option == "--unimported" ? Mode::Unimported : Mode::Enabled;
+        const Mode mode = option == "--disabled" ? Mode::Disabled : option == "--unimported" ? Mode::Unimported : option == "--large-partial-edge" ? Mode::LargePartialEdge : Mode::Enabled;
+        if (mode == Mode::LargePartialEdge) {
+            Surface surface(LargeSurfaceBytes, LargeSurfaceOffset);
+            const auto descriptor = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(surface.Texels(), 256, 256, TileStandard4KB));
+            const auto layout = AgcDriver::Graphics::DescribeSurface(descriptor);
+            Require(layout.guestBytes == LargeSurfaceBytes && layout.guestBytes > StorageTexture::SmallStoreBytes && layout.guestBytes <= StorageTexture::OccasionalStoreBytes, "label ordered flush: the edge surface is outside the bounded tiled readback size");
+            Require(descriptor.baseAddress % Block == LargeSurfaceOffset && (descriptor.baseAddress + layout.guestBytes) % Block != 0, "label ordered flush: the edge surface does not cross two partial 64 KiB writeback units");
+            const auto occasional = StorageTexture::OccasionalLabelStores();
+            const auto completion = StorageTexture::CompletionLabelStores();
+            auto* label = &words[0];
+            *label = 0;
+            const auto atLabel = LabelAfterStore(surface, label, 256, 256, TileStandard4KB, StoreRowsCode, Stored, 256, 256, LargeSurfaceBytes / sizeof(std::uint32_t));
+            const auto afterIdle = LabelReadbacks::Sample();
+            Require(afterIdle.occasional == occasional + 1u && afterIdle.completion == completion,
+                    "label ordered flush: the initial store was not counted only as occasional (before/at label/after idle: occasional " +
+                    std::to_string(occasional) + "/" + std::to_string(atLabel.occasional) + "/" + std::to_string(afterIdle.occasional) +
+                    ", completion " + std::to_string(completion) + "/" + std::to_string(atLabel.completion) + "/" + std::to_string(afterIdle.completion) + ")");
+            auto* surfaceBytes = reinterpret_cast<std::uint8_t*>(surface.Texels());
+            std::uint8_t firstValue = 0;
+            std::memcpy(&firstValue, &Stored, 1);
+            constexpr std::uint8_t lastValue = 0x72;
+            *label = 0;
+            const auto repeatedWriteFlip = StorageTexture::FlipSerial();
+            LabelAfterStore(surface, label, 256, 256, TileStandard4KB, StoreRowsAgainCode, StoredAgain, 256, 256, LargeSurfaceBytes / sizeof(std::uint32_t), [&] {
+                surfaceBytes[0] = firstValue;
+                surfaceBytes[LargeSurfaceBytes - 1] = lastValue;
+            });
+            Require(StorageTexture::FlipSerial() == repeatedWriteFlip, "label ordered flush: the repeated image store crossed a flip boundary");
+            Require(StorageTexture::OccasionalLabelStores() == occasional + 1u && StorageTexture::CompletionLabelStores() == completion + 1u,
+                    "label ordered flush: the repeated same-flip store was not counted only as a completion readback");
+            AgcDriver::GuestMemory::FlushGpuWrites(AddressOf(surface.Texels()), LargeSurfaceBytes);
+            Require(surfaceBytes[0] == firstValue && surfaceBytes[LargeSurfaceBytes - 1] == lastValue, "label ordered flush: a later CPU edge write was replaced by the completed image result");
+            std::array<std::uint8_t, sizeof(StoredAgain)> expectedPattern{};
+            std::memcpy(expectedPattern.data(), &StoredAgain, sizeof(StoredAgain));
+            for (std::size_t index = 1; index + 1 < LargeSurfaceBytes; ++index) {
+                Require(surfaceBytes[index] == expectedPattern[index % expectedPattern.size()], "label ordered flush: a later CPU edge write damaged completed GPU image data");
+            }
+            Surface oncePerFlip(LargeSurfaceBytes, LargeSurfaceOffset);
+            auto* oncePerFlipLabel = &words[1];
+            *oncePerFlipLabel = 0;
+            LabelAfterStore(oncePerFlip, oncePerFlipLabel, 256, 256, TileStandard4KB, StoreRowsCode, Stored, 256, 256, LargeSurfaceBytes / sizeof(std::uint32_t));
+            const auto oncePerFlipOccasional = StorageTexture::OccasionalLabelStores();
+            const auto oncePerFlipCompletion = StorageTexture::CompletionLabelStores();
+            for (int flip = 0; flip < 2; ++flip) {
+                StorageTexture::NoteFlip();
+                *oncePerFlipLabel = 0;
+                LabelAfterStore(oncePerFlip, oncePerFlipLabel, 256, 256, TileStandard4KB, StoreRowsAgainCode, StoredAgain, 256, 256, 0);
+                Require(StorageTexture::OccasionalLabelStores() == oncePerFlipOccasional && StorageTexture::CompletionLabelStores() == oncePerFlipCompletion,
+                        "label ordered flush: a single write in a new flip selected the completion readback");
+            }
+            AgcDriver::GuestMemory::FlushGpuWrites(AddressOf(oncePerFlip.Texels()), LargeSurfaceBytes);
+            Require(std::all_of(oncePerFlip.Texels(), oncePerFlip.Texels() + LargeSurfaceBytes / sizeof(std::uint32_t), [](std::uint32_t value) { return value == StoredAgain; }),
+                    "label ordered flush: explicit flush did not publish the image written once per flip");
+            AgcDriverShutdown_nid_postfix();
+            std::puts("label ordered partial-edge flush test passed");
+            return 0;
+        }
         static_cast<void>(StorageTexture::TakeOrderedSkipCounts());
         constexpr int Runs = 8;
         for (int run = 0; run < Runs; ++run) {

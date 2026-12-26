@@ -442,9 +442,12 @@ void forgetStream(const Context* context) {
     streams.erase(context);
 }
 
-bool pull(InputStream& stream, std::size_t size) {
+bool headerAvailable(InputStream& stream);
+
+bool pull(InputStream& stream, std::size_t size, bool parsingHeader = false) {
     while (size > 0 && stream.status == 0) {
         if (stream.chunkSize == 0) {
+            if (parsingHeader && headerAvailable(stream)) break;
             PngDecInputChunk chunk{};
             const std::int32_t result = stream.input(&chunk, stream.argument);
             if (result < 0) {
@@ -773,23 +776,35 @@ int32_t APS5_VABI scePngDecCreate(const PngDecCreateParam* param, void* memoryAd
     if (memorySize < requiredMemory(localParam)) return SCE_PNG_DEC_ERROR_INVALID_SIZE;
     if (!handle) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
     const auto address = reinterpret_cast<std::uintptr_t>(memoryAddress);
+    if (address > UINTPTR_MAX - (HANDLE_ALIGNMENT - 1)) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
     const std::uintptr_t aligned = (address + HANDLE_ALIGNMENT - 1) & ~(HANDLE_ALIGNMENT - 1);
+    auto* context = reinterpret_cast<Context*>(aligned);
+    if (!GuestWritable_nid_no_patch(handle, sizeof(void*)) || !GuestWritable_nid_no_patch(context, sizeof(Context))) {
+        return SCE_PNG_DEC_ERROR_INVALID_ADDR;
+    }
+    Context prevContext{};
+    const bool hadPrevContext = CopyInPreservingErrno(&prevContext, context, sizeof(prevContext));
     Context localContext{};
-    localContext.self = reinterpret_cast<Context*>(aligned);
+    localContext.self = context;
     localContext.size = sizeof(PngDecCreateParam);
     localContext.attribute = localParam.attribute;
     localContext.maxImageWidth = (localParam.max_image_width + 7u) & ~7u;
     localContext.memorySize = requiredMemory(localParam) - 144u;
-    if (!CopyOutPreservingErrno(reinterpret_cast<void*>(aligned), &localContext, sizeof(localContext))) {
+    const auto rollbackContext = [context, hadPrevContext, &prevContext] {
+        const Context& restore = hadPrevContext ? prevContext : Context{};
+        if (!CopyOutPreservingErrno(context, &restore, sizeof(restore)) || !hadPrevContext) {
+            forgetStream(context);
+        }
+    };
+    if (!CopyOutPreservingErrno(context, &localContext, sizeof(localContext))) {
+        rollbackContext();
         return SCE_PNG_DEC_ERROR_INVALID_ADDR;
     }
-    auto* context = reinterpret_cast<Context*>(aligned);
-    forgetStream(context);
     if (!CopyOutPreservingErrno(handle, &context, sizeof(context))) {
-        Context cleared{};
-        CopyOutPreservingErrno(reinterpret_cast<void*>(aligned), &cleared, sizeof(cleared));
+        rollbackContext();
         return SCE_PNG_DEC_ERROR_INVALID_ADDR;
     }
+    forgetStream(context);
     return 0;
 }
 
@@ -865,7 +880,7 @@ int32_t APS5_VABI scePngDecDecodeWithInputControl(void* handle, const PngDecInpu
             streams[context] = stream;
         }
         const StreamUse use(stream);
-        while (!headerAvailable(*use) && (*use).status == 0) pull(*use, PARSE_BLOCK_SIZE);
+        while (!headerAvailable(*use) && (*use).status == 0) pull(*use, PARSE_BLOCK_SIZE, true);
         if ((*use).status < 0) return (*use).status;
         const ChunkScan scan = scanChunks((*use).data);
         if (scan.headerResult != 0) return SCE_PNG_DEC_ERROR_INVALID_DATA;

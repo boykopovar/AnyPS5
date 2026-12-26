@@ -28,7 +28,7 @@ struct WVorbisSetupPacketParameter {
     std::size_t outputSize;
 };
 
-constexpr int SCE_AJM_PRIORITY_MIN = 20;
+constexpr int SCE_AJM_PRIORITY_MIN = 10;
 constexpr int SCE_AJM_PRIORITY_MAX = 100;
 
 inline constexpr std::uint32_t AJM_CODEC_AC3_ENCODER = 7;

@@ -12,13 +12,13 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <vector>
 #include <cerrno>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include "prx/libc/include/General.hpp"
+#include "prx/libkernel_sys/include/Api.hpp"
 #include "AvcMetadata.hpp"
 #include "HevcMetadata.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -70,6 +70,13 @@ bool CopyOutGuestBytes(void* destination, const void* source, std::size_t bytes)
     return copied;
 }
 
+bool CopyOutGuestRows(void* destination, std::size_t destinationPitch, const void* source, std::size_t sourcePitch, std::size_t rowBytes, std::size_t rows) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOutRows_nid_no_patch(destination, destinationPitch, source, sourcePitch, rowBytes, rows);
+    errno = savedErrno;
+    return copied;
+}
+
 enum class SizedReadStatus {
     Ok,
     BadPointer,
@@ -93,6 +100,8 @@ bool WriteOutputGuest(OutputInfo* destination, const OutputInfo& source) {
 
 constexpr std::uint64_t WorkMemoryBytes = 1u << 20u;
 constexpr std::uint32_t PitchAlignment = 256;
+constexpr std::uint32_t Ps4PitchAlignment = 64;
+constexpr std::uint32_t FrameBufferAlignment = 256;
 constexpr std::uint32_t HeightAlignment = 32;
 constexpr std::uint32_t CodecAvc = 1;
 constexpr std::uint32_t CodecHevc = 974921;
@@ -223,8 +232,16 @@ Vp9Unit ParseVp9Unit(std::span<const std::uint8_t> bytes, std::array<Vp9PictureI
     return unit;
 }
 
-std::vector<Vp9Unit> ParseVp9Packet(std::span<const std::uint8_t> bytes, std::array<Vp9PictureInfo, 8>& references, Vp9PictureInfo& colors) {
-    std::vector<std::span<const std::uint8_t>> frames;
+struct Vp9Packet {
+    std::array<Vp9Unit, 8> units{};
+    std::size_t count = 0;
+
+    std::span<const Vp9Unit> Span() const { return {units.data(), count}; }
+};
+
+Vp9Packet ParseVp9Packet(std::span<const std::uint8_t> bytes, std::array<Vp9PictureInfo, 8>& references, Vp9PictureInfo& colors) {
+    std::array<std::span<const std::uint8_t>, 8> frames{};
+    std::size_t frameCount = 0;
     const auto marker = bytes.back();
     const unsigned count = (marker & 7u) + 1;
     const unsigned magnitude = ((marker >> 3u) & 3u) + 1;
@@ -237,13 +254,17 @@ std::vector<Vp9Unit> ParseVp9Packet(std::span<const std::uint8_t> bytes, std::ar
             for (unsigned byte = 0; byte < magnitude; ++byte)
                 size |= static_cast<std::size_t>(bytes[end + 1 + frame * magnitude + byte]) << (8u * byte);
             if (size == 0 || size > end - offset) throw std::runtime_error("Videodec2: invalid VP9 superframe size");
-            frames.push_back(bytes.subspan(offset, size));
+            frames[frameCount++] = bytes.subspan(offset, size);
             offset += size;
         }
         if (offset != end) throw std::runtime_error("Videodec2: VP9 superframe contains unindexed bytes");
-    } else frames.push_back(bytes);
-    std::vector<Vp9Unit> result;
-    for (const auto frame : frames) result.push_back(ParseVp9Unit(frame, references, colors, static_cast<std::uint32_t>(frames.size())));
+    } else {
+        frames[frameCount++] = bytes;
+    }
+    Vp9Packet result{};
+    result.count = frameCount;
+    for (std::size_t index = 0; index < frameCount; ++index)
+        result.units[index] = ParseVp9Unit(frames[index], references, colors, static_cast<std::uint32_t>(frameCount));
     return result;
 }
 
@@ -274,6 +295,16 @@ struct FrameDeleter {
 };
 using FramePointer = std::unique_ptr<AVFrame, FrameDeleter>;
 
+struct PacketDeleter {
+    void operator()(AVPacket* packet) const { av_packet_free(&packet); }
+};
+using PacketPointer = std::unique_ptr<AVPacket, PacketDeleter>;
+
+struct PacketUnrefGuard {
+    AVPacket* packet;
+    ~PacketUnrefGuard() { av_packet_unref(packet); }
+};
+
 struct Decoder {
     std::uint32_t codec = 0;
     std::uint32_t width = 0;
@@ -289,7 +320,9 @@ struct Decoder {
     std::map<std::int64_t, Picture> inputs;
     std::int64_t nextKey = 0;
     std::deque<FramePointer> ready;
-    std::vector<std::uint8_t> annexB;
+    std::vector<FramePointer> spareFrames;
+    PacketPointer packet;
+    std::vector<std::uint8_t> auBuffer;
     std::vector<std::uint8_t> parameterSets;
     std::vector<std::uint8_t> frameStaging;
     bool lengthPrefixed = false;
@@ -322,7 +355,13 @@ std::uint32_t AlignUp(std::uint32_t value, std::uint32_t alignment) {
 }
 
 std::uint32_t PitchBytes(std::uint32_t width, std::uint32_t sampleBytes) {
-    return AlignUp(width * sampleBytes, PitchAlignment);
+    static const bool ps4 = [] {
+        const int savedErrno = errno;
+        const bool process = sceKernelIsPs4Process() != 0;
+        errno = savedErrno;
+        return process;
+    }();
+    return ps4 ? AlignUp(width, Ps4PitchAlignment) * sampleBytes : AlignUp(width * sampleBytes, PitchAlignment);
 }
 
 std::uint64_t ChromaOffset(std::uint32_t width, std::uint32_t height, std::uint32_t sampleBytes) {
@@ -387,11 +426,33 @@ bool StartsWithStartCode(const std::uint8_t* data, std::size_t size) {
     return size >= 3 && data[0] == 0 && data[1] == 0 && (data[2] == 1 || (size >= 4 && data[2] == 0 && data[3] == 1));
 }
 
-const std::vector<std::uint8_t>* ToAnnexB(Decoder& decoder, const std::uint8_t* data, std::size_t size) {
-    const bool tiles = TilesAsAvcc(data, size);
-    const bool opensWithStartCode = StartsWithStartCode(data, size);
+AVPacket* AcquirePacket(Decoder& decoder, const char* message) {
+    if (!decoder.packet) {
+        decoder.packet.reset(av_packet_alloc());
+        if (!decoder.packet) throw std::runtime_error(message);
+    } else {
+        av_packet_unref(decoder.packet.get());
+    }
+    return decoder.packet.get();
+}
+
+std::size_t FindStartCode(const std::uint8_t* data, std::size_t from, std::size_t searchEnd) {
+    std::size_t cursor = from + 2;
+    while (cursor < searchEnd) {
+        const auto* hit = static_cast<const std::uint8_t*>(std::memchr(data + cursor, 1, searchEnd - cursor));
+        if (!hit) break;
+        const auto pos = static_cast<std::size_t>(hit - data);
+        if (data[pos - 2] == 0 && data[pos - 1] == 0) return pos - 2;
+        cursor = pos + 1;
+    }
+    return searchEnd;
+}
+
+std::span<const std::uint8_t> ToAnnexB(Decoder& decoder, std::span<std::uint8_t> bytes) {
+    const bool tiles = TilesAsAvcc(bytes.data(), bytes.size());
+    const bool opensWithStartCode = StartsWithStartCode(bytes.data(), bytes.size());
     if (!tiles && !opensWithStartCode) throw std::runtime_error("Videodec2: access unit is neither Annex-B nor length-prefixed");
-    const bool shortStartCode = opensWithStartCode && data[2] == 1;
+    const bool shortStartCode = opensWithStartCode && bytes[2] == 1;
     bool lengthPrefixed = tiles;
     if (tiles && opensWithStartCode) {
         lengthPrefixed = shortStartCode ? !decoder.shortStartCodes : decoder.lengthPrefixed;
@@ -400,67 +461,86 @@ const std::vector<std::uint8_t>* ToAnnexB(Decoder& decoder, const std::uint8_t* 
         if (tiles || shortStartCode) decoder.shortStartCodes = shortStartCode;
     }
     if (lengthPrefixed) {
-        decoder.annexB.clear();
-        for (std::size_t index = 0; index < size;) {
-            const std::size_t length = (static_cast<std::size_t>(data[index]) << 24u) | (static_cast<std::size_t>(data[index + 1]) << 16u) | (static_cast<std::size_t>(data[index + 2]) << 8u) | data[index + 3];
-            static constexpr std::uint8_t startCode[4] = {0, 0, 0, 1};
-            decoder.annexB.insert(decoder.annexB.end(), startCode, startCode + 4);
-            decoder.annexB.insert(decoder.annexB.end(), data + index + 4, data + index + 4 + length);
+        for (std::size_t index = 0; index < bytes.size();) {
+            const std::size_t length = (static_cast<std::size_t>(bytes[index]) << 24u) |
+                (static_cast<std::size_t>(bytes[index + 1]) << 16u) |
+                (static_cast<std::size_t>(bytes[index + 2]) << 8u) |
+                bytes[index + 3];
+            bytes[index] = 0;
+            bytes[index + 1] = 0;
+            bytes[index + 2] = 0;
+            bytes[index + 3] = 1;
             index += 4 + length;
         }
-        return &decoder.annexB;
     }
-    decoder.annexB.assign(data, data + size);
-    return &decoder.annexB;
+    return bytes;
 }
 
-bool CarriesAvcSlice(const std::vector<std::uint8_t>& unit) {
-    for (std::size_t index = 0; index + 3 < unit.size(); ++index) {
-        if (unit[index] != 0 || unit[index + 1] != 0 || unit[index + 2] != 1) continue;
+bool CarriesAvcSlice(std::span<const std::uint8_t> unit) {
+    if (unit.size() < 4) return false;
+    const std::size_t limit = unit.size() - 1;
+    for (std::size_t index = FindStartCode(unit.data(), 0, limit); index < limit; index = FindStartCode(unit.data(), index + 3, limit)) {
         const auto type = unit[index + 3] & 0x1fu;
         if (type >= 1 && type <= 5) return true;
-        index += 2;
     }
     return false;
 }
 
-bool CarriesHevcSlice(const std::vector<std::uint8_t>& unit) {
-    for (std::size_t index = 0; index + 3 < unit.size(); ++index) {
-        if (unit[index] != 0 || unit[index + 1] != 0 || unit[index + 2] != 1) continue;
+bool CarriesHevcSlice(std::span<const std::uint8_t> unit) {
+    if (unit.size() < 4) return false;
+    const std::size_t limit = unit.size() - 1;
+    for (std::size_t index = FindStartCode(unit.data(), 0, limit); index < limit; index = FindStartCode(unit.data(), index + 3, limit)) {
         const auto type = (unit[index + 3] >> 1u) & 0x3fu;
         if (type < 32) return true;
-        index += 2;
     }
     return false;
 }
 
-bool StartsHevcIdr(const std::vector<std::uint8_t>& unit) {
-    for (std::size_t index = 0; index + 3 < unit.size(); ++index) {
-        if (unit[index] != 0 || unit[index + 1] != 0 || unit[index + 2] != 1) continue;
+bool StartsHevcIdr(std::span<const std::uint8_t> unit) {
+    if (unit.size() < 4) return false;
+    const std::size_t limit = unit.size() - 1;
+    for (std::size_t index = FindStartCode(unit.data(), 0, limit); index < limit; index = FindStartCode(unit.data(), index + 3, limit)) {
         const auto type = (unit[index + 3] >> 1u) & 0x3fu;
         if (type < 32) return type == 19 || type == 20;
-        index += 2;
     }
     return false;
 }
 
-bool StartsAvcIdr(const std::vector<std::uint8_t>& unit) {
-    for (std::size_t index = 0; index + 3 < unit.size(); ++index) {
-        if (unit[index] != 0 || unit[index + 1] != 0 || unit[index + 2] != 1) continue;
+bool StartsAvcIdr(std::span<const std::uint8_t> unit) {
+    if (unit.size() < 4) return false;
+    const std::size_t limit = unit.size() - 1;
+    for (std::size_t index = FindStartCode(unit.data(), 0, limit); index < limit; index = FindStartCode(unit.data(), index + 3, limit)) {
         const auto type = unit[index + 3] & 0x1fu;
         if (type >= 1 && type <= 5) return type == 5;
-        index += 2;
     }
     return false;
+}
+
+void RecycleFrame(Decoder& decoder, FramePointer frame) {
+    if (!frame || decoder.spareFrames.size() >= 4) return;
+    av_frame_unref(frame.get());
+    decoder.spareFrames.push_back(std::move(frame));
 }
 
 void Receive(Decoder& decoder) {
     for (;;) {
-        FramePointer frame(av_frame_alloc());
-        if (!frame) throw std::runtime_error("Videodec2: cannot allocate frame");
+        FramePointer frame;
+        if (!decoder.spareFrames.empty()) {
+            frame = std::move(decoder.spareFrames.back());
+            decoder.spareFrames.pop_back();
+        } else {
+            frame.reset(av_frame_alloc());
+            if (!frame) throw std::runtime_error("Videodec2: cannot allocate frame");
+        }
         const int result = avcodec_receive_frame(decoder.context, frame.get());
-        if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) return;
-        if (result < 0 || frame->decode_error_flags != 0) throw std::runtime_error("Videodec2: frame decoding failed");
+        if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) {
+            RecycleFrame(decoder, std::move(frame));
+            return;
+        }
+        if (result < 0 || frame->decode_error_flags != 0) {
+            RecycleFrame(decoder, std::move(frame));
+            throw std::runtime_error("Videodec2: frame decoding failed");
+        }
         decoder.ready.push_back(std::move(frame));
     }
 }
@@ -471,19 +551,27 @@ void Send(Decoder& decoder, const AVPacket* packet) {
     Receive(decoder);
 }
 
+void InterleaveChroma8(std::uint8_t* __restrict__ dst, const std::uint8_t* __restrict__ u, const std::uint8_t* __restrict__ v, std::uint32_t pairs) {
+    for (std::uint32_t column = 0; column < pairs; ++column) {
+        dst[column * 2] = u[column];
+        dst[column * 2 + 1] = v[column];
+    }
+}
+
+void InterleaveChroma10(std::uint8_t* __restrict__ dst, const std::uint8_t* __restrict__ u, const std::uint8_t* __restrict__ v, std::uint32_t pairs) {
+    for (std::uint32_t column = 0; column < pairs; ++column) {
+        std::memcpy(dst + column * 4, u + column * 2, 2);
+        std::memcpy(dst + column * 4 + 2, v + column * 2, 2);
+    }
+}
+
 bool CopyOutNv12Planes(std::uint8_t* target, const std::uint8_t* lumaSrc, const std::uint8_t* chromaSrc, std::uint64_t chromaOffset, std::uint32_t pitch, std::uint32_t rowBytes, std::uint32_t height) {
     if (rowBytes == pitch) {
         if (!CopyOutGuestBytes(target, lumaSrc, static_cast<std::size_t>(pitch) * height)) return false;
         return CopyOutGuestBytes(target + chromaOffset, chromaSrc, static_cast<std::size_t>(pitch) * (height / 2));
     }
-    for (std::uint32_t row = 0; row < height; ++row) {
-        if (!CopyOutGuestBytes(target + static_cast<std::size_t>(row) * pitch, lumaSrc + static_cast<std::size_t>(row) * pitch, rowBytes)) return false;
-    }
-    auto* chromaDst = target + chromaOffset;
-    for (std::uint32_t row = 0; row < height / 2; ++row) {
-        if (!CopyOutGuestBytes(chromaDst + static_cast<std::size_t>(row) * pitch, chromaSrc + static_cast<std::size_t>(row) * pitch, rowBytes)) return false;
-    }
-    return true;
+    if (!CopyOutGuestRows(target, pitch, lumaSrc, pitch, rowBytes, height)) return false;
+    return CopyOutGuestRows(target + chromaOffset, pitch, chromaSrc, pitch, rowBytes, height / 2);
 }
 
 bool WriteNv12(Decoder& decoder, const AVFrame& frame, std::uint8_t* target, std::uint64_t bytes) {
@@ -499,39 +587,46 @@ bool WriteNv12(Decoder& decoder, const AVFrame& frame, std::uint8_t* target, std
     const auto rowBytes = width * sampleBytes;
     const auto pitch = PitchBytes(width, sampleBytes);
     const auto luma = ChromaOffset(width, height, sampleBytes);
-    const auto totalBytes = luma + static_cast<std::uint64_t>(pitch) * (height / 2);
+    const auto chromaRows = height / 2;
+    const auto totalBytes = luma + static_cast<std::uint64_t>(pitch) * chromaRows;
     if (totalBytes > bytes) return false;
-    decoder.frameStaging.resize(static_cast<std::size_t>(totalBytes));
+    if (sampleBytes == 2 || format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P) {
+        const auto chromaBytes = static_cast<std::size_t>(rowBytes) * chromaRows;
+        if (frame.linesize[0] >= 0) {
+            const auto srcPitch = static_cast<std::size_t>(frame.linesize[0]);
+            if (rowBytes == pitch && srcPitch == pitch) {
+                if (!CopyOutGuestBytes(target, frame.data[0], static_cast<std::size_t>(pitch) * height)) throw std::runtime_error("Videodec2: invalid argument pointer");
+            } else {
+                if (!CopyOutGuestRows(target, pitch, frame.data[0], srcPitch, rowBytes, height)) throw std::runtime_error("Videodec2: invalid argument pointer");
+            }
+        } else {
+            const auto lumaBytes = static_cast<std::size_t>(rowBytes) * height;
+            if (decoder.frameStaging.size() < lumaBytes) decoder.frameStaging.resize(lumaBytes);
+            for (std::uint32_t row = 0; row < height; ++row) {
+                std::memcpy(decoder.frameStaging.data() + static_cast<std::size_t>(row) * rowBytes,
+                    frame.data[0] + static_cast<std::ptrdiff_t>(row) * frame.linesize[0], rowBytes);
+            }
+            if (!CopyOutGuestRows(target, pitch, decoder.frameStaging.data(), rowBytes, rowBytes, height)) throw std::runtime_error("Videodec2: invalid argument pointer");
+        }
+        if (decoder.frameStaging.size() < chromaBytes) decoder.frameStaging.resize(chromaBytes);
+        const auto pairs = width / 2;
+        for (std::uint32_t row = 0; row < chromaRows; ++row) {
+            const auto* u = frame.data[1] + static_cast<std::ptrdiff_t>(row) * frame.linesize[1];
+            const auto* v = frame.data[2] + static_cast<std::ptrdiff_t>(row) * frame.linesize[2];
+            auto* uv = decoder.frameStaging.data() + static_cast<std::size_t>(row) * rowBytes;
+            if (sampleBytes == 2) InterleaveChroma10(uv, u, v, pairs);
+            else InterleaveChroma8(uv, u, v, pairs);
+        }
+        if (rowBytes == pitch) {
+            if (!CopyOutGuestBytes(target + luma, decoder.frameStaging.data(), chromaBytes)) throw std::runtime_error("Videodec2: invalid argument pointer");
+        } else {
+            if (!CopyOutGuestRows(target + luma, pitch, decoder.frameStaging.data(), rowBytes, rowBytes, chromaRows)) throw std::runtime_error("Videodec2: invalid argument pointer");
+        }
+        return true;
+    }
+    if (decoder.frameStaging.size() < static_cast<std::size_t>(totalBytes)) decoder.frameStaging.resize(static_cast<std::size_t>(totalBytes));
     std::uint8_t* planes[4] = {decoder.frameStaging.data(), decoder.frameStaging.data() + luma, nullptr, nullptr};
     const int strides[4] = {static_cast<int>(pitch), static_cast<int>(pitch), 0, 0};
-    if (sampleBytes == 2) {
-        for (std::uint32_t row = 0; row < height; ++row) std::memcpy(planes[0] + static_cast<std::size_t>(row) * pitch, frame.data[0] + static_cast<std::ptrdiff_t>(row) * frame.linesize[0], static_cast<std::size_t>(width) * 2);
-        for (std::uint32_t row = 0; row < height / 2; ++row) {
-            const auto* u = frame.data[1] + static_cast<std::ptrdiff_t>(row) * frame.linesize[1];
-            const auto* v = frame.data[2] + static_cast<std::ptrdiff_t>(row) * frame.linesize[2];
-            auto* uv = planes[1] + static_cast<std::size_t>(row) * pitch;
-            for (std::uint32_t column = 0; column < width / 2; ++column) {
-                std::memcpy(uv + column * 4, u + column * 2, 2);
-                std::memcpy(uv + column * 4 + 2, v + column * 2, 2);
-            }
-        }
-        if (!CopyOutNv12Planes(target, planes[0], planes[1], luma, pitch, rowBytes, height)) throw std::runtime_error("Videodec2: invalid argument pointer");
-        return true;
-    }
-    if (format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P) {
-        for (std::uint32_t row = 0; row < height; ++row) std::memcpy(planes[0] + static_cast<std::size_t>(row) * pitch, frame.data[0] + static_cast<std::ptrdiff_t>(row) * frame.linesize[0], width);
-        for (std::uint32_t row = 0; row < height / 2; ++row) {
-            const auto* u = frame.data[1] + static_cast<std::ptrdiff_t>(row) * frame.linesize[1];
-            const auto* v = frame.data[2] + static_cast<std::ptrdiff_t>(row) * frame.linesize[2];
-            auto* uv = planes[1] + static_cast<std::size_t>(row) * pitch;
-            for (std::uint32_t column = 0; column < width / 2; ++column) {
-                uv[column * 2] = u[column];
-                uv[column * 2 + 1] = v[column];
-            }
-        }
-        if (!CopyOutNv12Planes(target, planes[0], planes[1], luma, pitch, rowBytes, height)) throw std::runtime_error("Videodec2: invalid argument pointer");
-        return true;
-    }
     decoder.scaler = sws_getCachedContext(decoder.scaler, frame.width, frame.height, format, frame.width, frame.height, AV_PIX_FMT_NV12, SWS_BILINEAR, nullptr, nullptr, nullptr);
     if (decoder.scaler == nullptr) return false;
     if (sws_scale(decoder.scaler, frame.data, frame.linesize, 0, frame.height, planes, strides) != frame.height) return false;
@@ -575,7 +670,7 @@ void EmitDecoded(std::uint64_t handle, Decoder& decoder, FrameBuffer* frame, Fra
     ClearOutput(decoder, frame, localFrame, output, localOutput);
     if (decoder.ready.empty()) return;
     if (!frame || !localFrame || !localFrame->frameBuffer) throw std::runtime_error("Videodec2: missing output buffer");
-    const auto picture = std::move(decoder.ready.front());
+    auto picture = std::move(decoder.ready.front());
     decoder.ready.pop_front();
     const auto key = picture->pts;
     const auto found = decoder.inputs.find(key);
@@ -589,6 +684,7 @@ void EmitDecoded(std::uint64_t handle, Decoder& decoder, FrameBuffer* frame, Fra
     if (decoder.context->profile > 0) decoder.profile = static_cast<std::uint32_t>(decoder.context->profile) & 0xffu;
     if (decoder.context->level > 0) decoder.level = static_cast<std::uint32_t>(decoder.context->level);
     if (!WriteNv12(decoder, *picture, static_cast<std::uint8_t*>(localFrame->frameBuffer), localFrame->frameBufferSize)) throw std::runtime_error("Videodec2: NV12 conversion failed");
+    RecycleFrame(decoder, std::move(picture));
     timestamps.bitDepthMinus8 = decoder.sampleBytes == 2 ? 2 : 0;
     const auto pitch = PitchBytes(decoder.width, decoder.sampleBytes);
     localFrame->isAccepted = true;
@@ -663,7 +759,7 @@ int APS5_VABI sceVideodec2QueryDecoderMemoryInfo_nid_postfix(const DecoderConfig
     const auto width = static_cast<std::uint32_t>(localConfig.maxFrameWidth);
     const auto height = static_cast<std::uint32_t>(localConfig.maxFrameHeight);
     localMemory.maxFrameBufferSize = LumaBytes(width, height, ConfiguredSampleBytes(localConfig.codecType, localConfig.profile)) * 3 / 2;
-    localMemory.frameBufferAlignment = PitchAlignment;
+    localMemory.frameBufferAlignment = FrameBufferAlignment;
     if (!CopyOutGuest(memory, localMemory)) throw std::runtime_error("Videodec2: invalid argument pointer");
     return 0;
 }
@@ -758,19 +854,19 @@ int APS5_VABI sceVideodec2Decode_nid_postfix(std::uint64_t handle, const InputDa
         decoder.flushing = false;
     }
     if (localInput.auSize > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) throw std::runtime_error("Videodec2: invalid access unit");
-    std::vector<std::uint8_t> auBytes(static_cast<std::size_t>(localInput.auSize));
-    if (!CopyInGuestBytes(auBytes.data(), localInput.auData, auBytes.size())) {
+    const auto auSize = static_cast<std::size_t>(localInput.auSize);
+    if (decoder.auBuffer.size() < auSize) decoder.auBuffer.resize(auSize);
+    if (!CopyInGuestBytes(decoder.auBuffer.data(), localInput.auData, auSize)) {
         throw std::runtime_error("Videodec2: invalid argument pointer");
     }
+    const std::span<std::uint8_t> auSpan(decoder.auBuffer.data(), auSize);
     if (decoder.codec == CodecVp9) {
         auto references = decoder.vp9References;
         auto colors = decoder.vp9Colors;
-        const auto units = ParseVp9Packet(auBytes, references, colors);
-        for (const auto& unit : units) {
-            AVPacket* packet = av_packet_alloc();
-            if (!packet) throw std::runtime_error("Videodec2: cannot allocate VP9 packet");
-            const auto freePacket = [](AVPacket* value) { av_packet_free(&value); };
-            const std::unique_ptr<AVPacket, decltype(freePacket)> packetOwner(packet, freePacket);
+        const auto parsed = ParseVp9Packet(auSpan, references, colors);
+        for (const auto& unit : parsed.Span()) {
+            AVPacket* packet = AcquirePacket(decoder, "Videodec2: cannot allocate VP9 packet");
+            PacketUnrefGuard packetGuard{packet};
             if (av_new_packet(packet, static_cast<int>(unit.bytes.size())) < 0) throw std::runtime_error("Videodec2: cannot allocate VP9 packet data");
             std::memcpy(packet->data, unit.bytes.data(), unit.bytes.size());
             packet->pts = decoder.nextKey;
@@ -789,36 +885,34 @@ int APS5_VABI sceVideodec2Decode_nid_postfix(std::uint64_t handle, const InputDa
         EmitDecoded(handle, decoder, frame, frame ? &localFrame : nullptr, output, localOutput);
         return 0;
     }
-    const auto* unit = ToAnnexB(decoder, auBytes.data(), auBytes.size());
-    if ((decoder.codec == CodecAvc && !CarriesAvcSlice(*unit)) || (decoder.codec == CodecHevc && !CarriesHevcSlice(*unit))) {
-        if (decoder.parameterSets.size() + unit->size() > MaxParameterSetsBytes) throw std::runtime_error("Videodec2: invalid access unit");
-        if (decoder.codec == CodecAvc) Videodec2Avc::Parse_nid_no_patch(decoder.avc, *unit);
-        else Videodec2Hevc::Parse_nid_no_patch(decoder.hevc, *unit);
-        decoder.parameterSets.insert(decoder.parameterSets.end(), unit->begin(), unit->end());
+    const auto unit = ToAnnexB(decoder, auSpan);
+    if ((decoder.codec == CodecAvc && !CarriesAvcSlice(unit)) || (decoder.codec == CodecHevc && !CarriesHevcSlice(unit))) {
+        if (decoder.parameterSets.size() + unit.size() > MaxParameterSetsBytes) throw std::runtime_error("Videodec2: invalid access unit");
+        if (decoder.codec == CodecAvc) Videodec2Avc::Parse_nid_no_patch(decoder.avc, unit);
+        else Videodec2Hevc::Parse_nid_no_patch(decoder.hevc, unit);
+        decoder.parameterSets.insert(decoder.parameterSets.end(), unit.begin(), unit.end());
         EmitDecoded(handle, decoder, frame, frame ? &localFrame : nullptr, output, localOutput);
         return 0;
     }
-    AVPacket* packet = av_packet_alloc();
-    if (!packet) throw std::runtime_error("Videodec2: cannot allocate packet");
-    const auto freePacket = [](AVPacket* value) { av_packet_free(&value); };
-    const std::unique_ptr<AVPacket, decltype(freePacket)> packetOwner(packet, freePacket);
-    if (decoder.parameterSets.size() + unit->size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) throw std::runtime_error("Videodec2: invalid access unit");
-    if (av_new_packet(packet, static_cast<int>(decoder.parameterSets.size() + unit->size())) < 0) throw std::runtime_error("Videodec2: cannot allocate packet data");
+    AVPacket* packet = AcquirePacket(decoder, "Videodec2: cannot allocate packet");
+    PacketUnrefGuard packetGuard{packet};
+    if (decoder.parameterSets.size() + unit.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) throw std::runtime_error("Videodec2: invalid access unit");
+    if (av_new_packet(packet, static_cast<int>(decoder.parameterSets.size() + unit.size())) < 0) throw std::runtime_error("Videodec2: cannot allocate packet data");
     if (!decoder.parameterSets.empty()) std::memcpy(packet->data, decoder.parameterSets.data(), decoder.parameterSets.size());
-    std::memcpy(packet->data + decoder.parameterSets.size(), unit->data(), unit->size());
+    std::memcpy(packet->data + decoder.parameterSets.size(), unit.data(), unit.size());
     decoder.parameterSets.clear();
     packet->pts = decoder.nextKey;
     auto tagged = picture;
-    tagged.hevcIdr = decoder.codec == CodecHevc && StartsHevcIdr(*unit);
-    tagged.avcIdr = decoder.codec == CodecAvc && StartsAvcIdr(*unit);
+    tagged.hevcIdr = decoder.codec == CodecHevc && StartsHevcIdr(unit);
+    tagged.avcIdr = decoder.codec == CodecAvc && StartsAvcIdr(unit);
     if (decoder.codec == CodecHevc) {
-        tagged.hevc = Videodec2Hevc::Parse_nid_no_patch(decoder.hevc, *unit);
+        tagged.hevc = Videodec2Hevc::Parse_nid_no_patch(decoder.hevc, unit);
         tagged.hevc.info.ptsData = picture.pts;
         tagged.hevc.info.dtsData = picture.dts;
         tagged.hevc.info.attachedData = picture.attached;
     }
     if (decoder.codec == CodecAvc) {
-        tagged.avc = Videodec2Avc::Parse_nid_no_patch(decoder.avc, *unit);
+        tagged.avc = Videodec2Avc::Parse_nid_no_patch(decoder.avc, unit);
         tagged.avc.info.ptsData = picture.pts;
         tagged.avc.info.dtsData = picture.dts;
         tagged.avc.info.attachedData = picture.attached;
@@ -868,14 +962,14 @@ int APS5_VABI sceVideodec2Reset_nid_postfix(std::uint64_t handle) {
     return 0;
 }
 
-static std::uint64_t PictureInfoSize(const void* info) {
+static std::uint64_t PictureInfoSize(const void* info, const char* function) {
     std::uint64_t size = 0;
-    std::memcpy(&size, info, sizeof(size));
+    if (!CopyInGuestBytes(&size, info, sizeof(size))) GuestFault_nid_no_patch(function);
     return size;
 }
 
-static bool PictureInfoSizeSupported(const void* info) {
-    switch (PictureInfoSize(info)) {
+static bool PictureInfoSizeSupported(std::uint64_t size) {
+    switch (size) {
     case 0x58:
     case 0x68:
     case 0x78:
@@ -886,35 +980,68 @@ static bool PictureInfoSizeSupported(const void* info) {
     }
 }
 
-static int PictureArguments(const OutputInfo* output, void* first, void* second) {
-    if (!first) return Videodec2ErrorArgumentPointer;
-    auto* firstValidity = static_cast<std::uint8_t*>(first) + 8;
-    GuestArena::HostWrite firstAccess(firstValidity, sizeof(std::uint32_t));
-    if (!firstAccess.Open()) throw UnsupportedPictureInfo{"a picture info record the guest cannot write"};
-    std::optional<GuestArena::HostWrite> secondAccess;
-    if (second) {
-        secondAccess.emplace(static_cast<std::uint8_t*>(second) + 8, sizeof(std::uint32_t));
-        if (!secondAccess->Open()) throw UnsupportedPictureInfo{"a second picture info record the guest cannot write"};
+static void ClearPictureValidity(void* info, const char* function) {
+    const std::uint32_t cleared = 0;
+    if (!CopyOutGuestBytes(static_cast<std::uint8_t*>(info) + 8, &cleared, sizeof(cleared))) GuestFault_nid_no_patch(function);
+}
+
+static void RequirePictureValidityWritable(void* info, const char* function) {
+    auto* validity = static_cast<std::uint8_t*>(info) + 8;
+    std::uint32_t value = 0;
+    if (!CopyInGuestBytes(&value, validity, sizeof(value)) || !CopyOutGuestBytes(validity, &value, sizeof(value))) GuestFault_nid_no_patch(function);
+}
+
+static void WritePictureInfoRecord(void* destination, void* record, std::size_t bytes, const char* function) {
+    auto* raw = static_cast<std::uint8_t*>(record);
+    std::uint32_t validity = 0;
+    std::memcpy(&validity, raw + 8, sizeof(validity));
+    const std::uint32_t cleared = 0;
+    std::memcpy(raw + 8, &cleared, sizeof(cleared));
+    if (!CopyOutGuestBytes(destination, record, bytes)) GuestFault_nid_no_patch(function);
+    if (validity != 0 && !CopyOutGuestBytes(static_cast<std::uint8_t*>(destination) + 8, &validity, sizeof(validity))) {
+        GuestFault_nid_no_patch(function);
     }
-    std::memset(firstValidity, 0, sizeof(std::uint32_t));
-    if (second) std::memset(static_cast<std::uint8_t*>(second) + 8, 0, sizeof(std::uint32_t));
+}
+
+static int PictureArguments(const OutputInfo* output, void* first, void* second, OutputInfo& localOutput, const char* function) {
+    if (!first) return Videodec2ErrorArgumentPointer;
+    if (second) RequirePictureValidityWritable(second, function);
+    ClearPictureValidity(first, function);
+    if (second) ClearPictureValidity(second, function);
     if (!output) return Videodec2ErrorArgumentPointer;
-    if (output->thisSize != 0x30 && output->thisSize != 0x38) return Videodec2ErrorStructureSize;
-    if ((reinterpret_cast<std::uintptr_t>(output->frameBuffer) & 0xffu) != 0) return Videodec2ErrorFrameBufferAlignment;
-    if (!output->frameBuffer) return Videodec2ErrorFrameBufferPointer;
-    if (output->pictureCount != 1 && output->pictureCount != 2) return Videodec2ErrorPictureCount;
-    if (output->frameBufferSize <= std::uint64_t{output->pictureCount} * 0x400u) return Videodec2ErrorFrameBufferSize;
-    if (!PictureInfoSizeSupported(first) || (output->pictureCount == 2 && second && !PictureInfoSizeSupported(second))) return Videodec2ErrorStructureSize;
+    std::uint64_t thisSize = 0;
+    if (!CopyInGuestBytes(&thisSize, output, sizeof(thisSize))) GuestFault_nid_no_patch(function);
+    if (thisSize != 0x30 && thisSize != 0x38) return Videodec2ErrorStructureSize;
+    localOutput = {};
+    localOutput.thisSize = thisSize;
+    if (!CopyInGuestBytes(&localOutput.frameBuffer, reinterpret_cast<const std::uint8_t*>(output) + offsetof(OutputInfo, frameBuffer), sizeof(localOutput.frameBuffer))) {
+        GuestFault_nid_no_patch(function);
+    }
+    if ((reinterpret_cast<std::uintptr_t>(localOutput.frameBuffer) & 0xffu) != 0) return Videodec2ErrorFrameBufferAlignment;
+    if (!localOutput.frameBuffer) return Videodec2ErrorFrameBufferPointer;
+    if (!CopyInGuestBytes(&localOutput.pictureCount, reinterpret_cast<const std::uint8_t*>(output) + offsetof(OutputInfo, pictureCount), sizeof(localOutput.pictureCount))) {
+        GuestFault_nid_no_patch(function);
+    }
+    if (localOutput.pictureCount != 1 && localOutput.pictureCount != 2) return Videodec2ErrorPictureCount;
+    if (!CopyInGuestBytes(&localOutput.frameBufferSize, reinterpret_cast<const std::uint8_t*>(output) + offsetof(OutputInfo, frameBufferSize), sizeof(localOutput.frameBufferSize))) {
+        GuestFault_nid_no_patch(function);
+    }
+    if (localOutput.frameBufferSize <= std::uint64_t{localOutput.pictureCount} * 0x400u) return Videodec2ErrorFrameBufferSize;
+    if (!PictureInfoSizeSupported(PictureInfoSize(first, function)) || (localOutput.pictureCount == 2 && second && !PictureInfoSizeSupported(PictureInfoSize(second, function)))) return Videodec2ErrorStructureSize;
     return 0;
 }
 
-static int GetPictureInfo(const OutputInfo* output, void* first, void* second) {
-    const int result = PictureArguments(output, first, second);
+constexpr std::uint64_t AvcShortPictureInfoSize = 0x68;
+static_assert(AvcShortPictureInfoSize == offsetof(Videodec2Avc::PictureInfo, pictureParameterSetPresentFlag));
+
+static int GetPictureInfo(const OutputInfo* output, void* first, void* second, const char* function) {
+    OutputInfo localOutput{};
+    const int result = PictureArguments(output, first, second, localOutput, function);
     if (result != 0) return result;
-    if (output->pictureCount != 1) throw UnsupportedPictureInfo{"a query for two pictures"};
-    const auto owner = [output]() -> std::uint64_t {
+    if (localOutput.pictureCount != 1) throw UnsupportedPictureInfo{"a query for two pictures"};
+    const auto owner = [frameBuffer = localOutput.frameBuffer]() -> std::uint64_t {
         std::lock_guard guard(lock);
-        const auto found = pictureOwners.find(output->frameBuffer);
+        const auto found = pictureOwners.find(frameBuffer);
         return found != pictureOwners.end() ? found->second : 0;
     };
     for (auto handle = owner(); handle != 0; handle = owner()) {
@@ -922,30 +1049,27 @@ static int GetPictureInfo(const OutputInfo* output, void* first, void* second) {
         if (!decoder) continue;
         std::lock_guard guard(decoder->mutex);
         if (owner() != handle) continue;
-        const auto found = decoder->pictures.find(output->frameBuffer);
+        const auto found = decoder->pictures.find(localOutput.frameBuffer);
         if (found == decoder->pictures.end()) throw UnsupportedPictureInfo{"a frame buffer its decoder holds no picture for"};
-        const auto size = PictureInfoSize(first);
+        const auto size = PictureInfoSize(first, function);
         if (decoder->codec == CodecVp9 && size == sizeof(Vp9PictureInfo)) {
-            GuestArena::HostWrite access(first, sizeof(Vp9PictureInfo));
-            if (!access.Open()) throw UnsupportedPictureInfo{"a picture info record the guest cannot write"};
-            std::memcpy(first, &found->second.vp9, sizeof(Vp9PictureInfo));
-            std::memcpy(first, &size, sizeof(size));
+            auto info = found->second.vp9;
+            info.thisSize = size;
+            WritePictureInfoRecord(first, &info, sizeof(info), function);
             return 0;
         }
         if (decoder->codec == CodecHevc && size == sizeof(Videodec2Hevc::PictureInfo)) {
             if (!found->second.hevc.unsupported.empty()) throw UnsupportedPictureInfo{found->second.hevc.unsupported};
-            GuestArena::HostWrite access(first, sizeof(Videodec2Hevc::PictureInfo));
-            if (!access.Open()) throw UnsupportedPictureInfo{"a picture info record the guest cannot write"};
-            std::memcpy(first, &found->second.hevc.info, sizeof(Videodec2Hevc::PictureInfo));
-            std::memcpy(first, &size, sizeof(size));
+            auto info = found->second.hevc.info;
+            info.thisSize = size;
+            WritePictureInfoRecord(first, &info, sizeof(info), function);
             return 0;
         }
-        if (decoder->codec == CodecAvc && size == sizeof(Videodec2Avc::PictureInfo)) {
+        if (decoder->codec == CodecAvc && (size == sizeof(Videodec2Avc::PictureInfo) || size == AvcShortPictureInfoSize)) {
             if (!found->second.avc.unsupported.empty()) throw UnsupportedPictureInfo{found->second.avc.unsupported};
-            GuestArena::HostWrite access(first, sizeof(Videodec2Avc::PictureInfo));
-            if (!access.Open()) throw UnsupportedPictureInfo{"a picture info record the guest cannot write"};
-            std::memcpy(first, &found->second.avc.info, sizeof(Videodec2Avc::PictureInfo));
-            std::memcpy(first, &size, sizeof(size));
+            auto info = found->second.avc.info;
+            info.thisSize = size;
+            WritePictureInfoRecord(first, &info, static_cast<std::size_t>(size), function);
             return 0;
         }
         throw UnsupportedPictureInfo{"a picture info size this decoder's codec doesn't use"};
@@ -954,22 +1078,22 @@ static int GetPictureInfo(const OutputInfo* output, void* first, void* second) {
 }
 
 int APS5_VABI sceVideodec2GetPictureInfo_nid_postfix(const OutputInfo* output, AvcPictureInfo* first, void* second) {
-    try { return GetPictureInfo(output, first, second); }
+    try { return GetPictureInfo(output, first, second, __func__); }
     catch (const UnsupportedPictureInfo& error) { NotImplemented_nid_no_patch((std::string(__func__) + " (" + error.reason + ")").c_str()); }
 }
 
 int APS5_VABI sceVideodec2GetAvcPictureInfo_nid_postfix(const OutputInfo* output, AvcPictureInfo* first, AvcPictureInfo* second) {
-    try { return GetPictureInfo(output, first, second); }
+    try { return GetPictureInfo(output, first, second, __func__); }
     catch (const UnsupportedPictureInfo& error) { NotImplemented_nid_no_patch((std::string(__func__) + " (" + error.reason + ")").c_str()); }
 }
 
 int APS5_VABI sceVideodec2GetHevcPictureInfo_nid_postfix(const OutputInfo* output, Videodec2Hevc::PictureInfo* info) {
-    try { return GetPictureInfo(output, info, nullptr); }
+    try { return GetPictureInfo(output, info, nullptr, __func__); }
     catch (const UnsupportedPictureInfo& error) { NotImplemented_nid_no_patch((std::string(__func__) + " (" + error.reason + ")").c_str()); }
 }
 
 int APS5_VABI sceVideodec2GetVp9PictureInfo_nid_postfix(const OutputInfo* output, Vp9PictureInfo* info) {
-    try { return GetPictureInfo(output, info, nullptr); }
+    try { return GetPictureInfo(output, info, nullptr, __func__); }
     catch (const UnsupportedPictureInfo& error) { NotImplemented_nid_no_patch((std::string(__func__) + " (" + error.reason + ")").c_str()); }
 }
 
@@ -988,6 +1112,10 @@ bool Videodec2CopyParsedPictureInfo_nid_no_patch(std::uint64_t handle, const voi
     if (decoder->codec == CodecAvc) return copy(picture->second.avc);
     if (decoder->codec == CodecHevc) return copy(picture->second.hevc);
     throw std::runtime_error("Videodec2: expected an AVC or HEVC picture");
+}
+
+bool Videodec2DecoderExists_nid_no_patch(std::uint64_t handle) {
+    return FindDecoder(handle) != nullptr;
 }
 
 void Videodec2PictureHeader_nid_no_patch(std::uint64_t handle, const void* frameBuffer, PictureHeader* header) {
