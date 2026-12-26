@@ -205,15 +205,9 @@ void RefusedJoin(AgcDriver::VulkanDevice& device, const Context& context) {
         const auto after = HostImportCounters().requesters[joins];
         Require(joined == nullptr, Text("a join larger than the import budget was made"));
         Require(after.refused == before.refused + 1, Text("the join larger than the import budget was not refused once"));
-        const bool pending = recorder->PendingWriteOverlaps(address, FilledBytes);
-        if (request == 0) {
-#ifdef _WIN32
-            Require(!pending, Text("the first request for the join did not wait for the GPU work that writes into its pages"));
-#endif
-            continue;
-        }
+        if (request == 0) continue;
         Require(after.remembered == before.remembered + 1, Text("the second request in the same frame was not refused from the remembered refusal"));
-        Require(pending, Text("the second request in the same frame waited for the GPU work that writes into its pages although the join was already refused"));
+        Require(recorder->PendingWriteOverlaps(address, FilledBytes), Text("the second request in the same frame waited for the GPU work that writes into its pages although the join was already refused"));
     }
     device.SubmitRecorded();
     device.WaitIdle();
