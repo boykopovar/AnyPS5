@@ -17,6 +17,7 @@
 #include "CompiledVariant.hpp"
 #include "VertexInputSpecialization.hpp"
 #include "FragmentOutputSpecialization.hpp"
+#include "SpirvBackend/SpirvBufferFormat.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include "SpirvBackend/SpirvAnalysis.hpp"
@@ -2105,7 +2106,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
             auto& formatComponents = result.vertexAttributes.back().formatComponents;
             formatComponents = 1u;
             for (std::uint32_t component = 0; component < 4u; ++component) {
-                const auto selector = (input.outputMask & (1u << component)) != 0u ? (resource.fields[3] >> (component * 3u)) & 7u : 0u;
+                const auto selector = (input.outputMask & (1u << component)) != 0u ? FormattedSelector(format, component, (resource.fields[3] >> (component * 3u)) & 7u) : 0u;
                 if (selector == 2u || selector == 3u) {
                     const auto& fields = resource.fields;
                     char message[192];

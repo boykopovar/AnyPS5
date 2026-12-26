@@ -17745,6 +17745,7 @@ void verifyBaseFormattedReadExtent() {
     require(candidate(positive, 74u, DstSel(4u, 4u, 6u)) == 0u, "formatted read extent: incomplete source coverage was accepted");
     require(candidate(positive, 74u, DstSel(4u, 5u, 7u)) == 0u, "formatted read extent: repeated X hid a missing Z");
     require(candidate(positive, 74u, DstSel(7u, 5u, 6u)) == 12u, "formatted read extent: W did not cover stored X in RGB32");
+    require(candidate(positive, 74u, DstSel(2u, 5u, 2u)) == 12u && candidate(fourOutputs, 77u, DstSel(2u, 2u, 2u, 2u)) == 16u, "formatted read extent: DST_SEL 2 did not cover its own channel");
     expectFailure([&] { candidate(fourOutputs, 74u, DstSel(4u, 5u, 6u, 2u)); }, "reserved component selector", "formatted read extent: reserved selector was accepted");
     require(candidate(positive, 74u, DstSel(6u, 4u, 5u)) == 12u, "formatted read extent: complete component permutation was rejected");
     auto altered = memory;

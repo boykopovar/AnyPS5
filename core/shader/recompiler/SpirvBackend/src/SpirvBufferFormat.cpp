@@ -1,4 +1,5 @@
 #include "SpirvBackend/SpirvBufferFormat.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -246,6 +247,11 @@ std::array<std::uint32_t, PipelineSpecialization::StoreQuantizeWords> StoreQuant
     auto reciprocal = 1.0f / scale;
     while (static_cast<double>(reciprocal) * static_cast<double>(scale) < 1.0) reciprocal = std::nextafter(reciprocal, 2.0f);
     return {quantized ? 1u : 0u, std::bit_cast<std::uint32_t>(scale), std::bit_cast<std::uint32_t>(reciprocal), quantized && snorm ? 1u : 0u};
+}
+
+std::uint32_t FormattedSelector(IrBufferFormat format, std::uint32_t output, std::uint32_t selector) {
+    const bool ownChannel = selector == 2u && !GcnGuestShaders() && format <= IrBufferFormat::Format32_32_32_32Float && output < GetFormatInfo(format).componentCount;
+    return ownChannel ? 4u + output : selector;
 }
 
 SpirvFormattedSource ResolveFormattedSource(const SpirvBufferFormatInfo& info, std::uint32_t selector) {

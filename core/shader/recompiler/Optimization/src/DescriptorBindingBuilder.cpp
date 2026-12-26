@@ -75,7 +75,7 @@ std::uint32_t bufferReadExtent(const BufferResource& buffer, std::uint32_t word3
     std::uint32_t sources = 0u;
     for (std::uint32_t output = 0; output < 4u; ++output) {
         if ((buffer.formattedReadMask & (1u << output)) == 0u) continue;
-        const auto selector = (word3 >> (output * 3u)) & 7u;
+        const auto selector = FormattedSelector(info.format, output, (word3 >> (output * 3u)) & 7u);
         if (selector <= 1u) continue;
         if (selector < 4u) return 0u;
         sources |= 1u << ResolveFormattedSource(info, selector).component;
@@ -490,7 +490,7 @@ const char* BufferFieldsRejection(const BufferResource& buffer, const BufferFiel
     if (alignment == 0u || fields.misalignment % alignment != 0u) return "is a formatted buffer access through a V# whose base is not aligned to its element";
     for (std::uint32_t component = 0; component < 4u; ++component) {
         if ((buffer.formattedReadMask & (1u << component)) == 0u) continue;
-        const auto selector = (fields.word3 >> (component * 3u)) & 7u;
+        const auto selector = FormattedSelector(static_cast<IrBufferFormat>(format), component, (fields.word3 >> (component * 3u)) & 7u);
         if (selector == 2u || selector == 3u) return "buffer specialization has a reserved component selector";
     }
     return nullptr;

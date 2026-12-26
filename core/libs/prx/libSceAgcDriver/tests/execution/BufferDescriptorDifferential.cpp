@@ -527,7 +527,7 @@ void ReservedSelectorMatrix(Differential& differential, const GuestBlock& guest)
             descriptor.records = 64u;
             descriptor.format = Formats;
             descriptor.selectors = (0xfacu & ~7u) | selector;
-            differential.Run("reserved dst_sel " + std::to_string(selector), descriptor, 0u, Expect::BaselineRefuses);
+            differential.Run("dst_sel " + std::to_string(selector), descriptor, 0u, selector == 2u ? Expect::Equal : Expect::BaselineRefuses);
         }
     }
 }
