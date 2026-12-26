@@ -317,6 +317,18 @@ struct ShaderFloatMode {
     bool operator==(const ShaderFloatMode&) const = default;
 };
 
+struct NativeUnaryF32 {
+    static constexpr std::uint32_t Rcp = 1u;
+    static constexpr std::uint32_t Rsq = 2u;
+    static constexpr std::uint32_t Sqrt = 4u;
+    static constexpr std::uint32_t Exp2 = 8u;
+    static constexpr std::uint32_t Log2 = 16u;
+    static constexpr std::uint32_t Functions = Rcp | Rsq | Sqrt | Exp2 | Log2;
+    static constexpr std::uint32_t KeptNanShift = 8u;
+    static constexpr std::uint32_t QuietNanShift = 16u;
+    static constexpr std::uint32_t All = Functions | (Functions << KeptNanShift) | (Functions << QuietNanShift);
+};
+
 inline constexpr std::uint32_t InterpolationFlushResult32 = 0x80u;
 inline constexpr std::uint32_t InterpolationFlushResult16 = 0x100u;
 inline constexpr std::uint32_t InterpolationQuiet = 1u;
@@ -465,6 +477,7 @@ struct SpirvTarget {
     bool runtimeBufferDescriptors = false;
     bool allowBdaLookupUnroll = false;
     bool inlineNanRepairs = false;
+    std::uint32_t nativeUnaryF32 = 0u;
     bool sharedInt64Atomics = false;
 };
 

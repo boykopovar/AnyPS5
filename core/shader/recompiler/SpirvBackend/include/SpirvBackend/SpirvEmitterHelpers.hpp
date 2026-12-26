@@ -187,6 +187,7 @@ void DefineIntegerFloat64Functions(SpirvEmitterState& state);
 void DefineTranscendentalFunctions(SpirvEmitterState& state);
 std::uint32_t HardwareTranscendental32(SpirvEmitterState& state, IrOpcode opcode, std::uint32_t value);
 bool ExactReciprocal();
+std::uint32_t KeepNativeUnaryF32(SpirvEmitterState& state, std::uint32_t function, std::uint32_t result);
 std::uint32_t HardwareReciprocal32(SpirvEmitterState& state, std::uint32_t value, std::uint32_t fallback);
 std::uint32_t HardwareRootReciprocal32(SpirvEmitterState& state, std::uint32_t value, std::uint32_t fallback);
 std::uint32_t HardwareRoot32(SpirvEmitterState& state, std::uint32_t value, std::uint32_t fallback);

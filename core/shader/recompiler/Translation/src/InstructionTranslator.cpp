@@ -913,6 +913,7 @@ IrProgram InstructionTranslator::Translate(const RdnaProgram& decoded, const Con
         context.SetFloat32DenormPreserve(options.float32DenormPreserve);
         context.SetFloat32FlushToZero(options.float32FlushToZero);
         context.SetFloat32FlushDeclared(options.float32FlushDeclared);
+        context.SetNativeUnaryF32(options.nativeUnaryF32);
         context.SetFloat64(options.float64);
         context.SetSharedVectorRegisters(options.sharedVectorBase, options.sharedVectorCount);
         context.SetEntryRounding(entryRounding.at(cfgBlock.id));

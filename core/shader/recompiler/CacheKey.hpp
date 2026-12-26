@@ -428,6 +428,7 @@ private:
         if (value.runtimeBufferDescriptors) append(key, 0x72746276ull);
         append(key, value.allowBdaLookupUnroll);
         append(key, value.inlineNanRepairs);
+        append(key, value.nativeUnaryF32);
         append(key, value.sharedInt64Atomics);
     }
 };

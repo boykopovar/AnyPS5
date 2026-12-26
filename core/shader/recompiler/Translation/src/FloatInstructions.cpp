@@ -809,10 +809,33 @@ bool TranslationContext::vDivFixupF32(const RdnaInstruction& inst) {
     return true;
 }
 
+namespace {
+
+std::uint32_t nativeUnaryF32Function(IrOpcode opcode) {
+    switch (opcode) {
+    case IrOpcode::FPRecip32:
+    case IrOpcode::FPRecipIFlag32: return NativeUnaryF32::Rcp;
+    case IrOpcode::FPRecipSqrt32: return NativeUnaryF32::Rsq;
+    case IrOpcode::FPSqrt: return NativeUnaryF32::Sqrt;
+    case IrOpcode::FPExp2: return NativeUnaryF32::Exp2;
+    case IrOpcode::FPLog2: return NativeUnaryF32::Log2;
+    default: return 0u;
+    }
+}
+
+}
+
 IrF32 TranslationContext::floatUnaryValue(const RdnaInstruction& inst, IrOpcode opcode) {
     const IrU32 bits = flushF32Denormal(readU32(sourceAt(inst, 0u)));
     const IrF32 argument(ir.BitCastF32(bits.Value()));
-    const auto [result, invalid] = unaryFloatSpecials(opcode, argument, IrF32(ir.Emit(opcode, IrType::F32, {&argument.Value()})));
+    const IrF32 device(ir.Emit(opcode, IrType::F32, {&argument.Value()}));
+    const std::uint32_t function = nativeUnaryF32Function(opcode);
+    if ((nativeUnaryF32 & function) != 0u && !bits.Value().HasImmediate() && !keepsDenormalResults(0x30u)) {
+        if ((nativeUnaryF32 & (function << (ieeeMode ? NativeUnaryF32::QuietNanShift : NativeUnaryF32::KeptNanShift))) != 0u) return device;
+        const IrU1 nan(ir.UGreaterThan(ir.BitwiseAnd(bits.Value(), ir.Constant(0x7fffffffu)), ir.Constant(0x7f800000u)));
+        return IrF32(ir.Select(nan.Value(), ir.BitCastF32(quietNan32(bits).Value()), device.Value()));
+    }
+    const auto [result, invalid] = unaryFloatSpecials(opcode, argument, device);
     const bool directedFract = opcode == IrOpcode::FPFract32 && floatRoundMode(0u) != 0u;
     const IrF32 value = directedFract ? IrF32(ir.BitCastF32(roundFractF32(bits, IrU32(ir.BitCastU32(result.Value())), floatRoundMode(0u)).Value())) : result;
     const IrU1 nan(ir.UGreaterThan(ir.BitwiseAnd(bits.Value(), ir.Constant(0x7fffffffu)), ir.Constant(0x7f800000u)));
