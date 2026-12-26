@@ -1007,7 +1007,9 @@ void testSingleSampleDepthPasses(const std::filesystem::path& tool) {
     auto command = "\"" + tool.string() + "\" \"" + capture.string() + "\" --strict --verify-reset --repeat 2 --dump " + std::to_string(at(target)) + ":" + std::to_string(Bytes) + ":\"" + dump.string() + "\" > \"" + result.string() + "\" 2> \"" + log.string() + "\"";
     const auto code = runTool(command);
     const auto errors = readFile(log);
-    check(code == 0, "agc_frame_replay --repeat 2 of the single-sample depth frame exited with " + std::to_string(code) + ": " + std::string(reinterpret_cast<const char*>(errors.data()), errors.size()));
+    const std::string printed(reinterpret_cast<const char*>(errors.data()), errors.size());
+    check(code == 0, "agc_frame_replay --repeat 2 of the single-sample depth frame exited with " + std::to_string(code) + ": " + printed);
+    check(printed.find("[frame-replay] pass 1 ran from ") != std::string::npos && printed.find("[frame-replay] pass 2 ran from ") != std::string::npos, "a repeated replay did not say when each pass ran: " + printed);
     const auto copies = readFile(dump);
     check(copies.size() == drawn.size(), "the replay dumped " + std::to_string(copies.size()) + " bytes of the single-sample DB depth copies");
     for (std::size_t index = 0; index < Copies * CopyTexels; ++index) {
