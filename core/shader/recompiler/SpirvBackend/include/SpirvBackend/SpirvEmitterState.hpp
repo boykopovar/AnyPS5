@@ -498,8 +498,8 @@ struct RuntimeBufferFields {
     std::uint32_t indices = 0;
     std::uint32_t indexMask = 0;
     std::uint32_t modeZero = 0;
-    std::uint32_t modeBelowTwo = 0;
     std::uint32_t modeTwo = 0;
+    std::uint32_t modeRaw = 0;
     std::uint32_t formatPresent = 0;
     std::uint32_t scalarStride = 0;
     std::uint32_t scalarLimit = 0;
