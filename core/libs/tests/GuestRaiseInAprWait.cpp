@@ -128,25 +128,27 @@ static void RaiseBeside(PthreadEntry entry, void (*handle)(), const char* missin
     Check(scePthreadJoin(thread, nullptr) == 0, "join the repeater");
 }
 
-static std::uint32_t InlineSubmission() {
-    return std::atomic_ref<std::uint32_t>(inlineSubmission).load();
+static bool InlineCommandsRun() {
+    return std::atomic_ref<std::uint64_t>(inlineLabel).load() == Written;
 }
 
 static void* APS5_VABI InlineSubmitter(void*) {
     Apr::WriteAddressCommand command{};
     command.header = {Apr::Opcode::WriteAddress, sizeof(command)};
     command.address = reinterpret_cast<std::uint64_t>(&inlineLabel);
+    command.value = Written;
     std::vector<Apr::WriteAddressCommand> commands(InlineCommands, command);
     const auto bytes = static_cast<std::uint32_t>(commands.size() * sizeof(command));
     const Apr::CommandBufferObject buffer{Apr::BufferType::Apr, Apr::HostEncoded, bytes, 1, bytes, reinterpret_cast<std::uint8_t*>(commands.data())};
-    Check(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &inlineSubmission) == 0, "submit a long command buffer");
+    std::uint32_t id = 0;
+    Check(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &id) == 0 && id == inlineSubmission, "submit a long command buffer with the next id");
     Await([] { return deliveries.load() == 1; }, "the submitting thread did not run the handler");
     return nullptr;
 }
 
 static void* APS5_VABI InlineWaiter(void*) {
-    Await([] { return InlineSubmission() != 0; }, "the long command buffer was not submitted");
-    Check(sceKernelAprWaitCommandBuffer(InlineSubmission()) == 0, "wait for the long command buffer");
+    Await(InlineCommandsRun, "the long command buffer did not run");
+    Check(sceKernelAprWaitCommandBuffer(inlineSubmission) == 0, "wait for the long command buffer");
     returned.store(true);
     return nullptr;
 }
@@ -158,14 +160,15 @@ static void WaitForTheInlineWaiter() {
 static void RaiseWhileASubmissionCompletes() {
     handled.store(&WaitForTheInlineWaiter);
     for (int round = 0; round < InlineSubmissions; ++round) {
-        std::atomic_ref<std::uint32_t>(inlineSubmission).store(0);
+        inlineSubmission = SubmitWaitOn(writtenLabel) + 1;
+        std::atomic_ref<std::uint64_t>(inlineLabel).store(0);
         returned.store(false);
         deliveries.store(0);
         Pthread waiter = nullptr;
         Pthread submitter = nullptr;
         Check(scePthreadCreate(&waiter, nullptr, InlineWaiter, nullptr, "inline-waiter") == 0, "create the waiter");
         Check(scePthreadCreate(&submitter, nullptr, InlineSubmitter, nullptr, "inline-submitter") == 0, "create the submitter");
-        Await([] { return InlineSubmission() != 0; }, "the long command buffer got no id");
+        Await(InlineCommandsRun, "the long command buffer did not run");
         Check(sceKernelRaiseException(submitter, SigUsr1) == 0, "raise into the submitting thread");
         Check(scePthreadJoin(submitter, nullptr) == 0, "join the submitter");
         Check(scePthreadJoin(waiter, nullptr) == 0, "join the waiter");
