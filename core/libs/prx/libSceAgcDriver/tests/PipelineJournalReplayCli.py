@@ -9,15 +9,27 @@ import tempfile
 
 
 STAGING_FILE_LIMIT = 64 * 1024 * 1024
+PRIORITY_FLAGS = getattr(subprocess, "ABOVE_NORMAL_PRIORITY_CLASS", 0)
+
+
+def show(output, stream):
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", "replace")
+    print(output or "", end="", file=stream)
 
 
 def run(command, cwd, env=None, before_exec=None):
-    result = subprocess.run(
-        command, cwd=cwd, env=env, preexec_fn=before_exec, capture_output=True,
-        encoding="utf-8", errors="replace", timeout=60,
-    )
-    print(result.stdout, end="")
-    print(result.stderr, end="", file=sys.stderr)
+    try:
+        result = subprocess.run(
+            command, cwd=cwd, env=env, preexec_fn=before_exec, capture_output=True,
+            encoding="utf-8", errors="replace", timeout=25, creationflags=PRIORITY_FLAGS,
+        )
+    except subprocess.TimeoutExpired as error:
+        show(error.stdout, sys.stdout)
+        show(error.stderr, sys.stderr)
+        raise
+    show(result.stdout, sys.stdout)
+    show(result.stderr, sys.stderr)
     return result
 
 
