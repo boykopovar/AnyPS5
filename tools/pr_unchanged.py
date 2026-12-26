@@ -45,9 +45,9 @@ def comment(base, target="main"):
             f"still missing; the `{LABEL}` label goes away once merging would change `{target}` again.")
 
 
-def listed(connection, context="connection"):
+def listed(connection, context="a connection"):
     if not isinstance(connection, dict) or not isinstance(connection.get("nodes"), list):
-        raise ValueError(f"expected {context} connection with nodes")
+        raise ValueError(f"expected {context} with nodes")
     return connection["nodes"]
 
 
@@ -68,7 +68,7 @@ def candidate(node):
     if type(number) is not int or number <= 0:
         raise ValueError("pull request needs a positive integer number")
     labels = set()
-    for label in listed(node.get("labels"), "pull request labels"):
+    for label in listed(node.get("labels"), "pull request labels connection"):
         if not isinstance(label, dict) or not isinstance(label.get("name"), str):
             raise ValueError(f"pull request #{number} has a malformed label node")
         labels.add(label["name"])
@@ -80,7 +80,7 @@ def candidate(node):
     merge_tree = merge.get("tree")
     if not isinstance(merge_tree, dict) or not isinstance(merge_tree.get("oid"), str):
         raise ValueError(f"pull request #{number} potential merge commit has no tree oid")
-    parents = listed(merge.get("parents"), f"pull request #{number} merge parents")
+    parents = listed(merge.get("parents"), f"pull request #{number} merge parents connection")
     if not parents:
         return {"number": number, "labels": labels, "base": None}
     first_parent = parents[0]

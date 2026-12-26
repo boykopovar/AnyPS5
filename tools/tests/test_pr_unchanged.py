@@ -173,7 +173,7 @@ class MainTests(unittest.TestCase):
                 code, out, err = self.run_main(api)
                 self.assertEqual(code, 2)
                 self.assertEqual(out, "")
-                self.assertIn("error: pull request", err)
+                self.assertIn("cannot read pull requests: pull request", err)
                 self.assertEqual(api.calls, [])
 
     def test_a_confirmed_pull_request_is_labeled_and_commented_once(self):
