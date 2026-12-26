@@ -1278,6 +1278,11 @@ private:
             }
             overCap = !fresh && validBytes + batchSize > maxBytes;
         }
+        if (fresh && std::filesystem::exists(path, error)) {
+            if (!indexLocked()) throw std::runtime_error("the journal could not be read");
+            std::lock_guard lock(mutex);
+            if (headerValid) return false;
+        }
         if (overCap) {
             std::uint64_t needed = batchSize;
             std::vector<ShaderRecompiler::PipelineIdentity> held;
