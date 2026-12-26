@@ -1838,7 +1838,7 @@ if(BUILD_TESTING)
     endif()
 endif()
 
-target_sources(libSceIcu PRIVATE BreakIterator.cpp)
+target_sources(libSceIcu PRIVATE BreakIterator.cpp BreakBinaryRules.cpp)
 
 if(BUILD_TESTING)
     add_test_executable(guest_icu_break_iterator_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/BreakIterator.cpp)
@@ -1850,7 +1850,12 @@ if(BUILD_TESTING)
     foreach(type RANGE 0 3)
         add_test(NAME guest_icu_break_unicode_${type} COMMAND guest_icu_break_iterator_tests ${type})
     endforeach()
-    set(icu_break_tests guest_icu_break_iterator guest_icu_break_unicode_0 guest_icu_break_unicode_1
+    add_test_executable(guest_icu_break_binary_rules_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/BreakBinaryRules.cpp)
+    target_include_directories(guest_icu_break_binary_rules_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_break_binary_rules_tests PRIVATE libSceIcu icu_common)
+    configure_windows_unwind(guest_icu_break_binary_rules_tests)
+    add_test(NAME guest_icu_break_binary_rules COMMAND guest_icu_break_binary_rules_tests)
+    set(icu_break_tests guest_icu_break_iterator guest_icu_break_binary_rules guest_icu_break_unicode_0 guest_icu_break_unicode_1
         guest_icu_break_unicode_2 guest_icu_break_unicode_3)
     set_tests_properties(${icu_break_tests} PROPERTIES TIMEOUT 30)
     if(WIN32)
