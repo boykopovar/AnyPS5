@@ -76,6 +76,7 @@ class CompileSlotTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             slot_dir = root / "slots"
+            slot_dir.mkdir()
             first_started = root / "first-started"
             second_started = root / "second-started"
             release = root / "release"
@@ -105,6 +106,7 @@ class CompileSlotTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             slot_dir = root / "slots"
+            slot_dir.mkdir()
             release = root / "release"
             started = [root / "first-started", root / "second-started"]
             processes = [launch(slot_dir, 2, [BASH, "-c",
