@@ -440,14 +440,18 @@ void DrawRecordsBesideHeldRecord(const char* what) {
     Submit(IndirectDraw(false), what);
     RequireHeldRange(poolAddress + RecordOffset, sizeof(std::uint32_t) * 4, "indirect argument");
     WriteImageBehindQueuedDraw(what);
+    const auto& pipeline = AgcDriver::DriverDetail::DrawPipeline::Queue0();
+    const auto waits = pipeline.DrainWaits();
     Submit(DrawOfFirstTexel(true), what);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-    while (PoolWord(RecordOffset) == record && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (pipeline.DrainWaits() == waits && PoolWord(RecordOffset) == record && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool waited = pipeline.DrainWaits() != waits;
     const bool kept = PoolWord(RecordOffset) == record;
     if (!kept) WriteIndirectRecords();
     GateOpen = true;
     AgcDriverWaitIdle_nid_postfix();
     Require(kept, std::string("queued indirect read: ") + what + ": the image's results landed over a record that a queued draw still reads");
+    Require(waited, std::string("queued indirect read: ") + what + ": the read of the second record never waited for the queued draw");
     RequireTriangle(what);
     LandPool();
 }
