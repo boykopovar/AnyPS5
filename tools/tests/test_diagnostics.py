@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest import mock
 
-from test_trace_digest import EVENTS, SUMMARY
+from test_trace_digest import EVENTS, SUMMARY, interval_line
 import diagnostic_engine as engine
 
 
@@ -315,6 +315,45 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(engine.digest.load_summary_lines(path, max_bytes=9), [{}, {}, {}])
         with self.assertRaisesRegex(ValueError, "exceeds"):
             engine.digest.load_summary_lines(path, max_bytes=8)
+
+    def test_summary_must_match_recorded_presents(self):
+        path = self.folder / "aps5-summary.jsonl"
+        for row in (dict(SUMMARY, presents=4),
+                    dict(SUMMARY, window=dict(SUMMARY["window"], first_present=400, spec="frames 400:3", ms=80)),
+                    dict(SUMMARY, window=dict(SUMMARY["window"], ms=18))):
+            path.write_text(json.dumps(row), encoding="utf8")
+            with self.subTest(row=row):
+                item = self.cli("analyze", self.trace, code=7)["artifacts"][0]
+                self.assertIsNone(item["metadata"]["summary"])
+                self.assertEqual(item["frames"]["window_ms"], 30)
+                self.assertEqual(item["performance"]["frame_time_max_ms"], 20)
+
+    def test_empty_interval_has_no_per_present_baseline(self):
+        before, after = self.folder / "before.jsonl", self.folder / "after.jsonl"
+        empty = interval_line(0, 30, 0, 0, presents=0, frame_ms=dict(p50=0, p90=0, p99=0, max=0))
+        before.write_text(json.dumps(empty), encoding="utf8")
+        after.write_text(json.dumps(interval_line(0, 30, 20, 5)), encoding="utf8")
+        item = self.cli("analyze", before)["artifacts"][0]
+        self.assertNotIn("performance", item)
+        self.assertNotIn("gpu", item)
+        self.assertEqual(item["metadata"], [empty])
+        metrics = self.cli("compare", before, after)["comparisons"][0]["metrics"]
+        for key in ("frame_time_p99_ms", "gpu.gpu_busy_ms_per_present"):
+            self.assertIsNone(metrics[key]["baseline"])
+            self.assertIsNone(metrics[key]["change"])
+
+    def test_compare_interval_window_settings(self):
+        before, after = self.folder / "before.jsonl", self.folder / "after.jsonl"
+        env = dict(SUMMARY["env"], APS5_TRACE_SUMMARY_EVERY="30")
+        row = interval_line(0, 30, 20, 5, env=env)
+        before.write_text(json.dumps(row), encoding="utf8")
+        after.write_text(json.dumps(interval_line(30, 60, 25, 6, env=env)), encoding="utf8")
+        result = self.cli("compare", before, after)["comparisons"][0]
+        self.assertEqual(result["configuration_differences"], {})
+        after.write_text(json.dumps(dict(SUMMARY, env=env)), encoding="utf8")
+        result = self.cli("compare", before, after)["comparisons"][0]
+        self.assertEqual(result["comparability"], "incomparable")
+        self.assertEqual(result["configuration_differences"]["window.spec"], ["summary_every 30", "frames 600:3"])
 
     def test_summary_byte_order_mark(self):
         path = self.folder / "aps5-summary.jsonl"

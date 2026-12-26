@@ -333,6 +333,16 @@ def trace_data(item, data, options, summary):
             summary["window"]["ms"] * 1000, trace.window_end, abs_tol=1):
         quality["warnings"].append("Summary duration disagrees with recorded window end")
         summary = None
+    if summary and trace.presents:
+        window = summary["window"]
+        if len(trace.presents) != summary["presents"] or any(
+                number is not None and number != window["first_present"] + index
+                for index, (_, number) in enumerate(trace.presents)):
+            quality["warnings"].append("Summary present range disagrees with trace")
+            summary = None
+        elif trace.presents[-1][0] > window["ms"] * 1000 + 1:
+            quality["warnings"].append("Summary ends before the last recorded present")
+            summary = None
     if trace.losses:
         quality["events_lost"] = sum(x[2] for x in trace.losses)
     if trace.losses or dropped:
@@ -510,8 +520,11 @@ def analyze_capture(path, options):
                     item["quality"]["warnings"].append("Summary reports dropped events")
                 if len(records) == 1:
                     row = records[0]
-                    item["performance"] = {"frame_time_" + k + "_ms": row["frame_ms"][k] for k in performance.PERCENTILES}
-                    item["gpu"] = {"gpu_busy_ms_per_present": row["gpu_busy_ms_per_present"]}
+                    if row["presents"]:
+                        item["performance"] = {"frame_time_" + k + "_ms": row["frame_ms"][k] for k in performance.PERCENTILES}
+                        item["gpu"] = {"gpu_busy_ms_per_present": row["gpu_busy_ms_per_present"]}
+                    else:
+                        item["quality"]["unavailable"].append("No presents for frame or per-present timings")
                     if "worker_busy_pct" in row:
                         item["cpu"] = row["worker_busy_pct"]
                     if "device_allocations" in row:
@@ -630,6 +643,10 @@ def compare_captures(before, after):
         else:
             keys = set(a) | set(b) if kind == "report" else set(digest.INTERVAL_IDENTITY_KEYS) - {"commit"}
             changes = {key: [a.get(key), b.get(key)] for key in sorted(keys) if a.get(key) != b.get(key)}
+            if kind == "summary":
+                specs = [v["window"].get("spec") if isinstance(v.get("window"), dict) else None for v in (a, b)]
+                if specs[0] != specs[1]:
+                    changes["window.spec"] = specs
         for key in ("scene", "cache_state", "runtime", "profile", "resolution"):
             if a.get(key) != b.get(key):
                 changes[key] = [a.get(key), b.get(key)]
