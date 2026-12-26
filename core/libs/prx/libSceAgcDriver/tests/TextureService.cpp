@@ -2325,8 +2325,12 @@ void failedRetirementTests(const Device& device) {
     service.Serve(served, recorder);
     const auto installed = service.Find(key);
     Require(installed.has_value() && installed == fixture.table->Find(key), "a key installed again from its miss after a failed retirement was retired by the same serve");
+    for (std::uint32_t record = 0; record < 4u; ++record) {
+        const auto found = service.Find(fixture.Key(record));
+        Require(found.has_value() && found == fixture.table->Find(fixture.Key(record)), "a key of the served table that a failed retirement had left out of the shader's table was missing after the serve");
+    }
     recorder.Sync();
-    std::cout << "failed retirement: the key installed again from its miss stayed after the serve\n";
+    std::cout << "failed retirement: the key installed again from its miss and the keys the retirement had not reached yet were all served after the next serve\n";
 }
 
 void fixedBudgetAllocationTests(const Device& device) {

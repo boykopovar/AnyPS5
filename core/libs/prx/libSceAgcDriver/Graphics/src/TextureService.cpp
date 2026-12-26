@@ -1491,6 +1491,7 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
     {
         Lock lock(mutex);
         checkRefusalMapping(recorder);
+        retireNow(recorder);
         noteDropRelease(recorder);
         const auto serial = recorder.OpenSerial();
         seenSerial = std::max(seenSerial, serial);
@@ -1543,6 +1544,7 @@ void TextureService::Publish(Recorder& recorder) {
     const auto started = std::chrono::steady_clock::now();
     {
         Lock lock(mutex);
+        retireNow(recorder);
         resolveMisses(recorder, lock);
         retireNow(recorder);
         ++totals.serves;
