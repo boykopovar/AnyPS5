@@ -4445,7 +4445,7 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
     const auto samplerUsable = addressed ? read(sampler, Select(state, u32, both(imageUsable, null), constant(0u), samplerCount), 4u, samplerRead) : ConstantBool(state, true);
     std::array<std::uint32_t, Table::KeyWords> key{};
     for (std::uint32_t word = 0; word < Table::DescriptorWords; ++word) {
-        const auto mask = BindlessImageAbi::MaskedDescriptorWord(word, 0xffffffffu);
+        const auto mask = BindlessImageAbi::MaskedDescriptorWord(word, 0xffffffffu, GcnGuestShaders());
         key[word] = mask == 0xffffffffu ? words[word] : binary(spv::OpBitwiseAnd, u32, words[word], constant(mask));
     }
     key[Table::InterfaceWord] = BindlessExtract(state, extra, 0u);
