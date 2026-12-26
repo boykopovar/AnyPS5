@@ -6,10 +6,16 @@
 #include <cstdint>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace AgcDriver::Graphics {
+
+class DescriptorHeapExhausted : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 class DescriptorHeap {
 public:
@@ -40,6 +46,7 @@ public:
     static Capacities DeviceCapacities(const Context& context);
     static StageReservation PerDrawReservation(const Context& context);
     static std::optional<std::string> Unfit(const Capacities& capacities);
+    static bool SupportsLayout(const Context& context, const Capacities& capacities, VkShaderStageFlags stages);
     static LayoutBindings Bindings(const Capacities& capacities, VkShaderStageFlags stages);
     VkDescriptorSetLayout Layout(VkShaderStageFlags stages);
     VkDescriptorSetLayout EmptyLayout();
@@ -49,10 +56,12 @@ public:
     std::uint32_t AllocateSampler(VkSampler sampler);
     std::uint32_t AllocateImage(Array array, VkImageView view, VkImageLayout layout);
     void Release(Array array, std::uint32_t slot, std::uint64_t retireSerial);
+    void Rollback(Array array, std::uint32_t slot);
     std::uint32_t Collect(std::uint64_t completedSerial);
     bool Live(Array array, std::uint32_t slot) const;
     std::uint32_t LiveSlots(Array array) const;
     std::uint32_t PendingReleases() const;
+    bool HasFreeSlot(Array array) const;
     void Bind(VkCommandBuffer commands, VkPipelineBindPoint bindPoint, VkPipelineLayout pipelineLayout, VkShaderStageFlags stages);
 
 private:
@@ -78,6 +87,7 @@ private:
     std::uint32_t allocate(Array array, const VkDescriptorImageInfo& entry);
     void write(const View& target, Array array, std::uint32_t first, std::uint32_t count);
     void writeHeader(const View& target);
+    void recycle(Array array, std::uint32_t slot);
     void release() noexcept;
 
     Context context;
