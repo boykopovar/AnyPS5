@@ -449,6 +449,12 @@ def collect_docs(source, output, revision=None):
                                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except subprocess.CalledProcessError as error:
                 raise ValueError(f"Documentation input is not present at requested revision: {relative}") from error
+            result = subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", revision, "--", relative],
+                                    check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if result.returncode == 1:
+                raise ValueError(f"Documentation input differs from requested revision: {relative}")
+            if result.returncode != 0:
+                raise ValueError(f"Cannot compare documentation input with requested revision: {relative}")
     assets = [document.name for document in documents] + list(archives)
     names = {file.name.casefold() for file in output.iterdir()} if output.exists() else set()
     for name in assets:
