@@ -19,9 +19,11 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #undef ucnv_setFromUCallBack
@@ -124,24 +126,48 @@ void WriteToU(ConverterCallBack* callBack, Icu::ConverterToUCallback action, con
     callBack->toUContext = context;
 }
 
-void ClearFromU(UConverter* converter) {
+void RetireCallback(UConverter* converter, bool toUnicode) {
     std::lock_guard lock(converterCallBacksMutex);
-    for (const auto& candidate : converterCallBacks)
-        if (candidate->converter == converter && !candidate->toUnicode) {
-            candidate->fromU = nullptr;
-            candidate->fromUContext = nullptr;
-            return;
-        }
+    std::erase_if(converterCallBacks, [&](const auto& entry) {
+        return entry->converter == converter && entry->toUnicode == toUnicode;
+    });
 }
 
-void ClearToU(UConverter* converter) {
-    std::lock_guard lock(converterCallBacksMutex);
-    for (const auto& candidate : converterCallBacks)
-        if (candidate->converter == converter && candidate->toUnicode) {
-            candidate->toU = nullptr;
-            candidate->toUContext = nullptr;
-            return;
+struct CloneCall {
+    static thread_local CloneCall* active;
+    CloneCall* previous;
+    UConverter* converter = nullptr;
+    std::exception_ptr failure;
+
+    CloneCall() : previous(std::exchange(active, this)) {}
+    ~CloneCall() { active = previous; }
+};
+
+thread_local CloneCall* CloneCall::active = nullptr;
+
+template<class Invoke>
+void Dispatch(const ConverterCallBack* binding, UConverter* converter, bool toUnicode,
+              UConverterCallbackReason reason, Invoke invoke) {
+    if (reason == UCNV_CLOSE && binding->converter != converter) return;
+    struct Retire {
+        UConverter* converter;
+        bool toUnicode;
+        ~Retire() {
+            if (converter) RetireCallback(converter, toUnicode);
         }
+    } retire{reason == UCNV_CLOSE ? converter : nullptr, toUnicode};
+    auto* call = CloneCall::active;
+    if (call && reason == UCNV_CLONE && !call->converter) call->converter = converter;
+    if (!call || call->converter != converter || (reason != UCNV_CLONE && reason != UCNV_CLOSE)) {
+        invoke();
+        return;
+    }
+    if (reason == UCNV_CLONE && call->failure) return;
+    try {
+        invoke();
+    } catch (...) {
+        if (!call->failure) call->failure = std::current_exception();
+    }
 }
 
 void U_CALLCONV ForwardFromU(const void* context, UConverterFromUnicodeArgs* arguments, const UChar* codeUnits,
@@ -149,37 +175,41 @@ void U_CALLCONV ForwardFromU(const void* context, UConverterFromUnicodeArgs* arg
                              UErrorCode* error) {
     const auto* callBack = static_cast<const ConverterCallBack*>(context);
     if (!callBack) return;
-    const GuestFromU guest = ReadFromU(callBack);
-    if (reason == UCNV_CLONE) {
-        auto* clone = arguments->converter;
-        if (clone->fromUCharErrorBehaviour == ForwardFromU && clone->fromUContext == context) {
-            auto& target = CallBackFor(clone, false);
-            WriteFromU(&target, guest.action, guest.context);
-            clone->fromUContext = &target;
+    Dispatch(callBack, arguments->converter, false, reason, [&] {
+        const GuestFromU guest = ReadFromU(callBack);
+        if (reason == UCNV_CLONE) {
+            auto* clone = arguments->converter;
+            if (clone->fromUCharErrorBehaviour == ForwardFromU && clone->fromUContext == context) {
+                auto& target = CallBackFor(clone, false);
+                WriteFromU(&target, guest.action, guest.context);
+                clone->fromUContext = &target;
+            }
         }
-    }
-    if (!guest.action) return;
-    guest.action(guest.context, reinterpret_cast<Icu::ConverterFromUnicodeArgs*>(arguments),
-                 reinterpret_cast<const char16_t*>(codeUnits), length, static_cast<std::int32_t>(codePoint),
-                 static_cast<std::int32_t>(reason), reinterpret_cast<std::int32_t*>(error));
+        if (!guest.action) return;
+        guest.action(guest.context, reinterpret_cast<Icu::ConverterFromUnicodeArgs*>(arguments),
+                     reinterpret_cast<const char16_t*>(codeUnits), length, static_cast<std::int32_t>(codePoint),
+                     static_cast<std::int32_t>(reason), reinterpret_cast<std::int32_t*>(error));
+    });
 }
 
 void U_CALLCONV ForwardToU(const void* context, UConverterToUnicodeArgs* arguments, const char* codeUnits,
                            std::int32_t length, UConverterCallbackReason reason, UErrorCode* error) {
     const auto* callBack = static_cast<const ConverterCallBack*>(context);
     if (!callBack) return;
-    const GuestToU guest = ReadToU(callBack);
-    if (reason == UCNV_CLONE) {
-        auto* clone = arguments->converter;
-        if (clone->fromCharErrorBehaviour == ForwardToU && clone->toUContext == context) {
-            auto& target = CallBackFor(clone, true);
-            WriteToU(&target, guest.action, guest.context);
-            clone->toUContext = &target;
+    Dispatch(callBack, arguments->converter, true, reason, [&] {
+        const GuestToU guest = ReadToU(callBack);
+        if (reason == UCNV_CLONE) {
+            auto* clone = arguments->converter;
+            if (clone->fromCharErrorBehaviour == ForwardToU && clone->toUContext == context) {
+                auto& target = CallBackFor(clone, true);
+                WriteToU(&target, guest.action, guest.context);
+                clone->toUContext = &target;
+            }
         }
-    }
-    if (!guest.action) return;
-    guest.action(guest.context, reinterpret_cast<Icu::ConverterToUnicodeArgs*>(arguments), codeUnits, length,
-                 static_cast<std::int32_t>(reason), reinterpret_cast<std::int32_t*>(error));
+        if (!guest.action) return;
+        guest.action(guest.context, reinterpret_cast<Icu::ConverterToUnicodeArgs*>(arguments), codeUnits, length,
+                     static_cast<std::int32_t>(reason), reinterpret_cast<std::int32_t*>(error));
+    });
 }
 
 std::int32_t ReadStatus(std::int32_t* error, const char* caller) {
@@ -307,7 +337,9 @@ Icu::Converter* APS5_VABI ucnv_safeClone_nid_postfix(const Icu::Converter* conve
             RequireWritable(error, sizeof(*error), __func__);
         }
     }
+    CloneCall call;
     std::unique_ptr<UConverter, decltype(&ucnv_close)> copy(ucnv_safeClone(source, buffer, &size, &status), ucnv_close);
+    if (call.failure) std::rethrow_exception(call.failure);
     if (capacity && (supplied <= 0 || size != supplied)) WriteOutput(capacity, &size, sizeof(size), __func__);
     WriteStatus(error, status, incoming, __func__);
     return reinterpret_cast<Icu::Converter*>(copy.release());
@@ -481,7 +513,7 @@ void APS5_VABI ucnv_setFromUCallBack(UConverter* converter, Icu::ConverterFromUC
     const GuestFromU previous = TranslateFromU(hostOldAction, hostOldContext);
     if (U_SUCCESS(status)) {
         if (callBack) WriteFromU(callBack, newAction, newContext);
-        else ClearFromU(converter);
+        else RetireCallback(converter, false);
     }
     if (oldAction) WriteOutput(oldAction, &previous.action, sizeof(previous.action), __func__);
     if (oldContext) WriteOutput(oldContext, &previous.context, sizeof(previous.context), __func__);
@@ -514,7 +546,7 @@ void APS5_VABI ucnv_setToUCallBack(UConverter* converter, Icu::ConverterToUCallb
     const GuestToU previous = TranslateToU(hostOldAction, hostOldContext);
     if (U_SUCCESS(status)) {
         if (callBack) WriteToU(callBack, newAction, newContext);
-        else ClearToU(converter);
+        else RetireCallback(converter, true);
     }
     if (oldAction) WriteOutput(oldAction, &previous.action, sizeof(previous.action), __func__);
     if (oldContext) WriteOutput(oldContext, &previous.context, sizeof(previous.context), __func__);

@@ -202,6 +202,60 @@ void APS5_VABI TrackToU(const void* context, Icu::ConverterToUnicodeArgs* args, 
     if (reason == 4) ++events->closed;
 }
 
+struct CloneFailure {
+    int abortOn;
+    int notifications;
+    int closes;
+};
+
+void ThrowOnClone(const void* context, int direction, int reason) {
+    auto& state = *static_cast<CloneFailure*>(const_cast<void*>(context));
+    if (reason == 5) {
+        ++state.notifications;
+        if (state.abortOn == direction) throw std::runtime_error("clone callback refused");
+    }
+    if (reason == 4) ++state.closes;
+}
+
+void APS5_VABI FailToU(const void* context, Icu::ConverterToUnicodeArgs*, const char*, std::int32_t,
+                       std::int32_t reason, std::int32_t*) {
+    ThrowOnClone(context, 1, reason);
+}
+
+void APS5_VABI FailFromU(const void* context, Icu::ConverterFromUnicodeArgs*, const char16_t*, std::int32_t,
+                         std::int32_t, std::int32_t reason, std::int32_t*) {
+    ThrowOnClone(context, 2, reason);
+}
+
+void TestCloneFailure() {
+    for (const int direction : {1, 2}) {
+        for (const bool local : {false, true}) {
+            CloneFailure state{direction, 0, 0};
+            auto* source = Open("UTF-8");
+            auto* handle = reinterpret_cast<UConverter*>(source);
+            std::int32_t status = Success;
+            ucnv_setToUCallBack(handle, FailToU, &state, nullptr, nullptr, &status);
+            ucnv_setFromUCallBack(handle, FailFromU, &state, nullptr, nullptr, &status);
+            ExpectInt(status, Success, "install throwing callbacks");
+            alignas(16) std::array<unsigned char, 1024> storage{};
+            std::int32_t capacity = storage.size();
+            ExpectThrow<std::runtime_error>([&] {
+                ucnv_safeClone_nid_postfix(source, local ? storage.data() : nullptr, local ? &capacity : nullptr, &status);
+            }, "failed notification escapes the wrapper");
+            ExpectInt(state.notifications, direction, "stop after the first callback exception");
+            ExpectInt(state.closes, direction, "retire all initialized clone bindings");
+            state.abortOn = 0;
+            status = Success;
+            auto* copy = ucnv_safeClone_nid_postfix(source, local ? storage.data() : nullptr, local ? &capacity : nullptr, &status);
+            Expect(copy && status <= 0, "source still clones after a failure");
+            ExpectInt(state.notifications, direction + 2, "both retry notifications");
+            ucnv_close_nid_postfix(source);
+            ucnv_close_nid_postfix(copy);
+            ExpectInt(state.closes, direction + 4, "source and retry close independently");
+        }
+    }
+}
+
 void TestCloneCallbacks() {
     for (bool rebind : {false, true}) {
         auto* source = Open("UTF-8");
@@ -593,6 +647,7 @@ int main() {
     TestCloneGuards();
     TestCloneState();
     TestCloneCallbacks();
+    TestCloneFailure();
     TestOpen();
     TestUnsupported();
     TestToUChars();
