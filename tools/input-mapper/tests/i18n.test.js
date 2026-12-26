@@ -58,6 +58,53 @@ test('translated controller diagnostics preserve button names and None', () => {
     assert.equal(diagnostic('ar-EG', 'SDLButton:a: expected a PlayStation button or None.'), 'SDLButton:a: القيمة لازم تكون زرار PlayStation أو None.');
 });
 
+const controllerLocales = ['ar-EG', 'de', 'es', 'fr', 'pt-BR', 'sv', 'tr', 'zh-Hans'];
+
+test('invalid controller slots list all four players in each translated diagnostic', () => {
+    const {errors} = parseIni('SDLButton:P5:a = Cross\nSDLAxis:P0:leftx = None');
+    assert.equal(errors.length, 2);
+    for (const {message} of errors) {
+        assert.equal(diagnostic('en', message), 'Controller slot must be P1, P2, P3 or P4.');
+        assert.equal(diagnostic('unsupported', message), message);
+        for (const code of controllerLocales) {
+            const translated = diagnostic(code, message);
+            assert.doesNotMatch(translated, /Controller slot|must be| or /u, code);
+            assert.deepEqual(translated.match(/P\d/gu), ['P1', 'P2', 'P3', 'P4'], code);
+        }
+    }
+    assert.equal(diagnostic('de', errors[0].message), 'Der Controller-Slot muss P1, P2, P3 oder P4 sein.');
+    assert.equal(diagnostic('es', errors[1].message), 'El número de jugador del mando debe ser P1, P2, P3 o P4.');
+});
+
+test('duplicate remaps keep the player and source in translated diagnostics', () => {
+    const {errors} = parseIni('SDLButton:P1:a = Cross\nSDLButton:p1:A = Circle\nSDLAxis:P4:righty = None\nSDLAxis:P4:righty = LeftStickX');
+    assert.equal(errors.length, 2);
+    assert.equal(diagnostic('sv', errors[0].message), 'SDLButton:P1:a anges mer än en gång.');
+    assert.equal(diagnostic('sv', errors[1].message), 'SDLAxis:P4:righty anges mer än en gång.');
+});
+
+test('scoped remap diagnostics preserve the destination type, None and the INI line', () => {
+    const {errors} = parseIni('SDLButton:P3:paddle1 = LeftStickX\nSDLAxis:P2:leftx = Cross\nSDLAxis:P4:lefttrigger = RightStickX');
+    assert.deepEqual(errors.map(({line, message}) => translate('zh-Hans', 'line', {line, message: diagnostic('zh-Hans', message)})), [
+        '第 1 行：SDLButton:P3:paddle1 的值必须是 PlayStation 按键名或 None。',
+        '第 2 行：SDLAxis:P2:leftx 的值必须是摇杆轴名或 None。',
+        '第 3 行：SDLAxis:P4:lefttrigger 的值必须是 PlayStation 按键名或 None。'
+    ]);
+});
+
+test('unknown per-player controller sources are quoted verbatim in translated diagnostics', () => {
+    const {errors} = parseIni('SDLButton:P3:left and right = None\nSDLAxis:P1:up and down = None');
+    assert.equal(errors.length, 2);
+    for (const code of controllerLocales) {
+        const button = diagnostic(code, errors[0].message);
+        const axis = diagnostic(code, errors[1].message);
+        assert.match(button, /P3:left and right/u, code);
+        assert.match(axis, /P1:up and down/u, code);
+        assert.doesNotMatch(button, /Unknown SDL controller/u, code);
+        assert.doesNotMatch(axis, /Unknown SDL controller/u, code);
+    }
+});
+
 test('Simplified Chinese labels and status messages identify the binding, filename and line', () => {
     const binding = translate('zh-Hans', 'bindingLabel', {action: 'Cross', number: 2});
     assert.equal(translate('zh-Hans', 'captureLabel', {binding}), 'Cross 的第 2 个绑定：录入按键');

@@ -38,6 +38,7 @@ struct SlabSlot {
     VkDeviceMemory memory;
     VkDeviceSize offset;
     void* mapping;
+    std::uint32_t memoryType = 0;
 };
 
 // Released buffer allocations kept for reuse, since creating, binding and mapping one costs tens of
@@ -137,9 +138,10 @@ private:
         std::byte* mapping = nullptr;
         VkDeviceSize slotBytes = 0;
         std::vector<std::uint32_t> free;
-        std::uint32_t used = 0;
-        std::uint64_t slab = 0;
-    };
+            std::uint32_t used = 0;
+            std::uint64_t slab = 0;
+            std::uint32_t memoryType = 0;
+        };
     struct Slab {
         std::vector<SlabBlock*> available;
         std::size_t blocks = 0;
