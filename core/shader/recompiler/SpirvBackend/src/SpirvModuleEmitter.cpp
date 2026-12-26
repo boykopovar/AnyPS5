@@ -541,8 +541,48 @@ std::uint32_t PackExport(SpirvEmitterState& state, IrBufferFormat format, std::u
     return packed;
 }
 
+std::uint32_t ExportPackingConstant(SpirvEmitterState& state, std::uint32_t target) {
+    return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ExportPackingBase + target, static_cast<std::uint32_t>(ColorExportPacking::None));
+}
+
+std::uint32_t TruncateUnormExport(SpirvEmitterState& state, std::uint32_t target, std::uint32_t color) {
+    const auto packing = ExportPackingConstant(state, target);
+    const auto is = [&](ColorExportPacking value) { return EmitCompareU32Constant(state, spv::OpIEqual, packing, static_cast<std::uint32_t>(value)); };
+    const auto from = [&](ColorExportPacking value) { return EmitCompareU32Constant(state, spv::OpUGreaterThanEqual, packing, static_cast<std::uint32_t>(value)); };
+    const auto limit = [&](std::uint32_t condition, float value, std::uint32_t otherwise) { return Select(state, TypeF32(state), condition, ConstantF32Value(state, value), otherwise); };
+    const auto ten = is(ColorExportPacking::UnormTruncated10_10_10_2);
+    const auto red = limit(is(ColorExportPacking::UnormTruncated16), 65535.0f, limit(ten, 1023.0f, limit(from(ColorExportPacking::UnormTruncated5_6_5), 31.0f, ConstantF32Value(state, 255.0f))));
+    const auto green = limit(is(ColorExportPacking::UnormTruncated5_6_5), 63.0f, red);
+    const auto alpha = limit(ten, 3.0f, limit(is(ColorExportPacking::UnormTruncated5_5_5_1), 1.0f, red));
+    const auto vector = TypeF32Vector(state, 4u);
+    const auto splat = [&](float value) {
+        const auto component = ConstantF32Value(state, value);
+        return state.module.Constant(spv::OpConstantComposite, vector, component, component, component, component);
+    };
+    const auto limits = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, vector, limits, red, green, red, alpha);
+    const auto clamped = state.module.AllocateId();
+    state.module.AddFunction(spv::OpExtInst, vector, clamped, GlslStd450(state), GLSLstd450NClamp, color, splat(0.0f), splat(1.0f));
+    const auto floored = state.module.AllocateId();
+    state.module.AddFunction(spv::OpExtInst, vector, floored, GlslStd450(state), GLSLstd450Floor, Binary(state, spv::OpFMul, vector, clamped, limits));
+    const auto truncated = Binary(state, spv::OpFDiv, vector, floored, limits);
+    const auto truncates = from(ColorExportPacking::UnormTruncated8);
+    std::array<std::uint32_t, 4> components{};
+    for (std::uint32_t component = 0; component < components.size(); ++component) {
+        const auto extract = [&](std::uint32_t source) {
+            const auto value = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, TypeF32(state), value, source, component);
+            return value;
+        };
+        components[component] = Select(state, TypeF32(state), truncates, extract(truncated), extract(color));
+    }
+    const auto result = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, vector, result, components[0], components[1], components[2], components[3]);
+    return result;
+}
+
 std::uint32_t SelectExportPacking(SpirvEmitterState& state, std::uint32_t target, std::uint32_t color, std::uint32_t mode) {
-    const auto packing = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ExportPackingBase + target, static_cast<std::uint32_t>(ColorExportPacking::None));
+    const auto packing = ExportPackingConstant(state, target);
     const auto unorm = EmitCompareU32Constant(state, spv::OpIEqual, packing, static_cast<std::uint32_t>(ColorExportPacking::Unorm10_11_11));
     const auto floating = EmitCompareU32Constant(state, spv::OpIEqual, packing, static_cast<std::uint32_t>(ColorExportPacking::Float11_11_10));
     const auto rounded = EmitCompareU32Constant(state, spv::OpIEqual, packing, static_cast<std::uint32_t>(ColorExportPacking::Unorm4_4_4_4));
@@ -2771,6 +2811,7 @@ void EmitSetAttribute(SpirvValueEmitContext& ctx, const IrValue& inst) {
                 return;
             }
             if (!uintOutput && mode != 5u && mode != 6u) value = SelectExportPacking(state, exp.index, value, mode);
+            if (!uintOutput && mode != 6u) value = TruncateUnormExport(state, exp.index, value);
         }
         if (exp.kind == ExportTargetKind::Position) {
             if (state.inputInfo.vertex == nullptr) {
