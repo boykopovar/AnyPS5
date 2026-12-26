@@ -1,12 +1,27 @@
 #include "prx/libcairo/include/Surface.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <new>
 #include <stdexcept>
+#include <vector>
+
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define APS5_ASAN 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__)
+#define APS5_ASAN 1
+#endif
+
+#ifdef APS5_ASAN
+#include <sanitizer/asan_interface.h>
+#endif
 
 using NKWebKit::WebCoreAbi::DragImage;
 using NKWebKit::WebCoreAbi::Image;
@@ -554,7 +569,141 @@ static void ThrowsForOutOfLineColor() {
     _ZN7WebCore9DragImageD2Ev(&movedOnto);
 }
 
+static void MovesTheColorInTheFormOfTheProgram(std::uint32_t sdkVersion, std::uint64_t first, std::uint64_t second, std::uint64_t invalid) {
+    ProgramSdkVersion::Set(sdkVersion);
+    DragImage source;
+    DragImage target;
+    Construct(&source);
+    Construct(&target);
+    auto& sourceColor = source.m_indicatorData.value.estimatedBackgroundColor.m_colorAndFlags;
+    auto& targetColor = target.m_indicatorData.value.estimatedBackgroundColor.m_colorAndFlags;
+    source.m_indicatorData.engaged = true;
+    sourceColor = first;
+    _ZN7WebCore9DragImageC1EOS0_(&target, &source);
+    Require(targetColor == first && sourceColor == invalid);
+    sourceColor = second;
+    _ZN7WebCore9DragImageaSEOS0_(&target, &source);
+    Require(targetColor == second && sourceColor == invalid);
+    _ZN7WebCore9DragImageaSEOS0_(&target, &source);
+    Require(targetColor == invalid && sourceColor == invalid);
+    _ZN7WebCore9DragImageD1Ev(&source);
+    _ZN7WebCore9DragImageD2Ev(&target);
+}
+
+struct StoredColor {
+    std::uint32_t refCount;
+    float components[4];
+    std::uint8_t colorSpace;
+};
+
+static StoredColor* NewStoredColor(std::uint32_t refCount, float red) {
+    return new (_ZN3WTF10fastMallocEm(sizeof(StoredColor))) StoredColor{refCount, {red, 0.5f, 0.25f, 1.0f}, 0};
+}
+
+static bool ReleasedOnce(const void* address, std::size_t size) {
+#ifdef APS5_ASAN
+    (void)size;
+    return __asan_address_is_poisoned(address) != 0;
+#else
+    std::vector<void*> blocks(1u << 16);
+    int found = 0;
+    for (void*& block : blocks) {
+        block = _ZN3WTF10fastMallocEm(size);
+        found += block == address;
+    }
+    for (void* block : blocks) {
+        if (found < 2 || block != address) _ZN3WTF8fastFreeEPv(block);
+    }
+    return found == 1;
+#endif
+}
+
+static void ReleasesTheOutOfLineColorOfTheProgram(std::uint32_t sdkVersion, std::uint64_t mark, std::uint64_t invalid) {
+    ProgramSdkVersion::Set(sdkVersion);
+    StoredColor* first = NewStoredColor(4, 0.125f);
+    StoredColor* second = NewStoredColor(3, 0.75f);
+    const std::uint64_t firstColor = reinterpret_cast<std::uintptr_t>(first) | mark;
+    const std::uint64_t secondColor = reinterpret_cast<std::uintptr_t>(second) | mark;
+    const auto colorOf = [](DragImage& image) -> std::uint64_t& { return image.m_indicatorData.value.estimatedBackgroundColor.m_colorAndFlags; };
+    const auto hold = [&](DragImage& image, std::uint64_t color) {
+        Construct(&image);
+        image.m_indicatorData.engaged = true;
+        colorOf(image) = color;
+    };
+
+    SurfaceFlag flag;
+    DragImage image;
+    hold(image, firstColor);
+    image.m_dragImageRef.ptr = TrackedSurface(flag);
+    DragImage moved;
+    _ZN7WebCore9DragImageC1EOS0_(&moved, &image);
+    Require(colorOf(moved) == firstColor && colorOf(image) == invalid && first->refCount == 4);
+    _ZN7WebCore9DragImageD1Ev(&image);
+    Require(first->refCount == 4 && flag.destroyed == 0);
+    _ZN7WebCore9DragImageD1Ev(&moved);
+    Require(first->refCount == 3 && flag.destroyed == 1);
+
+    hold(image, firstColor);
+    _ZN7WebCore9DragImageD2Ev(&image);
+    Require(first->refCount == 2);
+
+    hold(image, firstColor);
+    hold(moved, secondColor);
+    _ZN7WebCore9DragImageaSEOS0_(&image, &moved);
+    Require(colorOf(image) == secondColor && colorOf(moved) == invalid);
+    Require(first->refCount == 1 && second->refCount == 3);
+
+    colorOf(moved) = secondColor;
+    _ZN7WebCore9DragImageaSEOS0_(&image, &moved);
+    Require(colorOf(image) == secondColor && colorOf(moved) == secondColor && second->refCount == 3);
+    _ZN7WebCore9DragImageD1Ev(&moved);
+    Require(second->refCount == 2);
+
+    DragImage empty;
+    Construct(&empty);
+    _ZN7WebCore9DragImageaSEOS0_(&image, &empty);
+    Require(!image.m_indicatorData.engaged && second->refCount == 1);
+    _ZN7WebCore9DragImageD1Ev(&image);
+    Require(second->refCount == 1);
+
+    hold(image, mark);
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore9DragImageD1Ev(&image); }));
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore9DragImageaSEOS0_(&image, &empty); }));
+    Require(image.m_indicatorData.engaged && colorOf(image) == mark);
+
+    SurfaceFlag targetFlag;
+    SurfaceFlag sourceFlag;
+    colorOf(image) = firstColor;
+    CairoSurface* const targetSurface = TrackedSurface(targetFlag);
+    image.m_dragImageRef.ptr = targetSurface;
+    hold(moved, mark | 8);
+    CairoSurface* const sourceSurface = TrackedSurface(sourceFlag);
+    moved.m_dragImageRef.ptr = sourceSurface;
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore9DragImageaSEOS0_(&image, &moved); }));
+    Require(image.m_dragImageRef.ptr == targetSurface && moved.m_dragImageRef.ptr == sourceSurface);
+    Require(targetFlag.destroyed == 0 && sourceFlag.destroyed == 0);
+    Require(colorOf(image) == firstColor && colorOf(moved) == (mark | 8));
+    Require(first->refCount == 1 && second->refCount == 1);
+    colorOf(moved) = invalid;
+    _ZN7WebCore9DragImageD1Ev(&moved);
+
+    _ZN7WebCore9DragImageD1Ev(&image);
+    Require(ReleasedOnce(first, sizeof(StoredColor)));
+    hold(image, secondColor);
+    _ZN7WebCore9DragImageD2Ev(&image);
+    Require(ReleasedOnce(second, sizeof(StoredColor)));
+    _ZN7WebCore9DragImageD1Ev(&empty);
+}
+
 int main() {
+    for (const std::uint32_t sdkVersion : {0x03000000u, 0x05ffffffu}) {
+        MovesTheColorInTheFormOfTheProgram(sdkVersion, 0x9abcdef000000003, 0x1122334400000007, 1);
+        ReleasesTheOutOfLineColorOfTheProgram(sdkVersion, 0, 1);
+    }
+    for (const std::uint32_t sdkVersion : {0x06000000u, 0x09000000u}) {
+        MovesTheColorInTheFormOfTheProgram(sdkVersion, 0x110400009abcdef0, 0x1105000011223344, 0);
+        ReleasesTheOutOfLineColorOfTheProgram(sdkVersion, 0x110cULL << 48, 0);
+    }
     DefaultConstructsEmpty();
     MovesEmptyState();
     MovesSurfaceBetweenImages();

@@ -1,6 +1,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1412,6 +1413,7 @@ static void TestCalculateBackendSize() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000);
     TestFloatPoint();
     TestFloatSize();
     TestFloatSizeFromIntSize();

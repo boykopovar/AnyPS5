@@ -109,6 +109,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreDumpExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramColor.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreLayoutUnit.hpp"
 #include "prx/libSceNKWebKit/src/WtfVector.hpp"
 
@@ -455,6 +456,14 @@ NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamENS_8Lin
 
 NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamENS_10ColorSpaceE(TextStream& stream, WebCore::ColorSpace value) {
     using WebCore::ColorSpace;
+    if (WebCore::IsColorOf610()) {
+        switch (static_cast<WebCore::ColorSpace610>(value)) {
+            case WebCore::ColorSpace610::SRGB: return Text(stream, "sRGB");
+            case WebCore::ColorSpace610::LinearRGB: return Text(stream, "LinearRGB");
+            case WebCore::ColorSpace610::DisplayP3: return Text(stream, "DisplayP3");
+        }
+        return stream;
+    }
     switch (value) {
     case ColorSpace::A98RGB: return Text(stream, "A98-RGB");
     case ColorSpace::DisplayP3: return Text(stream, "DisplayP3");

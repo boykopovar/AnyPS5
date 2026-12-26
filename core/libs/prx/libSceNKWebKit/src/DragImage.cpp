@@ -1,5 +1,7 @@
 #include "prx/libcairo/include/Surface.hpp"
 #include "prx/libSceNKWebKit/include/DragImageExports.hpp"
+#include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramColor.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <cstring>
@@ -25,22 +27,15 @@ DragImage& Source(DragImage* other, const char* operation) {
     return *other;
 }
 
-bool ColorIsOutOfLine(const WebCore::Color& color) {
-    constexpr std::uint64_t outOfLineFlag = 1ULL << 51;
-    return (color.m_colorAndFlags & outOfLineFlag) != 0;
-}
-
-void MoveAssignColor(WebCore::Color& to, WebCore::Color& from) {
-    if (to.m_colorAndFlags == from.m_colorAndFlags) {
-        return;
-    }
-    to.m_colorAndFlags = from.m_colorAndFlags;
-    from.m_colorAndFlags = 0;
-}
-
 bool IndicatorDataDestructible(const TextIndicatorData& data) {
     return !data.contentImageWithHighlight.ptr && !data.contentImageWithoutSelection.ptr && !data.contentImage.ptr
-        && !ColorIsOutOfLine(data.estimatedBackgroundColor);
+        && WebCore::IsReleasable(data.estimatedBackgroundColor);
+}
+
+void RequireComparable(const WebCore::Color& target, const WebCore::Color& source, const char* function) {
+    if (!WebCore::IsOutOfLine(target) || !WebCore::IsOutOfLine(source)) return;
+    static_cast<void>(WebCore::ReadStored(target, function));
+    static_cast<void>(WebCore::ReadStored(source, function));
 }
 
 bool PathDestructible(const Path& path) {
@@ -58,7 +53,7 @@ void AdoptIndicatorData(TextIndicatorData& to, TextIndicatorData& from) {
     to.contentImageWithHighlight.ptr = std::exchange(from.contentImageWithHighlight.ptr, nullptr);
     to.contentImageWithoutSelection.ptr = std::exchange(from.contentImageWithoutSelection.ptr, nullptr);
     to.contentImage.ptr = std::exchange(from.contentImage.ptr, nullptr);
-    MoveAssignColor(to.estimatedBackgroundColor, from.estimatedBackgroundColor);
+    _ZN7WebCore5ColoraSEOS0_(&to.estimatedBackgroundColor, std::move(from.estimatedBackgroundColor));
     to.presentationTransition = from.presentationTransition;
     to.options = from.options;
 }
@@ -70,11 +65,13 @@ void AssignIndicatorData(TextIndicatorData& to, TextIndicatorData& from) {
 
 void DestroyIndicatorData(TextIndicatorData& data) {
     data.textRectsInBoundingRectCoordinates.clear();
+    WebCore::Deref(data.estimatedBackgroundColor);
 }
 
 void ConstructOptionalIndicator(Optional<TextIndicatorData>& to, Optional<TextIndicatorData>& from) {
     std::memset(&to.engaged, 0, sizeof(Optional<TextIndicatorData>) - offsetof(Optional<TextIndicatorData>, engaged));
     if (from.engaged) {
+        to.value.estimatedBackgroundColor = WebCore::InvalidColor();
         AdoptIndicatorData(to.value, from.value);
         to.engaged = true;
     }
@@ -218,6 +215,9 @@ DragImage& APS5_VABI _ZN7WebCore9DragImageaSEOS0_(DragImage* self, DragImage* ot
     }
     if (target.m_visiblePath.engaged && !PathDestructible(target.m_visiblePath.value)) {
         NotImplemented_nid_no_patch(__func__);
+    }
+    if (target.m_indicatorData.engaged && source.m_indicatorData.engaged) {
+        RequireComparable(target.m_indicatorData.value.estimatedBackgroundColor, source.m_indicatorData.value.estimatedBackgroundColor, __func__);
     }
     return MoveAssignInto(target, source);
 }
