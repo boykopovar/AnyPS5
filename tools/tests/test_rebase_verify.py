@@ -172,6 +172,24 @@ class RebaseVerifyTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("does not contain requested base", output.getvalue())
 
+    def test_verify_lists_missing_and_extra_author_subject_counts(self):
+        subject = "same subject"
+        old_people = collections.Counter({f"Ada <ada@example.invalid>\x1f{subject}": 2})
+        new_people = collections.Counter({f"Ada <ada@example.invalid>\x1f{subject}": 1,
+                                           f"Lin <lin@example.invalid>\x1f{subject}": 1})
+        empty_diff = ({}, {}, {})
+        with patch.object(rebase_verify, "people", side_effect=[old_people, new_people]), \
+                patch.object(rebase_verify, "diff_lines", side_effect=[empty_diff, empty_diff]), \
+                patch.object(rebase_verify, "mode_differences", return_value=[]), \
+                patch.object(rebase_verify, "binary_differences", return_value=[]), \
+                patch.object(rebase_verify, "unchanged_base_content_differences", return_value=[]):
+            problems = rebase_verify.verify(self.root, "old", "new", "main")[3]
+        self.assertEqual(problems, [
+            "authors or subjects differ between the old and the new commits",
+            "missing 1x: Ada <ada@example.invalid> — same subject",
+            "extra 1x: Lin <lin@example.invalid> — same subject",
+        ])
+
     def test_a_check_lists_the_files_of_each_range_once(self):
         with patch.object(rebase_verify, "git", wraps=rebase_verify.git) as git:
             self.assertEqual(self.verify(), [])
@@ -643,6 +661,34 @@ class ExpectedDeletionsTests(unittest.TestCase):
 
 
 class CountHelperTests(unittest.TestCase):
+    def test_people_differences_report_counter_counts_by_author_and_subject(self):
+        subject = "same subject"
+        ada = f"Ada <ada@example.invalid>\x1f{subject}"
+        lin = f"Lin <lin@example.invalid>\x1f{subject}"
+        differences = rebase_verify.people_differences(collections.Counter({ada: 2}),
+                                                       collections.Counter({ada: 1, lin: 1}))
+        self.assertEqual(differences, [
+            "missing 1x: Ada <ada@example.invalid> — same subject",
+            "extra 1x: Lin <lin@example.invalid> — same subject",
+        ])
+
+    def test_reordered_equivalent_people_have_no_differences(self):
+        first = collections.Counter({"Ada <ada@example.invalid>\x1fone": 1,
+                                     "Lin <lin@example.invalid>\x1ftwo": 1})
+        second = collections.Counter({"Lin <lin@example.invalid>\x1ftwo": 1,
+                                      "Ada <ada@example.invalid>\x1fone": 1})
+        self.assertEqual(rebase_verify.people_differences(first, second), [])
+
+    def test_people_difference_display_escapes_controls_and_bounds_unicode_subjects(self):
+        subject = "\n" + "修正" * 100
+        pair = f"Ada <ada@example.invalid>\x1f{subject}"
+        displayed = rebase_verify.people_differences(collections.Counter({pair: 1}), collections.Counter())[0]
+        self.assertIn("\\n", displayed)
+        self.assertIn("修正", displayed)
+        self.assertIn("chars>", displayed)
+        self.assertNotIn("\n", displayed)
+        self.assertLess(len(displayed), 180)
+
     def test_people_keeps_unicode_line_separators_inside_each_commit(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
