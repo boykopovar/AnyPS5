@@ -255,6 +255,46 @@ class PullTests(unittest.TestCase):
             pr_ready.pull(data)
 
 
+class ReadinessJsonTests(unittest.TestCase):
+    def test_author_json_contains_sorted_blockers_and_build_status(self):
+        stale = node(number=7)
+        stale["headRefOid"] = "new"
+        stale["commits"]["nodes"][0]["commit"]["oid"] = "old"
+        punctuated = node(number=11, draft=True, checks=[("linux", "completed", "success"),
+                                                         ("lint: punctuation [x]", "completed", "failure")])
+        code, output, error = MainTests().run_main(["--author", "alice", "--json"], [punctuated, stale], [])
+        self.assertEqual((code, error), (0, ""))
+        report = json.loads(output)
+        self.assertEqual((report["schema_version"], report["repository"], report["target"]), (1, "o/r", "main"))
+        self.assertEqual([pr["number"] for pr in report["pull_requests"]], [7, 11])
+        stale_pr, punctuated_pr = report["pull_requests"]
+        self.assertIn(pr_ready.HEAD_CHANGED, stale_pr["blockers"])
+        self.assertEqual(punctuated_pr["blockers"], pr_ready.blockers(pr_ready.pull(punctuated)))
+        self.assertFalse(punctuated_pr["ready"])
+        self.assertTrue(punctuated_pr["build_passed"])
+        self.assertTrue(any("lint: punctuation [x]" in reason for reason in punctuated_pr["blockers"]))
+
+    def test_empty_author_json_returns_an_empty_array_without_writes(self):
+        calls = []
+        code, output, error = MainTests().run_main(["--author", "bob", "--json"], [node(author="alice")], calls)
+        self.assertEqual((code, error, calls), (0, "", []))
+        self.assertEqual(json.loads(output)["pull_requests"], [])
+
+    def test_explain_json_returns_one_structured_pull_request(self):
+        calls = []
+        code, output, error = MainTests().run_main(["--explain", "7", "--json"], [node(number=7, draft=True)], calls)
+        self.assertEqual((code, error, calls), (0, "", []))
+        report = json.loads(output)
+        self.assertEqual([pr["number"] for pr in report["pull_requests"]], [7])
+        self.assertEqual(report["pull_requests"][0]["blockers"], ["draft"])
+        self.assertFalse(report["pull_requests"][0]["ready"])
+
+    def test_bare_json_is_rejected_in_queue_update_mode(self):
+        code, output, error = MainTests().run_main(["--json"], [node()], [])
+        self.assertEqual((code, output), (2, ""))
+        self.assertIn("--json requires --explain or --author", error)
+
+
 class QueueTests(unittest.TestCase):
     def test_titles_come_first_then_the_oldest(self):
         prs = [make(number=1, created="2026-03-01T00:00:00Z"), make(number=2, created="2026-02-01T00:00:00Z"),
@@ -628,46 +668,6 @@ class MainTests(unittest.TestCase):
         with patch("pr_ready.pr_labels.gh", fake):
             pr_ready.closed_with_label("o/r", "AnyKyty")
         self.assertIn("base=AnyKyty", seen[0])
-
-
-class ReadinessJsonTests(unittest.TestCase):
-    def test_author_json_contains_sorted_blockers_and_build_status(self):
-        stale = node(number=7)
-        stale["headRefOid"] = "new"
-        stale["commits"]["nodes"][0]["commit"]["oid"] = "old"
-        punctuated = node(number=11, draft=True, checks=[("linux", "completed", "success"),
-                                                         ("lint: punctuation [x]", "completed", "failure")])
-        code, output, error = MainTests().run_main(["--author", "alice", "--json"], [punctuated, stale], [])
-        self.assertEqual((code, error), (0, ""))
-        report = json.loads(output)
-        self.assertEqual((report["schema_version"], report["repository"], report["target"]), (1, "o/r", "main"))
-        self.assertEqual([pr["number"] for pr in report["pull_requests"]], [7, 11])
-        stale_pr, punctuated_pr = report["pull_requests"]
-        self.assertIn(pr_ready.HEAD_CHANGED, stale_pr["blockers"])
-        self.assertEqual(punctuated_pr["blockers"], pr_ready.blockers(pr_ready.pull(punctuated)))
-        self.assertFalse(punctuated_pr["ready"])
-        self.assertTrue(punctuated_pr["build_passed"])
-        self.assertTrue(any("lint: punctuation [x]" in reason for reason in punctuated_pr["blockers"]))
-
-    def test_empty_author_json_returns_an_empty_array_without_writes(self):
-        calls = []
-        code, output, error = MainTests().run_main(["--author", "bob", "--json"], [node(author="alice")], calls)
-        self.assertEqual((code, error, calls), (0, "", []))
-        self.assertEqual(json.loads(output)["pull_requests"], [])
-
-    def test_explain_json_returns_one_structured_pull_request(self):
-        calls = []
-        code, output, error = MainTests().run_main(["--explain", "7", "--json"], [node(number=7, draft=True)], calls)
-        self.assertEqual((code, error, calls), (0, "", []))
-        report = json.loads(output)
-        self.assertEqual([pr["number"] for pr in report["pull_requests"]], [7])
-        self.assertEqual(report["pull_requests"][0]["blockers"], ["draft"])
-        self.assertFalse(report["pull_requests"][0]["ready"])
-
-    def test_bare_json_is_rejected_in_queue_update_mode(self):
-        code, output, error = MainTests().run_main(["--json"], [node()], [])
-        self.assertEqual((code, output), (2, ""))
-        self.assertIn("--json requires --explain or --author", error)
 
 
 class AuthorFetchTests(unittest.TestCase):
