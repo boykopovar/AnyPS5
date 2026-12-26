@@ -449,6 +449,7 @@ static void TestDestruction() {
 
 static void TestTheDeletingDestructor() {
     auto* handler = static_cast<CrossThreadTaskHandler*>(_Znwm_nid_postfix(128));
+    lastFreed = nullptr;
     construct(handler, "nkwebkit test", 0);
     {
         VoidFunction task = Make("queued");
