@@ -140,6 +140,39 @@ class PrepareBodyLimitTests(ReleaseNotesCase):
         with self.assertRaisesRegex(ValueError, "exceeds 125000 characters"):
             prepare_release_notes.prepare_notes(self.source, self.body, self.full)
 
+    def test_trimming_summary_counts_unicode_section_and_marker_without_note_text(self):
+        exact = "x" * LIMIT
+        self.write_source(json.dumps({"body": exact}))
+        summary = {}
+        prepare_release_notes.prepare_notes(self.source, self.body, self.full, trimming_summary=summary)
+        self.assertEqual(len(self.body.read_text(encoding="utf-8")), LIMIT)
+        self.assertEqual(summary, {})
+
+        marker = "<!-- workflow marker -->"
+        notes = "## What's Changed\n" + "x" * (LIMIT - len("## What's Changed\n"))
+        self.write_source(json.dumps({"body": notes}))
+        summary.clear()
+        prepare_release_notes.prepare_notes(self.source, self.body, self.full, marker=marker,
+                                            trimming_summary=summary)
+        marker_cost = len(f"\n{marker}\n")
+        self.assertEqual(summary, {"original_length": LIMIT, "final_length": marker_cost,
+                                   "removed_section_length": LIMIT, "marker_cost": marker_cost})
+
+        prefix = "Intro é\n"
+        retained = "## New Contributors\n* newcomer\n"
+        notes = (prefix + "## What's Changed\n````md\n## Hidden heading\n" + "x" * LIMIT +
+                 "\n````\n" + retained)
+        self.write_source(json.dumps({"body": notes}))
+        summary.clear()
+        prepare_release_notes.prepare_notes(self.source, self.body, self.full, marker=marker,
+                                            trimming_summary=summary)
+        self.assertEqual(self.body.read_text(encoding="utf-8"), prefix + retained + f"\n{marker}\n")
+        self.assertEqual(summary, {"original_length": len(notes),
+                                   "final_length": len(prefix + retained) + marker_cost,
+                                   "removed_section_length": len(notes) - len(prefix + retained),
+                                   "marker_cost": marker_cost})
+        self.assertNotIn("Hidden heading", repr(summary))
+
 
 class PrepareWriteTests(ReleaseNotesCase):
     def test_write_mode_creates_parents_and_writes_stripped_body_and_full_notes(self):
@@ -407,6 +440,16 @@ class MainTests(ReleaseNotesCase):
         self.assertEqual((code, stdout, stderr), (0, "", ""))
         self.assertEqual(self.body.read_bytes(), b"## New Contributors\n* a\n")
         self.assertEqual(self.full.read_bytes(), b"## New Contributors\n* a\n")
+
+    def test_report_trimming_prints_counts_without_release_text(self):
+        notes = "## What's Changed\nSECRET-CHANGE\n" + "x" * LIMIT + "\n## New Contributors\n* newcomer\n"
+        self.write_source(json.dumps({"body": notes}))
+        code, stdout, stderr = self.run_main(self.arguments("--report-trimming"))
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertIn("original", stdout)
+        self.assertIn("removed section", stdout)
+        self.assertIn("marker cost 0 characters", stdout)
+        self.assertNotIn("SECRET-CHANGE", stdout)
 
     def test_check_mode_reports_stale_outputs_with_status_one_and_no_writes(self):
         self.write_source(json.dumps({"body": "## New Contributors\n* a\n"}))
