@@ -3,7 +3,7 @@ import io
 import sys
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -47,6 +47,17 @@ class FoldTests(unittest.TestCase):
         self.assertIn("- first\n- last", expected["libSceExample"])
         self.assertNotIn("[sceExampleA]", expected["libSceExample"])
         self.assertEqual(debt_fold.fold_blobs(blobs), expected)
+
+    def test_blob_order_matches_host_paths(self):
+        changes = "docs/dev/debt/changes/"
+        blobs = {
+            DEBT: BASE.encode(),
+            changes + "B.md": b"# libSceExample\n## add Silent stubs\n- upper\n",
+            changes + "a.md": b"# libSceExample\n## add Silent stubs\n- lower\n",
+        }
+        for path, order in ((PureWindowsPath, "- lower\n- upper"), (PurePosixPath, "- upper\n- lower")):
+            with self.subTest(path=path), patch.object(debt_fold, "Path", path):
+                self.assertIn(order, debt_fold.fold_blobs(blobs)["libSceExample"])
 
     def test_blob_errors_match_files(self):
         name = "docs/dev/debt/changes/change.md"

@@ -303,7 +303,7 @@ def _fold_operations(operations, read):
 
 
 def fold_blobs(blobs):
-    fragments = sorted(name for name in blobs if is_debt_fragment(name))
+    fragments = sorted((name for name in blobs if is_debt_fragment(name)), key=Path)
     operations = [operation for name in fragments for operation in parse_fragment(blobs, name)]
     return _fold_operations(operations, lambda name: bytes_to_text(blobs[name], name))
 
