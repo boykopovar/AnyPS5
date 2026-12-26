@@ -519,14 +519,16 @@ std::vector<const IrValue*> BdaReadSites(const SpirvEmitterState& state) {
         for (const IrValue* inst : block->Instructions()) {
             const auto info = AddressOpcodeInfoOf(inst->Opcode());
             const auto index = inst->Flags<MemoryFlags>().index;
-            if (info.access != AddressAccess::Read || index >= memory.size() || grouped.contains(inst)) continue;
+            if (info.access == AddressAccess::None || index >= memory.size() || grouped.contains(inst)) continue;
             const auto& mem = memory[index];
             if (mem.planningOnly || RoutesApertures(state, mem)) continue;
             if (mem.kind != ResourceKind::ScalarAddress && mem.kind != ResourceKind::Flat && mem.kind != ResourceKind::Global) continue;
-            if (info.dataBits == 32u && info.components == 1u) {
-                for (const auto& member : AdjacentBdaLoads(state, *inst, mem)) grouped.insert(member.first);
-            } else if (info.components > 1u && UsedBdaDwords(*inst, info.components) == 0u) {
-                continue;
+            if (info.access == AddressAccess::Read) {
+                if (info.dataBits == 32u && info.components == 1u) {
+                    for (const auto& member : AdjacentBdaLoads(state, *inst, mem)) grouped.insert(member.first);
+                } else if (info.components > 1u && UsedBdaDwords(*inst, info.components) == 0u) {
+                    continue;
+                }
             }
             sites.push_back(inst);
         }
@@ -754,7 +756,15 @@ void StoreAddress(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t
             const auto address = GuestAddress(ctx, inst, mem);
             const auto data = ctx.Arg(inst, inst.ArgumentCount() - 2u);
             if (!RoutesApertures(state, mem)) {
-                EmitBdaStore(ctx, inst, address, data, bits);
+                const auto lookup = [&] { EmitBdaStore(ctx, inst, address, data, bits); };
+                const auto* anchor = FindBdaAnchor(state, inst);
+                if (anchor == nullptr) {
+                    lookup();
+                    return;
+                }
+                auto immediate = mem.offset;
+                if (mem.kind == ResourceKind::ScalarAddress) immediate &= ~3u;
+                EmitAnchoredBdaStore(state, inst, *anchor, GuestAddressLow(ctx, inst, mem), static_cast<std::int32_t>(immediate), bits, data, lookup);
                 return;
             }
             const auto split = SplitAperture(state, address);
@@ -1470,34 +1480,35 @@ std::uint32_t AddressAtomic(SpirvValueEmitContext& ctx, const IrValue& inst) {
             return result;
         };
         const bool hasComparator = inst.Opcode() == IrOpcode::AddressAtomicCmpSwap32 || inst.Opcode() == IrOpcode::AddressAtomicFCmpSwap32 || inst.Opcode() == IrOpcode::AddressAtomicCmpSwap64 || inst.Opcode() == IrOpcode::AddressAtomicFCmpSwap64;
-        const auto bdaAtomic = [&](std::uint32_t address) {
-            if (!state.requirements.bufferAtomicLocks) return EmitBdaAtomic(ctx, inst, address, wide ? 8u : 4u, operation);
+        const auto runAtomic = [&](std::uint32_t pointer, std::uint32_t address) {
+            if (!state.requirements.bufferAtomicLocks) return operation(pointer);
             const auto zeroScalar = wide ? BdaConstant(state, 0u) : ConstantU32(state, 0u);
-            if (!wide) return EmitBdaAtomic(ctx, inst, address, 4u, [&](std::uint32_t pointer) { return LockedDeviceUpdate(state, EmitQwordAtomicLockPointer(state, address), scalarType, zeroScalar, [&] { return operation(pointer); }); });
+            if (!wide) return LockedDeviceUpdate(state, EmitQwordAtomicLockPointer(state, address), scalarType, zeroScalar, [&] { return operation(pointer); });
             const auto comparator = hasComparator ? scalar(ctx.Arg(inst, 4)) : 0u;
-            return EmitBdaAtomic(ctx, inst, address, 8u, [&](std::uint32_t pointer) {
-                const auto physical = Unary(state, spv::OpConvertPtrToU, TypeScalarU64(state), pointer);
-                return LockedDeviceUpdate(state, EmitQwordAtomicLockPointer(state, address), scalarType, zeroScalar, [&] {
-                    std::array<std::uint32_t, 2> words{};
-                    std::array<std::uint32_t, 2> halves{};
-                    for (std::uint32_t half = 0; half < 2u; ++half) {
-                        words[half] = state.module.AllocateId();
-                        state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), words[half], half == 0u ? physical : Binary(state, spv::OpIAdd, TypeScalarU64(state), physical, BdaConstant(state, 4u)));
-                        halves[half] = state.module.AllocateId();
-                        state.module.AddFunction(spv::OpAtomicLoad, TypeU32(state), halves[half], words[half], ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone));
-                    }
-                    const auto old = state.module.AllocateId();
-                    state.module.AddFunction(spv::OpCompositeConstruct, TypeU64(state), old, halves[0], halves[1]);
-                    const auto observed = Unary(state, spv::OpBitcast, TypeScalarU64(state), old);
-                    const auto next = Unary(state, spv::OpBitcast, TypeU64(state), FlatAtomicNext64(state, inst.Opcode(), observed, value, comparator, mem.flushDenormals));
-                    for (std::uint32_t half = 0; half < 2u; ++half) {
-                        const auto word = state.module.AllocateId();
-                        state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), word, next, half);
-                        state.module.AddFunction(spv::OpAtomicStore, words[half], ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone), word);
-                    }
-                    return observed;
-                });
+            const auto physical = Unary(state, spv::OpConvertPtrToU, TypeScalarU64(state), pointer);
+            return LockedDeviceUpdate(state, EmitQwordAtomicLockPointer(state, address), scalarType, zeroScalar, [&] {
+                std::array<std::uint32_t, 2> words{};
+                std::array<std::uint32_t, 2> halves{};
+                for (std::uint32_t half = 0; half < 2u; ++half) {
+                    words[half] = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), words[half], half == 0u ? physical : Binary(state, spv::OpIAdd, TypeScalarU64(state), physical, BdaConstant(state, 4u)));
+                    halves[half] = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpAtomicLoad, TypeU32(state), halves[half], words[half], ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone));
+                }
+                const auto old = state.module.AllocateId();
+                state.module.AddFunction(spv::OpCompositeConstruct, TypeU64(state), old, halves[0], halves[1]);
+                const auto observed = Unary(state, spv::OpBitcast, TypeScalarU64(state), old);
+                const auto next = Unary(state, spv::OpBitcast, TypeU64(state), FlatAtomicNext64(state, inst.Opcode(), observed, value, comparator, mem.flushDenormals));
+                for (std::uint32_t half = 0; half < 2u; ++half) {
+                    const auto word = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), word, next, half);
+                    state.module.AddFunction(spv::OpAtomicStore, words[half], ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone), word);
+                }
+                return observed;
             });
+        };
+        const auto bdaAtomic = [&](std::uint32_t address) {
+            return EmitBdaAtomic(ctx, inst, address, wide ? 8u : 4u, [&](std::uint32_t pointer) { return runAtomic(pointer, address); });
         };
         if (RoutesApertures(state, mem)) {
             const auto address = GuestAddress(ctx, inst, mem);
@@ -1507,7 +1518,14 @@ std::uint32_t AddressAtomic(SpirvValueEmitContext& ctx, const IrValue& inst) {
             }
             return RouteFlatAccess(state, address, TypeU32(state), [&](ResourceKind kind, std::uint32_t low) { return ApertureAtomic32(ctx, inst, kind, address, low, value, comparator); }, [&] { return bdaAtomic(address); });
         }
-        const auto old = bdaAtomic(GuestAddress(ctx, inst, mem));
+        const auto lookup = [&] { return bdaAtomic(GuestAddress(ctx, inst, mem)); };
+        const auto* anchor = FindBdaAnchor(state, inst);
+        const auto old = [&] {
+            if (anchor == nullptr) return lookup();
+            auto immediate = mem.offset;
+            if (mem.kind == ResourceKind::ScalarAddress) immediate &= ~3u;
+            return EmitAnchoredBdaAtomic(state, inst, *anchor, GuestAddressLow(ctx, inst, mem), static_cast<std::int32_t>(immediate), wide ? 8u : 4u, runAtomic, lookup);
+        }();
         return wide ? Unary(state, spv::OpBitcast, type, old) : old;
     });
 }
@@ -2071,7 +2089,13 @@ void StoreAddressWide(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint
         std::uint32_t offset = mem.offset;
         if (mem.kind == ResourceKind::ScalarAddress) offset &= ~3u;
         if (!RoutesApertures(state, mem)) {
-            EmitBdaDwordWrites(ctx, inst, base, offset, components, data);
+            const auto lookup = [&] { EmitBdaDwordWrites(ctx, inst, base, offset, components, data); };
+            const auto* anchor = FindBdaAnchor(state, inst);
+            if (anchor == nullptr) {
+                lookup();
+                return;
+            }
+            EmitAnchoredBdaDwordWrites(state, inst, *anchor, GuestAddressLow(ctx, inst, mem), static_cast<std::int32_t>(offset), components, data, lookup);
             return;
         }
         const auto split = SplitAperture(state, AddBdaImmediate(ctx, inst, base, static_cast<std::int32_t>(offset)));

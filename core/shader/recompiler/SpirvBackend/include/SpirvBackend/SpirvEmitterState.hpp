@@ -269,6 +269,8 @@ struct SpirvEmitterState {
     std::uint32_t bdaStorePageFunction = 0;
     std::uint32_t bdaStorePageSpecialization = 0;
     std::array<std::uint32_t, 2> bdaByteWriteFunctions {};
+    std::uint32_t bdaLastMarkedBitVariable = 0;
+    bool bdaSubgroupCoalesce = false;
     std::uint32_t bdaFaultFunction = 0;
     bool nativeF16ModesEmitted = false;
     bool f16DenormPreserveEmitted = false;
@@ -300,9 +302,13 @@ struct SpirvEmitterState {
     struct BdaAnchor {
         std::uint32_t lowRegister = 0;
         std::uint32_t highRegister = 0;
-        std::uint32_t size = 0;
+        std::uint32_t begin = 0;
+        std::uint32_t readSize = 0;
+        std::uint32_t writeSize = 0;
         std::uint32_t device = 0;
         std::uint32_t offset = 0;
+        std::uint32_t permissions = 0;
+        std::uint32_t written = 0;
     };
     std::vector<BdaAnchor> bdaAnchors;
     std::uint32_t bdaAnchorFunction = 0;

@@ -32,6 +32,7 @@ struct BdaAnchoredReadProgram {
 };
 inline constexpr std::uint32_t BdaAnchoredReadSentinel = 0xdeadbeefu;
 std::vector<std::uint32_t> MakeBdaAnchoredReadTestShader(const BdaAnchoredReadProgram& reads, bool anchored);
+std::vector<std::uint32_t> MakeBdaAnchoredWriteTestShader(std::uint32_t lanes, bool elect);
 void RunBdaStoreExecutionTests(const AgcDriver::Graphics::Context& context);
 void RunBdaFaultSlotExecutionTests(const AgcDriver::Graphics::Context& context);
 void RunBdaExecutionTests(const AgcDriver::Graphics::Context& context);
