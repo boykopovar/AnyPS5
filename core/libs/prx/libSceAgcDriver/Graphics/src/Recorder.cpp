@@ -2421,6 +2421,10 @@ std::uint64_t Recorder::ReapsWithWork() {
     return holdCounters.reapsWithWork;
 }
 
+void Recorder::DestroyThreadDeferred() {
+    DestroyDeferred(TakeDeferred(), false);
+}
+
 VkCommandBuffer Recorder::Commands(PassBreak closedBy, VkAccessFlags* coveredAccess, VkPipelineStageFlags* coveredStages) {
     ensureOpen();
     flushDeferredDispatch();
@@ -4389,7 +4393,7 @@ void Recorder::dropStaleHoldKept() {
 void Recorder::KeepBytes(const void* owner, std::size_t bytes) {
     if (owner == nullptr || bytes == 0) return;
     ensureOpen();
-    if (open->keptOwners.try_emplace(owner, bytes).second) open->keptBytes += bytes;
+    if (open->keptOwners.emplace(owner, bytes).second) open->keptBytes += bytes;
 }
 
 void Recorder::KeepBytesWithOutstanding(const void* owner, std::size_t bytes) {
@@ -4418,21 +4422,33 @@ void Recorder::KeepBytesWithOutstanding(const void* owner, std::size_t bytes) {
     standby->second = 0;
 }
 
-void Recorder::ReleaseKeptBytes(const void* owner) noexcept {
+void Recorder::CountRetainedBytes(const void* owner, std::size_t bytes) {
+    GuestMemory::AssertGpuLockHeld("Recorder::CountRetainedBytes");
+    if (owner == nullptr || bytes == 0) return;
+    const auto count = [&](Batch& batch) -> std::size_t {
+        if (batch.keptOwners.contains(owner)) return 0;
+        if (std::none_of(batch.kept.begin(), batch.kept.end(), [owner](const auto& kept) { return kept.get() == owner; })) return 0;
+        batch.keptOwners.emplace(owner, bytes);
+        batch.keptBytes += bytes;
+        return bytes;
+    };
+    if (open != nullptr) count(*open);
+    for (auto& batch : inFlight) inFlightKeptBytes += count(*batch);
+}
+
+void Recorder::ForgetKeptBytes(const void* owner) noexcept {
+    GuestMemory::AssertGpuLockHeld("Recorder::ForgetKeptBytes");
     if (owner == nullptr) return;
-    if (open != nullptr) {
-        if (const auto found = open->keptOwners.find(owner); found != open->keptOwners.end()) {
-            open->keptBytes -= found->second;
-            open->keptOwners.erase(found);
-        }
-    }
-    for (auto& batch : inFlight) {
-        if (const auto found = batch->keptOwners.find(owner); found != batch->keptOwners.end()) {
-            batch->keptBytes -= found->second;
-            inFlightKeptBytes -= found->second;
-            batch->keptOwners.erase(found);
-        }
-    }
+    const auto forget = [&](Batch& batch) {
+        const auto found = batch.keptOwners.find(owner);
+        if (found == batch.keptOwners.end()) return std::size_t{0};
+        const auto bytes = found->second;
+        batch.keptOwners.erase(found);
+        batch.keptBytes -= bytes;
+        return bytes;
+    };
+    if (open != nullptr) forget(*open);
+    for (auto& batch : inFlight) inFlightKeptBytes -= forget(*batch);
 }
 
 void Recorder::BoundKeptBytes() {
