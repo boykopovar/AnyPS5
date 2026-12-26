@@ -2233,7 +2233,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     if (variant.atomicLockTable.value_or(false) || (!variant.atomicLockTable.has_value() && DeclaresAtomicLockTable(artifact.spirv.Words()))) {
         for (std::uint32_t word = 0; word < PipelineSpecialization::AtomicLockTableWords; ++word) result.specialization.push_back({PipelineSpecialization::AtomicLockTableBase + word, 0u});
     }
-    if (declaresSpecialization(artifact.spirv.Words(), PipelineSpecialization::IsSampleCounter)) {
+    if (request.shader.stage == ShaderStage::Fragment && request.context.pixel && !request.context.pixel->targetMerges.empty() && declaresSpecialization(artifact.spirv.Words(), PipelineSpecialization::IsSampleCounter)) {
         for (std::uint32_t word = 0; word < PipelineSpecialization::SampleCounterWords; ++word) result.specialization.push_back({PipelineSpecialization::SampleCounterBase + word, 0u});
     }
     if (!artifact.stencilReferences.empty()) {
