@@ -143,7 +143,7 @@ void testUnmappedPointers() {
     static const Registers readOnly{};
     auto* readOnlyRegs = const_cast<ShaderRegister*>(readOnly.data());
     expectFault([&] { sceAgcGetGsOversubscription(unmappedRegs, nullptr, 0, 0.5f); });
-    expectFailure([&] { sceAgcGetGsOversubscription(readOnlyRegs, &setup.shader, 1u << 20u, 0.5f); });
+    expectFault([&] { sceAgcGetGsOversubscription(readOnlyRegs, &setup.shader, 1u << 20u, 0.5f); });
     check(readOnly[0].offset == 0 && readOnly[1].offset == 0, "a read-only register array was written");
     expectFailure([&] { sceAgcGetGsOversubscription(regs.data(), reinterpret_cast<const Shader*>(std::uintptr_t{0x10}), 1u << 20u, 0.5f); });
     setup.shader.specials = reinterpret_cast<ShaderSpecialRegs*>(std::uintptr_t{0x10});
