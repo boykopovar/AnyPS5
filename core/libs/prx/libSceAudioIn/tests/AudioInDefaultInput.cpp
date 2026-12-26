@@ -25,6 +25,9 @@ bool queuedWhileMuted = false;
 bool pendingWhileMuted = false;
 bool clearedDuringPendingCapture = false;
 bool changeMuteDuringOpen = false;
+bool changeMuteDuringDequeue = false;
+bool partialNextDequeue = false;
+std::size_t queueClearCount = 0;
 std::uint64_t muteState = 0;
 std::atomic<int> openAttempts = 0;
 int opened = 0;
@@ -113,11 +116,19 @@ extern "C" Uint32 SDLCALL SDL_GetQueuedAudioSize(SDL_AudioDeviceID) {
 extern "C" Uint32 SDLCALL SDL_DequeueAudio(SDL_AudioDeviceID id, void* dest, Uint32 length) {
     Require(id == device && id != 0, "capture read from a closed device");
     if (!haveSamples) return 0;
-    std::memset(dest, queuedWhileMuted ? 0x67 : 0x35, length);
+    if (changeMuteDuringDequeue) {
+        muteState += 2;
+        muteState += 2;
+        changeMuteDuringDequeue = false;
+    }
+    const Uint32 returned = partialNextDequeue ? length / 2 : length;
+    partialNextDequeue = false;
+    std::memset(dest, queuedWhileMuted ? 0x67 : 0x35, returned);
     queuedWhileMuted = false;
-    return length;
+    return returned;
 }
 extern "C" void SDLCALL SDL_ClearQueuedAudio(SDL_AudioDeviceID) {
+    ++queueClearCount;
     queuedWhileMuted = false;
     clearedDuringPendingCapture = pendingWhileMuted;
 }
