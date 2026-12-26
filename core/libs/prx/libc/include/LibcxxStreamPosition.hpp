@@ -19,4 +19,9 @@ LibcxxStreamPosition APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE
 LibcxxStreamPosition APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE7seekposENS_4fposI11__mbstate_tEEj_nid_postfix(
     void* self, LibcxxStreamPosition position, std::uint32_t mode);
 
+LibcxxStreamPosition APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE10pubseekoffExNS_8ios_base7seekdirEj_nid_postfix(
+    void* self, std::int64_t offset, std::int32_t direction, std::uint32_t mode);
+LibcxxStreamPosition APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE10pubseekposENS_4fposI11__mbstate_tEEj_nid_postfix(
+    void* self, LibcxxStreamPosition position, std::uint32_t mode);
+
 }
