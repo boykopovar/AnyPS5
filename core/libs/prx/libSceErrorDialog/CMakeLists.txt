@@ -1,6 +1,6 @@
-add_library(libSceErrorDialog SHARED EXCLUDE_FROM_ALL Export.cpp)
-target_include_directories(libSceErrorDialog PRIVATE ${LIBS_INCLUDE_DIR})
-target_link_libraries(libSceErrorDialog PRIVATE libSceIme)
+add_library(libSceErrorDialog SHARED EXCLUDE_FROM_ALL Export.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../libSceMsgDialog/src/HostMessageBox.cpp)
+target_include_directories(libSceErrorDialog PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})
+target_link_libraries(libSceErrorDialog PRIVATE libSceIme libc SDL2-static)
 configure_windows_unwind(libSceErrorDialog)
 
 if(BUILD_TESTING)
