@@ -187,6 +187,11 @@ bool IsConvertedSignedTextureFormat(IrBufferFormat format) {
     return format == IrBufferFormat::Format11_11_10SNorm || format == IrBufferFormat::Format11_11_10SInt || format == IrBufferFormat::Format10_11_11SNorm || format == IrBufferFormat::Format10_11_11SInt || format == IrBufferFormat::Format2_10_10_10SNorm || format == IrBufferFormat::Format2_10_10_10SInt;
 }
 
+bool IsConstantCompareFormat(IrBufferFormat format) {
+    if (format == IrBufferFormat::Format16UNorm || format == IrBufferFormat::Format32Float) return false;
+    return (format >= IrBufferFormat::Format8UNorm && format <= IrBufferFormat::Format32_32_32_32Float) || (format >= IrBufferFormat::Format8Srgb && format <= IrBufferFormat::Format4_4UNorm) || (format >= IrBufferFormat::Bc1UNorm && format <= IrBufferFormat::Bc7Srgb);
+}
+
 IrBufferFormat RemapTextureFormat(IrBufferFormat format) {
     if (IsConvertedSignedTextureFormat(format)) return IrBufferFormat::Format32UInt;
     return IsConvertedUnormTextureFormat(format) || format == IrBufferFormat::Format10_11_11UInt || format == IrBufferFormat::Format2_10_10_10UInt || format == IrBufferFormat::Format11_11_10UInt || format == IrBufferFormat::Format11_11_10Float || format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format6E4Float ? IrBufferFormat::Format32UInt : format;
