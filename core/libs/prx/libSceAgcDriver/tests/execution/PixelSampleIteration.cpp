@@ -53,6 +53,11 @@ alignas(256) constexpr std::array<std::uint32_t, 6> VertexCode{
     0xe0382000, 0x80000005, 0xbf8c3f70, 0xf80008cf, 0x03020100, 0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 13> AttributeVertexCode{
+    0x7e1002f2, 0x7d840a81, 0x020c1080, 0x7d840a82, 0x020e1080, 0xe0382000, 0x80000005, 0xbf8c3f70,
+    0xf800020f, 0x07060706, 0xf80008cf, 0x03020100, 0xbf810000,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 26> AncillaryStoreCode{
     0x7e0a0f02, 0x7e0c0f03, 0x340c0c86, 0x4a0a0d05, 0x340a0a82, 0xd5480007, 0x02111104, 0x4a0a0f05,
     0x340a0a85, 0x7e100281, 0xe0c81000, 0x80000805, 0xe0701004, 0x80000205, 0xe0701008, 0x80000305,
@@ -67,6 +72,25 @@ alignas(256) constexpr std::array<std::uint32_t, 20> PixelStoreCode{
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 3> ExportCode{0xf800180f, 0x04020100, 0xbf810000};
+
+constexpr std::array<std::uint32_t, 6> AttributeReads{0xc8500000, 0xc8510001, 0xc8540100, 0xc8550101, 0x7e000314, 0x7e020315};
+constexpr std::array<std::uint32_t, 4> TwoPositionReads{0xc8500000, 0xc8510001, 0xc8540102, 0xc8550103};
+constexpr std::array<std::uint32_t, 3> SharedSlotReads{0xc8500000, 0xc8510001, 0xc8560400};
+constexpr std::array<std::uint32_t, 3> TwoPositionExport{0xf800180f, 0x15141514, 0xbf810000};
+
+template<std::size_t Reads, std::size_t Rest>
+constexpr std::array<std::uint32_t, Reads + Rest> ReadAttributes(const std::array<std::uint32_t, Reads>& reads, const std::array<std::uint32_t, Rest>& rest) {
+    std::array<std::uint32_t, Reads + Rest> code{};
+    std::ranges::copy(reads, code.begin());
+    std::ranges::copy(rest, code.begin() + Reads);
+    return code;
+}
+
+alignas(256) constexpr auto AttributeAncillaryStoreCode = ReadAttributes(AttributeReads, AncillaryStoreCode);
+alignas(256) constexpr auto AttributePixelStoreCode = ReadAttributes(AttributeReads, PixelStoreCode);
+alignas(256) constexpr auto AttributeExportCode = ReadAttributes(AttributeReads, ExportCode);
+alignas(256) constexpr auto TwoPositionExportCode = ReadAttributes(TwoPositionReads, TwoPositionExport);
+alignas(256) constexpr auto SharedSlotExportCode = ReadAttributes(SharedSlotReads, TwoPositionExport);
 
 struct Corner {
     float x;
@@ -101,6 +125,7 @@ struct Pass {
     std::array<std::uint16_t, 4> quadSampleMask{0xffffu, 0xffffu, 0xffffu, 0xffffu};
     bool customLocations = false;
     AgcDriver::Graphics::SampleOrder order{};
+    std::uint32_t attributes = 0;
 };
 
 std::uint8_t CustomLocation(std::uint32_t pixel, std::uint32_t sample) {
@@ -131,7 +156,7 @@ AgcDriver::Graphics::State PassState(const Pass& pass) {
 }
 
 ShaderRecompiler::ShaderPixelStageInfo PassPixel(const Pass& pass, const AgcDriver::Graphics::State& state) {
-    const AgcDriver::Registers context{{0x1b3, pass.inputs}, {0x1b4, pass.inputs}, {0x1b6, 0u}, {0x1b8, pass.barycentricControl}, {0x1c5, 0u}, {0x203, 0u}};
+    const AgcDriver::Registers context{{0x1b3, pass.inputs}, {0x1b4, pass.inputs}, {0x191, 0u}, {0x192, 0u}, {0x1b6, pass.attributes}, {0x1b8, pass.barycentricControl}, {0x1c5, 0u}, {0x203, 0u}};
     auto pixel = AgcDriver::Graphics::DecodePixelStageInfo(context, AgcDriver::Graphics::ExportMappings(state));
     pixel.quadPixelMask = AgcDriver::Graphics::QuadPixelMask(state);
     pixel.quadSampleMask = AgcDriver::Graphics::QuadSampleMasks(state, pass.order);
@@ -143,14 +168,16 @@ ShaderRecompiler::ShaderPixelStageInfo PassPixel(const Pass& pass, const AgcDriv
 
 void Draw(AgcDriver::VulkanDevice& device, const Pass& pass) {
     Records.fill({});
-    const auto target = device.Target();
+    auto target = device.Target();
+    target.hostInterpolationFirst = pass.attributes != 0u;
     static const auto positions = ClipPositions();
     std::vector<std::uint32_t> vertexUserData(4, 0u);
     const auto vertexBuffer = BufferDescriptor(positions.data(), 16u, static_cast<std::uint32_t>(positions.size()));
     std::copy(vertexBuffer.begin(), vertexBuffer.end(), vertexUserData.begin());
-    const std::array<ShaderRecompiler::MemoryRegion, 1> vertexMemory{{{reinterpret_cast<std::uintptr_t>(VertexCode.data()), std::as_bytes(std::span(VertexCode))}}};
+    const std::span<const std::uint32_t> vertexCode = pass.attributes != 0u ? std::span<const std::uint32_t>(AttributeVertexCode) : std::span<const std::uint32_t>(VertexCode);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> vertexMemory{{{reinterpret_cast<std::uintptr_t>(vertexCode.data()), std::as_bytes(vertexCode)}}};
     ShaderRecompiler::RecompileRequest vertex{
-        {ShaderStage::Vertex, reinterpret_cast<std::uintptr_t>(VertexCode.data()), VertexCode, 0, {}},
+        {ShaderStage::Vertex, reinterpret_cast<std::uintptr_t>(vertexCode.data()), vertexCode, 0, {}},
         {WaveSize, 0, vertexUserData, std::nullopt, std::nullopt, ShaderRecompiler::ShaderVertexStageInfo{}, vertexMemory},
         target,
         {0, 0, 0, 64}
@@ -165,7 +192,9 @@ void Draw(AgcDriver::VulkanDevice& device, const Pass& pass) {
     std::vector<std::uint32_t> pixelUserData(4, 0u);
     const auto records = BufferDescriptor(Records.data(), 0u, static_cast<std::uint32_t>(sizeof(Records)));
     std::copy(records.begin(), records.end(), pixelUserData.begin());
-    const std::span<const std::uint32_t> code = (pass.inputs & Ancillary) != 0u ? std::span<const std::uint32_t>(AncillaryStoreCode) : std::span<const std::uint32_t>(PixelStoreCode);
+    const bool ancillary = (pass.inputs & Ancillary) != 0u;
+    const auto code = pass.attributes != 0u ? (ancillary ? std::span<const std::uint32_t>(AttributeAncillaryStoreCode) : std::span<const std::uint32_t>(AttributePixelStoreCode))
+                                     : (ancillary ? std::span<const std::uint32_t>(AncillaryStoreCode) : std::span<const std::uint32_t>(PixelStoreCode));
     const std::array<ShaderRecompiler::MemoryRegion, 1> pixelMemory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     ShaderRecompiler::RecompileRequest fragment{
         {ShaderStage::Fragment, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
@@ -175,6 +204,7 @@ void Draw(AgcDriver::VulkanDevice& device, const Pass& pass) {
     };
     fragment.useCache = false;
     const auto pixelResult = ShaderRecompiler::Recompile(fragment);
+    Require(pass.attributes == 0u || !pixelResult.barycentricEmulation.active, "an attribute read at one position needed a generated stage");
     std::vector<AgcDriver::Graphics::CompiledShader> shaders{{ShaderStage::Vertex, &vertexResult, 0}};
     ShaderRecompiler::RecompileResult geometry;
     if (pixelResult.barycentricEmulation.active) {
@@ -279,25 +309,27 @@ struct Module {
     std::vector<std::array<float, 2>> offsets;
     std::vector<std::vector<std::array<float, 2>>> tables;
     bool variableOffset = false;
+    bool perVertex = false;
     std::map<std::uint32_t, spv::BuiltIn> decorations;
     std::map<std::uint32_t, std::uint32_t> constants;
     std::map<std::uint32_t, std::pair<spv::Op, std::vector<std::uint32_t>>> instructions;
 };
 
-Module PixelModule(const Pass& pass, bool interpolationFunctions) {
+Module PixelModule(const Pass& pass, bool interpolationFunctions, std::span<const std::uint32_t> code = ExportCode, bool barycentrics = true) {
     const auto state = PassState(pass);
     auto pixel = PassPixel(pass, state);
     pixel.targetOutputMode[0] = 9u;
     pixel.targetExportMapping.fill(0xe4u);
     static constexpr std::array<std::uint32_t, 1> withOffsets{spv::CapabilityInterpolationFunction};
     ShaderRecompiler::RecompileRequest request{};
-    request.shader = {ShaderStage::Fragment, reinterpret_cast<std::uintptr_t>(ExportCode.data()), ExportCode, 0, {}};
+    request.shader = {ShaderStage::Fragment, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}};
     request.context.waveSize = WaveSize;
     request.context.pixel = pixel;
     request.target.vulkanVersion = 0x00401000u;
     request.target.spirvVersion = 0x00010300u;
     request.target.subgroupSize = 64;
-    request.target.fragmentShaderBarycentricEnabled = true;
+    request.target.fragmentShaderBarycentricEnabled = barycentrics;
+    request.target.hostInterpolationFirst = pass.attributes != 0u;
     if (interpolationFunctions) request.target.supportedCapabilities = withOffsets;
     request.layout.pushConstantSizeBytes = 128;
     request.useCache = false;
@@ -310,6 +342,7 @@ Module PixelModule(const Pass& pass, bool interpolationFunctions) {
         const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
         const auto count = static_cast<std::size_t>(words[at] >> 16u);
         if (op == spv::OpCapability) module.capabilities.push_back(static_cast<spv::Capability>(words[at + 1]));
+        if (op == spv::OpDecorate && words[at + 2] == spv::DecorationPerVertexKHR) module.perVertex = true;
         if (op == spv::OpDecorate && words[at + 2] == spv::DecorationBuiltIn) module.decorations[words[at + 1]] = static_cast<spv::BuiltIn>(words[at + 3]);
         if (op == spv::OpConstant && count == 4u) {
             floats[words[at + 2]] = std::bit_cast<float>(words[at + 3]);
@@ -416,6 +449,49 @@ void ExpectModules() {
     single.samples = 1;
     const auto module = PixelModule(single, true);
     Require(module.offsets.empty() && !Has(module, spv::BuiltInSampleId), "1x: a single-sample pixel shader changed");
+}
+
+void ExpectAttributeModules() {
+    const auto first = StandardSamples(4u)[0];
+    const auto allAt = [](const Module& module, double x, double y) {
+        return !module.offsets.empty() && !module.variableOffset && std::ranges::all_of(module.offsets, [&](const auto& offset) { return offset[0] == static_cast<float>(x) && offset[1] == static_cast<float>(y); });
+    };
+    for (const bool barycentrics : {true, false}) {
+        const std::string name = barycentrics ? "host interpolation first: " : "no barycentric extension: ";
+        Pass pass;
+        pass.attributes = 1u;
+        const auto compile = [&](bool functions) {
+            const auto module = PixelModule(pass, functions, AttributeExportCode, barycentrics);
+            Require(!module.perVertex && !Has(module, spv::BuiltInBaryCoordKHR) && !Has(module, spv::BuiltInBaryCoordNoPerspKHR), name + "an attribute read at one position is not interpolated by the host");
+            return module;
+        };
+        Require(allAt(compile(true), first[0], first[1]), name + "an attribute read through PERSP_SAMPLE once per pixel is not interpolated at sample 0");
+        pass.iterated = true;
+        const auto iterated = compile(true);
+        Require(iterated.offsets.empty() && iterated.variableOffset && Has(iterated, spv::BuiltInSampleId), name + "an attribute read through PERSP_SAMPLE in an iterated shader is not interpolated at the iterated sample");
+        pass.inputs = PerspectiveCenter | Positions | Ancillary;
+        Require(allAt(compile(true), 0.0, 0.0), name + "an attribute read through PERSP_CENTER in an iterated shader is not interpolated at the pixel center");
+        pass.iterated = false;
+        for (const bool functions : {true, false}) {
+            const auto module = compile(functions);
+            Require(module.offsets.empty() && !module.variableOffset && !Has(module, spv::CapabilityInterpolationFunction), name + "an attribute read through PERSP_CENTER once per pixel changed");
+        }
+    }
+    Pass both;
+    both.attributes = 1u;
+    both.iterated = true;
+    both.inputs = PerspectiveSample | PerspectiveCenter;
+    Require(PixelModule(both, true, TwoPositionExportCode).perVertex, "an attribute read at the sample and at the pixel center got one host position");
+    both.iterated = false;
+    both.samples = 1;
+    Require(!PixelModule(both, true, TwoPositionExportCode).perVertex, "a single-sample attribute read through two pairs is not interpolated by the host");
+    Pass shared;
+    shared.attributes = 2u;
+    for (const bool barycentrics : {true, false}) {
+        const auto module = PixelModule(shared, true, SharedSlotExportCode, barycentrics);
+        Require(!module.offsets.empty() && std::ranges::all_of(module.offsets, [&](const auto& offset) { return offset[0] == static_cast<float>(first[0]) && offset[1] == static_cast<float>(first[1]); }), std::string("an attribute whose slot is also read per vertex lost its position ") + (barycentrics ? "with" : "without") + " the barycentric extension");
+    }
+    std::puts("attributes the host interpolates are read at the guest's position");
 }
 
 const std::pair<spv::Op, std::vector<std::uint32_t>>* Instruction(const Module& module, std::uint32_t id) {
@@ -587,6 +663,7 @@ int main() {
     try {
         ExpectSampleLocations();
         ExpectModules();
+        ExpectAttributeModules();
         ExpectOrderModules();
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
@@ -622,6 +699,20 @@ int main() {
             ran += Run(*device, pass, name + "an iterated shader with PERSP_CENTER and positions at the center") ? 1u : 0u;
             pass.inputs = PerspectiveSample | Positions;
             ran += Run(*device, pass, name + "an iterated shader without ANCILLARY") ? 1u : 0u;
+        }
+        for (const std::uint32_t samples : {4u, 2u}) {
+            const auto name = std::to_string(samples) + "x an attribute through ";
+            Pass pass;
+            pass.attributes = 1u;
+            pass.samples = samples;
+            for (const bool iterated : {false, true}) {
+                const std::string rate = iterated ? " in an iterated shader" : " once per pixel";
+                pass.iterated = iterated;
+                for (const auto& [pair, pairName] : {std::pair{PerspectiveSample, "PERSP_SAMPLE"}, std::pair{LinearSample, "LINEAR_SAMPLE"}, std::pair{PerspectiveCenter, "PERSP_CENTER"}}) {
+                    pass.inputs = pair | Positions | Ancillary;
+                    ran += Run(*device, pass, name + pairName + rate) ? 1u : 0u;
+                }
+            }
         }
         Pass single;
         single.samples = 1;
