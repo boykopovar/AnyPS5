@@ -439,9 +439,10 @@ endif()
 
 if(BUILD_TESTING)
     add_test(NAME agc_driver_recorded_draw_retention COMMAND agc_driver_graphics_tests --recorded-draw-retention)
-    set_tests_properties(agc_driver_recorded_draw_retention PROPERTIES TIMEOUT 30)
+    add_test(NAME agc_driver_recycled_depth_view COMMAND agc_driver_graphics_tests --recycled-depth-view)
+    set_tests_properties(agc_driver_recorded_draw_retention agc_driver_recycled_depth_view PROPERTIES TIMEOUT 30)
     if(WIN32)
-        set_tests_properties(agc_driver_recorded_draw_retention PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        set_tests_properties(agc_driver_recorded_draw_retention agc_driver_recycled_depth_view PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()
 

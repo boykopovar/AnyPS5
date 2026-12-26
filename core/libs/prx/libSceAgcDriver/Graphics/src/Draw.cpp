@@ -6507,7 +6507,7 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
         if (state.rasterizerDiscard && unwrittenRendered) NoteDepthSurfaceRendered(context, *state.depth, *unwrittenRendered);
     }
     auto framebuffer = recipe.framebuffer.lock();
-    if (framebuffer == nullptr) {
+    if (framebuffer == nullptr || (recipe.hasDepth && framebuffer->DepthReleases() != DepthSurfacesReleased())) {
         const auto stored = targets.Span();
         const auto framebufferOwners = multisampled ? multisampleOwners : std::vector<std::shared_ptr<void>>(stored.begin(), stored.end());
         framebuffer = pipeline->AcquireFramebuffer(recipe.targetViews, framebufferOwners, state.renderExtent, state.renderLayers);

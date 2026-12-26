@@ -18134,6 +18134,118 @@ void recordedDrawRetentionTests() {
     Require(released(), "recorded owners survived the completion of the last batch that used them");
 }
 
+std::map<VkImageView, VkImage> recycledViewImages;
+std::map<VkFramebuffer, std::vector<VkImage>> recycledFramebufferImages;
+std::vector<VkImageView> recycledViews;
+std::set<VkImage> recycledDestroyedImages;
+std::vector<VkFramebuffer> recycledPasses;
+
+VKAPI_ATTR void VKAPI_CALL recycledDestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks* allocator) {
+    recycledDestroyedImages.insert(image);
+    depthOrderDestroyImage(device, image, allocator);
+}
+VKAPI_ATTR VkResult VKAPI_CALL recycledCreateView(VkDevice device, const VkImageViewCreateInfo* info, const VkAllocationCallbacks* allocator, VkImageView* view) {
+    const auto result = depthOrderCreateView(device, info, allocator, view);
+    if (!recycledViews.empty()) {
+        *view = recycledViews.back();
+        recycledViews.pop_back();
+    }
+    recycledViewImages[*view] = info->image;
+    return result;
+}
+VKAPI_ATTR void VKAPI_CALL recycledDestroyView(VkDevice device, VkImageView view, const VkAllocationCallbacks* allocator) {
+    recycledViews.push_back(view);
+    depthOrderDestroyView(device, view, allocator);
+}
+VKAPI_ATTR VkResult VKAPI_CALL recycledCreateFramebuffer(VkDevice device, const VkFramebufferCreateInfo* info, const VkAllocationCallbacks* allocator, VkFramebuffer* framebuffer) {
+    const auto result = sampleLocationCreateFramebuffer(device, info, allocator, framebuffer);
+    auto& images = recycledFramebufferImages[*framebuffer];
+    for (std::uint32_t index = 0; index < info->attachmentCount; ++index) images.push_back(recycledViewImages.at(info->pAttachments[index]));
+    return result;
+}
+VKAPI_ATTR void VKAPI_CALL recycledBeginPass(VkCommandBuffer, const VkRenderPassBeginInfo* begin, VkSubpassContents) { recycledPasses.push_back(begin->framebuffer); }
+VKAPI_ATTR void VKAPI_CALL recycledClearDepth(VkCommandBuffer, VkImage, VkImageLayout, const VkClearDepthStencilValue*, std::uint32_t, const VkImageSubresourceRange*) {}
+
+PFN_vkVoidFunction VKAPI_CALL recycledViewProc(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkDestroyImage") == 0) return reinterpret_cast<PFN_vkVoidFunction>(recycledDestroyImage);
+    if (std::strcmp(name, "vkCreateImageView") == 0) return reinterpret_cast<PFN_vkVoidFunction>(recycledCreateView);
+    if (std::strcmp(name, "vkDestroyImageView") == 0) return reinterpret_cast<PFN_vkVoidFunction>(recycledDestroyView);
+    if (std::strcmp(name, "vkCreateFramebuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(recycledCreateFramebuffer);
+    if (std::strcmp(name, "vkCmdBeginRenderPass") == 0) return reinterpret_cast<PFN_vkVoidFunction>(recycledBeginPass);
+    if (std::strcmp(name, "vkCmdClearDepthStencilImage") == 0) return reinterpret_cast<PFN_vkVoidFunction>(recycledClearDepth);
+    return depthOrderProc(device, name);
+}
+
+void recycledDepthViewTests() {
+    using namespace AgcDriver::Graphics;
+    constexpr VkExtent2D extent{16, 16};
+    constexpr std::size_t planeBytes = 0x10000;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.deviceProc = recycledViewProc;
+    context.memory.memoryTypes[0].propertyFlags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    context.formatProperties = sampleOrderFormatProperties;
+    context.imageFormatProperties = sampleOrderImageProperties;
+    context.limits.framebufferNoAttachmentsSampleCounts = context.limits.framebufferDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    context.limits.maxFramebufferLayers = context.limits.maxViewports = 1;
+    context.limits.maxViewportDimensions[0] = context.limits.maxViewportDimensions[1] = 64;
+    context.limits.viewportBoundsRange[0] = -64;
+    context.limits.viewportBoundsRange[1] = 64;
+    context.limits.maxPushConstantsSize = PipelinePushConstantBytes;
+    context.limits.maxFramebufferWidth = context.limits.maxFramebufferHeight = 64;
+    Recorder recorder(context);
+    context.recorder = &recorder;
+    recorder.Activate();
+    DescriptorCache descriptors(context);
+    context.descriptorCache = &descriptors;
+    std::vector<std::byte> memory(3 * planeBytes);
+    const auto planes = (reinterpret_cast<std::uint64_t>(memory.data()) + planeBytes - 1) & ~std::uint64_t{planeBytes - 1};
+    State state{};
+    state.stages.path = ShaderPath::Vertex;
+    state.renderExtent = extent;
+    state.scissor = {{0, 0}, extent};
+    state.viewport = {0, 0, 16, 16, 0, 1};
+    state.depth = DepthTarget{planes, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    state.depthTest = state.depthWrite = true;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 5003;
+    fragment.variantId = 5004;
+    const std::array shaders{CompiledShader{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, CompiledShader{ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}};
+    const AgcDriver::Pm4::DrawParameters draw{0, 3, 0, 1, 0, false};
+    const auto passImage = [] {
+        const auto& images = recycledFramebufferImages.at(recycledPasses.back());
+        Require(images.size() == 1, "the depth-only pass does not have one attachment");
+        return images.front();
+    };
+    std::shared_ptr<const AgcDriver::DrawRecipe> recipe;
+    Draw(context, state, draw, shaders, {}, &recipe);
+    Require(recipe != nullptr && recycledPasses.size() == 1, "the depth draw was not recorded with a recipe");
+    recorder.Sync();
+    const auto firstImage = passImage();
+    Require(DrawWithRecipe(context, state, draw, shaders, {}, *recipe).recorded && recycledPasses.size() == 2 && passImage() == firstImage, "the depth draw did not repeat from its recipe");
+    recorder.Sync();
+
+    RetireDepthSurfaces(context.device, state.depth->address, DepthSliceBytes(extent, 4u));
+    auto other = *state.depth;
+    other.address += planeBytes;
+    DepthSurfaceView(context, other);
+    recorder.Sync();
+    Require(recycledDestroyedImages.contains(firstImage) && std::ranges::count(recycledViews, recipe->targetViews.back()) == 1, "the released depth surface did not give its view handle back");
+
+    const auto passes = recycledPasses.size();
+    const auto repeated = DrawWithRecipe(context, state, draw, shaders, {}, *recipe);
+    Require(DepthSurfaceView(context, *state.depth) == recipe->targetViews.back(), "the new depth surface did not get the recycled view handle");
+    Require(repeated.recorded && recycledPasses.size() == passes + 1, "the depth draw on the new surface did not record from its recipe");
+    Require(!recycledDestroyedImages.contains(passImage()), "a depth draw repeated from its recipe rendered into the released surface's destroyed image");
+    recorder.Sync();
+    ClearDepthSurfaces(context.device);
+    ClearCachedPipelines(context.device);
+    SharedResourceCache().Clear();
+}
+
 void faultOnlyTemplateRecordTests() {
     const bool keep = std::getenv("APS5_KEEP_TEMPLATE_RECORDS") != nullptr;
     const bool guarded = std::getenv("APS5_LOOP_GUARD") != nullptr;
@@ -18842,6 +18954,10 @@ int main(int argc, char** argv) {
             std::fputs("the allocation counter is not built into this binary\n", stderr);
             return 77;
 #endif
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--recycled-depth-view") {
+            recycledDepthViewTests();
+            return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--recorded-draw-retention") {
             recordedDrawRetentionTests();
