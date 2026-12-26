@@ -510,7 +510,7 @@ void PageLoader::LoadAlternateHTML(const std::vector<std::uint8_t>& data, const 
     pageLoadState.SetPendingAPIRequest({0, unreachable});
     pageLoadState.SetUnreachableURL(unreachable);
     if (page.mainFrame) SetUnreachableURL(*page.mainFrame, unreachable ? Make<URL>(*unreachable) : nullptr);
-    post([load](PageLoader& loader) { loader.webPageLoadData(load); });
+    postByWayOfNetworkProcess([load](PageLoader& loader) { loader.webPageLoadData(load); });
 }
 
 PageLoader::Load PageLoader::readLoad(const std::vector<std::uint8_t>& data, const std::string& mimeType, const std::optional<std::u16string>& encoding, const std::string& baseURL, const char* function) const {
@@ -541,7 +541,7 @@ void PageLoader::StopLoading() {
 
 void PageLoader::CallAfterNextPresentationUpdate(WKPagePostPresentationUpdateFunction callback, void* context) {
     if (!hasRunningProcess()) {
-        const auto error = Make<Error>(u"", 0, u"", "");
+        const auto error = ProgramWebKitVersion() == WebKitVersion::V616 ? nullptr : Make<Error>(u"", 0, u"", "");
         return callback(error.Get(), context);
     }
     presentationCallback.emplace(callback, context);
@@ -554,8 +554,15 @@ void PageLoader::CallAfterNextPresentationUpdate(WKPagePostPresentationUpdateFun
 
 void PageLoader::didPresent() {
     if (!presentationCallback) return;
+    const bool canAskAgainInside = ProgramWebKitVersion() == WebKitVersion::V616;
     const auto [callback, context] = *presentationCallback;
+    if (canAskAgainInside) presentationCallback.reset();
     callback(nullptr, context);
+    if (!canAskAgainInside) presentationCallback.reset();
+}
+
+void PageLoader::endPresentation() {
+    if (ProgramWebKitVersion() == WebKitVersion::V616) didPresent();
     presentationCallback.reset();
 }
 
@@ -589,13 +596,13 @@ void PageLoader::Close() {
     page.inspector->page = nullptr;
     if (page.backForwardList) static_cast<BackForwardList&>(*page.backForwardList).Detach();
     disconnectFrame();
-    presentationCallback.reset();
     endQuestions();
     loaderClient.reset();
     navigationClient = {};
     policyClient.reset();
     diagnosticLoggingClient = {};
     page.focusedFrame = nullptr;
+    endPresentation();
     const std::size_t shutdownPreventingScope = ProgramWebKitVersion() == WebKitVersion::V610 ? 0 : 1;
     process->shutdownPreventingScopes += shutdownPreventingScope;
     DispatchOnMainRunLoop([closing = process, link = link, shutdownPreventingScope] {
@@ -787,10 +794,10 @@ void PageLoader::resetStateAfterProcessExited() {
         if (page.paginationMode) lostPagedDocument = true;
     }
     isAttachedToProcess = false;
-    presentationCallback.reset();
     page.activeDOMObjectsAndAnimationsSuspended = false;
     page.mainFrame = nullptr;
     page.focusedFrame = nullptr;
+    endPresentation();
     page.inspector->page = nullptr;
     policyLoad = nullptr;
     provisionalLoad = nullptr;
@@ -1087,7 +1094,10 @@ void PageLoader::webPageLoadData(const Load& load) {
     load->reloadsCurrentItem = currentItem && (load->url == currentItem->url || load->url == currentItem->originalURL);
     policyLoad = load;
     webPageCancelProvisionalLoad();
-    if (load->IsAlternate()) return webPageReceivedPolicyDecision(load, true);
+    if (load->IsAlternate()) {
+        webPageTellWaitingTitle();
+        return webPageReceivedPolicyDecision(load, true);
+    }
     post([load](PageLoader& loader) { loader.decidePolicyForNavigationAction(load); });
 }
 
@@ -1141,12 +1151,19 @@ void PageLoader::webPageLoadSubstituteData(const Load& load) {
     post(&PageLoader::didReachLayoutMilestone);
     post(&PageLoader::didFinishProgress);
     post([load](PageLoader& loader) { loader.didFinishLoad(load); });
-    if (load->title && !tellsTitleWhileParsing) post([load](PageLoader& loader) { loader.webPageUpdateTitle(load); });
+    if (!load->title || tellsTitleWhileParsing) return;
+    loadWithWaitingTitle = load;
+    post(&PageLoader::webPageTellWaitingTitle);
+}
+
+void PageLoader::webPageTellWaitingTitle() {
+    if (const auto load = std::exchange(loadWithWaitingTitle, nullptr)) webPageUpdateTitle(load);
 }
 
 void PageLoader::webPageUpdateTitle(const Load& load) {
     if (documentLoad != load) return;
-    if (currentItem) post([item = currentItem, load](PageLoader&) { item->title = Make<String>(*load->title); });
+    const auto itemTitleLength = ProgramWebKitVersion() == WebKitVersion::V616 ? kMaximumTitleLength : load->title->size();
+    if (currentItem) post([item = currentItem, title = load->title->substr(0, itemTitleLength)](PageLoader&) { item->title = Make<String>(title); });
     post([load](PageLoader& loader) { loader.didUpdateHistoryTitle(load); });
     post([load](PageLoader& loader) { loader.didReceiveTitle(load->title->substr(0, kMaximumTitleLength)); });
 }

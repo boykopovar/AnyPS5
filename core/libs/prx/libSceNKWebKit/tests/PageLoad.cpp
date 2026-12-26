@@ -588,6 +588,20 @@ settled active 'H/x%20y#part' prov - comm 'H/base' pend - title 'gone' prog 1.00
         Require(ListText(scene.page) == "0/0 'H/y' '2' 'H/y'");
         Require(PageText(scene.page).starts_with("active 'H/y' prov - comm 'H/2' pend - title '2'"));
     }
+    for (const auto version : {0x08000000u, 0x09000000u}) {
+        const ProgramOf program(version);
+        Scene scene("alternate page out of the start of another");
+        ListenToAlternateNavigation(scene);
+        std::string starts;
+        scene.hooks[Start] = [&starts](Scene& started) {
+            LoadAlternate(started, "<title>2</title>", "https://example.test/2", "https://example.test/y");
+            started.hooks[Start] = [&starts](Scene& next) { starts = PageText(next.page); };
+        };
+        LoadAlternate(scene, "<title>1</title>", "https://example.test/1", "https://example.test/x");
+        scene.Turn();
+        Require(starts.starts_with("active 'H/y' prov 'H/2' comm 'H/1' pend - title '1'"));
+        Require(ListText(scene.page) == "1/0 back 'H/y' '2' 'H/y'");
+    }
     {
         Scene scene("page of a failed load");
         scene.ListenToNavigation(true);
@@ -2855,6 +2869,60 @@ void TestProgramOfWebKit616() {
         scene.hooks[Start] = [](Scene& at) { WKFrameStopLoading(WKPageGetMainFrame(at.page)); };
         scene.Turn();
         RequireEvents(scene, std::string(kLoadCall) + "\npolicy" + load);
+    }
+    {
+        Scene scene("stop overtakes an alternate page");
+        ListenToAlternateNavigation(scene);
+        LoadAlternate(scene, "<title>gone</title>", "https://example.test/base", "https://example.test/gone");
+        WKPageStopLoading(scene.page);
+        scene.Turn();
+        RequireEvents(scene, kLoadCall + load);
+        Require(PageText(scene.page).starts_with("active 'H/gone' prov - comm 'H/base' pend - title 'gone' prog 1.00"));
+    }
+    {
+        Scene scene("load overtakes an alternate page");
+        ListenToAlternateNavigation(scene);
+        scene.hooks[Policy] = use;
+        LoadAlternate(scene, "<title>gone</title>", "https://example.test/base", "https://example.test/gone");
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        RequireEvents(scene, std::string(kLoadCall) + " wAct dAct\npolicy\n. wAct wSec dSec dAct" + load.substr(load.find("\nstart")));
+        Require(PageText(scene.page).starts_with("active 'H/gone' prov - comm 'H/base' pend - title 'gone' prog 1.00"));
+    }
+    {
+        Scene scene("presentation without a process");
+        const Presentation presentation{scene, "answer"};
+        presentation.Ask();
+        RequireEvents(scene, "\nanswer");
+    }
+    for (const bool closes : {false, true}) {
+        Scene scene(closes ? "presentation of a closed page" : "presentation of an ended process");
+        const Presentation inner{scene, "inner"};
+        const Presentation outer{scene, "outer", &inner};
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        scene.TakeEvents();
+        outer.Ask();
+        scene.Turn();
+        RequireEvents(scene, "\nouter\ninner");
+        inner.Ask();
+        outer.Ask();
+        closes ? WKPageClose(scene.page) : WKPageTerminate(scene.page);
+        RequireEvents(scene, std::string("\nouter\ninner") + (closes ? "" : "\nterminated\n. wTitle wAct wSec wProg dProg dSec dAct dTitle"));
+        scene.Turn();
+        RequireEvents(scene, "");
+    }
+    {
+        Scene scene("long title of a back-forward item");
+        ListenToAlternateNavigation(scene);
+        LoadAlternate(scene, ("<title>" + std::string(1200, 'x') + "</title>").c_str(), "https://example.test/base", "https://example.test/gone");
+        scene.Turn();
+        Require(ListText(scene.page) == "0/0 'H/gone' '" + std::string(1000, 'x') + "' 'H/gone'");
+    }
+    {
+        PolicyScene scene("a policy client upstream refuses");
+        Require(Faults([&] { scene.ListenToPolicy(2, false, false, true); }));
+        scene.ListenToPolicy(3, false, false, true);
     }
 }
 

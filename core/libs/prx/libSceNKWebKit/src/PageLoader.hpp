@@ -212,6 +212,7 @@ private:
     void didReachLayoutMilestone();
     void didFinishLoad(const Load& load);
     void didPresent();
+    void endPresentation();
     void logDiagnosticMessage(std::u16string_view message, std::u16string_view description);
     void reportPageLoadResult(bool cancelled);
     void requireNoWebPageDiagnostics() const;
@@ -225,6 +226,7 @@ private:
     void webPageReceivedPolicyDecision(const Load& load, bool use);
     void webPageLoadSubstituteData(const Load& load);
     void webPageUpdateTitle(const Load& load);
+    void webPageTellWaitingTitle();
 
     Page& page;
     PageLoadState pageLoadState;
@@ -250,6 +252,7 @@ private:
     Load policyLoad;
     Load provisionalLoad;
     Load documentLoad;
+    Load loadWithWaitingTitle;
     Retained<BackForwardListItem> currentItem;
 };
 

@@ -287,7 +287,9 @@ void APS5_VABI WKPageSetPageNavigationClient(const void* pageRef, const WKPageCl
 
 void APS5_VABI WKPageSetPagePolicyClient(const void* pageRef, const WKPageClientBase* client) {
     auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, __func__);
-    loader.SetPolicyClient(NKWebKit::ReadClient<WKPagePolicyClientV2, WKPagePolicyClientV0, WKPagePolicyClientV1>(client, __func__));
+    const auto policyClient = NKWebKit::ReadClient<WKPagePolicyClientV2, WKPagePolicyClientV0, WKPagePolicyClientV1>(client, __func__);
+    if (policyClient.unableToImplementPolicy && NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616) GuestFault_nid_no_patch(__func__);
+    loader.SetPolicyClient(policyClient);
 }
 
 void APS5_VABI WKPageSetPageStateClient(const void* pageRef, const WKPageClientBase* client) {
