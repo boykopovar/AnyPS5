@@ -10,7 +10,7 @@ from pad_timeline import compile_timeline, load_timeline
 
 
 def preview(document, repeat=1, gap_ms=200, start_delay_ms=0, poll_interval_ms=None, button_names=False,
-            byte_budget=False, at_ms=None):
+            byte_budget=False, at_ms=None, button_holds=False):
     query_at_ms = at_ms
     if poll_interval_ms is not None and (type(poll_interval_ms) is not int or poll_interval_ms <= 0):
         raise ValueError("poll_interval_ms must be a positive integer")
@@ -46,6 +46,25 @@ def preview(document, repeat=1, gap_ms=200, start_delay_ms=0, poll_interval_ms=N
         encoded_bytes = len(compiled.encode("ascii"))
         result["byte_budget"] = {"encoded_bytes": encoded_bytes, "remaining_bytes": COMMAND_FILE_BYTES - encoded_bytes,
                                  "capacity_bytes": COMMAND_FILE_BYTES, "sequence_width": len(str(MAX_SEQUENCE))}
+    if button_holds:
+        active = {}
+        longest = {}
+        previous_end = None
+        for event in events:
+            if previous_end != event["at_ms"]:
+                for name, duration in active.items():
+                    longest[name] = max(longest.get(name, 0), duration)
+                active.clear()
+            held = {name for name, mask in BUTTONS.items() if mask and event["buttons"] & mask == mask}
+            for name in tuple(active):
+                if name not in held:
+                    longest[name] = max(longest.get(name, 0), active.pop(name))
+            for name in held:
+                active[name] = active.get(name, 0) + event["hold_ms"]
+            previous_end = event["at_ms"] + event["hold_ms"]
+        for name, duration in active.items():
+            longest[name] = max(longest.get(name, 0), duration)
+        result["button_holds"] = [{"button": name, "longest_hold_ms": longest[name]} for name in BUTTONS if name in longest]
     if poll_interval_ms is not None:
         warnings = [
             {"kind": "hold", "event_index": index, "start_ms": event["at_ms"], "duration_ms": event["hold_ms"]}
@@ -75,11 +94,12 @@ def main(argv=None):
     parser.add_argument("--button-names", action="store_true", help="include decoded button names alongside numeric masks")
     parser.add_argument("--byte-budget", action="store_true", help="report encoded command bytes and remaining capacity")
     parser.add_argument("--at-ms", type=int, help="show the compiled timeline state at this timestamp")
+    parser.add_argument("--button-holds", action="store_true", help="summarize the longest contiguous hold for each button")
     args = parser.parse_args(argv)
     try:
         document = load_timeline(args.timeline)
         result = preview(document, args.repeat, args.gap_ms, args.start_delay_ms, args.poll_interval_ms,
-                         args.button_names, args.byte_budget, args.at_ms)
+                         args.button_names, args.byte_budget, args.at_ms, args.button_holds)
     except OSError as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
     except (ValueError, RecursionError) as error:
@@ -118,6 +138,10 @@ def main(argv=None):
                 axes = f" left {state['left_stick']} right {state['right_stick']}"
                 lines.append(f"State at {args.at_ms} ms: event {state['event_index']} "
                              f"0x{state['buttons']:x}{axes}.")
+        if args.button_holds:
+            holds = result["button_holds"]
+            lines.append("Longest contiguous button holds: " +
+                         (", ".join(f"{hold['button']} {hold['longest_hold_ms']} ms" for hold in holds) or "none") + ".")
         output = "\n".join(lines) + "\n"
     try:
         sys.stdout.write(output)
