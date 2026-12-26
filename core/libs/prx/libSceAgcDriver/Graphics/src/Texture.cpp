@@ -7263,7 +7263,7 @@ bool StorageTexture::trapResidentReads(std::uint64_t address, std::size_t bytes)
         if (std::any_of(pending.textures.begin(), pending.textures.end(), shares) || std::any_of(pending.flushing.begin(), pending.flushing.end(), shares)) return false;
     }
     if (DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), bytes)) return false;
-    return GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(static_cast<std::uintptr_t>(address), bytes);
+    return TrapTextureReads(address, bytes);
 #else
     static_cast<void>(address);
     static_cast<void>(bytes);

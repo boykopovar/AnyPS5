@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/LabelDemand.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
@@ -219,13 +220,13 @@ void AppendFill(std::vector<std::uint32_t>& commands, std::uint64_t address, std
     AppendDispatch(commands, FillCode.data(), userData, static_cast<std::uint32_t>(bytes / 1024u));
 }
 
-void AppendLaneStore(std::vector<std::uint32_t>& commands, const std::uint32_t* program, std::uint64_t address, std::uint32_t lanes) {
+void AppendLaneStore(std::vector<std::uint32_t>& commands, const std::uint32_t* program, std::uint64_t address, std::uint32_t lanes, std::size_t bytes = BlockBytes) {
     const auto code = reinterpret_cast<std::uintptr_t>(program);
     commands.insert(commands.end(), {
         0xc0027600u, 0x20cu, static_cast<std::uint32_t>(code >> 8u), static_cast<std::uint32_t>(code >> 40u),
         0xc0037600u, 0x207u, lanes, 1u, 1u,
         0xc0017600u, 0x213u, 4u << 1u,
-        0xc0047600u, 0x240u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), static_cast<std::uint32_t>(BlockBytes), 0x31016facu,
+        0xc0047600u, 0x240u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), static_cast<std::uint32_t>(bytes), 0x31016facu,
         0xc0031500u, 1u, 1u, 1u, 0x41u});
 }
 
@@ -1301,6 +1302,42 @@ std::string OtherDeviceLeavesShadowOwed(const Scene& scene) {
 }
 
 #ifdef _WIN32
+std::string LabelDemandPageIsCopiedBack(const Scene& scene) {
+    RuntimeSwitches::Assign(RuntimeSwitch::ResidentStaging, true);
+    RuntimeSwitches::Assign(RuntimeSwitch::PassStaging, false);
+    scene.Reset();
+    Import(scene.fills);
+    const Delta delta;
+    std::vector<std::uint32_t> draw;
+    AppendLaneStore(draw, StoreOneCode.data(), scene.fills.Address(), Lanes, DmaBytes);
+    Submit(draw);
+    scene.Settle(delta);
+    const auto idle = delta.Now();
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*AgcDriver::DriverDetail::DriverTestAccess::Device());
+    bool armed = false;
+    GuestBufferMemory::PassStagingCounts labelled;
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        armed = AgcDriver::Graphics::LabelDemand::Arm(context, scene.fills.Address(), sizeof(std::uint32_t));
+        AgcDriver::Graphics::StorageTexture::StoreReadbackBeforeLabel("readback before label", context.device);
+        labelled = delta.Now();
+    }
+    scene.SettleRecorded();
+    AgcDriver::Graphics::LabelDemand::ReleaseAll();
+    std::string failure;
+    if (idle.owed != 1) failure = "the storing dispatch did not leave its shadow owed: " + Describe(idle);
+    else if (!armed) failure = "the page of the owed range could not be armed for a demand read";
+    else if (labelled.trapped != 0 || labelled.landedLabel != 1 || labelled.owed != 0) failure = "the label did not copy back the shadow over a demand page: " + Describe(labelled);
+    std::size_t wrong = 0;
+    for (std::uint32_t lane = 0; lane < Lanes * 2u; ++lane) {
+        if (scene.fills.Word(std::size_t{lane} * 4u) != (lane < Lanes ? lane + 1u : Untouched)) ++wrong;
+    }
+    if (wrong != 0) failure = Join({failure, std::to_string(wrong) + " words of the page do not hold the stored bytes"});
+    scene.Release();
+    const auto counts = delta.Now();
+    return Join({failure, SwitchOffChecks(scene, counts), NothingLeftOwed()});
+}
+
 std::string ShutdownCopiesBack(const Scene& scene) {
     RuntimeSwitches::Assign(RuntimeSwitch::ResidentStaging, true);
     RuntimeSwitches::Assign(RuntimeSwitch::PassStaging, false);
@@ -1524,7 +1561,8 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
 int main(int argc, char** argv) {
     try {
         const bool failedCopyBack = argc == 2 && std::string(argv[1]) == "--shutdown-after-failed-copy-back";
-        Require(argc == 1 || failedCopyBack, "resident staging: unknown arguments");
+        const bool labelDemandPage = argc == 2 && std::string(argv[1]) == "--label-demand-page";
+        Require(argc == 1 || failedCopyBack || labelDemandPage, "resident staging: unknown arguments");
 #ifdef _WIN32
         _putenv_s("APS5_PROFILE_DRAW", "1");
 #else
@@ -1574,6 +1612,22 @@ int main(int argc, char** argv) {
             return VulkanTestSkipped;
         }
         std::vector<std::string> failures;
+        if (labelDemandPage) {
+#ifdef _WIN32
+            if (!deferrable || !traps || !StagingExpected() || !AgcDriver::Graphics::LabelDemand::Enabled()) {
+                std::puts("resident staging label demand page skipped, owed shadows or label read traps are unavailable");
+                return VulkanTestSkipped;
+            }
+            const auto failure = LabelDemandPageIsCopiedBack(Scene{control, targetA, targetB, nodes, otherNodes, fills, true, deferrable, traps, nullptr});
+            std::printf("resident staging, a label over a demand page (%s): %s\n", Reported.c_str(), failure.empty() ? "passed" : failure.c_str());
+            Require(failure.empty(), "resident staging: " + failure);
+            AgcDriverShutdown_nid_postfix();
+            return 0;
+#else
+            std::puts("resident staging label demand page skipped, resident staging is Windows only");
+            return VulkanTestSkipped;
+#endif
+        }
         if (failedCopyBack) {
 #ifdef _WIN32
             if (!deferrable || !StagingExpected() || !AgcDriver::Graphics::UnitShadowEnabled()) {
