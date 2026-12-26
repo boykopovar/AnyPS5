@@ -15,6 +15,7 @@
 #include <unistd.h>
 #endif
 #ifdef _WIN32
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -186,13 +187,11 @@ struct ThreadObject {
     }
 };
 
-static thread_local ThreadObject threadObject;
-
 static void* APS5_VABI EndedStackWorker(void* opaque) {
     auto& ended = *static_cast<EndedStack*>(opaque);
     PthreadAttr attr = nullptr;
     void* address = nullptr;
-    threadObject.used = true;
+    HostThreadLocal<ThreadObject, ThreadObject>().used = true;
     ended.hostThread = GetCurrentThreadId();
     Require(scePthreadAttrInit(&attr) == SCE_OK && scePthreadAttrGet(scePthreadSelf(), &attr) == SCE_OK);
     Require(scePthreadAttrGetstack(&attr, &address, &ended.size) == SCE_OK && scePthreadAttrDestroy(&attr) == SCE_OK);
