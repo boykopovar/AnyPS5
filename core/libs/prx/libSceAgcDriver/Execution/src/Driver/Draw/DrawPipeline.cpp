@@ -818,6 +818,8 @@ void DrawPipeline::countDrain(DrainReason reason, std::uint32_t opcode, std::chr
 void DrawPipeline::DrainWrites(std::span<const Range> ranges, DrainReason reason, std::uint32_t opcode, const char* site) {
     static const bool whole = std::getenv("APS5_PIPELINE_WHOLE_DRAINS") != nullptr;
     if (whole) return Drain(reason, opcode, site);
+    if (GuestMemory::RefusingWaits()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Drain);
+    GuestMemory::NoteWaitPoint();
     countDrainRequest(reason, opcode);
     const bool finisherBusy = DrawFinisher::Busy() && !DrawFinisher::OnFinisherThread();
     if ((finisherBusy || Busy()) && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw pipeline drain under the GPU lock (reason " + std::to_string(static_cast<unsigned>(reason)) + ", opcode " + std::to_string(opcode) + ")");
@@ -846,6 +848,8 @@ void DrawPipeline::DrainWrites(std::span<const Range> ranges, DrainReason reason
 }
 
 void DrawPipeline::Drain(DrainReason reason, std::uint32_t opcode, const char* site) {
+    if (GuestMemory::RefusingWaits()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Drain);
+    GuestMemory::NoteWaitPoint();
     countDrainRequest(reason, opcode);
     const bool finisherBusy = DrawFinisher::Busy() && !DrawFinisher::OnFinisherThread();
     if ((finisherBusy || Busy()) && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw pipeline drain under the GPU lock (reason " + std::to_string(static_cast<unsigned>(reason)) + ", opcode " + std::to_string(opcode) + ")");
