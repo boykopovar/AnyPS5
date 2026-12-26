@@ -1137,7 +1137,6 @@ std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompil
         if (target != 0u) targets.insert(target);
         if (call.entryStride == 0u) break;
     }
-    if (split && targets.size() > SplitTableCallMaxTargets) throw std::runtime_error("its call table holds " + std::to_string(targets.size()) + " distinct targets; at most " + std::to_string(SplitTableCallMaxTargets) + " are split");
     struct CachedTable {
         std::vector<std::uint8_t> table;
         std::vector<ShaderRecompiler::TableCallee> callees;
