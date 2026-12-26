@@ -516,6 +516,43 @@ void CheckFailedRequestPublishesNothing() {
     Require(CollectWrites(address + Page, Page) != 0 && OsWalks() == before + 1, "a block of an incomplete request was answered without a walk");
 }
 
+#ifdef _WIN32
+void CheckRefusedRequestIsWalkedOnce() {
+    BumpCollectEpoch();
+    const auto address = Base + 126 * Block;
+    const auto refused = [&] { return Observe(address, 4 * Block).status == Observation::Status::Refused; };
+    const auto walksOf = [&] {
+        const auto before = OsWalks();
+        Require(refused(), "a request past the committed range was not refused");
+        return OsWalks() - before;
+    };
+    const auto start = TrackerGeneration();
+    Store(address + Page);
+    Require(walksOf() != 0, "the first refused request was not walked");
+    Require(!UnchangedSince(address, Block, start), "a refused walk did not report the store beside the missing range");
+    Require(walksOf() == 0, "a refused request was walked again in the same epoch");
+    Require(CollectWrites(address, 2 * Block) != 0, "the committed part of a refused request was refused");
+    Require(Observe(address, 5 * Block).status == Observation::Status::Refused, "a longer request past the committed range was not refused");
+
+    const auto later = TrackerGeneration();
+    Store(address + Page);
+    BumpCollectEpoch();
+    Require(walksOf() != 0, "a refused request was not walked in a new epoch");
+    Require(!UnchangedSince(address, Block, later), "a store before the new epoch was not found beside the missing range");
+    Require(walksOf() == 0, "the walk of the new epoch was not remembered");
+
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(static_cast<std::uintptr_t>(Base + 100 * Block), Page);
+    Require(walksOf() != 0, "a mapping change did not force a refused request to be walked");
+
+    Require(GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix([](std::uintptr_t, std::uintptr_t) {}), "read traps are not available");
+    const auto trapped = static_cast<std::uintptr_t>(Base + 90 * Block);
+    Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(trapped, Block), "the read trap was not set");
+    Require(walksOf() == 0, "setting a read trap forgot the refused request");
+    GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(trapped, Block);
+    Require(walksOf() != 0, "a released read trap did not force a refused request to be walked");
+}
+#endif
+
 void CheckPartialGroupIsNotAHit() {
     for (std::uint64_t offset = 0; offset < 64; ++offset) {
         BumpCollectEpoch();
@@ -821,6 +858,9 @@ int main(int argc, char** argv) {
         CheckWaiterNeedingLaterTickWalks();
         CheckMappingChangeForcesWalk();
         CheckFailedRequestPublishesNothing();
+#ifdef _WIN32
+        CheckRefusedRequestIsWalkedOnce();
+#endif
         CheckSharedWalks();
         CheckStoreAfterSubmit();
         CheckPrefetchAnswersNextPeriod();
