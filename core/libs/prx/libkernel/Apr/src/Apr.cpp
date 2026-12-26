@@ -1992,6 +1992,21 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, std::ui
             cursor += sizeof(command);
             continue;
         }
+        const auto compact = static_cast<Apr::Opcode>(first & 0xffu);
+        if (compact == Apr::Opcode::CompactReadFileScatter || compact == Apr::Opcode::CompactReadFileGatherScatter) {
+            const bool gather = compact == Apr::Opcode::CompactReadFileGatherScatter;
+            const std::uint32_t bytes = !gather ? Apr::ReadFileScatterBytes : (first & Apr::CompactWideOffset) != 0u ? 20u : 16u;
+            if (bytes > buffer.offset - cursor) reject("APR: truncated compact scatter command");
+            Apr::CompactReadFileScatterCommand command{};
+            std::memcpy(&command, buffer.base + cursor, bytes);
+            const auto destination = static_cast<std::uint64_t>(first >> 8u & 0xffffu) << 32u | command.destinationLow;
+            const auto offset = static_cast<std::uint64_t>(command.offsetHigh) << 32u | command.offsetLow;
+            if (offset >= 0x10000000000ull) reject("APR: malformed compact scatter offset");
+            _queueRead(gather ? Apr::Opcode::ReadFileGatherScatter : Apr::Opcode::ReadFileScatter,
+                Apr::ReadFileCommand{{}, 0, 0, destination, static_cast<std::uint64_t>(command.sizeMinusOne) + 1u, offset}, read, pendingReads, status);
+            cursor += bytes;
+            continue;
+        }
         if (header.bytes < sizeof(header) || header.bytes > buffer.offset - cursor) reject("APR: malformed command");
         switch (header.opcode) {
         case Apr::Opcode::PushMarker:
