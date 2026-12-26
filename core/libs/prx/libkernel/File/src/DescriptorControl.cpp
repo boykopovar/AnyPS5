@@ -13,6 +13,7 @@
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/FileLock.hpp"
+#include "prx/libc/include/FileStream.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <algorithm>
@@ -783,13 +784,17 @@ bool HasFixedSizeWrites(int fd) {
 
 std::uint64_t g_synchronousWrites = 0;
 
-void SyncWrites(int fd) {
+bool SyncsWrites(int fd) {
     {
         std::lock_guard lock(g_mutex);
         const auto found = g_entries.find(fd);
-        if (found == g_entries.end() || !found->second.status || (*found->second.status & Synchronous) == 0) return;
+        if (found == g_entries.end() || !found->second.status || (*found->second.status & Synchronous) == 0) return false;
     }
-    if (Classify(fd, "write") != Kind::File || File::IsSharedMemoryDescriptor_nid_no_patch(fd)) return;
+    return Classify(fd, "write") == Kind::File && !File::IsSharedMemoryDescriptor_nid_no_patch(fd);
+}
+
+void SyncWrites(int fd) {
+    if (!SyncsWrites(fd)) return;
     if (const int result = sceKernelFsync(fd); result != 0)
         throw std::runtime_error("write: syncing an O_FSYNC file failed, fd=" + std::to_string(fd) + ", error=" + std::to_string(result & 0xffff));
     std::lock_guard lock(g_mutex);
@@ -830,6 +835,21 @@ bool IsVnode(int fd) {
 }
 
 }
+
+#ifdef _WIN32
+namespace {
+
+struct PipeRegistration {
+    PipeRegistration() { LibcRegisterPipes_nid_no_patch([](int fd) { return File::PipeSignalOf(fd) != nullptr; }); }
+    ~PipeRegistration() { LibcRegisterPipes_nid_no_patch(nullptr); }
+    PipeRegistration(const PipeRegistration&) = delete;
+    PipeRegistration& operator=(const PipeRegistration&) = delete;
+};
+
+const PipeRegistration g_pipeRegistration;
+
+}
+#endif
 
 extern "C" bool DescriptorHasNoVnode_nid_no_patch(int fd) {
     return IsKqueueDescriptor_nid_no_patch(fd) || IsKsemDescriptor(fd) || (!File::IsVnode(fd) && !File::IsCharacterDevice(fd) && !File::IsRandomDevice(fd));

@@ -65,15 +65,18 @@ struct PositionedLock {
 };
 std::mutex g_positionedTableLock;
 std::unordered_map<int, std::shared_ptr<PositionedLock>> g_positionedLocks;
+static std::shared_ptr<PositionedLock> PositionedLockOf(int descriptor) {
+    std::lock_guard table(g_positionedTableLock);
+    auto& slot = g_positionedLocks[descriptor];
+    if (!slot) slot = std::make_shared<PositionedLock>();
+    return slot;
+}
 File::PositionedTransferLock File::LockPositionedTransfer(int descriptor) {
-    std::shared_ptr<PositionedLock> entry;
-    {
-        std::lock_guard table(g_positionedTableLock);
-        auto& slot = g_positionedLocks[descriptor];
-        if (!slot) slot = std::make_shared<PositionedLock>();
-        entry = slot;
+    for (;;) {
+        const auto entry = PositionedLockOf(descriptor);
+        PositionedTransferLock locked(std::shared_ptr<std::mutex>(entry, &entry->mutex));
+        if (PositionedLockOf(descriptor) == entry) return locked;
     }
-    return PositionedTransferLock(std::shared_ptr<std::mutex>(entry, &entry->mutex));
 }
 void File::SharePositionedTransfer(int from, int to) {
     std::lock_guard table(g_positionedTableLock);
@@ -99,6 +102,7 @@ std::optional<File::PositionedTransferLock> File::LockAppendingTransfer(int desc
 #include "prx/libkernel/File/include/WindowsFileTime.hpp"
 #include "prx/libkernel/File/include/WindowsPermissions.hpp"
 #include "prx/libc/include/CreationMask.hpp"
+#include "prx/libc/include/PipeSize.hpp"
 #include "prx/libc/include/WindowsDescriptor.hpp"
 extern "C" _invalid_parameter_handler _set_thread_local_invalid_parameter_handler(_invalid_parameter_handler);
 static void IgnoreDescriptorParameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, std::uintptr_t) {}
@@ -942,7 +946,7 @@ extern "C" int APS5_VABI pipe2_nid_postfix(int* descriptors, int flags) {
 #ifdef _WIN32
     int mode = _O_BINARY;
     if ((flags & SCE_KERNEL_O_CLOEXEC) != 0) mode |= _O_NOINHERIT;
-    const int result = ::_pipe(native, 65536, mode);
+    const int result = ::_pipe(native, GuestPipeBytes, mode);
 #elif defined(__APPLE__)
     int result = ::pipe(native);
     if (result == 0) {
@@ -1398,8 +1402,8 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     File::DuplicateSharedMemoryDescriptor_nid_no_patch(from, to);
     if (sourceIsRandom) File::RememberRandomDevice(to, from);
     if (sourceIsNull) File::RememberNullDevice(to);
-    positioned.unlock();
     File::ShareDescriptor(from, to);
+    positioned.unlock();
     DuplicateJitSharedMemory(from, to);
     DuplicateKsemDescriptor(from, to);
     DuplicateMessageQueueDescriptor(from, to);

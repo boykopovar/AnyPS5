@@ -544,6 +544,16 @@ void DuplicateDirectoryStream_nid_no_patch(int from, int to) {
     g_duplicateDirectoryDescriptor(from, to);
 }
 
+static bool (*g_isPipe)(int) = nullptr;
+
+void LibcRegisterPipes_nid_no_patch(bool (*isPipe)(int)) {
+    g_isPipe = isPipe;
+}
+
+bool IsGuestPipe_nid_no_patch(int descriptor) {
+    return g_isPipe && g_isPipe(descriptor);
+}
+
 static int OpenDirectoryDescriptor(const std::filesystem::path& path, const std::string& = {}) {
     if (!g_openDirectoryDescriptor) throw std::runtime_error("OpenDirectoryDescriptor: libkernel has not registered its directory descriptors");
     const auto filename = HostOpenName(path);
@@ -1318,6 +1328,17 @@ static std::size_t TransferStream(FileStream* stream, std::FILE* native, std::si
     return done;
 }
 }
+
+static std::size_t ReadInParts(char* buffer, std::size_t bytes, std::size_t largest, std::FILE* native) {
+    std::size_t done = 0;
+    while (done < bytes) {
+        const auto part = std::min(bytes - done, largest);
+        const auto taken = std::fread(buffer + done, 1, part, native);
+        done += taken;
+        if (taken < part) break;
+    }
+    return done;
+}
 #endif
 
 size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, FileStream* stream) {
@@ -1341,8 +1362,9 @@ size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, File
     errno = 0;
     if (!stream->SwitchToReading()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return 0; }
 #ifdef _WIN32
+    const auto largest = stream->LargestRead(bytes);
     const auto result = TransferStream(stream, handle, bytes, [&](std::size_t done) {
-        return std::fread(static_cast<char*>(buffer) + done, 1, bytes - done, handle);
+        return ReadInParts(static_cast<char*>(buffer) + done, bytes - done, largest, handle);
     }) / size;
 #else
     const auto result = std::fread(buffer, size, count, handle);

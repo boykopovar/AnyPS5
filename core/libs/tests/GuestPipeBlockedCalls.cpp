@@ -6,12 +6,16 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
 #endif
+
+extern "C" std::uint64_t FileSynchronousWritesForTest_nid_no_patch();
 
 namespace {
 
@@ -25,9 +29,17 @@ constexpr int BadDescriptor = 9;
 constexpr int RaisedSignal = 30;
 constexpr int CloseRounds = 300;
 constexpr auto CloseRoundsTime = std::chrono::seconds(8);
+constexpr int ReplaceRounds = 1000;
+constexpr int ReplaceDelays = 200;
+constexpr auto ReplaceRoundsTime = std::chrono::seconds(4);
+constexpr int SetStatusFlags = 4;
 constexpr int NonBlocking = 4;
+constexpr int ReadWrite = 2;
+constexpr int Create = 0x200;
+constexpr int Synchronous = 0x80;
 constexpr int WouldBlock = 35;
 constexpr std::int64_t PipeCapacity = 65536;
+constexpr int FullyBuffered = 0;
 constexpr std::int16_t ReadFilter = -1;
 constexpr std::int16_t WriteFilter = -2;
 constexpr std::uint16_t Add = 1;
@@ -62,12 +74,22 @@ struct Pipe {
     }
 };
 
+std::string ReadAll(int reader, std::size_t size) {
+    std::string received(size, '?');
+    for (std::size_t done = 0; done < size;) {
+        const auto part = read_nid_postfix(reader, received.data() + done, size - done);
+        Require(part > 0);
+        done += static_cast<std::size_t>(part);
+    }
+    return received;
+}
+
 class Blocked {
 public:
     template <typename TCall>
     explicit Blocked(TCall call) : _thread([this, call] {
 #ifdef _WIN32
-        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &_handle, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        _handle = OwnHandle();
         latest.store(_handle);
 #endif
         _entered.store(true);
@@ -93,6 +115,12 @@ public:
 
 #ifdef _WIN32
     static inline std::atomic<HANDLE> latest{nullptr};
+
+    static HANDLE OwnHandle() {
+        HANDLE handle = nullptr;
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &handle, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        return handle;
+    }
 #endif
 
 private:
@@ -174,20 +202,14 @@ void ReadsCountForClearedWatches() {
 
 void QueriesReturnWhileAWriteWaits() {
     const Pipe pipe;
-    std::vector<char> sent(300001);
+    std::string sent(300001, '?');
     for (std::size_t i = 0; i < sent.size(); ++i) sent[i] = static_cast<char>(i * 31 + i / 251);
     const int kq = Watch(pipe.writer, WriteFilter);
     Blocked write([&] { return write_nid_postfix(pipe.writer, sent.data(), sent.size()); });
     const auto start = Clock::now();
     Require(Events(kq) == 0);
     Require(Clock::now() - start < Prompt);
-    std::vector<char> received(sent.size());
-    for (std::size_t done = 0; done < received.size();) {
-        const auto part = read_nid_postfix(pipe.reader, received.data() + done, received.size() - done);
-        Require(part > 0);
-        done += static_cast<std::size_t>(part);
-    }
-    Require(write.Result() == static_cast<std::int64_t>(sent.size()) && received == sent);
+    Require(ReadAll(pipe.reader, sent.size()) == sent && write.Result() == static_cast<std::int64_t>(sent.size()));
 }
 
 void SocketsRunWhileAStreamWaits() {
@@ -210,6 +232,23 @@ void SocketsRunWhileAStreamWaits() {
     Require(read.Result() == 1 && received == 's');
     watcher.join();
     Require(events.load() >= 0);
+}
+
+void WritesPassAWaitingStream() {
+    const std::string sent(PipeCapacity, 'x');
+    for (const bool buffered : {false, true}) {
+        const Pipe pipe;
+        auto* const stream = fdopen_nid_postfix(pipe.reader, "r");
+        Require(stream != nullptr);
+        if (buffered) Require(setvbuf_nid_postfix(stream, nullptr, FullyBuffered, sent.size()) == 0);
+        std::string received(buffered ? 1 : sent.size(), '?');
+        Blocked read([&] { return static_cast<std::int64_t>(fread_nid_postfix(received.data(), 1, received.size(), stream)); });
+        const auto start = Clock::now();
+        Require(write_nid_postfix(pipe.writer, sent.data(), sent.size()) == PipeCapacity);
+        Require(read.Result() == static_cast<std::int64_t>(received.size()) && received == sent.substr(0, received.size()));
+        Require(Clock::now() - start < Prompt);
+        Require(fclose_nid_postfix(stream) == 0 && close_nid_postfix(pipe.writer) == 0);
+    }
 }
 
 void ClosingTheOtherEndEndsTheWait() {
@@ -279,13 +318,8 @@ void AClosedWriterFinishesItsWrite() {
     const Pipe reusing;
     AwaitNumber(reusing, pipe.writer);
     Require(Clock::now() - start < Prompt);
-    std::string received(first.size() + second.size(), '?');
-    for (std::size_t done = 0; done < received.size();) {
-        const auto part = read_nid_postfix(pipe.reader, received.data() + done, received.size() - done);
-        Require(part > 0);
-        done += static_cast<std::size_t>(part);
-    }
-    Require(write.Result() == static_cast<std::int64_t>(received.size()) && received == first + second);
+    const auto all = first + second;
+    Require(ReadAll(pipe.reader, all.size()) == all && write.Result() == static_cast<std::int64_t>(all.size()));
     char byte = 0;
     Require(read_nid_postfix(pipe.reader, &byte, 1) == 0);
     int unread = -1;
@@ -319,6 +353,36 @@ void AReplacedReaderFinishesItsRead() {
     Require(read.Result() == 4 && std::string(received) == "pipe");
 }
 
+struct NewFile {
+    std::string path = "anyps5-pipe-" + std::to_string(Clock::now().time_since_epoch().count()) + ".bin";
+    int descriptor;
+    explicit NewFile(int flags) : descriptor(open_nid_postfix(path.c_str(), flags | ReadWrite | Create, 0600)) { Require(descriptor >= 0); }
+    ~NewFile() {
+        Require(close_nid_postfix(descriptor) == 0);
+        std::error_code heldByTheHost;
+        std::filesystem::remove(path, heldByTheHost);
+    }
+};
+
+void AReplacedWriterSyncsNoOtherFile() {
+    const Pipe pipe;
+    const NewFile file(Synchronous);
+    const std::string sent(300000, 'x');
+    const auto synced = FileSynchronousWritesForTest_nid_no_patch();
+    Blocked write([&] { return write_nid_postfix(pipe.writer, sent.data(), sent.size()); });
+    Require(dup2_nid_postfix(file.descriptor, pipe.writer) == pipe.writer);
+    Require(ReadAll(pipe.reader, sent.size()) == sent && write.Result() == static_cast<std::int64_t>(sent.size()));
+    Require(FileSynchronousWritesForTest_nid_no_patch() == synced);
+    Require(close_nid_postfix(pipe.writer) == 0);
+}
+
+void Fill(int writer) {
+    const std::vector<char> data(PipeCapacity);
+    Require(fcntl_nid_postfix(writer, SetStatusFlags, NonBlocking) == 0);
+    while (write_nid_postfix(writer, data.data(), data.size()) >= 0) {}
+    Require(*__error_nid_postfix() == WouldBlock && fcntl_nid_postfix(writer, SetStatusFlags, 0) == 0);
+}
+
 void ClosesRaceAWait() {
     const auto end = Clock::now() + CloseRoundsTime;
     for (int round = 0; round < CloseRounds && Clock::now() < end; ++round) {
@@ -335,7 +399,7 @@ void ClosesRaceAWait() {
         const int waiting = writes ? pipe.writer : pipe.reader;
         const int other = writes ? pipe.reader : pipe.writer;
         std::vector<char> data(writes ? 200000 : 16);
-        if (writes) Require(write_nid_postfix(pipe.writer, data.data(), 60000) == 60000);
+        if (writes) Fill(pipe.writer);
         std::atomic<bool> entered{false};
         std::thread waiter([&] {
             ready.fetch_add(1);
@@ -355,6 +419,41 @@ void ClosesRaceAWait() {
 #endif
 
 #ifdef _WIN32
+void ReplacementsRaceARead() {
+    const NewFile file(0);
+    Clock::duration replacing{0};
+    const auto end = Clock::now() + ReplaceRoundsTime;
+    for (int round = 0; round < ReplaceRounds && Clock::now() < end; ++round) {
+        const Pipe pipe;
+        const int replaced = dup_nid_postfix(file.descriptor);
+        Require(replaced >= 0);
+        const auto delay = replacing * (round % ReplaceDelays) * 2 / ReplaceDelays;
+        std::atomic<bool> start{false};
+        std::atomic<bool> entered{false};
+        std::thread reader([&] {
+            const HANDLE handle = Blocked::OwnHandle();
+            Blocked::latest.store(handle);
+            entered.store(true);
+            while (!start.load()) {}
+            for (const auto until = Clock::now() + delay; Clock::now() < until;) {}
+            char byte = 0;
+            read_nid_postfix(replaced, &byte, 1);
+            Blocked::latest.store(nullptr);
+            CloseHandle(handle);
+        });
+        while (!entered.load()) std::this_thread::yield();
+        const auto began = Clock::now();
+        start.store(true);
+        Require(dup2_nid_postfix(pipe.reader, replaced) == replaced);
+        replacing = Clock::now() - began;
+        Require(close_nid_postfix(replaced) == 0);
+        Require(write_nid_postfix(pipe.writer, "x", 1) == 1);
+        reader.join();
+        Require(Clock::now() - began < Prompt);
+        Require(close_nid_postfix(pipe.reader) == 0 && close_nid_postfix(pipe.writer) == 0);
+    }
+}
+
 void ANonblockingWriteTakesTheFreeSpace() {
     int ends[2];
     Require(pipe2_nid_postfix(ends, NonBlocking) == 0);
@@ -410,6 +509,7 @@ int main() {
     QueriesReturnWhileAReadWaits();
     QueriesReturnWhileAWriteWaits();
     SocketsRunWhileAStreamWaits();
+    WritesPassAWaitingStream();
     ClosingTheOtherEndEndsTheWait();
     DuplicatedReadersShareThePipe();
 #ifndef __APPLE__
@@ -417,10 +517,12 @@ int main() {
     AClosedWriterFinishesItsWrite();
     ClosingBothEndsEndsTheWait();
     AReplacedReaderFinishesItsRead();
+    AReplacedWriterSyncsNoOtherFile();
     ClosesRaceAWait();
 #endif
 #ifdef _WIN32
     ReadsCountForClearedWatches();
+    ReplacementsRaceARead();
     ANonblockingWriteTakesTheFreeSpace();
 #endif
     ASignalIsHandledDuringTheWait();

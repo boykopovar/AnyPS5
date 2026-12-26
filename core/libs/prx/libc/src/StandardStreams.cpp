@@ -505,6 +505,7 @@ int APS5_VABI setvbuf_nid_postfix(FileStream* stream, char* buffer, int mode, st
     if (native != _IONBF) {
         if (size > 0x7FFFFFFFu) throw std::length_error("setvbuf: buffer size above the host C library's limit");
         if (size < 2) size = 2;
+        if (stream->OpenForReading()) size = stream->LargestRead(size);
     }
     ::_lock_file(handle);
     const int result = std::setvbuf(handle, buffer, native, size);
