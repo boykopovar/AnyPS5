@@ -83,20 +83,19 @@ std::filesystem::path NormalizePath(const std::filesystem::path& path) {
 
 std::filesystem::path CanonicalPath(const std::filesystem::path& path, std::error_code& error) {
 #ifdef _WIN32
-    if (NeedsNativePathHandling(path)) {
-        const auto handle = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-        if (handle == INVALID_HANDLE_VALUE) {
-            error = {static_cast<int>(GetLastError()), std::system_category()};
-            return {};
-        }
-        const std::unique_ptr<void, decltype(&CloseHandle)> held(handle, CloseHandle);
-        return ReadWindowsPath([&](wchar_t* output, const DWORD count) {
-            return GetFinalPathNameByHandleW(handle, output, count, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-        }, error);
+    const auto handle = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        error = {static_cast<int>(GetLastError()), std::system_category()};
+        return {};
     }
-#endif
+    const std::unique_ptr<void, decltype(&CloseHandle)> held(handle, CloseHandle);
+    return ReadWindowsPath([&](wchar_t* output, const DWORD count) {
+        return GetFinalPathNameByHandleW(handle, output, count, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    }, error);
+#else
     return std::filesystem::canonical(path, error);
+#endif
 }
 
 std::filesystem::path CanonicalPath(const std::filesystem::path& path) {
@@ -108,20 +107,19 @@ std::filesystem::path CanonicalPath(const std::filesystem::path& path) {
 
 std::filesystem::path WeaklyCanonicalPath(const std::filesystem::path& path) {
 #ifdef _WIN32
-    if (NeedsNativePathHandling(path)) {
-        auto existing = NormalizePath(path);
-        std::filesystem::path suffix;
-        while (!std::filesystem::exists(existing)) {
-            const auto parent = existing.parent_path();
-            if (parent == existing || parent.empty()) return NormalizePath(path);
-            suffix = suffix.empty() ? existing.filename() : existing.filename() / suffix;
-            existing = parent;
-        }
-        const auto canonical = CanonicalPath(existing);
-        return suffix.empty() ? canonical : canonical / suffix;
+    auto existing = NormalizePath(path);
+    std::filesystem::path suffix;
+    while (!std::filesystem::exists(existing)) {
+        const auto parent = existing.parent_path();
+        if (parent == existing || parent.empty()) return NormalizePath(path);
+        suffix = suffix.empty() ? existing.filename() : existing.filename() / suffix;
+        existing = parent;
     }
-#endif
+    const auto canonical = CanonicalPath(existing);
+    return suffix.empty() ? canonical : canonical / suffix;
+#else
     return std::filesystem::weakly_canonical(path);
+#endif
 }
 
 bool OutputPathExists(const std::filesystem::path& path) {

@@ -190,7 +190,9 @@ def filesystem_aliases(relinker, work):
 
 def check_dangling_output_links(relinker, work):
     layouts = ["direct", "absolute", "chain", "directory", "distinct"]
-    if os.name != "nt":
+    if os.name == "nt":
+        layouts.extend(["extended-absolute", "device-ancestor"])
+    else:
         layouts.extend(["parent-alias", "parent-input", "parent-distinct"])
     for layout in layouts:
         case = work / f"dangling-{layout}"
@@ -199,15 +201,20 @@ def check_dangling_output_links(relinker, work):
         registry = paths["registry"]
         paths["diagnostics"].write_bytes(b"previous diagnostics")
         distinct = layout in ("distinct", "parent-distinct")
-        if layout == "directory" or layout.startswith("parent-"):
+        if layout in ("directory", "device-ancestor") or layout.startswith("parent-"):
             module = paths["module"]
             module.parent.rmdir()
             module.parent.parent.rmdir()
         try:
             if layout == "direct":
                 output.symlink_to(registry.name)
-            elif layout == "absolute":
+            elif layout in ("absolute", "extended-absolute"):
                 output.symlink_to(registry)
+                if layout == "extended-absolute":
+                    command[-1] = "\\\\?\\" + str(output)
+            elif layout == "device-ancestor":
+                output.symlink_to(module.parent.parent)
+                command[-1] = "\\\\.\\" + str(output)
             elif layout == "directory":
                 (case / "modules").symlink_to(module.parent.relative_to(case), target_is_directory=True)
                 output.symlink_to(Path("modules") / module.name)
