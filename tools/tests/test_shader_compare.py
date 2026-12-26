@@ -201,7 +201,7 @@ class ShaderCompareTests(unittest.TestCase):
         self.request("slow")
         _, output, statuses = self.run_tool("--runs", "2")
         self.assertEqual(statuses, {"slow_0.req": "identical"})
-        self.assertRegex(output, r"fastest of 2: [\d.]+ s -> [\d.]+ s \(\+[\d.]+ %\)")
+        self.assertRegex(output, r"sum of each batch's fastest of 2: [\d.]+ s -> [\d.]+ s \(\+[\d.]+ %\)")
         baseline, candidate = self.written["seconds"]
         self.assertGreater(candidate - baseline, 0.5)
 
@@ -214,9 +214,9 @@ class ShaderCompareTests(unittest.TestCase):
     def test_the_time_names_the_requests_it_covers(self):
         for number in range(shader_compare.BATCH_REQUESTS):
             self.request("same", number)
-        self.assertRegex(self.run_tool()[1], r"Replay time, summed")
+        self.assertRegex(self.run_tool()[1], r"Replay time, sum")
         self.request("crash", 0, "z.req")
-        self.assertRegex(self.run_tool()[1], r"Replay time of 64 of the 65 requests, summed")
+        self.assertRegex(self.run_tool()[1], r"Replay time of 64 of the 65 requests, sum")
         self.assertEqual(self.written["timed_requests"], 64)
 
     def test_every_batch_is_compared_and_named(self):
@@ -242,6 +242,13 @@ class ModuleTests(unittest.TestCase):
     def test_a_missing_replay_names_its_target(self):
         with tempfile.TemporaryDirectory() as folder, self.assertRaisesRegex(ValueError, "build the target agc_shader_replay"):
             shader_compare.replay_program(Path(folder))
+
+    def test_a_replay_can_be_named_itself(self):
+        with tempfile.TemporaryDirectory() as folder:
+            program = Path(folder, "Release", "agc_shader_replay.exe")
+            program.parent.mkdir()
+            program.touch()
+            self.assertEqual(shader_compare.replay_program(program), [str(program.resolve())])
 
 
 if __name__ == "__main__":

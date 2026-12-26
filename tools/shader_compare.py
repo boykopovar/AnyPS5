@@ -35,7 +35,7 @@ STATUSES = (IDENTICAL, SAME_OPERATIONS, CHANGED, NEWLY_TRANSLATING, FAILING_ALIK
 
 def replay_program(build):
     program = build / REPLAY
-    for path in (program, program.with_suffix(".exe")):
+    for path in (build, program, program.with_suffix(".exe")):
         if path.is_file():
             return [str(path.resolve())]
     raise ValueError(f"{program} is missing: build the target agc_shader_replay")
@@ -225,14 +225,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Replay captured shader requests with two builds and compare the SPIR-V. Exit code 0: nothing newly "
                                      "fails, 1: a request newly fails, 2: the comparison could not be made.")
     parser.add_argument("requests", type=Path, nargs="+", help=".req files, or folders searched for them; equal files count once")
-    parser.add_argument("--baseline", type=Path, required=True, help="build folder of the base commit")
-    parser.add_argument("--candidate", type=Path, required=True, help="build folder of the change")
+    parser.add_argument("--baseline", type=Path, required=True, help="build folder of the base commit, or its agc_shader_replay")
+    parser.add_argument("--candidate", type=Path, required=True, help="build folder of the change, or its agc_shader_replay")
     parser.add_argument("--replay-arg", action="append", default=[], metavar="ARG", help="option for both replays, such as --replay-arg=--robust2")
     parser.add_argument("--expect-identical", action="store_true", help="exit with 1 for every difference, for a change that must keep the modules")
     parser.add_argument("--every", type=positive, default=1, metavar="N", help="replay every Nth request")
     parser.add_argument("--jobs", type=positive, default=os.cpu_count() or 1, help="replays at the same time")
     parser.add_argument("--timeout", type=positive, default=300, help="seconds for one replay of up to 64 requests")
-    parser.add_argument("--runs", type=positive, default=1, metavar="N", help="replay everything N times and give each build's fastest time; --jobs 1 keeps other replays out of it")
+    parser.add_argument("--runs", type=positive, default=1, metavar="N", help="replay everything N times and add up each batch's fastest time; --jobs 1 keeps other replays out of it")
     parser.add_argument("--json", type=Path, metavar="FILE", help="write every result to a file")
     args = parser.parse_args(argv)
     started = time.monotonic()
@@ -253,7 +253,7 @@ def main(argv=None):
     seconds, timed = timing["seconds"], timing["timed_requests"]
     if timed:
         scope = "" if timed == len(requests) else f" of {timed} of the {len(requests)} requests"
-        print(f"\nReplay time{scope}, summed over the replay processes, fastest of {args.runs}: {seconds[0]:.2f} s -> {seconds[1]:.2f} s ({100 * (seconds[1] / seconds[0] - 1):+.1f} %)")
+        print(f"\nReplay time{scope}, sum of each batch's fastest of {args.runs}: {seconds[0]:.2f} s -> {seconds[1]:.2f} s ({100 * (seconds[1] / seconds[0] - 1):+.1f} %)")
     allowed = {IDENTICAL, FAILING_ALIKE} if args.expect_identical else set(STATUSES) - {NEWLY_FAILING}
     return int(any(result["status"] not in allowed for result in results))
 
