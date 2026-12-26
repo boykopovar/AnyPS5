@@ -2323,6 +2323,7 @@ std::atomic<std::uint64_t> nextCollectEpoch{1};
 struct CollectEpochSlot {};
 std::atomic<std::uint64_t> lastBumpedEpoch{0};
 std::atomic<void (*)(int)> observationHook{nullptr};
+std::atomic<void (*)(std::uint64_t, std::size_t, bool)> conditionalStoreHook{nullptr};
 
 std::uint64_t currentCollectEpoch() {
     if (const auto epoch = HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get(); epoch != 0) return epoch;
@@ -2722,6 +2723,10 @@ std::uint64_t CollectWritesUncached(std::uint64_t address, std::size_t bytes) {
 
 void SetObservationHookForTest(void (*hook)(int point)) {
     observationHook.store(hook, std::memory_order_release);
+}
+
+void SetConditionalStoreHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes, bool stored)) {
+    conditionalStoreHook.store(hook, std::memory_order_release);
 }
 
 std::atomic<void (*)(std::uint64_t, std::size_t)> writeChangedIfHeldHook{nullptr};
@@ -3804,7 +3809,7 @@ private:
 using OwnStoreRange = std::pair<std::uint64_t, std::uint64_t>;
 using OwnStoreRanges = std::span<const OwnStoreRange>;
 
-std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, const std::function<OwnStoreRanges(std::span<std::byte>)>& store, bool complete = true) {
+std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, const std::function<OwnStoreRanges(std::span<std::byte>)>& store, bool complete = true, bool compareImage = false) {
     if (bytes == 0) return 0;
     if (storeGuard != nullptr) storeGuard(address, bytes);
     const auto pinned = pinStoreRanges(address, bytes);
@@ -3835,7 +3840,7 @@ std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, co
     constexpr std::uint64_t page = 4096;
     const auto first = address & ~(page - 1);
     const auto stop = (address + bytes + page - 1) & ~(page - 1);
-    const bool compare = ownStoreCompare.load(std::memory_order_acquire);
+    const bool compare = compareImage || ownStoreCompare.load(std::memory_order_acquire);
     std::vector<std::byte> image;
     std::optional<WindowCopy> window;
     if (compare) {
@@ -5608,7 +5613,7 @@ static void appendStored(std::vector<std::pair<std::uint64_t, std::uint64_t>>& s
     else stored.emplace_back(begin, end);
 }
 
-static void writeChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, std::uint32_t byteStoreLimit, bool keepGuest, std::vector<std::pair<std::uint64_t, std::uint64_t>>* stored);
+static bool writeChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, std::uint32_t byteStoreLimit, bool keepGuest, std::vector<std::pair<std::uint64_t, std::uint64_t>>* stored, std::uint64_t cpuUnchangedSince = 0);
 
 void WriteChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original) {
     writeChanged(address, current, original, ChangedByteStoreLimit(), false, nullptr);
@@ -5618,12 +5623,12 @@ void WriteChanged(std::uint64_t address, std::span<const std::byte> current, std
     writeChanged(address, current, original, ChangedByteStoreLimit(), false, &stored);
 }
 
-static void writeChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, [[maybe_unused]] std::uint32_t byteStoreLimit, bool keepGuest, std::vector<std::pair<std::uint64_t, std::uint64_t>>* stored) {
+static bool writeChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, [[maybe_unused]] std::uint32_t byteStoreLimit, bool keepGuest, std::vector<std::pair<std::uint64_t, std::uint64_t>>* stored, std::uint64_t cpuUnchangedSince) {
     require(current.size() == original.size(), "write-back snapshot sizes differ");
     const OpenStore openStore{address, current.size(), StoreSite::GuestWriteBack, false};
     if (current.empty()) {
         if (ProofBreaksCounted()) proofBreakCounters().emptyWriteBacks.Add();
-        return;
+        return true;
     }
     // A store: the hook sync it makes orders this write after a pending GPU write, whatever a read
     // site above it was doing (the [hooksync] line counts stores apart).
@@ -5634,6 +5639,7 @@ static void writeChanged(std::uint64_t address, std::span<const std::byte> curre
     const auto size = current.size();
     // Stamped like a GPU write: a collect memoized for this packet would not see the page fault.
     std::vector<OwnStoreRange> noted;
+    bool refused = false;
     storeOwn(address, size, true, [&](std::span<std::byte> image) {
         CheckRange(destination, size, 1, true);
         const auto& tracker = Tracker();
@@ -5652,6 +5658,64 @@ static void writeChanged(std::uint64_t address, std::span<const std::byte> curre
             ++blockRuns;
             noted.emplace_back(begin, end);
         };
+        if (cpuUnchangedSince != 0u && tracker.watched && tracker.covers(address, size)) {
+            if (!tracker.cpuUnchanged(address, size, cpuUnchangedSince) && std::memcmp(destination, original.data(), size) != 0) {
+                refused = true;
+                return OwnStoreRanges{};
+            }
+            if (const auto hook = conditionalStoreHook.load(std::memory_order_acquire)) hook(address, size, false);
+            const auto noteExchanged = [&](std::size_t index) {
+                noteStored(address + index, address + index + 1);
+                if (index < image.size()) image[index] = current[index];
+            };
+            const auto noteExchangedWord = [&](std::size_t index, std::uint64_t wanted, std::uint64_t changed) {
+                const auto flags = (((changed & 0x7f7f7f7f7f7f7f7full) + 0x7f7f7f7f7f7f7f7full) | changed) & 0x8080808080808080ull;
+                const auto mask = (flags >> 7) * 0xffu;
+                if (index + 8 <= image.size()) {
+                    std::uint64_t word;
+                    std::memcpy(&word, image.data() + index, 8);
+                    word = (word & ~mask) | (wanted & mask);
+                    std::memcpy(image.data() + index, &word, 8);
+                }
+                const auto begin = address + index;
+                if (stored == nullptr && begin < blockEnd && blockRuns > WriteTracker::DriverPieceSlots) {
+                    noted.back().second = begin + 8 - static_cast<std::uint32_t>(std::countl_zero(mask)) / 8;
+                    return;
+                }
+                for (auto left = mask; left != 0;) {
+                    const auto first = static_cast<std::uint32_t>(std::countr_zero(left));
+                    const auto last = first + static_cast<std::uint32_t>(std::countr_one(left >> first));
+                    noteStored(begin + first / 8, begin + last / 8);
+                    left = last == 64 ? 0 : left >> last << last;
+                }
+            };
+            const auto exchange = [&](std::size_t index) {
+                if (current[index] == original[index]) return;
+                auto expected = std::to_integer<std::uint8_t>(original[index]);
+                if (std::atomic_ref<std::uint8_t>(*reinterpret_cast<std::uint8_t*>(destination + index)).compare_exchange_strong(expected, std::to_integer<std::uint8_t>(current[index]))) noteExchanged(index);
+                else refused = true;
+            };
+            std::size_t next = 0;
+            for (; next < size && ((address + next) & 7u) != 0u; ++next) exchange(next);
+            for (; next + 8 <= size; next += 8) {
+                if ((address + next) % 64 == 0 && next + 64 <= size && std::memcmp(current.data() + next, original.data() + next, 64) == 0) {
+                    next += 56;
+                    continue;
+                }
+                std::uint64_t wanted, held;
+                std::memcpy(&wanted, current.data() + next, 8);
+                std::memcpy(&held, original.data() + next, 8);
+                if (wanted == held) continue;
+                if (!std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(destination + next)).compare_exchange_strong(held, wanted)) {
+                    for (std::size_t index = next; index < next + 8; ++index) exchange(index);
+                    continue;
+                }
+                noteExchangedWord(next, wanted, wanted ^ held);
+            }
+            for (; next < size; ++next) exchange(next);
+            if (const auto hook = conditionalStoreHook.load(std::memory_order_acquire)) hook(address, size, true);
+            return OwnStoreRanges{noted};
+        }
         std::size_t at = 0;
 #if defined(__x86_64__) || defined(_M_X64)
         bool masked = false;
@@ -5691,8 +5755,9 @@ static void writeChanged(std::uint64_t address, std::span<const std::byte> curre
             image[index] = current[index] != original[index] && !(keepGuest && image[index] != original[index]) ? current[index] : image[index];
         }
         return OwnStoreRanges{noted};
-    });
-    if (noted.empty() && ProofBreaksCounted()) proofBreakCounters().unchangedWriteBacks.Add();
+    }, true, cpuUnchangedSince != 0u);
+    if (noted.empty() && !refused && ProofBreaksCounted()) proofBreakCounters().unchangedWriteBacks.Add();
+    return !refused;
 }
 
 void WriteChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, std::uint32_t byteStoreLimit) {
@@ -5701,6 +5766,25 @@ void WriteChanged(std::uint64_t address, std::span<const std::byte> current, std
 
 void WriteChangedKeepingGuest(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original) {
     writeChanged(address, current, original, ChangedByteStoreLimit(), true, nullptr);
+}
+
+bool WriteChangedCommittedIfCpuUnchanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, std::uint64_t generation) {
+    require(current.size() == original.size(), "write-back snapshot sizes differ");
+    if (std::memcmp(current.data(), original.data(), current.size()) == 0) {
+        if (const auto hook = conditionalStoreHook.load(std::memory_order_acquire)) {
+            hook(address, current.size(), false);
+            hook(address, current.size(), true);
+        }
+        return true;
+    }
+    if (Accessible(reinterpret_cast<const void*>(address), current.size(), true)) return writeChanged(address, current, original, ChangedByteStoreLimit(), false, nullptr, generation);
+    bool stored = true;
+    for (const auto& [begin, end] : CommittedRanges(address, current.size(), true)) {
+        const auto offset = static_cast<std::size_t>(begin - address);
+        const auto length = static_cast<std::size_t>(end - begin);
+        stored = writeChanged(begin, current.subspan(offset, length), original.subspan(offset, length), ChangedByteStoreLimit(), false, nullptr, generation) && stored;
+    }
+    return stored;
 }
 
 static_assert(std::atomic_ref<std::uint64_t>::is_always_lock_free && std::atomic_ref<std::uint8_t>::is_always_lock_free);

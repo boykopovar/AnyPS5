@@ -110,6 +110,7 @@ void SetCompareMappedHook(void (*hook)(std::uint64_t address, std::size_t bytes)
 void NoteCompareMapped(std::uint64_t address, std::size_t bytes);
 Compare CopyMapped(std::uint64_t address, std::span<std::byte> out);
 void WriteChangedCommitted(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original);
+bool WriteChangedCommittedIfCpuUnchanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, std::uint64_t generation);
 void Write(std::uint64_t address, std::span<const std::byte> source, std::size_t alignment = 1, const std::function<void()>& stored = {});
 // Stores the parts of `current` that differ from `original` (the guest bytes the GPU started from), so
 // guest writes made meanwhile to untouched bytes survive. Compares in 256-byte blocks.
@@ -305,6 +306,7 @@ struct Observation {
 };
 Observation Observe(std::uint64_t address, std::size_t bytes);
 void SetObservationHookForTest(void (*hook)(int point));
+void SetConditionalStoreHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes, bool stored));
 void SetWriteChangedIfHeldHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
 // The tracker's current generation (every collect and MarkWritten bumps it): a stamp taken after
 // a set of driver stores, for UnchangedSinceCollected to compare against later. Read under the

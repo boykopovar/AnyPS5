@@ -127,6 +127,13 @@ DepthPlaneStoreStatistics Since(const DepthPlaneStoreStatistics& before) {
     return difference;
 }
 
+float* guestWrittenUnit = nullptr;
+
+void GuestWritesUnitDuringStore(std::uint64_t, std::size_t) {
+    if (guestWrittenUnit != nullptr) std::fill(guestWrittenUnit, guestWrittenUnit + UnitTexels, 0.75f);
+    guestWrittenUnit = nullptr;
+}
+
 std::vector<std::pair<std::uint64_t, std::uint64_t>> ReadStart(AgcDriver::VulkanDevice& device, std::uint64_t base) {
     auto stored = AgcDriver::Graphics::FlushDepthPlanes(base - ReadBefore, ReadBytes);
     device.WaitIdle();
@@ -320,6 +327,37 @@ int main(int argc, char** argv) {
             return 0;
         }
 
+        if (argc == 2 && std::string_view(argv[1]) == "--guest-write-during-retire-store") {
+            if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(base, PlaneBytes)) return VulkanTestSkipped;
+            using AgcDriver::Graphics::StorageTexture;
+            Fill(plane, 1.0f);
+            Require(draw(depth, writeHalf) == PlaneTexels, "the depth draw before a retire that stores the plane did not cover it");
+            FillUnit(plane, 2, 0.75f);
+            const std::array<std::uint32_t, 8> words{0, 0, 0, 0, PlaneWidth, PlaneHeight, 1, 0};
+            AgcDriver::Graphics::GuestTextureResource levels{};
+            levels.baseAddress = base;
+            levels.width = PlaneWidth;
+            levels.height = PlaneHeight;
+            levels.mipCount = 2;
+            levels.lastLevel = 1;
+            levels.dimension = AgcDriver::Graphics::TextureDimension::k2D;
+            levels.tileMode = AgcDriver::Graphics::TextureTileMode::kZ64KBX;
+            levels.format = 22;
+            guestWrittenUnit = plane + UnitTexels;
+            StorageTexture::SetStoreRoundTripHookForTest(GuestWritesUnitDuringStore);
+            Require(AgcDriver::Graphics::DepthSurfaceTexture(AgcDriver::VulkanDeviceTestAccess::ContextOf(*device), words, levels, {}) == nullptr, "a view with two levels of a plane the guest wrote was served by the depth surface");
+            StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+            Require(guestWrittenUnit == nullptr, "the retire of a depth surface did not store its plane through the CPU");
+            Require(!AgcDriver::Graphics::DepthSurfaceAt(base), "a view with two levels of a plane the guest wrote left the depth surface live");
+            device->WaitIdle();
+            for (const std::size_t unit : {0u, 3u, 4u, 5u}) RequireUnit(plane, unit, 0.5f, Texels(unit), "after the retire of a depth surface");
+            for (const std::size_t unit : {1u, 2u}) RequireUnit(plane, unit, 0.75f, UnitTexels, "after the retire of a depth surface, a unit the guest wrote");
+            const auto passed = draw(depth, {.minDepth = 0.6f, .maxDepth = 0.6f});
+            Require(passed == 2u * UnitTexels, "after a guest write during the store of a retired depth surface a draw at depth 0.6 passed LESS over " + std::to_string(passed) + " texels instead of the two units the guest wrote 0.75 into");
+            std::puts("depth plane guest write during the store of a retired surface test passed");
+            return 0;
+        }
+
         if (argc == 2 && std::string_view(argv[1]) == "--first-read-of-untouched-planes") {
             constexpr std::size_t StencilBytes = 2u * Block;
             auto* fresh = static_cast<std::byte*>(AllocateBlocks(PlaneBytes + StencilBytes, true));
@@ -374,6 +412,30 @@ int main(int argc, char** argv) {
             device->WaitIdle();
             for (std::size_t unit = 0; unit < Units; ++unit) RequireUnit(fresh, unit, 0.5f, Texels(unit), "the first read of a cleared and drawn depth plane nothing had touched");
             std::puts("a cleared depth plane drawn over untouched memory survives its first read");
+            return 0;
+        }
+
+        if (argc == 2 && std::string_view(argv[1]) == "--guest-write-during-store") {
+            if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(base, PlaneBytes)) return VulkanTestSkipped;
+            using AgcDriver::Graphics::StorageTexture;
+            for (const bool late : {true, false}) {
+                const std::string when = late ? "a guest write after a depth store chose its blocks" : "a guest write before a depth store chose its blocks";
+                Fill(plane, 1.0f);
+                Require(draw(depth, writeHalf) == PlaneTexels, "the draw writing depth 0.5 before " + when + " did not cover the plane");
+                guestWrittenUnit = plane + 2u * UnitTexels;
+                if (late) StorageTexture::SetStoreRoundTripHookForTest(GuestWritesUnitDuringStore);
+                else StorageTexture::SetStoreSnapshotHookForTest(GuestWritesUnitDuringStore);
+                Require(!AgcDriver::Graphics::FlushDepthPlanes(base, PlaneBytes).empty(), "a read of the drawn plane during " + when + " stored nothing");
+                StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+                StorageTexture::SetStoreSnapshotHookForTest(nullptr);
+                Require(guestWrittenUnit == nullptr, "the depth store did not reach " + when);
+                device->WaitIdle();
+                for (const std::size_t unit : {0u, 1u, 3u, 4u, 5u}) RequireUnit(plane, unit, 0.5f, Texels(unit), "after " + when);
+                RequireUnit(plane, 2, 0.75f, UnitTexels, "after " + when + ", the written unit");
+                const auto passed = draw(depth, {.minDepth = 0.6f, .maxDepth = 0.6f});
+                Require(passed == UnitTexels, "after " + when + " a draw at depth 0.6 passed LESS over " + std::to_string(passed) + " texels instead of the unit the guest wrote 0.75 into");
+            }
+            std::puts("depth plane guest write during store test passed");
             return 0;
         }
 

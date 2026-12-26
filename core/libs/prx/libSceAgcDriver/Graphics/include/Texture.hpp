@@ -326,6 +326,7 @@ public:
     std::vector<VkRect2D> UnitRects(const std::vector<bool>& units) const;
     bool BlockUnits() const { return blockUnits; }
     std::uint32_t TrackedUnits() const { return trackedLayers; }
+    const std::vector<bool>& StoredUnits() const { return layerStored; }
     void MarkSliceDirty(std::uint32_t slice, std::uint32_t count = 1);
     bool MarkDrawn(std::uint32_t slice, std::uint32_t count, VkRect2D scissor);
     void Flush(const char* reason = "cache eviction");
@@ -351,6 +352,10 @@ public:
     static void SetFlushSelectedHookForTest(void (*hook)());
     static void SetFlushingHookForTest(void (*hook)());
     static void SetPendingHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
+    static void SetStoreSnapshotHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
+    static void SetStorePreparedHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
+    static void SetStoreRoundTripHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
+    static void SetStoreSettleHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
     static void SetFlushingRangeHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
     static void SetFlushingCheckHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
     static constexpr std::uint64_t SmallStoreBytes = 64 * 1024;
@@ -736,6 +741,8 @@ private:
     void noteGpuWrite(std::uint32_t first, std::uint32_t count);
     void keepGuestNewer(const std::vector<bool>& layers, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer);
     void releaseReadTraps(bool sharingPages);
+    std::pair<std::uint64_t, std::uint64_t> cutStores(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer) const;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> newerPendingRanges(const std::vector<bool>& layers) const;
     void storeTrappedOverlaps(const char* reason);
     void storeLayers(const std::vector<bool>& layers);
     bool unchangedSinceBaseline(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
@@ -991,6 +998,7 @@ private:
     DccKeys uploadedKeys = DccKeys::Uncompressed;
     mutable DccKeys filledKeys = DccKeys::Uncompressed;
     bool holdsClearFill = false;
+    bool holdsKeyClear = false;
     mutable DccKeyProof keyProof;
     mutable DccRangeProof targetKeyProof;
     DccSingleProof singleProof;
@@ -1022,6 +1030,7 @@ private:
     std::vector<bool> pendingSnapshotHeld;
     std::vector<std::uint64_t> completionKept;
     PendingUnitFlags layerPending;
+    std::vector<bool> layerStored;
     std::vector<bool> layerBehind;
     bool blockUnits = false;
     // Write-back hysteresis (block units, see writeBack): partial stores in the current window of

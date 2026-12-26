@@ -835,6 +835,133 @@ int RunKeyWriteAfterMemo(AgcDriver::VulkanDevice& device, std::uint8_t* block, K
     return 0;
 }
 
+struct GuestWrite {
+    std::size_t offset = 0;
+    std::size_t bytes = 0;
+    std::uint8_t value = 0;
+};
+
+GuestWrite writeBeforeSnapshot;
+GuestWrite writeBehindSnapshot;
+bool driverWritesBehindSnapshot = false;
+GuestWrite writeDuringRoundTrip;
+std::uint32_t roundTrips = 0;
+
+void ApplyGuestWrite(std::uint64_t address, const GuestWrite& write) {
+    std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(address + write.offset)), write.value, write.bytes);
+}
+
+void WriteBehindSnapshot(std::uint64_t address, std::size_t bytes) {
+    if (writeBehindSnapshot.bytes == 0) return;
+    if (driverWritesBehindSnapshot) {
+        const std::vector<std::byte> stored(writeBehindSnapshot.bytes, std::byte{writeBehindSnapshot.value});
+        AgcDriver::GuestMemory::Write(address + writeBehindSnapshot.offset, stored);
+        return;
+    }
+    ApplyGuestWrite(address, writeBehindSnapshot);
+    AgcDriver::GuestMemory::CollectWritesUncached(address, bytes);
+}
+
+bool KeepsGuestWriteDuringSecondStore(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
+    constexpr std::size_t ImageBytes = 2u * SurfaceBytes;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto surface = AddressOf(block);
+    auto* keys = block + ImageBytes;
+    std::memset(block, 0x55, ImageBytes);
+    std::memset(keys, 0x00, ImageBytes / 256);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto resource = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(block, keys));
+    resource.height = 2u * Side;
+    const auto image = StorageTexture::Create(context, *context.detiler, resource, 0);
+    device.WaitIdle();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Require(image->UploadedKeys() == DccKeys::Clear0000, "guest write during the second store of a unit: the image does not start from the clear");
+    image->MarkDirty();
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test one unit of a cleared surface");
+    Require(Count(block, SurfaceBytes, 0x00) == SurfaceBytes && Count(block + SurfaceBytes, SurfaceBytes, 0x55) == SurfaceBytes, "guest write during the second store of a unit: the first store did not store the first unit alone");
+    image->MarkDirty();
+    writeBehindSnapshot = {0xa800, 64, 0x5a};
+    driverWritesBehindSnapshot = false;
+    StorageTexture::SetStoreSnapshotHookForTest(&WriteBehindSnapshot);
+    StorageTexture::FlushPending(surface, ImageBytes, nullptr, "test the second store of a unit of a cleared surface");
+    StorageTexture::SetStoreSnapshotHookForTest(nullptr);
+    device.WaitIdle();
+    const auto kept = Count(block + writeBehindSnapshot.offset, writeBehindSnapshot.bytes, writeBehindSnapshot.value);
+    const auto cleared = Count(block, ImageBytes, 0x00);
+    std::printf("guest write during the second store of a unit of a cleared surface: %zu of %zu bytes written after the snapshot are lost, %zu other bytes are wrong\n", writeBehindSnapshot.bytes - kept, writeBehindSnapshot.bytes, ImageBytes - kept - cleared);
+    return kept == writeBehindSnapshot.bytes && cleared == ImageBytes - kept;
+}
+
+int RunGuestWriteDuringStore(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
+    constexpr std::uint8_t OldValue = 0x55;
+    constexpr std::uint8_t InverseOldValue = 0xaa;
+    struct Case {
+        const char* name;
+        bool cleared;
+        std::uint8_t old;
+        GuestWrite before;
+        GuestWrite behind;
+        GuestWrite during;
+        bool blockLeft;
+        bool byDriver = false;
+    };
+    constexpr std::array<Case, 6> cases{{
+        {"a cleared surface, a page written during the round trip", true, OldValue, {}, {}, {0x8000, 4096, 0x5a}, false},
+        {"a cleared surface, part of a page written before the snapshot and the inverse of its old bytes after it", true, OldValue, {0xa000, 64, 0x5a}, {}, {0xa800, 64, InverseOldValue}, false},
+        {"a cleared surface, part of a page written and collected behind the snapshot", true, OldValue, {}, {0xa800, 64, 0x5a}, {}, false},
+        {"a cleared surface over bytes of the clear value, part of a page written and collected behind the snapshot", true, 0x00, {}, {0xa800, 64, 0x5a}, {}, false},
+        {"a cleared surface, part of a page stored by the driver behind the snapshot", true, OldValue, {}, {0xa800, 64, 0x5a}, {}, false, true},
+        {"a stored surface, a page written during the round trip", false, OldValue, {}, {}, {0x8000, 4096, 0x5a}, true},
+    }};
+    auto* texels = block;
+    auto* keys = block + KeysOffset;
+    const auto surface = AddressOf(texels);
+    const auto texture = TextureDescriptor(texels, keys);
+    std::vector<std::uint32_t> writeData(16, 0u);
+    std::copy(texture.begin(), texture.end(), writeData.begin() + 4);
+    const AgcDriver::Graphics::ColorTargetLayout layout(Side, Side, AgcDriver::Graphics::ColorTileMode::RenderTarget, 4);
+    std::string failed;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    for (const auto& test : cases) {
+        const std::string what = std::string("guest writes during a store, ") + test.name;
+        std::memset(texels, test.old, SurfaceBytes);
+        if (test.cleared) std::memset(keys, 0x00, KeyBytes);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        Dispatch(device, WriteCode, writeData);
+        Require(StorageTexture::FindPending(surface, SurfaceBytes) != nullptr && Count(texels, SurfaceBytes, test.old) == SurfaceBytes, what + ": the kernel's write is not pending");
+        roundTrips = 0;
+        writeBeforeSnapshot = test.before;
+        writeBehindSnapshot = test.behind;
+        driverWritesBehindSnapshot = test.byDriver;
+        writeDuringRoundTrip = test.during;
+        StorageTexture::SetStorePreparedHookForTest([](std::uint64_t address, std::size_t) { ApplyGuestWrite(address, writeBeforeSnapshot); });
+        StorageTexture::SetStoreSnapshotHookForTest(&WriteBehindSnapshot);
+        StorageTexture::SetStoreRoundTripHookForTest([](std::uint64_t address, std::size_t) {
+            ++roundTrips;
+            ApplyGuestWrite(address, writeDuringRoundTrip);
+        });
+        StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test guest writes during a store");
+        StorageTexture::SetStorePreparedHookForTest(nullptr);
+        StorageTexture::SetStoreSnapshotHookForTest(nullptr);
+        StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        device.WaitIdle();
+        Require(roundTrips == 1, what + ": the store made no GPU round trip of its own");
+        RequireKeys(keys, 0xff, what + ": the keys after the store");
+        std::vector<std::uint8_t> expected(SurfaceBytes, test.blockLeft ? OldValue : 0x00);
+        for (std::uint32_t x = 0; x < Threads && !test.blockLeft; ++x) std::memset(expected.data() + layout.Offset(x, 0), 0xff, 4);
+        const auto late = test.byDriver ? GuestWrite{} : test.behind.bytes != 0 ? test.behind : test.during;
+        std::memset(expected.data() + late.offset, late.value, late.bytes);
+        std::size_t lost = 0;
+        std::size_t wrong = 0;
+        for (std::size_t at = 0; at < SurfaceBytes; ++at) (at >= late.offset && at < late.offset + late.bytes ? lost : wrong) += texels[at] != expected[at] ? 1u : 0u;
+        std::printf("%s: %zu of %zu bytes written after the snapshot are lost, %zu other bytes are wrong\n", what.c_str(), lost, late.bytes, wrong);
+        if (lost + wrong != 0) failed += "; " + what;
+    }
+    if (!KeepsGuestWriteDuringSecondStore(device, block)) failed += "; the second store of a unit of a cleared surface";
+    Require(failed.empty(), "guest memory holds neither the image nor the guest's later bytes" + failed);
+    return 0;
+}
+
 int RunEpochProofGate(AgcDriver::VulkanDevice& device, std::uint8_t* block, bool expected) {
     auto* texels = block;
     auto* keys = block + KeysOffset;
@@ -1767,6 +1894,14 @@ int main(int argc, char** argv) {
             block.emplace(false, false, std::size(storageClearCases) * BlockBytes);
             RunStorageClear(*device, block->Data());
             return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--guest-write-during-store") {
+            if (!AgcDriver::GuestMemory::WriteWatched()) {
+                std::puts("guest write during the store of a cleared surface: no write watching: skipped");
+                return VulkanTestSkipped;
+            }
+            watched.emplace(true, false, 2 * BlockBytes);
+            return RunGuestWriteDuringStore(*device, watched->Data());
         }
         if (argc == 2) {
             const auto mode = std::find_if(KeyWriteModes.begin(), KeyWriteModes.end(), [&](const KeyWriteMode& entry) { return entry.name == argv[1]; });

@@ -2176,9 +2176,12 @@ public:
         return {target.address + first, target.address + std::max(first, last)};
     }
 
-    void NoteStored(const std::vector<bool>& units, std::uint64_t generation) {
+    void NoteStored(const StorageTexture& mirror, const std::vector<bool>& units, std::uint64_t generation) {
+        const auto& stored = mirror.StoredUnits();
+        const bool sameUnits = stored.size() == units.size();
+        const bool whole = std::find(stored.begin(), stored.end(), false) == stored.end();
         for (std::size_t unit = 0; unit < units.size() && unit < unitGeneration.size(); ++unit) {
-            if (units[unit]) unitGeneration[unit] = generation;
+            if (units[unit] && (sameUnits ? stored[unit] : whole)) unitGeneration[unit] = generation;
         }
     }
 
@@ -5164,6 +5167,12 @@ bool stencilWrittenSinceBaseline(const DepthSurface& surface, std::uint64_t begi
     return surface.stencilBaseline.size() == bytes && !GuestMemory::EqualsCommittedUnsynced(begin, surface.stencilBaseline);
 }
 
+std::vector<bool> unitsLeftToGuest(const StorageTexture& mirror) {
+    auto left = mirror.StoredUnits();
+    left.flip();
+    return left;
+}
+
 void storeStaleStencil(DepthSurface& surface) {
     if (!surface.stencilStale || surface.syncing || !surface.StencilMirrorable()) return;
     const auto [begin, end] = staleStencilRange(surface);
@@ -5173,9 +5182,9 @@ void storeStaleStencil(DepthSurface& surface) {
         retireStencil(surface);
         return;
     }
-    static_cast<void>(surface.StoreStencilPlane(stencilResource(surface.target)));
+    const auto mirror = surface.StoreStencilPlane(stencilResource(surface.target));
     forgetStaleStencil(surface);
-    if (!StorageTexture::FlushPending(begin, bytes, nullptr, "stencil plane store")) return;
+    if (!StorageTexture::FlushPending(begin, bytes, nullptr, "stencil plane store") || anyUnit(unitsLeftToGuest(*mirror))) return;
     GuestMemory::CollectWrites(begin, bytes);
     surface.NoteStencilStored(GuestMemory::TrackerGeneration());
 }
@@ -5220,7 +5229,7 @@ void retireStoringStale(DepthSurface& surface) {
     retire(surface);
     if (mirror == nullptr) return;
     const auto [begin, end] = surface.UnitHull(units, planeBytes);
-    if (StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "depth plane store")) surface.NoteStored(units, GuestMemory::TrackerGeneration());
+    if (StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "depth plane store")) surface.NoteStored(*mirror, units, GuestMemory::TrackerGeneration());
 }
 }
 
@@ -6218,15 +6227,17 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
     for (auto& entry : stored) entry.flushed = StorageTexture::FlushPending(entry.begin, static_cast<std::size_t>(entry.end - entry.begin), nullptr, "depth plane store", publish);
     for (auto& entry : storedStencils) entry.flushed = StorageTexture::FlushPending(entry.begin, static_cast<std::size_t>(entry.end - entry.begin), nullptr, "stencil plane store", publish);
     const auto generation = GuestMemory::TrackerGeneration();
+    std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     for (const auto& entry : storedStencils) {
         if (!entry.flushed || std::none_of(surfaces().begin(), surfaces().end(), [&](const auto& candidate) { return candidate.get() == entry.surface; })) continue;
+        if (anyUnit(unitsLeftToGuest(*entry.mirror))) continue;
         GuestMemory::CollectWrites(entry.begin, static_cast<std::size_t>(entry.end - entry.begin));
         entry.surface->NoteStencilStored(GuestMemory::TrackerGeneration());
     }
-    for (const auto& entry : stored) {
+    for (auto& entry : stored) {
         if (!entry.flushed || std::none_of(surfaces().begin(), surfaces().end(), [&](const auto& candidate) { return candidate.get() == entry.surface; })) continue;
-        entry.surface->NoteStored(entry.units, generation);
+        entry.surface->NoteStored(*entry.mirror, entry.units, generation);
         entry.surface->NoteMemory();
     }
     return ranges;
