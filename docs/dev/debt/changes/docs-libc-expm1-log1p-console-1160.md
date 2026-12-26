@@ -1,0 +1,9 @@
+# libc
+
+## change [expm1]
+
+- [expm1](../../../core/libs/prx/libc/src/Math.cpp) (libc) has sampled result-bit differences outside positive overflow; other SDK builds, a title process and unmasked exceptions are unverified. In a PS5 payload process (firmware 11.60, one run) the system `libSceLibcInternal` gave the same bits, `errno` and flags for 23 inputs as this code does with DAZ and FTZ set (MXCSR 0x9fc0); subnormals then give zero. It keeps FreeBSD msun's [`s_expm1.c`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/lib/msun/src/s_expm1.c) outside finite positive overflow, which returns infinity, sets `ERANGE` and adds overflow and inexact in both x87 and MXCSR, as sampled against the bundled PPSA03766 `libc.prx` in all rounding modes, DAZ/FTZ states and with sticky flags. Earlier Windows sampling matched PPSA07923 and PPSA05916 while the FMA-contracted PPSA13934 build differed. Scaling uses `1 + (x - e)`, matching PPSA03766 and PPSA07923 under directed rounding, rather than `1 - (e - x)`.
+
+## change [log1p]
+
+- [log1p](../../../core/libs/prx/libc/src/Math.cpp) (libc) retains sampled result-bit differences in directed rounding outside pole/domain handling; other SDK builds, a title process and unmasked exceptions are unverified. In a PS5 payload process (firmware 11.60, one run) the system `libSceLibcInternal` gave the same bits and `errno` for 27 calls, and the same inexact, invalid and divide-by-zero flags for the 23 that recorded them, as this code does with DAZ and FTZ set (MXCSR 0x9fc0). The computation follows FreeBSD msun's [`s_log1p.c`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/lib/msun/src/s_log1p.c). CPU comparisons with the bundled PPSA03766 `libc.prx` cover four rounding modes, four DAZ/FTZ states and sticky x87/SSE flags: the negative-one pole preserves errno and flags, while the negative domain path, including negative NaNs, sets `EDOM` and invalid in both x87 and MXCSR. Input coverage is sampled.
