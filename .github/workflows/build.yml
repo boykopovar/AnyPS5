@@ -193,7 +193,10 @@ jobs:
               await core.summary.addRaw(
                 `Building main at ${context.sha}: full builds enabled, ` +
                 `macOS relinker ${run.relinker ? 'enabled' : 'skipped'}, ` +
-                `register context tests ${run.registerContext ? 'enabled' : 'skipped'}, write watch tests ${run.writeWatch ? 'enabled' : 'skipped'}`
+                `register context tests ${run.registerContext ? 'enabled' : 'skipped'}, ` +
+                `write watch tests ${run.writeWatch ? 'enabled' : 'skipped'}, ` +
+                `edge watch tests ${run.edgeWatch ? 'enabled' : 'skipped'}, ` +
+                `pipe write tests ${run.pipeWrite ? 'enabled' : 'skipped'}`
               ).write();
               return;
             }
