@@ -1403,6 +1403,36 @@ class ProgressOverloadTests(unittest.TestCase):
         self.assertEqual(group["done_names"], ["One"])
         self.assertEqual(group["todo_names"], ["Four", "Two"])
 
+    def test_inert_helper_overloads_are_classified_independently_of_order(self):
+        definitions = [
+            "static int Pick(Number& value) { return value; }\n",
+            "static int Pick() { return 1; }\n",
+            "static int Pick(Value& value) { return 1; }\n",
+        ]
+        source_tail = (
+            "int APS5_VABI Live(Number& value) { return Pick(value); }\n"
+            "int APS5_VABI Empty() { return Pick(); }\n"
+            "int APS5_VABI EmptyByType(Value& value) { return Pick(value); }\n"
+        )
+        for ordered in (definitions, list(reversed(definitions))):
+            with self.subTest(order=[line.split("(")[0] for line in ordered]):
+                group = self.scan({"Export.cpp": "struct Number {};\nstruct Value {};\n" +
+                                   "".join(ordered) + source_tail})
+                self.assertEqual(group["done_names"], ["Empty", "EmptyByType", "Live"])
+                self.assertEqual(group["todo_names"], [])
+                self.assertEqual(group["inert_names"], ["Empty", "EmptyByType"])
+
+    def test_ambiguous_and_recursive_helper_overloads_stay_live(self):
+        group = self.scan({"Export.cpp":
+            "static int Pick(Number& value) { return value; }\n"
+            "static int Pick(Value& value) { return 1; }\n"
+            "static int First() { return Second(); }\n"
+            "static int Second() { return First(); }\n"
+            "struct Number {};\nstruct Value {};\n"
+            "int APS5_VABI Ambiguous(Unknown& value) { return Pick(value); }\n"
+            "int APS5_VABI Recursive() { return First(); }\n"})
+        self.assertEqual(group["inert_names"], [])
+
     def test_templates_packs_and_bases_stay_conservative(self):
         group = self.scan({"Export.cpp": self.TYPES +
             "struct Derived : Value {};\n"
