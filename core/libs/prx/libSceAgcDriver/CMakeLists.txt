@@ -526,6 +526,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FragmentBarycentricProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FloatProbeTolerance.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Float16ConversionProbe.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ImageViewMinLodProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/AspectFit.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PresentationScaler.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PresentationPass.cpp
@@ -560,6 +561,8 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/MemoryBudget.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PlaceholderImages.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/Recorder.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/LabelDemand.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/QueueSubmitter.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/ParallelCompare.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/ShaderInputState.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/ShaderResources.cpp
@@ -882,6 +885,8 @@ foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
     list(APPEND agcExecutionTestNames "${agcExecutionTestName}")
     if(NOT WIN32 AND (agcExecutionTestName STREQUAL "CommittedReadMapping"
             OR agcExecutionTestName STREQUAL "DepthComparedShared"
+            OR agcExecutionTestName STREQUAL "LabelDemandIdle"
+            OR agcExecutionTestName STREQUAL "LabelDemandTexturePage"
             OR agcExecutionTestName STREQUAL "UploadCacheUnreadablePiece"
             OR agcExecutionTestName STREQUAL "TransferBytesSummary"
             OR agcExecutionTestName STREQUAL "LabelReadTrapStores"))
@@ -1020,6 +1025,10 @@ endforeach()
 option(ANYPS5_REQUIRE_CPU_LEAD_TEST "Register agc_driver_sparse_dma_buf_cpu_lead, which fails instead of skipping when the nonzero-lead dma-buf CPU publish cannot run (bench only)" OFF)
 
 if(BUILD_TESTING)
+    if(MINGW)
+        target_sources(libSceAgcDriver PRIVATE tests/AllocationCounter.cpp)
+        target_link_options(libSceAgcDriver PRIVATE LINKER:--wrap=_Znwy LINKER:--exclude-symbols=__wrap__Znwy)
+    endif()
     file(GLOB agcTestFragments CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/*.cmake)
     list(SORT agcTestFragments)
     foreach(agcTestFragment IN LISTS agcTestFragments)
