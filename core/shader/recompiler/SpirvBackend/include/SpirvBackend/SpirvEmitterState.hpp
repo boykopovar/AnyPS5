@@ -217,6 +217,7 @@ struct SpirvEmitterState {
     bool deviceScopeLdsMemoryBarriers = false;
     bool ldsLockFences = false;
     bool deviceAtomicWorkgroupMemoryBarriers = false;
+    bool coherentLoopLoadBarriers = false;
     bool float16WidenNans = false;
     bool float16NarrowNans = false;
     std::unordered_set<const IrValue*> sharedLaneValues;
@@ -233,7 +234,7 @@ struct SpirvEmitterState {
     std::uint32_t storageBufferCoherentVariable = 0;
     std::uint32_t storageBufferU8Variable = 0;
     std::vector<std::uint32_t> memoryByteOffsets;
-    std::map<std::array<std::uint32_t, 6>, std::uint32_t> formattedBufferFunctions;
+    std::map<std::array<std::uint32_t, 7>, std::uint32_t> formattedBufferFunctions;
     std::map<std::array<std::uint32_t, 6>, std::uint32_t> formattedGpuBufferFunctions;
     struct FaultCheckEntry {
         const IrBlock* block = nullptr;
@@ -294,8 +295,8 @@ struct SpirvEmitterState {
     std::array<std::uint32_t, 8> roundedFmaScaleF64Functions {};
     std::uint32_t integerF64FromF32Function = 0;
     std::uint32_t integerF32FromF64Function = 0;
-    std::array<std::array<std::uint32_t, 2>, 2> bdaDwordReadFunctions {};
-    std::array<std::array<std::uint32_t, 2>, 2> bdaSpanReadFunctions {};
+    std::array<std::array<std::uint32_t, 3>, 2> bdaDwordReadFunctions {};
+    std::array<std::array<std::uint32_t, 3>, 2> bdaSpanReadFunctions {};
     std::unordered_map<const IrValue*, std::pair<std::uint32_t, std::uint32_t>> bdaGroupedLoads;
     struct BdaAnchor {
         std::uint32_t lowRegister = 0;
@@ -397,6 +398,7 @@ struct SpirvEmitterState {
     std::uint32_t f32NanSourceLabel = 0;
     std::unordered_map<std::uint32_t, F32NanSource> f32NanSources;
     const IrBlock* currentBlock = nullptr;
+    std::unordered_map<const IrBlock*, bool> loopBlocks;
     std::uint32_t pixelValidMaskVariable = 0;
     std::vector<std::uint32_t> mergeValueVariables;
     std::vector<std::uint32_t> mergePendingVariables;

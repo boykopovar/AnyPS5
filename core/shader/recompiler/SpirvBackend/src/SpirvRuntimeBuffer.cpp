@@ -520,9 +520,7 @@ std::uint32_t readBuffer(SpirvValueEmitContext& context, const IrValue& instruct
     const auto load = [&](std::uint32_t word) {
         const auto value = state.module.AllocateId();
         const auto pointer = EmitMemoryElementPointer(state, access, word);
-        static const bool atomicLoads = std::getenv("APS5_COHERENT_ATOMIC_LOADS") != nullptr;
-        if (access.memoryAccess != 0u && atomicLoads) state.module.AddFunction(spv::OpAtomicLoad, TypeU32(state), value, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u));
-        else if (access.memoryAccess != 0u) state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer, access.memoryAccess);
+        if (access.memoryAccess != 0u) EmitCoherentLoad(state, value, pointer, access.memoryAccess);
         else state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
         return value;
     };
@@ -1280,7 +1278,8 @@ std::uint32_t formattedCall(SpirvValueEmitContext& context, const IrValue& instr
     const auto valueType = components == 1u ? u32 : TypeU32Composite(state, components);
     const auto resultType = store ? state.module.Type(spv::OpTypeVoid) : valueType;
     const auto element = ResourceForDescriptor(state, DescriptorBindingKind::Buffers, memory.resource);
-    const std::array<std::uint32_t, 6> key{memory.resource, components, store ? 1u : 0u, memory.d16 ? 1u : 0u, memory.coherent ? 1u : 0u, static_cast<std::uint32_t>(memory.kind)};
+    const bool loadBarrier = !store && memory.coherent && CoherentLoadNeedsBarrier(state);
+    const std::array<std::uint32_t, 7> key{memory.resource, components, store ? 1u : 0u, memory.d16 ? 1u : 0u, memory.coherent ? 1u : 0u, static_cast<std::uint32_t>(memory.kind), loadBarrier ? 1u : 0u};
     auto function = state.formattedBufferFunctions.find(key);
     if (function == state.formattedBufferFunctions.end()) {
         const auto id = state.module.AllocateId();

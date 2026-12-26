@@ -445,6 +445,7 @@ struct SpirvTarget {
     bool deviceScopeLdsMemoryBarriers = false;
     bool ldsLockFences = false;
     bool deviceAtomicWorkgroupMemoryBarriers = false;
+    bool coherentLoopLoadBarriers = false;
     bool fragmentBarycentricBuiltins = false;
     bool barycentricBuiltinsReadFragCoord = false;
     bool meshWindowBuffer = false;

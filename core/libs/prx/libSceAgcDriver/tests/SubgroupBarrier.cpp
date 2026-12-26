@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <span>
 #include <stdexcept>
@@ -56,6 +57,10 @@ constexpr std::array<std::uint32_t, 5> LdsHalfStore{0x34040082u, 0xd87c0400u, 0x
 constexpr std::array<std::uint32_t, 5> LdsAtomicAdd{0x34040082u, 0xd8000400u, 0x00000102u, 0xbf8cc07fu, 0xbf810000u};
 constexpr std::array<std::uint32_t, 5> LdsAtomicMax{0x34040082u, 0xd84c0400u, 0x00000102u, 0xbf8cc07fu, 0xbf810000u};
 constexpr std::array<std::uint32_t, 8> BufferAtomicAdd{0x34040082u, 0x7e020281u, 0xe0c85000u, 0x80000102u, 0xbf8c3f70u, 0xe0701000u, 0x80000102u, 0xbf810000u};
+constexpr std::array<std::uint32_t, 7> CoherentBufferLoad{0x34040082u, 0xe0305000u, 0x80000102u, 0xbf8c3f70u, 0xe0701000u, 0x80000102u, 0xbf810000u};
+constexpr std::array<std::uint32_t, 12> CoherentBufferLoadLoop{0x34040082u, 0xbe940384u, 0xe0305000u, 0x80000102u, 0xbf8c3f70u, 0x80948114u, 0xbf078014u, 0xbf85fffau, 0xe0701000u, 0x80000102u, 0xbf810000u, 0xbf9f0000u};
+constexpr std::array<std::uint32_t, 16> CoherentFormatLoadBeforeLoop{0x34040082u, 0xe0005000u, 0x80000302u, 0xbf8c3f70u, 0xbe940384u, 0xe0005000u, 0x80000102u, 0xbf8c3f70u, 0x80948114u, 0xbf078014u, 0xbf85fffau, 0xe0701000u, 0x80000102u, 0xe0701004u, 0x80000302u, 0xbf810000u};
+constexpr std::array<std::uint32_t, 16> CoherentFormatLoadAfterLoop{0x34040082u, 0xbe940384u, 0xe0005000u, 0x80000102u, 0xbf8c3f70u, 0x80948114u, 0xbf078014u, 0xbf85fffau, 0xe0005000u, 0x80000302u, 0xbf8c3f70u, 0xe0701000u, 0x80000102u, 0xe0701004u, 0x80000302u, 0xbf810000u};
 constexpr std::array<std::uint32_t, 8> BufferAtomicFMin{0x34040082u, 0x7e020300u, 0xe0fc5000u, 0x80000102u, 0xbf8c3f70u, 0xe0701000u, 0x80000102u, 0xbf810000u};
 
 struct Barriers {
@@ -72,7 +77,7 @@ struct MemoryBarriers {
     std::uint32_t device = 0;
 };
 
-ShaderRecompiler::RecompileResult recompileProgram(std::span<const std::uint32_t> code, std::uint32_t threads, bool waveLdsMemoryBarriers, bool deviceScopeLdsMemoryBarriers, bool deviceAtomicWorkgroupMemoryBarriers = false, std::span<const std::uint32_t> userData = {}) {
+ShaderRecompiler::RecompileResult recompileProgram(std::span<const std::uint32_t> code, std::uint32_t threads, bool waveLdsMemoryBarriers, bool deviceScopeLdsMemoryBarriers, bool deviceAtomicWorkgroupMemoryBarriers = false, std::span<const std::uint32_t> userData = {}, bool coherentLoopLoadBarriers = false) {
     using namespace ShaderRecompiler;
     const std::array<std::uint32_t, 3> capabilities{spv::CapabilityShader, spv::CapabilityInt64, spv::CapabilityGroupNonUniform};
     const std::array<std::string_view, 1> extensions{"SPV_KHR_storage_buffer_storage_class"};
@@ -93,6 +98,7 @@ ShaderRecompiler::RecompileResult recompileProgram(std::span<const std::uint32_t
     request.target.waveLdsMemoryBarriers = waveLdsMemoryBarriers;
     request.target.deviceScopeLdsMemoryBarriers = deviceScopeLdsMemoryBarriers;
     request.target.deviceAtomicWorkgroupMemoryBarriers = deviceAtomicWorkgroupMemoryBarriers;
+    request.target.coherentLoopLoadBarriers = coherentLoopLoadBarriers;
     request.layout = {0, 0, 0, 128};
     request.useCache = false;
     return Recompile(request);
@@ -200,6 +206,40 @@ void verifyDeviceAtomicMemoryBarrierSemantics() {
     }
 }
 
+void verifyCoherentLoads() {
+    for (const auto& item : Cases) {
+        require(AgcDriver::CoherentLoopLoadBarriersRequired(item.driver) == (item.driver == VK_DRIVER_ID_AMD_PROPRIETARY), "driver " + std::to_string(static_cast<int>(item.driver)) + ": expected barriers before coherent loads in loops only on AMD's proprietary driver");
+    }
+    if (std::getenv("APS5_COHERENT_ATOMIC_LOADS") != nullptr) return;
+    const std::array<std::uint32_t, 4> descriptor{0x1000u, 0u, 256u, 0x31016facu};
+    const auto inspect = [&](std::span<const std::uint32_t> code, bool barriers) {
+        const auto result = recompileProgram(code, 64, false, false, false, descriptor, barriers);
+        const auto& words = result.spirv.Words();
+        const auto constants = constantsOf(words);
+        std::pair<std::uint32_t, std::uint32_t> loads{};
+        bool afterBarrier = false;
+        for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
+            const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
+            require(op != spv::OpAtomicLoad, "a glc buffer load is an atomic load without APS5_COHERENT_ATOMIC_LOADS");
+            if (op == spv::OpLoad && (words[at] >> 16u) > 4u && (words[at + 4] & spv::MemoryAccessVolatileMask) != 0u) ++(afterBarrier ? loads.first : loads.second);
+            afterBarrier = op == spv::OpMemoryBarrier;
+            if (afterBarrier) require(constants.at(words[at + 1]) == spv::ScopeDevice && constants.at(words[at + 2]) == (static_cast<std::uint32_t>(spv::MemorySemanticsAcquireReleaseMask) | static_cast<std::uint32_t>(spv::MemorySemanticsWorkgroupMemoryMask)), "the barrier before a coherent load is not a device-scope acquire-release barrier over workgroup memory");
+        }
+        return loads;
+    };
+    for (const bool barriers : {false, true}) {
+        const auto straight = inspect(CoherentBufferLoad, barriers);
+        require(straight.first == 0u && straight.second != 0u, "a glc buffer load outside a loop has a barrier");
+        const auto loop = inspect(CoherentBufferLoadLoop, barriers);
+        require((loop.first != 0u) == barriers && (loop.second != 0u) == !barriers, barriers ? "a glc buffer load in a loop has no barrier before it" : "a glc buffer load in a loop has a barrier the target does not ask for");
+        const std::array<std::pair<const char*, std::span<const std::uint32_t>>, 2> shared{{{"before", CoherentFormatLoadBeforeLoop}, {"after", CoherentFormatLoadAfterLoop}}};
+        for (const auto& [order, code] : shared) {
+            const auto formatted = inspect(code, barriers);
+            require(formatted.second != 0u && formatted.first == (barriers ? formatted.second : 0u), std::string("glc formatted loads of one buffer in a loop and ") + order + " it: " + std::to_string(formatted.first) + " loads with a barrier and " + std::to_string(formatted.second) + " without");
+        }
+    }
+}
+
 }
 
 int main() {
@@ -209,6 +249,7 @@ int main() {
         verifyEmittedBarriers();
         verifyLdsMemoryBarrierScope();
         verifyDeviceAtomicMemoryBarrierSemantics();
+        verifyCoherentLoads();
         std::puts("subgroup barrier tests passed");
         return 0;
     } catch (const std::exception& error) {

@@ -924,7 +924,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u, 71u, 72u, 73u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 84u, 91u, 93u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u, 71u, 72u, 73u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 84u, 88u, 90u, 91u, 93u, 103u, 105u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1709,6 +1709,53 @@ void VerifyBindlessGcnGuestShaders() {
     }
 }
 
+void VerifyCoherentLoopLoadBarriersOption() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    const bool writesLimits = ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true);
+    constexpr std::size_t limitBytes = 24u * sizeof(std::uint32_t) + sizeof(std::uint64_t);
+    for (const std::optional<bool> gcn : {std::optional<bool>(), std::optional<bool>(false), std::optional<bool>(true)}) {
+        for (const bool heapOptions : {false, true}) {
+            for (const bool limits : {false, true}) {
+                for (const bool barycentrics : {false, true}) for (const bool sharedInt64 : {false, true}) for (const bool coupled : {false, true}) {
+                    ShaderRecompiler::RecompileRequest request{};
+                    request.target.bindlessImages = heapOptions;
+                    if (limits) {
+                        request.target.descriptorLimits.emplace();
+                        request.target.descriptorLimits->missingPlaceholderHeaps = 0x00f0e0d0c0b0a090ull;
+                    }
+                    request.gcnGuestShaders = gcn;
+                    request.target.sharedInt64Atomics = sharedInt64;
+                    request.target.coupledF16F64Denorms = coupled;
+                    request.graphics.emplace();
+                    request.graphics->emulateBarycentrics = barycentrics;
+                    const auto without = DecodeBase64(serializer.Serialize(request));
+                    const bool written = limits && writesLimits;
+                    Require(without[4] == (coupled ? ShaderRecompiler::CoupledDenormsRequestVersion : sharedInt64 ? ShaderRecompiler::SharedInt64AtomicsRequestVersion : written ? 83u : heapOptions ? (gcn.has_value() ? 82u : 74u) : (gcn.has_value() ? 69u : 68u)));
+                    Require(!serializer.Deserialize(EncodeBase64(without)).request.target.coherentLoopLoadBarriers);
+                    request.target.coherentLoopLoadBarriers = true;
+                    const auto encoded = serializer.Serialize(request);
+                    const auto bytes = DecodeBase64(encoded);
+                    const std::size_t tail = barycentrics ? 1u : 0u;
+                    const std::size_t options = 7u + (written ? limitBytes : 0u);
+                    const std::size_t withoutOptions = coupled ? options - 1u : sharedInt64 ? options - 2u : written ? 3u + limitBytes : (gcn.has_value() ? 1u : 0u) + (heapOptions ? 2u : 0u);
+                    Require(bytes[4] == ShaderRecompiler::LoopLoadBarriersRequestVersion && bytes.size() == without.size() + options - withoutOptions);
+                    Require(bytes[bytes.size() - 1u - tail] == 1u && bytes[bytes.size() - 2u - tail] == (coupled ? 1u : 0u) && bytes[bytes.size() - 3u - tail] == (sharedInt64 ? 1u : 0u) && bytes[bytes.size() - options - tail] == (!gcn.has_value() ? 0u : *gcn ? 2u : 1u));
+                    const auto replay = serializer.Deserialize(encoded);
+                    Require(replay.request.target.coherentLoopLoadBarriers && replay.request.gcnGuestShaders == gcn && replay.request.target.bindlessImages == heapOptions && replay.request.target.sharedInt64Atomics == sharedInt64 && replay.request.target.coupledF16F64Denorms == coupled);
+                    Require(replay.request.target.descriptorLimits.has_value() == written && (!written || replay.request.target.descriptorLimits->missingPlaceholderHeaps == 0x00f0e0d0c0b0a090ull));
+                    Require(replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics == barycentrics);
+                    Require(serializer.Serialize(replay.request) == encoded);
+                    auto clear = bytes;
+                    clear[clear.size() - 1u - tail] = 0u;
+                    const auto replayClear = serializer.Deserialize(EncodeBase64(clear));
+                    Require(!replayClear.request.target.coherentLoopLoadBarriers && replayClear.request.gcnGuestShaders == gcn);
+                    Require(DecodeBase64(serializer.Serialize(replayClear.request)) == without);
+                }
+            }
+        }
+    }
+}
+
 void VerifyDescriptorLimits() {
     using namespace ShaderRecompiler;
     const RequestSerializer serializer;
@@ -1781,6 +1828,7 @@ int main() {
     VerifyDescriptorLimits();
     VerifyBindlessGcnGuestShaders();
     VerifyBindlessTargetFlags();
+    VerifyCoherentLoopLoadBarriersOption();
     VerifyGcnGuestShadersOption();
     VerifySplitState();
     VerifySampleContexts();

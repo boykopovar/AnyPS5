@@ -1,0 +1,5 @@
+# shader
+
+## change [Coherent buffer loads]
+
+- [Coherent buffer loads](../../../core/shader/recompiler/SpirvBackend/src/SpirvMemory/SpirvBufferAccess.cpp) (shader recompiler) - a `glc` buffer load is a `Volatile` `OpLoad`, which AMD's proprietary Windows driver ignores: the ISA of a loop that waits for another workgroup's flag loses the load (RX 6750 XT) or the loop (RX 5700 XT, gfx1036). With that driver a load inside a loop follows a device-scope `OpMemoryBarrier` over workgroup memory, which keeps both; over uniform memory it would add an `s_barrier`. Byte and halfword loads through guest addresses get it too; halfwords load byte by byte and can tear. A load outside a loop has no barrier and may still be merged with another. `APS5_COHERENT_ATOMIC_LOADS=1` uses slower atomic loads. Other drivers, AMD's Linux one included, are not measured. Closes when: the [test](../../../core/libs/prx/libSceAgcDriver/tests/execution/CoherentAtomicLoads.cpp) waits correctly with volatile loads on the other drivers, or they get the barrier too.

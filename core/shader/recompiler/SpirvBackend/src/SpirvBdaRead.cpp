@@ -45,6 +45,14 @@ bool BdaCoherent(const SpirvEmitterState& state, const IrValue& inst) {
            (state.requirements.coherentAddresses || state.requirements.coherentBuffers);
 }
 
+enum BdaReadKind : std::uint32_t { BdaReadPlain, BdaReadCoherent, BdaReadCoherentInLoop };
+constexpr std::array<BdaReadKind, 3> BdaReadKinds{BdaReadPlain, BdaReadCoherent, BdaReadCoherentInLoop};
+
+BdaReadKind ReadKind(SpirvEmitterState& state, const IrValue& inst) {
+    if (!BdaCoherent(state, inst)) return BdaReadPlain;
+    return CoherentLoadNeedsBarrier(state) ? BdaReadCoherentInLoop : BdaReadCoherent;
+}
+
 bool BdaCoherentAccesses(const SpirvEmitterState& state) {
     const auto& memory = state.program.Resources().memoryInfo;
     if (std::any_of(memory.begin(), memory.end(), [](const MemoryInfo& info) { return info.coherent; })) return true;
@@ -204,7 +212,8 @@ std::uint32_t DefineBdaSpanLoadFunction(SpirvEmitterState& state, bool coherent)
     return function;
 }
 
-std::uint32_t DefineBdaSpanReadFunction(SpirvEmitterState& state, bool coherent, std::uint32_t loader) {
+std::uint32_t DefineBdaSpanReadFunction(SpirvEmitterState& state, BdaReadKind kind, std::uint32_t loader) {
+    const bool coherent = kind != BdaReadPlain;
     const auto u32 = TypeU32(state);
     const auto u64 = TypeScalarU64(state);
     const auto boolean = TypeBool(state);
@@ -212,9 +221,9 @@ std::uint32_t DefineBdaSpanReadFunction(SpirvEmitterState& state, bool coherent,
     const auto zero = ConstantU32(state, 0u);
     const bool stops = state.bdaStopsInvocations;
     const auto result = BdaSpanReadResultType(state, stops);
-    const auto reader = state.bdaDwordReadFunctions[stops][coherent];
+    const auto reader = state.bdaDwordReadFunctions[stops][kind];
     const auto function = state.module.AllocateId();
-    state.module.AddName(function, std::string("read_bda_span") + (stops ? "_stop" : "") + (coherent ? "_coherent" : ""));
+    state.module.AddName(function, std::string("read_bda_span") + (stops ? "_stop" : "") + (coherent ? "_coherent" : "") + (kind == BdaReadCoherentInLoop ? "_loop" : ""));
     state.module.AddFunction(spv::OpFunction, result, function, state.bdaSpanReadInline ? spv::FunctionControlInlineMask : spv::FunctionControlDontInlineMask, state.module.Type(spv::OpTypeFunction, result, u64, u32, u32, u32));
     const auto address = state.module.AllocateId();
     const auto offset = state.module.AllocateId();
@@ -312,10 +321,11 @@ void DefineBdaDwordReadFunctions(SpirvEmitterState& state) {
     state.bdaFaultMasksWrites = false;
     if (reportsFault) state.bdaStopValue = state.module.Constant(spv::OpConstantComposite, pair, ConstantU32(state, 0u), ConstantU32(state, 1u));
     for (const bool stop : {false, true}) {
-        for (const bool coherent : {false, true}) {
-            if ((stop && !reportsFault) || (coherent && !coherentAccesses)) continue;
+        for (const auto kind : BdaReadKinds) {
+            const bool coherent = kind != BdaReadPlain;
+            if ((stop && !reportsFault) || (coherent && !coherentAccesses) || (kind == BdaReadCoherentInLoop && !state.coherentLoopLoadBarriers)) continue;
             const auto function = state.module.AllocateId();
-            state.module.AddName(function, std::string("read_bda_dword_bytes") + (stop ? "_stop" : "") + (coherent ? "_coherent" : ""));
+            state.module.AddName(function, std::string("read_bda_dword_bytes") + (stop ? "_stop" : "") + (coherent ? "_coherent" : "") + (kind == BdaReadCoherentInLoop ? "_loop" : ""));
             state.module.AddFunction(spv::OpFunction, pair, function, spv::FunctionControlDontInlineMask, type);
             const auto address = state.module.AllocateId();
             const auto instruction = state.module.AllocateId();
@@ -343,6 +353,7 @@ void DefineBdaDwordReadFunctions(SpirvEmitterState& state) {
                 state.module.AddFunction(spv::OpAtomicLoad, u32, atomicValue, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u));
                 state.module.AddFunction(spv::OpBranch, merge);
                 EmitLabel(state, byteLabel);
+                if (kind == BdaReadCoherentInLoop) EmitCoherentLoadBarrier(state);
                 const auto byteValue = EmitBdaBytes(state, address, 4u, instruction, BdaAccessMask(coherent));
                 state.module.AddFunction(spv::OpBranch, byteExit);
                 EmitLabel(state, byteExit);
@@ -351,13 +362,14 @@ void DefineBdaDwordReadFunctions(SpirvEmitterState& state) {
                 value = state.module.AllocateId();
                 state.module.AddFunction(spv::OpPhi, u32, value, atomicValue, atomicLabel, byteValue, byteExit);
             } else {
+                if (kind == BdaReadCoherentInLoop) EmitCoherentLoadBarrier(state);
                 value = EmitBdaBytes(state, address, 4u, instruction, BdaAccessMask(coherent));
             }
             const auto result = state.module.AllocateId();
             state.module.AddFunction(spv::OpCompositeConstruct, pair, result, value, ConstantU32(state, 0u));
             state.module.AddFunction(spv::OpReturnValue, result);
             state.module.AddFunction(spv::OpFunctionEnd);
-            state.bdaDwordReadFunctions[stop][coherent] = function;
+            state.bdaDwordReadFunctions[stop][kind] = function;
         }
     }
     state.bdaStopsInvocations = stops;
@@ -381,9 +393,10 @@ void DefineBdaSpanReadFunctions(SpirvEmitterState& state) {
         if (stop && !reportsFault) continue;
         state.bdaStopsInvocations = stop;
         state.bdaStopValue = stop ? state.module.Constant(spv::OpConstantComposite, BdaSpanReadResultType(state, stop), state.module.Constant(spv::OpConstantComposite, TypeU32Vector(state, 4), zero, zero, zero, zero), ConstantU32(state, 1u)) : 0u;
-        for (const bool coherent : {false, true}) {
-            if (coherent && !coherentAccesses) continue;
-            state.bdaSpanReadFunctions[stop][coherent] = DefineBdaSpanReadFunction(state, coherent, loaders[coherent]);
+        for (const auto kind : BdaReadKinds) {
+            const bool coherent = kind != BdaReadPlain;
+            if ((coherent && !coherentAccesses) || (kind == BdaReadCoherentInLoop && !state.coherentLoopLoadBarriers)) continue;
+            state.bdaSpanReadFunctions[stop][kind] = DefineBdaSpanReadFunction(state, kind, loaders[coherent]);
         }
     }
     state.bdaStopsInvocations = stops;
@@ -662,6 +675,7 @@ std::array<std::uint32_t, 4> EmitAnchoredBdaRead(SpirvEmitterState& state, const
         const auto byteType = state.module.Type(spv::OpTypeInt, 8u, 0u);
         const auto bytePointer = TypePointer(state, spv::StorageClassPhysicalStorageBuffer, byteType);
         auto value = ConstantU32(state, 0u);
+        if (coherent) EmitCoherentLoadBarrier(state);
         for (std::uint32_t byte = 0; byte < bytes; ++byte) {
             const auto element = byte == 0u ? translated : Binary(state, spv::OpIAdd, u64, translated, BdaConstant(state, byte));
             const auto pointer = state.module.AllocateId();
@@ -698,6 +712,7 @@ std::uint32_t EmitBdaRead(SpirvValueEmitContext& ctx, const IrValue& inst, std::
     if (bits == 32u) return EmitBdaDwordReads(ctx, inst, address, 0u, 1u)[0];
     const auto instruction = BdaInstructionPc(state, inst);
     EmitBdaOverflowCheck(state, address, bits / 8u, instruction);
+    if (BdaCoherent(state, inst)) EmitCoherentLoadBarrier(state);
     return EmitBdaBytes(state, address, bits / 8u, instruction, BdaAccessMask(state, inst));
 }
 
@@ -709,6 +724,7 @@ std::uint32_t EmitBdaReadBytes(SpirvValueEmitContext& ctx, const IrValue& inst, 
     const auto overflow = Binary(state, spv::OpUGreaterThan, TypeBool(state), address, Binary(state, spv::OpISub, u64, BdaConstant(state, std::numeric_limits<std::uint64_t>::max()), Unary(state, spv::OpUConvert, u64, bytes)));
     EmitIfCondition(state, overflow, [&] { RecordBdaFault(state, address, bytes, instruction, BdaAbi::FaultReason::Overflow); });
     StopBdaInvocationIf(state, overflow);
+    if (BdaCoherent(state, inst)) EmitCoherentLoadBarrier(state);
     return EmitBdaByteLoop(state, address, bytes, instruction, BdaAccessMask(state, inst));
 }
 
@@ -948,7 +964,7 @@ std::array<std::uint32_t, 4> EmitBdaDwordReads(SpirvValueEmitContext& ctx, const
     std::array<std::uint32_t, 4> addresses{};
     const auto dwordAddress = [&](std::uint32_t dword) { return AddBdaImmediate(ctx, inst, address, static_cast<std::int32_t>(offset + dword * 4u)); };
     const auto readBytes = [&](std::array<std::uint32_t, 4>& into) {
-        const auto function = state.bdaDwordReadFunctions[reportsFault][BdaCoherent(state, inst)];
+        const auto function = state.bdaDwordReadFunctions[reportsFault][ReadKind(state, inst)];
         if (function == 0) ctx.Fail(inst, "BDA dword read function is missing");
         for (std::uint32_t dword = first; dword <= last; ++dword) {
             if (!isUsed(dword)) continue;
@@ -968,7 +984,7 @@ std::array<std::uint32_t, 4> EmitBdaDwordReads(SpirvValueEmitContext& ctx, const
         readBytes(values);
         return values;
     }
-    const auto function = state.bdaSpanReadFunctions[reportsFault][BdaCoherent(state, inst)];
+    const auto function = state.bdaSpanReadFunctions[reportsFault][ReadKind(state, inst)];
     if (function == 0) ctx.Fail(inst, "BDA span read function is missing");
     const auto read = state.module.AllocateId();
     state.module.AddFunction(spv::OpFunctionCall, BdaSpanReadResultType(state, reportsFault), read, function, address, ConstantU32(state, offset), ConstantU32(state, used), instruction);
