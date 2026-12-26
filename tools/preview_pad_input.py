@@ -4,7 +4,7 @@ import stat
 import sys
 from pathlib import Path
 
-from pad_input import MAX_SEQUENCE, button_mask, next_sequence
+from pad_input import MAX_SEQUENCE, button_mask, format_pulse, next_sequence
 
 
 def main(argv=None):
@@ -44,11 +44,11 @@ def main(argv=None):
         sticks = (args.left_stick or [128, 128]) + (args.right_stick or [128, 128])
         if any(not 0 <= value <= 255 for value in sticks):
             parser.error("stick axes must be between 0 and 255")
-    touch = ""
+    touch = None
     if args.touch is not None:
         if any(not 0 <= value <= limit for value, limit in zip(args.touch, (1919, 1079, 127, 1))):
             parser.error("invalid touch coordinates, ID or active flag")
-        touch = " touch(" + ",".join(map(str, args.touch)) + ")"
+        touch = args.touch
     if path is not None:
         try:
             path = path.resolve() if path.is_symlink() else path
@@ -76,7 +76,7 @@ def main(argv=None):
             preview["touch"] = {"x": x, "y": y, "id": contact_id, "active": bool(active)}
         print(json.dumps(preview))
     else:
-        print(" ".join(map(str, [sequence, button, args.hold_ms, *sticks])) + touch)
+        print(format_pulse(sequence, button, args.hold_ms, sticks or None, touch))
     return 0
 
 
