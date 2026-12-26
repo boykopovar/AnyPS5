@@ -49,7 +49,7 @@ Put bundled PRX modules in `sce_module/`, `sce_modules/`, or `prx/` beside the i
 
 - `--sce-module-path` accepts absolute paths and paths relative to the current working directory. Give the parent directory, not the `sce_module` directory itself.
 - Only files directly inside the module directories are processed.
-- Backup copies are skipped with a message, both on the command line and in the online converter. A module counts as a backup when its file name extends the name of another module in the same directory and both have the same SONAME, or, when neither has a SONAME, both export the same module names. Example: a dumper's `libX.prx.esbak` or `libX.prxbak` beside an ELF `libX.prx`.
+- Backup copies are skipped with a message, both on the command line and in the online converter. A module counts as a backup when its file name extends the name of another module in the same directory and both have the same SONAME, or, when neither has a SONAME, both export the same module names. Example: a dumper's `libX.prx.esbak` or `libX.prxbak` beside an ELF `libX.prx`. A single `.esbak` beside a SELF container is relinked under the SELF's name: `X.esbak` stands in for `X`, the output is `X.guest.prx`, and excluding `X.esbak` still keeps it out.
 - `prx/` can exist together with either `sce_module/` or `sce_modules/`.
 - Having both `sce_module/` and `sce_modules/` is an error.
 - Having none of the three is an error, unless you give an explicit `--module-dir`.
