@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_PIPELINEINPUTS_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_PIPELINEINPUTS_HPP
 
+#include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include <array>
 #include <cstddef>
@@ -8,6 +9,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -16,19 +18,30 @@
 
 namespace AgcDriver::Graphics {
 
+class Pipeline;
+struct CompiledShader;
+struct Context;
+struct GraphicsPipelineRecipe;
+struct State;
+
 using PipelineShaderSha256 = std::array<std::uint8_t, 32>;
 using PipelineInputId = std::array<std::uint64_t, 2>;
 using PipelineInputSwitches = std::vector<std::pair<std::string, std::string>>;
+using PipelineInputSpecialization = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
 using PipelineInputTarget = std::vector<std::pair<std::string, std::uint64_t>>;
 
 inline constexpr std::uint32_t PipelineInputsMagic = 0x4e495041u;
-inline constexpr std::uint32_t PipelineInputsFormat = 3u;
+inline constexpr std::uint32_t PipelineInputsFormat = 4u;
+inline constexpr std::uint32_t PipelineInputsMinimumFormat = 3u;
 inline constexpr std::uint32_t PipelineInputsRecordVersion = 1u;
 inline constexpr std::uint32_t PipelineInputsMinimumRecordVersion = 1u;
+
+inline constexpr std::uint32_t PipelineInputsRecipeVersion = PipelineJournalFileFormat;
 
 enum class PipelineInputKind : std::uint32_t {
     Request = 1,
     Compute = 2,
+    Graphics = 3,
     PortableCompute = 16,
     PortableStage = 17,
     PortableGraphics = 18,
@@ -43,6 +56,9 @@ enum class PipelineInputField : std::uint32_t {
     Build = 6,
     RequestId = 7,
     PushConstants = 8,
+    Stages = 9,
+    Recipe = 10,
+    RecipeFormat = 11,
     Target = 12,
     Context = 13,
     ImageViews = 14,
@@ -55,6 +71,31 @@ enum class PipelineInputField : std::uint32_t {
     FixedPushSlots = 38,
     GraphicsStages = 39,
     GraphicsRecipe = 40,
+};
+
+enum class PipelineInputSubstitution : std::uint8_t {
+    None = 0,
+    StandIn = 1,
+    Copied = 2,
+};
+
+enum class PipelineInputGenerator : std::uint32_t {
+    Guest = 0,
+    RectList = 1,
+    BarycentricGeometry = 2,
+    BarycentricTessellation = 3,
+    TessellationCaptureGeometry = 4,
+};
+
+enum class PipelineInputGeneratorParameter : std::uint32_t {
+    GeometryLimits = 0,
+    MaxGeometryInputComponents = 1,
+    MaxGeometryOutputComponents = 2,
+    MaxGeometryOutputVertices = 3,
+    MaxGeometryTotalOutputComponents = 4,
+    MaxFragmentInputComponents = 5,
+    ProvokingVertexLast = 6,
+    Count = 7,
 };
 
 struct PipelineInputImageView {
@@ -81,6 +122,26 @@ struct PipelineInputCompute {
     PipelineInputId request{};
     bool pushConstants = false;
     ShaderRecompiler::PipelineIdentity output;
+};
+
+struct PipelineInputStage {
+    ShaderRecompiler::ShaderStage stage = ShaderRecompiler::ShaderStage::Vertex;
+    PipelineInputGenerator generator = PipelineInputGenerator::Guest;
+    PipelineInputSubstitution substitution = PipelineInputSubstitution::None;
+    std::uint32_t pushConstantOffset = 0;
+    PipelineInputId request{};
+    ShaderRecompiler::PipelineIdentity output;
+    std::vector<std::uint32_t> parameters;
+    PipelineInputSpecialization specialization;
+    [[nodiscard]] bool Generated() const { return generator != PipelineInputGenerator::Guest; }
+    [[nodiscard]] bool Substituted() const { return substitution != PipelineInputSubstitution::None; }
+};
+
+struct PipelineInputGraphics {
+    PipelineInputId id{};
+    std::vector<PipelineInputStage> stages;
+    std::uint32_t recipeFormat = 0;
+    std::vector<std::byte> recipe;
 };
 
 struct PortableComputeInput {
@@ -163,8 +224,6 @@ struct PortableResolveResult {
     [[nodiscard]] bool Ok() const { return status == PortableResolveStatus::Resolved && request.has_value(); }
 };
 
-struct GraphicsPipelineRecipe;
-
 struct PipelineInputsContents {
     bool present = false;
     bool headerValid = false;
@@ -173,6 +232,7 @@ struct PipelineInputsContents {
     std::uint32_t format = 0;
     std::vector<PipelineInputRequest> requests;
     std::vector<PipelineInputCompute> compute;
+    std::vector<PipelineInputGraphics> graphics;
     std::vector<PortableComputeInput> portableCompute;
     std::vector<PortableStageInput> portableStages;
     std::vector<PortableGraphicsRecipe> portableGraphics;
@@ -222,17 +282,29 @@ struct PipelineInputsContents {
 [[nodiscard]] std::string ApplyPipelineInputContext(const PipelineInputTarget& recorded, ShaderRecompiler::GuestContext& context);
 [[nodiscard]] PipelineInputId ComputePipelineInputId(const PipelineInputId& request);
 void SetPipelineInputsReadLimitForTest(std::size_t bytes);
+[[nodiscard]] std::uint64_t PipelineInputsMaxBytes();
+[[nodiscard]] std::filesystem::path PipelineInputsLockPath(const std::filesystem::path& path);
+bool UpgradeLockedPipelineInputs(const std::filesystem::path& path);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputsHeader();
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputRecord(PipelineInputKind kind, std::uint32_t version, std::span<const std::pair<std::uint32_t, std::vector<std::byte>>> fields);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputRequest(const PipelineInputRequest& request);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputCompute(const PipelineInputCompute& compute);
+[[nodiscard]] PipelineInputId GraphicsPipelineInputId(std::span<const PipelineInputStage> stages, std::span<const std::byte> canonicalRecipe);
+[[nodiscard]] std::vector<std::byte> EncodePipelineInputGraphics(const PipelineInputGraphics& graphics);
 [[nodiscard]] PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
-    const std::function<void(const PipelineInputRequest&)>& visitRequest = {});
+    const std::function<void(const PipelineInputRequest&)>& visitRequest = {},
+    const std::function<void(const PipelineInputGraphics&)>& visitGraphics = {});
 
 [[nodiscard]] bool PipelineInputsEnabled();
 [[nodiscard]] std::filesystem::path PipelineInputsPath();
 bool RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
                                 const ShaderRecompiler::RecompileResult& result, const ShaderRecompiler::ResourceCapture* capture);
+[[nodiscard]] std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordGraphicsPipelineStageInput(
+    const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
+    const std::shared_ptr<const ShaderRecompiler::RecompileResult>& result, const ShaderRecompiler::ResourceCapture* capture);
+void RecordGraphicsPipelineInputs(const Context& context, const State& state, const VertexInputLayout& vertexInput,
+                                  const PipelineSetLayouts& layouts, std::span<const CompiledShader> shaders,
+                                  VkImageLayout attachmentLayout, const std::shared_ptr<Pipeline>& pipeline);
 void FlushPipelineInputs();
 
 }

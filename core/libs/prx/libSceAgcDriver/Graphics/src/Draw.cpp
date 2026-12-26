@@ -1,6 +1,9 @@
 #include "prx/libSceAgcDriver/Graphics/include/InlineList.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileSettings.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
@@ -713,6 +716,7 @@ void recordCmaskClear(const Context& context, Recorder& recorder, const HostImpo
     StorageTexture::FlushPending(address, bytes, nullptr, "fast-clear materialization");
     if (AnyShadowedOverlaps(address, bytes)) PublishShadow(address, bytes, PublishScope::Whole, PublishReason::Keys);
     recorder.FlushKeyStoresOverlapping(address, bytes);
+    recorder.FlushStoresOverlapping(address, bytes);
     const auto commands = recorder.Commands(PassBreak::Metadata);
     if (resident != nullptr && !resident->Cached()) recorder.KeepBytes(resident.get(), static_cast<std::size_t>(resident->BudgetBytes()));
     recorder.Keep(resident);
@@ -831,7 +835,7 @@ bool materializeGcnCmaskClear(const Context& context, const ColorTarget& color, 
         return false;
     }
     const char* refusal = nullptr;
-    const bool filled = color.mipCount == 1 && resident != nullptr && clearToTexel(*resident, texel, color.elementBytes, refusal);
+    const bool filled = color.mipCount == 1 && color.arrayLastSlice == 0 && resident != nullptr && clearToTexel(*resident, texel, color.elementBytes, refusal);
     if (!filled) {
         StorageTexture::FlushPending(color.address, color.bytes, nullptr, "fast-clear materialization");
         const ColorTargetLayout surface(color.extent.width, color.extent.height, color.tileMode, color.elementBytes);
@@ -859,7 +863,7 @@ bool materializeCmaskClearOf(const Context& context, const ColorTarget& color, c
         static_cast<void>(readCmask(color, layout, codes));
     }
     auto* recorder = Recorder::Active();
-    if (resident != nullptr && context.detiler != nullptr && recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread()) {
+    if (color.dccAddress == 0 && resident != nullptr && context.detiler != nullptr && recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread()) {
         const auto* import = HostImportFor(context, color.cmaskAddress, bytes);
         const auto view = import != nullptr ? resident->ElementView() : VK_NULL_HANDLE;
         if (view != VK_NULL_HANDLE) {
@@ -874,7 +878,19 @@ bool materializeCmaskClearOf(const Context& context, const ColorTarget& color, c
         proveCmask(color.cmaskAddress, bytes, collected);
         return false;
     }
-    Require(color.dccAddress == 0, "CMASK fast clear of a DCC color target, whose clear belongs in its DCC keys");
+    if (color.dccAddress != 0) {
+        const auto keys = CurrentDccKeys(color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
+        if (IsDccClear(keys) && std::memcmp(clearTexel(color, keys).data(), clearTexel(color, DccKeys::ClearRegister).data(), color.elementBytes) == 0) {
+            const std::vector<std::byte> expanded(bytes, std::byte{0xff});
+            GuestMemory::Write(color.cmaskAddress, expanded, CmaskLayout::Alignment);
+            proveCmask(color.cmaskAddress, bytes, GuestMemory::CollectWrites(color.cmaskAddress, bytes));
+            return false;
+        }
+        const auto tiles = static_cast<std::size_t>(layout.TilesX()) * layout.TilesY();
+        char text[384];
+        std::snprintf(text, sizeof(text), "AGC graphics: CMASK fast clear of the DCC color target 0x%llx (%ux%u, %u-byte elements, tile mode %u, %u samples, %zu of %zu tiles cleared, DCC keys %s, clear words 0x%08x 0x%08x), whose clear belongs in its DCC keys", static_cast<unsigned long long>(color.address), color.extent.width, color.extent.height, color.elementBytes, static_cast<unsigned>(color.tileMode), color.coverageSamples, state == CmaskState::Cleared ? tiles : cleared.size(), tiles, DccKeysName(keys), color.clearWords[0], color.clearWords[1]);
+        throw std::runtime_error(text);
+    }
     const auto texel = clearTexel(color, DccKeys::ClearRegister);
     const char* refusal = nullptr;
     const bool filled = state == CmaskState::Cleared && color.mipCount == 1 && color.arrayLastSlice == 0 && resident != nullptr && clearToTexel(*resident, texel, color.elementBytes, refusal);
@@ -896,8 +912,11 @@ std::uint64_t colorViewBytes(const ColorTarget& color, std::uint64_t layerBytes)
 }
 
 bool materializeCmaskClear(const Context& context, const ColorTarget& color, const std::shared_ptr<StorageTexture>& resident) {
-    if (color.cmaskAddress == 0 || color.arrayLastSlice == 0 || color.samples > 1 || ColorTileModeIsGcn(color.tileMode)) return materializeCmaskClearOf(context, color, resident);
-    const auto sliceBytes = ComputeSurfaceSize(ComputeElementMipLayout(ColorTextureTileMode(color.tileMode), color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, color.mipCount), 1);
+    if (color.cmaskAddress == 0 || color.arrayLastSlice == 0 || color.samples > 1) return materializeCmaskClearOf(context, color, resident);
+    const bool gcn = ColorTileModeIsGcn(color.tileMode);
+    const auto tileMode = ColorTextureTileMode(color.tileMode);
+    const auto cmaskSliceBytes = gcn ? color.cmaskBytes : color.cmaskSliceBytes;
+    const auto sliceBytes = gcn ? color.bytes : ComputeSurfaceSize(ComputeElementMipLayout(tileMode, color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, color.mipCount), 1);
     GuestMemory::CheckRange(reinterpret_cast<const void*>(color.address), sliceBytes * (color.layers - 1u) + color.bytes, 1, true);
     bool filled = false;
     for (std::uint32_t layer = 0; layer < color.layers; ++layer) {
@@ -906,7 +925,9 @@ bool materializeCmaskClear(const Context& context, const ColorTarget& color, con
         one.address += layer * sliceBytes;
         one.arraySlice += layer;
         if (ColorTileModeIsXor(color.tileMode)) one.pipeBankXor ^= ColorSliceXor(color, color.arraySlice + layer);
-        one.cmaskAddress += layer * color.cmaskSliceBytes;
+        if (IsGcnMacroTiled(tileMode)) one.pipeBankXor = GcnLayerBankXor(GcnTiling(tileMode, color.elementBytes), color.arraySlice + layer, color.gcnBaseSwizzle);
+        one.cmaskAddress += layer * cmaskSliceBytes;
+        if (color.dccAddress != 0) one.dccAddress += layer * (color.dccPipeAligned ? DccKeyCount(ColorTextureTileMode(color.tileMode), color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, sliceBytes) : DccKeyBytes(sliceBytes));
         one.cmaskSlice = color.cmaskSlice + layer;
         filled = materializeCmaskClearOf(context, one, resident) || filled;
     }
@@ -1070,6 +1091,8 @@ struct DrawProfile {
     // Draw recipe outcomes (DrawWithRecipe): hits, and misses by DrawRecipeMiss.
     std::uint64_t recipeHits = 0;
     std::array<std::uint64_t, static_cast<std::size_t>(DrawRecipeMiss::Count)> recipeMisses{};
+    std::array<std::uint64_t, DrawRecipeSkipCount> recipeSkips{};
+    std::array<std::uint64_t, DrawRecipeSkipCount> reportedRecipeSkips{};
     // Indirect draws by path (IndirectDrawPath), the GPU-side ones whose records were rewritten
     // with a constant, and the time of the CPU record reads (their syncs).
     std::array<std::uint64_t, IndirectPathCount> indirect{};
@@ -1252,6 +1275,11 @@ void reportDraw(const std::array<double, PhaseCount>& us, const ShaderResources:
     for (std::size_t i = 1; i < profile.recipeMisses.size() && room(); ++i) {
         n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " %s %llu", DrawRecipeMissName(static_cast<DrawRecipeMiss>(i)), static_cast<unsigned long long>(profile.recipeMisses[i]));
     }
+    if (room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "; recipes built %llu, not built because:", static_cast<unsigned long long>(profile.recipeSkips[0] - profile.reportedRecipeSkips[0]));
+    for (std::size_t i = 1; i < DrawRecipeSkipCount && room(); ++i) {
+        const auto count = profile.recipeSkips[i] - profile.reportedRecipeSkips[i];
+        if (count != 0) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " %s %llu", DrawRecipeSkipName(static_cast<DrawRecipeSkip>(i)), static_cast<unsigned long long>(count));
+    }
     AgcDriver::ProfilePrint_nid_no_patch("%s\n", line);
     AgcDriver::ProfilePrint_nid_no_patch("[rescache] draws: %llu hits, %llu misses, %llu invalidated, %llu uncacheable; validation memo %llu hits / %llu misses (which key words the misses differ in: the miss churn line)\n", static_cast<unsigned long long>(profile.cacheHits), static_cast<unsigned long long>(profile.cacheMisses), static_cast<unsigned long long>(profile.cacheInvalidated), static_cast<unsigned long long>(profile.uncacheable), static_cast<unsigned long long>(profile.validateHits), static_cast<unsigned long long>(profile.validateMisses));
     const auto address = AddressDrawReuseCounters();
@@ -1288,6 +1316,7 @@ void reportDraw(const std::array<double, PhaseCount>& us, const ShaderResources:
     profile.validateHits = profile.validateMisses = 0;
     profile.recipeHits = 0;
     profile.recipeMisses.fill(0);
+    profile.reportedRecipeSkips = profile.recipeSkips;
     profile.indirect.fill(0);
     profile.indirectRewritten = 0;
     profile.indirectReadUs = 0;
@@ -1743,6 +1772,29 @@ std::array<std::uint64_t, PassBreakCount> DrawPassBreaks() {
     return stats.passBreaks;
 }
 
+std::array<std::uint64_t, DrawRecipeSkipCount> DrawRecipeSkips() {
+    auto& stats = Profile();
+    std::lock_guard lock(stats.mutex);
+    return stats.recipeSkips;
+}
+
+const char* DrawRecipeSkipName(DrawRecipeSkip skip) {
+    constexpr std::array<const char*, DrawRecipeSkipCount> names{"built", "no output", "stencil replay", "quad list", "proxied target", "disabled", "uncacheable", "waited", "indirect", "not reusable", "reordered samples", "depth anchor", "masked depth", "multisampled"};
+    return names[static_cast<std::size_t>(skip)];
+}
+
+namespace {
+
+void countRecipeSkip(DrawRecipeSkip skip) {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (!profile) return;
+    auto& stats = Profile();
+    std::lock_guard lock(stats.mutex);
+    ++stats.recipeSkips[static_cast<std::size_t>(skip)];
+}
+
+}
+
 std::size_t DrawPhaseTotals(std::span<const char*> names, std::span<double> microseconds, std::uint64_t& draws) {
     const auto phases = std::min<std::size_t>({PhaseCount, names.size(), microseconds.size()});
     auto& profile = Profile();
@@ -1996,7 +2048,7 @@ void KeepDrawInput(Recorder* recorder, std::uint64_t address, const DrawInputCop
 
 const HostImport* InPlaceDrawInput(const Context& context, std::uint64_t address, std::size_t bytes, std::size_t alignment, bool* behindGpuWrite, std::size_t fetched, std::uint64_t reads, std::size_t bindingBytes) {
     auto* recorder = context.recorder;
-    static const bool copyBehindGpuWrite = std::getenv("APS5_NO_BEHIND_INPUTS_IN_PLACE") != nullptr || std::getenv("APS5_NO_DRAW_INPUTS_IN_PLACE") != nullptr;
+    static const bool copyBehindGpuWrite = std::getenv("APS5_NO_BEHIND_INPUTS_IN_PLACE") != nullptr || ResolveDrawInputs(std::getenv("APS5_NO_DRAW_INPUTS_IN_PLACE"), std::getenv("APS5_DRAW_INPUTS_IN_PLACE")).copied;
     const bool small = std::min(fetched, bytes) <= context.memoryPolicy.drawInputsInPlaceBelow && reads <= InPlaceDrawInputMaxReads;
     static const std::size_t largeInput = [] {
         const char* value = std::getenv("APS5_LARGE_INPUT_IN_PLACE_MIB");
@@ -2873,7 +2925,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         fetchOf[i] = fetches.size();
         fetches.push_back({address, address + bytes, stride, attribute.fetchIndex, DecodeVertexFormat(attribute).alignment});
         const auto recordBytes = static_cast<std::uint64_t>(fields[2]) * stride;
-        const auto validBytes = stride != 0 && VertexBufferOutOfBoundsSelect(attribute) != 1u ? std::min(recordBytes, static_cast<std::uint64_t>(bytes)) : static_cast<std::uint64_t>(bytes);
+        const auto validBytes = stride != 0 && VertexBufferOutOfBoundsSelect(attribute) == 0u ? std::min(recordBytes, static_cast<std::uint64_t>(bytes)) : static_cast<std::uint64_t>(bytes);
         fetchValid.push_back(static_cast<std::size_t>(validBytes));
         fetchLimit.push_back(args == nullptr ? std::max<std::uint64_t>(VertexDescriptorEnd(attribute, widened), address + bytes) : address + bytes);
         fetchBindingEnd.push_back(address + bindingBytes);
@@ -3004,20 +3056,23 @@ std::shared_ptr<StorageTexture> refreshResidentTarget(const Context& context, co
     const auto lookupStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto walkedBefore = profile ? GuestMemory::ThreadCollectedBytes() : 0;
     std::shared_ptr<StorageTexture> resident;
-    try {
-        resident = lookup();
-        if (resident != nullptr) {
-            resident->RequireDccKeysWritableForFirstWrite();
-            materializeRegisterClear(context, color, *resident);
+    const auto attempt = [&](const auto& step) {
+        try {
+            step();
+        } catch (const std::exception& error) {
+            resident = nullptr;
+            static AgcDriver::Mutex reportMutex;
+            static std::set<std::uint64_t> reported;
+            std::lock_guard lock(reportMutex);
+            if (reported.insert(color.address).second) std::fprintf(stderr, "[gpu] color target 0x%llx stays non-resident: %s\n", static_cast<unsigned long long>(color.address), error.what());
         }
-    } catch (const std::exception& error) {
-        resident = nullptr;
-        static AgcDriver::Mutex reportMutex;
-        static std::set<std::uint64_t> reported;
-        std::lock_guard lock(reportMutex);
-        if (reported.insert(color.address).second) std::fprintf(stderr, "[gpu] color target 0x%llx stays non-resident: %s\n", static_cast<unsigned long long>(color.address), error.what());
-    }
+    };
+    attempt([&] {
+        resident = lookup();
+        if (resident != nullptr) resident->RequireDccKeysWritableForFirstWrite();
+    });
     if (resident != nullptr) materializeCmaskClear(context, color, resident);
+    if (resident != nullptr) attempt([&] { materializeRegisterClear(context, color, *resident); });
     if (resident != nullptr) materializeMipClear(context, color, resident);
     if (profile) {
         const auto lookupUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - lookupStart).count();
@@ -3506,7 +3561,7 @@ std::shared_ptr<std::shared_ptr<const void>> reserveSpaceKeep(Recorder& recorder
     return slot;
 }
 
-void keepRecordedDraw(Recorder& recorder, const std::shared_ptr<ShaderResources>& resources, const std::shared_ptr<Pipeline>& pipeline, const std::shared_ptr<Framebuffer>& framebuffer, DrawInputs& inputs, std::span<const std::shared_ptr<StorageTexture>> residents, std::span<const std::pair<std::uint32_t, std::uint32_t>> slices, VkRect2D scissor, std::unique_ptr<DeviceBuffer> scratch, std::function<void()> checkRecords, bool listed, bool completion, const DrawOutcome& outcome, std::shared_ptr<ShaderResources::DrawUse> use, std::shared_ptr<const void>* spaceKeep, const ShaderResources::DrawBindings* bindings) {
+void keepRecordedDraw(Recorder& recorder, const std::shared_ptr<ShaderResources>& resources, const std::shared_ptr<Pipeline>& pipeline, const std::shared_ptr<Framebuffer>& framebuffer, DrawInputs& inputs, std::span<const std::shared_ptr<StorageTexture>> residents, std::span<const std::pair<std::uint32_t, std::uint32_t>> slices, VkRect2D scissor, std::unique_ptr<DeviceBuffer> scratch, std::function<void()> checkRecords, bool listed, bool completion, const DrawOutcome& outcome, std::shared_ptr<ShaderResources::DrawUse> use, std::shared_ptr<const void>* spaceKeep, const ShaderResources::DrawBindings* bindings, std::span<const CompiledShader> shaders) {
     std::shared_ptr<DeviceBuffer> scratchOwner(std::move(scratch));
     recorder.ReserveRetention(4 + inputs.vertexBuffers.size() + residents.size() + (scratchOwner != nullptr ? 1u : 0u));
     resources->KeepStorageImageBytes(recorder);
@@ -3527,7 +3582,7 @@ void keepRecordedDraw(Recorder& recorder, const std::shared_ptr<ShaderResources>
     // next serial), or waited for by the caller (any wait releases it at once).
     if (resources->HoldsLease()) CountLeaseOutcome(outcome.waited, outcome.waited ? 0 : recorder.Submissions() + 1, !resources->BdaReadOnly());
     // Every use of a (possibly shared) resources object registers its GPU writes anew.
-    resources->MarkGpuWrites(recorder, bindings);
+    resources->MarkGpuWrites(recorder, bindings, nullptr, shaders);
     if (spaceKeep != nullptr) *spaceKeep = resources->ReleaseSpace();
     // The write-back (fault check, copied buffers) runs when the batch completed; a fault is
     // reported by the recorder ("deferred write-back failed") instead of thrown out of the draw.
@@ -4238,7 +4293,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     }
     recorder->LeaveRenderPassOpen(passKey, drawTiming, fenced, passAccess, std::move(storeProxies), parallelThis);
     timer.phase(PhaseRecord);
-    keepRecordedDraw(*recorder, record.resources, record.pipeline, record.framebuffer, inputs, record.targets, record.targetSlices, state.scissor, std::move(scratch), std::move(checkRecords), record.listed, record.completion, outcome, drawUse, record.spaceKeep != nullptr && *record.spaceKeep != nullptr ? record.spaceKeep->get() : nullptr, drawBindings.get());
+    keepRecordedDraw(*recorder, record.resources, record.pipeline, record.framebuffer, inputs, record.targets, record.targetSlices, state.scissor, std::move(scratch), std::move(checkRecords), record.listed, record.completion, outcome, drawUse, record.spaceKeep != nullptr && *record.spaceKeep != nullptr ? record.spaceKeep->get() : nullptr, drawBindings.get(), shaders);
     timer.phase(PhaseKeep);
     if (heap || !record.staged.empty()) {
         const auto merged = recorder->Commands(PassBreak::Draw);
@@ -4344,6 +4399,7 @@ struct DrawWork {
     DrawWork(const DrawWork&) = delete;
     DrawWork& operator=(const DrawWork&) = delete;
     std::shared_ptr<const DrawRecipe>* recipeOut = nullptr;
+    DrawRecipeSkip recipeRefusal = DrawRecipeSkip::NoOutput;
     const DrawTraceContext* trace = nullptr;
     std::uint64_t shape = 0;
     const PreparedDraw* preparedDraw = nullptr;
@@ -4558,9 +4614,13 @@ AttachmentMemo& attachmentMemo() {
     return HostThreadLocal<AttachmentMemo, AttachmentMemoStorage>();
 }
 
-bool PassAttachmentMemoEnabled() {
-    return !RuntimeSwitches::Set(RuntimeSwitch::NoPassAttachmentMemo) && ShaderResources::EpochProofs();
 }
+
+bool PassAttachmentMemoEnabled() {
+    return !RuntimeSwitches::Set(RuntimeSwitch::NoPassAttachmentMemo) && DrawPipelineEnabled() && ShaderResources::EpochProofs();
+}
+
+namespace {
 
 bool VerifyPassAttachments() {
     static const bool verify = std::getenv("APS5_VERIFY_PASS_ATTACHMENTS") != nullptr;
@@ -5002,6 +5062,10 @@ const char* targetObligation(const Context& context, const State& state, std::sp
 
 bool prepareDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, DrawWork& prepared, const std::function<bool()>& deviceCurrent) {
     auto*& recipeOut = prepared.recipeOut;
+    const auto refuseRecipe = [&](DrawRecipeSkip why) {
+        if (recipeOut != nullptr) prepared.recipeRefusal = why;
+        recipeOut = nullptr;
+    };
     auto& stencilReferences = prepared.stencilReferences;
     for (const auto& shader : shaders) {
         if (shader.program != nullptr && !shader.program->stencilReferences.empty()) {
@@ -5023,9 +5087,9 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         }
         Require(static_cast<std::uint64_t>(draw.firstInstance) + draw.instanceCount <= 0x100000000ull && (draw.indexed || static_cast<std::uint64_t>(draw.firstVertex) + draw.indexCount <= 0x100000000ull), "stencil replay draw indices overflow");
         Require(!state.depth || HasStencil(state.depth->format), "stencil replay requires an eight-bit stencil format");
-        recipeOut = nullptr;
+        refuseRecipe(DrawRecipeSkip::StencilReplay);
     }
-    if (state.quadList || StripPatches(state, shaders)) recipeOut = nullptr;
+    if (state.quadList || StripPatches(state, shaders)) refuseRecipe(DrawRecipeSkip::QuadList);
     if (context.recorder != nullptr) context.recorder->BoundKeptBytes();
     auto& timing = prepared.timing.emplace("Graphics.Draw");
     // APS5_PROFILE_DRAW prints the time of each phase of the draw (microseconds) and the [draws] totals.
@@ -5299,6 +5363,11 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     auto* recorder = prepared.recorder = Recorder::Active();
     bool recordable = recordDraws && recorder != nullptr && dumpLimit == 0 && std::all_of(targets.begin(), targets.end(), [](const TargetBinding& binding) { return binding.resident != nullptr || binding.multisampled; });
     auto& resolved = prepared.resolved;
+    std::vector<std::shared_ptr<void>> attachmentOwners;
+    for (const auto& binding : targets) {
+        if (binding.multisampled) attachmentOwners.push_back(binding.multisampleOwner);
+    }
+    const DrawMultisampleAttachments attachments(attachmentOwners);
     resolved = resolveDrawResources(context, state, draw, shaders, snapshots, indexBytes, recordable, plan, outcome, timer);
     if (profile) resolvedDrawResources.fetch_add(1, std::memory_order_relaxed);
     if (stopAfterResolve.load(std::memory_order_relaxed) != 0) {
@@ -5523,7 +5592,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     // The state is copied only when a mask must change.
     auto& masked = prepared.masked;
     masked = maskedState(state, inputs.fragmentOutputs);
-    if (std::any_of(targets.begin(), targets.end(), [](const TargetBinding& binding) { return binding.proxied || binding.stagedTemporary != nullptr || binding.dump != nullptr; })) recipeOut = nullptr;
+    if (std::any_of(targets.begin(), targets.end(), [](const TargetBinding& binding) { return binding.proxied || binding.stagedTemporary != nullptr || binding.dump != nullptr; })) refuseRecipe(DrawRecipeSkip::ProxiedTarget);
     for (std::size_t index = 0; index < targets.size(); ++index) {
         if (!targets[index].proxied) continue;
         if (!masked.has_value()) masked = state;
@@ -5546,18 +5615,19 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         const auto built = resources->SetLayouts();
         Require(described.layouts.main == built.main && described.layouts.fragment == built.fragment && described.layouts.split == built.split && std::ranges::equal(described.mainKey, built.mainKey) && std::ranges::equal(described.fragmentKey, built.fragmentKey), "set layouts described from the shaders differ from the draw's");
     }
+    const auto attachmentLayout = lean ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     auto& stencilReplay = prepared.stencilReplay;
     for (const auto reference : stencilReferences) {
         auto selected = pipelineState;
         selected.stencilReplayReference = reference;
         selected.stencilFront.reference = reference;
         selected.stencilBack.reference = reference;
-        auto selectedPipeline = stencilReplay.empty() ? CachedPipeline(context, selected, inputs.VertexLayout(), *resources, shaders, lean ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) : stencilReplay.front().second;
+        auto selectedPipeline = stencilReplay.empty() ? CachedPipeline(context, selected, inputs.VertexLayout(), *resources, shaders, attachmentLayout) : stencilReplay.front().second;
         Require(!selectedPipeline->SplitsFaces() && !selectedPipeline->SplitsSecondChannel(), "stencil replay refuses pipeline face or channel splits");
+        if (stencilReplay.empty()) RecordGraphicsPipelineInputs(context, selected, inputs.VertexLayout(), resources->SetLayouts(), shaders, attachmentLayout, selectedPipeline);
         stencilReplay.emplace_back(reference, std::move(selectedPipeline));
     }
     auto& pipeline = prepared.pipeline;
-    const auto attachmentLayout = lean ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     if (!stencilReplay.empty()) {
         pipeline = stencilReplay.front().second;
     } else {
@@ -5578,6 +5648,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             }
         }
         if (!repeated && pipeline == nullptr) pipeline = CachedPipeline(context, pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout, nullptr, &storeHash);
+        RecordGraphicsPipelineInputs(context, pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout, pipeline);
         if (memoized) rememberShape(context, prepared.shape, targets, repeated ? nullptr : &pipeline, storeHash, inputs.VertexLayout(), layouts, shaders, attachmentLayout, inputs.fragmentOutputs);
     }
     // Resident targets' views are stable while their storage image lives, so the framebuffer is
@@ -5707,8 +5778,18 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
         // only a template the resource cache serves under this content key (reusable: no lease,
         // no copied writes, every direct region import- or mirror-served) of a direct draw, so a
         // hit's proof is the template's ProveCurrent and nothing needs completion work.
-        if (recipeOut != nullptr && DrawRecipes() && cacheable && contentKey != nullptr && !outcome.waited && args == nullptr && resources->Reusable() && !resources->SpaceReuse() && !pipeline->ReordersSamples() && state.depthAnchorSamples == 0 && !prepared.maskedDepth &&
-            (!multisampled || std::ranges::all_of(targets, &TargetBinding::multisampled))) {
+        const auto recipeSkip = recipeOut == nullptr ? prepared.recipeRefusal :
+            !DrawRecipes() ? DrawRecipeSkip::Disabled :
+            !cacheable || contentKey == nullptr ? DrawRecipeSkip::Uncacheable :
+            outcome.waited ? DrawRecipeSkip::Waited :
+            args != nullptr ? DrawRecipeSkip::Indirect :
+            !resources->Reusable() || resources->SpaceReuse() ? DrawRecipeSkip::NotReusable :
+            pipeline->ReordersSamples() ? DrawRecipeSkip::ReorderedSamples :
+            state.depthAnchorSamples != 0 ? DrawRecipeSkip::DepthAnchor :
+            prepared.maskedDepth ? DrawRecipeSkip::MaskedDepth :
+            multisampled && !std::ranges::all_of(targets, &TargetBinding::multisampled) ? DrawRecipeSkip::Multisampled : DrawRecipeSkip::Built;
+        countRecipeSkip(recipeSkip);
+        if (recipeSkip == DrawRecipeSkip::Built) {
             auto recipe = std::make_shared<DrawRecipe>();
             recipe->device = context.device;
             recipe->templateRef = resources;
@@ -5723,6 +5804,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
             recipe->targetViews = targetViews;
             recipe->passKey = DrawRenderPassKey(context, state, targetViews);
             recipe->vertexInput = inputs.VertexLayout();
+            recipe->attachmentLayout = lean ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             recipe->pushStages = PushConstantStages(shaders);
             if (recipe->pushStages != 0) {
                 recipe->pushBytes = AssemblePushConstants(shaders);
@@ -5801,10 +5883,12 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     VkBuffer argumentBuffer = VK_NULL_HANDLE;
     VkDeviceSize argumentOffset = 0;
     bool rewritten = false;
+    if (recorded) recorder->NoteGraphicsWrites();
     VkMemoryBarrier upload{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    upload.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+    upload.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | (recorded ? VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT : VkAccessFlags{0});
     upload.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | inputs.shaderStages, 0, 1, &upload, 0, nullptr, 0, nullptr);
+    const VkPipelineStageFlags uploadSrcStage = VK_PIPELINE_STAGE_HOST_BIT | (recorded ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VkPipelineStageFlags{0});
+    context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, uploadSrcStage, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | inputs.shaderStages, 0, 1, &upload, 0, nullptr, 0, nullptr);
     countBarrier();
     if (heap) {
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -5978,7 +6062,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     APS5_LOG_CHARS_OUT_DEBUG("SubmitAndWait");
     timer.phase(PhaseRecord);
     if (recorded) {
-        keepRecordedDraw(*recorder, resources, pipeline, framebuffer, inputs, owners, slices.Span(), state.scissor, std::move(scratch), std::move(checkRecords), listed, completion, outcome, drawUse, prepared.spaceKeep != nullptr ? prepared.spaceKeep.get() : nullptr, nullptr);
+        keepRecordedDraw(*recorder, resources, pipeline, framebuffer, inputs, owners, slices.Span(), state.scissor, std::move(scratch), std::move(checkRecords), listed, completion, outcome, drawUse, prepared.spaceKeep != nullptr ? prepared.spaceKeep.get() : nullptr, nullptr, shaders);
         timer.phase(PhaseKeep);
         if (outcome.waited) {
             // The wait the dispatch path makes for such work (source 3, "address-based"): the
@@ -6098,10 +6182,7 @@ void drawTessellationGeometry(const Context& context, const State& state, const 
     header[ShaderRecompiler::MeshCapturedCapacityDword] = capacity;
     std::memcpy(capture->header->Bytes().data(), header.data(), sizeof(header));
     capture->items = std::make_shared<Buffer>(context, static_cast<std::size_t>(capacity) * 3u * CapturedItemDwords(geometry, shaders) * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    auto tessellated = state;
-    tessellated.stages.path = ShaderPath::Tessellation;
-    tessellated.stages.tessellationGeometry.reset();
-    tessellated.rasterizerDiscard = true;
+    auto tessellated = TessellationCapturePass(state);
     tessellated.tessellationCapture = capture;
     Draw(context, tessellated, draw, first, snapshots, nullptr, trace);
     auto meshed = state;
@@ -6198,7 +6279,9 @@ DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParam
                         prepared.masked->color = window.color;
                     }
                     const auto& pipelineState = prepared.masked.has_value() ? *prepared.masked : window;
-                    prepared.pipeline = CachedPipeline(context, pipelineState, prepared.inputs.VertexLayout(), prepared.resolved.resources->SetLayouts(), shaders, VK_IMAGE_LAYOUT_GENERAL);
+                    const auto layouts = prepared.resolved.resources->SetLayouts();
+                    prepared.pipeline = CachedPipeline(context, pipelineState, prepared.inputs.VertexLayout(), layouts, shaders, VK_IMAGE_LAYOUT_GENERAL);
+                    RecordGraphicsPipelineInputs(context, pipelineState, prepared.inputs.VertexLayout(), layouts, shaders, VK_IMAGE_LAYOUT_GENERAL, prepared.pipeline);
                     prepared.framebuffer = prepared.pipeline->AcquireFramebuffer(prepared.targetViews, prepared.framebufferOwners, window.renderExtent, window.renderLayers);
                     recordDrawWork(context, window, draw, shaders, prepared);
                     base += window.renderLayers;
@@ -6417,6 +6500,8 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     // same objects), so AcquireFramebuffer only runs when the list evicted it.
     auto pipeline = recipe.pipeline.lock();
     if (pipeline == nullptr) return miss(DrawRecipeMiss::ObjectsGone);
+    RecordGraphicsPipelineInputs(context, recipe.masked ? *recipe.masked : state, recipe.vertexInput,
+                                 resources->SetLayouts(), shaders, recipe.attachmentLayout, pipeline);
     if (recipe.hasDepth && writesDepthTarget(state)) {
         const auto unwrittenRendered = NoteDepthSurfaceWrite(context, *state.depth);
         if (state.rasterizerDiscard && unwrittenRendered) NoteDepthSurfaceRendered(context, *state.depth, *unwrittenRendered);
@@ -6500,10 +6585,13 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
         Require(pass.source.has_value() && pass.targets.size() == 1, "CB resolve without its source and destination");
         const auto& destination = pass.targets.front();
         Require(!ColorTileModeIsLinear(destination.tileMode) && context.detiler != nullptr, "CB resolve into a target without a resident image is not implemented");
-        const auto resident = CachedStorageSurface(context, SurfaceForTarget(destination));
+        auto surface = SurfaceForTarget(destination);
+        if (destination.arrayLastSlice != 0 && ColorTileModeIsXor(destination.tileMode)) surface.pipeBankXor ^= ColorSliceXor(destination, destination.arraySlice);
+        const auto resident = CachedStorageSurface(context, surface);
         Require(resident->Attachable(), "storage format cannot be a color attachment");
         resident->RequireDccKeysWritableForFirstWrite();
-        ResolveMultisampleTarget(context, *pass.source, *resident, destination.format, destination.mip);
+        PrepareMultisampleTargetForDraw_nid_no_patch(context, *pass.source);
+        ResolveMultisampleTarget(context, *pass.source, *resident, destination.format, destination.mip, destination.depthSlice);
         return;
     }
     if (pass.mode == ColorMetadataPass::Mode::FmaskDecompress) {
@@ -6522,7 +6610,7 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
         }
         ClaimMultisampleTargetMemory(color.MemoryAddress(), colorViewBytes(color, color.bytes));
         if (color.cmaskAddress != 0) {
-            const auto resident = color.arrayLastSlice != 0 && !ColorTileModeIsGcn(color.tileMode) ? nullptr : metadataPassResident(context, color);
+            const auto resident = color.arrayLastSlice != 0 ? nullptr : metadataPassResident(context, color);
             if (materializeCmaskClear(context, color, resident) && resident != nullptr) resident->MarkDirty();
         }
         if (color.dccAddress == 0) continue;
