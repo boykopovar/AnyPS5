@@ -730,6 +730,12 @@ if(BUILD_TESTING)
         set_tests_properties(guest_aio_completion_writes PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
+    add_test(NAME guest_aio_errno COMMAND guest_aio_tests errno)
+    set_tests_properties(guest_aio_errno PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_aio_errno PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
     add_test_executable(guest_aio_registry_tests
             ${LIBS_INCLUDE_DIR}/tests/GuestAioRegistry.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/Aio/src/Aio.cpp)
