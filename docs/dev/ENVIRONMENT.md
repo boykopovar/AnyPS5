@@ -849,7 +849,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 | `APS5_WRITE_EVIDENCE_SAMPLE` | integer | `core/libs/prx/libSceAgcDriver/Execution/src/Driver/Memory/WriteEvidence.cpp` | 16 | reads one in this many pending writes to sample them |
 | `APS5_WRITE_WATCH_IMPORTS` | string | `core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp` | probe | how host imports are write-tracked, not on Windows: `probe`, `watch` or `unwatch`; any other value throws |
 | `APS5_WRITTEN_SHADOW_MAX_KIB` | integer | `core/libs/prx/libSceAgcDriver/Graphics/include/MemoryPolicy.hpp` | 2048 (8192 on a discrete GPU) | upper bound in KiB of the written staging window; a set value is used as given on both device types; on a discrete GPU an element above it that no dispatch sweeps, of 64 KiB up to `APS5_RESIDENT_WRITTEN_MAX_KIB`, is still staged as a resident range |
-| `APS5_WRITTEN_SHADOW_MIN_KIB` | integer | `core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp` | 16 | lower bound in KiB of the written staging window |
+| `APS5_WRITTEN_SHADOW_MIN_KIB` | integer | `core/libs/prx/libSceAgcDriver/Graphics/include/MemoryPolicy.hpp` | 16 (1 on a discrete GPU) | lower bound in KiB of the written staging window; a set value is used as given on both device types, and 0 removes only this lower bound: the upper bound and the other staging conditions still apply |
 
 ### libSceAjm.native
 

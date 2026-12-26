@@ -447,6 +447,12 @@ if(BUILD_TESTING)
         set_tests_properties(agc_resident_only_staging agc_resident_only_staging_refused agc_resident_only_staging_small agc_resident_only_staging_snapshot agc_resident_only_staging_pass PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_written_staging_minimum COMMAND agc_driver_recorder_tests --written-staging-minimum-only)
+    set_tests_properties(agc_written_staging_minimum PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(agc_written_staging_minimum PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_bda_staging_bound COMMAND agc_driver_recorder_tests --bda-staging-bound-only)
     set_tests_properties(agc_bda_staging_bound PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
     if(WIN32)

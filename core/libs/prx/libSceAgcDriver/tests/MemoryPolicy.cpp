@@ -117,6 +117,7 @@ MemoryPolicy Expected(MemoryDeviceClass deviceClass, bool inPlace, std::size_t b
     policy.drawInputsInPlace = inPlace;
     policy.drawInputsInPlaceBelow = below;
     policy.readTrapsOverHostPointerImports = readTraps;
+    policy.writtenShadowMin = stridedSwept ? KiB : 16 * KiB;
     policy.writtenShadowMax = writtenMax;
     policy.sweptShadowMax = sweptMax;
     policy.stridedWritesSwept = stridedSwept;
@@ -151,6 +152,7 @@ void Check(const char* name, const MemoryPolicy& got, const MemoryPolicy& want) 
     mismatch("drawInputsInPlace", got.drawInputsInPlace, want.drawInputsInPlace);
     mismatch("drawInputsInPlaceBelow", got.drawInputsInPlaceBelow, want.drawInputsInPlaceBelow);
     mismatch("readTrapsOverHostPointerImports", got.readTrapsOverHostPointerImports, want.readTrapsOverHostPointerImports);
+    mismatch("writtenShadowMin", got.writtenShadowMin, want.writtenShadowMin);
     mismatch("writtenShadowMax", got.writtenShadowMax, want.writtenShadowMax);
     mismatch("sweptShadowMax", got.sweptShadowMax, want.sweptShadowMax);
     mismatch("stridedWritesSwept", got.stridedWritesSwept, want.stridedWritesSwept);
@@ -265,6 +267,17 @@ void WrittenShadowOverrides() {
     Check("APS5_WRITTEN_SHADOW_MAX_KIB=512 on lavapipe without imports", ChooseWith(lavapipe, small), Expected(MemoryDeviceClass::Other, true, 0, false, 512 * KiB, 16 * MiB, false, false, false));
     Check("APS5_WRITTEN_SHADOW_MAX_KIB=0 on NVIDIA", ChooseWith(nvidia, zero), DiscreteDecisions(MemoryDeviceClass::NvidiaWindows, false, 1024, true));
     Check("APS5_WRITTEN_SHADOW_MAX_KIB=0 on an APU", ChooseWith(amdApu, zero), IntegratedDecisions(true, 0, false, true));
+    const std::pair<const char*, const char*> minimum[]{{"APS5_WRITTEN_SHADOW_MIN_KIB", "16"}};
+    const std::pair<const char*, const char*> lowMinimum[]{{"APS5_WRITTEN_SHADOW_MIN_KIB", "4"}};
+    const std::pair<const char*, const char*> noMinimum[]{{"APS5_WRITTEN_SHADOW_MIN_KIB", "0"}};
+    auto want = DiscreteDecisions(MemoryDeviceClass::NvidiaWindows, false, 1024, true);
+    want.writtenShadowMin = 16 * KiB;
+    Check("APS5_WRITTEN_SHADOW_MIN_KIB=16 on NVIDIA", ChooseWith(nvidia, minimum), want);
+    want.writtenShadowMin = 0;
+    Check("APS5_WRITTEN_SHADOW_MIN_KIB=0 on NVIDIA", ChooseWith(nvidia, noMinimum), want);
+    want = IntegratedDecisions(true, 0, false, true);
+    want.writtenShadowMin = 4 * KiB;
+    Check("APS5_WRITTEN_SHADOW_MIN_KIB=4 on an APU", ChooseWith(amdApu, lowMinimum), want);
 }
 
 void ClassificationEdges() {
