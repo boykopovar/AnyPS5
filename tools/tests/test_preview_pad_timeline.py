@@ -57,6 +57,42 @@ class TimelinePreviewTests(unittest.TestCase):
         ]}
         self.assertEqual(preview_pad_timeline.preview(touching)["idle_intervals"], [])
 
+    def test_poll_interval_flags_short_holds_and_repeat_boundary_gaps_only(self):
+        document = {"version": 1, "events": [
+            {"at_ms": 0, "hold_ms": 10, "buttons": ["cross"]},
+            {"at_ms": 100, "hold_ms": 100, "buttons": ["release"]},
+            {"at_ms": 300, "hold_ms": 16, "buttons": ["r1"]},
+        ]}
+        result = preview_pad_timeline.preview(document, repeat=2, gap_ms=5, poll_interval_ms=16)
+        self.assertEqual(result["sampling_warnings"], [
+            {"kind": "hold", "event_index": 0, "start_ms": 0, "duration_ms": 10},
+            {"kind": "idle", "start_ms": 316, "duration_ms": 5},
+            {"kind": "hold", "event_index": 3, "start_ms": 321, "duration_ms": 10},
+        ])
+        self.assertEqual(result["poll_interval_ms"], 16)
+        with tempfile.TemporaryDirectory() as directory:
+            timeline = Path(directory) / "timeline.json"
+            timeline.write_text(json.dumps(document), encoding="utf-8")
+            cli = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), "--repeat", "2",
+                                  "--gap-ms", "5", "--poll-interval-ms", "16", "--json"],
+                                 capture_output=True, text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            self.assertEqual(json.loads(cli.stdout), result)
+            text = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), "--repeat", "2",
+                                   "--gap-ms", "5", "--poll-interval-ms", "16"],
+                                  capture_output=True, text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(text.returncode, 0, text.stderr)
+            self.assertIn("State-only polling every 16 ms may miss these short intervals:", text.stdout)
+            self.assertIn("event 0 at 0 ms: 10 ms hold", text.stdout)
+            self.assertIn("idle [316, 321) ms: 5 ms", text.stdout)
+            for interval in ("0", "-1"):
+                invalid = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline),
+                                          "--poll-interval-ms", interval], capture_output=True, text=True,
+                                         encoding="utf-8", timeout=5)
+                self.assertEqual(invalid.returncode, 2)
+                self.assertEqual(invalid.stdout, "")
+                self.assertIn("positive integer", invalid.stderr)
+
     def test_start_delay_offsets_preview_once_and_preserves_repeat_period(self):
         result = preview_pad_timeline.preview(DOCUMENT, repeat=2, gap_ms=20, start_delay_ms=500)
         self.assertEqual([event["at_ms"] for event in result["events"]], [510, 550, 590, 630])
