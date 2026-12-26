@@ -238,6 +238,33 @@ class DiffTests(unittest.TestCase):
         for row in result["slices"]:
             self.assertAlmostEqual(row["delta_ms_per_frame"], 0.0)
 
+    def test_diff_rejects_discontinuous_numbered_frames(self):
+        good = write_trace(self.tmp.name, "good.json.gz", events(5000))
+        for number in (602, 600, 599):
+            items = events(10000)
+            items[-1].update(ts=40000, args={"present": number})
+            bad = write_trace(self.tmp.name, "bad.json.gz", items)
+            for window in (None, (0, 1)):
+                for a, b in ((good, bad), (bad, good)):
+                    with self.subTest(number=number, window=window, a=a):
+                        with self.assertRaisesRegex(trace_diff.FrameWindowError, "consecutive present") as error:
+                            trace_diff.compare(a, b, a_frames=window, b_frames=window)
+                        self.assertIn(str(bad), str(error.exception))
+
+        items = events(5000)
+        items.extend([dict(items[-1], ts=40000, args={"present": 603}),
+                      {"name": "present window end", "ph": "i", "ts": 60000, "pid": 7, "tid": 2, "s": "g"}])
+        gap = write_trace(self.tmp.name, "gap.json.gz", items)
+        result = trace_diff.compare(gap, gap, a_frames=(0, 1), b_frames=(2, 1))
+        self.assertEqual(result["frames"], {"a": 1, "b": 1})
+        with self.assertRaisesRegex(trace_diff.FrameWindowError, "consecutive present"):
+            trace_diff.compare(good, gap, b_frames=(1, 1))
+
+        unnumbered = events(5000)
+        for marker in unnumbered[-2:]:
+            del marker["args"]
+        self.assertEqual(self.diff(events(5000), unnumbered)["frames"], {"a": 1, "b": 1})
+
     def test_unwindowed_capture_rejects_duplicate_present_timestamps(self):
         items = events(6000)
         a = write_trace(self.tmp.name, "a.json.gz", items)

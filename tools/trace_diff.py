@@ -22,7 +22,16 @@ class FrameWindowError(ValueError):
     pass
 
 
+def validate_present_sequence(presents, path):
+    for (_, left), (_, right) in zip(presents, presents[1:]):
+        if type(left) is int and type(right) is int and right != left + 1:
+            raise FrameWindowError(f"{path}: compared frames need consecutive present numbers, got {left} then {right}")
+
+
 def select_scene_presents(trace, path, window):
+    if window is None:
+        validate_present_sequence(trace.presents, path)
+        return None
     start, count = window
     if start < 0 or count <= 0:
         raise FrameWindowError(f"{path}: a frame window needs a nonnegative start and a positive count")
@@ -31,6 +40,7 @@ def select_scene_presents(trace, path, window):
     available = max(0, len(bounds) - 1)
     if end > available:
         raise FrameWindowError(f"{path}: frame window {start}:{count} exceeds the complete frame count of {available}")
+    validate_present_sequence(trace.presents[start:end + 1], path)
     trace.presents = trace.presents[start:end]
     trace.window_end = bounds[end]
     return {"start": start, "count": count, "start_ms": bounds[start] / 1000, "end_ms": bounds[end] / 1000}
@@ -41,7 +51,7 @@ def digest_capture(path, window):
         trace = trace_digest.load_trace(path, include_batches=False)
     except (EOFError, gzip.BadGzipFile, zlib.error) as error:
         raise ValueError(f"{path}: {error}") from error
-    selected = select_scene_presents(trace, path, window) if window is not None else None
+    selected = select_scene_presents(trace, path, window)
     bounds = trace.frame_boundaries()
     if any(left >= right for left, right in zip(bounds, bounds[1:])):
         raise FrameWindowError(f"{path}: compared frames need strictly increasing present timestamps")
