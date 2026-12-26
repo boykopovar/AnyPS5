@@ -21,7 +21,7 @@ void Driver::prebuildSkippedPipeline(const std::shared_ptr<VulkanDevice>& localD
     if (!enabled || SessionBudget().Admit(Graphics::DescribedPipelineIdentity(*result), result->spirv.size() * sizeof(std::uint32_t)) != SkippedPrebuildBudget::Admission::Admitted) return;
     SubmitIdleComputePrebuild([localDevice, result, address] {
         try {
-            if (localDevice->ComputePipelineAhead(*result) == VulkanDevice::PipelineAhead::Start) localDevice->PrebuildComputePipeline(*result, address);
+            if (localDevice->ComputePipelineAhead(*result, VulkanDevice::AheadDemand::Speculative) == VulkanDevice::PipelineAhead::Start) localDevice->PrebuildComputePipeline(*result, address);
         } catch (...) {
         }
     });
