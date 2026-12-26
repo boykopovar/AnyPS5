@@ -228,31 +228,35 @@ def source_date_epoch():
 
 def write_header_archives(entries, staging, names, epoch):
     with zipfile.ZipFile(staging / names[0], "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9, strict_timestamps=False) as archive:
-        for source, destination in entries:
+        for source, destination, content in entries:
             if epoch is None:
-                archive.write(source, destination)
+                info = zipfile.ZipInfo.from_file(source, destination)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                archive.writestr(info, content, compresslevel=9)
             else:
                 timestamp = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc) + datetime.timedelta(seconds=max(epoch, 315532800))
                 info = zipfile.ZipInfo(destination, timestamp.timetuple()[:6])
                 info.create_system = 3
                 info.external_attr = (stat.S_IFREG | 0o644) << 16
-                archive.writestr(info, source.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+                archive.writestr(info, content, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
     if epoch is None:
         with tarfile.open(staging / names[1], "w:gz", dereference=True) as archive:
-            for source, destination in entries:
-                archive.add(source, destination)
+            for source, destination, content in entries:
+                info = archive.gettarinfo(source, arcname=destination)
+                with io.BytesIO(content) as stream:
+                    archive.addfile(info, stream)
     else:
         with (staging / names[1]).open("wb") as target, gzip.GzipFile(filename="", mode="wb", fileobj=target, mtime=epoch, compresslevel=9) as compressed:
             with tarfile.open(mode="w", fileobj=compressed, dereference=True) as archive:
-                for source, destination in entries:
+                for source, destination, content in entries:
                     info = archive.gettarinfo(source, arcname=destination)
                     info.uid = info.gid = 0
                     info.uname = info.gname = ""
                     info.mode = 0o644
                     info.mtime = epoch
                     info.pax_headers = {}
-                    with source.open("rb") as content:
-                        archive.addfile(info, content)
+                    with io.BytesIO(content) as stream:
+                        archive.addfile(info, stream)
 
 
 def write_stdout(text):
@@ -292,6 +296,7 @@ def package(root, output, version):
         raise RuntimeError("Missing project license")
     entries = [(path, "include/anyps5/" + path.relative_to(libs).as_posix()) for path in headers]
     entries.append((license_file, "LICENSE"))
+    entries = [(source, destination, source.read_bytes()) for source, destination in entries]
     names = [f"prx-headers-{version}.zip", f"prx-headers-{version}.tar.gz"]
     for name in names:
         path = output / name
