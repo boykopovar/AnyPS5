@@ -1722,6 +1722,7 @@ void RunParallel(std::size_t count, const std::function<void(std::size_t)>& work
     const auto helpers = std::min<std::size_t>(count, std::max(1u, std::thread::hardware_concurrency() / 2u)) - (count != 0 ? 1u : 0u);
 #ifdef _WIN32
     std::vector<HANDLE> threads;
+    threads.reserve(helpers);
     for (std::size_t index = 0; index < helpers; ++index) {
         const auto thread = _beginthreadex(nullptr, static_cast<unsigned>(ParallelStackBytes), &RunParallelWindowsWorker, &run, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
         if (thread != 0) threads.push_back(reinterpret_cast<HANDLE>(thread));
@@ -1733,6 +1734,7 @@ void RunParallel(std::size_t count, const std::function<void(std::size_t)>& work
     }
 #else
     std::vector<pthread_t> threads;
+    threads.reserve(helpers);
     pthread_attr_t attributes;
     pthread_attr_init(&attributes);
     pthread_attr_setstacksize(&attributes, ParallelStackBytes);
@@ -1819,7 +1821,10 @@ void ForEachSplitTableCallPart(std::size_t count, const std::function<void(std::
     }();
     if (parallel) {
         const HostStall::Scope stall;
-        RunParallel(count, work);
+        RunParallel(count, [&](std::size_t index) {
+            const CompileMemory::Batch batch;
+            work(index);
+        });
         return;
     }
     for (std::size_t index = 0; index < count; ++index) work(index);
