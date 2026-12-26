@@ -229,6 +229,10 @@ struct ShaderPixelInputInfo {
         return quadPixelMask != 0xf || QuadSampleMaskPartial();
     }
 
+    [[nodiscard]] bool RuntimeQuadPixelMask() const {
+        return quadPixelMask != 0xf && !QuadSampleMaskPartial();
+    }
+
     [[nodiscard]] bool InputIsDefault(std::uint32_t input) const {
         return input < inputNum && input < 32u && (interpolatorSettings[input] & 0x420u) == 0x20u;
     }

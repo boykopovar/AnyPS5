@@ -2344,8 +2344,13 @@ void EmitProgram(SpirvEmitterState& state) {
     if (state.program.Resources().stage == IrShaderStage::Pixel && state.inputInfo.pixel != nullptr && state.inputInfo.pixel->QuadMasked()) {
         const auto& pixel = *state.inputInfo.pixel;
         const auto quad = EmitQuadPixel(state);
-        auto bit = EmitBinaryU32(state, spv::OpBitwiseAnd, EmitBinaryU32(state, spv::OpShiftRightLogical, ConstantU32(state, pixel.quadPixelMask), quad), ConstantU32(state, 1u));
-        if (pixel.QuadSampleMaskPartial()) {
+        std::uint32_t bit = 0;
+        if (pixel.RuntimeQuadPixelMask()) {
+            const auto& layout = state.program.Metadata().bindings;
+            if (layout.runtimeStateDwords != (state.registrationModules ? RuntimeAbi::StateDwords : 0u) + RuntimeAbi::StateQuadPixelMaskDwords) FailEmit("the quad pixel mask has no word in the shader data layout");
+            const auto pixels = EmitShaderDataDwordLoad(state, layout.RuntimeStateDword() + layout.runtimeStateDwords - RuntimeAbi::StateQuadPixelMaskDwords);
+            bit = EmitBinaryU32(state, spv::OpBitwiseAnd, EmitBinaryU32(state, spv::OpShiftRightLogical, pixels, quad), ConstantU32(state, 1u));
+        } else {
             const auto top = ConstantU32(state, static_cast<std::uint32_t>(pixel.quadSampleMask[0]) | (static_cast<std::uint32_t>(pixel.quadSampleMask[1]) << 16u));
             const auto bottom = ConstantU32(state, static_cast<std::uint32_t>(pixel.quadSampleMask[2]) | (static_cast<std::uint32_t>(pixel.quadSampleMask[3]) << 16u));
             const auto lower = EmitCompareU32Constant(state, spv::OpIEqual, EmitBinaryU32(state, spv::OpBitwiseAnd, quad, ConstantU32(state, 2u)), 2u);
@@ -2358,11 +2363,10 @@ void EmitProgram(SpirvEmitterState& state) {
             bit = EmitBinaryU32(state, spv::OpBitwiseAnd, guestRasterized, covered);
             state.quadSampleCoverage = Unary(state, spv::OpBitcast, TypeI32(state), covered);
         }
-        const auto mask = static_cast<std::uint32_t>(pixel.quadPixelMask);
         const bool demoteCore = state.spirvVersion >= 0x00010600u;
         const bool demote = DemoteToHelperAvailable(state);
         if (!demote && state.requirements.neighbourLaneReads) {
-            throw std::runtime_error("the PA_SC_AA_MASK quad pixel mask " + std::to_string(mask) + " leaves helper pixels whose lanes the pixel program reads (implicit-LOD sampling, whole-quad mode or cross-lane reads), which needs the device's shaderDemoteToHelperInvocation");
+            throw std::runtime_error("a PA_SC_AA_MASK quad pixel mask leaves helper pixels whose lanes the pixel program reads (implicit-LOD sampling, whole-quad mode or cross-lane reads), which needs the device's shaderDemoteToHelperInvocation");
         }
         const auto uncovered = state.module.AllocateId();
         state.module.AddFunction(spv::OpIEqual, TypeBool(state), uncovered, bit, ConstantU32(state, 0u));
