@@ -2464,7 +2464,7 @@ int main(int argc, char** argv) {
                 flush.get();
                 Require(mismatched && !early && finished->load(), "flushing the inputs skipped an accepted callback after a device mismatch");
                 const auto matched = AgcDriver::Tools::CheckPipelineInputs({path, PipelineJournalPath()});
-                Require(matched.readable && matched.compute == 1 && matched.matched == 1, "the recorded compute input does not match the journal this build wrote");
+                Require(matched.readable && matched.compute == 1 && matched.matched == (device->Target().bindlessImages ? 0u : 1u), "the recorded compute input does not match the journal this build wrote, or one that needs bindless images was matched");
                 return 0;
             }
         }
