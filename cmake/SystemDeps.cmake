@@ -5,9 +5,33 @@ set(ANYPS5_GLSLANG_INCLUDE_DIRS "${CMAKE_SOURCE_DIR}/3rdparty/glslang")
 set(ANYPS5_SPIRV_HEADERS_SOURCE_DIR "${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Headers")
 set(ANYPS5_GLSLANG_SOURCE_DIR "${CMAKE_SOURCE_DIR}/3rdparty/glslang")
 
+function(anyps5_find_glslang_public_include output)
+    if(GLSLANG_PUBLIC_INCLUDE_DIR_OVERRIDE)
+        set(_glslang_public_include "${GLSLANG_PUBLIC_INCLUDE_DIR_OVERRIDE}")
+    else()
+        unset(_anyps5_glslang_public_include CACHE)
+        find_path(_anyps5_glslang_public_include NAMES glslang/Public/ShaderLang.h
+            HINTS ${ARGN} NO_DEFAULT_PATH)
+        if(NOT _anyps5_glslang_public_include)
+            find_path(_anyps5_glslang_public_include NAMES glslang/Public/ShaderLang.h)
+        endif()
+        set(_glslang_public_include "${_anyps5_glslang_public_include}")
+        unset(_anyps5_glslang_public_include CACHE)
+    endif()
+    set(${output} "${_glslang_public_include}" PARENT_SCOPE)
+endfunction()
+
+if(BUILD_TESTING)
+    add_test(NAME glslang_include_discovery COMMAND ${CMAKE_COMMAND}
+        "-DTEST_ROOT=${CMAKE_BINARY_DIR}/tests/glslang_include_discovery"
+        -P "${CMAKE_CURRENT_LIST_DIR}/tests/GlslangIncludeDiscovery.cmake")
+endif()
+
 if(ANYPS5_RELINKER_ONLY OR NOT ANYPS5_USE_SYSTEM_DEPS)
     return()
 endif()
+
+set(GLSLANG_PUBLIC_INCLUDE_DIR_OVERRIDE "" CACHE PATH "Explicit public include root for system glslang")
 
 include(CheckCXXSourceCompiles)
 
@@ -83,7 +107,6 @@ target_link_libraries(glslang INTERFACE glslang::glslang)
 add_library(SPIRV INTERFACE)
 target_link_libraries(SPIRV INTERFACE glslang::SPIRV)
 get_target_property(_glslang_includes glslang::glslang INTERFACE_INCLUDE_DIRECTORIES)
-include("${CMAKE_CURRENT_LIST_DIR}/GlslangInclude.cmake")
 anyps5_find_glslang_public_include(ANYPS5_GLSLANG_PUBLIC_INCLUDE_DIR ${_glslang_includes})
 if(NOT ANYPS5_GLSLANG_PUBLIC_INCLUDE_DIR)
     message(FATAL_ERROR "ANYPS5_USE_SYSTEM_DEPS: glslang/Public/ShaderLang.h was not found; the glslang headers are incomplete")
