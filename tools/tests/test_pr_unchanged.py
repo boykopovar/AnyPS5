@@ -13,14 +13,18 @@ import pr_unchanged
 
 MAIN = "m" * 40
 OLD = "o" * 40
+HEAD = "h" * 40
 
 
-def node(number=7, base=MAIN, same=True, labels=(), merge=True):
-    data = {"number": number, "labels": {"nodes": [{"name": name} for name in labels]}, "potentialMergeCommit": None}
+def node(number=7, base=MAIN, same=True, labels=(), merge=True, head=HEAD, parent_count=2, second_parent=None):
+    data = {"number": number, "headRefOid": head,
+            "labels": {"nodes": [{"name": name} for name in labels]}, "potentialMergeCommit": None}
     if merge:
+        parents = [{"oid": base, "tree": {"oid": "t1" if same else "t2"}}]
+        if parent_count > 1:
+            parents.append({"oid": second_parent or head, "tree": {"oid": "t3"}})
         data["potentialMergeCommit"] = {"tree": {"oid": "t1"},
-                                        "parents": {"nodes": [{"oid": base, "tree": {"oid": "t1" if same else "t2"}},
-                                                              {"oid": "h" * 40, "tree": {"oid": "t3"}}]}}
+                                        "parents": {"nodes": parents}}
     return data
 
 
@@ -30,11 +34,12 @@ def page(nodes, more=False, cursor=None, head=MAIN):
 
 
 class Api:
-    def __init__(self, nodes, files=(), blobs=None, comments=0):
+    def __init__(self, nodes, files=(), blobs=None, comments=0, current_head=HEAD):
         self.pages = [page(nodes)]
         self.files = list(files)
         self.blobs = blobs or {}
         self.comments = comments
+        self.current_head = current_head
         self.calls = []
 
     def __call__(self, *args):
@@ -42,6 +47,8 @@ class Api:
             query = args[3]
             if "pullRequests" in query:
                 return json.dumps(self.pages.pop(0))
+            if "pullRequest(number:" in query:
+                return json.dumps({"data": {"repository": {"pullRequest": {"headRefOid": self.current_head}}}})
             fields = {}
             for alias, expression in re.findall(r'(\w+): object\(expression: ("(?:\\.|[^"\\])*")\)', query):
                 folder = json.loads(expression).split(":", 1)[1]
@@ -71,6 +78,17 @@ class CandidateTests(unittest.TestCase):
 
     def test_no_test_merge_is_not(self):
         self.assertIsNone(pr_unchanged.candidate(node(merge=False))["base"])
+
+    def test_a_merge_for_a_different_advertised_head_is_indeterminate(self):
+        pr = pr_unchanged.candidate(node(second_parent="x" * 40))
+        self.assertIsNone(pr["base"])
+        self.assertFalse(pr["merge_head_matches"])
+        self.assertIsNone(pr_unchanged.confirmed("o/r", MAIN, pr))
+
+    def test_a_merge_without_exactly_two_parents_is_indeterminate(self):
+        pr = pr_unchanged.candidate(node(parent_count=1))
+        self.assertIsNone(pr["base"])
+        self.assertFalse(pr["merge_head_matches"])
 
     def test_a_missing_number_is_rejected(self):
         with self.assertRaises(ValueError):
@@ -155,6 +173,28 @@ class MainTests(unittest.TestCase):
         self.assertIn(pr_unchanged.MARKER, api.calls[1][-1])
         self.assertIn("Nothing is closed automatically", api.calls[1][-1])
         self.assertIn("changed #7: +already in main", out)
+
+    def test_a_head_that_moves_before_a_positive_write_is_skipped(self):
+        api = Api([node()], current_head="x" * 40)
+        code, out, _ = self.run_main(api)
+        self.assertEqual(code, 0)
+        self.assertEqual(api.calls, [])
+        self.assertIn("skipped #7: head changed after estimation", out)
+        self.assertNotIn("changed #7: +already in main", out)
+
+    def test_a_head_that_moves_before_a_missing_comment_is_skipped(self):
+        api = Api([node(labels=["already in main"])], current_head="x" * 40)
+        code, out, _ = self.run_main(api)
+        self.assertEqual(code, 0)
+        self.assertEqual(api.calls, [])
+        self.assertIn("skipped #7: head changed after estimation", out)
+
+    def test_a_head_mismatch_in_the_test_merge_does_not_remove_an_existing_label(self):
+        api = Api([node(labels=["already in main"], second_parent="x" * 40)])
+        code, out, _ = self.run_main(api)
+        self.assertEqual(code, 0)
+        self.assertEqual(api.calls, [])
+        self.assertEqual(out, "")
 
     def test_no_second_comment(self):
         api = Api([node()], comments=1)
@@ -304,7 +344,7 @@ class MainTests(unittest.TestCase):
         queries = []
 
         def fake(*args):
-            if args[:2] == ("api", "graphql"):
+            if args[:2] == ("api", "graphql") and "pullRequests" in args[3]:
                 queries.append(next((part for part in args if part.startswith("after=")), None))
             elif args[:2] == ("pr", "edit") or args[:3] == ("api", "-X", "POST"):
                 self.assertEqual(api.pages, [])
