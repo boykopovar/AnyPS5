@@ -25,6 +25,7 @@ query($owner: String!, $name: String!, $base: String!, $baseRef: String!, $after
       pageInfo { hasNextPage endCursor }
       nodes {
         number
+        headRefOid
         labels(first: 50) { nodes { name } }
         potentialMergeCommit { tree { oid } parents(first: 2) { nodes { oid tree { oid } } } }
       }
@@ -45,9 +46,9 @@ def comment(base, target="main"):
             f"still missing; the `{LABEL}` label goes away once merging would change `{target}` again.")
 
 
-def listed(connection):
+def listed(connection, context="a connection"):
     if not isinstance(connection, dict) or not isinstance(connection.get("nodes"), list):
-        raise ValueError("expected a connection with nodes")
+        raise ValueError(f"expected {context} with nodes")
     return connection["nodes"]
 
 
@@ -62,16 +63,55 @@ def graphql(query, **variables):
 
 
 def candidate(node):
+    if not isinstance(node, dict):
+        raise ValueError("pull request node must be an object")
+    number = node.get("number")
+    if type(number) is not int or number <= 0:
+        raise ValueError("pull request needs a positive integer number")
+    labels = set()
+    for label in listed(node.get("labels"), "pull request labels connection"):
+        if not isinstance(label, dict) or not isinstance(label.get("name"), str):
+            raise ValueError(f"pull request #{number} has a malformed label node")
+        labels.add(label["name"])
     merge = node.get("potentialMergeCommit")
-    if not isinstance(node.get("number"), int):
-        raise ValueError("pull request needs a number")
-    labels = {item["name"] for item in listed(node.get("labels"))}
-    if not merge:
-        return {"number": node["number"], "labels": labels, "base": None}
+    head = node.get("headRefOid")
+    if merge is None:
+        return {"number": number, "labels": labels, "base": None,
+                "head": head if isinstance(head, str) and head else None,
+                "merge_head_matches": False}
+    if not isinstance(merge, dict):
+        raise ValueError(f"pull request #{number} has a malformed potential merge commit")
+    merge_tree = merge.get("tree")
+    if not isinstance(merge_tree, dict) or not isinstance(merge_tree.get("oid"), str):
+        raise ValueError(f"pull request #{number} potential merge commit has no tree oid")
     parents = listed(merge.get("parents"))
-    if not parents or merge["tree"]["oid"] != parents[0]["tree"]["oid"]:
-        return {"number": node["number"], "labels": labels, "base": None}
-    return {"number": node["number"], "labels": labels, "base": parents[0]["oid"]}
+    if not parents:
+        return {"number": number, "labels": labels, "base": None, "head": head,
+                "merge_head_matches": False}
+    for index, parent in enumerate(parents):
+        if not isinstance(parent, dict):
+            ordinal = "first" if index == 0 else "second"
+            raise ValueError(f"pull request #{number} has a malformed {ordinal} merge parent")
+    if len(parents) != 2:
+        return {"number": number, "labels": labels, "base": None, "head": head,
+                "merge_head_matches": False}
+    first_parent, second_parent = parents
+    if not isinstance(first_parent.get("oid"), str):
+        raise ValueError(f"pull request #{number} has a malformed first merge parent")
+    first_tree = first_parent.get("tree")
+    if not isinstance(first_tree, dict) or not isinstance(first_tree.get("oid"), str):
+        raise ValueError(f"pull request #{number} first merge parent has no tree oid")
+    if not isinstance(head, str) or not head:
+        return {"number": number, "labels": labels, "base": None, "head": None,
+                "merge_head_matches": False}
+    if second_parent.get("oid") != head:
+        return {"number": number, "labels": labels, "base": None, "head": head,
+                "merge_head_matches": False}
+    if merge_tree["oid"] != first_tree["oid"]:
+        return {"number": number, "labels": labels, "base": None, "head": head,
+                "merge_head_matches": True}
+    return {"number": number, "labels": labels, "base": first_parent["oid"], "head": head,
+            "merge_head_matches": True}
 
 
 def pagination_cursor(connection, seen, label):
@@ -150,7 +190,35 @@ def commented(repo, number):
     return sum(int(count) for count in out.split())
 
 
+def head_matches(repo, number, expected):
+    owner, name = repo.split("/", 1)
+    query = """query($owner: String!, $name: String!, $number: Int!) {
+      repository(owner: $owner, name: $name) { pullRequest(number: $number) { headRefOid } }
+    }"""
+    data = graphql(query, owner=owner, name=name, number=number)
+    repository = data.get("repository") if isinstance(data, dict) else None
+    pull_request = repository.get("pullRequest") if isinstance(repository, dict) else None
+    if not isinstance(pull_request, dict) or not isinstance(pull_request.get("headRefOid"), str):
+        raise ValueError(f"cannot verify current head for pull request #{number}")
+    return pull_request["headRefOid"] == expected
+
+def post_comment(repo, number, body):
+    try:
+        pr_labels.gh("api", "-X", "POST", f"repos/{repo}/issues/{number}/comments", "-f", f"body={body}", attempts=1)
+    except subprocess.CalledProcessError as error:
+        try:
+            if commented(repo, number):
+                return
+        except (subprocess.CalledProcessError, ValueError, KeyError, TypeError) as check_error:
+            post_error = (error.stderr or str(error)).strip()
+            check_error_text = (check_error.stderr or str(check_error)).strip()
+            raise ValueError(f"comment POST failed ({post_error}); marker lookup failed ({check_error_text})") from error
+        raise
+
+
 def confirmed(repo, main, pr):
+    if not pr.get("merge_head_matches", True):
+        return None
     if pr["base"] is None:
         return False
     if pr["base"] == main:
@@ -214,17 +282,28 @@ def main(argv=None):
     for pr in prs:
         try:
             hit = confirmed(repo, head, pr)
-            if hit != (LABEL in pr["labels"]):
-                write_stdout(f"{'would change' if args.dry_run else 'changed'} #{pr['number']}: {'+' if hit else '-'}{LABEL}\n")
+            head_moved = False
+            if hit is not None and hit != (LABEL in pr["labels"]):
                 if not args.dry_run:
-                    pr_labels.gh("pr", "edit", str(pr["number"]), "-R", repo, "--add-label" if hit else "--remove-label", LABEL)
-                    time.sleep(WRITE_PAUSE)
+                    if hit and not head_matches(repo, pr["number"], pr["head"]):
+                        head_moved = True
+                        write_stdout(f"skipped #{pr['number']}: head changed after estimation\n")
+                    else:
+                        write_stdout(f"changed #{pr['number']}: {'+' if hit else '-'}{LABEL}\n")
+                        pr_labels.gh("pr", "edit", str(pr["number"]), "-R", repo, "--add-label" if hit else "--remove-label", LABEL)
+                        time.sleep(WRITE_PAUSE)
+                else:
+                    write_stdout(f"would change #{pr['number']}: {'+' if hit else '-'}{LABEL}\n")
             if hit and not commented(repo, pr["number"]):
                 if args.dry_run:
                     write_stdout(f"would comment on #{pr['number']}\n")
+                elif head_moved:
+                    pass
+                elif not head_matches(repo, pr["number"], pr["head"]):
+                    write_stdout(f"skipped #{pr['number']}: head changed after estimation\n")
                 else:
                     body = comment(pr["base"]) if args.base == "main" else comment(pr["base"], args.base)
-                    pr_labels.gh("api", "-X", "POST", f"repos/{repo}/issues/{pr['number']}/comments", "-f", f"body={body}")
+                    post_comment(repo, pr["number"], body)
                     write_stdout(f"commented on #{pr['number']}\n")
                     time.sleep(WRITE_PAUSE)
         except subprocess.CalledProcessError as error:

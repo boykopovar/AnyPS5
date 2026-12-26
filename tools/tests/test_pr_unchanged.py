@@ -13,14 +13,18 @@ import pr_unchanged
 
 MAIN = "m" * 40
 OLD = "o" * 40
+HEAD = "h" * 40
 
 
-def node(number=7, base=MAIN, same=True, labels=(), merge=True):
-    data = {"number": number, "labels": {"nodes": [{"name": name} for name in labels]}, "potentialMergeCommit": None}
+def node(number=7, base=MAIN, same=True, labels=(), merge=True, head=HEAD, parent_count=2, second_parent=None):
+    data = {"number": number, "headRefOid": head,
+            "labels": {"nodes": [{"name": name} for name in labels]}, "potentialMergeCommit": None}
     if merge:
+        parents = [{"oid": base, "tree": {"oid": "t1" if same else "t2"}}]
+        if parent_count > 1:
+            parents.append({"oid": second_parent or head, "tree": {"oid": "t3"}})
         data["potentialMergeCommit"] = {"tree": {"oid": "t1"},
-                                        "parents": {"nodes": [{"oid": base, "tree": {"oid": "t1" if same else "t2"}},
-                                                              {"oid": "h" * 40, "tree": {"oid": "t3"}}]}}
+                                        "parents": {"nodes": parents}}
     return data
 
 
@@ -30,18 +34,21 @@ def page(nodes, more=False, cursor=None, head=MAIN):
 
 
 class Api:
-    def __init__(self, nodes, files=(), blobs=None, comments=0):
+    def __init__(self, nodes, files=(), blobs=None, comments=0, current_head=HEAD):
         self.pages = [page(nodes)]
         self.files = list(files)
         self.blobs = blobs or {}
         self.comments = comments
+        self.current_head = current_head
         self.calls = []
 
-    def __call__(self, *args):
+    def __call__(self, *args, **kwargs):
         if args[:2] == ("api", "graphql"):
             query = args[3]
             if "pullRequests" in query:
                 return json.dumps(self.pages.pop(0))
+            if "pullRequest(number:" in query:
+                return json.dumps({"data": {"repository": {"pullRequest": {"headRefOid": self.current_head}}}})
             fields = {}
             for alias, expression in re.findall(r'(\w+): object\(expression: ("(?:\\.|[^"\\])*")\)', query):
                 folder = json.loads(expression).split(":", 1)[1]
@@ -72,9 +79,39 @@ class CandidateTests(unittest.TestCase):
     def test_no_test_merge_is_not(self):
         self.assertIsNone(pr_unchanged.candidate(node(merge=False))["base"])
 
+    def test_a_merge_for_a_different_advertised_head_is_indeterminate(self):
+        pr = pr_unchanged.candidate(node(second_parent="x" * 40))
+        self.assertIsNone(pr["base"])
+        self.assertFalse(pr["merge_head_matches"])
+        self.assertIsNone(pr_unchanged.confirmed("o/r", MAIN, pr))
+
+    def test_a_merge_without_exactly_two_parents_is_indeterminate(self):
+        pr = pr_unchanged.candidate(node(parent_count=1))
+        self.assertIsNone(pr["base"])
+        self.assertFalse(pr["merge_head_matches"])
+
     def test_a_missing_number_is_rejected(self):
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "positive integer number"):
             pr_unchanged.candidate({"labels": {"nodes": []}})
+
+    def test_nonpositive_and_boolean_numbers_are_rejected(self):
+        for number in (True, False, 0, -7, 7.0):
+            with self.subTest(number=number), self.assertRaisesRegex(ValueError, "positive integer number"):
+                pr_unchanged.candidate({"number": number, "labels": {"nodes": []}})
+
+    def test_a_null_pull_request_node_is_rejected_contextually(self):
+        with self.assertRaisesRegex(ValueError, "pull request node must be an object"):
+            pr_unchanged.candidate(None)
+
+    def test_malformed_nested_nodes_are_rejected_contextually(self):
+        cases = (
+            ({"number": 7, "labels": None, "potentialMergeCommit": None}, "pull request labels connection"),
+            ({"number": 7, "labels": {"nodes": [None]}, "potentialMergeCommit": None}, "malformed label node"),
+            ({"number": 7, "labels": {"nodes": []}, "potentialMergeCommit": {"tree": {"oid": "t"}, "parents": {"nodes": [None]}}}, "malformed first merge parent"),
+        )
+        for value, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                pr_unchanged.candidate(value)
 
 
 class ConfirmTests(unittest.TestCase):
@@ -102,7 +139,7 @@ class ConfirmTests(unittest.TestCase):
         api = Api([], ["gone/a.cpp"])
         real = api.__call__
 
-        def fake(*args):
+        def fake(*args, **kwargs):
             if args[:2] == ("api", "graphql") and "pullRequests" not in args[3]:
                 data = json.loads(real(*args))
                 data["data"]["repository"]["m0"] = None
@@ -147,6 +184,16 @@ class MainTests(unittest.TestCase):
                 code = exit.code
         return code, out.getvalue(), err.getvalue()
 
+    def test_malformed_pull_request_nodes_fail_before_any_write(self):
+        for item in (None, node(number=True), node(number=0), node(number=-7)):
+            with self.subTest(item=item):
+                api = Api([item])
+                code, out, err = self.run_main(api)
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertIn("cannot read pull requests: pull request", err)
+                self.assertEqual(api.calls, [])
+
     def test_a_confirmed_pull_request_is_labeled_and_commented_once(self):
         api = Api([node()])
         code, out, _ = self.run_main(api)
@@ -155,6 +202,28 @@ class MainTests(unittest.TestCase):
         self.assertIn(pr_unchanged.MARKER, api.calls[1][-1])
         self.assertIn("Nothing is closed automatically", api.calls[1][-1])
         self.assertIn("changed #7: +already in main", out)
+
+    def test_a_head_that_moves_before_a_positive_write_is_skipped(self):
+        api = Api([node()], current_head="x" * 40)
+        code, out, _ = self.run_main(api)
+        self.assertEqual(code, 0)
+        self.assertEqual(api.calls, [])
+        self.assertIn("skipped #7: head changed after estimation", out)
+        self.assertNotIn("changed #7: +already in main", out)
+
+    def test_a_head_that_moves_before_a_missing_comment_is_skipped(self):
+        api = Api([node(labels=["already in main"])], current_head="x" * 40)
+        code, out, _ = self.run_main(api)
+        self.assertEqual(code, 0)
+        self.assertEqual(api.calls, [])
+        self.assertIn("skipped #7: head changed after estimation", out)
+
+    def test_a_head_mismatch_in_the_test_merge_does_not_remove_an_existing_label(self):
+        api = Api([node(labels=["already in main"], second_parent="x" * 40)])
+        code, out, _ = self.run_main(api)
+        self.assertEqual(code, 0)
+        self.assertEqual(api.calls, [])
+        self.assertEqual(out, "")
 
     def test_no_second_comment(self):
         api = Api([node()], comments=1)
@@ -183,11 +252,57 @@ class MainTests(unittest.TestCase):
         self.assertEqual(api.calls, [])
         self.assertIn("would comment on #7", out)
 
+    def test_a_comment_stored_before_a_lost_response_is_not_posted_twice(self):
+        api = Api([node()])
+        posts = []
+        stored = False
+
+        def flaky(*args, **kwargs):
+            nonlocal stored
+            if args[:3] == ("api", "-X", "POST"):
+                posts.append(kwargs.get("attempts"))
+                stored = True
+                raise pr_unchanged.subprocess.CalledProcessError(1, "gh", stderr="connection reset")
+            if args[:2] == ("api", "--paginate") and "/comments" in args[2]:
+                return "1" if stored else "0"
+            return api(*args)
+
+        code, out, err = self.run_main(flaky)
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(posts, [1])
+        self.assertIn("commented on #7", out)
+
+        api.pages = [page([node()])]
+        code, _, _ = self.run_main(flaky)
+        self.assertEqual(code, 0)
+        self.assertEqual(posts, [1])
+
+    def test_a_failed_comment_and_marker_lookup_report_both_errors(self):
+        api = Api([node()])
+        post_failed = False
+
+        def failing(*args, **kwargs):
+            nonlocal post_failed
+            if args[:3] == ("api", "-X", "POST"):
+                post_failed = True
+                raise pr_unchanged.subprocess.CalledProcessError(1, "gh", stderr="POST connection reset")
+            if post_failed and args[:2] == ("api", "--paginate") and "/comments" in args[2]:
+                raise pr_unchanged.subprocess.CalledProcessError(1, "gh", stderr="GET unavailable")
+            if args[:2] == ("api", "--paginate") and "/comments" in args[2]:
+                return "0"
+            return api(*args)
+
+        code, _, err = self.run_main(failing)
+        self.assertEqual(code, "1 pull requests not checked: #7")
+        self.assertIn("POST connection reset", err)
+        self.assertIn("GET unavailable", err)
+
     def test_a_failed_comment_is_retried_on_the_next_run(self):
         api = Api([node()])
         real = api.__call__
 
-        def failing(*args):
+        def failing(*args, **kwargs):
             if args[:3] == ("api", "-X", "POST"):
                 raise pr_unchanged.subprocess.CalledProcessError(1, "gh", stderr="HTTP 502")
             return real(*args)
@@ -214,7 +329,7 @@ class MainTests(unittest.TestCase):
         api = Api([node(number=7), node(number=8), node(number=9)])
         real = api.__call__
 
-        def flaky(*args):
+        def flaky(*args, **kwargs):
             if args[:2] == ("api", "--paginate") and args[2] == "repos/o/r/issues/7/comments":
                 raise pr_unchanged.subprocess.CalledProcessError(1, "gh", stderr="HTTP 502\n")
             if args[:2] == ("api", "--paginate") and args[2] == "repos/o/r/issues/8/comments":
@@ -228,7 +343,7 @@ class MainTests(unittest.TestCase):
         self.assertIn("commented on #9", out)
 
     def test_gh_failure_while_reading_pull_requests_is_a_usage_error(self):
-        def failing(*args):
+        def failing(*args, **kwargs):
             raise pr_unchanged.subprocess.CalledProcessError(1, "gh", stderr="HTTP 401: Bad credentials\n")
         code, out, err = self.run_main(failing)
         self.assertEqual(code, 2)
@@ -236,7 +351,7 @@ class MainTests(unittest.TestCase):
         self.assertIn("error: HTTP 401: Bad credentials\n", err)
 
     def test_graphql_errors_are_reported(self):
-        def fake(*args):
+        def fake(*args, **kwargs):
             return json.dumps({"errors": [{"message": "boom"}]})
         code, _, err = self.run_main(fake)
         self.assertEqual(code, 2)
@@ -282,7 +397,7 @@ class MainTests(unittest.TestCase):
         api = Api([node(base=anykyty_head)])
         api.pages = [page([node(base=anykyty_head)], head=anykyty_head)]
 
-        def capture(*args):
+        def capture(*args, **kwargs):
             if args[:2] == ("api", "graphql") and "pullRequests" in args[3]:
                 seen.append(args)
             return api(*args)
@@ -303,8 +418,8 @@ class MainTests(unittest.TestCase):
             data["data"]["repository"]["ref"]["target"]["oid"] = OLD
         queries = []
 
-        def fake(*args):
-            if args[:2] == ("api", "graphql"):
+        def fake(*args, **kwargs):
+            if args[:2] == ("api", "graphql") and "pullRequests" in args[3]:
                 queries.append(next((part for part in args if part.startswith("after=")), None))
             elif args[:2] == ("pr", "edit") or args[:3] == ("api", "-X", "POST"):
                 self.assertEqual(api.pages, [])
