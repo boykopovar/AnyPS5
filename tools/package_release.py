@@ -36,34 +36,46 @@ def resolve_release_path(path):
     return resolved
 
 
-def windows_runtime(build):
+def read_cmake_cache(build):
+    cache = build / "CMakeCache.txt"
+    if not cache.is_file():
+        return {}
+    values = {}
+    for line in cache.read_text(encoding="utf-8-sig").split("\n"):
+        name, separator, definition = line.partition(":")
+        if separator:
+            _, separator, value = definition.partition("=")
+            if separator:
+                values.setdefault(name, value)
+    return values
+
+
+def windows_runtime(build, cache_values=None):
     cache = build / "CMakeCache.txt"
     if not cache.is_file():
         raise RuntimeError(f"Missing CMakeCache.txt in build directory: {build}")
-    for line in cache.read_text(encoding="utf-8-sig").split("\n"):
-        if line.startswith("CMAKE_CXX_COMPILER:"):
-            compiler = line.partition("=")[2]
-            if compiler and not compiler.endswith("-NOTFOUND"):
-                if Path(compiler).parent == Path("."):
-                    found = shutil.which(compiler)
-                    if not found:
-                        raise RuntimeError(f"CMAKE_CXX_COMPILER {compiler} in {cache} is not on PATH")
-                    compiler = os.path.abspath(found)
-                return Path(compiler).parent
+    if cache_values is None:
+        cache_values = read_cmake_cache(build)
+    compiler = cache_values.get("CMAKE_CXX_COMPILER", "")
+    if compiler and not compiler.endswith("-NOTFOUND"):
+        if Path(compiler).parent == Path("."):
+            found = shutil.which(compiler)
+            if not found:
+                raise RuntimeError(f"CMAKE_CXX_COMPILER {compiler} in {cache} is not on PATH")
+            compiler = os.path.abspath(found)
+        return Path(compiler).parent
     raise RuntimeError(f"CMAKE_CXX_COMPILER is not configured in {cache}")
 
 
-def cmake_option(build, name):
-    cache = build / "CMakeCache.txt"
-    if not cache.is_file():
-        return False
-    lines = cache.read_text(encoding="utf-8-sig").split("\n")
-    value = next((line.partition("=")[2].upper() for line in lines if line.startswith(name + ":")), "OFF")
+def cmake_option(build, name, cache_values=None):
+    if cache_values is None:
+        cache_values = read_cmake_cache(build)
+    value = cache_values.get(name, "OFF").upper()
     return value not in ("", "0", "OFF", "NO", "FALSE", "N", "IGNORE", "NOTFOUND") and not value.endswith("-NOTFOUND")
 
 
-def tracy_runtime(platform, build):
-    if not cmake_option(build, "APS5_ENABLE_TRACY"):
+def tracy_runtime(platform, build, cache_values=None):
+    if not cmake_option(build, "APS5_ENABLE_TRACY", cache_values):
         return []
     pattern = {"windows": "libTracyClient.dll", "linux": "libTracyClient.so.*", "macos": "libTracyClient.*.dylib"}[platform]
     directory = build / "core/libs/libs"
@@ -73,15 +85,15 @@ def tracy_runtime(platform, build):
     return clients
 
 
-def linux_sanitizer_build(platform, build):
-    return platform == "linux" and any(cmake_option(build, name) for name in ("ANYPS5_ENABLE_ASAN", "ANYPS5_ENABLE_TSAN"))
+def linux_sanitizer_build(platform, build, cache_values=None):
+    return platform == "linux" and any(cmake_option(build, name, cache_values) for name in ("ANYPS5_ENABLE_ASAN", "ANYPS5_ENABLE_TSAN"))
 
 
-def native_auxiliary_runtimes(platform, build):
+def native_auxiliary_runtimes(platform, build, cache_values=None):
     names = {"linux": ("libmimalloc.so",), "windows": ("mimalloc.dll", "mimalloc-redirect.dll"), "macos": ("libmimalloc.dylib",)}[platform]
-    if linux_sanitizer_build(platform, build):
+    if linux_sanitizer_build(platform, build, cache_values):
         names = ()
-    return [build / "core/libs/libs" / name for name in names] + tracy_runtime(platform, build)
+    return [build / "core/libs/libs" / name for name in names] + tracy_runtime(platform, build, cache_values)
 
 
 def promote_native_assets(staging, output):
@@ -155,10 +167,11 @@ def write_tar_archive(target, entries, epoch):
 def package(platform, build, output, version):
     if not re.fullmatch(r"v[0-9A-Za-z][0-9A-Za-z._-]*", version) or version.endswith("."):
         raise ValueError(f"Invalid release tag for asset filenames: {version}")
+    cache_values = read_cmake_cache(build)
     epoch = package_headers.source_date_epoch()
     libraries = sorted((build / "core/libs/libs").glob("*.prx"))
     expected = {f"{directory.name}.prx" for directory in (ROOT / "core/libs/prx").iterdir() if directory.is_dir() and not directory.name.startswith(".")}
-    if linux_sanitizer_build(platform, build):
+    if linux_sanitizer_build(platform, build, cache_values):
         expected.discard("libSceAddressSanitizer.prx")
     missing = expected - {library.name for library in libraries}
     if missing:
@@ -227,7 +240,7 @@ def package(platform, build, output, version):
         licenses.append((ROOT / "3rdparty/fontconfig/COPYING", "libs/licenses/fontconfig.txt"))
         licenses.append((ROOT / "core/libs/prx/libfontconfig/Unicode-LICENSE.txt", "libs/licenses/fontconfig-unicode.txt"))
     if platform == "windows":
-        runtime = windows_runtime(build)
+        runtime = windows_runtime(build, cache_values)
         files.extend(runtime / name for name in ("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll"))
         winpthreads_notice = ROOT / "core/libs/Winpthreads-COPYING.txt"
         licenses.append((winpthreads_notice, "libs/licenses/winpthreads.txt"))
@@ -242,7 +255,7 @@ def package(platform, build, output, version):
         if not ffmpeg_notices.is_absolute():
             raise RuntimeError(f"Invalid FFmpeg notice directory in: {ffmpeg_manifest}")
         licenses.extend((ffmpeg_notices / name, "libs/licenses/ffmpeg/" + name) for name in ("copyright", "SOURCE.txt"))
-    auxiliary_runtimes = native_auxiliary_runtimes(platform, build)
+    auxiliary_runtimes = native_auxiliary_runtimes(platform, build, cache_values)
     if any(runtime.name.startswith("libTracyClient.") for runtime in auxiliary_runtimes):
         licenses.append((ROOT / "3rdparty/tracy/LICENSE", "libs/licenses/tracy.txt"))
     files.extend(auxiliary_runtimes)
