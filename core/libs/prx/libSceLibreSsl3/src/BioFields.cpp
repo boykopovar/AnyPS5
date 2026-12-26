@@ -67,3 +67,8 @@ void APS5_VABI BIO_clear_flags_nid_postfix(LibreSsl::Bio* bio, int flags) {
 }
 
 }
+
+extern "C" int APS5_VABI BIO_write_nid_disambig1_nid_postfix(LibreSsl::Bio* bio, const void* source, int size) {
+    if (!bio || size <= 0) return 0;
+    return BIO_write_nid_postfix(bio, source, size);
+}

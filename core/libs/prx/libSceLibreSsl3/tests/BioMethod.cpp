@@ -285,6 +285,14 @@ void TestAsn1ValuesBounds() {
 int main() {
     InitializeHeap();
     {
+        auto* bio = BIO_new_mem_buf_nid_postfix("abc", 3);
+        Require(BIO_write_nid_disambig1_nid_postfix(bio, "x", 0) == 0 && ERR_get_error_nid_postfix() == 0);
+        Require(BIO_write_nid_disambig1_nid_postfix(bio, "x", -1) == 0 && ERR_get_error_nid_postfix() == 0);
+        Require(BIO_write_nid_disambig1_nid_postfix(nullptr, "x", 1) == 0 && ERR_get_error_nid_postfix() == 0);
+        Require(BIO_write_nid_disambig1_nid_postfix(bio, "x", 1) == -1 && ERR_get_error_nid_postfix() != 0);
+        Require(BIO_free_nid_postfix(bio) == 1 && liveBlocks == 0);
+    }
+    {
         auto* method = BIO_meth_new_nid_postfix(0x400 | 25, Name);
         Require(method && method->type == (0x400 | 25) && method->name == Name);
         Require(!method->write && !method->read && !method->puts && !method->gets && !method->control);
