@@ -1834,9 +1834,8 @@ std::int64_t ReceiveRest(Socket& socket, char* buffer, std::int64_t received, st
     const int hostFlags = NativeReceiveFlags((flags & ~GuestWaitAll) | GuestDontWait, socket.type);
     while (static_cast<std::uint64_t>(received) < limit) {
         if (WaitForTransfer(socket, false, flags, receiver, true) || ReceiveEnded(socket)) break;
-        const bool hungUp = HungUp(socket);
         int queued = 0;
-        if (QueuedBytes(socket, queued) || (hungUp && queued == 0)) break;
+        if (QueuedBytes(socket, queued) || (queued == 0 && HungUp(socket))) break;
         const std::int64_t more = CountReceive(socket, flags, [&] {
             return ::recv(socket.value, buffer + received, static_cast<int>(limit - static_cast<std::uint64_t>(received)), hostFlags);
         });

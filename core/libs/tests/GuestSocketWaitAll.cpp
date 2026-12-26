@@ -317,7 +317,6 @@ struct Reader {
             done.store(true);
         });
     }
-    bool Began() { return done.load() || std::atomic_ref<char>(buffer[0]).load() != 0; }
 };
 
 static bool Await(const auto& reached) {
@@ -364,10 +363,7 @@ static void AReaderTakesTheLastByte(int family) {
         Send(pair.sender, "x", 1);
         ++sent;
     };
-    while (!std::ranges::all_of(readers, [](Reader& reader) { return reader.Began(); })) {
-        send();
-        static_cast<void>(Await([&] { return Queued(pair.receiver) == 0 || std::ranges::all_of(readers, [](Reader& reader) { return reader.Began(); }); }));
-    }
+    while (sent < static_cast<std::int64_t>(Readers * RequestSize) && Await([&] { return Queued(pair.receiver) == 0; })) send();
     std::this_thread::sleep_for(SplitDelay);
     send();
     if (!AllDone(readers)) {
