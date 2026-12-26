@@ -350,6 +350,7 @@ function(add_shader_recompiler target runtimeTarget)
             GcnGuestShaders
             SetGcnGuestShaders
             ExchangeThreadGcnGuestShadersOverride
+            GcnImageArrayDepth
             GcnImageTilingIndex
             GcnImagePitch
             GcnImagePow2Pad
@@ -362,12 +363,14 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderCacheDirectory
             ShaderDiskCache::Shutdown
             ShaderStage
+            SpecializationConstantName
             HashSpirvWords
             ShaderDiskCache::DecodeResult
             ShaderDiskCache::Enabled
             ShaderDiskCache::EncodeResult
             ShaderDiskCache::EntryDirectory
             ShaderDiskCache::MappedBytes
+            ShaderDiskCache::PipelineJournalName
             ShaderDiskCache::PipelineCacheFileName
             ShaderDiskCache::SeedMarker
             ShaderDiskCache::SourceVersion
