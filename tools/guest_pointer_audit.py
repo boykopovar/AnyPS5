@@ -69,9 +69,9 @@ _HELPER_BODY = re.compile(r"\s*(?:const\s*)?(?:noexcept\s*)?(?:->\s*[\w:<>*&\s]+
 _PROTOTYPE_END = re.compile(r"\s*(?:const\s*)?(?:noexcept\s*)?(?:->\s*[\w:<>*&\s]+?)?;")
 _DEFAULT_ARGUMENT = re.compile(r"(?<![=!<>])=(?!=)")
 _SCOPE_EDGE = re.compile(r"[{};]")
-_SCOPE_HEAD = re.compile(r"(?<!->)(?<!->\s)\b(?:namespace|class|struct|union|extern)\b[^()\[\]]*$")
+_SCOPE_HEAD = re.compile(r"\b(?:namespace|class|struct|union|extern)\b[^()\[\]]*$")
 _ACCESS_LABEL = re.compile(r"\b(?:public|protected|private)\s*:(?!:)")
-_DECLARATION_EXTRAS = re.compile(rf"^[ \t]*#.*$|\[\[[^\]]*\]\]|\b(?:alignas|__attribute__|__declspec)\s*\((?:[^()]|\([^()]*\))*\)|\btemplate\s*{CAST_TYPE}", re.MULTILINE)
+_DECLARATION_EXTRAS = re.compile(rf"^[ \t]*#.*$|\[\[[^\]]*\]\]|\b(?:alignas|decltype|sizeof|__attribute__|__declspec)\s*\((?:[^()]|\([^()]*\))*\)|->\s*(?:class|struct|union)\b|\btemplate\s*{CAST_TYPE}", re.MULTILINE)
 _NOT_HELPERS = frozenset(("if", "for", "while", "switch", "catch", "return", "constexpr", "requires", *SAFE, *UNEVALUATED, *RAW_CALLS))
 HELPER_KIND = "helper call"
 
@@ -535,7 +535,7 @@ def text_before(text, end):
 
 def split_parameters(signature):
     parts = [part for _, part in split_top_level(signature)] if signature.strip() else []
-    variadic = bool(parts) and "..." in parts[-1]
+    variadic = bool(parts) and "..." in _DEFAULT_ARGUMENT.split(parts[-1], maxsplit=1)[0]
     return parts[:-1] if variadic else parts, variadic
 
 
@@ -548,25 +548,28 @@ def required_count(parts):
 
 
 def declaration_statements(text):
-    statements = []
+    starts = []
+    ends = []
     scopes = []
     start = 0
     for edge in _SCOPE_EDGE.finditer(text):
         if all(scopes):
-            statements.append((start, edge.start()))
+            starts.append(start)
+            ends.append(edge.start())
         if edge.group() == "{":
             scopes.append(_SCOPE_HEAD.search(_DECLARATION_EXTRAS.sub(" ", text[start:edge.start()])) is not None)
         elif edge.group() == "}" and scopes:
             scopes.pop()
         start = edge.end()
-    return statements
+    return starts, ends
 
 
 def declares(text, start, statements):
-    index = bisect.bisect_right(statements, start, key=lambda statement: statement[0]) - 1
-    if index < 0 or start >= statements[index][1]:
+    starts, ends = statements
+    index = bisect.bisect_right(starts, start) - 1
+    if index < 0 or start >= ends[index]:
         return False
-    head = _ACCESS_LABEL.sub(" ", _DECLARATION_EXTRAS.sub(" ", text[statements[index][0]:start]))
+    head = _ACCESS_LABEL.sub(" ", _DECLARATION_EXTRAS.sub(" ", text[starts[index]:start]))
     return "=" not in head and "(" not in head
 
 

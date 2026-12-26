@@ -499,7 +499,7 @@ class HelperTests(unittest.TestCase):
                           f"struct Local {{ int value; }}; return Load({cast}, n = 0);"):
             for probe in (f"int Probe(void* q, int n) {{ {statement} return 0; }}\n",
                           f"struct Holder {{ int Probe(void* q, int n) const {{ {statement} return 0; }} }};\n",
-                          f"namespace Other {{\nauto Probe(void* q, int n) -> struct Result {{ {statement} return {{}}; }}\n}}\n"):
+                          f"namespace Other {{\nauto Probe(void* q, int n) ->  \n struct Result {{ {statement} return {{}}; }}\n}}\n"):
                 with self.subTest(probe=probe):
                     self.assertEqual(self.helper_findings(probe + helpers + export), [])
         for initialiser in (f"int n = 0;\nconst int loaded = n && Load({cast}, n = 0);\n", f"template <class T> auto run = [] {{ return Load({cast}, n = 0); }};\n"):
@@ -512,7 +512,9 @@ class HelperTests(unittest.TestCase):
         for prototype in ("int Load(int* p, int n = 0) noexcept;", "auto Load(int* p, int n = 0) -> int;", "[[nodiscard]] static int Load(int* p, int n = 0);",
                           "namespace Example {\nint Load(int* p, int n = 0);\n}", "extern \"C\" {\nint Load(int* p, int n = 0);\n}",
                           "#define EXAMPLE(value) (value)\nint Load(int* p, int n = 0);", "class [[nodiscard]] Example {\npublic:\n    static int Load(int* p, int n = 0);\n};",
-                          "template <class T = int> struct Example { static int Load(int* p, int n = 0); };", "int First() { return 0; }\nint Load(int* p, int n = (1 == 2));"):
+                          "template <class T = int> struct Example { static int Load(int* p, int n = 0); };", "int First() { return 0; }\nint Load(int* p, int n = (1 == 2));",
+                          "decltype(0)* Load(int* p, int n = 0);", "struct Example : Base<sizeof(int)> { static int Load(int* p, int n = 0); };",
+                          "template <class... Ts> int Load(int* p, int n = sizeof...(Ts));"):
             with self.subTest(prototype=prototype):
                 self.assertEqual(self.helper_findings(prototype + "\n" + source), found)
 
