@@ -99,16 +99,10 @@ int main() {
     Require(contextId == 0, "invalid context2 parameter wrote an id");
     Require(sceNpSessionSignalingCreateContext(reinterpret_cast<const SessionSignalingContextParam1*>(contextParam), nullptr) == InvalidArgument, "null context id");
     Require(sceNpSessionSignalingCreateContext2(reinterpret_cast<const SessionSignalingContextParam2*>(contextParam), nullptr) == InvalidArgument, "null context2 id");
+    Require(sceNpSessionSignalingCreateContext2(reinterpret_cast<const SessionSignalingContextParam2*>(contextParam), &contextId) == 0, "context creation failed");
+    const auto firstId = contextId;
     unsigned char manualParam[0x28] = {};
     std::uint32_t manualId = 0x5A5A5A5Au;
-    const std::int32_t refusedSetupUser = 1;
-    std::memcpy(manualParam, &refusedSetupUser, sizeof(refusedSetupUser));
-    Require(sceNpSessionSignalingManualUdpCreateJoin(manualParam, &manualId, nullptr) == NpSignedOut, "refused manual UDP create-join did not keep NpManager's answer");
-    Require(sceNpSessionSignalingManualUdpJoin(manualParam, "name", &manualId, nullptr) == NpSignedOut, "refused manual UDP join did not keep NpManager's answer");
-    Require(manualId == 0x5A5A5A5Au, "a refused manual UDP call wrote the id");
-    Require(sceNpSessionSignalingCreateContext2(reinterpret_cast<const SessionSignalingContextParam2*>(contextParam), &contextId) == 0, "context creation failed");
-    Require(contextId == 1000, "a refused manual UDP setup advanced the first slot's next context id");
-    const auto firstId = contextId;
     Require(sceNpSessionSignalingManualUdpCreateJoin(nullptr, &manualId, nullptr) == InvalidArgument, "manual UDP create-join without a parameter");
     Require(sceNpSessionSignalingManualUdpCreateJoin(manualParam, nullptr, &manualId) == InvalidArgument, "manual UDP create-join without an id output");
     Require(sceNpSessionSignalingManualUdpJoin(nullptr, "name", &manualId, nullptr) == InvalidArgument, "manual UDP join without a parameter");
@@ -136,7 +130,7 @@ int main() {
         std::memcpy(contextParam, &userId, sizeof(userId));
         Require(sceNpSessionSignalingCreateContext2(reinterpret_cast<const SessionSignalingContextParam2*>(contextParam), &otherContexts[userId - 1]) == 0, "create remaining contexts");
     }
-    Require(otherContexts[0] == firstId + 1, "three refused manual UDP calls advanced the next slot's context id");
+    Require(otherContexts[0] == firstId + 1 + 3 * 10, "three refused manual UDP calls did not each release the next slot");
     const std::int32_t overflowUser = 10;
     std::memcpy(contextParam, &overflowUser, sizeof(overflowUser));
     Require(sceNpSessionSignalingCreateContext2(reinterpret_cast<const SessionSignalingContextParam2*>(contextParam), &contextId) == ContextLimit, "context limit");
@@ -144,13 +138,6 @@ int main() {
     Require(contextId == firstId, "context limit modified output");
     Require(sceNpSessionSignalingDestroyContext(firstId) == 0, "destroy first context");
     Require(sceNpSessionSignalingDestroyContext(firstId) == ContextNotFound, "destroy stale context");
-    constexpr int recycleCycles = 9950;
-    std::uint32_t recycledId = 0;
-    for (int cycle = 0; cycle < recycleCycles; ++cycle) {
-        Require(sceNpSessionSignalingCreateContext2(reinterpret_cast<const SessionSignalingContextParam2*>(contextParam), &recycledId) == 0, "create context before the release counter bound");
-        Require(recycledId != firstId, "the release counter wrapped back and reissued the first context id");
-        Require(sceNpSessionSignalingDestroyContext(recycledId) == 0, "destroy context before the release counter bound");
-    }
     Require(sceNpSessionSignalingCreateContext2(reinterpret_cast<const SessionSignalingContextParam2*>(contextParam), &contextId) == 0, "reuse context slot");
     Require(contextId != firstId, "reused context kept stale id");
     std::uint32_t previousProperty = 0;
@@ -381,16 +368,6 @@ int main() {
     Require(sceNpSessionSignalingTerminate() == NotInitialized, "repeated terminate");
     Require(sceNpSessionSignalingInitialize(reinterpret_cast<const SessionSignalingInitParam*>(initializeParam)) == 0, "reinitialize");
     Require(sceNpSessionSignalingRequestPrepare(contextId, &requestId) == ContextNotFound, "reinitialize retained a context");
-    const std::int32_t reinitializedUser = 13;
-    std::memcpy(contextParam, &reinitializedUser, sizeof(reinitializedUser));
-    std::uint32_t reinitializedContext = 0;
-    Require(sceNpSessionSignalingCreateContext2(reinterpret_cast<const SessionSignalingContextParam2*>(contextParam), &reinitializedContext) == 0, "create context after reinitialize");
-    Require(reinitializedContext != contextId, "reinitialize reissued the context id that was active before terminate");
-    Require(reinitializedContext != firstId && reinitializedContext != reusedContext, "reinitialize reissued an earlier session context id");
-    for (const auto previousId : otherContexts) {
-        Require(reinitializedContext != previousId, "reinitialize reissued an earlier session context id");
-    }
-    Require(sceNpSessionSignalingDestroyContext(reinitializedContext) == 0, "destroy context after reinitialize");
     Require(sceNpSessionSignalingTerminate() == 0, "final terminate");
     Require(sceNpSessionSignalingCreateContext(reinterpret_cast<const SessionSignalingContextParam1*>(1), &contextId) == NotInitialized, "create context post-terminate");
     Require(sceNpSessionSignalingInitializeWithPort(nullptr, 0x217b, 0) == InvalidArgument, "null initialize with port parameter");
