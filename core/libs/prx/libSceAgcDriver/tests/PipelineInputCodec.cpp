@@ -1,10 +1,13 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include "ShaderCacheDirectory.hpp"
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <zstd.h>
@@ -641,7 +644,7 @@ void CheckReservedKindsRejected(const std::filesystem::path& path) {
     const std::array<std::pair<std::uint32_t, std::vector<std::byte>>, 1> payload{{
         {static_cast<std::uint32_t>(PipelineInputField::Id), RawField(valid.id)},
     }};
-    const std::array reservedKinds{3u, 5u, 15u, 19u};
+    const std::array reservedKinds{4u, 5u, 15u, 19u};
     std::vector<std::vector<std::byte>> records;
     records.push_back(EncodePortableComputeInput(valid));
     for (const auto reserved : reservedKinds) {
@@ -804,6 +807,179 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
     }
 }
 
+void SetInputStoreLimit(const char* mebibytes) {
+#ifdef _WIN32
+    _putenv_s("APS5_PIPELINE_INPUTS_MAX_MIB", mebibytes);
+#else
+    if (*mebibytes != '\0') setenv("APS5_PIPELINE_INPUTS_MAX_MIB", mebibytes, 1);
+    else unsetenv("APS5_PIPELINE_INPUTS_MAX_MIB");
+#endif
+}
+
+std::string FileBytes(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(file), {}};
+}
+
+void WriteFormat3Records(const std::filesystem::path& path, std::span<const std::vector<std::byte>> records) {
+    constexpr std::size_t hashedBytes = 2 * sizeof(std::uint32_t) + 2 * sizeof(std::uint64_t);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    const std::array<std::uint32_t, 4> header{PipelineInputsMagic, 3u, 0u, 0u};
+    out.write(reinterpret_cast<const char*>(header.data()), sizeof(header));
+    for (const auto& record : records) {
+        const auto payload = std::span(record).subspan(hashedBytes + sizeof(std::uint64_t));
+        out.write(reinterpret_cast<const char*>(record.data()), hashedBytes);
+        out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+    }
+    out.close();
+    Require(static_cast<bool>(out), "could not write a format 3 fixture");
+}
+
+void CheckBothFamilies(const std::filesystem::path& directory) {
+    using namespace ShaderRecompiler;
+    const std::array code{0xc2bcac0cu, 0xd31f0ab8u, 0x219b32eau, 0xa0eb3a81u, 0xbf810000u};
+    const std::string header = "registered-guest-header";
+    const auto headerBytes = std::as_bytes(std::span(header));
+    const ShaderBinary computeBinary{ShaderStage::Compute, 0x3000, code, 0x5000, headerBytes};
+    const ShaderBinary vertexBinary{ShaderStage::Vertex, 0x3000, code, 0x5000, headerBytes};
+    const auto abi = ShaderCodeSha256(std::array{41u});
+    RecompileRequest computeRequest{};
+    computeRequest.shader = computeBinary;
+    computeRequest.context.waveSize = 64;
+    computeRequest.context.compute.emplace();
+    RecompileRequest stageRequest{};
+    stageRequest.shader = vertexBinary;
+    stageRequest.context.waveSize = 32;
+    stageRequest.graphics.emplace();
+    const auto portableCompute = MakePortableComputeInput(computeRequest, computeBinary, abi, true, false);
+    const auto otherCompute = MakePortableComputeInput(computeRequest, computeBinary, abi, false, false);
+    const auto portableStage = MakePortableStageInput(stageRequest, {vertexBinary, PortableShaderSource::Registered, ShaderCodeSha256(code), abi}, {}, false);
+
+    GraphicsPipelineRecipe recipe{};
+    recipe.stages.push_back({ShaderStage::Vertex, {17u, 19u}, 0, false});
+    const std::array refs{PortableGraphicsStageRef{ShaderStage::Vertex, portableStage.id, 0}};
+    const auto portableGraphics = MakePortableGraphicsRecipe(recipe, refs);
+
+    PipelineInputRequest request{};
+    request.request = "translation request beside portable records";
+    request.id = PipelineRequestInputId(request);
+    const PipelineInputCompute compute{ComputePipelineInputId(request.id), request.id, true, {}};
+    PipelineInputGraphics graphics;
+    graphics.recipeFormat = PipelineInputsRecipeVersion;
+    graphics.recipe = EncodeGraphicsPipelineRecipe(recipe);
+    graphics.stages.emplace_back().output = recipe.stages.front().identity;
+    recipe.stages.front().identity = {};
+    graphics.id = GraphicsPipelineInputId(graphics.stages, EncodeGraphicsPipelineRecipe(recipe));
+
+    std::vector<std::vector<std::byte>> records{
+        EncodePortableComputeInput(portableCompute), EncodePipelineInputRequest(request),
+        EncodePortableStageInput(portableStage), EncodePipelineInputCompute(compute),
+        EncodePortableGraphicsRecipe(portableGraphics), EncodePipelineInputGraphics(graphics),
+    };
+    const auto requireBoth = [&](const PipelineInputsContents& contents, std::uint32_t format, std::size_t portable, const char* message) {
+        Require(contents.headerValid && contents.format == format && contents.validBytes == contents.bytes &&
+            contents.requests.size() == 1 && contents.requests.front().id == request.id && contents.requests.front().request == request.request &&
+            contents.compute.size() == 1 && contents.compute.front().id == compute.id &&
+            contents.graphics.size() == 1 && contents.graphics.front().id == graphics.id && contents.graphics.front().recipe == graphics.recipe &&
+            contents.portableCompute.size() == portable && contents.portableCompute.front().id == portableCompute.id &&
+            contents.portableStages.size() == 1 && contents.portableStages.front().id == portableStage.id &&
+            contents.portableGraphics.size() == 1 && contents.portableGraphics.front().id == portableGraphics.id, message);
+    };
+
+    const auto current = directory / "both-families";
+    WriteRecords(current, records);
+    const auto loaded = ReadPipelineInputs(current);
+    requireBoth(loaded, PipelineInputsFormat, 1, "a store with both record families did not load");
+    Require(loaded.skipped.empty() && !loaded.recordErrors, "a store with both record families reported a skipped record");
+
+    const auto older = directory / "both-families-format-3";
+    WriteFormat3Records(older, records);
+    const auto olderLoaded = ReadPipelineInputs(older);
+    requireBoth(olderLoaded, 3u, 1, "a format 3 store with both record families did not load");
+    Require(olderLoaded.skipped.empty() && !olderLoaded.recordErrors, "a format 3 store reported a skipped record");
+    Require(!AppendPortableComputeInput(older, portableCompute) && ReadPipelineInputs(older).format == 3u,
+        "a duplicate portable record rewrote a format 3 store");
+    Require(AppendPortableComputeInput(older, otherCompute), "a portable record was not appended to a format 3 store");
+    const auto extended = ReadPipelineInputs(older);
+    requireBoth(extended, PipelineInputsFormat, 2, "appending to a format 3 store lost an earlier record");
+    Require(extended.skipped.empty() && extended.records == records.size() + 1, "appending to a format 3 store changed its records");
+
+    const std::array<std::pair<std::uint32_t, std::vector<std::byte>>, 1> payload{{
+        {static_cast<std::uint32_t>(PipelineInputField::Id), RawField(request.id)},
+    }};
+    records.push_back(EncodePipelineInputRecord(static_cast<PipelineInputKind>(19u), PipelineInputsRecordVersion, payload));
+    WriteFormat3Records(older, records);
+    const auto unknown = ReadPipelineInputs(older);
+    requireBoth(unknown, 3u, 1, "an unknown kind hid the records of a format 3 store");
+    Require(unknown.recordErrors && unknown.skipped.size() == 1 && unknown.skipped.contains("incompatible: unknown record kind 19"),
+        "an unknown kind in a format 3 store was not reported");
+    Require(UpgradeLockedPipelineInputs(older) && !UpgradeLockedPipelineInputs(older), "a format 3 store was not upgraded once");
+    WriteRecords(current, records);
+    Require(FileBytes(older) == FileBytes(current), "an upgraded store differs from one written in the current format");
+
+    WriteFormat3Records(older, records);
+    {
+        std::ofstream out(older, std::ios::binary | std::ios::app);
+        out.put('x');
+    }
+    const auto damaged = FileBytes(older);
+    RequireRejected([&] { UpgradeLockedPipelineInputs(older); }, "a format 3 store with a torn tail was upgraded");
+    RequireRejected([&] { static_cast<void>(AppendPortableComputeInput(older, otherCompute)); }, "a torn format 3 store was extended");
+    Require(FileBytes(older) == damaged && ReadPipelineInputs(older).skipped.contains("unreadable: torn tail"), "a refused store was changed");
+
+    std::filesystem::resize_file(older, 2 * sizeof(std::uint32_t));
+    Require(ReadPipelineInputs(older).repairableHeader, "a torn format 3 header was not repairable");
+
+    std::vector<std::byte> noise(std::size_t{2} << 20u);
+    std::mt19937 random(5u);
+    for (auto& value : noise) value = static_cast<std::byte>(random());
+    const std::array regions{MemoryRegion{0x70000, noise}};
+    computeRequest.context.memory = regions;
+    const auto large = MakePortableComputeInput(computeRequest, computeBinary, abi, true, false);
+    WriteRecords(current, records);
+    const auto before = FileBytes(current);
+    SetInputStoreLimit("1");
+    RequireRejected([&] { static_cast<void>(AppendPortableComputeInput(current, large)); }, "a portable record passed the store's size limit");
+    Require(AppendPortableComputeInput(current, otherCompute), "a portable record that fits the size limit was refused");
+    SetInputStoreLimit("");
+    Require(FileBytes(current).starts_with(before) && ReadPipelineInputs(current).portableCompute.size() == 2, "a refused portable record changed the store");
+    Require(AppendPortableComputeInput(current, large), "a portable record was refused below the size limit");
+}
+
+void RehashRecordHeader(std::vector<std::byte>& record) {
+    constexpr std::size_t hashedBytes = 2 * sizeof(std::uint32_t) + 2 * sizeof(std::uint64_t);
+    const auto hash = ShaderRecompiler::HashBytes(std::span<const std::byte>(record.data(), hashedBytes));
+    std::memcpy(record.data() + hashedBytes, &hash, sizeof(hash));
+}
+
+}
+
+void CheckRecordedNanRepairTarget() {
+    using ShaderRecompiler::SpirvTarget;
+    const auto field = [](const PipelineInputTarget& fields) {
+        return std::ranges::find_if(fields, [](const auto& entry) { return entry.first == "inlineNanRepairs"; });
+    };
+    SpirvTarget inlineRepairs{};
+    inlineRepairs.inlineNanRepairs = true;
+    const auto withRepairs = PipelineInputTargetFields(inlineRepairs);
+    const auto recorded = field(withRepairs);
+    Require(recorded != withRepairs.end() && recorded->second == 1u, "the recorded target dropped inline NaN repairs");
+    SpirvTarget restored{};
+    bool gcnGuestShaders = false;
+    const auto applied = ApplyPipelineInputTarget(withRepairs, restored, gcnGuestShaders);
+    Require(applied.empty() && restored.inlineNanRepairs, "a recorded target with inline NaN repairs was restored without them: '" + applied + "'");
+
+    const auto withoutRepairs = PipelineInputTargetFields(SpirvTarget{});
+    Require(field(withoutRepairs) == withoutRepairs.end(), "a target without inline NaN repairs recorded the field, which changes the ID of its record");
+    SpirvTarget applyTo{};
+    applyTo.inlineNanRepairs = true;
+    Require(ApplyPipelineInputTarget(withoutRepairs, applyTo, gcnGuestShaders).empty() && !applyTo.inlineNanRepairs,
+            "a record without inline NaN repairs kept them from the target it was applied to");
+
+    auto malformed = withRepairs;
+    malformed[static_cast<std::size_t>(std::distance(withRepairs.begin(), recorded))].second = 2u;
+    Require(ApplyPipelineInputTarget(malformed, restored, gcnGuestShaders) == "unreadable: malformed target inlineNanRepairs",
+            "a malformed inline NaN repair field was accepted");
 }
 
 int main() try {
@@ -832,6 +1008,7 @@ int main() try {
     auto unsupported = EncodePipelineInputCompute(withoutPushConstants);
     const std::uint32_t unsupportedVersion = PipelineInputsRecordVersion + 1;
     std::memcpy(unsupported.data() + sizeof(std::uint32_t), &unsupportedVersion, sizeof(unsupportedVersion));
+    RehashRecordHeader(unsupported);
     std::uint64_t goodBytes = 0;
     {
         std::ofstream out(file, std::ios::binary);
@@ -891,6 +1068,71 @@ int main() try {
     Require(checked.headerValid && checked.validBytes == header.size() && checked.recordErrors &&
             checked.skipped.contains("unreadable: record checksum mismatch") &&
             !checked.skipped.contains("unreadable: torn tail"), "the reader treated a corrupt complete record as a repairable tail");
+    const auto graphicsFile = root / "graphics-inputs";
+    GraphicsPipelineRecipe recipe{};
+    recipe.stages.push_back({ShaderRecompiler::ShaderStage::Vertex, {17u, 19u}, 0, false});
+    PipelineInputGraphics graphics;
+    graphics.recipeFormat = PipelineInputsRecipeVersion;
+    graphics.recipe = EncodeGraphicsPipelineRecipe(recipe);
+    graphics.stages.emplace_back().output = recipe.stages.front().identity;
+    recipe.stages.front().identity = {};
+    graphics.id = GraphicsPipelineInputId(graphics.stages, EncodeGraphicsPipelineRecipe(recipe));
+    auto wrongVersion = graphics;
+    wrongVersion.recipeFormat = 1u;
+    auto truncated = graphics;
+    truncated.recipe.resize(1);
+    auto invalidStage = graphics;
+    invalidStage.stages.front().stage = static_cast<ShaderRecompiler::ShaderStage>(std::numeric_limits<std::uint32_t>::max());
+    auto wrongId = graphics;
+    ++wrongId.id.front();
+    {
+        std::ofstream out(graphicsFile, std::ios::binary);
+        const auto append = [&](const std::vector<std::byte>& bytes) {
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        };
+        append(EncodePipelineInputsHeader());
+        append(EncodePipelineInputGraphics(truncated));
+        append(EncodePipelineInputGraphics(invalidStage));
+        append(EncodePipelineInputGraphics(wrongId));
+        append(EncodePipelineInputGraphics(wrongVersion));
+        append(EncodePipelineInputGraphics(graphics));
+        out.close();
+        Require(static_cast<bool>(out), "could not write the graphics input fixture");
+    }
+    const auto graphicsContents = ReadPipelineInputs(graphicsFile);
+    const auto rejectedOnce = [&](const char* reason) {
+        const auto found = graphicsContents.skipped.find(reason);
+        return found != graphicsContents.skipped.end() && found->second == 1;
+    };
+    if (!graphicsContents.recordErrors || !rejectedOnce("incompatible: graphics recipe format") ||
+        !rejectedOnce("unreadable: malformed graphics recipe") || !rejectedOnce("unreadable: malformed graphics stages") ||
+        !rejectedOnce("unreadable: graphics input id mismatch") || graphicsContents.graphics.size() != 1 ||
+        graphicsContents.graphics.front().id != graphics.id || graphicsContents.graphics.front().recipe != graphics.recipe) {
+        for (const auto& [reason, count] : graphicsContents.skipped) {
+            std::fprintf(stderr, "%s (%llu)\n", reason.c_str(), static_cast<unsigned long long>(count));
+        }
+        throw std::runtime_error("a rejected graphics record was indexed or hid the valid recipe");
+    }
+    const auto olderRecipeFile = root / "older-recipe-inputs";
+    {
+        std::ofstream out(olderRecipeFile, std::ios::binary);
+        for (const auto& bytes : {EncodePipelineInputsHeader(), EncodePipelineInputGraphics(wrongVersion), EncodePipelineInputGraphics(graphics)}) {
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        out.close();
+        Require(static_cast<bool>(out), "could not write the older recipe fixture");
+    }
+    const auto olderRecipe = ReadPipelineInputs(olderRecipeFile);
+    Require(!olderRecipe.recordErrors && olderRecipe.skipped.contains("incompatible: graphics recipe format") &&
+                 olderRecipe.graphics.size() == 1 && olderRecipe.graphics.front().id == graphics.id,
+                 "a graphics record with another recipe format made the store unusable");
+    unsigned streamedGraphics = 0;
+    const auto streamedGraphicsContents = ReadPipelineInputs(graphicsFile, {}, [&](const PipelineInputGraphics& entry) {
+        Require(entry.id == graphics.id && entry.recipe == graphics.recipe, "the streamed graphics record changed");
+        ++streamedGraphics;
+    });
+    Require(streamedGraphics == 1 && streamedGraphicsContents.graphics.empty() && streamedGraphicsContents.validBytes == graphicsContents.validBytes,
+                 "streaming the graphics records changed the valid prefix or retained the recipe");
     for (const bool withPrefix : {false, true}) {
         std::ofstream out(file, std::ios::binary | std::ios::trunc);
         const auto header = EncodePipelineInputsHeader();
@@ -909,12 +1151,12 @@ int main() try {
         Require(rejected.skipped.contains("unreadable: the encoded pipeline input record exceeds 128 MiB"),
                 "the reader did not reject an oversized encoded record before reading its payload");
         Require(rejected.headerValid && rejected.format == PipelineInputsFormat && rejected.validBytes == validBytes,
-                "the oversized record discarded the valid prefix metadata");
+                     "the oversized record discarded the valid prefix metadata");
         Require(rejected.skipped.contains("unreadable: torn tail"), "the reader did not report the truncated record stream");
         Require(rejected.recordErrors, "the reader classified the oversized record as repairable");
         if (withPrefix) {
             Require(rejected.records == 1 && rejected.requests.size() == 1 && rejected.requests.front().id == request.id,
-                    "the oversized record discarded the decoded prefix");
+                         "the oversized record discarded the decoded prefix");
         }
     }
     CheckPortableCompute(root / "portable-inputs");
@@ -922,6 +1164,27 @@ int main() try {
     CheckPortableOutput(root);
     CheckReservedKindsRejected(root / "reserved-kinds");
     CheckPortableBatchAndBudget(root);
+    CheckRecordedNanRepairTarget();
+    CheckBothFamilies(root);
+    {
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        const auto header = EncodePipelineInputsHeader();
+        const auto prefix = EncodePipelineInputRequest(request);
+        auto damaged = EncodePipelineInputCompute(compute);
+        std::uint64_t payloadBytes = 0;
+        std::memcpy(&payloadBytes, damaged.data() + 2 * sizeof(std::uint32_t), sizeof(payloadBytes));
+        payloadBytes += 4096u;
+        std::memcpy(damaged.data() + 2 * sizeof(std::uint32_t), &payloadBytes, sizeof(payloadBytes));
+        out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+        out.write(reinterpret_cast<const char*>(prefix.data()), static_cast<std::streamsize>(prefix.size()));
+        out.write(reinterpret_cast<const char*>(damaged.data()), static_cast<std::streamsize>(damaged.size()));
+        out.close();
+        Require(static_cast<bool>(out), "could not write a record whose length runs past the file");
+        const auto read = ReadPipelineInputs(file);
+        Require(read.headerValid && read.recordErrors && read.validBytes == header.size() + prefix.size() &&
+                     read.skipped.contains("unreadable: record checksum mismatch") && !read.skipped.contains("unreadable: torn tail"),
+                     "a complete record whose damaged length runs past the file was taken for a repairable torn tail");
+    }
     {
         const auto bounded = root / "bounded-inputs";
         const auto bookkeeping = root / "bookkeeping-inputs";
@@ -955,15 +1218,25 @@ int main() try {
         unsigned visited = 0;
         const auto streamedWide = ReadPipelineInputs(bounded, [&](const PipelineInputRequest&) { ++visited; });
         const auto counted = ReadPipelineInputs(bookkeeping, [](const PipelineInputRequest&) {});
+        const auto graphicsBound = root / "graphics-bound-inputs";
+        writeStore(graphicsBound, [&](const auto& write) { write(EncodePipelineInputGraphics(graphics)); });
+        SetPipelineInputsReadLimitForTest(256u);
+        const auto keptGraphics = ReadPipelineInputs(graphicsBound);
+        unsigned visitedGraphics = 0;
+        const auto streamedGraphics = ReadPipelineInputs(graphicsBound, {}, [&](const PipelineInputGraphics&) { ++visitedGraphics; });
         SetPipelineInputsReadLimitForTest(std::size_t{512} << 20u);
         const std::string reason = "unreadable: pipeline input records exceed the 1 MiB a read holds in memory";
         Require(held.recordErrors && held.skipped.contains(reason) && !held.requests.empty() && held.requests.size() < 8u &&
-                held.requests.front().imageViews.size() == wide.imageViews.size(),
-                "the reader retained image views past its memory limit instead of reporting the limit");
+                     held.requests.front().imageViews.size() == wide.imageViews.size(),
+                     "the reader retained image views past its memory limit instead of reporting the limit");
         Require(visited == 8u && !streamedWide.recordErrors && streamedWide.requests.empty(),
-                "streaming requests counted their bodies against the memory limit");
+                     "streaming requests counted their bodies against the memory limit");
         Require(counted.recordErrors && counted.skipped.contains(reason) && counted.records == 9000u && counted.compute.size() == 1u,
-                "the reader's per-record bookkeeping grew past its memory limit");
+                     "the reader's per-record bookkeeping grew past its memory limit");
+        Require(keptGraphics.recordErrors && keptGraphics.graphics.empty() && keptGraphics.records == 1u,
+                     "the reader kept a graphics recipe past its memory limit");
+        Require(visitedGraphics == 1u && !streamedGraphics.recordErrors && streamedGraphics.graphics.empty(),
+                     "streaming graphics records counted their recipes against the memory limit");
     }
     return 0;
 } catch (const std::exception& error) {
