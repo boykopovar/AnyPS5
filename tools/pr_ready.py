@@ -23,6 +23,11 @@ WRITE_PAUSE = 1.0
 PAGE_SIZE = 25
 HEAD_CHANGED = "GitHub lists the checks of another head commit"
 
+
+class QueueUpdateError(RuntimeError):
+    pass
+
+
 PULL_FIELDS = """
 fragment Readiness on PullRequest {
   number title isDraft mergeable headRefOid createdAt
@@ -330,10 +335,22 @@ def apply(repo, prs, queue, dry_run, closed=()):
         elif pr["number"] not in chosen and QUEUE_LABEL in pr["labels"]:
             changes.append((pr["number"], "--remove-label"))
     for number, flag in changes:
-        print(f"{'would change' if dry_run else 'changed'} #{number}: {'+' if flag == '--add-label' else '-'}{QUEUE_LABEL}")
-        if not dry_run:
+        mark = "+" if flag == "--add-label" else "-"
+        if dry_run:
+            print(f"would change #{number}: {mark}{QUEUE_LABEL}")
+            continue
+        try:
             pr_labels.gh("pr", "edit", str(number), "-R", repo, flag, QUEUE_LABEL)
-            time.sleep(WRITE_PAUSE)
+        except subprocess.CalledProcessError as error:
+            details = error.stderr or ""
+            if isinstance(details, bytes):
+                details = details.decode("utf-8", errors="replace")
+            details = details.strip()
+            action = "add" if flag == "--add-label" else "remove"
+            message = f"cannot {action} {QUEUE_LABEL} for pull request #{number}"
+            raise QueueUpdateError(f"{message}: {details}" if details else message) from error
+        print(f"changed #{number}: {mark}{QUEUE_LABEL}")
+        time.sleep(WRITE_PAUSE)
     return changes
 
 
@@ -364,6 +381,8 @@ def main(argv=None):
         prs = (fetch(repo) if args.base == "main" else fetch(repo, args.base)) if args.author is None else (
             fetch_author(repo, args.author) if args.base == "main" else fetch_author(repo, args.author, args.base))
         closed = closed_with_label(repo, args.base) if args.author is None else []
+    except QueueUpdateError as error:
+        sys.exit(str(error))
     except subprocess.CalledProcessError as error:
         parser.error((error.stderr or str(error)).strip())
     except (ValueError, KeyError, TypeError, RecursionError) as error:
