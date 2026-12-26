@@ -9,6 +9,20 @@
 #include <exception>
 #include <vector>
 
+#if defined(__linux__)
+#include <cerrno>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_LEAK__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+extern "C" bool GuestReadable_nid_no_patch(const void*, std::size_t);
+#endif
+
 namespace {
 
 struct CommandRecord {
@@ -110,6 +124,10 @@ void TestSystemCommandsAndQueries() {
 
     Require(sceNgs2SystemRunCommands(system, nullptr, 0) == SCE_NGS2_OK);
     Require(sceNgs2SystemRunCommands(system, reinterpret_cast<const void*>(0x10), 1) == InvalidOutAddress);
+    CommandRecord hugeCmd{};
+    hugeCmd.id = 0xf00000;
+    Require(sceNgs2SystemRunCommands(system, &hugeCmd, 0x1000000000000000ULL) == InvalidOutAddress);
+    Require(sceNgs2SystemRunCommands(system, &hugeCmd, 0x100000000000ULL) == InvalidOutAddress);
 
     CommandRecord badCmd{};
     badCmd.id = 0x123456;
@@ -241,6 +259,10 @@ void TestRackCommandsAndQueries() {
 
     Require(sceNgs2RackRunCommands(rack, nullptr, 0) == SCE_NGS2_OK);
     Require(sceNgs2RackRunCommands(rack, reinterpret_cast<const void*>(0x10), 1) == InvalidOutAddress);
+    CommandRecord hugeRackCmd{};
+    hugeRackCmd.id = 0xf10000;
+    Require(sceNgs2RackRunCommands(rack, &hugeRackCmd, 0x1000000000000000ULL) == InvalidOutAddress);
+    Require(sceNgs2RackRunCommands(rack, &hugeRackCmd, 0x100000000000ULL) == InvalidOutAddress);
 
     CommandRecord badRackCmd{};
     badRackCmd.id = 0xf00000;
@@ -423,7 +445,132 @@ void TestModuleEnumerations() {
     Require(outputItems[0] == sampleVal1);
     Require(outputItems[1] == sampleVal2);
     Require(outputItems[2] == 0);
+
+    alignas(8) std::uint8_t oversizedArrayData[64] = {};
+    const std::uint32_t oversizedItemSize = 0xFFFFFFFFu;
+    const std::uint32_t oversizedCount = 0xFFFFFFFFu;
+    oversizedArrayData[8] = 1;
+    std::memcpy(oversizedArrayData + 0xc, &oversizedItemSize, sizeof(oversizedItemSize));
+    std::memcpy(oversizedArrayData + 0x14 + 4, &oversizedCount, sizeof(oversizedCount));
+    std::uint32_t oversizedOutput[4] = {};
+    Require(sceNgs2ModuleArrayEnumItems(oversizedArrayData, oversizedOutput, 0xFFFFFFFFu) ==
+            static_cast<int>(oversizedCount));
+    Require(oversizedOutput[0] == 0);
 }
+
+#if defined(__linux__)
+int ExhaustFileDescriptors() {
+    std::vector<int> open;
+    DIR* dir = opendir("/proc/self/fd");
+    if (dir == nullptr) return 1;
+    const int self = dirfd(dir);
+    while (const dirent* entry = readdir(dir)) {
+        if (entry->d_name[0] == '.') continue;
+        const int fd = std::atoi(entry->d_name);
+        if (fd >= 0 && fd != self) open.push_back(fd);
+    }
+    closedir(dir);
+    int maxFd = 0;
+    for (const int fd : open) {
+        if (fd > maxFd) maxFd = fd;
+    }
+    for (int fd = 0; fd <= maxFd; ++fd) {
+        bool present = false;
+        for (const int used : open) {
+            if (used == fd) {
+                present = true;
+                break;
+            }
+        }
+        if (!present) {
+            const int duped = dup(0);
+            if (duped < 0 || duped != fd) return 2;
+        }
+    }
+    struct rlimit limit {};
+    limit.rlim_cur = static_cast<rlim_t>(maxFd + 1);
+    limit.rlim_max = static_cast<rlim_t>(maxFd + 1);
+    if (setrlimit(RLIMIT_NOFILE, &limit) != 0) return 3;
+    errno = 0;
+    const int probe = ::open("/proc/self/maps", O_RDONLY);
+    if (probe >= 0) {
+        close(probe);
+        return 4;
+    }
+    return 0;
+}
+
+void TestRunCommandsContainLookupFailure() {
+    const auto system = CreateSystem();
+    const auto rack = CreateRack(system, SCE_NGS2_RACK_ID_REVERB);
+    CommandRecord record{};
+    record.id = 0xf00000;
+
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    Require(child >= 0);
+    if (child == 0) {
+        if (ExhaustFileDescriptors() != 0) _exit(10);
+        if (sceNgs2SystemRunCommands(system, &record, 1) != InvalidOutAddress) _exit(11);
+        if (sceNgs2RackRunCommands(rack, &record, 1) != InvalidOutAddress) _exit(12);
+        _exit(0);
+    }
+
+    int status = 0;
+    Require(waitpid(child, &status, 0) == child);
+    Require(WIFEXITED(status));
+    Require(WEXITSTATUS(status) == 0);
+    Require(sceNgs2RackDestroy(rack, nullptr) == SCE_NGS2_OK);
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+#endif
+
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_LEAK__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+unsigned long VmSizeBytes() {
+    std::FILE* file = std::fopen("/proc/self/status", "r");
+    if (file == nullptr) return 0;
+    char line[256];
+    unsigned long kb = 0;
+    while (std::fgets(line, sizeof(line), file) != nullptr) {
+        if (std::strncmp(line, "VmSize:", 7) == 0) {
+            kb = std::strtoul(line + 7, nullptr, 10);
+            break;
+        }
+    }
+    std::fclose(file);
+    return kb * 1024UL;
+}
+
+void TestRunCommandsContainAllocationFailure() {
+    const auto system = CreateSystem();
+    const auto rack = CreateRack(system, SCE_NGS2_RACK_ID_REVERB);
+
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    Require(child >= 0);
+    if (child == 0) {
+        constexpr std::size_t Span = static_cast<std::size_t>(1) << 30;
+        void* region = mmap(nullptr, Span, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (region == MAP_FAILED) _exit(10);
+        if (!GuestReadable_nid_no_patch(region, Span)) _exit(14);
+        struct rlimit limit {};
+        limit.rlim_cur = static_cast<rlim_t>(VmSizeBytes() + (32UL << 20));
+        limit.rlim_max = limit.rlim_cur;
+        if (setrlimit(RLIMIT_AS, &limit) != 0) _exit(11);
+        const std::size_t count = Span / sizeof(CommandRecord);
+        if (sceNgs2SystemRunCommands(system, region, count) != InvalidOutAddress) _exit(12);
+        if (sceNgs2RackRunCommands(rack, region, count) != InvalidOutAddress) _exit(13);
+        _exit(0);
+    }
+
+    int status = 0;
+    Require(waitpid(child, &status, 0) == child);
+    Require(WIFEXITED(status));
+    Require(WEXITSTATUS(status) == 0);
+    Require(sceNgs2RackDestroy(rack, nullptr) == SCE_NGS2_OK);
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+#endif
 
 }
 
@@ -432,5 +579,11 @@ int main() {
     TestRackCommandsAndQueries();
     TestStreamExports();
     TestModuleEnumerations();
+#if defined(__linux__)
+    TestRunCommandsContainLookupFailure();
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_LEAK__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+    TestRunCommandsContainAllocationFailure();
+#endif
+#endif
     return 0;
 }
