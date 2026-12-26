@@ -95,6 +95,20 @@ class LibraryPublicationTests(unittest.TestCase):
         self.publish(valid, valid)
         self.assertEqual(json.loads(self.manifest.read_text(encoding="utf-8"))["tag"], "v1")
 
+    def test_nonempty_directory_entries_are_rejected_for_each_platform(self):
+        valid = library_zip([("libs/", b""), ("libs/libc.prx", b"valid")])
+        malformed = library_zip([("libs/", b"payload"), ("libs/libc.prx", b"valid")])
+        for platform in ("windows", "linux"):
+            with self.subTest(platform=platform):
+                with self.assertRaisesRegex(ValueError, "directory entry has a payload: libs/"):
+                    self.publish(malformed if platform == "windows" else valid,
+                                 malformed if platform == "linux" else valid)
+                self.assertEqual(self.manifest.read_bytes(), self.previous)
+                self.assertEqual(self.existing.read_bytes(), b"previous archive")
+                self.assertFalse(any(path.suffix == ".download" for path in self.libraries.iterdir()))
+        self.publish(valid, valid)
+        self.assertEqual(json.loads(self.manifest.read_text(encoding="utf-8"))["tag"], "v1")
+
     def test_release_packager_library_archives_can_be_published(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
