@@ -464,8 +464,10 @@ int main(int argc, char** argv) {
             continue;
         }
         if (constexpr std::string_view option = "--native-f32-unary="; arguments[i].starts_with(option)) {
-            const auto* const end = arguments[i].data() + arguments[i].size();
-            const auto parsed = std::from_chars(arguments[i].data() + option.size(), end, g_nativeUnaryF32, 16);
+            auto mask = std::string_view(arguments[i]).substr(option.size());
+            if (mask.starts_with("0x") || mask.starts_with("0X")) mask.remove_prefix(2);
+            const auto* const end = mask.data() + mask.size();
+            const auto parsed = std::from_chars(mask.data(), end, g_nativeUnaryF32, 16);
             if (parsed.ec != std::errc{} || parsed.ptr != end || (g_nativeUnaryF32 & ~ShaderRecompiler::NativeUnaryF32::All) != 0u) {
                 std::fprintf(stderr, "agc_shader_replay: --native-f32-unary takes a hexadecimal mask of the bits %x, not \"%s\"\n", ShaderRecompiler::NativeUnaryF32::All, arguments[i].c_str() + option.size());
                 return 2;
