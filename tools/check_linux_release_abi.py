@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 LIMITS = {"GLIBC": (2, 38), "GLIBCXX": (3, 4, 31), "CXXABI": (1, 3, 14)}
 NAMED_VERSIONS = {"GLIBC_ABI_DT_RELR", "CXXABI_TM_1", "CXXABI_FLOAT128"}
 RUNTIME = re.compile(r"\.(?:prx|so(?:\..+)?)$")
-PROVIDER = re.compile(r"\bFile:\s+(.+?)\s+Cnt:")
+PROVIDER = re.compile(r"\bFile:\s+(.+?)\s+Cnt:\s*(\d+)")
 REQUIREMENT = re.compile(r"\bName:\s+(\S+)")
 NUMERIC = re.compile(r"[0-9]+(?:\.[0-9]+)+")
 
@@ -22,20 +22,33 @@ NUMERIC = re.compile(r"[0-9]+(?:\.[0-9]+)+")
 def version_needs(output):
     needs = False
     provider = None
+    declared = observed = 0
+
+    def finish_provider():
+        if provider is not None and declared != observed:
+            raise ValueError(f"readelf reported {provider} declares {declared} version requirements but listed {observed}")
+
     for line in output.splitlines():
         if line.startswith("Version ") and " section " in line:
+            finish_provider()
             needs = line.startswith("Version needs section ")
             provider = None
+            declared = observed = 0
         if not needs:
             continue
         library = PROVIDER.search(line)
         if library:
+            finish_provider()
             provider = library.group(1)
+            declared = int(library.group(2))
+            observed = 0
         name = REQUIREMENT.search(line)
         if name:
             if provider is None:
                 raise ValueError("readelf reported a version requirement without a provider")
+            observed += 1
             yield provider, name.group(1)
+    finish_provider()
 
 
 def incompatible_versions(output):
