@@ -14363,6 +14363,13 @@ void verifyUnusedUnnormalizedSampler() {
     auto invertedLine = lineArray;
     invertedLine.dwords[4] = (5u << 16u) | 4u;
     require(!answersFromDescriptor(volumeQuery, invertedLine), "a size query accepted a base slice past the last slice");
+    for (const auto [minLod, clamps] : {std::pair{0x100u, false}, {0x101u, true}, {0x1ffu, true}, {0x200u, true}}) {
+        auto volume = snapshot.images[0];
+        volume.dwords[1] = (volume.dwords[1] & ~0x000fff00u) | (minLod << 8u);
+        volume.dwords[3] = 0xa0021facu;
+        require(ResourceMaterializer::TryRuntimeImageMode(volumeQuery, volume, ResourceMaterializer::RuntimeImageModes(volumeQuery)).mode.has_value(), "a size query of a 3D T# with MIN_LOD was rejected");
+        require(answersFromDescriptor(volumeQuery, volume) == clamps, "a size query needs a view with a minimum LOD clamp, or skipped a view without one");
+    }
     auto undefinedFormat = lineArray;
     undefinedFormat.dwords[1] = (undefinedFormat.dwords[1] & ~0x1ff00000u) | (109u << 20u);
     require(!answersFromDescriptor(volumeQuery, undefinedFormat), "a size query accepted an undefined image format");

@@ -238,10 +238,10 @@ bool queryableImageDescriptor(const DescriptorValue& descriptor, bool r128) {
     return ((descriptor.dwords[3] >> 12u) & 0xfu) <= ((descriptor.dwords[3] >> 16u) & 0xfu);
 }
 
-bool minLodHidesLevel(const DescriptorValue& descriptor) {
+bool minLodClampsLevel(const DescriptorValue& descriptor) {
     const auto type = rawImageType(descriptor);
     const auto firstLevel = type == ImageType::Color2DMsaa || type == ImageType::Color2DMsaaArray ? 0u : (descriptor.dwords[3] >> 12u) & 0xfu;
-    return ((descriptor.dwords[1] >> 16u) & 0xfu) > firstLevel;
+    return ((descriptor.dwords[1] >> 8u) & 0xfffu) > firstLevel << 8u;
 }
 
 std::uint32_t storageMipCount(const ImageResource& base, const DescriptorValue& descriptor) {
@@ -3783,7 +3783,7 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
         result.mode = static_cast<std::uint32_t>(query - modes.begin());
         return result;
     };
-    if (answerable && (inspected.reason.has_value() || rawImageType(descriptor) == ImageType::Color2DMsaaArray || minLodHidesLevel(descriptor))) return answerFromDescriptor();
+    if (answerable && (inspected.reason.has_value() || rawImageType(descriptor) == ImageType::Color2DMsaaArray || minLodClampsLevel(descriptor))) return answerFromDescriptor();
     if (inspected.reason.has_value()) return reject(*inspected.reason, inspected.detail);
     const auto& decoded = inspected.decoded;
     const auto format = rawImageFormat(descriptor);
