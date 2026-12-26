@@ -179,8 +179,12 @@ SDL_Window* DisplayWindow::Handle() const {
 
 void DisplayWindow::ToggleFullscreen() {
     require(window != nullptr && fullscreen != nullptr, "window must exist before toggling fullscreen");
-    if (borderless) leaveBorderless();
-    fullscreen->Toggle();
+    if (borderless && hostPlacesWindows() && hostWindow->IsFullscreen()) {
+        borderless = false;
+    } else {
+        if (borderless) leaveBorderless();
+        fullscreen->Toggle();
+    }
     fullscreen->Refresh(titleReadsHostMouse());
 }
 
@@ -190,7 +194,7 @@ void DisplayWindow::ToggleBorderless() {
     if (borderless && !endedByHost) {
         leaveBorderless();
     } else {
-        if (hostWindow->IsFullscreen()) fullscreen->Toggle();
+        if (hostWindow->IsFullscreen() && !hostPlacesWindows()) fullscreen->Toggle();
         enterBorderless();
     }
     fullscreen->Refresh(titleReadsHostMouse());
@@ -198,7 +202,7 @@ void DisplayWindow::ToggleBorderless() {
 
 void DisplayWindow::enterBorderless() {
     if (hostPlacesWindows()) {
-        hostWindow->SetFullscreen(true);
+        if (!hostWindow->IsFullscreen()) fullscreen->Toggle();
         borderless = true;
         return;
     }
@@ -223,7 +227,7 @@ void DisplayWindow::enterBorderless() {
 
 void DisplayWindow::leaveBorderless() {
     if (hostPlacesWindows()) {
-        hostWindow->SetFullscreen(false);
+        if (hostWindow->IsFullscreen()) fullscreen->Toggle();
         borderless = false;
         return;
     }

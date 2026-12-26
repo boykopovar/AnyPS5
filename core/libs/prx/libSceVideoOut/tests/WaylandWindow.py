@@ -28,9 +28,15 @@ class Compositor:
         self.initial_commits = []
         self.surfaces = {}
         self.fullscreen_requests = []
+        self.answer_late = False
+        self.late_answer = None
 
     def send(self, sender, opcode, payload):
         self.connection.sendall(words(sender, (8 + len(payload)) << 16 | opcode) + payload)
+
+    def answer_fullscreen(self, toplevel, covers):
+        self.send(toplevel, 0, words(1280, 720, 4, 2) if covers else words(0, 0, 0))
+        self.send(self.surfaces[toplevel], 0, words(1 + len(self.fullscreen_requests)))
 
     def handle(self, sender, opcode, payload):
         args = struct.unpack(f"={len(payload) // 4}I", payload)
@@ -38,6 +44,9 @@ class Compositor:
         if request == ("wl_display", 0):
             self.send(args[0], 0, words(0))
             self.send(1, 1, words(args[0]))
+            if self.late_answer is not None:
+                self.answer_fullscreen(*self.late_answer)
+                self.late_answer = None
         elif request == ("wl_display", 1):
             registry = args[0]
             self.objects[registry] = "wl_registry"
@@ -75,8 +84,13 @@ class Compositor:
         elif request in (("xdg_toplevel", 11), ("xdg_toplevel", 12)):
             covers = opcode == 11
             self.fullscreen_requests.append(covers)
-            self.send(sender, 0, words(1280, 720, 4, 2) if covers else words(0, 0, 0))
-            self.send(self.surfaces[sender], 0, words(1 + len(self.fullscreen_requests)))
+            if self.answer_late:
+                self.answer_late = False
+                self.late_answer = (sender, covers)
+            else:
+                self.answer_fullscreen(sender, covers)
+        elif request == ("xdg_toplevel", 2) and payload[4:].startswith(b"answer late\0"):
+            self.answer_late = True
         elif request == ("xdg_toplevel", 2) and payload[4:].startswith(b"leave fullscreen\0"):
             self.send(sender, 0, words(0, 0, 0))
             self.send(self.surfaces[sender], 0, words(100))
@@ -146,7 +160,7 @@ def main(executable, mode):
                 }[mode]
                 if compositor.initial_commits != expected:
                     raise RuntimeError(f"Expected initial commits {expected}, got {compositor.initial_commits}")
-                expected = [True, False, True, True, False] if mode == "borderless" else []
+                expected = [True, False, True, True, False, True, False, True, False] if mode == "borderless" else []
                 if compositor.fullscreen_requests != expected:
                     raise RuntimeError(f"Expected fullscreen requests {expected}, got {compositor.fullscreen_requests}")
             finally:

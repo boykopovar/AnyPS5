@@ -534,6 +534,22 @@ static int WaylandBorderlessTest() {
         Require(Fullscreen(window), "F2 did nothing after the compositor had ended the fullscreen window");
         window.ToggleBorderless();
         Require(!Fullscreen(window), "leaving borderless after the compositor had ended it once kept the window fullscreen");
+        Require(ReachesSize(window, before), "leaving borderless after the compositor had ended it once did not restore the windowed size");
+        window.ToggleBorderless();
+        Require(ReachesSize(window, HostWindowSize{display.w, display.h}), "F2 before F11 did not size the window to its display");
+        SDL_SetWindowTitle(window.Handle(), "answer late");
+        window.ToggleFullscreen();
+        Require(Fullscreen(window), "F11 in borderless did not go to fullscreen");
+        Require(ReachesSize(window, HostWindowSize{display.w, display.h}), "F11 in borderless did not keep the window at the size of its display");
+        window.ToggleFullscreen();
+        Require(!Fullscreen(window), "a second F11 did not leave fullscreen");
+        Require(ReachesSize(window, before), "F2, F11 and F11 did not bring the window back to its size");
+        window.ToggleFullscreen();
+        Require(ReachesSize(window, HostWindowSize{display.w, display.h}), "F11 did not size the window to its display");
+        window.ToggleBorderless();
+        Require(Fullscreen(window), "F2 in fullscreen did not keep the display covered");
+        window.ToggleBorderless();
+        Require(!Fullscreen(window) && ReachesSize(window, before), "F11, F2 and F2 did not bring the window back to its size");
     }
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
     return 0;
