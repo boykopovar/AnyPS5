@@ -5,6 +5,7 @@
 #include "Recompiler.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -49,6 +50,17 @@ void expectFailure(TAction action) {
         return;
     }
     throw std::runtime_error("expected an exception");
+}
+
+template <typename TAction>
+bool faults(TAction action, const char* function) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 std::uint32_t word(const void* memory, std::size_t index) {
@@ -274,7 +286,7 @@ void testRejections() {
     SizeAlign size{};
     Shader fused{};
     expectFailure([&] { sceAgcGetFusedShaderSize_0080(nullptr, &halves.front, &halves.back); });
-    expectFailure([&] { sceAgcGetFusedShaderSize(nullptr, &halves.front, &halves.back); });
+    check(faults([&] { sceAgcGetFusedShaderSize(nullptr, &halves.front, &halves.back); }, "sceAgcGetFusedShaderSize"), "the unversioned size query did not fault on a null output");
     expectFailure([&] { sceAgcFuseShaderHalves_0200(&fused, &halves.front, &halves.back, nullptr); });
     {
         Halves swapped;
@@ -640,7 +652,15 @@ void testUnversionedSize() {
     SizeAlign merged{};
     check(sceAgcGetFusedShaderSize_0080(&merged, &halves.front, &halves.back) == 0 && merged.m_size == size.m_size, "unversioned size differed from the _0080 merged geometry size");
     check(sceAgcGetFusedShaderSize(&size, &halves.back, &halves.front) == InvalidShaderHalves, "unversioned query accepted swapped halves");
-    expectFailure([&] { sceAgcGetFusedShaderSize(nullptr, &halves.front, &halves.back); });
+    errno = 71;
+    check(faults([&] { sceAgcGetFusedShaderSize(nullptr, &halves.front, &halves.back); }, "sceAgcGetFusedShaderSize"), "unversioned query did not fault on a null output");
+    check(errno == 71, "a null output changed errno");
+    SizeAlign untouched{0x1111, 0x2222};
+    check(faults([&] { sceAgcGetFusedShaderSize(&untouched, nullptr, &halves.back); }, "sceAgcGetFusedShaderSize"), "unversioned query did not fault on a null front half");
+    check(faults([&] { sceAgcGetFusedShaderSize(&untouched, &halves.front, nullptr); }, "sceAgcGetFusedShaderSize"), "unversioned query did not fault on a null back half");
+    check(faults([&] { sceAgcGetFusedShaderSize(&untouched, nullptr, nullptr); }, "sceAgcGetFusedShaderSize"), "unversioned query did not fault on null halves");
+    check(faults([&] { sceAgcGetFusedShaderSize(nullptr, nullptr, nullptr); }, "sceAgcGetFusedShaderSize"), "unversioned query did not fault on null arguments");
+    check(errno == 71 && untouched.m_size == 0x1111 && untouched.m_align == 0x2222, "a null half changed errno or the output");
     halves.front.type = static_cast<std::uint8_t>(ShaderRegs::ShaderBinaryType::HsFront);
     check(sceAgcGetFusedShaderSize(&size, &halves.front, &halves.back) == InvalidShaderHalves, "unversioned query accepted mismatched stage halves");
     halves.back.type = static_cast<std::uint8_t>(ShaderRegs::ShaderBinaryType::HsBack);

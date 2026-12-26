@@ -497,6 +497,8 @@ private:
     static std::chrono::microseconds labelIdleDeadline();
     static std::chrono::microseconds labelFlushBusyDeadline();
     static bool labelFlushDue();
+    static std::chrono::microseconds labelTrappedDeadline();
+    static bool pendingLabelDue(std::chrono::steady_clock::time_point now, std::chrono::microseconds deadline);
     static bool completionsPending();
     static bool reapEachPacket();
     static std::uint64_t batchCap();
@@ -580,6 +582,7 @@ private:
 
     std::list<std::uint64_t> dispatchOrder;
     AgcDriver::Mutex dispatchCacheMutex;
+    AgcDriver::Mutex splitTableCallMutex;
     std::unordered_map<std::uint64_t, std::vector<DispatchDonor>> dispatchDonors;
     DispatchRelocationCounters dispatchRelocationCounters;
     std::uint64_t dispatchCacheHits = 0;

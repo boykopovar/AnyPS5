@@ -1025,6 +1025,7 @@ int APS5_VABI sceAcmBatchStartBuffer(AcmContextId context, const void* batch_com
     if (state == nullptr) return SCE_ACM_ERROR_BAD_CONTEXT;
     std::lock_guard lock(state->mutex);
     if (state->destroyed) return SCE_ACM_ERROR_BAD_CONTEXT;
+    if (!GuestWritable_nid_no_patch(batch, sizeof(*batch))) GuestFault_nid_no_patch(__func__);
     return SubmitBatch({const_cast<void*>(batch_commands), batch_size, batch_size}, state->completed, batch);
 }
 
@@ -1034,6 +1035,7 @@ int APS5_VABI sceAcmBatchStartBuffers(AcmContextId context, uint32_t mode, const
     if (state == nullptr) return SCE_ACM_ERROR_BAD_CONTEXT;
     std::lock_guard lock(state->mutex);
     if (state->destroyed) return SCE_ACM_ERROR_BAD_CONTEXT;
+    if (!GuestWritable_nid_no_patch(batch, sizeof(*batch))) GuestFault_nid_no_patch(__func__);
     if (mode == 0) {
         const AcmBatchInfo* address = nullptr;
         AcmBatchInfo descriptor{};
