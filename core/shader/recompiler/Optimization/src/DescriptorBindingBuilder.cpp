@@ -661,7 +661,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
     if (info.images.size() > ShaderInfo::MaxImages) fail("runtime image count exceeds the static capacity (" + std::to_string(info.images.size()) + " of " + std::to_string(ShaderInfo::MaxImages) + ")");
     DescriptorBindingPlan plan;
     const bool runtimeHeaps = registrationModules || (stage == IrShaderStage::Compute && layout.runtimeImageCount != 0u);
-    if (layout.sampledImageStateCount != 0u && layout.sampledImageStateCount != info.images.size()) fail("sampled image state does not match the resource plan");
+    if (layout.sampledImageStateCount > info.images.size()) fail("sampled image state does not match the resource plan");
     plan.sampledImageState.resize(layout.sampledImageStateCount);
     std::vector<std::uint32_t> imageModes(info.images.size());
     for (std::size_t index = 0; index < info.images.size(); ++index) {
@@ -760,9 +760,9 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
         const bool runtimeStride = PipelineSpecialization::RuntimeBufferStride(compute);
         const bool runtimeFormat = PipelineSpecialization::RuntimeBufferFormat(compute, buffer.descriptorFormatted || buffer.formattedReadMask != 0u, buffer.formatted, !buffer.written && !buffer.atomic);
         const bool runtimeAlignment = PipelineSpecialization::RuntimeBufferAlignment(compute, !buffer.written && !buffer.atomic);
-        if (registrationModules && buffer.descriptorFormatted) plan.specialization.push_back({PipelineSpecialization::BufferBase + index * PipelineSpecialization::BufferWords + 1u, fields.word3});
-        if (registrationModules) plan.specialization.push_back({PipelineSpecialization::BufferBase + index * PipelineSpecialization::BufferWords + 2u, fields.tail});
-        if (registrationModules) plan.specialization.push_back({PipelineSpecialization::BufferBase + index * PipelineSpecialization::BufferWords + 3u, misalignment});
+        if (registrationModules && buffer.descriptorFormatted && !runtimeFormat) plan.specialization.push_back({PipelineSpecialization::BufferBase + index * PipelineSpecialization::BufferWords + 1u, fields.word3});
+        if (registrationModules && !runtimeAlignment) plan.specialization.push_back({PipelineSpecialization::BufferBase + index * PipelineSpecialization::BufferWords + 2u, fields.tail});
+        if (registrationModules && !runtimeAlignment) plan.specialization.push_back({PipelineSpecialization::BufferBase + index * PipelineSpecialization::BufferWords + 3u, misalignment});
         if (!registrationModules) {
             const auto first = PipelineSpecialization::BufferBase + index * PipelineSpecialization::BufferWords;
             if (!runtimeStride) plan.specialization.push_back({first, fields.word1});
@@ -786,7 +786,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
         }
         const auto first = PipelineSpecialization::ImageBase + index * PipelineSpecialization::ImageWords;
         if (!runtimeHeaps) plan.specialization.push_back({first, imageModes[index]});
-        if (!runtimeHeaps && plan.sampledImageState.empty()) {
+        if (!runtimeHeaps && index >= plan.sampledImageState.size()) {
             for (std::uint32_t component = 0; component < 4u; ++component) plan.specialization.push_back({first + 1u + component, (snapshot.images.at(index).dwords[3] >> (component * 3u)) & 7u});
         }
         if (!info.images[index].depthBitsCompatible) {
@@ -849,7 +849,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             const auto flags = SampledImageFlags(info, snapshot, index, mode);
             auto overrides = flags & ~PipelineSpecialization::ImageNormalizedValues;
             if (ResourceMaterializer::IgnoresImageAtomics(info.images[index], snapshot.images.at(index))) overrides |= PipelineSpecialization::ImageAtomicsIgnored;
-            if (plan.sampledImageState.empty()) {
+            if (index >= plan.sampledImageState.size()) {
                 plan.specialization.push_back({PipelineSpecialization::ImageComponentBase + index, overrides});
             } else {
                 plan.sampledImageState.at(index) = (snapshot.images.at(index).dwords[3] & 0xfffu) | (overrides << RuntimeAbi::SampledImageComponentShift);

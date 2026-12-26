@@ -58,7 +58,7 @@ struct SampleSetup {
 std::uint32_t RuntimeImageSwizzle(SpirvEmitterState& state, std::uint32_t resource, std::uint32_t component) {
     const bool table = state.program.Info().images.at(resource).table != NoTable;
     const auto& layout = state.program.Metadata().bindings;
-    if (!table && layout.sampledImageStateCount != 0u) {
+    if (!table && resource < layout.sampledImageStateCount) {
         const auto packed = EmitShaderDataDwordLoad(state, layout.SampledImageStateDword() + resource);
         return EmitAndConstant(state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), packed, ConstantU32(state, component * 3u)), 7u);
     }
@@ -479,7 +479,7 @@ std::uint32_t ResultVector(SpirvValueEmitContext& ctx, const ImageEmitAccess& ac
     std::uint32_t constantComponents = 0u;
     if (mem.dataBits == 32u && !dref && !gather && access.inst.Opcode() == IrOpcode::ImageSampleRaw && access.image.table == NoTable) {
         const auto& layout = state.program.Metadata().bindings;
-        if (layout.sampledImageStateCount != 0u) {
+        if (mem.resource < layout.sampledImageStateCount) {
             const auto packed = EmitShaderDataDwordLoad(state, layout.SampledImageStateDword() + mem.resource);
             constantComponents = Binary(state, spv::OpShiftRightLogical, TypeU32(state), packed, ConstantU32(state, RuntimeAbi::SampledImageComponentShift));
         } else {
@@ -2517,7 +2517,7 @@ std::uint32_t LockedNarrowImageAtomic(SpirvValueEmitContext& ctx, const ImageEmi
 
 std::uint32_t ImageAtomicsIgnored(SpirvEmitterState& state, std::uint32_t resource) {
     const auto& layout = state.program.Metadata().bindings;
-    const auto flags = layout.sampledImageStateCount != 0u
+    const auto flags = resource < layout.sampledImageStateCount
         ? EmitShiftRightConstant(state, EmitShaderDataDwordLoad(state, layout.SampledImageStateDword() + resource), RuntimeAbi::SampledImageComponentShift)
         : state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageComponentBase + resource, 0u);
     return EmitCompareU32Constant(state, spv::OpINotEqual, EmitAndConstant(state, flags, PipelineSpecialization::ImageAtomicsIgnored), 0u);
