@@ -855,18 +855,18 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             }
             lock.lock();
             if (again) noteDropRelease(recorder);
-            if (again && refusal.empty() && options.deviceRoomSource && pinnedBytes > fallbackBytes && !allocationDropPending && (recorder.OpenSerial() != emptyDropSerial || pinnedBytes > emptyDropBytes)) {
-                const auto open = recorder.OpenSerial();
-                const auto idleFrom = idleSerial(recorder);
+            const auto idleFrom = idleSerial(recorder);
+            if (again && refusal.empty() && options.deviceRoomSource && pinnedBytes > fallbackBytes && !allocationDropPending && (idleFrom != emptyDropIdle || frame != emptyDropFrame || pinnedBytes > emptyDropBytes)) {
                 const auto held = pinnedBytes;
                 const auto before = totals.evicted;
+                allocationDropSerial = recorder.OpenSerial();
+                allocationDropHold = 0u;
+                allocationDropPending = true;
                 if (idleFrom > options.idleSubmits) evictIdle(recorder, 0u, idleFrom - options.idleSubmits, std::max(fallbackBytes, pinnedBytes / 4u * 3u), RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent), std::nullopt, fallbackBytes);
-                if (totals.evicted != before) {
-                    allocationDropSerial = open;
-                    allocationDropHold = 0u;
-                    allocationDropPending = true;
-                } else {
-                    emptyDropSerial = open;
+                if (totals.evicted == before) {
+                    allocationDropPending = false;
+                    emptyDropIdle = idleFrom;
+                    emptyDropFrame = frame;
                     emptyDropBytes = held;
                 }
                 ++failedAllocationEvictions;

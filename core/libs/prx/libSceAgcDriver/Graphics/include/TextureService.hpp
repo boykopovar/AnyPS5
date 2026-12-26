@@ -347,7 +347,8 @@ private:
     std::uint64_t allocationDropSerial = 0;
     std::uint64_t allocationDropHold = 0;
     bool allocationDropPending = false;
-    std::uint64_t emptyDropSerial = 0;
+    std::uint64_t emptyDropIdle = 0;
+    std::uint64_t emptyDropFrame = 0;
     std::uint64_t emptyDropBytes = 0;
     std::uint64_t lastRings = 0;
     std::uint64_t lastDropped = 0;
