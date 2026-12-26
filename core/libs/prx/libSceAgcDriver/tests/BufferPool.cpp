@@ -546,6 +546,67 @@ void SpilledSlabHeapTrimSelectsActualType() {
     setSpill(false);
 }
 
+void SpillDestinationReclaimsEmptyHostSlab() {
+    const auto setSpill = [](bool enabled) {
+#ifdef _WIN32
+        _putenv_s("APS5_SPILL_ALL_HOST", enabled ? "1" : "");
+#else
+        if (enabled) setenv("APS5_SPILL_ALL_HOST", "1", 1);
+        else unsetenv("APS5_SPILL_ALL_HOST");
+#endif
+    };
+    mock = MockDevice{};
+    auto context = budgetContext();
+    context.memory.memoryTypeCount = 3;
+    context.memory.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    context.memory.memoryTypes[2] = context.memory.memoryTypes[1];
+    context.memory.memoryTypes[2].propertyFlags = HostVisible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    const auto pool = GetBufferPool(context);
+    setSpill(true);
+    reportedBudget = 0;
+    reportedUsage = 0;
+    mock.typeBits = 0b101u;
+    mock.traceAttempts = true;
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+    const auto first = pool->TakeSlot(context, 0, 64, false, 0b101u);
+    Expect(first.memoryType == 2 && mock.memoryTypes.at(first.memory) == 2 && pool->SlabBlocks() == 1,
+           "the slab did not spill to the host memory type");
+    pool->PutSlot(first.memory, first.offset);
+    const auto spilled = first.memory;
+    Expect(pool->SlabBlocks() == 1 && mock.memoryBytes.contains(spilled), "returning the spilled slot did not leave an empty host slab");
+    VkMemoryAllocateInfo device{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    device.allocationSize = 8 * MiB;
+    device.memoryTypeIndex = 0;
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+    mock.limit = 8 * MiB;
+    try {
+        static_cast<void>(pool->AllocateMemory(device, "device allocation before spill reclaim", std::nullopt, nullptr, false, 0u));
+        Expect(false, "a device allocation that the device heap refused did not fail");
+    } catch (const std::exception&) {
+    }
+    Expect(pool->SlabBlocks() == 1 && mock.memoryBytes.contains(spilled), "the device-heap trim freed the empty host slab");
+    mock.results.clear();
+    const auto before = mock.attempts;
+    mock.attemptedTypes.clear();
+    std::uint32_t type = 0;
+    VkDeviceMemory placed = VK_NULL_HANDLE;
+    std::string failure;
+    try {
+        placed = pool->AllocateMemory(device, "spill destination reclaim check", std::nullopt, &type, false, 0b101u);
+    } catch (const std::exception& error) {
+        failure = error.what();
+    }
+    Expect(failure.empty(), "a spill destination refused for lack of room held by an empty slab on its own heap: " + failure);
+    Expect(placed != VK_NULL_HANDLE && type == 2 && mock.memoryTypes.at(placed) == 2 && mock.attemptedTypes == std::vector<std::uint32_t>{0, 0, 2, 2},
+           "the spilled allocation did not reclaim its destination heap and retry that heap once");
+    Expect(mock.attempts == before + 4, "the refused spill destination did not make exactly one reclaim retry");
+    Expect(pool->SlabBlocks() == 0 && !mock.memoryBytes.contains(spilled), "the refused spill destination kept the empty slab on its own heap");
+    if (placed != VK_NULL_HANDLE) mockFreeMemory(VK_NULL_HANDLE, placed, nullptr);
+    mock.limit = 0;
+    Expect(mock.liveBytes == 0, "the spill destination reclaim test leaked memory");
+    setSpill(false);
+}
+
 void DeviceRefusalKeepsHostSlots() {
     mock = MockDevice{};
     auto context = budgetContext();
@@ -2779,7 +2840,7 @@ int main(int argc, char** argv) {
             MemoryAccountingBudgetSnapshot();
             return failures == 0 ? 0 : 1;
         }
-        if (argc == 2 && std::string_view(argv[1]) == "--retained-floor") {
+                if (argc == 2 && std::string_view(argv[1]) == "--retained-floor") {
             RetainedFloorReclaim();
             RetainedFloorCheckoutDuringReclaim();
             RetainedFloorOverBudget();
@@ -2873,6 +2934,7 @@ int main(int argc, char** argv) {
         SpilledBufferReportsItsActualMemoryType();
         SpilledSlabsShareOneBlock();
         SpilledSlabHeapTrimSelectsActualType();
+        SpillDestinationReclaimsEmptyHostSlab();
         DeviceRefusalKeepsHostSlots();
         DeviceRefusalRetriesAfterKeepingHostSlots();
         DeviceRefusalKeepsHostSlabBlock();

@@ -211,6 +211,15 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
             memory = VK_NULL_HANDLE;
             result = allocateMemory(device, &spill, nullptr, &memory);
             ++attempts;
+            if (exhausted(result)) {
+                const auto freed = trim(memoryProperties.memoryTypes[type].heapIndex);
+                reclaimed += freed;
+                if (freed != 0) {
+                    memory = VK_NULL_HANDLE;
+                    result = allocateMemory(device, &spill, nullptr, &memory);
+                    ++attempts;
+                }
+            }
             if (result == VK_SUCCESS) {
                 if (allocatedType != nullptr) *allocatedType = type;
                 MemoryAccounting::Record(device, memory, spill, memoryProperties, operation);
