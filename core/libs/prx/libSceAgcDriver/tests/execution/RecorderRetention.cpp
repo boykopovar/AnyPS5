@@ -825,6 +825,7 @@ void NewThreadUnlock() {
 #ifdef APS5_AGC_ALLOCATION_COUNT
     const std::string what = "the first GPU unlock of a thread while an allocation fails";
     std::string thrown;
+    bool allocated = false;
     std::thread([&] {
         auto& mutex = AgcDriver::GuestMemory::GpuMutex();
         mutex.lock();
@@ -834,9 +835,10 @@ void NewThreadUnlock() {
         } catch (const std::exception& error) {
             thrown = error.what();
         }
-        static_cast<void>(DisarmAllocationFailure());
+        allocated = DisarmAllocationFailure();
     }).join();
     if (!thrown.empty()) Fail(what + ": the unlock threw " + thrown);
+    if (allocated) Fail(what + ": the unlock allocated with nothing to release");
 #endif
 }
 
