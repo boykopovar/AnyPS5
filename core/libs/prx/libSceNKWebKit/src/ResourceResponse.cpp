@@ -41,6 +41,7 @@ namespace {
 using NKWebKit::WebCoreAbi::ResourceResponseBase;
 
 using NKWebKit::HttpAbi::HTTPHeaderName;
+using NKWebKit::HttpAbi::ProgramHeaderName;
 using NKWebKit::WebCoreAbi::ResponseOptionalTime;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
@@ -55,8 +56,8 @@ bool IsEmpty(const String& value) {
     return !value.impl || !value.impl->length;
 }
 
-String Header(const ResourceResponseBase* self, HTTPHeaderName name) {
-    if (static_cast<unsigned>(name) >= NKWebKit::HttpAbi::headerNames.size())
+String Header(const ResourceResponseBase* self, ProgramHeaderName name) {
+    if (!name.Name())
         throw std::out_of_range("invalid HTTPHeaderName");
     return _ZNK7WebCore13HTTPHeaderMap3getENS_14HTTPHeaderNameE(&Checked(self).httpHeaderFields, name);
 }
@@ -205,7 +206,7 @@ bool APS5_VABI _ZNK7WebCore20ResourceResponseBase14isInHTTPFamilyEv(const Resour
     return _ZN3WTF22protocolIsInHTTPFamilyENS_10StringViewE(view);
 }
 
-void APS5_VABI _ZN7WebCore20ResourceResponseBase18addHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(ResourceResponseBase* self, HTTPHeaderName name, const String& value) {
+void APS5_VABI _ZN7WebCore20ResourceResponseBase18addHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(ResourceResponseBase* self, ProgramHeaderName name, const String& value) {
     UpdateCommonHeader_nid_no_patch(Checked(self).httpHeaderFields, name, value, true);
 }
 
@@ -213,7 +214,7 @@ void APS5_VABI _ZN7WebCore20ResourceResponseBase18addHTTPHeaderFieldERKN3WTF6Str
     _ZN7WebCore13HTTPHeaderMap3addERKN3WTF6StringES4_(&Checked(self).httpHeaderFields, name, value);
 }
 
-void APS5_VABI _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(ResourceResponseBase* self, HTTPHeaderName name, const String& value) {
+void APS5_VABI _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(ResourceResponseBase* self, ProgramHeaderName name, const String& value) {
     UpdateCommonHeader_nid_no_patch(Checked(self).httpHeaderFields, name, value, false);
 }
 
@@ -221,7 +222,7 @@ void APS5_VABI _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldERKN3WTF6Str
     _ZN7WebCore13HTTPHeaderMap3setERKN3WTF6StringES4_(&Checked(self).httpHeaderFields, name, value);
 }
 
-String APS5_VABI _ZNK7WebCore20ResourceResponseBase15httpHeaderFieldENS_14HTTPHeaderNameE(const ResourceResponseBase* self, HTTPHeaderName name) {
+String APS5_VABI _ZNK7WebCore20ResourceResponseBase15httpHeaderFieldENS_14HTTPHeaderNameE(const ResourceResponseBase* self, ProgramHeaderName name) {
     return Header(self, name);
 }
 
