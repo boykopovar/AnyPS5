@@ -54,7 +54,7 @@ if(BUILD_TESTING)
     set_tests_properties(agc_pipeline_cache_put_off PROPERTIES TIMEOUT 25 ENVIRONMENT "${pipeline_cache_test_environment}")
     add_test(NAME agc_pipeline_cache_unloadable_data COMMAND agc_pipeline_cache_allocation_tests unloadable-data)
     set_tests_properties(agc_pipeline_cache_unloadable_data PROPERTIES TIMEOUT 25 ENVIRONMENT "${pipeline_cache_test_environment}")
-    set(pipeline_cache_seed_modes seed-housekeeping own-file seed-missing-root seed-merge seed-once seed-newest seed-invalid seed-foreign seed-driver-uuid seed-truncated seed-header-size seed-optout seed-alloc seed-driver-alloc seed-unloaded seed-read-only seed-concurrent-writer seed-lost seed-save-alloc seed-damaged seed-no-load seed-no-save)
+    set(pipeline_cache_seed_modes seed-housekeeping own-file seed-missing-root seed-merge seed-once seed-newest seed-invalid seed-foreign seed-driver-uuid seed-truncated seed-header-size seed-optout seed-alloc seed-driver-alloc seed-unloaded seed-read-only seed-publish seed-concurrent-writer seed-lost seed-save-alloc seed-damaged seed-no-load seed-no-save)
     if(NOT WIN32)
         list(APPEND pipeline_cache_seed_modes seed-fifo seed-link)
     endif()
@@ -72,7 +72,8 @@ if(BUILD_TESTING)
         set_tests_properties(agc_pipeline_cache_first_save agc_pipeline_cache_external_merge agc_pipeline_cache_stale_merge agc_pipeline_cache_setting agc_pipeline_cache_put_off agc_pipeline_cache_unloadable_data PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         add_test(NAME agc_pipeline_cache_read_retry COMMAND agc_pipeline_cache_allocation_tests read-retry)
-        set_tests_properties(agc_pipeline_cache_read_retry PROPERTIES TIMEOUT 25 ENVIRONMENT "${pipeline_cache_test_environment}" ENVIRONMENT_MODIFICATION
+        add_test(NAME agc_pipeline_cache_read_shared_delete COMMAND agc_pipeline_cache_allocation_tests read-shared-delete)
+        set_tests_properties(agc_pipeline_cache_read_retry agc_pipeline_cache_read_shared_delete PROPERTIES TIMEOUT 25 ENVIRONMENT "${pipeline_cache_test_environment}" ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         foreach(mode mapped mapped-low-memory mapped-sweep-retry mapped-default mapped-no-slot mapped-no-protection mapped-no-helper mapped-working-set mapped-stress mapped-starved)
             string(REPLACE "-" "_" name ${mode})
