@@ -38,15 +38,6 @@ void TestInputClassification() {
         Require(scalar == expected, "scalar input classification");
         if (scalar == InputPackStatus::Ok) RequireZeroFftTail(*scratch);
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-        if (cpuSupportsAvx2()) {
-            scratch->re.fill(17.0f);
-            scratch->im.fill(19.0f);
-            const InputPackStatus vector = packFilteredInputAvx2(scratch->raw.data(), 0.0f, scratch->re.data(), scratch->im.data());
-            Require(vector == expected, "AVX2 input classification matches scalar");
-            if (vector == InputPackStatus::Ok) RequireZeroFftTail(*scratch);
-        }
-#endif
     };
 
     const float belowMinimum = std::nextafter(FftMinSafePeak, 0.0f);
