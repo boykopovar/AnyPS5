@@ -43,10 +43,14 @@ void APS5_VABI ReleaseCertificate(void* pointer) {
     }
 }
 
-[[maybe_unused]] const bool releaseRegistered = [] {
-    LibreSslSetExtraCertificateRelease_nid_no_patch(ReleaseCertificate);
-    return true;
-}();
+struct ReleaseRegistration {
+    ReleaseRegistration() { LibreSslSetExtraCertificateRelease_nid_no_patch(ReleaseCertificate); }
+    ~ReleaseRegistration() { LibreSslSetExtraCertificateRelease_nid_no_patch(nullptr); }
+    ReleaseRegistration(const ReleaseRegistration&) = delete;
+    ReleaseRegistration& operator=(const ReleaseRegistration&) = delete;
+};
+
+const ReleaseRegistration releaseRegistration;
 
 }
 
