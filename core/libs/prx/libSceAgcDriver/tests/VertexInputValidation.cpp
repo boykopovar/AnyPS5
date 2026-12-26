@@ -91,6 +91,7 @@ int main() {
     vary([](TessellationConfiguration& config) { config.outputControlPoints = 33u; });
     vary([](TessellationConfiguration& config) { config.domain = 3u; });
     vary([](TessellationConfiguration& config) { config.partitioning = 1u; });
+    vary([](TessellationConfiguration& config) { config.partitioning = 4u; });
     vary([](TessellationConfiguration& config) { config.outputTopology = 1u; });
     vary([](TessellationConfiguration& config) { config.patchesPerGroup = 0u; });
     vary([](TessellationConfiguration& config) { config.patchesPerGroup = 257u; });
