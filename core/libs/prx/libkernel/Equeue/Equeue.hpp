@@ -94,7 +94,7 @@ public:
 
     int AddEvent(const KernelEqueueEvent& event, bool onlyNew = false);
     int TriggerEvent(uintptr_t ident, int16_t filter, void* triggerData);
-    int DeleteEvent(uintptr_t ident, int16_t filter);
+    int DeleteEvent(uintptr_t ident, int16_t filter, const std::function<bool(const KernelEqueueEvent&)>& matches = {});
     bool HasEvent(uintptr_t ident, int16_t filter);
     int EditEvent(uintptr_t ident, int16_t filter, const std::function<void(KernelEqueueEvent&)>& edit);
     int GetTriggeredEvents(KernelEvent* ev, int num);
@@ -153,6 +153,9 @@ int ReserveKqueueDescriptor();
 void RegisterKqueueDescriptor(int descriptor, KernelEqueueRef queue);
 KernelEqueueRef FindKqueueDescriptor(int descriptor);
 extern "C" void RegisterDescriptorCloseObserver_nid_no_patch(void (*observer)(int descriptor));
+extern "C" void RecordMessageQueueDescriptor_nid_no_patch(int descriptor);
+extern "C" bool IsMessageQueueDescriptor_nid_no_patch(int descriptor);
+void DuplicateMessageQueueDescriptor(int from, int to);
 std::optional<bool> KqueueReadable(int descriptor);
 KernelEqueueEvent EqueueDescriptorEvent(int descriptor, int16_t filter, uint16_t flags, void* udata);
 bool EqueueRegularFile(int descriptor);

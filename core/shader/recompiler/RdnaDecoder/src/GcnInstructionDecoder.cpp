@@ -60,6 +60,7 @@ struct Encoded {
     std::uint32_t rdnaWords = 0;
     std::uint32_t gcnWords = 0;
     std::optional<std::uint32_t> compareDestination;
+    bool addr64 = false;
 };
 
 std::uint32_t literalAt(std::span<const std::uint32_t> code, std::uint32_t index, std::uint32_t programCounter) {
@@ -304,15 +305,26 @@ Encoded encodeDs(std::span<const std::uint32_t> code, std::uint32_t index, std::
     return out;
 }
 
+bool untypedBufferAccess(std::uint32_t opcode) {
+    const bool load = opcode >= 0x08u && opcode <= 0x0fu;
+    const bool store = opcode == 0x18u || opcode == 0x1au || (opcode >= 0x1cu && opcode <= 0x1fu);
+    return load || store;
+}
+
 Encoded encodeMubuf(std::span<const std::uint32_t> code, std::uint32_t index, std::uint32_t programCounter) {
     if (index + 1 >= code.size()) throw std::out_of_range("truncated GCN MUBUF instruction");
     const auto word0 = code[index];
     const auto opcode = (word0 >> 18u) & 0x7fu;
     const auto mapped = mapOpcode(GcnTables::Mubuf, opcode);
     if (!mapped) unsupported("MUBUF", opcode, programCounter);
-    if (((word0 >> 15u) & 1u) != 0) unsupported("MUBUF addr64", opcode, programCounter, "MUBUF_ADDR64");
     Encoded out;
-    out.words[0] = replaceBits(replaceBits(word0, 18, 7, *mapped & 0x7fu), 25, 1, *mapped >> 7u);
+    if (((word0 >> 15u) & 1u) != 0) {
+        constexpr std::uint32_t OffenIdxenLds = (3u << 12u) | (1u << 16u);
+        constexpr std::uint32_t Tfe = 1u << 23u;
+        if (!untypedBufferAccess(opcode) || (word0 & OffenIdxenLds) != 0u || (code[index + 1] & Tfe) != 0u) unsupported("MUBUF addr64", opcode, programCounter, "MUBUF_ADDR64");
+        out.addr64 = true;
+    }
+    out.words[0] = replaceBits(replaceBits(replaceBits(word0, 18, 7, *mapped & 0x7fu), 25, 1, *mapped >> 7u), 15, 1, 0);
     out.words[1] = code[index + 1];
     out.rdnaWords = out.gcnWords = 2;
     return out;
@@ -413,6 +425,7 @@ RdnaInstruction DecodeGcnInstruction(std::uint32_t programCounter, std::span<con
     const auto encoded = encodeGcn(code, wordIndex, programCounter);
     auto instruction = DecodeRdnaEncodedInstruction(programCounter, std::span<const std::uint32_t>(encoded.words.data(), encoded.rdnaWords), 0);
     instruction.wordCount = encoded.gcnWords;
+    instruction.addr64 = encoded.addr64;
     const auto word = code[wordIndex];
     const bool vop1RsqClamp = (word >> 25u) == 0x3fu && ((word >> 9u) & 0xffu) == 0x2cu;
     const bool vop3RsqClamp = (word >> 26u) == 0x34u && ((word >> 17u) & 0x1ffu) == 0x1acu;

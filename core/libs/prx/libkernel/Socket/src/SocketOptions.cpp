@@ -645,6 +645,14 @@ extern "C" int GuestSocketGetIpLevelOption_nid_no_patch(GuestSockets::SocketOpti
     return GuestSockets::GetIpLevelOption(*state, ipv4, datagram, option, value, length);
 }
 
+extern "C" int GuestSocketSetSocketLevelOption_nid_no_patch(std::uintptr_t native, GuestSockets::SocketOptionState* state, int family, int type, int option, const void* value, std::uint32_t length) {
+    return GuestSockets::SetSocketLevelOption(native, *state, family, type, option, value, length);
+}
+
+extern "C" int GuestSocketGetSocketLevelOption_nid_no_patch(std::uintptr_t native, GuestSockets::SocketOptionState* state, int family, int type, int option, void* value, std::uint32_t* length) {
+    return GuestSockets::GetSocketLevelOption(native, *state, family, type, option, value, length);
+}
+
 extern "C" int GuestSocketSetLinger_nid_no_patch(std::uintptr_t native, const void* value, std::uint32_t length) {
     GuestSockets::SocketOptionState state;
     return GuestSockets::SetSocketLevelOption(native, state, 0, 0, GuestSockets::GuestLinger, value, length);
