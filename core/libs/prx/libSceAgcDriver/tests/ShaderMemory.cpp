@@ -9157,6 +9157,79 @@ void verifySplitWaterfallImageTable() {
     }
 }
 
+void verifyBindlessSharedPageAccess() {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    static TableTexture textures[2];
+    alignas(256) static std::array<std::uint32_t, 8> keys{};
+    alignas(256) static std::array<std::uint32_t, 4> output{};
+    alignas(4096) static std::array<std::uint32_t, 20> srt{};
+    struct alignas(4096) SharedBindlessPage {
+        std::array<std::byte, 0x100> head{};
+        std::array<std::array<std::uint32_t, 12>, 4> table{};
+        std::array<std::byte, 0x240> gap{};
+        std::array<std::array<std::uint32_t, 4>, 3> samplers{};
+    };
+    static SharedBindlessPage shared;
+    const std::vector<std::uint32_t> code{
+        0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080a00u, 0xfa000040u,
+        0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u, 0xf4280902u, 0x24000010u, 0x8f138411u, 0xf4280814u,
+        0x26000000u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u,
+        0xf09c8f08u, 0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u,
+        0xbf810000u,
+    };
+    keys = {0u, 1u, 2u, 3u, 0u, 1u, 2u, 3u};
+    output = {};
+    srt = {};
+    shared = {};
+    for (std::uint32_t record = 0; record < shared.table.size(); ++record) {
+        const auto image = TableT(textures[record & 1u].bytes.data(), record & 1u ? TableFormat32UInt : TableFormat8888UNorm, TableType2D, 1u);
+        std::copy(image.begin(), image.end(), shared.table[record].begin() + 4u);
+    }
+    shared.samplers[0] = {0x92u, (4u * 256u) << 12u, 0u, 0u};
+    shared.samplers[1] = {0u, (4u * 256u) << 12u, (1u << 20u) | (1u << 22u), 0u};
+    shared.samplers[2] = {0x92u, (4u * 256u) << 12u, 1u << 24u, 0u};
+    const auto tableV = TableV(shared.table.data(), 48u, static_cast<std::uint32_t>(shared.table.size()));
+    const auto keysV = TableV(keys.data(), 0u, static_cast<std::uint32_t>(sizeof(keys)));
+    const auto outputV = TableV(output.data(), 0u, static_cast<std::uint32_t>(sizeof(output)));
+    const auto samplerV = TableV(shared.samplers.data(), 16u, static_cast<std::uint32_t>(shared.samplers.size()));
+    std::copy(tableV.begin(), tableV.end(), srt.begin());
+    std::copy(keysV.begin(), keysV.end(), srt.begin() + 4u);
+    std::copy(outputV.begin(), outputV.end(), srt.begin() + 8u);
+    std::copy(samplerV.begin(), samplerV.end(), srt.begin() + 16u);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(srt.data()));
+    const std::array<std::uint32_t, 2> userData{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)};
+    const std::array<MemoryRegion, 4> regions{{
+        {reinterpret_cast<std::uintptr_t>(srt.data()), std::as_bytes(std::span(srt))},
+        {reinterpret_cast<std::uintptr_t>(keys.data()), std::as_bytes(std::span(keys))},
+        {reinterpret_cast<std::uintptr_t>(output.data()), std::as_bytes(std::span(output))},
+        {reinterpret_cast<std::uintptr_t>(shared.table.data()), std::as_bytes(std::span(shared.table))},
+    }};
+    auto request = TableRequest(code, userData);
+    request.shader.codeAddress = 0x3e200u;
+    request.context.compute->groupIdEnable = {true, false, false};
+    request.context.memory = regions;
+    request.target.bindlessImages = true;
+    const auto plan = GetResourcePlan(request);
+    std::uint32_t imageTable = 0xffffffffu;
+    std::uint32_t samplerTable = 0xffffffffu;
+    for (std::uint32_t index = 0; index < plan->info.images.size(); ++index) if (plan->info.images[index].table != NoTable) imageTable = plan->info.images[index].table;
+    for (std::uint32_t index = 0; index < plan->info.samplers.size(); ++index) if (plan->info.samplers[index].table != NoTable) samplerTable = plan->info.samplers[index].table;
+    require(imageTable != 0xffffffffu && samplerTable != 0xffffffffu, "bindless shared page access: the fixture did not plan an image and a sampler table");
+    RequestMemoryView view(regions);
+    const auto capture = CaptureResources(request, view.MakeRuntime(userData, request.shader.codeAddress));
+    const auto& tables = capture->snapshot.tables.tables;
+    const auto unmapped = Abi::PoisonCode(static_cast<std::uint32_t>(Abi::PoisonReason::Unmapped));
+    const auto allUnmapped = [&](const auto& column) {
+        return !column.codes.empty() && std::all_of(column.codes.begin(), column.codes.end(), [&](std::uint32_t entry) { return entry == unmapped; });
+    };
+    require(tables.size() == 2u, "bindless shared page access: the shared page fixture did not capture both tables");
+    const auto& image = tables.at(imageTable);
+    const auto& sampler = tables.at(samplerTable);
+    require(image.codes.size() == shared.table.size() && std::none_of(image.codes.begin(), image.codes.end(), [&](std::uint32_t entry) { return entry == unmapped; }), "bindless shared page access: the covered image table was marked unmapped");
+    require(sampler.codes.size() == shared.samplers.size() && allUnmapped(sampler), "bindless shared page access: a sampler table outside the covered subrange reused the image table's page access");
+}
+
 void verifyBindlessHeapLowering() {
     using namespace ShaderRecompiler;
     static TableTexture textures[2];
@@ -18142,6 +18215,7 @@ int main(int argc, char** argv) {
             verifyPointerHopRuntimeHeap();
             verifyWaterfallImageTable();
             verifySplitWaterfallImageTable();
+            verifyBindlessSharedPageAccess();
             verifyBindlessHeapLowering();
             verifyMeshRuntimeImageAddress();
             std::cout << "Image table keys, maps, records and registration passed\n";

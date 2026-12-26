@@ -959,15 +959,33 @@ private:
         return runtime.accessible == nullptr || runtime.accessible(runtime.userContext, address, bytes);
     }
 
+    struct PageRangeKey {
+        std::uint64_t page = 0;
+        std::uint64_t first = 0;
+        std::uint64_t last = 0;
+
+        bool operator==(const PageRangeKey& other) const = default;
+    };
+
+    struct PageRangeKeyHash {
+        std::size_t operator()(const PageRangeKey& key) const {
+            std::uint64_t hash = key.page;
+            hash ^= key.first + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u);
+            hash ^= key.last + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u);
+            return static_cast<std::size_t>(hash);
+        }
+    };
+
     bool PageAccessible(std::uint64_t address, std::uint64_t begin, std::uint64_t end) {
         indirectDword = 0u;
         accessibleChecks = 0u;
         const auto page = address & ~(PageBytes - 1u);
-        if (const auto found = pages.find(page); found != pages.end()) return found->second;
         const auto first = std::max(page, begin);
         const auto last = std::min(page + PageBytes, end);
+        const PageRangeKey key{page, first, last};
+        if (const auto found = pages.find(key); found != pages.end()) return found->second;
         const bool accessible = first < last && Accessible(first, last - first);
-        pages.emplace(page, accessible);
+        pages.emplace(key, accessible);
         return accessible;
     }
 
@@ -2028,7 +2046,7 @@ private:
     std::vector<ParentScan> parentScans;
     std::map<std::uint32_t, ColumnRecords> columns;
     HashScratchIndex wordsIndex{threadScratch<HashSlot, WordsIndexTag>()};
-    std::unordered_map<std::uint64_t, bool> pages;
+    std::unordered_map<PageRangeKey, bool, PageRangeKeyHash> pages;
     std::unordered_map<std::uint64_t, bool> wholePages;
     SrtWriteStamp stamp;
     std::vector<std::pair<std::uint64_t, std::uint32_t>> comparedRuns;
