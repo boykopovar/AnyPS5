@@ -520,8 +520,11 @@ def analyze_capture(path, options):
                     item["quality"]["warnings"].append("Summary reports dropped events")
                 if len(records) == 1:
                     row = records[0]
-                    item["performance"] = {"frame_time_" + k + "_ms": row["frame_ms"][k] for k in performance.PERCENTILES}
-                    item["gpu"] = {"gpu_busy_ms_per_present": row["gpu_busy_ms_per_present"]}
+                    if row["presents"]:
+                        item["performance"] = {"frame_time_" + k + "_ms": row["frame_ms"][k] for k in performance.PERCENTILES}
+                        item["gpu"] = {"gpu_busy_ms_per_present": row["gpu_busy_ms_per_present"]}
+                    else:
+                        item["quality"]["unavailable"].append("No presents for frame or per-present timings")
                     if "worker_busy_pct" in row:
                         item["cpu"] = row["worker_busy_pct"]
                     if "device_allocations" in row:

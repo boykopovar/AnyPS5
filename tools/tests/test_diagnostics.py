@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest import mock
 
-from test_trace_digest import EVENTS, SUMMARY
+from test_trace_digest import EVENTS, SUMMARY, interval_line
 import diagnostic_engine as engine
 
 
@@ -327,6 +327,20 @@ class DiagnosticsTests(unittest.TestCase):
                 self.assertIsNone(item["metadata"]["summary"])
                 self.assertEqual(item["frames"]["window_ms"], 30)
                 self.assertEqual(item["performance"]["frame_time_max_ms"], 20)
+
+    def test_empty_interval_has_no_per_present_baseline(self):
+        before, after = self.folder / "before.jsonl", self.folder / "after.jsonl"
+        empty = interval_line(0, 30, 0, 0, presents=0, frame_ms=dict(p50=0, p90=0, p99=0, max=0))
+        before.write_text(json.dumps(empty), encoding="utf8")
+        after.write_text(json.dumps(interval_line(0, 30, 20, 5)), encoding="utf8")
+        item = self.cli("analyze", before)["artifacts"][0]
+        self.assertNotIn("performance", item)
+        self.assertNotIn("gpu", item)
+        self.assertEqual(item["metadata"], [empty])
+        metrics = self.cli("compare", before, after)["comparisons"][0]["metrics"]
+        for key in ("frame_time_p99_ms", "gpu.gpu_busy_ms_per_present"):
+            self.assertIsNone(metrics[key]["baseline"])
+            self.assertIsNone(metrics[key]["change"])
 
     def test_summary_byte_order_mark(self):
         path = self.folder / "aps5-summary.jsonl"
