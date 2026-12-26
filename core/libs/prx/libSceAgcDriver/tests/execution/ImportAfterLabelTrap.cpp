@@ -436,7 +436,7 @@ bool RunLabelAfterRefusal(AgcDriver::VulkanDevice& device, bool unrelatedMap, bo
     std::uint32_t stamp = 0;
     const auto label = [&] {
         const auto value = ++stamp;
-        static_cast<void>(device.WriteLabelOnGpu(labelAt, std::as_bytes(std::span(&value, 1)), value, 0, false));
+        static_cast<void>(device.WriteLabelOnGpu(labelAt, std::as_bytes(std::span(&value, 1)), sizeof(value), value, 0, false));
     };
     const auto trapped = [&] { return Trapped(resource.baseAddress, bytes); };
     const auto joined = [&] { return HostImportJoinedFor(context, address + HalfBytes - Unit, 2 * Unit); };
