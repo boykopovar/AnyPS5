@@ -1,0 +1,5 @@
+# libSceNKWebKit
+
+## change [WebKit API objects]
+
+- [WebKit API objects](../../../core/libs/prx/libSceNKWebKit/src/Object.hpp) (libSceNKWebKit) - `WK*` objects are host objects that cannot be passed to a console WebKit module, because the object layouts there are unverified. They are numbered as `API::Object::Type` in [APIObject.h](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebKit/Shared/API/APIObject.h) of upstream 613.1.17, without the types PlayStation builds leave out; `PopupMenuItem` and `AccessibilityObject` follow as in [Sony's copy](https://www.playstation.com/en-us/oss/ps5/webkit/) (WebKit-800.zip). A program of SDK version below 6.00 or from 9.00 reads the numbers of 610.2.2 or 616.1.27, our rule. Only 88 for `Preferences` was read from a module, in [#13936](https://github.com/boykopovar/AnyPS5/pull/13936). `MediaSessionMetadata`, and `BundlePageGroup` from 6.00 on, have no number there and take free ones. A null or wrong-type reference throws where WebKit dereferences it.

@@ -1,0 +1,220 @@
+// Derived from neonmodder123/PS5-WebKit-11.x/Source/WebKit/UIProcess/WebPageProxy.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from neonmodder123/PS5-WebKit-11.x/Source/WebCore/loader/FrameLoader.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+/*
+ * Copyright (C) 2010-2023 Apple Inc. All rights reserved.
+ * Copyright (C) 2012 Intel Corporation. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. AND ITS CONTRIBUTORS ``AS IS''
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL APPLE INC. OR ITS CONTRIBUTORS
+ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
+ * THE POSSIBILITY OF SUCH DAMAGE.
+ */
+/*
+ * Copyright (C) 2006-2022 Apple Inc. All rights reserved.
+ * Copyright (C) 2008 Nokia Corporation and/or its subsidiary(-ies)
+ * Copyright (C) 2008, 2009 Torch Mobile Inc. All rights reserved. (http://www.torchmobile.com/)
+ * Copyright (C) 2008 Alp Toker <alp@atoker.com>
+ * Copyright (C) Research In Motion Limited 2009. All rights reserved.
+ * Copyright (C) 2011 Kris Jordan <krisjordan@gmail.com>
+ * Copyright (C) 2011 Google Inc. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1.  Redistributions of source code must retain the above copyright
+ *     notice, this list of conditions and the following disclaimer.
+ * 2.  Redistributions in binary form must reproduce the above copyright
+ *     notice, this list of conditions and the following disclaimer in the
+ *     documentation and/or other materials provided with the distribution.
+ * 3.  Neither the name of Apple Inc. ("Apple") nor the names of
+ *     its contributors may be used to endorse or promote products derived
+ *     from this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE AND ITS CONTRIBUTORS "AS IS" AND ANY
+ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL APPLE OR ITS CONTRIBUTORS BE LIABLE FOR ANY
+ * DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ * ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+#pragma once
+
+#include "prx/libSceNKWebKit/include/PageLoadExports.hpp"
+#include "prx/libSceNKWebKit/src/Object.hpp"
+#include "prx/libSceNKWebKit/src/PageLoadState.hpp"
+#include "prx/libSceNKWebKit/src/Types.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace NKWebKit {
+
+class Page;
+
+struct WebProcess {
+    using Answer = std::function<void(bool isFromWebPage)>;
+
+    WebProcess() = default;
+    WebProcess(const WebProcess&) = delete;
+    WebProcess& operator=(const WebProcess&) = delete;
+    ~WebProcess() { answerOpenQuestions(); }
+
+    bool launched = false;
+    bool running = false;
+    std::int32_t identifier = 0;
+    std::vector<Page*> pages;
+    std::size_t shutdownPreventingScopes = 0;
+
+    std::uint64_t Ask(Answer answer);
+    void AnswerQuestion(std::uint64_t question);
+    void End();
+    void MaybeShutDown() {
+        if (pages.empty() && shutdownPreventingScopes == 0) End();
+    }
+
+private:
+    void answerOpenQuestions();
+
+    std::map<std::uint64_t, Answer> openQuestions;
+    std::uint64_t lastQuestion = 0;
+};
+
+struct DocumentLoad {
+    Retained<Navigation> navigation;
+    std::string url;
+    std::string mimeType;
+    std::optional<std::u16string> title;
+    bool usesDefaultEncoding = false;
+    bool isEmpty = false;
+    bool usesNetwork = false;
+};
+
+class PageLoader {
+public:
+    PageLoader(Page& page, std::shared_ptr<WebProcess> process);
+    PageLoader(const PageLoader&) = delete;
+    PageLoader& operator=(const PageLoader&) = delete;
+    ~PageLoader();
+
+    static PageLoader& Of(const void* pageRef, const char* function);
+    static PageLoader& OfMutable(const void* pageRef, const char* function);
+
+    void InitializeWebPage();
+    void LoadData(const std::vector<std::uint8_t>& data, const std::string& mimeType, const std::optional<std::u16string>& encoding, std::string baseURL, const char* function);
+    void StopLoading();
+    void FocusMainFrame();
+    void Close();
+    void Terminate();
+    void RequireNoWebPage(const char* function) const;
+    void AskWebPage(WebProcess::Answer answer, bool endsWithCommit);
+    void AskWebPageForText(std::function<void()> answerEmpty, const char* function);
+    void RequireNoDocument(const char* function) const;
+    void RequireNoRenderTree(const char* function) const;
+    void RequireNoPages(const char* function) const;
+    std::shared_ptr<WebProcess> EnsureRunningProcess(const char* function);
+    std::vector<Page*> RelatedPages() const;
+    std::int32_t ProcessIdentifier() const;
+
+    void SetStateClient(const WKPageStateClientV0& client) { pageLoadState.SetClient(client); }
+    void SetNavigationClient(const WKPageNavigationClientV3& client) { navigationClient = client; }
+    void SetLoaderClient(const WKPageLoaderClientV6& client) { loaderClient = client; }
+
+private:
+    using Load = std::shared_ptr<const DocumentLoad>;
+
+    struct Link {
+        Page* page;
+    };
+
+    struct Question {
+        std::uint64_t identifier;
+        WebProcess::Answer answer;
+        bool endsWithCommit;
+    };
+
+    bool hasRunningProcess() const;
+    void post(std::function<void(PageLoader&)> message);
+    void postByWayOfNetworkProcess(std::function<void(PageLoader&)> message);
+    void answerQuestion(std::uint64_t question);
+    void endQuestions(bool onlyThoseEndingWithCommit);
+    void launchProcess(const char* function);
+    void leaveProcess();
+    void disconnectFrame();
+    void resetStateAfterProcessExited();
+    static void resetPagesAndDispatchTermination(std::span<const Retained<Page>> pages, const std::function<void()>& dispatch);
+    void dispatchProcessDidTerminate();
+    void setUpPolicyListener(const Load& load, FramePolicyListener& listener);
+    void receivedPolicyDecision(const Load& load, const FramePolicyListener& listener);
+    void callNavigationClient(WKPageNavigationCallback WKPageNavigationClientV0::*callback, const Load& load);
+    void callLoaderClient(WKPageFrameLoadCallback WKPageLoaderClientV0::*callback, const Retained<Frame>& frame);
+
+    void didCreateMainFrame();
+    void decidePolicyForNavigationAction(const Load& load);
+    void didStartProgress();
+    void didFinishProgress();
+    void setNetworkRequestsInProgress(bool networkRequestsInProgress);
+    void didStartProvisionalLoad(const Load& load);
+    void didFailProvisionalLoad(const Load& load);
+    void didCommitLoad(const Load& load);
+    void didFinishDocumentLoad(const Load& load);
+    void didReachLayoutMilestone();
+    void didFinishLoad(const Load& load);
+    void didReceiveTitle(const std::u16string& title);
+
+    void webPageLoadData(const Load& load);
+    void webPageStopLoading();
+    void webPageCancelProvisionalLoad();
+    void webPageReceivedPolicyDecision(const Load& load, bool use);
+    void webPageLoadSubstituteData(const Load& load);
+    void webPageUpdateTitle(const Load& load);
+
+    Page& page;
+    PageLoadState pageLoadState;
+    WKPageNavigationClientV3 navigationClient{};
+    std::optional<WKPageLoaderClientV6> loaderClient;
+    std::shared_ptr<WebProcess> process;
+    bool isAttachedToProcess = false;
+    bool isWebPageClosed = false;
+    bool lostDocument = false;
+    bool lostPagedDocument = false;
+    std::shared_ptr<Link> link;
+    Retained<FramePolicyListener> activeListener;
+    std::uint64_t lastNavigationID = 0;
+    std::vector<Question> openQuestions;
+    std::uint64_t lastQuestion = 0;
+
+    Load policyLoad;
+    Load provisionalLoad;
+    Load documentLoad;
+};
+
+}  // namespace NKWebKit

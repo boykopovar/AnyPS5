@@ -5,6 +5,7 @@
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -14,6 +15,9 @@
 #include <vector>
 
 namespace NKWebKit {
+
+class PageLoader;
+struct WebProcess;
 
 class PageConfiguration final : public ObjectOf<ObjectType::PageConfiguration> {
 public:
@@ -108,6 +112,11 @@ public:
     bool allowsRemoteInspection = false;
     Retained<URL> pendingAPIRequestURL;
     Retained<PageConfiguration> configuration;
+    Retained<Object> preferences;
+    Retained<Frame> focusedFrame;
+    Retained<Object> backForwardList;
+    View* view = nullptr;
+    std::shared_ptr<PageLoader> loader;
 };
 class WebsiteDataStore : public ObjectOf<ObjectType::WebsiteDataStore> {
 public:
@@ -135,6 +144,8 @@ public:
     std::set<std::pair<std::string, std::string>> topFrameUniqueRedirectToPairs;
     std::unordered_set<std::string> veryPrevalentResourceHosts;
 };
+const Retained<Object>& DefaultWebsiteDataStore();
+
 inline Page* MutablePage(const void* pageRef, const char* function) {
     auto* page = Cast<Page>(pageRef, function);
     if (page->isSuspended) throw std::logic_error(std::string(function) + ": WKPageRef API called on a suspended page");
@@ -229,6 +240,9 @@ std::uint32_t maximumNumberOfProcesses = 0xffffffffu;
     std::uint32_t terminatedNetworkProcessesCount = 0;
 mutable Retained<IconDatabase> iconDatabase;
     std::optional<std::u16string> iconDatabasePath;
+    Retained<Object> defaultPageGroup;
+    std::shared_ptr<WebProcess> unlaunchedProcess;
+    std::vector<std::weak_ptr<WebProcess>> webProcesses;
 };
 
 class WebsiteDataStoreConfiguration final : public ObjectOf<ObjectType::WebsiteDataStoreConfiguration> {
@@ -287,6 +301,7 @@ public:
 class UserContentController final : public ObjectOf<ObjectType::UserContentController> {
 public:
     std::vector<Retained<UserScript>> userScripts;
+    std::vector<Retained<UserStyleSheet>> userStyleSheets;
     std::vector<Retained<Object>> contentRuleLists;
 };
 
@@ -341,7 +356,7 @@ public:
     std::u16string identifier;
     Retained<Object> preferences;
     Retained<UserContentController> userContentController;
-    std::vector<Retained<Object>> userStyleSheets;
+    std::vector<Page*> pages;
     std::u16string userStyleSheetLocation;
 };
 

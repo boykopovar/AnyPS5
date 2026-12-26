@@ -13,7 +13,7 @@ namespace NKWebKit {
 class Preferences final : public ObjectOf<ObjectType::Preferences> {
 public:
     using StringValue = std::optional<std::u16string>;
-    using Value = std::variant<std::monostate, bool, std::uint32_t, double, StringValue>;
+    using Value = std::variant<bool, std::uint32_t, double, StringValue, std::monostate>;
 
     explicit Preferences(StringValue identifier = std::nullopt);
     Preferences(const Preferences& other);
@@ -22,7 +22,8 @@ public:
     double GetDouble(std::u16string_view key) const;
     StringValue GetString(std::u16string_view key) const;
     void Set(std::u16string_view key, Value value);
-    void SetFeature(std::u16string_view key, bool value);
+    void SetExperimentalFeature(std::u16string_view key, bool value);
+    void SetInternalDebugFeature(std::u16string_view key, bool value);
     void EnableAllExperimentalFeatures();
     void ResetAllInternalDebugFeatures();
 
