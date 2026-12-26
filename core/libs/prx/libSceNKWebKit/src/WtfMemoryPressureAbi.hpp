@@ -86,7 +86,33 @@ struct FunctionTimer {
     VoidCallableWrapper* function;
 };
 
-struct MemoryPressureHandler {
+struct MemberFunctionTimer {
+    TimerBase base;
+    void* function;
+    std::ptrdiff_t adjustment;
+    void* object;
+};
+
+struct MemoryPressureHandler;
+
+struct MemoryPressureHandler610 {
+    unsigned pageCount;
+    bool isUnderMemoryPressure;
+    bool isInstalled;
+    bool isSimulatingMemoryPressure;
+    bool shouldLogMemoryPressureEvents;
+    bool hasReportedInactiveLimitExceededWhileActive;
+    WebsamProcessState processState;
+    MemoryUsagePolicy memoryUsagePolicy;
+    FunctionTimer* measurementTimer;
+    VoidCallableWrapper* memoryKillCallback;
+    MemoryStatusCallable* memoryPressureStatusChangedCallback;
+    VoidCallableWrapper* inactiveLimitExceededWhileActiveCallback;
+    LowMemoryCallable* lowMemoryHandler;
+    MemberFunctionTimer holdOffTimer;
+};
+
+struct MemoryPressureHandler613 {
     unsigned pageCount;
     MemoryPressureStatus memoryPressureStatus;
     bool isInstalled;
@@ -104,26 +130,70 @@ struct MemoryPressureHandler {
     FunctionTimer holdOffTimer;
 };
 
+struct MemoryPressureHandler616 {
+    unsigned pageCount;
+    MemoryPressureStatus memoryPressureStatus;
+    bool isInstalled;
+    bool isSimulatingMemoryPressure;
+    bool shouldLogMemoryPressureEvents;
+    WebsamProcessState processState;
+    MemoryUsagePolicy memoryUsagePolicy;
+    FunctionTimer* measurementTimer;
+    VoidCallableWrapper* memoryKillCallback;
+    MemoryStatusCallable* memoryPressureStatusChangedCallback;
+    LowMemoryCallable* lowMemoryHandler;
+    MemoryPressureConfiguration configuration;
+    FunctionTimer holdOffTimer;
+};
+
 static_assert(sizeof(FunctionTimer) == 32);
 static_assert(offsetof(FunctionTimer, function) == 24);
 static_assert(sizeof(MemoryPressureConfiguration) == 48);
 static_assert(offsetof(MemoryPressureConfiguration, killThresholdFraction) == 24);
 static_assert(offsetof(OptionalFraction, hasValue) == 8);
 static_assert(offsetof(MemoryPressureConfiguration, pollInterval) == 40);
-static_assert(sizeof(MemoryPressureHandler) == 136);
-static_assert(offsetof(MemoryPressureHandler, memoryPressureStatus) == 4);
-static_assert(offsetof(MemoryPressureHandler, isInstalled) == 5);
-static_assert(offsetof(MemoryPressureHandler, isSimulatingMemoryPressure) == 6);
-static_assert(offsetof(MemoryPressureHandler, shouldLogMemoryPressureEvents) == 7);
-static_assert(offsetof(MemoryPressureHandler, hasReportedInactiveLimitExceededWhileActive) == 8);
-static_assert(offsetof(MemoryPressureHandler, processState) == 9);
-static_assert(offsetof(MemoryPressureHandler, memoryUsagePolicy) == 10);
-static_assert(offsetof(MemoryPressureHandler, measurementTimer) == 16);
-static_assert(offsetof(MemoryPressureHandler, memoryKillCallback) == 24);
-static_assert(offsetof(MemoryPressureHandler, memoryPressureStatusChangedCallback) == 32);
-static_assert(offsetof(MemoryPressureHandler, inactiveLimitExceededWhileActiveCallback) == 40);
-static_assert(offsetof(MemoryPressureHandler, lowMemoryHandler) == 48);
-static_assert(offsetof(MemoryPressureHandler, configuration) == 56);
-static_assert(offsetof(MemoryPressureHandler, holdOffTimer) == 104);
+static_assert(sizeof(MemoryPressureHandler613) == 136);
+static_assert(offsetof(MemoryPressureHandler613, memoryPressureStatus) == 4);
+static_assert(offsetof(MemoryPressureHandler613, isInstalled) == 5);
+static_assert(offsetof(MemoryPressureHandler613, isSimulatingMemoryPressure) == 6);
+static_assert(offsetof(MemoryPressureHandler613, shouldLogMemoryPressureEvents) == 7);
+static_assert(offsetof(MemoryPressureHandler613, hasReportedInactiveLimitExceededWhileActive) == 8);
+static_assert(offsetof(MemoryPressureHandler613, processState) == 9);
+static_assert(offsetof(MemoryPressureHandler613, memoryUsagePolicy) == 10);
+static_assert(offsetof(MemoryPressureHandler613, measurementTimer) == 16);
+static_assert(offsetof(MemoryPressureHandler613, memoryKillCallback) == 24);
+static_assert(offsetof(MemoryPressureHandler613, memoryPressureStatusChangedCallback) == 32);
+static_assert(offsetof(MemoryPressureHandler613, inactiveLimitExceededWhileActiveCallback) == 40);
+static_assert(offsetof(MemoryPressureHandler613, lowMemoryHandler) == 48);
+static_assert(offsetof(MemoryPressureHandler613, configuration) == 56);
+static_assert(offsetof(MemoryPressureHandler613, holdOffTimer) == 104);
+static_assert(sizeof(MemberFunctionTimer) == 48);
+static_assert(sizeof(MemoryPressureHandler610) == 104);
+static_assert(offsetof(MemoryPressureHandler610, isUnderMemoryPressure) == 4);
+static_assert(offsetof(MemoryPressureHandler610, isInstalled) == 5);
+static_assert(offsetof(MemoryPressureHandler610, isSimulatingMemoryPressure) == 6);
+static_assert(offsetof(MemoryPressureHandler610, shouldLogMemoryPressureEvents) == 7);
+static_assert(offsetof(MemoryPressureHandler610, hasReportedInactiveLimitExceededWhileActive) == 8);
+static_assert(offsetof(MemoryPressureHandler610, processState) == 9);
+static_assert(offsetof(MemoryPressureHandler610, memoryUsagePolicy) == 10);
+static_assert(offsetof(MemoryPressureHandler610, measurementTimer) == 16);
+static_assert(offsetof(MemoryPressureHandler610, memoryKillCallback) == 24);
+static_assert(offsetof(MemoryPressureHandler610, memoryPressureStatusChangedCallback) == 32);
+static_assert(offsetof(MemoryPressureHandler610, inactiveLimitExceededWhileActiveCallback) == 40);
+static_assert(offsetof(MemoryPressureHandler610, lowMemoryHandler) == 48);
+static_assert(offsetof(MemoryPressureHandler610, holdOffTimer) == 56);
+static_assert(sizeof(MemoryPressureHandler616) == 128);
+static_assert(offsetof(MemoryPressureHandler616, memoryPressureStatus) == 4);
+static_assert(offsetof(MemoryPressureHandler616, isInstalled) == 5);
+static_assert(offsetof(MemoryPressureHandler616, isSimulatingMemoryPressure) == 6);
+static_assert(offsetof(MemoryPressureHandler616, shouldLogMemoryPressureEvents) == 7);
+static_assert(offsetof(MemoryPressureHandler616, processState) == 8);
+static_assert(offsetof(MemoryPressureHandler616, memoryUsagePolicy) == 9);
+static_assert(offsetof(MemoryPressureHandler616, measurementTimer) == 16);
+static_assert(offsetof(MemoryPressureHandler616, memoryKillCallback) == 24);
+static_assert(offsetof(MemoryPressureHandler616, memoryPressureStatusChangedCallback) == 32);
+static_assert(offsetof(MemoryPressureHandler616, lowMemoryHandler) == 40);
+static_assert(offsetof(MemoryPressureHandler616, configuration) == 48);
+static_assert(offsetof(MemoryPressureHandler616, holdOffTimer) == 96);
 
 }  // namespace NKWebKit::WtfAbi

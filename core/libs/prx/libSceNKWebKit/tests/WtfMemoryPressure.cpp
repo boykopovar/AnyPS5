@@ -2,6 +2,7 @@
 #include "prx/libSceNKWebKit/include/WtfMemoryPressureExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfRunLoopExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfSystemExports.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
@@ -61,8 +62,13 @@ LowMemoryCallable lowMemoryCallable{&lowMemoryVtable};
 VoidCallableWrapper killCallable{&killVtable};
 VoidCallableWrapper limitExceededCallable{&limitExceededVtable};
 
-MemoryPressureHandler& Handler() {
-    return *_ZN3WTF21MemoryPressureHandler9singletonEv();
+MemoryPressureHandler* Self() {
+    return _ZN3WTF21MemoryPressureHandler9singletonEv();
+}
+
+template<typename THandler>
+THandler& Handler() {
+    return *reinterpret_cast<THandler*>(Self());
 }
 
 std::string TakeEvents() {
@@ -74,90 +80,128 @@ void Cycle() {
 }
 
 void Install() {
-    _ZN3WTF21MemoryPressureHandler7installEv(&Handler());
+    _ZN3WTF21MemoryPressureHandler7installEv(Self());
 }
 
 void Trigger(bool critical) {
-    _ZN3WTF21MemoryPressureHandler26triggerMemoryPressureEventEb(&Handler(), critical);
+    _ZN3WTF21MemoryPressureHandler26triggerMemoryPressureEventEb(Self(), critical);
 }
 
+template<typename THandler>
 double HoldOffTime() {
-    return _ZNK3WTF7RunLoop9TimerBase16secondsUntilFireEv(&Handler().holdOffTimer.base);
+    return _ZNK3WTF7RunLoop9TimerBase16secondsUntilFireEv(&Handler<THandler>().holdOffTimer.base);
 }
 
+template<typename THandler>
 void EndHoldOff() {
-    _ZN3WTF7RunLoop9TimerBase4stopEv(&Handler().holdOffTimer.base);
+    _ZN3WTF7RunLoop9TimerBase4stopEv(&Handler<THandler>().holdOffTimer.base);
 }
 
 void UseMonitor(bool use) {
-    _ZN3WTF21MemoryPressureHandler33setShouldUsePeriodicMemoryMonitorEb(&Handler(), use);
+    _ZN3WTF21MemoryPressureHandler33setShouldUsePeriodicMemoryMonitorEb(Self(), use);
 }
 
 template<typename TField>
 TField& At(std::size_t offset) {
-    return *reinterpret_cast<TField*>(reinterpret_cast<std::byte*>(&Handler()) + offset);
+    return *reinterpret_cast<TField*>(reinterpret_cast<std::byte*>(Self()) + offset);
 }
 
+struct FieldOffsets {
+    std::size_t status;
+    std::size_t processState;
+    std::size_t lowMemoryHandler;
+    std::size_t configuration;
+    std::size_t holdOffTimer;
+};
+
+template<typename THandler>
+constexpr FieldOffsets Offsets = {4, 9, 48, 0, 56};
+
+template<>
+constexpr FieldOffsets Offsets<MemoryPressureHandler613> = {4, 9, 48, 56, 104};
+
+template<>
+constexpr FieldOffsets Offsets<MemoryPressureHandler616> = {4, 8, 40, 48, 96};
+
+template<typename THandler>
 void TestDefaults() {
-    MemoryPressureHandler& handler = Handler();
-    Require(&handler == &Handler());
-    Require(!handler.pageCount && handler.memoryPressureStatus == MemoryPressureStatus::Normal && !handler.isInstalled && !handler.isSimulatingMemoryPressure && handler.shouldLogMemoryPressureEvents);
+    THandler& handler = Handler<THandler>();
+    Require(&handler == &Handler<THandler>());
+    Require(!handler.pageCount && !At<std::uint8_t>(Offsets<THandler>.status) && !handler.isInstalled && !handler.isSimulatingMemoryPressure && handler.shouldLogMemoryPressureEvents);
     Require(handler.processState == WebsamProcessState::Inactive && handler.memoryUsagePolicy == MemoryUsagePolicy::Unrestricted && !handler.measurementTimer);
-    Require(handler.configuration.baseThreshold == std::min<std::size_t>(3 * GB, _ZN3WTF7ramSizeEv()));
-    Require(handler.configuration.conservativeThresholdFraction == 0.33 && handler.configuration.strictThresholdFraction == 0.5);
-    Require(!handler.configuration.killThresholdFraction.hasValue && handler.configuration.pollInterval == 30);
     Require(handler.holdOffTimer.base.runLoop == _ZN3WTF7RunLoop4mainEv() && !_ZNK3WTF7RunLoop9TimerBase8isActiveEv(&handler.holdOffTimer.base));
     _ZN3WTF21MemoryPressureHandler12setPageCountEj(9);
-    _ZN3WTF21MemoryPressureHandler15setProcessStateENS_18WebsamProcessStateE(&handler, WebsamProcessState::Active);
-    Require(handler.pageCount == 9 && handler.processState == WebsamProcessState::Active);
-    Require(At<unsigned>(0) == 9 && At<std::uint8_t>(9) == 0 && At<void*>(112) == _ZN3WTF7RunLoop4mainEv());
-    Require(At<double>(64) == 0.33 && At<double>(72) == 0.5 && !At<bool>(88) && At<double>(96) == 30);
+    Require(At<std::uint8_t>(Offsets<THandler>.processState) == 1);
+    _ZN3WTF21MemoryPressureHandler15setProcessStateENS_18WebsamProcessStateE(Self(), WebsamProcessState::Active);
+    Require(At<unsigned>(0) == 9 && At<std::uint8_t>(Offsets<THandler>.processState) == 0 && At<void*>(Offsets<THandler>.holdOffTimer + 8) == _ZN3WTF7RunLoop4mainEv());
     _ZN3WTF21MemoryPressureHandler12setPageCountEj(0);
+    if constexpr (requires { handler.configuration; }) {
+        const std::size_t configuration = Offsets<THandler>.configuration;
+        Require(At<std::size_t>(configuration) == std::min<std::size_t>(3 * GB, _ZN3WTF7ramSizeEv()));
+        Require(At<double>(configuration + 8) == 0.33 && At<double>(configuration + 16) == 0.5 && !At<bool>(configuration + 32) && At<double>(configuration + 40) == 30);
+    }
 }
 
+template<typename THandler>
+constexpr const char* StatusUnderPressure = "S2";
+
+template<>
+constexpr const char* StatusUnderPressure<MemoryPressureHandler610> = "S1";
+
+template<typename THandler>
+constexpr const char* SimulatedStatus = "S0";
+
+template<>
+constexpr const char* SimulatedStatus<MemoryPressureHandler610> = "S1";
+
+template<typename THandler>
 void TestEvents() {
-    MemoryPressureHandler& handler = Handler();
+    THandler& handler = Handler<THandler>();
+    const std::string underPressure = StatusUnderPressure<THandler>;
     Trigger(true);
     Require(TakeEvents().empty());
     Install();
     Require(handler.isInstalled);
     Trigger(false);
-    Require(TakeEvents() == "S2naS0" && !handler.isInstalled && HoldOffTime() > 25 && HoldOffTime() <= 30);
+    Require(TakeEvents() == underPressure + "naS0" && !handler.isInstalled && HoldOffTime<THandler>() > 25 && HoldOffTime<THandler>() <= 30);
     Install();
     Require(!handler.isInstalled);
     Trigger(true);
     Require(TakeEvents().empty());
     _ZN3WTF7RunLoop9TimerBase5startENS_7SecondsEb(&handler.holdOffTimer.base, 0, false);
     Cycle();
-    Require(handler.isInstalled && HoldOffTime() == 0);
+    Require(handler.isInstalled && HoldOffTime<THandler>() == 0);
 
-    std::thread([] {
+    std::thread([&] {
         Trigger(true);
-        Require(TakeEvents() == "S2S0");
+        Require(TakeEvents() == underPressure + "S0");
     }).join();
     Require(handler.isInstalled);
     Cycle();
-    Require(TakeEvents() == "Ca" && !handler.isInstalled && HoldOffTime() > 0);
-    EndHoldOff();
+    Require(TakeEvents() == "Ca" && !handler.isInstalled && HoldOffTime<THandler>() > 0);
+    EndHoldOff<THandler>();
 }
 
+template<typename THandler>
 void TestSimulatedPressure() {
-    MemoryPressureHandler& handler = Handler();
-    _ZN3WTF21MemoryPressureHandler26endSimulatedMemoryPressureEv(&handler);
+    THandler& handler = Handler<THandler>();
+    const std::string simulatedPressure = SimulatedStatus<THandler>;
+    _ZN3WTF21MemoryPressureHandler26endSimulatedMemoryPressureEv(Self());
     Require(TakeEvents().empty());
     Install();
-    _ZN3WTF21MemoryPressureHandler28beginSimulatedMemoryPressureEv(&handler);
-    Require(TakeEvents() == "S0CS" && handler.isSimulatingMemoryPressure && !handler.isInstalled);
-    _ZN3WTF21MemoryPressureHandler28beginSimulatedMemoryPressureEv(&handler);
+    _ZN3WTF21MemoryPressureHandler28beginSimulatedMemoryPressureEv(Self());
+    Require(TakeEvents() == simulatedPressure + "CS" && handler.isSimulatingMemoryPressure && !handler.isInstalled);
+    _ZN3WTF21MemoryPressureHandler28beginSimulatedMemoryPressureEv(Self());
     Require(TakeEvents().empty());
-    _ZN3WTF21MemoryPressureHandler26endSimulatedMemoryPressureEv(&handler);
-    _ZN3WTF21MemoryPressureHandler26endSimulatedMemoryPressureEv(&handler);
+    _ZN3WTF21MemoryPressureHandler26endSimulatedMemoryPressureEv(Self());
+    _ZN3WTF21MemoryPressureHandler26endSimulatedMemoryPressureEv(Self());
     Require(TakeEvents() == "S0" && !handler.isSimulatingMemoryPressure);
-    EndHoldOff();
+    EndHoldOff<THandler>();
 }
 
+template<typename THandler>
 void Measure() {
-    MemoryPressureHandler& handler = Handler();
+    THandler& handler = Handler<THandler>();
     handler.configuration.pollInterval = 0;
     UseMonitor(true);
     Cycle();
@@ -165,8 +209,9 @@ void Measure() {
     Require(!handler.measurementTimer);
 }
 
+template<typename THandler>
 void TestMeasurements() {
-    MemoryPressureHandler& handler = Handler();
+    THandler& handler = Handler<THandler>();
     struct Step {
         double conservative;
         double strict;
@@ -185,43 +230,46 @@ void TestMeasurements() {
     };
     for (const Step& step : steps) {
         handler.configuration = {Huge, step.conservative, step.strict, step.kill, 0};
-        const MemoryUsagePolicy current = _ZN3WTF21MemoryPressureHandler24currentMemoryUsagePolicyEv(&handler);
+        const MemoryUsagePolicy current = _ZN3WTF21MemoryPressureHandler24currentMemoryUsagePolicyEv(Self());
         Require(current == step.policy && TakeEvents().empty());
-        Measure();
+        Measure<THandler>();
         Require(handler.memoryUsagePolicy == step.policy && TakeEvents() == step.events);
     }
 
     const std::size_t footprint = _ZN3WTF15memoryFootprintEv();
     handler.configuration = {footprint, 1000, 1000, {4, true}, 0};
-    Measure();
+    Measure<THandler>();
     Require(TakeEvents().empty());
     handler.configuration.killThresholdFraction.value = 0.25;
-    Measure();
+    Measure<THandler>();
     Require(TakeEvents() == "CSK");
     handler.configuration = {footprint * 4, 0.05, 1, {1, true}, 0};
-    Measure();
+    Measure<THandler>();
     Require(TakeEvents() == "S0na");
     handler.configuration = {footprint * 4, 0, 0.05, {1, true}, 0};
-    Measure();
+    Measure<THandler>();
     Require(TakeEvents() == "S0Ca");
     handler.configuration = {Huge, 1, 1, {}, 0};
-    Measure();
+    Measure<THandler>();
     Require(TakeEvents() == "S0");
-    for (const auto state : {WebsamProcessState::Active, WebsamProcessState::Inactive}) {
-        _ZN3WTF21MemoryPressureHandler15setProcessStateENS_18WebsamProcessStateE(&handler, state);
-        for (const bool reported : {false, true}) {
-            At<bool>(8) = reported;
-            Measure();
-            Require(TakeEvents().empty() && !At<bool>(8) && At<std::uint8_t>(9) == static_cast<std::uint8_t>(state));
+    if constexpr (requires { handler.hasReportedInactiveLimitExceededWhileActive; }) {
+        for (const auto state : {WebsamProcessState::Active, WebsamProcessState::Inactive}) {
+            _ZN3WTF21MemoryPressureHandler15setProcessStateENS_18WebsamProcessStateE(Self(), state);
+            for (const bool reported : {false, true}) {
+                At<bool>(8) = reported;
+                Measure<THandler>();
+                Require(TakeEvents().empty() && !At<bool>(8) && At<std::uint8_t>(9) == static_cast<std::uint8_t>(state));
+            }
         }
+        handler.configuration.killThresholdFraction = {0, true};
+        At<bool>(8) = true;
+        Measure<THandler>();
+        Require(TakeEvents() == "CSK" && At<bool>(8));
+        handler.configuration = {Huge, 1, 1, {}, 0};
+        Measure<THandler>();
+        Require(TakeEvents().empty() && !At<bool>(8));
     }
-    handler.configuration.killThresholdFraction = {0, true};
-    At<bool>(8) = true;
-    Measure();
-    Require(TakeEvents() == "CSK" && At<bool>(8));
-    handler.configuration = {Huge, 1, 1, {}, 0};
-    Measure();
-    Require(TakeEvents().empty() && !At<bool>(8));
+    _ZN3WTF21MemoryPressureHandler15setProcessStateENS_18WebsamProcessStateE(Self(), WebsamProcessState::Inactive);
 
     handler.configuration.pollInterval = 0.001;
     handler.configuration.conservativeThresholdFraction = 0;
@@ -237,6 +285,17 @@ void TestMeasurements() {
     Require(TakeEvents().empty());
 }
 
+void TestDefaultMonitor() {
+    using THandler = MemoryPressureHandler610;
+    THandler& handler = Handler<THandler>();
+    Require(_ZN3WTF21MemoryPressureHandler24currentMemoryUsagePolicyEv(nullptr) == MemoryUsagePolicy::Unrestricted);
+    UseMonitor(true);
+    const double untilFire = _ZNK3WTF7RunLoop9TimerBase16secondsUntilFireEv(&handler.measurementTimer->base);
+    Require(untilFire > 25 && untilFire <= 30);
+    UseMonitor(false);
+    Require(!handler.measurementTimer);
+}
+
 template<typename TAction>
 bool Faults(TAction action) {
     try {
@@ -247,20 +306,24 @@ bool Faults(TAction action) {
     return false;
 }
 
+template<typename THandler>
 void TestMissingCallbacks() {
-    MemoryPressureHandler& handler = Handler();
+    THandler& handler = Handler<THandler>();
     handler.lowMemoryHandler = nullptr;
     handler.memoryPressureStatusChangedCallback = nullptr;
-    _ZN3WTF21MemoryPressureHandler13releaseMemoryENS_8CriticalENS_11SynchronousE(&handler, Critical::Yes, Synchronous::Yes);
+    _ZN3WTF21MemoryPressureHandler13releaseMemoryENS_8CriticalENS_11SynchronousE(Self(), Critical::Yes, Synchronous::Yes);
     Install();
     Trigger(true);
     Require(!handler.isInstalled && TakeEvents().empty());
-    EndHoldOff();
-    handler.memoryKillCallback = nullptr;
-    handler.configuration = {Huge, 1, 1, {0, true}, 0};
-    UseMonitor(true);
-    Require(Faults(Cycle));
-    UseMonitor(false);
+    EndHoldOff<THandler>();
+    if constexpr (requires { handler.configuration; }) {
+        handler.memoryKillCallback = nullptr;
+        handler.configuration = {Huge, 1, 1, {0, true}, 0};
+        UseMonitor(true);
+        Require(Faults(Cycle));
+        UseMonitor(false);
+        Require(Faults([] { _ZN3WTF21MemoryPressureHandler24currentMemoryUsagePolicyEv(nullptr); }));
+    }
     Require(Faults([] { _ZN3WTF21MemoryPressureHandler7installEv(nullptr); }));
 }
 
@@ -277,34 +340,46 @@ void APS5_VABI TriggerAfterTheMainLoop_nid_no_patch(void* value) {
 }
 
 void PrepareExit() {
-    Handler().lowMemoryHandler = &lowMemoryCallable;
-    Handler().memoryPressureStatusChangedCallback = &statusCallable;
+    auto& handler = Handler<MemoryPressureHandler613>();
+    handler.lowMemoryHandler = &lowMemoryCallable;
+    handler.memoryPressureStatusChangedCallback = &statusCallable;
     Install();
-    Require(Handler().isInstalled && events.empty());
+    Require(handler.isInstalled && events.empty());
     Require(pthread_key_create_nid_postfix(&exitKey, reinterpret_cast<pthread_key_destructor_func_t>(TriggerAfterTheMainLoop_nid_no_patch)) == 0);
     Require(pthread_setspecific_nid_postfix(exitKey, &exitKey) == 0);
+}
+
+template<typename THandler>
+void TestVersion(std::uint32_t version) {
+    ProgramSdk::Use(version);
+    TestDefaults<THandler>();
+    if constexpr (requires { Handler<THandler>().inactiveLimitExceededWhileActiveCallback; }) At<VoidCallableWrapper*>(40) = &limitExceededCallable;
+    At<LowMemoryCallable*>(Offsets<THandler>.lowMemoryHandler) = &lowMemoryCallable;
+    At<MemoryStatusCallable*>(32) = &statusCallable;
+    At<VoidCallableWrapper*>(24) = &killCallable;
+    _ZN3WTF21MemoryPressureHandler13releaseMemoryENS_8CriticalENS_11SynchronousE(Self(), Critical::No, Synchronous::Yes);
+    Require(TakeEvents() == "nS");
+    TestEvents<THandler>();
+    TestSimulatedPressure<THandler>();
+    if constexpr (requires { Handler<THandler>().configuration; }) TestMeasurements<THandler>();
+    else TestDefaultMonitor();
+    TestMissingCallbacks<THandler>();
 }
 
 void RunOnTheMainThread() {
     for (int attempt = 0; attempt < 2; ++attempt) Require(Faults([] { _ZN3WTF21MemoryPressureHandler9singletonEv(); }));
     _ZN3WTF20initializeMainThreadEv();
-    TestDefaults();
-    At<LowMemoryCallable*>(48) = &lowMemoryCallable;
-    At<MemoryStatusCallable*>(32) = &statusCallable;
-    At<VoidCallableWrapper*>(24) = &killCallable;
-    At<VoidCallableWrapper*>(40) = &limitExceededCallable;
-    _ZN3WTF21MemoryPressureHandler13releaseMemoryENS_8CriticalENS_11SynchronousE(&Handler(), Critical::No, Synchronous::Yes);
-    Require(TakeEvents() == "nS");
-    TestEvents();
-    TestSimulatedPressure();
-    TestMeasurements();
-    TestMissingCallbacks();
+    TestVersion<MemoryPressureHandler613>(0);
+    TestVersion<MemoryPressureHandler610>(ProgramSdk::Sdk300);
+    TestVersion<MemoryPressureHandler616>(ProgramSdk::Sdk900);
+    ProgramSdk::Use(ProgramSdk::Sdk800);
     PrepareExit();
 }
 
 }
 
 int main() {
+    ProgramSdk::Install();
     std::thread(RunOnTheMainThread).join();
     Require(TakeEvents() == "S2CaS0.");
     std::printf("WTF memory pressure tests passed\n");

@@ -3,6 +3,7 @@
 #include "prx/libSceNKWebKit/include/WtfRunLoopExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfSystemExports.hpp"
 #include "prx/libSceNKWebKit/src/RunLoop.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <cstddef>
@@ -60,37 +61,44 @@ LowMemoryCallable lowMemoryCallable{&lowMemoryVtable};
 VoidCallableWrapper killCallable{&killVtable};
 VoidCallableWrapper limitExceededCallable{&limitExceededVtable};
 
-MemoryPressureHandler& Handler() {
-    return *_ZN3WTF21MemoryPressureHandler9singletonEv();
+MemoryPressureHandler* Self() {
+    return _ZN3WTF21MemoryPressureHandler9singletonEv();
+}
+
+template<typename THandler>
+THandler& Handler() {
+    return *reinterpret_cast<THandler*>(Self());
 }
 
 std::string Measure(std::size_t bytes) {
     footprint = bytes;
-    _ZN3WTF21MemoryPressureHandler33setShouldUsePeriodicMemoryMonitorEb(&Handler(), true);
+    _ZN3WTF21MemoryPressureHandler33setShouldUsePeriodicMemoryMonitorEb(Self(), true);
     _ZN3WTF7RunLoop5cycleEj(0);
-    _ZN3WTF21MemoryPressureHandler33setShouldUsePeriodicMemoryMonitorEb(&Handler(), false);
+    _ZN3WTF21MemoryPressureHandler33setShouldUsePeriodicMemoryMonitorEb(Self(), false);
     return std::exchange(events, {});
 }
 
 void SetState(WebsamProcessState state) {
-    _ZN3WTF21MemoryPressureHandler15setProcessStateENS_18WebsamProcessStateE(&Handler(), state);
+    _ZN3WTF21MemoryPressureHandler15setProcessStateENS_18WebsamProcessStateE(Self(), state);
 }
 
 void SetPageCount(unsigned count) {
     _ZN3WTF21MemoryPressureHandler12setPageCountEj(count);
 }
 
+template<typename THandler>
 void TestPolicyThresholds() {
-    Handler().configuration = {1000, 0.25, 0.5, {}, 0};
+    Handler<THandler>().configuration = {1000, 0.25, 0.5, {}, 0};
     SetState(WebsamProcessState::Active);
     Require(Measure(249).empty());
     Require(Measure(250) == "na");
     Require(Measure(499) == "na");
     Require(Measure(500) == "Ca");
-    Handler().configuration = {Huge, 1, 1, {}, 0};
+    Handler<THandler>().configuration = {Huge, 1, 1, {}, 0};
     Require(Measure(1).empty());
 }
 
+template<typename THandler>
 void TestInactiveProcessIsKilled() {
     SetState(WebsamProcessState::Inactive);
     Require(Measure(3 * GB - 1).empty());
@@ -109,6 +117,7 @@ void TestInactiveProcessIsKilled() {
 }
 
 void TestActiveProcessIsOnlyReported() {
+    using THandler = MemoryPressureHandler613;
     SetState(WebsamProcessState::Active);
     Require(Measure(5 * GB).empty());
     Require(Measure(5 * GB + 1) == "E");
@@ -118,14 +127,83 @@ void TestActiveProcessIsOnlyReported() {
     SetState(WebsamProcessState::Inactive);
     Require(Measure(9 * GB) == "CSK");
     SetState(WebsamProcessState::Active);
-    Handler().configuration.killThresholdFraction = {0.5, true};
-    Handler().configuration.baseThreshold = 8 * GB;
+    Handler<THandler>().configuration.killThresholdFraction = {0.5, true};
+    Handler<THandler>().configuration.baseThreshold = 8 * GB;
     Require(Measure(4 * GB - 1).empty());
     Require(Measure(4 * GB) == "CSK");
-    Handler().configuration = {Huge, 1, 1, {}, 0};
+    Handler<THandler>().configuration = {Huge, 1, 1, {}, 0};
     SetPageCount(0);
 }
 
+void TestActiveProcessIsKilledAtAHigherLimit() {
+    MemoryPressureConfiguration& configuration = Handler<MemoryPressureHandler616>().configuration;
+    SetState(WebsamProcessState::Active);
+    SetPageCount(0);
+    Require(Measure(7 * GB - 1).empty());
+    Require(Measure(7 * GB) == "CSK");
+    SetPageCount(3);
+    ram = 4 * GB;
+    Require(Measure(10 * GB - 1).empty());
+    Require(Measure(10 * GB) == "CSK");
+    ram = 16 * GB + 1;
+    Require(Measure(18 * GB - 1).empty());
+    Require(Measure(18 * GB) == "CSK");
+    ram = 16 * GB;
+    configuration.killThresholdFraction = {0.5, true};
+    configuration.baseThreshold = 8 * GB;
+    Require(Measure(4 * GB - 1).empty());
+    Require(Measure(4 * GB) == "CSK");
+    configuration = {Huge, 1, 1, {}, 0};
+    SetPageCount(0);
+}
+
+std::string FireMonitor(std::size_t bytes) {
+    footprint = bytes;
+    _ZN3WTF21MemoryPressureHandler33setShouldUsePeriodicMemoryMonitorEb(Self(), true);
+    _ZN3WTF7RunLoop9TimerBase5startENS_7SecondsEb(&Handler<MemoryPressureHandler610>().measurementTimer->base, 0, true);
+    _ZN3WTF7RunLoop5cycleEj(0);
+    _ZN3WTF21MemoryPressureHandler33setShouldUsePeriodicMemoryMonitorEb(Self(), false);
+    return std::exchange(events, {});
+}
+
+void TestFixedLimits() {
+    ram = 1000;
+    SetState(WebsamProcessState::Inactive);
+    Require(FireMonitor(329).empty());
+    Require(FireMonitor(330) == "na");
+    Require(FireMonitor(499) == "na");
+    Require(FireMonitor(500) == "Ca");
+    Require(FireMonitor(899) == "Ca");
+    Require(FireMonitor(900) == "CSK");
+    ram = 16 * GB;
+    Require(FireMonitor(static_cast<std::size_t>(0.33 * 3 * GB) - 1).empty());
+    struct Limit {
+        WebsamProcessState state;
+        unsigned pages;
+        std::size_t bytes;
+        const char* below;
+    };
+    const Limit limits[] = {
+        {WebsamProcessState::Inactive, 0, 2 * GB, "Ca"},
+        {WebsamProcessState::Inactive, 1, 2 * GB, "Ca"},
+        {WebsamProcessState::Inactive, 2, 3 * GB, "Ca"},
+        {WebsamProcessState::Inactive, 9, 6 * GB, "Ca"},
+        {WebsamProcessState::Active, 0, 4 * GB, "CaE"},
+        {WebsamProcessState::Active, 3, 6 * GB, "CaE"},
+        {WebsamProcessState::Active, 9, 8 * GB, "CaE"},
+    };
+    for (const Limit& limit : limits) {
+        SetState(WebsamProcessState::Inactive);
+        Require(FireMonitor(GB / 2).empty());
+        SetState(limit.state);
+        SetPageCount(limit.pages);
+        Require(FireMonitor(limit.bytes - 1) == limit.below);
+        Require(FireMonitor(limit.bytes) == "CSK");
+    }
+    SetPageCount(0);
+}
+
+template<typename THandler>
 void TestHoldOffTime() {
     struct Step {
         std::size_t freed;
@@ -142,18 +220,29 @@ void TestHoldOffTime() {
     };
     for (const Step& step : steps) {
         for (const bool critical : {false, true}) {
-            _ZN3WTF21MemoryPressureHandler7installEv(&Handler());
-            Require(Handler().isInstalled);
+            _ZN3WTF21MemoryPressureHandler7installEv(Self());
+            Require(Handler<THandler>().isInstalled);
             footprint = 100 * MB;
             freedByHandler = step.freed;
             secondsInHandler = step.seconds;
-            _ZN3WTF21MemoryPressureHandler26triggerMemoryPressureEventEb(&Handler(), critical);
-            Require(std::exchange(events, {}) == (critical ? "Ca" : "na") && !Handler().isInstalled);
-            const ScheduledTask& holdOff = *Handler().holdOffTimer.base.scheduledTask;
+            _ZN3WTF21MemoryPressureHandler26triggerMemoryPressureEventEb(Self(), critical);
+            Require(std::exchange(events, {}) == (critical ? "Ca" : "na") && !Handler<THandler>().isInstalled);
+            const ScheduledTask& holdOff = *Handler<THandler>().holdOffTimer.base.scheduledTask;
             Require(holdOff.isActive && !holdOff.isRepeating && holdOff.fireInterval == step.holdOff);
-            _ZN3WTF7RunLoop9TimerBase4stopEv(&Handler().holdOffTimer.base);
+            _ZN3WTF7RunLoop9TimerBase4stopEv(&Handler<THandler>().holdOffTimer.base);
         }
     }
+}
+
+template<typename THandler>
+void Prepare(std::uint32_t version) {
+    ProgramSdk::Use(version);
+    THandler& handler = Handler<THandler>();
+    handler.lowMemoryHandler = &lowMemoryCallable;
+    handler.memoryKillCallback = &killCallable;
+    if constexpr (requires { handler.inactiveLimitExceededWhileActiveCallback; }) handler.inactiveLimitExceededWhileActiveCallback = &limitExceededCallable;
+    freedByHandler = 0;
+    secondsInHandler = 0;
 }
 
 }
@@ -183,14 +272,22 @@ WTF::MonotonicTime APS5_VABI _ZN3WTF13MonotonicTime3nowEv() {
 }
 
 int main() {
+    ProgramSdk::Install();
     _ZN3WTF20initializeMainThreadEv();
-    Handler().lowMemoryHandler = &lowMemoryCallable;
-    Handler().memoryKillCallback = &killCallable;
-    Handler().inactiveLimitExceededWhileActiveCallback = &limitExceededCallable;
-    TestPolicyThresholds();
-    TestInactiveProcessIsKilled();
+    Prepare<MemoryPressureHandler613>(0);
+    TestPolicyThresholds<MemoryPressureHandler613>();
+    TestInactiveProcessIsKilled<MemoryPressureHandler613>();
     TestActiveProcessIsOnlyReported();
-    TestHoldOffTime();
+    TestHoldOffTime<MemoryPressureHandler613>();
+    Prepare<MemoryPressureHandler610>(ProgramSdk::Sdk300);
+    TestFixedLimits();
+    TestHoldOffTime<MemoryPressureHandler610>();
+    Prepare<MemoryPressureHandler616>(ProgramSdk::Sdk900);
+    TestPolicyThresholds<MemoryPressureHandler616>();
+    TestInactiveProcessIsKilled<MemoryPressureHandler616>();
+    TestActiveProcessIsKilledAtAHigherLimit();
+    TestHoldOffTime<MemoryPressureHandler616>();
+    ProgramSdk::Use(0);
     std::printf("WTF memory pressure limit tests passed\n");
     return 0;
 }
