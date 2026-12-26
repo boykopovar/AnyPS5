@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/Pthread/include/Cancel.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
@@ -49,6 +50,60 @@ static void CheckRetire() {
         Require(sem_destroy_nid_postfix(&slot) == 0, "semaphore must be destroyable once its count is taken");
     }
     poster.join();
+}
+
+static void CheckBlockingRetire() {
+    constexpr int rounds = 5000;
+    std::atomic<std::uintptr_t*> published{nullptr};
+    std::thread poster([&] {
+        for (int round = 0; round < rounds; ++round) {
+            published.wait(nullptr, std::memory_order_acquire);
+            std::uintptr_t* target = published.exchange(nullptr, std::memory_order_acq_rel);
+            Require(sem_post_nid_postfix(target) == 0, "post to a blocking semaphore its waiter destroys must succeed");
+        }
+    });
+    for (int round = 0; round < rounds; ++round) {
+        std::uintptr_t slot = 0;
+        Require(sem_init_nid_postfix(&slot, 0, 0) == 0, "blocking retired semaphore must initialize");
+        published.store(&slot, std::memory_order_release);
+        published.notify_one();
+        Require(sem_wait_nid_postfix(&slot) == 0, "blocking wait on retired semaphore must succeed");
+        Require(sem_destroy_nid_postfix(&slot) == 0, "semaphore must be destroyable immediately after blocking wait");
+    }
+    poster.join();
+}
+
+static void CheckMultiThreadContentions() {
+    constexpr int ThreadPairs = 4;
+    constexpr int OpsPerThread = 10000;
+    std::uintptr_t sem = 0;
+    Require(sem_init_nid_postfix(&sem, 0, 0) == 0, "contention semaphore must initialize");
+    std::atomic<int> ready{0};
+    std::thread producers[ThreadPairs];
+    std::thread consumers[ThreadPairs];
+    for (int t = 0; t < ThreadPairs; ++t) {
+        producers[t] = std::thread([&] {
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (ready.load(std::memory_order_acquire) < ThreadPairs * 2) std::this_thread::yield();
+            for (int i = 0; i < OpsPerThread; ++i) {
+                Require(sem_post_nid_postfix(&sem) == 0, "concurrent sem_post must succeed");
+            }
+        });
+        consumers[t] = std::thread([&] {
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (ready.load(std::memory_order_acquire) < ThreadPairs * 2) std::this_thread::yield();
+            for (int i = 0; i < OpsPerThread; ++i) {
+                Require(sem_wait_nid_postfix(&sem) == 0, "concurrent sem_wait must succeed");
+            }
+        });
+    }
+    for (auto& producer : producers) producer.join();
+    for (auto& consumer : consumers) consumer.join();
+    int value = -1;
+    Require(sem_getvalue_nid_postfix(&sem, &value) == 0 && value == 0, "balanced contention semaphore count must end at zero");
+    *__error_nid_postfix() = 0;
+    Require(sem_trywait_nid_postfix(&sem) == -1 && *__error_nid_postfix() == 35, "drained contention semaphore must report EAGAIN");
+    Require(sem_destroy_nid_postfix(&sem) == 0, "contention semaphore destroy must succeed");
 }
 
 static KernelTimespec RealtimeAfter(std::int64_t nanoseconds) {
@@ -195,6 +250,89 @@ int main(int argc, char** argv) {
     CheckFutureDeadline();
     CheckRelativeTimeout();
     CheckRetire();
+    CheckBlockingRetire();
+    CheckMultiThreadContentions();
+    {
+        struct CancelWaitArg {
+            std::uintptr_t* sem;
+            bool timed;
+            std::atomic<bool> started{false};
+            std::atomic<bool> acquired{false};
+        };
+        const auto waitEntry = +[](void* raw) -> void* APS5_VABI {
+            auto& arg = *static_cast<CancelWaitArg*>(raw);
+            arg.started.store(true, std::memory_order_release);
+            const int rc = arg.timed
+                ? sem_reltimedwait_np_nid_postfix(arg.sem, 10000000)
+                : sem_wait_nid_postfix(arg.sem);
+            Require(rc == 0, "uncanceled semaphore waiter must acquire");
+            arg.acquired.store(true, std::memory_order_release);
+            return raw;
+        };
+        for (const bool timed : {false, true}) {
+            std::uintptr_t cancelSem = 0;
+            Require(sem_init_nid_postfix(&cancelSem, 0, 0) == 0, "cancel test semaphore must initialize");
+            CancelWaitArg waiter{&cancelSem, timed};
+            Pthread thread = nullptr;
+            Require(scePthreadCreate(&thread, nullptr, waitEntry, &waiter, nullptr) == 0, "create canceled waiter");
+            while (!waiter.started.load(std::memory_order_acquire)) std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            Require(scePthreadCancel(thread) == 0, "cancel blocked waiter");
+            void* joined = nullptr;
+            Require(scePthreadJoin(thread, &joined) == 0 && joined == GUEST_CANCELED, "blocked waiter must exit canceled");
+            Require(!waiter.acquired.load(std::memory_order_acquire), "canceled waiter must not claim a token");
+            int val = -1;
+            Require(sem_getvalue_nid_postfix(&cancelSem, &val) == 0 && val == 0, "canceled wait must leave count zero");
+            Require(sem_post_nid_postfix(&cancelSem) == 0, "post after canceled waiter must succeed");
+            Require(sem_trywait_nid_postfix(&cancelSem) == 0, "trywait after canceled waiter must consume token");
+            Require(sem_destroy_nid_postfix(&cancelSem) == 0, "destroy after canceled waiter must succeed");
+        }
+        for (int round = 0; round < 2000; ++round) {
+            std::uintptr_t raceSem = 0;
+            Require(sem_init_nid_postfix(&raceSem, 0, 0) == 0, "cancel-destroy race semaphore must initialize");
+            CancelWaitArg first{&raceSem, (round & 1) != 0};
+            CancelWaitArg second{&raceSem, (round & 1) != 0};
+            Pthread t1 = nullptr;
+            Pthread t2 = nullptr;
+            Require(scePthreadCreate(&t1, nullptr, waitEntry, &first, nullptr) == 0, "create first race waiter");
+            Require(scePthreadCreate(&t2, nullptr, waitEntry, &second, nullptr) == 0, "create second race waiter");
+            while (!first.started.load(std::memory_order_acquire) || !second.started.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            std::atomic<int> go{0};
+            std::thread poster([&] {
+                go.store(1, std::memory_order_release);
+                while (go.load(std::memory_order_acquire) != 2) {}
+                Require(sem_post_nid_postfix(&raceSem) == 0, "post to race semaphore");
+            });
+            while (go.load(std::memory_order_acquire) != 1) std::this_thread::yield();
+            const auto parkUntil = std::chrono::steady_clock::now() + std::chrono::microseconds(100);
+            while (std::chrono::steady_clock::now() < parkUntil) std::this_thread::yield();
+            go.store(2, std::memory_order_release);
+            const auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds((round % 200) * 250);
+            while (std::chrono::steady_clock::now() < until) {}
+            Require(scePthreadCancel(t1) == 0, "cancel first race waiter");
+            poster.join();
+            void* j1 = nullptr;
+            Require(scePthreadJoin(t1, &j1) == 0 && (j1 == GUEST_CANCELED || j1 == &first), "join first race waiter");
+            if (j1 == &first) {
+                Require(sem_post_nid_postfix(&raceSem) == 0, "post for surviving waiter after first acquired");
+            }
+            const auto waitStart = std::chrono::steady_clock::now();
+            const auto spinUntil = waitStart + std::chrono::milliseconds(5);
+            const auto deadline = waitStart + std::chrono::milliseconds(300);
+            while (!second.acquired.load(std::memory_order_acquire)) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) break;
+                if (now < spinUntil) std::this_thread::yield();
+                else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            Require(second.acquired.load(std::memory_order_acquire), "surviving race waiter lost wakeup after canceled waiter");
+            void* j2 = nullptr;
+            Require(scePthreadJoin(t2, &j2) == 0 && j2 == &second, "join surviving race waiter");
+            Require(sem_destroy_nid_postfix(&raceSem) == 0, "destroy after both waiters finish");
+        }
+    }
 
     Require(sem_init_nid_postfix(&sem, 0, 1) == 0, "renamed semaphore must initialize");
     Require(sem_setname_nid_postfix(&sem, "semaphore") == 0, "first setname must succeed");
