@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2017 Mahdi Mokhtari <mmokhi@FreeBSD.org>
 // SPDX-License-Identifier: BSD-2-Clause
 // Adapted from FreeBSD lib/msun/src/catrig.c (release/11.4.0): https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/lib/msun/src/catrig.c
+// Adapted from FreeBSD lib/msun/src/catrigf.c (release/11.4.0): https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/lib/msun/src/catrigf.c
 // Adapted from FreeBSD lib/msun/src/catrigl.c: https://github.com/freebsd/freebsd-src/blob/0dd5a5603e7a33d976f8e6015620bbc79839c609/lib/msun/src/catrigl.c
 /*-
  * Copyright (c) 2012 Stephen Montgomery-Smith <stephen@FreeBSD.ORG>
@@ -38,17 +39,21 @@
 namespace {
 
 template <class T> struct ComplexOf;
+template <> struct ComplexOf<float> { using Type = __complex__ float; };
 template <> struct ComplexOf<double> { using Type = __complex__ double; };
 template <> struct ComplexOf<long double> { using Type = __complex__ long double; };
 template <class T> using Complex = typename ComplexOf<T>::Type;
 
+static_assert(std::numeric_limits<float>::digits == 24);
 static_assert(std::numeric_limits<double>::digits == 53);
 static_assert(std::numeric_limits<long double>::digits == 53 || std::numeric_limits<long double>::digits == 64 || std::numeric_limits<long double>::digits == 113);
 
 template <class T> constexpr T Epsilon = std::numeric_limits<T>::epsilon();
 template <class T> constexpr int MaxExponent = std::numeric_limits<T>::max_exponent;
 template <class T> constexpr T HalfPi = T(1.57079632679489661923132169163975144L);
-template <class T> constexpr T HalfPiLow = std::numeric_limits<T>::digits == 64    ? T(-2.50827880633416601178e-20L)
+template <class T> constexpr T HalfPiHigh = std::numeric_limits<T>::digits == 24 ? T(0x1.921fb4p+0L) : HalfPi<T>;
+template <class T> constexpr T HalfPiLow = std::numeric_limits<T>::digits == 24   ? T(0x1.4442d2p-24L)
+                                           : std::numeric_limits<T>::digits == 64 ? T(-2.50827880633416601178e-20L)
                                            : std::numeric_limits<T>::digits == 53 ? T(6.12323399573676588613e-17L)
                                                                                  : T(4.33590506506189051239852201302167598e-35L);
 template <class T> constexpr T Ln2 = T(0.693147180559945309417232121458176568L);
@@ -65,18 +70,25 @@ template <class T> constexpr T ACrossover = 10;
 template <class T> constexpr T BCrossover = T(0.6417L);
 const volatile float Tiny = 0x1p-100f;
 
+float Hypot(float x, float y) { return hypotf_nid_postfix(x, y); }
 double Hypot(double x, double y) { return hypot_nid_postfix(x, y); }
 long double Hypot(long double x, long double y) { return hypotl_nid_postfix(x, y); }
+float Sqrt(float x) { return sqrtf_nid_postfix(x); }
 double Sqrt(double x) { return sqrt_nid_postfix(x); }
 long double Sqrt(long double x) { return sqrtl_nid_postfix(x); }
+float Log(float x) { return logf_nid_postfix(x); }
 double Log(double x) { return log_nid_postfix(x); }
 long double Log(long double x) { return logl_nid_postfix(x); }
+float Log1p(float x) { return log1pf_nid_postfix(x); }
 double Log1p(double x) { return log1p_nid_postfix(x); }
 long double Log1p(long double x) { return log1pl_nid_postfix(x); }
+float Atan2(float y, float x) { return atan2f_nid_postfix(y, x); }
 double Atan2(double y, double x) { return atan2_nid_postfix(y, x); }
 long double Atan2(long double y, long double x) { return atan2l_nid_postfix(y, x); }
+float Asin(float x) { return asinf_nid_postfix(x); }
 double Asin(double x) { return asin_nid_postfix(x); }
 long double Asin(long double x) { return asinl_nid_postfix(x); }
+float Acos(float x) { return acosf_nid_postfix(x); }
 double Acos(double x) { return acos_nid_postfix(x); }
 long double Acos(long double x) { return acosl_nid_postfix(x); }
 double Atanh(double x) { return atanh_nid_postfix(x); }
@@ -264,7 +276,7 @@ template <class T> Complex<T> Cacos(Complex<T> z) {
     }
     if (x == 1 && y == 0) return Make<T>(0, -y);
     RaiseInexact();
-    if (ax < Sqrt6Epsilon<T> / 4 && ay < Sqrt6Epsilon<T> / 4) return Make<T>(HalfPi<T> - (x - HalfPiLow<T>), -y);
+    if (ax < Sqrt6Epsilon<T> / 4 && ay < Sqrt6Epsilon<T> / 4) return Make<T>(HalfPiHigh<T> - (x - HalfPiLow<T>), -y);
     const HardWork<T> work = DoHardWork(ay, ax);
     T rx;
     if (work.bUsable) rx = Acos(sx ? -work.b : work.b);
@@ -290,12 +302,16 @@ __complex__ double APS5_VABI catanh_nid_postfix(__complex__ double z) { return C
 __complex__ long double APS5_VABI catanhl_nid_postfix(__complex__ long double z) { return Catanh<long double>(z); }
 __complex__ double APS5_VABI catan_nid_postfix(__complex__ double z) { return Swap<double>(Catanh<double>(Swap<double>(z))); }
 __complex__ long double APS5_VABI catanl_nid_postfix(__complex__ long double z) { return Swap<long double>(Catanh<long double>(Swap<long double>(z))); }
+__complex__ float APS5_VABI casinhf_nid_postfix(__complex__ float z) { return Casinh<float>(z); }
 __complex__ double APS5_VABI casinh_nid_postfix(__complex__ double z) { return Casinh<double>(z); }
 __complex__ long double APS5_VABI casinhl_nid_postfix(__complex__ long double z) { return Casinh<long double>(z); }
+__complex__ float APS5_VABI casinf_nid_postfix(__complex__ float z) { return Swap<float>(Casinh<float>(Swap<float>(z))); }
 __complex__ double APS5_VABI casin_nid_postfix(__complex__ double z) { return Swap<double>(Casinh<double>(Swap<double>(z))); }
 __complex__ long double APS5_VABI casinl_nid_postfix(__complex__ long double z) { return Swap<long double>(Casinh<long double>(Swap<long double>(z))); }
+__complex__ float APS5_VABI cacosf_nid_postfix(__complex__ float z) { return Cacos<float>(z); }
 __complex__ double APS5_VABI cacos_nid_postfix(__complex__ double z) { return Cacos<double>(z); }
 __complex__ long double APS5_VABI cacosl_nid_postfix(__complex__ long double z) { return Cacos<long double>(z); }
+__complex__ float APS5_VABI cacoshf_nid_postfix(__complex__ float z) { return Cacosh<float>(z); }
 __complex__ double APS5_VABI cacosh_nid_postfix(__complex__ double z) { return Cacosh<double>(z); }
 __complex__ long double APS5_VABI cacoshl_nid_postfix(__complex__ long double z) { return Cacosh<long double>(z); }
 
