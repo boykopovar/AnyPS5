@@ -933,8 +933,8 @@ private:
         if (error) throw std::filesystem::filesystem_error("cannot resolve the pipeline journal directory", directory, error);
         directory = native;
 #endif
-        path = directory / "pipelines.journal";
-        lockPath = directory / "pipelines.journal.lock";
+        path = directory / ShaderRecompiler::ShaderDiskCache::PipelineJournalName();
+        lockPath = directory / (ShaderRecompiler::ShaderDiskCache::PipelineJournalName() + ".lock");
         maxBytes = configured("APS5_PIPELINE_JOURNAL_MAX_MIB", 1024u, std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
         Libc::StartHostThread([this] { run(); }).detach();
     }
@@ -1277,6 +1277,11 @@ private:
                 }
             }
             overCap = !fresh && validBytes + batchSize > maxBytes;
+        }
+        if (fresh && std::filesystem::exists(path, error)) {
+            if (!indexLocked()) throw std::runtime_error("the journal could not be read");
+            std::lock_guard lock(mutex);
+            if (headerValid) return false;
         }
         if (overCap) {
             std::uint64_t needed = batchSize;

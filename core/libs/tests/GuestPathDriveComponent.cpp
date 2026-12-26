@@ -1,4 +1,5 @@
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestFileName.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -13,7 +14,7 @@ static std::string Under(const std::filesystem::path& directory, const std::stri
     for (std::size_t start = 0; start <= names.size();) {
         const auto end = std::min(names.find('/', start), names.size());
         text += static_cast<char>(std::filesystem::path::preferred_separator);
-        text += names.substr(start, end - start);
+        text += GuestFileName::ToHost(names.substr(start, end - start));
         start = end + 1;
     }
     return text;
