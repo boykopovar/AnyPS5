@@ -1947,6 +1947,39 @@ class ReleasePackageTests(unittest.TestCase):
                 elif entry.filename != "web-release.json":
                     self.assertEqual(archive.read(entry), entry.filename.encode())
 
+    def test_web_package_size_limits_accept_exact_boundary_and_preserve_existing_output(self):
+        for name in package_release.WEB_FILES:
+            path = self.build / "web" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+        reference = self.output / "reference"
+        package_release.package_web(self.build, reference, "v1", "a" * 40)
+        reference_asset = reference / "web-v1.zip"
+        with zipfile.ZipFile(reference_asset) as archive:
+            expanded_size = sum(entry.file_size for entry in archive.infolist())
+        compressed_size = reference_asset.stat().st_size
+
+        exact = self.output / "exact"
+        with patch.object(package_release, "MAX_WEB_ARCHIVE_BYTES", compressed_size), \
+             patch.object(package_release, "MAX_WEB_EXPANDED_BYTES", expanded_size):
+            package_release.package_web(self.build, exact, "v1", "a" * 40)
+        self.assertEqual((exact / "web-v1.zip").stat().st_size, compressed_size)
+
+        for limit_name, limit in (("MAX_WEB_ARCHIVE_BYTES", compressed_size - 1),
+                                  ("MAX_WEB_EXPANDED_BYTES", expanded_size - 1)):
+            with self.subTest(limit=limit_name):
+                output = self.output / limit_name
+                output.mkdir()
+                previous = output / "web-v1.zip"
+                previous.write_bytes(b"previous archive")
+                with patch.object(package_release, "MAX_WEB_ARCHIVE_BYTES", compressed_size), \
+                     patch.object(package_release, "MAX_WEB_EXPANDED_BYTES", expanded_size), \
+                     patch.object(package_release, limit_name, limit):
+                    with self.assertRaisesRegex(RuntimeError, "web release exceeds"):
+                        package_release.package_web(self.build, output, "v1", "a" * 40)
+                self.assertEqual(previous.read_bytes(), b"previous archive")
+                self.assertEqual(list(output.iterdir()), [previous])
+
     def test_invalid_reproducible_epoch_leaves_existing_assets_alone(self):
         self.output.mkdir()
         existing = self.output / "unrelated.txt"
