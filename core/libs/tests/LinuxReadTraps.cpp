@@ -1,5 +1,8 @@
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include <atomic>
+#include <chrono>
+#include <csetjmp>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +13,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <dlfcn.h>
+#include <semaphore.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -157,6 +162,238 @@ void CheckHolder() {
     Require(resolved.load() == 1, "the trap was not resolved exactly once");
 }
 
+constexpr std::size_t AlternateStackBytes = 64 * 1024;
+alignas(16) unsigned char alternateStack[AlternateStackBytes];
+volatile std::sig_atomic_t handledOnAlternateStack = 0;
+volatile std::sig_atomic_t handledWithSignalOpen = 0;
+volatile std::sig_atomic_t faultHandled = 0;
+
+bool OnAlternateStack(std::uintptr_t stack) {
+    const auto first = reinterpret_cast<std::uintptr_t>(alternateStack);
+    return stack >= first && stack < first + AlternateStackBytes;
+}
+
+bool HasAlternateStack() {
+    stack_t current{};
+    return sigaltstack(nullptr, &current) == 0 && current.ss_sp == alternateStack && current.ss_flags == 0 && current.ss_size == AlternateStackBytes;
+}
+
+void OpenPage(const siginfo_t* info) {
+    const auto page = static_cast<std::uintptr_t>(::getpagesize());
+    if (mprotect(reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(info->si_addr) & ~(page - 1)), page, PROT_READ | PROT_WRITE) != 0) _exit(2);
+}
+
+void RecordFault(int signal, siginfo_t* info, void*) {
+    faultHandled = 1;
+    handledOnAlternateStack = OnAlternateStack(reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)));
+    sigset_t blocked;
+    pthread_sigmask(SIG_SETMASK, nullptr, &blocked);
+    handledWithSignalOpen = sigismember(&blocked, signal) == 0;
+    OpenPage(info);
+}
+
+struct sigaction Action(void (*handler)(int, siginfo_t*, void*), int flags) {
+    struct sigaction action{};
+    action.sa_sigaction = handler;
+    action.sa_flags = SA_SIGINFO | flags;
+    sigemptyset(&action.sa_mask);
+    return action;
+}
+
+void InstallEarlierHandler(void (*handler)(int, siginfo_t*, void*)) {
+    const stack_t alternate{alternateStack, 0, AlternateStackBytes};
+    Require(sigaltstack(&alternate, nullptr) == 0, "cannot set the alternate signal stack");
+    const auto action = Action(handler, SA_ONSTACK | SA_NODEFER);
+    Require(sigaction(SIGSEGV, &action, nullptr) == 0, "cannot install the earlier fault handler");
+}
+
+void ReadClosedPage() {
+    const auto page = static_cast<std::size_t>(::getpagesize());
+    void* closed = mmap(nullptr, page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(closed != MAP_FAILED, "cannot map the closed page");
+    Require(*static_cast<volatile std::uint8_t*>(closed) == 0, "the earlier handler did not open the page");
+    munmap(closed, page);
+}
+
+void CheckReplacedHandler() {
+    InstallEarlierHandler(RecordFault);
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&Resolve), "cannot set the read trap resolver");
+    ReadClosedPage();
+    Require(handledOnAlternateStack != 0, "the read traps took the alternate signal stack from the earlier fault handler");
+    Require(handledWithSignalOpen != 0, "the read traps block the signal while the earlier SA_NODEFER fault handler runs");
+}
+
+std::atomic<bool> installAfterRead{false};
+
+void CheckInstalledMeanwhile() {
+    InstallEarlierHandler([](int, siginfo_t* info, void*) { OpenPage(info); });
+    installAfterRead.store(true);
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&Resolve), "cannot set the read trap resolver");
+    ReadClosedPage();
+    Require(faultHandled != 0, "the read traps dropped a fault handler installed while they started");
+    Require(handledOnAlternateStack == 0, "a fault handler installed without SA_ONSTACK while the read traps started ran on the alternate signal stack");
+}
+
+std::atomic<bool> raiseHandled{false};
+std::uint8_t* closedPage = nullptr;
+volatile std::sig_atomic_t raisedOnAlternateStack = 0;
+constexpr std::uint64_t GeneralKey = 0x5ca1ab1e0ddba115u;
+constexpr std::uint64_t VectorKey = 0x7e57ab1efacade55u;
+std::uintptr_t readerStack = 0;
+volatile std::sig_atomic_t generalOnStack = 0;
+volatile std::sig_atomic_t vectorOnStack = 0;
+volatile std::sig_atomic_t alternateStackKept = 0;
+volatile std::sig_atomic_t dumpedOnAlternateStack = 0;
+bool registersKept = false;
+bool leaveWait = false;
+sigjmp_buf beforeRead;
+
+std::uint8_t ReadHoldingMarkers(const std::uint8_t* address) {
+    std::uint32_t seen = 0;
+    std::uint64_t general = 0;
+    std::uint64_t vector = 0;
+    const std::uint32_t wide = __builtin_cpu_supports("avx") ? 1 : 0;
+    __asm__ __volatile__(
+        "movq %%rsp, %[stack]\n\t"
+        "movq %[vectorKey], %%r8\n\tnotq %%r8\n\tmovq %%r8, %%xmm7\n\t"
+        "testl %[wide], %[wide]\n\tjz 1f\n\tvperm2f128 $8, %%ymm7, %%ymm7, %%ymm7\n"
+        "1:\n\tmovq %[generalKey], %%r8\n\tnotq %%r8\n\t"
+        "movzbl (%[address]), %[seen]\n\t"
+        "testl %[wide], %[wide]\n\tjz 2f\n\tvextractf128 $1, %%ymm7, %%xmm7\n"
+        "2:\n\tmovq %%xmm7, %[vector]\n\tmovq %%r8, %[general]\n\t"
+        "xorl %%r8d, %%r8d\n\tpxor %%xmm7, %%xmm7"
+        : [seen] "=&r"(seen), [general] "=&r"(general), [vector] "=&r"(vector), [stack] "=m"(readerStack)
+        : [address] "r"(address), [generalKey] "r"(GeneralKey), [vectorKey] "r"(VectorKey), [wide] "r"(wide)
+        : "r8", "xmm7", "cc", "memory");
+    registersKept = general == ~GeneralKey && vector == ~VectorKey;
+    return static_cast<std::uint8_t>(seen);
+}
+
+void DumpOverAlternateStack(int, siginfo_t*, void*) {
+    unsigned char used[AlternateStackBytes / 2];
+    std::memset(used, 0xff, sizeof(used));
+    __asm__ __volatile__("" : : "r"(used) : "memory");
+    dumpedOnAlternateStack = OnAlternateStack(reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)));
+}
+
+void ResolveAfterRaise(std::uintptr_t begin, std::uintptr_t end) {
+    resolving.store(true, std::memory_order_release);
+    while (!raiseHandled.load(std::memory_order_acquire)) std::this_thread::yield();
+    Resolve(begin, end);
+}
+
+void RecordRaise(int, siginfo_t*, void* context) {
+    raisedOnAlternateStack = OnAlternateStack(reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0))) || OnAlternateStack(static_cast<std::uintptr_t>(static_cast<const ucontext_t*>(context)->uc_mcontext.gregs[REG_RSP]));
+    alternateStackKept = HasAlternateStack();
+    if (raisedOnAlternateStack == 0) {
+        for (auto at = static_cast<std::uintptr_t>(static_cast<const ucontext_t*>(context)->uc_mcontext.gregs[REG_RSP]) & ~std::uintptr_t{7}; at < readerStack; at += sizeof(std::uint64_t)) {
+            const auto word = *reinterpret_cast<const volatile std::uint64_t*>(at);
+            if (word == ~GeneralKey) generalOnStack = 1;
+            if (word == ~VectorKey) vectorOnStack = 1;
+        }
+    }
+    *static_cast<volatile std::uint8_t*>(closedPage) = 1;
+    pthread_kill(pthread_self(), SIGUSR2);
+    raiseHandled.store(true, std::memory_order_release);
+    if (leaveWait) siglongjmp(beforeRead, 1);
+}
+
+void CheckRaised() {
+    InstallEarlierHandler(RecordFault);
+    const auto raise = Action(RecordRaise, 0);
+    const auto dump = Action(DumpOverAlternateStack, SA_ONSTACK);
+    Require(sigaction(SIGUSR1, &raise, nullptr) == 0 && sigaction(SIGUSR2, &dump, nullptr) == 0, "cannot install the raise handlers");
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&ResolveAfterRaise), "cannot set the read trap resolver");
+    Region region(1);
+    void* closed = mmap(nullptr, region.page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(closed != MAP_FAILED, "cannot map the closed page");
+    closedPage = static_cast<std::uint8_t*>(closed);
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), region.page), "a read-write page was not trapped");
+    const auto reader = pthread_self();
+    std::thread raiser([&] {
+        while (!resolving.load(std::memory_order_acquire)) std::this_thread::yield();
+        pthread_kill(reader, SIGUSR1);
+    });
+    const bool left = sigsetjmp(beforeRead, 1) != 0;
+    const bool keptAfterLeaving = HasAlternateStack();
+    while (left && resolved.load(std::memory_order_acquire) == 0) std::this_thread::yield();
+    const auto seen = left ? static_cast<volatile std::uint8_t*>(region.base)[0] : ReadHoldingMarkers(region.base);
+    raiser.join();
+    munmap(closed, region.page);
+    Require(seen == Stored, "a read of a trapped page did not wait for the resolver");
+    Require(raisedOnAlternateStack == 0, "a signal raised while a thread waits for a trapped page ran on the alternate signal stack");
+    Require(left == leaveWait, "the raise handler did not leave the wait for a trapped page");
+    Require(keptAfterLeaving && HasAlternateStack(), "the wait for a trapped page left the thread without its alternate signal stack");
+    Require(alternateStackKept != 0 && dumpedOnAlternateStack != 0, "a thread that waits for a trapped page has no alternate signal stack");
+    Require(registersKept != leaveWait, "the wait for a trapped page changed the registers of the thread");
+    Require(generalOnStack != 0, "a signal raised while a thread waits for a trapped page does not find the thread's general registers on its stack");
+    Require(vectorOnStack != 0, "a signal raised while a thread waits for a trapped page does not find the thread's vector registers on its stack");
+}
+
+thread_local bool requestsResolver = false;
+thread_local bool leftRequest = false;
+
+void LeaveRequest(int) {
+    leftRequest = true;
+    siglongjmp(beforeRead, 1);
+}
+
+void CheckLeftRequest() {
+    struct sigaction leave{};
+    leave.sa_handler = LeaveRequest;
+    Require(sigaction(SIGABRT, &leave, nullptr) == 0, "cannot install the raise handler");
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&Resolve), "cannot set the read trap resolver");
+    Region region(1);
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), region.page), "a read-write page was not trapped");
+    requestsResolver = true;
+    if (sigsetjmp(beforeRead, 1) == 0) static_cast<void>(static_cast<volatile std::uint8_t*>(region.base)[0]);
+    Require(leftRequest, "the raise handler did not run during a read of a trapped page");
+    Require(!requestsResolver, "a signal handler left a read of a trapped page while it asked for the resolver");
+    Require(static_cast<volatile std::uint8_t*>(region.base)[0] == Stored, "a read of a trapped page did not see the resolver's store");
+}
+
+void LeaveWaitAtOnce(int) {
+    raiseHandled.store(true, std::memory_order_release);
+    siglongjmp(beforeRead, 1);
+}
+
+constexpr auto ResolverDeadline = std::chrono::seconds(10);
+
+bool LeavesWait(const Region& region, std::size_t page) {
+    resolving.store(false, std::memory_order_release);
+    raiseHandled.store(false, std::memory_order_release);
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(page), region.page), "a read-write page was not trapped");
+    const auto reader = pthread_self();
+    std::thread raiser([reader] {
+        const auto deadline = std::chrono::steady_clock::now() + ResolverDeadline;
+        while (!resolving.load(std::memory_order_acquire)) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                std::fputs("a read of a trapped page never reached the resolver after signal handlers had left earlier waits\n", stderr);
+                std::_Exit(1);
+            }
+            std::this_thread::yield();
+        }
+        pthread_kill(reader, SIGUSR1);
+    });
+    const bool left = sigsetjmp(beforeRead, 1) != 0;
+    if (!left) static_cast<void>(static_cast<volatile std::uint8_t*>(region.base)[page * region.page]);
+    raiser.join();
+    while (resolved.load(std::memory_order_acquire) <= page) std::this_thread::yield();
+    return left;
+}
+
+void CheckLeftRepeatedly() {
+    constexpr std::size_t LeftWaits = 64;
+    struct sigaction leave{};
+    leave.sa_handler = LeaveWaitAtOnce;
+    Require(sigaction(SIGUSR1, &leave, nullptr) == 0, "cannot install the raise handler");
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&ResolveAfterRaise), "cannot set the read trap resolver");
+    Region region(LeftWaits + 1);
+    for (std::size_t page = 0; page < LeftWaits; ++page) Require(LeavesWait(region, page), "the raise handler did not leave the wait for a trapped page");
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(LeftWaits), region.page), "a read-write page was not trapped");
+    Require(region.ReadFromThread(LeftWaits * region.page) == Stored, "a read of a trapped page did not wait for the resolver");
+}
+
 void CheckTrapped() {
     Region region(4);
     std::size_t trapped = 0;
@@ -300,9 +537,28 @@ void CheckThreads() {
 
 }
 
+extern "C" int sigaction(int signal, const struct sigaction* action, struct sigaction* previous) noexcept {
+    static const auto next = reinterpret_cast<decltype(&sigaction)>(dlsym(RTLD_NEXT, "sigaction"));
+    const int result = next(signal, action, previous);
+    if (signal == SIGSEGV && action == nullptr && installAfterRead.exchange(false)) {
+        const auto meanwhile = Action(RecordFault, SA_NODEFER);
+        next(signal, &meanwhile, nullptr);
+    }
+    return result;
+}
+
+extern "C" int sem_post(sem_t* semaphore) noexcept {
+    static const auto next = reinterpret_cast<decltype(&sem_post)>(dlsym(RTLD_NEXT, "sem_post"));
+    if (requestsResolver) {
+        pthread_kill(pthread_self(), SIGABRT);
+        requestsResolver = false;
+    }
+    return next(semaphore);
+}
+
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected trap, release, protect, host, unknown, unregister, threads, holder, trapped, generation, untrapped, fault-fallback, publication-invalidator or remap");
+        Require(argc == 2, "expected trap, release, protect, host, unknown, unregister, threads, holder, replaced, installed, raised, left, left_repeatedly, left_request, trapped, generation, untrapped, fault-fallback, publication-invalidator or remap");
         if (!GuestWriteWatchAvailable_nid_postfix()) {
             std::puts("the userfaultfd write watch is not available");
             return Skipped;
@@ -310,6 +566,27 @@ int main(int argc, char** argv) {
         const std::string mode = argv[1];
         if (mode == "holder") {
             CheckHolder();
+            return 0;
+        }
+        if (mode == "replaced") {
+            CheckReplacedHandler();
+            return 0;
+        }
+        if (mode == "installed") {
+            CheckInstalledMeanwhile();
+            return 0;
+        }
+        if (mode == "raised" || mode == "left") {
+            leaveWait = mode == "left";
+            CheckRaised();
+            return 0;
+        }
+        if (mode == "left_request") {
+            CheckLeftRequest();
+            return 0;
+        }
+        if (mode == "left_repeatedly") {
+            CheckLeftRepeatedly();
             return 0;
         }
         Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&Resolve), "cannot set the read trap resolver");
