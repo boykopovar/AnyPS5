@@ -1073,7 +1073,7 @@ void TextureService::reverify(Tracked& tracked, Recorder& recorder, Lock& lock) 
     std::set<DeviceImageKeys::Key> wanted;
     for (std::uint32_t record = 0; record < tracked.registration.records; ++record) {
         for (const auto& key : recordKeys(tracked, record)) {
-            if (!entries.contains(key)) wanted.insert(key);
+            if (!entries.contains(key) && !missPendingKeys.contains(key)) wanted.insert(key);
         }
     }
     if (wanted.empty()) {

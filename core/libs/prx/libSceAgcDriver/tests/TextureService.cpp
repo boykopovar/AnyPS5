@@ -2194,6 +2194,34 @@ void allocationGrowthTests(const Device& device) {
     std::cout << "allocation failure, growth: a drop that found nothing set no wait, the next failure dropped " << counts.evicted << " entry once a commit took the table over the floor\n";
 }
 
+void allocationRetryTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.idleSubmits = 1u;
+    options.deviceRoomSource = [] { return TextureService::DeviceRoom{8ull << 30u, 20ull << 30u}; };
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 28u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    fixture.resolver->failImage = fixture.records[28].image;
+    fixture.resolver->failCommits = 1u;
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.Registration(28u, 1u))};
+    const auto before = fixture.resolver->prepares.load();
+    service.Serve(newer, recorder);
+    const auto prepares = fixture.resolver->prepares.load() - before;
+    Require(fixture.resolver->failCommits == 0u && service.Totals().evicted != 0u, "the fixture did not fail the allocation and drop idle entries");
+    const auto found = service.Find(fixture.Key(28u));
+    Require(found && found->fault == 0u && found == fixture.table->Find(fixture.Key(28u)), "the texture was missing from the service or the shader's table after its queued retry");
+    Require(prepares == 1u, "the served table prepared again a texture whose failed allocation already waited for its retry, after the drop: " + std::to_string(prepares) + " preparations for 1 texture");
+    recorder.Sync();
+    std::cout << "allocation failure, queued retry: the texture was prepared once and installed by its retry after the drop\n";
+}
+
 void interruptedDropTests(const Device& device) {
     Fixture fixture(device);
     Recorder recorder(fixture.context, device.Timeline());
@@ -3619,6 +3647,7 @@ int main(int argc, char** argv) {
         allocationFloorTests(*device);
         allocationServeTests(*device);
         allocationGrowthTests(*device);
+        allocationRetryTests(*device);
         interruptedDropTests(*device);
         allocationCutoffTests(*device);
         failedRetirementTests(*device);
