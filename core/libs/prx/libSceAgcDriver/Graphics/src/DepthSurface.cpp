@@ -5680,6 +5680,17 @@ void claimTargetPlanes(const DepthTarget& target) {
     if (target.htileAddress != 0u) ClaimMultisampleTargetMemory(target.htileAddress, DepthHtileBytes(target));
 }
 
+bool shaderClearsNoted = false;
+
+void endShaderClears(const DepthSurface& surface, std::uint64_t htileAddress) {
+    if (!shaderClearsNoted || htileAddress == 0u) return;
+    shaderClearsNoted = false;
+    for (const auto& other : surfaces()) {
+        if (other.get() != &surface && other->context.device == surface.context.device && other->htileTarget.htileAddress == htileAddress) other->shaderCleared = false;
+        shaderClearsNoted = shaderClearsNoted || other->shaderCleared;
+    }
+}
+
 void bindHtile(DepthSurface& surface, const DepthTarget& target) {
     auto& bound = surface.htileTarget;
     if (bound.htileAddress != target.htileAddress) {
@@ -5702,6 +5713,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     surface->clearDepth = target.clearDepth;
     surface->clearStencil = target.clearStencil;
     if (target.samples == 1u) bindHtile(*surface, target);
+    endShaderClears(*surface, target.htileAddress);
     const auto stencilOwner = stencilOwners().find({context.device, target.stencilAddress});
     const bool stencilRebound = stencilOwner == stencilOwners().end() || stencilOwner->second.surface != surface;
     const auto clearAspects = htileCleared | (cleared ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u);
@@ -6819,6 +6831,7 @@ bool noteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::siz
         if (surface->target.samples != 1u) surface->sampling.Refuse("native multisample depth fast-clear transition is not implemented");
         surface->NoteHtileClear(VK_IMAGE_ASPECT_DEPTH_BIT);
         surface->shaderCleared = true;
+        shaderClearsNoted = true;
         existing = true;
     }
     if (!existing) {

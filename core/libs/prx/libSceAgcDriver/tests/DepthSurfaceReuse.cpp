@@ -1039,6 +1039,27 @@ void TestHtileClearFollowsBinding(const Context& context) {
         Require(!clears(second), "a clear of an HTILE was applied twice");
     }
 
+    auto sharer = first;
+    sharer.address = 0x36000000;
+    for (const bool sharedBefore : {true, false}) {
+        start(first);
+        const auto firstImage = image;
+        const auto openSharer = [&] {
+            const auto created = createdImages.size();
+            DepthSurfaceView(context, sharer);
+            Require(createdImages.size() > created, "a second depth surface was not created");
+            image = createdImages[created];
+        };
+        if (sharedBefore) openSharer();
+        NoteHtileDepthClear(first.htileAddress, bytes);
+        if (sharedBefore) Require(clears(sharer), "a shader clear of an HTILE did not clear the second surface bound with it");
+        else openSharer();
+        const auto sharerImage = std::exchange(image, firstImage);
+        Require(!clears(second), "a shader clear of an HTILE cleared the surface when it was bound with another HTILE");
+        image = sharerImage;
+        Require(!clears(sharer), sharedBefore ? "a shader clear of an HTILE that one surface had taken was applied again after another surface left the HTILE" : "a shader clear from before a surface was bound with an HTILE cleared it after another surface left the HTILE");
+    }
+
     start(none);
     Require(!clears(first), "a depth surface bound with an HTILE was cleared without a clear");
     Require(!clears(none), "a depth surface bound without an HTILE was cleared without a clear");
