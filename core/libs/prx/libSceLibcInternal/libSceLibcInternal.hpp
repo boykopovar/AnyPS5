@@ -31,3 +31,4 @@
 #include "prx/libSceLibcInternal/include/MutexObject.hpp"
 #include "prx/libSceLibcInternal/include/LocaleLeftovers.hpp"
 #include "prx/libSceLibcInternal/include/NumFacetExtensions.hpp"
+#include "prx/libSceLibcInternal/include/CodecvtWide.hpp"
