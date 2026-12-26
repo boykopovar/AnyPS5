@@ -507,7 +507,7 @@ std::vector<std::string> PossibleWriterLines(std::string_view output) {
     return lines;
 }
 
-void RunDccKeyWriterTrace(AgcDriver::VulkanDevice& device, std::uint8_t* block, std::uint8_t* releasedBlock) {
+bool RunDccKeyWriterTrace(AgcDriver::VulkanDevice& device, std::uint8_t* block, std::uint8_t* releasedBlock) {
     const auto previousPacket = AgcDriver::GuestMemory::CurrentPacket();
     struct RestorePacket {
         AgcDriver::GuestMemory::PacketTag packet;
@@ -616,6 +616,7 @@ void RunDccKeyWriterTrace(AgcDriver::VulkanDevice& device, std::uint8_t* block, 
     Require(lines.front() == expected, "DCC key writer trace: unexpected possible-writer line: " + lines.front());
     gpu.unlock();
 
+    bool skipped = false;
     if (std::getenv("APS5_NO_COPY_HLE") == nullptr) {
         const auto copySource = AddressOf(block + CopiedKeysOffset);
         const auto copyStart = keys + KeyBytes / 2;
@@ -640,6 +641,9 @@ void RunDccKeyWriterTrace(AgcDriver::VulkanDevice& device, std::uint8_t* block, 
         auto readWords = CopyPacket(AddressOf(keys), AddressOf(copied), 16u);
         const auto readOutput = SubmitTraced(readWords);
         Require(PossibleWriterLines(readOutput).empty(), "DCC key writer trace: a copy whose destination misses the keys was logged");
+    } else {
+        skipped = true;
+        std::puts("DCC key writer trace: skipped copy HLE check (APS5_NO_COPY_HLE is set)");
     }
 
     if (std::getenv("APS5_NO_FILL_HLE") == nullptr && std::getenv("APS5_NO_PATTERN_FILL_HLE") == nullptr) {
@@ -665,7 +669,11 @@ void RunDccKeyWriterTrace(AgcDriver::VulkanDevice& device, std::uint8_t* block, 
             static_cast<unsigned long long>(keysAddress),
             static_cast<unsigned long long>(keysAddress + 96u));
         Require(fillLines.front() == expected, "DCC key writer trace: unexpected fill possible-writer line: " + fillLines.front());
+    } else {
+        skipped = true;
+        std::puts("DCC key writer trace: skipped fill HLE check (APS5_NO_FILL_HLE or APS5_NO_PATTERN_FILL_HLE is set)");
     }
+    return skipped;
 }
 
 void Run(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
@@ -1835,9 +1843,9 @@ int main(int argc, char** argv) {
             block.emplace(false);
             std::optional<GuestBlock> releasedBlock;
             releasedBlock.emplace(false);
-            RunDccKeyWriterTrace(*device, block->Data(), releasedBlock->Data());
+            const bool skipped = RunDccKeyWriterTrace(*device, block->Data(), releasedBlock->Data());
             AgcDriverShutdown_nid_postfix();
-            return 0;
+            return skipped ? VulkanTestSkipped : 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--storage-uncompressed-alias") {
             block.emplace(false);
