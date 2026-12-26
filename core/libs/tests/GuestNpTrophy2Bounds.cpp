@@ -134,16 +134,6 @@ bool ThrowsInvalidArgumentPreservingErrno(Call call) {
     return false;
 }
 
-template <typename Call>
-bool ThrowsRuntimeError(Call call) {
-    try {
-        call();
-    } catch (const std::runtime_error&) {
-        return true;
-    }
-    return false;
-}
-
 void TestContextAndHandleBounds(const GuardSpan& guard, const ReadOnlySpan& ro) {
     guard.FillWritable();
     int* exactCtx = guard.ExactEnd<int>();
@@ -301,9 +291,7 @@ void TestIconSizeBounds(const GuardSpan& guard, const ReadOnlySpan& ro) {
 
     guard.FillWritable();
     *exactSize = 999;
-    Require(ThrowsRuntimeError([&] {
-        sceNpTrophy2GetGameIcon(1, 1, nullptr, exactSize);
-    }));
+    Require(sceNpTrophy2GetGameIcon(1, 1, nullptr, exactSize) == SCE_NP_TROPHY2_ERROR_ICON_FILE_NOT_FOUND);
     Require(*exactSize == 0);
     Require(ThrowsInvalidArgumentPreservingErrno([&] {
         sceNpTrophy2GetGameIcon(1, 1, nullptr, guard.CrossingGuard<std::size_t>());
@@ -311,9 +299,7 @@ void TestIconSizeBounds(const GuardSpan& guard, const ReadOnlySpan& ro) {
 
     guard.FillWritable();
     *exactSize = 999;
-    Require(ThrowsRuntimeError([&] {
-        sceNpTrophy2GetGroupIcon(1, 1, 0, nullptr, exactSize);
-    }));
+    Require(sceNpTrophy2GetGroupIcon(1, 1, 0, nullptr, exactSize) == SCE_NP_TROPHY2_ERROR_ICON_FILE_NOT_FOUND);
     Require(*exactSize == 0);
     Require(ThrowsInvalidArgumentPreservingErrno([&] {
         sceNpTrophy2GetGroupIcon(1, 1, 0, nullptr, ro.As<std::size_t>());
@@ -321,9 +307,7 @@ void TestIconSizeBounds(const GuardSpan& guard, const ReadOnlySpan& ro) {
 
     guard.FillWritable();
     *exactSize = 999;
-    Require(ThrowsRuntimeError([&] {
-        sceNpTrophy2GetTrophyIcon(1, 1, 0, nullptr, exactSize);
-    }));
+    Require(sceNpTrophy2GetTrophyIcon(1, 1, 0, nullptr, exactSize) == SCE_NP_TROPHY2_ERROR_ICON_FILE_NOT_FOUND);
     Require(*exactSize == 0);
     Require(ThrowsInvalidArgumentPreservingErrno([&] {
         sceNpTrophy2GetTrophyIcon(1, 1, 0, nullptr, guard.CrossingGuard<std::size_t>());
