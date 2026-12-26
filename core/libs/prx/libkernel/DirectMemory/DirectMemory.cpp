@@ -1547,14 +1547,18 @@ void RecordReservation(const void* addr, size_t len, std::uint64_t mappingSerial
     g_reservations.merge(replacement);
 }
 
-std::optional<std::pair<std::uintptr_t, ReservationRange>> FindReservation(std::uintptr_t addr) {
+std::optional<std::pair<std::uintptr_t, ReservationRange>> FindReservationRange(const ReservationRanges& ranges, std::uintptr_t addr) {
     std::lock_guard lock(g_reservationLock);
-    const auto next = g_reservations.upper_bound(addr);
-    if (next == g_reservations.begin()) return std::nullopt;
+    const auto next = ranges.upper_bound(addr);
+    if (next == ranges.begin()) return std::nullopt;
     const auto containing = std::prev(next);
     if (addr >= containing->second.end) return std::nullopt;
     return *containing;
 }
+
+auto FindReservation(std::uintptr_t addr) { return FindReservationRange(g_reservations, addr); }
+
+auto FindPoolCommit(std::uintptr_t addr) { return FindReservationRange(g_poolCommits, addr); }
 
 int ReportedProtection(int prot) {
     if ((prot & 0x2) != 0) prot |= 0x1;
@@ -2116,6 +2120,36 @@ static int FindImagesOverlapping(dl_phdr_info* image, std::size_t, void* data) {
 }
 #endif
 
+static bool HoldsFlexiblePage(const GuestAllocations::Mutation& mutation, std::uintptr_t first, std::uintptr_t end) {
+    bool found = false;
+    mutation.ForRegistered(reinterpret_cast<const void*>(first), end - first, [&](const void* piece, std::size_t pieceBytes) {
+        auto cursor = reinterpret_cast<std::uintptr_t>(piece);
+        const auto pieceEnd = cursor + pieceBytes;
+        while (!found && cursor < pieceEnd) {
+            if (const auto reservation = FindReservation(cursor)) {
+                cursor = reservation->second.end;
+                continue;
+            }
+            if (const auto commit = FindPoolCommit(cursor)) {
+                cursor = commit->second.end;
+                continue;
+            }
+            {
+                std::lock_guard lock(g_directLock);
+                const auto next = g_directMappings.upper_bound(cursor);
+                if (next != g_directMappings.begin() && std::prev(next)->second.end > cursor) {
+                    cursor = std::prev(next)->second.end;
+                    continue;
+                }
+            }
+            const auto range = mutation.Lookup(cursor);
+            found = range->releasable;
+            cursor = range->address + range->bytes;
+        }
+    });
+    return found;
+}
+
 static bool OnGuestThreadStack(std::uintptr_t address, std::size_t len, int prot, std::uintptr_t* stackStart, std::uintptr_t* stackEnd) {
     return (prot & GuestProtGpuReadWrite) == 0 && GuestThreadStack(address, stackStart, stackEnd) && address >= *stackStart && address + len <= *stackEnd;
 }
@@ -2196,7 +2230,7 @@ static void RecordStackPart(const StackPart& part, int prot) {
     RecordProtection(reinterpret_cast<const void*>(part.inside), insideBytes, prot);
 }
 
-static int ProtectRegisteredRanges(GuestAllocations::Mutation& mutation, const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& ranges, const GuestAllocations::Spans& unreadableStacks, std::uintptr_t requested, int prot, bool requireMappedStart, PoolCommitment commitment, const std::function<void()>& updateWhileRegistryHeld) {
+static int ProtectRegisteredRanges(GuestAllocations::Mutation& mutation, const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& ranges, const GuestAllocations::Spans& unreadableStacks, std::uintptr_t requested, int prot, bool requireMappedStart, PoolCommitment commitment, bool refuseFlexible, const std::function<void()>& updateWhileRegistryHeld) {
     const auto nativeProtection = LinuxProtFromSce(prot);
     const auto deadline = GuestAllocations::GuestAllocationsPinDeadline_nid_postfix();
     GuestAllocations::Spans spans;
@@ -2210,6 +2244,7 @@ static int ProtectRegisteredRanges(GuestAllocations::Mutation& mutation, const s
             GuestPageBounds(address, rangeEnd - address, &first, &end);
             auto bytes = static_cast<std::size_t>(end - first);
             const void* pointer = reinterpret_cast<const void*>(first);
+            if (refuseFlexible && HoldsFlexiblePage(mutation, first, rangeEnd)) return SCE_KERNEL_ERROR_ENOTSUP;
 #ifdef _WIN32
             for (auto cursor = first; cursor < end;) {
                 MEMORY_BASIC_INFORMATION view{};
@@ -2261,16 +2296,20 @@ static int ProtectRegisteredRanges(GuestAllocations::Mutation& mutation, const s
     return 0;
 }
 
-static int ProtectAndUpdate(const void* addr, size_t len, int prot, bool requireMappedStart, PoolCommitment commitment, const std::function<void()>& updateWhileRegistryHeld) {
+static int ProtectAndUpdate(const void* addr, size_t len, int prot, bool requireMappedStart, PoolCommitment commitment, bool refuseFlexible, const std::function<void()>& updateWhileRegistryHeld) {
     Trace("protect %p+0x%zx prot=0x%x", addr, len, prot);
     const auto address = reinterpret_cast<std::uintptr_t>(addr);
     constexpr auto pageMask = static_cast<std::uintptr_t>(PS5_PAGE_SIZE - 1);
     const auto limit = std::numeric_limits<std::uintptr_t>::max();
     if (address == 0 || len == 0 || len > limit - address || address + len > limit - pageMask) throw std::invalid_argument("Invalid guest memory protection range");
-    RequireProtectTarget(addr, len, prot);
     std::uintptr_t first = 0;
     std::uintptr_t end = 0;
     GuestPageBounds(address, len, &first, &end);
+    if (refuseFlexible) {
+        const GuestAllocations::Mutation mutation;
+        if (HoldsFlexiblePage(mutation, first, address + len)) return SCE_KERNEL_ERROR_ENOTSUP;
+    }
+    RequireProtectTarget(addr, len, prot);
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> parts;
     auto cursor = address;
     for (const auto& [low, high] : GuestThreadStackHostRanges(first, end)) {
@@ -2309,7 +2348,7 @@ static int ProtectAndUpdate(const void* addr, size_t len, int prot, bool require
     if (!registered.empty() || !unreadableStacks.empty()) {
         mutation.emplace();
         const bool startRegistered = !registered.empty() && registered.front().first == address;
-        if (const int result = ProtectRegisteredRanges(*mutation, registered, unreadableStacks, address, prot, requireMappedStart && startRegistered, commitment, updateWhileRegistryHeld); result != 0) return result;
+        if (const int result = ProtectRegisteredRanges(*mutation, registered, unreadableStacks, address, prot, requireMappedStart && startRegistered, commitment, refuseFlexible, updateWhileRegistryHeld); result != 0) return result;
     }
     if (unreadableStacks.empty()) mutation.reset();
     std::size_t changed = 0;
@@ -2326,7 +2365,7 @@ static int ProtectAndUpdate(const void* addr, size_t len, int prot, bool require
 }
 
 int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart, PoolCommitment commitment) {
-    return ProtectAndUpdate(addr, len, prot, requireMappedStart, commitment, {});
+    return ProtectAndUpdate(addr, len, prot, requireMappedStart, commitment, false, {});
 }
 
 static void RetypeMappedRange(const void* addr, size_t len, int type) {
@@ -2348,9 +2387,9 @@ static void RetypeMappedRange(const void* addr, size_t len, int type) {
     for (const auto& [phys, bytes] : physical) DirectMemoryRetypeLocked(pool, static_cast<int64_t>(phys), bytes, type);
 }
 
-int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requireMappedStart, PoolCommitment commitment) {
+int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requireMappedStart, PoolCommitment commitment, bool refuseFlexible) {
     bool retyped = false;
-    const int result = ProtectAndUpdate(addr, len, prot, requireMappedStart, commitment, [&] {
+    const int result = ProtectAndUpdate(addr, len, prot, requireMappedStart, commitment, refuseFlexible, [&] {
         RetypeMappedRange(addr, len, type);
         retyped = true;
     });
@@ -2532,11 +2571,7 @@ bool GuestReservation(std::uintptr_t addr, std::uintptr_t* start, std::uintptr_t
     return true;
 }
 
-bool GuestPoolCommit(std::uintptr_t addr) {
-    std::lock_guard lock(g_reservationLock);
-    const auto next = g_poolCommits.upper_bound(addr);
-    return next != g_poolCommits.begin() && addr < std::prev(next)->second.end;
-}
+bool GuestPoolCommit(std::uintptr_t addr) { return FindPoolCommit(addr).has_value(); }
 
 std::size_t PoolCommittedBytes() {
     std::lock_guard lock(g_reservationLock);

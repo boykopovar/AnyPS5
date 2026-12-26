@@ -319,7 +319,7 @@ std::vector<std::pair<const IrValue*, std::uint32_t>> AdjacentBdaLoads(const Spi
     for (++next; next != instructions.end(); ++next) {
         const IrValue* other = *next;
         if (other->Opcode() != inst.Opcode()) {
-            if (WritesMemory(other->Opcode())) break;
+            if (WritesMemory(other->Opcode()) || (state.waveStoreBarriers && other->Opcode() == IrOpcode::Waitcnt)) break;
             continue;
         }
         const auto& otherMemory = state.program.Resources().memoryInfo.at(other->Flags<MemoryFlags>().index);

@@ -711,7 +711,9 @@ int APS5_VABI sceKernelMtypeprotect(const void* addr, size_t len, int type, int 
  if (type == 10) return SCE_KERNEL_ERROR_EACCES;
  if (type < 0 || type == 127) return SCE_KERNEL_ERROR_EINVAL;
  if (UndefinedProtection(prot) && prot != std::numeric_limits<int>::min()) return SCE_KERNEL_ERROR_EINVAL;
- return DoMtypeprotect(addr, len, type, prot, false);
+ constexpr bool requireMappedStart = false;
+ constexpr bool refuseFlexible = true;
+ return DoMtypeprotect(addr, len, type, prot, requireMappedStart, PoolCommitment::None, refuseFlexible);
 }
 
 int APS5_VABI sceKernelQueryMemoryProtection(void* addr, void** start, void** end, int* prot) {
@@ -797,7 +799,7 @@ int APS5_VABI sceKernelClearVirtualRangeName(const void* addr, uint64_t len) {
 }
 
 int APS5_VABI sceKernelGetPageTableStats(int* cpu_total, int* cpu_available, int* gpu_total, int* gpu_available) {
- if (!cpu_total || !cpu_available || !gpu_total || !gpu_available) return SCE_KERNEL_ERROR_EFAULT;
+ if (!cpu_total || !cpu_available || !gpu_total || !gpu_available) GuestFault_nid_no_patch(__func__);
  constexpr std::uint64_t PageTableGranularity = 2ULL * 1024 * 1024;
  constexpr std::uint64_t PageTablePoolEntries = 8192;
  std::uint64_t cpuUsed = 0;
@@ -810,7 +812,7 @@ int APS5_VABI sceKernelGetPageTableStats(int* cpu_total, int* cpu_available, int
      !GuestCopyOut_nid_no_patch(gpu_total, &total, sizeof(total)) ||
      !GuestCopyOut_nid_no_patch(cpu_available, &cpuAvail, sizeof(cpuAvail)) ||
      !GuestCopyOut_nid_no_patch(gpu_available, &gpuAvail, sizeof(gpuAvail)))
-  return SCE_KERNEL_ERROR_EFAULT;
+  GuestFault_nid_no_patch(__func__);
  return 0;
 }
 
