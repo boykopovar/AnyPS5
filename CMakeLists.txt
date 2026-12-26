@@ -623,6 +623,9 @@ if(BUILD_TESTING)
         add_test(NAME build_mingw_host_only_tests_script COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_build_mingw_host_only_tests.py)
         set_tests_properties(build_mingw_host_only_tests_script PROPERTIES TIMEOUT 60)
+        add_test(NAME check_mingw_unwind_script COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_mingw_unwind.py)
+        set_tests_properties(check_mingw_unwind_script PROPERTIES TIMEOUT 30)
         add_test(NAME export_gap COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_export_gap.py)
         set_tests_properties(isa_profiles PROPERTIES TIMEOUT 60)

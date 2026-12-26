@@ -22,6 +22,9 @@ def section_sizes(path):
     optional_size = int.from_bytes(data[16:18], "little")
     string_table = symbol_table + symbol_count * 18 if symbol_table else 0
     table = 20 + optional_size
+    section_table_end = table + count * 40
+    if section_table_end > len(data):
+        raise ValueError(f"{path.name}: truncated section table")
     sizes = {}
     for index in range(count):
         offset = table + index * 40
@@ -36,7 +39,16 @@ def section_sizes(path):
             name = data[start:end].decode("ascii", "replace")
         else:
             name = raw
-        sizes[name] = int.from_bytes(data[offset + 16:offset + 20], "little")
+        size = int.from_bytes(data[offset + 16:offset + 20], "little")
+        raw_pointer = int.from_bytes(data[offset + 20:offset + 24], "little")
+        if name in (".pdata", ".eh_frame") and size:
+            raw_end = raw_pointer + size
+            if raw_pointer < section_table_end or raw_end > len(data):
+                raise ValueError(
+                    f"{path.name}: section {name}: raw payload range "
+                    f"[{raw_pointer}, {raw_end}) is outside object bytes [0, {len(data)})"
+                )
+        sizes[name] = size
     return sizes
 
 
