@@ -4,6 +4,7 @@
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libkernel/File/include/DirectoryDescriptor.hpp"
 #include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/File/include/PipeTransfer.hpp"
 #include "prx/libkernel/File/include/RandomDevice.hpp"
 #include "prx/libkernel/File/include/SharedMemory.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
@@ -12,6 +13,7 @@
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/FileLock.hpp"
+#include "prx/libc/include/FileStream.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <algorithm>
@@ -134,6 +136,7 @@ struct Entry {
     std::shared_ptr<int> status;
     std::shared_ptr<int> owner;
     bool pipe = false;
+    std::shared_ptr<File::PipeSignal> pipeSignal;
     bool fixedSizeWrites = false;
     bool nullDevice = false;
 };
@@ -727,15 +730,27 @@ void RememberDescriptor(int fd, int openFlags, bool fixedSizeWrites) {
 #endif
 }
 
-void RememberPipe(int fd, int openFlags) {
-    RememberDescriptor(fd, openFlags);
+void RememberPipe(int reader, int writer, int openFlags) {
+    RememberDescriptor(reader, openFlags);
+    RememberDescriptor(writer, openFlags);
+    const auto signal = std::make_shared<PipeSignal>();
     std::lock_guard lock(g_mutex);
-    g_entries[fd].pipe = true;
+    for (const int fd : {reader, writer}) {
+        g_entries[fd].pipe = true;
+        g_entries[fd].pipeSignal = signal;
+    }
+}
+
+std::shared_ptr<PipeSignal> PipeSignalOf(int fd) {
+    std::lock_guard lock(g_mutex);
+    const auto found = g_entries.find(fd);
+    return found == g_entries.end() ? nullptr : found->second.pipeSignal;
 }
 
 void ShareDescriptor(int from, int to) {
     File::ShareArchivedFile(from, to);
-    std::lock_guard lock(g_mutex);
+    const auto replaced = PipeSignalOf(to);
+    std::unique_lock lock(g_mutex);
     auto& source = Materialize(from);
     if (!source.owner) source.owner = std::make_shared<int>(0);
     auto copy = source;
@@ -747,12 +762,18 @@ void ShareDescriptor(int from, int to) {
 #ifdef _WIN32
     GuestFileLockShare_nid_no_patch(from, to);
 #endif
+    lock.unlock();
+    if (replaced) replaced->Notify();
 }
 
 void ForgetDescriptor(int fd) {
     File::ForgetArchivedFile(fd);
-    std::lock_guard lock(g_mutex);
-    g_entries.erase(fd);
+    const auto signal = PipeSignalOf(fd);
+    {
+        std::lock_guard lock(g_mutex);
+        g_entries.erase(fd);
+    }
+    if (signal) signal->Notify();
 }
 
 bool HasFixedSizeWrites(int fd) {
@@ -763,13 +784,17 @@ bool HasFixedSizeWrites(int fd) {
 
 std::uint64_t g_synchronousWrites = 0;
 
-void SyncWrites(int fd) {
+bool SyncsWrites(int fd) {
     {
         std::lock_guard lock(g_mutex);
         const auto found = g_entries.find(fd);
-        if (found == g_entries.end() || !found->second.status || (*found->second.status & Synchronous) == 0) return;
+        if (found == g_entries.end() || !found->second.status || (*found->second.status & Synchronous) == 0) return false;
     }
-    if (Classify(fd, "write") != Kind::File || File::IsSharedMemoryDescriptor_nid_no_patch(fd)) return;
+    return Classify(fd, "write") == Kind::File && !File::IsSharedMemoryDescriptor_nid_no_patch(fd);
+}
+
+void SyncWrites(int fd) {
+    if (!SyncsWrites(fd)) return;
     if (const int result = sceKernelFsync(fd); result != 0)
         throw std::runtime_error("write: syncing an O_FSYNC file failed, fd=" + std::to_string(fd) + ", error=" + std::to_string(result & 0xffff));
     std::lock_guard lock(g_mutex);
@@ -810,6 +835,21 @@ bool IsVnode(int fd) {
 }
 
 }
+
+#ifdef _WIN32
+namespace {
+
+struct PipeRegistration {
+    PipeRegistration() { LibcRegisterPipes_nid_no_patch([](int fd) { return File::PipeSignalOf(fd) != nullptr; }); }
+    ~PipeRegistration() { LibcRegisterPipes_nid_no_patch(nullptr); }
+    PipeRegistration(const PipeRegistration&) = delete;
+    PipeRegistration& operator=(const PipeRegistration&) = delete;
+};
+
+const PipeRegistration g_pipeRegistration;
+
+}
+#endif
 
 extern "C" bool DescriptorHasNoVnode_nid_no_patch(int fd) {
     return IsKqueueDescriptor_nid_no_patch(fd) || IsKsemDescriptor(fd) || (!File::IsVnode(fd) && !File::IsCharacterDevice(fd) && !File::IsRandomDevice(fd));

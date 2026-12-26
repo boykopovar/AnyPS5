@@ -178,7 +178,7 @@ void AuditBrokenPipeRaisesSigpipe() {
 }
 
 #ifdef _WIN32
-void AuditWritevFailsWhenReaderClosesMidway() {
+void AuditWritevCountsWhatItWroteBeforeTheReaderCloses() {
     constexpr int sigpipe = 13;
     int pipeEnds[2] = {-1, -1};
     Require(pipe_nid_postfix(pipeEnds) == 0);
@@ -194,10 +194,10 @@ void AuditWritevFailsWhenReaderClosesMidway() {
     });
     *__error_nid_postfix() = 0;
     const auto written = writev_nid_postfix(pipeEnds[1], vectors, 2);
-    const int error = *__error_nid_postfix();
-    Require(close_nid_postfix(pipeEnds[1]) == 0);
     closer.join();
-    Require(written == -1 && error == guestEpipe && brokenPipeSignals == before + 1);
+    Require(written > 0 && written < static_cast<std::int64_t>(second.size()) && brokenPipeSignals == before);
+    Require(writev_nid_postfix(pipeEnds[1], vectors, 2) == -1 && *__error_nid_postfix() == guestEpipe && brokenPipeSignals == before + 1);
+    Require(close_nid_postfix(pipeEnds[1]) == 0);
     Require(signal_nid_postfix(sigpipe, previous) == CountBrokenPipe);
 }
 #endif
@@ -286,7 +286,7 @@ int main() {
     AuditBrokenPipeEpipeBounds();
     AuditBrokenPipeRaisesSigpipe();
 #ifdef _WIN32
-    AuditWritevFailsWhenReaderClosesMidway();
+    AuditWritevCountsWhatItWroteBeforeTheReaderCloses();
 #endif
     AuditNonblockingReadWriteBounds();
     AuditCloseOnExecDescriptorFlags();
