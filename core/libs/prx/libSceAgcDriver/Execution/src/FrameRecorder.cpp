@@ -1140,6 +1140,7 @@ void FrameRecorder::updateCapturedBytes(std::uint64_t address, std::span<const s
 }
 
 void FrameRecorder::recordHostDepthPlanes() {
+    if (abandonIfDiskLow()) return;
     const auto completed = DriverDetail::Driver::Get().SerialProgress().second;
     const auto group = deltaGroups + 1;
     const auto planes = Graphics::ReadHostDepthPlanes([&](std::uint64_t address, std::span<const std::byte> bytes) {
@@ -1207,6 +1208,10 @@ void FrameRecorder::SetStartIdleWaitForTest(std::function<bool()> wait) {
     startIdleWaitForTest = std::move(wait);
 }
 
+void FrameRecorder::SetBeforeSnapshotForTest(std::function<void()> observer) {
+    beforeSnapshotForTest = std::move(observer);
+}
+
 bool FrameRecorder::NotingGpuStoresForTest() {
     return notingGpuStores.load(std::memory_order_relaxed);
 }
@@ -1243,7 +1248,7 @@ void FrameRecorder::start() {
         if (collectsDeltas(range)) range.since = GuestMemory::CollectWrittenBlocks(range.address, static_cast<std::size_t>(range.bytes), std::numeric_limits<std::uint64_t>::max(), written);
     }
     startGeneration = GuestMemory::TrackerGeneration();
-    recordHostDepthPlanes();
+    if (beforeSnapshotForTest) beforeSnapshotForTest();
     for (auto& range : ranges) {
         settleTrapped(range);
         snapshot(range);
@@ -1275,6 +1280,8 @@ void FrameRecorder::start() {
         }
     }
     prologueHostPages.clear();
+    recordHostDepthPlanes();
+    if (!writer) return;
     for (const auto& call : prologue) writer->WriteCall(call);
     std::uintptr_t ringBase = 0;
     std::uint32_t ringSize = 0;

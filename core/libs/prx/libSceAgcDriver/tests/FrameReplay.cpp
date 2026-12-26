@@ -7,10 +7,12 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Presentation.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
@@ -1314,17 +1316,15 @@ std::vector<std::byte> contentsAtFirstSubmit(const FrameCaptureReader& reader, s
     return result;
 }
 
-template <typename Texel>
-std::ptrdiff_t countTexels(const std::vector<std::byte>& bytes, Texel value) {
-    std::vector<Texel> texels(bytes.size() / sizeof(Texel));
-    std::memcpy(texels.data(), bytes.data(), texels.size() * sizeof(Texel));
-    return std::count(texels.begin(), texels.end(), value);
-}
+enum class DepthCapture { Plain, Plain16, Stored16, Rebound16, Unwatched16, UnswizzledStencil, DiskLow };
 
-void testDepthDrawnBeforeCapture(const std::filesystem::path& tool, bool sixteenBits) {
+void testDepthDrawnBeforeCapture(const std::filesystem::path& tool, DepthCapture variant) {
     constexpr std::size_t StencilOffset = 2 * HtileOffset;
     constexpr std::size_t Bytes = CopyTexels * sizeof(float);
     constexpr std::uint8_t DrawnStencil = 0x5a;
+    constexpr std::uint16_t TitleDepth = 0x1234;
+    const bool sixteenBits = variant == DepthCapture::Plain16 || variant == DepthCapture::Stored16 || variant == DepthCapture::Rebound16 || variant == DepthCapture::Unwatched16;
+    const bool titleStore = variant == DepthCapture::Stored16 || variant == DepthCapture::Rebound16 || variant == DepthCapture::Unwatched16;
     const char* directory = std::getenv("APS5_FRAME_CAPTURE");
     check(directory != nullptr && *directory != '\0', "APS5_FRAME_CAPTURE is not set");
     const std::filesystem::path capture(directory);
@@ -1338,13 +1338,15 @@ void testDepthDrawnBeforeCapture(const std::filesystem::path& tool, bool sixteen
     auto output = std::make_shared<Output>();
     AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
 
-    const auto submit = [&](std::uint32_t* words, bool depthCopy) {
+    const auto submit = [&](std::uint32_t* words, bool depthCopy, bool depthWrites) {
         const auto stencil = at(planes.base + StencilOffset);
         std::vector<std::pair<std::uint32_t, std::uint32_t>> changed;
         if (sixteenBits) {
             changed = {{0x010, 1u | (24u << 4u) | (1u << 20u) | (1u << 29u)}, {0x000, 0u}};
+            if (!depthCopy && !depthWrites) changed.emplace_back(0x200, 0x72u);
         } else {
             changed = {{0x011, 0x20000181u}, {0x013, static_cast<std::uint32_t>(stencil >> 8u)}, {0x015, static_cast<std::uint32_t>(stencil >> 8u)}, {0x01b, static_cast<std::uint32_t>(stencil >> 40u)}, {0x01d, static_cast<std::uint32_t>(stencil >> 40u)}, {0x10b, 3u << 4u}, {0x10c, 0x01ffff00u | DrawnStencil}};
+            if (variant == DepthCapture::UnswizzledStencil) changed.emplace_back(0x010, 3u | (26u << 4u) | (1u << 20u) | (1u << 29u));
             if (!depthCopy) changed.emplace_back(0x200, 0x777u);
         }
         std::vector<std::uint32_t> commands;
@@ -1353,38 +1355,75 @@ void testDepthDrawnBeforeCapture(const std::filesystem::path& tool, bool sixteen
         Packet packet{words, static_cast<std::uint32_t>(commands.size()), 0, {}};
         check(sceAgcDriverSubmitDcb(&packet) == 0, depthCopy ? "the recorded draw was not submitted" : "the depth draw was not submitted");
     };
-    submit(layout.firstCommands, false);
+    std::vector<std::byte> titleMemory(StencilOffset + HtileOffset);
+    if (titleStore) std::memcpy(titleMemory.data(), &TitleDepth, sizeof(TitleDepth));
+    const auto storeTitleDepth = [&] { std::memcpy(planes.base, &TitleDepth, sizeof(TitleDepth)); };
+    struct Restore {
+        ~Restore() { AgcDriver::FrameRecorder::SetBeforeSnapshotForTest({}); }
+    } restore;
+    if (variant == DepthCapture::Stored16) AgcDriver::FrameRecorder::SetBeforeSnapshotForTest(storeTitleDepth);
+    submit(layout.firstCommands, false, true);
     AgcDriverWaitIdle_nid_postfix();
-    flip();
-    submit(layout.firstCommands + CommandBytes / 2 / sizeof(std::uint32_t), true);
-    flip();
-    AgcDriverWaitIdle_nid_postfix();
-    for (const auto offset : {std::size_t{0}, StencilOffset}) {
-        std::vector<std::byte> plane(HtileOffset);
-        AgcDriver::GuestMemory::ReadCommittedUnsynced(at(planes.base + offset), plane);
-        check(AgcDriver::AllZero(plane), "the recorder changed the title's memory under a depth or stencil plane");
+    if (variant == DepthCapture::Unwatched16) AgcDriver::GuestMemory::Unwatch(at(planes.base), HtileOffset);
+    if (variant == DepthCapture::Rebound16 || variant == DepthCapture::Unwatched16) storeTitleDepth();
+    if (variant == DepthCapture::Rebound16) {
+        submit(layout.firstCommands + CommandBytes / 4 / sizeof(std::uint32_t), false, false);
+        AgcDriverWaitIdle_nid_postfix();
     }
+    flip();
+    submit(layout.firstCommands + CommandBytes / 2 / sizeof(std::uint32_t), true, false);
+    flip();
+    AgcDriverWaitIdle_nid_postfix();
+    std::vector<std::byte> memory(titleMemory.size());
+    AgcDriver::GuestMemory::ReadCommittedUnsynced(at(planes.base), std::span(memory).first(HtileOffset));
+    AgcDriver::GuestMemory::ReadCommittedUnsynced(at(planes.base + StencilOffset), std::span(memory).subspan(StencilOffset, HtileOffset));
+    check(memory == titleMemory, "the recorder changed the title's memory under a depth or stencil plane");
     AgcDriver::GuestMemory::FlushGpuWrites(at(target), Bytes);
-    const auto covered = std::count(target, target + CopyTexels, sixteenBits ? 1.0f : DrawnDepth);
-    check(covered != 0 && covered != CopyTexels, "the depth triangle covered " + std::to_string(covered) + " texels, expected an edge through the target");
+    const auto drawn = sixteenBits ? 1.0f : DrawnDepth;
+    std::vector<bool> covered(CopyTexels);
+    for (std::size_t texel = 0; texel < CopyTexels; ++texel) covered[texel] = target[texel] == drawn;
+    const auto count = std::count(covered.begin(), covered.end(), true);
+    check(count != 0 && count != static_cast<std::ptrdiff_t>(CopyTexels), "the depth triangle covered " + std::to_string(count) + " texels, expected an edge through the target");
+    const std::vector<std::byte> targetBytes(layout.source, layout.source + Bytes);
     AgcDriverShutdown_nid_postfix();
 
-    const auto verify = [&](const std::vector<std::byte>& depth, const std::vector<std::byte>& stencil, const std::string& where) {
-        const auto texels = sixteenBits ? countTexels(depth, static_cast<std::uint16_t>(std::lrint(DrawnDepth * 65535.0f))) : countTexels(depth, DrawnDepth);
-        check(texels == covered, where + " holds " + std::to_string(texels) + " of the " + std::to_string(covered) + " depth texels drawn before the capture");
-        if (sixteenBits) return;
-        const auto references = countTexels(stencil, DrawnStencil);
-        check(references == covered, where + " holds " + std::to_string(references) + " of the " + std::to_string(covered) + " stencil texels drawn before the capture");
-    };
     const FrameCaptureReader reader(capture);
-    verify(contentsAtFirstSubmit(reader, at(planes.base), HtileOffset), contentsAtFirstSubmit(reader, at(planes.base + StencilOffset), HtileOffset), "the capture");
-    const auto recorded = std::string("\"depth_planes\":") + (sixteenBits ? "1" : "2") + ",";
-    check(reader.Header().find(recorded) != std::string::npos && reader.Header().find("\"depth_planes_left\":0") != std::string::npos, "the capture header does not count the depth planes: " + reader.Header());
-
-    const auto replay = replayed(tool, capture, planes.base, StencilOffset + HtileOffset, " --verify-reset --repeat 2");
-    check(replay.size() == StencilOffset + HtileOffset, "the replay dumped " + std::to_string(replay.size()) + " bytes of the depth planes");
-    const auto part = [&](std::size_t offset) { return std::vector<std::byte>(replay.begin() + static_cast<std::ptrdiff_t>(offset), replay.begin() + static_cast<std::ptrdiff_t>(offset + HtileOffset)); };
-    verify(part(0), part(StencilOffset), "the replay's memory");
+    const auto& header = reader.Header();
+    if (variant == DepthCapture::DiskLow) {
+        check(header.find("less than 4 GiB free") != std::string::npos && header.find("\"depth_planes\":0,") != std::string::npos, "a capture stopped for disk space before its snapshot wrote depth planes: " + header);
+        return;
+    }
+    const auto recorded = std::string("\"depth_planes\":") + (variant == DepthCapture::Plain ? "2" : variant == DepthCapture::Plain16 ? "1" : "0") + ",";
+    const auto left = std::string("\"depth_planes_left\":") + (variant == DepthCapture::Unwatched16 ? "1" : variant == DepthCapture::UnswizzledStencil ? "2" : "0");
+    check(header.find(recorded) != std::string::npos && header.find(left) != std::string::npos, "the capture header does not count the depth planes: " + header);
+    const auto plane = [&](const std::vector<std::byte>& bytes, std::size_t offset, std::uint32_t texelBytes, std::uint32_t value, const std::string& where) {
+        const AgcDriver::Graphics::ColorTargetLayout tiles(DepthWidth, DepthHeight, AgcDriver::Graphics::ColorTileMode::Z64KBX, texelBytes);
+        check(tiles.Bytes() == HtileOffset && bytes.size() >= offset + HtileOffset, where + " has no whole plane");
+        std::vector<std::byte> expected(titleMemory.begin() + static_cast<std::ptrdiff_t>(offset), titleMemory.begin() + static_cast<std::ptrdiff_t>(offset + HtileOffset));
+        if (!titleStore && variant != DepthCapture::UnswizzledStencil) {
+            std::vector<std::byte> linear(tiles.LinearBytes());
+            for (std::size_t texel = 0; texel < CopyTexels; ++texel) {
+                if (covered[texel]) std::memcpy(linear.data() + texel * texelBytes, &value, texelBytes);
+            }
+            tiles.Tile(linear, expected);
+        }
+        std::size_t wrong = 0;
+        for (std::size_t at = 0; at < HtileOffset; at += texelBytes) wrong += std::memcmp(bytes.data() + offset + at, expected.data() + at, texelBytes) != 0 ? 1u : 0u;
+        check(wrong == 0, where + " differs from the title's memory and the " + std::to_string(count) + " texels drawn before the capture at " + std::to_string(wrong) + " texels");
+    };
+    const auto depthValue = sixteenBits ? static_cast<std::uint32_t>(std::lrint(DrawnDepth * 65535.0f)) : std::bit_cast<std::uint32_t>(DrawnDepth);
+    const auto verify = [&](const std::vector<std::byte>& bytes, const std::string& where) {
+        plane(bytes, 0, sixteenBits ? 2u : 4u, depthValue, where + "'s depth plane");
+        if (!sixteenBits) plane(bytes, StencilOffset, 1u, DrawnStencil, where + "'s stencil plane");
+    };
+    auto first = contentsAtFirstSubmit(reader, at(planes.base), HtileOffset);
+    const auto stencilFirst = contentsAtFirstSubmit(reader, at(planes.base + StencilOffset), HtileOffset);
+    first.resize(StencilOffset);
+    first.insert(first.end(), stencilFirst.begin(), stencilFirst.end());
+    verify(first, "the capture");
+    if (variant == DepthCapture::UnswizzledStencil) return;
+    verify(replayed(tool, capture, planes.base, StencilOffset + HtileOffset, " --verify-reset --repeat 2"), "the replay's memory");
+    check(replayed(tool, capture, layout.source, Bytes, " --verify-reset") == targetBytes, "the replay's copy target differs from the one the title's run wrote");
 }
 
 void testCaptureStoppedByFailure(const std::filesystem::path& tool, bool terminated) {
@@ -2667,7 +2706,7 @@ int main(int argc, char** argv) {
         {"capture_driver_failure", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, false); }},
         {"capture_terminated", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, true); }}};
     const std::map<std::string, void (*)(const std::filesystem::path&)> restored{
-        {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_kept_words", testRewindControlsKeptAnywhere}, {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"single_sample_depth", testSingleSampleDepthPasses}, {"depth_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, false); }}, {"depth16_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, true); }}};
+        {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_kept_words", testRewindControlsKeptAnywhere}, {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"single_sample_depth", testSingleSampleDepthPasses}, {"depth_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Plain); }}, {"depth16_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Plain16); }}, {"depth16_stored_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Stored16); }}, {"depth16_rebound_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Rebound16); }}, {"depth16_unwatched_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Unwatched16); }}, {"depth_unswizzled_stencil_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::UnswizzledStencil); }}, {"depth_disk_low_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::DiskLow); }}};
     if (argc != 2 && !(argc == 3 && (mode == "concurrent" || mode == "subpage" || mode == "pipelines" || mode == "reservation_error" || mode == "rewind" || mode == "rewind_reuse" || mode == "rewind_shared_tail" || mode == "rewind_settled_tail" || rewound.contains(mode) || restored.contains(mode)))) {
         std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|store_idle|store_idle_rewind|store_idle_unwatched|store_second_wait|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|gpu_store|gpu_store_half|gpu_fill|gpu_fill_half|gpu_restore_cached|unwatched_start|unwatched_late|unwatched_shared|section_once|partly_watched_once|gpu_cleared|fence_reuse|busy_queue|held_label_byte|held_shared_byte|held_unrestored_bytes|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|depth_before_capture|depth16_before_capture|allocation_ranges|gpu_only|rewind_after_last_call|rewind_release_gpu_store|unfinished_exit|capture_driver_failure|capture_terminated]\n");
         return 2;
