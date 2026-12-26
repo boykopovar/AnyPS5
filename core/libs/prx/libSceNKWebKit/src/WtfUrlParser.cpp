@@ -3908,6 +3908,9 @@ void URL::removeCredentials()
     if (!m_isValid)
         return;
 
+    if (m_userStart > m_passwordEnd || m_passwordEnd > m_hostEnd || m_hostEnd > m_string.length())
+        NotImplemented_nid_no_patch(__func__);
+
     remove(m_userStart, credentialsEnd() - m_userStart);
 }
 

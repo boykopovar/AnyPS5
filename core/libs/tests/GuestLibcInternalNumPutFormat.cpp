@@ -1,10 +1,12 @@
 #include "prx/libSceLibcInternal/include/ErrExports.hpp"
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <stdexcept>
 
 namespace {
 
@@ -40,11 +42,12 @@ void Require(bool condition, const char* message) {
 }
 
 template <typename Function>
-bool Throws(Function function) {
+bool Faults(Function function, const char* name) {
     try {
         function();
-    } catch (const std::exception&) {
-        return true;
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, name) != nullptr && std::strstr(message, "faults on") != nullptr;
     }
     return false;
 }
@@ -111,12 +114,18 @@ void FloatConversions() {
 }
 
 void UnusableMemory() {
-    for (const auto format : IntegerFormats) Require(Throws([format] { format(nullptr, nullptr, "ld", 0); }), "null integer buffer");
+    errno = 71;
+    for (const auto format : IntegerFormats) Require(Faults([format] { format(nullptr, nullptr, "ld", 0); }, "_Ifmt"), "null integer buffer");
     for (const auto format : IntegerFormats) {
         std::array<char, 16> buffer;
-        Require(Throws([format, &buffer] { format(nullptr, buffer.data(), nullptr, 0); }), "null integer specifier");
+        buffer.fill(Untouched);
+        Require(Faults([format, &buffer] { format(nullptr, buffer.data(), nullptr, 0); }, "_Ifmt"), "null integer specifier");
+        Require(Faults([format, &buffer] { format(nullptr, buffer.data(), reinterpret_cast<const char*>(0x10), 0); }, "_Ifmt"), "unreadable integer specifier");
+        Require(buffer[0] == Untouched, "an unreadable specifier wrote the buffer");
     }
-    for (const auto format : FloatFormats) Require(Throws([format] { format(nullptr, nullptr, 'L', 0); }), "null float buffer");
+    for (const auto format : FloatFormats) Require(Faults([format] { format(nullptr, nullptr, 'L', 0); }, "_Ffmt"), "null float buffer");
+    for (const auto format : FloatFormats) Require(Faults([format] { format(nullptr, reinterpret_cast<char*>(0x10), 'L', 0); }, "_Ffmt"), "unwritable float buffer");
+    Require(errno == 71, "a fault changed errno");
 }
 
 }
