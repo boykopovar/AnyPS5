@@ -724,7 +724,9 @@ int APS5_VABI sceKernelMtypeprotect(const void* addr, size_t len, int type, int 
  if (type == 10) return SCE_KERNEL_ERROR_EACCES;
  if (type < 0 || type == 127) return SCE_KERNEL_ERROR_EINVAL;
  if (UndefinedProtection(prot) && prot != std::numeric_limits<int>::min()) return SCE_KERNEL_ERROR_EINVAL;
- return DoMtypeprotect(addr, len, type, prot, false);
+ constexpr bool requireMappedStart = false;
+ constexpr bool refuseFlexible = true;
+ return DoMtypeprotect(addr, len, type, prot, requireMappedStart, PoolCommitment::None, refuseFlexible);
 }
 
 int APS5_VABI sceKernelQueryMemoryProtection(void* addr, void** start, void** end, int* prot) {
