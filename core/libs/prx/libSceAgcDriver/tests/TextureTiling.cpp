@@ -1280,6 +1280,37 @@ void RunTextureTilingTests() {
         const auto kept = ArrayLayerWindow(fitting, 2048);
         Require(kept.baseAddress == fitting.baseAddress && kept.baseArray == fitting.baseArray && kept.depthOrLastArray == fitting.depthOrLastArray, "an array within maxImageArrayLayers must keep its descriptor");
 
+        for (const std::uint32_t mips : {1u, 3u}) {
+            auto bounded = array;
+            bounded.mipCount = mips;
+            bounded.baseArray = 0;
+            bounded.depthOrLastArray = 89;
+            const auto layer = DescribeSurface(bounded).layerBytes;
+            Require(BoundArrayWindow(bounded, layer * 90u).depthOrLastArray == 89, "a sampled array view inside its registered memory must keep its descriptor");
+            Require(BoundArrayWindow(bounded, layer * 89u).depthOrLastArray == 88, "a view one slice past its registered memory must be clamped to the backed slices");
+            Require(BoundArrayWindow(bounded, layer * 80u).depthOrLastArray == 79, "a view with under an eighth of its slices unbacked must be clamped");
+            reject([&] { static_cast<void>(BoundArrayWindow(bounded, layer * 78u)); }, "more than an eighth");
+            bounded.depthOrLastArray = 1700;
+            bounded.baseArray = 3;
+            reject([&] { static_cast<void>(BoundArrayWindow(bounded, layer * 46u)); }, "more than an eighth");
+            reject([&] { static_cast<void>(BoundArrayWindow(bounded, layer - 1u)); }, "more than an eighth");
+        }
+        auto cubes = array;
+        cubes.dimension = TextureDimension::kCube;
+        cubes.baseArray = 0;
+        cubes.depthOrLastArray = 95;
+        Require(BoundArrayWindow(cubes, DescribeSurface(cubes).layerBytes * 95u).depthOrLastArray == 89, "a clamped cube view must keep whole cubes");
+
+        const std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges{{0x1000, 0x2000}, {0x2000, 0x3000}, {0x4000, 0x5000}};
+        const auto rangeAt = [&](std::uint64_t address) -> std::optional<std::pair<std::uint64_t, std::uint64_t>> {
+            for (const auto& range : ranges) {
+                if (address >= range.first && address < range.second) return range;
+            }
+            return std::nullopt;
+        };
+        Require(RegisteredRunBytes(0x1800, rangeAt) == 0x1800u, "adjacent registered ranges must count as one run that stops at a gap");
+        Require(!RegisteredRunBytes(0x3800, rangeAt).has_value(), "an unregistered address must have no registered run");
+
         auto linear = array;
         linear.tileMode = TextureTileMode::kLinear;
         Require(ArrayLayerWindow(linear, 2048).baseAddress == linear.baseAddress + 1536ull * DescribeSurface(linear).layerBytes, "a linear storage view past maxImageArrayLayers must start at its first viewed slice");

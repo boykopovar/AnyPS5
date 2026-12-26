@@ -949,6 +949,33 @@ GuestTextureResource ArrayLayerWindow(const GuestTextureResource& viewed, std::u
     return window;
 }
 
+GuestTextureResource BoundArrayWindow(const GuestTextureResource& viewed, std::uint64_t availableBytes) {
+    const bool cube = viewed.dimension == TextureDimension::kCube;
+    if (viewed.dimension != TextureDimension::k2DArray && viewed.dimension != TextureDimension::k1DArray && !cube) return viewed;
+    Require(viewed.baseArray <= viewed.depthOrLastArray, "an image view's first array slice lies past its last");
+    const auto geometry = DescribeSurface(viewed);
+    if (geometry.thick || geometry.levelMajor || geometry.layerBytes == 0) return viewed;
+    const std::uint64_t available = availableBytes / geometry.layerBytes;
+    if (viewed.depthOrLastArray < available) return viewed;
+    const std::uint64_t count = viewed.depthOrLastArray - viewed.baseArray + 1ull;
+    std::uint64_t backed = available > viewed.baseArray ? std::min(available - viewed.baseArray, count) : 0ull;
+    const auto unbacked = count - backed;
+    Require(backed != 0 && (unbacked == 1 || unbacked * 8u <= count), "an array view extends past its registered guest memory by more than one slice and more than an eighth of its viewed slices");
+    if (cube) backed -= backed % 6u;
+    Require(backed != 0, "a cube view has no complete cube in its registered guest memory");
+    auto clamped = viewed;
+    clamped.depthOrLastArray = viewed.baseArray + static_cast<std::uint32_t>(backed) - 1u;
+    return clamped;
+}
+
+std::optional<std::uint64_t> RegisteredRunBytes(std::uint64_t address, const std::function<std::optional<std::pair<std::uint64_t, std::uint64_t>>(std::uint64_t)>& rangeAt) {
+    const auto first = rangeAt(address);
+    if (!first) return std::nullopt;
+    auto end = first->second;
+    for (auto next = rangeAt(end); next && next->first == end && next->second > end; next = rangeAt(end)) end = next->second;
+    return end - address;
+}
+
 std::vector<TileMipLayout> ComputeElementMipLayout(TextureTileMode tileMode, std::uint32_t bytesPerElement, std::uint32_t width, std::uint32_t height, std::uint32_t mipCount) {
     Require(width != 0 && height != 0 && mipCount != 0 && mipCount <= 16u, "invalid surface mip chain");
     Require(!IsGcnTiled(tileMode), "PS4 surfaces are laid out by ComputeGcnMipLayout from their pitch");

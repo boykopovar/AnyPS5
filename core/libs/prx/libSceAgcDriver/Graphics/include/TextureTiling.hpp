@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <utility>
@@ -146,6 +147,8 @@ inline TextureTileMode MipTileMode(TextureTileMode tileMode, const TileMipLayout
 bool LevelsFitAllocation(const GuestTextureResource& surface, std::uint32_t levels);
 GuestTextureResource ViewedArrayWindow(const GuestTextureResource& viewed, bool keysReadAsStored);
 GuestTextureResource ArrayLayerWindow(const GuestTextureResource& viewed, std::uint32_t maxArrayLayers);
+GuestTextureResource BoundArrayWindow(const GuestTextureResource& viewed, std::uint64_t availableBytes);
+std::optional<std::uint64_t> RegisteredRunBytes(std::uint64_t address, const std::function<std::optional<std::pair<std::uint64_t, std::uint64_t>>(std::uint64_t)>& rangeAt);
 
 }
 

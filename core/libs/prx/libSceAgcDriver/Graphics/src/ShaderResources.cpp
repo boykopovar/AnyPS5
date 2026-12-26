@@ -1391,10 +1391,20 @@ PendingLookup pendingLookupSource(const Context& context, const GuestTextureReso
 // `guestBytes` is the surface size when the caller described the surface already (0: described here).
 std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes = 0, bool depthCompare = false, VkImageViewType multisampleViewType = VK_IMAGE_VIEW_TYPE_2D, bool layerRows = false);
 
+GuestTextureResource RegisteredArrayView(const GuestTextureResource& resource) {
+    if (resource.fmaskCmaskAddress != 0u || (resource.dimension != TextureDimension::k2DArray && resource.dimension != TextureDimension::k1DArray && resource.dimension != TextureDimension::kCube)) return resource;
+    const auto registered = RegisteredRunBytes(resource.baseAddress, [](std::uint64_t address) -> std::optional<std::pair<std::uint64_t, std::uint64_t>> {
+        const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(address), false);
+        if (range == nullptr) return std::nullopt;
+        return std::pair<std::uint64_t, std::uint64_t>{range->address, range->address + range->bytes};
+    });
+    return registered ? BoundArrayWindow(resource, *registered) : resource;
+}
+
 std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes, bool depthCompare, VkImageViewType multisampleViewType, bool layerRows) {
     Require(!layerRows || (requested.dimension == TextureDimension::k1DArray && !depthCompare), "only a sampled 1D array is laid out as rows of a 2D image");
     const auto windowed = layerRows ? requested : ArrayLayerWindow(requested, context.limits.maxImageArrayLayers);
-    const auto resource = UnmappedArrayViewSlice(windowed);
+    const auto resource = layerRows ? windowed : RegisteredArrayView(UnmappedArrayViewSlice(windowed));
     struct MarkClamped {
         bool clamped;
         std::uint64_t pushes;
