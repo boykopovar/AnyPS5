@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/DateFormat.hpp"
+#include "prx/libSceIcu/BorrowedCalendar.hpp"
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/FieldPositionIteratorInternal.hpp"
 #include "prx/libSceIcu/Status.hpp"
@@ -163,6 +164,7 @@ void APS5_VABI udat_close_nid_postfix(UDateFormat* format) {
     if (!format) return;
     const std::lock_guard lock(formatMutex);
     if (!formats.erase(format)) NotImplemented_nid_no_patch(__func__);
+    Icu::RetireBorrowedCalendar(udat_getCalendar(format));
     udat_close(format);
 }
 
@@ -181,6 +183,7 @@ std::int32_t APS5_VABI udat_format_nid_postfix(const UDateFormat* format, double
         RequireFormat(format, caller);
         UFieldPosition field{};
         if (position) CopyIn(&field.field, position, sizeof(field.field), caller);
+        const auto calendarLock = Icu::LockBorrowedCalendar(udat_getCalendar(format));
         const auto length = WriteResult(result, capacity, error, caller, [&](char16_t* out, int size, UErrorCode* ec) {
             return udat_format(format, date, out, size, position ? &field : nullptr, ec);
         });
@@ -201,6 +204,7 @@ std::int32_t APS5_VABI udat_formatForFields_nid_postfix(const void* format, doub
         auto* fields = static_cast<UFieldPositionIterator*>(iterator);
         Icu::FieldPositionIteratorLock lock;
         if (fields) lock = Icu::AcquireFieldPositionIterator(fields, caller);
+        const auto calendarLock = Icu::LockBorrowedCalendar(udat_getCalendar(fmt));
         return WriteResult(result, capacity, error, caller, [&](char16_t* out, int size, UErrorCode* ec) {
             return udat_formatForFields(fmt, date, out, size, fields, ec);
         });
@@ -210,7 +214,9 @@ std::int32_t APS5_VABI udat_formatForFields_nid_postfix(const void* format, doub
 const UCalendar* APS5_VABI udat_getCalendar_nid_postfix(const UDateFormat* format) {
     const std::lock_guard lock(formatMutex);
     RequireFormat(format, __func__);
-    return udat_getCalendar(format);
+    const auto* calendar = udat_getCalendar(format);
+    if (calendar) Icu::ShareBorrowedCalendar(calendar);
+    return calendar;
 }
 
 std::int32_t APS5_VABI udat_getSymbols_nid_postfix(const void* format, std::int32_t type, std::int32_t index,
