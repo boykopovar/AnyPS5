@@ -499,7 +499,7 @@ void SummarySubmitWaits() {
     later.gpuWriteWaits += 1;
     later.gpuWriteWaitNs += 250;
     const auto since = AgcDriver::SubmitWaitCountsSince(later, counts);
-    Check(since.submits == std::array<std::uint64_t, 7>{5, 0, 0, 0, 0, 0, 1} && since.gpuWriteWaits == 1 && since.gpuWriteWaitNs == 250, "the counts since a snapshot are not the difference");
+    Check(since.submits == std::array<std::uint64_t, 8>{5, 0, 0, 0, 0, 0, 1, 0} && since.gpuWriteWaits == 1 && since.gpuWriteWaitNs == 250, "the counts since a snapshot are not the difference");
 }
 
 void SummaryCpuTime() {
