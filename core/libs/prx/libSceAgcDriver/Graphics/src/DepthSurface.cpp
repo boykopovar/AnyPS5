@@ -1576,6 +1576,7 @@ public:
     void CopyAspectFrom(const DepthSurface& source, VkImageAspectFlagBits aspect) {
         if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT && source.depthUnstored) {
             unstoredDepthMemory = depthUnstored ? std::min(unstoredDepthMemory, source.unstoredDepthMemory) : source.unstoredDepthMemory;
+            latestUnstoredDepthMemory = depthUnstored ? std::max(latestUnstoredDepthMemory, source.latestUnstoredDepthMemory) : source.latestUnstoredDepthMemory;
             depthUnstored = true;
         }
         if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) stencilUnstored = stencilUnstored || source.stencilUnstored;
@@ -1685,13 +1686,19 @@ public:
         return GuestMemory::WrittenSince(address, bytes, unstoredDepthMemory);
     }
 
+    bool DepthWrittenSinceLatestDraw(std::uint64_t address, std::size_t bytes) const {
+        return GuestMemory::WrittenSince(address, bytes, latestUnstoredDepthMemory);
+    }
+
     void NoteUnstoredDepth() {
         depthUnstored = true;
         unstoredDepthMemory = depthMemory;
+        latestUnstoredDepthMemory = depthMemory;
     }
 
     bool depthUnstored = false;
     std::uint64_t unstoredDepthMemory = 0;
+    std::uint64_t latestUnstoredDepthMemory = 0;
     bool stencilUnstored = false;
     std::uint64_t written = ++depthWrites;
     std::shared_ptr<std::atomic<bool>> hostWritten = std::make_shared<std::atomic<bool>>(false);
@@ -5243,6 +5250,7 @@ void retire(DepthSurface& surface) {
     surface.retired = true;
     surface.depthUnstored = false;
     surface.unstoredDepthMemory = 0;
+    surface.latestUnstoredDepthMemory = 0;
     surface.stencilUnstored = false;
     for (auto* owners : {&depthOwners(), &stencilOwners()}) {
         std::erase_if(*owners, [&](const auto& entry) { return entry.second.surface == &surface; });
@@ -6375,7 +6383,14 @@ HostDepthPlanes ReadHostDepthPlanes(const std::function<void(std::uint64_t addre
         }
         GuestMemory::CollectWrites(target.address, bytes);
         std::vector<bool> units((bytes + UnitBytes - 1u) / UnitBytes, true);
-        for (std::size_t unit = 0; unit < units.size(); ++unit) units[unit] = !surface.DepthWrittenInMemory(target.address + unit * UnitBytes, static_cast<std::size_t>(std::min<std::uint64_t>(UnitBytes, bytes - unit * UnitBytes)));
+        bool unsure = false;
+        for (std::size_t unit = 0; unit < units.size(); ++unit) {
+            const auto address = target.address + unit * UnitBytes;
+            const auto unitBytes = static_cast<std::size_t>(std::min<std::uint64_t>(UnitBytes, bytes - unit * UnitBytes));
+            units[unit] = !surface.DepthWrittenInMemory(address, unitBytes);
+            unsure = unsure || (!units[unit] && !surface.DepthWrittenSinceLatestDraw(address, unitBytes));
+        }
+        if (unsure) ++result.left;
         keepCommitted(target.address, bytes, UnitBytes, units);
         if (anyUnit(units)) read(surface, false, UnitBytes, units);
     };
