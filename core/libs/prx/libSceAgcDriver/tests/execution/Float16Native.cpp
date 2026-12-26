@@ -174,6 +174,7 @@ int main() {
             return VulkanTestSkipped;
         }
         const bool fused = supports(spv::CapabilityFMAKHR);
+        const bool probed = !fused && target.float16FusedFma;
         std::vector<std::uint32_t> withoutFloat16;
         std::ranges::copy_if(target.supportedCapabilities, std::back_inserter(withoutFloat16), [](std::uint32_t capability) { return capability != spv::CapabilityFloat16; });
         auto emulatedTarget = target;
@@ -214,7 +215,7 @@ int main() {
             const F16x2Math nativeMath = FindF16x2Math(native.spirv.Words());
             const F16x2Math emulatedMath = FindF16x2Math(emulated.spirv.Words());
             Require(nativeMath.add == mode.native && nativeMath.mul == mode.native, std::string("f16 native: ") + mode.name + (mode.native ? " does not use" : " uses") + " f16vec2 add and mul");
-            Require(!nativeMath.fma, std::string("f16 native: ") + mode.name + " uses an f16vec2 Fma, which Vulkan does not require to be fused");
+            Require(nativeMath.fma == (probed && mode.native), std::string("f16 native: ") + mode.name + (probed && mode.native ? " does not use the f16vec2 Fma the probe found fused" : " uses an f16vec2 Fma, which Vulkan does not require to be fused"));
             Require(nativeMath.fusedFma == (fused && mode.native), std::string("f16 native: ") + mode.name + (fused && mode.native ? " does not use" : " uses") + " OpFmaKHR for the fma forms");
             Require(!emulatedMath.add && !emulatedMath.mul && !emulatedMath.fma && !emulatedMath.fusedFma, std::string("f16 native: ") + mode.name + " uses f16vec2 math without Float16");
             for (std::uint32_t batch = 0; batch < Batches; ++batch) {
@@ -237,7 +238,7 @@ int main() {
                 compared += Threads * Results;
             }
         }
-        std::printf("f16 native tests passed (%llu results, %llu NaN results with another payload, %s)\n", static_cast<unsigned long long>(compared), static_cast<unsigned long long>(nanPayloads), fused ? "fused f16 fma" : "no FMAKHR");
+        std::printf("f16 native tests passed (%llu results, %llu NaN results with another payload, %s)\n", static_cast<unsigned long long>(compared), static_cast<unsigned long long>(nanPayloads), fused ? "fused f16 fma" : probed ? "f16 Fma probed as fused" : "no FMAKHR");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

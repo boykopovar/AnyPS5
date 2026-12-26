@@ -179,6 +179,7 @@ struct SpirvEmitterState {
     std::uint32_t splitWaves = 1;
     bool allowBdaLookupUnroll = false;
     bool inlineNanRepairs = false;
+    bool float16FusedFma = false;
     std::uint32_t spannedExchangeVariable = 0;
     std::uint32_t condxchgScratchVariable = 0;
     std::uint32_t condxchgBaseVariable = 0;
