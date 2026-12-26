@@ -13,6 +13,7 @@ void Require(bool value, const std::string& message) {
 }
 
 constexpr std::int32_t ZeroError = 0;
+constexpr std::int32_t IllegalArgument = 1;
 constexpr std::int32_t NoWritePermission = 30;
 constexpr std::int32_t NotTerminated = -124;
 constexpr std::uint32_t Magic = 0x345ad82c;
@@ -44,12 +45,82 @@ UText* Prepare(std::uint8_t* storage) {
     return reinterpret_cast<UText*>(storage);
 }
 
+void InstallEmptyFunctions(UText* text) {
+    alignas(16) static std::uint8_t functions[96]{};
+    const void* pointer = functions;
+    std::memcpy(reinterpret_cast<std::uint8_t*>(text) + 56, &pointer, sizeof(pointer));
+}
+
+void CheckSetup() {
+    alignas(16) std::uint8_t storage[StructSize];
+    UText* prepared = Prepare(storage);
+    alignas(16) std::uint8_t before[StructSize];
+    std::memcpy(before, storage, StructSize);
+    std::int32_t status = NoWritePermission;
+    Require(utext_setup_nid_postfix(prepared, 16, &status) == prepared, "failed setup did not return the text");
+    Require(status == NoWritePermission, "failed setup changed the status");
+    Require(std::memcmp(before, storage, StructSize) == 0, "failed setup modified the text");
+    Require(utext_setup_nid_postfix(prepared, 16, nullptr) == prepared, "null status did not return the text");
+    Require(std::memcmp(before, storage, StructSize) == 0, "null status modified the text");
+
+    alignas(16) std::uint8_t badStorage[StructSize]{};
+    auto* bad = reinterpret_cast<UText*>(badStorage);
+    status = ZeroError;
+    Require(utext_setup_nid_postfix(bad, 0, &status) == bad, "invalid magic did not return the text");
+    Require(status == IllegalArgument, "invalid magic did not report an illegal argument");
+    for (const auto byte : badStorage) Require(byte == 0, "invalid magic modified the text");
+
+    status = ZeroError;
+    UText* allocated = utext_setup_nid_postfix(nullptr, 32, &status);
+    Require(status == ZeroError && allocated != nullptr, "setup did not allocate an extended text");
+    InstallEmptyFunctions(allocated);
+    Require(utext_close(allocated) == nullptr, "close did not release the allocated text");
+
+    status = ZeroError;
+    UText* text = utext_setup_nid_postfix(Prepare(storage), 16, &status);
+    Require(status == ZeroError && text == prepared, "setup did not reuse the supplied text");
+    std::int32_t flags = 0;
+    std::int32_t extraSize = 0;
+    void* extra = nullptr;
+    std::memcpy(&flags, storage + 4, sizeof(flags));
+    std::memcpy(&extraSize, storage + 24, sizeof(extraSize));
+    std::memcpy(&extra, storage + 64, sizeof(extra));
+    Require(flags == (2 | 4), "setup did not mark the text open with an extra allocation");
+    Require(extraSize == 16 && extra != nullptr, "setup did not store the extra allocation");
+
+    status = ZeroError;
+    Require(utext_setup_nid_postfix(text, 32, &status) == text && status == ZeroError, "larger extra setup failed");
+    std::memcpy(&flags, storage + 4, sizeof(flags));
+    std::memcpy(&extraSize, storage + 24, sizeof(extraSize));
+    std::memcpy(&extra, storage + 64, sizeof(extra));
+    Require(flags == (2 | 4) && extraSize == 32 && extra != nullptr, "larger extra setup did not replace the allocation");
+    InstallEmptyFunctions(text);
+    Require(utext_close(text) == text, "close did not release the stack text's extra allocation");
+    std::memcpy(&flags, storage + 4, sizeof(flags));
+    std::memcpy(&extraSize, storage + 24, sizeof(extraSize));
+    std::memcpy(&extra, storage + 64, sizeof(extra));
+    Require(flags == 0 && extraSize == 0 && extra == nullptr, "close did not clear the extra allocation fields");
+
+    status = ZeroError;
+    UText* reused = utext_setup_nid_postfix(Prepare(storage), 40, &status);
+    std::memcpy(&extra, storage + 64, sizeof(extra));
+    void* const firstExtra = extra;
+    status = ZeroError;
+    Require(utext_setup_nid_postfix(reused, 8, &status) == reused && status == ZeroError, "smaller extra setup failed");
+    std::memcpy(&extraSize, storage + 24, sizeof(extraSize));
+    std::memcpy(&extra, storage + 64, sizeof(extra));
+    Require(extraSize == 40 && extra == firstExtra, "smaller extra setup replaced the allocation");
+    InstallEmptyFunctions(reused);
+    Require(utext_close(reused) == reused, "close did not release the reused text");
+}
+
 }
 
 int main() {
     std::int32_t memoryStatus = ZeroError;
     u_setMemoryFunctions_nid_postfix(nullptr, Allocate, Reallocate, Release, &memoryStatus);
     Require(memoryStatus == ZeroError, "u_setMemoryFunctions failed");
+    CheckSetup();
     const char16_t text[] = {0x0041, 0xd83d, 0xde00, 0x0042, 0};
     alignas(16) std::uint8_t storage[StructSize];
     alignas(16) std::uint8_t cloneStorage[StructSize];

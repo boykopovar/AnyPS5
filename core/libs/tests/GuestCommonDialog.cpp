@@ -51,6 +51,17 @@ bool ThrowsRuntimeError(Fn&& fn) {
     }
 }
 
+template <typename Fn>
+bool Faults(const char* function, Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 constexpr int kErrAlreadySystemInitialized = static_cast<int>(0x80B80002);
 constexpr int kResult80B8000E = static_cast<int>(0x80B8000Eu);
 
@@ -212,7 +223,15 @@ int main() {
     Require(ThrowsInvalidArgument([] { _ZN3sce16CommonDialogUtil6ClientD2Ev(nullptr); }) && errno == 71);
     errno = 71;
     Require(ThrowsInvalidArgument([] { _ZN3sce16CommonDialogUtil6ClientD2Ev(reinterpret_cast<void*>(std::uintptr_t{0x10})); }) && errno == 71);
-    Require(ThrowsRuntimeError([&] { _ZN3sce16CommonDialogUtil6ClientD0Ev(client.data()); }));
+    errno = 71;
+    Require(Faults("_ZN3sce16CommonDialogUtil6ClientD0Ev", [&] { _ZN3sce16CommonDialogUtil6ClientD0Ev(client.data()); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("_ZN3sce16CommonDialogUtil6ClientD0Ev", [&] { _ZN3sce16CommonDialogUtil6ClientD0Ev(nullptr); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("_ZN3sce16CommonDialogUtil6ClientD0Ev", [&] { _ZN3sce16CommonDialogUtil6ClientD0Ev(reinterpret_cast<void*>(std::uintptr_t{0x10})); }));
+    Require(errno == 71);
     client[1] = 1;
     Require(ThrowsRuntimeError([&] { _ZN3sce16CommonDialogUtil6ClientD1Ev(client.data()); }));
     Require(ThrowsRuntimeError([&] { _ZN3sce16CommonDialogUtil6ClientD2Ev(client.data()); }));

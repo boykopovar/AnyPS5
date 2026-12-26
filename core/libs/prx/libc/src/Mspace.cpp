@@ -180,11 +180,31 @@ void Release(Arena& arena, std::map<std::uintptr_t, Chunk>::iterator chunk) {
     }
 }
 
+void ShrinkInPlace(Arena& arena, std::map<std::uintptr_t, Chunk>::iterator chunk, std::size_t needed) {
+    const auto finish = chunk->first + needed;
+    const auto end = chunk->second.end;
+    if (finish >= end) return;
+    const auto tail = arena.chunks.emplace_hint(std::next(chunk), finish, Chunk{end, true});
+    chunk->second.end = finish;
+    Release(arena, tail);
+}
+
 bool InsideAllocation(const Arena& arena, std::uintptr_t start, std::size_t size) {
     auto found = arena.chunks.upper_bound(start);
     if (found == arena.chunks.begin()) return false;
     --found;
     return found->second.used && size <= found->second.end - start && start - found->first <= found->second.end - found->first - size;
+}
+
+void CopyGuestBlock(void* destination, const void* source, std::size_t bytes, const char* caller) {
+    char buffer[4096];
+    std::size_t offset = 0;
+    while (offset < bytes) {
+        const std::size_t count = (std::min)(bytes - offset, sizeof(buffer));
+        if (!GuestCopyIn_nid_no_patch(buffer, static_cast<const char*>(source) + offset, count)) GuestFault_nid_no_patch(caller);
+        if (!GuestCopyOut_nid_no_patch(static_cast<char*>(destination) + offset, buffer, count)) GuestFault_nid_no_patch(caller);
+        offset += count;
+    }
 }
 
 int FillStats(void* handle, MallocManagedSize* stats) {
@@ -263,8 +283,22 @@ void* APS5_VABI sceLibcMspaceCalloc_nid_postfix(void* handle, std::size_t count,
         return nullptr;
     }
     std::lock_guard lock(arenaMutex);
-    void* result = Allocate(Find(handle), count * size, Granule);
-    if (result) std::memset(result, 0, count * size);
+    auto* arena = Find(handle);
+    void* result = Allocate(arena, count * size, Granule);
+    if (result) {
+        try {
+            char zeros[4096] = {};
+            const std::size_t bytes = count * size;
+            for (std::size_t offset = 0; offset < bytes;) {
+                const std::size_t chunk = (std::min)(bytes - offset, sizeof(zeros));
+                if (!GuestCopyOut_nid_no_patch(static_cast<char*>(result) + offset, zeros, chunk)) GuestFault_nid_no_patch(__func__);
+                offset += chunk;
+            }
+        } catch (...) {
+            Release(*arena, arena->chunks.find(reinterpret_cast<std::uintptr_t>(result)));
+            throw;
+        }
+    }
     return result;
 }
 
@@ -279,11 +313,19 @@ void* APS5_VABI sceLibcMspaceRealloc_nid_postfix(void* handle, void* pointer, st
     if (needed < size) { Error(12); return nullptr; }
     const auto start = chunk->first;
     const auto capacity = chunk->second.end - start;
-    if (needed <= capacity) return pointer;
+    if (needed <= capacity) {
+        ShrinkInPlace(*arena, chunk, needed);
+        return pointer;
+    }
     if (ExpandInPlace(*arena, chunk, needed)) return pointer;
     void* result = Allocate(arena, size, Granule);
     if (result) {
-        std::memcpy(result, pointer, std::min<std::size_t>(capacity, size));
+        try {
+            CopyGuestBlock(result, pointer, (std::min)(capacity, size), __func__);
+        } catch (...) {
+            Release(*arena, arena->chunks.find(reinterpret_cast<std::uintptr_t>(result)));
+            throw;
+        }
         Release(*arena, arena->chunks.find(start));
     }
     return result;
@@ -333,11 +375,17 @@ void* APS5_VABI sceLibcMspaceReallocalign_nid_postfix(void* handle, void* pointe
     const auto start = chunk->first;
     const auto capacity = chunk->second.end - start;
     if ((start & (effective - 1)) == 0 && (needed <= capacity || ExpandInPlace(*arena, chunk, needed))) {
+        ShrinkInPlace(*arena, chunk, needed);
         return pointer;
     }
     void* result = Allocate(arena, size, effective);
     if (result) {
-        std::memcpy(result, pointer, std::min<std::size_t>(capacity, size));
+        try {
+            CopyGuestBlock(result, pointer, (std::min)(capacity, size), __func__);
+        } catch (...) {
+            Release(*arena, arena->chunks.find(reinterpret_cast<std::uintptr_t>(result)));
+            throw;
+        }
         Release(*arena, arena->chunks.find(start));
     }
     return result;

@@ -358,6 +358,7 @@ void APS5_VABI strmode_nid_postfix(int mode, char* guestBuffer) {
     }
     buffer[10] = ' ';
     buffer[11] = '\0';
+    if (!GuestWritable_nid_no_patch(guestBuffer, sizeof(buffer))) return;
     GuestCopyOut_nid_no_patch(guestBuffer, buffer, sizeof(buffer));
 }
 

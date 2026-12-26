@@ -145,8 +145,8 @@ static int CheckedRackOption(std::uint32_t rackId, const Ngs2RackOption* option,
     if (rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) result = Ngs2CheckCustomRack(rackId, options.customSampler.custom_rack_option, 0);
     if (rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER || rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING) result = Ngs2CheckCustomRack(rackId, options.customSubmixer.custom_rack_option, options.customSubmixer.max_inputs);
     if (result != SCE_NGS2_OK) return result;
-    if (!PS4_LIBRARY && rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER && operation == RackOperation::Create) {
-        const auto& custom = options.customSubmixer.custom_rack_option;
+    if (!PS4_LIBRARY && (rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER || rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) && operation == RackOperation::Create) {
+        const auto& custom = rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER ? options.customSampler.custom_rack_option : options.customSubmixer.custom_rack_option;
         for (std::uint32_t m = 0; m < custom.num_modules; m++) {
             const auto& module = custom.module[m];
             if (module.module_id == SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION && module.state_size != 0 && module.state_offset == 0) {
@@ -163,6 +163,16 @@ static int CheckedRackOption(std::uint32_t rackId, const Ngs2RackOption* option,
     }
     if (rackId == SCE_NGS2_RACK_ID_REVERB && options.reverb.reverb_size != 1) {
         throw std::runtime_error("NGS2: reverb rack size " + std::to_string(options.reverb.reverb_size) + " is not implemented");
+    }
+    if (!PS4_LIBRARY && operation == RackOperation::Create &&
+        (rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER || rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER)) {
+        const auto& custom = rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER ? options.customSampler.custom_rack_option : options.customSubmixer.custom_rack_option;
+        for (std::uint32_t m = 0; m < custom.num_modules; m++) {
+            const auto& module = custom.module[m];
+            if (module.module_id == SCE_NGS2_CUSTOM_MODULE_ID_PITCH_SHIFT && module.state_size != 0) {
+                return SCE_NGS2_ERROR_INVALID_STATE_SIZE;
+            }
+        }
     }
     return SCE_NGS2_OK;
 }
@@ -326,6 +336,7 @@ int APS5_VABI sceNgs2RackCreateWithAllocator(uintptr_t system_handle, uint32_t r
     bufferInfo.user_data = localAllocator.user_data;
     if (localAllocator.free_handler == nullptr) APS5_INVALID_ARG_EX;
     const int result = localAllocator.alloc_handler(&bufferInfo);
+    if (result < 0) return result;
     if (result != SCE_NGS2_OK) throw std::runtime_error("NGS2: the allocator handler failed with " + std::to_string(result));
     int created;
     try {

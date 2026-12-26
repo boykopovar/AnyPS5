@@ -103,8 +103,8 @@ int main() {
 
     Require(ether_aton_nid_postfix("00:11:22:33:44") == nullptr);
     Require(ether_aton_nid_postfix("zz:00:00:00:00:00") == nullptr);
-    Require(ether_aton_nid_postfix(nullptr) == nullptr);
-    Require(ether_ntoa_nid_postfix(nullptr) == nullptr);
+    RequireFault(ether_aton_nid_postfix(nullptr));
+    RequireFault(ether_ntoa_nid_postfix(nullptr));
 
     const std::uint8_t truncated[6] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
     ExpectOctets(ether_aton_nid_postfix("100:0:0:0:0:0"), truncated);

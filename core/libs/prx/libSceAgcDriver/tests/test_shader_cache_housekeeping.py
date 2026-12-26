@@ -20,9 +20,11 @@ def snapshot(directory):
 def main():
     executable = str(Path(sys.argv[1]).resolve())
     mode = sys.argv[2]
-    assert mode in ('plain', 'plain-long', 'plain-no-prune', 'plain-cap', 'extended', 'extended-long', 'device', 'device-long')
+    assert mode in ('plain', 'plain-long', 'plain-no-prune', 'plain-cap', 'plain-seed', 'extended', 'extended-long', 'device', 'device-long')
     if mode == 'plain-cap':
         return cap_scenario(executable)
+    if mode == 'plain-seed':
+        return seed_scenario(executable)
     assert os.name == 'nt' or mode.startswith('plain')
     no_prune = mode == 'plain-no-prune'
     sandbox = Path(tempfile.mkdtemp(prefix='aps5-housekeeping-')).resolve()
@@ -181,6 +183,82 @@ def cap_scenario(executable):
         run()
         assert stamped.exists() and not leftover.exists(), 'a version without a stamp outranked a stamped one'
         print('plain-cap: one other version kept, size cap removes other versions only')
+    finally:
+        assert sandbox.parent == temporary and sandbox.name.startswith('aps5-housekeeping-')
+        shutil.rmtree(native(sandbox))
+
+
+
+def seed_scenario(executable):
+    sandbox = Path(tempfile.mkdtemp(prefix='aps5-housekeeping-')).resolve()
+    temporary = Path(tempfile.gettempdir()).resolve()
+    try:
+        root = native(sandbox / 'cache')
+        environment = dict(os.environ, ANYPS5_NO_SHADER_CACHE='0', ANYPS5_SHADER_CACHE_DIR=str(root),
+                           APS5_SHADER_CACHE_MAX_MB='1')
+        environment.pop('APS5_SHADER_CACHE_NO_PRUNE', None)
+
+        def run():
+            result = subprocess.run([executable, '--housekeeping-safety'], cwd=sandbox, env=environment,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                    errors='replace', timeout=5)
+            assert result.returncode == 0, result.stdout
+            return result.stdout
+
+        match = re.search(r'housekeeping version ([0-9a-f]{16})', run())
+        assert match
+        version = match.group(1)
+        current = root / version
+        now = time.time()
+        uuid = '0' * 32
+        seeded = 'vk-pipelines-000d-002a-00000000-' + uuid + '.bin'
+        stale = 'vk-pipelines-000d-002a-00000001-' + uuid + '.bin'
+        fresh = 'vk-pipelines-10005-0000-00000000-' + uuid + '.bin'
+
+        def write(path, size, hours_ago):
+            path.write_bytes(b'x' * size)
+            os.utime(path, (now - hours_ago * 3600,) * 2)
+
+        def version_folder(name, hours_ago):
+            folder = root / name
+            folder.mkdir(parents=True)
+            write(folder / 'shader.bin', 600 * 1024, hours_ago)
+            write(folder / 'last-used', 0, hours_ago)
+            return folder
+
+        others = [digit + version[1:] for digit in '0123' if digit != version[0]]
+        write(current / 'shader.bin', 600 * 1024, 0)
+        previous = version_folder(others[0], 1)
+        older = version_folder(others[1], 2)
+        write(previous / seeded, 4096, 1)
+        write(previous / (seeded + '.seeded'), 9, 1)
+        write(older / seeded, 4096, 3)
+        write(older / stale, 4096, 20 * 24)
+        write(older / fresh, 4096, 2)
+        contents = {name: (current / name).read_bytes() for name in ('shader.bin',)}
+
+        def listing(folder):
+            return sorted(path.name for path in folder.iterdir()) if folder.exists() else None
+
+        run()
+        assert listing(previous) == [seeded], 'the newest pipeline cache file was not the only file kept of the previous version'
+        assert listing(older) == sorted([stale, fresh]), 'an older version kept more than the newest copy of each pipeline cache file'
+        assert (previous / seeded).stat().st_size == 4096 and (older / stale).stat().st_size == 4096
+        assert all((current / name).read_bytes() == data for name, data in contents.items()), 'housekeeping touched the active version'
+
+        run()
+        assert listing(previous) == [seeded] and listing(older) == sorted([stale, fresh]), 'a second start without a seed marker removed a kept pipeline cache file'
+
+        (current / (seeded + '.seeded')).write_bytes(b'none\n')
+        run()
+        assert not previous.exists(), 'the kept pipeline cache file or its folder survived the seed marker'
+        assert listing(older) == [fresh], 'a seed marker did not release an unseeded file older than 14 days or released a newer one'
+
+        (current / (fresh + '.seeded')).write_bytes(b'none\n')
+        run()
+        assert not older.exists(), 'the last kept pipeline cache file or its folder survived its seed marker'
+        assert listing(current) == sorted(['last-used', 'shader.bin', seeded + '.seeded', fresh + '.seeded']), 'housekeeping changed the active version'
+        print('plain-seed: the newest copy of each pipeline cache file outlived its version until the active version was seeded')
     finally:
         assert sandbox.parent == temporary and sandbox.name.startswith('aps5-housekeeping-')
         shutil.rmtree(native(sandbox))

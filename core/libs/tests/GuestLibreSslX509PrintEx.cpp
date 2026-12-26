@@ -705,6 +705,26 @@ void CheckFlagsAndNameFormats() {
     printed.clear();
     Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, extOnly | ExtDumpUnknown) == 1);
     Require(printed.find("0000 - 61 62 63 01") != std::string::npos);
+
+    const unsigned char keyUsageOid[] {0x55, 0x1d, 0x0f};
+    const LibreSslAsn1Object keyUsageObj {nullptr, nullptr, 0, sizeof(keyUsageOid), keyUsageOid, 0};
+    unsigned char emptyUsage[] {0x03, 0x01, 0x00};
+    const Asn1String emptyUsageValue {sizeof(emptyUsage), 3, emptyUsage, 0};
+    fixture.extList[1] = TestX509Extension {&keyUsageObj, 0, 0, &emptyUsageValue};
+    for (const std::uint64_t mode : {std::uint64_t {0}, ExtErrorUnknown, std::uint64_t {2} << 16, ExtDumpUnknown}) {
+        printed.clear();
+        Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, extOnly | mode) == 1);
+        Require(printed.find("            X509v3 Key Usage: \n                ...\n") != std::string::npos,
+            "an extension X509V3_EXT_print cannot print is dumped raw in every unknown-extension mode");
+    }
+
+    unsigned char signingUsage[] {0x03, 0x02, 0x07, 0x80};
+    const Asn1String signingUsageValue {sizeof(signingUsage), 3, signingUsage, 0};
+    fixture.extList[1] = TestX509Extension {&keyUsageObj, 0, 0, &signingUsageValue};
+    printed.clear();
+    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, extOnly) == 1);
+    Require(printed.find("            X509v3 Key Usage: \n                \n") != std::string::npos,
+        "BIO_puts goes to the caller's BIO, which has no puts method here");
 }
 
 void CheckSerialVersionTimeAndUnloadableKey() {

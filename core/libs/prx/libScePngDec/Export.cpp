@@ -442,9 +442,12 @@ void forgetStream(const Context* context) {
     streams.erase(context);
 }
 
-bool pull(InputStream& stream, std::size_t size) {
+bool headerAvailable(InputStream& stream);
+
+bool pull(InputStream& stream, std::size_t size, bool parsingHeader = false) {
     while (size > 0 && stream.status == 0) {
         if (stream.chunkSize == 0) {
+            if (parsingHeader && headerAvailable(stream)) break;
             PngDecInputChunk chunk{};
             const std::int32_t result = stream.input(&chunk, stream.argument);
             if (result < 0) {
@@ -865,7 +868,7 @@ int32_t APS5_VABI scePngDecDecodeWithInputControl(void* handle, const PngDecInpu
             streams[context] = stream;
         }
         const StreamUse use(stream);
-        while (!headerAvailable(*use) && (*use).status == 0) pull(*use, PARSE_BLOCK_SIZE);
+        while (!headerAvailable(*use) && (*use).status == 0) pull(*use, PARSE_BLOCK_SIZE, true);
         if ((*use).status < 0) return (*use).status;
         const ChunkScan scan = scanChunks((*use).data);
         if (scan.headerResult != 0) return SCE_PNG_DEC_ERROR_INVALID_DATA;

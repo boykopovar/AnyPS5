@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -142,7 +143,18 @@ static void CheckIsModuleLoaded() {
     Require(sceKernelIsModuleLoaded("") == expected(""));
     const std::string longName(300, 'a');
     Require(sceKernelIsModuleLoaded(longName.c_str()) == SCE_KERNEL_ERROR_ESRCH);
-    Require(sceKernelIsModuleLoaded(reinterpret_cast<const char*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    const auto faults = [](auto call) {
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            const char* message = error.what();
+            constexpr const char* function = "sceKernelIsModuleLoaded";
+            return std::strncmp(message, function, std::strlen(function)) == 0 && std::strstr(message, "faults on") != nullptr;
+        }
+        return false;
+    };
+    Require(faults([] { sceKernelIsModuleLoaded(nullptr); }));
+    Require(faults([] { sceKernelIsModuleLoaded(reinterpret_cast<const char*>(0x10)); }));
 }
 
 int main() {

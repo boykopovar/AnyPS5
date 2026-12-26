@@ -165,3 +165,7 @@ extern "C" void FreeTypeSyncCharmaps_nid_no_patch(GuestFace& face) {
 extern "C" void FreeTypeSyncFace_nid_no_patch(FreeType::GuestFaceRec* face) {
     if (auto* owner = FreeType::FaceOf(face)) FreeType::SyncFace(*owner);
 }
+
+extern "C" void FreeTypeSyncSize_nid_no_patch(FreeType::GuestFaceRec* face) {
+    if (auto* owner = FreeType::FaceOf(face)) FreeType::SyncSize(*owner);
+}

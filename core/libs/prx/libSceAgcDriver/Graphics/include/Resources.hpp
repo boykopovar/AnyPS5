@@ -21,11 +21,14 @@ public:
     static std::shared_ptr<Buffer> WithinDeviceLocalHeadroom(const Context& context, std::size_t size, VkBufferUsageFlags usage);
     VkBuffer Handle() const;
     VkDeviceAddress DeviceAddress() const;
+    bool HasDeviceAddress() const { return deviceAddress != 0; }
     // Host-visible buffers only: a device-local one (properties without HOST_VISIBLE, the staging
     // shadows of GuestBufferMemory) has no mapping and its bytes move by GPU copies alone.
     std::span<std::byte> Bytes();
     std::size_t Size() const { return size; }
     bool Mapped() const { return mapping != nullptr; }
+    // Whether the CPU reads the mapping through its cache; reads of other host memory are very slow.
+    bool HostCached() const { return (context.memory.memoryTypes[memoryType].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0; }
     void Invalidate();
 
 private:
@@ -42,6 +45,7 @@ private:
     // Fully made (or taken from the pool), so release returns it to the pool instead of destroying
     // the handles a failed construction left.
     bool ready = false;
+    bool hostPlaced = false;
     VkDeviceSize allocationBytes = 0;
     VkDeviceSize offset = 0;
     bool slab = false;

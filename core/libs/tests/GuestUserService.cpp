@@ -52,7 +52,7 @@ void VerifyLoggedOutUser(int userId) {
     int32_t privacy = 0x5a5a;
     Require(sceUserServiceGetPlatformPrivacyWs1(userId, &privacy) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
     Require(privacy == 0x5a5a);
-    Require(sceUserServiceGetPlatformPrivacyWs1(userId, nullptr) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
+    Require(sceUserServiceGetPlatformPrivacyWs1(userId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
 
     std::uint64_t accountId = 0xdeadbeefu;
     Require(sceUserServiceGetNpAccountId(userId, &accountId) == USER_SERVICE_ERROR_NO_SUCH_USER);
@@ -112,22 +112,48 @@ void VerifyLoggedInUser(int userId) {
 }
 
 int main() {
+    SetLanguage("1");
     std::uint64_t uninitialisedAccountId = 0xdeadbeefu;
     Require(sceUserServiceGetNpAccountId(USER_SERVICE_INITIAL_USER_ID, &uninitialisedAccountId) == USER_SERVICE_ERROR_NOT_INITIALIZED);
     Require(uninitialisedAccountId == 0xdeadbeefu);
     Require(sceUserServiceGetNpAccountId(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
     Require(sceUserServiceGetNpAccountId(123, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
-    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK);
+
+    int foreground = -1;
+    Require(sceUserServiceGetForegroundUser(&foreground) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(foreground == -1);
+    Require(sceUserServiceGetForegroundUser(nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+
+    int initialUser = -1;
+    Require(sceUserServiceGetInitialUser(&initialUser) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(initialUser == -1);
+    Require(sceUserServiceGetInitialUser(nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetRegisteredUserIdList(nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetUserNumber(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetAgeLevel(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetKeyboardType(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetJapaneseInputType(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetTraditionalChineseInputType(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetUserName(USER_SERVICE_INITIAL_USER_ID, nullptr, 32) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetAccessibilityVibration(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetAccessibilityKeyremapEnable(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetAccessibilityZoom(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetUserWithHearingAssist(nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    const UserServiceInitParam init_param{USER_SERVICE_THREAD_PRIORITY_MIN};
+    Require(sceUserServiceInitialize(&init_param) == USER_SERVICE_OK);
 
     Require(sceUserServiceGetForegroundUser(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
-    int foreground = -1;
+    foreground = -1;
     Require(sceUserServiceGetForegroundUser(&foreground) == USER_SERVICE_OK);
     Require(foreground == USER_SERVICE_INITIAL_USER_ID);
-
     Require(sceUserServiceGetInitialUser(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
-    int initialUser = -1;
     Require(sceUserServiceGetInitialUser(&initialUser) == USER_SERVICE_OK);
     Require(initialUser == USER_SERVICE_INITIAL_USER_ID);
+
+    Require(sceUserServiceGetUserWithHearingAssist(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+    std::int32_t hearingAssistUser = 0x5A5A5A5A;
+    Require(sceUserServiceGetUserWithHearingAssist(&hearingAssistUser) == USER_SERVICE_OK);
+    Require(hearingAssistUser == -1);
 
     Require(sceUserServiceGetRegisteredUserIdList(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     UserServiceRegisteredUserIdList registered{};
@@ -345,7 +371,7 @@ int main() {
     Require(globalListError == sceUserServiceGetCurrentUserGroupIndex(&currentGroup));
     Require(static_cast<unsigned>(globalListError) >> 16 == 0x8002u);
 
-    SetLanguage(nullptr);
+    SetLanguage("1");
     using KeyboardSetting = decltype(&sceUserServiceGetKeyboardType);
     const std::pair<KeyboardSetting, std::int32_t> keyboardSettings[] = {
         {sceUserServiceGetKeyboardType, 20},
@@ -376,7 +402,7 @@ int main() {
     SetLanguage("30");
     std::int32_t fallback = 0x5A5A;
     Require(sceUserServiceGetKeyboardType(USER_SERVICE_INITIAL_USER_ID, &fallback) == USER_SERVICE_OK && fallback == 20);
-    for (const char* malformed : {"arabic", "-1", "31", "1x", ""}) {
+    for (const char* malformed : {"arabic", "-1", "31", "1x"}) {
         SetLanguage(malformed);
         std::int32_t untouched = 0x5A5A;
         bool rejected = false;
@@ -385,9 +411,7 @@ int main() {
         } catch (const std::runtime_error& error) {
             rejected = std::string(error.what()).find("ANYPS5_LANGUAGE") != std::string::npos;
         }
-        const bool configured = malformed[0] != '\0';
-        Require(rejected == configured && untouched == (configured ? 0x5A5A : 20));
-        untouched = 0x5A5A;
+        Require(rejected && untouched == 0x5A5A);
         Require(sceUserServiceGetKeyboardType(123, &untouched) == USER_SERVICE_ERROR_NO_SUCH_USER && untouched == 0x5A5A);
         Require(sceUserServiceGetJapaneseInputType(USER_SERVICE_INITIAL_USER_ID, &untouched) == USER_SERVICE_OK && untouched == 0);
     }
@@ -404,18 +428,18 @@ int main() {
     SetLanguage(nullptr);
 
     const int absent_users[] = {0, USER_SERVICE_USER_ID_INVALID, 0xff, 0x12345678};
-    using UnmeasuredSetting = int (APS5_VABI *)(std::int32_t, std::int32_t*);
-    const UnmeasuredSetting unmeasuredSettings[] = {
+    using StandaloneSetting = int (APS5_VABI *)(std::int32_t, std::int32_t*);
+    const StandaloneSetting standaloneSettings[] = {
         sceUserServiceGetAccessibilityKeyremapEnable,
         sceUserServiceGetAccessibilityZoom,
     };
-    for (const UnmeasuredSetting& get : unmeasuredSettings) {
+    for (const StandaloneSetting& get : standaloneSettings) {
         std::int32_t value = 0x5a5a5a5a;
         Require(get(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
         for (int user_id : absent_users) {
             Require(get(user_id, &value) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
             Require(value == 0x5a5a5a5a);
-            Require(get(user_id, nullptr) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
+            Require(get(user_id, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
         }
         bool threw = false;
         try {

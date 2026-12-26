@@ -31,6 +31,7 @@
 #include <limits>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -53,11 +54,15 @@ struct TargetFormat {
     VkFormat format;
     std::uint32_t channels;
     std::uint32_t channelBytes;
+    ShaderRecompiler::ColorExportPacking decodedPacking = ShaderRecompiler::ColorExportPacking::Uint;
 };
 
 constexpr TargetFormat R32{"R32_UINT", 0x410u, VK_FORMAT_R32_UINT, 1, 4};
+constexpr TargetFormat R32SInt{"R32_SINT", 0x510u, VK_FORMAT_R32_SINT, 1, 4, ShaderRecompiler::ColorExportPacking::Sint};
 constexpr TargetFormat R32G32{"R32G32_UINT", 0x42cu, VK_FORMAT_R32G32_UINT, 2, 4};
 constexpr TargetFormat R32G32B32A32{"R32G32B32A32_UINT", 0x438u, VK_FORMAT_R32G32B32A32_UINT, 4, 4};
+constexpr TargetFormat R32G32SInt{"R32G32_SINT", 0x52cu, VK_FORMAT_R32G32_SINT, 2, 4, ShaderRecompiler::ColorExportPacking::Sint};
+constexpr TargetFormat R32G32B32A32SInt{"R32G32B32A32_SINT", 0x538u, VK_FORMAT_R32G32B32A32_SINT, 4, 4, ShaderRecompiler::ColorExportPacking::Sint};
 constexpr TargetFormat R8{"R8_UINT", 0x404u, VK_FORMAT_R8_UINT, 1, 1};
 constexpr TargetFormat R16{"R16_UINT", 0x408u, VK_FORMAT_R16_UINT, 1, 2};
 constexpr TargetFormat R8G8{"R8G8_UINT", 0x40cu, VK_FORMAT_R8G8_UINT, 2, 1};
@@ -182,12 +187,12 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::size_t by
     cx[0x3b8] = attrib3;
     cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
     auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
-    Require(color.format == target.format && color.elementBytes == ElementBytes(target) && color.componentMapping == 0xe4u && color.packing == ShaderRecompiler::ColorExportPacking::Uint && color.bytes == bytes, std::string("the UINT target did not decode as an ") + target.name + " surface with the unsigned integer packing");
+    Require(color.format == target.format && color.elementBytes == ElementBytes(target) && color.componentMapping == 0xe4u && color.packing == target.decodedPacking && color.bytes == bytes, std::string("the ") + target.name + " target did not decode as a surface with its export packing");
     color.packing = packing;
     return color;
 }
 
-std::uint64_t Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, const ExportCase& exported, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> pixelUserData = {}) {
+std::uint64_t Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, const ExportCase& exported, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> pixelUserData = {}, std::uint8_t rop = 0xccu) {
     const auto exportFormat = exported.format;
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
@@ -216,6 +221,7 @@ std::uint64_t Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::C
     state.viewport = {0, static_cast<float>(Height), static_cast<float>(Width), -static_cast<float>(Height), 0, 1};
     state.negativeOneToOne = false;
     state.scissor = {{0, 0}, {ScissorWidth, Height}};
+    state.colorRop = rop;
     state.cullMode = VK_CULL_MODE_NONE;
     state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     VkPipelineColorBlendAttachmentState blend{};
@@ -249,7 +255,7 @@ std::uint64_t Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::C
     unpacked.context.pixel->targetExportPacking.fill(ShaderRecompiler::ColorExportPacking::None);
     const auto plain = materialize(unpacked);
     Require(pixelResult->variantId == ShaderRecompiler::GetPreparedArtifact(*handle).variantId && plain->variantId == pixelResult->variantId, "the draw did not use the registered pixel shader");
-    Require(plain->PipelineVariantId() != pixelResult->PipelineVariantId() && materialize(fragment)->PipelineVariantId() == pixelResult->PipelineVariantId(), "the unsigned integer packing did not key its own specialization");
+    Require(plain->PipelineVariantId() != pixelResult->PipelineVariantId() && materialize(fragment)->PipelineVariantId() == pixelResult->PipelineVariantId(), "the export packing did not key its own specialization");
     if (color.packing != ShaderRecompiler::ColorExportPacking::Uint) {
         auto unclamped = fragment;
         unclamped.context.pixel->targetExportPacking[color.exportIndex] = ShaderRecompiler::ColorExportPacking::Uint;
@@ -373,6 +379,85 @@ void FormatTests(AgcDriver::VulkanDevice& device, const TargetFormat& target, co
     TargetTests(device, target, exported, values, ColorTileMode::Linear, "linear", packing);
 }
 
+void XorTest(AgcDriver::VulkanDevice& device, const TargetFormat& target, const ExportCase& exported, const std::array<std::uint32_t, 4>& vgprs) {
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::Linear, ElementBytes(target));
+    Block block((layout.Bytes() + BlockBytes - 1) / BlockBytes * BlockBytes);
+    const auto color = DecodeTarget(block, layout.Bytes(), target, LinearAttrib3, ShaderRecompiler::ColorExportPacking::Sint);
+    std::memset(block.data, 0x96, block.bytes);
+    const std::vector<std::uint8_t> before(block.data, block.data + block.bytes);
+    try {
+        Draw(device, color, exported, WordProgram(vgprs), {}, 0x5au);
+    } catch (const std::exception& error) {
+        Require(std::string_view(error.what()).find("device does not support color logic operations") != std::string_view::npos, std::string("unexpected rejection: ") + error.what());
+        std::printf("skipped an XOR draw into a %s target, the device has no logicOp feature\n", target.name);
+        return;
+    }
+    auto expected = vgprs;
+    for (auto& value : expected) value ^= 0x96969696u;
+    ExpectSurface(device, block, target, layout, before, exported, expected, std::string("an XOR draw into a ") + target.name + " target");
+}
+
+void CompressedSintInvocationTests(AgcDriver::VulkanDevice& device) {
+    const auto target = device.Target();
+    constexpr std::uint32_t waveSize = 64;
+    std::vector<std::uint32_t> vertexUserData(4, 0u);
+    const auto address = reinterpret_cast<std::uintptr_t>(Triangle.data());
+    const std::array<std::uint32_t, 4> vertexBuffer{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (16u << 16u), static_cast<std::uint32_t>(Triangle.size()), 0x01016facu};
+    std::copy(vertexBuffer.begin(), vertexBuffer.end(), vertexUserData.begin());
+    const std::array<ShaderRecompiler::MemoryRegion, 1> vertexMemory{{{reinterpret_cast<std::uintptr_t>(VertexCode.data()), std::as_bytes(std::span(VertexCode))}}};
+    ShaderRecompiler::RecompileRequest vertex{
+        {ShaderStage::Vertex, reinterpret_cast<std::uintptr_t>(VertexCode.data()), VertexCode, 0, {}},
+        {waveSize, 0, vertexUserData, std::nullopt, std::nullopt, ShaderRecompiler::ShaderVertexStageInfo{}, vertexMemory},
+        target,
+        {0, 0, 0, 64}
+    };
+    vertex.useCache = false;
+    const auto vertexResult = ShaderRecompiler::Recompile(vertex);
+    const auto vertexPush = static_cast<std::uint32_t>(vertexResult.pushConstants.size());
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::Linear, ElementBytes(R32SInt));
+    Block block((layout.Bytes() + BlockBytes - 1) / BlockBytes * BlockBytes);
+    const auto color = DecodeTarget(block, layout.Bytes(), R32SInt, LinearAttrib3, ShaderRecompiler::ColorExportPacking::Sint);
+    AgcDriver::Graphics::State state{};
+    state.colors = {color};
+    state.color = color;
+    const auto code = Program({0x3c003c00u, 0u, 0u, 0u}, true);
+    const auto codeAddress = reinterpret_cast<std::uintptr_t>(code.data());
+    const AgcDriver::Registers context{{0x1b6, 0x8000}, {0x1b3, 0}, {0x1b4, 0}, {0x203, 0}, {0x1c5, Export32R.format}};
+    const std::array<ShaderRecompiler::MemoryRegion, 1> pixelMemory{{{codeAddress, std::as_bytes(code)}}};
+    ShaderRecompiler::RecompileRequest fragment{
+        {ShaderStage::Fragment, codeAddress, code, 0, {}},
+        {waveSize, 0, {}, std::nullopt, AgcDriver::Graphics::DecodePixelStageInfo(context, {}), std::nullopt, pixelMemory},
+        target,
+        PixelPushLayout(vertexPush, target)
+    };
+    const auto handle = ShaderRecompiler::PrepareShader(fragment);
+    AgcDriver::DriverDetail::ShaderSnapshot snapshot{codeAddress, 0, 1, {code.begin(), code.end()}, {}};
+    snapshot.prepared->entries.push_back({0, handle});
+    fragment.shader.code = snapshot.code;
+    auto sintRequest = fragment;
+    sintRequest.context.pixel = AgcDriver::Graphics::DecodePixelStageInfo(context, AgcDriver::Graphics::ExportMappings(state));
+    sintRequest.context.pixel->targetExportPacking = AgcDriver::Graphics::ExportPackings(state);
+    const ShaderRecompiler::SrtRuntime runtime{};
+    const auto invocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, sintRequest);
+    const auto capture = invocation.Capture(runtime);
+    bool threw = false;
+    try {
+        static_cast<void>(invocation.Materialize(*capture));
+    } catch (const std::runtime_error& error) {
+        threw = std::string(error.what()).find("signed integer") != std::string::npos;
+    }
+    Require(threw, "a compressed export materialized into an SINT target through a prepared invocation");
+    threw = false;
+    try {
+        static_cast<void>(invocation.MaterializeIfMemoized(*capture, nullptr));
+    } catch (const std::runtime_error& error) {
+        threw = std::string(error.what()).find("signed integer") != std::string::npos;
+    }
+    Require(threw, "a compressed export materialized into an SINT target through the memoized invocation path");
+    const auto floatInvocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, fragment);
+    Require(floatInvocation.Materialize(*floatInvocation.Capture(runtime)) != nullptr, "a compressed float export did not materialize through a prepared invocation");
+}
+
 }
 
 int main() {
@@ -423,7 +508,17 @@ int main() {
         FormatTests(*device, R8G8B8A8, ExportFp16ABGR, packed, ColorExportPacking::UintClamp8);
         FormatTests(*device, A2B10G10R10, ExportFp16ABGR, packed, ColorExportPacking::UintClamp10_10_10_2);
         FormatTests(*device, R32G32B32A32, ExportFp16ABGR, packed, ColorExportPacking::UintClamp10_10_10_2);
-        std::puts("UINT color target tests passed");
+        FormatTests(*device, R32SInt, Export32R, single, ColorExportPacking::Sint);
+        FormatTests(*device, R32SInt, Export32ABGR, wide, ColorExportPacking::Sint);
+        FormatTests(*device, R32G32SInt, Export32GR, wide, ColorExportPacking::Sint);
+        FormatTests(*device, R32G32B32A32SInt, Export32AR, wide, ColorExportPacking::Sint);
+        FormatTests(*device, R32G32B32A32SInt, Export32ABGR, wide, ColorExportPacking::Sint);
+        constexpr std::array<std::uint32_t, 4> signedWords{0x80000001u, 0x7ffffffeu, 0xffffffffu, 0x12345678u};
+        XorTest(*device, R32SInt, Export32R, signedWords);
+        XorTest(*device, R32G32SInt, Export32GR, signedWords);
+        XorTest(*device, R32G32B32A32SInt, Export32ABGR, signedWords);
+        CompressedSintInvocationTests(*device);
+        std::puts("UINT and SINT color target tests passed");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

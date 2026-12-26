@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PqToSdr.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentationScaler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentationUpscaler.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Screenshot.hpp"
 #include "prx/libSceAgcDriver/Execution/include/UpscaleMode.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
@@ -326,14 +327,14 @@ std::vector<std::byte> passPresent(const Context& context, PresentationPass& pas
     return bytesOf(readback, bytes);
 }
 
-std::vector<std::byte> passDump(const Context& context, PresentationPass& pass, const Source& source, const Image& resident, std::uint32_t stride, std::uint32_t layer = 0, float whiteNits = AgcDriver::SdrToneMapLuminanceNits) {
+std::vector<std::byte> passDump(const Context& context, PresentationPass& pass, const Source& source, const Image& resident, std::uint32_t stride, std::uint32_t layer = 0, float whiteNits = AgcDriver::SdrToneMapLuminanceNits, VkFormat format = VK_FORMAT_B8G8R8A8_UNORM) {
     const auto extent = PresentationPass::DumpExtent(source.width, source.height, stride);
     const auto bytes = static_cast<std::size_t>(extent.width) * extent.height * 4;
     Buffer readback(context, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     pass.Bind(1, resident.Handle(), source.width, source.height, source.pixelFormat, whiteNits, layer);
     {
         CommandBatch batch(context);
-        pass.RecordDump(batch.Handle(), 1, stride, readback.Handle());
+        pass.RecordDump(batch.Handle(), 1, stride, readback.Handle(), format);
         batch.SubmitAndWait();
     }
     pass.Release(1);
@@ -410,6 +411,22 @@ void passPassesPqThrough(const Context& context, PresentationPass& pass, const S
                 const auto blue = [](std::uint32_t value, bool redLow) { return redLow ? (value >> 20u) & 0x3ffu : value & 0x3ffu; };
                 Require(red(word, redLowDestination) == red(sourceWord, redLowSource) && ((word >> 10u) & 0x3ffu) == ((sourceWord >> 10u) & 0x3ffu) && blue(word, redLowDestination) == blue(sourceWord, redLowSource) && (word >> 30u) == 3u, "the HDR10 presentation changed the PQ code values: " + describe(source, extent) + " into VkFormat " + std::to_string(static_cast<int>(format)));
             }
+        }
+    }
+}
+
+void passPreservesPqDump(const Context& context, PresentationPass& pass, const Source& source, const Image& resident) {
+    using AgcDriver::Screenshot::PixelFormat;
+    const VkExtent2D extent{source.width, source.height};
+    for (const auto format : {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2R10G10B10_UNORM_PACK32}) {
+        if (!renderable(context, format)) continue;
+        const auto expected = passPresent(context, pass, source, resident, extent, format, 0, 1000.0f, VK_COLOR_SPACE_HDR10_ST2084_EXT);
+        const auto pq = passDump(context, pass, source, resident, 1, 0, 1000.0f, format);
+        Require(pq == expected, "the HDR dump changed the PQ code values: " + describe(source, extent));
+        if (source.pixelFormat == Rgb10Pq && AgcDriver::Screenshot::HdrRequested() && std::getenv("ANYPS5_SCREENSHOTS")) {
+            const bool redLow = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+            const auto png = AgcDriver::Screenshot::Write(redLow ? "HDRGPU01" : "HDRGPU02", source.width, source.height, pq, redLow ? PixelFormat::Rgb10Pq : PixelFormat::Bgr10Pq);
+            std::printf("HDR_GPU_PNG pq_pixels=%zu png=%s\n", pq.size() / 4, png.string().c_str());
         }
     }
 }
@@ -825,6 +842,7 @@ void residentPresentTests(const Context& context) {
         passConvertsPq(context, pass, source, *resident, AgcDriver::SdrToneMapLuminanceNits);
         passConvertsPq(context, pass, source, *resident, 1000.0f);
         passPassesPqThrough(context, pass, source, *resident);
+        passPreservesPqDump(context, pass, source, *resident);
     }
     passRefusesSdrToHdr10(context, pass);
     passPresentsSlice(context, pass);

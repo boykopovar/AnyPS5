@@ -80,9 +80,7 @@ int APS5_VABI sceNpTrophy2GetGroupInfo(int context, int handle, int group_id, Np
         if (data != nullptr) fillPlaceholderData(normalized_group_id, &localData);
     } else {
         const auto group = package->groups.find(group_id);
-        if (group == package->groups.end()) {
-            throw std::invalid_argument(std::string(__func__) + ": group " + std::to_string(group_id) + " is not in " + NpTrophy2::PackagePath(owner->serviceLabel));
-        }
+        if (group == package->groups.end()) return SCE_NP_TROPHY2_ERROR_INVALID_GROUP_ID;
         fillGroup(*package, *owner, group->first, group->second, details != nullptr ? &localDetails : nullptr, data != nullptr ? &localData : nullptr);
     }
     if (details != nullptr && !GuestCopyOut_nid_no_patch(details, &localDetails, sizeof(localDetails))) {

@@ -25,6 +25,10 @@ static_assert(offsetof(PadVrControllerData, orientation) == 44);
 static_assert(offsetof(PadVrControllerData, connected) == 64);
 static_assert(offsetof(PadVrControllerData, timestamp) == 72);
 
+static_assert(sizeof(PadVrControllerDeviceInformation) == 0x20);
+static_assert(offsetof(PadVrControllerDeviceInformation, connectedCount) == 6);
+static_assert(offsetof(PadVrControllerDeviceInformation, connected) == 7);
+
 static_assert(sizeof(PadVirtualTriggerInternalState) == 12);
 static_assert(offsetof(PadVirtualTriggerInternalState, mode) == 8);
 static_assert(offsetof(PadVirtualTriggerInternalState, flags) == 9);
@@ -207,13 +211,14 @@ int APS5_VABI scePadDeviceClassParseData(int handle, const PadData* data, PadDev
   const int savedErrno = errno;
   const bool copiedIn = GuestCopyIn_nid_no_patch(&connected, &data->connected, sizeof(connected));
   errno = savedErrno;
-  if (!copiedIn) return PAD_ERROR_INVALID_ARG;
+  if (!copiedIn) GuestFault_nid_no_patch(__func__);
   local.dataValid = connected;
  }
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(class_data, &local, sizeof(local));
  errno = savedErrno;
- return copied ? PAD_OK : PAD_ERROR_INVALID_ARG;
+ if (!copied) GuestFault_nid_no_patch(__func__);
+ return PAD_OK;
 }
 
 int APS5_VABI scePadGetControllerInformation(int handle, PadControllerInformation* info) {
@@ -510,7 +515,7 @@ int APS5_VABI scePadSetLightBar(int handle, const PadLightBarParam* param) {
  const int savedErrno = errno;
  const bool copied = GuestCopyIn_nid_no_patch(&local, param, sizeof(local));
  errno = savedErrno;
- if (!copied) return PAD_ERROR_INVALID_ARG;
+ if (!copied) GuestFault_nid_no_patch(__func__);
  Pad::SetLightBar(PortOf(handle), true, local.r, local.g, local.b);
  return PAD_OK;
 }
@@ -563,7 +568,7 @@ int APS5_VABI scePadSetVibration(int handle, const PadVibrationParam* param) {
  const int savedErrno = errno;
  const bool copied = GuestCopyIn_nid_no_patch(&local, param, sizeof(local));
  errno = savedErrno;
- if (!copied) return PAD_ERROR_INVALID_ARG;
+ if (!copied) GuestFault_nid_no_patch(__func__);
  Pad::SetVibration(PortOf(handle), local.large_motor, local.small_motor);
  return PAD_OK;
 }
@@ -603,7 +608,7 @@ int APS5_VABI scePadSetVolumeGain(int handle, const PadVolumeGain* gain) {
  const int savedErrno = errno;
  const bool copied = GuestCopyIn_nid_no_patch(&local, gain, sizeof(local));
  errno = savedErrno;
- if (!copied) return PAD_ERROR_INVALID_ARG;
+ if (!copied) GuestFault_nid_no_patch(__func__);
  Pad::SetVolumeGain(PortOf(handle), local.speakerVolume, local.headsetVolume, local.micGain);
  return PAD_OK;
 }
@@ -614,8 +619,15 @@ int APS5_VABI scePadSetVibrationTriggerEffectWeakWhileEmbeddedMicInUse(bool enab
 }
 
 int APS5_VABI scePadVrControllerGetDeviceInformation(std::int32_t handle, PadVrControllerDeviceInformation* info) {
- NotImplemented_nid_no_patch(__func__);
- return 0;
+ if (info == nullptr) return PAD_ERROR_INVALID_ARG;
+ if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
+ if (!KnownHandle(handle) && !RemoteHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
+ if (DeviceOf(handle) == PAD_OK) NotImplemented_nid_no_patch("scePadVrControllerGetDeviceInformation: a handle whose controller is connected");
+ const PadVrControllerDeviceInformation disconnected{};
+ const int savedErrno = errno;
+ const bool copied = GuestCopyOut_nid_no_patch(info, &disconnected, sizeof(disconnected));
+ errno = savedErrno;
+ return copied ? PAD_OK : PAD_ERROR_INVALID_ARG;
 }
 
 int APS5_VABI scePadVrControllerRead(std::int32_t handle, PadVrControllerData* data, std::int32_t count) {
@@ -905,7 +917,7 @@ int APS5_VABI scePadSetVibrationForce(std::int32_t handle, const PadVibrationPar
     const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(&local, param, sizeof(local));
     errno = savedErrno;
-    if (!copied) return PAD_ERROR_INVALID_ARG;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     Pad::SetVibration(port, local.large_motor, local.small_motor);
     return PAD_OK;
 }

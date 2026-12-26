@@ -166,7 +166,20 @@ void CreatedObjects() {
     for (int nid : collidingIds)
         RunCase(nid);
     Require(ERR_get_error_nid_postfix() == 0);
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    const int moduleCreated = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.55555.200", "customModuleSig", nullptr);
+    Require(moduleCreated >= 1056);
+    ++customObjects;
+    RunCase(moduleCreated);
     OBJ_cleanup_nid_postfix();
+    RunCase(moduleCreated);
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    RunCase(moduleCreated);
+    for (int nid : collidingIds)
+        RunCase(nid);
+    for (const auto& row : Expected)
+        RunCase(row[0]);
+    Require(ERR_get_error_nid_postfix() == 0);
 }
 
 class ReadOnlyPage {

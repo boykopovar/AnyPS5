@@ -18,7 +18,6 @@ constexpr int VideoOutErrorDeviceFailure = static_cast<int>(0x802900FFu);
 constexpr int VideoOutErrorNoDevice = static_cast<int>(0x80290018u);
 constexpr int VideoOutErrorNoMemory = static_cast<int>(0x8029100Cu);
 constexpr int VideoOutErrorPortUnsupported = static_cast<int>(0x8029001Bu);
-constexpr std::uintptr_t VideoOutEventDisplayPosition = 12;
 
 bool OpenPort(int handle) {
     return VideoOutDriver::Get().HasConfig(handle) && VideoOutDriver::Get().IsOpen(handle);
@@ -164,7 +163,7 @@ int APS5_VABI sceVideoOutDebugTriggerRefresh() {
 int APS5_VABI sceVideoOutDeleteDisplayPositionEvent(KernelEqueue eq, int handle) {
     if (!OpenPort(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     if (VideoOutDriver::Get().GetConfig(handle)->busType != VIDEO_OUT_BUS_TYPE_MAIN) NotImplemented_nid_no_patch(__func__);
-    const int result = EqueueDeleteEvent_nid_postfix(eq, VideoOutEventDisplayPosition, EVFILT_VIDEO_OUT);
+    const int result = EqueueDeleteEvent_nid_postfix(eq, VideoOutEventIdent(VIDEO_OUT_EVENT_DISPLAY_POSITION, handle), EVFILT_VIDEO_OUT);
     if (result == 0) return 0;
     if (result == SCE_KERNEL_ERROR_ENOENT) return VIDEO_OUT_ERROR_INVALID_EVENT;
     if (result == SCE_KERNEL_ERROR_ENOMEM) return VideoOutErrorNoMemory;
@@ -358,9 +357,13 @@ static bool ValidContentRecord(const std::uint8_t* record) {
 
 int APS5_VABI sceVideoOutSetContentType(std::uint32_t type, void* record) {
     if (!record) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
-    auto* bytes = static_cast<std::uint8_t*>(record);
+    std::uint8_t bytes[0x40];
+    if (!GuestBytes(record).CopyIn(bytes, sizeof(bytes))) GuestFault_nid_no_patch(__func__);
     if (type > 4 || !ValidContentRecord(bytes)) return VIDEO_OUT_ERROR_INVALID_VALUE;
-    bytes[2] = static_cast<std::uint8_t>(type);
+    auto* field = static_cast<std::uint8_t*>(record) + 2;
+    if (!GuestWritable_nid_no_patch(field, 1)) GuestFault_nid_no_patch(__func__);
+    const std::uint8_t value = static_cast<std::uint8_t>(type);
+    if (!GuestBytes(field).CopyOut(&value, 1)) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -676,10 +679,9 @@ int APS5_VABI libSceVideoOutUnknown_Ek7XQBAkFYA_nid_no_patch() {
 }
 APS5_EXPORT("Ek7XQBAkFYA", libSceVideoOutUnknown_Ek7XQBAkFYA_nid_no_patch);
 
-int APS5_VABI libSceVideoOutUnknown_F3cj7Bea07w_nid_no_patch() {
+int APS5_VABI sceVideoOutDebugReadCrc2() {
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("F3cj7Bea07w", libSceVideoOutUnknown_F3cj7Bea07w_nid_no_patch);
 
 int APS5_VABI libSceVideoOutUnknown_IQMqDChUkMM_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -994,9 +996,13 @@ int APS5_VABI sceVideoOutPostProcessorRemoveCallback() {
 
 int APS5_VABI sceVideoOutSetContentDynamicRange(std::uint32_t range, void* record) {
     if (!record) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
-    auto* bytes = static_cast<std::uint8_t*>(record);
+    std::uint8_t bytes[0x40];
+    if (!GuestBytes(record).CopyIn(bytes, sizeof(bytes))) GuestFault_nid_no_patch(__func__);
     if (range > 1 || !ValidContentRecord(bytes)) return VIDEO_OUT_ERROR_INVALID_VALUE;
-    bytes[4] = static_cast<std::uint8_t>(range);
+    auto* field = static_cast<std::uint8_t*>(record) + 4;
+    if (!GuestWritable_nid_no_patch(field, 1)) GuestFault_nid_no_patch(__func__);
+    const std::uint8_t value = static_cast<std::uint8_t>(range);
+    if (!GuestBytes(field).CopyOut(&value, 1)) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 

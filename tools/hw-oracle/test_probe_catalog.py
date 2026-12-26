@@ -378,6 +378,38 @@ class ProbeRunTests(unittest.TestCase):
             self.assertEqual(report["assembly_target"], "gfx1036")
             self.assertEqual(report["rows"][0]["output"], [0])
 
+    def test_gfx12_runs_and_checks_the_effective_probe(self):
+        probe = next(p for p in self.catalog["probes"] if p["id"] == "v-add-f16-round-up")
+        original = copy.deepcopy(probe)
+        outputs = [(0,) * 16 for _ in probe["rows"]]
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+                probe_catalog.hw_oracle, "run", return_value=outputs) as run:
+            path, = probe_catalog.run_probes([probe], self.digest, temporary, "gpu",
+                                            runtime_name="hsa", assembly_target="gfx1201")
+            report = probe_catalog.compare_results.read_report(path)
+            self.assertEqual(run.call_args.args[0], "v_add_f16 v10.l, v4.l, v5.l")
+            self.assertEqual(report["body"], run.call_args.args[0])
+            modes = dict(original["floating_point_modes"], ieee=None, dx10_clamp=None)
+            self.assertEqual(report["floating_point_modes"], modes)
+            for name, value in modes.items():
+                self.assertEqual(run.call_args.kwargs[name], value)
+            self.assertEqual(probe, original)
+            self.assertEqual(probe_catalog.read_measurement(path, probe, "gpu", gfx12=True), ("measured", ""))
+            changed = dict(probe, gfx12_body=probe["body"])
+            self.assertEqual(probe_catalog.read_measurement(path, changed, "gpu")[0], "stale")
+            self.assertEqual(probe_catalog.probe_digest(probe), probe_catalog.probe_digest(changed))
+
+    def test_gfx12_rejects_unavailable_or_invalid_bodies_before_dispatch(self):
+        probe = self.catalog["probes"][0]
+        with self.assertRaisesRegex(ValueError, "gfx12 body"):
+            probe_catalog.validate_probe(dict(probe, gfx12_body="s_endpgm"), 1)
+        unavailable = next(p for p in self.catalog["probes"] if p["id"] == "v-add-f32-ieee-disabled")
+        with tempfile.TemporaryDirectory() as temporary, patch.object(probe_catalog.hw_oracle, "run") as run:
+            with self.assertRaisesRegex(ValueError, "no gfx12 body"):
+                probe_catalog.run_probes([probe, unavailable], self.digest, temporary, "gpu",
+                                         runtime_name="hsa", assembly_target="gfx1201")
+            run.assert_not_called()
+
     def test_run_and_coverage_track_the_dispatched_extra_payload(self):
         probe = {**self.catalog["probes"][0], "extra_words": [0x12345678, 9]}
         payload = bytes.fromhex("78563412 09000000")
@@ -566,6 +598,13 @@ class ProbeCoverageTests(unittest.TestCase):
             self.write_report(temporary, probe)
             results = probe_catalog.coverage([probe], self.digest, temporary, "rx-6750-xt")
             self.assertEqual(results, [{"id": probe["id"], "status": "measured", "detail": ""}])
+
+    def test_gfx12_coverage_rejects_an_older_target(self):
+        probe = self.catalog["probes"][0]
+        with tempfile.TemporaryDirectory() as temporary:
+            self.write_report(temporary, probe)
+            result, = probe_catalog.coverage([probe], self.digest, temporary, "rx-6750-xt", gfx12=True)
+            self.assertEqual(result["status"], "invalid")
 
     def test_coverage_keeps_unchanged_probes_when_catalog_gains_another_entry(self):
         probe = self.catalog["probes"][0]

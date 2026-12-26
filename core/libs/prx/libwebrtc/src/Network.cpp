@@ -47,12 +47,26 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <new>
 #include <stdexcept>
 
 namespace {
+
+constexpr std::size_t GuestChunk = 4096;
+constexpr std::int32_t AdapterTypeUnknown = 0;
+constexpr std::int32_t NetworkPreferenceNeutral = 0;
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() { errno = savedErrno; }
+};
 
 WebRtcSigslotSignal* Signal(WebRtcNetwork* network, std::size_t offset) {
     return reinterpret_cast<WebRtcSigslotSignal*>(reinterpret_cast<std::uintptr_t>(network) + offset);
@@ -79,6 +93,56 @@ void Release(const WebRtcGuestString& string) {
         GuestStringStorage::Deallocate(string.pointer, string.capacity + 1);
 }
 
+struct StringGuard {
+    WebRtcGuestString value{};
+
+    StringGuard() { value.capacity = WebRtcGuestStringInlineCapacity; }
+    ~StringGuard() { Release(value); }
+    StringGuard(const StringGuard&) = delete;
+    StringGuard& operator=(const StringGuard&) = delete;
+
+    void Disarm() { value.capacity = WebRtcGuestStringInlineCapacity; }
+};
+
+void CopyGuestTextOut(char* destination, const void* source, std::size_t totalBytes, const char* message) {
+    const auto sourceStart = reinterpret_cast<std::uintptr_t>(source);
+    const auto destStart = reinterpret_cast<std::uintptr_t>(destination);
+    std::array<char, GuestChunk> chunk{};
+    for (std::size_t offset = 0; offset < totalBytes;) {
+        const std::size_t count = std::min(totalBytes - offset, chunk.size());
+        if (!GuestBytes(reinterpret_cast<const void*>(sourceStart + offset)).CopyIn(chunk.data(), count) ||
+            !GuestBytes(reinterpret_cast<void*>(destStart + offset)).CopyOut(chunk.data(), count))
+            throw std::invalid_argument(message);
+        offset += count;
+    }
+    const char terminator = '\0';
+    if (!GuestBytes(reinterpret_cast<void*>(destStart + totalBytes)).CopyOut(&terminator, 1))
+        throw std::invalid_argument(message);
+}
+
+void CopyView(WebRtcStringView view, StringGuard& guard, const char* message) {
+    if (view.size == 0) return;
+    const auto source = reinterpret_cast<std::uintptr_t>(view.data);
+    if (!view.data || view.size - 1 > std::numeric_limits<std::uintptr_t>::max() - source)
+        throw std::invalid_argument(message);
+    if (view.size <= WebRtcGuestStringInlineCapacity) {
+        if (!GuestBytes(view.data).CopyIn(guard.value.buffer, view.size))
+            throw std::invalid_argument(message);
+        guard.value.buffer[view.size] = '\0';
+        guard.value.size = view.size;
+        return;
+    }
+    const std::size_t capacity = view.size | WebRtcGuestStringInlineCapacity;
+    if (capacity == std::numeric_limits<std::size_t>::max())
+        throw std::bad_alloc();
+    auto* data = static_cast<char*>(GuestStringStorage::Allocate(capacity + 1));
+    if (!data) throw std::bad_alloc();
+    guard.value.pointer = data;
+    guard.value.size = view.size;
+    guard.value.capacity = capacity;
+    CopyGuestTextOut(data, view.data, view.size, message);
+}
+
 bool WellFormedAddresses(const WebRtcNetwork& network) {
     const auto begin = reinterpret_cast<std::uintptr_t>(network.ipsBegin);
     const auto end = reinterpret_cast<std::uintptr_t>(network.ipsEnd);
@@ -96,6 +160,45 @@ std::size_t AddressBytes(const WebRtcNetwork& network) {
 }
 
 extern "C" {
+
+void APS5_VABI _ZN3rtc7NetworkC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEES5_RKNS_9IPAddressEiNS_11AdapterTypeE_nid_postfix(
+    WebRtcNetwork* network, WebRtcStringView name, WebRtcStringView description, const WebRtcIpAddress* prefix, std::int32_t prefixLength, std::int32_t type) {
+    constexpr const char* message = "rtc::Network::Network requires valid network, name, description and prefix";
+    const ErrnoGuard errnoGuard;
+    if (!network || !GuestWritable_nid_no_patch(network, sizeof(WebRtcNetwork)))
+        throw std::invalid_argument(message);
+    WebRtcIpAddress prefixValue{};
+    if (!prefix || !GuestPtr<const WebRtcIpAddress>(prefix).CopyIn(prefixValue))
+        throw std::invalid_argument(message);
+
+    StringGuard nameGuard;
+    CopyView(name, nameGuard, message);
+    StringGuard descriptionGuard;
+    CopyView(description, descriptionGuard, message);
+    StringGuard keyGuard;
+    _ZN3rtc14MakeNetworkKeyENSt8__sce_v217basic_string_viewIcNS0_11char_traitsIcEEEERKNS_9IPAddressEi_nid_postfix(
+        &keyGuard.value, WebRtcGuestStringData(nameGuard.value), nameGuard.value.size, &prefixValue, prefixLength);
+
+    WebRtcNetwork image{};
+    image.signalTypeChanged = WebRtcSigslotEmptySignal(Signal(network, offsetof(WebRtcNetwork, signalTypeChanged)));
+    image.signalNetworkPreferenceChanged = WebRtcSigslotEmptySignal(Signal(network, offsetof(WebRtcNetwork, signalNetworkPreferenceChanged)));
+    image.name = nameGuard.value;
+    image.description = descriptionGuard.value;
+    image.prefix.family = prefixValue.family;
+    image.prefix.address = prefixValue.address;
+    image.prefixLength = prefixLength;
+    image.key = keyGuard.value;
+    image.type = type;
+    image.underlyingTypeForVpn = AdapterTypeUnknown;
+    image.active = true;
+    image.networkPreference = NetworkPreferenceNeutral;
+
+    if (!GuestPtr<WebRtcNetwork>(network).CopyOut(image))
+        throw std::invalid_argument(message);
+    keyGuard.Disarm();
+    descriptionGuard.Disarm();
+    nameGuard.Disarm();
+}
 
 void APS5_VABI _ZN3rtc7NetworkD1Ev_nid_postfix(WebRtcNetwork* network) {
     if (!network)

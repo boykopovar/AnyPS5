@@ -533,6 +533,9 @@ inline bool Instructions(const Byte* p, const Byte* end, const Frame& frame, Wor
     }
     return true;
 }
+#if defined(__linux__)
+void* HostUnwinder(void* returnAddress, const char* name, void* own);
+#endif
 }
 
 extern "C" {

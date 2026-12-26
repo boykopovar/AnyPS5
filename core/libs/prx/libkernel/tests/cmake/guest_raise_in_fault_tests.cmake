@@ -1,0 +1,8 @@
+if(BUILD_TESTING AND WIN32)
+    add_test_executable(guest_raise_in_fault_tests ${LIBS_INCLUDE_DIR}/tests/GuestRaiseInFault.cpp)
+    target_include_directories(guest_raise_in_fault_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_raise_in_fault_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_raise_in_fault_tests)
+    add_test(NAME guest_raise_in_fault COMMAND guest_raise_in_fault_tests)
+    set_tests_properties(guest_raise_in_fault PROPERTIES TIMEOUT 30)
+endif()

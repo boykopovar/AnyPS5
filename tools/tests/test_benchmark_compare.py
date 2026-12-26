@@ -502,6 +502,21 @@ class BenchmarkCompareTests(unittest.TestCase):
         with patch.object(benchmark_compare, "MAX_MANIFEST_BYTES", 1024), self.assertRaises(ValueError):
             benchmark_compare.compare_benchmark_runs(path)
 
+    def test_invalid_manifest_encoding_or_json_names_the_manifest(self):
+        for raw, expected in ((b"{not json", "Expecting property name"), (b"\xff\xfe not json", "utf-8")):
+            with self.subTest(raw=raw):
+                path = self.root / "series.json"
+                path.write_bytes(raw)
+                with self.assertRaises(ValueError) as caught:
+                    benchmark_compare.load_benchmark_series(path)
+                self.assertIn(str(path), str(caught.exception))
+                self.assertIn(expected, str(caught.exception))
+                result = self.cli("compare", path)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(str(path), result.stderr)
+                self.assertIn(expected, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
     def test_duplicate_manifest_json_fields_fail(self):
         path = self.write_series(self.abba()[:2])
         path.write_text(path.read_text()[:-1] + ', "runs": []}', encoding="utf-8")
@@ -581,6 +596,21 @@ class BenchmarkCompareTests(unittest.TestCase):
             result = self.cli("compare", series, "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.root / "sentinel").exists())
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        capture = self.write_capture()
+        script = str(Path(benchmark_compare.__file__).resolve())
+        for options in ([], ["--json"]):
+            with self.subTest(options=options):
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run([sys.executable, script, "summarize", str(capture), *options],
+                                            stdout=write_fd, stderr=subprocess.PIPE)
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b"")
 
     def test_real_entrypoint_handles_unicode_and_error_status(self):
         capture = self.write_capture("capture λ.json.gz")
@@ -745,6 +775,54 @@ class BenchmarkContextTests(unittest.TestCase):
         self.assertIsNone(context["memory_mib"])
         self.assertEqual(context["selection.ordinals"], [])
         self.assertFalse([key for key in context if key.startswith("env.")])
+
+
+class WriteStdoutTests(unittest.TestCase):
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = benchmark_compare.sys.stdout
+        try:
+            benchmark_compare.sys.stdout = None
+            benchmark_compare.write_stdout("output")
+        finally:
+            benchmark_compare.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = benchmark_compare.sys.stdout
+        try:
+            broken = BrokenPipe()
+            benchmark_compare.sys.stdout = broken
+            with patch.object(benchmark_compare.os, "open", side_effect=OSError(24, "too many open files")):
+                benchmark_compare.write_stdout("output")
+            self.assertIsNot(benchmark_compare.sys.stdout, broken)
+            benchmark_compare.sys.stdout.flush()
+        finally:
+            benchmark_compare.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = benchmark_compare.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            benchmark_compare.sys.stdout = broken
+            with patch.object(benchmark_compare.os, "open", return_value=devnull), \
+                    patch.object(benchmark_compare.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                benchmark_compare.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(benchmark_compare.sys.stdout, broken)
+            benchmark_compare.sys.stdout.flush()
+        finally:
+            benchmark_compare.sys.stdout = original
 
 
 if __name__ == "__main__":

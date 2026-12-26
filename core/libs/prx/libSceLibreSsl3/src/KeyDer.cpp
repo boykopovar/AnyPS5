@@ -660,7 +660,6 @@ LibreSsl3EvpPkey* AssignRsaToPkey(std::array<LibreSsl3Bignum*, 8>& components, b
         for (auto* component : components) BN_clear_free_nid_postfix(component);
         return nullptr;
     }
-    pkey->method = FindNativePkeyAsn1Method_nid_no_patch(LibreSsl3PkeyRsa);
     if (!RSA_set0_key_nid_postfix(rsa, components[0], components[1], privateKey ? components[2] : nullptr)) {
         for (auto* component : components) BN_clear_free_nid_postfix(component);
         EVP_PKEY_free_nid_disambig1_nid_postfix(pkey);
@@ -1750,16 +1749,16 @@ LibreSsl3Pkcs8PrivKeyInfo* APS5_VABI d2i_PKCS8_PRIV_KEY_INFO_bio_nid_postfix(
 LibreSsl3Certificate* APS5_VABI d2i_X509_bio_nid_postfix(LibreSsl::Bio* bio, LibreSsl3Certificate** output) {
     std::vector<unsigned char> bytes;
     if (!ReadSingleDerObjectFromBio(bio, bytes)) return nullptr;
-    std::span<const unsigned char> input(bytes);
-    LibreSsl3Certificate* certificate = DecodeCertificate_nid_no_patch(input);
-    if (!certificate) return nullptr;
     if (output) {
         if (auto* const previous = *output) {
             std::atomic_ref<std::int32_t> references(reinterpret_cast<LibreSsl3X509*>(previous)->references);
             if (references.fetch_sub(1, std::memory_order_acq_rel) == 1) FreeCertificate_nid_no_patch(previous);
+            *output = nullptr;
         }
-        *output = certificate;
     }
+    std::span<const unsigned char> input(bytes);
+    LibreSsl3Certificate* certificate = DecodeCertificate_nid_no_patch(input);
+    if (certificate && output) *output = certificate;
     return certificate;
 }
 

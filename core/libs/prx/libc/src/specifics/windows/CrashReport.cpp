@@ -4,6 +4,7 @@
 #include "prx/libc/include/CallTrace.hpp"
 #include "prx/libc/include/FailureReport.hpp"
 #include "prx/libc/include/HangWatchdogConfig.hpp"
+#include "prx/libc/include/SyncTrace.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/HostFault.hpp"
 #include "prx/libc/include/LogFile.hpp"
@@ -12,6 +13,7 @@
 #include "prx/libc/include/CrashText.hpp"
 #include "prx/libc/include/ClwbEmulation.hpp"
 #include "prx/libc/include/HostThread.hpp"
+#include "prx/libc/include/MonitorxEmulation.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -306,6 +308,7 @@ bool g_sse4aTrace = false;
 std::atomic<unsigned long long> g_sse4aEmulated{0};
 bool g_clwbTrace = false;
 std::atomic<unsigned long long> g_clwbEmulated{0};
+bool g_monitorxEmulation = true;
 
 bool IsEnvironmentSet(const char* name) {
     const char* value = std::getenv(name);
@@ -522,6 +525,19 @@ bool HandleClzero(EXCEPTION_POINTERS* info) {
     return clzero::Emulate(bytes, copied, *context);
 }
 
+bool HandleMonitorx(EXCEPTION_POINTERS* info) {
+    if (!g_monitorxEmulation) return false;
+    const auto* record = info->ExceptionRecord;
+    if (record->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) return false;
+    auto* context = info->ContextRecord;
+    std::uint8_t bytes[monitorx::kMaxInstructionSize];
+    const std::size_t available = ReadCode(context->Rip, bytes, sizeof(bytes));
+    std::uint64_t nextRip = context->Rip;
+    if (!monitorx::EmulateRip(bytes, available, nextRip)) return false;
+    context->Rip = nextRip;
+    return true;
+}
+
 LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
     static std::atomic<DWORD> reportingThread{0};
     if (GuestArena::GuestArenaRecoverRead_nid_no_patch(info)) return EXCEPTION_CONTINUE_EXECUTION;
@@ -533,6 +549,7 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
     if (HandleSse4a(info)) return EXCEPTION_CONTINUE_EXECUTION;
     if (HandleClwb(info)) return EXCEPTION_CONTINUE_EXECUTION;
     if (HandleClzero(info)) return EXCEPTION_CONTINUE_EXECUTION;
+    if (HandleMonitorx(info)) return EXCEPTION_CONTINUE_EXECUTION;
     if (HandleHostFault(info)) return EXCEPTION_CONTINUE_EXECUTION;
     const auto* record = info->ExceptionRecord;
     if ((record->ExceptionCode & GccExceptionMask) == GccException) {
@@ -663,6 +680,7 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
     ReportCallTrace(g_faultScratch);
     std::fflush(stderr);
     ReportAllThreads(g_faultScratch);
+    SyncTraceReportRing_nid_no_patch();
     LibcRunFailureReports_nid_no_patch();
     std::fflush(stderr);
     return EXCEPTION_CONTINUE_SEARCH;
@@ -840,6 +858,7 @@ void ReportBacktrace(const char* what, bool reportThreads) {
     }
     ReportStackCandidates(reinterpret_cast<std::uint64_t>(__builtin_frame_address(0)), 32, 0x4000);
     ReportCallTrace(g_faultScratch);
+    SyncTraceReportRing_nid_no_patch();
     if (reportThreads) ReportAllThreads(g_faultScratch);
     std::fflush(stderr);
 }
@@ -892,6 +911,7 @@ const bool g_crashReportInstalled = [] {
     g_sse4aEmulation = !IsEnvironmentSet("APS5_NO_SSE4A_EMULATION");
     g_sse4aTrace = IsEnvironmentSet("APS5_TRACE_SSE4A");
     g_clwbTrace = IsEnvironmentSet("APS5_TRACE_CLWB");
+    g_monitorxEmulation = !IsEnvironmentSet("APS5_NO_MONITORX_EMULATION");
     g_installedHandlers.Install();
     InstallWatch();
     const auto hang = Libc::ParseHangDumpSeconds(std::getenv("APS5_HANG_DUMP_SECS"));

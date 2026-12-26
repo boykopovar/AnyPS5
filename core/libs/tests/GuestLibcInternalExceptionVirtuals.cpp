@@ -10,10 +10,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
-#include <future>
 #include <new>
 #include <stdexcept>
-#include <system_error>
 #include <typeinfo>
 
 struct TypeRecord { const void* vtable; const char* name; const TypeRecord* base; };
@@ -25,6 +23,8 @@ extern const void* const _ZTVSt9bad_alloc_nid_postfix[5];
 extern const void* const _ZTVSt9exception_nid_postfix[5];
 extern const void* const _ZTVSt10bad_typeid_nid_postfix[5];
 extern const void* const _ZTVSt12system_error_nid_postfix[5];
+extern const TypeRecord _ZTISt12future_error_nid_postfix;
+extern const TypeRecord _ZTISt12system_error_nid_postfix;
 }
 
 namespace {
@@ -53,6 +53,10 @@ const void* VtableOf(const void* object) { return *static_cast<const void* const
 
 const char* TypeName(const void* object) {
     return static_cast<const TypeRecord*>(static_cast<const void* const*>(VtableOf(object))[-1])->name;
+}
+
+const void* ThrownType(const void* object) {
+    return LibcException::FromObject(const_cast<void*>(object))->type;
 }
 
 const char* What(const void* object) {
@@ -160,10 +164,11 @@ void CheckFutureErrorDoraise() {
     std::memcpy(source.message.pointer, "promise already satisfied", 26);
     bool caught = false;
     try { sceLibcInternalFutureErrorDoraise_nid_no_patch(&source); }
-    catch (const std::future_error& error) {
+    catch (const std::logic_error& error) {
         caught = true;
         const auto* object = reinterpret_cast<const LibcException::FutureErrorObject*>(&error);
         REQUIRE(object != &source);
+        REQUIRE(ThrownType(object) == &_ZTISt12future_error_nid_postfix);
         REQUIRE(object->vtable == &_ZTVSt12future_error_nid_postfix[2]);
         REQUIRE(std::strcmp(TypeName(object), "St12future_error") == 0);
         REQUIRE(object->code.reserved == source.code.reserved && object->code.value == 3 && object->code.category == source.code.category);
@@ -181,9 +186,10 @@ void CheckFutureErrorDoraise() {
     std::memcpy(inline_.message.buffer, "ns", 3);
     caught = false;
     try { sceLibcInternalFutureErrorDoraise_nid_no_patch(&inline_); }
-    catch (const std::future_error& error) {
+    catch (const std::logic_error& error) {
         caught = true;
         const auto* object = reinterpret_cast<const LibcException::FutureErrorObject*>(&error);
+        REQUIRE(ThrownType(object) == &_ZTISt12future_error_nid_postfix);
         REQUIRE(object->code.value == 4 && object->message.size == 2 && object->message.capacity == 15);
         REQUIRE(std::strcmp(object->message.buffer, "ns") == 0);
         REQUIRE(std::strcmp(What(object), "no state") == 0);
@@ -220,24 +226,30 @@ void CheckFutureCategoryMessage() {
 }
 
 void CheckSystemErrorDoraise() {
-    bool caught = false;
+    LibcException::SystemErrorObject* source = nullptr;
     try { _ZSt16_Throw_Cpp_errori_nid_postfix(4); }
-    catch (const std::system_error& first) {
-        const auto* source = reinterpret_cast<const LibcException::SystemErrorObject*>(&first);
-        try { sceLibcInternalSystemErrorDoraise_nid_no_patch(source); }
-        catch (const std::system_error& second) {
-            caught = true;
-            const auto* object = reinterpret_cast<const LibcException::SystemErrorObject*>(&second);
-            REQUIRE(object != source);
-            REQUIRE(object->base.vtable == &_ZTVSt12system_error_nid_postfix[2]);
-            REQUIRE(std::strcmp(TypeName(object), "St12system_error") == 0);
-            REQUIRE(object->base.message == source->base.message);
-            REQUIRE(std::strcmp(What(object), What(source)) == 0);
-            REQUIRE(object->code.value == source->code.value && object->code.category == source->code.category);
-        }
-        REQUIRE(What(source)[0] != 0);
+    catch (const std::runtime_error& error) {
+        source = reinterpret_cast<LibcException::SystemErrorObject*>(const_cast<std::runtime_error*>(&error));
+        __cxa_increment_exception_refcount_nid_postfix(source);
+    }
+    REQUIRE(source != nullptr);
+    REQUIRE(ThrownType(source) == &_ZTISt12system_error_nid_postfix);
+    bool caught = false;
+    try { sceLibcInternalSystemErrorDoraise_nid_no_patch(source); }
+    catch (const std::runtime_error& error) {
+        caught = true;
+        const auto* object = reinterpret_cast<const LibcException::SystemErrorObject*>(&error);
+        REQUIRE(object != source);
+        REQUIRE(ThrownType(object) == &_ZTISt12system_error_nid_postfix);
+        REQUIRE(object->base.vtable == &_ZTVSt12system_error_nid_postfix[2]);
+        REQUIRE(std::strcmp(TypeName(object), "St12system_error") == 0);
+        REQUIRE(object->base.message == source->base.message);
+        REQUIRE(std::strcmp(What(object), What(source)) == 0);
+        REQUIRE(object->code.value == source->code.value && object->code.category == source->code.category);
     }
     REQUIRE(caught);
+    REQUIRE(What(source)[0] != 0);
+    __cxa_decrement_exception_refcount_nid_postfix(source);
 
     LibcException::SystemErrorObject custom {};
     _ZNSt13runtime_errorC1EPKc_nid_postfix(&custom.base, "custom failure");

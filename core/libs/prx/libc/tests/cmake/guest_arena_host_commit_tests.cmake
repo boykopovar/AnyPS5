@@ -1,0 +1,13 @@
+if(WIN32)
+    add_test_executable(guest_arena_host_commit_tests ${LIBS_INCLUDE_DIR}/tests/GuestArenaHostCommitWindows.cpp)
+    target_include_directories(guest_arena_host_commit_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_arena_host_commit_tests PRIVATE libc)
+    configure_windows_unwind(guest_arena_host_commit_tests)
+    foreach(mode reserved committed stack)
+        foreach(placement inside prefix suffix enclosing)
+            add_test(NAME guest_arena_host_commit_${mode}_${placement} COMMAND guest_arena_host_commit_tests ${mode} ${placement})
+            set_tests_properties(guest_arena_host_commit_${mode}_${placement} PROPERTIES TIMEOUT 20
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endforeach()
+    endforeach()
+endif()

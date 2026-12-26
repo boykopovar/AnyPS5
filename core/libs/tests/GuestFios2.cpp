@@ -1,4 +1,5 @@
 #include "prx/libSceFios2/include/Api.hpp"
+#include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include <atomic>
@@ -12,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -230,17 +232,20 @@ static bool ThrowsNotImplemented(const char* name, Call call) {
 static void CheckArchiveExportsThrow(const std::string& directory, const std::string& file) {
     SceFiosSize mountSize = 0;
     SceFiosFH archive = 0;
-    const std::int32_t completedBefore = g_completed;
     const SceFiosOpAttr attr = CountingAttr();
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveGetMountBufferSize", [&] { sceFiosArchiveGetMountBufferSize(&attr, file.c_str(), &mountSize); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveGetMountBufferSizeSync", [&] { sceFiosArchiveGetMountBufferSizeSync(nullptr, file.c_str(), &mountSize); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMount", [&] { sceFiosArchiveMount(&attr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMountSync", [&] { sceFiosArchiveMountSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMountWithOrder", [&] { sceFiosArchiveMountWithOrder(&attr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMountWithOrderSync", [&] { sceFiosArchiveMountWithOrderSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveUnmount", [&] { sceFiosArchiveUnmount(&attr, INT32_MAX); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveUnmountSync", [&] { sceFiosArchiveUnmountSync(nullptr, INT32_MAX); }));
-    REQUIRE(mountSize == 0 && archive == 0 && g_completed == completedBefore);
+    const SceFiosOp sizeOp = sceFiosArchiveGetMountBufferSize(&attr, file.c_str(), &mountSize);
+    REQUIRE(sizeOp > 0 && sceFiosOpSyncWait(sizeOp) == SCE_FIOS_ERROR_BAD_ARCHIVE);
+    REQUIRE(sceFiosArchiveGetMountBufferSizeSync(nullptr, file.c_str(), &mountSize) == SCE_FIOS_ERROR_BAD_ARCHIVE);
+    const SceFiosOp mountOp = sceFiosArchiveMount(&attr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr);
+    REQUIRE(mountOp > 0 && sceFiosOpSyncWait(mountOp) == SCE_FIOS_ERROR_BAD_PTR);
+    REQUIRE(sceFiosArchiveMountSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr) == SCE_FIOS_ERROR_BAD_PTR);
+    const SceFiosOp orderOp = sceFiosArchiveMountWithOrder(&attr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0);
+    REQUIRE(orderOp > 0 && sceFiosOpSyncWait(orderOp) == SCE_FIOS_ERROR_BAD_PTR);
+    REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0) == SCE_FIOS_ERROR_BAD_PTR);
+    const SceFiosOp unmountOp = sceFiosArchiveUnmount(&attr, INT32_MAX);
+    REQUIRE(unmountOp > 0 && sceFiosOpSyncWait(unmountOp) == SCE_FIOS_ERROR_BAD_FH);
+    REQUIRE(sceFiosArchiveUnmountSync(nullptr, INT32_MAX) == SCE_FIOS_ERROR_BAD_FH);
+    REQUIRE(mountSize == 0 && archive == 0);
     SceFiosOp ops[4]{};
     REQUIRE(sceFiosGetAllOps(ops, 4) == 0);
 }
@@ -496,6 +501,41 @@ static void CheckOperationLifecycle(const std::string& file) {
     REQUIRE(sceFiosOpWait(failed) == SCE_FIOS_ERROR_BAD_PATH);
     REQUIRE(sceFiosOpGetError(failed) == SCE_FIOS_ERROR_BAD_PATH);
     REQUIRE(sceFiosOpSyncWait(failed) == SCE_FIOS_ERROR_BAD_PATH);
+}
+
+static void CheckOpBuffer(const std::string& file) {
+    char initialBuffer[16]{};
+    char updatedBuffer[16]{};
+    REQUIRE(sceFiosOpSetBuffer(0, updatedBuffer) == SCE_FIOS_ERROR_BAD_OP);
+    REQUIRE(sceFiosOpSetBuffer(-1, updatedBuffer) == SCE_FIOS_ERROR_BAD_OP);
+    REQUIRE(sceFiosOpSetBuffer(0, nullptr) == SCE_FIOS_ERROR_BAD_OP);
+
+    sceFiosSuspend();
+    const SceFiosOp queued = sceFiosFileRead(nullptr, file.c_str(), initialBuffer, 4, 0);
+    REQUIRE(queued > 0);
+    REQUIRE(sceFiosOpGetBuffer(queued) == initialBuffer);
+    REQUIRE(sceFiosOpSetBuffer(queued, updatedBuffer) == SCE_FIOS_ERROR_BUSY);
+    REQUIRE(sceFiosOpSetBuffer(queued, nullptr) == SCE_FIOS_ERROR_BUSY);
+    REQUIRE(sceFiosOpGetBuffer(queued) == initialBuffer);
+    sceFiosResume();
+
+    REQUIRE(sceFiosOpWait(queued) == SCE_FIOS_OK);
+    REQUIRE(std::memcmp(initialBuffer, "0123", 4) == 0);
+    REQUIRE(sceFiosOpSetBuffer(queued, updatedBuffer) == SCE_FIOS_OK);
+    REQUIRE(sceFiosOpGetBuffer(queued) == updatedBuffer);
+    REQUIRE(sceFiosOpSetBuffer(queued, nullptr) == SCE_FIOS_OK);
+    REQUIRE(sceFiosOpGetBuffer(queued) == nullptr);
+    sceFiosOpDelete(queued);
+    REQUIRE(sceFiosOpSetBuffer(queued, updatedBuffer) == SCE_FIOS_ERROR_BAD_OP);
+    REQUIRE(sceFiosOpGetBuffer(queued) == nullptr);
+
+    const SceFiosOp sizeOp = sceFiosFileGetSize(nullptr, file.c_str());
+    REQUIRE(sizeOp > 0);
+    REQUIRE(sceFiosOpWait(sizeOp) == SCE_FIOS_OK);
+    REQUIRE(sceFiosOpGetBuffer(sizeOp) == nullptr);
+    REQUIRE(sceFiosOpSetBuffer(sizeOp, updatedBuffer) == SCE_FIOS_OK);
+    REQUIRE(sceFiosOpGetBuffer(sizeOp) == updatedBuffer);
+    sceFiosOpDelete(sizeOp);
 }
 
 static void CheckCallbacks(const std::string& file) {
@@ -1880,6 +1920,49 @@ static std::string Resolve(std::int32_t flag, const std::string& path, std::size
     return result;
 }
 
+static void CheckOverlayReads() {
+    const std::string root = "fios2-overlay-" + std::to_string(std::random_device{}());
+    const std::string base = root + "/base";
+    const std::string low = root + "/low";
+    const std::string high = root + "/high";
+    const std::string file = base + "/state";
+    REQUIRE(std::filesystem::create_directory(root));
+    for (const auto& path : {base, low, high}) REQUIRE(std::filesystem::create_directory(path));
+    std::ofstream(file) << "base";
+    std::ofstream(low + "/state") << "low";
+    const auto check = [&](const std::string& source, const std::string& expected) {
+        REQUIRE(Resolve(0, file) == source + "/state");
+        char data[8]{};
+        const auto count = sceFiosFileReadSync(nullptr, file.c_str(), data, sizeof(data), 0);
+        REQUIRE(count == static_cast<SceFiosSize>(expected.size()) && std::string(data, expected.size()) == expected);
+        const int fd = sceKernelOpen(file.c_str(), 0, 0);
+        REQUIRE(fd >= 0);
+        char original[8]{};
+        REQUIRE(sceKernelRead(fd, original, sizeof(original)) == 4 && std::memcmp(original, "base", 4) == 0);
+        REQUIRE(sceKernelClose(fd) == 0);
+    };
+    check(base, "base");
+    for (bool highFirst : {false, true}) {
+        const auto first = highFirst ? AddOverlay(1, 2, base, high) : AddOverlay(1, 7, base, low);
+        if (highFirst) check(base, "base");
+        else check(low, "low");
+        const auto second = highFirst ? AddOverlay(1, 7, base, low) : AddOverlay(1, 2, base, high);
+        check(low, "low");
+        std::ofstream(high + "/state") << "high";
+        check(high, "high");
+        REQUIRE(std::filesystem::remove(high + "/state"));
+        check(low, "low");
+        REQUIRE(sceFiosOverlayRemove(highFirst ? second : first) == SCE_FIOS_OK);
+        check(base, "base");
+        std::ofstream(high + "/state") << "high";
+        check(high, "high");
+        REQUIRE(sceFiosOverlayRemove(highFirst ? first : second) == SCE_FIOS_OK);
+        check(base, "base");
+        REQUIRE(std::filesystem::remove(high + "/state"));
+    }
+    std::filesystem::remove_all(root);
+}
+
 static void CheckOverlayResolve(const std::string& directory) {
     const std::string base = directory + "/ovlbase";
     const std::string source = directory + "/ovlsrc";
@@ -2230,6 +2313,13 @@ static void CheckTerminateAndReinit(const std::string& file) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--overlay-reads") == 0) {
+        CheckInitialization();
+        CheckOverlayReads();
+        sceFiosTerminate();
+        std::puts("guest_fios2 overlay reads ok");
+        return 0;
+    }
     const std::filesystem::path directory = "fios2_probe";
     std::filesystem::remove_all(directory);
     std::filesystem::create_directories(directory);
@@ -2251,6 +2341,7 @@ int main(int argc, char** argv) {
     CheckQueries(directory.generic_string(), file);
     CheckPathCompare();
     CheckOperationLifecycle(file);
+    CheckOpBuffer(file);
     CheckOpWaitUntilDelegation(file);
     CheckCallbacks(file);
     CheckNestedCallbacks(file);

@@ -21,6 +21,8 @@ struct GuestStreamOpenArgs {
 static_assert(sizeof(GuestStreamOpenArgs) == 64 && offsetof(GuestStreamOpenArgs, memoryBase) == 8 && offsetof(GuestStreamOpenArgs, memorySize) == 16);
 static_assert(offsetof(GuestStreamOpenArgs, pathname) == 24 && offsetof(GuestStreamOpenArgs, stream) == 32 && offsetof(GuestStreamOpenArgs, numParams) == 48);
 
+bool OtIsFileStream(const GuestStreamRec& stream);
+
 }
 
 extern "C" {

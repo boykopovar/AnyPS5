@@ -65,7 +65,7 @@ def results(path, *, root=None):
 
 
 def case_output(case):
-    return "\n".join(case.findtext(channel) or "" for channel in ("system-out", "system-err"))
+    return (case.findtext("system-out") or "") + "\n" + (case.findtext("system-err") or "")
 
 
 def report_excerpt(text):
@@ -109,7 +109,11 @@ def reports(path, *, root=None):
 
 def load_known(path, sanitizers):
     known, seen = {}, set()
-    for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{path}: {error}") from error
+    for number, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             continue
         location = f"{path}:{number}"

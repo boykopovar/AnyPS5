@@ -342,33 +342,22 @@ DWORD SetWindowsNamedPermissions(HANDLE handle, int mode) {
     return result;
 }
 
+void ReapUnlinkedWindowsObject(const std::filesystem::path& orphanPath) {
+    const HANDLE orphan = ::CreateFileW(orphanPath.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (orphan != INVALID_HANDLE_VALUE) ::CloseHandle(orphan);
+}
+
 void CleanupUnlinkedWindowsObjects(const std::filesystem::path& objectPath, const std::string& name) {
     const auto pattern = objectPath.parent_path() / (std::wstring(name.begin(), name.end()) + L"-unlinked-*.dat");
     WIN32_FIND_DATAW data{};
     const HANDLE search = ::FindFirstFileW(pattern.c_str(), &data);
     if (search == INVALID_HANDLE_VALUE) return;
     do {
-        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-            const auto orphanPath = objectPath.parent_path() / data.cFileName;
-            HANDLE orphan = ::CreateFileW(orphanPath.c_str(), DELETE, 0, nullptr, OPEN_EXISTING,
-                FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-            if (orphan != INVALID_HANDLE_VALUE) {
-                FILE_DISPOSITION_INFO deletion{TRUE};
-                ::SetFileInformationByHandle(orphan, FileDispositionInfo, &deletion, sizeof(deletion));
-                ::CloseHandle(orphan);
-            }
-        }
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+            ReapUnlinkedWindowsObject(objectPath.parent_path() / data.cFileName);
     } while (::FindNextFileW(search, &data));
     ::FindClose(search);
-}
-
-void ReapUnlinkedWindowsObject(const std::filesystem::path& orphanPath) {
-    HANDLE orphan = ::CreateFileW(orphanPath.c_str(), DELETE, 0, nullptr, OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (orphan == INVALID_HANDLE_VALUE) return;
-    FILE_DISPOSITION_INFO deletion{TRUE};
-    ::SetFileInformationByHandle(orphan, FileDispositionInfo, &deletion, sizeof(deletion));
-    ::CloseHandle(orphan);
 }
 
 class WindowsNamedLock {
@@ -954,7 +943,9 @@ std::int64_t WriteSharedMemory_nid_no_patch(int descriptor, const void* buffer, 
     if (position >= status.st_size) return 0;
     const auto count = std::min<std::uint64_t>(size, static_cast<std::uint64_t>(status.st_size - position));
 #ifdef _WIN32
-    const auto result = ::_write(fd, buffer, static_cast<unsigned int>(std::min<std::uint64_t>(count, std::numeric_limits<unsigned int>::max())));
+    const auto result = File::TransferDescriptor(reinterpret_cast<HANDLE>(::_get_osfhandle(fd)), [&] {
+        return ::_write(fd, buffer, static_cast<unsigned int>(std::min<std::uint64_t>(count, std::numeric_limits<unsigned int>::max())));
+    });
 #else
     const auto result = ::write(fd, buffer, static_cast<std::size_t>(count));
 #endif
@@ -987,10 +978,13 @@ std::int64_t PwriteSharedMemory_nid_no_patch(int descriptor, const void* buffer,
     overlapped.Offset = static_cast<DWORD>(offset);
     overlapped.OffsetHigh = static_cast<DWORD>(static_cast<std::uint64_t>(offset) >> 32u);
     DWORD written = 0;
-    const BOOL succeeded = ::WriteFile(handle, buffer, static_cast<DWORD>(std::min<std::uint64_t>(count, std::numeric_limits<DWORD>::max())), &written, &overlapped);
-    const DWORD writeError = succeeded ? ERROR_SUCCESS : ::GetLastError();
+    DWORD writeError = ERROR_SUCCESS;
+    GuestArena::RetryWhileReplaced([&] {
+        writeError = ::WriteFile(handle, buffer, static_cast<DWORD>(std::min<std::uint64_t>(count, std::numeric_limits<DWORD>::max())), &written, &overlapped) ? ERROR_SUCCESS : ::GetLastError();
+        return GuestArena::HostRefusedBuffer(writeError);
+    });
     if (!::SetFilePointerEx(handle, previous, nullptr, FILE_BEGIN)) throw std::runtime_error("pwrite: restoring the host file position failed");
-    if (!succeeded) { errno = writeError == ERROR_ACCESS_DENIED ? EBADF : EIO; return -1; }
+    if (writeError != ERROR_SUCCESS) { errno = writeError == ERROR_ACCESS_DENIED ? EBADF : EIO; return -1; }
     const auto result = written;
 #else
     const auto result = ::pwrite(fd, buffer, static_cast<std::size_t>(count), static_cast<off_t>(offset));

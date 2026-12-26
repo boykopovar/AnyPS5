@@ -574,7 +574,9 @@ void converterSegment() {
     auto registerForm = file;
     const Bytes extrqRegister = {0x66, 0x0F, 0x79, 0xCA};
     std::copy(extrqRegister.begin(), extrqRegister.end(), registerForm.begin() + 0x20F);
-    requireFailure([&] { (void)converter->Convert(registerForm, {segmentHeader(20)}); }, "Short EXTRQ followed by a return was relocated");
+    const auto returned = converter->Convert(registerForm, {segmentHeader(20)});
+    require(returned.Trampolines.size() == 2 && returned.Trampolines[1].Offset == 0x20F && returned.Trampolines[1].Length == 5, "Short EXTRQ followed by a return did not take the return");
+    require(returned.Trampolines[1].Body[returned.Trampolines[1].ReturnBranchOffset - 1] == 0xC3, "Short EXTRQ followed by a return did not end its stub with the return");
     registerForm[0x213] = 0x90;
     const auto relocated = converter->Convert(registerForm, {segmentHeader(20)});
     require(relocated.Trampolines.size() == 2, "Short EXTRQ register form was not lowered through a stub");
@@ -620,7 +622,13 @@ void converterRipRelativeFollower() {
     }
     for (const Bytes& following : {Bytes{0xFF, 0x15, 0x10, 0x00, 0x00, 0x00}, Bytes{0xFF, 0x25, 0x10, 0x00, 0x00, 0x00}}) {
         const auto [file, header] = withFollower(following);
-        require(failureOffset([&] { (void)converter->Convert(file, {header}); }, "RIP-relative indirect branch was moved into an EXTRQ stub") == 0x204, "RIP-relative branch failure does not carry its file offset");
+        const auto result = converter->Convert(file, {header});
+        require(result.Trampolines.size() == 1 && result.Trampolines[0].Length == 10, "RIP-relative indirect branch was not moved into the EXTRQ stub");
+        const auto& site = result.Trampolines[0];
+        const auto start = static_cast<std::ptrdiff_t>(site.ReturnBranchOffset) - 6;
+        require(Bytes(site.Body.begin() + start, site.Body.begin() + start + 6) == Bytes{0xFF, 0x25, 0x00, 0x00, 0x00, 0x00}, "Moved RIP-relative indirect branch does not end the EXTRQ stub as a jump");
+        require(!site.Relocations.empty() && site.Relocations.back().InstructionEnd == site.ReturnBranchOffset && site.Relocations.back().SiteTarget == 10 + 0x10, "Moved RIP-relative indirect branch has the wrong relocation");
+        require(site.Relocations.size() == (following[1] == 0x15 ? std::size_t{2} : std::size_t{1}) && (following[1] != 0x15 || site.Relocations.front().SiteTarget == 10), "Moved RIP-relative call does not return after its site");
     }
     for (const auto& following : kRegisterVectorOperations) {
         const auto [file, header] = withFollower(following);
@@ -857,6 +865,48 @@ void converterClzero() {
     const Bytes fsClzero = {0x64, 0x0F, 0x01, 0xFC};
     std::copy(fsClzero.begin(), fsClzero.end(), segmentRelative.begin() + 0x20A);
     require(failureOffset([&] { (void)converter->Convert(segmentRelative, {segmentHeader(text.size())}); }, "FS-relative CLZERO was accepted") == 0x20A, "CLZERO operand failure does not carry the file offset");
+}
+
+void converterShortSiteNeighbours() {
+    const auto converter = Codegen::MakeAmd64OnlyConverter();
+    const auto convert = [&](const Bytes& text) {
+        Bytes file(0x300, 0xCC);
+        std::copy(text.begin(), text.end(), file.begin() + 0x200);
+        return converter->Convert(file, {segmentHeader(text.size())});
+    };
+    const auto join = [](std::initializer_list<Bytes> parts) {
+        Bytes text;
+        for (const auto& part : parts) text.insert(text.end(), part.begin(), part.end());
+        return text;
+    };
+    const Bytes addPacked = {0xC5, 0xF9, 0xD4, 0xC1};
+    const Bytes ret = {0xC3};
+    for (const auto& [name, instruction] : {
+        std::pair{"EXTRQ register form", Bytes{0x66, 0x0F, 0x79, 0xC1}},
+        std::pair{"INSERTQ register form", Bytes{0xF2, 0x0F, 0x79, 0xC1}},
+        std::pair{"RDPRU", Bytes{0x0F, 0x01, 0xFD}}
+    }) {
+        const auto size = instruction.size();
+        const auto loop = convert(join({addPacked, instruction, addPacked, ret, {0xEB, 0xF9}}));
+        require(loop.Trampolines.size() == 1 && loop.Reports.size() == 1 && loop.Reports[0].InstructionName == name, "A short instruction before a branch target was not lowered through a stub");
+        const auto& moved = loop.Trampolines[0];
+        require(moved.Offset == 0x200 && moved.Length == 4 + size && Bytes(moved.Body.begin(), moved.Body.begin() + 4) == addPacked, "A short instruction before a branch target did not take room from the instruction before it");
+
+        const auto skip = convert(join({{0x85, 0xFF}, {0x74, static_cast<std::uint8_t>(size)}, instruction, addPacked, ret}));
+        require(skip.Trampolines.size() == 1 && skip.Reports.size() == 1, "A short instruction that a branch skips was not lowered through a stub");
+        const auto& skipped = skip.Trampolines[0];
+        require(skipped.Offset == 0x202 && skipped.Length == 2 + size && skipped.Body[0] == 0x0F && skipped.Body[1] == 0x84, "The branch that skips a short instruction did not move into its stub");
+        require(!skipped.Relocations.empty() && skipped.Relocations[0].DisplacementOffset == 2 && skipped.Relocations[0].SiteTarget == static_cast<std::int64_t>(2 + size), "The branch that skips a short instruction does not reach its target from the stub");
+
+        const auto call = convert(join({instruction, {0xE8, 0x00, 0x00, 0x00, 0x00}, ret}));
+        require(call.Trampolines.size() == 1 && call.Trampolines[0].Offset == 0x200 && call.Trampolines[0].Length == size + 5, "A short instruction before a call did not take the call into its stub");
+
+        const auto island = convert(join({instruction, addPacked, addPacked, addPacked, addPacked, ret, {0xEB, 0xED}}));
+        require(island.Trampolines.size() == 2 && island.Reports.size() == 1 && island.Reports[0].InstructionName == name, "A short instruction between branch targets was not lowered through an island");
+        require(island.Bytes[0x200] == 0xEB && Bytes(island.Bytes.begin() + 0x200 + static_cast<std::ptrdiff_t>(size), island.Bytes.begin() + 0x204 + static_cast<std::ptrdiff_t>(size)) == addPacked, "A short instruction between branch targets did not become a short jump");
+        const auto islandOffset = 0x200 + size + 2 * addPacked.size();
+        require(island.Bytes[0x201] == islandOffset - 0x202 && island.Trampolines[1].Offset == islandOffset, "The short jump does not reach the island's stub");
+    }
 }
 
 void rosettaHostFeatureReporting() {
@@ -1613,6 +1663,19 @@ void cacheFlushSubstitutions() {
 
 void flushOnlySubstitutions() {
     using Codegen::Amd64OnlyLowering;
+    Bytes file(0x200, 0xCC);
+    file.insert(file.end(), {0x0F, 0xAE, 0x38, 0x0F, 0xAE, 0x38, 0x66, 0x0F, 0xAE, 0x38, 0xC3});
+    auto expected = file;
+    expected[0x201] = 0x1F;
+    expected[0x202] = 0;
+    const Bytes nop{0x0F, 0x1F, 0x40, 0};
+    std::copy(nop.begin(), nop.end(), expected.begin() + 0x206);
+    for (auto target : {Codegen::Amd64OnlyTarget::FlushOnly, Codegen::Amd64OnlyTarget::Intel}) {
+        const auto result = Codegen::MakeAmd64OnlyConverter(target)->Convert(file, {segmentHeader(11)}, {{0x1003, 0x1006}});
+        require(result.Bytes == expected && result.ReplacedCount == 2, "Cache flush conversion changed embedded data");
+        require(result.Reports.size() == 2 && result.Reports[0].Offset == 0x200 && result.Reports[1].Offset == 0x206,
+                "Cache flush reports lost file offsets across embedded data");
+    }
     const auto match = [](const auto& matcher, const Bytes& bytes) { return matcher->Match(bytes.data(), bytes.size()); };
     const auto matcher = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::FlushOnly);
     const auto expect = [&](const Bytes& bytes, const char* name, const Bytes& replacement) {
@@ -2058,29 +2121,29 @@ void linuxStackSynthesis() {
     const std::vector<std::array<std::uint64_t, 8>> synthetic = {{Elfpatcher::PT_GNU_STACK, 6, 0, 0, 0, 0, 0, 16}};
     const std::vector<std::array<std::uint64_t, 8>> preserved = {{Elfpatcher::PT_GNU_STACK, 6, 0, 0, 0, 0, 0x20000, 16}};
 
-    const auto exactFit = patchOutput(7, elfHeaders());
+    const auto exactFit = patchOutput(8, elfHeaders());
     require(read<std::uint64_t>(exactFit, 32) >= 0x400, "a full input table must move to make room for the synthetic stack");
-    require(read<std::uint16_t>(exactFit, 56) == 8, "the output must use the reserved synthetic stack slot");
+    require(read<std::uint16_t>(exactFit, 56) == 9, "the output must use the reserved synthetic stack slot");
     require(stackHeaders(exactFit) == synthetic, "the synthetic stack must be PT_GNU_STACK with PF_R|PF_W and alignment 16");
 
-    const auto spareSlot = patchOutput(8, elfHeaders());
+    const auto spareSlot = patchOutput(9, elfHeaders());
     require(read<std::uint64_t>(spareSlot, 32) == 64, "the required count must not move a table that has a free slot");
-    require(read<std::uint16_t>(spareSlot, 56) == 8, "the free slot must be filled by the synthetic stack");
+    require(read<std::uint16_t>(spareSlot, 56) == 9, "the free slot must be filled by the synthetic stack");
     require(stackHeaders(spareSlot) == synthetic, "the synthetic stack must be PT_GNU_STACK with PF_R|PF_W and alignment 16");
 
-    const auto roomyTable = patchOutput(9, elfHeaders());
+    const auto roomyTable = patchOutput(10, elfHeaders());
     require(read<std::uint64_t>(roomyTable, 32) == 64, "the required count must not move a table with spare slots");
-    require(read<std::uint16_t>(roomyTable, 56) == 8, "the output count must match the required count");
+    require(read<std::uint16_t>(roomyTable, 56) == 9, "the output count must match the required count");
     require(stackHeaders(roomyTable) == synthetic, "the synthetic stack must be PT_GNU_STACK with PF_R|PF_W and alignment 16");
 
-    const auto keptStackExact = patchOutput(8, {elfHeaders()[0], elfHeaders()[1], inputStack});
+    const auto keptStackExact = patchOutput(9, {elfHeaders()[0], elfHeaders()[1], inputStack});
     require(read<std::uint64_t>(keptStackExact, 32) == 64, "an input stack must not over-reserve a header slot");
-    require(read<std::uint16_t>(keptStackExact, 56) == 8, "an input stack must not grow the output count");
+    require(read<std::uint16_t>(keptStackExact, 56) == 9, "an input stack must not grow the output count");
     require(stackHeaders(keptStackExact) == preserved, "a kept PT_GNU_STACK must stay unchanged");
 
-    const auto keptStackShort = patchOutput(7, {elfHeaders()[0], elfHeaders()[1], inputStack});
+    const auto keptStackShort = patchOutput(8, {elfHeaders()[0], elfHeaders()[1], inputStack});
     require(read<std::uint64_t>(keptStackShort, 32) >= 0x400, "a full input table must move when the kept stack does not fit");
-    require(read<std::uint16_t>(keptStackShort, 56) == 8, "the moved table must carry the kept stack");
+    require(read<std::uint16_t>(keptStackShort, 56) == 9, "the moved table must carry the kept stack");
     require(stackHeaders(keptStackShort) == preserved, "a kept PT_GNU_STACK must stay unchanged");
 }
 
@@ -2988,6 +3051,103 @@ void converterUnwindRanges() {
     requireFailure([&] { (void)converter->Convert(file, {header}); }, "Converter must still fail on undecodable bytes when no unwind ranges are given");
 }
 
+void converterLongPaddingWindowBoundary() {
+    const auto rosetta = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Rosetta);
+    const auto build = [](const Bytes& lead) {
+        Bytes text = lead;
+        text.insert(text.end(), 640, 0x90);
+        const Bytes tail = {0xC5, 0xFC, 0x11, 0x07, 0xEB, 0xFE};
+        text.insert(text.end(), tail.begin(), tail.end());
+        Bytes file(0x300 + text.size(), 0xCC);
+        std::copy(text.begin(), text.end(), file.begin() + 0x200);
+        return std::pair{std::move(file), text.size()};
+    };
+    const auto [nonEntryFile, nonEntrySize] = build({0x31, 0xC0});
+    const auto nonEntry = rosetta->Convert(nonEntryFile, {segmentHeader(nonEntrySize)});
+    require(nonEntry.Trampolines.size() == 1 && nonEntry.Trampolines[0].Offset == 0x200 + 2 + 639 && nonEntry.Trampolines[0].Length == 5,
+        "A short wide store after a non-blocking instruction and >512 bytes of NOP padding did not relocate backward");
+
+    const auto [entryFile, entrySize] = build({0xC3});
+    requireFailure([&] { (void)rosetta->Convert(entryFile, {segmentHeader(entrySize)}); },
+        "A short wide store after RET and >512 bytes of NOP padding must treat the store as a potential entry");
+
+    const auto [rewrittenMonitorxFile, rewrittenMonitorxSize] = build({0xC3, 0x0F, 0x01, 0xFA});
+    requireFailure([&] { (void)rosetta->Convert(rewrittenMonitorxFile, {segmentHeader(rewrittenMonitorxSize)}); },
+        "A short wide store after RET, MONITORX rewritten to NOP, and >512 bytes of NOP padding must treat the store as a potential entry");
+
+    const auto [multiNopEntryFile, multiNopEntrySize] = build({0xC3, 0x2E, 0x2E, 0x2E, 0x2E, 0x2E, 0x0F, 0x01, 0xFA});
+    requireFailure([&] { (void)rosetta->Convert(multiNopEntryFile, {segmentHeader(multiNopEntrySize)}); },
+        "A short wide store after RET, 8-byte MONITORX rewritten to multi-NOP padding, and >512 bytes of NOP padding must treat the store as a potential entry");
+
+    const auto [multiNopNonEntryFile, multiNopNonEntrySize] = build({0x31, 0xC0, 0x2E, 0x2E, 0x2E, 0x2E, 0x2E, 0x0F, 0x01, 0xFA});
+    const auto multiNopNonEntry = rosetta->Convert(multiNopNonEntryFile, {segmentHeader(multiNopNonEntrySize)});
+    require(multiNopNonEntry.Trampolines.size() == 1 && multiNopNonEntry.Trampolines[0].Offset == 0x200 + 10 + 639 && multiNopNonEntry.Trampolines[0].Length == 5,
+        "A short wide store after XOR, 8-byte MONITORX rewritten to multi-NOP padding, and >512 bytes of NOP padding did not relocate backward");
+
+    const auto buildRaw = [](const Bytes& text) {
+        Bytes file(0x300 + text.size(), 0xCC);
+        std::copy(text.begin(), text.end(), file.begin() + 0x200);
+        return std::pair{std::move(file), text.size()};
+    };
+    const auto [contiguousFile, contiguousSize] = buildRaw({0x31, 0xC0, 0x90, 0xC5, 0xFC, 0x11, 0x07, 0xEB, 0xFE});
+    const auto contiguous = rosetta->Convert(contiguousFile, {segmentHeader(contiguousSize)});
+    require(contiguous.Trampolines.size() == 1 && contiguous.Trampolines[0].Offset == 0x202 && contiguous.Trampolines[0].Length == 5,
+        "A short wide store after contiguous XOR and NOP did not relocate backward");
+
+    const auto [dataGapFile, dataGapSize] = buildRaw({0x31, 0xC0, 0x00, 0x90, 0xC5, 0xFC, 0x11, 0x07, 0xEB, 0xFE});
+    requireFailure([&] { (void)rosetta->Convert(dataGapFile, {segmentHeader(dataGapSize)}, {{0x1002, 0x1003}}); },
+        "A short wide store after XOR, a marked data gap, and NOP must treat the store as a potential entry");
+
+    const auto [liveDataGapFile, liveDataGapSize] = buildRaw({0x0F, 0x01, 0xFA, 0x31, 0xC0, 0x00, 0x90, 0xC5, 0xFC, 0x11, 0x07, 0xEB, 0xFE});
+    requireFailure([&] { (void)rosetta->Convert(liveDataGapFile, {segmentHeader(liveDataGapSize)}, {{0x1005, 0x1006}}); },
+        "A short wide store after MONITORX, XOR, a marked data gap, and NOP must stop the live predecessor walk at the data gap");
+
+    const auto [unwindGapFile, unwindGapSize] = build({0x0F, 0x01, 0xFA, 0x31, 0xC0, 0xB8});
+    requireFailure([&] { (void)rosetta->Convert(unwindGapFile, {segmentHeader(unwindGapSize)}, {}, {{0x1000, 0x1005}, {0x1006, 0x1000 + unwindGapSize}}); },
+        "A short wide store after MONITORX, XOR, a gap instruction cut by an unwind range boundary, and >512 NOPs must stop the live predecessor walk at the gap");
+
+    const auto [unwindDecodeGapFile, unwindDecodeGapSize] = build({
+        0x0F, 0x01, 0xFA, 0x31, 0xC0,
+        0x48, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x2E, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00
+    });
+    requireFailure([&] { (void)rosetta->Convert(unwindDecodeGapFile, {segmentHeader(unwindDecodeGapSize)}, {}, {{0x1000, 0x1005}, {0x1015, 0x1000 + unwindDecodeGapSize}}); },
+        "A short wide store after MONITORX, XOR, an undecodable inter-function gap outside unwind ranges, and >512 NOPs must stop the live predecessor walk at the gap");
+
+    const auto matcher = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::Rosetta);
+    const Bytes rexBeforeVex2 = {0x48, 0xC5, 0xFC, 0x11, 0x07};
+    const Bytes rexBeforeVex3 = {0x48, 0xC4, 0xE2, 0x70, 0xF2, 0xC1};
+    require(!matcher->Match(rexBeforeVex2.data(), rexBeforeVex2.size()).has_value(), "REX before 2-byte VEX must not match");
+    require(!matcher->Match(rexBeforeVex3.data(), rexBeforeVex3.size()).has_value(), "REX before 3-byte VEX must not match");
+}
+
+void converterShortNonWindowTrampoline() {
+    const auto build = [](const Bytes& text) {
+        Bytes file(0x300 + text.size(), 0xCC);
+        std::copy(text.begin(), text.end(), file.begin() + 0x200);
+        return std::pair{std::move(file), text.size()};
+    };
+    const auto intel = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Intel);
+    const auto [rdpruFile, rdpruSize] = build({0x0F, 0x01, 0xFD, 0x90, 0x90, 0xC3});
+    const auto rdpru = intel->Convert(rdpruFile, {segmentHeader(rdpruSize)});
+    const Bytes expectedRdpru = {0x0F, 0x01, 0xFD, 0x90, 0x90};
+    require(rdpru.Trampolines.size() == 1 && rdpru.Trampolines[0].Offset == 0x200 && rdpru.Trampolines[0].Length == 5 && rdpru.Trampolines[0].OriginalBytes == expectedRdpru,
+        "Standalone 3-byte RDPRU short trampoline without a RelocatableWindow site was not lowered");
+    require(rdpru.Reports.size() == 1 && rdpru.Reports[0].InstructionName == "RDPRU" && rdpru.Reports[0].Lowering == Codegen::Amd64OnlyLowering::Trampoline,
+        "Standalone RDPRU report was recorded incorrectly");
+
+    const auto [extrqFile, extrqSize] = build({0x66, 0x0F, 0x79, 0xCA, 0x90, 0xC3});
+    const auto extrq = intel->Convert(extrqFile, {segmentHeader(extrqSize)});
+    const Bytes expectedExtrq = {0x66, 0x0F, 0x79, 0xCA, 0x90};
+    require(extrq.Trampolines.size() == 1 && extrq.Trampolines[0].Offset == 0x200 && extrq.Trampolines[0].Length == 5 && extrq.Trampolines[0].OriginalBytes == expectedExtrq,
+        "Standalone 4-byte EXTRQ short trampoline without a RelocatableWindow site was not lowered");
+
+    const auto flushOnly = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::FlushOnly);
+    const auto [flushFile, flushSize] = build({0x06, 0x0F, 0xAE, 0x38, 0xC3});
+    const auto flushed = flushOnly->Convert(flushFile, {segmentHeader(flushSize)});
+    require(flushed.ReplacedCount == 1 && flushed.Reports.size() == 1 && flushed.Reports[0].InstructionName == "CLFLUSH",
+        "FlushOnly tolerant scan did not skip undecodable bytes before CLFLUSH");
+}
+
 constexpr std::array<std::uint8_t, 8> kWideStoreScaffoldHead{0x48, 0x8D, 0x64, 0x24, 0x80, 0x9C, 0x50, 0x51};
 constexpr std::array<std::uint8_t, 11> kWideStoreScaffoldTail{0x59, 0x58, 0x9D, 0x48, 0x8D, 0xA4, 0x24, 0x80, 0x00, 0x00, 0x00};
 
@@ -3271,6 +3431,7 @@ int main() {
         converterMonitorWait();
         converterInPlaceFollower();
         converterClzero();
+        converterShortSiteNeighbours();
         rosettaSubstitutions();
         rosettaHostFeatureReporting();
         xsaveoptExecution();
@@ -3315,6 +3476,8 @@ int main() {
         scannerZeroTail();
         scannerUnwindRanges();
         converterUnwindRanges();
+        converterLongPaddingWindowBoundary();
+        converterShortNonWindowTrampoline();
         std::cout << "AMD64-only converter tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

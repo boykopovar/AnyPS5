@@ -280,18 +280,20 @@ int APS5_VABI sceSdecGetFrameSwHevc(void* handle) {
 void APS5_VABI sceSdecGetVersionSwHevc(std::uint32_t* version) {
     if (version == nullptr) return;
     const std::uint32_t value = 0x13590001u;
-    GuestCopyOut_nid_no_patch(version, &value, sizeof(value));
+    if (!GuestCopyOut_nid_no_patch(version, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceSdecQueryMemorySwHevc(const SdecHevcConfig* config, const SdecRecord* record, std::int32_t mode, SdecMemory* memory, std::uint32_t* dpbFrames, std::uint8_t* tooBig) {
     if (mode == 0 || config == nullptr || record == nullptr || memory == nullptr || dpbFrames == nullptr) return SCE_SDEC_SW_HEVC_UNSUPPORTED_PARAM;
     SdecHevcConfig localConfig{};
     SdecRecord localRecord{};
-    if (!GuestCopyIn_nid_no_patch(&localConfig, config, sizeof(localConfig)) || !GuestCopyIn_nid_no_patch(&localRecord, record, sizeof(localRecord))) return SCE_SDEC_SW_HEVC_UNSUPPORTED_PARAM;
+    const bool readable = GuestCopyIn_nid_no_patch(&localConfig, config, sizeof(localConfig)) &&
+        GuestCopyIn_nid_no_patch(&localRecord, record, sizeof(localRecord));
+    if (!readable) GuestFault_nid_no_patch(__func__);
     if (!ValidRawDepths(localConfig)) return SCE_SDEC_SW_HEVC_UNSUPPORTED_PARAM;
     const LevelLimits limits = LevelLimitsFor(localConfig.levelIdc);
     const std::uint32_t frames = DpbFramesHevc(localConfig, limits);
-    if (!GuestCopyOut_nid_no_patch(dpbFrames, &frames, sizeof(frames))) return SCE_SDEC_SW_HEVC_UNSUPPORTED_PARAM;
+    if (!GuestCopyOut_nid_no_patch(dpbFrames, &frames, sizeof(frames))) GuestFault_nid_no_patch(__func__);
     if (localRecord.unknown8 > MaxInstances) return SCE_SDEC_SW_HEVC_UNSUPPORTED_PARAM;
     if (localConfig.magic != 1 || localConfig.widthInMbs == 0 || localConfig.heightInMbs == 0 ||
         (localConfig.extraWidthPixels != 0 && localConfig.extraWidthPixels != 8) ||
@@ -301,13 +303,14 @@ int APS5_VABI sceSdecQueryMemorySwHevc(const SdecHevcConfig* config, const SdecR
     if (localConfig.widthInMbs > 0 && localConfig.heightInMbs > 0 && CappedPictureArea(localConfig, limits.maxLumaPs) > limits.maxLumaPs) {
         if (tooBig != nullptr) {
             const std::uint8_t one = 1;
-            GuestCopyOut_nid_no_patch(tooBig, &one, sizeof(one));
+            if (!GuestCopyOut_nid_no_patch(tooBig, &one, sizeof(one))) GuestFault_nid_no_patch(__func__);
         }
         return SCE_SDEC_SW_HEVC_UNSUPPORTED_PARAM;
     }
     SdecMemory result{};
     if (!ComputeQuerySizesHevc(localConfig, localRecord, limits, frames, &result)) return SCE_SDEC_SW_HEVC_UNSUPPORTED_PARAM;
-    return GuestCopyOut_nid_no_patch(memory, &result, sizeof(result)) ? 0 : SCE_SDEC_SW_HEVC_UNSUPPORTED_PARAM;
+    if (!GuestCopyOut_nid_no_patch(memory, &result, sizeof(result))) GuestFault_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceSdecResetSwHevc(void* handle) {

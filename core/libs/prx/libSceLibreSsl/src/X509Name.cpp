@@ -78,6 +78,10 @@ void* APS5_VABI X509_NAME_ENTRY_get_data_nid_postfix(const LibreSslX509NameEntry
     return CopyGuestInPreservingErrno(entry, __func__).value;
 }
 
+int LibreSslX509NameIndex_nid_no_patch(const LibreSslX509Name* name, const LibreSslAsn1Object* object, int lastpos, const char* function) {
+    return IndexOf(name, *object, lastpos, function);
+}
+
 int APS5_VABI X509_NAME_get_index_by_NID_nid_postfix(const LibreSslX509Name* name, int nid, int lastpos) {
     const LibreSslAsn1Object* object = LibreSslObjectByNid_nid_no_patch(nid);
     if (!object) return -2;

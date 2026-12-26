@@ -146,6 +146,20 @@ void TestPriorityCeilingBounds() {
     Require(scePthreadMutexSetprioceiling(&mutex, 700, &oldCeiling) == 0 && oldCeiling == 600);
     Require(scePthreadMutexGetprioceiling(&mutex, &ceilingOut) == 0 && ceilingOut == 700);
 
+    const int rejectedCeilings[] = {-1, 0, 1, 255, 900, 999, 1000};
+    for (int rejected : rejectedCeilings) {
+        oldCeiling = -1234;
+        Require(pthread_mutex_setprioceiling_nid_postfix(&mutex, rejected, &oldCeiling) == PosixEinval && oldCeiling == -1234);
+        Require(scePthreadMutexSetprioceiling(&mutex, rejected, &oldCeiling) == SceEinval && oldCeiling == -1234);
+        Require(scePthreadMutexGetprioceiling(&mutex, &ceilingOut) == 0 && ceilingOut == 700);
+    }
+    Require(pthread_mutex_setprioceiling_nid_postfix(&mutex, 768, &oldCeiling) == 0 && oldCeiling == 700);
+    Require(scePthreadMutexGetprioceiling(&mutex, &ceilingOut) == 0 && ceilingOut == 768);
+    Require(pthread_mutex_setprioceiling_nid_postfix(&mutex, 769, &oldCeiling) == 0 && oldCeiling == 768);
+    Require(scePthreadMutexSetprioceiling(&mutex, 800, &oldCeiling) == 0 && oldCeiling == 769);
+    Require(scePthreadMutexGetprioceiling(&mutex, &ceilingOut) == 0 && ceilingOut == 800);
+    Require(scePthreadMutexSetprioceiling(&mutex, 256, &oldCeiling) == 0 && oldCeiling == 800);
+
     Require(pthread_mutex_destroy_nid_postfix(&mutex) == 0);
 
     Require(pthread_mutex_getprioceiling_nid_postfix(&mutex, &ceilingOut) == PosixEinval);

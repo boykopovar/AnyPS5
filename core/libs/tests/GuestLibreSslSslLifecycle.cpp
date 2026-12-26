@@ -770,6 +770,22 @@ void TestSetBio() {
     SSL_CTX_free_nid_postfix(ctx);
 }
 
+void TestNewSocketBioDescriptor() {
+    LibreSslCtx* ctx = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+    LibreSslSsl* ssl = SSL_new_nid_postfix(ctx);
+    auto* bio = BIO_new_socket_nid_postfix(9, 0);
+    Require(bio != nullptr && IsLive(bio) && bio->method != nullptr && bio->method->type == BioTypeSocket);
+    SSL_set_bio_nid_postfix(ssl, bio, bio);
+    RequireBios(ssl, bio, bio);
+    Require(SSL_get_fd_nid_postfix(ssl) == 9);
+    int fd = 11;
+    Require(BIO_ctrl_nid_postfix(bio, 104, 0, &fd) == 1);
+    Require(SSL_get_fd_nid_postfix(ssl) == 11);
+    SSL_free_nid_postfix(ssl);
+    Require(!IsLive(bio));
+    SSL_CTX_free_nid_postfix(ctx);
+}
+
 }
 
 int main() {
@@ -789,6 +805,7 @@ int main() {
     Run(TestInheritedLists);
     Run(TestDescriptors);
     Run(TestSetBio);
+    Run(TestNewSocketBioDescriptor);
     Require(live.empty());
     std::puts("libSceLibreSsl SSL lifecycle tests passed");
     return 0;

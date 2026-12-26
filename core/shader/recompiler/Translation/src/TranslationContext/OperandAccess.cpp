@@ -171,12 +171,19 @@ IrF32 TranslationContext::flushTinyProduct(IrValue* lhs, IrValue* rhs, IrValue* 
         return &ir.LogicalAnd(*tiny, ir.IEqual(ir.BitwiseAnd(ir.BitCastU32(*addend), ir.Constant(0x7fffffffu)), ir.Constant(0u)));
     };
     if (afterRounding && roundMode == 0u) {
-        IrValue& scaled = ir.BitwiseAnd(ir.BitCastU32(ir.Emit(IrOpcode::FPMul32, IrType::F32, {&ir.Emit(IrOpcode::FPMul32, IrType::F32, {lhs, &ir.ConstantF32(0x1p64f)}), rhs})), ir.Constant(0x7fffffffu));
+        IrValue& scaledLhs = ir.Emit(IrOpcode::FPMul32, IrType::F32, {lhs, &ir.ConstantF32(0x1p64f)});
+        IrValue& scaled = ir.BitwiseAnd(ir.BitCastU32(ir.Emit(IrOpcode::FPMul32, IrType::F32, {&scaledLhs, rhs})), ir.Constant(0x7fffffffu));
         IrValue* tiny = zeroAddend(&ir.ULessThan(ir.ISub(scaled, ir.Constant(1u)), ir.Constant(0x207fffffu)));
-        IrValue* smallestNormal = zeroAddend(&ir.IEqual(scaled, ir.Constant(0x20800000u)));
         IrValue& sign = ir.BitwiseAnd(ir.BitwiseXor(lhsBits, rhsBits), ir.Constant(0x80000000u));
+        IrValue* boundaryBits = &ir.BitwiseOr(sign, ir.Constant(0x00800000u));
+        IrValue* boundary = &ir.IEqual(scaled, ir.Constant(0x20800000u));
+        if (addend != nullptr) {
+            IrValue& scaledSum = ir.BitCastU32(ir.Emit(IrOpcode::FPFma32, IrType::F32, {&scaledLhs, rhs, &ir.Emit(IrOpcode::FPMul32, IrType::F32, {addend, &ir.ConstantF32(0x1p64f)})}));
+            boundaryBits = &ir.BitwiseOr(ir.BitwiseAnd(scaledSum, ir.Constant(0x80000000u)), ir.Constant(0x00800000u));
+            boundary = &ir.IEqual(ir.BitwiseAnd(scaledSum, ir.Constant(0x7fffffffu)), ir.Constant(0x20800000u));
+        }
         IrValue& flushed = ir.Emit(IrOpcode::SelectF32, IrType::F32, {tiny, &ir.BitCastF32(sign), product});
-        return IrF32(ir.Emit(IrOpcode::SelectF32, IrType::F32, {smallestNormal, &ir.BitCastF32(ir.BitwiseOr(sign, ir.Constant(0x00800000u))), &flushed}));
+        return IrF32(ir.Emit(IrOpcode::SelectF32, IrType::F32, {boundary, &ir.BitCastF32(*boundaryBits), &flushed}));
     }
     const auto exponent = [&](IrValue& bits) -> IrValue& { return ir.Emit(IrOpcode::BitFieldUExtract, IrType::U32, {&bits, &ir.Constant(23u), &ir.Constant(8u)}); };
     const auto significand = [&](IrValue& bits) -> IrValue& { return ir.BitwiseOr(ir.BitwiseAnd(bits, ir.Constant(0x007fffffu)), ir.Constant(0x00800000u)); };
@@ -494,7 +501,7 @@ IrValue& TranslationContext::f32OverflowBits(IrValue& sign) {
     return ir.BitwiseOr(sign, ir.Constant(roundMode == 3u ? 0x7f7fffffu : 0x7f800000u));
 }
 
-IrF32 TranslationContext::scaleF32Result(std::uint32_t omod, IrF32 value) {
+IrF32 TranslationContext::scaleF32Result(std::uint32_t omod, IrF32 value, bool followsRoundMode) {
     IrValue& bits = ir.BitCastU32(value.Value());
     IrValue& magnitude = ir.BitwiseAnd(bits, ir.Constant(0x7fffffffu));
     IrValue& sign = ir.BitwiseAnd(bits, ir.Constant(0x80000000u));
@@ -503,7 +510,7 @@ IrF32 TranslationContext::scaleF32Result(std::uint32_t omod, IrF32 value) {
         result = &ir.Select(ir.ULessThan(magnitude, ir.Constant(0x01000000u)), sign, ir.ISub(bits, ir.Constant(0x00800000u)));
     } else {
         const std::uint32_t exponentStep = omod == 1u ? 0x00800000u : 0x01000000u;
-        result = &ir.Select(ir.ULessThan(magnitude, ir.Constant(0x7f800000u - exponentStep)), ir.IAdd(bits, ir.Constant(exponentStep)), f32OverflowBits(sign));
+        result = &ir.Select(ir.ULessThan(magnitude, ir.Constant(0x7f800000u - exponentStep)), ir.IAdd(bits, ir.Constant(exponentStep)), followsRoundMode ? f32OverflowBits(sign) : ir.BitwiseOr(sign, ir.Constant(0x7f800000u)));
     }
     result = &ir.Select(ir.ULessThan(magnitude, ir.Constant(0x00800000u)), ir.Constant(0u), *result);
     result = &ir.Select(ir.UGreaterThan(magnitude, ir.Constant(0x7f7fffffu)), bits, *result);
@@ -512,7 +519,7 @@ IrF32 TranslationContext::scaleF32Result(std::uint32_t omod, IrF32 value) {
 
 IrF32 TranslationContext::applyF32ResultModifiers(const RdnaOperand& operand, IrF32 value) {
     if (operand.omod != 0u && outputModifierApplies(4u)) {
-        value = scaleF32Result(operand.omod, value);
+        value = scaleF32Result(operand.omod, value, true);
     }
     if (operand.clamp) {
         const IrF32 saturated(ir.Emit(IrOpcode::FPSaturate32, IrType::F32, {&value.Value()}));

@@ -1,9 +1,11 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/PkeyMethod.hpp"
 #include "prx/libSceLibreSsl3/include/PkeyState.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
+#include <cstddef>
 #include <stdexcept>
 #include <string>
 
@@ -44,6 +46,18 @@ int Asn1BaseType(int type) {
     default:
         return 0;
     }
+}
+
+const void* AssignedMethod(int baseType, const void* data) {
+    if (baseType == RsaType || baseType == RsaPssType) {
+        const void* rsaMethod = nullptr;
+        const int savedErrno = errno;
+        const bool readable = GuestCopyIn_nid_no_patch(&rsaMethod,
+            static_cast<const unsigned char*>(data) + offsetof(LibreSsl3Rsa, method), sizeof(rsaMethod));
+        errno = savedErrno;
+        if (!readable || rsaMethod) return nullptr;
+    }
+    return FindNativePkeyAsn1Method_nid_no_patch(baseType);
 }
 
 LibreSsl3EvpPkey ReadKey_nid_no_patch(const LibreSsl3EvpPkey* key, const char* function) {
@@ -139,9 +153,10 @@ int APS5_VABI EVP_PKEY_assign_nid_postfix(LibreSsl3EvpPkey* key, int type, void*
     LibreSsl3EvpPkey value{};
     if (!PrepareAssign_nid_no_patch(key, data, baseType, value, __func__))
         return 0;
-    if (baseType != RsaType && baseType != RsaPssType && baseType != EcType && baseType != CmacType)
-        NotImplemented_nid_no_patch("EVP_PKEY_assign of a key type other than RSA, RSA-PSS, EC and CMAC");
+    if (baseType != RsaType && baseType != RsaPssType && baseType != EcType && baseType != CmacType && baseType != 855)
+        NotImplemented_nid_no_patch("EVP_PKEY_assign of a key type other than RSA, RSA-PSS, EC, CMAC and HMAC");
     value.type = baseType;
+    value.method = AssignedMethod(baseType, data);
     value.key = data;
     WriteKey_nid_no_patch(key, value, __func__);
     return 1;

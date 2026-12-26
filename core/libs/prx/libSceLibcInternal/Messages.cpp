@@ -1,14 +1,46 @@
 #include "prx/libSceLibcInternal/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "SceTypes.hpp"
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
 
 namespace {
+
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() { errno = saved; }
+};
+
+struct GuestWriteScope {
+    ErrnoGuard savedErrno;
+    GuestArena::HostWrite write;
+    bool ok = false;
+
+    GuestWriteScope(void* address, std::size_t size) : write(address, size) {
+        ok = address != nullptr && write.Open() && GuestWritable_nid_no_patch(address, size);
+    }
+};
+
+template<typename T>
+bool CopyIn(const void* source, T& out) {
+    if (source == nullptr) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, sizeof(T));
+    return GuestReadable_nid_no_patch(source, sizeof(T)) && GuestCopyIn_nid_no_patch(&out, source, sizeof(T));
+}
+
+template<typename T>
+bool CopyOut(void* destination, const T& value) {
+    const GuestWriteScope scope(destination, sizeof(T));
+    return scope.ok && GuestCopyOut_nid_no_patch(destination, &value, sizeof(T));
+}
 
 void APS5_VABI DestroyWideMessages_nid_no_patch(GuestLocale::Facet*) {}
 
@@ -67,17 +99,35 @@ void ConstructFrom(void* self, const GuestLocale::LocinfoStorage* locinfo, const
 }
 
 std::size_t Getcat(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale, const GuestLocale::FacetVtable* vtable, const char* function) {
-    if (facet != nullptr && *facet == nullptr) {
-        if (locale == nullptr || *locale == nullptr) throw std::invalid_argument(std::string(function) + ": null locale");
-        struct FacetGuard {
-            void* pointer;
-            ~FacetGuard() {
-                if (pointer != nullptr) _ZdlPv_nid_postfix(pointer);
-            }
-        } guard{_Znwm_nid_postfix(sizeof(GuestLocale::Facet))};
-        ConstructNamed(guard.pointer, (*locale)->name, vtable, 0, function);
-        *facet = static_cast<GuestLocale::Facet*>(guard.pointer);
-        guard.pointer = nullptr;
+    if (facet != nullptr) {
+        GuestLocale::Facet* existing = nullptr;
+        if (!CopyIn(facet, existing)) throw std::invalid_argument(std::string(function) + ": unreadable facet pointer");
+        if (existing == nullptr) {
+            if (locale == nullptr) throw std::invalid_argument(std::string(function) + ": null locale");
+            const GuestLocale::Implementation* implementation = nullptr;
+            if (!CopyIn(locale, implementation)) throw std::invalid_argument(std::string(function) + ": unreadable locale pointer");
+            if (implementation == nullptr) throw std::invalid_argument(std::string(function) + ": null locale");
+            const char* name = "";
+            if (!CopyIn(&implementation->name, name)) throw std::invalid_argument(std::string(function) + ": unreadable locale name");
+            if (name == nullptr) name = "";
+            const GuestWriteScope facetWrite(facet, sizeof(*facet));
+            if (!facetWrite.ok) throw std::invalid_argument(std::string(function) + ": unwritable facet pointer");
+            struct FacetGuard {
+                void* pointer;
+                ~FacetGuard() noexcept {
+                    if (pointer != nullptr) {
+                        try {
+                            _ZdlPv_nid_postfix(pointer);
+                        } catch (...) {
+                        }
+                    }
+                }
+            } guard{_Znwm_nid_postfix(sizeof(GuestLocale::Facet))};
+            ConstructNamed(guard.pointer, name, vtable, 0, function);
+            auto* object = static_cast<GuestLocale::Facet*>(guard.pointer);
+            if (!CopyOut(facet, object)) throw std::invalid_argument(std::string(function) + ": unwritable facet pointer");
+            guard.pointer = nullptr;
+        }
     }
     return 6;
 }

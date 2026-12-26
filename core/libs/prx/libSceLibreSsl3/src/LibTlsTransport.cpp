@@ -84,6 +84,7 @@ struct Session {
     bool closeNotifyQueued = false;
     bool failed = false;
     int hostError = 0;
+    std::size_t queuedWrite = 0;
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context random;
     mbedtls_ssl_config config;
@@ -162,7 +163,7 @@ struct Session {
 #else
         mbedtls_ssl_conf_max_tls_version(&config, MBEDTLS_SSL_VERSION_TLS1_2);
 #endif
-        if (!client) {
+        if (!client || (settings.cert && settings.certLength) || (settings.key && settings.keyLength)) {
             if (settings.cert && settings.certLength) {
                 const auto pem = NulTerminated(settings.cert, settings.certLength);
                 result = mbedtls_x509_crt_parse(&certificate, pem.data(), pem.size());
@@ -394,9 +395,6 @@ int TlsTransportConnect_nid_no_patch(TlsContext* context, int socket, const char
         TlsTransportSetError_nid_no_patch(context, "not a client context");
         return -1;
     }
-    if ((settings.cert && settings.certLength) || (settings.key && settings.keyLength)) {
-        throw std::runtime_error("tls_connect_socket: client certificates and keys are not implemented");
-    }
     if (settings.ciphers != nullptr) {
         throw std::runtime_error("tls_connect_socket: configured ciphers are not implemented");
     }
@@ -564,16 +562,30 @@ std::int64_t TlsTransportWrite_nid_no_patch(TlsContext* context, const void* buf
         const auto result = Handshake(context, *session);
         if (result != 0) return result;
     }
+    if (length < session->queuedWrite) {
+        TlsTransportSetError_nid_no_patch(context, "write failed: bad write retry");
+        return -1;
+    }
     if (length == 0) return 0;
-    const std::size_t chunk = std::min(length, TransferChunkSize);
+    if (session->queuedWrite && !session->pendingOutput) return static_cast<std::int64_t>(std::exchange(session->queuedWrite, 0));
+    const std::size_t chunk = session->queuedWrite ? session->queuedWrite : std::min(length, TransferChunkSize);
     std::vector<unsigned char> input(chunk);
     if (!GuestCopyIn_nid_no_patch(input.data(), buffer, chunk)) {
         TlsTransportSetError_nid_no_patch(context, "invalid write buffer");
         return -1;
     }
     session->hostError = 0;
-    const int result = mbedtls_ssl_write(&session->ssl, input.data(), chunk);
-    if (result >= 0) return result;
+    int result = 0;
+    if (session->pendingOutput && !session->queuedWrite) result = mbedtls_ssl_write(&session->ssl, input.data(), 0);
+    if (result == 0) {
+        result = mbedtls_ssl_write(&session->ssl, input.data(), chunk);
+        if (result == MBEDTLS_ERR_SSL_WANT_WRITE)
+            session->queuedWrite = std::min(chunk, static_cast<std::size_t>(mbedtls_ssl_get_max_out_record_payload(&session->ssl)));
+    }
+    if (result >= 0) {
+        session->queuedWrite = 0;
+        return result;
+    }
     const auto mapped = session->Map(result);
     if (mapped == WantPollIn || mapped == WantPollOut) return mapped;
     session->failed = true;
