@@ -616,6 +616,26 @@ void deadzoneShapesSticks() {
     require(rejected, "an out-of-range deadzone is rejected");
 }
 
+void saturationShapesControllerSticks() {
+    useConfig("leftsticksaturation = 80.5\nRightStickSaturation = 90\n");
+    const auto settings = Pad::LoadInputMapping().settings;
+    require(settings.leftStickSaturationPercent == 80.5 && settings.rightStickSaturationPercent == 90.0,
+            "left and right controller saturation are parsed independently");
+    require(rejects("LeftStickSaturation = 49.9\n"), "saturation below 50 is rejected");
+    require(rejects("RightStickSaturation = 100.1\n"), "saturation above 100 is rejected");
+    require(rejects("RightStickSaturation = nan\n"), "non-finite saturation is rejected");
+    require(Pad::StickWithDeadzone(3000, -3000, 20, settings.leftStickSaturationPercent) == std::array<std::uint8_t, 2>{128, 128},
+            "saturation preserves the neutral deadzone");
+    require(Pad::StickWithDeadzone(28000, 0, 20, settings.leftStickSaturationPercent) == std::array<std::uint8_t, 2>{255, 128},
+            "a worn stick reaches full positive deflection sooner");
+    require(Pad::StickWithDeadzone(-30000, 0, 0, settings.rightStickSaturationPercent) == std::array<std::uint8_t, 2>{0, 128},
+            "saturation works with negative travel and without an inner deadzone");
+    const auto fullRange = Pad::StickWithDeadzone(16000, 8000, 15);
+    const auto limitedRange = Pad::StickWithDeadzone(16000, 8000, 15, settings.leftStickSaturationPercent);
+    require(limitedRange[0] > fullRange[0] && limitedRange[1] > fullRange[1] && limitedRange[0] < 255,
+            "saturation smoothly increases diagonal deflection before clipping");
+}
+
 void snapshotSwap() {
     Pad::InputConfiguration first;
     first.settings.mouseSensitivity = 2.0;
@@ -652,7 +672,7 @@ bool sameBinding(const Pad::InputBinding& left, const Pad::InputBinding& right) 
 }
 
 bool sameConfiguration(const Pad::InputConfiguration& left, const Pad::InputConfiguration& right) {
-    if (left.controllerButtons != right.controllerButtons || left.controllerAxes != right.controllerAxes) return false;
+    if (left.controllerButtons != right.controllerButtons || left.controllerAxes != right.controllerAxes || left.controllerSlots != right.controllerSlots) return false;
     if (left.bindings.size() != right.bindings.size()) return false;
     for (std::size_t index = 0; index < left.bindings.size(); ++index) {
         if (!sameBinding(left.bindings[index], right.bindings[index])) return false;
@@ -791,6 +811,29 @@ void controllerAxisOverrides() {
     require(rejects("SDLAxis:lefttrigger = -L2\n"), "a trigger cannot be inverted");
 }
 
+void controllerSlotOverrides() {
+    auto configuration = defaultConfiguration();
+    std::string message;
+    require(applyText(configuration,
+        "SDLButton:a = Circle\nSDLButton:P1:a = None\nSDLButton:p2:a = Square\n"
+        "SDLAxis:righty = RightStickY\nSDLAxis:P2:righty = -RightStickY\nSDLAxis:P4:righty = None\n",
+        message), "controller slots accept independent axis and button overrides");
+    require(configuration.ControllerButton(0, SDL_CONTROLLER_BUTTON_A) == Pad::PadButton::None, "P1 disables the shared button");
+    require(configuration.ControllerButton(1, SDL_CONTROLLER_BUTTON_A) == Pad::PadButton::Square, "P2 gets its own button");
+    require(configuration.ControllerButton(2, SDL_CONTROLLER_BUTTON_A) == Pad::PadButton::Circle, "P3 inherits the shared button");
+    require(!configuration.ControllerButton(3, SDL_CONTROLLER_BUTTON_B), "an unmapped button retains the runtime default");
+    require(configuration.ControllerAxis(0, SDL_CONTROLLER_AXIS_RIGHTY) == Pad::ControllerAxisTarget{.stick = Pad::StickAxis::RightY},
+            "P1 inherits the shared axis");
+    require(configuration.ControllerAxis(1, SDL_CONTROLLER_AXIS_RIGHTY) == Pad::ControllerAxisTarget{.stick = Pad::StickAxis::RightY, .inverted = true},
+            "P2 gets the inverted axis");
+    require(configuration.ControllerAxis(3, SDL_CONTROLLER_AXIS_RIGHTY) == Pad::ControllerAxisTarget{}, "P4 disables the shared axis");
+    require(applyText(configuration, "SDLButton:P2:a = Triangle\n", message), "a title profile can replace a slot override");
+    require(configuration.ControllerButton(1, SDL_CONTROLLER_BUTTON_A) == Pad::PadButton::Triangle, "the replaced override is visible");
+    require(rejects("SDLButton:P0:a = Circle\n"), "slot zero is not a player");
+    require(rejects("SDLAxis:P5:righty = None\n"), "the fifth slot is rejected");
+    require(rejects("SDLButton:P2:a = Cross\nSDLButton:p2:A = Circle\n"), "duplicates in one slot are rejected");
+}
+
 void watchStampsAndDebounce() {
     useConfig("Cross = KEY:F\n");
     const auto first = Pad::InputMappingFileStamp("");
@@ -854,6 +897,7 @@ int main() try {
     nonAsciiPaths();
     deadzoneOffMatchesRawSticks();
     deadzoneShapesSticks();
+    saturationShapesControllerSticks();
     snapshotSwap();
     parserValidText();
     parserInvalidText();
@@ -863,6 +907,7 @@ int main() try {
     padChordParse();
     controllerButtonOverrides();
     controllerAxisOverrides();
+    controllerSlotOverrides();
     watchStampsAndDebounce();
     std::filesystem::remove_all(root);
     std::cout << "input mapping tests passed\n";
