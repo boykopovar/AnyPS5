@@ -18,6 +18,7 @@
 #endif
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -463,7 +464,12 @@ int main(int argc, char** argv) {
             continue;
         }
         if (constexpr std::string_view option = "--native-f32-unary="; arguments[i].starts_with(option)) {
-            g_nativeUnaryF32 = static_cast<std::uint32_t>(std::stoul(arguments[i].substr(option.size()), nullptr, 16)) & ShaderRecompiler::NativeUnaryF32::All;
+            const auto* const end = arguments[i].data() + arguments[i].size();
+            const auto parsed = std::from_chars(arguments[i].data() + option.size(), end, g_nativeUnaryF32, 16);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || (g_nativeUnaryF32 & ~ShaderRecompiler::NativeUnaryF32::All) != 0u) {
+                std::fprintf(stderr, "agc_shader_replay: --native-f32-unary takes a hexadecimal mask of the bits %x, not \"%s\"\n", ShaderRecompiler::NativeUnaryF32::All, arguments[i].c_str() + option.size());
+                return 2;
+            }
             continue;
         }
         if (arguments[i] == "--mem") {
