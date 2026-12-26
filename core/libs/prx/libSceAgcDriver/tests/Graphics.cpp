@@ -14814,6 +14814,14 @@ void unorm10_11_11TargetTests() {
     changed.context[0x31c] |= 0x40000u;
     const auto truncating = AgcDriver::Graphics::DecodeState(changed);
     Require(truncating.color.format == state.color.format && truncating.color.componentMapping == state.color.componentMapping && truncating.color.packing == ColorExportPacking::Unorm10_11_11Truncated, "a 10_11_11 unorm target with ROUND_MODE set did not decode as a truncating packed target");
+    const std::vector<ColorExportPacking> truncatedExports{ColorExportPacking::UnormTruncated8, ColorExportPacking::UnormTruncated16, ColorExportPacking::UnormTruncated10_10_10_2, ColorExportPacking::UnormTruncated5_6_5, ColorExportPacking::UnormTruncated5_5_5_1};
+    std::vector<ColorExportPacking> classified;
+    for (std::uint32_t value = 0; value <= static_cast<std::uint32_t>(ShaderRecompiler::LastColorExportPacking); ++value) {
+        if (ShaderRecompiler::TruncatesUnorm(static_cast<ColorExportPacking>(value))) classified.push_back(static_cast<ColorExportPacking>(value));
+    }
+    Require(classified == truncatedExports, "the packings whose exports the pixel shader truncates in place are not the last five in the order the shader compares them, or include a packed word");
+    Require(ColorExportPacking::Unorm4_4_4_4Truncated < ColorExportPacking::UnormTruncated8 && ColorExportPacking::Unorm10_11_11Truncated < ColorExportPacking::UnormTruncated8, "a truncating packed word comes after UnormTruncated8, from where on the shader truncates the export in place");
+    Require(AgcDriver::Graphics::ExportPackings(truncating)[0] == ColorExportPacking::Unorm10_11_11Truncated, "export 0 of a truncating 10_11_11 unorm target did not carry its packing");
 
     constexpr std::array<std::uint32_t, 3> code{0xf800180fu, 0x07060504u, 0xbf810000u};
     const auto request = packedExportRequest(queue, state, code);
