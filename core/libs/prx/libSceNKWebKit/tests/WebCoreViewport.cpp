@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cmath>
 #include <cstring>
@@ -554,6 +555,7 @@ static void TestSetViewportFeatureUnknownKeyAndWideStrings() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000);
     TestImplicit();
     TestViewportMeta();
     TestCssDeviceAdaptation();

@@ -1,6 +1,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -877,13 +878,15 @@ void TestGuestPointers() {
 }  // namespace
 
 int main() {
+    ProgramSdkVersion::Set(0x05000000);
+    TestDump();
+    ProgramSdkVersion::Set(0x09000000);
     TestConstructors();
     TestCreate();
     TestFloatGetters();
     TestIdentityAnd2D();
     TestApply();
     TestCloneAndEquality();
-    TestDump();
     TestRefCounting();
     TestBlendToIdentity();
     TestBlendFromOperation();

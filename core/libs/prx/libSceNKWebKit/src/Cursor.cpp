@@ -27,6 +27,8 @@
 
 #include "prx/libSceNKWebKit/include/CursorExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramFloatTypes.hpp"
+#include "prx/libSceNKWebKit/src/WebCoreLayoutUnit.hpp"
 
 #include <array>
 #include <atomic>
@@ -77,7 +79,8 @@ struct GuestImageHeader {
 static_assert(offsetof(GuestImageHeader, refCount) == 8, "guest Image m_refCount sits right after the vtable pointer");
 static_assert(sizeof(std::atomic<std::uint32_t>) == sizeof(std::uint32_t) && std::atomic<std::uint32_t>::is_always_lock_free);
 
-using ImageSizeFunction = WebCore::FloatSize (APS5_VABI*)(const void* self, ImageOrientation orientation);
+template<typename TSize>
+using ImageSizeFunction = TSize (APS5_VABI*)(const void* self, ImageOrientation orientation);
 using ImageHotSpotFunction = OptionalIntPoint (APS5_VABI*)(const void* self);
 
 const void* const* GuestImageVtable(const void* image, const char* caller) {
@@ -86,11 +89,12 @@ const void* const* GuestImageVtable(const void* image, const char* caller) {
     return vtable;
 }
 
-WebCore::FloatSize GuestImageSize(const void* image, const char* caller) {
+WebCore::FloatSize613 GuestImageSize(const void* image, const char* caller) {
     const void* const* vtable = GuestImageVtable(image, caller);
     const void* entry = vtable[ImageSizeSlot];
     if (!entry) throw std::invalid_argument(std::string(caller) + ": image size slot is null");
-    return reinterpret_cast<ImageSizeFunction>(const_cast<void*>(entry))(image, ImageOrientation{0});
+    if (WebCore::ProgramUsesFloats613()) return reinterpret_cast<ImageSizeFunction<WebCore::FloatSize613>>(const_cast<void*>(entry))(image, ImageOrientation{0});
+    return WebCore::ToFloats613(reinterpret_cast<ImageSizeFunction<WebCore::FloatSize>>(const_cast<void*>(entry))(image, ImageOrientation{0}));
 }
 
 OptionalIntPoint GuestImageHotSpot(const void* image, const char* caller) {
@@ -106,10 +110,10 @@ bool Contains(const WebCore::IntRect& rect, const WebCore::IntPoint& point) {
 }
 
 WebCore::IntPoint DetermineHotSpot(const void* image, const WebCore::IntPoint& specifiedHotSpot, const char* caller) {
-    const WebCore::FloatSize nullCheckSize = GuestImageSize(image, caller);
+    const WebCore::FloatSize613 nullCheckSize = GuestImageSize(image, caller);
     if (nullCheckSize.m_width <= 0.0f || nullCheckSize.m_height <= 0.0f) return {};
-    WebCore::IntRect imageRect;
-    _ZN7WebCore7IntRectC1ERKNS_9FloatRectE(&imageRect, WebCore::FloatRect{{}, GuestImageSize(image, caller)});
+    const WebCore::FloatSize613 imageSize = GuestImageSize(image, caller);
+    const WebCore::IntRect imageRect{{}, {WebCore::ClampToInteger(imageSize.m_width), WebCore::ClampToInteger(imageSize.m_height)}};
     if (Contains(imageRect, specifiedHotSpot)) return specifiedHotSpot;
     const OptionalIntPoint intrinsicHotSpot = GuestImageHotSpot(image, caller);
     if (intrinsicHotSpot.hasValue && Contains(imageRect, intrinsicHotSpot.value)) return intrinsicHotSpot.value;

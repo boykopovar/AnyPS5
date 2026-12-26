@@ -100,6 +100,8 @@
 #include "prx/libSceNKWebKit/include/WebCoreLayoutExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreTransformExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramFloatTypes.hpp"
+#include "prx/libSceNKWebKit/src/ProgramLength.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -625,8 +627,9 @@ void APS5_VABI _ZNK7WebCore27TranslateTransformOperation4dumpERN3WTF10TextStream
 
 bool APS5_VABI _ZNK7WebCore27TranslateTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(const WebCore::TranslateTransformOperation* self, WebCore::TransformationMatrix& transform, const WebCore::FloatSize& borderBoxSize) {
     CheckedConst(self, "apply");
-    const auto local = ReadGuestValue(self, __func__);
-    const auto box = ReadGuestValue(&borderBoxSize, __func__);
+    auto local = ReadGuestValue(self, __func__);
+    for (auto* length : {&local.m_x, &local.m_y, &local.m_z}) *length = WebCore::FromProgramLength(*length);
+    const auto box = WebCore::LoadProgramFloats(&borderBoxSize, __func__);
     WebCore::TransformationMatrix localTransform = ReadGuestValue(&transform, __func__);
     const WebCore::TransformationMatrix previousTransform = localTransform;
     RequireWritableGuestValue(&transform, __func__);

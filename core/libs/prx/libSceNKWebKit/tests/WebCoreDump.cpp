@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstddef>
 #include <cstdio>
@@ -555,9 +556,11 @@ void TestVisiblePositionDump() {
 }  // namespace
 
 int main() {
+    ProgramSdkVersion::Set(0);
+    TestEnums();
+    ProgramSdkVersion::Set(0x05000000);
     TestIntegerGeometry();
     TestFloatGeometry();
-    TestEnums();
     TestScrollAlignment();
     TestScrollingAndLayerEnums();
     TestLayoutValues();

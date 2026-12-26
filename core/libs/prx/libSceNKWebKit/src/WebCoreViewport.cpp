@@ -30,7 +30,8 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
-#include "prx/libSceNKWebKit/src/WebCoreTypes.hpp"
+#include "prx/libSceNKWebKit/src/ProgramFloatTypes.hpp"
+#include "prx/libSceNKWebKit/src/ProgramFormExport.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -99,7 +100,8 @@ float ResolveDeviceKeyword(float value, const FloatSize& deviceSize) {
     return value;
 }
 
-ViewportAttributes Resolve(const ViewportArguments& args, const FloatSize& initialViewportSize, const FloatSize& deviceSize, int defaultWidth) {
+template<typename TAttributes>
+TAttributes Resolve(const ViewportArguments& args, const FloatSize& initialViewportSize, const FloatSize& deviceSize, int defaultWidth) {
     float resultWidth = ResolveDeviceKeyword(args.width, deviceSize);
     float resultMaxWidth = args.maxWidth;
     float resultMinWidth = args.minWidth;
@@ -165,7 +167,7 @@ ViewportAttributes Resolve(const ViewportArguments& args, const FloatSize& initi
         resultMaxZoom = ClampScaleValue(resultMaxZoom);
     }
 
-    ViewportAttributes result{};
+    TAttributes result{};
 
     if (resultMinZoom == ViewportArguments::ValueAuto) {
         result.minimumScale = 0.25f;
@@ -219,9 +221,34 @@ ViewportAttributes Resolve(const ViewportArguments& args, const FloatSize& initi
     result.userScalable = args.userZoom;
     result.orientation = args.orientation;
     result.shrinkToFit = args.shrinkToFit;
-    result.viewportFit = args.viewportFit;
+    result.viewportFit = static_cast<decltype(result.viewportFit)>(args.viewportFit);
 
     return result;
+}
+
+template<typename TAttributes>
+TAttributes APS5_VABI ComputeViewportAttributes(
+    ViewportArguments args, int desktopWidth, int deviceWidth, int deviceHeight, float devicePixelRatio, IntSize visibleViewport) {
+    FloatSize initialViewportSize = ConvertToUserSpace(ToFloatSize(visibleViewport), devicePixelRatio);
+    FloatSize deviceSize = ConvertToUserSpace(FloatSize{static_cast<float>(deviceWidth), static_cast<float>(deviceHeight)}, devicePixelRatio);
+    return Resolve<TAttributes>(args, initialViewportSize, deviceSize, desktopWidth);
+}
+
+float MinimumScale(const ViewportAttributes& attributes) {
+    return ProgramUsesFloats613() ? reinterpret_cast<const ViewportAttributes613&>(attributes).minimumScale : attributes.minimumScale;
+}
+
+template<typename TAttributes>
+void RestrictMinimumScale(TAttributes& result, const FloatSize& viewportSize) {
+    result.minimumScale = std::max<float>(result.minimumScale,
+        std::max(viewportSize.m_width / result.layoutSize.m_width, viewportSize.m_height / result.layoutSize.m_height));
+}
+
+template<typename TAttributes>
+void RestrictScaleToInitialScale(TAttributes& result) {
+    if (!result.userScalable) {
+        result.maximumScale = result.minimumScale = result.initialScale;
+    }
 }
 
 using NKWebKit::WtfAbi::StringView;
@@ -382,32 +409,33 @@ ViewportFit ParseViewportFitValue(StringView key, StringView value, const Viewpo
 
 extern "C" {
 
-WebCore::ViewportAttributes APS5_VABI _ZN7WebCore25computeViewportAttributesENS_17ViewportArgumentsEiiifNS_7IntSizeE(
-    WebCore::ViewportArguments args, int desktopWidth, int deviceWidth, int deviceHeight, float devicePixelRatio, WebCore::IntSize visibleViewport) {
-    WebCore::FloatSize initialViewportSize = WebCore::ConvertToUserSpace(WebCore::ToFloatSize(visibleViewport), devicePixelRatio);
-    WebCore::FloatSize deviceSize = WebCore::ConvertToUserSpace(
-        WebCore::FloatSize{static_cast<float>(deviceWidth), static_cast<float>(deviceHeight)}, devicePixelRatio);
-    return WebCore::Resolve(args, initialViewportSize, deviceSize, desktopWidth);
+[[gnu::used]] const void* APS5_VABI ComputeViewportAttributes_nid_no_patch() {
+    return NKWebKit::WithProgramLayout<WebCore::ViewportAttributes610, WebCore::ViewportAttributes613, WebCore::ViewportAttributes>([]<typename TAttributes>(std::type_identity<TAttributes>) {
+        return reinterpret_cast<const void*>(WebCore::ComputeViewportAttributes<TAttributes>);
+    });
 }
+
+__asm__(".text\n.p2align 4\n" APS5_ASM_FUNCTION("_ZN7WebCore25computeViewportAttributesENS_17ViewportArgumentsEiiifNS_7IntSizeE")
+        NKWEBKIT_JUMP_TO_PROGRAM_FORM("ComputeViewportAttributes_nid_no_patch")
+        APS5_ASM_FUNCTION_END("_ZN7WebCore25computeViewportAttributesENS_17ViewportArgumentsEiiifNS_7IntSizeE"));
 
 float APS5_VABI _ZN7WebCore44computeMinimumScaleFactorForContentContainedERKNS_18ViewportAttributesERKNS_7IntSizeES5_(
     const WebCore::ViewportAttributes& result, const WebCore::IntSize& visibleViewport, const WebCore::IntSize& contentsSize) {
     WebCore::FloatSize viewportSize = WebCore::ToFloatSize(visibleViewport);
-    return std::max<float>(result.minimumScale,
+    return std::max<float>(WebCore::MinimumScale(result),
         std::max(viewportSize.m_width / static_cast<float>(contentsSize.m_width), viewportSize.m_height / static_cast<float>(contentsSize.m_height)));
 }
 
 void APS5_VABI _ZN7WebCore40restrictMinimumScaleFactorToViewportSizeERNS_18ViewportAttributesENS_7IntSizeEf(
     WebCore::ViewportAttributes& result, WebCore::IntSize visibleViewport, float devicePixelRatio) {
     WebCore::FloatSize viewportSize = WebCore::ConvertToUserSpace(WebCore::ToFloatSize(visibleViewport), devicePixelRatio);
-    result.minimumScale = std::max<float>(result.minimumScale,
-        std::max(viewportSize.m_width / result.layoutSize.m_width, viewportSize.m_height / result.layoutSize.m_height));
+    if (WebCore::ProgramUsesFloats613()) WebCore::RestrictMinimumScale(reinterpret_cast<WebCore::ViewportAttributes613&>(result), viewportSize);
+    else WebCore::RestrictMinimumScale(result, viewportSize);
 }
 
 void APS5_VABI _ZN7WebCore50restrictScaleFactorToInitialScaleIfNotUserScalableERNS_18ViewportAttributesE(WebCore::ViewportAttributes& result) {
-    if (!result.userScalable) {
-        result.maximumScale = result.minimumScale = result.initialScale;
-    }
+    if (WebCore::ProgramUsesFloats613()) WebCore::RestrictScaleToInitialScale(reinterpret_cast<WebCore::ViewportAttributes613&>(result));
+    else WebCore::RestrictScaleToInitialScale(result);
 }
 
 void APS5_VABI _ZN7WebCore18setViewportFeatureERNS_17ViewportArgumentsEN3WTF10StringViewES3_bRKNS2_8FunctionIFvNS_17ViewportErrorCodeERKNS2_6StringEEEE(

@@ -235,16 +235,25 @@ enum class ViewportFit : std::uint8_t {
     Cover
 };
 
-struct ViewportAttributes {
-    FloatSize layoutSize;
+enum class ViewportFit613 : std::int32_t {
+    Auto,
+    Contain,
+    Cover
+};
+
+template<typename TSize, typename TViewportFit>
+struct ViewportAttributesOf {
+    TSize layoutSize;
     float initialScale;
     float minimumScale;
     float maximumScale;
     float userScalable;
     float orientation;
     float shrinkToFit;
-    ViewportFit viewportFit;
+    TViewportFit viewportFit;
 };
+
+using ViewportAttributes = ViewportAttributesOf<FloatSize, ViewportFit>;
 
 struct ViewportArguments {
     enum Type : int {

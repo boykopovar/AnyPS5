@@ -29,19 +29,19 @@
  */
 
 #include "prx/libc/include/general/VabiMacros.hpp"
-#include "prx/libSceNKWebKit/include/WebCoreDumpExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreGeometryDumpExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/FloatDump.hpp"
 
 namespace {
 
 using NKWebKit::WtfAbi::TextStream;
 
-void DumpProperty(TextStream& stream, const char* name, const WebCore::FloatSize& value) {
+void DumpProperty(TextStream& stream, const char* name, const WebCore::FloatSize613& value) {
     _ZN3WTF10TextStream10startGroupEv(&stream);
     _ZN3WTF10TextStreamlsEPKc(&stream, name);
     _ZN3WTF10TextStreamlsEPKc(&stream, " ");
-    _ZN7WebCorelsERN3WTF10TextStreamERKNS_9FloatSizeE(stream, value);
+    WebCore::DumpFloatSize(stream, value);
     _ZN3WTF10TextStream8endGroupEv(&stream);
 }
 
@@ -49,8 +49,9 @@ void DumpProperty(TextStream& stream, const char* name, const WebCore::FloatSize
 
 extern "C" {
 
-TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_16FloatRoundedRectE(TextStream& stream, const WebCore::FloatRoundedRect& value) {
-    _ZN7WebCorelsERN3WTF10TextStreamERKNS_9FloatRectE(stream, value.m_rect);
+TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_16FloatRoundedRectE(TextStream& stream, const WebCore::FloatRoundedRect& guestValue) {
+    const auto value = WebCore::ReadProgramFloats(guestValue);
+    WebCore::DumpFloatRect(stream, value.m_rect);
     DumpProperty(stream, "top-left", value.m_radii.m_topLeft);
     DumpProperty(stream, "top-right", value.m_radii.m_topRight);
     DumpProperty(stream, "bottom-left", value.m_radii.m_bottomLeft);
