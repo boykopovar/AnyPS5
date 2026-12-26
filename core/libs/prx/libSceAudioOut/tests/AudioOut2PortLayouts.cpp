@@ -393,6 +393,19 @@ void TestMeasuredMainPortFormats() {
     Require(sceAudioOut2ContextDestroy(context) == 0);
 }
 
+void TestMeasuredMainPortSamplingFrequencies() {
+    const auto context = CreateContext();
+    for (const std::uint32_t samplingFreq : {44100u, 96000u, 0u, 1u}) {
+        AudioOut2PortParam params{};
+        params.data_format = 0x100;
+        params.sampling_freq = samplingFreq;
+        AudioOut2PortHandle port = 0;
+        Require(static_cast<std::uint32_t>(sceAudioOut2PortCreate(context, &params, &port)) == 0x8026800A);
+        Require(port == static_cast<AudioOut2PortHandle>(-1));
+    }
+    Require(sceAudioOut2ContextDestroy(context) == 0);
+}
+
 }
 
 int main() {
@@ -421,5 +434,6 @@ int main() {
     TestPadSpeakerFallbackMute();
     TestPadSpeakerFallbackInvalidStopsTheTitle();
     TestMeasuredMainPortFormats();
+    TestMeasuredMainPortSamplingFrequencies();
     return 0;
 }

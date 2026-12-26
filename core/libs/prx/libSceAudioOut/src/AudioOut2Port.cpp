@@ -38,6 +38,8 @@ static constexpr std::uint32_t FORMAT_CHANNELS_MASK = 0xFu;
 static constexpr std::uint32_t FORMAT_TYPE_MASK = 0x7Fu;
 static constexpr std::uint32_t FORMAT_FIELDS_MASK = 0xFFFu;
 static constexpr std::uint16_t PORT_TYPE_MAIN = 0;
+static constexpr std::uint32_t PORT_SAMPLING_FREQ = 48000;
+static constexpr int PORT_ERROR_SAMPLING_FREQ = static_cast<int>(0x8026800A);
 static constexpr int PORT_ERROR_FORMAT_FLAG_WITHOUT_8_CHANNELS = static_cast<int>(0x80268001);
 static constexpr int PORT_ERROR_UNSUPPORTED_FORMAT = static_cast<int>(0x8026800E);
 
@@ -313,6 +315,10 @@ int APS5_VABI sceAudioOut2PortCreate(AudioOut2ContextHandle ctx, const AudioOut2
         if (fold == nullptr || channels == 6 || sampleType > 1) {
             if (!writePort(static_cast<AudioOut2PortHandle>(-1))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
             return PORT_ERROR_UNSUPPORTED_FORMAT;
+        }
+        if (local.sampling_freq != PORT_SAMPLING_FREQ) {
+            if (!writePort(static_cast<AudioOut2PortHandle>(-1))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+            return PORT_ERROR_SAMPLING_FREQ;
         }
     }
     std::lock_guard lock(g_portsLock);
