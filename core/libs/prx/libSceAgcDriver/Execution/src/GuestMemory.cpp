@@ -865,7 +865,7 @@ struct PageStates {
 
     std::atomic<std::uint64_t> accessSerial{0};
 
-    void record(std::uintptr_t base, std::uintptr_t regionEnd, bool readable, bool writable, std::uint64_t generation, std::uint64_t access) {
+    void record(std::uintptr_t base, std::uintptr_t regionEnd, bool readable, bool writable, std::uint64_t generation, std::uint64_t access, std::uint64_t publication) {
         for (PageSpan* span : {&arena, &image, &window}) {
             if (span->size == 0 || regionEnd <= span->base || base >= span->base + span->size) continue;
             const std::uint8_t value = readable ? static_cast<std::uint8_t>(PageReadable | (writable ? PageWritable : 0u)) : PageInaccessible;
@@ -875,7 +875,10 @@ struct PageStates {
             if (span == &arena && GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(first, static_cast<std::size_t>(last - first))) continue;
 #endif
             span->store(first, last, value);
-            if (GuestAllocations::GuestAllocationsGeneration_nid_postfix() != generation || accessSerial.load(std::memory_order_acquire) != access) span->forget(first, static_cast<std::size_t>(last - first));
+            if (GuestAllocations::GuestAllocationsGeneration_nid_postfix() != generation || accessSerial.load(std::memory_order_acquire) != access ||
+                GuestWriteWatch::GuestWriteWatchPublicationGeneration_nid_postfix() != publication) {
+                span->forget(first, static_cast<std::size_t>(last - first));
+            }
         }
     }
 
@@ -954,6 +957,11 @@ void ForgetInaccessiblePages(std::uintptr_t address, std::size_t bytes) {
     Pages().forgetInaccessible(address, bytes);
 }
 
+void ForgetPublicationRange(std::uintptr_t address, std::size_t bytes) {
+    Pages().accessSerial.fetch_add(1, std::memory_order_acq_rel);
+    Pages().forget(address, bytes);
+}
+
 #ifdef __linux__
 int mainImageExtent(dl_phdr_info* info, std::size_t, void* data) {
     auto& span = *static_cast<PageSpan*>(data);
@@ -1008,7 +1016,10 @@ void PageStates::initialize() {
         const bool windowCached = window.allocate(true);
         GuestAllocations::GuestAllocationsSetInvalidator_nid_postfix(&invalidateAllocatedMemory);
         forgetTracked.store(true, std::memory_order_release);
-        if (arenaCached || imageCached || windowCached) GuestArena::GuestArenaSetAccessObserver_nid_postfix(&ForgetInaccessiblePages);
+        if (arenaCached || imageCached || windowCached) {
+            GuestWriteWatch::GuestWriteWatchSetPublicationInvalidator_nid_postfix(&ForgetPublicationRange);
+            GuestArena::GuestArenaSetAccessObserver_nid_postfix(&ForgetInaccessiblePages);
+        }
     });
     ready.store(true, std::memory_order_release);
 }
@@ -1149,6 +1160,7 @@ template <class Emit>
 bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
     auto& pages = Pages();
     pages.initialize();
+    const auto publication = GuestWriteWatch::GuestWriteWatchPublicationGeneration_nid_postfix();
     const auto end = address + bytes;
     auto cursor = address;
     while (cursor < end) {
@@ -1195,7 +1207,7 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
         const bool writable = readable && writableProtection(protection);
         const auto next = std::min(end, regionEnd);
         if ((memory.Protect & PAGE_GUARD) == 0 && !(memory.State == MEM_COMMIT && memory.Protect == PAGE_NOACCESS)) {
-            pages.record(base, regionEnd, readable, writable, generation, access);
+            pages.record(base, regionEnd, readable, writable, generation, access, publication);
         }
         if (!emit(PageRun{cursor, next, readable, writable})) return true;
         cursor = next;
@@ -1204,7 +1216,7 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
         const auto access = pages.accessSerial.load(std::memory_order_acquire);
         const auto recordRun = [&](std::uintptr_t next, bool readable, bool writable) {
             constexpr auto mask = static_cast<std::uintptr_t>(PageBytes - 1);
-            pages.record(cursor & ~mask, (next + mask) & ~mask, readable, writable, generation, access);
+            pages.record(cursor & ~mask, (next + mask) & ~mask, readable, writable, generation, access, publication);
         };
         if (const int fd = HostMapping::QueryFd(); fd >= 0) {
             procmap_query query{};
@@ -2712,6 +2724,12 @@ void SetObservationHookForTest(void (*hook)(int point)) {
     observationHook.store(hook, std::memory_order_release);
 }
 
+std::atomic<void (*)(std::uint64_t, std::size_t)> writeChangedIfHeldHook{nullptr};
+
+void SetWriteChangedIfHeldHookForTest(void (*hook)(std::uint64_t, std::size_t)) {
+    writeChangedIfHeldHook.store(hook, std::memory_order_release);
+}
+
 std::uint64_t WriteGeneration() {
     return Tracker().generation.load(std::memory_order_acquire);
 }
@@ -3852,10 +3870,28 @@ std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std:
     });
 }
 
-static void copyOwnBytes(std::uint64_t address, std::span<const std::byte> source) {
+static bool writeOwnBytesAlias(std::uint64_t address, std::span<const std::byte> source) {
 #ifndef _WIN32
-    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix() && GuestArena::GuestArenaWriteSharedBacking_nid_no_patch(address, source.data(), source.size())) return;
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix() && GuestArena::GuestArenaWriteSharedBacking_nid_no_patch(address, source.data(), source.size())) return true;
 #endif
+    static_cast<void>(address);
+    static_cast<void>(source);
+    return false;
+}
+
+struct PublicationWrite {
+    bool written = false;
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
+};
+
+static void MarkPublicationWrite(void* context, std::uintptr_t begin, std::uintptr_t end) {
+    auto& state = *static_cast<PublicationWrite*>(context);
+    state.written = true;
+    state.runs.emplace_back(begin, end);
+}
+
+static void copyOwnBytes(std::uint64_t address, std::span<const std::byte> source) {
+    if (writeOwnBytesAlias(address, source)) return;
     std::memcpy(reinterpret_cast<void*>(address), source.data(), source.size());
 }
 
@@ -4147,6 +4183,14 @@ bool CpuWroteSince(std::uint64_t address, std::size_t bytes, std::uint64_t gener
     if (generation == 0 || bytes == 0 || CollectWritesUncached(address, bytes) == 0) return false;
     auto& tracker = Tracker();
     const auto lock = lockTracker(tracker);
+    return tracker.watched && tracker.covers(address, bytes) && !tracker.cpuUnchanged(address, bytes, generation);
+}
+
+bool CpuWroteSinceLastCollect(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+    if (generation == 0u || bytes == 0u || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
     return tracker.watched && tracker.covers(address, bytes) && !tracker.cpuUnchanged(address, bytes, generation);
 }
 
@@ -5670,23 +5714,80 @@ std::size_t WriteChangedIfHeld(std::uint64_t address, std::span<const std::byte>
     }
     const ReadSiteScope site(ReadSite::Store);
     FlushGpuWrites(address, current.size());
+#if defined(__linux__)
+    if (std::memcmp(current.data(), original.data(), current.size()) == 0) {
+        if (ProofBreaksCounted()) proofBreakCounters().unchangedWriteBacks.Add();
+        return 0;
+    }
+#endif
     const TimedAccess timed(CounterChangedWrite, current.size());
     auto* destination = reinterpret_cast<std::uint8_t*>(address);
     const auto size = current.size();
+    bool publication = false;
+    struct PublicationEnd {
+        bool& active;
+        std::uint64_t address;
+        std::size_t size;
+        void End() {
+            if (!active) return;
+            GuestWriteWatch::GuestWriteWatchEndPublication_nid_no_patch();
+            Pages().accessSerial.fetch_add(1, std::memory_order_acq_rel);
+            Pages().forget(address, size);
+            active = false;
+        }
+        ~PublicationEnd() { End(); }
+    } publicationEnd{publication, address, size};
+    PublicationWrite publicationWrite;
     bool changed = false;
     std::size_t lost = 0;
     OwnStoreRange stored{};
     storeOwn(address, size, false, [&](std::span<std::byte>) {
         CheckRange(destination, size, 1, true);
         if (unchangedSince != 0u) {
+            publication = GuestWriteWatch::GuestWriteWatchBeginPublication_nid_no_patch(address, size);
+            if (publication) {
+                if (!GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(address, size, &MarkPublicationWrite, &publicationWrite) || publicationWrite.written) {
+                    if (publicationWrite.written) {
+                        auto& tracker = Tracker();
+                        ++tracker.generation;
+                        StampRuns runs{tracker, StampKind::Cpu};
+                        for (const auto& [begin, end] : publicationWrite.runs) stampWrittenRun(&runs, begin, end);
+                    }
+                    lost = size;
+                    return OwnStoreRanges{};
+                }
+            }
             auto& tracker = Tracker();
             if (!tracker.cpuUnchanged(address, size, unchangedSince) || tracker.refusedSince(address, address + size, unchangedSince)) {
                 lost = size;
                 return OwnStoreRanges{};
             }
         }
+        if (const auto hook = writeChangedIfHeldHook.load(std::memory_order_acquire)) hook(address, size);
         std::size_t firstChanged = size;
         std::size_t lastChanged = 0;
+        if (publication) {
+            if (std::memcmp(destination, original.data(), size) != 0) {
+                lost = size;
+                return OwnStoreRanges{};
+            }
+            for (std::size_t index = 0; index < size; ++index) {
+                if (current[index] == original[index]) continue;
+                firstChanged = std::min(firstChanged, index);
+                lastChanged = std::max(lastChanged, index + 1);
+            }
+            if (firstChanged < lastChanged) {
+                if (!writeOwnBytesAlias(address, current)) {
+                    publicationEnd.End();
+                } else {
+                    changed = true;
+                    stored = {address + firstChanged, address + lastChanged};
+                    return OwnStoreRanges{&stored, 1};
+                }
+            } else {
+                return OwnStoreRanges{};
+            }
+        }
         const auto exchange = [&](std::size_t index) {
             if (current[index] == original[index]) return;
             auto expected = std::to_integer<std::uint8_t>(original[index]);

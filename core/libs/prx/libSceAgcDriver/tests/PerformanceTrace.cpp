@@ -398,12 +398,12 @@ void SummaryFields() {
         "\"worker_busy_pct\":{\"queue worker 0x0\":35.000},"
         "\"phase_totals_ms\":{\"Driver.Completion\":2.000,\"Driver.Packet\":12.000,\"Driver.Packet.draw\":10.000,\"Driver.Present\":6.000,\"Driver.Present.inflight_wait\":4.000},"
         "\"top_phases_ms_per_frame\":{\"Driver.Packet\":6.000,\"Driver.Packet.draw\":5.000,\"Driver.Present\":3.000,\"Driver.Present.inflight_wait\":2.000,\"Driver.Completion\":1.000},"
-        "\"owned_draw_counts\":{},\"graphics_track\":{},\"trace_dropped\":false,\"trace\":\"aps5-trace-abc-7.json.gz\"}\n";
+        "\"owned_draw_counts\":{},\"owned_storage_counts\":{},\"graphics_track\":{},\"trace_dropped\":false,\"trace\":\"aps5-trace-abc-7.json.gz\"}\n";
     Check(line == expected, "summary line changed");
     auto unboundSummary = summary;
     unboundSummary.ownedDrawUnbound = 3;
     const auto unboundLine = TraceFormat::Summary(unboundSummary, threads, presents);
-    Check(unboundLine.find("\"owned_draw_counts\":{\"OwnedDraw.unbound\":3},\"graphics_track\":{},\"trace_dropped\":true") != std::string::npos, "unbound draw counts were not marked as incomplete");
+    Check(unboundLine.find("\"owned_draw_counts\":{\"OwnedDraw.unbound\":3},\"owned_storage_counts\":{},\"graphics_track\":{},\"trace_dropped\":true") != std::string::npos, "unbound draw counts were not marked as incomplete");
     auto drained = threads;
     drained[0].totals.push_back({"Driver.FinisherDrain", nullptr, milliseconds(4), 2});
     Check(TraceFormat::Summary(summary, drained, presents).find("\"worker_busy_pct\":{\"queue worker 0x0\":45.000}") != std::string::npos, "the queue worker's waits for the draw finisher were not counted as busy");
@@ -412,8 +412,10 @@ void SummaryFields() {
     counted[1].totals.push_back({"OwnedDraw.arm_attempt", nullptr, {}, 3});
     counted[1].totals.push_back({"OwnedDraw.reused", nullptr, {}, 2});
     counted[0].totals.push_back({"OwnedDraw.arm_blocks_requested", nullptr, {}, 17});
+    counted[0].totals.push_back({"OwnedStorage.reused", nullptr, {}, 4});
     const auto countedLine = TraceFormat::Summary(summary, counted, presents);
     Check(countedLine.find("\"owned_draw_counts\":{\"OwnedDraw.arm_attempt\":8,\"OwnedDraw.arm_blocks_requested\":17,\"OwnedDraw.reused\":2}") != std::string::npos, "named owned counts were not summed across threads");
+    Check(countedLine.find("\"owned_storage_counts\":{\"OwnedStorage.reused\":4}") != std::string::npos, "storage counts were not separated from draw counts");
     counted[0].totals.push_back({"Graphics.Barrier.draw", nullptr, {}, 4});
     counted[1].totals.push_back({"Graphics.Barrier.draw", nullptr, {}, 3});
     counted[1].totals.push_back({"Graphics.Copy.bytes", nullptr, {}, 65536});
@@ -644,7 +646,7 @@ void IntervalSummaryFields() {
         "\"worker_busy_pct\":{\"queue worker 0x0\":30.000},"
         "\"phase_totals_ms\":{\"Driver.Packet\":12.000},"
         "\"top_phases_ms_per_frame\":{\"Driver.Packet\":6.000},"
-        "\"owned_draw_counts\":{},\"graphics_track\":{},\"trace_dropped\":false,\"trace\":\"\"}\n";
+        "\"owned_draw_counts\":{},\"owned_storage_counts\":{},\"graphics_track\":{},\"trace_dropped\":false,\"trace\":\"\"}\n";
     Check(line == expected, "interval summary line changed");
 }
 
