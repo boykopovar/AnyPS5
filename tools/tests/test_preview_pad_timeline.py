@@ -17,6 +17,40 @@ DOCUMENT = {"version": 1, "events": [{"at_ms": 10, "hold_ms": 25, "buttons": ["c
 
 
 class TimelinePreviewTests(unittest.TestCase):
+    def test_at_ms_uses_half_open_intervals_and_distinguishes_neutral_events(self):
+        document = {"version": 1, "events": [
+            {"at_ms": 5, "hold_ms": 10, "buttons": ["cross"]},
+            {"at_ms": 15, "hold_ms": 4, "buttons": []},
+        ]}
+        result = preview_pad_timeline.preview(document, at_ms=4)
+        self.assertEqual(result["timeline_state"], {"at_ms": 4, "state": "idle"})
+        for timestamp in (5, 14):
+            state = preview_pad_timeline.preview(document, at_ms=timestamp)["timeline_state"]
+            self.assertEqual((state["state"], state["buttons"], state["event_index"]), ("event", 0x4000, 0))
+        neutral = preview_pad_timeline.preview(document, at_ms=15)["timeline_state"]
+        self.assertEqual((neutral["state"], neutral["buttons"], neutral["event_index"]), ("event", 0, 1))
+        self.assertEqual(preview_pad_timeline.preview(document, at_ms=19)["timeline_state"]["state"], "idle")
+        with self.assertRaisesRegex(ValueError, "non-negative"):
+            preview_pad_timeline.preview(document, at_ms=-1)
+
+    def test_at_ms_cli_reports_event_and_idle_in_json_and_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            timeline = Path(directory) / "timeline.json"
+            timeline.write_text(json.dumps({"version": 1, "events": [{"at_ms": 5, "hold_ms": 10, "buttons": ["cross"]}]}),
+                                encoding="utf-8")
+            event = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), "--at-ms", "5"],
+                                   capture_output=True, text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(event.returncode, 0, event.stderr)
+            self.assertIn("State at 5 ms: event 0 0x4000", event.stdout)
+            idle = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), "--json", "--at-ms", "15"],
+                                  capture_output=True, text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(idle.returncode, 0, idle.stderr)
+            self.assertEqual(json.loads(idle.stdout)["timeline_state"], {"at_ms": 15, "state": "idle"})
+            invalid = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), "--at-ms", "-1"],
+                                     capture_output=True, text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(invalid.returncode, 2)
+            self.assertIn("non-negative", invalid.stderr)
+
     def test_byte_budget_reports_exact_encoded_size_with_maximum_sequence_width(self):
         document = {"version": 1, "events": [{"at_ms": 0, "hold_ms": 1, "buttons": [], "left_stick": [255, 128]}]}
         result = preview_pad_timeline.preview(document, repeat=3, gap_ms=20, byte_budget=True)
