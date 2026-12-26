@@ -11,6 +11,7 @@
 #include "SceTypes.hpp"
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -468,10 +469,8 @@ int APS5_VABI sysctl_nid_postfix(const int* name, std::uint32_t nameLength, void
             *__error_nid_postfix() = 1;
             return -1;
         }
-        const std::int64_t pages = sysconf_nid_postfix(121);
-        if (pages <= 0) return -1;
-        const std::uint64_t physmem = static_cast<std::uint64_t>(pages) * PS5_PAGE_SIZE;
-        return CopyOut(&physmem, sizeof(physmem), oldValue, oldLength);
+        *__error_nid_postfix() = 2;
+        return -1;
     }
     if (nameLength == 2 && name[0] == 2 && name[1] == 2) {
         if (newValue != nullptr) {
@@ -787,10 +786,10 @@ int APS5_VABI sceKernelGetSystemExVersion(char* first, char* second) {
         return 22;
     }
     constexpr char zero = '\0';
-    if (!GuestCopyOut_nid_no_patch(first, &zero, sizeof(zero)) ||
-        !GuestCopyOut_nid_no_patch(second, &zero, sizeof(zero))) {
-        return 14;
-    }
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(first, &zero, sizeof(zero)) && GuestCopyOut_nid_no_patch(second, &zero, sizeof(zero));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -799,9 +798,10 @@ int APS5_VABI sysKernelGetLowerLimitSysexVersion_nid_postfix(char* version) {
         return SCE_KERNEL_ERROR_EINVAL;
     }
     constexpr char zero = '\0';
-    if (!GuestCopyOut_nid_no_patch(version, &zero, sizeof(zero))) {
-        return SCE_KERNEL_ERROR_EFAULT;
-    }
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(version, &zero, sizeof(zero));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -810,9 +810,10 @@ int APS5_VABI sysKernelGetLowerLimitUpdVersion_nid_postfix(std::uint32_t* versio
         return SCE_KERNEL_ERROR_EINVAL;
     }
     constexpr std::uint32_t zero = 0;
-    if (!GuestCopyOut_nid_no_patch(version, &zero, sizeof(zero))) {
-        return SCE_KERNEL_ERROR_EFAULT;
-    }
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(version, &zero, sizeof(zero));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 

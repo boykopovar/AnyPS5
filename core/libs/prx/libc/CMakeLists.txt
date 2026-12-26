@@ -8,6 +8,16 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(guest_owned_memory PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test_executable(guest_emutls_tests ${LIBS_INCLUDE_DIR}/tests/GuestEmutls.cpp)
+    target_include_directories(guest_emutls_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_emutls_tests PRIVATE libc)
+    configure_windows_unwind(guest_emutls_tests)
+    add_test(NAME guest_emutls COMMAND guest_emutls_tests)
+    add_asan_test_options(guest_emutls allocator_may_return_null=1)
+    if(WIN32)
+        set_tests_properties(guest_emutls PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
 
     if(WIN32)
         add_test_executable(guest_owned_memory_limits_tests ${LIBS_INCLUDE_DIR}/tests/GuestOwnedMemoryLimits.cpp)
@@ -338,7 +348,9 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/DebugNidBreakpoints.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Queue.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStringErase.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStringGrowth.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxPlainMutex.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFuture.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStreambuf.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/NumericLimits.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxSharedMutex.cpp
@@ -381,6 +393,7 @@ if(ANYPS5_ENABLE_TSAN)
 endif()
 
 target_sources(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/BinaryWordIo.cpp)
+target_sources(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/Emutls.cpp)
 target_sources(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/LegacySignals.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/SigvecExport.cpp)
 
 if(BUILD_TESTING)
@@ -938,7 +951,7 @@ if(BUILD_TESTING)
     target_include_directories(guest_app_archive_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_app_archive_tests PRIVATE libc zarchive)
     configure_windows_unwind(guest_app_archive_tests)
-    foreach(mode present absent damaged invalid)
+    foreach(mode present absent damaged invalid names)
         add_test(NAME guest_app_archive_${mode} COMMAND guest_app_archive_tests ${mode})
         set_tests_properties(guest_app_archive_${mode} PROPERTIES TIMEOUT 20)
         if(WIN32)
@@ -2787,6 +2800,7 @@ if(BUILD_TESTING)
     add_test(NAME application_heap_scripting COMMAND application_heap_tests scripting)
     add_test(NAME application_heap_lazy COMMAND application_heap_tests lazy)
     add_test(NAME application_heap_threads COMMAND application_heap_tests threads)
+    add_test(NAME application_heap_without_parameters COMMAND application_heap_tests none)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_library(guest_sdk_heap_fixture MODULE ${LIBS_INCLUDE_DIR}/tests/GuestSdkHeap.cpp)
         add_library(guest_sdk_heap_partial_fixture MODULE ${LIBS_INCLUDE_DIR}/tests/GuestSdkHeap.cpp)
@@ -2798,10 +2812,7 @@ if(BUILD_TESTING)
         add_test(NAME application_heap_guest_sdk_default COMMAND application_heap_tests sdk-default $<TARGET_FILE:guest_sdk_heap_fixture>)
     endif()
     if(WIN32)
-        set_tests_properties(application_heap_replacement application_heap_invalid_metadata application_heap_default application_heap_exit_order application_heap_scripting application_heap_lazy application_heap_threads
-            PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
-        add_test(NAME application_heap_without_parameters COMMAND application_heap_tests none)
-        set_tests_properties(application_heap_without_parameters
+        set_tests_properties(application_heap_replacement application_heap_invalid_metadata application_heap_default application_heap_exit_order application_heap_scripting application_heap_lazy application_heap_threads application_heap_without_parameters
             PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test_executable(guest_wide_copy_extent_tests ${LIBS_INCLUDE_DIR}/tests/GuestWideCopyExtent.cpp)

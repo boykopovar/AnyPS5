@@ -25,6 +25,17 @@ function isModulePath(name) {
   return moduleDirs.includes(parent) || unityDirs.includes(parent);
 }
 
+function isRootModulePath(name) {
+  return !name.includes("/") && /\.(?:prx|sprx|suprx|debug_prx)$/u.test(name);
+}
+
+async function splitRoot(items) {
+  const programs = items.filter(item => !isRootModulePath(item.name));
+  const candidates = programs.length ? programs : items;
+  const executables = await chooseExecutables(candidates.filter(item => !item.self), candidates.filter(item => item.self));
+  return { executables, modules: items.filter(item => !candidates.includes(item)) };
+}
+
 class BoundedBlobReader extends BlobReader {
   async readUint8Array(offset, length) {
     if (length > 16 * 1024 * 1024) throw new Error(translate(this.locale, "zipMetadataTooLarge"));
@@ -114,6 +125,24 @@ function isSelf(header) {
 
 function isSelfInput(header, entry) {
   return isSelf(header) && entry.uncompressedSize >= 0x400;
+}
+
+async function hasEncryptedSegments(entry) {
+  const header = new DataView((await headerBytes(entry, 0x400)).buffer);
+  const segments = Math.min(header.getUint16(0x18, true), 31);
+  for (let index = 1; index <= segments; index++) if (header.getUint8(index * 0x20) & 2) return true;
+  return false;
+}
+
+async function chooseExecutables(unwrapped, wrapped) {
+  const isEboot = item => item.name.toLowerCase() === "eboot.bin";
+  const main = unwrapped.find(isEboot);
+  if (main) return [main];
+  const variants = unwrapped.filter(item => /^eboot\./iu.test(item.name));
+  if (variants.length) return variants;
+  const eboot = wrapped.find(isEboot);
+  if (eboot && !await hasEncryptedSegments(eboot.entry)) return [eboot];
+  return unwrapped.length ? unwrapped : wrapped;
 }
 
 async function boundedBytes(entry, limit, locale, buffer = null) {
@@ -223,24 +252,16 @@ export class Archive {
         const hasMetadata = files.some(entry => entry.filename.startsWith(wrapper + "sce_sys/"));
         const pickedRoot = prefix === "" && this.reader instanceof FolderReader;
         if (!hasMetadata && !pickedRoot) break;
-        let executableCount = 0;
-        let executableName;
-        const wrapped = [];
+        const root = [];
         for (const entry of files) {
           const name = entry.filename.slice(wrapper.length);
           if (name.includes("/")) continue;
           const header = await headerBytes(entry);
-          if (isSelfInput(header, entry)) wrapped.push(name);
-          if (isElf(header)) {
-            executableName = name;
-            if (++executableCount > 1) break;
-          }
+          const self = isSelfInput(header, entry);
+          if (self || isElf(header)) root.push({ entry, name, self });
         }
-        if (!executableCount) {
-          executableCount = wrapped.length;
-          executableName = wrapped[0];
-        }
-        if (executableCount !== 1 || (!hasMetadata && executableName.toLowerCase() !== "eboot.bin")) break;
+        const { executables } = await splitRoot(root);
+        if (executables.length !== 1 || (!hasMetadata && executables[0].name.toLowerCase() !== "eboot.bin")) break;
       }
       prefix = wrapper;
     }
@@ -248,9 +269,8 @@ export class Archive {
     this.files = this.entries.filter(entry => entry.filename.startsWith(prefix) && entry.filename !== prefix).map(entry => ({ entry, name: entry.filename.slice(prefix.length) }));
     const present = directory => this.files.some(item => item.name.startsWith(directory + "/"));
     if (present("sce_module") && present("sce_modules")) throw new Error(translate(locale, "duplicateModuleDirs"));
-    let executables = [];
+    const root = [];
     this.modules = [];
-    const wrapped = [];
     const selfContainers = [];
     const selfModules = [];
     for (let index = 0; index < this.files.length; index++) {
@@ -259,21 +279,19 @@ export class Archive {
       if (item.entry.directory || item.name.startsWith("sce_sys/")) continue;
       const module = isModulePath(item.name);
       if (!module && item.name.includes("/")) continue;
-      if (module && item.name.endsWith(".guest.prx")) continue;
+      if ((module || isRootModulePath(item.name)) && item.name.endsWith(".guest.prx")) continue;
       const header = await headerBytes(item.entry);
       item.self = isSelfInput(header, item.entry);
       if (module) {
         if (isElf(header) || item.self) this.modules.push(item);
         else if (isSelf(header)) selfModules.push(item.name);
-      } else if (isElf(header)) {
-        executables.push(item);
-      } else if (item.self) {
-        wrapped.push(item);
+      } else if (isElf(header) || item.self) {
+        root.push(item);
       } else if (isSelf(header)) {
         selfContainers.push(item.name);
       }
     }
-    if (!executables.length) executables = wrapped;
+    const { executables, modules: rootModules } = await splitRoot(root);
     if (executables.length !== 1) {
       if (selfContainers.length > 0) throw new Error(translate(locale, "selfNotElf", { names: selfContainers.join(", ") }));
       if (executables.length === 0 && !this.files.some(item => item.name.startsWith("sce_sys/"))) throw new Error(translate(locale, "notPs5App"));
@@ -281,6 +299,8 @@ export class Archive {
       throw new Error(translate(locale, "multipleExecutables", { count: executables.length, names: executables.map(item => item.name).join(", ") }));
     }
     this.executable = executables[0];
+    this.modules.push(...rootModules);
+    selfModules.push(...selfContainers.filter(isRootModulePath));
     if (this.executable.name.includes("/")) throw new Error(translate(locale, "executableNested"));
     this.icon = this.files.find(item => item.name === "sce_sys/icon0.png" && !item.entry.directory);
     const confirmed = this.modules.filter(item => !item.self);
@@ -475,7 +495,8 @@ export async function packageArchive(archive, converted, outputName, libraryFile
     if (options.receipt) claim(receiptName);
     if (converted.diagnostics) claim("windows-diagnostics-imports.txt");
     for (const module of converted.modules) {
-      if (!module.name.startsWith("app0/") || !isModulePath(module.name.slice("app0/".length))) throw new Error(translate(locale, "invalidModulePath"));
+      const source = module.name.slice("app0/".length);
+      if (!module.name.startsWith("app0/") || !(isModulePath(source) || isRootModulePath(source))) throw new Error(translate(locale, "invalidModulePath"));
       claim(module.name);
     }
     const outputEntries = [

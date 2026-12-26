@@ -1,5 +1,6 @@
 #include "Optimization/ShaderInfoCollector.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -430,18 +431,20 @@ void CollectBuiltinInputs(const IrProgram& program, ShaderInfo& info) {
                     break;
                 case StageInputKind::BaryCoordSmooth:
                     AddInput(info, StageInputKind::BaryCoordSmooth, 0, 3, "gl_BaryCoordKHR");
-                    if (program.Metadata().barycentricBuiltinsUnnormalized) AddInput(info, StageInputKind::FragCoord, 0, 4, "gl_FragCoord");
+                    if (program.Metadata().barycentricBuiltinsUnnormalized || program.Metadata().barycentricBuiltinsReadFragCoord) AddInput(info, StageInputKind::FragCoord, 0, 4, "gl_FragCoord");
                     break;
                 case StageInputKind::BaryCoordSmoothCenter:
                 case StageInputKind::BaryCoordSmoothSample:
                     info.smoothOffsetBarycentrics = true;
                     AddInput(info, StageInputKind::BaryCoordSmooth, 0, 3, "gl_BaryCoordKHR");
+                    if (program.Metadata().barycentricBuiltinsReadFragCoord) AddInput(info, StageInputKind::FragCoord, 0, 4, "gl_FragCoord");
                     if (kind == StageInputKind::BaryCoordSmoothSample && program.Metadata().pixelIteratesSamples) AddInput(info, StageInputKind::SampleId, 0, 1, "gl_SampleID");
                     break;
                 case StageInputKind::BaryCoordNoPerspective:
                 case StageInputKind::BaryCoordNoPerspectiveCenter:
                 case StageInputKind::BaryCoordNoPerspectiveSample:
                     AddInput(info, StageInputKind::BaryCoordNoPerspective, 0, 3, "gl_BaryCoordNoPerspKHR");
+                    if (program.Metadata().barycentricBuiltinsReadFragCoord) AddInput(info, StageInputKind::FragCoord, 0, 4, "gl_FragCoord");
                     if (kind == StageInputKind::BaryCoordNoPerspectiveSample && program.Metadata().pixelIteratesSamples) AddInput(info, StageInputKind::SampleId, 0, 1, "gl_SampleID");
                     break;
                 case StageInputKind::WorkgroupId:
@@ -508,7 +511,7 @@ void CollectOutputs(const IrProgram& program, ShaderStageInputInfo inputInfo, Sh
                         if ((exportInfo.en & (1u << component)) == 0u) {
                             continue;
                         }
-                        const auto output = DecodePositionExportComponent(inputInfo.vertex->paClVsOutCntl, exportInfo.index, component);
+                        const auto output = DecodePositionExportComponent(inputInfo.vertex->paClVsOutCntl, exportInfo.index, component, GcnGuestShaders());
                         if (output.viewport) {
                             AddOutput(info, StageOutputKind::ViewportIndex, 0, 0, "gl_ViewportIndex");
                         }

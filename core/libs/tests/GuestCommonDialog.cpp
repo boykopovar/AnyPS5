@@ -51,6 +51,17 @@ bool ThrowsRuntimeError(Fn&& fn) {
     }
 }
 
+template <typename Fn>
+bool Faults(const char* function, Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 constexpr int kErrAlreadySystemInitialized = static_cast<int>(0x80B80002);
 constexpr int kResult80B8000E = static_cast<int>(0x80B8000Eu);
 
@@ -185,9 +196,11 @@ int main() {
     errno = 71;
     Require(_ZNK3sce16CommonDialogUtil6Client8getAppIdEv(client.data()) == -1 && errno == 71);
     errno = 71;
-    Require(ThrowsInvalidArgument([] { _ZNK3sce16CommonDialogUtil6Client8getAppIdEv(nullptr); }) && errno == 71);
+    Require(Faults("_ZNK3sce16CommonDialogUtil6Client8getAppIdEv", [] { _ZNK3sce16CommonDialogUtil6Client8getAppIdEv(nullptr); }));
+    Require(errno == 71);
     errno = 71;
-    Require(ThrowsInvalidArgument([] { _ZNK3sce16CommonDialogUtil6Client8getAppIdEv(reinterpret_cast<const void*>(std::uintptr_t{0x10})); }) && errno == 71);
+    Require(Faults("_ZNK3sce16CommonDialogUtil6Client8getAppIdEv", [] { _ZNK3sce16CommonDialogUtil6Client8getAppIdEv(reinterpret_cast<const void*>(std::uintptr_t{0x10})); }));
+    Require(errno == 71);
     Require(_ZNK3sce16CommonDialogUtil6Client14getClientStateEv(client.data()) == -1);
     Require(_ZN3sce16CommonDialogUtil6Client15launchCmnDialogEv(client.data()) == -1);
     Require(_ZN3sce16CommonDialogUtil6Client11updateStateEv(client.data()) == kResult80B8000E);
@@ -199,20 +212,86 @@ int main() {
     Require(_ZNK3sce16CommonDialogUtil6Client8isFinishEv(client.data()) == 0);
     Require(_ZNK3sce16CommonDialogUtil6Client10isCloseReqEv(client.data()) == 0);
     errno = 71;
+    Require(Faults("_ZNK3sce16CommonDialogUtil6Client14getClientStateEv", [] { _ZNK3sce16CommonDialogUtil6Client14getClientStateEv(nullptr); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("_ZNK3sce16CommonDialogUtil6Client14getClientStateEv", [] { _ZNK3sce16CommonDialogUtil6Client14getClientStateEv(reinterpret_cast<const void*>(std::uintptr_t{0x10})); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("_ZN3sce16CommonDialogUtil6Client15launchCmnDialogEv", [] { _ZN3sce16CommonDialogUtil6Client15launchCmnDialogEv(nullptr); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("_ZN3sce16CommonDialogUtil6Client15launchCmnDialogEv", [] { _ZN3sce16CommonDialogUtil6Client15launchCmnDialogEv(reinterpret_cast<void*>(std::uintptr_t{0x10})); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("_ZN3sce16CommonDialogUtil6Client11updateStateEv", [] { _ZN3sce16CommonDialogUtil6Client11updateStateEv(nullptr); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("_ZN3sce16CommonDialogUtil6Client11updateStateEv", [] { _ZN3sce16CommonDialogUtil6Client11updateStateEv(reinterpret_cast<void*>(std::uintptr_t{0x10})); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("_ZNK3sce16CommonDialogUtil6Client13getFinishDataEPvm", [&] { _ZNK3sce16CommonDialogUtil6Client13getFinishDataEPvm(nullptr, finish.data(), finish.size()); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("_ZNK3sce16CommonDialogUtil6Client13getFinishDataEPvm", [&] { _ZNK3sce16CommonDialogUtil6Client13getFinishDataEPvm(reinterpret_cast<const void*>(std::uintptr_t{0x10}), finish.data(), finish.size()); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("_ZN3sce16CommonDialogUtil6Client11closeModuleEv", [] { _ZN3sce16CommonDialogUtil6Client11closeModuleEv(nullptr); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("_ZN3sce16CommonDialogUtil6Client11closeModuleEv", [] { _ZN3sce16CommonDialogUtil6Client11closeModuleEv(reinterpret_cast<void*>(std::uintptr_t{0x10})); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("_ZNK3sce16CommonDialogUtil6Client9getResultEv", [] { _ZNK3sce16CommonDialogUtil6Client9getResultEv(nullptr); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("_ZNK3sce16CommonDialogUtil6Client9getResultEv", [] { _ZNK3sce16CommonDialogUtil6Client9getResultEv(reinterpret_cast<const void*>(std::uintptr_t{0x10})); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("_ZNK3sce16CommonDialogUtil6Client19isInitializedStatusEv", [] { _ZNK3sce16CommonDialogUtil6Client19isInitializedStatusEv(nullptr); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("_ZNK3sce16CommonDialogUtil6Client19isInitializedStatusEv", [] { _ZNK3sce16CommonDialogUtil6Client19isInitializedStatusEv(reinterpret_cast<const void*>(std::uintptr_t{0x10})); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("_ZNK3sce16CommonDialogUtil6Client8isFinishEv", [] { _ZNK3sce16CommonDialogUtil6Client8isFinishEv(nullptr); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("_ZNK3sce16CommonDialogUtil6Client8isFinishEv", [] { _ZNK3sce16CommonDialogUtil6Client8isFinishEv(reinterpret_cast<const void*>(std::uintptr_t{0x10})); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("_ZNK3sce16CommonDialogUtil6Client10isCloseReqEv", [] { _ZNK3sce16CommonDialogUtil6Client10isCloseReqEv(nullptr); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("_ZNK3sce16CommonDialogUtil6Client10isCloseReqEv", [] { _ZNK3sce16CommonDialogUtil6Client10isCloseReqEv(reinterpret_cast<const void*>(std::uintptr_t{0x10})); }));
+    Require(errno == 71);
+    errno = 71;
     _ZN3sce16CommonDialogUtil6ClientD1Ev(client.data());
     Require(errno == 71);
     errno = 71;
     _ZN3sce16CommonDialogUtil6ClientD2Ev(client.data());
     Require(errno == 71);
     errno = 71;
-    Require(ThrowsInvalidArgument([] { _ZN3sce16CommonDialogUtil6ClientD1Ev(nullptr); }) && errno == 71);
+    Require(Faults("_ZN3sce16CommonDialogUtil6ClientD1Ev", [] { _ZN3sce16CommonDialogUtil6ClientD1Ev(nullptr); }));
+    Require(errno == 71);
     errno = 71;
-    Require(ThrowsInvalidArgument([] { _ZN3sce16CommonDialogUtil6ClientD1Ev(reinterpret_cast<void*>(std::uintptr_t{0x10})); }) && errno == 71);
+    Require(Faults("_ZN3sce16CommonDialogUtil6ClientD1Ev", [] { _ZN3sce16CommonDialogUtil6ClientD1Ev(reinterpret_cast<void*>(std::uintptr_t{0x10})); }));
+    Require(errno == 71);
     errno = 71;
-    Require(ThrowsInvalidArgument([] { _ZN3sce16CommonDialogUtil6ClientD2Ev(nullptr); }) && errno == 71);
+    Require(Faults("_ZN3sce16CommonDialogUtil6ClientD2Ev", [] { _ZN3sce16CommonDialogUtil6ClientD2Ev(nullptr); }));
+    Require(errno == 71);
     errno = 71;
-    Require(ThrowsInvalidArgument([] { _ZN3sce16CommonDialogUtil6ClientD2Ev(reinterpret_cast<void*>(std::uintptr_t{0x10})); }) && errno == 71);
-    Require(ThrowsRuntimeError([&] { _ZN3sce16CommonDialogUtil6ClientD0Ev(client.data()); }));
+    Require(Faults("_ZN3sce16CommonDialogUtil6ClientD2Ev", [] { _ZN3sce16CommonDialogUtil6ClientD2Ev(reinterpret_cast<void*>(std::uintptr_t{0x10})); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("_ZN3sce16CommonDialogUtil6ClientD0Ev", [&] { _ZN3sce16CommonDialogUtil6ClientD0Ev(client.data()); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("_ZN3sce16CommonDialogUtil6ClientD0Ev", [&] { _ZN3sce16CommonDialogUtil6ClientD0Ev(nullptr); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("_ZN3sce16CommonDialogUtil6ClientD0Ev", [&] { _ZN3sce16CommonDialogUtil6ClientD0Ev(reinterpret_cast<void*>(std::uintptr_t{0x10})); }));
+    Require(errno == 71);
     client[1] = 1;
     Require(ThrowsRuntimeError([&] { _ZN3sce16CommonDialogUtil6ClientD1Ev(client.data()); }));
     Require(ThrowsRuntimeError([&] { _ZN3sce16CommonDialogUtil6ClientD2Ev(client.data()); }));

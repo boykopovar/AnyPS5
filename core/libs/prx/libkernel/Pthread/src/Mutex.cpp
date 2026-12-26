@@ -265,7 +265,7 @@ int APS5_VABI scePthreadMutexInit(PthreadMutex* mutex, const PthreadMutexattr* a
 
 int APS5_VABI scePthreadMutexDestroy(PthreadMutex* mutex) {
     if (!mutex)
-        throw std::invalid_argument("Mutex pointer is null");
+        GuestFault_nid_no_patch(__func__);
     PthreadMutex probe = nullptr;
     if (!GuestCopyIn_nid_no_patch(&probe, mutex, sizeof(probe)))
         return SCE_KERNEL_ERROR_EFAULT;
@@ -333,9 +333,9 @@ bool MutexOperations::ProbeSlot(const PthreadMutex* mutex, PthreadMutex* value) 
         }();
         bool copied = false;
         for (int attempt = 0; attempt < 2 && !copied; ++attempt) {
-            bool resolved = GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(first);
+            bool resolved = GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(first, false);
             if ((last & pageMask) != (first & pageMask))
-                resolved = GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(last) || resolved;
+                resolved = GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(last, false) || resolved;
             if (!resolved)
                 return false;
             copied = copyIn();

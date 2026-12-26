@@ -83,11 +83,11 @@ def check_cache_lifecycle(tool, fixture, work):
 
     source_path.write_bytes(header)
     reject(run(command, work, env=env), 2, "replay failed or produced no useful pipelines")
-    staged = list(root.rglob("pipelines.journal"))
+    staged = list(root.rglob("pipelines*.journal"))
     require(len(staged) == 1 and staged[0].read_bytes() == header, "replay failure did not preserve the staged journal")
-    require(not list(root.rglob("pipelines.journal.tmp")), "a partial staged file remained")
+    require(not list(root.rglob("pipelines*.journal.tmp")), "a partial staged file remained")
 
-    journal, = producer_root.rglob("pipelines.journal")
+    journal, = producer_root.rglob("pipelines*.journal")
     original = journal.read_bytes()
     success_root = work / "success-cache"
     result = run([tool, journal, success_root, "0", "1", "1"], work, env=env)
@@ -97,7 +97,7 @@ def check_cache_lifecycle(tool, fixture, work):
             f"expected one replayed compute pipeline, got {summary}")
     require(summary["loaded_recipes"] == 1 and summary["loaded_modules"] == 1,
             f"expected one recipe and its shader module, got {summary}")
-    staged, = success_root.rglob("pipelines.journal")
+    staged, = success_root.rglob("pipelines*.journal")
     require(staged.read_bytes() == original and journal.read_bytes() == original,
             "successful replay changed the journal contents")
     return 0

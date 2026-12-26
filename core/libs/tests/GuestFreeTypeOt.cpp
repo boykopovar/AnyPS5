@@ -907,8 +907,10 @@ void Emboldening() {
     Require(forwarded.pixelSizes(face, 16, 16) == 0 && forwarded.load(face, 1, FT_LOAD_DEFAULT) == 0 && slot->outline.n_points == 4, "load the 16 pixel glyph");
     const GuestVector quadrilateral[] = {{0, 0}, {640, 0}, {640, 60}, {600, 20}};
     for (std::size_t index = 0; index < 4; ++index) slot->outline.points[index] = quadrilateral[index];
+    slot->metrics.horiAdvance += 64;
+    slot->advance.x += 64;
     forwarded.embolden(slot);
-    Require(same({618, 810, 64, 768, 746, -320, 192, 1066, 746}, {{21, 21}, {682, 0}, {682, 130}, {612, 62}}),
+    Require(same({618, 810, 64, 768, 810, -320, 192, 1066, 810}, {{21, 21}, {682, 0}, {682, 130}, {612, 62}}),
             "emboldening moves points along the 2.4.11 bisector");
 
     Require(forwarded.pixelSizes(face, 24, 24) == 0 && forwarded.load(face, 1, FT_LOAD_RENDER) == 0 && slot->format == FT_GLYPH_FORMAT_BITMAP,

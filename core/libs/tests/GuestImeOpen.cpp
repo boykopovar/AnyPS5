@@ -11,6 +11,7 @@
 #include <cstring>
 #include <exception>
 #include <string>
+#include <string_view>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -803,6 +804,37 @@ void CheckTextFilter() {
     Require(sceImeClose_nid_postfix() == 0, "close the caret-inside session");
 }
 
+void CheckRefusedFilterKeepsCaret() {
+    Buffers buffers;
+    std::memcpy(buffers.text, u"ab", sizeof(u"ab"));
+    Param param = MakeParam(buffers, 8);
+    param.filter = reinterpret_cast<ImeTextFilter>(&StripXFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open with a filter refusing a character");
+    Drain();
+    Caret caret{};
+    caret.index = 1;
+    Require(sceImeSetCaret(&caret) == 0, "caret between two characters");
+    Publish(ImeHostInputKind::Text, "x");
+    Require(Drain().empty(), "a refused character sends no event");
+    ImeKeyboardView view;
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"ab", "a refused character leaves the text");
+    Require(view.caret == 1, "a refused character moved the caret");
+    Publish(ImeHostInputKind::Text, "c");
+    RequireText(Drain().at(0), EventUpdateText, u"acb", 2, 1, 1);
+    Require(sceImeClose_nid_postfix() == 0, "close the refused character session");
+
+    buffers = Buffers{};
+    std::memcpy(buffers.text, u"a", sizeof(u"a"));
+    param = MakeParam(buffers, 8);
+    param.filter = reinterpret_cast<ImeTextFilter>(&ShortenFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open with a filter refusing a backspace");
+    Drain();
+    Publish(ImeHostInputKind::Backspace);
+    Require(Drain().empty(), "a refused backspace sends no event");
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"a", "a refused backspace leaves the text");
+    Require(view.caret == 1, "a refused backspace moved the caret");
+    Require(sceImeClose_nid_postfix() == 0, "close the refused backspace session");
+}
 void CheckHostEvents() {
     Buffers buffers;
     Param param = MakeParam(buffers, 16);
@@ -1202,6 +1234,38 @@ int32_t APS5_VABI NavigateReprotectAndRejectFilter(char16_t*, uint32_t*, const c
     return 1;
 }
 
+int32_t APS5_VABI UpdateAndRejectXFilter(char16_t* outText, uint32_t* outTextLength, const char16_t* sourceText, uint32_t sourceTextLength) {
+    if (std::u16string_view(sourceText, sourceTextLength).find(u'x') != std::u16string_view::npos) {
+        g_nestedUpdateRc = sceImeUpdate(Record);
+        return 1;
+    }
+    return StripXFilter(outText, outTextLength, sourceText, sourceTextLength);
+}
+
+void CheckRefusedFilterKeepsNestedCommit() {
+    Buffers buffers;
+    std::memcpy(buffers.text, u"ab", sizeof(u"ab"));
+    Param param = MakeParam(buffers, 8);
+    param.filter = reinterpret_cast<ImeTextFilter>(&UpdateAndRejectXFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open with a filter that updates before refusing");
+    Drain();
+    Caret caret{};
+    caret.index = 1;
+    Require(sceImeSetCaret(&caret) == 0, "caret before the nested commit");
+    g_nestedUpdateRc = -1;
+    Publish(ImeHostInputKind::Text, "x");
+    Publish(ImeHostInputKind::Backspace);
+    const auto events = Drain();
+    Require(g_nestedUpdateRc == 0 && events.size() == 1, "nested update delivers its commit");
+    RequireText(events[0], EventUpdateText, u"ab", 1, 1, -1);
+    ImeKeyboardView view;
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"ab", "refusal keeps the nested commit text");
+    Require(view.caret == 1, "refusal moved the caret of a nested commit");
+    Publish(ImeHostInputKind::Text, "c");
+    RequireText(Drain().at(0), EventUpdateText, u"acb", 2, 1, 1);
+    Require(sceImeClose_nid_postfix() == 0, "close the nested commit session");
+}
+
 int g_failedSetInsideRc = 0;
 
 int32_t APS5_VABI FailingSetInsideAndStripFilter(char16_t* outText, uint32_t* outTextLength, const char16_t*, uint32_t) {
@@ -1471,6 +1535,8 @@ int main() {
     CheckMultiline();
     CheckCaretSurrogateBoundary();
     CheckTextFilter();
+    CheckRefusedFilterKeepsCaret();
+    CheckRefusedFilterKeepsNestedCommit();
     CheckHostEvents();
     CheckMultilineHostNavigation();
     CheckMalformedHostText();

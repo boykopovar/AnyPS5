@@ -151,6 +151,7 @@ private:
 }
 
 void PollSleep() {
+    Graphics::Recorder::NoteParkSleep();
 #ifdef _WIN32
     PreciseSleepWaitableTimerWithHandle(PreciseWaitThreadTimer(), 2000);
 #else
@@ -473,13 +474,15 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
     };
 
     const bool reapAll = pollReapAll() || !labelShortcut || queue == 0;
+    const auto parkedSince = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point lastTry{};
     const auto pollService = [&](bool sleeping) {
         if (pollProfile) ++poll.ticks;
         const auto generation = Graphics::Recorder::WriteGeneration();
         const bool changed = generation != seenGeneration || recheck;
         const bool labelDue = labelFlushDue();
-        const bool reap = sleeping && (behindCompletion || ownStoreUnlanded || ((reapAll || queue0Dormant.load(std::memory_order_relaxed)) && completionsPending()));
+        const bool parkedPastFlush = std::chrono::steady_clock::now() - parkedSince >= labelFlushDeadline();
+        const bool reap = sleeping && (behindCompletion || ownStoreUnlanded || ((reapAll || queue0Dormant.load(std::memory_order_relaxed)) && completionsPending()) || (parkedPastFlush && completionsPending()));
         if (!changed && !labelDue && !reap) return false;
 
         if (!changed && !pollTryEach()) {

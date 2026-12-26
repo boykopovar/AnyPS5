@@ -69,7 +69,7 @@ FrameCaptureFilterPlan ReadFrameCaptureFilterPlan(const std::filesystem::path& p
 std::string DescribeFrameCapture(const std::filesystem::path& path) {
     const AgcDriver::FrameCaptureReader reader(path);
     requireFilter(!reader.Truncated(), "cannot minimize a truncated capture");
-    requireFilter(reader.Version() >= 2, "calls format 1 cannot be replayed; record the capture again");
+    requireFilter(reader.Version() == AgcDriver::FrameCaptureWriter::CallsVersion, "calls format " + std::to_string(reader.Version()) + " cannot be replayed; record the capture again");
     std::string result = "{\"calls\":[";
     for (std::size_t index = 0; index < reader.Calls().size(); ++index) {
         if (index != 0) result += ',';
@@ -91,7 +91,7 @@ std::string DescribeFrameCapture(const std::filesystem::path& path) {
 void FilterFrameCapture(const std::filesystem::path& source, const std::filesystem::path& destination, const FrameCaptureFilterPlan& plan) {
     const AgcDriver::FrameCaptureReader reader(source);
     requireFilter(!reader.Truncated(), "cannot minimize a truncated capture");
-    requireFilter(reader.Version() >= 2, "calls format 1 cannot be replayed; record the capture again");
+    requireFilter(reader.Version() == AgcDriver::FrameCaptureWriter::CallsVersion, "calls format " + std::to_string(reader.Version()) + " cannot be replayed; record the capture again");
     std::error_code destinationStatusError;
     const auto destinationStatus = std::filesystem::symlink_status(destination, destinationStatusError);
     requireFilter(!destinationStatusError || destinationStatusError == std::errc::no_such_file_or_directory,
@@ -124,7 +124,7 @@ void FilterFrameCapture(const std::filesystem::path& source, const std::filesyst
     requireFilter(!createError && createdDestination, "destination already exists or cannot be created: " + destination.string());
 
     try {
-        AgcDriver::FrameCaptureWriter writer(destination, 1, reader.Version());
+        AgcDriver::FrameCaptureWriter writer(destination);
         for (std::size_t index = 0; index < reader.Calls().size(); ++index) {
             if (!plan.calls.contains(index)) writer.WriteCall(reader.Calls()[index]);
         }
