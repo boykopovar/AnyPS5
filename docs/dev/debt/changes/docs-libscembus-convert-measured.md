@@ -1,0 +1,5 @@
+# libSceMbus
+
+## change [sceMbusConvertToLocalDeviceId, sceMbusConvertToMbusDeviceId and sceMbusConvertToLocalDeviceId2]
+
+- [sceMbusConvertToLocalDeviceId, sceMbusConvertToMbusDeviceId and sceMbusConvertToLocalDeviceId2](../../../core/libs/prx/libSceMbus/PendingExports.cpp): follow firmware 13.42's libSceMbus.sprx, read from disassembly and compared under a CPU emulator. Not measured on a console: a title process, and sceMbusConvertToLocalDeviceId2 with a class other than the identifier's, which throws here because the module then asks the Mbus service. A device ID holds a 48-bit local ID below a 16-bit class. sceMbusConvertToLocalDeviceId keeps the low 32 bits of the local ID, sceMbusConvertToMbusDeviceId converts only classes 0x10 and 0x20 and returns 0x809B0008 for others, and sceMbusConvertToLocalDeviceId2 returns the low 48 bits. A payload process on firmware 11.60 (one run) gave these results and returned 0 for a null output, but raised signal 11 in all three for an output at the unmapped address 0x10. Returning `0x809B0080` for an unwritable output here is a host-safety fallback.
