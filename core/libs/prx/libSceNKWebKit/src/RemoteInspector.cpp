@@ -100,7 +100,6 @@
 namespace {
 
 using NKWebKit::InspectorAbi::ClientCapabilities;
-using NKWebKit::InspectorAbi::OptionalClientCapabilities;
 using NKWebKit::InspectorAbi::OptionalConnectionId;
 using NKWebKit::InspectorAbi::RemoteAutomationTarget;
 using NKWebKit::InspectorAbi::RemoteAutomationTargetVtable;
@@ -110,6 +109,8 @@ using NKWebKit::InspectorAbi::RemoteInspectionTargetVtable;
 using NKWebKit::InspectorAbi::RemoteInspector;
 using NKWebKit::InspectorAbi::RemoteInspectorClient;
 using NKWebKit::InspectorAbi::RemoteInspectorClientVtable;
+using NKWebKit::InspectorAbi::RemoteInspectorClientVtable610;
+using NKWebKit::InspectorAbi::RemoteInspectorClientVtable613;
 using NKWebKit::InspectorAbi::RemoteInspectorServer;
 using NKWebKit::InspectorAbi::RemoteInspectorServerVtable;
 using NKWebKit::InspectorAbi::RemoteInspectorVtable;
@@ -127,6 +128,8 @@ using NKWebKit::WtfAbi::String;
 constexpr std::uint8_t HeldLock = 1;
 
 bool startEnabled = true;
+
+bool IsWebKit610() { return NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610; }
 
 template<typename T>
 T& Checked(T* object) {
@@ -228,11 +231,13 @@ RefPtr<Object> ListingForInspectionTarget(const RemoteInspectionTarget& target) 
     const RemoteInspectionTargetVtable& vtable = *target.vtable;
     const RemoteTargetType type = vtable.type(Base(target));
     if (type == RemoteTargetType::ServiceWorker) return RefPtr<Object>();
+    const bool isUrlAfterDebugger = IsWebKit610();
     RefPtr<Object> listing = RefPtr<Object>::Adopt(_ZN3WTF8JSONImpl6Object6createEv().Leak());
     SetText(*listing, "name", vtable.name(Base(target)));
-    SetText(*listing, "url", vtable.url(Base(target)));
+    if (!isUrlAfterDebugger) SetText(*listing, "url", vtable.url(Base(target)));
     SetMember(*listing, "targetID", _ZN3WTF8JSONImpl5Value6createEi(static_cast<int>(target.identifier)));
     SetMember(*listing, "hasLocalDebugger", _ZN3WTF8JSONImpl5Value6createEb(vtable.hasLocalDebugger(Base(target))));
+    if (isUrlAfterDebugger) SetText(*listing, "url", vtable.url(Base(target)));
     if (const std::string_view name = TypeName(type); !name.empty()) SetText(*listing, "type", NKWebKit::JsonAbi::MakeString({name}));
     return listing;
 }
@@ -260,7 +265,7 @@ unsigned NextAvailableTargetIdentifier(RemoteInspector& inspector) {
 }
 
 void PushListingsSoon(RemoteInspector& inspector) {
-    if (!inspector.clientConnection.hasValue || inspector.pushScheduled) return;
+    if (!inspector.clientConnection.HasValue() || inspector.pushScheduled) return;
     NotImplemented_nid_no_patch("Inspector::RemoteInspector::pushListingsSoon with a connected client");
 }
 
@@ -293,17 +298,18 @@ void UpdateClientCapabilities(RemoteInspector& inspector) {
     const Locker locker(inspector.mutex);
     const RemoteInspectorClient* client = inspector.client;
     if (!client) return inspector.clientCapabilities.Reset();
-    const bool isAllowed = client->vtable->remoteAutomationAllowed(client);
-    String name = client->vtable->browserName(client);
-    String version = client->vtable->browserVersion(client);
-    inspector.clientCapabilities.Reset();
-    new (&inspector.clientCapabilities.value) ClientCapabilities{isAllowed, std::move(name), std::move(version)};
-    inspector.clientCapabilities.hasValue = true;
+    const RemoteInspectorClientVtable& vtable = *client->vtable;
+    inspector.clientCapabilities.Set(ClientCapabilities{vtable.remoteAutomationAllowed(client), vtable.browserName(client), vtable.browserVersion(client)});
 }
 
 void Start(RemoteInspector& inspector) {
     const Locker locker(inspector.mutex);
     inspector.enabled = true;
+}
+
+void CloseAutomationSession(RemoteInspectorClient& client) {
+    if (IsWebKit610()) return static_cast<const RemoteInspectorClientVtable610*>(client.vtable)->closeAutomationSession(&client);
+    static_cast<const RemoteInspectorClientVtable613*>(client.vtable)->closeAutomationSession(&client);
 }
 
 void Stop(RemoteInspector& inspector) {
@@ -312,7 +318,7 @@ void Stop(RemoteInspector& inspector) {
     inspector.enabled = false;
     inspector.pushScheduled = false;
     inspector.readyToPushListings = false;
-    if (inspector.client) inspector.client->vtable->closeAutomationSession(inspector.client);
+    if (inspector.client) CloseAutomationSession(*inspector.client);
     UpdateHasActiveDebugSession(inspector);
     inspector.automaticInspectionPaused = false;
 }
@@ -377,17 +383,22 @@ const VtableStorage<RemoteInspectorServerVtable> ServerVtable = {0, nullptr, {
     &AcceptConnection,
     &IgnoreStatus}};
 
-using Client = RemoteInspectorClientVtable;
-
-const VtableStorage<Client> ClientVtable = {0, nullptr, {
-    Slot<decltype(Client::completeDestructor)>(&_ZN9Inspector15RemoteInspector6ClientD1Ev),
+const RemoteInspectorClientVtable ClientCalls = {
+    Slot<decltype(RemoteInspectorClientVtable::completeDestructor)>(&_ZN9Inspector15RemoteInspector6ClientD1Ev),
     &_ZN9Inspector15RemoteInspector6ClientD0Ev,
-    PureVirtual<decltype(Client::remoteAutomationAllowed)>(),
+    PureVirtual<decltype(RemoteInspectorClientVtable::remoteAutomationAllowed)>(),
     &_ZNK9Inspector15RemoteInspector6Client11browserNameEv,
     &_ZNK9Inspector15RemoteInspector6Client14browserVersionEv,
-    PureVirtual<decltype(Client::requestAutomationSession)>(),
+    PureVirtual<decltype(RemoteInspectorClientVtable::requestAutomationSession)>()};
+
+const VtableStorage<RemoteInspectorClientVtable610> ClientVtable610 = {0, nullptr, {
+    ClientCalls,
+    PureVirtual<decltype(RemoteInspectorClientVtable610::closeAutomationSession)>()}};
+
+const VtableStorage<RemoteInspectorClientVtable613> ClientVtable613 = {0, nullptr, {
+    ClientCalls,
     &IgnoreWakeUpRequest,
-    PureVirtual<decltype(Client::closeAutomationSession)>()}};
+    PureVirtual<decltype(RemoteInspectorClientVtable613::closeAutomationSession)>()}};
 
 }  // namespace
 
@@ -516,11 +527,11 @@ void APS5_VABI _ZN9Inspector15RemoteInspector16pushListingsSoonEv(RemoteInspecto
 
 void APS5_VABI _ZN9Inspector15RemoteInspector15pushListingsNowEv(RemoteInspector* self) {
     const RemoteInspector& inspector = Checked(self);
-    if (inspector.clientConnection.hasValue && inspector.readyToPushListings) NotImplemented_nid_no_patch(__func__);
+    if (inspector.clientConnection.HasValue() && inspector.readyToPushListings) NotImplemented_nid_no_patch(__func__);
 }
 
 void APS5_VABI _ZN9Inspector15RemoteInspector19sendMessageToRemoteEjRKN3WTF6StringE(RemoteInspector* self, unsigned, const String&) {
-    if (Checked(self).clientConnection.hasValue) NotImplemented_nid_no_patch(__func__);
+    if (Checked(self).clientConnection.HasValue()) NotImplemented_nid_no_patch(__func__);
 }
 
 void APS5_VABI _ZN9Inspector15RemoteInspector19sendMessageToTargetEjPKc(RemoteInspector* self, unsigned, const char*) {
@@ -561,7 +572,9 @@ bool APS5_VABI _ZN9Inspector15RemoteInspector29waitingForAutomaticInspectionEj(R
 }
 
 void APS5_VABI _ZN9Inspector15RemoteInspector6ClientC2Ev(RemoteInspectorClient* self) {
-    Checked(self).vtable = &ClientVtable.dispatch;
+    RemoteInspectorClient& client = Checked(self);
+    if (IsWebKit610()) client.vtable = &ClientVtable610.dispatch;
+    else client.vtable = &ClientVtable613.dispatch;
 }
 
 void APS5_VABI _ZN9Inspector15RemoteInspector6ClientC2ERKS1_(RemoteInspectorClient* self, const RemoteInspectorClient*) {

@@ -133,6 +133,7 @@
 
 #include "prx/libSceNKWebKit/src/InspectorFrontendRouterAbi.hpp"
 #include "prx/libSceNKWebKit/src/WtfJsonTypes.hpp"
+#include "prx/libSceNKWebKit/src/WtfOptionalAbi.hpp"
 #include "prx/libSceNKWebKit/src/WtfParkingLotAbi.hpp"
 
 #include <cstddef>
@@ -212,6 +213,13 @@ struct RemoteInspectorClientVtable {
     WtfAbi::String (APS5_VABI *browserName)(const RemoteInspectorClient*);
     WtfAbi::String (APS5_VABI *browserVersion)(const RemoteInspectorClient*);
     void (APS5_VABI *requestAutomationSession)(RemoteInspectorClient*, const WtfAbi::String& sessionIdentifier, const void* capabilities);
+};
+
+struct RemoteInspectorClientVtable610 : RemoteInspectorClientVtable {
+    void (APS5_VABI *closeAutomationSession)(RemoteInspectorClient*);
+};
+
+struct RemoteInspectorClientVtable613 : RemoteInspectorClientVtable {
     void (APS5_VABI *requestedDebuggablesToWakeUp)(RemoteInspectorClient*);
     void (APS5_VABI *closeAutomationSession)(RemoteInspectorClient*);
 };
@@ -224,20 +232,6 @@ struct ClientCapabilities {
     bool remoteAutomationAllowed;
     WtfAbi::String browserName;
     WtfAbi::String browserVersion;
-};
-
-struct OptionalClientCapabilities {
-    union {
-        ClientCapabilities value;
-    };
-    bool hasValue;
-    OptionalClientCapabilities() : hasValue(false) {}
-    OptionalClientCapabilities(const OptionalClientCapabilities&) = delete;
-    OptionalClientCapabilities& operator=(const OptionalClientCapabilities&) = delete;
-    ~OptionalClientCapabilities() { Reset(); }
-    void Reset() {
-        if (std::exchange(hasValue, false)) value.~ClientCapabilities();
-    }
 };
 
 struct OptionalConnectionId {
@@ -278,11 +272,11 @@ struct RemoteInspector {
     RemoteTargetEntry* targets{nullptr};
     void* targetConnections{nullptr};
     RemoteListingEntry* targetListings{nullptr};
-    OptionalConnectionId clientConnection{};
+    WtfAbi::ProgramOptional<unsigned> clientConnection;
     bool readyToPushListings{false};
     WtfAbi::String backendCommandsPath{};
     RemoteInspectorClient* client{nullptr};
-    OptionalClientCapabilities clientCapabilities{};
+    WtfAbi::ProgramOptional<ClientCapabilities> clientCapabilities;
     unsigned nextAvailableTargetIdentifier{1};
     int notifyToken{0};
     bool enabled{false};
@@ -324,12 +318,12 @@ static_assert(sizeof(RemoteAutomationTarget) == 16);
 static_assert(offsetof(RemoteAutomationTarget, identifier) == 8);
 static_assert(offsetof(RemoteAutomationTarget, isPaired) == 12);
 static_assert(offsetof(RemoteAutomationTarget, isPendingTermination) == 13);
-static_assert(sizeof(RemoteInspectorClientVtable) == 64);
+static_assert(sizeof(RemoteInspectorClientVtable) == 48);
+static_assert(sizeof(RemoteInspectorClientVtable610) == 56);
+static_assert(sizeof(RemoteInspectorClientVtable613) == 64);
 static_assert(sizeof(ClientCapabilities) == 24);
 static_assert(offsetof(ClientCapabilities, browserName) == 8);
 static_assert(offsetof(ClientCapabilities, browserVersion) == 16);
-static_assert(sizeof(OptionalClientCapabilities) == 32);
-static_assert(offsetof(OptionalClientCapabilities, hasValue) == 24);
 static_assert(sizeof(RemoteTargetEntry) == 16);
 static_assert(sizeof(RemoteListingEntry) == 16);
 static_assert(sizeof(RemoteInspectorVtable) == 40);

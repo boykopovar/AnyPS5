@@ -16,6 +16,8 @@
 namespace {
 
 using namespace InspectorTest;
+using NKWebKit::ProgramWebKitVersion;
+using NKWebKit::WebKitVersion;
 using NKWebKit::InspectorAbi::RemoteAutomationTarget;
 using NKWebKit::InspectorAbi::RemoteAutomationTargetVtable;
 using NKWebKit::InspectorAbi::RemoteControllableTarget;
@@ -26,6 +28,8 @@ using NKWebKit::InspectorAbi::RemoteInspectionTargetVtable;
 using NKWebKit::InspectorAbi::RemoteInspector;
 using NKWebKit::InspectorAbi::RemoteInspectorClient;
 using NKWebKit::InspectorAbi::RemoteInspectorClientVtable;
+using NKWebKit::InspectorAbi::RemoteInspectorClientVtable610;
+using NKWebKit::InspectorAbi::RemoteInspectorClientVtable613;
 using NKWebKit::InspectorAbi::RemoteInspectorServer;
 using NKWebKit::InspectorAbi::RemoteListingEntry;
 using NKWebKit::InspectorAbi::RemoteTargetEntry;
@@ -33,6 +37,10 @@ using NKWebKit::InspectorAbi::RemoteTargetType;
 using NKWebKit::InspectorAbi::StopSource;
 using NKWebKit::JsonAbi::Object;
 using NKWebKit::JsonAbi::RefPtr;
+
+std::uint8_t InspectionOf(bool isAllowed) {
+    return isAllowed != (ProgramWebKitVersion() == WebKitVersion::V616);
+}
 
 struct Page {
     RemoteInspectionTarget616 base{};
@@ -50,7 +58,7 @@ struct Page {
         table.url = [](const RemoteControllableTarget* self) APS5_VABI { return Make(Of(self).url); };
         table.hasLocalDebugger = [](const RemoteControllableTarget* self) APS5_VABI { return Of(self).hasDebugger; };
         base.vtable = &table;
-        base.inspection = isAllowed;
+        base.inspection = InspectionOf(isAllowed);
     }
     Page(const Page&) = delete;
     Page& operator=(const Page&) = delete;
@@ -59,7 +67,9 @@ struct Page {
     RemoteControllableTarget* Target() { return reinterpret_cast<RemoteControllableTarget*>(&base); }
     std::string Listing() const {
         const char* typeName = type == RemoteTargetType::WebPage ? "web-page" : type == RemoteTargetType::Page ? "page" : type == RemoteTargetType::JavaScript ? "javascript" : nullptr;
-        return "{\"name\":\"" + name + "\",\"url\":\"" + url + "\",\"targetID\":" + std::to_string(static_cast<int>(base.identifier)) + ",\"hasLocalDebugger\":" + (hasDebugger ? "true" : "false") + (typeName ? std::string(",\"type\":\"") + typeName + "\"}" : "}");
+        const std::string address = ",\"url\":\"" + url + "\"";
+        const bool isAddressSecond = ProgramWebKitVersion() != WebKitVersion::V610;
+        return "{\"name\":\"" + name + "\"" + (isAddressSecond ? address : "") + ",\"targetID\":" + std::to_string(static_cast<int>(base.identifier)) + ",\"hasLocalDebugger\":" + (hasDebugger ? "true" : "false") + (isAddressSecond ? "" : address) + (typeName ? std::string(",\"type\":\"") + typeName + "\"}" : "}");
     }
 };
 
@@ -90,11 +100,18 @@ struct Client {
     bool isAllowed{true};
     std::string name{"browser"};
     std::string version{"11"};
-    RemoteInspectorClientVtable table{};
+    RemoteInspectorClientVtable610 table610{};
+    RemoteInspectorClientVtable613 table613{};
 
     Client() {
         _ZN9Inspector15RemoteInspector6ClientC2Ev(&base);
-        table = *base.vtable;
+        if (ProgramWebKitVersion() == WebKitVersion::V610) Install(table610);
+        else Install(table613);
+    }
+
+    template<typename TVtable>
+    void Install(TVtable& table) {
+        table = *static_cast<const TVtable*>(base.vtable);
         table.remoteAutomationAllowed = [](const RemoteInspectorClient* self) APS5_VABI { return Of(self, 'a').isAllowed; };
         table.browserName = [](const RemoteInspectorClient* self) APS5_VABI { return Make(Of(self, 'n').name); };
         table.browserVersion = [](const RemoteInspectorClient* self) APS5_VABI { return Make(Of(self, 'v').version); };
@@ -175,8 +192,8 @@ void CheckConstruction() {
         Require(inspector.vtable && !reinterpret_cast<void* const*>(inspector.vtable)[-1] && !reinterpret_cast<void* const*>(inspector.vtable)[-2]);
         Require(!inspector.parsers && !inspector.parsersLock.byte && !inspector.mutex.byte);
         Require(!inspector.targets && !inspector.targetConnections && !inspector.targetListings);
-        Require(!inspector.clientConnection.hasValue && !inspector.readyToPushListings);
-        Require(!inspector.backendCommandsPath.impl && !inspector.client && !inspector.clientCapabilities.hasValue);
+        Require(!inspector.clientConnection.HasValue() && !inspector.readyToPushListings);
+        Require(!inspector.backendCommandsPath.impl && !inspector.client && !inspector.clientCapabilities.HasValue());
         Require(inspector.nextAvailableTargetIdentifier == 1 && !inspector.notifyToken);
         Require(inspector.enabled && !inspector.hasActiveDebugSession && !inspector.pushScheduled);
         Require(!inspector.parentProcessIdentifier && !inspector.shouldSendParentProcessInformation);
@@ -235,12 +252,12 @@ void CheckListings() {
             _ZN9Inspector15RemoteInspector34updateAutomaticInspectionCandidateEPNS_22RemoteInspectionTargetE(inspector.Get(), &page.base);
             RequireText(ListingOf(inspector, 1), isListed ? page.Listing() : "<missing>");
 
-            page.base.inspection = 0;
+            page.base.inspection = InspectionOf(false);
             _ZN9Inspector15RemoteInspector19updateTargetListingEj(inspector.Get(), 1);
             RequireText(ListingOf(inspector, 1), isListed ? page.Listing() : "<missing>");
             Require(_ZN9Inspector15RemoteInspector15updateTargetMapEPNS_24RemoteControllableTargetE(inspector.Get(), page.Target()));
             Require(ListingOf(inspector, 1) == "<missing>" && Count(inspector->targetListings) == 0);
-            page.base.inspection = 1;
+            page.base.inspection = InspectionOf(true);
             page.url = "again";
             _ZN9Inspector15RemoteInspector19updateTargetListingERKNS_24RemoteControllableTargetE(inspector.Get(), *page.Target());
             RequireText(ListingOf(inspector, 1), type == RemoteTargetType::ServiceWorker ? "<missing>" : page.Listing());
@@ -414,33 +431,46 @@ void CheckClient() {
     Inspector inspector;
     Client client;
     client.inspector = inspector.Get();
-    const auto& capabilities = inspector->clientCapabilities;
+    auto& capabilities = inspector->clientCapabilities;
+    const bool isWebKit610 = ProgramWebKitVersion() == WebKitVersion::V610;
+    const unsigned char* bytes = inspector.storage.data() + 80;
+    const unsigned char& flag = bytes[isWebKit610 ? 0 : 24];
+    const unsigned char* value = bytes + (isWebKit610 ? 8 : 0);
     _ZN9Inspector15RemoteInspector24updateClientCapabilitiesEv(inspector.Get());
-    Require(!capabilities.hasValue);
+    Require(!capabilities.HasValue() && !flag);
     inspector->client = &client.base;
     _ZN9Inspector15RemoteInspector24updateClientCapabilitiesEv(inspector.Get());
     RequireText(client.TakeCalls(), "anv");
-    Require(capabilities.hasValue && capabilities.value.remoteAutomationAllowed);
-    Require(Read(capabilities.value.browserName.impl) == "browser" && Read(capabilities.value.browserVersion.impl) == "11");
-    Require(capabilities.value.browserName.impl->refCount == 2);
-    const String kept = capabilities.value.browserName;
+    Require(flag == 1 && value[0] == 1 && reinterpret_cast<const unsigned char*>(&capabilities.Value()) == value);
+    Require(Read(capabilities.Value().browserName.impl) == "browser" && Read(capabilities.Value().browserVersion.impl) == "11");
+    Require(capabilities.Value().browserName.impl->refCount == 2);
+    const String kept = capabilities.Value().browserName;
     client.isAllowed = false;
     client.name = "other";
     client.version = "12";
     _ZN9Inspector15RemoteInspector27clientCapabilitiesDidChangeEv(inspector.Get());
     RequireText(client.TakeCalls(), "anv");
     Require(kept.impl->refCount == 2);
-    Require(capabilities.hasValue && !capabilities.value.remoteAutomationAllowed);
-    Require(Read(capabilities.value.browserName.impl) == "other" && Read(capabilities.value.browserVersion.impl) == "12");
+    Require(flag == 1 && !value[0]);
+    Require(Read(capabilities.Value().browserName.impl) == "other" && Read(capabilities.Value().browserVersion.impl) == "12");
     Require(!inspector->pushScheduled);
 
     inspector->hasActiveDebugSession = inspector->pushScheduled = inspector->readyToPushListings = true;
     _ZN9Inspector15RemoteInspector4stopEv(inspector.Get());
     RequireText(client.TakeCalls(), "c");
-    Require(!inspector->hasActiveDebugSession && !inspector->mutex.byte && capabilities.hasValue);
+    Require(!inspector->hasActiveDebugSession && !inspector->mutex.byte && flag);
     inspector->client = nullptr;
     _ZN9Inspector15RemoteInspector27clientCapabilitiesDidChangeEv(inspector.Get());
-    Require(!capabilities.hasValue && client.TakeCalls().empty());
+    Require(!capabilities.HasValue() && !flag && client.TakeCalls().empty());
+
+    {
+        Inspector destroyed;
+        client.inspector = destroyed.Get();
+        destroyed->client = &client.base;
+        _ZN9Inspector15RemoteInspector24updateClientCapabilitiesEv(destroyed.Get());
+        Require(destroyed->clientCapabilities.HasValue());
+    }
+    client.TakeCalls();
 
     alignas(8) unsigned char storage[16];
     std::memset(storage, 0xA5, sizeof(storage));
@@ -449,10 +479,14 @@ void CheckClient() {
         plain->vtable = nullptr;
         if (i) _ZN9Inspector15RemoteInspector6ClientC2ERKS1_(plain, &client.base);
         else _ZN9Inspector15RemoteInspector6ClientC2Ev(plain);
-        Require(plain->vtable && plain->vtable != &client.table && storage[8] == 0xA5);
+        Require(plain->vtable && plain->vtable != client.base.vtable && storage[8] == 0xA5);
         Require(!plain->vtable->browserName(plain).impl && !plain->vtable->browserVersion(plain).impl);
-        plain->vtable->requestedDebuggablesToWakeUp(plain);
-        RequireVtable(plain->vtable, {2, 5, 7}, 8);
+        if (isWebKit610) {
+            RequireVtable(plain->vtable, {2, 5, 6}, 7);
+        } else {
+            static_cast<const RemoteInspectorClientVtable613*>(plain->vtable)->requestedDebuggablesToWakeUp(plain);
+            RequireVtable(plain->vtable, {2, 5, 7}, 8);
+        }
         RequireGuestFault([plain] { plain->vtable->deletingDestructor(plain); });
         plain->vtable->completeDestructor(plain);
     }
@@ -559,7 +593,14 @@ void CheckConnectedClient() {
     Require(!inspector->pushScheduled);
     inspector->readyToPushListings = true;
     _ZN9Inspector15RemoteInspector15pushListingsNowEv(inspector.Get());
-    inspector->clientConnection = {7, true};
+    inspector->clientConnection.Set(7);
+    const bool isWebKit610 = ProgramWebKitVersion() == WebKitVersion::V610;
+    const unsigned char* bytes = inspector.storage.data() + (isWebKit610 ? 48 : 52);
+    const unsigned char* value = inspector.storage.data() + (isWebKit610 ? 52 : 48);
+    Require(bytes[0] == 1 && value[0] == 7 && !value[1] && !value[2] && !value[3]);
+    RequireThrows<std::runtime_error>([&inspector] { _ZN9Inspector15RemoteInspector15pushListingsNowEv(inspector.Get()); });
+    RequireThrows<std::runtime_error>([&inspector] { _ZN9Inspector15RemoteInspector16pushListingsSoonEv(inspector.Get()); });
+    Require(!inspector->pushScheduled && !inspector->mutex.byte);
     inspector->pushScheduled = true;
     _ZN9Inspector15RemoteInspector16pushListingsSoonEv(inspector.Get());
     inspector->readyToPushListings = false;
@@ -567,6 +608,15 @@ void CheckConnectedClient() {
     Page page;
     inspector.Register(page.Target());
     RequireText(ListingOf(inspector, 1), page.Listing());
+}
+
+void CheckWebKitVersions() {
+    for (const std::uint32_t version : {0x03000000U, 0x04500000U, 0x05500000U, 0x06000000U, 0x09000000U, 0U}) {
+        ProgramSdkVersion::Set(version);
+        CheckClient();
+        CheckListings();
+        CheckConnectedClient();
+    }
 }
 
 void CheckControllableTarget() {
@@ -770,6 +820,7 @@ int main() {
         &CheckStartAndStop,
         &CheckSetup,
         &CheckConnectedClient,
+        &CheckWebKitVersions,
         &CheckControllableTarget,
         &CheckInspectionTarget,
         &CheckInspectionTargetVersions,
