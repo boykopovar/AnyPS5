@@ -185,6 +185,23 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout), (2, ""))
         self.assertFalse(path.exists())
 
+    def test_closed_output_pipe_is_quiet_for_text_and_json_previews(self):
+        path = self.root / "command"
+        for options in ([], ["--json"]):
+            with self.subTest(options=options):
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run([sys.executable,
+                                             str(Path(__file__).resolve().parents[1] / "preview_pad_input.py"),
+                                             str(path), "cross", *options],
+                                            stdout=write_fd, stderr=subprocess.PIPE, timeout=15)
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b"")
+                self.assertFalse(path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
