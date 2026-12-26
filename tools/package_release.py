@@ -152,12 +152,105 @@ def write_tar_archive(target, entries, epoch):
                     archive.addfile(info, content)
 
 
+def native_license_inventory(expected, platform, build, auxiliary_runtimes=()):
+    rows = []
+
+    def add(triggers, source, destination):
+        if isinstance(triggers, str):
+            triggers = [triggers]
+        source = Path(source)
+        rows.append({"triggering_libraries": sorted(triggers), "source": str(source),
+                     "destination": destination, "missing": not source.is_file()})
+
+    add("all native packages", ROOT / "LICENSE", "libs/LICENSE")
+    rules = (
+        ({"libSceJemspace.prx"}, "3rdparty/jemalloc/COPYING", "libs/licenses/jemalloc.txt"),
+        ({"libSceAgcDriver.prx"}, "3rdparty/glslang/LICENSE.txt", "libs/licenses/glslang.txt"),
+        ({"libcurl.prx"}, "3rdparty/curl/COPYING", "libs/licenses/curl.txt"),
+        ({"libcurl.prx", "libSceHttp2.prx"}, "3rdparty/nghttp2/COPYING", "libs/licenses/nghttp2.txt"),
+        ({"libcurl.prx", "libSceSsl.prx"}, "3rdparty/mbedtls/LICENSE", "libs/licenses/mbedtls.txt"),
+        ({"libharfbuzz.prx"}, "3rdparty/harfbuzz/COPYING", "libs/licenses/harfbuzz.txt"),
+        ({"libharfbuzz.prx"}, "3rdparty/harfbuzz/src/ms-use/COPYING", "libs/licenses/harfbuzz-ms-use.txt"),
+        ({"libcairo.prx"}, "3rdparty/cairo/COPYING", "libs/licenses/cairo.txt"),
+        ({"libcairo.prx"}, "3rdparty/cairo/COPYING-LGPL-2.1", "libs/licenses/cairo-lgpl-2.1.txt"),
+        ({"libcairo.prx"}, "3rdparty/cairo/COPYING-MPL-1.1", "libs/licenses/cairo-mpl-1.1.txt"),
+        ({"libcairo.prx"}, "3rdparty/pixman/COPYING", "libs/licenses/pixman.txt"),
+        ({"libcairo.prx"}, "3rdparty/libpng/LICENSE", "libs/licenses/libpng.txt"),
+        ({"libwebrtc.prx"}, "3rdparty/libfvad/LICENSE", "libs/licenses/libfvad.txt"),
+        ({"libwebrtc.prx"}, "3rdparty/libfvad/PATENTS", "libs/licenses/libfvad-patents.txt"),
+        ({"libwebrtc.prx"}, "3rdparty/libyuv/LICENSE", "libs/licenses/libyuv.txt"),
+        ({"libwebrtc.prx"}, "3rdparty/libyuv/PATENTS", "libs/licenses/libyuv-patents.txt"),
+        ({"libSceIcu.prx"}, "3rdparty/icu/LICENSE", "libs/licenses/icu.txt"),
+        ({"libSceAjm.native.prx"}, "3rdparty/vgmstream/COPYING", "libs/licenses/vgmstream.txt"),
+        ({"libSceAjm.prx", "libSceAjm.native.prx", "libSceAudiodec.prx", "libSceAudiodec.native.prx"},
+         "3rdparty/LibAtrac9/LICENSE", "libs/licenses/libatrac9.txt"),
+        ({"libSceVorbisDec.prx"}, "3rdparty/ogg/COPYING", "libs/licenses/ogg.txt"),
+        ({"libSceVorbisDec.prx"}, "3rdparty/vorbis/COPYING", "libs/licenses/vorbis.txt"),
+        ({"libSceOpusDec.prx", "libSceOpusCeltDec.prx"}, "3rdparty/opus/COPYING", "libs/licenses/opus.txt"),
+        ({"libSceNKWebKit.prx"}, "3rdparty/quickjs/LICENSE", "libs/licenses/quickjs.txt"),
+        ({"libSceJxr.prx"}, "3rdparty/jxrlib/LICENSE", "libs/licenses/jxrlib.txt"),
+    )
+    for triggers, source, destination in rules:
+        matched = sorted(expected & triggers)
+        if matched:
+            add(matched, ROOT / source, destination)
+    jpeg_triggers = {"libSceAgcDriver.prx", "libSceImageUtil.prx", "libSceJpegDec.prx", "libSceJpegEnc.prx",
+                     "libSceJpegParser.prx", "libSceNKWebKitRequirements.prx", "libSceZlib.prx"}
+    matched = sorted(expected & jpeg_triggers)
+    for name in ("LICENSE.md", "README.ijg"):
+        if matched:
+            add(matched, ROOT / "3rdparty/libjpeg-turbo" / name, "libs/licenses/libjpeg-turbo/" + name)
+    webkit = {"libSceNKWebKitRequirements.prx"}
+    if expected & webkit:
+        for source, destination in (
+            ("sqlite/LICENSE.md", "sqlite.txt"), ("libwpe/COPYING", "libwpe.txt"),
+            ("libpsl/COPYING", "libpsl/COPYING"), ("libpsl/src/LICENSE.chromium", "libpsl/LICENSE.chromium"),
+            ("libpsl/list/LICENSE", "libpsl/list/LICENSE"),
+            ("libpsl/list/public_suffix_list.dat", "libpsl/list/public_suffix_list.dat"),
+            ("libxml2/Copyright", "libxml2/Copyright"),
+        ):
+            add(webkit, ROOT / "3rdparty" / source, "libs/licenses/" + destination)
+        add(webkit, ROOT / "core/libs/prx/libSceNKWebKitRequirements/libxml2-NOTICES.txt",
+            "libs/licenses/libxml2/NOTICES.txt")
+    fontconfig = {"libfontconfig.prx"}
+    if expected & fontconfig:
+        add(fontconfig, ROOT / "3rdparty/fontconfig/COPYING", "libs/licenses/fontconfig.txt")
+        add(fontconfig, ROOT / "core/libs/prx/libfontconfig/Unicode-LICENSE.txt", "libs/licenses/fontconfig-unicode.txt")
+    if platform == "windows":
+        add("Windows runtime", ROOT / "core/libs/Winpthreads-COPYING.txt", "libs/licenses/winpthreads.txt")
+    add("all native packages", ROOT / "3rdparty/mimalloc/LICENSE", "libs/licenses/mimalloc.txt")
+    zstd = sorted(expected & {"libc.prx", "libSceAgcDriver.prx"})
+    if zstd:
+        add(zstd, ROOT / "3rdparty/zstd/LICENSE", "libs/licenses/zstd.txt")
+    ffmpeg = sorted(expected & {"libSceAjm.native.prx", "libSceAudiodec.prx", "libSceAvPlayer.prx",
+                                "libSceVdecCore.prx", "libSceVideodec2.prx"})
+    if ffmpeg:
+        manifest = build / "release-ffmpeg-notices.txt"
+        notice_root = None
+        if manifest.is_file():
+            notice_root = Path(manifest.read_text(encoding="utf-8").removesuffix("\n"))
+            if not notice_root.is_absolute():
+                raise RuntimeError(f"Invalid FFmpeg notice directory in: {manifest}")
+        for name in ("copyright", "SOURCE.txt"):
+            source = manifest if notice_root is None else notice_root / name
+            add(ffmpeg, source, "libs/licenses/ffmpeg/" + name)
+    if any(runtime.name.startswith("libTracyClient.") for runtime in auxiliary_runtimes):
+        add("Tracy runtime", ROOT / "3rdparty/tracy/LICENSE", "libs/licenses/tracy.txt")
+    freetype = sorted(expected & {"libharfbuzz.prx", "libSceFreeType.prx", "libSceFreeTypeOt.prx", "libSceFontFt.prx"})
+    for source, name in (("LICENSE.TXT", "freetype-licenses.txt"), ("docs/FTL.TXT", "freetype-ftl.txt"),
+                         ("src/bdf/README", "freetype-bdf.txt"), ("src/pcf/README", "freetype-pcf.txt")):
+        if freetype:
+            add(freetype, ROOT / "3rdparty/freetype" / source, "libs/licenses/" + name)
+    return sorted(rows, key=lambda row: row["destination"])
+
+
 def package(platform, build, output, version):
     if not re.fullmatch(r"v[0-9A-Za-z][0-9A-Za-z._-]*", version) or version.endswith("."):
         raise ValueError(f"Invalid release tag for asset filenames: {version}")
     epoch = package_headers.source_date_epoch()
     libraries = sorted((build / "core/libs/libs").glob("*.prx"))
-    expected = {f"{directory.name}.prx" for directory in (ROOT / "core/libs/prx").iterdir() if directory.is_dir() and not directory.name.startswith(".")}
+    expected = {f"{directory.name}.prx" for directory in (ROOT / "core/libs/prx").iterdir()
+                if directory.is_dir() and not directory.name.startswith(".")}
     if linux_sanitizer_build(platform, build):
         expected.discard("libSceAddressSanitizer.prx")
     missing = expected - {library.name for library in libraries}
@@ -165,87 +258,21 @@ def package(platform, build, output, version):
         raise RuntimeError(f"Missing patched libraries: {', '.join(sorted(missing))}")
     executable = "relinker.exe" if platform == "windows" else "relinker"
     files = [library for library in libraries if library.name in expected]
-    licenses = [(ROOT / "LICENSE", "libs/LICENSE")]
-    if "libSceJemspace.prx" in expected:
-        licenses.append((ROOT / "3rdparty/jemalloc/COPYING", "libs/licenses/jemalloc.txt"))
-    if "libSceAgcDriver.prx" in expected:
-        licenses.append((ROOT / "3rdparty/glslang/LICENSE.txt", "libs/licenses/glslang.txt"))
-    if "libcurl.prx" in expected:
-        licenses.append((ROOT / "3rdparty/curl/COPYING", "libs/licenses/curl.txt"))
-    if expected & {"libcurl.prx", "libSceHttp2.prx"}:
-        licenses.append((ROOT / "3rdparty/nghttp2/COPYING", "libs/licenses/nghttp2.txt"))
-    if expected & {"libcurl.prx", "libSceSsl.prx"}:
-        licenses.append((ROOT / "3rdparty/mbedtls/LICENSE", "libs/licenses/mbedtls.txt"))
-    if "libharfbuzz.prx" in expected:
-        licenses.append((ROOT / "3rdparty/harfbuzz/COPYING", "libs/licenses/harfbuzz.txt"))
-        licenses.append((ROOT / "3rdparty/harfbuzz/src/ms-use/COPYING", "libs/licenses/harfbuzz-ms-use.txt"))
-    if "libcairo.prx" in expected:
-        licenses.append((ROOT / "3rdparty/cairo/COPYING", "libs/licenses/cairo.txt"))
-        licenses.append((ROOT / "3rdparty/cairo/COPYING-LGPL-2.1", "libs/licenses/cairo-lgpl-2.1.txt"))
-        licenses.append((ROOT / "3rdparty/cairo/COPYING-MPL-1.1", "libs/licenses/cairo-mpl-1.1.txt"))
-        licenses.append((ROOT / "3rdparty/pixman/COPYING", "libs/licenses/pixman.txt"))
-        licenses.append((ROOT / "3rdparty/libpng/LICENSE", "libs/licenses/libpng.txt"))
-    if "libwebrtc.prx" in expected:
-        licenses.append((ROOT / "3rdparty/libfvad/LICENSE", "libs/licenses/libfvad.txt"))
-        licenses.append((ROOT / "3rdparty/libfvad/PATENTS", "libs/licenses/libfvad-patents.txt"))
-        licenses.append((ROOT / "3rdparty/libyuv/LICENSE", "libs/licenses/libyuv.txt"))
-        licenses.append((ROOT / "3rdparty/libyuv/PATENTS", "libs/licenses/libyuv-patents.txt"))
-    if "libSceIcu.prx" in expected:
-        licenses.append((ROOT / "3rdparty/icu/LICENSE", "libs/licenses/icu.txt"))
-    if "libSceAjm.native.prx" in expected:
-        licenses.append((ROOT / "3rdparty/vgmstream/COPYING", "libs/licenses/vgmstream.txt"))
-    if expected & {"libSceAjm.prx", "libSceAjm.native.prx", "libSceAudiodec.prx", "libSceAudiodec.native.prx"}:
-        licenses.append((ROOT / "3rdparty/LibAtrac9/LICENSE", "libs/licenses/libatrac9.txt"))
-    if "libSceVorbisDec.prx" in expected:
-        licenses.append((ROOT / "3rdparty/ogg/COPYING", "libs/licenses/ogg.txt"))
-        licenses.append((ROOT / "3rdparty/vorbis/COPYING", "libs/licenses/vorbis.txt"))
-    if expected & {"libSceOpusDec.prx", "libSceOpusCeltDec.prx"}:
-        licenses.append((ROOT / "3rdparty/opus/COPYING", "libs/licenses/opus.txt"))
-    if "libSceNKWebKit.prx" in expected:
-        licenses.append((ROOT / "3rdparty/quickjs/LICENSE", "libs/licenses/quickjs.txt"))
-    if "libSceJxr.prx" in expected:
-        licenses.append((ROOT / "3rdparty/jxrlib/LICENSE", "libs/licenses/jxrlib.txt"))
+    auxiliary_runtimes = native_auxiliary_runtimes(platform, build)
+    files.extend(auxiliary_runtimes)
+    inventory = native_license_inventory(expected, platform, build, auxiliary_runtimes)
+    licenses = [(Path(row["source"]), row["destination"]) for row in inventory]
+    ffmpeg_libraries = {"libSceAjm.native.prx", "libSceAudiodec.prx", "libSceAvPlayer.prx",
+                        "libSceVdecCore.prx", "libSceVideodec2.prx"}
+    if expected & ffmpeg_libraries and not (build / "release-ffmpeg-notices.txt").is_file():
+        raise RuntimeError(f"Missing FFmpeg notice manifest: {build / 'release-ffmpeg-notices.txt'}; reconfigure the build")
     needs_jpeg_notices = bool(expected & {"libSceAgcDriver.prx", "libSceImageUtil.prx", "libSceJpegDec.prx",
                                           "libSceJpegEnc.prx", "libSceJpegParser.prx",
                                           "libSceNKWebKitRequirements.prx", "libSceZlib.prx"})
-    if needs_jpeg_notices:
-        for name in ("LICENSE.md", "README.ijg"):
-            licenses.append((ROOT / "3rdparty/libjpeg-turbo" / name, "libs/licenses/libjpeg-turbo/" + name))
-    if "libSceNKWebKitRequirements.prx" in expected:
-        licenses.extend((ROOT / "3rdparty" / source, "libs/licenses/" + destination) for source, destination in (
-            ("sqlite/LICENSE.md", "sqlite.txt"),
-            ("libwpe/COPYING", "libwpe.txt"),
-            ("libpsl/COPYING", "libpsl/COPYING"),
-            ("libpsl/src/LICENSE.chromium", "libpsl/LICENSE.chromium"),
-            ("libpsl/list/LICENSE", "libpsl/list/LICENSE"),
-            ("libpsl/list/public_suffix_list.dat", "libpsl/list/public_suffix_list.dat"),
-            ("libxml2/Copyright", "libxml2/Copyright"),
-        ))
-        notices = ROOT / "core/libs/prx/libSceNKWebKitRequirements/libxml2-NOTICES.txt"
-        licenses.append((notices, "libs/licenses/libxml2/NOTICES.txt"))
-    if "libfontconfig.prx" in expected:
-        licenses.append((ROOT / "3rdparty/fontconfig/COPYING", "libs/licenses/fontconfig.txt"))
-        licenses.append((ROOT / "core/libs/prx/libfontconfig/Unicode-LICENSE.txt", "libs/licenses/fontconfig-unicode.txt"))
+    needs_freetype_notices = bool(expected & {"libharfbuzz.prx", "libSceFreeType.prx", "libSceFreeTypeOt.prx", "libSceFontFt.prx"})
     if platform == "windows":
         runtime = windows_runtime(build)
         files.extend(runtime / name for name in ("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll"))
-        winpthreads_notice = ROOT / "core/libs/Winpthreads-COPYING.txt"
-        licenses.append((winpthreads_notice, "libs/licenses/winpthreads.txt"))
-    licenses.append((ROOT / "3rdparty/mimalloc/LICENSE", "libs/licenses/mimalloc.txt"))
-    if expected & {"libc.prx", "libSceAgcDriver.prx"}:
-        licenses.append((ROOT / "3rdparty/zstd/LICENSE", "libs/licenses/zstd.txt"))
-    if expected & {"libSceAjm.native.prx", "libSceAudiodec.prx", "libSceAvPlayer.prx", "libSceVdecCore.prx", "libSceVideodec2.prx"}:
-        ffmpeg_manifest = build / "release-ffmpeg-notices.txt"
-        if not ffmpeg_manifest.is_file():
-            raise RuntimeError(f"Missing FFmpeg notice manifest: {ffmpeg_manifest}; reconfigure the build")
-        ffmpeg_notices = Path(ffmpeg_manifest.read_text(encoding="utf-8").removesuffix("\n"))
-        if not ffmpeg_notices.is_absolute():
-            raise RuntimeError(f"Invalid FFmpeg notice directory in: {ffmpeg_manifest}")
-        licenses.extend((ffmpeg_notices / name, "libs/licenses/ffmpeg/" + name) for name in ("copyright", "SOURCE.txt"))
-    auxiliary_runtimes = native_auxiliary_runtimes(platform, build)
-    if any(runtime.name.startswith("libTracyClient.") for runtime in auxiliary_runtimes):
-        licenses.append((ROOT / "3rdparty/tracy/LICENSE", "libs/licenses/tracy.txt"))
-    files.extend(auxiliary_runtimes)
     unpatched = [(build / "core/libs/libs/unpatched" / name, "libs/" + name) for name in sorted(expected)]
     unpatched.extend((file, "libs/" + file.name) for file in files if file.suffix != ".prx")
     if platform == "windows":
@@ -264,10 +291,6 @@ def package(platform, build, output, version):
             raise RuntimeError("Import library manifest does not match release libraries")
         unpatched.extend((imports[name], "libs/implib/" + imports[name].name) for name in sorted(imports))
     binary = build / "core/relinker" / executable
-    needs_freetype_notices = bool(expected & {"libharfbuzz.prx", "libSceFreeType.prx", "libSceFreeTypeOt.prx", "libSceFontFt.prx"})
-    if needs_freetype_notices:
-        for source, name in (("LICENSE.TXT", "freetype-licenses.txt"), ("docs/FTL.TXT", "freetype-ftl.txt"), ("src/bdf/README", "freetype-bdf.txt"), ("src/pcf/README", "freetype-pcf.txt")):
-            licenses.append((ROOT / "3rdparty/freetype" / source, "libs/licenses/" + name))
     for file in [*files, binary, *(source for source, _ in licenses), *(source for source, _ in unpatched)]:
         if not file.is_file() or file.stat().st_size == 0:
             raise RuntimeError(f"Missing or empty release file: {file}")
@@ -519,8 +542,28 @@ def main(argv=None):
     parser.add_argument("--docs", type=Path,
                         help="collect Markdown files from this directory. docs/user also includes the root README and translation archives. With --revision, use a clean checkout of "
                         "that commit and set GITHUB_REPOSITORY to its GitHub repository when packaging a fork")
-    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--license-inventory", action="store_true",
+                        help="print the native license notice inventory without packaging")
     args = parser.parse_args(argv)
+    if args.license_inventory:
+        if args.platform not in ("linux", "windows") or args.build is None or any(
+                value is not None for value in (args.output, args.version, args.revision, args.docs)):
+            parser.error("--license-inventory requires --platform linux|windows and --build; it cannot be combined with packaging options")
+        try:
+            build = resolve_release_path(args.build)
+            expected = {f"{directory.name}.prx" for directory in (ROOT / "core/libs/prx").iterdir()
+                        if directory.is_dir() and not directory.name.startswith(".")}
+            if linux_sanitizer_build(args.platform, build):
+                expected.discard("libSceAddressSanitizer.prx")
+            auxiliary = native_auxiliary_runtimes(args.platform, build)
+            inventory = native_license_inventory(expected, args.platform, build, auxiliary)
+        except (RuntimeError, ValueError, OSError) as error:
+            parser.error(str(error))
+        print(json.dumps({"licenses": inventory}, ensure_ascii=False, indent=2))
+        return 0
+    if args.output is None:
+        parser.error("--output is required when not using --license-inventory")
     try:
         output = resolve_release_path(args.output)
         if args.docs is not None:
