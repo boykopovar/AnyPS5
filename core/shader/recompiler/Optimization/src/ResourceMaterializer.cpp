@@ -163,6 +163,18 @@ bool oneFragmentImage(const DescriptorValue& descriptor) {
     return baseLevel == 0u && fragments == 0u && maxMip == 0u;
 }
 
+bool multisampledImage(const DescriptorValue& descriptor) {
+    const auto type = rawImageType(descriptor);
+    return (type == ImageType::Color2DMsaa || type == ImageType::Color2DMsaaArray) && !oneFragmentImage(descriptor);
+}
+
+std::uint32_t alphaSelectsAsRed(std::uint32_t swizzle) {
+    for (std::uint32_t shift = 0u; shift < 12u; shift += 3u) {
+        if (((swizzle >> shift) & 7u) == 7u) swizzle ^= 3u << shift;
+    }
+    return swizzle;
+}
+
 bool multisampledDimension(RdnaImageDimension dimension) {
     return dimension == RdnaImageDimension::Dim2DMsaa || dimension == RdnaImageDimension::Dim2DMsaaArray;
 }
@@ -401,7 +413,9 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
         }
         if (!base.packed) decoded.byTexelBytes = eightBit ? 1u : 2u;
     }
-    const bool nativeRepacked = (format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format11_11_10Float) && !storage && !base.packed;
+    const bool rawSamples = format == IrBufferFormat::Format10_11_11Float && multisampledImage(descriptor);
+    const bool nativeRepacked = (format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format11_11_10Float) && !storage && !base.packed && !rawSamples;
+    const auto shaderSwizzle = rawSamples ? alphaSelectsAsRed(descriptorImageSwizzle(descriptor)) : descriptorImageSwizzle(descriptor);
     const auto remappedFormat = storage ? RemapStorageTextureFormat(format) : RemapTextureFormat(format);
     const bool alphaFloat = format == IrBufferFormat::Format6E4Float;
     decoded.conversionFormat = remappedFormat != format && !nativeRepacked ? format : IrBufferFormat::Invalid;
@@ -425,7 +439,7 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
             if (!base.depthBitsCompatible) return rejectImage(PoisonReason::Conversion, "samples a converted image with 16-bit data, which is not implemented");
         }
         for (std::uint32_t component = 0; component < 4u; ++component) {
-            if (format != IrBufferFormat::Format2_10_10_10UNorm && !alphaFloat && !(storage && component == 3u) && !(format == IrBufferFormat::Format10_11_11UNorm && descriptorImageSwizzle(descriptor) == ShaderImageIdentitySwizzle && base.srgbDecodeCompatible) && ((descriptorImageSwizzle(descriptor) >> (component * 3u)) & 7u) == 7u) return rejectImage(PoisonReason::Conversion, "selects a channel the converted image format does not have");
+            if (format != IrBufferFormat::Format2_10_10_10UNorm && !alphaFloat && !(storage && component == 3u) && !(format == IrBufferFormat::Format10_11_11UNorm && shaderSwizzle == ShaderImageIdentitySwizzle && base.srgbDecodeCompatible) && ((shaderSwizzle >> (component * 3u)) & 7u) == 7u) return rejectImage(PoisonReason::Conversion, "selects a channel the converted image format does not have");
         }
     }
     if (decoded.fmask && format != IrBufferFormat::Fmask32_S8_F8) decoded.conversionFormat = FmaskExpansion;
@@ -434,7 +448,7 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
         return rejectImage(PoisonReason::SrgbUnsupported, "samples or gathers an sRGB image the device cannot sample, which is not implemented");
     }
     if (storage || decoded.conversionFormat != IrBufferFormat::Invalid) {
-        decoded.shaderSwizzle = descriptorImageSwizzle(descriptor);
+        decoded.shaderSwizzle = shaderSwizzle;
     }
     const bool wideSint = format == IrBufferFormat::Format32SInt || format == IrBufferFormat::Format32_32SInt || format == IrBufferFormat::Format32_32_32_32SInt;
     const bool narrowSint = format == IrBufferFormat::Format8SInt || format == IrBufferFormat::Format16SInt || format == IrBufferFormat::Format8_8SInt || format == IrBufferFormat::Format16_16SInt || format == IrBufferFormat::Format8_8_8_8SInt || format == IrBufferFormat::Format16_16_16_16SInt;

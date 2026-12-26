@@ -90,6 +90,12 @@ constexpr std::uint32_t Format8888Sint = 61;
 constexpr std::uint32_t Format8Uint = 5;
 constexpr std::uint32_t Float10_11_11Info = 0x0718u;
 constexpr std::uint32_t Format11_11_10Float = 36;
+constexpr std::uint32_t Format10_11_11Float = 43;
+constexpr std::uint32_t DrawnFloat11_11_10 = 0x600e01a0u;
+constexpr std::array<float, 3> DrawnFloat10_11_11AsReversed{2048.0f, 8192.0f, 0.125f};
+constexpr std::uint32_t SelectXyzw = 0xfacu;
+constexpr std::uint32_t SelectXyz1 = 0x3acu;
+constexpr std::uint32_t SelectZyx1 = 0x32eu;
 constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t Format16Unorm = 7;
 constexpr std::uint32_t Type2DMsaa = 14;
@@ -390,6 +396,21 @@ void CheckPackedFloatSamples(const std::vector<std::array<float, 4>>& loaded) {
         ++drawn;
     }
     Require(drawn != 0, "no sample of the 10_11_11 float target holds the drawn color");
+}
+
+void CheckReversedPackedFloatSamples(const std::vector<std::array<float, 4>>& loaded, const std::array<float, 3>& color, std::uint32_t select, bool covered, const char* what) {
+    const bool reversed = select == SelectZyx1;
+    const std::array<float, 4> expected{color[reversed ? 2 : 0], color[1], color[reversed ? 0 : 2], select == SelectXyzw ? color[0] : 1.0f};
+    const std::array<float, 4> background{0.0f, 0.0f, 0.0f, select == SelectXyzw ? 0.0f : 1.0f};
+    std::size_t drawn = 0;
+    for (const auto& texel : loaded) {
+        if (!covered && texel == background) continue;
+        char text[256];
+        std::snprintf(text, sizeof(text), "a sample of %s read through a format 43 descriptor reads (%g, %g, %g, %g) instead of (%g, %g, %g, %g)", what, texel[0], texel[1], texel[2], texel[3], expected[0], expected[1], expected[2], expected[3]);
+        Require(texel == expected, text);
+        ++drawn;
+    }
+    Require(drawn != 0, std::string("no sample of ") + what + " holds the drawn color");
 }
 
 void CheckUintSamples(const std::vector<std::array<float, 4>>& loaded) {
@@ -3638,6 +3659,20 @@ int main(int argc, char** argv) {
         CheckPackedFloatSamples(packedSamples);
         CheckFirstSampleReads(*device, TargetDescriptor(packedFloat, SampleShift, Format11_11_10Float), packedSamples, true, "from a 4x 10_11_11 float target read through a format 36 descriptor");
         std::puts("a 4x 10_11_11 float color target loaded through a format 36 (11_11_10 float) texture descriptor reads its drawn color");
+        Block packedAsReversed(4u * BlockBytes);
+        Draw(*device, TargetState(DecodePackedFloatTarget(packedAsReversed)));
+        Block reversedMemory(BlockBytes);
+        StoreWords(reversedMemory, BlockBytes, DrawnFloat11_11_10);
+        for (const auto select : {SelectXyzw, SelectXyz1, SelectZyx1}) {
+            const auto load = [&](const Block& block) {
+                auto texture = TargetDescriptor(block, SampleShift, Format10_11_11Float);
+                texture[3] = (texture[3] & ~0xfffu) | select;
+                return LoadSamples(*device, texture);
+            };
+            CheckReversedPackedFloatSamples(load(packedAsReversed), DrawnFloat10_11_11AsReversed, select, false, "a drawn 4x 10_11_11 float target");
+            CheckReversedPackedFloatSamples(load(reversedMemory), {Drawn[0], Drawn[1], Drawn[2]}, select, true, "11_11_10 float memory no draw rendered to");
+        }
+        std::puts("4x samples loaded through a format 43 (10_11_11 float) texture descriptor read the words' colors, drawn or from memory, under XYZW, XYZ1 and ZYX1 selects, and W repeats X");
         Block integer(4u * BlockBytes);
         Block signedFill(BlockBytes);
         if ((AgcDriver::VulkanDeviceTestAccess::ContextOf(*device).limits.sampledImageIntegerSampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0) {
