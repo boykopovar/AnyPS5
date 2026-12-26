@@ -63,8 +63,21 @@ void CheckPortableCompute(const std::filesystem::path& path) {
             !rebased.request.target.bindlessImages && !rebased.request.target.float64DenormPreserve &&
             !rebased.request.context.convertedSamples && !rebased.request.context.layerRowSamples &&
             rebased.request.context.waveSize == 64, "origin target flags survived local retargeting");
+    auto sharedAtomics = request;
+    sharedAtomics.target.sharedInt64Atomics = true;
+    auto exactAtomics = exact;
+    exactAtomics.request = RequestSerializer{}.Serialize(sharedAtomics);
+    exactAtomics.id = PipelineRequestInputId(exactAtomics);
+    Require(exactAtomics.id != exact.id && RequestSerializer{}.Deserialize(exactAtomics.request).request.target.sharedInt64Atomics,
+        "a stored request lost the shared 64-bit atomics of its target");
+    auto atomicsDestination = destination;
+    atomicsDestination.sharedInt64Atomics = true;
+    Require(!DecodePipelineInputForTarget(exactAtomics, destination).request.target.sharedInt64Atomics &&
+            DecodePipelineInputForTarget(exact, atomicsDestination).request.target.sharedInt64Atomics,
+        "shared 64-bit atomics do not follow the local target");
 
     const auto encoded = MakePortableComputeInput(request, origin, expected, true, false);
+    Require(MakePortableComputeInput(sharedAtomics, origin, expected, true, false).id == encoded.id, "portable ID depends on shared 64-bit atomics");
     request.target = destination;
     Require(MakePortableComputeInput(request, origin, expected, true, false).id == encoded.id, "portable ID depends on the origin target");
     Require(AppendPortableComputeInput(path, encoded), "portable compute was not appended");
@@ -93,6 +106,9 @@ void CheckPortableCompute(const std::filesystem::path& path) {
             resolved.request->request.shader.header.data() == headerBytes.data() &&
             resolved.request->request.target.maxImageArrayLayers == destination.maxImageArrayLayers,
         "resolved compute shader did not relocate or inject local target");
+    const auto resolvedAtomics = ResolvePortableComputeInput(portable, &localShader, atomicsDestination, false);
+    Require(resolvedAtomics.Ok() && resolvedAtomics.request->request.target.sharedInt64Atomics && !resolved.request->request.target.sharedInt64Atomics,
+        "a resolved compute shader does not take shared 64-bit atomics from the local target");
 
     Require(ResolvePortableComputeInput(portable, nullptr, destination, false).status == PortableResolveStatus::MissingShader,
         "missing compute shader did not report MissingShader");
@@ -738,7 +754,9 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
         budgeted.requests.front().id == legacyRequest.id && budgeted.portableCompute.size() == 7 &&
         budgeted.skipped.size() == 1 &&
         budgeted.skipped.contains("unreadable: pipeline input records exceed the 512 MiB a read holds in memory") &&
-        budgeted.skipped.at("unreadable: pipeline input records exceed the 512 MiB a read holds in memory") == 1,
+        budgeted.skipped.at("unreadable: pipeline input records exceed the 512 MiB a read holds in memory") == 1 &&
+        SkipsOnlyPortableInputs(budgeted, "unreadable: pipeline input records exceed the 512 MiB a read holds in memory") &&
+        !SkipsOnlyPortableInputs(budgeted, "unreadable: torn tail"),
         "portable records displaced a legacy request under the 512 MiB budget");
 
     const auto sizedCompute = [&](char tag, std::size_t bytes) {
@@ -1011,6 +1029,115 @@ void RehashRecordHeader(std::vector<std::byte>& record) {
     std::memcpy(record.data() + hashedBytes, &hash, sizeof(hash));
 }
 
+void CheckPortableCarry(const std::filesystem::path& directory) {
+    using namespace ShaderRecompiler;
+    const std::array code{0xc2bcac0cu, 0xd31f0ab8u, 0x219b32eau, 0xa0eb3a81u, 0xbf810000u};
+    const std::string header = "registered-guest-header";
+    const ShaderBinary computeBinary{ShaderStage::Compute, 0x3000, code, 0x5000, std::as_bytes(std::span(header))};
+    const ShaderBinary vertexBinary{ShaderStage::Vertex, 0x3000, code, 0x5000, std::as_bytes(std::span(header))};
+    const auto abi = ShaderCodeSha256(std::array{47u});
+    constexpr PipelineIdentity output{11u, 13u};
+    std::vector<std::byte> noise(std::size_t{2} << 20u);
+    std::mt19937 random(7u);
+    for (auto& value : noise) value = static_cast<std::byte>(random());
+    const std::array regions{MemoryRegion{0x70000, noise}};
+    RecompileRequest computeRequest{};
+    computeRequest.shader = computeBinary;
+    computeRequest.context.waveSize = 64;
+    computeRequest.context.compute.emplace();
+    const auto shared = MakePortableComputeInput(computeRequest, computeBinary, abi, true, false, output);
+    computeRequest.context.memory = regions;
+    const auto large = MakePortableComputeInput(computeRequest, computeBinary, abi, true, false, output);
+    RecompileRequest stageRequest{};
+    stageRequest.shader = vertexBinary;
+    stageRequest.context.waveSize = 32;
+    stageRequest.graphics.emplace();
+    const auto stage = MakePortableStageInput(stageRequest, {vertexBinary, PortableShaderSource::Registered, ShaderCodeSha256(code), abi}, {}, false, output);
+    GraphicsPipelineRecipe graphics{};
+    graphics.stages = {{ShaderStage::Vertex, {111, 222}, 0, false}};
+    const std::array refs{PortableGraphicsStageRef{ShaderStage::Vertex, stage.id, 0}};
+    const auto recipe = MakePortableGraphicsRecipe(graphics, refs);
+    PipelineInputRequest sourceRequest{};
+    sourceRequest.request = "request of the source store";
+    sourceRequest.id = PipelineRequestInputId(sourceRequest);
+    PipelineInputRequest targetRequest{};
+    targetRequest.request = "request of the target store";
+    targetRequest.id = PipelineRequestInputId(targetRequest);
+
+    const auto source = directory / "carry-source";
+    const std::array sourceRecords{EncodePortableComputeInput(shared), EncodePipelineInputRequest(sourceRequest),
+        EncodePortableStageInput(stage), EncodePortableGraphicsRecipe(recipe)};
+    WriteRecords(source, sourceRecords);
+    const auto requireCarried = [&](const std::filesystem::path& path, const char* message) {
+        const auto contents = ReadPipelineInputs(path);
+        Require(contents.headerValid && contents.skipped.empty() && contents.validBytes == contents.bytes &&
+            contents.portableCompute.size() == 1 && contents.portableCompute.front().id == shared.id && contents.portableCompute.front().request == shared.request &&
+            contents.portableStages.size() == 1 && contents.portableStages.front().id == stage.id && contents.portableStages.front().output.Empty() &&
+            contents.portableGraphics.size() == 1 && contents.portableGraphics.front().id == recipe.id, message);
+        return contents;
+    };
+
+    const auto target = directory / "carry-target";
+    const std::array targetRecords{EncodePipelineInputRequest(targetRequest), EncodePortableComputeInput(shared)};
+    WriteRecords(target, targetRecords);
+    const auto intact = FileBytes(target);
+    {
+        std::ofstream torn(target, std::ios::binary | std::ios::app);
+        torn.put('x');
+    }
+    SetPipelineInputsReadLimitForTest(600u);
+    const auto limited = ReadPipelineInputs(source, [](const PipelineInputRequest&) {});
+    const auto carried = CarryPortableInputs(source, target);
+    SetPipelineInputsReadLimitForTest(std::size_t{512} << 20u);
+    Require(!limited.skipped.empty() && std::ranges::all_of(limited.skipped, [&](const auto& entry) { return SkipsOnlyPortableInputs(limited, entry.first); }),
+        "the read limit did not drop the portable records of the source");
+    Require(carried.carried == 2 && carried.alreadyStored == 1 && carried.lost == 0, "the portable records of a store were not all carried");
+    Require(FileBytes(target).starts_with(intact), "carrying portable records changed the target's own records");
+    const auto contents = requireCarried(target, "a carried portable record changed or kept the output of the other build");
+    Require(contents.requests.size() == 1 && contents.requests.front().id == targetRequest.id, "carrying portable records copied a request without retranslation");
+    const auto complete = FileBytes(target);
+    const auto again = CarryPortableInputs(source, target);
+    Require(again.carried == 0 && again.alreadyStored == 3 && FileBytes(target) == complete, "a second carry changed the target store");
+
+    const auto fresh = directory / "carry-fresh";
+    Require(CarryPortableInputs(source, fresh).carried == 3, "portable records were not carried into a new store");
+    Require(requireCarried(fresh, "a new store did not hold the carried records").portableCompute.front().output.Empty(), "a carried compute record kept the output of the other build");
+    const auto metadata = ReadPipelineInputs(fresh, {}, {}, PipelineInputReadMode::Metadata);
+    Require(metadata.portableCompute.size() == 1 && metadata.portableCompute.front().request.empty() && metadata.portableGraphics.front().recipeBytes.empty() &&
+        metadata.heldBytes <= 3u * 128u, "a metadata read kept or charged the bodies of portable records");
+
+    const std::array wideRecords{EncodePortableComputeInput(large), EncodePortableStageInput(stage)};
+    WriteRecords(source, wideRecords);
+    const auto bounded = directory / "carry-bounded";
+    SetInputStoreLimit("1");
+    const auto partial = CarryPortableInputs(source, bounded);
+    SetInputStoreLimit("");
+    Require(partial.carried == 1 && partial.lost == 1 && ReadPipelineInputs(bounded).portableStages.size() == 1, "a record above the target's size limit was not reported");
+
+    auto damaged = complete;
+    damaged[damaged.size() / 2] ^= 1;
+    {
+        std::ofstream out(target, std::ios::binary | std::ios::trunc);
+        out.write(damaged.data(), static_cast<std::streamsize>(damaged.size()));
+    }
+    RequireRejected([&] { static_cast<void>(CarryPortableInputs(source, target)); }, "portable records were carried into a damaged store");
+    Require(FileBytes(target) == damaged, "a refused carry changed the target store");
+
+    for (const bool torn : {false, true}) {
+        WriteFormat3Records(target, targetRecords);
+        if (torn) {
+            std::ofstream out(target, std::ios::binary | std::ios::app);
+            out.put('x');
+        }
+        WriteFormat3Records(source, sourceRecords);
+        Require(CarryPortableInputs(source, target).carried == 2, "portable records were not carried between format 3 stores");
+        Require(requireCarried(target, "a format 3 target store was damaged by the carry").format == PipelineInputsFormat, "a format 3 target store was extended without an upgrade");
+        Require(FileBytes(target) == complete, "a carry into a format 3 store differs from one into the current format");
+    }
+    WriteFormat3Records(target, targetRecords);
+    Require(UpgradePipelineInputs(target) && FileBytes(target) == intact && !UpgradePipelineInputs(target), "the target store was not upgraded once");
+}
+
 }
 
 void CheckRecordedNanRepairTarget() {
@@ -1059,6 +1186,8 @@ int main() try {
     request.context = {{"waveSize", 64}};
     request.imageViews.emplace_back().effective[0] = 17;
     request.id = PipelineRequestInputId(request);
+    Require(request.id == PipelineInputId{0xca39c5ec94edbd81ull, 0x01b8f113243bb34cull},
+                 "streamed request hashing changed the persisted request ID");
     const PipelineInputCompute compute{ComputePipelineInputId(request.id), request.id, true, {}};
     auto laterRequest = request;
     laterRequest.sourceVersion = request.sourceVersion + 1;
@@ -1237,6 +1366,7 @@ int main() try {
     CheckRecordedNanRepairTarget();
     CheckBothFamilies(root);
     CheckPortablePipelineBound(root);
+    CheckPortableCarry(root);
     {
         std::ofstream out(file, std::ios::binary | std::ios::trunc);
         const auto header = EncodePipelineInputsHeader();
@@ -1289,6 +1419,7 @@ int main() try {
         unsigned visited = 0;
         const auto streamedWide = ReadPipelineInputs(bounded, [&](const PipelineInputRequest&) { ++visited; });
         const auto counted = ReadPipelineInputs(bookkeeping, [](const PipelineInputRequest&) {});
+        const auto metadata = ReadPipelineInputs(bounded, {}, {}, PipelineInputReadMode::Metadata);
         const auto graphicsBound = root / "graphics-bound-inputs";
         writeStore(graphicsBound, [&](const auto& write) { write(EncodePipelineInputGraphics(graphics)); });
         SetPipelineInputsReadLimitForTest(256u);
@@ -1297,13 +1428,16 @@ int main() try {
         const auto streamedGraphics = ReadPipelineInputs(graphicsBound, {}, [&](const PipelineInputGraphics&) { ++visitedGraphics; });
         SetPipelineInputsReadLimitForTest(std::size_t{512} << 20u);
         const std::string reason = "unreadable: pipeline input records exceed the 1 MiB a read holds in memory";
-        Require(held.recordErrors && held.skipped.contains(reason) && !held.requests.empty() && held.requests.size() < 8u &&
+        Require(held.recordErrors && held.skipped.contains(reason) && !SkipsOnlyPortableInputs(held, reason) && !held.requests.empty() && held.requests.size() < 8u &&
                      held.requests.front().imageViews.size() == wide.imageViews.size(),
                      "the reader retained image views past its memory limit instead of reporting the limit");
         Require(visited == 8u && !streamedWide.recordErrors && streamedWide.requests.empty(),
                      "streaming requests counted their bodies against the memory limit");
         Require(counted.recordErrors && counted.skipped.contains(reason) && counted.records == 9000u && counted.compute.size() == 1u,
                      "the reader's per-record bookkeeping grew past its memory limit");
+        Require(metadata.recordErrors && metadata.skipped.contains(reason) && !metadata.requests.empty() && metadata.requests.size() < 8u &&
+                     metadata.requests.front().request.empty() && metadata.requests.front().recordOffset != 0,
+                     "a metadata read retained requests past its memory limit instead of reporting the limit");
         Require(keptGraphics.recordErrors && keptGraphics.graphics.empty() && keptGraphics.records == 1u,
                      "the reader kept a graphics recipe past its memory limit");
         Require(visitedGraphics == 1u && !streamedGraphics.recordErrors && streamedGraphics.graphics.empty(),

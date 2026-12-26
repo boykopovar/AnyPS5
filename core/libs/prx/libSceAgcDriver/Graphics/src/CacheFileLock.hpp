@@ -18,12 +18,12 @@ namespace AgcDriver::Graphics {
 
 class CacheFileLock {
 public:
-    explicit CacheFileLock(const std::filesystem::path& path, bool wait = true) {
+    explicit CacheFileLock(const std::filesystem::path& path, bool wait = true, bool exclusive = true) {
 #ifdef _WIN32
         handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (handle == INVALID_HANDLE_VALUE) return;
         OVERLAPPED overlapped{};
-        const DWORD flags = LOCKFILE_EXCLUSIVE_LOCK | (wait ? 0u : LOCKFILE_FAIL_IMMEDIATELY);
+        const DWORD flags = (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0u) | (wait ? 0u : LOCKFILE_FAIL_IMMEDIATELY);
         if (!LockFileEx(handle, flags, 0, 1, 0, &overlapped)) {
             busy = GetLastError() == ERROR_LOCK_VIOLATION;
             CloseHandle(handle);
@@ -31,7 +31,7 @@ public:
         }
 #else
         descriptor = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-        const int flags = LOCK_EX | (wait ? 0 : LOCK_NB);
+        const int flags = (exclusive ? LOCK_EX : LOCK_SH) | (wait ? 0 : LOCK_NB);
         if (descriptor >= 0 && ::flock(descriptor, flags) != 0) {
             busy = errno == EWOULDBLOCK;
             ::close(descriptor);

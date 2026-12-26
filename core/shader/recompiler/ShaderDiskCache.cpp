@@ -3012,6 +3012,7 @@ std::vector<std::byte> EncodeEntry(std::span<const std::byte> key, const Compile
     const auto words = variant.artifact.spirv.Words();
     const bool completeModule = CompleteSpirvModule(words);
     writer.Value(completeModule && (variant.atomicLockTable.has_value() ? *variant.atomicLockTable : DeclaresAtomicLockTable(words)));
+    writer.Value(completeModule && (variant.sampleCounter.has_value() ? *variant.sampleCounter : DeclaresSampleCounter(words)));
     writer.Value(completeModule);
     const auto payload = std::span<const std::byte>(file).subspan(payloadOffset);
     const FileHeader header{FileMagic, FormatVersion, SourceVersion(), key.size(), payload.size(), HashBytes(key), HashBytes(payload)};
@@ -3030,6 +3031,8 @@ LoadStatus DecodeEntry(std::span<const std::byte> file, std::span<const std::byt
     decodeAllocation(reader, decoded.bindings);
     bool atomicLockTable = false;
     reader.Value(atomicLockTable);
+    bool sampleCounter = false;
+    reader.Value(sampleCounter);
     bool completeModule = false;
     reader.Value(completeModule);
     if (!reader.Done() || decoded.artifact.runtimeAbiVersion != RuntimeAbi::Version) return LoadStatus::Rejected;
@@ -3038,6 +3041,7 @@ LoadStatus DecodeEntry(std::span<const std::byte> file, std::span<const std::byt
     variant.bindings = std::move(decoded.bindings);
     variant.artifact = std::move(decoded.artifact);
     variant.atomicLockTable = atomicLockTable;
+    variant.sampleCounter = sampleCounter;
     return LoadStatus::Loaded;
 }
 
@@ -3050,6 +3054,7 @@ LoadStatus DecodePrebuiltEntry(std::span<const std::byte> file, std::span<const 
     variant.bindings = std::move(decoded.bindings);
     variant.artifact = std::move(decoded.artifact);
     variant.atomicLockTable = decoded.atomicLockTable;
+    variant.sampleCounter = decoded.sampleCounter;
     return LoadStatus::Loaded;
 }
 
