@@ -103,23 +103,13 @@ void TestInvalidSdwaSelectors() {
         }
         {
             const std::array<std::uint32_t, 2> words{opWord, 4u | (4u << 8u) | (1u << 13u) | (4u << 16u)};
-            bool threw = false;
-            try {
-                ShaderRecompiler::DecodeRdnaInstruction(0u, words, 0u);
-            } catch (const std::invalid_argument&) {
-                threw = true;
-            }
-            Require(threw, "SDWA clamp on u16 destination must throw std::invalid_argument");
+            const auto instruction = ShaderRecompiler::DecodeRdnaInstruction(0u, words, 0u);
+            Require(!instruction.destination.clamp && instruction.destination.omod == 0u, "SDWA clamp on u16 destination must be dropped");
         }
         {
             const std::array<std::uint32_t, 2> words{opWord, 4u | (4u << 8u) | (1u << 14u) | (4u << 16u)};
-            bool threw = false;
-            try {
-                ShaderRecompiler::DecodeRdnaInstruction(0u, words, 0u);
-            } catch (const std::invalid_argument&) {
-                threw = true;
-            }
-            Require(threw, "SDWA omod on u16 destination must throw std::invalid_argument");
+            const auto instruction = ShaderRecompiler::DecodeRdnaInstruction(0u, words, 0u);
+            Require(!instruction.destination.clamp && instruction.destination.omod == 0u, "SDWA omod on u16 destination must be dropped");
         }
         {
             const std::array<std::uint32_t, 2> words{opWord, 4u | (7u << 8u) | (4u << 16u)};

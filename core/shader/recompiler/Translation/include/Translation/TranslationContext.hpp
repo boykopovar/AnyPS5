@@ -293,6 +293,9 @@ private:
     bool floatBinary(const RdnaInstruction& inst, IrOpcode opcode, bool reverse);
     bool floatTernary(const RdnaInstruction& inst, IrOpcode opcode, bool accumulator, bool mix);
     IrValue* directedF32(IrValue& delta, IrValue& coordinate, IrValue& base, bool productZeroSign = false);
+    IrValue& mulF32(IrValue& lhs, IrValue& rhs);
+    void interpolateF32(const RdnaInstruction& inst, std::uint32_t deltaParameter, IrValue& addend);
+    void writeInterpolatedF32(const RdnaInstruction& inst, IrValue& result);
     bool ieeeMinMaxF32(const RdnaInstruction& inst, IrOpcode opcode);
     bool minMaxF16(const RdnaInstruction& inst, IrOpcode opcode);
     bool vDivScaleF32(const RdnaInstruction& inst);
@@ -408,7 +411,7 @@ private:
     void sLshlAddU32(const RdnaInstruction& inst, std::uint32_t shiftAmount);
     void scalarMinMax32(const RdnaInstruction& inst, IrOpcode valueOpcode, IrOpcode compareOpcode);
     void emitControlNop();
-    void emitWaitcnt();
+    void emitWaitcnt(bool stores = false);
     void sBarrier();
     void sSendmsg(const RdnaInstruction& inst);
     void sTtracedata();

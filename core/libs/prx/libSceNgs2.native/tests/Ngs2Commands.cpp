@@ -423,6 +423,17 @@ void TestModuleEnumerations() {
     Require(outputItems[0] == sampleVal1);
     Require(outputItems[1] == sampleVal2);
     Require(outputItems[2] == 0);
+
+    alignas(8) std::uint8_t oversizedArrayData[64] = {};
+    const std::uint32_t oversizedItemSize = 0xFFFFFFFFu;
+    const std::uint32_t oversizedCount = 0xFFFFFFFFu;
+    oversizedArrayData[8] = 1;
+    std::memcpy(oversizedArrayData + 0xc, &oversizedItemSize, sizeof(oversizedItemSize));
+    std::memcpy(oversizedArrayData + 0x14 + 4, &oversizedCount, sizeof(oversizedCount));
+    std::uint32_t oversizedOutput[4] = {};
+    Require(sceNgs2ModuleArrayEnumItems(oversizedArrayData, oversizedOutput, 0xFFFFFFFFu) ==
+            static_cast<int>(oversizedCount));
+    Require(oversizedOutput[0] == 0);
 }
 
 }
