@@ -12,17 +12,35 @@ BODY_LIMIT = 125000
 
 def resolve_output_path(path):
     path = Path(path)
-    try:
-        resolved = Path(os.path.realpath(path))
-    except OSError as error:
-        raise ValueError(str(error)) from error
-    if resolved.is_symlink():
+    parts = path.parts
+    if path.is_absolute():
+        current = Path(path.anchor)
+        parts = parts[1:]
+    elif path.drive:
+        current = Path(os.path.abspath(path.drive))
+        parts = parts[1:]
+    else:
+        current = Path.cwd()
+    for component in parts:
+        if component in ("", "."):
+            continue
+        if component == "..":
+            if not current.is_dir():
+                raise ValueError(f"{path}: parent reference crosses a missing or non-directory path: {current}")
+            current = current.parent
+            continue
         try:
-            resolved.stat()
+            resolved = Path(os.path.realpath(current / component))
         except OSError as error:
-            raise ValueError(f"{path}: release note output is a symbolic link loop: {error}") from error
-        raise ValueError(f"{path}: release note output is a symbolic link loop")
-    return resolved
+            raise ValueError(str(error)) from error
+        if resolved.is_symlink():
+            try:
+                resolved.stat()
+            except OSError as error:
+                raise ValueError(f"{path}: release note output is a symbolic link loop: {error}") from error
+            raise ValueError(f"{path}: release note output is a symbolic link loop")
+        current = resolved
+    return current
 
 
 def release_body(notes, limit=BODY_LIMIT):
