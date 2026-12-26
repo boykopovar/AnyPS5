@@ -484,6 +484,44 @@ class HelperTests(unittest.TestCase):
         helpers = guest_pointer_audit.Helpers([*header, *guest_pointer_audit.helper_definitions(definition, "Other.cpp")])
         self.assertEqual([entry["helpers"] for entry in guest_pointer_audit.audit_text(export, helpers, "Export.cpp")], [["Load"]])
 
+    def test_default_arguments_of_a_variadic_prototype_apply_to_the_definition(self):
+        source = ("int Load(int* p, int n = 0, ...);\nint Load(int* p, int n, ...) { return p[n]; }\n"
+                  "int APS5_VABI sceExampleLoad(int* p) { return Load(p); }\n")
+        self.assertEqual(self.helper_findings(source), [("sceExampleLoad", "p", ["helper call"], ["Load"])])
+
+    def test_a_call_is_not_read_as_a_prototype(self):
+        helpers = "int Load(int* p, int n) { return p[n]; }\nint Load(int* p) { return p != nullptr; }\n"
+        export = "int APS5_VABI sceExampleLoad(int* p) { return Load(p); }\n"
+        cast = "static_cast<int*>(q)"
+        for statement in (f"return Load({cast}, n == 0);", f"return Load({cast}, n = 0);", f"if (n) return 0; else Load({cast}, n = 0);",
+                          f"switch (n) {{ case 1: Load({cast}, n = 0); }}", f"return n && Load({cast}, n = 0);", f"return n * Load({cast}, n = 0);",
+                          f"Example::Load({cast}, n = 0);", f"auto run = [&] {{ return Load({cast}, n = 0); }};",
+                          f"struct Local {{ int value; }}; return Load({cast}, n = 0);"):
+            for probe in (f"int Probe(void* q, int n) {{ {statement} return 0; }}\n",
+                          f"struct Holder {{ int Probe(void* q, int n) const {{ {statement} return 0; }} }};\n",
+                          f"namespace Other {{\nauto Probe(void* q, int n) -> struct Result {{ {statement} return {{}}; }}\n}}\n"):
+                with self.subTest(probe=probe):
+                    self.assertEqual(self.helper_findings(probe + helpers + export), [])
+        for initialiser in (f"int n = 0;\nconst int loaded = n && Load({cast}, n = 0);\n", f"template <class T> auto run = [] {{ return Load({cast}, n = 0); }};\n"):
+            with self.subTest(initialiser=initialiser):
+                self.assertEqual(self.helper_findings(initialiser + helpers + export), [])
+
+    def test_prototypes_with_defaults_are_found_in_every_declaration_scope(self):
+        source = "int Load(int* p, int n) { return p[n]; }\nint APS5_VABI sceExampleLoad(int* p) { return Load(p); }\n"
+        found = [("sceExampleLoad", "p", ["helper call"], ["Load"])]
+        for prototype in ("int Load(int* p, int n = 0) noexcept;", "auto Load(int* p, int n = 0) -> int;", "[[nodiscard]] static int Load(int* p, int n = 0);",
+                          "namespace Example {\nint Load(int* p, int n = 0);\n}", "extern \"C\" {\nint Load(int* p, int n = 0);\n}",
+                          "#define EXAMPLE(value) (value)\nint Load(int* p, int n = 0);", "class [[nodiscard]] Example {\npublic:\n    static int Load(int* p, int n = 0);\n};",
+                          "template <class T = int> struct Example { static int Load(int* p, int n = 0); };", "int First() { return 0; }\nint Load(int* p, int n = (1 == 2));"):
+            with self.subTest(prototype=prototype):
+                self.assertEqual(self.helper_findings(prototype + "\n" + source), found)
+
+    def test_a_comparison_in_a_parameter_type_is_not_a_default_argument(self):
+        source = "int Load(int* p, Array<1 == 2> other) { return p[0] + other.value; }\n"
+        self.assertEqual(self.helper_findings(source + "int APS5_VABI sceExampleLoad(int* p) { return Load(p); }\n"), [])
+        self.assertEqual(self.helper_findings(source + "int APS5_VABI sceExampleLoad(int* p) { return Load(p, {}); }\n"),
+                         [("sceExampleLoad", "p", ["helper call"], ["Load"])])
+
     def test_rvalue_references_in_template_arguments_do_not_split_a_call(self):
         store = "void Store(int flag, int* p) { *p = flag; }\n"
         for argument, reported in (("Example<int&&, int>{}", True), ("Example<int, int&&>{}", True), ("Example<Args&&..., int>{}", True),

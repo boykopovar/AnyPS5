@@ -1,4 +1,5 @@
 import argparse
+import bisect
 import errno
 import functools
 import json
@@ -65,7 +66,12 @@ _TEMPLATE_ARGUMENTS = re.compile(rf"\b[A-Za-z_]\w*\s*{CAST_TYPE.replace('[^<>]',
 _LOGICAL_AND = re.compile(r"&&(?!\s*(?:[,>]|\.\.\.))")
 _ADDRESS_OF = re.compile(r"(?:[(,?:]|\*\s*\))\s*&\s*(?:\w+\s*::\s*)*$")
 _HELPER_BODY = re.compile(r"\s*(?:const\s*)?(?:noexcept\s*)?(?:->\s*[\w:<>*&\s]+?)?\{")
-_PROTOTYPE_END = re.compile(r"\s*(?:noexcept\s*)?;")
+_PROTOTYPE_END = re.compile(r"\s*(?:const\s*)?(?:noexcept\s*)?(?:->\s*[\w:<>*&\s]+?)?;")
+_DEFAULT_ARGUMENT = re.compile(r"(?<![=!<>])=(?!=)")
+_SCOPE_EDGE = re.compile(r"[{};]")
+_SCOPE_HEAD = re.compile(r"(?<!->)(?<!->\s)\b(?:namespace|class|struct|union|extern)\b[^()\[\]]*$")
+_ACCESS_LABEL = re.compile(r"\b(?:public|protected|private)\s*:(?!:)")
+_DECLARATION_EXTRAS = re.compile(rf"^[ \t]*#.*$|\[\[[^\]]*\]\]|\b(?:alignas|__attribute__|__declspec)\s*\((?:[^()]|\([^()]*\))*\)|\btemplate\s*{CAST_TYPE}", re.MULTILINE)
 _NOT_HELPERS = frozenset(("if", "for", "while", "switch", "catch", "return", "constexpr", "requires", *SAFE, *UNEVALUATED, *RAW_CALLS))
 HELPER_KIND = "helper call"
 
@@ -527,17 +533,50 @@ def text_before(text, end):
     return text[max(0, end - 256):end]
 
 
+def split_parameters(signature):
+    parts = [part for _, part in split_top_level(signature)] if signature.strip() else []
+    variadic = bool(parts) and "..." in parts[-1]
+    return parts[:-1] if variadic else parts, variadic
+
+
 def parameter_shape(parts):
-    return tuple("*" in declared or "[" in declared for declared in (part.partition("=")[0] for part in parts))
+    return tuple("*" in declared or "[" in declared for declared in (_DEFAULT_ARGUMENT.split(part, maxsplit=1)[0] for part in parts))
+
+
+def required_count(parts):
+    return sum(_DEFAULT_ARGUMENT.search(part) is None for part in parts)
+
+
+def declaration_statements(text):
+    statements = []
+    scopes = []
+    start = 0
+    for edge in _SCOPE_EDGE.finditer(text):
+        if all(scopes):
+            statements.append((start, edge.start()))
+        if edge.group() == "{":
+            scopes.append(_SCOPE_HEAD.search(_DECLARATION_EXTRAS.sub(" ", text[start:edge.start()])) is not None)
+        elif edge.group() == "}" and scopes:
+            scopes.pop()
+        start = edge.end()
+    return statements
+
+
+def declares(text, start, statements):
+    index = bisect.bisect_right(statements, start, key=lambda statement: statement[0]) - 1
+    if index < 0 or start >= statements[index][1]:
+        return False
+    head = _ACCESS_LABEL.sub(" ", _DECLARATION_EXTRAS.sub(" ", text[statements[index][0]:start]))
+    return "=" not in head and "(" not in head
 
 
 class Defaults:
     def __init__(self, name, source, signature):
-        parts = [part for _, part in split_top_level(signature)]
+        parts, _ = split_parameters(signature)
         self.name = name
         self.source = source
         self.shape = parameter_shape(parts)
-        self.required = sum("=" not in part for part in parts)
+        self.required = required_count(parts)
 
 
 class Helper:
@@ -546,18 +585,16 @@ class Helper:
         self.source = source
         self.internal = internal
         self.exported = exported
-        parts = [part for _, part in split_top_level(signature)] if signature.strip() else []
-        self.variadic = bool(parts) and "..." in parts[-1]
-        if self.variadic:
-            parts.pop()
+        parts, self.variadic = split_parameters(signature)
         self.pointers = [next(iter(pointer_parameters(part)), None) for part in parts]
-        self.required = sum("=" not in part for part in parts)
+        self.required = required_count(parts)
         self.shape = parameter_shape(parts)
         self.body = body
 
 
 def helper_definitions(text, source=None, header=False):
     spans = anonymous_spans(text)
+    statements = None
     for match in _HELPER_NAME.finditer(text):
         name = match.group(1)
         if name in _NOT_HELPERS or name[0].isdigit():
@@ -570,8 +607,10 @@ def helper_definitions(text, source=None, header=False):
         signature = text[open_paren + 1:close_paren]
         body = _HELPER_BODY.match(text, close_paren + 1)
         if body is None:
-            if "=" in signature and _PROTOTYPE_END.match(text, close_paren + 1) is not None:
-                yield Defaults(name, None if header else source, signature)
+            if _DEFAULT_ARGUMENT.search(signature) and _PROTOTYPE_END.match(text, close_paren + 1) is not None:
+                statements = declaration_statements(text) if statements is None else statements
+                if declares(text, match.start(), statements):
+                    yield Defaults(name, None if header else source, signature)
             continue
         if "*" not in signature and "[" not in signature:
             continue
