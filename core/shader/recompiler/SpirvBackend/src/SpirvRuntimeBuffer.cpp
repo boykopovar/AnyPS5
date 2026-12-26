@@ -102,7 +102,7 @@ std::uint32_t gcnWord3(SpirvEmitterState& state, std::uint32_t word1, std::uint3
     const auto u32 = TypeU32(state);
     const auto format = gcnBufferFormat(state, field(state, word3, 12u, 7u));
     const auto outOfBounds = Select(state, u32, nonzero(state, field(state, word1, 16u, 14u)), ConstantU32(state, 1u << 28u), ConstantU32(state, 3u << 28u));
-    const auto kept = Binary(state, spv::OpBitwiseAnd, u32, word3, ConstantU32(state, 0xc0e00fffu));
+    const auto kept = Binary(state, spv::OpBitwiseAnd, u32, word3, ConstantU32(state, 0xc0f80fffu));
     return Binary(state, spv::OpBitwiseOr, u32, Binary(state, spv::OpBitwiseOr, u32, kept, Binary(state, spv::OpShiftLeftLogical, u32, format, ConstantU32(state, 12u))), outOfBounds);
 }
 
@@ -333,6 +333,7 @@ struct RuntimeAddressContext {
     std::uint32_t indices = 0;
     std::uint32_t indexMsbStride = 0;
     std::uint32_t indexLsbShifted = 0;
+    std::uint32_t elementMask = 0;
     std::uint32_t indexStride = 0;
     std::uint32_t modeZero = 0;
     std::uint32_t modeRaw = 0;
@@ -362,11 +363,13 @@ RuntimeAddressContext prepareAddressContext(SpirvValueEmitContext& context, cons
     prepared.zeroIndex = resource.index == constant(0u);
     prepared.indexShift = fields != nullptr ? fields->indexShift : add(field(state, resource.word3, 21u, 2u), constant(3u));
     prepared.indices = fields != nullptr ? fields->indices : Binary(state, spv::OpShiftLeftLogical, u32, constant(1u), prepared.indexShift);
+    const auto elementShift = GcnGuestShaders() ? add(field(state, resource.word3, 19u, 2u), constant(1u)) : constant(2u);
+    prepared.elementMask = GcnGuestShaders() ? Binary(state, spv::OpISub, u32, Binary(state, spv::OpShiftLeftLogical, u32, constant(1u), elementShift), constant(1u)) : constant(3u);
     if (!prepared.zeroIndex) {
         const auto indexMsb = Binary(state, spv::OpShiftRightLogical, u32, resource.index, prepared.indexShift);
         const auto indexLsb = Binary(state, spv::OpBitwiseAnd, u32, resource.index, fields != nullptr ? fields->indexMask : Binary(state, spv::OpISub, u32, prepared.indices, constant(1u)));
         prepared.indexMsbStride = mul(indexMsb, resource.stride);
-        prepared.indexLsbShifted = Binary(state, spv::OpShiftLeftLogical, u32, indexLsb, constant(2u));
+        prepared.indexLsbShifted = Binary(state, spv::OpShiftLeftLogical, u32, indexLsb, elementShift);
         const auto indexedSb = equal(state, field(state, resource.word3, 30u, 2u), constant(3u));
         prepared.indexStride = Select(state, u32, indexedSb, resource.index, mul(resource.index, resource.stride));
     }
@@ -417,8 +420,8 @@ std::uint32_t byteWithContext(SpirvEmitterState& state, const RuntimeDescriptor&
     const auto constant = [&](std::uint32_t value) { return ConstantU32(state, value); };
     const auto add = [&](std::uint32_t left, std::uint32_t right) { return Binary(state, spv::OpIAdd, u32, left, right); };
     const auto mul = [&](std::uint32_t left, std::uint32_t right) { return Binary(state, spv::OpIMul, u32, left, right); };
-    const auto offsetMsb = Binary(state, spv::OpBitwiseAnd, u32, offset, constant(~3u));
-    const auto offsetLsb = Binary(state, spv::OpBitwiseAnd, u32, offset, constant(3u));
+    const auto offsetMsb = Binary(state, spv::OpBitwiseAnd, u32, offset, GcnGuestShaders() ? Unary(state, spv::OpNot, u32, prepared.elementMask) : constant(~3u));
+    const auto offsetLsb = Binary(state, spv::OpBitwiseAnd, u32, offset, prepared.elementMask);
     const auto swizzled = prepared.zeroIndex
         ? add(mul(offsetMsb, prepared.indices), offsetLsb)
         : add(mul(add(prepared.indexMsbStride, offsetMsb), prepared.indices), add(prepared.indexLsbShifted, offsetLsb));
@@ -463,12 +466,13 @@ std::array<RuntimeAddress, 4> dwordAddresses(SpirvValueEmitContext& context, con
     const auto u32 = TypeU32(state);
     const auto prepared = prepareAddressContext(context, instruction, resource);
     const auto bound = offsetBound(state, prepared, ConstantU32(state, bytes));
-    const auto step = components > 1u ? Select(state, u32, resource.swizzle, Binary(state, spv::OpShiftLeftLogical, u32, ConstantU32(state, 4u), prepared.indexShift), ConstantU32(state, 4u)) : 0u;
+    const bool constantStep = !GcnGuestShaders();
+    const auto step = constantStep && components > 1u ? Select(state, u32, resource.swizzle, Binary(state, spv::OpShiftLeftLogical, u32, ConstantU32(state, 4u), prepared.indexShift), ConstantU32(state, 4u)) : 0u;
     std::array<RuntimeAddress, 4> addresses{};
     std::uint32_t byte = 0u;
     for (std::uint32_t component = 0; component < components; ++component) {
         const auto offset = componentByteOffset(context, instruction, resource, component * 4u);
-        byte = component == 0u ? byteWithContext(state, resource, prepared, offset) : Binary(state, spv::OpIAdd, u32, byte, step);
+        byte = component == 0u || !constantStep ? byteWithContext(state, resource, prepared, offset) : Binary(state, spv::OpIAdd, u32, byte, step);
         addresses[component] = guestAddress(context, instruction, prepared, byte, offsetInBounds(state, bound, offset));
     }
     return addresses;

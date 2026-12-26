@@ -2474,6 +2474,51 @@ void ReversedComponentOrderTests() {
             queue.context[0x1e0] = 0;
         }
     }
+    for (const auto& [format, number, vkFormat] : {std::tuple{3u, 0u, VK_FORMAT_R8G8_UNORM}, std::tuple{5u, 7u, VK_FORMAT_R16G16_SFLOAT}, std::tuple{11u, 7u, VK_FORMAT_R32G32_SFLOAT}, std::tuple{14u, 7u, VK_FORMAT_R32G32B32A32_SFLOAT}, std::tuple{11u, 5u, VK_FORMAT_R32G32_SINT}, std::tuple{14u, 5u, VK_FORMAT_R32G32B32A32_SINT}}) {
+        auto queue = makeState();
+        const auto info = (queue.context[0x31c] & ~((0x1fu << 2u) | (7u << 8u) | (3u << 11u))) | (format << 2u) | (number << 8u) | 0x8000u;
+        const auto mappings = format == 14u ? std::array{0xe4u, 0xc6u, 0x1bu, 0x93u} : std::array{0xe4u, 0xecu, 0xe1u, 0xe3u};
+        for (std::uint32_t swap = 0; swap < 4; ++swap) {
+            queue.context[0x31c] = info | (swap << 11u);
+            const auto state = AgcDriver::Graphics::DecodeState(queue);
+            Require(state.colors.size() == 1 && state.colors[0].format == vkFormat && state.colors[0].componentMapping == mappings[swap], "a color target did not take the component order of its COMP_SWAP");
+        }
+    }
+    {
+        auto queue = makeState();
+        const auto info = (queue.context[0x31c] & ~((0x1fu << 2u) | (7u << 8u) | (3u << 11u))) | (3u << 2u) | 0x8000u;
+        const std::array constants{0.25f, 0.5f, 0.75f, 1.0f};
+        for (std::uint32_t i = 0; i < 4; ++i) queue.context[0x105 + i] = std::bit_cast<std::uint32_t>(constants[i]);
+        queue.context[0x31c] = info | (2u << 11u);
+        queue.context[0x1e0] = (1u << 30u) | 13u;
+        const auto swapped = AgcDriver::Graphics::DecodeState(queue);
+        Require(swapped.blends[0].blendEnable && swapped.blendConstants[0] == constants[1] && swapped.blendConstants[1] == constants[0], "an 8_8 SWAP_STD_REV target did not exchange its constant color factors");
+        queue.context[0x31c] = info | (3u << 11u);
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "constant color factor");
+        queue.context[0x1e0] = 0x60000001u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "separate alpha blend");
+        queue.context[0x1e0] = (1u << 30u) | 6u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "destination alpha");
+        const auto attrib = queue.context[0x31d];
+        queue.context[0x31d] = attrib | 0x20000u;
+        for (const auto factors : {8u, 9u, 1u | (8u << 8u)}) {
+            queue.context[0x1e0] = (1u << 30u) | factors;
+            expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "forced destination alpha");
+        }
+        for (const auto control : {6u, (2u << 5u) | 8u}) {
+            queue.context[0x1e0] = (1u << 30u) | control;
+            Require(AgcDriver::Graphics::DecodeState(queue).blends[0].blendEnable, "a blend that does not read the forced destination alpha from the first channel of an 8_8 SWAP_ALT_REV target was rejected");
+        }
+        queue.context[0x31d] = attrib;
+        queue.context[0x1e0] = 0x40010001u;
+        Require(AgcDriver::Graphics::DecodeState(queue).blends[0].blendEnable, "one blend equation into an 8_8 SWAP_ALT_REV target was rejected");
+        for (const auto swap : {2u, 3u}) {
+            queue.context[0x31c] = (info & ~0x8000u) | (swap << 11u);
+            expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "reversed or alternate component order");
+        }
+        queue.context[0x31c] = (info & ~(0x1fu << 2u)) | (14u << 2u) | (7u << 8u) | (2u << 11u);
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "not implemented for 32-bit float targets");
+    }
     for (const auto& [swap, mapping] : {std::pair{2u, 0x1bu}, std::pair{3u, 0x93u}}) {
         auto queue = makeState();
         queue.context[0x31c] = (queue.context[0x31c] & ~(3u << 11u)) | (swap << 11u);
@@ -3052,10 +3097,21 @@ void DepthStencilTests() {
     for (const auto read : log) Require(AgcDriver::Graphics::DrawKeyCovers(read), "DrawKeyRegisters lacks an HTILE register the decoder reads: " + std::to_string(read.offset));
     Require(state.depth->htileAddress == (0x30000ull | (1ull << 40u)), "the HTILE address was not decoded from DB_HTILE_DATA_BASE and its high byte");
     {
-        const auto view = queue.context[0x002];
+        const std::uint32_t view = queue.context[0x002];
         queue.context[0x002] = 2u | (2u << 13u);
         const auto slice = AgcDriver::Graphics::DecodeState(queue);
         Require(slice.depth->htileAddress == (0x30000ull | (1ull << 40u)) + 2u * AgcDriver::Graphics::HtileMetadataBytes(slice.depth->extent), "slice 2 of a depth array must use the third slice of its HTILE");
+        const std::uint32_t info = queue.context[0x010];
+        const std::uint32_t size = queue.context[0x007];
+        queue.context[0x010] = info | (1u << 2u);
+        queue.context[0x007] = 1919u | (1079u << 16u);
+        for (const auto& [pipeAligned, sliceBytes] : {std::pair{0u, 163840u}, std::pair{1u, 196608u}}) {
+            queue.context[0x2af] = pipeAligned << 18u;
+            Require(AgcDriver::Graphics::DecodeState(queue).depth->htileAddress == (0x30000ull | (1ull << 40u)) + 2u * sliceBytes, "slice 2 of a multisampled 1920x1080 depth array must use the HTILE slice size of its pipe alignment");
+        }
+        queue.context.erase(0x2af);
+        queue.context[0x010] = info;
+        queue.context[0x007] = size;
         queue.context[0x002] = view;
     }
     queue.context[0x010] &= ~0x20000000u;
@@ -3924,21 +3980,21 @@ void DepthBoundsBiasTests() {
     for (const auto offset : {0x2e0u, 0x2e2u}) queue.context[offset] = bits(32.0f);
     for (const auto offset : {0x2e1u, 0x2e3u}) queue.context[offset] = bits(4.0f);
     state = AgcDriver::Graphics::DecodeState(queue);
-    Require(state.depthBias && state.depthBiasSlope == 2.0f && state.depthBiasConstant == 4.0f && state.depthBiasClamp == 0.5f, "depth bias decode changed");
+    Require(state.depthBias && state.depthBiasSlope == 2.0f && state.depthBiasConstant == 4.0f && state.depthBiasClamp == 0.5f && state.depthBiasUnits == AgcDriver::Graphics::DepthBiasUnits::Float, "depth bias decode changed");
     Require(!state.depthBiasPerFace, "equal front and back depth bias must draw both faces in one pass");
     auto d16Bias = queue;
     d16Bias.context[0x010] = (d16Bias.context.at(0x010) & ~3u) | 1u;
     d16Bias.context[0x011] = 0;
     d16Bias.context[0x2de] = 0x1e9u;
     auto scaledBias = AgcDriver::Graphics::DecodeState(d16Bias);
-    Require(scaledBias.depthBias && scaledBias.depthBiasSlope == 2.0f && scaledBias.depthBiasConstant == 4.0f / 256.0f && scaledBias.depthBiasClamp == 0.5f, "a D16 target with float bias units scaled the constant bias the wrong way");
+    Require(scaledBias.depthBias && scaledBias.depthBiasSlope == 2.0f && scaledBias.depthBiasConstant == 4.0f && scaledBias.depthBiasUnits == AgcDriver::Graphics::DepthBiasUnits::Float && scaledBias.depthBiasClamp == 0.5f, "a D16 target with float bias units did not keep the constant bias in float units");
     d16Bias.context[0x2de] = 0xf0u;
     scaledBias = AgcDriver::Graphics::DecodeState(d16Bias);
-    Require(scaledBias.depthBias && scaledBias.depthBiasSlope == 2.0f && scaledBias.depthBiasConstant == 4.0f && scaledBias.depthBiasClamp == 0.5f, "a D16 target with 16-bit bias units changed the constant bias");
+    Require(scaledBias.depthBias && scaledBias.depthBiasSlope == 2.0f && scaledBias.depthBiasConstant == 4.0f && scaledBias.depthBiasUnits == AgcDriver::Graphics::DepthBiasUnits::Unorm16 && scaledBias.depthBiasClamp == 0.5f, "a D16 target with 16-bit bias units changed the constant bias");
     auto downBias = queue;
     downBias.context[0x2de] = 0xf0u;
     scaledBias = AgcDriver::Graphics::DecodeState(downBias);
-    Require(scaledBias.depthBias && scaledBias.depthBiasConstant == 1024.0f, "a float target with 16-bit bias units scaled the constant bias the wrong way");
+    Require(scaledBias.depthBias && scaledBias.depthBiasConstant == 4.0f && scaledBias.depthBiasUnits == AgcDriver::Graphics::DepthBiasUnits::Unorm16, "a float target with 16-bit bias units did not keep the constant bias in 16-bit units");
     queue.context[0x2e2] = bits(-64.0f);
     queue.context[0x2e3] = bits(8.0f);
     state = AgcDriver::Graphics::DecodeState(queue);
@@ -18264,6 +18320,17 @@ void commandStateTests() {
         tracker.SetDepthBias(context, nan, 0.0f, -0.0f);
         tracker.SetDepthBias(context, otherNan, 0.0f, -0.0f);
         expectStateLog({stateLine("bias", 0.0f, 0.0f, 0.0f), stateLine("bias", -0.0f, 0.0f, 0.0f), stateLine("bias", -0.0f, 0.0f, -0.0f), stateLine("bias", nan, 0.0f, -0.0f), stateLine("bias", otherNan, 0.0f, -0.0f)}, "depth bias tuples compared by bit pattern");
+        expectFailure([&] { tracker.SetDepthBias(context, 2.0f, 0.0f, 0.0f, VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT); }, "needs VK_EXT_depth_bias_control");
+        auto controlled = context;
+        controlled.depthBiasControl = true;
+        controlled.depthBiasExact = true;
+        tracker.SetDepthBias(controlled, 2.0f, 0.0f, 0.0f);
+        tracker.SetDepthBias(controlled, 2.0f, 0.0f, 0.0f, VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT);
+        tracker.SetDepthBias(controlled, 2.0f, 0.0f, 0.0f, VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT);
+        tracker.SetDepthBias(controlled, 2.0f, 0.0f, 0.0f, VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT);
+        controlled.depthBiasExact = false;
+        tracker.SetDepthBias(controlled, 3.0f, 0.0f, 0.0f, VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT);
+        expectStateLog({stateLine("bias2", 2.0f, 0.0f, 0.0f, 0u, 1u), stateLine("bias2", 2.0f, 0.0f, 0.0f, 1u, 1u), stateLine("bias2", 2.0f, 0.0f, 0.0f, 2u, 1u), stateLine("bias2", 3.0f, 0.0f, 0.0f, 2u, 0u)}, "depth bias representations through VK_EXT_depth_bias_control, compared with the factors");
         tracker.SetDepthBounds(context, 0.0f, 1.0f);
         tracker.SetDepthBounds(context, 0.0f, 1.0f);
         tracker.SetDepthBounds(context, -0.0f, 1.0f);
