@@ -279,6 +279,8 @@ struct ShaderPixelStageInfo {
     std::array<std::uint8_t, 32> sampleLocations{};
     std::vector<TargetMerge> targetMerges{};
     std::array<std::uint32_t, 4> sampleOrder{};
+    std::uint32_t scratchOffsetSgpr = 0;
+    std::uint32_t scratchLaneDwords = 0;
 };
 
 struct ShaderVertexBufferResource {

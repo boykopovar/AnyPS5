@@ -312,6 +312,11 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
         entryIr.SetScalarReg(reg, value);
         entryIr.SetScalarMaskTag(reg, entryIr.ConstantBool(false));
     }
+    if (options.scratchOffsetSgpr != 0u) {
+        const auto reg = static_cast<ScalarReg>(options.scratchOffsetSgpr);
+        entryIr.SetScalarReg(reg, entryIr.GetUserData(reg));
+        entryIr.SetScalarMaskTag(reg, entryIr.ConstantBool(false));
+    }
 
     IrValue* initialExec = &entryIr.ConstantBool(true);
     if (options.stage == ShaderStageKind::Pixel) {

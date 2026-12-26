@@ -7,9 +7,11 @@
 #include <cstdlib>
 #include <optional>
 #include <source_location>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -1535,6 +1537,48 @@ void VerifyGcnGuestShadersOption() {
     }
 }
 
+void VerifyPixelScratch() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    const ShaderRecompiler::DescriptorTargetLimits limits{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u, 0x00f0e0d0c0b0a090ull};
+    const bool writesLimits = ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true);
+    for (const bool withLimits : {false, true}) {
+        for (const bool sharedAtomics : {false, true}) {
+            for (const auto [gcn, heap, fragmentSubgroups] : {std::tuple{std::optional<bool>{}, false, true}, std::tuple{std::optional<bool>{true}, true, true}, std::tuple{std::optional<bool>{false}, true, false}}) {
+                ShaderRecompiler::RecompileRequest request{};
+                request.context.pixel.emplace();
+                request.context.pixel->scratchOffsetSgpr = 5u;
+                request.context.pixel->scratchLaneDwords = 12u;
+                request.gcnGuestShaders = gcn;
+                request.target.bindlessImages = heap;
+                request.target.bindlessFragmentSubgroups = fragmentSubgroups;
+                request.target.sharedInt64Atomics = sharedAtomics;
+                request.target.coupledF16F64Denorms = sharedAtomics != heap;
+                if (withLimits) request.target.descriptorLimits = limits;
+                request.graphics.emplace();
+                request.graphics->emulateBarycentrics = true;
+                const auto encoded = serializer.Serialize(request);
+                auto bytes = DecodeBase64(encoded);
+                Require(bytes[4] == ShaderRecompiler::PixelScratchRequestVersion);
+                const auto replay = serializer.Deserialize(encoded);
+                Require(replay.request.context.pixel->scratchOffsetSgpr == 5u && replay.request.context.pixel->scratchLaneDwords == 12u);
+                Require(replay.request.target.bindlessImages == heap && replay.request.target.bindlessFragmentSubgroups == fragmentSubgroups);
+                Require(replay.request.target.sharedInt64Atomics == sharedAtomics && replay.request.target.coupledF16F64Denorms == (sharedAtomics != heap));
+                Require(withLimits && writesLimits ? replay.request.target.descriptorLimits == limits : !replay.request.target.descriptorLimits.has_value());
+                Require(replay.request.gcnGuestShaders == gcn && replay.request.graphics->emulateBarycentrics);
+                Require(serializer.Serialize(replay.request) == encoded);
+                bytes[bytes.size() - 9u] = 0u;
+                bool rejected = false;
+                try {
+                    static_cast<void>(serializer.Deserialize(EncodeBase64(bytes)));
+                } catch (const std::runtime_error&) {
+                    rejected = true;
+                }
+                Require(rejected);
+            }
+        }
+    }
+}
+
 void VerifyCoupledF16F64Denorms() {
     using namespace ShaderRecompiler;
     const RequestSerializer serializer;
@@ -1777,6 +1821,7 @@ void VerifyDescriptorLimits() {
 }
 
 int main() {
+    VerifyPixelScratch();
     VerifyCoupledF16F64Denorms();
     VerifyDescriptorLimits();
     VerifyBindlessGcnGuestShaders();

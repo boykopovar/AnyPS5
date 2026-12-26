@@ -47,6 +47,7 @@
 #include "Optimization/include/Optimization/ImageOverwriteProof.hpp"
 #include "Optimization/include/Optimization/MaskedSelectEliminator.hpp"
 #include "Optimization/include/Optimization/NanPayloadEliminator.hpp"
+#include "Optimization/include/Optimization/PixelScratchLowerer.hpp"
 #include "Optimization/include/Optimization/ReadLaneEliminator.hpp"
 #include "Optimization/include/Optimization/GotoPhiRefiner.hpp"
 #include "Optimization/include/Optimization/RedundantValueEliminator.hpp"
@@ -362,6 +363,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     translateOptions.gcnLegacyVertexInputs = GcnGuestShaders() && request.context.userDataBaseRegister == 0u;
     translateOptions.userDataCount = static_cast<std::uint32_t>(request.context.userData.size());
     translateOptions.scratchDwords = request.context.compute.has_value() ? request.context.compute->scratchDwords : 0u;
+    translateOptions.scratchOffsetSgpr = request.context.pixel.has_value() ? request.context.pixel->scratchOffsetSgpr : 0u;
     const auto sharedVectors = GuestSharedVectorRegisters(request.context);
     translateOptions.sharedVectorBase = sharedVectors.base;
     translateOptions.sharedVectorCount = sharedVectors.count;
@@ -560,6 +562,14 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         std::fprintf(stderr, "[recompile] nan speculation 0x%llx stage=%d candidates=%u speculated=%u clean=%u declined=%u checks_pruned=%u f32_fast_ops=%u f32_repaired_ops=%u\n", static_cast<unsigned long long>(request.shader.codeAddress), static_cast<int>(stageKind), metadata.nanSpeculationCandidates, metadata.nanSpeculationKept, metadata.nanSpeculationClean, metadata.nanSpeculationDeclines, metadata.nanSpeculationPrunedChecks, metadata.nanSpeculationFastOps, metadata.nanSpeculationRepairedOps);
     }
     if (stageKind == ShaderStageKind::Pixel) program.Metadata().barycentricBuiltinsReadFragCoord = request.target.barycentricBuiltinsReadFragCoord && !program.Metadata().barycentricEmulation;
+
+    if (const auto& pixel = request.context.pixel; pixel.has_value() && pixel->scratchOffsetSgpr != 0u) {
+        const auto lowered = PixelScratchLowerer{}.Lower(program, {pixel->scratchOffsetSgpr, request.context.waveSize, pixel->scratchLaneDwords, request.target.pixelFunctionStorageDwords});
+        if (lowered.zeroedOffsets != 0u) std::fprintf(stderr, "[recompile] pixel scratch 0x%llx: %u accesses lowered, %u other wave offset reads are zero\n", static_cast<unsigned long long>(request.shader.codeAddress), lowered.loweredAccesses, lowered.zeroedOffsets);
+        constantFolder.Fold(program);
+        deadCodeEliminator.RemoveIdentities(program);
+        deadCodeEliminator.Eliminate(program);
+    }
 
     constexpr DenormalFlushEliminator denormalFlushEliminator;
     if (denormalFlushEliminator.Eliminate(program, translateOptions.float32FlushToZero && translateOptions.float32FlushDeclared).removedFlushes != 0u) {

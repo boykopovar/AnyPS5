@@ -278,6 +278,8 @@ private:
             append(key, blend.constants);
         }
         append(key, value.sampleOrder);
+        append(key, value.scratchOffsetSgpr);
+        append(key, value.scratchLaneDwords);
     }
 
     static void append(std::vector<std::uint64_t>& key, const ShaderVertexResourceDestination& value) {

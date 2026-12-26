@@ -121,6 +121,8 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
             mix(static_cast<std::uint64_t>(pixel.positionLocation));
             for (const auto location : pixel.sampleLocations) mix(location);
             for (const auto order : pixel.sampleOrder) mix(order);
+            mix(pixel.scratchOffsetSgpr);
+            mix(pixel.scratchLaneDwords);
             std::lock_guard cacheLock(drawCacheMutex);
             ++drawEntryCounters.lookups;
             const auto found = drawCache.find(drawKey);
