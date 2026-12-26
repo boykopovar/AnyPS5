@@ -508,6 +508,8 @@ void CheckProbeFailure() {
     Require(WEXITSTATUS(status) == 0, "the exports must return the invalid pointer error when a probe throws");
 }
 
+std::uint8_t* volatile g_residentProbe = nullptr;
+
 void CheckOutputRejectedBeforeAllocation() {
     std::fflush(nullptr);
     constexpr std::size_t Span = static_cast<std::size_t>(256) << 20;
@@ -522,6 +524,7 @@ void CheckOutputRejectedBeforeAllocation() {
         } catch (const std::bad_alloc&) {
             _exit(51);
         }
+        g_residentProbe = resident.data();
         struct rusage probeAfter {};
         if (getrusage(RUSAGE_SELF, &probeAfter) != 0) _exit(52);
         if (probeAfter.ru_maxrss - probeBefore.ru_maxrss < (64L << 10)) _exit(53);
