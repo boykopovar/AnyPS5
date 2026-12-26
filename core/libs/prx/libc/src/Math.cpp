@@ -4227,20 +4227,15 @@ float APS5_VABI atanf_nid_postfix(float x) {
     static constexpr float aT[] = {static_cast<float>(3.3333328366e-01), static_cast<float>(-1.9999158382e-01), static_cast<float>(1.4253635705e-01), static_cast<float>(-1.0648017377e-01), static_cast<float>(6.1687607318e-02)};
     const std::int32_t hx = std::bit_cast<std::int32_t>(x);
     const std::int32_t ix = hx & 0x7fffffff;
-    if (ix >= 0x4c800000) {
-        if (ix > 0x7f800000) {
-            return x + x;
-        }
-        const volatile float lo = atanlo[3];
-        return hx > 0 ? atanhi[3] + lo : -atanhi[3] - lo;
+    const volatile float doubled = x + x;
+    if (ix > 0x7f800000) {
+        return doubled;
     }
+    const volatile float lo = atanlo[3];
+    const volatile float halfPi = atanhi[3] + lo;
+    const float input = x;
     int id = -1;
-    if (ix < 0x3ee00000) {
-        const volatile float biased = 1.0e30f + x;
-        if (ix < 0x39800000 && biased > 1.0f) {
-            return x;
-        }
-    } else {
+    if (ix >= 0x3ee00000) {
         x = std::fabs(x);
         if (ix < 0x3f300000) {
             id = 0;
@@ -4260,77 +4255,71 @@ float APS5_VABI atanf_nid_postfix(float x) {
     const float w = z * z;
     const float s1 = z * (aT[0] + w * (aT[2] + w * aT[4]));
     const float s2 = w * (aT[1] + w * aT[3]);
-    if (id < 0) {
-        return x - x * (s1 + s2);
+    const float correction = x * (s1 + s2);
+    const volatile float direct = x - correction;
+    if (ix >= 0x4c800000) {
+        return std::copysign(halfPi, input);
     }
-    const float result = atanhi[id] - ((x * (s1 + s2) - atanlo[id]) - x);
+    if (id < 0) {
+        return ix < 0x39800000 ? input : direct;
+    }
+    const float result = atanhi[id] + (x - (correction - atanlo[id]));
     return hx < 0 ? -result : result;
 }
 
 float APS5_VABI atan2f_nid_postfix(float y, float x) {
     static volatile float tiny = 1.0e-30f;
     static volatile float pi_lo = static_cast<float>(-8.7422776573e-08);
-    const float pi_o_4 = static_cast<float>(7.8539818525e-01);
-    const float pi_o_2 = static_cast<float>(1.5707963705e+00);
-    const float pi = static_cast<float>(3.1415927410e+00);
+    static volatile float pi_o_4 = static_cast<float>(7.8539818525e-01);
+    constexpr float pi_o_2 = static_cast<float>(1.5707963705e+00);
+    constexpr float pi = static_cast<float>(3.1415927410e+00);
     const std::int32_t hx = std::bit_cast<std::int32_t>(x);
     const std::int32_t ix = hx & 0x7fffffff;
     const std::int32_t hy = std::bit_cast<std::int32_t>(y);
     const std::int32_t iy = hy & 0x7fffffff;
-    if (iy > 0x7f800000) {
+    const volatile float halfPi = pi_o_2 + tiny;
+    const volatile float sum = (iy == 0x7f800000 ? 0.0f : y) + (ix == 0x7f800000 ? 0.0f : x);
+    if (iy > 0x7f800000 && ix > 0x7f800000) {
         return y + y;
     }
-    if (ix > 0x7f800000) {
-        return x + x;
+    if (iy > 0x7f800000 || ix > 0x7f800000) {
+        return sum;
     }
     if (hx == 0x3f800000) {
         return atanf_nid_postfix(y);
     }
-    int m = ((hy >> 31) & 1) | ((hx >> 30) & 2);
-    if (iy == 0) {
-        if (m < 2) {
-            return y;
-        }
-        return m == 2 ? pi + tiny : -pi - tiny;
-    }
     if (ix == 0) {
-        return hy < 0 ? -pi_o_2 - tiny : pi_o_2 + tiny;
+        if (iy == 0) {
+            return hx < 0 ? std::copysign(pi + tiny, y) : y;
+        }
+        return std::copysign(halfPi, y);
     }
     if (ix == 0x7f800000) {
         if (iy == 0x7f800000) {
-            switch (m) {
-                case 0: return pi_o_4 + tiny;
-                case 1: return -pi_o_4 - tiny;
-                case 2: return 3.0f * pi_o_4 + tiny;
-                default: return -3.0f * pi_o_4 - tiny;
-            }
+            const float angle = hx < 0 ? 3.0f * pi_o_4 : pi_o_4;
+            return std::copysign(angle + tiny, y);
         }
-        switch (m) {
-            case 0: return 0.0f;
-            case 1: return -0.0f;
-            case 2: return pi + tiny;
-            default: return -pi - tiny;
-        }
+        return std::copysign(hx < 0 ? pi + tiny : 0.0f, y);
     }
     if (iy == 0x7f800000) {
-        return hy < 0 ? -pi_o_2 - tiny : pi_o_2 + tiny;
+        return std::copysign(halfPi, y);
     }
     const std::int32_t k = (iy - ix) >> 23;
-    float z;
     if (k > 26) {
-        z = pi_o_2 + 0.5f * pi_lo;
-        m &= 1;
-    } else if (k < -26 && hx < 0) {
-        z = 0.0f;
-    } else {
-        z = atanf_nid_postfix(std::fabs(y / x));
+        return std::copysign(pi_o_2 + 0.5f * pi_lo, y);
     }
-    switch (m) {
-        case 0: return z;
-        case 1: return -z;
-        case 2: return pi - (z - pi_lo);
-        default: return (z - pi_lo) - pi;
+    const volatile float angle = atanf_nid_postfix(std::fabs(y / x));
+    if (iy == 0) {
+        return hx < 0 ? std::copysign(pi + tiny, y) : y;
     }
+    if (hx >= 0) {
+        return hy < 0 ? -angle : angle;
+    }
+    const float z = k < -26 ? 0.0f : angle;
+    const float adjusted = z - pi_lo;
+    const float minuend = hy < 0 ? adjusted : pi;
+    const float subtrahend = hy < 0 ? pi : adjusted;
+    return minuend - subtrahend;
 }
 double APS5_VABI atan2_nid_postfix(double y, double x) {
     static volatile double tiny = 1.0e-300;
