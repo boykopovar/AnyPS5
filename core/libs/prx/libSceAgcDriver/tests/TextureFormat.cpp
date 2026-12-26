@@ -1000,6 +1000,7 @@ void singleComponentDccClearTests() {
     };
     const std::array formats{
         Format{VK_FORMAT_R8_UNORM, 1u, 0xffu},
+        Format{VK_FORMAT_R8_SINT, 1u, 0x7fu},
         Format{VK_FORMAT_R16_SNORM, 2u, 0x7fffu},
         Format{VK_FORMAT_R16_SINT, 2u, 0x7fffu},
         Format{VK_FORMAT_R16_SFLOAT, 2u, 0x3c00u},

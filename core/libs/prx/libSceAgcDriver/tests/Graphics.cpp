@@ -2474,10 +2474,11 @@ void ReversedComponentOrderTests() {
             queue.context[0x1e0] = 0;
         }
     }
-    for (const auto& [format, number, vkFormat] : {std::tuple{3u, 0u, VK_FORMAT_R8G8_UNORM}, std::tuple{5u, 7u, VK_FORMAT_R16G16_SFLOAT}, std::tuple{11u, 7u, VK_FORMAT_R32G32_SFLOAT}, std::tuple{14u, 7u, VK_FORMAT_R32G32B32A32_SFLOAT}, std::tuple{11u, 5u, VK_FORMAT_R32G32_SINT}, std::tuple{14u, 5u, VK_FORMAT_R32G32B32A32_SINT}}) {
+    for (const auto& [format, number, vkFormat] : {std::tuple{3u, 0u, VK_FORMAT_R8G8_UNORM}, std::tuple{5u, 7u, VK_FORMAT_R16G16_SFLOAT}, std::tuple{11u, 7u, VK_FORMAT_R32G32_SFLOAT}, std::tuple{14u, 7u, VK_FORMAT_R32G32B32A32_SFLOAT}, std::tuple{11u, 5u, VK_FORMAT_R32G32_SINT}, std::tuple{14u, 5u, VK_FORMAT_R32G32B32A32_SINT}, std::tuple{3u, 5u, VK_FORMAT_R8G8_SINT}, std::tuple{5u, 5u, VK_FORMAT_R16G16_SINT}}) {
         auto queue = makeState();
         const auto info = (queue.context[0x31c] & ~((0x1fu << 2u) | (7u << 8u) | (3u << 11u))) | (format << 2u) | (number << 8u) | 0x8000u;
         const auto mappings = format == 14u ? std::array{0xe4u, 0xc6u, 0x1bu, 0x93u} : std::array{0xe4u, 0xecu, 0xe1u, 0xe3u};
+        if (number == 5u && (format == 3u || format == 5u)) queue.context[0x1c5] = 8u;
         for (std::uint32_t swap = 0; swap < 4; ++swap) {
             queue.context[0x31c] = info | (swap << 11u);
             const auto state = AgcDriver::Graphics::DecodeState(queue);
@@ -14731,6 +14732,34 @@ void sintTargetTests() {
     for (std::uint32_t i = 0; i < 4; ++i) pair.context[0x105 + i] = std::bit_cast<std::uint32_t>(float(i + 1) / 8.0f);
     const auto both = AgcDriver::Graphics::DecodeState(pair);
     Require(both.colors.size() == 2 && !both.blends.at(0).blendEnable && both.blends.at(1).blendEnable && both.blendConstants == std::array<float, 4>{0.375f, 0.25f, 0.125f, 0.5f}, "blending into a SINT target constrained the blend constants of the float target beside it");
+    for (const auto& [format, vkFormat] : {std::pair{1u, VK_FORMAT_R8_SINT}, std::pair{2u, VK_FORMAT_R16_SINT}, std::pair{3u, VK_FORMAT_R8G8_SINT}, std::pair{5u, VK_FORMAT_R16G16_SINT}, std::pair{10u, VK_FORMAT_R8G8B8A8_SINT}, std::pair{12u, VK_FORMAT_R16G16B16A16_SINT}}) {
+        auto narrow = makeState();
+        narrow.context[0x31c] = (narrow.context.at(0x31c) & ~0x1f7cu) | (format << 2u) | (5u << 8u);
+        narrow.context[0x1c5] = 8u;
+        const auto decoded = AgcDriver::Graphics::DecodeState(narrow);
+        Require(decoded.color.format == vkFormat && decoded.color.packing == ColorExportPacking::Sint && !decoded.blends.at(0).blendEnable, "a narrow SINT target did not take a SINT16_ABGR export");
+        for (const auto exportFormat : {1u, 2u, 3u, 4u, 7u, 9u}) {
+            narrow.context[0x1c5] = exportFormat;
+            expectFailure([&] { AgcDriver::Graphics::DecodeState(narrow); }, exportFormat == 7u ? "not unsigned integer" : "signed integer target");
+        }
+    }
+    for (const auto& [format, number] : {std::pair{4u, 5u}, std::pair{10u, 0u}, std::pair{10u, 4u}}) {
+        auto other = makeState();
+        other.context[0x31c] = (other.context.at(0x31c) & ~0x1f7cu) | (format << 2u) | (number << 8u);
+        other.context[0x1c5] = 8u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(other); }, "color export format 8");
+    }
+    for (const bool compressed : {true, false}) {
+        auto signedQueue = makeState();
+        signedQueue.context[0x31c] = (signedQueue.context.at(0x31c) & ~0x1f7cu) | (1u << 2u) | (5u << 8u);
+        signedQueue.context[0x1c5] = 8u;
+        signedQueue.context[0x1b3] = signedQueue.context[0x1b4] = 0;
+        const auto signedState = AgcDriver::Graphics::DecodeState(signedQueue);
+        const std::array<std::uint32_t, 3> signedCode{compressed ? 0xf8001c0fu : 0xf800180fu, compressed ? 0x00000504u : 0x07060504u, 0xbf810000u};
+        const auto signedRequest = packedExportRequest(signedQueue, signedState, signedCode);
+        if (compressed) static_cast<void>(ShaderRecompiler::Recompile(signedRequest));
+        else expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(signedRequest)); }, "signed integer");
+    }
     auto compressedQueue = makeState();
     compressedQueue.context[0x31c] = (compressedQueue.context.at(0x31c) & ~0x1f7cu) | (4u << 2u) | (5u << 8u);
     compressedQueue.context[0x1c5] = 1u;

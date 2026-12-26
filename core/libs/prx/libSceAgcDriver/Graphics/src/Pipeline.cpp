@@ -71,7 +71,13 @@ bool LogicOpFormat(VkFormat format) {
         case VK_FORMAT_R32G32B32A32_UINT:
         case VK_FORMAT_R32_SINT:
         case VK_FORMAT_R32G32_SINT:
-        case VK_FORMAT_R32G32B32A32_SINT: return true;
+        case VK_FORMAT_R32G32B32A32_SINT:
+        case VK_FORMAT_R8_SINT:
+        case VK_FORMAT_R8G8_SINT:
+        case VK_FORMAT_R8G8B8A8_SINT:
+        case VK_FORMAT_R16_SINT:
+        case VK_FORMAT_R16G16_SINT:
+        case VK_FORMAT_R16G16B16A16_SINT: return true;
         default: return false;
     }
 }
