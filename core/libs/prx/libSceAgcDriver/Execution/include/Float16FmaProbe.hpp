@@ -10,6 +10,8 @@ namespace AgcDriver {
 
 class VulkanDevice;
 
+inline constexpr std::uint32_t Float16FmaProbeThreads = 512;
+
 struct Float16FmaProbeResult {
     std::uint32_t mismatches = 0;
     std::uint32_t compared = 0;

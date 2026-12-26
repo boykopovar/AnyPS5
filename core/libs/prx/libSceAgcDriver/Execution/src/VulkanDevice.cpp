@@ -3487,7 +3487,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         state->probingFloatControls = true;
         const auto probe = ProbeFloat16FusedFma(*this, Target());
         state->probingFloatControls = false;
-        state->float16FusedFma = probe.mismatches == 0u;
+        state->float16FusedFma = probe.compared != 0u && probe.mismatches == 0u;
         std::fprintf(stderr, "[float-controls] f16 fma: %s (%u of %u probe results differ from the fused result, %.0f ms)\n", state->float16FusedFma ? "native" : "emulated", probe.mismatches, probe.compared, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
     }
     if (state->float16HostNanCandidate) {

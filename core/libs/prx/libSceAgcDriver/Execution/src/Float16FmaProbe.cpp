@@ -10,7 +10,7 @@ namespace {
 
 using ShaderRecompiler::ShaderStage;
 
-constexpr std::uint32_t Threads = 512;
+constexpr std::uint32_t Threads = Float16FmaProbeThreads;
 constexpr std::uint32_t Inputs = 4;
 constexpr std::uint32_t Results = 12;
 constexpr std::uint32_t Stride = 16;
@@ -122,6 +122,7 @@ std::array<std::uint32_t, 3> Float16FmaTieTriple(std::uint32_t index) {
 
 Float16FmaProbeResult ProbeFloat16FusedFma(VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target) {
     Float16FmaProbeResult result;
+    if (target.maxWorkgroupSize[0] < Threads || target.maxWorkgroupInvocations < Threads) return result;
     const auto emulated = Compile(target, false);
     const auto native = Compile(target, true);
     for (std::uint32_t batch = 0; batch < Batches; ++batch) {

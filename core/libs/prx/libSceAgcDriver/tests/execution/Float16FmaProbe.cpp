@@ -214,8 +214,14 @@ int main(int argc, char** argv) {
         if (!supports(spv::CapabilityFMAKHR)) {
             const auto probe = AgcDriver::ProbeFloat16FusedFma(*device, target);
             std::printf("f16 fma probe: %u of %u results differ from the fused result; the device uses the %s form\n", probe.mismatches, probe.compared, target.float16FusedFma ? "native" : "emulated");
-            Require(probe.compared != 0u, "f16 fma probe: nothing was compared");
-            Require(!target.float16FusedFma || probe.mismatches == 0u, "f16 fma probe: the device uses the f16 Fma although its results differ");
+            const bool probed = target.maxWorkgroupSize[0] >= AgcDriver::Float16FmaProbeThreads && target.maxWorkgroupInvocations >= AgcDriver::Float16FmaProbeThreads;
+            Require((probe.compared != 0u) == probed, "f16 fma probe: " + std::to_string(probe.compared) + " results were compared on a device with " + std::to_string(target.maxWorkgroupInvocations) + " workgroup invocations");
+            Require(!target.float16FusedFma || (probed && probe.mismatches == 0u), "f16 fma probe: the device uses the f16 Fma although its results differ or were not compared");
+            auto fewInvocations = target;
+            fewInvocations.maxWorkgroupInvocations = AgcDriver::Float16FmaProbeThreads / 2u;
+            auto narrow = target;
+            narrow.maxWorkgroupSize[0] = AgcDriver::Float16FmaProbeThreads / 2u;
+            for (const auto& small : {fewInvocations, narrow}) Require(AgcDriver::ProbeFloat16FusedFma(*device, small).compared == 0u, "f16 fma probe: it dispatched a workgroup above the device limits");
         }
         auto emulatedTarget = target;
         emulatedTarget.float16FusedFma = false;
