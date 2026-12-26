@@ -846,7 +846,7 @@ void PendingLabelConstant(Scene& scene) {
         auto* recorder = Recorder::Active();
         Require(recorder != nullptr, "address draw space reuse: no active recorder");
         const auto pending = Recorder::PendingCompletionLabels();
-        recorder->AfterCompletions(scene.constants.Address(), std::as_bytes(std::span(&level, 1)), 1, 0, false);
+        recorder->AfterCompletions(scene.constants.Address(), std::as_bytes(std::span(&level, 1)), sizeof(level), 1, 0, false);
         Require(Recorder::PendingCompletionLabels() == pending + 1, "address draw space reuse: the label over the constant is not a pending completion store");
         scene.Draw();
     }

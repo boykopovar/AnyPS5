@@ -265,6 +265,31 @@ void run() {
     for (unsigned i = 0; i < 8; ++i) require(std::all_of(bytes + i * part, bytes + (i + 1) * part, [i](auto x) { return x == static_cast<std::byte>(i + 57); }), "concurrent write differs");
 }
 
+template <std::size_t Width>
+void labelPublish() {
+    Mapping mapping(1u << 16u);
+    std::memset(mapping.data, 0, 128);
+    const auto label = mapping.Address() + 64;
+#ifdef __linux__
+    const std::array<std::byte, Width> unchanged{};
+    require(GuestArena::GuestArenaWriteSharedBacking_nid_no_patch(label, unchanged.data(), unchanged.size()), "shared writer rejected the label's direct backing");
+#endif
+    auto* payload = static_cast<std::uint32_t*>(mapping.data);
+    constexpr std::uint64_t value = Width == sizeof(std::uint64_t) ? 0xa5c3000000000001ull : 1u;
+    std::thread writer([&] {
+        for (std::uint32_t i = 0; i < 8; ++i) payload[i] = i + 1;
+        StoreOwnBytes(label, std::as_bytes(std::span(&value, 1)).first(Width));
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (LoadAlignedLabel(label, Width) != value && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    const bool landed = LoadAlignedLabel(label, Width) == value;
+    std::array<std::uint32_t, 8> seen{};
+    std::memcpy(seen.data(), payload, sizeof(seen));
+    writer.join();
+    require(landed, "the label stored over direct backing never held the whole value");
+    for (std::uint32_t i = 0; i < 8; ++i) require(seen[i] == i + 1, "a label stored over direct backing was seen before the data written ahead of it");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -275,6 +300,15 @@ int main(int argc, char** argv) {
                 return 77;
             }
             partialCollect();
+        }
+        else if (argc == 2 && (std::string_view(argv[1]) == "--label-publish-dword" || std::string_view(argv[1]) == "--label-publish-qword")) {
+            if (!WriteWatched()) {
+                std::cout << "Label publication over direct backing skipped: write tracking unavailable\n";
+                return 77;
+            }
+            if (std::string_view(argv[1]) == "--label-publish-dword") labelPublish<4>();
+            else labelPublish<8>();
+            std::cout << "Label publication over direct backing test passed\n";
         }
         else if (argc == 2 && std::string_view(argv[1]) == "--benchmark") benchmark();
         else if (argc == 2 && std::string_view(argv[1]) == "--benchmark-labels") benchmark(true);

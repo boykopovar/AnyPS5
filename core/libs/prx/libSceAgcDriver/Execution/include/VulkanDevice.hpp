@@ -199,7 +199,7 @@ public:
     // APS5_DRAIN_COMPLETION_LABELS=1) and 3 memory not imported, 4 unsuitable size or alignment.
     // `reapFirst` retires finished batches before the checks; a caller recording a group of labels
     // under one lock passes it for the first label only.
-    int WriteLabelOnGpu(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool reapFirst = true, LabelWriteKind kind = LabelWriteKind::Store);
+    int WriteLabelOnGpu(std::uint64_t address, std::span<const std::byte> bytes, std::size_t labelWidth, std::uint64_t stamp, std::uint32_t queue, bool reapFirst = true, LabelWriteKind kind = LabelWriteKind::Store);
     void ReapAfterEarlyLabel(std::uint32_t queue);
     void DropEarlyLabelReap();
     bool AfterRecordedWork(std::function<void()> action, bool reapFirst);

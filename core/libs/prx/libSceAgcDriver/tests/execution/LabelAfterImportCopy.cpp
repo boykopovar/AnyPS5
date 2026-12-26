@@ -61,7 +61,7 @@ int main() {
                     std::printf("skipped, the copy took path %d instead of the GPU transfer\n", outcome.path);
                     return VulkanTestSkipped;
                 }
-                const int reason = device->WriteLabelOnGpu(AddressOf(label), std::as_bytes(std::span(&value, 1)), static_cast<std::uint64_t>(round) + 1u, 0);
+                const int reason = device->WriteLabelOnGpu(AddressOf(label), std::as_bytes(std::span(&value, 1)), 4, static_cast<std::uint64_t>(round) + 1u, 0);
                 if (reason != 0) {
                     std::printf("skipped, the label was not recorded on the GPU (reason %d)\n", reason);
                     return VulkanTestSkipped;

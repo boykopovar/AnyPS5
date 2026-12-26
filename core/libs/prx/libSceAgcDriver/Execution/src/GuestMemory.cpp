@@ -3890,14 +3890,47 @@ static void MarkPublicationWrite(void* context, std::uintptr_t begin, std::uintp
     state.runs.emplace_back(begin, end);
 }
 
+static void storeLabelWords(std::uint64_t address, std::span<const std::byte> source, std::size_t width) {
+    for (std::size_t at = 0; at < source.size(); at += width) {
+        if (width == sizeof(std::uint64_t)) {
+            std::uint64_t word = 0;
+            std::memcpy(&word, source.data() + at, sizeof(word));
+            std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(address + at)).store(word, std::memory_order_release);
+        } else {
+            std::uint32_t word = 0;
+            std::memcpy(&word, source.data() + at, sizeof(word));
+            std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(address + at)).store(word, std::memory_order_release);
+        }
+    }
+}
+
+void StoreLabelWords(std::uint64_t address, std::span<const std::byte> source, std::size_t width) {
+    RequireLabels(address, source.size(), width);
+    storeLabelWords(address, source, width);
+}
+
+static void storeGuestBytes(std::uint64_t address, std::span<const std::byte> source) {
+    if (const auto width = LabelStoreWidth(address, source.size()); width != 0) storeLabelWords(address, source, width);
+    else std::memcpy(reinterpret_cast<void*>(address), source.data(), source.size());
+}
+
 static void copyOwnBytes(std::uint64_t address, std::span<const std::byte> source) {
-    if (writeOwnBytesAlias(address, source)) return;
-    std::memcpy(reinterpret_cast<void*>(address), source.data(), source.size());
+    if (LabelStoreWidth(address, source.size()) == 0 && writeOwnBytesAlias(address, source)) return;
+    storeGuestBytes(address, source);
 }
 
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::span<const std::byte> source, const std::function<void()>& stored) {
     return StoreOwnBytes(address, source.size(), [&](std::span<std::byte> image) {
         copyOwnBytes(address, source);
+        if (!image.empty()) std::memcpy(image.data(), source.data(), source.size());
+        if (stored) stored();
+    });
+}
+
+std::uint64_t StoreOwnLabels(std::uint64_t address, std::span<const std::byte> source, std::size_t width, const std::function<void()>& stored) {
+    RequireLabels(address, source.size(), width);
+    return StoreOwnBytes(address, source.size(), [&](std::span<std::byte> image) {
+        storeLabelWords(address, source, width);
         if (!image.empty()) std::memcpy(image.data(), source.data(), source.size());
         if (stored) stored();
     });
@@ -4897,6 +4930,16 @@ bool StopHostWrites(std::uint32_t boundMs) {
     return true;
 }
 
+static void checkReadable(const void* source, std::size_t bytes, std::size_t alignment, const void* caller) {
+    try {
+        CheckRange(source, bytes, alignment);
+    } catch (const std::runtime_error&) {
+        static const bool trace = std::getenv("APS5_TRACE_UNREADABLE") != nullptr;
+        if (trace) std::fprintf(stderr, "[unreadable]   read from +0x%llx\n", ModuleOffset(caller));
+        throw;
+    }
+}
+
 void Read(std::uint64_t address, std::span<std::byte> destination, std::size_t alignment) {
     if (destination.empty()) return;
     GuardRead(address, destination.size());
@@ -4904,25 +4947,18 @@ void Read(std::uint64_t address, std::span<std::byte> destination, std::size_t a
     const TimedAccess timed(CounterRead, destination.size());
     CountReadCaller(__builtin_return_address(0));
     const auto* source = reinterpret_cast<const void*>(address);
-    try {
-        CheckRange(source, destination.size(), alignment);
-    } catch (const std::runtime_error&) {
-        static const bool trace = std::getenv("APS5_TRACE_UNREADABLE") != nullptr;
-        if (trace) std::fprintf(stderr, "[unreadable]   read from +0x%llx\n", ModuleOffset(__builtin_return_address(0)));
-        throw;
-    }
+    checkReadable(source, destination.size(), alignment, __builtin_return_address(0));
     CopyGuestBytes(destination.data(), source, destination.size());
 }
 
 std::uint64_t ReadLabel(std::uint64_t address, std::size_t bytes) {
-    if (bytes != sizeof(std::uint32_t) && bytes != sizeof(std::uint64_t)) throw std::invalid_argument("a guest label is 4 or 8 bytes");
+    RequireLabel(address, bytes);
     GuardRead(address, bytes);
     FlushGpuWrites(address, bytes);
     const TimedAccess timed(CounterRead, bytes);
     CountReadCaller(__builtin_return_address(0));
-    CheckRange(reinterpret_cast<const void*>(address), bytes, bytes);
-    if (bytes == sizeof(std::uint64_t)) return std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(address)).load(std::memory_order_acquire);
-    return std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(address)).load(std::memory_order_acquire);
+    checkReadable(reinterpret_cast<const void*>(address), bytes, bytes, __builtin_return_address(0));
+    return LoadAlignedLabel(address, bytes);
 }
 
 #ifdef _WIN32
@@ -5817,22 +5853,34 @@ std::size_t WriteChangedIfHeld(std::uint64_t address, std::span<const std::byte>
     return lost;
 }
 
-void Write(std::uint64_t address, std::span<const std::byte> source, std::size_t alignment, const std::function<void()>& stored) {
-    if (source.empty()) return;
+template <typename Store>
+static void writeGuest(std::uint64_t address, std::span<const std::byte> source, std::size_t alignment, const void* caller, const Store& store, const std::function<void()>& stored) {
     // A store, as in WriteChanged.
     const ReadSiteScope site(ReadSite::Store);
     FlushGpuWrites(address, source.size());
     const TimedAccess timed(CounterWrite, source.size());
-    CountWriteCaller(__builtin_return_address(0));
+    CountWriteCaller(caller);
     auto* destination = reinterpret_cast<void*>(address);
     // Stamped like a GPU write: a collect memoized for this packet would not see the page fault.
     StoreOwnBytes(address, source.size(), [&](std::span<std::byte> image) {
         CheckRange(destination, source.size(), alignment, true);
-        if (source.size() >= PageBytes) copyOwnBytes(address, source);
-        else std::memcpy(destination, source.data(), source.size());
+        store();
         if (!image.empty()) std::memcpy(image.data(), source.data(), source.size());
         if (stored) stored();
     });
+}
+
+void Write(std::uint64_t address, std::span<const std::byte> source, std::size_t alignment, const std::function<void()>& stored) {
+    if (source.empty()) return;
+    writeGuest(address, source, alignment, __builtin_return_address(0), [&] {
+        if (source.size() >= PageBytes) copyOwnBytes(address, source);
+        else storeGuestBytes(address, source);
+    }, stored);
+}
+
+void WriteLabels(std::uint64_t address, std::span<const std::byte> source, std::size_t width, const std::function<void()>& stored) {
+    RequireLabels(address, source.size(), width);
+    writeGuest(address, source, width, __builtin_return_address(0), [&] { storeLabelWords(address, source, width); }, stored);
 }
 
 }
