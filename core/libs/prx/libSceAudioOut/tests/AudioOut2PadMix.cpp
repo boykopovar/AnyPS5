@@ -73,9 +73,16 @@ static void RumbleEnergyAcrossFramePatterns() {
         0.0f, 0.0f, 0.25f, 0.0f,
         0.0f, 0.0f, 0.25f, 0.0f,
     };
+    const float reversedAndNegated[] = {
+        0.0f, 0.0f, -0.25f, 0.0f,
+        0.0f, 0.0f, -0.25f, 0.0f,
+        0.0f, 0.0f, -0.25f, 0.0f,
+        0.0f, 0.0f, -0.25f, -0.5f,
+    };
     const auto expected = std::array<std::uint8_t, 2>{128, 128};
     Require(AudioOut2RumbleFromPadFrames(uniform, 4) == expected, "uniform vibration energy did not produce the expected motor strengths");
     Require(AudioOut2RumbleFromPadFrames(sparse, 4) == expected, "a sparse pulse with equal RMS energy produced different motor strengths");
+    Require(AudioOut2RumbleFromPadFrames(reversedAndNegated, 4) == expected, "sign and pulse order changed the rumble energy");
 }
 
 static void Accumulate(AudioOut2Route route, const float* data, std::uint32_t channels, const float* volume, float* out, std::uint32_t frames) {
