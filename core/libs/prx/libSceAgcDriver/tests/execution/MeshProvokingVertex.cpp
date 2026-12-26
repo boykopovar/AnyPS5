@@ -28,6 +28,8 @@ alignas(256) constexpr std::array<std::uint16_t, 4> Indices{0, 1, 2, 3};
 alignas(256) constexpr std::array<std::uint16_t, 4> FanIndices{1, 0, 2, 3};
 alignas(256) constexpr std::array<std::uint16_t, 7> FanRestartIndices{1, 0, 2, 0xffff, 2, 3, 1};
 alignas(256) constexpr std::array<std::uint16_t, 4> FanLastIndexIndices{1, 0, 2, 0xffff};
+alignas(256) constexpr std::array<std::uint16_t, 11> StripRestartIndices{0, 1, 2, 0xffff, 0, 1, 0xffff, 0xffff, 1, 3, 2};
+alignas(256) constexpr std::array<std::uint16_t, 9> ListRestartIndices{0, 1, 2, 3, 0xffff, 1, 3, 2, 0};
 constexpr std::array<std::array<float, 8>, 4> Corners{{
     {-0.9f, -0.8f, 0, 1, 1, 0, 0, 1}, {-0.1f, -0.8f, 0, 1, 0, 1, 0, 1}, {-0.5f, 0.8f, 0, 1, 0, 0, 1, 1}, {0.3f, 0.8f, 0, 1, 1, 1, 0, 1}
 }};
@@ -43,6 +45,19 @@ alignas(256) constexpr auto GeometryCode = [] {
     return code;
 }();
 
+alignas(256) constexpr auto PrimitiveNumberCode = [] {
+    constexpr std::array<std::uint32_t, 5> numberToRed{0x7e280d02u, 0x102828ffu, 0x3b808081u, 0x7e380314u, 0x7e480314u};
+    constexpr std::uint32_t skipPrimitives = 0xbf88002eu;
+    constexpr std::uint32_t waitForVertices = 0xbf8c3f70u;
+    std::array<std::uint32_t, GeometryCode.size() + numberToRed.size()> code{};
+    auto out = code.begin();
+    for (const auto word : GeometryCode) {
+        *out++ = word == skipPrimitives ? word + static_cast<std::uint32_t>(numberToRed.size()) : word;
+        if (word == waitForVertices) out = std::copy(numberToRed.begin(), numberToRed.end(), out);
+    }
+    return code;
+}();
+
 alignas(16) std::array<std::uint32_t, 4> Descriptor{};
 
 struct Header {
@@ -51,6 +66,7 @@ struct Header {
 };
 
 Header GeometryHeader{};
+Header PrimitiveNumberHeader{};
 Header FlatPixelHeader{};
 Header SmoothPixelHeader{};
 
@@ -69,10 +85,10 @@ void Write(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::uint
     commands.insert(commands.end(), {0xc0010000u | (opcode << 8u), offset, value});
 }
 
-Image Draw(const std::uint32_t* pixelCode, bool flat, bool last, std::uint32_t primitive = 4u, std::uint32_t restart = 0u, std::span<const std::uint16_t> indices = std::span(Indices).first(3)) {
+Image Draw(const std::uint32_t* pixelCode, bool flat, bool last, std::uint32_t primitive = 4u, std::uint32_t restart = 0u, std::span<const std::uint16_t> indices = std::span(Indices).first(3), const std::uint32_t* geometryCode = GeometryCode.data()) {
     Pixels.fill(std::byte{0});
     const auto color = reinterpret_cast<std::uintptr_t>(Pixels.data());
-    const auto geometry = reinterpret_cast<std::uintptr_t>(GeometryCode.data());
+    const auto geometry = reinterpret_cast<std::uintptr_t>(geometryCode);
     const auto pixel = reinterpret_cast<std::uintptr_t>(pixelCode);
     const auto table = reinterpret_cast<std::uintptr_t>(Descriptor.data());
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
@@ -182,6 +198,17 @@ void FanRestartFlatInputs() {
     Require(Channel(first, 48, 48, 3) == 0, "triangle fans split by a restart, first provoking vertex: the draw wrote outside its triangles");
 }
 
+void PrimitiveNumbersAfterRestarts() {
+    const auto draw = [](std::uint32_t primitive, std::span<const std::uint16_t> indices) { return Draw(FlatPixelCode.data(), true, false, primitive, 1u, indices, PrimitiveNumberCode.data()); };
+    const auto strip = draw(6u, StripRestartIndices);
+    CheckFlat(strip, Inside, {0u, 0u, 0u, 255u}, "triangle strips split by restarts, primitive 0");
+    CheckFlat(strip, SecondInside, {1u, 255u, 0u, 255u}, "triangle strips split by restarts, primitive 1");
+    const auto list = draw(4u, ListRestartIndices);
+    CheckFlat(list, Inside, {0u, 0u, 0u, 255u}, "a triangle list with a restart, primitive 0");
+    CheckFlat(list, SecondInside, {1u, 255u, 0u, 255u}, "a triangle list with a restart, primitive 1 (after an incomplete one)");
+    Require(Channel(list, 48, 48, 3) == 0, "a triangle list with a restart: the draw wrote outside its triangles");
+}
+
 void MatchAllBitsWithoutRestart() {
     const auto draw = [](std::uint32_t restart) { return Draw(FlatPixelCode.data(), true, true, 5u, restart, FanLastIndexIndices); };
     const auto off = draw(0u);
@@ -231,12 +258,14 @@ int main() {
         const auto vertices = reinterpret_cast<std::uintptr_t>(Vertices.data());
         Descriptor = {static_cast<std::uint32_t>(vertices), static_cast<std::uint32_t>(vertices >> 32u) | (32u << 16u), static_cast<std::uint32_t>(Vertices.size()), 0x01016facu};
         Register(GeometryHeader, GeometryCode.data(), sizeof(GeometryCode), 2);
+        Register(PrimitiveNumberHeader, PrimitiveNumberCode.data(), sizeof(PrimitiveNumberCode), 2);
         Register(FlatPixelHeader, FlatPixelCode.data(), sizeof(FlatPixelCode), 1);
         Register(SmoothPixelHeader, SmoothPixelCode.data(), sizeof(SmoothPixelCode), 1);
         FlatInputs();
         StripFlatInputs();
         FanFlatInputs();
         FanRestartFlatInputs();
+        PrimitiveNumbersAfterRestarts();
         MatchAllBitsWithoutRestart();
         if (smooth) SmoothInputs();
         AgcDriverShutdown_nid_postfix();
