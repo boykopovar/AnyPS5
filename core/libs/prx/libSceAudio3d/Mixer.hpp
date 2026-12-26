@@ -88,8 +88,8 @@ inline void MixFrame(const Source* sources, std::size_t count, std::uint32_t gra
             if (src.channels > kChannelRs) right += ReadSample(src, frame, kChannelRs) * kSurroundFold;
             if (src.channels > kChannelLrs) left += ReadSample(src, frame, kChannelLrs) * kSurroundFold;
             if (src.channels > kChannelRrs) right += ReadSample(src, frame, kChannelRrs) * kSurroundFold;
-            mix[left_index] += left * gl;
-            mix[left_index + 1] += right * gr;
+            if (gl != 0.0f) mix[left_index] += left * gl;
+            if (gr != 0.0f) mix[left_index + 1] += right * gr;
         }
     }
     out.resize(static_cast<std::size_t>(granularity) * 2);
