@@ -6313,7 +6313,7 @@ bool SettledWithoutLock(std::uint64_t address, std::size_t bytes, bool counted) 
                 settleWaitedUs.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(waited).count()), std::memory_order_relaxed);
             }
             if (result != VK_SUCCESS) return locked();
-            ++hookRealWaits;
+            countHookWait();
         }
     }
     if (validationFaults.load(std::memory_order_acquire) != faults) {

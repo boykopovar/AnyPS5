@@ -1414,6 +1414,7 @@ void FlushWaitCountsAsAHookWait(Mode mode) {
         Batch(*recorder, 25, true);
     }
     std::uint64_t waits = 0;
+    const auto allWaits = Recorder::HookWaits();
     double waitedMs = 0;
     Flush flush;
     {
@@ -1436,6 +1437,7 @@ void FlushWaitCountsAsAHookWait(Mode mode) {
     Expect(mode, DriveUntilReturned(flush), "the flush did not return once its batch completed");
     Expect(mode, waits == 1, "a flush that waited on the timeline for its batch counted " + Count(waits) + " hook waits, not one");
     Expect(mode, waitedMs > 0, "a flush that waited on the timeline for its batch added no time to the thread's GPU wait");
+    Expect(mode, Recorder::HookWaits() == allWaits + 1, "a flush that waited on the timeline for its batch was not counted in the hook waits of all threads");
     Retire(recorder);
     ExpectNoLeaks(mode);
 }
