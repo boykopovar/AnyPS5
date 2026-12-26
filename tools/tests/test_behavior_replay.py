@@ -3,6 +3,7 @@ import sys
 import unittest
 from collections import defaultdict
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import behavior_replay as subject
@@ -166,6 +167,30 @@ class BehaviorTests(unittest.TestCase):
         self.assertIn("sceAudioOutInit()", code)
         self.assertIn("sceAudioOutOutput(port2, nullptr)", code)
 
+    def test_generate_rejects_a_comparison_tolerance(self):
+        import contextlib
+        import io
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            reference = Path(directory) / "reference.jsonl"
+            calls = (
+                {"function": "sceAudioOutInit", "args": [], "result": 0},
+                {"function": "sceAudioOutOpen", "args": [0, 1, 1, 8, 0, 1], "result": {"$handle": 7}},
+                {"function": "sceAudioOutClose", "args": [{"$handle": 7}], "result": 0},
+            )
+            reference.write_text("\n".join(json.dumps(row) for row in calls) + "\n", encoding="utf-8")
+            output = Path(directory) / "case.cpp"
+            errors = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors), \
+                    patch.object(sys, "argv", ["behavior_replay.py", str(reference),
+                                               "--generate", str(output), "--atol", "0.5"]), \
+                    self.assertRaises(SystemExit) as raised:
+                subject.main()
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("--atol", errors.getvalue())
+            self.assertFalse(output.exists())
+
     def test_generator(self):
         handle = {"$handle": 6789}
         rows = [dict(function="sceAudioOutOpen", args=[1, 0, 0, 256, 48000, 1], result=handle),
@@ -181,6 +206,80 @@ class BehaviorTests(unittest.TestCase):
             subject.generate_regression(rows[1:])
         with self.assertRaises(ValueError):
             subject.generate_regression(rows[:-1])
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        import os
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            reference = Path(directory) / "reference.jsonl"
+            actual = Path(directory) / "actual.jsonl"
+            match = json.dumps({"function": "f", "args": [], "result": 0}) + "\n"
+            reference.write_text(match, encoding="utf-8")
+            for content, code in ((match, 0),
+                                  (json.dumps({"function": "f", "args": [], "result": 1}) + "\n", 1)):
+                with self.subTest(code=code):
+                    actual.write_text(content, encoding="utf-8")
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    try:
+                        result = subprocess.run([sys.executable, subject.__file__, str(reference), str(actual)],
+                                                stdout=write_fd, stderr=subprocess.PIPE)
+                    finally:
+                        os.close(write_fd)
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = subject.sys.stdout
+        try:
+            subject.sys.stdout = None
+            subject.write_stdout("output")
+        finally:
+            subject.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = subject.sys.stdout
+        try:
+            broken = BrokenPipe()
+            subject.sys.stdout = broken
+            with patch.object(subject.os, "open", side_effect=OSError(24, "too many open files")):
+                subject.write_stdout("output")
+            self.assertIsNot(subject.sys.stdout, broken)
+            subject.sys.stdout.flush()
+        finally:
+            subject.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        import os
+
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = subject.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            subject.sys.stdout = broken
+            with patch.object(subject.os, "open", return_value=devnull), \
+                    patch.object(subject.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                subject.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(subject.sys.stdout, broken)
+            subject.sys.stdout.flush()
+        finally:
+            subject.sys.stdout = original
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "Recompiler.hpp"
@@ -21,7 +22,26 @@ constexpr std::array<std::array<float, 4>, 3> positions{{{-1.0f, -1.0f, 0.0f, 1.
 constexpr std::array<std::uint32_t, 11> vertexCode{0xf4080100u, 0xfa000000u, 0x4a0a0a02u, 0x4a0a0b08u, 0x4a0a0a03u, 0xe00c2000u, 0x80010005u, 0xbf8c3f70u, 0xf80008cfu, 0x03020100u, 0xbf810000u};
 constexpr std::array<std::uint32_t, 5> pixelCode{0x7e0002f2u, 0x7e020280u, 0xf800180fu, 0x00010100u, 0xbf810000u};
 
+#ifdef _WIN32
+constexpr bool TransfersCounted = true;
+#else
+constexpr bool TransfersCounted = false;
+#endif
+
+struct TransferRecording {
+    TransferRecording() { AgcDriver::PerformanceTrace::SetOverlayTotals(true); }
+    ~TransferRecording() { AgcDriver::PerformanceTrace::SetOverlayTotals(false); }
+    TransferRecording(const TransferRecording&) = delete;
+    TransferRecording& operator=(const TransferRecording&) = delete;
+};
+
+std::uint64_t Moved(const AgcDriver::TransferBytes& before, AgcDriver::TransferReason reason) {
+    const auto index = static_cast<std::size_t>(reason);
+    return AgcDriver::PerformanceTrace::TransferredBytes()[index] - before[index];
+}
+
 void Run(AgcDriver::VulkanDevice& device) {
+    const TransferRecording recording;
     ShaderRecompiler::RecompileResult incompatible;
     incompatible.runtimeAbiVersion = ShaderRecompiler::RuntimeAbi::Version + 1u;
     const auto rejectAbi = [](auto action) {
@@ -108,8 +128,13 @@ void Run(AgcDriver::VulkanDevice& device) {
         draw.firstVertex = 1u;
         draw.firstInstance = 1u;
         pixels.fill(std::byte{0});
+        const auto transfers = AgcDriver::PerformanceTrace::TransferredBytes();
         device.Draw(state, draw, shaders);
         device.WaitIdle();
+        const std::uint64_t targetBytes = TransfersCounted ? pixels.size() : 0u;
+        const auto uploaded = Moved(transfers, AgcDriver::TransferReason::ColorTargetUpload);
+        const auto stored = Moved(transfers, AgcDriver::TransferReason::ColorTargetWriteBack);
+        Require(uploaded == targetBytes && stored == targetBytes, "runtime vertex fetch: the linear color target without a resident image counted " + std::to_string(uploaded) + " bytes of color_target_upload and " + std::to_string(stored) + " of color_target_write_back, expected " + std::to_string(targetBytes) + " each");
         for (std::size_t index = 0; index < pixels.size(); index += 4u) {
             Require(pixels[index] == std::byte{255} && pixels[index + 1u] == std::byte{0} && pixels[index + 2u] == std::byte{0} && pixels[index + 3u] == std::byte{255}, "runtime vertex fetch produced the wrong triangle");
         }
