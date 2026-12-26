@@ -144,6 +144,9 @@ inline Color InvalidColor() {
     return Color{IsColorOf610() ? 1ULL : 0ULL};
 }
 
+bool IsReleasable(const Color& color);
+void Deref(const Color& color);
+
 template<typename TResult>
 TResult CallOnColor610(std::uint8_t colorSpace, const std::array<float, 4>& components, TResult (APS5_VABI* onSRGB)(const SRGBA<float>&), TResult (APS5_VABI* onLinearRGB)(const LinearSRGBA<float>&), TResult (APS5_VABI* onDisplayP3)(const DisplayP3<float>&)) {
     const auto [first, second, third, alpha] = components;

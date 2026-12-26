@@ -1,5 +1,6 @@
 #include "prx/libcairo/include/Surface.hpp"
 #include "prx/libSceNKWebKit/include/DragImageExports.hpp"
+#include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/src/ProgramColor.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -26,17 +27,9 @@ DragImage& Source(DragImage* other, const char* operation) {
     return *other;
 }
 
-void MoveAssignColor(WebCore::Color& to, WebCore::Color& from) {
-    if (to.m_colorAndFlags == from.m_colorAndFlags) {
-        return;
-    }
-    to.m_colorAndFlags = from.m_colorAndFlags;
-    from = WebCore::InvalidColor();
-}
-
 bool IndicatorDataDestructible(const TextIndicatorData& data) {
     return !data.contentImageWithHighlight.ptr && !data.contentImageWithoutSelection.ptr && !data.contentImage.ptr
-        && !WebCore::IsOutOfLine(data.estimatedBackgroundColor);
+        && WebCore::IsReleasable(data.estimatedBackgroundColor);
 }
 
 bool PathDestructible(const Path& path) {
@@ -54,7 +47,7 @@ void AdoptIndicatorData(TextIndicatorData& to, TextIndicatorData& from) {
     to.contentImageWithHighlight.ptr = std::exchange(from.contentImageWithHighlight.ptr, nullptr);
     to.contentImageWithoutSelection.ptr = std::exchange(from.contentImageWithoutSelection.ptr, nullptr);
     to.contentImage.ptr = std::exchange(from.contentImage.ptr, nullptr);
-    MoveAssignColor(to.estimatedBackgroundColor, from.estimatedBackgroundColor);
+    _ZN7WebCore5ColoraSEOS0_(&to.estimatedBackgroundColor, std::move(from.estimatedBackgroundColor));
     to.presentationTransition = from.presentationTransition;
     to.options = from.options;
 }
@@ -66,11 +59,13 @@ void AssignIndicatorData(TextIndicatorData& to, TextIndicatorData& from) {
 
 void DestroyIndicatorData(TextIndicatorData& data) {
     data.textRectsInBoundingRectCoordinates.clear();
+    WebCore::Deref(data.estimatedBackgroundColor);
 }
 
 void ConstructOptionalIndicator(Optional<TextIndicatorData>& to, Optional<TextIndicatorData>& from) {
     std::memset(&to.engaged, 0, sizeof(Optional<TextIndicatorData>) - offsetof(Optional<TextIndicatorData>, engaged));
     if (from.engaged) {
+        to.value.estimatedBackgroundColor = WebCore::InvalidColor();
         AdoptIndicatorData(to.value, from.value);
         to.engaged = true;
     }
