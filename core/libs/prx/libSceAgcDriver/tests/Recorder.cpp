@@ -22282,15 +22282,16 @@ bool guardedKeyStoreTests(const Device& device, Recorder& recorder) {
     };
     const auto leftBefore = Recorder::StoreCounts().keyBlocksLeftToCpu;
     const auto late = lateStore(0x12345678u);
-    const std::uint8_t lateBlock = guarded && blocksWatched ? 0x00 : 0xff;
-    Require(keys[0] == lateBlock && keys[396] == lateBlock && keys[404] == lateBlock, guarded && blocksWatched ? "a guarded key store wrote into a block the CPU wrote after it was recorded" : "the key store did not store the keys");
+    const bool blockLeft = Recorder::StoreCounts().keyBlocksLeftToCpu > leftBefore;
+    const std::uint8_t lateBlock = blockLeft ? 0x00 : 0xff;
+    Require(keys[0] == lateBlock && keys[396] == lateBlock && keys[404] == lateBlock, blockLeft ? "a guarded key store wrote into a block the CPU wrote after it was recorded" : "the key store did not store the keys");
     Require(keys[keyCount / 2] == 0xff && keys[keyCount - 1] == 0xff, "the key store did not store the keys of a block the CPU left alone");
     Require(late == (guarded ? 0x12345678u : 0xffffffffu), guarded ? "a guarded key store overwrote a CPU store made after it was recorded" : "an unguarded key store kept a CPU store made after it was recorded");
     Require(!guarded || Recorder::StoreCounts().keyStoresGuarded > guardedAfterFill, "the second key store was not counted as guarded");
-    Require(!guarded || !blocksWatched || Recorder::StoreCounts().keyBlocksLeftToCpu > leftBefore, "the block the CPU wrote was not counted as left to it");
+    Require(guarded ? !blocksWatched || blockLeft : !blockLeft, "the block the CPU wrote was not counted as left to it");
     if (!guarded) return true;
-    if (!blocksWatched) {
-        std::cout << "host import not write-watched: a late CPU store of the value the keys held not tested\n";
+    if (!blockLeft) {
+        std::cout << "guest writes not reported by block: a late CPU store of the value the keys held not tested\n";
         return true;
     }
     Require(lateStore(0u) == 0u, "a guarded key store overwrote a late CPU store of the value the keys held");
