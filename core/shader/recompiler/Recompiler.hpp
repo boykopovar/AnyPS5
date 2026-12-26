@@ -1277,6 +1277,9 @@ void SetResultMemoBudget(std::uint64_t bytes);
 void SetResultMemoGrowth(bool enabled);
 void SetResultMemoGrowthCap(std::uint64_t bytes);
 void SetResultMemoTrimHook(std::function<void()> hook);
+struct ResourceSnapshot;
+struct ShaderInfo;
+[[nodiscard]] std::uint64_t MaskedResultMemoKey(const RecompileRequest& request, const ResourceSnapshot& snapshot, const ShaderInfo& info);
 struct ResourcePlanCounters {
     std::uint64_t heldBytes = 0;
     std::uint64_t heldPlans = 0;
