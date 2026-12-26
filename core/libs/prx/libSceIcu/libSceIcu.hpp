@@ -9,6 +9,7 @@
 #include "ConstrainedFieldPosition.hpp"
 #include "TerminateBuffer.hpp"
 #include "Mutex.hpp"
+#include "Trace.hpp"
 #include "Enumeration.hpp"
 #include "List.hpp"
 #include "ErrorName.hpp"
