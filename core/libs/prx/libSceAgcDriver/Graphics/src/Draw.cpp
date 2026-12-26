@@ -5686,7 +5686,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     }
     prepared.depthLocations = passDepthLocations(context, pipelineState, *pipeline);
     noteDepthRendered(context, pipelineState, *pipeline);
-    if (SampleMaskAfterEarlyTests(context, pipelineState, shaders) && DepthStencilWrites(pipelineState)) prepared.maskedDepth = MaskedDepth{DepthSurfaceMaskedTarget(context, *state.depth), state.renderExtent, QuadPixelMask(state)};
+    if (SampleMaskAfterEarlyTests(context, pipelineState, shaders) && DepthStencilWrites(pipelineState)) prepared.maskedDepth = MaskedDepth{DepthSurfaceMaskedTarget(context, *state.depth), state.renderExtent, UniformSampleMask(state) ? std::uint8_t{0} : QuadPixelMask(state)};
     timer.phase(PhasePipeline);
     APS5_LOG_CHARS_OUT_DEBUG("Pipeline created");
     if (VerifyDrawPlan()) requireDrawPlanAfterRecordWork(context, state, draw, shaders, plan, planSource);
