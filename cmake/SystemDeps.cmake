@@ -50,6 +50,7 @@ get_target_property(ANYPS5_VULKAN_HEADERS_INCLUDE_DIR Vulkan::Headers INTERFACE_
 if(NOT ANYPS5_VULKAN_HEADERS_INCLUDE_DIR)
     message(FATAL_ERROR "ANYPS5_USE_SYSTEM_DEPS: Vulkan::Headers exposes no INTERFACE_INCLUDE_DIRECTORIES")
 endif()
+cmake_push_check_state(RESET)
 set(CMAKE_REQUIRED_INCLUDES ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
 unset(ANYPS5_VULKAN_HAS_AGC_DECLARATIONS CACHE)
 check_cxx_source_compiles([=[
@@ -62,7 +63,7 @@ check_cxx_source_compiles([=[
         return 0;
     }
 ]=] ANYPS5_VULKAN_HAS_AGC_DECLARATIONS)
-unset(CMAKE_REQUIRED_INCLUDES)
+cmake_pop_check_state()
 if(NOT ANYPS5_VULKAN_HAS_AGC_DECLARATIONS)
     message(FATAL_ERROR "ANYPS5_USE_SYSTEM_DEPS: the system Vulkan-Headers lack the maintenance8, FIFO latest-ready, shader FMA or KosmicKrisp driver ID declarations used by the AGC driver; install Vulkan-Headers 1.4.330 or newer")
 endif()
