@@ -438,6 +438,24 @@ double SecondsUntil(const TimeWithDynamicClockType& timeout) {
     return timeout.m_value - _ZNK3WTF24TimeWithDynamicClockType16nowWithSameClockEv(&timeout).m_value;
 }
 
+struct ParkedThreadExit {
+    ThreadData* threadData;
+    const void* address;
+};
+
+void RemoveParkedThreadOnThreadExit(void* raw) {
+    auto* context = static_cast<ParkedThreadExit*>(raw);
+    ThreadData& me = *context->threadData;
+    DequeueThreads(
+        context->address,
+        [&](ThreadData* element, bool) {
+            return element == &me ? DequeueResult::RemoveAndStop : DequeueResult::Ignore;
+        },
+        [](bool) {});
+    const std::lock_guard<std::mutex> locker(me.parkingLock);
+    if (me.address == context->address) me.address = nullptr;
+}
+
 template<typename Validation, typename BeforeSleep>
 ParkResult ParkConditionally(const void* address, const Validation& validation, const BeforeSleep& beforeSleep, const TimeWithDynamicClockType& timeout) {
     ThreadData& me = MyThreadData();
@@ -449,6 +467,9 @@ ParkResult ParkConditionally(const void* address, const Validation& validation, 
         return &me;
     });
     if (!enqueued) return ParkResult();
+    ParkedThreadExit exitContext{&me, address};
+    TimedWait::ThreadExitCleanup exitCleanup;
+    exitCleanup.Register(RemoveParkedThreadOnThreadExit, &exitContext);
     beforeSleep();
     bool didGetDequeued;
     {
@@ -465,7 +486,10 @@ ParkResult ParkConditionally(const void* address, const Validation& validation, 
         }
         didGetDequeued = !me.address;
     }
-    if (didGetDequeued) return ParkResult{true, me.token};
+    if (didGetDequeued) {
+        exitCleanup.Unregister();
+        return ParkResult{true, me.token};
+    }
     bool didDequeue = false;
     DequeueThreads(
         address,
@@ -482,6 +506,7 @@ ParkResult ParkConditionally(const void* address, const Validation& validation, 
         }
         me.address = nullptr;
     }
+    exitCleanup.Unregister();
     ParkResult result;
     result.wasUnparked = !didDequeue;
     if (!didDequeue) result.token = me.token;

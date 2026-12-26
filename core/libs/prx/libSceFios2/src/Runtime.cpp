@@ -818,9 +818,22 @@ bool UpdateParameters(const void* params) {
     return StoreParameters(Global(), params);
 }
 
+namespace {
+
+void ReleaseFiosTerminatingOnThreadExit(void*) {
+    const std::lock_guard lock(Global().mutex);
+    State& state = Global();
+    if (!state.terminating) return;
+    state.terminating = false;
+    state.finished.NotifyAll();
+}
+
+}
+
 void Terminate() {
     Pthread workerToJoin = nullptr;
     std::exception_ptr retainedException = nullptr;
+    TimedWait::ThreadExitCleanup exitCleanup;
     {
         std::unique_lock lock(Global().mutex);
         State& state = Global();
@@ -833,6 +846,7 @@ void Terminate() {
             return;
         }
         state.terminating = true;
+        exitCleanup.Register(ReleaseFiosTerminatingOnThreadExit, nullptr);
 
         for (const SceFiosOp id : state.pending) {
             if (const auto op = FindOp(state, id)) {
@@ -889,6 +903,7 @@ void Terminate() {
         state.terminating = false;
         state.finished.NotifyAll();
     }
+    exitCleanup.Unregister();
 
     if (retainedException) std::rethrow_exception(retainedException);
 }

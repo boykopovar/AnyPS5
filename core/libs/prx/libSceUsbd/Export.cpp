@@ -358,10 +358,27 @@ void UnlockEventsAndRelease(UsbdEvents& events, const char* function) {
     ReleaseEvents(events, function);
 }
 
+struct UsbdWaitExit {
+    UsbdEvents* events;
+    std::thread::id self;
+};
+
+void ReleaseHandlerOnThreadExit(void* raw) {
+    auto* context = static_cast<UsbdWaitExit*>(raw);
+    auto& events = *context->events;
+    const std::lock_guard lock(events.lock);
+    if (events.handler.load() != context->self) return;
+    events.handler.store(std::thread::id{});
+    events.changed.NotifyAll();
+}
+
 int WaitForChange(UsbdEvents& events, const UsbdTimeval* timeout) {
     const auto self = std::this_thread::get_id();
     std::unique_lock guard(events.lock, std::adopt_lock);
     events.owner.store(std::thread::id{});
+    UsbdWaitExit exitContext{&events, self};
+    TimedWait::ThreadExitCleanup exitCleanup;
+    exitCleanup.Register(ReleaseHandlerOnThreadExit, &exitContext);
     bool timedOut = false;
     if (timeout == nullptr) {
         events.changed.Wait(guard);
@@ -369,6 +386,7 @@ int WaitForChange(UsbdEvents& events, const UsbdTimeval* timeout) {
         const auto micros = static_cast<std::uint64_t>(timeout->seconds) * 1000000ULL + static_cast<std::uint64_t>(timeout->microseconds);
         timedOut = !events.changed.WaitUntil(guard, TimedWait::DeadlineNanos(micros));
     }
+    exitCleanup.Unregister();
     guard.release();
     events.owner.store(self);
     if (events.handler.load() == std::thread::id{}) events.handler.store(self);
