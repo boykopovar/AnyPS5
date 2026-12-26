@@ -232,6 +232,32 @@ int main() {
     Require(zero_gain_inf_out.size() == 2 && zero_gain_inf_out[0] == 0 && zero_gain_inf_out[1] == 0,
             "zero gain over infinity produces silence");
 
+    std::int16_t bed_samples[2] = {16384, -8192};
+    float infinite_mono[1] = {std::numeric_limits<float>::infinity()};
+    Audio3dInternal::Source bed_source{bed_samples, 1, 2, false, 1.0f, 0.0f};
+    Audio3dInternal::Source muted_infinite_object{infinite_mono, 1, 1, true, 0.0f, 0.0f};
+    Audio3dInternal::Source muted_object_first[2] = {muted_infinite_object, bed_source};
+    Audio3dInternal::Source muted_object_last[2] = {bed_source, muted_infinite_object};
+    std::vector<std::int16_t> muted_first_out;
+    std::vector<std::int16_t> muted_last_out;
+    Audio3dInternal::MixFrame(muted_object_first, 2, 1, muted_first_out);
+    Audio3dInternal::MixFrame(muted_object_last, 2, 1, muted_last_out);
+    Require(muted_first_out.size() == 2 && muted_first_out[0] == 16384 && muted_first_out[1] == -8192
+            && muted_last_out == muted_first_out,
+            "muted nonfinite object preserves the bed in either source order");
+
+    muted_infinite_object.gain = 1.0f;
+    muted_infinite_object.pan = 1.0f;
+    Audio3dInternal::Source panned_object_first[2] = {muted_infinite_object, bed_source};
+    Audio3dInternal::Source panned_object_last[2] = {bed_source, muted_infinite_object};
+    std::vector<std::int16_t> panned_object_first_out;
+    std::vector<std::int16_t> panned_object_last_out;
+    Audio3dInternal::MixFrame(panned_object_first, 2, 1, panned_object_first_out);
+    Audio3dInternal::MixFrame(panned_object_last, 2, 1, panned_object_last_out);
+    Require(panned_object_first_out.size() == 2 && panned_object_first_out[0] == 16384
+            && panned_object_first_out[1] == 32767 && panned_object_last_out == panned_object_first_out,
+            "hard-right nonfinite object preserves the zero-gain bed channel in either source order");
+
     float inf_and_half[2] = {std::numeric_limits<float>::infinity(), 0.5f};
     Audio3dInternal::Source panned_inf{inf_and_half, 1, 2, true, 1.0f, 1.0f};
     std::vector<std::int16_t> panned_inf_out;
