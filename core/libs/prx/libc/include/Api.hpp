@@ -35,6 +35,11 @@ using GuestExceptionPointer = std::exception_ptr;
 using GuestExceptionPointerArgument = GuestExceptionPointer;
 #endif
 
+struct LibcxxStringView {
+    const char* data;
+    std::uint64_t size;
+};
+
 struct GuestLibcxxFilePosition {
     alignas(std::uint64_t) std::array<std::byte, 0x80> conversion;
     std::int64_t offset;
@@ -2172,6 +2177,19 @@ void* APS5_VABI _ZNSt3__19to_stringEm_nid_postfix(void* string, std::uint64_t va
 void* APS5_VABI _ZNSt3__19to_stringEx_nid_postfix(void* string, std::int64_t value);
 void* APS5_VABI _ZNSt3__14__fs10filesystem10__absoluteERKNS1_4pathEPNS_10error_codeE_nid_postfix(
     void* result, const void* path, void* error);
+void* APS5_VABI _ZNSt3__14__fs10filesystem8__statusERKNS1_4pathEPNS_10error_codeE_nid_postfix(void* result, const void* path, void* error);
+std::uint64_t APS5_VABI _ZNSt3__14__fs10filesystem11__file_sizeERKNS1_4pathEPNS_10error_codeE_nid_postfix(const void* path, void* error);
+void* APS5_VABI _ZNSt3__14__fs10filesystem14__current_pathEPNS_10error_codeE_nid_postfix(void* result, void* error);
+void APS5_VABI _ZNSt3__14__fs10filesystem14__current_pathERKNS1_4pathEPNS_10error_codeE_nid_postfix(const void* path, void* error);
+bool APS5_VABI _ZNSt3__14__fs10filesystem18__create_directoryERKNS1_4pathEPNS_10error_codeE_nid_postfix(const void* path, void* error);
+bool APS5_VABI _ZNSt3__14__fs10filesystem20__create_directoriesERKNS1_4pathEPNS_10error_codeE_nid_postfix(const void* path, void* error);
+bool APS5_VABI _ZNSt3__14__fs10filesystem8__removeERKNS1_4pathEPNS_10error_codeE_nid_postfix(const void* path, void* error);
+void APS5_VABI _ZNSt3__14__fs10filesystem8__renameERKNS1_4pathES4_PNS_10error_codeE_nid_postfix(const void* from, const void* to, void* error);
+bool APS5_VABI _ZNSt3__14__fs10filesystem12__equivalentERKNS1_4pathES4_PNS_10error_codeE_nid_postfix(const void* path1, const void* path2, void* error);
+LibcxxStringView APS5_VABI _ZNKSt3__14__fs10filesystem4path16__root_directoryEv_nid_postfix(const void* self);
+LibcxxStringView APS5_VABI _ZNKSt3__14__fs10filesystem4path10__filenameEv_nid_postfix(const void* self);
+LibcxxStringView APS5_VABI _ZNKSt3__14__fs10filesystem4path11__extensionEv_nid_postfix(const void* self);
+LibcxxStringView APS5_VABI _ZNKSt3__14__fs10filesystem4path13__parent_pathEv_nid_postfix(const void* self);
 std::int64_t APS5_VABI _ZNSt3__16chrono12steady_clock3nowEv_nid_postfix() noexcept;
 std::int64_t APS5_VABI _ZNSt3__16chrono12system_clock3nowEv_nid_postfix() noexcept;
 std::int64_t APS5_VABI _ZNSt3__16chrono12system_clock9to_time_tERKNS0_10time_pointIS1_NS0_8durationIxNS_5ratioILl1ELl1000000EEEEEEE_nid_postfix(const std::int64_t* microseconds);
