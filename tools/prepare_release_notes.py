@@ -25,6 +25,14 @@ def resolve_output_path(path):
     return resolved
 
 
+def is_strict_ancestor(parent, child):
+    try:
+        child.relative_to(parent)
+    except ValueError:
+        return False
+    return child != parent
+
+
 def release_body(notes, limit=BODY_LIMIT):
     if len(notes) <= limit:
         return notes
@@ -68,6 +76,10 @@ def prepare_notes(source, body, full, check=False, *, marker=None):
             if (os.path.normcase(os.path.realpath(first)) == os.path.normcase(os.path.realpath(second)) or
                     (first.exists() and second.exists() and first.samefile(second))):
                 raise ValueError("Release note input and outputs must be distinct files")
+    body_target = resolve_output_path(body)
+    full_target = resolve_output_path(full)
+    if is_strict_ancestor(body_target, full_target) or is_strict_ancestor(full_target, body_target):
+        raise ValueError(f"Release note output paths cannot contain one another: {body} and {full}")
     if not stat.S_ISREG(source.stat().st_mode):
         raise ValueError(f"{source}: release note input must be a regular file")
     try:
@@ -83,7 +95,7 @@ def prepare_notes(source, body, full, check=False, *, marker=None):
     body_text = release_body(notes, BODY_LIMIT - len(suffix)) + suffix
     if len(body_text) > BODY_LIMIT:
         raise ValueError(f"Release notes body exceeds {BODY_LIMIT} characters after removing What's Changed")
-    outputs = ((body, body_text.encode("utf-8")), (full, notes.encode("utf-8")))
+    outputs = ((body_target, body_text.encode("utf-8")), (full_target, notes.encode("utf-8")))
     if check:
         try:
             for destination, expected in outputs:
@@ -99,8 +111,7 @@ def prepare_notes(source, body, full, check=False, *, marker=None):
         except FileNotFoundError:
             return False
     destinations = []
-    for destination, expected in outputs:
-        target = resolve_output_path(destination)
+    for target, expected in outputs:
         destinations.append((target, expected))
         try:
             info = target.stat()
