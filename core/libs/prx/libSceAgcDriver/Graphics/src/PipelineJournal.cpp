@@ -821,6 +821,7 @@ public:
                 writtenModules = loaded.indexModules;
                 writtenRecords = loaded.indexRecords;
             }
+            counters.loadedHeaderValid.store(read && loaded.headerValid, std::memory_order_relaxed);
             counters.loadedRecipes.store(loaded.entries.size(), std::memory_order_relaxed);
             counters.loadedModules.store(loaded.modules.size(), std::memory_order_relaxed);
             counters.loadedBytes.store(loaded.bytes, std::memory_order_relaxed);
@@ -882,6 +883,7 @@ public:
 
     PipelineJournalCounters Totals() const {
         PipelineJournalCounters totals;
+        totals.loadedHeaderValid = counters.loadedHeaderValid.load(std::memory_order_relaxed);
         totals.loadedRecipes = counters.loadedRecipes.load(std::memory_order_relaxed);
         totals.loadedModules = counters.loadedModules.load(std::memory_order_relaxed);
         totals.loadedBytes = counters.loadedBytes.load(std::memory_order_relaxed);
@@ -898,6 +900,7 @@ public:
     }
 
     struct Counters {
+        std::atomic<bool> loadedHeaderValid{false};
         std::atomic<std::uint64_t> loadedRecipes{0}, loadedModules{0}, loadedBytes{0}, droppedRecords{0};
         std::atomic<std::uint64_t> recordedGraphics{0}, recordedCompute{0}, recordedModules{0}, writtenBytes{0}, writeFailures{0};
         std::atomic<std::uint64_t> evictedRecords{0}, evictedBytes{0};
@@ -932,15 +935,9 @@ private:
     Journal() {
         const char* off = std::getenv("APS5_NO_PIPELINE_JOURNAL");
         if ((off != nullptr && std::strcmp(off, "0") != 0) || !ShaderRecompiler::ShaderDiskCache::Enabled()) return;
-        auto directory = ShaderRecompiler::ShaderDiskCache::EntryDirectory();
-#ifdef _WIN32
-        std::error_code error;
-        const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(directory, error);
-        if (error) throw std::filesystem::filesystem_error("cannot resolve the pipeline journal directory", directory, error);
-        directory = native;
-#endif
-        path = directory / ShaderRecompiler::ShaderDiskCache::PipelineJournalName();
-        lockPath = directory / (ShaderRecompiler::ShaderDiskCache::PipelineJournalName() + ".lock");
+        path = PipelineJournalFile(PipelineJournalDirectory());
+        lockPath = path;
+        lockPath += ".lock";
         maxBytes = configured("APS5_PIPELINE_JOURNAL_MAX_MIB", 1024u, std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
         Libc::StartHostThread([this] { run(); }).detach();
     }
@@ -2005,7 +2002,7 @@ void ReportPipelineJournal() noexcept {
     try {
         if (!profiling() || !Journal::Instance().Enabled()) return;
         const auto totals = PipelineJournalTotals();
-        AgcDriver::ProfilePrint_nid_no_patch("[pipeline-journal] loaded %llu pipelines, %llu modules (%.1f MiB, %.0f ms); replay on %u threads: %llu graphics and %llu compute built, %llu present, %llu skipped (store full), %llu refused (host memory), %llu rejected, %llu failed in %.0f ms, holding at most %.1f MiB of modules; recorded this run: %llu graphics, %llu compute, %llu modules (%.1f MiB), %llu write failures, %llu records evicted (%.1f MiB)\n",
+        AgcDriver::ProfilePrint_nid_no_patch("[pipeline-journal] loaded %llu pipelines, %llu modules (%.1f MiB, %.0f ms); replay on %u threads: %llu graphics and %llu compute built, %llu present, %llu skipped, %llu refused (host memory), %llu rejected, %llu failed in %.0f ms, holding at most %.1f MiB of modules; recorded this run: %llu graphics, %llu compute, %llu modules (%.1f MiB), %llu write failures, %llu records evicted (%.1f MiB)\n",
                                              static_cast<unsigned long long>(totals.loadedRecipes), static_cast<unsigned long long>(totals.loadedModules), static_cast<double>(totals.loadedBytes) / (1024.0 * 1024.0), totals.loadMs, totals.replayThreads,
                                              static_cast<unsigned long long>(totals.replayedGraphics), static_cast<unsigned long long>(totals.replayedCompute), static_cast<unsigned long long>(totals.replayPresent), static_cast<unsigned long long>(totals.replaySkipped), static_cast<unsigned long long>(totals.replayMemoryRefused), static_cast<unsigned long long>(totals.replayRejected), static_cast<unsigned long long>(totals.replayFailed), totals.replayMs, static_cast<double>(totals.replayHeldPeakBytes) / (1024.0 * 1024.0),
                                              static_cast<unsigned long long>(totals.recordedGraphics), static_cast<unsigned long long>(totals.recordedCompute), static_cast<unsigned long long>(totals.recordedModules), static_cast<double>(totals.writtenBytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(totals.writeFailures), static_cast<unsigned long long>(totals.evictedRecords), static_cast<double>(totals.evictedBytes) / (1024.0 * 1024.0));
@@ -2056,6 +2053,40 @@ std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context&
     const auto threads = static_cast<unsigned>(configured("APS5_PIPELINE_JOURNAL_THREADS", std::max(1u, std::thread::hardware_concurrency() / 2u), std::numeric_limits<unsigned>::max()));
     if (threads == 0) return nullptr;
     return std::make_shared<Replay>(context, std::move(hooks), threads);
+}
+
+struct PipelineJournalUse::Lock {
+    Lock(const std::filesystem::path& directory, Mode mode) : file(directory / "pipelines.journal.users", false, mode == Mode::Exclusive) {}
+    CacheFileLock file;
+};
+
+PipelineJournalUse::PipelineJournalUse(std::unique_ptr<Lock> lock) : lock(std::move(lock)) {}
+
+std::unique_ptr<PipelineJournalUse> PipelineJournalUse::TryAcquire(const std::filesystem::path& directory, Mode mode, Failure* failure) {
+    auto lock = std::make_unique<Lock>(directory, mode);
+    if (!lock->file.Held()) {
+        if (failure != nullptr) *failure = lock->file.Busy() ? Failure::Contended : Failure::Io;
+        return nullptr;
+    }
+    return std::unique_ptr<PipelineJournalUse>(new PipelineJournalUse(std::move(lock)));
+}
+
+PipelineJournalUse::~PipelineJournalUse() = default;
+
+std::filesystem::path PipelineJournalFile(const std::filesystem::path& directory) {
+    return directory / ShaderRecompiler::ShaderDiskCache::PipelineJournalName();
+}
+
+std::filesystem::path PipelineJournalDirectory() {
+    const auto directory = ShaderRecompiler::ShaderDiskCache::EntryDirectory();
+#ifdef _WIN32
+    std::error_code error;
+    const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(directory, error);
+    if (error) throw std::filesystem::filesystem_error("cannot resolve the pipeline journal directory", directory, error);
+    return native;
+#else
+    return directory;
+#endif
 }
 
 }

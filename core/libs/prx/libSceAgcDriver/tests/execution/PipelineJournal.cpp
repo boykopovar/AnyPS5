@@ -43,6 +43,12 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
+#ifdef __APPLE__
+#include <crt_externs.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <cerrno>
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -65,6 +71,14 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+namespace AgcDriver {
+
+struct VulkanDeviceTestAccess {
+    static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
+};
+
+}
 
 namespace {
 
@@ -1174,17 +1188,96 @@ std::map<std::filesystem::path, std::string> PipelineBlobs(const std::filesystem
     return blobs;
 }
 
-void CompileOnlyReplayTests() {
+#ifdef __APPLE__
+void WarmMemoryCapTests(const char* tool, const std::filesystem::path& directory) {
+    using namespace NarrowConstantStoreFixture;
+    {
+        Block compute(BlockBytes);
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the journal recording device could not be opened");
+        const auto code = ComputeCode(0);
+        device->Dispatch(CompileCompute(*device, code, AddressWords(compute), 32), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device->WaitIdle();
+        AgcDriver::Graphics::FlushPipelineJournal();
+    }
+    const auto warm = [&](const char* cap, int expectedStatus, bool dryRun = false) {
+        std::vector<std::string> arguments{tool, "--cache-root", directory.string(), "--workers", "2",
+            "--reserve-mib", "1024", "--stop-free-mib", "512", "--kill-free-mib", "256", "--memory-cap-mib", cap};
+        if (dryRun) arguments.emplace_back("--dry-run");
+        std::vector<char*> argv;
+        for (auto& argument : arguments) argv.push_back(argument.data());
+        argv.push_back(nullptr);
+        pid_t child = 0;
+        Require(posix_spawn(&child, tool, nullptr, nullptr, argv.data(), *_NSGetEnviron()) == 0, "could not start the pipeline warmer");
+        int status = 0;
+        pid_t waited;
+        do { waited = waitpid(child, &status, 0); } while (waited == -1 && errno == EINTR);
+        Require(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == expectedStatus,
+                std::string("unexpected pipeline warm status with a ") + cap + " MiB process cap" + (dryRun ? " in a dry run" : ""));
+    };
+    warm("1", 3);
+    warm("2048", 0);
+    const auto lockPath = AgcDriver::Graphics::PipelineJournalPath().parent_path() / "pipelines.journal.users";
+    std::filesystem::remove(lockPath);
+    Require(std::filesystem::create_directory(lockPath), "could not set up a cache lock that cannot be opened");
+    warm("2048", 1, true);
+    std::filesystem::remove(lockPath);
+}
+#endif
+
+int CompileOnlyReplayTests() {
     using namespace NarrowConstantStoreFixture;
     using CompileOnly = AgcDriver::VulkanDevice::CompileOnly;
+    using Use = AgcDriver::Graphics::PipelineJournalUse;
     const auto journalPath = AgcDriver::Graphics::PipelineJournalPath();
+    const auto directory = journalPath.parent_path();
+    {
+        const auto use = Use::TryAcquire(directory, Use::Mode::Exclusive);
+        Require(use != nullptr, "the warmer could not claim the unused cache");
+        bool refused = false;
+        try {
+            AgcDriver::VulkanDevice device;
+        } catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()).starts_with("could not claim the shared pipeline cache");
+        }
+        Require(refused, "a device opened the pipeline cache while the warmer held it");
+    }
+    if (OpenVulkanTestDevice() == nullptr) return VulkanTestSkipped;
     Block compute(BlockBytes);
     Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
     const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
     std::optional<ShaderRecompiler::DescriptorTargetLimits> recordedLimits;
     {
+        const auto lockPath = directory / "pipelines.journal.users";
+        std::filesystem::remove(lockPath);
+        Require(std::filesystem::create_directory(lockPath), "could not set up a cache lock open failure");
+        const auto before = Snapshot();
+        const auto previousBlobs = PipelineBlobs(directory);
+        {
+            const auto device = OpenVulkanTestDevice();
+            Require(device != nullptr, "a cache lock open failure prevented device creation");
+            const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+            Require((context.hostImportAlignment != 0) == (context.hostPointerImport || context.dmaBufImport),
+                "the graphics context lost its host-import alignment");
+            const auto code = ComputeCode(0);
+            std::memset(compute.data, Fill, compute.bytes);
+            device->Dispatch(CompileCompute(*device, code, AddressWords(compute), 32), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+            Draw(*device, DecodeTarget(target), Program(red));
+            device->WaitIdle();
+            device->SavePipelineCache();
+            ExpectConstantStore(compute, "compute without a writable cache lock");
+            ExpectTexel(*device, target, 0x801f, "graphics without a writable cache lock");
+        }
+        AgcDriver::Graphics::FlushPipelineJournal();
+        const auto after = Snapshot();
+        Require(after.journal.recordedCompute == before.journal.recordedCompute && after.journal.recordedGraphics == before.journal.recordedGraphics, "a device without a writable cache claim wrote a journal");
+        Require(PipelineBlobs(directory) == previousBlobs, "a device without a writable cache claim changed the pipeline cache");
+        std::filesystem::remove(lockPath);
+    }
+    {
         const auto device = OpenVulkanTestDevice();
         Require(device != nullptr, "the journal recording device could not be opened");
+        Require(Use::TryAcquire(directory, Use::Mode::Exclusive) == nullptr, "a warm can claim the cache during device use");
         device->WaitForPipelineJournalReplay();
         recordedLimits = device->Target().descriptorLimits;
         Require(recordedLimits.has_value() == ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true), "the recording device's descriptor limits do not follow APS5_RUNTIME_DESCRIPTOR_FIELDS");
@@ -1194,7 +1287,7 @@ void CompileOnlyReplayTests() {
         device->WaitIdle();
         AgcDriver::Graphics::FlushPipelineJournal();
     }
-    const auto directory = journalPath.parent_path();
+    Require(Use::TryAcquire(directory, Use::Mode::Exclusive) != nullptr, "the closed device still holds the cache-use lock");
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
         const auto name = entry.path().filename().string();
         if (name.starts_with("vk-pipelines-") && name.ends_with(".bin")) std::filesystem::remove(entry.path());
@@ -1248,6 +1341,7 @@ void CompileOnlyReplayTests() {
                 "a compile-only device requesting the bindless heap decided differently from the runtime device: '" + heap.BindlessUnsupportedReason() + "' and '" + runtime->BindlessUnsupportedReason() + "'");
     }
     SetEnvironment("APS5_BINDLESS_IMAGES", "");
+    return 0;
 }
 
 void ComputeInputIdentityTests() {
@@ -1970,6 +2064,12 @@ int main(int argc, char** argv) {
                 return 0;
             }
         }
+#ifdef __APPLE__
+        if (argc == 3 && std::string_view(argv[1]) == "--warm-memory-cap") {
+            WarmMemoryCapTests(argv[2], directory);
+            return 0;
+        }
+#endif
         if (argc >= 2 && std::string(argv[1]) == "--benchmark") {
             Benchmark(argc >= 3 ? static_cast<std::uint32_t>(std::strtoul(argv[2], nullptr, 10)) : 24u);
             return 0;
@@ -1979,10 +2079,7 @@ int main(int argc, char** argv) {
             std::puts("pipeline journal identity log passed");
             return 0;
         }
-        if (argc >= 2 && std::string(argv[1]) == "--compile-only") {
-            CompileOnlyReplayTests();
-            return 0;
-        }
+        if (argc >= 2 && std::string(argv[1]) == "--compile-only") return CompileOnlyReplayTests();
         if (argc >= 2 && std::string(argv[1]) == "--verify-compute-inputs") {
             ComputeInputIdentityTests();
             return 0;
