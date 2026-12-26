@@ -183,7 +183,7 @@ struct RestoreBudget {
     ~RestoreBudget() { SetHostImportBudget(0); }
 };
 
-void RefusedJoin(AgcDriver::VulkanDevice& device, const Context& context) {
+bool RefusedJoin(AgcDriver::VulkanDevice& device, const Context& context) {
     GuestBlock block(0);
     const auto address = block.Address();
     std::size_t joinedBytes = 0;
@@ -192,6 +192,7 @@ void RefusedJoin(AgcDriver::VulkanDevice& device, const Context& context) {
     SetHostImportBudget(RefusedBudget);
     const auto joins = static_cast<std::size_t>(ImportRequester::Join);
     std::lock_guard gpu(Memory::GpuMutex());
+    bool firstWaited = false;
     for (unsigned request = 0; request < 2; ++request) {
         const auto word = 0x01010101u * (request + 1u);
         const std::array<std::uint32_t, 4> pattern{word, word, word, word};
@@ -205,13 +206,17 @@ void RefusedJoin(AgcDriver::VulkanDevice& device, const Context& context) {
         const auto after = HostImportCounters().requesters[joins];
         Require(joined == nullptr, Text("a join larger than the import budget was made"));
         Require(after.refused == before.refused + 1, Text("the join larger than the import budget was not refused once"));
-        if (request == 0) continue;
+        if (request == 0) {
+            firstWaited = !recorder->PendingWriteOverlaps(address, FilledBytes);
+            continue;
+        }
         Require(after.remembered == before.remembered + 1, Text("the second request in the same frame was not refused from the remembered refusal"));
         Require(recorder->PendingWriteOverlaps(address, FilledBytes), Text("the second request in the same frame waited for the GPU work that writes into its pages although the join was already refused"));
     }
     device.SubmitRecorded();
     device.WaitIdle();
     std::puts("join under gpu fill: a second request in the same frame for a join refused for the import budget was refused from the remembered refusal while the GPU work that writes into its pages stayed pending");
+    return firstWaited;
 }
 
 void Round(AgcDriver::VulkanDevice& device, const Context& context, std::uint8_t previous, std::uint8_t value, bool downward, bool waitFirst, Count& count) {
@@ -288,7 +293,7 @@ int main(int argc, char** argv) {
             std::puts("skipped, the device does not import guest memory");
             return VulkanTestSkipped;
         }
-        RefusedJoin(*device, context);
+        [[maybe_unused]] const bool refusedJoinWaited = RefusedJoin(*device, context);
         Count count;
         std::uint8_t previous = 0;
         for (unsigned round = 0; round < rounds; ++round) {
@@ -299,6 +304,9 @@ int main(int argc, char** argv) {
         std::printf("join under gpu fill: %u rounds of %zu KiB filled on the GPU page by page, from the top in every other round, %u joins per round %s; the fill was running before %u joins, after %u, before and after %u; from the submit to idle %.2f ms per round, a join %.2f ms; %llu pages checked: byte 0 differs from the last fill in %llu pages (%llu hold the fill before, %llu of them in rounds filled from the top, %u rounds with a loss), byte %zu in %llu pages\n", count.rounds, FilledBytes >> 10u, JoinsPerRound, waitFirst ? "made after waiting for the fill" : "made while the fill was submitted", count.runningAtJoin, count.runningAfterJoin, count.runningAcrossJoin, count.untilIdleMs / count.rounds, count.joinMs / (count.rounds * JoinsPerRound), static_cast<unsigned long long>(count.pages), static_cast<unsigned long long>(count.firstLost), static_cast<unsigned long long>(count.firstPrevious), static_cast<unsigned long long>(count.firstLostDownward), count.roundsWithLoss, ControlOffset, static_cast<unsigned long long>(count.controlLost));
         Require(count.firstLost == 0 && count.controlLost == 0, Text("GPU stores into the joined pages were lost"));
         Require(waitFirst || count.runningAtJoin != 0, Text("the fill had ended before every join, so no join was made while GPU work wrote into its pages"));
+#ifdef _WIN32
+        Require(refusedJoinWaited, Text("the first request for the join refused for the import budget did not wait for the GPU work that writes into its pages"));
+#endif
         std::puts("join under gpu fill tests passed");
         return 0;
     } catch (const std::exception& error) {
