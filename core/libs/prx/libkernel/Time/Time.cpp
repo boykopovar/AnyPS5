@@ -1374,6 +1374,46 @@ static std::int64_t HostDaylightAmount(std::int64_t utcTime) {
     return SonyHostDaylightAmount_nid_no_patch(utcTime);
 }
 
+static std::int64_t LatestDaylightAmount(std::int64_t utcTime) {
+    const std::int64_t amount = HostDaylightAmount(utcTime);
+#ifdef _WIN32
+    return amount;
+#else
+    if (amount != 0) return amount;
+    constexpr std::int64_t monthSeconds = 2629746;
+    constexpr std::int64_t earliest = -2208988800LL;
+    constexpr std::int64_t latest = 2147483647LL;
+    for (std::int64_t time = std::min(utcTime, latest); time > earliest; time -= monthSeconds) {
+        const HostZone zone = HostZoneAt(time);
+        if (zone.daylight != 0) return zone.daylight;
+    }
+    return 0;
+#endif
+}
+
+static std::int64_t DaylightAmountAt(std::int64_t utcTime, const HostZone& zone) {
+    if (zone.daylight != 0) return zone.daylight;
+    struct Memo {
+        std::string variable;
+        std::int64_t standardEast;
+        std::int64_t day;
+        std::int64_t amount;
+    };
+    static std::mutex& memoMutex = *new std::mutex();
+    static std::optional<Memo>& memo = *new std::optional<Memo>();
+    constexpr std::int64_t daySeconds = 86400;
+    constexpr std::int64_t limit = std::numeric_limits<std::int64_t>::max() - 146097LL * daySeconds;
+    const std::int64_t day = std::clamp(utcTime, -limit, limit) / daySeconds;
+    const char* const variable = std::getenv("TZ");
+    const std::string key = variable == nullptr ? "-" : variable;
+    if (const std::unique_lock lock(memoMutex, std::try_to_lock); lock && memo && memo->day == day && memo->standardEast == zone.standardEast && memo->variable == key) {
+        return memo->amount;
+    }
+    const std::int64_t amount = LatestDaylightAmount(day * daySeconds);
+    if (const std::unique_lock lock(memoMutex, std::try_to_lock); lock) memo = Memo{key, zone.standardEast, day, amount};
+    return amount;
+}
+
 static KernelTimesec ZoneState(std::int64_t time, const HostZone& zone) {
     return {time, static_cast<std::uint32_t>(zone.standardEast), static_cast<std::uint32_t>(zone.daylight)};
 }
@@ -1420,7 +1460,7 @@ int APS5_VABI sceKernelConvertUtcToLocaltime(int64_t utc_time, int64_t* local_ti
         if (!GuestCopyOut_nid_no_patch(st, &state, sizeof(state))) GuestFault_nid_no_patch(__func__);
     }
     if (dst_sec != nullptr) {
-        const int32_t daylight = static_cast<int32_t>(zone.daylight);
+        const int32_t daylight = static_cast<int32_t>(DaylightAmountAt(utc_time, zone));
         if (!GuestCopyOut_nid_no_patch(dst_sec, &daylight, sizeof(daylight))) GuestFault_nid_no_patch(__func__);
     }
     return 0;
