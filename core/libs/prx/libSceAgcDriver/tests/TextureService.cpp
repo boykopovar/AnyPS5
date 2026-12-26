@@ -2194,6 +2194,49 @@ void allocationGrowthTests(const Device& device) {
     std::cout << "allocation failure, growth: a drop that found nothing set no wait, the next failure dropped " << counts.evicted << " entry once a commit took the table over the floor\n";
 }
 
+void failedRetirementTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.budgetBytes = 2u * TextureService::PageBytes;
+    options.idleSubmits = 1u;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    auto* order = reinterpret_cast<std::uint32_t*>(fixture.indices->Bytes().data());
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 4u))};
+    service.Serve(served, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    recorder.Sync();
+    Recorder::FailNextOpensForTest(1u);
+    bool failed = false;
+    try {
+        service.Revalidate(recorder);
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    Recorder::FailNextOpensForTest(0u);
+    Require(failed, "the fixture did not fail the budget eviction's retirement");
+    std::vector<std::uint32_t> taken;
+    for (std::uint32_t record = 0; record < 4u; ++record) {
+        if (!service.Find(fixture.Key(record)).has_value()) taken.push_back(record);
+    }
+    Require(taken.size() == 1u, "the failed retirement did not stop after taking one entry: " + std::to_string(taken.size()) + " taken");
+    const auto key = fixture.Key(taken.front());
+    fixture.table->ForgetReportedMisses();
+    std::fill_n(order, Fixture::Records, taken.front());
+    fixture.table->Publish(recorder);
+    fixture.Dispatch(recorder, 0x850u);
+    recorder.Sync();
+    service.Serve(served, recorder);
+    const auto installed = service.Find(key);
+    Require(installed.has_value() && installed == fixture.table->Find(key), "a key installed again from its miss after a failed retirement was retired by the same serve");
+    recorder.Sync();
+    std::cout << "failed retirement: the key installed again from its miss stayed after the serve\n";
+}
+
 void fixedBudgetAllocationTests(const Device& device) {
     Fixture fixture(device);
     Recorder recorder(fixture.context, device.Timeline());
@@ -3480,6 +3523,7 @@ int main(int argc, char** argv) {
         allocationFloorTests(*device);
         allocationServeTests(*device);
         allocationGrowthTests(*device);
+        failedRetirementTests(*device);
         fixedBudgetAllocationTests(*device);
         keepRecentTests(*device);
         sharedBudgetTests(*device);
