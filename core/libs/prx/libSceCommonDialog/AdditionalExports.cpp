@@ -3,6 +3,7 @@
 #include "prx/libc/include/general/ExportMacros.hpp"
 #include "prx/libSceCommonDialog/CommonDialog.hpp"
 #include "prx/libSceCommonDialog/include/Exports.hpp"
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -12,13 +13,14 @@ namespace {
 
 constexpr int kResult80B8000E = static_cast<int>(0x80B8000Eu);
 
-bool HasClientImplementation(const void* client) {
+bool HasClientImplementation(const void* client, const char* function) {
     std::uint64_t implementation = 0;
-    if (client == nullptr ||
-        reinterpret_cast<std::uintptr_t>(client) > std::numeric_limits<std::uintptr_t>::max() - 8 ||
-        !GuestCopyIn_nid_no_patch(&implementation, static_cast<const std::byte*>(client) + 8, sizeof(implementation))) {
-        throw std::invalid_argument("CommonDialogUtil client: unreadable client");
-    }
+    const int savedErrno = errno;
+    const bool copied = client != nullptr &&
+        reinterpret_cast<std::uintptr_t>(client) <= std::numeric_limits<std::uintptr_t>::max() - 8 &&
+        GuestCopyIn_nid_no_patch(&implementation, static_cast<const std::byte*>(client) + 8, sizeof(implementation));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(function);
     return implementation != 0;
 }
 
@@ -42,7 +44,7 @@ int APS5_VABI libSceCommonDialogUnknown_QXFsLON5QWw_nid_no_patch() {
 APS5_EXPORT("QXFsLON5QWw", libSceCommonDialogUnknown_QXFsLON5QWw_nid_no_patch);
 
 int APS5_VABI libSceCommonDialogUnknown_SDpCfY9uB0g_nid_no_patch(const void* self) {
-    if (!HasClientImplementation(self)) {
+    if (!HasClientImplementation(self, __func__)) {
         return kResult80B8000E;
     }
     NotImplemented_nid_no_patch(__func__);
@@ -50,7 +52,7 @@ int APS5_VABI libSceCommonDialogUnknown_SDpCfY9uB0g_nid_no_patch(const void* sel
 APS5_EXPORT("SDpCfY9uB0g", libSceCommonDialogUnknown_SDpCfY9uB0g_nid_no_patch);
 
 int APS5_VABI libSceCommonDialogUnknown_Zaa6fhiKQDE_nid_no_patch(const void* self) {
-    if (!HasClientImplementation(self)) {
+    if (!HasClientImplementation(self, __func__)) {
         return kResult80B8000E;
     }
     NotImplemented_nid_no_patch(__func__);
@@ -58,7 +60,7 @@ int APS5_VABI libSceCommonDialogUnknown_Zaa6fhiKQDE_nid_no_patch(const void* sel
 APS5_EXPORT("Zaa6fhiKQDE", libSceCommonDialogUnknown_Zaa6fhiKQDE_nid_no_patch);
 
 int APS5_VABI libSceCommonDialogUnknown_aUS4PgJye98_nid_no_patch(const void* self) {
-    if (!HasClientImplementation(self)) {
+    if (!HasClientImplementation(self, __func__)) {
         return 0;
     }
     NotImplemented_nid_no_patch(__func__);
@@ -85,7 +87,7 @@ int APS5_VABI libSceCommonDialogUnknown_afLdI6i0lQw_nid_no_patch(const void* par
 APS5_EXPORT("afLdI6i0lQw", libSceCommonDialogUnknown_afLdI6i0lQw_nid_no_patch);
 
 int APS5_VABI libSceCommonDialogUnknown_mVRnPerBcK0_nid_no_patch(const void* self) {
-    if (!HasClientImplementation(self)) {
+    if (!HasClientImplementation(self, __func__)) {
         return kResult80B8000E;
     }
     NotImplemented_nid_no_patch(__func__);
@@ -108,7 +110,7 @@ int APS5_VABI libSceCommonDialogUnknown_txNJzxX6yrA_nid_no_patch() {
 APS5_EXPORT("txNJzxX6yrA", libSceCommonDialogUnknown_txNJzxX6yrA_nid_no_patch);
 
 int APS5_VABI libSceCommonDialogUnknown_yxjgDvqUbGQ_nid_no_patch(const void* self) {
-    if (!HasClientImplementation(self)) {
+    if (!HasClientImplementation(self, __func__)) {
         return kResult80B8000E;
     }
     NotImplemented_nid_no_patch(__func__);
