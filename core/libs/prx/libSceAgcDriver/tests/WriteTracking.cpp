@@ -546,6 +546,130 @@ void CheckScatteredConditionalStores(bool compare) {
     Require(written == pages, path + " does not list exactly the pages the guest wrote during it");
 }
 
+void CheckConditionalStoresByteByByte() {
+    constexpr std::size_t size = 3 * Block;
+    constexpr std::size_t page = 4096;
+    constexpr std::size_t exactRuns = 4;
+    constexpr int rounds = 300;
+    void* memory = AllocateWatched(size);
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    const auto* guest = static_cast<const std::byte*>(memory);
+    std::mt19937 random(7);
+    const auto below = [&](std::size_t limit) { return static_cast<std::size_t>(random() % limit); };
+    const auto differing = [&](std::byte value) {
+        for (;;) {
+            const auto other = value ^ static_cast<std::byte>(1 + below(255));
+            if (other != std::byte{0x33}) return other;
+        }
+    };
+    std::size_t refusedWords = 0, insideWords = 0, exactBlocks = 0, crowdedBlocks = 0, equalStores = 0;
+    for (int round = 0; round < rounds; ++round) {
+        const auto name = "conditional store " + std::to_string(round);
+        const auto from = below(2 * Block);
+        const auto to = from + 1 + below(round % 3 == 0 ? 200 : size - from);
+        std::vector<std::byte> original(size);
+        for (auto& value : original) {
+            value = static_cast<std::byte>(random());
+            if (value == std::byte{0x33}) value = std::byte{0x34};
+        }
+        auto current = original;
+        const auto change = [&](std::size_t begin, std::size_t bytes) {
+            for (auto at = begin; at < std::min(to, begin + bytes); ++at) current[at] = differing(original[at]);
+        };
+        conditionalGuestWrites.clear();
+        for (auto left = from / Block * Block; round % 10 != 9 && left < to; left += Block) {
+            const auto first = std::max(from, left);
+            const auto bytes = std::min(to, left + Block) - first;
+            for (auto runs = below(2 * exactRuns); runs != 0; --runs) {
+                const auto at = first + below(bytes);
+                change(at, 1 + below(random() % 8 == 0 ? 3 * page : 12));
+                if (random() % 3 == 0) change(at + 14, 1 + below(3));
+                if (random() % 4 == 0) conditionalGuestWrites.push_back(base + std::min(to - 1, at + below(10)));
+            }
+        }
+        if (random() % 4 == 0) conditionalGuestWrites.push_back(base + from + below(to - from));
+
+        std::memcpy(memory, original.data(), size);
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+        const auto since = CollectWrittenBlocks(base, size, std::numeric_limits<std::uint64_t>::max(), written);
+        Require(since != 0 && written.empty(), name + ": the blocks were not collected");
+        const auto before = TrackerGeneration();
+        SetConditionalStoreHookForTest(&StoreGuestBytesBeforeExchange);
+        const bool storedAll = WriteChangedCommittedIfCpuUnchanged(base + from, std::span<const std::byte>(current).subspan(from, to - from), std::span<const std::byte>(original).subspan(from, to - from), before);
+        SetConditionalStoreHookForTest(nullptr);
+
+        auto held = original;
+        for (const auto address : conditionalGuestWrites) held[static_cast<std::size_t>(address - base)] = std::byte{0x33};
+        auto expected = held;
+        bool refused = false;
+        std::vector<std::pair<std::size_t, std::size_t>> runs;
+        for (auto at = from; at < to; ++at) {
+            if (current[at] == original[at]) continue;
+            if (held[at] != original[at]) {
+                refused = true;
+                continue;
+            }
+            expected[at] = current[at];
+            if (!runs.empty() && runs.back().second == at) runs.back().second = at + 1;
+            else runs.emplace_back(at, at + 1);
+        }
+        Require(storedAll == !refused, name + " does not report whether the guest was first at a changed byte");
+        Require(std::equal(expected.begin(), expected.end(), guest), name + " did not store exactly the changed bytes the guest left alone");
+        for (std::size_t block = 0; block < size; block += Block) {
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> pieces;
+            for (const auto& [begin, end] : runs) {
+                if (begin < block + Block && block < end) pieces.emplace_back(base + std::max(begin, block), base + std::min(end, block + Block));
+            }
+            Require(DriverStoredOver(base + block, Block, before) == !pieces.empty(), name + " does not note the block it stored to");
+            if (pieces.size() > exactRuns) {
+                ++crowdedBlocks;
+                for (const auto& [begin, end] : pieces) Require(!StoredAllSince_nid_no_patch(begin, static_cast<std::size_t>(end - begin), before), name + " proves coverage in a block with more runs than it can hold");
+                continue;
+            }
+            if (pieces.empty()) continue;
+            ++exactBlocks;
+            for (const auto& [begin, end] : pieces) {
+                insideWords += (begin % 8 != 0 ? 1u : 0u) + (end % 8 != 0 ? 1u : 0u);
+                Require(StoredAllSince_nid_no_patch(begin, static_cast<std::size_t>(end - begin), before), name + " lost the coverage of a run");
+                Require(begin == base + block || !StoredAllSince_nid_no_patch(begin - 1, 1, before), name + " proves coverage of the byte before a run");
+                Require(end == base + block + Block || !StoredAllSince_nid_no_patch(end, 1, before), name + " proves coverage of the byte after a run");
+            }
+            if (conditionalGuestWrites.empty()) {
+                const auto noted = DriverStoredRanges_nid_no_patch(base + block, Block, before);
+                Require(noted && *noted == pieces, name + " notes other ranges than its changed bytes");
+            }
+        }
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> pages;
+        std::sort(conditionalGuestWrites.begin(), conditionalGuestWrites.end());
+        for (const auto address : conditionalGuestWrites) {
+            const auto begin = address / page * page;
+            if (!pages.empty() && begin < pages.back().second) continue;
+            if (!pages.empty() && begin == pages.back().second) pages.back().second = begin + page;
+            else pages.emplace_back(begin, begin + page);
+            const auto word = static_cast<std::size_t>(address - base) / 8 * 8;
+            for (auto at = std::max(word, from); at < std::min(word + 8, to); ++at) refusedWords += expected[at] != held[at] ? 1u : 0u;
+        }
+        CollectWrittenBlocks(base, size, since, written);
+        Require(written == pages, name + " does not list exactly the pages the guest wrote during it");
+        equalStores += runs.empty() && !refused ? 1u : 0u;
+    }
+    std::cout << "conditional stores: " << rounds << " compared byte by byte, " << exactBlocks << " blocks with exact runs, " << insideWords << " run ends inside a word, " << crowdedBlocks << " blocks with more runs, " << refusedWords << " bytes stored beside a guest write in their word, " << equalStores << " without a changed byte\n";
+    Require(refusedWords != 0 && insideWords != 0 && exactBlocks != 0 && crowdedBlocks != 0 && equalStores != 0, "the conditional stores compared byte by byte miss a case");
+
+    const std::vector<std::byte> equal(guest, guest + Block);
+    const auto since = CollectWritesUncached(base, Block);
+    const auto before = TrackerGeneration();
+    conditionalGuestWrites = {base + 0x1234};
+    StoreGuestBytesBeforeExchange(base, Block, false);
+    CollectWritesUncached(base, Block);
+    auto expected = equal;
+    expected[0x1234] = std::byte{0x33};
+    Require(since != 0 && expected != equal && !CpuUnchangedSinceLastCollect(base, Block, before), "the guest write before an equal store was not collected");
+    Require(WriteChangedCommittedIfCpuUnchanged(base, equal, equal, before), "a store without a changed byte reports a refusal");
+    Require(std::equal(expected.begin(), expected.end(), guest), "a store without a changed byte changed guest memory");
+    Require(!DriverStoredOver(base, Block, before), "a store without a changed byte counts as a store of the driver");
+}
+
 void CheckSharedBlockProofs() {
     constexpr std::size_t page = 4096;
     void* memory = AllocateWatched(2 * Block);
@@ -3659,6 +3783,7 @@ int main(int argc, char** argv) {
         CheckStoredAllSince();
         CheckScatteredChangedStores();
         CheckScatteredConditionalStores(false);
+        CheckConditionalStoresByteByByte();
         CheckSharedBlockProofs();
         CheckRepeatedPossibleStores();
         CheckOwnStore();

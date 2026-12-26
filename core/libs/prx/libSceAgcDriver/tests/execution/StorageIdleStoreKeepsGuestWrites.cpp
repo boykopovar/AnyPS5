@@ -74,6 +74,11 @@ void GuestWritesDuringRoundTrip(std::uint64_t, std::size_t) {
     if (begin < end) std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(begin)), GuestPattern, static_cast<std::size_t>(end - begin));
 }
 
+void GuestWritesAndCollects(std::uint64_t address, std::size_t bytes) {
+    GuestWritesDuringRoundTrip(address, bytes);
+    AgcDriver::GuestMemory::CollectWritesUncached(address, bytes);
+}
+
 void GuestWritesInverse(std::uint64_t, std::size_t) {
     const auto begin = hookBegin.load(std::memory_order_relaxed);
     std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(begin)), GuestPattern ^ 0xff, static_cast<std::size_t>(hookEnd.load(std::memory_order_relaxed) - begin));
@@ -270,6 +275,40 @@ void WriteTwiceAroundSnapshot(GuestSurface& surface, std::span<const std::byte> 
     std::printf("idle store guest writes: %zu of 4096 bytes the guest wrote again, inverted, during the round trip were overwritten, %zu image bytes beside them are missing\n", lost, missing);
     Require(lost == 0, "idle store guest writes: the idle store overwrote bytes the guest wrote twice, before and after the snapshot");
     Require(missing == 0, "idle store guest writes: a page written before the snapshot kept the rest of its block out of the store");
+}
+
+void WriteIntoUnchangedUnit(GuestSurface& surface, std::span<const std::byte> produced) {
+    struct Point {
+        const char* name;
+        int store;
+    };
+    const auto page = static_cast<std::size_t>(hookBegin.load(std::memory_order_relaxed) - surface.Address());
+    for (const auto& [name, store] : {Point{"before a unit's check", -1}, Point{"after a unit's check", 0}, Point{"after a unit's store", 1}}) {
+        Produce(surface);
+        IdleStore();
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            const auto image = StorageTexture::FindLive(surface.Address(), SurfaceBytes);
+            Require(image != nullptr, "idle store guest writes: the surface has no storage image after the idle store");
+            image->MarkDirty();
+        }
+        hookCalls.store(0, std::memory_order_relaxed);
+        storeHookPoint.store(store, std::memory_order_relaxed);
+        if (store < 0) StorageTexture::SetStoreRoundTripHookForTest(&GuestWritesAndCollects);
+        else AgcDriver::GuestMemory::SetConditionalStoreHookForTest(&GuestWritesDuringStore);
+        IdleStore();
+        StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        AgcDriver::GuestMemory::SetConditionalStoreHookForTest(nullptr);
+        Require(hookCalls.load(std::memory_order_relaxed) == 1, "idle store guest writes: the store of an unchanged image did not reach the guest write");
+        std::vector<std::byte> stored(SurfaceBytes);
+        AgcDriver::GuestMemory::Read(surface.Address(), stored);
+        const auto lost = CountNot(std::span<const std::byte>(stored).subspan(page, 0x1000), GuestPattern);
+        std::size_t changed = 0;
+        for (std::size_t at = 0; at < SurfaceBytes; ++at) changed += (at < page || at >= page + 0x1000) && stored[at] != produced[at] ? 1u : 0u;
+        std::printf("idle store guest writes: a guest write into an unchanged unit %s: %zu of 4096 bytes were overwritten, %zu other bytes changed\n", name, lost, changed);
+        Require(lost == 0 && changed == 0, "idle store guest writes: the store of an unchanged image touched guest memory");
+        RequireRefreshUploads(surface, name, "idle store guest writes: the image counted a guest write into a unit it did not change as already in it");
+    }
 }
 
 struct WrittenPage {
@@ -742,6 +781,7 @@ int main(int argc, char** argv) {
         RequireRefreshUploads(surface, "after the store was prepared", "idle store guest writes: the image counted a guest write made after the store was prepared as already in it");
 
         WriteTwiceAroundSnapshot(surface, produced);
+        WriteIntoUnchangedUnit(surface, produced);
         WriteBesideImageBeforeSnapshot(surface, {"", 0, 0});
         WriteBesideImageBeforeSnapshot(surface, {" and to the page before its last", 0x1000, GuestPattern});
         WriteBesideImageBeforeSnapshot(surface, {" and of the old value to a page of its first unit", UnitBytes, 0});
