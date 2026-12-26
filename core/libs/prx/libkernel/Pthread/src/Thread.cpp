@@ -1179,7 +1179,7 @@ void ThreadCancel::BeginWait(TimedWait::Condition* condition) {
 #endif
     std::lock_guard lock(state.current->cancelLock);
     state.current->cancelWait = condition;
-    state.current->cancelWaitExiting = condition && state.exiting;
+    state.current->cancelWaitInactive = condition && (state.exiting || state.cancelState != GUEST_CANCEL_ENABLE);
 }
 
 void ThreadCancel::EndWait() {
@@ -2004,7 +2004,7 @@ int APS5_VABI scePthreadCancel(Pthread thread) {
     for (;;) {
         {
             std::lock_guard lock(thread->cancelLock);
-            if (thread->_finished.load(std::memory_order_acquire) || !thread->cancelWait || thread->cancelWaitExiting) return SCE_OK;
+            if (thread->_finished.load(std::memory_order_acquire) || !thread->cancelWait || thread->cancelWaitInactive) return SCE_OK;
             thread->cancelWait->NotifyAll();
             if (thread->parked.load(std::memory_order_seq_cst) != 0) return SCE_OK;
         }
@@ -2016,7 +2016,7 @@ int APS5_VABI scePthreadCancel(Pthread thread) {
         {
             TimedWait::DeliveryDeferral deferral;
             std::lock_guard lock(thread->cancelLock);
-            if (thread->_finished.load(std::memory_order_acquire) || !thread->cancelWait || thread->cancelWaitExiting) done = true;
+            if (thread->_finished.load(std::memory_order_acquire) || !thread->cancelWait || thread->cancelWaitInactive) done = true;
             else thread->cancelWait->NotifyAll();
         }
         TimedWait::DeliverDeferred();

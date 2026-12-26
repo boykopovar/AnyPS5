@@ -72,6 +72,7 @@ struct Context {
     bool timed = false;
     bool destructorWait = false;
     bool naturalReturn = false;
+    bool disabled = false;
     bool ready = false;
     std::atomic<bool> waitReturned{false};
     std::atomic<bool> returned{false};
@@ -105,6 +106,10 @@ static void APS5_VABI Cleanup(void* argument) {
 static void* APS5_VABI Worker(void* argument) {
     auto& context = *static_cast<Context*>(argument);
     Require(scePthreadSetspecific(context.key, &context) == 0);
+    if (context.disabled) {
+        Require(scePthreadSetcancelstate(GUEST_CANCEL_DISABLE, nullptr) == 0);
+        Wait(context);
+    }
     if (context.naturalReturn) {
         context.returned = true;
         return &context;
@@ -116,11 +121,12 @@ static void* APS5_VABI Worker(void* argument) {
     return nullptr;
 }
 
-static void Check(bool timed, bool destructorWait, bool naturalReturn, bool posix) {
+static void Check(bool timed, bool destructorWait, bool naturalReturn, bool disabled, bool posix) {
     Context context;
     context.timed = timed;
     context.destructorWait = destructorWait;
     context.naturalReturn = naturalReturn;
+    context.disabled = disabled;
     const int cleanupCount = naturalReturn ? 0 : 1;
     Require(scePthreadKeyCreate(&context.key, reinterpret_cast<pthread_key_destructor_func_t>(DestroySpecific)) == 0);
     Pthread thread = nullptr;
@@ -133,7 +139,7 @@ static void Check(bool timed, bool destructorWait, bool naturalReturn, bool posi
         cancelReturned = true;
     });
     Await([&] { return cancelReturned.load(); });
-    Require(!context.waitReturned && context.returned == naturalReturn && context.destructors == 0);
+    Require(!context.waitReturned && context.returned == (naturalReturn && !disabled) && context.destructors == 0);
     Require(context.cleanup == cleanupCount);
     Require(thread->cancelPending.load());
     cancel.join();
@@ -153,8 +159,9 @@ static void Check(bool timed, bool destructorWait, bool naturalReturn, bool posi
 int main(int count, char** arguments) {
     Require(count == 4);
     const std::string_view state(arguments[1]), mode(arguments[2]), api(arguments[3]);
-    Require(state == "cleanup" || state == "destructor" || state == "return");
+    Require(state == "cleanup" || state == "destructor" || state == "return" || state == "disabled");
     Require(mode == "untimed" || mode == "timed");
     Require(api == "sce" || api == "posix");
-    Check(mode == "timed", state != "cleanup", state == "return", api == "posix");
+    const bool disabled = state == "disabled";
+    Check(mode == "timed", state == "destructor" || state == "return", state == "return" || disabled, disabled, api == "posix");
 }
