@@ -2017,16 +2017,13 @@ void CheckUnsupportedKeys() {
     Require(EVP_PKEY_set1_EC_KEY_nid_postfix(ec, reinterpret_cast<LibreSsl3EcKey*>(ecKey)) == 1);
     EC_KEY_free_nid_postfix(ecKey);
     fixture.SetEncoding(parts.tbs, 0);
-    fixture.SetAlgorithm(EcdsaWithSha256, EcdsaWithSha256Oid);
-    AllowUnsupported([&] { X509_sign_nid_postfix(&fixture.certificate, ec, EVP_sha256_nid_postfix()); });
-    Require(fixture.signature.length == 0);
     fixture.SetAlgorithm(Sha256WithRsaEncryption, Sha256WithRsa);
     AllowUnsupported([&] { X509_sign_nid_postfix(&fixture.certificate, ec, EVP_sha256_nid_postfix()); });
     Require(fixture.signature.length == 0);
     Fixture unfilled;
     const auto* sha3 = static_cast<const EvpMd*>(EVP_get_digestbyname_nid_postfix("SHA3-224"));
     Require(sha3 != nullptr);
-    Require(X509_sign_nid_postfix(&unfilled.certificate, ec, sha3) == 0);
+    RequireThrows([&] { X509_sign_nid_postfix(&unfilled.certificate, ec, sha3); });
     Require(unfilled.signature.length == 0);
     EVP_PKEY_free_nid_disambig1_nid_postfix(ec);
 
@@ -2393,6 +2390,27 @@ struct DecodedCertificate {
         return reinterpret_cast<LibreSsl3X509*>(cert);
     }
 };
+
+void CheckEcSignedCertificate() {
+    EcKey* ecKey = EC_KEY_new_by_curve_name_nid_postfix(P256);
+    Require(ecKey != nullptr && EC_KEY_generate_key_nid_postfix(ecKey) == 1);
+    LibreSsl3EvpPkey* ec = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(ec != nullptr && EVP_PKEY_assign_nid_postfix(ec, LibreSsl3PkeyEc, ecKey) == 1);
+
+    DecodedCertificate decoded(Certificate);
+    Require(X509_set_pubkey_nid_postfix(decoded.X509(), ec) == 1);
+    const int length = X509_sign_nid_postfix(decoded.cert, ec, EVP_sha256_nid_postfix());
+    Require(length > 0 && length <= 72);
+
+    const Bytes encoded = Encode(decoded.cert);
+    const CertificateParts parts = Parse(encoded);
+    const Bytes tbs(parts.tbs.data, parts.tbs.data + parts.tbs.size);
+    const Bytes signature(parts.signature.data, parts.signature.data + parts.signature.size);
+    Require(signature.size() == static_cast<std::size_t>(length));
+    Require(Bytes(parts.algorithm.data, parts.algorithm.data + parts.algorithm.size) == Tlv(0x06, EcdsaWithSha256Oid));
+    Require(Verify(tbs, signature, ec));
+    EVP_PKEY_free_nid_disambig1_nid_postfix(ec);
+}
 
 void VerifyAgainstOracle(LibreSsl3Certificate* cert, LibreSsl3EvpPkey* key, const EvpMd* digest,
     const Bytes& expectedDer) {
@@ -3330,6 +3348,7 @@ int main() {
     CheckReencodedSignatureAlgorithm();
     CheckMalformedCertificateInfo();
     CheckExtensionAddedBeforeAnotherDigest();
+    CheckEcSignedCertificate();
     CheckDecodedCertificateMutations();
     CheckSerialNumbersAndUids();
     CheckNamesAndSubjectPublicKeyInfo();
