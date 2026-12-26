@@ -245,6 +245,7 @@ struct ImageTableReuseCounts {
     std::uint64_t precompared = 0;
     std::uint64_t precompareUsed = 0;
     std::uint64_t lookupsSkipped = 0;
+    std::uint64_t trackedProofMemoHits = 0;
 };
 ImageTableReuseCounts ImageTableReuses();
 enum class TableVramClass : std::uint8_t { CompressedKept, Decompressed, Uncompressed, Widened, StorageView, Other, Count };

@@ -42,6 +42,8 @@
 #include "Optimization/ResourceProgram.hpp"
 #include "BdaAbi.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "ImageTableAbi.hpp"
@@ -10734,6 +10736,303 @@ void imageTableTemplateRefreshTests() {
     Require(mock.live == 0, "image table template refresh resources leaked Vulkan objects");
 }
 
+class TableMemory {
+public:
+    static constexpr std::size_t Granule = 65536;
+
+    explicit TableMemory(std::size_t requested) : bytes((requested + Granule - 1u) / Granule * Granule) {
+#ifdef _WIN32
+        base = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, Granule));
+        if (base != nullptr) GuestArena::GuestArenaCommit_nid_postfix(base, bytes, PAGE_READWRITE, bytes);
+#else
+        void* mapped = mmap(nullptr, bytes + Granule, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapped != MAP_FAILED) {
+            const auto begin = reinterpret_cast<std::uintptr_t>(mapped);
+            const auto aligned = (begin + Granule - 1u) / Granule * Granule;
+            if (aligned != begin) munmap(mapped, aligned - begin);
+            munmap(reinterpret_cast<void*>(aligned + bytes), begin + Granule - aligned);
+            base = reinterpret_cast<std::byte*>(aligned);
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(base, bytes);
+        }
+#endif
+        Require(base != nullptr, "cannot allocate watched texture memory");
+        GuestAllocations::Mutation().Add(base, bytes, true, true, false);
+    }
+
+    ~TableMemory() {
+        GuestAllocations::Mutation().Remove(base);
+#ifdef _WIN32
+        GuestArena::GuestArenaReset_nid_postfix(base, bytes);
+        GuestArena::GuestArenaRelease_nid_postfix(base, bytes);
+#else
+        munmap(base, bytes);
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(base, bytes);
+#endif
+    }
+
+    TableMemory(const TableMemory&) = delete;
+    TableMemory& operator=(const TableMemory&) = delete;
+
+    std::uint64_t Address(std::size_t offset = 0) const { return reinterpret_cast<std::uint64_t>(base) + offset; }
+
+    void LeaveWatch() const { AgcDriver::GuestMemory::UnwatchImportBookkeeping(Address(), bytes); }
+
+    void ReturnToWatch() const {
+#ifdef _WIN32
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{Address(), Address(bytes)}}};
+        AgcDriver::GuestMemory::Rewatch(span);
+#else
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(base, bytes);
+#endif
+    }
+
+private:
+    std::size_t bytes;
+    std::byte* base = nullptr;
+};
+
+class ComparedTable {
+public:
+    static constexpr std::size_t TexelBytes = 4096;
+
+    explicit ComparedTable(std::vector<std::uint64_t> textures, std::uint32_t height = 16) : addresses(std::move(textures)), context(makeContext(static_cast<std::uint32_t>(addresses.size()))), detiler(context) {
+        namespace Abi = ShaderRecompiler::ImageTableAbi;
+        context.detiler = &detiler;
+        cache.emplace(context);
+        context.textureCache = &*cache;
+        const auto count = static_cast<std::uint32_t>(addresses.size());
+        auto map = makeBinding(Role::ImageTableMap, static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::ImageTableMap), 1, std::vector<std::uint32_t>(Abi::HeaderWords + count));
+        map.guestDescriptor[Abi::HeaderVersion] = Abi::Version;
+        map.guestDescriptor[Abi::HeaderElementCount] = count;
+        map.guestDescriptor[Abi::HeaderElementFaults] = Abi::HeaderWords;
+        map.guestDescriptor[Abi::HeaderSamplerFaults] = Abi::HeaderWords + count;
+        program.bindings.push_back(std::move(map));
+        std::vector<std::uint32_t> words;
+        for (const auto address : addresses) {
+            constexpr std::uint32_t Format32Float = 22;
+            constexpr std::uint32_t Type2D = 9;
+            constexpr std::uint32_t Width = 64;
+            const std::array<std::uint32_t, 8> image{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Float << 20u) | (((Width - 1u) & 3u) << 30u), ((Width - 1u) >> 2u) | ((height - 1u) << 14u) | (1u << 31u), 0xfacu | (Type2D << 28u)};
+            words.insert(words.end(), image.begin(), image.end());
+        }
+        auto images = makeBinding(Role::ImageTable, ShaderRecompiler::RuntimeAbi::ImageTableBinding, count, std::move(words));
+        images.kind = Kind::SampledImage;
+        images.imageShapes.assign(count, ShaderRecompiler::DescriptorImageShape::Image2D);
+        images.imageDepthCompare.resize(count);
+        images.imageSamplers.resize(count);
+        program.bindings.push_back(std::move(images));
+    }
+
+    ~ComparedTable() {
+        AgcDriver::Graphics::ClearCachedTextures(context.device);
+        cache.reset();
+        AgcDriver::Graphics::DestroyRecordingPools(context);
+    }
+
+    ComparedTable(const ComparedTable&) = delete;
+    ComparedTable& operator=(const ComparedTable&) = delete;
+
+    struct Build {
+        std::vector<std::shared_ptr<AgcDriver::Graphics::Texture>> textures;
+        std::uint64_t reused = 0;
+        std::uint64_t resolved = 0;
+        std::uint64_t precompared = 0;
+        std::uint64_t skipped = 0;
+    };
+
+    Build Use() {
+        const auto before = AgcDriver::Graphics::ImageTableReuses();
+        const AgcDriver::Graphics::CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
+        AgcDriver::Graphics::ShaderResources resources(context, shader);
+        const auto after = AgcDriver::Graphics::ImageTableReuses();
+        Build build{{resources.SampledTextures().begin(), resources.SampledTextures().end()}, after.reused - before.reused, after.resolved - before.resolved, after.precompared - before.precompared, after.lookupsSkipped - before.lookupsSkipped};
+        Require(build.textures.size() == addresses.size(), "an image table did not bind one texture per entry");
+        return build;
+    }
+
+    Build UseInNextEpoch() {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        return Use();
+    }
+
+private:
+    static AgcDriver::Graphics::Context makeContext(std::uint32_t count) {
+        mock = MockVulkan{};
+        auto context = mockContext();
+        context.device = makeHandle<VkDevice>();
+        context.deviceProc = mockDepthCopyProc;
+        context.formatProperties = mockFormatProperties;
+        context.memory.memoryTypes[0].propertyFlags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        context.memory.memoryHeapCount = 1;
+        context.memory.memoryHeaps[0] = {std::uint64_t{4} << 30u, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+        context.limits.maxMemoryAllocationCount = 4096;
+        context.imageTableCapacity = count;
+        context.limits.maxDescriptorSetSampledImages = count;
+        context.limits.maxPerStageDescriptorSampledImages = count;
+        context.limits.maxPerStageResources = count + 128u;
+        return context;
+    }
+
+    std::vector<std::uint64_t> addresses;
+    AgcDriver::Graphics::Context context;
+    AgcDriver::Graphics::TextureDetiler detiler;
+    std::optional<AgcDriver::Graphics::TextureCache> cache;
+    ShaderRecompiler::RecompileResult program;
+};
+
+std::vector<std::uint64_t> tableAddresses(const TableMemory& memory, std::size_t count, std::size_t stride = ComparedTable::TexelBytes) {
+    std::vector<std::uint64_t> addresses(count);
+    for (std::size_t index = 0; index < count; ++index) addresses[index] = memory.Address(index * stride);
+    return addresses;
+}
+
+void storeTexel(std::uint64_t address, std::uint32_t value) {
+    *reinterpret_cast<volatile std::uint32_t*>(address) = value;
+}
+
+std::uint64_t storeDuringLookup = 0;
+
+void storeAtFirstCollect(int point) {
+    if (point != 1 || storeDuringLookup == 0) return;
+    storeTexel(std::exchange(storeDuringLookup, 0u), 0x3f000000u);
+}
+
+void comparedTableTrackingTests() {
+    constexpr std::size_t Count = 320;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    if (!AgcDriver::GuestMemory::WriteWatched()) return;
+    TableMemory memory(Count * ComparedTable::TexelBytes);
+    memory.LeaveWatch();
+    {
+        ComparedTable table(tableAddresses(memory, Count));
+        const auto first = table.UseInNextEpoch();
+        const auto second = table.UseInNextEpoch();
+        Require(second.textures == first.textures, "an unchanged table outside the write watch got other textures");
+        memory.ReturnToWatch();
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        storeDuringLookup = memory.Address((Count - 1u) * ComparedTable::TexelBytes);
+        AgcDriver::GuestMemory::SetObservationHookForTest(&storeAtFirstCollect);
+        const auto racing = table.Use();
+        AgcDriver::GuestMemory::SetObservationHookForTest(nullptr);
+        Require(storeDuringLookup == 0u && racing.precompared == Count, "the store did not land between the early compares and the lookups that start tracking the textures");
+        const auto after = table.UseInNextEpoch();
+        Require(after.textures.back() != first.textures.back(), "a store between a texture's early compare and the lookup that started tracking it stayed hidden");
+        Require(std::equal(after.textures.begin(), after.textures.end() - 1, first.textures.begin()), "a store into one texture replaced the others of its table");
+    }
+    Require(mock.live == 0, "the compared table leaked Vulkan objects");
+    std::puts("compared table tracking tests passed");
+}
+
+#ifdef _WIN32
+void comparedTableReclaimTests() {
+    constexpr std::size_t Count = 320;
+    constexpr std::size_t RewatchesPerPresent = 64;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    TableMemory memory(Count * TableMemory::Granule);
+    memory.LeaveWatch();
+    {
+        ComparedTable table(tableAddresses(memory, Count, TableMemory::Granule));
+        const auto watched = [&] {
+            std::size_t covered = 0;
+            for (const auto address : tableAddresses(memory, Count, TableMemory::Granule)) covered += AgcDriver::GuestMemory::Watched(address, ComparedTable::TexelBytes) ? 1u : 0u;
+            return covered;
+        };
+        auto last = table.UseInNextEpoch();
+        std::size_t reclaimed = watched();
+        Require(reclaimed == RewatchesPerPresent, "the first build did not spend its frame's rewatches");
+        for (int use = 0; use < 4; ++use) last = table.UseInNextEpoch();
+        Require(watched() == reclaimed && last.reused == 1u && last.skipped == Count - reclaimed, "a frame without rewatches left did not reuse its table and skip the proved lookups");
+        for (std::size_t frame = 0; frame < Count / RewatchesPerPresent + 2u; ++frame) {
+            AgcDriver::Graphics::Recorder::CountPresent();
+            for (int use = 0; use < 4; ++use) last = table.UseInNextEpoch();
+            Require(watched() == std::min(Count, reclaimed + RewatchesPerPresent), "a frame did not return the next compared textures to the write watch");
+            reclaimed = watched();
+        }
+        Require(reclaimed == Count && last.reused == 1u && last.precompared == 0u, "a table whose textures all returned to the write watch still compared them");
+    }
+    Require(mock.live == 0, "the reclaimed table leaked Vulkan objects");
+    std::puts("compared table reclaim tests passed");
+}
+#endif
+
+struct MixedTable {
+    static constexpr std::size_t Tracked = 256;
+    static constexpr std::size_t Untracked = 320;
+
+    MixedTable() : tracked(Tracked * ComparedTable::TexelBytes), untracked(Untracked * ComparedTable::TexelBytes) { untracked.LeaveWatch(); }
+
+    std::vector<std::uint64_t> Addresses() const {
+        auto addresses = tableAddresses(tracked, Tracked);
+        const auto rest = tableAddresses(untracked, Untracked);
+        addresses.insert(addresses.end(), rest.begin(), rest.end());
+        return addresses;
+    }
+
+    TableMemory tracked;
+    TableMemory untracked;
+};
+
+void comparedTableMemoTests() {
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    if (!AgcDriver::GuestMemory::WriteWatched()) return;
+    MixedTable memory;
+    {
+        ComparedTable table(memory.Addresses());
+        const auto hits = [] { return AgcDriver::Graphics::ImageTableReuses().trackedProofMemoHits; };
+        const auto built = table.UseInNextEpoch();
+        const auto proved = table.UseInNextEpoch();
+        Require(built.resolved == 1u && proved.reused == 1u && proved.skipped == MixedTable::Untracked, "a table with tracked and compared textures was not reused with its compares");
+        auto before = hits();
+        const auto memoized = table.Use();
+        Require(memoized.reused == 1u && hits() == before + 1u, "one compared texture turned the tracked proof memo of its table off");
+        Require(memoized.skipped == MixedTable::Untracked && memoized.textures == built.textures, "a memoized table did not compare its untracked textures");
+
+        const auto changed = MixedTable::Tracked + 200u;
+        storeTexel(memory.untracked.Address(200u * ComparedTable::TexelBytes), 0x3f800000u);
+        before = hits();
+        const auto stored = table.Use();
+        Require(hits() == before + 1u && stored.reused == 1u && stored.skipped + 1u == MixedTable::Untracked, "the memo did not leave exactly the stored compared texture to a full lookup");
+        Require(stored.textures[changed] != built.textures[changed], "the tracked proof memo hid a store into a compared texture");
+        Require(table.Use().textures == stored.textures, "the renewed compared texture was not kept");
+
+        const std::uint32_t value = 0x40000000u;
+        AgcDriver::GuestMemory::Write(memory.tracked.Address(7u * ComparedTable::TexelBytes), std::as_bytes(std::span(&value, 1)));
+        before = hits();
+        const auto rebuilt = table.Use();
+        Require(hits() == before && rebuilt.resolved == 1u && rebuilt.textures[7] != built.textures[7], "the tracked proof memo hid a write to a tracked texture beside compared ones");
+    }
+    Require(mock.live == 0, "the memoized table leaked Vulkan objects");
+    std::puts("compared table memo tests passed");
+}
+
+std::size_t tableWalks = 0;
+
+void countTableWalk(int point) {
+    tableWalks += point == 1 ? 1u : 0u;
+}
+
+void comparedTableCollectTests() {
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    if (!AgcDriver::GuestMemory::WriteWatched()) return;
+    MixedTable memory;
+    {
+        ComparedTable table(memory.Addresses());
+        const auto built = table.UseInNextEpoch();
+        Require(table.Use().reused == 1u, "a table with tracked and compared textures was not reused");
+        tableWalks = 0;
+        AgcDriver::GuestMemory::SetObservationHookForTest(&countTableWalk);
+        const auto collected = table.UseInNextEpoch();
+        AgcDriver::GuestMemory::SetObservationHookForTest(nullptr);
+        Require(collected.reused == 1u && collected.skipped == MixedTable::Untracked && collected.textures == built.textures, "a table with compared textures was not reused in the next epoch");
+        Require(tableWalks == 1u, "a table with compared textures collected its one tracked range in " + std::to_string(tableWalks) + " walks");
+        storeTexel(memory.tracked.Address(130u * ComparedTable::TexelBytes), 0x3f800000u);
+        const auto stored = table.UseInNextEpoch();
+        Require(stored.resolved == 1u && stored.textures[130] != built.textures[130], "the merged collection hid a CPU store into a tracked texture beside compared ones");
+    }
+    Require(mock.live == 0, "the collected table leaked Vulkan objects");
+    std::puts("compared table collect tests passed");
+}
+
 struct ModuleShape {
     bool fragment = false;
     std::optional<std::uint32_t> fragmentMode;
@@ -18805,6 +19104,24 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--texture-tiling") {
             RunTextureTilingTests();
             std::cout << "Texture tiling checks passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--compared-table-tracking") {
+            comparedTableTrackingTests();
+            return 0;
+        }
+#ifdef _WIN32
+        if (argc == 2 && std::string_view(argv[1]) == "--compared-table-reclaim") {
+            comparedTableReclaimTests();
+            return 0;
+        }
+#endif
+        if (argc == 2 && std::string_view(argv[1]) == "--compared-table-memo") {
+            comparedTableMemoTests();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--compared-table-collect") {
+            comparedTableCollectTests();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-vram-summary") {

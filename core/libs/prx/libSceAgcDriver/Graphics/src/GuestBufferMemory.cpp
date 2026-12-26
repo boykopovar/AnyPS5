@@ -6394,6 +6394,101 @@ std::uint64_t HostImportSetGeneration() {
     return importSetGeneration.load(std::memory_order_acquire);
 }
 
+#ifdef _WIN32
+namespace {
+
+constexpr std::uint32_t SampledRewatchReturns = 4;
+constexpr std::uint32_t SampledRewatchesPerPresent = 64;
+
+struct SampledRewatch {
+    std::uint64_t first = 0;
+    std::uint64_t stop = 0;
+    std::uint64_t backing = 0;
+    std::uint64_t present = 0;
+    std::uint32_t returns = 0;
+};
+
+struct SampledRewatchBudget {
+    std::uint64_t present = 0;
+    std::uint32_t used = 0;
+};
+
+SampledRewatch& sampledRewatch(std::uint64_t first) {
+    struct Slot {};
+    auto& attempts = HostThreadLocal<std::array<SampledRewatch, 512>, Slot>();
+    return attempts[(first / settlePageBytes) % attempts.size()];
+}
+
+SampledRewatchBudget& sampledRewatchBudget() {
+    struct Slot {};
+    return HostThreadLocal<SampledRewatchBudget, Slot>();
+}
+
+}
+#endif
+
+std::size_t SampledRewatchesLeft() {
+#ifdef _WIN32
+    auto& budget = sampledRewatchBudget();
+    if (const auto present = Recorder::Presents(); budget.present != present) budget = {present, 0};
+    return SampledRewatchesPerPresent - budget.used;
+#else
+    return 0;
+#endif
+}
+
+bool SampledRewatchDue(std::uint64_t address, std::size_t bytes) {
+#ifdef _WIN32
+    if (bytes == 0 || bytes > UINTPTR_MAX - address || address + bytes > UINTPTR_MAX - (settlePageBytes - 1u)) return false;
+    const auto first = address & ~(settlePageBytes - 1u);
+    const auto stop = (address + bytes + settlePageBytes - 1u) & ~(settlePageBytes - 1u);
+    const auto& attempt = sampledRewatch(first);
+    return attempt.first != first || attempt.stop != stop || (attempt.returns < SampledRewatchReturns && attempt.present != Recorder::Presents());
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    return false;
+#endif
+}
+
+bool RewatchSampledRange(std::uint64_t address, std::size_t bytes) {
+#ifdef _WIN32
+    if (!GuestMemory::GpuMutex().HeldByThisThread() || bytes == 0 || bytes > UINTPTR_MAX - address || address + bytes > UINTPTR_MAX - (writeWatchBlockBytes - 1u)) return false;
+    const auto first = address & ~(settlePageBytes - 1u);
+    const auto stop = (address + bytes + settlePageBytes - 1u) & ~(settlePageBytes - 1u);
+    const auto pin = GuestAllocations::GuestAllocationsPinReadable_nid_no_patch(first, static_cast<std::size_t>(stop - first));
+    if (pin == nullptr) return false;
+
+    auto& attempt = sampledRewatch(first);
+    const auto present = Recorder::Presents();
+    if (attempt.first == first && attempt.stop == stop && attempt.backing == pin->backingSerial && (attempt.returns >= SampledRewatchReturns || attempt.present == present)) return false;
+    if (SampledRewatchesLeft() == 0) return false;
+    ++sampledRewatchBudget().used;
+    if (attempt.first == first && attempt.stop == stop && attempt.backing == pin->backingSerial) {
+        attempt.present = present;
+    } else {
+        attempt = {first, stop, pin->backingSerial, present, 0};
+    }
+
+    const auto blockFirst = first & ~(writeWatchBlockBytes - 1u);
+    const auto blockStop = (stop + writeWatchBlockBytes - 1u) & ~(writeWatchBlockBytes - 1u);
+    const auto blockBytes = static_cast<std::size_t>(blockStop - blockFirst);
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{blockFirst, blockStop}}};
+    auto& state = Imports();
+    std::lock_guard lock(state.mutex);
+    if (comparedImportShares(state, std::numeric_limits<std::uint64_t>::max(), blockFirst, blockStop) ||
+        MultisampleDccUnwatchLocksGpu(span) || StorageTexture::AnyLiveOverlaps(span) || DepthSurfacePendingResultsOverlap(blockFirst, blockBytes) ||
+        Recorder::SnapshotWriteOverlaps(blockFirst, blockBytes)) return false;
+    if (!GuestMemory::RewatchPrivate(address, bytes)) return false;
+    ++attempt.returns;
+    return true;
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    return false;
+#endif
+}
+
 bool HostImportCovers(const Context& context, std::uint64_t address, std::size_t bytes) {
     if (context.hostImportAlignment == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
     auto& state = Imports();
