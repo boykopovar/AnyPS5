@@ -94,6 +94,7 @@ struct Buffer {
     bool syncThrows{};
     bool xsputnThrows{};
     std::int64_t accepted{std::numeric_limits<std::int64_t>::max()};
+    std::size_t characterSize{sizeof(char)};
     std::int64_t xsputnCalls{};
     std::int64_t xsputnCount{};
     char sent[32]{};
@@ -117,8 +118,9 @@ std::int64_t APS5_VABI Xsputn(Buffer* buffer, const char* data, std::int64_t cou
     buffer->xsputnCount = count;
     if (buffer->xsputnThrows) ThrowGuest();
     const auto accepted = std::min(count, buffer->accepted);
-    std::memcpy(buffer->sent + buffer->sentCount, data, static_cast<std::size_t>(accepted));
-    buffer->sentCount += static_cast<std::size_t>(accepted);
+    const auto bytes = static_cast<std::size_t>(accepted) * buffer->characterSize;
+    std::memcpy(buffer->sent + buffer->sentCount, data, bytes);
+    buffer->sentCount += bytes;
     return accepted;
 }
 
@@ -365,11 +367,13 @@ void TestWrite() {
     Buffer wideBuffer;
     InitBuffer(wideBuffer);
     wideBuffer.accepted = 1;
+    wideBuffer.characterSize = sizeof(char16_t);
     WideStream wide;
     InitStream(wide, &wideBuffer);
     const char16_t text[] = u"hi";
     Require(_ZNSt3__113basic_ostreamIwNS_11char_traitsIwEEE5writeEPKwl_nid_postfix(&wide, text, 2) == &wide);
-    Require(wideBuffer.xsputnCalls == 1 && wideBuffer.xsputnCount == 2 && std::memcmp(wideBuffer.sent, text, 1) == 0 && wide.ios.base.state == BadBit);
+    Require(wideBuffer.xsputnCalls == 1 && wideBuffer.xsputnCount == 2 && wide.ios.base.state == BadBit);
+    Require(wideBuffer.sentCount == sizeof(char16_t) && std::memcmp(wideBuffer.sent, text, sizeof(char16_t)) == 0);
 
     buffer.accepted = 2;
     Write(&stream, "world", 5);
