@@ -74,7 +74,7 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_frame_replay_single_sample_depth PROPERTIES
                 ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame-replay-single-sample-depth-capture;APS5_FRAME_CAPTURE_AT_FLIP=1;APS5_FRAME_CAPTURE_FRAMES=1;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=0"
                 TIMEOUT 30 SKIP_RETURN_CODE 77)
-        foreach(depth IN ITEMS depth depth16 depth16_stored depth16_rebound depth16_unwatched depth16_taken depth_unswizzled_stencil depth_disk_low)
+        foreach(depth IN ITEMS depth depth16 depth16_stored depth16_rebound depth16_redrawn depth16_unwatched depth16_taken depth_unswizzled_stencil depth_disk_low)
             set(free 0)
             if(depth STREQUAL "depth_disk_low")
                 set(free 1125899906842624000)

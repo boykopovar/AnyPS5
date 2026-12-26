@@ -1690,10 +1690,10 @@ public:
         return GuestMemory::WrittenSince(address, bytes, latestUnstoredDepthMemory);
     }
 
-    void NoteUnstoredDepth() {
-        depthUnstored = true;
-        unstoredDepthMemory = depthMemory;
+    void NoteUnstoredDepth(bool wholePlane) {
+        if (wholePlane || !depthUnstored) unstoredDepthMemory = depthMemory;
         latestUnstoredDepthMemory = depthMemory;
+        depthUnstored = true;
     }
 
     bool depthUnstored = false;
@@ -5618,7 +5618,7 @@ VkImageView RepeatDepthSurfaceView(const Context& context, const DepthTarget& ta
     auto* surface = drawnDepths.size() == 1u ? drawnDepths.front() : nullptr;
     if (surface == nullptr || target.samples != 1u || surface->retired || surface->syncing || surface->pendingClear != 0u || surface->context.device != context.device || !surface->active->load(std::memory_order_acquire) || !sameSurface(surface->target, target)) return VK_NULL_HANDLE;
     surface->written = ++depthWrites;
-    if (depthWritten && !mirrorable(target)) surface->NoteUnstoredDepth();
+    if (depthWritten && !mirrorable(target)) surface->NoteUnstoredDepth(false);
     if (depthWritten && mirrorable(target)) {
         surface->NoteDepthWork();
         if (!surface->AllStale()) {
@@ -5791,7 +5791,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
             other->DropMirror();
         }
     }
-    if ((depthWritten || cleared) && !mirrorable(target)) surface->NoteUnstoredDepth();
+    if ((depthWritten || cleared) && !mirrorable(target)) surface->NoteUnstoredDepth(cleared);
     if ((depthWritten || cleared) && mirrorable(target)) {
         const auto plane = target.address;
         const auto planeBytes = surface->MirrorBytes();
