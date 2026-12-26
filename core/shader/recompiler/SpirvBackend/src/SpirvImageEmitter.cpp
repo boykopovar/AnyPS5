@@ -2946,7 +2946,7 @@ SampleSetup MakeSampleSetup(SpirvValueEmitContext& ctx, const ImageEmitAccess& a
     SampleSetup setup{dimensionInfo, layout, access.image.numericClass, dref, coord};
     const auto& sampler = ctx.state.program.Info().samplers.at(access.mem.sampler);
     const bool pointRoundSampled = sampler.table == NoTable && (sampler.uses & (SamplerUseExplicitLod | SamplerUseImplicitLod | SamplerUseGradient | SamplerUseCompare)) != 0u;
-    if (!GcnGuestShaders() && !access.image.cube && !access.image.layerRows && dimensionInfo.multisampled == 0u && access.inst.Opcode() != IrOpcode::ImageGatherRaw && pointRoundSampled) setup.coord = PointRoundSampleCoord(ctx, access, setup);
+    if (!GcnGuestShaders() && !access.image.cube && !access.image.layerRows && dimensionInfo.multisampled == 0u && access.inst.Opcode() != IrOpcode::ImageGatherRaw && !(dref && access.image.dimension == RdnaImageDimension::Dim3D) && pointRoundSampled) setup.coord = PointRoundSampleCoord(ctx, access, setup);
     return setup;
 }
 
