@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 #include "../src/WtfTextAbi.hpp"
 #include <cfloat>
 #include <cstddef>
@@ -248,7 +249,44 @@ static void TestStringWithNewlinesAndQuotesInArray() {
     Require(Serialize(arr.Get()) == "[\"hello\\nworld\\r\\t\\\"\\\\\\u003C\\u003E\"]");
 }
 
+static void TestEscapesByProgram() {
+    const unsigned char narrow[] = {'<', '>', '&', 0x01, 0x1f, 0x7f, 0xe9, '\t', '"', '\\'};
+    const char16_t wide[] = {0xDC00, '<', 0x1b};
+    const auto array = _ZN3WTF8JSONImpl5Array6createEv();
+    _ZN3WTF8JSONImpl9ArrayBase10pushStringERKNS_6StringE(array.Get(), Make8BitString(narrow, sizeof(narrow)));
+    _ZN3WTF8JSONImpl9ArrayBase10pushStringERKNS_6StringE(array.Get(), Make8BitString(narrow, 0));
+    const auto value = _ZN3WTF8JSONImpl5Value6createERKNS_6StringE(Make16BitString(wide, 3));
+    for (const std::uint32_t version : {std::uint32_t{0}, ProgramSdk::Sdk300, ProgramSdk::Sdk800}) {
+        ProgramSdk::Use(version);
+        Require(Serialize(array.Get()) == "[\"\\u003C\\u003E&\\u0001\\u001F\\u007F\\u00E9\\t\\\"\\\\\",\"\"]");
+        Require(Serialize(value.Get()) == "\"\\uDC00\\u003C\\u001B\"");
+    }
+    ProgramSdk::Use(ProgramSdk::Sdk900);
+    Require(Serialize(array.Get()) == "[\"<>&\\u0001\\u001f\x7f\xe9\\t\\\"\\\\\",\"\"]");
+    Require(Serialize(value.Get()) == "\"\\udc00<\\u001b\"");
+    ProgramSdk::Use(0);
+}
+
+static void TestValueWithTheTextOfItsBuilder() {
+    for (const std::uint32_t version : {std::uint32_t{0}, ProgramSdk::Sdk800, ProgramSdk::Sdk900}) {
+        ProgramSdk::Use(version);
+        NKWebKit::JsonAbi::StringBuilder output{String()};
+        _ZN3WTF13StringBuilder22appendQuotedJSONStringERKNS_6StringE(&output, Make8BitString(reinterpret_cast<const unsigned char*>("ab"), 2));
+        _ZNK3WTF13StringBuilder11reifyStringEv(&output);
+        const String text = output.string;
+        const auto value = _ZN3WTF8JSONImpl5Value6createERKNS_6StringE(text);
+        value->vptr->writeJSON(value.Get(), output);
+        _ZNK3WTF13StringBuilder11reifyStringEv(&output);
+        const std::string expected = "\"ab\"\"\\\"ab\\\"\"";
+        Require(output.length == expected.size() && !std::memcmp(output.string.impl->data, expected.data(), expected.size()));
+        Require(text.impl->refCount == 4);
+        NKWebKit::WtfAbi::Release(output.buffer);
+    }
+    ProgramSdk::Use(0);
+}
+
 int main() {
+    ProgramSdk::Install();
     TestEscapeBasic();
     TestEscapeControlChars();
     TestEscapeDelAndHighAscii();
@@ -262,5 +300,7 @@ int main() {
     TestAsObjectAsArrayOnCorrectTypes();
     TestArrayWithMixedTypes();
     TestStringWithNewlinesAndQuotesInArray();
+    TestEscapesByProgram();
+    TestValueWithTheTextOfItsBuilder();
     return 0;
 }

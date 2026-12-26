@@ -35,6 +35,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/JsonExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringBuilderScope.hpp"
 
 #include <algorithm>
@@ -75,7 +76,6 @@ char HexDigit(unsigned nibble) {
 
 void EscapeString(StringBuilder& builder, const StringImpl* string) {
     if (!string) return;
-    if (string->length && !string->data) throw std::invalid_argument("invalid WTF string storage");
     const bool is8Bit = string->hashAndFlags & 4;
     for (unsigned i = 0; i < string->length; ++i) {
         const char16_t codeUnit = is8Bit ? static_cast<const unsigned char*>(string->data)[i] : static_cast<const char16_t*>(string->data)[i];
@@ -270,6 +270,13 @@ void DestroyValueVector(Vector<Ref<Value>>& vec) {
 }  // namespace
 
 void NKWebKit::JsonAbi::AppendDoubleQuotedString_nid_no_patch(StringBuilder& builder, const StringImpl* string) {
+    if (string && string->length && !string->data) throw std::invalid_argument("invalid WTF string storage");
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616) {
+        auto* shared = const_cast<StringImpl*>(string);
+        if (shared) shared->refCount += 2U;
+        NKWebKit::WtfAbi::AppendQuotedJSONString(builder, String(shared));
+        return;
+    }
     NKWebKit::WtfAbi::AppendCharacter(builder, '"');
     EscapeString(builder, string);
     NKWebKit::WtfAbi::AppendCharacter(builder, '"');

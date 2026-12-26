@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -410,6 +411,16 @@ static void TestWriteJSONEscapesKeys() {
     Require(Serialize(object.Get()) == "{\"a\\\"\\\\\\n\\u003C\\u003E\\u0001\\u007F\\u00E9\":1,\"k\\u20AC\\uD83D\\uDE00\":2,\"\":3}");
 }
 
+static void TestWriteJSONKeysByProgram() {
+    auto object = _ZN3WTF8JSONImpl6Object6createEv();
+    Set(*object, Make("<\x1f\xe9"), _ZN3WTF8JSONImpl5Value6createEi(1));
+    ProgramSdk::Use(ProgramSdk::Sdk900);
+    Require(Serialize(object.Get()) == "{\"<\\u001f\xe9\":1}");
+    ProgramSdk::Use(ProgramSdk::Sdk800);
+    Require(Serialize(object.Get()) == "{\"\\u003C\\u001F\\u00E9\":1}");
+    ProgramSdk::Use(0);
+}
+
 static void TestWriteJSONInvalidStorage() {
     auto object = _ZN3WTF8JSONImpl6Object6createEv();
     String key = Make("key");
@@ -506,6 +517,7 @@ static void TestNullObject() {
 }
 
 int main() {
+    ProgramSdk::Install();
     TestCreate();
     TestGetStringAndMemoryCost();
     TestRemoveCollisions();
@@ -514,6 +526,7 @@ int main() {
     TestWriteJSONOrder();
     TestWriteJSONNested();
     TestWriteJSONEscapesKeys();
+    TestWriteJSONKeysByProgram();
     TestWriteJSONInvalidStorage();
     TestNestedOutput();
     TestNullObject();
