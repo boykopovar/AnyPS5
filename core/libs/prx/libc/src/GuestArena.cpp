@@ -1040,6 +1040,14 @@ bool GuestArenaProtection_nid_postfix(std::uintptr_t address, std::uint32_t* pro
     return WindowsMappings::Get().Protection(address, protection);
 }
 
+void GuestArenaOpenWriteNotices_nid_no_patch(std::uintptr_t first, std::uintptr_t end) {
+    WindowsMappings::Get().OpenNotices(first, end);
+}
+
+bool GuestArenaPrivateBlocksArmed_nid_no_patch() {
+    return WindowsMappings::PrivateBlocksArmed();
+}
+
 bool GuestArenaCollectWrites_nid_postfix(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear) {
     return WindowsMappings::Get().Collect(address, bytes, pages, count, clear);
 }
@@ -1307,6 +1315,7 @@ int PosixProtection(std::uint32_t windowsProtection) {
 }
 
 void* PlaceAt(void* pointer, std::size_t bytes, std::uint32_t protection) {
+    const GuestWriteWatch::WritableHold hold(pointer, bytes);
     return mmap(pointer, bytes, PosixProtection(protection), MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
 }
 }
@@ -1404,6 +1413,38 @@ void GuestArenaSetArmGate_nid_no_patch(bool (*gate)()) {
     WindowsMappings::SetArmGate(gate);
 #else
     static_cast<void>(gate);
+#endif
+}
+
+void GuestArenaSetWriteSink_nid_no_patch(void (*sink)(std::uintptr_t begin, std::uintptr_t end) noexcept) {
+#ifdef _WIN32
+    WindowsMappings::SetWriteSink(sink);
+#else
+    GuestWriteWatch::GuestWriteWatchSetWriteSink_nid_no_patch(sink);
+#endif
+}
+
+static std::atomic<std::uint64_t> writeNoticePages{0};
+
+bool GuestArenaArmWriteNotices_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+#ifdef _WIN32
+    const bool armed = WindowsMappings::Get().ArmNotices(address, bytes);
+#else
+    const bool armed = GuestWriteWatch::GuestWriteWatchArmWrites_nid_no_patch(address, bytes);
+#endif
+    if (armed) writeNoticePages.fetch_add((address + bytes - 1) / 4096 - address / 4096 + 1, std::memory_order_relaxed);
+    return armed;
+}
+
+std::uint64_t GuestArenaWriteNoticePages_nid_no_patch() {
+    return writeNoticePages.load(std::memory_order_relaxed);
+}
+
+bool GuestArenaWriteNoticesArmed_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+#ifdef _WIN32
+    return WindowsMappings::Get().NoticesArmed(address, bytes);
+#else
+    return GuestWriteWatch::GuestWriteWatchWritesArmed_nid_no_patch(address, bytes);
 #endif
 }
 

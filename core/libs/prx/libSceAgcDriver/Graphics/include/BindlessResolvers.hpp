@@ -17,9 +17,15 @@ class GuestBindlessMemory final : public BindlessMemory {
 public:
     bool Read(std::uint64_t address, std::span<std::uint32_t> words) override;
     std::uint64_t Collect(std::uint64_t address, std::size_t bytes) override;
+    std::uint64_t CollectNow(std::uint64_t address, std::size_t bytes) override;
     bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) override;
     std::uint64_t MappingSerial() override;
     bool Mapped(std::uint64_t address, std::size_t bytes) override;
+    bool Arm(std::uint64_t address, std::size_t bytes) override;
+    bool Armed(std::uint64_t address, std::size_t bytes) override;
+
+private:
+    GuestPushPages pages;
 };
 
 class DriverBindlessResolver final : public BindlessResolver {

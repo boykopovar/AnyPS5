@@ -10,9 +10,14 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PushChannel.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "BindlessImageAbi.hpp"
 #include "BindlessLookup_spv.h"
@@ -26,6 +31,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -222,6 +228,8 @@ private:
             VkPhysicalDeviceFeatures enabled{};
             enabled.shaderInt64 = VK_TRUE;
             enabled.shaderInt16 = supported.features.shaderInt16;
+            enabled.textureCompressionBC = supported.features.textureCompressionBC;
+            context.textureCompressionBC = supported.features.textureCompressionBC == VK_TRUE;
             enabled.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
             const float priority = 1;
             VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -231,6 +239,15 @@ private:
             std::vector<const char*> extensionNames{VK_EXT_ROBUSTNESS_2_EXTENSION_NAME};
             extensionNames.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
             if (enabled12.timelineSemaphore == VK_TRUE) extensionNames.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+            const bool hostImports = std::getenv("APS5_NO_HOST_IMPORT") == nullptr && hasExtension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+            if (hostImports) {
+                extensionNames.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+                VkPhysicalDeviceExternalMemoryHostPropertiesEXT hostProperties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+                VkPhysicalDeviceProperties2 hostQuery{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &hostProperties};
+                function<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")(context.physical, &hostQuery);
+                context.hostImportAlignment = hostProperties.minImportedHostPointerAlignment;
+            }
+            context.hostPointerImport = hostImports;
             VkDeviceCreateInfo device{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &enabled12};
             device.queueCreateInfoCount = 1;
             device.pQueueCreateInfos = &queue;
@@ -263,7 +280,7 @@ private:
             pool.queueFamilyIndex = family;
             Check(context.Function<PFN_vkCreateCommandPool>("vkCreateCommandPool")(context.device, &pool, nullptr, &context.pool), "vkCreateCommandPool");
             timeline = enabled12.timelineSemaphore == VK_TRUE;
-            std::cout << "Vulkan device: " << properties.deviceName << '\n';
+            std::cout << "Vulkan device: " << properties.deviceName << (hostImports ? " (host memory imports)" : " (no host memory imports)") << '\n';
         } catch (...) {
             release();
             throw;
@@ -538,6 +555,35 @@ public:
         std::lock_guard lock(mutex);
         return mappedLocked(address, bytes);
     }
+    bool Arm(std::uint64_t address, std::size_t bytes) override {
+        std::lock_guard lock(mutex);
+        if (!armable || !mappedLocked(address, bytes)) return false;
+        for (auto page = address / TextureService::PageBytes; page <= (address + bytes - 1u) / TextureService::PageBytes; ++page) armed.insert(page);
+        ++arms;
+        return true;
+    }
+    bool Armed(std::uint64_t address, std::size_t bytes) override {
+        std::lock_guard lock(mutex);
+        for (auto page = address / TextureService::PageBytes; page <= (address + bytes - 1u) / TextureService::PageBytes; ++page) {
+            if (!armed.contains(page)) return false;
+        }
+        return true;
+    }
+    bool TitleWrite(std::uint64_t address, std::span<const std::uint32_t> words) {
+        bool fired = false;
+        {
+            std::lock_guard lock(mutex);
+            for (auto page = address / TextureService::PageBytes; page <= (address + words.size() * 4u - 1u) / TextureService::PageBytes; ++page) fired = armed.erase(page) != 0u || fired;
+        }
+        if (fired) AgcDriver::PushChannel::Notify(address & ~(TextureService::PageBytes - 1u), (address + words.size() * 4u + TextureService::PageBytes - 1u) & ~(TextureService::PageBytes - 1u), AgcDriver::PushNotice::Store);
+        Write(address, words);
+        return fired;
+    }
+    std::uint64_t Arms() {
+        std::lock_guard lock(mutex);
+        return arms;
+    }
+    bool armable = true;
     void Write(std::uint64_t address, std::span<const std::uint32_t> words) {
         std::memcpy(reinterpret_cast<void*>(address), words.data(), words.size() * 4u);
         Touch(address, words.size() * 4u);
@@ -588,6 +634,8 @@ private:
         return std::none_of(holes.begin(), holes.end(), [&](const auto& hole) { return address < hole.second && hole.first < address + bytes; });
     }
 
+    std::set<std::uint64_t> armed;
+    std::uint64_t arms = 0;
     std::mutex mutex;
     std::map<std::uint64_t, std::uint64_t> stamps;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> holes;
@@ -616,6 +664,10 @@ public:
         prepared.bytes = TextureService::PageBytes;
         if (!memory.Mapped(prepared.address, static_cast<std::size_t>(prepared.bytes))) throw std::runtime_error("AGC graphics: the test surface is not mapped");
         prepared.generation = memory.Collect(prepared.address, static_cast<std::size_t>(prepared.bytes));
+        if (const auto input = inputs.find(image); input != inputs.end()) {
+            prepared.inputAddress = input->second;
+            prepared.inputBytes = TextureService::PageBytes;
+        }
         prepared.state = std::make_shared<std::uint32_t>(image);
         if (count == unmapAfter.load()) memory.Unmap(unmapAddress, unmapBytes);
         return prepared;
@@ -633,6 +685,7 @@ public:
             throw std::runtime_error("AGC graphics: the test surface moved while it was committed");
         }
         if (reused.contains(image)) image = (image + Remapped) % DistinctImages;
+        if (throwing.contains(image)) throw std::logic_error("the test resolver fails this commit");
         BindlessResolution resolution;
         resolution.value = DeviceImageValue{0u, prepared.key[2] & 0xffu, 0u, 0u};
         resolution.owner = owners[image];
@@ -642,7 +695,11 @@ public:
         resolution.bytes = prepared.bytes;
         resolution.generation = prepared.generation;
         resolution.dcc = dcc.contains(image);
-        resolution.perUse = resolution.dcc;
+        resolution.perUse = resolution.dcc || converted.contains(image);
+        resolution.converted = converted.contains(image);
+        resolution.inputAddress = prepared.inputAddress;
+        resolution.inputBytes = prepared.inputBytes;
+        if (follows.contains(image)) resolution.follows = owners[image].get();
 #ifdef APS5_AGC_ALLOCATION_COUNT
         if (failAllocation >= 0) SetAllocationFailureCountdown_nid_no_patch(std::exchange(failAllocation, -1));
 #endif
@@ -675,7 +732,12 @@ public:
     std::atomic<std::uint64_t> commits{0};
     std::atomic<std::uint64_t> refreshes{0};
     std::set<std::uint32_t> reused;
+    std::set<std::uint32_t> throwing;
     std::set<std::uint32_t> dcc;
+    std::set<std::uint32_t> follows;
+    std::set<std::uint32_t> converted;
+    std::map<std::uint32_t, std::uint64_t> inputs;
+    const void* Owner(std::uint32_t image) const { return owners[image].get(); }
 
 private:
     const Images& images;
@@ -1981,15 +2043,35 @@ void keepRecentTests(const Device& device) {
     std::cout << "keep recent: 10 of 16 entries evicted over the budget at the first idle present without the switch and at the second with it, then missed once and exact again\n";
 }
 
+struct ArmedBlocks {
+    ArmedBlocks() {
+#ifdef _WIN32
+        GuestArena::GuestArenaSetArmGate_nid_no_patch(+[] { return true; });
+#endif
+    }
+    ~ArmedBlocks() {
+#ifdef _WIN32
+        GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
+#endif
+    }
+    ArmedBlocks(const ArmedBlocks&) = delete;
+    ArmedBlocks& operator=(const ArmedBlocks&) = delete;
+};
+
 struct GuestBlock {
     static constexpr std::uint32_t Surfaces = 8u;
     static constexpr std::uint32_t SurfaceSide = 128u;
     static constexpr std::size_t SurfaceBytes = std::size_t{SurfaceSide} * SurfaceSide * 4u;
     static constexpr std::size_t Bytes = SurfaceBytes * Surfaces;
 
-    GuestBlock() {
+    explicit GuestBlock(bool arena = false) : arena(arena) {
 #ifdef _WIN32
-        memory = VirtualAlloc(nullptr, Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (arena) {
+            memory = GuestArena::GuestArenaAllocate_nid_postfix(Bytes, 65536u);
+            if (memory != nullptr) GuestArena::GuestArenaCommit_nid_postfix(memory, Bytes, PAGE_READWRITE, Bytes);
+        } else {
+            memory = VirtualAlloc(nullptr, Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        }
 #else
         memory = std::aligned_alloc(65536, Bytes);
 #endif
@@ -2001,7 +2083,12 @@ struct GuestBlock {
     ~GuestBlock() {
         GuestAllocations::Mutation().Remove(memory);
 #ifdef _WIN32
-        VirtualFree(memory, 0, MEM_RELEASE);
+        if (arena) {
+            GuestArena::GuestArenaReset_nid_postfix(memory, Bytes);
+            GuestArena::GuestArenaRelease_nid_postfix(memory, Bytes);
+        } else {
+            VirtualFree(memory, 0, MEM_RELEASE);
+        }
 #else
         std::free(memory);
 #endif
@@ -2010,6 +2097,7 @@ struct GuestBlock {
     GuestBlock& operator=(const GuestBlock&) = delete;
     std::uint64_t Surface(std::uint32_t surface) const { return reinterpret_cast<std::uint64_t>(memory) + surface * SurfaceBytes; }
 
+    bool arena = false;
     void* memory = nullptr;
 };
 
@@ -2026,6 +2114,513 @@ std::array<std::uint32_t, 8> GuestDescriptor(std::uint64_t address, std::uint32_
         0u,
         0u,
     };
+}
+
+void gpuConvertedSamplingTests(const Device& device) {
+    auto context = device.GetContext();
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    GuestBlock block(true);
+    struct ClearTextures {
+        VkDevice device;
+        ~ClearTextures() { AgcDriver::Graphics::ClearCachedTextures(device); }
+    } clearTextures{context.device};
+    struct Case {
+        const char* name;
+        std::uint32_t storageFormat;
+        std::uint32_t storageSide;
+        std::uint32_t sampledFormat;
+        std::uint32_t sampledSide;
+        std::size_t sampledBytes;
+    };
+    constexpr std::uint32_t Format32x4Uint = 75u;
+    constexpr std::uint32_t FormatBc3 = 173u;
+    constexpr std::uint32_t Format32Uint = 20u;
+    constexpr std::uint32_t Format8888 = 56u;
+    const std::array<Case, 2> cases{{
+        {"block-compressed BC3 of another extent over an R32G32B32A32 storage image", Format32x4Uint, 32u, FormatBc3, 64u, 64u * 64u},
+        {"8888 UNORM of another extent over an R32 storage image", Format32Uint, 128u, Format8888, 64u, 64u * 64u * 4u},
+    }};
+    std::uint32_t surface = 2u;
+    for (const auto& item : cases) {
+        const auto address = block.Surface(surface++);
+        Recorder recorder(context, device.Timeline());
+        recorder.Activate();
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const auto storageDescriptor = GuestDescriptor(address, item.storageSide, item.storageFormat);
+        const auto storage = AgcDriver::Graphics::StorageTexture::Create(context, detiler, AgcDriver::Graphics::DecodeTextureResource(storageDescriptor), 0);
+        Require(storage != nullptr, std::string(item.name) + ": no storage image");
+        const bool oneTexel = AgcDriver::Graphics::BytesPerElement(item.storageFormat) == 4u;
+        const std::array<std::uint32_t, 4> pattern = oneTexel ? std::array<std::uint32_t, 4>{0x11223344u, 0x11223344u, 0x11223344u, 0x11223344u} : std::array<std::uint32_t, 4>{0x11223344u, 0x55667788u, 0x99aabbccu, 0xddeeff00u};
+        const char* refusal = nullptr;
+        Require(storage->FillClear(pattern, AgcDriver::Graphics::StorageTexture::WholeImage, refusal), std::string(item.name) + ": " + (refusal != nullptr ? refusal : "the storage image could not be filled"));
+        Require(storage->AnyLayerPending(), std::string(item.name) + ": the filled storage image has no pending results");
+        const std::vector<std::byte> before(reinterpret_cast<const std::byte*>(address), reinterpret_cast<const std::byte*>(address) + item.sampledBytes);
+        const auto sampledDescriptor = GuestDescriptor(address, item.sampledSide, item.sampledFormat);
+        const bool watchedMemory = AgcDriver::GuestMemory::Watched(address, item.sampledBytes);
+        const auto composableImages = AgcDriver::Graphics::StorageTexture::PendingImagesOver(context, address, item.sampledBytes);
+        const bool composable = composableImages.has_value() && !composableImages->empty();
+        Require(composable, std::string(item.name) + ": the pending storage image cannot be composed over " + (watchedMemory ? "watched" : "unwatched") + " memory");
+        const auto converted = AgcDriver::Graphics::CachedSampledTexture(context, sampledDescriptor);
+        const bool viewed = converted != nullptr && converted->ViewsStorageImage();
+        const bool relaxed = viewed;
+        if (!viewed) std::cout << "GPU-converted sampling: " << item.name << " over " << (watchedMemory ? "watched" : "unwatched") << (context.hostImportAlignment != 0u ? ", host-imported" : "") << " memory was built from the composed bytes without a store-back or a wait\n";
+        Require(converted != nullptr && (viewed || converted->Image() != VK_NULL_HANDLE), std::string(item.name) + ": the sampled lookup returned no texture");
+        if (viewed) std::cout << "GPU-converted sampling: " << item.name << " is served as a view of the pending storage image\n";
+        Require(relaxed || storage->AnyLayerPending(), std::string(item.name) + ": the sampled lookup stored the pending results back to guest memory");
+        Require(relaxed || std::memcmp(before.data(), reinterpret_cast<const void*>(address), before.size()) == 0, std::string(item.name) + ": the sampled lookup wrote guest memory");
+        Require(!composable || AgcDriver::Graphics::CachedSampledTexture(context, sampledDescriptor) == converted, std::string(item.name) + ": a second lookup with the images unwritten did not reuse the converted texture");
+        if (relaxed && !storage->AnyLayerPending()) Require(storage->FillClear(pattern, AgcDriver::Graphics::StorageTexture::WholeImage, refusal), std::string(item.name) + ": the storage image could not be filled for the composer");
+        if (composable) {
+        const auto images = AgcDriver::Graphics::StorageTexture::PendingImagesOver(context, address, item.sampledBytes);
+        Require(images.has_value() && images->size() == 1u && images->front() == storage, std::string(item.name) + ": the pending storage image was not found over the sampled surface");
+        const auto composed = AgcDriver::Graphics::StorageTexture::ComposeGuestBytes(context, recorder, address, item.sampledBytes, *images);
+        recorder.Sync();
+        composed->Invalidate();
+        const std::vector<std::byte> convertedBytes(composed->Bytes().begin(), composed->Bytes().end());
+        Require(AgcDriver::Graphics::StorageTexture::FlushPending(address, item.sampledBytes, nullptr, "converted sampling test reference"), std::string(item.name) + ": the reference store-back found nothing pending");
+        recorder.Sync();
+        const auto* stored = reinterpret_cast<const std::uint8_t*>(address);
+        std::size_t firstDiff = item.sampledBytes;
+        std::size_t diffs = 0;
+        for (std::size_t at = 0; at < item.sampledBytes; ++at) {
+            if (static_cast<std::uint8_t>(convertedBytes[at]) == stored[at]) continue;
+            if (firstDiff == item.sampledBytes) firstDiff = at;
+            ++diffs;
+        }
+        Require(diffs == 0u, std::string(item.name) + ": the guest bytes composed on the GPU differ from the bytes the store-back wrote: " + std::to_string(diffs) + " bytes, first at " + std::to_string(firstDiff) + (firstDiff < item.sampledBytes ? " (composed " + std::to_string(static_cast<unsigned>(static_cast<std::uint8_t>(convertedBytes[firstDiff]))) + ", stored " + std::to_string(stored[firstDiff]) + ", before " + std::to_string(static_cast<unsigned>(static_cast<std::uint8_t>(before[firstDiff]))) + ")" : std::string()));
+        {
+            Require(storage->FillClear(pattern, AgcDriver::Graphics::StorageTexture::WholeImage, refusal), std::string(item.name) + ": the storage image could not be filled before the title write");
+            recorder.Sync();
+            std::memset(reinterpret_cast<void*>(address + 4096u), 0xee, 64u);
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            const auto pendingNow = AgcDriver::Graphics::StorageTexture::PendingImagesOver(context, address, item.sampledBytes);
+            Require(pendingNow.has_value() && !pendingNow->empty(), std::string(item.name) + ": no pending image after the refill");
+            const auto mixed = AgcDriver::Graphics::StorageTexture::ComposeGuestBytes(context, recorder, address, item.sampledBytes, *pendingNow);
+            recorder.Sync();
+            mixed->Invalidate();
+            const std::vector<std::byte> mixedBytes(mixed->Bytes().begin(), mixed->Bytes().end());
+            Require(AgcDriver::Graphics::StorageTexture::FlushPending(address, item.sampledBytes, nullptr, "composer title write reference"), std::string(item.name) + ": the title-write reference store-back found nothing pending");
+            recorder.Sync();
+            const auto* storedNow = reinterpret_cast<const std::uint8_t*>(address);
+            std::size_t mixedDiffs = 0;
+            std::size_t mixedFirst = item.sampledBytes;
+            for (std::size_t at = 0; at < item.sampledBytes; ++at) {
+                if (static_cast<std::uint8_t>(mixedBytes[at]) == storedNow[at]) continue;
+                if (mixedFirst == item.sampledBytes) mixedFirst = at;
+                ++mixedDiffs;
+            }
+            Require(mixedDiffs == 0u, std::string(item.name) + ": with a title write into a pending block, the composed guest bytes differ from the store-back's: " + std::to_string(mixedDiffs) + " bytes, first at " + std::to_string(mixedFirst) + (mixedFirst < item.sampledBytes ? " (composed " + std::to_string(static_cast<unsigned>(static_cast<std::uint8_t>(mixedBytes[mixedFirst]))) + ", stored " + std::to_string(storedNow[mixedFirst]) + ")" : std::string()));
+            std::cout << "GPU-converted sampling: " << item.name << ": a title write into a pending block of " << (AgcDriver::GuestMemory::Watched(address, item.sampledBytes) ? "watched" : "unwatched") << (context.hostImportAlignment != 0u ? ", host-imported" : "") << " memory composes to the store-back's bytes\n";
+        }
+        }
+        AgcDriver::Graphics::ClearCachedTextures(context.device);
+        const auto reference = AgcDriver::Graphics::CachedSampledTexture(context, sampledDescriptor);
+        recorder.Sync();
+        const std::array<std::uint32_t, 4> second = oneTexel ? std::array<std::uint32_t, 4>{0x01020304u, 0x01020304u, 0x01020304u, 0x01020304u} : std::array<std::uint32_t, 4>{0x01020304u, 0x05060708u, 0x090a0b0cu, 0x0d0e0f10u};
+        Require(storage->FillClear(second, AgcDriver::Graphics::StorageTexture::WholeImage, refusal), std::string(item.name) + ": the storage image could not be filled again");
+        const auto rewritten = AgcDriver::Graphics::CachedSampledTexture(context, sampledDescriptor);
+        Require(relaxed || (rewritten != reference && storage->AnyLayerPending()), std::string(item.name) + ": a lookup after a new GPU write reused the old texture or stored the results back");
+        if (relaxed && !storage->AnyLayerPending()) Require(storage->FillClear(second, AgcDriver::Graphics::StorageTexture::WholeImage, refusal), std::string(item.name) + ": the storage image could not be filled for the creation cases");
+        if (item.sampledFormat == Format8888) {
+            const std::uint32_t creationSide = item.storageSide;
+            const std::size_t creationBytes = std::size_t{creationSide} * creationSide * 4u;
+            const auto creationResource = AgcDriver::Graphics::DecodeTextureResource(GuestDescriptor(address, creationSide, Format8888));
+            const std::vector<std::byte> guestBefore(reinterpret_cast<const std::byte*>(address), reinterpret_cast<const std::byte*>(address) + creationBytes);
+            const auto composedBefore = AgcDriver::Graphics::StorageTexture::ComposedCreations();
+            const bool watchedSurface = AgcDriver::GuestMemory::Watched(address, creationBytes);
+            static_cast<void>(AgcDriver::Graphics::StorageTexture::TakeOrderedSkipCounts());
+            bool flushed = false;
+            auto handOver = AgcDriver::Graphics::StorageTexture::PrepareCreation(context, creationResource, creationBytes, nullptr, flushed);
+            const auto created = AgcDriver::Graphics::StorageTexture::Create(context, detiler, creationResource, 0);
+            created->AdoptHandOver(std::move(handOver));
+            Require(!flushed, std::string(item.name) + ": storage image creation stored the pending results back");
+            Require(AgcDriver::Graphics::StorageTexture::ComposedCreations() == composedBefore + 1u, std::string(item.name) + ": the storage image was not created from the bytes composed on the GPU");
+            Require(storage->AnyLayerPending(), std::string(item.name) + ": storage image creation took the pending results off the image that wrote them");
+            Require(std::memcmp(guestBefore.data(), reinterpret_cast<const void*>(address), guestBefore.size()) == 0, std::string(item.name) + ": storage image creation wrote guest memory");
+            std::cout << "GPU-converted sampling: storage image creation over " << (watchedSurface ? "watched" : "unwatched") << (context.hostImportAlignment != 0u ? ", host-imported" : "") << " memory was uploaded from the bytes composed on the GPU\n";
+            const auto readImage = [&](const AgcDriver::Graphics::StorageTexture& image) {
+                AgcDriver::Graphics::Buffer readback(context, creationBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+                const auto commands = recorder.Commands();
+                AgcDriver::Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                VkBufferImageCopy copy{};
+                copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                copy.imageExtent = {creationSide, creationSide, 1};
+                context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, image.Image(), VK_IMAGE_LAYOUT_GENERAL, readback.Handle(), 1, &copy);
+                AgcDriver::Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+                recorder.Sync();
+                readback.Invalidate();
+                return std::vector<std::byte>(readback.Bytes().begin(), readback.Bytes().end());
+            };
+            const auto composedTexels = readImage(*created);
+            Require(AgcDriver::Graphics::StorageTexture::FlushPending(address, creationBytes, nullptr, "composed creation test reference"), std::string(item.name) + ": the reference store-back found nothing pending");
+            recorder.Sync();
+            const auto referenceImage = AgcDriver::Graphics::StorageTexture::Create(context, detiler, creationResource, 0);
+            Require(composedTexels == readImage(*referenceImage), std::string(item.name) + ": the storage image created from the composed bytes differs from one uploaded after the store-back");
+        }
+        if (item.sampledFormat == Format8888 && (context.hostImportAlignment == 0u || AgcDriver::Graphics::HostImportFor(context, address, item.sampledBytes) == nullptr)) {
+            std::cout << "GPU-converted sampling: GPU-ordered storage creation skipped, the device cannot import the guest surface\n";
+        } else if (item.sampledFormat == Format8888) {
+            const std::array<std::uint32_t, 4> third{0x0a0b0c0du, 0x0a0b0c0du, 0x0a0b0c0du, 0x0a0b0c0du};
+            Require(storage->FillClear(third, AgcDriver::Graphics::StorageTexture::WholeImage, refusal), std::string(item.name) + ": the storage image could not be filled a third time");
+            static_cast<void>(AgcDriver::Graphics::StorageTexture::TakeOrderedSkipCounts());
+            const auto narrow = AgcDriver::Graphics::DecodeTextureResource(sampledDescriptor);
+            bool flushed = false;
+            auto handOver = AgcDriver::Graphics::StorageTexture::PrepareCreation(context, narrow, item.sampledBytes, nullptr, flushed);
+            const auto skips = AgcDriver::Graphics::StorageTexture::TakeOrderedSkipCounts();
+            Require(flushed && skips.flushes >= 1u, std::string(item.name) + ": a storage image over part of a pending unit did not record the store-back in GPU order");
+            const auto created = AgcDriver::Graphics::StorageTexture::Create(context, detiler, narrow, 0);
+            created->AdoptHandOver(std::move(handOver));
+            recorder.Sync();
+            const auto* words = reinterpret_cast<const std::uint32_t*>(address);
+            Require(std::all_of(words, words + item.sampledBytes / 4u, [&](std::uint32_t word) { return word == third[0]; }), std::string(item.name) + ": the store-back recorded in GPU order did not land in guest memory");
+            std::cout << "GPU-converted sampling: storage image creation over part of a pending unit recorded " << skips.flushes << " store-back(s) in GPU order without a CPU wait\n";
+        }
+        recorder.Sync();
+        gpu.unlock();
+        AgcDriver::Graphics::ClearCachedTextures(context.device);
+    }
+    std::cout << "GPU-converted sampling: block-compressed (BC3) and incompatible-format surfaces over pending storage images are built on the GPU without a store-back or served as views of them, compose the same guest bytes as a store-back, are reused while unwritten and rebuilt after a GPU write\n";
+}
+
+void composedRefreshTests(const Device& device) {
+    using AgcDriver::Graphics::StorageTexture;
+    auto context = device.GetContext();
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    GuestBlock block(true);
+    struct ClearTextures {
+        VkDevice device;
+        ~ClearTextures() { AgcDriver::Graphics::ClearCachedTextures(device); }
+    } clearTextures{context.device};
+    constexpr std::uint32_t Format32Uint = 20u;
+    constexpr std::uint32_t Side = 64u;
+    constexpr std::size_t Bytes = std::size_t{Side} * Side * 4u;
+    const auto address = block.Surface(3u);
+    Recorder recorder(context, device.Timeline());
+    recorder.Activate();
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    auto linearDescriptor = GuestDescriptor(address, Side, Format32Uint);
+    linearDescriptor[3] &= ~(0x1fu << 20u);
+    const auto linearResource = AgcDriver::Graphics::DecodeTextureResource(linearDescriptor);
+    Require(linearResource.tileMode == AgcDriver::Graphics::TextureTileMode::kLinear, "composed refresh: the test T# is not linear");
+    auto image = StorageTexture::Create(context, detiler, linearResource, 0);
+    Require(image != nullptr, "composed refresh: no storage image");
+    Require(!image->BlockUnits(), "composed refresh: the linear image tracks block units");
+    recorder.Sync();
+    const std::array<std::uint32_t, 4> results{0x3c3c3c3cu, 0x3c3c3c3cu, 0x3c3c3c3cu, 0x3c3c3c3cu};
+    const char* refusal = nullptr;
+    Require(image->FillClear(results, StorageTexture::WholeImage, refusal), refusal != nullptr ? refusal : "composed refresh: the image could not be filled");
+    recorder.Sync();
+    const std::array<std::uint32_t, 4> title{0x7e7e7e7eu, 0x7e7e7e7eu, 0x7e7e7e7eu, 0x7e7e7e7eu};
+    std::memcpy(reinterpret_cast<void*>(address + 256u), title.data(), sizeof(title));
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const std::vector<std::byte> before(reinterpret_cast<const std::byte*>(address), reinterpret_cast<const std::byte*>(address) + Bytes);
+    const auto composedBefore = StorageTexture::ComposedRefreshes();
+    static_cast<void>(image->Refresh());
+    const bool composed = StorageTexture::ComposedRefreshes() == composedBefore + 1u;
+    const bool watched = AgcDriver::GuestMemory::Watched(address, Bytes);
+    Require(composed, std::string("composed refresh: a refresh over the image's own pending results and a title write did not merge them on the GPU (") + (watched ? "watched" : "unwatched") + " memory)");
+    Require(image->AnyLayerPending(), "composed refresh: the merged results are no longer pending");
+    Require(std::memcmp(before.data(), reinterpret_cast<const void*>(address), Bytes) == 0, "composed refresh: the refresh wrote guest memory");
+    Require(StorageTexture::FlushPending(address, Bytes, nullptr, "composed refresh test"), "composed refresh: the merged results were not pending at the store-back");
+    recorder.Sync();
+    const auto twinAddress = block.Surface(5u);
+    auto twinDescriptor = GuestDescriptor(twinAddress, Side, Format32Uint);
+    twinDescriptor[3] &= ~(0x1fu << 20u);
+    auto twin = StorageTexture::Create(context, detiler, AgcDriver::Graphics::DecodeTextureResource(twinDescriptor), 0);
+    Require(twin != nullptr, "composed refresh: no twin storage image");
+    recorder.Sync();
+    Require(twin->FillClear(results, StorageTexture::WholeImage, refusal), refusal != nullptr ? refusal : "composed refresh: the twin could not be filled");
+    recorder.Sync();
+    std::memcpy(reinterpret_cast<void*>(twinAddress + 256u), title.data(), sizeof(title));
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const std::vector<std::byte> twinBefore(reinterpret_cast<const std::byte*>(twinAddress), reinterpret_cast<const std::byte*>(twinAddress) + Bytes);
+    Require(StorageTexture::FlushPending(twinAddress, Bytes, nullptr, "composed refresh twin reference"), "composed refresh: the twin's results were not pending");
+    recorder.Sync();
+    const auto* merged = reinterpret_cast<const std::uint8_t*>(address);
+    const auto* direct = reinterpret_cast<const std::uint8_t*>(twinAddress);
+    std::size_t differing = 0;
+    for (std::size_t at = 0; at < Bytes; ++at) {
+        const bool mergedStored = merged[at] != std::to_integer<std::uint8_t>(before[at]);
+        const bool directStored = direct[at] != std::to_integer<std::uint8_t>(twinBefore[at]);
+        if (mergedStored != directStored || (mergedStored && merged[at] != direct[at])) ++differing;
+    }
+    Require(differing == 0u, "composed refresh: the merged refresh and a direct store-back leave different bytes: " + std::to_string(differing));
+    std::cout << "composed refresh: own pending results and a title write over " << (watched ? "watched" : "unwatched") << (context.hostImportAlignment != 0u ? ", host-imported" : "") << " memory were merged on the GPU without a store-back or a wait\n";
+    gpu.unlock();
+}
+
+void orderedRefreshTests(const Device& device) {
+    using AgcDriver::Graphics::StorageTexture;
+    auto context = device.GetContext();
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    GuestBlock block(true);
+    struct ClearTextures {
+        VkDevice device;
+        ~ClearTextures() { AgcDriver::Graphics::ClearCachedTextures(device); }
+    } clearTextures{context.device};
+    constexpr std::uint32_t Format32Uint = 20u;
+    constexpr std::uint32_t Format8888 = 56u;
+    constexpr std::uint32_t Side = 128u;
+    constexpr std::uint32_t Layers = 4u;
+    constexpr std::size_t LayerBytes = std::size_t{Side} * Side * 4u;
+    const auto base = block.Surface(4u);
+    if (context.hostImportAlignment == 0u || AgcDriver::Graphics::HostImportFor(context, base, LayerBytes * Layers) == nullptr) {
+        std::cout << "ordered refresh: skipped, the device cannot import the guest surface\n";
+        return;
+    }
+    auto arrayDescriptor = GuestDescriptor(base, Side, Format8888);
+    arrayDescriptor[3] = (arrayDescriptor[3] & 0x0fffffffu) | (13u << 28u);
+    arrayDescriptor[4] = Layers - 1u;
+    const auto arrayResource = AgcDriver::Graphics::DecodeTextureResource(arrayDescriptor);
+    Require(arrayResource.dimension == AgcDriver::Graphics::TextureDimension::k2DArray, "the ordered refresh test T# does not decode as a 2D array");
+    Recorder recorder(context, device.Timeline());
+    recorder.Activate();
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const char* refusal = nullptr;
+    const auto fill = [&](StorageTexture& image, std::uint32_t value) {
+        const std::array<std::uint32_t, 4> pattern{value, value, value, value};
+        Require(image.FillClear(pattern, StorageTexture::WholeImage, refusal), refusal != nullptr ? refusal : "a storage image could not be filled");
+    };
+    const auto writer = [&](std::uint64_t address, std::uint32_t side, std::uint32_t value) {
+        auto image = StorageTexture::Create(context, detiler, AgcDriver::Graphics::DecodeTextureResource(GuestDescriptor(address, side, Format32Uint)), 0);
+        Require(image != nullptr, "no writer storage image");
+        fill(*image, value);
+        return image;
+    };
+    const auto layerHolds = [&](const StorageTexture& image, std::uint32_t layer, std::uint32_t value) {
+        AgcDriver::Graphics::Buffer readback(context, LayerBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        const auto commands = recorder.Commands();
+        AgcDriver::Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1};
+        copy.imageExtent = {Side, Side, 1};
+        context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, image.Image(), VK_IMAGE_LAYOUT_GENERAL, readback.Handle(), 1, &copy);
+        AgcDriver::Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+        recorder.Sync();
+        readback.Invalidate();
+        const auto* texels = reinterpret_cast<const std::uint32_t*>(readback.Bytes().data());
+        return std::all_of(texels, texels + LayerBytes / 4u, [&](std::uint32_t texel) { return texel == value; });
+    };
+    {
+        auto wide = StorageTexture::Create(context, detiler, arrayResource, 0);
+        Require(wide != nullptr, "no array storage image");
+        fill(*wide, 0x01010101u);
+        Require(StorageTexture::FlushPending(base, LayerBytes * Layers, nullptr, "ordered refresh test baseline"), "the array image's fill was not stored");
+        recorder.Sync();
+        auto scopedWriter = writer(base + LayerBytes, Side, 0x5a5a5a5au);
+        static_cast<void>(StorageTexture::TakeOrderedSkipCounts());
+        static_cast<void>(wide->RefreshLayers(1u, 1u));
+        const auto skips = StorageTexture::TakeOrderedSkipCounts();
+        Require(skips.refreshes >= 1u, "a scoped refresh over another image's pending results did not take the GPU-ordered path");
+        recorder.Sync();
+        Require(layerHolds(*wide, 1u, 0x5a5a5a5au), "a scoped refresh in GPU order did not take the writer's results into its layer");
+        Require(layerHolds(*wide, 0u, 0x01010101u) && layerHolds(*wide, 2u, 0x01010101u), "a scoped refresh in GPU order changed layers outside its scope");
+        std::cout << "ordered refresh: a scoped refresh recorded " << skips.refreshes << " store-back(s) in GPU order and re-uploaded only its layer\n";
+    }
+    AgcDriver::Graphics::ClearCachedTextures(context.device);
+    StorageTexture::FlushPending(base, LayerBytes * Layers, nullptr, "ordered refresh test reset");
+    recorder.Sync();
+    {
+        auto wide = StorageTexture::Create(context, detiler, arrayResource, 0);
+        recorder.Sync();
+        auto aliasDescriptor = arrayDescriptor;
+        aliasDescriptor[1] = (aliasDescriptor[1] & ~(0x1ffu << 20u)) | (Format32Uint << 20u);
+        auto alias = AgcDriver::Graphics::CachedStorageSurface(context, AgcDriver::Graphics::DecodeTextureResource(aliasDescriptor));
+        Require(alias != nullptr, "no cached alias storage image");
+        fill(*alias, 0x11111111u);
+        auto later = writer(base + 3u * LayerBytes, Side, 0x22222222u);
+        const bool aliased = wide->IsPendingAlias(*alias);
+        static_cast<void>(StorageTexture::TakeOrderedSkipCounts());
+        static_cast<void>(wide->Refresh());
+        const auto skips = StorageTexture::TakeOrderedSkipCounts();
+        recorder.Sync();
+        Require(layerHolds(*wide, 3u, 0x22222222u), "a refresh with a pending alias did not take the newer writer's results over the alias's");
+        Require(layerHolds(*wide, 0u, 0x11111111u), "a refresh with a pending alias lost the alias's results");
+        std::cout << "ordered refresh: a refresh " << (aliased ? "with" : "without") << " a pending alias recorded " << skips.refreshes << " refresh(es) in GPU order and kept the newer writer's results\n";
+        Require(aliased && skips.refreshes >= 1u, "the aliased refresh case did not run: alias " + std::to_string(aliased) + ", ordered refreshes " + std::to_string(skips.refreshes));
+    }
+    gpu.unlock();
+}
+
+void neighbourNoticeTests(const Device& device) {
+    using ShaderRecompiler::ResourceMaterializer;
+    auto context = device.GetContext();
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    GuestBlock block(true);
+    ShaderRecompiler::ImageResource image{};
+    image.resourceClass = ShaderRecompiler::ImageResourceClass::Sampled;
+    image.dimension = ShaderRecompiler::RdnaImageDimension::Dim2D;
+    image.read = true;
+    const auto modes = ResourceMaterializer::RuntimeImageModes(image);
+    const std::uint64_t Interface = ResourceMaterializer::RegisterBindlessInterface(image, modes);
+    constexpr std::uint32_t Format8888 = 56u;
+    constexpr std::uint32_t Side = 32u;
+    const auto first = block.Surface(2u);
+    const auto second = first + 32768u;
+    const auto linear = [&](std::uint64_t address) {
+        auto descriptor = GuestDescriptor(address, Side, Format8888);
+        descriptor[3] &= ~(0x1fu << 20u);
+        return descriptor;
+    };
+    const auto firstDescriptor = linear(first);
+    const auto secondDescriptor = linear(second);
+    std::vector<std::uint32_t> words(firstDescriptor.begin(), firstDescriptor.end());
+    words.insert(words.end(), secondDescriptor.begin(), secondDescriptor.end());
+    struct ClearTextures {
+        VkDevice device;
+        ~ClearTextures() { AgcDriver::Graphics::ClearCachedTextures(device); }
+    } clearTextures{context.device};
+    const auto capacities = DescriptorHeap::DeviceCapacities(context);
+    BindlessTable table(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, 1024u), std::min(capacities.storageImages, 64u)});
+    Recorder recorder(context, device.Timeline());
+    recorder.Activate();
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    TextureService::Options options;
+    options.worker = false;
+    options.lateBinding = true;
+    TextureService service(table, std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(context), std::make_shared<AgcDriver::Graphics::GuestBindlessMemory>(), options);
+    auto serving = context;
+    serving.textureService = &service;
+    const std::array<BindlessTableRegistration, 1> tables{BindlessTableRegistration{reinterpret_cast<std::uint64_t>(words.data()), 2u, 32u, {BindlessUse{Interface, 0u, {}}}}};
+    AgcDriver::Graphics::PrimeBindlessTables(serving, tables);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    for (const auto& descriptor : {firstDescriptor, secondDescriptor}) {
+        const auto value = service.Find(Abi::MakeKey(std::span<const std::uint32_t, 8>(descriptor), Interface, 0u));
+        Require(value.has_value() && value->fault == 0u && value->slot != 0u, "neighbour notices: a linear T# did not resolve");
+    }
+    const auto primed = service.Totals();
+    if (primed.oldEntries != 0u) {
+        recorder.Sync();
+        std::cout << "neighbour notices: skipped, the entries' pages cannot be trapped here\n";
+        return;
+    }
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const auto quiet = service.Totals();
+    Require(quiet.reproved == primed.reproved, "neighbour notices: a quiet serve re-proved an entry");
+    std::memset(reinterpret_cast<void*>(first + 64u), 0x5a, 16u);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const auto written = service.Totals();
+    Require(written.reproved - quiet.reproved == 1u, "neighbour notices: a title write into one of two surfaces in one 64 KiB block re-proved " + std::to_string(written.reproved - quiet.reproved) + " entries");
+    Require((written.noticesBeside - quiet.noticesBeside) + (written.noticesFiltered - quiet.noticesFiltered) >= 1u, "neighbour notices: the unwritten neighbour was neither skipped by page nor found unchanged");
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(service.Totals().reproved == written.reproved && service.Totals().oldEntries == 0u, "neighbour notices: a quiet serve after the write re-proved an entry or found one unarmed");
+    std::memset(reinterpret_cast<void*>(second + 64u), 0x5a, 16u);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(service.Totals().reproved - written.reproved == 1u, "neighbour notices: a title write into the neighbour that was armed again did not re-prove it once");
+    recorder.Sync();
+    std::cout << "neighbour notices: a title write into one of two surfaces in one 64 KiB block re-proves only that surface's entry\n";
+}
+
+void driverLateBindingTests(const Device& device) {
+    using ShaderRecompiler::ResourceMaterializer;
+    auto context = device.GetContext();
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    GuestBlock block(true);
+    ShaderRecompiler::ImageResource image{};
+    image.resourceClass = ShaderRecompiler::ImageResourceClass::Sampled;
+    image.dimension = ShaderRecompiler::RdnaImageDimension::Dim2D;
+    image.read = true;
+    const auto modes = ResourceMaterializer::RuntimeImageModes(image);
+    const std::uint64_t Interface = ResourceMaterializer::RegisterBindlessInterface(image, modes);
+    constexpr std::uint32_t Format8888 = 56u;
+    const auto keys = block.Surface(GuestBlock::Surfaces - 1u);
+    const auto keyBytes = AgcDriver::Graphics::DccKeyBytes(GuestBlock::SurfaceBytes);
+    std::memset(reinterpret_cast<void*>(keys), 0xff, keyBytes);
+    auto descriptor = GuestDescriptor(block.Surface(0u), GuestBlock::SurfaceSide, Format8888);
+    const auto meta = keys >> 8u;
+    descriptor[6] |= (1u << 21u) | static_cast<std::uint32_t>((meta & 0xffu) << 24u);
+    descriptor[7] = static_cast<std::uint32_t>(meta >> 8u);
+    std::vector<std::uint32_t> words(descriptor.begin(), descriptor.end());
+    struct ClearTextures {
+        VkDevice device;
+        ~ClearTextures() { AgcDriver::Graphics::ClearCachedTextures(device); }
+    } clearTextures{context.device};
+    const auto capacities = DescriptorHeap::DeviceCapacities(context);
+    BindlessTable table(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, 1024u), std::min(capacities.storageImages, 64u)});
+    Recorder recorder(context, device.Timeline());
+    recorder.Activate();
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    TextureService::Options options;
+    options.worker = false;
+    options.lateBinding = true;
+    TextureService service(table, std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(context), std::make_shared<AgcDriver::Graphics::GuestBindlessMemory>(), options);
+    auto serving = context;
+    serving.textureService = &service;
+    const std::array<BindlessTableRegistration, 1> tables{BindlessTableRegistration{reinterpret_cast<std::uint64_t>(words.data()), 1u, 32u, {BindlessUse{Interface, 0u, {}}}}};
+    AgcDriver::Graphics::PrimeBindlessTables(serving, tables);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const auto key = Abi::MakeKey(std::span<const std::uint32_t, 8>(descriptor), Interface, 0u);
+    const auto value = service.Find(key);
+    Require(value.has_value() && value->fault == 0u && value->slot != 0u, "a DCC T# over guest memory did not resolve: " + (value.has_value() ? service.Rejection(value->fault).value_or("no rejection") : std::string("no entry")));
+    const auto primed = service.Totals();
+    if (primed.convertedEntries == 0u) {
+        AgcDriver::Graphics::GuestBindlessMemory pages;
+        Require(primed.oldPerUse == 1u, "a DCC entry was neither converted nor counted as per-use: old " + std::to_string(primed.oldEntries) + " (per-use " + std::to_string(primed.oldPerUse) + ", shared " + std::to_string(primed.oldShared) + ", other " + std::to_string(primed.oldOther) + "), arms " + std::to_string(primed.armed) + ", surface armed " + std::to_string(pages.Armed(block.Surface(0u), GuestBlock::SurfaceBytes)) + ", keys armed " + std::to_string(pages.Armed(keys, keyBytes)));
+        AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+        Require(service.Totals().refreshed > primed.refreshed, "a DCC entry whose pages are not trapped was not refreshed by the next serve");
+        recorder.Sync();
+        std::cout << "driver late binding: the DCC entry's pages are not trapped and every serve refreshes it\n";
+        return;
+    }
+    Require(primed.convertedEntries == 1u && primed.oldPerUse == 0u, "a DCC entry was not classified as converted");
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const auto quiet = service.Totals();
+    Require(quiet.refreshed == primed.refreshed && quiet.reproved == primed.reproved, "a quiet serve re-ran a converted DCC entry");
+    reinterpret_cast<volatile std::uint8_t*>(keys)[5] = 0xffu;
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const auto rewritten = service.Totals();
+    Require(rewritten.reproved - quiet.reproved == 1u, "a title write to a DCC entry's keys did not re-run its conversion once: " + std::to_string(rewritten.reproved - quiet.reproved));
+    const auto after = service.Find(key);
+    Require(after.has_value() && after->fault == 0u && after->slot != 0u, "the re-run DCC entry lost its slot");
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(service.Totals().reproved == rewritten.reproved, "a serve after the re-run conversion ran it again");
+    recorder.Sync();
+    std::cout << "driver late binding: a real DCC entry is converted, not re-run by a quiet serve, re-run once by a title write to its keys\n";
+
+    constexpr std::uint32_t Format32Float = 22u;
+    ShaderRecompiler::ImageResource compared = image;
+    compared.depthCompare = true;
+    const auto comparedModes = ResourceMaterializer::RuntimeImageModes(compared);
+    const std::uint64_t ComparedInterface = ResourceMaterializer::RegisterBindlessInterface(compared, comparedModes);
+    const auto depthDescriptor = GuestDescriptor(block.Surface(1u), GuestBlock::SurfaceSide, Format32Float);
+    if (context.hostImportAlignment == 0u || AgcDriver::Graphics::HostImportFor(context, block.Surface(1u), GuestBlock::SurfaceBytes) == nullptr) {
+        std::cout << "driver late binding: depth copy skipped, the device cannot import the guest surface its storage image must be viewed through\n";
+        return;
+    }
+    const auto storage = AgcDriver::Graphics::StorageTexture::Create(context, detiler, AgcDriver::Graphics::DecodeTextureResource(depthDescriptor), 0);
+    Require(storage != nullptr, "no storage image over the depth-compared surface");
+    const std::array<std::uint32_t, 4> half{std::bit_cast<std::uint32_t>(0.5f), std::bit_cast<std::uint32_t>(0.5f), std::bit_cast<std::uint32_t>(0.5f), std::bit_cast<std::uint32_t>(0.5f)};
+    const char* refusal = nullptr;
+    Require(storage->FillClear(half, AgcDriver::Graphics::StorageTexture::WholeImage, refusal), refusal != nullptr ? refusal : "the storage image could not be filled");
+    std::vector<std::uint32_t> depthWords(depthDescriptor.begin(), depthDescriptor.end());
+    const std::array<BindlessTableRegistration, 1> depthTables{BindlessTableRegistration{reinterpret_cast<std::uint64_t>(depthWords.data()), 1u, 32u, {BindlessUse{ComparedInterface, 0u, {}}}}};
+    AgcDriver::Graphics::PrimeBindlessTables(serving, depthTables);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, depthTables);
+    const auto depthKey = Abi::MakeKey(std::span<const std::uint32_t, 8>(depthDescriptor), ComparedInterface, 0u);
+    const auto depthValue = service.Find(depthKey);
+    Require(depthValue.has_value() && depthValue->fault == 0u, "a depth-compared T# over a pending storage image did not resolve: " + (depthValue.has_value() ? service.Rejection(depthValue->fault).value_or("no rejection") : std::string("no entry")));
+    const auto depthTexture = std::static_pointer_cast<AgcDriver::Graphics::Texture>(service.Owner(depthKey));
+    Require(depthTexture != nullptr && depthTexture->IsDepthCopy(), "a depth-compared entry over a pending storage image is not a depth copy");
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, depthTables);
+    const auto copied = service.Totals();
+    Require(copied.convertedEntries == 2u, "the depth-copy entry was not classified as converted: " + std::to_string(copied.convertedEntries));
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, depthTables);
+    const auto copyQuiet = service.Totals();
+    Require(copyQuiet.reproved == copied.reproved && copyQuiet.refreshed == copied.refreshed, "a quiet serve re-ran a converted depth copy: reproved " + std::to_string(copyQuiet.reproved - copied.reproved) + ", refreshed " + std::to_string(copyQuiet.refreshed - copied.refreshed));
+    const std::array<std::uint32_t, 4> quarter{std::bit_cast<std::uint32_t>(0.25f), std::bit_cast<std::uint32_t>(0.25f), std::bit_cast<std::uint32_t>(0.25f), std::bit_cast<std::uint32_t>(0.25f)};
+    Require(storage->FillClear(quarter, AgcDriver::Graphics::StorageTexture::WholeImage, refusal), refusal != nullptr ? refusal : "the storage image could not be filled again");
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, depthTables);
+    const auto copyWritten = service.Totals();
+    Require(copyWritten.reproved - copyQuiet.reproved == 1u, "a GPU write into a depth copy's source image did not re-run the copy once: " + std::to_string(copyWritten.reproved - copyQuiet.reproved));
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, depthTables);
+    Require(service.Totals().reproved == copyWritten.reproved, "a serve after the re-run depth copy ran it again");
+    recorder.Sync();
+    std::cout << "driver late binding: a real depth copy is converted, not re-run by a quiet serve, re-run once by a GPU write into its source image\n";
 }
 
 void driverTests(const Device& device) {
@@ -2482,7 +3077,10 @@ int flagTests(bool on) {
     }
     Require(device->TextureServiceRunning() == on && device->BindlessImagesEnabled() == on, on ? "APS5_BINDLESS_IMAGES=1 did not start the texture service" : "the texture service runs without APS5_BINDLESS_IMAGES=1");
     device->BindlessPresentWait();
-    std::cout << "bindless flag " << (on ? "on" : "off") << ": texture service " << (on ? "running" : "absent") << '\n';
+    if (!on) {
+        Require(!AgcDriver::PushChannel::Live(), "with the heap off, something subscribed to the push channel");
+    }
+    std::cout << "bindless flag " << (on ? "on" : "off") << ": texture service " << (on ? "running" : "absent") << (on ? "" : ", nothing subscribed to the push channel") << '\n';
     return 0;
 }
 
@@ -3096,6 +3694,390 @@ void stateConsistencyTests(const Device& device) {
 
 }
 
+void lateBindingTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.lateBinding = true;
+    fixture.resolver->dcc = {9u};
+    fixture.resolver->follows = {40u, 41u};
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration())};
+    service.Serve(served, recorder);
+    const auto all = [](std::uint32_t) { return true; };
+    const auto primed = service.Totals();
+    const auto perImage = Fixture::Records / DistinctImages;
+    Require(primed.created == Fixture::Records && fixture.memory->Arms() == primed.created + Fixture::Records / DistinctImages, "every entry, and each per-use refresh, was not armed before its resolve: " + std::to_string(fixture.memory->Arms()));
+    Require(primed.followEntries == 2u * perImage && primed.snapshotEntries == Fixture::Records - 3u * perImage && primed.oldEntries == perImage, "entries were not classified as follow, snapshot and per-use old-path entries: follow " + std::to_string(primed.followEntries) + ", snapshot " + std::to_string(primed.snapshotEntries) + ", old " + std::to_string(primed.oldEntries));
+    fixture.Dispatch(recorder, 0u);
+    Advance(recorder);
+    recorder.Sync();
+    Require(fixture.Check("late binding, primed", all) == 0u, "the primed late-binding heap did not read every texture");
+
+    const auto quiet = service.Totals();
+    const auto quietCommits = fixture.resolver->commits.load();
+    service.Serve(served, recorder);
+    const auto afterQuiet = service.Totals();
+    Require(afterQuiet.servedChecked - quiet.servedChecked == perImage && afterQuiet.oldChecked - quiet.oldChecked == perImage, "a serve with no notices checked more than the old-path entries: " + std::to_string(afterQuiet.servedChecked - quiet.servedChecked));
+    Require(fixture.resolver->commits.load() - quietCommits == perImage && afterQuiet.reproved == quiet.reproved, "a serve with no notices resolved an entry other than the per-use ones");
+
+    const auto image = 17u;
+    std::array<std::uint32_t, 4> texels{1u, 2u, 3u, 4u};
+    const auto beforeWrite = service.Totals();
+    Require(fixture.memory->TitleWrite(fixture.resolver->Surface(image) + 64u, texels), "a title write to an armed surface did not fire");
+    const auto writeCommits = fixture.resolver->commits.load();
+    service.Serve(served, recorder);
+    const auto afterWrite = service.Totals();
+    Require(afterWrite.notices[static_cast<std::size_t>(AgcDriver::PushNotice::Store)] - beforeWrite.notices[static_cast<std::size_t>(AgcDriver::PushNotice::Store)] == 1u, "the title write's notice was not drained once");
+    Require(afterWrite.reproved - beforeWrite.reproved == perImage && afterWrite.noticesDirtied - beforeWrite.noticesDirtied == perImage, "the title write did not re-prove exactly the entries over its surface: " + std::to_string(afterWrite.reproved - beforeWrite.reproved));
+    Require(fixture.resolver->commits.load() - writeCommits == 2u * perImage, "the title write re-resolved entries beyond its surface and the per-use ones");
+    Require(fixture.memory->Armed(fixture.resolver->Surface(image), TextureService::PageBytes), "a re-proved entry did not arm its surface again");
+
+    const auto moved = 18u;
+    const auto beforeMove = service.Totals();
+    fixture.resolver->reused = {moved};
+    Require(fixture.memory->TitleWrite(fixture.resolver->Surface(moved) + 64u, texels), "a title write to a surface whose re-prove views another image did not fire");
+    service.Serve(served, recorder);
+    const auto afterMove = service.Totals();
+    Require(afterMove.reproved - beforeMove.reproved == perImage, "a title write did not re-prove the entries over a surface whose re-prove views another image");
+    Require(afterMove.followEntries == beforeMove.followEntries && afterMove.snapshotEntries == beforeMove.snapshotEntries && afterMove.oldEntries == beforeMove.oldEntries, "entries replaced by a re-prove that views another image lost their late-binding class: follow " + std::to_string(afterMove.followEntries) + ", snapshot " + std::to_string(afterMove.snapshotEntries) + ", old " + std::to_string(afterMove.oldEntries));
+    service.Serve(served, recorder);
+    const auto afterMoveQuiet = service.Totals();
+    Require(afterMoveQuiet.oldChecked - afterMove.oldChecked == perImage, "entries replaced by a re-prove that views another image fell to the per-serve old path: " + std::to_string(afterMoveQuiet.oldChecked - afterMove.oldChecked) + " old-path checks in a quiet serve");
+    fixture.resolver->reused.clear();
+    Require(fixture.memory->TitleWrite(fixture.resolver->Surface(moved) + 64u, texels), "a title write to a surface re-armed by a replacing re-prove did not fire");
+    service.Serve(served, recorder);
+    Require(service.Totals().reproved - afterMoveQuiet.reproved == perImage, "entries replaced by a re-prove that views another image were not found again by a title write over their surface");
+
+    const auto failing = 22u;
+    const auto beforeFailure = service.Totals();
+    fixture.resolver->throwing = {failing};
+    Require(fixture.memory->TitleWrite(fixture.resolver->Surface(failing) + 64u, texels) && fixture.memory->TitleWrite(fixture.resolver->Surface(failing + 1u) + 64u, texels), "title writes to two armed surfaces did not fire");
+    bool failed = false;
+    try {
+        service.Serve(served, recorder);
+    } catch (const std::logic_error&) {
+        failed = true;
+    }
+    Require(failed, "a re-prove whose commit fails did not fail the serve");
+    fixture.resolver->throwing.clear();
+    service.Serve(served, recorder);
+    const auto afterRetry = service.Totals();
+    Require(afterRetry.reproved - beforeFailure.reproved == 2u * perImage + 1u, "re-proves left after a failed one were not kept for the next serve: " + std::to_string(afterRetry.reproved - beforeFailure.reproved) + " re-proves for " + std::to_string(2u * perImage) + " dirty entries and one failure");
+    service.Serve(served, recorder);
+    Require(service.Totals().reproved == afterRetry.reproved, "a serve after the retried re-proves re-proved entries again");
+
+    const auto beforeFollow = service.Totals();
+    AgcDriver::PushChannel::NoteProducerWrite(fixture.resolver->Surface(40u), fixture.resolver->Surface(40u) + TextureService::PageBytes, fixture.resolver->Owner(40u));
+    AgcDriver::PushChannel::NoteProducerWrite(fixture.resolver->Surface(41u), fixture.resolver->Surface(41u) + TextureService::PageBytes, fixture.resolver->Owner(42u));
+    AgcDriver::PushChannel::NoteProducerWrite(fixture.resolver->Surface(50u), fixture.resolver->Surface(50u) + TextureService::PageBytes, fixture.resolver->Owner(50u));
+    service.Serve(served, recorder);
+    const auto afterFollow = service.Totals();
+    Require(afterFollow.noticesFollowed - beforeFollow.noticesFollowed == perImage, "a GPU write into the image an entry views was not followed without a re-prove");
+    Require(afterFollow.reproved - beforeFollow.reproved == 2u * perImage, "a GPU write into another image, or over a snapshot entry, did not re-prove the entries over it: " + std::to_string(afterFollow.reproved - beforeFollow.reproved));
+
+    const auto beforeStray = service.Totals();
+    AgcDriver::PushChannel::Notify(fixture.resolver->Surface(DistinctImages) + 4u * AgcDriver::PushSubscription::BlockBytes, fixture.resolver->Surface(DistinctImages) + 5u * AgcDriver::PushSubscription::BlockBytes, AgcDriver::PushNotice::Store);
+    service.Serve(served, recorder);
+    const auto afterStray = service.Totals();
+    Require(afterStray.reproved == beforeStray.reproved && afterStray.noticesDirtied == beforeStray.noticesDirtied, "a notice for memory no entry holds re-proved an entry");
+
+    fixture.records[100].image = 60u;
+    fixture.write(100u, true);
+    service.Serve(served, recorder);
+    const auto evicted = fixture.Key(100u);
+    Require(service.Find(evicted).has_value(), "a rewritten record's new key was not resolved");
+
+    std::uint32_t burstImage = 120u;
+    while (fixture.resolver->Surface(burstImage) / AgcDriver::PushSubscription::BlockBytes != fixture.resolver->Surface(burstImage + 1u) / AgcDriver::PushSubscription::BlockBytes) ++burstImage;
+    const auto beforeBurst = service.Totals();
+    fixture.memory->Touch(fixture.resolver->Surface(burstImage), 16u);
+    for (std::size_t notice = 0; notice < 200000u; ++notice) AgcDriver::PushChannel::Notify(fixture.resolver->Surface(burstImage), fixture.resolver->Surface(burstImage) + 16u, AgcDriver::PushNotice::Cpu);
+    service.Serve(served, recorder);
+    const auto afterBurst = service.Totals();
+    Require(afterBurst.dirtyBlocks - beforeBurst.dirtyBlocks == 1u, "a burst of notices over one block was not coalesced into one dirty block");
+    Require(afterBurst.reproved - beforeBurst.reproved == perImage, "a burst of notices over one block did not re-prove exactly the written surface's entries once: " + std::to_string(afterBurst.reproved - beforeBurst.reproved));
+    Require((afterBurst.noticesFiltered - beforeBurst.noticesFiltered) + (afterBurst.noticesBeside - beforeBurst.noticesBeside) >= perImage, "a burst of notices over one block re-proved or skipped the unchanged entries of the neighbouring surface: " + std::to_string(afterBurst.noticesFiltered - beforeBurst.noticesFiltered));
+
+    const auto beforeStore = service.Totals();
+    AgcDriver::PushChannel::NoteProducerWrite(fixture.resolver->Surface(40u), fixture.resolver->Surface(40u) + TextureService::PageBytes, fixture.resolver->Owner(40u), AgcDriver::PushNotice::Driver);
+    service.Serve(served, recorder);
+    const auto afterStore = service.Totals();
+    Require(afterStore.reproved == beforeStore.reproved && afterStore.noticesFollowed - beforeStore.noticesFollowed == perImage, "a driver store-back of the image an entry views re-proved the entry");
+    const auto driverNotices = [](const TextureService::Counts& totals) { return totals.notices[static_cast<std::size_t>(AgcDriver::PushNotice::Driver)]; };
+    const auto deviceNotices = [](const TextureService::Counts& totals) { return totals.notices[static_cast<std::size_t>(AgcDriver::PushNotice::Device)]; };
+    Require(driverNotices(afterStore) - driverNotices(beforeStore) == 1u && deviceNotices(afterStore) == deviceNotices(beforeStore), "a driver store-back notice was not counted as a driver notice");
+    fixture.memory->Touch(fixture.resolver->Surface(40u), 16u);
+    AgcDriver::PushChannel::Notify(fixture.resolver->Surface(40u), fixture.resolver->Surface(40u) + TextureService::PageBytes, AgcDriver::PushNotice::Driver);
+    service.Serve(served, recorder);
+    Require(service.Totals().reproved - afterStore.reproved == perImage, "a driver store outside a store-back did not re-prove the entries over it");
+    const auto beforeDevice = service.Totals();
+    AgcDriver::PushChannel::NoteProducerWrite(fixture.resolver->Surface(41u), fixture.resolver->Surface(41u) + TextureService::PageBytes, nullptr);
+    service.Serve(served, recorder);
+    Require(service.Totals().reproved - beforeDevice.reproved == perImage, "a device notice without a producer over unchanged memory did not re-prove the entries over it");
+
+    fixture.Dispatch(recorder, 1u);
+    Advance(recorder);
+    recorder.Sync();
+    Require(fixture.Check("late binding, after notices", all) == 0u, "the heap read a wrong texture after notices and re-proves");
+    gpu.unlock();
+    service.NotePresent(recorder);
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        service.AfterPresentWait(recorder, 0u);
+    }
+    Require(service.Totals().unwaitedPresents == 1u, "a late-binding present was not counted as unwaited");
+    std::cout << "late binding: entries armed before their resolve, a quiet serve checks only the per-use entries, a title write re-proves only its surface, a GPU write into the viewed image is followed, a stray notice is ignored, a burst over one block is coalesced, a store-back of the viewed image is followed\n";
+}
+
+void lateBindingConvertedTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.lateBinding = true;
+    std::vector<std::byte> keyMemory(2u * TextureService::PageBytes, std::byte{0});
+    const auto keys = (reinterpret_cast<std::uint64_t>(keyMemory.data()) + TextureService::PageBytes - 1u) & ~(TextureService::PageBytes - 1u);
+    const auto image = 5u;
+    fixture.resolver->converted = {image};
+    fixture.resolver->inputs = {{image, keys}};
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration())};
+    service.Serve(served, recorder);
+    const auto perImage = Fixture::Records / DistinctImages;
+    const auto primed = service.Totals();
+    Require(primed.convertedEntries == perImage && primed.oldPerUse == 0u, "entries whose conversion is recorded at the source write were not classified as converted: " + std::to_string(primed.convertedEntries));
+    Require(fixture.memory->Armed(keys, TextureService::PageBytes), "a converted entry's input range was not armed before its resolve");
+    const auto quiet = service.Totals();
+    service.Serve(served, recorder);
+    const auto afterQuiet = service.Totals();
+    Require(afterQuiet.refreshed == quiet.refreshed && afterQuiet.reproved == quiet.reproved, "a serve with no notices re-ran the conversion of a converted entry");
+    std::array<std::uint32_t, 4> words{1u, 2u, 3u, 4u};
+    Require(fixture.memory->TitleWrite(keys + 64u, words), "a title write to a converted entry's input range did not fire");
+    service.Serve(served, recorder);
+    const auto afterInput = service.Totals();
+    Require(afterInput.reproved - afterQuiet.reproved == perImage, "a title write to a converted entry's input range did not re-run its conversion: " + std::to_string(afterInput.reproved - afterQuiet.reproved));
+    Require(fixture.memory->Armed(keys, TextureService::PageBytes), "a re-run conversion did not arm its input range again");
+    AgcDriver::PushChannel::NoteProducerWrite(fixture.resolver->Surface(image), fixture.resolver->Surface(image) + TextureService::PageBytes, fixture.resolver->Owner(image));
+    service.Serve(served, recorder);
+    const auto afterSource = service.Totals();
+    Require(afterSource.reproved - afterInput.reproved == perImage && afterSource.noticesFollowed == afterInput.noticesFollowed, "a GPU write into a converted entry's source did not re-run its conversion");
+    service.Serve(served, recorder);
+    Require(service.Totals().reproved == afterSource.reproved, "a serve after a re-run conversion ran it again");
+    fixture.Dispatch(recorder, 0u);
+    Advance(recorder);
+    recorder.Sync();
+    Require(fixture.Check("late binding, converted", [](std::uint32_t) { return true; }) == 0u, "the heap read a wrong texture through converted entries");
+    std::cout << "late binding, converted entries: armed with their inputs, not re-run by a quiet serve, re-run by a write to their input or their source\n";
+}
+
+void lateBindingOldTests(const Device& device) {
+    TextureService::Options options;
+    options.worker = false;
+    options.lateBinding = true;
+    Fixture untrapped(device);
+    constexpr std::uint32_t Converted = 5u;
+    constexpr std::uint32_t Followed = 40u;
+    untrapped.resolver->converted = {Converted};
+    untrapped.resolver->follows = {Followed};
+    Recorder second(untrapped.context, device.Timeline());
+    second.Activate();
+    untrapped.memory->armable = false;
+    TextureService old(*untrapped.table, untrapped.resolver, untrapped.memory, options);
+    std::unique_lock again(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> oldServed{old.Register(untrapped.Registration())};
+    old.Serve(oldServed, second);
+    const auto oldTotals = old.Totals();
+    Require(oldTotals.oldEntries == oldTotals.created && oldTotals.followEntries == 0u && oldTotals.snapshotEntries == 0u, "an entry whose surface could not be armed left the old per-serve check");
+    std::array<std::uint32_t, 16> words{};
+    untrapped.memory->Write(untrapped.resolver->Surface(3u), words);
+    old.Serve(oldServed, second);
+    const auto afterWrite = old.Totals();
+    Require(afterWrite.oldChecked > oldTotals.oldChecked && afterWrite.servedStale > oldTotals.servedStale, "a title write to a surface that could not be armed was not found by the next serve");
+    const auto perImage = Fixture::Records / DistinctImages;
+    Require(afterWrite.oldPerUse == perImage && afterWrite.refreshed - oldTotals.refreshed == perImage, "converted entries whose surface could not be armed were not refreshed by every serve: " + std::to_string(afterWrite.refreshed - oldTotals.refreshed));
+    const auto write = [&](std::uint32_t image, std::uint32_t producer) {
+        AgcDriver::PushChannel::NoteProducerWrite(untrapped.resolver->Surface(image), untrapped.resolver->Surface(image) + TextureService::PageBytes, untrapped.resolver->Owner(producer));
+    };
+    write(Followed, Followed);
+    write(Followed + 1u, Followed);
+    old.Serve(oldServed, second);
+    const auto afterDevice = old.Totals();
+    Require(afterDevice.reproved - afterWrite.reproved == perImage && afterDevice.noticesFollowed - afterWrite.noticesFollowed == perImage, "a GPU write into another image over a surface that could not be armed did not re-prove its entries once: " + std::to_string(afterDevice.reproved - afterWrite.reproved));
+    old.Serve(oldServed, second);
+    Require(old.Totals().reproved == afterDevice.reproved, "a serve after a followed GPU write re-proved entries whose surface could not be armed");
+    std::cout << "late binding: entries whose surface could not be armed keep the per-serve check, re-run their conversion every serve and are re-proved by a GPU write into another image\n";
+}
+
+void lateBindingHandOverTests(const Device& device) {
+    TextureService::Options options;
+    options.worker = false;
+    options.lateBinding = true;
+    auto retiredFixture = std::make_unique<Fixture>(device);
+    auto retiredRecorder = std::make_unique<Recorder>(retiredFixture->context, device.Timeline());
+    retiredRecorder->Activate();
+    auto retired = std::make_unique<TextureService>(*retiredFixture->table, retiredFixture->resolver, retiredFixture->memory, options);
+    const std::array<std::uint64_t, 1> retiredServed{retired->Register(retiredFixture->Registration(0u, 256u))};
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        retired->Serve(retiredServed, *retiredRecorder);
+    }
+    Require(retired->Subscribed(), "a late-binding service that served entries does not take the write notices");
+    const auto liveBefore = AgcDriver::PushChannel::Subscriptions();
+    {
+        TextureService second(*retiredFixture->table, retiredFixture->resolver, retiredFixture->memory, options);
+        Require(second.Subscribed() && retired->Subscribed(), "a second live late-binding service did not take the write notices alongside the first");
+        Require(AgcDriver::PushChannel::Subscriptions() == liveBefore + 1u, "a second live late-binding service did not add a push channel subscription");
+    }
+    Require(AgcDriver::PushChannel::Subscriptions() == liveBefore, "tearing down the second service left its push channel subscription");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        retired->ReleaseNotices();
+    }
+    Require(!retired->Subscribed() && AgcDriver::PushChannel::Subscriptions() == liveBefore - 1u, "releasing the notices left the service subscribed");
+    std::array<std::uint32_t, 4> texels{5u, 6u, 7u, 8u};
+    static_cast<void>(retiredFixture->memory->TitleWrite(retiredFixture->resolver->Surface(3u), texels));
+
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService current(*fixture.table, fixture.resolver, fixture.memory, options);
+    Require(current.Subscribed(), "the replacement service did not take the write notices");
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{current.Register(fixture.Registration(0u, 256u))};
+    current.Serve(served, recorder);
+    const auto quiet = current.Totals();
+    current.Serve(served, recorder);
+    Require(current.Totals().reproved == quiet.reproved, "a notice from before the hand-over re-proved an entry of the replacement service");
+    const auto beforeWrite = current.Totals();
+    Require(fixture.memory->TitleWrite(fixture.resolver->Surface(7u), texels), "a title write to an entry armed by the replacement service did not fire");
+    current.Serve(served, recorder);
+    Require(current.Totals().reproved - beforeWrite.reproved == 1u, "the replacement service did not re-prove the one entry over the written surface: " + std::to_string(current.Totals().reproved - beforeWrite.reproved));
+    gpu.unlock();
+    retired.reset();
+    Require(current.Subscribed(), "tearing down the retired service took the notices from the replacement");
+    gpu.lock();
+    const auto afterTeardown = current.Totals();
+    Require(fixture.memory->TitleWrite(fixture.resolver->Surface(9u), texels), "a title write after the retired service's teardown did not fire");
+    current.Serve(served, recorder);
+    Require(current.Totals().reproved - afterTeardown.reproved == 1u, "the replacement service stopped taking notices after the retired service's teardown");
+    gpu.unlock();
+    retiredRecorder.reset();
+    retiredFixture.reset();
+    std::cout << "late binding: a retired service hands the write notices to its replacement, and its teardown leaves the replacement's notices on\n";
+}
+
+void lateBindingLineTests(const Device& device) {
+    const auto clock = [] { return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); };
+    const auto serveTwice = [&](TextureService::Options options) {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 256u))};
+        service.Serve(served, recorder);
+        service.Serve(served, recorder);
+        const auto serves = service.Totals().lateLines;
+        const auto start = clock();
+        const auto presentLine = service.TakeLateBindingLine(start + options.lateLinePeriodNanoseconds);
+        const auto afterPresent = service.Totals().lateLines;
+        service.Serve(served, recorder);
+        const auto afterServe = service.Totals().lateLines;
+        const auto early = service.TakeLateBindingLine(start + options.lateLinePeriodNanoseconds + 1u);
+        return std::array<std::uint64_t, 5>{serves, presentLine.has_value() ? 1u : 0u, afterPresent, afterServe, early.has_value() ? 1u : 0u};
+    };
+    TextureService::Options options;
+    options.worker = false;
+    options.lateBinding = true;
+    options.lateLines = true;
+    options.lateLinePeriodNanoseconds = 0u;
+    const auto unthrottled = serveTwice(options);
+    Require(unthrottled[0] == 2u, "serves without a present did not print the late-binding line: " + std::to_string(unthrottled[0]));
+    Require(unthrottled[1] == 1u && unthrottled[2] == 3u && unthrottled[3] == 4u, "the present path or a later serve stopped printing the late-binding line");
+    options.lateLinePeriodNanoseconds = 10'000'000'000ull;
+    const auto throttled = serveTwice(options);
+    Require(throttled[0] == 0u, "serves printed the late-binding line before its period");
+    Require(throttled[1] == 1u && throttled[2] == 1u, "the present path did not print the late-binding line once its period passed");
+    Require(throttled[3] == 1u && throttled[4] == 0u, "the serve and present paths did not share the late-binding line's period");
+    options.lateLines = false;
+    options.lateLinePeriodNanoseconds = 0u;
+    Require(serveTwice(options)[0] == 0u, "serves printed the late-binding line without the stats switch");
+    std::cout << "late binding: the late-binding line prints from serves when no present comes, from the present path, and once per period across both\n";
+}
+
+void lateBindingEvictionTests(const Device& device) {
+    std::array<std::uint32_t, 4> texels{5u, 6u, 7u, 8u};
+    TextureService::Options options;
+    options.worker = false;
+    options.lateBinding = true;
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        Fixture fixture(device, 64u, 64u);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        constexpr std::uint32_t Count = 20u;
+        const std::array<std::uint64_t, 1> first{service.Register(fixture.Registration(0u, Count))};
+        const std::array<std::uint64_t, 1> second{service.Register(fixture.Registration(100u, Count))};
+        const auto batch = recorder.OpenSerial();
+        service.Serve(first, recorder);
+        service.Serve(second, recorder);
+        const auto evicted = service.Totals();
+        const auto gone = missingRecords(fixture, service, 0u, Count);
+        Require(recorder.OpenSerial() == batch && evicted.servingEvictions != 0u && gone != 0u && missingRecords(fixture, service, 100u, Count) == 0u, "the second table of a batch did not take the room of late-bound entries of the first");
+        Require(evicted.snapshotEntries == evicted.entries && evicted.oldEntries == 0u, "retired late-bound entries stayed in the binding counts: " + std::to_string(evicted.snapshotEntries) + " of " + std::to_string(evicted.entries));
+        for (std::uint32_t record = 0; record < Count; ++record) static_cast<void>(fixture.memory->TitleWrite(fixture.resolver->Surface(fixture.records[record].image) + 64u, texels));
+        service.Serve(second, recorder);
+        const auto noticed = service.Totals();
+        Require(noticed.reproved - evicted.reproved == Count - gone, "title writes over retired and kept entries re-proved " + std::to_string(noticed.reproved - evicted.reproved) + " entries, " + std::to_string(Count - gone) + " are kept");
+        recorder.Sync();
+        service.Serve(first, recorder);
+        Require(missingRecords(fixture, service, 0u, Count) == 0u, "a table whose late-bound entries were retired was not served whole again");
+        const auto again = service.Totals();
+        for (std::uint32_t record = 0; record < Count; ++record) Require(fixture.memory->TitleWrite(fixture.resolver->Surface(fixture.records[record].image) + 64u, texels), "an entry installed again after its retirement was not armed");
+        service.Serve(first, recorder);
+        Require(service.Totals().reproved - again.reproved == Count, "title writes did not re-prove every entry installed again after its retirement: " + std::to_string(service.Totals().reproved - again.reproved));
+        recorder.Sync();
+        std::cout << "late binding with a full key table: " << gone << " late-bound entries retired inside a batch, notices over them ignored, installed again and re-proved\n";
+    }
+    {
+        Fixture fixture(device, 64u, 64u, BindlessTable::DefaultRingCapacity, 6u);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        const std::array<std::uint64_t, 1> idle{service.Register(fixture.Registration(10u, 3u))};
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 2u))};
+        service.Serve(idle, recorder);
+        Advance(recorder);
+        recorder.Sync();
+        service.Serve(served, recorder);
+        Advance(recorder);
+        recorder.Sync();
+        Require(service.Totals().imageSlots == 5u, "the two tables did not fill the heap");
+        std::uint32_t named = 10u;
+        for (std::uint32_t record = 11u; record < 13u; ++record) {
+            if (fixture.Key(record) < fixture.Key(named)) named = record;
+        }
+        fixture.records[1] = fixture.records[named];
+        fixture.write(1u, true);
+        fixture.resolver->reused = {fixture.records[0].image};
+        Require(fixture.memory->TitleWrite(fixture.resolver->Surface(fixture.records[0].image) + 64u, texels), "a title write to an armed surface did not fire");
+        const auto before = service.Totals();
+        service.Serve(served, recorder);
+        const auto after = service.Totals();
+        Require(after.reproved - before.reproved == 1u && after.evicted != before.evicted, "a re-prove that views another image did not take a slot of a full heap");
+        Require(service.Find(fixture.Key(named)).has_value() && after.created == before.created, "a re-prove retired an entry that the rewritten table of the same serve names");
+        recorder.Sync();
+        std::cout << "late binding with a full heap: a re-prove takes the slot of an entry that no served table names after its rewrite\n";
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         const std::string_view mode = argc >= 2 ? argv[1] : "";
@@ -3116,6 +4098,15 @@ int main(int argc, char** argv) {
         }
         if (mode == "--driver") {
             driverTests(*device);
+            driverLateBindingTests(*device);
+            {
+                const ArmedBlocks armed;
+                neighbourNoticeTests(*device);
+                driverLateBindingTests(*device);
+            }
+            gpuConvertedSamplingTests(*device);
+            orderedRefreshTests(*device);
+            composedRefreshTests(*device);
             r128Tests(*device);
             return 0;
         }
@@ -3125,6 +4116,15 @@ int main(int argc, char** argv) {
         }
         if (mode == "--one-dimensional-array") {
             oneDimensionalArrayTests(*device);
+            return 0;
+        }
+        if (mode == "--late-binding") {
+            lateBindingTests(*device);
+            lateBindingConvertedTests(*device);
+            lateBindingOldTests(*device);
+            lateBindingHandOverTests(*device);
+            lateBindingLineTests(*device);
+            lateBindingEvictionTests(*device);
             return 0;
         }
         serviceTests(*device);

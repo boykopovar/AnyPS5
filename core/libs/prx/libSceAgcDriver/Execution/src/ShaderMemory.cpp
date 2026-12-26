@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PushChannel.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -1162,6 +1163,112 @@ bool ShaderMemory::Vouched(PendingWriteQuery pending, std::uint64_t address, std
     return GuestMemory::UnchangedSince(address, static_cast<std::size_t>(bytes), stamp.generation);
 }
 
+namespace {
+
+class TablePushWatch {
+public:
+    static TablePushWatch& Get() {
+        static TablePushWatch watch;
+        return watch;
+    }
+
+    std::uint64_t Watch(std::uint64_t address, std::uint64_t bytes) {
+        const std::lock_guard lock(mutex);
+        drain();
+        const auto end = address + bytes;
+        const bool armed = subscription.Cover(pages, address, end) == PushCoverage::Trapped;
+        static_cast<void>(subscription.HoldAndArm(pages, address, end));
+        if (subscription.Cover(pages, address, end) != PushCoverage::Trapped) return 0;
+        if (!armed) {
+            const auto first = address & ~(PushSubscription::BlockBytes - 1u);
+            const auto last = (end + PushSubscription::BlockBytes - 1u) & ~(PushSubscription::BlockBytes - 1u);
+            static_cast<void>(GuestMemory::CollectWritesUncached(first, static_cast<std::size_t>(last - first)));
+            drain();
+        }
+        return ++epoch;
+    }
+
+    bool Unchanged(std::uint64_t address, std::uint64_t bytes, std::uint64_t token) {
+        const std::lock_guard lock(mutex);
+        if (!subscription.Live()) return false;
+        drain();
+        if (token <= floor) return false;
+        const auto end = address + bytes;
+        for (auto block = address / PushSubscription::BlockBytes; block <= (end - 1u) / PushSubscription::BlockBytes; ++block) {
+            const auto found = blocks.find(block);
+            if (found == blocks.end() || found->second.epoch < token) continue;
+            const auto blockBegin = block * PushSubscription::BlockBytes;
+            for (std::uint32_t page = 0; page < PushSubscription::BlockBytes / PushSubscription::PageBytes; ++page) {
+                if ((found->second.pages & (1u << page)) == 0u) continue;
+                const auto pageBegin = blockBegin + page * PushSubscription::PageBytes;
+                if (pageBegin < end && address < pageBegin + PushSubscription::PageBytes) return false;
+            }
+        }
+        return true;
+    }
+
+private:
+    static constexpr std::size_t MaxBlocks = std::size_t{1} << 20u;
+
+    void drain() {
+        const auto layout = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+        if (layout != seenLayout) {
+            seenLayout = layout;
+            floor = epoch;
+            blocks.clear();
+        }
+        const auto dirty = [&](std::uint64_t block, std::uint16_t pages) {
+            if (blocks.size() >= MaxBlocks) {
+                floor = epoch;
+                blocks.clear();
+            }
+            auto& marked = blocks[block];
+            marked.epoch = ++epoch;
+            marked.pages |= pages;
+        };
+        for (const auto& [block, pages] : subscription.TakeDirtyPages()) dirty(block, pages);
+        for (const auto& write : subscription.TakeProducerWrites()) {
+            for (auto block = write.begin / PushSubscription::BlockBytes; block <= (write.end - 1u) / PushSubscription::BlockBytes; ++block) {
+                const auto blockBegin = block * PushSubscription::BlockBytes;
+                std::uint16_t pages = 0;
+                for (std::uint32_t page = 0; page < PushSubscription::BlockBytes / PushSubscription::PageBytes; ++page) {
+                    const auto pageBegin = blockBegin + page * PushSubscription::PageBytes;
+                    if (pageBegin < write.end && write.begin < pageBegin + PushSubscription::PageBytes) pages = static_cast<std::uint16_t>(pages | (1u << page));
+                }
+                dirty(block, pages);
+            }
+        }
+    }
+
+    std::mutex mutex;
+    PushSubscription subscription;
+    GuestPushPages pages;
+    struct Marked {
+        std::uint64_t epoch = 0;
+        std::uint16_t pages = 0;
+    };
+    std::unordered_map<std::uint64_t, Marked> blocks;
+    std::uint64_t epoch = 0;
+    std::uint64_t floor = 0;
+    std::uint64_t seenLayout = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+};
+
+}
+
+std::uint64_t ShaderMemory::pushWatch(void* context, std::uint64_t address, std::uint64_t bytes) {
+    static_cast<void>(context);
+    static const bool lateBinding = std::getenv("APS5_NO_HEAP_LATE_BINDING") == nullptr;
+    if (!lateBinding || bytes == 0u || address > std::numeric_limits<std::uint64_t>::max() - bytes) return 0;
+    return TablePushWatch::Get().Watch(address, bytes);
+}
+
+bool ShaderMemory::pushUnchanged(void* context, std::uint64_t address, std::uint64_t bytes, std::uint64_t token) {
+    if (token == 0u || bytes == 0u || address > std::numeric_limits<std::uint64_t>::max() - bytes) return false;
+    const auto* self = static_cast<const ShaderMemory*>(context);
+    if (self->pendingSpan != nullptr && self->pendingSpan(address, static_cast<std::size_t>(bytes), {}) != PendingWrite::None) return false;
+    return TablePushWatch::Get().Unchanged(address, bytes, token);
+}
+
 bool ShaderMemory::unchangedSince(void* context, std::uint64_t address, std::uint64_t bytes, const ShaderRecompiler::SrtWriteStamp& stamp) {
     return Vouched(static_cast<const ShaderMemory*>(context)->pendingSpan, address, bytes, stamp);
 }
@@ -1357,6 +1464,8 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(c
     runtime.stampWrites = &stampWrites;
     runtime.unchangedSince = &unchangedSince;
     runtime.supplyWords = &supplyWords;
+    runtime.pushWatch = &pushWatch;
+    runtime.pushUnchanged = &pushUnchanged;
     runtime.descriptorScope = &descriptorScope;
     runtime.normalizeImageView = &NormalizeImageView;
     runtime.imageViewGeneration = &imageViewGeneration;

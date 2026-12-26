@@ -30,6 +30,12 @@ LONG CALLBACK HandleWrite(EXCEPTION_POINTERS* exception) {
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
+void StoreInto(unsigned char* address, unsigned char value) {
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    *static_cast<volatile unsigned char*>(address) = value;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+}
+
 struct Region {
     HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, Bytes, nullptr);
     unsigned char* first = static_cast<unsigned char*>(Mappings::Get().Reserve(nullptr, Bytes));
@@ -48,7 +54,7 @@ struct Region {
         CloseHandle(section);
     }
     void Write(std::size_t page, unsigned char value) {
-        static_cast<volatile unsigned char*>(first)[page * Small] = value;
+        StoreInto(first + page * Small, value);
     }
     std::set<std::size_t> Collect(Collection mode, std::size_t begin = 0, std::size_t count = 16, bool clear = true, bool useAlias = false, std::size_t capacity = 32) {
         auto* base = useAlias ? alias : first;
@@ -1371,6 +1377,187 @@ void CheckArmedPrivateBlocks() {
     VirtualFree(memory, 0, MEM_RELEASE);
 }
 
+std::vector<std::pair<std::uintptr_t, std::uintptr_t>> storeNotices;
+
+struct NoticeScope {
+    explicit NoticeScope(bool armPrivate) {
+        storeNotices.clear();
+        Mappings::SetArmGate(armPrivate ? +[] { return true; } : +[] { return false; });
+        Mappings::SetWriteSink(+[](std::uintptr_t begin, std::uintptr_t end) noexcept { storeNotices.emplace_back(begin, end); });
+    }
+    ~NoticeScope() {
+        Mappings::SetWriteSink(nullptr);
+        Mappings::SetArmGate(nullptr);
+    }
+    bool Take(std::uintptr_t address) {
+        const bool covered = std::any_of(storeNotices.begin(), storeNotices.end(), [&](const auto& range) { return range.first <= address && address < range.second; });
+        storeNotices.clear();
+        return covered;
+    }
+};
+
+void CheckPrivateWriteNotices() {
+    constexpr std::size_t Block = 0x10000;
+    NoticeScope notices(true);
+    auto& mappings = Mappings::Get();
+    auto* memory = static_cast<unsigned char*>(mappings.Reserve(nullptr, 3 * Block));
+    Require(memory != nullptr, "write notice reservation failed");
+    mappings.Commit(memory, 3 * Block, PAGE_READWRITE, Block, true);
+    const auto address = reinterpret_cast<std::uintptr_t>(memory);
+    StoreInto(memory + 2 * Small, 9);
+    Require(!mappings.NoticesArmed(address, Small), "memory that was never armed reported armed notices");
+    Require(mappings.ArmNotices(address + Small, Small) && mappings.ArmNotices(address, Block + Small), "a writable private range was not armed for write notices");
+    Require(mappings.NoticesArmed(address, 2 * Block) && !mappings.NoticesArmed(address, 3 * Block), "armed notices do not cover exactly the armed blocks");
+    Require(RegionAt(memory).Protect == PAGE_READONLY && RegionAt(memory + 2 * Block).Protect == PAGE_READWRITE, "arming write notices protected the wrong blocks");
+    std::uint32_t protection = 0;
+    Require(mappings.Protection(address, &protection) && protection == PAGE_READWRITE, "a block armed for write notices did not report the guest's protection");
+    std::array<void*, 64> written{};
+    std::size_t count = written.size();
+    Require(mappings.Collect(address, Block, written.data(), &count, true) && count == 1 && written[0] == memory + 2 * Small, "a store made before arming was not collected afterwards");
+    for (int round = 0; round < 8; ++round) {
+        Require(mappings.ArmNotices(address, Block), "a block was not armed again after a store");
+        storeNotices.clear();
+        const auto before = faults.load();
+        StoreInto(memory + 5 * Small + 8, static_cast<unsigned char>(round + 1));
+        StoreInto(memory + 6 * Small, 1);
+        Require(faults.load() == before + 1 && memory[5 * Small + 8] == round + 1, "a store into an armed block did not fault exactly once and land");
+        Require(storeNotices.size() == 1 && notices.Take(address + 5 * Small), "a store into an armed block did not give exactly one notice");
+        Require(!mappings.NoticesArmed(address, Small) && mappings.NoticesArmed(address + Block, Small), "a store opened the wrong block");
+        protection = 0;
+        Require(mappings.Protection(address, &protection) && protection == PAGE_READWRITE, "a block a store opened did not report the guest's protection");
+        count = written.size();
+        Require(mappings.Collect(address, Block, written.data(), &count, true) && count == 2, "a store that opened an armed block was not collected");
+    }
+    Require(mappings.ArmNotices(address, Block), "a block was not armed for the host write check");
+    Require(mappings.BeginHostWrite(address, Small), "a host write over an armed block was refused");
+    Require(notices.Take(address) && RegionAt(memory).Protect == PAGE_READWRITE, "a host write did not give a notice and open the block");
+    Require(!mappings.ArmNotices(address, Small) && RegionAt(memory).Protect == PAGE_READWRITE, "a block was armed during a host write");
+    mappings.EndHostWrite(address, Small);
+    Require(mappings.ArmNotices(address, Small), "a block was not armed after its host write ended");
+    storeNotices.clear();
+    mappings.OpenNotices(address, address + Small);
+    Require(notices.Take(address) && RegionAt(memory).Protect == PAGE_READWRITE, "opening the notices of a block did not give a notice and make it writable");
+    Require(mappings.ArmNotices(address, Small), "a block was not armed for the protection check");
+    storeNotices.clear();
+    mappings.SetProtection(address, Block, PAGE_READWRITE);
+    Require(notices.Take(address) && !mappings.NoticesArmed(address, Small), "a protection change over an armed block gave no notice");
+    DWORD previous = 0;
+    Require(VirtualProtect(memory, Block, PAGE_READWRITE, &previous) != 0, "cannot restore the protection of an armed block");
+    Require(mappings.ArmNotices(address, Small), "a block was not armed for the recommit check");
+    storeNotices.clear();
+    mappings.Commit(memory, Block, PAGE_READWRITE, Block, true);
+    Require(notices.Take(address) && RegionAt(memory).Protect == PAGE_READWRITE, "committing over an armed block gave no notice or left it read-only");
+    Require(mappings.ArmNotices(address, Small), "a block was not armed for the unmap check");
+    storeNotices.clear();
+    mappings.Reset(memory, 3 * Block);
+    Require(notices.Take(address) && !mappings.NoticesArmed(address, Small), "unmapping an armed block gave no notice");
+    Require(!mappings.ArmNotices(address, Small), "unmapped memory was armed");
+    VirtualFree(memory, 0, MEM_RELEASE);
+}
+
+void CheckArmingForgetsWrittenZeroPages() {
+    NoticeScope notices(true);
+    auto& mappings = Mappings::Get();
+    auto* memory = static_cast<unsigned char*>(mappings.Reserve(nullptr, Bytes));
+    Require(memory != nullptr, "known zero arming reservation failed");
+    mappings.Commit(memory, Bytes, PAGE_READWRITE, Bytes, true);
+    const auto address = reinterpret_cast<std::uintptr_t>(memory);
+    static_cast<volatile unsigned char*>(memory)[3 * Small] = 1;
+    Require(mappings.ArmNotices(address, Bytes), "a fresh private block was not armed for write notices");
+    Require(KnownZeroPages(memory, Bytes) == PagesBelow(Bytes / Small, {3}), "a page written before its block was armed stayed known zero");
+    static_cast<volatile unsigned char*>(memory)[5 * Small] = 1;
+    Require(KnownZeroPages(memory, Bytes) == PagesBelow(Bytes / Small, {3, 5}), "a page written after its block was armed stayed known zero");
+    std::array<void*, 32> written{};
+    std::size_t count = written.size();
+    Require(mappings.Collect(address, Bytes, written.data(), &count, true) && count == 2, "arming a block over known zero pages lost a written page");
+    mappings.Reset(memory, Bytes);
+    VirtualFree(memory, 0, MEM_RELEASE);
+}
+
+void CheckPrivateWriteNoticesNeedTheGate() {
+    NoticeScope notices(false);
+    auto& mappings = Mappings::Get();
+    auto* memory = static_cast<unsigned char*>(mappings.Reserve(nullptr, Bytes));
+    Require(memory != nullptr, "ungated write notice reservation failed");
+    mappings.Commit(memory, Bytes, PAGE_READWRITE, Bytes, true);
+    const auto address = reinterpret_cast<std::uintptr_t>(memory);
+    Require(!mappings.ArmNotices(address, Small) && !mappings.NoticesArmed(address, Small) && RegionAt(memory).Protect == PAGE_READWRITE, "private memory was armed while private block arming is off");
+    mappings.Reset(memory, Bytes);
+    VirtualFree(memory, 0, MEM_RELEASE);
+}
+
+void CheckSharedWriteNotices() {
+    NoticeScope notices(false);
+    auto& mappings = Mappings::Get();
+    Region region;
+    const auto first = reinterpret_cast<std::uintptr_t>(region.first);
+    const auto alias = reinterpret_cast<std::uintptr_t>(region.alias);
+    const auto arm = [&](std::uintptr_t address, std::size_t bytes) {
+        static_cast<void>(region.Collect(Collection::All));
+        return mappings.ArmNotices(address, bytes);
+    };
+    Require(!mappings.ArmNotices(first + Small, 2 * Small) && region.Protection(1) == PAGE_READWRITE && region.Protection(1, true) == PAGE_READWRITE, "a shared page no collect had armed was armed for write notices");
+    Require(arm(first + Small, 2 * Small), "a shared range was not armed for write notices after a collect");
+    Require(mappings.NoticesArmed(first + Small, 2 * Small) && !mappings.NoticesArmed(first, Small), "shared notices do not cover exactly the armed pages");
+    Require(region.Protection(1) == PAGE_READONLY && region.Protection(1, true) == PAGE_READONLY, "a noticed shared range is writable through an alias");
+    storeNotices.clear();
+    region.Write(0, 4);
+    Require(storeNotices.empty(), "a store into a shared page without notices gave one");
+    storeNotices.clear();
+    StoreInto(region.alias + Small, 3);
+    Require(region.first[Small] == 3, "a store through an alias was lost");
+    Require(std::any_of(storeNotices.begin(), storeNotices.end(), [&](const auto& range) { return range.first <= first + Small && first + Small < range.second; }) && notices.Take(alias + Small), "a store through an alias did not give a notice at every alias");
+    Require(!mappings.NoticesArmed(first + Small, Small) && mappings.NoticesArmed(first + 2 * Small, Small), "a store opened the notices of the wrong shared page");
+    Require(!mappings.ArmNotices(first + Small, Small), "a shared page a store had opened was armed again before the next collect");
+    Require(arm(first, Small), "a shared page was not armed for the collect check");
+    static_cast<void>(region.Collect(Collection::All));
+    storeNotices.clear();
+    region.Write(0, 5);
+    Require(notices.Take(first), "a store after a collect gave no notice for an armed shared page");
+    Require(arm(first, Small), "a shared page was not armed for the host write check");
+    storeNotices.clear();
+    Require(mappings.BeginHostWrite(first, Small), "a host write over an armed shared page was refused");
+    Require(notices.Take(first) && !mappings.ArmNotices(first, Small), "a host write over a shared page gave no notice or did not refuse arming");
+    mappings.EndHostWrite(first, Small);
+    Require(arm(first, 2 * Small), "a shared page was not armed for the import check");
+    storeNotices.clear();
+    Require(mappings.BeginHostWrite(first, Small, false), "a host import over an armed shared page was refused");
+    Require(notices.Take(first + Small) && !mappings.NoticesArmed(first + Small, Small) && !mappings.ArmNotices(first, Small), "a host import over a shared page gave no notice for the whole page or did not refuse arming");
+    mappings.EndHostWrite(first, Small, false);
+    Require(arm(first, Small), "a shared page was not armed for the pin check");
+    storeNotices.clear();
+    mappings.Pin(first, Small);
+    Require(notices.Take(first) && !mappings.ArmNotices(first, Small), "pinning a shared page gave no notice or did not refuse arming");
+    mappings.Unpin(first, Small);
+    Require(arm(first, Small), "a shared page was not armed for the unmap check");
+    storeNotices.clear();
+    mappings.Reset(region.alias, Bytes);
+    Require(notices.Take(alias), "unmapping an alias of an armed shared page gave no notice");
+}
+
+void CheckResidentWriteNotices() {
+    constexpr std::size_t Large = 0x40000;
+    NoticeScope notices(true);
+    auto& mappings = Mappings::Get();
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, Large, nullptr);
+    auto* resident = static_cast<unsigned char*>(mappings.Reserve(nullptr, Large));
+    Require(section && resident, "cannot allocate resident write notice memory");
+    mappings.Map(resident, Large, section, 0, PAGE_READWRITE, true, true);
+    const auto address = reinterpret_cast<std::uintptr_t>(resident);
+    Require(mappings.ArmNotices(address + Bytes, Small) && RegionAt(resident + Bytes).Protect == PAGE_READONLY && RegionAt(resident).Protect == PAGE_READWRITE, "a resident block was not armed for write notices");
+    storeNotices.clear();
+    StoreInto(resident + Bytes + 3 * Small, 4);
+    Require(resident[Bytes + 3 * Small] == 4 && notices.Take(address + Bytes + 3 * Small), "a store into an armed resident block was lost or gave no notice");
+    std::array<void*, 64> written{};
+    std::size_t count = written.size();
+    Require(mappings.Collect(address, Large, written.data(), &count, true), "a resident run with write notices was not collectable");
+    Require(std::find(written.begin(), written.begin() + static_cast<std::ptrdiff_t>(count), resident + Bytes + 3 * Small) != written.begin() + static_cast<std::ptrdiff_t>(count), "a store that opened an armed resident block was not collected");
+    mappings.Reset(resident, Large);
+    mappings.ForgetSection(section);
+    VirtualFree(resident, 0, MEM_RELEASE);
+    CloseHandle(section);
+}
+
 std::atomic<unsigned char*> armRaceTarget{nullptr};
 std::thread armRaceWriter;
 
@@ -1704,6 +1891,11 @@ int main(int argc, char** argv) {
         CheckKnownZeroShared();
         CheckKnownZeroFirstReads();
         CheckArmedPrivateBlocks();
+        CheckPrivateWriteNotices();
+        CheckArmingForgetsWrittenZeroPages();
+        CheckPrivateWriteNoticesNeedTheGate();
+        CheckSharedWriteNotices();
+        CheckResidentWriteNotices();
         CheckStoreWhileArming();
         CheckSmallBufferOverArmedFaults();
         CheckArmedResidentRun();

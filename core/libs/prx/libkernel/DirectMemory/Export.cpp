@@ -623,7 +623,9 @@ static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info
  if (VirtualQuery(addr, &host, sizeof(host)) == 0 || host.State != MEM_COMMIT) return SCE_KERNEL_ERROR_EACCES;
  info->start = reinterpret_cast<uintptr_t>(host.BaseAddress);
  info->end = info->start + host.RegionSize;
- const bool writable = (host.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) != 0;
+ std::uint32_t logical = 0;
+ const bool held = host.Protect == PAGE_READONLY && GuestArena::GuestArenaProtection_nid_postfix(address, &logical) && logical == PAGE_READWRITE;
+ const bool writable = held || (host.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) != 0;
  const bool executable = (host.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
  #elif defined(__APPLE__)
  mach_vm_address_t region = address;
@@ -649,6 +651,7 @@ static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info
  const bool writable = watched >= 0 ? (watched & PROT_WRITE) != 0 : (host.protection & VM_PROT_WRITE) != 0;
  const bool executable = (host.protection & VM_PROT_EXECUTE) != 0;
  #else
+ auto opens = GuestWriteWatch::GuestWriteWatchWriteOpens_nid_no_patch();
  std::ifstream maps("/proc/self/maps");
  std::string line;
  bool found = false, writable = false, executable = false;
@@ -661,7 +664,17 @@ static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info
   if (perms.size() < 3 || perms[0] != 'r') return SCE_KERNEL_ERROR_EACCES;
   info->start = begin;
   info->end = end;
-  writable = perms[1] == 'w';
+  std::uintptr_t noticedEnd = end;
+  const bool noticed = perms[1] != 'w' && GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(address, end, &noticedEnd) == (PROT_READ | PROT_WRITE);
+  if (noticed) info->end = noticedEnd;
+  writable = perms[1] == 'w' || noticed;
+  const auto seen = GuestWriteWatch::GuestWriteWatchWriteOpens_nid_no_patch();
+  if (!writable && seen != opens) {
+   opens = seen;
+   maps.clear();
+   maps.seekg(0);
+   continue;
+  }
   executable = perms[2] == 'x';
   found = true;
   break;

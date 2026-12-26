@@ -529,6 +529,7 @@ struct TableCounters {
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(NarrowSkip::Count)> narrowSkips{};
     std::atomic<std::uint64_t> narrowPositions{0};
     std::atomic<std::uint64_t> selected{0};
+    std::atomic<std::uint64_t> reusedPushed{0};
     std::atomic<std::uint64_t> reusedUnwritten{0};
     std::atomic<std::uint64_t> reusedCompared{0};
     std::atomic<std::uint64_t> layoutOnly{0};
@@ -543,6 +544,7 @@ TableCounters& tableCounters() {
 }
 
 struct TableReuseTotals {
+    std::atomic<std::uint64_t> pushed{0};
     std::atomic<std::uint64_t> unwritten{0};
     std::atomic<std::uint64_t> compared{0};
     std::atomic<std::uint64_t> wordsRead{0};
@@ -588,9 +590,9 @@ void reportTables() {
         skips += " " + std::string(NarrowSkipNames[reason]) + "=" + std::to_string(count);
         if (reason == static_cast<std::size_t>(NarrowSkip::KeyScan)) skips += " (up to " + std::to_string(counters.narrowPositions.exchange(0, std::memory_order_relaxed)) + " positions, APS5_IMAGE_TABLE_KEY_SCAN " + (TableKeyScanFixed() ? std::to_string(*TableKeyScanFixed()) : std::string("unset")) + ")";
     }
-    ShaderRecompiler::ProfileLine("[image-table] (10 s): %llu snapshots, %llu tables, %llu keys, %llu selected records, structural poison:%s, narrowing %llu applied / %llu skipped%s%s, reused %llu unwritten / %llu compared, %llu layout-only bindless columns (%llu reused), %.1f ms\n",
+    ShaderRecompiler::ProfileLine("[image-table] (10 s): %llu snapshots, %llu tables, %llu keys, %llu selected records, structural poison:%s, narrowing %llu applied / %llu skipped%s%s, reused %llu pushed / %llu unwritten / %llu compared, %llu layout-only bindless columns (%llu reused), %.1f ms\n",
         static_cast<unsigned long long>(snapshots), static_cast<unsigned long long>(counters.tables.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.keys.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.selected.exchange(0, std::memory_order_relaxed)), poison.empty() ? " none" : poison.c_str(),
-        static_cast<unsigned long long>(counters.narrowed.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.narrowSkipped.exchange(0, std::memory_order_relaxed)), skips.empty() ? "" : ":", skips.c_str(), static_cast<unsigned long long>(counters.reusedUnwritten.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.reusedCompared.exchange(0, std::memory_order_relaxed)),
+        static_cast<unsigned long long>(counters.narrowed.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.narrowSkipped.exchange(0, std::memory_order_relaxed)), skips.empty() ? "" : ":", skips.c_str(), static_cast<unsigned long long>(counters.reusedPushed.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.reusedUnwritten.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.reusedCompared.exchange(0, std::memory_order_relaxed)),
         static_cast<unsigned long long>(counters.layoutOnly.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.layoutReused.exchange(0, std::memory_order_relaxed)), static_cast<double>(counters.nanoseconds.exchange(0, std::memory_order_relaxed)) / 1e6);
 }
 
@@ -674,6 +676,7 @@ struct ColumnMemo {
     ColumnContents contents;
     std::uint64_t low = 0;
     std::uint64_t high = 0;
+    std::uint64_t pushToken = 0;
 
     std::size_t Footprint() const {
         return read->words.size() + read->runs.size() * 3u + contents.codes.size() + contents.words.size() * 9u + contents.readRanges.size() * 4u;
@@ -1472,8 +1475,9 @@ private:
         if (memoized && Reuse(key, column, records, true)) return;
         unread();
         auto walk = WalkColumn(column, records, nullptr);
+        const auto pushToken = memoized ? PushWatch(walk.runs) : 0u;
         std::vector<std::uint32_t> read;
-        if (!comparedWords.empty() && walk.runs == comparedRuns) {
+        if (pushToken == 0u && !comparedWords.empty() && walk.runs == comparedRuns) {
             read = std::move(comparedWords);
         } else {
             read.resize(walk.total);
@@ -1484,7 +1488,7 @@ private:
         if (ranged) tables.ranges.emplace_back(walk.low, walk.high - walk.low);
         MergeReadRanges(records);
         Seal(records);
-        if (memoized) Remember(key, records, std::move(walk.runs), std::move(read), ranged ? walk.low : 0u, ranged ? walk.high : 0u);
+        if (memoized) Remember(key, records, std::move(walk.runs), std::move(read), ranged ? walk.low : 0u, ranged ? walk.high : 0u, pushToken);
     }
 
     static constexpr auto Untaken = std::numeric_limits<std::uint32_t>::max();
@@ -1730,6 +1734,25 @@ private:
         return found->second;
     }
 
+    bool Pushed(const ColumnMemo& memo) const {
+        if (runtime.pushUnchanged == nullptr || memo.pushToken == 0u || memo.read->low >= memo.read->high) return false;
+        if (!runtime.pushUnchanged(runtime.userContext, memo.read->low, memo.read->high - memo.read->low, memo.pushToken)) return false;
+        return runtime.supplyWords == nullptr || runtime.supplyWords(runtime.userContext, memo.read);
+    }
+
+    std::uint64_t PushWatch(const std::vector<std::pair<std::uint64_t, std::uint32_t>>& runs) const {
+        if (!runtime.bindlessImages || runtime.pushWatch == nullptr || runtime.pushUnchanged == nullptr || runs.empty()) return 0;
+        std::uint64_t first = std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t past = 0;
+        for (const auto& [address, count] : runs) {
+            const auto bytes = static_cast<std::uint64_t>(count) * sizeof(std::uint32_t);
+            if (count == 0u || address > std::numeric_limits<std::uint64_t>::max() - bytes) return 0;
+            first = std::min(first, address);
+            past = std::max(past, address + bytes);
+        }
+        return first < past ? runtime.pushWatch(runtime.userContext, first, past - first) : 0u;
+    }
+
     bool Unwritten(const ColumnMemo& memo) const {
         if (runtime.unchangedSince == nullptr || runtime.supplyWords == nullptr || memo.read->low >= memo.read->high) return false;
         const auto vouched = LoadStamp(*memo.read);
@@ -1769,7 +1792,10 @@ private:
         if (found == memos.end()) return false;
         auto& counters = tableCounters();
         auto& totals = tableReuseTotals();
-        if (!compare && Unwritten(*found)) {
+        if (Pushed(*found)) {
+            counters.reusedPushed.fetch_add(1, std::memory_order_relaxed);
+            totals.pushed.fetch_add(1, std::memory_order_relaxed);
+        } else if (!compare && Unwritten(*found)) {
             counters.reusedUnwritten.fetch_add(1, std::memory_order_relaxed);
             totals.unwritten.fetch_add(1, std::memory_order_relaxed);
         } else if (compare && Compared(column, records, *found)) {
@@ -1784,7 +1810,7 @@ private:
         return true;
     }
 
-    void Remember(const ColumnKey& key, const ColumnRecords& records, std::vector<std::pair<std::uint64_t, std::uint32_t>>&& runs, std::vector<std::uint32_t>&& words, std::uint64_t low, std::uint64_t high) {
+    void Remember(const ColumnKey& key, const ColumnRecords& records, std::vector<std::pair<std::uint64_t, std::uint32_t>>&& runs, std::vector<std::uint32_t>&& words, std::uint64_t low, std::uint64_t high, std::uint64_t pushToken) {
         if (records.contents.poisoned != records.contents.carried) return;
         auto& memos = ColumnMemos();
         auto found = std::find_if(memos.begin(), memos.end(), [&](const ColumnMemo& entry) { return entry.key == key; });
@@ -1808,6 +1834,7 @@ private:
         memo.contents = records.contents;
         memo.low = low;
         memo.high = high;
+        memo.pushToken = memo.read->ordered ? pushToken : 0u;
         if (memo.Footprint() > ColumnMemoWords) {
             memos.erase(found);
             return;
@@ -4441,7 +4468,7 @@ std::uint64_t ResourceMaterializer::SpecializationNanoseconds() {
 
 ImageTableReuseCounts ResourceMaterializer::TableReuse() {
     auto& totals = tableReuseTotals();
-    return {totals.unwritten.load(std::memory_order_relaxed), totals.compared.load(std::memory_order_relaxed), totals.wordsRead.load(std::memory_order_relaxed), totals.shared.load(std::memory_order_relaxed), totals.columns.load(std::memory_order_relaxed), totals.resolutions.load(std::memory_order_relaxed), totals.resolutionsShared.load(std::memory_order_relaxed), totals.resolutionCalls.load(std::memory_order_relaxed), totals.layoutShared.load(std::memory_order_relaxed), totals.decodes.load(std::memory_order_relaxed), totals.decodesShared.load(std::memory_order_relaxed), totals.columnHits.load(std::memory_order_relaxed), totals.columnInsertions.load(std::memory_order_relaxed)};
+    return {totals.unwritten.load(std::memory_order_relaxed), totals.compared.load(std::memory_order_relaxed), totals.wordsRead.load(std::memory_order_relaxed), totals.shared.load(std::memory_order_relaxed), totals.columns.load(std::memory_order_relaxed), totals.resolutions.load(std::memory_order_relaxed), totals.resolutionsShared.load(std::memory_order_relaxed), totals.resolutionCalls.load(std::memory_order_relaxed), totals.layoutShared.load(std::memory_order_relaxed), totals.decodes.load(std::memory_order_relaxed), totals.decodesShared.load(std::memory_order_relaxed), totals.columnHits.load(std::memory_order_relaxed), totals.columnInsertions.load(std::memory_order_relaxed), totals.pushed.load(std::memory_order_relaxed)};
 }
 
 std::uint64_t ResourceMaterializer::EvaluateNanoseconds() {

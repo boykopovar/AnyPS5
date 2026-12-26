@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PushChannel.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -69,10 +70,20 @@ constexpr std::uint64_t ReadBefore = 4096;
 constexpr std::size_t ReadBytes = 7u * 1024u;
 alignas(256) std::array<std::byte, PlaneTexels * 4u> Colors{};
 
-void* AllocateBlocks(std::size_t bytes, bool watched) {
+void* AllocateBlocks(std::size_t bytes, bool watched, bool shared = false) {
 #ifdef _WIN32
     void* block = nullptr;
-    if (watched) {
+    if (watched && shared) {
+        block = GuestArena::GuestArenaAllocate_nid_postfix(bytes, Block);
+        Require(block != nullptr, "cannot reserve the shared depth plane blocks");
+        const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, static_cast<DWORD>(bytes), nullptr);
+        Require(section != nullptr, "cannot create the shared depth plane section");
+        GuestArena::GuestArenaMap_nid_postfix(block, bytes, section, 0, PAGE_READWRITE);
+        void* twin = GuestArena::GuestArenaAllocate_nid_postfix(bytes, Block);
+        Require(twin != nullptr, "cannot reserve the second view of the shared depth plane");
+        GuestArena::GuestArenaMap_nid_postfix(twin, bytes, section, 0, PAGE_READWRITE);
+        CloseHandle(section);
+    } else if (watched) {
         block = GuestArena::GuestArenaAllocate_nid_postfix(bytes, Block);
         if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, bytes, PAGE_READWRITE, bytes);
     } else {
@@ -196,7 +207,8 @@ int main(int argc, char** argv) {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         Require(AgcDriver::Graphics::DepthSliceBytes(PlaneExtent, 4u) == PlaneBytes, "the 384x200 depth plane is not six 64 KiB tiles");
-        auto* blocks = static_cast<std::byte*>(AllocateBlocks(Block + PlaneBytes, true));
+        const bool sharedPlane = argc == 2 && std::string_view(argv[1]) == "--deferred-store-redraw-shared";
+        auto* blocks = static_cast<std::byte*>(AllocateBlocks(Block + PlaneBytes, true, sharedPlane));
         auto* plane = reinterpret_cast<float*>(blocks + Block);
         const auto base = reinterpret_cast<std::uintptr_t>(plane);
         const auto shaders = Compile(*device);
@@ -286,6 +298,34 @@ int main(int argc, char** argv) {
             RequireUnit(plane, 0, 0.5f, UnitTexels, "the untouched unit retains its GPU depth results");
             Require(std::memcmp(table, descriptor.data(), sizeof(descriptor)) == 0, "storing an untouched depth unit changed the CPU descriptors");
             std::puts(partialWatch ? "depth plane CPU descriptors with partial write watch tests passed" : "depth plane CPU descriptors after memoized collect tests passed");
+            return 0;
+        }
+
+        if (argc == 2 && (std::string_view(argv[1]) == "--deferred-store-redraw" || sharedPlane)) {
+            if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(base, PlaneBytes)) return VulkanTestSkipped;
+            const auto requirePlane = [&](float value, const std::string& what) {
+                for (std::size_t unit = 0; unit < Units; ++unit) RequireUnit(plane, unit, value, Texels(unit), what);
+            };
+            Fill(plane, 1.0f);
+            Require(draw(depth, writeHalf) == PlaneTexels, "the first depth draw did not cover the plane");
+            Require(!AgcDriver::Graphics::FlushDepthPlanes(base, PlaneBytes).empty(), "the first depth draw was not stored");
+            device->WaitIdle();
+            requirePlane(0.5f, "the first store");
+            const DrawOptions second{.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.75f, .maxDepth = 0.75f};
+            Require(draw(depth, second) == PlaneTexels, "the second depth draw did not cover the plane");
+            Require(!AgcDriver::Graphics::StoreDepthPlanes(base, PlaneBytes).empty(), "storing the drawn plane into its mirror stored nothing");
+            device->WaitIdle();
+            requirePlane(0.5f, "a store into the mirror");
+            Require(AgcDriver::Graphics::StorageTexture::FindPending(base, PlaneBytes) != nullptr, "the mirror holding the stored plane is not pending");
+            Require(AgcDriver::Graphics::StorageTexture::FlushPending(base, PlaneBytes, nullptr, "deferred depth store test"), "the mirror's results were not stored back");
+            device->WaitIdle();
+            requirePlane(0.75f, "the mirror's store-back");
+            const DrawOptions redraw{.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.25f, .maxDepth = 0.25f};
+            Require(draw(depth, redraw) == PlaneTexels, "the redraw did not cover the plane");
+            Require(!AgcDriver::Graphics::FlushDepthPlanes(base, PlaneBytes).empty(), "the redrawn plane was not stored");
+            device->WaitIdle();
+            requirePlane(0.25f, "a redraw after the mirror's own store-back");
+            std::puts(sharedPlane ? "depth plane deferred store over a shared view with a redraw after the mirror's store-back tests passed" : "depth plane deferred store with a redraw after the mirror's store-back tests passed");
             return 0;
         }
 
@@ -628,6 +668,10 @@ int main(int argc, char** argv) {
         const auto uploads = AgcDriver::Graphics::DepthUploadCount();
         Require(!uploadImage || uploads > 0, "no depth plane load went through the upload image with it forced");
         std::printf("depth plane partial store tests passed (%s, %llu shader passes, %llu direct depth copies, %llu upload image loads)\n", forcedOff ? "buffer path" : passesOff ? "image copies" : "default path", static_cast<unsigned long long>(passes), static_cast<unsigned long long>(direct), static_cast<unsigned long long>(uploads));
+        if (argc == 1 && std::getenv("APS5_BINDLESS_IMAGES") == nullptr) {
+            Require(!AgcDriver::PushChannel::Live(), "depth plane stores with the heap off subscribed to the push channel");
+            std::puts("depth plane stores with the heap off: nothing subscribed to the push channel");
+        }
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -798,6 +798,7 @@ void discardTests(const Device& device) {
         }
         Recorder::FailNextSubmitsForTest(0u);
         Require(failed, "the injected submit failure did not fail the batch");
+        Require(table.Totals().pendingRings == 0u, "a discarded batch left its miss ring recorded as pending");
     }
     table.Publish(recorder);
     fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *result, 0x778u), Groups);

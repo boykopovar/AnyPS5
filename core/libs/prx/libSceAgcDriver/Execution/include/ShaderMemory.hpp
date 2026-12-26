@@ -154,6 +154,8 @@ private:
     static ShaderRecompiler::SrtWriteStamp stampWrites(void* context, std::uint64_t address, std::uint64_t bytes);
     static bool unchangedSince(void* context, std::uint64_t address, std::uint64_t bytes, const ShaderRecompiler::SrtWriteStamp& stamp);
     static bool supplyWords(void* context, const std::shared_ptr<const ShaderRecompiler::SrtGuestWords>& words);
+    static std::uint64_t pushWatch(void* context, std::uint64_t address, std::uint64_t bytes);
+    static bool pushUnchanged(void* context, std::uint64_t address, std::uint64_t bytes, std::uint64_t token);
     bool invalidateRawPages();
     bool pagesCurrent();
     static bool snapshotCurrent(void* context, std::span<const ShaderRecompiler::RegisteredImageView> views);

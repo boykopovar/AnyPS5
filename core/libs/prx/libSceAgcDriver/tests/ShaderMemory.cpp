@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PushChannel.hpp"
 #include "prx/libSceAgcDriver/tests/MeshGeometryFixture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
@@ -9102,6 +9103,93 @@ void verifySplitWaterfallImageTable() {
     }
 }
 
+void verifyBindlessTablePushReuse() {
+    using namespace ShaderRecompiler;
+    static TableTexture textures[2];
+    alignas(4096) static TableGuest guest;
+#ifdef _WIN32
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(+[] { return true; });
+#endif
+    const std::span heap(reinterpret_cast<std::array<std::uint32_t, 8>*>(AllocateWatchedTable(65536u)), 2048u);
+    std::fill(heap.begin(), heap.end(), std::array<std::uint32_t, 8>{});
+    heap[0] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    heap[1] = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+    heap[2] = heap[1];
+    heap[3] = heap[0];
+    FillTableSrt(guest, heap.data(), 32u, 4u);
+    const auto userData = TableUserData(guest);
+    auto request = TableRequest(TableWholeCode, userData);
+    request.target.bindlessImages = true;
+    const auto capture = [&] {
+        const auto before = ResourceMaterializer::TableReuse();
+        AgcDriver::ShaderMemory memory({});
+        static_cast<void>(memory.Capture(request));
+        return ResourceMaterializer::TableReuse().pushed - before.pushed;
+    };
+    static_cast<void>(capture());
+    const auto heapAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(heap.data()));
+    AgcDriver::GuestPushPages pages;
+    const bool trapped = pages.Armed(heapAddress, 4u * sizeof(heap[0]));
+#ifdef _WIN32
+    require(trapped, "bindless table push reuse: a heap table in the guest arena was not trapped with private block arming on");
+#endif
+    const auto quiet = capture();
+    if (!trapped) {
+        require(quiet == 0u, "bindless table push reuse: a heap table whose pages are not trapped was reused through the push channel");
+        return;
+    }
+    require(quiet != 0u, "bindless table push reuse: a second capture of an unchanged heap table was not reused through the push channel");
+    heap[2] = heap[0];
+    const auto written = capture();
+    require(written < quiet, "bindless table push reuse: a capture after a title write to the heap table was reused through the push channel");
+    require(capture() == quiet, "bindless table push reuse: the heap table re-read after a title write was not reused through the push channel again");
+#ifdef _WIN32
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
+#endif
+}
+
+void verifyHeapOffTableNotices() {
+    using namespace ShaderRecompiler;
+    static TableTexture textures[2];
+    alignas(4096) static TableGuest guest;
+#ifdef _WIN32
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(+[] { return true; });
+#endif
+    const std::span table(reinterpret_cast<std::array<std::uint32_t, 8>*>(AllocateWatchedTable(65536u)), 2048u);
+    std::fill(table.begin(), table.end(), std::array<std::uint32_t, 8>{});
+    table[0] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    table[1] = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+    table[2] = table[1];
+    table[3] = table[0];
+    FillTableSrt(guest, table.data(), 32u, 4u);
+    const auto userData = TableUserData(guest);
+    auto request = TableRequest(TableWholeCode, userData);
+    const auto capture = [&] {
+        AgcDriver::ShaderMemory memory({});
+        static_cast<void>(memory.Capture(request));
+    };
+    const auto before = ResourceMaterializer::TableReuse();
+    capture();
+    const auto first = ResourceMaterializer::TableReuse();
+    capture();
+    const auto second = ResourceMaterializer::TableReuse();
+    require(second.pushed == before.pushed, "heap-off table notices: an image table was reused through the push channel");
+    require(second.unwritten + second.compared != first.unwritten + first.compared, "heap-off table notices: a second capture did not reuse the image table snapshot");
+    require(!AgcDriver::PushChannel::Live(), "heap-off table notices: a capture that reads an image table subscribed to the push channel");
+    require(GuestArena::GuestArenaWriteNoticePages_nid_no_patch() == 0u, "heap-off table notices: a capture that reads an image table armed pages for write notices");
+    table[2] = table[0];
+    request.target.bindlessImages = true;
+    capture();
+    AgcDriver::GuestPushPages pages;
+    const bool trapped = pages.Armed(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(table.data())), 4u * sizeof(table[0]));
+#ifdef _WIN32
+    require(trapped, "heap-off table notices: the same table with the heap on was not trapped");
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
+#endif
+    require(AgcDriver::PushChannel::Live(), "heap-off table notices: the same table with the heap on did not subscribe to the push channel");
+    require((GuestArena::GuestArenaWriteNoticePages_nid_no_patch() != 0u) == trapped, "heap-off table notices: the armed page count does not match the trapped table");
+}
+
 void verifyBindlessHeapLowering() {
     using namespace ShaderRecompiler;
     static TableTexture textures[2];
@@ -17865,6 +17953,11 @@ int main(int argc, char** argv) {
             verifyTableRepeatCounter();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--heap-off-table-notices") {
+            verifyHeapOffTableNotices();
+            std::cout << "With the heap off, reading an image table subscribes to nothing and arms no page\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--table-keep") {
             verifyTableKeep();
             std::cout << "A kept table is read as it was at the draw packet and listed with the capture's regions\n";
@@ -18057,6 +18150,7 @@ int main(int argc, char** argv) {
             verifyWaterfallImageTable();
             verifySplitWaterfallImageTable();
             verifyBindlessHeapLowering();
+            verifyBindlessTablePushReuse();
             verifyMeshRuntimeImageAddress();
             std::cout << "Image table keys, maps, records and registration passed\n";
             return 0;
@@ -18198,6 +18292,7 @@ int main(int argc, char** argv) {
         verifyWaterfallImageTable();
         verifySplitWaterfallImageTable();
         verifyBindlessHeapLowering();
+        verifyBindlessTablePushReuse();
         verifyMeshRuntimeImageAddress();
         verifyDescriptorPhis();
         verifyUniformTableImage();

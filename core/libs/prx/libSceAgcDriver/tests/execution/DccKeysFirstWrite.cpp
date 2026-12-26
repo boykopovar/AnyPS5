@@ -1722,6 +1722,45 @@ void RunMipKeyOffsets() {
     Require(DccMipKeyOffset(2048, 1024, 8, 12, 5, 0) == std::optional<std::size_t>{8 * 4096}, "mip 0 of the 2048x1024 8-byte chain does not start at 8 blocks");
 }
 
+int RunStoreAfterTitleWrite(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const char* memory) {
+    const auto surface = AddressOf(texels);
+    const std::uint32_t initial = 0x11223344u;
+    for (std::size_t offset = 0; offset < SurfaceBytes; offset += 4) std::memcpy(texels + offset, &initial, 4);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const bool imported = AgcDriver::Graphics::HostImportFor(context, surface, SurfaceBytes) != nullptr;
+    const bool watched = AgcDriver::GuestMemory::Watched(surface, SurfaceBytes);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto image = StorageTexture::Create(context, *context.detiler, AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(texels, nullptr)), 0);
+    Require(image != nullptr, "store after a title write: no storage image");
+    const char* refusal = nullptr;
+    const auto fill = [&](std::uint32_t value) {
+        const std::array<std::uint32_t, 4> pattern{value, value, value, value};
+        Require(image->FillClear(pattern, StorageTexture::WholeImage, refusal), std::string("store after a title write: ") + (refusal != nullptr ? refusal : "the image could not be filled"));
+    };
+    fill(0x01010101u);
+    const std::uint32_t title = 0x7e7e7e7eu;
+    for (std::size_t offset = 0; offset < 16; offset += 4) std::memcpy(texels + 4096 + offset, &title, 4);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "store after a title write, first");
+    device.WaitIdle();
+    std::uint32_t kept = 0;
+    std::memcpy(&kept, texels + 4096, 4);
+    Require(kept == title, "store after a title write: the store-back of results older than the title's write overwrote it");
+    fill(0x02020202u);
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "store after a title write, second");
+    device.WaitIdle();
+    std::size_t stale = 0;
+    for (std::size_t offset = 0; offset < SurfaceBytes; offset += 4) {
+        std::uint32_t texel = 0;
+        std::memcpy(&texel, texels + offset, 4);
+        if (texel != 0x02020202u) ++stale;
+    }
+    std::printf("store after a title write (%s, %s, %s): %zu of %zu texels in guest memory are not the GPU's newer whole-image write\n", memory, watched ? "watched" : "unwatched", imported ? "host-imported" : "not imported", stale, SurfaceBytes / 4);
+    Require(stale == 0u, "store after a title write: a whole-image GPU write after the title's write was not stored over the block the title wrote (the image's held guest bytes predate the title's write, so the store-back still takes the block for the title)");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     RunMipKeyOffsets();
     try {
@@ -1739,6 +1778,14 @@ int main(int argc, char** argv) {
         std::optional<GuestBlock> hinted;
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (argc == 2 && std::string_view(argv[1]) == "--store-after-title-write") {
+            untracked.emplace(false);
+            RunStoreAfterTitleWrite(*device, untracked->Data(), "plain");
+            watched.emplace(true);
+            RunStoreAfterTitleWrite(*device, watched->Data(), "arena");
+            std::puts("store after a title write tests passed");
+            return 0;
+        }
         if (argc == 4 && std::string_view(argv[1]) == "--epoch-proof-gate") {
             const bool memo = std::string_view(argv[3]) == "memo-on";
             Require(AgcDriver::Graphics::PassAttachmentMemoEnabled() == memo, memo ? "the pass attachment memo is off where APS5_DRAW_PIPELINE and epoch proofs turn it on" : "the pass attachment memo is on where it stays off: it needs APS5_DRAW_PIPELINE as well as epoch proofs");

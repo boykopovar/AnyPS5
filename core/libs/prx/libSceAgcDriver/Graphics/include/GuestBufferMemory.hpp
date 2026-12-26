@@ -49,6 +49,7 @@ struct HostImport {
     bool joined = false;
     bool label = false;
     std::shared_ptr<void> chunk;
+    std::shared_ptr<const void> writableHold;
     mutable std::uint64_t lastUse = 0;
     std::uint64_t lead = 0;
     std::uint64_t memoryBase = 0;

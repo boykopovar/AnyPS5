@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_TEXTURESERVICE_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_TEXTURESERVICE_HPP
 
+#include "prx/libSceAgcDriver/Execution/include/PushChannel.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeviceImageKeys.hpp"
 #include "BindlessImageAbi.hpp"
@@ -55,6 +56,9 @@ struct BindlessPrepared {
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
     std::uint64_t generation = 0;
+    std::uint64_t inputAddress = 0;
+    std::uint64_t inputBytes = 0;
+    std::uint64_t inputGeneration = 0;
     std::shared_ptr<void> state;
 };
 
@@ -69,7 +73,12 @@ struct BindlessResolution {
     std::uint64_t bytes = 0;
     std::uint64_t generation = 0;
     bool perUse = false;
+    bool converted = false;
     bool dcc = false;
+    std::uint64_t inputAddress = 0;
+    std::uint64_t inputBytes = 0;
+    std::uint64_t inputGeneration = 0;
+    const void* follows = nullptr;
 };
 
 class BindlessResolver {
@@ -84,11 +93,55 @@ public:
     }
 };
 
-class BindlessMemory {
+template <typename Item>
+class PushBlockIndex {
 public:
-    virtual ~BindlessMemory() = default;
+    void Add(std::uint64_t begin, std::uint64_t end, const Item* item) {
+        if (end <= begin) return;
+        for (auto block = begin / PushSubscription::BlockBytes; block <= (end - 1u) / PushSubscription::BlockBytes; ++block) blocks[block].push_back(item);
+    }
+
+    void Remove(std::uint64_t begin, std::uint64_t end, const Item* item) {
+        if (end <= begin) return;
+        for (auto block = begin / PushSubscription::BlockBytes; block <= (end - 1u) / PushSubscription::BlockBytes; ++block) {
+            const auto found = blocks.find(block);
+            if (found == blocks.end()) continue;
+            std::erase(found->second, item);
+            if (found->second.empty()) blocks.erase(found);
+        }
+    }
+
+    template <typename Visit>
+    void ForBlock(std::uint64_t block, Visit&& visit) const {
+        const auto found = blocks.find(block);
+        if (found == blocks.end()) return;
+        for (const auto* item : found->second) visit(*item);
+    }
+
+    template <typename Visit>
+    void ForRange(std::uint64_t begin, std::uint64_t end, Visit&& visit) const {
+        if (end <= begin) return;
+        const auto first = begin / PushSubscription::BlockBytes;
+        const auto last = (end - 1u) / PushSubscription::BlockBytes;
+        if (last - first >= blocks.size()) {
+            for (const auto& [block, items] : blocks) {
+                if (block < first || block > last) continue;
+                for (const auto* item : items) visit(*item);
+            }
+            return;
+        }
+        for (auto block = first; block <= last; ++block) ForBlock(block, visit);
+    }
+
+private:
+    std::unordered_map<std::uint64_t, std::vector<const Item*>> blocks;
+};
+
+class BindlessMemory : public PushPages {
+public:
     virtual bool Read(std::uint64_t address, std::span<std::uint32_t> words) = 0;
     virtual std::uint64_t Collect(std::uint64_t address, std::size_t bytes) = 0;
+    virtual std::uint64_t CollectNow(std::uint64_t address, std::size_t bytes) { return Collect(address, bytes); }
     virtual bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) = 0;
     virtual std::uint64_t MappingSerial() = 0;
     virtual bool Mapped(std::uint64_t address, std::size_t bytes) = 0;
@@ -108,6 +161,9 @@ public:
         std::uint64_t idleSubmits = 64u;
         std::uint64_t keepPresents = 64u;
         std::size_t maxIdleTables = 4096u;
+        bool lateBinding = false;
+        bool lateLines = false;
+        std::uint64_t lateLinePeriodNanoseconds = 10'000'000'000ull;
     };
 
     struct Counts {
@@ -166,6 +222,27 @@ public:
         std::uint64_t earlyPrepared = 0;
         std::uint64_t earlyUsed = 0;
         std::uint64_t earlyDropped = 0;
+        std::uint64_t followEntries = 0;
+        std::uint64_t convertedEntries = 0;
+        std::uint64_t snapshotEntries = 0;
+        std::uint64_t oldEntries = 0;
+        std::uint64_t oldPerUse = 0;
+        std::uint64_t oldShared = 0;
+        std::uint64_t oldOther = 0;
+        PushSubscription::Counts notices{};
+        std::uint64_t noticesDirtied = 0;
+        std::uint64_t noticesFollowed = 0;
+        std::uint64_t dirtyBlocks = 0;
+        std::uint64_t noticesFiltered = 0;
+        std::uint64_t noticesBeside = 0;
+        std::uint64_t reproved = 0;
+        std::uint64_t reproveNanoseconds = 0;
+        std::uint64_t oldChecked = 0;
+        std::uint64_t armed = 0;
+        std::uint64_t armNanoseconds = 0;
+        std::uint64_t maxServeNanoseconds = 0;
+        std::uint64_t unwaitedPresents = 0;
+        std::uint64_t lateLines = 0;
         std::uint64_t keptRecent = 0;
     };
 
@@ -175,6 +252,10 @@ public:
     TextureService& operator=(const TextureService&) = delete;
 
     static Options OptionsFromEnvironment(std::uint64_t defaultBudgetBytes);
+    static std::uint64_t ReprovedTotal();
+    void ReleaseNotices();
+    bool Subscribed() const;
+    bool LateBinding() const { return options.lateBinding; }
 
     BindlessTable& Table() { return table; }
     const BindlessTable& Table() const { return table; }
@@ -197,6 +278,8 @@ public:
     std::optional<std::string> Rejection(std::uint32_t fault) const;
     Counts Totals() const;
     std::string TakeFrameLine(std::uint64_t oldPathNanoseconds);
+    std::optional<std::string> TakeLateBindingLine(std::uint64_t nowNanoseconds);
+    void NotePresent(Recorder& recorder);
 
 private:
     enum class TableState { Queued, Reading, Prepared, Done };
@@ -225,6 +308,7 @@ private:
         std::vector<DeviceImageKeys::Key> perUse;
         std::uint64_t perUseEpoch = ~std::uint64_t{0};
     };
+    enum class Binding : std::uint8_t { Old, Follows, Snapshot, Converted };
     struct TableReadJob {
         std::uint64_t id;
         std::uint64_t ticket;
@@ -238,6 +322,8 @@ private:
         BindlessResolution resolution;
         std::uint64_t lastUsed = 0;
         std::uint64_t createdFrame = 0;
+        Binding binding = Binding::Old;
+        bool dirty = false;
     };
     struct SlotRef {
         std::uint32_t slot = 0;
@@ -292,6 +378,16 @@ private:
     void commitEviction(std::set<DeviceImageKeys::Key>& staged, Recorder& recorder);
     void retireNow(Recorder& recorder);
     std::size_t queueDepth() const;
+    Binding classify(const BindlessResolution& resolution);
+    void armFor(std::uint64_t address, std::uint64_t bytes);
+    void index(const DeviceImageKeys::Key& key, const Entry& entry);
+    void unindex(const DeviceImageKeys::Key& key, const Entry& entry);
+    void countBinding(const Entry& entry, bool add);
+    void rebind(const DeviceImageKeys::Key& key, Entry& entry);
+    void drainNotices();
+    void applyNotice(std::uint64_t begin, std::uint64_t end, PushNotice kind, const void* image);
+    PushSubscription::Counts noticeCounts() const;
+    void reproveDirty(Recorder& recorder, Lock& lock);
     void hostBytes(Counts& counts) const;
 
     BindlessTable& table;
@@ -344,6 +440,12 @@ private:
     std::uint64_t earlyMapping = 0;
     bool stopping = false;
     bool takingMisses = false;
+    std::unique_ptr<PushSubscription> notices;
+    PushBlockIndex<DeviceImageKeys::Key> byBlock;
+    std::vector<DeviceImageKeys::Key> dirtyKeys;
+    std::uint64_t lateLineAt = 0;
+    Counts lateReported;
+    std::uint64_t lateMissesReported = 0;
     std::thread worker;
 };
 
