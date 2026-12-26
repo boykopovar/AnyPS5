@@ -360,6 +360,23 @@ foreach(agcSampleOrderVariant IN ITEMS "R8;comp;-DTEXEL_FORMAT=r8ui" "R16;comp;-
     )
     list(APPEND agcSampleOrderShaderHeaders ${agcSampleOrderShaderHeader})
 endforeach()
+foreach(agcSampleZeroColorVariant IN ITEMS "R8;r8ui" "R16;r16ui" "R32;r32ui" "RG32;rg32ui" "RGBA32;rgba32ui")
+    list(GET agcSampleZeroColorVariant 0 agcSampleZeroColorName)
+    list(GET agcSampleZeroColorVariant 1 agcSampleZeroColorFormat)
+    set(agcSampleZeroColorShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/SampleZeroColor.comp)
+    set(agcSampleZeroColorShaderSpv ${agcTextureDetileGeneratedDir}/SampleZeroColor${agcSampleZeroColorName}.spv)
+    set(agcSampleZeroColorShaderHeader ${agcTextureDetileGeneratedDir}/SampleZeroColor${agcSampleZeroColorName}_spv.h)
+    add_custom_command(
+            OUTPUT "${agcSampleZeroColorShaderHeader}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${agcTextureDetileGeneratedDir}"
+            COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.1 -DTEXEL_FORMAT=${agcSampleZeroColorFormat} -o "${agcSampleZeroColorShaderSpv}" "${agcSampleZeroColorShaderSource}"
+            COMMAND ${CMAKE_COMMAND} -DINPUT=${agcSampleZeroColorShaderSpv} -DOUTPUT=${agcSampleZeroColorShaderHeader}
+            -DSYMBOL=SAMPLE_ZERO_COLOR_${agcSampleZeroColorName}_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
+            DEPENDS "${agcSampleZeroColorShaderSource}" glslang-standalone
+            VERBATIM
+    )
+    list(APPEND agcSampleZeroColorShaderHeaders ${agcSampleZeroColorShaderHeader})
+endforeach()
 foreach(agcBarycentricProbeVariant IN ITEMS "Vertex;vert;0;0" "Smooth;frag;0;0" "Linear;frag;1;0" "SmoothFragCoord;frag;0;1" "LinearFragCoord;frag;1;1")
     list(GET agcBarycentricProbeVariant 0 agcBarycentricProbeName)
     list(GET agcBarycentricProbeVariant 1 agcBarycentricProbeExtension)
@@ -590,11 +607,13 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PassHazards.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/RecordingPool.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/SampleOrder.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/SampleZeroColor.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/StagedMerge.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/BarrierBatch.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/UnitShadow.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/Sampler.cpp
         ${agcSampleOrderShaderHeaders}
+        ${agcSampleZeroColorShaderHeaders}
         ${agcBarycentricProbeShaderHeaders}
         ${agcTextureDetileShaderHeader}
         ${agcReadbackHeaders}

@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## change [One-sample color targets beside a multisampled depth target]
+
+- [One-sample color targets beside a multisampled depth target](../../../core/libs/prx/libSceAgcDriver/Graphics/src/State.cpp) (libSceAgcDriver) - not measured on hardware: the target is taken to keep sample 0's coverage after the depth and stencil tests, the rule of [`VK_AMD_mixed_attachment_samples`](https://github.com/KhronosGroup/Vulkan-Docs/blob/193ebe195f47ffc5004683d1659e71c725658c4d/chapters/fragops.adoc#L2510-L2516); with `PS_ITER_SAMPLE` it gets the output of sample 0's invocation. Without that extension or `VK_NV_framebuffer_mixed_samples` with truncated coverage reduction for the sample count, each render pass draws into a multisampled copy whose sample 0 is loaded from the target and stored back. The copy throws without multisampled storage images, for layered or volume targets, for targets without a resident image, and for draws that put the guest's samples in order. Overrasterization and color targets of different sample counts throw.

@@ -1,7 +1,9 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ColorTargetTransfer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/SampleOrder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -25,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <span>
 #include <string>
@@ -48,7 +51,9 @@ constexpr std::uint32_t Width = 64;
 constexpr std::uint32_t Height = 16;
 constexpr std::size_t BlockBytes = 65536;
 constexpr std::uint32_t Rgba32FloatInfo = 0x8738u;
+constexpr std::uint32_t Rgba8UnormInfo = 0x28u;
 constexpr std::uint32_t LinearAttrib3 = 0x09000000u;
+constexpr std::uint32_t TiledAttrib3 = 0x4dc6c000u;
 constexpr std::uint32_t Float32AbgrExport = 9;
 
 alignas(256) constexpr std::array<std::uint32_t, 6> VertexCode{
@@ -67,7 +72,10 @@ constexpr std::array<std::array<float, 4>, 3> OtherHalfTriangle{{
     {1.0f, -1.0f, 0.5f, 1.0f}, {1.0f, 1.0f, 0.5f, 1.0f}, {-1.0f, 1.0f, 0.5f, 1.0f}
 }};
 
-alignas(256) std::array<std::array<std::uint32_t, 16>, 16> Programs{};
+constexpr std::uint32_t BlendStep = 32;
+constexpr float BlendFactor = static_cast<float>(BlendStep) / 255.0f;
+
+alignas(256) std::array<std::array<std::uint32_t, 16>, 64> Programs{};
 alignas(256) std::array<std::byte, 256 * 1024> DepthMemory{};
 std::size_t programCount = 0;
 
@@ -164,7 +172,7 @@ struct Block {
     std::uint8_t* data = nullptr;
 };
 
-AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t info, std::uint32_t attrib = 0) {
+AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t info, std::uint32_t attrib = 0, std::uint32_t attrib3 = LinearAttrib3) {
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
     cx[0x31b] = 0;
@@ -173,14 +181,14 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t 
     cx[0x323] = 0;
     cx[0x324] = 0;
     cx[0x3b0] = ((Width - 1u) << 14u) | (Height - 1u);
-    cx[0x3b8] = LinearAttrib3;
+    cx[0x3b8] = attrib3;
     cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
     auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
     color.exportIndex = 0;
     return color;
 }
 
-void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::uint32_t inputAddr, std::span<const std::uint32_t> pixelCode, std::span<const std::array<float, 4>, 3> triangle = Triangle, std::uint32_t rasterSamples = 1, const AgcDriver::Graphics::DepthTarget* depth = nullptr, bool perSample = false) {
+void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::uint32_t inputAddr, std::span<const std::uint32_t> pixelCode, std::span<const std::array<float, 4>, 3> triangle = Triangle, std::uint32_t rasterSamples = 1, const AgcDriver::Graphics::DepthTarget* depth = nullptr, bool perSample = false, const VkPipelineColorBlendAttachmentState* blending = nullptr) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -223,6 +231,7 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     VkPipelineColorBlendAttachmentState blend{};
     blend.blendEnable = VK_FALSE;
     blend.colorWriteMask = 0xf;
+    if (blending != nullptr) blend = *blending;
     AgcDriver::Graphics::State state{};
     state.stages = {AgcDriver::Graphics::ShaderPath::Vertex, 0u, waveSize, waveSize, std::nullopt, std::nullopt};
     state.colors = {color};
@@ -237,7 +246,7 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     state.blends = {blend};
     state.blend = blend;
-    state.blendConstants = {};
+    state.blendConstants = {BlendFactor, BlendFactor, BlendFactor, BlendFactor};
     state.samples = rasterSamples;
     state.mergedCoverage = rasterSamples > 1 && depth == nullptr;
     state.truncatedCoverage = rasterSamples > 1 && depth != nullptr;
@@ -313,24 +322,49 @@ bool ExpectMerged(AgcDriver::VulkanDevice& device) {
     return true;
 }
 
-std::string ExpectTruncated(AgcDriver::VulkanDevice& device) {
-    if ((AgcDriver::VulkanDeviceTestAccess::Context(device).limits.framebufferDepthSampleCounts & VK_SAMPLE_COUNT_2_BIT) == 0) return "the device has no two-sample depth targets (framebufferDepthSampleCounts)";
-    constexpr std::size_t bytes = std::size_t{Width} * Height * 16u;
+std::vector<std::uint8_t> ReadTiledBack(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color) {
+    AgcDriver::Graphics::StorageTexture::FlushPending(color.address, color.bytes, nullptr, "test read-back");
+    device.WaitIdle();
+    std::vector<std::uint8_t> texels(std::size_t{Width} * Height * color.elementBytes);
+    AgcDriver::Graphics::ReadColorTarget(color, std::as_writable_bytes(std::span(texels)));
+    return texels;
+}
+
+std::string DrawsTruncated(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::uint32_t samples, const std::function<void()>& draw) {
+    try {
+        draw();
+    } catch (const std::exception& error) {
+        if (std::string_view(error.what()).find("truncated coverage reduction") == std::string_view::npos) throw;
+        Require(AgcDriver::Graphics::SampleOrderStorageFormat(AgcDriver::VulkanDeviceTestAccess::Context(device), color.format, color.elementBytes, samples) == VK_FORMAT_UNDEFINED, "a one-sample color target beside a " + std::to_string(samples) + "-sample depth target was refused on a device with " + std::to_string(samples) + "-sample storage images: " + error.what());
+        return "the device lacks VK_AMD_mixed_attachment_samples, VK_NV_framebuffer_mixed_samples with truncated coverage reduction and multisampled storage images";
+    }
+    return {};
+}
+
+bool HasDepthSamples(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
+    return (AgcDriver::VulkanDeviceTestAccess::Context(device).limits.framebufferDepthSampleCounts & samples) != 0;
+}
+
+AgcDriver::Graphics::DepthTarget MultisampledDepth(std::uint32_t samples) {
     AgcDriver::Graphics::DepthTarget depth{reinterpret_cast<std::uintptr_t>(DepthMemory.data()), 0u, {Width, Height}, VK_FORMAT_D32_SFLOAT, 0.0f, 0};
-    depth.samples = 2;
-    std::array<std::uint32_t, 4> written{};
+    depth.samples = samples;
+    return depth;
+}
+
+std::string ExpectTruncated(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
+    if (!HasDepthSamples(device, samples)) return "the device has no such depth targets (framebufferDepthSampleCounts)";
+    const std::string what = "truncated coverage at " + std::to_string(samples) + " samples: ";
+    const auto depth = MultisampledDepth(samples);
+    const std::uint32_t allSamples = (1u << samples) - 1u;
+    std::uint32_t full = 0;
+    std::uint32_t partial = 0;
     std::uint32_t untouched = 0;
     for (const auto* triangle : {&HalfTriangle, &OtherHalfTriangle}) {
-        Block block(bytes);
-        std::fill(block.data, block.data + bytes, std::uint8_t{0xff});
-        const auto color = DecodeTarget(block, Rgba32FloatInfo);
-        try {
-            Draw(device, color, ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::SampleCoverage), Program(0u), *triangle, 2u, &depth);
-        } catch (const std::exception& error) {
-            if (std::string_view(error.what()).find("truncated coverage reduction") == std::string_view::npos) throw;
-            return "the device lacks VK_AMD_mixed_attachment_samples and VK_NV_framebuffer_mixed_samples with truncated coverage reduction";
-        }
-        const auto stored = ReadBack(device, block.Address(), bytes);
+        Block block(BlockBytes);
+        std::fill(block.data, block.data + BlockBytes, std::uint8_t{0xff});
+        const auto color = DecodeTarget(block, Rgba32FloatInfo, 0u, TiledAttrib3);
+        if (const auto skipped = DrawsTruncated(device, color, samples, [&] { Draw(device, color, ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::SampleCoverage), Program(0u), *triangle, samples, &depth); }); !skipped.empty()) return skipped;
+        const auto stored = ReadTiledBack(device, color);
         for (std::uint32_t y = 0; y < Height; ++y) {
             for (std::uint32_t x = 0; x < Width; ++x) {
                 const auto* texel = stored.data() + (static_cast<std::size_t>(y) * Width + x) * 16u;
@@ -341,58 +375,92 @@ std::string ExpectTruncated(AgcDriver::VulkanDevice& device) {
                 std::array<float, 4> value{};
                 std::memcpy(value.data(), texel, sizeof(value));
                 const auto mask = static_cast<std::uint32_t>(value[0]);
-                Require(value[0] == static_cast<float>(mask) && mask >= 1u && mask <= 3u && value[1] == 0.0f && value[2] == 0.0f && value[3] == 1.0f, "truncated coverage: pixel (" + std::to_string(x) + ", " + std::to_string(y) + ") holds (" + std::to_string(value[0]) + ", " + std::to_string(value[1]) + ", " + std::to_string(value[2]) + ", " + std::to_string(value[3]) + ")");
-                ++written[mask];
+                Require(value[0] == static_cast<float>(mask) && mask >= 1u && mask <= allSamples && value[1] == 0.0f && value[2] == 0.0f && value[3] == 1.0f, what + "pixel (" + std::to_string(x) + ", " + std::to_string(y) + ") holds (" + std::to_string(value[0]) + ", " + std::to_string(value[1]) + ", " + std::to_string(value[2]) + ", " + std::to_string(value[3]) + ")");
+                Require((mask & 1u) != 0, what + "pixel (" + std::to_string(x) + ", " + std::to_string(y) + ") was written with coverage " + std::to_string(mask) + ", which lacks sample 0");
+                if (mask == allSamples) ++full;
+                else ++partial;
             }
         }
     }
-    Require(written[2] == 0, "truncated coverage: " + std::to_string(written[2]) + " pixels that cover only sample 1 were written into the one-sample target");
-    Require(written[1] != 0 && written[3] != 0 && untouched != 0, "truncated coverage: two half-covering triangles wrote " + std::to_string(written[3]) + " fully covered and " + std::to_string(written[1]) + " sample-0-only pixels and left " + std::to_string(untouched));
+    Require(full != 0 && partial != 0 && full + partial == Width * Height && untouched == Width * Height, what + "two half-covering triangles wrote " + std::to_string(full) + " fully covered and " + std::to_string(partial) + " partly covered pixels and left " + std::to_string(untouched));
     std::uint32_t perSampleWritten = 0;
-    std::uint32_t perSampleUntouched = 0;
     for (const auto* triangle : {&HalfTriangle, &OtherHalfTriangle}) {
-        Block block(bytes);
-        std::fill(block.data, block.data + bytes, std::uint8_t{0xff});
-        const auto color = DecodeTarget(block, Rgba32FloatInfo);
-        Draw(device, color, ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::Ancillary), SampleIndexProgram(), *triangle, 2u, &depth, true);
-        const auto stored = ReadBack(device, block.Address(), bytes);
+        Block block(BlockBytes);
+        std::fill(block.data, block.data + BlockBytes, std::uint8_t{0xff});
+        const auto color = DecodeTarget(block, Rgba32FloatInfo, 0u, TiledAttrib3);
+        Draw(device, color, ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::Ancillary), SampleIndexProgram(), *triangle, samples, &depth, true);
+        const auto stored = ReadTiledBack(device, color);
         for (std::uint32_t y = 0; y < Height; ++y) {
             for (std::uint32_t x = 0; x < Width; ++x) {
                 const auto* texel = stored.data() + (static_cast<std::size_t>(y) * Width + x) * 16u;
-                if (std::all_of(texel, texel + 16, [](std::uint8_t byte) { return byte == 0xffu; })) {
-                    ++perSampleUntouched;
-                    continue;
-                }
+                if (std::all_of(texel, texel + 16, [](std::uint8_t byte) { return byte == 0xffu; })) continue;
                 std::array<float, 4> value{};
                 std::memcpy(value.data(), texel, sizeof(value));
-                Require(value == std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}, "truncated coverage per sample: pixel (" + std::to_string(x) + ", " + std::to_string(y) + ") holds (" + std::to_string(value[0]) + ", " + std::to_string(value[1]) + ", " + std::to_string(value[2]) + ", " + std::to_string(value[3]) + "), not sample 0's output");
+                Require(value == std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}, what + "per sample, pixel (" + std::to_string(x) + ", " + std::to_string(y) + ") holds (" + std::to_string(value[0]) + ", " + std::to_string(value[1]) + ", " + std::to_string(value[2]) + ", " + std::to_string(value[3]) + "), not sample 0's result");
                 ++perSampleWritten;
             }
         }
     }
-    Require(perSampleWritten == written[1] + written[3] && perSampleUntouched == untouched, "truncated coverage per sample: the draws wrote " + std::to_string(perSampleWritten) + " pixels where one invocation per pixel wrote " + std::to_string(written[1] + written[3]));
+    Require(perSampleWritten == full + partial, what + "per sample, the draws wrote " + std::to_string(perSampleWritten) + " pixels where one invocation per pixel wrote " + std::to_string(full + partial));
+    return {};
+}
+
+std::string ExpectTruncatedBlend(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
+    if (!HasDepthSamples(device, samples)) return "the device has no such depth targets (framebufferDepthSampleCounts)";
+    constexpr std::uint32_t texelBytes = 4;
+    constexpr std::size_t bytes = std::size_t{Width} * Height * texelBytes;
+    const auto depth = MultisampledDepth(samples);
+    Block block(BlockBytes);
+    const auto before = [](std::uint32_t x, std::uint32_t y) { return std::array<std::uint8_t, texelBytes>{static_cast<std::uint8_t>(x), static_cast<std::uint8_t>(x * 3u + y), static_cast<std::uint8_t>(255u - x - y), static_cast<std::uint8_t>(y * 5u)}; };
+    std::vector<std::uint8_t> initial(bytes);
+    for (std::uint32_t y = 0; y < Height; ++y) {
+        for (std::uint32_t x = 0; x < Width; ++x) {
+            const auto texel = before(x, y);
+            std::memcpy(initial.data() + (static_cast<std::size_t>(y) * Width + x) * texelBytes, texel.data(), texel.size());
+        }
+    }
+    const auto color = DecodeTarget(block, Rgba8UnormInfo, 0u, TiledAttrib3);
+    Require(color.format == VK_FORMAT_R8G8B8A8_UNORM && color.elementBytes == texelBytes && color.bytes == BlockBytes, "truncated coverage with blending: the target decoded to the wrong format");
+    AgcDriver::Graphics::WriteColorTarget(color, std::as_bytes(std::span(initial)));
+    VkPipelineColorBlendAttachmentState add{};
+    add.blendEnable = VK_TRUE;
+    add.srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR;
+    add.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    add.colorBlendOp = VK_BLEND_OP_ADD;
+    add.srcAlphaBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA;
+    add.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    add.alphaBlendOp = VK_BLEND_OP_ADD;
+    add.colorWriteMask = 0xf;
+    for (const auto* triangle : {&HalfTriangle, &OtherHalfTriangle, &HalfTriangle}) {
+        if (const auto skipped = DrawsTruncated(device, color, samples, [&] { Draw(device, color, ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::SampleCoverage), Program(0u), *triangle, samples, &depth, false, &add); }); !skipped.empty()) return skipped;
+    }
+    const auto stored = ReadTiledBack(device, color);
+    std::array<std::uint32_t, 3> pixels{};
+    for (std::uint32_t y = 0; y < Height; ++y) {
+        for (std::uint32_t x = 0; x < Width; ++x) {
+            const auto* texel = stored.data() + (static_cast<std::size_t>(y) * Width + x) * texelBytes;
+            const auto old = before(x, y);
+            const std::uint32_t added = static_cast<std::uint32_t>(texel[0]) - old[0];
+            Require((added == BlendStep || added == 2u * BlendStep) && texel[1] == old[1] && texel[2] == old[2] && texel[3] == old[3] + added, "truncated coverage with blending at " + std::to_string(samples) + " samples: pixel (" + std::to_string(x) + ", " + std::to_string(y) + ") went from (" + std::to_string(old[0]) + ", " + std::to_string(old[1]) + ", " + std::to_string(old[2]) + ", " + std::to_string(old[3]) + ") to (" + std::to_string(texel[0]) + ", " + std::to_string(texel[1]) + ", " + std::to_string(texel[2]) + ", " + std::to_string(texel[3]) + ")");
+            ++pixels[added / BlendStep];
+        }
+    }
+    Require(pixels[1] != 0 && pixels[2] != 0, "truncated coverage with blending: the triangles do not both reach the target");
     return {};
 }
 
 std::string ExpectOneFragment(AgcDriver::VulkanDevice& device) {
-    if ((AgcDriver::VulkanDeviceTestAccess::Context(device).limits.framebufferDepthSampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0) return "the device has no four-sample depth targets (framebufferDepthSampleCounts)";
-    constexpr std::size_t bytes = std::size_t{Width} * Height * 16u;
-    AgcDriver::Graphics::DepthTarget depth{reinterpret_cast<std::uintptr_t>(DepthMemory.data()), 0u, {Width, Height}, VK_FORMAT_D32_SFLOAT, 0.0f, 0};
-    depth.samples = 4;
+    if (!HasDepthSamples(device, 4u)) return "the device has no four-sample depth targets (framebufferDepthSampleCounts)";
+    const auto depth = MultisampledDepth(4u);
     std::array<std::uint32_t, 16> written{};
     std::uint32_t untouched = 0;
     for (const auto* triangle : {&HalfTriangle, &OtherHalfTriangle}) {
-        Block block(bytes);
-        std::fill(block.data, block.data + bytes, std::uint8_t{0xff});
-        const auto color = DecodeTarget(block, Rgba32FloatInfo, 0x2000u);
+        Block block(BlockBytes);
+        std::fill(block.data, block.data + BlockBytes, std::uint8_t{0xff});
+        const auto color = DecodeTarget(block, Rgba32FloatInfo, 0x2000u, TiledAttrib3);
         Require(color.samples == 1u, "a 4-sample color target with one fragment did not decode as one stored sample");
-        try {
-            Draw(device, color, ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::SampleCoverage), Program(0u), *triangle, 4u, &depth);
-        } catch (const std::exception& error) {
-            if (std::string_view(error.what()).find("truncated coverage reduction") == std::string_view::npos) throw;
-            return "the device lacks VK_AMD_mixed_attachment_samples and VK_NV_framebuffer_mixed_samples with truncated coverage reduction";
-        }
-        const auto stored = ReadBack(device, block.Address(), bytes);
+        if (const auto skipped = DrawsTruncated(device, color, 4u, [&] { Draw(device, color, ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::SampleCoverage), Program(0u), *triangle, 4u, &depth); }); !skipped.empty()) return skipped;
+        const auto stored = ReadTiledBack(device, color);
         for (std::uint32_t y = 0; y < Height; ++y) {
             for (std::uint32_t x = 0; x < Width; ++x) {
                 const auto* texel = stored.data() + (static_cast<std::size_t>(y) * Width + x) * 16u;
@@ -431,7 +499,10 @@ int main() {
         Expect(*device, PixelInputBit(PixelInput::PerspectiveCenter) | PixelInputBit(PixelInput::SampleCoverage), 2u, "SAMPLE_COVERAGE after the perspective center");
         Expect(*device, PixelInputBit(PixelInput::Ancillary) | PixelInputBit(PixelInput::SampleCoverage), 1u, "SAMPLE_COVERAGE after ANCILLARY");
         if (!ExpectMerged(*device)) std::puts("merged coverage not tested: the device lacks VK_NV_framebuffer_mixed_samples with merged coverage reduction");
-        if (const auto skipped = ExpectTruncated(*device); !skipped.empty()) std::printf("truncated coverage not tested: %s\n", skipped.c_str());
+        for (const std::uint32_t samples : {2u, 4u, 8u}) {
+            if (const auto skipped = ExpectTruncated(*device, samples); !skipped.empty()) std::printf("truncated coverage not tested at %u samples: %s\n", samples, skipped.c_str());
+            if (const auto skipped = ExpectTruncatedBlend(*device, samples); !skipped.empty()) std::printf("truncated coverage with blending not tested at %u samples: %s\n", samples, skipped.c_str());
+        }
         if (const auto skipped = ExpectOneFragment(*device); !skipped.empty()) std::printf("one-fragment coverage not tested: %s\n", skipped.c_str());
         std::puts("pixel sample coverage tests passed");
         return 0;
