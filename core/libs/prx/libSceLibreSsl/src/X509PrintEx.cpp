@@ -733,8 +733,10 @@ bool PrintPublicKey(LibreSsl::Bio* bio, const void* guestKey) {
         if (curveNid == 0) return WriteBytes(bio, "            Unable to load Public Key\n");
         const EcNamedCurve* curve = FindNamedCurve(curveNid);
         if (!curve) NotImplemented_nid_no_patch("X509_print_ex: unsupported EC named curve");
-        if (!ValidEcPublicKeyPoint(curveNid, rawKey))
+        if (!ValidEcPublicKeyPoint(curveNid, rawKey)) {
+            ERR_clear_error_nid_postfix();
             return WriteBytes(bio, "            Unable to load Public Key\n");
+        }
         if (!WriteIndent(bio, 16)) return false;
         if (!WriteBytes(bio, "Public-Key: (" + Decimal(static_cast<std::uint64_t>(curve->orderBits)) + " bit)\n")) return false;
         if (!WriteAsn1Bn(bio, "pub: ", rawKey, false, 16)) return false;
