@@ -1,3 +1,6 @@
+/* Derived from Microsoft STL stl/inc/fstream (219514876ea86491de191ceaa88632616bbc0f19) */
+/* Copyright (c) Microsoft Corporation.
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 #include "prx/libSceLibcInternal/include/InventoryExports.hpp"
 #include "prx/libSceLibcInternal/include/InventoryExports6.hpp"
 #include "prx/libSceLibcInternal/include/Api.hpp"
@@ -128,7 +131,10 @@ static_assert(offsetof(NarrowFilebuf, getFirstSlot) == 0x18);
 static_assert(offsetof(NarrowFilebuf, getNextSlot) == 0x38);
 static_assert(offsetof(NarrowFilebuf, getEndSlot) == 0x58);
 static_assert(offsetof(NarrowFilebuf, locale) == 0x68);
+static_assert(offsetof(NarrowFilebuf, savedGetFirst) == 0x70);
+static_assert(offsetof(NarrowFilebuf, savedGetEnd) == 0x78);
 static_assert(offsetof(NarrowFilebuf, codecvt) == 0x80);
+static_assert(offsetof(NarrowFilebuf, putback) == 0x88);
 static_assert(offsetof(NarrowFilebuf, wroteSome) == 0x89);
 static_assert(offsetof(NarrowFilebuf, state) == 0x90);
 static_assert(offsetof(NarrowFilebuf, file) == 0xa8);
@@ -138,6 +144,7 @@ static_assert(offsetof(GuestLocale::Implementation, transparent) == 0x24);
 static_assert(offsetof(GuestLocale::Implementation, name) == 0x28);
 static_assert(offsetof(GuestLocale::FacetVtable, retain) == 0x10);
 static_assert(offsetof(GuestLocale::CodecvtVtable, alwaysNoconv) == 0x20);
+static_assert(offsetof(GuestLocale::CodecvtVtable, in) == 0x38);
 static_assert(offsetof(GuestLocale::CodecvtVtable, unshift) == 0x48);
 
 constexpr std::size_t FilebufPbackfailSlot = 0x28;
@@ -224,6 +231,19 @@ void ResetBufferPointers(void* self, const char* function) {
         nullptr, nullptr, slot(offsetof(NarrowFilebuf, getNext)), slot(offsetof(NarrowFilebuf, putNext)),
         nullptr, nullptr, slot(offsetof(NarrowFilebuf, getEnd)), slot(offsetof(NarrowFilebuf, putEnd))};
     WriteField(self, offsetof(NarrowFilebuf, getFirst), pointers, function);
+}
+
+void RestoreGetArea(void* self, const char* function) {
+    auto* const firstSlot = ReadField<std::uintptr_t*>(self, offsetof(NarrowFilebuf, getFirstSlot), function);
+    const auto putback = reinterpret_cast<std::uintptr_t>(self) + offsetof(NarrowFilebuf, putback);
+    if (ReadField<std::uintptr_t>(firstSlot, 0, function) != putback)
+        return;
+
+    const auto first = ReadField<std::uintptr_t>(self, offsetof(NarrowFilebuf, savedGetFirst), function);
+    const auto end = ReadField<std::uintptr_t>(self, offsetof(NarrowFilebuf, savedGetEnd), function);
+    WriteField(firstSlot, 0, first, function);
+    WriteField(ReadField<std::uintptr_t*>(self, offsetof(NarrowFilebuf, getNextSlot), function), 0, first, function);
+    WriteField(ReadField<std::uintptr_t*>(self, offsetof(NarrowFilebuf, getEndSlot), function), 0, end, function);
 }
 
 bool ClassicLocaleName(const char* name, const char* function) {
@@ -414,6 +434,63 @@ void APS5_VABI _ZNSt13basic_filebufIcSt11char_traitsIcEE5imbueERKSt6locale_nid_p
     else
         ResetBufferPointers(self, __func__);
     WriteField(self, offsetof(NarrowFilebuf, codecvt), codecvt, __func__);
+}
+
+int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE5uflowEv_nid_postfix(void* self) {
+    using WideElement = std::uint16_t;
+    auto* const nextSlot = ReadField<const WideElement**>(self, offsetof(NarrowFilebuf, getNextSlot), __func__);
+    if (const auto* const next = ReadField<const WideElement*>(nextSlot, 0, __func__)) {
+        const auto* const endSlot = ReadField<const WideElement* const*>(self, offsetof(NarrowFilebuf, getEndSlot), __func__);
+        const auto* const end = ReadField<const WideElement*>(endSlot, 0, __func__);
+        if (reinterpret_cast<std::uintptr_t>(next) < reinterpret_cast<std::uintptr_t>(end)) {
+            const WideElement element = ReadField<WideElement>(next, 0, __func__);
+            WriteField(nextSlot, 0, next + 1, __func__);
+            return element;
+        }
+    }
+
+    FileStream* const file = FilebufStream_nid_no_patch(self);
+    if (!file)
+        return StreamEof;
+    RestoreGetArea(self, __func__);
+
+    auto* const codecvt = ReadField<GuestLocale::Facet*>(self, offsetof(NarrowFilebuf, codecvt), __func__);
+    if (!codecvt) {
+        const std::int32_t character = fgetwc_nid_postfix(file);
+        return character == StreamEof ? StreamEof : static_cast<WideElement>(character);
+    }
+
+    auto* const state = reinterpret_cast<std::uint64_t*>(reinterpret_cast<std::uintptr_t>(self) + offsetof(NarrowFilebuf, state));
+    std::string bytes;
+    for (;;) {
+        const int byte = fgetc_nid_postfix(file);
+        if (byte == StreamEof)
+            return StreamEof;
+        bytes.push_back(static_cast<char>(byte));
+
+        const auto convert = VirtualMethod<int (APS5_VABI*)(GuestLocale::Facet*, std::uint64_t*, const char*, const char*, const char**, WideElement*, WideElement*, WideElement**)>(
+            codecvt, offsetof(GuestLocale::CodecvtVtable, in), __func__);
+        const char* const first = bytes.data();
+        const char* const last = first + bytes.size();
+        const char* source = first;
+        WideElement element = 0;
+        WideElement* destination = &element;
+        const int result = convert(codecvt, state, first, last, &source, &element, &element + 1, &destination);
+        if (result == CodecvtNoconv)
+            NotImplemented_nid_no_patch(__func__);
+        if (result != CodecvtOk && result != CodecvtPartial)
+            return StreamEof;
+
+        if (reinterpret_cast<std::uintptr_t>(source) < reinterpret_cast<std::uintptr_t>(first) ||
+            reinterpret_cast<std::uintptr_t>(source) > reinterpret_cast<std::uintptr_t>(last))
+            throw std::invalid_argument(std::string(__func__) + ": conversion input end outside the buffer");
+        if (destination != &element) {
+            for (const char* excess = last; excess != source;)
+                ungetc_nid_postfix(static_cast<unsigned char>(*--excess), file);
+            return element;
+        }
+        bytes.erase(0, static_cast<std::size_t>(source - first));
+    }
 }
 
 }
