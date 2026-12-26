@@ -2265,7 +2265,7 @@ void Recorder::flushDeferredDispatch() {
     if (open == nullptr || open->deferredDispatchQueue == 0) return;
     open->deferredDispatchQueue = 0;
     open->deferredRun.clear();
-    open->runAccess.clear();
+    open->runAccess.Clear();
     auto after = std::move(open->afterRun);
     open->afterRun.clear();
     if (MergeBarriers()) {
@@ -2295,21 +2295,10 @@ void Recorder::flushDeferredDispatch() {
     if (failure != nullptr) std::rethrow_exception(failure);
 }
 
-bool Recorder::runConflict(std::span<const RunAccess> accesses) const {
-    for (const auto& access : accesses) {
-        for (const auto& member : open->runAccess) {
-            if (((access[2] ^ member[2]) & (RunAccessImage | RunAccessBuffer)) != 0) continue;
-            if (!(access[0] < member[1] && member[0] < access[1])) continue;
-            if (((access[2] | member[2]) & RunAccessWritten) != 0) return true;
-        }
-    }
-    return false;
-}
-
 bool Recorder::joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses) const {
     if (queueKey == 0 || open == nullptr || open->deferredDispatchQueue != queueKey || open->renderPass.open || open->run.open) return false;
     const auto taken = [&](const void* owner) { return std::find(open->deferredRun.begin(), open->deferredRun.end(), owner) != open->deferredRun.end(); };
-    return std::none_of(owners.begin(), owners.end(), taken) && !runConflict(accesses);
+    return std::none_of(owners.begin(), owners.end(), taken) && !open->runAccess.Conflicts(accesses);
 }
 
 VkCommandBuffer Recorder::RunCommands(std::uint32_t queueKey, const void* owner, std::span<const RunAccess> accesses, bool& inRun, VkAccessFlags* coveredAccess, PassBreak closedBy, VkPipelineStageFlags* coveredStages) {
@@ -2346,12 +2335,12 @@ void Recorder::DeferDispatchBarrier(std::uint32_t queueKey, std::span<const void
     Require(open != nullptr && queueKey != 0, "a deferred dispatch barrier has no batch");
     if (open->deferredDispatchQueue == 0) {
         open->deferredRun.clear();
-        open->runAccess.clear();
+        open->runAccess.Clear();
     } else {
         overlapJoined.fetch_add(1, std::memory_order_relaxed);
     }
     open->deferredRun.insert(open->deferredRun.end(), owners.begin(), owners.end());
-    open->runAccess.insert(open->runAccess.end(), accesses.begin(), accesses.end());
+    open->runAccess.Add(accesses);
     open->deferredDispatchQueue = queueKey;
     open->coveredAccess = 0;
     open->coveredStages = 0;

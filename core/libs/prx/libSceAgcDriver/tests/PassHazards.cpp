@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/PassHazards.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -368,8 +369,49 @@ void testIndexMatchesLinearScan() {
     }
 }
 
+void testRunAccessMatchesPairwise() {
+    using Run = DispatchRunAccess;
+    constexpr std::array<std::uint64_t, 6> flags{0, Run::Written, Run::Image, Run::Image | Run::Written, Run::Buffer, Run::Buffer | Run::Written};
+    const auto meets = [](const Run::Access& access, const Run::Access& member) {
+        if (((access[2] ^ member[2]) & (Run::Image | Run::Buffer)) != 0) return false;
+        if (!(access[0] < member[1] && member[0] < access[1])) return false;
+        return ((access[2] | member[2]) & Run::Written) != 0;
+    };
+    std::mt19937_64 random(0x5eed);
+    const auto pick = [&](std::uint32_t count) { return static_cast<std::uint32_t>(random() % count); };
+    const auto any = [&]() -> Run::Access {
+        if (pick(64) == 0) return {0, ~0ull, flags[pick(2)]};
+        const std::uint64_t begin = pick(4000);
+        return {begin, begin + 1 + pick(12), flags[pick(static_cast<std::uint32_t>(flags.size()))]};
+    };
+    std::size_t checks = 0, conflicts = 0;
+    for (int round = 0; round < 400; ++round) {
+        Run run;
+        std::vector<Run::Access> members;
+        for (int step = 0; step < 96; ++step) {
+            if (pick(96) == 0) {
+                run.Clear();
+                members.clear();
+            }
+            std::vector<Run::Access> accesses;
+            for (std::uint32_t n = 1 + pick(3); n != 0; --n) accesses.push_back(any());
+            const bool expected = std::any_of(accesses.begin(), accesses.end(), [&](const auto& access) { return std::any_of(members.begin(), members.end(), [&](const auto& member) { return meets(access, member); }); });
+            if (run.Conflicts(accesses) != expected) {
+                Expect(false, "the run's range sets match the comparison with every member");
+                return;
+            }
+            ++checks;
+            conflicts += expected ? 1 : 0;
+            run.Add(accesses);
+            members.insert(members.end(), accesses.begin(), accesses.end());
+        }
+    }
+    Expect(conflicts > checks / 10 && conflicts < checks - checks / 10, "the random runs cover both answers");
+}
+
 int main() {
     testRangeSet();
+    testRunAccessMatchesPairwise();
     testRanges();
     testUnknown();
     testImages();
