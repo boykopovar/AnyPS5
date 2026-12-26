@@ -1862,7 +1862,10 @@ void EmitByReadOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
             state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), base, size, axis);
             const auto shifted = Binary(state, spv::OpShiftRightLogical, TypeU32(state), base, queryLod);
             const auto extent = Select(state, TypeU32(state), Binary(state, spv::OpUGreaterThan, TypeBool(state), shifted, ConstantU32(state, 1)), shifted, ConstantU32(state, 1));
-            return state.tableAccess.ownExtent == 0u ? extent : Select(state, TypeU32(state), HasOwnExtent(state), OwnLevelExtent(state, axis, queryLod), extent);
+            if (state.tableAccess.ownExtent == 0u) return extent;
+            const auto bound = state.module.AllocateId();
+            state.module.AddFunction(spv::OpExtInst, TypeU32(state), bound, GlslStd450(state), GLSLstd450UMin, Select(state, TypeU32(state), HasOwnExtent(state), OwnLevelExtent(state, axis, queryLod), extent), extent);
+            return bound;
         };
         const auto width = levelExtent(0u);
         const auto height = levelExtent(1u);

@@ -100,6 +100,12 @@ alignas(256) constexpr std::array<std::uint32_t, 7> StoreCode{
     0x7e020d00u, 0x082802f7u, 0x7e3c0300u, 0x7e3e0280u, 0xf0201108u, 0x0001141eu, 0xbf810000u,
 };
 
+constexpr std::uint32_t StoredPairBias = 0x200u;
+
+alignas(256) constexpr std::array<std::uint32_t, 7> StorePairCode{
+    0x4a2800ffu, StoredPairBias, 0x7e3c0300u, 0x7e3e0280u, 0xf0201108u, 0x0001141eu, 0xbf810000u,
+};
+
 constexpr std::array<std::uint32_t, 4> PointClamp{0x92u, (4u * 256u) << 12u, 0u, 0u};
 
 std::uint64_t AddressOf(const void* data) {
@@ -224,11 +230,10 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const
     return result;
 }
 
-void Store(AgcDriver::VulkanDevice& device, const float* texels, std::uint32_t width) {
+void Store(AgcDriver::VulkanDevice& device, const float* texels, std::uint32_t width, std::span<const std::uint32_t> code = StoreCode, std::uint32_t format = Format32Float) {
     std::vector<std::uint32_t> userData(16, 0u);
-    const auto image = Image(texels, width);
+    const auto image = Image(texels, width, format);
     std::copy(image.begin(), image.end(), userData.begin() + 4);
-    const std::span<const std::uint32_t> code(StoreCode);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{AddressOf(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Lanes, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -243,13 +248,13 @@ void Store(AgcDriver::VulkanDevice& device, const float* texels, std::uint32_t w
     device.WaitIdle();
 }
 
-std::vector<std::uint32_t> Dispatch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t record, const void* code = TableCode.data()) {
+std::vector<std::uint32_t> Dispatch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t record, const void* code = TableCode.data(), std::uint32_t dword = 0u) {
     Keys[0] = record;
     std::fill(Output.begin(), Output.end(), 0xdeadbeefu);
     device.Dispatch(result, 1, 1, 1, {}, AddressOf(code));
     device.WaitIdle();
     std::vector<std::uint32_t> red(Lanes);
-    for (std::uint32_t lane = 0; lane < Lanes; ++lane) red[lane] = Output[lane * 4u];
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) red[lane] = Output[lane * 4u + dword];
     return red;
 }
 
@@ -412,19 +417,26 @@ void RunFetch(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
 
 void RunFetchPair(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     constexpr std::uint32_t format16Uint = 11u;
+    constexpr std::uint32_t storedBias = 0x100u;
     Prepare(block);
     for (std::uint32_t record = 0; record < Records; ++record) SetRecord(block, record, block.Texels(record), Wide, format16Uint);
     SetRecord(block, 0, block.Texels(Sized), Wide, format16Uint);
     SetRecord(block, 1, block.Texels(Sized), Narrow, format16Uint);
     const std::span stored(reinterpret_cast<std::uint16_t*>(block.Texels(Sized)), Wide);
-    for (std::uint32_t texel = 0; texel < Wide; ++texel) stored[texel] = static_cast<std::uint16_t>(0x100u + texel);
+    for (std::uint32_t texel = 0; texel < Wide; ++texel) stored[texel] = static_cast<std::uint16_t>(storedBias + texel);
     const auto result = Compile(device, block, FetchPairCode);
     AgcDriver::GuestMemory::BumpCollectEpoch();
-    for (const auto [record, width] : {std::array{0u, Wide}, std::array{1u, Narrow}}) {
-        std::vector<std::uint32_t> texels(Lanes);
-        for (std::uint32_t lane = 0; lane + 2u <= width; ++lane) texels[lane] = stored[lane & ~1u];
-        Require(Dispatch(device, result, record, FetchPairCode.data()) == texels, "image table variants: a two-element fetch from the variant " + std::to_string(width) + " texels wide did not stop at its own width");
-    }
+    const auto expectPairs = [&](std::uint32_t record, std::uint32_t width, std::uint32_t bias, const std::string& what) {
+        for (std::uint32_t element = 0; element < 2u; ++element) {
+            std::vector<std::uint32_t> texels(Lanes);
+            for (std::uint32_t lane = 0; lane + 2u <= width; ++lane) texels[lane] = bias + (lane & ~1u) + element;
+            Require(Dispatch(device, result, record, FetchPairCode.data(), element) == texels, "image table variants: element " + std::to_string(element) + " of a two-element fetch " + what);
+        }
+    };
+    for (const auto [record, width] : {std::array{0u, Wide}, std::array{1u, Narrow}}) expectPairs(record, width, storedBias, "from the variant " + std::to_string(width) + " texels wide did not stop at its own width");
+    Store(device, block.Texels(Sized), Narrow, StorePairCode, format16Uint);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    expectPairs(0u, Narrow, StoredPairBias, "from a wide entry that borrows the narrow one written last did not stop at the texture's width");
 }
 
 void RunSize(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
