@@ -23,6 +23,7 @@ struct FakeDevice {
     bool stores = true;
     bool anisotropy = true;
     bool bc = true;
+    bool independentBlend = true;
     bool placed = true;
     bool resizableBar = false;
     VkDeviceSize importAlignment = 4096;
@@ -64,6 +65,7 @@ void VKAPI_CALL Features2(VkPhysicalDevice, VkPhysicalDeviceFeatures2* features)
     features->features.fragmentStoresAndAtomics = device.stores ? VK_TRUE : VK_FALSE;
     features->features.samplerAnisotropy = device.anisotropy ? VK_TRUE : VK_FALSE;
     features->features.textureCompressionBC = device.bc ? VK_TRUE : VK_FALSE;
+    features->features.independentBlend = device.independentBlend ? VK_TRUE : VK_FALSE;
     if (auto* bytes = Find<VkPhysicalDevice8BitStorageFeatures>(features->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES))
         bytes->storageBuffer8BitAccess = device.bytes ? VK_TRUE : VK_FALSE;
     if (auto* address = Find<VkPhysicalDeviceBufferDeviceAddressFeatures>(features->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES))
@@ -246,11 +248,12 @@ void MissingFeaturesAreFound() {
     device = {};
     device.stores = false;
     device.bc = false;
+    device.independentBlend = false;
     device.bytes = false;
     device.address = false;
     names.clear();
     for (const auto& item : AgcDriver::MissingRequirements(AgcDriver::CollectHostGpuFacts(Query(extensions)))) names.push_back(item.name);
-    const std::vector<std::string> second{"bufferDeviceAddress", "fragmentStoresAndAtomics", "storageBuffer8BitAccess", "textureCompressionBC", "vertexPipelineStoresAndAtomics"};
+    const std::vector<std::string> second{"bufferDeviceAddress", "fragmentStoresAndAtomics", "independentBlend", "storageBuffer8BitAccess", "textureCompressionBC", "vertexPipelineStoresAndAtomics"};
     Check(names == second, "the second set of unsupported features was not found");
 }
 

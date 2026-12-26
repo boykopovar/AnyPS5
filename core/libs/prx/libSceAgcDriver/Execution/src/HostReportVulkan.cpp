@@ -135,6 +135,7 @@ HostGpuFacts CollectHostGpuFacts(const HostGpuQuery& query) {
     required("fragmentStoresAndAtomics", "feature", core.fragmentStoresAndAtomics == VK_TRUE);
     required("samplerAnisotropy", "feature", core.samplerAnisotropy == VK_TRUE);
     required("textureCompressionBC", "feature", core.textureCompressionBC == VK_TRUE);
+    required("independentBlend", "feature", core.independentBlend == VK_TRUE);
     for (const char* name : {VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME, VK_EXT_MESH_SHADER_EXTENSION_NAME,
              VK_KHR_SPIRV_1_4_EXTENSION_NAME, VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME, VK_KHR_SHADER_TERMINATE_INVOCATION_EXTENSION_NAME,
              VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME, VK_KHR_SHADER_CLOCK_EXTENSION_NAME, VK_EXT_SHADER_DEMOTE_TO_HELPER_INVOCATION_EXTENSION_NAME,
