@@ -30,11 +30,13 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreTypes.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <type_traits>
 
 namespace WebCore {
 
@@ -219,7 +221,7 @@ ViewportAttributes Resolve(const ViewportArguments& args, const FloatSize& initi
     result.userScalable = args.userZoom;
     result.orientation = args.orientation;
     result.shrinkToFit = args.shrinkToFit;
-    result.viewportFit = args.viewportFit;
+    result.viewportFit = static_cast<ViewportFit613>(args.viewportFit);
 
     return result;
 }
@@ -376,6 +378,29 @@ ViewportFit ParseViewportFitValue(StringView key, StringView value, const Viewpo
     return ViewportFit::Auto;
 }
 
+template<typename TArguments>
+void SetViewportFeature(TArguments& arguments, StringView key, StringView value, bool viewportFitEnabled, const ViewportErrorHandler& errorHandler) {
+    if (EqualLettersIgnoringASCIICase(key, "width")) {
+        arguments.width = FindSizeValue(key, value, errorHandler, &arguments.widthWasExplicit);
+    } else if (EqualLettersIgnoringASCIICase(key, "height")) {
+        arguments.height = FindSizeValue(key, value, errorHandler);
+    } else if (EqualLettersIgnoringASCIICase(key, "initial-scale")) {
+        arguments.zoom = FindScaleValue(key, value, errorHandler);
+    } else if (EqualLettersIgnoringASCIICase(key, "minimum-scale")) {
+        arguments.minZoom = FindScaleValue(key, value, errorHandler);
+    } else if (EqualLettersIgnoringASCIICase(key, "maximum-scale")) {
+        arguments.maxZoom = FindScaleValue(key, value, errorHandler);
+    } else if (EqualLettersIgnoringASCIICase(key, "user-scalable")) {
+        arguments.userZoom = FindBooleanValue(key, value, errorHandler);
+    } else if (EqualLettersIgnoringASCIICase(key, "shrink-to-fit")) {
+        arguments.shrinkToFit = FindBooleanValue(key, value, errorHandler);
+    } else if (EqualLettersIgnoringASCIICase(key, "viewport-fit") && viewportFitEnabled) {
+        arguments.viewportFit = static_cast<decltype(arguments.viewportFit)>(ParseViewportFitValue(key, value, errorHandler));
+    } else {
+        ReportViewportError(errorHandler, UnrecognizedViewportArgumentKeyError, key, {});
+    }
+}
+
 }
 
 }
@@ -414,25 +439,9 @@ void APS5_VABI _ZN7WebCore18setViewportFeatureERNS_17ViewportArgumentsEN3WTF10St
     WebCore::ViewportArguments& arguments, NKWebKit::WtfAbi::StringView key, NKWebKit::WtfAbi::StringView value, bool viewportFitEnabled,
     const WebCore::ViewportErrorHandler& errorHandler) {
     using namespace WebCore;
-    if (EqualLettersIgnoringASCIICase(key, "width")) {
-        arguments.width = FindSizeValue(key, value, errorHandler, &arguments.widthWasExplicit);
-    } else if (EqualLettersIgnoringASCIICase(key, "height")) {
-        arguments.height = FindSizeValue(key, value, errorHandler);
-    } else if (EqualLettersIgnoringASCIICase(key, "initial-scale")) {
-        arguments.zoom = FindScaleValue(key, value, errorHandler);
-    } else if (EqualLettersIgnoringASCIICase(key, "minimum-scale")) {
-        arguments.minZoom = FindScaleValue(key, value, errorHandler);
-    } else if (EqualLettersIgnoringASCIICase(key, "maximum-scale")) {
-        arguments.maxZoom = FindScaleValue(key, value, errorHandler);
-    } else if (EqualLettersIgnoringASCIICase(key, "user-scalable")) {
-        arguments.userZoom = FindBooleanValue(key, value, errorHandler);
-    } else if (EqualLettersIgnoringASCIICase(key, "shrink-to-fit")) {
-        arguments.shrinkToFit = FindBooleanValue(key, value, errorHandler);
-    } else if (EqualLettersIgnoringASCIICase(key, "viewport-fit") && viewportFitEnabled) {
-        arguments.viewportFit = ParseViewportFitValue(key, value, errorHandler);
-    } else {
-        ReportViewportError(errorHandler, UnrecognizedViewportArgumentKeyError, key, {});
-    }
+    NKWebKit::WithProgramLayout<ViewportArguments613, ViewportArguments613, ViewportArguments>([&]<typename TArguments>(std::type_identity<TArguments>) {
+        SetViewportFeature(reinterpret_cast<TArguments&>(arguments), key, value, viewportFitEnabled, errorHandler);
+    });
 }
 
 }

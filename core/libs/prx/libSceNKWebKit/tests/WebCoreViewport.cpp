@@ -1,7 +1,12 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -42,7 +47,7 @@ static void TestImplicit() {
     Require(r.userScalable == -1.0f);
     Require(r.orientation == -1.0f);
     Require(r.shrinkToFit == -1.0f);
-    Require(r.viewportFit == WebCore::ViewportFit::Auto);
+    Require(r.viewportFit == WebCore::ViewportFit613::Auto);
 
     WebCore::ViewportArguments wide = Args(WebCore::ViewportArguments::Implicit);
     wide.width = 20000.0f;
@@ -347,7 +352,7 @@ static void TestPassThrough() {
     Require(r.userScalable == 0.0f);
     Require(r.orientation == 2.0f);
     Require(r.shrinkToFit == 3.0f);
-    Require(r.viewportFit == WebCore::ViewportFit::Cover);
+    Require(r.viewportFit == WebCore::ViewportFit613::Cover);
 }
 
 static void TestRestrictMinimumScale() {
@@ -553,7 +558,75 @@ static void TestSetViewportFeatureUnknownKeyAndWideStrings() {
     _ZN7WebCore18setViewportFeatureERNS_17ViewportArgumentsEN3WTF10StringViewES3_bRKNS2_8FunctionIFvNS_17ViewportErrorCodeERKNS2_6StringEEEE(args, View("bogus"), View("1"), true, none);
 }
 
+struct ViewportArgumentsForm {
+    std::uint32_t sdkVersion;
+    std::size_t size;
+    std::size_t viewportFitSize;
+    std::size_t widthWasExplicit;
+};
+
+static constexpr std::size_t ViewportFitOffset = 52;
+static constexpr unsigned char GuardByte = 0xa5;
+using GuardedBytes = std::array<unsigned char, 96>;
+
+static constexpr ViewportArgumentsForm ViewportArgumentsForms[] = {
+    {0x05ffffff, 60, 4, 56},
+    {0x08ffffff, 60, 4, 56},
+    {0x09000000, 56, 1, 53},
+};
+
+static GuardedBytes GuardedArguments(WebCore::ViewportArguments::Type type) {
+    GuardedBytes bytes;
+    bytes.fill(GuardByte);
+    const WebCore::ViewportArguments arguments = Args(type);
+    std::memcpy(bytes.data(), &arguments, ViewportFitOffset);
+    return bytes;
+}
+
+static void TestSetViewportFeatureWritesTheFormOfTheProgram() {
+    for (const auto& form : ViewportArgumentsForms) {
+        ProgramSdkVersion::Set(form.sdkVersion);
+        GuardedBytes bytes = GuardedArguments(WebCore::ViewportArguments::ViewportMeta);
+        auto& arguments = reinterpret_cast<WebCore::ViewportArguments&>(bytes);
+        for (const char* key : {"height", "initial-scale", "minimum-scale", "maximum-scale", "user-scalable", "shrink-to-fit"})
+            Require(SetFeature(arguments, key, "1").empty());
+        Require(std::all_of(bytes.begin() + ViewportFitOffset, bytes.end(), [](unsigned char byte) { return byte == GuardByte; }));
+
+        GuardedBytes expected = bytes;
+        std::fill_n(expected.begin() + ViewportFitOffset, form.viewportFitSize, 0);
+        expected[ViewportFitOffset] = 2;
+        Require(SetFeature(arguments, "viewport-fit", "cover").empty());
+        Require(bytes == expected);
+
+        const float width = 320;
+        std::memcpy(expected.data() + offsetof(WebCore::ViewportArguments, width), &width, sizeof(width));
+        expected[form.widthWasExplicit] = 1;
+        Require(SetFeature(arguments, "width", "320").empty());
+        Require(bytes == expected);
+        Require(std::all_of(bytes.begin() + form.size, bytes.end(), [](unsigned char byte) { return byte == GuardByte; }));
+    }
+}
+
+template<typename TArguments>
+static void TestComputeViewportAttributesReadsTheFormOfTheProgram(std::uint32_t sdkVersion) {
+    using Function = void*(APS5_VABI*)(void* result, TArguments args, int, int, int, float, WebCore::IntSize);
+    const auto compute = reinterpret_cast<Function>(reinterpret_cast<void*>(_ZN7WebCore25computeViewportAttributesENS_17ViewportArgumentsEiiifNS_7IntSizeE));
+    ProgramSdkVersion::Set(sdkVersion);
+    TArguments args;
+    args.type = TArguments::ViewportMeta;
+    args.viewportFit = decltype(args.viewportFit)::Contain;
+    args.widthWasExplicit = true;
+    GuardedBytes result;
+    result.fill(GuardByte);
+    Require(compute(result.data(), args, 980, 320, 480, 1.0f, {320, 480}) == result.data());
+    decltype(args.viewportFit) viewportFit;
+    std::memcpy(&viewportFit, result.data() + offsetof(WebCore::ViewportAttributes, viewportFit), sizeof(viewportFit));
+    Require(viewportFit == args.viewportFit);
+    Require(std::all_of(result.begin() + sizeof(WebCore::ViewportAttributes), result.end(), [](unsigned char byte) { return byte == GuardByte; }));
+}
+
 int main() {
+    ProgramSdkVersion::Set(0x09000000);
     TestImplicit();
     TestViewportMeta();
     TestCssDeviceAdaptation();
@@ -574,5 +647,8 @@ int main() {
     TestSetViewportFeatureBooleans();
     TestSetViewportFeatureViewportFit();
     TestSetViewportFeatureUnknownKeyAndWideStrings();
+    TestSetViewportFeatureWritesTheFormOfTheProgram();
+    TestComputeViewportAttributesReadsTheFormOfTheProgram<WebCore::ViewportArguments613>(0x05ffffff);
+    TestComputeViewportAttributesReadsTheFormOfTheProgram<WebCore::ViewportArguments>(0x09000000);
     return 0;
 }
