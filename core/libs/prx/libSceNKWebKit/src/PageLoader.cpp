@@ -7,6 +7,7 @@
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/WebKit/UIProcess/WebProcessProxy.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/WebKit/WebProcess/WebCoreSupport/WebLocalFrameLoaderClient.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/WebCore/loader/PolicyChecker.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from neonmodder123/PS5-WebKit-11.x/Source/WebCore/platform/RegistrableDomain.h@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
 /*
  * Copyright (C) 2010-2023 Apple Inc. All rights reserved.
  * Copyright (C) 2012 Intel Corporation. All rights reserved.
@@ -220,6 +221,30 @@
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
+/*
+ * Copyright (C) 2019 Apple Inc. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. AND ITS CONTRIBUTORS ``AS IS''
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL APPLE INC. OR ITS CONTRIBUTORS
+ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
+ * THE POSSIBILITY OF SUCH DAMAGE.
+ */
 
 #include "prx/libSceNKWebKit/src/PageLoader.hpp"
 
@@ -262,9 +287,14 @@ std::int32_t NextProcessIdentifier() {
     return next++;
 }
 
+constexpr std::string_view kSiteOfNoHost = "nullOrigin";
+
 struct RequestURL {
     std::string text;
     std::string scheme;
+    std::string host;
+    std::optional<std::uint16_t> port;
+    bool isValid;
 };
 
 std::string Text(const WtfAbi::StringView& view) {
@@ -280,7 +310,43 @@ RequestURL ParseURL(const std::string& text) {
     WtfAbi::URL parsed{};
     _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(&parsed, &base, &input, nullptr);
     const WtfAbi::String owner(parsed.impl);
-    return {Text(WtfAbi::ViewOf(parsed.impl)), Text(_ZNK3WTF3URL8protocolEv(&parsed))};
+    return {Text(WtfAbi::ViewOf(parsed.impl)), Text(_ZNK3WTF3URL8protocolEv(&parsed)), Text(_ZNK3WTF3URL4hostEv(&parsed)), WtfAbi::PortOf(parsed), (parsed.bits & 1) != 0};
+}
+
+bool IsOfNetwork(const RequestURL& url) {
+    return url.scheme == "http" || url.scheme == "https";
+}
+
+RequestURL OriginOf(const RequestURL& url) {
+    return url.scheme == "blob" ? ParseURL(url.text.substr(url.text.find(':') + 1)) : url;
+}
+
+bool IsBlobOf(const RequestURL& blob, const RequestURL& document) {
+    if (blob.scheme != "blob") return false;
+    const auto creator = OriginOf(blob);
+    const auto reader = OriginOf(document);
+    return !creator.host.empty() && creator.scheme == reader.scheme && creator.host == reader.host && creator.port == reader.port;
+}
+
+std::string SiteOf(const RequestURL& url) {
+    if (url.host.empty()) return std::string(kSiteOfNoHost);
+    const WtfAbi::String host = _ZN3WTF6String8fromUTF8EPKh(reinterpret_cast<const unsigned char*>(url.host.c_str()));
+    const WtfAbi::String domain = _ZN7WebCore28topPrivatelyControlledDomainERKN3WTF6StringE(&host);
+    const auto site = Text(WtfAbi::ViewOf(domain.impl));
+    return site.empty() ? url.host : site;
+}
+
+bool IsOfSite(const RequestURL& url, std::string_view site) {
+    if (url.host.empty()) return site.empty() || site == kSiteOfNoHost;
+    if (!url.host.ends_with(site)) return false;
+    return url.host.size() == site.size() || url.host[url.host.size() - site.size() - 1] == '.';
+}
+
+void NoteSite(WebProcess& process, const RequestURL& url) {
+    if (url.scheme == "about") return;
+    auto site = IsOfNetwork(url) ? SiteOf(url) : std::string();
+    if (process.site && *process.site != site) site.clear();
+    process.site = std::move(site);
 }
 
 bool EqualsIgnoringCase(std::string_view text, std::string_view lowered) {
@@ -374,7 +440,7 @@ void PageLoader::LoadData(const std::vector<std::uint8_t>& data, const std::stri
     load->url = request.text;
     load->mimeType = mimeType;
     load->isEmpty = data.empty();
-    load->usesNetwork = request.scheme == "http" || request.scheme == "https";
+    load->usesNetwork = IsOfNetwork(request);
 
     if (!hasRunningProcess()) launchProcess(function);
     load->navigation = Make<Navigation>(++lastNavigationID);
@@ -604,6 +670,28 @@ void PageLoader::dispatchProcessDidTerminate() {
     navigationClient.webProcessDidTerminate(&page, kTerminationRequestedByClient, navigationClient.base.clientInfo);
 }
 
+bool PageLoader::swapsProcess(const std::string& address) const {
+    const auto& configuration = *PoolOf(page).configuration;
+    const bool swapsOnNavigation = configuration.processSwapsOnNavigationFromClient.value_or(configuration.processSwapsOnNavigationFromExperimentalFeatures);
+    if (!swapsOnNavigation || !process->hasCommittedLoad) return false;
+
+    const auto target = ParseURL(address);
+    if (target.scheme == "about" || target.scheme == "data") return false;
+    if (documentLoad && IsBlobOf(target, ParseURL(documentLoad->url))) return false;
+
+    auto sourceAddress = pageLoadState.CommittedURL();
+    const auto* related = static_cast<const Page*>(page.configuration->relatedPage.Get());
+    if (!sourceAddress && related && related->loader) sourceAddress = related->loader->pageLoadState.CommittedURL();
+    if (!sourceAddress) return false;
+    const auto source = ParseURL(*sourceAddress);
+
+    const auto version = ProgramWebKitVersion();
+    if (version != WebKitVersion::V610 && !IsOfNetwork(source) && source.scheme == target.scheme) return false;
+    if (!source.isValid || !target.isValid || IsOfSite(source, SiteOf(target))) return false;
+    if (source.scheme != "about") return true;
+    return version == WebKitVersion::V616 && process->hasCommittedLoadBesidesAbout && !IsOfSite(target, process->site.value_or(std::string()));
+}
+
 void PageLoader::setUpPolicyListener(const Load& load, FramePolicyListener& listener) {
     if (activeListener) activeListener->Answer(FramePolicyListener::Decision::Ignore);
     activeListener = Retained<FramePolicyListener>::Share(&listener);
@@ -620,18 +708,16 @@ void PageLoader::receivedPolicyDecision(const Load& load, const FramePolicyListe
     if (!hasRunningProcess()) return;
     using Decision = FramePolicyListener::Decision;
     if (listener.decision == Decision::Download) NotImplemented_nid_no_patch("WKFramePolicyListenerDownload: a page load");
-    if (listener.decision == Decision::UseInNewProcess) NotImplemented_nid_no_patch("WKFramePolicyListenerUseInNewProcess: a page load");
-    if (listener.decision == Decision::Use) {
+    const bool use = listener.decision == Decision::Use || listener.decision == Decision::UseInNewProcess;
+    if (use && !PoolOf(page).usesSingleWebProcess) {
+        if (listener.decision == Decision::UseInNewProcess) NotImplemented_nid_no_patch("WKFramePolicyListenerUseInNewProcess: a page load");
         const auto* policies = static_cast<const WebsitePolicies*>(listener.policies.Get());
         if (policies && policies->websiteDataStore && policies->websiteDataStore.Get() != page.configuration->websiteDataStore.Get())
             NotImplemented_nid_no_patch("WKFramePolicyListenerUseWithPolicies: another website data store");
-        const auto& configuration = *PoolOf(page).configuration;
-        if (documentLoad && configuration.processSwapsOnNavigationFromClient.value_or(configuration.processSwapsOnNavigationFromExperimentalFeatures))
-            NotImplemented_nid_no_patch("WKFramePolicyListenerUse: a process swap on navigation");
+        if (swapsProcess(load->url)) NotImplemented_nid_no_patch("WKFramePolicyListenerUse: a process swap on navigation");
     }
 
     const PageLoadState::Transaction transaction(pageLoadState);
-    const bool use = listener.decision == Decision::Use;
     if (!use && load->navigation->navigationID == pageLoadState.PendingAPIRequestID()) pageLoadState.ClearPendingAPIRequest();
     const auto answer = [load, use](PageLoader& loader) { loader.webPageReceivedPolicyDecision(load, use); };
     if (use) postByWayOfNetworkProcess(answer);
@@ -690,6 +776,7 @@ void PageLoader::setNetworkRequestsInProgress(bool networkRequestsInProgress) {
 void PageLoader::didStartProvisionalLoad(const Load& load) {
     const PageLoadState::Transaction transaction(pageLoadState);
     pageLoadState.ClearPendingAPIRequest();
+    NoteSite(*process, ParseURL(load->url));
     pageLoadState.DidStartProvisionalLoad(load->url);
     const auto frame = page.mainFrame;
     frame->loadState = kFrameProvisional;
@@ -723,6 +810,8 @@ void PageLoader::didCommitLoad(const Load& load) {
     pageLoadState.DidCommitLoad(certificateInfo);
     const auto frame = page.mainFrame;
     endQuestions(true);
+    process->hasCommittedLoad = true;
+    if (!load->url.starts_with("about:")) process->hasCommittedLoadBesidesAbout = true;
     frame->loadState = kFrameCommitted;
     frame->certificateInfo = certificateInfo;
     frame->url = std::exchange(frame->provisionalURL, nullptr);

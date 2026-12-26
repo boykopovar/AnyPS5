@@ -133,14 +133,16 @@ std::string PageText(const void* page) {
 
 void RunUntilIdle() {
     static int turns;
+    static std::uintptr_t lastRun;
     turns = 100;
     struct Step {
         static void APS5_VABI Run(void* context) {
+            if (reinterpret_cast<std::uintptr_t>(context) != lastRun) return;
             if (--turns) WKRunLoopCallOnMainThread(&Run, context);
             else WKRunLoopStopMain();
         }
     };
-    WKRunLoopCallOnMainThread(&Step::Run, nullptr);
+    WKRunLoopCallOnMainThread(&Step::Run, reinterpret_cast<void*>(++lastRun));
     WKRunLoopRunMain();
 }
 
@@ -1753,6 +1755,173 @@ void TestProcessSwapPreference() {
     }
 }
 
+constexpr std::uint32_t kSdkVersions[] = {0x05000000, 0x08000000, 0x09000000};
+constexpr const char* kSwapStop = "WKFramePolicyListenerUse: a process swap on navigation not implemented";
+
+struct SwappingContext {
+    explicit SwappingContext(bool single = false) {
+        WKPreferencesSetProcessSwapOnNavigationEnabled(preferences.Get(), true);
+        WKContextSetUsesSingleWebProcess(context.Get(), single);
+        WKPageConfigurationSetContext(configuration.Get(), context.Get());
+        WKPageConfigurationSetPreferences(configuration.Get(), preferences.Get());
+    }
+
+    Owned Open(const void* relatedPage = nullptr) const {
+        WKPageConfigurationSetRelatedPage(configuration.Get(), relatedPage);
+        return Owned(WKViewCreate(configuration.Get()));
+    }
+
+    Owned configuration{WKPageConfigurationCreate()};
+    Owned context{WKContextCreate()};
+    Owned preferences{WKPreferencesCreate()};
+};
+
+bool LoadSwapsProcess(const void* page, const char* address) {
+    static int count = 0;
+    const auto title = std::to_string(++count);
+    const auto process = WKPageGetProcessIdentifier(page);
+    WKPageLoadHTMLString(page, Text(("<title>" + title + "</title>").c_str()).Get(), Address(address).Get());
+    const auto stop = Stopped(&RunUntilIdle);
+    if (stop == kSwapStop) return true;
+    Require(stop == "no error" && Quoted(Owned(WKPageCopyTitle(page))) == "'" + title + "'");
+    Require(process == 0 || WKPageGetProcessIdentifier(page) == process);
+    return false;
+}
+
+void TestProcessSwapSites() {
+    enum Swap : unsigned { Never = 0, In610 = 1, In613 = 2, In616 = 4, Since613 = In613 | In616, Always = In610 | Since613 };
+    struct Case {
+        std::vector<const char*> addresses;
+        unsigned swaps;
+    };
+    const Case cases[] = {
+        {{"https://a.test/1", "https://a.test/2"}, Never},
+        {{"https://a.example.com/1", "https://b.example.com/2"}, Never},
+        {{"http://a.test/1", "https://A.TEST:8080/2"}, Never},
+        {{"https://a.test/1", "https://b.test/2"}, Always},
+        {{"https://xa.test/1", "https://a.test/2"}, Always},
+        {{"https://a.test./1", "https://a.test/2"}, Always},
+        {{"https://one.co.uk/1", "https://two.co.uk/2"}, Always},
+        {{"https://a.one.co.uk/1", "https://one.co.uk/2"}, Never},
+        {{"https://co.uk/1", "https://one.co.uk/2"}, Always},
+        {{"https://one.co.uk/1", "https://co.uk/2"}, Never},
+        {{"https://10.0.0.1/1", "https://10.0.0.1/2"}, Never},
+        {{"https://10.0.0.1/1", "https://10.0.0.2/2"}, Always},
+        {{"http://localhost/1", "http://a.localhost/2"}, Always},
+        {{"https://a.test/1", "about:blank"}, Never},
+        {{"about:blank", "https://a.test/2"}, Never},
+        {{"https://a.test/1", "data:text/html,x"}, Never},
+        {{"data:text/html,x", "https://a.test/2"}, Always},
+        {{"foo://x/1", "foo://y/2"}, In610},
+        {{"foo://x/1", "bar://x/2"}, Never},
+        {{"foo://x/1", "bar://y/2"}, Always},
+        {{"file:///a", "https://a.test/2"}, Always},
+        {{"https://a.test/1", "file:///a"}, Always},
+        {{"https://a.test/1", "https://"}, Never},
+        {{"https://", "https://a.test/2"}, Never},
+        {{"https://a.test/1", "about:blank", "https://b.test/3"}, In616},
+        {{"https://a.example.com/1", "about:blank", "https://b.example.com/3"}, Never},
+        {{"file:///a", "about:blank", "https://a.test/3"}, In616},
+        {{"about:blank", "https://a.test/2", "https://b.test/3"}, Always},
+        {{"foo://x/1", "about:blank", "foo://y/3"}, In616},
+        {{"file:///a", "about:blank", "https://a.test./3"}, Never},
+        {{"https://a.test/1", "about:blank", "file:///b"}, Never},
+        {{"https://a.test/1", "blob:https://a.test/2"}, Never},
+        {{"https://a.test/1", "blob:https://b.test/2"}, Always},
+        {{"https://a.test/1", "blob:https://a.test:81/2"}, Always},
+        {{"http://a.test/1", "blob:https://a.test/2"}, Always},
+        {{"blob:https://a.test/1", "https://a.test/2"}, Always},
+    };
+    for (std::size_t version = 0; version < std::size(kSdkVersions); ++version) {
+        const ProgramOf program(kSdkVersions[version]);
+        for (const auto& [addresses, swaps] : cases) {
+            const auto name = std::string("process swap ") + std::to_string(version) + " from " + addresses[addresses.size() - 2] + " to " + addresses.back();
+            currentScene = name.c_str();
+            const SwappingContext context;
+            const auto view = context.Open();
+            const auto* page = WKViewGetPage(view.Get());
+            for (std::size_t index = 0; index + 1 < addresses.size(); ++index) Require(!LoadSwapsProcess(page, addresses[index]));
+            Require(LoadSwapsProcess(page, addresses.back()) == ((swaps >> version & 1) != 0));
+        }
+    }
+}
+
+void TestProcessSwapAfterTwoSites() {
+    for (const auto version : kSdkVersions) {
+        const ProgramOf program(version);
+        currentScene = "process swap of a process that showed two sites";
+        for (const char* address : {"https://a.test/4", "https://b.test/4"}) {
+            const SwappingContext context;
+            const Owned preferences(WKPreferencesCreate());
+            WKPreferencesSetProcessSwapOnNavigationEnabled(preferences.Get(), false);
+            WKPageConfigurationSetPreferences(context.configuration.Get(), preferences.Get());
+            const auto view = context.Open();
+            const auto* page = WKViewGetPage(view.Get());
+            for (const char* earlier : {"https://a.test/1", "https://b.test/2", "about:blank"}) Require(!LoadSwapsProcess(page, earlier));
+            WKPageConfigurationSetPreferences(context.configuration.Get(), context.preferences.Get());
+            const auto other = context.Open();
+            Require(LoadSwapsProcess(page, address) == (version == 0x09000000));
+        }
+    }
+}
+
+void TestProcessSwapOfRelatedPages() {
+    for (const auto version : kSdkVersions) {
+        const ProgramOf program(version);
+        currentScene = "process swap of a related page";
+        const auto swaps = [](const char* first, const char* address, bool isClosed) {
+            const SwappingContext context;
+            const auto view = context.Open();
+            const auto* page = WKViewGetPage(view.Get());
+            if (first) Require(!LoadSwapsProcess(page, first));
+            const auto related = context.Open(page);
+            Require(WKPageGetProcessIdentifier(page) == WKPageGetProcessIdentifier(WKViewGetPage(related.Get())));
+            if (isClosed) WKPageClose(page);
+            return LoadSwapsProcess(WKViewGetPage(related.Get()), address);
+        };
+        Require(!swaps(nullptr, "https://b.test/2", false));
+        Require(!swaps("https://a.example.com/1", "https://b.example.com/2", false));
+        Require(swaps("https://a.test/1", "https://b.test/2", false));
+        Require(swaps("https://a.test/1", "https://b.test/2", true));
+
+        const SwappingContext context;
+        const auto view = context.Open();
+        const auto* page = WKViewGetPage(view.Get());
+        Require(!LoadSwapsProcess(page, "https://a.test/1"));
+        const auto related = context.Open(page);
+        Require(!LoadSwapsProcess(WKViewGetPage(related.Get()), "https://a.test/2") && !LoadSwapsProcess(page, "about:blank"));
+        Require(LoadSwapsProcess(WKViewGetPage(related.Get()), "https://b.test/4"));
+
+        const SwappingContext otherContext;
+        const auto closed = otherContext.Open();
+        Require(!LoadSwapsProcess(WKViewGetPage(closed.Get()), "https://a.test/1"));
+        WKPageClose(WKViewGetPage(closed.Get()));
+        RunUntilIdle();
+        const auto late = otherContext.Open(WKViewGetPage(closed.Get()));
+        Require(!LoadSwapsProcess(WKViewGetPage(late.Get()), "https://b.test/2"));
+    }
+}
+
+void TestProcessSwapInASingleProcess() {
+    for (const auto version : kSdkVersions) {
+        const ProgramOf program(version);
+        currentScene = "process swap in a context with a single process";
+        const SwappingContext context(true);
+        const auto view = context.Open();
+        const auto* page = WKViewGetPage(view.Get());
+        Require(!LoadSwapsProcess(page, "https://a.test/1") && !LoadSwapsProcess(page, "https://b.test/2"));
+
+        const auto useInNewProcess = [](const void*, const void*, const void* listener, const void*, const void*) APS5_VABI { WKFramePolicyListenerUseInNewProcess(listener); };
+        WKPageNavigationClientV0 client{};
+        client.decidePolicyForNavigationAction = useInNewProcess;
+        WKPageSetPageNavigationClient(page, &client.base);
+        Require(!LoadSwapsProcess(page, "https://c.test/3"));
+        WKContextSetUsesSingleWebProcess(context.context.Get(), false);
+        WKPageLoadHTMLString(page, Text("<p>x").Get(), Address("https://c.test/4").Get());
+        Require(Stopped(&RunUntilIdle) == "WKFramePolicyListenerUseInNewProcess: a page load not implemented");
+    }
+}
+
 bool ForcesCompositing(const void* preferencesRef) {
     return static_cast<const NKWebKit::Preferences*>(preferencesRef)->GetBool(u"ForceCompositingMode");
 }
@@ -2188,6 +2357,10 @@ int main() {
     TestStateCallbacks();
     TestProcesses();
     TestProcessSwapPreference();
+    TestProcessSwapSites();
+    TestProcessSwapAfterTwoSites();
+    TestProcessSwapOfRelatedPages();
+    TestProcessSwapInASingleProcess();
     TestConfiguration();
     TestTypesThatAFrameCanShow();
     TestProgramOfWebKit616();

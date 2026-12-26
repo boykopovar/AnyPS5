@@ -93,6 +93,9 @@ struct WebProcess {
     std::int32_t identifier = 0;
     std::vector<Page*> pages;
     std::size_t shutdownPreventingScopes = 0;
+    bool hasCommittedLoad = false;
+    bool hasCommittedLoadBesidesAbout = false;
+    std::optional<std::string> site;
 
     std::uint64_t Ask(Answer answer);
     void AnswerQuestion(std::uint64_t question);
@@ -172,6 +175,7 @@ private:
     void resetStateAfterProcessExited();
     static void resetPagesAndDispatchTermination(std::span<const Retained<Page>> pages, const std::function<void()>& dispatch);
     void dispatchProcessDidTerminate();
+    bool swapsProcess(const std::string& address) const;
     void setUpPolicyListener(const Load& load, FramePolicyListener& listener);
     void receivedPolicyDecision(const Load& load, const FramePolicyListener& listener);
     void callNavigationClient(WKPageNavigationCallback WKPageNavigationClientV0::*callback, const Load& load);
