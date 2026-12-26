@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawRegisterKey.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
@@ -6,7 +7,14 @@
 #include <cstdio>
 #include <random>
 #include <stdexcept>
+#include <tuple>
 #include <type_traits>
+
+namespace AgcDriver::DriverDetail {
+struct DriverTestAccess {
+    static bool SameDecode(const DrawDecode& a, const DrawDecode& b) { return Driver::sameDecode(a, b); }
+};
+}
 
 using namespace AgcDriver;
 using namespace AgcDriver::DriverDetail;
@@ -68,11 +76,18 @@ void testFingerprints() {
     check(RegisterStateKey(queue, false, true, nullptr, &parts) != beforeRuntimeKey, "runtime-register mutation did not change the key");
     check(parts.userDataRegisters != beforeRuntimeMutation.userDataRegisters && parts.auxiliaryRegisters == beforeRuntimeMutation.auxiliaryRegisters && parts.stableRegisters == beforeRuntimeMutation.stableRegisters, "user-data register change was not isolated");
     queue = QueueState{};
-    queue.context[0x2d3] = 64;
-    const auto beforeAmplification = RegisterStateKey(queue);
-    queue.context[0x2d3] = 32;
-    check(RegisterStateKey(queue) != beforeAmplification, "a changed GE_NGG_SUBGRP_CNTL kept the draw key");
-    queue = QueueState{};
+    for (const auto& [offset, first, second, message] : {
+             std::tuple{0x2d3u, 64u, 32u, "a changed GE_NGG_SUBGRP_CNTL kept the draw key"},
+             std::tuple{0x280u, 0x00080008u, 0x00200020u, "a changed PA_SU_POINT_SIZE kept the draw key"},
+             std::tuple{0x281u, 0xffff0000u, 0x00100004u, "a changed PA_SU_POINT_MINMAX kept the draw key"},
+             std::tuple{0x1b5u, 0x4869u, 0x486bu, "a changed SPI_INTERP_CONTROL_0 kept the draw key"},
+         }) {
+        queue.context[offset] = first;
+        const auto before = RegisterStateKey(queue);
+        queue.context[offset] = second;
+        check(RegisterStateKey(queue) != before, message);
+        queue = QueueState{};
+    }
     auto reference = baselineRegisterStateKey(queue);
     auto tracked = RegisterStateKey(queue);
     const auto compare = [&] {
@@ -146,6 +161,27 @@ void testFingerprints() {
     check(registers.Fingerprint(low) == lowHash && registers.Fingerprint(high) == registers.RecomputeFingerprint(*high), "projection switch lost a masked write");
 }
 
+void testDecodeComparison() {
+    DrawDecode decode{};
+    decode.state.depth.emplace();
+    decode.state.colors.emplace_back();
+    check(DriverTestAccess::SameDecode(decode, decode), "a decode differed from itself");
+    const auto differs = [&](auto&& change, const char* message) {
+        auto changed = decode;
+        change(changed.state);
+        check(!DriverTestAccess::SameDecode(decode, changed), message);
+    };
+    differs([](Graphics::State& state) { state.depthWrite = true; }, "two decodes that differ in the depth write compared equal");
+    differs([](Graphics::State& state) { state.depth->clearDepth = 1.0f; }, "two decodes that differ in the depth clear value compared equal");
+    differs([](Graphics::State& state) { state.stencilBack.reference = 1; }, "two decodes that differ in the stencil reference compared equal");
+    differs([](Graphics::State& state) { state.colors.front().mip = 1; }, "two decodes that differ in the color target's mip level compared equal");
+    differs([](Graphics::State& state) { state.colors.front().cmaskSlice = 1; }, "two decodes that differ in the color target's CMASK slice compared equal");
+    differs([](Graphics::State& state) { state.colors.front().cmaskSliceBytes = 256; }, "two decodes that differ in the size of the color target's CMASK slice compared equal");
+    differs([](Graphics::State& state) { state.depthBiasUnits = Graphics::DepthBiasUnits::Float; }, "two decodes that differ in the units of the depth bias compared equal");
+    differs([](Graphics::State& state) { state.pointSize = 4.0f; }, "two decodes that differ in the point size compared equal");
+    differs([](Graphics::State& state) { state.renderLayers = 2; }, "two decodes that differ in the layer count compared equal");
+}
+
 void testShaderSetKey() {
     QueueState queue;
     queue.shader[0x008] = 1;
@@ -163,6 +199,7 @@ void testShaderSetKey() {
 int main() {
     try {
         testFingerprints();
+        testDecodeComparison();
         testShaderSetKey();
         std::puts("Register fingerprint dependencies and mutations passed");
         return 0;
