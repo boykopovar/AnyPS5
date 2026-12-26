@@ -15,7 +15,7 @@ import time
 import urllib.request
 import zipfile
 
-from package_release import WEB_FILES
+from package_release import MAX_WEB_ARCHIVE_BYTES, MAX_WEB_EXPANDED_BYTES, WEB_FILES
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_EXPANDED_BYTES = 512 * 1024 * 1024
@@ -230,7 +230,7 @@ def publish_release(output):
     matches = [asset for asset in release["assets"] if asset["name"] == name]
     if len(matches) != 1:
         raise ValueError(f"Missing or ambiguous release asset: {name}; publish a release with the web converter")
-    asset = asset_metadata(matches[0], 128 * 1024 * 1024)
+    asset = asset_metadata(matches[0], MAX_WEB_ARCHIVE_BYTES)
     library_assets(release)
     with request(asset["browser_download_url"]) as response:
         data = response.read(asset["size"] + 1)
@@ -252,7 +252,7 @@ def publish_release(output):
             files = archive.infolist()
             if any(file.flag_bits & 1 for file in files):
                 raise ValueError(f"Encrypted release archive {asset['name']} is not supported")
-            if any(file.file_size == 0 for file in files) or sum(file.file_size for file in files) > 128 * 1024 * 1024:
+            if any(file.file_size == 0 for file in files) or sum(file.file_size for file in files) > MAX_WEB_EXPANDED_BYTES:
                 raise ValueError("Invalid expanded web release archive size")
             filenames = {file.filename for file in files}
             if len(files) != len(filenames) or "web-release.json" not in filenames:
